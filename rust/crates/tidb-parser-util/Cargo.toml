@@ -9,3 +9,6 @@ description = "TiDB pkg/parser/util: the parser's string unescaping and hasher c
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

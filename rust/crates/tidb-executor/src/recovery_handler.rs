@@ -17,7 +17,7 @@
 
 use std::collections::VecDeque;
 
-use tidb_txnkv::{QueryResponseError, QueryResultSubset};
+use tidb_kv::{QueryResponseError, QueryResultSubset};
 
 use crate::StatementMemory;
 
@@ -205,7 +205,7 @@ impl MppResultHolder {
 
     /// Go `mppResultHolder.insert`.
     fn insert(&mut self, resp: QueryResultSubset) {
-        self.mem_tracker.stmt_tracker().consume(mem_size(&resp));
+        let _ = self.mem_tracker.stmt_tracker().consume(mem_size(&resp));
         self.resps.push_back(resp);
 
         // TODO: Better use row number as threshold. Need to add row number info in tipb.MPPDataPacket.
@@ -219,7 +219,7 @@ impl MppResultHolder {
     fn reset(&mut self) {
         self.cannot_hold = false;
         for resp in self.resps.drain(..) {
-            self.mem_tracker.stmt_tracker().consume(-mem_size(&resp));
+            let _ = self.mem_tracker.stmt_tracker().consume(-mem_size(&resp));
         }
     }
 }

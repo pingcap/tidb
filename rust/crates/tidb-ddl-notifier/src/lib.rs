@@ -14,6 +14,10 @@
 
 //! Go `pkg/ddl/notifier`: durable, ordered schema-change delivery.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod event;
 mod subscribe;
 

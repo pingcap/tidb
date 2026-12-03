@@ -187,8 +187,8 @@ impl tidb_executor::ddl_exec::DdlExecSession for Session {
         Session::drain_fold_stash(self);
     }
 
-    fn record_last_ddl_info(&mut self, query: &str) {
-        Session::record_last_ddl_info(self, query);
+    fn record_last_ddl_info(&mut self, query: &str, seq_num: u64) {
+        Session::record_last_ddl_info(self, query, seq_num);
     }
 
     fn append_sql_warning(&mut self, warning: tidb_context::SqlWarn) {

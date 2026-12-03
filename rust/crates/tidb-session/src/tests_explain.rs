@@ -733,91 +733,12 @@ fn explain_select() {
     );
 }
 
-/// A tuple comparison over a secondary index of a clustered table ranges
-/// over the declared index column only: Go's `fillIndexPath` never appends a
-/// common handle, and the rest of the tuple stays a filter. Go prints
-/// `range:[1,+inf]` for both tables below.
-#[test]
-fn common_handle_tuple_comparison_ranges_the_declared_index_column() {
-    let mut session = Session::new();
-    session
-        .run(
-            "CREATE TABLE tuple_ranges (
-                a BIGINT NOT NULL,
-                b BIGINT NOT NULL,
-                c BIGINT NOT NULL,
-                PRIMARY KEY (b, c) CLUSTERED,
-                KEY ia(a)
-            )",
-        )
-        .unwrap();
-    session
-        .run("INSERT INTO tuple_ranges VALUES (1,2,3), (1,2,4), (1,3,1), (2,1,1)")
-        .unwrap();
-
-    let explain = row_text(session.run(
-        "EXPLAIN SELECT * FROM tuple_ranges USE INDEX (ia) \
-         WHERE (a, b, c) > (1, 2, 3)",
-    ));
-    assert!(
-        explain
-            .iter()
-            .any(|row| row.iter().any(|cell| cell.contains("range:[1,+inf],"))),
-        "the range stops at the declared index column: {explain:?}"
-    );
-    assert_eq!(
-        row_text(session.run(
-            "SELECT a, b, c FROM tuple_ranges USE INDEX (ia) \
-             WHERE (a, b, c) > (1, 2, 3) ORDER BY a, b, c",
-        )),
-        [
-            vec!["1".to_owned(), "2".to_owned(), "4".to_owned()],
-            vec!["1".to_owned(), "3".to_owned(), "1".to_owned()],
-            vec!["2".to_owned(), "1".to_owned(), "1".to_owned()],
-        ]
-    );
-
-    session
-        .run(
-            "CREATE TABLE tuple_ranges3 (
-                a BIGINT NOT NULL,
-                b BIGINT NOT NULL,
-                c BIGINT NOT NULL,
-                d BIGINT NOT NULL,
-                PRIMARY KEY (b, c, d) CLUSTERED,
-                KEY ia(a)
-            )",
-        )
-        .unwrap();
-    session
-        .run("INSERT INTO tuple_ranges3 VALUES (1,2,3,4), (1,2,3,5), (1,2,4,1)")
-        .unwrap();
-    let explain = row_text(session.run(
-        "EXPLAIN SELECT * FROM tuple_ranges3 USE INDEX (ia) \
-         WHERE (a, b, c, d) > (1, 2, 3, 4)",
-    ));
-    assert!(
-        explain
-            .iter()
-            .any(|row| row.iter().any(|cell| cell.contains("range:[1,+inf],"))),
-        "a three-column common handle is not a range dimension either: {explain:?}"
-    );
-    assert_eq!(
-        row_text(session.run(
-            "SELECT * FROM tuple_ranges3 USE INDEX (ia) \
-             WHERE (a, b, c, d) > (1, 2, 3, 4) ORDER BY a, b, c, d",
-        )),
-        [
-            vec!["1".to_owned(), "2".to_owned(), "3".to_owned(), "5".to_owned()],
-            vec!["1".to_owned(), "2".to_owned(), "4".to_owned(), "1".to_owned()],
-        ]
-    );
-}
-
-/// Go `detachCondAndBuildRangeForPath` (`core/stats.go:425-447`): the
-/// integer handle appended to a secondary index narrows its execution range,
-/// but the path's estimate ranges are pruned to the declared column, so the
-/// index scan still prints Go's 100 rows for both predicates.
+/// Go `detachCondAndBuildRangeForPath` (`core/stats.go`): the integer
+/// handle appended to a secondary index narrows its execution range; the
+/// estimate ranges are pruned to the declared column and the handle range is
+/// then credited (`AdjustRowCountForAppendedHandleColumns`, Go master
+/// 12d24af9894): 100 rows for `a = 1`, 100 * sqrt(10/100) = 31.62 with the
+/// handle range (Go master testkit).
 #[test]
 fn appended_integer_handle_range_keeps_the_declared_index_estimate() {
     let mut session = Session::new();
@@ -858,7 +779,7 @@ fn appended_integer_handle_range_keeps_the_declared_index_estimate() {
     assert_eq!(index_scan_estimate(&mut session, "a = 1"), 100.0);
     assert_eq!(
         index_scan_estimate(&mut session, "a = 1 AND id BETWEEN 10 AND 19"),
-        100.0
+        31.62
     );
 }
 
@@ -1050,6 +971,14 @@ fn new_index_without_stats_skyline_choice_matches_go() {
         "a = 5 AND b > 5 AND c = 5",
         "index:idxca(c, a)",
     );
+    // The missing-statistics rules do not depend on tidb_opt_prefer_range_scan.
+    session.run("SET @@tidb_opt_prefer_range_scan = 0").unwrap();
+    assert_index(&mut session, "a = 5 AND b = 5", "index:idxab(a, b)");
+    assert_index(
+        &mut session,
+        "a = 5 AND b > 5 AND c = 5",
+        "index:idxca(c, a)",
+    );
 }
 
 /// Go `TestIssue57948`: a lone index created after ANALYZE is still a valid
@@ -1068,7 +997,9 @@ fn single_new_index_with_column_stats_is_chosen() {
     session
         .run(&format!("INSERT INTO issue_57948 VALUES {values}"))
         .unwrap();
-    session.run("ANALYZE TABLE issue_57948").unwrap();
+    // Leave column b without statistics, so the new index has no statistics
+    // to estimate from.
+    session.run("ANALYZE TABLE issue_57948 COLUMNS a, c").unwrap();
     session.run("CREATE INDEX idxb ON issue_57948(b)").unwrap();
 
     let plan =
@@ -1091,6 +1022,246 @@ fn single_new_index_with_column_stats_is_chosen() {
         plan_text.contains("index:idxb(b)"),
         "the sole newly created index must remain a candidate using column stats:\n{plan_text}\nforced index plan:\n{forced_plan_text}"
     );
+}
+
+fn brief_plan_text(session: &mut Session, sql: &str) -> String {
+    row_text(session.run(&format!("EXPLAIN FORMAT='brief' {sql}")))
+        .iter()
+        .map(|row| row.join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `insert into t select ... from (with recursive x ... a < 1000)`: the
+/// values `row(a)` gives for a = 1..=1000.
+fn values_1_to_1000(row: impl Fn(i64) -> String) -> String {
+    (1..=1000).map(|a| format!("({})", row(a))).collect::<Vec<_>>().join(",")
+}
+
+/// Go `TestMissingStatsIndexUsesColumnStats`: an index without statistics,
+/// whose access columns all have column statistics, is compared on its
+/// estimates instead of by the missing-statistics heuristics.
+#[test]
+fn test_missing_stats_index_uses_column_stats() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (a INT, b INT, c INT, d INT)").unwrap();
+    session.run("SET @@tidb_analyze_version = 2").unwrap();
+    // a, b and c are fully correlated with 2 distinct values each. d is unique.
+    let values = values_1_to_1000(|a| format!("{}, {}, {}, {a}", a % 2, a % 2, a % 2));
+    session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
+    session.run("ANALYZE TABLE t").unwrap();
+    session.run("CREATE INDEX idx_abc ON t(a, b, c)").unwrap();
+    session.run("CREATE INDEX idx_d ON t(d)").unwrap();
+    for prefer_range in ["0", "1"] {
+        session.run(&format!("SET @@tidb_opt_prefer_range_scan = {prefer_range}")).unwrap();
+        // Half of the table matches. The extra equal predicates of idx_abc
+        // must not prune the full table scan.
+        let plan = brief_plan_text(&mut session, "SELECT * FROM t WHERE a = 1 AND b = 1 AND c = 1");
+        assert!(plan.contains("TableFullScan"), "prefer_range={prefer_range}:\n{plan}");
+        // A selective index is still chosen.
+        let plan = brief_plan_text(&mut session, "SELECT * FROM t WHERE d = 5");
+        assert!(plan.contains("idx_d(d)"), "prefer_range={prefer_range}:\n{plan}");
+    }
+}
+
+/// Go `TestNewIndexWithLowNDVColumnStats`: an index without statistics whose
+/// fully correlated columns each have a low NDV is estimated by exponential
+/// backoff, not by assuming independence.
+#[test]
+fn test_new_index_with_low_ndv_column_stats() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (a INT, b INT, c INT)").unwrap();
+    session.run("SET @@tidb_analyze_version = 2").unwrap();
+    let values = values_1_to_1000(|a| format!("{}, {}, {}", a % 10, a % 10, a % 10));
+    session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
+    session.run("ANALYZE TABLE t").unwrap();
+    session.run("CREATE INDEX idx_abc ON t(a, b, c)").unwrap();
+    let rows = row_text(session.run(
+        "EXPLAIN FORMAT='brief' SELECT * FROM t USE INDEX(idx_abc) WHERE a = 1 AND b = 1 AND c = 1",
+    ));
+    let est_rows: f64 = rows
+        .iter()
+        .find(|row| row[0].contains("IndexRangeScan"))
+        .unwrap_or_else(|| panic!("no IndexRangeScan: {rows:?}"))[1]
+        .parse()
+        .unwrap();
+    // Actual row count is 100. Independence would estimate 1000 * 0.1^3 = 1,
+    // while exponential backoff estimates 1000 * 0.1 * 0.1^(1/2) * 0.1^(1/4)
+    // ~= 17.8.
+    assert!(est_rows > 10.0, "{rows:?}");
+}
+
+/// Go `TestMissingStatsIndexWithVirtualColumn`: an index without statistics
+/// on a virtual column (which has no column statistics) still accounts for
+/// that column, and reports its statistics as missing.
+#[test]
+fn test_missing_stats_index_with_virtual_column() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (int_col INT, string_col VARCHAR(255))").unwrap();
+    session.run(r#"INSERT INTO t VALUES (-1, "foo"), (1, "bar")"#).unwrap();
+    session.run("ANALYZE TABLE t").unwrap();
+    session.run("CREATE INDEX combined_index ON t((int_col + int_col), string_col)").unwrap();
+    let plan = brief_plan_text(
+        &mut session,
+        r#"SELECT * FROM t WHERE int_col + int_col = 2 AND string_col = "bar""#,
+    );
+    assert!(plan.contains("stats:partial[combined_index:missing, _v$_combined_index_0:missing]"), "{plan}");
+}
+
+/// Go `TestIssue71999`: an index without statistics must not prune an index
+/// with statistics via the missing-statistics skyline rule unless its access
+/// columns cover the other index's access columns.
+#[test]
+fn test_issue71999() {
+    let mut session = Session::new();
+    let create = "CREATE TABLE t (id INT NOT NULL, a INT NOT NULL, b INT NOT NULL, c INT NOT NULL, KEY idx_id(id))";
+    let values = values_1_to_1000(|a| format!("{a}, 1, 1, 1"));
+    let query = "SELECT * FROM t WHERE id = 1 AND a = 1 AND b = 1 AND c = 1";
+    session.run(create).unwrap();
+    session.run("SET @@tidb_analyze_version = 2").unwrap();
+    session.run("SET @@tidb_opt_prefer_range_scan = 1").unwrap();
+    session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
+    session.run("ANALYZE TABLE t").unwrap();
+    session.run("CREATE INDEX idx_abc ON t(a, b, c)").unwrap();
+    // idx_abc has no statistics and its access columns (a, b, c) do not cover
+    // idx_id's (id), so it must not prune idx_id, which has statistics and is
+    // far more selective.
+    let plan = brief_plan_text(&mut session, query);
+    assert!(plan.contains("idx_id(id)"), "{plan}");
+    session.run("SET @@tidb_opt_prefer_range_scan = 0").unwrap();
+    let plan = brief_plan_text(&mut session, query);
+    assert!(plan.contains("idx_id(id)"), "{plan}");
+
+    // Same, but without column statistics on a, b and c, so idx_abc has
+    // nothing to estimate from.
+    session.run("DROP TABLE t").unwrap();
+    session.run(create).unwrap();
+    session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
+    session.run("ANALYZE TABLE t COLUMNS id").unwrap();
+    session.run("CREATE INDEX idx_abc ON t(a, b, c)").unwrap();
+    for prefer_range in ["0", "1"] {
+        session.run(&format!("SET @@tidb_opt_prefer_range_scan = {prefer_range}")).unwrap();
+        let plan = brief_plan_text(&mut session, query);
+        assert!(plan.contains("idx_id(id)"), "prefer_range={prefer_range}:\n{plan}");
+    }
+}
+
+/// Go `TestIssue72561`: a non-covering index without statistics, whose
+/// access column has no statistics either, must not prune the full table
+/// scan when its own estimate reads most of the table.
+#[test]
+fn test_issue72561() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (id BIGINT PRIMARY KEY, a INT, payload VARCHAR(200))").unwrap();
+    session.run("SET @@tidb_analyze_version = 2").unwrap();
+    let rows = |b: Option<&str>| {
+        (1..=900)
+            .map(|a| match b {
+                Some(b) => format!("({a}, {}, {b}, REPEAT('x', 200))", a % 900),
+                None => format!("({a}, {}, REPEAT('x', 200))", a % 900),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    session.run(&format!("INSERT INTO t VALUES {}", rows(None))).unwrap();
+    session.run("INSERT INTO t SELECT id + 900, a, payload FROM t").unwrap();
+    session.run("ANALYZE TABLE t COLUMNS id").unwrap();
+    session.run("CREATE INDEX idx_a ON t(a)").unwrap();
+    let in_list = (0..900).map(|i| i.to_string()).collect::<Vec<_>>();
+    let broad = format!("SELECT SUM(LENGTH(payload)) FROM t WHERE a IN ({})", in_list.join(","));
+    for prefer_range in ["0", "1"] {
+        session.run(&format!("SET @@tidb_opt_prefer_range_scan = {prefer_range}")).unwrap();
+        // Every row matches, and the estimate of idx_a is ~90% of the table.
+        let plan = brief_plan_text(&mut session, &broad);
+        assert!(plan.contains("TableFullScan"), "prefer_range={prefer_range}:\n{plan}");
+        // A selective missing-statistics index is still chosen.
+        let plan = brief_plan_text(&mut session, "SELECT SUM(LENGTH(payload)) FROM t WHERE a = 5");
+        assert!(plan.contains("idx_a(a)"), "prefer_range={prefer_range}:\n{plan}");
+    }
+    // idx_a is estimated to read 30% of the table for this IN list, below the
+    // default selectivity, so it is chosen. With more ranges than
+    // tidb_opt_range_max_count it is a broad lookup.
+    let narrower = format!("SELECT SUM(LENGTH(payload)) FROM t WHERE a IN ({})", in_list[..300].join(","));
+    session.run("SET @@tidb_opt_prefer_range_scan = 1").unwrap();
+    let plan = brief_plan_text(&mut session, &narrower);
+    assert!(plan.contains("idx_a(a)"), "{plan}");
+    session.run("SET @@tidb_opt_range_max_count = 100").unwrap();
+    let plan = brief_plan_text(&mut session, &narrower);
+    assert!(plan.contains("TableFullScan"), "{plan}");
+    session.run("SET @@tidb_opt_range_max_count = DEFAULT").unwrap();
+
+    // Same, but the missing-statistics index idx_ab wins against the analyzed
+    // idx_b instead of the table path. That win must not remove the full
+    // table scan after pruning.
+    session.run("DROP TABLE t").unwrap();
+    session
+        .run("CREATE TABLE t (id BIGINT PRIMARY KEY, a INT, b INT, payload VARCHAR(200), INDEX idx_b(b))")
+        .unwrap();
+    session.run(&format!("INSERT INTO t VALUES {}", rows(Some("1")))).unwrap();
+    session.run("INSERT INTO t SELECT id + 900, a, b, payload FROM t").unwrap();
+    session.run("ANALYZE TABLE t COLUMNS id, b").unwrap();
+    session.run("CREATE INDEX idx_ab ON t(a, b)").unwrap();
+    let broad = format!("SELECT SUM(LENGTH(payload)) FROM t WHERE b = 1 AND a IN ({})", in_list.join(","));
+    for prefer_range in ["0", "1"] {
+        session.run(&format!("SET @@tidb_opt_prefer_range_scan = {prefer_range}")).unwrap();
+        let plan = brief_plan_text(&mut session, &broad);
+        assert!(plan.contains("TableFullScan"), "prefer_range={prefer_range}:\n{plan}");
+        let plan = brief_plan_text(&mut session, "SELECT SUM(LENGTH(payload)) FROM t WHERE b = 1 AND a = 5");
+        assert!(plan.contains("idx_ab(a, b)"), "prefer_range={prefer_range}:\n{plan}");
+    }
+}
+
+/// Go `TestFixControl45132` (`casetest/integration_test.go`): skyline
+/// pruning's row-count-ratio rule reads its threshold from
+/// `tidb_opt_fix_control` 45132 (default 1000; 0 disables it).
+#[test]
+fn test_fix_control_45132() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (a INT, b INT, KEY(a))").unwrap();
+    // count(1) : count(2) == 100 : 1
+    let values = std::iter::repeat_n("(1, 1)", 100).chain(["(2, 2)"]).collect::<Vec<_>>().join(",");
+    session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
+    for _ in 0..7 {
+        session.run("INSERT INTO t SELECT * FROM t").unwrap();
+    }
+    session.run("ANALYZE TABLE t").unwrap();
+    let query = "SELECT * FROM t WHERE a=2";
+    // The cost model prefers TableScan to IndexLookup's double requests.
+    let plan = brief_plan_text(&mut session, query);
+    assert!(plan.contains("TableFullScan"), "{plan}");
+    session.run(r#"SET @@tidb_opt_fix_control = "45132:99""#).unwrap();
+    session.run("ANALYZE TABLE t").unwrap();
+    let plan = brief_plan_text(&mut session, query);
+    assert!(plan.contains("IndexLookUp"), "{plan}");
+    session.run(r#"SET @@tidb_opt_fix_control = "45132:500""#).unwrap();
+    let plan = brief_plan_text(&mut session, query);
+    assert!(plan.contains("TableFullScan"), "{plan}");
+    session.run(r#"SET @@tidb_opt_fix_control = "45132:0""#).unwrap();
+    let plan = brief_plan_text(&mut session, query);
+    assert!(plan.contains("TableFullScan"), "{plan}");
+}
+
+/// Go `TestSkylinePruningWithMissingIndexStats` (`casetest/index`): only
+/// idx_id has statistics, and it is much more selective than idx_abc.
+#[test]
+fn test_skyline_pruning_with_missing_index_stats() {
+    let mut session = Session::new();
+    session.run("SET tidb_opt_prefer_range_scan = ON").unwrap();
+    session
+        .run("CREATE TABLE t (id INT NOT NULL, a INT NOT NULL, b INT NOT NULL, c INT NOT NULL, payload VARCHAR(100), KEY idx_id(id))")
+        .unwrap();
+    let values = (1..=1000).map(|i| format!("({i}, 1, 1, 1, 'payload')")).collect::<Vec<_>>().join(",");
+    session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
+    session.run("ANALYZE TABLE t").unwrap();
+    session.run("ALTER TABLE t ADD INDEX idx_abc(a, b, c)").unwrap();
+    let histograms = row_text(session.run(
+        "SHOW STATS_HISTOGRAMS WHERE db_name = 'test' AND table_name = 't' AND is_index = 1",
+    ));
+    assert_eq!(histograms.iter().map(|row| row[3].as_str()).collect::<Vec<_>>(), ["idx_id"], "{histograms:?}");
+    let query = "SELECT * FROM t WHERE id = 1 AND a = 1 AND b = 1 AND c = 1";
+    let plan = brief_plan_text(&mut session, query);
+    assert!(plan.contains("index:idx_id(id)"), "{plan}");
+    assert_eq!(row_text(session.run(query)), [["1", "1", "1", "1", "payload"]]);
 }
 
 /// SQL-plan assertions from Go `TestIndexEstimationCrossValidate`: a composite
@@ -1653,103 +1824,6 @@ fn within_bucket_range_skew_setting_changes_analyzed_index_estimate() {
         .unwrap();
 }
 
-/// Go `pruneEstimateRange` keeps each range's exclusivity while cutting it to
-/// the declared column, so `(5 10,5 +inf]` estimates `(5,5]`: one row, then
-/// `adjustCountAfterAccess` lifts it to rows/0.8. Two handle points count the
-/// `a = 5` point twice. Every number below is Go's own output.
-#[test]
-fn truncated_integer_handle_ranges_match_go_cardinality_estimates() {
-    let mut session = Session::new();
-    session
-        .run(
-            "CREATE TABLE truncated_handle_estimate (
-                id BIGINT PRIMARY KEY CLUSTERED,
-                a INT,
-                KEY ia(a)
-            )",
-        )
-        .unwrap();
-    let values = (1..=100)
-        .map(|id| format!("({id}, {})", id % 10))
-        .collect::<Vec<_>>()
-        .join(",");
-    session
-        .run(&format!(
-            "INSERT INTO truncated_handle_estimate VALUES {values}"
-        ))
-        .unwrap();
-    session
-        .run("ANALYZE TABLE truncated_handle_estimate ALL COLUMNS")
-        .unwrap();
-
-    let index_scan = |session: &mut Session, predicate: &str| {
-        let rows = row_text(session.run(&format!(
-            "EXPLAIN SELECT * FROM truncated_handle_estimate USE INDEX (ia) WHERE {predicate}"
-        )));
-        rows.iter()
-            .find(|row| row[0].contains("IndexRangeScan"))
-            .unwrap_or_else(|| panic!("missing index scan for {predicate}: {rows:?}"))
-            .clone()
-    };
-
-    let low_exclusive = index_scan(&mut session, "a = 5 AND id > 10");
-    assert!(
-        low_exclusive[4].contains("range:(5 10,5 +inf]"),
-        "{low_exclusive:?}"
-    );
-    assert_eq!(low_exclusive[1], "12.50");
-
-    let high_exclusive = index_scan(&mut session, "a = 5 AND id < 10");
-    assert!(
-        high_exclusive[4].contains("range:[5 -inf,5 10)"),
-        "{high_exclusive:?}"
-    );
-    assert_eq!(high_exclusive[1], "12.50");
-
-    let handle_points = index_scan(&mut session, "a = 5 AND id IN (11, 22)");
-    assert!(
-        handle_points[4].contains("range:[5 11,5 11], [5 22,5 22]"),
-        "{handle_points:?}"
-    );
-    assert_eq!(handle_points[1], "20.00");
-
-    let full_point = index_scan(&mut session, "a = 5 AND id = 7");
-    assert!(full_point[4].contains("range:[5 7,5 7]"), "{full_point:?}");
-    assert_eq!(full_point[1], "10.00");
-
-    session
-        .run(
-            "CREATE TABLE unsigned_handle_estimate (
-                id BIGINT UNSIGNED PRIMARY KEY CLUSTERED,
-                a INT,
-                KEY ia(a)
-            )",
-        )
-        .unwrap();
-    session
-        .run(&format!(
-            "INSERT INTO unsigned_handle_estimate VALUES {values}"
-        ))
-        .unwrap();
-    session
-        .run("ANALYZE TABLE unsigned_handle_estimate ALL COLUMNS")
-        .unwrap();
-    let unsigned_point = row_text(session.run(
-        "EXPLAIN SELECT * FROM unsigned_handle_estimate USE INDEX (ia) \
-         WHERE a = 5 AND id IN (11, 22)",
-    ));
-    let unsigned_scan = unsigned_point
-        .iter()
-        .find(|row| row[0].contains("IndexRangeScan"))
-        .unwrap_or_else(|| panic!("missing unsigned index scan: {unsigned_point:?}"));
-    assert!(
-        unsigned_scan[4].contains("range:[5,5]"),
-        "{unsigned_scan:?}"
-    );
-    assert!(!unsigned_scan[4].contains("5 11"), "{unsigned_scan:?}");
-    assert_eq!(unsigned_scan[1], "10.00");
-}
-
 /// Go `cardinality.recordUsedItemStatsStatus` and scan `FormatForExplain`:
 /// fully loaded items are omitted, while missing, uninitialized, and evicted
 /// items are attached to the statement's scans without leaking to later SQL.
@@ -2124,12 +2198,13 @@ fn explain_partial_stats_match_go_plan_matrix() {
     );
 }
 
-/// A clustered common handle is never appended to a secondary index path
-/// (Go `fillIndexPath`): its predicates stay index-side filters over the
-/// declared range, which Go prints as `range:[1,1]` at 100 rows, then a
-/// build-side Selection of 2.85.
+/// Go master `HandleColsToAppend` (f994e8da277) appends the clustered
+/// common handle (b, c) to `ia(a)`, so its predicates become the range
+/// `[1 1 11,1 1 19]`, estimated from the pruned `a = 1` prefix with the
+/// handle credited (12d24af9894): 16.87 rows, no index-side filter, 9.00 for
+/// the plan (Go master testkit).
 #[test]
-fn common_handle_predicates_filter_the_declared_index_range() {
+fn common_handle_predicates_range_the_appended_handle() {
     let mut session = Session::new();
     session
         .run(
@@ -2172,102 +2247,10 @@ fn common_handle_predicates_filter_the_declared_index_range() {
     assert_eq!(scan(&prefix)[1], "100.00", "{prefix:?}");
     let with_handle = explain(&mut session, "a = 1 AND b = 1 AND c BETWEEN 11 AND 19");
     let with_handle_scan = scan(&with_handle);
-    assert_eq!(with_handle_scan[1], "100.00", "{with_handle:?}");
-    assert!(with_handle_scan[4].starts_with("range:[1,1],"), "{with_handle:?}");
-    let filter = with_handle
-        .iter()
-        .find(|row| row[0].contains("Selection") && row[0].contains("(Build)"))
-        .unwrap_or_else(|| panic!("handle predicates filter the index side: {with_handle:?}"));
-    assert_eq!(filter[1], "2.85", "{with_handle:?}");
-}
-
-/// A prefixed clustered common handle on a secondary index: the handle is
-/// never a range dimension (Go `fillIndexPath`), so its predicates are
-/// filters over the declared `c` range. Every plan number below is Go's own
-/// output.
-#[test]
-fn prefixed_common_handle_ranges_match_go_cardinality_cases() {
-    let mut session = Session::new();
-    session
-        .run(
-            "CREATE TABLE prefixed_common_handle_estimate (
-                p1 VARCHAR(64),
-                p2 INT,
-                c INT,
-                PRIMARY KEY (p1(2), p2) CLUSTERED,
-                KEY ic(c)
-            )",
-        )
-        .unwrap();
-    let values = (1..=100)
-        .map(|id| format!("('pp_{id:03}', {id}, {})", id % 10))
-        .collect::<Vec<_>>()
-        .join(",");
-    session
-        .run(&format!(
-            "INSERT INTO prefixed_common_handle_estimate VALUES {values}"
-        ))
-        .unwrap();
-    session
-        .run("ANALYZE TABLE prefixed_common_handle_estimate ALL COLUMNS")
-        .unwrap();
-
-    let explain = |session: &mut Session, sql: &str| row_text(session.run(sql));
-    let prefix_query = "SELECT * FROM prefixed_common_handle_estimate USE INDEX (ic) \
-                        WHERE c = 5 AND p1 = 'pp_055'";
-    let prefix_plan = explain(&mut session, &format!("EXPLAIN {prefix_query}"));
-    let prefix_scan = prefix_plan
-        .iter()
-        .find(|row| row[0].contains("IndexRangeScan"))
-        .unwrap_or_else(|| panic!("missing prefix index scan: {prefix_plan:?}"));
-    assert!(prefix_scan[4].contains("range:[5,5],"), "{prefix_scan:?}");
-    assert_eq!(prefix_scan[1], "10.00", "{prefix_plan:?}");
-    let selection = prefix_plan
-        .iter()
-        .find(|row| row[0].contains("Selection"))
-        .unwrap_or_else(|| panic!("missing prefix predicate recheck: {prefix_plan:?}"));
-    assert!(
-        selection[4].contains("eq(test.prefixed_common_handle_estimate.p1, \"pp_055\")"),
-        "{selection:?}"
-    );
-
-    let second_handle_query = "EXPLAIN SELECT * FROM prefixed_common_handle_estimate \
-        USE INDEX (ic) WHERE c = 5 AND p1 = 'pp_055' AND p2 = 55";
-    let second_handle_plan = explain(&mut session, second_handle_query);
-    let second_handle_scan = second_handle_plan
-        .iter()
-        .find(|row| row[0].contains("IndexRangeScan"))
-        .unwrap_or_else(|| panic!("missing two-column handle range: {second_handle_plan:?}"));
-    assert!(second_handle_scan[4].contains("range:[5,5],"), "{second_handle_scan:?}");
-    let second_handle_filter = second_handle_plan
-        .iter()
-        .find(|row| row[0].contains("Selection") && row[0].contains("(Build)"))
-        .unwrap_or_else(|| panic!("p2 filters the index side: {second_handle_plan:?}"));
-    assert!(
-        second_handle_filter[4].contains("eq(test.prefixed_common_handle_estimate.p2, 55)"),
-        "{second_handle_filter:?}"
-    );
-
-    let tuple_query = "SELECT * FROM prefixed_common_handle_estimate \
-                       WHERE (c, p1, p2) > (5, 'pp_055', 55)";
-    let tuple_plan = explain(&mut session, &format!("EXPLAIN {tuple_query}"));
-    let tuple_selection = tuple_plan
-        .iter()
-        .find(|row| row[0].contains("Selection"))
-        .unwrap_or_else(|| panic!("missing tuple Selection: {tuple_plan:?}"));
-    assert_eq!(tuple_selection[1], "40.00", "{tuple_plan:?}");
-    assert_eq!(row_text(session.run(tuple_query)).len(), 44);
-
-    let forced_tuple_query = "SELECT * FROM prefixed_common_handle_estimate USE INDEX (ic) \
-                              WHERE (c, p1, p2) > (5, 'pp_055', 55)";
-    let forced_tuple_plan = explain(&mut session, &format!("EXPLAIN {forced_tuple_query}"));
-    let forced_tuple_scan = forced_tuple_plan
-        .iter()
-        .find(|row| row[0].contains("IndexRangeScan"))
-        .unwrap_or_else(|| panic!("missing forced tuple scan: {forced_tuple_plan:?}"));
-    assert!(forced_tuple_scan[4].contains("range:[5,+inf],"), "{forced_tuple_scan:?}");
-    assert_eq!(forced_tuple_scan[1], "50.00");
-    assert_eq!(row_text(session.run(forced_tuple_query)).len(), 44);
+    assert_eq!(with_handle_scan[1], "16.87", "{with_handle:?}");
+    assert!(with_handle_scan[4].starts_with("range:[1 1 11,1 1 19],"), "{with_handle:?}");
+    assert!(!with_handle.iter().any(|row| row[0].contains("Selection")), "{with_handle:?}");
+    assert_eq!(with_handle[0][1], "9.00", "{with_handle:?}");
 }
 
 /// Go `TestDefaultStringMatchSelectivityZeroImprovesLikeEstimation`:
@@ -2584,6 +2567,75 @@ fn analyzed_ordering_threshold_preserves_go_cost_choice() {
             assert_eq!(&actual, expected, "threshold={threshold}, hint={hint}");
         }
     }
+}
+
+/// Go master `cardinality.TestVirtualColumnIndexEstimation`'s `t3`: a
+/// virtual column leading a composite index is estimated through another
+/// index over it; a candidate whose recursive estimate fails
+/// (`afterRecursiveIndexEstimation`) gives way to the next one.
+#[test]
+fn virtual_column_leading_an_index_is_estimated_through_the_next_candidate() {
+    let mut session = Session::new();
+    session.run("set @@session.tidb_analyze_version = 2").unwrap();
+    session
+        .run(
+            "create table t3(txn_seq varchar(30) primary key, status varchar(2), flag varchar(1), batch_num varchar(20), \
+             txn_suffix varchar(1) as (substr(txn_seq, 30, 1)) virtual, \
+             index idx_suffix_first(txn_suffix, status, flag, batch_num), \
+             index idx_suffix_second(txn_suffix, status, batch_num, flag))",
+        )
+        .unwrap();
+    session
+        .run(
+            "insert into t3(txn_seq, status, flag, batch_num) \
+             select concat(lpad(x.a, 29, '0'), mod(x.a, 10)), if(mod(x.a, 10) = 9, '00', '01'), '1', 'batch' \
+             from (with recursive x as (select 1 as a union all select a + 1 from x where a < 500) select a from x) as x",
+        )
+        .unwrap();
+    session.run("analyze table t3 all columns with 10 topn").unwrap();
+    assert_eq!(
+        row_text(session.run("select count(*) from t3 where txn_suffix = '9' and status = '00'")),
+        [["50"]]
+    );
+    let index_scan_rows = |session: &mut Session, sql: &str| -> f64 {
+        let rows = row_text(session.run(&format!("explain format='brief' {sql}")));
+        let row = rows.iter().find(|row| row[0].contains("IndexRangeScan")).unwrap_or_else(|| panic!("{rows:?}"));
+        row[1].parse().unwrap()
+    };
+    let ids: Vec<i64> = row_text(session.run(
+        "select index_id from information_schema.tidb_indexes where table_name = 't3' and seq_in_index = 1 \
+         and key_name in ('idx_suffix_first', 'idx_suffix_second') order by key_name",
+    ))
+    .into_iter()
+    .map(|row| row[0].parse().unwrap())
+    .collect();
+    let (first, fallback) = (ids[0], ids[1]);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new((false, false)));
+    {
+        let recorded = std::sync::Arc::clone(&seen);
+        let _guard = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/planner/cardinality/afterRecursiveIndexEstimation",
+            move |args| {
+                type Estimated =
+                    (i64, Result<tidb_stats::RowEstimate, tidb_planner_cardinality::row_count_estimator::EstimationError>);
+                let (index_id, result) = args.downcast_mut::<Estimated>().expect("the site's index id and estimate");
+                let mut seen = recorded.lock().unwrap();
+                if *index_id == first {
+                    seen.0 = true;
+                    *result = Err(tidb_planner_cardinality::row_count_estimator::EstimationError::Codec(
+                        tidb_codec::CodecError::InvalidEncoding("injected recursive estimation error"),
+                    ));
+                } else if *index_id == fallback {
+                    seen.1 = seen.0 && result.is_ok();
+                }
+            },
+        );
+        let rows = index_scan_rows(&mut session, "select * from t3 use index(idx_suffix_second) where txn_suffix = '9' and status = '00'");
+        assert_eq!(*seen.lock().unwrap(), (true, true));
+        assert!((rows - 50.0).abs() < 0.01, "{rows}");
+    }
+    let rows = index_scan_rows(&mut session, "select * from t3 use index(idx_suffix_first) where txn_suffix = '9' and status = '00'");
+    assert!((rows - 50.0).abs() < 0.01, "{rows}");
 }
 
 /// Go cardinality.TestVirtualColumnIndexEstimation: a missing virtual-column
@@ -6657,25 +6709,47 @@ fn an_always_false_refined_comparison_folds_away() {
     );
 }
 
-/// Go preprocessor (`*ast.ColumnName`): SELECT, UPDATE and DELETE may not
-/// name `_tidb_commit_ts` yet (1815); INSERT reaches name resolution.
+/// Go master `TestPreprocessor`'s `_tidb_commit_ts` cases
+/// (`preprocess_test.go`, 4c3c87c5b44): reads do not depend on
+/// `tidb_mview_enable`; INSERT and UPDATE may not write the column (1815).
 #[test]
 fn the_commit_ts_pseudo_column_is_refused_by_name() {
     let mut session = Session::new();
-    session
-        .run("create table t_commit_ts (a int primary key, b int)")
-        .unwrap();
-    for sql in [
-        "select _tidb_commit_ts from t_commit_ts where a = 1",
-        "delete from t_commit_ts where _tidb_commit_ts = 1",
-        "update t_commit_ts set b = b + 1 where _tidb_commit_ts = 1",
-    ] {
+    session.run("create table t (a int primary key, b int)").unwrap();
+    let refused = |session: &mut Session, sql: &str| {
         let error = session.run(sql).unwrap_err().to_mysql_error();
-        assert_eq!(error.code, 1815, "{sql}");
         assert_eq!(
-            error.message,
-            "Usage of column name '_tidb_commit_ts' is not supported for now"
+            (error.code, error.message.as_str()),
+            (1815, "Usage of column name '_tidb_commit_ts' is not supported for now"),
+            "{sql}"
         );
+    };
+    for mview_enable in ["off", "on"] {
+        session.run(&format!("set tidb_mview_enable = {mview_enable}")).unwrap();
+        for sql in [
+            "SELECT _tidb_commit_ts FROM t WHERE a = 1",
+            "SELECT a FROM t WHERE _tidb_commit_ts > 0",
+            "SELECT _tidb_commit_ts FROM t UNION ALL SELECT _tidb_commit_ts FROM t",
+            "UPDATE t SET a = a + 1 WHERE _tidb_commit_ts > 0",
+            "DELETE FROM t WHERE _tidb_commit_ts > 0",
+            "DELETE FROM t WHERE _tidb_commit_ts > 0 AND _tidb_commit_ts <= 1 LIMIT 1",
+        ] {
+            session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        }
+        refused(&mut session, "UPDATE t SET _tidb_commit_ts = 1");
+    }
+    session.run("set tidb_mview_enable = off").unwrap();
+    for sql in ["UPDATE t SET a = (_tidb_commit_ts > 0)", "INSERT INTO t (a) SELECT _tidb_commit_ts FROM t"] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    for sql in [
+        "UPDATE t SET t._tidb_commit_ts = 1",
+        "INSERT INTO t (_TIDB_COMMIT_TS) VALUES (1)",
+        "INSERT INTO t (_tidb_commit_ts) SELECT a FROM t",
+        "INSERT INTO t SET _tidb_commit_ts = 1",
+        "INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE _tidb_commit_ts = 1",
+    ] {
+        refused(&mut session, sql);
     }
 }
 
@@ -6709,7 +6783,7 @@ fn force_inlined_ctes_keep_their_aliases_and_merge_warns_off_the_cte_body() {
     );
 }
 
-/// Go `StmtCtx.SetHintWarning` from the expression rewriter: subquery hint
+/// Go `StatementContext.SetHintWarning` from the expression rewriter: subquery hint
 /// warnings reach the statement (`NO_DECORRELATE()` with
 /// `SEMI_JOIN_REWRITE()`, or with no correlated columns).
 #[test]
@@ -7256,10 +7330,10 @@ fn cluster_tables_plan_as_tidb_store_scans() {
             "SELECT user, count(*) FROM information_schema.cluster_slow_query GROUP BY user"
         ),
         [
-            "Projection|8000.00|root||information_schema.cluster_slow_query.user, Column#100",
-            "└─HashAgg|8000.00|root||group by:information_schema.cluster_slow_query.user, funcs:count(Column#101)->Column#100, funcs:firstrow(information_schema.cluster_slow_query.user)->information_schema.cluster_slow_query.user",
+            "Projection|8000.00|root||information_schema.cluster_slow_query.user, Column#101",
+            "└─HashAgg|8000.00|root||group by:information_schema.cluster_slow_query.user, funcs:count(Column#102)->Column#101, funcs:firstrow(information_schema.cluster_slow_query.user)->information_schema.cluster_slow_query.user",
             "  └─TableReader|8000.00|root||data:HashAgg",
-            "    └─HashAgg|8000.00|cop[tidb]||group by:information_schema.cluster_slow_query.user, funcs:count(1)->Column#101, funcs:firstrow(information_schema.cluster_slow_query.user)->information_schema.cluster_slow_query.user",
+            "    └─HashAgg|8000.00|cop[tidb]||group by:information_schema.cluster_slow_query.user, funcs:count(1)->Column#102, funcs:firstrow(information_schema.cluster_slow_query.user)->information_schema.cluster_slow_query.user",
             "      └─MemTableScan|10000.00|cop[tidb]|table:CLUSTER_SLOW_QUERY|"
         ]
     );
@@ -9687,7 +9761,8 @@ fn a_parallel_projection_swaps_in_its_last_output_like_go() {
 /// result chunk that `Next` swaps into the parent's: the parallel Projection
 /// under the union fills that chunk, not the parent's. A Go testkit probe
 /// after the same `INSERT ... SELECT` at the default concurrency: the first
-/// child's `Projection_10` 29.6 KB in every run (the second child's racy).
+/// child's `Projection_10` 29.6 KB in every run (the second child's racy;
+/// the first's too, more rarely -- see the assertion).
 #[test]
 fn a_union_pulls_each_child_into_its_workers_chunk_like_go() {
     let mut session = Session::new();
@@ -9707,7 +9782,18 @@ fn a_union_pulls_each_child_into_its_workers_chunk_like_go() {
         .iter()
         .find(|row| row[0].trim_start_matches(|c: char| !c.is_ascii_alphabetic()) == "Projection_10")
         .unwrap_or_else(|| panic!("{rows:?}"));
-    assert_eq!(projection[7], "29.6 KB", "{rows:?}");
+    // Go's peak is itself interleaving-dependent: `parallelExecute`'s swap
+    // charge (`projection.go:250`), the fetcher's input charge and final
+    // release (`:412`, `:415`) and the workers' output charges race on one
+    // tracker. Go's probe always saw the first interleaving (29.6 KB); the
+    // other -- the swap charged before the fetcher's final release, which a
+    // delay before that release forces -- peaks at 31.3 KB (seen once in a
+    // gate, 1 run in 16 under 16 parallel copies). Either is Go's answer;
+    // any other value is a charging bug.
+    assert!(
+        matches!(projection[7].as_str(), "29.6 KB" | "31.3 KB"),
+        "{rows:?}"
+    );
     let answer = row_text(session.run(union));
     assert_eq!(answer.len(), 250);
     assert_eq!(answer.iter().filter(|row| row[2] == "x").count(), 50);
@@ -9976,6 +10062,10 @@ fn a_global_index_lookups_task_spans_partitions_like_go() {
 /// one table reader (`SetPartitionsAndHandles`).
 #[test]
 fn a_global_index_lookup_cuts_its_tasks_at_response_chunks_like_go() {
+    // The oracle is a Go tidb-server, whose `split-table` gives each
+    // partition its own Region (`setGlobalVars` sets
+    // `ddl.EnableSplitTableRegion`).
+    tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
     let mut session = Session::new();
     session
         .run("CREATE TABLE t (a INT, b INT, c INT, PRIMARY KEY (a) NONCLUSTERED, UNIQUE KEY ub (b) GLOBAL) PARTITION BY HASH(a) PARTITIONS 2")
@@ -10079,6 +10169,10 @@ fn a_narrowed_global_index_lookup_filters_its_entries_in_the_store_like_go() {
 /// 8 sent in 4 store-batched RPCs), and the rows come back in index order.
 #[test]
 fn a_keep_order_global_index_lookup_reads_its_index_remotely_like_go() {
+    // The oracle is a Go tidb-server, whose `split-table` gives each
+    // partition its own Region (`setGlobalVars` sets
+    // `ddl.EnableSplitTableRegion`).
+    tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
     for (lookup_size, tasks, loops, table_side) in [
         (None, "num: 1,", "loops:3,", ["cop_task: {num: 2,", "max_distsql_concurrency: 2}", "num_rpc:2,"]),
         (Some(2), "num: 4,", "loops:5,", ["cop_task: {num: 8,", "store_batch_num: 4}", "num_rpc:4,"]),
@@ -10728,4 +10822,604 @@ fn order_by_null_constant_arithmetic_does_not_use_the_index_order() {
     session.run("set @p = 0").unwrap();
     assert_eq!(ids(&mut session, "execute s using @p"), ["1", "2", "3"]);
     assert_eq!(ids(&mut session, "select @@last_plan_from_cache"), ["1"]);
+}
+
+/// Go `TestPartialIndexInvalidTimestampRange` (2a6eaa16c20): a partial
+/// index whose predicate has an invalid TIMESTAMP bound is not proven
+/// implied by an unrelated range, since its range is only a superset; an
+/// exactly matching predicate still selects it.
+#[test]
+fn test_partial_index_invalid_timestamp_range() {
+    let mut tk = Session::new();
+    for sql in [
+        "set time_zone = 'UTC'",
+        "set sql_mode = 'ALLOW_INVALID_DATES'",
+        "create table t_invalid_timestamp (k int, ts timestamp, index idx(k) where ts < '0000-00-00 12:00:00')",
+        "insert into t_invalid_timestamp values (0, '0000-00-00 00:00:00'), (1, '2017-03-01 00:00:00')",
+    ] {
+        tk.run(sql).unwrap();
+    }
+    let rows = |tk: &mut Session, sql: &str| row_text(tk.run(sql));
+    assert_eq!(rows(&mut tk, "select k from t_invalid_timestamp ignore index (idx) where ts >= '2017-03-01'"), [["1"]]);
+    assert_eq!(rows(&mut tk, "select k from t_invalid_timestamp force index (idx) where ts >= '2017-03-01'"), [["1"]]);
+    let plan = format!("{:?}", rows(&mut tk, "explain select k from t_invalid_timestamp force index (idx) where ts >= '2017-03-01'"));
+    assert!(!plan.contains("index:idx"), "{plan}");
+
+    // Exact predicate matching remains valid even when its range is approximate.
+    assert_eq!(rows(&mut tk, "select k from t_invalid_timestamp force index (idx) where ts < '0000-00-00 12:00:00'"), [["0"]]);
+    let plan = format!("{:?}", rows(&mut tk, "explain select k from t_invalid_timestamp force index (idx) where ts < '0000-00-00 12:00:00'"));
+    assert!(plan.contains("index:idx"), "{plan}");
+}
+
+/// Go `TestInvalidTimestampRange` (2a6eaa16c20): a calendar-invalid date
+/// bound on a TIMESTAMP index column (near a DST transition, day zero, month
+/// zero, correlated or constant) answers through the index exactly what the
+/// table scan answers -- the range widens and the predicate stays a filter.
+#[test]
+fn test_invalid_timestamp_range() {
+    let rows = |session: &mut Session, sql: &str| {
+        let result = session.run(sql);
+        if let Err(error) = &result {
+            panic!("{sql}: {error:?}");
+        }
+        row_text(result)
+    };
+
+    // invalidDateNearDST
+    let mut tk = Session::new();
+    for sql in [
+        "set time_zone = 'Europe/London'",
+        "create table dst_range (k int, ts timestamp, index idx_ts(ts), index idx(k, ts))",
+        "insert into dst_range values (0, '2024-03-31 00:00:00'), (1, '2024-03-31 00:00:00'), (1, '2024-03-31 03:00:00')",
+    ] {
+        tk.run(sql).unwrap();
+    }
+    for mode in ["DEFAULT", "'ALLOW_INVALID_DATES'"] {
+        tk.run(&format!("set sql_mode = {mode}")).unwrap();
+        for bound in ["'2024-04-00'", "cast('2024-04-00' as datetime)", "'0000-00-00 00:00:00'"] {
+            for op in ["<", "<=", "=", "!=", ">=", ">"] {
+                let query = |hint: &str| format!("select ts from dst_range {hint} where k = 1 and ts {op} {bound} order by ts");
+                let expected = rows(&mut tk, &query("ignore index(idx_ts, idx)"));
+                if op == "<" && bound == "'2024-04-00'" {
+                    assert_eq!(expected, [["2024-03-31 00:00:00"], ["2024-03-31 03:00:00"]]);
+                }
+                for index in ["idx_ts", "idx"] {
+                    assert_eq!(rows(&mut tk, &query(&format!("force index({index})"))), expected, "{mode} {bound} {op} {index}");
+                }
+            }
+        }
+    }
+
+    // correlated
+    for zone in ["UTC", "+00:00", "+08:00", "America/Goose_Bay"] {
+        for index in ["index idx(ts)", "index idx(k,ts,n)", "primary key(k,ts,n) clustered"] {
+            let mut tk = Session::new();
+            for sql in [
+                "set sql_mode='ALLOW_INVALID_DATES'".to_owned(),
+                format!("set time_zone='{zone}'"),
+                "create table cor_outer(id int primary key, d datetime)".to_owned(),
+                "insert into cor_outer values (1,'2017-02-28'),(2,'2017-02-30'),(3,'2017-03-01'),(4,'2017-03-00'),(5,NULL),(6,'0000-00-00')".to_owned(),
+                format!("create table cor_inner(k int, ts timestamp(6), n int,{index})"),
+                "create table cor_plain(k int, ts timestamp(6), n int)".to_owned(),
+                "insert into cor_inner values (1,'2017-02-28',1),(1,'2017-03-01',1),(1,'2017-03-01',2),(2,'2017-03-01',1),(1,'0000-00-00',1)".to_owned(),
+                "insert into cor_plain select * from cor_inner".to_owned(),
+            ] {
+                tk.run(&sql).unwrap();
+            }
+            let hint = if index.starts_with("primary") { "primary" } else { "idx" };
+            if index == "index idx(k,ts,n)" {
+                for order in ["asc", "desc"] {
+                    let query = format!(
+                        "select o.id,(select /*+ NO_DECORRELATE() */ i.n from cor_inner i force index(idx) where i.k=1 and i.ts=o.d order by i.n {order} limit 1) from cor_outer o order by o.id"
+                    );
+                    let baseline = query.replace("cor_inner i force index(idx)", "cor_plain i");
+                    let third = if order == "desc" { "2" } else { "1" };
+                    let expected = [["1", "1"], ["2", "NULL"], ["3", third], ["4", "NULL"], ["5", "NULL"], ["6", "1"]];
+                    assert_eq!(rows(&mut tk, &baseline), expected, "{zone} {order} baseline");
+                    assert_eq!(rows(&mut tk, &query), expected, "{zone} {order}");
+                    let plan_rows = rows(&mut tk, &format!("explain format='brief' {query}"));
+                    let plan = format!("{plan_rows:?}");
+                    assert!(plan.contains("IndexRangeScan"), "{plan}");
+                    assert!(plan.contains("table:i, index:idx(k, ts, n)"), "{plan}");
+                    assert!(
+                        plan.contains("range: decided by [eq(test.cor_inner.k, 1) eq(test.cor_inner.ts, test.cor_outer.d)]"),
+                        "{plan}"
+                    );
+                    if order == "asc" {
+                        // ConstCols lets the scan provide n's order after the
+                        // two equality columns.
+                        assert!(!plan.contains("Sort") && !plan.contains("TopN"), "{plan}");
+                        for row in &plan_rows {
+                            if row[0].contains("IndexRangeScan") {
+                                assert!(format!("{row:?}").contains("keep order:true"), "{plan}");
+                            }
+                        }
+                    } else {
+                        assert!(plan.contains("TopN"), "{plan}");
+                        assert!(plan.contains("test.cor_inner.n:desc, offset:0, count:1"), "{plan}");
+                    }
+                }
+            }
+            for op in ["=", "<", "<=", ">", ">=", "!="] {
+                for body in ["count(*)", "min(i.ts)", "i.ts"] {
+                    let limit = if body == "i.ts" { " order by i.ts limit 1" } else { "" };
+                    let query = format!(
+                        "select o.id,(select /*+ NO_DECORRELATE() */ {body} from cor_inner i force index({hint}) where i.k=1 and i.ts {op} o.d and i.n=1{limit}) from cor_outer o order by o.id"
+                    );
+                    let baseline = query.replace(&format!("cor_inner i force index({hint})"), "cor_plain i");
+                    let expected = rows(&mut tk, &baseline);
+                    assert_eq!(rows(&mut tk, &query), expected, "{zone} {index} {op} {body}");
+                }
+            }
+        }
+    }
+
+    // constant bounds over several zones
+    for zone in ["UTC", "+00:00", "Etc/UTC", "+08:00", "-05:00", "America/New_York"] {
+        let mut tk = Session::new();
+        for sql in [
+            format!("set time_zone = '{zone}'"),
+            "set sql_mode = 'ALLOW_INVALID_DATES'".to_owned(),
+            "create table timestamp_range (k int, ts timestamp(6) null, index idx(k, ts), index ts_idx(ts))".to_owned(),
+            "insert into timestamp_range values (0, '2017-02-28 00:00:00'), (1, '2017-02-28 00:00:00'), \
+             (1, '2017-02-28 23:59:59.999999'), (1, '2017-03-01 00:00:00'), (1, '2017-03-02 00:00:00'), \
+             (2, '2017-03-01 00:00:00'), (1, '0000-00-00 00:00:00'), (1, null)".to_owned(),
+        ] {
+            tk.run(&sql).unwrap();
+        }
+        for bound in ["cast('2017-02-30' as date)", "cast('2017-03-00 12:00:00' as datetime)", "cast('2017-00-10' as date)"] {
+            for op in ["<", "<=", ">", ">=", "=", "!=", "<=>"] {
+                let query = |hint: &str| format!("select k, ts from timestamp_range {hint} where k = 1 and ts {op} {bound} order by k, ts");
+                let expected = rows(&mut tk, &query("ignore index (idx, ts_idx)"));
+                for idx in ["idx", "ts_idx"] {
+                    assert_eq!(rows(&mut tk, &query(&format!("force index ({idx})"))), expected, "{zone} {bound} {op} {idx}");
+                }
+            }
+        }
+        for predicate in [
+            "k = 1 and ts >= cast('2017-02-28' as datetime) and ts < cast('2017-02-30' as date)",
+            "k = 1 and ts >= cast('2017-02-30' as date) and ts < cast('2017-03-02' as datetime)",
+            "k = 1 and ts in (cast('2017-02-30' as date), cast('2017-03-01' as date))",
+            "k = 1 and (ts < cast('2017-02-30' as date) or ts >= cast('2017-03-02' as date))",
+            "(k = 1 and ts < cast('2017-02-30' as date)) or (k = 2 and ts >= cast('2017-03-00' as date))",
+        ] {
+            let query = |hint: &str| format!("select k, ts from timestamp_range {hint} where {predicate} order by k, ts");
+            let expected = rows(&mut tk, &query("ignore index (idx, ts_idx)"));
+            assert_eq!(rows(&mut tk, &query("force index (idx)")), expected, "{zone} {predicate}");
+        }
+    }
+}
+
+/// Go `TestCorColEqProvidesIndexOrder` (684ced8facb): an
+/// `index_col = correlated_col` access equality pins that column per
+/// execution, so the index columns after it satisfy an ORDER BY -- a Limit
+/// over an ordered scan replaces the TopN. A correlated range does not.
+#[test]
+fn test_cor_col_eq_provides_index_order() {
+    let mut tk = Session::new();
+    for sql in [
+        "create table tc (k1 bigint unsigned not null, k2 bigint unsigned not null, v int not null, \
+         primary key (k1, k2) clustered, key ik (k1, v, k2))",
+        "insert into tc values (1,10,1),(1,20,1),(2,30,1),(2,40,0),(3,50,0)",
+    ] {
+        tk.run(sql).unwrap();
+    }
+    // The operator name, task and operator info of each explain row.
+    let explain_of = |tk: &mut Session, sql: &str| -> Vec<String> {
+        row_text(tk.run(&format!("explain format='plan_tree' {sql}")))
+            .into_iter()
+            .map(|row| format!("{} {} {}", row[0], row[1], row[3]))
+            .collect()
+    };
+    let has_operator = |infos: &[String], substrs: &[&str]| {
+        infos.iter().any(|row| substrs.iter().all(|substr| row.contains(substr)))
+    };
+    // The subquery reads a single row from an ordered scan rather than
+    // sorting the whole matched range.
+    let require_early_stop_plan = |infos: &[String], scan_op: &str| {
+        assert!(has_operator(infos, &[scan_op, "keep order:true"]), "{scan_op} should keep order: {infos:?}");
+        assert!(has_operator(infos, &["Limit", "cop[tikv]", "count:1"]), "{infos:?}");
+        assert!(has_operator(infos, &["Limit", "root", "count:1"]), "{infos:?}");
+        assert!(!has_operator(infos, &["TopN"]), "the sort should be eliminated: {infos:?}");
+    };
+    let rows = |tk: &mut Session, sql: &str| row_text(tk.run(sql));
+
+    let min_over_pk = "select (select /*+ NO_DECORRELATE() */ min(t2.k2) from tc t2 use index (`primary`) \
+                       where t1.k1 = t2.k1) from tc t1";
+    require_early_stop_plan(&explain_of(&mut tk, min_over_pk), "TableRangeScan");
+    assert_eq!(rows(&mut tk, &format!("{min_over_pk} order by 1")), [["10"], ["10"], ["30"], ["30"], ["50"]]);
+
+    let min_over_idx = "select (select /*+ NO_DECORRELATE() */ min(t2.k2) from tc t2 use index (ik) \
+                        where t1.k1 = t2.k1 and t2.v = 1) from tc t1";
+    require_early_stop_plan(&explain_of(&mut tk, min_over_idx), "IndexRangeScan");
+    assert_eq!(rows(&mut tk, &format!("{min_over_idx} order by 1")), [["NULL"], ["10"], ["10"], ["30"], ["30"]]);
+
+    let limit_over_pk = "select (select /*+ NO_DECORRELATE() */ t2.k2 from tc t2 use index (`primary`) \
+                         where t1.k1 = t2.k1 order by t2.k2 limit 1) from tc t1";
+    require_early_stop_plan(&explain_of(&mut tk, limit_over_pk), "TableRangeScan");
+    assert_eq!(rows(&mut tk, &format!("{limit_over_pk} order by 1")), [["10"], ["10"], ["30"], ["30"], ["50"]]);
+
+    for sql in [
+        "create table tr (a int, b int, c int, d int, key idx (b, c, d))",
+        "insert into tr values (1,1,1,4),(2,1,2,3),(3,1,3,2),(4,2,1,1)",
+    ] {
+        tk.run(sql).unwrap();
+    }
+    let min_after_range = "select (select /*+ NO_DECORRELATE() */ min(t2.d) from tr t2 use index (idx) \
+                           where t2.b = t1.b and t2.c < t1.c) from tr t1";
+    let infos = explain_of(&mut tk, min_after_range);
+    assert!(has_operator(&infos, &["TopN"]), "a correlated range must not claim order on later columns: {infos:?}");
+    assert_eq!(rows(&mut tk, &format!("{min_after_range} order by 1")), [["NULL"], ["NULL"], ["3"], ["4"]]);
+}
+
+/// Go `TestPartialUniqueIndexDoesNotImplyGlobalUniqueness` (3045c5aad75): a
+/// partial unique index guarantees uniqueness only among the rows its
+/// condition admits, so it is no key of the relation -- not for DISTINCT or
+/// GROUP BY elimination, outer join elimination, max-one-row, or
+/// ONLY_FULL_GROUP_BY.
+#[test]
+fn test_partial_unique_index_does_not_imply_global_uniqueness() {
+    let mut tk = Session::new();
+    let rows = |tk: &mut Session, sql: &str| {
+        let result = tk.run(sql);
+        if let Err(error) = &result {
+            panic!("{sql}: {error:?}");
+        }
+        row_text(result)
+    };
+    let plan = |tk: &mut Session, sql: &str| format!("{:?}", rows(tk, &format!("explain format = 'plan_tree' {sql}")));
+    tk.run(
+        "create table partial_unique (id bigint primary key, domain varchar(253) not null, \
+         deleted_at datetime null, unique index uk_domain_active(domain) where deleted_at is null)",
+    )
+    .unwrap();
+    tk.run(
+        "insert into partial_unique values (1, 'example.com', null), (2, 'example.com', '2026-01-01'), \
+         (3, 'example.com', '2026-01-02'), (4, 'example.com', '2026-01-03')",
+    )
+    .unwrap();
+
+    assert_eq!(rows(&mut tk, "select count(distinct domain) from partial_unique"), [["1"]]);
+    assert!(plan(&mut tk, "select count(distinct domain) from partial_unique").contains("Agg"));
+    assert_eq!(rows(&mut tk, "select distinct domain from partial_unique"), [["example.com"]]);
+    assert!(plan(&mut tk, "select distinct domain from partial_unique").contains("Agg"));
+    assert_eq!(rows(&mut tk, "select domain, count(*) from partial_unique group by domain"), [["example.com", "4"]]);
+    assert!(plan(&mut tk, "select domain, count(*) from partial_unique group by domain").contains("Agg"));
+
+    tk.run("create table partial_outer (id bigint primary key, domain varchar(253) not null)").unwrap();
+    tk.run("insert into partial_outer values (1, 'example.com')").unwrap();
+    assert_eq!(
+        rows(
+            &mut tk,
+            "select o.id from partial_outer o left join partial_unique i on o.domain = i.domain and i.deleted_at is not null"
+        ),
+        [["1"], ["1"], ["1"]]
+    );
+    let error = tk
+        .run("select (select i.id from partial_unique i where i.domain = o.domain and i.deleted_at is not null) from partial_outer o")
+        .unwrap_err()
+        .to_mysql_error();
+    assert_eq!((error.code, error.message.as_str()), (1242, "Subquery returns more than 1 row"));
+    assert_eq!(
+        rows(
+            &mut tk,
+            "select o.id from partial_outer o left join partial_unique i on o.domain = i.domain order by o.id limit 2 offset 1"
+        ),
+        [["1"], ["1"]]
+    );
+
+    tk.run("set @@session.sql_mode = 'ONLY_FULL_GROUP_BY'").unwrap();
+    for enabled in ["off", "on"] {
+        tk.run(&format!("set @@session.tidb_enable_new_only_full_group_by_check = {enabled}")).unwrap();
+        let error = tk.run("select domain, id from partial_unique group by domain").unwrap_err().to_mysql_error();
+        assert_eq!(error.code, 1055, "{enabled}: {}", error.message);
+    }
+
+    assert!(plan(
+        &mut tk,
+        "select * from partial_unique use index(uk_domain_active) where domain = 'example.com' and deleted_at is null"
+    )
+    .contains("uk_domain_active"));
+    assert_eq!(
+        rows(&mut tk, "select id from partial_unique use index(uk_domain_active) where domain = 'example.com' and deleted_at is null"),
+        [["1"]]
+    );
+    assert!(!plan(&mut tk, "select * from partial_unique use index(uk_domain_active) where domain = 'example.com'")
+        .contains("uk_domain_active"));
+    assert_eq!(
+        rows(&mut tk, "select id from partial_unique use index(uk_domain_active) where domain = 'example.com' order by id"),
+        [["1"], ["2"], ["3"], ["4"]]
+    );
+
+    tk.run("create table partial_composite (a int null, b int not null, c int, unique index uk_ab_active(a, b) where c = 1)").unwrap();
+    tk.run("insert into partial_composite values (1, 1, 1), (1, 1, 2), (1, 1, 3), (null, 1, 1), (null, 1, 2)").unwrap();
+    assert_eq!(
+        rows(&mut tk, "select a, b, count(*) from partial_composite group by a, b order by a"),
+        [["NULL", "1", "2"], ["1", "1", "3"]]
+    );
+    assert_eq!(
+        rows(&mut tk, "select a, b, count(*) from partial_composite where a is not null group by a, b"),
+        [["1", "1", "3"]]
+    );
+
+    tk.run("create table regular_keys (id int primary key, a int not null unique, payload int)").unwrap();
+    tk.run("insert into regular_keys values (1, 10, 100), (2, 20, 200)").unwrap();
+    for enabled in ["off", "on"] {
+        tk.run(&format!("set @@session.tidb_enable_new_only_full_group_by_check = {enabled}")).unwrap();
+        assert_eq!(rows(&mut tk, "select a, payload from regular_keys group by a order by a"), [["10", "100"], ["20", "200"]]);
+        assert_eq!(rows(&mut tk, "select id, payload from regular_keys group by id order by id"), [["1", "100"], ["2", "200"]]);
+    }
+}
+
+/// Go `TestNaturalJoinWithCorrelatedSubquery`'s "nested filtering apply"
+/// (e343a53e558): a true Selection over a chain of Applies is pruned only
+/// when every Apply in the chain is an outer join; a filtering (semi) Apply
+/// below keeps the chain.
+#[test]
+fn test_nested_filtering_apply_is_not_pruned() {
+    let mut tk = Session::new();
+    let rows = |tk: &mut Session, sql: &str| {
+        let result = tk.run(sql);
+        if let Err(error) = &result {
+            panic!("{sql}: {error:?}");
+        }
+        row_text(result)
+    };
+    tk.run("create table t(c1 int, c2 int)").unwrap();
+    tk.run("insert into t values(null,null),(-7,null)").unwrap();
+    let predicate = "(o.c2 in(select i.c1 from t i where o.c1 is not null)) and ((o.c1 in(select 1 from t)) or true)";
+    assert!(rows(&mut tk, &format!("select o.c2 from t o where {predicate}")).is_empty());
+    assert_eq!(
+        rows(&mut tk, &format!("select o.c2 from t o where not({predicate}) or ({predicate}) is null")),
+        [["NULL"], ["NULL"]]
+    );
+    tk.run("insert into t values(1,1)").unwrap();
+    assert_eq!(rows(&mut tk, &format!("select o.c2 from t o where {predicate}")), [["1"]]);
+    for (condition, count) in [
+        ("exists(select 1 from t i where i.c1=o.c1)", "2"),
+        ("not exists(select 1 from t i where i.c1=o.c1)", "1"),
+        ("o.c2 not in(select i.c1 from t i where o.c1 is not null)", "1"),
+    ] {
+        assert_eq!(
+            rows(&mut tk, &format!("select count(*) from t o where ({condition}) and ((o.c1 in(select 1 from t)) or true)")),
+            [[count]],
+            "{condition}"
+        );
+    }
+}
+
+/// Go `TestRuleAggElimination4Join`'s rows from d8f573642c6: a binary unique key
+/// admits both 'A' and 'a', and a case-insensitive join matches both to the
+/// same l.id, so the join keeps no key from r's side -- COUNT(*) counts both
+/// matches in either inner join order and when l is the preserved side.
+#[test]
+fn test_rule_agg_elimination_4_join_collation() {
+    let mut tk = Session::new();
+    tk.run("create table l (id int primary key, s varchar(10) collate utf8mb4_general_ci)").unwrap();
+    tk.run("create table r (s varchar(10) collate utf8mb4_bin not null unique)").unwrap();
+    tk.run("insert into l values (1, 'a')").unwrap();
+    tk.run("insert into r values ('A'), ('a')").unwrap();
+    for sql in [
+        "select l.id, count(*) from l join r on l.s collate utf8mb4_general_ci = r.s group by l.id",
+        "select l.id, count(*) from r join l on r.s = l.s collate utf8mb4_general_ci group by l.id",
+        "select l.id, count(*) from l left join r on l.s collate utf8mb4_general_ci = r.s group by l.id",
+    ] {
+        assert_eq!(row_text(tk.run(sql)), [["1", "2"]], "{sql}");
+    }
+}
+
+/// Go `TestUnionAllCorrelatedQuantifiedPredicate` (2b2fddf8b68): a
+/// correlated quantified predicate over a UNION ALL view plans and answers
+/// (Go's UNION ALL FD set had a nil expression map).
+#[test]
+fn test_union_all_correlated_quantified_predicate() {
+    let mut tk = Session::new();
+    let rows = |tk: &mut Session, sql: &str| {
+        let result = tk.run(sql);
+        if let Err(error) = &result {
+            panic!("{sql}: {error:?}");
+        }
+        row_text(result)
+    };
+    tk.run("create table t_union_fd (id bigint)").unwrap();
+    tk.run("create view v_union_fd as select * from t_union_fd union all select * from t_union_fd").unwrap();
+    let query = "select 1 from v_union_fd as t1 where (t1.id < all (select 1)) in (select t1.id)";
+    assert!(rows(&mut tk, query).is_empty());
+    rows(&mut tk, &format!("explain {query}"));
+    let corr_all_query = "select t1.id from v_union_fd as t1 where t1.id <= all (select t1.id)";
+    assert!(rows(&mut tk, corr_all_query).is_empty());
+    rows(&mut tk, &format!("explain {corr_all_query}"));
+    tk.run("insert into t_union_fd values (null), (-1), (0), (1), (2)").unwrap();
+    assert!(rows(&mut tk, query).is_empty());
+    assert_eq!(
+        rows(&mut tk, "select t1.id from v_union_fd as t1 where (t1.id <= all (select 1)) in (select t1.id)"),
+        [["1"], ["1"]]
+    );
+    let mut sorted = rows(&mut tk, corr_all_query);
+    sorted.sort();
+    assert_eq!(sorted, [["-1"], ["-1"], ["0"], ["0"], ["1"], ["1"], ["2"], ["2"]]);
+}
+
+/// Go `TestUnionStringCastLength` (3a3d5ef359b): a pure NULL branch makes the
+/// union nullable without changing its value type, and one branch's CAST
+/// does not narrow the shared UNION type or the other branches' casts.
+#[test]
+fn test_union_string_cast_length() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table union_text(v longtext)");
+    tk.must_query("select 2 in (select 5 union select null)").check(["<nil>"]);
+    tk.must_query("select 2 in (select null union select 5)").check(["<nil>"]);
+    tk.must_exec("create view nullable_union as select 'a' c union all select null");
+    tk.must_query("show fields from nullable_union").check(["c varchar(1) YES  <nil> "]);
+    tk.must_exec("drop view nullable_union");
+    tk.must_exec("create view nullable_union as select null c union select 'a'");
+    tk.must_query("show fields from nullable_union").check(["c varchar(1) YES  <nil> "]);
+    tk.must_exec("drop view nullable_union");
+    tk.must_exec("insert into union_text values(repeat('z',1592)),(repeat('界',600)),(null)");
+    tk.must_query("select 2 in (select 5 union select null) from union_text").check(["<nil>", "<nil>", "<nil>"]);
+    let short = "select cast('q' as char(255)) as v where false";
+    let text = "select v from union_text";
+    let numeric = "select cast(10 as double)*cast(10 as double) as v where false";
+    let z = "z".repeat(1592);
+    let jie = "界".repeat(600);
+    for sql in [
+        format!("{short} union all {text} union all {numeric}"),
+        format!("{numeric} union all {short} union all {text}"),
+        format!("({short} union all {text}) union all {numeric}"),
+    ] {
+        // Go `tk.Exec(sql)` and `rs.Fields()`.
+        let (result, error) = tk.exec_rs(&sql);
+        assert!(error.is_none(), "{sql}: {error:?}");
+        let field_type = &result.fields()[0].field_type;
+        let flen = field_type.flen.map_or_else(
+            || tidb_mysql::util::default_field_length_and_decimal(field_type.code.mysql_type()).0,
+            i64::from,
+        );
+        assert!(flen >= 1592, "{sql}: flen {flen}");
+        result.sort().check(["<nil>", z.as_str(), jie.as_str()]);
+    }
+    tk.must_query(
+        "select char_length(v) from (select cast('q' as char(255)) v where false union all select repeat('z',1592) \
+         union all select cast(10 as double)*cast(10 as double) where false)u",
+    )
+    .check(["1592"]);
+}
+
+/// Go `TestIndexJoin...`'s "prefix index inner aggregation" (710e9404923):
+/// an ordered parent (StreamAgg over a semi join's probe) does not take an
+/// index-join probe that cannot keep order, so the answers stay complete.
+#[test]
+fn test_prefix_index_inner_aggregation() {
+    let mut tk = Session::new();
+    for (column_type, index_column) in [("blob(54)", "c0(58)"), ("blob(54)", "c0(11)"), ("varbinary(54)", "c0")] {
+        for sql in [
+            format!("create table t0(c0 {column_type} not null)"),
+            format!("create table t1(c0 {column_type} not null)"),
+            "insert into t0 values (unhex('')),(unhex('')),(unhex('302E36313136373338343339313134343736')),(unhex('2D5E097B69')),(unhex('2D31353234393434393733')),(unhex('3147')),(unhex('')),(unhex('534A4959EC92A54F5075'))".to_owned(),
+            format!("insert into t1 values {}('-1524944973')", "(''),".repeat(32)),
+            format!("create index i0 on t0({index_column})"),
+            "analyze table t0,t1".to_owned(),
+            "drop stats t0".to_owned(),
+            "drop stats t1".to_owned(),
+        ] {
+            tk.run(&sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        }
+        let mut expected = vec![vec![String::new()]; 33];
+        expected[32] = vec!["-1524944973".to_owned()];
+        expected.sort();
+        for sql in [
+            "select t1.c0 from t1 where t1.c0 in (select t0.c0 from t0)",
+            "select ref0 from (select t1.c0 as ref0,t1.c0 in (select t0.c0 from t0) as ref1 from t1) s where ref1",
+        ] {
+            let mut got = row_text(tk.run(sql));
+            got.sort();
+            assert_eq!(got, expected, "{column_type} {index_column}: {sql}");
+        }
+        tk.run("drop table t0,t1").unwrap();
+    }
+}
+
+/// Go master `partialindex.test`'s index-join cases (b7806e885b0, issue
+/// 69524): a partial index whose predicate the join implies serves an
+/// IndexJoin probe -- inner and left outer equality joins on `idx1(a) where
+/// a is not null` -- while one the join does not imply (`idx2(b) where b >
+/// 2`) or a NULL-safe equality leaves a HashJoin.
+#[test]
+fn partial_indexes_serve_index_join_probes_their_predicate_admits() {
+    let mut session = Session::new();
+    for sql in [
+        "create table t (a int, b int, c int, index idx1(a) where a is not null, index idx2(b) where b > 2, unique index idx3(c) where b > 10)",
+        "create table tt (a int, b int, c int, index idx1(a), index idx2(b), unique index idx3(c))",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let plan = |session: &mut Session, sql: &str| -> Vec<String> {
+        row_text(session.run(&format!("explain format='plan_tree' {sql}")))
+            .into_iter()
+            .map(|row| format!("{} {}", row[0], row[2]))
+            .collect()
+    };
+    assert_eq!(
+        plan(&mut session, "select /*+ inl_join(t2) */ t1.a, t2.b from t t1, t t2 where t1.a=t2.b"),
+        [
+            "HashJoin ",
+            "├─TableReader(Build) ",
+            "│ └─Selection ",
+            "│   └─TableFullScan table:t2",
+            "└─IndexReader(Probe) ",
+            "  └─IndexFullScan table:t1, index:idx1(a)",
+        ]
+    );
+    assert_eq!(
+        plan(&mut session, "select /*+ inl_join(t2) */ t1.a, t2.b from tt t1, tt t2 where t1.a=t2.b"),
+        [
+            "IndexJoin ",
+            "├─IndexReader(Build) ",
+            "│ └─IndexFullScan table:t1, index:idx1(a)",
+            "└─IndexReader(Probe) ",
+            "  └─Selection ",
+            "    └─IndexRangeScan table:t2, index:idx2(b)",
+        ]
+    );
+    session.run("insert into t values (1, 100, 10), (2, 200, 20), (null, 999, 30)").unwrap();
+    let join_probe = |join: &str| {
+        vec![
+            "Projection ".to_owned(),
+            "└─Sort ".to_owned(),
+            format!("  └─{join} "),
+            "    ├─TableReader(Build) ".to_owned(),
+        ]
+    };
+    let inner = plan(
+        &mut session,
+        "select /*+ inl_join(t2) */ t1.a, t1.b, t2.a from t t1 join t t2 on t1.a = t2.a order by t1.c",
+    );
+    assert_eq!(inner[..4], join_probe("IndexJoin")[..]);
+    assert_eq!(inner.last().unwrap(), "        └─IndexRangeScan table:t2, index:idx1(a)");
+    assert_eq!(
+        row_text(session.run("select /*+ inl_join(t2) */ t1.a, t1.b, t2.a from t t1 join t t2 on t1.a = t2.a order by t1.c")),
+        vec![vec!["1", "100", "1"], vec!["2", "200", "2"]]
+    );
+    let left = plan(
+        &mut session,
+        "select /*+ inl_join(t2) */ t1.a, t1.b, t2.a from t t1 left join t t2 on t1.a = t2.a order by t1.c",
+    );
+    assert_eq!(left[..4], join_probe("IndexJoin")[..]);
+    assert_eq!(left.last().unwrap(), "        └─IndexRangeScan table:t2, index:idx1(a)");
+    assert_eq!(
+        row_text(session.run("select /*+ inl_join(t2) */ t1.a, t1.b, t2.a from t t1 left join t t2 on t1.a = t2.a order by t1.c")),
+        vec![vec!["1", "100", "1"], vec!["2", "200", "2"], vec!["NULL", "999", "NULL"]]
+    );
+    let null_safe = plan(
+        &mut session,
+        "select /*+ inl_join(t2) */ t1.a, t1.b, t2.a from t t1 join t t2 on t1.a <=> t2.a order by t1.c, t2.a",
+    );
+    assert_eq!(null_safe[..4], join_probe("HashJoin")[..]);
+    assert_eq!(
+        row_text(session.run("select /*+ inl_join(t2) */ t1.a, t1.b, t2.a from t t1 join t t2 on t1.a <=> t2.a order by t1.c, t2.a")),
+        vec![vec!["1", "100", "1"], vec!["2", "200", "2"], vec!["NULL", "999", "NULL"]]
+    );
+}
+
+/// Go master `TestPartialIndexWithPlanCache`'s issue 69524 tail
+/// (`casetest/index/index_test.go`, b7806e885b0): a prepared INL_JOIN probing
+/// a partial index answers each parameter and is served from the plan cache.
+#[test]
+fn a_prepared_partial_index_join_reuses_its_cached_plan() {
+    let mut session = Session::new();
+    for sql in [
+        "create table pi_pc_outer(a int, b int)",
+        "create table pi_pc_inner(a int, b int, index idx_a(a) where a is not null)",
+        "insert into pi_pc_outer values (1, 10), (2, 20), (null, 30), (3, 40)",
+        "insert into pi_pc_inner values (1, 100), (2, 200), (null, 999), (3, 300)",
+        "prepare stmt from 'select /* issue:69524 */ /*+ INL_JOIN(pi_pc_inner) */ pi_pc_outer.a, pi_pc_inner.b from pi_pc_outer join pi_pc_inner on pi_pc_outer.a = pi_pc_inner.a where pi_pc_inner.a = ? order by pi_pc_outer.b'",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (value, expected) in [("1", ["1", "100"]), ("2", ["2", "200"]), ("3", ["3", "300"])] {
+        session.run(&format!("set @a = {value}")).unwrap();
+        assert_eq!(row_text(session.run("execute stmt using @a")), vec![expected.to_vec()]);
+    }
+    assert_eq!(row_text(session.run("select @@last_plan_from_cache")), vec![vec!["1"]]);
 }

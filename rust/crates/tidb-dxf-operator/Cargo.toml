@@ -15,4 +15,5 @@ crossbeam-channel = "0.5"
 tidb-resourcemanager = { path = "../tidb-resourcemanager" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 regex = "1"

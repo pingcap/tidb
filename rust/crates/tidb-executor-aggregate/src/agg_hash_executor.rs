@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use tidb_goruntime::goroutine::GiveBack;
 use crossbeam_channel::{bounded, select, Receiver, Sender};
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
@@ -80,6 +81,11 @@ struct ParallelExec<C: Columns + Send + Sync + 'static> {
     final_output_ch: Receiver<AfFinalResult>,
     /// The workers and the fetcher's ends, started by the first `Next`.
     pending: Option<PendingWorkers<C>>,
+    /// The child while the fetcher owns it: Go's `fetchChildData` calls
+    /// `exec.Next(e.Children(0))` and the executor does not touch the child
+    /// until `Close` has drained `finalOutputCh`, which closes only after
+    /// the fetcher ends. The fetcher gives it back when it ends.
+    child_back: Option<Receiver<Box<dyn Executor>>>,
 }
 
 struct PendingWorkers<C: Columns + Send + Sync + 'static> {
@@ -96,7 +102,9 @@ struct PendingWorkers<C: Columns + Send + Sync + 'static> {
 /// Go `HashAggExec`.
 pub struct HashAggExec<C: Columns + Send + Sync + 'static> {
     meta: ExecutorMeta,
-    child: Arc<Mutex<Box<dyn Executor>>>,
+    /// `None` while the parallel path's fetcher owns it
+    /// ([`ParallelExec::child_back`]).
+    child: Option<Box<dyn Executor>>,
     child_schema: Schema,
     child_field_types: Vec<FieldType>,
     ctx: Arc<C>,
@@ -160,7 +168,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let mem_tracker = memory.operator_tracker(meta.id());
         Self {
             meta,
-            child: Arc::new(Mutex::new(child)),
+            child: Some(child),
             child_schema,
             child_field_types,
             ctx: Arc::new(ctx),
@@ -208,8 +216,8 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         self.runtime_stats = source.map(|source| (source, plan_id));
     }
 
-    fn stmt_child(&self) -> std::sync::MutexGuard<'_, Box<dyn Executor>> {
-        self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn stmt_child(&mut self) -> &mut Box<dyn Executor> {
+        self.child.as_mut().expect("the executor owns its child outside the parallel run")
     }
 
     /// Go `OpenSelf`: the executor opened over its already open child
@@ -224,22 +232,23 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             self.mem_tracker.attach_to(self.memory.stmt_tracker());
         }
         if self.is_unparallel_exec {
-            self.init_for_unparallel_exec();
+            self.init_for_unparallel_exec()?;
             return Ok(());
         }
         self.init_for_parallel_exec()
     }
 
     /// Go `initForUnparallelExec`.
-    fn init_for_unparallel_exec(&mut self) {
+    fn init_for_unparallel_exec(&mut self) -> Result<(), ExecError> {
         let (group_set, set_size) = StringSetWithMemoryUsage::new(std::iter::empty::<GoString>());
         self.group_set = group_set;
         self.partial_result_map = new_agg_partial_result_mapper();
-        self.mem_tracker.consume(self.partial_result_map.bytes() as i64 + set_size);
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
+        self.mem_tracker.consume(self.partial_result_map.bytes() as i64 + set_size)?;
         self.group_key_buffer = GroupKeys::new();
         let child_result = self.stmt_child().new_chunk();
         self.child_result = child_result;
-        self.mem_tracker.consume(self.child_result.memory_usage());
+        self.mem_tracker.consume(self.child_result.memory_usage())?;
 
         self.offset_of_spilled_chks = 0;
         self.num_of_spilled_chks = 0;
@@ -258,6 +267,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             self.spill_action = Some(action);
         }
         self.data_in_disk = Some(data_in_disk);
+        Ok(())
     }
 
     /// Go `initForParallelExec`, `initPartialWorkers` and `initFinalWorkers`.
@@ -316,13 +326,15 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         self.spill_helper = Some(Arc::clone(&spill_helper));
 
         // Go `initRuntimeStats`.
-        self.stats = self.runtime_stats.as_ref().map(|_| Arc::new(HashAggRuntimeStats::new(partial_concurrency, final_concurrency)));
+        // Go appends each worker's stats here, on Open's goroutine; they are
+        // shared once Open is done.
+        let mut stats = self.runtime_stats.as_ref().map(|_| HashAggRuntimeStats::new(partial_concurrency, final_concurrency));
 
         let max_chunk_size = self.meta.max_chunk_size();
         let mut mem_usage = 0;
         let mut partial_workers = Vec::with_capacity(partial_concurrency);
         let mut partial_states = Vec::with_capacity(partial_concurrency);
-        for (sender, receiver) in &partial_input {
+        for (id_for_test, (sender, receiver)) in partial_input.iter().enumerate() {
             let mut partial_results_map = Vec::with_capacity(final_concurrency);
             let mut sz = 0;
             for _ in 0..final_concurrency {
@@ -331,7 +343,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 partial_results_map.push(r);
             }
             let mut base = BaseHashAggWorker::new(finish_rx.clone(), Arc::clone(&self.partial_agg_funcs), max_chunk_size, Arc::clone(&self.mem_tracker));
-            base.stats = self.stats.as_ref().map(|stats| stats.partial_worker());
+            base.stats = stats.as_mut().map(HashAggRuntimeStats::partial_worker);
             // Go `e.NewChunkWithCapacity(e.Children(0).RetFieldTypes(), 0,
             // e.MaxChunkSize())`: the executor's `AllocPool`.
             let chk = self.meta.new_chunk_with_capacity(&self.child_field_types, 0, max_chunk_size);
@@ -345,6 +357,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 inflight_chunk_sync: Arc::clone(&inflight_chunk_sync),
                 input_closed: false,
                 holding_inflight: false,
+                id_for_test,
                 base,
                 ctx: Arc::clone(&self.ctx),
                 input_ch: receiver.clone(),
@@ -358,21 +371,24 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             };
             worker.partial_result_num_in_row = worker.base.get_partial_result_slice_len_consider_byte_align();
             // There is a bucket in each empty mapper.
-            self.mem_tracker.consume(sz);
+            tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
+            );
+            self.mem_tracker.consume(sz)?;
             let input = HashAggInput { chk: Chunk::new(&self.child_field_types, 0, max_chunk_size), give_back_ch: sender.clone() };
             mem_usage += input.chk.memory_usage();
             input_sender.send(input).expect("inputCh holds one input per partial worker");
             partial_workers.push(worker);
         }
-        self.mem_tracker.consume(mem_usage);
+        self.mem_tracker.consume(mem_usage)?;
 
         let mut final_workers = Vec::with_capacity(final_concurrency);
         for (_, receiver) in &partial_output {
             let mut base = BaseHashAggWorker::new(finish_rx.clone(), Arc::clone(&self.final_agg_funcs), max_chunk_size, Arc::clone(&self.mem_tracker));
-            base.stats = self.stats.as_ref().map(|stats| stats.final_worker());
+            base.stats = stats.as_mut().map(HashAggRuntimeStats::final_worker);
             let partial_result_map = new_agg_partial_result_mapper();
             // There is a bucket in the empty mapper.
-            self.mem_tracker.consume(partial_result_map.bytes() as i64);
+            self.mem_tracker.consume(partial_result_map.bytes() as i64)?;
             let (holder_sender, holder_receiver) = bounded(1);
             holder_sender.send(Chunk::new(self.meta.ret_field_types(), 0, max_chunk_size)).expect("an empty holder channel");
             final_workers.push(HashAggFinalWorker {
@@ -400,7 +416,9 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 partial_states,
                 inflight_chunk_sync,
             }),
+            child_back: None,
         });
+        self.stats = stats.map(Arc::new);
         self.parallel_exec_valid = true;
         self.executed = false;
         Ok(())
@@ -416,8 +434,20 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let spill_helper = Arc::clone(self.spill_helper.as_ref().expect("the parallel path has its spill helper"));
 
         // Go `fetchChildData`.
+        let (child_tx, child_rx) = bounded::<Box<dyn Executor>>(1);
+        if let Some(parallel) = self.parallel.as_mut() {
+            parallel.child_back = Some(child_rx);
+        }
+        // The fetcher's hold on the child: however the fetcher ends, the
+        // child goes back.
+        let fetcher_child = GiveBack::new(
+            self.child.take().expect("the executor owns its child before the parallel run"),
+            move |child| {
+                let _ = child_tx.send(child);
+            },
+        );
         let fetcher = {
-            let child = Arc::clone(&self.child);
+            let mut fetcher_child = fetcher_child;
             let mem_tracker = Arc::clone(&self.mem_tracker);
             let finish_rx = finish_rx.clone();
             let input_ch = input_ch.clone();
@@ -442,7 +472,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                         .map(|state| {
                             let (state, agg_funcs, spill_helper, mem_tracker, final_output_sender) =
                                 (Arc::clone(state), Arc::clone(&agg_funcs), Arc::clone(&spill_helper), Arc::clone(&mem_tracker), final_output_sender.clone());
-                            std::thread::spawn(move || {
+                            tidb_goruntime::goroutine::spawn(move || {
                                 let output = final_output_sender.clone();
                                 recover_hash_agg(&output, || {
                                     let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -473,22 +503,30 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                         },
                     };
                     let m_size = input.chk.memory_usage();
-                    let result = child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next(&mut input.chk);
+                    let result = fetcher_child.get_mut().next(&mut input.chk);
                     if let Err(error) = result {
                         let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
-                        mem_tracker.consume(-m_size);
+                        let _ = mem_tracker.consume(-m_size);
                         break;
                     }
                     if input.chk.num_rows() == 0 {
-                        mem_tracker.consume(-m_size);
+                        let _ = mem_tracker.consume(-m_size);
                         break;
                     }
-                    mem_tracker.consume(input.chk.memory_usage() - m_size);
+                    tidb_failpoint::eval(
+                        "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
+                    );
+                    // Go `recoveryHashAgg`: a kill met here is the fetcher's
+                    // error on `finalOutputCh`.
+                    if let Err(stop) = mem_tracker.consume(input.chk.memory_usage() - m_size) {
+                        let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(stop.into()), give_back_ch: None });
+                        break;
+                    }
                     inflight_chunk_sync.add();
                     let _ = input.give_back_ch.send(Some(input.chk));
                     // Go `spillIfNeed`.
                     if spill_helper.check_error() {
-                        mem_tracker.consume(-m_size);
+                        let _ = mem_tracker.consume(-m_size);
                         break;
                     }
                     if spill_helper.check_need_spill() {
@@ -519,13 +557,13 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 }
             }
         };
-        std::thread::spawn(fetcher);
+        tidb_goruntime::goroutine::spawn(fetcher);
 
         let partial_wait_group = WaitGroup::new(partial_workers.len());
         let partial_start = Instant::now();
         for worker in partial_workers {
             let wait_group = Arc::clone(&partial_wait_group);
-            std::thread::spawn(move || {
+            tidb_goruntime::goroutine::spawn(move || {
                 worker.run();
                 wait_group.done();
             });
@@ -536,10 +574,10 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             let wait_group = Arc::clone(&partial_wait_group);
             let mem_tracker = Arc::clone(&self.mem_tracker);
             let stats = self.stats.clone();
-            std::thread::spawn(move || {
+            tidb_goruntime::goroutine::spawn(move || {
                 wait_group.wait();
                 while let Ok(input) = input_ch.try_recv() {
-                    mem_tracker.consume(-input.chk.memory_usage());
+                    let _ = mem_tracker.consume(-input.chk.memory_usage());
                 }
                 if let Some(stats) = stats {
                     stats.add_partial_wall_time(partial_start);
@@ -552,7 +590,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         for worker in final_workers {
             let wait_group = Arc::clone(&final_wait_group);
             let partial_wait_group = Arc::clone(&partial_wait_group);
-            std::thread::spawn(move || {
+            tidb_goruntime::goroutine::spawn(move || {
                 // Go: a final worker starts once every partial worker ends.
                 partial_wait_group.wait();
                 worker.run();
@@ -561,7 +599,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         }
         if let Some(stats) = self.stats.clone() {
             let wait_group = Arc::clone(&final_wait_group);
-            std::thread::spawn(move || {
+            tidb_goruntime::goroutine::spawn(move || {
                 wait_group.wait();
                 stats.add_final_wall_time(final_start);
             });
@@ -575,6 +613,16 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             self.prepared = true;
             self.prepare_4_parallel_exec();
         }
+        let mut injected = Ok(());
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/aggregate/parallelHashAggError",
+            |value| {
+                if value.bool() {
+                    injected = Err(ExecError::internal("HashAggExec.parallelExec error"));
+                }
+            },
+        );
+        injected?;
         if self.executed {
             return Ok(());
         }
@@ -616,7 +664,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 // Return the groups in first-seen order, not the set's.
                 while self.cursor_4_group_key < self.group_keys.len() {
                     let group_key = self.group_keys[self.cursor_4_group_key].clone();
-                    self.get_partial_results(&group_key);
+                    self.get_partial_results(&group_key)?;
                     if self.partial_agg_funcs.is_empty() {
                         chk.set_num_virtual_rows(chk.num_rows() + 1);
                     }
@@ -638,7 +686,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             if self.group_set.is_empty() && self.group_by_items.is_empty() {
                 // No group by and no data: one empty group (`select
                 // count(c) from t` answers [0]).
-                self.mem_tracker.consume(self.group_set.insert(GoString::default()));
+                self.mem_tracker.consume(self.group_set.insert(GoString::default()))?;
                 self.group_keys.push(GoString::default());
             }
             self.prepared = true;
@@ -657,7 +705,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         // No data spills again: every row is processed.
         self.executed = self.num_of_spilled_chks == num_chunks;
         self.num_of_spilled_chks = num_chunks;
-        self.mem_tracker.replace_bytes_used(set_size);
+        let _ = self.mem_tracker.replace_bytes_used(set_size);
         self.in_spill_mode.store(false, SeqCst);
     }
 
@@ -678,7 +726,19 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         loop {
             let m_size = self.child_result.memory_usage();
             self.get_next_chunk()?;
-            self.mem_tracker.consume(self.child_result.memory_usage() - m_size);
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
+            self.mem_tracker.consume(self.child_result.memory_usage() - m_size)?;
+
+            let mut injected = Ok(());
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/aggregate/unparallelHashAggError",
+                |value| {
+                    if value.bool() {
+                        injected = Err(ExecError::internal("HashAggExec.unparallelExec error"));
+                    }
+                },
+            );
+            injected?;
 
             // No more data.
             if self.child_result.num_rows() == 0 {
@@ -700,7 +760,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                     all_mem_delta += self.group_set.insert(group_key.clone());
                     self.group_keys.push(group_key.clone());
                 }
-                self.get_partial_results(&group_key);
+                self.get_partial_results(&group_key)?;
                 let rows = [self.child_result.get_row(j)];
                 let partial_results = self.partial_result_map.get_mut(&group_key).expect("the group's results exist");
                 for (af, partial_result) in self.partial_agg_funcs.iter().zip(partial_results.iter_mut()) {
@@ -714,7 +774,10 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 self.child_result.set_sel(Some(sel));
                 self.spill_unprocessed_data(is_full_chk)?;
             }
-            self.mem_tracker.consume(all_mem_delta);
+            tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
+            );
+            self.mem_tracker.consume(all_mem_delta)?;
         }
     }
 
@@ -739,8 +802,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
     fn get_next_chunk(&mut self) -> Result<(), ExecError> {
         self.child_result.reset();
         if !self.is_child_drained {
-            let child = Arc::clone(&self.child);
-            child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next(&mut self.child_result)?;
+            self.child.as_mut().expect("the serial path owns its child").next(&mut self.child_result)?;
             if self.child_result.num_rows() != 0 {
                 return Ok(());
             }
@@ -756,9 +818,9 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
 
     /// Go `getPartialResults`: the group's partial results, allocated the
     /// first time the group appears.
-    fn get_partial_results(&mut self, group_key: &GoString) {
+    fn get_partial_results(&mut self, group_key: &GoString) -> Result<(), ExecError> {
         if self.partial_result_map.contains_key(group_key) {
-            return;
+            return Ok(());
         }
         let mut all_mem_delta = 0;
         let mut partial_results: Vec<PartialResult> = Vec::with_capacity(self.partial_agg_funcs.len());
@@ -770,9 +832,11 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let delta_bytes = self.partial_result_map.set(group_key.clone(), partial_results);
         all_mem_delta += group_key.len() as i64;
         if delta_bytes > 0 {
-            self.mem_tracker.consume(delta_bytes);
+            self.mem_tracker.consume(delta_bytes)?;
         }
-        self.mem_tracker.consume(all_mem_delta);
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
+        self.mem_tracker.consume(all_mem_delta)?;
+        Ok(())
     }
 }
 
@@ -782,6 +846,13 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
     }
 
     fn open(&mut self) -> Result<(), ExecError> {
+        let mut injected = Ok(());
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/aggregate/mockHashAggExecBaseExecutorOpenReturnedError", |value| {
+            if value.as_bool() == Some(true) {
+                injected = Err(ExecError::internal("mock HashAggExec.baseExecutor.Open returned error"));
+            }
+        });
+        injected?;
         self.stmt_child().open()?;
         self.open_self()
     }
@@ -802,7 +873,7 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
             self.group_set = StringSetWithMemoryUsage::new(std::iter::empty::<GoString>()).0;
             self.partial_result_map = new_agg_partial_result_mapper();
             self.group_keys.clear();
-            self.mem_tracker.replace_bytes_used(0);
+            self.mem_tracker.replace_bytes_used(0)?;
             if let Some(data_in_disk) = self.data_in_disk.as_mut() {
                 data_in_disk.close();
             }
@@ -810,17 +881,20 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
                 action.set_finished();
             }
             self.data_in_disk = None;
-            return self.stmt_child().close();
-        }
-        if self.parallel_exec_valid {
+        } else if self.parallel_exec_valid {
             if let Some(mut parallel) = self.parallel.take() {
-                // Go `close(e.finishCh)`, then the channels drain.
+                // Go `close(e.finishCh)`, then `channel.Clear(e.finalOutputCh)`,
+                // which returns once the fetcher and every worker have ended
+                // and `waitAllWorkersAndCloseFinalOutputCh` closed it.
                 parallel.pending = None;
                 parallel.finish_ch = None;
-                while parallel.final_output_ch.try_recv().is_ok() {}
+                while parallel.final_output_ch.recv().is_ok() {}
+                if let Some(child_back) = parallel.child_back.take() {
+                    self.child = Some(child_back.recv().expect("the fetcher gives the child back when it ends"));
+                }
             }
             self.executed = false;
-            self.mem_tracker.replace_bytes_used(0);
+            self.mem_tracker.replace_bytes_used(0)?;
             self.parallel_exec_valid = false;
             if let Some(action) = self.parallel_agg_spill_action.take() {
                 action.set_finished();
@@ -829,7 +903,16 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
                 }
             }
         }
-        self.stmt_child().close()
+        let result = self.stmt_child().close();
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/aggregate/injectHashAggClosePanic",
+            |value| {
+                if value.bool() && self.memory.session_tracker().session_id.load(SeqCst) != 0 {
+                    panic!("test");
+                }
+            },
+        );
+        result
     }
 
     fn schema(&self) -> &Schema {
@@ -850,5 +933,437 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
 
     fn new_chunk(&self) -> Chunk {
         self.meta.new_chunk()
+    }
+}
+
+#[cfg(test)]
+mod finalization_error_tests {
+    use super::{HashAggExec, HashAggExecBuild};
+    use tidb_chunk::chunk::Chunk;
+    use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+    use tidb_driver_error::ExecError;
+    use tidb_executor_aggfuncs::agg_func::{AggFunc, AggFuncUpdateContext, PartialResult};
+    use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+    use tidb_expr::expression::Expression;
+    use tidb_expr::schema::Schema;
+    use tidb_exprctx::NoColumns;
+
+    /// Go `finalizationErrorAggFunc`: the wrapped function, failing in
+    /// `AppendFinalResult2Chunk`.
+    struct FinalizationErrorAggFunc(Box<dyn AggFunc>);
+
+    impl AggFunc for FinalizationErrorAggFunc {
+        fn alloc_partial_result(&self) -> (PartialResult, i64) {
+            self.0.alloc_partial_result()
+        }
+        fn reset_partial_result(&self, pr: &mut PartialResult) {
+            self.0.reset_partial_result(pr);
+        }
+        fn update_partial_result(
+            &self,
+            sctx: &AggFuncUpdateContext,
+            rows_in_group: &[tidb_chunk::row::Row<'_>],
+            pr: &mut PartialResult,
+        ) -> Result<i64, ExecError> {
+            self.0.update_partial_result(sctx, rows_in_group, pr)
+        }
+        fn merge_partial_result(
+            &self,
+            sctx: &AggFuncUpdateContext,
+            src: &mut PartialResult,
+            dst: &mut PartialResult,
+        ) -> Result<i64, ExecError> {
+            self.0.merge_partial_result(sctx, src, dst)
+        }
+        fn append_final_result_2_chunk(
+            &self,
+            _sctx: &AggFuncUpdateContext,
+            _pr: &mut PartialResult,
+            _chk: &mut Chunk,
+        ) -> Result<(), ExecError> {
+            Err(ExecError::internal("finalization failed"))
+        }
+    }
+
+    /// One chunk of `key` values, then the end.
+    struct Rows {
+        meta: ExecutorMeta,
+        rows: Option<Vec<i64>>,
+    }
+
+    impl Executor for Rows {
+        fn open(&mut self) -> Result<(), ExecError> {
+            Ok(())
+        }
+        fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+            req.reset();
+            for key in self.rows.take().unwrap_or_default() {
+                req.append_datum(0, &Datum::Int(key));
+            }
+            Ok(())
+        }
+        fn close(&mut self) -> Result<(), ExecError> {
+            Ok(())
+        }
+        fn schema(&self) -> &Schema {
+            self.meta.schema()
+        }
+        fn ret_field_types(&self) -> &[FieldType] {
+            self.meta.ret_field_types()
+        }
+        fn init_cap(&self) -> usize {
+            self.meta.init_cap()
+        }
+        fn max_chunk_size(&self) -> usize {
+            self.meta.max_chunk_size()
+        }
+        fn new_chunk(&self) -> Chunk {
+            self.meta.new_chunk()
+        }
+    }
+
+    fn meta(fields: &[FieldType]) -> ExecutorMeta {
+        let schema = Schema::new(
+            fields
+                .iter()
+                .enumerate()
+                .map(|(index, field)| tidb_expr::column::Column::new(index as i64, field.clone()))
+                .collect(),
+        );
+        ExecutorMeta::new(schema, 0, 32, 32)
+    }
+
+    /// Go `Tracker.Consume` panics with the kill a quota's cancel action
+    /// raised, and the unparallel HashAgg's `Next` unwinds with it: the
+    /// aggregation's own consumption reports 8175, over a child that never
+    /// checks the killer.
+    #[test]
+    fn an_unparallel_hash_agg_stops_at_the_consumption_that_meets_the_kill() {
+        let key_type = FieldType::new(FieldTypeCode::LongLong);
+        let key = Expression::Column(tidb_expr::column::Column::new(0, key_type.clone()));
+        let desc = tidb_expression_aggregation::AggFuncDesc::new(&NoColumns, "count", vec![key.clone()], false).unwrap();
+        let partial_agg_funcs = vec![tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &desc, 0).unwrap()];
+        let child = Rows { meta: meta(&[key_type.clone()]), rows: Some((0..1000).collect()) };
+        let memory = tidb_variable::mem_quota::StatementMemory::new(2048, tidb_vardef::OomAction::Cancel, 7);
+        let mut exec = HashAggExec::new(
+            meta(&[FieldType::new(FieldTypeCode::LongLong)]),
+            Box::new(child),
+            NoColumns,
+            memory,
+            HashAggExecBuild {
+                partial_agg_funcs,
+                final_agg_funcs: Vec::new(),
+                group_by_items: vec![key],
+                default_val: None,
+                is_unparallel_exec: true,
+                has_distinct: false,
+                partial_concurrency: 1,
+                final_concurrency: 1,
+                track_aggregate_memory_usage: true,
+                enable_parallel_hashagg_spill: false,
+            },
+        );
+        exec.open().unwrap();
+        let mut chunk = exec.new_chunk();
+        let error = exec.next(&mut chunk).expect_err("the kill reaches Next");
+        assert!(matches!(error, ExecError::MemoryExceedForQuery { conn_id: 7 }), "{error:?}");
+        exec.close().unwrap();
+    }
+
+    /// Go master `TestHashAggFinalizationErrorPropagation` (65cf2f0a62d,
+    /// the unspilled case): a parallel HashAgg whose second final function
+    /// fails after the first appended its column answers that error with
+    /// no rows, rather than logging it and returning a short row.
+    #[test]
+    fn test_hash_agg_finalization_error_propagation() {
+        let key_type = FieldType::new(FieldTypeCode::LongLong);
+        let key = Expression::Column(tidb_expr::column::Column::new(0, key_type.clone()));
+        let mut partial_agg_funcs = Vec::new();
+        let mut final_agg_funcs: Vec<Box<dyn AggFunc>> = Vec::new();
+        for (i, name) in ["count", "count"].iter().enumerate() {
+            let desc = tidb_expression_aggregation::AggFuncDesc::new(&NoColumns, name, vec![key.clone()], false).unwrap();
+            let (partial_desc, final_desc) = desc.split(&[i]);
+            partial_agg_funcs.push(tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &partial_desc, i).unwrap());
+            let final_func = tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &final_desc, i).unwrap();
+            final_agg_funcs.push(if i == 1 { Box::new(FinalizationErrorAggFunc(final_func)) } else { final_func });
+        }
+        let child = Rows { meta: meta(&[key_type.clone()]), rows: Some((0..100).map(|row| row % 10).collect()) };
+        let out_type = FieldType::new(FieldTypeCode::LongLong);
+        let mut exec = HashAggExec::new(
+            meta(&[out_type.clone(), out_type]),
+            Box::new(child),
+            NoColumns,
+            tidb_variable::mem_quota::StatementMemory::default(),
+            HashAggExecBuild {
+                partial_agg_funcs,
+                final_agg_funcs,
+                group_by_items: vec![key],
+                default_val: None,
+                is_unparallel_exec: false,
+                has_distinct: false,
+                partial_concurrency: 2,
+                final_concurrency: 2,
+                track_aggregate_memory_usage: true,
+                enable_parallel_hashagg_spill: true,
+            },
+        );
+        exec.open().unwrap();
+        let mut chunk = exec.new_chunk();
+        let error = exec.next(&mut chunk).expect_err("the finalization error reaches Next");
+        assert!(matches!(&error, ExecError::Internal(message) if message == "finalization failed"), "{error:?}");
+        assert_eq!(chunk.num_rows(), 0);
+        exec.close().unwrap();
+    }
+
+    /// Go `generateData`'s shape: `row_num` rows over `ndv` random keys,
+    /// each with a random value, in chunks of `chunk_size`.
+    struct KeyValueRows {
+        meta: ExecutorMeta,
+        rows: Vec<(i64, i64)>,
+        emitted: usize,
+    }
+
+    impl KeyValueRows {
+        fn generate(row_num: usize, ndv: i32, chunk_size: usize) -> Self {
+            let rows = (0..row_num)
+                .map(|_| {
+                    (
+                        i64::from(tidb_go_rand::int31n(ndv)),
+                        i64::from(tidb_go_rand::int31n(10_000_000)),
+                    )
+                })
+                .collect();
+            let key_type = FieldType::new(FieldTypeCode::LongLong);
+            let schema = Schema::new(
+                (0..2)
+                    .map(|index| tidb_expr::column::Column::new(index, key_type.clone()))
+                    .collect(),
+            );
+            Self {
+                meta: ExecutorMeta::new(schema, 0, chunk_size, chunk_size),
+                rows,
+                emitted: 0,
+            }
+        }
+
+        fn rewound(&self) -> Self {
+            Self {
+                meta: self.meta.clone(),
+                rows: self.rows.clone(),
+                emitted: 0,
+            }
+        }
+    }
+
+    impl Executor for KeyValueRows {
+        fn open(&mut self) -> Result<(), ExecError> {
+            self.emitted = 0;
+            Ok(())
+        }
+        fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+            req.reset();
+            let end = (self.emitted + self.meta.max_chunk_size()).min(self.rows.len());
+            for &(key, value) in &self.rows[self.emitted..end] {
+                req.append_datum(0, &Datum::Int(key));
+                req.append_datum(1, &Datum::Int(value));
+            }
+            self.emitted = end;
+            Ok(())
+        }
+        fn close(&mut self) -> Result<(), ExecError> {
+            Ok(())
+        }
+        fn schema(&self) -> &Schema {
+            self.meta.schema()
+        }
+        fn ret_field_types(&self) -> &[FieldType] {
+            self.meta.ret_field_types()
+        }
+        fn init_cap(&self) -> usize {
+            self.meta.init_cap()
+        }
+        fn max_chunk_size(&self) -> usize {
+            self.meta.max_chunk_size()
+        }
+        fn new_chunk(&self) -> Chunk {
+            self.meta.new_chunk()
+        }
+    }
+
+    fn spill_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tidb_rust_agg_spill_test_{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch temp dir");
+        dir
+    }
+
+    fn spill_memory(
+        dir: &std::path::Path,
+        hard_limit: i64,
+    ) -> tidb_variable::mem_quota::StatementMemory {
+        let storage = std::sync::Arc::new(
+            tidb_spill_storage::SpillStorage::open(tidb_spill_storage::SpillStorageSpec {
+                path: dir.to_owned(),
+                quota_bytes: -1,
+                encryption: tidb_spill_storage::SpillEncryptionMethod::Plaintext,
+            })
+            .expect("test spill storage"),
+        );
+        tidb_variable::mem_quota::StatementMemory::new(hard_limit, tidb_vardef::OomAction::Log, 0)
+            .with_spill_storage(storage)
+    }
+
+    /// Go `buildHashAggExecutor`, with `sum(col1)` and `count(col1)` grouped
+    /// by `col0`: a parallel HashAgg with five partial and five final
+    /// workers that may spill.
+    fn build_hash_agg_executor(
+        child: KeyValueRows,
+        memory: tidb_variable::mem_quota::StatementMemory,
+    ) -> HashAggExec<NoColumns> {
+        let int_type = FieldType::new(FieldTypeCode::LongLong);
+        let key = Expression::Column(tidb_expr::column::Column::new(0, int_type.clone()));
+        let mut value_column = tidb_expr::column::Column::new(1, int_type.clone());
+        value_column.index = 1;
+        let value = Expression::Column(value_column);
+        let mut partial_agg_funcs = Vec::new();
+        let mut final_agg_funcs = Vec::new();
+        let mut out_types = Vec::new();
+        for (i, name) in ["sum", "count"].iter().enumerate() {
+            let desc = tidb_expression_aggregation::AggFuncDesc::new(
+                &NoColumns,
+                name,
+                vec![value.clone()],
+                false,
+            )
+            .unwrap();
+            out_types.push(desc.base.ret_type.clone());
+            let (partial_desc, final_desc) = desc.split(&[i]);
+            partial_agg_funcs.push(
+                tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &partial_desc, i).unwrap(),
+            );
+            final_agg_funcs.push(
+                tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &final_desc, i).unwrap(),
+            );
+        }
+        HashAggExec::new(
+            meta(&out_types),
+            Box::new(child),
+            NoColumns,
+            memory,
+            HashAggExecBuild {
+                partial_agg_funcs,
+                final_agg_funcs,
+                group_by_items: vec![key],
+                default_val: None,
+                is_unparallel_exec: false,
+                has_distinct: false,
+                partial_concurrency: 5,
+                final_concurrency: 5,
+                track_aggregate_memory_usage: true,
+                enable_parallel_hashagg_spill: true,
+            },
+        )
+    }
+
+    fn spill_files_in(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+
+    /// Go `TestGetCorrectResult`: a parallel HashAgg that spills, with some
+    /// partial workers slowed, answers every group's sum and count.
+    #[test]
+    fn test_get_correct_result() {
+        let dir = spill_dir("TestGetCorrectResult");
+        let source = KeyValueRows::generate(100_000, 50_000, 256);
+        let mut expected: std::collections::BTreeMap<i64, (i64, i64)> =
+            std::collections::BTreeMap::new();
+        for &(key, value) in &source.rows {
+            let entry = expected.entry(key).or_default();
+            entry.0 += value;
+            entry.1 += 1;
+        }
+
+        let _slow = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/aggregate/slowSomePartialWorkers",
+            "return(true)",
+        );
+        for _ in 0..2 {
+            let mut exec = build_hash_agg_executor(source.rewound(), spill_memory(&dir, 6_000_000));
+            exec.open().unwrap();
+            let mut got: Vec<(String, i64)> = Vec::new();
+            loop {
+                let mut chunk = exec.new_chunk();
+                exec.next(&mut chunk).unwrap();
+                if chunk.num_rows() == 0 {
+                    break;
+                }
+                for row in 0..chunk.num_rows() {
+                    let row = chunk.get_row(row);
+                    let sum = String::from_utf8(row.get_my_decimal(0).to_string_bytes()).unwrap();
+                    got.push((sum, row.get_int64(1)));
+                }
+            }
+            // Go `IsSpillTriggeredForTest`, read before `Close` releases the
+            // spill helper.
+            assert!(exec
+                .spill_helper
+                .as_ref()
+                .is_some_and(|helper| !helper.is_spilled_chunks_io_empty()));
+            exec.close().unwrap();
+            let mut got_counts: Vec<i64> = got.iter().map(|(_, count)| *count).collect();
+            let mut want_counts: Vec<i64> = expected.values().map(|(_, count)| *count).collect();
+            got_counts.sort_unstable();
+            want_counts.sort_unstable();
+            assert_eq!(got_counts, want_counts);
+            let mut got_sums: Vec<String> = got.into_iter().map(|(sum, _)| sum).collect();
+            let mut want_sums: Vec<String> = expected
+                .values()
+                .map(|(sum, _)| {
+                    String::from_utf8(tidb_datatype::MyDecimal::from_int(*sum).to_string_bytes())
+                        .unwrap()
+                })
+                .collect();
+            got_sums.sort_unstable();
+            want_sums.sort_unstable();
+            assert_eq!(got_sums, want_sums);
+        }
+        assert_eq!(spill_files_in(&dir), 0, "util.CheckNoLeakFiles");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Go `TestRandomFail` / `randomFailTest`: injected panics, errors and
+    /// spill-file read failures end each run with an error or the full
+    /// result, never a hang, and `Close` always succeeds and leaves no file.
+    #[test]
+    fn test_random_fail() {
+        let dir = spill_dir("TestRandomFail");
+        let _intest = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/aggregate/enableAggSpillIntest",
+            "return(true)",
+        );
+        let _disk = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/util/chunk/ChunkInDiskError",
+            "return(true)",
+        );
+        let row_num = 100_000 + tidb_go_rand::int31n(100_000) as usize;
+        let ndv = 50_000 + tidb_go_rand::int31n(50_000);
+        let source = KeyValueRows::generate(row_num, ndv, 32);
+        for _ in 0..10 {
+            let mut exec = build_hash_agg_executor(source.rewound(), spill_memory(&dir, 5_000_000));
+            exec.open().unwrap();
+            loop {
+                let mut chunk = exec.new_chunk();
+                match exec.next(&mut chunk) {
+                    Ok(()) if chunk.num_rows() == 0 => break,
+                    Ok(()) => {}
+                    Err(_) => break,
+                }
+            }
+            exec.close().unwrap();
+        }
+        assert_eq!(spill_files_in(&dir), 0, "util.CheckNoLeakFiles");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

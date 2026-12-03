@@ -20,3 +20,6 @@ tidb-hack = { path = "../tidb-hack" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

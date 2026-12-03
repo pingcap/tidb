@@ -14,6 +14,10 @@
 
 //! Go `pkg/util/tls`: TLS process state and MySQL-compatible names.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::LazyLock;

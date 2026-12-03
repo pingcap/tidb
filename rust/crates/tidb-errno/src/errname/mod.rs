@@ -3,84 +3,13 @@
 
 //! Direct message and redaction catalog from `pkg/errno/errname.go`.
 
-#![allow(non_upper_case_globals)]
+use tidb_mysql::errors::{CatalogEntry, ErrMessage};
 
-use super::errcode;
-use tidb_mysql::errors::CatalogEntry;
-use tidb_mysql::errors::ErrMessage;
+// The messages and `CATALOG` are generated from Go's errname.go by
+// rust/scripts/generate-errno.py.
+mod catalog_generated;
 
-mod catalog_1;
-mod catalog_2;
-mod catalog_3;
-mod catalog_4;
-mod consts_1;
-mod consts_2;
-mod consts_3;
-mod consts_4;
-
-pub use consts_1::*;
-pub use consts_2::*;
-pub use consts_3::*;
-pub use consts_4::*;
-
-const CATALOG_LEN: usize = 1167;
-
-/// Concatenates the catalog parts into one contiguous array, in the
-/// same source order, entirely at compile time.
-const fn build_catalog() -> [CatalogEntry; CATALOG_LEN] {
-    const EMPTY_MESSAGE: ErrMessage = ErrMessage {
-        raw: "",
-        redact_arg_pos: &[],
-    };
-    let mut out = [CatalogEntry {
-        name: "",
-        code: 0,
-        message: EMPTY_MESSAGE,
-    }; CATALOG_LEN];
-    let mut pos = 0;
-    {
-        let src = catalog_1::CATALOG_1;
-        let mut i = 0;
-        while i < src.len() {
-            out[pos] = src[i];
-            pos += 1;
-            i += 1;
-        }
-    }
-    {
-        let src = catalog_2::CATALOG_2;
-        let mut i = 0;
-        while i < src.len() {
-            out[pos] = src[i];
-            pos += 1;
-            i += 1;
-        }
-    }
-    {
-        let src = catalog_3::CATALOG_3;
-        let mut i = 0;
-        while i < src.len() {
-            out[pos] = src[i];
-            pos += 1;
-            i += 1;
-        }
-    }
-    {
-        let src = catalog_4::CATALOG_4;
-        let mut i = 0;
-        while i < src.len() {
-            out[pos] = src[i];
-            pos += 1;
-            i += 1;
-        }
-    }
-    out
-}
-
-static CATALOG_ARRAY: [CatalogEntry; CATALOG_LEN] = build_catalog();
-
-/// Complete TiDB message catalog in source order.
-pub const CATALOG: &[CatalogEntry] = &CATALOG_ARRAY;
+pub use catalog_generated::*;
 
 /// Finds the source entry registered for `code`.
 #[must_use]
@@ -92,4 +21,77 @@ pub fn entry_by_code(code: u16) -> Option<&'static CatalogEntry> {
 #[must_use]
 pub fn message_by_code(code: u16) -> Option<&'static ErrMessage> {
     entry_by_code(code).map(|entry| &entry.message)
+}
+
+#[cfg(test)]
+mod tests {
+    /// The verbs of a Go format string, as Go's
+    /// `%[-+# 0]*(?:[0-9]+|\*)?(?:\.(?:[0-9]+|\*))?([a-zA-Z%])` finds them.
+    fn verbs(raw: &str) -> Vec<char> {
+        let bytes = raw.as_bytes();
+        let mut verbs = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'%' {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < bytes.len() && b"-+# 0".contains(&bytes[j]) {
+                j += 1;
+            }
+            let width = |j: &mut usize| {
+                if *j < bytes.len() && bytes[*j] == b'*' {
+                    *j += 1;
+                } else {
+                    while *j < bytes.len() && bytes[*j].is_ascii_digit() {
+                        *j += 1;
+                    }
+                }
+            };
+            width(&mut j);
+            if j < bytes.len() && bytes[j] == b'.' {
+                let dot = j;
+                j += 1;
+                let before = j;
+                width(&mut j);
+                if j == before {
+                    j = dot;
+                }
+            }
+            if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'%') {
+                if bytes[j] != b'%' {
+                    verbs.push(bytes[j] as char);
+                }
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+        }
+        verbs
+    }
+
+    /// Go `TestRedactArgsUseStringVerbs` (b3215c36538): a redacted argument
+    /// is replaced with a string placeholder, so it must be formatted with a
+    /// verb that can print a string.
+    #[test]
+    fn test_redact_args_use_string_verbs() {
+        for entry in super::CATALOG {
+            let message = &entry.message;
+            if message.redact_arg_pos.is_empty() {
+                continue;
+            }
+            let verbs = verbs(message.raw);
+            for &pos in message.redact_arg_pos {
+                assert!(pos < verbs.len(), "ErrCode {}: redacted argument {pos} out of range in {:?}", entry.code, message.raw);
+                assert!(
+                    matches!(verbs[pos], 's' | 'v' | 'q'),
+                    "ErrCode {}: redacted argument {pos} uses %{} in {:?}",
+                    entry.code,
+                    verbs[pos],
+                    message.raw
+                );
+            }
+        }
+    }
 }

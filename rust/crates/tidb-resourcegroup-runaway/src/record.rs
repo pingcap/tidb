@@ -276,14 +276,20 @@ impl Manager {
     /// Go `deleteExpiredRows`: the DDL owner deletes `tidb_runaway_queries`
     /// rows older than `expired_duration`, in TTL-style scan-then-delete
     /// batches.
-    pub(crate) fn delete_expired_rows(&self, expired_duration: Duration) {
+    pub(crate) fn delete_expired_rows(&self, mut expired_duration: Duration) {
         const TABLE_NAME: &str = "tidb_runaway_queries";
         const COL_NAME: &str = "start_time";
         if !self.ddl.is_owner() {
             return;
         }
-        let batch_size = crate::manager::RUNAWAY_RECORD_GC_SELECT_BATCH_SIZE;
-        let delete_size = crate::manager::RUNAWAY_RECORD_GC_BATCH_SIZE;
+        let mut batch_size = crate::manager::RUNAWAY_RECORD_GC_SELECT_BATCH_SIZE;
+        let mut delete_size = crate::manager::RUNAWAY_RECORD_GC_BATCH_SIZE;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/resourcegroup/runaway/FastRunawayGC", |value| {
+            let expired_duration_ms = value.int().max(0) as u64;
+            expired_duration = Duration::from_millis(if expired_duration_ms == 0 { 1 } else { expired_duration_ms });
+            delete_size = 2;
+            batch_size = 5 * delete_size;
+        });
         let expired_time = Utc::now() - chrono::Duration::from_std(expired_duration).unwrap_or(chrono::Duration::MAX);
         let log_error = |message: &str, error: String| {
             tidb_logutil::bg_logger().error(
@@ -462,14 +468,14 @@ impl Manager {
 fn others_ctx() -> tikv_client::trace::TraceContext {
     tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_OTHERS,
+        tidb_kv::INTERNAL_TXN_OTHERS,
     )
 }
 
 /// Go `exec.ExecuteInternal(ctx, sql, params...)` on the session's
 /// `GetSQLExecutor()`, its record set drained and closed.
 fn execute_internal(session: &dyn SqlSession, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String> {
-    tidb_sqlexec::execute_sql(&others_ctx(), session.get_sql_executor().as_ref(), sql, args)
+    tidb_sqlexec::exec_sql(&others_ctx(), session.get_sql_executor().as_ref(), sql, args)
         .map_err(|error| error.to_string())
 }
 

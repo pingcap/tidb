@@ -22,6 +22,10 @@
 //! those steps prints a message. Go's `TestExampleApplication` runs it (in
 //! `tidb-session`'s unistore tests, as it needs a store).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod proto;
 mod scheduler;
 mod task_executor;

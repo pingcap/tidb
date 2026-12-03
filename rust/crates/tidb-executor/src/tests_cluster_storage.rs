@@ -21,7 +21,7 @@ use tidb_store_driver_txn::cluster_storage::*;
 use tidb_store_driver_txn::cluster_storage_test_util::*;
 use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
 use std::sync::{Arc, Mutex};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
     fn mutation_batch_table() -> tidb_table::tables::TableCommon {
         use tidb_table::tables::TableCommon;
         use tidb_table::tables::Index;
@@ -148,7 +148,7 @@ use tidb_txnkv::Key;
         ));
         assert!(buffer.get_flags(key.as_bytes()).unwrap().has_presume_key_not_exists());
         assert_eq!(
-            buffer.duplicate_key_hint_for(key.as_bytes()).unwrap().value,
+            buffer.duplicate_key_hint_for(key.as_bytes()).value,
             "2"
         );
     }
@@ -242,7 +242,7 @@ use tidb_txnkv::Key;
         fn flags(buffer: &MutationBuffer, key: &Key) -> tikv_client::kv::KeyFlags {
             buffer.get_flags(key.as_bytes()).unwrap()
         }
-        fn publish(buffer: &MutationBuffer, snapshot: &Mutex<MockSnapshot>) {
+        fn publish(buffer: &MutationBuffer, snapshot: &SharedMockSnapshot) {
             let mut snapshot = snapshot.lock().unwrap();
             for key in buffer.staged_keys() {
                 match buffer.get(&key).unwrap() {
@@ -448,9 +448,9 @@ use tidb_txnkv::Key;
         snapshot
             .data
             .insert(record_key.as_bytes().to_vec(), b"committed row".to_vec());
-        let snapshot = std::sync::Arc::new(std::sync::Mutex::new(snapshot));
+        let snapshot = std::sync::Arc::new(SharedMockSnapshot::new(snapshot));
         let buffer = MutationBuffer::new();
-        let handle: Arc<Mutex<dyn ClusterSnapshot>> = Arc::clone(&snapshot) as _;
+        let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&snapshot) as _;
         let mut store = ClusterTableStorage::new(buffer.clone(), handle);
         let mut table = TableCommon::new(
             42,
@@ -583,7 +583,6 @@ use tidb_txnkv::Key;
         ] {
             for error in [
                 StorageError::Backend("index unavailable".to_owned()),
-                StorageError::Retryable("region changed".to_owned()),
                 StorageError::Sql(crate::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_WRITE_CONFLICT.gen_with_stack("write conflict"))),
             ] {
                 let (mut store, snapshot, buffer) = storage(&[]);

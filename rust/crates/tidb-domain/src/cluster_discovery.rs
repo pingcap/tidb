@@ -18,7 +18,7 @@ use serde::Deserialize;
 use crate::cluster_topology::{ClusterDiscovery, ClusterServer, ClusterStore};
 use tidb_pd_client::ClusterSecurity;
 use tidb_proto::metapb;
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 
 /// Shares the node's PD membership and internal HTTP security policy.
 pub struct PdClusterDiscovery {
@@ -202,7 +202,11 @@ impl<PdC: tikv_client::PdClient> ClusterDiscovery for EmbeddedStoreDiscovery<PdC
     }
 }
 
-fn project_store(store: metapb::Store) -> Option<ClusterStore> {
+fn project_store(mut store: metapb::Store) -> Option<ClusterStore> {
+    // Go `GetStoreServerInfo`'s loop.
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/mockStoreTombstone").is_some_and(|val| val.bool()) {
+        store.state = metapb::StoreState::Tombstone as i32;
+    }
     // CLUSTER_INFO excludes tombstones, while adaptive reads also exclude
     // removing/removed nodes. Do not reuse routing's lossy store projection.
     if store.state == metapb::StoreState::Tombstone as i32 {
@@ -310,6 +314,15 @@ mod tests {
                 assert!(project_store(store.clone()).unwrap().removing);
             }
             store.state = metapb::StoreState::Tombstone as i32;
+            assert!(project_store(store.clone()).is_none());
+            // Go `GetStoreServerInfo`'s `mockStoreTombstone`
+            // (`TestTiDBClusterInfo`): every store reads as a tombstone.
+            store.state = metapb::StoreState::Up as i32;
+            store.node_state = metapb::NodeState::Serving as i32;
+            let _tombstone = tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/infoschema/mockStoreTombstone",
+                "return(true)",
+            );
             assert!(project_store(store).is_none());
         }
         let pd: PdStatus =

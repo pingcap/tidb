@@ -377,12 +377,12 @@ pub fn parse_plan_hints(
     handling_exists_subquery: bool,
     not_handling_subquery: bool,
 ) -> (PlanHints, u64, Vec<HintWarning>) {
-    let (hints, mut warnings) = filter_restricted(hints, |hint| !should_warn_restricted(hint));
+    let (hints, mut warnings) = filter_restricted(hints, |name| !should_warn_restricted(name));
     let mut plan = PlanHints::default();
     let mut subquery_flags = 0;
     let mut leading_count = 0;
 
-    for hint in &hints {
+    for hint in hints.iter() {
         let name = hint.lower_name();
         let tables = hint_tables(hint);
         if requires_table_names(&name) && tables.is_empty() {

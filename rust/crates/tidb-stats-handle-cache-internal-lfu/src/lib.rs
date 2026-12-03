@@ -14,6 +14,10 @@
 
 //! Go `pkg/statistics/handle/cache/internal/lfu`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, Weak};
@@ -21,25 +25,27 @@ use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, Weak};
 use tidb_log::{Field, Value};
 use tidb_ristretto::{Cache, Callback, Config, Item};
 use tidb_stats::{CopyIntent, Table};
-use tidb_stats_handle_cache_internal::StatsCacheInner;
 use tidb_stats_handle_cache_metrics as metrics;
+use tidb_zeropool::ThreadShards;
 
 const KEY_SET_COUNT: usize = 256;
 
+type Tables = HashMap<i64, Arc<Table>, foldhash::fast::RandomState>;
+
 struct KeySetShard {
-    shards: Vec<RwLock<HashMap<i64, Arc<Table>>>>,
+    shards: Vec<RwLock<Tables>>,
 }
 
 impl KeySetShard {
     fn new() -> Self {
         Self {
             shards: (0..KEY_SET_COUNT)
-                .map(|_| RwLock::new(HashMap::new()))
+                .map(|_| RwLock::new(Tables::default()))
                 .collect(),
         }
     }
 
-    fn shard(&self, key: i64) -> &RwLock<HashMap<i64, Arc<Table>>> {
+    fn shard(&self, key: i64) -> &RwLock<Tables> {
         // `rem_euclid` keeps every i64 key in `[0, 256)`: identical to the
         // signed remainder for non-negative keys, and a valid shard for the
         // negative ids the cluster allocator can hand the stats cache (a
@@ -55,6 +61,13 @@ impl KeySetShard {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
             .cloned()
+    }
+
+    fn contains_key(&self, key: i64) -> bool {
+        self.shard(key)
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&key)
     }
 
     fn put(&self, key: i64, table: Arc<Table>) {
@@ -101,7 +114,7 @@ impl KeySetShard {
         for shard in &self.shards {
             *shard
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = HashMap::new();
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Tables::default();
         }
     }
 }
@@ -220,10 +233,10 @@ impl Callback<CachedTable> for Callbacks {
 /// Go `LFU`.
 pub struct Lfu {
     state: Arc<State>,
-    // Reads share the lifetime gate. Close takes it exclusively through the
-    // final primary drop/join, so every concurrent closer observes completion.
+    // Reads use their local lifetime gate. Close holds every shard through
+    // the final primary drop/join so all concurrent closers observe completion.
     // Callbacks use State's weak primary reference and never acquire this gate.
-    cache: Arc<RwLock<Option<Arc<Primary>>>>,
+    cache: Arc<ThreadShards<RwLock<Option<Arc<Primary>>>>>,
 }
 
 impl Lfu {
@@ -264,7 +277,7 @@ impl Lfu {
             .map_err(|_| "primary cache already initialized".to_owned())?;
         Ok(Self {
             state,
-            cache: Arc::new(RwLock::new(Some(cache))),
+            cache: Arc::new(ThreadShards::new(|| RwLock::new(Some(Arc::clone(&cache))))),
         })
     }
 
@@ -275,19 +288,11 @@ impl Lfu {
 
     fn primary(&self) -> RwLockReadGuard<'_, Option<Arc<Primary>>> {
         self.cache
+            .local()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Go `Clear`: remove cached data while retaining the reusable cache owner.
-    pub fn clear(&self) {
-        if let Some(cache) = self.primary().as_ref() {
-            // Go clears the primary first because its callbacks can repopulate
-            // the fallback metadata. Clear the fallback only after they finish.
-            cache.clear();
-        }
-        self.state.tables.clear();
-    }
 }
 
 fn adjust_mem_cost(total_mem_cost: i64) -> Result<i64, String> {
@@ -299,8 +304,10 @@ fn adjust_mem_cost(total_mem_cost: i64) -> Result<i64, String> {
         .map_err(|error| error.to_string())
 }
 
-impl StatsCacheInner for Lfu {
-    fn get(&self, table_id: i64) -> Option<Arc<Table>> {
+#[allow(clippy::len_without_is_empty)] // Go's LFU has Len, but no IsEmpty.
+impl Lfu {
+    /// Go `Get`.
+    pub fn get(&self, table_id: i64) -> Option<Arc<Table>> {
         self.primary()
             .as_ref()
             .and_then(|cache| {
@@ -311,7 +318,22 @@ impl StatsCacheInner for Lfu {
             .or_else(|| self.state.tables.get(table_id))
     }
 
-    fn put(&self, table_id: i64, table: Arc<Table>) -> bool {
+    /// Go `Get` when the caller only uses the presence flag.
+    pub fn contains_table(&self, table_id: i64) -> bool {
+        let resident = self
+            .primary()
+            .as_ref()
+            .and_then(|cache| cache.get_with(&table_id, Option::is_some));
+        if let Some(table) = resident {
+            assert!(table, "LFU eviction trigger is not a table");
+            true
+        } else {
+            self.state.tables.contains_key(table_id)
+        }
+    }
+
+    /// Go `Put`.
+    pub fn put(&self, table_id: i64, table: Arc<Table>) -> bool {
         let primary = self.primary();
         let cost = table.memory_usage().total_tracking_mem_usage();
         self.state.tables.put(table_id, Arc::clone(&table));
@@ -321,29 +343,28 @@ impl StatsCacheInner for Lfu {
             .is_some_and(|cache| cache.set(&table_id, Some(table), cost))
     }
 
-    fn del(&self, table_id: i64) {
+    /// Go `Del`: removes the table from both cache layers.
+    pub fn del(&self, table_id: i64) {
         if let Some(cache) = self.primary().as_ref() {
             cache.del(&table_id);
         }
         self.state.tables.remove(table_id);
     }
 
-    fn cost(&self) -> i64 {
+    /// Go `Cost`: the tracked memory usage of the cached tables.
+    pub fn cost(&self) -> i64 {
         self.state.cost.load(Ordering::Acquire)
     }
-    fn values(&self) -> Vec<Arc<Table>> {
+    /// Go `Values`: all tables, including evicted tables whose column and index data was dropped.
+    pub fn values(&self) -> Vec<Arc<Table>> {
         self.state.tables.values()
     }
-    fn len(&self) -> usize {
+    /// Go `Len`: the number of tables, including evicted tables.
+    pub fn len(&self) -> usize {
         self.state.tables.len()
     }
-    fn copy(&self) -> Box<dyn StatsCacheInner> {
-        Box::new(Self {
-            state: Arc::clone(&self.state),
-            cache: Arc::clone(&self.cache),
-        })
-    }
-    fn set_capacity(&self, capacity: i64) {
+    /// Go `SetCapacity`: sets the memory quota; 0 means 20% of the total memory.
+    pub fn set_capacity(&self, capacity: i64) {
         let capacity = match adjust_mem_cost(capacity) {
             Ok(capacity) => capacity,
             Err(error) => {
@@ -362,15 +383,19 @@ impl StatsCacheInner for Lfu {
         metrics::capacity_gauge().set(capacity as f64);
         metrics::cost_gauge().set(self.cost() as f64);
     }
-    fn close(&self) {
-        let mut primary = self
+    /// Go `Close`: clears the cache and stops the background workers; calls after the first do nothing.
+    pub fn close(&self) {
+        let mut shards: Vec<_> = self
             .cache
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .iter()
+            .map(|shard| shard.write().unwrap_or_else(std::sync::PoisonError::into_inner))
+            .collect();
         if self.state.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(cache) = primary.take() {
+        let mut owners = shards.iter_mut().filter_map(|shard| shard.take());
+        if let Some(cache) = owners.next() {
+            owners.for_each(drop);
             cache.clear();
             self.state.tables.clear();
             cache.close();
@@ -379,13 +404,15 @@ impl StatsCacheInner for Lfu {
             drop(cache);
         }
     }
-    fn trigger_evict(&self) {
+    /// Go `TriggerEvict`: evicts tables while the cost is above the memory quota.
+    pub fn trigger_evict(&self) {
         // State's Weak upgrade must not outlive a public operation's guard.
         // Callbacks call State directly while Close drains their processor.
         let _primary = self.primary();
         self.state.trigger_evict();
     }
-    fn wait_for_async_updates(&self) {
+    /// Go `WaitForAsyncUpdates`.
+    pub fn wait_for_async_updates(&self) {
         if let Some(cache) = self.primary().as_ref() {
             cache.wait();
         }
@@ -501,39 +528,6 @@ mod tests {
     }
 
     #[test]
-    fn clear_reuses_the_shared_owner_and_close_releases_it() {
-        let cache = Lfu::new_for_test(100).unwrap();
-        let alias = cache.copy();
-        let table = new_mock_statistics_table(1, 1, true, false, false);
-        cache.put(1, Arc::clone(&table));
-        cache.wait_for_async_updates();
-        let owner = Arc::downgrade(cache.primary().as_ref().unwrap());
-        cache.clear();
-        assert_eq!(cache.len(), 0);
-        assert_eq!(cache.cost(), 0);
-        assert!(owner.upgrade().is_some());
-        assert!(alias.put(2, Arc::clone(&table)));
-        alias.wait_for_async_updates();
-        assert!(Arc::ptr_eq(&cache.get(2).unwrap(), &table));
-        let cost_before_close = cache.cost();
-        cache.close();
-        alias.close();
-        assert_eq!(cache.cost(), cost_before_close);
-        assert!(
-            owner.upgrade().is_none(),
-            "Close releases and joins the primary owner"
-        );
-        assert!(alias.get(2).is_none());
-        // Go publishes fallback metadata even when Set on the closed primary
-        // returns false; Clear must still remove this fallback after Close.
-        assert!(!alias.put(3, table));
-        alias.close();
-        assert_eq!(cache.len(), 1);
-        cache.clear();
-        assert_eq!(cache.len(), 0);
-    }
-
-    #[test]
     fn rejected_callback_recovers_before_exit_and_the_processor_continues() {
         let cache = Lfu::new_for_test(1).unwrap();
         let table = new_mock_statistics_table(1, 1, true, false, false);
@@ -591,6 +585,8 @@ mod tests {
         cache.wait_for_async_updates();
 
         let table = cache.get(1).expect("secondary metadata table");
+        assert!(cache.contains_table(1));
+        assert!(!cache.contains_table(2));
         assert_eq!(cache.len(), 1);
         table.hist_coll.for_each_column(|_, column| {
             assert!(column.is_all_evicted());
@@ -600,15 +596,6 @@ mod tests {
             assert!(index.is_all_evicted());
             false
         });
-    }
-
-    #[test]
-    fn copy_is_the_same_lfu_instance() {
-        let cache = Lfu::new_for_test(100).expect("LFU");
-        let copy = cache.copy();
-        copy.put(7, new_mock_statistics_table(1, 1, true, false, false));
-        copy.wait_for_async_updates();
-        assert!(cache.get(7).is_some());
     }
 
     #[test]

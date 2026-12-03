@@ -318,6 +318,7 @@ pub(crate) fn reorganize_partitions_job<S: MetaSnapshot>(
             store_count,
             true,
             false,
+            false,
         )?,
     ));
     let args = tidb_model::TablePartitionArgs {
@@ -619,11 +620,11 @@ pub(super) fn on_reorganize_partition(
                 partition.dropping_definitions = dropping.into();
             }
             for definition in &adding {
-                alter_table::check_placement_policy_ref_valid_and_can_non_valid_job(
+                placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(
                     txn,
+                    active,
                     &definition.placement_policy_ref,
-                )
-                .map_err(|error| cancel_ddl_job(active, error))?;
+                )?;
             }
             // Every global index, and every index the new scheme makes
             // global, is recreated under a new id: both partition id sets
@@ -653,6 +654,9 @@ pub(super) fn on_reorganize_partition(
             if !changed.is_empty() {
                 partition.write().ddl_changed_index = Some(GoShared::new(changed));
             }
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartCancel1").is_some_and(|val| val.bool()) {
+                return Err(cancel_ddl_job(active, DdlPlanError::plain_refusal("Injected error by reorgPartCancel1")));
+            }
             // Go: the adding partitions' TiFlash PD rules must be set; a
             // refusal cancels.
             if let Some((count, labels)) = tiflash_replica_spec(&info) {
@@ -662,6 +666,7 @@ pub(super) fn on_reorganize_partition(
             let bundles =
                 super::partition::alter_table_partition_bundles(txn, &info, adding.clone())
                     .map_err(|error| cancel_ddl_job(active, error))?;
+            let adding_ids: Vec<i64> = adding.iter().map(|definition| definition.id).collect();
             // `alterTableLabelRule` over the table's ids and the adding ones.
             let mut spanning = info.clone_like_go();
             if let Some(partition) = &spanning.partition {
@@ -680,6 +685,16 @@ pub(super) fn on_reorganize_partition(
                     label_rules::PartitionLabelJob::AddOrReorganize,
                 )
                 .map_err(|error| cancel_ddl_job(active, error))?;
+            // Go: split the new partitions after validation and before
+            // writes begin (`ScatterTable` waits for the scatter).
+            if let Some(store) = txn.region_store() {
+                crate::pre_split::split_partition_table_region(
+                    store.as_ref(),
+                    &info,
+                    &adding_ids,
+                    crate::pre_split::SCATTER_TABLE,
+                );
+            }
             if active.job.type_ == ActionType::ACTION_REORGANIZE_PARTITION {
                 partition.write().set_original_partition_ids();
             }
@@ -687,6 +702,15 @@ pub(super) fn on_reorganize_partition(
             partition.write().ddl_state = SchemaState::DELETE_ONLY;
             check_table_info_valid(&info)?;
             let mut write = reorg_table_step(txn, active, database_id, &info, start_ts)?;
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback1").is_some_and(|val| val.bool()) {
+                return rollback_reorganize_partition_with_err(
+                    txn,
+                    active,
+                    &args,
+                    start_ts,
+                    DdlPlanError::plain_refusal("Injected error by reorgPartRollback1"),
+                );
+            }
             write.placement_bundles = bundles;
             write.label_rules = label_rules.steps;
             Ok(action_step(write))
@@ -744,6 +768,15 @@ pub(super) fn on_reorganize_partition(
                     index.state = SchemaState::WRITE_ONLY;
                 }
             }
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback2").is_some_and(|val| val.bool()) {
+                return rollback_reorganize_partition_with_err(
+                    txn,
+                    active,
+                    &args,
+                    start_ts,
+                    DdlPlanError::plain_refusal("Injected error by reorgPartRollback2"),
+                );
+            }
             active.job.schema_state = SchemaState::WRITE_ONLY;
             partition.write().ddl_state = SchemaState::WRITE_ONLY;
             let write = reorg_table_step(txn, active, database_id, &info, start_ts)?;
@@ -763,6 +796,18 @@ pub(super) fn on_reorganize_partition(
             Ok(action_step(write))
         }
         SchemaState::WRITE_REORGANIZATION => {
+            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail1") {
+                return Err(error);
+            }
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback3").is_some_and(|val| val.bool()) {
+                return rollback_reorganize_partition_with_err(
+                    txn,
+                    active,
+                    &args,
+                    start_ts,
+                    DdlPlanError::plain_refusal("Injected error by reorgPartRollback3"),
+                );
+            }
             match do_partition_reorg_work(txn, active, &info, reorg_outcome)? {
                 PartitionReorgWork::Step(step) => return Ok(step),
                 PartitionReorgWork::Failed(error) => {
@@ -772,6 +817,15 @@ pub(super) fn on_reorganize_partition(
                     )
                 }
                 PartitionReorgWork::Done => {}
+            }
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback4").is_some_and(|val| val.bool()) {
+                return rollback_reorganize_partition_with_err(
+                    txn,
+                    active,
+                    &args,
+                    start_ts,
+                    DdlPlanError::plain_refusal("Injected error by reorgPartRollback4"),
+                );
             }
             let changed = changed_indexes(&partition.read());
             for index in info.indices.iter_deref() {
@@ -800,6 +854,9 @@ pub(super) fn on_reorganize_partition(
                     std::mem::swap(&mut partition.columns, &mut partition.ddl_columns);
                 }
             }
+            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail2") {
+                return Err(error);
+            }
             // The copies are done, but other nodes still see the dropping
             // definitions as ordinary ones: one more version of double
             // writes.
@@ -816,6 +873,9 @@ pub(super) fn on_reorganize_partition(
                 if changed.get(&index.id) == Some(&false) {
                     index.state = SchemaState::DELETE_ONLY;
                 }
+            }
+            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail3") {
+                return Err(error);
             }
             active.job.schema_state = SchemaState::PUBLIC;
             partition.write().ddl_state = SchemaState::PUBLIC;
@@ -866,6 +926,9 @@ pub(super) fn on_reorganize_partition(
                     });
                 }
             }
+            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail4") {
+                return Err(error);
+            }
             let mut old_table_id = 0;
             if active.job.type_ != ActionType::ACTION_REORGANIZE_PARTITION {
                 // PARTITION BY / REMOVE PARTITIONING: the table is recreated
@@ -890,6 +953,12 @@ pub(super) fn on_reorganize_partition(
             // The bundles of the final partitions.
             let bundles =
                 super::partition::alter_table_partition_bundles(txn, &info, Vec::new())?;
+            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail5") {
+                return Err(error);
+            }
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/updateVersionAndTableInfoErrInStateDeleteReorganization").is_some() {
+                return Err(DdlPlanError::plain_refusal("Injected error in StateDeleteReorganization"));
+            }
             active.job.schema_state = SchemaState::NONE;
             // `SetSchemaDiffForReorganizePartition` /
             // `SetSchemaDiffForPartitionModify`.
@@ -1084,9 +1153,19 @@ fn do_partition_reorg_work(
     };
     let outcome = outcome
         .filter(|outcome| outcome.job_id == active.job.id && outcome.partition_phase.is_some());
+    // Go `getReorgInfoFromPartitions`' failpoint: the reorg info is missing.
+    let mut missing_reorg_info = false;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/CheckReorgInfoEmptyErr", |value| {
+        missing_reorg_info = value.as_bool() == Some(true);
+    });
+    if missing_reorg_info {
+        return Err(DdlPlanError::from(
+            tidb_meta::meta_errors::ERR_DDL_REORG_ELEMENT_NOT_EXIST.gen_with_stack_by_args(&[]),
+        ));
+    }
     match outcome.map(|outcome| (&outcome.result, outcome.partition_phase)) {
         // Only an index reorganization answers an error.
-        Some((ReorgResult::Error(error), _)) => Err(error.clone()),
+        Some((ReorgResult::Error(error) | ReorgResult::StepError(error), _)) => Err(error.clone()),
         // Go `getReorgInfoFromPartitions`: the first visit persists the
         // snapshot and the handle.
         None if active.job.snapshot_version == 0 => Ok(
@@ -1159,6 +1238,17 @@ fn do_partition_reorg_work(
     }
 }
 
+/// Go's `reorgPartFail*` failpoints: "Failures will retry, then do
+/// rollback" -- the error counts half the error limit.
+fn reorg_part_fail(active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob, path: &str) -> Option<DdlPlanError> {
+    if !tidb_failpoint::eval(path).is_some_and(|val| val.bool()) {
+        return None;
+    }
+    active.job.error_count += tidb_vardef::ddl_error_count_limit() / 2;
+    let name = path.rsplit('/').next().unwrap_or(path);
+    Some(DdlPlanError::plain_refusal(format!("Injected error by {name}")))
+}
+
 /// Go `rollbackReorganizePartitionWithErr` (`convertReorgPartitionJob2RollbackJob`):
 /// the job turns to roll back, the adding partitions to be dropped by
 /// `rollbackLikeDropPartition`.
@@ -1190,30 +1280,27 @@ fn rollback_reorganize_partition_with_err(
             current.ddl_state,
         )
     };
-    let mut dropped_indexes = Vec::new();
     for index in info.indices.iter_deref() {
         let mut index = index.write();
-        if !index.unique {
-            continue;
-        }
         match changed.get(&index.id) {
             None => {}
+            // `partitionIndexOld`: revert the non-public state.
             Some(false) => {
                 if ddl_state == SchemaState::DELETE_REORGANIZATION {
                     index.state = SchemaState::PUBLIC;
                 }
             }
+            // `partitionIndexNew`: a copy may be public in delete
+            // reorganization, so it keeps taking writes for one more schema
+            // version; `rollbackLikeDropPartition` then moves it to delete
+            // only and removes it. A copy still in delete only never took
+            // writes and stays as is.
             Some(true) => {
-                if ddl_state == SchemaState::DELETE_REORGANIZATION {
+                if index.state != SchemaState::DELETE_ONLY {
                     index.state = SchemaState::WRITE_ONLY;
-                } else {
-                    dropped_indexes.push(index.clone_like_go());
                 }
             }
         }
-    }
-    for index in &dropped_indexes {
-        super::add_index::remove_index_and_hidden_columns(&mut info, index);
     }
     if ddl_state == SchemaState::DELETE_REORGANIZATION {
         let mut current = partition.write();

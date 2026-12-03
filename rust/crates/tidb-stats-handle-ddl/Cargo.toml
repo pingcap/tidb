@@ -23,3 +23,6 @@ tidb-variable = { path = "../tidb-variable" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

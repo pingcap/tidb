@@ -31,5 +31,6 @@ tidb-objstore = { path = "../tidb-objstore" }
 tidb-terror = { path = "../tidb-terror" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 serde_json.workspace = true
 tempfile.workspace = true

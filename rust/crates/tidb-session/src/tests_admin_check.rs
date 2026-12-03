@@ -1129,3 +1129,123 @@ fn admin_recover_and_cleanup_index_commit_on_their_own_like_go() {
     session.run("rollback").unwrap();
     session.run("admin check index t idx").unwrap();
 }
+
+/// Drops `index`'s entry for the table's first row, committed into the store
+/// (Go `indexOpr.Delete` + `txn.Commit`).
+fn delete_first_index_entry(session: &mut Session, table: &str, index: &str) {
+    let mut store = session.transaction_store().expect("a node session has a store");
+    let entry = session
+        .with_committed_catalog_mut(|catalog| {
+            let Some(tidb_infoschema::TableEntry::Kv(tbl)) = catalog.table_mut_in("test", table) else {
+                panic!("{table} is not stored as bytes");
+            };
+            let tbl = std::sync::Arc::make_mut(tbl);
+            let idx = tbl
+                .index_list_for_check()
+                .into_iter()
+                .find(|idx| idx.read().name.original().eq_ignore_ascii_case(index))
+                .expect("the index");
+            let entries = tbl.index_entries_for_check(&mut *store, idx.read().id).expect("entries");
+            Ok(entries[0].0.clone())
+        })
+        .unwrap();
+    session.delete_store_key_for_test(&entry).expect("delete the entry");
+}
+
+/// Go `TestFastAdminCheckWithError`: more indexes than the check's workers,
+/// each failing; the check answers the error rather than blocking.
+#[test]
+fn test_fast_admin_check_with_error() {
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockFastCheckTableError", "return(true)");
+    let mut session = Session::new();
+    session.run("drop table if exists admin_test").unwrap();
+    session
+        .run(
+            "create table admin_test (c1 int, c2 int,
+		key idx1(c1), key idx2(c1), key idx3(c1), key idx4(c1), key idx5(c1),
+		key idx6(c1), key idx7(c1), key idx8(c1), key idx9(c1), key idx10(c1))",
+        )
+        .unwrap();
+    assert_eq!(error_of(&mut session, "admin check table admin_test"), (1105, "mock fast check table error".to_owned()));
+}
+
+/// Go `TestFastAdminCheckQuickPassSkipBucketed`: a consistent index leaves at
+/// the global-checksum quick pass; an inconsistent one enters the bucketed
+/// refinement.
+#[test]
+fn test_fast_admin_check_quick_pass_skip_bucketed() {
+    let mut session = Session::new();
+    session.run("set tidb_enable_fast_table_check = 1").unwrap();
+    session.run("drop table if exists t").unwrap();
+    session.run("create table t (id int primary key, k int, key(k))").unwrap();
+    session.run("insert into t values (1, 1), (2, 2), (3, 3)").unwrap();
+    // If this failpoint is hit, it means we entered the bucketed refinement path.
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/mockFastCheckTableBucketedCalled",
+        "return(true)",
+    );
+    // Consistent case: should exit from global checksum quick pass and not enter bucketed refinement.
+    assert_check_passes(&mut session, "admin check table t");
+    // ... unless the quick pass is overridden (Go `forceAdminCheckBucketed`).
+    {
+        let _force = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/forceAdminCheckBucketed",
+            "return(true)",
+        );
+        assert_eq!(
+            error_of(&mut session, "admin check table t"),
+            (1105, "mock fast check table bucketed called".to_owned())
+        );
+    }
+    // Inconsistent case: should fall back to bucketed refinement (failpoint triggers).
+    delete_first_index_entry(&mut session, "t", "k");
+    assert_eq!(
+        error_of(&mut session, "admin check table t"),
+        (1105, "mock fast check table bucketed called".to_owned())
+    );
+}
+
+/// Go `TestFastAdminCheckPropagateSessionVarsToSysSession`: the system
+/// session the check runs on carries the user session's limits. Go also
+/// reads the session's memory tracker limit, which the system session's
+/// variable sets.
+#[test]
+fn test_fast_admin_check_propagate_session_vars_to_sys_session() {
+    let expected = ["2147483648", "7", "9", "600000", "600000"];
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<String>>));
+    let recorder = std::sync::Arc::clone(&seen);
+    let f: std::sync::Arc<tidb_executor::fast_check_table::AfterInitSessCtxFn> = std::sync::Arc::new(move |se, _| {
+        let rows = tidb_sqlexec::exec_sql(
+            &tikv_client::trace::TraceContext::new(),
+            se,
+            "select cast(@@tidb_mem_quota_query as char), cast(@@tidb_distsql_scan_concurrency as char), \
+             cast(@@tidb_executor_concurrency as char), cast(@@max_execution_time as char), \
+             cast(@@tikv_client_read_timeout as char)",
+            &[],
+        )
+        .expect("read the system session's variables");
+        *recorder.lock().unwrap() = Some(rows[0]
+            .iter()
+            .map(|datum| match datum {
+                tidb_datatype::Datum::String(text) => String::from_utf8_lossy(text.bytes()).into_owned(),
+                other => format!("{other:?}"),
+            })
+            .collect());
+    });
+    let _fp = tidb_failpoint::enable_call_ref_for_test(
+        "github.com/pingcap/tidb/pkg/executor/fastCheckTableAfterInitSessCtx",
+        f,
+    );
+    let mut session = Session::new();
+    session.run("set tidb_enable_fast_table_check = 1").unwrap();
+    session.run("drop table if exists t").unwrap();
+    session.run("create table t (id int primary key, k int, key(k))").unwrap();
+    session.run("insert into t values (1, 1)").unwrap();
+    session.run(&format!("set @@tidb_mem_quota_query = {}", expected[0])).unwrap();
+    session.run(&format!("set @@tidb_distsql_scan_concurrency = {}", expected[1])).unwrap();
+    session.run(&format!("set @@tidb_executor_concurrency = {}", expected[2])).unwrap();
+    session.run(&format!("set @@max_execution_time = {}", expected[3])).unwrap();
+    session.run(&format!("set @@tikv_client_read_timeout = {}", expected[4])).unwrap();
+    assert_check_passes(&mut session, "admin check table t");
+    assert_eq!(seen.lock().unwrap().take().expect("failpoint callback not triggered"), expected);
+}

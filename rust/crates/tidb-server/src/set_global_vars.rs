@@ -61,6 +61,12 @@ fn seed_registry(config: &NodeConfig, globals: &GlobalSysvars) {
             tidb_versioninfo::tidb_edition()
         ),
     );
+    if !config.global_config.performance.enable_stats_cache_mem_quota {
+        tidb_logutil::bg_logger().warn(
+            "performance.enable-stats-cache-mem-quota is deprecated and has no effect; the stats cache always uses its memory quota",
+            &[],
+        );
+    }
     // Go's `setInstanceVar` block: the `[instance]` values this instance
     // keeps over the `mysql.global_variables` rows.
     let instance = &config.global_config.instance;
@@ -112,6 +118,9 @@ fn seed_registry(config: &NodeConfig, globals: &GlobalSysvars) {
         globals.set_sys_var(tidb_vardef::tidb_vars::TIDB_SERVICE_SCOPE, scope);
     }
     let source = &config.global_config;
+    if source.split_table {
+        tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let on_off = |enabled: bool| if enabled { "ON" } else { "OFF" }.to_owned();
     // Go `variable.SetSysVar(vardef.TiDBForcePriority,
     // mysql.Priority2Str[mysql.Str2Priority(cfg.Instance.ForcePriority)])`.

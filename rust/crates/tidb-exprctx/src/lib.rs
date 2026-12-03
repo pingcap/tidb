@@ -14,6 +14,10 @@
 
 //! Go `pkg/expression/exprctx`: the evaluation and build context an expression runs in (`EvalContext` / `BuildContext`, Rust `Columns`), and the error an evaluation returns.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod context;
 pub mod optional;
 

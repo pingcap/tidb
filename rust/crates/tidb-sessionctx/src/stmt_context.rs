@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tidb_datatype::Datum;
 use tidb_context::WarningLevel;
 use tidb_context::WarningCollector;
-use tidb_txnkv::ReplicaReadType;
+use tidb_kv::ReplicaReadType;
 use tidb_context::SqlWarn;
 use tidb_exprctx::Columns;
 use tidb_exprctx::CurrentTso;
@@ -165,6 +165,10 @@ impl RetryIdQueue {
         Some(id)
     }
 
+    fn pending(&self) -> bool {
+        self.taken < self.previous.len()
+    }
+
     fn record(&mut self, id: u64) {
         self.current.push(id);
     }
@@ -200,6 +204,13 @@ impl RetryAutoIds {
     /// attempt before it did.
     pub fn reuse(&mut self) -> Option<u64> {
         self.increment.reuse()
+    }
+
+    /// Whether the previous attempt still has an id for the next row (Go
+    /// `RetryInfo.Retrying` with `GetCurrAutoIncrementID` answering).
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.increment.pending()
     }
 
     /// Go's `AddAutoIncrementID`: records the id a row was actually given.
@@ -258,7 +269,7 @@ impl RowIdShardGenerator {
 
 use tidb_variable::GlobalSysvarAccessor;
 
-/// Go `SessionVars.IndexLookUpPushDownPolicy`.
+/// The statement's snapshot of Go `SessionVars.IndexLookUpPushDownPolicy`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum IndexLookUpPushDownPolicy {
     /// Go `IndexLookUpPushDownPolicyHintOnly`.
@@ -377,17 +388,17 @@ impl PlannerWarningAppender {
 
 /// Go `TxnAdvisable.AdviseOptimizeWithPlan` as the statement's transaction
 /// provider answers it for the executor builder (Go passes the plan as
-/// `any`): `Some(check_ts)` when the plan keeps the transaction's current
-/// for-update timestamp instead of fetching a fresh one
-/// (`optimizeForNotFetchingLatestTS`), read under `RCCheckTS` when
-/// `check_ts`.
+/// `any`). The provider records its advice itself (repeatable read's
+/// `optimizeForNotFetchingLatestTS`, read committed's constant statement
+/// timestamp); the answer is read committed's `checkTSInWriteStmt`, which
+/// the statement's snapshot reads under as `RCCheckTS`.
 pub trait TxnPlanAdvisor: Send + Sync + std::fmt::Debug {
     /// The advice for `plan` (a `PhysicalPlan`).
     fn advise_optimize_with_plan(
         &self,
         plan: &dyn std::any::Any,
         insert_replace_or_on_duplicate: bool,
-    ) -> Option<bool>;
+    ) -> bool;
 
     /// Go `OptimisticTxnContextProvider.optimizeWithMaxTS`: the plan made
     /// the statement read at `math.MaxUint64`.
@@ -405,6 +416,18 @@ pub trait TxnPlanAdvisor: Send + Sync + std::fmt::Debug {
     fn prepare_txn_pipelined(&self, pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>) {
         let _ = pipelined;
     }
+}
+
+/// Go `ExecStmt.getMaxExecutionTime`'s DML exemptions, decided from the
+/// session when the statement context is built.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DmlTimeoutExempt {
+    /// Non-transactional DML, or `tidb_batch_commit`.
+    pub all: bool,
+    /// Deprecated batch INSERT outside a transaction.
+    pub batch_insert: bool,
+    /// Deprecated batch DELETE outside a transaction.
+    pub batch_delete: bool,
 }
 
 /// Go `session.PrepareTSFuture`'s session half, which a transaction's
@@ -510,14 +533,14 @@ impl std::ops::DerefMut for StmtContext {
 /// planDigest, startTime)` with everything but the group and the plan digest
 /// bound by the session when the statement starts.
 pub type RunawayDeriver =
-    Arc<dyn Fn(&str, &str) -> Option<Arc<dyn tidb_txnkv::RunawayChecker>> + Send + Sync>;
+    Arc<dyn Fn(&str, &str) -> Option<Arc<dyn tidb_kv::RunawayChecker>> + Send + Sync>;
 
 /// One statement's Go `StmtCtx.RunawayChecker` and the digests it is derived
 /// from, shared by every context of the statement and by its process-list
 /// row.
 #[derive(Default)]
 pub struct StatementRunaway {
-    /// Go `StmtCtx.SQLDigest`'s digest.
+    /// Go `StatementContext.SQLDigest`'s digest.
     sql_digest: String,
     /// Go `StmtCtx.planDigest` as `ExecStmt.Exec` sets it: `GetPlanDigest`
     /// runs there only for the checker.
@@ -525,7 +548,7 @@ pub struct StatementRunaway {
     /// `None` when resource control is off or the node has no runaway
     /// manager (Go's `EnableResourceControl && rm != nil`).
     deriver: Option<RunawayDeriver>,
-    checker: std::sync::OnceLock<Option<Arc<dyn tidb_txnkv::RunawayChecker>>>,
+    checker: std::sync::OnceLock<Option<Arc<dyn tidb_kv::RunawayChecker>>>,
     switch_group: std::sync::OnceLock<String>,
 }
 
@@ -538,7 +561,7 @@ impl StatementRunaway {
 
     /// The derived checker, if any.
     #[must_use]
-    pub fn checker(&self) -> Option<Arc<dyn tidb_txnkv::RunawayChecker>> {
+    pub fn checker(&self) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
         self.checker.get().cloned().flatten()
     }
 }
@@ -589,6 +612,8 @@ pub struct StmtContextSessionState {
     pub planned_apply: Arc<AtomicBool>,
     /// The session's cell for Go `StmtCtx.ReadFromTableCache`.
     pub read_from_table_cache: Arc<AtomicBool>,
+    /// The session's cell for Go `ExecStmt.PointGet`'s short path.
+    pub short_point_get: Arc<AtomicBool>,
     /// The session's cell for Go `ExecStmt.Ti`.
     pub telemetry_info: Arc<Mutex<crate::telemetry_info::TelemetryInfo>>,
     /// Current catalog sequence snapshot; `None` reaches no sequence.
@@ -678,6 +703,7 @@ impl Default for StmtContextSessionState {
             row_id_shards: Arc::default(),
             planned_apply: Arc::default(),
             read_from_table_cache: Arc::default(),
+            short_point_get: Arc::default(),
             telemetry_info: Arc::default(),
             sequences: None,
             sequence_state: Arc::default(),
@@ -774,6 +800,7 @@ struct StmtSessionVars {
     resource_group_name: String,
     user_vars: Option<tidb_variable::user_vars::UserVars>,
     sql_killer: Arc<tidb_sqlkiller::SqlKiller>,
+    stmt_mem_tracker: Arc<tidb_memory::Tracker>,
     has_table_ids: bool,
     in_insert_update_or_delete: bool,
     current_tso: CurrentTso,
@@ -856,6 +883,10 @@ impl tidb_expropt::SessionVars for StmtSessionVars {
 
     fn sql_killer(&self) -> Option<Arc<tidb_sqlkiller::SqlKiller>> {
         Some(Arc::clone(&self.sql_killer))
+    }
+
+    fn stmt_mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
+        Some(Arc::clone(&self.stmt_mem_tracker))
     }
 
     fn stmt_has_table_ids(&self) -> bool {
@@ -1263,6 +1294,8 @@ pub struct StmtContextData {
     /// Go `StmtCtx.ReadFromTableCache`: a read of this statement was served
     /// by a cached table's in-memory copy.
     read_from_table_cache: Arc<AtomicBool>,
+    /// Go `ExecStmt.PointGet`: the statement ran the short point-get path.
+    short_point_get: Arc<AtomicBool>,
     /// Go `ExecStmt.Ti`, which the executor builder writes.
     telemetry_info: Arc<Mutex<crate::telemetry_info::TelemetryInfo>>,
     /// The exact Go `func(string)` value copied from the session context.
@@ -1326,7 +1359,7 @@ pub struct StmtContextData {
     resource_group_name: String,
     /// Go `DistSQLContext`'s `InRestrictedSQL` / `RequestSourceType` /
     /// `ExplicitRequestSourceType`, from the session vars.
-    request_source: tidb_txnkv::RequestSource,
+    request_source: tidb_kv::RequestSource,
     /// Go `SessionVars.GetReplicaRead()` for this statement.
     replica_read: ReplicaReadType,
     read_replica_scope: Option<String>,
@@ -1389,7 +1422,7 @@ pub struct StmtContextData {
     mdl_related_table: Option<MdlRelatedTableRecorder>,
     /// See [`StmtContextSessionState::related_table_ids`].
     related_table_ids: Option<MdlRelatedTableRecorder>,
-    /// Go `StmtCtx.GetOrStoreStmtCache(StmtSafeTSCacheKey, ...)`: the min
+    /// Go `StatementContext.GetOrStoreStmtCache(StmtSafeTSCacheKey, ...)`: the min
     /// SafeTS the statement's first `GetStmtMinSafeTime` read.
     stmt_safe_ts: Arc<std::sync::OnceLock<u64>>,
     /// See [`StmtContextSessionState::locked_tables`].
@@ -1568,7 +1601,7 @@ pub struct StmtContextData {
     mpp_exchange_compression_mode: tidb_vardef::modes::ExchangeCompressionMode,
     /// Go `SessionVars.ChooseMppVersion()`: `mpp_version`, the newest when
     /// unspecified.
-    mpp_version: tidb_txnkv::MppVersion,
+    mpp_version: tidb_kv::MppVersion,
     /// Go `SessionVars.TiFlashFastScan` (`tiflash_fastscan`).
     tiflash_fast_scan: bool,
     /// The TiFlash servers Go's `handleFineGrainedShuffle` sizes streams
@@ -1584,7 +1617,7 @@ pub struct StmtContextData {
     /// Go's query-scoped `kv.QueryCopStoreLimiter`, created once per
     /// statement when `tidb_query_cop_store_limit` is positive and shared by
     /// all coprocessor scans in that statement.
-    query_cop_store_limiter: Option<Arc<tidb_txnkv::QueryCopStoreLimiter>>,
+    query_cop_store_limiter: Option<Arc<tidb_kv::QueryCopStoreLimiter>>,
     /// Go `txn.IsPessimistic()` half of `optimizeDupKeyCheckForNormalInsert`
     /// (`pkg/executor/insert.go:331-337`), resolved for the current or
     /// implicit statement transaction. On a user connection this transaction
@@ -1607,13 +1640,13 @@ pub struct StmtContextData {
     /// Go `StmtCtx.InHandleForeignKeyTrigger`: a foreign-key cascade
     /// statement is running.
     in_handle_foreign_key_trigger: Arc<std::sync::atomic::AtomicBool>,
-    /// Go `StmtCtx.UpdatedRows`: the rows the statement's updates changed,
+    /// Go `StatementContext.UpdatedRows`: the rows the statement's updates changed,
     /// the foreign-key cascade statements it ran included.
     updated_rows: Arc<std::sync::atomic::AtomicU64>,
     /// Whether a foreign-key cascade statement is being planned, after the
     /// statement's own writes (see [`Self::plans_fk_cascade`]).
     plans_fk_cascade: Arc<std::sync::atomic::AtomicBool>,
-    /// Go `StmtCtx.AddAffectedRows` for a write whose statement answers rows
+    /// Go `StatementContext.AddAffectedRows` for a write whose statement answers rows
     /// (`EXPLAIN ANALYZE` of an INSERT/UPDATE/DELETE), which the result
     /// set's terminal OK packet reports.
     affected_rows: Arc<std::sync::atomic::AtomicU64>,
@@ -1626,6 +1659,8 @@ pub struct StmtContextData {
     pessimistic_check_in_prewrite: bool,
     /// Go `SessionVars.EnableMutationChecker` (`@@tidb_enable_mutation_checker`).
     enable_mutation_checker: bool,
+    /// Go `SessionVars.EnableAdaptiveLimitScan` (`@@tidb_enable_adaptive_limit_scan`).
+    enable_adaptive_limit_scan: bool,
     /// Go `SessionVars.ConstraintCheckInPlace` (`@@tidb_constraint_check_in_place`).
     /// `optimizeDupKeyCheckForNormalInsert` (`pkg/executor/insert.go:331-337`)
     /// combines this with the transaction mode to select lazy checking.
@@ -1813,10 +1848,10 @@ pub struct StmtContextData {
     kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     /// Go `KvExecCounter.RPCInterceptor()`, built once per statement so every
     /// request the statement configures runs the same interceptor.
-    rpc_interceptor: tidb_txnkv::RpcInterceptorOption,
+    rpc_interceptor: tidb_kv::RpcInterceptorOption,
     /// Go's statement ctx `RUDetails` and `StmtCtx.GetResourceGroupTagger`,
     /// as the session publishes them for the statement that runs.
-    statement_kv_context: Option<tidb_txnkv::StatementKvContextCell>,
+    statement_kv_context: Option<tidb_kv::StatementKvContextCell>,
     keys_read: KeysReadBudget,
     /// Go `StmtCtx.ExecDetails`/`RuntimeStatsColl` as the consumer of every
     /// coprocessor response this statement reads; `None` unless the
@@ -1937,6 +1972,8 @@ pub struct StmtContextData {
     /// Go `SessionVars.OptIndexPruneThreshold`.
     opt_index_prune_threshold: i32,
     range_max_size: i64,
+    /// Go `SessionVars.RangeMaxCount` (master #70768).
+    range_max_count: i64,
     /// Go `RangerContext.OptPrefixIndexSingleScan`.
     opt_prefix_index_single_scan: bool,
     /// Go `SessionVars.preferRangeScan` (`tidb_opt_prefer_range_scan`).
@@ -1972,6 +2009,13 @@ pub struct StmtContextData {
     enable_skew_distinct_agg: bool,
     /// Go `SessionVars.GetMaxExecutionTime()`, in milliseconds.
     max_execution_time_ms: u64,
+    /// Go `SessionVars.DMLMaxExecutionTime` for this statement; zero
+    /// disables it.
+    dml_max_execution_time_ms: u64,
+    /// Go `ExecStmt.getMaxExecutionTime`'s exemptions, which can commit
+    /// incrementally: non-transactional or batch DML (`all`), batch INSERT
+    /// and batch DELETE.
+    dml_timeout_exempt: DmlTimeoutExempt,
     /// Go `StmtCtx.IsSyncStatsFailed`.
     sync_stats_failed: Arc<AtomicBool>,
     /// Go `StmtCtx.OperatorNum`, populated by
@@ -2038,6 +2082,16 @@ pub struct StmtContextData {
     apply_cache_capacity: i64,
     enable_parallel_apply: bool,
     allow_derive_topn: bool,
+    /// Go `SessionVars.EnableChunkRPC` (`tidb_enable_chunk_rpc`).
+    enable_chunk_rpc: bool,
+    /// Go `SessionVars.TiFlashFineGrainedShuffleBatchSize`.
+    tiflash_fine_grained_shuffle_batch_size: u64,
+    /// Go `SessionVars.EnableParallelHashaggSpill`.
+    enable_parallel_hashagg_spill: bool,
+    /// Go `SessionVars.TrackAggregateMemoryUsage`.
+    track_aggregate_memory_usage: bool,
+    /// Go `SessionVars.SlowQueryFile` (`tidb_slow_query_file`).
+    slow_query_file: String,
     /// Which `ResetContextOfStmt` arm built this context; see
     /// [`StatementClass`]. It is an INPUT to [`StmtContext::push_down_flags`],
     /// which is why it rides the context rather than being re-derived at the
@@ -2275,6 +2329,14 @@ context_configuration! {
     #[must_use]
     pub fn with_range_max_size(mut self, bytes: i64) -> Self {
         self.range_max_size = bytes;
+        self
+    }
+
+    /// Sets skyline pruning's equality/IN range-count threshold; zero
+    /// disables it.
+    #[must_use]
+    pub fn with_range_max_count(mut self, count: i64) -> Self {
+        self.range_max_count = count;
         self
     }
 
@@ -2538,7 +2600,31 @@ context_configuration! {
     /// Go ParallelApply's independently cancellable child request context.
     pub fn with_coprocessor_worker_scope(mut self) -> Self { self.memory = self.memory.clone().with_coprocessor_worker_scope(); self }
     pub fn with_parallel_apply(mut self, enabled: bool) -> Self { self.enable_parallel_apply = enabled; self }
-    /// Go `SessionVars.AllowDeriveTopN`, captured at statement start.
+    /// Go `SessionVars.EnableChunkRPC`, captured at statement start.
+    #[must_use]
+    pub fn with_enable_chunk_rpc(mut self, enabled: bool) -> Self {
+        self.enable_chunk_rpc = enabled;
+        self
+    }
+    /// The session variables an executor reads through [`Columns::sysvar`],
+    /// captured at statement start: Go `SessionVars.
+    /// TiFlashFineGrainedShuffleBatchSize`, `EnableParallelHashaggSpill`,
+    /// `TrackAggregateMemoryUsage` and `SlowQueryFile`.
+    #[must_use]
+    pub fn with_executor_session_vars(
+        mut self,
+        tiflash_fine_grained_shuffle_batch_size: u64,
+        enable_parallel_hashagg_spill: bool,
+        track_aggregate_memory_usage: bool,
+        slow_query_file: String,
+    ) -> Self {
+        self.tiflash_fine_grained_shuffle_batch_size = tiflash_fine_grained_shuffle_batch_size;
+        self.enable_parallel_hashagg_spill = enable_parallel_hashagg_spill;
+        self.track_aggregate_memory_usage = track_aggregate_memory_usage;
+        self.slow_query_file = slow_query_file;
+        self
+    }
+    /// Sets the statement's snapshot of Go `SessionVars.AllowDeriveTopN`, captured at statement start.
     #[must_use]
     pub fn with_allow_derive_topn(mut self, enabled: bool) -> Self { self.allow_derive_topn = enabled; self }
 
@@ -2882,7 +2968,7 @@ context_configuration! {
     /// Retains the statement counter through every execution context clone.
     #[must_use]
     pub fn with_kv_exec_counter(mut self, counter: tidb_topsql_stmtstats::KvExecCounterHandle) -> Self {
-        self.rpc_interceptor = tidb_txnkv::RpcInterceptorOption::new(counter.rpc_interceptor());
+        self.rpc_interceptor = tidb_kv::RpcInterceptorOption::new(counter.rpc_interceptor());
         self.kv_exec_counter = counter;
         self
     }
@@ -2893,7 +2979,7 @@ context_configuration! {
     #[must_use]
     pub fn with_statement_kv_context(
         mut self,
-        context: Option<tidb_txnkv::StatementKvContextCell>,
+        context: Option<tidb_kv::StatementKvContextCell>,
     ) -> Self {
         self.statement_kv_context = context;
         self
@@ -2955,7 +3041,7 @@ context_configuration! {
     /// Attaches the session's request source to the statement's DistSQL
     /// requests (Go `SetFromSessionVars`).
     #[must_use]
-    pub fn with_request_source(mut self, source: tidb_txnkv::RequestSource) -> Self {
+    pub fn with_request_source(mut self, source: tidb_kv::RequestSource) -> Self {
         self.request_source = source;
         self
     }
@@ -3078,7 +3164,7 @@ context_configuration! {
     #[must_use]
     pub fn with_query_cop_store_limiter(
         mut self,
-        limiter: Option<Arc<tidb_txnkv::QueryCopStoreLimiter>>,
+        limiter: Option<Arc<tidb_kv::QueryCopStoreLimiter>>,
     ) -> Self {
         self.query_cop_store_limiter = limiter;
         self
@@ -3135,7 +3221,7 @@ context_configuration! {
 
     /// Sets Go `ChooseMppVersion()` for this statement.
     #[must_use]
-    pub fn with_mpp_version(mut self, version: tidb_txnkv::MppVersion) -> Self {
+    pub fn with_mpp_version(mut self, version: tidb_kv::MppVersion) -> Self {
         self.mpp_version = version;
         self
     }
@@ -3234,6 +3320,13 @@ context_configuration! {
     #[must_use]
     pub fn with_enable_mutation_checker(mut self, enabled: bool) -> Self {
         self.enable_mutation_checker = enabled;
+        self
+    }
+
+    /// Sets `@@tidb_enable_adaptive_limit_scan` for this statement.
+    #[must_use]
+    pub fn with_enable_adaptive_limit_scan(mut self, enabled: bool) -> Self {
+        self.enable_adaptive_limit_scan = enabled;
         self
     }
 
@@ -3648,6 +3741,7 @@ impl StmtContext {
             runaway: session.runaway,
             index_force: Arc::default(),
             read_from_table_cache: Arc::clone(&session.read_from_table_cache),
+            short_point_get: Arc::clone(&session.short_point_get),
             telemetry_info: Arc::clone(&session.telemetry_info),
             breakpoint_notify_func: session.breakpoint_notify_func,
             division_by_zero,
@@ -3678,7 +3772,7 @@ impl StmtContext {
             sysdate_is_now: false,
             time_zone: None,
             resource_group_name: session.resource_group_name,
-            request_source: tidb_txnkv::RequestSource::default(),
+            request_source: tidb_kv::RequestSource::default(),
             replica_read: ReplicaReadType::Leader,
             read_replica_scope: None,
             is_staleness: false,
@@ -3754,7 +3848,7 @@ impl StmtContext {
             txn_plan_advisor: None,
             tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession::default(),
             mpp_exchange_compression_mode: tidb_vardef::modes::ExchangeCompressionMode::RECOMMENDED,
-            mpp_version: tidb_txnkv::MppVersion::NEWEST,
+            mpp_version: tidb_kv::MppVersion::NEWEST,
             tiflash_fast_scan: false,
             tiflash_cluster_info: None,
             weak_consistency: false,
@@ -3774,6 +3868,7 @@ impl StmtContext {
             optimistic_transaction: false,
             pessimistic_check_in_prewrite: false,
             enable_mutation_checker: false,
+            enable_adaptive_limit_scan: false,
             constraint_check_in_place: false,
             allow_remove_auto_inc: false,
             clustered_index_def_mode: tidb_vardef::modes::ClusteredIndexDefMode(
@@ -3885,6 +3980,7 @@ impl StmtContext {
             stats_load_pseudo_timeout: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_PSEUDO_TIMEOUT,
             opt_index_prune_threshold: 20,
             range_max_size: tidb_vardef::defaults::DEF_TIDB_OPT_RANGE_MAX_SIZE,
+            range_max_count: tidb_vardef::defaults::DEF_TIDB_OPT_RANGE_MAX_COUNT,
             opt_prefix_index_single_scan: true,
             prefer_range_scan: tidb_vardef::defaults::DEF_OPT_PREFER_RANGE_SCAN,
             optimizer_use_invisible_indexes: false,
@@ -3904,6 +4000,8 @@ impl StmtContext {
                 tidb_vardef::defaults::DEF_OPT_ENABLE_NO_DECORRELATE_IN_SELECT,
             enable_skew_distinct_agg: tidb_vardef::defaults::DEF_TIDB_SKEW_DISTINCT_AGG,
             max_execution_time_ms: 0,
+            dml_max_execution_time_ms: 0,
+            dml_timeout_exempt: DmlTimeoutExempt::default(),
             sync_stats_failed: Arc::default(),
             operator_num: Arc::default(),
             column_stats_usage: None,
@@ -3930,6 +4028,11 @@ impl StmtContext {
             apply_cache_capacity: tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_APPLY_CACHE,
             enable_parallel_apply: false,
             allow_derive_topn: false,
+            enable_chunk_rpc: true,
+            tiflash_fine_grained_shuffle_batch_size: tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64,
+            enable_parallel_hashagg_spill: tidb_vardef::defaults::DEF_TIDB_ENABLE_PARALLEL_HASHAGG_SPILL,
+            track_aggregate_memory_usage: tidb_vardef::defaults::DEF_TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
+            slow_query_file: String::new(),
             statement_class: StatementClass::Other,
             enable_stable_result_mode: false,
             ignore_inlist_plan_digest: tidb_vardef::defaults::DEF_TIDB_IGNORE_INLIST_PLAN_DIGEST,
@@ -4479,10 +4582,16 @@ impl StmtContext {
             .clone()
     }
 
-    /// Go `SessionVars.RangeMaxSize`.
+    /// The statement's snapshot of Go `SessionVars.RangeMaxSize`.
     #[must_use]
     pub fn range_max_size(&self) -> i64 {
         self.range_max_size
+    }
+
+    /// The statement's snapshot of Go `SessionVars.RangeMaxCount`.
+    #[must_use]
+    pub fn range_max_count(&self) -> i64 {
+        self.range_max_count
     }
 
     /// The scanner `sql_mode` flags for this statement's re-parses.
@@ -4615,7 +4724,7 @@ impl StmtContext {
         self.enable_pseudo_for_outdated_stats
     }
 
-    /// Go `SessionVars.StatsLoadSyncWait`, in milliseconds.
+    /// The statement's snapshot of Go `SessionVars.StatsLoadSyncWait`, in milliseconds.
     #[must_use]
     pub fn stats_load_sync_wait_ms(&self) -> u64 {
         self.stats_load_sync_wait_ms
@@ -4627,7 +4736,7 @@ impl StmtContext {
         self.stats_load_pseudo_timeout
     }
 
-    /// Go `SessionVars.OptIndexPruneThreshold`.
+    /// The statement's snapshot of Go `SessionVars.OptIndexPruneThreshold`.
     #[must_use]
     pub fn opt_index_prune_threshold(&self) -> i32 {
         self.opt_index_prune_threshold
@@ -4704,7 +4813,7 @@ impl StmtContext {
         self.enable_no_decorrelate_in_select
     }
 
-    /// Go `SessionVars.EnableRedactLog`.
+    /// The statement's snapshot of Go `SessionVars.EnableRedactLog`.
     #[must_use]
     pub fn enable_redact_log(&self) -> &str {
         &self.enable_redact_log
@@ -5052,7 +5161,7 @@ impl StmtContext {
         }
     }
 
-    /// Go `StmtCtx.ResetAlternativeLogicalPlanSignals`, with the plan
+    /// Go `StatementContext.ResetAlternativeLogicalPlanSignals`, with the plan
     /// builder's marks a fresh round starts without.
     pub fn reset_alternative_logical_plan_signals(&self) {
         let signals = &self.alternative_logical_plan_signals;
@@ -5232,7 +5341,7 @@ impl StmtContext {
         (&self.connection_charset, &self.connection_collation)
     }
 
-    /// Go `SessionVars.DefaultCollationForUTF8MB4`.
+    /// The statement's snapshot of Go `SessionVars.DefaultCollationForUTF8MB4`.
     #[must_use]
     pub fn default_collation_for_utf8mb4(&self) -> &str {
         &self.default_collation_for_utf8mb4
@@ -5347,31 +5456,31 @@ impl StmtContext {
         self.cte_max_recursion_depth
     }
 
-    /// Go `SessionVars.IndexJoinMaxScanRowsRatio`.
+    /// The statement's snapshot of Go `SessionVars.IndexJoinMaxScanRowsRatio`.
     #[must_use]
     pub fn index_join_max_scan_rows_ratio(&self) -> f64 {
         self.index_join_max_scan_rows_ratio
     }
 
-    /// Go `SessionVars.OptOrderingIdxSelRatio`.
+    /// The statement's snapshot of Go `SessionVars.OptOrderingIdxSelRatio`.
     #[must_use]
     pub fn opt_ordering_idx_sel_ratio(&self) -> f64 {
         self.ordering_index_selectivity_ratio
     }
 
-    /// Go `SessionVars.OptOrderingIdxSelThresh`.
+    /// The statement's snapshot of Go `SessionVars.OptOrderingIdxSelThresh`.
     #[must_use]
     pub fn opt_ordering_idx_sel_thresh(&self) -> f64 {
         self.ordering_index_selectivity_threshold
     }
 
-    /// Go `SessionVars.AllowProjectionPushDown`.
+    /// The statement's snapshot of Go `SessionVars.AllowProjectionPushDown`.
     #[must_use]
     pub fn allow_projection_push_down(&self) -> bool {
         self.allow_projection_push_down
     }
 
-    /// Go `SessionVars.AllowDistinctAggPushDown`.
+    /// The statement's snapshot of Go `SessionVars.AllowDistinctAggPushDown`.
     #[must_use]
     pub fn allow_distinct_agg_push_down(&self) -> bool {
         self.allow_distinct_agg_push_down
@@ -5395,7 +5504,7 @@ impl StmtContext {
         self.partial_ordered_index_for_topn
     }
 
-    /// Go `SessionVars.EnableINLJoinInnerMultiPattern`.
+    /// The statement's snapshot of Go `SessionVars.EnableINLJoinInnerMultiPattern`.
     #[must_use]
     pub fn enable_inl_join_inner_multi_pattern(&self) -> bool {
         self.enable_inl_join_inner_multi_pattern
@@ -5407,13 +5516,13 @@ impl StmtContext {
         self.enable_hash_join
     }
 
-    /// Go `SessionVars.OptimizerEnableNAAJ`.
+    /// The statement's snapshot of Go `SessionVars.OptimizerEnableNAAJ`.
     #[must_use]
     pub fn optimizer_enable_naaj(&self) -> bool {
         self.enable_null_aware_anti_join
     }
 
-    /// Go `SessionVars.LimitPushDownThreshold`.
+    /// The statement's snapshot of Go `SessionVars.LimitPushDownThreshold`.
     #[must_use]
     pub fn limit_push_down_threshold(&self) -> u64 {
         self.limit_push_down_threshold
@@ -5433,13 +5542,13 @@ impl StmtContext {
         self.index_lookup_push_down_session
     }
 
-    /// Go `SessionVars.HypoIndexes`, when the session defined any.
+    /// The statement's snapshot of Go `SessionVars.HypoIndexes`, when the session defined any.
     #[must_use]
     pub fn hypo_indexes(&self) -> Option<&tidb_variable::hypo_index::HypoIndexes> {
         self.hypo_indexes.as_deref()
     }
 
-    /// Go `SessionVars.HypoTiFlashReplicas`, when the session defined any.
+    /// The statement's snapshot of Go `SessionVars.HypoTiFlashReplicas`, when the session defined any.
     #[must_use]
     pub fn hypo_tiflash_replicas(&self) -> Option<&tidb_variable::hypo_index::HypoTiFlashReplicas> {
         self.hypo_tiflash_replicas.as_deref()
@@ -5505,6 +5614,12 @@ impl StmtContext {
         self.cost_session.index_lookup_size.max(1.0) as usize
     }
 
+    /// Go `SessionVars.EnableAdaptiveLimitScan`.
+    #[must_use]
+    pub fn enable_adaptive_limit_scan(&self) -> bool {
+        self.enable_adaptive_limit_scan
+    }
+
     /// Go `SessionVars.ProjectionConcurrency()`: `tidb_projection_concurrency`
     /// when set, else `tidb_executor_concurrency` (the session resolves that
     /// fallback into the cost environment).
@@ -5528,14 +5643,14 @@ impl StmtContext {
         )
     }
 
-    /// Go `SessionVars.TiDBOptJoinReorderThreshold`. Non-positive -- and `0`
+    /// The statement's snapshot of Go `SessionVars.TiDBOptJoinReorderThreshold`. Non-positive -- and `0`
     /// is the shipped default -- means the DP join-reorder solver never runs.
     #[must_use]
     pub fn tidb_opt_join_reorder_threshold(&self) -> i32 {
         self.join_reorder_threshold
     }
 
-    /// Go `SessionVars.AllowAggPushDown`.
+    /// The statement's snapshot of Go `SessionVars.AllowAggPushDown`.
     #[must_use]
     pub fn allow_agg_push_down(&self) -> bool {
         self.allow_agg_push_down
@@ -5579,13 +5694,13 @@ impl StmtContext {
         self.cartesian_join_order_threshold
     }
 
-    /// Go `SessionVars.EnableAdvancedJoinHint`.
+    /// The statement's snapshot of Go `SessionVars.EnableAdvancedJoinHint`.
     #[must_use]
     pub fn enable_advanced_join_hint(&self) -> bool {
         self.advanced_join_hint
     }
 
-    /// Go `SessionVars.TiDBOptJoinReorderThroughProj`. `OFF` is the shipped
+    /// The statement's snapshot of Go `SessionVars.TiDBOptJoinReorderThroughProj`. `OFF` is the shipped
     /// default, under which a `Projection` over a join is an atomic group
     /// leaf and the relations below it never join the group.
     #[must_use]
@@ -5593,7 +5708,7 @@ impl StmtContext {
         self.join_reorder_through_proj
     }
 
-    /// Go `SessionVars.TiDBOptJoinReorderThroughSel`. `OFF` is the shipped
+    /// The statement's snapshot of Go `SessionVars.TiDBOptJoinReorderThroughSel`. `OFF` is the shipped
     /// default, under which a `LogicalSelection` between two joins is a
     /// barrier `extractJoinGroupImpl` stops at
     /// (`rule_join_reorder.go:67-80`), so the relations below it form their
@@ -5603,7 +5718,7 @@ impl StmtContext {
         self.join_reorder_through_sel
     }
 
-    /// Go `SessionVars.EnableOuterJoinReorder`, whose shipped default is ON
+    /// The statement's snapshot of Go `SessionVars.EnableOuterJoinReorder`, whose shipped default is ON
     /// (`vardef.DefTiDBEnableOuterJoinReorder = true`). OFF puts back the
     /// stop `extractJoinGroupImpl` spells right after its own list: "If the
     /// session var is set to off, we will still reject the outer joins."
@@ -5612,7 +5727,7 @@ impl StmtContext {
         self.outer_join_reorder
     }
 
-    /// Go `SessionVars.AllowWriteRowID`.
+    /// The statement's snapshot of Go `SessionVars.AllowWriteRowID`.
     #[must_use]
     pub fn allow_write_row_id(&self) -> bool {
         self.allow_write_row_id
@@ -5655,6 +5770,12 @@ impl StmtContext {
     /// Go `StmtCtx.ReadFromTableCache = true`.
     pub fn set_read_from_table_cache(&self) {
         self.0.read_from_table_cache.store(true, Ordering::Release);
+    }
+
+    /// Go `ExecStmt.PointGet` in place of `runStmt`: the statement took the
+    /// short point-get path.
+    pub fn set_short_point_get(&self) {
+        self.0.short_point_get.store(true, Ordering::Release);
     }
 
     /// Go `StmtCtx.ReadFromTableCache`.
@@ -5807,7 +5928,7 @@ impl StmtContext {
         self.in_execute
     }
 
-    /// Go `StmtCtx.GetPlan()` unwrapped to its physical plan, once the
+    /// Go `StatementContext.GetPlan()` unwrapped to its physical plan, once the
     /// statement published it.
     #[must_use]
     pub fn stmt_plan(&self) -> Option<tidb_stmtctx::StoredPlan> {
@@ -5826,7 +5947,7 @@ impl StmtContext {
         mut plan: ProcessPlanInfo,
         execution_started: Option<(std::time::Instant, chrono::DateTime<chrono::Utc>)>,
     ) {
-        plan.max_execution_time = self.max_execution_time_ms();
+        plan.max_execution_time = self.statement_max_execution_time_ms();
         plan.execution_started = execution_started;
         // Go's slow log reads `StmtCtx.GetUsedStatsInfo(false)` and
         // `StmtCtx.IsSyncStatsFailed` after execution; planning is what
@@ -5898,7 +6019,7 @@ impl StmtContext {
     pub fn static_partition_prune(&self) -> bool {
         self.static_partition_prune || self.dynamic_prune_disabled.load(Ordering::Acquire)
     }
-    /// Go `SessionVars.SkipMissingPartitionStats`.
+    /// The statement's snapshot of Go `SessionVars.SkipMissingPartitionStats`.
     #[must_use]
     pub fn skip_missing_partition_stats(&self) -> bool {
         self.skip_missing_partition_stats
@@ -5910,7 +6031,7 @@ impl StmtContext {
         self.dynamic_prune_disabled.store(true, Ordering::Release);
     }
 
-    /// Go `SessionVars.SelectLimit`; `u64::MAX` means no session-level cap.
+    /// The statement's snapshot of Go `SessionVars.SelectLimit`; `u64::MAX` means no session-level cap.
     #[must_use]
     pub fn select_limit(&self) -> u64 {
         self.select_limit
@@ -5969,7 +6090,7 @@ impl StmtContext {
 
     /// Returns the query-scoped per-store coprocessor limiter, if enabled.
     #[must_use]
-    pub fn query_cop_store_limiter(&self) -> Option<Arc<tidb_txnkv::QueryCopStoreLimiter>> {
+    pub fn query_cop_store_limiter(&self) -> Option<Arc<tidb_kv::QueryCopStoreLimiter>> {
         self.query_cop_store_limiter.clone()
     }
 
@@ -6017,9 +6138,22 @@ impl StmtContext {
         self.txn_plan_advisor.as_ref()
     }
 
+    /// Go `PlanCtxExtended.AdviseTxnWarmup` -> `txnManager.AdviseWarmup`:
+    /// the provider warms the transaction up (requests its timestamps),
+    /// except under `tidb_dml_type = bulk`, whose transaction prepares at its
+    /// activation, where pipelined DML is decided.
+    pub fn advise_txn_warmup(&self) {
+        let Some(advisor) = self.txn_plan_advisor() else {
+            return;
+        };
+        if !self.session_txn_future().is_some_and(|session| session.bulk_dml_enabled()) {
+            advisor.advise_warmup();
+        }
+    }
+
     /// Go `SessionVars.ChooseMppVersion()`.
     #[must_use]
-    pub fn mpp_version(&self) -> tidb_txnkv::MppVersion {
+    pub fn mpp_version(&self) -> tidb_kv::MppVersion {
         self.mpp_version
     }
 
@@ -6277,7 +6411,7 @@ impl StmtContext {
 
     /// The source the statement's DistSQL requests carry.
     #[must_use]
-    pub fn request_source(&self) -> &tidb_txnkv::RequestSource {
+    pub fn request_source(&self) -> &tidb_kv::RequestSource {
         &self.request_source
     }
 
@@ -6324,7 +6458,7 @@ impl StmtContext {
         self.store_batch_size
     }
 
-    /// Go `SessionVars.TiFlashReplicaRead`.
+    /// The statement's snapshot of Go `SessionVars.TiFlashReplicaRead`.
     #[must_use]
     pub fn tiflash_replica_read(&self) -> tidb_tiflash::ReplicaRead {
         self.tiflash_replica_read
@@ -6381,17 +6515,17 @@ impl StmtContext {
 
     /// Go `StmtCtx.RunawayChecker`.
     #[must_use]
-    pub fn runaway_checker(&self) -> Option<Arc<dyn tidb_txnkv::RunawayChecker>> {
+    pub fn runaway_checker(&self) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
         self.runaway.checker.get().cloned().flatten()
     }
 
-    /// Go `StmtCtx.SQLDigest`'s digest, in hex.
+    /// Go `StatementContext.SQLDigest`'s digest, in hex.
     #[must_use]
     pub fn sql_digest(&self) -> &str {
         &self.runaway.sql_digest
     }
 
-    /// Go `StmtCtx.GetPlanDigest`'s digest, in hex: empty until something
+    /// Go `StatementContext.GetPlanDigest`'s digest, in hex: empty until something
     /// set it, which before the executors run is `ExecStmt.Exec`'s runaway
     /// step or the plan cache (`SetPlanDigest` of the cached plan's).
     #[must_use]
@@ -6433,6 +6567,39 @@ impl StmtContext {
     #[must_use]
     pub fn coprocessor_read_policy(&self) -> &tidb_distsql::remote_scan::CoprocessorReadPolicy {
         &self.coprocessor_read_policy
+    }
+
+    /// Sets the statement's transactional DML budget (see
+    /// [`Self::statement_max_execution_time_ms`]).
+    #[must_use]
+    pub fn with_dml_max_execution_time(mut self, ms: u64, exempt: DmlTimeoutExempt) -> Self {
+        self.dml_max_execution_time_ms = ms;
+        self.dml_timeout_exempt = exempt;
+        self
+    }
+
+    /// Go `ExecStmt.getMaxExecutionTime`: the timeout of the current
+    /// statement. `max_execution_time` keeps its MySQL-compatible
+    /// SELECT-only meaning, while `tidb_dml_max_execution_time` applies to
+    /// transactional DML; EXPLAIN ANALYZE DML commits before its result set
+    /// is consumed and keeps none.
+    #[must_use]
+    pub fn statement_max_execution_time_ms(&self) -> u64 {
+        if self.dml_max_execution_time_ms > 0
+            && matches!(
+                self.statement_class,
+                StatementClass::Insert | StatementClass::Update | StatementClass::Delete
+            )
+        {
+            let exempt = self.dml_timeout_exempt;
+            let batch = match self.statement_class {
+                StatementClass::Insert => exempt.batch_insert,
+                StatementClass::Delete => exempt.batch_delete,
+                _ => false,
+            };
+            return if exempt.all || batch || self.in_explain_stmt { 0 } else { self.dml_max_execution_time_ms };
+        }
+        self.max_execution_time_ms()
     }
 
     /// Go GetMaxExecutionTime: the session/hint deadline applies only to SELECT.
@@ -6479,14 +6646,14 @@ impl StmtContext {
     /// ...)` and `WithSQLKvExecCounterInterceptor` bind it: the statement's one
     /// interceptor.
     #[must_use]
-    pub fn rpc_interceptor(&self) -> tidb_txnkv::RpcInterceptorOption {
+    pub fn rpc_interceptor(&self) -> tidb_kv::RpcInterceptorOption {
         self.rpc_interceptor.clone()
     }
 
     /// The session's statement ctx values, when a session runs this
     /// execution.
     #[must_use]
-    pub fn statement_kv_context(&self) -> Option<tidb_txnkv::StatementKvContextCell> {
+    pub fn statement_kv_context(&self) -> Option<tidb_kv::StatementKvContextCell> {
         self.statement_kv_context.clone()
     }
 
@@ -6512,9 +6679,9 @@ impl StmtContext {
     }
 
     /// Go executor InitSnapshotWithSessCtx/newReplicaReadAdjuster for point readers.
-    pub fn snapshot_read_options(&self, avg_row_bytes: f64) -> tidb_txnkv::SnapshotReadOptions {
+    pub fn snapshot_read_options(&self, avg_row_bytes: f64) -> tidb_kv::SnapshotReadOptions {
         let zone = tidb_config::config_tree::config::get_txn_scope_from_config();
-        tidb_txnkv::SnapshotReadOptions {
+        tidb_kv::SnapshotReadOptions {
             rpc_interceptor: self.rpc_interceptor(),
             is_staleness: self.is_staleness,
             rc_check_ts: self.rc_check_ts,
@@ -6663,6 +6830,13 @@ impl StmtContext {
     /// Whether post-optimization may parallelize eligible Apply operators.
     pub fn enable_parallel_apply(&self) -> bool {
         self.enable_parallel_apply
+    }
+
+    /// Go `SessionVars.EnableChunkRPC`: coprocessor requests may ask for the
+    /// chunk encoding, and row sizes count chunk column widths.
+    #[must_use]
+    pub fn enable_chunk_rpc(&self) -> bool {
+        self.enable_chunk_rpc
     }
 
     /// Whether `tidb_opt_derive_topn` lets the optimizer derive a TopN or
@@ -6821,7 +6995,7 @@ impl StmtContext {
         self.append_warning(code, message);
     }
 
-    /// Records a driver-rendered note, Go `StmtCtx.AppendNote`.
+    /// Records a driver-rendered note, Go `StatementContext.AppendNote`.
     pub fn append_note_parts(&self, code: u16, message: &str) {
         self.append_leveled(WarningLevel::Note, code, message);
     }
@@ -6925,6 +7099,7 @@ impl StmtContext {
             resource_group_name: self.resource_group_name.clone(),
             user_vars: self.user_vars.clone(),
             sql_killer: Arc::clone(self.memory.sql_killer()),
+            stmt_mem_tracker: Arc::clone(self.memory.stmt_tracker()),
             // Go's `StmtCtx.TableIDs` lists the tables the statement reads;
             // the statement's physical table reader is that here.
             has_table_ids: self.has_physical_table_reader.load(Ordering::Relaxed),
@@ -6987,6 +7162,14 @@ impl StmtContext {
     /// The id a previous attempt at this statement gave the next
     /// AUTO_INCREMENT row, or `None` if there was no previous attempt or it
     /// did not reach this row. See [`RetryAutoIds::reuse`].
+    /// See [`RetryAutoIds::pending`].
+    pub fn auto_increment_retry_pending(&self) -> bool {
+        self.retry_auto_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending()
+    }
+
     pub fn reuse_auto_increment_id(&self) -> Option<u64> {
         self.retry_auto_ids
             .lock()
@@ -7255,19 +7438,19 @@ impl StmtContext {
         self.plans_fk_cascade.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Go `StmtCtx.AddUpdatedRows`.
+    /// Go `StatementContext.AddUpdatedRows`.
     pub fn add_updated_rows(&self, rows: u64) {
         self.updated_rows
             .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Go `StmtCtx.UpdatedRows`.
+    /// Go `StatementContext.UpdatedRows`.
     #[must_use]
     pub fn updated_rows(&self) -> u64 {
         self.updated_rows.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Go `StmtCtx.AddAffectedRows`: the rows a foreign-key trigger writes
+    /// Go `StatementContext.AddAffectedRows`: the rows a foreign-key trigger writes
     /// (`InHandleForeignKeyTrigger`) do not count, for MySQL compatibility.
     pub fn add_affected_rows(&self, rows: u64) {
         if self
@@ -7280,7 +7463,7 @@ impl StmtContext {
             .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Go `StmtCtx.AffectedRows`: the rows [`Self::add_affected_rows`]
+    /// Go `StatementContext.AffectedRows`: the rows [`Self::add_affected_rows`]
     /// recorded.
     #[must_use]
     pub fn affected_rows(&self) -> u64 {
@@ -7367,7 +7550,7 @@ impl StmtContext {
         CopEvalGuard { context: self }
     }
 
-    /// Go `StmtCtx.AppendNote`: the level an `IF EXISTS` / `IF NOT EXISTS`
+    /// Go `StatementContext.AppendNote`: the level an `IF EXISTS` / `IF NOT EXISTS`
     /// files the error it swallowed under.
     ///
     /// The note carries the SUPPRESSED error's own code and text rather than
@@ -7378,13 +7561,13 @@ impl StmtContext {
         self.append_mysql_error(WarningLevel::Note, error);
     }
 
-    /// Go `StmtCtx.AppendWarning` / `AppendNote` / `AppendError` of the error
+    /// Go `StatementContext.AppendWarning` / `AppendNote` / `AppendError` of the error
     /// `error`, which keeps its identity.
     pub fn append_mysql_error(&self, level: WarningLevel, error: &tidb_terror::MysqlError) {
         self.push_warning(sql_warn_of(level, error));
     }
 
-    /// Go `StmtCtx.AppendWarning` / `AppendNote` / `AppendError` of `err`.
+    /// Go `StatementContext.AppendWarning` / `AppendNote` / `AppendError` of `err`.
     pub fn append_warn_err(&self, level: WarningLevel, err: tidb_context::WarnErr) {
         self.push_warning(SqlWarn::new(level, err));
     }
@@ -7614,7 +7797,7 @@ impl tidb_tblctx::MutateContext for StmtContext {
         StmtContext::statement_memory(self)
     }
 
-    fn snapshot_read_options(&self, avg_row_bytes: f64) -> tidb_txnkv::SnapshotReadOptions {
+    fn snapshot_read_options(&self, avg_row_bytes: f64) -> tidb_kv::SnapshotReadOptions {
         StmtContext::snapshot_read_options(self, avg_row_bytes)
     }
 
@@ -7682,13 +7865,13 @@ impl tidb_metabuild::EvalContext for StmtContext {
         self.ddl_default_conversion_flags()
     }
 
-    /// Go `StmtCtx.AppendWarning`; `SHOW WARNINGS` renders the error through
+    /// Go `StatementContext.AppendWarning`; `SHOW WARNINGS` renders the error through
     /// `terror.ToSQLError`, and a plain error as `ErrUnknown`.
     fn append_warning(&self, err: tidb_context::WarnErr) {
         self.append_warn_err(WarningLevel::Warning, err);
     }
 
-    /// Go `StmtCtx.AppendNote`.
+    /// Go `StatementContext.AppendNote`.
     fn append_note(&self, note: tidb_context::WarnErr) {
         self.append_warn_err(WarningLevel::Note, note);
     }
@@ -7758,6 +7941,10 @@ impl Columns for StmtContext {
 
     fn tidb_redact_log(&self) -> String {
         self.enable_redact_log.clone()
+    }
+
+    fn tidb_redact_log_ref(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(&self.enable_redact_log)
     }
 
     fn fts_function_is_used(&self) -> bool {
@@ -7925,6 +8112,18 @@ impl Columns for StmtContext {
         if name.eq_ignore_ascii_case("warning_count") {
             return Some(Datum::UInt(self.client_warning_count as u64));
         }
+        if name.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE) {
+            return Some(Datum::UInt(self.tiflash_fine_grained_shuffle_batch_size));
+        }
+        if name.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIDB_ENABLE_PARALLEL_HASHAGG_SPILL) {
+            return Some(Datum::Int(i64::from(self.enable_parallel_hashagg_spill)));
+        }
+        if name.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIDB_TRACK_AGGREGATE_MEMORY_USAGE) {
+            return Some(Datum::Int(i64::from(self.track_aggregate_memory_usage)));
+        }
+        if name.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE) {
+            return Some(Datum::Bytes(self.slow_query_file.clone().into_bytes()));
+        }
         if matches!(scope, Some(tidb_ast::SysVarScope::Global)) {
             return self
                 .global_sysvars
@@ -7932,6 +8131,13 @@ impl Columns for StmtContext {
                 .and_then(|accessor| accessor.get_global_sysvar(name))
                 .map(|value| Datum::Bytes(value.as_bytes().to_vec()));
         }
+        // A session variable this context holds no snapshot of would read
+        // as its caller's default however the session set it: answer it
+        // from a field filled at statement start (stmt_ctx_build) instead.
+        debug_assert!(
+            false,
+            "StmtContext::sysvar has no snapshot of @@{name}; add it as a field filled from the session's variables"
+        );
         None
     }
 
@@ -8061,7 +8267,7 @@ mod tests {
     #[test]
     fn runaway_before_executor_switches_or_refuses_the_statement() {
         struct Switching(Result<String, tidb_terror::TerrorError>);
-        impl tidb_txnkv::RunawayChecker for Switching {
+        impl tidb_kv::RunawayChecker for Switching {
             fn before_executor(&self) -> Result<String, tidb_terror::TerrorError> {
                 self.0.clone()
             }
@@ -8085,7 +8291,7 @@ mod tests {
             let answer = std::sync::Mutex::new(Some(answer));
             let deriver: RunawayDeriver = Arc::new(move |group: &str, plan_digest: &str| {
                 derived.lock().unwrap().push((group.to_owned(), plan_digest.to_owned()));
-                answer.lock().unwrap().take().map(|answer| Arc::new(Switching(answer)) as Arc<dyn tidb_txnkv::RunawayChecker>)
+                answer.lock().unwrap().take().map(|answer| Arc::new(Switching(answer)) as Arc<dyn tidb_kv::RunawayChecker>)
             });
             StmtContext::for_query_with_session(
                 StatementMemory::default(),
@@ -8098,7 +8304,7 @@ mod tests {
         };
         let ctx = context(Ok("rg2".to_owned()));
         assert_eq!(ctx.resource_group_name(), "rg1");
-        // Go `StmtCtx.GetPlanDigest` before `ExecStmt.Exec` computed it.
+        // Go `StatementContext.GetPlanDigest` before `ExecStmt.Exec` computed it.
         assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("sd", ""));
         ctx.check_runaway_before_executor("pd").unwrap();
         assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("sd", "pd"));

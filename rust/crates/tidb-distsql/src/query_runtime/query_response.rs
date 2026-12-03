@@ -19,17 +19,17 @@ use tidb_datatype::{FieldType, SessionTimeZone};
 
 use crate::distsql_runtime::SelectResultMetadata;
 use crate::select_response::SelectResponseIter;
-use tidb_txnkv::QueryResponseError;
+use tidb_kv::QueryResponseError;
 use crate::WarningCollector;
 
-/// Pull-based raw response owner: Go's `kv.Response` (`tidb_txnkv::Response`)
+/// Pull-based raw response owner: Go's `kv.Response` (`tidb_kv::Response`)
 /// with what DistSQL's `selectResult` reads off the coprocessor iterator
 /// behind it.
-pub trait QueryResponse: tidb_txnkv::Response {}
+pub trait QueryResponse: tidb_kv::Response {}
 
 /// Every `kv.Response`: the optional hooks distsql reads (Go's type
 /// assertions on `kv.Response`, e.g. `copr.CopInfo`) are the kv trait's own.
-impl<R: tidb_txnkv::Response + ?Sized> QueryResponse for R {}
+impl<R: tidb_kv::Response + ?Sized> QueryResponse for R {}
 
 
 /// Go-shaped DistSQL result that owns one raw response until conversion or
@@ -76,6 +76,9 @@ impl<R: QueryResponse> QuerySelectResult<R> {
     /// attached to the subset for Select consumption and is deliberately not
     /// reinterpreted by raw callers.
     pub fn next_raw(&mut self) -> Result<Option<Vec<u8>>, QueryResponseError> {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/distsql/mockNextRawError").is_some_and(|val| val.bool()) {
+            return Err(QueryResponseError::Source("mockNextRawError".to_owned()));
+        }
         if self.closed {
             return Ok(None);
         }

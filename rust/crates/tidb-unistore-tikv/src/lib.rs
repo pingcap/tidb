@@ -21,6 +21,10 @@
 //! `detector` and `tikv_util`. The coprocessor reads the store through
 //! `tidb-unistore-dbreader`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod detector;
 pub mod kv_handler;
 pub mod mock_pd;
@@ -30,3 +34,4 @@ pub mod region_manager;
 mod tests_tikv_util_go_parity;
 pub(crate) mod tikv_util;
 pub mod tso;
+pub mod write;

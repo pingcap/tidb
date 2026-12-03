@@ -492,7 +492,7 @@ impl MemTableRetriever for InstanceStateRetriever {
         let query_metrics = |sql: &str| {
             exec_restricted_sql_over(
                 self.viewer.restricted_sql.as_deref(),
-                tidb_txnkv::INTERNAL_TXN_META,
+                tidb_kv::INTERNAL_TXN_META,
                 sql,
                 &[],
             )
@@ -519,7 +519,7 @@ impl MemTableRetriever for InstanceStateRetriever {
                 |sql, arguments| {
                     exec_restricted_sql_over(
                         self.viewer.restricted_sql.as_deref(),
-                        tidb_txnkv::INTERNAL_TXN_META,
+                        tidb_kv::INTERNAL_TXN_META,
                         sql,
                         arguments,
                     )
@@ -1145,7 +1145,7 @@ mod restricted_sql_tests {
     fn restricted_sql_runs_under_the_callers_internal_source_and_keeps_its_error() {
         let rows = exec_restricted_sql_over(
             Some(&SourceEcho(None)),
-            tidb_txnkv::INTERNAL_TXN_GC,
+            tidb_kv::INTERNAL_TXN_GC,
             "SELECT %?",
             &["it's".into()],
         )
@@ -1153,7 +1153,7 @@ mod restricted_sql_tests {
         assert_eq!(
             rows,
             vec![vec![
-                Datum::new_string_datum(tidb_txnkv::INTERNAL_TXN_GC),
+                Datum::new_string_datum(tidb_kv::INTERNAL_TXN_GC),
                 Datum::Int(1),
                 Datum::new_string_datum("SELECT 'it\\'s'"),
             ]]
@@ -1166,7 +1166,7 @@ mod restricted_sql_tests {
         );
         let error = exec_restricted_sql_over(
             Some(&SourceEcho(Some(missing))),
-            tidb_txnkv::INTERNAL_TXN_GC,
+            tidb_kv::INTERNAL_TXN_GC,
             "SELECT 1",
             &[],
         )

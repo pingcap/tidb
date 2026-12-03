@@ -177,7 +177,7 @@ impl TableCommon {
     /// [`set_auto_increment_offset`](Self::set_auto_increment_offset) may run
     /// on either side of this call.
     pub fn set_auto_id(&mut self, shared: TableAutoId) {
-        self.auto_id = shared.0;
+        self.auto_id = shared.0.into();
         if let Some(offset) = self.auto_increment_offset {
             self.set_auto_increment_offset(offset);
         }
@@ -275,15 +275,15 @@ impl TableCommon {
     /// rebuilds with the requested step, single-point included.
     pub fn init_auto_id_cache(&mut self, cache: u64) {
         let step = if cache == 0 {
-            crate::tables::DEFAULT_AUTO_ID_STEP
+            tidb_autoid::get_step()
         } else {
             cache
         };
-        self.auto_id = self.auto_id.with_step(step);
+        self.auto_id = self.auto_id.with_step(step).into();
         if cache == 1 && self.row_id.is_none() {
             self.row_id = Some(AutoIdAllocator::new());
         }
-        self.auto_random_id = self.auto_random_id.with_step(step);
+        self.auto_random_id = self.auto_random_id.with_step(step).into();
         self.update_meta(|meta| meta.auto_id_cache = i64::try_from(cache).unwrap_or(i64::MAX));
     }
 
@@ -358,17 +358,56 @@ impl TableCommon {
             row,
             step,
             reuse,
+            None,
             &super::AutoIdCall::with_timeout(std::time::Duration::from_secs(30)),
             None,
         )
     }
 
+    /// Go `InsertValues.isAutoNull`: the row's auto-increment value asks for
+    /// an id (NULL, or 0 unless `NO_AUTO_VALUE_ON_ZERO` made it explicit).
+    #[must_use]
+    pub fn row_takes_auto_increment_id(&self, row: &[Datum], zero_is_explicit: bool) -> bool {
+        let Some(offset) = self.auto_increment_offset else {
+            return false;
+        };
+        row.get(offset).is_none_or(|value| {
+            matches!(value, Datum::Null)
+                || (!zero_is_explicit && get_auto_record_id(value, true) == 0)
+        })
+    }
+
+    /// Go `table.AllocBatchAutoIncrementValue`: `n` consecutive ids for the
+    /// rows of one run, as the batch's first id and the increment; the k-th
+    /// row takes `first + k * increment`.
+    ///
+    /// # Errors
+    ///
+    /// The allocator's.
+    pub fn alloc_batch_auto_increment_value(
+        &self,
+        n: u64,
+        step: (u64, u64),
+        call: &super::AutoIdCall,
+        ctx: Option<&dyn tidb_tblctx::MutateContext>,
+    ) -> Result<(u64, u64), AutoIdError> {
+        let (increment, offset) = auto_id::get_increment_and_offset(step.0, step.1);
+        let (min, _) = self.auto_id_allocator_in(ctx).alloc_batch_in(call, n, increment, offset)?;
+        // "Because AutoIncrement always allocate from 1, signed and unsigned
+        // value can be unified as the unsigned handle."
+        Ok((tidb_autoid::seek_to_first_auto_id_unsigned(min, increment, offset), increment))
+    }
+
     /// The statement's cancellation scope accompanies service RPCs and backoff.
+    /// `preallocated` is an id of a run allocated at once
+    /// ([`Self::alloc_batch_auto_increment_value`]): it is placed as an
+    /// allocated one without drawing again.
     pub fn apply_auto_increment_in(
         &mut self,
         row: &mut [Datum],
         step: (u64, u64),
         reuse: impl FnOnce() -> Option<u64>,
+        preallocated: Option<u64>,
         call: &super::AutoIdCall,
         ctx: Option<&dyn tidb_tblctx::MutateContext>,
     ) -> Result<AutoIncrement, AutoIdError> {
@@ -395,9 +434,10 @@ impl TableCommon {
         // A replay does not draw from the counter at all: the id it is
         // rewriting was already drawn, and drawing again is exactly the gap
         // that moves `LAST_INSERT_ID()` off the row it names.
-        let (id, reused) = match reuse() {
-            Some(id) => (id, true),
-            None => (allocator.alloc_in(call, increment, step_offset)?, false),
+        let (id, reused) = match (preallocated, reuse()) {
+            (_, Some(id)) => (id, true),
+            (Some(id), None) => (id, false),
+            (None, None) => (allocator.alloc_in(call, increment, step_offset)?, false),
         };
         self.check_auto_increment_fits(offset, id)?;
         // The allocated id skips the per-column cast the written values went

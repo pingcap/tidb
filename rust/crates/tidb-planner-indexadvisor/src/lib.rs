@@ -23,6 +23,10 @@
 //! [`AdvisorSession`] (Go's `sessionctx.Context`), and the what-if planner an
 //! [`Optimizer`] (Go's `Optimizer` interface); the executor implements both.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod algorithm;
 mod model;
 mod options;
@@ -325,7 +329,7 @@ fn prepare_recommendation(
         // The improvements.
         let (mut cost_before_total, mut cost_after_total) = (0.0_f64, 0.0_f64);
         let mut impacts: Vec<ImpactedQuery> = Vec::with_capacity(queries.size());
-        for query in queries.to_list() {
+        for query in queries.iter() {
             let mut cost_before = optimizer.query_plan_cost(&query.text, &[])?;
             let mut cost_after =
                 optimizer.query_plan_cost(&query.text, std::slice::from_ref(&index))?;

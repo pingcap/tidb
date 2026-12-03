@@ -21,12 +21,16 @@
 //! where Go passes the `error` -- so the identity sits beneath both
 //! `parser/mysql`'s errors and `parser/terror`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod go_error_codes;
 
 use std::backtrace::Backtrace;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{LazyLock, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const FIXED_CLASSES: [(isize, &str); 27] = [
     (1, "autoid"),
@@ -61,9 +65,14 @@ const FIXED_CLASSES: [(isize, &str); 27] = [
 #[derive(Debug)]
 struct Registry {
     descriptions: HashMap<TerrorClass, String>,
-    classes_by_description: HashMap<String, TerrorClass>,
+    lookup: ErrorCodeLookup,
+}
+
+#[derive(Debug, Default)]
+struct ErrorCodeLookup {
+    classes_by_description: HashMap<String, TerrorClass, foldhash::fast::RandomState>,
+    longest_description: usize,
     codes: HashMap<TerrorClass, HashSet<TerrorCode>>,
-    frozen: bool,
 }
 
 impl Registry {
@@ -74,7 +83,7 @@ impl Registry {
             .collect::<HashMap<_, _>>();
         // Go registers every error at package `init`, so `ToSQLError` and
         // the RFC-code lookups never depend on which errors were used first.
-        let mut classes_by_description = HashMap::new();
+        let mut classes_by_description = HashMap::<_, _, foldhash::fast::RandomState>::default();
         let mut codes: HashMap<TerrorClass, HashSet<TerrorCode>> = HashMap::new();
         for &(class, code) in crate::go_error_codes::GO_ERROR_CODES {
             let class = TerrorClass::from_value(class);
@@ -85,15 +94,18 @@ impl Registry {
         }
         Self {
             descriptions,
-            classes_by_description,
-            codes,
-            frozen: false,
+            lookup: ErrorCodeLookup {
+                longest_description: classes_by_description.keys().map(String::len).max().unwrap_or(0),
+                classes_by_description,
+                codes,
+            },
         }
     }
 }
 
 static REGISTRY: LazyLock<RwLock<Registry>> =
     LazyLock::new(|| RwLock::new(Registry::source_defaults()));
+static FROZEN_LOOKUP: OnceLock<ErrorCodeLookup> = OnceLock::new();
 
 fn registry_read() -> RwLockReadGuard<'static, Registry> {
     REGISTRY
@@ -105,6 +117,15 @@ fn registry_write() -> RwLockWriteGuard<'static, Registry> {
     REGISTRY
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn with_lookup<T>(read: impl FnOnce(&ErrorCodeLookup) -> T) -> T {
+    if let Some(lookup) = FROZEN_LOOKUP.get() {
+        return read(lookup);
+    }
+    let registry = registry_read();
+    // Freezing can move the lookup while this reader is acquiring the lock.
+    read(FROZEN_LOOKUP.get().unwrap_or(&registry.lookup))
 }
 
 /// Registers a new error class and panics on a duplicate class code.
@@ -123,13 +144,13 @@ pub fn register_error_class(class_code: isize, description: impl Into<String>) -
 
 /// Reports whether error-code registration is frozen.
 pub fn registration_frozen() -> bool {
-    registry_read().frozen
+    FROZEN_LOOKUP.get().is_some()
 }
 
 /// Records `code` under `class` (Go `ErrClass.NewStdErr`'s registration).
 pub fn register_error_code(class: TerrorClass, code: TerrorCode) {
     let mut registry = registry_write();
-    if registry.frozen {
+    if registration_frozen() {
         drop(registry);
         eprintln!("{}", Backtrace::force_capture());
         panic!("register error after initialized is prohibited");
@@ -139,34 +160,42 @@ pub fn register_error_code(class: TerrorClass, code: TerrorCode) {
         .get(&class)
         .cloned()
         .unwrap_or_default();
-    registry.classes_by_description.insert(description, class);
-    registry.codes.entry(class).or_default().insert(code);
+    registry.lookup.longest_description = registry.lookup.longest_description.max(description.len());
+    registry.lookup.classes_by_description.insert(description, class);
+    registry.lookup.codes.entry(class).or_default().insert(code);
 }
 
 /// The class an RFC code text (`description:code`) names.
 pub fn class_for_rfc_code(rfc_code: &str) -> Option<TerrorClass> {
-    let (description, _) = rfc_code.split_once(':')?;
-    if description.is_empty() {
+    if rfc_code.len() <= 32 {
+        let (description, _) = rfc_code.split_once(':')?;
+        if description.is_empty() {
+            return None;
+        }
+        return with_lookup(|lookup| lookup.classes_by_description.get(description).copied());
+    }
+    let bytes = rfc_code.as_bytes();
+    if bytes[0] == b':' {
         return None;
     }
-    registry_read()
-        .classes_by_description
-        .get(description)
-        .copied()
+    with_lookup(|lookup| {
+        // A colon beyond the longest registered description cannot name a class.
+        let limit = bytes.len().min(lookup.longest_description.saturating_add(1));
+        let end = memchr::memchr(b':', &bytes[..limit])?;
+        lookup.classes_by_description.get(&rfc_code[..end]).copied()
+    })
 }
 
 
 /// Freezes registration (the tail of Go's `RegisterFinish`).
 pub fn freeze_registration() {
-    registry_write().frozen = true;
+    let mut registry = registry_write();
+    FROZEN_LOOKUP.get_or_init(|| std::mem::take(&mut registry.lookup));
 }
 
 /// Whether `code` was registered under `class`.
 pub fn is_registered_code(class: TerrorClass, code: TerrorCode) -> bool {
-    registry_read()
-        .codes
-        .get(&class)
-        .is_some_and(|codes| codes.contains(&code))
+    with_lookup(|lookup| lookup.codes.get(&class).is_some_and(|codes| codes.contains(&code)))
 }
 
 /// A code within one [`TerrorClass`].
@@ -341,6 +370,50 @@ impl TerrorIdentity {
 impl fmt::Display for TerrorIdentity {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.rfc_code())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn class_and_code_lookups_survive_publication() {
+        let class = register_error_class(600, "test-published");
+        let code = TerrorCode::new(60_001);
+        register_error_code(class, code);
+        assert_eq!(class_for_rfc_code("test-published:60001"), Some(class));
+        assert!(is_registered_code(class, code));
+        assert!(!registration_frozen());
+
+        let description = "雲".repeat(97);
+        let long = register_error_class(601, &description);
+        let rfc = format!("{description}:1");
+        assert_eq!(class_for_rfc_code(&rfc), None);
+        register_error_code(long, TerrorCode::new(1));
+        assert_eq!(class_for_rfc_code(&rfc), Some(long));
+        assert_eq!(class_for_rfc_code(&format!("{description}雲:1")), None);
+
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..1024 {
+                    assert_eq!(class_for_rfc_code("test-published:60001"), Some(class));
+                    assert!(is_registered_code(class, code));
+                }
+            });
+            start.wait();
+            freeze_registration();
+        });
+
+        freeze_registration();
+        assert!(registration_frozen());
+        assert_eq!(class_for_rfc_code(&rfc), Some(long));
+        assert_eq!(class_for_rfc_code("test-published:60001"), Some(class));
+        assert!(is_registered_code(class, code));
+        assert!(!is_registered_code(class, TerrorCode::new(60_002)));
     }
 }
 

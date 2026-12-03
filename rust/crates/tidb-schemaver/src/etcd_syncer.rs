@@ -159,11 +159,20 @@ pub(crate) fn put_kv_to_etcd(
     value: &str,
     lease: Option<i64>,
 ) -> Result<(), String> {
-    let mut last = String::new();
+    let mut last = None;
     for i in 0..retry_cnt {
-        if let Err(error) = ctx.err() {
+        if let Some(error) = ctx.err() {
             return Err(error.to_string());
         }
+
+        // Mock error for test
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/util/PutKVToEtcdError")
+            .is_some_and(|val| val.bool())
+            && key.contains("all_schema_versions")
+        {
+            continue;
+        }
+
         let outcome = match lease {
             Some(lease) => etcd.put_with_lease(key, value.as_bytes(), lease),
             None => etcd.put(key, value.as_bytes()),
@@ -172,12 +181,13 @@ pub(crate) fn put_kv_to_etcd(
             Ok(()) => return Ok(()),
             Err(error) => {
                 log_put_kv_failed(key, value, &error, i);
-                last = error;
+                last = Some(error);
                 std::thread::sleep(KEY_OP_RETRY_INTERVAL);
             }
         }
     }
-    Err(last)
+    // Go `errors.Trace(err)`: nil when every round was skipped.
+    last.map_or(Ok(()), Err)
 }
 
 /// Go `util.PutKVToEtcdMono`: PUT monotonously, via read-modify-CAS on the
@@ -192,7 +202,7 @@ pub(crate) fn put_kv_to_etcd_mono(
 ) -> Result<(), String> {
     let mut last = String::new();
     for i in 0..retry_cnt {
-        if let Err(error) = ctx.err() {
+        if let Some(error) = ctx.err() {
             return Err(error.to_string());
         }
         let prev_revision = match etcd.get_with_mod_revision(key) {
@@ -367,6 +377,9 @@ impl NodeVersions {
 pub(crate) struct Session {
     lease: i64,
     done: DoneCh,
+    etcd: Arc<dyn EtcdWatchOps>,
+    /// Go `concurrency.Session.cancel`: ends the keepalive, closing `done`.
+    closed: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -390,15 +403,19 @@ impl Session {
         let keep_alive = Duration::from_secs(SESSION_TTL_SECONDS as u64 / 3);
         const STEP: Duration = Duration::from_millis(20);
         let session_ctx = ctx.clone();
+        let closed = Arc::new(AtomicBool::new(false));
+        let keepalive_closed = Arc::clone(&closed);
+        let keepalive_etcd = Arc::clone(&etcd);
         std::thread::Builder::new()
             .name("ddl-syncer-keepalive".to_owned())
             .spawn(move || {
+                let etcd = keepalive_etcd;
                 // Owned so its drop IS the close of `done`.
                 let _keep_sender = sender;
                 let mut slept = Duration::ZERO;
                 let mut failing_for = Duration::ZERO;
                 loop {
-                    if session_ctx.err().is_err() {
+                    if session_ctx.err().is_some() || keepalive_closed.load(Ordering::Acquire) {
                         return;
                     }
                     if slept >= keep_alive {
@@ -424,7 +441,16 @@ impl Session {
         Ok(Self {
             lease,
             done: SharedRecv::new(receiver),
+            etcd,
+            closed,
         })
+    }
+
+    /// Go `concurrency.Session.Close`: end the keepalive (closing `done`)
+    /// and revoke the lease.
+    pub(crate) fn close(&self) -> Result<(), String> {
+        self.closed.store(true, Ordering::Release);
+        self.etcd.lease_revoke(self.lease)
     }
 
     pub(crate) fn lease(&self) -> i64 {
@@ -530,7 +556,7 @@ impl GlobalVerWatcher {
                                 crate::Recv::Item(Err(_)) | crate::Recv::Closed => return,
                                 crate::Recv::Timeout => {
                                     if stream.stop.load(Ordering::Acquire)
-                                        || watch_ctx.err().is_err()
+                                        || watch_ctx.err().is_some()
                                     {
                                         stream.stop_watching();
                                         return;
@@ -621,7 +647,7 @@ impl EtcdSyncer {
         let log_prefix = format!("[{DDL_PROMPT}] {}", self.self_schema_ver_path);
         let mut last_error = String::new();
         for failed_count in 0..retry_count {
-            if let Err(error) = ctx.err() {
+            if let Some(error) = ctx.err() {
                 return Err(error.to_string());
             }
             match Session::new(Arc::clone(&self.etcd), ctx, &log_prefix) {
@@ -683,6 +709,14 @@ impl Syncer for EtcdSyncer {
 
     /// Go `Done`.
     fn done(&self) -> DoneCh {
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/schemaver/ErrorMockSessionDone", |val| {
+            if val.bool() {
+                let closed = self.load_session().map_or(Ok(()), |session| session.close());
+                // Go `zap.Error(nil)` adds no field.
+                let fields: Vec<Field> = closed.err().map(zap_error).into_iter().collect();
+                ddl_logger().error("close session failed", &fields);
+            }
+        });
         match self.load_session() {
             Some(session) => session.done(),
             None => never_channel(),
@@ -692,7 +726,7 @@ impl Syncer for EtcdSyncer {
     /// Go `Restart`.
     fn restart(&self, ctx: &Context) -> Result<(), String> {
         let session = self.new_session(ctx, NEW_SESSION_RETRY_UNLIMITED)?;
-        let child_ctx = Context::with_timeout(ctx, KEY_OP_DEFAULT_TIMEOUT);
+        let (child_ctx, _cancel) = Context::with_timeout(ctx, KEY_OP_DEFAULT_TIMEOUT);
         put_kv_to_etcd(
             &child_ctx,
             self.etcd.as_ref(),
@@ -774,7 +808,7 @@ impl Syncer for EtcdSyncer {
         let mut updated_map: HashMap<String, ()> = HashMap::new();
 
         loop {
-            if let Err(error) = ctx.err() {
+            if let Some(error) = ctx.err() {
                 return Err(error.to_string());
             }
 
@@ -814,7 +848,7 @@ impl Syncer for EtcdSyncer {
                 let notify_rx = SharedRecv::new(notify_rx);
                 let deadline = std::time::Instant::now() + Duration::from_secs(1);
                 loop {
-                    if let Err(error) = ctx.err() {
+                    if let Some(error) = ctx.err() {
                         item.clear_match_fn();
                         return Err(error.to_string());
                     }
@@ -889,7 +923,7 @@ impl Syncer for EtcdSyncer {
                         assumed_server_count: 0,
                     });
                 }
-                let _ = ctx.sleep(CHECK_VERS_INTERVAL);
+                let _ = tidb_timeutil::sleep(ctx, CHECK_VERS_INTERVAL);
                 not_match_ver_cnt += 1;
             }
         }
@@ -900,7 +934,7 @@ impl Syncer for EtcdSyncer {
         loop {
             self.sync_job_schema_ver(ctx);
             ddl_logger().info("schema version sync loop interrupted, retrying...", &[]);
-            if ctx.sleep(Duration::from_secs(1)).is_err() {
+            if tidb_timeutil::sleep(ctx, Duration::from_secs(1)).is_err() {
                 return;
             }
         }
@@ -978,12 +1012,22 @@ impl EtcdSyncer {
             }
         };
         loop {
-            if ctx.err().is_err() {
+            if ctx.err().is_some() {
                 stream.stop_watching();
                 return;
             }
             match stream.events.recv_timeout(Duration::from_millis(50)) {
                 crate::Recv::Item(Ok(event)) => {
+                    // Go sets the response's CompactRevision, so wresp.Err()
+                    // is clientv3's ErrCompacted.
+                    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/schemaver/mockCompaction").is_some() {
+                        ddl_logger().warn(
+                            "watch job version failed",
+                            &[zap_error("etcdserver: mvcc: required revision has been compacted")],
+                        );
+                        stream.stop_watching();
+                        return;
+                    }
                     self.handle_job_schema_ver_kv(&event.key, &event.value, event.deleted);
                 }
                 crate::Recv::Item(Err(error)) => {
@@ -1237,8 +1281,6 @@ mod tests {
         /// read-modify-write windows genuinely overlap, like they do against
         /// real etcd.
         read_delay_micros: AtomicU64,
-        /// Go `mockCompaction`: fail this many newly-created watch streams.
-        watch_failures: AtomicU64,
         /// Counts authoritative job-prefix reads. WaitVersionSynced must not
         /// perform these; only the background mirror owns that operation.
         prefix_reads: AtomicUsize,
@@ -1527,19 +1569,6 @@ mod tests {
                 .spawn(move || {
                     let mut next_revision = start_revision;
                     loop {
-                        if state
-                            .watch_failures
-                            .try_update(
-                                AtomicOrdering::AcqRel,
-                                AtomicOrdering::Acquire,
-                                |remaining| remaining.checked_sub(1),
-                            )
-                            .is_ok()
-                        {
-                            let _ =
-                                sender.send(Err("required revision has been compacted".to_owned()));
-                            return;
-                        }
                         let events: Vec<(i64, WatchEvent)> = state
                             .events
                             .lock()
@@ -1612,10 +1641,10 @@ mod tests {
         let etcd2 = FakeEtcd::default();
         let syncer2 = new_syncer(&etcd2);
         let parent = Context::background();
-        let ctx2 = Context::with_cancel(&parent);
+        let (ctx2, cancel2) = Context::with_cancel(&parent);
         syncer2.init(&ctx2).expect("init must grant a lease");
         let done2 = syncer2.done();
-        ctx2.cancel();
+        cancel2.cancel();
         assert!(
             matches!(
                 done2.recv_timeout(Duration::from_secs(5)),
@@ -1720,7 +1749,7 @@ mod tests {
         let ctx = Context::background();
         etcd.put_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/1/aa"), "123");
         let syncer = Arc::new(new_syncer(&etcd));
-        let loop_ctx = Context::with_cancel(&ctx);
+        let (loop_ctx, loop_cancel) = Context::with_cancel(&ctx);
         let loop_ctx_for_thread = loop_ctx.clone();
         let loop_handle = {
             let syncer = Arc::clone(&syncer);
@@ -1792,12 +1821,30 @@ mod tests {
             }
             etcd.delete_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/2/aa"));
             etcd.delete_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/2/bb"));
+            // The watch applies both deletes before job 3's injected
+            // compaction, so it is job 3's own event the failpoint fails.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while syncer
+                .job_node_versions
+                .lock()
+                .unwrap()
+                .get(&2)
+                .is_some_and(|item| item.len() != 0)
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "job 2's deletes must reach the syncer"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
 
-        // job 3 is matched after the watch restarts from Go's injected
-        // compaction error.
+        // job 3 is matched after restart from a compaction error
         {
-            etcd.state.watch_failures.store(1, AtomicOrdering::Release);
+            let _compaction = tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/ddl/schemaver/mockCompaction",
+                "1*return(true)",
+            );
             let (notify_tx, notify_rx) = mpsc::channel::<()>();
             let item = syncer.job_schema_ver_match_or_set(
                 3,
@@ -1837,7 +1884,7 @@ mod tests {
             drop(guard);
         }
 
-        loop_ctx.cancel();
+        loop_cancel.cancel();
         loop_handle.join().unwrap();
     }
 
@@ -1854,7 +1901,7 @@ mod tests {
         let syncer = new_syncer(&etcd);
         let ctx = Context::background();
         syncer.init(&ctx).expect("syncer init");
-        let loop_ctx = Context::with_cancel(&ctx);
+        let (loop_ctx, loop_cancel) = Context::with_cancel(&ctx);
         let loop_ctx_for_thread = loop_ctx.clone();
         let loop_syncer = Arc::new(syncer);
         let loop_thread_syncer = Arc::clone(&loop_syncer);
@@ -1866,7 +1913,7 @@ mod tests {
             etcd.put_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/8/{node}"), "7");
         }
 
-        let wait_ctx = Context::with_timeout(&Context::background(), Duration::from_millis(500));
+        let (wait_ctx, _wait_cancel) = Context::with_timeout(&Context::background(), Duration::from_millis(500));
         let result = loop_syncer
             .wait_version_synced(&wait_ctx, 8, 7, false)
             .expect("the background mirror should satisfy the wait");
@@ -1877,7 +1924,7 @@ mod tests {
                 assumed_server_count: 0,
             }
         );
-        loop_ctx.cancel();
+        loop_cancel.cancel();
         loop_handle.join().expect("schema mirror thread");
         tidb_vardef::set_enable_mdl(false);
     }
@@ -1902,7 +1949,7 @@ mod tests {
 
         let result = syncer
             .wait_version_synced(
-                &Context::with_timeout(&Context::background(), Duration::from_millis(500)),
+                &Context::with_timeout(&Context::background(), Duration::from_millis(500)).0,
                 9,
                 7,
                 false,
@@ -2061,7 +2108,7 @@ mod tests {
         assert_eq!(current_ver.to_string().as_bytes(), event.value.as_slice());
 
         // for CheckAllVersions: nothing has reported 123 yet.
-        let child = Context::with_timeout(&ctx, Duration::from_millis(200));
+        let (child, _child_cancel) = Context::with_timeout(&ctx, Duration::from_millis(200));
         assert!(is_deadline_error(one.wait_version_synced(
             &child,
             0,
@@ -2074,7 +2121,7 @@ mod tests {
         two.update_self_version(&ctx, 0, current_ver).unwrap();
 
         // A spent context fails the write immediately.
-        let tiny = Context::with_timeout(&ctx, Duration::ZERO);
+        let (tiny, _tiny_cancel) = Context::with_timeout(&ctx, Duration::ZERO);
         assert!(two.update_self_version(&tiny, 0, current_ver).is_err());
 
         // for CheckAllVersions after both reported.
@@ -2095,7 +2142,7 @@ mod tests {
             }
         );
 
-        let tiny = Context::with_timeout(&ctx, Duration::ZERO);
+        let (tiny, _tiny_cancel) = Context::with_timeout(&ctx, Duration::ZERO);
         assert!(is_deadline_error(one.wait_version_synced(
             &tiny,
             0,

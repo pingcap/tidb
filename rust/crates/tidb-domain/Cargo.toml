@@ -11,6 +11,8 @@ description = "Go pkg/domain (seed): sysvar cache, schema checker, domain contex
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-go-net = { path = "../tidb-go-net" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-dbterror = { path = "../tidb-dbterror" }
@@ -22,7 +24,6 @@ tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 tidb-replayer = { path = "../tidb-replayer" }
 tidb-globalconn = { path = "../tidb-globalconn" }
-tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-memory = { path = "../tidb-memory" }
@@ -31,7 +32,7 @@ tidb-redact = { path = "../tidb-redact" }
 tidb-tls = { path = "../tidb-tls" }
 tidb-traceevent = { path = "../tidb-traceevent" }
 tidb-pd-client = { path = "../tidb-pd-client" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-resolve = { path = "../tidb-resolve" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
@@ -69,6 +70,8 @@ chrono.workspace = true
 base64.workspace = true
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-sqlexec-mock = { path = "../tidb-sqlexec-mock" }
 tidb-model = { path = "../tidb-model" }
 tidb-parser = { path = "../tidb-parser" }

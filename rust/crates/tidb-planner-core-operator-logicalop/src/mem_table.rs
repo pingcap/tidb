@@ -99,6 +99,8 @@ pub const PRUNABLE_MEM_TABLES: &[&str] = &[
     "CLUSTER_DEADLOCKS",
     // `infoschema.TableTables`
     "TABLES",
+    // `infoschema.TablePartitions`
+    "PARTITIONS",
 ];
 
 /// What the ported `LogicalMemTable` bodies read off a `*model.ColumnInfo`.
@@ -179,6 +181,9 @@ impl LogicalMemTable {
         predicates: Vec<Expression>,
     ) -> Vec<Expression> {
         match &mut self.extractor {
+            Some(_) if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/core/operator/logicalop/skipExtractor").is_some() => {
+                predicates
+            }
             Some(extractor) => extractor.extract(ctx, schema, names, predicates),
             None => predicates,
         }

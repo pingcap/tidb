@@ -36,7 +36,7 @@ use tidb_model::db::DBInfo;
 use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
 use tidb_model::JobVersion;
-use tidb_txnkv::transaction::{BufferMutation, BufferMutationOp};
+use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
 use super::{
     bootstrap_default_resource_group, build_bootstrap_table, build_bootstrap_view, encode_error,
@@ -188,12 +188,18 @@ fn is_table_meta_key(raw_key: &[u8]) -> bool {
 
 /// Go's TSO, as far as this planner needs one: every submission and every
 /// worker transaction gets a later timestamp than the one before it.
-struct Clock(u64);
+struct Clock(u64, std::sync::Arc<std::sync::atomic::AtomicU64>);
 
 impl Clock {
     fn tick(&mut self) -> u64 {
         self.0 += 1;
         self.0
+    }
+
+    /// Go `jobScheduler.seqAllocator` of the bootstrapping owner: the
+    /// bootstrap's jobs finish 1, 2, 3, ...
+    fn seq_allocator(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        std::sync::Arc::clone(&self.1)
     }
 }
 
@@ -209,13 +215,18 @@ struct JobOutcome {
 /// Go's bootstrap session: no SQL mode (so a TEXT column's `''` default is a
 /// warning, not an error), `tidb_enable_clustered_index` pinned to INT_ONLY
 /// "to be compatible with old TiDB versions" (`BootstrapSession`), and the
-/// statement text the job carries is the statement as written.
+/// statement text the job carries is the statement as written. Go's
+/// `mustExecute` runs it through `ExecuteInternal`, so it is restricted SQL
+/// (`InRestrictedSQL`), which maintenance-mode admission lets through.
 fn bootstrap_context(sql: &str) -> tidb_sessionctx::StmtContext {
     tidb_ddl_build::table_info_build::default_ddl_statement_context()
         .with_strict(false)
         .with_ddl_sql_mode(0)
         .with_clustered_index_def_mode(tidb_vardef::modes::ClusteredIndexDefMode::INT_ONLY)
         .with_ddl_query(sql)
+        .configure(|ctx| {
+            let _ = ctx.with_mview_maintenance(false, true);
+        })
 }
 
 /// Runs one statement as the DDL job Go's executor submits and the owner
@@ -288,8 +299,9 @@ fn run_ddl_job<S: MetaSnapshot>(
     loop {
         let sessions = crate::ddl_session_pool::recorded::RecordedDdlSession::new(overlay, row_ids.clone())
             .map_err(|error| job_error(error.to_string()))?;
-        let schema_state = sessions.schema_state(job_id, true)
+        let mut schema_state = sessions.schema_state(job_id, true)
             .map_err(|error| job_error(error.to_string()))?;
+        schema_state.worker.seq_allocator = clock.seq_allocator();
         let plan = plan_persisted_ddl_job_step(
             overlay,
             job_id,
@@ -311,10 +323,7 @@ fn run_ddl_job<S: MetaSnapshot>(
         // The side effects the owner makes beside the commit have no object
         // in the bootstrap: system tables carry no placement, label rule or
         // affinity group, and the bootstrap's statements create no index.
-        if !write.label_rules.is_empty()
-            || !write.placement_bundles.is_empty()
-            || write.check_constraint_validation.is_some()
-        {
+        if !write.label_rules.is_empty() || !write.placement_bundles.is_empty() {
             return Err(job_error(
                 "the job carries a side effect the bootstrap cannot publish".to_owned(),
             ));
@@ -407,7 +416,6 @@ pub(crate) fn execute_on<S: tidb_store_driver_txn::transaction::StoreClient>(
     use std::sync::Arc;
     use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
     use tidb_domain_core::cluster_transactions::{ClusterTransactions, RealClusterTransactions};
-    use tidb_txnkv::rpc::UnaryCallContext;
     let error = |error: String| BootstrapError::Encode(error);
     let transactions = RealClusterTransactions::new(opener.clone(), timeout);
     let snapshot = || {
@@ -421,11 +429,10 @@ pub(crate) fn execute_on<S: tidb_store_driver_txn::transaction::StoreClient>(
     let write = plan_with_executor(&mut current, start_ts, environment, layout, false, true,
         &mut |overlay, _, last, sql, view| {
             if !started {
-                let txn = opener.begin().map_err(|e| error(e.to_string()))?;
-                let outcome = txn.commit(overlay.net_mutations()?, &UnaryCallContext::with_timeout(timeout))
-                    .map_err(|e| error(e.to_string()))?;
-                tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error(&outcome)
-                    .map_err(|e| error(e.message))?;
+                let mut txn = opener.begin().map_err(|e| error(e.to_string()))?;
+                txn.stage_mutations(overlay.net_mutations()?).map_err(|e| error(e.to_string()))?;
+                txn.commit(&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0)
+                    .map_err(|e| error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*e).message))?;
                 overlay.writes.clear();
                 if domain.is_none() {
                     pool = Some(crate::ddl_session_pool::NodeDdlSessionPool::for_bootstrap(opener.clone(), timeout)
@@ -520,7 +527,7 @@ fn plan_with_executor<S: MetaSnapshot>(
         None
     };
     let mut overlay = Overlay::new(snapshot);
-    let mut clock = Clock(start_ts);
+    let mut clock = Clock(start_ts, Default::default());
 
     // Go `bootstrap`'s first step, `InitMDLVariableForBootstrap`.
     overlay.apply(&[BufferMutation::set(
@@ -663,7 +670,7 @@ fn plan_with_executor<S: MetaSnapshot>(
     // `ALTER RESOURCE GROUP default BACKGROUND=(TASK_TYPES='stats')`.
     let alter_group = format!(
         "ALTER RESOURCE GROUP `default` BACKGROUND=(TASK_TYPES='{}')",
-        tidb_txnkv::INTERNAL_TXN_STATS
+        tidb_kv::INTERNAL_TXN_STATS
     );
     run(
         &mut overlay,

@@ -35,7 +35,7 @@ impl Expr {
 
     pub(crate) fn format_into(&self, out: &mut String) {
         match self {
-            Self::Column(path) => restore_path(path, out),
+            Self::Column(path) => push_name_path(out, path),
             Self::ParamMarker { .. } => panic!("Format is not implemented for parameter markers"),
             Self::Int(value) => out.push_str(&normalize_int(value)),
             Self::Decimal(value) => out.push_str(&normalize_decimal(value)),
@@ -504,8 +504,10 @@ impl Expr {
                 restore_binary_operand(
                     out,
                     l,
-                    &context.restore_expr_with_binary_op_parent(parent, RestoreParentSide::Left),
+                    context,
                     bracket,
+                    parent,
+                    RestoreParentSide::Left,
                 );
                 if context.flags().has_spaces_around_binary_operation() {
                     out.push(' ');
@@ -517,8 +519,10 @@ impl Expr {
                 restore_binary_operand(
                     out,
                     r,
-                    &context.restore_expr_with_binary_op_parent(parent, RestoreParentSide::Right),
+                    context,
                     bracket,
+                    parent,
+                    RestoreParentSide::Right,
                 );
                 if bracket {
                     out.push(')');
@@ -540,7 +544,8 @@ impl Expr {
                 out.push(')');
             }
             Expr::Row(values) => {
-                out.push_str("ROW(");
+                restore_keyword(out, "ROW", context);
+                out.push('(');
                 for (i, v) in values.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
@@ -809,10 +814,10 @@ impl Expr {
                     out,
                     &context.restore_expr_with_binary_op_parent(RestoreParentOp::Between, RestoreParentSide::Left),
                 );
-                out.push_str(if *not { " NOT BETWEEN " } else { " BETWEEN " });
+                restore_keyword(out, if *not { " NOT BETWEEN " } else { " BETWEEN " }, context);
                 let right = context.restore_expr_with_binary_op_parent(RestoreParentOp::Between, RestoreParentSide::Right);
                 low.restore_into_with_context(out, &right);
-                out.push_str(" AND ");
+                restore_keyword(out, " AND ", context);
                 high.restore_into_with_context(out, &right);
             }
             Expr::Like {
@@ -919,22 +924,22 @@ impl Expr {
                 when_clauses,
                 else_clause,
             } => {
-                out.push_str("CASE");
+                restore_keyword(out, "CASE", context);
                 if let Some(v) = value {
                     out.push(' ');
                     v.restore_into_with_context(out, context);
                 }
                 for (cond, result) in when_clauses {
-                    out.push_str(" WHEN ");
+                    restore_keyword(out, " WHEN ", context);
                     cond.restore_into_with_context(out, context);
-                    out.push_str(" THEN ");
+                    restore_keyword(out, " THEN ", context);
                     result.restore_into_with_context(out, context);
                 }
                 if let Some(e) = else_clause {
-                    out.push_str(" ELSE ");
+                    restore_keyword(out, " ELSE ", context);
                     e.restore_into_with_context(out, context);
                 }
-                out.push_str(" END");
+                restore_keyword(out, " END", context);
             }
             Expr::Cast(cast) => match cast.style {
                 CastStyle::Cast => {
@@ -1003,7 +1008,7 @@ impl Expr {
                     out,
                     &context.restore_expr_with_binary_op_parent(RestoreParentOp::Collate, RestoreParentSide::Left),
                 );
-                out.push_str(" COLLATE ");
+                restore_keyword(out, " COLLATE ", context);
                 out.push_str(collation);
             }
             Expr::MatchAgainst {
@@ -1052,6 +1057,29 @@ pub(crate) fn write_key_word(context: &RestoreContext, text: &str) -> String {
         text.to_ascii_lowercase()
     } else {
         text.to_owned()
+    }
+}
+
+fn restore_binary_operand(
+    out: &mut String,
+    expr: &Expr,
+    context: &RestoreContext,
+    bracket_binary: bool,
+    parent: RestoreParentOp,
+    side: RestoreParentSide,
+) {
+    let bracket = bracket_binary && matches!(expr, Expr::Between { .. });
+    if bracket {
+        out.push('(');
+    }
+    // Only redundant-parentheses restoration reads the parent operation.
+    if context.flags().has_skip_redundant_parentheses() {
+        expr.restore_into_with_context(out, &context.restore_expr_with_binary_op_parent(parent, side));
+    } else {
+        expr.restore_into_with_context(out, context);
+    }
+    if bracket {
+        out.push(')');
     }
 }
 

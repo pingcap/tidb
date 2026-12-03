@@ -53,6 +53,11 @@ pub(crate) enum AccessFilterType {
     MultiValuesAndOnMvCol,
     /// Go `singleValueOnMVColTp`.
     SingleValueOnMvCol,
+    /// Go `rangeOnNonMVColTp`: a comparison (>, >=, <, <=) between a
+    /// non-array index column and a constant. It can only be the last access
+    /// filter of a path: every column before it must be a point, and no
+    /// column after it can be used.
+    RangeOnNonMvCol,
 }
 
 /// Go `PrepareIdxColsAndUnwrapArrayType`: the index's columns from the
@@ -246,7 +251,12 @@ pub(crate) fn check_access_filter_4_idx_col(
                 && rest.iter().all(|arg| matches!(arg, Expression::Constant(_))))
             .then_some(AccessFilterType::EqOrInOnNonMvCol)
         }
-        "eq" => {
+        name @ ("eq" | "gt" | "ge" | "lt" | "le") => {
+            let tp = if name == "eq" {
+                AccessFilterType::EqOrInOnNonMvCol
+            } else {
+                AccessFilterType::RangeOnNonMvCol
+            };
             let [left, right] = function.args.as_slice() else {
                 return None;
             };
@@ -255,10 +265,15 @@ pub(crate) fn check_access_filter_4_idx_col(
                 (Expression::Constant(_), Expression::Column(_)) => right,
                 _ => return None,
             };
-            is_idx_col(column).then_some(AccessFilterType::EqOrInOnNonMvCol)
+            is_idx_col(column).then_some(tp)
         }
         _ => None,
     }
+}
+
+/// Go `idxInfo.Columns[i].Length` for each index column.
+pub(crate) fn declared_lengths(index: &tidb_model::GoShared<tidb_model::IndexInfo>) -> Vec<i64> {
+    index.read().columns.iter_deref().map(|column| column.read().length).collect()
 }
 
 fn is_mv_virtual_column(column: &Column) -> bool {
@@ -269,35 +284,76 @@ fn is_mv_virtual_column(column: &Column) -> bool {
         .is_some_and(FieldType::is_array)
 }
 
+/// Go `arrayColOffset`: the position of the array column in `idx_cols`,
+/// or `idx_cols.len()` if there is none.
+fn array_col_offset(idx_cols: &[Column]) -> usize {
+    idx_cols.iter().position(is_mv_virtual_column).unwrap_or(idx_cols.len())
+}
+
+/// Go `isPrefixIdxCol`: whether the `i`-th index column is a prefix
+/// column (its declared length, Go `idxInfo.Columns[i].Length`, neither
+/// unspecified nor the column's own). A range on a prefix column cannot be
+/// fully resolved by the index range, so it is not taken as an access filter
+/// for a multi-valued index path. `None` is Go's nil index info.
+fn is_prefix_idx_col(declared_lengths: Option<&[i64]>, i: usize, col: &Column) -> bool {
+    let Some(&length) = declared_lengths.and_then(|lengths| lengths.get(i)) else {
+        return false;
+    };
+    length != i64::from(tidb_datatype::UNSPECIFIED_LENGTH)
+        && length != col.ret_type.as_ref().map_or(i64::from(tidb_datatype::UNSPECIFIED_LENGTH), |tp| i64::from(tp.flen()))
+}
+
 /// Go `collectFilters4MVIndex`: for `idx(x, cast(a as array), z)`, the
 /// leading run of index columns each matched by one filter becomes the
-/// access filters; the rest remain.
+/// access filters; the rest remain. Ranges on a non-array column (`z1>1`,
+/// `z1>1 and z1<10`) are only taken as the last access filters, the same
+/// way ranger stops building ranges after the first non-point column of a
+/// normal index; a range on a column before the array column is never an
+/// access filter. `declared_lengths` are the index columns' declared
+/// lengths (Go `idxInfo`).
 pub(crate) fn collect_filters_4_mv_index(
     evaluate: &ExpressionEvaluator<'_>,
     filters: &[Expression],
     idx_cols: &[Column],
+    declared_lengths: Option<&[i64]>,
 ) -> (Vec<Expression>, Vec<Expression>, Option<AccessFilterType>) {
     let mut access_type = None;
     let mut used_as_access = vec![false; filters.len()];
     let mut access_filters = Vec::new();
-    for column in idx_cols {
+    let mv_col_idx = array_col_offset(idx_cols);
+    for (z, column) in idx_cols.iter().enumerate() {
         let mut found = false;
+        let mut stop = false;
         for (position, filter) in filters.iter().enumerate() {
             if used_as_access[position] {
                 continue;
             }
             if let Some(filter_type) = check_access_filter_4_idx_col(evaluate, filter, column) {
+                if filter_type == AccessFilterType::RangeOnNonMvCol {
+                    if z < mv_col_idx || is_prefix_idx_col(declared_lengths, z, column) {
+                        continue;
+                    }
+                    stop = true;
+                } else if stop {
+                    // a range has been taken on this column, only more ranges on it (`c>1 and c<10`) can join it.
+                    continue;
+                }
                 access_filters.push(filter.clone());
                 used_as_access[position] = true;
                 found = true;
                 // An access filter on the MV column overrides a normal one.
-                if access_type.is_none() || access_type == Some(AccessFilterType::EqOrInOnNonMvCol) {
+                if matches!(
+                    access_type,
+                    None | Some(AccessFilterType::EqOrInOnNonMvCol | AccessFilterType::RangeOnNonMvCol)
+                ) {
                     access_type = Some(filter_type);
                 }
-                break;
+                if !stop {
+                    break;
+                }
             }
         }
-        if !found {
+        if !found || stop {
             break;
         }
     }
@@ -318,34 +374,48 @@ fn collect_filters_for_mv_index_mutations(
     evaluate: &ExpressionEvaluator<'_>,
     filters: &[Expression],
     idx_cols: &[Column],
+    declared_lengths: Option<&[i64]>,
 ) -> (Vec<Expression>, Option<usize>, Vec<Expression>) {
     let mut used_as_access = vec![false; filters.len()];
     let mut mutations = Vec::new();
     let mut mv_col_offset = None;
     let mut access_filters = Vec::new();
+    let mv_col_idx = array_col_offset(idx_cols);
     for (offset, column) in idx_cols.iter().enumerate() {
         let mut found = false;
+        let mut stop = false;
         for (position, filter) in filters.iter().enumerate() {
             if used_as_access[position] {
                 continue;
             }
-            if check_access_filter_4_idx_col(evaluate, filter, column).is_none() {
+            let Some(filter_type) = check_access_filter_4_idx_col(evaluate, filter, column) else {
                 continue;
-            }
+            };
             if is_mv_virtual_column(column) {
                 mutations.push(filter.clone());
                 if mv_col_offset.is_none() {
                     mv_col_offset = Some(offset);
                     access_filters.push(filter.clone());
                 }
-            } else {
-                // Go keeps collecting (no break) so every MV mutation is seen.
-                access_filters.push(filter.clone());
+                used_as_access[position] = true;
+                found = true;
+                continue;
             }
+            if filter_type == AccessFilterType::RangeOnNonMvCol {
+                if offset < mv_col_idx || is_prefix_idx_col(declared_lengths, offset, column) {
+                    continue;
+                }
+                // ranges can only be the last access filters, see collect_filters_4_mv_index.
+                stop = true;
+            } else if stop {
+                continue;
+            }
+            // Go keeps collecting (no break) so every MV mutation is seen.
+            access_filters.push(filter.clone());
             used_as_access[position] = true;
             found = true;
         }
-        if !found {
+        if !found || stop {
             break;
         }
     }
@@ -381,6 +451,11 @@ fn build_partial_path_for_mv_index(
             ),
             // Go returns `ConvertTo`'s typed error as it is.
             tidb_ranger::points::PointBuilderError::Terror(error) => PlanError::from(error),
+            // Go's `errInvalidTimestampRange` never leaves the ranger: it becomes
+            // a range fallback there.
+            error @ tidb_ranger::points::PointBuilderError::InvalidTimestampRange => PlanError::from(
+                tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[error.to_string().into()]),
+            ),
         })?;
     // Not all filters are used in this case.
     if detached.access_conds.len() != access_filters.len() || !detached.remained_conds.is_empty() {
@@ -622,7 +697,9 @@ pub(crate) fn generate_and_index_merge_4_mv_index(
         else {
             continue;
         };
-        let (access_filters, remaining, _) = collect_filters_4_mv_index(ctx.expression_evaluator, filters, &idx_cols);
+        let lengths = declared_lengths(index);
+        let (access_filters, remaining, _) =
+            collect_filters_4_mv_index(ctx.expression_evaluator, filters, &idx_cols, Some(&lengths));
         if access_filters.is_empty() {
             continue;
         }
@@ -647,15 +724,98 @@ pub(crate) fn generate_and_index_merge_4_mv_index(
         for partial in &mut partials {
             partial.index_filters.extend(index_filters.iter().cloned());
         }
-        paths.push(build_partial_path_up_for_mv_index(
+        let covers = mv_index_range_covers_json_predicates(ds, index, &partials);
+        let mut index_merge_path = build_partial_path_up_for_mv_index(
             ds,
             partials,
             is_intersection,
             table_filters,
             noncacheable,
-        ));
+        );
+        if covers {
+            index_merge_path.index_merge_mv_covered_conds = collect_mv_covered_json_conds(&access_filters);
+        }
+        paths.push(index_merge_path);
     }
     Ok(paths)
+}
+
+/// Go `mvIndexRangeCoversJSONPredicates`: whether the ranges built for this
+/// MV index enforce the JSON predicates exactly. Ranges for floating-point
+/// array elements are built from float values, which cannot represent every
+/// JSON number (integers above 2^53), so they only over-approximate the
+/// predicate and the recheck stays. So does a predicate whose range on the
+/// array column is not a single point: it was not turned into an exact
+/// index range.
+fn mv_index_range_covers_json_predicates(
+    ds: &DataSource,
+    index: &tidb_model::GoShared<tidb_model::IndexInfo>,
+    partial_paths: &[AccessPath],
+) -> bool {
+    let Some(table_info) = ds.table_info.as_ref() else {
+        return false;
+    };
+    let col_infos = table_info.read().cols();
+    for (i, key) in index.read().columns.iter_deref().enumerate() {
+        let Some(col_meta) = col_infos.get(key.read().offset as usize) else {
+            return false;
+        };
+        let col_meta = col_meta.read();
+        if !col_meta.field_type.is_array() {
+            continue;
+        }
+        if matches!(col_meta.field_type.array_type().code(), FieldTypeCode::Float | FieldTypeCode::Double) {
+            return false;
+        }
+        if !partial_paths
+            .iter()
+            .all(|partial_path| ranges_restrict_column_to_point(&partial_path.ranges, i))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Go `rangesRestrictColumnToPoint`: whether every range restricts the
+/// column at `col_idx` to a single value. A full range means the predicate
+/// was not turned into an exact index range, so the recheck stays.
+fn ranges_restrict_column_to_point(ranges: &tidb_ranger::types::Ranges, col_idx: usize) -> bool {
+    if ranges.is_empty() {
+        return false;
+    }
+    ranges.iter().all(|range| {
+        if range.low_val.len() != range.high_val.len()
+            || range.low_val.len() <= col_idx
+            || range.collators.len() <= col_idx
+        {
+            return false;
+        }
+        let (lo, hi) = (&range.low_val[col_idx], &range.high_val[col_idx]);
+        if matches!(lo, Datum::MinNotNull) || matches!(hi, Datum::MaxValue) {
+            return false;
+        }
+        lo.compare(hi, range.collators[col_idx])
+            .is_ok_and(|cmp| cmp == std::cmp::Ordering::Equal)
+            && !range.low_exclude
+            && !range.high_exclude
+    })
+}
+
+/// Go `collectMVCoveredJSONConds`: the JSON predicates among the access
+/// filters. The ranges a single MV index builds enforce them exactly (unsafe
+/// type conversions and empty arrays are refused while building them), so
+/// the rows the path returns satisfy them. The caller makes sure the MV
+/// index ranges are exact.
+fn collect_mv_covered_json_conds(access_filters: &[Expression]) -> Vec<Expression> {
+    access_filters
+        .iter()
+        .filter(|filter| {
+            matches!(filter, Expression::ScalarFunction(function)
+                if matches!(function.func_name.lowercase(), "json_memberof" | "json_contains" | "json_overlaps"))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Go `generateMVAccessPathPaths4And`: the partial paths of every MV
@@ -682,7 +842,7 @@ fn generate_mv_index_merge_partial_paths_for_and(
             continue;
         };
         let (mut access_filters, mv_col_offset, mutations) =
-            collect_filters_for_mv_index_mutations(ctx.expression_evaluator, filters, &idx_cols);
+            collect_filters_for_mv_index_mutations(ctx.expression_evaluator, filters, &idx_cols, Some(&declared_lengths(index)));
         if access_filters.is_empty() {
             continue;
         }
@@ -868,7 +1028,7 @@ pub(crate) fn build_mv_alternative(
         return Ok(None);
     };
     let (access, remaining, _) =
-        collect_filters_4_mv_index(ctx.expression_evaluator, usable_filters, &idx_cols);
+        collect_filters_4_mv_index(ctx.expression_evaluator, usable_filters, &idx_cols, Some(&declared_lengths(index)));
     if access.is_empty() {
         return Ok(None);
     }
@@ -919,8 +1079,9 @@ impl tidb_planner_cardinality::selectivity::MvIndexFilters for PlannerMvIndexFil
         evaluate: &ExpressionEvaluator<'_>,
         filters: &[Expression],
         idx_cols: &[Column],
+        declared_lengths: &[i64],
     ) -> Vec<Expression> {
-        collect_filters_4_mv_index(evaluate, filters, idx_cols).0
+        collect_filters_4_mv_index(evaluate, filters, idx_cols, Some(declared_lengths)).0
     }
 
     fn partial_access_filters(

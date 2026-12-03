@@ -56,7 +56,7 @@ pub fn dml_source_select(
         is_in_braces: false,
         with_before_braces: false,
         with: with.cloned(),
-        hints: hints.to_vec(),
+        hints: hints.to_vec().into(),
         priority: Default::default(),
         sql_small_result: false,
         sql_big_result: false,

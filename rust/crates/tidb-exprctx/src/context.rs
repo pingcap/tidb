@@ -18,6 +18,7 @@
 //! evaluation context. It owns no scalar representation; every value crossing
 //! the seam is the dependency-leaf [`tidb_datatype::Datum`].
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tidb_datatype::Datum;
@@ -547,6 +548,11 @@ pub trait Columns {
         "OFF".to_owned()
     }
 
+    /// Borrows the redaction setting when the evaluation context stores it.
+    fn tidb_redact_log_ref(&self) -> Cow<'_, str> {
+        Cow::Owned(self.tidb_redact_log())
+    }
+
     /// Go `StmtCtx.FTSFunctionIsUsed`.
     fn fts_function_is_used(&self) -> bool {
         false
@@ -734,7 +740,7 @@ pub trait Columns {
         let _ = (code, message);
     }
 
-    /// Go `StmtCtx.AppendWarning` / `AppendNote` / `AppendError` of a whole
+    /// Go `StatementContext.AppendWarning` / `AppendNote` / `AppendError` of a whole
     /// warning; a context that keeps only codes records its level, code and
     /// message.
     fn append_sql_warn(&self, warning: tidb_context::SqlWarn) {
@@ -746,7 +752,7 @@ pub trait Columns {
         }
     }
 
-    /// Go `StmtCtx.AppendWarning(err)` of the Go error `error` itself, which
+    /// Go `StatementContext.AppendWarning(err)` of the Go error `error` itself, which
     /// a context that keeps warnings keeps with it; one that keeps only
     /// codes records [`Self::append_warning`].
     fn append_error_warning(&self, error: &tidb_mysql::errors::SqlError) {
@@ -759,7 +765,7 @@ pub trait Columns {
         self.append_error_warning(&proto.generate(message.to_owned()).to_sql_error());
     }
 
-    /// Go `StmtCtx.AppendNote(err)` of the Go error `error` itself (see
+    /// Go `StatementContext.AppendNote(err)` of the Go error `error` itself (see
     /// [`Self::append_error_warning`]).
     fn append_error_note(&self, error: &tidb_mysql::errors::SqlError) {
         self.append_note(error.code, &error.message);
@@ -771,7 +777,7 @@ pub trait Columns {
         self.append_error_note(&proto.generate(message.to_owned()).to_sql_error());
     }
 
-    /// Records a statement note, preserving Go `StmtCtx.AppendNote`'s level.
+    /// Records a statement note, preserving Go `StatementContext.AppendNote`'s level.
     fn append_note(&self, code: u16, message: &str) {
         let _ = (code, message);
     }
@@ -905,6 +911,10 @@ pub struct NoColumns;
 impl Columns for NoColumns {
     fn get(&self, _: &[String]) -> Option<Datum> {
         None
+    }
+
+    fn tidb_redact_log_ref(&self) -> Cow<'_, str> {
+        Cow::Borrowed("OFF")
     }
 }
 

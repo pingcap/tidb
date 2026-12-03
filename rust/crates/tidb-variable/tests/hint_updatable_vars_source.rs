@@ -14,6 +14,9 @@
 
 //! Source-backed tests for SET_VAR hint-updatable variables.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_variable::hint_updatable_vars::{
     is_hint_updatable_verified, HINT_UPDATABLE_VARIABLES,
     SYSVAR_DECLARED_HINT_UPDATABLE_VARIABLES,
@@ -25,8 +28,10 @@ fn hint_updatable_registry_preserves_source_membership() {
     // pkg/sessionctx/variable/sysvar_test.go:138-164
     // (TestTiDBMaxKeysRead checks the registry-backed marker).
     // 128 from this branch's Go, plus Go master's
-    // `tidb_enable_full_outer_join` (ported with FULL OUTER JOIN).
-    assert_eq!(HINT_UPDATABLE_VARIABLES.len(), 129);
+    // `tidb_enable_full_outer_join` (ported with FULL OUTER JOIN),
+    // `tidb_opt_range_max_count` (#70768) and `tidb_dml_max_execution_time`
+    // (b82bed1eca2).
+    assert_eq!(HINT_UPDATABLE_VARIABLES.len(), 131);
     for name in HINT_UPDATABLE_VARIABLES {
         assert!(is_hint_updatable_verified(name), "{name}");
     }

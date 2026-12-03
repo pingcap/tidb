@@ -60,6 +60,9 @@ pub const SLOW_LOG_PRE_PROC_SUB_QUERY_TIME_STR: &str = "Preproc_subqueries_time"
 pub const SLOW_LOG_INDEX_NAMES_STR: &str = "Index_names";
 /// Go `SlowLogQuerySQLStr`: the SLOW_QUERY column the SQL line fills.
 pub const SLOW_LOG_QUERY_SQL_STR: &str = "Query";
+/// Go `SlowLogInMemoryOriginalQueryStr`: the in-memory-only plaintext query
+/// column in slow log tables.
+pub const SLOW_LOG_IN_MEMORY_ORIGINAL_QUERY_STR: &str = "In_memory_original_query";
 /// Go `SlowLogStatsInfoStr`.
 pub const SLOW_LOG_STATS_INFO_STR: &str = "Stats";
 /// Go `SlowLogCopProcAvg`.
@@ -1051,25 +1054,57 @@ pub fn slow_log_rate_limiter_allow() -> bool {
 /// spaces so one statement stays on one log line.
 #[must_use]
 pub fn query_replacer(sql: &str) -> String {
-    sql.replace(['\r', '\n', '\t'], " ")
+    let mut output = String::with_capacity(sql.len());
+    append_log_sql(&mut output, sql);
+    output
+}
+
+fn append_log_sql(output: &mut String, sql: &str) {
+    let Some(first) = memchr::memchr3(b'\r', b'\n', b'\t', sql.as_bytes()) else {
+        output.push_str(sql);
+        return;
+    };
+    let (prefix, mut rest) = sql.split_at(first);
+    output.push_str(prefix);
+    // Transform a block at a time, keeping UTF-8 characters intact at
+    // block boundaries and using one output allocation for the whole query.
+    let mut buffer = [0u8; 512];
+    while !rest.is_empty() {
+        let len = rest.floor_char_boundary(buffer.len().min(rest.len()));
+        let (part, tail) = rest.split_at(len);
+        let block = &mut buffer[..len];
+        for (dst, &src) in block.iter_mut().zip(part.as_bytes()) {
+            *dst = if matches!(src, b'\r' | b'\n' | b'\t') {
+                b' '
+            } else {
+                src
+            };
+        }
+        let text = simdutf8::basic::from_utf8(block)
+            .expect("replacing ASCII with ASCII preserves UTF-8");
+        output.push_str(text);
+        rest = tail;
+    }
 }
 
 /// Go `executor.formatSQL`: the text cut to `tidb_query_log_max_len` bytes
 /// with its full length appended, then [`query_replacer`].
 #[must_use]
 pub fn format_sql(sql: &str, max_query_len: i32) -> String {
-    let length = sql.len();
-    if max_query_len <= 0 {
+    if max_query_len <= 0 || sql.len() <= max_query_len as usize {
         return query_replacer(sql);
     }
-    let max = max_query_len as usize;
-    if length > max {
-        // Go slices bytes; a cut through a multi-byte rune keeps its prefix
-        // bytes, which this text keeps as the replacement character.
-        let cut = String::from_utf8_lossy(&sql.as_bytes()[..max]).into_owned();
-        return query_replacer(&format!("{cut}(len:{length})"));
+    let (prefix, length) = tidb_hack::raw_bytes::byte_prefix(sql, max_query_len as usize);
+    // Go compares int32(len(sql)) to its signed 32-bit setting.
+    if length as i32 <= max_query_len {
+        return query_replacer(sql);
     }
-    query_replacer(sql)
+    use std::fmt::Write;
+    // Room for "(len:)", including up to 20 decimal digits.
+    let mut output = String::with_capacity(prefix.len() + 26);
+    append_log_sql(&mut output, &prefix);
+    write!(output, "(len:{length})").expect("writing to a String");
+    output
 }
 
 #[cfg(test)]
@@ -1393,6 +1428,33 @@ mod tests {
         };
         let got = slow_log_format(&vars, &items);
         assert!(got.ends_with("\nuse test;\nselect 1;"), "{got}");
+    }
+
+    #[test]
+    fn format_sql_cuts_original_bytes_and_reports_their_length() {
+        use tidb_hack::raw_bytes::{bytes_to_escaped_str, bytes_to_str, str_to_bytes};
+
+        for input in [
+            &b"A\xff\n\x85A\xff\n\x85"[..],
+            "中🙂é\u{10ff80}\u{10ff7f}".as_bytes(),
+            b"\xc3\xa9\t\xe4\xb8\xad\xff",
+        ] {
+            for text in [bytes_to_str(input), bytes_to_escaped_str(input)] {
+                for limit in 1..=input.len() + 1 {
+                    let mut expected = input[..limit.min(input.len())].to_vec();
+                    for byte in &mut expected {
+                        if matches!(*byte, b'\r' | b'\n' | b'\t') {
+                            *byte = b' ';
+                        }
+                    }
+                    if limit < input.len() {
+                        expected.extend_from_slice(format!("(len:{})", input.len()).as_bytes());
+                    }
+                    let result = format_sql(&text, limit as i32);
+                    assert_eq!(str_to_bytes(&result).as_ref(), expected, "{input:?}, {limit}");
+                }
+            }
+        }
     }
 
     /// Go `formatSQL`: truncation to `tidb_query_log_max_len` with the full

@@ -16,3 +16,6 @@ serde = { workspace = true }
 tidb-hack = { path = "../tidb-hack" }
 serde_json = { workspace = true }
 toml = "0.8"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -14,10 +14,12 @@
 
 //! Go `br/pkg/rtree/rtree.go`: the range trees themselves.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use tidb_tablecodec::table_key::{decode_key_head, KeyHead};
+use tidb_tablecodec::table_key::decode_key_head;
 use tidb_proto::{backup::File, kvrpcpb};
 
 /// Go `rtree.KeyRange`: an origin key range.
@@ -62,27 +64,26 @@ impl KeyRange {
     /// slices `nil`).
     #[must_use]
     pub fn intersect(&self, start: &[u8], end: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-        // An empty end key means the maximum end key.
-        if !self.end_key.is_empty() && start >= self.end_key.as_slice() {
-            return None;
-        }
-        if !end.is_empty() && end <= self.start_key.as_slice() {
-            return None;
-        }
-        let sub_start = if start >= self.start_key.as_slice() {
-            start.to_vec()
-        } else {
-            self.start_key.clone()
-        };
-        let sub_end = if end.is_empty() {
-            self.end_key.clone()
-        } else if self.end_key.is_empty() || end < self.end_key.as_slice() {
-            end.to_vec()
-        } else {
-            self.end_key.clone()
-        };
-        Some((sub_start, sub_end))
+        intersect_bounds(&self.start_key, &self.end_key, start, end)
     }
+}
+
+fn intersect_bounds(
+    lower: &[u8],
+    upper: &[u8],
+    start: &[u8],
+    end: &[u8],
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    if (!upper.is_empty() && start >= upper) || (!end.is_empty() && end <= lower) {
+        return None;
+    }
+    let first = lower.max(start);
+    let last = if upper.is_empty() || (!end.is_empty() && end < upper) {
+        end
+    } else {
+        upper
+    };
+    Some((first.to_vec(), last.to_vec()))
 }
 
 /// Go `rtree.Range`: a backup response.
@@ -134,8 +135,8 @@ impl Range {
         let mut bytes = 0u64;
         let mut keys = 0u64;
         for file in &self.files {
-            bytes += file.total_bytes;
-            keys += file.total_kvs;
+            bytes = bytes.wrapping_add(file.total_bytes);
+            keys = keys.wrapping_add(file.total_kvs);
         }
         (bytes, keys)
     }
@@ -227,30 +228,62 @@ impl RangeStatsTree {
     /// according to `split_size_bytes` and `split_key_count`.
     #[must_use]
     pub fn merged_ranges(&self, split_size_bytes: u64, split_key_count: u64) -> Vec<RangeStats> {
-        let mut merge_target_index: Option<usize> = None;
-        let mut sorted_ranges: Vec<RangeStats> = Vec::with_capacity(self.tree.len());
-        for rg in self.tree.values() {
-            let merge = merge_target_index.is_some_and(|index| {
-                needs_merge(&sorted_ranges[index], rg, split_size_bytes, split_key_count)
-            });
-            if merge {
-                // Merge from `rg` into `sorted_ranges[merge_target_index]`.
-                let index = merge_target_index.expect("merge implies an initialized target");
-                sorted_ranges[index].range.key_range.end_key = rg.range.key_range.end_key.clone();
-                sorted_ranges[index].size += rg.size;
-                sorted_ranges[index].count += rg.count;
-                sorted_ranges[index]
-                    .range
-                    .files
-                    .extend(rg.range.files.iter().cloned());
-            } else {
-                // Uninitialized, or the target does not need to be merged.
-                merge_target_index = Some(merge_target_index.map_or(0, |index| index + 1));
-                sorted_ranges.push(rg.clone());
-            }
-        }
-        sorted_ranges
+        merge_sorted_ranges(
+            self.tree.values().map(Cow::Borrowed),
+            split_size_bytes,
+            split_key_count,
+        )
     }
+}
+
+pub(crate) fn merge_sorted_ranges<'a>(
+    ranges: impl ExactSizeIterator<Item = Cow<'a, RangeStats>>,
+    split_size_bytes: u64,
+    split_key_count: u64,
+) -> Vec<RangeStats> {
+    let mut result = Vec::with_capacity(ranges.len());
+    // Split limits use file totals. The caller-supplied RangeStats size and count can differ.
+    let mut ranges = ranges
+        .map(|range| {
+            let totals = range.range.bytes_and_keys();
+            (range, totals)
+        })
+        .peekable();
+    while let Some((first, mut totals)) = ranges.next() {
+        let mut group = first.into_owned();
+        // Materialize the final endpoint once for the whole group.
+        let mut last_end = None;
+        while let Some((right, right_totals)) = ranges.next_if(|(right, right_totals)| {
+            ranges_can_merge(
+                group.start_key(),
+                totals,
+                right.start_key(),
+                *right_totals,
+                split_size_bytes,
+                split_key_count,
+            )
+        }) {
+            totals.0 = totals.0.wrapping_add(right_totals.0);
+            totals.1 = totals.1.wrapping_add(right_totals.1);
+            group.size = group.size.wrapping_add(right.size);
+            group.count = group.count.wrapping_add(right.count);
+            last_end = Some(match right {
+                Cow::Borrowed(right) => {
+                    group.range.files.extend_from_slice(right.files());
+                    Cow::Borrowed(right.end_key())
+                }
+                Cow::Owned(right) => {
+                    group.range.files.extend(right.range.files);
+                    Cow::Owned(right.range.key_range.end_key)
+                }
+            });
+        }
+        if let Some(end) = last_end {
+            group.range.key_range.end_key = end.into_owned();
+        }
+        result.push(group);
+    }
+    result
 }
 
 /// Go `tikv.DecodeKey(key, kvrpcpb.APIVersion_V2)`, narrowed to the split it
@@ -277,15 +310,32 @@ pub fn needs_merge(
     split_size_bytes: u64,
     split_key_count: u64,
 ) -> bool {
-    let (left_bytes, left_keys) = left.range.bytes_and_keys();
-    let (right_bytes, right_keys) = right.range.bytes_and_keys();
+    let right_totals = right.range.bytes_and_keys();
+    right_totals.0 == 0
+        || ranges_can_merge(
+            left.start_key(),
+            left.range.bytes_and_keys(),
+            right.start_key(),
+            right_totals,
+            split_size_bytes,
+            split_key_count,
+        )
+}
+
+fn ranges_can_merge(
+    left_start: &[u8],
+    (left_bytes, left_keys): (u64, u64),
+    right_start: &[u8],
+    (right_bytes, right_keys): (u64, u64),
+    split_size_bytes: u64,
+    split_key_count: u64,
+) -> bool {
     if right_bytes == 0 {
         return true;
     }
-    if left_bytes + right_bytes > split_size_bytes {
-        return false;
-    }
-    if left_keys + right_keys > split_key_count {
+    if left_bytes.wrapping_add(right_bytes) > split_size_bytes
+        || left_keys.wrapping_add(right_keys) > split_key_count
+    {
         return false;
     }
 
@@ -295,35 +345,10 @@ pub fn needs_merge(
         decode_key_head(inner)
     };
 
-    let (Ok(head1), Ok(head2)) = (
-        parse_inner_key(left.start_key()),
-        parse_inner_key(right.start_key()),
-    ) else {
-        // Failed to decode the file key head... can this happen? Go logs a
-        // warning here and skips the merge.
-        return false;
-    };
-
-    match (head1, head2) {
-        // Merge if they are both record keys, but not across tables.
-        (KeyHead::Record { table_id: left_id }, KeyHead::Record { table_id: right_id }) => {
-            left_id == right_id
-        }
-        // If they are all index keys, do not merge ranges in different indexes
-        // even in the same table: a rewrite rule only supports rewriting one
-        // pattern. Merge left and right if they are in the same index.
-        (
-            KeyHead::Index {
-                table_id: left_id,
-                index_id: left_index,
-            },
-            KeyHead::Index {
-                table_id: right_id,
-                index_id: right_index,
-            },
-        ) => left_id == right_id && left_index == right_index,
-        _ => false,
-    }
+    matches!(
+        (parse_inner_key(left_start), parse_inner_key(right_start)),
+        (Ok(left), Ok(right)) if left == right
+    )
 }
 
 /// Go `rtree.RangeTree`: a sorted tree of non-overlapping [`Range`]s.
@@ -401,69 +426,55 @@ impl RangeTree {
     /// Go `(*RangeTree).Find`: the item containing the range's start key.
     #[must_use]
     pub fn find(&self, rg: &Range) -> Option<&Range> {
-        let ret = self
-            .tree
-            .range(..=rg.key_range.start_key.clone())
-            .next_back()
-            .map(|(_, item)| item)?;
-        if ret.key_range.contains(&rg.key_range.start_key) {
-            Some(ret)
-        } else {
-            None
+        let key = rg.start_key();
+        let (last_start, last) = self.tree.last_key_value()?;
+        if last_start.as_slice() <= key {
+            return (last.end_key().is_empty() || key < last.end_key()).then_some(last);
         }
+        self.find_start(key)
     }
 
-    /// Go `(*RangeTree).getOverlaps`.
-    ///
-    /// Note that `find` gets the last item that is less than or equal to the
-    /// range:
-    ///
-    /// ```text
-    /// in the case: |_______a_______|_____b_____|___c___|
-    /// new range is     |______d______|
-    /// ```
-    ///
-    /// `find` returns range `a`, and both the start key of `a` and of `b` are
-    /// less than the end key of `d`, so both count as overlapping.
-    fn get_overlaps(&self, rg: &Range) -> Vec<Vec<u8>> {
-        let found = self.find(rg).map_or_else(
-            || rg.key_range.start_key.clone(),
-            |f| f.start_key().to_vec(),
-        );
+    fn find_start(&self, key: &[u8]) -> Option<&Range> {
+        let (_, item) = self
+            .tree
+            .range::<[u8], _>((Unbounded, Included(key)))
+            .next_back()?;
+        // The predecessor search already checked the inclusive start.
+        (item.end_key().is_empty() || key < item.end_key()).then_some(item)
+    }
 
-        let mut overlaps = Vec::new();
-        for over in self.tree.range(found..).map(|(_, item)| item) {
-            if !rg.key_range.end_key.is_empty() && rg.key_range.end_key <= over.key_range.start_key
-            {
-                break;
+    fn first_overlap(&self, start: &[u8], end: &[u8]) -> Option<&Vec<u8>> {
+        let first = match self.find_start(start) {
+            Some(item) => &item.key_range.start_key,
+            None => {
+                self.tree
+                    .range::<[u8], _>((Included(start), Unbounded))
+                    .next()?
+                    .0
             }
-            overlaps.push(over.key_range.start_key.clone());
-        }
-        overlaps
+        };
+        (end.is_empty() || first.as_slice() < end).then_some(first)
     }
 
     /// Go `(*RangeTree).Update`: inserts a range and deletes overlapping ones.
     pub fn update(&mut self, rg: Range) -> bool {
-        self.update_force(rg, true)
-    }
-
-    /// Go `(*RangeTree).updateForce`.
-    fn update_force(&mut self, rg: Range, force: bool) -> bool {
-        let overlaps = self.get_overlaps(&rg);
-        if !force && !overlaps.is_empty() {
-            return false;
+        if let Some(first) = self.first_overlap(rg.start_key(), rg.end_key()).cloned() {
+            let end = if rg.end_key().is_empty() {
+                Unbounded
+            } else {
+                Excluded(&rg.key_range.end_key)
+            };
+            self.tree
+                .extract_if((Included(&first), end), |_, _| true)
+                .for_each(drop);
         }
-        // Range has been backed up; overwrite the overlapping ranges.
-        for key in overlaps {
-            self.tree.remove(&key);
-        }
-        self.tree.insert(rg.key_range.start_key.clone(), rg);
+        self.insert_range(rg);
         true
     }
 
     /// Go `(*RangeTree).Put`: forms a range and inserts it into the tree.
     pub fn put(&mut self, start_key: &[u8], end_key: &[u8], files: Vec<Arc<File>>) {
-        self.update_force(Range::with_files(start_key, end_key, files), true);
+        self.update(Range::with_files(start_key, end_key, files));
     }
 
     /// Go `(*RangeTree).PutForce`.
@@ -474,7 +485,14 @@ impl RangeTree {
         files: Vec<Arc<File>>,
         force: bool,
     ) -> bool {
-        self.update_force(Range::with_files(start_key, end_key, files), force)
+        if force {
+            return self.update(Range::with_files(start_key, end_key, files));
+        }
+        if self.first_overlap(start_key, end_key).is_some() {
+            return false;
+        }
+        self.insert_range(Range::with_files(start_key, end_key, files));
+        true
     }
 
     /// Go `(*RangeTree).InsertRange`: returns the displaced range, if any.
@@ -486,51 +504,66 @@ impl RangeTree {
     /// `[start_key, end_key)` that this tree does not yet cover.
     #[must_use]
     pub fn get_incomplete_range(&self, start_key: &[u8], end_key: &[u8]) -> Vec<kvrpcpb::KeyRange> {
-        if !start_key.is_empty() && start_key == end_key {
-            return Vec::new();
-        }
-        // Don't use a large buffer, because it will cause memory issues, and
-        // the number of missing ranges is usually small.
-        let mut incomplete: Vec<kvrpcpb::KeyRange> = Vec::with_capacity(1);
-        let request_range = KeyRange::new(start_key, end_key);
-        let mut last_end_key = start_key.to_vec();
-        let mut pivot: Range = Range::new(start_key, Vec::<u8>::new());
-        if let Some(first) = self.find(&pivot) {
-            pivot.key_range.start_key = first.start_key().to_vec();
-        }
-        let mut pivot_not_found = true;
-        for rg in self.tree.range(pivot.key_range.start_key.clone()..) {
-            let rg = rg.1;
-            pivot_not_found = false;
-            if last_end_key.as_slice() < rg.start_key() {
-                if let Some((start, end)) = request_range.intersect(&last_end_key, rg.start_key()) {
-                    // There is a gap between the last item and the current one.
-                    incomplete.push(kvrpcpb::KeyRange {
-                        start_key: start,
-                        end_key: end,
-                    });
-                }
-            }
-            last_end_key = rg.end_key().to_vec();
-            if !(end_key.is_empty() || rg.end_key() < end_key) {
-                break;
-            }
-        }
-
-        // Check whether we need to append the last range.
-        if pivot_not_found
-            || (last_end_key.as_slice() != end_key
-                && !last_end_key.is_empty()
-                && (end_key.is_empty() || last_end_key.as_slice() < end_key))
-        {
-            if let Some((start, end)) = request_range.intersect(&last_end_key, end_key) {
-                incomplete.push(kvrpcpb::KeyRange {
-                    start_key: start,
-                    end_key: end,
-                });
-            }
-        }
+        let mut incomplete = Vec::new();
+        self.append_incomplete_range(start_key, end_key, &mut incomplete);
         incomplete
+    }
+
+    fn append_incomplete_range(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        incomplete: &mut Vec<kvrpcpb::KeyRange>,
+    ) {
+        if !start_key.is_empty() && start_key == end_key {
+            return;
+        }
+        let tail = match self.tree.last_key_value() {
+            None => start_key,
+            // Only the suffix after the final interval can still be missing.
+            Some((last_start, last)) if last_start.as_slice() <= start_key => {
+                if last.end_key().is_empty() {
+                    return;
+                }
+                start_key.max(last.end_key())
+            }
+            Some(_) => {
+                let mut last_end = start_key;
+                let lower = match self.find_start(start_key) {
+                    Some(first) => {
+                        last_end = first.end_key();
+                        if !end_key.is_empty() && last_end >= end_key {
+                            return;
+                        }
+                        Excluded(first.start_key())
+                    }
+                    None => Included(start_key),
+                };
+                for (_, rg) in self.tree.range::<[u8], _>((lower, Unbounded)) {
+                    if last_end < rg.start_key() {
+                        if let Some((start_key, end_key)) =
+                            intersect_bounds(start_key, end_key, last_end, rg.start_key())
+                        {
+                            incomplete.push(kvrpcpb::KeyRange { start_key, end_key });
+                        }
+                    }
+                    last_end = rg.end_key();
+                    if !end_key.is_empty() && last_end >= end_key {
+                        return;
+                    }
+                }
+                if last_end.is_empty() {
+                    return;
+                }
+                start_key.max(last_end)
+            }
+        };
+        if end_key.is_empty() || tail < end_key {
+            incomplete.push(kvrpcpb::KeyRange {
+                start_key: tail.to_vec(),
+                end_key: end_key.to_vec(),
+            });
+        }
     }
 }
 
@@ -643,18 +676,13 @@ impl ProgressRangeTree {
     }
 
     /// Go `(*ProgressRangeTree).find`: the item containing the range.
-    fn find_key(&self, start_key: &[u8]) -> Option<Vec<u8>> {
-        let ret = self
+    fn find(&self, key: &[u8]) -> Option<(&ProgressRangeRef, MutexGuard<'_, ProgressRange>)> {
+        let (_, entry) = self
             .tree
-            .range(..=start_key.to_vec())
-            .next_back()
-            .map(|(_, item)| item)?;
-        let ret = ret.lock().unwrap();
-        if ret.origin.contains(start_key) {
-            Some(ret.origin.start_key.clone())
-        } else {
-            None
-        }
+            .range::<[u8], _>((Unbounded, Included(key)))
+            .next_back()?;
+        let range = entry.lock().unwrap();
+        range.origin.contains(key).then_some((entry, range))
     }
 
     /// Go `(*ProgressRangeTree).Insert`.
@@ -665,8 +693,7 @@ impl ProgressRangeTree {
     /// contains the new range's start key.
     pub fn insert(&mut self, pr: ProgressRangeRef) -> Result<(), RtreeError> {
         let start_key = pr.lock().unwrap().origin.start_key.clone();
-        if let Some(overlap_key) = self.find_key(&start_key) {
-            let overlap = self.tree[&overlap_key].lock().unwrap();
+        if let Some((_, overlap)) = self.find(&start_key) {
             return Err(RtreeError::OverlappingRange(format!(
                 "failed to insert the progress range into range tree, because there is a \
                  overlapping range. The insert item start key: {}; The overlapped item start \
@@ -695,13 +722,12 @@ impl ProgressRangeTree {
         start_key: &[u8],
         end_key: &[u8],
     ) -> Result<Option<ProgressRangeRef>, RtreeError> {
-        let Some(found_key) = self.find_key(start_key) else {
+        let Some((entry, ret)) = self.find(start_key) else {
             // Go logs "Cannot find progress range that contains the start key,
             // maybe the duplicated response" and returns no error.
             return Ok(None);
         };
 
-        let ret = self.tree[&found_key].lock().unwrap();
         if !ret.origin.contains_range(start_key, end_key) {
             return Err(RtreeError::NotContained(format!(
                 "The given region is not contained in the found progress range. The region start \
@@ -712,7 +738,7 @@ impl ProgressRangeTree {
             )));
         }
 
-        Ok(self.tree.get(&found_key).cloned())
+        Ok(Some(Arc::clone(entry)))
     }
 
     /// Go `(*ProgressRangeTree).GetIncompleteRanges`.
@@ -729,20 +755,21 @@ impl ProgressRangeTree {
         let mut deleted_ranges = Vec::new();
 
         for item in self.tree.values() {
-            let incomplete = {
+            let before = incomplete_ranges.len();
+            {
                 let record = item.lock().unwrap();
-                record
-                    .res
-                    .get_incomplete_range(&record.origin.start_key, &record.origin.end_key)
-            };
-            if incomplete.is_empty() {
+                record.res.append_incomplete_range(
+                    &record.origin.start_key,
+                    &record.origin.end_key,
+                    &mut incomplete_ranges,
+                );
+            }
+            if incomplete_ranges.len() == before {
                 let checksum = collect_range_files(self.meta_writer.as_deref_mut(), item)?;
                 deleted_ranges.push((Arc::clone(item), checksum));
                 // Go invokes the callback before deleting completed records.
                 // It can access retained handles, so no record guard survives here.
                 (self.complete_call_back)();
-            } else {
-                incomplete_ranges.extend(incomplete);
             }
         }
 
@@ -1463,6 +1490,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn merged_file_counters_wrap_like_go_uint64() {
+        let prefix = gen_table_record_prefix(1);
+        let mut tree = RangeStatsTree::new();
+        for (index, amount) in [u64::MAX, 2].into_iter().enumerate() {
+            let index = index as u64;
+            let range = Range::with_files(
+                encode_table_record(&prefix, index),
+                encode_table_record(&prefix, index + 1),
+                vec![Arc::new(File {
+                    total_bytes: amount,
+                    total_kvs: amount,
+                    ..Default::default()
+                })],
+            );
+            tree.insert_range(&range, amount, amount);
+        }
+        let merged = tree.merged_ranges(1, 1);
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].size, merged[0].count), (1, 1));
+        assert_eq!(merged[0].range.bytes_and_keys(), (1, 1));
     }
 
     /// Go `FuzzMerge` (`merge_fuzz_test.go`), driven by its seed corpus.

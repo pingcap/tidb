@@ -64,7 +64,7 @@ struct StoredBindings {
     // Serialize the entire read/publication, preventing an older reload from
     // overwriting the image reloaded after a successful local commit.
     refresh: Mutex<()>,
-    record_range: RwLock<Option<(tidb_txnkv::Key, tidb_txnkv::Key)>>,
+    record_range: RwLock<Option<(tidb_kv::Key, tidb_kv::Key)>>,
 }
 
 impl ClusterBindings for StoredBindings {

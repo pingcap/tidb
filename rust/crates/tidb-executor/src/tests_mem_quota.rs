@@ -68,7 +68,7 @@ fn a_statement_root_registers_and_releases_its_global_arbitrator_pool() {
 
     // `1024 / 1000 == 1`, so this crosses the source small-budget
     // threshold and must promote the statement into a root pool.
-    operator.consume(2);
+    let _ = operator.consume(2);
     let pool = arbitrator
         .find_root_pool(97)
         .entry
@@ -87,7 +87,7 @@ fn nolimit_skips_global_memory_arbitration_but_reserve_promotes_immediately() {
         .with_mem_arbitrator(Arc::clone(&arbitrator));
 
     let bypass = session.statement_with_arbitration(None, 0, "");
-    bypass.operator_tracker(3).consume(8);
+    let _ = bypass.operator_tracker(3).consume(8);
     assert!(arbitrator.find_root_pool(98).entry.is_none());
     bypass.finish_statement();
 
@@ -149,7 +149,7 @@ fn the_quota_lives_on_the_session_root_and_operators_bubble_into_it() {
     assert_eq!(mem.stmt_tracker().get_bytes_limit(), -1);
     assert_eq!(mem.quota(), 4096);
 
-    op.consume(1000);
+    let _ = op.consume(1000);
     assert_eq!(mem.bytes_consumed(), 1000);
     assert!(mem.check().is_ok());
 }
@@ -158,9 +158,9 @@ fn the_quota_lives_on_the_session_root_and_operators_bubble_into_it() {
 fn cancel_raises_8175_once_the_operator_crosses_the_quota() {
     let mem = StatementMemory::new(4096, OomAction::Cancel, 7);
     let op = mem.operator_tracker(3);
-    op.consume(4095);
+    let _ = op.consume(4095);
     assert!(mem.check().is_ok(), "still inside the quota");
-    op.consume(1);
+    let _ = op.consume(1);
     match mem.check() {
         Err(KillStop::MemoryExceedForQuery { conn_id }) => assert_eq!(conn_id, 7),
         other => panic!("expected 8175, got {other:?}"),
@@ -184,7 +184,7 @@ fn a_session_gives_each_statement_fresh_cancellation_state() {
 
     let first = session.statement();
     let first_op = first.operator_tracker(3);
-    first_op.consume(1);
+    let _ = first_op.consume(1);
     assert!(matches!(
         first.check(),
         Err(KillStop::MemoryExceedForQuery { conn_id: 7 })
@@ -198,7 +198,7 @@ fn a_session_gives_each_statement_fresh_cancellation_state() {
         "the previous kill is statement-local"
     );
     let second_op = second.operator_tracker(3);
-    second_op.consume(1);
+    let _ = second_op.consume(1);
     assert!(matches!(
         second.check(),
         Err(KillStop::MemoryExceedForQuery { conn_id: 7 })
@@ -212,7 +212,7 @@ fn session_tracker_defers_kill_to_the_typed_statement_boundary() {
     let statement = session.statement();
     cancellation.cancel();
 
-    statement.operator_tracker(3).consume(1);
+    let _ = statement.operator_tracker(3).consume(1);
     match statement.check() {
         Err(KillStop::Killed(error)) => {
             assert_eq!(error.code, 1317);
@@ -233,7 +233,7 @@ fn closing_a_retained_cursor_cannot_remove_the_next_statement_action() {
 
     let second = session.statement();
     let op = second.operator_tracker(3);
-    op.consume(1);
+    let _ = op.consume(1);
     assert!(matches!(
         second.check(),
         Err(KillStop::MemoryExceedForQuery { conn_id: 7 })
@@ -246,13 +246,13 @@ fn retained_cursor_bytes_count_against_the_next_statement() {
     let first = session.statement();
     let cursor = Tracker::new(tidb_memory::LABEL_FOR_CURSOR_FETCH, -1);
     cursor.attach_to(first.session_tracker());
-    cursor.consume(6);
+    let _ = cursor.consume(6);
     first.finish_statement();
     assert_eq!(session.bytes_consumed(), 6);
 
     let second = session.statement();
     let op = second.operator_tracker(3);
-    op.consume(4);
+    let _ = op.consume(4);
     assert!(matches!(
         second.check(),
         Err(KillStop::MemoryExceedForQuery { conn_id: 7 })
@@ -267,7 +267,7 @@ fn final_statement_handle_drop_detaches_its_accounting_tree() {
     let statement = session.statement();
     let clone = statement.clone();
     let op = statement.operator_tracker(3);
-    op.consume(4);
+    let _ = op.consume(4);
     drop(statement);
     assert_eq!(session.bytes_consumed(), 4, "one statement handle remains");
     drop(clone);
@@ -286,7 +286,7 @@ fn final_statement_handle_drop_detaches_its_accounting_tree() {
     let context = crate::StmtContext::for_query_with_memory(next);
     let worker = context.clone().with_resource_group_name("worker");
     let op = context.statement_memory().operator_tracker(3);
-    op.consume(4);
+    let _ = op.consume(4);
     drop(context);
     assert_eq!(session.bytes_consumed(), 4);
     drop(worker);
@@ -298,7 +298,7 @@ fn final_statement_handle_drop_detaches_its_accounting_tree() {
 fn log_never_fails_the_statement_however_far_it_overruns() {
     let mem = StatementMemory::new(4096, OomAction::Log, 7);
     let op = mem.operator_tracker(3);
-    op.consume(1 << 30);
+    let _ = op.consume(1 << 30);
     assert!(mem.check().is_ok());
     assert_eq!(mem.bytes_consumed(), 1 << 30);
 }
@@ -307,7 +307,7 @@ fn log_never_fails_the_statement_however_far_it_overruns() {
 fn a_non_positive_quota_is_go_s_no_limit() {
     let mem = StatementMemory::new(-1, OomAction::Cancel, 0);
     let op = mem.operator_tracker(3);
-    op.consume(1 << 40);
+    let _ = op.consume(1 << 40);
     assert!(mem.check().is_ok());
 }
 
@@ -318,12 +318,12 @@ fn statement_disk_usage_reaches_the_one_startup_global_tracker() {
         .with_spill_storage(Arc::clone(&storage));
     let operator = mem.operator_disk_tracker(42);
 
-    operator.consume(64);
+    let _ = operator.consume(64);
     assert_eq!(mem.lifetime.disk_stmt.bytes_consumed(), 64);
     assert_eq!(mem.disk_session.bytes_consumed(), 64);
     assert_eq!(storage.global_tracker().bytes_consumed(), 64);
 
-    operator.consume(-64);
+    let _ = operator.consume(-64);
     assert_eq!(storage.global_tracker().bytes_consumed(), 0);
     let path = storage.path().to_owned();
     drop(operator);
@@ -340,7 +340,7 @@ fn disabling_tmp_storage_detaches_the_session_from_global_disk_quota() {
         .with_tmp_storage_on_oom(false);
     let operator = mem.operator_disk_tracker(42);
 
-    operator.consume(64);
+    let _ = operator.consume(64);
     assert_eq!(mem.lifetime.disk_stmt.bytes_consumed(), 64);
     assert_eq!(mem.disk_session.bytes_consumed(), 64);
     assert_eq!(storage.global_tracker().bytes_consumed(), 0);

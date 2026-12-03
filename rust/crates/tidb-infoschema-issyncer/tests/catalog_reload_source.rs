@@ -21,6 +21,9 @@
 //! `pkg/infoschema/issyncer/loader.go` `tryLoadSchemaDiffs`, and
 //! `pkg/infoschema/builder.go` `ApplyDiff`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 
 use tidb_infoschema_issyncer::catalog_reload::{
@@ -30,7 +33,6 @@ use tidb_infoschema_issyncer::catalog_reload::{
 use tidb_infoschema::cluster_catalog::{load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot};
 use tidb_infoschema::SessionExtendedInfoSchema;
 
-use tidb_kv::key::prefix_scan_end;
 use tidb_meta::{key, value};
 use tidb_model::action_type::ActionType;
 
@@ -75,7 +77,7 @@ impl MetaSnapshot for RecordedSnapshot {
     }
 
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        let end = prefix_scan_end(prefix).expect("finite scan end");
+        let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
         Ok(self
             .pairs
             .range(prefix.to_vec()..end)
@@ -1076,6 +1078,45 @@ fn an_exchange_partition_diff_reloads_the_normal_and_the_partitioned_table() {
     let mut ids: Vec<i64> = next.stored_schemas()[0].read().deprecated_tables.iter_deref().map(|t| t.read().id).collect();
     ids.sort_unstable();
     assert_eq!(ids, vec![90, 95]);
+}
+
+/// Go `MockTryLoadDiffError` (`TestPlacementPolicy`'s second pass): the
+/// exchange partition diff fails to load, so the loader falls back to a
+/// full load; `afterLoadSchemaDiffs` sees a version only diffs applied.
+#[test]
+fn a_failed_diff_load_falls_back_to_a_full_load() {
+    let (mut snapshot, catalog) = started_cluster();
+    snapshot.remove(&key::table_kv_key(3, 77));
+    snapshot.put(key::table_kv_key(3, 90), go_table(90, "Rows", "rows"));
+    snapshot.put(key::table_kv_key(3, 95), go_table(95, "Parted", "parted"));
+    snapshot.commit_diff(
+        101,
+        &format!(
+            r#"{{"version":101,"type":{},"schema_id":3,"table_id":90,"old_table_id":77,"old_schema_id":3,"regenerate_schema_map":false,"affected_options":[{{"schema_id":3,"table_id":95,"old_table_id":0,"old_schema_id":0}}]}}"#,
+            ActionType::ACTION_EXCHANGE_TABLE_PARTITION.0
+        ),
+    );
+    let loaded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&loaded);
+    let _after = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/infoschema/issyncer/afterLoadSchemaDiffs",
+        move |version: &mut dyn std::any::Any| seen.lock().unwrap().push(*version.downcast_mut::<i64>().unwrap()),
+    );
+    {
+        let _mock = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/infoschema/issyncer/MockTryLoadDiffError",
+            r#"return("exchangepartition")"#,
+        );
+        let reloaded = reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs");
+        let ReloadedCatalog::Full { catalog: full, reason } = reloaded else {
+            panic!("expected a full reload, got {reloaded:?}");
+        };
+        assert_eq!(reason, FullReloadReason::DiffLoadFailed { detail: "mock error".to_owned() });
+        assert_eq!(full.schema_meta_version(), 101);
+        assert!(loaded.lock().unwrap().is_empty());
+    }
+    diffs_reload(reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs"), "exchange partition");
+    assert_eq!(*loaded.lock().unwrap(), [101]);
 }
 
 /// Go `applyRefreshMeta`: the store decides. A table gone from the store is

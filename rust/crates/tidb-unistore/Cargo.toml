@@ -15,6 +15,7 @@ workspace = true
 test-util = []
 
 [dependencies]
+tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-domain-infosync = { path = "../tidb-domain-infosync" }
 tidb-unistore-tikv = { path = "../tidb-unistore-tikv" }
@@ -31,7 +32,7 @@ tidb-proto = { path = "../tidb-proto" }
 prost.workspace = true
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-datatype = { path = "../tidb-datatype" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 # Go's unistore implements client-go's `tikv.Client` and `pd.Client`; this
 # crate implements client-rust's.
 tikv-client.workspace = true
@@ -39,7 +40,9 @@ tokio.workspace = true
 async-trait.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-copr = { path = "../tidb-copr" }
-tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
+tidb-store-driver-txn = { path = "../tidb-store-driver-txn", features = ["test-util"] }
+tidb-terror = { path = "../tidb-terror" }
 tidb-domain = { path = "../tidb-domain" }
 flate2.workspace = true

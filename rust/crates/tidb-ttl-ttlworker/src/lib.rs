@@ -40,6 +40,10 @@
 //! a statement runs to completion (a cancelled scan still stops through
 //! `KillStmt`, exactly as Go stops it).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod config;
 pub mod del;
 pub mod job;
@@ -134,7 +138,7 @@ impl Row {
 /// `// boundary:` Go `*variable.SessionVars`, restricted to the fields
 /// `pkg/ttl/ttlworker` reads or writes.
 pub trait SessionVars: Send + Sync {
-    /// Go `StmtCtx.AffectedRows()` of the last statement.
+    /// Go `StatementContext.AffectedRows()` of the last statement.
     fn affected_rows(&self) -> u64;
     /// Go `Location()`.
     fn location(&self) -> TimeZone;

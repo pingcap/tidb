@@ -19,11 +19,10 @@
 //! contended key from a second transaction until the first releases it, and
 //! that the released key is then immediately lockable.
 
-use std::collections::BTreeSet;
+use crate::realtikv_fixture::CommitMutations;
 use std::time::Duration;
 
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::{BufferMutation, LockWaitTime, OptimisticTransactionState, PessimisticLockFailure};
+use tidb_kv::transaction::{BufferMutation, LockWaitTime};
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -33,8 +32,23 @@ const UNCONTENDED_KEY: &[u8] = b"pessimistic-lock-proof-uncontended";
 /// Key the fair-locking proof contends on, distinct from every other one here.
 const FAIR_LOCK_KEY: &[u8] = b"pessimistic-lock-proof-fair-locking";
 
-fn call() -> UnaryCallContext {
-    UnaryCallContext::with_timeout(RPC_TIMEOUT)
+fn call() -> tidb_gocontext::Context {
+    tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0
+}
+
+/// Go `txn.LockKeys(ctx, kv.NewLockCtx(forUpdateTS, wait, now), keys)`.
+fn lock_keys<S: tikv_client::PdClient>(
+    transaction: &mut tidb_store_driver_txn::transaction::TikvTxn<S>,
+    keys: &[Vec<u8>],
+    wait: LockWaitTime,
+    call: &tidb_gocontext::Context,
+) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
+    let mut lock_ctx = tidb_kv::LockCtx::new(
+        transaction.for_update_ts(),
+        wait.lock_wait_time(),
+        std::time::SystemTime::now(),
+    );
+    transaction.lock_keys_in_statement(&mut lock_ctx, keys, call)
 }
 
 /// Go `onTxnActiveFunc`: a pessimistic session's transaction is set to
@@ -46,9 +60,6 @@ fn pessimistic<S: tikv_client::PdClient>(
     transaction
 }
 
-fn no_presumption() -> BTreeSet<Vec<u8>> {
-    BTreeSet::new()
-}
 
 #[test]
 #[ignore = "requires run-realtikv-pessimistic-lock.sh"]
@@ -67,15 +78,12 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
         .begin()
         .map(pessimistic)
         .expect("open the holding pessimistic transaction");
-    let held = holder
-        .acquire_locks(
-            &[CONTENDED_KEY.to_vec()],
-            &no_presumption(),
+    let held = lock_keys(&mut holder, &[CONTENDED_KEY.to_vec()],
             LockWaitTime::AlwaysWait,
             &call(),
         )
         .expect("an uncontended key is lockable");
-    assert_eq!(held.keys, vec![CONTENDED_KEY.to_vec()]);
+    assert!(holder.locked_keys().contains(&CONTENDED_KEY.to_vec()));
     println!(
         "pessimistic_lock_realtikv phase=held start_ts={} for_update_ts={}",
         holder.start_ts(),
@@ -90,22 +98,20 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
         .map(pessimistic)
         .expect("open the blocked pessimistic transaction");
     assert_ne!(waiter.start_ts(), holder.start_ts());
-    let blocked = waiter
-        .acquire_locks(
-            &[CONTENDED_KEY.to_vec()],
-            &no_presumption(),
+    let blocked = lock_keys(&mut waiter, &[CONTENDED_KEY.to_vec()],
             LockWaitTime::NoWait,
             &call(),
         )
         .expect_err("a key locked by a live transaction cannot be taken");
-    match &blocked {
-        PessimisticLockFailure::LockAcquireFailAndNoWaitSet { key } => {
-            assert_eq!(key, CONTENDED_KEY);
-        }
-        other => panic!("expected a NOWAIT lock failure from real TiKV, got {other:?}"),
-    }
+    // Go `ToTiDBErr`'s `ErrLockAcquireFailAndNoWaitSet`, which costs the
+    // statement, not the transaction.
     assert!(
-        blocked.is_statement_scoped(),
+        tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.equal(Some(&*blocked)),
+        "expected a NOWAIT lock failure from real TiKV, got {blocked}"
+    );
+    assert_eq!(
+        tidb_store_driver_error::pessimistic_lock_error::lock_error_action(&*blocked),
+        tidb_store_driver_error::pessimistic_lock_error::LockErrorAction::StatementError,
         "contention must cost the statement, not the transaction"
     );
     assert!(
@@ -120,10 +126,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
 
     // A key the holder never touched stays available: the lock is on the key,
     // not on the region or the store.
-    waiter
-        .acquire_locks(
-            &[UNCONTENDED_KEY.to_vec()],
-            &no_presumption(),
+    lock_keys(&mut waiter, &[UNCONTENDED_KEY.to_vec()],
             LockWaitTime::NoWait,
             &call(),
         )
@@ -132,62 +135,51 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
     // The client's own TTL manager must keep the primary alive past its
     // initial twenty-second lease; no TiDB-side heartbeat task participates.
     std::thread::sleep(Duration::from_secs(21));
-    assert!(matches!(
-        waiter.acquire_locks(
-            &[CONTENDED_KEY.to_vec()],
-            &no_presumption(),
-            LockWaitTime::NoWait,
-            &call()
-        ),
-        Err(PessimisticLockFailure::LockAcquireFailAndNoWaitSet { .. })
-    ));
+    let still_blocked = lock_keys(&mut waiter, &[CONTENDED_KEY.to_vec()], LockWaitTime::NoWait, &call())
+        .expect_err("the holder's lock outlives its first lease");
+    assert!(tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.equal(Some(&*still_blocked)));
 
     // The holder commits through the shared two-phase engine, which releases
     // the pessimistic lock by turning it into a committed version.
+    let outcome_start_ts = holder.start_ts();
     let outcome = holder
-        .commit(
+        .commit_mutations(
             // The playground starts empty, so the locked row is genuinely new
             // and carries the not-exists assertion an INSERT would.
             vec![BufferMutation::set_with_flags(
                 CONTENDED_KEY.to_vec(),
                 b"held".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
             &call(),
         )
-        .expect("the holder reaches a terminal outcome");
-    assert_eq!(
-        outcome.state(),
-        OptimisticTransactionState::Committed,
-        "holder did not commit: {outcome:?}"
-    );
-    let commit_ts = outcome.receipt().commit_ts;
-    assert!(commit_ts > outcome.receipt().start_ts);
+        .expect("the holder commits");
+    let commit_ts = outcome;
+    assert!(commit_ts > outcome_start_ts);
     println!("pessimistic_lock_realtikv phase=released commit_ts={commit_ts}");
 
     // The waiter's original for_update_ts predates the holder's commit, so
     // taking the key now must first advance to a statement timestamp that can
     // see the new version. This is the whole point of statement-level retry.
-    let statement_ts = waiter
-        .advance_for_update_ts()
+    let statement_ts = store
+        .block_on(store.store().current_timestamp())
         .expect("a retried statement gets a newer timestamp");
+    let statement_ts = tikv_client::TimestampExt::version(&statement_ts);
+    waiter.set_for_update_ts(statement_ts).expect("the timestamp advances");
     assert!(statement_ts > commit_ts);
-    let acquired = waiter
-        .acquire_locks(
-            &[CONTENDED_KEY.to_vec()],
-            &no_presumption(),
+    let acquired = lock_keys(&mut waiter, &[CONTENDED_KEY.to_vec()],
             LockWaitTime::AlwaysWait,
             &call(),
         )
         .expect("the released key is lockable by the waiter");
     assert_eq!(acquired.for_update_ts, statement_ts);
-    assert!(acquired.keys.contains(&CONTENDED_KEY.to_vec()));
+    assert!(waiter.locked_keys().contains(&CONTENDED_KEY.to_vec()));
 
     // Releasing without committing must leave nothing behind for the next run.
     waiter
-        .rollback(&call())
+        .rollback_statement_and_txn(&call())
         .expect("the waiter releases every lock it holds");
 
     println!(
@@ -231,19 +223,18 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
         .begin()
         .expect("open the writing optimistic transaction");
     let outcome = writer
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set_with_flags(
                 FAIR_LOCK_KEY.to_vec(),
                 b"newer".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
             &call(),
         )
-        .expect("the writer reaches a terminal outcome");
-    assert_eq!(outcome.state(), OptimisticTransactionState::Committed);
-    let commit_ts = outcome.receipt().commit_ts;
+        .expect("the writer commits");
+    let commit_ts = outcome;
     assert!(commit_ts > reader_for_update_ts);
     println!(
         "fair_locking_realtikv phase=newer_version_committed commit_ts={commit_ts} \
@@ -252,20 +243,21 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
 
     // One key, fair locking armed: this is exactly the shape that goes out in
     // WakeUpModeForceLock.
-    let acquired = reader
-        .acquire_locks(
-            &[FAIR_LOCK_KEY.to_vec()],
-            &no_presumption(),
+    // Go `tikvTxn.LockKeys`: the lock stands, and
+    // `generateWriteConflictForLockedWithConflict` reports it as a write
+    // conflict at the conflicting version's commit timestamp.
+    let error = lock_keys(&mut reader, &[FAIR_LOCK_KEY.to_vec()],
             LockWaitTime::NoWait,
             &call(),
         )
-        .expect("fair locking takes the lock instead of reporting a write conflict");
-    assert_eq!(acquired.keys, vec![FAIR_LOCK_KEY.to_vec()]);
-    assert_eq!(
-        acquired.locked_with_conflict,
-        vec![(FAIR_LOCK_KEY.to_vec(), commit_ts)],
-        "TiKV must report the conflicting version's commit timestamp as the lock's own"
+        .expect_err("a locked-with-conflict grant is Go's write conflict");
+    let message = error.to_string();
+    assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(error.as_ref())), "{message}");
+    assert!(
+        message.contains(&format!("conflictCommitTS={commit_ts}")) && message.contains("reason=LockedWithConflict"),
+        "{message}"
     );
+    assert!(reader.locked_keys().contains(&FAIR_LOCK_KEY.to_vec()), "the lock stands");
     assert_eq!(
         reader.for_update_ts(),
         reader_for_update_ts,
@@ -281,22 +273,19 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
     // requested `for_update_ts` would silently leave it behind, so a NOWAIT
     // attempt by a third transaction after the rollback is the proof it went.
     reader
-        .rollback(&call())
+        .rollback_statement_and_txn(&call())
         .expect("the fair lock is released at the timestamp it really carries");
     let mut prober = opener
         .begin()
         .map(pessimistic)
         .expect("open the probing pessimistic transaction");
-    prober
-        .acquire_locks(
-            &[FAIR_LOCK_KEY.to_vec()],
-            &no_presumption(),
+    lock_keys(&mut prober, &[FAIR_LOCK_KEY.to_vec()],
             LockWaitTime::NoWait,
             &call(),
         )
         .expect("a released fair lock leaves the key immediately lockable");
     prober
-        .rollback(&call())
+        .rollback_statement_and_txn(&call())
         .expect("the prober releases what it took");
     println!("fair_locking_realtikv phase=released_at_conflict_ts");
 

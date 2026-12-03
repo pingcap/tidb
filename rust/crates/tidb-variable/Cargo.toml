@@ -8,6 +8,8 @@ repository.workspace = true
 description = "Go pkg/sessionctx/variable for the TiDB Rust rewrite."
 
 [dependencies]
+memchr = "2"
+simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
 tidb-mathutil = { path = "../tidb-mathutil" }
 tidb-privilege-ldap = { path = "../tidb-privilege-ldap" }
 tidb-log = { path = "../tidb-log" }
@@ -58,6 +60,9 @@ tidb-vardef = { path = "../tidb-vardef" }
 tikv-client.workspace = true
 chrono = { workspace = true }
 serde_json.workspace = true
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-kv = { path = "../tidb-kv" }
 chrono-tz = { workspace = true }
+
+[dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }

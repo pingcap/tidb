@@ -20,6 +20,7 @@
 //! Run with `scripts/run-realtikv-pessimistic-prewrite-recovery.sh`, or provide
 //! `PESSIMISTIC_PREWRITE_RECOVERY_PD_ADDR` for an existing test cluster.
 
+use crate::realtikv_fixture::CommitMutations;
 use std::time::Duration;
 
 use tidb_proto::{
@@ -27,9 +28,8 @@ use tidb_proto::{
     KvrpcOp, KvrpcPessimisticAction, KvrpcPessimisticLockRequest, KvrpcPessimisticLockResponse,
     KvrpcPrewriteRequest, KvrpcPrewriteResponse,
 };
-use tidb_txnkv::driver::tikv_store::TikvStore;
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
+use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_kv::transaction::BufferMutation;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 use crate::realtikv_fixture::{route, send, timestamp};
@@ -67,8 +67,8 @@ impl Cluster {
     }
 }
 
-fn call() -> UnaryCallContext {
-    UnaryCallContext::with_timeout(RPC_TIMEOUT)
+fn call() -> tidb_gocontext::Context {
+    tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0
 }
 
 fn connect() -> Cluster {
@@ -177,13 +177,13 @@ fn commit_real_pessimistic_txn(
 /// Reads a key back through a transaction newer than every commit so far, so
 /// the value observed is what TiKV durably holds.
 fn read_back(opener: &RealOptimisticTransactionOpener, key: &[u8]) -> Option<Vec<u8>> {
-    let mut transaction = opener.begin().expect("allocate a readback snapshot");
+    let transaction = opener.begin().expect("allocate a readback snapshot");
     let observed = transaction
         .snapshot_get(key, &call())
         .expect("read the key back through real BatchCommands")
         .value;
     transaction
-        .finish_without_writes()
+        .rollback()
         .expect("finish the readback without writes");
     observed
 }
@@ -212,20 +212,18 @@ fn an_expired_pessimistic_lock_is_resolved_and_the_writer_commits() {
     assert!(writer.start_ts() > lock_start_ts);
     let writer_start_ts = writer.start_ts();
     let outcome = writer
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set_with_flags(
                 key.clone(),
                 b"resolved-writer".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
             &call(),
         )
-        .expect("the Prewrite must reach a verdict, not a transport failure");
-    let OptimisticCommitOutcome::Committed(committed) = outcome else {
-        panic!("an expired pessimistic lock must not stop an optimistic writer: {outcome:?}");
-    };
+        .expect("an expired pessimistic lock must not stop an optimistic writer");
+    let committed = outcome;
     assert_eq!(
         read_back(&cluster.opener, &key).as_deref(),
         Some(b"resolved-writer".as_slice()),
@@ -236,7 +234,7 @@ fn an_expired_pessimistic_lock_is_resolved_and_the_writer_commits() {
          cluster_id={} lock_start_ts={lock_start_ts} writer_start_ts={writer_start_ts} \
          commit_ts={}",
         cluster.store.cluster_id(),
-        committed.receipt.commit_ts,
+        committed,
     );
 }
 
@@ -264,29 +262,28 @@ fn a_live_pessimistic_lock_survives_the_prewrite_and_still_commits() {
     assert!(writer.start_ts() > lock_start_ts);
     let writer_start_ts = writer.start_ts();
     let wait_started = std::time::Instant::now();
-    let writer_call = UnaryCallContext::with_timeout(Duration::from_secs(5));
+    let writer_call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(5)).0;
     let outcome = writer
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set_with_flags(
                 key.clone(),
                 b"must-not-win".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
             &writer_call,
         )
-        .expect("the Prewrite must reach a verdict, not a transport failure");
-    let OptimisticCommitOutcome::RolledBack(refused) = outcome else {
-        panic!(
+        .expect_err(
             "a LIVE pessimistic lock must stop the writer; committing here means \
-             the resolver rolled a live transaction back: {outcome:?}"
+             the resolver rolled a live transaction back",
         );
-    };
     assert!(
-        matches!(refused.cause, TransactionCause::Lock { .. }),
-        "the writer must lose to the live lock, not to something else: {:?}",
-        refused.cause
+        tikv_client::error::chain(&*outcome).any(|e| matches!(
+            e.downcast_ref::<tikv_client::Error>(),
+            Some(tikv_client::Error::ResolveLockError(_))
+        )),
+        "the writer must lose to the live lock, not to something else: {outcome}"
     );
     assert!(
         wait_started.elapsed() >= Duration::from_millis(4_500),
@@ -414,23 +411,22 @@ fn an_orphaned_secondary_prewrite_lock_is_recoverable_by_a_later_reader() {
         .begin()
         .expect("allocate a writer newer than the orphaned lock");
     assert!(writer.start_ts() > orphan_start_ts);
+    let outcome_start_ts = writer.start_ts();
     let outcome = writer
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set_with_flags(
                 secondary.clone(),
                 b"after-orphan-recovery".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
             &call(),
         )
-        .expect("the writer reaches a terminal outcome");
-    assert!(
-        matches!(outcome, OptimisticCommitOutcome::Committed(_)),
-        "an orphaned lock that was really resolved cannot block a later \
-         writer: {outcome:?}"
-    );
+        .expect(
+            "an orphaned lock that was really resolved cannot block a later writer",
+        );
+    assert!(outcome > outcome_start_ts);
     assert_eq!(
         read_back(&cluster.opener, &secondary),
         Some(b"after-orphan-recovery".to_vec())

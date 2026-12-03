@@ -14,13 +14,14 @@
 
 //! Canonical TiDB table, record, index, and meta-key codec.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use tidb_datatype::Datum;
 
-use tidb_codec::decode_bytes;
+use tidb_codec::{decode_bytes, decode_compact_bytes, BYTES_FLAG, COMPACT_BYTES_FLAG};
 use tidb_codec::{decode_one, encode_key, INT_FLAG};
-use tidb_codec::{decode_int, decode_uint, encode_int};
+use tidb_codec::{decode_int, decode_uint, encode_int, encode_int_to_cmp_uint};
 use tidb_codec::CodecError;
 
 
@@ -141,7 +142,7 @@ pub enum KeyHead {
 
 /// Wire-level row handle decoded from a table record key.
 ///
-/// Runtime SQL/KV code uses `tidb_txnkv::Handle`; this closed representation
+/// Runtime SQL/KV code uses `tidb_kv::Handle`; this closed representation
 /// keeps dependency-leaf key diagnostics independent of the transaction crate.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RecordHandle {
@@ -287,11 +288,16 @@ pub fn decode_table_id(key: &[u8]) -> i64 {
 
 /// Go `GenTableRecordPrefix`: the `t[table_id]_r` table-record prefix.
 pub fn gen_table_record_prefix(table_id: i64) -> Vec<u8> {
-    let mut key = Vec::with_capacity(PREFIX_LEN);
-    key.extend_from_slice(TABLE_PREFIX);
-    encode_int(&mut key, table_id);
-    key.extend_from_slice(RECORD_PREFIX);
-    key
+    record_key_prefix(table_id).to_vec()
+}
+
+#[inline]
+fn record_key_prefix(table_id: i64) -> [u8; PREFIX_LEN] {
+    let mut prefix = [0; PREFIX_LEN];
+    prefix[0] = TABLE_PREFIX[0];
+    prefix[1..1 + ID_LEN].copy_from_slice(&encode_int_to_cmp_uint(table_id).to_be_bytes());
+    prefix[1 + ID_LEN..].copy_from_slice(RECORD_PREFIX);
+    prefix
 }
 
 /// Go `EncodeRowKey`: one table row key from an already encoded handle.
@@ -300,9 +306,7 @@ pub fn encode_row_key(table_id: i64, encoded_handle: &[u8]) -> Vec<u8> {
     // growing the 11-byte prefix for the handle would be a second allocation
     // per key.
     let mut key = Vec::with_capacity(PREFIX_LEN + encoded_handle.len());
-    key.extend_from_slice(TABLE_PREFIX);
-    encode_int(&mut key, table_id);
-    key.extend_from_slice(RECORD_PREFIX);
+    key.extend_from_slice(&record_key_prefix(table_id));
     key.extend_from_slice(encoded_handle);
     key
 }
@@ -314,14 +318,59 @@ pub fn gen_table_prefix(table_id: i64) -> Vec<u8> {
 
 /// Generates the `t{table_id}_i` prefix shared by every index of a table.
 pub fn gen_table_index_prefix(table_id: i64) -> Vec<u8> {
-    let mut key = encode_table_prefix(table_id);
-    key.extend_from_slice(INDEX_PREFIX);
+    let mut key = Vec::with_capacity(PREFIX_LEN);
+    append_table_index_prefix(&mut key, table_id);
     key
+}
+
+fn append_table_index_prefix(key: &mut Vec<u8>, table_id: i64) {
+    key.extend_from_slice(TABLE_PREFIX);
+    key.extend_from_slice(&encode_int_to_cmp_uint(table_id).to_be_bytes());
+    key.extend_from_slice(INDEX_PREFIX);
 }
 
 /// Encodes a row key from a decoded source handle.
 pub fn encode_row_key_with_handle(table_id: i64, handle: &RecordHandle) -> Vec<u8> {
-    encode_row_key(table_id, &encode_handle(handle))
+    match handle {
+        RecordHandle::Int(value) => encode_int_row_key(table_id, *value).to_vec(),
+        RecordHandle::Common(encoded) => encode_row_key_with_common_handle(table_id, encoded),
+        RecordHandle::Partition { handle, .. } => encode_row_key_with_handle(table_id, handle),
+    }
+}
+
+/// Encodes the fixed-width record key for an integer handle.
+pub fn encode_int_row_key(table_id: i64, handle: i64) -> [u8; RECORD_ROW_KEY_LEN] {
+    let mut key = [0; RECORD_ROW_KEY_LEN];
+    key[..PREFIX_LEN].copy_from_slice(&record_key_prefix(table_id));
+    key[PREFIX_LEN..].copy_from_slice(&encode_int_to_cmp_uint(handle).to_be_bytes());
+    key
+}
+
+/// Writes a common-handle row key into a caller-provided buffer.
+/// Returns `None` if the buffer cannot hold the key.
+#[inline]
+pub fn encode_common_row_key_into<'a>(
+    table_id: i64,
+    handle: &[u8],
+    buffer: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    let key = buffer.get_mut(..PREFIX_LEN + handle.len().max(MIN_COMMON_HANDLE_LEN))?;
+    let (prefix, encoded) = key.split_at_mut(PREFIX_LEN);
+    prefix.copy_from_slice(&record_key_prefix(table_id));
+    let (value, padding) = encoded.split_at_mut(handle.len());
+    value.copy_from_slice(handle);
+    padding.fill(0);
+    Some(key)
+}
+
+/// Encodes a row key from common-handle bytes, padding a short handle.
+pub fn encode_row_key_with_common_handle(table_id: i64, encoded: &[u8]) -> Vec<u8> {
+    if encoded.len() >= MIN_COMMON_HANDLE_LEN {
+        return encode_row_key(table_id, encoded);
+    }
+    let mut padded = [0; MIN_COMMON_HANDLE_LEN];
+    padded[..encoded.len()].copy_from_slice(encoded);
+    encode_row_key(table_id, &padded)
 }
 
 /// Returns the exact integer-handle key range for one physical table.
@@ -353,16 +402,20 @@ pub fn encode_record_key(record_prefix: &[u8], handle: &RecordHandle) -> Vec<u8>
 
 /// Encodes the complete prefix identifying one table index.
 pub fn encode_table_index_prefix(table_id: i64, index_id: i64) -> Vec<u8> {
-    let mut key = gen_table_index_prefix(table_id);
-    encode_int(&mut key, index_id);
-    key
+    encode_index_seek_key(table_id, index_id, &[])
 }
 
 /// Encodes an index seek key by appending canonical encoded index values.
 pub fn encode_index_seek_key(table_id: i64, index_id: i64, encoded_values: &[u8]) -> Vec<u8> {
-    let mut key = encode_table_index_prefix(table_id, index_id);
+    let mut key = Vec::with_capacity(PREFIX_LEN + ID_LEN + encoded_values.len());
+    append_index_key_prefix(&mut key, table_id, index_id);
     key.extend_from_slice(encoded_values);
     key
+}
+
+pub(crate) fn append_index_key_prefix(key: &mut Vec<u8>, table_id: i64, index_id: i64) {
+    append_table_index_prefix(key, table_id);
+    key.extend_from_slice(&encode_int_to_cmp_uint(index_id).to_be_bytes());
 }
 
 /// Extracts the index ID without validating the rest of the index key.
@@ -476,25 +529,86 @@ pub fn decode_row_key(key: &[u8]) -> Result<RecordHandle, TableKeyError> {
 
 /// Decodes a table index key into table/index IDs and SQL-rendered values.
 pub fn decode_index_key(key: &[u8]) -> Result<(i64, i64, Vec<String>), TableKeyError> {
+    decode_index_key_with(key, owned_index_text)
+}
+
+/// Decodes the byte strings returned by Go `DecodeIndexKey`. Compact values
+/// borrow the input, including values that are not valid UTF-8.
+pub fn decode_index_key_bytes(key: &[u8]) -> Result<(i64, i64, Vec<Cow<'_, [u8]>>), TableKeyError> {
+    decode_index_key_with(key, Ok)
+}
+
+fn decode_index_key_with<'a, T>(
+    key: &'a [u8],
+    project: impl Fn(Cow<'a, [u8]>) -> Result<T, TableKeyError>,
+) -> Result<(i64, i64, Vec<T>), TableKeyError> {
     let KeyHead::Index { table_id, index_id } =
         decode_key_head(key).map_err(|_| TableKeyError::InvalidIndexKey)?
     else {
         return Err(TableKeyError::InvalidIndexKey);
     };
-    let values = decode_values_bytes_to_strings(&key[PREFIX_LEN + ID_LEN..])?;
+    let values = decode_index_values(&key[PREFIX_LEN + ID_LEN..], project)?;
     Ok((table_id, index_id, values))
 }
 
 /// Decodes a complete datum-key stream into source SQL strings.
-pub fn decode_values_bytes_to_strings(mut values: &[u8]) -> Result<Vec<String>, TableKeyError> {
+pub fn decode_values_bytes_to_strings(values: &[u8]) -> Result<Vec<String>, TableKeyError> {
+    decode_index_values(values, owned_index_text)
+}
+
+fn owned_index_text(bytes: Cow<'_, [u8]>) -> Result<String, TableKeyError> {
+    match bytes {
+        // Reuse the decode buffer for short or likely ASCII text. The full
+        // conversion still validates every byte, including an unseen suffix.
+        Cow::Owned(value) if value.get(..128).is_none_or(<[u8]>::is_ascii) => {
+            String::from_utf8(value).map_err(|_| TableKeyError::InvalidIndexKey)
+        }
+        Cow::Borrowed(mut source) if source.len() >= 256 * 1024 => {
+            // Copy each validated block while it is still in cache. A code point
+            // can cross the block boundary, so validate the remainder together.
+            let mut text = String::with_capacity(source.len());
+            while let Some((block, rest)) = source.split_at_checked(32 * 1024) {
+                let Ok(block) = simdutf8::basic::from_utf8(block) else {
+                    break;
+                };
+                text.push_str(block);
+                source = rest;
+            }
+            let tail = simdutf8::basic::from_utf8(source).map_err(|_| TableKeyError::InvalidIndexKey)?;
+            text.push_str(tail);
+            Ok(text)
+        }
+        bytes => simdutf8::basic::from_utf8(&bytes)
+            .map(str::to_owned)
+            .map_err(|_| TableKeyError::InvalidIndexKey),
+    }
+}
+
+fn decode_index_values<'a, T>(
+    mut values: &'a [u8],
+    project: impl Fn(Cow<'a, [u8]>) -> Result<T, TableKeyError>,
+) -> Result<Vec<T>, TableKeyError> {
     let mut decoded = Vec::new();
-    while !values.is_empty() {
-        let (remain, datum) = decode_one(values).map_err(|_| TableKeyError::InvalidIndexKey)?;
-        decoded.push(
-            datum
-                .sql_string()
-                .map_err(|_| TableKeyError::InvalidIndexKey)?,
-        );
+    while let Some((&flag, payload)) = values.split_first() {
+        let (remain, bytes) = match flag {
+            BYTES_FLAG => {
+                let (remain, bytes) =
+                    decode_bytes(payload).map_err(|_| TableKeyError::InvalidIndexKey)?;
+                (remain, Cow::Owned(bytes))
+            }
+            COMPACT_BYTES_FLAG => {
+                let (remain, bytes) =
+                    decode_compact_bytes(payload).map_err(|_| TableKeyError::InvalidIndexKey)?;
+                (remain, Cow::Borrowed(bytes))
+            }
+            _ => {
+                let (remain, datum) =
+                    decode_one(values).map_err(|_| TableKeyError::InvalidIndexKey)?;
+                let bytes = datum.sql_bytes().map_err(|_| TableKeyError::InvalidIndexKey)?;
+                (remain, Cow::Owned(bytes))
+            }
+        };
+        decoded.push(project(bytes)?);
         values = remain;
     }
     Ok(decoded)
@@ -588,12 +702,4 @@ fn encode_handle(handle: &RecordHandle) -> Vec<u8> {
 }
 
 /// Renders bytes as lowercase hexadecimal without separators.
-pub fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        value.push(DIGITS[(byte >> 4) as usize] as char);
-        value.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    value
-}
+pub use tidb_goruntime::go_hex::encode_to_string as hex;

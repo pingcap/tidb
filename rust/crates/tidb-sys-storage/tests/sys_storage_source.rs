@@ -14,6 +14,9 @@
 
 //! Source-shaped tests for Go `pkg/util/sys/storage`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_sys_storage::get_target_directory_capacity;
 
 /// Go `pkg/util/sys/storage/sys_test.go::TestGetTargetDirectoryCapacity`.

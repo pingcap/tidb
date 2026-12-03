@@ -37,7 +37,7 @@ use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
 use tidb_ranger::types::Range;
 use tidb_table::tables::Index;
 use tidb_table::tables::TableCommon;
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 const FIXTURE: &str =
     include_str!("../../../difftests/transaction-tests/fixtures/index_entries.hex");
@@ -262,8 +262,8 @@ fn one_captured_mode_drives_both_kv_index_key_and_value() {
     assert_entry("unique_general_ci_A", &modern_written);
 
     let point = Range {
-        low_val: row.to_vec(),
-        high_val: row.to_vec(),
+        low_val: row.to_vec().into(),
+        high_val: row.to_vec().into(),
         collators: row
             .iter()
             .map(|value| value.collation().unwrap_or(tidb_charset::Collation::Binary))

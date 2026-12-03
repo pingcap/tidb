@@ -144,11 +144,12 @@ impl GoTime {
     }
 
     /// The UTC instant (Go `t.UTC()` without its location).
+    #[inline]
     pub fn instant(&self) -> DateTime<Utc> {
         self.instant
     }
 
-    /// Go `t.Format(time.DateTime)`: `2006-01-02 15:04:05` in the time's own
+    /// An adapter over `format`: Go `t.Format(time.DateTime)`: `2006-01-02 15:04:05` in the time's own
     /// location.
     pub fn format_date_time(&self) -> String {
         self.naive_local().format("%Y-%m-%d %H:%M:%S").to_string()
@@ -183,16 +184,19 @@ impl GoTime {
     }
 
     /// Go `t.After(u)`.
+    #[inline]
     pub fn after(&self, other: &Self) -> bool {
         self.instant > other.instant
     }
 
     /// Go `t.Before(u)`.
+    #[inline]
     pub fn before(&self, other: &Self) -> bool {
         self.instant < other.instant
     }
 
     /// Go `t.Compare(u)`.
+    #[inline]
     pub fn compare(&self, other: &Self) -> std::cmp::Ordering {
         self.instant.cmp(&other.instant)
     }

@@ -72,6 +72,7 @@ pub trait MvIndexFilters {
         evaluate: &ExpressionEvaluator<'_>,
         filters: &[Expression],
         idx_cols: &[Column],
+        declared_lengths: &[i64],
     ) -> Vec<Expression>;
     /// The partial paths' filter sets and whether they intersect
     /// (`buildPartialPaths4MVIndex`).
@@ -96,6 +97,7 @@ impl MvIndexFilters for NoMvIndexFilters {
         _evaluate: &ExpressionEvaluator<'_>,
         _filters: &[Expression],
         _idx_cols: &[Column],
+        _declared_lengths: &[i64],
     ) -> Vec<Expression> {
         Vec::new()
     }
@@ -114,11 +116,22 @@ impl MvIndexFilters for NoMvIndexFilters {
     }
 }
 
+/// The parts of a filled access path (Go `cachedPath`) that
+/// `findPrefixOfIndexByCol` and `getMaskAndRanges` read.
+#[derive(Clone, Copy, Debug)]
+pub struct CachedPath<'a> {
+    pub idx_cols: &'a [(Column, i64)],
+    pub ranges: &'a [Range],
+    pub access_conds: &'a [Expression],
+    pub table_filters: &'a [Expression],
+    pub is_dnf_cond: bool,
+    pub min_access_conds_for_dnf_cond: i64,
+}
+
 /// Go `Selectivity`'s `filledPaths`, keyed as its `id2Paths`: each possible
-/// access path that carries an index, with the unique IDs of that path's
-/// `IdxCols` when the estimate runs. A common-handle table path carries its
-/// PRIMARY index with no columns until `deriveCommonHandleTablePathStats`.
-pub type FilledPaths = std::collections::BTreeMap<i64, Vec<Column>>;
+/// access path that carries an index. A common-handle table path carries its
+/// PRIMARY index with no `IdxCols` until `deriveCommonHandleTablePathStats`.
+pub type FilledPaths<'a> = std::collections::BTreeMap<i64, CachedPath<'a>>;
 
 impl<'a> SelectivityContext<'a> {
     /// A context with no range-fallback recorder and plan caching off.
@@ -160,7 +173,7 @@ pub fn selectivity(
     ctx: &SelectivityContext<'_>,
     coll: &HistColl,
     exprs: &[Expression],
-    filled_paths: Option<&FilledPaths>,
+    filled_paths: Option<&FilledPaths<'_>>,
 ) -> Result<f64, EstimationError> {
     let realtime = coll.realtime_count();
     if realtime == 0 || exprs.is_empty() {
@@ -199,6 +212,18 @@ pub fn selectivity(
     for column in &extracted {
         // For an expression index only the index statistics are used.
         if column.is_hidden && column.virtual_expr.is_some() {
+            continue;
+        }
+        // Go master #69726: "JSON columns have no column statistics (ANALYZE
+        // builds none; only multi-valued indexes over them are analyzed), so
+        // they contribute no selectivity. Skip them to avoid recording a
+        // meaningless, stats-load-timing-dependent status that surfaces as
+        // stats:partial[<json col>:...]."
+        if column
+            .ret_type
+            .as_ref()
+            .is_some_and(|ft| ft.eval_type() == tidb_datatype::EvalType::Json)
+        {
             continue;
         }
         if !coll.has_column(column.unique_id) {
@@ -262,8 +287,9 @@ pub fn selectivity(
         let info = info.as_ref().map(|(_, column_lengths)| column_lengths);
         // Go `findPrefixOfIndexByCol`: a possible path decides by its own
         // `IdxCols`; an index without one by `Idx2ColUniqueIDs`.
-        let index_columns = match filled_paths.and_then(|paths| paths.get(&index_id)) {
-            Some(path_columns) => find_prefix_of_index_by_col(&extracted, path_columns),
+        let filled_path = filled_paths.and_then(|paths| paths.get(&index_id));
+        let index_columns = match filled_path {
+            Some(path) => find_prefix_of_index_by_col(&extracted, path.idx_cols),
             None => find_prefix_of_index(&extracted, coll.index_columns(index_id)),
         };
         if index_columns.is_empty() {
@@ -276,34 +302,55 @@ pub fn selectivity(
                     .unwrap_or(tidb_ranger::checker::UNSPECIFIED_LENGTH)
             })
             .collect();
-        // The found columns exceed the index's own: the integer handle the
-        // key stores after the index columns.
-        if index_columns.len() > declared {
-            lengths.push(tidb_ranger::checker::UNSPECIFIED_LENGTH);
-        }
-        // Go `getMaskAndRanges` takes a filled access path's own ranges
-        // (`cachedPath`) instead of building them again; this port derives
-        // them again here, before the path is filled, so only an index
-        // without a path converts points under the statement's warnings.
-        let cached_path = filled_paths.is_some_and(|paths| paths.contains_key(&index_id));
-        let detached = detach_index_range(ctx, &remained, &index_columns, &lengths, cached_path)?;
+        // Go master 70cff7d9f66: the found columns can outnumber the index's
+        // own, because the key stores the handle after the index columns --
+        // one column for an int handle, possibly several for a clustered
+        // common handle. Every appended column needs its own length entry,
+        // at full length: these lengths only shape the ranges built for
+        // estimation, which compare against the handle columns' untruncated
+        // statistics. A filled path's ranges come from the path instead.
+        lengths.resize(index_columns.len().max(lengths.len()), tidb_ranger::checker::UNSPECIFIED_LENGTH);
+        // Go `getMaskAndRanges`: a filled access path's own ranges and
+        // conditions (`cachedPath`), or ranges built here.
+        let detached;
+        let (ranges, access_conds, remained_conds, is_dnf_cond, min_access_conds_for_dnf_cond) =
+            match filled_path {
+                Some(path) => (
+                    path.ranges,
+                    path.access_conds,
+                    path.table_filters,
+                    path.is_dnf_cond,
+                    path.min_access_conds_for_dnf_cond,
+                ),
+                None => {
+                    detached = detach_index_range(ctx, &remained, &index_columns, &lengths)?;
+                    (
+                        detached.ranges.as_slice(),
+                        detached.access_conds.as_slice(),
+                        detached.remained_conds.as_slice(),
+                        detached.is_dnf_cond,
+                        detached.min_access_conds_for_dnf_cond,
+                    )
+                }
+            };
         let (mask, partial_cover, min_access_conditions_for_dnf) =
-            if detached.is_dnf_cond && !detached.access_conds.is_empty() {
+            if is_dnf_cond && !access_conds.is_empty() {
                 (
                     1,
-                    !detached.remained_conds.is_empty(),
-                    i32::try_from(detached.min_access_conds_for_dnf_cond).unwrap_or(i32::MAX),
+                    !remained_conds.is_empty(),
+                    i32::try_from(min_access_conds_for_dnf_cond).unwrap_or(i32::MAX),
                 )
             } else {
-                (covered_mask(&remained, &detached.access_conds), false, 0)
+                (covered_mask(&remained, access_conds), false, 0)
             };
         ctx.record_used_item(index_id, true);
         let estimate = get_row_count_by_index_ranges(
             coll,
             index_id,
-            &detached.ranges,
+            ranges,
             &index_columns,
             ctx.options,
+            &|column_id| ctx.record_used_item(column_id, false),
         )?
         .est;
         nodes.push(StatsNode {
@@ -585,11 +632,8 @@ fn detach_index_range(
     exprs: &[Expression],
     columns: &[Column],
     lengths: &[i64],
-    cached_path: bool,
 ) -> Result<tidb_ranger::detacher::DetachRangeResult, PointBuilderError> {
-    let quiet = tidb_ranger::points::QuietRangerEvaluator(ctx.evaluate);
-    let evaluate: &tidb_ranger::points::ExpressionEvaluator<'_> =
-        if cached_path { &quiet } else { ctx.evaluate };
+    let evaluate = ctx.evaluate;
     let detached = match ctx.range_fallback_handler {
         Some(handler) => tidb_ranger::detacher::detach_index_range_with_fallback_handler_in(
             exprs,
@@ -628,7 +672,7 @@ fn mask_and_selectivity_for_mv_index(
     if cols.is_empty() {
         return None;
     }
-    let access_conds = ctx.mv_index.collect_access_filters(ctx.evaluate, exprs, cols);
+    let access_conds = ctx.mv_index.collect_access_filters(ctx.evaluate, exprs, cols, column_lengths);
     let (filter_sets, is_intersection) = ctx
         .mv_index
         .partial_access_filters(ctx.evaluate, &access_conds, cols)
@@ -641,13 +685,15 @@ fn mask_and_selectivity_for_mv_index(
     for filters in filter_sets {
         // Go `buildPartialPath4MVIndex`: every filter must become an access
         // condition.
-        let detached = detach_index_range(ctx, &filters, cols, &lengths, false).ok()?;
+        let detached = detach_index_range(ctx, &filters, cols, &lengths).ok()?;
         if detached.access_conds.len() != filters.len() || !detached.remained_conds.is_empty() {
             return None;
         }
         ctx.record_used_item(index_id, true);
         let count =
-            get_row_count_by_index_ranges(coll, index_id, &detached.ranges, cols, ctx.options)
+            get_row_count_by_index_ranges(coll, index_id, &detached.ranges, cols, ctx.options, &|column_id| {
+                ctx.record_used_item(column_id, false)
+            })
                 .ok()?
                 .est;
         let selectivity = (count / realtime).clamp(0.0, 1.0);
@@ -674,9 +720,9 @@ fn covered_mask(exprs: &[Expression], access: &[Expression]) -> i64 {
 /// Go `findPrefixOfIndexByCol` with a cached path: the extracted columns
 /// matching the path's `IdxCols` in order, by UniqueID or by virtual
 /// expression, stopping at the first index column none matches.
-fn find_prefix_of_index_by_col(columns: &[Column], index_columns: &[Column]) -> Vec<Column> {
+fn find_prefix_of_index_by_col(columns: &[Column], index_columns: &[(Column, i64)]) -> Vec<Column> {
     let mut prefix = Vec::with_capacity(index_columns.len());
-    for index_column in index_columns {
+    for (index_column, _) in index_columns {
         match columns
             .iter()
             .find(|column| column.equal_by_expr_and_id_column(index_column))
@@ -700,12 +746,15 @@ fn find_prefix_of_index(columns: &[Column], index_column_ids: &[i64]) -> Vec<Col
 }
 
 /// Go `GetRowCountByIndexRanges(sctx, coll, idxID, ranges, idxCols)`.
+/// `record_column` is Go's `recordUsedItemStatsStatus` for a column (by its
+/// column id) the estimate reads through `GetRowCountByColumnRanges`.
 pub fn get_row_count_by_index_ranges(
     coll: &HistColl,
     index_id: i64,
     ranges: &[Range],
     index_columns: &[Column],
     options: &EstimatorOptions,
+    record_column: &dyn Fn(i64),
 ) -> Result<tidb_stats::RowEstimate, EstimationError> {
     let mut pins = IndexEstimationPins::default();
     // `hasColumnStats`, the partial-statistics estimate and the virtual-column
@@ -739,7 +788,138 @@ pub fn get_row_count_by_index_ranges(
         .iter()
         .map(|column| column.virtual_expr.is_some())
         .collect::<Vec<_>>();
-    get_index_row_count(&stats, &virtual_columns, &recursive, ranges, options)
+    let record_position = |position: usize| {
+        if let Some(column) = index_columns.get(position) {
+            record_column(column.id);
+        }
+    };
+    get_index_row_count(&stats, &virtual_columns, &recursive, ranges, options, &record_position)
+}
+
+/// Go `AdjustRowCountForAppendedHandleColumns` (`row_count_index.go`, Go
+/// master 12d24af9894): a non-unique index's key ends with the handle, so
+/// ranges built over the index columns plus the appended handle columns
+/// carry handle predicates the index statistics cannot see. The estimate
+/// over the ranges pruned to the `declared_col_cnt` index columns
+/// (`prefix_count`) is damped by each fully bound handle column's
+/// selectivity with exponential backoff, and capped at the number of point
+/// ranges when every range pins the index columns and the whole handle.
+#[must_use]
+pub fn adjust_row_count_for_appended_handle_columns(
+    coll: &HistColl,
+    ranges: &[Range],
+    idx_cols_with_handle: &[Column],
+    declared_col_cnt: usize,
+    prefix_count: tidb_stats::RowEstimate,
+    options: &EstimatorOptions,
+) -> tidb_stats::RowEstimate {
+    let realtime_count = coll.realtime_count() as f64;
+    if realtime_count <= 0.0 || ranges.is_empty() || idx_cols_with_handle.len() <= declared_col_cnt {
+        return prefix_count;
+    }
+    let mut sels = Vec::with_capacity(idx_cols_with_handle.len() - declared_col_cnt);
+    for (dim, col) in idx_cols_with_handle.iter().enumerate().skip(declared_col_cnt) {
+        // Go `ColumnStatsIsInvalid(coll.GetCol(col.UniqueID), ...)`.
+        let Some(column_stats) = coll.histogram_for_estimation(col.unique_id) else {
+            continue;
+        };
+        let mut col_ranges = Vec::with_capacity(ranges.len());
+        let mut all_bound = true;
+        for ran in ranges {
+            if ran.low_val.len() <= dim || ran.high_val.len() <= dim {
+                // Some range does not constrain this dimension, so the column
+                // is not bound across the whole path and must not contribute
+                // selectivity.
+                all_bound = false;
+                break;
+            }
+            col_ranges.push(Range {
+                low_val: vec![ran.low_val[dim].clone()].into(),
+                high_val: vec![ran.high_val[dim].clone()].into(),
+                collators: ran.collators.get(dim).cloned().into_iter().collect(),
+                // The exclusion flags of a multi-column range apply to its
+                // last dimension.
+                low_exclude: ran.low_exclude && dim == ran.low_val.len() - 1,
+                high_exclude: ran.high_exclude && dim == ran.high_val.len() - 1,
+            });
+        }
+        if !all_bound {
+            continue;
+        }
+        // Ranges that differ only in earlier dimensions repeat the same handle
+        // bound; merge them so the column row count is not summed once per
+        // range.
+        let Ok(merged) = tidb_ranger::ranger::union_ranges(col_ranges, false) else {
+            continue;
+        };
+        let column_ranges = merged
+            .iter()
+            .map(|range| {
+                ColumnRange::new(range.low_val[0].clone(), range.high_val[0].clone(), range.low_exclude, range.high_exclude)
+            })
+            .collect::<Vec<_>>();
+        // Go reads the collator each range carries for the dimension.
+        let Some(collation) = ranges[0].collators.get(dim).cloned().or_else(|| col.ret_type.as_ref().map(|ft| ft.collation())) else {
+            continue;
+        };
+        let is_handle = coll.column(col.unique_id).is_some_and(|stats| stats.is_handle);
+        let stats = crate::read(&column_stats);
+        let Ok(count) = get_row_count_by_column_ranges(
+            Some(&stats),
+            &column_ranges,
+            collation,
+            coll.realtime_count(),
+            coll.modify_count(),
+            is_handle,
+            options,
+        ) else {
+            continue;
+        };
+        let sel = count.est / realtime_count;
+        if sel > 0.0 && sel < 1.0 {
+            sels.push(sel);
+        }
+    }
+    let mut adjusted = prefix_count;
+    if !sels.is_empty() {
+        sels.sort_by(f64::total_cmp);
+        let mut factor = 1.0;
+        let mut indep_factor = 1.0;
+        for (i, &sel) in sels.iter().enumerate() {
+            indep_factor *= sel;
+            // The prefix estimate occupies the full-weight slot, so the i-th
+            // handle selectivity gets weight 1/2^(i+1).
+            if i + 1 < crate::MAX_EXPONENTIAL_BACKOFF_COLS {
+                let mut sel = sel;
+                for _ in 0..=i {
+                    sel = sel.sqrt();
+                }
+                factor *= sel;
+            }
+        }
+        adjusted.est *= factor;
+        // Damping should not push the estimate below 1 row unless the prefix
+        // estimate is already < 1.
+        adjusted.est = adjusted.est.max(prefix_count.est.min(1.0));
+        // Full independence gives the most optimistic count; the unadjusted
+        // prefix estimate remains the upper bound in MaxEst.
+        adjusted.min_est = (adjusted.min_est * indep_factor).min(adjusted.est);
+    }
+    // A point range over the declared columns plus the full handle identifies
+    // at most one row, because the physical key of a non-unique index ends
+    // with the complete handle and is therefore unique.
+    let full_points = ranges.iter().all(|ran| {
+        ran.low_val.len() == idx_cols_with_handle.len()
+            && ran.high_val.len() == idx_cols_with_handle.len()
+            && ran.is_point(options.regard_null_as_point)
+    });
+    if full_points {
+        let point_cap = ranges.len() as f64;
+        adjusted.est = adjusted.est.min(point_cap);
+        adjusted.min_est = adjusted.min_est.min(adjusted.est);
+        adjusted.max_est = adjusted.max_est.min(point_cap);
+    }
+    adjusted
 }
 
 /// Go `GetSelectivityByFilter`: a single-column filter evaluated over the
@@ -960,8 +1140,8 @@ use tidb_charset::Collation;
     fn range(low: Vec<Datum>, high: Vec<Datum>) -> Range {
         Range {
             collators: vec![Collation::Binary; low.len()],
-            low_val: low,
-            high_val: high,
+            low_val: low.into(),
+            high_val: high.into(),
             low_exclude: false,
             high_exclude: false,
         }
@@ -986,7 +1166,7 @@ use tidb_charset::Collation;
                     upper_bound: Datum::Bytes(
                         tidb_codec::encode_key(&[Datum::Int(first_high), Datum::Int(100)]).unwrap(),
                     ),
-                }],
+                }].into(),
                 ..Histogram::default()
             },
             top_n: None,
@@ -1039,7 +1219,7 @@ use tidb_charset::Collation;
             7,
             &ranges,
             &columns,
-            &options,
+            &options, &|_| {},
         )
         .unwrap();
         let with_nonleading = get_row_count_by_index_ranges(
@@ -1047,7 +1227,7 @@ use tidb_charset::Collation;
             7,
             &ranges,
             &columns,
-            &options,
+            &options, &|_| {},
         )
         .unwrap();
         assert_eq!(with_nonleading.est, baseline.est);
@@ -1058,7 +1238,7 @@ use tidb_charset::Collation;
             7,
             &ranges,
             &columns,
-            &options,
+            &options, &|_| {},
         )
         .unwrap();
         // Two contributing columns activate Go's index-NDV bound: 1000 / 100.
@@ -1107,7 +1287,7 @@ use tidb_charset::Collation;
                 7,
                 &[range(vec![Datum::Int(low)], vec![Datum::Int(high)])],
                 &columns,
-                &EstimatorOptions::default(),
+                &EstimatorOptions::default(), &|_| {},
             )
             .unwrap()
             .est
@@ -1133,7 +1313,7 @@ use tidb_charset::Collation;
                     ndv: 50,
                     lower_bound: Datum::Bytes(tidb_codec::encode_key(&[Datum::Int(1)]).unwrap()),
                     upper_bound: Datum::Bytes(tidb_codec::encode_key(&[Datum::Int(50)]).unwrap()),
-                }],
+                }].into(),
                 ..Default::default()
             },
             top_n: None,
@@ -1161,7 +1341,7 @@ use tidb_charset::Collation;
                 7,
                 &[range(vec![low], vec![high])],
                 &columns,
-                &EstimatorOptions::default(),
+                &EstimatorOptions::default(), &|_| {},
             )
             .unwrap()
             .est

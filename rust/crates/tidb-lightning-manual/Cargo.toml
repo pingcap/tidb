@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 tidb-lightning-membuf = { path = "../tidb-lightning-membuf" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

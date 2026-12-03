@@ -43,13 +43,13 @@ fn query_to_row(
     se: &dyn SqlExecutor,
     sql: &str,
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
-    tidb_sqlexec::execute_sql(ctx, se, sql, &[])
+    tidb_sqlexec::exec_sql(ctx, se, sql, &[])
         .map_err(tidb_driver_error::sql_exec_driver_error)
 }
 
 /// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnAdmin)`.
 fn admin_context() -> TraceContext {
-    with_internal_source_type(&TraceContext::new(), tidb_txnkv::INTERNAL_TXN_ADMIN)
+    with_internal_source_type(&TraceContext::new(), tidb_kv::INTERNAL_TXN_ADMIN)
 }
 
 /// The user session's values Go `applyFastCheckSysSessionVars` copies onto
@@ -86,12 +86,15 @@ pub fn fast_check_table(
     zone: &tidb_datatype::SessionTimeZone,
 ) -> Result<(), DriverError> {
     for idx_info in index_infos {
-        let se = get_sys_session()?;
-        init_sess_ctx(se.as_ref(), vars)?;
-        handle_task(se.as_ref(), db_name, table, &idx_info.read(), report, zone)?;
+        handle_task(get_sys_session, vars, db_name, table, &idx_info.read(), report, zone)?;
     }
     Ok(())
 }
+
+/// Go `failpoint.InjectCall("fastCheckTableAfterInitSessCtx",
+/// se.GetSessionVars(), &fpErr)`'s function: the system session after
+/// `initSessCtx`, and the error the check then answers.
+pub type AfterInitSessCtxFn = dyn Fn(&dyn SqlExecutor, &mut Option<DriverError>) + Send + Sync;
 
 /// Go `checkIndexWorker.initSessCtx`. The system session is not pooled, so
 /// nothing is restored after the check.
@@ -197,14 +200,29 @@ struct RecordData {
 
 /// Go `checkIndexWorker.HandleTask`.
 fn handle_task(
-    se: &dyn SqlExecutor,
+    get_sys_session: &mut dyn FnMut() -> Result<Box<dyn SqlExecutor>, DriverError>,
+    vars: &FastCheckSessionVars,
     db_name: &str,
     tbl_meta: &TableInfo,
     idx_info: &IndexInfo,
     report_ctx: &ReportContext,
     zone: &tidb_datatype::SessionTimeZone,
 ) -> Result<(), DriverError> {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockFastCheckTableError").is_some() {
+        return Err(DriverError::unsupported("mock fast check table error"));
+    }
     let bucket_size = CHECK_TABLE_FAST_BUCKET_SIZE.load(std::sync::atomic::Ordering::Relaxed) as i64;
+    let se = get_sys_session()?;
+    let se = se.as_ref();
+    init_sess_ctx(se, vars)?;
+    let mut fp_err = None;
+    tidb_failpoint::inject_call_ref::<AfterInitSessCtxFn>(
+        "github.com/pingcap/tidb/pkg/executor/fastCheckTableAfterInitSessCtx",
+        |f| f(se, &mut fp_err),
+    );
+    if let Some(error) = fp_err {
+        return Err(error);
+    }
     let tbl_name = table_name(db_name, tbl_meta.name.original());
     let column = |offset: i64| tbl_meta.columns.get(offset as usize).expect("index column offset").clone();
 
@@ -272,8 +290,15 @@ fn handle_task(
     );
     let (table_global_checksum, table_global_cnt) = get_global_check_sum(se, &table_global_query)?;
     let (index_global_checksum, index_global_cnt) = get_global_check_sum(se, &index_global_query)?;
-    if table_global_cnt == index_global_cnt && table_global_checksum == index_global_checksum {
+    let mut matched = table_global_cnt == index_global_cnt && table_global_checksum == index_global_checksum;
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/forceAdminCheckBucketed").is_some() {
+        matched = false;
+    }
+    if matched {
         return Ok(());
+    }
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockFastCheckTableBucketedCalled").is_some() {
+        return Err(DriverError::unsupported("mock fast check table bucketed called"));
     }
 
     let mut times = 0;
@@ -428,7 +453,7 @@ fn handle_task(
             (_, Err(error), _) | (_, _, Err(error)) => return error,
         };
         let w_table = tidb_table::table_from_meta::table_from_meta(tbl_meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).ok();
-        let handle_encode = |handle: &tidb_txnkv::Handle| {
+        let handle_encode = |handle: &tidb_kv::Handle| {
             Some(tidb_tablecodec::table_key::encode_row_key_with_handle(
                 tbl_meta.id,
                 &crate::admin_check::table_handle_of(handle).record_handle(),

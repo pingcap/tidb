@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/executor/test/executor/executor_test.go` (`TestIssue19148`, `TestPartitionHashCode`, `TestPrevStmtDesensitization`, `TestDecimalDivPrecisionIncrement`, `TestIssue38756`, `TestIssue50308`, `TestIssue52984`, `TestIssues49377`, `TestPointGetOrderby`, `TestSelectVar`, `TestUnionLimit`, `TestUnion2`, `TestColumnName`, `TestMaxOneRow`), on the mock store through the session, as Go's testkit
+//! Go `pkg/executor/test/executor/executor_test.go` (`TestIssue48756`, `TestIssue19148`, `TestPartitionHashCode`, `TestPrevStmtDesensitization`, `TestDecimalDivPrecisionIncrement`, `TestIssue38756`, `TestIssue50308`, `TestIssue52984`, `TestIssues49377`, `TestPointGetOrderby`, `TestSelectVar`, `TestUnionLimit`, `TestUnion2`, `TestColumnName`, `TestMaxOneRow`, `TestTiDBLastTxnInfo`, `TestSignalCheckpointForSort`), on the mock store through the session, as Go's testkit
 //! runs them.
 
 use crate::support::testkit::*;
@@ -628,4 +628,178 @@ fn the_session_only_full_group_by_flag_reaches_the_planner() {
     tk.must_exec("set sql_mode = 'ONLY_FULL_GROUP_BY'");
     let error = tk.must_get_err_code("select 1 + c, count(*) from t", 8123);
     assert!(error.message.contains("only_full_group_by"), "{error:?}");
+}
+
+/// Go `TestTiDBLastTxnInfo`. Go reads `TxnCtx.StartTS` inside a transaction;
+/// here `@@tidb_current_ts`, which is that value.
+#[test]
+fn test_tidb_last_txn_info() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t");
+    tk.must_exec("create table t (a int primary key)");
+    let info2 = |tk: &mut TestKit| {
+        tk.must_query("select json_extract(@@tidb_last_txn_info, '$.start_ts'), json_extract(@@tidb_last_txn_info, '$.commit_ts')")
+            .rows()
+            .to_vec()
+    };
+    let current_ts = |tk: &mut TestKit| -> u64 { tk.must_query("select @@tidb_current_ts").rows()[0][0].parse().unwrap() };
+    // prepare point get
+    let (point_get_stmt_id, _, _, err) = tk.prepare_stmt("select a from t where a = 1024");
+    assert!(err.is_none(), "{err:?}");
+    // first execute short path point-get
+    let (rs, err) = tk.execute_prepared_stmt(point_get_stmt_id, &[]);
+    assert!(err.is_none(), "{err:?}");
+    assert!(rs.rows().is_empty());
+    tk.must_query("select json_extract(@@tidb_last_txn_info, '$.start_ts')").check([u64::MAX.to_string()]);
+
+    // autocommit txn
+    tk.must_exec("insert into t values (1)");
+    let rows1 = info2(&mut tk);
+    let start_ts1: u64 = rows1[0][0].parse().unwrap();
+    let commit_ts1 = tk.session().vars().last_commit_ts;
+    assert!(start_ts1 < commit_ts1);
+    assert_eq!(commit_ts1.to_string(), rows1[0][1]);
+
+    // readonly txn should also update @@tidb_last_txn_info
+    tk.must_exec("begin");
+    tk.must_query("select a from t where a = 1").check(["1"]);
+    let start_ts2 = current_ts(&mut tk);
+    assert!(commit_ts1 < start_ts2);
+    assert_eq!(rows1, info2(&mut tk));
+    tk.must_exec("commit");
+    let rows3 = info2(&mut tk);
+    assert_eq!(rows3[0][0], start_ts2.to_string());
+    assert_eq!(rows3[0][1], "0");
+
+    // txn explicitly started with begin
+    tk.must_exec("begin");
+    let start_ts3 = current_ts(&mut tk);
+    assert!(start_ts2 < start_ts3);
+    tk.must_exec("update t set a = a + 1 where a = 1");
+    assert_eq!(rows3, info2(&mut tk));
+    tk.must_exec("commit");
+    let commit_ts3 = tk.session().vars().last_commit_ts;
+    assert!(start_ts3 < commit_ts3);
+    let rows5 = info2(&mut tk);
+    assert_eq!(rows5[0][0], start_ts3.to_string());
+    assert_eq!(rows5[0][1], commit_ts3.to_string());
+
+    // rollback txn
+    tk.must_exec("begin");
+    let start_ts4 = current_ts(&mut tk);
+    assert!(commit_ts3 < start_ts4);
+    tk.must_exec("update t set a = a + 1 where a = 2");
+    tk.must_exec("rollback");
+    let rows6 = info2(&mut tk);
+    assert_eq!(rows6[0][0], start_ts4.to_string());
+    assert_eq!(rows6[0][1], "0");
+
+    // optimistic txn commit failed
+    tk.must_exec("begin optimistic");
+    let start_ts5 = current_ts(&mut tk);
+    assert!(start_ts4 < start_ts5);
+    tk.must_exec("insert into t values (2)");
+    let err = tk.exec_to_err("commit").expect("the duplicate fails the commit");
+    let rows7 = tk
+        .must_query("select json_extract(@@tidb_last_txn_info, '$.start_ts'), json_extract(@@tidb_last_txn_info, '$.commit_ts'), json_extract(@@tidb_last_txn_info, '$.error')")
+        .rows()
+        .to_vec();
+    assert_eq!(rows7[0][0], start_ts5.to_string());
+    assert_eq!(rows7[0][1], "0");
+    assert!(err.error_string().contains(&rows7[0][1]), "{err:?}");
+    // client-go's `onCommitted` records the failure (`TxnInfo.ErrMsg`): the
+    // key error's protobuf text, `key:"t\200..._r\200...\002" ` in Go.
+    assert!(rows7[0][2].starts_with(r#""key:\"t\\200"#), "{rows7:?}");
+    assert!(rows7[0][2].ends_with(r#"_r\\200\\000\\000\\000\\000\\000\\000\\002\" ""#), "{rows7:?}");
+
+    // autocommit=0
+    tk.must_exec("set @@autocommit=0");
+    tk.must_exec("update t set a = a + 1 where a = 1");
+    let start_ts6 = current_ts(&mut tk);
+    assert!(start_ts5 < start_ts6);
+    tk.must_exec("commit");
+    let rows8 = info2(&mut tk);
+    let commit_ts6 = tk.session().vars().last_commit_ts;
+    assert!(start_ts6 < commit_ts6);
+    assert_eq!(rows8[0][0], start_ts6.to_string());
+    assert_eq!(rows8[0][1], commit_ts6.to_string());
+    tk.must_exec("set @@autocommit=1");
+
+    // not active txn
+    tk.must_query("select 1");
+    assert_eq!(rows8, info2(&mut tk));
+
+    // select @@tidb_last_txn_info should not update @@tidb_last_txn_info
+    assert_eq!(rows8, info2(&mut tk));
+
+    // execute short path point-get again to test the cached case
+    let (rs, err) = tk.execute_prepared_stmt(point_get_stmt_id, &[]);
+    assert!(err.is_none(), "{err:?}");
+    assert!(rs.rows().is_empty());
+    tk.must_query("select json_extract(@@tidb_last_txn_info, '$.start_ts')").check([u64::MAX.to_string()]);
+
+    // Go `variable.ErrIncorrectScope` (1238).
+    tk.must_get_err_code("set @@tidb_last_txn_info = '{}'", 1238);
+}
+
+/// Go `TestSignalCheckpointForSort`.
+#[test]
+fn test_signal_checkpoint_for_sort() {
+    let _sortexec = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
+        "return(true)",
+    );
+    let _chunk = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/util/chunk/SignalCheckpointForSort",
+        "return(true)",
+    );
+    let mut tk = TestKit::new();
+
+    tk.must_exec("set global tidb_mem_oom_action='CANCEL'");
+    tk.must_exec("set tidb_mem_quota_query = 100000000");
+    tk.must_exec("use test");
+    tk.must_exec("create table t(a int)");
+    for i in 0..20 {
+        tk.must_exec(&format!("insert into t values({i})"));
+    }
+    tk.session().set_connection_id(123456);
+
+    let error = tk
+        .exec_to_err("select * from t order by a")
+        .expect("the sort is killed");
+    // Go `exeerrors.ErrMemoryExceedForQuery.Equal(err)`.
+    assert_eq!(error.code, 8175, "{}", error.message);
+    tk.must_exec("set global tidb_mem_oom_action = DEFAULT");
+}
+
+/// Go `TestIssue48756`, with and without the cop lite worker
+/// (`TryCopLiteWorker`).
+#[test]
+fn test_issue48756() {
+    for use_cop_lite_worker in 0..2 {
+        // Inject the TryCopLiteWorker value into the current session's DistSQL context
+        let _fp = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/distsql/TryCopLiteWorker",
+            &format!("return({use_cop_lite_worker})"),
+        );
+        let mut tk = TestKit::new();
+        tk.must_exec("use test");
+        tk.must_exec("CREATE TABLE t (id INT, a VARBINARY(20), b BIGINT)");
+        tk.must_exec(
+            "INSERT INTO t VALUES
+				(1, _binary '2012-05-19 09:06:07', 20120519090607),
+				(1, _binary '2012-05-19 09:06:07', 20120519090607),
+				(2, _binary '12012-05-19 09:06:07', 120120519090607),
+				(2, _binary '12012-05-19 09:06:07', 120120519090607)",
+        );
+        tk.must_query("SELECT SUBTIME(BIT_OR(b), '1 1:1:1.000002') FROM t GROUP BY id ORDER BY id")
+            .check(["2012-05-18 08:05:05.999998", "<nil>"]);
+        let warnings = tk.must_query("show warnings");
+        let warnings = warnings.rows();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0][0], "Warning", "generates a warning");
+        assert_eq!(warnings[0][1], "1292", "expected error code");
+        assert!(warnings[0][2].contains("Incorrect time value:"), "expected warning class");
+    }
 }

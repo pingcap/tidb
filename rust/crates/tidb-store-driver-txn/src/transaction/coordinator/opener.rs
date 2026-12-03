@@ -23,10 +23,9 @@ use std::time::Duration;
 
 use tikv_client::PdRpcClient;
 
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 
 use super::{CommitProtocol, TikvTxn};
-use tidb_txnkv::transaction::OptimisticCoordinatorError;
 
 /// Process-level opener for TiDB transactions: Go `tikvStore.Begin`.
 ///
@@ -85,7 +84,7 @@ impl RealOptimisticTransactionOpener {
     pub fn from_process_capabilities(
         store: TikvStore,
         timeout: Duration,
-    ) -> Result<Self, OptimisticCoordinatorError> {
+    ) -> Result<Self, tidb_kv::Error> {
         Self::from_capabilities(store, timeout)
     }
 }
@@ -104,9 +103,9 @@ where
     pub fn from_capabilities(
         store: TikvStore<S>,
         timeout: Duration,
-    ) -> Result<Self, OptimisticCoordinatorError> {
+    ) -> Result<Self, tidb_kv::Error> {
         if store.cluster_id() == 0 {
-            return Err(OptimisticCoordinatorError::ZeroClusterId);
+            return Err("real optimistic 2PC requires a nonzero cluster ID".into());
         }
         // Go `store/driver/txn` imports `tablecodec`, whose `init` has run
         // before any transaction of this store tags a request.
@@ -167,7 +166,7 @@ where
     }
 
     /// Opens a transaction.
-    pub fn begin(&self) -> Result<TikvTxn<S>, OptimisticCoordinatorError> {
+    pub fn begin(&self) -> Result<TikvTxn<S>, tidb_kv::Error> {
         self.open(false)
     }
 
@@ -177,7 +176,7 @@ where
     pub fn begin_with_oracle(
         &self,
         low_resolution: bool,
-    ) -> Result<TikvTxn<S>, OptimisticCoordinatorError> {
+    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
         if !low_resolution {
             return self.begin();
         }
@@ -185,7 +184,7 @@ where
             .store
             .get_low_resolution_timestamp_async()
             .wait()
-            .map_err(OptimisticCoordinatorError::Timestamp)?;
+            .map_err(tidb_kv::Error::from)?;
         self.open_at(Some(start_ts), false)
     }
 
@@ -213,9 +212,9 @@ where
     pub fn begin_at(
         &self,
         start_ts: u64,
-    ) -> Result<TikvTxn<S>, OptimisticCoordinatorError> {
+    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
         if start_ts == u64::MAX {
-            return Err(OptimisticCoordinatorError::Timestamp(
+            return Err(tidb_kv::Error::from(
                 "refusing to publish at the max-ts read marker: u64::MAX is the latest-committed \
                  read version, not a start timestamp a write may carry"
                     .to_owned(),
@@ -230,14 +229,14 @@ where
         &self,
         start_ts: u64,
         pipelined: tikv_client::PipelinedTxnOptions,
-    ) -> Result<TikvTxn<S>, OptimisticCoordinatorError> {
+    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
         self.open_at_with(Some(start_ts), false, Some(pipelined))
     }
 
     /// Opens a transaction that may only read.
     ///
     /// The native snapshot option enforces read-only access.
-    pub fn begin_read_only(&self) -> Result<TikvTxn<S>, OptimisticCoordinatorError> {
+    pub fn begin_read_only(&self) -> Result<TikvTxn<S>, tidb_kv::Error> {
         self.open(true)
     }
 
@@ -254,7 +253,7 @@ where
     pub fn prepare_read_only_start_ts(
         &self,
         low_resolution: bool,
-    ) -> Result<tidb_txnkv::driver::tikv_store::StoreTimestampFuture, OptimisticCoordinatorError> {
+    ) -> Result<tidb_kv::driver::tikv_store::StoreTimestampFuture, tidb_kv::Error> {
         Ok(if low_resolution {
             self.store.get_low_resolution_timestamp_async()
         } else {
@@ -269,7 +268,7 @@ where
     pub fn begin_read_only_at(
         &self,
         start_ts: u64,
-    ) -> Result<TikvTxn<S>, OptimisticCoordinatorError> {
+    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
         self.open_at(Some(start_ts), true)
     }
 
@@ -281,14 +280,14 @@ where
     pub fn snapshot_get_at_max_ts(
         &self,
         key: &[u8],
-        call: &tidb_txnkv::rpc::UnaryCallContext,
-        options: &tidb_txnkv::SnapshotReadOptions,
-    ) -> Result<(Option<Vec<u8>>, u64), OptimisticCoordinatorError> {
-        let mut snapshot = self.max_ts_snapshot(options)?;
+        call: &tidb_gocontext::Context,
+        options: &tidb_kv::SnapshotReadOptions,
+    ) -> Result<(Option<Vec<u8>>, u64), tidb_kv::Error> {
+        let snapshot = self.max_ts_snapshot(options)?;
         let result = snapshot
             .snapshot_get(key, call)
             .map(|result| (result.value, result.rpc_count));
-        snapshot.finish_without_writes()?;
+        snapshot.rollback()?;
         result
     }
 
@@ -301,29 +300,29 @@ where
         start_key: &[u8],
         end_key: &[u8],
         limit: Option<usize>,
-        call: &tidb_txnkv::rpc::UnaryCallContext,
-        options: &tidb_txnkv::SnapshotReadOptions,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
-        let mut snapshot = self.max_ts_snapshot(options)?;
+        call: &tidb_gocontext::Context,
+        options: &tidb_kv::SnapshotReadOptions,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
+        let snapshot = self.max_ts_snapshot(options)?;
         let result = snapshot.snapshot_scan(start_key, end_key, limit, call);
-        snapshot.finish_without_writes()?;
+        snapshot.rollback()?;
         result
     }
 
     fn max_ts_snapshot(
         &self,
-        options: &tidb_txnkv::SnapshotReadOptions,
-    ) -> Result<TikvTxn<S>, OptimisticCoordinatorError> {
+        options: &tidb_kv::SnapshotReadOptions,
+    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
         let mut snapshot =
             TikvTxn::new_opened(&self.store, u64::MAX, true, self.authority_id())?;
         snapshot.set_snapshot_read_options(options);
         if let Some(name) = self.resource_group_name.as_deref() {
-            tidb_txnkv::new_txn::TxnResourceGroup::set_resource_group_name(&mut snapshot, name);
+            tidb_kv::new_txn::TxnResourceGroup::set_resource_group_name(&mut snapshot, name);
         }
         Ok(snapshot)
     }
 
-    fn open(&self, read_only: bool) -> Result<TikvTxn<S>, OptimisticCoordinatorError> {
+    fn open(&self, read_only: bool) -> Result<TikvTxn<S>, tidb_kv::Error> {
         self.open_at(None, read_only)
     }
 
@@ -334,7 +333,7 @@ where
         &self,
         start_ts: Option<u64>,
         read_only: bool,
-    ) -> Result<TikvTxn<S>, OptimisticCoordinatorError> {
+    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
         self.open_at_with(start_ts, read_only, None)
     }
 
@@ -343,17 +342,18 @@ where
         start_ts: Option<u64>,
         read_only: bool,
         pipelined: Option<tikv_client::PipelinedTxnOptions>,
-    ) -> Result<TikvTxn<S>, OptimisticCoordinatorError> {
+    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
         let start_ts = match start_ts {
             Some(start_ts) => start_ts,
+            // Go `KVStore.Begin`: `getTimestampWithRetry` on a
+            // `TsoMaxBackoff` Backoffer.
             None => self
                 .store
-                .get_timestamp_async()
-                .wait()
-                .map_err(OptimisticCoordinatorError::Timestamp)?,
+                .current_timestamp()
+                .map_err(tidb_kv::Error::from)?,
         };
         if start_ts == 0 {
-            return Err(OptimisticCoordinatorError::Timestamp(
+            return Err(tidb_kv::Error::from(
                 "PD returned zero start timestamp".to_owned(),
             ));
         }
@@ -361,7 +361,7 @@ where
             TikvTxn::new_opened_with(&self.store, start_ts, read_only, pipelined, self.authority_id())?;
         transaction.set_commit_protocol(self.protocol);
         if let Some(resource_group_name) = self.resource_group_name.as_deref() {
-            tidb_txnkv::new_txn::TxnResourceGroup::set_resource_group_name(
+            tidb_kv::new_txn::TxnResourceGroup::set_resource_group_name(
                 &mut transaction,
                 resource_group_name,
             );
@@ -370,35 +370,39 @@ where
     }
 }
 
-/// Go `tikvStore` as `kv.Storage`.
-impl<S> tidb_txnkv::kv_storage::Storage for RealOptimisticTransactionOpener<S>
+/// Go `tikvStore` as `helper.Storage`.
+impl<S> tidb_kv::kv_storage::HelperStorage for RealOptimisticTransactionOpener<S>
 where
     S: StoreClient + 'static,
 {
-    fn oldest_schema_version(&self) -> Result<Option<i64>, String> {
-        let response = tidb_kv::tikv_region_store::TikvRegionStore::new(self.store.clone(), Vec::new())
-            .mvcc_get_by_key_with_ts(&tidb_meta::key::schema_version_kv_key(), u64::MAX)?;
-        let info = response.info.ok_or_else(|| tidb_meta::MetaError::NoSchemaVersionWrite.to_string())?;
-        let write = info.writes.last().ok_or_else(|| tidb_meta::MetaError::NoSchemaVersionWrite.to_string())?;
-        tidb_meta::value::parse_int_value(&write.short_value).map(Some).map_err(|e| e.to_string())
+    fn get_mvcc_by_encoded_key_with_ts(
+        &self,
+        encoded_key: &[u8],
+        start_ts: u64,
+    ) -> Result<tikv_client::proto::kvrpcpb::MvccGetByKeyResponse, String> {
+        tidb_kv::tikv_region_store::TikvRegionStore::new(self.store.clone(), Vec::new())
+            .mvcc_get_by_key_with_ts(encoded_key, start_ts)
     }
+}
 
-    fn mvcc_commit_ts(&self, key: &[u8], start_ts: u64) -> Result<u64, String> {
-        let response = tidb_kv::tikv_region_store::TikvRegionStore::new(self.store.clone(), Vec::new())
-            .mvcc_get_by_key_with_ts(key, start_ts)?;
-        response.info.and_then(|info| info.writes.first().map(|write| write.commit_ts))
-            .ok_or_else(|| "There is no Write MVCC info for the schema version".to_owned())
+/// Go `tikvStore` as `kv.Storage`.
+impl<S> tidb_kv::kv_storage::Storage for RealOptimisticTransactionOpener<S>
+where
+    S: StoreClient + 'static,
+{
+    fn as_helper_storage(&self) -> Option<&dyn tidb_kv::kv_storage::HelperStorage> {
+        Some(self)
     }
 
     fn begin(
         &self,
-    ) -> Result<Box<dyn tidb_txnkv::kv_storage::Transaction>, OptimisticCoordinatorError> {
+    ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         Ok(Box::new(RealOptimisticTransactionOpener::begin(self)?))
     }
 
     fn begin_read_only(
         &self,
-    ) -> Result<Box<dyn tidb_txnkv::kv_storage::Transaction>, OptimisticCoordinatorError> {
+    ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         Ok(Box::new(RealOptimisticTransactionOpener::begin_read_only(
             self,
         )?))
@@ -406,7 +410,7 @@ where
 }
 
 /// Go `tikvTxn` as `kv.Transaction`.
-impl<S> tidb_txnkv::kv_storage::Transaction for TikvTxn<S>
+impl<S> tidb_kv::kv_storage::Transaction for TikvTxn<S>
 where
     S: StoreClient + 'static,
 {
@@ -414,11 +418,11 @@ where
         TikvTxn::start_ts(self)
     }
 
-    fn set_request_source(&mut self, source: &tidb_txnkv::RequestSource) {
+    fn set_request_source(&mut self, source: &tidb_kv::RequestSource) {
         TikvTxn::set_request_source(self, source);
     }
 
-    fn set_snapshot_runtime_stats(&mut self, stats: tidb_txnkv::SnapshotRuntimeStatsHandle) {
+    fn set_snapshot_runtime_stats(&mut self, stats: tidb_kv::SnapshotRuntimeStatsHandle) {
         TikvTxn::set_snapshot_runtime_stats(self, Some(stats.0));
     }
 
@@ -429,16 +433,16 @@ where
     fn get(
         &mut self,
         key: &[u8],
-        call: &tidb_txnkv::UnaryCallContext,
-    ) -> Result<Option<Vec<u8>>, OptimisticCoordinatorError> {
+        call: &tidb_gocontext::Context,
+    ) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
         self.snapshot_get(key, call).map(|result| result.value)
     }
 
     fn batch_get(
         &mut self,
         keys: &[Vec<u8>],
-        call: &tidb_txnkv::UnaryCallContext,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
+        call: &tidb_gocontext::Context,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot_batch_get(keys, call)
     }
 
@@ -447,8 +451,8 @@ where
         start: &[u8],
         end: &[u8],
         limit: Option<usize>,
-        call: &tidb_txnkv::UnaryCallContext,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OptimisticCoordinatorError> {
+        call: &tidb_gocontext::Context,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot_scan(start, end, limit, call)
     }
 
@@ -456,22 +460,26 @@ where
         &mut self,
         start: &[u8],
         end: &[u8],
-        call: &tidb_txnkv::UnaryCallContext,
-    ) -> Result<Vec<tidb_txnkv::kv_storage::SnapshotScanRegion>, OptimisticCoordinatorError> {
+        call: &tidb_gocontext::Context,
+    ) -> Result<Vec<tidb_kv::kv_storage::SnapshotScanRegion>, tidb_kv::Error> {
         self.snapshot_scan_regions(start, end, call)
+    }
+
+    fn stage(
+        &mut self,
+        mutation: tidb_kv::transaction::BufferMutation,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.stage_mutations(vec![mutation])
     }
 
     fn commit(
         self: Box<Self>,
-        mutations: Vec<tidb_txnkv::transaction::BufferMutation>,
-        call: &tidb_txnkv::UnaryCallContext,
-    ) -> Result<tidb_txnkv::transaction::OptimisticCommitOutcome, OptimisticCoordinatorError> {
-        TikvTxn::commit(*self, mutations, call)
+        call: &tidb_gocontext::Context,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        TikvTxn::commit(*self, call)
     }
 
-    fn finish_without_writes(
-        self: Box<Self>,
-    ) -> Result<tidb_txnkv::transaction::ReadOnlyTransaction, OptimisticCoordinatorError> {
-        TikvTxn::finish_without_writes(*self)
+    fn rollback(self: Box<Self>) -> Result<(), tidb_kv::Error> {
+        TikvTxn::rollback(*self)
     }
 }

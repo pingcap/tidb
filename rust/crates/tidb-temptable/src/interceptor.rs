@@ -23,7 +23,7 @@ use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_kv::storage::StorageError;
 use tidb_model::TempTableType;
 use tidb_tablecodec::table_key::{decode_table_id, encode_table_prefix, TABLE_PREFIX};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 use tidb_variable::temporary_table_data::TemporaryTableData;
 
 /// Go `tableWithIDPrefixLen`: `t` plus the eight-byte table id.
@@ -88,27 +88,27 @@ impl TemporaryTableSnapshotInterceptor {
 
     /// Go `OnGet`, over either the snapshot's ordinary or committed read.
     fn on_get(
-        &mut self,
+        &self,
         k: &Key,
-        get: impl FnOnce(&mut dyn ClusterSnapshot, &Key) -> Result<Option<Vec<u8>>, StorageError>,
+        get: impl FnOnce(&dyn ClusterSnapshot, &Key) -> Result<Option<Vec<u8>>, StorageError>,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         if let Some(tbl_id) = get_key_accessed_table_id(k.as_bytes()) {
             if let Some(kind) = self.temporary_table_info_by_id(tbl_id) {
                 return get_session_key(kind, self.session_data.as_ref(), k);
             }
         }
-        get(self.snap.as_mut(), k)
+        get(self.snap.as_ref(), k)
     }
 
     /// Go `OnBatchGet`.
     fn on_batch_get(
-        &mut self,
+        &self,
         keys: &[Key],
-        batch_get: impl FnOnce(&mut dyn ClusterSnapshot, &[Key]) -> Result<SnapshotPairs, StorageError>,
+        batch_get: impl FnOnce(&dyn ClusterSnapshot, &[Key]) -> Result<SnapshotPairs, StorageError>,
     ) -> Result<SnapshotPairs, StorageError> {
         let (keys, mut result) = self.batch_get_temporary_table_keys(keys)?;
         if !keys.is_empty() {
-            let snap_result = batch_get(self.snap.as_mut(), &keys)?;
+            let snap_result = batch_get(self.snap.as_ref(), &keys)?;
             result.extend(snap_result);
         }
         Ok(result)
@@ -137,21 +137,21 @@ impl TemporaryTableSnapshotInterceptor {
     /// Go `OnIter`. The snapshot seam reads ranges by batch, so the
     /// iterator is `[k, upper_bound)` read at most `limit` pairs at a time.
     fn on_iter(
-        &mut self,
+        &self,
         k: &Key,
         upper_bound: &Key,
         limit: Option<usize>,
         committed: bool,
     ) -> Result<SnapshotPairs, StorageError> {
         if not_table_range(k.as_bytes(), upper_bound.as_bytes()) {
-            return scan(self.snap.as_mut(), k, upper_bound, limit, committed);
+            return scan(self.snap.as_ref(), k, upper_bound, limit, committed);
         }
         if let Some(tbl_id) = get_range_accessed_table_id(k.as_bytes(), upper_bound.as_bytes()) {
             return self.iter_table(tbl_id, k, upper_bound, limit, committed);
         }
         create_union_iter(
             self.session_data.as_ref(),
-            Some(self.snap.as_mut()),
+            Some(self.snap.as_ref()),
             k,
             upper_bound,
             limit,
@@ -160,7 +160,7 @@ impl TemporaryTableSnapshotInterceptor {
     }
 
     fn iter_table(
-        &mut self,
+        &self,
         tbl_id: i64,
         k: &Key,
         upper_bound: &Key,
@@ -168,7 +168,7 @@ impl TemporaryTableSnapshotInterceptor {
         committed: bool,
     ) -> Result<SnapshotPairs, StorageError> {
         let Some(kind) = self.temporary_table_info_by_id(tbl_id) else {
-            return scan(self.snap.as_mut(), k, upper_bound, limit, committed);
+            return scan(self.snap.as_ref(), k, upper_bound, limit, committed);
         };
         if kind == TempTableType::GLOBAL || self.session_data.is_none() {
             return Ok(Vec::new());
@@ -179,7 +179,7 @@ impl TemporaryTableSnapshotInterceptor {
 }
 
 fn scan(
-    snap: &mut dyn ClusterSnapshot,
+    snap: &dyn ClusterSnapshot,
     k: &Key,
     upper_bound: &Key,
     limit: Option<usize>,
@@ -223,7 +223,7 @@ fn get_session_key(
 /// values (deletions) hiding the key.
 fn create_union_iter(
     session_data: Option<&Arc<Mutex<TemporaryTableData>>>,
-    mut snap: Option<&mut dyn ClusterSnapshot>,
+    snap: Option<&dyn ClusterSnapshot>,
     k: &Key,
     upper_bound: &Key,
     limit: Option<usize>,
@@ -255,7 +255,7 @@ fn create_union_iter(
     loop {
         // One snapshot batch; a full batch may have more behind it, so the
         // dirty pairs are merged only up to its last key.
-        let (batch, drained) = match snap.as_deref_mut() {
+        let (batch, drained) = match snap {
             Some(snap) => {
                 let batch = scan(snap, &start, upper_bound, limit, committed)?;
                 let drained = limit.is_none_or(|limit| batch.len() < limit);
@@ -332,12 +332,12 @@ fn not_table_range(k: &[u8], upper_bound: &[u8]) -> bool {
 pub struct EmptySnapshot;
 
 impl ClusterSnapshot for EmptySnapshot {
-    fn get(&mut self, _key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, _key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(None)
     }
 
     fn scan(
-        &mut self,
+        &self,
         _start: &Key,
         _end: &Key,
         _limit: Option<usize>,
@@ -347,57 +347,52 @@ impl ClusterSnapshot for EmptySnapshot {
 }
 
 impl ClusterSnapshot for TemporaryTableSnapshotInterceptor {
-    fn set_snapshot_read_options(&mut self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.snap.set_snapshot_read_options(options);
     }
 
-    fn advise_keep_for_update_ts(&mut self, check_ts: bool) {
-        self.snap.advise_keep_for_update_ts(check_ts);
+    fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
+        self.snap.set_check_ts_in_write_stmt(check_ts);
     }
 
-    fn stmt_for_update_ts(&mut self) -> Result<u64, StorageError> {
+    fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.snap.stmt_for_update_ts()
     }
 
-    fn set_statement_kv_context(&mut self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
+        self.snap.stmt_read_ts()
+    }
+
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         self.snap.set_statement_kv_context(context);
     }
 
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
+    fn point_rpc_counts(&self) -> (u64, u64) {
         self.snap.point_rpc_counts()
     }
 
-    fn lock_keys_for_read(
-        &mut self,
+    fn lock_keys(
+        &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
-        only_if_exists: bool,
     ) -> Result<(), StorageError> {
-        self.snap.lock_keys_for_read(keys, wait, only_if_exists)
+        self.snap.lock_keys(lock_ctx, keys)
     }
 
-    fn do_lock_keys(
-        &mut self,
-        keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
-    ) -> Result<(), StorageError> {
-        self.snap.do_lock_keys(keys, wait)
-    }
-
-    fn prepare(&mut self) -> Result<(), StorageError> {
+    fn prepare(&self) -> Result<(), StorageError> {
         self.snap.prepare()
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.on_get(key, |snap, key| snap.get(key))
     }
 
-    fn batch_get(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.on_batch_get(keys, |snap, keys| snap.batch_get(keys))
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -406,7 +401,7 @@ impl ClusterSnapshot for TemporaryTableSnapshotInterceptor {
     }
 
     fn scan_committed(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -414,11 +409,11 @@ impl ClusterSnapshot for TemporaryTableSnapshotInterceptor {
         self.on_iter(start, end, limit, true)
     }
 
-    fn get_committed(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.on_get(key, |snap, key| snap.get_committed(key))
     }
 
-    fn batch_get_committed(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.on_batch_get(keys, |snap, keys| snap.batch_get_committed(keys))
     }
 

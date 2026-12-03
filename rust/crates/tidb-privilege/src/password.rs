@@ -258,7 +258,8 @@ pub(super) fn hash_tidb_sm3(password: &str) -> String {
 }
 
 fn hash_password(password: &str, plugin: &str) -> String {
-    let salt = tidb_fastrand::buf(tidb_parser::auth::SALT_LENGTH);
+    let mut salt = [0; tidb_parser::auth::SALT_LENGTH];
+    tidb_fastrand::fill(&mut salt);
     let encoded =
         tidb_parser::auth::hash_password_with_salt_bytes(password.as_bytes(), &salt, plugin);
     String::from_utf8(encoded).expect("generated authentication strings are ASCII")
@@ -285,7 +286,7 @@ pub fn check_hashing_password(stored: &str, password: &[u8], plugin: &str) -> bo
         .unwrap_or(false)
 }
 
-/// Go `Extensions.GetAuthPlugins` as read by the privilege manager.
+/// An adapter over `get_auth_plugins`: Go `Extensions.GetAuthPlugins` as read by the privilege manager.
 pub fn extension_auth_plugin(name: &str) -> Option<tidb_extension::AuthPlugin> {
     tidb_extension::get_extensions()
         .expect("extensions setup before account execution")

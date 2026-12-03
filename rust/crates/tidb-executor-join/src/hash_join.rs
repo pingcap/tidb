@@ -1466,7 +1466,7 @@ pub struct BuildTable {
     /// Go v1's `outerMatchedStatus` / v2's row-table used flag. Present only
     /// when an outer join builds its preserved side, so the post-probe scan
     /// can emit build rows that never satisfied the complete ON condition.
-    matched: Option<Mutex<Vec<Vec<u8>>>>,
+    matched: Option<Vec<tidb_bitmap::ConcurrentBitmap>>,
     bucket_bytes: i64,
     /// Go `concurrentMap`'s shards, keyed by each indexed build row's hash
     /// key, whose `MemAwareMap.Set` checkpoint deltas the table charges.
@@ -1573,7 +1573,7 @@ impl BuildTable {
             buckets: HashBuckets::default(),
             exact_int_buckets: use_exact_int.then(ExactIntTable::new),
             chains: ChainStore::default(),
-            matched: track_matches.then(|| Mutex::new(Vec::<Vec<u8>>::new())),
+            matched: track_matches.then(Vec::new),
             bucket_bytes: 0,
             go_shards: GoConcurrentMapShards::new(),
             na_null_bucket: Vec::new(),
@@ -1630,12 +1630,10 @@ impl BuildTable {
                     .filter(|key| keys.len() == 1 && key.class == KeyClass::Int && !key.null_safe)
             });
         let chk_idx = u32::try_from(self.rows.num_chunks()).map_err(|_| BuildError::Key)?;
-        if let Some(matched) = &self.matched {
-            let bitmap = vec![0; chunk.num_rows().div_ceil(8)];
-            matched
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(bitmap);
+        // Go `bitmap.NewConcurrentBitmap(chk.NumRows())` appended to
+        // `outerMatchedStatus` by the build goroutine.
+        if let Some(matched) = &mut self.matched {
+            matched.push(tidb_bitmap::ConcurrentBitmap::new(chunk.num_rows() as isize));
         }
         let batched_hashes = if exact_int.is_none() {
             row_hash_chunk_batched(&chunk, keys, types, |key| offset(key), selected)
@@ -1828,21 +1826,17 @@ impl BuildTable {
         self.mark_matched_all(std::slice::from_ref(&ptr));
     }
 
-    /// [`Self::mark_matched`] for every pointer a probe worker reported,
-    /// under one lock.
+    /// [`Self::mark_matched`] for every pointer a probe worker reported: Go
+    /// `outerMatchedStatus[ChkIdx].Set(RowIdx)`, a compare-and-swap that
+    /// concurrent probe workers share.
     pub fn mark_matched_all(&self, ptrs: &[RowPtr]) {
         let Some(chunks) = self.matched.as_ref() else {
             return;
         };
-        let mut chunks = chunks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for ptr in ptrs {
-            let Some(chunk) = chunks.get_mut(ptr.chk_idx as usize) else {
-                continue;
-            };
-            let row = ptr.row_idx as usize;
-            chunk[row / 8] |= 1 << (row % 8);
+            if let Some(bitmap) = chunks.get(ptr.chk_idx as usize) {
+                bitmap.set(ptr.row_idx as isize);
+            }
         }
     }
 
@@ -1851,14 +1845,10 @@ impl BuildTable {
         let Some(chunks) = self.matched.as_ref() else {
             return false;
         };
-        let chunks = chunks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(chunk) = chunks.get(ptr.chk_idx as usize) else {
-            return false;
-        };
-        let row = ptr.row_idx as usize;
-        chunk[row / 8] & (1 << (row % 8)) != 0
+        // Go `UnsafeIsSet`, after the probe workers have finished.
+        chunks
+            .get(ptr.chk_idx as usize)
+            .is_some_and(|bitmap| bitmap.is_set(ptr.row_idx as isize))
     }
 
     /// First build row in input order, for Go's post-probe row-table scan.
@@ -1960,7 +1950,9 @@ impl BuildTable {
 
     /// Go `hashRowContainer.Close`.
     pub fn close(&mut self) {
-        self.rows.mem_tracker().consume(-self.bucket_bytes);
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/issue60926");
+
+        let _ = self.rows.mem_tracker().consume(-self.bucket_bytes);
         self.bucket_bytes = 0;
         self.buckets = HashBuckets::default();
         self.exact_int_buckets = None;

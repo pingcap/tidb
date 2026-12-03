@@ -22,6 +22,10 @@
 //! distinguishes. Go's `errors.Cause` unwrapping of `errors.Trace` layers has
 //! no Rust counterpart because wrapper layers don't exist here.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod collector;
 pub mod fold_warnings;
 mod plancache;

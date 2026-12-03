@@ -12,3 +12,7 @@ workspace = true
 
 [dependencies]
 tidb-kvcache = { path = "../tidb-kvcache" }
+tidb-memory = { path = "../tidb-memory" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

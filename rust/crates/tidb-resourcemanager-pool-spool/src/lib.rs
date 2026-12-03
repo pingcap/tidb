@@ -14,6 +14,10 @@
 
 //! Non-reusing goroutine-pool equivalent from `pkg/resourcemanager/pool/spool`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};

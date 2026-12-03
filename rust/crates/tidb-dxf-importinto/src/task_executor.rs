@@ -495,9 +495,11 @@ impl ImportStepExecutor {
 /// Go `importMinimalTaskExecutor.Run`'s `errorWhenSortChunk` failpoint
 /// before a chunk is encoded.
 fn sort_chunk_failpoint() -> Result<(), Error> {
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/dxf/importinto/beforeSortChunk", |_| {});
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/importinto/errorWhenSortChunk").is_some() {
         return Err(plain("occur an error when sort chunk"));
     }
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/importinto/syncBeforeSortChunk", &mut ());
     Ok(())
 }
 
@@ -728,6 +730,7 @@ impl MergeSortStepExecutor {
         let on_dup = get_on_dup_for_kv_group(&indices_gen_kv, &sm.kv_group, self.meta.plan.get_on_dup_key_mode())?;
         let res = self.get_resource();
         let op = tidb_ingestor_globalsort::MergeOperator::new(
+            ctx,
             Arc::clone(&store),
             res.memory_per_core(),
             &subtask_prefix(self.task_id, subtask.base.id),
@@ -976,7 +979,7 @@ fn storage_driver_err(e: tidb_dxf_storage::StorageError) -> tidb_driver_error::D
 
 impl table_import::ChecksumSession for SessionChecksum<'_> {
     fn exec_sql(&self, sql: &str) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_driver_error::DriverError> {
-        tidb_sqlexec::execute_sql(self.ctx, self.se.sql_executor().as_ref(), sql, &[])
+        tidb_sqlexec::exec_sql(self.ctx, self.se.sql_executor().as_ref(), sql, &[])
             .map_err(tidb_driver_error::sql_exec_driver_error)
     }
     fn set_system_var(&self, name: &str, value: &str) -> Result<(), tidb_driver_error::DriverError> {
@@ -1015,6 +1018,7 @@ impl table_import::AllocatorRebaser for StoreRebaser {
 impl PostProcessStepExecutor {
     /// Go `postProcess`.
     fn post_process(&self, ctx: &Context, meta: &PostProcessStepMeta) -> Result<(), Error> {
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/importinto/syncBeforePostProcess", &mut self.meta.job_id.clone());
         let plan = &self.meta.plan;
         let store = crate::import_store()?;
         let max_ids = meta
@@ -1034,7 +1038,7 @@ impl PostProcessStepExecutor {
         if meta.too_many_conflicts_from_index {
             return Ok(());
         }
-        let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_txnkv::INTERNAL_DIST_TASK);
+        let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
         let mut failure: Option<Error> = None;
         let result = self.task_table.with_new_session(&mut |se| {
             let session = SessionChecksum { ctx: &ctx, se };
@@ -1061,6 +1065,7 @@ impl StepExecutor for PostProcessStepExecutor {
     /// Go `RunSubtask`.
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> StepResult<()> {
         let meta: PostProcessStepMeta = proto::unmarshal(&subtask.meta).map_err(step_err)?;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/dxf/importinto/waitBeforePostProcess", |_| std::thread::sleep(std::time::Duration::from_secs(5)));
         self.post_process(ctx, &meta).map_err(step_err)
     }
 

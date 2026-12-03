@@ -21,7 +21,7 @@ tidb-terror = { path = "../tidb-terror" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-domain-affinity = { path = "../tidb-domain-affinity" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-sessmgr = { path = "../tidb-sessmgr" }
 tikv-client.workspace = true
 tidb-model = { path = "../tidb-model" }
@@ -37,4 +37,5 @@ tidb-config = { path = "../tidb-config" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-session-cursor = { path = "../tidb-session-cursor" }

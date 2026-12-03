@@ -31,4 +31,5 @@ tidb-proto = { path = "../tidb-proto" }
 tidb-planner-cascades-base = { path = "../tidb-planner-cascades-base" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }

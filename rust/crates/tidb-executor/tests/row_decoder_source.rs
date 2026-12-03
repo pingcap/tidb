@@ -112,7 +112,7 @@ fn assert_point_chunks(
         };
         storage
             .set(
-                tidb_txnkv::Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
+                tidb_kv::Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
                     table.table_id(),
                     &handle,
                 )),

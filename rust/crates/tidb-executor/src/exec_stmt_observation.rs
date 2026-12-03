@@ -72,6 +72,9 @@ pub struct StatementObservation {
     /// Go `logStmt`'s crucial statements (account, privilege and schema
     /// changes), which go to the background log instead of the general log.
     pub crucial: bool,
+    /// Go `a.StmtNode.(*ast.SelectStmt)` with `Kind ==
+    /// SelectStmtKindSelect`: a plain SELECT, not `TABLE` or `VALUES`.
+    pub select_kind_select: bool,
 }
 
 #[derive(Default)]
@@ -108,6 +111,28 @@ impl StatementPhases {
                 .saturating_sub(started.elapsed()),
             _ => Duration::ZERO,
         }
+    }
+}
+
+/// Go `ExecStmt.isSlowQueryCacheable`: whether this statement may keep its
+/// original SQL in the plaintext slow-query cache. Only a directly executed
+/// SELECT qualifies. Prepared executions, TABLE, VALUES, and sensitive
+/// statements do not.
+fn is_slow_query_cacheable(observation: &StatementObservation) -> bool {
+    !observation.prepared && observation.secure_text.is_none() && observation.select_kind_select
+}
+
+/// Go `variable.PlanCacheParamList` as `StmtExecInfo.SampleParams` holds it:
+/// a prepared execution's arguments, `String` rendering them as a log suffix.
+struct PlanCacheParams(Vec<tidb_datatype::Datum>);
+
+impl std::fmt::Display for PlanCacheParams {
+    /// Go `PlanCacheParamList.String`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        write!(f, " [arguments: {}]", tidb_datatype::datums_to_str_no_err_smart(&self.0))
     }
 }
 
@@ -188,7 +213,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     fn txn_start_and_for_update_ts(&self) -> (u64, u64);
     /// The statement's warnings as the slow log prints them.
     fn slow_log_warnings(&self) -> Vec<tidb_variable::slow_log::JSONSQLWarnForSlowLog>;
-    /// Go `StmtCtx.WarningCount()`.
+    /// Go `StatementContext.WarningCount()`.
     fn statement_warning_count(&self) -> usize;
     /// Go `SQLCPUUsages.GetCPUUsages().TikvCPUTime` of the point readers.
     fn sql_tikv_cpu_time(&self) -> i64;
@@ -262,10 +287,11 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         } else if let Some(secure_text) = &observation.secure_text {
             secure_text.clone()
         } else {
-            tidb_redact::string(
+            tidb_redact::string_cow(
                 &mode,
-                &format!("{}{}", observation.text, self.plan_cache_params_string()),
+                format!("{}{}", observation.text, self.plan_cache_params_string()),
             )
+            .into_owned()
         }
     }
 
@@ -527,6 +553,11 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             exec_retry_time: phases.exec_retry_time(elapsed),
             ..tidb_variable::slow_log::SlowQueryLogItems::default()
         };
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertSyncStatsFailed").is_some_and(|val| val.bool())
+            && !items.is_sync_stats_failed
+        {
+            panic!("isSyncStatsFailed should be true");
+        }
         let vars = tidb_variable::slow_log::SlowLogSessionVars {
             client_ip: login.as_ref().map(|(_, host)| host.clone()),
             user: login,
@@ -542,6 +573,22 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             current_db_changed: self.session_vars().current_db_changed,
             ..tidb_variable::slow_log::SlowLogSessionVars::default()
         };
+        // Go `LogSlowQuery`: tidb_redact_log OFF already writes the original
+        // SQL to the slow log, so the plaintext cache is skipped. ON and
+        // MARKER redact that line; only a non-sensitive SELECT is queued,
+        // before the redacted line is written. A full queue drops the cache
+        // entry and the disk write still happens.
+        if self.redact_log_mode() != "OFF" && is_slow_query_cacheable(observation) {
+            crate::slow_query_cache::put_into_global_cache(
+                crate::slow_query_cache::slow_query_key_of(
+                    items.txn_ts,
+                    crate::slow_query_cache::slow_query_time_key(items.time_total),
+                    &items.digest,
+                )
+                .in_keyspace(&items.keyspace_name),
+                observation.text.clone(),
+            );
+        }
         let entry = tidb_variable::slow_log::slow_log_format(&vars, &items);
         // Go `SlowLogFormat` clears `CurrentDBChanged` once it printed `use`.
         self.session_vars_mut().current_db_changed = false;
@@ -665,11 +712,19 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             return;
         }
         let (start_ts, for_update_ts) = self.txn_start_and_for_update_ts();
+        let mut last_ru_consumption = observation.ru_details.read_ru() + observation.ru_details.write_ru();
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockRUConsumption").is_some() {
+            last_ru_consumption = observation.text.len() as f64;
+        }
         self.session_vars_mut().last_query_info = tidb_sessionstates::QueryInfo {
             txn_scope: "global".to_owned(),
             start_ts,
             for_update_ts,
-            ru_consumption: observation.ru_details.read_ru() + observation.ru_details.write_ru(),
+            ru_consumption: last_ru_consumption,
+            // Go `statementRUTotal` (57214209653): `finishStatementRU`'s
+            // total, which the classic kernel leaves 0 (Go's statement RU
+            // collection is NextGen's).
+            ru_v2_consumption: 0.0,
             err_msg: error.unwrap_or_default(),
         };
     }
@@ -728,20 +783,29 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             String::new()
         };
         let prev_sql_digest = attributed_prev_digest.unwrap_or_default();
-        // Go `getLazyStmtText` / `updatePrevStmt`: a sensitive statement is
-        // summarized by its secure text.
-        let summary_sql = observation
-            .secure_text
-            .clone()
-            .unwrap_or_else(|| observation.text.clone());
-        *self.previous_summary_statement() =
-            Some((summary_sql.clone(), observation.digest.to_string()));
+        // Go `ExecStmt.getLazyStmtText` (`GetOriginalSQL`, v1's sample) and
+        // `updatePrevStmt` (`PrevStmt`, formatted by `formatSQL`): the text a
+        // log may carry under `tidb_redact_log`.
+        let summary_sql = self.text_to_log(observation, false);
+        *self.previous_summary_statement() = Some((
+            tidb_variable::slow_log::format_sql(&summary_sql, self.query_log_max_len()),
+            observation.digest.to_string(),
+        ));
+        // Go `SummaryStmt`: `SampleParams = sessVars.PlanCacheParams`, the
+        // v2 record's unredacted sample suffix.
+        let sample_params = self
+            .prepared_params()
+            .filter(|params| !params.is_empty())
+            .map(|params| {
+                Arc::new(PlanCacheParams(params.to_vec())) as Arc<dyn std::fmt::Display + Send + Sync>
+            });
         let plan = self
             .process_plan_info_cell()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let mut ctx = StmtSummaryStmtCtx::default();
+        ctx.original_sql = observation.text.clone();
         ctx.stmt_type = observation.label.clone();
         ctx.tables = phases.tables.clone();
         ctx.index_names = if observation.routed {
@@ -762,6 +826,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 .get_system("collation_connection")
                 .unwrap_or_default(),
             normalized_sql: observation.normalized.clone(),
+            sensitive_stmt: observation.secure_text.clone(),
+            sample_params,
             digest: observation.digest.to_string(),
             prev_sql,
             prev_sql_digest,
@@ -1097,6 +1163,28 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
             self.update_prev_stmt(observation);
             self.record_last_query_info(observation, error);
             self.record_affected_rows_2_metrics(&observation.label, affected_rows);
+            // Go: restricted SQL helpers already record query durations.
+            // One sample per user statement, its total cost including
+            // parsing, under each of its database labels.
+            if !self.session_vars().restricted_sql {
+                let sql_type = if observation.label.is_empty() {
+                    "general"
+                } else {
+                    observation.label.as_str()
+                };
+                let record_db_label =
+                    tidb_config::config_tree::config::get_global_config().status.record_db_label;
+                let resource_group = self.observed_resource_group();
+                for db in tidb_metrics::metricsutil::get_db_names(
+                    record_db_label,
+                    phases.tables.iter().map(|table| table.db.as_str()),
+                    &self.session_vars().current_db,
+                ) {
+                    tidb_metrics::server::QUERY_DURATION_HISTOGRAM
+                        .with_label_values(&[sql_type, &db, &resource_group])
+                        .observe(elapsed.as_secs_f64());
+                }
+            }
         }
         self.summary_stmt(observation, phases, elapsed, succeeded, affected_rows, result_rows);
     }

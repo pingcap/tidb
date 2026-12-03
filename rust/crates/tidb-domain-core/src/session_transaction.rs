@@ -94,7 +94,7 @@ pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTr
     );
     // Go `SetTxnOption`: `kv.RequestSourceInternal` for restricted SQL, the
     // session's `RequestSourceType`, and `kv.ExplicitRequestSourceType`.
-    options.request_source = Some(tidb_txnkv::RequestSource {
+    options.request_source = Some(tidb_kv::RequestSource {
         internal: vars.restricted_sql,
         source_type: vars.request_source_type.clone(),
         explicit_source_type: vars.explicit_request_source_type().to_owned(),
@@ -130,6 +130,8 @@ pub fn options_from_values(
         kill_signal: None,
         commit_ts_upper_bound_check: None,
         request_source: None,
+        background_goroutine_lifecycle_hooks: None,
+        commit_hook: None,
     }
 }
 

@@ -14,6 +14,10 @@
 
 //! Go `pkg/session/syssession`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
@@ -780,9 +784,8 @@ impl<C: SessionContext + ?Sized + 'static> AdvancedSessionPool<C> {
                     // unless the ForceBlockGCInTest failpoint forces the
                     // retry: the internal session is only registered
                     // explicitly in tests, so a missing session manager must
-                    // not spin a test forever. That failpoint has no hook
-                    // here, so the forced-retry arm is always false.
-                    if tidb_intest::IN_TEST {
+                    // not spin a test forever.
+                    if tidb_intest::IN_TEST && !force_block_gc_in_test() {
                         break;
                     }
                     if cancelled() {
@@ -896,11 +899,8 @@ impl<C: SessionContext + ?Sized + 'static> Pool<C> for AdvancedSessionPool<C> {
             let context = session.internal.context();
             if !context.contains_internal_session() {
                 while !context.store_internal_session() {
-                    // Go breaks this loop in test builds (`intest.InTest`)
-                    // unless the ForceBlockGCInTest failpoint forces the
-                    // retry; the forced-retry arm has no hook here and is
-                    // always false.
-                    if tidb_intest::IN_TEST {
+                    // As in `AdvancedSessionPool::with_force_block_gc_session`.
+                    if tidb_intest::IN_TEST && !force_block_gc_in_test() {
                         break;
                     }
                     if cancelled() {
@@ -923,6 +923,16 @@ impl<C: SessionContext + ?Sized + 'static> Drop for AdvancedSessionPool<C> {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// Go `WithForceBlockGCSession`'s `ForceBlockGCInTest`: keep retrying the
+/// registration in a test build.
+fn force_block_gc_in_test() -> bool {
+    let mut force = false;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/syssession/ForceBlockGCInTest", |value| {
+        force = value.bool();
+    });
+    force
 }
 
 #[cfg(test)]
@@ -1019,6 +1029,11 @@ mod tests {
         panic_register: AtomicBool,
         rollbacks: AtomicUsize,
         executor: Arc<NoopExecutor>,
+        /// Go's session manager map (`infosync.StoreInternalSession`): how
+        /// many stores it refuses first, as without a session manager.
+        store_refusals: AtomicUsize,
+        store_calls: AtomicUsize,
+        stored: AtomicBool,
     }
 
     impl MockContext {
@@ -1031,6 +1046,9 @@ mod tests {
                 panic_register: AtomicBool::new(false),
                 rollbacks: AtomicUsize::new(0),
                 executor: Arc::new(NoopExecutor::default()),
+                store_refusals: AtomicUsize::new(0),
+                store_calls: AtomicUsize::new(0),
+                stored: AtomicBool::new(false),
             }
         }
     }
@@ -1072,13 +1090,39 @@ mod tests {
         }
 
         fn contains_internal_session(&self) -> bool {
-            self.registered.load(Ordering::SeqCst)
+            self.stored.load(Ordering::SeqCst)
         }
 
         fn store_internal_session(&self) -> bool {
-            self.registered.store(true, Ordering::SeqCst);
+            self.store_calls.fetch_add(1, Ordering::SeqCst);
+            if self.store_refusals.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok() {
+                return false;
+            }
+            self.stored.store(true, Ordering::SeqCst);
             true
         }
+    }
+
+    /// Go `ForceBlockGCInTest` (TestStatusPortBlockGC): a test build gives up
+    /// a refused registration at once, unless the failpoint makes
+    /// `WithForceBlockGCSession` retry until the session manager takes it.
+    #[test]
+    fn force_block_gc_in_test_retries_the_registration() {
+        assert!(tidb_intest::IN_TEST, "the loop only breaks in a test build");
+        let run = |refusals: usize| {
+            let context = Arc::new(MockContext::new());
+            context.store_refusals.store(refusals, Ordering::SeqCst);
+            let factory_context = Arc::clone(&context);
+            let pool = AdvancedSessionPool::new(1, move || Ok(Arc::clone(&factory_context) as Arc<dyn SessionContext>));
+            pool.with_force_block_gc_session(&|| false, |_| Ok(())).unwrap();
+            context.store_calls.load(Ordering::SeqCst)
+        };
+        assert_eq!(run(2), 1);
+        let _guard = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/session/syssession/ForceBlockGCInTest",
+            "return(true)",
+        );
+        assert_eq!(run(2), 3);
     }
 
     #[test]

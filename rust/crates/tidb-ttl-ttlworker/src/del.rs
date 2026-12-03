@@ -265,8 +265,10 @@ impl TtlDeleteTask {
             let sql_start = Instant::now();
             let (_, need_retry, err) = se.execute_sql_with_check(ctx, tracer, &sql);
             let sql_interval = sql_start.elapsed();
-            if let Some(err) = err {
+            if let Some(mut err) = err {
                 DELETE_ERROR_DURATION.observe(sql_interval.as_secs_f64());
+                // Go calls it after the warning; the warning takes the error.
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ttl/ttlworker/getTTLDeleteError", &mut err);
                 let mut fields = self.task_log_fields();
                 fields.push(field("error", err));
                 fields.push(field("SQL", sql));

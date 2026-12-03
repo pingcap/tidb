@@ -15,3 +15,6 @@ workspace = true
 chrono.workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

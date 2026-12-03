@@ -11,6 +11,7 @@ description = "Go pkg/resourcegroup/runaway: runaway query checker, watch list a
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 chrono.workspace = true
 tikv-client.workspace = true
 tidb-ast = { path = "../tidb-ast" }
@@ -24,9 +25,11 @@ tidb-proto = { path = "../tidb-proto" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-ttl = { path = "../tidb-ttl" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-resolve = { path = "../tidb-resolve" }

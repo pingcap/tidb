@@ -42,25 +42,24 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use prost::Message as _;
 
 use crate::query_transport::{QueryOperation, QueryTransport};
-use tidb_txnkv::QueryResponseError;
-use tidb_txnkv::QueryResultSubset;
-use tidb_txnkv::CancelHandle;
+use tidb_kv::QueryResponseError;
+use tidb_kv::QueryResultSubset;
+use tidb_kv::CancelHandle;
 use crate::copr_cache::CoprCache;
 use crate::region_task::RegionTaskEpoch;
 use crate::region_task::RegionTaskPeer;
 use crate::region_task::RegionTaskTopology;
 use crate::response_channel::ResponseChannelEvent;
-use tidb_txnkv::TransportRequest;
+use tidb_kv::TransportRequest;
 use crate::cop_store::{CopBackoffer, NativeCopSend, NativeCopStore};
-use tidb_txnkv::lock::SnapshotLockSet;
-use tidb_txnkv::UnaryCallContext;
+use tidb_kv::lock::SnapshotLockSet;
 
+use super::tikv_rpc_contract::{build_tikv_unary_context, classify_tikv_unary_response};
 use super::{
-    build_tikv_unary_request, decode_tikv_unary_response, BatchedRemain, BatchedRemainCause,
-    CopPagingState, CopReadTaskError, CopReadTaskResponse, CopReadTaskRuntime, CopRuntimeConfig,
+    BatchedRemain, BatchedRemainCause, CopPagingState, CopReadTaskError, CopReadTaskResponse,
+    CopReadTaskRuntime, CopRuntimeConfig,
 };
 
 /// Why a read stopped: the task state machine's own errors keep their type,
@@ -68,9 +67,8 @@ use super::{
 #[derive(Debug)]
 enum NativeCopError {
     Task(CopReadTaskError),
+    /// client-go's error, `CheckVisibility`'s included.
     Client(tikv_client::Error),
-    /// Go `copIterator.Next`'s `CheckVisibility` failure.
-    Visibility(tidb_txnkv::VisibilityError),
     /// A TiDB error raised on the request path (the runaway checker's).
     Terror(tidb_terror::TerrorError),
     Other(String),
@@ -127,39 +125,22 @@ impl From<NativeCopError> for QueryResponseError {
                     message: cop_other_error(&error).unwrap_or_default().to_owned(),
                 }
             }
-            // Go `ToTiDBErr`: an exhausted backoff is its class's storage error.
+            // Go `handleTaskOnce`: `derr.ToTiDBErr(err)` of every send error.
             NativeCopError::Client(error) => {
-                match tidb_store_driver_error::backoff::client_backoff_terminal(&error) {
-                    Some(kind) => {
-                        let source =
-                            tidb_txnkv::StorageDriverError::from_backoff(kind, &error.to_string());
-                        match tidb_store_driver_error::driver_error::to_tidb_driver_error(&source) {
-                            tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted) => Self::Sql {
-                                code: u16::try_from(converted.code().value())
-                                    .expect("registered storage error fits the MySQL protocol"),
-                                // The client reads Go's `terror.ToSQLError`
-                                // message (`GetMsg()`), not `Error()`'s
-                                // `[class:code]` form.
-                                message: converted.message().to_owned(),
-                            },
-                            other => Self::Source(other.to_string()),
-                        }
-                    }
-                    None => Self::Source(error.to_string()),
+                match tidb_store_driver_error::driver_error::to_tidb_err(&error) {
+                    tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted) => Self::Sql {
+                        code: u16::try_from(converted.code().value())
+                            .expect("registered storage error fits the MySQL protocol"),
+                        // The client reads Go's `terror.ToSQLError`
+                        // message (`GetMsg()`), not `Error()`'s
+                        // `[class:code]` form.
+                        message: converted.message().to_owned(),
+                    },
+                    _ => Self::Source(error.to_string()),
                 }
             }
             // Go `kvStore.CheckVisibility` -> `ToTiDBErr`: `ErrTxnAbortedByGC`
             // (9006) or `ErrPDServerTimeout`.
-            NativeCopError::Visibility(error) => {
-                match tidb_store_driver_error::driver_error::to_tidb_driver_error(&error.into_storage_driver_error()) {
-                    tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted) => Self::Sql {
-                        code: u16::try_from(converted.code().value())
-                            .expect("registered storage error fits the MySQL protocol"),
-                        message: converted.message().to_owned(),
-                    },
-                    other => Self::Source(other.to_string()),
-                }
-            }
             NativeCopError::Terror(error) => Self::Sql {
                 code: u16::try_from(error.code().value()).expect("registered TiDB error fits the MySQL protocol"),
                 message: error.message().to_owned(),
@@ -169,9 +150,6 @@ impl From<NativeCopError> for QueryResponseError {
     }
 }
 
-/// Go `copNextMaxBackoff`: a task's backoff budget, shared by its sends,
-/// its region-miss rebuilds and its lock resolution.
-const COP_NEXT_MAX_BACKOFF_MS: u64 = 20_000;
 
 /// Go `maxExceedsBoundRetries`: rebuilds without buckets after a
 /// bucket-less task still met "Request range exceeds bound".
@@ -179,13 +157,14 @@ const MAX_EXCEEDS_BOUND_RETRIES: u32 = 3;
 
 /// Go `buildCopTasks`' locations: the regions covering `ranges`, as task
 /// topology.
-fn locate<S: NativeCopStore + ?Sized>(
+fn locate<'a, S: NativeCopStore + ?Sized>(
     store: &S,
-    ranges: &[(Vec<u8>, Vec<u8>)],
-    kv_context: &tidb_txnkv::StatementKvContext,
+    ranges: impl Iterator<Item = &'a tidb_kv::KeyRange> + Send,
+    kv_context: &tidb_kv::StatementKvContext,
 ) -> Result<Vec<RegionTaskTopology>, tikv_client::Error> {
+    let mut bounds = ranges.map(|range| (range.start_key.as_slice(), range.end_key.as_slice()));
     Ok(store
-        .locate(ranges, kv_context)?
+        .locate(&mut bounds, kv_context)?
         .iter()
         .map(region_topology)
         .collect())
@@ -287,10 +266,10 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         let metadata = request.metadata_for_send().map_err(|e| format!("{e:?}"))?;
         let supported = match operation {
             QueryOperation::Select | QueryOperation::SelectWithRuntimeStats => {
-                metadata.request_type == tidb_txnkv::RequestType::Dag
+                metadata.request_type == tidb_kv::RequestType::Dag
             }
-            QueryOperation::Analyze => metadata.request_type == tidb_txnkv::RequestType::Analyze,
-            QueryOperation::Checksum => metadata.request_type == tidb_txnkv::RequestType::Checksum,
+            QueryOperation::Analyze => metadata.request_type == tidb_kv::RequestType::Analyze,
+            QueryOperation::Checksum => metadata.request_type == tidb_kv::RequestType::Checksum,
         };
         if !supported {
             return Err(format!(
@@ -301,12 +280,9 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         // Each task source answers its own tasks in order; the worker pool
         // above it keeps or relaxes the order across tasks.
         let mut coordinator_metadata = metadata.clone();
-        // Go `CopClient.Send`: `if !checkStoreBatchCopr(req) {
-        // req.StoreBatchSize = 0 }`, over the request's own order, before
-        // the tasks are built.
-        if !super::cop_read_task_runtime::check_store_batch_copr(metadata) {
-            coordinator_metadata.store_batch_size = 0;
-        }
+        // Go `BuildCopIterator`, over the request's own order, before the
+        // tasks are built.
+        super::cop_read_task_runtime::build_cop_iterator_request(&mut coordinator_metadata);
         coordinator_metadata.keep_order = true;
         CopPagingState::validate_read_request(&coordinator_metadata)
             .map_err(|e| format!("{e:?}"))?;
@@ -318,7 +294,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         let build_cop_tasks = tidb_tracing::start_thread_region("copr.buildCopTasks");
         let build_started = std::time::Instant::now();
         let topology =
-            locate(self.store.as_ref(), &ranges, &kv_context).map_err(|error| error.to_string())?;
+            locate(self.store.as_ref(), ranges.iter(), &kv_context).map_err(|error| error.to_string())?;
         let cache = match self.config.shared_cache.clone() {
             Some(cache) => Some(cache),
             None => CoprCache::from_optional_config(self.config.cache.as_ref())
@@ -345,19 +321,18 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             }
             active_attempts.insert(task.task_id, attempt_id);
         }
-        // Go's copIterator over no task answers no data.
-        let timeout = if metadata.tikv_client_read_timeout_ms > 0 {
-            Duration::from_millis(metadata.tikv_client_read_timeout_ms)
-        } else {
-            self.config.default_timeout
-        };
+        // Go `CoprReqTimeout`; a task carrying `tikvClientReadTimeout` waits
+        // that instead (`handleTaskOnce`).
+        let timeout = self.config.default_timeout;
         let bound_at = request.bound_at().map_err(|e| format!("{e:?}"))?;
         let query_deadline = (metadata.max_execution_time_ms > 0)
             .then(|| bound_at + Duration::from_millis(metadata.max_execution_time_ms));
-        let call = UnaryCallContext::with_optional_deadline(
-            query_deadline,
-            cancellation.unary_cancellation(),
-        );
+        // Go copr's `ctx`: the request scope, bounded by the query deadline
+        // when the statement has one.
+        let call = match query_deadline {
+            Some(deadline) => tidb_gocontext::Context::with_deadline(&cancellation.context(), deadline).0,
+            None => cancellation.context(),
+        };
         // Go's copr workers inherit `distsql.Select`'s ctx and its span.
         let trace_parent = tidb_tracing::current_span();
         let source = NativeCopResponse {
@@ -374,6 +349,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             timeout,
             metadata: Arc::new(metadata),
             runtime,
+            response_charge: 0,
             logical_order,
             active_attempts,
             logical_index: 0,
@@ -382,9 +358,10 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             exceeds_bound: BTreeMap::new(),
             snapshot_locks: Arc::default(),
             build_task_elapsed,
+            kv_client_stats: None,
         };
         // Go's `copIteratorWorker`s run on the query worker runtime.
-        tidb_txnkv::rpc::query_worker_runtime()?;
+        tidb_kv::rpc::query_worker_runtime()?;
         Ok(Some(super::CopIterator::new(
             source,
             Some(super::cop_iterator::start_concurrent::<NativeCopResponse<S>>),
@@ -396,7 +373,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
 
 /// The request's key ranges, one partition (Go's coprocessor does not
 /// accept partitioned ranges on this path either).
-fn request_ranges(metadata: &tidb_txnkv::KvRequestMetadata) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+fn request_ranges(metadata: &tidb_kv::KvRequestMetadata) -> Result<&[tidb_kv::KeyRange], String> {
     let ranges = metadata
         .key_ranges
         .as_ref()
@@ -404,41 +381,41 @@ fn request_ranges(metadata: &tidb_txnkv::KvRequestMetadata) -> Result<Vec<(Vec<u
     if !ranges.is_non_partitioned() || ranges.partitions().len() != 1 {
         return Err("partitioned_ranges".to_owned());
     }
-    let ranges = ranges
-        .partitions()
-        .first()
-        .ok_or_else(|| "missing_ranges".to_owned())?;
-    Ok(ranges
-        .iter()
-        .map(|range| {
-            (
-                Vec::from(range.start_key.clone()),
-                Vec::from(range.end_key.clone()),
-            )
-        })
-        .collect())
+    Ok(ranges.first_partition_ranges())
+}
+
+/// Go `requestLockHints`: the lock hints carried by the RPC that produced a
+/// response. The main response and its batched children share the
+/// ignored-hint backoff state.
+struct RequestLockHints {
+    resolved: Vec<u64>,
+    committed: Vec<u64>,
+    backed_off_for_ignored_lock_hint: bool,
 }
 
 /// One coprocessor read's response owner (Go `copIterator`).
 pub struct NativeCopResponse<S: ?Sized> {
     store: Arc<S>,
     cluster_id: u64,
-    trace: Option<tidb_txnkv::TraceInfo>,
+    trace: Option<tidb_kv::TraceInfo>,
     /// A traced statement's `distsql.Select` span: Go's copr workers run
     /// with its ctx, and each task's backoffer takes it as its `bo.ctx`, so
     /// the client spans of the request's sends report under it.
     trace_parent: Option<tidb_tracing::Span>,
     event_callback: Option<tidb_trxevents::EventCallback>,
     cancellation: Arc<CancelHandle>,
-    call: UnaryCallContext,
-    rpc_interceptor: tidb_txnkv::RpcInterceptorOption,
+    call: tidb_gocontext::Context,
+    rpc_interceptor: tidb_kv::RpcInterceptorOption,
     /// Go `bo.GetCtx()`'s statement values: the `RUDetails` and
     /// `ExecDetails` charged for every send and lock resolution of the read.
-    kv_context: tidb_txnkv::StatementKvContext,
+    kv_context: tidb_kv::StatementKvContext,
     variables: Option<Arc<tikv_client::Variables>>,
     timeout: Duration,
-    metadata: Arc<tidb_txnkv::KvRequestMetadata>,
+    metadata: Arc<tidb_kv::KvRequestMetadata>,
     runtime: CopReadTaskRuntime,
+    /// What `checkRespOOM` charged for the responses this source returned
+    /// and its consumer has not yet released.
+    response_charge: i64,
     logical_order: Vec<u64>,
     active_attempts: BTreeMap<u64, u64>,
     logical_index: usize,
@@ -454,6 +431,10 @@ pub struct NativeCopResponse<S: ?Sized> {
     snapshot_locks: Arc<std::sync::Mutex<SnapshotLockSet>>,
     /// Go `copIterator.buildTaskElapsed`.
     build_task_elapsed: Duration,
+    /// Go `worker.kvclient.Stats`: made for a send when absent and taken
+    /// only when a response is collected, so a task's region-error and lock
+    /// retries add their RPCs to the stats of the response that answers it.
+    kv_client_stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
 }
 
 impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
@@ -470,12 +451,8 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.closed = true;
-                Err(
-                    NativeCopError::Visibility(tidb_txnkv::VisibilityError::from_client_error(
-                        error,
-                    ))
-                    .into(),
-                )
+                // Go `copIterator.Next`: `derr.ToTiDBErr` of the check's error.
+                Err(NativeCopError::Client(error).into())
             }
         }
     }
@@ -484,7 +461,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         if self.closed || self.cancellation.is_cancelled() {
             return Err("query cancelled by caller".to_owned().into());
         }
-        if self.call.timeout().is_zero() {
+        if tidb_kv::rpc::time_until_deadline(&self.call).is_zero() {
             return Err("query deadline exceeded".to_owned().into());
         }
         Ok(())
@@ -513,8 +490,8 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             // the statement ctx, whose `ExecDetails` its sleeps charge and
             // whose `TxnStartKey` its `retry later` lines report.
             let backoffer =
-                tidb_txnkv::rpc::trace::build_in_ctx(trace_parent, statement_ctx, || {
-                    new_cop_backoffer(variables)
+                tidb_kv::rpc::trace::build_in_ctx(trace_parent, statement_ctx, || {
+                    crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, variables)
                     .with_rpc_interceptor(interceptors)
                 });
             Arc::new(tokio::sync::Mutex::new(backoffer))
@@ -533,44 +510,65 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             .map(|span| tidb_tracing::with_thread_span(Some(span)));
         self.check_active()?;
         let prepared = self.runtime.activate_attempt(attempt_id)?;
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/handleTaskOnceError").is_some_and(|value| value.bool()) {
+            return Err(NativeCopError::Other("mock handleTaskOnce error".to_owned()));
+        }
         let task = prepared.task();
+        // Go `handleTaskOnce`: `CoprReqTimeout`, or the task's
+        // `tikvClientReadTimeout`.
+        let timeout = if task.tikv_client_read_timeout_ms > 0 {
+            Duration::from_millis(task.tikv_client_read_timeout_ms)
+        } else {
+            self.timeout
+        };
         let epoch = task
             .region_epoch
             .ok_or_else(|| "prepared task has no region epoch".to_owned())?;
         let region = (task.region_id, epoch.conf_ver, epoch.version);
-        let predicted_read_bytes = self
-            .runtime
+        self.runtime
             .task_predicted_read_bytes(logical_task_id)
             .ok_or_else(|| "active task has no read-byte prediction".to_owned())?;
-        let mut request = build_tikv_unary_request(
+        let mut context = build_tikv_unary_context(
             &prepared,
             &self.metadata,
-            predicted_read_bytes,
             self.trace.as_ref(),
             self.cluster_id,
         );
+        if let Some(millis) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/sleepCoprRequest") {
+            std::thread::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64));
+        }
         // Go `handleTaskOnce`: `RunawayChecker.BeforeCopRequest(req)`.
         if let Some(checker) = &self.metadata.runaway_checker {
-            checker.before_cop_request(&mut request.context).map_err(NativeCopError::Terror)?;
+            checker
+                .before_cop_request(&mut context)
+                .map_err(NativeCopError::Terror)?;
         }
         // Go `ClientHelper.SendReqCtx` stamps both lock sets on every send.
         self.snapshot_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .stamp(&mut request.context);
-        let mut wire = tidb_proto::CoprocessorRequest::decode(request.encoded_request.as_slice())
-            .map_err(|error| error.to_string())?;
-        wire.context = Some(request.context.clone());
+            .stamp(&mut context);
+        // Go `handleTaskOnce` without a `RequestAttemptLimiter`:
+        // `failpoint.InjectCall("onBeforeSendReqCtx", req)`.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx").is_some() {
+            let mut req = prepared.request().to_proto();
+            req.context = Some(context.clone());
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx", &mut req);
+        }
         let backoffer = self.backoffer(logical_task_id);
         // Go `handleTaskOnce`: `worker.kvclient.Stats` collects the task's
         // physical RPCs and `costTime` is the send's wall time.
-        let req_stats = Arc::new(tikv_client::RegionRequestRuntimeStats::new());
+        let req_stats = Arc::clone(
+            self.kv_client_stats
+                .get_or_insert_with(|| Arc::new(tikv_client::RegionRequestRuntimeStats::new())),
+        );
         let send_started = std::time::Instant::now();
-        let sent = self.store.send(
+        let sent = self.store.send_prepared(
             &backoffer,
-            &wire.encode_to_vec(),
+            prepared.request(),
+            &context,
             region,
-            self.timeout.min(self.call.timeout()),
+            timeout.min(tidb_kv::rpc::time_until_deadline(&self.call)),
             &self.kv_context,
             Some(Arc::clone(&req_stats)),
         );
@@ -583,8 +581,13 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             (sent, _) => sent?,
         };
         let cost_time = send_started.elapsed();
-        let (encoded, address) = match sent {
-            NativeCopSend::Response(encoded, address) => (encoded, address.unwrap_or_default()),
+        let mut lock_hints = RequestLockHints {
+            resolved: context.resolved_locks.clone(),
+            committed: context.committed_locks.clone(),
+            backed_off_for_ignored_lock_hint: false,
+        };
+        let (response, address) = match sent {
+            NativeCopSend::Response(response, address) => (response, address.unwrap_or_default()),
             NativeCopSend::RegionError(error) => {
                 // No response reached the store: every batched child remains
                 // (Go `handleBatchRemainsOnErr` with an empty response).
@@ -597,13 +600,13 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 return self.schedule_batched_remains(
                     logical_task_id,
                     &backoffer,
-                    &request.context,
+                    &mut lock_hints,
+                    &context,
                     remains,
                 );
             }
         };
-        let response =
-            decode_tikv_unary_response(encoded.as_slice()).map_err(|error| error.to_string())?;
+        let response = classify_tikv_unary_response(response);
         // Go `copStats.ScanDetail.ProcessedKeys` of this response.
         let processed_keys = response
             .response_ref()
@@ -620,7 +623,8 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             logical_task_id,
             attempt_id,
             &backoffer,
-            &request.context,
+            &mut lock_hints,
+            &context,
             region,
             address,
             response,
@@ -635,7 +639,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 return Err(NativeCopError::Terror(runaway));
             }
         }
-        self.schedule_batched_remains(logical_task_id, &backoffer, &request.context, remains)
+        self.schedule_batched_remains(logical_task_id, &backoffer, &mut lock_hints, &context, remains)
     }
 
     /// Go `handleCopResponse` for the task's own response.
@@ -645,6 +649,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         logical_task_id: u64,
         attempt_id: u64,
         backoffer: &CopBackoffer,
+        lock_hints: &mut RequestLockHints,
         context: &tidb_proto::KvrpcContext,
         region: (u64, u64, u64),
         address: String,
@@ -656,7 +661,14 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             return self.rebuild_after_region_error(logical_task_id, attempt_id, backoffer, error);
         }
         if let Some(lock) = response.locked_ref().cloned() {
-            return self.retry_after_lock(logical_task_id, attempt_id, backoffer, context, &lock);
+            return self.retry_after_lock(
+                logical_task_id,
+                attempt_id,
+                backoffer,
+                lock_hints,
+                context,
+                &lock,
+            );
         }
         // Go `handleCopResponse`: stale bucket metadata can send ranges past
         // the region's bounds; TiKV answers this other error, and the task
@@ -675,23 +687,37 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             );
         }
         let process_time_nanos = response.process_time_nanos();
-        let mut collect_cop_runtime_stats = response.collect_cop_runtime_stats(&address);
-        collect_cop_runtime_stats.resp_time = cost_time;
-        collect_cop_runtime_stats.request_rpc_stats_present = req_stats.rpc_type_count() > 0;
-        collect_cop_runtime_stats.req_stats = Some(tidb_txnkv::RequestStatsSample(req_stats));
-        // Go `collectKVClientRuntimeStats`: the task's backoffs, when it made
-        // any.
-        {
-            let backoffer = backoffer.try_lock().expect("the task's backoffer is free between sends");
-            if !backoffer.times_by_type().is_empty() {
-                collect_cop_runtime_stats.collect_backoff(&backoffer);
-            }
-        }
+        // Go `collectKVClientRuntimeStats`: `worker.kvclient.Stats = nil`.
+        self.kv_client_stats = None;
+        // Go `handleCollectExecutionInfo`: only an iterator built under
+        // `EnableCollectExecutionInfo` (`it.stats`) collects.
+        let collect_cop_runtime_stats = tidb_config::config_tree::config::get_global_config()
+            .instance
+            .enable_collect_execution_info
+            .load()
+            .then(|| {
+                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/disable-collect-execution")
+                    .is_some_and(|val| val.bool())
+                {
+                    panic!("shouldn't reachable");
+                }
+                let mut collect_cop_runtime_stats = response.collect_cop_runtime_stats(&address);
+                collect_cop_runtime_stats.resp_time = cost_time;
+                collect_cop_runtime_stats.request_rpc_stats_present = req_stats.rpc_type_count() > 0;
+                collect_cop_runtime_stats.req_stats = Some(tidb_kv::RequestStatsSample(req_stats));
+                // Go `collectKVClientRuntimeStats`: the task's backoffs, when
+                // it made any.
+                let backoffer = backoffer.try_lock().expect("the task's backoffer is free between sends");
+                if !backoffer.times_by_type().is_empty() {
+                    collect_cop_runtime_stats.collect_backoff(&backoffer);
+                }
+                collect_cop_runtime_stats
+            });
         let accepted = self.runtime.accept_response_with_runtime(
             attempt_id,
             response,
             process_time_nanos,
-            Some(collect_cop_runtime_stats),
+            collect_cop_runtime_stats,
             observation_time(),
         )?;
         if let Some(update) = accepted.buckets_update {
@@ -725,13 +751,8 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         let failed = self.runtime.consume_region_error(attempt_id)?;
         self.store.backoff_region_miss(backoffer, error)?;
         self.check_active()?;
-        let ranges: Vec<_> = self
-            .runtime
-            .retry_ranges_from(&failed)?
-            .into_iter()
-            .map(|range| (Vec::from(range.start_key), Vec::from(range.end_key)))
-            .collect();
-        let topology = locate(self.store.as_ref(), &ranges, &self.kv_context)?;
+        let ranges = self.runtime.retry_ranges_from(&failed)?;
+        let topology = locate(self.store.as_ref(), ranges.iter(), &self.kv_context)?;
         let replacement = self.runtime.rebuild_region_attempts(failed, &topology)?;
         if replacement.logical_task_ids.len() != replacement.active_attempt_ids.len()
             || replacement.logical_task_ids.first() != Some(&logical_task_id)
@@ -796,14 +817,9 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             ),
         )?;
         self.check_active()?;
-        let ranges: Vec<_> = self
-            .runtime
-            .retry_ranges_from(&failed)?
-            .into_iter()
-            .map(|range| (Vec::from(range.start_key), Vec::from(range.end_key)))
-            .collect();
+        let ranges = self.runtime.retry_ranges_from(&failed)?;
         // Go `buildCopTasks` with `skipBuckets`: split by region only.
-        let topology: Vec<_> = locate(self.store.as_ref(), &ranges, &self.kv_context)?
+        let topology: Vec<_> = locate(self.store.as_ref(), ranges.iter(), &self.kv_context)?
             .into_iter()
             .map(|mut region| {
                 region.bucket_keys.clear();
@@ -847,10 +863,11 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         logical_task_id: u64,
         attempt_id: u64,
         backoffer: &CopBackoffer,
+        lock_hints: &mut RequestLockHints,
         context: &tidb_proto::KvrpcContext,
         lock: &tidb_proto::KvrpcLockInfo,
     ) -> Result<(), NativeCopError> {
-        self.handle_lock_err(backoffer, context, lock)?;
+        self.handle_lock_err(backoffer, lock_hints, context, lock)?;
         let failed = self.runtime.consume_failed_attempt(attempt_id)?;
         let replacement = self.runtime.retry_transport_attempt(failed)?;
         match (
@@ -873,6 +890,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     fn handle_lock_err(
         &mut self,
         backoffer: &CopBackoffer,
+        lock_hints: &mut RequestLockHints,
         context: &tidb_proto::KvrpcContext,
         lock: &tidb_proto::KvrpcLockInfo,
     ) -> Result<(), NativeCopError> {
@@ -883,13 +901,40 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 },
             ))));
         }
+        let locks = if lock.shared_lock_infos.is_empty() {
+            vec![lock.clone()]
+        } else {
+            lock.shared_lock_infos.clone()
+        };
+        // Cop workers share lock sets that may have changed after this RPC
+        // was sent. Pass this request's hints only until the first
+        // ignored-hint backoff, so children from one response cannot exhaust
+        // the budget before a retry.
+        let lock_hints_in_request = if lock_hints.backed_off_for_ignored_lock_hint {
+            tikv_client::txnkv::txnlock::LockHintsInRequest::default()
+        } else {
+            tikv_client::txnkv::txnlock::LockHintsInRequest::new(
+                &lock_hints.resolved,
+                &lock_hints.committed,
+            )
+        };
         let recovered = self.store.resolve_lock(
             backoffer,
             context,
-            lock,
+            locks.clone(),
+            lock_hints_in_request.clone(),
             self.metadata.start_ts,
             &self.kv_context,
         )?;
+        // A successful resolver call has backed off if any lock matched its
+        // hints. Unhinted locks must leave that backoff available for later
+        // children.
+        if locks.iter().any(|lock| {
+            lock_hints_in_request.resolved.contains(&lock.lock_version)
+                || lock_hints_in_request.committed.contains(&lock.lock_version)
+        }) {
+            lock_hints.backed_off_for_ignored_lock_hint = true;
+        }
         self.snapshot_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -910,6 +955,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         &mut self,
         parent_logical_task_id: u64,
         backoffer: &CopBackoffer,
+        lock_hints: &mut RequestLockHints,
         context: &tidb_proto::KvrpcContext,
         remains: Vec<BatchedRemain>,
     ) -> Result<(), NativeCopError> {
@@ -921,22 +967,11 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             match remain.cause {
                 BatchedRemainCause::RegionError(error) => {
                     self.store.backoff_region_miss(backoffer, error)?;
-                    let ranges: Vec<_> = remain
-                        .task
-                        .ranges
-                        .iter()
-                        .map(|range| {
-                            (
-                                Vec::from(range.start_key.clone()),
-                                Vec::from(range.end_key.clone()),
-                            )
-                        })
-                        .collect();
-                    let topology = locate(self.store.as_ref(), &ranges, &self.kv_context)?;
+                    let topology = locate(self.store.as_ref(), remain.task.ranges.iter(), &self.kv_context)?;
                     tasks.extend(self.runtime.child_retry_tasks(&remain.task, &topology)?);
                 }
                 BatchedRemainCause::Locked(lock) => {
-                    self.handle_lock_err(backoffer, context, &lock)?;
+                    self.handle_lock_err(backoffer, lock_hints, context, &lock)?;
                     tasks.push(remain.task);
                 }
                 BatchedRemainCause::Unanswered => tasks.push(remain.task),
@@ -966,7 +1001,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     }
 }
 
-impl<S: NativeCopStore + ?Sized> tidb_txnkv::Response for NativeCopResponse<S> {
+impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         loop {
             if self.closed {
@@ -976,7 +1011,11 @@ impl<S: NativeCopStore + ?Sized> tidb_txnkv::Response for NativeCopResponse<S> {
                 self.closed = true;
                 return Ok(None);
             };
-            match self.runtime.next_response(logical_task_id) {
+            let event = self.runtime.next_response(logical_task_id).map(|(event, charge)| {
+                self.response_charge += charge;
+                event
+            });
+            match event {
                 Some(ResponseChannelEvent::Result(data)) => {
                     self.check_visibility()?;
                     return Ok(Some(QueryResultSubset {
@@ -1032,7 +1071,7 @@ impl<S: NativeCopStore + ?Sized> tidb_txnkv::Response for NativeCopResponse<S> {
     /// Go `copClient.Send`'s concurrency: the request's, capped by the task
     /// count and by the tasks that are not small, with the extra workers the
     /// small tasks get (`smallTaskConcurrency`).
-    fn cop_info(&self) -> Option<tidb_txnkv::CopInfo> {
+    fn cop_info(&self) -> Option<tidb_kv::CopInfo> {
         let tasks = self.logical_order.len();
         let use_row_hints = opt_row_hint(self.metadata.request_source.internal);
         let small = if use_row_hints {
@@ -1042,7 +1081,7 @@ impl<S: NativeCopStore + ?Sized> tidb_txnkv::Response for NativeCopResponse<S> {
         };
         let mut extra = crate::region_task::RegionTaskEnvelope::small_concurrency(
             small,
-            tidb_txnkv::rpc::go_max_procs(),
+            tidb_kv::rpc::go_max_procs(),
         );
         let mut concurrency = usize::try_from(self.metadata.concurrency)
             .unwrap_or(1)
@@ -1051,23 +1090,25 @@ impl<S: NativeCopStore + ?Sized> tidb_txnkv::Response for NativeCopResponse<S> {
             concurrency = tasks - small.min(tasks);
         }
         concurrency = concurrency.max(1);
-        // A read the runaway checker cooled down runs slowly.
-        if self.cooled_down() {
+        // issue56916 is about the cooldown of the runaway checker may block
+        // the SQL execution. A read the runaway checker cooled down runs
+        // slowly.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/issue56916").is_some() || self.cooled_down() {
             concurrency = 1;
             extra = 0;
         }
         if self.metadata.keep_order {
             extra = extra.min(20);
         }
-        Some(tidb_txnkv::CopInfo {
+        Some(tidb_kv::CopInfo {
             concurrency,
             extra_concurrency: extra,
             build_task_elapsed: self.build_task_elapsed,
-            ..tidb_txnkv::CopInfo::default()
+            ..tidb_kv::CopInfo::default()
         })
     }
 
-    fn store_batch_counts(&self) -> Option<Arc<tidb_txnkv::StoreBatchCounts>> {
+    fn store_batch_counts(&self) -> Option<Arc<tidb_kv::StoreBatchCounts>> {
         Some(self.runtime.store_batch_counts())
     }
 }
@@ -1085,7 +1126,15 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
 
 impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCopResponse<S> {
     fn try_next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
-        tidb_txnkv::Response::next(self)
+        tidb_kv::Response::next(self)
+    }
+
+    fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
+        self.metadata.mem_tracker.clone()
+    }
+
+    fn take_response_charge(&mut self) -> i64 {
+        std::mem::take(&mut self.response_charge)
     }
 
     fn task_count(&self) -> usize {
@@ -1096,8 +1145,12 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCo
         !self.closed && self.logical_index < self.logical_order.len()
     }
 
-    fn call(&self) -> UnaryCallContext {
+    fn call(&self) -> tidb_gocontext::Context {
         self.call.clone()
+    }
+
+    fn cancel_scope(&self) -> Arc<CancelHandle> {
+        Arc::clone(&self.cancellation)
     }
 
     fn use_task_worker(&mut self) {}
@@ -1129,17 +1182,13 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
 
     fn start_worker(&mut self) {}
 
-    /// Go `copIterator.open`: one source per task for the worker pool, unless
-    /// one worker would take them all in order anyway.
+    /// Go `copIterator.open`: one source per task for the worker pool, even
+    /// for one worker -- each task retires on its own, which is where the
+    /// rate-limit action destroys a send token (`destroyTokenIfNeeded`).
     fn into_tasks(mut self) -> Vec<Self> {
         // Go's copIterator over no task has no worker to feed.
         if self.logical_order.is_empty() {
             return Vec::new();
-        }
-        if self.metadata.concurrency <= 1
-            && (self.metadata.request_source.internal || !self.runtime.has_small_tasks())
-        {
-            return vec![self];
         }
         self.runtime
             .take_tasks()
@@ -1158,6 +1207,7 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
                 timeout: self.timeout,
                 metadata: Arc::clone(&self.metadata),
                 runtime,
+                response_charge: 0,
                 logical_order: vec![logical_task_id],
                 active_attempts: self
                     .active_attempts
@@ -1176,6 +1226,7 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
                     .collect(),
                 snapshot_locks: Arc::clone(&self.snapshot_locks),
                 build_task_elapsed: self.build_task_elapsed,
+                kv_client_stats: None,
             })
             .collect()
     }
@@ -1184,7 +1235,7 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
 #[cfg(test)]
 mod tests {
     use super::NativeCopError;
-    use tidb_txnkv::QueryResponseError;
+    use tidb_kv::QueryResponseError;
 
     /// Go `ToTiDBErr`: a read whose region-miss budget ran out fails with
     /// `ErrRegionUnavailable` (9005), and the task state machine's
@@ -1201,6 +1252,12 @@ mod tests {
             ),
             "{region_unavailable:?}"
         );
+        // Not a backoff sentinel: Go's `handleTaskOnce` still converts it
+        // (`ErrLockAcquireFailAndNoWaitSet`, 3572).
+        let no_wait = QueryResponseError::from(NativeCopError::Client(tikv_client::Error::Static(
+            tikv_client::error::StaticError::LockAcquireFailedNoWait,
+        )));
+        assert!(matches!(no_wait, QueryResponseError::Sql { code: 3572, .. }), "{no_wait:?}");
         let max_keys_read =
             QueryResponseError::from(NativeCopError::Task(super::CopReadTaskError::MaxKeysRead));
         assert!(
@@ -1214,12 +1271,10 @@ mod tests {
     /// text, a stale safe-point cache `ErrPDServerTimeout` (9001).
     #[test]
     fn visibility_failures_keep_gos_codes() {
-        let aborted = tidb_txnkv::VisibilityError::TxnAbortedByGc {
-            txn_start_ts: 449,
-            txn_safe_point: 450,
-        };
+        let cache = tikv_client::tikv::TxnSafePointCache::new(450, std::time::Instant::now());
+        let aborted = cache.check_visibility(449).unwrap_err();
         let expected = aborted.to_string();
-        let converted = QueryResponseError::from(NativeCopError::Visibility(aborted));
+        let converted = QueryResponseError::from(NativeCopError::Client(aborted));
         assert!(
             matches!(
                 &converted,
@@ -1227,9 +1282,10 @@ mod tests {
             ),
             "{converted:?}"
         );
-        let stale = QueryResponseError::from(NativeCopError::Visibility(
-            tidb_txnkv::VisibilityError::StaleGcStateCache,
-        ));
+        let stale = cache
+            .check_visibility_at(u64::MAX, std::time::Instant::now() + std::time::Duration::from_secs(100))
+            .unwrap_err();
+        let stale = QueryResponseError::from(NativeCopError::Client(stale));
         assert!(
             matches!(stale, QueryResponseError::Sql { code: 9001, .. }),
             "{stale:?}"
@@ -1237,16 +1293,6 @@ mod tests {
     }
 }
 
-/// Go `backoff.NewBackofferWithVars` on the coprocessor worker's request.
-fn new_cop_backoffer(
-    variables: Option<Arc<tikv_client::Variables>>,
-) -> tikv_client::tikv::Backoffer {
-    tikv_client::tikv::Backoffer::with_variables(
-        tikv_client::async_util::Cancellation::default(),
-        COP_NEXT_MAX_BACKOFF_MS,
-        variables.unwrap_or_else(|| Arc::new(tikv_client::Variables::default())),
-    )
-}
 #[cfg(test)]
 mod checksum_variables_tests {
     /// Go `ingestctrl.TestDoChecksumWithTikv` through `checksum.Executor.Execute`:
@@ -1256,17 +1302,17 @@ mod checksum_variables_tests {
         let mut variables = tikv_client::Variables::default();
         variables.backoff_weight = 30;
         let variables = std::sync::Arc::new(variables);
-        let request = tidb_txnkv::TransportRequest::new(
+        let request = tidb_kv::TransportRequest::new(
             Default::default(),
-            std::sync::Arc::new(tidb_txnkv::CancelHandle::default()),
+            std::sync::Arc::new(tidb_kv::CancelHandle::default()),
         )
         .with_variables(variables.clone());
-        let request = request.bind(tidb_txnkv::TransportBinding::new()).unwrap();
-        let backoffer = super::new_cop_backoffer(request.variables());
+        let request = request.bind(tidb_kv::TransportBinding::new()).unwrap();
+        let backoffer = crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, request.variables());
         assert!(std::sync::Arc::ptr_eq(backoffer.variables(), &variables));
         assert_eq!(backoffer.variables().backoff_weight, 30);
         assert_eq!(
-            super::new_cop_backoffer(None).variables().backoff_weight,
+            crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, None).variables().backoff_weight,
             tikv_client::Variables::default().backoff_weight
         );
     }
@@ -1279,4 +1325,305 @@ fn opt_row_hint(request_source_internal: bool) -> bool {
         return false;
     }
     tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/disableFixedRowCountHint").is_none()
+}
+
+/// Go `pkg/store/copr/coprocessor_test.go`'s ignored-lock-hint cases (Go
+/// master ead9d38239a), over a store that answers like Go's
+/// `ignoredLockHintCopClient` and resolves like client-go's
+/// `ResolveLocksWithOpts` for a read: a lock named in the request's hints
+/// costs one `txnLockFast` backoff (`backoffOnLockHintsInRequest`).
+#[cfg(test)]
+mod lock_hint_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use tidb_proto::{CoprocessorRequest, CoprocessorResponse, KvrpcLockInfo, StoreBatchTaskResponse};
+    use tidb_kv::lock::LockRecoveryResult;
+    use tidb_kv::{KeyRange, KvRequestMetadata, PartitionedKeyRanges, RequestType, StoreType};
+
+    /// Go `ignoredLockHintCopClient` plus client-go's lock resolver.
+    struct IgnoredLockHintCopStore {
+        committed_hint: bool,
+        parent_lock: Option<KvrpcLockInfo>,
+        child_locks: Vec<KvrpcLockInfo>,
+        /// Go `bo.GetBackoffTimes()["txnLockFast"]`.
+        lock_fast_backoffs: AtomicUsize,
+        /// Go `cleanedKeys`: the keys every resolve cleaned.
+        cleaned_keys: AtomicUsize,
+        sent: Mutex<Vec<CoprocessorRequest>>,
+    }
+
+    impl NativeCopStore for IgnoredLockHintCopStore {
+        fn cluster_id(&self) -> u64 {
+            0
+        }
+
+        fn locate<'a>(
+            &self,
+            _ranges: &mut (dyn Iterator<Item = (&'a [u8], &'a [u8])> + Send),
+            _kv_context: &tidb_kv::StatementKvContext,
+        ) -> Result<Vec<tikv_client::RegionWithLeader>, tikv_client::Error> {
+            unreachable!("the worker's tasks are built from a fixed topology")
+        }
+
+        fn send(
+            &self,
+            _backoffer: &CopBackoffer,
+            request: CoprocessorRequest,
+            _region: (u64, u64, u64),
+            _timeout: Duration,
+            _kv_context: &tidb_kv::StatementKvContext,
+            _stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
+        ) -> Result<NativeCopSend, tikv_client::Error> {
+            let response = CoprocessorResponse {
+                locked: self.parent_lock.clone(),
+                batch_responses: request
+                    .tasks
+                    .iter()
+                    .zip(&self.child_locks)
+                    .map(|(task, lock)| StoreBatchTaskResponse {
+                        task_id: task.task_id,
+                        locked: Some(lock.clone()),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            self.sent.lock().unwrap().push(request);
+            Ok(NativeCopSend::Response(response, None))
+        }
+
+        fn resolve_lock(
+            &self,
+            _backoffer: &CopBackoffer,
+            _context: &tidb_proto::KvrpcContext,
+            locks: Vec<KvrpcLockInfo>,
+            lock_hints_in_request: tikv_client::txnkv::txnlock::LockHintsInRequest,
+            _caller_start_ts: u64,
+            _kv_context: &tidb_kv::StatementKvContext,
+        ) -> Result<LockRecoveryResult, tikv_client::Error> {
+            // client-go `backoffOnLockHintsInRequest` (`ForRead`).
+            if locks.iter().any(|lock| {
+                lock_hints_in_request.resolved.contains(&lock.lock_version)
+                    || lock_hints_in_request.committed.contains(&lock.lock_version)
+            }) {
+                self.lock_fast_backoffs.fetch_add(1, Ordering::SeqCst);
+            }
+            self.cleaned_keys.fetch_add(locks.len(), Ordering::SeqCst);
+            let txn_ids = locks.iter().map(|lock| lock.lock_version).collect();
+            // CheckTxnStatus answers committed (`LockTs + 1`) or rolled back.
+            Ok(if self.committed_hint {
+                LockRecoveryResult {
+                    access_locks: txn_ids,
+                    ..Default::default()
+                }
+            } else {
+                LockRecoveryResult {
+                    ignore_locks: txn_ids,
+                    ..Default::default()
+                }
+            })
+        }
+
+        fn backoff_region_miss(
+            &self,
+            _backoffer: &CopBackoffer,
+            reason: String,
+        ) -> Result<(), tikv_client::Error> {
+            panic!("unexpected region miss: {reason}")
+        }
+
+        fn backoff_lock_fast(
+            &self,
+            _backoffer: &CopBackoffer,
+            _max_sleep_ms: u64,
+            _reason: String,
+        ) -> Result<(), tikv_client::Error> {
+            self.lock_fast_backoffs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn update_buckets_if_needed(&self, _region: (u64, u64, u64), _request: u64, _latest: u64) {}
+
+        fn invalidate_region(&self, _region: (u64, u64, u64)) {}
+
+        fn check_visibility(&self, _start_ts: u64) -> Result<(), tikv_client::Error> {
+            Ok(())
+        }
+    }
+
+    /// Go `newIgnoredLockHintCopWorker`: one parent task on store 1 carrying
+    /// `children` batched tasks, its snapshot's lock set already holding the
+    /// hinted transactions (`it.resolvedLocks.Put` / `it.committedLocks.Put`).
+    fn new_ignored_lock_hint_cop_worker(
+        store: Arc<IgnoredLockHintCopStore>,
+        children: usize,
+        hints: &[u64],
+    ) -> NativeCopResponse<IgnoredLockHintCopStore> {
+        let key = |i: usize| format!("{i:08}").into_bytes();
+        let topology: Vec<_> = (0..=children)
+            .map(|i| RegionTaskTopology {
+                region_id: u64::try_from(i + 1).unwrap(),
+                region_epoch: Some(RegionTaskEpoch::default()),
+                peer: Some(RegionTaskPeer {
+                    id: u64::try_from(i + 1).unwrap(),
+                    store_id: 1,
+                    ..Default::default()
+                }),
+                start_key: key(i),
+                end_key: key(i + 1),
+                store_batch_eligible: true,
+                ..Default::default()
+            })
+            .collect();
+        let mut metadata = KvRequestMetadata::default();
+        metadata.request_type = RequestType::Dag;
+        metadata.store_type = StoreType::TiKv;
+        metadata.data = Some(vec![42; 16].into());
+        metadata.start_ts = 100;
+        metadata.store_batch_size = isize::try_from(children).unwrap();
+        metadata.allow_batch_task_data_merge = true;
+        // `NativeCopTransport::send`'s coordinator metadata.
+        metadata.keep_order = true;
+        metadata.key_ranges = Some(
+            PartitionedKeyRanges::new_non_partitioned(vec![KeyRange {
+                start_key: key(0).into(),
+                end_key: key(children + 1).into(),
+            }])
+            .into(),
+        );
+        let runtime = CopReadTaskRuntime::prepare_for_transport(
+            &metadata,
+            &topology,
+            None,
+            super::super::ReadEngineGeneration::Classic,
+            0,
+        )
+        .unwrap();
+        let mut logical_order = Vec::new();
+        let mut active_attempts = BTreeMap::new();
+        for (attempt_id, task) in runtime.initial_tasks() {
+            logical_order.push(task.task_id);
+            active_attempts.insert(task.task_id, attempt_id);
+        }
+        assert_eq!(logical_order.len(), 1, "every child rides the parent's RPC");
+        let mut locks = SnapshotLockSet::default();
+        let classified = LockRecoveryResult {
+            ignore_locks: if store.committed_hint { Vec::new() } else { hints.to_vec() },
+            access_locks: if store.committed_hint { hints.to_vec() } else { Vec::new() },
+            ..Default::default()
+        };
+        locks.absorb(&classified);
+        let cancellation = Arc::new(CancelHandle::default());
+        let call = cancellation.context();
+        NativeCopResponse {
+            store,
+            cluster_id: 0,
+            trace: None,
+            trace_parent: None,
+            event_callback: None,
+            cancellation,
+            call,
+            rpc_interceptor: Default::default(),
+            kv_context: tidb_kv::StatementKvContext::default(),
+            variables: None,
+            timeout: Duration::from_secs(60),
+            metadata: Arc::new(runtime.request_metadata().clone()),
+            runtime,
+            response_charge: 0,
+            logical_order,
+            active_attempts,
+            logical_index: 0,
+            closed: false,
+            backoffers: BTreeMap::new(),
+            exceeds_bound: BTreeMap::new(),
+            snapshot_locks: Arc::new(std::sync::Mutex::new(locks)),
+            build_task_elapsed: Duration::ZERO,
+            kv_client_stats: None,
+        }
+    }
+
+    /// Go `testCoprocessorBacksOffOncePerResponseForIgnoredLockHints`.
+    #[test]
+    fn test_coprocessor_backs_off_once_per_response_for_ignored_lock_hints() {
+        for (hint_name, committed) in [("resolved", false), ("committed", true)] {
+            for (name, children, parent_txn_id, first_child_txn_id, shared_lock) in [
+                ("four children", 4, 0, 42, false),
+                ("many children", 64, 0, 42, false),
+                ("parent and children", 4, 42, 42, false),
+                ("unhinted parent", 4, 41, 42, false),
+                ("unhinted first child", 4, 0, 41, false),
+                ("different hinted transactions", 4, 0, 43, false),
+                ("shared child lock", 4, 0, 42, true),
+            ] {
+                let new_lock = |txn_id: u64, key: u8| KvrpcLockInfo {
+                    key: vec![b'k', key],
+                    primary_lock: vec![b'p', u8::try_from(txn_id).unwrap()],
+                    lock_version: txn_id,
+                    lock_ttl: 1,
+                    txn_size: u64::try_from(children + 1).unwrap(),
+                    lock_type: tidb_proto::KvrpcOp::Put as i32,
+                    ..Default::default()
+                };
+                let (mut expected_retries, mut expected_cleaned_keys) = (children, children);
+                let parent_lock = (parent_txn_id != 0).then(|| {
+                    expected_retries += 1;
+                    expected_cleaned_keys += 1;
+                    new_lock(parent_txn_id, 0)
+                });
+                let child_locks = (0..children)
+                    .map(|i| {
+                        let id = u8::try_from(i + 1).unwrap();
+                        if i != 0 {
+                            return new_lock(42, id);
+                        }
+                        let lock = new_lock(first_child_txn_id, id);
+                        if shared_lock {
+                            expected_cleaned_keys += 1;
+                            return KvrpcLockInfo {
+                                shared_lock_infos: vec![new_lock(41, id), lock],
+                                ..Default::default()
+                            };
+                        }
+                        lock
+                    })
+                    .collect();
+                let store = Arc::new(IgnoredLockHintCopStore {
+                    committed_hint: committed,
+                    parent_lock,
+                    child_locks,
+                    lock_fast_backoffs: AtomicUsize::new(0),
+                    cleaned_keys: AtomicUsize::new(0),
+                    sent: Mutex::new(Vec::new()),
+                });
+                let mut worker =
+                    new_ignored_lock_hint_cop_worker(Arc::clone(&store), children, &[42, 43]);
+                let logical_task_id = worker.logical_order[0];
+                let attempt_id = worker.active_attempts[&logical_task_id];
+                worker.dispatch(logical_task_id, attempt_id).unwrap();
+
+                let case = format!("{hint_name}/{name}");
+                let sent = store.sent.lock().unwrap();
+                assert_eq!(sent.len(), 1, "{case}");
+                assert_eq!(sent[0].tasks.len(), children, "{case}");
+                let context = sent[0].context.as_ref().unwrap();
+                let hinted = if committed { &context.committed_locks } else { &context.resolved_locks };
+                assert_eq!(hinted, &[42, 43], "{case}");
+                // Go `result.remains`: each locked child runs again as a task
+                // of its own, and a locked parent sends its task again.
+                let parent_retried = worker
+                    .active_attempts
+                    .get(&logical_task_id)
+                    .is_some_and(|attempt| *attempt != attempt_id);
+                assert_eq!(
+                    worker.logical_order.len() - 1 + usize::from(parent_retried),
+                    expected_retries,
+                    "{case}"
+                );
+                assert_eq!(store.lock_fast_backoffs.load(Ordering::SeqCst), 1, "{case}");
+                // Suppressing duplicate hint backoffs must still resolve every lock.
+                assert_eq!(store.cleaned_keys.load(Ordering::SeqCst), expected_cleaned_keys, "{case}");
+            }
+        }
+    }
 }

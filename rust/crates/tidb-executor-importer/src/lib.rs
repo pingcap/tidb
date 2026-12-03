@@ -1,5 +1,9 @@
 //! Go `pkg/executor/importer`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod import_into_options;
 
 use tidb_driver_error::DriverError;

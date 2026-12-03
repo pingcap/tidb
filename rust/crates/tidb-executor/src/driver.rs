@@ -584,7 +584,7 @@ pub fn optimize_refresh_implement(
     }
 }
 
-/// Go `Compiler.Compile` of the SELECT of an import query: its physical
+/// An adapter over `import_query_plan`: Go `Compiler.Compile` of the SELECT of an import query: its physical
 /// plan over this catalog.
 ///
 /// # Errors
@@ -803,9 +803,17 @@ fn visit_executor_row_chunks(
         Ok(())
     })();
     // Close even after partial open, next, conversion or quota failure.
-    // Preserve the primary read/write error if cleanup also fails.
-    let close = timed(|dml, run| dml.close(run), &mut || exec.close().map_err(DriverError::from));
-    result.and(close)
+    log_no_delay_close(timed(|dml, run| dml.close(run), &mut || exec.close().map_err(DriverError::from)));
+    result
+}
+
+/// Go `handleNoDelayExecutor`'s deferred `terror.Log(exec.Close(e))`: a
+/// write executor's `Close` error (its source's included) is logged, never
+/// the statement's.
+pub(crate) fn log_no_delay_close(close: Result<(), DriverError>) {
+    if let Err(error) = close {
+        tidb_terror::log(Some(&error.to_mysql_error()));
+    }
 }
 
 /// [`visit_executor_row_chunks`] for a DML executor that writes each row as
@@ -858,8 +866,8 @@ fn visit_executor_rows_writing<C: ?Sized>(
     })();
     // Close even after partial open, next, conversion or write failure.
     // Preserve the primary read/write error if cleanup also fails.
-    let close = dml.close(|| exec.close()).map_err(DriverError::from);
-    result.and(close)
+    log_no_delay_close(dml.close(|| exec.close()).map_err(DriverError::from));
+    result
 }
 
 /// Go `insertRowsFromSelect`'s read of `selectExec`: the source executor,

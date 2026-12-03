@@ -19,6 +19,10 @@
 //! The process list it reads is Go `pkg/session/sessmgr`'s
 //! ([`tidb_sessmgr::processinfo`]), as Go's package imports `sessmgr`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
@@ -1069,7 +1073,7 @@ mod tests {
         let mut process_info_list = Vec::with_capacity(size);
         for i in 0..size {
             let tracker = Tracker::new(0, 0);
-            tracker.consume(mem_consume_list[i]);
+            let _ = tracker.consume(mem_consume_list[i]);
             let process_info = ProcessInfo {
                 time: start_time_list[i],
                 mem_tracker: Some(tracker),

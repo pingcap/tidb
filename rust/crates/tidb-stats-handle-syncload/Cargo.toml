@@ -20,6 +20,7 @@ tidb-logutil = { path = "../tidb-logutil" }
 tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
 tidb-log = { path = "../tidb-log" }
@@ -35,3 +36,6 @@ tidb-vardef = { path = "../tidb-vardef" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

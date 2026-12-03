@@ -146,8 +146,22 @@ pub const SET_ENUM_PRIVILEGES: &[(&str, PrivilegeType)] = &[
     ("Trigger", TriggerPriv),
 ];
 
-/// Complete source privilege-to-user-table-column map.
-pub const PRIVILEGE_USER_COLUMNS: &[(PrivilegeType, &str)] = &[
+macro_rules! privilege_columns {
+    ($(($privilege:ident, $name:literal)),+ $(,)?) => {
+        /// Complete source privilege-to-user-table-column map.
+        pub const PRIVILEGE_USER_COLUMNS: &[(PrivilegeType, &str)] = &[$(($privilege, $name)),+];
+
+        /// Constructs a privilege from an exact privilege-table column name.
+        pub fn privilege_from_column(column: &str) -> Option<PrivilegeType> {
+            match column {
+                $($name => Some($privilege),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+privilege_columns![
     (CreatePriv, "Create_priv"),
     (SelectPriv, "Select_priv"),
     (InsertPriv, "Insert_priv"),
@@ -254,13 +268,6 @@ fn lookup_forward(
         .iter()
         .find_map(|(item, value)| (*item == key).then_some(*value))
         .unwrap_or("")
-}
-
-/// Constructs a privilege from an exact privilege-table column name.
-pub fn privilege_from_column(column: &str) -> Option<PrivilegeType> {
-    PRIVILEGE_USER_COLUMNS
-        .iter()
-        .find_map(|(item, value)| (*value == column).then_some(*item))
 }
 
 /// Constructs a privilege from an exact privilege SET spelling.

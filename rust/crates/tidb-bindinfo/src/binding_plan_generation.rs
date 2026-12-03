@@ -419,7 +419,7 @@ fn gen_plan_under_state(
                     written_name: None,
                     kind: HintKind::Tables {
                         qb_name: None,
-                        tables: vec![table(first), table(second)],
+                        tables: vec![table(first), table(second)].into(),
                     },
                 });
             }

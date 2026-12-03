@@ -597,12 +597,18 @@ async fn test_qps_case(concurrency: usize, reserve_n: i64, limit: i64) -> (f64, 
         let v_qps = v_qps.clone();
         let wait = wait.clone();
         tokio::spawn(async move {
+            let mut window_start = Instant::now();
             loop {
                 if start.elapsed() >= TEST_CASE_RUN_TIME {
                     break;
                 }
                 let window_requests = total_requests.swap(0, Ordering::SeqCst);
-                *v_qps.lock().unwrap() = window_requests as f64;
+                // Go's window is a `time.Sleep(time.Second)`; a sleep that
+                // overshoots under load counts more than a second's requests,
+                // so the rate is the count over the window's actual length.
+                let window = window_start.elapsed();
+                window_start = Instant::now();
+                *v_qps.lock().unwrap() = window_requests as f64 / window.as_secs_f64().max(1e-9);
                 let r = lim.reserve(
                     &ctx,
                     Duration::from_secs(30),

@@ -23,7 +23,7 @@
 //! `BEGIN` under Go's default `tidb_txn_mode = 'pessimistic'` (and `BEGIN
 //! PESSIMISTIC` outright) opens [`SessionTransaction::begin_pessimistic`]:
 //! after each DML statement the session locks the statement's staged keys
-//! (`OpenClusterTransaction::lock_staged_keys`, Go `handlePessimisticDML`'s
+//! (`OpenClusterTransaction::lock_keys`, Go `handlePessimisticDML`'s
 //! lock step over `KeysNeedToLock`), a conflict rolls the STATEMENT back and
 //! re-executes it reading at the advanced `for_update_ts`
 //! ([`OpenClusterTransaction::snapshot_at`]), and `COMMIT` prewrites with
@@ -43,8 +43,8 @@
 //! a single-table UPDATE or DELETE comes after the last chunk's writes
 //! (`buildUpdate` / `buildDelete` plan the lock over the source). Here
 //! `SelectLockExec` takes the same step through
-//! [`ClusterSnapshot::do_lock_keys`]. A locking point plan (`PointGet.Lock`)
-//! locks in its own `Next` through `lock_keys_for_read`, before the read under
+//! [`ClusterSnapshot::lock_keys`]. A locking point plan (`PointGet.Lock`)
+//! locks in its own `Next` through the same call, before the read under
 //! repeatable read, with the rows' values. Either lock's failure is kept by the
 //! statement's snapshot ([`StatementLockFailure`]) and the statement owner acts
 //! on it as `handlePessimisticLockError` does: a conflict re-runs the statement
@@ -56,26 +56,28 @@
 //!
 //! `LOCK IN SHARE MODE` is Go's own documented no-op and stays one.
 
-use std::collections::{BTreeMap, BTreeSet};
+pub use tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource;
+
+/// A timestamp request already sent, answered by its wait (the store's
+/// [`tidb_kv::driver::tikv_store::StoreTimestampFuture`]).
+pub type TimestampFuture = Box<dyn FnOnce() -> Result<u64, String> + Send>;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tidb_store_driver_txn::transaction::StoreClient;
 
 use tidb_store_driver_txn::cluster_table_storage::{
-    commit_staged_buffer, lock_pessimistic_statement_with, mutation_buffer_from_mutations,
-    overlay_staged_mutations, stage_mutations, LockKeysOutcome, MaxTsSnapshot,
+    LockKeysOutcome, MaxTsSnapshot,
     PreparedStatementSnapshot, SessionTransaction, StatementSnapshot,
 };
 use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
-use tidb_kv::cluster_storage::{ClusterSnapshot, DuplicateKeyHint};
+use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_kv::storage::StorageError;
-use tidb_txnkv::driver::transaction_error::{RedactArg, Redaction};
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::SchemaLeaseChecker;
+use tidb_kv::driver::transaction_error::{RedactArg, Redaction};
+use tidb_kv::transaction::SchemaLeaseChecker;
 
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
@@ -143,47 +145,6 @@ fn add_table_name_in_table_id_field(
     Some(format!("{key_table_id}, tableName={table_name}"))
 }
 
-/// The commit callback's `TxnInfo` (client-go `txn.go`'s `CommitHook`
-/// argument): the timestamps and protocol of a transaction that committed,
-/// which Go records as `@@tidb_last_txn_info`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CommittedTxnInfo {
-    /// The transaction's start timestamp.
-    pub start_ts: u64,
-    /// The timestamp it committed at.
-    pub commit_ts: u64,
-    /// client-go's `txn_commit_mode`: `2pc`, `async_commit` or `1pc`.
-    pub commit_mode: &'static str,
-    /// client-go's `pipelined`.
-    pub pipelined: bool,
-    /// client-go's `flush_wait_ms`.
-    pub flush_wait_ms: i64,
-}
-
-impl CommittedTxnInfo {
-    /// The info of a COMMITTED outcome; any other outcome committed nothing.
-    #[must_use]
-    pub fn from_outcome(
-        outcome: &tidb_txnkv::transaction::OptimisticCommitOutcome,
-    ) -> Option<Self> {
-        let tidb_txnkv::transaction::OptimisticCommitOutcome::Committed(committed) = outcome else {
-            return None;
-        };
-        let receipt = &committed.receipt;
-        Some(Self {
-            start_ts: receipt.start_ts,
-            commit_ts: receipt.commit_ts,
-            commit_mode: match receipt.commit_protocol {
-                tidb_txnkv::transaction::CommittedProtocol::TwoPhase => "2pc",
-                tidb_txnkv::transaction::CommittedProtocol::AsyncCommit => "async_commit",
-                tidb_txnkv::transaction::CommittedProtocol::OnePc => "1pc",
-            },
-            pipelined: receipt.pipelined,
-            flush_wait_ms: receipt.flush_wait_ms,
-        })
-    }
-}
-
 /// Everything a connection needs from the cluster's transaction tier: one
 /// fresh read snapshot per autocommit statement, one publication of its staged
 /// writes, and the single transaction an explicit `BEGIN` holds open.
@@ -209,12 +170,19 @@ pub trait ClusterTransactions: Send + Sync {
     /// for an API-V1 store.
     fn store_keyspace(&self) -> String { String::new() }
     /// Go `session.store`: the same transaction authority used by this owner.
-    fn kv_storage(&self) -> Arc<dyn tidb_txnkv::kv_storage::Storage>;
+    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage>;
     /// A fresh TSO from the store's oracle (Go `GetOracle().GetTimestamp`):
     /// what `NewTxnInStmt` takes for the session transaction a DDL, account or
     /// ANALYZE statement runs under.
     fn fresh_timestamp(&self) -> Result<u64, String> {
         Err("a fresh timestamp is unavailable from this storage owner".into())
+    }
+    /// Go `GetOracle().GetTimestampAsync`: the request is sent now and the
+    /// returned future waits for its answer (Go `oracle.Future.Wait`). An
+    /// owner without an asynchronous oracle answers at once.
+    fn timestamp_future(&self) -> TimestampFuture {
+        let timestamp = self.fresh_timestamp();
+        Box::new(move || timestamp)
     }
     fn external_timestamp(&self, _value: Option<u64>) -> Result<u64, String> {
         Err("external timestamp is unavailable from this storage owner".into())
@@ -245,7 +213,7 @@ pub trait ClusterTransactions: Send + Sync {
 
     /// Go `TxnGCStatesHandler`'s PD GC state; a store without PD refuses it
     /// with Go's error.
-    fn get_gc_state(&self) -> Result<tidb_txnkv::driver::tikv_store::GcState, String> {
+    fn get_gc_state(&self) -> Result<tidb_kv::driver::tikv_store::GcState, String> {
         Err("GC API only support storage with PD".to_owned())
     }
 
@@ -337,43 +305,15 @@ pub trait ClusterTransactions: Send + Sync {
         Err("stale reads need a cluster store".to_owned())
     }
 
-    /// Publishes one autocommit statement's staged writes as its own
-    /// transaction **at `read_ts`**, then empties the buffer. An empty buffer
-    /// publishes nothing.
-    ///
-    /// `read_ts` is the timestamp the statement's own reads were served at, or
-    /// `None` if the statement read no cluster row and therefore has none. It
-    /// is not an optimisation: publishing a value computed from a read at `T`
-    /// under any timestamp later than `T` puts every commit in between outside
-    /// TiKV's conflict check, which is silent lost-update. See
-    /// [`StatementReadTs`].
-    ///
-    /// The error is the client-visible one, because a publication TiKV refused
-    /// has a code of its own: a lost race is 9007, not a generic failure.
-    fn commit(
-        &self,
-        buffer: &MutationBuffer,
-        read_ts: Option<u64>,
-        resource_group: &str,
-        options: SessionTransactionOptions,
-    ) -> Result<Option<CommittedTxnInfo>, SqlQueryError>;
-
     /// Publishes one restricted-session write plan at the snapshot timestamp
     /// that produced it.
     fn commit_optimistic_mutations(
         &self,
-        mutations: Vec<tidb_txnkv::transaction::BufferMutation>,
+        mutations: Vec<tidb_kv::transaction::BufferMutation>,
         read_ts: u64,
         resource_group: &str,
         options: SessionTransactionOptions,
-    ) -> Result<(), SqlQueryError> {
-        let buffer = mutation_buffer_from_mutations(mutations).map_err(|error| match error {
-            StorageError::Sql(error) => SqlQueryError::from(error),
-            error => SqlQueryError::unknown(error.to_string()),
-        })?;
-        self.commit(&buffer, Some(read_ts), resource_group, options)
-            .map(|_| ())
-    }
+    ) -> Result<(), SqlQueryError>;
 
     /// Opens the one transaction an explicit `BEGIN` holds until `COMMIT` or
     /// `ROLLBACK`. `pessimistic` is the session's `tidb_txn_mode` verdict at
@@ -415,8 +355,12 @@ pub trait PendingClusterTransaction: Send {
 /// same timestamp -- which is what makes a racing writer a write conflict
 /// instead of a silent overwrite.
 pub trait OpenClusterTransaction: Send {
-    /// Go `TransactionContext.GetKeyInPessimisticLockCache`; no entry for an optimistic transaction.
-    fn get_key_in_pessimistic_lock_cache(&self, _key: &[u8]) -> Option<Vec<u8>> { None }
+    /// Go `TxnCtx`'s pessimistic lock cache (`GetKeyInPessimisticLockCache`,
+    /// `FlushStmtPessimisticLockCache`); `None` for a transaction without
+    /// one.
+    fn pessimistic_lock_cache(&self) -> Option<std::sync::Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
+        None
+    }
 
     /// Production stores expose the client MemDB to executor staging.
     fn bind_mutation_buffer(&self, _buffer: &MutationBuffer) {}
@@ -459,6 +403,17 @@ pub trait OpenClusterTransaction: Send {
     /// group while retaining the transaction and its timestamp.
     fn set_resource_group_name(&self, name: &str) -> Result<(), String>;
 
+    /// Go `kv.SetTxnResourceGroup(txn, StmtCtx.ResourceGroupName)` at
+    /// activation (`session/txn.go`): the group a transaction not yet
+    /// activated starts with. An active transaction keeps its own.
+    fn set_activation_resource_group(&self, name: &str) -> Result<(), String> {
+        let _ = name;
+        Ok(())
+    }
+
+    /// Go `KVTxn.SetOption(kv.RequestSource...)` after `Begin`.
+    fn set_request_source(&self, _source: &tidb_kv::RequestSource) {}
+
     /// Refreshes the current statement's pessimistic existence-check setting.
     fn set_statement_assertion_level(
         &self,
@@ -497,11 +452,9 @@ pub trait OpenClusterTransaction: Send {
     /// empties the buffer.
     ///
     /// The error is the client-visible one: a transaction whose prewrite lost
-    /// the race against a newer commit reports 9007, as Go's does.
-    fn commit(
-        self: Box<Self>,
-        buffer: &MutationBuffer,
-    ) -> Result<Option<CommittedTxnInfo>, SqlQueryError>;
+    /// the race against a newer commit reports 9007, as Go's does. The value
+    /// is Go `CommitTS()`: 0 when the commit wrote nothing.
+    fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, SqlQueryError>;
 
     /// Ends the transaction without publishing anything.
     fn rollback(self: Box<Self>) -> Result<(), String>;
@@ -520,24 +473,24 @@ pub trait OpenClusterTransaction: Send {
         0
     }
 
-    /// Go `updateForUpdateTS`: a fresh for-update timestamp, which a retried
-    /// statement reads and locks at.
-    fn advance_for_update_ts(&self) -> Result<u64, String> {
+    /// Go `txn.SetOption(kv.SnapshotTS, ts)` / `TxnCtx.SetForUpdateTS`: the
+    /// for-update timestamp the provider fetched (`updateForUpdateTS`),
+    /// which a retried statement reads and locks at.
+    fn set_for_update_ts(&self, _timestamp: u64) -> Result<(), String> {
         Err("only a pessimistic transaction advances its for-update timestamp".to_owned())
     }
 
-    /// Starts a current-read statement without changing the transaction's
-    /// repeatable-read snapshot.
-    fn fresh_locking_snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {
-        Err("only a pessimistic transaction opens a current locking snapshot".to_owned())
+    /// Go `KVTxn.RetryFairLocking` (`OnStmtRetry` in fair-locking mode).
+    fn retry_fair_locking(&self) -> Result<(), String> {
+        Ok(())
     }
 
     /// A pessimistic statement handle whose for-update timestamp its first
-    /// act decides (Go `optimizeForNotFetchingLatestTS`): a locking point
-    /// read keeps the current one, any other read advances it.
+    /// read or lock asks `source` for (the provider's `getForUpdateTs`).
     fn deferred_statement_snapshot(
         &self,
         _locking: bool,
+        _source: ForUpdateTsSource,
     ) -> Result<Box<dyn ClusterSnapshot>, String> {
         Err("only a pessimistic transaction reads at a statement timestamp".to_owned())
     }
@@ -566,53 +519,16 @@ pub trait OpenClusterTransaction: Send {
         self.snapshot_at(read_ts)
     }
 
-    /// Acquires pessimistic locks on one statement's written keys -- Go
-    /// `handlePessimisticDML`'s lock step -- and reports the session layer's
-    /// next move.
-    fn lock_staged_keys(&self, _keys: Vec<Vec<u8>>) -> Result<LockKeysOutcome, String> {
-        Err("only a pessimistic transaction locks statement keys".to_owned())
-    }
-
-    /// Go `tryLockKeys(e, keys, shared=true)`: shared pessimistic locks on
-    /// a foreign-key check's keys.
-    fn lock_staged_keys_in_share_mode(
+    /// Go `txn.LockKeys(ctx, lockCtx, keys)` of the statement's lock step
+    /// (`handlePessimisticDML`, with the lazy INSERT assertions Go carries
+    /// from `MemBuffer` into `KVTxn.LockKeys`; a foreign-key check's shared
+    /// keys under `lockCtx.InShareMode`), reporting the session layer's next
+    /// move.
+    fn lock_keys(
         &self,
+        _lock_ctx: &mut tidb_kv::LockCtx,
         _keys: Vec<Vec<u8>>,
-        _wait: tidb_txnkv::transaction::LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        Err("a shared pessimistic lock requires a TiKV transaction".to_owned())
-    }
-
-    /// [`Self::lock_staged_keys`] with the lazy INSERT assertions Go carries
-    /// from `MemBuffer` into `KVTxn.LockKeys`.
-    fn lock_staged_keys_with_assertions(
-        &self,
-        keys: Vec<Vec<u8>>,
-        _presume_not_exists: BTreeSet<Vec<u8>>,
-        _duplicate_hints: BTreeMap<Vec<u8>, DuplicateKeyHint>,
-        _wait: tidb_txnkv::transaction::LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        self.lock_staged_keys(keys)
-    }
-
-    /// [`Self::lock_staged_keys`], asking TiKV to answer each newly locked
-    /// key's row WITH the lock and serving later reads of those keys from the
-    /// answers — Go's point-write fold (`InitReturnValues` /
-    /// `TxnCtx.SetPessimisticLockCache`, `pkg/executor/point_get.go:612-624`).
-    fn lock_staged_keys_with_values(
-        &self,
-        _keys: Vec<Vec<u8>>,
-        _wait: tidb_txnkv::transaction::LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        Err("only a pessimistic transaction locks statement keys".to_owned())
-    }
-
-    /// [`Self::lock_staged_keys_with_values`] locking only the keys that exist
-    /// (Go `LockCtx.LockOnlyIfExists`, read committed's `lockKeyIfExists`).
-    fn lock_staged_keys_with_values_if_exist(
-        &self,
-        _keys: Vec<Vec<u8>>,
-        _wait: tidb_txnkv::transaction::LockWaitTime,
+        _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Result<LockKeysOutcome, String> {
         Err("only a pessimistic transaction locks statement keys".to_owned())
     }
@@ -659,6 +575,9 @@ pub trait TxnFuturePreparer: Send + Sync {
     ///
     /// Go's "cannot force prepare const start ts because txn is active".
     fn force_prepare_const_start_ts(&self, ts: u64) -> Result<(), String>;
+    /// Go `isTxnPrepared`: the start timestamp has been requested (or the
+    /// transaction is active).
+    fn is_txn_prepared(&self) -> bool;
 
     /// Go `prepareTxn` -> `sctx.PrepareTSFuture` as `ActivateTxn` runs it:
     /// requests the start timestamp of a transaction not yet prepared, its
@@ -744,53 +663,13 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
     }
 
     // Go commits a read-only transaction without reaching the store.
-    fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<Option<CommittedTxnInfo>, SqlQueryError> {
-        Ok(None)
+    fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
+        Ok(0)
     }
 
     fn rollback(self: Box<Self>) -> Result<(), String> {
         Ok(())
     }
-}
-
-/// Rebuilds and stages one Go SQL statement inside a caller-owned pessimistic
-/// transaction, leaving transaction commit or rollback to that caller.
-pub fn stage_pessimistic_statement<T>(
-    transaction: &dyn OpenClusterTransaction,
-    staged: &MutationBuffer,
-    lock_wait_timeout: Duration,
-    build: impl FnMut(
-        Box<dyn ClusterSnapshot>,
-        u64,
-    ) -> Result<(T, Vec<tidb_txnkv::transaction::BufferMutation>), String>,
-) -> Result<T, String> {
-    transaction.bind_mutation_buffer(staged);
-    let result = lock_pessimistic_statement_with(
-        transaction.start_ts(),
-        staged,
-        |retry_ts| {
-            let snapshot = match retry_ts {
-                Some(retry_ts) => transaction.snapshot_at_for(retry_ts, true),
-                None => transaction.snapshot_for(true),
-            }?;
-            Ok(overlay_staged_mutations(snapshot, staged))
-        },
-        |keys, presume_not_exists, duplicate_hints| {
-            transaction.lock_staged_keys_with_assertions(
-                keys,
-                presume_not_exists,
-                duplicate_hints,
-                tidb_txnkv::transaction::LockWaitTime::Timeout(lock_wait_timeout),
-            )
-        },
-        || transaction.advance_for_update_ts(),
-        build,
-    )
-    .map_err(|error| error.to_string());
-    transaction.finish_pessimistic_statement(result.is_ok())?;
-    let (value, mutations) = result?;
-    stage_mutations(staged, mutations).map_err(|error| error.to_string())?;
-    Ok(value)
 }
 
 /// The timestamp one autocommit statement is at: written when the first read
@@ -837,7 +716,7 @@ impl StatementReadTs {
         self
     }
 
-    /// Go `LazyTxn.Wait`'s deferred `DurationWaitTS = time.Since(begin)`:
+    /// An adapter over `set_duration_wait_ts`: Go `LazyTxn.Wait`'s deferred `DurationWaitTS = time.Since(begin)`:
     /// the pending transaction became valid after `waited`.
     /// Go `DurationWaitTS`: the time the statement waited for its timestamp.
     pub fn record_wait_ts(&self, waited: Duration) {
@@ -980,7 +859,7 @@ where
 /// oracle's, or Go `sessiontxn.ConstantFuture` (a stale read's as-of
 /// timestamp).
 enum StartTsFuture {
-    Oracle(tidb_txnkv::driver::tikv_store::StoreTimestampFuture),
+    Oracle(tidb_kv::driver::tikv_store::StoreTimestampFuture),
     Constant(u64),
 }
 
@@ -1015,7 +894,7 @@ where
                 );
                 return if self.pessimistic {
                     SessionTransaction::begin_pessimistic(self.opener, self.timeout, options)
-                        .map(|mut transaction| {
+                        .map(|transaction| {
                             transaction.set_fair_locking(self.fair_locking);
                             Box::new(transaction) as Box<dyn OpenClusterTransaction>
                         })
@@ -1031,7 +910,7 @@ where
             // Go `decideTxnMode`: the retry of a conflicted autocommit DML is
             // pessimistic, so it waits on the row instead of failing again.
             SessionTransaction::begin_pessimistic_at(self.opener, start_ts, self.timeout, options)
-                .map(|mut transaction| {
+                .map(|transaction| {
                     // Go `OnPessimisticStmtStart` -> `StartFairLocking`, gated on
                     // the session's `@@tidb_pessimistic_txn_fair_locking`.
                     transaction.set_fair_locking(self.fair_locking);
@@ -1066,9 +945,14 @@ where
     fn store_keyspace(&self) -> String {
         self.opener.store().get_keyspace().to_owned()
     }
-    fn kv_storage(&self) -> Arc<dyn tidb_txnkv::kv_storage::Storage> {self.opener.clone()}
+    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {self.opener.clone()}
     fn fresh_timestamp(&self) -> Result<u64, String> {
         self.opener.store().get_timestamp_async().wait()
+    }
+
+    fn timestamp_future(&self) -> TimestampFuture {
+        let future = self.opener.store().get_timestamp_async();
+        Box::new(move || future.wait())
     }
 
     fn external_timestamp(&self, value: Option<u64>) -> Result<u64, String> {
@@ -1079,7 +963,7 @@ where
         use tidb_store_driver_txn::meta_txn::{MetaTxnStorage, MetaTxnError};
         let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
         let mut result = None;
-        tidb_txnkv::run_in_new_txn(&tidb_txnkv::RunInNewTxnContext::default(), &mut storage, value.is_some(), |transaction| {
+        tidb_kv::run_in_new_txn(&tidb_kv::RunInNewTxnContext::default(), &mut storage, value.is_some(), |transaction| {
             let m = tidb_meta::transaction::Mutator::new(&mut *transaction);
             if let Some(value) = value { param.set(&m, value).map_err(MetaTxnError::from)?; }
             else { result = param.get(&m).map_err(MetaTxnError::from)?; }
@@ -1091,7 +975,16 @@ where
     fn initialize_ingest_parameters(&self) -> Result<(), String> {
         use tidb_store_driver_txn::meta_txn::{MetaTxnStorage, MetaTxnError};
         let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
-        tidb_txnkv::run_in_new_txn(&tidb_txnkv::RunInNewTxnContext::default(), &mut storage, true, |transaction| {
+        // Go `kv.RunInNewTxn(ctx, ...)` under `initDistTaskLoop`'s
+        // `kv.WithInternalSourceType(context.Background(), kv.InternalDistTask)`.
+        let context = tidb_kv::RunInNewTxnContext {
+            request_source: Some(tidb_kv::RequestSource {
+                internal: true,
+                source_type: tidb_kv::INTERNAL_DIST_TASK.to_owned(),
+                explicit_source_type: String::new(),
+            }),
+        };
+        tidb_kv::run_in_new_txn(&context, &mut storage, true, |transaction| {
             tidb_ingestor_ingestctrl::rate_limiter_param::initialize_rate_limiter_param(&tidb_meta::transaction::Mutator::new(&mut *transaction)).map_err(MetaTxnError::from)
         }).map_err(|error| error.to_string())
     }
@@ -1130,7 +1023,7 @@ where
         self.opener.store().get_tiflash_system_table(address, sql, timeout)
     }
 
-    fn get_gc_state(&self) -> Result<tidb_txnkv::driver::tikv_store::GcState, String> {
+    fn get_gc_state(&self) -> Result<tidb_kv::driver::tikv_store::GcState, String> {
         self.opener.store().get_gc_state()
     }
 
@@ -1147,6 +1040,11 @@ where
     fn lock_waits(&self) -> Result<Vec<tidb_proto::KvrpcWaitForEntry>, String> {
         let store = self.opener.store();
         let mut result = store.get_lock_waits()?;
+        let skip_resolving_locks =
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/dataLockWaitsSkipResolvingLocks").is_some();
+        if skip_resolving_locks {
+            return Ok(result);
+        }
         result.extend(store.resolving_locks().into_iter().map(|lock| {
             tidb_proto::KvrpcWaitForEntry {
                 txn: lock.txn_id,
@@ -1255,34 +1153,9 @@ where
         }))
     }
 
-    fn commit(
-        &self,
-        buffer: &MutationBuffer,
-        read_ts: Option<u64>,
-        resource_group: &str,
-        options: SessionTransactionOptions,
-    ) -> Result<Option<CommittedTxnInfo>, SqlQueryError> {
-        // Go's autocommit `finishStmt` on a statement that staged nothing
-        // publishes nothing; skip the opener and protocol lookups too.
-        if buffer.is_empty() {
-            return Ok(None);
-        }
-        let opener = self.opener_for_resource_group(resource_group);
-        commit_staged_buffer(
-            &opener,
-            buffer,
-            read_ts,
-            options,
-            None,
-            |_| {},
-        )
-        .map(|outcome| outcome.as_ref().and_then(CommittedTxnInfo::from_outcome))
-        .map_err(sql_error)
-    }
-
     fn commit_optimistic_mutations(
         &self,
-        mutations: Vec<tidb_txnkv::transaction::BufferMutation>,
+        mutations: Vec<tidb_kv::transaction::BufferMutation>,
         read_ts: u64,
         resource_group: &str,
         options: SessionTransactionOptions,
@@ -1295,15 +1168,14 @@ where
             .begin_at(read_ts)
             .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
         options.apply(&mut transaction);
-        let outcome = transaction
-            .commit(mutations, &UnaryCallContext::with_timeout(self.timeout))
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
-        match outcome {
-            tidb_txnkv::transaction::OptimisticCommitOutcome::Committed(_) => Ok(()),
-            other => Err(SqlQueryError::unknown(format!(
-                "restricted transaction did not commit: {other:?}"
-            ))),
-        }
+        // The statement's writes go into the MemBuffer, then Go `Commit`.
+        let committed = match transaction.stage_mutations(mutations) {
+            Ok(()) => transaction.commit(&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0),
+            Err(error) => Err(error),
+        };
+        committed.map(|_| ()).map_err(|error| {
+            sql_error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error))
+        })
     }
 
     fn begin(
@@ -1316,7 +1188,7 @@ where
         let opener = self.opener_for_resource_group(resource_group);
         let transaction = if pessimistic {
             SessionTransaction::begin_pessimistic(opener, self.timeout, options).map(
-                |mut transaction| {
+                |transaction| {
                     // Go `OnPessimisticStmtStart` -> `KVTxn.StartFairLocking`,
                     // gated on the session's `@@tidb_pessimistic_txn_fair_locking`.
                     transaction.set_fair_locking(fair_locking);
@@ -1336,12 +1208,16 @@ impl<S> OpenClusterTransaction for SessionTransaction<S>
 where
     S: StoreClient,
 {
-    fn get_key_in_pessimistic_lock_cache(&self, key: &[u8]) -> Option<Vec<u8>> {
-        SessionTransaction::get_key_in_pessimistic_lock_cache(self, key)
+    fn pessimistic_lock_cache(&self) -> Option<std::sync::Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
+        Some(std::sync::Arc::clone(SessionTransaction::pessimistic_lock_cache(self)))
     }
 
     fn bind_mutation_buffer(&self, buffer: &MutationBuffer) {
         SessionTransaction::bind_mutation_buffer(self, buffer);
+    }
+
+    fn set_request_source(&self, source: &tidb_kv::RequestSource) {
+        SessionTransaction::set_request_source(self, source);
     }
 
     fn start_ts(&self) -> u64 {
@@ -1394,13 +1270,8 @@ where
         SessionTransaction::snapshot_for(self, locking).map_err(|error| error.to_string())
     }
 
-    fn commit(
-        self: Box<Self>,
-        buffer: &MutationBuffer,
-    ) -> Result<Option<CommittedTxnInfo>, SqlQueryError> {
-        SessionTransaction::commit(*self, buffer)
-            .map(|outcome| outcome.as_ref().and_then(CommittedTxnInfo::from_outcome))
-            .map_err(sql_error)
+    fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
+        SessionTransaction::commit(*self, buffer).map_err(sql_error)
     }
 
     fn rollback(self: Box<Self>) -> Result<(), String> {
@@ -1415,19 +1286,20 @@ where
         SessionTransaction::for_update_ts(self)
     }
 
-    fn advance_for_update_ts(&self) -> Result<u64, String> {
-        SessionTransaction::advance_for_update_ts(self).map_err(|error| error.to_string())
+    fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
+        SessionTransaction::set_for_update_ts(self, timestamp).map_err(|error| error.to_string())
     }
 
-    fn fresh_locking_snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {
-        SessionTransaction::fresh_locking_snapshot(self).map_err(|error| error.to_string())
+    fn retry_fair_locking(&self) -> Result<(), String> {
+        SessionTransaction::retry_fair_locking(self).map_err(|error| error.to_string())
     }
 
     fn deferred_statement_snapshot(
         &self,
         locking: bool,
+        source: ForUpdateTsSource,
     ) -> Result<Box<dyn ClusterSnapshot>, String> {
-        SessionTransaction::deferred_statement_snapshot(self, locking)
+        SessionTransaction::deferred_statement_snapshot(self, locking, source)
             .map_err(|error| error.to_string())
     }
 
@@ -1449,52 +1321,13 @@ where
         SessionTransaction::snapshot_at_for(self, read_ts, locking).map_err(|e| e.to_string())
     }
 
-    fn lock_staged_keys(&self, keys: Vec<Vec<u8>>) -> Result<LockKeysOutcome, String> {
-        SessionTransaction::lock_keys(self, keys).map_err(|error| error.to_string())
-    }
-
-    fn lock_staged_keys_with_assertions(
+    fn lock_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: Vec<Vec<u8>>,
-        presume_not_exists: BTreeSet<Vec<u8>>,
-        duplicate_hints: BTreeMap<Vec<u8>, DuplicateKeyHint>,
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Result<LockKeysOutcome, String> {
-        SessionTransaction::lock_keys_with_assertions(
-            self,
-            keys,
-            presume_not_exists,
-            duplicate_hints,
-            false,
-            wait,
-        )
-        .map_err(|error| error.to_string())
-    }
-
-    fn lock_staged_keys_in_share_mode(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: tidb_txnkv::transaction::LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        SessionTransaction::lock_keys_in_share_mode(self, keys, wait).map_err(|error| error.to_string())
-    }
-
-    fn lock_staged_keys_with_values(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: tidb_txnkv::transaction::LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        SessionTransaction::lock_keys_with_values(self, keys, true, wait)
-            .map_err(|error| error.to_string())
-    }
-
-    fn lock_staged_keys_with_values_if_exist(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: tidb_txnkv::transaction::LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        SessionTransaction::lock_key_if_exists(self, keys, wait)
-            .map_err(|error| error.to_string())
+        SessionTransaction::lock_keys(self, lock_ctx, keys, duplicate_hints).map_err(|error| error.to_string())
     }
 
     fn finish_pessimistic_statement(&self, successful: bool) -> Result<(), String> {
@@ -1512,7 +1345,7 @@ mod write_conflict_rewrite_tests {
         encode_index_seek_key, encode_row_key_with_handle, hex, RecordHandle,
     };
     use tidb_store_driver_txn::txn_error::{new_write_conflict_args, pretty_write_key};
-    use tidb_txnkv::driver::transaction_error::{RedactArg, Redaction, WriteConflict};
+    use tidb_kv::driver::transaction_error::{RedactArg, Redaction, WriteConflict};
 
     use super::try_replace_write_conflict_error;
     use tidb_store_driver_error::sql_query_error::SqlQueryError;
@@ -1687,9 +1520,7 @@ impl tidb_kv::storage::KvStorage for ClusterKvStorage {
         // Go's internal transactions run in the default resource group.
         let snapshot = self.0.open_snapshot("default").map_err(StorageError::Backend)?;
         let start_ts = snapshot.start_ts();
-        let mut slot = tidb_store_driver_txn::cluster_storage::SwappableSnapshot::new();
-        slot.bind(snapshot);
-        let snapshot: Arc<Mutex<dyn ClusterSnapshot>> = Arc::new(Mutex::new(slot));
+        let snapshot: Arc<dyn ClusterSnapshot> = Arc::from(snapshot);
         let mut storage =
             tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(MutationBuffer::new(), snapshot);
         f(start_ts, &mut storage)
@@ -1700,28 +1531,28 @@ impl tidb_kv::storage::KvStorage for ClusterKvStorage {
         source_type: &str,
         f: &mut dyn FnMut(u64, &mut dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
-        let context = tidb_txnkv::RunInNewTxnContext {
-            request_source: Some(tidb_txnkv::RequestSource {
+        let context = tidb_kv::RunInNewTxnContext {
+            request_source: Some(tidb_kv::RequestSource {
                 internal: true,
                 source_type: source_type.to_owned(),
-                ..tidb_txnkv::RequestSource::default()
+                ..tidb_kv::RequestSource::default()
             }),
         };
-        tidb_txnkv::run_in_new_txn(&context, &mut ClusterWriteTxnStorage(Arc::clone(&self.0)), true, |txn| {
+        tidb_kv::run_in_new_txn(&context, &mut ClusterWriteTxnStorage(Arc::clone(&self.0)), true, |txn| {
             f(txn.start_ts, &mut txn.storage).map_err(ClusterWriteTxnError)
         })
         .map_err(|error| error.0)
     }
 }
 
-/// One [`tidb_kv::storage::KvStorage::run_in_new_write_txn`] attempt: the
-/// snapshot read through a [`ClusterTableStorage`] whose buffer commits at
-/// the snapshot's start ts.
+/// One [`tidb_kv::storage::KvStorage::run_in_new_write_txn`] attempt, Go
+/// `RunInNewTxn`'s `store.Begin()`: an open transaction whose MemDB the
+/// [`ClusterTableStorage`] writes into and whose snapshot it reads.
 struct ClusterWriteTxn {
-    transactions: Arc<dyn ClusterTransactions>,
+    transaction: Option<Box<dyn OpenClusterTransaction>>,
     start_ts: u64,
     storage: tidb_store_driver_txn::cluster_storage::ClusterTableStorage,
-    request_source: tidb_txnkv::RequestSource,
+    request_source: tidb_kv::RequestSource,
 }
 
 /// A [`ClusterWriteTxn`] attempt's failure.
@@ -1736,7 +1567,7 @@ impl fmt::Display for ClusterWriteTxnError {
 
 impl std::error::Error for ClusterWriteTxnError {}
 
-impl tidb_txnkv::NewTxnError for ClusterWriteTxnError {
+impl tidb_kv::NewTxnError for ClusterWriteTxnError {
     /// Go `kv.IsTxnRetryableError`.
     fn is_retryable(&self) -> bool {
         use tidb_errno::errcode::{ErrTxnRetryable, ErrWriteConflict, ErrWriteConflictInTiDB};
@@ -1744,25 +1575,32 @@ impl tidb_txnkv::NewTxnError for ClusterWriteTxnError {
             StorageError::Sql(error) => {
                 matches!(error.code, ErrTxnRetryable | ErrWriteConflict | ErrWriteConflictInTiDB)
             }
-            StorageError::Retryable(_) => true,
             _ => false,
         }
     }
+
+    fn txn_retryable() -> Self {
+        Self(StorageError::Sql(tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE)))
+    }
+
+    fn new_error(message: &str) -> Self {
+        Self(StorageError::Backend(message.to_owned()))
+    }
 }
 
-impl tidb_txnkv::TxnResourceGroup for ClusterWriteTxn {
+impl tidb_kv::TxnResourceGroup for ClusterWriteTxn {
     fn set_resource_group_name(&mut self, _name: &str) {}
 }
 
-impl tidb_txnkv::NewTxnTransaction for ClusterWriteTxn {
+impl tidb_kv::NewTxnTransaction for ClusterWriteTxn {
     type Error = ClusterWriteTxnError;
 
     fn start_ts(&self) -> u64 {
         self.start_ts
     }
 
-    fn set_option(&mut self, option: tidb_txnkv::OptionKey, value: tidb_txnkv::TxnOptionValue) {
-        use tidb_txnkv::{OptionKey, TxnOptionValue};
+    fn set_option(&mut self, option: tidb_kv::OptionKey, value: tidb_kv::TxnOptionValue) {
+        use tidb_kv::{OptionKey, TxnOptionValue};
         match (option, value) {
             (OptionKey::RequestSourceInternal, TxnOptionValue::Bool(internal)) => {
                 self.request_source.internal = internal;
@@ -1775,19 +1613,26 @@ impl tidb_txnkv::NewTxnTransaction for ClusterWriteTxn {
             }
             (option, value) => unreachable!("RunInNewTxn sets no option {option:?} = {value:?}"),
         }
+        if let Some(transaction) = &self.transaction {
+            transaction.set_request_source(&self.request_source);
+        }
     }
 
     fn rollback(&mut self) -> Result<(), ClusterWriteTxnError> {
-        Ok(())
+        match self.transaction.take() {
+            Some(transaction) => transaction
+                .rollback()
+                .map_err(|error| ClusterWriteTxnError(StorageError::Backend(error))),
+            None => Ok(()),
+        }
     }
 
     fn commit(&mut self) -> Result<(), ClusterWriteTxnError> {
-        let options = SessionTransactionOptions::from(
-            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-        )
-        .with_request_source(self.request_source.clone());
-        self.transactions
-            .commit(&self.storage.buffer(), Some(self.start_ts), "default", options)
+        let transaction = self.transaction.take().ok_or_else(|| {
+            ClusterWriteTxnError(StorageError::Backend("the transaction already ended".to_owned()))
+        })?;
+        transaction
+            .commit(&self.storage.buffer())
             .map(|_| ())
             .map_err(|error| ClusterWriteTxnError(StorageError::Sql(error.into())))
     }
@@ -1796,7 +1641,7 @@ impl tidb_txnkv::NewTxnTransaction for ClusterWriteTxn {
 /// The attempts of [`tidb_kv::storage::KvStorage::run_in_new_write_txn`].
 struct ClusterWriteTxnStorage(Arc<dyn ClusterTransactions>);
 
-impl tidb_txnkv::NewTxnStorage for ClusterWriteTxnStorage {
+impl tidb_kv::NewTxnStorage for ClusterWriteTxnStorage {
     type Transaction = ClusterWriteTxn;
 
     fn keyspace_id(&self) -> u32 {
@@ -1805,20 +1650,31 @@ impl tidb_txnkv::NewTxnStorage for ClusterWriteTxnStorage {
     type Error = ClusterWriteTxnError;
 
     fn begin(&mut self) -> Result<ClusterWriteTxn, ClusterWriteTxnError> {
-        // Go's internal transactions run in the default resource group.
-        let snapshot = self
+        // Go's internal transactions run in the default resource group, with
+        // `Storage.Begin`'s plain options.
+        let transaction = self
             .0
-            .open_snapshot("default")
+            .begin(
+                false,
+                false,
+                "default",
+                SessionTransactionOptions::from(
+                    tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
+                ),
+            )
             .map_err(|error| ClusterWriteTxnError(StorageError::Backend(error)))?;
-        let start_ts = snapshot.start_ts();
-        let mut slot = tidb_store_driver_txn::cluster_storage::SwappableSnapshot::new();
-        slot.bind(snapshot);
-        let snapshot: Arc<Mutex<dyn ClusterSnapshot>> = Arc::new(Mutex::new(slot));
+        let start_ts = transaction.start_ts();
+        let buffer = MutationBuffer::new();
+        transaction.bind_mutation_buffer(&buffer);
+        let snapshot = transaction
+            .snapshot()
+            .map_err(|error| ClusterWriteTxnError(StorageError::Backend(error)))?;
+        let snapshot: Arc<dyn ClusterSnapshot> = Arc::from(snapshot);
         Ok(ClusterWriteTxn {
-            transactions: Arc::clone(&self.0),
+            transaction: Some(transaction),
             start_ts,
-            storage: tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(MutationBuffer::new(), snapshot),
-            request_source: tidb_txnkv::RequestSource::default(),
+            storage: tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(buffer, snapshot),
+            request_source: tidb_kv::RequestSource::default(),
         })
     }
 }
@@ -1833,8 +1689,8 @@ pub struct ClusterNewTxn {
     transactions: Arc<dyn ClusterTransactions>,
     start_ts: u64,
     resource_group: String,
-    request_source: tidb_txnkv::RequestSource,
-    mutations: Vec<tidb_txnkv::transaction::BufferMutation>,
+    request_source: tidb_kv::RequestSource,
+    mutations: Vec<tidb_kv::transaction::BufferMutation>,
 }
 
 impl ClusterNewTxn {
@@ -1844,7 +1700,7 @@ impl ClusterNewTxn {
     ///
     /// The mutation's refusal of `key`.
     pub fn delete(&mut self, key: Vec<u8>) -> Result<(), ClusterNewTxnError> {
-        let mutation = tidb_txnkv::transaction::BufferMutation::delete(key)
+        let mutation = tidb_kv::transaction::BufferMutation::delete(key)
             .map_err(|error| ClusterNewTxnError(SqlQueryError::unknown(error.to_string())))?;
         self.mutations.push(mutation);
         Ok(())
@@ -1863,29 +1719,37 @@ impl fmt::Display for ClusterNewTxnError {
 
 impl std::error::Error for ClusterNewTxnError {}
 
-impl tidb_txnkv::NewTxnError for ClusterNewTxnError {
+impl tidb_kv::NewTxnError for ClusterNewTxnError {
     /// Go `kv.IsTxnRetryableError`.
     fn is_retryable(&self) -> bool {
         use tidb_errno::errcode::{ErrTxnRetryable, ErrWriteConflict, ErrWriteConflictInTiDB};
         matches!(self.0.code, ErrTxnRetryable | ErrWriteConflict | ErrWriteConflictInTiDB)
     }
+
+    fn txn_retryable() -> Self {
+        Self(SqlQueryError::from(tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE)))
+    }
+
+    fn new_error(message: &str) -> Self {
+        Self(SqlQueryError::unknown(message))
+    }
 }
 
-impl tidb_txnkv::TxnResourceGroup for ClusterNewTxn {
+impl tidb_kv::TxnResourceGroup for ClusterNewTxn {
     fn set_resource_group_name(&mut self, name: &str) {
         name.clone_into(&mut self.resource_group);
     }
 }
 
-impl tidb_txnkv::NewTxnTransaction for ClusterNewTxn {
+impl tidb_kv::NewTxnTransaction for ClusterNewTxn {
     type Error = ClusterNewTxnError;
 
     fn start_ts(&self) -> u64 {
         self.start_ts
     }
 
-    fn set_option(&mut self, option: tidb_txnkv::OptionKey, value: tidb_txnkv::TxnOptionValue) {
-        use tidb_txnkv::{OptionKey, TxnOptionValue};
+    fn set_option(&mut self, option: tidb_kv::OptionKey, value: tidb_kv::TxnOptionValue) {
+        use tidb_kv::{OptionKey, TxnOptionValue};
         match (option, value) {
             (OptionKey::RequestSourceInternal, TxnOptionValue::Bool(internal)) => {
                 self.request_source.internal = internal;
@@ -1916,7 +1780,7 @@ impl tidb_txnkv::NewTxnTransaction for ClusterNewTxn {
     }
 }
 
-impl tidb_txnkv::NewTxnStorage for ClusterNewTxnStorage {
+impl tidb_kv::NewTxnStorage for ClusterNewTxnStorage {
     type Transaction = ClusterNewTxn;
 
     fn keyspace_id(&self) -> u32 {
@@ -1934,7 +1798,7 @@ impl tidb_txnkv::NewTxnStorage for ClusterNewTxnStorage {
             transactions: Arc::clone(&self.0),
             start_ts: snapshot.start_ts(),
             resource_group: "default".to_owned(),
-            request_source: tidb_txnkv::RequestSource::default(),
+            request_source: tidb_kv::RequestSource::default(),
             mutations: Vec::new(),
         })
     }
@@ -1943,7 +1807,7 @@ impl tidb_txnkv::NewTxnStorage for ClusterNewTxnStorage {
 #[cfg(test)]
 mod cluster_new_txn_tests {
     use super::*;
-    use tidb_txnkv::NewTxnError as _;
+    use tidb_kv::NewTxnError as _;
 
     /// Go `kv.IsTxnRetryableError`: `RunInNewTxn` retries the retryable
     /// transaction error, the write conflicts and nothing else.

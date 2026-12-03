@@ -445,6 +445,17 @@ impl Syncer {
     /// Without a client the map is this node alone, which is Go's
     /// single-node answer.
     pub fn get_all_server_info(&self) -> Result<HashMap<String, ServerInfo>, String> {
+        if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo") {
+            let res: HashMap<String, serde_json::Value> =
+                serde_json::from_str(&value.string()).map_err(|error| error.to_string())?;
+            let mut all = HashMap::with_capacity(res.len());
+            for (key, value) in res {
+                let mut info = ServerInfo::default();
+                info.unmarshal(value.to_string().as_bytes()).map_err(|error| error.to_string())?;
+                all.insert(key, info);
+            }
+            return Ok(all);
+        }
         let Some(etcd) = self.etcd.as_ref() else {
             let info = self.get_local_server_info();
             return Ok(HashMap::from([(info.static_info.id.clone(), info)]));
@@ -526,7 +537,7 @@ impl Syncer {
         let info = self.get_local_server_info();
         format!(
             "{TOPOLOGY_INFORMATION_PATH}/{}",
-            join_host_port(&info.static_info.ip, info.static_info.port)
+            tidb_go_net::join_host_port_number(&info.static_info.ip, info.static_info.port)
         )
     }
 
@@ -653,55 +664,29 @@ impl Syncer {
     }
 }
 
-/// Go `uuid.New().String()`: the random (version 4) UUID a TiDB node mints
-/// for its DDL owner and then publishes as its server-info id.
+/// Go `uuid.New().String()`: the random v4 UUID published as the DDL owner ID.
 ///
-/// Go's `domain.NewDomain` takes this id once per process and hands it to
-/// the syncer; it is what `TIDB_SERVERS_INFO.DDL_ID` reports and what a
-/// peer's stale-entry cleanup matches on. The RFC 4122 layout is
-/// observable through those readers -- version nibble `4`, variant bits
-/// `10` -- so it is reproduced rather than approximated.
-///
-/// Falls back to a zero-filled id when the OS random source is
-/// unavailable, which keeps a node startable rather than failing on a
-/// name.
+/// # Panics
+/// Panics if the operating system cannot supply secure random bytes.
 #[must_use]
 pub fn new_node_id() -> String {
-    let mut bytes = [0_u8; 16];
-    if getrandom::fill(&mut bytes).is_err() {
-        bytes = [0; 16];
-    }
-    // RFC 4122 §4.4: version 4 in the high nibble of byte 6, variant 10 in
-    // the top bits of byte 8.
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex = |slice: &[u8]| -> String { slice.iter().map(|byte| format!("{byte:02x}")).collect() };
-    format!(
-        "{}-{}-{}-{}-{}",
-        hex(&bytes[0..4]),
-        hex(&bytes[4..6]),
-        hex(&bytes[6..8]),
-        hex(&bytes[8..10]),
-        hex(&bytes[10..16])
-    )
+    #[cfg(target_os = "macos")]
+    let fill = |bytes: &mut [u8]| security_framework::random::SecRandom::default().copy_bytes(bytes);
+    #[cfg(not(target_os = "macos"))]
+    let fill = getrandom::fill;
+
+    node_id_with_random(fill)
 }
 
-/// Go `stringutil.BuildStringFromLabels`: `k=v` pairs joined by commas in
-/// SORTED KEY order -- Go sorts explicitly so the rendering is stable --
-/// and the empty map renders as the empty string rather than a stray
-/// separator.
-#[must_use]
-pub fn build_string_from_labels(labels: &HashMap<String, String>) -> String {
-    if labels.is_empty() {
-        return String::new();
-    }
-    let mut keys: Vec<&String> = labels.keys().collect();
-    keys.sort();
-    keys.into_iter()
-        .map(|key| format!("{key}={}", labels[key]))
-        .collect::<Vec<_>>()
-        .join(",")
+fn node_id_with_random<E: std::fmt::Debug>(
+    fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+) -> String {
+    let mut bytes = [0; 16];
+    fill(&mut bytes).expect("unable to generate a random server ID");
+    uuid::Builder::from_random_bytes(bytes).into_uuid().to_string()
 }
+
+pub use tidb_stringutil::build_string_from_labels;
 
 /// Go `getServerInfo` (`syncer.go:481`): this node's own record, read out
 /// of the global config at startup.
@@ -723,7 +708,7 @@ pub fn server_info_from_config(
     server_id_getter: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     start_timestamp: i64,
 ) -> ServerInfo {
-    ServerInfo {
+    let mut info = ServerInfo {
         static_info: crate::serverinfo::StaticInfo {
             id: id.to_owned(),
             ip: config.advertise_address.clone(),
@@ -742,7 +727,12 @@ pub fn server_info_from_config(
         dynamic_info: crate::serverinfo::DynamicInfo {
             labels: config.labels.clone(),
         },
+    };
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/serverinfo/mockServerInfo").is_some_and(|value| value.bool()) {
+        info.static_info.start_timestamp = 1_282_967_700;
+        info.dynamic_info.labels = [("foo".to_owned(), "bar".to_owned())].into_iter().collect();
     }
+    info
 }
 
 /// How often each loop ticks. Go's own intervals are the defaults; the
@@ -1438,6 +1428,12 @@ mod tests {
         assert_eq!(topology.ip, "10.0.0.7");
     }
 
+    #[test]
+    #[should_panic(expected = "unable to generate a random server ID")]
+    fn a_node_id_requires_fresh_entropy() {
+        node_id_with_random(|_| Err("random source unavailable"));
+    }
+
     /// Go's uuid v4 layout is observable through `TIDB_SERVERS_INFO.DDL_ID`
     /// and through the stale-entry match, so the shape is pinned: 36
     /// characters, dashes in the RFC 4122 positions, version nibble `4`,
@@ -1529,6 +1525,17 @@ mod tests {
             "with no client every id answers the local info"
         );
     }
+    /// Go `getServerInfo`'s `mockServerInfo` (Go `TestTopology`): a fixed
+    /// start time and `foo=bar` labels.
+    #[test]
+    fn mock_server_info_fixes_the_start_time_and_labels() {
+        let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/domain/serverinfo/mockServerInfo", "return(true)");
+        let config = tidb_config::config_tree::config::Config::default();
+        let info = server_info_from_config("1", &config, "", None, 0);
+        assert_eq!(info.static_info.start_timestamp, 1_282_967_700);
+        assert_eq!(info.dynamic_info.labels, HashMap::from([("foo".to_owned(), "bar".to_owned())]));
+    }
+
     /// Go `TestAssumedServerInfoSyncer`.
     #[test]
     fn test_assumed_server_info_syncer() {

@@ -37,9 +37,8 @@ fn show_create(tk: &mut Session, table: &str) -> String {
 
 #[test]
 fn test_create_materialized_view_log_pre_split_options() {
-    // Go sets `ddl.EnableSplitTableRegion`; this node splits tables when
-    // `split-table` is on, its default.
-    assert!(tidb_config::config_tree::config::get_global_config().split_table);
+    // Go `atomic.StoreUint32(&ddl.EnableSplitTableRegion, 1)`.
+    tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
     let (stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "set @@session.tidb_scatter_region='table'",

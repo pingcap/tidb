@@ -45,8 +45,9 @@ impl SessionExtendedInfoSchema {
                             .map(|(key, entry)| (key.database.clone(), entry)),
                     );
                 for (database_name, entry) in entries {
-                    // Go `Handle.isSystemTable`: `filter.IsSystemSchema(db.Name.L)`.
-                    let system_schema = tidb_filter::is_system_schema(&database_name);
+                    // Go `Handle.isSystemTable`: `filter.IsSystemSchema(db.Name.L)`,
+                    // which `SkipSystemTableCheck` skips in tests.
+                    let system_schema = !skip_system_table_check() && tidb_filter::is_system_schema(&database_name);
                     {
                         let TableEntry::Kv(table) = entry.as_ref() else {
                             continue;
@@ -76,7 +77,7 @@ impl SessionExtendedInfoSchema {
             Some(Arc::new(tidb_stats::PseudoStatsTable {
                 info: table.info.clone(), partitioned: meta.get_partition_info().is_some(),
                 cacheable: meta.temp_table_type == tidb_model::TempTableType::NONE
-                    && !tidb_filter::is_system_schema(item.db_name.lowercase()),
+                    && (skip_system_table_check() || !tidb_filter::is_system_schema(item.db_name.lowercase())),
             }))
         })
     }
@@ -152,4 +153,12 @@ impl SessionExtendedInfoSchema {
         }
         name
     }
+}
+
+/// Go `tableStatsGetter.getStatsByPhysicalID`'s `SkipSystemTableCheck`: a
+/// test caches a system table's pseudo statistics like any other's.
+fn skip_system_table_check() -> bool {
+    let mut skip = false;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/SkipSystemTableCheck", |value| skip = value.as_bool() == Some(true));
+    skip
 }

@@ -915,8 +915,10 @@ impl RangeDetacher<'_> {
                 )?
             };
             ranges = new_ranges;
-            if fallback {
-                self.record_range_fallback();
+            if fallback.fell_back() {
+                if fallback == super::ranger::RangeFallback::Memory {
+                    self.record_range_fallback();
+                }
                 let remained = access_conds.split_off(i);
                 return Ok((ranges, access_conds, remained));
             }
@@ -967,8 +969,10 @@ impl RangeDetacher<'_> {
                 )?
             };
             ranges = new_ranges;
-            if fallback {
-                self.record_range_fallback();
+            if fallback.fell_back() {
+                if fallback == super::ranger::RangeFallback::Memory {
+                    self.record_range_fallback();
+                }
                 let remained = access_conds.split_off(eq_and_in_count);
                 return Ok((ranges, access_conds, remained));
             }
@@ -1239,7 +1243,7 @@ fn merge_two_cnf_ranges(
     let Some(mut merged) = range_result else {
         return other;
     };
-    let Some(other) = other else {
+    let Some(mut other) = other else {
         return Some(merged);
     };
     let mut try_heuristic = false;
@@ -1254,9 +1258,9 @@ fn merge_two_cnf_ranges(
             if other_is_subset {
                 return Some(other);
             }
-            match super::types::intersect_ranges(
-                &other.range_result.ranges,
-                &merged.range_result.ranges,
+            match super::types::intersect_owned_ranges(
+                &mut other.range_result.ranges,
+                &mut merged.range_result.ranges,
             ) {
                 None => try_heuristic = true,
                 Some(intersection) => {
@@ -1383,6 +1387,42 @@ impl RangeDetacher<'_> {
     }
 
     /// Go `chooseBetweenRangeAndPoint` (Fix54337-gated; a no-op when off).
+    /// Go `intersectAppendedRanges` (master #72802, #73064): restores the
+    /// constraints on the leading columns that were left as residual filters
+    /// while building ranges on the suffix columns.
+    fn intersect_appended_ranges(&self, res: &mut DetachRangeResult, best: Option<&CnfItemRangeResult>) {
+        if !self.fix_54337 {
+            return;
+        }
+        let Some(best) = best else { return };
+        let intersected = super::ranger::intersect_sorted_ranges(
+            &res.ranges,
+            &best.range_result.ranges,
+            self.range_max_size,
+            self.merge_consecutive,
+        );
+        let intersection = match intersected {
+            Ok((_, true)) => {
+                self.record_range_fallback();
+                return;
+            }
+            Ok((intersection, false)) => intersection,
+            Err(_) => return,
+        };
+        res.ranges = intersection;
+        res.access_conds = append_conditions_if_not_exist(
+            std::mem::take(&mut res.access_conds),
+            &best.range_result.access_conds,
+        );
+        // "Access conditions can describe only an approximation (e.g. prefix
+        // indexes). Neither candidate's residual filters can be removed
+        // merely by intersecting."
+        res.remained_conds = append_conditions_if_not_exist(
+            std::mem::take(&mut res.remained_conds),
+            &best.range_result.remained_conds,
+        );
+    }
+
     fn choose_between_range_and_point(
         &self,
         res: &mut DetachRangeResult,
@@ -1547,6 +1587,7 @@ impl RangeDetacher<'_> {
                     }
                     res.eq_or_in_count += tail_res.eq_or_in_count;
                 }
+                self.intersect_appended_ranges(&mut res, best.as_ref());
                 return Ok(res);
             }
             res.remained_conds.extend(tail_res.remained_conds);
@@ -1583,6 +1624,14 @@ impl RangeDetacher<'_> {
                 if best_is_subset && !point_is_subset {
                     res.remained_conds =
                         remove_conditions(&res.remained_conds, &best.range_result.access_conds);
+                    // Go master #73064: "Access conditions may only yield
+                    // approximate ranges, e.g. for prefix indexes. Preserve
+                    // the chosen candidate's residual filters when replacing
+                    // the ranges."
+                    res.remained_conds = append_conditions_if_not_exist(
+                        std::mem::take(&mut res.remained_conds),
+                        &best.range_result.remained_conds,
+                    );
                     res.ranges = best.range_result.ranges.clone();
                     res.access_conds = best.range_result.access_conds.clone();
                 }
@@ -1714,8 +1763,10 @@ impl RangeDetacher<'_> {
                     self.eval_expression,
                     &mut self.skip_plan_cache_reason,
                 )?;
-                if fallback {
-                    self.record_range_fallback();
+                if fallback.fell_back() {
+                    if fallback == super::ranger::RangeFallback::Memory {
+                        self.record_range_fallback();
+                    }
                     return Ok((
                         super::points::full_range(),
                         Vec::new(),
@@ -2079,6 +2130,45 @@ mod tests {
             FieldType::new(FieldTypeCode::LongLong),
             args,
         ).unwrap()
+    }
+
+    #[test]
+    fn cnf_intersection_reuses_owned_byte_bounds() {
+        use crate::types::Range;
+        use tidb_charset::Collation;
+
+        let candidate = |low: &[u8], high: &[u8]| {
+            get_cnf_item_range_result(
+                DetachRangeResult {
+                    ranges: vec![Range {
+                        low_val: vec![Datum::Bytes(low.to_vec())].into(),
+                        high_val: vec![Datum::Bytes(high.to_vec())].into(),
+                        collators: vec![Collation::Binary],
+                        ..Range::default()
+                    }],
+                    ..DetachRangeResult::default()
+                },
+                0,
+                true,
+            )
+        };
+        let byte_buffer = |datum: &Datum| match datum {
+            Datum::Bytes(bytes) => bytes.as_ptr(),
+            _ => unreachable!(),
+        };
+        let first = candidate(b"first", b"third");
+        let second = candidate(b"second", b"upper");
+        let low = byte_buffer(&second.range_result.ranges[0].low_val[0]);
+        let high = byte_buffer(&first.range_result.ranges[0].high_val[0]);
+        let merged = merge_two_cnf_ranges(&int_const(1), Some(first), Some(second), true).unwrap();
+        let [range] = merged.range_result.ranges.as_slice() else {
+            panic!("expected one intersection");
+        };
+        assert_eq!(byte_buffer(&range.low_val[0]), low);
+        assert_eq!(byte_buffer(&range.high_val[0]), high);
+        assert_eq!(range.low_val, [Datum::Bytes(b"second".to_vec())]);
+        assert_eq!(range.high_val, [Datum::Bytes(b"third".to_vec())]);
+        assert_eq!(merged.range_result.access_conds.len(), 1);
     }
 
     /// The CNF walk: conditions over the checked column become access

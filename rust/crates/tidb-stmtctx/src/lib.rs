@@ -15,6 +15,10 @@
 //! Go `pkg/sessionctx/stmtctx`: the statement-scoped state Go keeps below
 //! the session variables, which `pkg/sessionctx/variable` imports.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod process_plan;
 pub mod used_stats;
 

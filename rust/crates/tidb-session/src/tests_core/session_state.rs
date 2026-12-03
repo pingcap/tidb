@@ -33,7 +33,8 @@ fn resource_group_is_session_scoped_and_statement_hint_overrides_once() {
     let hinted = session
         .parse_statement("SELECT /*+ RESOURCE_GROUP(Burst) */ 1")
         .unwrap();
-    assert_eq!(session.statement_resource_group(&hinted), "Burst");
+    // Go `optimize.go` lowercases the hinted name (`lowerRgName`).
+    assert_eq!(session.statement_resource_group(&hinted), "burst");
     assert_eq!(session.current_resource_group(), "analytics");
     session.activate_statement_resource_group(&hinted);
     assert_eq!(session.active_resource_group(), "burst");
@@ -146,7 +147,7 @@ fn statement_hints_use_the_canonical_parse_result() {
     assert_eq!(session.stmt_hints.replica_read, 1);
     assert_eq!(
         session.statement_context(false).replica_read(),
-        tidb_txnkv::ReplicaReadType::Follower,
+        tidb_kv::ReplicaReadType::Follower,
     );
 
     // Statement-local fields are not part of the generation-cached session
@@ -156,7 +157,7 @@ fn statement_hints_use_the_canonical_parse_result() {
     let ctx = session.statement_context(false);
     assert!(ctx.get_enable_index_merge());
     assert!(ctx.allow_in_subq_to_join_and_agg());
-    assert_eq!(ctx.replica_read(), tidb_txnkv::ReplicaReadType::Leader,);
+    assert_eq!(ctx.replica_read(), tidb_kv::ReplicaReadType::Leader,);
     assert_eq!(
         ctx.statement_memory().quota(),
         session
@@ -179,14 +180,14 @@ fn replica_read_sysvar_reaches_statement_snapshot() {
     session.run("SET tidb_replica_read = 'follower'").unwrap();
     assert_eq!(
         session.statement_context(false).replica_read(),
-        tidb_txnkv::ReplicaReadType::Follower,
+        tidb_kv::ReplicaReadType::Follower,
     );
     session
         .run("SET tidb_replica_read = 'leader-and-follower'")
         .unwrap();
     assert_eq!(
         session.statement_context(false).replica_read(),
-        tidb_txnkv::ReplicaReadType::Mixed,
+        tidb_kv::ReplicaReadType::Mixed,
     );
 }
 
@@ -1339,7 +1340,7 @@ fn last_query_info_starts_as_gos_zero_value() {
     assert_eq!(
         crate::tests_support::row_text(session.run("SELECT @@tidb_last_query_info")),
         vec![vec![
-            r#"{"txn_scope":"","start_ts":0,"for_update_ts":0,"ru_consumption":0}"#.to_owned()
+            r#"{"txn_scope":"","start_ts":0,"for_update_ts":0,"ru_consumption":0,"ru_v2_consumption":0}"#.to_owned()
         ]]
     );
 }
@@ -1431,19 +1432,22 @@ fn session_migration_rejects_malformed_state_before_restoring_handlers() {
 }
 
 #[test]
-fn session_migration_batch_grant_accounts_print_raw_in_single_quotes() {
-    // Go `showGrants` prints the account as `'%s'@'%s'` whatever the SQL
-    // mode; only schema and table names follow it.
+fn session_migration_batch_grant_accounts_are_escaped_under_the_sql_mode() {
+    // Go master `showGrants` (#70774) escapes the account as identifiers
+    // (`formatAccountName`): backquotes, or double quotes under ANSI_QUOTES,
+    // each doubled inside the name.
     let mut session = Session::new();
     session.attach_privileges(tidb_privilege::PrivilegeRegistry::default());
     session.run("CREATE USER 'quote`\"user'@'%'").unwrap();
-    for sql_mode in ["''", "'ANSI_QUOTES'"] {
+    for (sql_mode, shown) in [
+        ("''", "GRANT USAGE ON *.* TO `quote``\"user`@`%`"),
+        ("'ANSI_QUOTES'", "GRANT USAGE ON *.* TO \"quote`\"\"user\"@\"%\""),
+    ] {
         session.run(&format!("SET sql_mode={sql_mode}")).unwrap();
         assert_eq!(
             session.run("SHOW GRANTS FOR 'quote`\"user'@'%'").unwrap(),
-            StmtResult::Rows(vec![vec![Datum::new_string_datum(
-                "GRANT USAGE ON *.* TO 'quote`\"user'@'%'"
-            )]])
+            StmtResult::Rows(vec![vec![Datum::new_string_datum(shown)]]),
+            "{sql_mode}"
         );
     }
 }
@@ -1589,9 +1593,9 @@ fn show_session_states_signs_a_token_for_the_logged_in_user_like_go() {
         panic!("SHOW SESSION_STATES returns rows")
     };
     let token = crate::datum_text(&rows[0][1]).expect("a token for the logged-in user");
-    tidb_sessionstates::validate_session_token(token.as_bytes(), "migrated").unwrap();
+    tidb_sessionstates::validate_session_token(token.as_bytes(), "migrated", "%").unwrap();
     let error =
-        tidb_sessionstates::validate_session_token(token.as_bytes(), "another_user").unwrap_err();
+        tidb_sessionstates::validate_session_token(token.as_bytes(), "another_user", "%").unwrap_err();
     assert!(error.contains("username does not match"), "{error}");
 
     let mut anonymous = Session::new();

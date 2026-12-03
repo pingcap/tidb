@@ -20,6 +20,8 @@ use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Go `PessimisticRRTxnContextProvider`: reads at the start timestamp; a DML
 /// or locking read at a fresh for-update timestamp, resolved at its first
@@ -27,16 +29,27 @@ use tidb_store_driver_error::sql_query_error::SqlQueryError;
 /// reads at the timestamp the lock step advanced to.
 pub struct PessimisticRRTxnContextProvider {
     txn: Box<dyn OpenClusterTransaction>,
-    /// The for-update timestamp `OnStmtRetry` fetched for the current
-    /// statement's retry.
+    /// The for-update timestamp the current statement's retry reads and
+    /// locks at (Go `forUpdateTS` after `OnStmtRetry`).
     retry_ts: Option<u64>,
+    /// Go `latestForUpdateTS`: what `updateForUpdateTS` fetched after a
+    /// lock error, promoted by `OnStmtRetry`.
+    latest_for_update_ts: Option<u64>,
+    /// Go `optimizeForNotFetchingLatestTS`: set by the plan advisor, read
+    /// by the deferred snapshot's `getForUpdateTs`.
+    optimize_for_not_fetching_latest_ts: Arc<AtomicBool>,
 }
 
 impl PessimisticRRTxnContextProvider {
     /// The provider of a pessimistic REPEATABLE-READ transaction.
     #[must_use]
     pub fn new(txn: Box<dyn OpenClusterTransaction>) -> Self {
-        Self { txn, retry_ts: None }
+        Self {
+            txn,
+            retry_ts: None,
+            latest_for_update_ts: None,
+            optimize_for_not_fetching_latest_ts: Arc::default(),
+        }
     }
 
     fn retry_snapshot(&self, locking: bool) -> Option<Result<Box<dyn ClusterSnapshot>, SqlQueryError>> {
@@ -59,15 +72,12 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         Ok(())
     }
 
-    // Go `basePessimisticTxnContextProvider.OnPessimisticStmtEnd`.
     fn on_pessimistic_stmt_end(
         &mut self,
         _cx: &mut dyn TxnContext,
         is_successful: bool,
     ) -> Result<(), SqlQueryError> {
-        self.txn
-            .finish_pessimistic_statement(is_successful)
-            .map_err(SqlQueryError::unknown)
+        super::on_pessimistic_stmt_end(&*self.txn, is_successful)
     }
 
     fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, SqlQueryError> {
@@ -100,8 +110,12 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
     ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
         let locking = cx.locking_read();
         self.retry_snapshot(locking).unwrap_or_else(|| {
+            let source = super::for_update_ts_source(
+                Arc::clone(&self.optimize_for_not_fetching_latest_ts),
+                cx.oracle(),
+            );
             self.txn
-                .deferred_statement_snapshot(locking)
+                .deferred_statement_snapshot(locking, source)
                 .map_err(SqlQueryError::unknown)
         })
     }
@@ -112,7 +126,10 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         _rc_write_check_ts: bool,
         _auto_commit_txn: bool,
     ) -> Option<std::sync::Arc<dyn tidb_sessionctx::TxnPlanAdvisor>> {
-        Some(std::sync::Arc::new(RRPlanAdvisor { future: crate::txn_future(&*self.txn) }))
+        Some(Arc::new(RRPlanAdvisor {
+            future: crate::txn_future(&*self.txn),
+            optimize_for_not_fetching_latest_ts: Arc::clone(&self.optimize_for_not_fetching_latest_ts),
+        }))
     }
 
     fn on_stmt_start(
@@ -121,13 +138,22 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         _node: Option<&tidb_ast::Stmt>,
     ) -> Result<(), SqlQueryError> {
         self.retry_ts = None;
+        self.latest_for_update_ts = None;
+        self.optimize_for_not_fetching_latest_ts.store(false, Ordering::Release);
         Ok(())
     }
 
-    // Go `updateForUpdateTS` (RC: `prepareStmt`'s fresh statement future).
+    // Go `PessimisticRRTxnContextProvider.OnStmtRetry`: the timestamp
+    // `updateForUpdateTS` fetched becomes the statement's, and fair locking
+    // retries (`retryFairLockingIfNeeded`).
+    // With no lock error's timestamp, Go resets `forUpdateTS` to 0 and the
+    // retry fetches a fresh one when it next reads (here, the deferred
+    // snapshot's first read).
     fn on_stmt_retry(&mut self, _cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
-        self.retry_ts = Some(self.txn.advance_for_update_ts().map_err(SqlQueryError::unknown)?);
-        Ok(())
+        super::on_stmt_retry(&*self.txn);
+        self.retry_ts = self.latest_for_update_ts;
+        self.optimize_for_not_fetching_latest_ts.store(false, Ordering::Release);
+        self.txn.retry_fair_locking().map_err(SqlQueryError::unknown)
     }
 
     /// Go `handleAfterPessimisticLockError`: a write conflict or a
@@ -136,16 +162,39 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
     /// `ErrorAction` Go answers for it.
     fn on_stmt_error_for_next_action(
         &mut self,
-        _cx: &mut dyn TxnContext,
+        cx: &mut dyn TxnContext,
         point: StmtErrorHandlePoint,
         _error: SqlQueryError,
     ) -> Result<StmtErrorAction, SqlQueryError> {
         match point {
-            StmtErrorHandlePoint::AfterPessimisticLock => retry_ready(),
+            // Go `handleAfterPessimisticLockError`: `updateForUpdateTS`, then
+            // retry.
+            StmtErrorHandlePoint::AfterPessimisticLock => {
+                update_for_update_ts(&*self.txn, cx, &mut self.latest_for_update_ts)?;
+                retry_ready()
+            }
             StmtErrorHandlePoint::AfterQuery => no_idea(),
         }
     }
 
+}
+
+/// Go `updateForUpdateTS`: a fresh `CurrentVersion` becomes the
+/// transaction's for-update timestamp (`TxnCtx.SetForUpdateTS`,
+/// `txn.SetOption(kv.SnapshotTS, ...)`) and the provider's latest one.
+pub(crate) fn update_for_update_ts(
+    txn: &dyn OpenClusterTransaction,
+    cx: &dyn TxnContext,
+    latest: &mut Option<u64>,
+) -> Result<(), SqlQueryError> {
+    txn_start_ts(txn)?;
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/RequestTsoFromPD").is_some() {
+        cx.tso_counters().tso_request_count_inc();
+    }
+    let version = cx.current_version()?;
+    txn.set_for_update_ts(version).map_err(SqlQueryError::unknown)?;
+    *latest = Some(version);
+    Ok(())
 }
 
 /// Go `PessimisticRRTxnContextProvider.AdviseOptimizeWithPlan`: a point get
@@ -154,6 +203,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
 #[derive(Debug)]
 pub struct RRPlanAdvisor {
     future: Option<crate::WeakTxnFuture>,
+    optimize_for_not_fetching_latest_ts: Arc<AtomicBool>,
 }
 
 impl tidb_sessionctx::TxnPlanAdvisor for RRPlanAdvisor {
@@ -161,9 +211,12 @@ impl tidb_sessionctx::TxnPlanAdvisor for RRPlanAdvisor {
         &self,
         plan: &dyn std::any::Any,
         _insert_replace_or_on_duplicate: bool,
-    ) -> Option<bool> {
-        let plan = plan.downcast_ref::<PhysicalPlan>()?;
-        not_need_get_latest_ts_from_pd(plan, false).then_some(false)
+    ) -> bool {
+        if let Some(plan) = plan.downcast_ref::<PhysicalPlan>() {
+            self.optimize_for_not_fetching_latest_ts
+                .store(not_need_get_latest_ts_from_pd(plan, false), Ordering::Release);
+        }
+        false
     }
 
     fn advise_warmup(&self) {
@@ -194,5 +247,152 @@ pub fn not_need_get_latest_ts_from_pd(plan: &PhysicalPlan, in_lock_or_write_stmt
                     not_need_get_latest_ts_from_pd(child, is_physical_lock || in_lock_or_write_stmt)
                 })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tidb_store_driver_txn::cluster_storage::MutationBuffer;
+
+    /// What the provider asked of the transaction, in order.
+    #[derive(Default)]
+    struct RecordingTxn {
+        calls: std::sync::Arc<Mutex<Vec<String>>>,
+        source: std::sync::Arc<Mutex<Option<tidb_domain_core::cluster_transactions::ForUpdateTsSource>>>,
+    }
+
+    impl OpenClusterTransaction for RecordingTxn {
+        fn start_ts(&self) -> u64 {
+            10
+        }
+        fn opened_at(&self) -> std::time::Instant {
+            std::time::Instant::now()
+        }
+        fn statement_count(&self) -> u64 {
+            0
+        }
+        fn note_statement(&self) {}
+        fn set_resource_group_name(&self, _name: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_statement_assertion_level(&self, _level: tidb_proto::KvrpcAssertionLevel) -> Result<(), String> {
+            Ok(())
+        }
+        fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {
+            Err("unused".to_owned())
+        }
+        fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
+            Ok(0)
+        }
+        fn rollback(self: Box<Self>) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("SetForUpdateTS({timestamp})"));
+            Ok(())
+        }
+        fn retry_fair_locking(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("RetryFairLocking".to_owned());
+            Ok(())
+        }
+        fn deferred_statement_snapshot(
+            &self,
+            _locking: bool,
+            source: tidb_domain_core::cluster_transactions::ForUpdateTsSource,
+        ) -> Result<Box<dyn ClusterSnapshot>, String> {
+            *self.source.lock().unwrap() = Some(source);
+            Err("captured".to_owned())
+        }
+    }
+
+    struct Cx;
+
+    impl crate::isolation::ProviderSessionVars for Cx {
+        fn retry_limit(&self) -> i64 {
+            0
+        }
+        fn snapshot_ts(&self) -> u64 {
+            0
+        }
+        fn in_txn(&self) -> bool {
+            true
+        }
+        fn in_restricted_sql(&self) -> bool {
+            false
+        }
+        fn disable_txn_auto_retry(&self) -> bool {
+            true
+        }
+    }
+
+    impl TxnContext for Cx {
+        fn rc_check_ts(&self) -> bool {
+            false
+        }
+        fn set_rc_check_ts(&mut self) {}
+        fn pessimistic_fair_locking(&self) -> bool {
+            true
+        }
+        fn need_set_rc_check_ts_flag(&self, _node: &tidb_ast::Stmt) -> bool {
+            false
+        }
+        fn locking_read(&self) -> bool {
+            false
+        }
+        fn oracle(&self) -> crate::Oracle {
+            Arc::new(|| Box::new(|| Ok(42)))
+        }
+        fn current_version(&self) -> Result<u64, SqlQueryError> {
+            Ok(42)
+        }
+        fn tso_counters(&self) -> Arc<crate::failpoint::TsoCounters> {
+            Arc::default()
+        }
+    }
+
+    /// Go `handlePessimisticLockError`: `OnStmtErrorForNextAction`'s
+    /// `updateForUpdateTS` hands the transaction a fresh `CurrentVersion`,
+    /// and `OnStmtRetry` reads at it and retries fair locking.
+    #[test]
+    fn a_lock_error_retry_moves_to_a_fresh_for_update_ts() {
+        let txn = RecordingTxn::default();
+        let calls = std::sync::Arc::clone(&txn.calls);
+        let mut provider = PessimisticRRTxnContextProvider::new(Box::new(txn));
+        let mut cx = Cx;
+        let action = provider
+            .on_stmt_error_for_next_action(
+                &mut cx,
+                StmtErrorHandlePoint::AfterPessimisticLock,
+                SqlQueryError::unknown("write conflict"),
+            )
+            .unwrap();
+        assert!(matches!(action, crate::StmtErrorAction::RetryReady));
+        provider.on_stmt_retry(&mut cx).unwrap();
+        assert_eq!(provider.retry_ts, Some(42));
+        assert_eq!(*calls.lock().unwrap(), ["SetForUpdateTS(42)", "RetryFairLocking"]);
+    }
+
+    /// Go `getForUpdateTs`: a fresh timestamp unless the plan advisor set
+    /// `optimizeForNotFetchingLatestTS` (a point get), which the next
+    /// statement's `OnStmtStart` clears.
+    #[test]
+    fn a_point_get_plan_keeps_the_for_update_ts_until_the_next_statement() {
+        let txn = RecordingTxn::default();
+        let source = std::sync::Arc::clone(&txn.source);
+        let mut provider = PessimisticRRTxnContextProvider::new(Box::new(txn));
+        let mut cx = Cx;
+        let mut ask = |provider: &mut PessimisticRRTxnContextProvider| {
+            let _ = provider.get_snapshot_with_stmt_for_update_ts(&mut cx);
+            (source.lock().unwrap().take().unwrap())().unwrap()
+        };
+        assert_eq!(ask(&mut provider), Some(42));
+        let advisor = provider.plan_advisor(false, false, false).unwrap();
+        let point_get = PhysicalPlan::PointGet(Default::default());
+        assert!(!advisor.advise_optimize_with_plan(&point_get, false));
+        assert_eq!(ask(&mut provider), None);
+        provider.on_stmt_start(&mut Cx, None).unwrap();
+        assert_eq!(ask(&mut provider), Some(42));
     }
 }

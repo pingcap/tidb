@@ -511,7 +511,7 @@ fn cluster_metadata_composes_retrievers_and_retains_warnings_on_failure() {
 #[test]
 fn closest_adaptive_balances_zones_and_updates_existing_sessions() {
     use tidb_domain::cluster_topology::ClusterTopology;
-    use tidb_txnkv::ReplicaReadType;
+    use tidb_kv::ReplicaReadType;
     let fake = Arc::new(FakeEtcd::default());
     for (id, zone) in [
         ("s1", "z1"),
@@ -594,6 +594,31 @@ fn closest_adaptive_balances_zones_and_updates_existing_sessions() {
     let topology = ClusterTopology::new(syncer, None);
     topology.check_replica_read("closest-adaptive").unwrap();
     assert!(!topology.adaptive_enabled());
+}
+
+/// Go `TestReplicaRead`'s `GetReplicaReadUnadjusted`: the session's
+/// `tidb_replica_read` as set, even for a statement replica read cannot
+/// serve (which reads the leader otherwise).
+#[test]
+fn get_replica_read_unadjusted_returns_the_session_value() {
+    use tidb_kv::ReplicaReadType;
+    let session = crate::Session::new();
+    assert_eq!(
+        session.effective_replica_read(ReplicaReadType::Follower, false),
+        ReplicaReadType::Leader
+    );
+    let _unadjusted = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/sessionctx/variable/GetReplicaReadUnadjusted",
+        "return(true)",
+    );
+    assert_eq!(
+        session.effective_replica_read(ReplicaReadType::Follower, false),
+        ReplicaReadType::Follower
+    );
+    assert_eq!(
+        session.effective_replica_read(ReplicaReadType::Leader, false),
+        ReplicaReadType::Leader
+    );
 }
 
 #[test]
@@ -722,6 +747,115 @@ fn cluster_config_checks_config_privilege_before_discovery() {
     let error = error.to_mysql_error();
     assert_eq!(error.code, 1227);
     assert!(error.message.contains("CONFIG"), "{}", error.message);
+}
+
+/// Go `mockStoreServerInfo` (TestTiFlashSystemTableWithTiFlashV620's
+/// instances): `GetStoreServerInfo` answers the failpoint's
+/// `type,address,statusAddr,version,gitHash` stores, so CLUSTER_INFO lists
+/// them after this node even with no PD to ask.
+#[test]
+fn cluster_info_lists_mock_store_server_info() {
+    use crate::tests_support::*;
+    let syncer = Arc::new(Syncer::new(mock_server_info("stores", "127.0.0.1", 4000), None));
+    let mut session = crate::Session::new();
+    session.set_server_info_syncer(syncer);
+    let sql = "SELECT TYPE, INSTANCE, STATUS_ADDRESS, VERSION, GIT_HASH FROM information_schema.cluster_info WHERE TYPE <> 'tidb'";
+    assert!(row_text(session.run(sql)).is_empty());
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/infoschema/mockStoreServerInfo",
+        r#"return("tiflash,127.0.0.1:3933,127.0.0.1:7777,,;tikv,127.0.0.1:11080,127.0.0.1:10080,v8.5.0,abc")"#,
+    );
+    assert_eq!(
+        row_text(session.run(sql)),
+        [
+            ["tiflash", "127.0.0.1:3933", "127.0.0.1:7777", "", ""],
+            ["tikv", "127.0.0.1:11080", "127.0.0.1:10080", "v8.5.0", "abc"]
+        ]
+    );
+}
+
+/// Go TestTiDBClusterConfig's `mockClusterConfigServerInfo`: the failpoint's
+/// `type,address,statusAddr` servers stand in for discovery and erase its
+/// error, then filter and fetch like discovered ones.
+#[test]
+fn cluster_config_mock_server_info_replaces_discovery() {
+    use crate::tests_support::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::Duration;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let requests = Arc::new(AtomicUsize::new(0));
+    struct ServerGuard(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for ServerGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            self.1.take().unwrap().join().unwrap();
+        }
+    }
+    let stopping = stop.clone();
+    let calls = requests.clone();
+    let server = std::thread::spawn(move || {
+        while !stopping.load(Ordering::Acquire) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(error) => panic!("{error}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            calls.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"key1":"value1","key2":{"nest1":"n-value1"}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let _server = ServerGuard(stop, Some(server));
+    let client =
+        Arc::new(tidb_executor::cluster_config::ClusterConfigClient::new(&Default::default()).unwrap());
+    // Discovery lists only this node, whose status port nothing serves.
+    let syncer = Arc::new(Syncer::new(mock_server_info("mocked-config", "127.0.0.1", 4000), None));
+    let mut session = crate::Session::new();
+    session.set_server_info_syncer(syncer);
+    session.set_cluster_config_client(client);
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/mockClusterConfigServerInfo",
+        &format!(r#"return("tidb,{address},{address};tikv,{address},{address};pd,nostatus:2379,")"#),
+    );
+    assert_eq!(
+        row_text(session.run("SELECT type, `key`, value FROM information_schema.cluster_config WHERE type IN ('tidb','tikv')")),
+        [
+            ["tidb", "key1", "value1"],
+            ["tidb", "key2.nest1", "n-value1"],
+            ["tikv", "key1", "value1"],
+            ["tikv", "key2.nest1", "n-value1"]
+        ]
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        row_text(session.run("SELECT count(*) FROM information_schema.cluster_config WHERE type='pd'")),
+        [["0"]]
+    );
+    assert_eq!(
+        session.warnings().iter().map(|warning| warning.message()).collect::<Vec<_>>(),
+        ["pd node nostatus:2379 does not contain status address"]
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
 }
 
 #[test]

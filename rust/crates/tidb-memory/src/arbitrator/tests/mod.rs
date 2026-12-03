@@ -131,13 +131,13 @@ fn set_actions(
     update: Option<Box<dyn Fn() + Send + Sync>>,
     gc: Option<Box<dyn Fn() + Send + Sync>>,
 ) {
-    *m.actions.lock().unwrap() = Arc::new(MemArbitratorActions {
+    m.actions.store(Arc::new(MemArbitratorActions {
         info: Box::new(info),
         warn: Box::new(warn),
         error: Box::new(error),
         update_runtime_mem_stats: update,
         gc,
-    });
+    }));
 }
 
 fn new_resource_pool_for_test(name: &str, alloc_align_size: i64) -> Arc<ResourcePool> {
@@ -245,8 +245,9 @@ fn get_all_entries(m: &MemArbitrator) -> HashMap<u64, Arc<RootPoolEntry>> {
     assert_eq!(m.entry_map.context_cache_num.load(SeqCst), cnt);
 
     for prio in PRIORITIES {
-        for (pos, shard) in m.entry_map.quota_shards[prio as usize].iter().enumerate() {
-            for (uid, v) in shard.lock().unwrap().entries.iter() {
+        let round = m.exec_mu.lock().unwrap();
+        for (pos, shard) in round.quota_shards[prio as usize].iter().enumerate() {
+            for (uid, v) in shard.entries.iter() {
                 let e = res.get(uid).expect("entry in quota shard must exist");
                 assert!(Arc::ptr_eq(e, v));
                 assert_eq!(
@@ -301,9 +302,7 @@ fn check_entry_quota_by_priority(
     if st.quota != 0 {
         let pos = get_quota_shard(st.quota, m.entry_map.max_quota_shard_index);
         assert_eq!(st.quota_shard, Some((expected, pos)));
-        assert!(m.entry_map.quota_shards[expected as usize][pos]
-            .lock()
-            .unwrap()
+        assert!(m.exec_mu.lock().unwrap().quota_shards[expected as usize][pos]
             .entries
             .contains_key(&e.pool.uid()));
     }
@@ -313,7 +312,7 @@ fn delete_entries_for_test(m: &Arc<MemArbitrator>, entries: &[&Arc<RootPoolEntry
     for e in entries {
         m.remove_root_pool_by_id(e.pool.uid());
     }
-    m.do_execute_cleanup_tasks();
+    m.do_execute_cleanup_tasks(&mut m.exec_mu.lock().unwrap());
     cleanup_notifer(m);
 }
 
@@ -321,7 +320,7 @@ fn reset_entries_for_test(m: &Arc<MemArbitrator>, entries: &[&Arc<RootPoolEntry>
     for e in entries {
         m.reset_root_pool_by_id(e.pool.uid(), 0, false);
     }
-    m.do_execute_cleanup_tasks();
+    m.do_execute_cleanup_tasks(&mut m.exec_mu.lock().unwrap());
     cleanup_notifer(m);
 }
 
@@ -425,7 +424,7 @@ fn check_task_exec(
 
 fn reset_exec_metrics_for_test(m: &MemArbitrator) {
     m.exec_metrics.reset();
-    m.exec_mu.lock().unwrap().blocked_state = BlockedState::default();
+    m.reset_blocked_at();
     m.set_buffer_size(0);
     for (lock, elem) in m.buffer_timed_map.iter().zip(m.buffer_timed_elems.iter()) {
         let _g = lock.write().unwrap();
@@ -515,8 +514,8 @@ fn mem_arbitrator_switch_mode() {
         ));
         assert_eq!(m.task_num_by_pattern(), [0, 1, 0, 0]);
         check_entry_quota_by_priority(&m, &entry1, ArbitrationPriority::Medium, 0);
-        assert_eq!(m.run_one_round(), -1);
-        assert_eq!(m.exec_mu.lock().unwrap().blocked_state.allocated, 0);
+        assert_eq!(m.tick(), -1);
+        assert_eq!(m.blocked_state().allocated, 0);
         assert_eq!(m.wait_alloc(&entry1), ArbitrateResult::Ok);
         assert_eq!(tasks_count(&m), 0);
 
@@ -529,7 +528,7 @@ fn mem_arbitrator_switch_mode() {
         check_entry_quota_by_priority(&m, &entry1, ArbitrationPriority::Medium, request_size);
         check_task_exec(&m, PairSuccessFail { succ: 1, fail: 0 }, 0, [0; 4]);
 
-        assert!(m.privileged_entry.lock().unwrap().is_none());
+        assert!(m.exec_mu.lock().unwrap().privileged_entry.is_none());
         assert_eq!(entry1.exec_state(), EntryExecState::Running);
         assert!(!entry1.state_mu.stop.load(SeqCst));
 
@@ -542,7 +541,7 @@ fn mem_arbitrator_switch_mode() {
             let e0 = add_entry_for_test(&m, None);
             m.prepare_alloc(&e0, 1);
             assert_eq!(m.root_pool_num(), 2);
-            assert_eq!(m.run_one_round(), -1);
+            assert_eq!(m.tick(), -1);
             assert_eq!(m.wait_alloc(&e0), ArbitrateResult::Ok);
             assert_eq!(e0.arbitrator_mu.lock().unwrap().quota, 1);
 
@@ -564,8 +563,8 @@ fn mem_arbitrator_switch_mode() {
                 e0.task_mu.lock().unwrap().fifo_priority,
                 Some(ArbitrationPriority::Medium)
             );
-            if m.exec_mu.lock().unwrap().mode == ArbitratorWorkMode::Disable {
-                m.implicit_run();
+            if m.exec_mode() == ArbitratorWorkMode::Disable {
+                m.implicit_run(&mut m.exec_mu.lock().unwrap());
             }
             assert_eq!(m.wait_alloc(&e0), ArbitrateResult::Ok);
             assert_eq!(e0.arbitrator_mu.lock().unwrap().quota, 2);
@@ -579,12 +578,12 @@ fn mem_arbitrator_switch_mode() {
             assert!(m.remove_root_pool_entry(&e0));
             assert_eq!(m.cleanup_fifo.lock().unwrap().size(), 3);
             m.prepare_alloc(&e0, 1);
-            assert_eq!(m.run_one_round(), -1);
+            assert_eq!(m.tick(), -1);
             assert_eq!(m.wait_alloc(&e0), ArbitrateResult::Fail);
             assert!(m.get_root_pool_entry(e0.pool.uid()).is_none());
             assert_eq!(m.root_pool_num(), 1);
             m.prepare_alloc(&e0, 1);
-            assert_eq!(m.run_one_round(), -1);
+            assert_eq!(m.tick(), -1);
             assert_eq!(m.wait_alloc(&e0), ArbitrateResult::Fail);
 
             let e1 = add_entry_for_test(&m, None);
@@ -592,11 +591,11 @@ fn mem_arbitrator_switch_mode() {
             assert!(!m.reset_root_pool_entry(&e1));
             assert_eq!(m.cleanup_fifo.lock().unwrap().size(), 1);
             m.prepare_alloc(&e1, 1);
-            if m.exec_mu.lock().unwrap().mode == ArbitratorWorkMode::Disable {
-                m.implicit_run();
+            if m.exec_mode() == ArbitratorWorkMode::Disable {
+                m.implicit_run(&mut m.exec_mu.lock().unwrap());
             }
             assert_eq!(m.wait_alloc(&e1), ArbitrateResult::Ok);
-            m.do_execute_cleanup_tasks();
+            m.do_execute_cleanup_tasks(&mut m.exec_mu.lock().unwrap());
         }
     }
 
@@ -629,9 +628,9 @@ fn mem_arbitrator_switch_mode() {
         m.set_work_mode(ArbitratorWorkMode::Standard);
         assert_eq!(m.work_mode(), ArbitratorWorkMode::Standard);
 
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.tick(), 0);
         assert_eq!(
-            m.exec_mu.lock().unwrap().blocked_state.allocated,
+            m.blocked_state().allocated,
             2 * new_limit
         );
 
@@ -670,13 +669,13 @@ fn mem_arbitrator_switch_mode() {
             all.push(&entry2);
             check_entries(&m, &all);
         }
-        assert!(m.privileged_entry.lock().unwrap().is_none());
-        assert_eq!(m.run_one_round(), 0);
+        assert!(m.exec_mu.lock().unwrap().privileged_entry.is_none());
+        assert_eq!(m.tick(), 0);
         assert_eq!(
-            m.exec_mu.lock().unwrap().blocked_state.allocated,
+            m.blocked_state().allocated,
             2 * new_limit
         );
-        assert!(m.privileged_entry.lock().unwrap().is_none());
+        assert!(m.exec_mu.lock().unwrap().privileged_entry.is_none());
 
         for e in &entries {
             assert_eq!(m.wait_alloc(e), ArbitrateResult::Fail);
@@ -724,10 +723,10 @@ fn mem_arbitrator_switch_mode() {
         m.set_work_mode(ArbitratorWorkMode::Priority);
         assert_eq!(m.work_mode(), ArbitratorWorkMode::Priority);
 
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.tick(), 0);
         assert_eq!(tasks_count(&m), 1);
         assert_eq!(
-            m.exec_mu.lock().unwrap().blocked_state.allocated,
+            m.blocked_state().allocated,
             2 * new_limit
         );
         assert_eq!(m.waiting_alloc_size(), request_size);
@@ -784,9 +783,9 @@ fn mem_arbitrator_switch_mode() {
         check_entry_quota_by_priority(&m, &entry2, ArbitrationPriority::High, 0);
         check_entry_quota_by_priority(&m, &entry1, ArbitrationPriority::Medium, new_limit * 2);
 
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.tick(), 0);
         assert_eq!(
-            m.exec_mu.lock().unwrap().blocked_state.allocated,
+            m.blocked_state().allocated,
             2 * new_limit
         );
         check_task_exec(&m, PairSuccessFail::default(), 0, [0, 1, 0, 0]);
@@ -808,16 +807,18 @@ fn mem_arbitrator_switch_mode() {
             assert_eq!(st.under_cancel.reclaim, st.quota);
         }
         {
-            let uc = m.under_cancel.lock().unwrap();
+            let uc_round = m.exec_mu.lock().unwrap();
+            let uc = &uc_round.under_cancel;
             assert_eq!(uc.num, 1);
             assert!(uc.entries.contains_key(&entry1.pool.uid()));
         }
 
-        assert_eq!(m.run_one_round(), 1);
+        assert_eq!(m.tick(), 1);
         assert_eq!(m.wait_alloc(&entry2), ArbitrateResult::Ok);
         check_task_exec(&m, PairSuccessFail { succ: 1, fail: 0 }, 0, [0, 1, 0, 0]);
         {
-            let uc = m.under_cancel.lock().unwrap();
+            let uc_round = m.exec_mu.lock().unwrap();
+            let uc = &uc_round.under_cancel;
             assert_eq!(uc.num, 0);
             assert!(uc.entries.is_empty());
         }
@@ -878,16 +879,16 @@ fn mem_arbitrator_switch_mode() {
         ));
         assert_eq!(m.task_num_by_pattern(), [2, 0, 0, 0]);
 
-        assert_eq!(m.run_one_round(), 0);
-        assert_eq!(m.exec_mu.lock().unwrap().blocked_state.allocated, 100);
+        assert_eq!(m.tick(), 0);
+        assert_eq!(m.blocked_state().allocated, 100);
         check_task_exec(&m, PairSuccessFail::default(), 0, [0; 4]);
 
         assert_eq!(tasks_count(&m), 2);
         assert_eq!(m.waiting_alloc_size(), request_size * 2);
 
         m.set_work_mode(ArbitratorWorkMode::Disable);
-        assert_eq!(m.run_one_round(), -1);
-        assert_eq!(m.exec_mu.lock().unwrap().blocked_state.allocated, 0);
+        assert_eq!(m.tick(), -1);
+        assert_eq!(m.blocked_state().allocated, 0);
 
         assert_eq!(m.wait_alloc(&entry1), ArbitrateResult::Ok);
         assert_eq!(m.wait_alloc(&entry2), ArbitrateResult::Ok);
@@ -971,8 +972,8 @@ fn mem_arbitrator_switch_mode() {
         assert_eq!(m.waiting_alloc_size(), 8 * alloc_unit);
         assert_eq!(m.task_num_by_pattern(), [2, 1, 2, 1]);
 
-        assert_eq!(m.run_one_round(), 5);
-        assert_eq!(m.exec_mu.lock().unwrap().blocked_state.allocated, 0);
+        assert_eq!(m.tick(), 5);
+        assert_eq!(m.blocked_state().allocated, 0);
         assert_eq!(m.allocated(), 8 * alloc_unit);
 
         assert_eq!(m.wait_alloc(&entry1), ArbitrateResult::Ok);
@@ -1004,10 +1005,10 @@ fn mem_arbitrator_switch_mode() {
         assert_eq!(m.waiting_alloc_size(), 5 * alloc_unit);
         assert_eq!(m.task_num_by_pattern(), [2, 1, 2, 1]);
 
-        assert_eq!(m.under_cancel.lock().unwrap().num, 0);
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.exec_mu.lock().unwrap().under_cancel.num, 0);
+        assert_eq!(m.tick(), 0);
         assert_eq!(
-            m.exec_mu.lock().unwrap().blocked_state.allocated,
+            m.blocked_state().allocated,
             8 * alloc_unit
         );
 
@@ -1017,11 +1018,12 @@ fn mem_arbitrator_switch_mode() {
         assert!(!entry5.arbitrator_mu.lock().unwrap().under_cancel.start);
         assert_eq!(action_cancel.lock().unwrap()[&entry4.pool.uid()], 1);
         assert!(entry4.arbitrator_mu.lock().unwrap().under_cancel.start);
-        assert_eq!(m.under_cancel.lock().unwrap().num, 1);
+        assert_eq!(m.exec_mu.lock().unwrap().under_cancel.num, 1);
         assert!(m
-            .under_cancel
+            .exec_mu
             .lock()
             .unwrap()
+            .under_cancel
             .entries
             .contains_key(&entry4.pool.uid()));
         check_task_exec(&m, PairSuccessFail { succ: 5, fail: 2 }, 0, [1, 0, 0, 1]);
@@ -1030,35 +1032,36 @@ fn mem_arbitrator_switch_mode() {
         assert_eq!(m.waiting_alloc_size(), 3 * alloc_unit);
 
         let ori_metrics = m.exec_metrics();
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.tick(), 0);
         assert_eq!(
-            m.exec_mu.lock().unwrap().blocked_state.allocated,
+            m.blocked_state().allocated,
             8 * alloc_unit
         );
         assert_eq!(m.exec_metrics(), ori_metrics);
 
         reset_entries_for_test(&m, &[&entry5]);
-        assert_eq!(m.run_one_round(), 1);
+        assert_eq!(m.tick(), 1);
         assert_eq!(m.wait_alloc(&entry3), ArbitrateResult::Ok);
         check_task_exec(&m, PairSuccessFail { succ: 6, fail: 2 }, 0, [1, 0, 0, 1]);
         assert_eq!(tasks_count(&m), 2);
         assert_eq!(m.waiting_alloc_size(), 2 * alloc_unit);
         set_limit_for_test(&m, alloc_unit);
         reset_entries_for_test(&m, &[&entry3, &entry4]);
-        assert_eq!(m.under_cancel.lock().unwrap().num, 0);
+        assert_eq!(m.exec_mu.lock().unwrap().under_cancel.num, 0);
 
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.tick(), 0);
         assert_eq!(
-            m.exec_mu.lock().unwrap().blocked_state.allocated,
+            m.blocked_state().allocated,
             2 * alloc_unit
         );
 
         check_task_exec(&m, PairSuccessFail { succ: 6, fail: 2 }, 0, [2, 0, 0, 1]);
-        assert_eq!(m.under_cancel.lock().unwrap().num, 1);
+        assert_eq!(m.exec_mu.lock().unwrap().under_cancel.num, 1);
         assert!(m
-            .under_cancel
+            .exec_mu
             .lock()
             .unwrap()
+            .under_cancel
             .entries
             .contains_key(&entry1.pool.uid()));
         assert!(entry1.arbitrator_mu.lock().unwrap().under_cancel.start);
@@ -1067,7 +1070,7 @@ fn mem_arbitrator_switch_mode() {
         assert_eq!(action_cancel.lock().unwrap()[&entry1.pool.uid()], 1);
 
         set_limit_for_test(&m, 3 * alloc_unit);
-        assert_eq!(m.run_one_round(), 1);
+        assert_eq!(m.tick(), 1);
         assert_eq!(m.wait_alloc(&entry2), ArbitrateResult::Ok);
         check_task_exec(&m, PairSuccessFail { succ: 7, fail: 3 }, 0, [2, 0, 0, 1]);
         assert_eq!(tasks_count(&m), 0);
@@ -1101,7 +1104,7 @@ fn mem_arbitrator_switch_mode() {
 
         assert_eq!(tasks_count(&m), 4);
         assert_eq!(m.task_num_by_pattern(), [3, 0, 1, 0]);
-        assert_eq!(m.run_one_round(), 4);
+        assert_eq!(m.tick(), 4);
 
         let alloced = entry1.arbitrator_mu.lock().unwrap().quota
             + entry3.arbitrator_mu.lock().unwrap().quota
@@ -1120,14 +1123,14 @@ fn mem_arbitrator_switch_mode() {
         m.prepare_alloc(&entry2, BASE_QUOTA_UNIT * 3);
         assert_eq!(tasks_count(&m), 1);
 
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.tick(), 0);
         assert_eq!(action_cancel.lock().unwrap().len(), 2);
         assert_eq!(action_cancel.lock().unwrap()[&entry4.pool.uid()], 1);
         assert_eq!(action_cancel.lock().unwrap()[&entry5.pool.uid()], 1);
         check_task_exec(&m, PairSuccessFail { succ: 4, fail: 0 }, 0, [2, 0, 0, 0]);
         assert_eq!(m.task_num_by_pattern(), [0, 1, 0, 0]);
         assert_eq!(tasks_count(&m), 1);
-        assert_eq!(m.under_cancel.lock().unwrap().num, 2);
+        assert_eq!(m.exec_mu.lock().unwrap().under_cancel.num, 2);
         assert!(entry4.arbitrator_mu.lock().unwrap().under_cancel.start);
         assert!(entry5.arbitrator_mu.lock().unwrap().under_cancel.start);
 
@@ -1162,7 +1165,7 @@ fn mem_arbitrator_switch_mode() {
             &m.cleanup_fifo.lock().unwrap().front().unwrap(),
             &entry4
         ));
-        assert_eq!(m.run_one_round(), 0);
+        assert_eq!(m.tick(), 0);
         assert_eq!(m.cleanup_fifo.lock().unwrap().size(), 0);
         assert_eq!(m.task_num_by_pattern(), [1, 1, 0, 0]);
         assert!(!entry4.arbitrator_mu.lock().unwrap().under_cancel.start);
@@ -1170,7 +1173,8 @@ fn mem_arbitrator_switch_mode() {
 
         check_task_exec(&m, PairSuccessFail { succ: 4, fail: 0 }, 0, [2, 0, 0, 0]);
         {
-            let uc = m.under_cancel.lock().unwrap();
+            let uc_round = m.exec_mu.lock().unwrap();
+            let uc = &uc_round.under_cancel;
             assert_eq!(uc.num, 1);
             assert!(uc.entries.contains_key(&entry5.pool.uid()));
         }
@@ -1200,8 +1204,8 @@ fn mem_arbitrator_switch_mode() {
         assert_ne!(entry5.arbitrator_mu.lock().unwrap().quota, 0);
 
         assert_eq!(m.cleanup_fifo.lock().unwrap().size(), 1);
-        assert_eq!(m.run_one_round(), 1);
-        assert_eq!(m.under_cancel.lock().unwrap().num, 0);
+        assert_eq!(m.tick(), 1);
+        assert_eq!(m.exec_mu.lock().unwrap().under_cancel.num, 0);
         assert_eq!(m.cleanup_fifo.lock().unwrap().size(), 0);
         assert_eq!(m.exec_metrics().cancel.priority_mode, [2, 0, 0]);
         assert_eq!(m.exec_metrics().cancel.wait_averse, 0);

@@ -17,7 +17,9 @@ nextgen = ["tidb-config/nextgen"]
 workspace = true
 
 [dependencies]
+memchr = "2"
 tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-structure = { path = "../tidb-structure" }
@@ -39,7 +41,9 @@ tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 sha2.workspace = true
+tikv-client.workspace = true
 
 [[test]]
 name = "all"

@@ -23,4 +23,5 @@ tidb-logutil = { path = "../tidb-logutil" }
 tidb-objstore = { path = "../tidb-objstore" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tempfile.workspace = true

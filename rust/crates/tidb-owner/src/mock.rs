@@ -199,6 +199,9 @@ impl Manager for MockManager {
     }
 
     fn set_owner_op_value(&self, _context: &Context, op: OpType) -> Result<(), String> {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/owner/MockNotSetOwnerOp").is_some_and(|val| val.bool()) {
+            return Ok(());
+        }
         MOCK_OWNER_OP_VALUE.store(op.as_byte(), Ordering::Release);
         Ok(())
     }

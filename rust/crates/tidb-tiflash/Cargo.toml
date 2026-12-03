@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 tidb-vardef = { path = "../tidb-vardef" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -14,6 +14,10 @@
 
 //! Go `pkg/planner/core/constraint/exprs.go`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_datatype::{Datum, FieldTypeFlags};
 use tidb_expr::expr_util::predicates::maybe_over_optimized_4_plan_cache;
 use tidb_expr::expression::Expression;

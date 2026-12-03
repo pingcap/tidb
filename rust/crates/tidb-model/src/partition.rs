@@ -23,9 +23,9 @@ use serde::{Serialize, Serializer};
 use tidb_ast::{CiString, PartitionType};
 
 use crate::action_type::ActionType;
-use crate::engine_attribute::{build_storage_class_string, StorageClassTransitRule};
+use crate::engine_attribute::{shared_storage_class_string, StorageClassTransitRule};
 use crate::go_runtime::GoShared;
-use tidb_goruntime::go_runtime::GoSliceElementLayout;
+use tidb_goruntime::go_runtime::{go_64_slice_decode_capacity, GoSliceElementLayout};
 use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::placement::PolicyRefInfo;
 use crate::schema_state::SchemaState;
@@ -118,7 +118,9 @@ impl_go_json_merge_object!(UpdateIndexInfo, destination, map, key, {
 });
 impl_go_json_deserialize!(UpdateIndexInfo);
 
+// Keep the ID and name together at the front for partition lookups.
 /// Go `PartitionDefinition`: one partition's definition.
+#[repr(C)]
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PartitionDefinition {
     /// The partition ID.
@@ -236,6 +238,7 @@ impl PartitionDefinition {
     /// results: `PartitionState` is 16 bytes, a string header is 16 bytes,
     /// and `PolicyRefInfo.ID` is 8 bytes. String payloads use byte length.
     #[must_use]
+    #[inline]
     pub fn memory_usage(&self) -> i64 {
         const GO_PARTITION_STATE_SIZE: i64 = 16;
         const GO_CI_STRING_HEADERS_SIZE: i64 = 32;
@@ -251,18 +254,20 @@ impl PartitionDefinition {
             let policy = policy.read();
             sum += GO_POLICY_ID_SIZE + ci_string_usage(&policy.name);
         }
-        let less_than = self.less_than.snapshot();
-        let in_values = self.in_values.snapshot();
-        let less_than_bytes = less_than
-            .iter()
-            .map(|value| i64::try_from(value.len()).expect("partition value exceeds Go int64"))
-            .sum::<i64>();
-        let in_value_bytes = in_values
-            .iter()
-            .flat_map(GoSharedSlice::snapshot)
-            .map(|value| i64::try_from(value.len()).expect("partition value exceeds Go int64"))
-            .sum::<i64>();
-        sum + less_than_bytes + in_value_bytes
+        #[inline]
+        fn string_bytes(values: &GoSharedSlice<String>) -> i64 {
+            values.with_visible(|values| values.iter().map(String::len).sum::<usize>() as i64)
+        }
+
+        if !self.less_than.is_empty() {
+            sum += string_bytes(&self.less_than);
+        }
+        if !self.in_values.is_empty() {
+            sum += self
+                .in_values
+                .with_visible(|tuples| tuples.iter().map(string_bytes).sum::<i64>());
+        }
+        sum
     }
 
     /// Nil-receiver-capable Go `(*PartitionDefinition).MemoryUsage` boundary.
@@ -276,10 +281,7 @@ impl PartitionDefinition {
     /// Go `StorageClassString`: the JSON string describing the storage class.
     #[must_use]
     pub fn storage_class_string(&self) -> String {
-        build_storage_class_string(
-            &self.storage_class_tier,
-            &self.storage_class_transitions.snapshot(),
-        )
+        shared_storage_class_string(&self.storage_class_tier, &self.storage_class_transitions)
     }
 }
 
@@ -486,6 +488,67 @@ impl_go_json_merge_object!(PartitionInfo, destination, map, key, {
 });
 impl_go_json_deserialize!(PartitionInfo);
 
+fn partition_state_index(states: &[PartitionState], id: i64) -> Option<usize> {
+    // Check four IDs together, then find the first matching state in the group.
+    let (groups, tail) = states.as_chunks::<4>();
+    for (i, group) in groups.iter().enumerate() {
+        if group
+            .iter()
+            .fold(false, |found, state| found | (state.id == id))
+        {
+            return group
+                .iter()
+                .position(|state| state.id == id)
+                .map(|j| 4 * i + j);
+        }
+    }
+    tail.iter()
+        .position(|s| s.id == id)
+        .map(|j| groups.len() * 4 + j)
+}
+
+/// Finds the first definition matching an already lower-case catalog key.
+#[must_use]
+pub fn partition_name_position(definitions: &[PartitionDefinition], name: &str) -> Option<usize> {
+    find_partition_name(definitions.iter(), name)
+}
+
+/// Finds the last definition matching an already lower-case catalog key.
+#[must_use]
+pub fn partition_name_rposition(definitions: &[PartitionDefinition], name: &str) -> Option<usize> {
+    find_partition_name(definitions.iter().rev(), name).map(|index| definitions.len() - 1 - index)
+}
+
+fn find_partition_name<'a>(
+    mut definitions: impl Iterator<Item = &'a PartitionDefinition>,
+    name: &str,
+) -> Option<usize> {
+    // The leading and trailing fixed-width chunks cover the entire identifier.
+    // Checking the trailing word first also suits numbered partition names.
+    fn short<'a, const N: usize>(
+        mut definitions: impl Iterator<Item = &'a PartitionDefinition>,
+        key: &[u8],
+    ) -> Option<usize> {
+        let first = key.first_chunk::<N>();
+        let last = key.last_chunk::<N>();
+        definitions.position(|d| {
+            let bytes = d.name.lowercase().as_bytes();
+            bytes.len() == key.len()
+                && bytes.last_chunk::<N>() == last
+                && bytes.first_chunk::<N>() == first
+        })
+    }
+    let key = name.as_bytes();
+    match key.len() {
+        1 => short::<1>(definitions, key),
+        2..=3 => short::<2>(definitions, key),
+        4..=7 => short::<4>(definitions, key),
+        8..=16 => short::<8>(definitions, key),
+        17..=32 => short::<16>(definitions, key),
+        _ => definitions.position(|d| d.name.lowercase() == name),
+    }
+}
+
 impl PartitionInfo {
     /// Go `json.Unmarshal` into an existing `*PartitionInfo`, retaining shared
     /// slice/map aliases and applying later fields after recoverable errors.
@@ -544,30 +607,34 @@ impl PartitionInfo {
     /// Go `GetNameByID`: the (original-case) name of the partition with `id`.
     #[must_use]
     pub fn get_name_by_id(&self, id: i64) -> String {
-        self.definitions
-            .snapshot()
-            .into_iter()
-            .find(|d| d.id == id)
-            .map_or(String::new(), |d| d.name.original().to_owned())
+        if self.definitions.is_empty() {
+            return String::new();
+        }
+        self.definitions.with_visible(|definitions| {
+            definitions
+                .iter()
+                .find(|d| d.id == id)
+                .map_or_else(String::new, |d| d.name.original().to_owned())
+        })
     }
 
     /// Go `GetStateByID`: the state of partition `id` (default `StatePublic`).
     #[must_use]
     pub fn get_state_by_id(&self, id: i64) -> SchemaState {
-        self.states
-            .snapshot()
-            .into_iter()
-            .find(|s| s.id == id)
-            .map_or(SchemaState::PUBLIC, |s| s.state)
+        if self.states.is_empty() {
+            return SchemaState::PUBLIC;
+        }
+        self.states.with_visible(|states| {
+            partition_state_index(states, id)
+                .map_or(SchemaState::PUBLIC, |index| states[index].state)
+        })
     }
 
     /// Go `SetStateByID`: set (or insert) the state of partition `id`.
     pub fn set_state_by_id(&mut self, id: i64, state: SchemaState) {
         if let Some(index) = self
             .states
-            .snapshot()
-            .iter()
-            .position(|existing| existing.id == id)
+            .with_visible(|states| partition_state_index(states, id))
         {
             self.states.set(index, PartitionState { id, state });
             return;
@@ -580,20 +647,42 @@ impl PartitionInfo {
     }
 
     /// Go `GCPartitionStates`: drop states with no matching definition.
+    #[inline]
     pub fn gc_partition_states(&mut self) {
-        if self.states.is_empty() {
-            return;
+        if !self.states.is_empty() {
+            self.states = self.retained_partition_states();
         }
-        let definitions = self.definitions.snapshot();
-        let ids: std::collections::BTreeSet<i64> =
-            definitions.iter().map(|definition| definition.id).collect();
-        let mut states = GoSharedSlice::from_vec_with_capacity(Vec::new(), definitions.len());
-        for state in self.states.snapshot() {
-            if ids.contains(&state.id) {
-                states.push_go(state, 16, GoSliceElementLayout::NoPointers);
-            }
+    }
+
+    fn retained_partition_states(&self) -> GoSharedSlice<PartitionState> {
+        let count = self.definitions.len();
+        let mut kept = Vec::with_capacity(count);
+        const DIRECT_LIMIT: usize = 8;
+        if count == 0 {
+            return GoSharedSlice::from_vec(kept);
         }
-        self.states = states;
+        if self.states.len() <= DIRECT_LIMIT {
+            // A short list can probe definitions directly, without constructing an ID index.
+            self.states.with_visible(|states| kept.extend_from_slice(states));
+            self.definitions.with_visible(|definitions| {
+                kept.retain(|state| definitions.iter().any(|def| def.id == state.id));
+            });
+        } else {
+            let mut ids = self.definitions.map_visible(|definition| definition.id);
+            ids.sort_unstable();
+            self.states.with_visible(|states| {
+                kept.extend(
+                    states.iter().copied().filter(|s| ids.binary_search(&s.id).is_ok()),
+                );
+            });
+        }
+        let capacity = go_64_slice_decode_capacity(
+            count,
+            kept.len(),
+            16,
+            GoSliceElementLayout::NoPointers,
+        );
+        GoSharedSlice::from_vec_with_capacity(kept, capacity)
     }
 
     /// Go `ClearReorgIntermediateInfo`: reset the in-progress DDL fields.
@@ -611,24 +700,20 @@ impl PartitionInfo {
     /// `name` (case-insensitive), or `-1`.
     #[must_use]
     pub fn find_partition_definition_by_name(&self, name: &str) -> i64 {
-        let low = tidb_mysql::to_lowercase(name);
-        self.definitions
-            .snapshot()
-            .into_iter()
-            .position(|d| d.name.lowercase() == low)
-            .map_or(-1, |i| i as i64)
+        let low = tidb_mysql::to_lowercase_cow(name);
+        self.definitions.with_visible(|definitions| {
+            partition_name_position(definitions, &low).map_or(-1, |i| i as i64)
+        })
     }
 
     /// Go `GetPartitionIDByName`: the ID of the partition named `name`
     /// (case-insensitive), or `-1`.
     #[must_use]
     pub fn get_partition_id_by_name(&self, name: &str) -> i64 {
-        let low = tidb_mysql::to_lowercase(name);
-        self.definitions
-            .snapshot()
-            .into_iter()
-            .find(|d| d.name.lowercase() == low)
-            .map_or(-1, |d| d.id)
+        let low = tidb_mysql::to_lowercase_cow(name);
+        self.definitions.with_visible(|definitions| {
+            partition_name_position(definitions, &low).map_or(-1, |i| definitions[i].id)
+        })
     }
 
     /// Go `findNextNonTouchedPartitionID`: return the next definition after
@@ -658,18 +743,20 @@ impl PartitionInfo {
         if self.partition_type != PartitionType::LIST {
             return -1;
         }
-        self.definitions
-            .snapshot()
-            .into_iter()
-            .position(|definition| {
-                definition.in_values.is_empty()
-                    || definition
-                        .in_values
-                        .snapshot()
-                        .into_iter()
-                        .any(|values| values.len() == 1 && values.get(0) == "DEFAULT")
-            })
-            .map_or(-1, |index| index as isize)
+        self.definitions.with_visible(|definitions| {
+            definitions
+                .iter()
+                .position(|definition| {
+                    definition.in_values.is_empty()
+                        || definition.in_values.with_visible(|tuples| {
+                            tuples.iter().any(|tuple| {
+                                tuple.len() == 1
+                                    && tuple.with_visible(|values| values[0] == "DEFAULT")
+                            })
+                        })
+                })
+                .map_or(-1, |index| index as isize)
+        })
     }
 
     /// Go `CanHaveOverlappingDroppingPartition`.
@@ -697,23 +784,17 @@ impl PartitionInfo {
     }
 
     /// Go `GetOverlappingDroppingPartitionIdx`.
+    #[inline]
     #[must_use]
     pub fn get_overlapping_dropping_partition_idx(&self, index: isize) -> isize {
         if index < 0 || index as usize >= self.definitions.len() {
             return -1;
         }
-        if !self.can_have_overlapping_dropping_partition() {
+        if !self.can_have_overlapping_dropping_partition() || self.dropping_definitions.is_empty() {
             return index;
         }
         match self.partition_type {
-            PartitionType::RANGE => {
-                for candidate in index as usize..self.definitions.len() {
-                    if !self.is_dropping(candidate as isize) {
-                        return candidate as isize;
-                    }
-                }
-                -1
-            }
+            PartitionType::RANGE => self.first_non_dropping_range_partition(index as usize),
             PartitionType::LIST => {
                 if !self.is_dropping(index) {
                     return index;
@@ -729,47 +810,110 @@ impl PartitionInfo {
         }
     }
 
-    /// Go `IsDropping`. As in Go, `index` must identify an existing
-    /// definition; invalid metadata is an invariant violation and panics.
+    fn first_non_dropping_range_partition(&self, start: usize) -> isize {
+        const INLINE_DROPPED_IDS: usize = 8;
+        let count = self.dropping_definitions.len();
+        if count <= INLINE_DROPPED_IDS {
+            let mut ids = [0; INLINE_DROPPED_IDS];
+            self.dropping_definitions.with_visible(|definitions| {
+                for (id, definition) in ids.iter_mut().zip(definitions) {
+                    *id = definition.id;
+                }
+            });
+            return self.definitions.with_visible(|definitions| {
+                definitions[start..]
+                    .iter()
+                    .position(|definition| !ids[..count].contains(&definition.id))
+                    .map_or(-1, |offset| (start + offset) as isize)
+            });
+        }
+
+        // Most reads need just one membership check. Index the dropped IDs
+        // when a run of consecutive drops would repeat the linear scan.
+        let mut candidates = start..self.definitions.len();
+        for index in candidates.by_ref().take(4) {
+            if !self.is_dropping(index as isize) {
+                return index as isize;
+            }
+        }
+        if candidates.is_empty() {
+            return -1;
+        }
+        // Read each backing separately because the two headers may alias.
+        let mut dropped = self
+            .dropping_definitions
+            .map_visible(|definition| definition.id);
+        dropped.sort_unstable();
+        self.definitions.with_visible(|definitions| {
+            let mut next = 0;
+            for index in candidates {
+                let id = definitions[index].id;
+                // Consecutive partition IDs in definition order can be
+                // matched in one pass. Reordered and repeated IDs use lookup.
+                if dropped.get(next) == Some(&id) {
+                    next += 1;
+                } else if let Ok(found) = dropped.binary_search(&id) {
+                    next = found + 1;
+                } else {
+                    return index as isize;
+                }
+            }
+            -1
+        })
+    }
+
+    /// Go `IsDropping`. An empty dropping list never examines `index`.
+    /// Otherwise an out-of-bounds index panics as in Go.
     #[must_use]
     pub fn is_dropping(&self, index: isize) -> bool {
-        let id = self.definitions.get(index as usize).id;
-        self.dropping_definitions
-            .snapshot()
-            .into_iter()
-            .any(|definition| definition.id == id)
+        if self.dropping_definitions.is_empty() {
+            return false;
+        }
+        let id = self
+            .definitions
+            .with_visible(|definitions| definitions[index as usize].id);
+        self.dropping_definitions.with_visible(|definitions| {
+            definitions.iter().any(|definition| definition.id == id)
+        })
     }
 
     /// Go `SetOriginalPartitionIDs`.
     pub fn set_original_partition_ids(&mut self) {
-        let definitions = self.definitions.snapshot();
-        let ids = definitions
-            .iter()
-            .map(|definition| definition.id)
-            .collect::<Vec<_>>();
         self.original_partition_ids_order =
-            GoSharedSlice::from_vec_with_capacity(ids, definitions.len());
+            Self::partition_ids(&self.definitions, self.definitions.len());
+    }
+
+    fn partition_ids(
+        definitions: &GoSharedSlice<PartitionDefinition>,
+        initial_capacity: usize,
+    ) -> GoSharedSlice<i64> {
+        // Go appends IDs one by one. Compute the resulting capacity before
+        // filling the new backing array, including any resliceable zero tail.
+        let capacity = go_64_slice_decode_capacity(
+            initial_capacity,
+            definitions.len(),
+            8,
+            GoSliceElementLayout::NoPointers,
+        );
+        let ids = definitions.with_visible(|defs| {
+            let mut ids = Vec::with_capacity(capacity);
+            ids.extend(defs.iter().map(|d| d.id));
+            ids
+        });
+        GoSharedSlice::from_vec_with_capacity(ids, capacity)
     }
 
     /// Go `IDsInDDLToIgnore`, including the returned slice header's nil,
     /// capacity, and backing-alias behavior.
     #[must_use]
     pub fn ids_in_ddl_to_ignore(&self) -> GoSharedSlice<i64> {
-        let ids_from_definitions = |definitions: &GoSharedSlice<PartitionDefinition>,
-                                    capacity: usize| {
-            let mut ids = GoSharedSlice::from_vec_with_capacity(Vec::new(), capacity);
-            for definition in definitions.snapshot() {
-                ids.push_go(definition.id, 8, GoSliceElementLayout::NoPointers);
-            }
-            ids
-        };
         match self.ddl_action {
             ActionType::ACTION_TRUNCATE_TABLE_PARTITION => match self.ddl_state {
                 SchemaState::WRITE_ONLY => self.new_partition_ids.clone(),
                 SchemaState::DELETE_ONLY | SchemaState::DELETE_REORGANIZATION
                     if !self.dropping_definitions.is_empty() =>
                 {
-                    ids_from_definitions(
+                    Self::partition_ids(
                         &self.dropping_definitions,
                         self.dropping_definitions.len(),
                     )
@@ -777,7 +921,7 @@ impl PartitionInfo {
                 _ => GoSharedSlice::default(),
             },
             ActionType::ACTION_DROP_TABLE_PARTITION if !self.dropping_definitions.is_empty() => {
-                ids_from_definitions(&self.dropping_definitions, self.dropping_definitions.len())
+                Self::partition_ids(&self.dropping_definitions, self.dropping_definitions.len())
             }
             // Reorganize-family DDLs fill DroppingDefinitions before the
             // backfill while Definitions still holds them; they are ignored
@@ -788,10 +932,10 @@ impl PartitionInfo {
                 if matches!(self.ddl_state, SchemaState::DELETE_REORGANIZATION | SchemaState::PUBLIC)
                     && !self.dropping_definitions.is_empty() =>
             {
-                ids_from_definitions(&self.dropping_definitions, self.dropping_definitions.len())
+                Self::partition_ids(&self.dropping_definitions, self.dropping_definitions.len())
             }
             ActionType::ACTION_ADD_TABLE_PARTITION if !self.adding_definitions.is_empty() => {
-                ids_from_definitions(&self.adding_definitions, self.adding_definitions.len())
+                Self::partition_ids(&self.adding_definitions, self.dropping_definitions.len())
             }
             _ => GoSharedSlice::default(),
         }
@@ -845,10 +989,11 @@ mod tests {
     fn partition_definition_go_memory_usage() {
         assert_eq!(PartitionDefinition::memory_usage_pointer(None), 0);
         assert_eq!(PartitionDefinition::default().memory_usage(), 48);
+        let tuple = GoSharedSlice::from(vec!["x".to_owned(), "yz".to_owned()]);
         let definition = PartitionDefinition {
             name: CiString::new("Part"),
             less_than: vec!["abc".to_owned()].into(),
-            in_values: vec![GoSharedSlice::from(vec!["x".to_owned(), "yz".to_owned()])].into(),
+            in_values: vec![tuple.clone()].into(),
             placement_policy_ref: Some(GoShared::new(PolicyRefInfo {
                 id: 1,
                 name: CiString::new("Policy"),
@@ -856,6 +1001,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(definition.memory_usage(), 114);
+        tuple.set(0, "世界".to_owned());
+        assert_eq!(definition.memory_usage(), 119);
     }
 
     #[test]
@@ -1084,6 +1231,22 @@ mod tests {
     }
 
     #[test]
+    fn partition_name_scans_compare_every_byte_in_both_directions() {
+        for len in [16, 17, 23, 24, 31, 32, 33, 64] {
+            let key = "a".repeat(len);
+            for index in 0..len {
+                let mut other = key.clone();
+                other.replace_range(index..index + 1, "b");
+                let definitions = [def(1, &other), def(2, &key), def(3, &other)];
+                assert_eq!(partition_name_position(&definitions, &key), Some(1));
+                assert_eq!(partition_name_rposition(&definitions, &key), Some(1));
+                assert_eq!(partition_name_position(&definitions, &other), Some(0));
+                assert_eq!(partition_name_rposition(&definitions, &other), Some(2));
+            }
+        }
+    }
+
+    #[test]
     fn state_get_set_gc() {
         let mut pi = PartitionInfo {
             definitions: vec![def(10, "p0"), def(20, "p1")].into(),
@@ -1102,6 +1265,65 @@ mod tests {
         pi.gc_partition_states();
         assert_eq!(pi.states.len(), 1);
         assert_eq!(pi.get_state_by_id(10), SchemaState::WRITE_ONLY);
+    }
+
+    #[test]
+    fn gc_keeps_duplicate_states_in_order_and_detaches_from_old_headers() {
+        let definitions = (0..16).rev().map(|id| def(id, "p")).collect::<Vec<_>>();
+        let states = (0..32)
+            .map(|i| PartitionState {
+                id: if i % 8 == 0 { -1 } else { i % 7 },
+                state: if i % 2 == 0 {
+                    SchemaState::DELETE_ONLY
+                } else {
+                    SchemaState::WRITE_ONLY
+                },
+            })
+            .collect::<Vec<_>>();
+        let mut info = PartitionInfo {
+            definitions: definitions.into(),
+            states: states.clone().into(),
+            ..Default::default()
+        };
+        let old = info.states.clone();
+        info.gc_partition_states();
+        assert_eq!(old.snapshot(), states);
+        assert!(!info.states.backing_ptr_eq(&old));
+        assert_eq!(info.states.capacity(), 32);
+        let expected = states.into_iter().filter(|s| s.id >= 0).collect::<Vec<_>>();
+        assert_eq!(info.states.snapshot(), expected);
+    }
+
+    #[test]
+    fn indexed_range_overlap_respects_shared_definitions_and_duplicate_ids() {
+        let definitions =
+            GoSharedSlice::from_vec((1..=16).map(|id| def(id, "p")).collect::<Vec<_>>());
+        let mut dropping_definitions = definitions.clone();
+        dropping_definitions.delete_go(12, 16);
+        definitions.set(12, def(2, "repeated"));
+        definitions.set(13, def(14, "kept"));
+        definitions.set(14, def(15, "kept_later"));
+        let mut range = PartitionInfo {
+            partition_type: PartitionType::RANGE,
+            definitions,
+            dropping_definitions,
+            ddl_action: ActionType::ACTION_DROP_TABLE_PARTITION,
+            ddl_state: SchemaState::WRITE_ONLY,
+            ..Default::default()
+        };
+        assert!(range.definitions.backing_ptr_eq(&range.dropping_definitions));
+        assert_eq!(range.get_overlapping_dropping_partition_idx(0), 13);
+        range.definitions.set(13, def(20, "dropped_too"));
+        let reversed = (1..=12).rev().chain([20]).map(|id| def(id, "drop"));
+        range.dropping_definitions = reversed.collect::<Vec<_>>().into();
+        assert_eq!(range.get_overlapping_dropping_partition_idx(0), 14);
+    }
+
+    #[test]
+    fn empty_dropping_list_never_indexes_partition_definitions() {
+        let partition = PartitionInfo::default();
+        assert!(!partition.is_dropping(-1));
+        assert!(!partition.is_dropping(0));
     }
 
     #[test]
@@ -1155,6 +1377,38 @@ mod tests {
     }
 
     #[test]
+    fn metadata_scans_follow_aliases_and_return_the_first_match() {
+        let mut pi = PartitionInfo {
+            definitions: vec![def(7, "First"), def(9, "p0001"), def(7, "P0001")].into(),
+            states: vec![
+                PartitionState {
+                    id: 7,
+                    state: SchemaState::WRITE_ONLY,
+                },
+                PartitionState {
+                    id: 7,
+                    state: SchemaState::DELETE_ONLY,
+                },
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let definitions = pi.definitions.clone();
+        let states = pi.states.clone();
+        assert_eq!(pi.get_name_by_id(7), "First");
+        assert_eq!(pi.find_partition_definition_by_name("P0001"), 1);
+        assert_eq!(pi.get_partition_id_by_name("P0001"), 9);
+        pi.set_original_partition_ids();
+        definitions.set(0, def(11, "p0001"));
+        assert_eq!(pi.get_name_by_id(7), "P0001");
+        assert_eq!(pi.get_partition_id_by_name("P0001"), 11);
+        assert_eq!(pi.original_partition_ids_order.snapshot(), [7, 9, 7]);
+        pi.set_state_by_id(7, SchemaState::PUBLIC);
+        assert_eq!(states.get(0).state, SchemaState::PUBLIC);
+        assert_eq!(states.get(1).state, SchemaState::DELETE_ONLY);
+    }
+
+    #[test]
     fn partition_id_visibility_boundaries() {
         let mut partition = PartitionInfo {
             definitions: vec![def(1, "p0"), def(2, "p1")].into(),
@@ -1186,8 +1440,8 @@ mod tests {
         partition.adding_definitions = vec![def(3, "p2"), def(4, "p3"), def(5, "p4")].into();
         let adding = partition.ids_in_ddl_to_ignore();
         assert_eq!(adding.snapshot(), vec![3, 4, 5]);
-        // Go master sizes this result by AddingDefinitions (three IDs).
-        assert_eq!(adding.capacity(), 3);
+        // Go starts at the dropping count (one) and grows to four for three IDs.
+        assert_eq!(adding.capacity(), 4);
         partition.ddl_action = ActionType::ACTION_NONE;
         let none = partition.ids_in_ddl_to_ignore();
         assert!(!none.is_allocated());
@@ -1241,6 +1495,14 @@ mod tests {
         assert_eq!(partition.new_partition_ids.capacity(), 6);
         assert!(!partition.new_partition_ids.backing_ptr_eq(&ids_alias));
         assert_eq!(ids_alias.snapshot(), [9, 2, 3]);
+    }
+
+    #[test]
+    fn legacy_partition_name_keeps_decoded_private_use_characters() {
+        let mut definition = PartitionDefinition::default();
+        definition.decode(r#"{"name":"A\uDBFF\uDF80"}"#.as_bytes()).unwrap();
+        assert_eq!(definition.name.original(), "A\u{10ff80}");
+        assert_eq!(definition.name.lowercase(), "a\u{10ff80}");
     }
 
     #[test]

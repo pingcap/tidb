@@ -29,6 +29,9 @@
 //! `default: return nil, ErrInvalidType` arm, and this crate must refuse
 //! exactly the same shapes rather than inventing a rendering for them.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_format_textrow::format_text_value;
 use tidb_format_textrow::TextColumn;
 use tidb_format_textrow::TextScalar;

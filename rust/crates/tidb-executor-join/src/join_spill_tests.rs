@@ -368,3 +368,50 @@ fn a_cross_join_still_cancels_rather_than_spilling() {
     assert!(matches!(error, ExecError::MemoryExceedForQuery { .. }));
     assert!(!join.build_side_spilled());
 }
+
+/// Go `TestIssue59377`: the build fetcher's injected error reaches `Next`.
+#[test]
+fn test_issue59377() {
+    let _issue = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/Issue59377", "return");
+    let mut join = inner_join(tight_quota());
+    join.open().unwrap();
+    let mut chunk = join.new_chunk();
+    let error = join.next(&mut chunk).expect_err("the injected error reaches Next");
+    assert!(format!("{error:?}").contains("Random failpoint error is triggered"), "{error:?}");
+    let _ = join.close();
+}
+
+/// Go `TestHashJoinRandomFail`: random worker panics and errors, with some
+/// workers slowed, across spilling inner and outer joins end each run with
+/// the full result or an error, never a hang, and `Close` still succeeds.
+#[test]
+fn test_hash_join_random_fail() {
+    let _slow = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/slowWorkers", "return(true)");
+    let _random = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/panicOrError", "return(true)");
+    for _ in 0..15 {
+        for kind in [JoinKind::Inner, JoinKind::Left] {
+            let mut join = join_with_memory(
+                kind,
+                vec![eq_on(0, 0, 2)],
+                fixture(PROBE_ROWS, BUILD_KEYS),
+                fixture(BUILD_ROWS, BUILD_KEYS),
+                2,
+                tight_quota(),
+            );
+            join.open().unwrap();
+            loop {
+                let mut chunk = join.new_chunk();
+                match join.next(&mut chunk) {
+                    Ok(()) if chunk.num_rows() == 0 => break,
+                    Ok(()) => {}
+                    Err(error) => {
+                        let message = format!("{error:?}");
+                        assert!(message.contains("Random failpoint"), "{message}");
+                        break;
+                    }
+                }
+            }
+            join.close().unwrap();
+        }
+    }
+}

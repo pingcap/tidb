@@ -14,6 +14,10 @@
 
 //! Complete transcreation of pinned Go `pkg/ddl/session`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::atomic::{AtomicI64, Ordering};

@@ -81,6 +81,11 @@ pub fn scan_history_ddl_jobs<T: tidb_meta::transaction::MetaTransaction>(
     let mut iterator = if start_job_id == 0 {
         if limit == 0 {
             limit = DEF_NUM_GET_DDL_HISTORY_JOBS;
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/history-ddl-jobs-limit", |val| {
+                if let Some(inject_limit) = val.as_int() {
+                    limit = i32::try_from(inject_limit).unwrap_or(limit);
+                }
+            });
         }
         m.get_last_history_ddl_jobs_iterator::<tidb_model::Job>()
     } else {
@@ -142,5 +147,10 @@ mod tests {
             scan_history_ddl_jobs(&meta, 3, 0).unwrap_err(),
             "when 'start_job_id' is specified, it must work with a 'limit'"
         );
+        // Go `TestDDLHistoryBasic`'s `history-ddl-jobs-limit`: the injected
+        // default limit.
+        let _limit = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/history-ddl-jobs-limit", "return(3)");
+        assert_eq!(ids(scan_history_ddl_jobs(&meta, 0, 0).unwrap()), [5, 4, 3]);
+        assert_eq!(ids(scan_history_ddl_jobs(&meta, 0, 2).unwrap()), [5, 4]);
     }
 }

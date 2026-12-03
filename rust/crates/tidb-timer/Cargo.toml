@@ -13,11 +13,14 @@ autotests = false
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-timeutil = { path = "../tidb-timeutil" }
 chrono.workspace = true
 chrono-tz.workspace = true
+crossbeam-channel = "0.5"
 getrandom.workspace = true
+tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-log = { path = "../tidb-log" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-syssession = { path = "../tidb-syssession" }
@@ -25,3 +28,7 @@ tidb-syssession = { path = "../tidb-syssession" }
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+[dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -113,6 +113,9 @@ pub(super) fn build_multi_schema_job(
             ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY
         ) || (sub.type_ == ActionType::ACTION_MODIFY_COLUMN && sub.need_reorg)
     });
+    let validate_dist_task_at_submit = sub_jobs
+        .iter()
+        .any(|sub| matches!(sub.type_, ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY));
     info.sub_jobs = GoSharedPointerSlice::from_handles(
         sub_jobs.into_iter().map(GoShared::new).map(Some).collect(),
     );
@@ -152,6 +155,7 @@ pub(super) fn build_multi_schema_job(
             store_count,
             set_reorg_param,
             set_dist_task_param,
+            validate_dist_task_at_submit,
         )?,
     ));
     let vars = job_context.ddl_reorg_vars();
@@ -593,6 +597,11 @@ fn run_sub_job_step(
         }
     }
     let mut proxy = active.with_job(proxy_job);
+    // Go `runOneJobStep` on the proxy job.
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", &mut ());
+    if proxy.job.type_ != ActionType::ACTION_MULTI_SCHEMA_CHANGE {
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", &mut ());
+    }
     if proxy.job.real_start_ts == 0 {
         proxy.job.real_start_ts = start_ts;
     }
@@ -648,10 +657,10 @@ fn run_sub_job_step(
     ) {
         Ok(mut step) => {
             // Go `countForError` on the proxy.
-            let run_error = step.run_error.take();
-            if let Some(error) = &run_error {
-                record_ddl_action_error(&mut proxy.job, error);
-            }
+            let run_error = step
+                .run_error
+                .take()
+                .and_then(|error| count_for_error_on_proxy(&mut proxy.job, error));
             SubJobStep {
                 proxy,
                 step,
@@ -660,15 +669,25 @@ fn run_sub_job_step(
         }
         Err(error) => {
             // Go `countForError` on the proxy.
-            record_ddl_action_error(&mut proxy.job, &error);
+            let run_error = count_for_error_on_proxy(&mut proxy.job, error);
             let ddl_job_id = proxy.job.id;
             SubJobStep {
                 proxy,
                 step: job_control_step_for(ddl_job_id),
-                run_error: Some(error),
+                run_error,
             }
         }
     }
+}
+
+/// Go `countForError` on a proxy job: the error is recorded on it, and a
+/// proxy the action cancelled ("DDL job is cancelled normally") returns no
+/// error, so the parent goes on with the sub-job cancelled.
+fn count_for_error_on_proxy(job: &mut Job, error: DdlPlanError) -> Option<DdlPlanError> {
+    if !record_ddl_action_error(job, &error) {
+        return Some(error);
+    }
+    (job.state != JobState::CANCELLED).then_some(error)
 }
 
 fn job_control_step_for(ddl_job_id: i64) -> PersistedDdlActionStep {
@@ -1005,8 +1024,16 @@ pub(super) fn on_multi_schema_change(
             super::materialized_view::set_schema_diff_for_multi_infos(&mut diff, &involving_infos);
             super::materialized_view::set_schema_diff_for_multi_infos(&mut diff, &collected_infos);
             let meta = txn.meta();
-            meta.set_schema_diff(&diff)
-                .map_err(|error| job_meta_error(&meta, error))?;
+            if let Err(error) = meta.set_schema_diff(&diff) {
+                let error = job_meta_error(&meta, error);
+                // Go master: restore the processed sub-jobs and discard the
+                // whole transaction, so the batch retries.
+                for (sub, saved) in sub_jobs.iter().zip(&saved) {
+                    *sub.write() = saved.clone();
+                }
+                txn.set_must_rollback_txn_on_error();
+                return Err(error);
+            }
             merged.diff = diff;
         }
         merged.schema_version = version;
@@ -1067,9 +1094,6 @@ fn merge_write(merged: &mut DdlWrite, write: DdlWrite) {
     merged.label_rules.extend(write.label_rules);
     merged.warnings.extend(write.warnings);
     merged.placement_bundles.extend(write.placement_bundles);
-    if merged.check_constraint_validation.is_none() {
-        merged.check_constraint_validation = write.check_constraint_validation;
-    }
 }
 
 /// Go `finishMultiSchemaJob`: done under the newest sub-job version,

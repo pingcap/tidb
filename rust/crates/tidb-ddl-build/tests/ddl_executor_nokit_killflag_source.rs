@@ -14,6 +14,9 @@
 
 //! Behavioral tests retained from Go.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_dbterror as dbterror;
 use tidb_sqlkiller::{KillSignal, SqlKiller};
 

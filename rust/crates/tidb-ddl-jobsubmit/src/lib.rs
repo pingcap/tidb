@@ -15,6 +15,10 @@
 //! Pinned Go `pkg/ddl/jobsubmit`: job construction, admission, ID allocation,
 //! active-table insertion, and retry-attempt cleanup.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -36,7 +40,7 @@ use tidb_model::PartitionInfo;
 use tidb_model::TableInfo;
 use tidb_model::TraceInfo;
 use tidb_goruntime::go_runtime::GoSharedSlice;
-use tidb_txnkv::transaction::BufferMutation;
+use tidb_kv::transaction::BufferMutation;
 
 use tidb_infoschema::cluster_catalog::MetaSnapshot;
 
@@ -473,7 +477,7 @@ pub enum JobSubmitError {
     /// A stored value could not be decoded or encoded.
     Encode(String),
     /// A mutation could not be built.
-    Mutations(tidb_txnkv::transaction::MutationSetError),
+    Mutations(tidb_kv::transaction::MutationSetError),
     /// Go `GenGlobalIDs`' own limit: the user ID space is exhausted.
     GlobalIdExhausted {
         /// The ID the allocation would have reached.
@@ -481,6 +485,8 @@ pub enum JobSubmitError {
     },
     /// The job insert's statement failed (Go `se.Execute`).
     Sql(tidb_terror::MysqlError),
+    /// A plain Go `errors.New` / `errors.Errorf` error.
+    Other(String),
 }
 
 impl From<tidb_infoschema::cluster_catalog::ClusterCatalogError> for JobSubmitError {
@@ -489,8 +495,8 @@ impl From<tidb_infoschema::cluster_catalog::ClusterCatalogError> for JobSubmitEr
     }
 }
 
-impl From<tidb_txnkv::transaction::MutationSetError> for JobSubmitError {
-    fn from(error: tidb_txnkv::transaction::MutationSetError) -> Self {
+impl From<tidb_kv::transaction::MutationSetError> for JobSubmitError {
+    fn from(error: tidb_kv::transaction::MutationSetError) -> Self {
         Self::Mutations(error)
     }
 }
@@ -523,7 +529,8 @@ impl JobSubmitError {
             | Self::Encode(_)
             | Self::Mutations(_)
             | Self::GlobalIdExhausted { .. }
-            | Self::Sql(_) => None,
+            | Self::Sql(_)
+            | Self::Other(_) => None,
         }
     }
 
@@ -543,7 +550,7 @@ impl fmt::Display for JobSubmitError {
             (Some(error), _) => formatter.write_str(error.message()),
             (None, Self::InvalidInvolvingSchemaInfo(message)) => formatter.write_str(message),
             (None, Self::Meta(error)) => write!(formatter, "{error}"),
-            (None, Self::Encode(detail)) => formatter.write_str(detail),
+            (None, Self::Encode(detail) | Self::Other(detail)) => formatter.write_str(detail),
             (None, Self::Mutations(error)) => write!(formatter, "{error}"),
             (None, Self::Sql(error)) => write!(formatter, "{error}"),
             (None, Self::GlobalIdExhausted { wanted }) => write!(
@@ -821,6 +828,9 @@ pub fn insert_ddl_jobs_2_table(
     execute: &mut dyn FnMut(&str) -> Result<(), tidb_terror::MysqlError>,
     specs: &mut [JobSpec],
 ) -> Result<(), JobSubmitError> {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockAddBatchDDLJobsErr").is_some_and(|val| val.bool()) {
+        return Err(JobSubmitError::Other("mockAddBatchDDLJobsErr".to_owned()));
+    }
     if specs.is_empty() {
         return Ok(());
     }

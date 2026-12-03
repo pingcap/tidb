@@ -542,7 +542,7 @@ pub(crate) struct MockRuntime {
 }
 
 impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for MockRuntime {
-    fn store(&self) -> std::sync::Arc<dyn tidb_txnkv::kv_storage::Storage> {panic!("unexpected Go mock Store call")}
+    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected Go mock Store call")}
     fn alter_table_mode(&self,_ctx:&tidb_gocontext::Context,_target:&tidb_model::AlterTableModeTarget)->std::result::Result<(),String> {panic!("unexpected Go mock AlterTableMode call")}
     fn store_keyspace(&self) -> String {
         self.keyspace.clone()
@@ -626,7 +626,7 @@ pub(crate) struct MockRuntimeHandle {
 }
 
 impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for MockRuntimeHandle {
-    fn store(&self) -> std::sync::Arc<dyn tidb_txnkv::kv_storage::Storage> {panic!("unexpected Go mock Store call")}
+    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected Go mock Store call")}
     fn alter_table_mode(&self,_ctx:&tidb_gocontext::Context,_target:&tidb_model::AlterTableModeTarget)->std::result::Result<(),String> {panic!("unexpected Go mock AlterTableMode call")}
     fn store_keyspace(&self) -> String {
         self.keyspace.clone()

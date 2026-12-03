@@ -465,3 +465,16 @@ fn read_from_storage_hint() {
         "SELECT 1 FROM `t1`"
     );
 }
+
+#[test]
+fn restore_hint_arguments_uses_the_lowercase_written_name() {
+    for (sql, expected) in [
+        ("select /*+ HAſH_JOIN(t) */ 1", "SELECT /*+ HASH_JOIN()*/ 1"),
+        (
+            "select /*+ USE_ıNDEX(@qb t i) */ 1",
+            "SELECT /*+ USE_INDEX(@`qb` )*/ 1",
+        ),
+    ] {
+        assert_eq!(r(sql), expected);
+    }
+}

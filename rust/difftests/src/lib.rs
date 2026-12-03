@@ -24,6 +24,10 @@
 //! Topics are loaded in filename-sorted order so the combined result is
 //! deterministic regardless of directory listing order or creation order.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

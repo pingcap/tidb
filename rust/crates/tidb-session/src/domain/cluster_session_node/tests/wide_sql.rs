@@ -34,6 +34,10 @@ fn execute_prepared_rows(
     rows
 }
 
+/// The statement's resource group reaches its snapshot and its open
+/// transaction's requests. The mock catalog holds no resource group, so a
+/// `RESOURCE_GROUP` hint names an unknown one, which Go's `ExecuteStmt`
+/// replaces with the session's group before the statement runs.
 #[test]
 fn statement_resource_group_reaches_snapshot_and_open_transaction_requests() {
     let (mut session, node) = open_session();
@@ -49,7 +53,7 @@ fn statement_resource_group_reaches_snapshot_and_open_transaction_requests() {
             .expect("resource groups")
             .last()
             .map(String::as_str),
-        Some("analytics")
+        Some("default")
     );
 
     session
@@ -82,7 +86,7 @@ fn statement_resource_group_reaches_snapshot_and_open_transaction_requests() {
             .expect("resource groups")
             .last()
             .map(String::as_str),
-        Some("interactive")
+        Some("batch")
     );
     session
         .node_conn()

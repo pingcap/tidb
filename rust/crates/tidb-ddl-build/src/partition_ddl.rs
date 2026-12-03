@@ -25,12 +25,12 @@ use tidb_terror::MysqlError;
 use tidb_hack::GoCaseCompare;
 use tidb_model::index::IndexInfo;
 use tidb_model::table_info::TableInfo;
-use tidb_model::partition::PartitionDefinition as StoredDefinition;
+use tidb_model::partition::{partition_name_position, PartitionDefinition as StoredDefinition};
 use tidb_table::partition_routing::{PartitionKind, PartitionExpr, RangeBound, RangeColumnBound};
 
 use crate::table_partition::self;
 
-/// Go `StmtCtx.AppendNote(err)` for a refusal `IF [NOT] EXISTS` turns into a
+/// Go `StatementContext.AppendNote(err)` for a refusal `IF [NOT] EXISTS` turns into a
 /// note.
 fn note(ctx: &tidb_metabuild::Context, proto: &tidb_terror::TerrorError, message: impl Into<String>) {
     ctx.append_note(tidb_context::WarnErr::Terror(proto.generate(message)));
@@ -281,7 +281,7 @@ pub fn hash_partition_management(
         stored.columns = partition
             .dependencies
             .iter()
-            .map(|name| tidb_ast::CiString::new(name.clone()))
+            .map(|name| tidb_ast::CiString::from(name.as_str()))
             .collect::<Vec<_>>()
             .into();
     }
@@ -379,9 +379,11 @@ fn drop_partitions(definitions: &mut Vec<StoredDefinition>, ordinals: &[usize]) 
 }
 
 /// Go `CheckDropTablePartition`.
+#[inline]
 pub fn check_drop_table_partition(meta: &TableInfo, part_lower_names: &[String]) -> Result<(), MysqlError> {
     let pi = meta
-        .get_partition_info()
+        .partition
+        .as_ref()
         .expect("CheckDropTablePartition runs on a partitioned table");
     let pi = pi.read();
     if !matches!(pi.partition_type, tidb_ast::PartitionType::RANGE | tidb_ast::PartitionType::LIST) {
@@ -396,22 +398,44 @@ pub fn check_drop_table_partition(meta: &TableInfo, part_lower_names: &[String])
         ));
     }
     // To be error compatible with MySQL, we need to do this first!
-    let old_defs = pi.definitions.snapshot();
-    if old_defs.len() <= part_lower_names.len() {
+    if pi.definitions.len() <= part_lower_names.len() {
         return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_DROP_LAST_PARTITION.gen_with_stack_by_args(&[]),
         ));
     }
-    let mut dup_check = std::collections::HashSet::new();
-    for pn in part_lower_names {
-        let found = old_defs.iter().any(|def| def.name.lowercase() == pn);
-        if !found || !dup_check.insert(pn) {
-            return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_DROP_PARTITION_NON_EXISTENT.gen_with_stack_by_args(&["DROP".into()]),
-            ));
-        }
+    if !part_lower_names.is_empty()
+        && !pi
+            .definitions
+            .with_visible(|defs| contains_drop_partition_names(defs, part_lower_names))
+    {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_DROP_PARTITION_NON_EXISTENT.gen_with_stack_by_args(&["DROP".into()]),
+        ));
     }
     Ok(())
+}
+
+fn contains_drop_partition_names(
+    definitions: &[StoredDefinition],
+    part_lower_names: &[String],
+) -> bool {
+    // Short DROP lists can check for duplicates and matches without allocating.
+    if part_lower_names.len() <= 16 {
+        return part_lower_names.iter().enumerate().all(|(i, name)| {
+            !part_lower_names[..i].contains(name)
+                && partition_name_position(definitions, name).is_some()
+        });
+    }
+    // A duplicate request and a missing name produce the same MySQL error.
+    let mut remaining: std::collections::HashSet<_> =
+        part_lower_names.iter().map(String::as_str).collect();
+    if remaining.len() != part_lower_names.len() {
+        return false;
+    }
+    definitions.iter().any(|def| {
+        remaining.remove(def.name.lowercase());
+        remaining.is_empty()
+    })
 }
 
 /// Go executor `DropTablePartition` around `CheckDropTablePartition`: the
@@ -722,6 +746,7 @@ pub fn add_table_partitions(
                 // Comparing only `less_than.last()` against `added.first()`
                 // let `ADD PARTITION (p2 VALUES LESS THAN (30), p3 VALUES
                 // LESS THAN (20))` through -- Go answers 1493.
+                crate::table_partition_range::check_partition_by_range_err();
                 let mut current = match less_than.last() {
                     Some(RangeBound::MaxValue) => {
                         return Err(tidb_terror::MysqlError::from_terror(
@@ -813,6 +838,7 @@ pub fn add_table_partitions(
                 // THEMSELVES were accepted.
                 let mut combined = less_than.clone();
                 combined.extend(added_bounds.iter().cloned());
+                crate::table_partition_range::check_partition_by_range_err();
                 crate::table_partition_range::check_partition_by_range(
                     &combined,
                     field_types,
@@ -877,7 +903,7 @@ pub fn add_table_partitions(
             None => crate::table_partition::partition_definition_comment(definition, ctx, false)?,
         };
         added_definitions.push(StoredDefinition {
-            name: tidb_ast::CiString::new(definition.name.clone()),
+            name: tidb_ast::CiString::from(definition.name.as_str()),
             comment,
             placement_policy_ref: crate::table_partition::partition_definition_placement(definition)
                 .map(tidb_model::GoShared::new),

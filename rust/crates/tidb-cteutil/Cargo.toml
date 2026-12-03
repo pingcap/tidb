@@ -16,3 +16,6 @@ tidb-memory = { path = "../tidb-memory" }
 tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-chunk = { path = "../tidb-chunk" }
 tidb-datatype = { path = "../tidb-datatype" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

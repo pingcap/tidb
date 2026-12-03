@@ -984,15 +984,15 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 ]),
             ));
         }
-        // `:984` "Currently supports INNER JOIN and comma syntax".
+        // "Supports INNER JOIN, comma syntax (which the parser represents as
+        // CrossJoin) and LEFT JOIN." (Go master d152e4b78d3)
         let join_type = match join_node.tp {
             JoinType::Left => {
-                return Err(PlanError::from(
-                    tidb_plannererrors::ERR_INVALID_LATERAL_JOIN
-                        .gen_with_stack_by_args(&[
-                            "LEFT JOIN is not supported with LATERAL".into()
-                        ]),
-                ))
+                // "Once the Apply is decorrelated into a plain LogicalJoin it
+                // becomes a candidate for the outer-join simplification rules,
+                // same as a non-LATERAL LEFT JOIN."
+                self.opt_flag |= flags::ELIMINATE_OUTER_JOIN | flags::OUTER_JOIN_TO_SEMI_JOIN;
+                LogicalJoinType::LeftOuter
             }
             JoinType::Right => {
                 return Err(PlanError::from(
@@ -1710,6 +1710,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let plan = built.map_err(|error| {
             use tidb_planner_core_base::PlanErrorKind;
             use tidb_plannererrors as pe;
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/core/BuildDataSourceFailed");
             // Go BuildDataSourceFromView preserves these planner errors;
             // ordinary missing dependencies instead invalidate the view.
             // A message-only refusal of this tier is `ErrInternal`'s kind.

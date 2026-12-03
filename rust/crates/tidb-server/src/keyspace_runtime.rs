@@ -68,9 +68,9 @@ impl ProcessServerId {
                 _keeper: None,
             });
         }
-        let store = tidb_txnkv::driver::tikv_store::TikvStore::connect(
+        let store = tidb_kv::driver::tikv_store::TikvStore::connect(
             config.pd_endpoints.clone(),
-            tidb_txnkv::driver::tikv_store::cluster_security(&config.cluster_security)
+            tidb_kv::driver::tikv_store::cluster_security(&config.cluster_security)
                 .with_keyspace(tidb_keyspace::SYSTEM),
         )
         .map_err(|error| engine(format!("open the SYSTEM keyspace for the server ID: {error}")))?;

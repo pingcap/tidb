@@ -27,6 +27,10 @@
 //! here for dispatch, once in the driver's runner) -- a wiring simplification
 //! to remove when the driver's runners take parsed statements.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_executor::mview::{mlog_purge::MlogPurgeExec as _, mv_refresh_observability::MvRefreshObservabilityExec as _, mview_compare::MviewCompareExec as _, mview_refresh::MviewRefreshExec as _, mview_show::MviewShowExec as _, mview_task::MviewTaskExec as _};
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use tidb_executor::compiler::PreparedAstCompile;
@@ -253,7 +257,7 @@ use tidb_domain_core::domain::GlobalIdGenerator;
 
 use tidb_meta::BdrRoleStore;
 
-use tidb_stats_handle_cache::table_size_stats::TableStorageStatsProvider;
+use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
 use tidb_executor::stmt_ctx_build::ResultMaterializationAuthority;
 
 
@@ -402,6 +406,9 @@ pub struct Session {
     /// The chunk an executor took from `chunk_alloc` for the connection to
     /// write the statement's result through (Go `ExplainExec`'s record set).
     result_write_chunk: std::sync::Arc<std::sync::Mutex<Option<tidb_chunk::chunk::Chunk>>>,
+    /// Go `session.commitWaitGroup` (`GetCommitWaitGroup`): the background
+    /// secondary-commit goroutines of this session's transactions.
+    commit_wait_group: std::sync::Arc<tidb_goruntime::wait_group::WaitGroup>,
     /// Whether a connection writes this session's results (Go `clientConn`'s
     /// `writeChunks`); an in-process caller reads them unpooled, as Go's
     /// testkit `rs.NewChunk(nil)` does.
@@ -474,7 +481,7 @@ pub struct Session {
     /// It is computed only while the arbitrator is enabled.
     current_sql_digest_key: String,
     /// The running statement's normalized text, computed once at statement
-    /// start with its digest (Go `StmtCtx.SQLDigest`) and consumed by the
+    /// start with its digest (Go `StatementContext.SQLDigest`) and consumed by the
     /// memory arbitration key; `None` when arbitration is off.
     statement_normalized_sql: Option<String>,
     statement_observation: Option<tidb_executor::exec_stmt_observation::StatementObservation>,
@@ -486,8 +493,20 @@ pub struct Session {
     statement_is_staleness: bool,
     /// Go `sessiontxn.AssertLockErr` failpoint assertion data.
     assert_lock_errors: Option<std::collections::BTreeMap<String, usize>>,
+    /// Go `sctx.Value(sessiontxn.AssertRecordsKey)`.
+    assert_records: Option<std::collections::BTreeSet<String>>,
+    /// Go `sctx.Value(sessiontxn.AssertTxnInfoSchemaKey)`: the expected
+    /// schema version.
+    assert_txn_info_schema: Option<i64>,
+    /// Go `sctx.Value(sessiontxn.AssertTxnInfoSchemaAfterRetryKey)`.
+    assert_txn_info_schema_after_retry: Option<i64>,
+    /// Go `pkg/sessiontxn/failpoint.go`'s counters (`sctx.Value`).
+    tso_counters: std::sync::Arc<tidb_sessiontxn::failpoint::TsoCounters>,
     pending_observation_parse: Option<(String, Duration)>,
     pending_statement_exec_details: Option<observation::PendingStatementExecDetails>,
+    /// The `util.ExecDetailsKey` value of the ctx a Go testkit
+    /// `MustQueryWithContext` hands `ExecuteStmt`, for the next statement.
+    ctx_exec_details: Option<Arc<tikv_client::util::ExecDetails>>,
     routed_statement_observation_depth: u32,
     /// The outer routed statement's kind, for Go `ResetContextOfStmt`'s
     /// `ROW_COUNT()` promotion that a routed statement does not reach
@@ -497,7 +516,7 @@ pub struct Session {
     statement_stats: Arc<tidb_topsql_stmtstats::StatementStats>,
     /// Go's statement ctx values (`RUDetails`, resource-group taggers) of the
     /// statement that runs, shared with its transactions and requests.
-    statement_kv_context: tidb_txnkv::StatementKvContextCell,
+    statement_kv_context: tidb_kv::StatementKvContextCell,
     /// Go `SessionVars.TxnCtx` of the open transaction; `Some` is `InTxn`.
     txn_ctx: Option<txn::TxnCtx>,
     /// Go `LazyTxn.writeSLI`: transaction write-throughput state shared by
@@ -559,6 +578,13 @@ pub struct Session {
     /// [`Self::resource_group`] at every statement boundary and may be
     /// replaced by that statement's last `RESOURCE_GROUP` hint.
     active_resource_group: String,
+    /// Go: the statement's accepted `RESOURCE_GROUP` hint (`optimize.go`)
+    /// or the rebind of a dropped session group
+    /// (`rebindDroppedResourceGroup`), the statement events that move an
+    /// open transaction's requests to the statement's group
+    /// (`kv.SetTxnResourceGroup`). Otherwise a transaction keeps the group
+    /// it was activated with.
+    statement_retargets_txn_resource_group: bool,
     /// The warnings the last statement produced, which Go keeps in
     /// `StmtCtx.warnings` and `SHOW WARNINGS` reads.
     warnings: Vec<SqlWarn>,
@@ -592,7 +618,7 @@ pub struct Session {
     /// Go's `StatementContext.LastMessage`, retained until the next statement
     /// so the MySQL OK/EOF writer can publish UPDATE's summary text.
     statement_message: String,
-    /// Go `StmtCtx.AffectedRows()` for a statement that answers rows -- the
+    /// Go `StatementContext.AffectedRows()` for a statement that answers rows -- the
     /// write under `EXPLAIN ANALYZE` -- which the result set's terminal OK
     /// packet carries. A write's own OK packet takes its count directly.
     statement_affected_rows: u64,
@@ -609,7 +635,7 @@ pub struct Session {
     /// Go refuses a LOCAL load without the capability BEFORE the statement
     /// context resets.
     local_infile_accepted: bool,
-    /// Go `StmtCtx.AddSetVarHintRestore`: the session overrides a `SET_VAR`
+    /// Go `StatementContext.AddSetVarHintRestore`: the session overrides a `SET_VAR`
     /// hint overwrote for the duration of ONE statement, put back when that
     /// statement finishes whether it succeeded or failed.
     set_var_hint_restore: Vec<(String, Option<String>)>,
@@ -822,6 +848,12 @@ pub struct Session {
     /// The session transaction provider's `AdviseOptimizeWithPlan` advisor,
     /// published at statement start (`OnStmtStart`).
     stmt_txn_plan_advisor: Option<std::sync::Arc<dyn tidb_sessionctx::TxnPlanAdvisor>>,
+    /// The statement's provider has had its `OnStmtStart` (Go calls it once,
+    /// in `ExecuteStmt`, before `Compile`).
+    stmt_provider_started: bool,
+    /// Go `SessionVars.LastCommitTS` as the transaction openers read it at
+    /// activation (`ActivateTxn`'s start-ts check).
+    last_commit_ts_cell: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Go `StmtCtx.WeakConsistency`, decided at statement start
     /// (`ResetContextOfStmt`'s `isWeakConsistencyRead`).
     stmt_weak_consistency: bool,
@@ -950,6 +982,8 @@ pub struct Session {
     /// Go `StmtCtx.ReadFromTableCache` of the statement now running, which
     /// `FinishExecuteStmt` counts.
     read_from_table_cache: Arc<std::sync::atomic::AtomicBool>,
+    /// Go `ExecStmt.PointGet`: the statement took the short point-get path.
+    short_point_get: Arc<std::sync::atomic::AtomicBool>,
     /// Go `doCommit`'s `CommitDetailCtxKey` value for the running
     /// statement, merged into its exec details when it finishes.
     statement_commit_details: tikv_client::util::SharedCommitDetails,
@@ -1001,6 +1035,10 @@ pub struct Session {
     binary_prepared_execution: bool,
     /// The running statement is a text `EXECUTE`.
     in_execute: bool,
+    /// Go `PlanCacheStmt.SnapshotTSEvaluator` of the prepared statement the
+    /// running EXECUTE runs, which its preprocess hands the stale read
+    /// processor (`resolveExecuteStmt`).
+    executing_snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
     /// Go `currentPlan` is nil for the running statement: a binary-protocol
     /// EXECUTE, whose process info keeps the last valid plan.
     current_plan_nil: bool,
@@ -1041,6 +1079,7 @@ impl Session {
             statement_chunk_pool: std::sync::Arc::default(),
             chunk_pool_valid: std::sync::Arc::default(),
             result_write_chunk: std::sync::Arc::default(),
+            commit_wait_group: std::sync::Arc::default(),
             connection_writes_results: false,
             chunk_alloc_failed: false,
             nested_chunk_alloc: false,
@@ -1069,13 +1108,18 @@ impl Session {
             statement_detached: false,
             statement_is_staleness: false,
             assert_lock_errors: None,
+            assert_records: None,
+            assert_txn_info_schema: None,
+            assert_txn_info_schema_after_retry: None,
+            tso_counters: std::sync::Arc::default(),
             pending_observation_parse: None,
             pending_statement_exec_details: None,
+            ctx_exec_details: None,
             routed_statement_observation_depth: 0,
             routed_statement_kind: None,
             previous_summary_statement: None,
             statement_stats: tidb_topsql_stmtstats::create_statement_stats(),
-            statement_kv_context: tidb_txnkv::StatementKvContextCell::default(),
+            statement_kv_context: tidb_kv::StatementKvContextCell::default(),
             txn_ctx: None,
             write_sli: tidb_sli::TxnWriteThroughputSli::default(),
             local_temporary_tables: Vec::new(),
@@ -1099,6 +1143,7 @@ impl Session {
             exec_stmt: None,
             pessimistic_retry: false,
             active_resource_group: "default".to_owned(),
+            statement_retargets_txn_resource_group: false,
             warnings: Vec::new(),
             deferred_multi_statement_warning: false,
             pending_plan_cache_refusal: None,
@@ -1189,6 +1234,8 @@ impl Session {
             retrying_statement: false,
             stmt_rc_check_ts: false,
             stmt_txn_plan_advisor: None,
+            stmt_provider_started: false,
+            last_commit_ts_cell: std::sync::Arc::default(),
             stmt_weak_consistency: false,
             stmt_is_read_only: false,
             row_id_shards: Arc::default(),
@@ -1224,6 +1271,7 @@ impl Session {
             client_local_file_reader: None,
             planned_apply: Arc::default(),
             read_from_table_cache: Arc::default(),
+            short_point_get: Arc::default(),
             statement_commit_details: Arc::default(),
             txn_fair_locking: (false, false),
             telemetry_info: Arc::default(),
@@ -1242,6 +1290,7 @@ impl Session {
             last_ruv2_metrics: None,
             binary_prepared_execution: false,
             in_execute: false,
+            executing_snapshot_ts_evaluator: None,
             current_plan_nil: false,
             pending_explain_analyze: None,
             store_keyspace_id: node.keyspace_id(),
@@ -1313,7 +1362,7 @@ impl Session {
         {
             return;
         }
-        tidb_breakpoint::inject(self, "beforeExecutorFirstRun");
+        tidb_breakpoint::inject(self, tidb_sessiontxn::failpoint::BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN);
     }
 }
 
@@ -1355,6 +1404,7 @@ impl Drop for Session {
             collector.delete();
         }
         self.advisory_locks.release_all();
+        self.advisory_locks.reset_owner_id();
         // Go `session.Close`'s `WithdrawAllPreparedStmt`.
         self.vars.withdraw_all_prepared_stmt();
         // Go `session.Close`: ANALYZE attached the session's MemTracker to
@@ -1377,6 +1427,9 @@ mod execute_prepared;
 pub use binding_arm::GlobalBindingWriter;
 use tidb_bindinfo::binding_cache;
 use tidb_executor::blacklist;
+/// Go `pkg/testkit` for this crate's tests and its integration suites.
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
 pub mod bootstrap;
 mod classify;
 pub mod session_errors;
@@ -1437,18 +1490,15 @@ pub use prepared_ast::PreparedAst;
 pub(crate) use variables::datum_text;
 use tidb_context::SqlWarn;
 use tidb_context::WarningLevel;
+// The crate's unit-test modules, one sorted list (`test_modules.rs`).
 #[cfg(test)]
-mod tests_expensivequery;
-#[cfg(test)]
-mod tests_privilege_tls;
+include!("test_modules.rs");
 mod process_arm;
 mod show;
 mod plan_replayer;
 mod calibrate_resource;
 mod query_watch;
 use tidb_variable::vars;
-#[cfg(test)]
-mod tests_variable_session;
 use tidb_domain::global_sysvars::GlobalSysvars;
 pub use vars::{SessionVars, VarError};
 
@@ -1548,7 +1598,7 @@ impl Session {
     }
 
     /// Where the cluster tier publishes the open pessimistic transaction's
-    /// for-update timestamp (Go `TxnCtx.SetForUpdateTS`).
+    /// for-update timestamp (Go `TransactionContext.SetForUpdateTS`).
     pub fn current_for_update_ts(&self) -> tidb_exprctx::CurrentTso {
         self.current_for_update_ts.clone()
     }
@@ -1645,22 +1695,25 @@ impl Session {
     /// must use the same decision.
     fn effective_replica_read(
         &self,
-        mode: tidb_txnkv::ReplicaReadType,
+        mode: tidb_kv::ReplicaReadType,
         read_only: bool,
-    ) -> tidb_txnkv::ReplicaReadType {
+    ) -> tidb_kv::ReplicaReadType {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessionctx/variable/GetReplicaReadUnadjusted").is_some() {
+            return mode;
+        }
         if !read_only || self.stmt_rc_check_ts() || self.rc_write_check_ts() {
-            return tidb_txnkv::ReplicaReadType::Leader;
+            return tidb_kv::ReplicaReadType::Leader;
         }
         if self.stmt_hints.has_replica_read_hint {
-            return tidb_txnkv::ReplicaReadType::from_raw(self.stmt_hints.replica_read);
+            return tidb_kv::ReplicaReadType::from_raw(self.stmt_hints.replica_read);
         }
-        if mode == tidb_txnkv::ReplicaReadType::ClosestAdaptive
+        if mode == tidb_kv::ReplicaReadType::ClosestAdaptive
             && self
                 .cluster_topology
                 .as_ref()
                 .is_some_and(|topology| !topology.adaptive_enabled())
         {
-            tidb_txnkv::ReplicaReadType::Leader
+            tidb_kv::ReplicaReadType::Leader
         } else {
             mode
         }
@@ -1762,22 +1815,13 @@ impl Session {
             .map_or(0, |source| source())
     }
 
-    /// Go's `kv.CommitHook` (`sessiontxn/isolation/base.go:510`): the cluster
-    /// transaction's own start and commit timestamps and the protocol that
-    /// committed it, recorded once the commit is done.
-    pub fn record_committed_txn_info(&mut self, committed: &tidb_domain_core::cluster_transactions::CommittedTxnInfo) {
-        let tidb_domain_core::cluster_transactions::CommittedTxnInfo {
-            start_ts,
-            commit_ts,
-            commit_mode,
-            pipelined,
-            flush_wait_ms,
-        } = *committed;
-        // Go `CommitTxn` retains LazyTxn.lastCommitTS when committing a read-only transaction.
-        if commit_ts != 0 { self.vars.last_commit_ts = commit_ts; }
-        self.vars.last_txn_info = format!(
-            "{{\"txn_scope\":\"global\",\"start_ts\":{start_ts},\"commit_ts\":{commit_ts},\"txn_commit_mode\":\"{commit_mode}\",\"async_commit_fallback\":false,\"one_pc_fallback\":false,\"pipelined\":{pipelined},\"flush_wait_ms\":{flush_wait_ms}}}"
-        );
+    /// Go's `kv.CommitHook` (`sessiontxn/isolation/base.go:531`):
+    /// `func(info string, _ error) { sessVars.LastTxnInfo = info }`.
+    pub(crate) fn commit_hook(&self) -> tidb_store_driver_txn::session_commit_protocol::CommitHook {
+        let last_txn_info = self.vars.last_txn_info.clone();
+        tidb_store_driver_txn::session_commit_protocol::CommitHook(std::sync::Arc::new(move |info, _| {
+            last_txn_info.set(info);
+        }))
     }
 
     /// [`Self::set_last_txn_info_started`] for the store transaction a server
@@ -1793,8 +1837,13 @@ impl Session {
     /// back, stale -- records the same struct with only scope and start set,
     /// zeros included, because Go marshals the whole thing.
     pub(crate) fn set_last_txn_info_started(&mut self, start_ts: u64) {
-        self.vars.last_txn_info = format!(
-            "{{\"txn_scope\":\"global\",\"start_ts\":{start_ts},\"commit_ts\":0,\"txn_commit_mode\":\"\",\"async_commit_fallback\":false,\"one_pc_fallback\":false,\"pipelined\":false,\"flush_wait_ms\":0}}"
+        self.vars.last_txn_info.set(
+            tikv_client::transaction::TxnInfo {
+                txn_scope: "global".to_owned(),
+                start_ts,
+                ..Default::default()
+            }
+            .marshal(),
         );
     }
 
@@ -1828,14 +1877,12 @@ impl Session {
     }
 
     /// Go `recordLastDDLInfo`: the query of a DDL job this session waited for
-    /// and its sequence number -- Go's `seqAllocator`, a per-process counter
-    /// of finished jobs.
-    pub fn record_last_ddl_info(&mut self, query: &str) {
-        static DDL_JOB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = DDL_JOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    /// and its `job.SeqNum` (the owner's job scheduler's count of finished
+    /// jobs).
+    pub fn record_last_ddl_info(&mut self, query: &str, seq_num: u64) {
         self.vars.last_ddl_info = tidb_sessionstates::LastDDLInfo {
             query: query.to_owned(),
-            seq_num: seq,
+            seq_num,
         };
     }
 
@@ -2337,7 +2384,7 @@ impl Session {
 
     /// Clears the statement info for command paths that do not enter the
     /// normal executor lifecycle (for example `SET` and routed DDL).
-    /// Go `StmtCtx.SetMessage`: the OK packet's info for this statement.
+    /// Go `StatementContext.SetMessage`: the OK packet's info for this statement.
     pub(crate) fn set_statement_message(&mut self, message: String) {
         self.statement_message = message;
     }
@@ -2734,6 +2781,9 @@ impl Session {
         if statements.len() == 1 {
             return Ok(vec![sql.to_owned()]);
         }
+        // Go `sessVars.InMultiStmts = len(stmts) > 1`, before the
+        // capability check: a refused multi-statement text is one too.
+        self.vars.in_multi_stmts = true;
         if !client_multi_statements {
             match self.vars().multi_statement_mode() {
                 0 => {
@@ -2743,7 +2793,6 @@ impl Session {
                 _ => self.deferred_multi_statement_warning = true,
             }
         }
-        self.vars.in_multi_stmts = true;
         // Each statement's exact source bytes (Go `OriginalText`), carried as
         // the whole text was for the parse each one gets again.
         Ok(statements
@@ -3007,6 +3056,45 @@ impl Session {
             .unwrap_or_else(|error| panic!("handle DDL events: {error}"));
     }
 
+    /// The `engine=tiflash` stores of this session's mock store, `(store
+    /// id, address)`.
+    #[doc(hidden)]
+    pub fn mock_tiflash_stores_for_test(&self) -> Vec<(u64, String)> {
+        self.node().mock_tiflash_stores()
+    }
+
+    /// Go `dom.DDL()` of this session's mock store.
+    #[doc(hidden)]
+    pub fn ddl_for_test(&self) -> Arc<dyn tidb_ddl::worker::ClusterDdl> {
+        self.node().ddl()
+    }
+
+    /// Go `s.cluster.MockRegionManager` of this session's mock store.
+    #[doc(hidden)]
+    pub fn mock_region_manager_for_test(&self) -> Arc<tidb_unistore_tikv::region_manager::MockRegionManager> {
+        self.node().mock_region_manager()
+    }
+
+    /// The domain and store of this session's mock store, for a GC worker
+    /// over it (Go `gcworker.NewMockGCWorker(store)`).
+    #[doc(hidden)]
+    pub fn gc_worker_parts_for_test(&self) -> (Arc<tidb_domain_core::domain::Domain>, tidb_ddl::embedded_store::InProcessOpener) {
+        self.node().gc_worker_parts()
+    }
+
+    /// Go `ddl.EnableTiFlashPoll(dom.DDL())` (`true`) /
+    /// `ddl.DisableTiFlashPoll(dom.DDL())` (`false`).
+    #[doc(hidden)]
+    pub fn set_tiflash_poll_for_test(&self, enable: bool) {
+        self.node().set_tiflash_poll(enable);
+    }
+
+    /// Go `dom.StatsHandle().DDL().DDLEventCh()` on this session's node.
+    #[doc(hidden)]
+    pub fn stats_ddl_event_ch_for_test(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
+        self.node().stats_ddl_event_ch()
+    }
+
     /// Go testkit's `dom.StatsHandle().GetPhysicalTableStats(id, tblInfo)`
     /// on this session's node, without caching a miss's `PseudoTable`.
     #[doc(hidden)]
@@ -3019,6 +3107,16 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn set_store_send_hook(&self, hook: Option<tidb_unistore::rpc::UnistoreRPCClientSendHook>) {
         self.node().set_store_send_hook(hook);
+    }
+
+    /// Go `mockstore.WithClientHijacker` on this session's store (`None`
+    /// removes it).
+    #[cfg(test)]
+    pub(crate) fn set_store_client_hijacker(
+        &self,
+        hijacker: Option<tidb_unistore::rpc::UnistoreClientHijacker>,
+    ) {
+        self.node().set_store_client_hijacker(hijacker);
     }
 
     /// The committed value of one raw key in this session's store.
@@ -3065,6 +3163,13 @@ impl Session {
     /// allocator.
     pub fn attach_client_conn_writer(&mut self) {
         self.connection_writes_results = true;
+    }
+
+    /// Go `GetCommitWaitGroup`: the wait group for async commit and
+    /// secondary lock cleanup background goroutines.
+    #[must_use]
+    pub fn commit_wait_group(&self) -> &std::sync::Arc<tidb_goruntime::wait_group::WaitGroup> {
+        &self.commit_wait_group
     }
 
     /// The chunk an executor of the current statement took for its result's
@@ -3334,9 +3439,16 @@ impl Session {
     /// Go `session.SetMemoryFootprintChangeHook`'s hook: the footprint
     /// tracker (made on first use, attached to the session tracker) holds the
     /// buffer's size; `None` when `TxnTotalSizeLimit` is not the default, as
-    /// Go leaves the old size-limit mechanism alone then.
-    pub(crate) fn mem_db_footprint_hook(&self) -> Option<Arc<dyn Fn(u64) + Send + Sync>> {
-        if tidb_txnkv::txn_total_size_limit() != tidb_txnkv::DEFAULT_TXN_TOTAL_SIZE_LIMIT {
+    /// Go leaves the old size-limit mechanism alone then. While the buffer's
+    /// `in_stmt_buf_cleanup` holds, the size is reconciled without
+    /// enforcement: ART can report previously unaccounted node allocations
+    /// during cleanup; later statements use the live hook and normal memory
+    /// enforcement.
+    pub(crate) fn mem_db_footprint_hook(
+        &self,
+        in_stmt_buf_cleanup: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<Arc<dyn Fn(u64) + Send + Sync>> {
+        if tidb_kv::txn_total_size_limit() != tidb_kv::DEFAULT_TXN_TOTAL_SIZE_LIMIT {
             return None;
         }
         let footprint = Arc::clone(&self.mem_db_footprint);
@@ -3348,7 +3460,12 @@ impl Session {
                 tracker.attach_to(&session);
                 tracker
             });
-            tracker.replace_bytes_used(i64::try_from(memory).unwrap_or(i64::MAX));
+            let memory = i64::try_from(memory).unwrap_or(i64::MAX);
+            if in_stmt_buf_cleanup.load(std::sync::atomic::Ordering::SeqCst) {
+                tracker.replace_bytes_used_for_cleanup(memory);
+            } else {
+                let _ = tracker.replace_bytes_used(memory);
+            }
         }))
     }
 
@@ -3730,297 +3847,7 @@ mod session_source_tests {
     }
 }
 
-#[cfg(test)]
-mod tests_admin_check;
-#[cfg(test)]
-mod tests_error_class;
-#[cfg(test)]
-mod tests_calibrate_resource;
-#[cfg(test)]
-mod tests_inspection_result;
-#[cfg(test)]
-mod tests_error_codes;
-#[cfg(test)]
-mod tests_affinity_storage_class;
-#[cfg(test)]
-mod tests_alter_column;
-#[cfg(test)]
-mod tests_alter_schema;
-#[cfg(test)]
-mod tests_analyze;
-#[cfg(test)]
-mod tests_auto_increment;
-#[cfg(test)]
-mod tests_auto_random;
-#[cfg(test)]
-mod tests_bad_null;
-#[cfg(test)]
-mod tests_bdr;
-#[cfg(test)]
-mod tests_binding;
-#[cfg(test)]
-mod tests_cast_int_truncation;
-#[cfg(test)]
-mod tests_cast_vector;
-#[cfg(test)]
-mod tests_columnar_index;
-#[cfg(test)]
-mod tests_flashback_cluster;
-#[cfg(test)]
-mod tests_global_index_ddl;
-#[cfg(test)]
-mod tests_masking_policy;
-#[cfg(test)]
-mod tests_charset;
-#[cfg(test)]
-mod tests_charset_introducer;
-#[cfg(test)]
-mod tests_check_constraints;
-#[cfg(test)]
-mod tests_coalesced_joins;
-#[cfg(test)]
-mod tests_collation;
-#[cfg(test)]
-mod tests_column_defaults;
-#[cfg(test)]
-mod tests_column_prune;
-#[cfg(test)]
-mod tests_compare_refinement;
-#[cfg(test)]
-mod tests_compile_path;
-#[cfg(test)]
-mod tests_core;
-#[cfg(test)]
-mod tests_datetime_year_compare;
-#[cfg(test)]
-mod tests_ddl_go_checks;
-#[cfg(test)]
-mod tests_ddl_preprocess;
-#[cfg(test)]
-mod tests_deadlock_history;
-#[cfg(test)]
-mod tests_decorrelate_count_having;
-#[cfg(test)]
-mod tests_derived_agg_pruning;
-#[cfg(test)]
-mod tests_dml_lock_keys;
-#[cfg(test)]
-mod tests_domain_plan_replayer_source;
-#[cfg(test)]
-mod tests_domain_serverinfo_info_source;
-#[cfg(test)]
-mod tests_domain_serverinfo_syncer_source;
-#[cfg(test)]
-mod tests_enum_index_range;
-#[cfg(test)]
-mod tests_multi_valued_index;
-#[cfg(test)]
-mod tests_index_merge_union;
-#[cfg(test)]
-mod tests_group_by_resolution;
-#[cfg(test)]
-mod tests_insert_go;
-#[cfg(test)]
-mod tests_max_keys_read;
-#[cfg(test)]
-mod tests_nontransactional;
-#[cfg(test)]
-mod tests_eval_bool;
-#[cfg(test)]
-mod tests_explain;
-#[cfg(test)]
-mod tests_explain_redact;
-#[cfg(test)]
-mod tests_explain_derived;
-#[cfg(test)]
-mod tests_explain_merge_join;
-#[cfg(test)]
-mod tests_expression_go_semantics;
-#[cfg(test)]
-mod tests_expression_indexes;
-#[cfg(test)]
-mod tests_expression_time;
-#[cfg(test)]
-mod tests_extra_handle;
-#[cfg(test)]
-mod tests_index_lookup_pushdown;
-#[cfg(test)]
-mod tests_extra_handle_access;
-#[cfg(test)]
-mod tests_fix_control;
-#[cfg(test)]
-mod tests_foreign_key;
-#[cfg(test)]
-mod tests_keyspace_vardef;
-#[cfg(test)]
-mod tests_generated_columns;
-#[cfg(test)]
-mod tests_global_vars;
-#[cfg(test)]
-mod tests_grants;
-#[cfg(test)]
-mod tests_harvested_relation_engine;
-#[cfg(test)]
-mod tests_hash_join_fetcher_eof;
-#[cfg(test)]
-mod tests_in_list_full_evaluation;
-#[cfg(test)]
-mod tests_identifier_folding;
-#[cfg(test)]
-mod tests_index_hints;
-#[cfg(test)]
-mod tests_index_join_inner_pattern;
-#[cfg(test)]
-mod tests_index_key_length;
-#[cfg(test)]
-mod tests_join_key_cast;
-#[cfg(test)]
-mod tests_join_predicate_placement;
-#[cfg(test)]
-mod tests_join_reorder_cost;
-#[cfg(test)]
-mod tests_json;
-#[cfg(test)]
-mod tests_mem_quota;
-#[cfg(test)]
-mod tests_mdl_related;
-#[cfg(test)]
-mod tests_memtable_extractor;
-#[cfg(test)]
-mod tests_merge_join_mixed_key_types;
-#[cfg(test)]
-mod tests_mixed_sign_index_join;
-#[cfg(test)]
-mod tests_modify_column_null;
-#[cfg(test)]
-mod tests_multi_table_dml;
-#[cfg(test)]
-mod tests_non_prepared_plan_cache;
-#[cfg(test)]
-mod tests_observation_batch;
-#[cfg(test)]
-mod tests_outer_join_elimination;
-#[cfg(test)]
-mod tests_partition;
-#[cfg(test)]
-mod tests_partition_exchange;
-#[cfg(test)]
-mod tests_partition_processor;
-#[cfg(test)]
-mod tests_partition_projection;
-#[cfg(test)]
-mod tests_partition_prune_collation;
-#[cfg(test)]
-mod tests_partition_reorganize;
-#[cfg(test)]
-mod tests_partition_show_go;
-#[cfg(test)]
-mod tests_planner_checks;
-#[cfg(test)]
-mod tests_planner_core_rewriter;
-#[cfg(test)]
-mod tests_planner_results;
-#[cfg(test)]
-mod tests_positional_orderby;
-#[cfg(test)]
-mod tests_prepared_plan_cache;
-#[cfg(test)]
-mod tests_stmt_ctx_build;
-#[cfg(test)]
-mod tests_compiler_plan_cacheable_checker;
-#[cfg(test)]
-mod tests_index_advisor;
-#[cfg(test)]
-mod tests_process_registry;
-#[cfg(test)]
-mod tests_prepared_statements;
-#[cfg(test)]
-mod tests_privilege_checks;
-#[cfg(test)]
-mod tests_pushdown_blacklist;
-#[cfg(test)]
-mod tests_read_cast;
-#[cfg(test)]
-mod tests_recursive_cte;
-#[cfg(test)]
-mod tests_region_split;
-#[cfg(test)]
-mod tests_resource_group;
-#[cfg(test)]
-mod tests_savepoint;
-#[cfg(test)]
-mod tests_extension_func;
-#[cfg(test)]
-mod tests_extension_registry;
-#[cfg(test)]
-mod tests_sem_v2;
-#[cfg(test)]
-mod tests_sequence;
-#[cfg(test)]
-mod tests_session_part1_source;
-#[cfg(test)]
-mod tests_session_part2_source;
-#[cfg(test)]
-mod tests_session_var_hooks;
-#[cfg(test)]
-mod tests_set_opr_precedence;
-#[cfg(test)]
-mod tests_show;
-#[cfg(test)]
-mod tests_show_admin;
-#[cfg(test)]
-mod tests_skew_distinct_agg;
-#[cfg(test)]
-mod tests_slow_log;
-#[cfg(test)]
-mod tests_sql_mode_scanner;
-#[cfg(test)]
-mod tests_statement_rollback;
-#[cfg(test)]
-mod tests_subquery;
-#[cfg(test)]
-mod tests_support;
-#[cfg(test)]
-mod tests_sysbench_access;
-#[cfg(test)]
-mod tests_memory_tables;
-#[cfg(test)]
-mod tests_system_schemas;
-#[cfg(test)]
-mod tests_table_lock;
-#[cfg(test)]
-mod tests_temporary_tables;
-#[cfg(test)]
-mod tests_tidb_decode_key;
-#[cfg(test)]
-mod tests_tidb_encode_key;
-#[cfg(test)]
-mod tests_timestamp_range;
-#[cfg(test)]
-mod tests_timezone_storage;
-#[cfg(test)]
-mod tests_topn;
-#[cfg(test)]
-mod tests_union_all_predicate_push_down;
-#[cfg(test)]
-mod tests_vector;
-#[cfg(test)]
-mod tests_union_scan;
-#[cfg(test)]
-mod tests_user_vars;
-#[cfg(test)]
-mod tests_views;
-#[cfg(test)]
-mod tests_ddl_service;
 mod tests_stored_state_service;
-#[cfg(test)]
-mod tests_builtin_survey;
-#[cfg(test)]
-mod tests_window;
-#[cfg(test)]
-mod tests_write_conversion;
-#[cfg(test)]
-mod tests_zero_date;
 pub mod mysql_bootstrap;
 pub mod upgrade_def;
 pub mod upgrade_run;
@@ -4313,10 +4140,6 @@ impl tidb_executor::sessionctx::PrivilegeManager for Session {
     }
 }
 
-#[cfg(test)]
-mod tests_extension_auth;
-#[cfg(test)]
-mod tests_auth_token;
 
 mod extension;
 

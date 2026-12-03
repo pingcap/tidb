@@ -27,6 +27,9 @@
 //!   live TiDB session. That oracle has no counterpart here, so the ported test
 //!   asserts `format_sql_datum`'s output directly for the same field types.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType, FieldTypeBuilder, FieldTypeCode, FieldTypeFlags};
 use tidb_model::{ColumnInfo, GoShared, PartitionDefinition, TableInfo};

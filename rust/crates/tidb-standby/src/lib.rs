@@ -20,6 +20,10 @@
 //! answers one request, and the node's status listener mounts it under
 //! [`HTTP_PATH_PREFIX`].
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod idle_watcher;
 
 use std::collections::BTreeMap;

@@ -151,15 +151,15 @@ fn handle_delete_key(
             .map_err(|error| format!("{error:?}"))?
             .0
     };
-    let context = tidb_txnkv::RunInNewTxnContext {
-        request_source: Some(tidb_txnkv::RequestSource {
+    let context = tidb_kv::RunInNewTxnContext {
+        request_source: Some(tidb_kv::RequestSource {
             internal: true,
-            source_type: tidb_txnkv::INTERNAL_TXN_TOOLS.to_owned(),
+            source_type: tidb_kv::INTERNAL_TXN_TOOLS.to_owned(),
             explicit_source_type: String::new(),
         }),
     };
     let mut storage = tidb_domain_core::cluster_transactions::ClusterNewTxnStorage(std::sync::Arc::clone(transactions));
-    tidb_txnkv::run_in_new_txn(&context, &mut storage, true, |txn| txn.delete(encoded_key.clone()))
+    tidb_kv::run_in_new_txn(&context, &mut storage, true, |txn| txn.delete(encoded_key.clone()))
         .map_err(|error| error.to_string())?;
     to_json(&RowKeyDeleteResponse {
         key: upper_hex(&encoded_key),
@@ -356,7 +356,7 @@ fn get_handle(
     let handle_bytes = tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled())
         .encode_key(&pk_dts)
         .map_err(|error| error.to_string())?;
-    tidb_txnkv::CommonHandle::new(handle_bytes.clone()).map_err(|error| format!("{error:?}"))?;
+    tidb_kv::CommonHandle::new(handle_bytes.clone()).map_err(|error| format!("{error:?}"))?;
     Ok(tidb_table::tables::TableHandle::Common(handle_bytes))
 }
 

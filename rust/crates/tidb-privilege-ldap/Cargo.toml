@@ -21,4 +21,5 @@ rustls-pemfile.workspace = true
 rustls-native-certs = "0.8"
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }

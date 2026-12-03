@@ -17,3 +17,6 @@ failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints"]
 rustix = { workspace = true, features = ["fs", "pipe", "stdio", "system", "thread"] }
 tempfile.workspace = true
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

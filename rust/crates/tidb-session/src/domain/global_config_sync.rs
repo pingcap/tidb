@@ -20,7 +20,7 @@ use tidb_domain_globalconfigsync::{GlobalConfigStore, GlobalConfigSyncer};
 use tidb_proto::pdpb::GlobalConfigItem;
 
 /// Go's `GlobalConfigSyncer` over `store.GetPDClient()`.
-struct PdStore(tidb_txnkv::driver::tikv_store::TikvStore);
+struct PdStore(tidb_kv::driver::tikv_store::TikvStore);
 
 impl GlobalConfigStore for PdStore {
     fn store_global_config(&self, path: &str, items: Vec<GlobalConfigItem>) -> Result<(), String> {
@@ -40,7 +40,7 @@ pub struct GlobalConfigKeeper {
 
 impl GlobalConfigKeeper {
     pub fn start(
-        pd: Option<tidb_txnkv::driver::tikv_store::TikvStore>,
+        pd: Option<tidb_kv::driver::tikv_store::TikvStore>,
     ) -> std::io::Result<Self> {
         Self::with_store(pd.map(|pd| Arc::new(PdStore(pd)) as Arc<dyn GlobalConfigStore>))
     }

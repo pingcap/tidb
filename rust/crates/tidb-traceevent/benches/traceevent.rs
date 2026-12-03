@@ -14,6 +14,9 @@
 
 //! Executable translations of both `pkg/util/traceevent` benchmarks.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 

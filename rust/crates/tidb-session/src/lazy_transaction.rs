@@ -38,13 +38,13 @@ use std::time::Instant;
 
 use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
-use tidb_kv::cluster_storage::{ClusterSnapshot, DuplicateKeyHint, SnapshotPairs};
+use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_kv::storage::StorageError;
-use tidb_txnkv::transaction::{LockWaitTime, SchemaLeaseChecker};
-use tidb_txnkv::Key;
+use tidb_kv::transaction::{LockWaitTime, SchemaLeaseChecker};
+use tidb_kv::Key;
 
-use tidb_domain_core::cluster_transactions::{CommittedTxnInfo, OpenClusterTransaction, TxnFuturePreparer};
+use tidb_domain_core::cluster_transactions::{OpenClusterTransaction, TxnFuturePreparer};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 /// Opens the store transaction from the options in force at the activation
@@ -116,6 +116,11 @@ impl Shared {
         let Some(opener) = state.opener.take() else {
             return Err("the pending transaction was already consumed".to_owned());
         };
+        // Go `ActivateTxn`: "Inject delay before TSO wait for testing
+        // maxExecutionTime".
+        if let Some(delay) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectTSOWaitDelay") {
+            std::thread::sleep(std::time::Duration::from_millis(u64::try_from(delay.int()).unwrap_or(0)));
+        }
         match opener(state.options.clone()) {
             Ok(transaction) => {
                 if let Some(buffer) = &state.buffer {
@@ -166,6 +171,12 @@ impl Shared {
             return;
         }
         if let Some(oracle) = state.oracle_future.take() {
+            // Go `PrepareTSFuture`: the failpoint swaps the future for
+            // `txnFailFuture`, whose `Wait` fails.
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockGetTSFail").is_some() {
+                state.opener = Some(Box::new(|_| Err("mock get timestamp fail".to_owned())));
+                return;
+            }
             state.opener = Some(oracle(pipelined()));
         }
     }
@@ -193,6 +204,11 @@ impl TxnFuturePreparer for Shared {
     ) -> Result<(), String> {
         Self::prepare_in(&mut self.state(), pipelined);
         Ok(())
+    }
+
+    fn is_txn_prepared(&self) -> bool {
+        let state = self.state();
+        state.open.is_some() || state.opener.is_some()
     }
 
     fn force_prepare_const_start_ts(&self, ts: u64) -> Result<(), String> {
@@ -275,6 +291,19 @@ impl LazyClusterTransaction {
         Self::new(pessimistic, options, buffer, unprepared_opener()).unprepared(oracle, constant)
     }
 
+    /// Go `EnterNewTxn(EnterNewTxnBeforeStmt)` for an `autocommit = 0`
+    /// transaction: entered UNPREPARED (`isTxnPrepared` is false until the
+    /// warm-up's `prepareTxn` or the activation requests its timestamp).
+    #[must_use]
+    pub fn new_unprepared(
+        pessimistic: bool,
+        options: SessionTransactionOptions,
+        buffer: MutationBuffer,
+        oracle: OracleFuture,
+    ) -> Self {
+        Self::new(pessimistic, options, buffer, unprepared_opener()).unprepared(oracle, None)
+    }
+
     fn unprepared(self, oracle: OracleFuture, constant: Option<ConstantFuture>) -> Self {
         {
             let mut state = self.shared.state();
@@ -320,8 +349,8 @@ impl fmt::Debug for LazyClusterTransaction {
 }
 
 impl OpenClusterTransaction for LazyClusterTransaction {
-    fn get_key_in_pessimistic_lock_cache(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.shared.state().open.as_ref().and_then(|txn| txn.get_key_in_pessimistic_lock_cache(key))
+    fn pessimistic_lock_cache(&self) -> Option<std::sync::Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
+        self.shared.state().open.as_ref().and_then(|txn| txn.pessimistic_lock_cache())
     }
 
     fn bind_mutation_buffer(&self, buffer: &MutationBuffer) {
@@ -374,6 +403,14 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         self.shared
             .statements
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn set_activation_resource_group(&self, name: &str) -> Result<(), String> {
+        let mut state = self.shared.state();
+        if state.open.is_none() {
+            state.resource_group = Some(name.to_owned());
+        }
+        Ok(())
     }
 
     fn set_resource_group_name(&self, name: &str) -> Result<(), String> {
@@ -431,7 +468,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     fn commit(
         self: Box<Self>,
         buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
-    ) -> Result<Option<CommittedTxnInfo>, SqlQueryError> {
+    ) -> Result<u64, SqlQueryError> {
         let activated = self.shared.state().open.is_some();
         // Go commits a transaction that never became valid by doing
         // nothing (`doCommitWithRetry` returns for `!txn.Valid()`). A buffer
@@ -439,7 +476,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         // activating, which the statement builders prevent; open one then so
         // they are published rather than dropped.
         if !activated && buffer.is_empty() {
-            return Ok(None);
+            return Ok(0);
         }
         let transaction = {
             let mut state = self.shared.state();
@@ -477,21 +514,25 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         }
     }
 
-    fn advance_for_update_ts(&self) -> Result<u64, String> {
+    fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
         let mut state = self.shared.state();
         Shared::activate_in(&mut state)?;
-        state.open.as_ref().expect("just activated").advance_for_update_ts()
+        state.open.as_ref().expect("just activated").set_for_update_ts(timestamp)
     }
 
-    fn fresh_locking_snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {
-        self.lazy_snapshot(|transaction| transaction.fresh_locking_snapshot())
+    fn retry_fair_locking(&self) -> Result<(), String> {
+        match self.shared.state().open.as_ref() {
+            Some(transaction) => transaction.retry_fair_locking(),
+            None => Ok(()),
+        }
     }
 
     fn deferred_statement_snapshot(
         &self,
         locking: bool,
+        source: tidb_domain_core::cluster_transactions::ForUpdateTsSource,
     ) -> Result<Box<dyn ClusterSnapshot>, String> {
-        self.lazy_snapshot(move |transaction| transaction.deferred_statement_snapshot(locking))
+        self.lazy_snapshot(move |transaction| transaction.deferred_statement_snapshot(locking, source))
     }
 
     fn take_statement_lock_failure(
@@ -516,52 +557,15 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         self.lazy_snapshot(move |transaction| transaction.snapshot_at_for(read_ts, locking))
     }
 
-    fn lock_staged_keys(&self, keys: Vec<Vec<u8>>) -> Result<LockKeysOutcome, String> {
-        self.shared
-            .with_open(|transaction| transaction.lock_staged_keys(keys))
-    }
-
-    fn lock_staged_keys_with_assertions(
+    fn lock_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: Vec<Vec<u8>>,
-        presume_not_exists: std::collections::BTreeSet<Vec<u8>>,
-        duplicate_hints: std::collections::BTreeMap<Vec<u8>, DuplicateKeyHint>,
-        wait: LockWaitTime,
+        duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Result<LockKeysOutcome, String> {
-        self.shared.with_open(|transaction| {
-            transaction.lock_staged_keys_with_assertions(
-                keys,
-                presume_not_exists,
-                duplicate_hints,
-                wait,
-            )
-        })
-    }
-
-    fn lock_staged_keys_in_share_mode(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        self.shared.with_open(|transaction| transaction.lock_staged_keys_in_share_mode(keys, wait))
-    }
-
-    fn lock_staged_keys_with_values(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        self.shared
-            .with_open(|transaction| transaction.lock_staged_keys_with_values(keys, wait))
-    }
-
-    fn lock_staged_keys_with_values_if_exist(
-        &self,
-        keys: Vec<Vec<u8>>,
-        wait: LockWaitTime,
-    ) -> Result<LockKeysOutcome, String> {
-        self.shared
-            .with_open(|transaction| transaction.lock_staged_keys_with_values_if_exist(keys, wait))
+        // Go `LazyTxn.LockKeysFunc`.
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/beforeLockKeys");
+        self.shared.with_open(|transaction| transaction.lock_keys(lock_ctx, keys, duplicate_hints))
     }
 
     fn txn_future_preparer(&self) -> Option<Arc<dyn TxnFuturePreparer>> {
@@ -583,8 +587,8 @@ struct LazySnapshotState {
     shared: Arc<Shared>,
     make: Option<SnapshotMaker>,
     opened: Option<Box<dyn ClusterSnapshot>>,
-    read_options: Option<tidb_txnkv::SnapshotReadOptions>,
-    kv_context: Option<tidb_txnkv::StatementKvContextCell>,
+    read_options: Option<tidb_kv::SnapshotReadOptions>,
+    kv_context: Option<tidb_kv::StatementKvContextCell>,
 }
 
 impl LazySnapshotState {
@@ -634,7 +638,7 @@ impl fmt::Debug for LazySnapshot {
 }
 
 impl ClusterSnapshot for LazySnapshot {
-    fn set_snapshot_read_options(&mut self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         let mut state = self.state();
         if let Some(opened) = state.opened.as_mut() {
             opened.set_snapshot_read_options(options.clone());
@@ -642,7 +646,7 @@ impl ClusterSnapshot for LazySnapshot {
         state.read_options = Some(options);
     }
 
-    fn set_statement_kv_context(&mut self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         let mut state = self.state();
         if let Some(opened) = state.opened.as_mut() {
             opened.set_statement_kv_context(context);
@@ -650,38 +654,39 @@ impl ClusterSnapshot for LazySnapshot {
         state.kv_context = Some(context.clone());
     }
 
-    fn stmt_for_update_ts(&mut self) -> Result<u64, StorageError> {
+    fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.state().open()?.stmt_for_update_ts()
     }
 
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
+        self.state().open()?.stmt_read_ts()
+    }
+
+    fn point_rpc_counts(&self) -> (u64, u64) {
         self.state()
             .opened
             .as_mut()
             .map_or((0, 0), |opened| opened.point_rpc_counts())
     }
 
-    fn lock_keys_for_read(
-        &mut self,
+    fn lock_keys(
+        &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
-        wait: LockWaitTime,
-        only_if_exists: bool,
     ) -> Result<(), StorageError> {
-        self.state()
-            .open()?
-            .lock_keys_for_read(keys, wait, only_if_exists)
+        self.state().open()?.lock_keys(lock_ctx, keys)
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.state().open()?.get(key)
     }
 
-    fn batch_get(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.state().open()?.batch_get(keys)
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -690,7 +695,7 @@ impl ClusterSnapshot for LazySnapshot {
     }
 
     fn scan_committed(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -698,11 +703,11 @@ impl ClusterSnapshot for LazySnapshot {
         self.state().open()?.scan_committed(start, end, limit)
     }
 
-    fn get_committed(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.state().open()?.get_committed(key)
     }
 
-    fn batch_get_committed(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.state().open()?.batch_get_committed(keys)
     }
 

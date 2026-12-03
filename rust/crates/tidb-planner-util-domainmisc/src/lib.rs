@@ -19,6 +19,10 @@
 //! metadata for one logical table. The caller decides whether a statement
 //! needs the comparison.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 
 use tidb_infoschema::table_source::LatestIndexSchema;

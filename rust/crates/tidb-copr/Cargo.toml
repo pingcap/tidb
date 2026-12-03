@@ -13,6 +13,7 @@ autotests = false
 test-util = []
 
 [dependencies]
+tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-cpuprofile = { path = "../tidb-cpuprofile" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
@@ -42,8 +43,9 @@ tidb-log = { path = "../tidb-log" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-placement = { path = "../tidb-placement" }
 tidb-proto = { path = "../tidb-proto" }
+futures.workspace = true
 tidb-hack = { path = "../tidb-hack" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-memory = { path = "../tidb-memory" }
 tikv-client.workspace = true
 tidb-murmur3 = { path = "../tidb-murmur3" }
@@ -53,6 +55,7 @@ tonic.workspace = true
 tokio-stream = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-exprctx = { path = "../tidb-exprctx" }

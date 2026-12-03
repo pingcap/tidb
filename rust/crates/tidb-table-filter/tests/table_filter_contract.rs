@@ -14,6 +14,9 @@
 
 //! Public configuration and Unicode contracts for Go `pkg/util/table-filter`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_filter::Filter as ReplicationFilter;
 use tidb_table_filter::{
     case_insensitive, parse, parse_column_filter, parse_column_filter_rules, MySQLReplicationRules,

@@ -8,6 +8,10 @@
 //! with its caller. Go's `table.Table` carries the allocators; here the
 //! encoder takes them beside the `TableInfo`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod allocator;
 pub mod base;
 pub mod session;

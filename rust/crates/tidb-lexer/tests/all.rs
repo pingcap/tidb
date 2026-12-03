@@ -15,4 +15,7 @@
 //! Single integration-test binary for all `tidb-lexer` source tests.
 
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 mod parser_keywords_source;

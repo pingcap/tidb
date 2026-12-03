@@ -33,7 +33,6 @@ use tikv_client::proto::kvrpcpb;
 use tikv_client::tikv::Request;
 use tikv_client::{RpcDispatchResult, RpcInterceptor, RpcNext};
 
-use tidb_txnkv::rpc::UnaryCallContext;
 
 /// One page a scan's region answered.
 #[derive(Clone, Debug)]
@@ -47,13 +46,13 @@ pub(crate) struct ScanPage {
 /// interceptor.
 #[derive(Clone, Default)]
 pub(crate) struct CallSlot {
-    call: Arc<Mutex<Option<UnaryCallContext>>>,
+    call: Arc<Mutex<Option<tidb_gocontext::Context>>>,
     pages: Arc<Mutex<Option<Vec<ScanPage>>>>,
 }
 
 impl CallSlot {
     /// Binds the RPCs that follow to `call`.
-    pub(crate) fn set(&self, call: &UnaryCallContext) {
+    pub(crate) fn set(&self, call: &tidb_gocontext::Context) {
         *self.call.lock().unwrap_or_else(PoisonError::into_inner) = Some(call.clone());
     }
 
@@ -161,10 +160,10 @@ impl RpcInterceptor for CallInterceptor {
             let result = match call {
                 None => next().await,
                 Some(call) => {
-                    if call.cancellation().is_cancelled() {
+                    if call.err().is_some() {
                         return Err(tikv_client::Error::ContextCanceled);
                     }
-                    let remaining = call.timeout();
+                    let remaining = tidb_kv::rpc::time_until_deadline(&call);
                     if remaining.is_zero() {
                         return Err(deadline_exceeded());
                     }
@@ -182,7 +181,7 @@ impl RpcInterceptor for CallInterceptor {
                     // Go `txn.SetOption(kv.RPCInterceptor, ...)`: the
                     // statement's interceptor (TopSQL's KV execution
                     // counter) runs around the send.
-                    match call.rpc_interceptor().cloned() {
+                    match tidb_kv::rpc::get_rpc_interceptor_from_ctx(&call) {
                         None => timed(next).await,
                         Some(interceptor) => {
                             let send: RpcNext<'_> = Arc::new(move || {

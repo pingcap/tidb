@@ -15,4 +15,8 @@
 //! Complete transcreation of pinned Go `pkg/ddl/testargsv1`.
 
 /// Go `ForceV1`: true only under the `ddlargsv1` build configuration.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub const FORCE_V1: bool = cfg!(feature = "ddlargsv1");

@@ -11,8 +11,15 @@ description = "TiDB pkg/parser/terror: TiDB's classified errors (Rust)."
 workspace = true
 
 [dependencies]
+itoa = "1"
+smallvec.workspace = true
+bytes-utils = "0.1.4"
+tidb-stacktrace = { path = "../tidb-stacktrace" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-terror-identity = { path = "../tidb-terror-identity" }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 tracing = "0.1"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

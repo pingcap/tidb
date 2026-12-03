@@ -56,7 +56,7 @@ pub struct PlanCtx<'a> {
     pub execute_nodes_cnt: isize,
 
     /// Go `Store`.
-    pub store: Option<Arc<dyn tidb_txnkv::kv_storage::Storage>>,
+    pub store: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
 }
 
 /// Go `LogicalPlan`: a logical plan of the framework. The framework's flow

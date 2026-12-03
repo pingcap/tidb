@@ -1,69 +1,12 @@
 //! Persistent workers for ready, owned executor batches.
 //! Go multiplexes executor goroutines onto reusable runtime threads. This
 //! queue likewise keeps CPU workers alive, parking them when no work is ready.
-//! Blocking input pipelines run on separate lanes; jobs move their buffers
-//! and return ownership at a completion barrier.
+//! Work that blocks runs as goroutines ([`crate::goroutine`]); a
+//! [`LanePool`] bounds an executor's to its worker count.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-
-type LaneTask = Box<dyn FnOnce() + Send + 'static>;
-
-/// One reusable process-wide lane set. The width is part of the registry key
-/// so changing the session concurrency still gets a matching lane set.
-struct SharedLanePool {
-    sender: std::sync::mpsc::SyncSender<LaneTask>,
-    in_use: AtomicBool,
-}
-
-#[derive(Hash, PartialEq, Eq)]
-struct LanePoolKey {
-    name: &'static str,
-    workers: usize,
-}
-
-fn lane_registry() -> &'static Mutex<HashMap<LanePoolKey, Vec<Arc<SharedLanePool>>>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<LanePoolKey, Vec<Arc<SharedLanePool>>>>> =
-        OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn shared_lane_pool(name: &'static str, workers: usize) -> Arc<SharedLanePool> {
-    let mut registry = lane_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let pools = registry.entry(LanePoolKey { name, workers }).or_default();
-    if let Some(pool) = pools.iter().find(|pool| {
-        pool.in_use
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-    }) {
-        return Arc::clone(pool);
-    }
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<LaneTask>(workers);
-    let receiver = Arc::new(Mutex::new(receiver));
-    for _ in 0..workers {
-        let receiver = Arc::clone(&receiver);
-        std::thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || loop {
-                let task = receiver
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .recv();
-                let Ok(task) = task else { break };
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
-            })
-            .expect("spawn persistent exec lane");
-    }
-    let pool = Arc::new(SharedLanePool {
-        sender,
-        in_use: AtomicBool::new(true),
-    });
-    pools.push(Arc::clone(&pool));
-    pool
-}
 
 struct LaneActivity {
     state: Mutex<LaneActivityState>,
@@ -75,26 +18,32 @@ struct LaneActivityState {
     closed: bool,
 }
 
-/// A per-executor view of a process-wide registry of reusable lanes for work
-/// that may block on external I/O. Go's index-join workers are goroutines
-/// reused for every task; idle sets are returned to the registry after Close,
-/// while overlapping executors receive separate sets to preserve concurrency.
+/// An executor's goroutines for work that may block on external I/O: Go's
+/// `for i := 0; i < concurrency; i++ { go worker() }` with the executor's
+/// `sync.WaitGroup`. Each task runs as a goroutine
+/// ([`crate::goroutine::go`], cached threads); at most `concurrency` run at
+/// once, as Go's worker count bounds them.
 pub struct LanePool {
-    shared: Arc<SharedLanePool>,
     activity: Arc<LaneActivity>,
     width: usize,
 }
 
 impl LanePool {
-    /// Gets `concurrency` persistent lanes and bounds this executor's
-    /// in-flight work to the same count, matching Go's buffered worker
-    /// channel. Native workers are created once per concurrently active set
-    /// and reused by later executors.
+    /// Bounds this executor's goroutines to `concurrency` (Go's worker
+    /// count); `name` labels the work, as Go's goroutine has no name.
     pub fn new(name: &'static str, concurrency: usize) -> Self {
-        let workers = concurrency.max(1);
-        let shared = shared_lane_pool(name, workers);
+        let _ = name;
+        Self::with_width(concurrency.max(1))
+    }
+
+    /// [`Self::new`]: goroutine threads are shared through the cache either
+    /// way, so no lane set outlives its executor.
+    pub fn new_dedicated(name: &'static str, concurrency: usize) -> Self {
+        Self::new(name, concurrency)
+    }
+
+    fn with_width(width: usize) -> Self {
         Self {
-            shared,
             activity: Arc::new(LaneActivity {
                 state: Mutex::new(LaneActivityState {
                     in_flight: 0,
@@ -102,12 +51,12 @@ impl LanePool {
                 }),
                 done: Condvar::new(),
             }),
-            width: workers,
+            width,
         }
     }
 
-    /// Queues one task for a reusable lane. Admission is bounded per
-    /// executor, while idle lane sets are reused across executors.
+    /// Starts one task as a goroutine once fewer than the width run. An error
+    /// means the pool is closing or no goroutine thread could be had.
     pub fn submit<F>(&self, task: F) -> Result<(), ()>
     where
         F: FnOnce() + Send + 'static,
@@ -131,10 +80,10 @@ impl LanePool {
             state.in_flight += 1;
         }
         let activity = Arc::clone(&self.activity);
-        let result = self.shared.sender.send(Box::new(move || {
+        let result = crate::goroutine::go(move || {
             let _guard = LaneActivityGuard { activity };
             task();
-        }));
+        });
         if result.is_err() {
             let mut state = self
                 .activity
@@ -144,12 +93,11 @@ impl LanePool {
             state.in_flight = state.in_flight.saturating_sub(1);
             self.activity.done.notify_all();
         }
-        result.map_err(|_| ())
+        result.map(drop).map_err(|_| ())
     }
 
-    /// Waits for every task currently admitted through this executor view.
-    /// Unlike `Drop`, this keeps the reusable lane set open for a later
-    /// build/restore round.
+    /// Waits for every task started so far (Go `wg.Wait()`); unlike `Drop`,
+    /// the pool stays open for a later build/restore round.
     pub fn wait(&self) {
         let mut state = self
             .activity
@@ -197,7 +145,6 @@ impl Drop for LanePool {
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        self.shared.in_use.store(false, Ordering::Release);
     }
 }
 
@@ -395,12 +342,12 @@ where
         .unwrap_or_else(|_| panic!("exec pool worker dropped the task result"))
 }
 
-/// Runs a long-lived lane on a thread of its own and returns a receiver for
-/// its result: Go's goroutine for a worker that blocks on a channel or on
-/// TiKV for a query's lifetime. Such a lane must not occupy one of the
-/// pool's per-core workers, where it would starve the short compute tasks
-/// (and deadlock a core-sized pool when the tasks it waits for are queued
-/// behind it). A thread costs tens of microseconds, once per lane per query.
+/// Runs a long-lived lane as a goroutine ([`crate::goroutine::go`]) and
+/// returns a receiver for its result: Go's goroutine for a worker that
+/// blocks on a channel or on TiKV for a query's lifetime. Such a lane must
+/// not occupy one of the pool's per-core workers, where it would starve the
+/// short compute tasks (and deadlock a core-sized pool when the tasks it
+/// waits for are queued behind it).
 pub fn spawn_lane<F, R>(name: &'static str, task: F) -> std::sync::mpsc::Receiver<R>
 where
     F: FnOnce() -> R + Send + 'static,
@@ -422,10 +369,8 @@ where
 {
     // Go's runtime aborts the process when it cannot create a thread
     // (`newosproc`); a lane that cannot start has no other home either.
-    std::thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(task)
-        .expect("spawn exec lane thread");
+    let _ = name;
+    drop(crate::goroutine::go(task).expect("spawn exec lane goroutine"));
 }
 
 /// Submits `task` without blocking and returns a receiver for its result.
@@ -645,25 +590,27 @@ mod tests {
     }
 
     #[test]
-    fn blocking_lane_workers_are_reused_across_handles() {
-        // Width one makes the worker identity deterministic. A second handle
-        // with the same Go-style lane shape must attach to the existing
-        // process worker instead of starting another native thread.
-        let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
-        let first = LanePool::new("tidb-worker-pool-reuse-test", 1);
-        first
-            .submit(move || first_tx.send(std::thread::current().id()).unwrap())
+    fn a_lane_pool_runs_at_most_its_width_and_wait_sees_every_task() {
+        // Go's worker count bounds an executor's goroutines.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let running = std::sync::Arc::new(AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+        let done = std::sync::Arc::new(AtomicUsize::new(0));
+        let pool = LanePool::new("tidb-worker-pool-width-test", 2);
+        for _ in 0..8 {
+            let (running, peak, done) = (running.clone(), peak.clone(), done.clone());
+            pool.submit(move || {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                running.fetch_sub(1, Ordering::SeqCst);
+                done.fetch_add(1, Ordering::SeqCst);
+            })
             .unwrap();
-        drop(first);
-        let first_id = first_rx.recv().unwrap();
-
-        let (second_tx, second_rx) = std::sync::mpsc::sync_channel(1);
-        let second = LanePool::new("tidb-worker-pool-reuse-test", 1);
-        second
-            .submit(move || second_tx.send(std::thread::current().id()).unwrap())
-            .unwrap();
-        drop(second);
-        assert_eq!(first_id, second_rx.recv().unwrap());
+        }
+        pool.wait();
+        assert_eq!(done.load(Ordering::SeqCst), 8);
+        assert!(peak.load(Ordering::SeqCst) <= 2, "peak {}", peak.load(Ordering::SeqCst));
     }
 
     #[test]

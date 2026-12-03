@@ -31,8 +31,8 @@ use tikv_client::transaction::Transaction;
 use tikv_client::PdClient;
 use tikv_client::TransactionOptions;
 
-use tidb_store_driver_txn::TikvTransactionDriver;
-use tidb_txnkv::{FlagsOp, Key};
+use tidb_store_driver_txn::transaction::client::TikvTxn;
+use tidb_kv::{FlagsOp, Key};
 
 fn runtime() -> Arc<tokio::runtime::Runtime> {
     Arc::new(
@@ -74,8 +74,29 @@ fn begin(
 fn driver(
     pd: &Arc<MockPdClient>,
     runtime: &Arc<tokio::runtime::Runtime>,
-) -> TikvTransactionDriver<MockPdClient> {
-    TikvTransactionDriver::new(begin(pd, runtime), runtime.clone())
+) -> TikvTxn<MockPdClient> {
+    txn_on(pd, runtime, begin(pd, runtime))
+}
+
+/// Go `NewTiKVTxn` over a client transaction on `pd`'s store.
+fn txn_on(
+    pd: &Arc<MockPdClient>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    transaction: Transaction<MockPdClient>,
+) -> TikvTxn<MockPdClient> {
+    let store = runtime
+        .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
+            pd.clone(),
+            Arc::new(tikv_client::tikv::MockSafePointKv::new()),
+            tikv_client::Config::default(),
+        ))
+        .expect("a store over the mock PD");
+    TikvTxn::new_tikv_txn(&tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store), transaction)
+}
+
+
+fn call() -> tidb_gocontext::Context {
+    tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), std::time::Duration::from_secs(5)).0
 }
 
 fn k(value: &str) -> Key {
@@ -91,7 +112,7 @@ fn staged_statements_commit_through_client_go_two_phase_commit() {
     let mut seed = driver(&pd, &runtime);
     seed.set(k("seeded"), b"old".to_vec()).unwrap();
     seed.set(k("victim"), b"doomed".to_vec()).unwrap();
-    seed.commit().unwrap();
+    seed.kv_commit().unwrap();
 
     let mut txn = driver(&pd, &runtime);
 
@@ -111,7 +132,7 @@ fn staged_statements_commit_through_client_go_two_phase_commit() {
     // A tombstone deletes committed data at commit.
     txn.delete(k("victim")).unwrap();
 
-    let commit_ts = txn.commit().expect("2PC commits the staged buffer");
+    let commit_ts = txn.kv_commit().expect("2PC commits the staged buffer");
     assert!(commit_ts.is_some());
 
     // A fresh transaction observes exactly the surviving statements.
@@ -120,7 +141,7 @@ fn staged_statements_commit_through_client_go_two_phase_commit() {
     assert_eq!(reader.get(&k("seeded")).unwrap(), Some(b"new".to_vec()));
     assert_eq!(reader.get(&k("aborted")).unwrap(), None);
     assert_eq!(reader.get(&k("victim")).unwrap(), None);
-    reader.rollback().unwrap();
+    reader.kv_rollback().unwrap();
 }
 
 #[test]
@@ -130,7 +151,7 @@ fn union_reads_overlay_the_buffer_on_the_transaction_snapshot() {
 
     let mut seed = driver(&pd, &runtime);
     seed.set(k("base"), b"committed".to_vec()).unwrap();
-    seed.commit().unwrap();
+    seed.kv_commit().unwrap();
 
     let mut txn = driver(&pd, &runtime);
 
@@ -146,7 +167,7 @@ fn union_reads_overlay_the_buffer_on_the_transaction_snapshot() {
     txn.delete(k("base")).unwrap();
     assert_eq!(txn.get(&k("base")).unwrap(), None);
 
-    txn.rollback().unwrap();
+    txn.kv_rollback().unwrap();
 }
 
 #[test]
@@ -156,7 +177,7 @@ fn presume_key_not_exists_maps_to_insert_semantics() {
 
     let mut seed = driver(&pd, &runtime);
     seed.set(k("occupied"), b"existing".to_vec()).unwrap();
-    seed.commit().unwrap();
+    seed.kv_commit().unwrap();
 
     // Inserting over an existing key must fail, exactly like Go's lazy
     // existence check turning PresumeKeyNotExists into Op_Insert.
@@ -168,7 +189,7 @@ fn presume_key_not_exists_maps_to_insert_semantics() {
             &[FlagsOp::SetPresumeKeyNotExists],
         )
         .unwrap();
-    let conflict = conflicting.commit();
+    let conflict = conflicting.kv_commit();
     assert!(
         conflict.is_err(),
         "insert over an existing key must fail, got {conflict:?}"
@@ -183,7 +204,7 @@ fn presume_key_not_exists_maps_to_insert_semantics() {
             &[FlagsOp::SetPresumeKeyNotExists],
         )
         .unwrap();
-    inserting.commit().expect("insert on a free key commits");
+    inserting.kv_commit().expect("insert on a free key commits");
 
     let mut reader = driver(&pd, &runtime);
     assert_eq!(
@@ -191,7 +212,7 @@ fn presume_key_not_exists_maps_to_insert_semantics() {
         Some(b"existing".to_vec())
     );
     assert_eq!(reader.get(&k("free")).unwrap(), Some(b"inserted".to_vec()));
-    reader.rollback().unwrap();
+    reader.kv_rollback().unwrap();
 }
 
 #[test]
@@ -214,12 +235,12 @@ fn the_staged_buffer_is_the_buffer_commit_reads() {
     assert!(txn.get_flags(&k("c")).unwrap().has_need_locked());
     assert_eq!(txn.len(), 3);
 
-    txn.commit().expect("the staged keys commit");
+    txn.kv_commit().expect("the staged keys commit");
 
     let mut reader = driver(&pd, &runtime);
     assert_eq!(reader.get(&k("a")).unwrap(), Some(b"1".to_vec()));
     assert_eq!(reader.get(&k("c")).unwrap(), Some(b"3".to_vec()));
-    reader.rollback().unwrap();
+    reader.kv_rollback().unwrap();
 }
 
 #[test]
@@ -229,7 +250,7 @@ fn pessimistic_locks_are_acquired_at_statement_time() {
 
     let mut seed = driver(&pd, &runtime);
     seed.set(k("row"), b"v1".to_vec()).unwrap();
-    seed.commit().unwrap();
+    seed.kv_commit().unwrap();
 
     let timestamp = runtime.block_on(pd.clone().get_timestamp()).unwrap();
     let pessimistic = Transaction::new(
@@ -238,23 +259,26 @@ fn pessimistic_locks_are_acquired_at_statement_time() {
         TransactionOptions::new_pessimistic(),
         Keyspace::Disable,
     );
-    let mut txn = TikvTransactionDriver::new(pessimistic, runtime.clone());
+    let mut txn = txn_on(&pd, &runtime, pessimistic);
 
     // Statement-time lock acquisition, then a write under that lock.
-    txn.lock_keys(&[k("row")]).unwrap();
+    txn.lock_keys(
+        &mut tikv_client::kv::LockContext::new(txn.start_ts(), i64::MAX, std::time::SystemTime::now()),
+        &[k("row")].map(|key| key.as_bytes().to_vec()),
+    ).unwrap();
     txn.set(k("row"), b"v2".to_vec()).unwrap();
-    txn.commit().expect("pessimistic commit succeeds");
+    txn.kv_commit().expect("pessimistic commit succeeds");
 
     let mut reader = driver(&pd, &runtime);
     assert_eq!(reader.get(&k("row")).unwrap(), Some(b"v2".to_vec()));
-    reader.rollback().unwrap();
+    reader.kv_rollback().unwrap();
 }
 
 /// Source SQL operations set flags on MemDB; the client alone lowers wire mutations.
 #[test]
 fn sql_mutation_assertions_reach_the_authoritative_memdb() {
-    use tidb_txnkv::transaction::BufferMutation as Mutation;
-    use tidb_txnkv::AssertionState;
+    use tidb_kv::transaction::BufferMutation as Mutation;
+    use tidb_kv::AssertionState;
     let runtime = runtime();
     let pd = mock_store();
     let mut txn = driver(&pd, &runtime);
@@ -264,7 +288,7 @@ fn sql_mutation_assertions_reach_the_authoritative_memdb() {
                 b"lazy".to_vec(),
                 b"v".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertUnknown,
+                tidb_kv::AssertionOp::AssertUnknown,
             )
             .unwrap(),
             AssertionState::Unknown,
@@ -275,7 +299,7 @@ fn sql_mutation_assertions_reach_the_authoritative_memdb() {
                 b"checked".to_vec(),
                 b"v".to_vec(),
                 false,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap(),
             AssertionState::NotExists,
@@ -286,7 +310,7 @@ fn sql_mutation_assertions_reach_the_authoritative_memdb() {
                 b"insert".to_vec(),
                 b"v".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap(),
             AssertionState::NotExists,
@@ -307,7 +331,7 @@ fn sql_mutation_assertions_reach_the_authoritative_memdb() {
                 b"unique".to_vec(),
                 b"v".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap(),
             AssertionState::NotExists,
@@ -349,24 +373,24 @@ fn sql_mutation_assertions_reach_the_authoritative_memdb() {
         AssertionState::NotExists,
         "first assertion wins across statements"
     );
-    txn.rollback().unwrap();
+    txn.kv_rollback().unwrap();
 }
 
 #[test]
 fn deleting_a_lazy_insert_preserves_its_constraint_check() {
-    use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome, TransactionCause};
+    use tidb_kv::transaction::BufferMutation;
     let runtime = runtime();
     let pd = mock_store();
     let mut seed = driver(&pd, &runtime);
     seed.set(k("existing"), b"original".to_vec()).unwrap();
-    seed.commit().unwrap();
+    seed.kv_commit().unwrap();
     let mut txn = driver(&pd, &runtime);
     txn.stage_mutation(
         &BufferMutation::set_with_flags(
             b"existing".to_vec(),
             b"replacement".to_vec(),
             true,
-            tidb_txnkv::AssertionOp::AssertNotExist,
+            tidb_kv::AssertionOp::AssertNotExist,
         )
         .unwrap(),
     )
@@ -377,23 +401,20 @@ fn deleting_a_lazy_insert_preserves_its_constraint_check() {
         .get_flags(&k("existing"))
         .unwrap()
         .has_presume_key_not_exists());
-    let outcome = txn.commit_staged().unwrap();
-    assert!(
-        matches!(outcome, OptimisticCommitOutcome::RolledBack(ref result)
-        if matches!(result.cause, TransactionCause::AlreadyExists { .. }))
-    );
+    // Go `tikvTxn.Commit`'s `extractKeyExistsErr`.
+    let error = txn.commit(&call()).unwrap_err();
+    assert!(tidb_kv::ERR_KEY_EXISTS.equal(Some(&*error)), "{error}");
     let mut read = driver(&pd, &runtime);
     assert_eq!(
         read.get(&k("existing")).unwrap(),
         Some(b"original".to_vec())
     );
-    read.rollback().unwrap();
+    read.kv_rollback().unwrap();
 }
 
 #[test]
 fn strict_assertion_failures_survive_the_native_commit_boundary() {
-    use tidb_txnkv::transaction::{OptimisticCommitOutcome, TransactionCause};
-    use tidb_txnkv::AssertionOp;
+    use tidb_kv::AssertionOp;
     use tikv_client::proto::kvrpcpb::{Assertion, AssertionLevel};
 
     let runtime = runtime();
@@ -401,36 +422,31 @@ fn strict_assertion_failures_survive_the_native_commit_boundary() {
     let mut seed = driver(&pd, &runtime);
     let seed_start_ts = seed.start_ts();
     seed.set(k("existing"), b"old".to_vec()).unwrap();
-    let seed_commit_ts = seed.commit().unwrap().unwrap();
+    let seed_commit_ts = seed.kv_commit().unwrap().unwrap();
 
     for (key, operation, assertion) in [
         ("existing", AssertionOp::AssertNotExist, Assertion::NotExist),
         ("missing", AssertionOp::AssertExist, Assertion::Exist),
     ] {
         let mut txn = driver(&pd, &runtime);
-        txn.transaction_mut()
-            .inner_mut()
+        txn.kv_txn.inner_mut()
             .set_assertion_level(AssertionLevel::Strict);
         let start_ts = txn.start_ts();
         txn.set(k(key), b"new".to_vec()).unwrap();
         txn.update_assertion_flags(&k(key), operation);
-        let OptimisticCommitOutcome::RolledBack(result) = txn.commit_staged().unwrap() else {
-            panic!("an invalid assertion must refuse the commit");
-        };
-        let TransactionCause::AssertionFailed {
-            key: failed_key,
-            assertion: failed_assertion,
-            start_ts: failed_start_ts,
-            existing_start_ts,
-            existing_commit_ts,
-            ..
-        } = result.cause
-        else {
-            panic!("assertion identity lost: {:?}", result.cause);
-        };
-        assert_eq!(failed_key, key.as_bytes());
-        assert_eq!(failed_assertion, assertion as i32);
-        assert_eq!(failed_start_ts, start_ts);
+        let error = txn
+            .commit(&call())
+            .expect_err("an invalid assertion must refuse the commit");
+        // Go `errors.As(err, &tikverr.ErrAssertionFailed)`.
+        let failed = tikv_client::error::chain(&*error)
+            .find_map(|e| e.downcast_ref::<tikv_client::error::AssertionFailedError>())
+            .unwrap_or_else(|| panic!("assertion identity lost: {error}"))
+            .assertion_failed
+            .clone();
+        let (existing_start_ts, existing_commit_ts) = (failed.existing_start_ts, failed.existing_commit_ts);
+        assert_eq!(failed.key, key.as_bytes());
+        assert_eq!(failed.assertion, assertion as i32);
+        assert_eq!(failed.start_ts, start_ts);
         let expected_existing = if key == "existing" {
             (seed_start_ts, seed_commit_ts)
         } else {
@@ -441,31 +457,27 @@ fn strict_assertion_failures_survive_the_native_commit_boundary() {
     let mut reader = driver(&pd, &runtime);
     assert_eq!(reader.get(&k("existing")).unwrap(), Some(b"old".to_vec()));
     assert_eq!(reader.get(&k("missing")).unwrap(), None);
-    reader.rollback().unwrap();
+    reader.kv_rollback().unwrap();
 }
 
 /// Go `zzprobe/o15_named_txn.TestNamedKeyspaceDuplicateKey`: lazy uniqueness
 /// errors retain the logical key after API V2 response decoding.
 #[test]
 fn test_named_keyspace_duplicate_key() {
-    use tidb_txnkv::transaction::{OptimisticCommitOutcome, TransactionCause};
     let runtime = runtime();
     let pd = mock_store();
     let begin_named = || {
         let timestamp = runtime.block_on(pd.clone().get_timestamp()).unwrap();
-        TikvTransactionDriver::new(
-            Transaction::new(
+        txn_on(&pd, &runtime, Transaction::new(
                 timestamp,
                 pd.clone(),
                 TransactionOptions::new_optimistic(),
                 Keyspace::try_enable(7).unwrap(),
-            ),
-            runtime.clone(),
-        )
+            ))
     };
     let mut seed = begin_named();
     seed.set(k("occupied"), b"existing".to_vec()).unwrap();
-    seed.commit().unwrap();
+    seed.kv_commit().unwrap();
     let mut txn = begin_named();
     txn.set_with_flags(
         k("occupied"),
@@ -473,9 +485,11 @@ fn test_named_keyspace_duplicate_key() {
         &[FlagsOp::SetPresumeKeyNotExists],
     )
     .unwrap();
-    assert!(
-        matches!(txn.commit_staged().unwrap(), OptimisticCommitOutcome::RolledBack(result) if matches!(result.cause, TransactionCause::AlreadyExists { .. }))
-    );
+    // Go `extractKeyExistsErr` names the logical key (no keyspace prefix):
+    // `genKeyExistsError` of a key outside the table space.
+    let error = txn.commit(&call()).unwrap_err();
+    assert!(tidb_kv::ERR_KEY_EXISTS.equal(Some(&*error)), "{error}");
+    assert_eq!(error.to_string(), "[kv:1062]Duplicate entry '6f63637570696564' for key 'UNKNOWN'");
 }
 
 /// Go `zzprobe/o15_named_txn.TestNamedKeyspaceCommitTSExpired`: a decoded
@@ -563,7 +577,7 @@ fn test_lock_resolver_cache() {
             context
                 .save_resolved(
                     1,
-                    Arc::new(tikv_client::transaction::TransactionStatus::from(
+                    Arc::new(tikv_client::transaction::TxnStatus::from(
                         kvrpcpb::CheckTxnStatusResponse {
                             commit_version,
                             lock_info: Some(kvrpcpb::LockInfo {

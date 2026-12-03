@@ -90,8 +90,8 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         etcd: Option<Arc<tidb_pd_client::EtcdClient>>,
         info: tidb_domain_serverinfo::serverinfo::ServerInfo,
         schema_lease: Duration,
-        kv_client: Option<Arc<dyn tidb_txnkv::Client>>,
-        mpp_client: Option<Arc<dyn tidb_txnkv::MppClient>>,
+        kv_client: Option<Arc<dyn tidb_kv::Client>>,
+        mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
     ) -> Result<Arc<Self>, String> {
         let keyspace = opener.store().get_keyspace().to_owned();
         if current_keyspace == keyspace {
@@ -133,18 +133,18 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             None => Arc::new(tidb_ddl_serverstate::MemSyncer::new()),
         };
         server_state
-            .get_global_state(&tidb_timeutil::SleepContext::background())
+            .get_global_state(&tidb_gocontext::Context::background())
             .map_err(|error| error.to_string())?;
         let timeout = Duration::from_secs(3); // Go Loader.LoadWithTS's TiKVClientReadTimeout.
         let transaction_timeout = tikv_client::tikv::READ_TIMEOUT_SHORT; // Go client.ReadTimeoutShort.
-        let mut txn = tidb_txnkv::kv_storage::Storage::begin_read_only(&opener)
+        let mut txn = tidb_kv::kv_storage::Storage::begin_read_only(&opener)
             .map_err(|error| error.to_string())?;
         let startup_ts = txn.start_ts();
         let loaded = tidb_infoschema_issyncer::cross_ks::load_info_schema(
             &mut TransactionMetaSnapshot::new(txn.as_mut(), timeout),
         )
         .map_err(|error| error.to_string())?;
-        txn.finish_without_writes()
+        txn.rollback()
             .map_err(|error| error.to_string())?;
         let auto_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> = Arc::new(
             tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(
@@ -213,7 +213,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             catalog.clone(),
             schema_lease / 2,
             Box::new(move |current| {
-                let mut txn = tidb_txnkv::kv_storage::Storage::begin_read_only(&reload_opener)
+                let mut txn = tidb_kv::kv_storage::Storage::begin_read_only(&reload_opener)
                     .map_err(|error| error.to_string())?;
                 let ts = txn.start_ts();
                 let reloaded = tidb_infoschema_issyncer::catalog_reload::reload_cross_ks_catalog(
@@ -221,7 +221,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
                     current,
                 )
                 .map_err(|error| error.to_string())?;
-                txn.finish_without_writes()
+                txn.rollback()
                     .map_err(|error| error.to_string())?;
                 Ok(note_reload(
                     &reload_validator,
@@ -331,7 +331,7 @@ impl<S: StoreClient + Send + 'static>
     tidb_domain_sqlsvrapi::Runtime<dyn tidb_dxf_storage::SessionContext> for SessionManager<S>
 {
     /// Go `SessionManager.Store`.
-    fn store(&self) -> Arc<dyn tidb_txnkv::kv_storage::Storage> {
+    fn store(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {
         self.resources.transactions.kv_storage()
     }
     /// Go `SessionManager.Store().GetKeyspace`.
@@ -390,13 +390,13 @@ impl<S: StoreClient> Drop for SessionManager<S> {
 
 /// Go `store.GetClient`: coprocessor requests use the target's own store.
 struct TargetReadSessionFactory<S: StoreClient> {
-    store: Arc<tidb_txnkv::driver::tikv_store::TikvStore<S>>,
+    store: Arc<tidb_kv::driver::tikv_store::TikvStore<S>>,
 }
 impl<S: StoreClient> tidb_copr::cop_client::RealTiKvSessionTransportFactory
     for TargetReadSessionFactory<S>
 {
     type Transport =
-        tidb_copr::cop_paging::NativeCopTransport<tidb_txnkv::driver::tikv_store::TikvStore<S>>;
+        tidb_copr::cop_paging::NativeCopTransport<tidb_kv::driver::tikv_store::TikvStore<S>>;
     /// Go `store.GetClient` for the target keyspace.
     fn open_session_transport(&self) -> Result<Self::Transport, String> {
         Ok(tidb_copr::cop_paging::NativeCopTransport::new(
@@ -407,8 +407,8 @@ impl<S: StoreClient> tidb_copr::cop_client::RealTiKvSessionTransportFactory
     /// Go `store.GetClient().Send` for batched target coprocessor requests.
     fn send_batch(
         &self,
-        request: &tidb_txnkv::TransportRequest,
-    ) -> Result<Box<dyn tidb_txnkv::Response + Send>, String> {
+        request: &tidb_kv::TransportRequest,
+    ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         tidb_copr::batch_coprocessor::send_batch(&self.store, request)
     }
 }
@@ -417,21 +417,21 @@ impl<S: StoreClient> tidb_copr::cop_client::RealTiKvSessionTransportFactory
 struct StoreFactory {
     config: tidb_domain_core::node_config::NodeConfig,
     current_keyspace: String,
-    system: Mutex<Option<tidb_txnkv::driver::tikv_store::TikvStore>>,
+    system: Mutex<Option<tidb_kv::driver::tikv_store::TikvStore>>,
 }
 impl StoreFactory {
     /// Go `getOrCreateStore`.
     fn get_or_create_store(
         &self,
         target: &str,
-    ) -> Result<tidb_txnkv::driver::tikv_store::TikvStore, String> {
+    ) -> Result<tidb_kv::driver::tikv_store::TikvStore, String> {
         let open = || {
             let mut config =
-                tidb_txnkv::driver::tikv_store::cluster_security(&self.config.cluster_security);
+                tidb_kv::driver::tikv_store::cluster_security(&self.config.cluster_security);
             if !target.is_empty() {
                 config = config.with_keyspace(target);
             }
-            tidb_txnkv::driver::tikv_store::TikvStore::connect(
+            tidb_kv::driver::tikv_store::TikvStore::connect(
                 self.config.pd_endpoints.clone(),
                 config,
             )

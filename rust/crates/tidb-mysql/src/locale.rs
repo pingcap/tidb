@@ -4,6 +4,7 @@
 //! Locale-aware `FORMAT()` number grouping and separators.
 
 use crate::charset::is_unicode_decimal_digit;
+use std::{collections::HashMap, sync::OnceLock};
 
 /// Separator/grouping rules for a MySQL locale.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,59 +92,63 @@ const NONE_COMMA_LOCALES: &[&str] = &[
 /// Returns a locale's rules and whether the case-insensitive locale was found.
 /// Unknown locales use the source `en_US` fallback while returning false.
 pub fn locale_format_style(locale: &str) -> (LocaleFormatStyle, bool) {
-    let locale = crate::to_lowercase(locale);
-    let key = locale.as_str();
-    if COMMA_DOT_LOCALES.contains(&key) {
-        (COMMA_DOT, true)
-    } else if DOT_COMMA_LOCALES.contains(&key) {
-        (DOT_COMMA, true)
-    } else if SPACE_COMMA_LOCALES.contains(&key) {
-        (SPACE_COMMA, true)
-    } else if NONE_COMMA_LOCALES.contains(&key) {
-        (NONE_COMMA, true)
+    static LOCALES: OnceLock<HashMap<&'static [u8], LocaleFormatStyle>> = OnceLock::new();
+    let styles = LOCALES.get_or_init(|| {
+        let mut styles = HashMap::new();
+        for (locales, style) in [
+            (COMMA_DOT_LOCALES, COMMA_DOT),
+            (DOT_COMMA_LOCALES, DOT_COMMA),
+            (SPACE_COMMA_LOCALES, SPACE_COMMA),
+            (NONE_COMMA_LOCALES, NONE_COMMA),
+            (&["de_ch"][..], APOS_DOT),
+            (&["it_ch"][..], APOS_COMMA),
+            (&["ar_sa", "sr_rs"][..], NONE_DOT),
+            (&["en_in", "ta_in", "te_in"][..], INDIAN),
+        ] {
+            for locale in locales {
+                styles.entry(locale.as_bytes()).or_insert(style);
+            }
+        }
+        styles
+    });
+    let mut ascii = [0; 5];
+    let lowered;
+    let key = if locale.len() == ascii.len() && locale.is_ascii() {
+        ascii.copy_from_slice(locale.as_bytes());
+        ascii.make_ascii_lowercase();
+        &ascii[..]
     } else {
-        match key {
-            "de_ch" => (APOS_DOT, true),
-            "it_ch" => (APOS_COMMA, true),
-            "ar_sa" | "sr_rs" => (NONE_DOT, true),
-            "en_in" | "ta_in" | "te_in" => (INDIAN, true),
-            _ => (COMMA_DOT, false),
+        lowered = crate::to_lowercase_cow(locale);
+        lowered.as_bytes()
+    };
+    styles.get(key).map_or((COMMA_DOT, false), |&style| (style, true))
+}
+
+impl LocaleFormatStyle {
+    /// Appends the grouped integer digits to a prepared output buffer.
+    /// Grouping counts bytes, as does Go's locale formatter.
+    pub fn append_grouped_integer(self, integer: &[u8], output: &mut Vec<u8>) {
+        let separator = self.thousands_separator.as_bytes();
+        if integer.len() <= 3 || separator.is_empty() {
+            output.extend_from_slice(integer);
+        } else if self.indian_grouping {
+            let (leading, last) = integer.split_at(integer.len() - 3);
+            append_groups(leading, 2, separator, output);
+            output.extend_from_slice(separator);
+            output.extend_from_slice(last);
+        } else {
+            append_groups(integer, 3, separator, output);
         }
     }
 }
 
-fn standard_grouping_bytes(integer: &[u8], separator: &[u8]) -> Vec<u8> {
-    let first = match integer.len() % 3 {
-        0 if !integer.is_empty() => 3,
-        value => value,
-    };
-    let mut result = Vec::with_capacity(integer.len() + integer.len() / 3 * separator.len());
-    result.extend_from_slice(&integer[..first]);
-    for position in (first..integer.len()).step_by(3) {
-        result.extend_from_slice(separator);
-        result.extend_from_slice(&integer[position..position + 3]);
+fn append_groups(integer: &[u8], width: usize, separator: &[u8], output: &mut Vec<u8>) {
+    let first = (integer.len() - 1) % width + 1;
+    output.extend_from_slice(&integer[..first]);
+    for digits in integer[first..].chunks_exact(width) {
+        output.extend_from_slice(separator);
+        output.extend_from_slice(digits);
     }
-    result
-}
-fn indian_grouping_bytes(integer: &[u8], separator: &[u8]) -> Vec<u8> {
-    if integer.len() <= 3 {
-        return integer.to_owned();
-    }
-    let split = integer.len() - 3;
-    let remaining = &integer[..split];
-    let mut first = remaining.len() % 2;
-    if first == 0 && !remaining.is_empty() {
-        first = 2
-    }
-    let mut result = Vec::with_capacity(integer.len() + integer.len() / 2 * separator.len());
-    result.extend_from_slice(&remaining[..first]);
-    for position in (first..remaining.len()).step_by(2) {
-        result.extend_from_slice(separator);
-        result.extend_from_slice(&remaining[position..position + 2]);
-    }
-    result.extend_from_slice(separator);
-    result.extend_from_slice(&integer[split..]);
-    result
 }
 
 /// Formats a decimal string using MySQL locale rules, returning the exact Go
@@ -160,81 +165,93 @@ pub fn format_by_locale(
     Ok((format_with_style(number, precision, style), found))
 }
 
-fn format_with_style(number: &str, precision: &str, style: LocaleFormatStyle) -> Vec<u8> {
-    // The Go source applies unicode.IsDigit to rune(precision[0]), which is a
-    // single byte converted to a rune. Consequently only an ASCII first digit
-    // can start a precision, while subsequent runes use Unicode Nd membership.
-    let precision = if precision.as_bytes()[0].is_ascii_digit() {
-        &precision[..precision
-            .char_indices()
-            .find_map(|(i, c)| (!is_unicode_decimal_digit(c)).then_some(i))
-            .unwrap_or(precision.len())]
-    } else {
-        "0"
-    };
-    let places = precision.parse::<u64>().ok();
-    let normalized = if let Some(rest) = number.strip_prefix("-.") {
-        format!("-0.{rest}")
-    } else if let Some(rest) = number.strip_prefix('.') {
-        format!("0.{rest}")
-    } else {
-        number.to_owned()
-    };
-    let number = normalized.as_str();
-    // Go repeats the byte-to-rune conversion for the first number digit.
-    let invalid = if let Some(rest) = number.strip_prefix('-') {
-        !rest.as_bytes()[0].is_ascii_digit()
-    } else {
-        !number.as_bytes()[0].is_ascii_digit()
-    };
-    if invalid {
-        let mut result = b"0".to_vec();
-        if let Some(value) = places.filter(|v| *v > 0) {
-            result.extend_from_slice(style.decimal_point.as_bytes());
-            if let Ok(value) = usize::try_from(value) {
-                result.extend(std::iter::repeat_n(b'0', value));
-            }
-        }
-        return result;
-    }
-    let (sign, unsigned) = if let Some(rest) = number.strip_prefix('-') {
-        ("-", rest)
-    } else {
-        ("", number)
-    };
-    let second_is_dot = unsigned.as_bytes().get(1) == Some(&b'.');
-    let valid_end = unsigned
-        .char_indices()
-        .find_map(|(i, c)| {
-            if is_unicode_decimal_digit(c) || i == 1 && second_is_dot || c == '.' && !second_is_dot
-            {
-                None
-            } else {
-                Some(i)
-            }
+// Scan long ASCII runs together. At the first other byte, resume at that
+// character boundary with Go's Unicode decimal-digit classification.
+fn digit_prefix_len(text: &str) -> usize {
+    let blocks = text.as_bytes().as_chunks::<16>().0;
+    let ascii_len = blocks
+        .iter()
+        .take_while(|block| {
+            block
+                .iter()
+                .fold(true, |digits, byte| digits & byte.is_ascii_digit())
         })
-        .unwrap_or(unsigned.len());
-    let valid = &unsigned[..valid_end];
-    let parts: Vec<_> = valid.split('.').collect();
-    let integer = parts[0];
-    let grouped = if style.thousands_separator.is_empty() {
-        integer.as_bytes().to_owned()
-    } else if style.indian_grouping {
-        indian_grouping_bytes(integer.as_bytes(), style.thousands_separator.as_bytes())
-    } else {
-        standard_grouping_bytes(integer.as_bytes(), style.thousands_separator.as_bytes())
+        .count()
+        * 16;
+    text[ascii_len..]
+        .char_indices()
+        .find(|(_, c)| !is_unicode_decimal_digit(*c))
+        .map_or(text.len(), |(i, _)| ascii_len + i)
+}
+
+fn fraction_bytes(rest: &str, single_integer_byte: bool, places: u64) -> &[u8] {
+    let Some(fraction) = rest.strip_prefix('.') else {
+        return &[];
     };
-    let mut result = sign.as_bytes().to_vec();
-    result.extend_from_slice(&grouped);
-    if let Some(value) = places
-        .filter(|v| *v > 0)
-        .and_then(|v| usize::try_from(v).ok())
-    {
-        result.extend_from_slice(style.decimal_point.as_bytes());
-        let fraction = if parts.len() == 2 { parts[1] } else { "" };
-        let take = fraction.len().min(value);
-        result.extend_from_slice(&fraction.as_bytes()[..take]);
-        result.extend(std::iter::repeat_n(b'0', value - take));
+    let limit = usize::try_from(places)
+        .unwrap_or(usize::MAX)
+        .min(fraction.len());
+    // With one integer byte, Go stops at a second point, so only the
+    // requested prefix matters. Otherwise a later point discards the fraction.
+    let scan = if single_integer_byte {
+        &fraction[..fraction.ceil_char_boundary(limit)]
+    } else {
+        fraction
+    };
+    let end = digit_prefix_len(scan);
+    if !single_integer_byte && fraction.as_bytes().get(end) == Some(&b'.') {
+        return &[];
     }
-    result
+    &fraction.as_bytes()[..end.min(limit)]
+}
+
+fn format_with_style(number: &str, precision: &str, style: LocaleFormatStyle) -> Vec<u8> {
+    // Go first tests rune(precision[0]), then parses the complete digit run
+    // as an unsigned decimal. Non-ASCII digits in that run fail ParseUint.
+    let places = if precision.as_bytes()[0].is_ascii_digit() {
+        precision[..digit_prefix_len(precision)]
+            .parse::<u64>()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let unsigned = number.strip_prefix('-').unwrap_or(number);
+    let first = unsigned.as_bytes()[0];
+    let (integer, rest) = match first {
+        b'.' => ("0", unsigned),
+        b'0'..=b'9' => unsigned.split_at(digit_prefix_len(unsigned)),
+        _ => ("0", ""),
+    };
+    let negative = unsigned.len() < number.len() && (first.is_ascii_digit() || first == b'.');
+    let separators = if style.indian_grouping {
+        integer.len().saturating_sub(2) / 2
+    } else {
+        (integer.len() - 1) / 3
+    };
+    let (decimal, fraction) = if places == 0 {
+        ("", &[][..])
+    } else {
+        (
+            style.decimal_point,
+            fraction_bytes(rest, integer.len() == 1, places),
+        )
+    };
+    // Go passes int(position) - len(fraction) to strings.Repeat.
+    let zeros = usize::try_from((places as isize).wrapping_sub(fraction.len() as isize))
+        .expect("negative repeat count");
+    let used = usize::from(negative)
+        + integer.len()
+        + separators * style.thousands_separator.len()
+        + decimal.len()
+        + fraction.len();
+    let len = used.checked_add(zeros).expect("formatted number too large");
+    let mut output = Vec::with_capacity(len);
+    if negative {
+        output.push(b'-');
+    }
+    style.append_grouped_integer(integer.as_bytes(), &mut output);
+    output.extend_from_slice(decimal.as_bytes());
+    output.extend_from_slice(fraction);
+    output.resize(len, b'0');
+    output
 }

@@ -72,7 +72,7 @@ impl Session {
         let executor = self.restricted_sql_executor();
         let context = tikv_client::util::with_internal_source_type(
             &tikv_client::trace::TraceContext::new(),
-            tidb_txnkv::INTERNAL_TXN_PRIVILEGE,
+            tidb_kv::INTERNAL_TXN_PRIVILEGE,
         );
         let loaded = tidb_privilege::cluster_privilege_load::load_all(
             &mut tidb_domain_core::cluster_privileges::SqlPrivilegeTables {

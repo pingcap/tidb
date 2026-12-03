@@ -90,13 +90,18 @@ impl<K: Eq + Hash, V> BatchFlusher<K, V> {
     pub(crate) fn add(&mut self, key: K, value: V) {
         tidb_metrics::server::TIDB_SERVER_RUNAWAY_FLUSHER_ADD_TOTAL.with_label_values(&[&self.name]).inc();
         (self.merge_fn)(&mut self.buffer, key, value);
-        if self.buffer.len() >= self.threshold {
+        let should_flush =
+            self.buffer.len() >= self.threshold || tidb_failpoint::eval("github.com/pingcap/tidb/pkg/resourcegroup/runaway/FastRunawayGC").is_some();
+        if should_flush {
             self.flush();
         }
     }
 
     /// Go `flush`.
     pub(crate) fn flush(&mut self) {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/resourcegroup/runaway/skipFlush").is_some() {
+            return;
+        }
         let batch_size = self.buffer.len();
         if batch_size == 0 {
             // Reset lastFlushTime so the next real flush after an idle period

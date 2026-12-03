@@ -2,6 +2,7 @@
 //! Go `conflictedkv/handler.go`: the handlers of one KV group's conflicted
 //! KVs, which re-encode each conflicted row.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use tidb_gocontext::Context;
 use tidb_ingestor_simplesst::KVPair;
 use tidb_lightning_backend_kv::Pairs;
 use tidb_table::tables::{TableCommon, TableHandle};
-use tidb_txnkv::kv_storage::{Storage, Transaction};
+use tidb_kv::kv_storage::{Storage, Transaction};
 
 use crate::row_handle::KeyFilter;
 use crate::{other, table_handle, Result};
@@ -26,8 +27,8 @@ const SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 pub static BUFFERED_HANDLE_LIMIT: AtomicUsize = AtomicUsize::new(256);
 
 /// The deadline of one store call.
-pub(crate) fn store_call() -> tidb_txnkv::UnaryCallContext {
-    tidb_txnkv::UnaryCallContext::with_timeout(Duration::from_secs(60))
+pub(crate) fn store_call() -> tidb_gocontext::Context {
+    tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(60)).0
 }
 
 /// Go `TrafficRecorder`: the best-effort traffic between TiDB and TiKV, for
@@ -117,15 +118,21 @@ impl BaseHandler {
         ctx: &Context,
         row_key: &[u8],
         handle: &TableHandle,
-        val: &[u8],
+        val: Cow<'_, [u8]>,
         row_handler: &mut dyn EncodedRowHandler,
     ) -> Result<()> {
         let encoder = self.encoder.as_mut().ok_or_else(|| other("conflict KV handler has no encoder"))?;
         let offsets = self.target_table.visible_offsets();
-        let decoded = self
-            .target_table
-            .decode_raw_row_data(encoder.base().session().context(), handle, &offsets, val)
-            .map_err(|e| other(e.into_mysql_error().to_string()))?;
+        let context = encoder.base().session().context();
+        let decoded = match val {
+            Cow::Borrowed(value) => {
+                self.target_table.decode_raw_row_data(context, handle, &offsets, value)
+            }
+            Cow::Owned(value) => {
+                self.target_table.decode_owned_raw_row_data(context, handle, &offsets, value)
+            }
+        }
+        .map_err(|e| other(e.into_mysql_error().to_string()))?;
         let auto_row_id = if self.target_table.meta().read().has_clustered_index() {
             0
         } else {
@@ -219,7 +226,7 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
             if let Some(e) = ctx.err() {
                 return Err(other(e.to_string()));
             }
-            self.handle(ctx, &pair)?;
+            self.handle_pair(ctx, &pair.key, Cow::Owned(pair.value))?;
             self.base.collector.processed(1, 0);
         }
         Ok(())
@@ -230,9 +237,13 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
     /// # Errors
     /// The key does not decode, or the row could not be handled.
     pub fn handle(&mut self, ctx: &Context, kv: &KVPair) -> Result<()> {
+        self.handle_pair(ctx, &kv.key, Cow::Borrowed(&kv.value))
+    }
+
+    fn handle_pair(&mut self, ctx: &Context, key: &[u8], value: Cow<'_, [u8]>) -> Result<()> {
         // Go `h.codec.DecodeKey(kv.Key)`: the sorted files hold the store's
         // encoded keys.
-        let key = self.base.decode_key(&kv.key)?;
+        let key = self.base.decode_key(key)?;
         match &mut self.kind {
             KVHandlerKind::Data => {
                 let handle = match tidb_tablecodec::table_key::decode_row_key(&key).map_err(|e| other(e.to_string()))? {
@@ -242,7 +253,7 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
                         return Err(other("partition handle in a row key"));
                     }
                 };
-                self.base.encode_and_handle_row(ctx, &key, &handle, &kv.value, &mut self.row_handler)
+                self.base.encode_and_handle_row(ctx, &key, &handle, value, &mut self.row_handler)
             }
             KVHandlerKind::Index(h) => {
                 // The table ID of the key, for a partitioned table.
@@ -251,7 +262,7 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
                     // should not happen
                     return Err(other(format!("invalid table ID in key {}", tidb_redact::key(&key))));
                 }
-                let handle = tidb_tablecodec::decode_index_handle(&key, &kv.value, h.index_columns)
+                let handle = tidb_tablecodec::decode_index_handle(&key, &value, h.index_columns)
                     .map_err(|e| other(e.to_string()))?
                     .ok_or_else(|| other("no handle in index key or value"))?;
                 // The filter and the snapshot need the data row key.
@@ -286,7 +297,7 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
             }
             let Some(handle) = handles.get(&row_key) else { continue };
             // A failed row stays buffered, so `close` retries it.
-            self.base.encode_and_handle_row(ctx, &row_key, handle, &val, &mut self.row_handler)?;
+            self.base.encode_and_handle_row(ctx, &row_key, handle, Cow::Owned(val), &mut self.row_handler)?;
             // A row of the data KV group is always recorded; an index KV
             // group's rows may repeat, so only the first one counts. The set is
             // in memory: past its bound the checksum is skipped.
@@ -320,17 +331,17 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
 
 /// Go `encodeDataRowKey`: a partition handle's key is under its partition,
 /// like Go's `EncodeRecordKey`.
-pub(crate) fn encode_data_row_key(table_id: i64, handle: &tidb_txnkv::Handle) -> Vec<u8> {
+pub(crate) fn encode_data_row_key(table_id: i64, handle: &tidb_kv::Handle) -> Vec<u8> {
     let prefix = tidb_tablecodec::table_key::gen_table_record_prefix(table_id);
     tidb_tablecodec::table_key::encode_record_key(&prefix, &record_handle(handle))
 }
 
-fn record_handle(handle: &tidb_txnkv::Handle) -> tidb_tablecodec::table_key::RecordHandle {
+fn record_handle(handle: &tidb_kv::Handle) -> tidb_tablecodec::table_key::RecordHandle {
     use tidb_tablecodec::table_key::RecordHandle;
     match handle {
-        tidb_txnkv::Handle::Int(h) => RecordHandle::Int(h.value()),
-        tidb_txnkv::Handle::Common(h) => RecordHandle::Common(h.encoded().to_vec()),
-        tidb_txnkv::Handle::Partition(p) => {
+        tidb_kv::Handle::Int(h) => RecordHandle::Int(h.value()),
+        tidb_kv::Handle::Common(h) => RecordHandle::Common(h.encoded().to_vec()),
+        tidb_kv::Handle::Partition(p) => {
             RecordHandle::Partition { partition_id: p.partition_id(), handle: Box::new(record_handle(p.inner())) }
         }
     }
@@ -394,15 +405,10 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// Go `common.IsRetryableError` of a store read: PD, region and backoff
-/// failures retry; a store error by its MySQL code.
-pub(crate) fn store_error(e: tidb_txnkv::transaction::OptimisticCoordinatorError) -> crate::Error {
-    use tidb_txnkv::transaction::OptimisticCoordinatorError as E;
-    let retryable = match &e {
-        E::Storage(kv) => tidb_txnkv::is_txn_retryable_error(Some(kv)) || tidb_lightning_common::is_retryable_error(kv),
-        E::Timestamp(_) | E::SnapshotGet(_) | E::SnapshotBackoff { .. } => true,
-        _ => false,
-    };
+/// A store call's error, retried as Go's deleter retries it:
+/// `kv.IsTxnRetryableError(err) || common.IsRetryableError(err)`.
+pub(crate) fn store_error(e: tidb_kv::Error) -> crate::Error {
+    let retryable = tidb_kv::is_txn_retryable_error(Some(&*e)) || tidb_lightning_common::is_retryable_error(&*e);
     Arc::new(StoreError { message: e.to_string(), retryable })
 }
 

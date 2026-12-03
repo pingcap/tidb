@@ -60,6 +60,10 @@
 //! Go's `main_test.go` is skipped, as in the rest of this crate: it is
 //! `goleak` plus TiDB's global test setup for the Go test binary.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};

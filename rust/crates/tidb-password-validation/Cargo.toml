@@ -11,7 +11,11 @@ description = "TiDB util/password-validation: Go pkg/util/password-validation (R
 workspace = true
 
 [dependencies]
+memchr = "2"
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-datatype = { path = "../tidb-datatype" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

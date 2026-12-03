@@ -6,5 +6,9 @@
 //! allowing the same manager to exercise Go's internal tests with counted resources.
 
 /// Go `cross_ks.go`: handle ownership and eviction.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub mod cross_ks;
 pub use cross_ks::{Manager, SessionManager};

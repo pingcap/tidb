@@ -77,6 +77,15 @@ pub struct AccessPath {
     /// moved from the filters: `index_col = correlated_col` equalities, at
     /// most one closing range, whose ranges are rebuilt per execution.
     pub correlated_access_count: usize,
+    /// Go `ConstCols` entries `markConstCol` sets: the full-length index
+    /// columns an `index_col = correlated_col` access equality restricts to
+    /// a single value at execution time, so the columns after them stay
+    /// sorted. (Plan-time constants come from the pushed conditions.)
+    pub const_col_ids: Vec<i64>,
+    /// Go `ConstCols` as `detachCondAndBuildRangeForPath` fills it: per
+    /// `IdxCols` entry, whether the ranger's `ColumnValues` pins it to one
+    /// value. The `markConstCol` half is [`Self::const_col_ids`].
+    pub const_cols: Vec<bool>,
     /// Go `Forced`: a USE/FORCE INDEX hint names this path.
     pub forced: bool,
     /// Go `ForceKeepOrder` (`ORDER_INDEX` hint).
@@ -108,6 +117,13 @@ pub struct AccessPath {
     pub index_merge_is_intersection: bool,
     /// Go `IndexMergeAccessMVIndex`.
     pub index_merge_access_mv_index: bool,
+    /// Go `IndexMergeMVCoveredConds`: the JSON predicates (MEMBER OF,
+    /// JSON_CONTAINS, JSON_OVERLAPS) on an MV index array column that a
+    /// single-MV-index IndexMerge path turned into exact index ranges. Every
+    /// row this path returns satisfies them, so a parent Selection that
+    /// holds them (because they cannot be pushed down to TiKV) need not
+    /// evaluate them again.
+    pub index_merge_mv_covered_conds: Vec<Expression>,
 }
 
 impl AccessPath {

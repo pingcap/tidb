@@ -76,11 +76,8 @@ impl KvTableError {
     #[must_use]
     pub fn into_mysql_error(self) -> MysqlError {
         match self {
-            KvTableError::Storage(StorageError::Sql(error)) | KvTableError::Mysql(error) => error,
-            KvTableError::Storage(StorageError::Retryable(_)) => {
-                MysqlError::from_terror(&tidb_txnkv::tikv_errors::ERR_REGION_UNAVAILABLE)
-            }
-            KvTableError::Storage(other) => MysqlError::unknown(other.to_string()),
+            KvTableError::Mysql(error) => error,
+            KvTableError::Storage(error) => error.to_mysql_error(),
             KvTableError::Generation {
                 eval: Some(eval), ..
             }

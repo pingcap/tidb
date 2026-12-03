@@ -23,15 +23,12 @@ use tidb_lightning_backend_encode::EncodingConfig;
 use tidb_lightning_backend_kv::{Pairs, PanickingAllocators};
 use tidb_table::tables::TableCommon;
 use tidb_tablecodec::table_key::RecordHandle;
-use tidb_txnkv::kv_storage::{Storage, Transaction};
-use tidb_txnkv::transaction::{
-    BufferMutation, BufferMutationOp, CommittedTransaction, OptimisticCommitOutcome, OptimisticCoordinatorError,
-    OptimisticTransactionReceipt, ReadOnlyTransaction,
-};
+use tidb_kv::kv_storage::{Storage, Transaction};
+use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
 use super::*;
 
-type TxnResult<T> = std::result::Result<T, OptimisticCoordinatorError>;
+type TxnResult<T> = std::result::Result<T, tidb_kv::Error>;
 
 /// A store over one map; a transaction reads the map as it began.
 #[derive(Default)]
@@ -44,6 +41,8 @@ struct MemTxn {
     store: Arc<MemStore>,
     snapshot: BTreeMap<Vec<u8>, Vec<u8>>,
     start_ts: u64,
+    /// The MemBuffer: writes staged for the commit.
+    staged: Vec<BufferMutation>,
 }
 
 #[derive(Clone)]
@@ -55,6 +54,7 @@ impl SharedStore {
             store: Arc::clone(&self.0),
             snapshot: self.0.data.lock().unwrap().clone(),
             start_ts: self.0.ts.fetch_add(1, Ordering::SeqCst) + 1,
+            staged: Vec::new(),
         }
     }
 }
@@ -68,18 +68,18 @@ impl Storage for SharedStore {
     }
 }
 
-fn unsupported() -> OptimisticCoordinatorError {
-    OptimisticCoordinatorError::SnapshotGet("unsupported".to_owned())
+fn unsupported() -> tidb_kv::Error {
+    "unsupported".into()
 }
 
 impl Transaction for MemTxn {
     fn start_ts(&self) -> u64 {
         self.start_ts
     }
-    fn set_request_source(&mut self, _: &tidb_txnkv::RequestSource) {}
-    fn set_snapshot_runtime_stats(&mut self, _: tidb_txnkv::SnapshotRuntimeStatsHandle) {}
+    fn set_request_source(&mut self, _: &tidb_kv::RequestSource) {}
+    fn set_snapshot_runtime_stats(&mut self, _: tidb_kv::SnapshotRuntimeStatsHandle) {}
     fn set_commit_details(&mut self, _: tikv_client::util::SharedCommitDetails) {}
-    fn get(&mut self, key: &[u8], _: &tidb_txnkv::UnaryCallContext) -> TxnResult<Option<Vec<u8>>> {
+    fn get(&mut self, key: &[u8], _: &tidb_gocontext::Context) -> TxnResult<Option<Vec<u8>>> {
         Ok(self.snapshot.get(key).cloned())
     }
     fn scan(
@@ -87,7 +87,7 @@ impl Transaction for MemTxn {
         _: &[u8],
         _: &[u8],
         _: Option<usize>,
-        _: &tidb_txnkv::UnaryCallContext,
+        _: &tidb_gocontext::Context,
     ) -> TxnResult<Vec<(Vec<u8>, Vec<u8>)>> {
         Err(unsupported())
     }
@@ -95,18 +95,20 @@ impl Transaction for MemTxn {
         &mut self,
         _: &[u8],
         _: &[u8],
-        _: &tidb_txnkv::UnaryCallContext,
-    ) -> TxnResult<Vec<tidb_txnkv::kv_storage::SnapshotScanRegion>> {
+        _: &tidb_gocontext::Context,
+    ) -> TxnResult<Vec<tidb_kv::kv_storage::SnapshotScanRegion>> {
         Err(unsupported())
+    }
+    fn stage(&mut self, mutation: BufferMutation) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.staged.push(mutation);
+        Ok(())
     }
     fn commit(
         self: Box<Self>,
-        mutations: Vec<BufferMutation>,
-        _: &tidb_txnkv::UnaryCallContext,
-    ) -> TxnResult<OptimisticCommitOutcome> {
+        _: &tidb_gocontext::Context,
+    ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let mut data = self.store.data.lock().unwrap();
-        let count = mutations.len();
-        for m in mutations {
+        for m in self.staged {
             match m.kind() {
                 BufferMutationOp::Delete => {
                     data.remove(m.key());
@@ -117,12 +119,9 @@ impl Transaction for MemTxn {
                 BufferMutationOp::Lock => {}
             }
         }
-        Ok(OptimisticCommitOutcome::Committed(CommittedTransaction {
-            receipt: OptimisticTransactionReceipt::new(1, self.start_ts, Vec::new(), count),
-            secondary_failures: Vec::new(),
-        }))
+        Ok(self.start_ts + 1)
     }
-    fn finish_without_writes(self: Box<Self>) -> TxnResult<ReadOnlyTransaction> {
+    fn rollback(self: Box<Self>) -> TxnResult<()> {
         Err(unsupported())
     }
 }
@@ -249,9 +248,9 @@ fn key_filter() {
 fn bounded_key_set() {
     // A partition handle's row key is under its partition.
     let p = |pid| {
-        tidb_txnkv::Handle::Partition(tidb_txnkv::PartitionHandle::new(
+        tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(
             pid,
-            Some(tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(1))),
+            Some(tidb_kv::Handle::Int(tidb_kv::IntHandle::new(1))),
         ))
     };
     let (k1, k2) = (handler::encode_data_row_key(100, &p(101)), handler::encode_data_row_key(100, &p(102)));

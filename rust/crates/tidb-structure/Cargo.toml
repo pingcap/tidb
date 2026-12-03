@@ -18,4 +18,5 @@ tidb-kv = { path = "../tidb-kv" }
 tidb-terror = { path = "../tidb-terror" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-meta = { path = "../tidb-meta" }

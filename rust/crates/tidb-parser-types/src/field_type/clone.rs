@@ -35,21 +35,26 @@ impl FieldType {
     /// Non-nil body of Go `DeepCopy`.
     #[must_use]
     pub fn deep_copy_like_go(&self) -> Self {
-        let mut copied = self.clone();
-        copied.elems = if self.elems.is_empty() {
-            GoSharedSlice::default()
-        } else {
-            GoSharedSlice::from_vec_with_capacity(self.elems.snapshot(), self.elems.len())
-        };
-        copied.elems_is_binary_literal = if self.elems_is_binary_literal.is_empty() {
-            GoSharedSlice::default()
-        } else {
-            GoSharedSlice::from_vec_with_capacity(
-                self.elems_is_binary_literal.snapshot(),
-                self.elems_is_binary_literal.len(),
-            )
-        };
-        copied
+        fn copy_members<T: Clone>(slice: &GoSharedSlice<T>) -> GoSharedSlice<T> {
+            if slice.is_empty() {
+                GoSharedSlice::default()
+            } else {
+                slice.copy_outer()
+            }
+        }
+
+        Self {
+            code: self.code,
+            flags: self.flags,
+            flen: self.flen,
+            decimal: self.decimal,
+            collation: self.collation,
+            charset_name: self.charset_name.clone(),
+            collation_name: self.collation_name.clone(),
+            elems: copy_members(&self.elems),
+            elems_is_binary_literal: copy_members(&self.elems_is_binary_literal),
+            array: self.array,
+        }
     }
 
     /// Go `DeepCopy`: a nil receiver returns nil.

@@ -15,7 +15,7 @@
 use std::sync::{atomic::AtomicU64, Arc};
 
 use super::*;
-use tidb_txnkv::{KeyRange, PartitionedKeyRanges};
+use tidb_kv::{KeyRange, PartitionedKeyRanges};
 use tidb_context::WarningLevel;
 
 #[test]
@@ -107,7 +107,7 @@ fn test_context_detach_preserves_handles_and_copies_owned_state() {
 
 #[test]
 fn test_query_cop_store_limiter_projects_into_read_and_kv_requests() {
-    let limiter = tidb_txnkv::new_query_cop_store_limiter(3).expect("positive limit");
+    let limiter = tidb_kv::new_query_cop_store_limiter(3).expect("positive limit");
     let mut context = DistSqlContext::new();
     context.request.query_cop_store_limiter = Some(Arc::clone(&limiter));
 
@@ -152,31 +152,32 @@ fn test_context_detach_shared_kill_and_cancel_state_remains_observable() {
     assert!(context.execution.cancel.is_cancelled());
 }
 
+/// The scope's context sees a cancel made before it was taken.
 #[test]
-fn test_cancel_handle_cancel_before_carrier_acquisition_shares_identity() {
+fn test_cancel_handle_cancel_before_context_acquisition() {
     let cancel = CancelHandle::default();
 
     cancel.cancel();
-    let first = cancel.unary_cancellation();
-    let second = cancel.unary_cancellation();
+    let first = cancel.context();
+    let second = cancel.context();
 
     assert!(cancel.is_cancelled());
-    assert!(first.is_cancelled());
-    assert!(first.shares_state_with(&second));
+    assert_eq!(first.err(), Some(tidb_gocontext::CtxError::Canceled));
+    assert_eq!(second.err(), Some(tidb_gocontext::CtxError::Canceled));
 }
 
+/// Contexts taken before the cancel see it too.
 #[test]
-fn test_cancel_handle_cancel_after_carrier_acquisition_shares_identity() {
+fn test_cancel_handle_cancel_after_context_acquisition() {
     let cancel = CancelHandle::default();
-    let first = cancel.unary_cancellation();
-    let second = cancel.unary_cancellation();
+    let first = cancel.context();
+    let second = cancel.context();
 
-    assert!(first.shares_state_with(&second));
-    assert!(!first.is_cancelled());
+    assert!(first.err().is_none());
     cancel.cancel();
     assert!(cancel.is_cancelled());
-    assert!(first.is_cancelled());
-    assert!(second.is_cancelled());
+    assert_eq!(first.err(), Some(tidb_gocontext::CtxError::Canceled));
+    assert_eq!(second.err(), Some(tidb_gocontext::CtxError::Canceled));
 }
 
 #[test]
@@ -207,7 +208,7 @@ fn test_request_builder_maps_session_settings_without_transport() {
     let metadata = ReadRequestMetadata::from_context(&context);
     assert_eq!(metadata.concurrency, 15);
     assert_eq!(metadata.isolation_level, IsolationLevel::Snapshot);
-    assert_eq!(metadata.priority, tidb_txnkv::Priority::Low);
+    assert_eq!(metadata.priority, tidb_kv::Priority::Low);
     assert_eq!(metadata.replica_read, ReplicaReadType::Follower);
     assert!(!metadata.paging.enabled);
     assert_eq!(metadata.paging.size_bytes, 4 * 1024 * 1024);
@@ -227,10 +228,10 @@ fn test_request_builder_maps_session_settings_without_transport() {
 #[test]
 fn test_request_builder_preserves_go_priority_and_isolation_precedence() {
     for (priority, expected) in [
-        (Priority::None, tidb_txnkv::Priority::Normal),
-        (Priority::Delayed, tidb_txnkv::Priority::Normal),
-        (Priority::Low, tidb_txnkv::Priority::Low),
-        (Priority::High, tidb_txnkv::Priority::High),
+        (Priority::None, tidb_kv::Priority::Normal),
+        (Priority::Delayed, tidb_kv::Priority::Normal),
+        (Priority::Low, tidb_kv::Priority::Low),
+        (Priority::High, tidb_kv::Priority::High),
     ] {
         let mut context = DistSqlContext::new();
         context.request.priority = priority;
@@ -384,6 +385,21 @@ fn test_kv_request_build_closest_scope_and_range_metadata() {
     );
     assert_eq!(request.key_ranges.as_ref().unwrap().partition_count(), 1);
     assert!(!request.key_ranges.as_ref().unwrap().is_non_partitioned());
+}
+
+#[test]
+fn test_kv_request_reuses_shared_range_envelope_and_hints() {
+    let ranges = Arc::new(PartitionedKeyRanges::new_non_partitioned_with_hints(
+        vec![KeyRange::new(vec![1].into(), vec![2].into())],
+        vec![3],
+    ));
+    let mut builder = KvRequestBuilder::new();
+    builder.set_key_ranges(Arc::clone(&ranges));
+
+    let request = builder.build().expect("request with shared ranges");
+    let request_ranges = request.key_ranges.as_ref().unwrap();
+    assert!(Arc::ptr_eq(&ranges, request_ranges));
+    assert_eq!(request_ranges.row_count_hints(), &[vec![3]]);
 }
 
 #[test]

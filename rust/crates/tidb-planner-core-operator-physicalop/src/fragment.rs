@@ -23,46 +23,8 @@ use std::sync::Arc;
 
 use crate::{ExchangeType, MppTask, PhysicalPlan, PhysicalTableScan};
 use tidb_planner_core_base::{PlanError, PlanIdAllocator};
-use tidb_txnkv::{KeyRange, MppBuildTasksRequest, MppQueryId, MppTaskLocation, MppVersion, PartitionIdAndRanges};
+use tidb_kv::{KeyRange, MppBuildTasksRequest, MppQueryId, MppTaskLocation, MppVersion, PartitionIdAndRanges};
 
-/// What Go's `mppTaskGeneratorTableReaderCacheHit` and
-/// `mppTaskGeneratorTableReaderCacheMiss` failpoints replace.
-#[cfg(any(test, feature = "test-util"))]
-pub mod mock {
-    use std::sync::{Arc, Mutex, PoisonError};
-
-    type Call = Option<Arc<dyn Fn() + Send + Sync>>;
-
-    static TABLE_READER_CACHE_HIT: Mutex<Call> = Mutex::new(None);
-    static TABLE_READER_CACHE_MISS: Mutex<Call> = Mutex::new(None);
-
-    /// Go `failpoint.EnableCall("mppTaskGeneratorTableReaderCacheHit", f)`:
-    /// `f` runs when a table reader takes its tasks from the cache.
-    pub fn set_mpp_task_generator_table_reader_cache_hit(call: Call) {
-        *TABLE_READER_CACHE_HIT.lock().unwrap_or_else(PoisonError::into_inner) = call;
-    }
-
-    /// Go `failpoint.EnableCall("mppTaskGeneratorTableReaderCacheMiss", f)`:
-    /// `f` runs when a table reader's tasks are built.
-    pub fn set_mpp_task_generator_table_reader_cache_miss(call: Call) {
-        *TABLE_READER_CACHE_MISS.lock().unwrap_or_else(PoisonError::into_inner) = call;
-    }
-
-    fn inject_call(call: &Mutex<Call>) {
-        let call = call.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if let Some(call) = call {
-            call();
-        }
-    }
-
-    pub(super) fn table_reader_cache_hit() {
-        inject_call(&TABLE_READER_CACHE_HIT);
-    }
-
-    pub(super) fn table_reader_cache_miss() {
-        inject_call(&TABLE_READER_CACHE_MISS);
-    }
-}
 
 /// Go `Fragment`: one piece of the pushed-down plan, cut from the whole by
 /// network communication (shuffling, broadcasting, passing through).
@@ -449,7 +411,7 @@ pub trait MppTaskGeneratorContext {
     fn session_alias(&self) -> String;
     /// Go `AllocMPPTaskID`: the statement's next MPP task id.
     fn alloc_mpp_task_id(&self) -> i64;
-    /// Go `StmtCtx.UseDynamicPartitionPrune()`.
+    /// Go `StatementContext.UseDynamicPartitionPrune()`.
     fn use_dynamic_partition_prune(&self) -> bool;
     /// Go `distsql.TableHandleRangesToKVRanges(ctx, []int64{tid},
     /// isCommonHandle, ranges).FirstPartitionRange()`.
@@ -474,7 +436,7 @@ pub trait MppTaskGeneratorContext {
     ///
     /// # Errors
     /// The store could not place the tasks.
-    fn construct_mpp_tasks(&self, req: &MppBuildTasksRequest) -> Result<Vec<Arc<dyn MppTaskLocation>>, PlanError>;
+    fn construct_mpp_tasks(&self, req: MppBuildTasksRequest) -> Result<Vec<Arc<dyn MppTaskLocation>>, PlanError>;
     /// Go `PhysicalTableScan.ResolveCorrelatedColumns`: the scan's ranges
     /// rebuilt from its access conditions with the correlated columns'
     /// current values.
@@ -561,7 +523,7 @@ fn find_mut(plan: &mut PhysicalPlan, id: i32) -> Option<&mut PhysicalPlan> {
 impl MppTaskGenerator<'_> {
     /// Go `generateMPPTasks`.
     fn generate_mpp_tasks(&mut self, s: &PhysicalPlan) -> Result<(), PlanError> {
-        let tidb_task: MppTask = Arc::new(tidb_txnkv::MppTask {
+        let tidb_task: MppTask = Arc::new(tidb_kv::MppTask {
             location: Arc::new(MppAddr { addr: String::new() }) as Arc<dyn MppTaskLocation>,
             id: -1,
             start_ts: self.start_ts,
@@ -768,7 +730,7 @@ impl MppTaskGenerator<'_> {
                 continue;
             }
             if address_map.insert(addr.clone()) {
-                new_tasks.push(Arc::new(tidb_txnkv::MppTask {
+                new_tasks.push(Arc::new(tidb_kv::MppTask {
                     location: Arc::new(MppAddr { addr }) as Arc<dyn MppTaskLocation>,
                     id: self.ctx.alloc_mpp_task_id(),
                     gather_id: self.gather_id,
@@ -840,14 +802,18 @@ impl MppTaskGenerator<'_> {
         let val = req.cache_key();
         let metas = if let Some(metas) = self.table_reader_cache.get(&val) {
             let metas = metas.clone();
-            #[cfg(any(test, feature = "test-util"))]
-            mock::table_reader_cache_hit();
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/planner/core/operator/physicalop/mppTaskGeneratorTableReaderCacheHit",
+                &mut (),
+            );
             metas
         } else {
-            let metas = self.ctx.construct_mpp_tasks(&req)?;
+            let metas = self.ctx.construct_mpp_tasks(req)?;
             self.table_reader_cache.insert(val, metas.clone());
-            #[cfg(any(test, feature = "test-util"))]
-            mock::table_reader_cache_miss();
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/planner/core/operator/physicalop/mppTaskGeneratorTableReaderCacheMiss",
+                &mut (),
+            );
             metas
         };
 
@@ -857,7 +823,7 @@ impl MppTaskGenerator<'_> {
         let mut tasks = Vec::with_capacity(metas.len());
         for meta in metas {
             let addr = meta.address().to_owned();
-            tasks.push(Arc::new(tidb_txnkv::MppTask {
+            tasks.push(Arc::new(tidb_kv::MppTask {
                 location: meta,
                 id: self.ctx.alloc_mpp_task_id(),
                 start_ts: self.start_ts,
@@ -970,8 +936,8 @@ mod tests {
     }
 
     impl super::MppTaskGeneratorContext for FakeCtx {
-        fn choose_mpp_version(&self) -> tidb_txnkv::MppVersion {
-            tidb_txnkv::MppVersion::V3
+        fn choose_mpp_version(&self) -> tidb_kv::MppVersion {
+            tidb_kv::MppVersion::V3
         }
         fn connection_id(&self) -> u64 {
             7
@@ -992,20 +958,20 @@ mod tests {
             tid: i64,
             _: bool,
             _: &[tidb_ranger::types::Range],
-        ) -> Result<Vec<tidb_txnkv::KeyRange>, tidb_planner_core_base::PlanError> {
-            Ok(vec![tidb_txnkv::KeyRange::new(tidb_txnkv::Key::from_bytes(&tid.to_be_bytes()), tidb_txnkv::Key::from_bytes(&(tid + 1).to_be_bytes()))])
+        ) -> Result<Vec<tidb_kv::KeyRange>, tidb_planner_core_base::PlanError> {
+            Ok(vec![tidb_kv::KeyRange::new(tidb_kv::Key::from_bytes(&tid.to_be_bytes()), tidb_kv::Key::from_bytes(&(tid + 1).to_be_bytes()))])
         }
         fn partition_pruning(&self, _: &crate::PhysicalTableScan) -> Result<Vec<i64>, tidb_planner_core_base::PlanError> {
             unreachable!("no partitioned table here")
         }
         fn construct_mpp_tasks(
             &self,
-            _: &tidb_txnkv::MppBuildTasksRequest,
-        ) -> Result<Vec<std::sync::Arc<dyn tidb_txnkv::MppTaskLocation>>, tidb_planner_core_base::PlanError> {
+            _: tidb_kv::MppBuildTasksRequest,
+        ) -> Result<Vec<std::sync::Arc<dyn tidb_kv::MppTaskLocation>>, tidb_planner_core_base::PlanError> {
             Ok(self
                 .addrs
                 .iter()
-                .map(|addr| std::sync::Arc::new(super::MppAddr { addr: (*addr).to_owned() }) as std::sync::Arc<dyn tidb_txnkv::MppTaskLocation>)
+                .map(|addr| std::sync::Arc::new(super::MppAddr { addr: (*addr).to_owned() }) as std::sync::Arc<dyn tidb_kv::MppTaskLocation>)
                 .collect())
         }
         fn resolve_correlated_columns(
@@ -1050,7 +1016,7 @@ mod tests {
 
         let ctx = FakeCtx { next_task_id: std::cell::Cell::new(0), addrs: &["tiflash0", "tiflash1"] };
         let (frags, kv_ranges, node_info) =
-            super::generate_root_mpp_tasks(&ctx, 100, 1, tidb_txnkv::MppQueryId::default(), &root_sender).unwrap();
+            super::generate_root_mpp_tasks(&ctx, 100, 1, tidb_kv::MppQueryId::default(), &root_sender).unwrap();
         assert_eq!(frags.len(), 2);
         let sink = |f: &super::Fragment| match f.sink.as_ref().unwrap() {
             PhysicalPlan::ExchangeSender(sender) => sender.clone(),
@@ -1079,14 +1045,14 @@ mod tests {
     #[test]
     fn test_fill_local_cte_counts_uses_local_task_counts() {
         let task = |addr: &str| -> crate::MppTask {
-            std::sync::Arc::new(tidb_txnkv::MppTask {
+            std::sync::Arc::new(tidb_kv::MppTask {
                 location: std::sync::Arc::new(super::MppAddr { addr: addr.to_owned() }),
                 id: 0,
                 start_ts: 0,
                 gather_id: 0,
-                query_id: tidb_txnkv::MppQueryId::default(),
+                query_id: tidb_kv::MppQueryId::default(),
                 table_id: 0,
-                version: tidb_txnkv::MppVersion::V3,
+                version: tidb_kv::MppVersion::V3,
                 session_id: 0,
                 session_alias: String::new(),
                 partition_table_ids: Vec::new(),
@@ -1321,7 +1287,7 @@ mod tests {
             &ctx,
             100,
             1,
-            tidb_txnkv::MppQueryId::default(),
+            tidb_kv::MppQueryId::default(),
             &shared_cte_plan(producer, join),
         )
         .unwrap();
@@ -1352,7 +1318,7 @@ mod tests {
             &ctx,
             100,
             1,
-            tidb_txnkv::MppQueryId::default(),
+            tidb_kv::MppQueryId::default(),
             &shared_cte_plan(one_child(4, "Selection", table_scan(5, 42)), consumer),
         )
         .unwrap();
@@ -1411,7 +1377,7 @@ mod tests {
             &ctx,
             100,
             1,
-            tidb_txnkv::MppQueryId::default(),
+            tidb_kv::MppQueryId::default(),
             &shared_cte_plan(union, join),
         )
         .unwrap();

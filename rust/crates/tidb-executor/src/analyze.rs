@@ -43,17 +43,18 @@
 pub mod exec;
 pub mod panic_recovery;
 
-use tidb_datatype::CollationCollator;
+use std::borrow::{Borrow, Cow};
+
 #[cfg(test)]
 use tidb_codec::encode_value;
-use tidb_codec::encode_value_in_timezone;
-use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
+use tidb_codec::{append_value_refs_in_timezone, estimate_value_size};
 use tidb_charset::Collation;
-use tidb_stats::builder::{build_hist_and_topn, BuildOptions, SampleCollector, SampleItem};
+use tidb_datatype::{CollationCollator, Datum, EvalType, FieldType, FieldTypeCode};
+use tidb_stats::builder::{build_hist_and_topn, BuildOptions, SampleCollector, SampleItem, EMPTY_SAMPLE_ITEM_SIZE};
 use tidb_stats::cmsketch::TopN;
 use tidb_stats::histogram::Histogram;
 use tidb_stats::row_sample_collector::{
-    get_adjusted_sample_rate, RowSampleCollector, SamplePolicy, ScannedRow, SlotValue,
+    get_adjusted_sample_rate, HashedSlotValue, RowSampleCollector, SamplePolicy, SlotValue,
 };
 use tidb_stats::sample_bytes::MAX_SAMPLE_VALUE_LENGTH;
 
@@ -314,14 +315,16 @@ impl AnalyzedColumn {
     /// compares. That is also why Go's `histogramFromStorageWithParams` reads a
     /// string bound back as raw bytes rather than at the column's declared
     /// type: the stored bound may not even be valid in the column's charset.
-    fn stored_value(&self, value: &Datum) -> Datum {
-        let Some(collation) = self.collation else {
-            return value.clone();
-        };
-        match value {
-            Datum::String(string) => Datum::Bytes(collation.key(string.bytes())),
-            Datum::Bytes(bytes) => Datum::Bytes(collation.key(bytes)),
-            other => other.clone(),
+    fn stored_value<'a>(&self, value: &'a Datum) -> Cow<'a, Datum> {
+        match (self.collation, value) {
+            (Some(collation), Datum::String(string)) => {
+                Cow::Owned(Datum::Bytes(collation.key(string.bytes())))
+            }
+            (Some(collation), Datum::Bytes(bytes)) => match collation.immutable_key(bytes) {
+                Cow::Borrowed(key) if key.len() == bytes.len() => Cow::Borrowed(value),
+                key => Cow::Owned(Datum::Bytes(key.into_owned())),
+            },
+            _ => Cow::Borrowed(value),
         }
     }
 }
@@ -454,72 +457,101 @@ impl AnalyzePlan {
                 .count()
     }
 
-    /// One row's stored values and its contribution to every slot.
-    fn row_of(&self, columns: &[Datum]) -> Result<ScannedRowValues, AnalyzeError> {
-        let mut sampled = Vec::with_capacity(columns.len());
-        let mut keyed_columns = Vec::with_capacity(columns.len());
-        let mut slots = Vec::with_capacity(self.slot_count());
-        let mut sizes = Vec::with_capacity(columns.len());
+    /// Prepares a complete row's contributions before updating the collector.
+    fn prepare_slots(
+        &self,
+        columns: &[Datum],
+        slots: &mut Vec<HashedSlotValue>,
+        encoded: &mut Vec<u8>,
+    ) -> Result<(), AnalyzeError> {
+        slots.clear();
+        let needs_keyed_columns = self
+            .indexes
+            .iter()
+            .any(|index| index.needs_own_slot() && !index.has_prefix());
+        let mut keyed_columns = Vec::new();
+        if needs_keyed_columns {
+            keyed_columns.reserve_exact(columns.len());
+        }
         for (position, value) in columns.iter().enumerate() {
+            let keyed = self.columns[position].stored_value(value);
+            encoded.clear();
+            append_value_refs_in_timezone(&self.time_zone, encoded, std::slice::from_ref(&keyed))
+                .map_err(|error| AnalyzeError::Encode(error.to_string()))?;
             // The size is deliberately the ORIGINAL value's, not the
             // collation key's: Go computes it before the substitution and
             // says so, because `tot_col_size` describes what the table
             // stores.
-            let size = encode_value_in_timezone(&self.time_zone, std::slice::from_ref(value))
-                .map_err(|error| AnalyzeError::Encode(error.to_string()))?
-                .len() as i64
-                - 1;
-            let keyed = self.columns[position].stored_value(value);
-            let encoded_value = encode_value_in_timezone(&self.time_zone, std::slice::from_ref(&keyed))
-                .map_err(|error| AnalyzeError::Encode(error.to_string()))?;
-            sizes.push(size);
-            slots.push(SlotContribution {
-                encoded_value,
-                size,
-                is_null: value.is_null(),
-            });
-            keyed_columns.push(keyed);
-            sampled.push(value.clone());
+            let size = match value {
+                Datum::String(_) | Datum::Bytes(_) | Datum::Json(_) | Datum::VectorFloat32(_) => {
+                    estimate_value_size(value)
+                        .map_err(|error| AnalyzeError::Encode(error.to_string()))?
+                }
+                _ => encoded.len(),
+            } as i64 - 1;
+            slots.push(
+                SlotValue {
+                    encoded_value: encoded,
+                    size,
+                    is_null: value.is_null(),
+                }
+                .into_hashed(),
+            );
+            if needs_keyed_columns {
+                keyed_columns.push(keyed);
+            }
         }
         for index in self.indexes.iter().filter(|index| index.needs_own_slot()) {
             // Ordinary column groups use the collector's collation-keyed
             // values. A prefix index is a special index in Go: its NDV is
             // collected from the cut index key instead of that column group.
             let group = if index.has_prefix() {
-                self.index_values(index, &sampled)
+                self.index_values(index, columns)
             } else {
                 self.index_values(index, &keyed_columns)
             };
-            let encoded_value = encode_value_in_timezone(&self.time_zone, &group)
+            encoded.clear();
+            append_value_refs_in_timezone(&self.time_zone, encoded, &group)
                 .map_err(|error| AnalyzeError::Encode(error.to_string()))?;
             let size = index
                 .column_positions
                 .iter()
                 .filter(|position| !columns[**position].is_null())
-                .map(|position| sizes[*position])
+                .map(|position| slots[*position].size)
                 .sum();
-            slots.push(SlotContribution {
-                encoded_value,
-                size,
-                is_null: group.len() == 1 && group[0].is_null(),
-            });
+            slots.push(
+                SlotValue {
+                    encoded_value: encoded,
+                    size,
+                    is_null: group.len() == 1 && group[0].is_null(),
+                }
+                .into_hashed(),
+            );
         }
-        Ok(ScannedRowValues { sampled, slots })
+        Ok(())
     }
 
-    fn index_values(&self, index: &AnalyzedIndex, sampled: &[Datum]) -> Vec<Datum> {
+    fn index_values<'a>(
+        &self,
+        index: &AnalyzedIndex,
+        sampled: &'a [impl Borrow<Datum>],
+    ) -> Vec<Cow<'a, Datum>> {
         index
             .column_positions
             .iter()
             .enumerate()
             .map(|(key_position, column_position)| {
-                let mut value = sampled[*column_position].clone();
-                tidb_tablecodec::cut_datum_by_prefix_len(
-                    &mut value,
-                    index.prefix_length(key_position),
-                    &self.columns[*column_position].field_type,
-                );
-                value
+                let value = sampled[*column_position].borrow();
+                let length = index.prefix_length(key_position);
+                if length == tidb_datatype::UNSPECIFIED_LENGTH {
+                    Cow::Borrowed(value)
+                } else {
+                    Cow::Owned(tidb_tablecodec::clone_datum_by_prefix_len(
+                        value,
+                        length,
+                        &self.columns[*column_position].field_type,
+                    ))
+                }
             })
             .collect()
     }
@@ -570,22 +602,6 @@ impl AnalyzedIndex {
     }
 }
 
-/// One slot's contribution for one scanned row.
-struct SlotContribution {
-    encoded_value: Vec<u8>,
-    size: i64,
-    is_null: bool,
-}
-
-/// One scanned row, in the two forms the collector needs.
-struct ScannedRowValues {
-    /// Raw decoded row values. Go retains this form in `SampleRow.Columns`:
-    /// column workers derive collation keys from it, while index workers cut
-    /// prefix lengths before encoding the index key.
-    sampled: Vec<Datum>,
-    slots: Vec<SlotContribution>,
-}
-
 /// One built histogram, before either tier decides where to keep it.
 #[derive(Clone, Debug)]
 pub struct AnalyzedHistogram {
@@ -626,6 +642,8 @@ pub struct AnalyzeRun<'a> {
     plan: &'a AnalyzePlan,
     options: AnalyzeOptions,
     collector: RowSampleCollector,
+    slots: Vec<HashedSlotValue>,
+    encoded_slot: Vec<u8>,
     sample_rate: f64,
     /// Both native callers scan one record-key range in ascending KV-handle
     /// order. Carry that order through the sampler so its heap layout cannot
@@ -652,10 +670,13 @@ impl<'a> AnalyzeRun<'a> {
                 "ANALYZE TABLE needs a positive SAMPLES count or a positive SAMPLERATE".to_owned(),
             )
         })?;
+        let slot_count = plan.slot_count();
         Ok(Self {
             plan,
             options: *options,
-            collector: RowSampleCollector::new(plan.slot_count(), policy),
+            collector: RowSampleCollector::new(slot_count, policy),
+            slots: Vec::with_capacity(slot_count),
+            encoded_slot: Vec::new(),
             sample_rate,
             next_handle_order: 0,
         })
@@ -665,26 +686,19 @@ impl<'a> AnalyzeRun<'a> {
     /// Rows must arrive in ascending record-key/handle order; both native
     /// production scanners satisfy that contract.
     pub fn push(&mut self, columns: &[Datum]) -> Result<(), AnalyzeError> {
-        let mut row = self.plan.row_of(columns)?;
+        self.plan.prepare_slots(columns, &mut self.slots, &mut self.encoded_slot)?;
         // Go's sample row contains the handle columns and rebuilds a Handle
         // after collectors merge. This engine has one ordered record-range
         // scan rather than region collectors, so the scan position is an
         // exact monotone handle-order key even for an implicit `_tidb_rowid`.
         // It travels as an internal final Datum and is never a stats slot.
-        row.sampled.push(Datum::Int(self.next_handle_order));
+        let handle_order = self.next_handle_order;
         self.next_handle_order = self.next_handle_order.wrapping_add(1);
-        let slots: Vec<SlotValue<'_>> = row
-            .slots
-            .iter()
-            .map(|slot| SlotValue {
-                encoded_value: &slot.encoded_value,
-                size: slot.size,
-                is_null: slot.is_null,
-            })
-            .collect();
-        self.collector.collect(&ScannedRow {
-            columns: &row.sampled,
-            slots: &slots,
+        self.collector.collect_hashed(&self.slots, || {
+            let mut sampled = Vec::with_capacity(columns.len() + 1);
+            sampled.extend_from_slice(columns);
+            sampled.push(Datum::Int(handle_order));
+            sampled
         });
         Ok(())
     }
@@ -695,7 +709,7 @@ impl<'a> AnalyzeRun<'a> {
         let (scanned_rows, slot_stats, sampled) =
             self.collector.into_parts(|columns| match columns.last() {
                 Some(Datum::Int(order)) => {
-                    Ok::<_, AnalyzeError>(tidb_txnkv::IntHandle::new(*order).into())
+                    Ok::<_, AnalyzeError>(tidb_kv::IntHandle::new(*order).into())
                 }
                 _ => Err(AnalyzeError::Unsupported(
                     "an internal sampled row lost its handle-order key".to_owned(),
@@ -710,6 +724,7 @@ impl<'a> AnalyzeRun<'a> {
             slot_stats,
             sampled,
             1,
+            None,
         )
     }
 
@@ -720,7 +735,8 @@ impl<'a> AnalyzeRun<'a> {
         self,
         collector: RowSampleCollector,
         concurrency: usize,
-        decode_and_build_handle: impl FnMut(&mut Vec<Datum>) -> Result<tidb_txnkv::Handle, AnalyzeError>,
+        mem_tracker: Option<&std::sync::Arc<tidb_memory::Tracker>>,
+        decode_and_build_handle: impl FnMut(&mut Vec<Datum>) -> Result<tidb_kv::Handle, AnalyzeError>,
     ) -> Result<AnalyzedTable, AnalyzeError> {
         let (count, slots, samples) = collector.into_decoded_parts(decode_and_build_handle)?;
         if slots.len() != self.plan.slot_count()
@@ -740,6 +756,7 @@ impl<'a> AnalyzeRun<'a> {
             slots,
             samples,
             concurrency,
+            mem_tracker,
         )
     }
 
@@ -751,17 +768,23 @@ impl<'a> AnalyzeRun<'a> {
         slot_stats: Vec<tidb_stats::row_sample_collector::SlotStats>,
         sampled: Vec<tidb_stats::row_sample_collector::SampledRow>,
         concurrency: usize,
+        mem_tracker: Option<&std::sync::Arc<tidb_memory::Tracker>>,
     ) -> Result<AnalyzedTable, AnalyzeError> {
         // Go `buildSamplingStats`' build half: one `samplingBuildTask` per
         // column, then per index, run by `subBuildWorker`s.
         let column_count = plan.columns.len();
         let total = column_count + plan.indexes.len();
         let build = |slice_pos: usize| -> Result<Option<AnalyzedHistogram>, AnalyzeError> {
-            if slice_pos < column_count {
-                Self::build_column(plan, options, scanned_rows, &slot_stats, &sampled, slice_pos)
+            let mut memory = CollectorMemory::new(mem_tracker);
+            let built = if slice_pos < column_count {
+                Self::build_column(plan, options, scanned_rows, &slot_stats, &sampled, slice_pos, &mut memory)
             } else {
-                Self::build_index(plan, options, scanned_rows, &slot_stats, &sampled, slice_pos - column_count).map(Some)
-            }
+                Self::build_index(plan, options, scanned_rows, &slot_stats, &sampled, slice_pos - column_count, &mut memory)
+                    .map(Some)
+            };
+            // Go `releaseCollectorMemory`, after the build or its error.
+            memory.release_collector();
+            built
         };
         let built = (0..total).map(|_| std::sync::Mutex::new(None)).collect::<Vec<_>>();
         let (task_tx, task_rx) = crossbeam_channel::bounded::<usize>(total.max(1));
@@ -822,11 +845,15 @@ impl<'a> AnalyzeRun<'a> {
         slot_stats: &[tidb_stats::row_sample_collector::SlotStats],
         sampled: &[tidb_stats::row_sample_collector::SampledRow],
         position: usize,
+        memory: &mut CollectorMemory<'_>,
     ) -> Result<Option<AnalyzedHistogram>, AnalyzeError> {
         let column = &plan.columns[position];
         if plan.virtual_columns.contains(&column.id) {
             return Ok(None);
         }
+        // Go: "consume mandatory memory at the beginning, including empty
+        // SampleItems of all sample rows"; 8 is the slice's pointer.
+        memory.consume_collector(sampled.len() as i64 * (8 + EMPTY_SAMPLE_ITEM_SIZE));
         let slot = &slot_stats[position];
         let mut collected = SampleCollector {
             samples: Vec::new(),
@@ -850,6 +877,12 @@ impl<'a> AnalyzeRun<'a> {
                 continue;
             }
             let value = column.stored_value(sampled_value);
+            // Go: a collation key is new bytes (`collator.Key`), charged as
+            // its capacity.
+            if let Cow::Owned(Datum::Bytes(key)) = &value {
+                memory.consume_buffered(key.capacity() as i64);
+            }
+            let value = value.into_owned();
             collected.samples.push(SampleItem {
                 encoded: encode_key_of(&value, &plan.time_zone)?,
                 value,
@@ -863,7 +896,9 @@ impl<'a> AnalyzeRun<'a> {
         if plan.unique_covered[position] {
             built_with.num_topn = 0;
         }
+        memory.flush_buffered();
         let built = build_hist_and_topn(column.id, &collected, built_with, true);
+        memory.consume_final(&built.histogram, built.topn.as_ref());
         Ok(Some(AnalyzedHistogram {
             id: column.id,
             stats_ver: STATS_VERSION_2,
@@ -881,8 +916,12 @@ impl<'a> AnalyzeRun<'a> {
         slot_stats: &[tidb_stats::row_sample_collector::SlotStats],
         sampled: &[tidb_stats::row_sample_collector::SampledRow],
         position: usize,
+        memory: &mut CollectorMemory<'_>,
     ) -> Result<AnalyzedHistogram, AnalyzeError> {
         let index = &plan.indexes[position];
+        // Go: "8 is size of reference, 8 is the size of
+        // `b := make([]byte, 0, 8)`".
+        memory.consume_collector(sampled.len() as i64 * (8 + EMPTY_SAMPLE_ITEM_SIZE + 8));
         let slot = &slot_stats[plan.index_slot(position)];
         let mut collected = SampleCollector {
             samples: Vec::new(),
@@ -896,6 +935,10 @@ impl<'a> AnalyzeRun<'a> {
             let Some(encoded) = plan.index_sample(index, &row.columns)? else {
                 continue;
             };
+            // Go: "We already accounted 8 bytes before the loop started".
+            if encoded.capacity() > 8 {
+                memory.consume_buffered(encoded.capacity() as i64 - 8);
+            }
             collected.samples.push(SampleItem {
                 value: Datum::Bytes(encoded.clone()),
                 encoded,
@@ -909,7 +952,9 @@ impl<'a> AnalyzeRun<'a> {
         if index.single_column_unique {
             built_with.num_topn = 0;
         }
+        memory.flush_buffered();
         let built = build_hist_and_topn(index.id, &collected, built_with, false);
+        memory.consume_final(&built.histogram, built.topn.as_ref());
         Ok(AnalyzedHistogram {
             id: index.id,
             stats_ver: STATS_VERSION_2,
@@ -917,6 +962,80 @@ impl<'a> AnalyzeRun<'a> {
             topn: built.topn,
             fm_sketch: slot.fm_sketch.clone(),
         })
+    }
+}
+
+/// Go `subBuildWorker`'s accounting of one build task on the columns
+/// executor's tracker: the collector's mandatory and buffered bytes
+/// (`collector.MemSize`), released after the build, and the built
+/// histogram's and TopN's bytes, kept.
+struct CollectorMemory<'a> {
+    tracker: Option<&'a std::sync::Arc<tidb_memory::Tracker>>,
+    /// Go `collector.MemSize`.
+    collector_mem_size: i64,
+    /// Go `curBufferedMemSize`: charges not yet sent to the tracker.
+    cur_buffered: i64,
+    /// Go `totalBuffered`: bytes that become part of `collector.MemSize`.
+    total_buffered: i64,
+}
+
+impl<'a> CollectorMemory<'a> {
+    fn new(tracker: Option<&'a std::sync::Arc<tidb_memory::Tracker>>) -> Self {
+        Self { tracker, collector_mem_size: 0, cur_buffered: 0, total_buffered: 0 }
+    }
+
+    fn consume_collector(&mut self, bytes: i64) {
+        self.collector_mem_size = bytes;
+        if let Some(tracker) = self.tracker {
+            let _ = tracker.consume(bytes);
+        }
+    }
+
+    /// Go `consumeBuffered`.
+    fn consume_buffered(&mut self, bytes: i64) {
+        self.total_buffered += bytes;
+        if let Some(tracker) = self.tracker {
+            let _ = tracker.buffered_consume(&mut self.cur_buffered, bytes);
+        }
+    }
+
+    /// Go `flushBuffered(&collectorMemSize)`.
+    fn flush_buffered(&mut self) {
+        if self.cur_buffered != 0 {
+            if let Some(tracker) = self.tracker {
+                let _ = tracker.consume(self.cur_buffered);
+            }
+            self.cur_buffered = 0;
+        }
+        self.collector_mem_size += self.total_buffered;
+        self.total_buffered = 0;
+    }
+
+    /// Go `finalMemSize := hist.MemoryUsage() + topn.MemoryUsage()`.
+    fn consume_final(&self, histogram: &Histogram, topn: Option<&TopN>) {
+        if let Some(tracker) = self.tracker {
+            let final_mem_size = histogram.memory_usage() + topn.map_or(0, |topn| topn.memory_usage() as i64);
+            let _ = tracker.consume(final_mem_size);
+        }
+    }
+
+    /// Go `releaseCollectorMemory`.
+    fn release_collector(&mut self) {
+        let Some(tracker) = self.tracker else {
+            return;
+        };
+        let collector_mem_size = self.collector_mem_size;
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/executor/analyzeSamplingBuildBeforeReleaseCollectorMemory",
+            &mut (collector_mem_size, tracker.bytes_consumed()),
+        );
+        debug_assert!(collector_mem_size >= 0, "collector memory size should be non-negative");
+        tracker.release(collector_mem_size);
+        self.collector_mem_size = 0;
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/executor/analyzeSamplingBuildAfterReleaseCollectorMemory",
+            &mut (collector_mem_size, tracker.bytes_consumed()),
+        );
     }
 }
 
@@ -988,6 +1107,77 @@ mod tests {
     }
 
     #[test]
+    fn analyze_sizes_use_original_bytes_before_collation() {
+        let values = [
+            Datum::new_string_datum("A        "),
+            Datum::Bytes(vec![0xff; 128]),
+            Datum::Json(tidb_datatype::BinaryJSON::parse(r#"{"key":[1,2]}"#).unwrap()),
+            Datum::VectorFloat32(tidb_datatype::VectorFloat32::must_create(vec![1.0, -2.0])),
+        ];
+        let columns = [
+            FieldTypeCode::VarString,
+            FieldTypeCode::Blob,
+            FieldTypeCode::Json,
+            FieldTypeCode::VectorFloat32,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(position, code)| AnalyzedColumn {
+            id: position as i64 + 1,
+            name: format!("c{position}"),
+            field_type: FieldType::new(code),
+            absent_value: Datum::Null,
+            collation: (position == 0).then_some(Collation::Utf8Mb4GeneralCi),
+        })
+        .collect();
+        let plan = AnalyzePlan::new(columns, Vec::new(), "t").unwrap();
+        let mut slots = Vec::new();
+        let mut encoded = Vec::new();
+        plan.prepare_slots(&values, &mut slots, &mut encoded).unwrap();
+
+        for (position, (slot, value)) in slots.iter().zip(&values).enumerate() {
+            let original = encode_value(std::slice::from_ref(value)).unwrap();
+            assert_eq!(slot.size, original.len() as i64 - 1);
+            let keyed = plan.columns[position].stored_value(value);
+            let keyed_bytes = encode_value(std::slice::from_ref(keyed.as_ref())).unwrap();
+            assert_eq!(slot.hash, tidb_stats::hash_bytes(&keyed_bytes).h1);
+            if position == 0 {
+                assert_ne!(slot.size, keyed_bytes.len() as i64 - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn analyze_failed_row_does_not_commit_any_slots() {
+        let mut columns = one_int_column_plan().columns;
+        let mut second = columns[0].clone();
+        second.id = 2;
+        columns.push(second);
+        let plan = AnalyzePlan::new(columns, Vec::new(), "t").unwrap();
+        let mut run = AnalyzeRun::start(
+            &plan,
+            &AnalyzeOptions {
+                sample_rate: Some(1.0),
+                ..AnalyzeOptions::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        let rejected = [Datum::Int(50), Datum::Raw(vec![0xff])];
+        assert!(matches!(run.push(&rejected), Err(AnalyzeError::Encode(_))));
+        assert_eq!(run.next_handle_order, 0);
+
+        let accepted = [Datum::Null, Datum::Int(30)];
+        run.push(&accepted).unwrap();
+        let result = run.finish().unwrap();
+        assert_eq!((result.scanned_rows, result.sampled_rows), (1, 1));
+        assert_eq!(result.columns[0].histogram.null_count, 1);
+        assert_eq!(result.columns[0].fm_sketch.as_ref().unwrap().ndv(), 0);
+        assert_eq!(result.columns[1].fm_sketch.as_ref().unwrap().ndv(), 1);
+    }
+
+    #[test]
     fn stats_ndv_batch_unique_columns_and_indexes_use_non_null_count() {
         for unique in [false, true] {
             let mut plan = one_int_column_plan();
@@ -1016,6 +1206,7 @@ mod tests {
                     slots,
                     Vec::new(),
                     1,
+                    None,
                 )
                 .unwrap();
                 let expected = if unique {
@@ -1064,7 +1255,7 @@ mod tests {
         };
         let run = AnalyzeRun::start(&plan, &options, Some(100)).unwrap();
         let built = run
-            .finish_collector(collector, 2, |row| {
+            .finish_collector(collector, 2, None, |row| {
                 for datum in row.iter_mut() {
                     let Datum::Bytes(bytes) = datum else {
                         panic!("expected encoded sample")
@@ -1078,7 +1269,7 @@ mod tests {
                 let Datum::Int(handle) = row[1] else {
                     panic!("expected handle")
                 };
-                Ok(tidb_txnkv::IntHandle::new(handle).into())
+                Ok(tidb_kv::IntHandle::new(handle).into())
             })
             .unwrap();
         assert_eq!(built.scanned_rows, 100);

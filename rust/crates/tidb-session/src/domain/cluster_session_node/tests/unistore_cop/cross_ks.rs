@@ -642,7 +642,7 @@ fn test_manager_etcd() {
         },
     );
     let unblock = Unblock(blocked);
-    let state_ctx = tidb_timeutil::SleepContext::background();
+    let state_ctx = tidb_gocontext::Context::background();
     runtime
         .ddl_client
         .server_state

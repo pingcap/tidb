@@ -23,6 +23,10 @@
 //! the cluster node's PD-backed provider and the in-process catalog's
 //! PD-less store.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
@@ -164,7 +168,7 @@ pub async fn load_record_region_stats(
     timeout: Duration,
 ) -> Result<RegionCountStats, String> {
     let start = tidb_tablecodec::table_key::gen_table_record_prefix(table_id);
-    let end = tidb_txnkv::Key::from_bytes(start.clone()).prefix_next();
+    let end = tidb_kv::Key::from_bytes(start.clone()).prefix_next();
     let mut encoded_start = Vec::new();
     let mut encoded_end = Vec::new();
     tidb_codec::encode_bytes(&mut encoded_start, &start);

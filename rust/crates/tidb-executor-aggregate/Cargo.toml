@@ -24,6 +24,8 @@ tidb-executor-aggfuncs = { path = "../tidb-executor-aggfuncs" }
 tidb-executor-internal-exec = { path = "../tidb-executor-internal-exec" }
 tidb-executor-internal-vecgroupchecker = { path = "../tidb-executor-internal-vecgroupchecker" }
 tidb-expr = { path = "../tidb-expr" }
+tidb-failpoint = { path = "../tidb-failpoint" }
+tidb-go-rand = { path = "../tidb-go-rand" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-memory = { path = "../tidb-memory" }
@@ -33,3 +35,8 @@ tidb-set = { path = "../tidb-set" }
 tidb-spill-storage = { path = "../tidb-spill-storage" }
 tidb-tracing = { path = "../tidb-tracing" }
 
+[dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-expression-aggregation = { path = "../tidb-expression-aggregation" }
+tidb-vardef = { path = "../tidb-vardef" }

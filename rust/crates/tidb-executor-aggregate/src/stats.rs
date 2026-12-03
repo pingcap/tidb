@@ -18,7 +18,7 @@
 
 use std::any::Any;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tidb_model::go_duration::format_go_duration;
@@ -87,8 +87,8 @@ pub struct HashAggRuntimeStats {
     partial_wall_time: AtomicI64,
     final_concurrency: usize,
     final_wall_time: AtomicI64,
-    partial_stats: Mutex<Vec<Arc<AggWorkerStat>>>,
-    final_stats: Mutex<Vec<Arc<AggWorkerStat>>>,
+    partial_stats: Vec<Arc<AggWorkerStat>>,
+    final_stats: Vec<Arc<AggWorkerStat>>,
 }
 
 impl HashAggRuntimeStats {
@@ -104,23 +104,17 @@ impl HashAggRuntimeStats {
 
     /// Go `e.stats.PartialStats = append(..., w.stats)` for a new worker.
     #[must_use]
-    pub fn partial_worker(&self) -> Arc<AggWorkerStat> {
+    pub fn partial_worker(&mut self) -> Arc<AggWorkerStat> {
         let stat = Arc::new(AggWorkerStat::default());
-        self.partial_stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Arc::clone(&stat));
+        self.partial_stats.push(Arc::clone(&stat));
         stat
     }
 
     /// Go `e.stats.FinalStats = append(..., w.stats)` for a new worker.
     #[must_use]
-    pub fn final_worker(&self) -> Arc<AggWorkerStat> {
+    pub fn final_worker(&mut self) -> Arc<AggWorkerStat> {
         let stat = Arc::new(AggWorkerStat::default());
-        self.final_stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Arc::clone(&stat));
+        self.final_stats.push(Arc::clone(&stat));
         stat
     }
 
@@ -139,14 +133,7 @@ impl HashAggRuntimeStats {
     /// The stats as Close registers them.
     #[must_use]
     pub fn snapshot(&self) -> HashAggRuntimeStatsSnapshot {
-        let collect = |stats: &Mutex<Vec<Arc<AggWorkerStat>>>| {
-            stats
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .map(|stat| stat.snapshot())
-                .collect()
-        };
+        let collect = |stats: &[Arc<AggWorkerStat>]| stats.iter().map(|stat| stat.snapshot()).collect();
         HashAggRuntimeStatsSnapshot {
             partial_concurrency: self.partial_concurrency,
             partial_wall_time: self.partial_wall_time.load(Ordering::Relaxed),

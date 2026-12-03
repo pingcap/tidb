@@ -24,7 +24,7 @@
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use std::borrow::Cow;
 
-use tidb_ast::{DmlStmt, Hint, SessionStmt, Stmt, Visitable, Visitor};
+use tidb_ast::{DmlStmt, SessionStmt, Stmt, Visitable, Visitor};
 use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
 use tidb_hack::{GoCaseCompare, GoToLower};
@@ -222,10 +222,21 @@ impl Session {
     pub fn statement_resource_group<'a>(&'a self, stmt: &Stmt) -> Cow<'a, str> {
         let stmt_hints = parse_statement_hints_without_catalog(stmt, &self.vars.current_db);
         if stmt_hints.has_resource_group && self.resource_group_hint_rejection().is_none() {
-            Cow::Owned(stmt_hints.resource_group)
-        } else {
-            Cow::Borrowed(&self.vars.resource_group)
+            // Go `ExecuteStmt`: a hinted group that does not exist falls back
+            // to the session's own group before the statement runs.
+            let hinted = stmt_hints.resource_group.go_to_lower();
+            if self.resource_group_exists(&hinted) {
+                return Cow::Owned(hinted);
+            }
         }
+        Cow::Borrowed(&self.vars.resource_group)
+    }
+
+    fn resource_group_exists(&self, name: &str) -> bool {
+        name == self.vars.resource_group
+            || self
+                .lock_catalog()
+                .is_ok_and(|catalog| catalog.resource_group(name).is_some())
     }
 
     fn resource_group_hint_rejection(&self) -> Option<ResourceGroupHintRejection> {
@@ -241,11 +252,27 @@ impl Session {
         .then_some(ResourceGroupHintRejection::AccessDenied)
     }
 
+    /// Whether this statement moves an open transaction to its group: see
+    /// the field of the same name.
+    pub(crate) fn statement_retargets_txn_resource_group(&self) -> bool {
+        self.statement_retargets_txn_resource_group
+    }
+
+    /// A statement boundary: the previous statement's hint or rebind no
+    /// longer moves the transaction.
+    pub(crate) fn reset_statement_retargets_txn_resource_group(&mut self) {
+        self.statement_retargets_txn_resource_group = false;
+    }
+
     /// Resets Go `StmtCtx.ResourceGroupName` for one statement before its
     /// snapshot, transaction, planner, or executor is opened, and publishes
     /// it as the process list's `RESOURCE_GROUP` (Go `SetProcessInfo` reads
     /// the statement's group, hint included).
     pub(crate) fn activate_statement_resource_group(&mut self, stmt: &Stmt) {
+        self.statement_retargets_txn_resource_group = false;
+        // Go `executeStmtImpl` rebinds a dropped group after
+        // `ResetContextOfStmt`, before the statement compiles.
+        self.rebind_dropped_resource_group();
         self.resolve_statement_resource_group(stmt);
         self.publish_statement_resource_group();
     }
@@ -293,14 +320,13 @@ impl Session {
             None => {}
         }
 
+        // Go `optimize.go` moves an open transaction to the hinted group, and
+        // `ExecuteStmt` back to the session's when the group is unknown.
+        self.statement_retargets_txn_resource_group = true;
         let hinted = stmt_hints.resource_group.go_to_lower();
         // Go `ExecuteStmt`: a hinted group that does not exist falls back
         // to the session's own group (Go only logs it).
-        let exists = hinted == self.vars.resource_group
-            || self
-                .lock_catalog()
-                .is_ok_and(|catalog| catalog.resource_group(&hinted).is_some());
-        if exists {
+        if self.resource_group_exists(&hinted) {
             self.active_resource_group = hinted;
         }
     }
@@ -785,7 +811,7 @@ impl Session {
             let original_value = value.clone();
             match self.vars.set_system(&name, value) {
                 Ok(_) => {
-                    // Go `StmtCtx.AddSetVarHintRestore` stores the value that
+                    // Go `StatementContext.AddSetVarHintRestore` stores the value that
                     // preceded the FIRST overlay for a name. This matters when
                     // the query and its matched binding both carry SET_VAR for
                     // the same variable: restoring the binding-time snapshot
@@ -894,13 +920,13 @@ impl Session {
 /// SQL bindings may replace a statement's hints later in optimization; that
 /// producer belongs to `pkg/bindinfo` and is deliberately not folded into
 /// this direct-AST helper.
-pub(crate) fn statement_hints(stmt: &Stmt) -> Option<&[Hint]> {
+pub(crate) fn statement_hints(stmt: &Stmt) -> Option<&tidb_ast::HintList> {
     match stmt {
         Stmt::Query(query) => match &**query {
             tidb_ast::QueryStmt::Select(select) => Some(&select.hints),
             tidb_ast::QueryStmt::SetOpr(set_opr) => set_opr.terms.first().and_then(|term| {
                 if let tidb_ast::SetOprTermBody::Select(select) = &term.body {
-                    Some(select.hints.as_slice())
+                    Some(&select.hints)
                 } else {
                     None
                 }
@@ -949,7 +975,8 @@ pub(crate) fn parse_statement_hints_without_catalog(
     stmt: &Stmt,
     current_database: &str,
 ) -> tidb_hint::StmtHints {
-    let hints = statement_hints(stmt).unwrap_or_default();
+    let empty = tidb_ast::HintList::default();
+    let hints = statement_hints(stmt).unwrap_or(&empty);
     let mut set_var_checker = set_var_hint_checker;
     let mut hypo_index_checker = |_database: &str, _table: &str, _column: &str| {
         Err("hypothetical-index metadata is unavailable in this hint consumer".to_owned())
@@ -964,7 +991,7 @@ pub(crate) fn parse_statement_hints_without_catalog(
     .0
 }
 
-fn dml_hints(dml: &DmlStmt) -> Option<&[Hint]> {
+fn dml_hints(dml: &DmlStmt) -> Option<&tidb_ast::HintList> {
     match dml {
         DmlStmt::Insert(insert) => Some(&insert.hints),
         DmlStmt::Update(update) => Some(&update.hints),

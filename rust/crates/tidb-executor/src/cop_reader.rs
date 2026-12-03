@@ -22,7 +22,7 @@
 //! [`crate::dag_request`] lowers the scan, the Selection and the cap into a
 //! `DAGRequest`; `tidb-distsql` owns ranges, region
 //! tasks, dispatch, retry and response decoding; the client below
-//! ([`tidb_txnkv::Client`], Go `kv.Storage.GetClient()`) carries the encoded
+//! ([`tidb_kv::Client`], Go `kv.Storage.GetClient()`) carries the encoded
 //! request onto the wire.
 //!
 //! # The two properties that make it safe
@@ -50,7 +50,9 @@
 
 use std::sync::Arc;
 
-use tidb_datatype::{FieldType, FieldTypeCode};
+use prost::{Message, bytes::Bytes};
+
+use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_distsql::DistSqlContext;
 use tidb_distsql::ExecutorKind;
 use tidb_distsql::ExecutorShape;
@@ -59,10 +61,9 @@ use tidb_distsql::RequestBuilder;
 use tidb_distsql::RequestEnvelope;
 use tidb_distsql::SelectInput;
 use tidb_distsql::select_response::SelectResponseIter;
-use tidb_txnkv::CancelHandle;
+use tidb_kv::{CancelHandle, PartitionedKeyRanges};
 use tidb_context::WarningCollector;
 use tidb_planner_core_operator_logicalop::tikv_scan_spec::ScanColumnInfo;
-use tidb_txnkv::KeyRange;
 
 use tidb_distsql::remote_scan::PushdownScanColumn;
 use tidb_kv::storage::StorageError;
@@ -115,24 +116,22 @@ const NOT_NULL_FLAG: i32 = 1;
 const PRI_KEY_FLAG: i32 = 2;
 /// The statement's side of a read's plan (what Go `SetFromSessionVars` and
 /// the reader's context give every request), around `dag`; the read's own
-/// ranges, order and result types are left empty.
-fn statement_scan_plan(
+/// order and result types are left empty.
+fn statement_scan_plan<'a>(
     statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-    dag: tidb_proto::tipb::DagRequest,
-    envelope: RequestEnvelope,
-) -> RemoteScanPlan {
+    dag: TableReadDag<'a>,
+    key_ranges: Arc<PartitionedKeyRanges>,
+) -> RemoteScanPlan<'a> {
     RemoteScanPlan {
         cancellation: statement.memory.coprocessor_request_cancellation(),
         rpc_interceptor: statement.rpc_interceptor.clone(),
         kv_context: statement
             .kv_context
             .as_ref()
-            .map(tidb_txnkv::StatementKvContextCell::get)
+            .map(tidb_kv::StatementKvContextCell::get)
             .unwrap_or_default(),
         dag,
-        envelope,
-        key_ranges: Vec::new(),
-        key_range_hints: Vec::new(),
+        key_ranges,
         snapshot_ts: 0,
         keep_order: false,
         allow_unordered: false,
@@ -167,6 +166,8 @@ fn statement_scan_plan(
         memory_tracker: None,
         session_mem_tracker: Arc::clone(statement.memory.session_tracker()),
         enabled_rate_limit_action: statement.enabled_rate_limit_action,
+        connection_id: 0,
+        connection_alias: String::new(),
         tidb: None,
         tiflash: None,
     }
@@ -174,19 +175,15 @@ fn statement_scan_plan(
 
 /// What a `kv.TiFlash` table read adds to its request (Go
 /// `TableReaderExecutor.buildKVReq` / `buildKVReqForPartitionTableScan`).
-pub(crate) struct TableRead {
+pub(crate) struct TableRead<D = tidb_proto::tipb::DagRequest> {
     /// Go `kv.Request.StoreType`.
     pub store_type: tidb_kv::store_type::StoreType,
     /// Go `dagPB`.
-    pub dag: tidb_proto::tipb::DagRequest,
-    /// Go `SetHandleRanges` / `SetKeyRanges`' ranges; empty for a partition
-    /// table scan.
-    pub key_ranges: Vec<KeyRange>,
-    /// Go `SetTableHandles`' row-count hints, aligned with `key_ranges`;
-    /// empty for a request over ranges.
-    pub key_range_hints: Vec<usize>,
+    pub dag: D,
+    /// Go `kv.Request.KeyRanges`, including any aligned row-count hints.
+    pub key_ranges: Arc<PartitionedKeyRanges>,
     /// Go `SetPartitionIDAndRanges`.
-    pub partition_id_and_ranges: Vec<tidb_txnkv::PartitionIdAndRanges>,
+    pub partition_id_and_ranges: Vec<tidb_kv::PartitionIdAndRanges>,
     /// Go `SetAllowBatchCop(e.batchCop)`.
     pub batch_cop: bool,
     /// Go `SetFromInfoSchema`'s `SchemaVar`.
@@ -214,18 +211,93 @@ pub(crate) struct TableRead {
     pub tidb_server_id: Option<u64>,
 }
 
+pub(crate) struct PreparedTableReadDag {
+    data: Bytes,
+    envelope: RequestEnvelope,
+}
+
+impl PreparedTableReadDag {
+    /// Encodes the plan shared by all key-range requests in one reader open.
+    pub(crate) fn new(dag: &tidb_proto::tipb::DagRequest) -> Result<Self, String> {
+        scan_result(|| {
+            Ok(Self {
+                data: dag.encode_to_vec().into(),
+                envelope: dag_envelope(dag),
+            })
+        })
+    }
+
+    /// Encodes a plan whose generated fields also describe its request envelope.
+    pub(crate) fn from_encoder(
+        dag: tidb_proto::tipb::DagRequest,
+        encode: impl FnOnce(tidb_proto::tipb::DagRequest) -> Vec<u8>,
+    ) -> Result<Self, String> {
+        scan_result(|| {
+            let envelope = dag_envelope(&dag);
+            let data = encode(dag).into();
+            Ok(Self { data, envelope })
+        })
+    }
+}
+
+pub(crate) enum TableReadDag<'a> {
+    Protobuf(tidb_proto::tipb::DagRequest),
+    Prepared(&'a PreparedTableReadDag),
+    /// Go `SetDAGRequestWithRowCountUpperBound`: the DAG over key ranges
+    /// proven to return at most this many rows.
+    WithRowCountUpperBound(Box<TableReadDag<'a>>, u64),
+}
+
+impl From<tidb_proto::tipb::DagRequest> for TableReadDag<'_> {
+    fn from(dag: tidb_proto::tipb::DagRequest) -> Self {
+        Self::Protobuf(dag)
+    }
+}
+
+impl TableReadDag<'_> {
+    /// Go `SetDAGRequestWithRowCountUpperBound` in place of `SetDAGRequest`
+    /// when `bound` is set.
+    pub(crate) fn with_row_count_upper_bound(self, bound: Option<u64>) -> Self {
+        match bound {
+            Some(bound) => Self::WithRowCountUpperBound(Box::new(self), bound),
+            None => self,
+        }
+    }
+
+    fn attach(self, builder: &mut RequestBuilder) {
+        match self {
+            Self::Protobuf(dag) => {
+                builder.set_dag_request(dag_envelope(&dag), dag.encode_to_vec());
+            }
+            Self::Prepared(dag) => {
+                builder.set_dag_request_bytes(&dag.envelope, dag.data.clone());
+            }
+            Self::WithRowCountUpperBound(dag, bound) => match *dag {
+                Self::Protobuf(dag) => {
+                    builder.set_dag_request_bytes_with_row_count_upper_bound(
+                        &dag_envelope(&dag),
+                        dag.encode_to_vec().into(),
+                        bound,
+                    );
+                }
+                Self::Prepared(dag) => {
+                    builder.set_dag_request_bytes_with_row_count_upper_bound(&dag.envelope, dag.data.clone(), bound);
+                }
+                Self::WithRowCountUpperBound(..) => unreachable!("a row count bound is set once"),
+            },
+        }
+    }
+}
+
 /// Go `TableReaderExecutor.SelectResult`: the request through `client` (a
 /// `kv.TiFlash` batch request goes to `CopClient.sendBatch`).
-pub(crate) fn open_table_read(
-    client: &dyn tidb_txnkv::Client,
+pub(crate) fn open_table_read<'a>(
+    client: &dyn tidb_kv::Client,
     statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-    read: TableRead,
+    read: TableRead<impl Into<TableReadDag<'a>>>,
 ) -> Result<SelectResponseIter, String> {
     let memory_tracker = read.mem_tracker;
-    let envelope = dag_envelope(&read.dag);
     let plan = RemoteScanPlan {
-        key_ranges: read.key_ranges,
-        key_range_hints: read.key_range_hints,
         snapshot_ts: read.start_ts,
         paging: read.paging,
         keep_order: read.keep_order,
@@ -245,10 +317,10 @@ pub(crate) fn open_table_read(
             partition_id_and_ranges: read.partition_id_and_ranges,
             batch_cop: read.batch_cop,
             schema_version: read.schema_version,
-            connection_id: read.connection_id,
-            connection_alias: read.connection_alias,
         }),
-        ..statement_scan_plan(statement, read.dag, envelope)
+        connection_id: read.connection_id,
+        connection_alias: read.connection_alias,
+        ..statement_scan_plan(statement, read.dag.into(), read.key_ranges)
     };
     scan_result(|| open_scan(client, plan))
 }
@@ -283,33 +355,25 @@ struct TiDbRequest {
 
 /// The `kv.TiFlash` side of a request.
 struct TiFlashRequest {
-    partition_id_and_ranges: Vec<tidb_txnkv::PartitionIdAndRanges>,
+    partition_id_and_ranges: Vec<tidb_kv::PartitionIdAndRanges>,
     batch_cop: bool,
     schema_version: i64,
-    connection_id: u64,
-    connection_alias: String,
 }
 
 /// Everything needed to open one response on the query worker.
-struct RemoteScanPlan {
+struct RemoteScanPlan<'a> {
     cancellation: Arc<CancelHandle>,
-    rpc_interceptor: tidb_txnkv::RpcInterceptorOption,
+    rpc_interceptor: tidb_kv::RpcInterceptorOption,
     /// The issuing statement's ctx values: its `RUDetails` and its
     /// `StmtCtx.GetResourceGroupTagger`.
-    kv_context: tidb_txnkv::StatementKvContext,
-    dag: tidb_proto::tipb::DagRequest,
-    /// The executor shapes the request builder reads for concurrency, which
-    /// must match the DAG's own executor list.
-    envelope: RequestEnvelope,
+    kv_context: tidb_kv::StatementKvContext,
+    dag: TableReadDag<'a>,
     /// The record intervals to read, ascending by encoded key. A whole-table
     /// scan is one; a `TableRangeScan` over a clustered handle is one per
     /// handle range, and the coprocessor request carries them all. Go's
     /// `SetTableHandles` can intentionally supply equal point intervals for
     /// duplicate index entries, so this list is not universally disjoint.
-    key_ranges: Vec<KeyRange>,
-    /// Go `RequestBuilder.SetTableHandles` row-count hints, aligned with
-    /// `key_ranges`; empty for scans without grouped handle cardinalities.
-    key_range_hints: Vec<usize>,
+    key_ranges: Arc<PartitionedKeyRanges>,
     snapshot_ts: u64,
     /// Whether region tasks and the response stream must preserve key order.
     keep_order: bool,
@@ -334,9 +398,9 @@ struct RemoteScanPlan {
     /// Go `StmtCtx.ResourceGroupName` for this request.
     resource_group_name: String,
     /// Go `DistSQLContext`'s request source for this request.
-    request_source: tidb_txnkv::RequestSource,
+    request_source: tidb_kv::RequestSource,
     /// Go `SessionVars.GetReplicaRead()` for this request.
-    replica_read: tidb_txnkv::ReplicaReadType,
+    replica_read: tidb_kv::ReplicaReadType,
     read_replica_scope: String,
     is_staleness: bool,
     rc_check_ts: bool,
@@ -354,9 +418,9 @@ struct RemoteScanPlan {
     store_batch_size: u64,
     /// Query-scoped per-store limiter shared by all region tasks for this
     /// statement.
-    query_cop_store_limiter: Option<Arc<tidb_txnkv::QueryCopStoreLimiter>>,
+    query_cop_store_limiter: Option<Arc<tidb_kv::QueryCopStoreLimiter>>,
     /// Go `StmtCtx.RunawayChecker` for this request.
-    runaway_checker: Option<Arc<dyn tidb_txnkv::RunawayChecker>>,
+    runaway_checker: Option<Arc<dyn tidb_kv::RunawayChecker>>,
     /// The statement's warning sink. It is an `Arc` handler, so warnings
     /// appended while the query worker decodes land in the buffer
     /// `SHOW WARNINGS` reads.
@@ -374,6 +438,10 @@ struct RemoteScanPlan {
     keys_read: crate::KeysReadBudget,
     /// The statement's consumer of per-response execution details.
     cop_response_sink: Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
+    /// Go `RequestBuilder.SetConnIDAndConnAlias`, which every reader calls,
+    /// whatever its store.
+    connection_id: u64,
+    connection_alias: String,
     /// Set for a read of the `kv.TiFlash` store.
     tidb: Option<TiDbRequest>,
     tiflash: Option<TiFlashRequest>,
@@ -394,16 +462,16 @@ fn scan_result<T>(task: impl FnOnce() -> Result<T, String>) -> Result<T, String>
 /// Go executor.newClosestReadAdjuster. The number of tasks is known only
 /// after region splitting; paging/retries retain the resulting request.
 fn closest_read_adjuster(
-    mode: tidb_txnkv::ReplicaReadType,
+    mode: tidb_kv::ReplicaReadType,
     bytes: f64,
     threshold: i64,
     zone: String,
-) -> Option<Arc<dyn tidb_txnkv::CoprocessorRequestAdjuster>> {
-    if mode != tidb_txnkv::ReplicaReadType::ClosestAdaptive {
+) -> Option<Arc<dyn tidb_kv::CoprocessorRequestAdjuster>> {
+    if mode != tidb_kv::ReplicaReadType::ClosestAdaptive {
         return None;
     }
     Some(Arc::new(
-        move |request: &mut tidb_txnkv::Request, count: usize| {
+        move |request: &mut tidb_kv::Request, count: usize| {
             let per_task = bytes / count as f64;
             // Go amd64 converts non-finite/out-of-range float64 to MinInt64.
             let estimate = if !per_task.is_finite() || per_task >= 9_223_372_036_854_775_808.0 {
@@ -412,13 +480,13 @@ fn closest_read_adjuster(
                 per_task as i64
             };
             if estimate >= threshold {
-                request.match_store_labels.push(tidb_txnkv::StoreLabel {
+                request.match_store_labels.push(tidb_kv::StoreLabel {
                     key: "zone".to_owned(),
                     value: zone.clone(),
                 });
                 true
             } else {
-                request.replica_read = tidb_txnkv::ReplicaReadType::Leader;
+                request.replica_read = tidb_kv::ReplicaReadType::Leader;
                 false
             }
         },
@@ -426,11 +494,9 @@ fn closest_read_adjuster(
 }
 
 fn open_scan(
-    client: &dyn tidb_txnkv::Client,
-    plan: RemoteScanPlan,
+    client: &dyn tidb_kv::Client,
+    plan: RemoteScanPlan<'_>,
 ) -> Result<SelectResponseIter, String> {
-    use prost::Message;
-
     let cancellation = plan.cancellation;
     let cop_response_sink = plan.cop_response_sink.clone();
     let memory_tracker = plan.memory_tracker.clone();
@@ -487,17 +553,10 @@ fn open_scan(
         plan.read_policy.closest_read_threshold,
         tidb_config::config_tree::config::get_txn_scope_from_config(),
     ));
-    // Go's `RequestBuilder.SetTableHandles` preserves one row-count hint per
-    // grouped range. Keep the ordinary no-hint path for full/table scans and
-    // refuse misaligned metadata rather than attaching a hint to the wrong
-    // region task.
-    if !plan.key_range_hints.is_empty() && plan.key_range_hints.len() == plan.key_ranges.len() {
-        builder.set_key_ranges_with_hints(plan.key_ranges, plan.key_range_hints);
-    } else {
-        builder.set_non_partitioned_key_ranges(plan.key_ranges);
-    }
+    builder.set_key_ranges(plan.key_ranges);
+    builder.set_connection(plan.connection_id, plan.connection_alias);
     if let Some(tidb) = plan.tidb {
-        builder.set_store_type(tidb_txnkv::StoreType::TiDb);
+        builder.set_store_type(tidb_kv::StoreType::TiDb);
         if let Some(server_id) = tidb.server_id {
             builder.set_tidb_server_id(server_id);
         }
@@ -505,10 +564,9 @@ fn open_scan(
     let is_tiflash = plan.tiflash.is_some();
     if let Some(tiflash) = plan.tiflash {
         builder
-            .set_store_type(tidb_txnkv::StoreType::TiFlash)
+            .set_store_type(tidb_kv::StoreType::TiFlash)
             .set_allow_batch_cop(tiflash.batch_cop)
             .set_schema_version(tiflash.schema_version)
-            .set_connection(tiflash.connection_id, tiflash.connection_alias)
             .set_partition_id_and_ranges(tiflash.partition_id_and_ranges);
     }
     builder
@@ -516,8 +574,16 @@ fn open_scan(
         .set_keep_order(plan.keep_order)
         .set_allow_unordered_response(plan.allow_unordered)
         .set_desc(plan.desc)
-        .set_mem_tracker(memory_tracker.clone())
-        .set_dag_request(plan.envelope, plan.dag.encode_to_vec());
+        .set_mem_tracker(memory_tracker.clone());
+    plan.dag.attach(&mut builder);
+    // Go `distsql.Select`: force the CopLiteWorker to be used (0) or not (1)
+    // for testing purposes.
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/distsql/TryCopLiteWorker", |val| {
+        let n = val
+            .as_int()
+            .unwrap_or_else(|| panic!("TryCopLiteWorker: expected int, got {val:?}"));
+        plan.cop_lite_worker.store(n != 0, std::sync::atomic::Ordering::SeqCst);
+    });
     let request = builder
         .build_transport_request(Arc::clone(&cancellation))
         .map_err(|error| format!("{error:?}"))?
@@ -529,7 +595,7 @@ fn open_scan(
     // option.AppendWarning = dctx.AppendWarning }`.
     let request = if is_tiflash {
         let warnings = plan.warnings.clone();
-        request.with_append_warning(tidb_txnkv::AppendWarning(Arc::new(move |warning| {
+        request.with_append_warning(tidb_kv::AppendWarning(Arc::new(move |warning| {
             warnings.append_warning(warning);
         })))
     } else {
@@ -572,7 +638,61 @@ pub(crate) fn select_response_error(error: tidb_copr::response_channel::Response
 /// Go `util.ColumnToProto`: the coprocessor descriptor of one scanned column,
 /// or `None` for a type with no stable TiPB interpretation.
 pub fn column_to_proto(column: &PushdownScanColumn) -> Option<ScanColumnInfo> {
-    let code = column.field_type.code();
+    column_parts_to_proto(
+        column.id,
+        &column.field_type,
+        column.is_handle,
+        column.origin_default.as_ref(),
+    )
+}
+
+#[inline]
+pub(crate) fn column_parts_to_proto(
+    column_id: i64,
+    field_type: &FieldType,
+    is_handle: bool,
+    origin_default: Option<&Datum>,
+) -> Option<ScanColumnInfo> {
+    let fields = column_proto_scalars(column_id, field_type, is_handle)?;
+    // Go `util.ColumnToProto`: the origin default fills rows written
+    // before the column existed.
+    let default_val = match origin_default {
+        Some(datum) => Some(tidb_codec::encode_value_as_bytes_in_timezone(&chrono::Utc, datum).ok()?),
+        None => None,
+    };
+    Some(ScanColumnInfo {
+        column_id: fields.column_id,
+        tp: fields.tp,
+        collation: fields.collation,
+        column_len: fields.column_len,
+        decimal: fields.decimal,
+        flag: fields.flag,
+        elems: field_type.elems().into(),
+        pk_handle: fields.pk_handle,
+        default_val,
+        array: fields.array,
+    })
+}
+
+/// Validated metadata shared by both column descriptor encoders.
+pub(crate) struct ColumnProtoScalars {
+    pub(crate) column_id: i64,
+    pub(crate) tp: i32,
+    pub(crate) collation: i32,
+    pub(crate) column_len: i32,
+    pub(crate) decimal: i32,
+    pub(crate) flag: i32,
+    pub(crate) pk_handle: bool,
+    pub(crate) array: bool,
+}
+
+#[inline]
+pub(crate) fn column_proto_scalars(
+    column_id: i64,
+    field_type: &FieldType,
+    is_handle: bool,
+) -> Option<ColumnProtoScalars> {
+    let code = field_type.code();
     // `FieldTypeCode::Unknown` and `Unspecified` have no stable TiPB
     // interpretation. Every named code below is accepted by Go's
     // `ColumnToProto`, including the integer, temporal, floating-point,
@@ -586,10 +706,10 @@ pub fn column_to_proto(column: &PushdownScanColumn) -> Option<ScanColumnInfo> {
     // `GEOMETRY`) at `-1`, and very wide lengths such as JSON's max width also
     // narrow to `-1` in the protobuf field.  Preserve that metadata instead
     // of treating it as an unsupported column.
-    let column_len = column.field_type.flen() as i32;
-    let decimal = column.field_type.decimal() as i32;
-    let mut flag = i32::try_from(column.field_type.flags()).ok()?;
-    if column.is_handle {
+    let column_len = field_type.flen() as i32;
+    let decimal = field_type.decimal() as i32;
+    let mut flag = i32::try_from(field_type.flags()).ok()?;
+    if is_handle {
         flag |= NOT_NULL_FLAG | PRI_KEY_FLAG;
     }
     // Go `util.ColumnToProto`:
@@ -610,39 +730,118 @@ pub fn column_to_proto(column: &PushdownScanColumn) -> Option<ScanColumnInfo> {
             | FieldTypeCode::Enum
             | FieldTypeCode::Set
     ) {
-        tidb_datatype::collation_to_proto(column.field_type.collation_name())
+        let collation = field_type.collation();
+        let name = field_type.collation_name();
+        let canonical_name = collation.name();
+        if std::ptr::eq(name, canonical_name) || name == canonical_name {
+            tidb_datatype::rewrite_new_collation_id_if_needed(collation.id())
+        } else {
+            tidb_datatype::collation_to_proto(name)
+        }
     } else {
-        tidb_datatype::collation_to_proto("binary")
+        tidb_datatype::rewrite_new_collation_id_if_needed(tidb_charset::Collation::Binary.id())
     };
-    // Go `util.ColumnToProto` encodes the origin default into
-    // `ColumnInfo.default_val`; the region fills it in for a row written
-    // before the column existed, which is the only place that knows.
-    let default_val = match &column.origin_default {
-        Some(datum) => Some(tidb_codec::encode_value(std::slice::from_ref(datum)).ok()?),
-        None => None,
-    };
-    Some(ScanColumnInfo {
-        column_id: column.id,
+    Some(ColumnProtoScalars {
+        column_id,
         tp,
         collation,
         column_len,
         decimal,
         flag,
-        elems: column
-            .field_type
-            .elems_snapshot()
-            .into_iter()
-            .map(|elem| elem.to_string())
-            .collect(),
-        pk_handle: column.is_handle,
-        default_val,
-        array: column.field_type.is_array(),
+        pk_handle: is_handle,
+        array: field_type.is_array(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_range_requests_share_dag_bytes_and_keep_separate_ranges() {
+        use tidb_proto::tipb::{ColumnInfo, DagRequest, ExecType, IndexScan};
+        use tidb_kv::{Key, KeyRange};
+
+        let dag = DagRequest {
+            executors: vec![
+                tidb_proto::tipb::Executor {
+                    idx_scan: Some(IndexScan {
+                        columns: vec![ColumnInfo {
+                            elems: vec!["enum label".repeat(512)],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..crate::dag_request::go_executor(ExecType::TypeIndexScan)
+                },
+                crate::dag_request::limit_to_pb(3),
+            ],
+            output_offsets: vec![0],
+            ..Default::default()
+        };
+        let prepared = PreparedTableReadDag::new(&dag).unwrap();
+        let build = |dag: TableReadDag<'_>, key| {
+            let mut builder = RequestBuilder::new();
+            builder
+                .set_start_ts(7)
+                .set_concurrency(15)
+                .set_keep_order(true)
+                .set_non_partitioned_key_ranges(vec![KeyRange {
+                    start_key: Key::from_bytes(vec![key]),
+                    end_key: Key::from_bytes(vec![key + 1]),
+                }]);
+            dag.attach(&mut builder);
+            builder.build().unwrap()
+        };
+        let first = build(TableReadDag::Prepared(&prepared), b'a');
+        let second = build(TableReadDag::Prepared(&prepared), b'b');
+        let fresh = build(dag.into(), b'b');
+        drop(prepared);
+
+        let data = first.data.as_ref().unwrap();
+        assert_eq!(data.as_ptr(), second.data.as_ref().unwrap().as_ptr());
+        assert_eq!(first.data, fresh.data);
+        for request in [&first, &second, &fresh] {
+            assert_eq!(request.limit_size, 3);
+            assert_eq!(request.concurrency, 1);
+            assert_eq!(request.start_ts, 7);
+            assert!(request.keep_order && request.cacheable);
+        }
+        for (request, key) in [(&first, b'a'), (&second, b'b'), (&fresh, b'b')] {
+            let range = &request.key_ranges.as_ref().unwrap().first_partition_ranges()[0];
+            assert_eq!(range.start_key.as_slice(), &[key]);
+            assert_eq!(range.end_key.as_slice(), &[key + 1]);
+        }
+    }
+
+    #[test]
+    fn scan_column_retains_source_labels_and_shares_default_bytes() {
+        let mut column = PushdownScanColumn {
+            id: 12,
+            field_type: FieldType::new(FieldTypeCode::Enum)
+                .with_elems(["界".as_bytes().to_vec(), vec![0xe2, 0x82]]),
+            is_handle: false,
+            origin_default: Some(Datum::new_bytes_datum(vec![0x80; 4096])),
+        };
+        let descriptor = column_to_proto(&column).unwrap();
+        let label = column.field_type.with_elems_visible(|labels| labels[0].as_bytes().as_ptr());
+        assert_eq!(
+            descriptor.elems.with_visible(|labels| labels[0].as_bytes().as_ptr()),
+            label
+        );
+        let default = descriptor.default_val.as_ref().unwrap().as_ptr();
+        let borrowed = crate::dag_request::column_to_pb(&descriptor);
+        let owned = crate::dag_request::column_into_pb(descriptor.clone());
+        assert_eq!(owned, borrowed);
+        assert_eq!(owned.elems, ["界", "\u{fffd}\u{fffd}"]);
+        assert_eq!(owned.default_val.as_ref().unwrap().as_ptr(), default);
+        assert_eq!(borrowed.default_val.as_ref().unwrap().as_ptr(), default);
+
+        column.field_type.set_elem(0, "updated");
+        column.field_type = column.field_type.with_elems(["replacement"]);
+        let retained = crate::dag_request::column_into_pb(descriptor);
+        assert_eq!(retained.elems, ["updated", "\u{fffd}\u{fffd}"]);
+    }
 
     #[test]
     fn adaptive_read_threshold_is_per_task_and_preserves_existing_labels() {
@@ -652,9 +851,9 @@ mod tests {
             (8192.0, 3, false),
             (0.0, 0, false),
         ] {
-            let mut request = tidb_txnkv::Request::default();
-            request.replica_read = tidb_txnkv::ReplicaReadType::ClosestAdaptive;
-            request.match_store_labels.push(tidb_txnkv::StoreLabel {
+            let mut request = tidb_kv::Request::default();
+            request.replica_read = tidb_kv::ReplicaReadType::ClosestAdaptive;
+            request.match_store_labels.push(tidb_kv::StoreLabel {
                 key: "rack".into(),
                 value: "r1".into(),
             });
@@ -665,9 +864,9 @@ mod tests {
             assert_eq!(
                 request.replica_read,
                 if hit {
-                    tidb_txnkv::ReplicaReadType::ClosestAdaptive
+                    tidb_kv::ReplicaReadType::ClosestAdaptive
                 } else {
-                    tidb_txnkv::ReplicaReadType::Leader
+                    tidb_kv::ReplicaReadType::Leader
                 }
             );
             if hit {
@@ -675,9 +874,9 @@ mod tests {
             }
         }
         for mode in [
-            tidb_txnkv::ReplicaReadType::Leader,
-            tidb_txnkv::ReplicaReadType::Follower,
-            tidb_txnkv::ReplicaReadType::Closest,
+            tidb_kv::ReplicaReadType::Leader,
+            tidb_kv::ReplicaReadType::Follower,
+            tidb_kv::ReplicaReadType::Closest,
         ] {
             assert!(closest_read_adjuster(mode, 1e9, 1, "z".into()).is_none());
         }

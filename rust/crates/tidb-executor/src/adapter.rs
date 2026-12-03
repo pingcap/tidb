@@ -348,22 +348,24 @@ pub trait PessimisticDmlSession {
     /// Go `SessionVars.ForeignKeyCheckInSharedLock`.
     fn foreign_key_check_in_shared_lock(&self) -> bool;
     /// Go `getLockWaitTime`: the session's `innodb_lock_wait_timeout`.
-    fn statement_lock_wait(&self) -> tidb_txnkv::transaction::LockWaitTime;
+    fn statement_lock_wait(&self) -> tidb_kv::transaction::LockWaitTime;
     /// Go `TxnCtx.TemporaryTables`.
     fn statement_temporary_tables(&self) -> &tidb_tblctx::temporary_table::TemporaryTables;
     /// Go `TxnCtx` lock-waiting state, published while a lock waits.
     fn publish_lock_waiting(&self, waiting: bool);
     /// Go `handlePessimisticLockError` / `AddAssertEntranceForLockError`.
     fn record_lock_error(&mut self, code: u16);
-    /// Go `txn.LockKeys` of the statement's transaction (`shared`:
-    /// `LockKeysInShareMode`); `None` without one.
+    /// Go `sessiontxn.GetTxnManager(sctx).GetStmtForUpdateTS()` for the
+    /// statement's lock step, and the session's statement ctx values
+    /// `newLockCtx` reads; `None` without a transaction.
+    fn lock_ctx_inputs(&self) -> Option<(u64, tidb_kv::StatementKvContextCell)>;
+    /// Go `txn.LockKeys(ctx, lockCtx, keys)` of the statement's
+    /// transaction; `None` without one.
     fn lock_txn_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: Vec<Vec<u8>>,
-        presume_not_exists: std::collections::BTreeSet<Vec<u8>>,
-        duplicate_hints: std::collections::BTreeMap<Vec<u8>, tidb_kv::cluster_storage::DuplicateKeyHint>,
-        wait: tidb_txnkv::transaction::LockWaitTime,
-        shared: bool,
+        duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Option<Result<tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome, String>>;
 
     /// Go `handlePessimisticDML`'s lock step for the statement that just
@@ -406,7 +408,7 @@ pub trait PessimisticDmlSession {
                 }
                 // A key written by this transaction must not be protected
                 // only by a shared lock: prewrite would put over it.
-                if self.statement_buffer().get(&tidb_txnkv::Key::from(key.clone())).is_some() {
+                if self.statement_buffer().get(&tidb_kv::Key::from(key.clone())).is_some() {
                     keys.push(key);
                 } else {
                     shared_keys.push(key);
@@ -456,7 +458,7 @@ pub trait PessimisticDmlSession {
         &mut self,
         savepoint: &tidb_store_driver_txn::cluster_storage::BufferCheckpoint,
         keys: Vec<Vec<u8>>,
-        wait: tidb_txnkv::transaction::LockWaitTime,
+        wait: tidb_kv::transaction::LockWaitTime,
         shared: bool,
     ) -> Result<PessimisticStep, tidb_store_driver_error::sql_query_error::SqlQueryError> {
         use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
@@ -466,33 +468,23 @@ pub trait PessimisticDmlSession {
         if self.statement_txn_pessimistic().is_none() {
             return Ok(PessimisticStep::Done);
         }
-        // Table-selected native flags decide which keys need locking. A
-        // live session switch cannot override an earlier key's selected policy.
-        let key_set: std::collections::BTreeSet<Vec<u8>> = keys.iter().cloned().collect();
-        let presume_not_exists = self
-            .statement_buffer()
-            .presume_not_exists_since(*savepoint)
-            .into_iter()
-            .filter(|key| key_set.contains(key))
-            .collect::<std::collections::BTreeSet<_>>();
-        // Ownership removes a repeated acquisition, not a NEW absence check.
-        // Go KVTxn.LockKeys verifies NeedCheckExists even on a held key.
+        // The absence checks the statement's writes deferred ride in the
+        // MemDB (`NeedCheckExists`, set with `SetPresumeKeyNotExists`), which
+        // client-go `KVTxn.LockKeys` reads per key, a held key included.
         if keys.is_empty() {
             return Ok(PessimisticStep::Done);
         }
-        // Go `ExtractKeyExistsErrFromHandle` also decodes keys staged by earlier statements.
-        let duplicate_hints = keys
-            .iter()
-            .filter_map(|key| {
-                self.statement_buffer()
-                    .duplicate_key_hint_for(key)
-                    .map(|hint| (key.clone(), hint))
-            })
-            .collect();
+        // Go `extractKeyExistsErr` names a duplicate the lock meets from the
+        // transaction's cached table infos, keys of earlier statements too.
+        let duplicate_hints = self.statement_buffer().table_info_cache();
         // Every error exit rolls the STATEMENT back -- Go's `StmtRollback`
         // runs on any statement error, transport failures included.
+        let Some((for_update_ts, kv_context)) = self.lock_ctx_inputs() else {
+            return Ok(PessimisticStep::Done);
+        };
+        let mut lock_ctx = crate::select_lock::new_lock_ctx(for_update_ts, Some(&kv_context), wait, shared);
         self.publish_lock_waiting(true);
-        let lock_result = self.lock_txn_keys(keys, presume_not_exists, duplicate_hints, wait, shared);
+        let lock_result = self.lock_txn_keys(&mut lock_ctx, keys, duplicate_hints);
         self.publish_lock_waiting(false);
         let outcome = match lock_result {
             None => return Ok(PessimisticStep::Done),
@@ -636,6 +628,9 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
         &mut self,
         lock_error: tidb_store_driver_error::pessimistic_lock_error::LockSqlError,
     ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    /// Go `a.Plan.(*plannercore.LoadData)` with `FileLocRef ==
+    /// ast.FileLocClient`: the statement is a LOAD DATA LOCAL INFILE.
+    fn is_load_data_local(&self) -> bool;
     /// Go `a.retryCount++` / `retryStartTime`.
     fn record_statement_retry(&mut self);
     /// Go's `lockErrorAndThenOnStmtRetryCalled` breakpoint.
@@ -648,6 +643,12 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     fn retract_statement_failure(&mut self, code: u16, message: &str);
     /// Rewrites the statement's recorded last query error.
     fn rerecord_last_query_error(&mut self, error: &str);
+    /// Go `finishStmt`'s timeout check before the commit: a pending
+    /// `MaxExecTimeExceeded` kill signal is honored even when the execution
+    /// did not see it yet.
+    fn pending_max_exec_time_error(&self) -> Option<tidb_store_driver_error::sql_query_error::SqlQueryError> {
+        None
+    }
     /// Go `finishStmt`: the statement's commit outside a transaction
     /// (`autoCommitAfterStmt`), or a transaction the session left.
     ///
@@ -679,7 +680,13 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
         savepoint: tidb_store_driver_txn::cluster_storage::BufferCheckpoint,
         is_dml: bool,
     ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
-        self.provider_retry_lock_error(lock_error)?;
+        self.provider_retry_lock_error(lock_error.clone())?;
+        // LOAD DATA LOCAL INFILE reads a one-shot file stream from the
+        // client connection; re-running it would send another
+        // LOCAL_INFILE_REQUEST in the same command. The lock error stands.
+        if self.is_load_data_local() {
+            return Err(tidb_store_driver_error::sql_query_error::lock_sql_error(&lock_error));
+        }
         retries
             .retry()
             .map_err(|error| tidb_store_driver_error::sql_query_error::lock_sql_error(&error))?;
@@ -777,6 +784,13 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                         }
                         Err(error) => break Err(error),
                     }
+                    // Go `finishStmt`: honor a timeout signal before the
+                    // commit of a statement that is not read-only.
+                    if is_dml {
+                        if let Some(error) = self.pending_max_exec_time_error() {
+                            break Err(error);
+                        }
+                    }
                     committing = true;
                     match self.finish_stmt(read_ts) {
                         Ok(()) => break Ok(value),
@@ -817,6 +831,9 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                 }
             }
         };
+        // Go `ExecStmt.Exec`'s deferred `StatementPessimisticRetryCount`
+        // observation of `a.retryCount`.
+        tidb_store_driver_txn::cluster_table_storage::record_lock_retries(retries.count());
         if result.is_err() {
             self.rollback_failed_statement(committing, savepoint);
         }

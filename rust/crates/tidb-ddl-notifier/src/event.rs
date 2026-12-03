@@ -115,20 +115,29 @@ impl std::fmt::Display for SchemaChangeEvent {
                 self.inner.old_table_id_for_partition
             );
         }
-        if let Some(partitions) = self.inner.added_partition_info.as_deref() {
-            for partition in partitions.definitions.snapshot() {
-                if !partition.name.lowercase().is_empty() {
-                    let _ = write!(out, ", Partition Name: {}", partition.name);
-                }
-                let _ = write!(out, ", Partition ID: {}", partition.id);
-            }
-        }
-        if let Some(partitions) = self.inner.dropped_partition_info.as_deref() {
-            for partition in partitions.definitions.snapshot() {
-                if !partition.name.lowercase().is_empty() {
-                    let _ = write!(out, ", Dropped Partition Name: {}", partition.name);
-                }
-                let _ = write!(out, ", Dropped Partition ID: {}", partition.id);
+        for (info, name_prefix, id_prefix) in [
+            (
+                self.inner.added_partition_info.as_deref(),
+                ", Partition Name: ",
+                ", Partition ID: ",
+            ),
+            (
+                self.inner.dropped_partition_info.as_deref(),
+                ", Dropped Partition Name: ",
+                ", Dropped Partition ID: ",
+            ),
+        ] {
+            if let Some(partitions) = info {
+                partitions.definitions.with_visible(|definitions| {
+                    for partition in definitions {
+                        if !partition.name.lowercase().is_empty() {
+                            out.push_str(name_prefix);
+                            out.push_str(partition.name.original());
+                        }
+                        out.push_str(id_prefix);
+                        let _ = write!(out, "{}", partition.id);
+                    }
+                });
             }
         }
         for column in &self.inner.columns {
@@ -492,7 +501,8 @@ impl SchemaChangeEvent {
     }
 
     /// Go `NewDropSchemaEvent`, including its deliberately small payload.
-    pub fn drop_schema(database: &DBInfo, tables: &[TableInfo]) -> Self {        let tables = tables
+    pub fn drop_schema(database: &DBInfo, tables: &[TableInfo]) -> Self {
+        let tables = tables
             .iter()
             .map(|table| MiniTableInfoForSchemaEvent {
                 id: table.id,
@@ -501,16 +511,12 @@ impl SchemaChangeEvent {
                     .partition
                     .as_ref()
                     .map(|partition| {
-                        partition
-                            .read()
-                            .definitions
-                            .snapshot()
-                            .into_iter()
-                            .map(|partition| MiniPartitionInfoForSchemaEvent {
-                                id: partition.id,
-                                name: partition.name.clone(),
-                            })
-                            .collect()
+                        partition.read().definitions.map_visible(|definition| {
+                            MiniPartitionInfoForSchemaEvent {
+                                id: definition.id,
+                                name: definition.name.clone(),
+                            }
+                        })
                     })
                     .unwrap_or_default(),
             })

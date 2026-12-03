@@ -37,7 +37,6 @@ use tidb_terror::MysqlError;
 use super::mview_task::{read_hist_cancel_request, start_mv_task_monitor, MvTaskCancelController, MvTaskMonitor, MvTaskWatch};
 use super::MvSession;
 
-const FP: &str = "github.com/pingcap/tidb/pkg/executor/";
 
 /// Go master `mvRefreshAdvisoryLockTimeoutSec`.
 const MV_REFRESH_ADVISORY_LOCK_TIMEOUT_SEC: i64 = 1;
@@ -69,7 +68,7 @@ pub fn driver_message(error: &DriverError) -> String {
     }
 }
 
-/// Go `StmtCtx.AppendWarning(err)` as `SHOW WARNINGS` reads it: the cause's
+/// Go `StatementContext.AppendWarning(err)` as `SHOW WARNINGS` reads it: the cause's
 /// code and message (`errors.Cause`).
 pub fn append_cause_warning<S: MvSession>(session: &mut S, error: &DriverError) {
     let cause = error.clone().to_mysql_error();
@@ -352,7 +351,7 @@ fn insert_refresh_hist_failed<S: MvSession>(
     read_tso: Option<u64>,
     reason: &str,
 ) -> Result<(), DriverError> {
-    if tidb_failpoint::eval(&format!("{FP}mockInsertRefreshHistFailedError")).is_some_and(|value| value.as_bool() == Some(true)) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockInsertRefreshHistFailedError").is_some_and(|value| value.as_bool() == Some(true)) {
         return Err(plain("mock insert failed refresh history error"));
     }
     let (start_text, end_text) = (hist_time(start), hist_time(end));
@@ -394,7 +393,7 @@ fn finalize_refresh_hist<S: MvSession>(
     schedule_duration: Option<std::time::Duration>,
     failed_reason: Option<&str>,
 ) -> Result<(), DriverError> {
-    if tidb_failpoint::eval(&format!("{FP}mockFinalizeRefreshHistError")).is_some_and(|value| value.as_bool() == Some(true)) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockFinalizeRefreshHistError").is_some_and(|value| value.as_bool() == Some(true)) {
         return Err(plain("mock finalize refresh history error"));
     }
     let end_text = hist_time(end);
@@ -510,7 +509,7 @@ fn report_mv_refresh_failed<S: MvSession>(session: &mut S, report: bool, mview_i
 /// Go master `releaseMVRefreshAdvisoryLockFully`: how many times the lock
 /// was released.
 fn release_mv_refresh_advisory_lock_fully<S: MvSession>(refresh: &mut S, lock_name: &str) -> i64 {
-    if let Some(count) = tidb_failpoint::eval(&format!("{FP}mockReleaseMVRefreshAdvisoryLockFullyCount")).and_then(|value| value.as_int()) {
+    if let Some(count) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockReleaseMVRefreshAdvisoryLockFullyCount").and_then(|value| value.as_int()) {
         return count;
     }
     let mut released = 0;
@@ -622,7 +621,7 @@ pub fn apply_refresh_execution_session_vars<S: MvSession>(
     best_effort: bool,
 ) -> Result<Option<MViewExecutionSessionVarsRestore>, DriverError> {
     use tidb_ddl::cluster_ddl::materialized_view as ddl;
-    let applied = if tidb_failpoint::eval(&format!("{FP}mockRefreshExecutionSessionVarsApplyError")).is_some() {
+    let applied = if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockRefreshExecutionSessionVarsApplyError").is_some() {
         Err(MysqlError::unknown("mock refresh execution session vars apply error"))
     } else if best_effort {
         ddl::apply_m_view_execution_session_vars_best_effort(session.vars_mut(), target)
@@ -643,8 +642,8 @@ pub fn apply_refresh_execution_session_vars<S: MvSession>(
     };
     let applied = applied_execution_session_vars(session);
     inject_tiflash_session_vars_applied(
-        "refreshMaterializedViewTiFlashSessionVarsApplied",
-        "refreshMaterializedViewTiFlashSpillSessionVarsApplied",
+        "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewTiFlashSessionVarsApplied",
+        "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewTiFlashSpillSessionVarsApplied",
         &applied,
     );
     Ok(Some(restore))
@@ -676,11 +675,11 @@ impl RefreshSessionRestore {
 /// InjectCalls with the session's applied settings.
 pub fn inject_tiflash_session_vars_applied(vars_failpoint: &str, spill_failpoint: &str, applied: &MViewExecutionSessionVars) {
     tidb_failpoint::inject_call(
-        &format!("{FP}{vars_failpoint}"),
+        vars_failpoint,
         &mut (applied.tiflash_max_threads, applied.fine_grained_stream_count, applied.fine_grained_batch_size),
     );
     tidb_failpoint::inject_call(
-        &format!("{FP}{spill_failpoint}"),
+        spill_failpoint,
         &mut (
             applied.tiflash_max_bytes_before_ext_join,
             applied.tiflash_max_bytes_before_ext_agg,
@@ -710,23 +709,29 @@ fn init_refresh_session<S: MvSession>(
     restore.execution = apply_refresh_execution_session_vars(session, target, is_internal_sql)?;
     let applied = applied_execution_session_vars(session);
     let (mem_quota, engines) = if out_of_place_build {
-        ("mvMaintainMemQuotaAppliedOnRefreshOutOfPlaceBuildSession", "refreshMaterializedViewOutOfPlaceBuildIsolationReadEnginesApplied")
+        (
+            "github.com/pingcap/tidb/pkg/executor/mvMaintainMemQuotaAppliedOnRefreshOutOfPlaceBuildSession",
+            "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceBuildIsolationReadEnginesApplied",
+        )
     } else {
-        ("mvMaintainMemQuotaAppliedOnRefreshSession", "refreshMaterializedViewIsolationReadEnginesApplied")
+        (
+            "github.com/pingcap/tidb/pkg/executor/mvMaintainMemQuotaAppliedOnRefreshSession",
+            "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewIsolationReadEnginesApplied",
+        )
     };
-    tidb_failpoint::inject_call(&format!("{FP}{mem_quota}"), &mut (applied.maintain_mem_quota, target.maintain_mem_quota));
+    tidb_failpoint::inject_call(mem_quota, &mut (applied.maintain_mem_quota, target.maintain_mem_quota));
     tidb_failpoint::inject_call(
-        &format!("{FP}{engines}"),
+        engines,
         &mut (applied.isolation_read_engines.clone(), target.isolation_read_engines.clone()),
     );
     if out_of_place_build {
         inject_tiflash_session_vars_applied(
-            "refreshMaterializedViewOutOfPlaceBuildTiFlashSessionVarsApplied",
-            "refreshMaterializedViewOutOfPlaceBuildTiFlashSpillSessionVarsApplied",
+            "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceBuildTiFlashSessionVarsApplied",
+            "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceBuildTiFlashSpillSessionVarsApplied",
             &applied,
         );
         tidb_failpoint::inject_call(
-            &format!("{FP}refreshMaterializedViewOutOfPlaceBuildImportSessionVarsApplied"),
+            "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceBuildImportSessionVarsApplied",
             &mut (applied.import_threads, applied.import_disk_quota.clone()),
         );
     }
@@ -736,7 +741,7 @@ fn init_refresh_session<S: MvSession>(
     restore.mview = Some(init.map_err(DriverError::Mysql)?);
     let group = session.vars().resource_group.clone();
     session.set_active_resource_group(group);
-    tidb_failpoint::inject_call(&format!("{FP}refreshMaterializedViewAfterInitSession"), session);
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInitSession", session);
     Ok(())
 }
 
@@ -1457,8 +1462,8 @@ pub trait MviewRefreshExec: MvSession {
                         "refresh materialized view: input log records are missing for {schema}.{name}"
                     )));
                 }
-                tidb_failpoint::inject_call(&format!("{FP}refreshMaterializedViewAfterAcquireAdvisoryLock"), &mut ());
-                if let Some(value) = tidb_failpoint::eval(&format!("{FP}mockRefreshMaterializedViewErrorBeforeInsertHist")) {
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterAcquireAdvisoryLock", &mut ());
+                if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewErrorBeforeInsertHist") {
                     return Err(plain(value.string()));
                 }
                 if mode == RefreshMaterializedViewMode::CompleteOutOfPlace {
@@ -1570,8 +1575,8 @@ pub trait MviewRefreshExec: MvSession {
     ) -> Result<StmtOutput, DriverError> {
         self.observe_mv_refresh_step("TXN_BEGIN", || sys_sql(refresh, "BEGIN PESSIMISTIC", &[]))?;
         let mut txn_finished = false;
-        tidb_failpoint::inject_call(&format!("{FP}refreshMaterializedViewAfterBegin"), &mut ());
-        tidb_failpoint::inject(&format!("{FP}pauseRefreshMaterializedViewAfterBegin"), |_| {});
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterBegin", &mut ());
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewAfterBegin", |_| {});
         let (name, mview_id) = (info.name.original(), info.id);
         let fast = mode == RefreshMaterializedViewMode::Fast;
         let result = (|| {
@@ -1674,8 +1679,8 @@ pub trait MviewRefreshExec: MvSession {
                 Ok(monitor) => monitor,
                 Err(error) => return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error)),
             };
-            tidb_failpoint::inject_call(&format!("{FP}refreshMaterializedViewAfterInsertRefreshHistRunning"), &mut ());
-            tidb_failpoint::inject(&format!("{FP}pauseRefreshMaterializedViewAfterInsertRefreshHistRunning"), |_| {});
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInsertRefreshHistRunning", &mut ());
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewAfterInsertRefreshHistRunning", |_| {});
             // Go master `executeRefreshMaterializedViewDataChanges`: the data
             // changes run in materialized view maintenance.
             let original_maintenance = std::mem::replace(&mut refresh.vars_mut().in_mview_maintenance, true);
@@ -1737,7 +1742,7 @@ pub trait MviewRefreshExec: MvSession {
             let mut in_place = || {
                 let view_args = [SqlArg::String(schema.as_bytes()), SqlArg::String(name.as_bytes())];
                 self.observe_mv_refresh_step("DATA_CHANGE_COMPLETE_DELETE", || sys_sql(refresh, "DELETE FROM %n.%n", &view_args))?;
-                // Go `StmtCtx.AffectedRows()` of each statement.
+                // Go `StatementContext.AffectedRows()` of each statement.
                 let delete_rows = i64::try_from(refresh.affected_rows()).unwrap_or(i64::MAX);
                 self.emit_mv_refresh_step_plan_rows("DATA_CHANGE_COMPLETE_DELETE", refresh);
                 let prefix = tidb_sqlescape::escape_sql_text("INSERT INTO %n.%n ", &view_args)
@@ -1778,7 +1783,7 @@ pub trait MviewRefreshExec: MvSession {
             {
                 let message = value
                     .as_string()
-                    .map_or_else(|| "mock refresh materialized view error after data changes".to_owned(), str::to_owned);
+                    .unwrap_or_else(|| "mock refresh materialized view error after data changes".to_owned());
                 return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, plain(message)));
             }
             // Go master `resolveMVCompleteRefreshSources` for COMPLETE IN
@@ -1912,8 +1917,8 @@ pub trait MviewRefreshExec: MvSession {
             .open_refresh_system_session()
             .and_then(|watch| start_refresh_task_monitor(watch, controller, job_id, mview_id));
         let build = monitor.and_then(|monitor| {
-            tidb_failpoint::inject_call(&format!("{FP}refreshMaterializedViewAfterInsertRefreshHistRunning"), &mut ());
-            tidb_failpoint::inject(&format!("{FP}pauseRefreshMaterializedViewAfterInsertRefreshHistRunning"), |_| {});
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInsertRefreshHistRunning", &mut ());
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewAfterInsertRefreshHistRunning", |_| {});
             let build =
                 self.execute_refresh_materialized_view_complete_out_of_place(controller, refresh, sql, schema, info, mview, expected);
             // Go `defer stopTaskMonitor()`.
@@ -2048,8 +2053,8 @@ pub trait MviewRefreshExec: MvSession {
                 ddl.create_materialized_view_shadow_table(info.db_id, schema, shadow, &refresh.ddl_statement_context())
             })?;
             shadow_needs_cleanup = true;
-            tidb_failpoint::inject_call(&format!("{FP}refreshMaterializedViewOutOfPlaceAfterCreateShadow"), &mut ());
-            tidb_failpoint::inject(&format!("{FP}pauseRefreshMaterializedViewOutOfPlaceAfterCreateShadow"), |_| {});
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterCreateShadow", &mut ());
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewOutOfPlaceAfterCreateShadow", |_| {});
             // Go `buildMVRefreshOutOfPlaceBuildSQL`: a TiKV store loads the
             // shadow by IMPORT INTO with the refresh's import options, any
             // other by INSERT INTO.
@@ -2120,9 +2125,8 @@ pub trait MviewRefreshExec: MvSession {
             if let Some(value) = tidb_failpoint::eval(
                 "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewOutOfPlaceBuildErrorAfterLoadShadow",
             ) {
-                return Err(plain(value.as_string().map_or_else(
+                return Err(plain(value.as_string().unwrap_or_else(
                     || "mock refresh materialized view out-of-place build error after load shadow".to_owned(),
-                    str::to_owned,
                 )));
             }
             let sources = self.resolve_mv_complete_refresh_sources(info.id, build_read_tso)?;

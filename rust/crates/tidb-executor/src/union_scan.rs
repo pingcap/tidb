@@ -178,7 +178,7 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_tablecodec::table_key::encode_row_key_with_handle;
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use crate::bad_null::get_zero_value;
 use tidb_table::column::cast_value;
@@ -548,7 +548,7 @@ impl<C: Columns> UnionScanExec<C> {
                 .build_handle(&self.ctx.time_zone(), row)
                 .map_err(|error| ExecError::internal(format!("{error:?}")))?
             {
-                tidb_txnkv::Handle::Int(handle) => TableHandle::Int(handle.value()),
+                tidb_kv::Handle::Int(handle) => TableHandle::Int(handle.value()),
                 handle => TableHandle::Common(handle.encoded().to_vec()),
             };
             // :265-271.
@@ -1099,7 +1099,7 @@ mod tests {
 }
 
 impl MemBufferSnapshotGetter for std::sync::Arc<tidb_kv::mem_buffer::MemBufferSnapshot> {
-    fn get(&self, key: &tidb_txnkv::Key) -> Result<Option<Vec<u8>>, crate::ExecError> {
+    fn get(&self, key: &tidb_kv::Key) -> Result<Option<Vec<u8>>, crate::ExecError> {
         Ok(tidb_kv::mem_buffer::MemBufferSnapshot::get(self, key))
     }
 }

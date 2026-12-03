@@ -18,6 +18,9 @@
 //! over the batch's handles -- and to the result channel, which `Next` drains
 //! in index order.
 
+mod worker_pool;
+
+use self::worker_pool::LookupWorkerPool;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -29,7 +32,7 @@ use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
 use tidb_planner_core_operator_physicalop::{PhysicalIndexLookUpReader, PhysicalPlan, PushedDownLimit};
-use tidb_txnkv::Handle;
+use tidb_kv::Handle;
 
 /// Go `size.SizeOfInterface` (a `kv.Handle`), `unsafe.Sizeof(chunk.Row{})`
 /// and `size.SizeOfInt`.
@@ -64,7 +67,7 @@ enum GetHandleType {
 /// What both workers read of the executor (Go reads its fields through `w.idxLookup`).
 struct Shared {
     ctx: crate::StmtContext,
-    client: Arc<dyn tidb_txnkv::Client>,
+    client: Arc<dyn tidb_kv::Client>,
     /// Go `tblPlans`.
     table_plans: Vec<PhysicalPlan>,
     /// Go `getPhysicalPlanIDs(e.tblPlans)`.
@@ -149,8 +152,92 @@ struct LookupTask {
     done: SyncSender<Result<TaskRows, ExecError>>,
 }
 
-/// One task on the result channel: Go `lookupTableTask.doneCh`.
-type TaskDone = Receiver<Result<TaskRows, ExecError>>;
+/// One task on the result channel: Go `lookupTableTask.doneCh`, with the
+/// task's `adaptiveLimitReservation` and `len(task.handles)`.
+struct TaskDone {
+    rows: Receiver<Result<TaskRows, ExecError>>,
+    /// Go `adaptiveLimitReservation`: the admitted handles this task owns. It
+    /// must be completed or aborted, then cleared, on every exit path.
+    adaptive_limit_reservation: usize,
+    handles: usize,
+}
+
+impl From<Receiver<Result<TaskRows, ExecError>>> for TaskDone {
+    fn from(rows: Receiver<Result<TaskRows, ExecError>>) -> Self {
+        Self { rows, adaptive_limit_reservation: 0, handles: 0 }
+    }
+}
+
+/// Go `resultCurr`: the task `Next` reads its rows from.
+struct ResultTask {
+    rows: TaskRows,
+    /// Go `task.cursor`.
+    cursor: usize,
+    adaptive_limit_reservation: usize,
+    handles: usize,
+}
+
+/// Go `lookupTableTask.abortAdaptiveLimitReservation`.
+fn abort_adaptive_limit_reservation(
+    controller: Option<&tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>,
+    reservation: &mut usize,
+) {
+    let taken = std::mem::take(reservation);
+    if let Some(controller) = controller {
+        if taken > 0 {
+            controller.abort_lookup(taken);
+        }
+    }
+}
+
+/// The index worker publishes tasks in index order. Only tasks that carry
+/// unresolved handles need to be submitted to the lookup worker pool.
+struct LookupTaskSender {
+    results: SyncSender<TaskDone>,
+    workers: Arc<LookupWorkerPool>,
+    shared: Arc<Shared>,
+    table_request: Arc<tidb_proto::tipb::DagRequest>,
+}
+
+impl LookupTaskSender {
+    fn submit_table(&self, task: LookupTask) {
+        let shared = Arc::clone(&self.shared);
+        let request = Arc::clone(&self.table_request);
+        let job = tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+            if shared.finished.load(Ordering::Acquire) {
+                return;
+            }
+            let started = std::time::Instant::now();
+            let done = task.done.clone();
+            let rows = execute_table_task(&shared, &request, task);
+            if let (Some(stats), Ok(rows)) = (shared.stats.as_ref(), rows.as_ref()) {
+                stats
+                    .table_task_recorder()
+                    .record_table_task(started, rows.order.len());
+            }
+            let _ = done.send(rows);
+        });
+        self.workers.submit(job);
+    }
+
+    fn dispatch(&self, task: LookupTask, done: TaskDone) -> Result<(), std::sync::mpsc::SendError<TaskDone>> {
+        self.submit_table(task);
+        self.publish(done)
+    }
+
+    fn publish(&self, task: TaskDone) -> Result<(), std::sync::mpsc::SendError<TaskDone>> {
+        match self.results.try_send(task) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Disconnected(task)) => Err(std::sync::mpsc::SendError(task)),
+            Err(std::sync::mpsc::TrySendError::Full(task)) => {
+                // The reader may be waiting on a table job in this worker's
+                // queue. Complete an earlier FIFO job before waiting for room.
+                self.workers.run_one_queued_job();
+                self.results.send(task)
+            }
+        }
+    }
+}
 
 /// Go `IndexLookUpExecutor`.
 pub struct IndexLookUpExecutor {
@@ -205,12 +292,23 @@ pub struct IndexLookUpExecutor {
     /// Go `StmtCtx.MemTracker`, which `memTracker` attaches to on `Open`.
     stmt_mem_tracker: Arc<tidb_memory::Tracker>,
     /// Go `groupedKVRanges` (`buildTableKeyRanges`).
-    kv_ranges: Vec<Vec<tidb_txnkv::KeyRange>>,
+    kv_ranges: Vec<Vec<tidb_kv::KeyRange>>,
     /// Go `resultCh`, `resultCurr` and its cursor.
     result_ch: Option<Receiver<TaskDone>>,
-    result_curr: Option<(TaskRows, usize)>,
-    workers: Vec<std::thread::JoinHandle<()>>,
-    worker_started: bool,
+    result_curr: Option<ResultTask>,
+    /// Go `adaptiveLimitController`: shared with the owning `LimitExec` and
+    /// set only for an eligible reader. The `LimitExec` controls its
+    /// lifecycle.
+    adaptive_limit_controller: Option<Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>>,
+    /// Go `reportAdaptiveLimitStats`: only a direct IndexLookUp reports the
+    /// adaptive snapshot here; an IndexJoin reports the shared snapshot
+    /// through its own runtime stats.
+    report_adaptive_limit_stats: bool,
+    /// Go `cancelFunc` of `workerCtx`, which an index worker waiting for
+    /// adaptive admission listens on.
+    worker_cancel: Option<tidb_gocontext::CancelFunc>,
+    /// Go `pool`, present between the first Next and Close.
+    workers: Option<Arc<LookupWorkerPool>>,
     /// Go `dummy`: not a real reader, only the KV ranges a union scan reads
     /// the cached or temporary table's rows over (`setDummy`).
     dummy: bool,
@@ -248,6 +346,32 @@ impl IndexLookUpExecutor {
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
         v: &PhysicalIndexLookUpReader,
+    ) -> Result<Option<Self>, ExecError> {
+        Self::build_no_range_with_pruning(meta, ctx, is, v, true)
+    }
+
+    /// Go `buildNoRangeIndexLookUpReader` alone, as `buildCheckTable` builds
+    /// its lookups: no partition pruning, whose reader has no
+    /// `PhysPlanPartInfo`.
+    ///
+    /// # Errors
+    /// As [`Self::build`].
+    pub(crate) fn build_no_range_index_look_up_reader(
+        meta: ExecutorMeta,
+        ctx: &crate::StmtContext,
+        is: &tidb_infoschema::SessionExtendedInfoSchema,
+        v: &PhysicalIndexLookUpReader,
+    ) -> Result<Self, ExecError> {
+        Self::build_no_range_with_pruning(meta, ctx, is, v, false)?
+            .ok_or_else(|| ExecError::Internal("an unpruned lookup has a table".into()))
+    }
+
+    fn build_no_range_with_pruning(
+        meta: ExecutorMeta,
+        ctx: &crate::StmtContext,
+        is: &tidb_infoschema::SessionExtendedInfoSchema,
+        v: &PhysicalIndexLookUpReader,
+        prune: bool,
     ) -> Result<Option<Self>, ExecError> {
         let internal = |message: &'static str| ExecError::Internal(message.into());
         // Go `v.IndexPlans`, `v.IndexPlansUnNatureOrders` and `v.TablePlans`.
@@ -297,7 +421,11 @@ impl IndexLookUpExecutor {
         // A global index keeps its entries of the pruned partitions (Go
         // `partitionIDMap`).
         let mut partition_id_map = std::collections::BTreeSet::new();
-        if !ctx.static_partition_prune() && scan.physical_table_id == table_info.id && table_info.get_partition_info().is_some() {
+        if prune
+            && !ctx.static_partition_prune()
+            && scan.physical_table_id == table_info.id
+            && table_info.get_partition_info().is_some()
+        {
             let pids = crate::index_reader::get_partition_ids_after_pruning(is, &table_info, v.plan_part_info.as_deref(), ctx)?;
             if index.global {
                 partition_id_map = pids.into_iter().collect();
@@ -360,7 +488,7 @@ impl IndexLookUpExecutor {
         }
         // Go `GetAvgTableRowSize`.
         let avg_table_row_size = v.table_plan.as_deref().map_or(0.0, |plan| {
-            plan.cop_avg_row_size(false, tidb_config::tikvcfg::get_global_config().tikv_client.enable_chunk_rpc)
+            plan.cop_avg_row_size(false, crate::builder_utils::enable_chunk_rpc(ctx))
         });
         let index_plan_ids: Vec<isize> = index_plans.iter().map(|plan| plan.id() as isize).collect();
         let est_rows = index_plans[0].stats_count().map_or(0, |count| count as usize);
@@ -449,8 +577,10 @@ impl IndexLookUpExecutor {
             kv_ranges: Vec::new(),
             result_ch: None,
             result_curr: None,
-            workers: Vec::new(),
-            worker_started: false,
+            adaptive_limit_controller: None,
+            report_adaptive_limit_stats: false,
+            worker_cancel: None,
+            workers: None,
             dummy,
         }))
     }
@@ -542,7 +672,7 @@ impl IndexLookUpExecutor {
     ///
     /// # Errors
     /// As [`Executor::open`].
-    pub(crate) fn open_with_kv_ranges(&mut self, kv_ranges: Vec<tidb_txnkv::KeyRange>) -> Result<(), ExecError> {
+    pub(crate) fn open_with_kv_ranges(&mut self, kv_ranges: Vec<tidb_kv::KeyRange>) -> Result<(), ExecError> {
         self.kv_ranges = vec![kv_ranges];
         self.open_inner()
     }
@@ -579,7 +709,7 @@ impl IndexLookUpExecutor {
     /// `groupedKVRanges` with each group's physical table, and `columns`.
     pub(crate) fn grouped_kv_ranges_and_columns(
         &self,
-    ) -> (Vec<(i64, &[tidb_txnkv::KeyRange])>, &[tidb_model::GoShared<tidb_model::ColumnInfo>]) {
+    ) -> (Vec<(i64, &[tidb_kv::KeyRange])>, &[tidb_model::GoShared<tidb_model::ColumnInfo>]) {
         let groups = self
             .kv_ranges
             .iter()
@@ -608,7 +738,7 @@ impl IndexLookUpExecutor {
 
     /// Go `buildTableKeyRanges`: one key-range group a range group and
     /// physical table.
-    fn build_table_key_ranges(&self) -> Result<Vec<Vec<tidb_txnkv::KeyRange>>, ExecError> {
+    fn build_table_key_ranges(&self) -> Result<Vec<Vec<tidb_kv::KeyRange>>, ExecError> {
         // Go `corColInAccess`: the ranges rebuilt over the outer row, and
         // `groupedRanges` with them when the scan groups them.
         let (ranges, grouped_ranges) = match &self.range_rebuild {
@@ -713,12 +843,22 @@ impl IndexLookUpExecutor {
         }
         let need_merge = self.shared.keep_order && !by_items.is_empty() && kv_ranges.len() > 1;
         let max_batch_size = self.index_lookup_size;
-        let batch_size = self.calculate_batch_size(init_batch_size, max_batch_size);
+        // Go `startIndexWorker`: a single lookup worker cannot run the index
+        // and table workers at the same time, so it keeps legacy admission.
+        let adaptive_limit_controller = if self.index_lookup_concurrency <= 1 {
+            None
+        } else {
+            self.adaptive_limit_controller.clone()
+        };
+        let batch_size = match &adaptive_limit_controller {
+            Some(controller) => controller.suggested_batch_size(max_batch_size),
+            None => self.calculate_batch_size(init_batch_size, max_batch_size),
+        };
+        // Go `e.workerCtx, e.cancelFunc = context.WithCancel(ctx)`.
+        let (worker_ctx, worker_cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        self.worker_cancel = Some(worker_cancel);
         let (result_tx, result_rx) = sync_channel::<TaskDone>(LOOKUP_TABLE_TASK_CHANNEL_SIZE);
         self.result_ch = Some(result_rx);
-        // Go's workerPool: up to `indexLookupConcurrency` table workers.
-        let (work_tx, work_rx) = sync_channel::<LookupTask>(LOOKUP_TABLE_TASK_CHANNEL_SIZE);
-        let work_rx = Arc::new(Mutex::new(work_rx));
         // Go `tableRequest` (`buildTableReq`), rebuilt on `open` for
         // `corColInTblSide`.
         let table_plans: Vec<&PhysicalPlan> = self.shared.table_plans.iter().collect();
@@ -730,31 +870,13 @@ impl IndexLookUpExecutor {
         )
         .map_err(|error| ExecError::Internal(error.to_string().into()))?;
         table_request.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
-        let table_request = Arc::new(table_request);
-        for _ in 0..self.index_lookup_concurrency.max(1) {
-            let shared = Arc::clone(&self.shared);
-            let work_rx = Arc::clone(&work_rx);
-            let table_request = Arc::clone(&table_request);
-            // Go's table workers run under `e.workerCtx`, the context of the
-            // `Next` that started them.
-            self.workers.push(std::thread::spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || loop {
-                let next = work_rx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
-                let Ok(task) = next else {
-                    return;
-                };
-                if shared.finished.load(Ordering::Acquire) {
-                    return;
-                }
-                let started = std::time::Instant::now();
-                let done = task.done.clone();
-                let rows = execute_table_task(&shared, &table_request, task);
-                // Go `execTableTask`'s `TableRowScan` / `TableTaskNum`.
-                if let (Some(stats), Ok(rows)) = (shared.stats.as_ref(), rows.as_ref()) {
-                    stats.table_task_recorder().record_table_task(started, rows.order.len());
-                }
-                let _ = done.send(rows);
-            })));
-        }
+        let workers = LookupWorkerPool::new(self.index_lookup_concurrency, adaptive_limit_controller.is_some());
+        let sender = LookupTaskSender {
+            results: result_tx,
+            workers: Arc::clone(&workers),
+            shared: Arc::clone(&self.shared),
+            table_request: Arc::new(table_request),
+        };
         // Go `startIndexWorker`: the index worker's tracker, which its
         // requests charge (`SetMemTracker(tracker)`).
         let index_mem_tracker = tidb_memory::Tracker::new(tidb_memory::LABEL_FOR_INDEX_WORKER, -1);
@@ -783,19 +905,25 @@ impl IndexLookUpExecutor {
             index_paging: self.index_paging,
             index_look_up_push_down: self.index_look_up_push_down,
             tbl_scan_idx_for_rewrite_partition_id,
+            ctx: worker_ctx,
+            adaptive_limit_controller,
+            pending_handles: Vec::new(),
+            pending_handles_mem_usage: 0,
         };
-        self.workers.push(std::thread::spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
-            index_worker.run(&result_tx, &work_tx);
-        })));
-        self.worker_started = true;
+        let worker = tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+            index_worker.run(&sender);
+        });
+        workers.submit(worker);
+        self.workers = Some(workers);
         Ok(())
     }
 
     /// Go `getResultTask`.
     fn get_result_task(&mut self) -> Result<bool, ExecError> {
-        if self.result_curr.as_ref().is_some_and(|(rows, cursor)| *cursor < rows.order.len()) {
+        if self.result_curr.as_ref().is_some_and(|task| task.cursor < task.rows.order.len()) {
             return Ok(true);
         }
+        self.complete_adaptive_lookup_task();
         let Some(result_ch) = self.result_ch.as_ref() else {
             return Ok(false);
         };
@@ -804,20 +932,89 @@ impl IndexLookUpExecutor {
             return Ok(false);
         };
         let index_fetched = std::time::Instant::now();
-        let rows = done
-            .recv()
-            .map_err(|_| ExecError::Internal("an index lookup table task ended without its rows".into()))??;
+        let TaskDone { rows, mut adaptive_limit_reservation, handles } = done;
+        let rows = match rows.recv() {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(error)) => {
+                abort_adaptive_limit_reservation(self.adaptive_limit_controller.as_deref(), &mut adaptive_limit_reservation);
+                return Err(error);
+            }
+            Err(_) => {
+                abort_adaptive_limit_reservation(self.adaptive_limit_controller.as_deref(), &mut adaptive_limit_reservation);
+                return Err(ExecError::Internal("an index lookup table task ended without its rows".into()));
+            }
+        };
         // Go: release the memory usage of the last task before handling a
         // new one.
-        if let Some((curr, _)) = &self.result_curr {
-            curr.mem_tracker.consume(-curr.mem_usage);
+        if let Some(curr) = &self.result_curr {
+            curr.rows.mem_tracker.consume(-curr.rows.mem_usage)?;
         }
         // Go `getResultTask`'s `NextWaitIndexScan` / `NextWaitTableLookUpResp`.
         if let Some(stats) = self.shared.stats.as_ref() {
             stats.stats.record_next_wait(index_fetched - start, std::time::Duration::ZERO, index_fetched.elapsed());
         }
-        self.result_curr = Some((rows, 0));
+        self.result_curr = Some(ResultTask { rows, cursor: 0, adaptive_limit_reservation, handles });
+        self.complete_adaptive_lookup_task();
         Ok(true)
+    }
+
+    /// Go `completeAdaptiveLookupTask` of `resultCurr`: a fully consumed task
+    /// is the smallest reliable lookup-yield sample. A task that is only
+    /// built or fetched may never be observed by the LIMIT consumer.
+    fn complete_adaptive_lookup_task(&mut self) {
+        let (Some(controller), Some(task)) = (self.adaptive_limit_controller.as_deref(), self.result_curr.as_mut()) else {
+            return;
+        };
+        if task.adaptive_limit_reservation == 0 || task.cursor < task.rows.order.len() {
+            return;
+        }
+        controller.complete_lookup(task.adaptive_limit_reservation, task.handles, task.rows.order.len());
+        task.adaptive_limit_reservation = 0;
+    }
+
+    /// Go `adaptiveLimitIndexLookupEligible` (`builder.go`): merge-sort double
+    /// reads create all SelectResults before rolling handle admission,
+    /// `PushedLimit` already applies its own index-side offset/count
+    /// boundary, pushed-down lookup does not preserve order, and concurrency
+    /// 1 cannot run the index and table workers at the same time.
+    pub(crate) fn adaptive_limit_eligible(&self) -> bool {
+        self.adaptive_limit_controller.is_none()
+            && self.pushed_limit.is_none()
+            && self.shared.keep_order
+            && self.index_lookup_concurrency > 1
+            && !self.adaptive_limit_may_need_merge_sort()
+            && !self.index_look_up_push_down
+    }
+
+    /// Go `adaptiveLimitIndexLookupMayNeedMergeSort`.
+    fn adaptive_limit_may_need_merge_sort(&self) -> bool {
+        if self.partition_table_mode || !self.grouped_ranges.is_empty() {
+            return true;
+        }
+        if self.by_items.is_empty() {
+            return false;
+        }
+        if self.index_plans.is_empty() {
+            return true;
+        }
+        // Correlated access can rebuild groupedRanges from GroupByColIdxs in
+        // Open.
+        !matches!(self.index_plans[0], PhysicalPlan::IndexScan(_)) || !self.group_by_col_idxs.is_empty()
+    }
+
+    /// Go `indexPaging`.
+    pub(crate) fn index_paging(&self) -> bool {
+        self.index_paging
+    }
+
+    /// Sets Go `adaptiveLimitController` and `reportAdaptiveLimitStats`.
+    pub(crate) fn set_adaptive_limit_controller(
+        &mut self,
+        controller: Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>,
+        report_stats: bool,
+    ) {
+        self.adaptive_limit_controller = Some(controller);
+        self.report_adaptive_limit_stats = report_stats;
     }
 }
 
@@ -842,7 +1039,7 @@ struct IndexWorker {
     meta: ExecutorMeta,
     statement: tidb_distsql::remote_scan::PushdownStatementContext,
     dag: tidb_proto::tipb::DagRequest,
-    kv_ranges: Vec<Vec<tidb_txnkv::KeyRange>>,
+    kv_ranges: Vec<Vec<tidb_kv::KeyRange>>,
     table_ids: Vec<i64>,
     index_types: Vec<FieldType>,
     by_items: Vec<tidb_expression_aggregation::ByItems>,
@@ -868,27 +1065,43 @@ struct IndexWorker {
     /// Go `tblScanIdxForRewritePartitionID`: the pushed lookup's table scan,
     /// whose table id each partition's request rewrites.
     tbl_scan_idx_for_rewrite_partition_id: Option<usize>,
+    /// Go `workerCtx`.
+    ctx: tidb_gocontext::Context,
+    /// Go `adaptiveLimitController`: gates handle extraction into lookup
+    /// tasks. The owning `LimitExec` controls its lifecycle; `None` keeps
+    /// legacy admission.
+    adaptive_limit_controller: Option<Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>>,
+    /// Go `pendingHandles`: handles returned beyond the current adaptive
+    /// reservation. DistSQL may return more rows than `Chunk.RequiredRows`.
+    pending_handles: Vec<Handle>,
+    /// Go `pendingHandlesMemUsage`: the pending-handle bytes charged to
+    /// `mem_tracker`.
+    pending_handles_mem_usage: i64,
+}
+
+/// Go `extractedLookupTaskData`'s adaptive fields: the admitted handles an
+/// extraction owns until its task is dispatched.
+#[derive(Default)]
+struct AdaptiveExtraction {
+    /// Go `adaptiveLimitReservation`.
+    reservation: usize,
 }
 
 impl IndexWorker {
     /// Go `startIndexWorker`'s goroutine: the handles of every key range,
     /// one result at a time (or, for a merge, every range merged by the
     /// order-by columns), cut into table tasks.
-    fn run(
-        mut self,
-        result_tx: &SyncSender<TaskDone>,
-        work_tx: &SyncSender<LookupTask>,
-    ) {
+    fn run(mut self, sender: &LookupTaskSender) {
         let total = self.kv_ranges.len();
         let ranges = std::mem::take(&mut self.kv_ranges);
         let fail = |error: ExecError| {
             // Go `syncErr`: a failed task that carries the error.
             let (done_tx, done_rx) = sync_channel(1);
             let _ = done_tx.send(Err(error));
-            let _ = result_tx.send(done_rx);
+            let _ = sender.publish(done_rx.into());
         };
         if self.index_look_up_push_down {
-            if let Err(error) = self.run_push_down(ranges, result_tx, work_tx) {
+            if let Err(error) = self.run_push_down(ranges, sender) {
                 fail(error);
             }
             return;
@@ -928,7 +1141,7 @@ impl IndexWorker {
         for (idx, source) in results.iter_mut().enumerate() {
             // Go `tableLookUpTask.partitionTable = prunedPartitions[curResultIdx]`.
             let partition = self.partition_table_mode.then(|| self.table_ids[idx % self.table_ids.len()]);
-            match self.fetch_handles(source.as_mut(), partition, &mut chk, &handle_offsets, result_tx, work_tx) {
+            match self.fetch_handles(source.as_mut(), partition, &mut chk, &handle_offsets, |task, done| sender.dispatch(task, done)) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(error) => {
@@ -941,6 +1154,7 @@ impl IndexWorker {
         for mut source in results {
             let _ = source.close();
         }
+        self.release_pending_handles();
     }
 
     /// The executor shape of one index result's rows.
@@ -962,7 +1176,7 @@ impl IndexWorker {
     fn select_result(
         &self,
         range_idx: usize,
-        mut kv_range: Vec<tidb_txnkv::KeyRange>,
+        mut kv_range: Vec<tidb_kv::KeyRange>,
         total_ranges: usize,
     ) -> Result<tidb_distsql::select_response::SelectResponseIter, ExecError> {
         let mut dag = self.dag.clone();
@@ -984,8 +1198,7 @@ impl IndexWorker {
             crate::cop_reader::TableRead {
                 store_type: tidb_kv::store_type::StoreType::TiKv,
                 dag,
-                key_ranges: kv_range,
-                key_range_hints: Vec::new(),
+                key_ranges: tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_range).into(),
                 partition_id_and_ranges: Vec::new(),
                 batch_cop: false,
                 schema_version: 0,
@@ -1027,29 +1240,63 @@ impl IndexWorker {
         partition: Option<i64>,
         chk: &mut Chunk,
         handle_offsets: &[usize],
-        result_tx: &SyncSender<TaskDone>,
-        work_tx: &SyncSender<LookupTask>,
+        mut dispatch: impl FnMut(LookupTask, TaskDone) -> Result<(), std::sync::mpsc::SendError<TaskDone>>,
     ) -> Result<bool, ExecError> {
         loop {
-            if let Some(limit) = self.pushed_limit {
-                if self.scanned_keys >= limit.count + limit.offset {
-                    return Ok(false);
-                }
+            if self.reached_pushed_limit() {
+                return Ok(false);
             }
             let start = std::time::Instant::now();
-            let (handles, handles_cap, idx_rows) = self.extract_task_handles(source, chk, handle_offsets)?;
+            // Go `extractLookupTaskData`.
+            let Some(mut adaptive) = self.reserve_lookup()? else {
+                return Ok(false);
+            };
+            let extracted = self.extract_task_handles(source, chk, handle_offsets);
+            if let Some(controller) = self.adaptive_limit_controller.as_deref() {
+                self.batch_size = controller.suggested_batch_size(self.max_batch_size);
+            }
+            let (handles, handles_cap, idx_rows) = match extracted {
+                Ok(extracted) => extracted,
+                Err(error) => {
+                    self.abort_adaptive_limit_reservation(&mut adaptive);
+                    return Err(error);
+                }
+            };
+            self.trim_adaptive_limit_reservation(&mut adaptive, handles.len());
             let finish_fetch = std::time::Instant::now();
             if handles.is_empty() {
+                self.abort_adaptive_limit_reservation(&mut adaptive);
                 return Ok(true);
             }
-            if self.shared.finished.load(Ordering::Acquire) {
+            if self.shared.finished.load(Ordering::Acquire) || self.ctx.err().is_some() {
+                self.abort_adaptive_limit_reservation(&mut adaptive);
                 return Ok(false);
             }
             let finish_build = std::time::Instant::now();
             let (done_tx, done_rx) = sync_channel(1);
+            let handle_count = handles.len();
             let task = LookupTask { id: self.next_task_id, handles, handles_cap, partition, idx_rows, done: done_tx };
             self.next_task_id += 1;
-            if work_tx.send(task).is_err() || result_tx.send(done_rx).is_err() {
+            let done = TaskDone {
+                rows: done_rx,
+                adaptive_limit_reservation: std::mem::take(&mut adaptive.reservation),
+                handles: handle_count,
+            };
+            // Go's index worker that reached its pushed limit runs on through
+            // its next `extractTaskHandles` and `results.Close` before the
+            // table worker it just woke is scheduled -- the woken goroutine
+            // waits in the sender's `runnext` -- so the index response's
+            // memory is released before the task's is charged. A table
+            // worker here is a thread that starts at once; closing the
+            // result first keeps Go's order. (The later close is a no-op.)
+            if self.reached_pushed_limit() {
+                let _ = source.close();
+            }
+            if let Err(std::sync::mpsc::SendError(mut done)) = dispatch(task, done) {
+                abort_adaptive_limit_reservation(
+                    self.adaptive_limit_controller.as_deref(),
+                    &mut done.adaptive_limit_reservation,
+                );
                 return Ok(false);
             }
             // Go `buildAndDispatchLookupTasks`' `FetchHandle`, `TaskWait`,
@@ -1065,9 +1312,8 @@ impl IndexWorker {
     /// the rows are completed tasks, the handles table tasks.
     fn run_push_down(
         &mut self,
-        ranges: Vec<Vec<tidb_txnkv::KeyRange>>,
-        result_tx: &SyncSender<TaskDone>,
-        work_tx: &SyncSender<LookupTask>,
+        ranges: Vec<Vec<tidb_kv::KeyRange>>,
+        sender: &LookupTaskSender,
     ) -> Result<(), ExecError> {
         let total = ranges.len();
         let mut results = Vec::with_capacity(total);
@@ -1113,7 +1359,7 @@ impl IndexWorker {
                         mem_usage: 0,
                         mem_tracker,
                     }));
-                    if result_tx.send(done_rx).is_err() {
+                    if sender.publish(done_rx.into()).is_err() {
                         break 'results;
                     }
                 }
@@ -1122,7 +1368,7 @@ impl IndexWorker {
                     let handles_cap = handles.capacity();
                     let task = LookupTask { id: self.next_task_id, handles, handles_cap, partition, idx_rows: None, done: done_tx };
                     self.next_task_id += 1;
-                    if work_tx.send(task).is_err() || result_tx.send(done_rx).is_err() {
+                    if sender.dispatch(task, done_rx.into()).is_err() {
                         break 'results;
                     }
                 }
@@ -1215,6 +1461,107 @@ impl IndexWorker {
         }
     }
 
+    /// Go `extractLookupTaskData`'s admission: reserve before extracting
+    /// handles so a large DistSQL chunk cannot be admitted directly into
+    /// table lookup tasks beyond the physical window. `None`: admission
+    /// stopped without an error (Go `adaptiveLimitStopped`).
+    fn reserve_lookup(&mut self) -> Result<Option<AdaptiveExtraction>, ExecError> {
+        let Some(controller) = self.adaptive_limit_controller.as_deref() else {
+            return Ok(Some(AdaptiveExtraction::default()));
+        };
+        let (reserved, ok) = controller
+            .reserve_lookup(&self.ctx, self.max_batch_size)
+            .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+        if !ok {
+            return Ok(None);
+        }
+        // The controller applies its current batch limit after waking up.
+        self.batch_size = reserved;
+        Ok(Some(AdaptiveExtraction { reservation: reserved }))
+    }
+
+    /// Go `extractedLookupTaskData.abortAdaptiveLimitReservation`.
+    fn abort_adaptive_limit_reservation(&self, adaptive: &mut AdaptiveExtraction) {
+        abort_adaptive_limit_reservation(self.adaptive_limit_controller.as_deref(), &mut adaptive.reservation);
+    }
+
+    /// Go `extractedLookupTaskData.trimAdaptiveLimitReservation`.
+    fn trim_adaptive_limit_reservation(&self, adaptive: &mut AdaptiveExtraction, actual_handles: usize) {
+        if adaptive.reservation <= actual_handles {
+            return;
+        }
+        if let Some(controller) = self.adaptive_limit_controller.as_deref() {
+            controller.abort_lookup(adaptive.reservation - actual_handles);
+        }
+        adaptive.reservation = actual_handles;
+    }
+
+    /// Go `takePendingHandles`: a DistSQL chunk can contain more handles than
+    /// the current reservation. The excess is retained here and admitted
+    /// under later reservations; retained handles stay charged to the
+    /// executor memory tracker.
+    fn take_pending_handles(&mut self, handles: &mut Vec<Handle>) {
+        if self.adaptive_limit_controller.is_none() || self.pending_handles.is_empty() {
+            return;
+        }
+        let available = self.batch_size.saturating_sub(handles.len());
+        if available == 0 {
+            return;
+        }
+        let count = available.min(self.pending_handles.len());
+        let moved: Vec<Handle> = self.pending_handles.drain(..count).collect();
+        self.release_pending_handles_memory(&moved);
+        handles.extend(moved);
+    }
+
+    /// Go `reachedPushedLimit`.
+    fn reached_pushed_limit(&self) -> bool {
+        self.pushed_limit
+            .is_some_and(|limit| self.pending_handles.is_empty() && self.scanned_keys >= limit.count + limit.offset)
+    }
+
+    /// Go `appendExtractedHandle`: a handle beyond the batch is kept pending,
+    /// answering the bytes to charge for it.
+    fn append_extracted_handle(&mut self, handles: &mut Vec<Handle>, handle: Handle) -> i64 {
+        if self.adaptive_limit_controller.is_some() && handles.len() >= self.batch_size {
+            let usage = SIZEOF_INTERFACE as i64 + handle.mem_usage() as i64;
+            self.pending_handles.push(handle);
+            return usage;
+        }
+        handles.push(handle);
+        0
+    }
+
+    /// Go `consumePendingHandlesMemory`.
+    fn consume_pending_handles_memory(&mut self, usage: i64) -> Result<(), ExecError> {
+        if usage <= 0 {
+            return Ok(());
+        }
+        self.pending_handles_mem_usage += usage;
+        self.mem_tracker.consume(usage)?;
+        Ok(())
+    }
+
+    /// Go `releasePendingHandlesMemory`.
+    fn release_pending_handles_memory(&mut self, handles: &[Handle]) {
+        if self.pending_handles_mem_usage == 0 {
+            return;
+        }
+        let usage: i64 = handles.iter().map(|handle| SIZEOF_INTERFACE as i64 + handle.mem_usage() as i64).sum();
+        let usage = usage.min(self.pending_handles_mem_usage);
+        self.pending_handles_mem_usage -= usage;
+        let _ = self.mem_tracker.consume(-usage);
+    }
+
+    /// Go `releasePendingHandles`.
+    fn release_pending_handles(&mut self) {
+        if self.pending_handles_mem_usage > 0 {
+            let _ = self.mem_tracker.consume(-self.pending_handles_mem_usage);
+        }
+        self.pending_handles = Vec::new();
+        self.pending_handles_mem_usage = 0;
+    }
+
     /// Go `extractTaskHandles`.
     fn extract_task_handles(
         &mut self,
@@ -1222,12 +1569,33 @@ impl IndexWorker {
         chk: &mut Chunk,
         handle_offsets: &[usize],
     ) -> Result<(Vec<Handle>, usize, Option<Chunk>), ExecError> {
+        // A SelectResult may return more rows than requested. Excess handles
+        // are charged once per extraction on every return path.
+        let mut pending_handles_mem_usage = 0;
+        let extracted = self.extract_task_handles_inner(source, chk, handle_offsets, &mut pending_handles_mem_usage);
+        if self.adaptive_limit_controller.is_some() {
+            self.consume_pending_handles_memory(pending_handles_mem_usage)?;
+        }
+        extracted
+    }
+
+    fn extract_task_handles_inner(
+        &mut self,
+        source: &mut dyn Executor,
+        chk: &mut Chunk,
+        handle_offsets: &[usize],
+        pending_handles_mem_usage: &mut i64,
+    ) -> Result<(Vec<Handle>, usize, Option<Chunk>), ExecError> {
         let mut handles = Vec::new();
         // Go `retChk`: under `checkIndexValue`, every index row read.
         let mut ret_chk: Option<Chunk> = None;
         // Go `cap(handles)`: made at the first chunk's row count, then
         // grown by `append`.
         let mut handles_cap = 0;
+        self.take_pending_handles(&mut handles);
+        if !handles.is_empty() {
+            handles_cap = go_append_cap(handles.len(), 0, SIZEOF_INTERFACE);
+        }
         let max_chunk_size = self.meta.max_chunk_size();
         while handles.len() < self.batch_size {
             let mut required_rows = self.batch_size - handles.len();
@@ -1261,8 +1629,12 @@ impl IndexWorker {
                         return Ok((handles, handles_cap, ret_chk));
                     }
                 }
-                handles_cap = go_append_cap(handles.len() + 1, handles_cap, SIZEOF_INTERFACE);
-                handles.push(get_handle(&self.shared, chk.get_row(i), handle_offsets, GetHandleType::FromIndex)?);
+                let handle = get_handle(&self.shared, chk.get_row(i), handle_offsets, GetHandleType::FromIndex)?;
+                let before = handles.len();
+                *pending_handles_mem_usage += self.append_extracted_handle(&mut handles, handle);
+                if handles.len() > before {
+                    handles_cap = go_append_cap(handles.len(), handles_cap, SIZEOF_INTERFACE);
+                }
             }
             if let Some(check) = self.shared.check_index_value.as_ref() {
                 let ret = ret_chk.get_or_insert_with(|| Chunk::new(&check.idx_col_tps, self.batch_size, self.batch_size));
@@ -1312,11 +1684,11 @@ fn get_handle(
         let encoded = tidb_codec::encode_key_in_timezone(&zone, &datums)
             .map_err(|error| ExecError::Internal(error.to_string().into()))?;
         Handle::Common(
-            tidb_txnkv::CommonHandle::new(encoded).map_err(|error| ExecError::Internal(error.to_string().into()))?,
+            tidb_kv::CommonHandle::new(encoded).map_err(|error| ExecError::Internal(error.to_string().into()))?,
         )
     } else {
         let idx = handle_idx.first().copied().unwrap_or(0);
-        Handle::Int(tidb_txnkv::IntHandle::new(row.get_int64(idx)))
+        Handle::Int(tidb_kv::IntHandle::new(row.get_int64(idx)))
     };
     let partition_handle = match tp {
         GetHandleType::FromIndex => shared.partition_handle_from_index,
@@ -1324,7 +1696,7 @@ fn get_handle(
     };
     if partition_handle {
         let pid = row.get_int64(row.len() - 1);
-        handle = Handle::Partition(tidb_txnkv::PartitionHandle::new(pid, Some(handle)));
+        handle = Handle::Partition(tidb_kv::PartitionHandle::new(pid, Some(handle)));
     }
     Ok(handle)
 }
@@ -1342,8 +1714,8 @@ fn execute_table_task(
     // position, and the later positions of a repeated one, taken in the
     // index's order before the table reader sorts the handles.
     let check_index_order = shared.check_index_value.as_ref().map(|_| {
-        let mut index_order = tidb_txnkv::HandleMap::new();
-        let mut duplicated_index_order = tidb_txnkv::HandleMap::new();
+        let mut index_order = tidb_kv::HandleMap::new();
+        let mut duplicated_index_order = tidb_kv::HandleMap::new();
         for (i, handle) in handles.iter().enumerate() {
             if index_order.get(handle).is_some() {
                 duplicated_index_order.set(handle.clone(), i);
@@ -1356,8 +1728,8 @@ fn execute_table_task(
     // Go `execTableTask`: the task's tracker under `memTracker`.
     let mem_tracker = tidb_memory::Tracker::new(id, -1);
     mem_tracker.attach_to(&shared.mem_tracker);
-    let index_order: Option<tidb_txnkv::HandleMap<usize>> = shared.keep_order.then(|| {
-        let mut order = tidb_txnkv::HandleMap::new();
+    let index_order: Option<tidb_kv::HandleMap<usize>> = shared.keep_order.then(|| {
+        let mut order = tidb_kv::HandleMap::new();
         for (i, handle) in handles.iter().enumerate() {
             order.set(handle.clone(), i);
         }
@@ -1402,8 +1774,8 @@ fn execute_table_task(
     let mut mem_usage = (handles_cap * SIZEOF_INTERFACE) as i64
         + reader.mem_usage()
         + handles.iter().map(Handle::mem_usage).sum::<u64>() as i64
-        + index_order.as_ref().map_or(0, tidb_txnkv::HandleMap::mem_usage);
-    mem_tracker.consume(mem_usage);
+        + index_order.as_ref().map_or(0, tidb_kv::HandleMap::mem_usage);
+    mem_tracker.consume(mem_usage)?;
     let mut chunks = Vec::new();
     let mut order = Vec::new();
     // Go `task.rows = make([]chunk.Row, 0, handleCnt)`.
@@ -1427,7 +1799,7 @@ fn execute_table_task(
         // Go: each filled chunk's `MemoryUsage`.
         let chunk_usage = chk.memory_usage();
         mem_usage += chunk_usage;
-        mem_tracker.consume(chunk_usage);
+        mem_tracker.consume(chunk_usage)?;
         let index = chunks.len();
         order.extend((0..chk.num_rows()).map(|row| (index, row)));
         rows_cap = go_append_cap(order.len(), rows_cap, SIZEOF_CHUNK_ROW);
@@ -1436,12 +1808,12 @@ fn execute_table_task(
     let _ = reader.close();
     let rows_usage = (rows_cap * SIZEOF_CHUNK_ROW) as i64;
     mem_usage += rows_usage;
-    mem_tracker.consume(rows_usage);
+    mem_tracker.consume(rows_usage)?;
     // Go `executeTask`: a handle the table did not answer is a lookup
     // inconsistency (`consistency.Reporter.ReportLookupInconsistent`).
     let handle_cnt = handles.len();
     if handle_cnt != order.len() && !shared.ctx.weak_consistency() && shared.table_plans.len() == 1 {
-        let mut obtained_handles_map = tidb_txnkv::HandleMap::new();
+        let mut obtained_handles_map = tidb_kv::HandleMap::new();
         for &(chunk, row) in &order {
             let handle = get_handle(shared, chunks[chunk].get_row(row), &shared.handle_idx, GetHandleType::FromTable)?;
             obtained_handles_map.set(handle, true);
@@ -1458,7 +1830,7 @@ fn execute_table_task(
         // Go `task.rowIdx = make([]int, 0, len(task.rows))`.
         let row_idx_usage = (order.len() * SIZEOF_INT) as i64;
         mem_usage += row_idx_usage;
-        mem_tracker.consume(row_idx_usage);
+        mem_tracker.consume(row_idx_usage)?;
         // Go `sort.Sort(task)` by each row's index position.
         let mut keyed = Vec::with_capacity(order.len());
         for (chunk, row) in order {
@@ -1484,8 +1856,8 @@ fn compare_data(
     shared: &Shared,
     check: &CheckIndexValue,
     reader: &mut crate::table_reader::TableReaderExecutor,
-    mut index_order: tidb_txnkv::HandleMap<usize>,
-    duplicated_index_order: &tidb_txnkv::HandleMap<usize>,
+    mut index_order: tidb_kv::HandleMap<usize>,
+    duplicated_index_order: &tidb_kv::HandleMap<usize>,
     idx_rows: Option<&Chunk>,
 ) -> Result<(), ExecError> {
     let idx_row_values = |offset: usize| -> Vec<Datum> {
@@ -1716,6 +2088,10 @@ impl Executor for IndexLookUpExecutor {
         Some(self)
     }
 
+    fn adaptive_limit_node(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     /// Go `IndexLookUpExecutor.Open`: `memTracker` attached to the
     /// statement's, the key ranges built (charging it), then `open`'s reset
     /// and attach again; the workers start at the first `Next`.
@@ -1735,7 +2111,7 @@ impl Executor for IndexLookUpExecutor {
             req.reset();
             return Ok(());
         }
-        if !self.worker_started {
+        if self.workers.is_none() {
             self.start_workers(req.required_rows())?;
         }
         req.reset();
@@ -1743,14 +2119,15 @@ impl Executor for IndexLookUpExecutor {
             if !self.get_result_task()? {
                 return Ok(());
             }
-            let Some((rows, cursor)) = self.result_curr.as_mut() else {
+            let Some(task) = self.result_curr.as_mut() else {
                 return Ok(());
             };
-            let num_to_append = (rows.order.len() - *cursor).min(req.required_rows() - req.num_rows());
-            for &(chunk, row) in &rows.order[*cursor..*cursor + num_to_append] {
-                req.append_row(rows.chunks[chunk].get_row(row));
+            let num_to_append = (task.rows.order.len() - task.cursor).min(req.required_rows() - req.num_rows());
+            for &(chunk, row) in &task.rows.order[task.cursor..task.cursor + num_to_append] {
+                req.append_row(task.rows.chunks[chunk].get_row(row));
             }
-            *cursor += num_to_append;
+            task.cursor += num_to_append;
+            self.complete_adaptive_lookup_task();
             if req.is_full() {
                 return Ok(());
             }
@@ -1760,18 +2137,28 @@ impl Executor for IndexLookUpExecutor {
     /// Go `IndexLookUpExecutor.Close`.
     fn close(&mut self) -> Result<(), ExecError> {
         self.shared.finished.store(true, Ordering::Release);
+        // Go `e.cancelFunc()`: wakes an index worker waiting for adaptive
+        // admission.
+        if let Some(cancel) = self.worker_cancel.take() {
+            cancel.cancel();
+        }
         // Go `channel.Clear(e.resultCh)`: drain so the index worker ends.
         if let Some(result_ch) = self.result_ch.take() {
             while result_ch.recv().is_ok() {}
         }
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
+        if let Some(workers) = self.workers.take() {
+            workers.wait();
         }
-        self.worker_started = false;
         self.result_curr = None;
-        // Go `RegisterStats(e.ID(), e.stats)`.
+        // Go `RegisterStats(e.ID(), e.stats)`, with the direct lookup's
+        // adaptive snapshot.
         if let Some(stats) = self.shared.stats.as_ref() {
-            stats.source.register_stats(stats.plan_id, Box::new(stats.stats.snapshot()));
+            let mut snapshot = stats.stats.snapshot();
+            if self.report_adaptive_limit_stats {
+                snapshot.adaptive_limit_snapshot =
+                    self.adaptive_limit_controller.as_deref().map(|controller| controller.snapshot());
+            }
+            stats.source.register_stats(stats.plan_id, Box::new(snapshot));
         }
         Ok(())
     }
@@ -1796,3 +2183,7 @@ impl Executor for IndexLookUpExecutor {
         self.meta.new_chunk()
     }
 }
+
+#[cfg(test)]
+#[path = "index_lookup_adaptive_tests.rs"]
+mod adaptive_tests;

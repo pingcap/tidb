@@ -24,14 +24,16 @@
 //!   encoding — with [`CodecV1`] as the classic, keyspace-less
 //!   implementation.
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 
 use serde::{Deserialize, Serialize};
-use tidb_tablecodec::table_key::gen_table_prefix;
 use tidb_codec::{encode_bytes, encoded_bytes_len};
+use tidb_goruntime::go_hex::encode_to_string;
 use tidb_goruntime::go_runtime::{GoSharedSlice, GoSliceElementLayout};
 use tidb_model::go_runtime::GoShared;
+use tidb_tablecodec::table_key::gen_table_prefix;
 
 /// Go's private `keyspaceKey`.
 const KEYSPACE_KEY: &str = "keyspace";
@@ -172,20 +174,20 @@ pub fn new_labels(attrs: &[String]) -> Result<Vec<RegionLabel>, LabelError> {
 #[must_use]
 pub fn restore_region_labels(labels: &[RegionLabel]) -> String {
     let mut restored = String::new();
-    let mut written = 0;
     for label in labels {
         match label.key.as_str() {
             DB_KEY | TABLE_KEY | PARTITION_KEY => continue,
             KEYSPACE_KEY if tidb_config_kerneltype::is_next_gen() => continue,
             _ => {}
         }
-        if written > 0 {
+        if !restored.is_empty() {
             restored.push(',');
         }
         restored.push('"');
-        restored.push_str(&restore_region_label(label));
+        restored.push_str(&label.key);
+        restored.push('=');
+        restored.push_str(&label.value);
         restored.push('"');
-        written += 1;
     }
     restored
 }
@@ -288,7 +290,7 @@ pub fn table_range_hex(codec: &dyn LabelCodec, id: i64) -> (String, String) {
             mem_comparable(&gen_table_prefix(id.wrapping_add(1))),
         )
     };
-    (hex_lower(&start_key), hex_lower(&end_key))
+    (encode_to_string(&start_key), encode_to_string(&end_key))
 }
 
 /// Go `NewRuleID`.
@@ -430,27 +432,29 @@ impl Rule {
         let mut has_db = false;
         let mut has_table = false;
         let mut has_partition = false;
-        for index in 0..labels.len() {
-            labels.update(index, |label| match label.key.as_str() {
-                KEYSPACE_KEY if use_keyspace => {
-                    label.value = codec.keyspace_id().to_string();
-                    has_keyspace = true;
+        labels.with_visible_mut(|visible| {
+            for label in visible {
+                match label.key.as_str() {
+                    KEYSPACE_KEY if use_keyspace => {
+                        label.value = codec.keyspace_id().to_string();
+                        has_keyspace = true;
+                    }
+                    DB_KEY => {
+                        db_name.clone_into(&mut label.value);
+                        has_db = true;
+                    }
+                    TABLE_KEY => {
+                        table_name.clone_into(&mut label.value);
+                        has_table = true;
+                    }
+                    PARTITION_KEY if is_partition => {
+                        part_name.clone_into(&mut label.value);
+                        has_partition = true;
+                    }
+                    _ => {}
                 }
-                DB_KEY => {
-                    label.value = db_name.to_owned();
-                    has_db = true;
-                }
-                TABLE_KEY => {
-                    label.value = table_name.to_owned();
-                    has_table = true;
-                }
-                PARTITION_KEY if is_partition => {
-                    label.value = part_name.to_owned();
-                    has_partition = true;
-                }
-                _ => {}
-            });
-        }
+            }
+        });
         if use_keyspace && !has_keyspace {
             labels.push_go(
                 RegionLabel {
@@ -499,20 +503,18 @@ impl Rule {
         self.rule_type = RULE_TYPE.to_owned();
         let mut sorted_ids = ids.to_vec();
         sorted_ids.sort_unstable();
-        self.data = Some(GoShared::new(
+        self.data = Some(GoShared::new(serde_json::Value::Array(
             sorted_ids
                 .iter()
                 .map(|&id| {
                     let (start_key, end_key) = table_range_hex(codec, id);
-                    let mut range = BTreeMap::new();
-                    range.insert("start_key".to_owned(), start_key);
-                    range.insert("end_key".to_owned(), end_key);
-                    range
+                    let mut range = serde_json::Map::new();
+                    range.insert("start_key".to_owned(), start_key.into());
+                    range.insert("end_key".to_owned(), end_key.into());
+                    serde_json::Value::Object(range)
                 })
-                .map(|range| serde_json::to_value(range).expect("string key-range maps serialize"))
-                .collect::<Vec<_>>()
-                .into(),
-        ));
+                .collect(),
+        )));
         self.index = if is_partition {
             RULE_INDEX_PARTITION
         } else {
@@ -543,14 +545,6 @@ impl std::fmt::Display for Rule {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&serde_json::to_string(self).unwrap_or_default())
     }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 /// Go `pd.LabelRulePatch`: rules to set and rule IDs to delete.
@@ -837,8 +831,8 @@ mod tests {
             }));
             let (start, end) =
                 codec.encode_region_range(&gen_table_prefix(1), &gen_table_prefix(2));
-            assert_eq!(ranges(&rule)[0]["start_key"], hex_lower(&start));
-            assert_eq!(ranges(&rule)[0]["end_key"], hex_lower(&end));
+            assert_eq!(ranges(&rule)[0]["start_key"], encode_to_string(&start));
+            assert_eq!(ranges(&rule)[0]["end_key"], encode_to_string(&end));
         } else {
             assert_eq!(rule.id, "schema/db1/t1");
             assert_eq!(labels(&rule).len(), 3);

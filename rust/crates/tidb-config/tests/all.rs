@@ -15,6 +15,9 @@
 //! All topology-independent `tidb-config` integration tests in one process.
 
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 mod auto_scaler_source;
 mod config_basics_source;
 mod config_extras_source;

@@ -14,6 +14,9 @@
 
 //! Executable translation of `BenchmarkRecordGoroutineProfile`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};

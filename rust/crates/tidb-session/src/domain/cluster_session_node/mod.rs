@@ -193,11 +193,9 @@ use tidb_executor::access_path::StatementReadShape;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer, SwappableSnapshot};
 use tidb_planner::transaction_control::{
-    classify_transaction_control, classify_transaction_control_stmt, TransactionControl,
+    classify_transaction_control_stmt, TransactionControl,
 };
-use tidb_txnkv::transaction::SchemaLeaseChecker;
-
-use tidb_stats_handle_cache::StatsTableRowCache;
+use tidb_kv::transaction::SchemaLeaseChecker;
 
 use tidb_domain_core::cluster_account_seam::ClusterAccountWriter;
 #[cfg(test)]
@@ -224,8 +222,6 @@ mod binding_maintenance;
 mod catalog_follower;
 pub use binding_maintenance::init_binding_handle;
 use tidb_ddl::worker as ddl;
-#[cfg(test)]
-use crate::statement_lifecycle::{back_off_upper_ms, jitter_below, RETRY_BACK_OFF_CAP_MS};
 use crate::statement_lifecycle::{ReadStatement, StatementLifecycle};
 use crate::txn_manager::{CommitHooks, CommitTxnRegions, TxnManager};
 #[cfg(test)]
@@ -513,7 +509,12 @@ impl<'s> ClusterServerSession<'s> {
 
     /// Go `TransactionContext.GetKeyInPessimisticLockCache`.
     pub fn get_key_in_pessimistic_lock_cache(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.node.txn.explicit().and_then(|txn| txn.get_key_in_pessimistic_lock_cache(key))
+        self.node
+            .txn
+            .explicit()
+            .and_then(|txn| txn.pessimistic_lock_cache())
+            .and_then(|cache| cache.get_key_in_pessimistic_lock_cache(key))
+            .flatten()
     }
 
     /// The same session and store half for a shorter borrow, as a step that
@@ -712,7 +713,7 @@ impl CommitHooks for NodeCommitHooks {
             .catalog
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let redaction = tidb_txnkv::driver::transaction_error::Redaction::current();
+        let redaction = tidb_kv::driver::transaction_error::Redaction::current();
         transactions::try_replace_write_conflict_error(error, redaction, |table_id| {
             catalog
                 .table_names_by_id(table_id)
@@ -867,6 +868,7 @@ impl<'s> ClusterServerSession<'s> {
         resource_group: &str,
         read_only: bool,
     ) -> Result<(), SqlQueryError> {
+        self.session.reset_statement_retargets_txn_resource_group();
         // Go `executeStmtImpl`: `PrepareTxnCtx`, then
         // `loadCommonGlobalVariablesIfNeeded` (a no-op once the statement's
         // parse took the copy).
@@ -890,7 +892,6 @@ impl<'s> ClusterServerSession<'s> {
             resource_group,
             node.follower.schema_version(),
         );
-        node.txn.set_pending_size_limits(&self.session);
         // Go `SetOptionsOnTxnActive` reads the session values when the
         // transaction activates, so a pending one follows each statement's.
         if let Some(transaction) = self.node.txn.explicit() {
@@ -904,7 +905,7 @@ impl<'s> ClusterServerSession<'s> {
     /// implicit transaction. A pessimistic statement's locking point reads
     /// lock inside execution with returned row values (Go
     /// `PointGetExecutor.getAndLock`, `InitReturnValues` /
-    /// `SetPessimisticLockCache`), through `TableStorage::lock_keys_for_read`.
+    /// `SetPessimisticLockCache`), through `TableStorage::lock_keys`.
     pub fn with_prelocked_statement<T>(
         &mut self,
         shape: StatementReadShape,
@@ -979,7 +980,7 @@ impl<'s> ClusterServerSession<'s> {
         // Go's pessimistic point write folds its row read INTO its lock inside
         // execution (`PointGetExecutor.getAndLock`,
         // `pkg/executor/point_get.go:612-624`): the executor locks the keys its
-        // plan names through `TableStorage::lock_keys_for_read`, so nothing is
+        // plan names through `TableStorage::lock_keys`, so nothing is
         // classified or locked here before the statement compiles.
         let shape = self.autocommit_dml_shape(stmt).unwrap_or(StatementReadShape::Unknown);
         // Go `executorBuilder.getSnapshotTS`: an INSERT / UPDATE / DELETE,
@@ -1523,8 +1524,7 @@ impl<'s> ClusterServerSession<'s> {
     /// Go `preSplitAndScatterTable` after CREATE TABLE, on a node whose
     /// `split-table` is on (Go `EnableSplitTableRegion`).
     fn pre_split_created_tables(&mut self, created: &[i64]) {
-        if created.is_empty() || !tidb_config::config_tree::config::get_global_config().split_table
-        {
+        if created.is_empty() {
             return;
         }
         let regions = self.session.region_store();
@@ -1574,6 +1574,46 @@ impl Session {
 /// Go `DDLExec` over this connection: the session's DDL state and the store
 /// steps the node takes for it.
 impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
+    fn clear_ddl_job_in_queue(&mut self) {
+        self.session
+            .process_plan_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_ddl_job_in_queue = false;
+    }
+
+    /// Go `DDLExec.toErr` over `DDLExec.Next`'s error path.
+    fn ddl_to_err(&mut self, error: SqlQueryError, stmt_schema_ver: i64) -> SqlQueryError {
+        let in_queue = self
+            .session
+            .process_plan_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_ddl_job_in_queue;
+        let table_not_exists = error.identity == Some(tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.identity());
+        if in_queue && !table_not_exists {
+            return error;
+        }
+        // Go `e.Ctx().Txn(true)`'s start timestamp.
+        let check_ts = match self.node.transactions.fresh_timestamp() {
+            Ok(ts) => ts,
+            Err(active_error) => {
+                tidb_logutil::bg_logger().error(
+                    "active txn failed",
+                    &[tidb_log::Field::new("error", tidb_log::Value::Str(active_error.to_string()))],
+                );
+                return error;
+            }
+        };
+        let Some(checker) = self.commit_hooks().schema_lease_checker() else {
+            return error;
+        };
+        match checker.check_schema_ver(check_ts, stmt_schema_ver) {
+            Err(schema_info_err) => SqlQueryError::from(tidb_terror::MysqlError::from_terror(&schema_info_err.error)),
+            Ok(()) => error,
+        }
+    }
+
     fn run_set_tiflash_replica(
         &mut self,
         sql: &str,
@@ -1901,6 +1941,23 @@ impl<'s> ClusterServerSession<'s> {
         // Go `Compile`'s fresh `TelemetryInfo`, for every statement
         // `runStmt` executes -- transaction control included.
         self.session.reset_telemetry_info();
+        // Go `ExecuteStmt`'s `onTxnManagerStmtStartOrRetry` runs for every
+        // statement: a COMMIT or ROLLBACK starts on the transaction's
+        // provider (and warms it up, Go `Compile`) before it ends it. A
+        // BEGIN's request is its own.
+        if matches!(stmt, Stmt::Session(control)
+            if matches!(&**control, tidb_ast::SessionStmt::Commit(_) | tidb_ast::SessionStmt::Rollback { .. }))
+        {
+            self.lifecycle().on_provider_stmt_start(stmt)?;
+        }
+        if classify_transaction_control_stmt(stmt).is_some() {
+            // Go `ExecuteStmt`'s `PrepareTxnCtx` for every statement: outside
+            // a transaction the statement takes the latest schema.
+            self.rebuild_catalog_if_stale();
+            // Go runs a transaction statement as a `SimpleExec` through
+            // `Compile`, `runStmt` and `buildExecutor` before it executes.
+            self.session.assert_simple_statement_path();
+        }
         let controlled = self.control_transaction_parsed(sql, stmt);
         let ran_control = match &controlled {
             Ok(handled) => handled.is_some(),
@@ -1998,7 +2055,7 @@ impl<'s> ClusterServerSession<'s> {
         let parsed = (*self.session).parse_statement(sql).map_err(map_error)?;
         self.session.restore_statement_variables();
         if classify_transaction_control_stmt(&parsed).is_some() {
-            return Ok(PreparedGeneral::new(sql.to_owned(), 0, Vec::new()));
+            return Ok(PreparedGeneral::with_transaction_control(sql, parsed));
         }
         // Go `PrepareExec` plans against the transaction's infoschema
         // (`GetTxnInfoSchema`): the latest schema outside a transaction, so a
@@ -2106,17 +2163,18 @@ impl<'s> ClusterServerSession<'s> {
         // Go `ExecutePreparedStmt` runs `ExecuteStmt`: `Compile`'s fresh
         // `TelemetryInfo` and `runStmt`'s `updateTelemetryMetric`.
         self.session.reset_telemetry_info();
-        // `ExecuteStmt`'s `validateStatementReadOnlyInStaleness` on the
-        // `ExecuteStmt` node (the prepared text is parsed only when the check
-        // applies; an unparsable one is not read-only, as Go's
-        // `GetPreparedStmt` error is).
+        // Go validates the prepared statement node for a stale read.
         if self.session.staleness_requires_read_only() {
-            let prepared = match statement.prepared_ast() {
-                Some(prepared) => Some(prepared.statement().clone()),
-                None => (*self.session).parse_statement(statement.sql()).ok(),
+            let parsed;
+            let prepared = match statement.template().or_else(|| statement.transaction_control()) {
+                Some(retained) => Some(retained),
+                None => {
+                    parsed = (*self.session).parse_statement(statement.sql()).ok();
+                    parsed.as_ref()
+                }
             };
             self.session
-                .validate_execute_read_only_in_staleness(prepared.as_ref())
+                .validate_execute_read_only_in_staleness(prepared)
                 .map_err(map_error)?;
         }
         let process_statement = self
@@ -2128,40 +2186,32 @@ impl<'s> ClusterServerSession<'s> {
         // state disagreeing, with every following statement reading at a fresh
         // timestamp and a racing writer never detected. Routed here the state
         // cannot diverge, whoever calls this.
-        // A retained ordinary template cannot be transaction control:
-        // `prepare_general` returns an untemplated handle for BEGIN/COMMIT/
-        // ROLLBACK.  Avoid reparsing the SQL text on every EXECUTE for the
-        // common DML/query case; the untemplated branch still preserves the
-        // transaction-control route.
-        if statement.template().is_none() && classify_transaction_control(statement.sql()).is_some()
-        {
-            if let Ok(parsed) = (*self.session).parse_statement(statement.sql()) {
-                self.session.count_stmt_node(&parsed);
+        if statement.template().is_none() {
+            // Go executes the prepared control node, including its original
+            // savepoint identifier. Text-only handles still use the session parser.
+            let text_node;
+            let parsed = match statement.transaction_control() {
+                Some(retained) => retained,
+                None => {
+                    text_node = (*self.session).parse_statement(statement.sql()).map_err(map_error)?;
+                    &text_node
+                }
+            };
+            if classify_transaction_control_stmt(parsed).is_some() {
+                self.session.count_stmt_node(parsed);
+                self.session.set_binary_prepared_execution(true);
+                let result = self.control_transaction_parsed(statement.sql(), parsed);
+                self.session.set_binary_prepared_execution(false);
+                self.session.update_telemetry_metric();
+                result?;
+                self.session.count_executed_statement();
+                return Ok(GeneralExecuteOutcome::Write(WriteOutcome {
+                    affected_rows: 0,
+                    last_insert_id: 0,
+                }));
             }
             self.session.set_binary_prepared_execution(true);
-            let result = self.control_transaction(statement.sql());
-            self.session.set_binary_prepared_execution(false);
-            self.session.update_telemetry_metric();
-            result?;
-            self.session.count_executed_statement();
-            return Ok(GeneralExecuteOutcome::Write(WriteOutcome {
-                affected_rows: 0,
-                last_insert_id: 0,
-            }));
-        }
-        // `prepare_general` has already routed ordinary parsed DML/query
-        // templates. Re-running `statement_stored_state_change` here would
-        // parse the same SQL text on every EXECUTE (visible in YCSB insert
-        // samples); only routed statements without a retained template need
-        // the SQL route at execute time.
-        if statement.template().is_none() {
-            // prepare_general retains only text for dedicated routes. Parse
-            // once and use the same completion/durability owner as COM_QUERY.
-            let parsed = (*self.session)
-                .parse_statement(statement.sql())
-                .map_err(map_error)?;
-            self.session.set_binary_prepared_execution(true);
-            let result = self.execute_write_parsed(statement.sql(), &parsed);
+            let result = self.execute_write_parsed(statement.sql(), parsed);
             self.session.set_binary_prepared_execution(false);
             if let Some(outcome) = result? {
                 self.node.ok_packet = outcome;
@@ -2173,6 +2223,8 @@ impl<'s> ClusterServerSession<'s> {
         let params = crate::domain::pipeline_session::prepared_parameters(values);
         let sql = statement.sql().to_owned();
         let prepared_ast = statement.prepared_ast().cloned();
+        let snapshot_ts_evaluator = prepared_ast.as_ref().and_then(crate::PreparedAst::snapshot_ts_evaluator);
+        self.session.set_executing_snapshot_ts_evaluator(snapshot_ts_evaluator);
         let retained = statement.template();
         let (effective_template, binding_sql) = retained.map_or((None, None), |template| {
             let (effective, binding_sql) =
@@ -2226,6 +2278,11 @@ impl<'s> ClusterServerSession<'s> {
                 // has completed.
                 self.session
                     .begin_prepared_routed_statement_observation(&sql, template);
+                // Go `ExecuteStmt`'s `onTxnManagerStmtStartOrRetry`, before
+                // `Compile`'s plan-cache lookup (whose miss warms the
+                // statement's provider up).
+                self.session.on_stmt_start(template);
+                self.lifecycle().on_provider_stmt_start(template)?;
             }
             self.session.set_binary_prepared_execution(true);
             self.session.reset_context_of_prepared_stmt(&sql, template);
@@ -2235,10 +2292,13 @@ impl<'s> ClusterServerSession<'s> {
                 .update_prepared_tables_for_plan_cache(template)
                 .map_err(map_error)?;
         }
-        let cache_allowed = effective.is_some_and(|template| {
-            self.session
-                .prepared_plan_cache_allowed_for_statement(template)
-        });
+        // A stale read plans afresh, as every other stale read here does
+        // (`prepared_plan_cache_environment`).
+        let cache_allowed = snapshot_ts_evaluator.is_none()
+            && effective.is_some_and(|template| {
+                self.session
+                    .prepared_plan_cache_allowed_for_statement(template)
+            });
         // On a Go plan-cache miss, physical optimization first gives
         // TryFastPlan this shape; the point plan it returns is what later
         // cache hits rebuild. Do not substitute the generic SELECT tree for
@@ -2257,23 +2317,12 @@ impl<'s> ClusterServerSession<'s> {
             statement.select_plan()
         };
         let fast_select = select_candidate.is_some();
-        let cached_dml = cache_allowed
-            .then(|| statement.dml_plan())
-            .flatten()
-            .and_then(|plan| {
-                self.session
-                    .get_plan_from_plan_cache(
-                        &plan,
-                        &params,
-                        effective.expect("cacheable prepared DML retains a statement"),
-                        binding_sql.as_deref(),
-                    )
-                    .unwrap_or_else(|failure| {
-                        generate_new_plan_error = Some(failure);
-                        None
-                    })
-            });
-        let direct_dml = cached_dml.is_some();
+        // A cacheable prepared DML is looked up inside the statement
+        // lifecycle below, as a SELECT is: a miss's `Optimize` evaluates an
+        // uncorrelated subquery against the statement's snapshot (Go reads
+        // it through the provider `ExecuteStmt` started before `Compile`).
+        let dml_candidate = cache_allowed.then(|| statement.dml_plan()).flatten();
+        let direct_dml = dml_candidate.is_some();
         let direct = fast_select || direct_dml;
         let bound_template = if direct && !fast_select {
             None
@@ -2424,19 +2473,28 @@ impl<'s> ClusterServerSession<'s> {
                     )
                     .map_err(map_error);
             }
-            if direct_dml {
-                let cached = cached_dml
+            if let Some(plan) = &dml_candidate {
+                let template = effective.expect("cacheable prepared DML retains a statement");
+                let prepared = prepared_ast
                     .as_ref()
-                    .expect("direct prepared DML carries its bound statement");
-                let output = session
-                    .execute_cached_prepared_dml_for(
-                        cached,
-                        prepared_ast
-                            .as_ref()
-                            .expect("direct prepared DML has its retained definition"),
-                    )
-                    .map_err(map_error)?;
-                return Ok(output);
+                    .expect("direct prepared DML has its retained definition");
+                match session.get_plan_from_plan_cache(plan, &params, template, binding_sql.as_deref()) {
+                    Ok(Some(cached)) => {
+                        return session.execute_cached_prepared_dml_for(&cached, prepared).map_err(map_error);
+                    }
+                    // Go `generateNewPlan`'s error is the statement's.
+                    Err(failure) => {
+                        return session
+                            .run_failed_generate_new_plan_for(template, &params, failure, prepared)
+                            .map_err(map_error);
+                    }
+                    // Not cacheable here: the statement compiles as a bound one.
+                    Ok(None) => {
+                        let bound = tidb_executor::bind_statement(template.clone(), &params)
+                            .map_err(|error| map_error(error.into()))?;
+                        return session.run_parsed_bound_owned_for(bound, prepared).map_err(map_error);
+                    }
+                }
             }
             if let Some(bound) = bound_template.as_ref().cloned() {
                 session
@@ -2988,7 +3046,7 @@ impl crate::stored_state_service::AccountService for ClusterAccountService {
             .open_system_session()
             .map_err(sql_query_error_to_driver)?;
         // Go's privilege SQL runs under `kv.InternalTxnPrivilege`.
-        session.set_internal_request_source(tidb_txnkv::INTERNAL_TXN_PRIVILEGE);
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_PRIVILEGE);
         Ok(Box::new(AccountSystemSession(session)))
     }
 
@@ -3308,8 +3366,29 @@ fn with_exec_option_of<H, T>(
         }
         Ok(())
     })();
+    let started = std::time::Instant::now();
     let result = applied.and_then(|()| run(holder));
     let session = session_of(holder);
+    // Go `ExecRestrictedSQL`: a restricted operation that answered its rows
+    // is one `internal` sample in both duration histograms, under the
+    // session's database labels (its statement's tables are not kept here:
+    // with Status.RecordDBLabel on, the current database labels it).
+    if result.is_ok() {
+        let cost = started.elapsed().as_secs_f64();
+        let record_db_label =
+            tidb_config::config_tree::config::get_global_config().status.record_db_label;
+        let resource_group = session.active_resource_group().to_owned();
+        for db in tidb_metrics::metricsutil::get_db_names(record_db_label, [], &session.vars.current_db) {
+            for histogram in [
+                &*tidb_metrics::server::QUERY_DURATION_HISTOGRAM,
+                &*tidb_metrics::server::COMMAND_DURATION_HISTOGRAM,
+            ] {
+                histogram
+                    .with_label_values(&["internal", &db, &resource_group])
+                    .observe(cost);
+            }
+        }
+    }
     for (name, value) in [
         (TIDB_ANALYZE_VERSION, prev_stats_ver),
         (TIDB_ENABLE_ANALYZE_SNAPSHOT, prev_analyze_snapshot),
@@ -3332,9 +3411,11 @@ fn with_exec_option_of<H, T>(
     result
 }
 
-/// Go `ExecuteInternal(ctx, sql)` on an internal session: the session takes
-/// the request source `ctx` carries, and answers the drained rows with their
-/// result fields.
+/// Go `ExecuteInternal(ctx, sql)`: the session takes the request source
+/// `ctx` carries and runs the statement as restricted SQL (Go sets
+/// `InRestrictedSQL` for the call and restores it), answering the drained
+/// rows with their result fields. Every internal execution on a store
+/// session goes through here.
 pub(crate) fn execute_internal_under(
     session: &mut Session,
     context: &dyn tidb_sqlexec::ExecutionContext,
@@ -3352,10 +3433,10 @@ pub(crate) fn execute_internal_under(
     // Go `executeStmtImpl`: "honor a canceled caller before executing the
     // next statement".
     sessions::honor_canceled_caller(context)?;
-    let (rows, fields) = session
-        .node_conn()
-        .execute_internal_fields(sql)
-        .map_err(boxed_sql_query_error)?;
+    let restricted = std::mem::replace(&mut session.vars.restricted_sql, true);
+    let result = session.node_conn().execute_internal_fields(sql);
+    session.vars.restricted_sql = restricted;
+    let (rows, fields) = result.map_err(boxed_sql_query_error)?;
     Ok((rows, sessions::stats_result_fields(fields)))
 }
 
@@ -3558,7 +3639,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
             .map_err(sql_query_error_to_driver)?;
         // Go `AlterDDLJobExec.Open` releases its system session under
         // `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`.
-        session.set_internal_request_source(tidb_txnkv::INTERNAL_TXN_DDL);
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_DDL);
         let sess = crate::ddl_session_pool::ddl_session(session, domain.global_vars.clone());
         tidb_executor::operate_ddl_jobs::process_alter_ddl_job_config(
             &sess,
@@ -3582,7 +3663,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
             .map_err(sql_query_error_to_driver)?;
         // Go `CommandDDLJobsExec`'s system session runs under
         // `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`.
-        session.set_internal_request_source(tidb_txnkv::INTERNAL_TXN_DDL);
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_DDL);
         let sess = crate::ddl_session_pool::ddl_session(session, domain.global_vars.clone());
         let process: job_control::JobCommand = match kind {
             tidb_ast::AdminDdlJobControlKind::Cancel => job_control::cancel_running_job,
@@ -3622,7 +3703,8 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
 
 
 /// Spawns the TiFlash replica availability poller over the node's catalog
-/// watch, DDL executor, and the store's PD HTTP client (Go
+/// watch and DDL executor; it reaches PD through the TiFlash replica manager
+/// the node installed over the store's PD HTTP client (Go
 /// `initTiFlashReplicaManager` over `is.pdHTTPCli`). A store without a PD
 /// HTTP client simply never flips availability; the read path answers
 /// accordingly.
@@ -3630,23 +3712,10 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
 pub fn build_tiflash_replica_poll(
     catalog: std::sync::Arc<tidb_infoschema_issyncer::catalog_watch::InfoCache>,
     pd_http_client: Option<tikv_client::pd_http::Client>,
-    security: &tidb_pd_client::ClusterSecurity,
     ddl: Arc<dyn tidb_ddl::tiflash_replica_manager::TiFlashReplicaControl>,
 ) -> Option<tidb_ddl::tiflash_replica_manager::TiFlashReplicaPoller> {
-    let pd_http_client = pd_http_client?;
-    let result = tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::with_pd_http_client(
-        catalog,
-        ddl,
-        pd_http_client,
-        security,
-    );
-    match result {
-        Ok(manager) => Some(manager.spawn()),
-        Err(error) => {
-            eprintln!("tiflash replica poll startup: {error}");
-            None
-        }
-    }
+    pd_http_client?;
+    Some(tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(catalog, ddl).spawn())
 }
 
 #[cfg(test)]

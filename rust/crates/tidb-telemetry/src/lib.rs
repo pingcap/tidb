@@ -15,6 +15,10 @@
 //! Go `pkg/telemetry`: the usage report a node logs every
 //! [`REPORT_INTERVAL`] while telemetry is enabled (`telemetry.go`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 

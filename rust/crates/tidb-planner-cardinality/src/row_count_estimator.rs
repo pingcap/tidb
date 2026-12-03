@@ -701,11 +701,13 @@ pub fn get_index_row_count_with_partial_stats(
     realtime: i64,
     modify_count: i64,
     options: &EstimatorOptions,
+    record_column: &dyn Fn(usize),
 ) -> Result<Option<RowEstimate>, EstimationError> {
     if realtime <= 0 {
         return Ok(Some(tidb_stats::default_row_est(0.0)));
     }
     if columns.len() == 1 {
+        record_column(0);
         let (column, collation) = columns[0];
         let column_ranges = ranges
             .iter()
@@ -729,13 +731,43 @@ pub fn get_index_row_count_with_partial_stats(
         )
         .map(|estimate| Some(tidb_stats::default_row_est(estimate.est)));
     }
+    let column_stats = columns.iter().map(|(column, _)| *column).collect::<Vec<_>>();
     let mut partial_ranges = Vec::with_capacity(ranges.len());
     for range in ranges {
+        // Prefer exponential backoff when every column of the range has
+        // statistics: multiplying single-column selectivities badly
+        // underestimates an index whose columns each have a low NDV. A column
+        // without statistics (e.g. a virtual column) would be skipped by
+        // exponential backoff, so it falls back to the pseudo estimation.
+        let width = range.low_val.len();
+        if width > 1 && column_stats.get(..width).is_some_and(|prefix| prefix.iter().all(Option::is_some)) {
+            // Exponential backoff reads every column of the range.
+            (0..width).for_each(record_column);
+            if let Some((selectivity, _, max_selectivity)) = exp_backoff_estimation_by_col_ids(
+                &column_stats,
+                0,
+                column_stats.len(),
+                false,
+                &[],
+                &[],
+                range,
+                realtime,
+                modify_count,
+                options,
+            )? {
+                partial_ranges.push(super::row_count_column::PartialStatsRange {
+                    column_row_counts: Vec::new(),
+                    exp_backoff: Some((selectivity, max_selectivity)),
+                });
+                continue;
+            }
+        }
         let mut counts = Vec::with_capacity(range.low_val.len());
         for (position, low) in range.low_val.iter().enumerate() {
             let Some((column, collation)) = columns.get(position) else {
                 return Ok(None);
             };
+            record_column(position);
             let last = position + 1 == range.low_val.len();
             let column_range = ColumnRange::new(
                 low.clone(),
@@ -756,9 +788,7 @@ pub fn get_index_row_count_with_partial_stats(
                 .est,
             );
         }
-        partial_ranges.push(super::row_count_column::PartialStatsRange {
-            column_row_counts: counts,
-        });
+        partial_ranges.push(super::row_count_column::PartialStatsRange::new(counts));
     }
     let estimate = super::row_count_column::pseudo_row_count_with_partial_stats(
         &partial_ranges,
@@ -1220,12 +1250,16 @@ impl<'a> IndexEstimationStats<'a> {
 
 /// Go GetRowCountByIndexRanges's common full-range, validity and version
 /// dispatch. Empty virtual_columns corresponds to nil idxCols on recursion.
+/// `record_column` is Go `GetRowCountByColumnRanges`'s
+/// `recordUsedItemStatsStatus`: called with the position (in index order) of
+/// each column whose statistics the partial-statistics estimate reads.
 pub fn get_index_row_count(
     stats: &IndexEstimationStats<'_>,
     virtual_columns: &[bool],
     recursive_indexes: &[Vec<RecursiveIndexStats<'_>>],
     ranges: &[Range],
     options: &EstimatorOptions,
+    record_column: &dyn Fn(usize),
 ) -> Result<RowEstimate, EstimationError> {
     if stats.index.is_some()
         && super::index_range_policy::can_skip_datum_index_estimation(
@@ -1270,6 +1304,7 @@ pub fn get_index_row_count(
                 stats.row_counts.table_realtime,
                 stats.row_counts.table_modify,
                 options,
+                record_column,
             )? {
                 return Ok(estimate);
             }
@@ -1398,8 +1433,8 @@ pub fn get_index_row_count(
         };
         if position < range.low_val.len() {
             let suffix = Range {
-                low_val: vec![range.low_val[position].clone()],
-                high_val: vec![range.high_val[position].clone()],
+                low_val: vec![range.low_val[position].clone()].into(),
+                high_val: vec![range.high_val[position].clone()].into(),
                 collators: vec![range.collators[position]],
                 low_exclude: range.low_exclude,
                 high_exclude: range.high_exclude,
@@ -1409,7 +1444,7 @@ pub fn get_index_row_count(
                 .filter(|_| position < stats.column_ndvs.len())
                 .and_then(|candidates| candidates.first())
             {
-                get_index_row_count(candidate, &[], &[], std::slice::from_ref(&suffix), options)?
+                get_index_row_count(candidate, &[], &[], std::slice::from_ref(&suffix), options, &|_| {})?
                     .est
             } else {
                 get_row_count_by_column_ranges(
@@ -1458,6 +1493,39 @@ pub fn exp_backoff_estimation(
     modify_count: i64,
     options: &EstimatorOptions,
 ) -> Result<Option<(f64, f64, f64)>, EstimationError> {
+    let idx_has_stats = !index.histogram.is_empty() || topn_num(index.top_n.as_ref()) > 0;
+    exp_backoff_estimation_by_col_ids(
+        columns,
+        index.histogram.ndv,
+        index.info.as_ref().map_or(0, |info| info.read().columns.len()),
+        idx_has_stats,
+        virtual_columns,
+        recursive_indexes,
+        range,
+        realtime_row_count,
+        modify_count,
+        options,
+    )
+}
+
+/// Go `expBackoffEstimationByColIDs`, the core of `expBackoffEstimation`
+/// without index statistics: `columns` are the index columns' statistics,
+/// `idx_ndv` the index NDV (0 if unknown), `num_idx_cols` the number of index
+/// columns, and `idx_has_stats` whether the index itself has a histogram or
+/// TopN.
+#[allow(clippy::too_many_arguments)]
+pub fn exp_backoff_estimation_by_col_ids(
+    columns: &[Option<&tidb_stats::column::Column>],
+    idx_ndv: i64,
+    num_idx_cols: usize,
+    idx_has_stats: bool,
+    virtual_columns: &[bool],
+    recursive_indexes: &[Vec<RecursiveIndexStats<'_>>],
+    range: &Range,
+    realtime_row_count: i64,
+    modify_count: i64,
+    options: &EstimatorOptions,
+) -> Result<Option<(f64, f64, f64)>, EstimationError> {
     let mut single_column_results = Vec::with_capacity(range.low_val.len());
     let mut min_sel = 1.0_f64;
     let mut max_sel = 1.0_f64;
@@ -1486,8 +1554,8 @@ pub fn exp_backoff_estimation(
                 if let Some(candidates) = recursive_indexes.get(position) {
                     let one_column_range = Range {
                         collators: vec![range.collators[0]],
-                        low_val: vec![range.low_val[position].clone()],
-                        high_val: vec![range.high_val[position].clone()],
+                        low_val: vec![range.low_val[position].clone()].into(),
+                        high_val: vec![range.high_val[position].clone()].into(),
                         low_exclude: last && range.low_exclude,
                         high_exclude: last && range.high_exclude,
                     };
@@ -1495,13 +1563,23 @@ pub fn exp_backoff_estimation(
                         if candidate.index.is_none_or(|index| index.total_row_count() == 0.0) {
                             continue;
                         }
-                        let Ok(count) = get_index_row_count(
-                            candidate,
-                            &[],
-                            &[],
-                            std::slice::from_ref(&one_column_range),
-                            options,
-                        ) else {
+                        // Go `InjectCall("afterRecursiveIndexEstimation",
+                        // idxID, &countResult, &err)`.
+                        let mut estimated = (
+                            candidate.index.map_or(0, |index| index.histogram.id),
+                            get_index_row_count(
+                                candidate,
+                                &[],
+                                &[],
+                                std::slice::from_ref(&one_column_range),
+                                options, &|_| {},
+                            ),
+                        );
+                        tidb_failpoint::inject_call(
+                            "github.com/pingcap/tidb/pkg/planner/cardinality/afterRecursiveIndexEstimation",
+                            &mut estimated,
+                        );
+                        let Ok(count) = estimated.1 else {
                             // Go marks the dimension estimated only after a
                             // recursive candidate succeeds. Failed candidates
                             // neither lower the maximum nor suppress the
@@ -1520,10 +1598,7 @@ pub fn exp_backoff_estimation(
             // Virtual columns have no own histogram. Omitting their range
             // can discard the index's most selective dimension; Go uses the
             // full index histogram/TopN instead unless recursion supplied it.
-            if !found_stats
-                && virtual_columns.get(position).copied().unwrap_or(false)
-                && (!index.histogram.is_empty() || topn_num(index.top_n.as_ref()) > 0)
-            {
+            if !found_stats && virtual_columns.get(position).copied().unwrap_or(false) && idx_has_stats {
                 return Ok(None);
             }
             if found_stats {
@@ -1548,6 +1623,9 @@ pub fn exp_backoff_estimation(
     }
 
     single_column_results.sort_by(f64::total_cmp);
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/cardinality/cleanEstResults").is_some() {
+        single_column_results.clear();
+    }
     let len = single_column_results.len();
     if len == 1 {
         let only = single_column_results[0];
@@ -1557,14 +1635,10 @@ pub fn exp_backoff_estimation(
         return Ok(None);
     }
 
-    let hist_ndv = if index.histogram.ndv > 0 {
-        index.histogram.ndv
-    } else {
-        realtime_row_count
-    };
+    let hist_ndv = if idx_ndv > 0 { idx_ndv } else { realtime_row_count };
     let mut idx_low_bound = 1.0 / hist_ndv.min(realtime_row_count) as f64;
     let mut min_bound = idx_low_bound;
-    if len < index.info.as_ref().map_or(0, |info| info.read().columns.len()) {
+    if len < num_idx_cols {
         idx_low_bound /= 0.9;
     }
     max_sel = go_max(idx_low_bound, max_sel);
@@ -1876,7 +1950,7 @@ mod equal_cond_selectivity_tests {
                     ndv,
                     lower_bound: Datum::Bytes(b"a".to_vec()),
                     upper_bound: Datum::Bytes(b"z".to_vec()),
-                }],
+                }].into(),
                 null_count: 0,
                 ..super::Histogram::default()
             },
@@ -2059,8 +2133,8 @@ mod recursive_index_estimation_tests {
         ];
         let range = Range {
             collators: vec![tidb_charset::Collation::Binary; 2],
-            low_val: vec![Datum::Int(1), Datum::Int(5)],
-            high_val: vec![Datum::Int(1), Datum::Int(9)],
+            low_val: vec![Datum::Int(1), Datum::Int(5)].into(),
+            high_val: vec![Datum::Int(1), Datum::Int(9)].into(),
             low_exclude: false,
             high_exclude: false,
         };
@@ -2094,7 +2168,7 @@ mod recursive_index_estimation_tests {
                     ndv: 10,
                     lower_bound: Datum::Int(1),
                     upper_bound: Datum::Int(10),
-                }],
+                }].into(),
                 ..Histogram::default()
             },
             top_n: None,
@@ -2105,8 +2179,8 @@ mod recursive_index_estimation_tests {
         let columns = vec![Some(&column), None];
         let range = Range {
             collators: vec![tidb_charset::Collation::Binary; 2],
-            low_val: vec![Datum::Int(1), Datum::Int(5)],
-            high_val: vec![Datum::Int(1), Datum::Int(9)],
+            low_val: vec![Datum::Int(1), Datum::Int(5)].into(),
+            high_val: vec![Datum::Int(1), Datum::Int(9)].into(),
             low_exclude: false,
             high_exclude: false,
         };
@@ -2158,7 +2232,7 @@ mod recursive_index_estimation_tests {
                     ndv: 10,
                     lower_bound: Datum::Int(1),
                     upper_bound: Datum::Int(10),
-                }],
+                }].into(),
                 ..Histogram::default()
             },
             top_n: None,
@@ -2176,8 +2250,8 @@ mod recursive_index_estimation_tests {
         ];
         let range = Range {
             collators: vec![tidb_charset::Collation::Binary; 2],
-            low_val: vec![Datum::Int(1), Datum::Raw(vec![1])],
-            high_val: vec![Datum::Int(1), Datum::Raw(vec![1])],
+            low_val: vec![Datum::Int(1), Datum::Raw(vec![1])].into(),
+            high_val: vec![Datum::Int(1), Datum::Raw(vec![1])].into(),
             low_exclude: false,
             high_exclude: false,
         };
@@ -2217,7 +2291,7 @@ mod recursive_index_estimation_tests {
                     ndv: 100,
                     lower_bound: Datum::Int(1),
                     upper_bound: Datum::Int(10),
-                }],
+                }].into(),
                 ..Histogram::default()
             },
             top_n: None,
@@ -2241,8 +2315,8 @@ mod recursive_index_estimation_tests {
         ];
         let range = Range {
             collators: vec![tidb_charset::Collation::Binary; 2],
-            low_val: vec![Datum::Int(1), Datum::Int(5)],
-            high_val: vec![Datum::Int(1), Datum::Int(9)],
+            low_val: vec![Datum::Int(1), Datum::Int(5)].into(),
+            high_val: vec![Datum::Int(1), Datum::Int(9)].into(),
             low_exclude: false,
             high_exclude: false,
         };
@@ -2273,8 +2347,8 @@ mod recursive_index_estimation_tests {
         ] {
             let range = Range {
                 collators: vec![tidb_charset::Collation::Binary; 1],
-                low_val: vec![low],
-                high_val: vec![high],
+                low_val: vec![low].into(),
+                high_val: vec![high].into(),
                 low_exclude: false,
                 high_exclude: false,
             };
@@ -2311,10 +2385,10 @@ mod recursive_index_estimation_tests {
         };
         let range = Range {
             collators: vec![tidb_charset::Collation::Binary; 1],
-            low_val: vec![Datum::Int(1)],
+            low_val: vec![Datum::Int(1)].into(),
             high_val: vec![Datum::VectorFloat32(
                 tidb_datatype::VectorFloat32::must_create(vec![1.0]),
-            )],
+            )].into(),
             low_exclude: false,
             high_exclude: false,
         };
@@ -2346,8 +2420,8 @@ mod recursive_index_estimation_tests {
             .collect::<Vec<_>>();
         let range = Range {
             collators: vec![tidb_charset::Collation::Binary; 2],
-            low_val: vec![Datum::Raw(vec![1]), Datum::Int(1)],
-            high_val: vec![Datum::Raw(vec![1]), Datum::Int(1)],
+            low_val: vec![Datum::Raw(vec![1]), Datum::Int(1)].into(),
+            high_val: vec![Datum::Raw(vec![1]), Datum::Int(1)].into(),
             low_exclude: false,
             high_exclude: false,
         };
@@ -2509,8 +2583,8 @@ mod version_one_value_tests {
                     }
                     for (low, high, expected) in [(2, 2, 7.0), (1, 3, 22.0)] {
                         let range = Range {
-                            low_val: vec![values[low].clone()],
-                            high_val: vec![values[high].clone()],
+                            low_val: vec![values[low].clone()].into(),
+                            high_val: vec![values[high].clone()].into(),
                             collators: vec![Collation::Binary],
                             low_exclude: false,
                             high_exclude: false,
@@ -2521,7 +2595,7 @@ mod version_one_value_tests {
                             IndexRowCounts::unscaled(100, 0),
                         );
                         let estimate =
-                            get_index_row_count(&stats, &[], &[], &[range], &options).unwrap();
+                            get_index_row_count(&stats, &[], &[], &[range], &options, &|_| {}).unwrap();
                         assert!(
                             (estimate.est - expected).abs() < 1e-10,
                             "index {zone:?} month {month} stats version {version}: {}",
@@ -2580,7 +2654,7 @@ mod version_one_value_tests {
                     ndv: 5,
                     lower_bound: values[0].clone(),
                     upper_bound: values[4].clone(),
-                }],
+                }].into(),
                 ..Histogram::default()
             },
             top_n: None,
@@ -2700,7 +2774,7 @@ mod value_encoding_error_tests {
                     ndv: 0,
                     lower_bound: value.clone(),
                     upper_bound: value.clone(),
-                }],
+                }].into(),
                 ..Histogram::default()
             },
             top_n: None,
@@ -2746,7 +2820,7 @@ mod version_one_index_dispatch_tests {
                     ndv: 5,
                     lower_bound: Datum::Bytes(encode_key(&[Datum::Int(0)]).unwrap()),
                     upper_bound: Datum::Bytes(encode_key(&[Datum::Int(4)]).unwrap()),
-                }],
+                }].into(),
                 ..Histogram::default()
             },
             top_n: None,
@@ -2771,8 +2845,8 @@ mod version_one_index_dispatch_tests {
     fn version_one_index_enumeration_uses_cms_without_v2_growth_scaling() {
         let index = index();
         let range = Range {
-            low_val: vec![Datum::Int(1)],
-            high_val: vec![Datum::Int(3)],
+            low_val: vec![Datum::Int(1)].into(),
+            high_val: vec![Datum::Int(3)].into(),
             collators: vec![Collation::Binary],
             low_exclude: false,
             high_exclude: false,
@@ -2780,15 +2854,15 @@ mod version_one_index_dispatch_tests {
         let context =
             IndexEstimationStats::new(Some(&index), vec![None], IndexRowCounts::unscaled(200, 100));
         let estimate =
-            get_index_row_count(&context, &[], &[], &[range], &EstimatorOptions::default()).unwrap();
+            get_index_row_count(&context, &[], &[], &[range], &EstimatorOptions::default(), &|_| {}).unwrap();
         assert!((estimate.est - 22.0).abs() < 1e-10, "{estimate:?}");
     }
 
     fn range(low: Vec<Datum>, high: Vec<Datum>) -> Range {
         Range {
             collators: vec![Collation::Binary; low.len()],
-            low_val: low,
-            high_val: high,
+            low_val: low.into(),
+            high_val: high.into(),
             low_exclude: false,
             high_exclude: false,
         }
@@ -2854,13 +2928,13 @@ mod version_one_index_dispatch_tests {
                 &[],
                 &[Vec::new(), vec![first]],
                 std::slice::from_ref(&range),
-                &EstimatorOptions::default(),
+                &EstimatorOptions::default(), &|_| {},
             )
             .unwrap();
             assert!((actual.est - 0.05).abs() < 1e-10, "{actual:?}");
         }
         let column_fallback =
-            get_index_row_count(&context, &[], &[], &[range], &EstimatorOptions::default()).unwrap();
+            get_index_row_count(&context, &[], &[], &[range], &EstimatorOptions::default(), &|_| {}).unwrap();
         assert!(
             (column_fallback.est - 2.0).abs() < 1e-10,
             "{column_fallback:?}"
@@ -2883,13 +2957,13 @@ mod version_one_index_dispatch_tests {
             &[],
             &[],
             std::slice::from_ref(&point),
-            &EstimatorOptions::default(),
+            &EstimatorOptions::default(), &|_| {},
         )
         .unwrap();
         assert_eq!(estimate.est, 2.0);
         context.column_is_handle[0] = true;
         assert_eq!(
-            get_index_row_count(&context, &[], &[], &[point], &EstimatorOptions::default())
+            get_index_row_count(&context, &[], &[], &[point], &EstimatorOptions::default(), &|_| {})
                 .unwrap()
                 .est,
             1.0
@@ -2899,7 +2973,7 @@ mod version_one_index_dispatch_tests {
         context.row_counts = IndexRowCounts::unscaled(200, 100);
         let outside = range(vec![Datum::Int(9)], vec![Datum::Int(9)]);
         let estimate =
-            get_index_row_count(&context, &[], &[], &[outside], &EstimatorOptions::default())
+            get_index_row_count(&context, &[], &[], &[outside], &EstimatorOptions::default(), &|_| {})
                 .unwrap();
         assert!((estimate.est - 0.1).abs() < 1e-10, "{estimate:?}");
     }
@@ -2913,7 +2987,7 @@ mod version_one_index_dispatch_tests {
         empty.low_exclude = true;
         empty.high_exclude = true;
         assert_eq!(
-            get_index_row_count(&context, &[], &[], &[empty], &EstimatorOptions::default())
+            get_index_row_count(&context, &[], &[], &[empty], &EstimatorOptions::default(), &|_| {})
                 .unwrap()
                 .est,
             0.0
@@ -2931,7 +3005,7 @@ mod version_one_index_dispatch_tests {
             vec![Datum::Int(1), Datum::Int(2)],
         );
         let estimate =
-            get_index_row_count(&context, &[], &[], &[point], &EstimatorOptions::default()).unwrap();
+            get_index_row_count(&context, &[], &[], &[point], &EstimatorOptions::default(), &|_| {}).unwrap();
         assert!((estimate.est - 7.0).abs() < 1e-10, "{estimate:?}");
     }
 
@@ -2992,7 +3066,7 @@ mod version_one_index_dispatch_tests {
             &[],
             &recursive,
             &[range],
-            &EstimatorOptions::default(),
+            &EstimatorOptions::default(), &|_| {},
         )
         .unwrap();
         assert!((estimate.est - 21.0).abs() < 1e-10, "{estimate:?}");

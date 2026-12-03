@@ -21,6 +21,10 @@
 //! Rust callers pass the tracer explicitly as `Option<&PhaseTracer>`, and
 //! [`PhaseTracerExt`] gives that `Option` Go's nil-receiver methods.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};

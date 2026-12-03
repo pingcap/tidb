@@ -21,7 +21,7 @@
 //! is client-go's `MockOracle`, which tests move forward.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -132,8 +132,6 @@ struct SysState {
     delete_ranges: Vec<(DelRangeTask, u64)>,
     done_ranges: Vec<(DelRangeTask, u64)>,
     raft_kv2: bool,
-    /// Go's `mockHistoryJobForGC` / `mockHistoryJob` failpoints.
-    history_job: Option<fn(i64) -> tidb_model::Job>,
 }
 
 #[derive(Default)]
@@ -220,14 +218,10 @@ impl GcSession for FakeSession<'_> {
         Ok(self.sessions.state.lock().unwrap().raft_kv2)
     }
 
-    fn history_job(&mut self, job_id: i64) -> GcResult<Option<tidb_model::Job>> {
-        Ok(self
-            .sessions
-            .state
-            .lock()
-            .unwrap()
-            .history_job
-            .map(|make| make(job_id)))
+    /// No DDL history: the tests mock it through Go's `mockHistoryJobForGC`
+    /// and `mockHistoryJob` failpoints.
+    fn history_job(&mut self, _job_id: i64) -> GcResult<Option<tidb_model::Job>> {
+        Ok(None)
     }
 }
 
@@ -657,32 +651,18 @@ fn time_equal(
 const MINUTE: Duration = Duration::from_secs(60);
 const MINUTE_NANOS: i64 = 60 * 1_000_000_000;
 
-/// The job Go's `mockHistoryJobForGC` and `mockHistoryJob` failpoints build:
-/// a finished DROP TABLE of table 1 whose old partition is 1 and whose label
-/// rule is `schema/d1/t1`, round-tripped through its encoding.
-fn mock_drop_table_job(job_id: i64, table_id: i64, rule_id: &str) -> tidb_model::Job {
-    let mut job = tidb_model::Job::default();
-    job.version = tidb_model::job_enums::get_job_ver_in_use();
-    job.id = job_id;
-    job.type_ = tidb_model::ActionType::ACTION_DROP_TABLE;
-    job.table_id = table_id;
-    job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropTableArgs {
-        old_partition_ids: vec![table_id],
-        old_rule_ids: if rule_id.is_empty() {
-            Vec::new()
-        } else {
-            vec![rule_id.to_owned()]
-        },
-        ..Default::default()
-    })));
-    let bytes = job.encode(true).unwrap();
-    let mut decoded = tidb_model::Job::default();
-    decoded.decode(&bytes).unwrap();
-    decoded
-}
 
-fn mock_history_job_for_delete_ranges(job_id: i64) -> tidb_model::Job {
-    mock_drop_table_job(job_id, 1, "schema/d1/t1")
+
+/// Go's tests over delete ranges: `mockHistoryJobForGC` (`return(1)`) and
+/// `mockHistoryJob` (`return("schema/d1/t1")`).
+fn mock_delete_range_history_jobs() -> [tidb_failpoint::Guard; 2] {
+    [
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC", "return(1)"),
+        tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJob",
+            r#"return("schema/d1/t1")"#,
+        ),
+    ]
 }
 
 #[test]
@@ -950,7 +930,7 @@ const FAIL_ERR_RESP: usize = 2;
 fn test_delete_ranges_failure() {
     for fail_type in [FAIL_RPC_ERR, FAIL_NIL_RESP, FAIL_ERR_RESP] {
         let s = create_gc_worker_suite();
-        s.sessions.state.lock().unwrap().history_job = Some(mock_history_job_for_delete_ranges);
+        let _history = mock_delete_range_history_jobs();
 
         // Some delete range tasks.
         s.insert_delete_ranges(&[
@@ -1034,7 +1014,7 @@ fn test_delete_ranges_failure() {
 fn test_concurrent_delete_ranges() {
     // The parallelization of deleteRanges works.
     let s = create_gc_worker_suite();
-    s.sessions.state.lock().unwrap().history_job = Some(mock_history_job_for_delete_ranges);
+    let _history = mock_delete_range_history_jobs();
     s.insert_delete_ranges(&[
         (1, 2, "31", "32", 10),
         (3, 4, "33", "34", 10),
@@ -1068,8 +1048,8 @@ fn test_unsafe_destroy_range_for_raftkv2() {
     {
         let mut state = s.sessions.state.lock().unwrap();
         state.raft_kv2 = true;
-        state.history_job = Some(mock_history_job_for_delete_ranges);
     }
+    let _history = mock_delete_range_history_jobs();
     s.insert_delete_ranges(&[
         (1, 2, "1", "2", 5),
         (3, 4, "3", "4", 10),
@@ -1993,17 +1973,23 @@ fn test_unified_gc_in_multi_batches_of_keyspaces(
     }
 
     let s = create_gc_worker_suite_with(None, keyspaces);
-    s.job()
-        .load_keyspaces_batch_size
-        .store(load_batch_size, Ordering::Release);
+    let _batch_size = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/gcworker/overrideLoadKeyspacesBatchSize",
+        &format!("return({load_batch_size})"),
+    );
+    let batch_count = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&batch_count);
+    let _batch_count = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/store/gcworker/getLoadKeyspacesBatchCount",
+        move |count| {
+            observed.store(*count.downcast_mut::<usize>().expect("the batch count"), Ordering::Release);
+        },
+    );
     s.split_at_keys(&splits);
     s.job().resolve_locks(100, 10).unwrap();
     assert_eq!(expected, collect_and_merge_ranges(&s.kv));
     assert_eq!(count as usize * 2 + 6, scan_lock_count(&s.kv));
-    assert_eq!(
-        expected_batch_count,
-        s.job().load_keyspaces_batch_count.load(Ordering::Acquire)
-    );
+    assert_eq!(expected_batch_count, batch_count.load(Ordering::Acquire));
 }
 
 #[test]
@@ -2030,6 +2016,18 @@ fn test_resolve_locks_with_keyspaces_unified_gc_in_multi_batches_of_keyspaces_mu
 ) {
     // Batches: [max-5, -4, -3], [-2, -1, max].
     test_unified_gc_in_multi_batches_of_keyspaces(MAX_KEYSPACE_ID_FOR_TEST - 5, 6, 1, 3, 2);
+}
+
+/// Go `runGCJob`'s `mockRunGCJobFail`: the job fails before it starts.
+#[test]
+fn mock_run_gc_job_fail_fails_the_job() {
+    let s = create_gc_worker_suite();
+    s.set_sync_wait_time(Duration::ZERO);
+    let concurrency = GcConcurrency { v: 1, is_auto: false };
+    let safe_point = s.must_alloc_ts();
+    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/gcworker/mockRunGCJobFail", "return");
+    let error = s.job().run_gc_job(safe_point, concurrency).unwrap_err();
+    assert!(error.to_string().contains("mock failure of runGCJoB"), "{error}");
 }
 
 #[test]
@@ -2240,8 +2238,8 @@ fn test_start_with_run_gc_job_failures() {
 #[test]
 fn test_gc_placement_rules() {
     let s = create_gc_worker_suite();
-    s.sessions.state.lock().unwrap().history_job =
-        Some(|job_id| mock_drop_table_job(job_id, 10, ""));
+    let _history =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC", "return(10)");
 
     let cache = Mutex::new(std::collections::HashSet::new());
     let range = DelRangeTask {
@@ -2272,7 +2270,7 @@ fn test_gc_placement_rules() {
 #[test]
 fn a_failed_label_rule_delete_keeps_its_delete_range_task() {
     let s = create_gc_worker_suite();
-    s.sessions.state.lock().unwrap().history_job = Some(mock_history_job_for_delete_ranges);
+    let _history = mock_delete_range_history_jobs();
     s.insert_delete_ranges(&[(1, 2, "1", "2", 10)]);
     let concurrency = GcConcurrency { v: 1, is_auto: false };
     s.rules.fail_label_deletes(Some("held back at the PD journal cutover"));
@@ -2286,7 +2284,7 @@ fn a_failed_label_rule_delete_keeps_its_delete_range_task() {
 #[test]
 fn test_gc_label_rules() {
     let s = create_gc_worker_suite();
-    s.sessions.state.lock().unwrap().history_job = Some(mock_history_job_for_delete_ranges);
+    let _history = mock_delete_range_history_jobs();
     let range = DelRangeTask {
         job_id: 1,
         element_id: 1,
@@ -2383,42 +2381,21 @@ fn test_named_gc_requests() {
     }
 }
 
-/// Go master's `mockHistoryJobForGC` `mview-cutover:<old>:<shadow>[:<oldMLog>[:<newMLog>]]`
-/// job: a fourth value marks it cancelled.
-fn mock_mview_cutover_job(job_id: i64, old_mlog_id: i64, new_mlog_id: i64) -> tidb_model::Job {
-    let mut job = tidb_model::Job::default();
-    job.version = tidb_model::job_enums::get_job_ver_in_use();
-    job.id = job_id;
-    job.type_ = tidb_model::ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER;
-    job.table_id = 20;
-    if new_mlog_id != 0 {
-        job.state = tidb_model::JobState::CANCELLED;
-    }
-    job.fill_args(Some(tidb_model::GoShared::new(tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
-        old_mview_id: 20,
-        shadow_table_id: 30,
-        old_mlog_id,
-        new_mlog_id,
-        build_read_tso: 1,
-        ..Default::default()
-    })));
-    let bytes = job.encode(true).unwrap();
-    let mut decoded = tidb_model::Job::default();
-    decoded.decode(&bytes).unwrap();
-    decoded
-}
 
 /// Go master `TestGCPlacementRulesForMaterializedViewOutOfPlaceCutover`.
 #[test]
 fn test_gc_placement_rules_for_materialized_view_out_of_place_cutover() {
-    let cases: [(&str, fn(i64) -> tidb_model::Job, Vec<i64>, Vec<i64>); 3] = [
-        ("without log", |job_id| mock_mview_cutover_job(job_id, 0, 0), vec![20], vec![30, 50]),
-        ("with log", |job_id| mock_mview_cutover_job(job_id, 40, 0), vec![20, 40], vec![30, 50]),
-        ("cancelled", |job_id| mock_mview_cutover_job(job_id, 40, 50), vec![50], vec![20, 30, 40]),
+    let cases: [(&str, &str, Vec<i64>, Vec<i64>); 3] = [
+        ("without log", "mview-cutover:20:30", vec![20], vec![30, 50]),
+        ("with log", "mview-cutover:20:30:40", vec![20, 40], vec![30, 50]),
+        ("cancelled", "mview-cutover:20:30:40:50", vec![50], vec![20, 30, 40]),
     ];
     for (name, history_job, retired, preserved) in cases {
         let s = create_gc_worker_suite();
-        s.sessions.state.lock().unwrap().history_job = Some(history_job);
+        let _history = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC",
+            &format!("return({history_job:?})"),
+        );
         let cache = Mutex::new(std::collections::HashSet::new());
         let range = DelRangeTask { job_id: 1, element_id: retired[0], start_key: Vec::new(), end_key: Vec::new() };
         let mut session = s.sessions.create_session();
@@ -2435,6 +2412,37 @@ fn test_gc_placement_rules_for_materialized_view_out_of_place_cutover() {
             assert!(!cache.contains(id), "{name}: {id}");
             assert!(!put.contains(&format!("TiDB_DDL_{id}")), "{name}: {id}");
             assert!(!tiflash.contains(id), "{name}: {id}");
+        }
+    }
+}
+
+/// Go master `TestGCPlacementRulesForCreateMaterializedViewRollback`: a
+/// rolled-back CREATE MATERIALIZED VIEW, a dropped materialized view or log,
+/// and an out-of-place cutover each empty the retired table's bundle (the
+/// fake rule client records each bundle the GC replaces with an empty one);
+/// a cutover keeps its shadow table's.
+#[test]
+fn test_gc_placement_rules_for_create_materialized_view_rollback() {
+    for (history_job, table_id, shadow_table_id) in [
+        ("create-mv-rollback:20", 20, 0),
+        ("drop-mview:20", 20, 0),
+        ("drop-mlog:30", 30, 0),
+        ("mview-cutover:40:41", 40, 41),
+    ] {
+        let s = create_gc_worker_suite();
+        let _history = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC",
+            &format!("return({history_job:?})"),
+        );
+        let cache = Mutex::new(std::collections::HashSet::new());
+        let range = DelRangeTask { job_id: 1, element_id: table_id, start_key: Vec::new(), end_key: Vec::new() };
+        let mut session = s.sessions.create_session();
+        do_gc_placement_rules(session.as_mut(), s.rules.as_ref(), 1, &range, &cache).unwrap();
+        assert!(cache.lock().unwrap().contains(&table_id), "{history_job}");
+        let put: Vec<String> = s.rules.put_bundles.lock().unwrap().concat();
+        assert!(put.contains(&format!("TiDB_DDL_{table_id}")), "{history_job}: {put:?}");
+        if shadow_table_id != 0 {
+            assert!(!put.contains(&format!("TiDB_DDL_{shadow_table_id}")), "{history_job}: {put:?}");
         }
     }
 }

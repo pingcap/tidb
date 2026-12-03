@@ -163,7 +163,7 @@ fn exec(
     sql: &str,
     args: &[SqlArg<'_>],
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
-    tidb_sqlexec::execute_sql(ctx, conn, sql, args).map_err(sql_exec_driver_error)
+    tidb_sqlexec::exec_sql(ctx, conn, sql, args).map_err(sql_exec_driver_error)
 }
 
 fn row_int(row: &[Datum], i: usize) -> i64 {
@@ -306,8 +306,15 @@ pub fn create_job(
     if rows.len() != 1 {
         return Err(super::import::plain(format!("unexpected result length: {}", rows.len())));
     }
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/setLastImportJobID").is_some() {
+        TEST_LAST_IMPORT_JOB_ID.store(row_int(&rows[0], 0), std::sync::atomic::Ordering::SeqCst);
+    }
     Ok(row_int(&rows[0], 0))
 }
+
+/// Go `TestLastImportJobID`: the last created job's ID, recorded under the
+/// `setLastImportJobID` failpoint for tests.
+pub static TEST_LAST_IMPORT_JOB_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 /// Go `StartJob`: a pending job starts running at `step`.
 pub fn start_job(ctx: &dyn ExecutionContext, conn: &dyn SqlExecutor, job_id: i64, step: &str) -> Result<(), DriverError> {

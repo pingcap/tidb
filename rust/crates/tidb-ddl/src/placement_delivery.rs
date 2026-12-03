@@ -60,7 +60,7 @@ fn request_pd<T: Send>(
     timeout: Duration,
     request: impl std::future::Future<Output = tikv_client::Result<T>> + Send,
 ) -> Result<T, PlacementDeliveryError> {
-    tidb_txnkv::driver::tikv_store::block_on_store_runtime(async move {
+    tidb_kv::driver::tikv_store::block_on_store_runtime(async move {
         tokio::time::timeout(timeout, request).await
     })
     .map_err(PlacementDeliveryError::Runtime)?

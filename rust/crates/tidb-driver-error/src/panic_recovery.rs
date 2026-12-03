@@ -30,8 +30,23 @@ pub fn recover_executor_panic<T>(
 ) -> Result<T, ExecError> {
     catch_unwind(AssertUnwindSafe(operation)).map_err(|payload| {
         tidb_traceevent::dump_flight_recorder_to_logger("GetRecoverError");
-        ExecError::internal(panic_message(payload.as_ref()))
+        get_recover_error(payload.as_ref())
     })?
+}
+
+/// Go `util.GetRecoverError`: a panic value that is an `error` is that
+/// error (`errors.Trace(err)`); any other is `errors.Errorf("%v", r)`.
+pub fn get_recover_error(payload: &(dyn Any + Send)) -> ExecError {
+    if let Some(error) = payload.downcast_ref::<tidb_terror::TerrorError>() {
+        return ExecError::from(error.clone());
+    }
+    if let Some(error) = payload.downcast_ref::<ExecError>() {
+        return error.clone();
+    }
+    if let Some(error) = payload.downcast_ref::<crate::MysqlError>() {
+        return ExecError::Mysql(error.clone());
+    }
+    ExecError::internal(tidb_goruntime::recovered::sprint(payload))
 }
 
 /// Recovers a worker panic before it unwinds through the persistent executor
@@ -41,16 +56,6 @@ pub fn recover_worker_panic<T>(
     operation: impl FnOnce() -> Result<T, ExecError>,
 ) -> Result<T, ExecError> {
     recover_executor_panic(operation)
-}
-
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        return (*message).to_owned();
-    }
-    if let Some(message) = payload.downcast_ref::<String>() {
-        return message.clone();
-    }
-    "non-string panic payload".to_owned()
 }
 
 #[cfg(test)]
@@ -73,5 +78,17 @@ mod tests {
         // task must still run after the panic boundary has converted the
         // first task to an executor error.
         assert_eq!(tidb_goruntime::worker_pool::submit(|| 7_u8), 7);
+    }
+
+    /// Go `util.GetRecoverError`: an `error` panic value is that error, as
+    /// `CTEExec.Close`'s mocked `panic(exeerrors.ErrMemoryExceedForQuery)`.
+    #[test]
+    fn an_error_panic_value_is_that_error() {
+        let error = tidb_exeerrors::ERR_MEMORY_EXCEED_FOR_QUERY.clone();
+        let recovered = recover_executor_panic(|| -> Result<(), ExecError> {
+            std::panic::panic_any(error.clone());
+        });
+        let expected = ExecError::from(error);
+        assert_eq!(format!("{:?}", recovered.unwrap_err()), format!("{expected:?}"));
     }
 }

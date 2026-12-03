@@ -21,9 +21,9 @@ use tidb_distsql::QueryResultContext;
 use tidb_copr::query_transport::{QueryOperation, QueryTransport};
 use tidb_copr::response_channel::ResponseChannel;
 use tidb_distsql::SelectInput;
-use tidb_txnkv::TransportRequest;
+use tidb_kv::TransportRequest;
 use tidb_context::WarningCollector;
-use tidb_txnkv::StoreType;
+use tidb_kv::StoreType;
 
 struct OneResponse(Option<ResponseChannel<prost::bytes::Bytes>>);
 
@@ -53,7 +53,7 @@ fn injected_query_runtime_feeds_the_existing_recordset_consumer() {
     let mut builder = KvRequestBuilder::new();
     let request = TransportRequest::new(
         builder.build().unwrap(),
-        std::sync::Arc::new(tidb_txnkv::CancelHandle::default()),
+        std::sync::Arc::new(tidb_kv::CancelHandle::default()),
     );
     let mut runtime = InjectedQueryRuntime::new(OneResponse(Some(source)));
     let result = runtime

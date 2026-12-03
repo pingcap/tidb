@@ -22,4 +22,5 @@ crossbeam-channel = "0.5"
 tracing = "0.1"
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 rand = "0.8.7"

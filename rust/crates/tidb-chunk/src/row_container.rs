@@ -664,7 +664,7 @@ impl RowContainerShared {
                 |prepare| match catch_unwind(AssertUnwindSafe(|| prepare())) {
                     Ok(Ok(())) => None,
                     Ok(Err(message)) => Some(message),
-                    Err(payload) => Some(panic_message(payload.as_ref())),
+                    Err(payload) => Some(tidb_goruntime::recovered::sprint(payload.as_ref())),
                 },
             );
 
@@ -677,6 +677,14 @@ impl RowContainerShared {
                 );
                 in_disk.disk_tracker().attach_to(&self.disk_tracker);
                 records.in_disk = Some(in_disk);
+            }
+            // Go `spillToDisk`, after the disk storage exists, under its `recover`.
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/util/chunk/spillToDiskOutOfDiskQuota",
+            )
+            .is_some_and(|value| value.bool())
+            {
+                panic!("out of disk quota when spilling");
             }
 
             if let Some(message) = pre_spill_error {
@@ -700,7 +708,7 @@ impl RowContainerShared {
         let new_error = match spill {
             Ok(Ok(())) => None,
             Ok(Err(message)) => Some(message),
-            Err(payload) => Some(panic_message(payload.as_ref())),
+            Err(payload) => Some(tidb_goruntime::recovered::sprint(payload.as_ref())),
         };
         if let Some(message) = &new_error {
             records.spill_error = Some(message.clone());
@@ -837,18 +845,6 @@ impl Drop for RowContainerShared {
         }
         records.in_memory.clear();
     }
-}
-
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| {
-            payload
-                .downcast_ref::<&str>()
-                .map(|message| (*message).to_owned())
-        })
-        .unwrap_or_else(|| "spill to disk failed".to_owned())
 }
 
 #[derive(Clone, Copy)]
@@ -995,6 +991,12 @@ impl RowContainer {
         Prepare: FnOnce() -> Result<Guard, DiskError>,
     {
         let (mode, mut lease) = self.begin_add()?;
+        // Go `RowContainer.Add`, while it holds the container's read lock.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/chunk/testRowContainerDeadLock")
+            .is_some_and(|value| value.bool())
+        {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
         let guard = match prepare() {
             Ok(guard) => guard,
             Err(error) => {

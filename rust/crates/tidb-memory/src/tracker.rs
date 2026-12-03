@@ -18,7 +18,11 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+
+// Go's zero-value `sync.Mutex` costs nothing to create or drop; parking_lot's
+// is the same, where std's allocates a pthread mutex on first lock (macOS).
+use parking_lot::{Mutex, MutexGuard};
 
 use super::action::ArcAction;
 use super::{
@@ -28,7 +32,21 @@ use super::{
 use tidb_sqlkiller::{KillSignal, SqlKiller};
 
 fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
+}
+
+/// Go `Tracker.Killer`, a pointer that is nil until a session sets it: the
+/// killer is created on first use, so the trackers an executor creates per
+/// row container or per iteration never allocate one.
+#[derive(Default)]
+pub struct TrackerKiller(OnceLock<Arc<SqlKiller>>);
+
+impl std::ops::Deref for TrackerKiller {
+    type Target = Arc<SqlKiller>;
+
+    fn deref(&self) -> &Arc<SqlKiller> {
+        self.0.get_or_init(Default::default)
+    }
 }
 
 /// Atomic pointer to the session tracker currently consuming the most memory.
@@ -138,29 +156,18 @@ pub enum KillSignalTransport {
     Deferred = 1,
 }
 
+/// What one `Tracker::consume_inner` did.
+enum Consumed {
+    /// The bytes are accounted; whether a hard limit was reached.
+    Accounted { hard_limit_reached: bool },
+    /// The session root's killer held a signal (Go's panic from `Consume`).
+    Killed(crate::KillStop),
+}
+
 const BYTE_SIZE_GB: i64 = 1 << 30;
 const BYTE_SIZE_MB: i64 = 1 << 20;
 const BYTE_SIZE_KB: i64 = 1 << 10;
 const BYTE_SIZE: i64 = 1;
-
-#[derive(Clone, Copy)]
-struct BytesLimits {
-    hard: i64,
-    soft: i64,
-}
-
-const UNLIMITED: BytesLimits = BytesLimits { hard: -1, soft: -1 };
-
-fn limits_for(bytes_limit: i64) -> BytesLimits {
-    if bytes_limit <= 0 {
-        UNLIMITED
-    } else {
-        BytesLimits {
-            hard: bytes_limit,
-            soft: (bytes_limit as f64 * SOFT_SCALE) as i64,
-        }
-    }
-}
 
 #[derive(Default)]
 struct ActionSlot {
@@ -200,6 +207,11 @@ impl ArbitrateHelper for TrackerArbitrationHelper {
     }
 
     fn finish(&self) {}
+
+    /// Go `memArbitrator.Done`: the killer's current kill-event channel.
+    fn done(&self) -> Option<CancelChannel> {
+        Some(CancelChannel::from_kill_event(self.killer.get_kill_event_chan()))
+    }
 }
 
 enum TrackerArbitrationBudget {
@@ -393,20 +405,35 @@ impl TrackerArbitration {
         true
     }
 
-    fn consume(&self, delta: i64) {
+    /// Go `Tracker.consume`'s arbitrator step. Without `enforce` (Go
+    /// `ReplaceBytesUsedForCleanup`) the usage is only accounted: the small
+    /// budget pulls nothing from upstream and never turns big, and the big
+    /// budget never grows.
+    fn consume(&self, delta: i64, enforce: bool) {
         let mut state = lock_unpoison(&self.budget);
         match &mut *state {
             TrackerArbitrationBudget::Small { used } => {
                 *used += delta;
                 let mut exhausted = self.arbitrator.get_await_free_budgets(self.uid, |small| {
                     small.report_heap_inuse(delta);
-                    small
-                        .budget
-                        .consume_quota(Self::now_unix_sec(), delta)
-                        .is_err()
+                    if enforce {
+                        return small
+                            .budget
+                            .consume_quota(Self::now_unix_sec(), delta)
+                            .is_err();
+                    }
+                    if delta > 0 {
+                        let now = Self::now_unix_sec();
+                        if small.budget.get_last_used_time_sec() != now {
+                            small.budget.set_last_used_time_sec(now);
+                        }
+                    }
+                    small.budget.used.fetch_add(delta, SeqCst);
+                    false
                 });
-                if *used > self.arbitrator.pool_alloc_profile().small_pool_limit
-                    || exhausted.take().unwrap_or(true)
+                if enforce
+                    && (*used > self.arbitrator.pool_alloc_profile().small_pool_limit
+                        || exhausted.take().unwrap_or(true))
                 {
                     let _ = self.transition_to_big(&mut state);
                 }
@@ -415,7 +442,7 @@ impl TrackerArbitration {
                 // Go `Tracker.Consume`: `addBigBudgetUsed(bs)`, and a grow
                 // only when a positive delta crosses the threshold.
                 big.used += delta;
-                if delta > 0 && big.used > big.grow_threshold && !self.grow_big_budget(big) {
+                if enforce && delta > 0 && big.used > big.grow_threshold && !self.grow_big_budget(big) {
                     self.helper.stop(ArbitratorStopReason::StandardCancel);
                 }
                 self.helper.heap_inuse.store(big.used, SeqCst);
@@ -448,20 +475,26 @@ impl TrackerArbitration {
                     .reset_root_pool_by_id(self.uid, max_consumed, !exception);
             }
         }
-        self.context.set_helper(None);
         self.helper.heap_inuse.store(0, SeqCst);
     }
 }
+
+/// Go's `mu.children` map, keyed by label. A fixed hasher: the map is
+/// created with every tracker, and std's random one reads thread-local keys
+/// each time (Go's map is nil until the first child attaches).
+type Children = HashMap<i64, Vec<Arc<Tracker>>, std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>>;
 
 /// The hierarchical memory tracker (Go `Tracker`). Always used behind an
 /// [`Arc`], mirroring Go's `*Tracker`.
 pub struct Tracker {
     parent: Mutex<Weak<Tracker>>,
-    children: Mutex<HashMap<i64, Vec<Arc<Tracker>>>>,
+    // Published under the parent lock so unattached trackers can skip it.
+    has_parent: AtomicBool,
+    children: Mutex<Children>,
     action_for_hard_limit: ActionSlot,
     action_for_soft_limit: ActionSlot,
-    limits: Mutex<BytesLimits>,
-    label: Mutex<i64>,
+    bytes_limit: AtomicI64,
+    label: AtomicI64,
     bytes_consumed: AtomicI64,
     bytes_released: AtomicI64,
     max_consumed: AtomicI64,
@@ -471,12 +504,19 @@ pub struct Tracker {
     pub is_root_tracker_of_sess: AtomicBool,
     is_global: bool,
     /// The query killer polled during consumption (Go `Killer`).
-    pub killer: Arc<SqlKiller>,
+    pub killer: TrackerKiller,
     kill_signal_transport: AtomicU8,
+    // Updated under the arbitration lock at registration and removal.
+    has_arbitration: AtomicBool,
     arbitration: Mutex<Option<Arc<TrackerArbitration>>>,
     /// Go `t.MemArbitrator.AwaitAlloc` of the last `InitMemArbitrator`.
     await_alloc: Mutex<Option<Arc<AwaitAlloc>>>,
 }
+
+// std's mutexes were unwind-safe and every lock here ignores poisoning, so
+// a tracker stays usable across a caught panic exactly as before.
+impl std::panic::RefUnwindSafe for Tracker {}
+impl std::panic::UnwindSafe for Tracker {}
 
 impl std::fmt::Debug for Tracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -503,26 +543,24 @@ impl Tracker {
     fn new_inner(label: i64, bytes_limit: i64, is_global: bool) -> Arc<Tracker> {
         Arc::new(Tracker {
             parent: Mutex::new(Weak::new()),
-            children: Mutex::new(HashMap::new()),
+            has_parent: AtomicBool::new(false),
+            children: Mutex::new(Children::default()),
             action_for_hard_limit: ActionSlot {
                 action: Mutex::new(Some(Arc::new(super::LogOnExceed::default()))),
             },
             action_for_soft_limit: ActionSlot::default(),
-            // Go NewTracker stores hard/soft directly even for <=0; SetBytesLimit
-            // normalizes. Keep the same: only explicit setters normalize.
-            limits: Mutex::new(BytesLimits {
-                hard: bytes_limit,
-                soft: (bytes_limit as f64 * SOFT_SCALE) as i64,
-            }),
-            label: Mutex::new(label),
+            // Go NewTracker retains the initial limit even when it is disabled.
+            bytes_limit: AtomicI64::new(bytes_limit),
+            label: AtomicI64::new(label),
             bytes_consumed: AtomicI64::new(0),
             bytes_released: AtomicI64::new(0),
             max_consumed: AtomicI64::new(0),
             session_id: AtomicU64::new(0),
             is_root_tracker_of_sess: AtomicBool::new(false),
             is_global,
-            killer: Arc::new(SqlKiller::default()),
+            killer: TrackerKiller::default(),
             kill_signal_transport: AtomicU8::new(KillSignalTransport::Panic as u8),
+            has_arbitration: AtomicBool::new(false),
             arbitration: Mutex::new(None),
             await_alloc: Mutex::new(None),
         })
@@ -577,7 +615,7 @@ impl Tracker {
             heap_inuse: AtomicI64::new(0),
         });
         let context = ArbitrationContext::new(
-            Some(CancelChannel::from_kill_event(killer.get_kill_event_chan())),
+            None,
             Some(helper.clone()),
             priority,
             wait_averse,
@@ -596,7 +634,12 @@ impl Tracker {
         });
         *lock_unpoison(&self.await_alloc) = Some(Arc::clone(&registration.await_alloc));
 
-        let previous = lock_unpoison(&self.arbitration).replace(Arc::clone(&registration));
+        let previous = {
+            let mut active = lock_unpoison(&self.arbitration);
+            let previous = active.replace(Arc::clone(&registration));
+            self.has_arbitration.store(true, SeqCst);
+            previous
+        };
         if let Some(previous) = previous {
             previous.finish(true, 0);
         }
@@ -616,7 +659,12 @@ impl Tracker {
     /// Releases this statement's arbitrator budget before the tracker leaves
     /// the session tree.
     pub fn detach_mem_arbitrator(&self, exception: bool) -> bool {
-        let registration = lock_unpoison(&self.arbitration).take();
+        let registration = {
+            let mut active = lock_unpoison(&self.arbitration);
+            let registration = active.take();
+            self.has_arbitration.store(false, SeqCst);
+            registration
+        };
         let Some(registration) = registration else {
             return false;
         };
@@ -643,22 +691,23 @@ impl Tracker {
 
     /// Go `CheckBytesLimit` (test helper).
     pub fn check_bytes_limit(&self, val: i64) -> bool {
-        self.limits.lock().unwrap().hard == val
+        self.get_bytes_limit() == val
     }
 
     /// Sets the byte limit; `<= 0` means no limit (Go `SetBytesLimit`).
     pub fn set_bytes_limit(&self, bytes_limit: i64) {
-        *self.limits.lock().unwrap() = limits_for(bytes_limit);
+        self.bytes_limit
+            .store(if bytes_limit > 0 { bytes_limit } else { -1 }, SeqCst);
     }
 
     /// The hard byte limit; `<= 0` means no limit (Go `GetBytesLimit`).
     pub fn get_bytes_limit(&self) -> i64 {
-        self.limits.lock().unwrap().hard
+        self.bytes_limit.load(SeqCst)
     }
 
     /// Whether consumption reached the hard limit (Go `CheckExceed`).
     pub fn check_exceed(&self) -> bool {
-        let hard = self.limits.lock().unwrap().hard;
+        let hard = self.get_bytes_limit();
         self.bytes_consumed.load(SeqCst) >= hard && hard > 0
     }
 
@@ -718,14 +767,14 @@ impl Tracker {
 
     /// The tracker's label (Go `Label`).
     pub fn label(&self) -> i64 {
-        *self.label.lock().unwrap()
+        self.label.load(SeqCst)
     }
 
     /// Re-labels the tracker, re-attaching under its parent (Go `SetLabel`).
     pub fn set_label(self: &Arc<Self>, label: i64) {
         let parent = self.get_parent();
         self.detach();
-        *self.label.lock().unwrap() = label;
+        self.label.store(label, SeqCst);
         if let Some(parent) = parent {
             self.attach_to(&parent);
         }
@@ -744,12 +793,11 @@ impl Tracker {
         parent
             .children
             .lock()
-            .unwrap()
             .entry(self.label())
             .or_default()
             .push(Arc::clone(self));
         self.set_parent(Some(parent));
-        parent.consume(self.bytes_consumed());
+        parent.account(self.bytes_consumed());
     }
 
     /// Detaches from the parent (Go `Detach`). A detach from a session root
@@ -775,7 +823,7 @@ impl Tracker {
         let label = old_child.label();
         let mut found = false;
         {
-            let mut children = self.children.lock().unwrap();
+            let mut children = self.children.lock();
             if let Some(list) = children.get_mut(&label) {
                 if let Some(i) = list.iter().position(|c| Arc::ptr_eq(c, old_child)) {
                     list.remove(i);
@@ -788,7 +836,7 @@ impl Tracker {
         }
         if found {
             old_child.set_parent(None);
-            self.consume(-old_child.bytes_consumed());
+            self.account(-old_child.bytes_consumed());
         }
     }
 
@@ -812,7 +860,7 @@ impl Tracker {
         new_child.set_parent(Some(self));
 
         {
-            let mut children = self.children.lock().unwrap();
+            let mut children = self.children.lock();
             if let Some(list) = children.get_mut(&old_child.label()) {
                 if let Some(i) = list.iter().position(|c| Arc::ptr_eq(c, old_child)) {
                     new_consumed -= old_child.bytes_consumed();
@@ -821,15 +869,30 @@ impl Tracker {
                 }
             }
         }
-        self.consume(new_consumed);
+        self.account(new_consumed);
+    }
+
+    /// Go `Consume` from a tracker-tree change (attach, detach, replacing a
+    /// child): the bytes move with the child, and a kill pending at that
+    /// moment reaches the operator at its next consumption or check instead
+    /// of unwinding the tree change.
+    fn account(self: &Arc<Self>, bs: i64) {
+        let _ = self.consume_inner(bs, true);
     }
 
     /// Consumes (or, negative, releases) memory, bubbling through every
     /// ancestor and firing hard/soft-limit actions on the deepest exceeding
-    /// tracker (Go `Consume`). Panics with the kill error when the session
-    /// root's killer has a pending signal, as the source does.
-    pub fn consume(self: &Arc<Self>, bs: i64) {
-        let _ = self.consume_and_check_exceed(bs);
+    /// tracker (Go `Consume`). A positive consumption whose session root's
+    /// killer holds a signal is Go's panic: under
+    /// [`KillSignalTransport::Panic`] it panics, under
+    /// [`KillSignalTransport::Deferred`] it is the `Err` the operator returns
+    /// where Go's panic unwinds it.
+    #[must_use = "a positive consumption reports the statement's kill, as Go's Consume panics"]
+    pub fn consume(self: &Arc<Self>, bs: i64) -> Result<(), crate::KillStop> {
+        match self.consume_inner(bs, true) {
+            Consumed::Killed(error) => Err(error),
+            Consumed::Accounted { .. } => Ok(()),
+        }
     }
 
     /// Consumes bytes and reports whether this operation reached the hard
@@ -840,31 +903,48 @@ impl Tracker {
     /// and configured tracker actions remain identical to [`Self::consume`].
     #[must_use]
     pub fn consume_and_check_exceed(self: &Arc<Self>, bs: i64) -> bool {
+        match self.consume_inner(bs, true) {
+            Consumed::Killed(_) => false,
+            Consumed::Accounted { hard_limit_reached } => hard_limit_reached,
+        }
+    }
+
+    /// Go `Tracker.consume`: `enforce` false accounts the bytes without
+    /// checking kill signals, running quota actions or reserving memory.
+    fn consume_inner(self: &Arc<Self>, bs: i64, enforce: bool) -> Consumed {
         if bs == 0 {
-            return false;
+            return Consumed::Accounted {
+                hard_limit_reached: false,
+            };
         }
         let mut root_exceed: Option<Arc<Tracker>> = None;
         let mut root_exceed_soft: Option<Arc<Tracker>> = None;
         let mut session_root: Option<Arc<Tracker>> = None;
         let mut hard_limit_reached = false;
 
-        let mut cursor = Some(Arc::clone(self));
-        while let Some(tracker) = cursor {
-            if let Some(arbitration) = lock_unpoison(&tracker.arbitration).clone() {
-                arbitration.consume(bs);
+        let mut parent;
+        let mut tracker = self;
+        loop {
+            if tracker.has_arbitration.load(SeqCst) {
+                if let Some(arbitration) = lock_unpoison(&tracker.arbitration).as_ref() {
+                    arbitration.consume(bs, enforce);
+                }
             }
             if tracker.is_root_tracker_of_sess.load(SeqCst) {
-                session_root = Some(Arc::clone(&tracker));
+                session_root = Some(Arc::clone(tracker));
             }
             let consumed = tracker.bytes_consumed.fetch_add(bs, SeqCst) + bs;
-            let released = tracker.bytes_released.load(SeqCst);
-            let limits = *tracker.limits.lock().unwrap();
-            if consumed + released >= limits.hard && limits.hard > 0 {
-                hard_limit_reached = true;
-                root_exceed = Some(Arc::clone(&tracker));
-            }
-            if consumed + released >= limits.soft && limits.soft > 0 {
-                root_exceed_soft = Some(Arc::clone(&tracker));
+            let hard = tracker.get_bytes_limit();
+            if hard > 0 {
+                let used = consumed + tracker.bytes_released.load(SeqCst);
+                let soft = (hard as f64 * SOFT_SCALE) as i64;
+                if used >= hard {
+                    hard_limit_reached = true;
+                    root_exceed = Some(Arc::clone(tracker));
+                }
+                if soft > 0 && used >= soft {
+                    root_exceed_soft = Some(Arc::clone(tracker));
+                }
             }
             // maxConsumed CAS loop.
             loop {
@@ -880,7 +960,11 @@ impl Tracker {
                 }
                 break;
             }
-            cursor = tracker.get_parent();
+            let Some(next) = tracker.get_parent() else {
+                break;
+            };
+            parent = next;
+            tracker = &parent;
         }
 
         if bs > 0 {
@@ -901,11 +985,17 @@ impl Tracker {
                     }
                 }
             }
+            if !enforce {
+                return Consumed::Accounted { hard_limit_reached };
+            }
             if let Some(root) = &session_root {
                 if root.kill_signal_transport() == KillSignalTransport::Panic {
                     if let Some(err) = root.killer.handle_signal() {
                         std::panic::panic_any(err.to_string());
                     }
+                } else if let Some(stop) = crate::KillStop::from_killer(&root.killer) {
+                    // Go's panic leaves before the limit actions run.
+                    return Consumed::Killed(stop);
                 }
             }
             if let Some(root) = root_exceed {
@@ -915,7 +1005,7 @@ impl Tracker {
                 root.action_for_soft_limit.try_action(&root);
             }
         }
-        hard_limit_reached
+        Consumed::Accounted { hard_limit_reached }
     }
 
     /// Go `HandleKillSignal`.
@@ -937,12 +1027,13 @@ impl Tracker {
 
     /// Buffers consumption, flushing at `TRACK_MEM_WHEN_EXCEEDS` (Go
     /// `BufferedConsume`; single-threaded by contract).
-    pub fn buffered_consume(self: &Arc<Self>, buffered: &mut i64, bytes: i64) {
+    pub fn buffered_consume(self: &Arc<Self>, buffered: &mut i64, bytes: i64) -> Result<(), crate::KillStop> {
         *buffered += bytes;
         if *buffered >= TRACK_MEM_WHEN_EXCEEDS {
-            self.consume(*buffered);
-            *buffered = 0;
+            let flushed = std::mem::take(buffered);
+            self.consume(flushed)?;
         }
+        Ok(())
     }
 
     /// Releases tracked memory (Go `Release`). Under
@@ -956,7 +1047,8 @@ impl Tracker {
         if bytes == 0 {
             return;
         }
-        self.consume(-bytes);
+        // A release never checks the killer (Go `Consume`'s `bs > 0`).
+        let _ = self.consume_inner(-bytes, true);
     }
 
     /// Go `BufferedRelease`.
@@ -995,14 +1087,13 @@ impl Tracker {
         }
         self.children
             .lock()
-            .unwrap()
             .get(&label)
             .and_then(|list| list.first().cloned())
     }
 
     /// Go `SearchTrackerConsumedMoreThanNBytes`.
     pub fn search_tracker_consumed_more_than_n_bytes(&self, limit: i64) -> Vec<Arc<Tracker>> {
-        let children = self.children.lock().unwrap();
+        let children = self.children.lock();
         let mut res = Vec::new();
         for list in children.values() {
             for tracker in list {
@@ -1032,7 +1123,7 @@ impl Tracker {
             "{indent}  \"consumed\": {}",
             format_bytes(self.bytes_consumed())
         );
-        let children = self.children.lock().unwrap();
+        let children = self.children.lock();
         let mut labels: Vec<i64> = children.keys().copied().collect();
         labels.sort_unstable();
         let deeper = format!("{indent}  ");
@@ -1057,13 +1148,13 @@ impl Tracker {
         assert!(global.is_global, "Attach to a non-GlobalTracker");
         if let Some(parent) = self.get_parent() {
             if parent.is_global {
-                parent.consume(-self.bytes_consumed());
+                parent.account(-self.bytes_consumed());
             } else {
                 parent.remove(self);
             }
         }
         self.set_parent(Some(global));
-        global.consume(self.bytes_consumed());
+        global.account(self.bytes_consumed());
     }
 
     /// Go `DetachFromGlobalTracker`; panics on a non-global parent.
@@ -1072,32 +1163,46 @@ impl Tracker {
             return;
         };
         assert!(parent.is_global, "Detach from a non-GlobalTracker");
-        parent.consume(-self.bytes_consumed());
+        parent.account(-self.bytes_consumed());
         self.set_parent(None);
     }
 
     /// Go `ReplaceBytesUsed`.
-    pub fn replace_bytes_used(self: &Arc<Self>, bytes: i64) {
-        self.consume(bytes - self.bytes_consumed());
+    pub fn replace_bytes_used(self: &Arc<Self>, bytes: i64) -> Result<(), crate::KillStop> {
+        self.consume(bytes - self.bytes_consumed())
+    }
+
+    /// Go `ReplaceBytesUsedForCleanup`: reconciles previously allocated
+    /// memory during teardown. It updates accounting without checking kill
+    /// signals, running quota actions, or reserving additional memory from
+    /// the arbitrator. It must not be used to admit new allocations;
+    /// subsequent `consume` calls enforce limits as usual. Like
+    /// `replace_bytes_used`, concurrent replacements are not supported.
+    pub fn replace_bytes_used_for_cleanup(self: &Arc<Self>, bytes: i64) {
+        let _ = self.consume_inner(bytes - self.bytes_consumed(), false);
     }
 
     /// Go `Reset`: detach, zero consumption, drop children (label and limit
     /// survive).
     pub fn reset(self: &Arc<Self>) {
         self.detach();
-        self.replace_bytes_used(0);
-        self.children.lock().unwrap().clear();
+        // Lowering the usage never checks the killer.
+        let _ = self.replace_bytes_used(0);
+        self.children.lock().clear();
     }
 
     fn get_parent(&self) -> Option<Arc<Tracker>> {
-        self.parent.lock().unwrap().upgrade()
+        if self.has_parent.load(SeqCst) {
+            self.parent.lock().upgrade()
+        } else {
+            None
+        }
     }
 
     fn set_parent(&self, parent: Option<&Arc<Tracker>>) {
-        *self.parent.lock().unwrap() = match parent {
-            Some(p) => Arc::downgrade(p),
-            None => Weak::new(),
-        };
+        let mut current = self.parent.lock();
+        *current = parent.map(Arc::downgrade).unwrap_or_default();
+        self.has_parent.store(parent.is_some(), SeqCst);
     }
 
     /// The session ID (Go reads `SessionID` directly).
@@ -1109,7 +1214,6 @@ impl Tracker {
     pub fn get_children_for_test(&self) -> Vec<Arc<Tracker>> {
         self.children
             .lock()
-            .unwrap()
             .values()
             .flat_map(|list| list.iter().cloned())
             .collect()
@@ -1130,7 +1234,7 @@ fn count_child_mem(t: &Arc<Tracker>, family: &str, map: &mut HashMap<String, i64
         format!("{family} <- [{}]", t.label())
     };
     *map.entry(name.clone()).or_insert(0) += t.bytes_consumed();
-    let children = t.children.lock().unwrap();
+    let children = t.children.lock();
     for list in children.values() {
         for child in list {
             count_child_mem(child, &name, map);
@@ -1285,10 +1389,10 @@ mod tests {
 
     impl ActionOnExceed for BlockingAction {
         fn action(&self, _tracker: &Arc<Tracker>) {
-            if let Some(entered) = self.entered.lock().unwrap().take() {
+            if let Some(entered) = self.entered.lock().take() {
                 entered.send(()).unwrap();
             }
-            self.release.lock().unwrap().recv().unwrap();
+            self.release.lock().recv().unwrap();
         }
 
         fn set_fallback(&self, action: Option<ArcAction>) {
@@ -1327,7 +1431,7 @@ mod tests {
         let parent = Tracker::new(1, -1);
         let child = Tracker::new(2, -1);
         child.attach_to(&parent);
-        child.consume(10);
+        child.consume(10).unwrap();
         assert_eq!(parent.bytes_consumed(), 10);
         child.set_label(10);
         assert_eq!(parent.bytes_consumed(), 10);
@@ -1336,10 +1440,34 @@ mod tests {
     }
 
     // Go `TestConsume` (concurrent).
+    /// Go `Tracker.Consume` panics with the session killer's error on a
+    /// positive consumption, before the limit actions run; under the
+    /// Deferred transport that panic is the `Err` the operator returns. A
+    /// release never checks the killer.
+    #[test]
+    fn a_deferred_kill_is_the_consumption_error() {
+        let root = Tracker::new(LABEL_FOR_SESSION, 100);
+        root.is_root_tracker_of_sess.store(true, SeqCst);
+        root.set_kill_signal_transport(KillSignalTransport::Deferred);
+        let leaf = Tracker::new(LABEL_FOR_MEM_DB, -1);
+        leaf.attach_to(&root);
+        let hard_action = MockAction::with_priority(0);
+        root.set_action_on_exceed(Some(hard_action.clone()));
+        leaf.consume(10).unwrap();
+        root.killer.send_kill_signal(KillSignal::QueryInterrupted);
+
+        assert!(leaf.consume(200).is_err(), "a positive consumption reports the kill");
+        assert_eq!(root.bytes_consumed(), 210, "the bytes are accounted first");
+        assert!(!hard_action.called(), "the kill leaves before the limit actions run");
+        assert!(leaf.consume(-200).is_ok(), "a release never checks the killer");
+        leaf.release(5);
+        assert_eq!(root.bytes_consumed(), 5);
+    }
+
     #[test]
     fn consume_concurrent() {
         let tracker = Tracker::new(1, -1);
-        tracker.consume(100);
+        tracker.consume(100).unwrap();
         assert_eq!(tracker.bytes_consumed(), 100);
 
         let mut handles = Vec::new();
@@ -1350,9 +1478,52 @@ mod tests {
             handles.push(std::thread::spawn(move || t.consume(-10)));
         }
         for h in handles {
-            h.join().unwrap();
+            h.join().unwrap().unwrap();
         }
         assert_eq!(tracker.bytes_consumed(), 100);
+    }
+
+    #[test]
+    fn updated_byte_limit_sets_both_action_thresholds() {
+        let tracker = Tracker::new(1, -9);
+        assert_eq!(tracker.get_bytes_limit(), -9);
+        let hard = MockAction::with_priority(0);
+        let soft = MockAction::with_priority(0);
+        tracker.set_action_on_exceed(Some(hard.clone()));
+        tracker.fallback_old_and_set_new_action_for_soft_limit(soft.clone());
+
+        tracker.set_bytes_limit(100);
+        assert!(!tracker.consume_and_check_exceed(79));
+        assert!(!soft.called());
+        assert!(!tracker.consume_and_check_exceed(1));
+        assert!(soft.called());
+        assert!(!hard.called());
+        assert!(tracker.consume_and_check_exceed(20));
+        assert!(hard.called());
+
+        tracker.set_bytes_limit(0);
+        assert_eq!(tracker.get_bytes_limit(), -1);
+        assert!(!tracker.consume_and_check_exceed(1));
+        assert_eq!(tracker.max_consumed(), 101);
+    }
+
+    #[test]
+    fn child_can_outlive_and_replace_a_dropped_parent() {
+        let child = Tracker::new(2, -1);
+        {
+            let parent = Tracker::new(1, -1);
+            child.attach_to(&parent);
+            child.consume(8).unwrap();
+            assert_eq!(parent.bytes_consumed(), 8);
+        }
+        assert!(child.get_parent().is_none());
+        child.consume(4).unwrap();
+        let new_parent = Tracker::new(1, -1);
+        child.attach_to(&new_parent);
+        assert_eq!(new_parent.bytes_consumed(), 12);
+        child.detach();
+        assert!(child.get_parent().is_none());
+        assert_eq!(new_parent.bytes_consumed(), 0);
     }
 
     #[test]
@@ -1364,7 +1535,7 @@ mod tests {
         root.killer.send_kill_signal(KillSignal::QueryInterrupted);
 
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            child.consume(1);
+            child.consume(1).unwrap();
         }));
         assert!(panicked.is_err());
     }
@@ -1376,7 +1547,7 @@ mod tests {
         let parent = Tracker::new_global(LABEL_FOR_GLOBAL_ANALYZE_MEMORY, -1);
         let tracker = Tracker::new(1, -1);
         tracker.attach_to_global_tracker(&parent);
-        tracker.consume(100);
+        tracker.consume(100).unwrap();
         assert_eq!(tracker.bytes_consumed(), 100);
         assert_eq!(parent.bytes_consumed(), 100);
         tracker.release(100);
@@ -1394,9 +1565,9 @@ mod tests {
         tracker.attach_to_global_tracker(&parent);
 
         let mut buffered = 0_i64;
-        tracker.buffered_consume(&mut buffered, TRACK_MEM_WHEN_EXCEEDS / 2);
+        tracker.buffered_consume(&mut buffered, TRACK_MEM_WHEN_EXCEEDS / 2).unwrap();
         assert_eq!(tracker.bytes_consumed(), 0);
-        tracker.buffered_consume(&mut buffered, TRACK_MEM_WHEN_EXCEEDS / 2);
+        tracker.buffered_consume(&mut buffered, TRACK_MEM_WHEN_EXCEEDS / 2).unwrap();
         assert_eq!(tracker.bytes_consumed(), TRACK_MEM_WHEN_EXCEEDS);
 
         let mut buffered_release = 0_i64;
@@ -1406,18 +1577,202 @@ mod tests {
         assert_eq!(parent.bytes_consumed(), 0);
     }
 
+    // Go `TestReplaceBytesUsedForCleanup`.
+    #[test]
+    fn replace_bytes_used_for_cleanup() {
+        let previous_top = MEM_USAGE_TOP1_TRACKER.load();
+        MEM_USAGE_TOP1_TRACKER.compare_and_swap(previous_top.as_ref(), None);
+        let previous_min_size = super::super::SERVER_MEMORY_LIMIT_SESS_MIN_SIZE.swap(1, SeqCst);
+
+        let ancestor = Tracker::new(1, -1);
+        let root = Tracker::new(LABEL_FOR_SESSION, 100);
+        root.is_root_tracker_of_sess.store(true, SeqCst);
+        root.attach_to(&ancestor);
+        let leaf = Tracker::new(LABEL_FOR_MEM_DB, -1);
+        leaf.attach_to(&root);
+        let hard_action = MockAction::with_priority(0);
+        let soft_action = MockAction::with_priority(0);
+        root.set_action_on_exceed(Some(hard_action.clone()));
+        root.fallback_old_and_set_new_action_for_soft_limit(soft_action.clone());
+        root.killer.send_kill_signal(KillSignal::QueryInterrupted);
+
+        let no_panic = |f: &dyn Fn()| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect("must not panic");
+        };
+        no_panic(&|| leaf.replace_bytes_used_for_cleanup(200));
+        for tracker in [&leaf, &root, &ancestor] {
+            assert_eq!(tracker.bytes_consumed(), 200);
+            assert_eq!(tracker.max_consumed(), 200);
+        }
+        assert_eq!(root.killer.get_kill_signal(), KillSignal::QueryInterrupted);
+        assert!(!hard_action.called());
+        assert!(!soft_action.called());
+        if !super::super::using_global_mem_arbitration() {
+            assert!(Arc::ptr_eq(&MEM_USAGE_TOP1_TRACKER.load().unwrap(), &root));
+        }
+
+        // Repeated and decreasing snapshots must not lose accounting or clear the kill.
+        no_panic(&|| {
+            leaf.replace_bytes_used_for_cleanup(80);
+            leaf.replace_bytes_used_for_cleanup(80);
+        });
+        for tracker in [&leaf, &root, &ancestor] {
+            assert_eq!(tracker.bytes_consumed(), 80);
+            assert_eq!(tracker.max_consumed(), 200);
+        }
+        let expected = root.killer.handle_signal().unwrap().to_string();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| leaf.consume(1)))
+            .expect_err("an ordinary consume panics with the pending kill");
+        assert_eq!(panicked.downcast_ref::<String>(), Some(&expected));
+        assert_eq!(root.killer.get_kill_signal(), KillSignal::QueryInterrupted);
+
+        // Cleanup must not disable checks for subsequent ordinary accounting calls.
+        root.killer.reset();
+        leaf.replace_bytes_used(201).unwrap();
+        assert!(hard_action.called());
+        assert!(soft_action.called());
+        root.killer.send_kill_signal(KillSignal::QueryInterrupted);
+        no_panic(&|| leaf.replace_bytes_used_for_cleanup(40));
+        leaf.detach();
+        assert_eq!(leaf.bytes_consumed(), 40);
+        assert_eq!(root.bytes_consumed(), 0);
+        assert_eq!(ancestor.bytes_consumed(), 0);
+        assert_eq!(root.max_consumed(), 201);
+        assert_eq!(root.killer.get_kill_signal(), KillSignal::QueryInterrupted);
+
+        let top = MEM_USAGE_TOP1_TRACKER.load();
+        MEM_USAGE_TOP1_TRACKER.compare_and_swap(top.as_ref(), previous_top);
+        super::super::SERVER_MEMORY_LIMIT_SESS_MIN_SIZE.store(previous_min_size, SeqCst);
+    }
+
+    // Go `TestReplaceBytesUsedForCleanupWithMemArbitrator`.
+    #[test]
+    fn replace_bytes_used_for_cleanup_with_mem_arbitrator() {
+        struct Recorder;
+        impl crate::RecordMemState for Recorder {
+            fn load(&self) -> Result<Option<crate::RuntimeMemStateV1>, String> {
+                Ok(None)
+            }
+            fn store(&self, _: &crate::RuntimeMemStateV1) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let g = MemArbitrator::new(10 << 30, 4, 3, 0, Box::new(Recorder));
+        assert!(g.auto_run(
+            crate::MemArbitratorActions::default(),
+            crate::DEF_AWAIT_FREE_POOL_ALLOC_ALIGN_SIZE,
+            4,
+            crate::DEF_TASK_TICK_DUR,
+        ));
+        g.set_work_mode(crate::ArbitratorWorkMode::Standard);
+
+        let root = Tracker::new(LABEL_FOR_SESSION, -1);
+        root.is_root_tracker_of_sess.store(true, SeqCst);
+        root.session_id.store(12278, SeqCst);
+        let leaf = Tracker::new(LABEL_FOR_MEM_DB, -1);
+        leaf.attach_to(&root);
+        assert!(root.init_mem_arbitrator(
+            Arc::clone(&g),
+            Arc::clone(&root.killer),
+            crate::ArbitrationPriority::Medium,
+            false,
+            0,
+            "",
+        ));
+        let m = lock_unpoison(&root.arbitration).clone().unwrap();
+        let small_capacity = || {
+            g.get_await_free_budgets(m.uid, |small| small.budget.approx_capacity())
+                .unwrap()
+        };
+        let small_used = || match &*lock_unpoison(&m.budget) {
+            TrackerArbitrationBudget::Small { used } => Some(*used),
+            TrackerArbitrationBudget::Big(_) => None,
+        };
+        let big = || match &*lock_unpoison(&m.budget) {
+            TrackerArbitrationBudget::Big(big) => Some((big.used, big.capacity)),
+            TrackerArbitrationBudget::Small { .. } => None,
+        };
+        let no_panic = |f: &dyn Fn()| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect("must not panic");
+        };
+        let capacity = small_capacity();
+        root.killer.send_kill_signal(KillSignal::QueryInterrupted);
+        no_panic(&|| leaf.replace_bytes_used_for_cleanup(1));
+        assert_eq!(small_capacity(), capacity);
+
+        // Accounting can cross a budget boundary during cleanup without attempting
+        // reservation or small-to-big conversion, both of which can interrupt cleanup.
+        let used = g.pool_alloc_profile().small_pool_limit + 1;
+        let last_used_time = TrackerArbitration::now_unix_sec();
+        no_panic(&|| leaf.replace_bytes_used_for_cleanup(used));
+        assert_eq!(small_used(), Some(used));
+        assert_eq!(leaf.bytes_consumed(), used);
+        assert_eq!(root.bytes_consumed(), used);
+        assert_eq!(small_capacity(), capacity);
+        assert!(
+            g.get_await_free_budgets(m.uid, |small| small.budget.get_last_used_time_sec())
+                .unwrap()
+                >= last_used_time
+        );
+        assert_eq!(root.killer.get_kill_signal(), KillSignal::QueryInterrupted);
+
+        root.killer.reset();
+        leaf.consume(1).unwrap();
+        assert_eq!(small_used(), None);
+        let (big_used, big_capacity) = big().unwrap();
+        assert_eq!(big_used, used + 1);
+        // Go `RestartEntryByContext` takes `Done()` as the pool turns big: the
+        // killer's channel after the reset, which the next kill closes.
+        let cancel = g
+            .get_root_pool_entry(m.uid)
+            .unwrap()
+            .ctx
+            .cancel_ch
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the killer's kill-event channel");
+        assert!(!cancel.is_closed());
+
+        let used = big_capacity + 1;
+        leaf.replace_bytes_used_for_cleanup(used);
+        assert_eq!(big(), Some((used, big_capacity)));
+        assert_eq!(root.bytes_consumed(), used);
+        leaf.consume(1).unwrap();
+        let (big_used, grown) = big().unwrap();
+        assert!(grown > big_capacity);
+        assert_eq!(big_used, used + 1);
+
+        root.killer.send_kill_signal(KillSignal::QueryInterrupted);
+        assert!(cancel.is_closed());
+        root.killer.reset();
+
+        leaf.replace_bytes_used_for_cleanup(0);
+        assert_eq!(big().unwrap().0, 0);
+        assert_eq!(root.bytes_consumed(), 0);
+        assert!(root.detach_mem_arbitrator(true));
+        leaf.replace_bytes_used_for_cleanup(1);
+        assert_eq!(big().unwrap().0, 0);
+        assert_eq!(root.bytes_consumed(), 1);
+
+        leaf.replace_bytes_used_for_cleanup(0);
+        leaf.detach();
+        g.set_work_mode(crate::ArbitratorWorkMode::Disable);
+        assert!(g.stop());
+    }
+
     // Go `TestOOMAction`.
     #[test]
     fn oom_action() {
         // No panic without an action able to panic.
         let tracker = Tracker::new(1, 100);
-        tracker.consume(10_000);
+        tracker.consume(10_000).unwrap();
 
         let tracker = Tracker::new(1, 100);
         let action = MockAction::with_priority(0);
         tracker.set_action_on_exceed(Some(action.clone()));
         assert!(!action.called());
-        tracker.consume(10_000);
+        tracker.consume(10_000).unwrap();
         assert!(action.called());
 
         // Fallback ordering.
@@ -1426,9 +1781,9 @@ mod tests {
         tracker.set_action_on_exceed(Some(action1.clone()));
         tracker.fallback_old_and_set_new_action(action2.clone());
         assert!(!action1.called() && !action2.called());
-        tracker.consume(10_000);
+        tracker.consume(10_000).unwrap();
         assert!(action2.called() && !action1.called());
-        tracker.consume(10_000);
+        tracker.consume(10_000).unwrap();
         assert!(action1.called() && action2.called());
 
         // Soft limit chain plus hard limit.
@@ -1439,9 +1794,9 @@ mod tests {
         tracker.set_action_on_exceed(Some(action1.clone()));
         tracker.fallback_old_and_set_new_action_for_soft_limit(action2.clone());
         tracker.fallback_old_and_set_new_action_for_soft_limit(action3.clone());
-        tracker.consume(80);
+        tracker.consume(80).unwrap();
         assert!(action3.called() && !action2.called() && !action1.called());
-        tracker.consume(20);
+        tracker.consume(20).unwrap();
         assert!(action3.called() && action2.called() && action1.called());
 
         // Finished links drop out of the chain.
@@ -1469,7 +1824,7 @@ mod tests {
         let old_parent = Tracker::new(1, -1);
         let new_parent = Tracker::new(2, -1);
         let child = Tracker::new(3, -1);
-        child.consume(100);
+        child.consume(100).unwrap();
         child.attach_to(&old_parent);
         assert_eq!(child.bytes_consumed(), 100);
         assert_eq!(old_parent.bytes_consumed(), 100);
@@ -1490,7 +1845,7 @@ mod tests {
     fn detach() {
         let parent = Tracker::new(1, -1);
         let child = Tracker::new(2, -1);
-        child.consume(100);
+        child.consume(100).unwrap();
         child.attach_to(&parent);
         assert_eq!(parent.bytes_consumed(), 100);
         assert_eq!(parent.get_children_for_test().len(), 1);
@@ -1506,9 +1861,9 @@ mod tests {
     #[test]
     fn replace_child() {
         let old_child = Tracker::new(1, -1);
-        old_child.consume(100);
+        old_child.consume(100).unwrap();
         let new_child = Tracker::new(2, -1);
-        new_child.consume(500);
+        new_child.consume(500).unwrap();
         let parent = Tracker::new(3, -1);
 
         old_child.attach_to(&parent);
@@ -1534,7 +1889,7 @@ mod tests {
         let node3 = Tracker::new(3, -1);
         node2.attach_to(&node1);
         node3.attach_to(&node2);
-        node3.consume(100);
+        node3.consume(100).unwrap();
         assert_eq!(node1.bytes_consumed(), 100);
         node2.replace_child(&node3, None);
         assert_eq!(node2.bytes_consumed(), 0);
@@ -1553,10 +1908,10 @@ mod tests {
         c2.attach_to(&parent);
         c3.attach_to(&parent);
         c4.attach_to(&parent);
-        c1.consume(100);
-        c2.consume(2 * 1024);
-        c3.consume(3 * 1024 * 1024);
-        c4.consume(4 * 1024 * 1024 * 1024);
+        c1.consume(100).unwrap();
+        c2.consume(2 * 1024).unwrap();
+        c3.consume(3 * 1024 * 1024).unwrap();
+        c4.consume(4 * 1024 * 1024 * 1024).unwrap();
 
         let expected = "\n\"1\"{\n  \"consumed\": 4.00 GB\n  \"2\"{\n    \"quota\": 1000 Bytes\n    \"consumed\": 100 Bytes\n  }\n  \"3\"{\n    \"consumed\": 2 KB\n  }\n  \"4\"{\n    \"consumed\": 3 MB\n  }\n  \"5\"{\n    \"consumed\": 4 GB\n  }\n}\n";
         assert_eq!(parent.tree_string(), expected);
@@ -1582,7 +1937,7 @@ mod tests {
                 b = -consumed;
             }
             consumed += b;
-            tracker.consume(b);
+            tracker.consume(b).unwrap();
             max_consumed = max_consumed.max(consumed);
             assert_eq!(r.bytes_consumed(), consumed);
             assert_eq!(r.max_consumed(), max_consumed);
@@ -1595,8 +1950,8 @@ mod tests {
         let r = Tracker::new_global(1, -1);
         let c1 = Tracker::new(2, -1);
         let c2 = Tracker::new(3, -1);
-        c1.consume(100);
-        c2.consume(200);
+        c1.consume(100).unwrap();
+        c2.consume(200).unwrap();
 
         c1.attach_to_global_tracker(&r);
         c2.attach_to_global_tracker(&r);
@@ -1705,7 +2060,7 @@ mod tests {
             tracker.fallback_old_and_set_new_action(actions[i].clone());
         }
         for i in (0..N).rev() {
-            tracker.consume(100);
+            tracker.consume(100).unwrap();
             for (j, action) in actions.iter().enumerate() {
                 assert_eq!(action.called(), j >= i, "i={i} j={j}");
             }
@@ -1776,7 +2131,7 @@ mod tests {
 
         assert!(unbound_rx.recv_timeout(Duration::from_millis(50)).is_err());
         release_tx.send(()).unwrap();
-        consume.join().unwrap();
+        consume.join().unwrap().unwrap();
         unbound_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         unbind.join().unwrap();
         assert!(tracker.get_fallback_for_test(false).is_none());
@@ -1792,10 +2147,10 @@ mod tests {
         tracker.set_action_on_exceed(Some(action));
 
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            tracker.consume(1);
+            tracker.consume(1).unwrap();
         }))
         .is_err());
-        tracker.consume(1);
+        tracker.consume(1).unwrap();
         tracker.unbind_actions();
         assert!(tracker.get_fallback_for_test(false).is_none());
     }

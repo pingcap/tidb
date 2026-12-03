@@ -491,6 +491,9 @@ pub(super) fn on_exchange_table_partition(
         meta.drop_table_or_view(database_id, original_standalone_id).map_err(meta_error)?;
         meta.update_table(args.pt_schema_id, &mut partitioned).map_err(meta_error)?;
         meta.create_table_or_view(database_id, &standalone).map_err(meta_error)?;
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/exchangePartitionErr").is_some_and(|val| val.bool()) {
+            return Err(DdlPlanError::plain_refusal("occur an error after updating partition id"));
+        }
         let auto_ids = tidb_meta::transaction::AutoIdGroup {
             row_id: partitioned_auto_ids.row_id.max(standalone_auto_ids.row_id),
             increment_id: partitioned_auto_ids
@@ -500,6 +503,24 @@ pub(super) fn on_exchange_table_partition(
         };
         meta.auto_ids(args.pt_schema_id, partitioned.id).put(auto_ids).map_err(meta_error)?;
         meta.auto_ids(database_id, standalone.id).put(auto_ids).map_err(meta_error)?;
+    }
+    // Go: another of the worker's sessions writes the partitioned table
+    // while this step's transaction is open.
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/exchangePartitionAutoID").is_some_and(|val| val.bool()) {
+        let pool = txn.session().pool;
+        let se = pool.get().map_err(|error| DdlPlanError::plain_refusal(error.message))?;
+        let kctx = tikv_client::util::with_internal_source_type(
+            &tikv_client::trace::TraceContext::new(),
+            tidb_kv::INTERNAL_TXN_DDL,
+        );
+        se.get_restricted_sql_executor()
+            .exec_restricted_sql(
+                &kctx,
+                &[std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session)],
+                "insert ignore into test.pt values (40000000)",
+                &[],
+            )
+            .map_err(|error| DdlPlanError::plain_refusal(error.to_string()))?;
     }
     // `bundlesForExchangeTablePartition`: the table, the exchanged
     // partition and the standalone table under their new ids; the side that

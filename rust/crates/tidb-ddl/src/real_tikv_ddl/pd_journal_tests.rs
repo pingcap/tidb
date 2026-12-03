@@ -32,8 +32,7 @@ use tidb_ddl_pdjournal::pd::{bundle_entry, label_rule_value, resource_group_valu
 use tidb_ddl_pdjournal::reconcile::{reconcile_once, Options, Report};
 use tidb_ddl_pdjournal::{ObjectKey, PdValue, Planned, TxnRead};
 use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome};
+use tidb_kv::transaction::BufferMutation;
 
 use super::external_delivery::{ExternalDelivery, StepJournal};
 use super::pd_baseline::SnapshotRead;
@@ -328,6 +327,14 @@ fn write_pd(tenant: &Tenant, step: &Step) -> Result<(), String> {
     Ok(())
 }
 
+fn commit_mutations(
+    mut txn: tidb_store_driver_txn::transaction::TikvTxn<tidb_unistore::mock::StorePdClient>,
+    mutations: Vec<BufferMutation>,
+) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+    txn.stage_mutations(mutations).unwrap();
+    txn.commit(&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), TIMEOUT).0)
+}
+
 /// Commits the step's catalog transaction with its records; answers
 /// whether it committed (false: rolled back by a conflict).
 fn commit_step(tenant: &Tenant, step: Step) -> bool {
@@ -339,8 +346,7 @@ fn commit_step(tenant: &Tenant, step: Step) -> bool {
         .map(journal::record_mutation)
         .map(|(key, value)| BufferMutation::set(key, value).unwrap())
         .collect();
-    let outcome = step.txn.commit(mutations, &UnaryCallContext::with_timeout(TIMEOUT)).unwrap();
-    let committed = matches!(outcome, OptimisticCommitOutcome::Committed(_));
+    let committed = commit_mutations(step.txn, mutations).is_ok();
     if committed {
         step.prepared.clear_intents(tenant.store.as_ref()).unwrap();
     }
@@ -545,8 +551,7 @@ fn a_crashed_step_is_resolved_from_its_records() {
             .map(journal::record_mutation)
             .map(|(key, value)| BufferMutation::set(key, value).unwrap())
             .collect();
-        let outcome = step.txn.commit(mutations, &UnaryCallContext::with_timeout(TIMEOUT)).unwrap();
-        assert!(matches!(outcome, OptimisticCommitOutcome::Committed(_)));
+        commit_mutations(step.txn, mutations).unwrap();
         let report = tenant.reconcile("owner-b");
         assert_eq!((report.committed, report.aborted), (1, 0), "{key}: {report:?}");
         assert_eq!(tenant.pd.get(&key), Some(v1.clone()));
@@ -574,7 +579,7 @@ fn an_undetermined_commit_is_resolved_either_way() {
                 .map(journal::record_mutation)
                 .map(|(key, value)| BufferMutation::set(key, value).unwrap())
                 .collect();
-            let _ = txn.commit(mutations, &UnaryCallContext::with_timeout(TIMEOUT)).unwrap();
+            commit_mutations(txn, mutations).unwrap();
         } else {
             drop(step);
         }

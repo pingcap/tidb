@@ -220,7 +220,7 @@ impl SessionVars for TtlClusterSessionContext {
         self.domain.vardef()
     }
 
-    /// Go `StmtCtx.AffectedRows()` of the session's last statement.
+    /// Go `StatementContext.AffectedRows()` of the session's last statement.
     fn affected_rows(&self) -> u64 {
         self.state
             .with_session(|session| Ok(session.node.ok_packet.affected_rows))

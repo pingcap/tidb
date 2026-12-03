@@ -68,8 +68,6 @@ pub struct NestedLoopApplyExec {
     /// Go `InnerList.GetMemTracker()`, attached to `tracker` at `Open`: every
     /// inner list of this apply charges it, as Go's lists share it.
     inner_list_tracker: Arc<Tracker>,
-    /// Go `cache.GetMemTracker()`, attached to `tracker` at `Open`.
-    cache_tracker: Arc<Tracker>,
     cache_enabled: bool,
     cache_accesses: u64,
     cache_hits: u64,
@@ -119,7 +117,6 @@ impl NestedLoopApplyExec {
             memory,
             tracker,
             inner_list_tracker: Tracker::new(tidb_memory::LABEL_FOR_INNER_LIST, -1),
-            cache_tracker: Tracker::new(tidb_memory::LABEL_FOR_APPLY_CACHE, -1),
             cache_enabled,
             cache_accesses: 0,
             cache_hits: 0,
@@ -143,12 +140,9 @@ impl NestedLoopApplyExec {
         self
     }
 
-    /// The apply cache's bytes on its tracker (Go `ApplyCache.Set`'s
-    /// `Consume`; the inner lists charge `inner_list_tracker` themselves),
-    /// then the statement quota.
+    /// The statement quota over what the cache (Go `ApplyCache.Set`'s
+    /// `Consume`) and the inner lists charged.
     fn account(&self) -> Result<(), ExecError> {
-        self.cache_tracker
-            .replace_bytes_used(self.cache.as_ref().map_or(0, |cache| cache.memory_consumed()));
         self.memory.check().map_err(ExecError::from)
     }
     fn load_inner(&mut self, index: usize) -> Result<(), ExecError> {
@@ -230,7 +224,7 @@ impl NestedLoopApplyExec {
         result?;
         let rows = Arc::new(rows);
         if let (Some(cache), Some(key)) = (&self.cache, key) {
-            cache.set_shared(key, rows.clone(), rows.list.mem_tracker().bytes_consumed());
+            cache.set_shared(key, rows.clone(), rows.list.mem_tracker().bytes_consumed())?;
         }
         self.inner_rows = Some(rows);
         self.account()
@@ -303,18 +297,16 @@ impl Executor for NestedLoopApplyExec {
         self.has_null = false;
         self.cache_accesses = 0;
         self.cache_hits = 0;
-        self.cache = self
-            .cache_enabled
-            .then(|| Arc::new(ApplyCache::new(self.context.apply_cache_capacity())));
         // Go `Open`: `InnerList.GetMemTracker().AttachTo(e.memTracker)` and,
         // with the cache, `cache.GetMemTracker().AttachTo(e.memTracker)`.
         {
             self.inner_list_tracker = Tracker::new(tidb_memory::LABEL_FOR_INNER_LIST, -1);
             self.inner_list_tracker.attach_to(&self.tracker);
-            self.cache_tracker = Tracker::new(tidb_memory::LABEL_FOR_APPLY_CACHE, -1);
-            if self.cache_enabled {
-                self.cache_tracker.attach_to(&self.tracker);
-            }
+            self.cache = self.cache_enabled.then(|| {
+                let cache = ApplyCache::new(self.context.apply_cache_capacity());
+                cache.get_mem_tracker().attach_to(&self.tracker);
+                Arc::new(cache)
+            });
         }
         self.account()
     }
@@ -390,7 +382,9 @@ impl Executor for NestedLoopApplyExec {
             });
         }
         self.inner_rows = None;
-        self.cache = None;
+        if let Some(cache) = self.cache.take() {
+            cache.get_mem_tracker().detach();
+        }
         self.active_outer = None;
         self.inner_position = None;
         self.outer_chunk = Chunk::default();
@@ -398,8 +392,7 @@ impl Executor for NestedLoopApplyExec {
         self.outer_selected.clear();
         self.inner_selected.clear();
         self.inner_list_tracker.detach();
-        self.cache_tracker.detach();
-        self.tracker.replace_bytes_used(0);
+        self.tracker.replace_bytes_used(0)?;
         self.outer.close()
     }
     fn schema(&self) -> &Schema {

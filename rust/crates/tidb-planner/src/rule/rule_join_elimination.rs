@@ -117,6 +117,9 @@ fn extract_inner_join_keys(join: &LogicalJoin, inner_index: usize) -> (Schema, H
         }) else {
             continue;
         };
+        if !tidb_expr::expr_util::extract::join_key_collation_compatible(condition, column) {
+            continue;
+        }
         keys.push(column.clone());
         if condition.func_name.lowercase() == "nulleq" {
             null_eq.insert(column.unique_id);
@@ -225,7 +228,7 @@ fn join_keys_contain_unique_index(
         let Some(index) = &path.index else {
             return false;
         };
-        if !index.read().unique {
+        if !index.read().unique || index.read().has_condition() {
             return false;
         }
         let idx_cols: Vec<&Column> = if path.is_table_path() {

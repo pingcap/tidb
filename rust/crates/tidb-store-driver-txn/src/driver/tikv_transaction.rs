@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! TiDB transaction driver over the vendored client-rust transaction engine.
+//! Go `tikvTxn`'s buffer, locking and commit methods over its embedded
+//! `*tikv.KVTxn` ([`TikvTxn::kv_txn`]).
 //!
 //! This is the Rust counterpart of Go's `pkg/store/driver/txn.tikvTxn`: TiDB
 //! keeps its typed transaction-buffer contract — staging scopes for statement
@@ -34,16 +35,17 @@
 
 use std::sync::Arc;
 
-use tikv_client::transaction::{MutationAssertion, MutationOptions, SyncTransaction, Transaction};
+use tikv_client::transaction::{MutationAssertion, MutationOptions, Transaction};
+use crate::transaction::TikvTxn;
 use tikv_client::PdClient;
 use tikv_client::TimestampExt;
 
-use tidb_txnkv::batch_getter::GetOptions;
+use tidb_kv::batch_getter::GetOptions;
 use crate::driver::mem_buffer::MemBufferDriver;
-use tidb_txnkv::StagingHandle;
+use tidb_kv::StagingHandle;
 use crate::driver::tikv_mem_buffer::{TikvMemBufferBackend, TikvMemBufferError};
-use tidb_txnkv::key_flags::AssertionState;
-use tidb_txnkv::{AssertionOp, FlagsOp, Key, KeyFlags};
+use tidb_kv::key_flags::AssertionState;
+use tidb_kv::{AssertionOp, FlagsOp, Key, KeyFlags};
 use crate::driver::mem_buffer::MemBufferBackend;
 
 /// Error surface of the transaction driver: a buffer-level failure or a
@@ -102,82 +104,37 @@ pub fn mutation_options_from_flags(flags: KeyFlags) -> MutationOptions {
         .need_constraint_check_in_prewrite(flags.has_need_constraint_check_in_prewrite())
 }
 
-/// TiDB-facing transaction over the client-rust engine.
-pub struct TikvTransactionDriver<PdC: PdClient> {
-    transaction: SyncTransaction<PdC>,
-    start_ts: u64,
-    pipelined_dml: bool,
-    read_only: bool,
-    /// Go `ctx.Value(util.CommitDetailCtxKey)` of the statement that
-    /// commits.
-    commit_details: Option<tikv_client::util::SharedCommitDetails>,
+/// Runs one call on a client transaction under the calling thread's span
+/// (Go's `ctx`), as [`TikvTxn::run`] does.
+pub(crate) fn run_kv_txn<'a, PdC: PdClient, F, T>(
+    kv_txn: &'a mut tikv_client::transaction::SyncTransaction<PdC>,
+    operation: impl FnOnce(&'a mut Transaction<PdC>) -> F,
+) -> tikv_client::Result<T>
+where
+    F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
+{
+    let span = tidb_tracing::current_span();
+    kv_txn.block_on(move |transaction| tidb_kv::rpc::trace::with_span_ctx(span, operation(transaction)))
 }
 
-impl<PdC: PdClient> TikvTransactionDriver<PdC> {
-    /// Wraps one begun writable client transaction.
-    #[must_use]
-    pub fn new(transaction: Transaction<PdC>, runtime: Arc<tokio::runtime::Runtime>) -> Self {
-        Self::with_mode(transaction, runtime, false)
-    }
-
-    /// Wraps one begun read-only client transaction.
-    ///
-    /// The mode has to be supplied by whoever built the transaction options:
-    /// the engine's own `is_read_only` answers the *dynamic* question client-go
-    /// `KVTxn.IsReadOnly` answers — "has this written anything yet" — which is
-    /// true of every freshly opened writable transaction too.
-    #[must_use]
-    pub fn new_read_only(
-        transaction: Transaction<PdC>,
-        runtime: Arc<tokio::runtime::Runtime>,
-    ) -> Self {
-        Self::with_mode(transaction, runtime, true)
-    }
-
-    fn with_mode(
-        transaction: Transaction<PdC>,
-        runtime: Arc<tokio::runtime::Runtime>,
-        read_only: bool,
-    ) -> Self {
-        // The start timestamp is captured here because the source exposes it
-        // on the async transaction, while every later call goes through the
-        // blocking wrapper.
-        let start_ts = transaction.start_timestamp().version();
-        let pipelined_dml = transaction.is_pipelined();
-        let mut driver = Self {
-            transaction: SyncTransaction::new(transaction, runtime),
-            start_ts,
-            pipelined_dml,
-            read_only,
-            commit_details: None,
-        };
-        driver.set_size_limits(tidb_txnkv::txn_entry_size_limit(), tidb_txnkv::txn_total_size_limit());
-        driver
-    }
-
+impl<PdC: PdClient> TikvTxn<PdC> {
     /// The transaction's staged buffer under TiDB's typed contract: staging
     /// scopes, flags, assertions, tombstones, and ordered iteration.
     ///
     /// This borrows the *same* buffer the engine commits out of, so a caller
     /// holding this view is staging directly into the transaction, exactly
     /// like Go's `txn.GetMemBuffer()`.
-    pub fn mem_buffer(&mut self) -> MemBufferDriver<TikvMemBufferBackend<'_>> {
+    pub fn mem_buffer_driver(&mut self) -> MemBufferDriver<TikvMemBufferBackend<'_>> {
         MemBufferDriver::new(
-            TikvMemBufferBackend::new(self.transaction.get_mem_buffer()),
+            TikvMemBufferBackend::new(self.kv_txn.get_mem_buffer()),
             self.pipelined_dml,
         )
-    }
-
-    /// The wrapped client transaction, for engine options TiDB sets directly
-    /// (priorities, resource groups, schema hooks).
-    pub fn transaction_mut(&mut self) -> &mut SyncTransaction<PdC> {
-        &mut self.transaction
     }
 
     /// Runs one client transaction call to completion with Go's `ctx`: the
     /// calling thread's span, under which a traced statement's client spans
     /// (`tikvSnapshot.get`, `tikvTxn.Commit`, ...) report
-    /// ([`tidb_txnkv::rpc::trace::with_span_ctx`]).
+    /// ([`tidb_kv::rpc::trace::with_span_ctx`]).
     pub fn run<'a, F, T>(
         &'a mut self,
         operation: impl FnOnce(&'a mut Transaction<PdC>) -> F,
@@ -185,21 +142,12 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
     where
         F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
     {
-        let span = tidb_tracing::current_span();
-        self.transaction.block_on(move |transaction| {
-            tidb_txnkv::rpc::trace::with_span_ctx(span, operation(transaction))
-        })
-    }
-
-    /// The transaction's start timestamp, as Go `KVTxn.StartTS`.
-    #[must_use]
-    pub const fn start_ts(&self) -> u64 {
-        self.start_ts
+        run_kv_txn(&mut self.kv_txn, operation)
     }
 
     /// Number of keys staged in the transaction buffer.
     pub fn len(&mut self) -> usize {
-        self.transaction.get_mem_buffer().len()
+        self.kv_txn.get_mem_buffer().len()
     }
 
     /// Whether the transaction has staged no keys.
@@ -209,7 +157,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 
     /// Approximate staged size in bytes, as Go `KVTxn.Size`.
     pub fn size(&mut self) -> usize {
-        self.transaction.get_mem_buffer().size()
+        self.kv_txn.get_mem_buffer().size()
     }
 
     /// Union read: the staged buffer overlays the transaction snapshot, and a
@@ -221,7 +169,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
     /// empty value.
     pub fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, TikvTransactionError> {
         match self
-            .mem_buffer()
+            .mem_buffer_driver()
             .backend_mut()
             .get(key, GetOptions::default())
         {
@@ -254,7 +202,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 
     /// Stages one value into the transaction buffer.
     pub fn set(&mut self, key: Key, value: Vec<u8>) -> Result<(), TikvTransactionError> {
-        self.mem_buffer().backend_mut().set(key, value)?;
+        self.mem_buffer_driver().backend_mut().set(key, value)?;
         Ok(())
     }
 
@@ -265,7 +213,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
         value: Vec<u8>,
         operations: &[FlagsOp],
     ) -> Result<(), TikvTransactionError> {
-        self.mem_buffer()
+        self.mem_buffer_driver()
             .backend_mut()
             .set_with_flags(key, value, operations)?;
         Ok(())
@@ -273,49 +221,41 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 
     /// Stages one deletion tombstone.
     pub fn delete(&mut self, key: Key) -> Result<(), TikvTransactionError> {
-        self.mem_buffer().backend_mut().delete(key)?;
+        self.mem_buffer_driver().backend_mut().delete(key)?;
         Ok(())
     }
 
     /// Applies one assertion to a staged key, as Go's mutation assertions.
     pub fn update_assertion_flags(&mut self, key: &Key, operation: AssertionOp) {
-        self.mem_buffer()
+        self.mem_buffer_driver()
             .backend_mut()
             .update_assertion_flags(key, operation);
     }
 
     /// Returns the typed flags currently carried by one staged key.
     pub fn get_flags(&mut self, key: &Key) -> Result<KeyFlags, TikvTransactionError> {
-        Ok(self.mem_buffer().backend_mut().get_flags(key)?)
+        Ok(self.mem_buffer_driver().backend_mut().get_flags(key)?)
     }
 
     /// Starts a statement staging scope (Go `StmtCommit`/`StmtRollback`).
     pub fn staging(&mut self) -> StagingHandle {
-        self.mem_buffer().staging()
+        self.mem_buffer_driver().staging()
     }
 
     /// Rolls one staging scope back.
     pub fn cleanup(&mut self, handle: StagingHandle) {
-        self.mem_buffer().cleanup(handle);
+        self.mem_buffer_driver().cleanup(handle);
     }
 
     /// Commits one staging scope into its parent.
     pub fn release(&mut self, handle: StagingHandle) {
-        self.mem_buffer().release(handle);
-    }
-
-    /// Acquires pessimistic locks at statement time, as Go `KVTxn.LockKeys`
-    /// does for `SELECT ... FOR UPDATE` and for pessimistic DML.
-    pub fn lock_keys(&mut self, keys: &[Key]) -> Result<(), TikvTransactionError> {
-        self.run(|transaction| {
-            transaction.lock_keys(keys.iter().map(|key| key.as_bytes().to_vec()))
-        })?;
-        Ok(())
+        self.mem_buffer_driver().release(handle);
     }
 
     /// Runs client-go two-phase commit over the staged buffer. Returns the
     /// commit timestamp for a transaction that wrote anything.
-    pub fn commit(&mut self) -> Result<Option<u64>, TikvTransactionError> {
+    /// Go `txn.KVTxn.Commit(ctx)`.
+    pub fn kv_commit(&mut self) -> Result<Option<u64>, TikvTransactionError> {
         let commit_details = self.commit_details.clone();
         Ok(self
             .run(move |transaction| async move {
@@ -338,19 +278,13 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
             .map(|timestamp| timestamp.version()))
     }
 
-    /// Sets the statement's `CommitDetailCtxKey` slot a commit publishes
-    /// into.
-    pub fn set_commit_details(&mut self, slot: Option<tikv_client::util::SharedCommitDetails>) {
-        self.commit_details = slot;
-    }
-
     /// Rolls the transaction back; staged entries never reach the store.
     ///
     /// Only a writable transaction can be rolled back: a read-only one never
     /// took a lock or prewrote anything, so the engine rejects the call the
     /// way client-go does. Callers that do not know which they hold should use
-    /// [`Self::finish_without_writes`].
-    pub fn rollback(&mut self) -> Result<(), TikvTransactionError> {
+    /// [`Self::kv_finish_without_writes`].
+    pub fn kv_rollback(&mut self) -> Result<(), TikvTransactionError> {
         self.run(|transaction| transaction.rollback())?;
         Ok(())
     }
@@ -378,57 +312,27 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
     /// statement path can make without tracking which kind it opened — and the
     /// engine's drop check requires making it, since dropping a still-active
     /// transaction is a bug it refuses to ignore.
-    pub fn finish_without_writes(&mut self) -> Result<(), TikvTransactionError> {
+    pub fn kv_finish_without_writes(&mut self) -> Result<(), TikvTransactionError> {
         if self.read_only {
             return Ok(());
         }
-        self.rollback()
+        self.kv_rollback()
     }
 }
 
-/// Commit-outcome parity with the coordinator facade.
-///
-/// This is the seam consumers branch on: every caller of the previous
-/// coordinator matched on [`OptimisticCommitOutcome`], so the engine's simpler
-/// result is mapped back onto exactly those four terminal states.
-impl<PdC: PdClient> TikvTransactionDriver<PdC> {
-    /// Stages one source mutation set and runs two-phase commit, reporting the
-    /// terminal outcome in the coordinator facade's vocabulary.
-    ///
-    /// The kind-to-op/assertion mapping is the source's own
-    /// (`BufferMutation::to_proto`), expressed here as buffer state because
-    /// the engine reads its mutations off the staged buffer the way client-go's
-    /// `initKeysAndMutations` does: a presume-key-not-exists flag makes the
-    /// mutation an `Op_Insert`, and the assertion rides along per key.
-    pub fn commit_mutations(
-        &mut self,
-        mutations: Vec<tidb_txnkv::transaction::BufferMutation>,
-    ) -> Result<tidb_txnkv::transaction::OptimisticCommitOutcome, TikvTransactionError> {
-        let mutation_count = mutations.len();
-        let primary_key = mutations
-            .iter()
-            .map(|mutation| mutation.key().to_vec())
-            .min()
-            .unwrap_or_default();
-
-        for mutation in mutations {
-            self.stage_mutation(&mutation)?;
-        }
-
-        Ok(self.finish_commit(primary_key, mutation_count))
-    }
-
+/// Staging source mutations into the transaction's buffer.
+impl<PdC: PdClient> TikvTxn<PdC> {
     /// Stages one source mutation with its op and assertion, the way client-go's
     /// `initKeysAndMutations` reads them back off the memdb at commit.
     pub fn stage_mutation(
         &mut self,
-        mutation: &tidb_txnkv::transaction::BufferMutation,
+        mutation: &tidb_kv::transaction::BufferMutation,
     ) -> Result<(), TikvTransactionError> {
-        use tidb_txnkv::transaction::BufferMutationOp;
+        use tidb_kv::transaction::BufferMutationOp;
         let key = Key::from(mutation.key().to_vec());
         match mutation.kind() {
             BufferMutationOp::Set => {
-                if mutation.presume_not_exists() && self.staged_value(&key).is_none() {
+                if mutation.presume_not_exists() && self.staged_value(key.as_bytes()).is_none() {
                     self.set_with_flags(
                         key.clone(),
                         mutation.value().to_vec(),
@@ -440,7 +344,7 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
             }
             BufferMutationOp::Delete => self.delete(key.clone())?,
             BufferMutationOp::Lock => self
-                .mem_buffer()
+                .mem_buffer_driver()
                 .backend_mut()
                 .update_flags(&key, &[FlagsOp::SetNeedLocked]),
         }
@@ -450,205 +354,31 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
         Ok(())
     }
 
-    /// Commits whatever the transaction's statements have already staged.
-    ///
-    /// This is the multi-statement shape: statements stage into the buffer as
-    /// they run, and the commit has no separate mutation set to hand over --
-    /// client-go's `KVTxn.Commit` reads its mutations off the memdb the same
-    /// way. The receipt's primary is the buffer's smallest key, which is the
-    /// primary the engine pins.
-    pub fn commit_staged(
-        &mut self,
-    ) -> Result<tidb_txnkv::transaction::OptimisticCommitOutcome, TikvTransactionError> {
-        let (mutation_count, primary_key) = self.staged_stats_with_primary();
-        Ok(self.finish_commit(primary_key, mutation_count))
-    }
 
-    fn finish_commit(
-        &mut self,
-        primary_key: Vec<u8>,
-        mutation_count: usize,
-    ) -> tidb_txnkv::transaction::OptimisticCommitOutcome {
-        use tidb_txnkv::transaction::{
-            CommittedTransaction, OptimisticCommitOutcome, OptimisticTransactionReceipt,
-            RolledBackTransaction, TransactionCause, UndeterminedTransaction,
-        };
+}
 
-        // The physical publication telemetry the previous receipt carried
-        // (per-batch publications, observed region epochs) is now the engine's
-        // own internal accounting and is not exposed; consumers read the
-        // commit timestamp and the terminal state, which are.
-        let mut receipt =
-            OptimisticTransactionReceipt::new(0, self.start_ts, primary_key, mutation_count);
 
-        match self.commit() {
-            Ok(commit_ts) => {
-                receipt.commit_ts = commit_ts.unwrap_or_default();
-                OptimisticCommitOutcome::Committed(CommittedTransaction {
-                    receipt,
-                    secondary_failures: Vec::new(),
-                })
-            }
-            Err(error) => {
-                if is_undetermined(&error) {
-                    // The primary was published and its result is unknown:
-                    // retrying an ambiguously committed write is a correctness
-                    // bug, so this stays its own terminal state.
-                    return OptimisticCommitOutcome::Undetermined(UndeterminedTransaction {
-                        receipt,
-                        cause: TransactionCause::Transport {
-                            detail: error.to_string(),
-                        },
-                    });
+/// The Go error an engine failure is. client-go's backoffer returns the
+/// longest-slept config's sentinel; for a PD region lookup that is
+/// `ErrPDServerTimeout`, which the native client keeps inside its retry error.
+pub(crate) fn go_error(error: TikvTransactionError) -> Box<dyn std::error::Error + Send + Sync> {
+    match error {
+        TikvTransactionError::Client(tikv_client::Error::RegionLookupRetry(retry))
+            if matches!(
+                retry.as_ref(),
+                tikv_client::retry::RetryError::Exhausted {
+                    terminal: Some(tikv_client::retry::RetryTerminal::PdServerTimeout),
+                    ..
                 }
-                // Every other failure is definitive. The client schedules its
-                // own cleanup on the store context, as Go does.
-                OptimisticCommitOutcome::RolledBack(RolledBackTransaction {
-                    receipt,
-                    cause: classify_cause(&error),
-                })
-            }
-        }
-    }
-}
-
-/// Whether the engine reported an ambiguous commit result.
-fn is_undetermined(error: &TikvTransactionError) -> bool {
-    matches!(
-        error,
-        TikvTransactionError::Client(tikv_client::Error::UndeterminedError(_))
-    )
-}
-
-/// Maps one engine failure onto the facade's cause vocabulary.
-pub(crate) fn classify_cause(error: &TikvTransactionError) -> tidb_txnkv::transaction::TransactionCause {
-    use tidb_txnkv::transaction::TransactionCause;
-
-    let TikvTransactionError::Client(client_error) = error else {
-        return TransactionCause::Transport {
-            detail: error.to_string(),
-        };
-    };
-    classify_client_cause(client_error)
-}
-
-/// Go `newWriteConflictError`'s arguments for TiKV's `WriteConflict`.
-fn write_conflict_args(
-    conflict: &tikv_client::proto::kvrpcpb::WriteConflict,
-) -> tidb_txnkv::driver::transaction_error::WriteConflictArgs {
-    use tidb_txnkv::driver::transaction_error::{Redaction, WriteConflict};
-    use crate::txn_error::new_write_conflict_args;
-    let reason = tikv_client::proto::kvrpcpb::write_conflict::Reason::try_from(conflict.reason)
-        .map_or_else(|_| conflict.reason.to_string(), |reason| reason.as_str_name().to_owned());
-    new_write_conflict_args(
-        &WriteConflict {
-            start_ts: conflict.start_ts,
-            conflict_ts: conflict.conflict_ts,
-            conflict_commit_ts: conflict.conflict_commit_ts,
-            key: conflict.key.clone(),
-            primary: conflict.primary.clone(),
-            reason,
-        },
-        Redaction::current(),
-    )
-}
-
-pub(crate) fn classify_client_cause(
-    client_error: &tikv_client::Error,
-) -> tidb_txnkv::transaction::TransactionCause {
-    use tidb_txnkv::transaction::TransactionCause;
-    use tikv_client::Error as ClientError;
-    if let Some(terminal) = tidb_store_driver_error::backoff::client_backoff_terminal(client_error) {
-        return TransactionCause::BackoffExhausted {
-            terminal,
-            detail: client_error.to_string(),
-        };
-    }
-    match client_error {
-        ClientError::PessimisticLockError { inner, .. } => classify_client_cause(inner),
-        ClientError::ExtractedErrors(errors) | ClientError::MultipleKeyErrors(errors)
-            if !errors.is_empty() =>
+            ) =>
         {
-            classify_client_cause(&errors[0])
+            Box::new(tikv_client::Error::PdServerTimeout(tikv_client::error::new_pd_server_timeout(
+                &retry.to_string(),
+            )))
         }
-        ClientError::SharedLockLost(lost) => TransactionCause::SharedLockLost {
-            start_ts: lost.shared_lock_lost.start_ts,
-            key: tikv_client::redact::key(&lost.shared_lock_lost.key),
-        },
-        ClientError::KeyExists(exists) => TransactionCause::AlreadyExists {
-            key: exists.already_exist.key.clone(),
-            detail: client_error.to_string(),
-        },
-        ClientError::AssertionFailed(failed) => TransactionCause::AssertionFailed {
-            key: failed.assertion_failed.key.clone(),
-            assertion: failed.assertion_failed.assertion,
-            start_ts: failed.assertion_failed.start_ts,
-            existing_start_ts: failed.assertion_failed.existing_start_ts,
-            existing_commit_ts: failed.assertion_failed.existing_commit_ts,
-            detail: client_error.to_string(),
-        },
-        // Go `extractKeyErr` -> `newWriteConflictError`: TiKV's conflict
-        // fields rendered into `ErrWriteConflict`, keys redacted under the
-        // process redaction mode as terror's `RedactArgPos` redacts them.
-        ClientError::WriteConflict(conflict) => {
-            let args = write_conflict_args(&conflict.conflict);
-            TransactionCause::WriteConflict {
-                detail: args.detail(),
-                args: Some(Box::new(args)),
-            }
-        }
-        ClientError::WriteConflictInLatch(_) => TransactionCause::WriteConflict {
-            detail: client_error.to_string(),
-            args: None,
-        },
-        ClientError::ResolveLockError(locks) => TransactionCause::Lock {
-            key: locks
-                .first()
-                .map(|lock| lock.key.clone())
-                .unwrap_or_default(),
-            detail: client_error.to_string(),
-        },
-        // Go: `pkg/store/driver/txn/error.go`'s `extractKeyErr` special-cases
-        // `*tikverr.ErrSharedLockLost` before falling through to a generic
-        // mapping. The client's own `KeyError` doesn't decode this into a
-        // dedicated variant, so it surfaces here as the generic `KeyError`
-        // fallback instead.
-        ClientError::KeyError(key_error) if key_error.shared_lock_lost.is_some() => {
-            let lost = key_error.shared_lock_lost.as_ref().unwrap();
-            TransactionCause::SharedLockLost {
-                start_ts: lost.start_ts,
-                key: tikv_client::redact::key(&lost.key),
-            }
-        }
-        // Go: `pkg/store/driver/error/error.go`'s `ToTiDBErr` special-cases
-        // `*tikverr.ErrPDServerTimeout` distinctly from a generic transport
-        // failure. client-go's own `Backoffer.BackoffWithCfgAndMaxSleep`
-        // picks the config with the longest accumulated sleep and returns
-        // *that* config's sentinel error once the overall budget is
-        // exhausted; `retry.BoPDRPC`'s sentinel is exactly `ErrPDServerTimeout`
-        // (`config/retry/config.go`). The vendored client models the same
-        // "longest sleep wins" selection in `RetryError::Exhausted { terminal, .. }`.
-        ClientError::RegionLookupRetry(retry_error) => match retry_error.as_ref() {
-            tikv_client::retry::RetryError::Exhausted {
-                terminal: Some(tikv_client::retry::RetryTerminal::PdServerTimeout),
-                ..
-            } => TransactionCause::BackoffExhausted {
-                terminal: tikv_client::retry::RetryTerminal::PdServerTimeout,
-                detail: retry_error.to_string(),
-            },
-            _ => TransactionCause::Region {
-                detail: retry_error.to_string(),
-            },
-        },
-        ClientError::RegionError(error) => TransactionCause::Region {
-            detail: format!("{error:?}"),
-        },
-        ClientError::StringError(detail) => TransactionCause::InvalidResponse {
-            detail: detail.clone(),
-        },
-        _ => TransactionCause::Transport {
-            detail: client_error.to_string(),
-        },
+        TikvTransactionError::Client(error) => Box::new(error),
+        TikvTransactionError::Buffer(crate::driver::tikv_mem_buffer::TikvMemBufferError::Kv(error)) => Box::new(error),
+        TikvTransactionError::Buffer(error) => Box::new(error),
     }
 }
 
@@ -657,7 +387,7 @@ pub(crate) fn classify_client_cause(
 /// A pessimistic transaction takes its locks while statements run and then
 /// finishes through the same two-phase commit; these are the calls the
 /// statement layer makes between those two points.
-impl<PdC: PdClient> TikvTransactionDriver<PdC> {
+impl<PdC: PdClient> TikvTxn<PdC> {
     /// Reads one key under a statement-time pessimistic lock, as Go
     /// `KVTxn.LockKeys` followed by the read for `SELECT ... FOR UPDATE`.
     pub fn get_for_update(&mut self, key: &Key) -> Result<Option<Vec<u8>>, TikvTransactionError> {
@@ -686,8 +416,8 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
     /// `HasNeedLocked` ("this key must be locked"), which is a different fact.
     /// So this reads the engine's flags directly rather than TiDB's typed
     /// projection of them.
-    pub fn locked_keys(&mut self) -> Vec<Key> {
-        let memdb = self.transaction.get_mem_buffer();
+    pub fn locked_keys(&mut self) -> Vec<Vec<u8>> {
+        let memdb = self.kv_txn.get_mem_buffer();
         let mut keys = Vec::new();
         let mut iterator = memdb.iter_with_flags(None, None);
         while iterator.valid() {
@@ -703,7 +433,6 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
                     .get_flags_readonly(key)
                     .is_ok_and(|flags| flags.has_locked() || flags.has_locked_in_share_mode())
             })
-            .map(Key::from)
             .collect()
     }
 }
@@ -717,15 +446,15 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 /// transaction. These are the calls the previous facade spelled
 /// `advance_for_update_ts`, `release_statement_locks`, and
 /// `pessimistic_rollback`.
-impl<PdC: PdClient> TikvTransactionDriver<PdC> {
+impl<PdC: PdClient> TikvTxn<PdC> {
     /// Opens a statement lock scope.
     pub fn start_statement_locking(&mut self) {
-        self.transaction.inner_mut().start_aggressive_locking();
+        self.kv_txn.inner_mut().start_aggressive_locking();
     }
 
     /// Whether a statement lock scope is open.
     pub fn is_statement_locking(&mut self) -> bool {
-        self.transaction.inner_mut().is_in_aggressive_locking_mode()
+        self.kv_txn.inner_mut().is_in_aggressive_locking_mode()
     }
 
     /// Retries the statement at a fresh `for_update_ts`, keeping the locks it
@@ -750,10 +479,10 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
     }
 }
 
-impl<PdC: PdClient> TikvTransactionDriver<PdC> {
+impl<PdC: PdClient> TikvTxn<PdC> {
     /// Bounds the staged buffer, as TiDB's transaction entry/total size limits.
     pub fn set_size_limits(&mut self, entry_limit: u64, buffer_limit: u64) {
-        self.transaction
+        self.kv_txn
             .get_mem_buffer()
             .set_entry_size_limit(entry_limit, buffer_limit);
     }
@@ -764,21 +493,21 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 /// Go's `UnionScanExec` builds its overlay from the `MemBuffer` entries in the
 /// scanned range, and `tikvTxn.Get` answers a staged key from the buffer
 /// before consulting the snapshot. Both read the same buffer these do.
-impl<PdC: PdClient> TikvTransactionDriver<PdC> {
+impl<PdC: PdClient> TikvTxn<PdC> {
     /// This transaction's own staged value for one key, without consulting the
     /// snapshot. `None` means the transaction has not written the key; an
     /// empty value is its deletion tombstone.
-    pub fn staged_value(&self, key: &Key) -> Option<Vec<u8>> {
-        self.transaction
+    pub fn staged_value(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.kv_txn
             .inner()
             .get_mem_buffer_readonly()
-            .get_readonly(key.as_bytes())
+            .get_readonly(key)
             .ok()
     }
 
     /// Returns staged mutation count and encoded bytes without cloning values.
     pub fn staged_stats(&self) -> (usize, usize) {
-        let memdb = self.transaction.inner().get_mem_buffer_readonly();
+        let memdb = self.kv_txn.inner().get_mem_buffer_readonly();
         let mut count = 0usize;
         let mut bytes = 0usize;
         let mut iterator = memdb.iter(None, None);
@@ -793,28 +522,10 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
         (count, bytes)
     }
 
-    /// Returns staged count and smallest key without cloning row values.
-    pub fn staged_stats_with_primary(&self) -> (usize, Vec<u8>) {
-        let memdb = self.transaction.inner().get_mem_buffer_readonly();
-        let mut count = 0usize;
-        let mut primary = Vec::new();
-        let mut iterator = memdb.iter(None, None);
-        while iterator.valid() {
-            if count == 0 {
-                primary = iterator.key().to_vec();
-            }
-            count += 1;
-            if iterator.next().is_err() {
-                break;
-            }
-        }
-        (count, primary)
-    }
-
     /// Every key this transaction has staged, with its value, in key order.
     /// An empty value is a deletion tombstone.
     pub fn staged_entries(&self) -> Vec<(Key, Vec<u8>)> {
-        let memdb = self.transaction.inner().get_mem_buffer_readonly();
+        let memdb = self.kv_txn.inner().get_mem_buffer_readonly();
         let mut entries = Vec::new();
         let mut iterator = memdb.iter(None, None);
         while iterator.valid() {
@@ -845,7 +556,7 @@ pub struct AcquiredStatementLocks {
     pub max_locked_with_conflict_ts: u64,
 }
 
-impl<PdC: PdClient> TikvTransactionDriver<PdC> {
+impl<PdC: PdClient> TikvTxn<PdC> {
     /// Acquires this statement's pessimistic locks at its read timestamp.
     ///
     /// Go passes `TxnCtx.GetForUpdateTS()` through `LockCtx.ForUpdateTS`. Zero
@@ -898,34 +609,46 @@ impl<PdC: PdClient> TikvTransactionDriver<PdC> {
 
 #[cfg(test)]
 mod tests {
+    /// client-go `checkSchemaValid` returns `errors.WithStack(err)`; Go
+    /// `errors.Cause` unwraps it to the checker's own error.
+    #[test]
+    fn a_hook_error_is_the_commit_errors_cause() {
+        let schema = tidb_kv::transaction::SchemaLeaseError {
+            error: tidb_terror::TerrorError::synthesize(
+                tidb_terror::TerrorClass::Domain,
+                tidb_terror::TerrorCode::new(8028),
+                "Information schema is changed",
+            ),
+        };
+        let error = tikv_client::Error::External(Box::new(schema.clone()));
+        assert_eq!(
+            tidb_terror::root_cause(&error).downcast_ref::<tidb_kv::transaction::SchemaLeaseError>(),
+            Some(&schema)
+        );
+        assert!(tidb_terror::error_equal(Some(&error), Some(&schema)));
+    }
+
     use tikv_client::proto::kvrpcpb::{KeyError, SharedLockLost};
 
-    use super::{classify_cause, TikvTransactionError};
-    use tidb_txnkv::transaction::TransactionCause;
+    use super::TikvTransactionError;
+
+    /// Go `extractKeyErr` of a commit's client-go error.
+    fn go(error: tikv_client::Error) -> Box<dyn std::error::Error + Send + Sync> {
+        crate::txn_error::extract_key_err(super::go_error(TikvTransactionError::Client(error)))
+    }
 
     // Go: `pkg/store/driver/txn/driver_test.go`'s
-    // `TestSharedLockLostErrorMapping` proves the same classification for
-    // `*tikverr.ErrSharedLockLost`.
+    // `TestSharedLockLostErrorMapping`: `*tikverr.ErrSharedLockLost` is
+    // `ErrSharedLockLost` with the redacted key.
     #[test]
-    fn a_shared_lock_lost_key_error_classifies_as_shared_lock_lost() {
-        let error =
-            TikvTransactionError::Client(tikv_client::Error::KeyError(Box::new(KeyError {
-                shared_lock_lost: Some(SharedLockLost {
-                    key: b"primary".to_vec(),
-                    start_ts: 42,
-                }),
-                ..KeyError::default()
-            })));
-
-        let cause = classify_cause(&error);
-        assert!(matches!(
-            cause,
-            TransactionCause::SharedLockLost { start_ts: 42, .. }
-        ));
-        let TransactionCause::SharedLockLost { key, .. } = cause else {
-            unreachable!()
-        };
-        assert_eq!(key, tikv_client::redact::key(b"primary"));
+    fn a_shared_lock_lost_key_error_is_err_shared_lock_lost() {
+        let error = go(tikv_client::Error::KeyError(Box::new(KeyError {
+            shared_lock_lost: Some(SharedLockLost { key: b"primary".to_vec(), start_ts: 42 }),
+            ..KeyError::default()
+        })));
+        assert!(tidb_kv::ERR_SHARED_LOCK_LOST.equal(Some(&*error)), "{error}");
+        assert!(error.to_string().contains(&tikv_client::redact::key(b"primary")), "{error}");
+        assert!(error.to_string().contains("txnStartTS=42"), "{error}");
     }
 
     // Go: `extractKeyErr` -> `newWriteConflictError` renders TiKV's
@@ -933,48 +656,46 @@ mod tests {
     // `ErrWriteConflict`; the protobuf text of the client error never
     // reaches the message.
     #[test]
-    fn a_write_conflict_classifies_with_go_s_write_conflict_detail() {
+    fn a_write_conflict_is_go_s_new_write_conflict_error() {
         use tikv_client::proto::kvrpcpb::{write_conflict::Reason, WriteConflict};
 
         // Table 28, handle 20.
         let key = b"t\x80\x00\x00\x00\x00\x00\x00\x1c_r\x80\x00\x00\x00\x00\x00\x00\x14".to_vec();
-        let error = TikvTransactionError::Client(tikv_client::Error::WriteConflict(
-            tikv_client::error::WriteConflictError {
-                conflict: WriteConflict {
-                    start_ts: 10,
-                    conflict_ts: 11,
-                    conflict_commit_ts: 12,
-                    key: key.clone(),
-                    primary: key,
-                    reason: Reason::Optimistic as i32,
-                    ..WriteConflict::default()
-                },
+        let error = go(tikv_client::Error::WriteConflict(tikv_client::error::WriteConflictError {
+            conflict: WriteConflict {
+                start_ts: 10,
+                conflict_ts: 11,
+                conflict_commit_ts: 12,
+                key: key.clone(),
+                primary: key,
+                reason: Reason::Optimistic as i32,
+                ..WriteConflict::default()
             },
-        ));
-
-        let TransactionCause::WriteConflict { detail, args } = classify_cause(&error) else {
-            panic!("write conflict identity lost");
+        }));
+        let Some(crate::txn_error::TransactionError::WriteConflict { conflict, redaction, .. }) = error.downcast_ref() else {
+            panic!("write conflict identity lost: {error}");
         };
+        let args = crate::txn_error::new_write_conflict_args(conflict, *redaction);
         assert_eq!(
-            detail,
+            args.detail(),
             "txnStartTS=10, conflictStartTS=11, conflictCommitTS=12, \
              key={tableID=28, handle=20}, originalKey=74800000000000001c5f728000000000000014, \
              primary={tableID=28, handle=20}, originalPrimaryKey=74800000000000001c5f728000000000000014, \
              reason=Optimistic"
         );
-        // The arguments travel with the cause, split where Go splits them,
-        // so the session can name the table in `args[3]`/`args[5]`.
-        let args = args.expect("TiKV supplied the conflict fields");
+        // The arguments split where Go splits them, so the session can name
+        // the table in `args[3]`/`args[5]`.
         assert_eq!(
             args.key_table_id,
-            tidb_txnkv::driver::transaction_error::RedactArg::Str("{tableID=28".to_owned())
+            tidb_kv::driver::transaction_error::RedactArg::Str("{tableID=28".to_owned())
         );
         assert_eq!(args.primary_table_id, args.key_table_id);
-        assert_eq!(args.detail(), detail);
     }
 
+    // Go `errors.As(err, &tikverr.ErrAssertionFailed)` reaches the failure
+    // through the client's key-error wrappers with every wire field.
     #[test]
-    fn assertion_classification_retains_the_complete_wire_failure() {
+    fn an_assertion_failure_keeps_the_complete_wire_failure() {
         use tikv_client::proto::kvrpcpb::AssertionFailed;
 
         for assertion in [0, 1, 2, 99] {
@@ -988,70 +709,44 @@ mod tests {
                 }),
                 ..Default::default()
             });
-            let error = TikvTransactionError::Client(tikv_client::Error::ExtractedErrors(vec![
-                tikv_client::Error::MultipleKeyErrors(vec![error]),
-            ]));
-            let TransactionCause::AssertionFailed {
-                key,
-                assertion: actual_assertion,
-                start_ts,
-                existing_start_ts,
-                existing_commit_ts,
-                ..
-            } = classify_cause(&error)
-            else {
-                panic!("assertion identity lost: {error:?}");
-            };
-            assert_eq!(key, [0xab, 0xcd]);
-            assert_eq!(actual_assertion, assertion);
-            assert_eq!(
-                (start_ts, existing_start_ts, existing_commit_ts),
-                (42, 7, 11)
-            );
+            let error = go(tikv_client::Error::ExtractedErrors(vec![tikv_client::Error::MultipleKeyErrors(vec![error])]));
+            let failed = tikv_client::error::chain(&*error)
+                .find_map(|e| e.downcast_ref::<tikv_client::error::AssertionFailedError>())
+                .unwrap_or_else(|| panic!("assertion identity lost: {error}"));
+            let failed = &failed.assertion_failed;
+            assert_eq!(failed.key, [0xab, 0xcd]);
+            assert_eq!(failed.assertion, assertion);
+            assert_eq!((failed.start_ts, failed.existing_start_ts, failed.existing_commit_ts), (42, 7, 11));
         }
     }
 
-    // Go: `pkg/store/driver/error/error.go`'s `ToTiDBErr` maps
-    // `*tikverr.ErrPDServerTimeout` distinctly from a generic transport
-    // error; `retry.BoPDRPC` is the config whose sentinel is exactly that
-    // error, so a PD region-lookup backoff exhaustion selecting it as the
-    // longest-slept config must classify the same way.
+    // Go: `ToTiDBErr` maps `*tikverr.ErrPDServerTimeout`; `retry.BoPDRPC`'s
+    // sentinel is exactly that error, so a PD region lookup whose backoff
+    // ran out under it is `ErrPDServerTimeout` (9001).
     #[test]
-    fn a_pd_rpc_backoff_exhaustion_classifies_as_pd_server_timeout() {
-        let error = TikvTransactionError::Client(tikv_client::Error::RegionLookupRetry(Box::new(
-            tikv_client::retry::RetryError::Exhausted {
+    fn a_pd_rpc_backoff_exhaustion_is_pd_server_timeout() {
+        let exhausted = || {
+            tikv_client::Error::RegionLookupRetry(Box::new(tikv_client::retry::RetryError::Exhausted {
                 max_sleep_ms: 20_000,
                 terminal: Some(tikv_client::retry::RetryTerminal::PdServerTimeout),
                 reason: "pd region lookup backoff exhausted".to_owned(),
                 recent_errors: Vec::new(),
-            },
-        )));
-
-        let cause = classify_cause(&error);
-        assert!(matches!(
-            cause,
-            TransactionCause::BackoffExhausted {
-                terminal: tikv_client::retry::RetryTerminal::PdServerTimeout,
-                ..
-            }
-        ));
+            }))
+        };
+        let error = go(exhausted());
+        assert!(error.to_string().starts_with("[tikv:9001]"), "{error}");
     }
 
-    // A `RegionLookupRetry` that is NOT a PD-timeout-terminal exhaustion
-    // (cancellation, a cluster mismatch, or exhaustion under a different
-    // terminal) has no Go sentinel to match; `Region` is the closest honest
-    // classification, distinct from swallowing it into generic `Transport`.
+    // A `RegionLookupRetry` that is not a PD-timeout exhaustion has no Go
+    // sentinel: `ToTiDBErr` leaves it as it is.
     #[test]
-    fn a_cancelled_region_lookup_retry_classifies_as_region_not_backoff_exhausted() {
-        let error = TikvTransactionError::Client(tikv_client::Error::RegionLookupRetry(Box::new(
-            tikv_client::retry::RetryError::Cancelled {
+    fn a_cancelled_region_lookup_retry_stays_unconverted() {
+        let cancelled = || {
+            tikv_client::Error::RegionLookupRetry(Box::new(tikv_client::retry::RetryError::Cancelled {
                 reason: "context cancelled".to_owned(),
-            },
-        )));
-
-        assert!(matches!(
-            classify_cause(&error),
-            TransactionCause::Region { .. }
-        ));
+            }))
+        };
+        let error = go(cancelled());
+        assert!(tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>().is_none(), "{error}");
     }
 }

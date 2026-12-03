@@ -17,6 +17,10 @@
 //! The three metric families mirror Go's `pkg/metrics/topsql.go`; the
 //! per-label handles and their startup initialization mirror `metrics.go`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use prometheus::{Counter, Histogram};
 use std::sync::LazyLock;
 

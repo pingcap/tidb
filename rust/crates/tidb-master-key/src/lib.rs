@@ -69,6 +69,10 @@
 //!   with no AEAD and no master-key concept. Its `AesCipher` wrapper is
 //!   `pub(super)` to that module, so [`gcm`] uses the `aes` crate directly.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod common;
 mod file_backend;
 mod gcm;

@@ -143,7 +143,7 @@ pub trait InternalSqlRunner {
 
 /// Go `kv.WithInternalSourceType(context.Background(), kv.InternalTxnBindInfo)`.
 fn bind_info_ctx() -> TraceContext {
-    with_internal_source_type(&TraceContext::new(), tidb_txnkv::INTERNAL_TXN_BIND_INFO)
+    with_internal_source_type(&TraceContext::new(), tidb_kv::INTERNAL_TXN_BIND_INFO)
 }
 
 /// Go `exec` (line 74): `GetSQLExecutor().ExecuteInternal(ctx, sql,
@@ -158,7 +158,7 @@ pub fn exec<R: InternalSqlRunner + ?Sized>(
     sql: &str,
     args: &[SqlArg<'_>],
 ) -> Result<u64, DriverError> {
-    tidb_sqlexec::execute_sql(&bind_info_ctx(), sctx.get_sql_executor(), sql, args)
+    tidb_sqlexec::exec_sql(&bind_info_ctx(), sctx.get_sql_executor(), sql, args)
         .map_err(sql_exec_error)?;
     Ok(sctx.affected_rows())
 }

@@ -99,12 +99,9 @@ pub fn type_to_str(code: FieldTypeCode, charset: &str) -> &'static str {
 
 /// Converts a source type label to its code, including blob/binary aliases.
 pub fn str_to_type(label: &str) -> FieldTypeCode {
-    let label = label
-        .replacen("blob", "text", 1)
-        .replacen("binary", "char", 1);
-    match label.as_str() {
+    match label {
         "bit" => FieldTypeCode::Bit,
-        "text" => FieldTypeCode::Blob,
+        "text" | "blob" => FieldTypeCode::Blob,
         "date" => FieldTypeCode::Date,
         "datetime" => FieldTypeCode::Datetime,
         "unspecified" => FieldTypeCode::Unspecified,
@@ -118,17 +115,17 @@ pub fn str_to_type(label: &str) -> FieldTypeCode {
         "json" => FieldTypeCode::Json,
         "int" => FieldTypeCode::Long,
         "bigint" => FieldTypeCode::LongLong,
-        "longtext" => FieldTypeCode::LongBlob,
-        "mediumtext" => FieldTypeCode::MediumBlob,
+        "longtext" | "longblob" => FieldTypeCode::LongBlob,
+        "mediumtext" | "mediumblob" => FieldTypeCode::MediumBlob,
         "null" => FieldTypeCode::Null,
         "set" => FieldTypeCode::Set,
         "smallint" => FieldTypeCode::Short,
-        "char" => FieldTypeCode::String,
+        "char" | "binary" => FieldTypeCode::String,
         "time" => FieldTypeCode::Duration,
         "timestamp" => FieldTypeCode::Timestamp,
         "tinyint" => FieldTypeCode::Tiny,
-        "tinytext" => FieldTypeCode::TinyBlob,
-        "varchar" => FieldTypeCode::Varchar,
+        "tinytext" | "tinyblob" => FieldTypeCode::TinyBlob,
+        "varchar" | "varbinary" => FieldTypeCode::Varchar,
         "var_string" => FieldTypeCode::VarString,
         "year" => FieldTypeCode::Year,
         _ => FieldTypeCode::Unspecified,

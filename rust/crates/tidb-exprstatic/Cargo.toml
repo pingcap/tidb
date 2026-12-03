@@ -28,3 +28,6 @@ tidb-parser = { path = "../tidb-parser" }
 tidb-vardef = { path = "../tidb-vardef" }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

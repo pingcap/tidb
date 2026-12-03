@@ -8,7 +8,7 @@ use tikv_client::PdClient as _;
 
 use tidb_domain_core::domain::Domain;
 use tidb_lightning_backend_kv::AllocatorType;
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 
 /// [`tidb_dxf_importinto::ImportStore`] over the node's TiKV store.
 pub(crate) struct TikvImportStore {
@@ -78,16 +78,27 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
     }
 
     fn table_is_empty(&self, table: &tidb_model::TableInfo) -> Result<bool, String> {
+        let mut mocked = None;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/checkImportIntoTableIsEmpty", |val| {
+            mocked = match val.as_string().as_deref() {
+                Some("error") => Some(Err("check is empty get error".to_owned())),
+                Some("notEmpty") => Some(Ok(false)),
+                _ => None,
+            };
+        });
+        if let Some(mocked) = mocked {
+            return mocked;
+        }
         let mut ids = vec![table.id];
         if let Some(partition) = &table.partition {
             ids = partition.read().definitions.snapshot().iter().map(|d| d.id).collect();
         }
         let storage = self.domain.transactions.kv_storage();
         let mut snapshot = storage.begin_read_only().map_err(|e| e.to_string())?;
-        let call = tidb_txnkv::UnaryCallContext::with_timeout(std::time::Duration::from_secs(60));
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), std::time::Duration::from_secs(60)).0;
         for id in ids {
             let start = tidb_tablecodec::table_key::gen_table_record_prefix(id);
-            let end = tidb_txnkv::Key::from(start.clone()).prefix_next().into_bytes();
+            let end = tidb_kv::Key::from(start.clone()).prefix_next().into_bytes();
             if !snapshot.scan(&start, &end, Some(1), &call).map_err(|e| e.to_string())?.is_empty() {
                 return Ok(false);
             }
@@ -125,7 +136,7 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         Err("get region split size and keys failed".to_owned())
     }
 
-    fn kv_storage(&self) -> Option<Arc<dyn tidb_txnkv::kv_storage::Storage>> {
+    fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::kv_storage::Storage>> {
         Some(self.domain.transactions.kv_storage())
     }
 

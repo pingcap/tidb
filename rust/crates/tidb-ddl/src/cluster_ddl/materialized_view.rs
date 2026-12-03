@@ -371,10 +371,9 @@ fn validate_materialized_view_log_column_type_for_modify_column(
     new: &tidb_model::ColumnInfo,
 ) -> Result<tidb_datatype::FieldType, tidb_terror::MysqlError> {
     let field_type = field_type_for_mv_related_column(mlog_column, new);
-    let indexed = mlog.indices.iter_deref().any(|index| {
-        index.read().columns.iter_deref().any(|part| part.read().name.lowercase() == mlog_column.name.lowercase())
-    });
-    if !tidb_ddl_build::modify_column_type::no_reorg_data_strict(&mlog_column.field_type, &field_type, indexed) {
+    let mut mlog_new_column = mlog_column.clone();
+    mlog_new_column.field_type = field_type.clone();
+    if !tidb_ddl_build::modify_column_change::is_meta_only_change(mlog, mlog_column, &mlog_new_column) {
         return Err(unsupported(format!(
             "{op} on base table with materialized view log only supports no-reorg compatible type changes"
         )));
@@ -453,7 +452,7 @@ fn visit_materialized_view_related_tables(
         let (schema_id, mlog) = related.load(mlog_id, "materialized view log")?;
         validate_materialized_view_log_info_for_modify_column(base, &mlog)?;
         if let Some(mlog_column) = tracked_materialized_view_log_column_for_modify_column(&mlog, old.name.lowercase())? {
-            if tidb_ddl_build::modify_column_type::is_null_to_not_null_change(&old.field_type, &new.field_type) {
+            if tidb_ddl_build::modify_column_change::is_null_to_not_null_change(old, new) {
                 return Err(unsupported(format!(
                     "{op} on base table with materialized view log does not support changing tracked columns from NULL to NOT NULL"
                 )));
@@ -543,11 +542,9 @@ fn validate_dependent_materialized_view_modify_column(
     }
     for &offset in &usage.direct_output_offsets {
         let mview_old = mview.columns.get(offset).expect("checked the output count").read().clone();
-        let field_type = field_type_for_mv_related_column(&mview_old, new);
-        let indexed = mview.indices.iter_deref().any(|index| {
-            index.read().columns.iter_deref().any(|part| part.read().name.lowercase() == mview_old.name.lowercase())
-        });
-        if !tidb_ddl_build::modify_column_type::no_reorg_data_strict(&mview_old.field_type, &field_type, indexed) {
+        let mut mview_new = mview_old.clone();
+        mview_new.field_type = field_type_for_mv_related_column(&mview_old, new);
+        if !tidb_ddl_build::modify_column_change::is_meta_only_change(mview, &mview_old, &mview_new) {
             return Err(unsupported(format!(
                 "{op} on base table with materialized view dependencies only supports no-reorg compatible type changes for direct output columns"
             )));
@@ -732,7 +729,7 @@ pub(crate) fn validate_materialized_view_base_modify_column(
         }
         return Ok(());
     }
-    if tracked && tidb_ddl_build::modify_column_type::is_null_to_not_null_change(&old.field_type, &new.field_type) {
+    if tracked && tidb_ddl_build::modify_column_change::is_null_to_not_null_change(old, new) {
         return Err(unsupported(format!(
             "{op} on base table with materialized view log does not support changing tracked columns from NULL to NOT NULL"
         )));
@@ -1318,7 +1315,6 @@ pub(super) fn on_create_materialized_view_log(
         )
     })?;
     let mut placement_bundles = Vec::new();
-    let mut affinity_groups = crate::ddl_affinity::AffinityGroupUpdate::default();
     mlog.state = SchemaState::NONE;
     create_table::create_table(
         txn,
@@ -1329,7 +1325,6 @@ pub(super) fn on_create_materialized_view_log(
         false,
         start_ts,
         &mut placement_bundles,
-        &mut affinity_groups,
     )?;
     let base_info = base.materialized_view_base.get_or_insert_with(Default::default);
     base_info.write().mlog_id = mlog.id;
@@ -1362,7 +1357,6 @@ pub(super) fn on_create_materialized_view_log(
     write.diff = diff;
     write.created_id = Some(mlog.id);
     write.placement_bundles = placement_bundles;
-    write.affinity_groups = affinity_groups;
     Ok(PersistedDdlActionStep { write, update_raw_args: true, run_error: None, reorg: None })
 }
 
@@ -1444,7 +1438,6 @@ pub(super) fn on_create_materialized_view_shadow(
         )
     })?;
     let mut placement_bundles = Vec::new();
-    let mut affinity_groups = crate::ddl_affinity::AffinityGroupUpdate::default();
     create_table::create_table(
         txn,
         catalog,
@@ -1454,7 +1447,6 @@ pub(super) fn on_create_materialized_view_shadow(
         fk_check,
         start_ts,
         &mut placement_bundles,
-        &mut affinity_groups,
     )?;
     let (schema_version, diff) = update_schema_version(
         &txn.meta(),
@@ -1473,7 +1465,6 @@ pub(super) fn on_create_materialized_view_shadow(
     write.diff = diff;
     write.created_id = Some(shadow.id);
     write.placement_bundles = placement_bundles;
-    write.affinity_groups = affinity_groups;
     Ok(PersistedDdlActionStep { write, update_raw_args: true, run_error: None, reorg: None })
 }
 
@@ -1673,7 +1664,7 @@ fn ddl_session_sql<C: tidb_ddl_session::SessionContext + ?Sized>(
 /// failure to set `var_name`.
 pub fn maybe_mock_mview_execution_session_var_apply_error(var_name: &str) -> Option<String> {
     let value = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMViewExecutionSessionVarApplyError")?;
-    (value.as_string() == Some(var_name)).then(|| format!("mock mv execution session var apply error: {var_name}"))
+    (value.as_string().as_deref() == Some(var_name)).then(|| format!("mock mv execution session var apply error: {var_name}"))
 }
 
 /// Go master `ApplyMViewExecutionSessionVars`.
@@ -1941,14 +1932,13 @@ pub fn init_create_materialized_view_build_session(
         }
     };
     let applied = tidb_variable::mview_execution::capture_applied_m_view_execution_session_vars(vars);
-    const DDL_FP: &str = "github.com/pingcap/tidb/pkg/ddl/";
-    tidb_failpoint::inject_call(&format!("{DDL_FP}createMaterializedViewBuildMaintainMemQuotaApplied"), &mut applied.maintain_mem_quota.clone());
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildMaintainMemQuotaApplied", &mut applied.maintain_mem_quota.clone());
     tidb_failpoint::inject_call(
-        &format!("{DDL_FP}createMaterializedViewBuildTiFlashSessionVarsApplied"),
+        "github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildTiFlashSessionVarsApplied",
         &mut (applied.tiflash_max_threads, applied.fine_grained_stream_count, applied.fine_grained_batch_size),
     );
     tidb_failpoint::inject_call(
-        &format!("{DDL_FP}createMaterializedViewBuildTiFlashSpillSessionVarsApplied"),
+        "github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildTiFlashSpillSessionVarsApplied",
         &mut (
             applied.tiflash_max_bytes_before_ext_join,
             applied.tiflash_max_bytes_before_ext_agg,
@@ -1958,7 +1948,7 @@ pub fn init_create_materialized_view_build_session(
         ),
     );
     tidb_failpoint::inject_call(
-        &format!("{DDL_FP}createMaterializedViewBuildImportSessionVarsApplied"),
+        "github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildImportSessionVarsApplied",
         &mut (applied.import_threads, applied.import_disk_quota.clone()),
     );
     Ok(CreateMViewBuildSessionRestore { execution, mview })
@@ -1997,7 +1987,7 @@ pub fn build_create_materialized_view_data(
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/pauseCreateMaterializedViewBuild", |_| {});
     if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewBuildErr") {
         // Go returns `context.Canceled` for "context-canceled".
-        if value.as_string() == Some("context-canceled") {
+        if value.as_string().as_deref() == Some("context-canceled") {
             return Err(tidb_terror::MysqlError::unknown("context canceled"));
         }
         return Err(tidb_terror::MysqlError::unknown("mock create materialized view build error"));
@@ -2433,7 +2423,7 @@ fn job_sql_exec<'t, 's>(
 ) -> impl FnMut(&str, &[tidb_sqlescape::SqlArg<'_>]) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> + use<'t, 's> {
     move |sql, args| {
         let se = txn.sess()?;
-        tidb_sqlexec::execute_sql(&tidb_sqlexec::BackgroundContext, se.session().get_sql_executor(), sql, args)
+        tidb_sqlexec::exec_sql(&tidb_sqlexec::BackgroundContext, se.session().get_sql_executor(), sql, args)
             .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
     }
 }
@@ -2603,7 +2593,6 @@ pub(super) fn on_create_materialized_view(
                 )
             })?;
             let mut placement_bundles = Vec::new();
-            let mut affinity_groups = crate::ddl_affinity::AffinityGroupUpdate::default();
             mview.state = SchemaState::NONE;
             create_table::create_table(
                 txn,
@@ -2614,7 +2603,6 @@ pub(super) fn on_create_materialized_view(
                 false,
                 start_ts,
                 &mut placement_bundles,
-                &mut affinity_groups,
             )?;
             active.job.table_id = mview.id;
             let extra = update_materialized_view_base_info_on_create(txn, &mut active.job, &mview, &mlog_ids, start_ts)?;
@@ -2641,7 +2629,6 @@ pub(super) fn on_create_materialized_view(
             write.diff = diff;
             write.created_id = Some(mview.id);
             write.placement_bundles = placement_bundles;
-            write.affinity_groups = affinity_groups;
             Ok(PersistedDdlActionStep { write, update_raw_args: true, run_error: None, reorg: None })
         }
         SchemaState::WRITE_REORGANIZATION => {
@@ -3568,7 +3555,7 @@ fn acquire_mlog_purge_advisory_lock_for_cutover(
     let request = worker.sess_pool.get().map_err(DdlPlanError::from_mysql_error)?;
     let kctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_DDL,
+        tidb_kv::INTERNAL_TXN_DDL,
     );
     let lock_name = tidb_mviewutil::purge_advisory_lock_name(mlog_id);
     loop {

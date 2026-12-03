@@ -176,7 +176,6 @@ tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 tidb-stats-handle-usage = { path = "../tidb-stats-handle-usage" }
 tidb-stats-handle-usage-indexusage = { path = "../tidb-stats-handle-usage-indexusage" }
 tidb-stmtsummary = { path = "../tidb-stmtsummary" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-tikvutil = { path = "../tidb-tikvutil" }
 tidb-util = { path = "../tidb-util" }
 tidb-vardef = { path = "../tidb-vardef" }
@@ -228,6 +227,9 @@ tidb-syssession = { path = "../tidb-syssession" }
 tidb-resolve = { path = "../tidb-resolve" }
 
 [dev-dependencies]
+tidb-planner-util = { path = "../tidb-planner-util" }
+tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-session = { path = ".", features = ["testkit"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-ddl-label = { path = "../tidb-ddl-label" }
 tidb-ddl-pdjournal = { path = "../tidb-ddl-pdjournal" }
@@ -267,7 +269,7 @@ tidb-expression-aggregation = { path = "../tidb-expression-aggregation" }
 tidb-unistore = { path = "../tidb-unistore", features = ["test-util"] }
 tidb-domain-core = { path = "../tidb-domain-core", features = ["test-util"] }
 tidb-build-tags = { path = "../tidb-build-tags", features = ["failpoints", "intest"] }
-tidb-unistore-cophandler = { path = "../tidb-unistore-cophandler", features = ["failpoints"] }
+tidb-unistore-cophandler = { path = "../tidb-unistore-cophandler" }
 # `tests_dml_lock_keys` classifies the raw keys a DML statement leaves behind
 # as record or index keys, which is `tablecodec`'s judgement to make.
 tidb-tablecodec = { path = "../tidb-tablecodec" }
@@ -299,6 +301,8 @@ name = "serial"
 path = "tests/serial.rs"
 
 [features]
+# Go `pkg/testkit` (`tidb_session::testkit`) for the integration suites.
+testkit = []
 # Go's failpoints (tidb-failpoint) in the DDL worker and schema syncer, for
 # the crates whose tests drive it.
 failpoints = ["tidb-ddl/failpoints", "tidb-infoschema-issyncer/failpoints"]

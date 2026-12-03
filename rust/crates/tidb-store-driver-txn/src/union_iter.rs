@@ -19,7 +19,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use tidb_txnkv::{Key, KvIterator};
+use tidb_kv::{Key, KvIterator};
 
 /// Merges a transaction's dirty iterator with its snapshot iterator.
 ///

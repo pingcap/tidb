@@ -34,7 +34,7 @@ fn mvs_error(error: tidb_sqlexec::SqlExecError) -> MvsError {
 fn maintenance_context() -> tikv_client::trace::TraceContext {
     tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_MVIEW_MAINTENANCE,
+        tidb_kv::INTERNAL_TXN_MVIEW_MAINTENANCE,
     )
 }
 

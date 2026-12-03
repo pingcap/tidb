@@ -25,7 +25,7 @@ tidb-chunk = { path = "../tidb-chunk" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-codec = { path = "../tidb-codec" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-exprctx = { path = "../tidb-exprctx" }

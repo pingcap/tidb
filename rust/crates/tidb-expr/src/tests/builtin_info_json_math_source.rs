@@ -1464,23 +1464,31 @@ fn json_schema_valid() {
     }
 }
 
-/// Go `pkg/expression/builtin_json_test.go:1519 TestJSONSchemaValidCache`.
-/// Go's failpoint is not present in Rust; this pins Clone-starts-empty
-/// (`JsonSchemaCache::clone` matches `builtinJSONSchemaValidSig.Clone`).
+/// Go `pkg/expression/builtin_json_test.go:1519 TestJSONSchemaValidCache`:
+/// an evaluated function keeps its schema once
+/// `jsonSchemaValidDisableCacheRefresh` stops new ones, and a fresh function
+/// (Go's second `getFunction`; this port's clone starts empty, as
+/// `builtinJSONSchemaValidSig.Clone` does) has to build one.
 #[test]
 fn json_schema_valid_cache() {
     let args = vec![const_arg(json_s("{}")), const_arg(json_s("{}"))];
     let function = crate::new_function::new_function_base(&crate::NoColumns, "json_schema_valid", int_ft(), args).unwrap().into_scalar_function().unwrap();
     let empty = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[], 1);
-    assert_eq!(
-        function.eval(&NoColumns, empty.get_row(0)).unwrap(),
-        Datum::Int(1)
+    // Get the function and eval once, ensuring it is cached
+    assert_eq!(function.eval(&NoColumns, empty.get_row(0)).unwrap(), Datum::Int(1));
+
+    // Disable the cache function
+    let _disabled = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/expression/jsonSchemaValidDisableCacheRefresh",
+        "return(true)",
     );
+    // This eval should use the cache and not call the function.
+    assert_eq!(function.eval(&NoColumns, empty.get_row(0)).unwrap(), Datum::Int(1));
+
+    // Now get a new cache by getting the function again.
     let cloned = function.clone();
-    assert_eq!(
-        cloned.eval(&NoColumns, empty.get_row(0)).unwrap(),
-        Datum::Int(1)
-    );
+    // Empty cache, we call the function. This should return an error.
+    assert!(cloned.eval(&NoColumns, empty.get_row(0)).is_err());
 }
 
 /// Go `builtinJSONSchemaValidSig.schemaCache` is keyed by `CtxID`, not only by

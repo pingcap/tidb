@@ -15,6 +15,10 @@
 //! Go `pkg/tidbmanager`: the client to communicate with the TiDB manager
 //! server.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::time::Duration;
 
 const FREE_REQ_PATH: &str = "/api/tidb/free";

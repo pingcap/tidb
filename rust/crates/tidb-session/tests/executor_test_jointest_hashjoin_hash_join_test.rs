@@ -118,3 +118,252 @@ fn test_issue56825() {
     tk.must_query("select * from t1 right join t2 on t1.id = t2.id and t1.col1 <= t2.col1 order by t2.id").check(["1 2 1 2 3 4 5 6", "<nil> <nil> 3 4 5 6 7 8", "<nil> <nil> 4 5 6 7 8 9"]);
     }
 }
+
+/// Go `TestSplitPartitionPanic`.
+#[test]
+fn test_split_partition_panic() {
+    let mut tk = TestKit::new();
+
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t1, t2");
+    tk.must_exec("create table t1 (a int, b int, c int)");
+    tk.must_exec("create table t2 (a int, b int, c int)");
+    tk.must_exec("insert into t1 values (1, 1, 1), (1, 2, 2), (2, 1, 3), (2, 2, 4)");
+    tk.must_exec("insert into t2 values (1, 1, 1), (1, 2, 2), (2, 1, 3), (2, 2, 4)");
+    tk.must_exec("set tidb_hash_join_version = optimized");
+    let fp_name = "github.com/pingcap/tidb/pkg/executor/join/splitPartitionPanic";
+    let _fp = tidb_failpoint::enable_for_test(fp_name, "panic(\"splitPartitionPanic\")");
+    let err = tk
+        .exec_to_err("select /*+ hash_join(t1)*/ * from t1 join t2 on t1.a = t2.a and t1.b = t2.b")
+        .expect("the panic is the statement's error");
+    assert_eq!(err.message, "failpoint panic: splitPartitionPanic");
+}
+
+/// Go `TestProcessOneProbeChunkPanic`.
+#[test]
+fn test_process_one_probe_chunk_panic() {
+    let mut tk = TestKit::new();
+
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t1, t2");
+    tk.must_exec("create table t1 (a int, b int, c int)");
+    tk.must_exec("create table t2 (a int, b int, c int)");
+    tk.must_exec("insert into t1 values (1, 1, 1), (1, 2, 2), (2, 1, 3), (2, 2, 4)");
+    tk.must_exec("insert into t2 values (1, 1, 1), (1, 2, 2), (2, 1, 3), (2, 2, 4)");
+    tk.must_exec("set tidb_hash_join_version = optimized");
+    let fp_name = "github.com/pingcap/tidb/pkg/executor/join/processOneProbeChunkPanic";
+    let _fp = tidb_failpoint::enable_for_test(fp_name, "panic(\"processOneProbeChunkPanic\")");
+    let err = tk
+        .exec_to_err("select /*+ hash_join(t1)*/ * from t1 join t2 on t1.a = t2.a and t1.b = t2.b")
+        .expect("the panic is the statement's error");
+    assert_eq!(err.message, "failpoint panic: processOneProbeChunkPanic");
+}
+
+/// Go `TestCreateTasksPanic`.
+#[test]
+fn test_create_tasks_panic() {
+    let mut tk = TestKit::new();
+
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t1, t2");
+    tk.must_exec("create table t1 (a int, b int, c int)");
+    tk.must_exec("create table t2 (a int, b int, c int)");
+    tk.must_exec("insert into t1 values (1, 1, 1), (1, 2, 2), (2, 1, 3), (2, 2, 4)");
+    tk.must_exec("insert into t2 values (1, 1, 1), (1, 2, 2), (2, 1, 3), (2, 2, 4)");
+    tk.must_exec("set tidb_hash_join_version = optimized");
+    let fp_name = "github.com/pingcap/tidb/pkg/executor/join/createTasksPanic";
+    let _fp = tidb_failpoint::enable_for_test(fp_name, "panic(\"createTasksPanic\")");
+    let err = tk
+        .exec_to_err("select /*+ hash_join(t1)*/ * from t1 join t2 on t1.a = t2.a and t1.b = t2.b")
+        .expect("the panic is the statement's error");
+    assert_eq!(err.message, "failpoint panic: createTasksPanic");
+}
+
+/// Go `TestBuildHashTablePanic`.
+#[test]
+fn test_build_hash_table_panic() {
+    let mut tk = TestKit::new();
+
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t1, t2");
+    tk.must_exec("create table t1 (a int, b int, c int)");
+    tk.must_exec("create table t2 (a int, b int, c int)");
+    tk.must_exec("insert into t1 values (1, 1, 1), (1, 2, 2), (2, 1, 3), (2, 2, 4)");
+    tk.must_exec("insert into t2 values (1, 1, 1), (1, 2, 2), (2, 1, 3), (2, 2, 4)");
+    tk.must_exec("set tidb_hash_join_version = optimized");
+    let fp_name = "github.com/pingcap/tidb/pkg/executor/join/buildHashTablePanic";
+    let _fp = tidb_failpoint::enable_for_test(fp_name, "panic(\"buildHashTablePanic\")");
+    let err = tk
+        .exec_to_err("select /*+ hash_join(t1)*/ * from t1 join t2 on t1.a = t2.a and t1.b = t2.b")
+        .expect("the panic is the statement's error");
+    assert_eq!(err.message, "failpoint panic: buildHashTablePanic");
+}
+
+/// Go `TestIssue18572_1`.
+#[test]
+fn test_issue18572_1() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t1");
+    tk.must_exec("create table t1(a int, b int, index idx(b));");
+    tk.must_exec("insert into t1 values(1, 1);");
+    tk.must_exec("insert into t1 select * from t1;");
+
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/testIndexHashJoinInnerWorkerErr", "return");
+    let err = tk
+        .exec_to_err("select /*+ inl_hash_join(t1) */ * from t1 right join t1 t2 on t1.b=t2.b;")
+        .expect("the injected error");
+    assert!(err.message.contains("mockIndexHashJoinInnerWorkerErr"), "{}", err.message);
+}
+
+/// Go `TestIssue18572_2`.
+#[test]
+fn test_issue18572_2() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t1");
+    tk.must_exec("create table t1(a int, b int, index idx(b));");
+    tk.must_exec("insert into t1 values(1, 1);");
+    tk.must_exec("insert into t1 select * from t1;");
+
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/testIndexHashJoinOuterWorkerErr", "return");
+    let err = tk
+        .exec_to_err("select /*+ inl_hash_join(t1) */ * from t1 right join t1 t2 on t1.b=t2.b;")
+        .expect("the injected error");
+    assert!(err.message.contains("mockIndexHashJoinOuterWorkerErr"), "{}", err.message);
+}
+
+/// Go `TestIssue18572_3`.
+#[test]
+fn test_issue18572_3() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t1");
+    tk.must_exec("create table t1(a int, b int, index idx(b));");
+    tk.must_exec("insert into t1 values(1, 1);");
+    tk.must_exec("insert into t1 select * from t1;");
+
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/testIndexHashJoinBuildErr", "return");
+    let err = tk
+        .exec_to_err("select /*+ inl_hash_join(t1) */ * from t1 right join t1 t2 on t1.b=t2.b;")
+        .expect("the injected error");
+    assert!(err.message.contains("mockIndexHashJoinBuildErr"), "{}", err.message);
+}
+
+/// Go `TestIssue31129`.
+#[test]
+fn test_issue31129() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("set @@tidb_init_chunk_size=2");
+    tk.must_exec("set @@tidb_index_join_batch_size=10");
+    tk.must_exec("DROP TABLE IF EXISTS t, s");
+    tk.must_exec("set @@tidb_enable_clustered_index='INT_ONLY'");
+    tk.must_exec("create table t(pk int primary key, a int)");
+    for i in 0..100 {
+        tk.must_exec(&format!("insert into t values({i}, {i})"));
+    }
+    tk.must_exec("create table s(a int primary key)");
+    for i in 0..100 {
+        tk.must_exec(&format!("insert into s values({i})"));
+    }
+    tk.must_exec("analyze table t");
+    tk.must_exec("analyze table s");
+    let sql = "select /*+ INL_HASH_JOIN(s) */ * from t left join s on t.a=s.a order by t.pk";
+
+    // Test IndexNestedLoopHashJoin keepOrder.
+    let fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/TestIssue31129", "return");
+    let err = tk.exec_to_err(sql).expect("an error");
+    assert!(err.message.contains("TestIssue31129"), "{}", err.message);
+    drop(fp);
+
+    // Test IndexNestedLoopHashJoin build hash table panic.
+    let fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/IndexHashJoinBuildHashTablePanic",
+        "panic(\"IndexHashJoinBuildHashTablePanic\")",
+    );
+    let err = tk.exec_to_err(sql).expect("an error");
+    assert!(err.message.contains("IndexHashJoinBuildHashTablePanic"), "{}", err.message);
+    drop(fp);
+
+    // Test IndexNestedLoopHashJoin fetch inner fail.
+    let fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/IndexHashJoinFetchInnerResultsErr",
+        "return",
+    );
+    let err = tk.exec_to_err(sql).expect("an error");
+    assert!(err.message.contains("IndexHashJoinFetchInnerResultsErr"), "{}", err.message);
+    drop(fp);
+
+    // Test IndexNestedLoopHashJoin build hash table panic and IndexNestedLoopHashJoin fetch inner fail at the same time.
+    let fp1 = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/IndexHashJoinBuildHashTablePanic",
+        "panic(\"IndexHashJoinBuildHashTablePanic\")",
+    );
+    let fp2 = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/IndexHashJoinFetchInnerResultsErr",
+        "return",
+    );
+    let err = tk.exec_to_err(sql).expect("an error");
+    assert!(err.message.contains("IndexHashJoinBuildHashTablePanic"), "{}", err.message);
+    drop(fp1);
+    drop(fp2);
+}
+
+/// Go `TestIssue20270`.
+#[test]
+fn test_issue20270() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t;");
+    tk.must_exec("drop table if exists t1;");
+    tk.must_exec("create table t(c1 int, c2 int)");
+    tk.must_exec("create table t1(c1 int, c2 int)");
+    tk.must_exec("insert into t values(1,1),(2,2)");
+    tk.must_exec("insert into t1 values(2,3),(4,4)");
+    tk.must_exec("set tidb_hash_join_version = legacy");
+    let fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/killedInJoin2Chunk", "return(true)");
+    let err = tk
+        .exec_to_err("select /*+ HASH_JOIN(t, t1) */ * from t left join t1 on t.c1 = t1.c1 where t.c1 = 1 or t1.c2 > 20")
+        .expect("the probe is interrupted");
+    // Go `require.Equal(t, exeerrors.ErrQueryInterrupted, err)`.
+    assert_eq!(err.code, 1317, "{}", err.message);
+    drop(fp);
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/killedInJoin2ChunkForOuterHashJoin",
+        "return(true)",
+    );
+    tk.must_exec("insert into t1 values(1,30),(2,40)");
+    let err = tk
+        .exec_to_err("select /*+ HASH_JOIN_BUILD(t) */ * from t left outer join t1 on t.c1 = t1.c1 where t.c1 = 1 or t1.c2 > 20")
+        .expect("the probe is interrupted");
+    assert_eq!(err.code, 1317, "{}", err.message);
+}
+
+/// Go `TestIssue52902`.
+#[test]
+fn test_issue52902() {
+    let mut tk = TestKit::new();
+    // index hash join with semi join
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/planner/core/MockOnlyEnableIndexHashJoinV2",
+        "return(true)",
+    );
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t0");
+    tk.must_exec("drop table if exists t1");
+    tk.must_exec("create table t1 (x int, y int)");
+    tk.must_exec("create table t0 (a int, b int, key (`b`))");
+    tk.must_exec("insert into t1 values(103, 600)");
+    tk.must_exec("insert into t1 values(100, 200)");
+    tk.must_exec("insert into t0 values( 105, 400)");
+    tk.must_exec("insert into t0 values( 104, 300)");
+    tk.must_exec("insert into t0 values( 103, 300)");
+    tk.must_exec("insert into t0 values( 102, 200)");
+    tk.must_exec("insert into t0 values( 101, 200)");
+    tk.must_exec("insert into t0 values( 100, 200)");
+    tk.must_query(
+        "select * from t1 where 1 = 1 and case when t1.x < 1000 then 1 = 1 when t1.x < 2000 then not exists (select 1 from t0 where t0.b = t1.y) else 1 = 1 end",
+    )
+    .check(["100 200", "103 600"]);
+}

@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex};
 use prost::Message;
 use tidb_codec::encode_value_in_timezone;
 use tidb_datatype::{parse_datetime, Datum, FieldType, FieldTypeCode, SessionTimeZone, TimeType};
-use tidb_txnkv::QueryResponseError;
-use tidb_txnkv::QueryResultSubset;
+use tidb_kv::QueryResponseError;
+use tidb_kv::QueryResultSubset;
 use tidb_distsql::InjectedQueryRuntime;
 use tidb_distsql::KvRequestBuilder;
 use tidb_copr::query_transport::QueryOperation;
@@ -37,21 +37,21 @@ use tidb_distsql::DAG_RESULT_LABEL;
 use tidb_distsql::GENERAL_SQL_TYPE;
 use tidb_distsql::INTERNAL_SQL_TYPE;
 use tidb_distsql::INTERNAL_TXN_STATS_SOURCE;
-use tidb_txnkv::ResponseRuntimeStats;
-use tidb_txnkv::TransportBinding;
-use tidb_txnkv::TransportRequest;
+use tidb_kv::ResponseRuntimeStats;
+use tidb_kv::TransportBinding;
+use tidb_kv::TransportRequest;
 use tidb_context::WarningCollector;
-use tidb_txnkv::StoreType;
+use tidb_kv::StoreType;
 use tidb_proto::tipb::SelectResponse;
 use tidb_proto::{Chunk, EncodeType, KvrpcLockInfo};
 use tidb_trxevents::wrap_cop_meet_lock;
 use tidb_trxevents::CopMeetLock;
 use tidb_trxevents::EventCallback;
 
-fn transport_request(metadata: tidb_txnkv::KvRequestMetadata) -> TransportRequest {
+fn transport_request(metadata: tidb_kv::KvRequestMetadata) -> TransportRequest {
     TransportRequest::new(
         metadata,
-        std::sync::Arc::new(tidb_txnkv::CancelHandle::default()),
+        std::sync::Arc::new(tidb_kv::CancelHandle::default()),
     )
 }
 
@@ -60,7 +60,7 @@ struct ScriptedTransport {
     responses: VecDeque<Result<Option<ResponseChannel<prost::bytes::Bytes>>, String>>,
     operations: Vec<QueryOperation>,
     request_was_bound: bool,
-    request_sources: Vec<tidb_txnkv::RequestSource>,
+    request_sources: Vec<tidb_kv::RequestSource>,
 }
 
 impl ScriptedTransport {
@@ -95,10 +95,10 @@ impl QueryTransport for ScriptedTransport {
 struct TrackingResponse {
     subsets: VecDeque<QueryResultSubset>,
     closed: Arc<AtomicBool>,
-    limiter_wait: tidb_txnkv::LimiterWaitStats,
+    limiter_wait: tidb_kv::LimiterWaitStats,
 }
 
-impl tidb_txnkv::Response for TrackingResponse {
+impl tidb_kv::Response for TrackingResponse {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         Ok(self.subsets.pop_front())
     }
@@ -109,7 +109,7 @@ impl tidb_txnkv::Response for TrackingResponse {
         Ok(())
     }
 
-    fn limiter_wait_stats(&self) -> tidb_txnkv::LimiterWaitStats {
+    fn limiter_wait_stats(&self) -> tidb_kv::LimiterWaitStats {
         self.limiter_wait
     }
 }
@@ -341,7 +341,7 @@ fn query_result_has_one_close_owner() {
             runtime: None,
         }]),
         closed: Arc::clone(&closed),
-        limiter_wait: tidb_txnkv::LimiterWaitStats::default(),
+        limiter_wait: tidb_kv::LimiterWaitStats::default(),
     };
     let mut runtime = InjectedQueryRuntime::new(TrackingTransport(Some(response)));
     let mut result = runtime
@@ -443,7 +443,7 @@ fn raw_then_select_conversion_consumes_each_subset_once() {
             },
         ]),
         closed: Arc::clone(&closed),
-        limiter_wait: tidb_txnkv::LimiterWaitStats::default(),
+        limiter_wait: tidb_kv::LimiterWaitStats::default(),
     };
     let mut runtime = InjectedQueryRuntime::new(TrackingTransport(Some(response)));
     let mut result = runtime
@@ -468,7 +468,7 @@ fn select_conversion_transfers_limiter_wait_stats_to_the_result_iterator() {
             runtime: None,
         }]),
         closed: Arc::new(AtomicBool::new(false)),
-        limiter_wait: tidb_txnkv::LimiterWaitStats {
+        limiter_wait: tidb_kv::LimiterWaitStats {
             total_ns: 17,
             max_ns: 11,
         },
@@ -548,7 +548,7 @@ fn transport_error_remains_the_first_error() {
 #[test]
 fn registered_storage_error_survives_row_and_chunk_decoding() {
     struct Failure(Arc<AtomicBool>);
-    impl tidb_txnkv::Response for Failure {
+    impl tidb_kv::Response for Failure {
         fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
             Err(QueryResponseError::Sql {
                 code: 9004,

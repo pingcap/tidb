@@ -551,6 +551,19 @@ fn read_staleness_is_clamped_by_the_stores_min_safe_ts() {
     let mut session = Session::new();
     session.run("CREATE TABLE t (a INT PRIMARY KEY, b INT)").unwrap();
     session.run("INSERT INTO t VALUES (1, 10)").unwrap();
+    // "Now" is the statement's wall clock in milliseconds with logical 0
+    // (Go `GoTimeToTS(GetStmtTimestamp)`): a read in the INSERT's commit
+    // millisecond is below its TSO and misses the row, in Go as well. Read
+    // once the clock is past the commit.
+    let commit_ts: u64 = crate::tests_support::row_text(
+        session.run("SELECT json_extract(@@tidb_last_txn_info, '$.commit_ts')"),
+    )[0][0]
+        .parse()
+        .unwrap();
+    let commit_ms = tikv_client::oracle::extract_physical(commit_ts);
+    while (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64) <= commit_ms {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     session.run("SET @@tidb_read_staleness = -1").unwrap();
     session.set_min_safe_ts_provider(std::sync::Arc::new(|_| u64::MAX));
     assert_eq!(
@@ -915,7 +928,7 @@ fn snapshot_provider_batch_preserves_transaction_writes_and_timestamp() {
             Ok(HistoricalRead {
                 catalog: schema.unwrap().clone(),
                 store: store.clone(),
-                timestamp_hold: Arc::new(tidb_txnkv::ACTIVE_START_TS.shared().hold(ts)),
+                timestamp_hold: Arc::new(tidb_kv::ACTIVE_START_TS.shared().hold(ts)),
             })
         }));
         session.run(&format!("BEGIN {mode}")).unwrap();
@@ -929,7 +942,7 @@ fn snapshot_provider_batch_preserves_transaction_writes_and_timestamp() {
         );
         assert!(session.in_transaction());
         assert_eq!(session.current_tso().value(), ordinary_ts);
-        assert!(!tidb_txnkv::ACTIVE_START_TS.snapshot_all().contains(&100));
+        assert!(!tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&100));
         assert!(session.run("SELECT missing FROM sp_batch").is_err());
         assert!(session.in_transaction());
         session.run("SET tidb_snapshot=''").unwrap();
@@ -962,7 +975,7 @@ fn snapshot_provider_batch_result_close_preserves_outer_transaction_and_cursor_p
         Ok(HistoricalRead {
             catalog: schema.unwrap().clone(),
             store: store.clone(),
-            timestamp_hold: Arc::new(tidb_txnkv::ACTIVE_START_TS.shared().hold(ts)),
+            timestamp_hold: Arc::new(tidb_kv::ACTIVE_START_TS.shared().hold(ts)),
         })
     }));
     session.run("BEGIN").unwrap();
@@ -974,18 +987,18 @@ fn snapshot_provider_batch_result_close_preserves_outer_transaction_and_cursor_p
     else {
         panic!("query")
     };
-    assert!(tidb_txnkv::ACTIVE_START_TS.snapshot_all().contains(&987654321));
+    assert!(tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&987654321));
     let mut authority = session.result_materialization_authority();
     let cursor_pin = authority.take_start_ts_guard();
     result.close(&mut session).unwrap();
     result.close(&mut session).unwrap();
     assert!(session.in_transaction());
     assert!(
-        tidb_txnkv::ACTIVE_START_TS.snapshot_all().contains(&987654321),
+        tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&987654321),
         "cursor outlives the statement"
     );
     drop(cursor_pin);
-    assert!(!tidb_txnkv::ACTIVE_START_TS.snapshot_all().contains(&987654321));
+    assert!(!tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&987654321));
     session.run("SET tidb_snapshot=''").unwrap();
     session.run("ROLLBACK").unwrap();
 }
@@ -1142,7 +1155,7 @@ fn the_statement_label_is_the_transactions_request_source() {
     session.run("SET tidb_request_source_type = 'lightning'").unwrap();
     assert_eq!(
         source(&session),
-        tidb_txnkv::RequestSource {
+        tidb_kv::RequestSource {
             internal: false,
             source_type: "Set".to_owned(),
             explicit_source_type: "lightning".to_owned(),
@@ -1153,7 +1166,7 @@ fn the_statement_label_is_the_transactions_request_source() {
     // Go `SetFromSessionVars`: the statement's DistSQL requests carry it too.
     assert_eq!(
         session.statement_context(false).request_source(),
-        &tidb_txnkv::RequestSource {
+        &tidb_kv::RequestSource {
             internal: false,
             source_type: "Select".to_owned(),
             explicit_source_type: "lightning".to_owned(),

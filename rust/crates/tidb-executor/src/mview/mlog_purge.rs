@@ -63,11 +63,10 @@ const MV_TASK_HIST_STATUS_FAILED: &str = "failed";
 /// Go `mysql.ErrLockAcquireFailAndNoWaitSet`.
 const ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET: u16 = 3572;
 
-const FP: &str = "github.com/pingcap/tidb/pkg/executor/";
 
 /// Go `if v, ok := val.(bool); ok && v` on an executor failpoint.
 fn failpoint_on(name: &str) -> bool {
-    tidb_failpoint::eval(&format!("{FP}{name}")).and_then(|value| value.as_bool()) == Some(true)
+    tidb_failpoint::eval(name).and_then(|value| value.as_bool()) == Some(true)
 }
 
 /// Go master `mlogPurgeThrottleConfig`.
@@ -245,7 +244,7 @@ fn apply_mlog_purge_maintenance_session_vars<S: MvSession>(
             .map_err(|error| annotate(&error, "mv maintenance: failed to enable materialized view support"))?;
     }
     if mem_quota != target_mem_quota {
-        let applied = if failpoint_on("mockMVMaintenanceMemQuotaApplyError") {
+        let applied = if failpoint_on("github.com/pingcap/tidb/pkg/executor/mockMVMaintenanceMemQuotaApplyError") {
             Err(plain("mock mv maintenance mem quota apply error"))
         } else {
             set_var(session, "tidb_mem_quota_query", target_mem_quota)
@@ -342,7 +341,7 @@ fn acquire_materialized_view_log_purge_lock<S: MvSession>(
             &format!("another purge is running for materialized view log on {schema}.{base_table}, please retry later"),
         )
     };
-    if failpoint_on("mockPurgeMaterializedViewLogLockConflict") {
+    if failpoint_on("github.com/pingcap/tidb/pkg/executor/mockPurgeMaterializedViewLogLockConflict") {
         return Err(conflict());
     }
     let rows = sys_sql_ctx(
@@ -529,16 +528,16 @@ fn purge_materialized_view_log_data<S: MvSession>(
     row_id_range: Option<MLogPurgeDeleteRowIdRange>,
     batch_size: i64,
 ) -> Result<i64, DriverError> {
-    if failpoint_on("mockPurgeMaterializedViewLogDeleteErr") {
+    if failpoint_on("github.com/pingcap/tidb/pkg/executor/mockPurgeMaterializedViewLogDeleteErr") {
         return Err(plain("mock purge mlog delete error"));
     }
-    if let Some(rows) = tidb_failpoint::eval(&format!("{FP}mockPurgeMaterializedViewLogDeleteRows")).and_then(|value| value.as_int())
+    if let Some(rows) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockPurgeMaterializedViewLogDeleteRows").and_then(|value| value.as_int())
     {
         return Ok(rows);
     }
     let delete_sql =
         build_purge_materialized_view_log_delete_sql(schema, mlog_name, last_purged_tso, safe_purge_tso, row_id_range, batch_size)?;
-    tidb_failpoint::inject_call(&format!("{FP}purgeMaterializedViewLogDeleteSQL"), &mut delete_sql.clone());
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/purgeMaterializedViewLogDeleteSQL", &mut delete_sql.clone());
     // Go master: the delete runs in materialized view maintenance.
     let original_maintenance = std::mem::replace(&mut session.vars_mut().in_mview_maintenance, true);
     let deleted = sys_sql_ctx(session, kctx, &delete_sql, &[]);
@@ -557,7 +556,7 @@ fn read_mlog_purge_pending_row_stats_on_tiflash<S: MvSession>(
     last_purged_tso: Option<u64>,
     safe_purge_tso: u64,
 ) -> Result<MLogPurgePendingRowStats, DriverError> {
-    if failpoint_on("mockMLogPurgeAdaptiveCountErr") {
+    if failpoint_on("github.com/pingcap/tidb/pkg/executor/mockMLogPurgeAdaptiveCountErr") {
         return Err(plain("mock adaptive purge count error"));
     }
     let threads = read_vars(session, &["tidb_max_tiflash_threads"])?.remove(0).parse::<i64>().unwrap_or_default();
@@ -754,7 +753,7 @@ impl MLogPurgeThrottlePlan {
     /// Go master `mlogPurgeThrottlePlan.maybeSleep`: sleep until the deleted
     /// rows are on the target rate.
     fn maybe_sleep(&mut self, start: Instant, total_deleted_rows: i64) -> Result<(), DriverError> {
-        if failpoint_on("mockMLogPurgeAdaptiveSleepErr") {
+        if failpoint_on("github.com/pingcap/tidb/pkg/executor/mockMLogPurgeAdaptiveSleepErr") {
             return Err(plain("mock adaptive purge sleep error"));
         }
         if self.target_rate <= 0.0 || total_deleted_rows <= 0 {
@@ -943,7 +942,7 @@ fn finalize_mlog_purge_hist<S: MvSession>(
             SqlArg::Unsigned(purge_job_id),
         ],
     );
-    let updated = if failpoint_on("mockUpdateMaterializedViewLogPurgeStateErr") {
+    let updated = if failpoint_on("github.com/pingcap/tidb/pkg/executor/mockUpdateMaterializedViewLogPurgeStateErr") {
         Err(plain("mock update mlog purge state error"))
     } else {
         updated
@@ -1066,11 +1065,11 @@ fn purge_locked<S: MvSession>(
         }
     };
     if let Some(message) =
-        tidb_failpoint::eval(&format!("{FP}mockPurgeMaterializedViewLogErrorBeforeInsertHist")).and_then(|value| value.as_string().map(str::to_owned))
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockPurgeMaterializedViewLogErrorBeforeInsertHist").and_then(|value| value.as_string())
     {
         return Err(plain(message));
     }
-    if failpoint_on("mockPurgeMaterializedViewLogBeginErr") {
+    if failpoint_on("github.com/pingcap/tidb/pkg/executor/mockPurgeMaterializedViewLogBeginErr") {
         return Err(finalize_failure(purge, hist, progress, false, txn_finished, plain("mock purge begin error")));
     }
     if let Err(error) = sys_sql_ctx(purge, kctx, "BEGIN PESSIMISTIC", &[]) {
@@ -1092,7 +1091,7 @@ fn purge_locked<S: MvSession>(
     // Go `purgeSctx.Txn(true).StartTS()`: the lock above activated the
     // transaction.
     let mut purge_start_tso = purge.explicit_start_ts().unwrap_or(0);
-    if failpoint_on("mockPurgeMaterializedViewLogZeroStartTS") {
+    if failpoint_on("github.com/pingcap/tidb/pkg/executor/mockPurgeMaterializedViewLogZeroStartTS") {
         purge_start_tso = 0;
     }
     if purge_start_tso == 0 {
@@ -1133,7 +1132,7 @@ fn purge_locked<S: MvSession>(
             )
         });
         _monitor = Some(try_purge!(started));
-        tidb_failpoint::inject(&format!("{FP}pausePurgeMaterializedViewLogAfterInsertPurgeHistRunning"), |_| {});
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pausePurgeMaterializedViewLogAfterInsertPurgeHistRunning", |_| {});
     }
     let skip_delete_by_checkpoint = locked_last_purged_tso.is_some_and(|last| last >= safe_purge_tso);
     if !skip_purge_by_cutoff_fence && !skip_delete_by_checkpoint && safe_purge_tso > 0 {
@@ -1171,7 +1170,7 @@ fn purge_locked<S: MvSession>(
                             );
                             let rows = try_purge!(deleted);
                             progress.total_purge_rows += rows;
-                            tidb_failpoint::inject(&format!("{FP}pausePurgeMaterializedViewLogAfterDeleteBatch"), |_| {});
+                            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pausePurgeMaterializedViewLogAfterDeleteBatch", |_| {});
                             let has_more_ranges = range_index + 1 < plan.row_id_ranges.len();
                             let batch_completed = rows >= effective_batch_size;
                             if let Some(throttle) = throttle_plan.as_mut() {
@@ -1209,7 +1208,7 @@ fn purge_locked<S: MvSession>(
                 );
                 let rows = try_purge!(deleted);
                 progress.total_purge_rows += rows;
-                tidb_failpoint::inject(&format!("{FP}pausePurgeMaterializedViewLogAfterDeleteBatch"), |_| {});
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pausePurgeMaterializedViewLogAfterDeleteBatch", |_| {});
                 if rows < batch_size {
                     break;
                 }
@@ -1226,7 +1225,7 @@ fn purge_locked<S: MvSession>(
 
     let mut history_error = None;
     if progress.hist_running_inserted {
-        let finalized = if failpoint_on("mockPurgeMaterializedViewLogFinalizeSuccessErr") {
+        let finalized = if failpoint_on("github.com/pingcap/tidb/pkg/executor/mockPurgeMaterializedViewLogFinalizeSuccessErr") {
             Err(plain("mock purge finalize success error"))
         } else {
             finalize_mlog_purge_hist_with_retry(
@@ -1296,7 +1295,7 @@ fn derive_mlog_purge_throttle_deadline(
     target: &PurgeTarget,
     fallback_next_time: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<chrono::DateTime<chrono::Utc>, DriverError> {
-    if failpoint_on("mockMLogPurgeAdaptiveDeadlineErr") {
+    if failpoint_on("github.com/pingcap/tidb/pkg/executor/mockMLogPurgeAdaptiveDeadlineErr") {
         return Err(plain("mock adaptive purge deadline error"));
     }
     let mut deadline = chrono::Utc::now() + MLOG_PURGE_ADAPTIVE_MAX_BUDGET;

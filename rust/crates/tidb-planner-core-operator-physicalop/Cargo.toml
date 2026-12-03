@@ -16,6 +16,7 @@ workspace = true
 test-util = []
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-util = { path = "../tidb-util" }
 tidb-planner-core-operator-logicalop = { path = "../tidb-planner-core-operator-logicalop" }
 tidb-kv = { path = "../tidb-kv" }
@@ -39,7 +40,6 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-hint = { path = "../tidb-hint" }
 tidb-model = { path = "../tidb-model" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-sessionctx = { path = "../tidb-sessionctx" }
 tidb-stmtctx = { path = "../tidb-stmtctx" }
@@ -49,3 +49,6 @@ tidb-codec = { path = "../tidb-codec" }
 tidb-proto = { path = "../tidb-proto" }
 prost.workspace = true
 tidb-variable = { path = "../tidb-variable" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

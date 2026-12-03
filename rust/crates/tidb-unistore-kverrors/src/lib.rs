@@ -16,6 +16,10 @@
 //! TiKV answers a key request with, which its server converts to
 //! `kvrpcpb.KeyError`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_proto::KvrpcLockInfo;
 
 /// The `kverrors` subset the optimistic slice raises, each Go error by name.
@@ -116,7 +120,9 @@ pub enum KvError {
 
 /// Go's `hex.EncodeToString`.
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut out = vec![0; bytes.len() * 2];
+    hex::encode_to_slice(bytes, &mut out).expect("two hex digits per byte");
+    String::from_utf8(out).expect("hex digits are ASCII")
 }
 
 /// Go `mvcc.Lock.String()` over the lock's kvrpcpb shape.

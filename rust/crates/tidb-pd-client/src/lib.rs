@@ -3,6 +3,10 @@
 //! share, and the store records PD's HTTP API answers. The node's PD client
 //! is client-rust's, reached through its store (Go `store.GetPDClient()`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod etcd;
 mod model;
 pub mod rm_client;

@@ -90,7 +90,7 @@ impl ImportStore for CountingImportStore {
         Err("counting import store".to_owned())
     }
 
-    fn kv_storage(&self) -> Option<Arc<dyn tidb_txnkv::kv_storage::Storage>> {
+    fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::kv_storage::Storage>> {
         self.called();
         None
     }

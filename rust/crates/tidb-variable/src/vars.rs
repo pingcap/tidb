@@ -251,10 +251,28 @@ enum TxnIsolationLevelOneShotState {
     Use,
 }
 
+/// Go `SessionVars.LastTxnInfo`: one string the session and its
+/// transaction's `kv.CommitHook` closure both reach.
+#[derive(Clone, Debug, Default)]
+pub struct LastTxnInfo(std::sync::Arc<std::sync::Mutex<String>>);
+
+impl LastTxnInfo {
+    /// The current value.
+    #[must_use]
+    pub fn get(&self) -> String {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// `sessVars.LastTxnInfo = info`.
+    pub fn set(&self, info: String) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = info;
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionVars {
     systems: HashMap<String, String>,
-    /// Go `StmtCtx.AppendWarning` as the sysvar hooks reach it: what a SET's
+    /// Go `StatementContext.AppendWarning` as the sysvar hooks reach it: what a SET's
     /// `Validation` / `SetSession` / `SetGlobal` hooks appended, which the
     /// session moves onto the statement (see `crate::set_hooks`).
     pub(crate) stmt_warnings: Vec<tidb_context::SqlWarn>,
@@ -306,6 +324,12 @@ pub struct SessionVars {
     /// `max_execution_time` `SetSession` hook and read by statement contexts
     /// as a millisecond deadline (zero means unlimited).
     max_execution_time: u64,
+    /// Go `SessionVars.DMLMaxExecutionTime`: the timeout for transactional
+    /// DML statements and COMMIT, in milliseconds; zero disables it.
+    dml_max_execution_time: u64,
+    /// Go `SessionVars.InNonTransactionalDML`: a non-transactional DML and
+    /// its internal statements are running.
+    pub in_non_transactional_dml: bool,
     /// Go's typed `SessionVars.TimeZone`, resolved once by the time-zone
     /// `SetSession` hook rather than reparsed by every statement.
     time_zone: tidb_datatype::SessionTimeZone,
@@ -372,7 +396,7 @@ pub struct SessionVars {
     bulk_dml_enabled: bool,
     /// Go's typed replica-read selection, maintained by the
     /// `tidb_replica_read` SetSession hook.
-    replica_read: tidb_txnkv::ReplicaReadType,
+    replica_read: tidb_kv::ReplicaReadType,
     /// Go's typed `SessionVars.AnalyzeStoreBatchSize`, maintained by the
     /// `tidb_analyze_store_batch_size` SetSession hook. Zero disables
     /// Analyze store batching.
@@ -566,8 +590,9 @@ pub struct SessionVars {
     /// full (with `commit_ts`) after a commit, start-only otherwise, and
     /// untouched by a statement that never took a timestamp (`SELECT 1`).
     /// Empty until the first one, as Go's is.
-    /// (Go `SessionVars.LastTxnInfo`.)
-    pub last_txn_info: String,
+    /// (Go `SessionVars.LastTxnInfo`.) Shared with the transaction's
+    /// `kv.CommitHook`, which writes it as Go's closure over `sessVars` does.
+    pub last_txn_info: LastTxnInfo,
     /// Go `SessionVars.LastCommitTS`: retained across read-only transactions.
     pub last_commit_ts: u64,
     /// Go `SessionVars.LastQueryInfo`, exposed by the read-only
@@ -623,6 +648,9 @@ pub struct SessionVars {
     pub(crate) opt_index_prune_threshold: i32,
     /// Go `SessionVars.RangeMaxSize`, maintained by `tidb_opt_range_max_size`'s `SetSession`.
     pub(crate) range_max_size: i64,
+    /// Go `SessionVars.RangeMaxCount` (master #70768), maintained by
+    /// `tidb_opt_range_max_count`'s `SetSession`.
+    pub(crate) range_max_count: i64,
     /// Go `SessionVars.OptPrefixIndexSingleScan`, maintained by `tidb_opt_prefix_index_single_scan`'s `SetSession`.
     pub(crate) opt_prefix_index_single_scan: bool,
     /// Go `SessionVars.allowPreferRangeScan`, maintained by `tidb_opt_prefer_range_scan`'s `SetSession`.
@@ -829,7 +857,7 @@ impl Default for SessionVars {
     fn default() -> Self {
         Self {
             stmt_warnings: Vec::new(),
-            last_txn_info: String::new(),
+            last_txn_info: LastTxnInfo::default(),
             last_commit_ts: 0,
             last_plan_replayer_token: String::new(),
             in_plan_replayer: false,
@@ -905,6 +933,7 @@ impl Default for SessionVars {
             stats_load_sync_wait: crate::vars_typed::registry_stats_load_sync_wait(),
             opt_index_prune_threshold: crate::vars_typed::registry_opt_index_prune_threshold(),
             range_max_size: crate::vars_typed::registry_range_max_size(),
+            range_max_count: tidb_vardef::defaults::DEF_TIDB_OPT_RANGE_MAX_COUNT,
             opt_prefix_index_single_scan: crate::vars_typed::registry_opt_prefix_index_single_scan(),
             allow_prefer_range_scan: crate::vars_typed::registry_allow_prefer_range_scan(),
             optimizer_use_invisible_indexes: crate::vars_typed::registry_optimizer_use_invisible_indexes(),
@@ -977,6 +1006,8 @@ impl Default for SessionVars {
             slow_log_rules: String::new(),
             max_keys_read: 0,
             max_execution_time: 0,
+            dml_max_execution_time: 0,
+            in_non_transactional_dml: false,
             time_zone: resolve_session_time_zone_value("SYSTEM"),
             snapshot_ts: 0,
             txn_read_ts: 0,
@@ -1004,7 +1035,7 @@ impl Default for SessionVars {
             ti_flash_query_spill_ratio: tidb_vardef::defaults::DEF_TIFLASH_QUERY_SPILL_RATIO,
             pessimistic_transaction_fair_locking: false,
             bulk_dml_enabled: false,
-            replica_read: tidb_txnkv::ReplicaReadType::Leader,
+            replica_read: tidb_kv::ReplicaReadType::Leader,
             analyze_store_batch_size: tidb_vardef::defaults::DEF_TIDB_ANALYZE_STORE_BATCH_SIZE,
             query_cop_store_limit: tidb_vardef::defaults::DEF_TIDB_QUERY_COP_STORE_LIMIT,
             generation: 0,
@@ -1065,7 +1096,7 @@ impl SessionVars {
 
     /// Go `GetSession`'s `tidb_last_txn_info` getter.
     pub fn last_txn_info_value(&self) -> String {
-        self.last_txn_info.clone()
+        self.last_txn_info.get()
     }
 
     /// Go `GetSession`'s `tidb_last_query_info` getter:
@@ -1273,28 +1304,28 @@ impl SessionVars {
 
 
 
-    fn replica_read_from_value(value: Option<&str>) -> tidb_txnkv::ReplicaReadType {
+    fn replica_read_from_value(value: Option<&str>) -> tidb_kv::ReplicaReadType {
         match value
         {
             Some(value) if value.eq_ignore_ascii_case("follower") => {
-                tidb_txnkv::ReplicaReadType::Follower
+                tidb_kv::ReplicaReadType::Follower
             }
             Some(value) if value.eq_ignore_ascii_case("leader-and-follower") => {
-                tidb_txnkv::ReplicaReadType::Mixed
+                tidb_kv::ReplicaReadType::Mixed
             }
             Some(value) if value.eq_ignore_ascii_case("closest-replicas") => {
-                tidb_txnkv::ReplicaReadType::Closest
+                tidb_kv::ReplicaReadType::Closest
             }
             Some(value) if value.eq_ignore_ascii_case("closest-adaptive") => {
-                tidb_txnkv::ReplicaReadType::ClosestAdaptive
+                tidb_kv::ReplicaReadType::ClosestAdaptive
             }
             Some(value) if value.eq_ignore_ascii_case("learner") => {
-                tidb_txnkv::ReplicaReadType::Learner
+                tidb_kv::ReplicaReadType::Learner
             }
             Some(value) if value.eq_ignore_ascii_case("prefer-leader") => {
-                tidb_txnkv::ReplicaReadType::PreferLeader
+                tidb_kv::ReplicaReadType::PreferLeader
             }
-            _ => tidb_txnkv::ReplicaReadType::Leader,
+            _ => tidb_kv::ReplicaReadType::Leader,
         }
     }
 
@@ -1424,6 +1455,13 @@ impl SessionVars {
     #[must_use]
     pub const fn max_execution_time(&self) -> u64 {
         self.max_execution_time
+    }
+
+    /// Go `SessionVars.DMLMaxExecutionTime`, in milliseconds; zero disables
+    /// the transactional DML and COMMIT timeout.
+    #[must_use]
+    pub const fn dml_max_execution_time(&self) -> u64 {
+        self.dml_max_execution_time
     }
 
     /// Go `SessionVars.TimeZone`, resolved from `SET time_zone` and retained
@@ -1616,7 +1654,7 @@ impl SessionVars {
 
     /// Go `SessionVars.GetReplicaRead`, the typed KV replica-read mode.
     #[must_use]
-    pub const fn replica_read(&self) -> tidb_txnkv::ReplicaReadType {
+    pub const fn replica_read(&self) -> tidb_kv::ReplicaReadType {
         self.replica_read
     }
 
@@ -2335,17 +2373,17 @@ pub fn parse_read_timestamp(
 /// value bootstrap seeds into `mysql.global_variables` and `SET x = DEFAULT`
 /// resolves to.
 ///
-/// `store_is_tikv` is a PROCESS fact in Go (`config.GetGlobalConfig().Store`)
-/// that this tier is not told, so `tidb_enable_async_commit`/`tidb_enable_1pc`
-/// resolve to their non-TiKV-store defaults here. `in_test` is Go's
+/// `store_is_tikv` is Go's `config.GetGlobalConfig().Store == tikv`, which
+/// turns on `tidb_enable_async_commit`/`tidb_enable_1pc`. `in_test` is Go's
 /// `intest.InTest`: a test build bootstraps `tidb_mem_oom_action = LOG` and
-/// `tidb_enable_auto_analyze = OFF`.
+/// `tidb_enable_auto_analyze = OFF`. `next_gen` is `kerneltype.IsNextGen()`.
 pub fn global_system_variable_initial_value(def: &SysVarDef) -> String {
     tidb_vardef::global_sysvar_initial::global_system_variable_initial_value(
         def.name,
         &crate::sysvar::effective_default(def),
         tidb_vardef::global_sysvar_initial::GlobalSysvarEnvironment {
-            store_is_tikv: false,
+            store_is_tikv: tidb_config::config_tree::config::get_global_config().store.0
+                == tidb_config::store::STORE_TYPE_TIKV,
             in_test: tidb_intest::IN_TEST,
             // Go `kerneltype.IsNextGen()`: a nextgen cluster bootstraps
             // fair locking OFF (TiDB X's storage engine refuses lock-with-
@@ -2716,6 +2754,13 @@ impl SessionVars {
         Ok(())
     }
 
+    /// Go `tidb_dml_max_execution_time`'s `SetSession`.
+    pub(crate) fn set_session_tidb_dml_max_execution_time(&mut self, value: &str) -> Result<(), VarError> {
+        let timeout_ms = crate::varsutil::tidb_opt_positive_int32(value, tidb_vardef::defaults::DEF_TIDB_DML_MAX_EXECUTION_TIME);
+        self.dml_max_execution_time = u64::try_from(timeout_ms).unwrap_or(0);
+        Ok(())
+    }
+
     /// Go `max_execution_time`'s `SetSession`.
     pub(crate) fn set_session_max_execution_time(&mut self, value: &str) -> Result<(), VarError> {
         self.max_execution_time = value.parse::<u64>().expect("max_execution_time validation stores unsigned decimal milliseconds");
@@ -2908,6 +2953,29 @@ impl SessionVars {
     }
 }
 
+
+#[cfg(test)]
+mod global_initial_value_tests {
+    use super::*;
+
+    /// Go `GlobalSystemVariableInitialValue`: async commit and 1PC start ON
+    /// only when `config.GetGlobalConfig().Store` is TiKV.
+    #[test]
+    fn async_commit_and_1pc_start_on_only_over_tikv() {
+        use tidb_config::config_tree::config::{restore_func, update_global};
+        use tidb_config::store::{StoreType, STORE_TYPE_TIKV, STORE_TYPE_UNISTORE};
+        let restore = restore_func();
+        let initial = |name| {
+            global_system_variable_initial_value(crate::sysvar::get_sys_var(name).expect("registered"))
+        };
+        for (store, expected) in [(STORE_TYPE_TIKV, "ON"), (STORE_TYPE_UNISTORE, "OFF")] {
+            update_global(|config| config.store = StoreType(store.to_owned()));
+            assert_eq!(initial("tidb_enable_async_commit"), expected, "{store}");
+            assert_eq!(initial("tidb_enable_1pc"), expected, "{store}");
+        }
+        restore();
+    }
+}
 
 #[cfg(test)]
 mod initial_value_tests {

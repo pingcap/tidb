@@ -41,12 +41,12 @@ fn encode_table_key(tbl_id: i64, suffix: &[u8]) -> Vec<u8> {
 struct MockedSnapshot(BTreeMap<Vec<u8>, Vec<u8>>);
 
 impl ClusterSnapshot for MockedSnapshot {
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(self.0.get(key.as_bytes()).cloned())
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,

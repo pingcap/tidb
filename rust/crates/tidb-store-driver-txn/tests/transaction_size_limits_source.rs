@@ -13,9 +13,13 @@
 // limitations under the License.
 
 // Global size settings must be isolated from parallel transaction fixtures.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 use std::sync::Arc;
-use tidb_store_driver_txn::{TikvTransactionDriver, TikvTransactionError};
-use tidb_txnkv::Key;
+use tidb_store_driver_txn::TikvTransactionError;
+use tidb_store_driver_txn::transaction::client::TikvTxn;
+use tidb_kv::Key;
 use tidb_store_driver_txn::driver::tikv_mem_buffer::TikvMemBufferError;
 use tikv_client::{PdClient, Transaction, TransactionOptions};
 
@@ -26,34 +30,47 @@ fn driver_captures_configured_byte_limits_at_begin() {
     tikv_client::testutils::bootstrap_with_single_store(&cluster);
     let pd = Arc::new(pd);
     let ts = runtime.block_on(pd.clone().get_timestamp()).unwrap();
-    let entry = tidb_txnkv::txn_entry_size_limit();
-    let total = tidb_txnkv::txn_total_size_limit();
-    tidb_txnkv::set_txn_entry_size_limit(12);
-    tidb_txnkv::set_txn_total_size_limit(20);
-    let mut txn = TikvTransactionDriver::new(
-        Transaction::new(
+    let entry = tidb_kv::txn_entry_size_limit();
+    let total = tidb_kv::txn_total_size_limit();
+    tidb_kv::set_txn_entry_size_limit(12);
+    tidb_kv::set_txn_total_size_limit(20);
+    let mut txn = txn_on(&pd, &runtime, Transaction::new(
             ts,
-            pd,
+            pd.clone(),
             TransactionOptions::new_optimistic(),
             tikv_client::request::Keyspace::Disable,
-        ),
-        runtime,
-    );
-    tidb_txnkv::set_txn_entry_size_limit(entry);
-    tidb_txnkv::set_txn_total_size_limit(total);
+        ));
+    tidb_kv::set_txn_entry_size_limit(entry);
+    tidb_kv::set_txn_total_size_limit(total);
     let error = txn
         .set(Key::from(b"12345678".to_vec()), b"12345".to_vec())
         .unwrap_err();
     assert!(
         matches!(error, TikvTransactionError::Buffer(TikvMemBufferError::Kv(ref e))
-        if e.mysql_code() == tidb_txnkv::MysqlErrorCode::EntryTooLarge)
+        if *e == *tidb_kv::ERR_ENTRY_TOO_LARGE)
     );
     txn.set(Key::from(b"a".to_vec()), vec![1; 9]).unwrap();
     txn.set(Key::from(b"b".to_vec()), vec![2; 9]).unwrap();
     let error = txn.set(Key::from(b"c".to_vec()), vec![3]).unwrap_err();
     assert!(
         matches!(error, TikvTransactionError::Buffer(TikvMemBufferError::Kv(ref e))
-        if e.mysql_code() == tidb_txnkv::MysqlErrorCode::TxnTooLarge)
+        if *e == *tidb_kv::ERR_TXN_TOO_LARGE)
     );
-    txn.rollback().unwrap();
+    txn.kv_rollback().unwrap();
+}
+
+/// Go `NewTiKVTxn` over a client transaction on `pd`'s store.
+fn txn_on<S: PdClient>(
+    pd: &Arc<S>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    transaction: Transaction<S>,
+) -> TikvTxn<S> {
+    let store = runtime
+        .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
+            pd.clone(),
+            Arc::new(tikv_client::tikv::MockSafePointKv::new()),
+            tikv_client::Config::default(),
+        ))
+        .expect("a store over the mock PD");
+    TikvTxn::new_tikv_txn(&tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store), transaction)
 }

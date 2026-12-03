@@ -21,6 +21,10 @@
 /// values and arbitrary runtime conversions such as `TaskType("123")`. A
 /// newtype over `Cow<'static, str>` keeps both: `from_static` is `const`, so
 /// the Go constants stay constants, while `new` accepts any owned string.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 macro_rules! go_string_type {
     ($(#[$attr:meta])* $name:ident) => {
         $(#[$attr])*

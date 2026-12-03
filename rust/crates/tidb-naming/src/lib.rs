@@ -14,6 +14,10 @@
 
 //! Validation for TiDB keyspace and service-scope names.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::fmt;
 
 const MAX_KEYSPACE_NAME_LENGTH: isize = 20;

@@ -85,14 +85,14 @@ impl<'opener, S: StoreClient> TxnUpgradeStore<'opener, S> {
         ) -> Result<(), MetaTxnError>,
     ) -> Result<(), String> {
         let mut storage = MetaTxnStorage::new(self.opener, self.timeout);
-        let context = tidb_txnkv::RunInNewTxnContext {
-            request_source: Some(tidb_txnkv::RequestSource {
+        let context = tidb_kv::RunInNewTxnContext {
+            request_source: Some(tidb_kv::RequestSource {
                 internal: true,
                 source_type: source_type.to_owned(),
                 explicit_source_type: String::new(),
             }),
         };
-        tidb_txnkv::run_in_new_txn(&context, &mut storage, retryable, |transaction| {
+        tidb_kv::run_in_new_txn(&context, &mut storage, retryable, |transaction| {
             let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
             body(&mutator)
         })
@@ -103,7 +103,7 @@ impl<'opener, S: StoreClient> TxnUpgradeStore<'opener, S> {
 impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
     fn get_metadata_lock(&self) -> Result<Option<bool>, String> {
         let mut enable = None;
-        self.run_in_new_txn(tidb_txnkv::INTERNAL_TXN_DDL, true, |mutator| {
+        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
             enable = mutator.get_metadata_lock().map_err(MetaTxnError::from)?;
             Ok(())
         })?;
@@ -111,7 +111,7 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
     }
 
     fn set_metadata_lock(&self, enable: bool) -> Result<(), String> {
-        self.run_in_new_txn(tidb_txnkv::INTERNAL_TXN_DDL, true, |mutator| {
+        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
             mutator.set_metadata_lock(enable).map_err(MetaTxnError::from)
         })
     }
@@ -128,14 +128,15 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
                 .map_err(|error| error.to_string())?
         };
         transaction
-            .finish_without_writes()
+            .rollback()
             .map_err(|error| error.to_string())?;
         Ok(version)
     }
 
     fn get_bootstrap_version(&self) -> Result<i64, String> {
         let mut version = 0;
-        self.run_in_new_txn(tidb_txnkv::INTERNAL_TXN_BOOTSTRAP, false, |mutator| {
+        // Go `mustGetStoreBootstrapVersion`: `RunInNewTxn(..., true, ...)`.
+        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
             version = mutator.get_bootstrap_version().map_err(MetaTxnError::from)?;
             Ok(())
         })?;
@@ -143,7 +144,7 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
     }
 
     fn finish_bootstrap(&self, version: i64) -> Result<(), String> {
-        self.run_in_new_txn(tidb_txnkv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
+        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
             mutator.finish_bootstrap(version).map_err(MetaTxnError::from)
         })
     }
@@ -151,6 +152,37 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
     fn get_cluster_id(&self) -> u64 {
         self.opener.cluster_id()
     }
+}
+
+/// Go `initLegacyECDSASessionToken`: loads the one-way compatibility gate.
+/// Only the owner of a fresh bootstrap may persist it without checking
+/// cluster versions.
+///
+/// # Errors
+///
+/// The meta transaction failed.
+pub fn init_legacy_ecdsa_session_token<S: StoreClient>(
+    store: &TxnUpgradeStore<'_, S>,
+    bootstrap: bool,
+) -> Result<(), String> {
+    if tidb_config_kerneltype::is_next_gen() {
+        return Ok(());
+    }
+    let mut disabled = false;
+    store.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
+        if bootstrap {
+            disabled = true;
+            return mutator.set_legacy_ecdsa_session_token_disabled().map_err(MetaTxnError::from);
+        }
+        disabled = mutator.get_legacy_ecdsa_session_token_disabled().map_err(MetaTxnError::from)?;
+        Ok(())
+    })?;
+    if disabled {
+        // Publish only after persistence succeeds, and never undo an
+        // observed gate.
+        tidb_vardef::set_legacy_ecdsa_session_token_disabled(true);
+    }
+    Ok(())
 }
 
 /// Go `tidbDefMemoryQuotaQuery`: the variable name in mysql.tidb table and it

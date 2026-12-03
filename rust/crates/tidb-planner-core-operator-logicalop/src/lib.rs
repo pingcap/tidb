@@ -133,6 +133,10 @@
 //!   cascades memo's group expressions and the task map — and those hold
 //!   their own handles rather than aliasing this tree.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_expr::column::Column;
 use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;

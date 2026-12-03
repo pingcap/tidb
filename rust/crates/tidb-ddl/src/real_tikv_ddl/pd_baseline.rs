@@ -168,7 +168,7 @@ pub(crate) fn catalog_tables<S: MetaSnapshot>(
 pub fn bootstrap_journal<S: MetaSnapshot>(
     snapshot: &mut S,
     default_group: &tidb_proto::resource_manager::ResourceGroup,
-) -> Result<Vec<tidb_txnkv::transaction::BufferMutation>, String> {
+) -> Result<Vec<tidb_kv::transaction::BufferMutation>, String> {
     let at_ms = snapshot.start_ts() >> 18;
     let mut reader = SnapshotRead(snapshot);
     let key = ObjectKey::resource_group(&default_group.name);
@@ -186,6 +186,6 @@ pub fn bootstrap_journal<S: MetaSnapshot>(
     }
     mutations
         .into_iter()
-        .map(|(key, value)| tidb_txnkv::transaction::BufferMutation::set(key, value).map_err(|error| error.to_string()))
+        .map(|(key, value)| tidb_kv::transaction::BufferMutation::set(key, value).map_err(|error| error.to_string()))
         .collect()
 }

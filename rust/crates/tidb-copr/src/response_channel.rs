@@ -27,9 +27,9 @@ use std::error::Error;
 use std::fmt;
 
 
-use tidb_txnkv::QueryResponseError;
-use tidb_txnkv::QueryResultSubset;
-use tidb_txnkv::ResponseRuntimeStats;
+use tidb_kv::QueryResponseError;
+use tidb_kv::QueryResultSubset;
+use tidb_kv::ResponseRuntimeStats;
 use tidb_context::Warning;
 use tidb_context::WarningLevel;
 
@@ -342,7 +342,7 @@ impl<T> ResponseChannel<T> {
     }
 }
 
-impl tidb_txnkv::Response for ResponseChannel<prost::bytes::Bytes> {
+impl tidb_kv::Response for ResponseChannel<prost::bytes::Bytes> {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         match self.next_event() {
             Some(ResponseChannelEvent::Result(data)) => Ok(Some(QueryResultSubset {

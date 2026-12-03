@@ -76,6 +76,10 @@
 //! physical receipt; it must not re-enumerate access, join, or aggregation
 //! alternatives. EXPLAIN derives metadata from the same physical tree.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod mview;
 pub mod util;
 pub mod access_path;

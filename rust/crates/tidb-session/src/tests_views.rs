@@ -220,13 +220,17 @@ fn lateral_derived_table_join_shapes() {
     );
     assert_eq!(rows, [["3", "300"], ["3", "301"], ["3", "302"]]);
 
-    // Go's buildLateralJoin supports only INNER JOIN and the comma syntax
-    // (logical_plan_builder.go:984): LEFT and RIGHT refuse with 3809.
-    crate::tests_support::assert_err(
-        session
-            .run("SELECT t.a FROM t LEFT JOIN LATERAL (SELECT v FROM s WHERE s.k = t.a) x ON TRUE"),
-        3809,
-        "Invalid use of LATERAL: LEFT JOIN is not supported with LATERAL",
+    // Go master d152e4b78d3: LEFT JOIN LATERAL null-extends an outer row its
+    // subquery answers no row for (Go master gorun); RIGHT still refuses with
+    // 3809.
+    let (_, rows) = query_text(
+        &mut session,
+        "SELECT t.a, x.v FROM t LEFT JOIN LATERAL (SELECT v FROM s WHERE s.k = t.a AND v > 200) x \
+             ON TRUE ORDER BY t.a, x.v",
+    );
+    assert_eq!(
+        rows,
+        [["1", "<nil>"], ["2", "<nil>"], ["3", "300"], ["3", "301"], ["3", "302"]]
     );
     crate::tests_support::assert_err(
         session.run(

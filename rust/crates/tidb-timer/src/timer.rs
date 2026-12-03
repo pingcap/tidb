@@ -101,15 +101,14 @@ pub struct SchedIntervalPolicy {
 
 impl SchedIntervalPolicy {
     /// Go `NewSchedIntervalPolicy`.
-    ///
-    /// Go's `failpoint.Inject("overwrite-ttl-job-interval")` is not carried
-    /// over: no failpoint registry exists in this workspace, and the injection
-    /// only exists to shrink the interval inside TTL's own integration tests.
     pub fn new(expr: &str) -> Result<Self> {
-        let interval = parse_config_duration(expr).map_err(|err| {
+        let mut interval = parse_config_duration(expr).map_err(|err| {
             TimerError::message(err.to_string())
                 .wrap(format_args!("invalid schedule event expr '{expr}'"))
         })?;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/timer/api/overwrite-ttl-job-interval", |value| {
+            interval = value.int();
+        });
         Ok(Self {
             expr: expr.to_string(),
             interval,
@@ -220,6 +219,7 @@ impl SchedEventStatus {
     }
 
     /// The underlying string.
+    #[inline]
     pub fn as_str(&self) -> &str {
         &self.0
     }

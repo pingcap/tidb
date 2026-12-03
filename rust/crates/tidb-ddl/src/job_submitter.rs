@@ -17,7 +17,7 @@
 //! CREATE TABLE jobs under `tidb_enable_fast_create_table`, and inserts the
 //! batch into the job table in one transaction.
 
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,9 +77,30 @@ fn merged_table_id(spec: &JobSpec, position: usize) -> Option<i64> {
     Some(id)
 }
 
+/// Go `batchAddingJobs`: the submit channel's capacity.
+const BATCH_ADDING_JOBS: usize = 100;
+
+/// Go `JobSubmitter.limitJobCh` as its submit loop reads it: the
+/// `afterGetJobFromLimitCh` callback's argument.
+pub struct LimitJobCh(crossbeam_channel::Receiver<JobWrapper>);
+
+impl LimitJobCh {
+    /// Go `len(ch)`: the jobs queued behind the one just taken.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether no job is queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Go `JobSubmitter`: the node's channel into its submit loop.
 pub(crate) struct JobSubmitter {
-    limit_job_ch: Sender<JobWrapper>,
+    limit_job_ch: crossbeam_channel::Sender<JobWrapper>,
 }
 
 impl JobSubmitter {
@@ -93,12 +114,12 @@ impl JobSubmitter {
     where
         S: StoreClient + Send + Sync + 'static,
     {
-        let (limit_job_ch, receiver) = channel();
+        let (limit_job_ch, receiver) = crossbeam_channel::bounded(BATCH_ADDING_JOBS);
         std::thread::Builder::new()
             .name("ddl-job-submitter".to_owned())
             .spawn(move || {
                 submit_loop(
-                    &receiver,
+                    receiver,
                     &opener,
                     sess_pool.as_ref(),
                     timeout,
@@ -126,15 +147,24 @@ impl JobSubmitter {
 
 /// Go `submitLoop`: a job, and every job queued behind it, are one batch.
 fn submit_loop<S: StoreClient>(
-    receiver: &Receiver<JobWrapper>,
+    receiver: crossbeam_channel::Receiver<JobWrapper>,
     opener: &Arc<RealOptimisticTransactionOpener<S>>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     timeout: Duration,
     ddl_job_done_ch_map: &DdlJobDoneChMap,
 ) {
-    while let Ok(job_w) = receiver.recv() {
-        let mut job_ws = vec![job_w];
-        job_ws.extend(receiver.try_iter());
+    let mut ch = LimitJobCh(receiver);
+    while let Ok(job_w) = ch.0.recv() {
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", &mut ch);
+        let job_len = ch.len();
+        let mut job_ws = Vec::with_capacity(job_len + 1);
+        job_ws.push(job_w);
+        for _ in 0..job_len {
+            match ch.0.recv() {
+                Ok(job_w) => job_ws.push(job_w),
+                Err(_) => break,
+            }
+        }
         add_batch_ddl_jobs(job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map);
     }
 }
@@ -339,7 +369,7 @@ mod tests {
     use super::*;
     use tidb_model::{CreateTableArgs, Job, TableInfo};
 
-    fn create_table(schema: &str, table: &str, query: &str, foreign_key: bool) -> (JobWrapper, Receiver<Result<JobSubmitResult, ClusterDdlError>>) {
+    fn create_table(schema: &str, table: &str, query: &str, foreign_key: bool) -> (JobWrapper, std::sync::mpsc::Receiver<Result<JobSubmitResult, ClusterDdlError>>) {
         let mut info = TableInfo {
             name: tidb_ast::CiString::new(table),
             ..TableInfo::default()

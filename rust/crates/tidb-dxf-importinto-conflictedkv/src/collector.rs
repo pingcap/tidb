@@ -15,7 +15,7 @@ use tidb_log::{Field, Value};
 use tidb_objstore::objectio::Writer;
 use tidb_objstore::storeapi::{Storage as ObjStore, WriterOption};
 use tidb_table::tables::TableCommon;
-use tidb_txnkv::kv_storage::Storage;
+use tidb_kv::kv_storage::Storage;
 
 use crate::handler::{BaseHandler, ConflictKVHandler, EncodedRowHandler, PairReceiver, TrafficRecorder};
 use crate::row_handle::{BoundedKeySet, KeyFilter};

@@ -14,6 +14,9 @@
 
 //! Stable all-target workload for Go's `BenchmarkPacketIOWrite` source anchor.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::{hint::black_box, io::Cursor};
 
 use tidb_protocol::{CompressionAlgorithm, PacketIoWriter};

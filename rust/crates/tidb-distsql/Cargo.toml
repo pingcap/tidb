@@ -12,6 +12,7 @@ autotests = false
 # and RPC remain separate capabilities with their own future crates.
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-copr = { path = "../tidb-copr" }
@@ -36,7 +37,6 @@ tidb-config = { path = "../tidb-config" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-mysql = { path = "../tidb-mysql" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tikv-client.workspace = true
 tokio.workspace = true
 
@@ -48,4 +48,7 @@ path = "tests/all.rs"
 workspace = true
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-copr-metrics = { path = "../tidb-copr-metrics" }

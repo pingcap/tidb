@@ -14,19 +14,18 @@
 
 //! Go `pkg/statistics/handle/cache` full-table cache core.
 
-pub mod table_size_stats;
-mod stats_table_row_cache;
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 
-pub use stats_table_row_cache::{StatsTableRowCache, StatsTableRowSizeSource, TableHistId};
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use tidb_stats::{CopyIntent, Table};
-use tidb_stats_handle_cache_internal::StatsCacheInner;
 use tidb_stats_handle_cache_internal_lfu::Lfu;
-use tidb_stats_handle_cache_internal_mapcache::MapCache;
 use tidb_stats_handle_cache_metrics as metrics;
 use tidb_stats_handle_metrics as handle_metrics;
 
@@ -99,17 +98,25 @@ pub enum UpdateError<E> {
     Source(E),
     /// The caller's context was cancelled while rows were being processed.
     Cancelled,
+    /// Go's recovered "panic in StatsCacheImpl.Update": the load worker does
+    /// not restart after a panic, so it is returned as an error and the
+    /// worker tries again at its next tick.
+    Panicked,
 }
 
-/// Go `StatsCache`: the full-table cache and its lifecycle maximum version.
+/// Go `statsCache`: the full-table cache, an LFU cache sized by
+/// `tidb_stats_cache_mem_quota`, and its lifecycle maximum version.
 pub struct StatsCache {
-    inner: Box<dyn StatsCacheInner>,
+    inner: Lfu,
     max_table_stats_version: AtomicU64,
 }
 
 /// Go `StatsCacheImpl`: an atomically replaceable full-table cache.
 pub struct StatsCacheImpl {
-    cache: RwLock<Arc<StatsCache>>,
+    // Build and update the cache without entering ArcSwap's reader registry.
+    // The first lock-free read moves the owned cache into published.
+    unpublished: Mutex<Option<Arc<StatsCache>>>,
+    published: OnceLock<ArcSwap<StatsCache>>,
 }
 
 /// Go `Update`'s deferred `tidbmetrics.StatsDeltaLoadHistogram.Observe`:
@@ -135,28 +142,63 @@ impl StatsCacheImpl {
 
     fn with_cache(cache: Arc<StatsCache>) -> Self {
         Self {
-            cache: RwLock::new(cache),
+            unpublished: Mutex::new(Some(cache)),
+            published: OnceLock::new(),
         }
     }
 
     fn load(&self) -> Arc<StatsCache> {
-        Arc::clone(
-            &self
-                .cache
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        if let Some(published) = self.published.get() {
+            return published.load_full();
+        }
+        let unpublished = self
+            .unpublished
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match unpublished.as_ref() {
+            Some(cache) => Arc::clone(cache),
+            None => self.published.get().expect("cache was published").load_full(),
+        }
+    }
+
+    #[inline]
+    fn read_published<R>(&self, read: impl FnOnce(&StatsCache) -> R) -> R {
+        let published = self
+            .published
+            .get()
+            .unwrap_or_else(|| self.publish_current());
+        read(&published.load())
+    }
+
+    #[cold]
+    fn publish_current(&self) -> &ArcSwap<StatsCache> {
+        let mut unpublished = self
+            .unpublished
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.published
+            .get_or_init(|| ArcSwap::new(unpublished.take().expect("unpublished cache")))
+    }
+
+    fn swap_cache(&self, cache: Arc<StatsCache>) -> Arc<StatsCache> {
+        if let Some(published) = self.published.get() {
+            return published.swap(cache);
+        }
+        let mut unpublished = self
+            .unpublished
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(current) = unpublished.as_mut() {
+            return std::mem::replace(current, cache);
+        }
+        self.published
+            .get()
+            .expect("cache was published")
+            .swap(cache)
     }
 
     fn replace_cache(&self, cache: Arc<StatsCache>) {
-        let old = std::mem::replace(
-            &mut *self
-                .cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            cache,
-        );
-        old.close();
+        self.swap_cache(cache).close();
         metrics::cost_gauge().set(self.load().cost() as f64);
     }
 
@@ -165,23 +207,14 @@ impl StatsCacheImpl {
         self.replace_cache(replacement.load());
     }
 
-    /// Go `UpdateStatsCache`, preserving quota-mode in-place updates and map-mode COW.
+    /// Go `UpdateStatsCache`: applies the updates and deletions to the
+    /// current cache in place.
     pub fn update_stats_cache(&self, update: CacheUpdate) {
-        if tidb_config::config_tree::config::get_global_config()
-            .performance
-            .enable_stats_cache_mem_quota
-        {
-            self.load().update(
-                &update.updated,
-                &update.deleted,
-                update.options.skip_move_forward,
-            );
-        } else {
-            let cache = self
-                .load()
-                .copy_and_update(&update.updated, &update.deleted);
-            self.replace_cache(Arc::new(cache));
-        }
+        self.load().update(
+            &update.updated,
+            &update.deleted,
+            update.options.skip_move_forward,
+        );
     }
 
     /// Go `GetNextCheckVersionWithOffset`, with the handle-owned lease explicit.
@@ -194,6 +227,25 @@ impl StatsCacheImpl {
 
     /// Go `StatsCacheImpl.Update` over the source-owned SQL/schema boundary.
     pub fn update_from_source<S>(
+        &self,
+        source: &S,
+        physical_ids: Vec<i64>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<(), UpdateError<S::Error>>
+    where
+        S: StatsRefreshSource,
+    {
+        // Go `defer tidbutil.Recover(..., "StatsCacheImpl.Update", ...)`.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.update_from_source_unrecovered(source, physical_ids, is_cancelled)
+        }))
+        .unwrap_or_else(|payload| {
+            tidb_logutil::log_recovered_panic("StatsCacheImpl.Update", payload.as_ref());
+            Err(UpdateError::Panicked)
+        })
+    }
+
+    fn update_from_source_unrecovered<S>(
         &self,
         source: &S,
         mut physical_ids: Vec<i64>,
@@ -292,12 +344,39 @@ impl StatsCacheImpl {
 
     /// Go `Get`.
     #[must_use]
+    #[inline]
     pub fn get(&self, table_id: i64) -> Option<Arc<Table>> {
-        #[cfg(feature = "failpoints")]
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/cache/StatsCacheGetNil").is_some() {
+        if Self::get_returns_nil() {
             return None;
         }
-        self.load().get(table_id)
+        self.read_published(|cache| cache.get(table_id))
+    }
+
+    /// Go `Get` when only the presence of cached statistics is needed.
+    #[must_use]
+    #[inline]
+    pub fn contains_table(&self, table_id: i64) -> bool {
+        if Self::get_returns_nil() {
+            return false;
+        }
+        self.read_published(|cache| {
+            let found = cache.inner.contains_table(table_id);
+            metrics::record_lookup(found);
+            found
+        })
+    }
+
+    #[inline]
+    fn get_returns_nil() -> bool {
+        #[cfg(feature = "failpoints")]
+        {
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/cache/StatsCacheGetNil")
+                .is_some()
+        }
+        #[cfg(not(feature = "failpoints"))]
+        {
+            false
+        }
     }
 
     /// Go `Put`.
@@ -316,8 +395,9 @@ impl StatsCacheImpl {
     }
 
     /// Go `MaxTableStatsVersion`.
+    #[inline]
     pub fn max_table_stats_version(&self) -> u64 {
-        self.load().version()
+        self.read_published(StatsCache::version)
     }
 
     /// Go `Values`.
@@ -423,20 +503,15 @@ where
 
 #[allow(clippy::len_without_is_empty)]
 impl StatsCache {
-    /// Go `NewStatsCache`.
+    /// Go `newStatsCache`: a cache backed by an LFU cache sized by
+    /// `tidb_stats_cache_mem_quota`.
     pub fn new() -> Result<Self, String> {
-        let config = tidb_config::config_tree::config::get_global_config();
-        let inner: Box<dyn StatsCacheInner> = if config.performance.enable_stats_cache_mem_quota {
-            Box::new(Lfu::new(
-                tidb_vardef::STATS_CACHE_MEM_QUOTA.load(Ordering::SeqCst),
-            )?)
-        } else {
-            Box::new(MapCache::new())
-        };
-        Ok(Self::from_inner(inner))
+        Ok(Self::from_inner(Lfu::new(
+            tidb_vardef::STATS_CACHE_MEM_QUOTA.load(Ordering::SeqCst),
+        )?))
     }
 
-    fn from_inner(inner: Box<dyn StatsCacheInner>) -> Self {
+    fn from_inner(inner: Lfu) -> Self {
         Self {
             inner,
             max_table_stats_version: AtomicU64::new(0),
@@ -450,13 +525,10 @@ impl StatsCache {
 
     /// Go `Get`.
     #[must_use]
+    #[inline]
     pub fn get(&self, id: i64) -> Option<Arc<Table>> {
         let result = self.inner.get(id);
-        if result.is_some() {
-            metrics::hit_counter().inc();
-        } else {
-            metrics::miss_counter().inc();
-        }
+        metrics::record_lookup(result.is_some());
         result
     }
 
@@ -499,33 +571,12 @@ impl StatsCache {
     }
 
     /// Go `Version`.
+    #[inline]
     pub fn version(&self) -> u64 {
         self.max_table_stats_version.load(Ordering::Acquire)
     }
 
-    /// Go `CopyAndUpdate`, used by copy-on-write mode.
-    pub fn copy_and_update(&self, tables: &[Arc<Table>], deleted_ids: &[i64]) -> Self {
-        let result = Self::from_inner(self.inner.copy());
-        result
-            .max_table_stats_version
-            .store(self.version(), Ordering::Release);
-        for table in tables {
-            result
-                .inner
-                .put(table.hist_coll.physical_id, Arc::clone(table));
-        }
-        for id in deleted_ids {
-            result.inner.del(*id);
-        }
-        for table in tables {
-            result
-                .max_table_stats_version
-                .fetch_max(table.version, Ordering::AcqRel);
-        }
-        result
-    }
-
-    /// Go `Update`, used by quota mode.
+    /// Go `Update`.
     pub fn update(&self, tables: &[Arc<Table>], deleted_ids: &[i64], skip_move_forward: bool) {
         for table in tables {
             metrics::update_counter().inc();
@@ -565,12 +616,17 @@ impl StatsCache {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, RwLock};
 
     use tidb_stats::ColAndIdxExistenceMap;
     use tidb_stats_handle_cache_internal_testutil::new_mock_statistics_table;
 
     use super::*;
+
+    /// An LFU cache large enough that no test table is evicted.
+    fn test_lfu() -> Lfu {
+        Lfu::new(1 << 30).expect("the LFU cache builds")
+    }
 
     fn table(id: i64, version: u64) -> Arc<Table> {
         let source = new_mock_statistics_table(1, 1, true, false, false);
@@ -583,7 +639,7 @@ mod tests {
 
     #[test]
     fn source_get_put_and_version() {
-        let cache = StatsCache::from_inner(Box::new(MapCache::new()));
+        let cache = StatsCache::from_inner(test_lfu());
         assert!(cache.get(1).is_none());
         cache.put(1, table(1, 2));
         cache.put(2, table(2, 1));
@@ -596,35 +652,80 @@ mod tests {
     #[test]
     fn source_stats_cache_get_nil_failpoint_forces_a_miss() {
         let cache =
-            StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(Box::new(MapCache::new()))));
+            StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
         cache.put(1, table(1, 7));
         assert!(cache.get(1).is_some());
+        assert!(cache.contains_table(1));
+        assert!(!cache.contains_table(2));
 
         tidb_failpoint::enable("github.com/pingcap/tidb/pkg/statistics/handle/cache/StatsCacheGetNil", "return").expect("enable StatsCacheGetNil");
         assert!(cache.get(1).is_none());
+        assert!(!cache.contains_table(1));
         tidb_failpoint::disable("github.com/pingcap/tidb/pkg/statistics/handle/cache/StatsCacheGetNil");
         assert!(cache.get(1).is_some());
+        assert!(cache.contains_table(1));
     }
 
     #[test]
-    fn source_copy_and_update_is_independent() {
-        let cache = StatsCache::from_inner(Box::new(MapCache::new()));
+    fn source_cache_replace_closes_the_replaced_cache() {
+        let cache =
+            StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
+        let replacement =
+            StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
         cache.put(1, table(1, 2));
-        let copied = cache.copy_and_update(&[table(2, 3)], &[1]);
-        assert!(cache.get(1).is_some());
-        assert!(cache.get(2).is_none());
-        assert!(copied.get(1).is_none());
-        assert!(copied.get(2).is_some());
-        assert_eq!(copied.version(), 3);
+        replacement.put(1, table(1, 3));
+
+        assert!(cache.published.get().is_none());
+        assert_eq!(cache.max_table_stats_version(), 2);
+        let loaded = cache.published.get().unwrap().load();
+        std::thread::scope(|scope| {
+            scope.spawn(|| cache.replace(&replacement));
+        });
+
+        // Go `replace` closes the old cache: a reader still holding it keeps
+        // its version, but the LFU released its tables.
+        assert_eq!(loaded.version(), 2);
+        assert!(loaded.get(1).is_none());
+        assert_eq!(cache.max_table_stats_version(), 3);
+        assert_eq!(cache.get(1).unwrap().version, 3);
+    }
+
+    #[test]
+    fn first_read_racing_replacement_keeps_the_replacement() {
+        use std::sync::Barrier;
+
+        for _ in 0..32 {
+            let cache =
+                StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
+            let replacement =
+                StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
+            cache.put(1, table(1, 2));
+            replacement.put(1, table(1, 3));
+
+            let ready = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    ready.wait();
+                    cache.replace(&replacement);
+                });
+                ready.wait();
+                assert!(matches!(cache.get(1).unwrap().version, 2 | 3));
+            });
+            assert_eq!(cache.get(1).unwrap().version, 3);
+        }
     }
 
     #[test]
     fn source_update_can_skip_version_movement() {
-        let cache = StatsCache::from_inner(Box::new(MapCache::new()));
+        let cache = StatsCache::from_inner(test_lfu());
         cache.update(&[table(1, 4)], &[], true);
         assert_eq!(cache.version(), 0);
         cache.update(&[table(2, 3)], &[1], false);
         assert_eq!(cache.version(), 3);
+        // The LFU applies a set asynchronously (ristretto's set buffer): the
+        // queued insert of 1 lands before its queued deletion, so the
+        // deletion is only observable once both are applied.
+        cache.wait_for_async_updates();
         assert!(cache.get(1).is_none());
     }
 
@@ -667,7 +768,7 @@ mod tests {
         for gauge in handle_metrics::stats_healthy_gauges() {
             gauge.set(0.0);
         }
-        let cache = StatsCache::from_inner(Box::new(MapCache::new()));
+        let cache = StatsCache::from_inner(test_lfu());
         for (id, pseudo, count, modify, analyzed) in [
             (0, false, 2_000, 1_000, 0),
             (1, false, 2_000, 1_100, 1),
@@ -739,7 +840,7 @@ mod tests {
 
     #[test]
     fn source_refresh_reuses_payload_deletes_unknown_and_skips_load_errors() {
-        let cache = StatsCache::from_inner(Box::new(MapCache::new()));
+        let cache = StatsCache::from_inner(test_lfu());
         let mut old = (*table(1, 10)).clone();
         old.last_stats_hist_version = 100;
         old.table_info_update_ts = 1;
@@ -788,9 +889,16 @@ mod tests {
 
         assert_eq!(*source.requested.lock().unwrap(), vec![vec![1, 4]]);
         assert_eq!(*source.loaded_ids.lock().unwrap(), vec![4, 3]);
+        // Table 2's queued insert lands before its queued deletion.
+        cache.wait_for_async_updates();
         assert!(cache.get(2).is_none());
         assert!(cache.get(3).is_none());
-        let reused = cache.get(1).unwrap();
+        // Go `LFU.Get` reads Ristretto first: a non-resident key put twice
+        // before its buffer drains keeps the first value resident (the
+        // second insert is rejected and only republished, evicted, in the
+        // key set), so the refreshed payload is read from `Values`.
+        let values = cache.values();
+        let reused = values.iter().find(|table| table.hist_coll.physical_id == 1).unwrap();
         assert_eq!(reused.version, 11);
         assert_eq!(reused.hist_coll.realtime_count, 30);
         assert_eq!(reused.hist_coll.modify_count, 3);
@@ -806,7 +914,7 @@ mod tests {
     #[test]
     fn source_refresh_cancellation_discards_the_pending_batch() {
         let cache =
-            StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(Box::new(MapCache::new()))));
+            StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
         let source = RefreshSource {
             rows: vec![StatsMetaRow {
                 version: 1,
@@ -837,7 +945,7 @@ mod tests {
     fn update_observes_the_stats_delta_load_duration_histogram_on_every_exit() {
         let histogram = metrics::stats_delta_load_histogram();
         let cache =
-            StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(Box::new(MapCache::new()))));
+            StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
         let source = RefreshSource {
             rows: vec![StatsMetaRow {
                 version: 1,

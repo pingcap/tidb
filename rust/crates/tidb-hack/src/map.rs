@@ -15,10 +15,13 @@
 use foldhash::fast::SeedableRandomState;
 use foldhash::SharedSeed;
 use hashbrown::HashMap;
+use hashbrown::hash_map::RawEntryMut;
 use std::alloc::Layout;
+use std::borrow::Borrow;
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::OnceLock;
 
 /// Maximum Go Swiss-map table capacity before a directory split.
 const MAX_TABLE_CAPACITY: usize = 1024;
@@ -151,170 +154,161 @@ where
     }
 }
 
-#[derive(Default)]
-struct SourceTable {
-    local_depth: u8,
-    prefix: u64,
+const TABLE_LOAD: usize = SOURCE_MAX_GROUPS_PER_TABLE * (SOURCE_GROUP_SLOTS - 1);
+
+/// Total directory entries, distinct tables and control groups in Go's map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MapGeometry {
+    directory: usize,
+    tables: usize,
     groups: usize,
-    hashes: Vec<u64>,
 }
 
-struct SourceMapModel {
-    inline_hashes: Vec<u64>,
-    global_depth: u8,
-    tables: Vec<SourceTable>,
-}
-
-impl SourceMapModel {
-    fn with_capacity(capacity: usize) -> Self {
+impl MapGeometry {
+    fn reserved(capacity: usize) -> Self {
         if capacity <= SOURCE_GROUP_SLOTS {
             return Self {
-                inline_hashes: Vec::new(),
-                global_depth: 0,
-                tables: Vec::new(),
+                directory: 0,
+                tables: 0,
+                groups: 1,
             };
         }
-
-        let groups = capacity
-            .div_ceil(SOURCE_GROUP_SLOTS - 1)
-            .next_power_of_two();
-        if groups <= SOURCE_MAX_GROUPS_PER_TABLE {
-            return Self {
-                inline_hashes: Vec::new(),
-                global_depth: 0,
-                tables: vec![SourceTable {
-                    groups,
-                    ..SourceTable::default()
-                }],
-            };
-        }
-
-        let table_count = groups
-            .div_ceil(SOURCE_MAX_GROUPS_PER_TABLE)
-            .next_power_of_two();
-        let global_depth = u8::try_from(table_count.ilog2()).expect("map depth must fit u8");
-        let tables = (0..table_count)
-            .map(|prefix| SourceTable {
-                local_depth: global_depth,
-                prefix: u64::try_from(prefix).expect("table prefix must fit u64"),
-                groups: SOURCE_MAX_GROUPS_PER_TABLE,
-                hashes: Vec::new(),
-            })
-            .collect();
+        // Go NewMap divides the target slot count across directories before
+        // newTable rounds each reservation to a power of two.
+        let slots = capacity
+            .checked_mul(SOURCE_GROUP_SLOTS)
+            .expect("map capacity must fit usize")
+            / (SOURCE_GROUP_SLOTS - 1);
+        let tables = slots.div_ceil(MAX_TABLE_CAPACITY).next_power_of_two();
+        let groups = (slots / tables).next_power_of_two() / SOURCE_GROUP_SLOTS * tables;
         Self {
-            inline_hashes: Vec::new(),
-            global_depth,
+            directory: tables,
             tables,
+            groups,
         }
     }
 
-    fn top_bits(hash: u64, depth: u8) -> u64 {
-        if depth == 0 {
-            0
-        } else {
-            hash >> (u64::BITS - u32::from(depth))
+    fn single_table(used: usize) -> Self {
+        if used <= SOURCE_GROUP_SLOTS {
+            return Self {
+                directory: 0,
+                tables: 0,
+                groups: 1,
+            };
+        }
+        Self {
+            directory: 1,
+            tables: 1,
+            groups: used.div_ceil(SOURCE_GROUP_SLOTS - 1).next_power_of_two(),
         }
     }
 
-    fn table_index(&self, hash: u64) -> usize {
-        self.tables
-            .iter()
-            .position(|table| Self::top_bits(hash, table.local_depth) == table.prefix)
-            .expect("source map directory must cover every hash")
+    fn size(self, group_size: u64) -> u64 {
+        SOURCE_MAP_SIZE
+            + self.directory as u64 * SOURCE_POINTER_SIZE
+            + self.tables as u64 * SOURCE_TABLE_SIZE
+            + self.groups as u64 * group_size
     }
 
-    fn insert_hash(&mut self, hash: u64) {
-        if self.tables.is_empty() {
-            self.inline_hashes.push(hash);
-            if self.inline_hashes.len() <= SOURCE_GROUP_SLOTS {
-                return;
-            }
-            self.tables.push(SourceTable {
-                groups: 2,
-                hashes: std::mem::take(&mut self.inline_hashes),
-                ..SourceTable::default()
-            });
-        } else {
-            let table = self.table_index(hash);
-            self.tables[table].hashes.push(hash);
-        }
-
-        while let Some(table) = self
-            .tables
-            .iter()
-            .position(|table| table.hashes.len() > table.groups * (SOURCE_GROUP_SLOTS - 1))
-        {
-            if self.tables[table].groups < SOURCE_MAX_GROUPS_PER_TABLE {
-                self.tables[table].groups *= 2;
-            } else {
-                self.split(table);
-            }
-        }
-    }
-
-    fn split(&mut self, table: usize) {
-        let old = self.tables.swap_remove(table);
-        let depth = old.local_depth + 1;
-        let left_prefix = old.prefix << 1;
-        let mut left = SourceTable {
-            local_depth: depth,
-            prefix: left_prefix,
-            groups: SOURCE_MAX_GROUPS_PER_TABLE,
-            hashes: Vec::new(),
-        };
-        let mut right = SourceTable {
-            local_depth: depth,
-            prefix: left_prefix | 1,
-            groups: SOURCE_MAX_GROUPS_PER_TABLE,
-            hashes: Vec::new(),
-        };
-        for hash in old.hashes {
-            if Self::top_bits(hash, depth) == left.prefix {
-                left.hashes.push(hash);
-            } else {
-                right.hashes.push(hash);
-            }
-        }
-        self.global_depth = self.global_depth.max(depth);
-        self.tables.push(left);
-        self.tables.push(right);
-    }
-
-    fn directory_len(&self) -> usize {
-        if self.tables.is_empty() {
-            0
-        } else {
-            1_usize << self.global_depth
-        }
-    }
-
-    fn cap(&self) -> usize {
-        if self.tables.is_empty() {
+    // Also return a lower bound on how many distinct inserts every leaf can
+    // accommodate. Deletes and overwrites cannot increase its allocation.
+    fn measure<'a, K: Hash + 'a>(
+        capacity: usize,
+        keys: impl ExactSizeIterator<Item = &'a K> + Clone,
+        seed: u64,
+    ) -> (Self, usize) {
+        let used = keys.len();
+        // Before any table can split, only the reservation and the load matter.
+        let reservation = Self::reserved(capacity);
+        let initial = reservation.tables.max(1);
+        let groups_per_table = reservation.groups / initial;
+        let load = if reservation.tables == 0 {
             SOURCE_GROUP_SLOTS
         } else {
-            self.tables
-                .iter()
-                .map(|table| table.groups * SOURCE_GROUP_SLOTS)
-                .sum()
+            groups_per_table * (SOURCE_GROUP_SLOTS - 1)
+        };
+        if used <= load {
+            return (reservation, load - used);
         }
+        if initial == 1 && used <= TABLE_LOAD {
+            let geometry = Self::single_table(used.max(capacity));
+            return (geometry, geometry.groups * (SOURCE_GROUP_SLOTS - 1) - used);
+        }
+        let bins = initial.max(used.div_ceil(TABLE_LOAD / 2).next_power_of_two());
+        let depth = bins.ilog2();
+        let bucket = |hash: u64| (hash >> (u64::BITS - depth)) as usize;
+        let mut counts = vec![0usize; bins];
+        for key in keys.clone() {
+            counts[bucket(source_hash(seed, key))] += 1;
+        }
+        let mut geometry = Self {
+            directory: initial,
+            tables: initial,
+            groups: 0,
+        };
+        let mut spare = TABLE_LOAD;
+        if counts.iter().any(|&count| count > TABLE_LOAD) {
+            spare = 0;
+            // Resolve only the overloaded prefixes at finer depths. Sorting the
+            // hashes within them avoids allocating a huge sparse histogram.
+            let mut spill: Vec<_> = keys
+                .map(|key| source_hash(seed, key))
+                .filter(|&hash| counts[bucket(hash)] > TABLE_LOAD)
+                .collect();
+            spill.sort_unstable();
+            for prefix in spill.chunk_by(|a, b| bucket(*a) == bucket(*b)) {
+                geometry.split_prefix(prefix, depth);
+            }
+        }
+        // Each overloaded parent prefix split exactly once. Siblings that
+        // still fit share one table even when other branches split deeper.
+        let mut width = bins;
+        while width > initial {
+            for parent in 0..width / 2 {
+                let left = counts[2 * parent];
+                let right = counts[2 * parent + 1];
+                let count = left + right;
+                if count > TABLE_LOAD {
+                    for child in [left, right] {
+                        if child <= TABLE_LOAD {
+                            spare = spare.min(TABLE_LOAD - child);
+                        }
+                    }
+                    geometry.tables += 1;
+                    geometry.directory = geometry.directory.max(width);
+                }
+                counts[parent] = count;
+            }
+            width /= 2;
+        }
+        geometry.groups = (geometry.tables - initial) * SOURCE_MAX_GROUPS_PER_TABLE;
+        for &count in &counts[..initial] {
+            let groups = count
+                .min(TABLE_LOAD)
+                .div_ceil(SOURCE_GROUP_SLOTS - 1)
+                .next_power_of_two();
+            let groups = groups.max(groups_per_table);
+            geometry.groups += groups;
+            if count <= TABLE_LOAD {
+                spare = spare.min(groups * (SOURCE_GROUP_SLOTS - 1) - count);
+            }
+        }
+        (geometry, spare)
     }
 
-    fn size(&self, group_size: u64) -> u64 {
-        if self.tables.is_empty() {
-            return SOURCE_MAP_SIZE + group_size;
+    fn split_prefix(&mut self, hashes: &[u64], depth: u32) {
+        if hashes.len() <= TABLE_LOAD {
+            return;
         }
-        SOURCE_MAP_SIZE
-            + u64::try_from(self.directory_len()).expect("directory length must fit u64")
-                * SOURCE_POINTER_SIZE
-            + u64::try_from(self.tables.len()).expect("table count must fit u64")
-                * SOURCE_TABLE_SIZE
-            + self
-                .tables
-                .iter()
-                .map(|table| {
-                    u64::try_from(table.groups).expect("group count must fit u64") * group_size
-                })
-                .sum::<u64>()
+        let width = 1usize
+            .checked_shl(depth + 1)
+            .expect("map directory must fit usize");
+        self.directory = self.directory.max(width);
+        self.tables += 1;
+        let bit = 1u64 << (u64::BITS - 1 - depth);
+        let right = hashes.partition_point(|hash| hash & bit == 0);
+        self.split_prefix(&hashes[..right], depth + 1);
+        self.split_prefix(&hashes[right..], depth + 1);
     }
 }
 
@@ -335,6 +329,7 @@ where
     V: MapValueLayout,
 {
     map: &'a HashMap<K, V, S>,
+    geometry: OnceLock<MapGeometry>,
 }
 
 /// Wraps a native map for source allocation and geometry inspection.
@@ -343,7 +338,10 @@ where
     K: MapValueLayout,
     V: MapValueLayout,
 {
-    SwissMapWrap { map }
+    SwissMapWrap {
+        map,
+        geometry: OnceLock::new(),
+    }
 }
 
 impl<K, V, S> SwissMapWrap<'_, K, V, S>
@@ -351,16 +349,18 @@ where
     K: Hash + MapValueLayout,
     V: MapValueLayout,
 {
-    fn source_model(&self) -> SourceMapModel {
-        let mut model = SourceMapModel::with_capacity(if self.map.is_empty() {
-            self.map.capacity()
-        } else {
-            0
-        });
-        for key in self.map.keys() {
-            model.insert_hash(source_hash(0, key));
+    fn geometry(&self) -> MapGeometry {
+        let used = self.map.len();
+        if used <= TABLE_LOAD {
+            return if used == 0 {
+                MapGeometry::reserved(self.map.capacity())
+            } else {
+                MapGeometry::single_table(used)
+            };
         }
-        model
+        *self
+            .geometry
+            .get_or_init(|| MapGeometry::measure(0, self.map.keys(), 0).0)
     }
 
     /// Returns the number of elements.
@@ -371,12 +371,13 @@ where
 
     /// Returns the source map capacity represented by the current allocation.
     pub fn cap(&self) -> u64 {
-        u64::try_from(self.source_model().cap()).expect("source map capacity must fit u64")
+        u64::try_from(self.geometry().groups * SOURCE_GROUP_SLOTS)
+            .expect("source map capacity must fit u64")
     }
 
     /// Returns the source map header plus its current table allocation.
     pub fn size(&self) -> u64 {
-        self.source_model()
+        self.geometry()
             .size(u64::try_from(map_type::<K, V>().group_size).expect("group size must fit u64"))
     }
 
@@ -394,18 +395,69 @@ where
 
     #[cfg(test)]
     fn directory_len(&self) -> usize {
-        self.source_model().directory_len()
+        self.geometry().directory
+    }
+}
+
+/// Go's checkpointed allocation estimate, shared by maps and string sets.
+pub struct MapMemoryUsage {
+    group_size: u64,
+    next_checkpoint: usize,
+    bytes: u64,
+}
+
+impl MapMemoryUsage {
+    /// Initial accounting for an empty source map reserved for `capacity` entries.
+    pub fn with_capacity<K: MapValueLayout, V: MapValueLayout>(capacity: usize) -> Self {
+        Self::from_geometry::<K, V>(MapGeometry::reserved(capacity), 0)
+    }
+
+    fn from_geometry<K: MapValueLayout, V: MapValueLayout>(
+        geometry: MapGeometry,
+        used: usize,
+    ) -> Self {
+        let group_size =
+            u64::try_from(map_type::<K, V>().group_size).expect("map group size must fit u64");
+        Self {
+            group_size,
+            next_checkpoint: if used <= SOURCE_GROUP_SLOTS {
+                SOURCE_GROUP_SLOTS * 2
+            } else {
+                used + used.min(MAX_TABLE_CAPACITY)
+            },
+            bytes: geometry.size(group_size),
+        }
+    }
+
+    /// Returns the byte estimate at the latest checkpoint.
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Updates the estimate for the distinct entry count after an insertion.
+    pub fn after_insert(&mut self, used: usize) -> i64 {
+        if used < self.next_checkpoint {
+            return 0;
+        }
+
+        let old_bytes = self.bytes;
+        self.bytes = self.bytes.max(approx_size(
+            self.group_size,
+            u64::try_from(used).expect("map length must fit u64"),
+        ));
+        self.next_checkpoint = used + used.min(MAX_TABLE_CAPACITY);
+        i64::try_from(self.bytes).expect("map size must fit i64")
+            - i64::try_from(old_bytes).expect("map size must fit i64")
     }
 }
 
 /// A hash map with Go-compatible checkpointed memory accounting.
 pub struct MemAwareMap<K, V> {
     map: HashMap<K, V, SeedableRandomState>,
-    group_size: u64,
-    next_checkpoint: usize,
-    bytes: u64,
+    usage: MapMemoryUsage,
     source_capacity: usize,
     real_bytes_floor: Cell<u64>,
+    valid_through: Cell<usize>,
     seed_for_test: u64,
     clear_sequence: u64,
 }
@@ -423,24 +475,14 @@ where
 
     fn from_map(map: HashMap<K, V, SeedableRandomState>, source_capacity: usize) -> Self {
         let used = map.len();
-        let mut source_map = SourceMapModel::with_capacity(source_capacity);
-        for key in map.keys() {
-            source_map.insert_hash(source_hash(0, key));
-        }
-        let group_size =
-            u64::try_from(map_type::<K, V>().group_size).expect("map group size must fit u64");
-        let bytes = source_map.size(group_size);
+        let (geometry, spare) = MapGeometry::measure(source_capacity, map.keys(), 0);
+        let usage = MapMemoryUsage::from_geometry::<K, V>(geometry, used);
         Self {
             map,
-            group_size,
-            next_checkpoint: if used <= SOURCE_GROUP_SLOTS {
-                SOURCE_GROUP_SLOTS * 2
-            } else {
-                used + used.min(MAX_TABLE_CAPACITY)
-            },
-            bytes,
+            real_bytes_floor: Cell::new(usage.bytes()),
+            valid_through: Cell::new(used + spare),
+            usage,
             source_capacity,
-            real_bytes_floor: Cell::new(bytes),
             seed_for_test: 0,
             clear_sequence: 0,
         }
@@ -449,7 +491,7 @@ where
     /// Replaces the map and returns its initial source memory size.
     pub fn init(&mut self, map: HashMap<K, V, SeedableRandomState>) -> i64 {
         *self = Self::from_map(map, 0);
-        i64::try_from(self.bytes).expect("map size must fit i64")
+        i64::try_from(self.usage.bytes()).expect("map size must fit i64")
     }
 
     /// Returns the number of elements.
@@ -478,15 +520,25 @@ where
     }
 
     /// Gets a value.
-    pub fn get(&self, key: &K) -> Option<&V> {
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         self.map.get(key)
     }
 
     /// Removes a value through the source map field.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let removed = self.map.remove(key);
-        if removed.is_some() && self.map.is_empty() {
-            self.seed_for_test = self.seed_for_test.wrapping_add(1);
+        if removed.is_some() {
+            // Freed space may be in a different table from the next insert.
+            // A falling len must not give us credit for another insertion.
+            let limit = self.valid_through.get_mut();
+            *limit = limit.saturating_sub(1);
+            if self.map.is_empty() {
+                self.seed_for_test = self.seed_for_test.wrapping_add(1);
+            }
         }
         removed
     }
@@ -499,39 +551,48 @@ where
     /// Returns the current accounted map bytes.
     #[must_use]
     pub const fn bytes(&self) -> u64 {
-        self.bytes
+        self.usage.bytes()
     }
 
     /// Returns the current map header plus table allocation.
     pub fn real_bytes(&self) -> u64 {
-        let mut source_map = SourceMapModel::with_capacity(self.source_capacity);
-        for key in self.map.keys() {
-            source_map.insert_hash(source_hash(self.seed_for_test, key));
+        let used = self.map.len();
+        let floor = self.real_bytes_floor.get();
+        if used <= self.valid_through.get() {
+            return floor;
         }
-        let bytes = self
-            .real_bytes_floor
-            .get()
-            .max(source_map.size(self.group_size));
+        let (geometry, spare) =
+            MapGeometry::measure(self.source_capacity, self.map.keys(), self.seed_for_test);
+        let bytes = floor.max(geometry.size(self.usage.group_size));
         self.real_bytes_floor.set(bytes);
+        self.valid_through.set(used + spare);
         bytes
     }
 
     /// Inserts or replaces a value and returns Go's checkpointed memory delta.
     pub fn set(&mut self, key: K, value: V) -> i64 {
         self.map.insert(key, value);
-        let used = self.map.len();
-        if used < self.next_checkpoint {
-            return 0;
-        }
+        self.usage.after_insert(self.map.len())
+    }
 
-        let old_bytes = self.bytes;
-        self.bytes = self.bytes.max(approx_size(
-            self.group_size,
-            u64::try_from(used).expect("map length must fit u64"),
-        ));
-        self.next_checkpoint = used + used.min(MAX_TABLE_CAPACITY);
-        i64::try_from(self.bytes).expect("map size must fit i64")
-            - i64::try_from(old_bytes).expect("map size must fit i64")
+    /// Inserts using a key borrowed from the value and owns that key only on a miss.
+    pub fn set_with_borrowed_key<Q>(&mut self, value: V, key_of: impl FnOnce(&V) -> &Q) -> i64
+    where
+        K: Borrow<Q> + for<'a> From<&'a Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let key = key_of(&value);
+        let hash = self.map.hasher().hash_one(key);
+        match self.map.raw_entry_mut().from_key_hashed_nocheck(hash, key) {
+            RawEntryMut::Occupied(mut entry) => {
+                *entry.get_mut() = value;
+                0
+            }
+            RawEntryMut::Vacant(entry) => {
+                entry.insert_hashed_nocheck(hash, K::from(key), value);
+                self.usage.after_insert(self.map.len())
+            }
+        }
     }
 
     /// Inserts or replaces a value and reports allocation delta and insertion.
@@ -546,6 +607,7 @@ where
         let _ = self.real_bytes();
         let capacity = self.map.capacity();
         self.map = HashMap::with_capacity_and_hasher(capacity, SeedableRandomState::default());
+        self.valid_through.set(0);
         self.clear_sequence = self.clear_sequence.wrapping_add(1);
         self.seed_for_test = self.seed_for_test.wrapping_add(1);
     }
@@ -607,6 +669,74 @@ mod tests {
     impl MapValueLayout for ComplexBits {
         const SOURCE_SIZE: usize = 16;
         const SOURCE_ALIGN: usize = 8;
+    }
+
+    #[test]
+    fn reservation_rounds_each_swiss_table_after_division() {
+        // From Go make(map[uint64]uint64, hint) and MemAwareMap.RealBytes.
+        for (hint, bytes) in [(896, 17_496), (897, 17_536), (898, 34_944)] {
+            let map = MemAwareMap::<u64, u64>::new(hint);
+            assert_eq!(map.bytes(), bytes, "hint {hint}");
+            assert_eq!(map.real_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    fn real_bytes_rechecks_prefixes_after_replacing_a_removed_key() {
+        // Fill one four-bit prefix, with keys on both sides of its next split.
+        let mut clustered = (0u64..).filter(|key| source_hash(0, key) >> 60 == 0);
+        let mut map = MemAwareMap::<u64, u64>::new(0);
+        for key in clustered.by_ref().take(TABLE_LOAD) {
+            map.set(key, 1);
+        }
+        let other = (0u64..).find(|key| source_hash(0, key) >> 63 == 1).unwrap();
+        map.set(other, 1);
+        let size = |directory, tables| {
+            MapGeometry {
+                directory,
+                tables,
+                groups: tables * SOURCE_MAX_GROUPS_PER_TABLE,
+            }
+            .size(map_type::<u64, u64>().group_size as u64)
+        };
+        assert_eq!(map.real_bytes(), size(2, 2));
+        assert_eq!(map.remove(&other), Some(1));
+        map.set(clustered.next().unwrap(), 2);
+        assert_eq!(map.len(), TABLE_LOAD + 1);
+        assert_eq!(map.real_bytes(), size(32, 6));
+        let wrap = to_swiss_map(&map.map);
+        assert_eq!(wrap.cap(), (6 * MAX_TABLE_CAPACITY) as u64);
+        assert_eq!(wrap.size(), size(32, 6));
+        map.clear();
+        map.mock_seed_for_test();
+        assert_eq!(map.real_bytes(), size(32, 6));
+    }
+
+    #[test]
+    fn repeated_edits_can_fill_a_different_table_at_the_same_count() {
+        let mut map = MemAwareMap::<u64, u64>::new(0);
+        let mut left = (0u64..).filter(|key| source_hash(0, key) >> 63 == 0);
+        let right: Vec<_> = (0u64..)
+            .filter(|key| source_hash(0, key) >> 63 == 1)
+            .take(600)
+            .collect();
+        for key in left.by_ref().take(600).chain(right.iter().copied()) {
+            map.set(key, key);
+        }
+        let group_size = map_type::<u64, u64>().group_size as u64;
+        let mut floor = map.real_bytes();
+        let start = floor;
+        for (i, old) in right.into_iter().enumerate() {
+            map.remove(&old);
+            let key = left.next().unwrap();
+            map.set(key, key);
+            if i % 11 == 0 || i == 599 {
+                let (current, _) = MapGeometry::measure(0, map.map.keys(), 0);
+                floor = floor.max(current.size(group_size));
+                assert_eq!(map.real_bytes(), floor);
+            }
+        }
+        assert!(floor > start);
     }
 
     #[test]
@@ -706,7 +836,7 @@ mod tests {
                 );
                 assert!(
                     approx_size(
-                        aware.group_size,
+                        aware.usage.group_size,
                         u64::try_from(aware.len()).expect("map length must fit u64")
                     ) >= expected_minimum
                 );

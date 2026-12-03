@@ -8,6 +8,9 @@
 
 //! Transcreation of pinned `zap_benchmark_test.go::BenchmarkLog`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;

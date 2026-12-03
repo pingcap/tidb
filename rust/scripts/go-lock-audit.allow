@@ -1,0 +1,37 @@
+# go-lock-audit --check allowlist: GO_PLAIN fields (a Rust lock where the Go field is plain).
+# One `Struct.field  why` per line. Remove a line when its lock goes; add one only with a reason
+# (a register row, or the Go lock the audit misses: sync.Map, a struct-level mutex).
+
+ApplyCache.cache  Go ApplyCache.lock (syncutil.Mutex) guards cache, as its comment says
+BrieQueue.last_clear_time  Go globalBRIEQueue.clearTask runs from any session without a lock (a race in Go); Rust locks it
+BrieQueue.tasks  Go sync.Map: a lock in Go too
+BrieQueueItem.info  Go shares *brieTaskInfo between the BRIE goroutine and SHOW BACKUPS without a lock (a race in Go); Rust locks it
+Cluster.delay_events  Go Cluster.delayMu
+CompressionEstimator.ratio  Go sync.Map: a lock in Go too
+CompressionEstimator.records  Go compressionEstimator.mu
+CorrelatedColumn.data  Go *types.Datum: Go hands it to one goroutine at a time; safe Rust needs a Sync cell (uncontended); an unsafe cell needs the same atomic check to stay sound
+DomainMap.domains  Go domainMap.mu
+EntryMap.context_cache  Go sync.Map: a lock in Go too
+EntryMapShard.entries  Go entryMapShard embeds sync.RWMutex
+GcStatesManagerSimulator.keyspace_gc_states  Go gcStatesManagerSimulator.mu
+Latches.slots  Go latches.locks[256]
+Manager.waiting_queues  Go lockwaiter Manager.mu
+MemArbitrator.mu  Go mu struct{sync.Mutex; ...}
+MinMaxRecomputeSingleRowWorker.exec  Go Workers[workerIdx].Exec inside metadata the workers share: Go hands it to one goroutine at a time; safe Rust needs a Sync cell (uncontended); an unsafe cell needs the same atomic check to stay sound
+MockGlobalAccessor.vals  Go mock of the shared GlobalVarAccessor, safe only in single-goroutine tests; the Rust trait object is Sync
+MppTaskHandler.err  Go writes Err from the dispatch goroutine and reads it from others without a lock (a race in Go); Rust locks it
+MppTaskHandler.tunnel_set  Go MPPTaskHandler.tunnelSetLock
+MppTaskHandlerMap.task_handlers  Go MPPTaskHandlerMap.mu
+ParallelNestedLoopApplyExec.worker_wg  Go sync.WaitGroup over the worker handles
+QueryCopStoreLimiter.stores  Go sync.Map: a lock in Go too
+Queue.waiters  Go: queue is touched only under lockwaiter Manager.mu
+RootPoolEntry.arbitrator_mu  Go guards it with the round's execMu; safe Rust needs a cell per entry, uncontended (only the round, holding exec_mu, takes it)
+RootPoolEntry.task_mu  Go: protected by the arbitrator's tasks mutex
+RuntimeStatsWithConcurrencyInfo.concurrency  Go embedded sync.Mutex ("protect concurrency")
+SchemaCoordinator.sessions  Go schemaCoordinator.mu (sync.RWMutex)
+Session.builtin_function_usage  Go functionUsageMu (syncutil.RWMutex)
+SqlKiller.finish  Go FinishFuncLock
+StmtCopRuntimeStats.tiflash_network_stats  Go: merged under RuntimeStatsColl.mu (RecordCopStats)
+TableDeltaMap.delta  Go TransactionContext.tdmLock
+TidbGlue.info  Go shares *brieTaskInfo between the BRIE goroutine and SHOW BACKUPS without a lock (a race in Go); Rust locks it
+UnionExec.max_opened_child_id  Go mu struct{*syncutil.Mutex; maxOpenedChildID}

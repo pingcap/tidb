@@ -460,10 +460,10 @@ pub trait MppWarningSink: PushDownWarningSink {
     /// Raises one source-shaped MPP refusal warning when enforcement is on.
     fn raise_mpp_warning(&self, message: &str);
 
-    /// Go `StmtCtx.SetHintWarning`: a planner `ErrInternal` hint warning.
+    /// Go `StatementContext.SetHintWarning`: a planner `ErrInternal` hint warning.
     fn set_hint_warning(&self, message: &str);
 
-    /// Go `StmtCtx.AppendWarning(errors.NewNoStackErrorf(message))`: a plain
+    /// Go `StatementContext.AppendWarning(errors.NewNoStackErrorf(message))`: a plain
     /// warning, which reports as `ErrUnknown`.
     fn append_warning(&self, message: &str);
 

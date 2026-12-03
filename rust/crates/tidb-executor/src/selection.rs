@@ -152,7 +152,7 @@ impl<C: Columns> SelectionExec<C> {
     fn release_child_chunk(&mut self) {
         self.child_chunk = None;
         self.selected.clear();
-        self.tracker.replace_bytes_used(0);
+        let _ = self.tracker.replace_bytes_used(0);
     }
 }
 
@@ -263,7 +263,7 @@ impl<C: Columns + Send> SelectionExec<C> {
     pub(crate) fn open_self(&mut self) -> Result<(), ExecError> {
         self.release_child_chunk();
         let child_chunk = self.child.new_chunk();
-        self.tracker.replace_bytes_used(child_chunk.memory_usage());
+        self.tracker.replace_bytes_used(child_chunk.memory_usage())?;
         self.child_chunk = Some(child_chunk);
         self.input_row = 0;
         self.selected.clear();
@@ -284,8 +284,20 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
     fn open(&mut self) -> Result<(), ExecError> {
         self.release_child_chunk();
         self.child.open()?;
+        let mut injected = Ok(());
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/mockSelectionExecBaseExecutorOpenReturnedError",
+            |value| {
+                if value.bool() {
+                    injected = Err(ExecError::internal(
+                        "mock SelectionExec.baseExecutor.Open returned error",
+                    ));
+                }
+            },
+        );
+        injected?;
         let child_chunk = self.child.new_chunk();
-        self.tracker.replace_bytes_used(child_chunk.memory_usage());
+        self.tracker.replace_bytes_used(child_chunk.memory_usage())?;
         self.child_chunk = Some(child_chunk);
         self.input_row = 0;
         self.selected.clear();
@@ -295,8 +307,9 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.grow_and_reset(self.max_chunk_size());
         // Go keeps no end-of-input state: a call after the child ran dry
-        // asks the child again, which answers empty again.
-        self.memory.check()?;
+        // asks the child again, which answers empty again. The kill check
+        // before the call is `exec.Next`'s; the ones below stand for Go's
+        // `memTracker.Consume`, which panics on a kill signal.
         if self.batched {
             loop {
                 while self.input_row < self.selected.len() {
@@ -320,7 +333,7 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
                     .expect("selection child chunk exists while open");
                 let before = child_chunk.memory_usage();
                 let result = self.child.next(child_chunk);
-                self.tracker.consume(child_chunk.memory_usage() - before);
+                self.tracker.consume(child_chunk.memory_usage() - before)?;
                 result?;
                 self.memory.check()?;
                 if child_chunk.num_rows() == 0 {
@@ -359,7 +372,7 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
                 .expect("selection child chunk exists while open");
             let before = child_chunk.memory_usage();
             let result = self.child.next(child_chunk);
-            self.tracker.consume(child_chunk.memory_usage() - before);
+            self.tracker.consume(child_chunk.memory_usage() - before)?;
             result?;
             self.memory.check()?;
             self.input_row = 0;

@@ -115,13 +115,15 @@ impl tidb_sessionctx::TxnPlanAdvisor for OptimisticPlanAdvisor {
         &self,
         plan: &dyn std::any::Any,
         _insert_replace_or_on_duplicate: bool,
-    ) -> Option<bool> {
+    ) -> bool {
         // `p.isTidbSnapshotEnabled()` / `p.isBeginStmtWithStaleRead()`: no
         // advisor is published for those statements.
         if self.optimize_with_max_ts.load(Ordering::Relaxed) {
-            return None;
+            return false;
         }
-        let plan = plan.downcast_ref::<PhysicalPlan>()?;
+        let Some(plan) = plan.downcast_ref::<PhysicalPlan>() else {
+            return false;
+        };
         if is_point_get_with_pk_or_unique_key_by_auto_commit(self.auto_commit_txn, plan)
             // A refusal is Go's `p.txn != nil`: the transaction has already
             // been activated, so its start ts has already been used.
@@ -132,7 +134,7 @@ impl tidb_sessionctx::TxnPlanAdvisor for OptimisticPlanAdvisor {
         {
             self.optimize_with_max_ts.store(true, Ordering::Relaxed);
         }
-        None
+        false
     }
 
     fn optimize_with_max_ts(&self) -> bool {

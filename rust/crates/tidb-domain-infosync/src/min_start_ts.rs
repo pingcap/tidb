@@ -27,7 +27,7 @@ use tidb_sessmgr::processinfo::ProcessInfo;
 /// contributes its `CurTxnStartTS` and the `StartTS` of every cursor its
 /// `CursorTracker` holds open. Go folds each candidate into `minStartTS` when
 /// it is above `startTSLowerLimit` and below the running minimum;
-/// `tidb_txnkv::report_min_start_ts` applies that same fold to the list this
+/// `tidb_kv::report_min_start_ts` applies that same fold to the list this
 /// returns.
 #[must_use]
 pub fn process_list_min_start_ts_candidates(pl: &[Arc<ProcessInfo>]) -> Vec<u64> {
@@ -66,16 +66,16 @@ pub fn min_start_ts(
     current_ver: u64,
     gc_max_wait_time: u64,
     info_cache: &dyn InfoschemaMinTs,
-    inner: &tidb_txnkv::InnerTxnStartTsBox,
+    inner: &tidb_kv::InnerTxnStartTsBox,
 ) -> u64 {
     let now = tikv_client::oracle::get_time_from_ts(current_ver);
     active.extend(process_list_min_start_ts_candidates(pl));
     for inner_ts in inner_session_start_ts_list {
-        let _ = tidb_txnkv::print_long_time_internal_txn(now, *inner_ts, false);
+        let _ = tidb_kv::print_long_time_internal_txn(now, *inner_ts, false);
         active.push(*inner_ts);
     }
     active.push(info_cache.get_and_reset_recent_info_schema_ts(current_ver));
-    tidb_txnkv::report_min_start_ts(current_ver, gc_max_wait_time, active, inner)
+    tidb_kv::report_min_start_ts(current_ver, gc_max_wait_time, active, inner)
 }
 
 #[cfg(test)]
@@ -107,9 +107,9 @@ mod tests {
             start_ts: initial_start_ts,
         });
         let pl = vec![process(second_start_ts, false, Some(tracker.clone()))];
-        let inner = tidb_txnkv::InnerTxnStartTsBox::new();
+        let inner = tidb_kv::InnerTxnStartTsBox::new();
         let report = |pl: &[Arc<ProcessInfo>]| {
-            tidb_txnkv::report_min_start_ts(
+            tidb_kv::report_min_start_ts(
                 now,
                 86_400,
                 process_list_min_start_ts_candidates(pl),
@@ -139,7 +139,7 @@ mod tests {
         let second = tikv_client::oracle::compose_ts(1_700_000_030_000, 9);
         let third = tikv_client::oracle::compose_ts(1_700_000_060_000, 0);
         let cache = RecentMinTs(std::sync::atomic::AtomicU64::new(0));
-        let inner = tidb_txnkv::InnerTxnStartTsBox::new();
+        let inner = tidb_kv::InnerTxnStartTsBox::new();
         let report = |version: u64, active: Vec<u64>| min_start_ts(&[], &[], active, version, 86_400, &cache, &inner);
         // `oracle.GoTimeToTS(now)`: the logical bits are gone.
         assert_eq!(report(first, Vec::new()), tikv_client::oracle::compose_ts(1_700_000_000_000, 0));

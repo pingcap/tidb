@@ -28,6 +28,10 @@
 //!
 //! Remote server-ID-routed KILL remains a separate integration obligation.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;

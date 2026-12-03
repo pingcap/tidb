@@ -18,6 +18,10 @@
 //! Not ported yet, with the callers that need them: the object-store
 //! adapters.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod status;
 
 pub use status::*;

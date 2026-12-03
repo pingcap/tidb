@@ -37,8 +37,8 @@ use crate::test_util::MockPdClient;
 #[derive(Debug)]
 pub(crate) struct NoKvClient;
 
-impl tidb_txnkv::Client for NoKvClient {
-    fn send(&self, _: &tidb_txnkv::TransportRequest) -> Box<dyn tidb_txnkv::Response + Send> {
+impl tidb_kv::Client for NoKvClient {
+    fn send(&self, _: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         panic!("the test must not scan")
     }
     fn is_request_type_supported(&self, _: i64, _: i64) -> bool {

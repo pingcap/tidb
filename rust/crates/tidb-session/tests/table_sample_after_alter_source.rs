@@ -20,6 +20,8 @@ use crate::support::testkit::TestKit;
 
 /// Go `createSampleTestkit` (`pkg/executor/sample_test.go:33`).
 fn create_sample_testkit() -> TestKit {
+    // Go `atomic.StoreUint32(&ddl.EnableSplitTableRegion, 1)`.
+    tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
     let mut tk = TestKit::new();
     tk.must_exec("drop database if exists test_table_sample");
     tk.must_exec("create database test_table_sample");

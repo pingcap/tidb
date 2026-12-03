@@ -14,3 +14,6 @@ workspace = true
 tidb-errctx = { path = "../tidb-errctx" }
 tidb-context = { path = "../tidb-context" }
 tidb-datatype = { path = "../tidb-datatype" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

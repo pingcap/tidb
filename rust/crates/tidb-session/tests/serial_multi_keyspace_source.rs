@@ -724,6 +724,55 @@ fn a_multi_keyspace_node_leaves_pd_and_tiflash_progress_alone_after_a_cutover() 
     tidb_domain_affinity::init_manager(None);
 }
 
+/// PD names a table's affinity groups by its bare table ID, which another
+/// tenant on a multi-keyspace node may also use: a DDL job there makes no
+/// affinity call (design §10 phase 2). A step that would create or replace a
+/// group is refused with 1235 and leaves the table as it was; one that only
+/// drops them skips PD. A single-keyspace node creates the groups.
+#[test]
+fn a_multi_keyspace_node_makes_no_affinity_call() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), false);
+    let store = MockStoreDomain::create().unwrap();
+    let mut session = store.new_session().unwrap();
+    session.run("use test").unwrap();
+    let affinity = std::sync::Arc::new(CountingAffinity::default());
+    tidb_domain_affinity::init_manager(Some(affinity.clone()));
+    for sql in [
+        "create table kept (a int) affinity = 'table'",
+        "create table dropped (a int) affinity = 'table'",
+        "insert into kept values (1)",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    let calls = affinity.calls();
+    assert!(calls > 0, "a single-keyspace node creates the groups");
+
+    tidb_keyspace::set_multi_keyspace_mode(true);
+    let id = physical_id(&mut session, "kept", None);
+    for sql in [
+        "create table refused (a int) affinity = 'table'",
+        "alter table kept affinity = ''",
+        "truncate table kept",
+    ] {
+        let (code, message) = refusal(&mut session, sql).unwrap_or_else(|| panic!("{sql} ran"));
+        assert_eq!(code, 1235, "{sql}: {message}");
+        assert!(message.ends_with("AFFINITY on a multi-keyspace node'"), "{sql}: {message}");
+    }
+    assert_eq!(refusal(&mut session, "drop table dropped"), None);
+    assert_eq!(physical_id(&mut session, "kept", None), id);
+    assert_eq!(row_text(session.run("select a from kept")), [["1"]]);
+    assert_eq!(row_text(session.run("show tables")), [["kept"]]);
+    assert_eq!(row_text(session.run("select count(*) from mysql.tidb_ddl_job")), [["0"]]);
+    assert_eq!(affinity.calls(), calls, "no affinity call in multi-keyspace mode");
+
+    tidb_keyspace::set_multi_keyspace_mode(false);
+    tidb_domain_affinity::init_manager(None);
+}
+
 /// An ADD PARTITION of a table with an available TiFlash replica, saved in
 /// its REPLICA_ONLY state by a single-keyspace node, would check the new
 /// partitions' replication in PD and write their progress into the

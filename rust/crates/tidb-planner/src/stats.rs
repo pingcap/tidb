@@ -197,14 +197,6 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                         .iter()
                         .map(|col| col.unique_id)
                         .collect();
-                    let resolve = |unique_id: i64| {
-                        let position = schema_ids.iter().position(|id| *id == unique_id)?;
-                        let column = op.columns.get(position)?;
-                        Some(tidb_planner_property::stats_info::PseudoColumn {
-                            lower_name: column.read().name.lowercase().to_owned(),
-                            unique_key_flag: false,
-                        })
-                    };
                     let evaluate = tidb_ranger::points::StatementRangerEvaluator(env.eval_context);
                     let derivation = crate::access_path::AccessPathDerivationContext {
                         opt_prefix_index_single_scan: env.opt_prefix_index_single_scan,
@@ -222,6 +214,17 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                             .rule_context
                             .and_then(|context| context.derive_stats_sink)
                             .map(|sink| sink as _),
+                    };
+                    // Go `deriveStats4DataSource`: `fillIndexPath` for every
+                    // index path before `deriveStatsByFilter`.
+                    crate::access_path::ordinary::fill_index_paths(op, &derivation)?;
+                    let resolve = |unique_id: i64| {
+                        let position = schema_ids.iter().position(|id| *id == unique_id)?;
+                        let column = op.columns.get(position)?;
+                        Some(tidb_planner_property::stats_info::PseudoColumn {
+                            lower_name: column.read().name.lowercase().to_owned(),
+                            unique_key_flag: false,
+                        })
                     };
                     let filled_paths = op.derive_stats_filled_paths();
                     // Go `deriveStatsByFilter`'s `Selectivity` reports the
@@ -301,6 +304,11 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                     .and_then(|context| context.derive_stats_sink)
                     .map(|sink| sink as _),
             };
+            // Statistics the executor installed stood in for
+            // `deriveStatsByFilter`, so its `fillIndexPath` loop runs here.
+            if source_had_stats {
+                crate::access_path::ordinary::fill_index_paths(op, &derivation)?;
+            }
             // Go `derivePathStatsAndTryHeuristics`: the heuristic-pruned
             // paths become `ds.PossibleAccessPaths`.
             let derived = derive_path_stats_and_try_heuristics(op, &derivation, env).and_then(|()| {
@@ -621,7 +629,7 @@ mod analyzed_filter_selectivity_tests {
                 ndv: 10,
                 lower_bound: Datum::Int(1),
                 upper_bound: Datum::Int(10),
-            }],
+            }].into(),
             ..Histogram::default()
         };
         let column_stats = std::sync::Arc::new(tidb_stats::column::Column {
@@ -799,7 +807,7 @@ mod analyzed_filter_selectivity_tests {
                 ndv: 10,
                 lower_bound: Datum::Int(1),
                 upper_bound: Datum::Int(10),
-            }],
+            }].into(),
             ..Histogram::default()
         };
         let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 1_000, 2_000, [(unique_id, tidb_stats::column::Column {
@@ -871,7 +879,7 @@ mod analyzed_filter_selectivity_tests {
                 ndv: 10,
                 lower_bound: Datum::Int(1),
                 upper_bound: Datum::Int(1),
-            }],
+            }].into(),
             ..Histogram::default()
         };
         let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 300_000, 0, [(unique_id, tidb_stats::column::Column {
@@ -941,7 +949,7 @@ mod analyzed_filter_selectivity_tests {
                     lower_bound: Datum::Int(3),
                     upper_bound: Datum::Int(10),
                 },
-            ],
+            ].into(),
             ..Histogram::default()
         };
         let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 1_000, 0, [(unique_id, tidb_stats::column::Column {
@@ -1037,7 +1045,7 @@ mod analyzed_filter_selectivity_tests {
                     lower_bound: date(1996, 4, 1),
                     upper_bound: date(1996, 4, 9),
                 },
-            ],
+            ].into(),
             ..Histogram::default()
         };
         // The TopN rows Q15's window crosses (real lineitem values), so the
@@ -1152,7 +1160,7 @@ mod analyzed_filter_selectivity_tests {
                     lower_bound: Datum::Int(3),
                     upper_bound: Datum::Int(10),
                 },
-            ],
+            ].into(),
             ..Histogram::default()
         };
         let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 1_000, 0, [(unique_id, tidb_stats::column::Column {
@@ -1219,7 +1227,7 @@ mod analyzed_filter_selectivity_tests {
                     lower_bound: Datum::Bytes(b"red 002".to_vec()),
                     upper_bound: Datum::Bytes(b"red 101".to_vec()),
                 },
-            ],
+            ].into(),
             ..Histogram::default()
         };
         let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 128, 0, [(unique_id, tidb_stats::column::Column {

@@ -91,15 +91,16 @@ impl PartialWorkerSpillState {
     /// partition (`murmur3(key) % 256`), the mappers then cleared.
     pub(crate) fn spill_data_to_disk(&mut self, agg_funcs: &[Box<dyn AggFunc>], spill_helper: &ParallelHashAggSpillHelper, mem_tracker: &Arc<Tracker>) -> Result<(), ExecError> {
         if self.partial_results_map.is_empty() {
-            return Ok(());
+            return crate::agg_util::failpoint_error();
         }
         let n = self.partial_results_map.len();
         let result = self.spill_data_to_disk_impl(agg_funcs, spill_helper);
         // Clear the mappers: as many fresh ones as there were.
         self.partial_results_map = (0..n).map(|_| new_agg_partial_result_mapper()).collect();
-        mem_tracker.consume(-self.partial_results_map_mem);
+        mem_tracker.consume(-self.partial_results_map_mem)?;
         self.partial_results_map_mem = 0;
-        result
+        result?;
+        crate::agg_util::failpoint_error()
     }
 
     fn spill_data_to_disk_impl(&mut self, agg_funcs: &[Box<dyn AggFunc>], spill_helper: &ParallelHashAggSpillHelper) -> Result<(), ExecError> {
@@ -157,6 +158,25 @@ pub(crate) struct HashAggPartialWorker<C: Columns + Send + Sync + 'static> {
     /// Whether the chunk being processed still owes Go's deferred
     /// `inflightChunkSync.Done()`.
     pub(crate) holding_inflight: bool,
+    /// Go `idForTest`.
+    pub(crate) id_for_test: usize,
+}
+
+/// Go `intestBeforePartialWorkerRun`.
+fn intest_before_partial_worker_run() {
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/executor/aggregate/enableAggSpillIntest",
+        |value| {
+            if value.bool() {
+                let num = tidb_go_rand::int31n(100);
+                if num < 2 {
+                    panic!("Intest panic: partial worker is panicked before start");
+                } else if num < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        },
+    );
 }
 
 impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
@@ -191,6 +211,8 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
         self.holding_inflight = true;
         self.base.update_wait_time(wait_start);
 
+        self.intest_during_partial_worker_run();
+
         self.chk.swap_columns(&mut chk);
         let _ = self.give_back_ch.send(HashAggInput { chk, give_back_ch: self.input_ch_sender.clone() });
 
@@ -209,7 +231,50 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
 
         // The intermediate data is not empty if reaching here.
         *need_shuffle = true;
+
+        self.intest_during_partial_worker_run();
         true
+    }
+
+    /// Go `intestDuringPartialWorkerRun`.
+    fn intest_during_partial_worker_run(&self) {
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/aggregate/enableAggSpillIntest",
+            |value| {
+                if value.bool() {
+                    let num = tidb_go_rand::int31n(10000);
+                    if num < 3 {
+                        panic!("Intest panic: partial worker is panicked when running");
+                    } else if num < 6 {
+                        self.process_error(ExecError::internal(
+                            "Random fail is triggered in partial worker",
+                        ));
+                    } else if num < 9 {
+                        let consumed_mem = 500_000;
+                        let _ = self.base.mem_tracker.consume(consumed_mem);
+                        self.state().partial_results_map_mem += consumed_mem;
+                    }
+
+                    // Slow some partial workers.
+                    if self.id_for_test % 2 == 0 && num < 15 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            },
+        );
+
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/aggregate/slowSomePartialWorkers",
+            |value| {
+                if value.bool() {
+                    let num = tidb_go_rand::int31n(10000);
+                    // Slow some partial workers.
+                    if self.id_for_test % 2 == 0 && num < 10 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            },
+        );
     }
 
     /// Go `finalizeWorkerProcess`.
@@ -236,19 +301,22 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
         let mut has_error = false;
         let mut need_shuffle = false;
         let global_output_ch = self.global_output_ch.clone();
-        recover_hash_agg(&global_output_ch, || while self.fetch_chunk_and_process(&mut has_error, &mut need_shuffle) {});
+        recover_hash_agg(&global_output_ch, || {
+            intest_before_partial_worker_run();
+            while self.fetch_chunk_and_process(&mut has_error, &mut need_shuffle) {}
+        });
         if self.holding_inflight {
             self.holding_inflight = false;
             self.inflight_chunk_sync.done();
         }
         recover_hash_agg(&global_output_ch, || self.finalize_worker_process(need_shuffle, has_error));
-        self.base.mem_tracker.consume(-self.chk.memory_usage());
+        let _ = self.base.mem_tracker.consume(-self.chk.memory_usage());
         self.base.update_worker_time(start);
     }
 
     /// Go `getPartialResultsOfEachRow`: each row's group, allocating a new
     /// group's results in its final worker's mapper.
-    fn get_partial_results_of_each_row(&mut self, state: &mut PartialWorkerSpillState, final_concurrency: usize) -> Vec<(usize, GoString)> {
+    fn get_partial_results_of_each_row(&mut self, state: &mut PartialWorkerSpillState, final_concurrency: usize) -> Result<Vec<(usize, GoString)>, ExecError> {
         let num_rows = self.group_key_buf.len();
         let mut all_mem_delta = 0;
         let mut located = Vec::with_capacity(num_rows);
@@ -274,26 +342,27 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
             all_mem_delta += key_len;
             if delta > 0 {
                 state.partial_results_map_mem += delta;
-                self.base.mem_tracker.consume(delta);
+                self.base.mem_tracker.consume(delta)?;
             }
             located.push((final_worker_idx, key));
         }
         state.partial_results_map_mem += all_mem_delta;
-        self.base.mem_tracker.consume(all_mem_delta);
-        located
+        self.base.mem_tracker.consume(all_mem_delta)?;
+        Ok(located)
     }
 
     /// Go `updatePartialResult`.
     fn update_partial_result(&mut self, chk: &Chunk) -> Result<(), ExecError> {
         let mem_size = get_group_key_mem_usage(&self.group_key_buf);
         let result = get_group_key(&*self.ctx, chk, &mut self.group_key_buf, &self.group_by_items);
-        self.base.mem_tracker.consume(get_group_key_mem_usage(&self.group_key_buf) - mem_size);
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
+        self.base.mem_tracker.consume(get_group_key_mem_usage(&self.group_key_buf) - mem_size)?;
         result?;
 
         let state = Arc::clone(&self.state);
         let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let final_concurrency = state.partial_results_map.len();
-        let located = self.get_partial_results_of_each_row(&mut state, final_concurrency);
+        let located = self.get_partial_results_of_each_row(&mut state, final_concurrency)?;
         let mut all_mem_delta = 0;
         for (i, (final_worker_idx, key)) in located.iter().enumerate() {
             let rows = [chk.get_row(i)];
@@ -302,7 +371,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
                 all_mem_delta += af.update_partial_result(&*self.ctx, &rows, partial_result)?;
             }
         }
-        self.base.mem_tracker.consume(all_mem_delta);
+        self.base.mem_tracker.consume(all_mem_delta)?;
         state.partial_results_map_mem += all_mem_delta;
         Ok(())
     }

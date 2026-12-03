@@ -17,6 +17,10 @@
 //! the index entry's MVCC history under the session's redaction mode, and
 //! returned as Go's error.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
@@ -31,7 +35,7 @@ use tidb_model::index::IndexInfo;
 use tidb_model::table_info::TableInfo;
 use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
-use tidb_txnkv::Handle;
+use tidb_kv::Handle;
 use tikv_client::proto::kvrpcpb;
 
 /// Go `ErrAdminCheckInconsistent` returns for data inconsistency for admin

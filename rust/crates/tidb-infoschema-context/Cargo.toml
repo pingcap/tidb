@@ -11,3 +11,6 @@ description = "TiDB pkg/infoschema/context: the meta-only infoschema interface (
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

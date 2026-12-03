@@ -14,6 +14,9 @@
 
 //! Source-exact coverage for `pkg/tablecodec/rowindexcodec`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_tablecodec_rowindexcodec::{get_key_kind, KeyKind};
 
 #[test]

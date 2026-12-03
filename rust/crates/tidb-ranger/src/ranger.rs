@@ -48,12 +48,12 @@ fn valid_interval(low: &Point, high: &Point) -> Result<bool, PointBuilderError> 
     let mut l = tidb_codec::encode_key(std::slice::from_ref(&low.value))
         .map_err(|error| PointBuilderError::Unsupported(error.to_string()))?;
     if low.excl {
-        l = prefix_next(&l);
+        prefix_next(&mut l);
     }
     let mut r = tidb_codec::encode_key(std::slice::from_ref(&high.value))
         .map_err(|error| PointBuilderError::Unsupported(error.to_string()))?;
     if !high.excl {
-        r = prefix_next(&r);
+        prefix_next(&mut r);
     }
     Ok(l < r)
 }
@@ -136,6 +136,28 @@ fn estimate_mem_usage_for_points_to_ranges(range_points: &[Point]) -> i64 {
         + points_total_datum_size(range_points)
 }
 
+/// Go's second return of `points2Ranges` / `appendPoints2Ranges` /
+/// `points2TableRanges`: whether, and why, the ranges fell back. Go records
+/// the memory fallback (`RecordRangeFallback`) itself; an invalid TIMESTAMP
+/// endpoint is a semantic fallback and records nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeFallback {
+    /// The ranges are exact.
+    None,
+    /// The estimated memory exceeded `range_max_size`.
+    Memory,
+    /// A calendar-invalid date endpoint of a TIMESTAMP column.
+    InvalidTimestamp,
+}
+
+impl RangeFallback {
+    /// Go's boolean: the conditions remain as filters.
+    #[must_use]
+    pub fn fell_back(self) -> bool {
+        self != Self::None
+    }
+}
+
 /// Go `points2Ranges`: one column's points into ranges. The second return
 /// says the memory fallback fired and the FULL range came back instead.
 pub fn points_2_ranges(
@@ -144,7 +166,7 @@ pub fn points_2_ranges(
     range_max_size: i64,
     evaluator: &ExpressionEvaluator<'_>,
     skip_plan_cache_reason: &mut Option<String>,
-) -> Result<(Ranges, bool), PointBuilderError> {
+) -> Result<(Ranges, RangeFallback), PointBuilderError> {
     // Go `newFieldType` (`ranger.go:779`): the ranger never converts an
     // endpoint into the column's DECLARED length -- string/blob and float
     // targets are cloned with `types.UnspecifiedLength` first, so a fixed
@@ -177,14 +199,19 @@ pub fn points_2_ranges(
         new_tp
     };
     let has_not_null = new_tp.flags() & tidb_datatype::FieldTypeFlags::NOT_NULL != 0;
-    let range_points = convert_points_in_place(
+    let range_points = match convert_points_in_place(
         range_points,
         new_tp,
         has_not_null,
         false,
         evaluator,
         skip_plan_cache_reason,
-    )?;
+    ) {
+        Err(PointBuilderError::InvalidTimestampRange) => {
+            return Ok((super::points::full_range(), RangeFallback::InvalidTimestamp));
+        }
+        converted => converted?,
+    };
     if range_max_size > 0 && estimate_mem_usage_for_points_to_ranges(&range_points) > range_max_size
     {
         let full = if has_not_null {
@@ -192,22 +219,22 @@ pub fn points_2_ranges(
         } else {
             super::points::full_range()
         };
-        return Ok((full, true));
+        return Ok((full, RangeFallback::Memory));
     }
     let mut ranges = Ranges::with_capacity(range_points.len() / 2);
     let collator = new_tp.collation();
     let mut i = 0;
     while i + 1 < range_points.len() {
         ranges.push(Range {
-            low_val: vec![range_points[i].value.clone()],
+            low_val: vec![range_points[i].value.clone()].into(),
             low_exclude: range_points[i].excl,
-            high_val: vec![range_points[i + 1].value.clone()],
+            high_val: vec![range_points[i + 1].value.clone()].into(),
             high_exclude: range_points[i + 1].excl,
             collators: vec![collator],
         });
         i += 2;
     }
-    Ok((ranges, false))
+    Ok((ranges, RangeFallback::None))
 }
 
 /// Go `points2TableRanges`: nulls drop, sentinels become the concrete int
@@ -218,7 +245,7 @@ pub fn points_2_table_ranges(
     range_max_size: i64,
     evaluator: &ExpressionEvaluator<'_>,
     skip_plan_cache_reason: &mut Option<String>,
-) -> Result<(Ranges, bool), PointBuilderError> {
+) -> Result<(Ranges, RangeFallback), PointBuilderError> {
     let range_points = convert_points_in_place(
         range_points,
         new_tp,
@@ -229,22 +256,22 @@ pub fn points_2_table_ranges(
     )?;
     if range_max_size > 0 && estimate_mem_usage_for_points_to_ranges(&range_points) > range_max_size
     {
-        return Ok((super::points::full_int_range(new_tp.is_unsigned()), true));
+        return Ok((super::points::full_int_range(new_tp.is_unsigned()), RangeFallback::Memory));
     }
     let mut ranges = Ranges::with_capacity(range_points.len() / 2);
     let collator = new_tp.collation();
     let mut i = 0;
     while i + 1 < range_points.len() {
         ranges.push(Range {
-            low_val: vec![range_points[i].value.clone()],
+            low_val: vec![range_points[i].value.clone()].into(),
             low_exclude: range_points[i].excl,
-            high_val: vec![range_points[i + 1].value.clone()],
+            high_val: vec![range_points[i + 1].value.clone()].into(),
             high_exclude: range_points[i + 1].excl,
             collators: vec![collator],
         });
         i += 2;
     }
-    Ok((ranges, false))
+    Ok((ranges, RangeFallback::None))
 }
 
 /// Go `newFieldType`: the RANGE-BUILDING type — ints widen to LONGLONG (no
@@ -304,6 +331,113 @@ pub fn convert_string_ft_to_binary_collate(ft: &FieldType) -> FieldType {
 #[must_use]
 pub fn has_prefix(lengths: &[i64]) -> bool {
     lengths.iter().any(|l| *l != UNSPECIFIED_LENGTH)
+}
+
+/// Why [`intersect_sorted_ranges`] declined to intersect.
+#[derive(Debug)]
+pub enum IntersectRangesError {
+    /// Go `errors.New(...)`: an input breaks the sweep invariant.
+    Invalid(&'static str),
+    /// A bound comparison failed.
+    Compare(tidb_datatype::DatumValueError),
+    /// A bound could not be encoded.
+    Codec(tidb_codec::CodecError),
+}
+
+/// Go `IntersectSortedRanges` (master #72802): intersects sorted,
+/// non-overlapping index ranges in one O(N+M) sweep, coalescing adjacent
+/// results by the same encoded-key rule as [`union_ranges`]. `Ok((_, true))`
+/// reports that the output exceeded `range_max_size` (zero means unlimited);
+/// an unsorted or overlapping input is an error, and callers keep their
+/// original ranges.
+pub fn intersect_sorted_ranges(
+    left: &Ranges,
+    right: &Ranges,
+    range_max_size: i64,
+    merge_consecutive: bool,
+) -> Result<(Ranges, bool), IntersectRangesError> {
+    use super::types::{check_collators, compare_lexicographically};
+    use IntersectRangesError::{Codec, Compare, Invalid};
+    let wider = |a: &Range, b: &Range| {
+        if b.collators.len() > a.collators.len() {
+            b.collators.clone()
+        } else {
+            a.collators.clone()
+        }
+    };
+    // Check the sweep invariant before narrowing any range.
+    for ranges in [left, right] {
+        for pair in ranges.windows(2) {
+            let (prev, next) = (&pair[0], &pair[1]);
+            if !check_collators(prev, next, prev.low_val.len().min(next.low_val.len())) {
+                return Err(Invalid("incompatible range collators"));
+            }
+            let cmp = compare_lexicographically(
+                &prev.high_val,
+                &next.low_val,
+                &wider(prev, next),
+                prev.high_exclude,
+                next.low_exclude,
+                false,
+                true,
+            )
+            .map_err(Compare)?;
+            if cmp != std::cmp::Ordering::Less {
+                return Err(Invalid("intersection requires sorted, non-overlapping ranges"));
+            }
+        }
+    }
+    let mut intersection = Ranges::new();
+    let mut mem_usage = 0_i64;
+    let mut last_end: Vec<u8> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() && j < right.len() {
+        let (l, r) = (&left[i], &right[j]);
+        if !check_collators(l, r, l.low_val.len().min(r.low_val.len())) {
+            return Err(Invalid("incompatible range collators"));
+        }
+        let cmp = compare_lexicographically(
+            &l.high_val,
+            &r.high_val,
+            &wider(l, r),
+            l.high_exclude,
+            r.high_exclude,
+            false,
+            false,
+        )
+        .map_err(Compare)?;
+        let x = l.intersect_range(r).map_err(Compare)?;
+        // The interval ending first cannot intersect any later interval in
+        // the opposite input. Advancing both on equal ends bounds visits by
+        // N+M.
+        if cmp != std::cmp::Ordering::Greater {
+            i += 1;
+        }
+        if cmp != std::cmp::Ordering::Less {
+            j += 1;
+        }
+        let Some(x) = x else { continue };
+        mem_usage += x.mem_usage();
+        if range_max_size > 0 && mem_usage > range_max_size {
+            return Ok((Ranges::new(), true));
+        }
+        let (start, end) = x.encode().map_err(Codec)?;
+        // Intersections arrive in order: coalesce with the previous one.
+        if !intersection.is_empty()
+            && (last_end > start || (merge_consecutive && last_end == start))
+        {
+            if end > last_end {
+                let last = intersection.last_mut().expect("checked non-empty");
+                last.high_val = x.high_val;
+                last.high_exclude = x.high_exclude;
+                last_end = end;
+            }
+        } else {
+            intersection.push(x);
+            last_end = end;
+        }
+    }
+    Ok((intersection, false))
 }
 
 /// Go `UnionRanges`: sort by encoded start key and merge overlapping (or,
@@ -393,15 +527,18 @@ pub fn append_points_2_ranges(
     regard_null_as_point: bool,
     evaluator: &ExpressionEvaluator<'_>,
     skip_plan_cache_reason: &mut Option<String>,
-) -> Result<(Ranges, bool), PointBuilderError> {
-    let range_points = convert_points_in_place(
+) -> Result<(Ranges, RangeFallback), PointBuilderError> {
+    let range_points = match convert_points_in_place(
         range_points,
         new_tp,
         false,
         false,
         evaluator,
         skip_plan_cache_reason,
-    )?;
+    ) {
+        Err(PointBuilderError::InvalidTimestampRange) => return Ok((origin, RangeFallback::InvalidTimestamp)),
+        converted => converted?,
+    };
     if range_max_size > 0 {
         // Go `estimateMemUsageForAppendPoints2Ranges`.
         let len1 = origin.len() as i64;
@@ -413,7 +550,7 @@ pub fn append_points_2_ranges(
             + ranges_total_datum_size(&origin) * len2
             + points_total_datum_size(&range_points) * len1;
         if estimate > range_max_size {
-            return Ok((origin, true));
+            return Ok((origin, RangeFallback::Memory));
         }
     }
     let mut new_index_ranges = Ranges::new();
@@ -428,7 +565,7 @@ pub fn append_points_2_ranges(
             ));
         }
     }
-    Ok((new_index_ranges, false))
+    Ok((new_index_ranges, RangeFallback::None))
 }
 
 /// Go `AppendRanges2PointRanges`: the tail ranges appended to every point
@@ -535,8 +672,8 @@ fn build_column_range_impl<'a, E: std::borrow::Borrow<Expression>>(
             &mut skip_reason,
         )?
     };
-    if range_fallback {
-        // Go `RecordRangeFallback`: the conditions all REMAIN as filters.
+    if range_fallback.fell_back() {
+        // The conditions all REMAIN as filters.
         return Ok(ColumnRangeResult {
             ranges,
             access_conds: &[],
@@ -871,8 +1008,8 @@ mod tests {
     fn ranges_to_string_renders_composite_and_full_ranges() {
         let binary = tidb_charset::Collation::Binary;
         let composite = Range {
-            low_val: vec![Datum::Int(1), Datum::Int(2)],
-            high_val: vec![Datum::Int(1), Datum::Int(5)],
+            low_val: vec![Datum::Int(1), Datum::Int(2)].into(),
+            high_val: vec![Datum::Int(1), Datum::Int(5)].into(),
             collators: vec![binary, binary],
             low_exclude: false,
             high_exclude: true,
@@ -883,8 +1020,8 @@ mod tests {
         );
 
         let full = Range {
-            low_val: vec![Datum::Null],
-            high_val: vec![Datum::MaxValue],
+            low_val: vec![Datum::Null].into(),
+            high_val: vec![Datum::MaxValue].into(),
             collators: vec![binary],
             ..Range::default()
         };
@@ -895,8 +1032,8 @@ mod tests {
     fn ranges_to_string_rejects_malformed_composite_ranges() {
         let binary = tidb_charset::Collation::Binary;
         let mismatched = Range {
-            low_val: vec![Datum::Int(1)],
-            high_val: vec![],
+            low_val: vec![Datum::Int(1)].into(),
+            high_val: vec![].into(),
             collators: vec![binary],
             ..Range::default()
         };
@@ -906,8 +1043,8 @@ mod tests {
         );
 
         let unexpected = Range {
-            low_val: vec![Datum::Int(1), Datum::Int(2)],
-            high_val: vec![Datum::Int(3), Datum::Int(4)],
+            low_val: vec![Datum::Int(1), Datum::Int(2)].into(),
+            high_val: vec![Datum::Int(3), Datum::Int(4)].into(),
             collators: vec![binary, binary],
             ..Range::default()
         };
@@ -958,11 +1095,222 @@ mod tests {
 
     /// `UnionRanges` merges by encoded-key order: overlapping merges
     /// always, touching merges only with `merge_consecutive`.
+    fn ranges_text(ranges: &Ranges) -> String {
+        ranges.iter().map(Range::to_display_string).collect::<Vec<_>>().join(" ")
+    }
+
+    fn binary(n: usize) -> Vec<tidb_charset::Collation> {
+        vec![tidb_charset::Collation::Binary; n]
+    }
+
+    fn point(bound: Vec<Datum>) -> Range {
+        Range { low_val: bound.clone().into(), high_val: bound.clone().into(), collators: binary(bound.len()), low_exclude: false, high_exclude: false }
+    }
+
+    /// Go master `TestIntersectionSubset` "nullable suffix" (#72802): a
+    /// one-column prefix bound equal to a point's first column intersects
+    /// to the point when closed and to nothing when open, either way round.
+    #[test]
+    fn intersect_range_with_a_nullable_suffix() {
+        let point = point(vec![Datum::Int(1), Datum::Null]);
+        for exclude in [false, true] {
+            for lower in [false, true] {
+                let mut prefix = Range {
+                    low_val: vec![Datum::Int(0)].into(),
+                    high_val: vec![Datum::Int(2)].into(),
+                    collators: binary(1),
+                    low_exclude: false,
+                    high_exclude: false,
+                };
+                if lower {
+                    prefix.low_val[0] = Datum::Int(1);
+                    prefix.low_exclude = exclude;
+                } else {
+                    prefix.high_val[0] = Datum::Int(1);
+                    prefix.high_exclude = exclude;
+                }
+                for reverse in [false, true] {
+                    let (left, right) = if reverse { (&point, &prefix) } else { (&prefix, &point) };
+                    let got = left.intersect_range(right).unwrap();
+                    if exclude {
+                        assert!(got.is_none(), "{exclude} {lower} {reverse}");
+                    } else {
+                        assert_eq!(got.unwrap().to_display_string(), point.to_display_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Go master `TestIntersectSortedRanges` (#72802): the sweep against
+    /// pairwise intersection, index-order edge cases and invalid inputs.
+    #[test]
+    fn intersect_sorted_ranges() {
+        // ENUM and SET bounds follow their numeric index order, not names.
+        for values in [
+            vec![
+                Datum::Enum(tidb_datatype::MysqlEnum::new("a", 1), tidb_charset::Collation::Binary),
+                Datum::Enum(tidb_datatype::MysqlEnum::new("z", 2), tidb_charset::Collation::Binary),
+                Datum::Enum(tidb_datatype::MysqlEnum::new("b", 3), tidb_charset::Collation::Binary),
+            ],
+            vec![
+                Datum::Set(tidb_datatype::MysqlSet::new("a", 1), tidb_charset::Collation::Binary),
+                Datum::Set(tidb_datatype::MysqlSet::new("z", 2), tidb_charset::Collation::Binary),
+                Datum::Set(tidb_datatype::MysqlSet::new("a,z", 3), tidb_charset::Collation::Binary),
+            ],
+        ] {
+            let bound = |v: &Datum| vec![Datum::Int(0), v.clone()];
+            let wide = Range {
+                low_val: bound(&values[0]).into(),
+                high_val: bound(&values[2]).into(),
+                collators: binary(2),
+                low_exclude: false,
+                high_exclude: false,
+            };
+            let points: Ranges = values.iter().map(|v| point(bound(v))).collect();
+            for reverse in [false, true] {
+                for right in [points[1..2].to_vec(), points.clone()] {
+                    let want = ranges_text(&right);
+                    let mut left = vec![wide.clone()];
+                    let mut right = right;
+                    if reverse {
+                        std::mem::swap(&mut left, &mut right);
+                    }
+                    let (got, fallback) = super::intersect_sorted_ranges(&left, &right, 0, false).unwrap();
+                    assert!(!fallback);
+                    assert_eq!(ranges_text(&got), want);
+                }
+            }
+        }
+
+        // BIT bounds follow their numeric order whatever the literal width.
+        for mysql_bit in [false, true] {
+            for width in [None, Some(2), Some(8)] {
+                let bit = |value: u64| {
+                    let literal = tidb_datatype::BinaryLiteral::from_uint(
+                        value,
+                        width.map(|w: u8| tidb_datatype::BinaryLiteralWidth::try_from(w).unwrap()),
+                    );
+                    if mysql_bit { Datum::Bit(literal) } else { Datum::BinaryLiteral(literal) }
+                };
+                let bound = |d: Datum| vec![Datum::Int(1), d];
+                let wide = vec![Range {
+                    low_val: bound(Datum::MinNotNull).into(),
+                    high_val: bound(bit(512)).into(),
+                    collators: binary(2),
+                    low_exclude: false,
+                    high_exclude: true,
+                }];
+                let points: Ranges = [255, 256, 511, 512].into_iter().map(|v| point(bound(bit(v)))).collect();
+                for reverse in [false, true] {
+                    let (left, right) = if reverse { (&points, &wide) } else { (&wide, &points) };
+                    let (got, fallback) = super::intersect_sorted_ranges(left, right, 0, false).unwrap();
+                    assert!(!fallback);
+                    assert_eq!(ranges_text(&got), ranges_text(&points[..3].to_vec()));
+                }
+            }
+        }
+
+        // An overflowing BIT literal is refused, as codec.EncodeKey refuses it.
+        for mysql_bit in [false, true] {
+            for overflow in [false, true] {
+                let mut bytes = vec![0, 0, 0, 0, 0, 0, 0, 0, 255];
+                if overflow {
+                    bytes[0] = 1;
+                }
+                let literal = tidb_datatype::BinaryLiteral::from(bytes);
+                let datum = if mysql_bit { Datum::Bit(literal) } else { Datum::BinaryLiteral(literal) };
+                let one = point(vec![datum]);
+                let wide = Range {
+                    low_val: vec![Datum::MinNotNull].into(),
+                    high_val: vec![Datum::UInt(512)].into(),
+                    collators: binary(1),
+                    low_exclude: false,
+                    high_exclude: true,
+                };
+                for reverse in [false, true] {
+                    let (left, right) =
+                        if reverse { (vec![one.clone()], vec![wide.clone()]) } else { (vec![wide.clone()], vec![one.clone()]) };
+                    let result = super::intersect_sorted_ranges(&left, &right, 0, false);
+                    if overflow {
+                        assert!(result.is_err());
+                    } else {
+                        let (got, fallback) = result.unwrap();
+                        assert!(!fallback);
+                        assert_eq!(ranges_text(&got), ranges_text(&vec![one.clone()]));
+                    }
+                }
+            }
+        }
+
+        // Open/closed endpoints, nullable suffixes and unequal widths.
+        for open in [false, true] {
+            let mut left = Ranges::new();
+            let mut right = Ranges::new();
+            for i in 0..32_i64 {
+                left.push(Range {
+                    low_val: vec![Datum::Int(i * 3)].into(),
+                    high_val: vec![Datum::Int(i * 3 + 1)].into(),
+                    collators: binary(1),
+                    low_exclude: open,
+                    high_exclude: false,
+                });
+                right.push(Range {
+                    low_val: vec![Datum::Int(i * 3), Datum::Null].into(),
+                    high_val: vec![Datum::Int(i * 3 + 2), Datum::Int(2)].into(),
+                    collators: binary(2),
+                    low_exclude: false,
+                    high_exclude: open,
+                });
+            }
+            for merge in [false, true] {
+                let want = union_ranges(crate::types::intersect_ranges(&left, &right).unwrap(), merge).unwrap();
+                for reverse in [false, true] {
+                    let (l, r) = if reverse { (&right, &left) } else { (&left, &right) };
+                    let (got, fallback) = super::intersect_sorted_ranges(l, r, 0, merge).unwrap();
+                    assert!(!fallback);
+                    assert_eq!(ranges_text(&got), ranges_text(&want));
+                    let (_, fallback) = super::intersect_sorted_ranges(l, r, 1, merge).unwrap();
+                    assert!(fallback);
+                }
+            }
+        }
+
+        let make_range = |low: i64, high: i64| Range {
+            low_val: vec![Datum::Int(low)].into(),
+            high_val: vec![Datum::Int(high)].into(),
+            collators: binary(1),
+            low_exclude: false,
+            high_exclude: false,
+        };
+        // One interval can intersect many on the opposite side; adjacent
+        // encoded keys coalesce only when requested.
+        let left = vec![make_range(0, 10)];
+        let right = vec![make_range(0, 1), make_range(2, 3), make_range(4, 10)];
+        for merge in [false, true] {
+            for reverse in [false, true] {
+                let (l, r) = if reverse { (&right, &left) } else { (&left, &right) };
+                let want = union_ranges(crate::types::intersect_ranges(l, r).unwrap(), merge).unwrap();
+                let (got, fallback) = super::intersect_sorted_ranges(l, r, 0, merge).unwrap();
+                assert!(!fallback);
+                assert_eq!(ranges_text(&got), ranges_text(&want));
+            }
+        }
+        for right in [Vec::new(), vec![make_range(11, 12)]] {
+            let (got, fallback) = super::intersect_sorted_ranges(&left, &right, 0, true).unwrap();
+            assert!(!fallback);
+            assert!(got.is_empty());
+        }
+        for invalid in [vec![make_range(3, 4), make_range(0, 1)], vec![make_range(0, 3), make_range(2, 4)]] {
+            assert!(super::intersect_sorted_ranges(&left, &invalid, 0, true).is_err());
+        }
+    }
+
     #[test]
     fn union_ranges_merges_by_encoded_order() {
         let int_range = |low: i64, high: i64, high_exclude: bool| Range {
-            low_val: vec![Datum::Int(low)],
-            high_val: vec![Datum::Int(high)],
+            low_val: vec![Datum::Int(low)].into(),
+            high_val: vec![Datum::Int(high)].into(),
             collators: vec![tidb_charset::Collation::Binary],
             low_exclude: false,
             high_exclude,
@@ -992,8 +1340,8 @@ mod tests {
             for merge_consecutive in [false, true] {
                 let result = union_ranges(
                     vec![Range {
-                        low_val: vec![low.clone()],
-                        high_val: vec![high.clone()],
+                        low_val: vec![low.clone()].into(),
+                        high_val: vec![high.clone()].into(),
                         collators: vec![tidb_charset::Collation::Binary],
                         low_exclude: false,
                         high_exclude: false,

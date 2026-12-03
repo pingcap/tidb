@@ -225,20 +225,29 @@ pub(crate) fn rename_tables_job(
     )))
 }
 
-/// The tables as the job's earlier moves left them, keyed by id, with the
-/// meta keys the job writes and deletes.
+/// The tables as the job's earlier moves left them, keyed by id, with Go's
+/// meta writes in the order the job made them.
 struct EvolvingTables {
     tables: BTreeMap<i64, (i64, TableInfo)>,
-    written: Vec<i64>,
-    deleted: Vec<(i64, i64)>,
+    writes: Vec<TableWrite>,
+}
+
+/// One of Go's meta writes of a renamed table or a foreign-key child.
+enum TableWrite {
+    /// `DropTableOrView(schemaID, tableID)`.
+    Drop(i64, i64),
+    /// `CreateTableOrView(schemaID, tblInfo)`.
+    Create(i64, TableInfo),
+    /// `UpdateTable(schemaID, tblInfo)`, which advances the revision it
+    /// stores.
+    Update(i64, TableInfo),
 }
 
 impl EvolvingTables {
     fn new() -> Self {
         Self {
             tables: BTreeMap::new(),
-            written: Vec::new(),
-            deleted: Vec::new(),
+            writes: Vec::new(),
         }
     }
 
@@ -261,38 +270,41 @@ impl EvolvingTables {
         Ok(Some(table))
     }
 
+    /// Go `DropTableOrView`.
     fn drop_table(&mut self, schema_id: i64, table_id: i64) {
         self.tables.remove(&table_id);
-        self.written.retain(|id| *id != table_id);
-        self.deleted.push((schema_id, table_id));
+        self.writes.push(TableWrite::Drop(schema_id, table_id));
     }
 
-    fn put(&mut self, schema_id: i64, table: TableInfo) {
-        let table_id = table.id;
-        self.deleted
-            .retain(|(schema, id)| !(*schema == schema_id && *id == table_id));
-        self.tables.insert(table_id, (schema_id, table));
-        if !self.written.contains(&table_id) {
-            self.written.push(table_id);
-        }
+    /// Go `CreateTableOrView`.
+    fn create(&mut self, schema_id: i64, table: TableInfo) {
+        self.writes.push(TableWrite::Create(schema_id, table.clone_like_go()));
+        self.tables.insert(table.id, (schema_id, table));
     }
 
-    /// Go's writes of the renamed tables: `DropTableOrView` from the schema
-    /// a table left, `UpdateTable` where it stays, `CreateTableOrView` in the
-    /// schema it entered.
+    /// Go `UpdateTable`: what it stores, and a later `GetTable` reads, has
+    /// the revision advanced.
+    fn update(&mut self, schema_id: i64, mut table: TableInfo) {
+        self.writes.push(TableWrite::Update(schema_id, table.clone_like_go()));
+        table.revision = table.revision.wrapping_add(1);
+        self.tables.insert(table.id, (schema_id, table));
+    }
+
+    /// Go's writes, replayed in order on the job's transaction.
     fn write(&self, txn: &mut JobTxn<'_>) -> Result<(), DdlPlanError> {
         let meta = txn.meta();
         let meta_error = |error| job_meta_error(&meta, error);
-        for (schema_id, table_id) in &self.deleted {
-            meta.drop_table_or_view(*schema_id, *table_id).map_err(meta_error)?;
-        }
-        for table_id in &self.written {
-            let (schema_id, table) = &self.tables[table_id];
-            let mut table = table.clone_like_go();
-            if meta.table_exists(*schema_id, *table_id).map_err(meta_error)? {
-                meta.update_table(*schema_id, &mut table).map_err(meta_error)?;
-            } else {
-                meta.create_table_or_view(*schema_id, &table).map_err(meta_error)?;
+        for write in &self.writes {
+            match write {
+                TableWrite::Drop(schema_id, table_id) => {
+                    meta.drop_table_or_view(*schema_id, *table_id).map_err(meta_error)?;
+                }
+                TableWrite::Create(schema_id, table) => {
+                    meta.create_table_or_view(*schema_id, &table.clone_like_go()).map_err(meta_error)?;
+                }
+                TableWrite::Update(schema_id, table) => {
+                    meta.update_table(*schema_id, &mut table.clone_like_go()).map_err(meta_error)?;
+                }
             }
         }
         Ok(())
@@ -369,6 +381,11 @@ fn rename_one(
         ));
     }
     tables.drop_table(info.old_schema_id, table.id);
+    if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/renameTableErr") {
+        if val.as_string().is_some_and(|name| info.new_table_name.lowercase() == name) {
+            return Err(cancel_ddl_job(active, DdlPlanError::plain_refusal("occur an error after renaming table")));
+        }
+    }
     let old_table_name = table.name.clone();
     let label_table = LabelRuleTable::from_table_info(&table);
     let old_rules = label_rules::get_old_label_rules(
@@ -392,6 +409,10 @@ fn rename_one(
         table.auto_id_schema_id = 0;
     }
     table.name = info.new_table_name.clone();
+    // Go master #73233: "Renaming preserves the table ID, so advance its
+    // revision to invalidate cached plans that depend on the previous
+    // name-to-ID binding."
+    table.revision += 1;
     let Some(new_database) = catalog
         .schema_by_id(new_schema_id)
     else {
@@ -417,7 +438,7 @@ fn rename_one(
             Some("failed to update the label rule to PD"),
         )
         .map_err(|error| cancel_ddl_job(active, error))?;
-    tables.put(new_schema_id, table.clone_like_go());
+    tables.create(new_schema_id, table.clone_like_go());
     // Go `adjustForeignKeyChildTableInfoAfterRenameTable`.
     if !tidb_ddl_build::table_lifecycle::rename_changes_fk_reference(
         old_table_name.original(),
@@ -471,8 +492,7 @@ fn rename_one(
             fk.ref_schema = new_database.read().name.clone();
             fk.ref_table = info.new_table_name.clone();
         }
-        let _ = &mut child;
-        tables.put(schema_id, child);
+        tables.update(schema_id, child);
     }
     Ok(())
 }
@@ -500,13 +520,9 @@ pub(super) fn on_rename_table(
         let infos = args.read().rename_table_infos.get();
         infos.iter_deref().map(|info| info.read().clone()).collect()
     };
-    // Go `updateSchemaVersion`'s `GenSchemaVersion`; its `SetSchemaDiff` is
+    // Go `updateSchemaVersion`'s `setSchemaVersion`; its `SetSchemaDiff` is
     // `push_version` once the diff is complete.
-    let schema_version = {
-        let meta = txn.meta();
-        meta.gen_schema_version()
-            .map_err(|error| job_meta_error(&meta, error))?
-    };
+    let schema_version = super::set_schema_version(&txn.session(), active.job.id)?;
     let mut diff = SchemaDiff {
         version: schema_version,
         action_type: active.job.type_,

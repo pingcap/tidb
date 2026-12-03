@@ -11,7 +11,10 @@ description = "TiDB pkg/planner/core/operator/logicalop (Rust)."
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-table = { path = "../tidb-table" }
+bytes.workspace = true
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-plancodec = { path = "../tidb-plancodec" }
 tidb-execdetails = { path = "../tidb-execdetails" }
@@ -45,3 +48,7 @@ tidb-proto = { path = "../tidb-proto" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-stats = { path = "../tidb-stats" }
 tidb-vardef = { path = "../tidb-vardef" }
+
+[dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }

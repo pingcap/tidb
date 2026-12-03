@@ -14,6 +14,9 @@
 
 //! Complete formatter/output half of `pkg/parser/format`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::io::{self, Write};
 
 use tidb_parser_format::{
@@ -262,4 +265,34 @@ fn output_format_uses_the_exact_current_replacement_set() {
         output_format("plain\\slash'quote\0nul\nline\rcarriage\t雪"),
         "plain\\slash''quote\\0nul\\nline\\rcarriage\t雪"
     );
+}
+
+#[test]
+fn restore_escapes_large_literals_and_names_in_one_body_write() {
+    use tidb_parser_format::{RestoreCtx, RestoreFlags};
+
+    #[derive(Default)]
+    struct Fragments(Vec<String>);
+
+    impl std::fmt::Write for Fragments {
+        fn write_str(&mut self, value: &str) -> std::fmt::Result {
+            self.0.push(value.to_owned());
+            Ok(())
+        }
+    }
+
+    let padding = "数据".repeat(64);
+    let mut ctx = RestoreCtx::new(
+        RestoreFlags::STRING_DOUBLE_QUOTES
+            | RestoreFlags::STRING_SINGLE_QUOTES
+            | RestoreFlags::STRING_ESCAPE_BACKSLASH,
+        Fragments::default(),
+    );
+    ctx.write_string(&format!("'{padding}\\\"'"));
+    assert_eq!(ctx.writer.0, ["'", &format!("''{padding}\\\\\"''"), "'"]);
+
+    ctx.writer.0.clear();
+    ctx.flags = RestoreFlags::NAME_DOUBLE_QUOTES | RestoreFlags::NAME_BACK_QUOTES;
+    ctx.write_name(&format!("\"{padding}\""));
+    assert_eq!(ctx.writer.0, ["\"", &format!("\"\"{padding}\"\""), "\""]);
 }

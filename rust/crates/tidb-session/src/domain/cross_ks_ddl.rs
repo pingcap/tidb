@@ -33,7 +33,7 @@ impl<S: StoreClient> DdlClient<S> {
         let mut database = None;
         let mut table = None;
         self.meta_store
-            .run_in_new_txn(ctx, tidb_txnkv::INTERNAL_TXN_DDL, false, &mut |txn| {
+            .run_in_new_txn(ctx, tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
                 let reader = tidb_meta::transaction::Mutator::new(txn);
                 database = reader.database(req.schema_id)?;
                 if database.is_some() {
@@ -110,7 +110,7 @@ impl<S: StoreClient> DdlClient<S> {
             return Err(error.to_string());
         }
         self.server_state
-            .get_global_state(&tidb_timeutil::SleepContext::background())
+            .get_global_state(&tidb_gocontext::Context::background())
             .map_err(|error| error.to_string())?;
         if let Some(error) = ctx.err() {
             return Err(error.to_string());
@@ -153,7 +153,7 @@ impl<S: StoreClient> DdlClient<S> {
             self.min_job_id.get_curr_min_job_id(),
         )
         .map_err(|error| error.to_string())?;
-        let mut txn = tidb_txnkv::kv_storage::Storage::begin_read_only(&self.opener)
+        let mut txn = tidb_kv::kv_storage::Storage::begin_read_only(&self.opener)
             .map_err(|error| error.to_string())?;
         let start_ts = txn.start_ts();
         let mut snapshot =
@@ -165,7 +165,7 @@ impl<S: StoreClient> DdlClient<S> {
             self.server_state.is_upgrading_state(),
         )
         .map_err(|error| error.to_string())?;
-        txn.finish_without_writes()
+        txn.rollback()
             .map_err(|error| error.to_string())?;
         if let Some(error) = ctx.err() {
             return Err(error.to_string());
@@ -184,7 +184,7 @@ impl<S: StoreClient> DdlClient<S> {
     fn get_history_job(&self, ctx: &Context, id: i64) -> Result<Option<Job>, String> {
         let mut job = None;
         self.meta_store
-            .run_in_new_txn(ctx, tidb_txnkv::INTERNAL_TXN_DDL, false, &mut |txn| {
+            .run_in_new_txn(ctx, tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
                 job = tidb_meta::transaction::Mutator::new(txn).get_history_ddl_job::<Job>(id)?;
                 Ok(())
             })?;

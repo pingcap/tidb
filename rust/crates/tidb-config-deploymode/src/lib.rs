@@ -27,6 +27,10 @@
 //! cloud deployment orchestration is responsible for keeping instances in a
 //! group consistent.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::fmt;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 

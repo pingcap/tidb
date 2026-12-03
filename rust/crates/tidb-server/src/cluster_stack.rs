@@ -82,13 +82,13 @@ pub struct ClusterStack {
     /// the resource-group controller, while nothing still writes under them.
     pub leases: Vec<Box<dyn std::any::Any>>,
     resource_groups: Option<(
-        tidb_txnkv::driver::tikv_store::TikvStore,
+        tidb_kv::driver::tikv_store::TikvStore,
         Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
     )>,
 }
 
 impl ClusterStack {
-    /// Go `Domain.Close`'s resource-group half: the controller stops before
+    /// An adapter over `stop_resource_groups_controller`: Go `Domain.Close`'s resource-group half: the controller stops before
     /// the authority closes the store it runs on.
     pub fn stop_resource_groups(&mut self) {
         if let Some((store, controller)) = self.resource_groups.take() {
@@ -109,13 +109,13 @@ pub fn cluster_session_stack(
 ) -> Result<(ClusterStack, ProductionReadProcessAuthority), RunConfiguredNodeError> {
     // Go `tikv.NewKVStore` in `driver.TiKVDriver.Open`: the node's one
     // client-rust store, which loads the txn safe point before serving.
-    let mut store_config = tidb_txnkv::driver::tikv_store::cluster_security(&config.cluster_security);
+    let mut store_config = tidb_kv::driver::tikv_store::cluster_security(&config.cluster_security);
     // Go `TiKVDriver.OpenWithOptions`: an empty name selects API V1; a
     // nonempty name resolves PD metadata and selects the API V2 codec.
     if !config.global_config.keyspace_name.is_empty() {
         store_config = store_config.with_keyspace(&config.global_config.keyspace_name);
     }
-    let tikv_store = tidb_txnkv::driver::tikv_store::TikvStore::connect(
+    let tikv_store = tidb_kv::driver::tikv_store::TikvStore::connect(
         config.pd_endpoints.clone(),
         store_config,
     )
@@ -307,7 +307,7 @@ pub fn cluster_session_stack(
             .start_min_start_ts_reporter(move || {
                 // This keyspace's transactions only (design §6.5).
                 let keyspace_id = opener.keyspace_id();
-                let active = tidb_txnkv::ACTIVE_START_TS.snapshot_for(keyspace_id);
+                let active = tidb_kv::ACTIVE_START_TS.snapshot_for(keyspace_id);
                 let pl = tidb_sessmgr::processinfo::SessionManager::show_process_list(&processes);
                 let internal = processes.internal_session_start_ts(|id| tidb_stats_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id));
                 // Go `ReportMinStartTS`: `store.CurrentVersion(kv.GlobalTxnScope)`.
@@ -324,7 +324,7 @@ pub fn cluster_session_stack(
                     version,
                     max_wait,
                     &info_cache,
-                    &tidb_txnkv::GLOBAL_INNER_TXN_START_TS.of(keyspace_id),
+                    &tidb_kv::GLOBAL_INNER_TXN_START_TS.of(keyspace_id),
                 ))
             })
             .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
@@ -506,7 +506,7 @@ impl ClusterDomain {
     /// domain (its DDL breaks its owner campaign loop; the process's owner
     /// manager keeps its session), the resource-group controller, then the
     /// server-ID, server-info and schema-version leases.
-    fn close(self, store: &tidb_txnkv::driver::tikv_store::TikvStore) {
+    fn close(self, store: &tidb_kv::driver::tikv_store::TikvStore) {
         let Self {
             factory,
             server_info_runner,
@@ -544,7 +544,7 @@ fn engine_error(error: impl std::fmt::Display) -> RunConfiguredNodeError {
 /// Go `EnableSplitTableRegion` (config `split-table`): the bootstrap's tables
 /// get their own regions once their meta is committed.
 fn split_bootstrap_tables(process: &NodeProcess<'_>, splits: &tidb_ddl::pre_split::BootstrapSplits) {
-    if tidb_config::config_tree::config::get_global_config().split_table {
+    if tidb_ddl::ENABLE_SPLIT_TABLE_REGION.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         tidb_ddl::pre_split::split_bootstrap_tables(process.region_store.as_ref(), splits);
     }
 }
@@ -555,6 +555,13 @@ fn split_bootstrap_tables(process: &NodeProcess<'_>, splits: &tidb_ddl::pre_spli
 /// `initGlobalVarFromSystemDB`.
 fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeError> {
     let opener = process.authority.transaction_opener();
+    // Load before any bootstrap, upgrade, normal, or diagnostic domain can
+    // start.
+    tidb_session::bootstrap::init_legacy_ecdsa_session_token(
+        &tidb_session::bootstrap::TxnUpgradeStore::new(&opener, COPROCESSOR_QUERY_TIMEOUT),
+        false,
+    )
+    .map_err(engine_error)?;
     let splits = tidb_session::bootstrap_publish::init_system_tables(&opener, COPROCESSOR_QUERY_TIMEOUT)
         .map_err(engine_error)?;
     split_bootstrap_tables(process, &splits);
@@ -565,6 +572,10 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
         .map_err(engine_error)?;
     if ver < tidb_session::upgrade_def::CURRENT_BOOTSTRAP_VERSION {
         run_in_bootstrap_session(process, ver)?;
+        // Another node may have completed fresh bootstrap while this node
+        // waited.
+        tidb_session::bootstrap::init_legacy_ecdsa_session_token(&upgrade_store, false)
+            .map_err(engine_error)?;
     } else {
         tidb_logutil::bg_logger().info(
             "cluster already bootstrapped",
@@ -725,6 +736,15 @@ fn bootstrap(
         // To reduce conflict when multiple TiDB-server start at the same time.
         // Actually only one server need to do the bootstrap. So we chose DDL owner to do this.
         if owner.as_ref().is_some_and(|owner| owner.is_owner()) {
+            if let Err(error) = tidb_session::bootstrap::init_legacy_ecdsa_session_token(
+                &tidb_session::bootstrap::TxnUpgradeStore::new(&opener, COPROCESSOR_QUERY_TIMEOUT),
+                true,
+            ) {
+                tidb_logutil::bg_logger().fatal(
+                    "disable legacy ECDSA session tokens during bootstrap failed",
+                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                );
+            }
             let published = tidb_session::bootstrap_publish::publish_bootstrap_on(
                 &domain.factory,
                 &opener,
@@ -732,7 +752,6 @@ fn bootstrap(
             )
             .map_err(engine_error)?;
             tidb_session::bootstrap_publish::notify_committed_bootstrap(
-                &published.outcome,
                 published.schema_version,
                 None,
             )
@@ -848,7 +867,7 @@ fn new_cluster_domain(
     //
     // TiFlash discovery and range lookup retain the node's existing PD and
     // canonical region-cache capabilities (Go MPPClient.ConstructMPPTasks).
-    let mpp_client: Arc<dyn tidb_txnkv::MppClient> = {
+    let mpp_client: Arc<dyn tidb_kv::MppClient> = {
         let catalog = Arc::clone(&catalog);
         Arc::new(build_mpp_client(
             &authority,
@@ -1127,7 +1146,6 @@ fn new_cluster_domain(
     let replica_poll = tidb_session::domain::cluster_session_node::build_tiflash_replica_poll(
         Arc::clone(&catalog),
         pd_http_client,
-        &config.cluster_security,
         cluster_ddl.clone(),
     );
     let global_config_keeper =
@@ -1212,6 +1230,7 @@ fn new_cluster_domain(
     if let Some(client) = &unprefixed_etcd {
         factory.install_unprefixed_etcd_client(Arc::clone(client));
     }
+    factory.set_stats_lease(config.stats_lease.slow_save_interval());
     let factory = factory.shared();
     tidb_session::domain::cross_ks::install_cross_ks_runtime_factory(&factory,config)
         .map_err(|error|RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
@@ -1267,7 +1286,7 @@ impl Drop for OwnerManagerGuard {
 /// endpoints, namespaced by the store's keyspace; `None` without endpoints.
 fn new_etcd_cli(
     config: &NodeConfig,
-    store: &tidb_txnkv::driver::tikv_store::TikvStore,
+    store: &tidb_kv::driver::tikv_store::TikvStore,
 ) -> Result<Option<tidb_pd_client::EtcdClient>, String> {
     if config.pd_endpoints.is_empty() {
         return Ok(None);
@@ -1299,7 +1318,7 @@ pub fn render_skipped(skipped: &[SkippedTable]) -> String {
 /// Go `store.GetPDClient().UpdateOption` for the TSO and follower sysvars.
 struct ProcessPdRegionPolicy(
     Arc<tikv_client::pd_options::Options>,
-    tidb_txnkv::driver::tikv_store::TikvStore,
+    tidb_kv::driver::tikv_store::TikvStore,
 );
 impl std::fmt::Debug for ProcessPdRegionPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1338,7 +1357,7 @@ struct PdResourceManagerClient {
     /// The store's PD client, whose requests name the store's keyspace.
     pd: Arc<tikv_client::PdRpcClient>,
     /// The store whose runtime drives the requests.
-    store: tidb_txnkv::driver::tikv_store::TikvStore,
+    store: tidb_kv::driver::tikv_store::TikvStore,
 }
 
 impl tidb_domain_infosync::resource_manager_client::ResourceManagerClient for PdResourceManagerClient {

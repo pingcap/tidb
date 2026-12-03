@@ -72,7 +72,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
                 None => {
                     let delta_bytes = self.partial_result_map.set(key, value);
                     if delta_bytes > 0 {
-                        self.base.mem_tracker.consume(delta_bytes);
+                        self.base.mem_tracker.consume(delta_bytes)?;
                     }
                 }
                 Some(dst_val) => {
@@ -82,7 +82,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
                 }
             }
         }
-        self.base.mem_tracker.consume(all_mem_delta);
+        self.base.mem_tracker.consume(all_mem_delta)?;
         self.base.update_exec_time(exec_start);
         Ok(())
     }
@@ -90,30 +90,36 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
     /// Go `consumeIntermData`.
     fn consume_interm_data(&mut self) -> Result<(), ExecError> {
         while let Some(input) = self.get_partial_input() {
+            tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
+            );
+
             self.merge_input_into_result_map(input)?;
         }
         Ok(())
     }
 
     /// Go `generateResultAndSend`.
-    fn generate_result_and_send(&mut self, mut result: Chunk) -> Option<Chunk> {
+    /// `Ok(None)` is Go's `finished`; an `AppendFinalResult2Chunk` error is
+    /// returned (Go master 65cf2f0a62d) for the caller to send.
+    fn generate_result_and_send(&mut self, mut result: Chunk) -> Result<Option<Chunk>, ExecError> {
         let map = std::mem::replace(&mut self.partial_result_map, new_agg_partial_result_mapper());
         for (_, mut results) in map.into_iter() {
             for (j, af) in self.base.agg_funcs.iter().enumerate() {
-                // Go logs the error and carries on.
-                if let Err(error) = af.append_final_result_2_chunk(&*self.ctx, &mut results[j], &mut result) {
-                    tracing::error!(?error, "HashAggFinalWorker failed to append final result to Chunk");
-                }
+                af.append_final_result_2_chunk(&*self.ctx, &mut results[j], &mut result)?;
             }
             if self.base.agg_funcs.is_empty() {
                 result.set_num_virtual_rows(result.num_rows() + 1);
             }
             if result.is_full() {
                 let _ = self.output_ch.send(AfFinalResult { chk: Some(result), err: None, give_back_ch: Some(self.final_result_holder_sender.clone()) });
-                result = self.receive_final_result_holder()?;
+                let Some(next) = self.receive_final_result_holder() else {
+                    return Ok(None);
+                };
+                result = next;
             }
         }
-        Some(result)
+        Ok(Some(result))
     }
 
     /// Go `sendFinalResult`.
@@ -124,14 +130,21 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
         let Some(result) = result else {
             return;
         };
+
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
+
         let exec_start = Instant::now();
         self.base.update_exec_time(exec_start);
         let mut result = result;
         if self.spill_helper.is_spilled_chunks_io_empty() {
-            let Some(next) = self.generate_result_and_send(result) else {
-                return;
-            };
-            result = next;
+            match self.generate_result_and_send(result) {
+                Ok(Some(next)) => result = next,
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = self.output_ch.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
+                    return;
+                }
+            }
         } else {
             loop {
                 if self.base.check_finish_ch_closed() {
@@ -144,10 +157,14 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
                 if eof {
                     break;
                 }
-                let Some(next) = self.generate_result_and_send(result) else {
-                    return;
-                };
-                result = next;
+                match self.generate_result_and_send(result) {
+                    Ok(Some(next)) => result = next,
+                    Ok(None) => return,
+                    Err(error) => {
+                        let _ = self.output_ch.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
+                        return;
+                    }
+                }
             }
         }
         let _ = self.output_ch.send(AfFinalResult { chk: Some(result), err: None, give_back_ch: Some(self.final_result_holder_sender.clone()) });
@@ -156,8 +173,11 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
     /// Go `restoreDataFromDisk`: one partition at a time, releasing the
     /// previous one's memory first.
     fn restore_data_from_disk(&mut self) -> (bool, bool) {
-        self.spill_helper.mem_tracker.consume(-self.restored_agg_result_mapper_mem);
-        match self.spill_helper.restore_one_partition(&*self.ctx) {
+        let _ = self.spill_helper.mem_tracker.consume(-self.restored_agg_result_mapper_mem);
+        // Go `getInputFromDisk`.
+        let mut restored = self.spill_helper.restore_one_partition(&*self.ctx);
+        self.intest_during_final_worker_run(&mut restored);
+        match restored {
             Err(error) => {
                 let _ = self.output_ch.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
                 (false, true)
@@ -173,6 +193,29 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
                 (false, false)
             }
         }
+    }
+
+    /// Go `intestDuringFinalWorkerRun`.
+    fn intest_during_final_worker_run<T>(&self, err: &mut Result<T, ExecError>) {
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/aggregate/enableAggSpillIntest",
+            |value| {
+                if value.bool() {
+                    let num = tidb_go_rand::int31n(10000);
+                    if num < 5 {
+                        panic!("Intest panic: final worker is panicked when running");
+                    } else if num < 10 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    } else if num < 15 {
+                        let _ = self.base.mem_tracker.consume(1_000_000);
+                    } else if num < 20 {
+                        *err = Err(ExecError::internal(
+                            "Random fail is triggered in final worker",
+                        ));
+                    }
+                }
+            },
+        );
     }
 
     /// Go `receiveFinalResultHolder`: `None` once the executor closes.
@@ -194,6 +237,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
 
     fn run_impl(&mut self, start: Instant) {
         let _ = start;
+        intest_before_final_worker_start();
         if self.spill_helper.is_spilled_chunks_io_empty() {
             if let Err(error) = self.consume_interm_data() {
                 let _ = self.output_ch.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
@@ -204,4 +248,21 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
         }
         self.send_final_result();
     }
+}
+
+/// Go `intestBeforeFinalWorkerStart`.
+fn intest_before_final_worker_start() {
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/executor/aggregate/enableAggSpillIntest",
+        |value| {
+            if value.bool() {
+                let num = tidb_go_rand::int31n(50);
+                if num < 3 {
+                    panic!("Intest panic: final worker is panicked before start");
+                } else if num < 6 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        },
+    );
 }

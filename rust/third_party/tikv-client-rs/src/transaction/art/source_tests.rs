@@ -80,7 +80,7 @@ fn path_compare(left: &[usize], right: &[usize]) -> i32 {
 
 #[test]
 fn source_test_simple() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     for value in 0..256u16 {
         let key = [value as u8];
         assert_eq!(tree.get(&key), Err(StaticError::NotExist));
@@ -91,7 +91,7 @@ fn source_test_simple() {
 
 #[test]
 fn source_test_sub_node() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     for key in [b"a".as_slice(), b"aa", b"aaa"] {
         tree.set(key, Some(key), &[]).unwrap();
     }
@@ -102,7 +102,7 @@ fn source_test_sub_node() {
 
 #[test]
 fn source_benchmark_read_after_write_art_contract() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     for value in 0..10_000usize {
         let key = [value as u8];
         tree.set(&key, Some(&key), &[]).unwrap();
@@ -112,7 +112,7 @@ fn source_benchmark_read_after_write_art_contract() {
 
 #[test]
 fn source_test_bench_key() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     for number in 0..100_000 {
         let key = decimal_key(number);
         tree.set(&key, Some(&key), &[]).unwrap();
@@ -125,7 +125,7 @@ fn source_test_bench_key() {
 
 #[test]
 fn source_test_leaf_with_common_prefix() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     for key in [[1, 1, 1], [1, 1, 2]] {
         tree.set(&key, Some(&key), &[]).unwrap();
         assert_eq!(tree.get(&key).unwrap(), key);
@@ -134,7 +134,7 @@ fn source_test_leaf_with_common_prefix() {
 
 #[test]
 fn source_test_update_inplace() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     let key = [0];
     for _ in 0..256 {
         let value = vec![0; 4096];
@@ -145,7 +145,7 @@ fn source_test_update_inplace() {
 
 #[test]
 fn source_test_flag() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     tree.set(&[0], Some(&[0]), &[FlagsOp::SetPresumeKeyNotExists])
         .unwrap();
     assert!(tree.flags(&[0]).unwrap().has_presume_key_not_exists());
@@ -179,7 +179,7 @@ fn source_test_long_prefix_1() {
         109, 68, 66, 115, 0, 0, 0, 0, 0, 250, 0, 0, 0, 0, 0, 0, 0, 105, 68, 66, 58, 49, 0, 0, 0, 0,
         251,
     ];
-    let mut tree = Art::new();
+    let tree = Art::new();
     tree.set(&key1, Some(&[1]), &[]).unwrap();
     tree.set(&key2, Some(&[2]), &[]).unwrap();
     assert_eq!(tree.get(&key1).unwrap(), [1]);
@@ -209,7 +209,7 @@ fn source_test_long_prefix_2() {
             255, 255, 252,
         ],
     ];
-    let mut tree = Art::new();
+    let tree = Art::new();
     for key in &keys {
         tree.set(key, Some(key), &[]).unwrap();
     }
@@ -221,7 +221,7 @@ fn source_test_long_prefix_2() {
 
 #[test]
 fn source_test_flag_only_key() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     tree.set(&[0], None, &[FlagsOp::SetAssertNone]).unwrap();
     assert!(!tree.flags(&[0]).unwrap().has_assertion_flags());
     assert_eq!(tree.get(&[0]), Err(StaticError::NotExist));
@@ -229,7 +229,7 @@ fn source_test_flag_only_key() {
 
 #[test]
 fn source_test_search_prefix_mismatch() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     for key in [[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 2]] {
         tree.set(&key, Some(&key), &[]).unwrap();
     }
@@ -238,7 +238,7 @@ fn source_test_search_prefix_mismatch() {
 
 #[test]
 fn source_test_search_optimistic_mismatch() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     let prefix = vec![0; 22];
     let mut first = prefix.clone();
     first.push(1);
@@ -253,7 +253,7 @@ fn source_test_search_optimistic_mismatch() {
 
 #[test]
 fn source_test_discard_values() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     tree.set(&[1], Some(&[2]), &[]).unwrap();
     let iterator = tree.iter_with_flags(None, None);
     let handle = iterator.handle();
@@ -272,7 +272,7 @@ fn source_test_discard_values() {
 #[test]
 fn source_test_iterate_node_capacity() {
     for capacity in NODE_CAPACITIES {
-        let mut tree = Art::new();
+        let tree = Art::new();
         for value in 0..capacity {
             let key = [value as u8];
             tree.set(&key, Some(&key), &[]).unwrap();
@@ -293,7 +293,7 @@ fn source_test_iterate_node_capacity() {
 #[test]
 fn source_test_iter_seek_leaf() {
     for capacity in NODE_CAPACITIES {
-        let mut tree = Art::new();
+        let tree = Art::new();
         for value in 0..capacity {
             let key = [value as u8];
             tree.set(&key, Some(&key), &[]).unwrap();
@@ -310,7 +310,7 @@ fn source_test_iter_seek_leaf() {
 #[test]
 fn source_test_multi_level_iterate() {
     let keys: Vec<Vec<u8>> = (0..20).map(|length| vec![0; length + 1]).collect();
-    let mut tree = Art::new();
+    let tree = Art::new();
     for key in &keys {
         tree.set(key, Some(key), &[]).unwrap();
     }
@@ -343,7 +343,7 @@ fn source_test_multi_level_iterate() {
 
 #[test]
 fn source_test_seek_meet_leaf() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     tree.set(&[1], Some(&[1]), &[]).unwrap();
     let mut iterator = tree.iter(Some(&[1]), Some(&[1, 1]));
     assert_eq!(iterator.key(), [1]);
@@ -357,7 +357,7 @@ fn source_test_seek_meet_leaf() {
     iterator.next().unwrap();
     assert!(!iterator.valid());
 
-    let mut tree = Art::new();
+    let tree = Art::new();
     tree.set(&[1, 1], Some(&[1, 1]), &[]).unwrap();
     let mut iterator = tree.iter(Some(&[1, 0, 0]), Some(&[1, 2, 0]));
     assert_eq!(iterator.key(), [1, 1]);
@@ -368,7 +368,7 @@ fn source_test_seek_meet_leaf() {
 
 #[test]
 fn source_test_iterate_handle() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     let stage = tree.staging();
     tree.set(&[1], Some(&[2]), &[]).unwrap();
     let handle = tree.iter_with_flags(None, None).handle();
@@ -394,7 +394,7 @@ fn source_test_seek_prefix_mismatch() {
         key.push(suffix);
         keys.push(key);
     }
-    let mut tree = Art::new();
+    let tree = Art::new();
     for key in &keys {
         tree.set(key, Some(key), &[]).unwrap();
     }
@@ -415,7 +415,7 @@ fn source_test_seek_prefix_mismatch() {
 #[test]
 fn source_test_iter_seek_no_result() {
     for child_count in [0usize, 5, 17, 49] {
-        let mut tree = Art::new();
+        let tree = Art::new();
         for child in 0..child_count {
             let key = [1, child as u8];
             tree.set(&key, Some(&key), &[]).unwrap();
@@ -432,7 +432,7 @@ fn source_test_iter_seek_no_result() {
 #[test]
 fn source_test_concurrent_snapshot_iter_no_race() {
     for count in [4u8, 16, 48] {
-        let mut tree = Art::new();
+        let tree = Art::new();
         for value in 0..count {
             let key = [0, value];
             tree.set(&key, Some(&key), &[]).unwrap();

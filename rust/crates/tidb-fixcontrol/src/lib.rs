@@ -18,6 +18,10 @@
 //! warning plumbing lives in `tidb-session`; this module owns the source-shaped
 //! parser, issue-number catalog, and typed getters shared by planner consumers.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::{collections::BTreeMap, fmt, num::IntErrorKind};
 
 /// Disables PointGet and BatchPointGet fast paths when enabled.

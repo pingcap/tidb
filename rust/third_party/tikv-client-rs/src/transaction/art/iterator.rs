@@ -536,7 +536,7 @@ mod tests {
             NodeKind::Node48,
             NodeKind::Node256,
         ] {
-            let mut tree = Art::new();
+            let tree = Art::new();
             let cnt = match kind {
                 NodeKind::Node4 => 4,
                 NodeKind::Node16 => 16,

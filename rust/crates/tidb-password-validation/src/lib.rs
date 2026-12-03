@@ -14,7 +14,11 @@
 
 //! Go `pkg/util/password-validation`: password-policy validation.
 
-use tidb_goruntime::GoString;
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
+use tidb_goruntime::{GoChars, GoString, go_chars};
 use tidb_vardef::option_values::tidb_opt_on;
 
 const VALIDATE_PASSWORD_POLICY: &str = "validate_password.policy";
@@ -77,15 +81,6 @@ impl<E: std::fmt::Display> std::fmt::Display for PwdError<E> {
 
 impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for PwdError<E> {}
 
-/// Whether `needle` occurs as a contiguous byte subsequence of `haystack`
-/// (Go `bytes.Contains`; `needle` is assumed non-empty by callers).
-fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
 /// Go `ValidateDictionaryPassword`: rejects a password containing any
 /// dictionary word (returns `Ok(false)` when a word is contained).
 pub fn validate_dictionary_password<A: GlobalVarAccessor>(
@@ -95,12 +90,46 @@ pub fn validate_dictionary_password<A: GlobalVarAccessor>(
     let dictionary = accessor
         .get_global_sys_var(VALIDATE_PASSWORD_DICTIONARY)
         .map_err(PwdError::Accessor)?;
-    let pwd = tidb_mysql::to_lowercase(&pwd.to_utf8_lossy_go());
-    for word in dictionary.split(';') {
-        // Go filters by byte length: len(word) in [min, max].
-        if word.len() >= MIN_PWD_VALIDATION_LENGTH
-            && word.len() <= MAX_PWD_VALIDATION_LENGTH
-            && pwd.contains(&tidb_mysql::to_lowercase(word))
+    let mut words = dictionary
+        .split(';')
+        .filter(|word| {
+            (MIN_PWD_VALIDATION_LENGTH..=MAX_PWD_VALIDATION_LENGTH).contains(&word.len())
+        })
+        .peekable();
+    if words.peek().is_none() {
+        return Ok(true);
+    }
+    let decoded;
+    let pwd = match pwd.as_utf8() {
+        Ok(text) => text,
+        Err(_) => {
+            decoded = pwd.to_utf8_lossy_go();
+            &decoded
+        }
+    };
+    let pwd = tidb_mysql::utf8_to_case_cow::<false>(pwd);
+    let mut absent_ascii = 0u128;
+    for word in words {
+        // Lowercasing an ASCII initial is independent of the rest of the word.
+        // Remember absent initials so dictionary entries can share that scan.
+        let first = word.as_bytes()[0];
+        let candidate = if first.is_ascii() {
+            let first = first.to_ascii_lowercase();
+            let bit = 1u128 << first;
+            if absent_ascii & bit != 0 {
+                continue;
+            }
+            let Some(start) = memchr::memchr(first, pwd.as_bytes()) else {
+                absent_ascii |= bit;
+                continue;
+            };
+            &pwd.as_bytes()[start..]
+        } else {
+            pwd.as_bytes()
+        };
+        let word = tidb_mysql::utf8_to_case_cow::<false>(word);
+        if candidate.starts_with(word.as_bytes())
+            || memchr::memmem::find(candidate, word.as_bytes()).is_some()
         {
             return Ok(false);
         }
@@ -122,16 +151,35 @@ pub fn validate_user_name_in_password<A: GlobalVarAccessor>(
     if let Some(user) = current_user {
         if tidb_opt_on(&check_user_name) {
             // Go iterates [AuthUsername, Username] in that order.
-            for username in [&user.auth_username, &user.username] {
-                let username_bytes = username.as_bytes();
-                if username_bytes.is_empty() {
+            let auth = user.auth_username.as_bytes();
+            for (i, name) in [auth, user.username.as_bytes()].into_iter().enumerate() {
+                if name.is_empty() || name.len() > pwd_bytes.len() || (i == 1 && name == auth) {
                     continue;
                 }
-                if bytes_contains(pwd_bytes, username_bytes) {
+                // The first byte must occur for either orientation to match.
+                let Some(start) = memchr::memchr(name[0], pwd_bytes) else {
+                    continue;
+                };
+                let tail = &pwd_bytes[start + 1..];
+                if tail.starts_with(&name[1..]) || memchr::memmem::find(tail, name).is_some() {
                     return Ok("Password Contains User Name".to_owned());
                 }
-                let reversed: Vec<u8> = username_bytes.iter().rev().copied().collect();
-                if bytes_contains(pwd_bytes, &reversed) {
+                // A reversed match ends at an occurrence of the first byte.
+                // Check this occurrence without constructing a reversed buffer.
+                let prefix = &pwd_bytes[..start];
+                if prefix.len() >= name.len() - 1
+                    && prefix[prefix.len() - (name.len() - 1)..]
+                        .iter()
+                        .rev()
+                        .eq(&name[1..])
+                {
+                    return Ok("Password Contains Reversed User Name".to_owned());
+                }
+                if memchr::memchr(name[0], tail).is_none() {
+                    continue;
+                }
+                let reversed: Vec<u8> = name.iter().rev().copied().collect();
+                if memchr::memmem::find(pwd_bytes, &reversed).is_some() {
                     return Ok("Password Contains Reversed User Name".to_owned());
                 }
             }
@@ -150,10 +198,42 @@ pub fn validate_password_low_policy<A: GlobalVarAccessor>(
         .map_err(PwdError::Accessor)?
         .parse()
         .map_err(PwdError::ParseInt)?;
-    if (pwd.to_utf8_lossy_go().chars().count() as i64) < validate_length {
+    let bytes = pwd.len() as i64;
+    if validate_length > bytes
+        || (validate_length > pwd.len().div_ceil(4) as i64
+            && (go_chars(pwd).count() as i64) < validate_length)
+    {
         return Ok(format!("Require Password Length: {validate_length}"));
     }
     Ok(String::new())
+}
+
+#[derive(Default)]
+struct CharacterCounts {
+    lower: i64,
+    upper: i64,
+    number: i64,
+    special: i64,
+}
+
+impl CharacterCounts {
+    // Resume the same rune iterator for each requirement. Earlier scans also
+    // count the characters that later requirements may need.
+    fn scan_until(&mut self, chars: &mut GoChars<'_>, enough: impl Fn(&Self) -> bool) {
+        while !enough(self) {
+            let Some(ch) = chars.next() else { break };
+            match ch {
+                'A'..='Z' => self.upper += 1,
+                'a'..='z' => self.lower += 1,
+                '0'..='9' => self.number += 1,
+                ch if ch.is_ascii() => self.special += 1,
+                ch if tidb_mysql::is_unicode_uppercase_letter(ch) => self.upper += 1,
+                ch if tidb_mysql::is_unicode_lowercase_letter(ch) => self.lower += 1,
+                ch if tidb_mysql::is_unicode_decimal_digit(ch) => self.number += 1,
+                _ => self.special += 1,
+            }
+        }
+    }
 }
 
 /// Go `ValidatePasswordMediumPolicy`: enforces mixed-case, digit, and
@@ -162,32 +242,22 @@ pub fn validate_password_medium_policy<A: GlobalVarAccessor>(
     pwd: &GoString,
     accessor: &A,
 ) -> Result<String, PwdError<A::Error>> {
-    let (mut lower_case, mut upper_case, mut number, mut special) = (0i64, 0i64, 0i64, 0i64);
-    // Classify each rune exactly as Go's unicode.IsUpper/IsLower/IsDigit
-    // else-chain does; a rune matching none is a special character.
-    for c in pwd.to_utf8_lossy_go().chars() {
-        if tidb_mysql::is_unicode_uppercase_letter(c) {
-            upper_case += 1;
-        } else if tidb_mysql::is_unicode_lowercase_letter(c) {
-            lower_case += 1;
-        } else if tidb_mysql::is_unicode_decimal_digit(c) {
-            number += 1;
-        } else {
-            special += 1;
-        }
-    }
-
+    let mut chars = go_chars(pwd);
+    let mut counts = CharacterCounts::default();
     let mixed_case_count: i64 = accessor
         .get_global_sys_var(VALIDATE_PASSWORD_MIXED_CASE_COUNT)
         .map_err(PwdError::Accessor)?
         .parse()
         .map_err(PwdError::ParseInt)?;
-    if lower_case < mixed_case_count {
+    counts.scan_until(&mut chars, |c| {
+        c.lower >= mixed_case_count && c.upper >= mixed_case_count
+    });
+    if counts.lower < mixed_case_count {
         return Ok(format!(
             "Require Password Lowercase Count: {mixed_case_count}"
         ));
     }
-    if upper_case < mixed_case_count {
+    if counts.upper < mixed_case_count {
         return Ok(format!(
             "Require Password Uppercase Count: {mixed_case_count}"
         ));
@@ -198,7 +268,8 @@ pub fn validate_password_medium_policy<A: GlobalVarAccessor>(
         .map_err(PwdError::Accessor)?
         .parse()
         .map_err(PwdError::ParseInt)?;
-    if number < require_number_count {
+    counts.scan_until(&mut chars, |c| c.number >= require_number_count);
+    if counts.number < require_number_count {
         return Ok(format!(
             "Require Password Digit Count: {require_number_count}"
         ));
@@ -209,7 +280,8 @@ pub fn validate_password_medium_policy<A: GlobalVarAccessor>(
         .map_err(PwdError::Accessor)?
         .parse()
         .map_err(PwdError::ParseInt)?;
-    if special < require_special_char_count {
+    counts.scan_until(&mut chars, |c| c.special >= require_special_char_count);
+    if counts.special < require_special_char_count {
         return Ok(format!(
             "Require Password Non-alphanumeric Count: {require_special_char_count}"
         ));
@@ -311,6 +383,36 @@ mod tests {
                 validate_dictionary_password(&password(pwd), &acc).unwrap(),
                 expected,
                 "{pwd}"
+            );
+        }
+    }
+
+    #[test]
+    fn dictionary_distinguishes_private_use_from_invalid_bytes() {
+        let mut acc = MapAccessor::default();
+        let literal = "\u{10ff80}abc";
+        acc.set(VALIDATE_PASSWORD_DICTIONARY, literal);
+        let invalid = GoString::from(vec![0x80, b'a', b'b', b'c']);
+        assert!(validate_dictionary_password(&invalid, &acc).unwrap());
+        assert!(!validate_dictionary_password(&password(literal), &acc).unwrap());
+        acc.set(VALIDATE_PASSWORD_DICTIONARY, "�abc");
+        assert!(validate_dictionary_password(&password(literal), &acc).unwrap());
+        assert!(!validate_dictionary_password(&invalid, &acc).unwrap());
+    }
+
+    #[test]
+    fn username_warning_precedence() {
+        let mut acc = MapAccessor::default();
+        acc.set(VALIDATE_PASSWORD_CHECK_USER_NAME, "ON");
+        let u = user("client", "owner");
+        for (pwd, expected) in [
+            ("clientrenwo", "Password Contains Reversed User Name"),
+            ("renwoowner", "Password Contains User Name"),
+            ("o--renwo", "Password Contains Reversed User Name"),
+        ] {
+            assert_eq!(
+                validate_user_name_in_password(&password(pwd), Some(&u), &acc).unwrap(),
+                expected
             );
         }
     }

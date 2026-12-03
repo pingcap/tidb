@@ -14,6 +14,10 @@
 
 //! Go `pkg/statistics/handle/autoanalyze/exec`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::backtrace::Backtrace;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};

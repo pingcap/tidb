@@ -87,7 +87,7 @@ fn new_global_stats(hist_count: usize) -> GlobalStats {
 pub struct MergeSession<'a, TZ> {
     /// Go `SessionVars.SkipMissingPartitionStats`.
     pub skip_missing_partition_stats: bool,
-    /// Go `StmtCtx.TimeZone()`.
+    /// Go `StatementContext.TimeZone()`.
     pub timezone: Option<&'a TZ>,
     /// Go `&sctx.GetSessionVars().SQLKiller`, the caller's.
     pub killer: &'a SqlKiller,
@@ -418,9 +418,15 @@ impl<'a> GlobalStatsMerger<'a> {
         let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), GlobalStatsError> {
             self.load_fmsketch(sctx, is_index, fmsketch)?;
             self.load_cmsketch(sctx, is_index, cmsketch)?;
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicSameTime", |value| {
+                if value.as_bool() == Some(true) {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    panic!("test for PanicSameTime");
+                }
+            });
             self.load_histogram_and_topn(sctx, is_index, histogram_and_topn)
         }))
-        .unwrap_or_else(|panic| Err(GlobalStatsError::Other(panic_message(&*panic))));
+        .unwrap_or_else(|panic| Err(GlobalStatsError::Other(tidb_goruntime::recovered::sprint(&*panic))));
         if result.is_err() {
             io_worker_exit_when_err.store(true, Ordering::SeqCst);
         }
@@ -457,6 +463,7 @@ impl<'a> GlobalStatsMerger<'a> {
         is_index: bool,
         cmsketch: SyncSender<MergeItem<Option<CmsSketch>>>,
     ) -> Result<(), GlobalStatsError> {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicInIOWorker");
         for i in 0..self.global_stats.num {
             for partition_id in &self.partition_ids {
                 if self.skipped(i, *partition_id) {
@@ -480,6 +487,16 @@ impl<'a> GlobalStatsMerger<'a> {
         is_index: bool,
         histogram_and_topn: SyncSender<MergeItem<StatsWrapper>>,
     ) -> Result<(), GlobalStatsError> {
+        let mut injected = None;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/ErrorSameTime", |value| {
+            if value.as_bool() == Some(true) {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                injected = Some(GlobalStatsError::Other("ErrorSameTime returned error".to_owned()));
+            }
+        });
+        if let Some(error) = injected {
+            return Err(error);
+        }
         for i in 0..self.global_stats.num {
             let mut hists = Vec::with_capacity(self.partition_ids.len());
             let mut topn = Vec::with_capacity(self.partition_ids.len());
@@ -539,13 +556,20 @@ impl<'a> GlobalStatsMerger<'a> {
             }
             drop(fms);
             self.deal_cm_sketch(&cmsketch)?;
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicSameTime", |value| {
+                if value.as_bool() == Some(true) {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    panic!("test for PanicSameTime");
+                }
+            });
             self.deal_histogram_and_topn(session, is_index, &histogram_and_topn)
         }))
-        .unwrap_or_else(|panic| Err(GlobalStatsError::Other(panic_message(&*panic))))
+        .unwrap_or_else(|panic| Err(GlobalStatsError::Other(tidb_goruntime::recovered::sprint(&*panic))))
     }
 
     /// Go `dealFMSketch`.
     fn deal_fm_sketch(&self, fmsketch: &Receiver<MergeItem<Option<FmSketch>>>) -> Vec<Option<FmSketch>> {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicInCPUWorker");
         let mut fms: Vec<Option<FmSketch>> = vec![None; self.global_stats.num];
         while let Ok((idx, item)) = fmsketch.recv() {
             let Some(item) = item else { continue };
@@ -562,6 +586,11 @@ impl<'a> GlobalStatsMerger<'a> {
     /// `ioWorkerExitWhenErrChan` does: the IO worker drops its sender either
     /// way.
     fn deal_cm_sketch(&mut self, cmsketch: &Receiver<MergeItem<Option<CmsSketch>>>) -> Result<(), GlobalStatsError> {
+        let mut injected = false;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/dealCMSketchErr", |value| injected = value.as_bool() == Some(true));
+        if injected {
+            return Err(GlobalStatsError::Other("dealCMSketch returned error".to_owned()));
+        }
         while let Ok((idx, item)) = cmsketch.recv() {
             let Some(item) = item else { continue };
             match &mut self.global_stats.cms[idx] {
@@ -581,6 +610,24 @@ impl<'a> GlobalStatsMerger<'a> {
         is_index: bool,
         histogram_and_topn: &Receiver<MergeItem<StatsWrapper>>,
     ) -> Result<(), GlobalStatsError> {
+        let mut injected = None;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/dealHistogramAndTopNErr", |value| {
+            if value.as_bool() == Some(true) {
+                injected = Some(GlobalStatsError::Other("dealHistogramAndTopNErr returned error".to_owned()));
+            }
+        });
+        if let Some(error) = injected {
+            return Err(error);
+        }
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/ErrorSameTime", |value| {
+            if value.as_bool() == Some(true) {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                injected = Some(GlobalStatsError::Other("ErrorSameTime returned error".to_owned()));
+            }
+        });
+        if let Some(error) = injected {
+            return Err(error);
+        }
         while let Ok((idx, wrapper)) = histogram_and_topn.recv() {
             let hist_id = self.hist_ids[idx];
             let ndv = if is_local_unique(self.global_table_info, is_index, hist_id) {
@@ -699,7 +746,7 @@ impl<'a> GlobalStatsMerger<'a> {
             let io_result = io_view.io_worker(sctx, is_index, fm_sender, cms_sender, hist_sender, flag);
             let cpu_result = cpu
                 .join()
-                .unwrap_or_else(|panic| Err(GlobalStatsError::Other(panic_message(&*panic))));
+                .unwrap_or_else(|panic| Err(GlobalStatsError::Other(tidb_goruntime::recovered::sprint(&*panic))));
             (io_result, cpu_result)
         });
         self.skip_partition = io_view.skip_partition;
@@ -729,13 +776,4 @@ fn skip_column_partition(
     hist_id: i64,
 ) -> Result<bool, GlobalStatsError> {
     read::check_skip_column_partiion(sctx, partition_id, is_index, hist_id).map_err(GlobalStatsError::Exec)
-}
-
-/// Go `errors.New(fmt.Sprint(r))` for a recovered panic.
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
-    panic
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_owned())
-        .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".to_owned())
 }

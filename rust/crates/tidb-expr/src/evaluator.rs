@@ -222,7 +222,11 @@ fn filter_physical_rows<C: Columns>(
             }
         }
         let mut kept = 0;
-        let eq_from_in = is_eq_cond_from_in(filter);
+        // Go: `eType != types.ETInt || !isEQCondFromIn` drops a NULL row.
+        let eq_from_in = crate::expression::is_eq_cond_from_in(filter)
+            && filter
+                .static_type()
+                .is_some_and(|ty| ty.eval_type() == tidb_datatype::EvalType::Int);
         for index in 0..sel.len() {
             let physical = sel[index];
             match is_zero[index] {
@@ -261,20 +265,6 @@ fn apply_input_selection(input: &Chunk, selected: &mut [bool]) {
     }
 }
 
-/// Go IsEQCondFromIn, without materializing a map of the matching columns.
-fn is_eq_cond_from_in(expr: &Expression) -> bool {
-    fn in_operand(expr: &Expression) -> bool {
-        match expr {
-            Expression::Column(column) => column.in_operand,
-            Expression::ScalarFunction(function) => function.get_args().iter().any(in_operand),
-            _ => false,
-        }
-    }
-    matches!(expr, Expression::ScalarFunction(function)
-        if function.func_name.lowercase() == "eq"
-            && function.ret_type.as_ref().is_some_and(|ty| ty.eval_type() == tidb_datatype::EvalType::Int)
-            && function.get_args().iter().any(in_operand))
-}
 
 /// Convenience form matching Go `VectorizedFilter` when the caller does not
 /// need the per-row NULL mask.
@@ -307,7 +297,7 @@ impl From<EvalError> for EvaluatorError {
 /// Immutable projection expressions and logical column mapping. Actual input
 /// column ownership is discovered separately by each execution's suite.
 pub struct EvaluatorProgram {
-    calculated_output_indexes: Vec<usize>,
+    calculated_outputs: Vec<(usize, bool)>,
     calculated: Vec<Expression>,
     vectorizable: bool,
     column_mapping: HashMap<usize, Vec<usize>>,
@@ -322,7 +312,7 @@ impl EvaluatorProgram {
     #[must_use]
     pub fn new(exprs: Vec<Expression>, avoid_column_evaluator: bool) -> Self {
         let mut calculated = Vec::with_capacity(exprs.len());
-        let mut calculated_output_indexes = Vec::with_capacity(exprs.len());
+        let mut calculated_outputs = Vec::with_capacity(exprs.len());
         let mut column_mapping = HashMap::<usize, Vec<usize>>::new();
 
         for (output_index, expression) in exprs.into_iter().enumerate() {
@@ -337,13 +327,13 @@ impl EvaluatorProgram {
                     continue;
                 }
             }
-            calculated_output_indexes.push(output_index);
+            calculated_outputs.push((output_index, crate::chunk_executor::vectorized(&expression)));
             calculated.push(expression);
         }
 
         let vectorizable = vectorizable(&calculated);
         Self {
-            calculated_output_indexes,
+            calculated_outputs,
             calculated,
             vectorizable,
             column_mapping,
@@ -497,39 +487,33 @@ impl EvaluatorSuite {
         let program = &self.program;
         if program.vectorizable {
             let vec_enabled = ctx.enable_vectorized_expression();
-            for (output_index, expression) in program
-                .calculated_output_indexes
-                .iter()
-                .zip(&program.calculated)
+            for (&(output_index, vectorized), expression) in
+                program.calculated_outputs.iter().zip(&program.calculated)
             {
                 // Go `defaultEvaluator.run`: each expression independently
                 // selects its signature's typed vector kernel or row evaluation.
-                let vectorized = vec_enabled && crate::chunk_executor::vectorized(expression);
-                if vectorized
-                    && crate::scalar_function::vec_eval::eval_one(
+                if vec_enabled && vectorized {
+                    crate::scalar_function::vec_eval::eval_one(
                         expression,
                         ctx,
                         input,
                         output,
-                        *output_index,
-                    )?
-                {
+                        output_index,
+                    )?;
                     continue;
                 }
                 for row_index in 0..rows {
                     let value = expression.eval(ctx, input.get_row(row_index))?;
-                    output.append_datum(*output_index, &value);
+                    output.append_datum(output_index, &value);
                 }
             }
         } else {
             for row_index in 0..rows {
-                for (output_index, expression) in program
-                    .calculated_output_indexes
-                    .iter()
-                    .zip(&program.calculated)
+                for (&(output_index, _), expression) in
+                    program.calculated_outputs.iter().zip(&program.calculated)
                 {
                     let value = expression.eval(ctx, input.get_row(row_index))?;
-                    output.append_datum(*output_index, &value);
+                    output.append_datum(output_index, &value);
                 }
             }
         }

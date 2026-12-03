@@ -17,6 +17,10 @@
 //! names. Go's `pkg/types` aliases these (`type FieldType = types.FieldType`)
 //! and adds the functions over them.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod eval_type;
 pub mod parser_types_errors;
 pub mod field_type;

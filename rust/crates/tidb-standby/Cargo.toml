@@ -21,3 +21,6 @@ tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-tidbmanager = { path = "../tidb-tidbmanager" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

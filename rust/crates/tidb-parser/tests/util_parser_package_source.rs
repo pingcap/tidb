@@ -185,3 +185,21 @@ fn get_default_db_walks_all_table_refs_without_replacement() {
     let second_implicit = tidb_parser::parse("select * from db.t join u").unwrap();
     assert_eq!(get_default_db(&second_implicit, "test"), "test");
 }
+
+#[test]
+fn get_default_db_checks_lock_and_delete_target_paths() {
+    for (sql, expected) in [
+        ("select * from db.t for update of t", "MixedDb"),
+        ("select * from db.t for update of db.t", ""),
+        ("delete t from db.t join db.u on t.id=u.id", "MixedDb"),
+        ("delete db.t from db.t join db.u on t.id=u.id", ""),
+        ("explain delete t from db.t join db.u on t.id=u.id", "MixedDb"),
+        (
+            "select * from db.t where a in (select a from db.u for update of u)",
+            "MixedDb",
+        ),
+    ] {
+        let stmt = tidb_parser::parse(sql).unwrap();
+        assert_eq!(get_default_db(&stmt, "MixedDb"), expected, "{sql}");
+    }
+}

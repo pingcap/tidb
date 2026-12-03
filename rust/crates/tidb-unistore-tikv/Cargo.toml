@@ -21,4 +21,7 @@ tidb-unistore-mvcc = { path = "../tidb-unistore-mvcc" }
 tidb-codec = { path = "../tidb-codec" }
 tidb-log = { path = "../tidb-log" }
 tidb-proto = { path = "../tidb-proto" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

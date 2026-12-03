@@ -8,19 +8,27 @@
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/kv`: the key/value storage seam a table reads and writes
-//! through (with the store's `kv.Client` and `kv.MPPClient`), and a
-//! transaction's staged writes. The coprocessor request a reader builds is
-//! `pkg/distsql`'s (`tidb_distsql::remote_scan`).
+//! TiDB's `pkg/kv` and `pkg/store/driver`: the key, handle, option and error
+//! contracts, the memory buffer and union store, and the `tikvStore` driver
+//! over the node's client-rust store (`driver::tikv_store`), whose region
+//! cache, TiKV clients, lock resolver, oracle and PD client every
+//! transaction, coprocessor read and MPP request shares -- client-rust is
+//! the Rust client-go.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
+mod assertion;
+// Go `pkg/kv` modules folded in from tidb-kv (ExecPlan B2).
+pub mod pessimistic_lock_cache;
 pub mod tikv_region_store;
 pub mod lock_waits;
 pub mod tiflash_system_table;
 pub mod kv_errors;
-pub mod key;
 pub mod region_map;
 pub mod mvcc_json;
 pub mod storage;
@@ -30,4 +38,148 @@ pub mod staged_writes;
 pub mod keys_read;
 pub mod mem_buffer;
 pub mod cluster_storage;
+pub mod batch_getter;
+mod cache_db;
+mod checker;
+mod client;
+pub mod tikv_errors;
+mod counter;
+pub mod driver;
+mod error;
+mod farmhash;
+mod fault_injection;
+pub mod gc_state;
+mod handle;
+pub mod inner_txn;
+mod iteration;
+pub mod key;
+pub mod key_flags;
+pub mod kv_storage;
+mod keyspace;
+mod kv_api;
+mod kv_contract;
+mod kv_request;
+mod kv_response;
+pub mod lock;
+mod mem_storage;
+mod mpp;
+pub mod new_txn;
+mod option;
+mod resource_group;
+pub mod retry;
+pub mod rpc;
+pub mod transaction;
+mod txn_scope;
+mod txn_source;
+mod unistore;
+mod variables;
+mod version;
 
+/// Go's `error` as a storage call returns it: a TiDB terror after the
+/// driver's `ToTiDBErr`, or the error itself.
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Go `kv.LockCtx` (`type LockCtx = tikvstore.LockCtx`).
+pub use tikv_client::kv::LockContext as LockCtx;
+pub use assertion::AssertionOp;
+pub use batch_getter::{
+    batch_get_to_get_options, with_return_commit_ts, BatchGetError, BatchGetOption,
+    BatchGetOptions, BatchGetter, GetOption, GetOptions, GetOrBatchGetOption, Getter, ValueEntry,
+};
+pub use cache_db::{new_cache_db, CacheDb, CacheDbError, MemManager, TABLE_CACHE_CAPACITY_BYTES};
+pub use checker::{
+    RequestTypeSupportedChecker, REQ_SUB_TYPE_ANALYZE_COL, REQ_SUB_TYPE_ANALYZE_IDX,
+    REQ_SUB_TYPE_BASIC, REQ_SUB_TYPE_DESC, REQ_SUB_TYPE_GROUP_BY, REQ_SUB_TYPE_SIGNATURE,
+    REQ_SUB_TYPE_TOP_N, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_INDEX,
+    REQ_TYPE_SELECT,
+};
+pub use client::{
+    endpoint_type, inject_source_stmt, map_replica_read_type, BackoffMetadata,
+    ClientReplicaReadType, EndpointType, TraceInfo,
+};
+pub use counter::{get_int64, inc_int64, CounterError, CounterStorage};
+pub use error::{
+    gen_key_exists_err, is_err_not_found, is_txn_retryable_error, ERR_ASSERTION_FAILED,
+    ERR_CANNOT_SET_NIL_VALUE, ERR_ENTRY_TOO_LARGE, ERR_INVALID_TXN, ERR_KEY_EXISTS,
+    ERR_KEY_TOO_LARGE, ERR_LOCK_EXPIRE, ERR_NOT_EXIST, ERR_NOT_IMPLEMENTED, ERR_SHARED_LOCK_LOST,
+    ERR_TXN_RETRYABLE, ERR_TXN_TOO_LARGE, ERR_WRITE_CONFLICT, ERR_WRITE_CONFLICT_IN_TIDB,
+    TXN_RETRYABLE_MARK,
+};
+pub use farmhash::fingerprint64;
+pub use fault_injection::{
+    new_injected_storage, new_injected_store, InjectedSnapshot, InjectedStore, InjectedTransaction,
+    InjectionConfig, KvSnapshot, KvStorage, KvTransaction,
+};
+pub use gc_state::StoreVisibility;
+pub use handle::{
+    CommonHandle, Handle, HandleCompareError, HandleMap, IntHandle, MemAwareHandleMap,
+    PartitionHandle,
+};
+pub use inner_txn::{
+    get_min_inner_txn_start_ts, long_running_inner_txn, long_running_inner_txns,
+    print_long_time_internal_txn, report_min_start_ts, ActiveStartTs, InnerTxnStartTsBox,
+    LongRunningInnerTxn, PerKeyspace, StartTsGuard, ACTIVE_START_TS, GLOBAL_INNER_TXN_START_TS,
+    TIME_TO_PRINT_LONG_INTERNAL_TXN,
+};
+pub use iteration::{next_until, walk_mem_buffer, KvIterator, KvRetriever};
+pub use key::{key_range_slice_mem_usage, Entry, Key, KeyRange};
+pub use key_flags::{AssertionState, FlagsOp, KeyFlags};
+pub use keyspace::{is_system_keyspace, is_user_keyspace, KernelType, SYSTEM_KEYSPACE};
+pub use kv_api::{
+    CopErrorResponse,
+    batch_get_value, get_value, Client, ClientSendOption, Driver, EmptyIterator, EmptyRetriever,
+    EmptyRetrieverError, EtcdBackend, FairLockingController, MemBuffer, Mutator, Response,
+    ResultSubset, Retriever, RetrieverMutator, Snapshot, SnapshotInterceptor, SplittableStore,
+    StagingHandle, Storage, StorageWithPd, Transaction,
+};
+pub use kv_contract::{
+    find_keys_in_stage, new_copr_request_limiter, new_query_cop_store_limiter,
+    set_txn_entry_size_limit, set_txn_total_size_limit, txn_entry_size_limit, txn_total_size_limit,
+    CoprRequestLimiter, CoprocessorRequestAdjuster, IsolationLevel, Paging, PartitionIdAndRanges,
+    PartitionedKeyRanges, Priority, QueryCopStoreLimiter, Request, RequestType, RunawayChecker, StoreLabel, StoreType, DEFAULT_TXN_ENTRY_SIZE_LIMIT,
+    DEFAULT_TXN_TOTAL_SIZE_LIMIT, GLOBAL_REPLICA_SCOPE, UNCOMMITTED_INDEX_KV_FLAG,
+};
+pub use kv_request::{
+    AppendWarning, KvRequestMetadata, TransportBinding, TransportRequest, TransportRequestError,
+};
+pub use kv_response::{
+    CopInfo, LimiterWaitStats, StoreBatchCounts, QueryResponseError, QueryResultSubset, RequestStatsSample,
+    ResponseRuntimeStats,
+};
+pub use mem_storage::{MemIterator, MemStorage, MemStorageError};
+pub use mpp::{CancelMppTasksParam, MppBuildTasksRequest, MppClient, MppCoordinator, MppDispatchRequest, MppError, MppQueryId, MppRpcError, MppStoreTask, MppStreamResponse, MppTask, MppTaskLocation, MppTaskState, MppVersion};
+pub use new_txn::{
+    run_in_new_txn, run_in_new_txn_with, set_txn_resource_group, NewTxnError,
+    NewTxnStorage, NewTxnTransaction, RunInNewTxnContext, TxnOptionValue, TxnResourceGroup,
+    MAX_RETRY_COUNT,
+};
+pub use option::{
+    get_internal_source_type, OptionKey, PessimisticLockResourceGroupTagger, ReplicaReadType,
+    RequestSource, RpcInterceptorOption, SnapshotReadOptions, SnapshotRuntimeStatsHandle, StatementKvContext,
+    StatementKvContextCell, StatementResourceGroupTagger, TxnSizeLimits, INTERNAL_DDL_NOTIFIER,
+    INTERNAL_DIST_TASK, INTERNAL_IMPORT_INTO, INTERNAL_LOAD_DATA, INTERNAL_TIMER,
+    INTERNAL_TXN_ADMIN, INTERNAL_TXN_BACKFILL_DDL_PREFIX, INTERNAL_TXN_BIND_INFO,
+    INTERNAL_TXN_BOOTSTRAP, INTERNAL_TXN_BR, INTERNAL_TXN_CACHE_TABLE, INTERNAL_TXN_DDL,
+    INTERNAL_TXN_GC, INTERNAL_TXN_LIGHTNING, INTERNAL_TXN_META, INTERNAL_TXN_OTHERS,
+    INTERNAL_TXN_PRIVILEGE, INTERNAL_TXN_STATS, INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+    INTERNAL_TXN_SYS_VAR, INTERNAL_TXN_TELEMETRY, INTERNAL_TXN_TOOLS, INTERNAL_TXN_TRACE,
+    INTERNAL_TXN_MVIEW_MAINTENANCE, INTERNAL_TXN_TTL, INTERNAL_TXN_WORKLOAD_LEARNING, trace_context, with_internal_source_type,
+    TraceContextKey,
+};
+pub use resource_group::{
+    set_decode_table_id_func, ClientRequest, ResourceGroupTagBuilder, ResourceGroupTaggedRequest,
+};
+pub use retry::{
+    back_off, back_off_duration, jitter_below, retry_backoff_upper_bound_ms, should_retry_after_failure,
+    RETRY_BACKOFF_BASE_MS, RETRY_BACKOFF_CAP_MS,
+};
+pub use rpc::CancelHandle;
+pub use txn_scope::{TxnScopeVar, GLOBAL_TXN_SCOPE, LOCAL_TXN_SCOPE};
+pub use txn_source::{
+    get_cdc_write_source, get_lossy_ddl_reorg_source, is_cdc_write_source_set,
+    is_lossy_ddl_reorg_source_set, set_cdc_write_source, set_lossy_ddl_reorg_source,
+    TxnSourceError, LIGHTNING_PHYSICAL_IMPORT_TXN_SOURCE, LOSSY_DDL_COLUMN_REORG_SOURCE,
+};
+pub use unistore::{set_standalone_tidb, standalone_tidb, STANDALONE_TIDB};
+pub use variables::{KvVariables, DEFAULT_BACKOFF_LOCK_FAST, DEFAULT_BACKOFF_WEIGHT};
+pub use version::{Version, VersionProvider, MAX_VERSION, MIN_VERSION};

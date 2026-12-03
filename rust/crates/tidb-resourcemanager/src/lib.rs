@@ -18,6 +18,10 @@
 //! Go gets from `pkg/util/cpu` (usage EMA observer, GOMAXPROCS install),
 //! which lives in `tidb_cpu` here.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;

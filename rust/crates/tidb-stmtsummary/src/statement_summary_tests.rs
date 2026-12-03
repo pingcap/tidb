@@ -120,6 +120,8 @@ pub(crate) fn generate_any_exec_info() -> StmtExecInfo {
         charset: String::new(),
         collation: String::new(),
         normalized_sql: "normalized_sql".to_owned(),
+        sensitive_stmt: None,
+        sample_params: None,
         digest: "digest".to_owned(),
         prev_sql: String::new(),
         prev_sql_digest: String::new(),
@@ -502,6 +504,8 @@ fn test_add_statement() {
     let info2 = StmtExecInfo {
         schema_name: "schema_name".to_owned(),
         normalized_sql: "normalized_sql".to_owned(),
+        sensitive_stmt: None,
+        sample_params: None,
         digest: "digest".to_owned(),
         plan_digest: "plan_digest".to_owned(),
         user: "user2".to_owned(),
@@ -946,6 +950,25 @@ fn test_add_statement_parallel() {
 
     let datums = reader.get_stmt_summary_current_rows();
     assert_eq!(datums.len(), loops);
+}
+
+/// Go `mockTimeForStatementsSummary`: `AddStatement` reads the failpoint's
+/// Unix time, so the statement lands in that time's window.
+#[test]
+fn mock_time_for_statements_summary_picks_the_window() {
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/util/stmtsummary/mockTimeForStatementsSummary",
+        r#"return("1000")"#,
+    );
+    let ss_map = StmtSummaryByDigestMap::new();
+    let info = generate_any_exec_info();
+    ss_map.add_statement(&info);
+    let mut key = StmtDigestKey::new();
+    key.init(&info.schema_name, &info.digest, &info.prev_sql_digest, &info.plan_digest, &info.resource_group_name, "");
+    let summary = ss_map.summary_map_get(&key).expect("summary must exist");
+    let summary = summary.lock().unwrap();
+    let element = summary.history.back().expect("history must exist").lock().unwrap();
+    assert!(element.begin_time <= 1000 && 1000 < element.end_time, "{} {}", element.begin_time, element.end_time);
 }
 
 /// Go `TestAddStatementPlanEncodeError`: a lazy plan encoding failure

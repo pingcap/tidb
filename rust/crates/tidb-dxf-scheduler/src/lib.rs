@@ -16,6 +16,10 @@
 //! scheduler per task through its states, reserves the cluster's slots for
 //! it, places its subtasks on the managed nodes and balances them.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod autoscaler;
 mod balancer;
 mod interface;

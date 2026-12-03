@@ -385,7 +385,7 @@ impl tidb_executor::admin::AdminExec for Session {
         let options = [tidb_sqlexec::exec_option_with_snapshot(snapshot)];
         let rows = tidb_executor::memtable_reader::exec_restricted_sql_with_options(
             self.restricted_sql_executor().as_deref(),
-            tidb_txnkv::INTERNAL_TXN_ADMIN,
+            tidb_kv::INTERNAL_TXN_ADMIN,
             &options,
             sql,
         );

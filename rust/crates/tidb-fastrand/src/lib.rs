@@ -22,8 +22,12 @@
 //! list. Bazel's library/test declarations map to this Cargo module, its unit
 //! tests, and the `fastrand` benchmark target.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod random;
 mod runtime;
 
-pub use random::{buf, uint32_n, uint64_n};
+pub use random::{buf, fill, uint32_n, uint64_n};
 pub use runtime::uint32;

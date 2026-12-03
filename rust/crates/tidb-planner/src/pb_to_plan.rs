@@ -93,7 +93,7 @@ pub struct PBPlanBuilder<'a> {
 
 impl<'a> PBPlanBuilder<'a> {
     /// Go `NewPBPlanBuilder(sctx, is, ranges)`; `ctx` carries the request's
-    /// time zone (Go `StmtCtx.TimeZone()`).
+    /// time zone (Go `StatementContext.TimeZone()`).
     #[must_use]
     pub fn new(ctx: &'a tidb_sessionctx::StmtContext, ranges: &'a [coprocessor::KeyRange]) -> Self {
         Self {
@@ -445,8 +445,8 @@ mod tests {
 
     fn key_range(start: &str, end: &str) -> coprocessor::KeyRange {
         coprocessor::KeyRange {
-            start: hex(&format!("{PREFIX}{start}")),
-            end: hex(&format!("{PREFIX}{end}")),
+            start: hex(&format!("{PREFIX}{start}")).into(),
+            end: hex(&format!("{PREFIX}{end}")).into(),
         }
     }
 

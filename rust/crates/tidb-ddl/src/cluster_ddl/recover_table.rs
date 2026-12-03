@@ -35,6 +35,10 @@ pub struct DdlStepWorker {
     /// The step's staged writes (Go `w.sess`'s membuffer): the step's
     /// session statements stage into it, and the step commits it.
     pub step_buffer: tidb_store_driver_txn::cluster_storage::MutationBuffer,
+    /// Where the step's writes start in `step_buffer`: a step that discards
+    /// its mutations (Go `w.sess.Rollback` / `w.sess.Reset`) rolls back to
+    /// it, still inside the step's transaction.
+    pub step_start: tidb_store_driver_txn::cluster_storage::BufferCheckpoint,
     /// The step's one session over `step_buffer` (Go `w.sess`).
     pub step_sql: crate::job_txn::StepSqlSlot,
     /// Go `meta.NewReader(w.store.GetSnapshot(kv.NewVersion(ts)))`.
@@ -48,6 +52,10 @@ pub struct DdlStepWorker {
     /// Go `jobContext`'s per-step state (`mustRollbackTxnOnError`,
     /// `multiSchemaDiff`). Fresh for each step.
     pub step_ctx: crate::job_txn::JobStepContextRef,
+    /// Go `jobContext.schemaVersionManager`, the DDL's one.
+    pub schema_ver: Arc<crate::SchemaVersionManager>,
+    /// Go `worker.seqAllocator` (the job scheduler's).
+    pub seq_allocator: Arc<std::sync::atomic::AtomicU64>,
     /// The advisory locks `w.sess` holds for this delivery (Go
     /// `GetAdvisoryLock`); dropping the worker at the end of the delivery
     /// releases them (Go `deliveryJob`'s `ReleaseAllAdvisoryLocks`).
@@ -239,6 +247,28 @@ pub(super) fn on_recover_table(
             ])),
         ));
     }
+    // Go `onRecoverTable`: the foreign keys checked again by the owner, a
+    // transient snapshot failure staying retryable.
+    if let Some(store) = sessions.store.as_ref() {
+        let info = recover_info.read().clone();
+        // A test may replace the snapshot reader.
+        let mut hook = (info.clone(), Arc::clone(store));
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/recoverTableForeignKeySnapshot", &mut hook);
+        let store = hook.1;
+        let get_table = snapshot_get_table(&*store, snapshot_ts);
+        let checked = crate::foreign_key_build::check_recover_table_foreign_keys(
+            catalog,
+            &active.job.schema_name.to_string(),
+            &info,
+            &get_table,
+        );
+        if let Err(error) = checked {
+            if crate::foreign_key_build::is_permanent_recover_table_foreign_key_error(&error) {
+                return Err(cancel_ddl_job(active, error));
+            }
+            return Err(error);
+        }
+    }
 
     // Recovering is two steps: the first records whether GC was on (so the
     // job enables it again once done, however many times a step retries);
@@ -276,6 +306,7 @@ pub(super) fn on_recover_table(
             }
             tidb_gcutil::validate_snapshot(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()), snapshot_ts)
                 .map_err(|error| cancel_ddl_job(active, gc_error(error)))?;
+            remove_recover_gc_delete_range(txn, recover_info.read().drop_job_id)?;
             let mut placement_bundles = Vec::new();
             let mut label_rules = LabelRuleSteps::new();
             recover_table(
@@ -458,6 +489,7 @@ pub(super) fn on_recover_schema(
             // Check the GC safe point.
             tidb_gcutil::validate_snapshot(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()), snapshot_ts)
                 .map_err(|error| cancel_ddl_job(active, gc_error(error)))?;
+            remove_recover_schema_gc_delete_range(txn, drop_job_id, &recover_tables)?;
 
             let mut placement_bundles = Vec::new();
             let mut label_rules = LabelRuleSteps::new();
@@ -584,7 +616,7 @@ fn recover_schema_materialized_view_infos(
     let read_ctx = sessions.sess_pool.restricted_sql_executor();
     let ctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_DDL,
+        tidb_kv::INTERNAL_TXN_DDL,
     );
     let read_opts = [tidb_sqlexec::exec_option_with_snapshot(snapshot_ts)];
     for (table_name, id_column, columns, ids) in [
@@ -742,9 +774,9 @@ impl tidb_ast::Visitor for RecoveredViewSchemaRewriter {
     }
 }
 
-/// Go `recoverTable`: the table's delete ranges cancelled, its placement
-/// cleared, the table and its allocators back in meta, its label rules
-/// re-keyed.
+/// Go `recoverTable`: the table's placement cleared, the table and its
+/// allocators back in meta, its label rules re-keyed (its delete ranges are
+/// removed before, by `remove_recover_gc_delete_range`).
 fn recover_table(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
@@ -754,12 +786,11 @@ fn recover_table(
     label_rules: &mut LabelRuleSteps,
     start_ts: u64,
 ) -> Result<(), DdlPlanError> {
-    let (schema_id, table, drop_job_id, auto_ids, old_schema_name, old_table_name) = {
+    let (schema_id, table, auto_ids, old_schema_name, old_table_name) = {
         let info = recover_info.read();
         (
             info.schema_id,
             info.table_info.clone().expect("checked by onRecoverTable"),
-            info.drop_job_id,
             info.auto_ids,
             info.old_schema_name.clone(),
             info.old_table_name.clone(),
@@ -775,40 +806,24 @@ fn recover_table(
         &old_table_name,
     )
     .map_err(|error| cancel_ddl_job(active, pd_step_error(Some("failed to get old label rules from PD"), error)))?;
-    // Remove the dropped table's job from `mysql.gc_delete_range`.
-    sessions
-        .sess_pool
-        .exec_restricted_sql_with(
-            "DELETE FROM mysql.gc_delete_range WHERE job_id = %?",
-            &[tidb_sqlescape::SqlArg::Signed(drop_job_id)],
-        )
-        .map_err(DdlPlanError::from_mysql_error)?;
-    // Go `clearTablePlacementAndBundles`.
-    {
-        let mut table = table.write();
-        if table.placement_policy_ref.take().is_some() {
-            placement_bundles.push(tidb_placement::new_bundle(table.id));
-        }
-        if let Some(partition) = table.partition.as_ref() {
-            for ordinal in 0..partition.read().definitions.len() {
-                let mut cleared = None;
-                partition.read().definitions.update(ordinal, |definition| {
-                    if definition.placement_policy_ref.take().is_some() {
-                        cleared = Some(definition.id);
-                    }
-                });
-                if let Some(id) = cleared {
-                    placement_bundles.push(tidb_placement::new_bundle(id));
-                }
-            }
-        }
-    }
+    clear_table_placement_and_bundles(&table, placement_bundles)?;
     let mut table_info = table.read().clone_like_go();
     table_info.state = SchemaState::PUBLIC;
     table_info.update_ts = start_ts;
     let meta = txn.meta();
     meta.create_table_and_set_auto_id(schema_id, &table_info, auto_ids)
         .map_err(|error| job_meta_error(&meta, error))?;
+
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockRecoverTableCommitErr").is_some_and(|val| val.bool())
+        && MOCK_RECOVER_TABLE_COMMIT_ERR_ONCE
+            .compare_exchange(0, 1, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+            .is_ok()
+    {
+        // Go ignores an Enable error here: the step's error is the label
+        // rule update's.
+        let _ = tidb_failpoint::enable("tikvclient/mockCommitErrorOpt", "return(true)");
+    }
+
     label_rules
         .push(
             label_rules::update_label_rules(
@@ -823,6 +838,83 @@ fn recover_table(
         )
         .map_err(|error| cancel_ddl_job(active, error))
 }
+
+/// Go `worker.removeRecoverGCDeleteRange`: the dropped job's delete ranges
+/// go, in the step's own transaction (`jobCtx.mustRollbackTxnOnError`), so a
+/// step that fails keeps them. Go's `w.sess == nil` branch
+/// (`delRange.removeFromGCDeleteRange` over the pool) has no counterpart: a
+/// step here always runs with its session.
+fn remove_recover_gc_delete_range(txn: &mut JobTxn<'_>, drop_job_id: i64) -> Result<(), DdlPlanError> {
+    if drop_job_id == 0 {
+        return Ok(());
+    }
+    txn.set_must_rollback_txn_on_error();
+    // Go `util.RemoveMultiFromGCDeleteRange`.
+    txn.execute(
+        "DELETE FROM mysql.gc_delete_range WHERE job_id = %?",
+        "recover_table",
+        &[tidb_sqlescape::SqlArg::Signed(drop_job_id)],
+    )
+    .map_err(DdlPlanError::from_mysql_error)?;
+    Ok(())
+}
+
+/// Go `worker.removeRecoverSchemaGCDeleteRange`: the delete ranges of the
+/// schema's drop job, else of each table's distinct drop job, once.
+fn remove_recover_schema_gc_delete_range(
+    txn: &mut JobTxn<'_>,
+    schema_drop_job_id: i64,
+    recover_tables: &[GoShared<tidb_model::RecoverTableInfo>],
+) -> Result<(), DdlPlanError> {
+    if schema_drop_job_id != 0 {
+        return remove_recover_gc_delete_range(txn, schema_drop_job_id);
+    }
+    let mut seen_drop_job_ids = std::collections::HashSet::new();
+    for recover_info in recover_tables {
+        let drop_job_id = recover_info.read().drop_job_id;
+        if drop_job_id == 0 || !seen_drop_job_ids.insert(drop_job_id) {
+            continue;
+        }
+        remove_recover_gc_delete_range(txn, drop_job_id)?;
+    }
+    Ok(())
+}
+
+/// Go `clearTablePlacementAndBundles`: the recovered table and its
+/// partitions lose their placement references, and each one cleared gets an
+/// empty bundle. Go's `PutRuleBundlesWithDefaultRetry` here is the step's
+/// `deliver_placement_bundles`, which puts these with the step's other
+/// bundles before the step commits.
+fn clear_table_placement_and_bundles(
+    table: &GoShared<tidb_model::TableInfo>,
+    placement_bundles: &mut Vec<tidb_placement::Bundle>,
+) -> Result<(), DdlPlanError> {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockClearTablePlacementAndBundlesErr").is_some() {
+        return Err(DdlPlanError::plain_refusal("mock error for clearTablePlacementAndBundles"));
+    }
+    let mut table = table.write();
+    if table.placement_policy_ref.take().is_some() {
+        placement_bundles.push(tidb_placement::new_bundle(table.id));
+    }
+    if let Some(partition) = table.partition.as_ref() {
+        for ordinal in 0..partition.read().definitions.len() {
+            let mut cleared = None;
+            partition.read().definitions.update(ordinal, |definition| {
+                if definition.placement_policy_ref.take().is_some() {
+                    cleared = Some(definition.id);
+                }
+            });
+            if let Some(id) = cleared {
+                placement_bundles.push(tidb_placement::new_bundle(id));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Go `mockRecoverTableCommitErrOnce`: `mockRecoverTableCommitErr` mocks the
+/// commit error once.
+static MOCK_RECOVER_TABLE_COMMIT_ERR_ONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Go `finishRecoverTable` / `finishRecoverSchema`: a recover job that found
 /// GC on enables it again, however it ended.
@@ -946,7 +1038,19 @@ pub(crate) fn recover_table_by_job_or_name<S: MetaSnapshot>(
         _ => table_info.name.lowercase().to_owned(),
     };
     if !new_name.is_empty() {
+        let old_name = table_info.name.lowercase().to_owned();
         table_info.name = tidb_ast::CiString::new(new_name);
+        // A self-reference follows the rename.
+        let old_schema = job.schema_name.to_string().go_to_lower();
+        for fk in table_info.foreign_keys.iter_deref() {
+            let mut fk = fk.write();
+            if fk.version >= tidb_model::table::FK_VERSION1
+                && fk.ref_schema.lowercase() == old_schema
+                && fk.ref_table.lowercase() == old_name
+            {
+                fk.ref_table = table_info.name.clone();
+            }
+        }
     }
     // Check that the table ID does not exist (Go `is.TableByID`, over the
     // metadata this catalog image holds).
@@ -1018,6 +1122,18 @@ pub(crate) fn recover_table_by_job_or_name<S: MetaSnapshot>(
         old_schema_name: job.schema_name.to_string(),
         old_table_name,
     };
+    // Go `executor.RecoverTable`: `checkRecoverTableForeignKeys` against the
+    // table at the recovery's snapshot.
+    crate::foreign_key_build::check_recover_table_foreign_keys(
+        catalog,
+        schema_name.lowercase(),
+        &recover_info,
+        &snapshot_get_table(at, recover_info.snapshot_ts),
+    )?;
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/ddl/afterCheckRecoverTableForeignKeys",
+        &mut recover_info.clone(),
+    );
     let args = tidb_model::RecoverArgs {
         recover_info: Some(GoShared::new(tidb_model::RecoverSchemaInfo {
             recover_table_infos: Some(vec![GoShared::new(recover_info)]),
@@ -1031,6 +1147,22 @@ pub(crate) fn recover_table_by_job_or_name<S: MetaSnapshot>(
         args: tidb_model::JobArgsValue::Recover(Some(GoShared::new(args))),
         id_allocated: false,
     })
+}
+
+/// Go `meta.NewReader(store.GetSnapshot(ts)).GetTable`: `ErrDBNotExists`
+/// for a missing schema, `None` for a missing table.
+fn snapshot_get_table(
+    at: &dyn SnapshotMetaAt,
+    ts: u64,
+) -> impl Fn(i64, i64) -> Result<Option<TableInfo>, DdlPlanError> + '_ {
+    move |schema_id, table_id| {
+        if at.database_at(ts, schema_id)?.is_none() {
+            return Err(DdlPlanError::from(
+                tidb_meta::meta_errors::ERR_DB_NOT_EXISTS.gen_with_stack("database doesn't exist"),
+            ));
+        }
+        at.table_at(ts, schema_id, table_id)
+    }
 }
 
 /// Go `GetRecoverSnapshotTS`.

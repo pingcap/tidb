@@ -23,20 +23,21 @@ use tidb_sqlkiller::{KillSignal, SqlKiller};
 /// Reports whether a DDL statement's session has been interrupted, together
 /// with the Go-compatible kill flag.
 ///
-/// This is Go `isSessionDone` (`pkg/ddl/executor.go:461`). The failpoint-only
-/// `BatchAddTiFlashSendDone` override belongs to the unported batch wait loop;
-/// this pure helper covers the SQL-killer contract shared by that loop and
-/// other DDL callers.
+/// This is Go `isSessionDone` (`pkg/ddl/executor.go`): a test ends the batch
+/// through `BatchAddTiFlashSendDone` with a zero kill flag.
 #[must_use]
 pub fn is_session_done(killer: &SqlKiller) -> (bool, u32) {
+    let mut done = false;
     let killed = killer
         .handle_signal()
         .is_some_and(|error| exeerrors::ERR_QUERY_INTERRUPTED.equal(Some(&error)));
     if killed {
-        (true, KillSignal::QueryInterrupted.raw())
-    } else {
-        (false, 0)
+        return (true, KillSignal::QueryInterrupted.raw());
     }
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/BatchAddTiFlashSendDone", |val| {
+        done = val.bool();
+    });
+    (done, 0)
 }
 
 /// Converts the DDL wait loop's numeric kill flag into the canonical

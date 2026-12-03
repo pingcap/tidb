@@ -333,6 +333,11 @@ fn insert_job_into_delete_range_table(
             if partition_ids.is_empty() {
                 batch_delete_indices_range(wrapper, job_id, job.table_id, &[index_id], alloc)?;
             } else {
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/checkDropGlobalIndex", |val| {
+                    if val.bool() {
+                        panic!("drop global index must not delete partition index range");
+                    }
+                });
                 for physical_id in partition_ids {
                     batch_delete_indices_range(wrapper, job_id, physical_id, &[index_id], alloc)?;
                 }
@@ -615,7 +620,7 @@ const DELETE_DONE_RECORD_SQL: &str =
 fn internal_ddl_context() -> impl tidb_sqlexec::ExecutionContext {
     tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_DDL,
+        tidb_kv::INTERNAL_TXN_DDL,
     )
 }
 
@@ -627,7 +632,7 @@ fn execute_internal(
     sql: &str,
     args: &[tidb_sqlescape::SqlArg<'_>],
 ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
-    tidb_sqlexec::execute_sql(ctx, sctx, sql, args)
+    tidb_sqlexec::exec_sql(ctx, sctx, sql, args)
         .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
 }
 

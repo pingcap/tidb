@@ -23,7 +23,7 @@
 //!   `lockstore_test.go` tests ([`tidb_unistore_lockstore::tests`],
 //!   [`tidb_unistore_lockstore::iterator::tests`]), `detector_test.go::TestDeadlock`
 //!   ([`tidb_unistore_tikv::detector::tests`]), and all 27 `mvcc_test.go` tests plus
-//!   unistore's mock-PD/keyspace surfaces in `tidb-txnkv/src/unistore.rs`.
+//!   unistore's mock-PD/keyspace surfaces in `tidb-kv/src/unistore.rs`.
 //!   Three arms those landed ports skip are exercised HERE because the
 //!   ported store implements them: `TestCheckTxnStatus`'s mismatching-
 //!   primary tail, `TestCheckSecondaryLocksStatus`'s pessimistic-secondary
@@ -119,8 +119,8 @@ fn cop_point_range(table_id: i64, handle: i64) -> coprocessor::KeyRange {
     let start = encode_row_key_with_handle(table_id, &RecordHandle::Int(handle));
     let end = convert_to_prefix_next(start.clone());
     coprocessor::KeyRange {
-        start,
-        end,
+        start: start.into(),
+        end: end.into(),
         ..coprocessor::KeyRange::default()
     }
 }
@@ -174,7 +174,7 @@ fn run_dag(
         store,
         &coprocessor::Request {
             tp: REQ_TYPE_DAG,
-            data,
+            data: data.into(),
             ranges,
             start_ts: DAG_REQUEST_START_TS,
             ..coprocessor::Request::default()
@@ -373,7 +373,7 @@ fn closure_executor_selection_over_point_range_answers_zero_rows() {
 fn check_txn_status_reports_a_foreign_primary_and_rolls_it_back() {
     use tidb_proto::{KvrpcMutation, KvrpcOp};
 
-    let mut store = MvccStore::new();
+    let store = MvccStore::new();
     let pk_here = b"tpk";
     let primary_there = b"another_key";
     let start_ts = 43_u64;
@@ -409,7 +409,7 @@ fn check_txn_status_reports_a_foreign_primary_and_rolls_it_back() {
 
     // MustPessimisticRollback(pk, startTs, startTs) leaves the key free:
     // a fresh optimistic prewrite lands where the standing lock used to be.
-    store.pessimistic_rollback(&[pk_here.to_vec()], start_ts, start_ts);
+    store.pessimistic_rollback(&[pk_here.to_vec()], start_ts, start_ts).unwrap();
     let start_version = 44_u64;
     store
         .prewrite(&PrewriteReq {
@@ -442,7 +442,7 @@ fn check_txn_status_reports_a_foreign_primary_and_rolls_it_back() {
 fn check_secondary_locks_rolls_back_a_pessimistic_secondary() {
     use tidb_proto::{KvrpcMutation, KvrpcOp};
 
-    let mut store = MvccStore::new();
+    let store = MvccStore::new();
     let (pk, secondary) = (b"pk".as_slice(), b"secondary".as_slice());
     store
         .pessimistic_lock(&PessimisticLockReq {

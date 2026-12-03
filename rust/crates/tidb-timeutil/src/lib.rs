@@ -14,6 +14,10 @@
 
 //! TiDB time-zone utilities and context-aware sleep.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod timeutil_errors;
 mod time_zone;
 
@@ -23,154 +27,18 @@ pub use time_zone::{
     TimeZoneError,
 };
 
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::LazyLock;
+use std::time::Duration;
 use tidb_terror::TerrorError;
 use tidb_errno::errcode;
 
-#[derive(Debug, Default)]
-struct SleepContextState {
-    cause: Mutex<Option<SleepError>>,
-    changed: Condvar,
-}
-
-/// Why a [`SleepContext`] finished before the requested duration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SleepError {
-    /// Go `context.Canceled`.
-    Cancelled,
-    /// Go `context.DeadlineExceeded`.
-    DeadlineExceeded,
-}
-
-impl std::fmt::Display for SleepError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Cancelled => "context canceled",
-            Self::DeadlineExceeded => "context deadline exceeded",
-        })
+/// Go `timeutil.Sleep`: blocks until `duration` elapses or `ctx` is done,
+/// whichever comes first; `ctx.Err()` when the context ended first.
+pub fn sleep(ctx: &tidb_gocontext::Context, duration: Duration) -> Result<(), tidb_gocontext::CtxError> {
+    if ctx.sleep(duration) {
+        return Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled));
     }
-}
-
-impl std::error::Error for SleepError {}
-
-/// The cancellation/deadline subset of Go `context.Context` consumed by
-/// [`sleep`]. Clones share cancellation and retain the same deadline.
-#[derive(Clone, Debug, Default)]
-pub struct SleepContext {
-    state: Arc<SleepContextState>,
-    deadline: Option<Instant>,
-}
-
-impl SleepContext {
-    /// A context with no deadline, like `context.Background()`.
-    pub fn background() -> Self {
-        Self::default()
-    }
-
-    /// A background context canceled after `timeout`, like
-    /// `context.WithTimeout(context.Background(), timeout)`.
-    pub fn with_timeout(timeout: Duration) -> Self {
-        Self {
-            state: Arc::new(SleepContextState::default()),
-            deadline: Instant::now().checked_add(timeout),
-        }
-    }
-
-    /// Cancels this context and wakes every current sleeper.
-    pub fn cancel(&self) {
-        let mut cause = self
-            .state
-            .cause
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if cause.is_none() {
-            *cause = Some(
-                if self
-                    .deadline
-                    .is_some_and(|deadline| deadline <= Instant::now())
-                {
-                    SleepError::DeadlineExceeded
-                } else {
-                    SleepError::Cancelled
-                },
-            );
-        }
-        drop(cause);
-        self.state.changed.notify_all();
-    }
-
-    /// Whether explicit cancellation or the deadline has already fired.
-    pub fn is_cancelled(&self) -> bool {
-        self.state
-            .cause
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some()
-            || self
-                .deadline
-                .is_some_and(|deadline| deadline <= Instant::now())
-    }
-
-    /// Time remaining until this context's deadline, or `None` when it has
-    /// no deadline. An elapsed deadline returns zero.
-    pub fn remaining(&self) -> Option<Duration> {
-        self.deadline
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-    }
-}
-
-/// Go `timeutil.Sleep`: blocks until `duration` elapses or `context` is
-/// canceled/deadlined, whichever happens first.
-pub fn sleep(context: &SleepContext, duration: Duration) -> Result<(), SleepError> {
-    let started = Instant::now();
-    let sleep_deadline = started.checked_add(duration);
-    let wait_deadline = match (sleep_deadline, context.deadline) {
-        (Some(sleep_deadline), Some(context_deadline)) => {
-            Some(sleep_deadline.min(context_deadline))
-        }
-        (Some(sleep_deadline), None) => Some(sleep_deadline),
-        (None, Some(context_deadline)) => Some(context_deadline),
-        (None, None) => None,
-    };
-    let mut cause = context
-        .state
-        .cause
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    loop {
-        if let Some(cause) = *cause {
-            return Err(cause);
-        }
-
-        let now = Instant::now();
-        if context.deadline.is_some_and(|context_deadline| {
-            context_deadline <= now
-                && sleep_deadline.is_none_or(|sleep_deadline| context_deadline <= sleep_deadline)
-        }) {
-            *cause = Some(SleepError::DeadlineExceeded);
-            return Err(SleepError::DeadlineExceeded);
-        }
-        if sleep_deadline.is_some_and(|sleep_deadline| sleep_deadline <= now) {
-            return Ok(());
-        }
-
-        let Some(remaining) = wait_deadline.map(|deadline| deadline.saturating_duration_since(now))
-        else {
-            cause = context
-                .state
-                .changed
-                .wait(cause)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            continue;
-        };
-        let (next, _) = context
-            .state
-            .changed
-            .wait_timeout(cause, remaining)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cause = next;
-    }
+    Ok(())
 }
 
 /// `ErrUnknownTimeZone` (Go `errors.go`): unknown time zone.
@@ -186,24 +54,15 @@ mod tests {
     fn test_sleep() {
         let context_timeout = Duration::from_millis(10);
         let sleep_time = Duration::from_secs(10);
-        let context = SleepContext::with_timeout(context_timeout);
-        let now = Instant::now();
+        let (ctx, _cancel) =
+            tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), context_timeout);
+        let now = std::time::Instant::now();
 
-        let _ = sleep(&context, sleep_time);
+        let err = sleep(&ctx, sleep_time);
 
         let since = now.elapsed();
         assert!(since > context_timeout);
         assert!(since < sleep_time);
-    }
-
-    #[test]
-    fn context_remaining_tracks_the_deadline() {
-        assert_eq!(SleepContext::background().remaining(), None);
-        let context = SleepContext::with_timeout(Duration::from_millis(50));
-        assert!(context
-            .remaining()
-            .is_some_and(|left| left <= Duration::from_millis(50)));
-        std::thread::sleep(Duration::from_millis(60));
-        assert_eq!(context.remaining(), Some(Duration::ZERO));
+        assert_eq!(err, Err(tidb_gocontext::CtxError::DeadlineExceeded));
     }
 }

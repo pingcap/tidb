@@ -39,11 +39,11 @@ use tidb_planner_core_operator_physicalop::fragment::{
 use tidb_planner_core_operator_physicalop::{MppTask, PhysicalPlan, PhysicalTableScan};
 use tidb_proto::mpp::{ReportTaskStatusRequest, TaskMeta};
 use tidb_proto::tipb::{self, EncodeType, ExecType};
-use tidb_txnkv::{
-    KeyRange, MppBuildTasksRequest, MppClient, MppContext, MppError, MppQueryId, MppRpcError,
-    MppStoreTask, MppTaskLocation, MppVersion, QueryResponseError, QueryResultSubset,
-    RegionBackoffBudget,
+use tidb_kv::{
+    KeyRange, MppBuildTasksRequest, MppClient, MppError, MppQueryId, MppRpcError,
+    MppStoreTask, MppTaskLocation, MppTaskState, MppVersion, QueryResponseError, QueryResultSubset,
 };
+use tikv_client::tikv::Backoffer;
 
 use crate::mpp_coordinator::MppGatherResponse;
 use crate::mppcoordmanager::{CoordinatorUniqueId, MppCoordinator, INSTANCE_MPP_COORDINATOR_MANAGER};
@@ -306,7 +306,7 @@ struct GeneratorContext<'a> {
     catalog: &'a tidb_infoschema::SessionExtendedInfoSchema,
     statement: &'a PushdownStatementContext,
     client: &'a Arc<dyn MppClient>,
-    mpp_ctx: &'a Arc<dyn MppContext>,
+    mpp_ctx: &'a tidb_gocontext::Context,
     start_ts: u64,
 }
 
@@ -404,13 +404,13 @@ impl MppTaskGeneratorContext for GeneratorContext<'_> {
 
     fn construct_mpp_tasks(
         &self,
-        req: &MppBuildTasksRequest,
+        req: MppBuildTasksRequest,
     ) -> Result<Vec<Arc<dyn MppTaskLocation>>, PlanError> {
         let kv_context = self
             .statement
             .kv_context
             .as_ref()
-            .map(tidb_txnkv::StatementKvContextCell::get)
+            .map(tidb_kv::StatementKvContextCell::get)
             .unwrap_or_default()
             // Go `MPPClient.ConstructMPPTasks`: `ctx = context.WithValue(ctx,
             // tikv.TxnStartKey(), req.StartTS)`.
@@ -480,6 +480,9 @@ struct Reports {
 pub struct CoordinatorReports {
     /// Go `closed` and `finishCh`.
     closed: Arc<AtomicBool>,
+    /// Go `mppReqs`' states under Go `mu`, which orders a task's dispatch
+    /// against the gather's cancel.
+    tasks: Mutex<MppTaskStates>,
     dispatch_failed: AtomicBool,
     all_reports_handled: AtomicBool,
     mu: Mutex<Reports>,
@@ -487,9 +490,61 @@ pub struct CoordinatorReports {
     report_status_ch: Condvar,
 }
 
+/// Each dispatch request's store, its meta and its state (Go
+/// `MPPDispatchRequest.State`), in dispatch order.
+#[derive(Default)]
+struct MppTaskStates {
+    tasks: Vec<(TaskMeta, MppTaskState)>,
+}
+
 impl CoordinatorReports {
     fn lock(&self) -> std::sync::MutexGuard<'_, Reports> {
         self.mu.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_tasks(&self) -> std::sync::MutexGuard<'_, MppTaskStates> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Go `tryStartDispatch`: uses the same lock as `cancelMppTasks` so
+    /// starting and cancelling a task are ordered. If cancellation wins,
+    /// `dispatchAll` skips the task. If dispatch wins, the task is running
+    /// and its store is included in the cancel request.
+    fn try_start_dispatch(&self, index: usize) -> bool {
+        let mut tasks = self.lock_tasks();
+        let Some((_, state)) = tasks.tasks.get_mut(index) else {
+            return false;
+        };
+        if *state != MppTaskState::Ready {
+            return false;
+        }
+        *state = MppTaskState::Running;
+        true
+    }
+
+    /// Go `cancelMppTasks`: one cancel request per store running a task,
+    /// once (every request is then cancelled, so a second call returns).
+    fn cancel_mpp_tasks(&self, client: &Arc<dyn MppClient>) {
+        let param = {
+            let mut tasks = self.lock_tasks();
+            match tasks.tasks.first() {
+                None => return,
+                Some((_, MppTaskState::Cancelled)) => return,
+                Some(_) => {}
+            }
+            let mut store_addresses = HashMap::new();
+            for (meta, state) in &mut tasks.tasks {
+                if *state == MppTaskState::Running {
+                    store_addresses.insert(meta.address.clone(), true);
+                }
+                *state = MppTaskState::Cancelled;
+            }
+            tidb_kv::CancelMppTasksParam {
+                store_addresses,
+                requests: tasks.tasks.iter().map(|(meta, _)| meta.clone()).collect(),
+            }
+        };
+        client.cancel_mpp_tasks(param);
     }
 }
 
@@ -583,29 +638,8 @@ pub struct LocalMppCoordinator {
     ru_details: Option<Arc<tikv_client::RuDetails>>,
     /// Go `execdetails.RUV2MetricsFromContext(ctx)`.
     ruv2_metrics: Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
-}
-
-/// The coordinator's context: the statement's, cancelled once the
-/// coordinator closes (Go `ctxChild, c.cancelFunc = context.WithCancel(ctx)`).
-struct CoordinatorContext {
-    memory: StatementMemory,
-    closed: Arc<AtomicBool>,
-}
-
-impl MppContext for CoordinatorContext {
-    fn check(&self) -> Result<(), tidb_terror::MysqlError> {
-        tidb_txnkv::MppContext::check(&self.memory)?;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_exeerrors::ERR_QUERY_INTERRUPTED.gen_with_stack_by_args(&[]),
-            ));
-        }
-        Ok(())
-    }
-
-    fn consume(&self, bytes: i64) {
-        tidb_txnkv::MppContext::consume(&self.memory, bytes);
-    }
+    /// Go `cancelFunc` of the dispatch context (`ctxChild`).
+    cancel_func: Option<tidb_gocontext::CancelFunc>,
 }
 
 impl LocalMppCoordinator {
@@ -644,6 +678,7 @@ impl LocalMppCoordinator {
             runtime_stats_coll: ctx.executor_runtime_stats_source().cloned(),
             ru_details: ctx.ru_details(),
             ruv2_metrics: ctx.ruv2_metrics().cloned(),
+            cancel_func: None,
         }
     }
 
@@ -677,11 +712,11 @@ impl LocalMppCoordinator {
     ) -> Result<Vec<KeyRange>, ExecError> {
         let (start_ts, mpp_query_id, gather_id) = (self.start_ts, self.mpp_query_id, self.gather_id);
         let statement = crate::remote_scan::pushdown_statement_context(ctx);
-        let closed = Arc::clone(&self.reports.closed);
-        let mpp_ctx: Arc<dyn MppContext> = Arc::new(CoordinatorContext {
-            memory: statement.memory.clone(),
-            closed: Arc::clone(&closed),
-        });
+        // Go `ctxChild, c.cancelFunc = context.WithCancel(ctx)`.
+        let (mpp_ctx, cancel_func) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        self.cancel_func = Some(cancel_func);
+        let memory = statement.memory.clone();
         let gen_ctx = GeneratorContext {
             ctx,
             catalog,
@@ -726,7 +761,7 @@ impl LocalMppCoordinator {
             let kv_context = statement
                 .kv_context
                 .as_ref()
-                .map(tidb_txnkv::StatementKvContextCell::get)
+                .map(tidb_kv::StatementKvContextCell::get)
                 .unwrap_or_default();
             let rpc_interceptor = statement.rpc_interceptor.clone();
             // Go: `_, allowTiFlashFallback := AllowFallbackToTiKV[kv.TiFlash]`.
@@ -735,6 +770,7 @@ impl LocalMppCoordinator {
                 dispatch_all(
                     &client,
                     &mpp_ctx,
+                    &memory,
                     &kv_context,
                     &rpc_interceptor,
                     need_trigger_fallback,
@@ -756,6 +792,9 @@ impl LocalMppCoordinator {
     /// id, so it does that here.
     fn close_without_report(&mut self) {
         self.reports.closed.store(true, Ordering::Release);
+        if let Some(cancel_func) = &self.cancel_func {
+            cancel_func.cancel();
+        }
         self.resp_rx = None;
         if let Some(dispatch_all) = self.dispatch_all.take() {
             let _ = dispatch_all.join();
@@ -862,11 +901,7 @@ impl LocalMppCoordinator {
         for i in 0..sink.schema().map_or(0, |schema| schema.columns.len()) {
             dag_req.output_offsets.push(i as u32);
         }
-        dag_req.encode_type = Some(if pf.is_root {
-            EncodeType::TypeChunk
-        } else {
-            EncodeType::TypeChBlock
-        } as i32);
+        set_mpp_encode_type(ctx, &mut dag_req, pf.is_root);
         let mut zone_helper = TaskZoneInfoHelper::init(all_tiflash_store_info);
         let rg_name = if tidb_vardef::ENABLE_RESOURCE_CONTROL.load(Ordering::SeqCst) {
             statement.resource_group_name.clone()
@@ -925,23 +960,32 @@ impl LocalMppCoordinator {
 /// `respChan` closes once they all end.
 fn dispatch_all(
     client: &Arc<dyn MppClient>,
-    mpp_ctx: &Arc<dyn MppContext>,
-    kv_context: &tidb_txnkv::StatementKvContext,
-    rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
+    mpp_ctx: &tidb_gocontext::Context,
+    memory: &StatementMemory,
+    kv_context: &tidb_kv::StatementKvContext,
+    rpc_interceptor: &tidb_kv::RpcInterceptorOption,
     need_trigger_fallback: bool,
     mpp_reqs: Vec<MppDispatchRequest>,
     reports: &CoordinatorReports,
     resp_tx: &SyncSender<MppResponse>,
 ) {
+    reports.lock_tasks().tasks = mpp_reqs
+        .iter()
+        .map(|task| (task.meta.clone(), MppTaskState::Ready))
+        .collect();
     std::thread::scope(|scope| {
-        for task in mpp_reqs {
+        for (index, task) in mpp_reqs.into_iter().enumerate() {
             if reports.closed.load(Ordering::Acquire) {
                 break;
+            }
+            if !reports.try_start_dispatch(index) {
+                continue;
             }
             scope.spawn(move || {
                 handle_dispatch_req(
                     client,
                     mpp_ctx,
+                    memory,
                     kv_context,
                     rpc_interceptor,
                     need_trigger_fallback,
@@ -960,7 +1004,7 @@ fn dispatch_all(
 fn trigger_fallback(need_trigger_fallback: bool, err: MppError) -> MppError {
     match err {
         MppError::Other(_) if need_trigger_fallback => MppError::Sql(
-            tidb_terror::MysqlError::from_terror(&tidb_txnkv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT),
+            tidb_terror::MysqlError::from_terror(&tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT),
         ),
         err => err,
     }
@@ -981,9 +1025,10 @@ fn dispatch_log_fields(req_meta: &TaskMeta, err: String) -> [tidb_log::Field; 4]
 #[allow(clippy::too_many_arguments)]
 fn handle_dispatch_req(
     client: &Arc<dyn MppClient>,
-    mpp_ctx: &Arc<dyn MppContext>,
-    kv_context: &tidb_txnkv::StatementKvContext,
-    rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
+    mpp_ctx: &tidb_gocontext::Context,
+    memory: &StatementMemory,
+    kv_context: &tidb_kv::StatementKvContext,
+    rpc_interceptor: &tidb_kv::RpcInterceptorOption,
     need_trigger_fallback: bool,
     req: MppDispatchRequest,
     reports: &CoordinatorReports,
@@ -1005,10 +1050,13 @@ fn handle_dispatch_req(
             region_peers: Vec::new(),
         });
     // Go `backoff.NewBackoffer(ctx, copr.CopNextMaxBackoff)`.
-    let mut bo = RegionBackoffBudget::campaign_default();
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/ReduceCopNextMaxBackoff").is_some_and(|val| val.bool()) {
-        bo = RegionBackoffBudget::new(std::time::Duration::from_millis(2));
-    }
+    let mut bo_max_sleep = tidb_copr::cop_client::COP_NEXT_MAX_BACKOFF;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/internal/mpp/ReduceCopNextMaxBackoff", |val| {
+        if val.bool() {
+            bo_max_sleep = 2;
+        }
+    });
+    let mut bo = Backoffer::new(Default::default(), bo_max_sleep);
     let rpc_resp = loop {
         match client.dispatch_mpp_task(
             mpp_ctx,
@@ -1039,7 +1087,7 @@ fn handle_dispatch_req(
             );
             reports.dispatch_failed.store(true, Ordering::Release);
             // if NeedTriggerFallback is true, we return timeout to trigger tikv's fallback
-            send_error(resp_tx, &trigger_fallback(need_trigger_fallback, err));
+            send_error(resp_tx, reports, client, &trigger_fallback(need_trigger_fallback, err));
             return;
         }
     };
@@ -1049,16 +1097,15 @@ fn handle_dispatch_req(
             &dispatch_log_fields(&req.meta, error.msg.clone()),
         );
         reports.dispatch_failed.store(true, Ordering::Release);
-        send_error(resp_tx, &MppError::Other(error.msg));
+        send_error(resp_tx, reports, client, &MppError::Other(error.msg));
         return;
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/mppNonRootTaskError").is_some_and(|val| val.bool()) && !req.is_root {
         std::thread::sleep(Duration::from_secs(1));
         reports.dispatch_failed.store(true, Ordering::Release);
-        send_error(
-            resp_tx,
+        send_error(resp_tx, reports, client,
             &MppError::Sql(tidb_terror::MysqlError::from_terror(
-                &tidb_txnkv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT,
+                &tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT,
             )),
         );
         return;
@@ -1085,6 +1132,7 @@ fn handle_dispatch_req(
     receive_results(
         client,
         mpp_ctx,
+        memory,
         kv_context,
         rpc_interceptor,
         need_trigger_fallback,
@@ -1120,13 +1168,14 @@ fn mpp_stream_error(reports: &CoordinatorReports, msg: &str, req_meta: &TaskMeta
 #[allow(clippy::too_many_arguments)]
 fn receive_results(
     client: &Arc<dyn MppClient>,
-    mpp_ctx: &Arc<dyn MppContext>,
-    kv_context: &tidb_txnkv::StatementKvContext,
-    rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
+    mpp_ctx: &tidb_gocontext::Context,
+    memory: &StatementMemory,
+    kv_context: &tidb_kv::StatementKvContext,
+    rpc_interceptor: &tidb_kv::RpcInterceptorOption,
     need_trigger_fallback: bool,
     req_meta: &TaskMeta,
     task_meta: TaskMeta,
-    bo: &mut RegionBackoffBudget,
+    bo: &mut Backoffer,
     reports: &CoordinatorReports,
     resp_tx: &SyncSender<MppResponse>,
 ) {
@@ -1144,7 +1193,7 @@ fn receive_results(
     };
     let stream = loop {
         match client.establish_mpp_conns(
-            Arc::clone(mpp_ctx),
+            mpp_ctx,
             &req_meta.address,
             &task_meta,
             &receiver,
@@ -1166,15 +1215,15 @@ fn receive_results(
         Ok(stream) => stream,
         Err(err) => {
             // if NeedTriggerFallback is true, we return timeout to trigger tikv's fallback
-            send_error(resp_tx, &trigger_fallback(need_trigger_fallback, err));
+            send_error(resp_tx, reports, client, &trigger_fallback(need_trigger_fallback, err));
             return;
         }
     };
     loop {
         match stream.next() {
             Ok(Some(resp)) => {
-                let resp_size = stream.release_packet_memory();
-                if send_to_resp_ch(mpp_ctx, resp_tx, resp, resp_size) {
+                let resp_size = stream.packet_size();
+                if send_to_resp_ch(memory, resp_tx, resp, resp_size) {
                     break;
                 }
             }
@@ -1186,7 +1235,7 @@ fn receive_results(
                     }
                     // if NeedTriggerFallback is true, we return timeout to trigger tikv's fallback
                     (None, QueryResponseError::Source(err)) => {
-                        send_error(resp_tx, &trigger_fallback(need_trigger_fallback, MppError::Other(err)));
+                        send_error(resp_tx, reports, client, &trigger_fallback(need_trigger_fallback, MppError::Other(err)));
                     }
                     (None, err) => {
                         let _ = resp_tx.send(Err(err));
@@ -1204,9 +1253,9 @@ fn receive_results(
 /// a charge the statement's quota refuses is sent as the response's error,
 /// as Go's recovered `Consume` panic is. `true` once the gather has gone.
 fn send_to_resp_ch(
-    mpp_ctx: &Arc<dyn MppContext>,
+    memory: &StatementMemory,
     resp_tx: &SyncSender<MppResponse>,
-    resp: tidb_txnkv::QueryResultSubset,
+    resp: tidb_kv::QueryResultSubset,
     resp_size: i64,
 ) -> bool {
     let resp_size = if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/testMPPOOMPanic").is_some_and(|val| val.bool()) && resp_size != 0 {
@@ -1214,21 +1263,30 @@ fn send_to_resp_ch(
     } else {
         resp_size
     };
-    mpp_ctx.consume(resp_size);
-    let resp = match mpp_ctx.check() {
+    let _ = memory.stmt_tracker().consume(resp_size);
+    let resp = match memory.check() {
         Ok(()) => Ok(resp),
-        Err(err) => Err(QueryResponseError::Sql {
-            code: err.code,
-            message: err.message,
-        }),
+        Err(err) => {
+            let err = err.to_mysql_error();
+            Err(QueryResponseError::Sql {
+                code: err.code,
+                message: err.message,
+            })
+        }
     };
     let exit = resp_tx.send(resp).is_err();
-    mpp_ctx.consume(-resp_size);
+    let _ = memory.stmt_tracker().consume(-resp_size);
     exit
 }
 
-/// Go `sendError`.
-fn send_error(resp_tx: &SyncSender<MppResponse>, err: &MppError) {
+/// Go `sendError`: the error goes to the response channel, and the gather's
+/// running tasks are cancelled on their stores.
+fn send_error(
+    resp_tx: &SyncSender<MppResponse>,
+    reports: &CoordinatorReports,
+    client: &Arc<dyn MppClient>,
+    err: &MppError,
+) {
     let err = match err {
         MppError::Sql(err) => QueryResponseError::Sql {
             code: err.code,
@@ -1237,9 +1295,10 @@ fn send_error(resp_tx: &SyncSender<MppResponse>, err: &MppError) {
         MppError::Other(message) => QueryResponseError::Source(message.clone()),
     };
     let _ = resp_tx.send(Err(err));
+    reports.cancel_mpp_tasks(client);
 }
 
-impl tidb_txnkv::Response for LocalMppCoordinator {
+impl tidb_kv::Response for LocalMppCoordinator {
     /// Go `Next` / `nextImpl`: the next root packet, checking the
     /// statement's kill every three seconds while waiting.
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
@@ -1284,6 +1343,17 @@ impl Drop for LocalMppCoordinator {
     fn drop(&mut self) {
         self.close_without_report();
     }
+}
+
+
+/// Go `setMPPEncodeType`: an intermediate fragment answers in CHBlock, the
+/// root as `distsql.SetEncodeType` says for the session.
+fn set_mpp_encode_type(ctx: &crate::StmtContext, dag_req: &mut tipb::DagRequest, is_root: bool) {
+    if !is_root {
+        dag_req.encode_type = Some(EncodeType::TypeChBlock as i32);
+        return;
+    }
+    crate::builder_utils::set_encode_type(ctx, dag_req);
 }
 
 #[cfg(test)]
@@ -1353,6 +1423,151 @@ mod tests {
             tidb_zone: tidb_zone.to_owned(),
             current_task_zone: task_zone.to_owned(),
             is_root,
+        }
+    }
+
+    fn task_meta(task_id: i64, address: &str) -> TaskMeta {
+        TaskMeta { task_id, address: address.to_owned(), start_ts: 7, gather_id: 3, ..TaskMeta::default() }
+    }
+
+    fn reports_with(tasks: &[(i64, &str, MppTaskState)]) -> CoordinatorReports {
+        let reports = CoordinatorReports::default();
+        reports.lock_tasks().tasks =
+            tasks.iter().map(|&(id, address, state)| (task_meta(id, address), state)).collect();
+        reports
+    }
+
+    /// Go `TestDispatchCancelRace`.
+    #[test]
+    fn test_dispatch_cancel_race() {
+        // cancel wins: holding the coordinator lock, the dispatch cannot
+        // inspect the task until cancellation has changed its state.
+        let reports = Arc::new(reports_with(&[(1, "a", MppTaskState::Ready)]));
+        let mut guard = reports.lock_tasks();
+        let (started, dispatch_started) = std::sync::mpsc::channel();
+        let dispatch = {
+            let reports = Arc::clone(&reports);
+            std::thread::spawn(move || {
+                started.send(()).unwrap();
+                reports.try_start_dispatch(0)
+            })
+        };
+        dispatch_started.recv().unwrap();
+        guard.tasks[0].1 = MppTaskState::Cancelled;
+        drop(guard);
+        assert!(!dispatch.join().unwrap());
+        assert_eq!(reports.lock_tasks().tasks[0].1, MppTaskState::Cancelled);
+
+        // dispatch wins: the task is running when cancellation, under the
+        // same lock, collects the stores to cancel.
+        let reports = reports_with(&[(1, "a", MppTaskState::Ready)]);
+        assert!(reports.try_start_dispatch(0));
+        assert_eq!(reports.lock_tasks().tasks[0].1, MppTaskState::Running);
+    }
+
+    /// Go `MPPClient` as `cancelMppTasks` calls it: the cancels it was sent.
+    #[derive(Debug, Default)]
+    struct CancelRecorder(Mutex<Vec<tidb_kv::CancelMppTasksParam>>);
+
+    impl MppClient for CancelRecorder {
+        fn cancel_mpp_tasks(&self, param: tidb_kv::CancelMppTasksParam) {
+            self.0.lock().unwrap().push(param);
+        }
+        fn construct_mpp_tasks(
+            &self,
+            _: &tidb_gocontext::Context,
+            _: MppBuildTasksRequest,
+            _: &tidb_kv::StatementKvContext,
+            _: tidb_tiflashcompute::DispatchPolicy,
+            _: tidb_tiflash::ReplicaRead,
+            _: &mut dyn FnMut(String),
+        ) -> Result<Vec<MppStoreTask>, MppError> {
+            unreachable!()
+        }
+        fn dispatch_mpp_task(
+            &self,
+            _: &tidb_gocontext::Context,
+            _: &MppStoreTask,
+            _: &TaskMeta,
+            _: &[u8],
+            _: &tidb_kv::StatementKvContext,
+            _: &tidb_kv::RpcInterceptorOption,
+            _: &mut Backoffer,
+        ) -> Result<tidb_proto::mpp::DispatchTaskResponse, MppRpcError> {
+            unreachable!()
+        }
+        fn establish_mpp_conns(
+            &self,
+            _: &tidb_gocontext::Context,
+            _: &str,
+            _: &TaskMeta,
+            _: &TaskMeta,
+            _: &tidb_kv::StatementKvContext,
+            _: &tidb_kv::RpcInterceptorOption,
+            _: &mut Backoffer,
+        ) -> Result<Box<dyn tidb_kv::MppStreamResponse>, MppRpcError> {
+            unreachable!()
+        }
+        fn get_mpp_store_count(&self) -> Result<usize, String> {
+            unreachable!()
+        }
+    }
+
+    /// Go `cancelMppTasks`: one cancel names the stores of the running tasks
+    /// only (a task not yet dispatched needs none), every task is then
+    /// cancelled and is never dispatched, and a second cancel sends nothing.
+    #[test]
+    fn test_cancel_mpp_tasks_cancels_running_stores_once() {
+        let recorder = Arc::new(CancelRecorder::default());
+        let client: Arc<dyn MppClient> = Arc::clone(&recorder) as Arc<dyn MppClient>;
+        let reports = reports_with(&[
+            (1, "a", MppTaskState::Running),
+            (2, "b", MppTaskState::Ready),
+            (3, "a", MppTaskState::Running),
+            (4, "c", MppTaskState::Running),
+        ]);
+        reports.cancel_mpp_tasks(&client);
+        reports.cancel_mpp_tasks(&client);
+        let sent = recorder.0.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        let mut stores: Vec<_> = sent[0].store_addresses.keys().cloned().collect();
+        stores.sort();
+        assert_eq!(stores, ["a", "c"]);
+        assert_eq!(sent[0].requests[0].start_ts, 7);
+        assert!(reports.lock_tasks().tasks.iter().all(|(_, state)| *state == MppTaskState::Cancelled));
+        assert!(!reports.try_start_dispatch(1));
+    }
+
+    /// Go `sendError`: the error is the gather's response, and the tasks
+    /// running on their stores are cancelled.
+    #[test]
+    fn test_send_error_cancels_running_tasks() {
+        let recorder = Arc::new(CancelRecorder::default());
+        let client: Arc<dyn MppClient> = Arc::clone(&recorder) as Arc<dyn MppClient>;
+        let reports = reports_with(&[(1, "a", MppTaskState::Running), (2, "b", MppTaskState::Running)]);
+        let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel(1);
+        send_error(&resp_tx, &reports, &client, &MppError::Other("dispatch failed".to_owned()));
+        assert!(matches!(resp_rx.try_recv(), Ok(Err(QueryResponseError::Source(message))) if message == "dispatch failed"));
+        let sent = recorder.0.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].store_addresses.len(), 2);
+    }
+
+    /// Go `TestSetMPPEncodeTypeRespectsChunkRPCSetting`.
+    #[test]
+    fn test_set_mpp_encode_type_respects_chunk_rpc_setting() {
+        for enabled in [false, true] {
+            let ctx = crate::StmtContext::default().configure(|ctx| {
+                let _ = ctx.with_enable_chunk_rpc(enabled);
+            });
+            let mut root = tipb::DagRequest::default();
+            super::set_mpp_encode_type(&ctx, &mut root, true);
+            let expected = if enabled { EncodeType::TypeChunk } else { EncodeType::TypeDefault };
+            assert_eq!(root.encode_type, Some(expected as i32));
+
+            let mut intermediate = tipb::DagRequest::default();
+            super::set_mpp_encode_type(&ctx, &mut intermediate, false);
+            assert_eq!(intermediate.encode_type, Some(EncodeType::TypeChBlock as i32));
         }
     }
 
@@ -1596,6 +1811,7 @@ mod tests {
             runtime_stats_coll: Some(Arc::clone(coll) as _),
             ru_details: None,
             ruv2_metrics: None,
+            cancel_func: None,
         }
     }
 
@@ -1657,7 +1873,7 @@ mod tests {
             let mut coord = coordinator(reports, true, &coll);
             let ru_details = Arc::new(tikv_client::RuDetails::new());
             coord.ru_details = Some(Arc::clone(&ru_details));
-            (tidb_txnkv::Response::close(&mut coord), ru_details.tiflash_ru())
+            (tidb_kv::Response::close(&mut coord), ru_details.tiflash_ru())
         };
         let consumption = tikv_client::proto::resource_manager::Consumption {
             r_r_u: 2.5,

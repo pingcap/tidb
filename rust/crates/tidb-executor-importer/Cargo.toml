@@ -8,6 +8,8 @@ repository.workspace = true
 description = "Go pkg/executor/importer: IMPORT INTO's plan, controller, data-file discovery and table import (Rust rewrite)."
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
+utf8_iter = "1"
 tidb-ast = { path = "../tidb-ast" }
 tidb-br = { path = "../tidb-br" }
 tidb-cdcutil = { path = "../tidb-cdcutil" }
@@ -66,6 +68,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 hex = "0.4"
 tikv-client = { workspace = true }

@@ -77,7 +77,7 @@ fn do_submit_task(
     chunk_map: Option<BTreeMap<i32, Vec<Chunk>>>,
 ) -> Result<(i64, TaskBase), Error> {
     let task_manager = tidb_dxf_storage::get_task_manager().map_err(|e| Arc::new(e) as Error)?;
-    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_txnkv::INTERNAL_DIST_TASK);
+    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
     let mut logical = LogicalPlan {
         plan: plan.clone(),
         stmt: stmt.to_owned(),
@@ -101,8 +101,8 @@ fn do_submit_task(
     // Go `kv.IsUserKS(se.GetStore())`: the keyspace of the session that
     // planned the import.
     let keyspace = plan.keyspace.clone();
-    let running_on_user_ks = tidb_txnkv::is_user_keyspace(kernel_type(), &keyspace);
-    let in_job_txn = !tidb_config_kerneltype::is_next_gen() || tidb_txnkv::is_system_keyspace(kernel_type(), &keyspace);
+    let running_on_user_ks = tidb_kv::is_user_keyspace(kernel_type(), &keyspace);
+    let in_job_txn = !tidb_config_kerneltype::is_next_gen() || tidb_kv::is_system_keyspace(kernel_type(), &keyspace);
     let submit = |se: &dyn tidb_dxf_storage::SessionContext, job_id: i64, logical: &mut LogicalPlan, manager: &tidb_dxf_storage::TaskManager| {
         logical.job_id = job_id;
         let plan_ctx = tidb_dxf_planner::PlanCtx {
@@ -201,11 +201,11 @@ fn do_submit_task(
     Ok((job_id, task))
 }
 
-pub(crate) fn kernel_type() -> tidb_txnkv::KernelType {
+pub(crate) fn kernel_type() -> tidb_kv::KernelType {
     if tidb_config_kerneltype::is_next_gen() {
-        tidb_txnkv::KernelType::NextGen
+        tidb_kv::KernelType::NextGen
     } else {
-        tidb_txnkv::KernelType::Classic
+        tidb_kv::KernelType::Classic
     }
 }
 
@@ -215,7 +215,7 @@ pub(crate) fn kernel_type() -> tidb_txnkv::KernelType {
 /// # Errors
 /// The task could not be cancelled, or the job changed meanwhile.
 pub fn cancel_and_wait_import_job(ctx: &Context, keyspace: &str, job_id: i64) -> Result<(), Error> {
-    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_txnkv::INTERNAL_DIST_TASK);
+    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
     let manager = tidb_dxf_storage::get_dxf_svc_task_mgr().map_err(|e| Arc::new(e) as Error)?;
     let key = task_key_in_keyspace(keyspace, job_id);
     match manager.get_task_base_by_key_with_history(&ctx, &key) {
@@ -225,7 +225,33 @@ pub fn cancel_and_wait_import_job(ctx: &Context, keyspace: &str, job_id: i64) ->
                 .map_err(|e| Arc::new(e) as Error)?;
             tidb_dxf_handle::wait_task_done_by_key(&ctx, &key).map_err(|e| Arc::new(e) as Error)
         }
-        Err(e) if e.is(&tidb_dxf_storage::StorageError::TaskNotFound) => cancel_dangling_import_job(&ctx, job_id),
+        Err(e) if e.is(&tidb_dxf_storage::StorageError::TaskNotFound) => {
+            let mut probe_miss_job_id = job_id;
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/executor/afterCancelImportTaskProbeMiss",
+                &mut probe_miss_job_id,
+            );
+            // In next-gen, the import job and DXF task are created in
+            // separate transactions. The job row can exist before the DXF
+            // task row is committed, or the task submission can fail after
+            // the job is created. If the task row is committed after the
+            // lookup, do not wait for it: the dangling fallback either
+            // cancels the still-pending import job or reports that the
+            // scheduler changed the job state first.
+            tidb_logutil::bg_logger().info(
+                "cancel import job directly after initial dxf task lookup found no task",
+                &[
+                    tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id)),
+                    tidb_log::Field::new("taskKey", tidb_log::Value::Str(key.clone())),
+                ],
+            );
+            let mut dangling_job_id = job_id;
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/executor/beforeCancelDanglingImportJob",
+                &mut dangling_job_id,
+            );
+            cancel_dangling_import_job(&ctx, job_id)
+        }
         Err(e) => Err(Arc::new(e)),
     }
 }

@@ -23,13 +23,16 @@
 
 #![allow(missing_docs)]
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_copr::cop_store::NativeCopStore;
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
-use tidb_txnkv::{StatementKvContext, StatementKvContextCell, UnaryCallContext, UnaryCancellation};
+use tidb_kv::{StatementKvContext, StatementKvContextCell};
 
 fn unistore_store() -> TikvStore<tidb_unistore::mock::StorePdClient> {
     let (rpc, pd, cluster) = tidb_unistore::mock::new(Vec::new()).unwrap();
@@ -58,12 +61,12 @@ fn transaction_reads_charge_the_statement_exec_details() {
     let cell = StatementKvContextCell::default();
     cell.publish(statement_context(&exec_details));
     transaction.set_statement_kv_context(cell);
-    let call = UnaryCallContext::new(Duration::from_secs(10), UnaryCancellation::new());
+    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(10)).0;
     transaction.snapshot_get(b"absent", &call).unwrap();
     let charged = exec_details.snapshot();
     assert!(charged.wait_kv_response_duration_ns > 0, "{charged:?}");
     assert!(charged.traffic.sent_kv_total > 0, "{charged:?}");
-    transaction.finish_without_writes().unwrap();
+    transaction.rollback().unwrap();
 }
 
 /// Go `copIteratorWorker`'s `bo`, made on the statement ctx with
@@ -73,7 +76,7 @@ fn transaction_reads_charge_the_statement_exec_details() {
 fn cop_backoffers_built_in_the_statement_ctx_charge_its_backoff() {
     let exec_details = Arc::new(tikv_client::util::ExecDetails::default());
     let kv_context = statement_context(&exec_details).with_txn_start_ts(42);
-    let backoffer = tidb_txnkv::rpc::trace::build_in_ctx(None, kv_context.trace_context(), || {
+    let backoffer = tidb_kv::rpc::trace::build_in_ctx(None, kv_context.trace_context(), || {
         tikv_client::tikv::Backoffer::new(tikv_client::async_util::Cancellation::default(), 20_000)
     });
     assert_eq!(backoffer.txn_start_ts(), Some(42));

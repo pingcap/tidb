@@ -15,6 +15,9 @@
 //! The node's GC sessions (Go `session.CreateSession` for the GC worker)
 //! against an embedded store.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::sync::Arc;
 
 use tidb_gcworker::node::NodeGcSessions;

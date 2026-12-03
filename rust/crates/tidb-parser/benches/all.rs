@@ -14,6 +14,9 @@
 
 //! Single harness for the source-backed parser benchmark workloads.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 #[path = "arena_source.rs"]
 mod arena_source;
 #[path = "digester_source.rs"]

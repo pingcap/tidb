@@ -11,6 +11,7 @@ description = "TiDB pkg/planner/cardinality (Rust)."
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-model = { path = "../tidb-model" }
 tidb-planner-core-base = { path = "../tidb-planner-core-base" }
 tidb-planner-property = { path = "../tidb-planner-property" }
@@ -27,3 +28,7 @@ tidb-expr = { path = "../tidb-expr" }
 tidb-stats = { path = "../tidb-stats" }
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-variable = { path = "../tidb-variable" }
+
+[dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }

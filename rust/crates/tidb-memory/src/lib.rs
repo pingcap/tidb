@@ -14,6 +14,10 @@
 
 //! Memory tracking, OOM actions, resource pools, and global arbitration.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod memory_errors;
 mod action;
 mod arbitrator;
@@ -22,6 +26,8 @@ mod mem_state_recorder;
 mod pool;
 mod process;
 mod tracker;
+mod kill_stop;
+pub use kill_stop::KillStop;
 
 mod global_analyze;
 pub mod gctuner;
@@ -58,7 +64,7 @@ pub use pool::{
 pub use process::host_memory_total;
 pub use process::{
     allocator_live_heap_sample, apply_process_memory_setting, force_read_mem_stats,
-    handle_global_mem_arbitrator_runtime, install_process_arbitrator, mem_total, mem_used,
+    get_mem_total_ignore_err, handle_global_mem_arbitrator_runtime, install_process_arbitrator, mem_total, mem_used,
     override_mem_total, parse_server_memory_limit, read_mem_stats, using_global_mem_arbitration,
     validate_process_memory_setting, ProcessArbitratorRegistration, SERVER_MEMORY_LIMIT,
     global_mem_arbitrator_soft_limit_text, global_mem_arbitrator_work_mode_text,

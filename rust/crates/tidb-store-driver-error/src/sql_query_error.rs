@@ -19,7 +19,7 @@
 //! submitted job through it, does not need the server crate.
 
 use tidb_terror::ERR_RESULT_UNDETERMINED;
-use tidb_txnkv::driver::transaction_error::WriteConflictArgs;
+use tidb_kv::driver::transaction_error::WriteConflictArgs;
 
 use crate::pessimistic_lock_error::LockSqlError;
 

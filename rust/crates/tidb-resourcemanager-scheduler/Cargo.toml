@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
 tidb-cpu = { path = "../tidb-cpu" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -34,6 +34,10 @@
 //!   [`hex::PrettyValue`] tree (Rust has no runtime struct reflection);
 //!   proto types build the tree via their generated field lists.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod file_sink;
 pub mod hex;
 mod log_bridge;

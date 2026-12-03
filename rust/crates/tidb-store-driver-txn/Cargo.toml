@@ -12,6 +12,7 @@ description = "Go `pkg/store/driver/txn`: the TiKV transaction (`tikvTxn`) a ses
 workspace = true
 
 [dependencies]
+arc-swap = "1.9.2"
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-structure = { path = "../tidb-structure" }
@@ -30,14 +31,18 @@ tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-copr = { path = "../tidb-copr" }
 tidb-meta = { path = "../tidb-meta" }
 tidb-codec = { path = "../tidb-codec" }
-tidb-deadlockhistory = { path = "../tidb-deadlockhistory" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-kv = { path = "../tidb-kv" }
+tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-logutil = { path = "../tidb-logutil" }
+tidb-datatype = { path = "../tidb-datatype" }
+tidb-rowcodec = { path = "../tidb-rowcodec" }
+tidb-model = { path = "../tidb-model" }
+tidb-table = { path = "../tidb-table" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tikv-client.workspace = true
 tidb-proto = { path = "../tidb-proto" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-unistore-tikv = { path = "../tidb-unistore-tikv" }
 tidb-unistore-cophandler = { path = "../tidb-unistore-cophandler" }
@@ -45,6 +50,7 @@ tidb-unistore-dbreader = { path = "../tidb-unistore-dbreader" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-util = { path = "../tidb-util" }
 
 [features]

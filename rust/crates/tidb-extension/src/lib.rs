@@ -18,6 +18,10 @@
 //! (`extensions.go`); a custom SQL function's definition (`function.go`),
 //! which `pkg/expression` registers as an `extensionFuncClass`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod session;
 pub use session::{
     ConnEventInfo, ConnEventTp, SessionExtensions, SessionHandler, SessionHandlerFactory,

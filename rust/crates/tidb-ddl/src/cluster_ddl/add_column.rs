@@ -36,6 +36,10 @@ pub(crate) fn add_column_with_info<S: MetaSnapshot>(
     job_context: &dyn DdlSessionContext,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let (schema_id, stored) = locate_table(&catalog, schema, table)?;
+    tidb_failpoint::inject_call_ref::<crate::cluster_ddl::AfterGetSchemaAndTableByIdent>(
+        "github.com/pingcap/tidb/pkg/ddl/afterGetSchemaAndTableByIdent",
+        |f| f(job_context),
+    );
     let stored = stored.read();
     let (mut added, _) = match build_add_column(
         &stored,
@@ -304,6 +308,9 @@ pub(super) fn on_add_column(
     if active.job.is_rollingback() {
         return drop_column::on_drop_column(txn, catalog, active, start_ts);
     }
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorBeforeDecodeArgs").is_some_and(|val| val.bool()) {
+        return Err(DdlPlanError::plain_refusal("occur an error before decode args"));
+    }
     let AddColumnTarget {
         mut info,
         column,
@@ -312,11 +319,12 @@ pub(super) fn on_add_column(
     } = match check_add_column(txn, active)? {
         Ok(target) => target,
         Err((true, error)) => {
-            // Go: IF NOT EXISTS turns the error into the job's warning.
+            // Go: IF NOT EXISTS turns the error into the job's warning
+            // (`toTError(err)`: its message, not its class prefix).
             active.job.warning = Some(GoShared::new(
                 tidb_dbterror::CLASS_SCHEMA
                     .new_std(tidb_errno::errcode::ErrDupFieldName)
-                    .generate(error.to_string()),
+                    .generate(error.to_sql_error().message),
             ));
             active.job.state = JobState::DONE;
             return Ok(PersistedDdlActionStep {

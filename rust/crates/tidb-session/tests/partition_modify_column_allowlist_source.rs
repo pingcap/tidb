@@ -408,3 +408,76 @@ fn modify_column_expression_allowlist_success_and_rejects() {
           partition pmax values less than (maxvalue))");
     expect_err(&mut tk, "alter table t_expr_combo_other modify column a datetime(3) not null", 8200, REFUSAL);
 }
+
+/// Go `modify_column_test.go:91::TestModifyColumnPartitionedTableRollbackCleanup`:
+/// a MODIFY COLUMN whose index rewrite fails (`MockGetIndexRecordErr`)
+/// rolls back and leaves no reorg handle, changing or removing object.
+#[test]
+fn test_modify_column_partitioned_table_rollback_cleanup() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t_rb");
+    tk.must_exec(
+        "create table t_rb (
+		a int primary key,
+		b int,
+		key idx_b(b)
+	) partition by range (a) (
+		partition p0 values less than (30),
+		partition p1 values less than (60),
+		partition p2 values less than (90),
+		partition pMax values less than (MAXVALUE)
+	)",
+    );
+
+    for i in 0..128 {
+        tk.must_exec(&format!("insert into t_rb values ({}, {})", i + 1, i + 1));
+    }
+
+    let table_id = match tk.get_table_by_name("test", "t_rb") {
+        tidb_infoschema::TableEntry::Kv(table) => table.meta().read().id,
+        _ => panic!("t_rb is not a KV table"),
+    };
+    let job_id = Arc::new(AtomicI64::new(0));
+    let seen = Arc::clone(&job_id);
+    let _step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
+        let job = job.downcast_mut::<tidb_model::Job>().expect("a DDL job");
+        if job.type_ == tidb_model::ActionType::ACTION_MODIFY_COLUMN && job.table_id == table_id {
+            seen.store(job.id, Ordering::SeqCst);
+        }
+    });
+
+    // Force index-record decode failure so the DDL enters rollback path deterministically.
+    {
+        let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/MockGetIndexRecordErr", r#"return("cantDecodeRecordErr")"#);
+        let err = tk.must_exec_to_err("alter table t_rb modify column b bigint unsigned").to_string();
+        assert!(err.contains("Cannot decode index value"), "{err}");
+    }
+    let job_id = job_id.load(Ordering::SeqCst);
+    assert_ne!(job_id, 0);
+
+    tk.must_query(&format!("select job_id from mysql.tidb_ddl_history where job_id = {job_id}")).check([job_id.to_string()]);
+    tk.must_query(&format!("select job_id, ele_id, ele_type, physical_id from mysql.tidb_ddl_reorg where job_id = {job_id}"))
+        .check(Vec::<String>::new());
+
+    let tidb_infoschema::TableEntry::Kv(table) = tk.get_table_by_name("test", "t_rb") else {
+        panic!("t_rb is not a KV table");
+    };
+    let meta = table.meta();
+    let meta = meta.read();
+    for col in meta.columns.iter_deref() {
+        let col = col.read();
+        assert!(!col.is_changing(), "unexpected changing column left after rollback: {}", col.name.original());
+        assert!(!col.is_removing(), "unexpected removing column left after rollback: {}", col.name.original());
+    }
+    for idx in meta.indices.iter_deref() {
+        let idx = idx.read();
+        assert!(!idx.is_changing(), "unexpected changing index left after rollback: {}", idx.name.original());
+        assert!(!idx.is_removing(), "unexpected removing index left after rollback: {}", idx.name.original());
+    }
+
+    tk.must_exec("set session tidb_enable_fast_table_check = off");
+    tk.must_exec("admin check table t_rb");
+}

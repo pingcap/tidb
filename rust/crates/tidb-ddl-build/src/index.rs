@@ -372,30 +372,86 @@ pub fn check_index_condition(
     }
 }
 
+/// Go `AddIndexColumnFlag`: a primary key's columns take PRI; any other
+/// index flags its first column UNI (a one-column unique index) or MUL.
+pub fn add_index_column_flag(info: &TableInfo, index: &IndexInfo) {
+    let flag_column = |offset: i64, flag| {
+        if let Some(column) = usize::try_from(offset)
+            .ok()
+            .and_then(|offset| info.columns.get(offset))
+        {
+            column.write().field_type.add_flags(flag);
+        }
+    };
+    if index.primary {
+        for part in index.columns.iter_deref() {
+            flag_column(part.read().offset, FieldTypeFlags::PRI_KEY);
+        }
+        return;
+    }
+    let Some(first) = index.columns.get(0) else {
+        return;
+    };
+    let offset = first.read().offset;
+    if index.unique && index.columns.len() == 1 {
+        flag_column(offset, FieldTypeFlags::UNIQUE_KEY);
+    } else {
+        flag_column(offset, FieldTypeFlags::MULTIPLE_KEY);
+    }
+}
+
 /// Go `setGlobalIndexVersion`: chooses the persisted key format for a newly
 /// created global index from the cluster capability and table/index shape.
+#[inline]
 pub fn set_global_index_version(table: &TableInfo, index: &mut IndexInfo) {
-    // Go `getNullColInfos`: each key part by name among ALL the table's
-    // columns (an expression part's hidden column is not public yet).
-    let part_types = index
-        .columns
-        .iter_deref()
-        .filter_map(|part| {
-            let name = part.read().name.lowercase().to_owned();
-            table
-                .columns
-                .iter_deref()
-                .find(|column| column.read().name.lowercase() == name)
-                .map(|column| column.read().field_type.clone())
-        })
-        .collect::<Vec<_>>();
-    index.global_index_version = global_index_version(
+    index.global_index_version = choose_global_index_version(
         index.global,
         table.has_clustered_index(),
         index.unique,
-        &part_types,
+        || has_nullable_index_column(table, index),
     );
+    if index.global_index_version == tidb_model::index::GLOBAL_INDEX_VERSION_V1 {
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/SetGlobalIndexVersion", |val| {
+            if let Some(version) = val.as_int() {
+                index.global_index_version = version as u8;
+            }
+        });
+    }
 }
+
+/// Resolve all key parts against the first matching table column, including
+/// hidden columns. A composite index needs only one scan of a wide table.
+fn has_nullable_index_column(table: &TableInfo, index: &IndexInfo) -> bool {
+    use std::ops::ControlFlow;
+
+    if index.columns.len() <= 1 {
+        return index.columns.iter_deref().any(|part| {
+            let name = part.read().name.clone();
+            tidb_model::column::find_column_info(&table.columns, name.lowercase())
+                .is_some_and(|column| permits_null(&column.read().field_type))
+        });
+    }
+    let mut pending = std::collections::HashSet::with_capacity(index.columns.len());
+    for part in index.columns.iter_deref() {
+        pending.insert(tidb_mysql::to_lowercase_cow(part.read().name.lowercase()).into_owned());
+    }
+    table
+        .columns
+        .visit_deref(|_, column| {
+            if pending.remove(column.name.lowercase()) {
+                if permits_null(&column.field_type) {
+                    return ControlFlow::Break(true);
+                }
+                if pending.is_empty() {
+                    return ControlFlow::Break(false);
+                }
+            }
+            ControlFlow::Continue(())
+        })
+        .break_value()
+        .unwrap_or(false)
+}
+
 
 /// Go `setGlobalIndexVersion`'s decision: V1 (entries keyed by partition
 /// too) for a global index on a table without a clustered index that is not
@@ -408,14 +464,27 @@ pub fn global_index_version(
     unique: bool,
     part_types: &[tidb_datatype::FieldType],
 ) -> u8 {
-    if !tidb_model::index::get_global_index_v_1_supported() || !global || clustered {
-        return tidb_model::index::GLOBAL_INDEX_VERSION_LEGACY;
-    }
-    let nullable = part_types.iter().any(|field_type| {
-        !field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
-            || field_type.has_flag(tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT)
-    });
-    if !unique || nullable {
+    choose_global_index_version(global, clustered, unique, || {
+        part_types.iter().any(permits_null)
+    })
+}
+
+fn permits_null(field_type: &tidb_datatype::FieldType) -> bool {
+    !field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
+        || field_type.has_flag(tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT)
+}
+
+fn choose_global_index_version(
+    global: bool,
+    clustered: bool,
+    unique: bool,
+    has_nullable_part: impl FnOnce() -> bool,
+) -> u8 {
+    if global
+        && !clustered
+        && tidb_model::index::get_global_index_v_1_supported()
+        && (!unique || has_nullable_part())
+    {
         tidb_model::index::GLOBAL_INDEX_VERSION_V1
     } else {
         tidb_model::index::GLOBAL_INDEX_VERSION_LEGACY
@@ -444,7 +513,7 @@ pub struct IndexPartSpecification<'a> {
 
 /// Go `model.FindColumnInfo` over a plain column slice.
 fn find_column_info<'a>(columns: &'a [ColumnInfo], name: &str) -> Option<&'a ColumnInfo> {
-    let name = tidb_hack::go_to_lower(name);
+    let name = tidb_mysql::to_lowercase_cow(name);
     columns.iter().find(|column| column.name.lowercase() == name)
 }
 
@@ -469,18 +538,30 @@ pub fn build_index_columns(
     index_part_specifications: &[IndexPartSpecification<'_>],
     columnar_index_type: ColumnarIndexType,
 ) -> Result<(Vec<IndexColumn>, bool), MysqlError> {
+    build_index_columns_with(ctx, index_part_specifications, columnar_index_type, |name| {
+        find_column_info(columns, name)
+    })
+}
+
+pub(crate) fn build_index_columns_with<C: std::ops::Deref<Target = ColumnInfo>>(
+    ctx: Option<&tidb_metabuild::Context>,
+    index_part_specifications: &[IndexPartSpecification<'_>],
+    columnar_index_type: ColumnarIndexType,
+    find: impl Fn(&str) -> Option<C>,
+) -> Result<(Vec<IndexColumn>, bool), MysqlError> {
     let mut idx_parts = Vec::with_capacity(index_part_specifications.len());
     let mut mv_index = false;
     let max_index_length = max_index_length();
     // The sum of length of all index columns.
     let mut sum_length = 0;
     for ip in index_part_specifications {
-        let Some(col) = find_column_info(columns, ip.column) else {
+        let Some(column) = find(ip.column) else {
             return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS
                     .gen_with_stack(format!("column does not exist: {}", ip.column)),
             ));
         };
+        let col = &*column;
         let code = col.field_type.code();
         if columnar_index_type == ColumnarIndexType::VECTOR && code != FieldTypeCode::VectorFloat32
         {
@@ -708,7 +789,7 @@ pub fn check_index_column(
     let mut index_column_len = index_column_len;
     if code.is_string() {
         index_column_len *= charset_maxlen(col.field_type.charset_name())
-            .map_err(|error| MysqlError::unknown(error))?;
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
     }
     // Specified length must be shorter than the max length for prefix.
     let max_index_length = max_index_length();
@@ -722,10 +803,9 @@ pub fn check_index_column(
 }
 
 /// Go `charset.GetCharsetInfo(cs).Maxlen`, with Go's lookup error text.
-fn charset_maxlen(charset: &str) -> Result<i64, String> {
-    tidb_charset::get_charset_info(charset)
-        .map(|info| i64::try_from(info.maxlen).expect("a charset's maxlen fits in i64"))
-        .map_err(|error| error.to_string())
+fn charset_maxlen(charset: &str) -> Result<i64, tidb_charset::CharsetError> {
+    tidb_charset::charset::get_charset_maxlen(charset)
+        .map(|width| i64::try_from(width).expect("a charset's maxlen fits in i64"))
 }
 
 /// Go `getIndexColumnLength` (`pkg/ddl/index.go:307`): the BYTES one key part
@@ -812,6 +892,55 @@ pub fn get_index_column_length(
 #[cfg(test)]
 mod index_column_tests {
     use super::*;
+
+    #[test]
+    fn local_index_version_does_not_read_key_parts() {
+        let mut index = IndexInfo {
+            global_index_version: 91,
+            columns: tidb_model::GoSharedPointerSlice::from_nullable(vec![None]),
+            ..IndexInfo::default()
+        };
+        set_global_index_version(&TableInfo::default(), &mut index);
+        assert_eq!(
+            index.global_index_version,
+            tidb_model::index::GLOBAL_INDEX_VERSION_LEGACY
+        );
+    }
+
+    #[test]
+    fn nullable_lookup_uses_stored_lookup_name_and_first_matching_column() {
+        let mut first = ColumnInfo {
+            name: tidb_ast::CiString::new("Alpha"),
+            ..Default::default()
+        };
+        first.field_type.add_flags(FieldTypeFlags::NOT_NULL);
+        let mut duplicate = first.clone();
+        duplicate.field_type.set_flag(0);
+        let table = TableInfo {
+            columns: vec![first, duplicate].into(),
+            ..Default::default()
+        };
+        let mut name = tidb_ast::CiString::new("unrelated");
+        name.merge_spellings(None, Some("ALPHA".into()));
+        let part = IndexColumn {
+            name,
+            ..Default::default()
+        };
+        for parts in [vec![part.clone()], vec![part.clone(), part.clone()]] {
+            let index = IndexInfo {
+                columns: parts.into(),
+                ..Default::default()
+            };
+            assert!(!has_nullable_index_column(&table, &index));
+            let first = table.columns.get(0).unwrap();
+            first
+                .write()
+                .field_type
+                .add_flags(FieldTypeFlags::PREVENT_NULL_INSERT);
+            assert!(has_nullable_index_column(&table, &index));
+            first.write().field_type.set_flag(FieldTypeFlags::NOT_NULL);
+        }
+    }
 
     /// Go `config.MaxIndexLength`'s default, in bytes.
     const MAX_INDEX_LENGTH: i64 = 3072;
@@ -1208,7 +1337,7 @@ pub fn build_index_info(
     // Go `onCreateIndex`'s `checkTooManyIndexes`, counting the new index.
     crate::table_info_build::check_too_many_indexes(info.indices.len() + 1).map_err(admission)?;
     let mut added = index.clone_like_go();
-    added.name = tidb_ast::CiString::new(name.to_owned());
+    added.name = tidb_ast::CiString::from(name);
     // Go `checkIndexNameAndColumns` counts `t.Cols()`, the public columns,
     // plus the hidden columns the index adds.
     let public_columns = info
@@ -1447,7 +1576,7 @@ pub fn index_template(
                 name, prefix_len, ..
             } => {
                 columns.push(IndexColumn {
-                    name: tidb_ast::CiString::new(name.clone()),
+                    name: tidb_ast::CiString::from(name.as_str()),
                     // Resolved against the stored table when the change is
                     // planned; the declared prefix travels in `length` and is
                     // validated (and normalized) there, where the column's
@@ -1479,7 +1608,7 @@ pub fn index_template(
         // The publishing transaction allocates it from the table's own
         // space, which is `TableInfo.MaxIndexID` and not the global one.
         id: 0,
-        name: tidb_ast::CiString::new(create.name.clone()),
+        name: tidb_ast::CiString::from(create.name.as_str()),
         columns: columns.into(),
         state: tidb_model::SchemaState::PUBLIC,
         comment: create.options.comment.clone().unwrap_or_default(),

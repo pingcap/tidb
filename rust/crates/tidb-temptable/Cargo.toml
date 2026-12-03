@@ -18,7 +18,9 @@ tidb-model = { path = "../tidb-model" }
 tidb-table = { path = "../tidb-table" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

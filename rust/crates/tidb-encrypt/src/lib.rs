@@ -20,6 +20,10 @@
 //! Rust's test harness creates no package-owned background workers, so Go's
 //! `goleak.VerifyTestMain` has no runtime analogue.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod aes;
 mod aes_layer;
 mod crypt;

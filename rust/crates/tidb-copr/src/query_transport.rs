@@ -18,7 +18,7 @@
 //! transport's raw response is returned for the reader to decode.
 
 use tidb_trxevents::EventCallback;
-use tidb_txnkv::{RequestSource, RequestType, TransportBinding, TransportRequest, TransportRequestError};
+use tidb_kv::{RequestSource, RequestType, TransportBinding, TransportRequest, TransportRequestError};
 
 /// Source operation sent through [`QueryTransport`]: what the transport
 /// checks the request type against.
@@ -51,7 +51,7 @@ impl QueryOperation {
 /// Caller-supplied owner of the `kv.Client.Send` capability.
 pub trait QueryTransport {
     /// Raw response owner returned by this transport.
-    type Response: tidb_txnkv::Response;
+    type Response: tidb_kv::Response;
 
     /// Installs the callback from this send's client options.
     ///

@@ -517,6 +517,8 @@ fn build_create_table_like_info(
     tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(
         &context.metabuild_context(),
         &info,
+        schema,
+        &[],
     )
     .map_err(DdlPlanError::Admission)?;
     if let Some(existing) = find_table(&catalog, &database.read(), table) {
@@ -601,8 +603,13 @@ pub fn build_session_temporary_table_info(
         )
         .map_err(DdlPlanError::Admission)?,
     };
-    tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(&mb_ctx, &info)
-        .map_err(DdlPlanError::Admission)?;
+    tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(
+        &mb_ctx,
+        &info,
+        database.name.original(),
+        &create.columns,
+    )
+    .map_err(DdlPlanError::Admission)?;
     // Go hands `e.store` over; `isTableTiFlashSupported` refuses a temporary
     // table before the store is read.
     check_table_info_valid_extra(&|| Ok(0), database.name.original(), &mut info, warnings)?;
@@ -700,6 +707,7 @@ pub(super) fn on_create_view(
         .iter_deref()
         .find(|table| table.read().name.lowercase() == info.name.lowercase())
         .map(|table| table.read().id);
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onDDLCreateView", &mut active.job);
     if old.is_some() && !or_replace {
         return Err(cancel_ddl_job(
             active,

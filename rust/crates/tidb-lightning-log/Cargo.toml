@@ -20,6 +20,7 @@ serde.workspace = true
 tidb-log = { path = "../tidb-log" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 regex.workspace = true
 
 [[bench]]

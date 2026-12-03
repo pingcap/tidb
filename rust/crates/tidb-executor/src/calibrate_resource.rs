@@ -22,54 +22,9 @@ use tidb_ast::CalibrateWorkload;
 use tidb_domain::cluster_topology::{ClusterServer, ClusterTopology};
 use tikv_client::pd_resource_group::controller::RUConfig;
 
-/// What Go's failpoints of the calibration hand it.
-#[cfg(any(test, feature = "test-util"))]
-pub mod mock {
-    use std::sync::{Mutex, PoisonError};
-
-    static CLUSTER_INFO: Mutex<Option<String>> = Mutex::new(None);
-    static METRICS_RESPONSE: Mutex<Option<String>> = Mutex::new(None);
-    static GOMAXPROCS: Mutex<Option<usize>> = Mutex::new(None);
-    static METRICS_DATA_FILTER: Mutex<bool> = Mutex::new(false);
-
-    /// Go's `infoschema/mockClusterInfo` failpoint: the servers, each
-    /// `type,address,statusAddr,version,gitHash,serverID`, joined by `;`.
-    pub fn set_cluster_info(servers: Option<String>) {
-        *CLUSTER_INFO.lock().unwrap_or_else(PoisonError::into_inner) = servers;
-    }
-
-    /// Go's `mockMetricsResponse` failpoint: the body every server's
-    /// `/metrics` answers.
-    pub fn set_metrics_response(body: Option<String>) {
-        *METRICS_RESPONSE.lock().unwrap_or_else(PoisonError::into_inner) = body;
-    }
-
-    /// Go's `mockGOMAXPROCS` failpoint.
-    pub fn set_gomaxprocs(procs: Option<usize>) {
-        *GOMAXPROCS.lock().unwrap_or_else(PoisonError::into_inner) = procs;
-    }
-
-    /// Go's `mockMetricsDataFilter` failpoint.
-    pub fn set_metrics_data_filter(enabled: bool) {
-        *METRICS_DATA_FILTER.lock().unwrap_or_else(PoisonError::into_inner) = enabled;
-    }
-
-    pub(super) fn cluster_info() -> Option<String> {
-        CLUSTER_INFO.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
-    pub(super) fn metrics_response() -> Option<String> {
-        METRICS_RESPONSE.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
-    pub(super) fn gomaxprocs() -> Option<usize> {
-        *GOMAXPROCS.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(super) fn metrics_data_filter() -> bool {
-        *METRICS_DATA_FILTER.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
+/// The package path of the calibration's failpoints, for its tests.
+#[cfg(test)]
+const FAILPOINT_PREFIX: &str = "github.com/pingcap/tidb/pkg/executor/internal/calibrateresource/";
 
 /// Go `baseResourceCost`: the resource cost rate of one kind of workload per
 /// 1 tikv cpu.
@@ -165,8 +120,12 @@ pub fn get_cluster_server_info(
     topology: Option<&ClusterTopology>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<ClusterServer>, String> {
-    #[cfg(any(test, feature = "test-util"))]
-    if let Some(servers) = mock::cluster_info() {
+    // Go `infoschema.GetClusterServerInfo`'s `mockClusterInfo`: the servers,
+    // each `type,address,statusAddr,version,gitHash,serverID`, joined by `;`.
+    if let Some(servers) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/mockClusterInfo")
+        .map(|value| value.string())
+        .filter(|servers| !servers.is_empty())
+    {
         return Ok(servers
             .split(';')
             .map(|server| {
@@ -236,9 +195,10 @@ fn static_calibrate_tpch10(cluster_info: &[ClusterServer], ru_cfg: &RUConfig) ->
 /// Go `getTiDBTotalCPUQuota`: `GOMAXPROCS` of this node for every TiDB.
 #[must_use]
 pub fn get_tidb_total_cpu_quota(cluster_info: &[ClusterServer]) -> f64 {
-    let cpu_quota = tidb_txnkv::rpc::go_max_procs();
-    #[cfg(any(test, feature = "test-util"))]
-    let cpu_quota = mock::gomaxprocs().unwrap_or(cpu_quota);
+    let mut cpu_quota = tidb_kv::rpc::go_max_procs();
+    if let Some(procs) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/calibrateresource/mockGOMAXPROCS").and_then(|value| value.as_int()) {
+        cpu_quota = procs as usize;
+    }
     let instance_num = count(cluster_info, SERVER_TYPE_TIDB);
     cpu_quota as f64 * instance_num as f64
 }
@@ -324,12 +284,9 @@ impl TimeSeriesValues {
         false
     }
 
-    /// Go's `mockMetricsDataFilter` failpoint: the points of the window.
-    #[cfg(any(test, feature = "test-util"))]
+    /// The points of the window, for Go's `mockMetricsDataFilter`.
     fn filter(&mut self, start_ts: DateTime<Utc>, end_ts: DateTime<Utc>) {
-        if mock::metrics_data_filter() {
-            self.vals.retain(|point| !(point.tp > end_ts || point.tp < start_ts));
-        }
+        self.vals.retain(|point| !(point.tp > end_ts || point.tp < start_ts));
     }
 }
 
@@ -355,14 +312,11 @@ pub fn get_tidb_quota(
     start_ts: DateTime<Utc>,
     end_ts: DateTime<Utc>,
 ) -> Result<f64, String> {
-    #[cfg(any(test, feature = "test-util"))]
-    {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/calibrateresource/mockMetricsDataFilter").is_some() {
         tikv_cpus.filter(start_ts, end_ts);
         tidb_cpus.filter(start_ts, end_ts);
         rus.filter(start_ts, end_ts);
     }
-    #[cfg(not(any(test, feature = "test-util")))]
-    let _ = (start_ts, end_ts);
     let mut quotas = Vec::new();
     loop {
         if rus.is_end() || tikv_cpus.is_end() || tidb_cpus.is_end() {
@@ -482,9 +436,11 @@ fn fetch_store_metrics(
         if srv.status_address.is_empty() {
             continue;
         }
-        #[cfg(any(test, feature = "test-util"))]
-        if let Some(data) = mock::metrics_response() {
-            return on_resp(&srv.address, MetricsResponse::Ok(data));
+        // Go: the failpoint's base64 value is the server's `/metrics` body.
+        if let Some(encoded) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/calibrateresource/mockMetricsResponse").and_then(|value| value.as_string()) {
+            use base64::Engine as _;
+            let data = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap_or_default();
+            return on_resp(&srv.address, MetricsResponse::Ok(String::from_utf8_lossy(&data).into_owned()));
         }
         let url = format!(
             "{}://{}/metrics",
@@ -524,26 +480,38 @@ fn internal_http_get(url: &str) -> Result<MetricsResponse, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard, PoisonError};
     use tikv_client::pd_resource_group::controller::{default_config, generate_ru_config};
-
-    /// The mocks are the process's: one calibration at a time.
-    static MOCKS: Mutex<()> = Mutex::new(());
 
     /// Go `TestCalibrateResource`'s failpoints: the cluster, every server's
     /// `/metrics`, and `GOMAXPROCS`.
-    fn mocks(instances: &[&str], gomaxprocs: usize) -> MutexGuard<'static, ()> {
-        let guard = MOCKS.lock().unwrap_or_else(PoisonError::into_inner);
-        mock::set_cluster_info(Some(instances.join(";")));
-        mock::set_metrics_response(Some(METRICS_DATA.to_owned()));
-        mock::set_gomaxprocs(Some(gomaxprocs));
-        guard
+    struct Mocks(Vec<tidb_failpoint::Guard>);
+
+    impl Mocks {
+        fn set(&mut self, name: &str, terms: String) {
+            self.0.push(tidb_failpoint::enable_for_test(name, &terms));
+        }
+
+        fn cluster_info(&mut self, servers: &str) {
+            self.set("github.com/pingcap/tidb/pkg/infoschema/mockClusterInfo", format!("return({servers:?})"));
+        }
+
+        fn metrics_response(&mut self, body: &str) {
+            use base64::Engine as _;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(body);
+            self.set(&format!("{FAILPOINT_PREFIX}mockMetricsResponse"), format!("return({encoded:?})"));
+        }
+
+        fn gomaxprocs(&mut self, procs: usize) {
+            self.set(&format!("{FAILPOINT_PREFIX}mockGOMAXPROCS"), format!("return({procs})"));
+        }
     }
 
-    fn clear() {
-        mock::set_cluster_info(None);
-        mock::set_metrics_response(None);
-        mock::set_gomaxprocs(None);
+    fn mocks(instances: &[&str], gomaxprocs: usize) -> Mocks {
+        let mut mocks = Mocks(Vec::new());
+        mocks.cluster_info(&instances.join(";"));
+        mocks.metrics_response(METRICS_DATA);
+        mocks.gomaxprocs(gomaxprocs);
+        mocks
     }
 
     const METRICS_DATA: &str = "# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.
@@ -586,7 +554,7 @@ tiflash_proxy_tikv_server_cpu_cores_quota 20
 
     #[test]
     fn the_hardware_capacity_of_each_workload_is_gos() {
-        let _mocks = mocks(&INSTANCES, 40);
+        let mut mocks = mocks(&INSTANCES, 40);
         let config = old_ru_config();
         let quota = |workload| static_calibrate(&config, workload, &servers());
         assert_eq!(quota(None), Ok(69768));
@@ -598,9 +566,8 @@ tiflash_proxy_tikv_server_cpu_cores_quota 20
         assert_eq!(quota(Some(CalibrateWorkload::Tpch10)), Ok(0));
 
         // change total tidb cpu to less than tikv_cpu_quota
-        mock::set_gomaxprocs(Some(8));
+        mocks.gomaxprocs(8);
         assert_eq!(quota(None), Ok(38760));
-        clear();
     }
 
     #[test]
@@ -616,37 +583,34 @@ tiflash_proxy_tikv_server_cpu_cores_quota 20
             Ok((20.0 * ru_per_cpu) as u64)
         );
         assert_eq!(static_calibrate(&config, Some(CalibrateWorkload::Tpch10), &servers()), Ok(308_306));
-        clear();
     }
 
     #[test]
     fn a_cluster_without_a_cpu_quota_is_refused_like_go() {
-        let _mocks = mocks(&INSTANCES[..2], 40);
+        let mut mocks = mocks(&INSTANCES[..2], 40);
         let config = old_ru_config();
         assert_eq!(
             static_calibrate(&config, None, &servers()),
             Err("There is no CPU quota metrics, no server with type 'tikv' is found".to_owned())
         );
-        mock::set_cluster_info(Some(INSTANCES.join(";")));
-        mock::set_metrics_response(Some("process_cpu_seconds_total 49943\n".to_owned()));
+        mocks.cluster_info(&INSTANCES.join(";"));
+        mocks.metrics_response("process_cpu_seconds_total 49943\n");
         assert_eq!(
             static_calibrate(&config, None, &servers()),
             Err("There is no CPU quota metrics, metrics 'tikv_server_cpu_cores_quota' not found from server '127.0.0.1:30160'".to_owned())
         );
-        mock::set_metrics_response(Some("tikv_server_cpu_cores_quota eight\n".to_owned()));
+        mocks.metrics_response("tikv_server_cpu_cores_quota eight\n");
         assert_eq!(
             static_calibrate(&config, None, &servers()),
             Err("There is no CPU quota metrics, strconv.ParseFloat: parsing \"eight\": invalid syntax".to_owned())
         );
-        clear();
     }
 
     #[test]
     fn an_unreachable_server_is_the_first_error_like_go() {
-        let _mocks = mocks(&INSTANCES, 40);
-        mock::set_metrics_response(None);
+        let mut mocks = Mocks(Vec::new());
         // A server without a status address is skipped; none answers.
-        mock::set_cluster_info(Some("tikv,127.0.0.1:30160,,mock-version,mock-githash,0".to_owned()));
+        mocks.cluster_info("tikv,127.0.0.1:30160,,mock-version,mock-githash,0");
         assert_eq!(
             get_tikv_total_cpu_quota(&servers()),
             Err("no server with type 'tikv' is found".to_owned())
@@ -674,18 +638,15 @@ tiflash_proxy_tikv_server_cpu_cores_quota 20
                 .unwrap();
             }
         });
-        mock::set_cluster_info(Some(format!(
-            "tikv,127.0.0.1:1,{dead},v,h,0;tikv,127.0.0.1:2,{live},v,h,0"
-        )));
+        mocks.cluster_info(&format!("tikv,127.0.0.1:1,{dead},v,h,0;tikv,127.0.0.1:2,{live},v,h,0"));
         assert_eq!(get_tikv_total_cpu_quota(&servers()), Ok(12.0));
         assert_eq!(
             get_tikv_total_cpu_quota(&servers()),
             Err("request 127.0.0.1:2 failed: 404 Not Found".to_owned())
         );
-        mock::set_cluster_info(Some(format!("tikv,127.0.0.1:1,{dead},v,h,0")));
+        mocks.cluster_info(&format!("tikv,127.0.0.1:1,{dead},v,h,0"));
         let error = get_tikv_total_cpu_quota(&servers()).unwrap_err();
         assert!(error.contains(&dead.to_string()), "{error}");
-        clear();
     }
 
     fn series(points: &[(i64, f64)]) -> TimeSeriesValues {

@@ -145,7 +145,7 @@ pub(crate) fn schema_storage(factory: &Arc<Domain>) -> crate::http_status::Schem
             .advanced_sys_session_pool()
             .with_session(|session| {
                 session.with_session_context(|context| {
-                    tidb_domain_core::sys_session::exec_sql(context, tidb_txnkv::INTERNAL_TXN_OTHERS, &sql, &args)
+                    tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, &sql, &args)
                         .map_err(tidb_syssession::SysSessionError::new)
                 })
             })
@@ -663,7 +663,7 @@ mod tests {
             .advanced_sys_session_pool()
             .with_session(|session| {
                 session.with_session_context(|context| {
-                    tidb_domain_core::sys_session::exec_sql(context, tidb_txnkv::INTERNAL_TXN_OTHERS, sql, &[]).map_err(tidb_syssession::SysSessionError::new)
+                    tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, sql, &[]).map_err(tidb_syssession::SysSessionError::new)
                 })
             })
             .unwrap();
@@ -694,7 +694,7 @@ mod tests {
         let (index_start, index_end) = tidb_tablecodec::get_table_index_key_range(table_id, index_id);
         let store = crate::region_routes::hot_scatter_tests::Store {
             pd_http: Some(
-                tidb_txnkv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
+                tidb_kv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
                     "test",
                     &[format!("http://{address}")],
                     Vec::new(),
@@ -773,7 +773,7 @@ mod tests {
                 .advanced_sys_session_pool()
                 .with_session(|session| {
                     session.with_session_context(|context| {
-                        let rows = tidb_domain_core::sys_session::exec_sql(context, tidb_txnkv::INTERNAL_TXN_OTHERS, "SELECT job_meta FROM mysql.tidb_ddl_job", &[])
+                        let rows = tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, "SELECT job_meta FROM mysql.tidb_ddl_job", &[])
                             .map_err(tidb_syssession::SysSessionError::new)?;
                         state = rows.first().map(|row| {
                             let mut job = tidb_model::Job::default();
@@ -1122,8 +1122,8 @@ mod tests {
                 .with_session(|session| {
                     session.with_session_context(|context| {
                         let fast = format!("set @@tidb_enable_fast_table_check = {}", u8::from(fast));
-                        tidb_domain_core::sys_session::exec_sql(context, tidb_txnkv::INTERNAL_TXN_OTHERS, &fast, &[])
-                            .and_then(|_| tidb_domain_core::sys_session::exec_sql(context, tidb_txnkv::INTERNAL_TXN_OTHERS, sql, &[]))
+                        tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, &fast, &[])
+                            .and_then(|_| tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, sql, &[]))
                             .map_err(tidb_syssession::SysSessionError::new)
                     })
                 })
@@ -1286,8 +1286,6 @@ mod tests {
             // Go mockstore's RPC codec prefixes mutations before MVCC storage.
             let key = codec.as_ref().map_or_else(|| key.to_vec(), |codec| codec.encode_key(key));
             handler
-                .lock()
-                .unwrap()
                 .store
                 .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
                     mutations: vec![KvrpcMutation { op: KvrpcOp::Put as i32, key: key.to_vec(), value: b"v".to_vec(), ..KvrpcMutation::default() }],
@@ -1300,8 +1298,6 @@ mod tests {
         };
         let locks = || {
             let mut keys: Vec<Vec<u8>> = handler
-                .lock()
-                .unwrap()
                 .store
                 .scan_lock(&[], &[], u64::MAX, 16)
                 .into_iter()
@@ -1695,12 +1691,12 @@ pub(crate) fn metrics_profile_session(factory: &Arc<Domain>) -> crate::tikv_hand
         let mut session = factory.open_system_session().map_err(|error| error.message)?;
         // Go `ProfileBuilder`'s `kv.WithInternalSourceType(...,
         // kv.InternalTxnOthers)`.
-        session.set_internal_request_source(tidb_txnkv::INTERNAL_TXN_OTHERS);
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_OTHERS);
         let session = std::cell::RefCell::new(session);
         body(&|sql| {
             session
                 .borrow_mut()
-                .exec_restricted_sql_rows(tidb_txnkv::INTERNAL_TXN_OTHERS, sql)
+                .exec_restricted_sql_rows(tidb_kv::INTERNAL_TXN_OTHERS, sql)
                 .map_err(|error| error.to_mysql_error().message)
         })
     })

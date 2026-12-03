@@ -14,6 +14,10 @@
 
 //! Go `pkg/statistics/handle/cache/internal/testutil`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::Arc;
 
 use tidb_datatype::{FieldType, FieldTypeCode};

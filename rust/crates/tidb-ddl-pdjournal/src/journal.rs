@@ -219,7 +219,7 @@ pub(crate) fn run(
     let mut failure = None;
     let result = store.run_in_new_txn(
         &tidb_gocontext::Context::background(),
-        tidb_txnkv::INTERNAL_TXN_DDL,
+        tidb_kv::INTERNAL_TXN_DDL,
         false,
         &mut |txn| {
             body(txn).map_err(|error| {

@@ -255,7 +255,7 @@ impl DataSource {
         let mut strong = Vec::new();
         let mut nullable = Vec::new();
         for index in &self.table_indices() {
-            if !index.read().unique || !index.read().is_public() {
+            if !index.read().unique || !index.read().is_public() || index.read().has_condition() {
                 continue;
             }
             if self
@@ -380,13 +380,13 @@ impl DataSource {
         });
     }
 
-    /// Go `TableInfo.ID`.
+    /// The source table's Go `TableInfo.ID`.
     #[must_use]
     pub fn table_id(&self) -> i64 {
         self.table_info.as_ref().map_or(0, |info| info.read().id)
     }
 
-    /// Go `TableInfo.Name.O`.
+    /// The source table's Go `TableInfo.Name.O`.
     #[must_use]
     pub fn table_name(&self) -> String {
         self.table_info
@@ -405,19 +405,19 @@ impl DataSource {
         self.update_table_info(|info| info.name = name);
     }
 
-    /// Go `TableInfo.PKIsHandle`.
+    /// The source table's Go `TableInfo.PKIsHandle`.
     #[must_use]
     pub fn pk_is_handle(&self) -> bool {
         self.table_info.as_ref().is_some_and(|info| info.read().pk_is_handle)
     }
 
-    /// Go `TableInfo.IsCommonHandle`.
+    /// The source table's Go `TableInfo.IsCommonHandle`.
     #[must_use]
     pub fn is_common_handle(&self) -> bool {
         self.table_info.as_ref().is_some_and(|info| info.read().is_common_handle)
     }
 
-    /// Go `TableInfo.CommonHandleVersion`.
+    /// The source table's Go `TableInfo.CommonHandleVersion`.
     #[must_use]
     pub fn common_handle_version(&self) -> u16 {
         self.table_info.as_ref().map_or(0, |info| info.read().common_handle_version)
@@ -577,13 +577,23 @@ impl DataSource {
     /// independent of payload eviction.
     #[must_use]
     pub fn index_has_analyzed(&self, id: i64) -> bool {
+        self.has_analyzed(id, true)
+    }
+
+    /// Go `ds.StatisticTable.ColAndIdxExistenceMap.HasAnalyzed(id, false)`.
+    #[must_use]
+    pub fn column_has_analyzed(&self, id: i64) -> bool {
+        self.has_analyzed(id, false)
+    }
+
+    fn has_analyzed(&self, id: i64, is_index: bool) -> bool {
         self.statistic_table
             .as_ref()
             .and_then(|table| table.existence_map.as_ref())
             .is_some_and(|map| {
                 map.read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .has_analyzed(id, true)
+                    .has_analyzed(id, is_index)
             })
     }
 
@@ -747,52 +757,55 @@ impl DataSource {
     }
 
     /// Go `deriveStatsByFilter(ds, conds, ds.AllPossibleAccessPaths)`'s
-    /// `filledPaths` (`stats.go:577`): every possible index path with its
-    /// `IdxCols`, which `fillIndexPath` has just filled (the collection's
-    /// `Idx2ColUniqueIDs`, handle included); and a common-handle table path's
-    /// PRIMARY index with none, because Go fills table paths only after this
-    /// estimate. The PRIMARY index therefore contributes no `Selectivity`
-    /// node to the data source's own row count.
+    /// `filledPaths` (`stats.go:577`): every possible path with an index, as
+    /// `fillIndexPath` has just filled it; a common-handle table path's
+    /// PRIMARY index with no `IdxCols`, because Go fills table paths only
+    /// after this estimate. The PRIMARY index therefore contributes no
+    /// `Selectivity` node to the data source's own row count.
     #[must_use]
-    pub fn derive_stats_filled_paths(&self) -> tidb_planner_cardinality::selectivity::FilledPaths {
-        let hist_coll = self.table_stats.as_ref().and_then(StatsInfo::hist_coll);
-        let mut paths = tidb_planner_cardinality::selectivity::FilledPaths::new();
-        for path in &self.all_possible_access_paths {
-            // Go `Selectivity` keys every path with an `Index` (`selectivity.go:145`).
-            let Some(index) = &path.index else {
-                continue;
-            };
-            let columns = if path.is_table_path() {
-                Vec::new()
-            } else {
-                // The path's `IdxCols`: the schema columns behind the
-                // collection's ids, a prefix up to the first absent one.
-                let schema = self.base.base.schema();
-                hist_coll
-                    .map(|coll| {
-                        coll.index_columns(index.read().id)
-                            .iter()
-                            .map_while(|id| {
-                                schema?
-                                    .columns
-                                    .iter()
-                                    .find(|column| column.unique_id == *id)
-                                    .cloned()
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            paths.insert(index.read().id, columns);
-        }
-        paths
+    pub fn derive_stats_filled_paths(&self) -> tidb_planner_cardinality::selectivity::FilledPaths<'_> {
+        self.all_possible_access_paths
+            .iter()
+            .filter_map(|path| {
+                // Go `Selectivity` keys every path with an `Index` (`selectivity.go:145`).
+                let index = path.index.as_ref()?;
+                let idx_cols: &[(tidb_expr::column::Column, i64)] =
+                    if path.is_table_path() { &[] } else { &path.idx_cols };
+                Some((
+                    index.read().id,
+                    tidb_planner_cardinality::selectivity::CachedPath {
+                        idx_cols,
+                        ranges: &path.ranges,
+                        access_conds: &path.access_conds,
+                        table_filters: &path.table_filters,
+                        is_dnf_cond: path.is_dnf_cond,
+                        min_access_conds_for_dnf_cond: path.min_access_conds_for_dnf_cond,
+                    },
+                ))
+            })
+            .collect()
     }
 
-    /// Go `fillIndexPath`'s suffix (`stats.go:177-197`): a complete,
-    /// non-unique secondary key gains the signed integer handle, in the path
-    /// columns and in `HistColl.Idx2ColUniqueIDs`. A clustered common handle
-    /// is never appended there; Go extends with it only while matching a
-    /// sort property (`find_best_task.go:1105`).
+    /// Go `HasV0NewCollationStringHandle`: `CommonHandleVersion == 0` with
+    /// new collation enabled and a non-binary string handle column, whose
+    /// index-stored bytes are collation sort keys, not values.
+    #[must_use]
+    pub fn has_v0_new_collation_string_handle(&self) -> bool {
+        if self.common_handle_version() != 0 || !tidb_datatype::new_collation_enabled() {
+            return false;
+        }
+        self.common_handle_cols.iter().any(|column| {
+            column.ret_type.as_ref().is_some_and(|ty| {
+                ty.eval_type() == tidb_datatype::EvalType::String
+                    && !ty.has_flag(tidb_datatype::FieldTypeFlags::BINARY)
+            })
+        })
+    }
+
+    /// Go `HandleColsToAppend`: the clustered-handle columns (with their
+    /// lengths) TiKV physically appends to a complete non-unique secondary
+    /// index's key, which `fillIndexPath` adds to the path and to
+    /// `HistColl.Idx2ColUniqueIDs`; empty when no append applies.
     #[must_use]
     pub fn handle_cols_to_append(
         &self,
@@ -801,6 +814,41 @@ impl DataSource {
     ) -> Vec<(Column, i64)> {
         if index.read().unique || index.read().primary || declared.len() != index.read().columns.len() {
             return Vec::new();
+        }
+        if self.is_common_handle() {
+            // Go master f994e8da277. An unresolved handle column (Go's nil
+            // placeholder) leaves the columns shorter than their lengths.
+            if self.common_handle_cols.is_empty() || self.common_handle_lens.len() != self.common_handle_cols.len() {
+                return Vec::new();
+            }
+            // Global indexes (V1+) encode the partition ID between the index
+            // columns and the handle, and MV/columnar indexes build their
+            // ranges specially, so appended columns would not align with the
+            // physical key layout. V0-new-collation string handles are stored
+            // as sortKey bytes without restored data and cannot be ranged
+            // over.
+            let index_info = index.read();
+            if index_info.global
+                || index_info.mv_index
+                || index_info.is_columnar_index()
+                || self.has_v0_new_collation_string_handle()
+            {
+                return Vec::new();
+            }
+            // A handle column already among the declared columns appears
+            // twice in the physical key; appending only the missing ones
+            // would misalign the ranges, so nothing is appended.
+            if self.common_handle_cols.iter().any(|handle| {
+                declared.iter().any(|(column, _)| column.unique_id == handle.unique_id)
+            }) {
+                return Vec::new();
+            }
+            return self
+                .common_handle_cols
+                .iter()
+                .cloned()
+                .zip(self.common_handle_lens.iter().copied())
+                .collect();
         }
         let Some(handle) = self
             .base
@@ -1590,7 +1638,7 @@ mod tests {
                             ndv: 900,
                             lower_bound: Datum::Int(1),
                             upper_bound: Datum::Int(1000),
-                        }],
+                        }].into(),
                         ..Default::default()
                     },
                     top_n: None,

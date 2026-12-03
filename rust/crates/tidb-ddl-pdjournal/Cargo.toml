@@ -23,7 +23,10 @@ tidb-placement = { path = "../tidb-placement" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-structure = { path = "../tidb-structure" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 
 [lints]
 workspace = true

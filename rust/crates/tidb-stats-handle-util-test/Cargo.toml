@@ -11,5 +11,8 @@ description = "Test support for TiDB statistics handle utility contexts."
 workspace = true
 
 [dependencies]
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tikv-client.workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

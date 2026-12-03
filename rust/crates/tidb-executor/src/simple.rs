@@ -209,7 +209,7 @@ pub fn broadcast(
             crate::table_reader::executor_shapes(&dag_req),
             prost::Message::encode_to_vec(&dag_req),
         )
-        .set_store_type(tidb_txnkv::StoreType::TiDb)
+        .set_store_type(tidb_kv::StoreType::TiDb)
         // Send to all TiDB instances.
         .set_tidb_server_id(0)
         .set_start_ts(u64::MAX);
@@ -228,7 +228,7 @@ pub fn broadcast(
     let _ = resp.close();
     result.map_err(|error| {
         DriverError::Mysql(match error {
-            tidb_txnkv::QueryResponseError::Sql { code, message } => {
+            tidb_kv::QueryResponseError::Sql { code, message } => {
                 crate::MysqlError::sql_error(code, message)
             }
             error => crate::MysqlError::unknown(error.to_string()),

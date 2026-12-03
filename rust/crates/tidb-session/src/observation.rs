@@ -360,7 +360,7 @@ impl Session {
         Some(Arc::new(move |resource_group_name: &str, plan_digest: &str| {
             manager
                 .derive_checker(resource_group_name, &original_sql, &sql_digest, plan_digest, start_time)
-                .map(|checker| checker as Arc<dyn tidb_txnkv::RunawayChecker>)
+                .map(|checker| checker as Arc<dyn tidb_kv::RunawayChecker>)
         }))
     }
 
@@ -457,6 +457,7 @@ impl Session {
             ruv2_metrics,
             record_last_query: false,
             crucial: false,
+            select_kind_select: false,
             phases: Arc::new(Mutex::new(StatementPhases {
                 parse,
                 parse_before_start: parse,
@@ -551,13 +552,13 @@ impl Session {
         digest: &tidb_parser::Digest,
         plan: Option<Arc<Mutex<tidb_stmtctx::ProcessPlanInfo>>>,
     ) {
-        // Go `StmtCtx.SQLDigest`: a statement with no normalized text tags
+        // Go `StatementContext.SQLDigest`: a statement with no normalized text tags
         // no SQL digest.
         let sql_digest = (!normalized.is_empty()).then(|| digest.as_bytes().to_vec());
         // Go `keyspace.GetKeyspaceNameBytesBySettings()`, for the session's
         // keyspace.
         let keyspace = self.keyspace_context();
-        // Go `StmtCtx.GetPlanDigest`: empty until the plan is published.
+        // Go `StatementContext.GetPlanDigest`: empty until the plan is published.
         // Held weakly: the session owns its plan cell, and the tagger lives in
         // the KV context its transactions and plan contexts share.
         let plan = plan.as_ref().map(Arc::downgrade);
@@ -572,8 +573,9 @@ impl Session {
         let lock_plan_digest = plan_digest.clone();
         let lock_sql_digest = sql_digest.clone();
         let lock_keyspace = Arc::clone(&keyspace);
+        let keyspace_name = keyspace.name().to_owned();
         self.statement_kv_context
-            .publish(tidb_txnkv::StatementKvContext {
+            .publish(tidb_kv::StatementKvContext {
                 caller_context: Some(tikv_client::trace::current_trace_context()),
                 session_id: self.vars.connection_id,
                 killed: Some(Arc::clone(&self.sql_killer().signal)),
@@ -584,7 +586,7 @@ impl Session {
                 exec_details: Some(Arc::clone(exec_details)),
                 txn_start_ts: None,
                 resource_group_tagger: Some(Arc::new(move || {
-                    let mut tagger = tidb_txnkv::ResourceGroupTagBuilder::new(keyspace.name_bytes());
+                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace.name_bytes());
                     tagger.set_plan_digest(&plan_digest());
                     if let Some(sql_digest) = &sql_digest {
                         tagger.set_sql_digest(sql_digest);
@@ -595,7 +597,7 @@ impl Session {
                     let Some(sql_digest) = &lock_sql_digest else {
                         return Vec::new();
                     };
-                    let mut tagger = tidb_txnkv::ResourceGroupTagBuilder::new(lock_keyspace.name_bytes());
+                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(lock_keyspace.name_bytes());
                     tagger
                         .set_plan_digest(&lock_plan_digest())
                         .set_sql_digest(sql_digest);
@@ -610,6 +612,7 @@ impl Session {
                 // The session sets its transaction's group per statement
                 // itself (`SessionTransaction::set_resource_group_name`).
                 resource_group_name: None,
+                keyspace_name,
             });
     }
 
@@ -645,7 +648,10 @@ impl Session {
             return;
         }
         let ru_details = Arc::new(tikv_client::RuDetails::new());
-        let exec_details = Arc::default();
+        // Go testkit's `MustQueryWithContext(ctx, ...)` runs `ExecuteStmt`
+        // on the test's ctx, past no server door: that ctx's
+        // `util.ExecDetailsKey` value is the statement's.
+        let exec_details = self.ctx_exec_details.take().unwrap_or_default();
         let (normalized, digest) = normalize_statement_digest(&self.statement_text(sql));
         self.publish_kv_context(&ru_details, &exec_details, &normalized, &digest, None);
         self.pending_statement_exec_details = Some(PendingStatementExecDetails {
@@ -655,6 +661,13 @@ impl Session {
             normalized,
             digest,
         });
+    }
+
+    /// Go testkit `context.WithValue(ctx, util.ExecDetailsKey, details)` for
+    /// the next statement this session runs.
+    #[doc(hidden)]
+    pub fn set_ctx_exec_details_for_test(&mut self, details: Arc<tikv_client::util::ExecDetails>) {
+        self.ctx_exec_details = Some(details);
     }
 
     /// The digest [`Self::context_with_initialized_exec_details`] computed for
@@ -673,9 +686,9 @@ impl Session {
     }
 
     /// The session's statement ctx values, shared with the transactions and
-    /// snapshots its statements use; see [`tidb_txnkv::StatementKvContextCell`].
+    /// snapshots its statements use; see [`tidb_kv::StatementKvContextCell`].
     #[must_use]
-    pub fn statement_kv_context_cell(&self) -> tidb_txnkv::StatementKvContextCell {
+    pub fn statement_kv_context_cell(&self) -> tidb_kv::StatementKvContextCell {
         self.statement_kv_context.clone()
     }
 
@@ -784,6 +797,9 @@ impl Session {
             // Go's ExecuteStmt node records whatever it executes.
             observation.record_last_query = observation.prepared || records_last_query_info(stmt);
             observation.crucial = is_crucial_stmt(stmt);
+            observation.select_kind_select = matches!(stmt, Stmt::Query(query)
+                if matches!(&**query, tidb_ast::QueryStmt::Select(select)
+                    if select.kind == tidb_ast::SelectStatementKind::Select));
             observation.routed = !matches!(stmt, Stmt::Dml(_) | Stmt::Query(_));
             // Go `getSQLForProcessInfo`: the process list shows a sensitive
             // statement's secure text once its node is known.
@@ -1022,9 +1038,9 @@ impl Session {
         let mode = self.redact_log_mode();
         let mut text = tidb_parser::normalize(sql, self.redact_mode());
         if mode != "ON" {
-            text.push_str(&tidb_redact::string(
+            text.push_str(&tidb_redact::string_cow(
                 &mode,
-                &self.plan_cache_params_string(),
+                self.plan_cache_params_string(),
             ));
         }
         tidb_variable::slow_log::format_sql(&text, self.query_log_max_len())
@@ -1129,9 +1145,9 @@ impl Session {
         let mut query = tidb_variable::slow_log::query_replacer(&self.text_to_log(observation, false));
         let mode = self.redact_log_mode();
         if mode != "ON" {
-            query.push_str(&tidb_redact::string(
+            query.push_str(&tidb_redact::string_cow(
                 &mode,
-                &self.plan_cache_params_string(),
+                self.plan_cache_params_string(),
             ));
         }
         let (start_ts, for_update_ts) = self.txn_start_and_for_update_ts();
@@ -1218,6 +1234,7 @@ fn is_crucial_stmt(stmt: &Stmt) -> bool {
                 create.options.index_type != Some(tidb_ast::IndexType::HYPO)
             }
             tidb_ast::DdlStmt::AlterTable(_)
+            | tidb_ast::DdlStmt::AlterDatabase { .. }
             | tidb_ast::DdlStmt::CreateDatabase { .. }
             | tidb_ast::DdlStmt::CreateTable(_)
             | tidb_ast::DdlStmt::DropDatabase { .. }

@@ -1062,7 +1062,9 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
     let grants = run_query(&mut client, &mut reader, "SHOW GRANTS");
     assert_eq!(
         grants[0][0],
-        "GRANT ALL PRIVILEGES ON *.* TO 'alice'@'%' WITH GRANT OPTION",
+        // Go master `formatAccountName` escapes under the session's SQL
+        // mode, which this client runs with ANSI_QUOTES.
+        "GRANT ALL PRIVILEGES ON *.* TO \"alice\"@\"%\" WITH GRANT OPTION",
         "{grants:?}"
     );
     // A fresh account reports USAGE, as Go's mysql.user does -- and reading
@@ -1075,7 +1077,7 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
     let other = run_query(&mut client, &mut reader, "SHOW GRANTS FOR 'wireusage'@'%'");
     assert_eq!(
         other[0][0],
-        "GRANT USAGE ON *.* TO 'wireusage'@'%'",
+        "GRANT USAGE ON *.* TO \"wireusage\"@\"%\"",
         "{other:?}"
     );
 
@@ -3302,6 +3304,60 @@ fn lazy_cursor_fetch_detaches_and_tracks_the_cursor_like_go() {
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
 }
 
+/// Go `TestFinishStmtError` (`pkg/executor/staticrecordset/integration_test.go`):
+/// a `finishStmt` failure while detaching a lazily fetched record set is the
+/// execute's error (`TryDetach`'s `(true, err)`), and the cursor created for
+/// it is closed. The failpoint's value names this connection only.
+#[test]
+fn test_finish_stmt_error() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let tracker = Arc::new(ConnectionTracker::default());
+    let worker_tracker = Arc::clone(&tracker);
+    let store = users();
+    let node = node_over(&store);
+    let processes = node.factory().processes();
+    let worker_node = Arc::clone(&node);
+    let worker = std::thread::spawn(move || {
+        let (stream, peer_addr) = listener.accept().unwrap();
+        serve_mysql_connection(
+            stream,
+            peer_addr,
+            ConnectionCancellation::default(),
+            worker_node.factory().as_ref(),
+            &store,
+            &worker_tracker,
+            DEFAULT_MAX_ALLOWED_PACKET,
+        )
+        .unwrap()
+    });
+    let mut client = TcpStream::connect(address).unwrap();
+    let mut reader = PacketReader::new(client.try_clone().unwrap());
+    authenticate(&mut client, &mut reader);
+    run_write(&mut client, &mut reader, "CREATE TABLE t (id INT)");
+    run_write(&mut client, &mut reader, "INSERT INTO t VALUES (1), (2), (3)");
+    run_write(&mut client, &mut reader, "SET tidb_enable_lazy_cursor_fetch = ON");
+    let conn_id = run_query(&mut client, &mut reader, "SELECT connection_id()")[0][0].clone();
+    let (statement, _, _) = prepare_statement(&mut client, &mut reader, "SELECT * FROM t");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/session/finishStmtError",
+        &format!("return({conn_id})"),
+    );
+    let mut command = vec![COM_STMT_EXECUTE];
+    command.extend_from_slice(&statement.to_le_bytes());
+    command.push(0x01); // CURSOR_TYPE_READ_ONLY
+    command.extend_from_slice(&1u32.to_le_bytes());
+    write_packet(&mut client, 0, &command);
+    reader.set_sequence(1);
+    let first = reader.read_packet().unwrap();
+    assert_error_packet_exact(&first, 1105, b"HY000", "occur an error after finishStmt");
+    // The cursor created for the detached record set should also be cleaned up on the error path.
+    assert_eq!(tracked_cursor_start_ts(&processes), Vec::<u64>::new());
+    write_packet(&mut client, 0, &[0x01]);
+    drop(client);
+    assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
+}
+
 /// Go `execStmtResult.TryDetach` finishes a lazily fetched statement with
 /// `finishStmt` alone and abandons its record set, whose `Close`
 /// (`FinishExecuteStmt`) never runs: the statement leaves no statement
@@ -3543,6 +3599,75 @@ fn an_explain_result_is_written_through_its_pooled_chunk_like_go() {
     }
 }
 
+/// A `tidb-server --store unistore` child process for the tests that need the
+/// server binary itself. Its ports come from binding port 0 and releasing it,
+/// so another socket can take one before the server binds it; the server then
+/// exits on the bind error, and only that failure starts it again on fresh
+/// ports. Its output goes to a log file that any other startup failure prints.
+struct UnistoreServerProcess {
+    child: std::process::Child,
+    port: u16,
+    log: std::path::PathBuf,
+    base: std::path::PathBuf,
+}
+
+impl UnistoreServerProcess {
+    fn start(name: &str) -> Self {
+        let free_port = || TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let base = std::env::temp_dir().join(format!("tidb-server-{name}-{}", std::process::id()));
+        for attempt in 0.. {
+            let (port, status_port) = (free_port(), free_port());
+            let log = base.with_extension(format!("{attempt}.log"));
+            let output = std::fs::File::create(&log).expect("create the server log");
+            let child = std::process::Command::new(env!("CARGO_BIN_EXE_tidb-server"))
+                .args(["--store", "unistore", "--path", base.to_str().unwrap()])
+                .args(["--host", "127.0.0.1", "-P", &port.to_string(), "--socket", ""])
+                .args(["--status-host", "127.0.0.1", "--status", &status_port.to_string()])
+                .stdout(output.try_clone().unwrap())
+                .stderr(output)
+                .spawn()
+                .expect("start tidb-server");
+            let mut server = Self { child, port, log, base: base.clone() };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+            loop {
+                if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    return server;
+                }
+                if let Some(status) = server.child.try_wait().unwrap() {
+                    let log = std::fs::read_to_string(&server.log).unwrap_or_default();
+                    if attempt < 3 && log.to_lowercase().contains("address already in use") {
+                        break;
+                    }
+                    panic!("tidb-server exited before listening ({status}):\n{log}");
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = server.child.kill();
+                    let _ = server.child.wait();
+                    let log = std::fs::read_to_string(&server.log).unwrap_or_default();
+                    panic!("tidb-server did not listen on {port} in 180 s:\n{log}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        unreachable!()
+    }
+
+    fn connect(&self) -> TcpStream {
+        TcpStream::connect(("127.0.0.1", self.port)).expect("connect to tidb-server")
+    }
+}
+
+impl Drop for UnistoreServerProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // A failing test keeps the server's log.
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_file(&self.log);
+        }
+    }
+}
+
 /// Go's `writeChunks` writes every record set through `rs.NewChunk(alloc)`:
 /// a plain EXPLAIN (whose `ExplainExec` builds no executors) and a SHOW draw
 /// their write chunk from the connection's allocator too, so the string
@@ -3551,36 +3676,9 @@ fn an_explain_result_is_written_through_its_pooled_chunk_like_go() {
 /// loop that installs an allocator per statement, as `clientConn` does.
 #[test]
 fn a_plain_explain_and_a_show_write_through_pooled_chunks_like_go() {
-    let free_port = || TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
-    let (port, status_port) = (free_port(), free_port());
-    let base = std::env::temp_dir().join(format!("tidb-server-pooled-write-{}", std::process::id()));
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let _child = Child(
-        std::process::Command::new(env!("CARGO_BIN_EXE_tidb-server"))
-            .args(["--store", "unistore", "--path", base.to_str().unwrap()])
-            .args(["--host", "127.0.0.1", "-P", &port.to_string(), "--socket", ""])
-            .args(["--status-host", "127.0.0.1", "--status", &status_port.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("start tidb-server"),
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-    let mut client = loop {
-        match TcpStream::connect(("127.0.0.1", port)) {
-            Ok(client) => break client,
-            Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Err(error) => panic!("tidb-server did not listen: {error}"),
-        }
-    };
+    let server = UnistoreServerProcess::start("pooled-write");
+    let base = server.base.clone();
+    let mut client = server.connect();
     let mut reader = PacketReader::new(client.try_clone().unwrap());
     // The flags a pymysql client sends, whose text queries the node splits
     // into statements as Go's `handleQuery` does.
@@ -3648,38 +3746,11 @@ fn a_plain_explain_and_a_show_write_through_pooled_chunks_like_go() {
 /// `u1` and a second `root` under the global limit are refused with 1203.
 #[test]
 fn a_login_loads_its_user_and_counts_against_max_user_connections_like_go() {
-    let free_port = || TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
-    let (port, status_port) = (free_port(), free_port());
-    let base = std::env::temp_dir().join(format!("tidb-server-user-connections-{}", std::process::id()));
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     // The accounts are the store's own, as Go's are: the bootstrap's
     // passwordless `root@%`.
-    let _child = Child(
-        std::process::Command::new(env!("CARGO_BIN_EXE_tidb-server"))
-            .args(["--store", "unistore", "--path", base.to_str().unwrap()])
-            .args(["--host", "127.0.0.1", "-P", &port.to_string(), "--socket", ""])
-            .args(["--status-host", "127.0.0.1", "--status", &status_port.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("start tidb-server"),
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-    let connect = || loop {
-        match TcpStream::connect(("127.0.0.1", port)) {
-            Ok(client) => break client,
-            Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Err(error) => panic!("tidb-server did not listen: {error}"),
-        }
-    };
+    let server = UnistoreServerProcess::start("user-connections");
+    let base = server.base.clone();
+    let connect = || server.connect();
     // The login's answer: `OK`, or the error packet's code and message.
     let login = |user: &str| {
         let mut client = connect();

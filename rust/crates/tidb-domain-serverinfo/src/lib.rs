@@ -13,6 +13,10 @@
 // limitations under the License.
 
 //! Go `pkg/domain/serverinfo`: this server's info, its etcd syncer and the status endpoint claim.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub mod serverinfo;
 pub mod serverinfo_syncer;
 pub mod status_endpoint_claim;

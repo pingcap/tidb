@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 
 use tidb_ddl_serverstate::{StateInfo, Syncer, STATE_NORMAL_RUNNING, STATE_UPGRADING};
 use tidb_log::{Field, Value};
-use tidb_timeutil::SleepContext;
 
 /// Go `util.DDLOwnerKey`.
 use tidb_ddl_util::DDL_OWNER_KEY;
@@ -42,7 +41,7 @@ pub fn sync_upgrade_state(
     let deadline = Instant::now() + timeout;
     let logger = upgrading_logger();
     if let Err(error) = state_syncer.update_global_state(
-        &SleepContext::with_timeout(timeout),
+        &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0,
         &StateInfo::new(STATE_UPGRADING),
     ) {
         logger.error(
@@ -97,6 +96,13 @@ pub fn sync_normal_running(
     state_syncer: &dyn Syncer,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
 ) -> Result<(), String> {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockResumeAllJobsFailed").is_some_and(|val| val.bool()) {
+        let _ = state_syncer.update_global_state(
+            &tidb_gocontext::Context::background(),
+            &StateInfo::new(STATE_NORMAL_RUNNING),
+        );
+        return Ok(());
+    }
     let logger = upgrading_logger();
     match sess_pool
         .open_sql_session()
@@ -117,7 +123,7 @@ pub fn sync_normal_running(
     // framework (O10), so there is no task overflow concurrency to adjust.
 
     if let Err(error) = state_syncer.update_global_state(
-        &SleepContext::with_timeout(Duration::from_secs(3)),
+        &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(3)).0,
         &StateInfo::new(STATE_NORMAL_RUNNING),
     ) {
         logger.error("update global state to normal failed", &[tidb_logutil::zap_error(&error)]);
@@ -134,7 +140,45 @@ pub fn sync_normal_running(
 /// The state read's failure.
 pub fn is_upgrading_cluster_state(state_syncer: &dyn Syncer) -> Result<bool, String> {
     let state_info = state_syncer
-        .get_global_state(&SleepContext::with_timeout(Duration::from_secs(3)))
+        .get_global_state(&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(3)).0)
         .map_err(|error| error.to_string())?;
     Ok(state_info.state == STATE_UPGRADING)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go `SyncNormalRunning`'s `mockResumeAllJobsFailed`
+    /// (`TestUpgradeVersionForResumeJob`): the state goes back to normal
+    /// running without resuming a paused job.
+    #[test]
+    fn mock_resume_all_jobs_failed_skips_the_resume() {
+        struct UnusedPool;
+        impl tidb_ddl_build::session_pool::DdlSessionPool for UnusedPool {
+            fn system_session(&self) -> Box<dyn tidb_ddl_build::session_context::DdlSessionContext> {
+                unreachable!("no job is resumed")
+            }
+            fn restricted_sql_executor(&self) -> std::sync::Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
+                unreachable!("no job is resumed")
+            }
+            fn open_sql_session(&self) -> Result<tidb_ddl_session::DdlSession, tidb_terror::MysqlError> {
+                unreachable!("no job is resumed")
+            }
+            fn keyspace_id(&self) -> u32 {
+                unreachable!("no job is resumed")
+            }
+        }
+        let syncer = tidb_ddl_serverstate::MemSyncer::new();
+        syncer.init(&tidb_gocontext::Context::background()).unwrap();
+        syncer
+            .update_global_state(&tidb_gocontext::Context::background(), &StateInfo::new(STATE_UPGRADING))
+            .unwrap();
+        // The watcher takes the update, as the DDL's state watcher does.
+        syncer.watch_chan().expect("an initialized syncer").recv().unwrap();
+        let _failed =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/mockResumeAllJobsFailed", "return(true)");
+        sync_normal_running(&syncer, &UnusedPool).unwrap();
+        assert!(!is_upgrading_cluster_state(&syncer).unwrap());
+    }
 }

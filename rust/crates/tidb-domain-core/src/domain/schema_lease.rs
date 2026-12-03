@@ -25,7 +25,7 @@
 //!
 //! The node's validator is `tidb-exec`'s port; the checker's retry loop is
 //! `tidb-domain`'s. This module is the adapter between the two and the
-//! `tidb-txnkv` trait the coordinator calls.
+//! `tidb-kv` trait the coordinator calls.
 
 use std::sync::Arc;
 
@@ -34,7 +34,7 @@ use tidb_domain::schema_checker::{
     SchemaValidator as DomainSchemaValidator,
 };
 use tidb_infoschema_isvalidator::{Result as ValidatorResult, SchemaValidator, Validator};
-use tidb_txnkv::transaction::{SchemaLeaseChecker, SchemaLeaseError};
+use tidb_kv::transaction::{SchemaLeaseChecker, SchemaLeaseError};
 
 /// One transaction's checker: Go `domain.NewSchemaChecker(validator,
 /// schemaVer, physicalTableIDs, needCheckSchemaByDelta)`, with the table IDs
@@ -66,13 +66,26 @@ impl SchemaLeaseChecker for SessionSchemaLeaseChecker {
         // the same global switch; this node reads it once here for both.
         let mdl_enabled = tidb_vardef::is_mdl_enabled(false);
         self.validator.set_mdl_enabled(mdl_enabled);
+        self.check_at(check_ts, self.schema_ver, Some(related_physical_table_ids.to_vec()), !mdl_enabled)
+    }
+
+    fn check_schema_ver(&self, check_ts: u64, schema_ver: i64) -> Result<(), SchemaLeaseError> {
+        self.check_at(check_ts, schema_ver, None, true)
+    }
+}
+
+impl SessionSchemaLeaseChecker {
+    /// Go `checker.Check(txnTS)` over `NewSchemaChecker(validator,
+    /// schemaVer, relatedTableIDs, needCheckSchemaByDelta)`.
+    fn check_at(
+        &self,
+        check_ts: u64,
+        schema_ver: i64,
+        related_physical_table_ids: Option<Vec<i64>>,
+        need_check_schema_by_delta: bool,
+    ) -> Result<(), SchemaLeaseError> {
         let adapter = ValidatorAdapter(&self.validator);
-        let checker = SchemaChecker::new(
-            &adapter,
-            self.schema_ver,
-            Some(related_physical_table_ids.to_vec()),
-            !mdl_enabled,
-        );
+        let checker = SchemaChecker::new(&adapter, schema_ver, related_physical_table_ids, need_check_schema_by_delta);
         match checker.check(check_ts) {
             Ok(_) => Ok(()),
             Err((_, error)) => Err(SchemaLeaseError {

@@ -15,6 +15,11 @@
 //! `pkg/executor/internal/exec`: the [`Executor`] trait and the [`ExecutorMeta`]
 //! shared base state.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
+pub mod adaptive_limit_controller;
 pub mod fast_bytes_map;
 pub mod ruv2;
 pub mod table_access;
@@ -83,7 +88,7 @@ pub trait Executor: Send {
     /// contract an implementor takes on -- in particular the staged-row
     /// promise, which is written down exactly once, there.
     fn table_access(&mut self) -> Option<&mut dyn crate::table_access::TableAccess> {
-        None
+        self.transparent_child()?.table_access()
     }
 
     /// Go `UnionScanExec.open`'s `reader.(type)` switch: this operator as
@@ -92,7 +97,17 @@ pub trait Executor: Send {
     /// `SelectionExec`, which Go looks through). `None` for any other
     /// operator.
     fn union_scan_reader(&mut self) -> Option<&mut dyn std::any::Any> {
-        None
+        self.transparent_child()?.union_scan_reader()
+    }
+
+    /// Go `executorBuilder.attachAdaptiveLimitController`'s type switches:
+    /// this operator as an adaptive LIMIT candidate (`IndexLookUpJoin`,
+    /// `IndexLookUpExecutor`, `IndexReaderExecutor`, `TableReaderExecutor`),
+    /// seen through the wrappers the builder puts around it, and through a
+    /// `ProjectionExec` (Go `skipAdaptiveLimitProjections`). `None` for any
+    /// other operator: a Selection or a blocking operator stops the budget.
+    fn adaptive_limit_node(&mut self) -> Option<&mut dyn std::any::Any> {
+        self.transparent_child()?.adaptive_limit_node()
     }
 
     /// Go `aggExecutorTreeInputEmpty` (`pkg/executor/join/hash_join_v1.go`):
@@ -106,7 +121,7 @@ pub trait Executor: Send {
     /// to be empty; the default here is Go's leaf answer, so an operator that
     /// is not an aggregation and does not forward reports `false`.
     fn agg_tree_input_empty(&self) -> bool {
-        false
+        self.transparent_child_ref().is_some_and(|child| child.agg_tree_input_empty())
     }
 
     /// Go `Executor.Detach` with `executor.Detach`'s walk of its children:
@@ -116,7 +131,22 @@ pub trait Executor: Send {
     /// already, so a detachable tree is handed over as it is. The default is
     /// Go's `BaseExecutorV2.Detach`: `false`.
     fn detach(&mut self) -> bool {
-        false
+        self.transparent_child().is_some_and(|child| child.detach())
+    }
+
+    /// The executor this operator wraps without changing its rows, schema
+    /// or order, where Go has no executor of its own (statement-kill checks,
+    /// runtime-stats registration, index-usage reporting): every optional
+    /// hook above then answers as that executor does, so a wrapper cannot
+    /// hide a capability by forgetting to forward it. `None` (the default)
+    /// for a real operator.
+    fn transparent_child(&mut self) -> Option<&mut dyn Executor> {
+        None
+    }
+
+    /// [`Self::transparent_child`] for the hooks that read `&self`.
+    fn transparent_child_ref(&self) -> Option<&dyn Executor> {
+        None
     }
 }
 
@@ -235,26 +265,32 @@ impl ExecutorMeta {
     /// Go `InitCap`.
     #[must_use]
     pub fn init_cap(&self) -> usize {
+        if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/exec/initCap") {
+            return value.int() as usize;
+        }
         self.init_cap
     }
 
     /// Go `MaxChunkSize`.
     #[must_use]
     pub fn max_chunk_size(&self) -> usize {
+        if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/exec/maxChunkSize") {
+            return value.int() as usize;
+        }
         self.max_chunk_size
     }
 
     /// Go `NewChunk`: a result chunk for this operator's output types.
     #[must_use]
     pub fn new_chunk(&self) -> Chunk {
-        self.new_chunk_with_capacity(&self.ret_field_types, self.init_cap, self.max_chunk_size)
+        self.new_chunk_with_capacity(&self.ret_field_types, self.init_cap(), self.max_chunk_size())
     }
 
     /// Go `exec.NewFirstChunk` over this executor: `chunk.New` with its own
     /// types and sizes, never from the `AllocPool`.
     #[must_use]
     pub fn new_first_chunk(&self) -> Chunk {
-        Chunk::new(&self.ret_field_types, self.init_cap, self.max_chunk_size)
+        Chunk::new(&self.ret_field_types, self.init_cap(), self.max_chunk_size())
     }
 
     /// Go `NewChunkWithCapacity`: `AllocPool.Alloc(fields, capacity,
@@ -285,5 +321,23 @@ pub fn new_chunk_with_alloc_pool(
     match alloc_pool {
         Some(pool) => pool.alloc(fields, capacity, max_chunk_size).into_pooled_chunk(),
         None => Chunk::new(fields, capacity, max_chunk_size),
+    }
+}
+
+#[cfg(test)]
+mod chunk_allocator_failpoint_tests {
+    use super::*;
+
+    /// Go `initCap` / `maxChunkSize`: the failpoint's value replaces the
+    /// executor's chunk sizing.
+    #[test]
+    fn chunk_size_failpoints_override_the_executor_sizes() {
+        let meta = ExecutorMeta::new(Schema::default(), 1, 32, 1024);
+        assert_eq!((meta.init_cap(), meta.max_chunk_size()), (32, 1024));
+        let _init_cap = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/internal/exec/initCap", "return(2)");
+        let _max_chunk_size =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/internal/exec/maxChunkSize", "return(4)");
+        assert_eq!((meta.init_cap(), meta.max_chunk_size()), (2, 4));
+        assert_eq!(meta.new_first_chunk().capacity(), 2);
     }
 }

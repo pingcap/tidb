@@ -22,7 +22,7 @@ use std::rc::Rc;
 use tidb_store_driver_txn::driver::read::{
     TransactionBuffer, TransactionReadDriver, TransactionReadError, TransactionSnapshot,
 };
-use tidb_txnkv::{BatchGetError, BatchGetOptions, BatchGetter, GetOptions, Getter, Key, KvIterator, ValueEntry};
+use tidb_kv::{BatchGetError, BatchGetOptions, BatchGetter, GetOptions, Getter, Key, KvIterator, ValueEntry};
 use tidb_store_driver_txn::batch_getter::BatchBufferGetter;
 use tidb_util::prefix_helper::scan_meta_with_prefix;
 use tidb_util::prefix_helper::row_key_prefix_filter;

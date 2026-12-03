@@ -55,6 +55,10 @@
 //! the dict. `Tidy` sorts by rule ID, and Go's own tests compare rule sets
 //! order-insensitively, so nothing observable depends on the difference.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod bundle;
 mod common;
 mod constraint;

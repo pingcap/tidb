@@ -14,6 +14,10 @@
 
 //! Go `pkg/planner/core/partidx/check_constraint.go`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_datatype::Datum;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
@@ -118,7 +122,9 @@ fn impl_compare_expr(
     ) else {
         return false;
     };
-    if pre_result.ranges.is_empty() {
+    // The index predicate needs an exact range; a superset cannot prove
+    // implication.
+    if pre_result.ranges.is_empty() || !pre_result.remained_conds.is_empty() {
         return false;
     }
     let column_conditions =

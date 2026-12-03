@@ -391,7 +391,18 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
                     let _ = build_result_tx.send((build_state, build_child, build_result));
                 }))
                 .map_err(|_| ExecError::internal("hash join build coordinator stopped"))?;
-            let probe_result = recover_worker_panic(|| probe.next(&mut first_probe));
+            let probe_result = recover_worker_panic(|| {
+                let fetched = probe.next(&mut first_probe);
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+                fetched?;
+                crate::trigger_intest(2)?;
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
+                    if value.bool() {
+                        first_probe.reset();
+                    }
+                });
+                Ok(())
+            });
             let (build_state, build_child, build_result) =
                 build_result_rx.recv().map_err(|_| {
                     ExecError::internal("hash join build coordinator exited without a result")
@@ -619,7 +630,6 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for HashJoinV2Executor
             return Err(ExecError::internal("V2 Next before Open"));
         }
         let result = recover_worker_panic(|| {
-            self.memory.check()?;
             loop {
                 if self.probe.is_none() {
                     self.prepare(output.required_rows())?;

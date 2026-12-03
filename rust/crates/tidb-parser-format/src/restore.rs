@@ -15,11 +15,12 @@
 //! Go `format.go`'s restore state: `RestoreFlags`, `RestoreCtx` and
 //! `CTERestorer`.
 
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::fmt::{self, Write};
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Deref, DerefMut, Not};
 
-use tidb_mysql::{to_lowercase as go_simple_lowercase, to_uppercase as go_simple_uppercase};
+use tidb_mysql::{to_lowercase_cow, to_uppercase_cow};
 
 /// Unicode version used by Go's simple-rune case mapping in this transcreation.
 pub const GO_SIMPLE_CASE_UNICODE_VERSION: &str = tidb_mysql::GO_UNICODE_VERSION;
@@ -346,14 +347,13 @@ impl<W: RestoreWriter> RestoreCtx<W> {
 
     /// Writes a keyword using source uppercase/lowercase priority.
     pub fn write_keyword(&mut self, keyword: &str) {
-        let keyword = if self.flags.has_keyword_uppercase() {
-            go_simple_uppercase(keyword)
+        let _ = if self.flags.has_keyword_uppercase() {
+            self.writer.write_str(&to_uppercase_cow(keyword))
         } else if self.flags.has_keyword_lowercase() {
-            go_simple_lowercase(keyword)
+            self.writer.write_str(&to_lowercase_cow(keyword))
         } else {
-            keyword.to_owned()
+            self.writer.write_str(keyword)
         };
-        let _ = self.writer.write_str(&keyword);
     }
 
     /// Writes a special-comment envelope when enabled. If `write` returns an
@@ -386,45 +386,57 @@ impl<W: RestoreWriter> RestoreCtx<W> {
 
     /// Writes a string using source backslash and quote priority.
     pub fn write_string(&mut self, value: &str) {
-        let mut value = value.to_owned();
-        if self.flags.has_string_escape_backslash() {
-            value = value.replace('\\', "\\\\");
-        }
+        let escape_backslash = self.flags.has_string_escape_backslash();
         let quote = if self.flags.has_string_single_quotes() {
-            value = value.replace('\'', "''");
             "'"
         } else if self.flags.has_string_double_quotes() {
-            value = value.replace('"', "\"\"");
             "\""
         } else {
             ""
         };
+        if value.is_empty() {
+            return self.write_quoted(quote, value);
+        }
+        let value = match (escape_backslash, quote.as_bytes()) {
+            (true, [byte]) => double_matches(
+                value,
+                memchr::memchr2_iter(b'\\', *byte, value.as_bytes()),
+                &[*byte, b'\\'],
+            ),
+            (true, _) => double_byte(value, b'\\'),
+            (false, [byte]) => double_byte(value, *byte),
+            _ => return self.write_quoted("", value),
+        };
+        self.write_quoted(quote, &value);
+    }
+
+    fn write_quoted(&mut self, quote: &str, value: &str) {
         let _ = self.writer.write_str(quote);
-        let _ = self.writer.write_str(&value);
+        let _ = self.writer.write_str(value);
         let _ = self.writer.write_str(quote);
     }
 
     /// Writes a name using source case and quote priority.
     pub fn write_name(&mut self, name: &str) {
-        let mut name = if self.flags.has_name_uppercase() {
-            go_simple_uppercase(name)
+        let name = if self.flags.has_name_uppercase() {
+            to_uppercase_cow(name)
         } else if self.flags.has_name_lowercase() {
-            go_simple_lowercase(name)
+            to_lowercase_cow(name)
         } else {
-            name.to_owned()
+            Cow::Borrowed(name)
         };
         let quote = if self.flags.has_name_double_quotes() {
-            name = name.replace('"', "\"\"");
             "\""
         } else if self.flags.has_name_back_quotes() {
-            name = name.replace('`', "``");
             "`"
         } else {
             ""
         };
-        let _ = self.writer.write_str(quote);
-        let _ = self.writer.write_str(&name);
-        let _ = self.writer.write_str(quote);
+        let name = match quote.as_bytes().first() {
+            Some(&byte) => double_byte(&name, byte),
+            None => Cow::Borrowed(name.as_ref()),
+        };
+        self.write_quoted(quote, &name);
     }
 
     /// Writes text without transformation.
@@ -436,4 +448,52 @@ impl<W: RestoreWriter> RestoreCtx<W> {
     pub fn write_plain_fmt(&mut self, arguments: fmt::Arguments<'_>) {
         let _ = self.writer.write_fmt(arguments);
     }
+}
+
+fn double_byte(value: &str, byte: u8) -> Cow<'_, str> {
+    double_matches(value, memchr::memchr_iter(byte, value.as_bytes()), &[byte])
+}
+
+fn double_matches<'a, const N: usize>(
+    value: &'a str,
+    mut matches: impl Iterator<Item = usize>,
+    escaped: &[u8; N],
+) -> Cow<'a, str> {
+    let Some(first) = matches.next() else {
+        return Cow::Borrowed(value);
+    };
+    // For short text reserve the maximum expansion. Count matches in longer
+    // literals so a single escaped byte does not double a large allocation.
+    // Counting both escape classes needs two scans. Keep the small two-byte
+    // search on its original single pass.
+    let count_matches = value.len() > if N == 1 { 16 } else { 256 };
+    let extra = if !count_matches {
+        value.len() - first
+    } else {
+        let tail = &value.as_bytes()[first + 1..];
+        1 + escaped
+            .iter()
+            .map(|&b| memchr::memchr_iter(b, tail).count())
+            .sum::<usize>()
+    };
+    let mut result = String::with_capacity(value.len() + extra);
+    // For dense escapes, scan once rather than restarting a byte search for
+    // every character. Large values already have an exact count above.
+    if count_matches && extra > value.len() / 4 {
+        result.push_str(&value[..first]);
+        for ch in value[first..].chars() {
+            result.push(ch);
+            if ch.is_ascii() && escaped.contains(&(ch as u8)) {
+                result.push(ch);
+            }
+        }
+        return Cow::Owned(result);
+    }
+    let mut start = 0;
+    for index in std::iter::once(first).chain(matches) {
+        result.push_str(&value[start..=index]);
+        start = index;
+    }
+    result.push_str(&value[start..]);
+    Cow::Owned(result)
 }

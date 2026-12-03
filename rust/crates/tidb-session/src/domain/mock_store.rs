@@ -357,6 +357,38 @@ impl NodeConn {
     fn mock_store(&self) -> &Arc<MockStoreDomain> {
         self.store.as_ref().expect("a session on a mock store")
     }
+    /// The `engine=tiflash` stores `mockstore.WithMockTiFlash` added.
+    pub(crate) fn mock_tiflash_stores(&self) -> Vec<(u64, String)> {
+        self.mock_store().stack.mock_tiflash_stores.clone()
+    }
+
+    /// Go `dom.DDL()` of this mock store's domain.
+    pub(crate) fn ddl(&self) -> Arc<dyn tidb_ddl::worker::ClusterDdl> {
+        Arc::clone(&self.mock_store().stack.factory.ddl)
+    }
+
+    /// Go `cluster.MockRegionManager` of this mock store.
+    pub(crate) fn mock_region_manager(&self) -> Arc<tidb_unistore_tikv::region_manager::MockRegionManager> {
+        Arc::clone(&self.mock_store().stack.mock_region_manager)
+    }
+
+    /// The domain and store a GC worker over this mock store runs on (Go
+    /// `gcworker.NewMockGCWorker(store)`).
+    pub(crate) fn gc_worker_parts(&self) -> (Arc<tidb_domain_core::domain::Domain>, tidb_ddl::embedded_store::InProcessOpener) {
+        let stack = &self.mock_store().stack;
+        (Arc::clone(&stack.factory), stack.opener.clone())
+    }
+
+    /// Go `ddl.EnableTiFlashPoll` / `DisableTiFlashPoll` on the store's DDL.
+    pub(crate) fn set_tiflash_poll(&self, enable: bool) {
+        (self.mock_store().stack.set_tiflash_poll)(enable);
+    }
+
+    /// The channel a test build's DDL sends each schema change event to.
+    pub(crate) fn stats_ddl_event_ch(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
+        self.mock_store().stack.factory.ddl_event_ch()
+    }
+
     /// Go `statstestutil.HandleNextDDLEventWithTxn` for the pending events.
     pub(crate) fn handle_ddl_events(&self) -> Result<(), String> {
         // Go `statstestutil.HandleNextDDLEventWithTxn`, for every event the
@@ -392,15 +424,22 @@ impl NodeConn {
         self.mock_store().stack.rpc.set_send_hook(hook);
     }
 
+    /// An adapter over `set_client_hijacker`: Go `mockstore.WithClientHijacker` on the node's embedded store
+    /// (`None` removes it).
+    #[cfg(test)]
+    pub(crate) fn set_store_client_hijacker(
+        &self,
+        hijacker: Option<tidb_unistore::rpc::UnistoreClientHijacker>,
+    ) {
+        self.mock_store().stack.rpc.set_client_hijacker(hijacker);
+    }
+
     /// The committed value of one raw key, read at a fresh timestamp.
     #[cfg(test)]
     pub(crate) fn get_key_for_test(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
         let key = self.physical_key_for_test(key)?;
         let version = self.fresh_timestamp_for_test()?;
         let handler = self.mock_store().stack.rpc.handler();
-        let handler = handler
-            .lock()
-            .map_err(|_| "kv handler poisoned".to_owned())?;
         handler
             .store
             .get(&key, version)
@@ -443,9 +482,6 @@ impl NodeConn {
         let start = self.fresh_timestamp_for_test()?;
         let commit = self.fresh_timestamp_for_test()?;
         let handler = self.mock_store().stack.rpc.handler();
-        let mut handler = handler
-            .lock()
-            .map_err(|_| "kv handler poisoned".to_owned())?;
         handler
             .store
             .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {

@@ -831,6 +831,22 @@ pub trait PlanCacheSessionContext {
     ) -> &std::cell::RefCell<Option<PreparedPlanCacheEnvironmentCache>>;
 }
 
+/// Go `PlanCacheStmt.SnapshotTSEvaluator`: how every EXECUTE of a statement
+/// PREPAREd as a stale read finds its read ts, as the PREPARE's stale read
+/// processor left it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotTsEvaluator {
+    /// Go `OnSelectTable`'s `parseAndValidateAsOf` over the table's `AS OF`:
+    /// the expression the retained statement carries, evaluated again by
+    /// each EXECUTE.
+    AsOf,
+    /// Go `setEvaluatedTS`'s evaluator: the `@@tx_read_ts` PREPARE used.
+    Ts(u64),
+    /// Go `getTsEvaluatorFromReadStaleness`: `CalculateTsWithReadStaleness`
+    /// over the `tidb_read_staleness` PREPARE saw, at each EXECUTE's now.
+    ReadStaleness(i64),
+}
+
 /// Go `TblInfo2UnionScan`'s dirty tables, as the physical plan cache keys
 /// them: what this transaction has staged, none inside a statement
 /// snapshot.

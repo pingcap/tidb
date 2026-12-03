@@ -51,8 +51,6 @@
 //!   to [`statement_summary::NoopWindowMetricsSink`].
 //! - `go.uber.org/atomic` option cells narrow to `std::sync::atomic` types.
 //! - `sync.Pool` (`StmtDigestKeyPool`) is dropped; keys are allocated per call.
-//! - `github.com/pingcap/failpoint` (`mockTimeForStatementsSummary`) narrows to
-//!   the [`statement_summary::StmtSummaryByDigestMap::set_mock_now`] test hook.
 //! - `*stmtctx.StatementContext` narrows to
 //!   [`statement_summary::StmtSummaryStmtCtx`], carrying only the fields this
 //!   file reads.
@@ -120,6 +118,10 @@
 //!   published.
 //! - Go shares one reader across the goroutines of the parallel tests; the
 //!   borrowing reader is shared the same way through scoped threads.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 
 pub mod evicted;
 pub mod reader;

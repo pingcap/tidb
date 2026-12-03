@@ -61,6 +61,10 @@
 //! - Go's `Enable` and `EnableBy` assert (`intest.Assert`) that SEM is not
 //!   already enabled; that assertion is preserved through `tidb_intest`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod config;
 mod restricted_hint;
 mod sql_rule;

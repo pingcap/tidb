@@ -73,7 +73,7 @@ pub(crate) struct RecordingSession {
     pub(crate) watched_vars: Vec<String>,
     pub(crate) restricted_var_values: Vec<HashMap<String, Option<String>>>,
     pub(crate) store_version: u64,
-    /// Go `StmtCtx.TimeZone()`.
+    /// Go `StatementContext.TimeZone()`.
     statement_time_zone: String,
 }
 

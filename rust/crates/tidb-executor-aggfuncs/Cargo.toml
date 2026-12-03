@@ -11,6 +11,7 @@ description = "TiDB pkg/executor/aggfuncs (Rust)."
 workspace = true
 
 [dependencies]
+smallvec.workspace = true
 tidb-hack = { path = "../tidb-hack" }
 tidb-chunk = { path = "../tidb-chunk" }
 tidb-codec = { path = "../tidb-codec" }
@@ -28,4 +29,5 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-ast = { path = "../tidb-ast" }

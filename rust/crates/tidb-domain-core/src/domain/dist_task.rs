@@ -143,6 +143,10 @@ impl Domain {
     pub fn init_dist_task_loop(self: &Arc<Self>) -> Result<DistTaskLoop, String> {
         let task_manager = Arc::new(TaskManager::new(self.dxf_session_pool()));
         tidb_dxf_storage::set_task_manager(Some(Arc::clone(&task_manager)));
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/MockDisableDistTask").is_some() {
+            let (_, manager_cancel) = Context::with_cancel(&Context::background());
+            return Ok(DistTaskLoop { exit: None, manager_cancel, handle: None, metering: None });
+        }
 
         if tidb_config_kerneltype::is_next_gen() && self.store_keyspace() != "SYSTEM" {
             let pool=self.get_ks_sess_pool(tidb_keyspace::SYSTEM)?;
@@ -168,7 +172,10 @@ impl Domain {
         if server_id.is_empty() {
             return Err(format!("TiDB node ID( = {ddl_id} ) not found in available TiDB nodes list"));
         }
-        let (manager_ctx, manager_cancel) = Context::with_cancel(&Context::background());
+        // Go: `ctx := kv.WithInternalSourceType(context.Background(),
+        // kv.InternalDistTask)`, the parent of the manager's context.
+        let ctx = tidb_kv::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_DIST_TASK);
+        let (manager_ctx, manager_cancel) = Context::with_cancel(&ctx);
         let node_res = calculate_node_resource()?;
         tidb_dxf_storage::set_node_resource(node_res);
         let executor_manager = tidb_dxf_taskexecutor::Manager::new(

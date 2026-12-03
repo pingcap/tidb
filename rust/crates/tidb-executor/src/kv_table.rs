@@ -41,7 +41,7 @@ use tidb_hack::GoToLower;
 #[allow(unused_imports)]
 use tidb_tablecodec::encode_table_row;
 #[allow(unused_imports)]
-use tidb_txnkv::{CommonHandle, Key};
+use tidb_kv::{CommonHandle, Key};
 
 mod table_scan;
 pub use table_scan::RowDecodeContextExt;

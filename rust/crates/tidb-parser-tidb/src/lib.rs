@@ -15,6 +15,10 @@
 //! TiDB parser feature IDs from `pkg/parser/tidb`.
 
 /// General TiDB-specific syntax marker.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub const FEATURE_ID_TIDB: &str = "";
 /// `AUTO_RANDOM` syntax.
 pub const FEATURE_ID_AUTO_RANDOM: &str = "auto_rand";

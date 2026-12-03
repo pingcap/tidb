@@ -31,24 +31,6 @@ use std::sync::Arc;
 use crate::infoschema_reader::datetime_datum;
 use crate::memtable_reader::go_uptime_string;
 
-/// What Go's `mockClusterLogServerInfo` failpoint replaces.
-#[cfg(any(test, feature = "test-util"))]
-pub mod mock {
-    use std::sync::{Mutex, PoisonError};
-    use tidb_domain::cluster_topology::ClusterServer;
-
-    static CLUSTER_LOG_SERVER_INFO: Mutex<Option<Vec<ClusterServer>>> = Mutex::new(None);
-
-    /// Go `failpoint.Enable("mockClusterLogServerInfo", ...)`: the servers
-    /// `CLUSTER_LOG` asks, in place of the cluster's.
-    pub fn set_cluster_log_server_info(servers: Option<Vec<ClusterServer>>) {
-        *CLUSTER_LOG_SERVER_INFO.lock().unwrap_or_else(PoisonError::into_inner) = servers;
-    }
-
-    pub(super) fn cluster_log_server_info() -> Option<Vec<ClusterServer>> {
-        CLUSTER_LOG_SERVER_INFO.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-}
 
 impl ViewerState {
     /// Go `SQLDigestTextRetriever` over this node and, with `global`, its
@@ -97,16 +79,22 @@ impl ViewerState {
         let client = self.cluster_config.clone().ok_or_else(|| {
             DriverError::unsupported("CLUSTER_CONFIG live retrieval is not installed")
         })?;
-        let topology = self.cluster_topology.clone().ok_or_else(|| {
-            DriverError::unsupported("CLUSTER_CONFIG cluster discovery is not installed")
-        })?;
         let mut warnings: Vec<String> = Vec::new();
-        let servers = topology.servers(&mut warnings);
+        let mut servers = match self.cluster_topology.clone() {
+            Some(topology) => topology.servers(&mut warnings).map_err(DriverError::unsupported),
+            None => Err(DriverError::unsupported("CLUSTER_CONFIG cluster discovery is not installed")),
+        };
         for warning in warnings.drain(..) {
             ctx.append_warning_parts(1105, &warning);
         }
-        let servers: Vec<_> = servers
-            .map_err(DriverError::unsupported)?
+        if let Some(mocked) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockClusterConfigServerInfo")
+            .map(|value| value.string())
+            .filter(|mocked| !mocked.is_empty())
+        {
+            // erase the error
+            servers = Ok(parse_failpoint_server_info(&mocked));
+        }
+        let servers: Vec<_> = servers?
             .into_iter()
             .filter(|server| {
                 filters
@@ -239,13 +227,18 @@ impl ViewerState {
         let Some((client, servers)) = self.cluster_diagnostics_servers(ctx, &matches)? else {
             return Ok(Vec::new());
         };
-        #[cfg(any(test, feature = "test-util"))]
-        let servers = mock::cluster_log_server_info().map_or(servers, |servers| {
-            servers
+        // Go `mockClusterLogServerInfo`: `type,address,statusAddr` triples
+        // (`parseFailpointServerInfo`) in place of the cluster's servers.
+        let servers = match tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockClusterLogServerInfo")
+            .map(|value| value.string())
+            .filter(|servers| !servers.is_empty())
+        {
+            Some(mocked) => parse_failpoint_server_info(&mocked)
                 .into_iter()
                 .filter(|server| matches(&server.server_type, &server.address))
-                .collect()
-        });
+                .collect(),
+            None => servers,
+        };
         let request = tidb_proto::diagnosticspb::SearchLogRequest {
             start_time: extractor.start_time,
             end_time: extractor.end_time,
@@ -825,7 +818,7 @@ use tidb_charset::Collation;
         } else {
             (self.server_info_syncer.as_ref(), self.cluster_peer.as_ref())
         };
-        let client: Arc<dyn tidb_txnkv::Client> = match peers {
+        let client: Arc<dyn tidb_kv::Client> = match peers {
             (Some(syncer), Some(peer)) => {
                 let syncer = Arc::clone(syncer);
                 Arc::new(crate::cluster_peer::TiDbMemCopClient::new(
@@ -1099,10 +1092,10 @@ impl std::fmt::Debug for LocalTiDbCopClient {
     }
 }
 
-impl tidb_txnkv::Client for LocalTiDbCopClient {
-    fn send(&self, request: &tidb_txnkv::TransportRequest) -> Box<dyn tidb_txnkv::Response + Send> {
+impl tidb_kv::Client for LocalTiDbCopClient {
+    fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         // Go `Send` answers every failure as a response (`copErrorResponse`).
-        (|| -> Result<Box<dyn tidb_txnkv::Response + Send>, String> {
+        (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         use prost::Message;
         let metadata = request.metadata();
         // A session that discovers TiDBs but cannot reach them. A
@@ -1140,31 +1133,31 @@ impl tidb_txnkv::Client for LocalTiDbCopClient {
         let answer = builder
             .build(&dag.executors)
             .and_then(|plan| self.viewer.handle_cop_plan(&ctx, &self.catalog, None, &dag, &plan))
-            .map(|response| tidb_txnkv::QueryResultSubset {
+            .map(|response| tidb_kv::QueryResultSubset {
                 data: response.encode_to_vec().into(),
                 runtime: None,
             })
-            .map_err(|error| tidb_txnkv::QueryResponseError::Sql {
+            .map_err(|error| tidb_kv::QueryResponseError::Sql {
                 code: 1105,
                 message: format!("other error: {error}"),
             });
         Ok(Box::new(LocalTiDbCopResponse(Some(answer))))
     })()
-        .unwrap_or_else(|error| tidb_txnkv::CopErrorResponse::boxed(tidb_txnkv::QueryResponseError::Source(error)))
+        .unwrap_or_else(|error| tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error)))
     }
 
     fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
-        tidb_txnkv::RequestTypeSupportedChecker.is_request_type_supported(request_type, sub_type)
+        tidb_kv::RequestTypeSupportedChecker.is_request_type_supported(request_type, sub_type)
     }
 }
 
 /// The one answer of [`LocalTiDbCopClient`].
 struct LocalTiDbCopResponse(
-    Option<Result<tidb_txnkv::QueryResultSubset, tidb_txnkv::QueryResponseError>>,
+    Option<Result<tidb_kv::QueryResultSubset, tidb_kv::QueryResponseError>>,
 );
 
-impl tidb_txnkv::Response for LocalTiDbCopResponse {
-    fn next(&mut self) -> Result<Option<tidb_txnkv::QueryResultSubset>, tidb_txnkv::QueryResponseError> {
+impl tidb_kv::Response for LocalTiDbCopResponse {
+    fn next(&mut self) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {
         match self.0.take() {
             None => Ok(None),
             Some(Ok(subset)) => Ok(Some(subset)),
@@ -1172,7 +1165,7 @@ impl tidb_txnkv::Response for LocalTiDbCopResponse {
         }
     }
 
-    fn close(&mut self) -> Result<(), tidb_txnkv::QueryResponseError> {
+    fn close(&mut self) -> Result<(), tidb_kv::QueryResponseError> {
         self.0 = None;
         Ok(())
     }
@@ -1320,4 +1313,20 @@ impl ClusterTablesRetriever {
         }
         self.viewer.cluster_info_rows(ctx)
     }
+}
+
+/// Go `parseFailpointServerInfo`: `type,address,statusAddr` triples split by
+/// `;`.
+fn parse_failpoint_server_info(s: &str) -> Vec<tidb_domain::cluster_topology::ClusterServer> {
+    s.split(';')
+        .map(|server| {
+            let parts: Vec<&str> = server.split(',').collect();
+            tidb_domain::cluster_topology::ClusterServer {
+                status_address: parts[2].to_owned(),
+                address: parts[1].to_owned(),
+                server_type: parts[0].to_owned(),
+                ..Default::default()
+            }
+        })
+        .collect()
 }

@@ -14,6 +14,10 @@
 
 //! Go `pkg/statistics/handle/usage`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -418,6 +422,9 @@ fn set_dump_stats_max_duration(value: Duration) {
 
 /// Go `statsUsageImpl`'s package-owned collectors.
 pub struct StatsUsageHandle {
+    /// Go `Tracker.lease`: the handle's statistics lease, whose
+    /// `LeaseOffset` multiple bounds a delta dump the stats cache can see.
+    lease: tidb_stats_handle_util::StatsLease,
     index_usage: Arc<IndexUsageCollector>,
     sessions: SessionStatsList,
 }
@@ -426,9 +433,15 @@ impl StatsUsageHandle {
     /// Go `NewStatsUsageImpl`'s collector construction.
     pub fn new() -> Self {
         Self {
+            lease: tidb_stats_handle_util::StatsLease::new(0),
             index_usage: Arc::new(IndexUsageCollector::new()),
             sessions: SessionStatsList::new(),
         }
+    }
+
+    /// Go `Tracker.lease`.
+    pub const fn lease(&self) -> &tidb_stats_handle_util::StatsLease {
+        &self.lease
     }
 
     /// Go `statsUsageImpl.NewSessionStatsItem`.

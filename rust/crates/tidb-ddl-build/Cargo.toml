@@ -42,7 +42,6 @@ tidb-sessionctx = { path = "../tidb-sessionctx" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-table = { path = "../tidb-table" }
 tidb-ddl-label = { path = "../tidb-ddl-label" }
 chrono = { workspace = true }
@@ -65,6 +64,7 @@ tidb-util = { path = "../tidb-util" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-exprstatic = { path = "../tidb-exprstatic" }
 

@@ -14,6 +14,10 @@
 
 //! Reusable generic workers from `pkg/resourcemanager/pool/workerpool`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::any::TypeId;
 use std::error::Error;
 use std::fmt::Display;

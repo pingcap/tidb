@@ -31,7 +31,7 @@ tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-backoff = { path = "../tidb-backoff" }
 tidb-ingestor-errdef = { path = "../tidb-ingestor-errdef" }
 tidb-metrics = { path = "../tidb-metrics" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 crossbeam-channel = "0.5"
 tidb-failpoint = { path = "../tidb-failpoint" }
 prometheus = { version = "0.14", default-features = false }
@@ -42,6 +42,7 @@ tidb-util-disttask = { path = "../tidb-util-disttask" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 chrono.workspace = true
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }

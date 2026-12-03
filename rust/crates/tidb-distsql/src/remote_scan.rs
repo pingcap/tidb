@@ -66,7 +66,7 @@ use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_context::WarningCollector;
 use tidb_expr::expression::Expression;
 use tidb_expr::expr_to_pb::PbConverterContext;
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use tidb_kv::storage::StorageError;
 
@@ -324,11 +324,11 @@ impl fmt::Debug for StatementEval {
 pub struct PushdownStatementContext {
     /// Go `WithSQLKvExecCounterInterceptor(ctx, dctx.KvExecCounter)`: the
     /// statement's interceptor, shared with point readers.
-    pub rpc_interceptor: tidb_txnkv::RpcInterceptorOption,
+    pub rpc_interceptor: tidb_kv::RpcInterceptorOption,
     /// Go's statement ctx values every DistSQL request carries: its
     /// `RUDetails` (`util.RUDetailsCtxKey`) and, through `SetFromSessionVars`,
     /// `StmtCtx.GetResourceGroupTagger`.
-    pub kv_context: Option<tidb_txnkv::StatementKvContextCell>,
+    pub kv_context: Option<tidb_kv::StatementKvContextCell>,
     /// Shared statement quota and SQL killer for remote response ownership.
     pub memory: tidb_variable::mem_quota::StatementMemory,
     /// One query identity and allocation state for every MPP gather in this statement.
@@ -385,9 +385,9 @@ pub struct PushdownStatementContext {
     pub resource_group_name: String,
     /// Go `SetFromSessionVars`'s `RequestSource` (`dctx.InRestrictedSQL`,
     /// `RequestSourceType`, `ExplicitRequestSourceType`).
-    pub request_source: tidb_txnkv::RequestSource,
+    pub request_source: tidb_kv::RequestSource,
     /// Go `SessionVars.GetReplicaRead()` copied to every DistSQL request.
-    pub replica_read: tidb_txnkv::ReplicaReadType,
+    pub replica_read: tidb_kv::ReplicaReadType,
     /// Scope and stale mode selected by the transaction provider.
     pub read_replica_scope: String,
     /// Go StmtCtx.IsStaleness; not inferred from the request timestamp.
@@ -423,9 +423,9 @@ pub struct PushdownStatementContext {
     pub tiflash_replica_read: tidb_tiflash::ReplicaRead,
     /// Go's query-scoped per-store coprocessor limiter, shared by every
     /// remote scan in this statement.
-    pub query_cop_store_limiter: Option<std::sync::Arc<tidb_txnkv::QueryCopStoreLimiter>>,
+    pub query_cop_store_limiter: Option<std::sync::Arc<tidb_kv::QueryCopStoreLimiter>>,
     /// Go `StmtCtx.RunawayChecker`, copied to every DistSQL request.
-    pub runaway_checker: Option<std::sync::Arc<dyn tidb_txnkv::RunawayChecker>>,
+    pub runaway_checker: Option<std::sync::Arc<dyn tidb_kv::RunawayChecker>>,
     /// Go `SessionVars.DivPrecisionIncrement`, copied to every DAG request's
     /// `DivPrecisionIncrement` when it differs from the default.
     pub div_precision_increment: u32,
@@ -519,8 +519,8 @@ impl Default for PushdownStatementContext {
             time_zone: SessionTimeZone::default(),
             eval_context: None,
             resource_group_name: "default".to_owned(),
-            request_source: tidb_txnkv::RequestSource::default(),
-            replica_read: tidb_txnkv::ReplicaReadType::Leader,
+            request_source: tidb_kv::RequestSource::default(),
+            replica_read: tidb_kv::ReplicaReadType::Leader,
             read_replica_scope: "global".into(),
             is_staleness: false,
             rc_check_ts: false,

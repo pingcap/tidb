@@ -58,7 +58,6 @@ use std::collections::BTreeMap;
 
 use tidb_ast::{Stmt, Visitable as _, Visitor};
 use tidb_driver_error::DriverError;
-use tidb_hack::GoCaseCompare;
 use tidb_hack::go_to_lower;
 
 use tidb_hint::HintsSet;
@@ -405,15 +404,7 @@ pub const SOURCE_MANUAL: &str = "manual";
 /// Go `bindinfo.SourceHistory`: a binding created `FROM HISTORY`.
 pub const SOURCE_HISTORY: &str = "history";
 
-/// Go `utilparser.GetDefaultDB`: the schema the FIRST table name in the
-/// statement carries, or the session's current database when it carries
-/// none.
-pub fn get_default_db(stmt: &Stmt, current_db: &str) -> String {
-    collect_table_names(stmt)
-        .into_iter()
-        .find_map(|(schema, _)| (!schema.is_empty()).then_some(schema))
-        .unwrap_or_else(|| go_to_lower(current_db))
-}
+pub use tidb_parser::util_parser::get_default_db;
 
 /// Go's `preprocessor`'s binding check: the origin and the hinted statement
 /// must normalize to the SAME text once the hints are erased.
@@ -444,11 +435,57 @@ pub const BIND_INFO_COLUMNS: &str = "original_sql, bind_sql, default_db, status,
 #[must_use]
 pub fn may_have_sql_binding(stmt: &Stmt) -> bool {
     match stmt {
+        // REPLACE is an InsertStmt too; bindings support only its SELECT form.
         Stmt::Dml(dml) => match &**dml {
             tidb_ast::DmlStmt::Insert(insert) => insert.source.is_some(),
             _ => true,
         },
+        // An EXPLAIN without a statement (EXPLAIN <plan_digest>) keeps the old
+        // behavior and is no early-negative filter.
+        Stmt::Admin(admin) => match &**admin {
+            tidb_ast::AdminStmt::Explain(explain) => explain.statement().is_none_or(may_have_sql_binding),
+            _ => true,
+        },
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    #[test]
+    fn binding_default_db_depends_on_unqualified_tables() {
+        for (sql, expected) in [
+            ("select * from db.t", ""),
+            ("select * from db.t join u", "MixedDb"),
+            ("select 1", ""),
+        ] {
+            let stmt = tidb_parser::parse(sql).unwrap();
+            assert_eq!(get_default_db(&stmt, "MixedDb"), expected, "{sql}");
+        }
+    }
+
+    /// Go `TestMayHaveSQLBinding`.
+    #[test]
+    fn test_may_have_sql_binding() {
+        assert!(may_have_sql_binding(&tidb_parser::parse("explain '0123456789abcdef'").unwrap()));
+        for (sql, want) in [
+            ("insert into t values (1)", false),
+            ("insert into t values (1) on duplicate key update a = values(a)", false),
+            ("insert into t set a = 1", false),
+            ("replace into t values (1)", false),
+            ("explain insert into t values (1)", false),
+            ("insert into t select * from s", true),
+            ("replace into t select * from s", true),
+            ("explain insert into t select * from s", true),
+            ("select * from t", true),
+            ("update t set a = 1", true),
+            ("delete from t where a = 1", true),
+        ] {
+            let stmt = tidb_parser::parse(sql).unwrap();
+            assert_eq!(may_have_sql_binding(&stmt), want, "{sql}");
+        }
     }
 }
 

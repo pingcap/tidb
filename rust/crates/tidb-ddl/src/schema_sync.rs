@@ -212,6 +212,8 @@ pub struct SchemaSyncAck {
     thread: Option<std::thread::JoinHandle<()>>,
     global_watch_thread: Option<std::thread::JoinHandle<()>>,
     syncer_context: SchemaVersionContext,
+    /// Go `cancel` of `syncer_context` (`context.WithCancel`).
+    syncer_cancel: tidb_gocontext::CancelFunc,
     syncer_thread: Option<std::thread::JoinHandle<()>>,
     syncer: Arc<dyn SchemaVersionSyncer>,
 }
@@ -263,14 +265,14 @@ impl SchemaSyncAck {
                 .get_all_server_info()
                 .map(|servers| servers.into_values().collect())
         }));
-        let syncer_context = SchemaVersionContext::background();
+        let (syncer_context, syncer_cancel) = SchemaVersionContext::with_cancel(&SchemaVersionContext::background());
         if let Err(error) = syncer.init(&syncer_context) {
             syncer.close();
             return Err(error);
         }
         Ok(Self {
             stop: Arc::new(AtomicBool::new(false)), thread: None,
-            global_watch_thread: None, syncer_context, syncer_thread: None, syncer,
+            global_watch_thread: None, syncer_context, syncer_cancel, syncer_thread: None, syncer,
         })
     }
 
@@ -288,6 +290,7 @@ impl SchemaSyncAck {
     ) -> Result<Self, String> {
         let syncer = self.syncer.clone();
         let syncer_context = self.syncer_context.clone();
+        let syncer_cancel = self.syncer_cancel.clone();
         let syncer_thread =
             match crate::worker::sql_worker_thread("schema-version-mirror").spawn({
                 let syncer = Arc::clone(&syncer);
@@ -296,7 +299,7 @@ impl SchemaSyncAck {
             }) {
                 Ok(thread) => thread,
                 Err(error) => {
-                    syncer_context.cancel();
+                    syncer_cancel.cancel();
                     return Err(error.to_string());
                 }
             };
@@ -323,7 +326,7 @@ impl SchemaSyncAck {
             Ok(thread) => thread,
             Err(error) => {
                 stop.store(true, Ordering::SeqCst);
-                syncer_context.cancel();
+                syncer_cancel.cancel();
                 let _ = syncer_thread.join();
                 return Err(error.to_string());
             }
@@ -350,7 +353,7 @@ impl SchemaSyncAck {
         }) {
             Ok(thread) => thread,
             Err(error) => {
-                syncer_context.cancel();
+                syncer_cancel.cancel();
                 stop.store(true, Ordering::SeqCst);
                 let _ = global_watch_thread.join();
                 let _ = syncer_thread.join();
@@ -374,7 +377,7 @@ impl SchemaSyncAck {
     /// Go `SessionManager.close`: join workers before removing server registration.
     pub fn stop_workers(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.syncer_context.cancel();
+        self.syncer_cancel.cancel();
         if let Some(thread) = self.global_watch_thread.take() {
             let _ = thread.join();
         }
@@ -448,10 +451,10 @@ fn refresh_mdl_check_table_info_on(
     let session = sessions.open_sql_session().map_err(|error| error.to_string())?;
     let ctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_META,
+        tidb_kv::INTERNAL_TXN_META,
     );
     let mut execute = |sql: &str| {
-        tidb_sqlexec::execute_sql(&ctx, session.session().get_sql_executor(), sql, &[])
+        tidb_sqlexec::exec_sql(&ctx, session.session().get_sql_executor(), sql, &[])
             .map_err(|error| error.to_string())
     };
     execute("rollback")?;
@@ -744,7 +747,7 @@ mod tests {
     #[test]
     fn global_version_event_nudges_catalog_reloader() {
         let syncer = Arc::new(MemSyncer::new());
-        let context = SchemaVersionContext::background();
+        let (context, cancel) = SchemaVersionContext::with_cancel(&SchemaVersionContext::background());
         syncer.init(&context).unwrap();
         let catalog = Arc::new(InfoCache::new(SessionExtendedInfoSchema::init_with_db_infos(
             Vec::new(),
@@ -782,7 +785,7 @@ mod tests {
         assert_eq!(reloader.stats().nudged, 1);
 
         stop.store(true, Ordering::SeqCst);
-        context.cancel();
+        cancel.cancel();
         watcher.join().unwrap();
     }
 

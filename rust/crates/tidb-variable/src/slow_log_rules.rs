@@ -380,7 +380,7 @@ pub struct SlowLogRuleValues {
     pub wait_ts: std::time::Duration,
     /// Go `InRestrictedSQL`.
     pub is_internal: bool,
-    /// Go `StmtCtx.SQLDigest()`.
+    /// Go `StatementContext.SQLDigest()`.
     pub digest: String,
     /// Go `CopTasksDetails().NumCopTasks`, `None` for no cop task.
     pub num_cop_tasks: Option<i64>,
@@ -396,7 +396,7 @@ pub struct SlowLogRuleValues {
     pub resource_group: String,
     /// Go `ctx.Value(util.ExecDetailsKey)`'s snapshot, `None` without one.
     pub kv_exec_detail: Option<tidb_execdetails::exec_details::KvExecDetails>,
-    /// Go `StmtCtx.GetExecDetails()`.
+    /// Go `StatementContext.GetExecDetails()`.
     pub exec_detail: tidb_execdetails::exec_details::ExecDetails,
     /// Go `GetPlanDigest`'s digest.
     pub plan_digest: String,

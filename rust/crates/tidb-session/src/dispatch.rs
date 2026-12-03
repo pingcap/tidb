@@ -53,7 +53,7 @@ fn do_projection_query(exprs: &[tidb_ast::Expr]) -> Stmt {
             is_in_braces: false,
             with_before_braces: false,
             with: None,
-            hints: Vec::new(),
+            hints: Default::default(),
             priority: Default::default(),
             sql_small_result: false,
             sql_big_result: false,
@@ -418,6 +418,32 @@ fn update_schema_if_necessary(
 /// Go preprocessor's `stmtTp == TypeSelect` when it reaches the statement's
 /// tables, which is when `staleReadProcessor.OnSelectTable` runs: a SELECT,
 /// or an EXPLAIN of one (`ExplainStmt` sets no statement type of its own).
+/// Each table's `AS OF`, in the order Go's preprocessor visits them, taken
+/// off the statement.
+struct StripAsOf {
+    taken: Vec<Option<tidb_ast::Expr>>,
+}
+
+impl StripAsOf {
+    fn strip(stmt: &mut Stmt) -> Self {
+        let mut visitor = Self { taken: Vec::new() };
+        tidb_ast::Visitable::accept(stmt, &mut visitor);
+        visitor
+    }
+}
+
+impl tidb_ast::Visitor for StripAsOf {
+    fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+        if let Some(table_ref) = node.downcast_mut::<tidb_ast::TableRef>() {
+            self.taken.push(table_ref.as_of.take().map(|expr| *expr));
+        }
+        false
+    }
+    fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+        true
+    }
+}
+
 fn reads_as_select(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Query(_) => true,
@@ -444,11 +470,25 @@ impl Session {
                 assert_eq!((ts >> 18) / 1000, value.int() as u64, "different tso");
             }
         }
-        // Go `executor.newLockCtx`: process start time plus GetMaxExecutionTime.
-        let max_ms = if matches!(stmt, Stmt::Query(_)) {
-            if self.stmt_hints.has_max_execution_time { self.stmt_hints.max_execution_time }
-            else { self.vars.max_execution_time() }
-        } else { 0 };
+        // Go `executor.newLockCtx`: process start time plus the statement's
+        // timeout (`getMaxExecutionDeadline`, Go `ExecStmt.getMaxExecutionTime`).
+        let dml_ms = self.vars.dml_max_execution_time();
+        let max_ms = match stmt {
+            Stmt::Query(_) => {
+                if self.stmt_hints.has_max_execution_time { self.stmt_hints.max_execution_time }
+                else { self.vars.max_execution_time() }
+            }
+            Stmt::Dml(dml) if dml_ms > 0 => {
+                let exempt = tidb_executor::stmt_ctx_build::ResetContextOfStmt::dml_timeout_exempt(self);
+                let batch = match dml.as_ref() {
+                    DmlStmt::Insert(_) => exempt.batch_insert,
+                    DmlStmt::Delete(_) => exempt.batch_delete,
+                    _ => false,
+                };
+                if exempt.all || batch { 0 } else { dml_ms }
+            }
+            _ => 0,
+        };
         let mut kv_context = self.statement_kv_context.get();
         kv_context.max_execution_deadline = (max_ms > 0).then(|| {
             let elapsed = self.statement_observation.as_ref().map_or(std::time::Duration::ZERO, |obs| obs.started.elapsed());
@@ -667,17 +707,15 @@ impl Session {
             .expect("validated positive scan concurrency")
     }
 
-    /// The catalog `information_schema.TABLES` / `PARTITIONS` read their size
-    /// columns from: the statement's own schema image, with each table's
-    /// sizes estimated from Go `TableRowStatsCache` through the node's
-    /// provider, which serves
-    /// its cache when a refresh fails; the in-process store answers from its
-    /// own table statistics.
+    /// The catalog `SHOW TABLE STATUS` reads its size columns from (Go runs
+    /// it over every column of `information_schema.tables`): the statement's
+    /// own schema image, with each table's sizes estimated from Go
+    /// `storage.GetTableSizeStats` through the node's provider; the
+    /// in-process store answers from its own table statistics.
     ///
-    /// Go's `setDataFromTables` / `setDataFromPartitions` walk the
-    /// statement's InfoSchema and refresh the cache for exactly those
-    /// physical IDs (`updateStatsCacheIfNeed(sctx, tbls)`), so a table the
-    /// statement's snapshot holds is sized even when a later DDL dropped it.
+    /// Go's reader reads exactly the physical IDs the statement's InfoSchema
+    /// holds, so a table the statement's snapshot holds is sized even when a
+    /// later DDL dropped it.
     pub(crate) fn table_storage_statistics_catalog(
         &mut self,
     ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, DriverError> {
@@ -686,6 +724,7 @@ impl Session {
             scratch,
             &self.stats_handle,
             self.table_storage_stats.as_deref(),
+            true,
         )
     }
 
@@ -895,11 +934,21 @@ impl Session {
         let plan_digest = execution.plan_digest_cell();
         self.set_statement_arbitration_key(prepared.sql());
         self.active_resource_group.clone_from(&self.vars.resource_group);
+        self.statement_retargets_txn_resource_group = false;
         self.publish_statement_resource_group();
         self.begin_cached_prepared_query_boundary();
         for warning in execution.take_planning_warnings() {
             self.append_sql_warning(warning);
         }
+        self.short_point_get.store(false, std::sync::atomic::Ordering::Relaxed);
+        // Checked once the cached plan opens: a plan that falls back (a stale
+        // read's included) compiles again on the statement path, which sets
+        // the statement's transaction context up first.
+        let mut check_compile = false;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile", |_| {
+            self.record_assert("assertTxnManagerInCompile");
+            check_compile = true;
+        });
 
         let opened = execution.with_plan(|statement, physical| {
             self.apply_set_var_hints(statement)?;
@@ -949,6 +998,13 @@ impl Session {
         let Some((record_set, stmt_ctx)) = opened? else {
             return Ok(None);
         };
+        if check_compile {
+            self.assert_txn_manager_info_schema(None);
+        }
+        if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertStmtCtxIsStaleness") {
+            self.assert_stmt_staleness(val.bool());
+        }
+        self.assert_executed_statement_path();
 
         tidb_metrics::session::observe_compile_duration(
             self.observed_compile_duration()
@@ -1163,8 +1219,9 @@ impl Session {
                 }
             }
             self.record_mdl_named_tables(&names)?;
-            if !read_only {
-                self.record_mdl_implicit_mlogs(&names);
+            // Go `!StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`).
+            if !stmt.is_read_only(true) {
+                self.record_mdl_implicit_mlogs(&names)?;
             }
         }
         Ok(())
@@ -1276,38 +1333,67 @@ impl Session {
         Ok(updated)
     }
 
-    /// Go master `tryLockMDLAndUpdateSchemaIfNecessary`'s second half: "Writes
-    /// also depend on the implicit MLog schema" -- a public base table's log
-    /// joins the map too.
-    fn record_mdl_implicit_mlogs(&mut self, names: &[(String, String)]) {
-        let (Some(sink), Some(latest)) = (self.mdl_related_tables.clone(), self.latest_info_schema.clone()) else {
-            return;
+    /// Go master `tryLockMDLAndUpdateSchemaIfNecessary`'s second half
+    /// (7aa6d52f16d): "Writes also depend on the implicit MLog schema. Pin it
+    /// in the same transaction InfoSchema so execution and cached plans use
+    /// the schema protected by MDL until the transaction ends." A public
+    /// base table's log, the transaction schema's or else the latest one's,
+    /// goes through the same lock and schema update as a named table.
+    fn record_mdl_implicit_mlogs(&mut self, names: &[(String, String)]) -> Result<(), DriverError> {
+        let (Some(_), Some(latest)) = (self.mdl_related_tables.as_ref(), self.latest_info_schema.clone()) else {
+            return Ok(());
         };
         if !tidb_vardef::is_mdl_enabled(false) || self.snapshot_schema.is_some() || self.is_staleness_txn() {
-            return;
+            return Ok(());
         }
-        let version = self.cluster_schema_version_now();
+        let latest = latest.latest();
         let current_db = self.current_database().to_owned();
-        for (db, table) in names {
-            let db = if db.is_empty() { &current_db } else { db };
-            let Some((_, info)) = latest.latest().table_info_by_name(db, table) else {
-                continue;
+        let mut mlogs = Vec::new();
+        {
+            let Ok(mut catalog) = self.lock_catalog() else {
+                return Ok(());
             };
-            let mlog_id = {
-                let info = info.read();
-                if info.state != tidb_model::SchemaState::PUBLIC {
+            for (db, table) in names {
+                let db = if db.is_empty() { &current_db } else { db };
+                let Some((_, info)) = latest.table_info_by_name(db, table) else {
+                    continue;
+                };
+                let (mlog_id, base_name, base_id) = {
+                    let info = info.read();
+                    if info.state != tidb_model::SchemaState::PUBLIC {
+                        continue;
+                    }
+                    let mlog_id = info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+                    (mlog_id, info.name.original().to_owned(), info.id)
+                };
+                if mlog_id == 0 {
                     continue;
                 }
-                info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id)
-            };
-            if mlog_id == 0 || !self.mdl_statement_tables.lock().is_ok_and(|mut locked| locked.insert(mlog_id)) {
-                continue;
-            }
-            sink.record_table(mlog_id, version);
-            if let Some(process) = &self.process {
-                process.registry().transaction_related_table(process.id(), mlog_id);
+                let name_of = |table: &tidb_table::tables::TableCommon| table.meta().read().name.lowercase().to_owned();
+                let mlog_name = match catalog.table_by_id(mlog_id) {
+                    Some((_, mlog)) => name_of(mlog),
+                    None => {
+                        // "The base table may have been upgraded to include a
+                        // MLog that was created after this transaction's
+                        // original InfoSchema."
+                        let Some((mlog_db, mlog)) = latest.table_by_id(mlog_id) else {
+                            return Err(DriverError::unsupported(format!(
+                                "cannot get materialized view log table id={mlog_id} (base={base_name} id={base_id})"
+                            )));
+                        };
+                        let mlog_name = name_of(mlog);
+                        if let Some(entry) =
+                            latest.table_handle_by_key(&tidb_infoschema::CatalogTableKey::new(mlog_db, &mlog_name))
+                        {
+                            catalog.update_table_info(mlog_db, &mlog_name, entry);
+                        }
+                        mlog_name
+                    }
+                };
+                mlogs.push((db.to_owned(), mlog_name));
             }
         }
+        self.record_mdl_named_tables(&mlogs).map(drop)
     }
 
     /// Runs a statement whose table refs carry `AS OF TIMESTAMP`, against
@@ -1325,24 +1411,8 @@ impl Session {
         &mut self,
         stmt: &Stmt,
     ) -> Result<Option<PendingExecution>, DriverError> {
-        /// Each table's `AS OF`, in the order Go's preprocessor visits them.
-        struct StripAsOf {
-            taken: Vec<Option<tidb_ast::Expr>>,
-        }
-        impl tidb_ast::Visitor for StripAsOf {
-            fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-                if let Some(table_ref) = node.downcast_mut::<tidb_ast::TableRef>() {
-                    self.taken.push(table_ref.as_of.take().map(|expr| *expr));
-                }
-                false
-            }
-            fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
-                true
-            }
-        }
         let mut stripped = stmt.clone();
-        let mut visitor = StripAsOf { taken: Vec::new() };
-        tidb_ast::Visitable::accept(&mut stripped, &mut visitor);
+        let visitor = StripAsOf::strip(&mut stripped);
         if visitor.taken.iter().all(Option::is_none) {
             return Ok(None);
         }
@@ -1648,6 +1718,18 @@ impl Session {
             return self.run_snapshot_statement_in_transaction(self.vars.snapshot_ts(), stmt);
         }
         self.record_mdl_related_tables(&stmt, &scan.table_names)?;
+        // Go `resolveExecuteStmt`: an EXECUTE of a statement PREPAREd as a
+        // stale read reads where its evaluator says.
+        if prepared.is_some() {
+            match self.executing_snapshot_ts_evaluator {
+                // The statement's own `AS OF`, evaluated below.
+                None | Some(tidb_planner::plan_cache_utils::SnapshotTsEvaluator::AsOf) => {}
+                Some(evaluator) => {
+                    let ts = self.executing_prepared_stale_read_ts(evaluator)?;
+                    return self.run_statement_as_of(ts, stmt, true);
+                }
+            }
+        }
         // A statement whose table references carry `AS OF TIMESTAMP` runs
         // against the store's history -- Go's stale statement
         // (`StalenessTxnContextProvider` for one statement). Intercepted at
@@ -1946,6 +2028,16 @@ impl Session {
             self.warnings.truncate(compiled.warnings_start);
             self.statement_kind = statement_kind_of(&compiled.stmt);
             self.stmt_hints = compiled.stmt_hints.clone();
+            // Go `handlePessimisticLockError` builds the executor again
+            // (`buildExecutor`'s check), then `ResetForRetry`.
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
+                self.record_assert("assertTxnManagerAfterBuildExecutor");
+                self.assert_txn_manager_info_schema(None);
+            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterPessimisticLockErrorRetry",
+                |_| self.record_assert("assertTxnManagerAfterPessimisticLockErrorRetry"),
+            );
             self.open_compiled_locking_query(*compiled, None)
                 .map(PendingExecution::Query)
         });
@@ -1978,6 +2070,16 @@ impl Session {
             session.warnings.truncate(compiled.warnings_start);
             session.statement_kind = statement_kind_of(&compiled.stmt);
             session.stmt_hints = compiled.stmt_hints.clone();
+            // Go `handlePessimisticLockError` builds the executor again
+            // (`buildExecutor`'s check), then `ResetForRetry`.
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
+                session.record_assert("assertTxnManagerAfterBuildExecutor");
+                session.assert_txn_manager_info_schema(None);
+            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterPessimisticLockErrorRetry",
+                |_| session.record_assert("assertTxnManagerAfterPessimisticLockErrorRetry"),
+            );
             let output = session.exec_compiled_dml(compiled, None)?;
             // Go `handleNoDelayExecutor`'s `TryNewCacheChunk`.
             let _ = session.statement_pool_chunk(&[]);
@@ -2054,7 +2156,86 @@ impl Session {
     }
 
 
+    /// Go `Compiler.Compile`, `runStmt` and `ExecStmt.buildExecutor` for the
+    /// statement: their `assertTxnManagerInCompile`, `...InRunStmt` and
+    /// `...AfterBuildExecutor` checks around the planning and execution below.
     fn execute_parsed_statement_inner(
+        &mut self,
+        sql: &str,
+        stmt: Stmt,
+        prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
+        select_plan: Option<RetainedSelectPlan<'_>>,
+        dml_plan: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    ) -> Result<PendingExecution, DriverError> {
+        // The paths are recorded as the statement starts; their schema checks
+        // run once the statement set up its transaction context (a stale
+        // read's, which a prepared `AS OF` sets while it plans), below.
+        let mut check_compile = false;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile", |_| {
+            self.record_assert("assertTxnManagerInCompile");
+            check_compile = true;
+        });
+        let mut check_run_stmt = false;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
+            self.record_assert("assertTxnManagerInRunStmt");
+            check_run_stmt = true;
+        });
+        let execution = self.plan_and_execute_parsed_statement(sql, stmt, prepared, select_plan, dml_plan);
+        if execution.is_ok() && (check_compile || check_run_stmt) {
+            self.assert_txn_manager_info_schema(None);
+        }
+        if execution.is_ok() {
+            if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertStmtCtxIsStaleness") {
+                self.assert_stmt_staleness(val.bool());
+            }
+            // Go `executorBuilder.buildExecute` (a text EXECUTE).
+            if self.in_execute {
+                if let Some(val) = tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/executor/assertExecutePrepareStatementStalenessOption",
+                ) {
+                    let val = val.string();
+                    let vs: Vec<&str> = val.split('_').collect();
+                    let (assert_ts, assert_read_replica_scope) = (vs[0], vs[1]);
+                    self.assert_stmt_staleness(true);
+                    let ts = self.historical_read_ts().unwrap_or(0);
+                    if ts.to_string() != assert_ts
+                        || assert_read_replica_scope != self.statement_context(false).read_replica_scope()
+                    {
+                        panic!("execute prepare statement have wrong staleness option");
+                    }
+                }
+            }
+        }
+        if execution.is_ok() {
+            self.assert_executed_statement_path();
+        }
+        execution
+    }
+
+    /// The executed statement's path checks: Go `ExecStmt.PointGet`'s
+    /// `assertTxnManagerInShortPointGetPlan` (a stale read never reaches
+    /// it) when the statement took that path, and `runStmt` /
+    /// `buildExecutor`'s. (A PREPARE's column probe may take the short path
+    /// inside the PREPARE, which Go's PREPARE does not run.)
+    fn assert_executed_statement_path(&mut self) {
+        if self.short_point_get.load(std::sync::atomic::Ordering::Acquire) {
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInShortPointGetPlan", |_| {
+                self.record_assert("assertTxnManagerInShortPointGetPlan");
+                assert!(!self.is_stmt_staleness(), "stale read should not reach the short point get");
+                self.assert_txn_manager_info_schema(None);
+            });
+        }
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
+            self.record_assert("assertTxnManagerInRunStmt");
+            self.assert_txn_manager_info_schema(None);
+        });
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
+            self.record_assert("assertTxnManagerAfterBuildExecutor");
+            self.assert_txn_manager_info_schema(None);
+        });
+    }
+
+    fn plan_and_execute_parsed_statement(
         &mut self,
         sql: &str,
         mut stmt: Stmt,
@@ -2063,7 +2244,7 @@ impl Session {
         dml_plan: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
     ) -> Result<PendingExecution, DriverError> {
         // Where the statement's warnings begin: what a pessimistic retry
-        // truncates back to (Go `StmtCtx.ResetForRetry`), the parser's
+        // truncates back to (Go `StatementContext.ResetForRetry`), the parser's
         // warnings before it staying.
         let warnings_start = self.warnings.len();
         self.set_statement_arbitration_key(sql);
@@ -2071,6 +2252,7 @@ impl Session {
         // starts as the session's group (a RESOURCE_GROUP hint replaces it
         // after binding selection, below).
         self.active_resource_group.clone_from(&self.vars.resource_group);
+        self.statement_retargets_txn_resource_group = false;
         self.publish_statement_resource_group();
         // Go `ResetContextOfStmt` sets the `In*Stmt` bits before any
         // statement-specific door -- an EXPLAIN by its target -- so a
@@ -2224,6 +2406,8 @@ impl Session {
         // Go's statement context starts without `ReadFromTableCache` and
         // without `WaitLockLeaseTime`.
         self.read_from_table_cache
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.short_point_get
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.wait_lock_lease_time = std::time::Duration::ZERO;
         // Go's row-id shard generator belongs to the TRANSACTION, so a
@@ -2673,6 +2857,14 @@ impl Session {
     /// statements it lists, and any DML; a lock inside a derived table or a
     /// view body, and every DDL, pass it.
     pub fn validate_statement_read_only_in_staleness(&self, stmt: &Stmt) -> Result<(), DriverError> {
+        // Go's server driver hands a `NonTransactionalDMLStmt` to
+        // `HandleNonTransactionalDML` instead of `ExecuteStmt`, so this check
+        // never sees it: `checkConstraint` refuses a pending snapshot or
+        // `tx_read_ts` read first, and each split statement it runs is checked
+        // here on its own.
+        if matches!(stmt, Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::Batch(_))) {
+            return Ok(());
+        }
         if self.staleness_requires_read_only() {
             // Go master: COMPARE reads its snapshots on its own; only its
             // OUTPUT table is a write.
@@ -2763,6 +2955,7 @@ impl Session {
         // Go's fresh `StmtCtx`; the RC provider's `OnStmtStart` sets it.
         self.stmt_rc_check_ts = false;
         self.stmt_txn_plan_advisor = None;
+        self.stmt_provider_started = false;
         self.stmt_weak_consistency = self.is_weak_consistency_read(stmt);
         self.stmt_is_read_only = stmt.is_read_only(true);
     }
@@ -2800,6 +2993,16 @@ impl Session {
     /// `AdviseOptimizeWithPlan`), as its `OnStmtStart` published it.
     pub(crate) fn txn_plan_advisor(&self) -> Option<std::sync::Arc<dyn tidb_sessionctx::TxnPlanAdvisor>> {
         self.stmt_txn_plan_advisor.clone()
+    }
+
+    /// Whether the statement's provider has had its `OnStmtStart`.
+    pub(crate) const fn stmt_provider_started(&self) -> bool {
+        self.stmt_provider_started
+    }
+
+    /// Records that the statement's provider has had its `OnStmtStart`.
+    pub(crate) fn set_stmt_provider_started(&mut self) {
+        self.stmt_provider_started = true;
     }
 
     /// Publishes the provider's advisor for a statement that reads neither a
@@ -2867,6 +3070,148 @@ impl Session {
         Ok((ts != 0).then_some(ts))
     }
 
+    /// Go `staleReadProcessor` as PREPARE's preprocess runs it over a
+    /// SELECT's tables (`OnSelectTable`, `updateStateFromStaleReadProcessor`):
+    /// the evaluator it leaves on `PlanCacheStmt.SnapshotTSEvaluator`, and
+    /// the snapshot's information schema PREPARE plans against when the
+    /// statement reads stale. In a transaction the transaction's schema
+    /// stands (`evaluateFromTxn`). Otherwise the first table's `AS OF`,
+    /// `@@tx_read_ts` (used, as `UseTxnReadTS` marks it), `tidb_read_staleness`
+    /// or an external timestamp (which leaves no evaluator,
+    /// `setEvaluatedTSWithoutEvaluator`) fixes the read, and every later
+    /// table must name the same instant.
+    pub(crate) fn prepare_stale_read(
+        &mut self,
+        statement: &Stmt,
+        preprocessed: &tidb_planner::preprocess::PreprocessorReturn,
+    ) -> Result<
+        (
+            Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+            Option<SessionExtendedInfoSchema>,
+        ),
+        DriverError,
+    > {
+        use tidb_planner::plan_cache_utils::SnapshotTsEvaluator;
+        let as_of_error = |cause: &str| {
+            DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
+        };
+        if !reads_as_select(statement) || preprocessed.table_names.is_empty() {
+            return Ok((None, None));
+        }
+        // Go `SessionVars.InTxn`: the status flag, which the implicit
+        // transaction a protocol PREPARE plans under leaves clear.
+        if self.server_status_in_trans() {
+            if preprocessed.has_as_of {
+                return Err(as_of_error("as of timestamp can't be set in transaction."));
+            }
+            return Ok((None, None));
+        }
+        let mut tables = Vec::new();
+        if preprocessed.has_as_of {
+            tables = StripAsOf::strip(&mut statement.clone()).taken;
+        }
+        let mut tables = tables.into_iter();
+        // The first table evaluates the processor.
+        let stmt_ts = match tables.next().flatten() {
+            Some(expr) => self.calculate_as_of_ts_expr(&expr)?,
+            None => 0,
+        };
+        // Go `evaluateFromStmtTSOrSysVariable`.
+        let txn_read_ts = self.vars.use_txn_read_ts();
+        if txn_read_ts > 0 && stmt_ts > 0 {
+            return Err(as_of_error("can't use select as of while already set transaction as of"));
+        }
+        let (ts, evaluator) = if stmt_ts > 0 {
+            (stmt_ts, Some(SnapshotTsEvaluator::AsOf))
+        } else if txn_read_ts > 0 {
+            (txn_read_ts, Some(SnapshotTsEvaluator::Ts(txn_read_ts)))
+        } else {
+            let staleness = self.read_staleness_seconds();
+            if staleness != 0 {
+                (
+                    self.calculate_ts_with_read_staleness(staleness)?,
+                    Some(SnapshotTsEvaluator::ReadStaleness(staleness)),
+                )
+            } else if let Some(ts) = self.external_read_ts()? {
+                (ts, None)
+            } else {
+                (0, None)
+            }
+        };
+        // Every later table names the statement's instant.
+        for expr in tables {
+            let table_ts = match expr {
+                Some(expr) => self.calculate_as_of_ts_expr(&expr)?,
+                None => 0,
+            };
+            if table_ts != stmt_ts {
+                return Err(as_of_error("can not set different time in the as of"));
+            }
+        }
+        if ts == 0 {
+            return Ok((None, None));
+        }
+        Ok((evaluator, Some(self.snapshot_info_schema_at(ts)?)))
+    }
+
+    /// Go `GetSessionSnapshotInfoSchema`: the information schema at `ts`,
+    /// the one `@@tx_read_ts` or `tidb_snapshot` already loaded when it is
+    /// that instant's. The store refuses a future ts.
+    fn snapshot_info_schema_at(&mut self, ts: u64) -> Result<SessionExtendedInfoSchema, DriverError> {
+        if let Some((selected, catalog)) = &self.snapshot_schema {
+            if *selected == ts {
+                return Ok(catalog.clone());
+            }
+        }
+        let provider = self.snapshot_schema_provider.clone().ok_or_else(|| {
+            DriverError::unsupported("stale reads require the store's snapshot schema provider")
+        })?;
+        provider(ts, self.current_resource_group(), false)
+    }
+
+    /// Sets the evaluator of the prepared statement an EXECUTE runs (Go
+    /// `GetPreparedStmt` in `resolveExecuteStmt`).
+    pub(crate) fn set_executing_snapshot_ts_evaluator(
+        &mut self,
+        evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+    ) {
+        self.executing_snapshot_ts_evaluator = evaluator;
+    }
+
+    /// Go `staleReadProcessor.OnExecutePreparedStmt` for a prepared statement
+    /// with an evaluator: the read ts its EXECUTE runs at.
+    fn executing_prepared_stale_read_ts(
+        &mut self,
+        evaluator: tidb_planner::plan_cache_utils::SnapshotTsEvaluator,
+    ) -> Result<u64, DriverError> {
+        use tidb_planner::plan_cache_utils::SnapshotTsEvaluator;
+        let as_of_error = |cause: &str| {
+            DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
+        };
+        if self.in_transaction() {
+            return Err(as_of_error("as of timestamp can't be set in transaction."));
+        }
+        let stmt_ts = match evaluator {
+            SnapshotTsEvaluator::AsOf => unreachable!("the statement's own AS OF is evaluated with it"),
+            SnapshotTsEvaluator::Ts(ts) => ts,
+            SnapshotTsEvaluator::ReadStaleness(seconds) => self.calculate_ts_with_read_staleness(seconds)?,
+        };
+        // Go `evaluateFromStmtTSOrSysVariable`.
+        if self.vars.use_txn_read_ts() > 0 {
+            return Err(as_of_error("can't use select as of while already set transaction as of"));
+        }
+        Ok(stmt_ts)
+    }
+
+    /// `tidb_read_staleness`, in seconds.
+    fn read_staleness_seconds(&self) -> i64 {
+        self.vars
+            .get_system("tidb_read_staleness")
+            .unwrap_or_default()
+            .parse::<i64>()
+            .unwrap_or(0)
+    }
+
     /// Selects one statement timestamp before historical schema and row reads.
     /// Explicit transactions retain their selected timestamp in Transaction.
     fn configured_historical_read_ts(&mut self) -> Result<Option<u64>, DriverError> {
@@ -2881,20 +3226,25 @@ impl Session {
         if one_shot != 0 {
             return Ok(Some(one_shot));
         }
-        let seconds = self
-            .vars
-            .get_system("tidb_read_staleness")
-            .unwrap_or_default()
-            .parse::<i64>()
-            .unwrap_or(0);
+        let seconds = self.read_staleness_seconds();
         if seconds == 0 {
             return self.external_read_ts();
         }
+        self.calculate_ts_with_read_staleness(seconds).map(Some)
+    }
+
+    /// Go `CalculateTsWithReadStaleness`.
+    fn calculate_ts_with_read_staleness(&mut self, seconds: i64) -> Result<u64, DriverError> {
+        // Go `GetStmtTimestamp`, with no plan: the evaluation never warms the
+        // statement's transaction up.
+        let advisor = self.stmt_txn_plan_advisor.take();
         let now = self.eval_value(&tidb_ast::Expr::Func {
             name: "NOW".into(),
             args: vec![tidb_ast::Expr::Int("6".into())],
             origin_position: 0,
-        })?;
+        });
+        self.stmt_txn_plan_advisor = advisor;
+        let now = now?;
         let now_ts = self.as_of_value_to_ts(&tidb_ast::Expr::String(
             now.sql_string().unwrap_or_default(),
         ))?;
@@ -2912,7 +3262,7 @@ impl Session {
             .map_or(0, |provider| provider(&tidb_config::tikvcfg::get_txn_scope_from_config()));
         let safe_physical = tikv_client::oracle::extract_physical(min_safe_ts);
         let read_physical = safe_physical.clamp(min_physical, now_physical);
-        Ok(Some(tikv_client::oracle::compose_ts(read_physical, 0)))
+        Ok(tikv_client::oracle::compose_ts(read_physical, 0))
     }
 
     fn refuse_pinned_historical_read(&mut self, stmt: &Stmt) -> Result<(), DriverError> {

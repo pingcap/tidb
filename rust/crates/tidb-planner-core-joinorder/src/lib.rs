@@ -18,6 +18,10 @@
 //! reorder. It is intentionally not registered as an optimizer rule until the
 //! complete pinned package is present.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 

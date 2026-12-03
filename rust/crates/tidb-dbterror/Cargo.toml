@@ -14,3 +14,6 @@ workspace = true
 tidb-errno = { path = "../tidb-errno" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-mysql = { path = "../tidb-mysql" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

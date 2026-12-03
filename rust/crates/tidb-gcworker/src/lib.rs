@@ -22,6 +22,10 @@
 //! The worker reaches the store, PD, TiKV, internal sessions and the rule
 //! services through [`seams`]; the server implements them over the cluster.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod gc_worker;
 pub mod node;
 pub mod seams;

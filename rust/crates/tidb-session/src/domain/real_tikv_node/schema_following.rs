@@ -183,6 +183,10 @@ pub fn spawn_node_stats(
     };
     let mut first_pass = true;
     let skip_initial = performance.skip_init_stats;
+    // Go `startStatsLoading`: the SQL integration-test runner keeps only the
+    // initial load (`initStats`), no periodic refresh.
+    let skip_periodic_refresh = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/skipPeriodicStatsRefresh")
+        .is_some_and(|value| value.as_bool() == Some(true));
     let (async_loader, async_init) = if let Some(async_interval) =
         async_stats_load_interval(stats_lease)
     {
@@ -276,7 +280,13 @@ pub fn spawn_node_stats(
                         }
                     }
                 };
+                if skip_periodic_refresh {
+                    stats_logger.info("periodic stats refresh disabled for SQL integration tests", &[]);
+                }
                 return result;
+            }
+            if skip_periodic_refresh {
+                return Ok(StatsReloadReadResult::Unchanged);
             }
             match tidb_stats_handle_syncload::real_tikv_stats::update_stats_cache(
                 &tidb_domain_core::sys_session::StatsPool {

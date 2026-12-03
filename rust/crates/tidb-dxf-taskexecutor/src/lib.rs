@@ -16,6 +16,10 @@
 //! task executor for each task that has subtasks on the node, within the
 //! node's slots; the executor runs the subtasks step by step.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod interface;
 mod manager;
 #[cfg(test)]

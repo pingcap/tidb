@@ -11,6 +11,7 @@ description = "TiDB pkg/store/mockstore/unistore/cophandler: the unistore coproc
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tikv-client.workspace = true
 tidb-goruntime = { path = "../tidb-goruntime" }
@@ -29,16 +30,13 @@ tidb-expr = { path = "../tidb-expr" }
 tidb-proto = { path = "../tidb-proto" }
 prost.workspace = true
 tidb-tablecodec = { path = "../tidb-tablecodec" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-stats = { path = "../tidb-stats" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
 
-[features]
-# Go's `failpoint` build tag: the call-failpoints a test sets.
-failpoints = []
-
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-unistore-tikv = { path = "../tidb-unistore-tikv" }
 flate2 = { workspace = true }

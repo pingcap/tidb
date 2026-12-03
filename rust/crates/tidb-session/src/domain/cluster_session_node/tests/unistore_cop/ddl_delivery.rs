@@ -224,7 +224,7 @@ fn test_upgrading_related_job_state() {
                 if job.state == state {
                     hook_syncer
                         .update_global_state(
-                            &tidb_timeutil::SleepContext::background(),
+                            &tidb_gocontext::Context::background(),
                             &tidb_ddl_serverstate::StateInfo {
                                 state: tidb_ddl_serverstate::STATE_UPGRADING.to_owned(),
                             },
@@ -247,11 +247,255 @@ fn test_upgrading_related_job_state() {
         );
         syncer
             .update_global_state(
-                &tidb_timeutil::SleepContext::background(),
+                &tidb_gocontext::Context::background(),
                 &tidb_ddl_serverstate::StateInfo {
                     state: tidb_ddl_serverstate::STATE_NORMAL_RUNNING.to_owned(),
                 },
             )
             .unwrap();
     }
+}
+
+/// Go `TestGenGlobalIDFail` (`ddl/tests/fail`): a job whose global IDs
+/// cannot be generated fails, and the next one succeeds.
+#[test]
+fn test_gen_global_id_fail() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2906)).unwrap();
+    rows(&mut tk, "create database if not exists gen_global_id_fail");
+    rows(&mut tk, "use gen_global_id_fail");
+    let sql1 = "create table t1(a bigint PRIMARY KEY, b int)";
+    let sql2 = "create table t2(a bigint PRIMARY KEY, b int) partition by range (a) (
+			      partition p0 values less than (3440),
+			      partition p1 values less than (61440),
+			      partition p2 values less than (122880),
+			      partition p3 values less than maxvalue)";
+    let sql3 = "truncate table t1";
+    let sql4 = "truncate table t2";
+    let testcases = [
+        (sql1, "t1", true),
+        (sql2, "t2", true),
+        (sql1, "t1", false),
+        (sql2, "t2", false),
+        (sql3, "t1", true),
+        (sql4, "t2", true),
+        (sql3, "t1", false),
+        (sql4, "t2", false),
+    ];
+    for (idx, (sql, table, mock_err)) in testcases.into_iter().enumerate() {
+        let _fp = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockGenGlobalIDFail",
+            if mock_err { "return(true)" } else { "return(false)" },
+        );
+        if mock_err {
+            assert!(tk.node_conn().execute_write(sql).is_err(), "the {idx}th test case '{sql}' fail");
+        } else {
+            rows(&mut tk, sql);
+            rows(&mut tk, &format!("insert into {table} values ({}, 42)", (idx * 7919) % 65536));
+            rows(&mut tk, &format!("admin check table {table}"));
+        }
+    }
+    rows(&mut tk, "admin check table t1");
+    rows(&mut tk, "admin check table t2");
+}
+
+/// Go `TestAddBatchJobError`: a job whose insert fails reports that error
+/// and the submitter does not hang.
+#[test]
+fn test_add_batch_job_error() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2907)).unwrap();
+    rows(&mut tk, "use test");
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockAddBatchDDLJobsErr", "return(true)");
+    let error = tk.node_conn().execute_write("create table add_batch_job_error (a int)").unwrap_err();
+    assert_eq!(error.to_string(), "mockAddBatchDDLJobsErr");
+}
+
+/// Go `TestGenGIDAndInsertJobsWithRetry`: a retryable error retries the
+/// whole attempt (`onGenGIDRetry` runs once per retry) until it succeeds.
+#[test]
+fn test_gen_gid_and_insert_jobs_with_retry() {
+    use tidb_model::{CreateTableArgs, GoShared, JobArgsValue, TableInfo};
+    let (stack, _users) = cop_backed_stack();
+    let mut job = Job::default();
+    job.version = tidb_model::JobVersion::V2;
+    job.type_ = tidb_model::ActionType::ACTION_CREATE_TABLE;
+    job.schema_name = "test".into();
+    job.table_name = "t1".into();
+    job.query = "skip".into();
+    let mut spec = tidb_ddl_jobsubmit::JobSpec {
+        job,
+        args: JobArgsValue::CreateTable(Some(GoShared::new(CreateTableArgs {
+            table_info: tidb_model::GoField::new(Some(GoShared::new(TableInfo::default()))),
+            ..Default::default()
+        }))),
+        id_allocated: false,
+    };
+    let counter = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&counter);
+    let _retryable =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockGenGIDRetryableError", "3*return(true)");
+    let _retry = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/jobsubmit/onGenGIDRetry", move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    let pool = crate::ddl_session_pool::NodeDdlSessionPool::default();
+    pool.bind(&stack.factory);
+    tidb_ddl::real_tikv_ddl::gen_gid_and_insert_jobs_with_retry(
+        Arc::new(stack.opener.clone()),
+        &pool,
+        std::slice::from_mut(&mut spec),
+        Duration::from_secs(20),
+        |_| Option::<fn()>::None,
+    )
+    .unwrap();
+    assert_eq!(counter.load(Ordering::SeqCst), 3);
+    assert!(spec.job.id > 0, "the job took its ID");
+}
+
+/// Go `DoDDLJobWrapper`'s `waitJobSubmitted`: once per statement's job,
+/// after its submission succeeded and before the wait.
+#[test]
+fn wait_job_submitted_runs_once_a_submitted_job() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2908)).unwrap();
+    rows(&mut tk, "use test");
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&calls);
+    let _submitted = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    rows(&mut tk, "create table wait_job_submitted (a int)");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    rows(&mut tk, "alter table wait_job_submitted add index ia(a)");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    {
+        let _failed =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockAddBatchDDLJobsErr", "return(true)");
+        assert!(tk.node_conn().execute_write("create table wait_job_never (a int)").is_err());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "a job whose submission failed is never waited on");
+}
+
+/// Go `finishDDLJob`'s `afterFinishDDLJob`: the finished job, just before
+/// it moves to history.
+#[test]
+fn after_finish_ddl_job_sees_the_finished_job() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2909)).unwrap();
+    rows(&mut tk, "use test");
+    let finished = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&finished);
+    let _finished = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterFinishDDLJob", move |job| {
+        let job = job.downcast_mut::<Job>().expect("a DDL job");
+        seen.lock().unwrap().push((job.type_, job.table_name.to_string(), job.is_synced()));
+    });
+    rows(&mut tk, "create table after_finish_ddl_job (a int)");
+    let finished = finished.lock().unwrap().clone();
+    assert!(
+        finished.contains(&(tidb_model::ActionType::ACTION_CREATE_TABLE, "after_finish_ddl_job".to_owned(), true)),
+        "{finished:?}"
+    );
+}
+
+/// Go `processJobs`' `mockFailedCommandOnConcurencyDDL`
+/// (`TestPauseOnWriteConflict`): the admin command fails before it reads a
+/// job.
+#[test]
+fn mock_failed_command_on_concurrency_ddl_fails_the_admin_command() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2910)).unwrap();
+    let _failed =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockFailedCommandOnConcurencyDDL", "return(true)");
+    for stmt in ["admin pause ddl jobs 1", "admin cancel ddl jobs 1", "admin resume ddl jobs 1"] {
+        let error = tk.node_conn().execute(stmt).map(drop).unwrap_err();
+        assert_eq!(error.to_string(), "mock failed admin command on ddl jobs", "{stmt}");
+    }
+}
+
+/// Go `onModifyColumn`'s `afterModifyColumnStateDeleteOnly` (with the job
+/// ID) and `afterReorgWorkForModifyColumn`, once each per column type
+/// change, whether it rewrites the data or only the indexes.
+#[test]
+fn modify_column_reaches_its_failpoints_once() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2911)).unwrap();
+    rows(&mut tk, "use test");
+    rows(&mut tk, "create table modify_column_fp (a int, b char(10) collate utf8mb4_bin, index ia(a), index ib(b))");
+    rows(&mut tk, "insert into modify_column_fp values (1, 'x'), (2, 'y')");
+    let delete_only = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&delete_only);
+    let _delete_only = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterModifyColumnStateDeleteOnly",
+        move |job_id| seen.lock().unwrap().push(*job_id.downcast_mut::<i64>().expect("the job ID")),
+    );
+    let reorg = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&reorg);
+    let _reorg = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn",
+        move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    for (stmt, n) in [
+        ("alter table modify_column_fp modify column a varchar(20)", 1),
+        ("alter table modify_column_fp modify column b varchar(10) collate utf8mb4_bin", 2),
+    ] {
+        rows(&mut tk, stmt);
+        let ids = delete_only.lock().unwrap().clone();
+        assert_eq!(ids.len(), n, "{stmt}");
+        assert!(ids.iter().all(|id| *id > 0), "{ids:?}");
+        assert_eq!(reorg.load(Ordering::SeqCst), n as u64, "{stmt}");
+    }
+    rows(&mut tk, "admin check table modify_column_fp");
+}
+
+/// Go `initJobReorgMetaFromVariables`' `beforeInitReorgMeta`
+/// (`TestModifyColumnReorgCheckpoint`'s use): the hook sees, and may change,
+/// the reorg meta the job then carries.
+#[test]
+fn before_init_reorg_meta_sets_the_jobs_reorg_meta() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2912)).unwrap();
+    rows(&mut tk, "use test");
+    rows(&mut tk, "set @@tidb_ddl_reorg_worker_cnt = 4");
+    rows(&mut tk, "create table init_reorg_meta (a int)");
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&calls);
+    let _init = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta", move |meta| {
+        let meta = meta.downcast_mut::<tidb_model::DDLReorgMeta>().expect("the reorg meta");
+        meta.set_concurrency(1);
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    rows(&mut tk, "alter table init_reorg_meta add index ia(a)");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let concurrency = rows(
+        &mut tk,
+        "select json_extract(convert(job_meta using utf8mb4), '$.reorg_meta.concurrency') from mysql.tidb_ddl_history where table_name = 'init_reorg_meta' order by job_id desc limit 1",
+    );
+    assert_eq!(displayed(concurrency), [["1"]]);
+}
+
+/// Go `onCreateView`'s `onDDLCreateView` (Go `TestCreateViewConcurrently`'s
+/// counter): once per CREATE VIEW job step, with the job.
+#[test]
+fn on_ddl_create_view_sees_each_create_view_job() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2913)).unwrap();
+    rows(&mut tk, "use test");
+    rows(&mut tk, "create table create_view_src (a int)");
+    let views = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&views);
+    let _view = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/onDDLCreateView", move |job| {
+        let job = job.downcast_mut::<Job>().expect("a DDL job");
+        seen.lock().unwrap().push((job.type_, job.table_name.to_string()));
+    });
+    rows(&mut tk, "create view v1 as select * from create_view_src");
+    rows(&mut tk, "create or replace view v1 as select a from create_view_src");
+    assert_eq!(
+        *views.lock().unwrap(),
+        [
+            (tidb_model::ActionType::ACTION_CREATE_VIEW, "v1".to_owned()),
+            (tidb_model::ActionType::ACTION_CREATE_VIEW, "v1".to_owned()),
+        ]
+    );
 }

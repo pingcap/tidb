@@ -40,6 +40,10 @@
 //! Everything Go keeps unexported is `pub` here so the upstream in-package
 //! tests port as integration tests against the crate's public surface.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod notifier;
 
 pub mod json;

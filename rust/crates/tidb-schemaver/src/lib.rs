@@ -52,14 +52,14 @@
 //!   `UpdateSelfVersionHistogram` / `OwnerHandleSyncerHistogram`: this tier
 //!   has no metrics registry yet, so the observations are dropped. Control
 //!   flow never reads them.
-//! * Go failpoints (`mockCompaction`, `ErrorMockSessionDone`,
-//!   `PutKVToEtcdError`, `mockUpdateMDLToETCDError`,
-//!   `mockOwnerCheckAllVersionSlow`): test hooks only; where a test needs the
-//!   effect, an explicit `#[cfg(test)]` helper reproduces it.
 //! * `pkg/ddl/util/util.go`'s PUT helpers are ported into
 //!   [`etcd_syncer`] as free functions over the [`etcd_syncer::EtcdWatchOps`]
 //!   seam, because they are the exact retry/CAS loops the syncer's contract
 //!   rests on.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 
 pub mod etcd_syncer;
 pub mod mem_syncer;
@@ -146,120 +146,7 @@ impl std::fmt::Display for SyncSummary {
 /// Native boundary for Go `*serverinfo.Syncer.GetAllServerInfo`.
 pub type AllServerInfo = Arc<dyn Fn() -> Result<Vec<ServerInfo>, String> + Send + Sync>;
 
-/// Why a context stopped.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CtxError {
-    /// Go `context.Canceled`.
-    Canceled,
-    /// Go `context.DeadlineExceeded`.
-    DeadlineExceeded,
-}
-
-impl std::fmt::Display for CtxError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Canceled => formatter.write_str("context canceled"),
-            Self::DeadlineExceeded => formatter.write_str("context deadline exceeded"),
-        }
-    }
-}
-
-/// Go `context.Context`, reduced to what the syncers select on: a cancel
-/// flag, an optional deadline, and a parent. Errors propagate up the chain,
-/// exactly like cancellation does upstream.
-#[derive(Clone, Debug, Default)]
-pub struct Context {
-    inner: Arc<CtxInner>,
-}
-
-#[derive(Debug, Default)]
-struct CtxInner {
-    canceled: std::sync::atomic::AtomicBool,
-    deadline: Mutex<Option<std::time::Instant>>,
-    parent: Option<Box<Context>>,
-}
-
-impl Context {
-    /// Go `context.Background()`.
-    pub fn background() -> Self {
-        Self::default()
-    }
-
-    /// Go `context.WithCancel`.
-    pub fn with_cancel(parent: &Context) -> Self {
-        Self {
-            inner: Arc::new(CtxInner {
-                canceled: std::sync::atomic::AtomicBool::new(false),
-                deadline: Mutex::new(None),
-                parent: Some(Box::new(parent.clone())),
-            }),
-        }
-    }
-
-    /// Go `context.WithTimeout`.
-    pub fn with_timeout(parent: &Context, timeout: Duration) -> Self {
-        let child = Self::with_cancel(parent);
-        *child
-            .inner
-            .deadline
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some(std::time::Instant::now() + timeout);
-        child
-    }
-
-    /// Cancels this context and no other.
-    pub fn cancel(&self) {
-        self.inner
-            .canceled
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Go `ctx.Err()`: why the context is done, if it is.
-    ///
-    /// # Errors
-    /// The reason the context stopped, matching Go's sentinel errors.
-    pub fn err(&self) -> Result<(), CtxError> {
-        if self
-            .inner
-            .canceled
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(CtxError::Canceled);
-        }
-        if let Some(deadline) = *self
-            .inner
-            .deadline
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-        {
-            if std::time::Instant::now() >= deadline {
-                return Err(CtxError::DeadlineExceeded);
-            }
-        }
-        match &self.inner.parent {
-            Some(parent) => parent.err(),
-            None => Ok(()),
-        }
-    }
-
-    /// Go `<-ctx.Done()` folded into a sleep: waits out `d`, but wakes early
-    /// -- in small steps -- once the context is done, answering the reason.
-    ///
-    /// # Errors
-    /// [`CtxError`] when the context stops before `d` elapses.
-    pub fn sleep(&self, d: Duration) -> Result<(), CtxError> {
-        const STEP: Duration = Duration::from_millis(2);
-        let mut slept = Duration::ZERO;
-        while slept < d {
-            self.err()?;
-            let step = STEP.min(d - slept);
-            std::thread::sleep(step);
-            slept += step;
-        }
-        self.err()
-    }
-}
+pub use tidb_gocontext::{Context, CtxError};
 
 /// One etcd key change, the projection of `mvccpb.Event` both watchers need.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

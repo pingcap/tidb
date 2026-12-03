@@ -534,17 +534,20 @@ impl MergeInnerGroup {
             .rows
             .add(chunk)
             .map_err(|error| ExecError::SpillFailed(error.to_string()));
-        tracker.consume(-chunk_bytes);
+        tracker.consume(-chunk_bytes)?;
         self.flushed = true;
         result?;
         side.chunk = self.rows.alloc_chunk();
         side.chunk_bytes = side.chunk.memory_usage();
-        tracker.consume(side.chunk_bytes);
+        tracker.consume(side.chunk_bytes)?;
         Ok(())
     }
 
     fn close(&mut self) {
         self.read_back = Chunk::default();
+        // Go `MergeJoinTable.finish`'s `testMergeJoinRowContainerSpill`
+        // waits for the asynchronous spill; this spill is synchronous.
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill", |_| {});
         self.rows.close();
     }
 
@@ -626,7 +629,7 @@ pub enum IndexLookupSource {
 }
 
 impl IndexLookupSource {
-    fn close(&mut self) -> Result<(), ExecError> {
+    fn close(&self) -> Result<(), ExecError> {
         Ok(())
     }
 
@@ -804,41 +807,56 @@ fn build_outer_task<C: Columns>(
     batch_size: &mut usize,
     max_batch_size: usize,
     parent_required_rows: usize,
+    mut adaptive: Option<&mut AdaptiveOuter>,
 ) -> Result<OuterBatch, ExecError> {
     let (init_cap, max_chunk_size) = (outer_child.init_cap(), outer_child.max_chunk_size());
     let mut outer = OuterBatch::new(outer_types, init_cap, max_chunk_size);
-    if *batch_size < max_batch_size {
-        *batch_size *= 2;
-    }
-    *batch_size = (*batch_size).min(max_batch_size);
-    let required_rows = if parent_required_rows != 0 {
-        parent_required_rows
-    } else {
-        *batch_size
-    };
-    let mut next_chunk_cap = if init_cap == 0 {
-        tidb_chunk::chunk::INITIAL_CAPACITY
-    } else {
-        init_cap
-    };
-    while outer.rows.len() < required_rows {
-        let fetch_required_rows = (required_rows - outer.rows.len()).min(max_chunk_size);
-        let chk_cap = next_chunk_cap.min(fetch_required_rows);
-        let mut chk = Chunk::new(outer_types, chk_cap, max_chunk_size);
-        chk.set_required_rows(
-            isize::try_from(fetch_required_rows).unwrap_or(isize::MAX),
-            max_chunk_size,
-        );
-        outer_child.next(&mut chk)?;
-        let rows = chk.num_rows();
-        if rows == 0 {
-            break;
+    // Go `outerWorker.buildTask`.
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+    let mut reserved_rows = 0;
+    let mut required_rows = match adaptive.as_deref() {
+        Some(adaptive) => {
+            let (reserved, ok) = adaptive
+                .controller
+                .reserve_outer(&adaptive.ctx, max_batch_size)
+                .map_err(|error| ExecError::internal(error.to_string()))?;
+            if !ok {
+                return Ok(outer);
+            }
+            reserved_rows = reserved;
+            reserved
         }
-        outer.add_chunk(chk, outer_not_null)?;
-        if rows >= chk_cap && next_chunk_cap < max_chunk_size {
-            next_chunk_cap = (next_chunk_cap * 2).max(rows).min(max_chunk_size);
+        None => {
+            if *batch_size < max_batch_size {
+                *batch_size *= 2;
+            }
+            *batch_size = (*batch_size).min(max_batch_size);
+            *batch_size
         }
+    };
+    if parent_required_rows != 0 {
+        required_rows = if adaptive.is_some() {
+            required_rows.min(parent_required_rows)
+        } else {
+            parent_required_rows
+        };
     }
+    let filled = fill_outer_rows(
+        outer_child,
+        outer_types,
+        outer_not_null,
+        &mut outer,
+        required_rows,
+        init_cap,
+        max_chunk_size,
+        adaptive.as_deref_mut(),
+    );
+    // Go: commit converts the reservation to the actual fetched row count on
+    // every exit path, releasing unused capacity after EOF or an error.
+    if let Some(adaptive) = adaptive {
+        adaptive.controller.commit_outer(reserved_rows, outer.rows.len());
+    }
+    filled?;
     if !outer_filter.is_empty() {
         outer.outer_match = (0..outer.rows.num_chunks())
             .map(|chk_idx| {
@@ -851,6 +869,110 @@ fn build_outer_task<C: Columns>(
     }
     outer.settle_bytes();
     Ok(outer)
+}
+
+/// Go `outerWorker`'s adaptive LIMIT state: the controller it reserves outer
+/// rows from, the worker context a blocked reservation listens on, and
+/// `pendingOuterChunk` / `pendingOuterRow`.
+pub(crate) struct AdaptiveOuter {
+    pub(crate) controller: Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>,
+    pub(crate) ctx: tidb_gocontext::Context,
+    /// Go `parentMemTracker`, which a pending chunk is charged to.
+    pub(crate) tracker: Arc<Tracker>,
+    /// A chunk the child returned beyond the admitted window: its next row,
+    /// and its charge (released when it drains or the worker exits).
+    pending: Option<(Chunk, usize, TrackerCharge)>,
+}
+
+impl AdaptiveOuter {
+    pub(crate) fn new(
+        controller: Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>,
+        ctx: tidb_gocontext::Context,
+        tracker: Arc<Tracker>,
+    ) -> Self {
+        Self { controller, ctx, tracker, pending: None }
+    }
+
+    /// Go `appendPendingOuterRows`.
+    fn append_pending_outer_rows(
+        &mut self,
+        outer: &mut OuterBatch,
+        outer_types: &[FieldType],
+        not_null: &[usize],
+        max_rows: usize,
+        max_chunk_size: usize,
+    ) -> Result<(), ExecError> {
+        let Some((pending, pending_row, _)) = self.pending.as_mut() else {
+            return Ok(());
+        };
+        let end = (*pending_row + max_rows).min(pending.num_rows());
+        let mut part = Chunk::new(outer_types, end - *pending_row, max_chunk_size);
+        for row in *pending_row..end {
+            part.append_row(pending.get_row(row));
+        }
+        *pending_row = end;
+        if end == pending.num_rows() {
+            // Go `releasePendingOuterChunk`.
+            self.pending = None;
+        }
+        outer.add_chunk(part, not_null)
+    }
+}
+
+/// Go `buildTask`'s fetch loop. Under adaptive admission the window is
+/// strict: a chunk larger than the remaining task capacity is admitted as a
+/// prefix and its tail saved for later reservations.
+#[allow(clippy::too_many_arguments)]
+fn fill_outer_rows(
+    outer_child: &mut dyn Executor,
+    outer_types: &[FieldType],
+    outer_not_null: &[usize],
+    outer: &mut OuterBatch,
+    required_rows: usize,
+    init_cap: usize,
+    max_chunk_size: usize,
+    mut adaptive: Option<&mut AdaptiveOuter>,
+) -> Result<(), ExecError> {
+    let mut next_chunk_cap = if init_cap == 0 {
+        tidb_chunk::chunk::INITIAL_CAPACITY
+    } else {
+        init_cap
+    };
+    while outer.rows.len() < required_rows {
+        let fetch_required_rows = (required_rows - outer.rows.len()).min(max_chunk_size);
+        if let Some(adaptive) = adaptive.as_deref_mut() {
+            if adaptive.pending.is_some() {
+                if let Some(error) = adaptive.ctx.err() {
+                    return Err(ExecError::internal(error.to_string()));
+                }
+                adaptive.append_pending_outer_rows(outer, outer_types, outer_not_null, fetch_required_rows, max_chunk_size)?;
+                continue;
+            }
+        }
+        let chk_cap = next_chunk_cap.min(fetch_required_rows);
+        let mut chk = Chunk::new(outer_types, chk_cap, max_chunk_size);
+        chk.set_required_rows(
+            isize::try_from(fetch_required_rows).unwrap_or(isize::MAX),
+            max_chunk_size,
+        );
+        outer_child.next(&mut chk)?;
+        let rows = chk.num_rows();
+        if rows == 0 {
+            break;
+        }
+        match adaptive.as_deref_mut() {
+            Some(adaptive) if rows > fetch_required_rows => {
+                let charge = TrackerCharge::new(&adaptive.tracker, chk.memory_usage())?;
+                adaptive.pending = Some((chk, 0, charge));
+                adaptive.append_pending_outer_rows(outer, outer_types, outer_not_null, fetch_required_rows, max_chunk_size)?;
+            }
+            _ => outer.add_chunk(chk, outer_not_null)?,
+        }
+        if rows >= chk_cap && next_chunk_cap < max_chunk_size {
+            next_chunk_cap = (next_chunk_cap * 2).max(rows).min(max_chunk_size);
+        }
+    }
+    Ok(())
 }
 
 /// The lookup-content shape of one index join, what
@@ -1035,9 +1157,11 @@ fn index_task_probes<C: Columns>(
                 continue;
             };
             let mut probe: Vec<Datum> = plan.probe_keys.iter().map(|at| hash_key[*at].clone()).collect();
+            // Go `innerWorker.constructLookupContent`.
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
             if row_idx == 0 {
                 if let Some(inner_worker) = &inner_worker {
-                    inner_worker.0.consume(tidb_datatype::estimated_mem_usage(&probe, num_rows));
+                    inner_worker.0.consume(tidb_datatype::estimated_mem_usage(&probe, num_rows))?;
                 }
             }
             let key = tidb_codec::encode_key(&hash_key).map_err(|_| {
@@ -1093,12 +1217,14 @@ fn index_task_probes<C: Columns>(
         }
         encoded_look_up_keys.push(encoded);
     }
-    outer.encoded_look_up_keys_charge = tracker.map(|tracker| {
-        TrackerCharge::new(
-            tracker,
-            encoded_look_up_keys.iter().map(Chunk::memory_usage).sum(),
-        )
-    });
+    outer.encoded_look_up_keys_charge = tracker
+        .map(|tracker| {
+            TrackerCharge::new(
+                tracker,
+                encoded_look_up_keys.iter().map(Chunk::memory_usage).sum(),
+            )
+        })
+        .transpose()?;
     outer.encoded_look_up_keys = encoded_look_up_keys;
     outer.inner_worker_tracker = inner_worker;
     probes_by_key.sort_unstable_by(|left, right| left.0.cmp(&right.0));
@@ -1152,18 +1278,18 @@ struct TrackerCharge {
 }
 
 impl TrackerCharge {
-    fn new(tracker: &Arc<Tracker>, bytes: i64) -> Self {
-        tracker.consume(bytes);
-        Self {
+    fn new(tracker: &Arc<Tracker>, bytes: i64) -> Result<Self, tidb_memory::KillStop> {
+        tracker.consume(bytes)?;
+        Ok(Self {
             tracker: Arc::clone(tracker),
             bytes,
-        }
+        })
     }
 }
 
 impl Drop for TrackerCharge {
     fn drop(&mut self) {
-        self.tracker.consume(-self.bytes);
+        let _ = self.tracker.consume(-self.bytes);
     }
 }
 
@@ -1183,7 +1309,7 @@ impl InnerWorkerTracker {
 
 impl Drop for InnerWorkerTracker {
     fn drop(&mut self) {
-        self.0.consume(-self.0.bytes_consumed());
+        let _ = self.0.consume(-self.0.bytes_consumed());
         self.0.detach();
     }
 }
@@ -1200,7 +1326,7 @@ struct PreparedIndexInner {
 impl PreparedIndexInner {
     fn account(&mut self, memory: &StatementMemory) -> Result<(), ExecError> {
         let bytes = self.rows.mem_tracker().bytes_consumed();
-        self.tracker.consume(bytes - self.bytes);
+        self.tracker.consume(bytes - self.bytes)?;
         self.bytes = bytes;
         memory.check().map_err(ExecError::from)
     }
@@ -1221,7 +1347,7 @@ impl PreparedIndexInner {
 
 impl Drop for PreparedIndexInner {
     fn drop(&mut self) {
-        self.tracker.consume(-self.bytes);
+        let _ = self.tracker.consume(-self.bytes);
     }
 }
 
@@ -1272,7 +1398,10 @@ fn fetch_index_inner<C: Columns>(
         let done = loop {
             shared.memory.check().map_err(ExecError::from)?;
             let mut chunk = inner.rows.alloc_chunk();
-            source.next(&mut chunk)?;
+            let fetched = source.next(&mut chunk);
+            // Go `innerWorker.fetchInnerResults`.
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+            fetched?;
             if chunk.num_rows() == 0 {
                 drop(chunk);
                 inner.account(&shared.memory)?;
@@ -1799,6 +1928,23 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             .unwrap_or(self.kind == JoinKind::Right)
     }
 
+    /// The kill check Go's `join2Chunk` (`join2ChunkForOuterHashJoin` when
+    /// the outer side builds) makes for each probe chunk.
+    fn check_probe_chunk_kill(&self) -> Result<(), ExecError> {
+        self.memory.check().map_err(ExecError::from)?;
+        let name = if self.hash_builds_preserved_side() {
+            "github.com/pingcap/tidb/pkg/executor/join/killedInJoin2ChunkForOuterHashJoin"
+        } else {
+            "github.com/pingcap/tidb/pkg/executor/join/killedInJoin2Chunk"
+        };
+        let mut interrupted = false;
+        tidb_failpoint::inject(name, |value| interrupted = value.bool());
+        if interrupted {
+            return Err(ExecError::from(tidb_exeerrors::ERR_QUERY_INTERRUPTED.fast_gen_by_args(&[])));
+        }
+        Ok(())
+    }
+
     fn hash_builds_preserved_side(&self) -> bool {
         matches!(
             (self.kind, self.hash_build_is_left()),
@@ -1841,7 +1987,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 bytes += row_bytes(&row);
                 rows.push(row);
             }
-            tracker.consume(bytes);
+            tracker.consume(bytes)?;
             memory.check().map_err(ExecError::from)?;
         }
         Ok(rows)
@@ -2078,7 +2224,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             }
             let result = child.next(&mut side.chunk);
             let current_bytes = side.chunk.memory_usage();
-            tracker.consume(current_bytes - side.chunk_bytes);
+            tracker.consume(current_bytes - side.chunk_bytes)?;
             side.chunk_bytes = current_bytes;
             result?;
             memory.check().map_err(ExecError::from)?;
@@ -2125,7 +2271,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 }
                 let result = child.next(&mut side.chunk);
                 let current_bytes = side.chunk.memory_usage();
-                tracker.consume(current_bytes - side.chunk_bytes);
+                tracker.consume(current_bytes - side.chunk_bytes)?;
                 side.chunk_bytes = current_bytes;
                 result?;
                 memory.check().map_err(ExecError::from)?;
@@ -2341,7 +2487,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             } => *outer_index == outer.end,
         };
         if done {
-            self.tracker.consume(-pending.retained_bytes());
+            self.tracker.consume(-pending.retained_bytes())?;
         }
         let state = self.merge_state.as_mut().expect("merge state exists");
         state.inner_group = Some(inner);
@@ -2381,6 +2527,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 &self.disk_tracker,
             );
             if self.memory.tmp_storage_on_oom() {
+                // Go `MergeJoinTable.init`'s `testMergeJoinRowContainerSpill`
+                // takes `ActionSpillForTest`, whose only difference is a wait
+                // group for the asynchronous spill; this spill is synchronous,
+                // so the action is the same.
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill", |_| {});
                 let action: ArcAction = inner_group.rows.action_spill();
                 self.memory
                     .session_tracker()
@@ -2397,12 +2548,13 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 inner_group: Some(inner_group),
                 pending: None,
             });
-            self.tracker.consume(input_bytes);
+            self.tracker.consume(input_bytes)?;
             self.memory.check().map_err(ExecError::from)?;
         }
         let tracker = Arc::clone(&self.tracker);
         let memory = self.memory.clone();
         loop {
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
             if self
                 .merge_state
                 .as_ref()
@@ -2715,6 +2867,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 return Ok(());
             }
             self.fill_probe_chunk()?;
+            if !self.hash.as_ref().is_some_and(|hash| hash.probe_done) {
+                // Go `ProbeWorkerV1.runJoinWorker`.
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+                self.check_probe_chunk_kill()?;
+            }
             self.drain_probe_chunk(req)?;
             if req.num_rows() > 0 {
                 return Ok(());
@@ -3030,6 +3187,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             } else {
                 self.right_exec_mut().next(&mut input)
             };
+            // Go `fetchProbeSideChunks`.
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+            let fetched = fetched.and_then(|()| crate::trigger_intest(2));
             let hash = self
                 .hash
                 .as_mut()
@@ -3048,6 +3208,12 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             }
             hash.parallel_probe_windows = hash.parallel_probe_windows.saturating_add(1);
             inputs.push(input);
+            // Go `ProbeWorkerV1.runJoinWorker`.
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+            if let Err(error) = self.check_probe_chunk_kill() {
+                failure = Some(error);
+                break;
+            }
         }
         if inputs.is_empty() || failure.is_some() {
             let mut output = output;
@@ -3885,6 +4051,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         // the cancellation that was already registered -- errno 8175, which
         // is exactly what this executor did before spilling existed.
         if self.memory.tmp_storage_on_oom() {
+            // Go `testRowContainerSpill` takes `ActionSpillForTest` and waits
+            // for its asynchronous spill; this spill is synchronous, so the
+            // action is the same.
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testRowContainerSpill", |_| {});
             let action: ArcAction = table.action_spill();
             self.memory
                 .session_tracker()
@@ -3906,12 +4076,44 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         // returned.
         let max_chunk_size = self.meta.max_chunk_size();
         let mut next_chunk_cap = self.meta.init_cap().max(1);
-        loop {
+        let mut injected = Ok(());
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
+            if value.bool() {
+                injected = Err(ExecError::internal("issue30289 build return error"));
+            }
+        });
+        injected?;
+        let mut stop = false;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue42662_1", |value| {
+            if value.bool() {
+                if self.memory.session_tracker().session_id.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                    // consume 170MB memory, this sql should be tracked into MemoryTop1Tracker
+                    let _ = self.tracker.consume(170 * 1024 * 1024);
+                }
+                stop = true;
+            }
+        });
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
+            if value.bool() {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+        while !stop {
+            crate::issue59377_intest()?;
+            crate::trigger_intest(2)?;
             let chunk_cap = next_chunk_cap.min(max_chunk_size);
             let mut chunk =
                 self.meta
                     .new_chunk_with_capacity(build.ret_field_types(), chunk_cap, max_chunk_size);
-            build.next(&mut chunk)?;
+            let mut fetched = build.next(&mut chunk);
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
+                if value.bool() {
+                    fetched = Err(ExecError::internal("issue51998 build return error"));
+                }
+            });
+            fetched?;
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/errorFetchBuildSideRowsMockOOMPanic");
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
             let rows = chunk.num_rows();
             if rows == 0 {
                 break;
@@ -3924,7 +4126,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             // `BytesConsumed` charged to the join's tracker before the put.
             if track_matches {
                 let bytes = go_concurrent_bitmap_bytes(chunk.num_rows());
-                self.tracker.consume(bytes);
+                self.tracker.consume(bytes)?;
                 self.matched_status_bytes += bytes;
             }
             // The container's own tracker accounts the chunk as it lands,
@@ -3943,27 +4145,29 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                         .map(|result| result.0)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                table
-                    .put_chunk_selected(
-                        chunk,
-                        indexing_keys,
-                        &build_types,
-                        build_is_left,
-                        &selected,
-                        na_mode,
-                    )
-                    .map_err(build_error)?;
+                let put = table.put_chunk_selected(
+                    chunk,
+                    indexing_keys,
+                    &build_types,
+                    build_is_left,
+                    &selected,
+                    na_mode,
+                );
+                // Go `BuildHashTableForList`.
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+                put.map_err(build_error)?;
             } else {
-                table
-                    .put_chunk_selected(
-                        chunk,
-                        indexing_keys,
-                        &build_types,
-                        build_is_left,
-                        &[],
-                        na_mode,
-                    )
-                    .map_err(build_error)?;
+                let put = table.put_chunk_selected(
+                    chunk,
+                    indexing_keys,
+                    &build_types,
+                    build_is_left,
+                    &[],
+                    na_mode,
+                );
+                // Go `BuildHashTableForList`.
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+                put.map_err(build_error)?;
             }
             self.memory.check().map_err(ExecError::from)?;
         }
@@ -4043,6 +4247,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             self.right_exec_mut()
         };
         let result = probe.next(&mut chunk);
+        // Go `fetchProbeSideChunks` (its first chunk's `issue30289` reset
+        // has nothing to do here: the build finished before this fetch).
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+        let result = result.and_then(|()| crate::trigger_intest(2));
         let selected = if !self.outer_filter.is_empty()
             && self.filter_is_left != self.hash_build_is_left()
         {
@@ -5228,7 +5436,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         self.parallel_probe = None;
         self.build_spilled = false;
         self.spilled_bytes = 0;
-        self.tracker.consume(-std::mem::take(&mut self.matched_status_bytes));
+        let _ = self.tracker.consume(-std::mem::take(&mut self.matched_status_bytes));
         self.merge_state = None;
         self.condition_evals.set(0);
     }
@@ -5268,10 +5476,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for JoinExec<C> {
             }
         }
         if let Some(mut state) = self.merge_state.take() {
-            self.tracker.consume(-state.left.chunk_bytes);
-            self.tracker.consume(-state.right.chunk_bytes);
+            self.tracker.consume(-state.left.chunk_bytes)?;
+            self.tracker.consume(-state.right.chunk_bytes)?;
             if let Some(pending) = state.pending.take() {
-                self.tracker.consume(-pending.retained_bytes());
+                self.tracker.consume(-pending.retained_bytes())?;
             }
             if let Some(inner) = state.inner_group.as_mut() {
                 self.build_spilled |= inner.rows.already_spilled();

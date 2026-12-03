@@ -11,3 +11,11 @@ description = "TiDB util/disjointset: Go pkg/util/disjointset (Rust rewrite)."
 workspace = true
 
 [dependencies]
+foldhash.workspace = true
+hashbrown.workspace = true
+
+[build-dependencies]
+version_check = "0.9"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

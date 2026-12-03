@@ -1662,10 +1662,13 @@ fn prepare_operator_table(
     let table = store.table_info("op", "t");
     let index_id = table.indices.iter_deref().find(|index| index.read().name.lowercase() == "idx").unwrap().read().id;
     let start = tidb_tablecodec::table_key::gen_table_record_prefix(table.id);
-    let end = tidb_txnkv::Key::from_bytes(start.clone()).prefix_next().as_bytes().to_vec();
+    let end = tidb_kv::Key::from_bytes(start.clone()).prefix_next().as_bytes().to_vec();
     let row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> =
         Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default());
-    let backfiller = tidb_ddl::worker::new_index_backfiller(&row_ids, store.ddl_session_pool(), Some(store.region_store()));
+    let schema_ver = Arc::new(tidb_ddl::SchemaVersionManager::new(Arc::new(
+        tidb_store_driver_txn::meta_txn::MetaStore::new(store.transaction_opener(), std::time::Duration::from_secs(60)),
+    )));
+    let backfiller = tidb_ddl::worker::new_index_backfiller(&row_ids, store.ddl_session_pool(), Some(store.region_store()), &schema_ver);
     let physical_id = table.id;
     let scan = ScanContext::new(
         store.transaction_opener(),

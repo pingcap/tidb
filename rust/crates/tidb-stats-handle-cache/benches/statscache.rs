@@ -14,6 +14,9 @@
 
 //! Go `pkg/statistics/handle/cache/bench_test.go`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::hint::black_box;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;

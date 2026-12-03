@@ -41,7 +41,7 @@ impl<C> Default for SavepointStack<C> {
 }
 
 impl<C> SavepointStack<C> {
-    /// Go `TxnCtx.AddSavepoint`: delete any savepoint of the same name, then
+    /// Go `TransactionContext.AddSavepoint`: delete any savepoint of the same name, then
     /// append this one. The redefinition moves the name to the END, so the
     /// savepoints taken after the original are no longer after it.
     pub fn add(&mut self, name: &str, checkpoint: C) {
@@ -50,7 +50,7 @@ impl<C> SavepointStack<C> {
         self.entries.push((name, checkpoint));
     }
 
-    /// Go `TxnCtx.RollbackToSavepoint`: the named checkpoint, with every
+    /// Go `TransactionContext.RollbackToSavepoint`: the named checkpoint, with every
     /// savepoint after it dropped and the named one kept. `None` for an
     /// unknown name, which the caller reports as 1305.
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Option<&C> {
@@ -59,7 +59,7 @@ impl<C> SavepointStack<C> {
         Some(&self.entries[index].1)
     }
 
-    /// Go `TxnCtx.ReleaseSavepoint`: drops the named savepoint and every one
+    /// Go `TransactionContext.ReleaseSavepoint`: drops the named savepoint and every one
     /// taken after it. Whether the name existed.
     pub fn release(&mut self, name: &str) -> bool {
         match self.position(name) {

@@ -32,8 +32,7 @@ pub use crate::transaction::Snapshot as KvSnapshot;
 pub use crate::transaction::SnapshotIterator as Scanner;
 pub use crate::transaction::SnapshotRuntimeStats;
 pub use crate::transaction::Transaction as KvTxn;
-pub use crate::transaction::TransactionStatus as TxnStatus;
-pub use crate::transaction::TransactionStatusKind as TxnStatusKind;
+pub use crate::transaction::TxnStatus;
 pub use crate::transaction::MAX_TXN_TIME_USE;
 pub use crate::transaction::{PointReadScanDetail, PointResponseStats};
 
@@ -248,7 +247,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::proto::kvrpcpb::{Action, CheckTxnStatusResponse, LockInfo, Op};
-    use crate::transaction::TransactionStatus;
+    use crate::transaction::TxnStatus;
 
     use super::*;
 
@@ -365,7 +364,7 @@ mod tests {
 
     #[test]
     fn exported_transaction_status_methods_match_source_states() {
-        let committed = TransactionStatus::from(CheckTxnStatusResponse {
+        let committed = TxnStatus::from(CheckTxnStatusResponse {
             commit_version: 42,
             action: Action::NoAction as i32,
             ..Default::default()
@@ -378,13 +377,13 @@ mod tests {
         assert_eq!(committed.ttl(), 0);
         assert_eq!(committed.action(), Action::NoAction);
 
-        let same = TransactionStatus::from(CheckTxnStatusResponse {
+        let same = TxnStatus::from(CheckTxnStatusResponse {
             commit_version: 42,
             ..Default::default()
         });
         assert!(committed.has_same_determined_status(&same));
 
-        let rolled_back = TransactionStatus::from(CheckTxnStatusResponse::default());
+        let rolled_back = TxnStatus::from(CheckTxnStatusResponse::default());
         assert!(rolled_back.is_rolled_back());
         assert!(rolled_back.has_same_determined_status(&rolled_back));
     }

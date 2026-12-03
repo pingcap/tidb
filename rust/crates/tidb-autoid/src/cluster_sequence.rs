@@ -44,9 +44,7 @@ use crate::sequence::{
 };
 use tidb_tablecodec::table_key::encode_meta_key;
 use tidb_meta::{key, value};
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome};
-use tidb_txnkv::kv_storage::{Storage, Transaction};
+use tidb_kv::kv_storage::{Storage, Transaction};
 
 use crate::cluster_auto_id::MAX_RESERVE_RETRIES;
 
@@ -105,7 +103,7 @@ impl ClusterSequenceCounter {
     fn read(&self, transaction: &mut CounterTransaction) -> Result<(i64, i64), String> {
         let mut get = |key: &[u8]| {
             transaction
-                .get(key, &UnaryCallContext::with_timeout(self.timeout))
+                .get(key, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0)
                 .map_err(crate::cluster_auto_id::snapshot_read_error)
         };
         let stored = get(&self.value_key)?;
@@ -121,35 +119,28 @@ impl ClusterSequenceCounter {
 
     fn commit_end_and_round(
         &self,
-        call: UnaryCallContext,
-        transaction: CounterTransaction,
+        call: tidb_gocontext::Context,
+        mut transaction: CounterTransaction,
         new_end: i64,
         round: i64,
         round_changed: bool,
     ) -> Result<(), CommitFailure> {
-        let mut mutations =
-            vec![
-                BufferMutation::set(self.value_key.clone(), value::encode_int_value(new_end))
-                    .map_err(|error| CommitFailure::Failed(error.to_string()))?,
-            ];
+        // Go `HSet`s the batch end, and the round when it changed.
+        transaction
+            .set(self.value_key.clone(), value::encode_int_value(new_end))
+            .map_err(|error| CommitFailure::Failed(error.to_string()))?;
         if round_changed {
-            mutations.push(
-                BufferMutation::set(self.cycle_key.clone(), value::encode_int_value(round))
-                    .map_err(|error| CommitFailure::Failed(error.to_string()))?,
-            );
+            transaction
+                .set(self.cycle_key.clone(), value::encode_int_value(round))
+                .map_err(|error| CommitFailure::Failed(error.to_string()))?;
         }
-        match transaction
-            .commit(mutations, &call)
-            .map_err(|error| CommitFailure::Failed(error.to_string()))?
-        {
-            OptimisticCommitOutcome::Committed(_) => Ok(()),
+        match transaction.commit(&call) {
+            Ok(_) => Ok(()),
             // A peer reserved from this same key first. Go's `RunInNewTxn`
-            // re-reads and tries again, which is the only answer that keeps
-            // the two ranges disjoint.
-            other => {
-                let _ = other.state();
-                Err(CommitFailure::Conflict)
-            }
+            // re-reads and tries again on a retryable error, which is the
+            // only answer that keeps the two ranges disjoint.
+            Err(error) if tidb_kv::is_txn_retryable_error(Some(&*error)) => Err(CommitFailure::Conflict),
+            Err(error) => Err(CommitFailure::Failed(error.to_string())),
         }
     }
 }
@@ -167,7 +158,7 @@ impl SequenceCounter for ClusterSequenceCounter {
         let size = if info.cache { info.cache_value } else { 1 };
         let mut conflicts = 0usize;
         loop {
-            let call = UnaryCallContext::with_timeout(self.timeout);
+            let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
             // Two keys at most: the batch end, and the cycle round only when
             // a wrap happens -- sharing the transaction so the wrap and its
             // round bump commit together.
@@ -261,7 +252,7 @@ impl SequenceCounter for ClusterSequenceCounter {
 
     fn rebase_seq(&self, info: &SequenceInfo, required: i64) -> Result<(i64, bool), SequenceError> {
         loop {
-            let call = UnaryCallContext::with_timeout(self.timeout);
+            let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
             let mut transaction = self
                 .opener
                 .begin()
@@ -276,22 +267,19 @@ impl SequenceCounter for ClusterSequenceCounter {
             };
             if already_satisfied {
                 transaction
-                    .finish_without_writes()
+                    .rollback()
                     .map_err(|error| SequenceError::Store(error.to_string()))?;
                 return Ok((0, true));
             }
-            let mutation =
-                BufferMutation::set(self.value_key.clone(), value::encode_int_value(required))
-                    .map_err(|error| SequenceError::Store(error.to_string()))?;
-            match transaction
-                .commit(vec![mutation], &call)
-                .map_err(|error| SequenceError::Store(error.to_string()))?
-            {
-                OptimisticCommitOutcome::Committed(_) => return Ok((required, false)),
-                // A peer moved the counter first; Go's RunInNewTxn re-reads.
-                other => {
-                    let _ = other.state();
-                }
+            transaction
+                .set(self.value_key.clone(), value::encode_int_value(required))
+                .map_err(|error| SequenceError::Store(error.to_string()))?;
+            match transaction.commit(&call) {
+                Ok(_) => return Ok((required, false)),
+                // A peer moved the counter first; Go's `RunInNewTxn` re-reads
+                // on a retryable error.
+                Err(error) if tidb_kv::is_txn_retryable_error(Some(&*error)) => {}
+                Err(error) => return Err(SequenceError::Store(error.to_string())),
             }
         }
     }
@@ -306,13 +294,44 @@ impl SequenceCounter for ClusterSequenceCounter {
         // not serve `ALTER SEQUENCE`; the arm exists so the trait contract
         // holds should that change. Go returns a failure to the statement and
         // logs nothing; this contract has no error to return.
-        let call = UnaryCallContext::with_timeout(self.timeout);
-        if let Ok(transaction) = self.opener.begin() {
-            if let Ok(mutation) =
-                BufferMutation::set(self.value_key.clone(), value::encode_int_value(stored))
-            {
-                let _ = transaction.commit(vec![mutation], &call);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
+        if let Ok(mut transaction) = self.opener.begin() {
+            if transaction.set(self.value_key.clone(), value::encode_int_value(stored)).is_ok() {
+                let _ = transaction.commit(&call);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scripted_store::{not_retryable, write_conflict, ScriptedStore};
+
+    fn info() -> SequenceInfo {
+        SequenceInfo { start: 1, min_value: 1, max_value: 100, increment: 1, ..Default::default() }
+    }
+
+    // Go `alloc4Sequence` / `RebaseSeq` run in `kv.RunInNewTxn`: a commit
+    // error `kv.IsTxnRetryableError` accepts re-reads; any other returns.
+    #[test]
+    fn sequence_commits_retry_only_txn_retryable_errors() {
+        let store = ScriptedStore::new([write_conflict(), Ok(())]);
+        let counter = ClusterSequenceCounter::new(store.storage(), 1, 2, Duration::from_secs(1));
+        counter.alloc_seq_cache(&info()).unwrap();
+        assert_eq!(store.begun(), 2);
+        let store = ScriptedStore::new([not_retryable()]);
+        let counter = ClusterSequenceCounter::new(store.storage(), 1, 2, Duration::from_secs(1));
+        assert!(counter.alloc_seq_cache(&info()).is_err());
+        assert_eq!(store.begun(), 1);
+
+        let store = ScriptedStore::new([write_conflict(), Ok(())]);
+        let counter = ClusterSequenceCounter::new(store.storage(), 1, 2, Duration::from_secs(1));
+        assert_eq!(counter.rebase_seq(&info(), 50).unwrap(), (50, false));
+        assert_eq!(store.begun(), 2);
+        let store = ScriptedStore::new([not_retryable()]);
+        let counter = ClusterSequenceCounter::new(store.storage(), 1, 2, Duration::from_secs(1));
+        assert!(counter.rebase_seq(&info(), 50).is_err());
+        assert_eq!(store.begun(), 1);
     }
 }

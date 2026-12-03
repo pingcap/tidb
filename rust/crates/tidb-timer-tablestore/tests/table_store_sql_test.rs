@@ -18,6 +18,9 @@
 //! exercises the same symbols through the crate's public surface, where the
 //! `table_store` module deliberately exports them.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 

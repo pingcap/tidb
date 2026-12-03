@@ -14,6 +14,10 @@
 
 //! Semantic-resolution context from `pkg/planner/core/resolve`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use tidb_ast::{CiString, TableIdentity, TableRef};
 use tidb_model::{ColumnInfo, DBInfo, GoShared, TableInfo};

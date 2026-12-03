@@ -19,7 +19,7 @@ use tidb_tablecodec::table_key::gen_table_prefix;
 use super::{
     encode_bytes_owned, get_range_start_and_end_key_hex, hex_encode, new_bundle,
     new_bundle_from_constraints_options, new_bundle_from_options, new_bundle_from_options_untidied,
-    new_bundle_from_sugar_options, set_mock_marshal_failure, Bundle,
+    new_bundle_from_sugar_options, Bundle,
 };
 use crate::common::{
     group_id, ENGINE_LABEL_KEY, ENGINE_LABEL_TIFLASH, META_PREFIX, RULE_INDEX_TABLE,
@@ -419,9 +419,13 @@ fn test_string() {
         bundle.to_string()
     );
 
-    set_mock_marshal_failure(true);
-    assert_eq!("", bundle.to_string());
-    set_mock_marshal_failure(false);
+    {
+        let _guard = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/placement/MockMarshalFailure",
+            "return(true)",
+        );
+        assert_eq!("", bundle.to_string());
+    }
 }
 
 /// Go `TestNewBundle` (`bundle_test.go`).

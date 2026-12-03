@@ -38,10 +38,10 @@ use prost::Message as _;
 use tidb_proto::mpp::{
     DispatchTaskRequest, EstablishMppConnectionRequest, MppDataPacket, TaskMeta,
 };
-use tidb_txnkv::driver::tikv_store::TikvStore;
-use tidb_txnkv::retry::RegionBackoffBudget;
-use tidb_txnkv::{
-    MppBuildTasksRequest, MppContext, MppError, MppRpcError, MppStoreTask, MppStreamResponse,
+use tidb_kv::driver::tikv_store::TikvStore;
+use tikv_client::tikv::Backoffer;
+use tidb_kv::{
+    MppBuildTasksRequest, MppError, MppRpcError, MppStoreTask, MppStreamResponse,
     QueryResponseError, QueryResultSubset,
 };
 
@@ -53,7 +53,7 @@ impl<S: tikv_client::PdClient> crate::mpp_probe::MppAliveClient for MppHealthCli
         // Go's background ctx: no statement can stop a health probe.
         self.0.block_on(probe_mpp_store(
             address,
-            &tidb_txnkv::BackgroundMppContext,
+            &tidb_gocontext::Context::background(),
             &self.0,
             timeout,
         ))
@@ -61,12 +61,12 @@ impl<S: tikv_client::PdClient> crate::mpp_probe::MppAliveClient for MppHealthCli
 }
 async fn probe_mpp_store<S: tikv_client::PdClient>(
     address: &str,
-    memory: &dyn MppContext,
+    ctx: &tidb_gocontext::Context,
     store: &TikvStore<S>,
     timeout: std::time::Duration,
 ) -> Result<bool, String> {
     mpp_setup(
-        Some(memory),
+        Some(ctx),
         Some(timeout),
         "detect compute node",
         send_mpp::<_, _, tidb_proto::mpp::IsAliveResponse>(
@@ -131,10 +131,11 @@ pub struct MppStoreCnt {
     cnt: AtomicI32,
     last_update: AtomicI64,
     init_flag: AtomicI32,
-    /// Go failpoint `mppStoreCountSetLastUpdateTimeP2`: the last update
-    /// time another caller stores between this caller's read and its swap.
-    #[cfg(test)]
-    last_update_p2: std::sync::Mutex<Option<i64>>,
+}
+
+/// Go `strconv.ParseInt(value.(string), 10, 0)`, its error ignored.
+fn failpoint_last_update(value: tidb_failpoint::Value) -> i64 {
+    value.string().parse().unwrap_or(0)
 }
 
 impl MppStoreCnt {
@@ -147,6 +148,11 @@ impl MppStoreCnt {
         get_all_stores: impl FnOnce() -> Result<Vec<tikv_client::proto::metapb::Store>, String>,
         ttl: i64,
     ) -> Result<usize, String> {
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountSetLastUpdateTime",
+            |value| self.last_update.store(failpoint_last_update(value), Ordering::SeqCst),
+        );
+
         let last_update = self.last_update.load(Ordering::SeqCst);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -158,10 +164,10 @@ impl MppStoreCnt {
             return cached();
         }
 
-        #[cfg(test)]
-        if let Some(value) = *self.last_update_p2.lock().unwrap() {
-            self.last_update.store(value, Ordering::SeqCst);
-        }
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountSetLastUpdateTimeP2",
+            |value| self.last_update.store(failpoint_last_update(value), Ordering::SeqCst),
+        );
 
         // if has't initialized, always fetch latest mpp store info
         if self
@@ -174,7 +180,18 @@ impl MppStoreCnt {
         }
 
         // update mpp store cache
-        let stores = match get_all_stores() {
+        let mut stores = get_all_stores();
+
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountPDError",
+            |value| {
+                if value.bool() {
+                    stores = Err("failed to get mpp store count".to_owned());
+                }
+            },
+        );
+
+        let stores = match stores {
             Ok(stores) => stores,
             Err(error) => {
                 // always to update cache next time
@@ -182,10 +199,14 @@ impl MppStoreCnt {
                 return Err(error);
             }
         };
-        let cnt = stores
+        let mut cnt = stores
             .iter()
             .filter(|store| tikv_client::TiFlashLabelFilter::NoWriteNode.matches(&store.labels))
             .count();
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountSetMPPCnt",
+            |value| cnt = value.int() as usize,
+        );
 
         if !is_init || self.last_update.load(Ordering::SeqCst) == now {
             self.cnt.store(cnt as i32, Ordering::SeqCst);
@@ -237,14 +258,37 @@ impl<S: tikv_client::PdClient> MPPClient<S> {
     fn target(
         &self,
         address: &str,
-        rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
+        rpc_interceptor: &tidb_kv::RpcInterceptorOption,
     ) -> MppTarget<S> {
         MppTarget::new(&self.store, address, rpc_interceptor)
     }
 
 }
 
-impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> {
+impl<S: tikv_client::PdClient + 'static> tidb_kv::MppClient for MPPClient<S> {
+    /// Go `MPPClient.CancelMPPTasks`: the cancel request names the gather by
+    /// the first request, and goes to every store running one of its tasks
+    /// at once; a failure is logged and, on a compute node, invalidates the
+    /// compute-store cache (`cancel_mpp_task`).
+    fn cancel_mpp_tasks(&self, param: tidb_kv::CancelMppTasksParam) {
+        let Some(first) = param.requests.first() else {
+            return;
+        };
+        if param.store_addresses.is_empty() {
+            return;
+        }
+        let meta = cancel_task_meta(first);
+        let interceptor = tidb_kv::RpcInterceptorOption::default();
+        let targets: Vec<MppTarget<S>> = param
+            .store_addresses
+            .keys()
+            .map(|address| self.target(address, &interceptor))
+            .collect();
+        self.store.block_on(futures::future::join_all(
+            targets.iter().map(|target| cancel_mpp_task(target, meta.clone())),
+        ));
+    }
+
     fn get_mpp_store_count(&self) -> Result<usize, String> {
         self.mpp_store_cnt.get_mpp_store_count(
             || {
@@ -277,40 +321,40 @@ impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> 
 
     fn construct_mpp_tasks(
         &self,
-        ctx: &Arc<dyn MppContext>,
-        request: &MppBuildTasksRequest,
-        kv_context: &tidb_txnkv::StatementKvContext,
+        ctx: &tidb_gocontext::Context,
+        request: MppBuildTasksRequest,
+        kv_context: &tidb_kv::StatementKvContext,
         dispatch_policy: tidb_tiflashcompute::DispatchPolicy,
         replica_read: tidb_tiflash::ReplicaRead,
         append_warning: &mut dyn FnMut(String),
     ) -> Result<Vec<MppStoreTask>, MppError> {
         let refuse = |reason: String| MppError::Other(format!("tiflash mpp: {reason}"));
-        let to_pairs = |ranges: &[tidb_txnkv::KeyRange]| -> Vec<(tidb_txnkv::Key, tidb_txnkv::Key)> {
-            ranges
-                .iter()
-                .map(|range| (range.start_key.clone(), range.end_key.clone()))
-                .collect()
-        };
         // Go `ConstructMPPTasks`: a partitioned request builds a range set
         // per partition; otherwise its key ranges must be set.
         let (ranges_for_each_physical_table, partition_ids): (Vec<_>, Vec<_>) =
             if request.partition_id_and_ranges.is_empty() {
-                let Some(key_ranges) = request.key_ranges.as_ref() else {
+                let Some(key_ranges) = request.key_ranges else {
                     return Err(refuse("KeyRanges in MPPBuildTasksRequest is nil".to_owned()));
                 };
-                (vec![to_pairs(key_ranges)], Vec::new())
+                (vec![crate::batch_cop_tasks::Ranges::Logical(key_ranges)], Vec::new())
             } else {
                 request
                     .partition_id_and_ranges
-                    .iter()
-                    .map(|partition| (to_pairs(&partition.key_ranges), partition.id))
+                    .into_iter()
+                    .map(|partition| (crate::batch_cop_tasks::Ranges::Logical(partition.key_ranges), partition.id))
                     .unzip()
             };
+        // Go `backoff.NewBackofferWithVars(ctx, copBuildTaskMaxBackoff, nil)`.
+        let mut bo = crate::cop_client::new_backoffer_with_vars(
+            crate::batch_cop_tasks::COP_BUILD_TASK_MAX_BACKOFF,
+            None,
+        );
         let (tasks, warnings) = self
             .store
             .block_on(crate::batch_cop_tasks::build_batch_cop_tasks(
+                &mut bo,
                 &self.store,
-                &ranges_for_each_physical_table,
+                ranges_for_each_physical_table,
                 &partition_ids,
                 ctx,
                 true,
@@ -320,11 +364,10 @@ impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> 
                 replica_read,
                 kv_context,
             ))
-            .map_err(|error| match (ctx.check(), error.code) {
-                (Err(stop), _) => MppError::Sql(stop),
-                (Ok(()), 1105) => refuse(error.message),
+            .map_err(|error| match error.code {
+                1105 => refuse(error.message),
                 // Go's terror keeps its code.
-                (Ok(()), code) => MppError::Sql(tidb_terror::MysqlError::sql_error(code, error.message)),
+                code => MppError::Sql(tidb_terror::MysqlError::sql_error(code, error.message)),
             })?;
         for warning in warnings {
             append_warning(warning);
@@ -334,13 +377,13 @@ impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> 
 
     fn dispatch_mpp_task(
         &self,
-        ctx: &Arc<dyn MppContext>,
+        ctx: &tidb_gocontext::Context,
         task: &MppStoreTask,
         meta: &TaskMeta,
         encoded_plan: &[u8],
-        kv_context: &tidb_txnkv::StatementKvContext,
-        rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
-        bo: &mut RegionBackoffBudget,
+        kv_context: &tidb_kv::StatementKvContext,
+        rpc_interceptor: &tidb_kv::RpcInterceptorOption,
+        bo: &mut Backoffer,
     ) -> Result<tidb_proto::mpp::DispatchTaskResponse, MppRpcError> {
         let target = self.target(&task.address, rpc_interceptor);
         // Go: `mppReq.TableRegions = originalTask.PartitionTableRegions`, and a
@@ -369,7 +412,7 @@ impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> 
                 kv_context,
                 under_rpc_interceptor(&target.rpc_interceptor, async {
                     let dispatch_response = mpp_setup(
-                        Some(ctx.as_ref()),
+                        Some(ctx),
                         Some(tikv_client::tikv::READ_TIMEOUT_MEDIUM),
                         "dispatch",
                         send_mpp::<_, _, tidb_proto::mpp::DispatchTaskResponse>(
@@ -388,10 +431,10 @@ impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> 
                                 target.invalidate_compute_cache();
                             }
                             let retry = if has_regions {
-                                on_send_fail_for_batch_regions(ctx.as_ref(), bo, &target, task, &error)
+                                on_send_fail_for_batch_regions(ctx, bo, &target, task, &error)
                                     .await
                             } else {
-                                backoff_tiflash_rpc(ctx.as_ref(), bo, &error).await
+                                backoff_tiflash_rpc(ctx, bo, &error).await
                             };
                             return Err((retry, error.to_string()));
                         }
@@ -413,66 +456,387 @@ impl<S: tikv_client::PdClient + 'static> tidb_txnkv::MppClient for MPPClient<S> 
             ))
             .map_err(|(retry, message)| MppRpcError {
                 retry,
-                err: MppError::after_stop(ctx.as_ref(), message),
+                err: MppError::Other(message),
             })
     }
 
     fn establish_mpp_conns(
         &self,
-        ctx: Arc<dyn MppContext>,
+        ctx: &tidb_gocontext::Context,
         address: &str,
         sender: &TaskMeta,
         receiver: &TaskMeta,
-        kv_context: &tidb_txnkv::StatementKvContext,
-        rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
-        bo: &mut RegionBackoffBudget,
+        kv_context: &tidb_kv::StatementKvContext,
+        rpc_interceptor: &tidb_kv::RpcInterceptorOption,
+        bo: &mut Backoffer,
     ) -> Result<Box<dyn MppStreamResponse>, MppRpcError> {
         let target = self.target(address, rpc_interceptor);
         self.store
             .block_on(crate::cop_store::with_statement_kv_context(
                 kv_context,
-                establish_mpp_response(&target, sender, receiver, Arc::clone(&ctx), bo),
+                establish_mpp_response(&target, sender, receiver, ctx.clone(), bo),
             ))
             .map(|response| Box::new(response) as Box<dyn MppStreamResponse>)
             .map_err(|(retry, message)| MppRpcError {
                 retry,
-                err: MppError::after_stop(ctx.as_ref(), message),
+                err: MppError::Other(message),
             })
     }
 }
 
-fn mpp_region_infos(
-    ranges: &[(tidb_txnkv::Key, tidb_txnkv::Key)],
-    regions: &[tikv_client::RegionWithLeader],
-) -> Vec<tidb_proto::coprocessor::RegionInfo> {
-    regions
+fn mpp_ranges_are_monotonic(ranges: &[tidb_proto::CoprocessorKeyRange]) -> bool {
+    ranges.windows(2).all(|pair| {
+        let (range, next) = (&pair[0], &pair[1]);
+        range.start <= next.start
+            && (next.end.is_empty() || (!range.end.is_empty() && range.end <= next.end))
+    })
+}
+
+fn mpp_region_info(
+    ranges: &[tidb_proto::CoprocessorKeyRange],
+    region: &tikv_client::RegionWithLeader,
+    monotonic: bool,
+) -> Option<tidb_proto::coprocessor::RegionInfo> {
+    let region_start = region.region.start_key.as_slice();
+    let region_end = region.region.end_key.as_slice();
+    let candidates = if monotonic {
+        let first =
+            ranges.partition_point(|range| !range.end.is_empty() && range.end.as_ref() <= region_start);
+        let remaining = &ranges[first..];
+        if region_end.is_empty() {
+            remaining
+        } else {
+            &remaining[..remaining.partition_point(|range| range.start.as_ref() < region_end)]
+        }
+    } else {
+        ranges
+    };
+    let ranges: Vec<_> = candidates
         .iter()
-        .filter_map(|region| {
-            let ranges: Vec<_> = ranges
-                .iter()
-                .filter_map(|(start, end)| {
-                    let region_start = region.region.start_key.as_slice();
-                    let region_end = &region.region.end_key;
-                    let start = start.as_slice().max(region_start).to_vec();
-                    let end = match (end.is_empty(), region_end.is_empty()) {
-                        (true, _) => region_end.clone(),
-                        (_, true) => end.as_slice().to_vec(),
-                        _ => end.as_slice().min(region_end.as_slice()).to_vec(),
-                    };
-                    (end.is_empty() || start < end)
-                        .then_some(tidb_proto::coprocessor::KeyRange { start, end })
-                })
-                .collect();
-            let epoch = region.region.region_epoch.clone().unwrap_or_default();
-            (!ranges.is_empty()).then_some(tidb_proto::coprocessor::RegionInfo {
-                region_id: region.region.id,
-                region_epoch: Some(tidb_proto::coprocessor::RegionEpoch {
-                    conf_ver: epoch.conf_ver,
-                    version: epoch.version,
-                }),
-                ranges,
+        .filter_map(|range| {
+            let clip_start = range.start.as_ref() < region_start;
+            let clip_end = !region_end.is_empty()
+                && (range.end.is_empty() || range.end.as_ref() > region_end);
+            let start = if clip_start { region_start } else { range.start.as_ref() };
+            let end = if clip_end { region_end } else { range.end.as_ref() };
+            if !end.is_empty() && start >= end {
+                return None;
+            }
+            Some(tidb_proto::CoprocessorKeyRange {
+                start: if clip_start {
+                    prost::bytes::Bytes::copy_from_slice(start)
+                } else {
+                    range.start.clone()
+                },
+                end: if clip_end {
+                    prost::bytes::Bytes::copy_from_slice(end)
+                } else {
+                    range.end.clone()
+                },
             })
         })
+        .collect();
+    (!ranges.is_empty()).then(|| make_mpp_region_info(region, ranges))
+}
+
+fn make_mpp_region_info(
+    region: &tikv_client::RegionWithLeader,
+    ranges: Vec<tidb_proto::CoprocessorKeyRange>,
+) -> tidb_proto::coprocessor::RegionInfo {
+    let epoch = region.region.region_epoch.as_ref();
+    tidb_proto::coprocessor::RegionInfo {
+        region_id: region.region.id,
+        region_epoch: Some(tidb_proto::coprocessor::RegionEpoch {
+            conf_ver: epoch.map_or(0, |epoch| epoch.conf_ver),
+            version: epoch.map_or(0, |epoch| epoch.version),
+        }),
+        ranges,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RegionRangePlan {
+    Native(tidb_proto::coprocessor::RegionInfo),
+    Whole,
+    Window {
+        indices: std::ops::Range<usize>,
+        clip_start: bool,
+        clip_end: bool,
+    },
+}
+
+impl RegionRangePlan {
+    /// Go `ranges.RefAt(0).StartKey`, borrowed before range buffers are moved.
+    pub(crate) fn first_start<'a>(
+        &'a self,
+        region: &'a tikv_client::RegionWithLeader,
+        input: &'a crate::batch_cop_tasks::Ranges,
+    ) -> &'a [u8] {
+        match self {
+            Self::Native(info) => info.ranges.first().map_or(&[], |range| range.start.as_ref()),
+            Self::Whole => input.logical().iter().find(|range| valid_mpp_range(range))
+                .map_or(&[], |range| range.start_key.as_slice()),
+            Self::Window { indices, clip_start, .. } => {
+                if *clip_start {
+                    &region.region.start_key
+                } else {
+                    input.logical()[indices.start].start_key.as_slice()
+                }
+            }
+        }
+    }
+
+    /// Finish only after routing and balancing settle on a single output
+    /// task for each located region. Unclipped endpoints are each used once.
+    pub(crate) fn materialize(
+        self,
+        region: &mut tikv_client::RegionWithLeader,
+        input: &mut crate::batch_cop_tasks::Ranges,
+    ) -> tidb_proto::coprocessor::RegionInfo {
+        let (indices, clip_start, clip_end) = match self {
+            Self::Native(info) => return info,
+            Self::Whole => {
+                let input = std::mem::take(input.logical_mut());
+                let mut ranges = Vec::with_capacity(input.len());
+                ranges.extend(input.into_iter().filter(valid_mpp_range).map(move_mpp_range));
+                return make_mpp_region_info(region, ranges);
+            }
+            Self::Window { indices, clip_start, clip_end } => (indices, clip_start, clip_end),
+        };
+        if let crate::batch_cop_tasks::Ranges::Ordered { remaining, index } = input {
+            let skip = indices.start - *index;
+            if skip > 0 {
+                remaining.nth(skip - 1);
+            }
+            *index = indices.end - usize::from(clip_end);
+            let mut ranges = Vec::with_capacity(indices.len());
+            ranges.extend(remaining.by_ref().take(*index - indices.start).map(move_mpp_range));
+            if clip_end {
+                let start = std::mem::take(&mut remaining.as_mut_slice()[0].start_key);
+                ranges.push(tidb_proto::CoprocessorKeyRange {
+                    start: start.into_bytes().into(),
+                    end: std::mem::take(&mut region.region.end_key).into(),
+                });
+            }
+            if clip_start {
+                ranges[0].start = std::mem::take(&mut region.region.start_key).into();
+            }
+            return make_mpp_region_info(region, ranges);
+        }
+        let input = input.logical_mut();
+        if !clip_start && !clip_end && indices.start == 0 && indices.end == input.len() {
+            let ranges = std::mem::take(input)
+                .into_iter()
+                .map(move_mpp_range)
+                .collect();
+            return make_mpp_region_info(region, ranges);
+        }
+        let ranges = &mut input[indices];
+        let clipped_start = clip_start.then(|| std::mem::take(&mut region.region.start_key).into());
+        let clipped_end = clip_end.then(|| std::mem::take(&mut region.region.end_key).into());
+        let ranges = if !clip_start && !clip_end {
+            ranges.iter_mut().map(|range| move_mpp_range(std::mem::take(range))).collect()
+        } else {
+            let last = ranges.len() - 1;
+            let mut ranges: Vec<_> = ranges
+                .iter_mut()
+                .enumerate()
+                .map(|(index, range)| tidb_proto::CoprocessorKeyRange {
+                    start: if index == 0 && clip_start {
+                        prost::bytes::Bytes::new()
+                    } else {
+                        std::mem::take(&mut range.start_key).into_bytes().into()
+                    },
+                    end: if index == last && clip_end {
+                        prost::bytes::Bytes::new()
+                    } else {
+                        std::mem::take(&mut range.end_key).into_bytes().into()
+                    },
+                })
+                .collect();
+            if let Some(start) = clipped_start {
+                ranges[0].start = start;
+            }
+            if let Some(end) = clipped_end {
+                ranges[last].end = end;
+            }
+            ranges
+        };
+        make_mpp_region_info(region, ranges)
+    }
+
+}
+
+/// An in-order group can move its ranges from an owning iterator. A range
+/// crossing a region end remains at the head for subsequent fragments.
+pub(crate) fn mpp_windows_are_ordered<'a>(
+    plans: impl Iterator<Item = &'a RegionRangePlan>,
+) -> bool {
+    let mut next = 0;
+    for plan in plans {
+        let RegionRangePlan::Window { indices, clip_end, .. } = plan else {
+            return false;
+        };
+        if indices.start < next {
+            return false;
+        }
+        next = indices.end - usize::from(*clip_end);
+    }
+    next != 0
+}
+
+fn move_mpp_range(range: tidb_kv::KeyRange) -> tidb_proto::CoprocessorKeyRange {
+    tidb_proto::CoprocessorKeyRange {
+        start: range.start_key.into_bytes().into(),
+        end: range.end_key.into_bytes().into(),
+    }
+}
+
+fn valid_mpp_range(range: &tidb_kv::KeyRange) -> bool {
+    range.end_key.is_empty() || range.start_key < range.end_key
+}
+
+fn has_disjoint_mpp_regions(regions: &[tikv_client::RegionWithLeader]) -> bool {
+    let mut previous_end: Option<&[u8]> = None;
+    for region in regions {
+        let start = region.region.start_key.as_slice();
+        let end = region.region.end_key.as_slice();
+        if previous_end.is_some_and(|previous| previous.is_empty() || previous > start)
+            || (!end.is_empty() && start >= end)
+        {
+            return false;
+        }
+        previous_end = Some(end);
+    }
+    true
+}
+
+/// Consumes complete ranges in key order and validates each one as it passes
+/// the cursor. A clipped range stays at the cursor until its end is reached.
+fn advance_mpp_window(
+    ranges: &[tidb_kv::KeyRange],
+    cursor: &mut usize,
+    limit: Option<&[u8]>,
+) -> Option<()> {
+    while let Some(range) = ranges.get(*cursor) {
+        if limit.is_some_and(|key| range.end_key.is_empty() || range.end_key.as_slice() > key) {
+            break;
+        }
+        if !valid_mpp_range(range) {
+            return None;
+        }
+        if *cursor > 0 {
+            let previous_end = &ranges[*cursor - 1].end_key;
+            if previous_end.is_empty() || *previous_end > range.start_key {
+                return None;
+            }
+        }
+        *cursor += 1;
+    }
+    Some(())
+}
+
+fn plan_mpp_windows(
+    ranges: &[tidb_kv::KeyRange],
+    regions: &[tikv_client::RegionWithLeader],
+) -> Option<Vec<Option<RegionRangePlan>>> {
+    if !has_disjoint_mpp_regions(regions) {
+        return None;
+    }
+    let mut cursor = 0;
+    let mut plans = Vec::with_capacity(regions.len());
+    for region in regions {
+        let lower = region.region.start_key.as_slice();
+        let upper = region.region.end_key.as_slice();
+        if !lower.is_empty() {
+            advance_mpp_window(ranges, &mut cursor, Some(lower))?;
+        }
+        let first = cursor;
+        advance_mpp_window(ranges, &mut cursor, (!upper.is_empty()).then_some(upper))?;
+        let clip_end = ranges.get(cursor).is_some_and(|range| range.start_key.as_slice() < upper);
+        let end = cursor + usize::from(clip_end);
+        plans.push((first < end).then(|| RegionRangePlan::Window {
+            indices: first..end,
+            clip_start: ranges[first].start_key.as_slice() < lower,
+            clip_end,
+        }));
+    }
+    // An out-of-order range after the last region may intersect an earlier
+    // one. Validate the tail before any tentative plan can escape.
+    advance_mpp_window(ranges, &mut cursor, None)?;
+    Some(plans)
+}
+
+pub(crate) fn plan_mpp_regions(
+    input: &crate::batch_cop_tasks::Ranges,
+    mut regions: Vec<tikv_client::RegionWithLeader>,
+) -> Vec<crate::batch_cop_tasks::LocatedRegion> {
+    use crate::batch_cop_tasks::{LocatedRegion, Ranges};
+    let ranges = match input {
+        Ranges::Logical(ranges) => ranges,
+        Ranges::Native(ranges) => return plan_native_mpp_regions(ranges, regions),
+        Ranges::Ordered { .. } => unreachable!("materialization follows planning"),
+    };
+    if let [region] = regions.as_slice() {
+        if region.region.start_key.is_empty() && region.region.end_key.is_empty() {
+            return if ranges.iter().any(valid_mpp_range) {
+                vec![LocatedRegion {
+                    region: regions.pop().unwrap(),
+                    info: RegionRangePlan::Whole,
+                    partition_index: 0,
+                }]
+            } else {
+                Vec::new()
+            };
+        }
+    }
+    if let Some(plans) = plan_mpp_windows(ranges, &regions) {
+        let mut tasks = Vec::with_capacity(regions.len());
+        for (region, info) in regions.into_iter().zip(plans) {
+            if let Some(info) = info {
+                tasks.push(LocatedRegion { region, info, partition_index: 0 });
+            }
+        }
+        return tasks;
+    }
+    let native = crate::key_ranges::key_ranges_to_proto(ranges.iter().map(|range| {
+        (range.start_key.as_slice(), range.end_key.as_slice())
+    }));
+    plan_native_mpp_regions(&native, regions)
+}
+
+fn plan_native_mpp_regions(
+    ranges: &[tidb_proto::CoprocessorKeyRange],
+    regions: Vec<tikv_client::RegionWithLeader>,
+) -> Vec<crate::batch_cop_tasks::LocatedRegion> {
+    let monotonic = mpp_ranges_are_monotonic(ranges);
+    plan_in_order(regions, |region| {
+        mpp_region_info(ranges, region, monotonic).map(RegionRangePlan::Native)
+    })
+}
+
+fn plan_in_order(
+    regions: Vec<tikv_client::RegionWithLeader>,
+    mut plan: impl FnMut(&tikv_client::RegionWithLeader) -> Option<RegionRangePlan>,
+) -> Vec<crate::batch_cop_tasks::LocatedRegion> {
+    let mut tasks = Vec::with_capacity(regions.len());
+    for region in regions {
+        if let Some(info) = plan(&region) {
+            tasks.push(crate::batch_cop_tasks::LocatedRegion { region, info, partition_index: 0 });
+        }
+    }
+    tasks
+}
+
+#[cfg(test)]
+fn mpp_region_infos(
+    ranges: &[tidb_proto::CoprocessorKeyRange],
+    regions: &[tikv_client::RegionWithLeader],
+) -> Vec<tidb_proto::coprocessor::RegionInfo> {
+    let monotonic = mpp_ranges_are_monotonic(ranges);
+    regions
+        .iter()
+        .filter_map(|region| mpp_region_info(ranges, region, monotonic))
         .collect()
 }
 
@@ -481,36 +845,30 @@ fn mpp_region_infos(
 /// ctx `kv_context`.
 pub(crate) fn split_key_ranges_by_locations<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
-    ranges: &[(tidb_txnkv::Key, tidb_txnkv::Key)],
-    memory: &dyn MppContext,
-    kv_context: &tidb_txnkv::StatementKvContext,
+    ranges: &crate::batch_cop_tasks::Ranges,
+    ctx: &tidb_gocontext::Context,
+    kv_context: &tidb_kv::StatementKvContext,
 ) -> Result<Vec<crate::batch_cop_tasks::LocatedRegion>, String> {
+    use crate::batch_cop_tasks::Ranges;
     use crate::cop_store::NativeCopStore;
     if ranges.is_empty() {
-        // No range lies in any region.
         return Ok(Vec::new());
     }
-    mpp_memory_error(memory).map_err(|error| error.to_string())?;
-    let keys = ranges
-        .iter()
-        .map(|(start, end)| (start.as_slice().to_vec(), end.as_slice().to_vec()))
-        .collect::<Vec<_>>();
-    let regions = store
-        .locate(&keys, kv_context)
-        .map_err(|error| error.to_string())?;
-    Ok(regions
-        .into_iter()
-        .filter_map(|region| {
-            let info = mpp_region_infos(ranges, std::slice::from_ref(&region))
-                .into_iter()
-                .next()?;
-            Some(crate::batch_cop_tasks::LocatedRegion {
-                region,
-                info,
-                partition_index: 0,
-            })
-        })
-        .collect())
+    ctx_error(ctx).map_err(|error| error.to_string())?;
+    let regions = match ranges {
+        Ranges::Logical(ranges) => {
+            let mut keys = ranges.iter().map(|range| {
+                (range.start_key.as_slice(), range.end_key.as_slice())
+            });
+            store.locate(&mut keys, kv_context)
+        }
+        Ranges::Native(ranges) => {
+            let mut keys = ranges.iter().map(|range| (range.start.as_ref(), range.end.as_ref()));
+            store.locate(&mut keys, kv_context)
+        }
+        Ranges::Ordered { .. } => unreachable!("materialization follows region lookup"),
+    }.map_err(|error| error.to_string())?;
+    Ok(plan_mpp_regions(ranges, regions))
 }
 
 /// Go `filterAliveStoresHelper`: the stores the failed-store prober has not
@@ -519,24 +877,24 @@ pub(crate) fn split_key_ranges_by_locations<S: tikv_client::PdClient>(
 async fn filter_alive_stores_helper<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     stores: &[String],
-    memory: &Arc<dyn MppContext>,
+    ctx: &tidb_gocontext::Context,
 ) -> Vec<usize> {
     let mut probes = tokio::task::JoinSet::new();
     for (index, address) in stores.iter().enumerate() {
         let address = address.clone();
         let store = store.clone();
-        let memory = memory.clone();
+        let ctx = ctx.clone();
         probes.spawn(tidb_cpuprofile::labels::inherit_future(async move {
             let prober = crate::mpp_probe::global_mpp_failed_store_prober();
             // Go deprecated tidb_mpp_store_fail_ttl is always zero.
             if !prober.is_recovery(&address, std::time::Duration::ZERO) {
                 return None;
             }
-            match probe_mpp_store(&address, memory.as_ref(), &store, crate::mpp_probe::DETECT_TIMEOUT_LIMIT).await
+            match probe_mpp_store(&address, &ctx, &store, crate::mpp_probe::DETECT_TIMEOUT_LIMIT).await
             {
                 Ok(true) => Some(index),
                 _ => {
-                    if memory.check().is_ok() {
+                    if ctx.err().is_none() {
                         prober.add(address, Arc::new(MppHealthClient(store)));
                     }
                     None
@@ -558,10 +916,10 @@ async fn filter_alive_stores_helper<S: tikv_client::PdClient>(
 pub(crate) async fn filter_alive_stores<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     stores: &[tidb_proto::metapb::Store],
-    memory: &Arc<dyn MppContext>,
+    ctx: &tidb_gocontext::Context,
 ) -> Vec<tidb_proto::metapb::Store> {
     let stores_str: Vec<String> = stores.iter().map(|store| store.address.clone()).collect();
-    filter_alive_stores_helper(store, &stores_str, memory)
+    filter_alive_stores_helper(store, &stores_str, ctx)
         .await
         .into_iter()
         .map(|index| stores[index].clone())
@@ -572,9 +930,9 @@ pub(crate) async fn filter_alive_stores<S: tikv_client::PdClient>(
 pub(crate) async fn filter_alive_stores_str<S: tikv_client::PdClient>(
     store: &TikvStore<S>,
     stores_str: &[String],
-    memory: &Arc<dyn MppContext>,
+    ctx: &tidb_gocontext::Context,
 ) -> Vec<String> {
-    filter_alive_stores_helper(store, stores_str, memory)
+    filter_alive_stores_helper(store, stores_str, ctx)
         .await
         .into_iter()
         .map(|index| stores_str[index].clone())
@@ -584,15 +942,31 @@ pub(crate) async fn filter_alive_stores_str<S: tikv_client::PdClient>(
 /// One backoff sleep while building batch tasks, interrupted by the
 /// statement's killer.
 pub(crate) async fn mpp_retry_wait(
-    memory: &dyn MppContext,
+    ctx: &tidb_gocontext::Context,
     delay: std::time::Duration,
 ) -> Result<(), String> {
-    mpp_setup(Some(memory), None, "batch task retry", async move {
+    mpp_setup(Some(ctx), None, "batch task retry", async move {
         tokio::time::sleep(delay).await;
         Ok(())
     })
     .await
     .map_err(|error| error.to_string())
+}
+
+/// Go `bo.Backoff(cfg, err) == nil` under the statement's ctx: false once
+/// the budget is spent, the statement stops during the sleep, or a kill
+/// signal arrives.
+pub(crate) async fn mpp_backoff(
+    bo: &mut Backoffer,
+    ctx: &tidb_gocontext::Context,
+    config: tikv_client::retry::RetryConfig,
+    err: String,
+) -> bool {
+    let Ok(wait) = bo.prepare_backoff(config, None, err) else {
+        return false;
+    };
+    let waited = mpp_retry_wait(ctx, wait.duration()).await;
+    bo.finish_backoff(wait, waited.is_ok()).is_ok() && waited.is_ok()
 }
 
 /// Go `MPPClient.DispatchMPPTask`'s retry regions: invalidated in the store's
@@ -666,8 +1040,8 @@ impl MppSetupError {
 /// reloads, and the answer is whether the send is retried. A canceled send
 /// and a TiDB that is shutting down do neither.
 pub(crate) async fn on_send_fail_for_batch_regions<S: tikv_client::PdClient>(
-    memory: &dyn MppContext,
-    bo: &mut RegionBackoffBudget,
+    ctx: &tidb_gocontext::Context,
+    bo: &mut Backoffer,
     target: &MppTarget<S>,
     task: &MppStoreTask,
     error: &MppSetupError,
@@ -691,70 +1065,63 @@ pub(crate) async fn on_send_fail_for_batch_regions<S: tikv_client::PdClient>(
             .await;
         }
     }
-    backoff_tiflash_rpc(memory, bo, error).await
+    backoff_tiflash_rpc(ctx, bo, error).await
 }
 
 /// Go `bo.Backoff(tikv.BoTiFlashRPC(), err) == nil` after an MPP send failed
 /// with `error`: whether the coordinator sends it again. A canceled send
 /// does not back off.
 async fn backoff_tiflash_rpc(
-    memory: &dyn MppContext,
-    bo: &mut RegionBackoffBudget,
+    ctx: &tidb_gocontext::Context,
+    bo: &mut Backoffer,
     error: &MppSetupError,
 ) -> bool {
     if error.canceled() {
         return false;
     }
-    let Ok(delay) = bo.next_delay(tikv_client::retry::BO_TIFLASH_RPC) else {
-        return false;
-    };
-    let waited = mpp_setup(Some(memory), None, "retry wait", async {
-        tokio::time::sleep(delay).await;
-        Ok(())
-    })
-    .await;
-    bo.finish_wait(waited.is_ok());
-    waited.is_ok()
+    mpp_backoff(bo, ctx, tikv_client::retry::BO_TIFLASH_RPC, error.to_string()).await
 }
 
 pub(crate) async fn mpp_setup<T>(
-    memory: Option<&dyn MppContext>,
+    ctx: Option<&tidb_gocontext::Context>,
     timeout: Option<std::time::Duration>,
     stage: &str,
     future: impl std::future::Future<Output = Result<T, tikv_client::Error>>,
 ) -> Result<T, MppSetupError> {
     let check = || {
-        if let Some(memory) = memory {
-            mpp_memory_error(memory).map_err(|error| MppSetupError::stopped(error.to_string()))?;
+        if let Some(ctx) = ctx {
+            ctx_error(ctx).map_err(|error| MppSetupError::stopped(error.to_string()))?;
         }
         Ok(())
     };
     check()?;
-    tokio::pin!(future);
+    let background = tidb_gocontext::Context::background();
+    let done = ctx.unwrap_or(&background).done_async();
     let deadline = async {
         match timeout {
             Some(timeout) => tokio::time::sleep(timeout).await,
             None => std::future::pending::<()>().await,
         }
     };
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut deadline => return Err(MppSetupError {
-                message: format!("tiflash mpp: {stage}: timed out"),
-                transport: Some(tikv_client::Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                    format!("{stage} timed out"),
-                ))),
-            }),
-            result = &mut future => {
-                check()?;
-                return result.map_err(|error| MppSetupError {
-                    message: format!("tiflash mpp: {stage}: {error}"),
-                    transport: Some(error),
-                });
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => { check()?; }
+    // Go's `select` over the call, its timeout and `ctx.Done()`.
+    tokio::select! {
+        biased;
+        () = done => {
+            check()?;
+            unreachable!("a done context has an error")
+        }
+        () = deadline => Err(MppSetupError {
+            message: format!("tiflash mpp: {stage}: timed out"),
+            transport: Some(tikv_client::Error::GrpcAPI(tonic::Status::deadline_exceeded(
+                format!("{stage} timed out"),
+            ))),
+        }),
+        result = future => {
+            check()?;
+            result.map_err(|error| MppSetupError {
+                message: format!("tiflash mpp: {stage}: {error}"),
+                transport: Some(error),
+            })
         }
     }
 }
@@ -772,7 +1139,7 @@ pub(crate) struct MppTarget<S: tikv_client::PdClient> {
     /// Whether the task runs on a TiFlash compute node from the region
     /// cache's compute-store list, which a send failure invalidates.
     compute_cache: bool,
-    rpc_interceptor: tidb_txnkv::RpcInterceptorOption,
+    rpc_interceptor: tidb_kv::RpcInterceptorOption,
 }
 
 impl<S: tikv_client::PdClient> Clone for MppTarget<S> {
@@ -792,7 +1159,7 @@ impl<S: tikv_client::PdClient> MppTarget<S> {
     pub(crate) fn new(
         store: &TikvStore<S>,
         address: &str,
-        rpc_interceptor: &tidb_txnkv::RpcInterceptorOption,
+        rpc_interceptor: &tidb_kv::RpcInterceptorOption,
     ) -> Self {
         let config = tidb_config::config_tree::config::get_global_config();
         Self {
@@ -822,7 +1189,7 @@ impl<S: tikv_client::PdClient> MppTarget<S> {
 /// coordinator's ctx: the MPP RPCs `future` sends run the statement's
 /// interceptor (client-go's `interceptedClient` reads it from the ctx).
 pub(crate) async fn under_rpc_interceptor<F: std::future::Future>(
-    interceptor: &tidb_txnkv::RpcInterceptorOption,
+    interceptor: &tidb_kv::RpcInterceptorOption,
     future: F,
 ) -> F::Output {
     match interceptor.handle() {
@@ -844,8 +1211,8 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
     target: &MppTarget<S>,
     meta: &TaskMeta,
     receiver_meta: &TaskMeta,
-    memory: Arc<dyn MppContext>,
-    bo: &mut RegionBackoffBudget,
+    ctx: tidb_gocontext::Context,
+    bo: &mut Backoffer,
 ) -> Result<MppQueryResponse<S>, (bool, String)> {
     let result = {
         // client-go getMPPStreamResponse receives once inside SendRequest;
@@ -853,7 +1220,7 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
         let attempt = under_rpc_interceptor(
             &target.rpc_interceptor,
             mpp_setup(
-            Some(memory.as_ref()),
+            Some(&ctx),
             Some(MPP_RECEIVE_TIMEOUT),
             "connect stream",
             send_mpp::<_, _, tikv_client::tikv::MppStreamResponse>(
@@ -873,7 +1240,7 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
             Ok(stream) => Ok(stream),
             Err(error) => {
                 target.invalidate_compute_cache();
-                if backoff_tiflash_rpc(memory.as_ref(), bo, &error).await {
+                if backoff_tiflash_rpc(&ctx, bo, &error).await {
                     return Err((true, error.to_string()));
                 }
                 Err(error.to_string())
@@ -884,12 +1251,7 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
         Ok(mut stream) => {
             let first = stream.first.take();
             let completed = first.is_none();
-            let held_bytes = first
-                .as_ref()
-                .map_or(0, |packet| packet.encoded_len() as i64);
-            memory.consume(held_bytes);
-            if let Err(error) = mpp_memory_error(memory.as_ref()) {
-                memory.consume(-held_bytes);
+            if let Err(error) = ctx_error(&ctx) {
                 drop(stream);
                 cancel_mpp_task(target, cancel_task_meta(meta)).await;
                 return Err((false, error.to_string()));
@@ -898,9 +1260,10 @@ async fn establish_mpp_response<S: tikv_client::PdClient>(
                 stream: (!completed).then_some(stream),
                 first_packet: first,
                 target: (!completed).then(|| target.clone()),
-                memory,
+                ctx,
                 cancel_meta: cancel_task_meta(meta),
-                held_bytes,
+                // Nothing handed on yet; `pull` sizes each packet it returns.
+                packet_size: 0,
                 receive_timeout: MPP_RECEIVE_TIMEOUT,
                 completed,
                 closed: false,
@@ -964,12 +1327,15 @@ async fn cancel_mpp_task<S: tikv_client::PdClient>(target: &MppTarget<S>, meta: 
     }
 }
 
-/// The statement's stop as a response error, with its SQL identity.
-pub(crate) fn mpp_memory_error(ctx: &dyn MppContext) -> Result<(), QueryResponseError> {
-    ctx.check().map_err(|sql| QueryResponseError::Sql {
-        code: sql.code,
-        message: sql.message,
-    })
+/// Go `ctx.Err()` as a response error.
+pub(crate) fn ctx_error(ctx: &tidb_gocontext::Context) -> Result<(), QueryResponseError> {
+    match ctx.err() {
+        None => Ok(()),
+        Some(tidb_gocontext::CtxError::Canceled) => Err(QueryResponseError::Cancelled),
+        Some(error @ tidb_gocontext::CtxError::DeadlineExceeded) => {
+            Err(QueryResponseError::Source(error.to_string()))
+        }
+    }
 }
 
 /// Pull one packet at a time through the shared DistSQL decoder. No query-wide
@@ -979,9 +1345,11 @@ struct MppQueryResponse<S: tikv_client::PdClient> {
     first_packet: Option<MppDataPacket>,
     stream: Option<tikv_client::tikv::MppStreamResponse>,
     target: Option<MppTarget<S>>,
-    memory: Arc<dyn MppContext>,
+    /// Go `Param.Ctx`: the coordinator cancels it on close or kill.
+    ctx: tidb_gocontext::Context,
     cancel_meta: TaskMeta,
-    held_bytes: i64,
+    /// Go `mppResponse.MemSize()` of the packet `pull` last returned.
+    packet_size: i64,
     receive_timeout: std::time::Duration,
     completed: bool,
     closed: bool,
@@ -990,14 +1358,9 @@ struct MppQueryResponse<S: tikv_client::PdClient> {
 }
 
 impl<S: tikv_client::PdClient> MppQueryResponse<S> {
-    fn release_packet(&mut self) -> i64 {
-        let held_bytes = std::mem::take(&mut self.held_bytes);
-        self.memory.consume(-held_bytes);
-        held_bytes
-    }
     fn pull(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
-        self.release_packet();
-        mpp_memory_error(self.memory.as_ref())?;
+        self.packet_size = 0;
+        ctx_error(&self.ctx)?;
         let Some(target) = self.target.clone() else {
             return Ok(None);
         };
@@ -1007,18 +1370,18 @@ impl<S: tikv_client::PdClient> MppQueryResponse<S> {
         let packet = if let Some(first) = self.first_packet.take() {
             Some(first)
         } else {
-            let memory = &self.memory;
+            let ctx = &self.ctx;
             let timeout = self.receive_timeout;
             target
                 .store
                 .block_on(mpp_setup(
-                    Some(memory.as_ref()),
+                    Some(ctx),
                     Some(timeout),
                     "stream receive",
                     async { stream.message().await },
                 ))
-                .map_err(|error| match mpp_memory_error(self.memory.as_ref()) {
-                    Err(sql) => sql,
+                .map_err(|error| match ctx_error(&self.ctx) {
+                    Err(stop) => stop,
                     Ok(()) => QueryResponseError::Source(error.to_string()),
                 })?
         };
@@ -1034,9 +1397,7 @@ impl<S: tikv_client::PdClient> MppQueryResponse<S> {
             self.packet_error = Some(error.msg);
             return Err(err);
         }
-        self.held_bytes = packet.encoded_len() as i64;
-        self.memory.consume(self.held_bytes);
-        mpp_memory_error(self.memory.as_ref())?;
+        self.packet_size = packet.encoded_len() as i64;
         Ok(Some(QueryResultSubset {
             data: packet.data.into(),
             runtime: None,
@@ -1044,10 +1405,10 @@ impl<S: tikv_client::PdClient> MppQueryResponse<S> {
     }
 }
 
-/// The gather holds the packet it was handed and charges it itself.
+/// The gather charges the packet it was handed (Go `sendToRespCh`).
 impl<S: tikv_client::PdClient> MppStreamResponse for MppQueryResponse<S> {
-    fn release_packet_memory(&mut self) -> i64 {
-        self.release_packet()
+    fn packet_size(&self) -> i64 {
+        self.packet_size
     }
 
     fn packet_error(&self) -> Option<&str> {
@@ -1055,7 +1416,7 @@ impl<S: tikv_client::PdClient> MppStreamResponse for MppQueryResponse<S> {
     }
 }
 
-impl<S: tikv_client::PdClient> tidb_txnkv::Response for MppQueryResponse<S> {
+impl<S: tikv_client::PdClient> tidb_kv::Response for MppQueryResponse<S> {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         if self.closed {
             return Ok(None);
@@ -1074,7 +1435,7 @@ impl<S: tikv_client::PdClient> tidb_txnkv::Response for MppQueryResponse<S> {
         self.closed = true;
         self.first_packet = None;
         self.stream = None;
-        self.release_packet();
+        self.packet_size = 0;
         if let Some(target) = self.target.take() {
             if !self.completed {
                 target
@@ -1089,7 +1450,7 @@ impl<S: tikv_client::PdClient> tidb_txnkv::Response for MppQueryResponse<S> {
 
 impl<S: tikv_client::PdClient> Drop for MppQueryResponse<S> {
     fn drop(&mut self) {
-        let _ = tidb_txnkv::Response::close(self);
+        let _ = tidb_kv::Response::close(self);
     }
 }
 
@@ -1128,16 +1489,6 @@ mod mpp_store_cnt_tests {
         }
     }
 
-    /// Go failpoint `mppStoreCountSetMPPCnt`: PD answers `cnt` TiFlash stores.
-    fn tiflash(cnt: usize) -> Result<Vec<Store>, String> {
-        Ok(vec![store(&[("engine", "tiflash")]); cnt])
-    }
-
-    /// Go failpoint `mppStoreCountPDError`.
-    fn pd_error() -> Result<Vec<Store>, String> {
-        Err("failed to get mpp store count".to_owned())
-    }
-
     fn now() -> i64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1145,37 +1496,60 @@ mod mpp_store_cnt_tests {
             .as_micros() as i64
     }
 
-    /// Go `TestMppStoreCntWithErrors`, with each failpoint's effect applied
-    /// where Go injects it.
+    /// Go `TestMppStoreCntWithErrors`.
     #[test]
     fn test_mpp_store_cnt_with_errors() {
+        // mock non-root tasks return error
+        let mpp_store_count_pd_error = "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountPDError";
+        let mpp_store_count_set_mpp_cnt =
+            "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountSetMPPCnt";
+        let mpp_store_count_set_last_update_time =
+            "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountSetLastUpdateTime";
+        let mpp_store_count_set_last_update_time_p2 =
+            "github.com/pingcap/tidb/pkg/store/copr/mppStoreCountSetLastUpdateTimeP2";
+        let enable = |name: &str, terms: &str| tidb_failpoint::enable(name, terms).unwrap();
+
+        // Go `withMockTiFlash(3)`: three TiFlash stores beside a TiKV store
+        // and a TiFlash write node, which the count leaves out.
         let cnt = MppStoreCnt::default();
-        let ttl = MPP_STORE_COUNT_TTL;
-        // Three mock TiFlash stores beside a TiKV store and a write node.
-        let stores = || {
-            let mut stores = tiflash(3).unwrap();
-            stores.push(store(&[]));
-            stores.push(store(&[("engine", "tiflash"), ("engine_role", "write")]));
-            Ok(stores)
+        let get_mpp_store_count = || {
+            cnt.get_mpp_store_count(
+                || {
+                    let mut stores = vec![store(&[("engine", "tiflash")]); 3];
+                    stores.push(store(&[]));
+                    stores.push(store(&[("engine", "tiflash"), ("engine_role", "write")]));
+                    Ok(stores)
+                },
+                MPP_STORE_COUNT_TTL,
+            )
         };
-        assert_eq!(cnt.get_mpp_store_count(stores, ttl), Ok(3));
+        assert_eq!(get_mpp_store_count(), Ok(3));
+        enable(mpp_store_count_set_mpp_cnt, "return(1000)");
         // meet cache
-        assert_eq!(cnt.get_mpp_store_count(|| tiflash(1000), ttl), Ok(3));
+        assert_eq!(get_mpp_store_count(), Ok(3));
+        enable(mpp_store_count_set_last_update_time, r#"return("0")"#);
         // update cache
-        cnt.last_update.store(0, Ordering::SeqCst);
-        assert_eq!(cnt.get_mpp_store_count(|| tiflash(1000), ttl), Ok(1000));
-        cnt.last_update.store(0, Ordering::SeqCst);
-        assert_eq!(
-            cnt.get_mpp_store_count(pd_error, ttl),
-            Err("failed to get mpp store count".to_owned())
+        assert_eq!(get_mpp_store_count(), Ok(1000));
+        enable(mpp_store_count_pd_error, "return(true)");
+        assert!(get_mpp_store_count().is_err());
+        tidb_failpoint::disable(mpp_store_count_pd_error);
+        enable(mpp_store_count_set_mpp_cnt, "return(2222)");
+        // set last update time to the latest
+        enable(
+            mpp_store_count_set_last_update_time,
+            &format!(r#"return("{}")"#, now()),
         );
-        // set last update time to the latest: still update cache
-        cnt.last_update.store(now(), Ordering::SeqCst);
-        assert_eq!(cnt.get_mpp_store_count(|| tiflash(2222), ttl), Ok(2222));
+        // still update cache
+        assert_eq!(get_mpp_store_count(), Ok(2222));
+        enable(mpp_store_count_set_last_update_time, r#"return("1")"#);
         // fail to get lock and old cache
-        cnt.last_update.store(1, Ordering::SeqCst);
-        *cnt.last_update_p2.lock().unwrap() = Some(2);
-        assert_eq!(cnt.get_mpp_store_count(pd_error, ttl), Ok(2222));
+        enable(mpp_store_count_set_last_update_time_p2, r#"return("2")"#);
+        enable(mpp_store_count_pd_error, "return(true)");
+        assert_eq!(get_mpp_store_count(), Ok(2222));
+        tidb_failpoint::disable(mpp_store_count_set_mpp_cnt);
+        tidb_failpoint::disable(mpp_store_count_set_last_update_time);
+        tidb_failpoint::disable(mpp_store_count_set_last_update_time_p2);
+        tidb_failpoint::disable(mpp_store_count_pd_error);
     }
 }
 
@@ -1216,7 +1590,7 @@ mod dispatch_context_tests {
                 meta: Some(TaskMeta::default()),
                 regions: vec![tidb_proto::coprocessor::RegionInfo {
                     ranges: vec![tidb_proto::coprocessor::KeyRange {
-                        start: b"a".to_vec(), end: b"b".to_vec(),
+                        start: b"a".to_vec().into(), end: b"b".to_vec().into(),
                     }], ..Default::default()
                 }],
                 ..Default::default()
@@ -1225,8 +1599,8 @@ mod dispatch_context_tests {
         let meta = request.meta.unwrap();
         assert_eq!(meta.api_version(), tidb_proto::kvrpcpb::ApiVersion::V2);
         assert_eq!(meta.keyspace, Some(tidb_proto::mpp::task_meta::Keyspace::KeyspaceId(7)));
-        assert_eq!(request.regions[0].ranges[0].start, b"x\x00\x00\x07a");
-        assert_eq!(request.regions[0].ranges[0].end, b"x\x00\x00\x07b");
+        assert_eq!(request.regions[0].ranges[0].start.as_ref(), b"x\x00\x00\x07a");
+        assert_eq!(request.regions[0].ranges[0].end.as_ref(), b"x\x00\x00\x07b");
     }
 
     #[test]
@@ -1251,7 +1625,7 @@ mod dispatch_context_tests {
 mod mpp_read_batch_tests {
     use super::*;
     use tidb_executor::mpp_coordinator::{ExecutorWithRetry, MppGatherResponse, MppTaskResponses};
-    use tidb_txnkv::Response as _;
+    use tidb_kv::Response as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tidb_pd_client::ClusterSecurity;
@@ -1270,8 +1644,8 @@ mod mpp_read_batch_tests {
         security: &ClusterSecurity,
     ) -> (TikvStore<TestPd>, Arc<tidb_unistore::cluster::Cluster>) {
         let (_rpc, pd, cluster) = tidb_unistore::mock::new(Vec::new()).unwrap();
-        let config = tidb_txnkv::driver::tikv_store::cluster_security(security);
-        let runtime = tidb_txnkv::driver::tikv_store::store_runtime().unwrap();
+        let config = tidb_kv::driver::tikv_store::cluster_security(security);
+        let runtime = tidb_kv::driver::tikv_store::store_runtime().unwrap();
         let store = runtime
             .block_on(async {
                 let connect = tikv_client::tikv::TikvConnect::new_rpc_client(&config)?;
@@ -1575,30 +1949,26 @@ mod mpp_read_batch_tests {
             }
         }
         fn open(&self) -> Result<MppQueryResponse<TestPd>, String> {
-            self.open_with_memory(tidb_variable::mem_quota::StatementMemory::default())
+            self.open_with_ctx(&tidb_gocontext::Context::background())
         }
-        fn open_with_memory(
-            &self,
-            memory: tidb_variable::mem_quota::StatementMemory,
-        ) -> Result<MppQueryResponse<TestPd>, String> {
-            self.open_target(&self.target(false), memory)
+        fn open_with_ctx(&self, ctx: &tidb_gocontext::Context) -> Result<MppQueryResponse<TestPd>, String> {
+            self.open_target(&self.target(false), ctx)
         }
         fn open_target(
             &self,
             target: &MppTarget<TestPd>,
-            memory: tidb_variable::mem_quota::StatementMemory,
+            ctx: &tidb_gocontext::Context,
         ) -> Result<MppQueryResponse<TestPd>, String> {
             self.store.block_on(async {
                 // Go `receiveResults`: the coordinator's retry loop.
-                let memory: Arc<dyn MppContext> = Arc::new(memory);
-                let mut bo = RegionBackoffBudget::campaign_default();
+                let mut bo = Backoffer::new(Default::default(), crate::cop_client::COP_NEXT_MAX_BACKOFF);
                 let response = tokio::time::timeout(Duration::from_secs(2), async {
                     loop {
                         let attempt = establish_mpp_response(
                             target,
                             &TaskMeta::default(),
                             &TaskMeta::default(),
-                            Arc::clone(&memory),
+                            ctx.clone(),
                             &mut bo,
                         )
                         .await;
@@ -1659,11 +2029,12 @@ mod mpp_read_batch_tests {
             ..Default::default()
         }
     }
-    fn ranges() -> Vec<(tidb_txnkv::Key, tidb_txnkv::Key)> {
-        vec![
-            (b"b".to_vec().into(), b"c".to_vec().into()),
-            (b"x".to_vec().into(), b"z".to_vec().into()),
-        ]
+    fn native_range(start: &'static [u8], end: &'static [u8]) -> tidb_proto::CoprocessorKeyRange {
+        tidb_proto::CoprocessorKeyRange { start: start.into(), end: end.into() }
+    }
+
+    fn ranges() -> Vec<tidb_proto::CoprocessorKeyRange> {
+        vec![native_range(b"b", b"c"), native_range(b"x", b"z")]
     }
 
     #[test]
@@ -1681,9 +2052,9 @@ mod mpp_read_batch_tests {
         let counter = KvExecCounterHandle::default();
         counter.initialize(&stats, b"sql", b"plan");
         let mut target = fixture.target(false);
-        target.rpc_interceptor = tidb_txnkv::RpcInterceptorOption::new(counter.rpc_interceptor());
+        target.rpc_interceptor = tidb_kv::RpcInterceptorOption::new(counter.rpc_interceptor());
         let mut response = fixture
-            .open_target(&target, tidb_variable::mem_quota::StatementMemory::default())
+            .open_target(&target, &tidb_gocontext::Context::background())
             .unwrap();
         assert!(response.next().unwrap().is_some());
         response.close().unwrap();
@@ -1714,10 +2085,7 @@ mod mpp_read_batch_tests {
             let fixture =
                 Fixture::with_opening(fail_tail, false, false, b"first".to_vec(), opening);
             fixture.warm_compute_cache();
-            let result = fixture.open_target(
-                &fixture.target(true),
-                tidb_variable::mem_quota::StatementMemory::default(),
-            );
+            let result = fixture.open_target(&fixture.target(true), &tidb_gocontext::Context::background());
             match result {
                 Ok(mut response) => {
                     let first = response.next();
@@ -1790,11 +2158,10 @@ mod mpp_read_batch_tests {
                 );
                 fixture.warm_compute_cache();
                 let client = MPPClient::new(fixture.store.clone(), || 1);
-                let ctx: Arc<dyn MppContext> =
-                    Arc::new(tidb_variable::mem_quota::StatementMemory::default());
+                let ctx = tidb_gocontext::Context::background();
                 // A budget with nothing left: the failed send is not retried.
-                let mut bo = RegionBackoffBudget::new(Duration::ZERO);
-                let result = tidb_txnkv::MppClient::dispatch_mpp_task(
+                let mut bo = Backoffer::new(Default::default(), 0);
+                let result = tidb_kv::MppClient::dispatch_mpp_task(
                     &client,
                     &ctx,
                     &MppStoreTask {
@@ -1869,11 +2236,10 @@ mod mpp_read_batch_tests {
         assert_eq!(selected(&region), Ok(failed_store));
 
         let client = MPPClient::new(fixture.store.clone(), || 1);
-        let ctx: Arc<dyn MppContext> =
-            Arc::new(tidb_variable::mem_quota::StatementMemory::default());
-        let mut bo = RegionBackoffBudget::new(Duration::ZERO);
+        let ctx = tidb_gocontext::Context::background();
+        let mut bo = Backoffer::new(Default::default(), 0);
         let epoch = region.region.region_epoch.clone().unwrap();
-        tidb_txnkv::MppClient::dispatch_mpp_task(
+        tidb_kv::MppClient::dispatch_mpp_task(
             &client,
             &ctx,
             &MppStoreTask {
@@ -1917,11 +2283,11 @@ mod mpp_read_batch_tests {
             infos[0]
                 .ranges
                 .iter()
-                .map(|r| (r.start.clone(), r.end.clone()))
+                .map(|r| (r.start.as_ref(), r.end.as_ref()))
                 .collect::<Vec<_>>(),
             vec![
-                (b"b".to_vec(), b"c".to_vec()),
-                (b"x".to_vec(), b"z".to_vec())
+                (b"b".as_slice(), b"c".as_slice()),
+                (b"x".as_slice(), b"z".as_slice())
             ]
         );
     }
@@ -1941,10 +2307,9 @@ mod mpp_read_batch_tests {
             Opening::MemoryLimit,
         ));
         let memory = tidb_variable::mem_quota::StatementMemory::default();
-        let initial = fixture.open_with_memory(memory.clone()).unwrap();
+        let initial = fixture.open().unwrap();
         let connections = fixture.connections.load(Ordering::SeqCst);
         let next_fixture = fixture.clone();
-        let next_memory = memory.clone();
         let mut response = ExecutorWithRetry::new(
             Box::new(MppTaskResponses {
                 streams: [Box::new(initial) as Box<dyn MppStreamResponse>].into(),
@@ -1956,7 +2321,7 @@ mod mpp_read_batch_tests {
             Box::new(move || {
                 assert_eq!(next_fixture.cancels.load(Ordering::SeqCst), 1);
                 let raw = next_fixture
-                    .open_with_memory(next_memory.clone())
+                    .open()
                     .map_err(QueryResponseError::Source)?;
                 Ok(Box::new(MppTaskResponses {
                     streams: [Box::new(raw) as Box<dyn MppStreamResponse>].into(),
@@ -1984,7 +2349,7 @@ mod mpp_read_batch_tests {
         let fixture =
             Fixture::with_opening(false, false, false, b"raw".to_vec(), Opening::TwoPackets);
         let memory = tidb_variable::mem_quota::StatementMemory::default();
-        let raw = fixture.open_with_memory(memory.clone()).unwrap();
+        let raw = fixture.open().unwrap();
         let mut response = ExecutorWithRetry::new(
             Box::new(MppTaskResponses {
                 streams: [Box::new(raw) as Box<dyn MppStreamResponse>].into(),
@@ -2092,8 +2457,7 @@ mod mpp_read_batch_tests {
         for opening in [Opening::StallFirstPacket, Opening::Unavailable] {
             let fixture = Fixture::with_opening(false, false, false, Vec::new(), opening);
             fixture.warm_compute_cache();
-            let memory = tidb_variable::mem_quota::StatementMemory::default();
-            let killer = memory.sql_killer().clone();
+            let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
             let attempts = fixture.attempts.clone();
             let thread = std::thread::spawn(move || {
                 let deadline = std::time::Instant::now() + Duration::from_secs(1);
@@ -2101,24 +2465,19 @@ mod mpp_read_batch_tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 std::thread::sleep(Duration::from_millis(10));
-                killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+                // Go: the coordinator's `cancelFunc` after a kill.
+                cancel.cancel();
             });
-            let result = fixture.open_target(&fixture.target(true), memory.clone());
+            let result = fixture.open_target(&fixture.target(true), &ctx);
             thread.join().unwrap();
             assert_eq!(
                 fixture.compute_stores(),
                 2,
                 "interrupted establishment invalidates PD topology"
             );
-            let error = match result {
-                Err(error) => error,
-                Ok(_) => panic!("KILL must terminate setup"),
-            };
-            assert!(matches!(MppError::after_stop(&memory, error),
-            MppError::Sql(error) if error.code == 1317));
+            assert!(result.is_err(), "a cancelled ctx must terminate setup");
             assert_eq!(fixture.attempts.load(Ordering::SeqCst), 1);
             assert_eq!(fixture.cancels.load(Ordering::SeqCst), 1);
-            assert_eq!(memory.bytes_consumed(), 0);
         }
     }
 
@@ -2170,6 +2529,25 @@ mod mpp_read_batch_tests {
         assert_eq!(fixture.cancels.load(Ordering::SeqCst), 1);
     }
 
+    /// Go `MPPClient.CancelMPPTasks`: one cancel per selected store, none
+    /// without a store or a request.
+    #[test]
+    fn cancel_mpp_tasks_sends_one_cancel_per_store() {
+        use tidb_kv::MppClient as _;
+        let fixture = Fixture::new();
+        let client = MPPClient::new(fixture.store.clone(), || 1);
+        let meta = TaskMeta { start_ts: 9, gather_id: 2, task_id: 5, ..TaskMeta::default() };
+        let param = |stores: &[&str], requests: Vec<TaskMeta>| tidb_kv::CancelMppTasksParam {
+            store_addresses: stores.iter().map(|store| ((*store).to_owned(), true)).collect(),
+            requests,
+        };
+        client.cancel_mpp_tasks(param(&[], vec![meta.clone()]));
+        client.cancel_mpp_tasks(param(&[&fixture.address], Vec::new()));
+        assert_eq!(fixture.cancels.load(Ordering::SeqCst), 0);
+        client.cancel_mpp_tasks(param(&[&fixture.address], vec![meta]));
+        assert_eq!(fixture.cancels.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn mpp_setup_deadline_drops_the_stalled_operation() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2182,7 +2560,7 @@ mod mpp_read_batch_tests {
             let result = tokio::time::timeout(
                 Duration::from_millis(250),
                 mpp_setup(
-                    Some(&tidb_variable::mem_quota::StatementMemory::default()),
+                    Some(&tidb_gocontext::Context::background()),
                     Some(Duration::from_millis(20)),
                     "dispatch",
                     operation,
@@ -2202,21 +2580,17 @@ mod mpp_read_batch_tests {
     }
 
     #[test]
-    fn mpp_kill_interrupts_establishment_and_cancels_registered_gather() {
+    fn mpp_cancel_interrupts_establishment_and_cancels_registered_gather() {
         let fixture = Fixture::with_transport(false, false, true);
-        let memory = tidb_variable::mem_quota::StatementMemory::default();
-        let killer = Arc::clone(memory.sql_killer());
+        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(25));
-            killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+            cancel.cancel();
         });
-        let result = fixture.open_with_memory(memory.clone());
+        let result = fixture.open_with_ctx(&ctx);
         thread.join().unwrap();
-        let error = result.err().expect("KILL must abort setup");
+        let error = result.err().expect("a cancelled ctx must abort setup");
         assert!(!error.contains("opening drained"), "{error}");
-        assert!(matches!(MppError::after_stop(&memory, error),
-            MppError::Sql(error) if error.code == 1317
-        ));
         assert_eq!(fixture.cancels.load(Ordering::SeqCst), 1);
     }
 
@@ -2251,65 +2625,39 @@ mod mpp_read_batch_tests {
     }
 
     #[test]
-    fn natural_completion_releases_memory_without_cancel() {
+    fn natural_completion_reports_packet_sizes_without_cancel() {
         let fixture = Fixture::with_tail(false);
-        let memory = tidb_variable::mem_quota::StatementMemory::default();
-        let mut response = fixture.open_with_memory(memory.clone()).unwrap();
-        assert!(
-            memory.bytes_consumed() > 0,
-            "setup's retained first packet is unaccounted"
-        );
+        let mut response = fixture.open().unwrap();
+        assert_eq!(response.packet_size(), 0, "nothing was handed on yet");
         response.next().unwrap().unwrap();
-        assert!(memory.bytes_consumed() > 0);
+        assert!(response.packet_size() > 0, "Go `mppResponse.MemSize()`");
         assert_eq!(response.next().unwrap(), None);
-        assert_eq!(memory.bytes_consumed(), 0);
+        assert_eq!(response.packet_size(), 0);
         response.close().unwrap();
         drop(response);
         assert_eq!(fixture.cancels.load(Ordering::SeqCst), 0);
     }
 
     #[test]
-    fn quota_exceeded_is_a_typed_sql_failure_and_cleans_up() {
+    fn a_cancelled_ctx_interrupts_a_stalled_receive() {
         let fixture = Fixture::new();
-        let memory = tidb_variable::mem_quota::StatementMemory::new(2, tidb_vardef::OomAction::Cancel, 42);
-        let error = match fixture.open_with_memory(memory.clone()) {
-            Err(error) => error,
-            Ok(_) => panic!("the first packet must be accounted before setup returns"),
-        };
-        assert!(matches!(MppError::after_stop(&memory, error),
-            MppError::Sql(error) if error.code == 8175));
-        assert_eq!(memory.bytes_consumed(), 0);
-        assert_eq!(fixture.cancels.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn canonical_kill_interrupts_a_stalled_receive() {
-        let fixture = Fixture::new();
-        let memory = tidb_variable::mem_quota::StatementMemory::default();
-        let mut response = fixture.open_with_memory(memory.clone()).unwrap();
+        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let mut response = fixture.open_with_ctx(&ctx).unwrap();
         response.next().unwrap().unwrap();
-        let killer = Arc::clone(memory.sql_killer());
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(25));
-            killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+            cancel.cancel();
         });
         let started = std::time::Instant::now();
-        assert!(matches!(
-            response.next(),
-            Err(QueryResponseError::Sql { code: 1317, .. })
-        ));
+        assert!(matches!(response.next(), Err(QueryResponseError::Cancelled)));
         thread.join().unwrap();
         assert!(started.elapsed() < Duration::from_millis(250));
-        assert_eq!(memory.bytes_consumed(), 0);
         assert_eq!(fixture.cancels.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn exact_ranges_clip_each_region_and_preserve_infinite_end() {
-        let ranges = vec![
-            (b"b".to_vec().into(), b"c".to_vec().into()),
-            (b"x".to_vec().into(), Vec::<u8>::new().into()),
-        ];
+        let ranges = vec![native_range(b"b", b"c"), native_range(b"x", b"")];
         let infos = mpp_region_infos(
             &ranges,
             &[
@@ -2322,10 +2670,87 @@ mod mpp_read_batch_tests {
             infos.iter().map(|r| r.region_id).collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
-        assert_eq!(infos[0].ranges[0].end, b"c");
-        assert_eq!(infos[1].ranges[0].start, b"x");
-        assert_eq!(infos[2].ranges[0].start, b"z");
+        assert_eq!(infos[0].ranges[0].end.as_ref(), b"c");
+        assert_eq!(infos[1].ranges[0].start.as_ref(), b"x");
+        assert_eq!(infos[2].ranges[0].start.as_ref(), b"z");
         assert!(infos[2].ranges[0].end.is_empty());
+    }
+
+    #[test]
+    fn range_assignment_preserves_order_when_ends_are_not_monotonic() {
+        let ranges = vec![native_range(b"a", b"z"), native_range(b"c", b"g"), native_range(b"p", b"q")];
+        let info = mpp_region_infos(&ranges, &[region(1, b"b", b"t")]);
+        let assigned: Vec<_> = info[0]
+            .ranges
+            .iter()
+            .map(|range| (range.start.as_ref(), range.end.as_ref()))
+            .collect();
+        assert_eq!(assigned, [(b"b".as_slice(), b"t".as_slice()), (b"c", b"g"), (b"p", b"q")]);
+    }
+
+    #[test]
+    fn owned_mpp_range_keeps_unchanged_keys_when_clipped() {
+        let start = b"a".to_vec();
+        let end = b"z".to_vec();
+        let (start_ptr, end_ptr) = (start.as_ptr(), end.as_ptr());
+        let mut ranges = crate::batch_cop_tasks::Ranges::Logical(vec![
+            tidb_kv::KeyRange::new(start.into(), end.into()),
+        ]);
+        let regions = vec![region(1, b"", b"m"), region(2, b"m", b"")];
+        let first_plan = plan_mpp_regions(&ranges, regions.clone());
+        drop(first_plan); // A routing retry can rebuild the plan without consuming keys.
+        let mut plan = plan_mpp_regions(&ranges, regions);
+        let mut right = plan.pop().unwrap();
+        let mut left = plan.pop().unwrap();
+        let right = right.info.materialize(&mut right.region, &mut ranges);
+        let left = left.info.materialize(&mut left.region, &mut ranges);
+        drop(ranges);
+        assert_eq!(left.ranges[0].start.as_ptr(), start_ptr);
+        assert_eq!(left.ranges[0].end.as_ref(), b"m");
+        assert_eq!(right.ranges[0].start.as_ref(), b"m");
+        assert_eq!(right.ranges[0].end.as_ptr(), end_ptr);
+    }
+
+    #[test]
+    fn out_of_order_range_after_the_last_window_is_still_assigned() {
+        let keys = [(b"a", b"b"), (b"x", b"y"), (b"c", b"d")];
+        let mut input = crate::batch_cop_tasks::Ranges::Logical(
+            keys.iter()
+                .map(|(start, end)| tidb_kv::KeyRange::new(start.as_slice().into(), end.as_slice().into()))
+                .collect(),
+        );
+        let region = region(1, b"", b"m");
+        let expected = mpp_region_infos(
+            &keys.map(|(start, end)| native_range(start, end)),
+            std::slice::from_ref(&region),
+        );
+        let actual: Vec<_> = plan_mpp_regions(&input, vec![region])
+            .into_iter()
+            .map(|mut plan| plan.info.materialize(&mut plan.region, &mut input))
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(actual[0].ranges.len(), 2);
+    }
+
+    #[test]
+    fn ordered_materialization_moves_a_range_crossing_multiple_regions() {
+        use crate::batch_cop_tasks::Ranges;
+
+        let start = b"a".to_vec();
+        let end = b"z".to_vec();
+        let (start_ptr, end_ptr) = (start.as_ptr(), end.as_ptr());
+        let mut input = Ranges::Logical(vec![tidb_kv::KeyRange::new(start.into(), end.into())]);
+        let plans = plan_mpp_regions(&input, vec![
+            region(1, b"", b"g"), region(2, b"g", b"p"), region(3, b"p", b""),
+        ]);
+        input.use_ordered_materialization(plans.iter().map(|plan| &plan.info));
+        assert!(matches!(&input, Ranges::Ordered { .. }));
+        let regions: Vec<_> = plans.into_iter()
+            .map(|mut plan| plan.info.materialize(&mut plan.region, &mut input))
+            .collect();
+        assert_eq!(regions[0].ranges[0].start.as_ptr(), start_ptr);
+        assert_eq!(regions[1].ranges[0], native_range(b"g", b"p"));
+        assert_eq!(regions[2].ranges[0].end.as_ptr(), end_ptr);
     }
 
     /// Go `buildBatchCopTasks`' `SplitKeyRangesByLocations`: every region the
@@ -2338,16 +2763,15 @@ mod mpp_read_batch_tests {
             cluster.region_manager(),
             &[b"m".to_vec(), b"t".to_vec()],
         );
-        let ranges = vec![
-            (b"b".to_vec().into(), b"c".to_vec().into()),
-            (b"p".to_vec().into(), b"x".to_vec().into()),
-        ];
-        let memory = tidb_variable::mem_quota::StatementMemory::default();
-        let kv_context = tidb_txnkv::StatementKvContext::default();
-        let infos = split_key_ranges_by_locations(&store, &ranges, &memory, &kv_context)
+        let mut ranges = crate::batch_cop_tasks::Ranges::Native(vec![
+            native_range(b"b", b"c"), native_range(b"p", b"x"),
+        ]);
+        let ctx = tidb_gocontext::Context::background();
+        let kv_context = tidb_kv::StatementKvContext::default();
+        let infos = split_key_ranges_by_locations(&store, &ranges, &ctx, &kv_context)
             .unwrap()
             .into_iter()
-            .map(|lo| lo.info)
+            .map(|mut lo| lo.info.materialize(&mut lo.region, &mut ranges))
             .collect::<Vec<_>>();
         assert_eq!(
             infos.iter().map(|info| info.region_id).collect::<Vec<_>>(),
@@ -2367,10 +2791,10 @@ mod mpp_read_batch_tests {
             }],
         ));
         assert_eq!(
-            split_key_ranges_by_locations(&store, &ranges, &memory, &kv_context)
+            split_key_ranges_by_locations(&store, &ranges, &ctx, &kv_context)
             .unwrap()
             .into_iter()
-            .map(|lo| lo.info)
+            .map(|mut lo| lo.info.materialize(&mut lo.region, &mut ranges))
             .collect::<Vec<_>>(),
             infos
         );
@@ -2382,8 +2806,8 @@ mod mpp_read_batch_tests {
         let context = tidb_sessionctx::StmtContext::for_query_with_memory(memory.clone());
         let remote = tidb_executor::remote_scan::pushdown_statement_context(&context);
         assert!(Arc::ptr_eq(remote.memory.sql_killer(), memory.sql_killer()));
-        remote.memory.stmt_tracker().consume(17);
+        let _ = remote.memory.stmt_tracker().consume(17);
         assert_eq!(memory.bytes_consumed(), 17);
-        remote.memory.stmt_tracker().consume(-17);
+        let _ = remote.memory.stmt_tracker().consume(-17);
     }
 }

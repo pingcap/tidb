@@ -11,3 +11,6 @@ description = "Native owner of github.com/twmb/murmur3's Sum32."
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

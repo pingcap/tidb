@@ -26,21 +26,23 @@ fn storage_failures_keep_sql_identity_through_read_and_write_adapters() {
     }
 }
 
+/// Go `ToTiDBErr`'s `ErrRegionUnavailable` (an exhausted region backoff)
+/// keeps its identity through the row read and write adapters.
 #[test]
-fn retryable_storage_errors_keep_their_transaction_identity() {
-    let retryable = || {
-        tidb_table::tables::KvTableError::from(tidb_kv::storage::StorageError::Retryable(
-            "region response no longer matches observed route".to_owned(),
+fn a_region_unavailable_storage_error_keeps_its_identity() {
+    let unavailable = || {
+        tidb_table::tables::KvTableError::from(tidb_kv::storage::StorageError::Sql(
+            crate::MysqlError::from_terror(&tidb_kv::tikv_errors::ERR_REGION_UNAVAILABLE),
         ))
     };
 
     for error in [
-        kv_read_error("row read failed", retryable()),
-        kv_write_error(retryable()),
+        kv_read_error("row read failed", unavailable()),
+        kv_write_error(unavailable()),
     ] {
         assert!(
-            error.equal(&tidb_txnkv::tikv_errors::ERR_REGION_UNAVAILABLE),
-            "retryable storage failure lost its transaction identity"
+            error.equal(&tidb_kv::tikv_errors::ERR_REGION_UNAVAILABLE),
+            "a region-unavailable storage failure lost its identity"
         );
     }
 

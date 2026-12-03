@@ -591,6 +591,18 @@ fn involving_schema_alias_normalization_and_validation_are_source_shaped() {
 }
 
 #[test]
+fn normalize_involving_names_preserves_private_use_and_replaces_invalid_bytes() {
+    let mut job = Job {
+        schema_name: GoString::from("A\u{10ff80}Σ"),
+        table_name: GoString::from(b"T\xf0\x9f"),
+        ..Default::default()
+    };
+    job.normalize_involving_schema_info();
+    assert_eq!(job.schema_name, "a\u{10ff80}σ");
+    assert_eq!(job.table_name, "t\u{fffd}\u{fffd}");
+}
+
+#[test]
 fn finish_methods_keep_pointer_alias_and_panic_mutation_order() {
     let history = GoShared::new(HistoryInfo::default());
     let table = GoShared::new(TableInfo {

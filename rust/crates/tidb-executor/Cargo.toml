@@ -240,13 +240,13 @@ tidb-stats-handle-usage = { path = "../tidb-stats-handle-usage" }
 tidb-stats-handle-autoanalyze = { path = "../tidb-stats-handle-autoanalyze" }
 tidb-stats-handle-usage-indexusage = { path = "../tidb-stats-handle-usage-indexusage" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-util = { path = "../tidb-util" }
 tidb-vardef = { path = "../tidb-vardef" }
 tracing = "0.1"
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 # The integration tests build their tables with the test-only in-process
 # CREATE TABLE (`run_create_table_on`), which `test-util` exposes.
@@ -265,7 +265,6 @@ sha2 = { workspace = true }
 tempfile.workspace = true
 tokio-stream = { workspace = true, features = ["net"] }
 # The bench runs on the server's allocator (crates/tidb-server default feature).
-tikv-jemallocator = "0.7"
 
 [lints]
 workspace = true

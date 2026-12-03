@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Go pkg/table and pkg/table/tables for the TiDB Rust rewrite."
 
 [dependencies]
+smallvec.workspace = true
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-metrics = { path = "../tidb-metrics" }
 tracing = "0.1"
@@ -48,7 +49,6 @@ tidb-model = { path = "../tidb-model" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 flate2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -60,3 +60,6 @@ test-util = []
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

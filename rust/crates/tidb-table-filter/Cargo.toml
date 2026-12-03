@@ -11,11 +11,13 @@ description = "TiDB util/table-filter: Go pkg/util/table-filter (Rust rewrite)."
 workspace = true
 
 [dependencies]
+hashbrown.workspace = true
 tidb-go-regexp = { path = "../tidb-go-regexp" }
 tidb-mysql = { path = "../tidb-mysql" }
 regex.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 serde_json.workspace = true
 tidb-filter = { path = "../tidb-filter" }

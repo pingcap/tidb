@@ -236,6 +236,7 @@ impl ExecutorStore for FixtureDdl<'_> {
                     schema_version: write.schema_version,
                     created_id: write.created_id,
                     warnings,
+                    seq_num: 0,
                 };
                 // A statement of several jobs (a DROP list) answers all their
                 // writes, in order.

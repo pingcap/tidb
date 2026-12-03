@@ -1,6 +1,9 @@
 //! Go `pkg/keyspace/keyspace_test.go`. Separate executable to reset Go's once state.
 
 /// Go `TestSetKeyspaceNameInConf`.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 #[test]
 fn test_set_keyspace_name_in_conf() {
     tidb_config::config_tree::config::update_global(|config| {

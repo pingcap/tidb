@@ -101,13 +101,13 @@ fn statement_contexts_keep_one_session_memory_root() {
     assert!(Arc::ptr_eq(first.stmt_tracker(), second.stmt_tracker()));
 
     let retained = first.operator_tracker(917);
-    retained.consume(128);
+    let _ = retained.consume(128);
     assert_eq!(
         second.bytes_consumed(),
         128,
         "planning and execution account through the same active statement"
     );
-    retained.consume(-128);
+    let _ = retained.consume(-128);
     session.begin_statement_execution("SELECT 1").unwrap();
     let next = session.statement_context(false).statement_memory();
     assert!(first.is_finished());
@@ -145,7 +145,7 @@ fn statement_context_maps_session_arbitrator_variables_to_its_root_pool() {
         )
         .unwrap();
     let bypass = session.statement_context(true).statement_memory();
-    bypass.operator_tracker(11).consume(8);
+    let _ = bypass.operator_tracker(11).consume(8);
     assert_eq!(
         pool.pool().capacity(),
         0,

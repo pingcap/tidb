@@ -19,6 +19,10 @@
 //! optimized-version predicate; system-variable validation, session mutation,
 //! planner GA gates, and runtime join implementation remain separate consumers.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Go `HashJoinVersionLegacy`: hash join v1.

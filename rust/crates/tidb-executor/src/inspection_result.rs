@@ -25,9 +25,8 @@ use tidb_sqlescape::SqlArg;
 use crate::memtable_reader::{InspectionTableCache, TableSnapshot};
 use crate::DriverError;
 
-/// What Go's `mockMergeMockInspectionTables` failpoint reads from the
-/// statement's context.
-#[cfg(any(test, feature = "test-util"))]
+/// Go's `__mockInspectionTables` context value, which the
+/// `mockMergeMockInspectionTables` failpoint reads.
 pub mod mock {
     use super::{HashMap, TableSnapshot};
     use std::sync::{Mutex, PoisonError};
@@ -189,9 +188,10 @@ pub fn inspection_result_rows(
     #[allow(unused_mut)]
     let mut tables: HashMap<String, TableSnapshot> = HashMap::new();
     // Merge mock snapshots injected from failpoint for test purpose
-    #[cfg(any(test, feature = "test-util"))]
-    for (name, snap) in mock::inspection_tables().unwrap_or_default() {
-        tables.insert(name.to_lowercase(), snap);
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockMergeMockInspectionTables").is_some() {
+        for (name, snap) in mock::inspection_tables().unwrap_or_default() {
+            tables.insert(name.to_lowercase(), snap);
+        }
     }
     cache.set(Some(tables));
     let _release = Release(cache);

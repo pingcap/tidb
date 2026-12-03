@@ -156,7 +156,7 @@ impl std::error::Error for ElementError {}
 
 /// Go's `%q` verb over bytes, for the ASCII-or-escape range an element prefix
 /// can hold. (The general form, with UTF-8 and `\u` escapes, lives in
-/// `tidb_txnkv`'s `key_ranges`; an element prefix is five bytes copied out of
+/// `tidb_kv`'s `key_ranges`; an element prefix is five bytes copied out of
 /// a fixed table or zero-padded, so this covers it.)
 struct GoQuoted<'a>(&'a [u8]);
 

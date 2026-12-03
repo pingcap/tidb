@@ -201,3 +201,114 @@ fn test_reject_control_characters() {
     }
     assert!(parse(b"http://foo.com/ctl\x80").is_ok());
 }
+
+#[test]
+fn url_escaped_path_borrows_only_matching_hints() {
+    let mut url = crate::parse("https://example.invalid/a%2f%66").unwrap();
+    assert!(matches!(url.escaped_path_cow(), std::borrow::Cow::Borrowed(bytes)
+        if std::ptr::eq(bytes, url.raw_path.as_slice())));
+
+    url.path = b"/new path".to_vec();
+    assert_eq!(url.escaped_path_cow().as_ref(), b"/new%20path");
+    url.raw_path = b"/%0G".to_vec();
+    assert_eq!(url.string(), "https://example.invalid/new%20path");
+}
+
+#[test]
+fn redacted_url_keeps_escaped_components_and_masks_empty_password() {
+    let url = parse("https://user%40name:@example.invalid/a%2fb?x=y#f%20g").unwrap();
+    assert_eq!(
+        url.redacted(),
+        "https://user%40name:xxxxx@example.invalid/a%2fb?x=y#f%20g"
+    );
+    assert!(matches!(url.user.as_ref().unwrap().password(), ([], true)));
+
+    let url = parse("https://user%40name@example.invalid/a%2fb?x=y#f%20g").unwrap();
+    assert_eq!(url.redacted(), url.string());
+}
+
+#[test]
+fn parse_query_groups_decoded_keys_and_keeps_the_parameter_limit() {
+    let (values, error) = parse_query("name=first&%6Eame=with+space&name=third%2B");
+    assert_eq!(error, None);
+    assert_eq!(
+        values.0.get(b"name".as_slice()).unwrap(),
+        &[
+            b"first".to_vec(),
+            b"with space".to_vec(),
+            b"third+".to_vec()
+        ]
+    );
+
+    let mut query = format!("name=value{}", "&".repeat(9999));
+    let (values, error) = parse_query(&query);
+    assert_eq!(error, None);
+    assert_eq!(values.get("name"), b"value");
+
+    query.push('&');
+    let (values, error) = parse_query(&query);
+    assert!(values.0.is_empty());
+    assert_eq!(
+        error,
+        Some(Error::Other(
+            "number of URL query parameters exceeded limit".into()
+        ))
+    );
+}
+
+#[test]
+fn bulk_query_keeps_binary_keys_and_duplicate_value_order() {
+    for names in [
+        ["z", "a%00", "a", "%61", "a%00%00"],
+        [
+            "abcdefgh-z",
+            "abcdefgh%00",
+            "abcdefgh",
+            "%61bcdefgh",
+            "abcdefgh%00%00",
+        ],
+    ] {
+        let mut expected = Values::default();
+        let mut query = String::new();
+        for i in 0..250 {
+            let name = names[i % names.len()];
+            let value = i.to_string();
+            expected.add(query_unescape(name.as_bytes()).unwrap(), value.as_bytes());
+            query.push_str(&format!("{name}={value}&"));
+        }
+        query.push_str("bad=%xy&skip;this=one");
+        let (values, error) = parse_query(query);
+        assert_eq!(values, expected);
+        assert_eq!(
+            error,
+            Some(Error::Other("invalid semicolon separator in query".into()))
+        );
+    }
+}
+
+#[test]
+fn unescape_checks_triplets_across_blocks_in_source_order() {
+    for offset in 0..64 {
+        let mut encoded = b"%2B".to_vec();
+        encoded.resize(3 + offset, b'+');
+        encoded.extend_from_slice(b"%aF%00");
+        let mut query = vec![b'+'];
+        query.resize(1 + offset, b' ');
+        query.extend_from_slice(&[0xaf, 0]);
+        assert_eq!(query_unescape(&encoded).unwrap(), query);
+        let mut path = vec![b'+'; 1 + offset];
+        path.extend_from_slice(&[0xaf, 0]);
+        assert_eq!(path_unescape(&encoded).unwrap(), path);
+
+        for bad in [b"%".as_slice(), b"%0", b"%GG", b"%%2", b"%A%"] {
+            let mut input = encoded.clone();
+            input.extend_from_slice(bad);
+            if bad.len() == 3 {
+                input.extend_from_slice(b"%XX");
+                input.resize(input.len() + 40, b'a');
+            }
+            assert_eq!(query_unescape(&input), Err(Error::Escape(bad.to_vec())));
+            assert_eq!(path_unescape(&input), Err(Error::Escape(bad.to_vec())));
+        }
+    }
+}

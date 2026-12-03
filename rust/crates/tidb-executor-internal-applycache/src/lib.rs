@@ -16,50 +16,33 @@
 //! memory-budgeted cache that lets an Apply executor reuse a previously
 //! computed inner relation when the outer row repeats a correlated value.
 //!
-//! Every production symbol of `apply_cache.go` is here. `ApplyCache`
-//! ([`ApplyCache`]), `NewApplyCache` ([`ApplyCache::new`]), `applyCacheKVMem`
-//! ([`apply_cache_kv_mem`]), `Get` ([`ApplyCache::get`]), `Set`
-//! ([`ApplyCache::set`]), and the file-private `get`/`put`/`removeOldest`
-//! trio, which Rust folds into the single [`ApplyCache::lock`] critical
-//! section. `applyCacheKey` and its `Hash()` method are not a distinct type:
-//! they exist in Go only to satisfy `kvcache.Key`, whose `Hash()` returns the
-//! key bytes unchanged, so the byte slice *is* the key here. Both upstream
-//! tests are ported in `tidb_executor::tests_executor_internal_source`
-//! (`apply_cache_admits_values_and_evicts_oldest_entries`,
-//! `apply_cache_concurrent_get_and_set_is_safe`), and the live ApplyExec cache
-//! reuse is covered by `apply::tests`. This module's separate external test
-//! file was removed when it was narrowed to executor internals.
-//!
-//! The policy the source owns, reproduced exactly: charge each pair as
-//! `len(key) + value memory`; reject outright an item larger than the quota;
-//! otherwise evict oldest-first until the item fits, then store it. Note that
-//! Go re-charges a replaced key without refunding the old entry, which the
-//! Rust keeps.
+//! Every production symbol of `apply_cache.go` is here: `ApplyCache`,
+//! `NewApplyCache` ([`ApplyCache::new`]), `applyCacheKVMem`
+//! ([`apply_cache_kv_mem`]), `Get`, `Set`, `GetMemTracker`, and the
+//! file-private `get` / `put` / `removeOldest`, each of which takes the
+//! cache's lock alone, as Go's do. `applyCacheKey` and its `Hash()` are not a
+//! distinct type: they exist in Go only to satisfy `kvcache.Key`, whose
+//! `Hash()` returns the key bytes unchanged. Both upstream tests are ported in
+//! `tidb_executor::tests_executor_internal_source`.
 //!
 //! Narrowed dependencies:
 //!
-//! - `// boundary:` Go `pkg/sessionctx.Context`. `NewApplyCache` touches the
-//!   session for exactly one read — `GetSessionVars().MemQuotaApplyCache`,
-//!   the `tidb_mem_quota_apply_cache` sysvar — so [`ApplyCache::new`] takes
-//!   that quota as its only parameter instead of a session handle. It also
-//!   drops Go's always-nil `error` return.
-//! - `// boundary:` Go `pkg/util/memory.Tracker` and `GetMemTracker`. The Go
-//!   cache owns a tracker built with `memory.LabelForApplyCache` so Apply can
-//!   attach it to the session's tracker tree; `tidb-util`'s ported
-//!   `memory::Tracker` has no such label constant yet, so the retained-byte
-//!   count is a plain `i64` ([`ApplyCache::memory_consumed`]). Admission and
-//!   eviction read the same number the Go tracker would report, so the policy
-//!   is unaffected — only the reporting hookup is deferred.
-//!
-//! `tidb_kvcache`'s `SimpleLruCache` owns the generic LRU order (Go
-//! builds it with `mathutil.MaxUint` capacity precisely to disable its own
-//! memory control); this module owns Apply's retained-byte quota and the
-//! synchronization Go gets from `syncutil.Mutex`.
+//! - `// boundary:` Go `pkg/sessionctx.Context`. `NewApplyCache` reads only
+//!   `GetSessionVars().MemQuotaApplyCache`, so [`ApplyCache::new`] takes that
+//!   quota. Go's always-nil `error` returns are dropped; `Set`'s tracker
+//!   charge returns Go's `Consume` kill panic as [`KillStop`].
+//! - `// boundary:` Go `applyCacheKVMem` reads the value list's tracker; an
+//!   entry here keeps the bytes the caller charged it at `Set` (a cached list
+//!   is not appended to afterwards).
+
+#[cfg(test)]
+use tidb_jemalloc as _;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use tidb_kvcache::SimpleLruCache;
+use tidb_memory::{KillStop, Tracker, LABEL_FOR_APPLY_CACHE};
 
-/// Computes the source apply-cache memory charge for one key/value pair.
+/// Go `applyCacheKVMem`: the key bytes plus the value's memory.
 #[must_use]
 pub fn apply_cache_kv_mem(key: &[u8], value_memory: i64) -> i64 {
     key.len() as i64 + value_memory
@@ -70,96 +53,82 @@ struct CacheEntry<V> {
     memory: i64,
 }
 
-struct CacheState<V> {
-    memory_consumed: i64,
-    key_memory_consumed: i64,
-    entries: SimpleLruCache<Vec<u8>, CacheEntry<V>>,
-}
-
-/// Thread-safe bounded LRU cache whose admission and eviction are driven by
-/// retained bytes.
+/// Go `ApplyCache`: a bounded LRU cache whose admission and eviction follow
+/// its tracker's bytes against the quota.
 pub struct ApplyCache<V> {
-    memory_capacity: i64,
-    state: Mutex<CacheState<V>>,
+    /// Go `cache` under Go `lock` (`cache.Get/Put are not thread-safe`).
+    cache: Mutex<SimpleLruCache<Vec<u8>, CacheEntry<V>>>,
+    /// Go `memTracker`.
+    mem_tracker: Arc<Tracker>,
+    /// Go `memCapacity`.
+    mem_capacity: i64,
 }
 
 impl<V> ApplyCache<V> {
-    /// Creates an empty apply cache with the source memory quota.
+    /// Go `NewApplyCache`: the underlying LRU's own capacity is unbounded so
+    /// the quota alone controls memory.
     #[must_use]
-    pub fn new(memory_capacity: i64) -> Self {
+    pub fn new(mem_capacity: i64) -> Self {
         Self {
-            memory_capacity,
-            state: Mutex::new(CacheState {
-                memory_consumed: 0,
-                key_memory_consumed: 0,
-                entries: SimpleLruCache::new(usize::MAX),
-            }),
+            cache: Mutex::new(SimpleLruCache::new(usize::MAX)),
+            mem_tracker: Tracker::new(LABEL_FOR_APPLY_CACHE, -1),
+            mem_capacity,
         }
     }
 
-    /// Looks up a shared immutable value and marks it most recently used.
-    pub fn get(&self, key: &[u8]) -> Option<Arc<V>> {
-        let mut state = self.lock();
-        state.entries.get(key).map(|entry| Arc::clone(&entry.value))
+    fn lock(&self) -> MutexGuard<'_, SimpleLruCache<Vec<u8>, CacheEntry<V>>> {
+        self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Attempts to insert a value under the source memory-budget policy.
+    /// Go `put`.
+    fn put(&self, key: Vec<u8>, entry: CacheEntry<V>) {
+        self.lock().put(key, entry);
+    }
+
+    /// Go `removeOldest`.
+    fn remove_oldest(&self) -> Option<(Vec<u8>, CacheEntry<V>)> {
+        self.lock().remove_oldest()
+    }
+
+    /// Go `Get`: the cached value, marked most recently used.
+    pub fn get(&self, key: &[u8]) -> Option<Arc<V>> {
+        self.lock().get(key).map(|entry| Arc::clone(&entry.value))
+    }
+
+    /// Go `Set` over an owned value.
     ///
-    /// Returns `false` without mutation when the item itself exceeds the
-    /// quota. Otherwise, oldest entries are removed until the item fits;
-    /// `true` means the value is retained.
-    pub fn set(&self, key: impl Into<Vec<u8>>, value: V, value_memory: i64) -> bool {
+    /// # Errors
+    /// The tracker's kill (Go's `Consume` panic).
+    pub fn set(&self, key: impl Into<Vec<u8>>, value: V, value_memory: i64) -> Result<bool, KillStop> {
         self.set_shared(key, Arc::new(value), value_memory)
     }
 
-    /// Attempts to insert an already shared immutable value.
+    /// Go `Set`: ignores an item larger than the quota, else evicts the
+    /// oldest entries until it fits and stores it. Apply keeps iterating the
+    /// inner relation it caches, so the value is shared.
     ///
-    /// Apply executors keep iterating a newly computed inner relation while
-    /// the cache begins owning it. Sharing that one allocation avoids a
-    /// second full relation copy without exposing mutable cached state.
-    pub fn set_shared(
-        &self,
-        key: impl Into<Vec<u8>>,
-        value: Arc<V>,
-        value_memory: i64,
-    ) -> bool {
+    /// # Errors
+    /// The tracker's kill (Go's `Consume` panic).
+    pub fn set_shared(&self, key: impl Into<Vec<u8>>, value: Arc<V>, value_memory: i64) -> Result<bool, KillStop> {
         let key = key.into();
-        let memory = apply_cache_kv_mem(&key, value_memory);
-        if memory > self.memory_capacity {
-            return false;
+        let mem = apply_cache_kv_mem(&key, value_memory);
+        if mem > self.mem_capacity {
+            return Ok(false);
         }
-        let mut state = self.lock();
-
-        while memory + state.memory_consumed > self.memory_capacity {
-            let Some((evicted_key, evicted)) = state.entries.remove_oldest() else {
-                return false;
+        while mem + self.mem_tracker.bytes_consumed() > self.mem_capacity {
+            let Some((_, evicted)) = self.remove_oldest() else {
+                return Ok(false);
             };
-            state.memory_consumed -= evicted.memory;
-            state.key_memory_consumed -= evicted_key.len() as i64;
+            self.mem_tracker.consume(-evicted.memory)?;
         }
-
-        state.memory_consumed += memory;
-        if state.entries.get(&key).is_none() {
-            state.key_memory_consumed += key.len() as i64;
-        }
-        state.entries.put(key, CacheEntry { value, memory });
-        true
+        self.mem_tracker.consume(mem)?;
+        self.put(key, CacheEntry { value, memory: mem });
+        Ok(true)
     }
 
-    /// Returns the current memory charge.
+    /// Go `GetMemTracker`.
     #[must_use]
-    pub fn memory_consumed(&self) -> i64 {
-        self.lock().memory_consumed
-    }
-
-    /// Actual retained key bytes, when immutable values own separate trackers.
-    pub fn key_memory_consumed(&self) -> i64 {
-        self.lock().key_memory_consumed
-    }
-
-    fn lock(&self) -> MutexGuard<'_, CacheState<V>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    pub fn get_mem_tracker(&self) -> &Arc<Tracker> {
+        &self.mem_tracker
     }
 }

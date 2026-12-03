@@ -46,7 +46,7 @@ use tidb_proto::coprocessor;
 use tidb_proto::metapb;
 use tidb_proto::tipb;
 use tidb_tablecodec::table_key::RecordHandle;
-use tidb_txnkv::{CommonHandle, Handle, IntHandle};
+use tidb_kv::{CommonHandle, Handle, IntHandle};
 use tidb_unistore_dbreader::{
     DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult, ScanReq,
 };
@@ -131,10 +131,34 @@ impl ExecDetail {
 /// Go `buildAndRunMPPExecutor`'s `counts` and `ndvs`: per request range, the
 /// rows and distinct index values the scan read
 /// (`DAGRequest.collect_range_counts`).
+/// Go aliases the two slices between the builder and the scans on one
+/// goroutine; `Cell` slots are that plain shared memory.
 #[derive(Debug, Default)]
 pub(crate) struct RangeCounts {
-    pub(crate) counts: Vec<i64>,
-    pub(crate) ndvs: Vec<i64>,
+    pub(crate) counts: Box<[std::cell::Cell<i64>]>,
+    pub(crate) ndvs: Box<[std::cell::Cell<i64>]>,
+}
+
+impl RangeCounts {
+    pub(crate) fn new(ranges: usize) -> Self {
+        Self {
+            counts: (0..ranges).map(|_| std::cell::Cell::new(0)).collect(),
+            ndvs: (0..ranges).map(|_| std::cell::Cell::new(0)).collect(),
+        }
+    }
+
+    /// Go `counts[i] += rows; ndvs[i] += ndv`.
+    pub(crate) fn add(&self, range: usize, rows: i64, ndv: i64) {
+        self.counts[range].set(self.counts[range].get() + rows);
+        self.ndvs[range].set(self.ndvs[range].get() + ndv);
+    }
+
+    pub(crate) fn values(&self) -> (Vec<i64>, Vec<i64>) {
+        (
+            self.counts.iter().map(std::cell::Cell::get).collect(),
+            self.ndvs.iter().map(std::cell::Cell::get).collect(),
+        )
+    }
 }
 
 /// Go's `*coprocessor.KeyRange` the scans update for the paging protocol.
@@ -253,9 +277,9 @@ fn scan_range(
     desc: bool,
 ) -> Vec<KvPair> {
     let (start_key, end_key) = if desc {
-        (range.end.clone(), range.start.clone())
+        (range.end.to_vec(), range.start.to_vec())
     } else {
-        (range.start.clone(), range.end.clone())
+        (range.start.to_vec(), range.end.to_vec())
     };
     db_reader.scan(&ScanReq {
         start_key,
@@ -323,7 +347,7 @@ impl TableRowDecoder {
     /// Go `tablecodec.DecodeRowKey` + `ChunkDecoder.DecodeToChunk` (+ the
     /// physical table id): one row of the requested columns; `commit_ts` is
     /// the scanned version's (Go `DecodeToChunk(value, commitTS, ...)`).
-    fn decode_to_row(&self, key: &[u8], value: &[u8], commit_ts: u64) -> Result<Row, MppExecError> {
+    fn decode_to_row(&self, key: &[u8], value: Vec<u8>, commit_ts: u64) -> Result<Row, MppExecError> {
         let other = |message: String| MppExecError::Other(message);
         // Go `tablecodec.DecodeRowKey`: an int handle answers directly, a
         // common handle carries the clustered primary key's datums.
@@ -341,7 +365,7 @@ impl TableRowDecoder {
             }
             Err(err) => return Err(other(format!("invalid record key: {err:?}"))),
         };
-        let decoded = tidb_tablecodec::decode_table_row_to_map(
+        let decoded = tidb_tablecodec::decode_owned_table_row_to_map(
             value,
             &self.column_types,
             Some(&self.time_zone),
@@ -452,7 +476,7 @@ pub(crate) struct TableScanExec<'a> {
     kv_ranges: Vec<coprocessor::KeyRange>,
     start_ts: u64,
     db_reader: Box<dyn DbReader + 'a>,
-    counts: Option<Rc<RefCell<RangeCounts>>>,
+    counts: Option<Rc<RangeCounts>>,
     row_cnt: i64,
     decoder: TableRowDecoder,
     desc: bool,
@@ -480,7 +504,7 @@ impl<'a> TableScanExec<'a> {
         kv_ranges: Vec<coprocessor::KeyRange>,
         start_ts: u64,
         db_reader: Box<dyn DbReader + 'a>,
-        counts: Option<Rc<RefCell<RangeCounts>>>,
+        counts: Option<Rc<RangeCounts>>,
         decoder: TableRowDecoder,
         desc: bool,
         paging: Option<SharedPaging>,
@@ -514,11 +538,15 @@ impl<'a> TableScanExec<'a> {
 
     /// Go `tableScanExec.Process`'s decode half: the row joins `e.chk`.
     fn process(&mut self, pair_idx: usize) -> Result<Vec<u8>, MppExecError> {
-        let pair = &self.range_pairs[self.range_idx][pair_idx];
+        let pair = &mut self.range_pairs[self.range_idx][pair_idx];
         if let Some(error) = pair_error(pair) {
             return Err(error);
         }
-        let row = self.decoder.decode_to_row(&pair.key, &pair.value, pair.commit_ts)?;
+        let row = self.decoder.decode_to_row(
+            &pair.key,
+            std::mem::take(&mut pair.value),
+            pair.commit_ts,
+        )?;
         let key = pair.key.clone();
         self.chk.push(row);
         self.row_cnt += 1;
@@ -528,9 +556,7 @@ impl<'a> TableScanExec<'a> {
     /// The range loop's bookkeeping after one `Scan` returns.
     fn range_scanned(&mut self) {
         if let Some(counts) = &self.counts {
-            let mut counts = counts.borrow_mut();
-            counts.counts[self.range_idx] += self.row_cnt - self.old_cnt;
-            counts.ndvs[self.range_idx] += self.row_cnt - self.old_cnt;
+            counts.add(self.range_idx, self.row_cnt - self.old_cnt, self.row_cnt - self.old_cnt);
         }
     }
 
@@ -735,19 +761,19 @@ impl<'a> MppExec<'a> for TableScanExec<'a> {
                 let last = &self.kv_ranges[self.kv_ranges.len() - 1];
                 *paging.borrow_mut() = match (&result.last_processed_key, self.desc) {
                     (Some(key), true) => coprocessor::KeyRange {
-                        start: key.clone(),
+                        start: key.clone().into(),
                         ..coprocessor::KeyRange::default()
                     },
                     (None, true) => coprocessor::KeyRange {
-                        start: last.start.clone(),
+                        start: last.start.clone().into(),
                         ..coprocessor::KeyRange::default()
                     },
                     (Some(key), false) => coprocessor::KeyRange {
-                        end: key_next(key),
+                        end: key_next(key).into(),
                         ..coprocessor::KeyRange::default()
                     },
                     (None, false) => coprocessor::KeyRange {
-                        end: last.end.clone(),
+                        end: last.end.clone().into(),
                         ..coprocessor::KeyRange::default()
                     },
                 };
@@ -786,7 +812,7 @@ pub(crate) struct IndexScanExec<'a> {
     kv_ranges: Vec<coprocessor::KeyRange>,
     desc: bool,
     db_reader: &'a dyn DbReader,
-    counts: Option<Rc<RefCell<RangeCounts>>>,
+    counts: Option<Rc<RangeCounts>>,
     prev_vals: Vec<Vec<u8>>,
     row_cnt: i64,
     ndv_cnt: i64,
@@ -818,7 +844,7 @@ impl<'a> IndexScanExec<'a> {
         kv_ranges: Vec<coprocessor::KeyRange>,
         desc: bool,
         db_reader: &'a dyn DbReader,
-        counts: Option<Rc<RefCell<RangeCounts>>>,
+        counts: Option<Rc<RangeCounts>>,
         col_infos: Vec<tidb_rowcodec::ColumnInfo>,
         num_idx_cols: usize,
         hdl_status: tidb_tablecodec::HandleStatus,
@@ -864,8 +890,8 @@ impl<'a> IndexScanExec<'a> {
     }
 
     /// Go `indexScanExec.isNewVals`.
-    fn is_new_vals(&self, values: &[Vec<u8>]) -> bool {
-        (0..self.num_idx_cols).any(|i| self.prev_vals[i] != values[i])
+    fn is_new_vals(&self, values: &[std::borrow::Cow<'_, [u8]>]) -> bool {
+        (0..self.num_idx_cols).any(|i| self.prev_vals[i] != values[i].as_ref())
     }
 
     /// Go `indexScanExec.Process`.
@@ -875,7 +901,7 @@ impl<'a> IndexScanExec<'a> {
         let physical_key = key;
         let decoded_key = decode_index_keyspace_prefix(key).map_err(other)?;
         let key = decoded_key.as_ref();
-        let values = tidb_tablecodec::decode_index_kv(
+        let values = tidb_tablecodec::decode_index_kv_refs(
             true,
             key,
             value,
@@ -887,8 +913,9 @@ impl<'a> IndexScanExec<'a> {
         self.row_cnt += 1;
         if self.counts.is_some() && (self.prev_vals[0].is_empty() || self.is_new_vals(&values)) {
             self.ndv_cnt += 1;
-            for i in 0..self.num_idx_cols {
-                self.prev_vals[i].clone_from(&values[i]);
+            for (previous, value) in self.prev_vals.iter_mut().zip(&values[..self.num_idx_cols]) {
+                previous.clear();
+                previous.extend_from_slice(value);
             }
         }
         let mut row = Vec::with_capacity(self.num_columns);
@@ -941,12 +968,12 @@ impl<'a> IndexScanExec<'a> {
         let last = &self.kv_ranges[self.kv_ranges.len() - 1];
         if self.desc {
             coprocessor::KeyRange {
-                start: last.start.clone(),
+                start: last.start.clone().into(),
                 ..coprocessor::KeyRange::default()
             }
         } else {
             coprocessor::KeyRange {
-                end: last.end.clone(),
+                end: last.end.clone().into(),
                 ..coprocessor::KeyRange::default()
             }
         }
@@ -988,9 +1015,7 @@ impl<'a> MppExec<'a> for IndexScanExec<'a> {
                 }
             }
             if let Some(counts) = &self.counts {
-                let mut counts = counts.borrow_mut();
-                counts.counts[i] += self.row_cnt - old_cnt;
-                counts.ndvs[i] += self.ndv_cnt;
+                counts.add(i, self.row_cnt - old_cnt, self.ndv_cnt);
             }
             scanned?;
         }
@@ -1011,12 +1036,12 @@ impl<'a> MppExec<'a> for IndexScanExec<'a> {
                     self.paging_to_range_end()
                 } else if self.desc {
                     coprocessor::KeyRange {
-                        start: self.chunk_last_processed_keys[self.chk_idx - 1].clone(),
+                        start: self.chunk_last_processed_keys[self.chk_idx - 1].clone().into(),
                         ..coprocessor::KeyRange::default()
                     }
                 } else {
                     coprocessor::KeyRange {
-                        end: key_next(&self.chunk_last_processed_keys[self.chk_idx - 1]),
+                        end: key_next(&self.chunk_last_processed_keys[self.chk_idx - 1]).into(),
                         ..coprocessor::KeyRange::default()
                     }
                 };
@@ -1070,13 +1095,7 @@ pub(crate) type BuildTableScan<'a> = Box<
 /// The function a test sets through Go's
 /// `inject-index-lookup-handle-filter` call-failpoint: the handles it refuses
 /// are left to the client.
-#[cfg(any(test, feature = "failpoints"))]
 pub type HandleFilter = dyn Fn(&Handle) -> bool + Send + Sync;
-
-/// Go `failpoint.EnableCall(".../cophandler/inject-index-lookup-handle-filter", fn)`.
-#[cfg(any(test, feature = "failpoints"))]
-pub static INJECT_INDEX_LOOKUP_HANDLE_FILTER: std::sync::RwLock<Option<Arc<HandleFilter>>> =
-    std::sync::RwLock::new(None);
 
 /// Go `fetchTableScans`' `Handle`: a handle and its row's place in the
 /// index order.
@@ -1148,8 +1167,8 @@ impl<'a> IndexLookUpExec<'a> {
                 continue;
             }
             ranges.push(coprocessor::KeyRange {
-                start: cur.keys[range_start].clone(),
-                end: key_next(&cur.keys[i]),
+                start: cur.keys[range_start].clone().into(),
+                end: key_next(&cur.keys[i]).into(),
             });
             range_start = i + 1;
         }
@@ -1180,11 +1199,11 @@ impl<'a> IndexLookUpExec<'a> {
     fn fetch_table_scans(
         &mut self,
     ) -> Result<(Vec<TableScanExec<'a>>, Vec<usize>, Option<Chunk>), MppExecError> {
-        #[cfg(any(test, feature = "failpoints"))]
-        let handle_filter = INJECT_INDEX_LOOKUP_HANDLE_FILTER
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let mut handle_filter: Option<Arc<HandleFilter>> = None;
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/store/mockstore/unistore/cophandler/inject-index-lookup-handle-filter",
+            &mut handle_filter,
+        );
         let mut index_rows: Vec<Row> = Vec::with_capacity(DEFAULT_BATCH_SIZE);
         let mut sorted_handles = Vec::with_capacity(DEFAULT_BATCH_SIZE);
         while index_rows.len() < DEFAULT_BATCH_SIZE {
@@ -1214,7 +1233,6 @@ impl<'a> IndexLookUpExec<'a> {
         let mut counts = Vec::new();
         let mut cur = RegionHandles::default();
         for h in sorted_handles {
-            #[cfg(any(test, feature = "failpoints"))]
             if handle_filter.as_ref().is_some_and(|filter| !filter(&h.handle)) {
                 left_rows[h.index_order] = true;
                 continue;

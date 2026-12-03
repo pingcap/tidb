@@ -426,7 +426,7 @@ impl DataLockWaitsProvider for MockDataLockWaits {
 /// and a valid resource tag yields the lowercase SQL digest.
 #[test]
 fn data_lock_waits_reads_the_storage_provider_with_go_privilege_and_encoding() {
-    let mut tag = tidb_txnkv::ResourceGroupTagBuilder::new(None);
+    let mut tag = tidb_kv::ResourceGroupTagBuilder::new(None);
     tag.set_sql_digest(&[0xab, 0xcd]);
     let provider = std::sync::Arc::new(MockDataLockWaits(vec![DataLockWait {
         txn: 1,
@@ -1684,6 +1684,23 @@ fn transaction_observation_batch_summary_completion_visibility_and_physical_iden
         )));
 }
 
+/// Go `skipExtractor`: the memory table keeps every predicate, so the
+/// filter stays a Selection above the scan instead of the extractor's
+/// `table_schema:[...]`.
+#[test]
+fn skip_extractor_keeps_the_predicates_above_the_memory_table() {
+    let mut session = Session::new();
+    let sql = "explain select table_name from information_schema.tables where table_schema = 'test'";
+    let extracted = row_text(session.run(sql));
+    assert!(!extracted.iter().any(|row| row[0].contains("Selection")), "{extracted:?}");
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/planner/core/operator/logicalop/skipExtractor",
+        "return(true)",
+    );
+    let skipped = row_text(session.run(sql));
+    assert!(skipped.iter().any(|row| row[0].contains("Selection")), "{skipped:?}");
+}
+
 /// Go's `buildDataSource` makes a virtual table a `LogicalMemTable` in every
 /// scope, so a stored table filtered by a subquery over
 /// `information_schema` reads the memory table there too, and the memory
@@ -1757,6 +1774,8 @@ fn a_metric_table_reads_prometheus_once_per_quantile_like_go() {
     use tidb_executor::metrics_reader::{mock, SampleStream};
     let naive = chrono::NaiveDateTime::parse_from_str("2019-12-23 20:11:35", "%Y-%m-%d %H:%M:%S").unwrap();
     let tt = chrono::Local.from_local_datetime(&naive).unwrap();
+    let _prom_data =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockMetricsPromData", "return");
     mock::set_metrics_prom_data(Some(vec![SampleStream {
         metric: [("instance".to_owned(), "127.0.0.1:10080".to_owned())].into(),
         values: vec![(tt.timestamp_millis(), 0.1)],
@@ -1789,6 +1808,8 @@ fn a_metric_table_reads_prometheus_once_per_quantile_like_go() {
     );
     assert_eq!(query("select value, instance from up where job='tidb'"), ["0.1 127.0.0.1:10080"]);
     // Go's `mockMetricsTableData`: the named table's rows as they are.
+    let _table_data =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockMetricsTableData", "return");
     mock::set_metrics_table_data(Some(
         [(
             "up".to_owned(),
@@ -2279,9 +2300,10 @@ fn table_sizes_are_estimated_over_the_statements_pinned_schema() {
         fn load_table_row_stats(
             &self,
             physical_ids: &[i64],
-        ) -> Result<tidb_stats_handle_cache::table_size_stats::TableRowStatsSnapshot, String> {
+            _need_col_length: bool,
+        ) -> Result<tidb_stats_handle_storage::table_size_stats::TableRowStatsSnapshot, String> {
             self.requested.lock().unwrap().push(physical_ids.to_vec());
-            Ok(tidb_stats_handle_cache::table_size_stats::TableRowStatsSnapshot {
+            Ok(tidb_stats_handle_storage::table_size_stats::TableRowStatsSnapshot {
                 table_rows: self.rows.clone(),
                 column_lengths: Default::default(),
             })

@@ -152,8 +152,8 @@ macro_rules! count_distinct {
         partial_result: $pr:ident,
         size: $size:expr,
         new_set: $new_set:expr,
-        key: |$this:ident, $sctx:ident, $row:ident| $key:expr,
-        extra: |$k:ident| $extra:expr,
+        $(key: |$this:ident, $sctx:ident, $row:ident| $key:expr,
+        extra: |$k:ident| $extra:expr,)?
         merge_extra: $merge_extra:expr,
         partial: $partial_name:ident,
         original: $original_name:ident $(,)?
@@ -172,7 +172,7 @@ macro_rules! count_distinct {
                 partial::<$pr>(pr).val_set = $new_set.0;
             }
 
-            fn update_partial_result(
+            $(fn update_partial_result(
                 &self,
                 sctx: &AggFuncUpdateContext,
                 rows_in_group: &[Row<'_>],
@@ -192,7 +192,7 @@ macro_rules! count_distinct {
                     mem_delta += DistinctSet::insert(&mut p.val_set, $k) + extra;
                 }
                 Ok(mem_delta)
-            }
+            })?
 
             fn append_final_result_2_chunk(&self, pr: &mut PartialResult, chk: &mut Chunk) {
                 let p = partial::<$pr>(pr);
@@ -373,23 +373,52 @@ count_distinct! {
     partial_result: PartialResult4CountDistinctString,
     size: DEF_PARTIAL_RESULT_4_COUNT_DISTINCT_STRING_SIZE,
     new_set: string_set(),
-    key: |this, sctx, row| {
-        // Go `collator.Key(input)` with the argument's collation.
-        let collation = crate::aggfuncs::expr_collation(&this.0.base.args[0]);
-        match this.0.eval(sctx, 0, row)? {
-            Datum::Null => Ok::<_, ExecError>(None),
-            Datum::String(text) => Ok(Some(GoString::from(collation.key(text.bytes())))),
-            Datum::Bytes(bytes) => Ok(Some(GoString::from(collation.key(&bytes)))),
-            // Go `EvalString` of any other string-class value: its text.
-            other => Ok(Some(GoString::from(
-                collation.key(&crate::aggfuncs::group_concat_bytes(&other)?),
-            ))),
-        }
-    },
-    extra: |key| key.len() as i64,
     merge_extra: true,
     partial: CountPartialWithDistinct4String,
     original: CountOriginalWithDistinct4String,
+}
+
+impl BaseCountDistinct4String {
+    fn update_partial_result(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
+        let set = &mut partial::<PartialResult4CountDistinctString>(pr).val_set;
+        let arg = &self.0.base.args[0];
+        let collation = crate::aggfuncs::expr_collation(arg);
+        let column = tidb_expr::scalar_function::string_column(arg).map(|(index, _)| index);
+        let mut delta = 0;
+        for &row in rows_in_group {
+            let datum;
+            let text;
+            let bytes = if let Some(bytes) = column.and_then(|index| row.try_borrow_var_bytes(index)) {
+                bytes
+            } else {
+                datum = self.0.eval(sctx, 0, row)?;
+                match &datum {
+                    Datum::Null => continue,
+                    Datum::String(value) => value.bytes(),
+                    Datum::Bytes(value) => value.as_slice(),
+                    other => {
+                        text = crate::aggfuncs::group_concat_bytes(other)?;
+                        &text
+                    }
+                }
+            };
+            let key = collation.immutable_key(bytes);
+            if !set.contains_bytes(&key) {
+                let size = key.len() as i64;
+                let stored = match key {
+                    std::borrow::Cow::Borrowed(bytes) => GoString::from(bytes),
+                    std::borrow::Cow::Owned(bytes) => GoString::from(bytes),
+                };
+                delta += set.insert(stored) + size;
+            }
+        }
+        Ok(delta)
+    }
 }
 
 count_distinct! {

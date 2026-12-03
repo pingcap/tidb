@@ -10,7 +10,7 @@ use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_ddl_build::session_pool::DdlSessionPool;
 use tidb_infoschema::cluster_catalog::{MetaPairs, MetaSnapshot};
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
-use tidb_txnkv::transaction::BufferMutation;
+use tidb_kv::transaction::BufferMutation;
 
 /// Go `testkit.CreateMockStore`: a recorded planner fixture's store and real
 /// DDL sessions. The caller still controls when to apply the returned writes.
@@ -46,7 +46,7 @@ impl RecordedDdlSession {
         // Recorded timestamps may predate today's TSO. Seed a committed
         // version before every fixture step instead of moving its timestamps.
         if !before.is_empty() {
-            let mut handler = stack.handler.lock().unwrap();
+            let handler = &stack.handler;
             handler
                 .store
                 .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
@@ -102,12 +102,20 @@ impl RecordedDdlSession {
             DdlStepWorker {
                 sess_pool: self.pool.clone(),
                 step_buffer: self.buffer.clone(),
+                step_start: Default::default(),
                 step_sql: Default::default(),
                 store: None,
                 region_store: None,
                 auto_ids: None,
                 start_mode: tidb_ddl::StartMode::Normal,
                 step_ctx: Default::default(),
+                // Go `jobContext.schemaVersionManager` over the session's
+                // store: a generated version lands in the store the
+                // recording diffs.
+                schema_ver: std::sync::Arc::new(tidb_ddl::SchemaVersionManager::new(std::sync::Arc::new(
+                    tidb_store_driver_txn::meta_txn::MetaStore::new(std::sync::Arc::new(self.opener.clone()), Duration::from_secs(20)),
+                ))),
+                seq_allocator: Default::default(),
                 advisory_locks: Default::default(),
             },
         ))

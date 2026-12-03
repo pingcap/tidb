@@ -306,14 +306,19 @@ impl ProbeWorkerV2 {
                         break;
                     }
                     let mut chunk = restored_chunk.take().expect("restored input buffer");
+                    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
                     disk.fill_chunk(index, &mut chunk)
                         .map_err(|error| ExecError::SpillFailed(error.to_string()))?;
+                    crate::trigger_intest(2)?;
                     index += 1;
                     chunk
                 } else {
-                    let Some(chunk) = self.receive(&self.input, memory, killed)? else {
+                    let received = self.receive(&self.input, memory, killed)?;
+                    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+                    let Some(chunk) = received else {
                         break;
                     };
+                    crate::trigger_intest(2)?;
                     chunk
                 };
                 // Go `processOneProbeChunk`: its time less the time spent
@@ -328,6 +333,7 @@ impl ProbeWorkerV2 {
                 while !probe.is_current_chunk_probe_done() {
                     self.checkpoint(memory)?;
                     probe.probe(&mut output, memory.sql_killer())?;
+                    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/processOneProbeChunkPanic");
                     if output.is_full() {
                         let wait_started = std::time::Instant::now();
                         self.publish(output, memory, killed)?;
@@ -391,6 +397,7 @@ impl ProbeWorkerV2 {
             while !probe.is_scan_row_table_done() {
                 self.checkpoint(memory)?;
                 probe.scan_row_table(&mut output, memory.sql_killer())?;
+                crate::trigger_intest(4)?;
                 if output.is_full() {
                     self.publish(output, memory, killed)?;
                     output = self.new_result(memory, killed)?;

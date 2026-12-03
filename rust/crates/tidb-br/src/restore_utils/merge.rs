@@ -15,13 +15,15 @@
 //! Go `br/pkg/restore/utils/merge.go`: fuses a backup's many small file ranges
 //! into region-sized ranges before restore splits regions.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::sync::Arc;
 
 use super::misc::{DEFAULT_CF_NAME, WRITE_CF_NAME};
-use super::rewrite_rule::{rewrite_range, RestoreError, RestoreErrorKind, RewriteRules};
+use super::rewrite_rule::{rewrite_range_bounds, RestoreError, RestoreErrorKind, RewriteRules};
 use super::File;
-use crate::rtree::{Range, RangeStats, RangeStatsTree};
+use crate::rtree::rtree::merge_sorted_ranges;
+use crate::rtree::{Range, RangeStats};
 
 /// Go `utils.MergeRangesStat`: statistics for `MergeAndRewriteFileRanges`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,30 +85,42 @@ pub fn merge_and_rewrite_file_ranges(
     let mut write_cf_file = 0usize;
     let mut default_cf_file = 0usize;
 
-    // Go uses a `map[string][]*File`; a `BTreeMap` only makes the iteration
-    // order deterministic, which the result does not otherwise depend on.
-    let mut files_map: BTreeMap<Vec<u8>, Vec<Arc<File>>> = BTreeMap::new();
+    // Group files in input order within each start key. Without rewrite rules
+    // the sorted map already supplies the order needed for merging.
+    let mut files_map: BTreeMap<&[u8], RangeStats> = BTreeMap::new();
     for file in files {
-        let entry = files_map.entry(file.start_key.clone()).or_default();
-        entry.push(file.clone());
-
-        // Assert that it has the same end key.
-        assert!(
-            entry[0].end_key == file.end_key,
-            "there are two files having the same start key, but different end key: \
-             start key {:?}, file 1 end key {:?}, file 2 end key {:?}",
-            file.start_key,
-            file.end_key,
-            entry[0].end_key
-        );
+        let group = files_map
+            .entry(&file.start_key)
+            .or_insert_with(|| RangeStats {
+                range: Range::new(file.start_key.clone(), file.end_key.clone()),
+                size: 0,
+                count: 0,
+            });
+        if group.end_key() != file.end_key {
+            // Go `logutil.Key`: the keys go through `redact.Key`.
+            let key = |name, key: &[u8]| {
+                tidb_log::Field::new(name, tidb_log::Value::Str(tidb_redact::key_owned(key)))
+            };
+            tidb_log::panic(
+                "there are two files having the same start key, but different end key",
+                &[
+                    key("start key", &file.start_key),
+                    key("file 1 end key", &file.end_key),
+                    key("file 2 end key", group.end_key()),
+                ],
+            );
+        }
+        group.range.files.push(Arc::clone(file));
+        group.size = group.size.wrapping_add(file.total_bytes);
+        group.count = group.count.wrapping_add(file.total_kvs);
         // All default-CF files are skipped because their ranges do not overlap.
         if file.cf == WRITE_CF_NAME || file.name.contains(WRITE_CF_NAME) {
             write_cf_file += 1;
         } else if file.cf == DEFAULT_CF_NAME || file.name.contains(DEFAULT_CF_NAME) {
             default_cf_file += 1;
         }
-        total_bytes += file.total_bytes;
-        total_kvs += file.total_kvs;
+        total_bytes = total_bytes.wrapping_add(file.total_bytes);
+        total_kvs = total_kvs.wrapping_add(file.total_kvs);
     }
     if write_cf_file == 0 && default_cf_file == 0 {
         return Err(RestoreError::annotate(
@@ -118,40 +132,41 @@ pub fn merge_and_rewrite_file_ranges(
     // RawKV does not have data in the write CF.
     let total_regions = default_cf_file.max(write_cf_file);
 
-    // Check whether the files overlap.
-    let mut range_tree: RangeStatsTree = RangeStatsTree::new();
-    for grouped in files_map.values() {
-        let mut range_size = 0u64;
-        let mut range_count = 0u64;
-        for f in grouped {
-            range_size += f.total_bytes;
-            range_count += f.total_kvs;
+    let groups = files_map.into_values();
+    let sorted_ranges = if let Some(rules) = rewrite_rules {
+        // Rewriting can reorder ranges or map distinct start keys onto the same key.
+        let mut rewritten: BTreeMap<Vec<u8>, RangeStats> = BTreeMap::new();
+        for mut group in groups {
+            rewrite_range_bounds(&mut group.range, rules).map_err(|_| {
+                RestoreError::annotate(
+                    RestoreErrorKind::InvalidRange,
+                    format!("unable to rewrite range files {:+?}", group.files()),
+                )
+            })?;
+            match rewritten.entry(group.start_key().to_vec()) {
+                Entry::Occupied(previous) => {
+                    return Err(RestoreError::annotate(
+                        RestoreErrorKind::InvalidRange,
+                        format!(
+                            "duplicate range {:?} files {:+?}",
+                            previous.get().range.key_range,
+                            group.files()
+                        ),
+                    ));
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(group);
+                }
+            }
         }
-        let rg = Range::with_files(
-            grouped[0].start_key.clone(),
-            grouped[0].end_key.clone(),
-            grouped.clone(),
-        );
-        // Rewrite the range for the split, so that `splitRanges` no longer has
-        // to handle rewrite rules.
-        let tmp_rng = rewrite_range(rg, rewrite_rules).map_err(|_| {
-            RestoreError::annotate(
-                RestoreErrorKind::InvalidRange,
-                format!("unable to rewrite range files {grouped:+?}"),
-            )
-        })?;
-        if let Some(out) = range_tree.insert_range(&tmp_rng, range_size, range_count) {
-            return Err(RestoreError::annotate(
-                RestoreErrorKind::InvalidRange,
-                format!(
-                    "duplicate range {:?} files {grouped:+?}",
-                    out.range.key_range
-                ),
-            ));
-        }
-    }
-
-    let sorted_ranges = range_tree.merged_ranges(split_size_bytes, split_key_count);
+        merge_sorted_ranges(
+            rewritten.into_values().map(Cow::Owned),
+            split_size_bytes,
+            split_key_count,
+        )
+    } else {
+        merge_sorted_ranges(groups.map(Cow::Owned), split_size_bytes, split_key_count)
+    };
     let total_regions_u64 = u64::try_from(total_regions).expect("region count fits");
     let merged_len = u64::try_from(sorted_ranges.len()).expect("range count fits");
     let region_bytes_avg = total_bytes / total_regions_u64;
@@ -187,6 +202,35 @@ mod tests {
     use tidb_tablecodec::table_key::encode_row_key;
 
     use super::*;
+
+    /// Go master d880d7fabe5: `MergeAndRewriteFileRanges`' `log.Panic` for
+    /// two files with one start key carries the keys as `logutil.Key`
+    /// fields, through `redact.Key`, and its panic message names no key.
+    #[test]
+    fn conflicting_end_keys_panic_without_the_keys() {
+        use tidb_proto::backup::File as BackupFile;
+        let file = |end: u8| {
+            Arc::new(BackupFile {
+                name: "1_write.sst".into(),
+                start_key: vec![0x74, 0x11, 0x22],
+                end_key: vec![0x74, 0x11, 0x22, end],
+                cf: "write".into(),
+                ..Default::default()
+            })
+        };
+        let files = [file(0x33), file(0x44)];
+        let panic = std::panic::catch_unwind(|| merge_and_rewrite_file_ranges(&files, None, 0, 0)).unwrap_err();
+        let message = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+            .unwrap();
+        assert!(
+            message.starts_with("there are two files having the same start key, but different end key"),
+            "{message}"
+        );
+        assert!(!message.contains("741122") && !message.contains("116, 17, 34"), "{message}");
+    }
 
     #[test]
     fn merged_ranges_preserve_complete_shared_backup_files() {

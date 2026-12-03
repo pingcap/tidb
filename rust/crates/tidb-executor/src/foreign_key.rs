@@ -79,7 +79,7 @@ use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};
 use tidb_planner_core_base::PlanIdAllocator;
 use tidb_planner_core_operator_physicalop::{FkTriggerKind, FkTriggerNode, PhysicalPlan};
 use tidb_table::tables::{TableCommon, TableHandle};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 /// Go `maxForeignKeyCascadeDepth`: the deepest a cascade may recurse before
 /// Go raises `ErrForeignKeyCascadeDepthExceeded` (3008).
@@ -597,7 +597,11 @@ impl FKCheckExec {
             ctx.txn_temporary_tables(),
             self.to_be_locked_keys.clone(),
         );
-        let locked = store.do_lock_keys(&keys, wait);
+        let locked = store.stmt_for_update_ts().and_then(|for_update_ts| {
+            let kv_context = ctx.statement_kv_context();
+            let mut lock_ctx = crate::select_lock::new_lock_ctx(for_update_ts, kv_context.as_ref(), wait, false);
+            store.lock_keys(&mut lock_ctx, &keys)
+        });
         if let Some(stats) = &mut self.stats {
             stats.lock = start.elapsed().saturating_sub(stats.check);
         }
@@ -649,7 +653,7 @@ impl FKCheckExec {
             };
         }
         let handle_bytes = encode_key(vals, tbl.use_new_collation(), ctx)?;
-        tidb_txnkv::CommonHandle::new(handle_bytes.clone()).map_err(|error| {
+        tidb_kv::CommonHandle::new(handle_bytes.clone()).map_err(|error| {
             DriverError::unsupported(format!("foreign key common handle is invalid: {error:?}"))
         })?;
         Ok(TableHandle::Common(handle_bytes))
@@ -1088,7 +1092,7 @@ pub(crate) fn gen_cascade_delete_ast(
 ) -> tidb_ast::DeleteStmt {
     tidb_ast::DeleteStmt {
         with: None,
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: tidb_ast::StatementPriority::default(),
         quick: false,
         ignore: false,
@@ -1133,7 +1137,7 @@ pub(crate) fn gen_cascade_update_ast(
         .collect();
     tidb_ast::UpdateStmt {
         with: None,
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: tidb_ast::StatementPriority::default(),
         ignore: false,
         kind: tidb_ast::UpdateKind::Single(gen_table_refs_ast(schema, table, idx)),
@@ -1305,7 +1309,15 @@ fn handle_foreign_key_cascade(
             let planned = crate::driver::optimize_for_foreign_key_cascade(&crate::driver::planner_bridge::driver_hooks(catalog), &stmt, catalog, ctx, plan_ids);
             ctx.set_plans_fk_cascade(false);
             let mut plan = Box::new(planned?);
-            let sub = crate::driver::run_fk_cascade(&stmt, &mut plan, catalog, ctx)?;
+            let mut sub = crate::driver::run_fk_cascade(&stmt, &mut plan, catalog, ctx);
+            // Go: after the cascade executor's `Next`.
+            if sub.is_ok()
+                && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/handleForeignKeyCascadeError")
+                    .is_some_and(|val| val.bool())
+            {
+                sub = Err(DriverError::from(crate::ExecError::internal("handleForeignKeyCascadeError")));
+            }
+            let sub = sub?;
             let PhysicalPlan::Dml(root) = &mut *plan else {
                 unreachable!("a cascade statement plans a DML root");
             };

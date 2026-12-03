@@ -11,3 +11,6 @@ description = "TiDB util/table-rule-selector: Go pkg/util/table-rule-selector (R
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

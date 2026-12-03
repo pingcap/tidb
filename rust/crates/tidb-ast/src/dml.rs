@@ -86,7 +86,7 @@ impl StatementPriority {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertStmt {
     /// Optimizer hints immediately after `INSERT` or `REPLACE`.
-    pub hints: Vec<Hint>,
+    pub hints: crate::HintList,
     /// Optional MySQL priority modifier.
     pub priority: StatementPriority,
     /// Whether `IGNORE` was specified: a row that conflicts with an existing
@@ -386,7 +386,7 @@ pub struct UpdateStmt {
     /// whole statement.
     pub with: Option<WithClause>,
     /// Optimizer hints immediately after `UPDATE`.
-    pub hints: Vec<Hint>,
+    pub hints: crate::HintList,
     /// Optional MySQL priority modifier.
     pub priority: StatementPriority,
     /// Whether `UPDATE IGNORE` was written — a row whose update would raise
@@ -478,7 +478,7 @@ pub struct DeleteStmt {
     /// whole statement.
     pub with: Option<WithClause>,
     /// Optimizer hints immediately after `DELETE`.
-    pub hints: Vec<Hint>,
+    pub hints: crate::HintList,
     /// Optional MySQL priority modifier.
     pub priority: StatementPriority,
     /// Whether `QUICK` was written.

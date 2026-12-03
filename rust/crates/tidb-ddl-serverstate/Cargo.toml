@@ -16,7 +16,7 @@ failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints"]
 
 [dependencies]
 tidb-ddl-util = { path = "../tidb-ddl-util" }
-tidb-timeutil = { path = "../tidb-timeutil" }
+tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
 prometheus = { version = "0.14", default-features = false }
 tidb-metrics = { path = "../tidb-metrics" }
@@ -26,3 +26,6 @@ tidb-log = { path = "../tidb-log" }
 tidb-ddl-logutil = { path = "../tidb-ddl-logutil" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-model = { path = "../tidb-model" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

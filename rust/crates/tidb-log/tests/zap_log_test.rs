@@ -8,6 +8,9 @@
 
 //! Transcreation of pinned `zap_log_test.go`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

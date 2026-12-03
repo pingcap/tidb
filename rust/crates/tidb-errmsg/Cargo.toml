@@ -13,3 +13,6 @@ tidb-config = { path = "../tidb-config" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

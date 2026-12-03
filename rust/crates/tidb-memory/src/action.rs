@@ -15,7 +15,9 @@
 //! Transcreation of Go `pkg/util/memory/action.go`.
 
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock};
+
+use parking_lot::{Mutex, MutexGuard};
 
 use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
@@ -25,7 +27,7 @@ use super::Tracker;
 use tidb_sqlkiller::{KillSignal, SqlKiller};
 
 fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 /// A shared action handle (Go's `ActionOnExceed` interface value).

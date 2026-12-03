@@ -43,6 +43,10 @@
 //! Ordinary executor timing and row counts use the statement's Go-compatible
 //! `RuntimeStatsColl` when execution-info collection is enabled.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod executor_errors;
 pub mod multi_keyspace;
 mod expression_codec_fn;
@@ -177,6 +181,7 @@ mod tests_table_part2_source;
 pub mod range_group_merge;
 pub mod union_all;
 pub mod slow_query;
+pub mod slow_query_cache;
 pub use partition_routing::{PartitionKind, PartitionExpr, RangeBound};
 pub mod expand;
 pub mod projection;
@@ -234,7 +239,7 @@ pub use explain::{brief_binary_plan, calculate_plan_digest, gen_brief_plan, reco
 use tidb_sessionctx::explain_format::ExplainFormat;
 pub use kv_table::{KvTableReader, RowDecodeContextExt};
 
-/// Go `sctx.Txn()`: the store the statement's session reads and writes
+/// An adapter over `txn_store`: Go `sctx.Txn()`: the store the statement's session reads and writes
 /// through. Every statement runs over one -- a session's transaction, or a
 /// test's fixture store.
 ///
@@ -308,7 +313,7 @@ use tidb_variable::session_vars::DdlReorgVars;
 use tidb_variable::MdlRelatedTableRecorder;
 use tidb_kv::keys_read::KeysReadBudget;
 pub use table_dual::TableDualExec;
-use tidb_txnkv::ReplicaReadType;
+use tidb_kv::ReplicaReadType;
 /// The level a statement warning carries -- Go's three `contextutil` levels,
 /// re-exported so the session can read the one a `StmtContext` recorded
 /// without depending on `tidb-distsql` directly.

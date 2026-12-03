@@ -187,7 +187,7 @@ impl Session {
         states.prepared_stmt_id = self.vars.prepared_statement_id;
         states.status = if self.is_autocommit() { 2 } else { 0 };
         states.current_db = self.vars.current_db.clone();
-        states.last_txn_info = self.vars.last_txn_info.clone();
+        states.last_txn_info = self.vars.last_txn_info.get();
         if self.vars.last_query_info.start_ts != 0 {
             states.last_query_info = Some(self.vars.last_query_info.clone());
         }
@@ -244,8 +244,8 @@ impl Session {
         // A session with no user has no token. A failure to sign is only
         // logged: a deployment may want session states (traffic replay)
         // without the signing certificate a migration needs.
-        let token = self.vars.login_user.as_ref().and_then(|_| {
-            tidb_sessionstates::create_session_token(&self.process_list_user())
+        let token = self.authenticated_identity().and_then(|(auth_username, auth_hostname)| {
+            tidb_sessionstates::create_session_token(auth_username, auth_hostname)
                 .map_err(|error| {
                     tidb_log::warn(
                         "create session token failed",
@@ -397,7 +397,7 @@ impl Session {
         self.vars.restore_autocommit_status(states.status);
         self.vars.prepared_statement_id = states.prepared_stmt_id;
         self.vars.current_db = states.current_db;
-        self.vars.last_txn_info = states.last_txn_info;
+        self.vars.last_txn_info.set(states.last_txn_info);
         if let Some(info) = states.last_query_info {
             self.vars.last_query_info = info;
         }

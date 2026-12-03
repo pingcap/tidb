@@ -135,6 +135,11 @@ pub fn request_load_stats(
 ) -> Result<(), PlanError> {
     use tidb_stats_handle::catalog_statistics::CatalogStatistics as _;
     use tidb_stats_handle::stmt_ctx::StatsStmtCtx as _;
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/core/rule/assertSyncWaitFailed").is_some_and(|val| val.bool())
+        && sync_wait != 1
+    {
+        panic!("syncWait should be 1(ms)");
+    }
     let timeout = std::time::Duration::from_millis(sync_wait);
     // Go `statsSyncLoad.SendLoadRequests`: `removeHistLoadedColumns`, then
     // one singleflight request per remaining item.

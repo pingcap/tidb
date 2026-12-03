@@ -17,10 +17,13 @@ tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 tidb-stats-handle-storage = { path = "../tidb-stats-handle-storage" }
 tidb-table = { path = "../tidb-table" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-syssession = { path = "../tidb-syssession" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-model = { path = "../tidb-model" }
 tidb-stats-handle-usage-indexusage = { path = "../tidb-stats-handle-usage-indexusage" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -117,7 +117,7 @@ impl StmtEventInfo for StatementEventInfo {
     }
 }
 impl Session {
-    /// Go `session.Close` before replacing a connection's session.
+    /// An adapter over `close`: Go `session.Close` before replacing a connection's session.
     pub fn close_for_reset(&mut self) {
         self.node_conn().close();
         self.process.take();
@@ -146,6 +146,16 @@ impl Session {
             current_user: false,
         })
     }
+    /// Go `SessionVars.User.String()`: the matched account when there is
+    /// one, else the login; empty for a session with no user.
+    pub fn session_user_for_log(&self) -> String {
+        match self.extension_user() {
+            Some(user) if !user.auth_username.is_empty() => format!("{}@{}", user.auth_username, user.auth_hostname),
+            Some(user) => format!("{}@{}", user.username, user.hostname),
+            None => String::new(),
+        }
+    }
+
     /// Go `clientConn.onExtensionConnEvent`'s session fields.
     pub fn extension_connection_event_info(&self) -> Option<ConnEventInfo> {
         Some(ConnEventInfo {
@@ -280,9 +290,9 @@ impl Session {
             }
             let mut text = tidb_parser::normalize(sql, self.redact_mode());
             if self.redact_log_mode() != "ON" && !params.is_empty() {
-                text.push_str(&tidb_redact::string(
+                text.push_str(&tidb_redact::string_cow(
                     &self.redact_log_mode(),
-                    &format!(
+                    format!(
                         " [arguments: {}]",
                         tidb_datatype::datums_to_str_no_err_smart(&params)
                     ),

@@ -78,22 +78,22 @@ pub enum AdminCheckError {
 }
 
 /// Go `kv.Handle` as an inconsistency report names it.
-pub(crate) fn table_handle_of(handle: &tidb_txnkv::Handle) -> TableHandle {
+pub(crate) fn table_handle_of(handle: &tidb_kv::Handle) -> TableHandle {
     match handle {
-        tidb_txnkv::Handle::Int(handle) => TableHandle::Int(handle.value()),
-        tidb_txnkv::Handle::Common(handle) => TableHandle::Common(handle.encoded().to_vec()),
-        tidb_txnkv::Handle::Partition(handle) => table_handle_of(handle.inner()),
+        tidb_kv::Handle::Int(handle) => TableHandle::Int(handle.value()),
+        tidb_kv::Handle::Common(handle) => TableHandle::Common(handle.encoded().to_vec()),
+        tidb_kv::Handle::Partition(handle) => table_handle_of(handle.inner()),
     }
 }
 
 /// Go `kv.Handle` of a row handle the table layer names; a clustered
 /// handle that does not decode is the corruption Go's `NewCommonHandle`
 /// refuses.
-pub(crate) fn kv_handle_of(handle: &TableHandle) -> Result<tidb_txnkv::Handle, AdminCheckError> {
+pub(crate) fn kv_handle_of(handle: &TableHandle) -> Result<tidb_kv::Handle, AdminCheckError> {
     Ok(match handle {
-        TableHandle::Int(value) => tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(*value)),
-        TableHandle::Common(bytes) => tidb_txnkv::Handle::Common(
-            tidb_txnkv::CommonHandle::new(bytes.clone()).map_err(|error| AdminCheckError::Decode(error.to_string()))?,
+        TableHandle::Int(value) => tidb_kv::Handle::Int(tidb_kv::IntHandle::new(*value)),
+        TableHandle::Common(bytes) => tidb_kv::Handle::Common(
+            tidb_kv::CommonHandle::new(bytes.clone()).map_err(|error| AdminCheckError::Decode(error.to_string()))?,
         ),
     })
 }
@@ -151,9 +151,9 @@ fn check_record_and_index_in(
     let zone = context.zone().clone();
     let decoder = crate::KvTableReader::row_decoder_recomputed(table, context).map_err(decode)?;
     let prefix = tidb_tablecodec::table_key::gen_table_record_prefix(physical_id);
-    let upper = tidb_txnkv::Key::from_bytes(prefix.clone()).prefix_next();
+    let upper = tidb_kv::Key::from_bytes(prefix.clone()).prefix_next();
     let mut iterator = store
-        .iter(Some(&tidb_txnkv::Key::from_bytes(prefix)), Some(&upper))
+        .iter(Some(&tidb_kv::Key::from_bytes(prefix)), Some(&upper))
         .map_err(|error| AdminCheckError::Decode(error.to_string()))?;
     let result = (|| {
         while iterator.valid() {
@@ -226,7 +226,7 @@ fn reporter(
     report: &ReportContext,
     run: &dyn Fn(&tidb_logutil_consistency::Reporter<'_>) -> tidb_terror::TerrorError,
 ) -> tidb_terror::TerrorError {
-    let handle_encode = |handle: &tidb_txnkv::Handle| {
+    let handle_encode = |handle: &tidb_kv::Handle| {
         Some(tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &table_handle_of(handle).record_handle()))
     };
     let index_encode = |idx_row: &tidb_logutil_consistency::RecordData| {

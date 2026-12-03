@@ -190,7 +190,7 @@ pub trait DdlSessionPool: Send + Sync {
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
         let ctx = tikv_client::util::with_internal_source_type(
             &tikv_client::trace::TraceContext::new(),
-            tidb_txnkv::INTERNAL_TXN_DDL,
+            tidb_kv::INTERNAL_TXN_DDL,
         );
         self.restricted_sql_executor()
             .exec_restricted_sql(&ctx, &[], sql, args)

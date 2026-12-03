@@ -23,6 +23,10 @@
 //! rewrite over no schema, built and folded in the evaluation context,
 //! followed by one evaluation.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod param_errors;
 pub mod expression_errors;
 pub mod explain;
@@ -120,7 +124,7 @@ mod string_signature;
 mod time_fn;
 pub mod time_literal;
 
-pub use field_name::{find_field_name, find_field_name_idx_by_col_name, NonUniqueFieldName};
+pub use field_name::{find_field_name, find_field_name_idx_by_col_name, FieldNameIndex, NonUniqueFieldName};
 
 pub use build::{BuildContext, BuiltStringLength, StringLengthFunction, StringLengthSignature};
 pub use coerce::{truthy_in, truthy_of};

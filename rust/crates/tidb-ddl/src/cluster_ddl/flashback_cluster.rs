@@ -307,11 +307,19 @@ fn check_system_schema_id(
 
 /// Go `oracle.GetTimeFromTS(ts).Format(types.TimeFSPFormat)`.
 fn flashback_ts_string(ts: u64) -> String {
-    chrono::DateTime::from_timestamp_millis(physical(ts))
+    let time = chrono::DateTime::from_timestamp_millis(physical(ts))
         .expect("a TSO's physical part is a valid instant")
-        .with_timezone(&chrono::Local)
-        .format("%Y-%m-%d %H:%M:%S%.6f")
-        .to_string()
+        .with_timezone(&chrono::Local);
+    // Go `types.TimeFSPFormat` ("2006-01-02 15:04:05.999999"): the fraction
+    // without its trailing zeros, and no point for a whole second.
+    let mut formatted = time.format("%Y-%m-%d %H:%M:%S").to_string();
+    let fraction = format!("{:06}", time.timestamp_subsec_micros());
+    let fraction = fraction.trim_end_matches('0');
+    if !fraction.is_empty() {
+        formatted.push('.');
+        formatted.push_str(fraction);
+    }
+    formatted
 }
 
 /// Go `checkAndSetFlashbackClusterInfo`.
@@ -438,7 +446,7 @@ fn check_flashback_materialized_views(pool: &dyn DdlSessionPool, snapshot_ts: u6
     };
     let ctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_DDL,
+        tidb_kv::INTERNAL_TXN_DDL,
     );
     let opts = [tidb_sqlexec::exec_option_with_snapshot(snapshot_ts)];
     for (table_name, id_column, object_type) in [
@@ -486,14 +494,14 @@ fn add_to_slice(schema: &str, table_name: &str, table_id: i64, flashback_ids: &m
 
 /// Go `getTableDataKeyRanges`: every table data key range but those of
 /// `non_flashback_table_ids`.
-fn get_table_data_key_ranges(mut non_flashback_table_ids: Vec<i64>) -> Vec<tidb_txnkv::KeyRange> {
+fn get_table_data_key_ranges(mut non_flashback_table_ids: Vec<i64>) -> Vec<tidb_kv::KeyRange> {
     non_flashback_table_ids.push(-1);
     non_flashback_table_ids.sort_unstable();
 
-    let mut key_ranges: Vec<tidb_txnkv::KeyRange> = non_flashback_table_ids
+    let mut key_ranges: Vec<tidb_kv::KeyRange> = non_flashback_table_ids
         .windows(2)
         .map(|ids| {
-            tidb_txnkv::KeyRange::new(
+            tidb_kv::KeyRange::new(
                 tidb_tablecodec::table_key::encode_table_prefix(ids[0] + 1).into(),
                 tidb_tablecodec::table_key::encode_table_prefix(ids[1]).into(),
             )
@@ -502,7 +510,7 @@ fn get_table_data_key_ranges(mut non_flashback_table_ids: Vec<i64>) -> Vec<tidb_
 
     // Add all other key ranges.
     let last = non_flashback_table_ids[non_flashback_table_ids.len() - 1];
-    key_ranges.push(tidb_txnkv::KeyRange::new(
+    key_ranges.push(tidb_kv::KeyRange::new(
         tidb_tablecodec::table_key::encode_table_prefix(last + 1).into(),
         tidb_tablecodec::table_key::encode_table_prefix(tidb_metadef::MAX_USER_GLOBAL_ID).into(),
     ));
@@ -516,7 +524,7 @@ fn get_flashback_key_ranges(
     catalog: &SessionExtendedInfoSchema,
     store: &dyn SnapshotMetaAt,
     flashback_ts: u64,
-) -> Result<Vec<tidb_txnkv::KeyRange>, DdlPlanError> {
+) -> Result<Vec<tidb_kv::KeyRange>, DdlPlanError> {
     let schemas: Vec<_> = catalog
         .database_names()
         .iter()
@@ -545,7 +553,7 @@ fn get_flashback_key_ranges(
     }
 
     let schema_key_range = |schema_id: i64, exclude: bool| KeyRangeMayExclude {
-        range: tidb_txnkv::KeyRange::new(
+        range: tidb_kv::KeyRange::new(
             tidb_tablecodec::table_key::encode_meta_key_prefix(&tidb_meta::key::db_key(schema_id)).into(),
             tidb_tablecodec::table_key::encode_meta_key_prefix(&tidb_meta::key::db_key(schema_id + 1)).into(),
         ),
@@ -560,9 +568,9 @@ fn get_flashback_key_ranges(
 
     let mut key_ranges = merge_continuous_key_ranges(&schema_key_ranges);
 
-    let start_key: tidb_txnkv::Key = tidb_tablecodec::table_key::encode_meta_key_prefix(b"DBs").into();
+    let start_key: tidb_kv::Key = tidb_tablecodec::table_key::encode_meta_key_prefix(b"DBs").into();
     let end_key = start_key.prefix_next();
-    key_ranges.push(tidb_txnkv::KeyRange::new(start_key, end_key));
+    key_ranges.push(tidb_kv::KeyRange::new(start_key, end_key));
 
     let mut non_flashback_table_ids = Vec::new();
     for (_, schema) in &schemas {
@@ -590,7 +598,7 @@ fn get_flashback_key_ranges(
     Ok(key_ranges)
 }
 
-/// Go `updateSchemaVersion` with `SetSchemaDiffForFlashbackCluster`.
+/// Go `updateSchemaVersion`'s flashback form, with `SetSchemaDiffForFlashbackCluster`.
 fn flashback_schema_version_step(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
@@ -601,7 +609,8 @@ fn flashback_schema_version_step(
         action_type: active.job.type_,
         schema_id: active.job.schema_id,
         table_id: -1,
-        regenerate_schema_map: active.job.schema_state == SchemaState::PUBLIC,
+        // The final flashback step writes its diff before moving to public.
+        regenerate_schema_map: active.job.schema_state == SchemaState::WRITE_REORGANIZATION,
         ..SchemaDiff::default()
     };
     let (schema_version, diff) = update_schema_version(&meta, active, diff)?;
@@ -763,8 +772,9 @@ pub(super) fn on_flashback_cluster(
         SchemaState::WRITE_ONLY => {
             // TODO: Support flashback in unistore.
             if in_flashback_test {
+                let step = flashback_schema_version_step(txn, active, Vec::new())?;
                 active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
-                return flashback_schema_version_step(txn, active, Vec::new());
+                return Ok(step);
             }
             let (flashback_ts, start_ts, key_ranges) = flashback_rpc_args(&args.read());
             // Split region by keyRanges, make sure no unrelated key ranges be locked.
@@ -810,9 +820,10 @@ pub(super) fn on_flashback_cluster(
                     .map_err(unknown)?;
             }
             append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::flashback_cluster())])?;
+            let step = flashback_schema_version_step(txn, active, mutations)?;
             active.job.state = JobState::DONE;
             active.job.schema_state = SchemaState::PUBLIC;
-            flashback_schema_version_step(txn, active, mutations)
+            Ok(step)
         }
         _ => Ok(args_step(job_only_write(active.job.id, Vec::new()))),
     }

@@ -32,3 +32,45 @@ fn consistent_writes_pass_the_mutation_checker() {
     let rows = tk.must_query("select a, b, c from mc_t order by a");
     assert_eq!(rows.rows(), &[vec!["3".to_owned(), "u".to_owned(), "40".to_owned()]]);
 }
+
+const CORRUPT_MUTATIONS: &str = "github.com/pingcap/tidb/pkg/table/tables/corruptMutations";
+
+/// Go `corruptMutations` / `injectMutationError`: the injected corruption
+/// reaches the buffer before `CheckDataConsistency`, which rejects an extra
+/// index mutation on INSERT (its handle is not the row's) and on DELETE (its
+/// value is not the removed row's; Go checks `RemoveRecord` too). The
+/// commands that remove a buffered key panic, as client-go's ART does not
+/// support `RemoveFromBuffer`.
+#[test]
+fn corrupted_mutations_are_caught_by_the_mutation_checker() {
+    let mut tk = TestKit::new();
+    tk.must_exec("set @@tidb_enable_mutation_checker = 1");
+    tk.must_exec("create table mc_corrupt (a int primary key, b int, key(b))");
+    {
+        let _fp = tidb_failpoint::enable_for_test(CORRUPT_MUTATIONS, r#"return("extraIndex")"#);
+        let err = tk.must_get_err_code("insert into mc_corrupt values (1, 10)", 8139);
+        assert!(err.message.starts_with("writing inconsistent data in table: mc_corrupt, index: b, "), "{}", err.message);
+    }
+    {
+        let _fp = tidb_failpoint::enable_for_test(CORRUPT_MUTATIONS, r#"return("bogus")"#);
+        let err = tk.must_get_err_code("insert into mc_corrupt values (1, 10)", 1105);
+        assert_eq!(err.message, "unknown command to corrupt mutation: bogus");
+    }
+}
+
+/// Go `corruptMutations` on `RemoveRecord`, which Go checks too.
+#[test]
+fn corrupted_mutations_are_caught_on_delete() {
+    let mut tk = TestKit::new();
+    tk.must_exec("set @@tidb_enable_mutation_checker = 1");
+    tk.must_exec("create table mc_unique (a int primary key, c int, unique key(c))");
+    tk.must_exec("insert into mc_unique values (1, 10)");
+    {
+        let _fp = tidb_failpoint::enable_for_test(CORRUPT_MUTATIONS, r#"return("extraIndex")"#);
+        let err = tk.must_get_err_code("delete from mc_unique where a = 1", 8140);
+        assert!(err.message.starts_with("writing inconsistent data in table: mc_unique, index: c, col: c, "), "{}", err.message);
+    }
+    tk.must_query("select a, c from mc_unique").check(["1 10"]);
+    tk.must_exec("delete from mc_unique where a = 1");
+    tk.must_query("select count(*) from mc_unique").check(["0"]);
+}

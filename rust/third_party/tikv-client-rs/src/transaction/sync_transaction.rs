@@ -26,6 +26,22 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
         Self { inner, runtime }
     }
 
+    /// client-go `KVTxn.GetUnionStore`, blocking on this wrapper's runtime.
+    pub fn get_union_store(&self) -> SyncUnionStore<PdC> {
+        SyncUnionStore {
+            store: self.inner.get_union_store(),
+            runtime: Arc::clone(&self.runtime),
+        }
+    }
+
+    /// client-go `KVTxn.GetSnapshot`, blocking on this wrapper's runtime.
+    pub fn get_snapshot(&self) -> SyncKvSnapshot<PdC> {
+        SyncKvSnapshot {
+            snapshot: Arc::clone(self.inner.get_snapshot()),
+            runtime: Arc::clone(&self.runtime),
+        }
+    }
+
     /// Borrows the underlying transaction for immutable buffer inspection.
     pub fn inner(&self) -> &Transaction<PdC> {
         &self.inner
@@ -179,7 +195,7 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
     }
 
     /// Returns the exact staged MemDB used by reads and commit.
-    pub fn get_mem_buffer(&mut self) -> &mut crate::transaction::unionstore::MemDb {
+    pub fn get_mem_buffer(&mut self) -> &Arc<crate::transaction::unionstore::MemDb> {
         self.inner.get_mem_buffer()
     }
 
@@ -201,5 +217,105 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
     /// Send a heart beat message to keep the transaction alive.
     pub fn send_heart_beat(&mut self) -> Result<u64> {
         safe_block_on(&self.runtime, self.inner.send_heart_beat())
+    }
+}
+
+/// A transaction's [`crate::KvSnapshot`] with blocking reads: client-go's
+/// `KVSnapshot` is natively synchronous, and its readers share it.
+pub struct SyncKvSnapshot<PdC: PdClient = PdRpcClient> {
+    snapshot: Arc<crate::KvSnapshot<PdC>>,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+impl<PdC: PdClient> Clone for SyncKvSnapshot<PdC> {
+    fn clone(&self) -> Self {
+        Self {
+            snapshot: Arc::clone(&self.snapshot),
+            runtime: Arc::clone(&self.runtime),
+        }
+    }
+}
+
+impl<PdC: PdClient> SyncKvSnapshot<PdC> {
+    /// The snapshot, for its settings.
+    pub fn inner(&self) -> &Arc<crate::KvSnapshot<PdC>> {
+        &self.snapshot
+    }
+
+    /// client-go `KVSnapshot.Get`.
+    pub fn get(&self, key: impl Into<Key>) -> Result<Option<Value>> {
+        safe_block_on(&self.runtime, self.snapshot.get(key))
+    }
+
+    /// client-go `KVSnapshot.BatchGet`.
+    pub fn batch_get(&self, keys: impl IntoIterator<Item = impl Into<Key>>) -> Result<Vec<KvPair>> {
+        safe_block_on(&self.runtime, self.snapshot.batch_get(keys))
+    }
+
+    /// client-go `KVSnapshot.Iter` / `IterReverse` drained to `limit`.
+    pub fn scan(&self, range: impl Into<BoundRange>, limit: u32, reverse: bool) -> Result<Vec<KvPair>> {
+        safe_block_on(&self.runtime, self.snapshot.scan(range, limit, reverse))
+    }
+}
+
+/// A transaction's [`crate::UnionStore`] with blocking reads, shared by its
+/// readers.
+pub struct SyncUnionStore<PdC: PdClient = PdRpcClient> {
+    store: crate::UnionStore<PdC>,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+impl<PdC: PdClient> Clone for SyncUnionStore<PdC> {
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            runtime: Arc::clone(&self.runtime),
+        }
+    }
+}
+
+impl<PdC: PdClient> SyncUnionStore<PdC> {
+    /// The store, for its snapshot's settings.
+    pub fn inner(&self) -> &crate::UnionStore<PdC> {
+        &self.store
+    }
+
+    /// The same MemDB read through `snapshot` (client-go `NewUnionStore`
+    /// over a snapshot at another version): a reader at a timestamp other
+    /// than this store's reads its own snapshot instead of moving this one
+    /// (`KVSnapshot.SetSnapshotTS`) under the store's other readers.
+    pub fn with_snapshot(&self, snapshot: Arc<crate::transaction::KvSnapshot<PdC>>) -> Self {
+        Self {
+            store: crate::UnionStore::new(
+                Arc::clone(self.store.get_mem_buffer()),
+                snapshot,
+                self.store.keyspace(),
+            ),
+            runtime: Arc::clone(&self.runtime),
+        }
+    }
+
+    /// Runs one read of the store to completion on this wrapper's runtime,
+    /// for a caller that wraps the future (a trace span, a ctx).
+    pub fn block_on<'a, F, T>(&'a self, operation: impl FnOnce(&'a crate::UnionStore<PdC>) -> F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>> + 'a,
+    {
+        safe_block_on(&self.runtime, operation(&self.store))
+    }
+
+    /// client-go `KVUnionStore.Get`.
+    pub fn get(&self, key: impl Into<Key>) -> Result<Option<Value>> {
+        safe_block_on(&self.runtime, self.store.get(key))
+    }
+
+    /// client-go `KVTxn.BatchGet`.
+    pub fn batch_get(&self, keys: impl IntoIterator<Item = impl Into<Key>>) -> Result<Vec<KvPair>> {
+        safe_block_on(&self.runtime, self.store.batch_get(keys))
+    }
+
+    /// client-go `KVUnionStore.Iter` / `IterReverse` drained to `limit`.
+    pub fn scan(&self, range: impl Into<BoundRange>, limit: u32, reverse: bool) -> Result<Vec<KvPair>> {
+        safe_block_on(&self.runtime, self.store.scan(range, limit, reverse))
     }
 }

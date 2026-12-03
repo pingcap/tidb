@@ -41,9 +41,9 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
     fn vars(&self) -> &tidb_variable::SessionVars;
     /// Go `sctx.GetSessionVars()`, changed.
     fn vars_mut(&mut self) -> &mut tidb_variable::SessionVars;
-    /// Go `StmtCtx.GetMessage`.
+    /// Go `StatementContext.GetMessage`.
     fn statement_message(&self) -> &str;
-    /// Go `StmtCtx.SetMessage`.
+    /// Go `StatementContext.SetMessage`.
     fn set_statement_message(&mut self, message: String);
     /// The statement's context (Go `ctx`).
     fn exec_ctx(&self) -> tidb_gocontext::Context;
@@ -62,7 +62,7 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
     fn set_refresh_plan_input(&mut self, input: Option<(u64, Vec<tidb_model::MViewRefreshSource>)>);
     /// Go `StmtCtx.ResourceGroupName`.
     fn set_active_resource_group(&mut self, group: String);
-    /// Go `StmtCtx.AffectedRows()`.
+    /// Go `StatementContext.AffectedRows()`.
     fn affected_rows(&self) -> u64;
     /// Appends one warning to the statement.
     fn append_warning(&mut self, level: tidb_context::WarningLevel, code: u16, message: String);

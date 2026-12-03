@@ -827,6 +827,8 @@ struct MergeSortStepExecutor<S: StoreClient> {
     indexes: Vec<tidb_model::IndexInfo>,
     cloud_store_uri: String,
     summary: Arc<SubtaskSummary>,
+    /// Go `mergeOp`: the running subtask's merge operator.
+    merge_op: Mutex<Option<Arc<tidb_ingestor_globalsort::MergeOperator>>>,
 }
 
 impl<S: StoreClient> StepExecFrameworkInfo for MergeSortStepExecutor<S> {
@@ -856,7 +858,8 @@ impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
         };
         let prefix = format!("{}/{}", subtask.base.task_id, subtask.base.id);
         let res = self.get_resource();
-        let op = tidb_ingestor_globalsort::MergeOperator::new(
+        let op = Arc::new(tidb_ingestor_globalsort::MergeOperator::new(
+            ctx,
             Arc::clone(&obj_store),
             res.memory_per_core(),
             &prefix,
@@ -866,8 +869,11 @@ impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
             res.cpu.capacity().max(1) as usize,
             true,
             tidb_ingestor_engineapi::OnDuplicateKey::Error,
-        );
+        ));
+        *self.merge_op.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&op));
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/mergeOverlappingFiles", &mut Arc::clone(&op));
         let mut result = tidb_ingestor_globalsort::merge_overlapping_files(ctx, &sm.data_files, &op);
+        *self.merge_op.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMergeSortRunSubtaskError").is_some() {
             result = Err(Box::new(std::io::Error::other("context deadline exceeded")));
         }
@@ -909,11 +915,21 @@ impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
         Ok(())
     }
 
-    /// Go `mergeSortExecutor.ResourceModified` tunes the running merge
-    /// operator's pool; the ported `MergeOperator` has no tunable pool, so
-    /// the framework retries until the subtask ends.
-    fn resource_modified(&self, _: &Context, _: &StepResource) -> tidb_dxf_execute::Result<()> {
-        Err(Box::new(std::io::Error::other("no subtask running")))
+    /// Go `mergeSortExecutor.ResourceModified`: the running merge
+    /// operator's pool takes the new CPU count.
+    fn resource_modified(&self, _: &Context, new: &StepResource) -> tidb_dxf_execute::Result<()> {
+        let Some(curr_op) = self.merge_op.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() else {
+            // let framework retry
+            return Err(Box::new(std::io::Error::other("no subtask running")));
+        };
+        let target_concurrency = new.cpu.capacity() as i32;
+        let current_concurrency = curr_op.get_worker_pool_size();
+        // Go TODO(joechenrh): the worker pool size matches the task count
+        // most of the time, so the wait blocks until the subtask finishes.
+        if target_concurrency != current_concurrency {
+            curr_op.tune_worker_pool_size(target_concurrency, true);
+        }
+        Ok(())
     }
 }
 
@@ -1442,6 +1458,7 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
                 table,
                 cloud_store_uri: meta.cloud_storage_uri.clone(),
                 summary: Arc::new(SubtaskSummary::default()),
+                merge_op: Mutex::new(None),
             })),
             BACKFILL_STEP_WRITE_AND_INGEST if meta.cloud_storage_uri.is_empty() => {
                 Err(plain("local import does not have write & ingest step"))

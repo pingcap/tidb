@@ -14,6 +14,9 @@
 
 #![allow(missing_docs)]
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::io::ErrorKind;
 
 use tidb_server_internal_util::{parse_length_encoded_bytes, parse_null_term_string};

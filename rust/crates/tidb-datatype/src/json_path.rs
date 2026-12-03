@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::fmt;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tidb_kvcache::SimpleLruCache;
 
@@ -49,15 +49,55 @@ pub enum JSONPathLeg {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 /// Parsed TiDB/MySQL JSON path expression.
 pub struct JSONPathExpression {
-    legs: Vec<JSONPathLeg>,
+    // Cache hits share immutable legs; edits copy the original path.
+    legs: Arc<Vec<JSONPathLeg>>,
     flags: u8,
+}
+
+/// A location emitted by Go's path callback, borrowing object keys.
+#[derive(Clone, Copy)]
+pub(crate) enum JSONPathLocation<'a> {
+    Key(&'a str),
+    Index(i64),
+}
+
+pub(crate) fn format_concrete_path(components: &[JSONPathLocation<'_>]) -> String {
+    let mut output = String::with_capacity(8 + components.len() * 4);
+    output.push('$');
+    for component in components {
+        match *component {
+            JSONPathLocation::Index(index) => write_index_leg(&mut output, index),
+            JSONPathLocation::Key(key) => write_key_leg(&mut output, key),
+        }
+        .expect("writing JSON path to String");
+    }
+    output
 }
 
 const CONTAINS_ASTERISK: u8 = 0x01;
 const CONTAINS_DOUBLE_ASTERISK: u8 = 0x02;
 const CONTAINS_RANGE: u8 = 0x04;
+const CONTAINS_QUOTED_ASTERISK: u8 = 0x08;
 
 impl JSONPathExpression {
+    pub(crate) fn from_locations(components: &[JSONPathLocation<'_>]) -> Self {
+        let legs = components
+            .iter()
+            .map(|component| match *component {
+                JSONPathLocation::Index(index) => {
+                    JSONPathLeg::Array(JSONPathArraySelection::Index(index))
+                }
+                JSONPathLocation::Key(key) => JSONPathLeg::Key(key.to_owned()),
+            })
+            .collect();
+        let mut result = Self {
+            legs: Arc::new(legs),
+            flags: 0,
+        };
+        result.recompute_flags();
+        result
+    }
+
     /// Returns the path legs after the root `$`.
     pub fn legs(&self) -> &[JSONPathLeg] {
         &self.legs
@@ -78,6 +118,10 @@ impl JSONPathExpression {
         self.contains_any_asterisk() || self.contains_any_range()
     }
 
+    pub(crate) fn requires_walk(&self) -> bool {
+        self.flags != 0
+    }
+
     /// Returns a copy with one exact array index appended.
     pub fn push_back_index(&self, index: i64) -> Self {
         self.push_back_array_selection(JSONPathArraySelection::Index(index))
@@ -91,7 +135,7 @@ impl JSONPathExpression {
             JSONPathArraySelection::Range { .. } => result.flags |= CONTAINS_RANGE,
             JSONPathArraySelection::Index(_) => {}
         }
-        result.legs.push(JSONPathLeg::Array(selection));
+        Arc::make_mut(&mut result.legs).push(JSONPathLeg::Array(selection));
         result
     }
 
@@ -102,21 +146,21 @@ impl JSONPathExpression {
         if key == "*" {
             result.flags |= CONTAINS_ASTERISK;
         }
-        result.legs.push(JSONPathLeg::Key(key));
+        Arc::make_mut(&mut result.legs).push(JSONPathLeg::Key(key));
         result
     }
 
     /// Removes and returns the final leg while preserving flags on the parent.
     pub fn pop_last(&self) -> Option<(Self, JSONPathLeg)> {
         let mut parent = self.clone();
-        let leg = parent.legs.pop()?;
+        let leg = Arc::make_mut(&mut parent.legs).pop()?;
         parent.recompute_flags();
         Some((parent, leg))
     }
 
     fn recompute_flags(&mut self) {
         self.flags = 0;
-        for leg in &self.legs {
+        for leg in self.legs.iter() {
             match leg {
                 JSONPathLeg::Key(key) if key == "*" => self.flags |= CONTAINS_ASTERISK,
                 JSONPathLeg::Array(JSONPathArraySelection::Asterisk) => {
@@ -135,22 +179,19 @@ impl JSONPathExpression {
 impl fmt::Display for JSONPathExpression {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("$")?;
-        for leg in &self.legs {
+        for leg in self.legs() {
             match leg {
-                JSONPathLeg::Key(key) => {
-                    f.write_str(".")?;
-                    if key == "*" {
-                        f.write_str("*")?;
-                    } else {
-                        f.write_str(&quote_json_path_key(key))?;
-                    }
-                }
+                JSONPathLeg::Key(key) => write_key_leg(f, key)?,
                 JSONPathLeg::Array(JSONPathArraySelection::Asterisk) => f.write_str("[*]")?,
                 JSONPathLeg::Array(JSONPathArraySelection::Index(index)) => {
-                    write!(f, "[{}]", format_index(*index))?;
+                    write_index_leg(f, *index)?;
                 }
                 JSONPathLeg::Array(JSONPathArraySelection::Range { start, end }) => {
-                    write!(f, "[{} to {}]", format_index(*start), format_index(*end))?;
+                    f.write_str("[")?;
+                    write_path_index(f, *start)?;
+                    f.write_str(" to ")?;
+                    write_path_index(f, *end)?;
+                    f.write_str("]")?;
                 }
                 JSONPathLeg::DoubleAsterisk => f.write_str("**")?,
             }
@@ -203,6 +244,12 @@ pub fn parse_json_path_expr(path: &str) -> Result<JSONPathExpression, JSONPathEr
     Ok(expression)
 }
 
+#[derive(Default)]
+struct PathBuilder {
+    legs: Vec<JSONPathLeg>,
+    flags: u8,
+}
+
 /// Go `jsonPathStream` and the `parseJSONPath*` functions
 /// (`pkg/types/json_path_expr.go`), step for step: the position an error
 /// reports is where Go's stream stands when it gives up, including its
@@ -232,7 +279,7 @@ impl Parser {
         }
         self.skip_whitespace();
 
-        let mut expression = JSONPathExpression::default();
+        let mut expression = PathBuilder::default();
         while !self.exhausted() {
             let ok = match self.peek() {
                 Some('.') => self.parse_member(&mut expression),
@@ -248,11 +295,14 @@ impl Parser {
         if matches!(expression.legs.last(), Some(JSONPathLeg::DoubleAsterisk)) {
             return self.invalid();
         }
-        Ok(expression)
+        Ok(JSONPathExpression {
+            legs: Arc::new(expression.legs),
+            flags: expression.flags,
+        })
     }
 
     /// Go `parseJSONPathWildcard`.
-    fn parse_wildcard(&mut self, expression: &mut JSONPathExpression) -> bool {
+    fn parse_wildcard(&mut self, expression: &mut PathBuilder) -> bool {
         self.position += 1;
         if self.exhausted() || self.read() != '*' {
             return false;
@@ -266,7 +316,7 @@ impl Parser {
     }
 
     /// Go `parseJSONPathArray`.
-    fn parse_array(&mut self, expression: &mut JSONPathExpression) -> bool {
+    fn parse_array(&mut self, expression: &mut PathBuilder) -> bool {
         self.position += 1;
         self.skip_whitespace();
         if self.exhausted() {
@@ -283,9 +333,14 @@ impl Parser {
                 return false;
             };
             let mut selection = JSONPathArraySelection::Index(start);
+            // Try to read " to " and the end.
             if self.peek_is_space() {
                 self.skip_whitespace();
-                if self.try_read_string(&TO) && self.peek_is_space() {
+                if self.try_read_string(&TO) {
+                    // `to` must be followed by whitespace, like MySQL.
+                    if !self.peek_is_space() {
+                        return false;
+                    }
                     self.skip_whitespace();
                     if self.exhausted() {
                         return false;
@@ -308,7 +363,7 @@ impl Parser {
     }
 
     /// Go `parseJSONPathMember`.
-    fn parse_member(&mut self, expression: &mut JSONPathExpression) -> bool {
+    fn parse_member(&mut self, expression: &mut PathBuilder) -> bool {
         self.position += 1;
         self.skip_whitespace();
         if self.exhausted() {
@@ -343,7 +398,7 @@ impl Parser {
             let start = self.position;
             while self
                 .peek()
-                .is_some_and(|ch| !(ch.is_whitespace() || ch == '.' || ch == '[' || ch == '*'))
+                .is_some_and(|ch| !(is_json_path_white_space(ch) || ch == '.' || ch == '[' || ch == '*'))
             {
                 self.position += 1;
             }
@@ -361,6 +416,11 @@ impl Parser {
         };
         if !quoted && !is_ecmascript_identifier(&key) {
             return false;
+        }
+        // Go walks every member for this decoded key even though the quoted
+        // form does not set its multiple-selection flag.
+        if key == "*" {
+            expression.flags |= CONTAINS_QUOTED_ASTERISK;
         }
         expression.legs.push(JSONPathLeg::Key(key));
         true
@@ -385,8 +445,13 @@ impl Parser {
                     self.position = record;
                     return None;
                 }
+                // Keep the whitespace after `last` if it's not followed by
+                // '-', so the caller can still check the end of the path and
+                // the " to " of a range.
+                let last_end = self.position;
                 self.skip_whitespace();
                 if self.exhausted() || self.peek() != Some('-') {
+                    self.position = last_end;
                     return Some(-1);
                 }
                 self.position += 1;
@@ -440,11 +505,12 @@ impl Parser {
     }
 
     fn peek_is_space(&self) -> bool {
-        self.peek().is_some_and(char::is_whitespace)
+        self.peek().is_some_and(is_json_path_white_space)
     }
 
+    /// Go `jsonPathStream.skipWhiteSpace`.
     fn skip_whitespace(&mut self) {
-        while self.peek().is_some_and(char::is_whitespace) {
+        while self.peek().is_some_and(is_json_path_white_space) {
             self.position += 1;
         }
     }
@@ -464,47 +530,127 @@ impl Parser {
     }
 }
 
-fn format_index(index: i64) -> String {
+fn write_index_leg(output: &mut impl fmt::Write, index: i64) -> fmt::Result {
+    output.write_char('[')?;
+    write_path_index(output, index)?;
+    output.write_char(']')
+}
+
+fn write_path_index(output: &mut impl fmt::Write, index: i64) -> fmt::Result {
     if index < 0 {
-        format!("last-{}", index.saturating_add(1).unsigned_abs())
+        write!(output, "last-{}", index.saturating_add(1).unsigned_abs())
     } else {
-        index.to_string()
+        write!(output, "{index}")
     }
 }
 
-fn is_ecmascript_identifier(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    let Some(&first) = bytes.first() else {
+/// Go `isJSONPathWhiteSpace`: MySQL's `is_whitespace` in
+/// sql-common/json_path.cc only treats the ASCII whitespace characters as
+/// whitespace in a JSON path.
+fn is_json_path_white_space(c: char) -> bool {
+    c == ' ' || ('\t'..='\r').contains(&c)
+}
+
+/// Go `isEcmascriptIdentifier`: MySQL's `is_ecmascript_identifier`, which
+/// decides whether a key in a JSON path needs to be quoted. (A `&str` is
+/// always valid UTF-8, Go's first refusal.)
+pub(crate) fn is_ecmascript_identifier(value: &str) -> bool {
+    if value.is_empty() {
         return false;
-    };
-    if !is_latin1_letter(first) && first != b'$' && first != b'_' {
+    }
+    for (i, c) in value.char_indices() {
+        // accept letter
+        if is_json_path_letter(c) {
+            continue;
+        }
+        // accept '$' and '_'
+        if c == '$' || c == '_' {
+            continue;
+        }
+        // the first character must be a letter or '$' or '_'
+        if i == 0 {
+            return false;
+        }
+        // accept unicode combining mark
+        if is_unicode_combining_mark(c) {
+            continue;
+        }
+        // accept digit
+        if is_json_path_digit(c) {
+            continue;
+        }
+        // accept unicode connector punctuation
+        if is_unicode_connector_punctuation(c) {
+            continue;
+        }
+        // accept ZWNJ and ZWJ
+        if c == '\u{200C}' || c == '\u{200D}' {
+            continue;
+        }
         return false;
     }
-    bytes[1..].iter().all(|&byte| {
-        is_latin1_letter(byte) || byte.is_ascii_digit() || byte == b'$' || byte == b'_'
-    })
+    true
 }
 
-fn is_latin1_letter(byte: u8) -> bool {
-    byte.is_ascii_alphabetic()
-        || matches!(
-            byte,
-            0xAA | 0xB5 | 0xBA | 0xC0..=0xD6 | 0xD8..=0xF6 | 0xF8..=0xFF
-        )
+/// Go `isUnicodeCombiningMark`: MySQL's `unicode_combining_mark`, which only
+/// covers the Combining Diacritical Marks block. MySQL also uses it to
+/// exclude these code points from `is_letter`, because the lowest bytes of
+/// some of them are ASCII letters.
+fn is_unicode_combining_mark(c: char) -> bool {
+    ('\u{300}'..='\u{36F}').contains(&c)
 }
 
-fn quote_json_path_key(key: &str) -> String {
-    if is_ecmascript_identifier(key) && !key.bytes().any(is_json_escape_byte) {
-        return key.to_owned();
+/// Go `isJSONPathLetter`: MySQL's `is_letter` checks the code point with
+/// `my_isalpha(&my_charset_utf8mb4_bin, codepoint)`, which only looks up the
+/// lowest byte of the code point in the ctype table of utf8mb4.
+fn is_json_path_letter(c: char) -> bool {
+    if is_unicode_combining_mark(c) {
+        return false;
     }
-    serde_json::to_string(key).expect("a Rust string is always valid JSON string input")
+    let b = c as u32 as u8;
+    b.is_ascii_lowercase() || b.is_ascii_uppercase() || (0x80..=0xFE).contains(&b)
 }
 
-fn is_json_escape_byte(byte: u8) -> bool {
+/// Go `isJSONPathDigit`: MySQL's `is_digit` also only checks the lowest byte
+/// of the code point.
+fn is_json_path_digit(c: char) -> bool {
+    (c as u32 as u8).is_ascii_digit()
+}
+
+/// Go `unicode.Is(unicode.Pc, c)`: the connector punctuation category.
+fn is_unicode_connector_punctuation(c: char) -> bool {
     matches!(
-        byte,
-        b'\\' | b'"' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t'
+        c,
+        '_' | '\u{203F}' | '\u{2040}' | '\u{2054}' | '\u{FE33}' | '\u{FE34}' | '\u{FE4D}'..='\u{FE4F}' | '\u{FF3F}'
     )
+}
+
+// Go quoteJSONString escapes the named JSON control characters, quotes,
+// and backslashes. Other characters are written as they occur in the key.
+fn write_key_leg(output: &mut impl fmt::Write, key: &str) -> fmt::Result {
+    output.write_char('.')?;
+    if key == "*" || is_ecmascript_identifier(key) {
+        return output.write_str(key);
+    }
+    output.write_char('"')?;
+    let mut start = 0;
+    for (index, byte) in key.bytes().enumerate() {
+        let escaped = match byte {
+            b'\\' => r"\\",
+            b'"' => r#"\""#,
+            b'\x08' => r"\b",
+            b'\x0c' => r"\f",
+            b'\n' => r"\n",
+            b'\r' => r"\r",
+            b'\t' => r"\t",
+            _ => continue,
+        };
+        output.write_str(&key[start..index])?;
+        output.write_str(escaped)?;
+        start = index + 1;
+    }
+    output.write_str(&key[start..])?;
+    output.write_char('"')
 }
 
 #[cfg(test)]
@@ -545,6 +691,14 @@ mod tests {
             ("$[1 to last]", true, 1),
             ("$[1to3]", false, 0),
             ("$[last - 5 to last - 10]", false, 0),
+            ("$[last to last]", true, 1),
+            ("$[last ]", true, 1),
+            ("$[last ", false, 0),
+            ("$[last  ", false, 0),
+            ("$[last\tto last]", true, 1),
+            ("$[last to]", false, 0),
+            ("$[1 to]", false, 0),
+            ("$[1 tox]", false, 0),
             ("$.\\\"escaped quotes\\\"[3][*].*.key3", false, 0),
             (
                 "$.hello \\\"escaped quotes\\\" world[3][*].*.key3",
@@ -570,6 +724,25 @@ mod tests {
             ("$.Ѡ", false, 0),
             ("$.\"Ѡ\"", true, 1),
             ("$.µ", true, 1),
+            // The expected results below are the same as MySQL 8.0, which
+            // checks letters and digits by the lowest byte of the code point.
+            ("$.é", true, 1),
+            ("$.ß", true, 1),
+            ("$.α", true, 1),
+            ("$.с", true, 1),
+            ("$.aб", true, 1),
+            ("$.б", false, 0),
+            ("$.ÿ", false, 0),
+            ("$.Ā", false, 0),
+            ("$.你", false, 0),
+            ("$.\"你\"", true, 1),
+            // MySQL only treats ASCII whitespace as whitespace in a JSON
+            // path, so U+00A0 and U+0085 are part of the key, and U+3000 is
+            // not a letter.
+            ("$.a\u{a0}b", true, 1),
+            ("$.a\u{85}b", true, 1),
+            ("$.a\u{a0}.b", true, 2),
+            ("$.a\u{3000}b", false, 0),
         ];
         for (path, success, legs) in cases {
             let result = parse_json_path_expr(path);
@@ -577,6 +750,18 @@ mod tests {
             if let Ok(expression) = result {
                 assert_eq!(expression.legs().len(), legs, "{path}");
             }
+        }
+    }
+
+    /// Go `TestPathKeyRoundTrip`: the path built from a key by
+    /// `quoteJSONString`, like the result of JSON_SEARCH, parses back to the
+    /// same key.
+    #[test]
+    fn test_path_key_round_trip() {
+        for key in ["a", "a b", "é", "你", "a\u{a0}b", "a\u{85}b", "a\u{1680}b", "a\u{3000}b", "a.b", "a\"b"] {
+            let path = format!("$.{}", crate::binary_json::quote_json_string(key));
+            let expression = parse_json_path_expr(&path).unwrap_or_else(|error| panic!("{key}: {error:?}"));
+            assert_eq!(expression.legs(), [JSONPathLeg::Key(key.to_owned())], "{key}");
         }
     }
 
@@ -661,6 +846,15 @@ mod go_position_tests {
             ("$[last-a]", 2),
             ("$.*.", 4),
             ("$.\"a\"b", 5),
+            // Go master e86b42ec9cf (probed): `to` must be followed by
+            // whitespace, `last` keeps its trailing whitespace, and keys are
+            // letters by MySQL's lowest-byte rule.
+            ("$[0 to]", 6),
+            ("$[1 tox]", 6),
+            ("$[last ", 7),
+            ("$.a\u{3000}b", 5),
+            ("$.б", 3),
+            ("$.你", 3),
         ] {
             assert_eq!(
                 parse_json_path_expr(path).map_err(|error| error.position),
@@ -668,7 +862,6 @@ mod go_position_tests {
                 "{path}"
             );
         }
-        assert!(parse_json_path_expr("$[0 to]").is_ok());
         assert!(parse_json_path_expr("$.\"*\"").is_ok());
     }
 }

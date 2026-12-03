@@ -9,3 +9,6 @@ description = "TiDB runtime TiKV client settings"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

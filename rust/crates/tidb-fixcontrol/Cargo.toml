@@ -12,3 +12,6 @@ tidb-mysql = { path = "../tidb-mysql" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -4,6 +4,10 @@
 
 /// Go `storageDir`: the top-level directory under the global-sort URI where
 /// IMPORT INTO stores conflict rows.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 const STORAGE_DIR: &str = "conflicted-rows";
 
 /// Go `StoragePrefix`: [`STORAGE_DIR`] with a trailing slash, matching the

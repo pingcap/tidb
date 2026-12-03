@@ -82,6 +82,12 @@ pub fn run_unistore_cluster_session(
         // Go `initResourceGroupsController`: the controller lives as long as
         // the server, stopped by its guard when this function returns.
         _resource_groups,
+        mock_tiflash_stores: _,
+        set_tiflash_poll: _,
+        mock_region_manager: _,
+        // Go `PollTiFlashRoutine`: lives as long as the server (last here,
+        // so it stops first).
+        _tiflash_replica_poll,
     } = stack;
     factory.start_stats_usage_workers(config.stats_lease);
     factory.start_analyze_jobs_cleanup_worker(config.stats_lease);

@@ -24,7 +24,6 @@ tidb-table = { path = "../tidb-table" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-model = { path = "../tidb-model" }
 tidb-syssession = { path = "../tidb-syssession" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -44,5 +43,6 @@ tidb-parser = { path = "../tidb-parser" }
 workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-meta = { path = "../tidb-meta" }
 tidb-session = { path = "../tidb-session" }

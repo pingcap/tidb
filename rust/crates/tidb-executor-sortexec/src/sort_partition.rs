@@ -337,7 +337,7 @@ impl SortPartition {
     /// Go stores `chunk.Row` handles into the caller's chunk and charges
     /// `chunk.RowSize*rowNum + chk.MemoryUsage()`; this port owns the chunk,
     /// which is the same memory, charged the same way.
-    pub fn add(&mut self, chunk: Chunk) {
+    pub fn add(&mut self, chunk: Chunk) -> Result<(), tidb_memory::KillStop> {
         let rows = i64::try_from(chunk.num_rows()).unwrap_or(i64::MAX);
         let consumed = chunk.memory_usage() + tidb_chunk::row::ROW_SIZE * rows;
         let chunk_index = self.chunks.len();
@@ -346,7 +346,7 @@ impl SortPartition {
         self.chunks.push(chunk);
         self.sorted = false;
         // Commit the complete chunk before its quota action can observe it.
-        self.mem_tracker.consume(consumed);
+        self.mem_tracker.consume(consumed)
     }
 
     /// Go `sortPartition.sortNoLock`: order the rows this partition holds.
@@ -357,7 +357,7 @@ impl SortPartition {
         compare_funcs: &[Option<ColumnCompareFunc>],
         ctx: &C,
     ) -> Result<(), ExecError> {
-        self.sort_impl(by_items, compare_funcs, ctx, None)
+        self.sort_no_lock(by_items, compare_funcs, ctx, None)
     }
 
     /// Statement-aware variant of [`Self::sort`] that mirrors Go's
@@ -370,12 +370,37 @@ impl SortPartition {
         ctx: &C,
         memory: &StatementMemory,
     ) -> Result<(), ExecError> {
-        self.sort_impl(
+        self.sort_no_lock(
             by_items,
             compare_funcs,
             ctx,
             Some((memory, SIGNAL_CHECKPOINT_FOR_SORT)),
         )
+    }
+
+    /// Go `sortPartition.sortNoLock`: a panic while sorting is recovered
+    /// into the returned error.
+    fn sort_no_lock<C: Columns>(
+        &mut self,
+        by_items: &[ByItems],
+        compare_funcs: &[Option<ColumnCompareFunc>],
+        ctx: &C,
+        memory: Option<(&StatementMemory, u64)>,
+    ) -> Result<(), ExecError> {
+        if self.sorted {
+            return Ok(());
+        }
+        tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/sortexec/errorDuringSortRowContainer",
+                |value| {
+                    if value.bool() {
+                        panic!("sort meet error");
+                    }
+                },
+            );
+            self.sort_impl(by_items, compare_funcs, ctx, memory)
+        })
     }
 
     fn sort_impl<C: Columns>(
@@ -425,6 +450,15 @@ impl SortPartition {
                         }
                         compare_count = 0;
                     }
+                    // Go `keyColumnsLess` / `parallelSortWorker.keyColumnsLess`.
+                    tidb_failpoint::inject(
+                        "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
+                        |value| {
+                            if value.bool() {
+                                compare_count += 1024;
+                            }
+                        },
+                    );
                     compare_count += 1;
                 }
                 let result = (|| {
@@ -552,7 +586,7 @@ impl SortPartition {
         self.chunks = Vec::new();
         self.rows = Vec::new();
         self.cursor = 0;
-        self.mem_tracker.replace_bytes_used(0);
+        self.mem_tracker.replace_bytes_used(0)?;
         Ok(())
     }
 
@@ -665,7 +699,7 @@ impl SortPartition {
         self.chunks = Vec::new();
         self.rows = Vec::new();
         self.disk_chunk = None;
-        self.mem_tracker.replace_bytes_used(0);
+        let _ = self.mem_tracker.replace_bytes_used(0);
     }
 }
 

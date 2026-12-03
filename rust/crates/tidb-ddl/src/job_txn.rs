@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnapshot};
 use tidb_structure::transaction::{RawRangeVisitor, RawTransaction};
-use tidb_txnkv::transaction::{BufferMutation, BufferMutationOp};
+use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
 /// Go's job transaction: the snapshot's keys with this step's writes over
 /// them (Go's `MemBuffer`). It is the snapshot every handler reads (a
@@ -215,6 +215,11 @@ pub struct StepSession {
     pub start_mode: crate::StartMode,
     /// Go `jobContext`'s per-step state.
     pub step_ctx: JobStepContextRef,
+    /// Go `jobContext.schemaVersionManager`, the DDL's one.
+    pub schema_ver: std::sync::Arc<crate::SchemaVersionManager>,
+    /// Go `worker.seqAllocator`: the owner's job scheduler's counter of
+    /// finished jobs (`job.SeqNum`).
+    pub seq_allocator: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Go `jobContext`'s per-step state, shared by a step's worker and every
@@ -320,8 +325,9 @@ impl MetaSnapshot for JobTxn<'_> {
 
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
         let stored = self.inner.scan_prefix(prefix)?;
-        let end = tidb_kv::key::prefix_scan_end(prefix);
-        Ok(self.overlay(stored, prefix, end.as_deref()))
+        // Go `structure`'s `[prefix, prefix.PrefixNext())`.
+        let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
+        Ok(self.overlay(stored, prefix, Some(&end)))
     }
 
     fn scan_range(&mut self, start: &[u8], end: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
@@ -402,11 +408,27 @@ pub(crate) fn unused_step_session(start_mode: crate::StartMode) -> StepSession {
         }
     }
 
+    struct UnusedStore;
+
+    impl tidb_meta::MetaStore for UnusedStore {
+        fn run_in_new_txn(
+            &self,
+            _: &tidb_gocontext::Context,
+            _: &str,
+            _: bool,
+            _: &mut dyn FnMut(&mut dyn tidb_meta::transaction::MetaTransaction) -> Result<(), tidb_meta::MetaError>,
+        ) -> Result<(), String> {
+            unreachable!("the test's step generates no schema version")
+        }
+    }
+
     StepSession {
         pool: std::sync::Arc::new(UnusedPool),
         buffer: Default::default(),
         sql: Default::default(),
         start_mode,
         step_ctx: Default::default(),
+        schema_ver: std::sync::Arc::new(crate::SchemaVersionManager::new(std::sync::Arc::new(UnusedStore))),
+        seq_allocator: Default::default(),
     }
 }

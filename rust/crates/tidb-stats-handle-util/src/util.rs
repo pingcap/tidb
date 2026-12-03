@@ -90,9 +90,9 @@ pub trait StatsSessionContext: SessionContext {
     fn set_time_zone(&self, value: &str) -> Result<(), SqlExecError>;
     /// Go `SessionVars.Location` after setting `time_zone`.
     fn location(&self) -> String;
-    /// Go `StmtCtx.SetTimeZone`.
+    /// Go `StatementContext.SetTimeZone`.
     fn set_statement_time_zone(&self, value: &str);
-    /// Go `StmtCtx.TimeZone()`.
+    /// Go `StatementContext.TimeZone()`.
     fn statement_time_zone(&self) -> String;
     /// Go `SessionVars.GetSystemVar`: the session's value of `name`, `None`
     /// when the session has not loaded it.
@@ -115,7 +115,7 @@ pub trait StatsSessionContext: SessionContext {
     fn transaction_start_ts(&self, active: bool) -> Result<u64, SqlExecError>;
     /// Go `GetStore().GetOracle().GetTimestamp`: a fresh timestamp.
     fn current_ts(&self) -> Result<u64, SqlExecError>;
-    /// Go `StmtCtx.AffectedRows()`: the rows the last statement changed.
+    /// Go `StatementContext.AffectedRows()`: the rows the last statement changed.
     fn affected_rows(&self) -> u64;
     /// Go `sctx.GetLatestInfoSchema().TableByID(tableID)`'s `Meta()`; `None`
     /// when the latest schema has no such table.
@@ -349,7 +349,10 @@ where
         {
             resume_unwind(payload)
         }
-        Err(_) => Ok(()),
+        // A panic is returned as an error: callers use the callback's
+        // results when the error is nil (TableStatsFromStorage would return
+        // the cached table as newly loaded statistics).
+        Err(_) => Err(error("panic in CallWithSCtx")),
     }
 }
 
@@ -386,11 +389,10 @@ where
             Err(original)
         }
         Err(payload) => {
-            // Go assigns the callback result to the named return only after
-            // the call finishes. If it panics, the deferred transaction
-            // finisher therefore observes nil and attempts COMMIT before the
-            // outer CallWithSCtx recovery runs.
-            let _ = exec_rows(context, "COMMIT", &[]);
+            // Go `fReturned`: the panic does not commit the callback's
+            // partial writes; the transaction rolls back before the outer
+            // CallWithSCtx recovery runs.
+            let _ = exec_rows(context, "rollback", &[]);
             resume_unwind(payload)
         }
     }
@@ -980,6 +982,8 @@ mod tests {
             ["BEGIN PESSIMISTIC", "COMMIT"]
         );
 
+        // Go master (12d84a92765): a panicking callback's partial writes are
+        // rolled back, not committed, and the panic goes on to CallWithSCtx.
         context.executor.calls.lock().unwrap().clear();
         assert!(catch_unwind(AssertUnwindSafe(|| {
             let _ = wrap_txn(&context, |_| -> Result<(), SqlExecError> {
@@ -989,7 +993,7 @@ mod tests {
         .is_err());
         assert_eq!(
             *context.executor.calls.lock().unwrap(),
-            ["BEGIN PESSIMISTIC", "COMMIT"]
+            ["BEGIN PESSIMISTIC", "rollback"]
         );
     }
 
@@ -1256,12 +1260,14 @@ mod tests {
         let context = Arc::new(MockContext::new());
         let factory_context = Arc::clone(&context);
         let pool = AdvancedSessionPool::new(1, move || Ok(Arc::clone(&factory_context)));
-        assert!(call_with_sctx(
+        // Go `TestCallSCtxFailed`: a panic is returned as an error.
+        let err = call_with_sctx(
             &pool,
             |_| -> Result<(), SqlExecError> { panic!("ordinary panic") },
             &[],
         )
-        .is_ok());
+        .unwrap_err();
+        assert!(err.to_string().contains("panic in CallWithSCtx"), "{err}");
         assert_eq!(pool.size(), 0);
         assert_eq!(context.closed.load(Ordering::SeqCst), 1);
     }

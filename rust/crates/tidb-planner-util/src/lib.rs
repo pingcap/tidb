@@ -13,6 +13,10 @@
 // limitations under the License.
 
 //! Go `pkg/planner/util`: ORDER BY items, index-column helpers, null rejection and handle columns.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub mod column_length;
 pub mod column;
 pub mod misc;

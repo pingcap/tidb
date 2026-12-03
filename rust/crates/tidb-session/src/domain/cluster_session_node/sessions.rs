@@ -145,11 +145,15 @@ impl DomainSessions for Domain {
         for (name, value) in [
             ("autocommit", "1".to_owned()),
             ("max_execution_time", "0".to_owned()),
+            ("tidb_dml_max_execution_time", "0".to_owned()),
             (
                 "max_allowed_packet",
                 tidb_config::config_tree::config::get_max_allowed_packet().to_string(),
             ),
             ("tidb_constraint_check_in_place_pessimistic", "ON".to_owned()),
+            // Internal session uses default format to prevent memory leak
+            // problem (Go `EnableChunkRPC = false`).
+            ("tidb_enable_chunk_rpc", "OFF".to_owned()),
         ] {
             session
                 .vars
@@ -245,9 +249,9 @@ impl DomainSessions for Domain {
         // one transaction, exactly as Go's session owns one `kv.Transaction`.
         // Go's `GetSnapshotWithStmtReadTS` beside the for-update snapshot:
         // a statement's non-locking readers read at its read timestamp.
-        let read_slot = Arc::new(Mutex::new(SwappableSnapshot::new()));
-        let slot = Arc::new(Mutex::new(SwappableSnapshot::with_read_view(Arc::clone(&read_slot))));
-        let handle: Arc<Mutex<dyn ClusterSnapshot>> = Arc::clone(&slot) as _;
+        let read_slot = Arc::new(SwappableSnapshot::new());
+        let slot = Arc::new(SwappableSnapshot::with_read_view(Arc::clone(&read_slot)));
+        let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&slot) as _;
         let mut storage = ClusterTableStorage::new(buffer.clone(), handle).with_read_view_slot(read_slot);
         if let Some(mpp) = self.mpp_client.as_ref() {
             storage = storage.with_mpp_client(Arc::clone(mpp));
@@ -334,8 +338,7 @@ impl DomainSessions for Domain {
             let activation_slot = Arc::clone(&slot);
             session.set_statement_txn_activator(Arc::new(move || {
                 activation_slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+
                     .start_ts();
             }));
         }
@@ -351,7 +354,7 @@ impl DomainSessions for Domain {
             // Go plans a stale read from the domain's current statistics.
             let statistics_view = Arc::clone(&self.statistics_view);
             session.set_historical_read_provider(Arc::new(move |ts, resource_group, schema| {
-                let hold = Arc::new(tidb_txnkv::ACTIVE_START_TS.of(transactions.keyspace_id()).hold(ts));
+                let hold = Arc::new(tidb_kv::ACTIVE_START_TS.of(transactions.keyspace_id()).hold(ts));
                 let snapshot = transactions
                     .open_snapshot_at(ts, resource_group)
                     .map_err(tidb_driver_error::DriverError::unsupported)?;
@@ -379,8 +382,7 @@ impl DomainSessions for Domain {
                 // SET retains schema only; each read binds its own native snapshot.
                 drop(
                     historical_slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+
                         .bind(snapshot),
                 );
                 Ok(crate::HistoricalRead {
@@ -410,7 +412,7 @@ impl DomainSessions for Domain {
             let stale_ts_transactions = Arc::clone(&transactions);
             session.set_stale_timestamp_provider(Arc::new(move || stale_ts_transactions.stale_timestamp()));
             session.set_snapshot_schema_provider(Arc::new(move |ts, resource_group, validate| {
-                let _hold = tidb_txnkv::ACTIVE_START_TS.of(transactions.keyspace_id()).hold(ts);
+                let _hold = tidb_kv::ACTIVE_START_TS.of(transactions.keyspace_id()).hold(ts);
                 let snapshot = transactions
                     .open_snapshot_at(ts, resource_group)
                     .map_err(tidb_driver_error::DriverError::unsupported)?;
@@ -1047,7 +1049,7 @@ impl tidb_syssession::SessionContext for ClusterStatsSessionContext {
 }
 
 impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext {
-    /// Go `StmtCtx.AffectedRows()`: the last statement's OK-packet count.
+    /// Go `StatementContext.AffectedRows()`: the last statement's OK-packet count.
     fn affected_rows(&self) -> u64 {
         self.with_session(|session| Ok(session.node.ok_packet.affected_rows))
             .unwrap_or(0)
@@ -1262,7 +1264,7 @@ impl tidb_bindinfo::binding_auto::PlanExploreSessionPool for InternalBindingWrit
             )
         })?;
         // Go bindinfo's `kv.WithInternalSourceType(ctx, kv.InternalTxnBindInfo)`.
-        internal_session.set_internal_request_source(tidb_txnkv::INTERNAL_TXN_BIND_INFO);
+        internal_session.set_internal_request_source(tidb_kv::INTERNAL_TXN_BIND_INFO);
         internal_session.set_global_binding_cache(self.bindings.cache());
         internal_session.enable_privilege_bypass();
         let mut sctx = super::binding_maintenance::BindingRunner(super::SystemSqlExecutor::new(internal_session));
@@ -1311,7 +1313,7 @@ impl crate::binding_arm::GlobalBindingWriter for InternalBindingWriter {
             .open_storage_session(self.connection_id)
             .map_err(to_driver)?;
         // Go bindinfo's `kv.WithInternalSourceType(ctx, kv.InternalTxnBindInfo)`.
-        internal_session.set_internal_request_source(tidb_txnkv::INTERNAL_TXN_BIND_INFO);
+        internal_session.set_internal_request_source(tidb_kv::INTERNAL_TXN_BIND_INFO);
         internal_session.set_global_binding_cache(self.bindings.cache());
         internal_session.enable_privilege_bypass();
         let sctx = super::binding_maintenance::BindingRunner(super::SystemSqlExecutor::new(internal_session));
@@ -1639,7 +1641,7 @@ pub fn start_plan_replayer_handle(domain: &Arc<Domain>) {
         let mut session = domain.open_system_session().map_err(|error| error.error_string())?;
         // Go's `kv.WithInternalSourceType(ctx,
         // kv.InternalTxnStatsForegroundPriority)` around the dump.
-        session.set_internal_request_source(tidb_txnkv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
         Ok(session)
     })));
 }
@@ -1663,7 +1665,7 @@ pub fn setup_extract_handle(domain: &Arc<Domain>) {
         let mut session = domain.open_system_session().map_err(|error| error.error_string())?;
         // Go's `kv.WithInternalSourceType(ctx,
         // kv.InternalTxnStatsForegroundPriority)` around the dump.
-        session.set_internal_request_source(tidb_txnkv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
         Ok(session)
     })));
 }
@@ -1789,7 +1791,7 @@ pub(super) fn context_request_source(context: &dyn tidb_sqlexec::ExecutionContex
     let any = context.as_any();
     any.downcast_ref::<tikv_client::trace::TraceContext>()
         .or_else(|| {
-            any.downcast_ref::<tidb_gocontext::Context>().and_then(tidb_txnkv::trace_context)
+            any.downcast_ref::<tidb_gocontext::Context>().and_then(tidb_kv::trace_context)
         })
         .and_then(tikv_client::util::request_source_value)
 }

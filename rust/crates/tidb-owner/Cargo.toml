@@ -21,3 +21,7 @@ tidb-pd-client = { path = "../tidb-pd-client" }
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+[dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }

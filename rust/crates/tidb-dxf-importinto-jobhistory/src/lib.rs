@@ -1,5 +1,9 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/dxf/importinto/jobhistory`: history-only IMPORT INTO diagnostics.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 use std::collections::BTreeMap;
 use tidb_datatype::Datum;
 use tidb_dxf::*;

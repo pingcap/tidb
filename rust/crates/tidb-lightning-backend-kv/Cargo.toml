@@ -23,10 +23,10 @@ tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-tblctx = { path = "../tidb-tblctx" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-timeutil = { path = "../tidb-timeutil" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 hex = "0.4"
 serde_json = { workspace = true }

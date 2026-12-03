@@ -191,6 +191,19 @@ where
             }
         }
     }
+
+    fn rebuild_all_allocators(&self) {
+        // New allocators, as Go's new table objects carry: a fresh one has
+        // reserved nothing and starts on `GetStep()`.
+        self.allocators
+            .lock()
+            .expect("cluster auto id registry poisoned")
+            .clear();
+        self.sequences
+            .lock()
+            .expect("sequence registry poisoned")
+            .clear();
+    }
 }
 
 impl<S> ClusterTableAutoIds<S>
@@ -239,7 +252,7 @@ where
             }
         }
         let step = if kind == AutoIdKind::RowId {
-            DEFAULT_AUTO_ID_STEP
+            tidb_autoid::get_step()
         } else if kind == AutoIdKind::AutoIncrement && table.sep_auto_inc() {
             1
         } else {
@@ -311,7 +324,7 @@ fn step_for(table: &TableInfo) -> u64 {
     if table.auto_id_cache > 0 {
         table.auto_id_cache as u64
     } else {
-        DEFAULT_AUTO_ID_STEP
+        tidb_autoid::get_step()
     }
 }
 

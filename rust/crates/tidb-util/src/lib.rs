@@ -16,6 +16,10 @@
 //! Every `pkg/util/*` subpackage is its own crate (`tidb-memory`,
 //! `tidb-logutil`, ...); Go's build tags are `tidb-build-tags`' features.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod gogc;
 pub mod misc;
 pub mod prefix_helper;

@@ -19,6 +19,9 @@
 //! (PD keeps one per cluster, so a tenant never writes it).
 //! Separate executable with one test: the bindings are process slots.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 

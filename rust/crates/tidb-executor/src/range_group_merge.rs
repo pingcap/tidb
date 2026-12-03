@@ -144,7 +144,7 @@ where
 
     fn consume(&self, bytes: i64) {
         if let Some(tracker) = &self.mem_tracker {
-            tracker.consume(bytes);
+            let _ = tracker.consume(bytes);
         }
     }
 

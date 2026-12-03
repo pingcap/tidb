@@ -270,9 +270,9 @@ mod tests {
         let root = Tracker::new(LABEL_FOR_SESSION, 1000);
         let agg = Tracker::new(1, -1);
         agg.attach_to(&root);
-        agg.consume(199);
+        let _ = agg.consume(199);
         assert!(!has_enough_data_to_spill(&agg, &root));
-        agg.consume(1);
+        let _ = agg.consume(1);
         assert!(has_enough_data_to_spill(&agg, &root));
     }
 
@@ -281,7 +281,7 @@ mod tests {
         let root = Tracker::new(LABEL_FOR_SESSION, 1000);
         let agg = Tracker::new(1, -1);
         agg.attach_to(&root);
-        agg.consume(1000);
+        let _ = agg.consume(1000);
         let (action, flag) = AggSpillDiskAction::new(&agg);
 
         action.action(&root);
@@ -335,7 +335,7 @@ mod tests {
         let root = Tracker::new(LABEL_FOR_SESSION, 1000);
         let agg = Tracker::new(1, -1);
         agg.attach_to(&root);
-        agg.consume(10);
+        let _ = agg.consume(10);
         let (action, flag) = AggSpillDiskAction::new(&agg);
         let counting = Arc::new(Counting {
             base: BaseOomAction::default(),
@@ -533,7 +533,7 @@ impl ParallelHashAggSpillHelper {
         let result = (|| {
             for spilled_file in &mut spilled_files_io {
                 let (mem_delta, expand_mem) = self.restore_from_one_spill_file(ctx, &mut restored_data, spilled_file)?;
-                self.mem_tracker.consume(mem_delta);
+                self.mem_tracker.consume(mem_delta)?;
                 restored_mem += mem_delta + expand_mem;
             }
             Ok::<_, ExecError>(())
@@ -596,7 +596,7 @@ impl ParallelHashAggSpillHelper {
                 .collect();
             let delta = restored_data.set(key, results);
             if delta > 0 {
-                self.mem_tracker.consume(delta);
+                self.mem_tracker.consume(delta)?;
             }
         }
         Ok(total_mem_delta)

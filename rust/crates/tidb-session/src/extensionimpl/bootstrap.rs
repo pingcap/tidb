@@ -51,7 +51,7 @@ impl BootstrapContext for Context {
             .unwrap_or_else(tikv_client::trace::TraceContext::new);
         let context = tikv_client::util::with_internal_source_type(
             &trace,
-            tidb_txnkv::INTERNAL_TXN_BOOTSTRAP,
+            tidb_kv::INTERNAL_TXN_BOOTSTRAP,
         );
         let Some(mut rs) = self
             .sql_executor

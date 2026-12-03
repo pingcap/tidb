@@ -15,6 +15,10 @@
 //! Go master `pkg/executor/internal/util`: the touched-row marking shared by
 //! the materialized view executors.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod touched_rows;
 
 pub use touched_rows::mark_touched_rows_by_column;

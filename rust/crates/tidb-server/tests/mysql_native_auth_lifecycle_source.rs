@@ -313,6 +313,52 @@ fn nonnative_client_plugin_runs_real_auth_switch_packet_sequence() {
     assert_eq!(tracker.active(), 0);
 }
 
+/// Go `TestAuthPlugin2`'s `FakeUser` and `FakeAuthSwitch`: the account's
+/// plugin is the failpoint's (here `caching_sha2_password`, so a native
+/// client is switched to it), and under `FakeAuthSwitch` no switch request is
+/// sent: the client plugin's name stands in for the response.
+#[test]
+fn fake_user_and_fake_auth_switch_like_go() {
+    let first_reply = |fake_switch: bool| -> Vec<u8> {
+        let _user = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/FakeUser", r#"return("caching_sha2_password")"#);
+        let _switch = fake_switch.then(|| tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/FakeAuthSwitch", "return(1)"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let tracker = Arc::new(ConnectionTracker::default());
+        let factory = Arc::new(RecordingFactory::default());
+        let worker_tracker = Arc::clone(&tracker);
+        let worker_factory = Arc::clone(&factory);
+        let worker = std::thread::spawn(move || {
+            let (stream, peer_addr) = listener.accept().unwrap();
+            let _ = serve_mysql_connection(
+                stream,
+                peer_addr,
+                ConnectionCancellation::default(),
+                worker_factory.as_ref(),
+                &users(),
+                &worker_tracker,
+                DEFAULT_MAX_ALLOWED_PACKET,
+            );
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut reader = PacketReader::new(client.try_clone().unwrap());
+        reader.set_sequence(0);
+        let salt = handshake_salt(&reader.read_packet().unwrap());
+        write_packet(&mut client, 1, &handshake_response("alice", NATIVE_PLUGIN, &native_response(b"secret", &salt)));
+        reader.set_sequence(2);
+        let reply = reader.read_packet().unwrap();
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        worker.join().unwrap();
+        reply
+    };
+    let switch = AuthSwitchRequest::parse_payload(&first_reply(false)).unwrap();
+    assert_eq!(switch.client_plugin, "caching_sha2_password");
+    // No switch request (0xfe): `caching_sha2_password`'s own exchange
+    // follows on the plugin name the failpoint stood in for the response.
+    assert_ne!(first_reply(true)[0], 0xfe);
+}
+
 fn rejected_packet(user: &str, password: Option<&[u8]>) -> Vec<u8> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();

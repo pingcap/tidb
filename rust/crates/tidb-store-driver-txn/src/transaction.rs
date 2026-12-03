@@ -16,7 +16,7 @@
 //! `tikvStore.Begin` (`RealOptimisticTransactionOpener`), the transaction
 //! facade (`client`) and the commit-protocol choice. The `pkg/kv` contracts
 //! and client-go-level outcomes it reports through stay in
-//! `tidb_txnkv::transaction`.
+//! `tidb_kv::transaction`.
 
 mod call_interceptor;
 mod coordinator;
@@ -28,3 +28,6 @@ pub use coordinator::{
 
 /// TiDB facade over the native optimistic and pessimistic transaction owner.
 pub mod client;
+
+/// Go `tikvSnapshot`: a transaction's reads, which its readers share.
+pub mod snapshot;

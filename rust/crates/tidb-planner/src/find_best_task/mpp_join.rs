@@ -255,6 +255,9 @@ fn calc_hash_exchange_size_by_child(
 /// Go `preferMppBCJ`: if we can use mpp broadcast join, that's our first
 /// choice.
 fn prefer_mpp_bcj(op: &LogicalJoin, plan: &LogicalPlan, ctx: &DispatchContext<'_>) -> bool {
+    if op.join_type == LogicalJoinType::FullOuter {
+        return false;
+    }
     if op.equal_conditions.is_empty() && ctx.mpp_join.allow_cartesian_bcj == 2 {
         return true;
     }
@@ -494,6 +497,13 @@ fn try_to_get_mpp_hash_join(
             }
         }
     }
+
+    // set preferredBuildIndex for test
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/mockPreferredBuildIndex", |value| {
+        if !ctx.in_restricted_sql {
+            preferred_build_index = usize::try_from(value.int()).unwrap_or(0);
+        }
+    });
 
     let mpp_prop = |partition_tp, partition_cols, expected_cnt, can_add_enforcer| PhysicalProperty {
         task_tp: TaskType::Mpp,

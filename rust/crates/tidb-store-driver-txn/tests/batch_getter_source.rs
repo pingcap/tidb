@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use tidb_txnkv::{BatchGetError, BatchGetOptions, BatchGetter, GetOptions, Getter, Key, ValueEntry};
+use tidb_kv::{BatchGetError, BatchGetOptions, BatchGetter, GetOptions, Getter, Key, ValueEntry};
 use tidb_store_driver_txn::batch_getter::BufferBatchGetter;
 use tidb_store_driver_txn::batch_getter::BatchBufferGetter;
 

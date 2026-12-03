@@ -1201,7 +1201,7 @@ fn collect_batched(mut iterator: BatchedSnapshotIterator) -> Vec<Vec<u8>> {
 fn source_go_internal_unionstore_memdb_test_TestBatchedSnapshotIter() {
     for count in [3u8, 17, 64] {
         for reverse in [false, true] {
-            let mut db = MemDb::new();
+            let db = MemDb::new();
             for value in 0..count {
                 db.set(&[0, value], &[0, value]).unwrap();
             }
@@ -1238,7 +1238,7 @@ fn source_go_internal_unionstore_memdb_test_TestBatchedSnapshotIter() {
 
 #[test]
 fn source_go_internal_unionstore_memdb_test_TestBatchedSnapshotIterEdgeCase_EdgeCases() {
-    let mut db = MemDb::new();
+    let db = MemDb::new();
     let stage = db.staging();
     let snapshot = db.snapshot();
     assert!(!snapshot.batched_iter(Some(&[1]), Some(&[1]), false).valid());
@@ -1266,7 +1266,7 @@ fn source_go_internal_unionstore_memdb_test_TestBatchedSnapshotIterEdgeCase_Edge
 
 #[test]
 fn source_go_internal_unionstore_memdb_test_TestBatchedSnapshotIterEdgeCase_BoundaryTests() {
-    let mut db = MemDb::new();
+    let db = MemDb::new();
     for key in [[1, 0], [1, 2], [1, 4], [1, 6], [1, 8]] {
         db.set(&key, &key).unwrap();
     }
@@ -1289,7 +1289,7 @@ fn source_go_internal_unionstore_memdb_test_TestBatchedSnapshotIterEdgeCase_Boun
 #[test]
 fn source_go_internal_unionstore_memdb_test_TestBatchedSnapshotIterEdgeCase_AlphabeticalOrder() {
     let keys = [vec![2], vec![2, 1], vec![2, 1, 1], vec![2, 1, 1, 1]];
-    let mut db = MemDb::new();
+    let db = MemDb::new();
     for key in &keys {
         db.set(key, key).unwrap();
     }
@@ -1309,7 +1309,7 @@ fn source_go_internal_unionstore_memdb_test_TestBatchedSnapshotIterEdgeCase_Alph
 
 #[test]
 fn source_go_internal_unionstore_memdb_test_TestBatchedSnapshotIterEdgeCase_BatchSizeGrowth() {
-    let mut db = MemDb::new();
+    let db = MemDb::new();
     for value in 0..100u8 {
         db.set(&[3, value], &[3, value]).unwrap();
     }
@@ -1323,7 +1323,7 @@ fn source_go_internal_unionstore_memdb_test_TestBatchedSnapshotIterEdgeCase_Batc
 
 #[test]
 fn source_go_internal_unionstore_memdb_test_TestBatchedSnapshotIterEdgeCase_SnapshotChange() {
-    let mut db = MemDb::new();
+    let db = MemDb::new();
     db.set(&[0], &[0]).unwrap();
     let stage = db.staging();
     let snapshot = db.snapshot();
@@ -1851,7 +1851,7 @@ fn source_pipelined_batch_get_refreshes_remote_cache() {
         b"one".to_vec(),
     )])));
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut db = MemDb::new();
+    let db = MemDb::new();
     db.configure_managed_pipelined_flush(|_, _, _| ManagedPipelinedFlushOutcome {
         metadata: ManagedPipelinedFlushMetadata::default(),
         result: Ok(()),

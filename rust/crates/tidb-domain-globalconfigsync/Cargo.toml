@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 tidb-proto = { path = "../tidb-proto" }
 tracing = "0.1"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

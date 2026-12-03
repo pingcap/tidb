@@ -15,6 +15,9 @@
 //! Go `pkg/planner/core/rule/rule_partition_pruning_test.go` range-columns
 //! pruning benchmarks.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -70,8 +73,8 @@ fn benchmark_spec(parts: usize) -> (PartitionExpr, PartitionInfo) {
 
 fn benchmark_range() -> Range {
     Range {
-        low_val: vec![Datum::UInt(11_000)],
-        high_val: vec![Datum::MaxValue],
+        low_val: vec![Datum::UInt(11_000)].into(),
+        high_val: vec![Datum::MaxValue].into(),
         collators: vec![Collation::Binary],
         low_exclude: true,
         high_exclude: false,

@@ -108,16 +108,20 @@ impl StepObjects<'_> {
     }
 }
 
-/// Why the step may not write its objects: a label rule or range bundle
-/// without a journal baseline before the keyspace's cutover, or one the
-/// cutover held back, as of the step's `snapshot`. `None` otherwise (any
+/// Why the step may not make `write`'s PD writes: a label rule or range
+/// bundle without a journal baseline before the keyspace's cutover, or one
+/// the cutover held back, as of the step's `snapshot`. `None` otherwise (any
 /// other failure surfaces at the prepare).
 pub(crate) fn refusal<S: tidb_infoschema::cluster_catalog::MetaSnapshot>(
-    mut snapshot: S,
-    objects: &StepObjects<'_>,
+    snapshot: &mut S,
+    keyspace_id: u32,
+    write: &crate::cluster_ddl::DdlWrite,
 ) -> Option<String> {
+    let codec = tidb_domain_infosync::info_syncer::store_codec(keyspace_id);
+    let labels = write.label_rules.iter().map(|step| (&step.write, step.error_context)).collect::<Vec<_>>();
+    let objects = StepObjects { codec: codec.as_ref(), bundles: &write.placement_bundles, labels: &labels, resource_group: None };
     let planned = objects.planned().ok()?;
-    let missing = tidb_ddl_pdjournal::journal::missing_baseline(&mut super::pd_baseline::SnapshotRead(&mut snapshot), &planned);
+    let missing = tidb_ddl_pdjournal::journal::missing_baseline(&mut super::pd_baseline::SnapshotRead(snapshot), &planned);
     missing.ok().flatten().map(|refusal| refusal.to_string())
 }
 
@@ -188,7 +192,7 @@ impl ExternalDelivery {
         (mut snapshot, mut catalog): (S, S),
         objects: &StepObjects<'_>,
         start_ts: u64,
-    ) -> Result<Vec<tidb_txnkv::transaction::BufferMutation>, String> {
+    ) -> Result<Vec<tidb_kv::transaction::BufferMutation>, String> {
         let planned = objects.planned()?;
         let records = self.prepare(
             journal,
@@ -199,7 +203,7 @@ impl ExternalDelivery {
         )?;
         records
             .into_iter()
-            .map(|(key, value)| tidb_txnkv::transaction::BufferMutation::set(key, value).map_err(|error| error.to_string()))
+            .map(|(key, value)| tidb_kv::transaction::BufferMutation::set(key, value).map_err(|error| error.to_string()))
             .collect()
     }
 

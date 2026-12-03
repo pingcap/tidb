@@ -25,6 +25,10 @@
 //! generate this enum yet, so [`ItemInterval`] carries the same wire numbers
 //! and the same cast.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 /// Go `DefTiDBTopSQLEnable`.

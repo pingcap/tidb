@@ -61,12 +61,17 @@ pub(crate) fn get_partition_ids_after_pruning(
     Ok(idx_arr.iter().map(|&idx| definitions[idx].id).collect())
 }
 
+/// Go `adaptiveLimitSingleReadTable`: an unpartitioned table's metadata.
+pub(crate) fn adaptive_limit_single_read_table(table: Option<&tidb_model::GoShared<tidb_model::TableInfo>>) -> bool {
+    table.is_some_and(|table| table.read().partition.is_none())
+}
+
 /// Go `IndexReaderExecutor`.
 pub struct IndexReaderExecutor {
     meta: ExecutorMeta,
     ctx: crate::StmtContext,
     /// Go `dctx.Client`.
-    client: Arc<dyn tidb_txnkv::Client>,
+    client: Arc<dyn tidb_kv::Client>,
     /// Go `plans` (`v.IndexPlans`), the index scan first.
     index_plan: PhysicalPlan,
     /// Go `getPhysicalPlanIDs(e.plans)`.
@@ -88,7 +93,7 @@ pub struct IndexReaderExecutor {
     range_rebuild: Option<crate::access_path::RangeRebuilder>,
     /// Go `open(ctx, kvRanges)`'s key ranges, which its caller built
     /// (`buildIndexReaderForIndexJoin`).
-    fixed_kv_ranges: Option<Vec<tidb_txnkv::KeyRange>>,
+    fixed_kv_ranges: Option<Vec<tidb_kv::KeyRange>>,
     keep_order: bool,
     desc: bool,
     /// Go `byItems`.
@@ -110,13 +115,36 @@ pub struct IndexReaderExecutor {
     /// Go `partRangeMap`: an index join task's ranges of each partition.
     part_range_map: Option<std::collections::HashMap<i64, Vec<tidb_ranger::types::Range>>>,
     /// Go `kvRanges`.
-    kv_ranges: Vec<tidb_txnkv::KeyRange>,
+    kv_ranges: Vec<tidb_kv::KeyRange>,
     /// Go `dummy`: not a real reader, only the KV ranges a union scan reads
     /// the cached or temporary table's entries over (`setDummy`).
     dummy: bool,
 }
 
 impl IndexReaderExecutor {
+    /// Go `adaptiveLimitSingleReadEligible`'s `*IndexReaderExecutor` arm: a
+    /// keep-order read of one unpartitioned table's ranges, without grouped
+    /// ranges, a merge or partitions.
+    pub(crate) fn adaptive_limit_single_read_eligible(&self) -> bool {
+        if !self.keep_order
+            || self.dummy
+            || !self.grouped_ranges.is_empty()
+            || !self.by_items.is_empty()
+            || self.table_ids.len() != 1
+            || self.part_range_map.as_ref().is_some_and(|map| !map.is_empty())
+            || !self.partition_id_map.is_empty()
+        {
+            return false;
+        }
+        // Go `e.plans[0]`: the index scan under the pushed-down operators.
+        let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);
+        match plans.first().copied() {
+            Some(PhysicalPlan::IndexScan(scan)) => {
+                adaptive_limit_single_read_table(scan.table.as_ref()) && scan.group_by_col_idxs.is_empty()
+            }
+            _ => false,
+        }
+    }
     /// Go `buildIndexReader` for a `kv.TiKV` reader: `buildNoRangeIndexReader`,
     /// then, for a dynamically pruned partitioned table, its partitions -- a
     /// `TableDualExec` when none survive.
@@ -240,7 +268,7 @@ impl IndexReaderExecutor {
             output_offsets,
             net_data_size: index_plan.cop_net_data_size(
                 true,
-                tidb_config::tikvcfg::get_global_config().tikv_client.enable_chunk_rpc,
+                crate::builder_utils::enable_chunk_rpc(ctx),
             ),
             result: None,
             mem_tracker: None,
@@ -258,7 +286,7 @@ impl IndexReaderExecutor {
     ///
     /// # Errors
     /// As [`Executor::open`].
-    pub(crate) fn open_with_kv_ranges(&mut self, kv_ranges: Vec<tidb_txnkv::KeyRange>) -> Result<(), ExecError> {
+    pub(crate) fn open_with_kv_ranges(&mut self, kv_ranges: Vec<tidb_kv::KeyRange>) -> Result<(), ExecError> {
         self.fixed_kv_ranges = Some(kv_ranges);
         self.open()
     }
@@ -269,7 +297,7 @@ impl IndexReaderExecutor {
     }
 
     /// Go `kvRanges` and `outputColumns`' indices (`buildMemIndexReader`).
-    pub(crate) fn kv_ranges_and_output_offsets(&self) -> (&[tidb_txnkv::KeyRange], &[u32]) {
+    pub(crate) fn kv_ranges_and_output_offsets(&self) -> (&[tidb_kv::KeyRange], &[u32]) {
         (&self.kv_ranges, &self.output_offsets)
     }
 
@@ -283,10 +311,14 @@ impl IndexReaderExecutor {
         (self.table_ids[0], self.index_id)
     }
 
-    /// Go `buildKVRangesForIndexReader`.
-    fn build_kv_ranges(&self) -> Result<Vec<tidb_txnkv::KeyRange>, ExecError> {
+    /// Go `buildKVRangesForIndexReader`, with Go `e.ranges` as `Open` left
+    /// them (rebuilt over the outer row under `corColInAccess`); `None` for
+    /// the key ranges an index join's caller built.
+    fn build_kv_ranges(
+        &self,
+    ) -> Result<(Vec<tidb_kv::KeyRange>, Option<Vec<tidb_ranger::types::Range>>), ExecError> {
         if let Some(fixed) = &self.fixed_kv_ranges {
-            return Ok(fixed.clone());
+            return Ok((fixed.clone(), None));
         }
         // Go `corColInAccess`: the ranges rebuilt over the outer row, and
         // `groupedRanges` with them when the scan groups them.
@@ -303,6 +335,7 @@ impl IndexReaderExecutor {
             }
             None => (self.ranges.clone(), self.grouped_ranges.clone()),
         };
+        let open_ranges = ranges.clone();
         // Go `groupedRanges`, or the ranges as one group.
         let grouped_ranges = if grouped_ranges.is_empty() { vec![ranges] } else { grouped_ranges };
         let zone = tidb_exprctx::Columns::time_zone(&self.ctx);
@@ -317,7 +350,34 @@ impl IndexReaderExecutor {
                 results.extend(kv_ranges.into_iter().flatten());
             }
         }
-        Ok(results)
+        Ok((results, Some(open_ranges)))
+    }
+
+    /// Go `Open`'s `rowCountUpperBound`: only a Scan -> Limit DAG with a
+    /// small limit not smaller than the number of ranges needs it. With
+    /// `partRangeMap`, `e.ranges` is not what each partition is sent, so no
+    /// bound is derived.
+    fn row_count_upper_bound(
+        &self,
+        dag: &tidb_proto::tipb::DagRequest,
+        ranges: Option<&[tidb_ranger::types::Range]>,
+    ) -> Option<u64> {
+        let ranges = ranges?;
+        let limit = tidb_distsql::scan_limit_with_minimal_concurrency(dag)?;
+        if ranges.len() as u64 > limit || self.part_range_map.as_ref().is_some_and(|map| !map.is_empty()) {
+            return None;
+        }
+        let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);
+        let Some(PhysicalPlan::IndexScan(scan)) = plans.first().copied() else {
+            return None;
+        };
+        let table = scan.table.as_ref()?.read();
+        tidb_ranger::row_count_bound::row_count_upper_bound_by_unique_key(
+            Some(&table),
+            &scan.idx_cols,
+            &scan.idx_col_lens,
+            ranges,
+        )
     }
 
     /// Go `buildIndexReaderForIndexJoin` over a dynamically pruned
@@ -346,8 +406,8 @@ impl IndexReaderExecutor {
     fn select_result(
         &self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-        dag: tidb_proto::tipb::DagRequest,
-        kv_ranges: Vec<tidb_txnkv::KeyRange>,
+        dag: crate::cop_reader::TableReadDag<'_>,
+        kv_ranges: Vec<tidb_kv::KeyRange>,
     ) -> Result<SelectResponseIter, ExecError> {
         crate::cop_reader::open_table_read(
             self.client.as_ref(),
@@ -355,8 +415,7 @@ impl IndexReaderExecutor {
             crate::cop_reader::TableRead {
                 store_type: tidb_kv::store_type::StoreType::TiKv,
                 dag,
-                key_ranges: kv_ranges,
-                key_range_hints: Vec::new(),
+                key_ranges: tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_ranges).into(),
                 partition_id_and_ranges: Vec::new(),
                 batch_cop: false,
                 schema_version: 0,
@@ -406,11 +465,15 @@ impl Executor for IndexReaderExecutor {
         Some(self)
     }
 
+    fn adaptive_limit_node(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     /// Go `IndexReaderExecutor.Open` / `open`.
     fn open(&mut self) -> Result<(), ExecError> {
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx)
             .with_estimated_net_bytes(self.net_data_size);
-        let mut kv_ranges = self.build_kv_ranges()?;
+        let (mut kv_ranges, open_ranges) = self.build_kv_ranges()?;
         // Go `ConstructDAGReq(b.sctx, v.IndexPlans, kv.TiKV)`, rebuilt here,
         // so a correlated filter reads the outer row as `corColInFilter` does.
         let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);
@@ -422,6 +485,9 @@ impl Executor for IndexReaderExecutor {
         )
         .map_err(|error| ExecError::Internal(error.to_string().into()))?;
         dag.output_offsets.clone_from(&self.output_offsets);
+        let row_count_upper_bound = self.row_count_upper_bound(&dag, open_ranges.as_deref());
+        // Go `buildKVReq`: `SetDAGRequestWithRowCountUpperBound` when the
+        // ranges bound the rows.
         self.result = None;
         // Treat temporary table as dummy table, avoid sending distsql request
         // to TiKV (its KV ranges are left in build order).
@@ -444,9 +510,17 @@ impl Executor for IndexReaderExecutor {
         // Go `needMergeSort(e.byItems, len(kvRanges))`: one request a key
         // range, merged by `byItems`.
         if !self.by_items.is_empty() && kv_ranges.len() > 1 {
+            let dag = crate::cop_reader::PreparedTableReadDag::new(&dag)
+                .map_err(|error| ExecError::Internal(error.into()))?;
             let results = kv_ranges
                 .into_iter()
-                .map(|kv_range| self.select_result(&statement, dag.clone(), vec![kv_range]))
+                .map(|kv_range| {
+                    self.select_result(
+                        &statement,
+                        crate::cop_reader::TableReadDag::Prepared(&dag).with_row_count_upper_bound(row_count_upper_bound),
+                        vec![kv_range],
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let merged = crate::range_group_merge::SortedSelectResults::new(
                 self.meta.clone(),
@@ -458,7 +532,7 @@ impl Executor for IndexReaderExecutor {
             self.result = Some(ReaderResult::Sorted(merged));
             return Ok(());
         }
-        self.result = Some(ReaderResult::One(self.select_result(&statement, dag, kv_ranges)?));
+        self.result = Some(ReaderResult::One(self.select_result(&statement, crate::cop_reader::TableReadDag::from(dag).with_row_count_upper_bound(row_count_upper_bound), kv_ranges)?));
         Ok(())
     }
 

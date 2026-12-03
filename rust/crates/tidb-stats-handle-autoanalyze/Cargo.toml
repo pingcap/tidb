@@ -16,6 +16,7 @@ tidb-syssession = { path = "../tidb-syssession" }
 tidb-table = { path = "../tidb-table" }
 chrono.workspace = true
 tidb-log = { path = "../tidb-log" }
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
@@ -25,3 +26,6 @@ tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

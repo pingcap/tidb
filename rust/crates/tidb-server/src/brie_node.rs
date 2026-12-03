@@ -23,7 +23,7 @@ use std::time::Duration;
 use tidb_br::errors::{errorf, Result};
 use tidb_domain_core::domain::Domain;
 use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, TikvTxn};
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 
 /// Each snapshot read's deadline.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -38,7 +38,7 @@ impl TikvBrieNode {
     pub(crate) fn new(
         store: TikvStore,
         opener: RealOptimisticTransactionOpener,
-        client: Arc<dyn tidb_txnkv::Client>,
+        client: Arc<dyn tidb_kv::Client>,
         domain: Arc<Domain>,
     ) -> Self {
         Self {
@@ -70,7 +70,7 @@ impl tidb_executor::brie::BrieNode for TikvBrieNode {
 struct BrStorage {
     store: TikvStore,
     opener: Arc<RealOptimisticTransactionOpener>,
-    client: Arc<dyn tidb_txnkv::Client>,
+    client: Arc<dyn tidb_kv::Client>,
 }
 
 /// Go `GetSnapshot(kv.NewVersion(ts))`: a read-only transaction at `ts`.
@@ -85,14 +85,14 @@ impl BrSnapshot {
 impl Drop for BrSnapshot {
     fn drop(&mut self) {
         if let Some(txn) = self.0.take() {
-            let _ = txn.finish_without_writes();
+            let _ = txn.rollback();
         }
     }
 }
 
 impl tidb_br::glue::KvSnapshot for BrSnapshot {
     fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let call = tidb_txnkv::UnaryCallContext::with_timeout(READ_TIMEOUT);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), READ_TIMEOUT).0;
         self.txn()
             .snapshot_get(key, &call)
             .map(|r| r.value)
@@ -105,7 +105,7 @@ impl tidb_br::glue::KvSnapshot for BrSnapshot {
         end: &[u8],
         limit: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let call = tidb_txnkv::UnaryCallContext::with_timeout(READ_TIMEOUT);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), READ_TIMEOUT).0;
         self.txn()
             .snapshot_scan(start, end, limit, &call)
             .map_err(|e| errorf(e.to_string()))
@@ -141,7 +141,7 @@ impl tidb_br::glue::Storage for BrStorage {
         self.store.get_timestamp_async().wait().map_err(errorf)
     }
 
-    fn get_client(&self) -> Arc<dyn tidb_txnkv::Client> {
+    fn get_client(&self) -> Arc<dyn tidb_kv::Client> {
         Arc::clone(&self.client)
     }
 
@@ -240,7 +240,7 @@ impl tidb_br::glue::Domain for BrDomain {
         store
             .run_in_new_txn(
                 &tidb_gocontext::Context::background(),
-                tidb_txnkv::INTERNAL_TXN_BR,
+                tidb_kv::INTERNAL_TXN_BR,
                 true,
                 &mut |txn| {
                     let m = MetaIds(tidb_meta::transaction::Mutator::new(txn));
@@ -499,7 +499,7 @@ impl BrSession {
             .with_session_context(|context| {
                 tidb_domain_core::sys_session::exec_sql(
                     context,
-                    tidb_txnkv::INTERNAL_TXN_BR,
+                    tidb_kv::INTERNAL_TXN_BR,
                     sql,
                     args,
                 )

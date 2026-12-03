@@ -402,7 +402,7 @@ pub(super) fn tidb_server_memory_limit(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    let total = tidb_memory::mem_total().unwrap_or_default();
+    let total = tidb_memory::get_mem_total_ignore_err();
     let parsed =
         crate::varsutil::parse_memory_limit(total, &validated.value, original).map_err(|_| {
             ValidationError::SqlError(SqlError::new(

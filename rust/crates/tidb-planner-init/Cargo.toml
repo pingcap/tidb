@@ -19,3 +19,6 @@ all = "warn"
 
 [dependencies]
 tidb-planner = { path = "../tidb-planner" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

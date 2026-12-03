@@ -37,7 +37,6 @@ use tidb_terror::MysqlError;
 use super::mview_refresh::{annotate, plain, read_refresh_info_snapshot, set_session_vars, sys_sql};
 use super::MvSession;
 
-const FP: &str = "github.com/pingcap/tidb/pkg/executor/";
 const DIFFER_TYPE_BASE_NAME: &str = "_Differ_type_";
 const DIFFER_TYPE: &str = "mview_differ";
 const VACUUM_TYPE: &str = "mview_vacuum";
@@ -112,7 +111,7 @@ fn build_compare_materialized_view_select_sql(schema: &str, table: &str, visible
 
 /// Go master `resolveCompareMaterializedViewOutputWriterBatchBytes`.
 fn resolve_compare_materialized_view_output_writer_batch_bytes() -> usize {
-    let limit = (tidb_txnkv::txn_total_size_limit() / 4).min(OUTPUT_WRITER_BATCH_BYTES_CAP);
+    let limit = (tidb_kv::txn_total_size_limit() / 4).min(OUTPUT_WRITER_BATCH_BYTES_CAP);
     usize::try_from(limit).unwrap_or(usize::MAX).max(1)
 }
 
@@ -173,9 +172,9 @@ impl<S: MvSession> CompareOutputWriter<S> {
         let rows = std::mem::take(&mut self.pending);
         self.pending_bytes = 0;
         sys_sql(&mut self.session, &format!("{prefix}{}", rows.join(", ")), &[])?;
-        if let Some(value) = tidb_failpoint::eval(&format!("{FP}mockCompareMaterializedViewOutputFlushError")) {
+        if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockCompareMaterializedViewOutputFlushError") {
             return Err(plain(
-                value.as_string().map_or("mock compare materialized view output flush error", |message| message).to_owned(),
+                value.as_string().unwrap_or_else(|| "mock compare materialized view output flush error".to_owned()),
             ));
         }
         Ok(())

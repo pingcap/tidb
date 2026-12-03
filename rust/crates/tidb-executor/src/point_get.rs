@@ -125,6 +125,8 @@ pub struct PointGetExecutor {
     output_columns: Vec<HandleOutputColumn>,
     /// The statement's row-decode flags and time zone (Go `rowDecoder`'s).
     decode_context: tidb_table::tables::RowDecodeContext,
+    /// Compiled output slots for the direct Row V2 path.
+    projection: Option<tidb_table::tables::PreparedPointGetRowDecoder>,
     /// Go `done`.
     done: bool,
     produced: tidb_executor_internal_exec::RowCount,
@@ -167,6 +169,10 @@ impl PointGetExecutor {
         output_columns: Vec<HandleOutputColumn>,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
+        let projection = output_columns.iter().map(|output| match output {
+            HandleOutputColumn::Stored(offset) => Some(*offset),
+            _ => None,
+        }).collect::<Option<Vec<_>>>().and_then(|offsets| table.point_row_projection(&offsets));
         Self {
             meta,
             table,
@@ -178,6 +184,7 @@ impl PointGetExecutor {
             consistency_report: None,
             output_columns,
             decode_context,
+            projection,
             done: false,
             produced: tidb_executor_internal_exec::RowCount::default(),
         }
@@ -268,6 +275,20 @@ impl PointGetExecutor {
             .table
             .lookup_unique_with_partition(&mut *self.store, index_id, index_values, &zone)
             .map_err(|error| ExecError::unsupported(format!("unique index lookup failed: {error:?}")))?;
+        if found.is_some() {
+            // Go: "The injection is used to simulate following scenario: 1.
+            // Session A create a point get query but pause before second time
+            // `GET` kv from backend 2. Session B create an UPDATE query to
+            // update the record that will be obtained in step 1 3. Then point
+            // get retrieve data from backend after step 2 finished". Go closes
+            // the channel the statement's ctx carries; here the test registers
+            // that signal as step1's call.
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pointGetRepeatableReadTest-step1", |_| {
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/pointGetRepeatableReadTest-step1", &mut ());
+                // Go: "Wait `UPDATE` finished".
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pointGetRepeatableReadTest-step2", |_| {});
+            });
+        }
         // Go `checkGlobalIndexPartition`: the entry's partition must be one
         // the statement names and one the running DDL does not hide.
         Ok(found
@@ -297,7 +318,7 @@ impl PointGetExecutor {
         };
         let tbl = self.table.meta().read().clone();
         let idx = index.read().clone();
-        let handle_encode = |_: &tidb_txnkv::Handle| record_key.clone();
+        let handle_encode = |_: &tidb_kv::Handle| record_key.clone();
         let index_encode = |_: &tidb_logutil_consistency::RecordData| idx_key.clone();
         let reporter = tidb_logutil_consistency::Reporter {
             handle_encode: &handle_encode,
@@ -377,6 +398,12 @@ impl Executor for PointGetExecutor {
             return Ok(());
         };
         self.table.note_keys_read(1).map_err(ExecError::from)?;
+        if let Some(projection) = &self.projection {
+            if projection.try_append_v2_row(&value, req).map_err(ExecError::from)? {
+                self.produced.set(self.produced.get() + 1);
+                return Ok(());
+            }
+        }
         let row = tidb_table::tables::PointRowDecoder::new(&self.table)
             .decode(&self.table, &handle, &value, &self.decode_context)
             .map_err(ExecError::from)?;

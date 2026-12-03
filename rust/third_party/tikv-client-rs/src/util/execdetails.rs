@@ -2501,7 +2501,7 @@ mod tests {
             let details = Arc::new(ExecDetails::default());
             let context =
                 context_with_exec_details(&crate::trace::TraceContext::new(), details.clone());
-            let mut txn = transaction(true);
+            let txn = transaction(true);
             crate::trace::with_trace_context(context, txn.get(vec![5_u8]))
                 .await
                 .unwrap();
@@ -2541,7 +2541,7 @@ mod tests {
             let network = Arc::new(crate::traffic::NetworkTrafficDetails::default());
             let context =
                 context_with_exec_details(&crate::trace::TraceContext::new(), details.clone());
-            let mut txn = transaction(false);
+            let txn = transaction(false);
             crate::trace::with_trace_context(
                 context,
                 crate::traffic::with_network_traffic_details(network.clone(), txn.get(vec![5_u8])),
@@ -2552,7 +2552,7 @@ mod tests {
             assert_eq!(network.snapshot(), Default::default());
 
             let network = Arc::new(crate::traffic::NetworkTrafficDetails::default());
-            let mut txn = transaction(false);
+            let txn = transaction(false);
             crate::traffic::with_network_traffic_details(network.clone(), txn.get(vec![5_u8]))
                 .await
                 .unwrap();

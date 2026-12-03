@@ -254,6 +254,28 @@ fn test_single() {
     owner.close();
 }
 
+/// Go `TestSingle`'s "retry on lease revoked before election"
+/// (`beforeElectionCampaign`).
+#[test]
+fn test_single_retry_on_lease_revoked_before_election() {
+    let store = Arc::new(FakeStore::default());
+    let owner = manager(Arc::clone(&store), "1", "/owner/key");
+    let counter = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let (revoker, seen) = (Arc::clone(&store), Arc::clone(&counter));
+    let _campaign = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/owner/beforeElectionCampaign",
+        move |lease| {
+            if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 <= 2 {
+                revoker.revoke(*lease.downcast_mut::<i64>().expect("the session lease"));
+            }
+        },
+    );
+    owner.campaign_owner(&[]).unwrap();
+    wait_until(|| owner.is_owner());
+    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 3);
+    owner.close();
+}
+
 #[test]
 fn test_set_and_get_owner_op_value() {
     let store = Arc::new(FakeStore::default());
@@ -268,20 +290,61 @@ fn test_set_and_get_owner_op_value() {
         OpType::SYNC_UPGRADING_STATE
     );
     assert_eq!(owner.get_owner_id(&Context::background()).unwrap(), "one");
+
+    // test del owner key when SetOwnerOpValue
+    {
+        let _del = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/owner/MockDelOwnerKey",
+            r#"return("delOwnerKeyAndNotOwner")"#,
+        );
+        let error = owner.set_owner_op_value(&Context::background(), OpType::NONE).unwrap_err();
+        assert!(error.contains("put owner key failed, cmp is false"), "{error}");
+        let error = get_owner_op_value(&Context::background(), Some(&*store), "/owner-op").unwrap_err();
+        assert_eq!(error, "election: no leader");
+    }
+
+    // Let ddl run for the owner again.
+    owner.campaign_owner(&[2]).unwrap();
+    wait_until(|| owner.is_owner());
+    // Mock the manager become not owner because the owner is deleted(like TTL is timeout).
+    // And then the manager campaigns the owner again, and become the owner.
+    {
+        let _del =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/owner/MockDelOwnerKey", r#"return("onlyDelOwnerKey")"#);
+        let error = owner.set_owner_op_value(&Context::background(), OpType::SYNC_UPGRADING_STATE).unwrap_err();
+        assert!(error.contains("put owner key failed, cmp is false"), "{error}");
+        // The re-elected owner puts its key back (Go reads after `checkOwner`).
+        wait_until(|| owner.is_owner() && get_owner_op_value(&Context::background(), Some(&*store), "/owner-op").is_ok());
+        assert_eq!(
+            get_owner_op_value(&Context::background(), Some(&*store), "/owner-op").unwrap(),
+            OpType::NONE
+        );
+    }
     owner.close();
 }
 
+/// Go `TestGetOwnerOpValueBeforeSet`: the mock manager without an etcd
+/// client reads the process-wide op value, which `MockNotSetOwnerOp` keeps
+/// from being set.
 #[test]
 fn test_get_owner_op_value_before_set() {
-    let store = Arc::new(FakeStore::default());
-    let owner = manager(Arc::clone(&store), "one", "/owner-none");
-    owner.campaign_owner(&[2]).unwrap();
-    wait_until(|| owner.is_owner());
+    let not_set = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/owner/MockNotSetOwnerOp", "return(true)");
+    let owner_mgr = tidb_owner::MockManager::new(Context::background(), "1", None, "/owner/key");
+    owner_mgr.campaign_owner(&[]).unwrap();
+    wait_until(|| owner_mgr.is_owner());
+
+    // test set/get owner info
+    assert_eq!(owner_mgr.get_owner_id(&Context::background()).unwrap(), owner_mgr.id());
+    assert_eq!(get_owner_op_value(&Context::background(), None, "/owner/key").unwrap(), OpType::NONE);
+    owner_mgr.set_owner_op_value(&Context::background(), OpType::SYNC_UPGRADING_STATE).unwrap();
+    assert_eq!(get_owner_op_value(&Context::background(), None, "/owner/key").unwrap(), OpType::NONE);
+    drop(not_set);
+    owner_mgr.set_owner_op_value(&Context::background(), OpType::SYNC_UPGRADING_STATE).unwrap();
     assert_eq!(
-        get_owner_op_value(&Context::background(), Some(&*store), "/owner-none").unwrap(),
-        OpType::NONE
+        get_owner_op_value(&Context::background(), None, "/owner/key").unwrap(),
+        OpType::SYNC_UPGRADING_STATE
     );
-    owner.close();
+    owner_mgr.close();
 }
 
 #[test]

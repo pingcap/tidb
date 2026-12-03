@@ -178,6 +178,8 @@ pub fn compile_insert_plan(
 ) -> Result<CompiledInsert, DriverError> {
     resolve_insert_target(insert, catalog, current_db, ctx)?;
     let optimize = super::start_optimize_region();
+    // Go `Optimize`'s warm-up: an INSERT has no fast plan (`optimize.go:361`).
+    ctx.advise_txn_warmup();
     let (physical, planned) = build_insert_plan(insert, catalog, current_db, ctx, false)?;
     crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
     optimize.end();
@@ -1003,7 +1005,7 @@ fn run_insert_rows(
     // Go `InsertValues.ruv2RecordedRowsColMultiply`.
     let mut ruv2_recorded_rows_col_multiply = 0i64;
     let mut records = 0u64;
-    // Go `StmtCtx.CopiedRows`/`UpdatedRows`/`TouchedRows`, which the
+    // Go `StatementContext.CopiedRows`/`UpdatedRows`/`TouchedRows`, which the
     // `Records: ...` message reads.
     let mut copied: u64 = 0;
     let mut duplicates_touched: u64 = 0;
@@ -1435,7 +1437,13 @@ fn run_insert_rows(
             if let Some(auto_offset) = auto_increment_offset {
                 // The allocator lives on the table, so the ids are handed out here
                 // rather than while the rows were being built.
-                for (index, supplied) in &auto_rows {
+                // Go `lazyAdjustAutoIncrementDatum` (a VALUES list): each run of
+                // consecutive rows asking for an id is allocated at once
+                // (`AllocBatchAutoIncrementValue`), after a replay's own ids.
+                let batch_values = insert.source.is_none() && load_restrictive.is_none();
+                let zero_is_explicit = ctx.auto_increment_zero_is_explicit();
+                let mut run: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
+                for (position, (index, supplied)) in auto_rows.iter().enumerate() {
                     if *supplied
                         && ctx.auto_increment_zero_is_explicit()
                         && matches!(
@@ -1461,13 +1469,45 @@ fn run_insert_rows(
                     let _alloc = (insert.source.is_some() && load_restrictive.is_none()).then(|| {
                         tidb_tracing::start_thread_region_ex("table.AllocAutoIncrementValue")
                     });
-                    let outcome = match kv.apply_auto_increment_in(
-                        &mut new_rows[*index],
-                        ctx.auto_increment_step(),
-                        || ctx.reuse_auto_increment_id(),
-                        &auto_id_call,
-                        Some(ctx as &dyn tidb_tblctx::MutateContext),
-                    ) {
+                    let mut preallocated = None;
+                    let mut run_error = None;
+                    if batch_values
+                        && !ctx.auto_increment_retry_pending()
+                        && kv.row_takes_auto_increment_id(&new_rows[*index], zero_is_explicit && *supplied)
+                    {
+                        if run.is_empty() {
+                            let count = 1 + auto_rows[position + 1..]
+                                .iter()
+                                .take_while(|(next, next_supplied)| {
+                                    kv.row_takes_auto_increment_id(&new_rows[*next], zero_is_explicit && *next_supplied)
+                                })
+                                .count();
+                            match kv.alloc_batch_auto_increment_value(
+                                count as u64,
+                                ctx.auto_increment_step(),
+                                &auto_id_call,
+                                Some(ctx as &dyn tidb_tblctx::MutateContext),
+                            ) {
+                                Ok((first, increment)) => {
+                                    run.extend((0..count as u64).map(|k| first.wrapping_add(k.wrapping_mul(increment))));
+                                }
+                                Err(error) => run_error = Some(error),
+                            }
+                        }
+                        preallocated = run.pop_front();
+                    }
+                    let applied = match run_error {
+                        Some(error) => Err(error),
+                        None => kv.apply_auto_increment_in(
+                            &mut new_rows[*index],
+                            ctx.auto_increment_step(),
+                            || ctx.reuse_auto_increment_id(),
+                            preallocated,
+                            &auto_id_call,
+                            Some(ctx as &dyn tidb_tblctx::MutateContext),
+                        ),
+                    };
+                    let outcome = match applied {
                         Ok(outcome) => outcome,
                         Err(error) => {
                             if let Err(killed) = ctx.statement_memory().check().map_err(ExecError::from) {
@@ -1999,7 +2039,7 @@ fn run_insert_rows(
         }
     }
     if let Some(mut source) = source.take() {
-        source.close()?;
+        crate::driver::log_no_delay_close(source.close());
     }
     drop((updates, removals));
     // Go `InsertExec.exec` collects its snapshot's runtime stats only while
@@ -2130,8 +2170,8 @@ struct CollectInsertSnapshotStats<'a> {
 
 impl<'a> CollectInsertSnapshotStats<'a> {
     fn install(ctx: &'a crate::StmtContext, stats: &InsertRuntimeStat) -> Self {
-        crate::statement_store(ctx).set_snapshot_read_options(tidb_txnkv::SnapshotReadOptions {
-            runtime_stats: Some(tidb_txnkv::SnapshotRuntimeStatsHandle(Arc::clone(&stats.snapshot))),
+        crate::statement_store(ctx).set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
+            runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&stats.snapshot))),
             ..ctx.snapshot_read_options(0.0)
         });
         Self { ctx }
@@ -2275,8 +2315,8 @@ impl<'a> CollectUpdateStats<'a> {
     /// snapshot RPCs into the update's stats.
     pub(crate) fn before_write(&self) {
         if let Some(stats) = self.stats {
-            crate::statement_store(self.ctx).set_snapshot_read_options(tidb_txnkv::SnapshotReadOptions {
-                runtime_stats: Some(tidb_txnkv::SnapshotRuntimeStatsHandle(Arc::clone(&stats.snapshot))),
+            crate::statement_store(self.ctx).set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
+                runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&stats.snapshot))),
                 ..self.ctx.snapshot_read_options(0.0)
             });
         }
@@ -2450,6 +2490,10 @@ fn handle_partition_write_error(
 pub(crate) fn kv_read_error(operation: &str, error: tidb_table::tables::KvTableError) -> DriverError {
     match error {
         tidb_table::tables::KvTableError::Storage(error) => error.into(),
+        // The table layer's own error (the mutation checker's
+        // `ErrInconsistentIndexedValue`, `ErrTempTableFull`, ...) keeps the
+        // identity Go returns it with.
+        tidb_table::tables::KvTableError::Mysql(error) => DriverError::Exec(ExecError::Mysql(error)),
         // A row that could not be READ is a runtime storage/decode failure;
         // Go surfaces it through its generic 1105 path -- never a 1064, which
         // would tell the client its SQL TEXT was at fault.
@@ -3115,7 +3159,7 @@ fn run_update_with_physical(
     let assigned_offsets: Vec<usize> = set_exprs.iter().map(|(offset, _)| *offset).collect();
     // Go `UpdateExec.updatedRowKeys`: each handle the statement updated, and
     // whether the update changed it.
-    let mut updated_row_keys = tidb_txnkv::MemAwareHandleMap::<bool>::new();
+    let mut updated_row_keys = tidb_kv::MemAwareHandleMap::<bool>::new();
     // Go `UpdateExec.updateRows` composes each row and writes it before the
     // next, and asks its source for the next chunk only afterwards: row 1's
     // write error or `HandleBadNull` warning comes before row 2's cast
@@ -3251,7 +3295,7 @@ fn run_update_with_physical(
 /// `ExtraMemSize` -- the executor's tracker is charged. A row `updateRecord`
 /// ignored, or whose duplicate key `IGNORE` downgraded, is not entered.
 fn record_updated_row_key(
-    updated_row_keys: &mut tidb_txnkv::MemAwareHandleMap<bool>,
+    updated_row_keys: &mut tidb_kv::MemAwareHandleMap<bool>,
     id: &TableHandle,
     outcome: update_record::UpdateOutcome,
     dml: &super::physical_builder::DmlExec,
@@ -3270,11 +3314,11 @@ fn record_updated_row_key(
 }
 
 /// The `kv.Handle` Go builds for a row identity (`HandleCols.BuildHandleByDatums`).
-pub(crate) fn kv_handle(id: &TableHandle) -> Result<tidb_txnkv::Handle, DriverError> {
+pub(crate) fn kv_handle(id: &TableHandle) -> Result<tidb_kv::Handle, DriverError> {
     Ok(match id {
-        TableHandle::Int(value) => tidb_txnkv::Handle::from(tidb_txnkv::IntHandle::new(*value)),
-        TableHandle::Common(encoded) => tidb_txnkv::Handle::from(
-            tidb_txnkv::CommonHandle::new(encoded.clone())
+        TableHandle::Int(value) => tidb_kv::Handle::from(tidb_kv::IntHandle::new(*value)),
+        TableHandle::Common(encoded) => tidb_kv::Handle::from(
+            tidb_kv::CommonHandle::new(encoded.clone())
                 .map_err(|error| DriverError::unsupported(format!("bad common handle: {error:?}")))?,
         ),
     })

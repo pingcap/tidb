@@ -419,7 +419,16 @@ impl Listener {
     ) {
         let store_id = self.store_id;
         loop {
-            let msg = match cli.recv() {
+            // Shall we use RecvMsg for better performance?
+            // Note that the spans.Full requires the input slice be immutable.
+            let mut received = cli.recv();
+            // Go `failpoint.InjectCall("listen_flush_stream", s.storeID, &err)`.
+            let mut listen = (self.store_id, received.as_ref().err().cloned());
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/br/pkg/streamhelper/listen_flush_stream", &mut listen);
+            if let Some(err) = listen.1 {
+                received = Err(err);
+            }
+            let msg = match received {
                 Ok(msg) => msg,
                 Err(err) => {
                     tidb_log::info(
@@ -439,7 +448,10 @@ impl Listener {
                         tidb_log::warn(
                             "start key not encoded, skipping",
                             &[
-                                Field::new("event", Value::Str(tidb_redact::key(&m.start_key))),
+                                Field::new(
+                                    "event",
+                                    Value::Str(tidb_redact::key_owned(&m.start_key)),
+                                ),
                                 Field::new("error", Value::Str(err)),
                             ],
                         );
@@ -452,7 +464,10 @@ impl Listener {
                         tidb_log::warn(
                             "end key not encoded, skipping",
                             &[
-                                Field::new("event", Value::Str(tidb_redact::key(&m.end_key))),
+                                Field::new(
+                                    "event",
+                                    Value::Str(tidb_redact::key_owned(&m.end_key)),
+                                ),
                                 Field::new("error", Value::Str(err)),
                             ],
                         );

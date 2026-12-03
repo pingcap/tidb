@@ -14,6 +14,9 @@
 
 //! Executable translations of the four `pkg/util/tracing` benchmarks.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

@@ -64,7 +64,7 @@ use tidb_expr::eval_expression_once;
 use tidb_exprctx::ZonedNoColumns;
 use tidb_model::{ColumnInfo, GoShared, IndexInfo, PartitionDefinition, SchemaState, TableInfo};
 use tidb_tablecodec::table_key;
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use super::{error, Result};
 
@@ -282,12 +282,14 @@ pub fn new_base_physical_table(
                 )));
             }
 
-            let definitions = partition_info.read().definitions.snapshot();
-            for def in definitions {
-                if def.name.lowercase() == partition.lowercase() {
-                    partition_def = Some(def);
-                }
-            }
+            // Go retains the last matching definition when names repeat.
+            partition_def = partition_info.read().definitions.with_visible(|definitions| {
+                let index = tidb_model::partition::partition_name_rposition(
+                    definitions,
+                    partition.lowercase(),
+                )?;
+                Some(definitions[index].clone())
+            });
 
             let Some(def) = partition_def.as_ref() else {
                 return Err(error(format!(
@@ -320,7 +322,7 @@ pub fn new_physical_table(
     tbl: &GoShared<TableInfo>,
     partition: CiString,
 ) -> Result<PhysicalTable> {
-    let (column_name, table_name) = {
+    let time_column = {
         let info = tbl.read();
         let Some(ttl_info) = info.ttl_info.as_ref() else {
             return Err(error(format!(
@@ -329,19 +331,14 @@ pub fn new_physical_table(
             )));
         };
         let column_name = ttl_info.read().column_name.clone();
-        (column_name, info.name.clone())
-    };
-
-    let time_column = tbl
-        .read()
-        .find_public_column_by_name(column_name.lowercase())
-        .map(|col| col.read().clone());
-
-    let Some(time_column) = time_column else {
-        return Err(error(format!(
-            "time column '{}' is not public in ttl table '{}.{}'",
-            column_name, schema, table_name
-        )));
+        let Some(column) = info.find_public_column_by_name(column_name.lowercase()) else {
+            return Err(error(format!(
+                "time column '{}' is not public in ttl table '{}.{}'",
+                column_name, schema, info.name
+            )));
+        };
+        let column = column.read().clone();
+        column
     };
 
     new_base_physical_table(schema, tbl, partition, Some(time_column))

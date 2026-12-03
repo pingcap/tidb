@@ -619,9 +619,9 @@ fn test_ingest_use_given_ts() {
     tk.must_exec("set @@global.tidb_cloud_storage_uri = '';");
 }
 
-/// Go `TestAlterJobOnDXFWithGlobalSort`. Go also changes the merge sort's
-/// concurrency and checks its pool (`mergeOverlappingFiles`); the ported
-/// merge operator has no tunable pool, so only the read step is altered.
+/// Go `TestAlterJobOnDXFWithGlobalSort`: the read step's batch size and
+/// concurrency, then the merge sort's pool (`mergeOverlappingFiles`), change
+/// while the job runs.
 #[test]
 fn test_alter_job_on_dxf_with_global_sort() {
     let _cpu = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu", "return(16)");
@@ -645,14 +645,15 @@ fn test_alter_job_on_dxf_with_global_sort() {
 
     let _merge = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/forceMergeSort", "return(true)");
     let modified_read_index = Arc::new(AtomicBool::new(false));
+    let modified_merge = Arc::new(AtomicBool::new(false));
     let _modify = {
-        let modified_read_index = Arc::clone(&modified_read_index);
+        let (modified_read_index, modified_merge) = (Arc::clone(&modified_read_index), Arc::clone(&modified_merge));
         tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/afterDetectAndHandleParamModify",
-            move |step| {
-                if *step.downcast_ref::<tidb_dxf::Step>().unwrap() == tidb_dxf::BACKFILL_STEP_READ_INDEX {
-                    modified_read_index.store(true, Ordering::SeqCst);
-                }
+            move |step| match *step.downcast_ref::<tidb_dxf::Step>().unwrap() {
+                tidb_dxf::BACKFILL_STEP_READ_INDEX => modified_read_index.store(true, Ordering::SeqCst),
+                tidb_dxf::BACKFILL_STEP_MERGE_SORT => modified_merge.store(true, Ordering::SeqCst),
+                _ => {}
             },
         )
     };
@@ -690,10 +691,34 @@ fn test_alter_job_on_dxf_with_global_sort() {
             });
         })
     };
+    // Change the concurrency during merge sort and check the modified parameters.
+    let once_merge = Once::new();
+    let merge_pool_size = Arc::new(Mutex::new(None::<i32>));
+    let tk2 = Mutex::new(store.new_tk());
+    let _merge_files = {
+        let (modified_merge, merge_pool_size) = (Arc::clone(&modified_merge), Arc::clone(&merge_pool_size));
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/mergeOverlappingFiles", move |op| {
+            let op = op.downcast_ref::<Arc<tidb_ingestor_globalsort::MergeOperator>>().unwrap();
+            once_merge.call_once(|| {
+                let mut tk2 = tk2.lock().unwrap();
+                let rows = tk2.must_query("select job_id from mysql.tidb_ddl_job");
+                assert_eq!(rows.len(), 1);
+                tk2.must_exec(&format!("admin alter ddl jobs {} thread = 2", rows[0][0]));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !modified_merge.load(Ordering::SeqCst) {
+                    assert!(std::time::Instant::now() < deadline, "the task executor saw the merge modification");
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                *merge_pool_size.lock().unwrap() = Some(op.get_worker_pool_size());
+            });
+        })
+    };
     tk.must_exec("alter table gsort add index idx(a)");
     // Global sort uses equal reader and writer count.
     assert_eq!(*pipe_sizes.lock().unwrap(), Some((8, 8)));
     assert!(modified_read_index.load(Ordering::SeqCst));
+    assert!(modified_merge.load(Ordering::SeqCst));
+    assert_eq!(*merge_pool_size.lock().unwrap(), Some(2));
     assert_eq!(*batch_size_after_alter.lock().unwrap(), Some(256));
     tk.must_exec("admin check index gsort idx");
     tk.must_exec("set global tidb_ddl_reorg_max_write_speed = 0");

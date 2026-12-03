@@ -15,26 +15,51 @@
 //! Direct storage-driver error-conversion obligations from TiDB's Go tests.
 //!
 //! Go's `ToTiDBErr(nil) == nil` branch is represented structurally in Rust:
-//! callers invoke this converter only for the `Err` arm of a `Result`, so the
-//! `Ok` arm constructs no `StorageDriverError` and needs no sentinel value.
+//! callers invoke this converter only for the `Err` arm of a `Result`. Inputs
+//! are client-go's errors, as Go's tests feed `tikverr` values.
 
-use tidb_terror::{TerrorClass, CODE_RESULT_UNDETERMINED};
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
+use std::error::Error;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
 use tidb_errno as tidb;
-use tidb_txnkv::{MysqlErrorCode, StorageDriverError};
-use tidb_store_driver_error::driver_error::to_tidb_driver_error;
-use tidb_store_driver_error::driver_error::ConvertedDriverError;
+use tidb_store_driver_error::driver_error::{to_tidb_err, ConvertedDriverError};
+use tidb_terror::{TerrorClass, CODE_RESULT_UNDETERMINED};
+use tikv_client::error::{self as tikverr, StaticError};
 
+/// Go `TestConvertError`'s wrappers: as is, a connection annotation (the
+/// client's native wrapper `errors.Is` reaches through) and an
+/// `errors.Annotate`.
+fn wrapped(error: impl Into<tikv_client::Error>) -> Vec<Box<dyn Error + Send + Sync>> {
+    let error: tikv_client::Error = error.into();
+    let connection = |source: tikv_client::Error| tikv_client::Error::Connection {
+        source: Box::new(source),
+        address: "store-1".to_owned(),
+        version: 1,
+    };
+    vec![
+        Box::new(clone_static(&error)),
+        Box::new(connection(clone_static(&error))),
+        Box::new(tidb_terror::annotate(Arc::new(clone_static(&error)), "dummy")),
+    ]
+}
+
+fn clone_static(error: &tikv_client::Error) -> tikv_client::Error {
+    match error {
+        tikv_client::Error::Static(sentinel) => tikv_client::Error::Static(*sentinel),
+        other => panic!("only sentinels are cloned here: {other}"),
+    }
+}
+
+/// Go `TestConvertError`.
 #[test]
-fn test_convert_error_follows_every_source_wrapper_shape() {
-    let errors = [
-        StorageDriverError::ResultUndetermined,
-        StorageDriverError::ResultUndetermined.context("trace"),
-        StorageDriverError::ResultUndetermined.context("stack"),
-        StorageDriverError::ResultUndetermined.context("dummy"),
-    ];
-
-    for error in errors {
-        let ConvertedDriverError::Terror(converted) = to_tidb_driver_error(&error) else {
+fn test_convert_error() {
+    // All derived versions converts to `terror.ErrResultUndetermined`.
+    for error in wrapped(StaticError::ResultUndetermined) {
+        let ConvertedDriverError::Terror(converted) = to_tidb_err(error.as_ref()) else {
             panic!("result-undetermined must use the shared terror identity")
         };
         assert_eq!(converted.class(), TerrorClass::Global);
@@ -43,261 +68,125 @@ fn test_convert_error_follows_every_source_wrapper_shape() {
     }
 }
 
+/// Go `TestMemBufferOversizeError`.
 #[test]
-fn test_mem_buffer_oversize_error_source_messages() {
-    let cases = [
+fn test_mem_buffer_oversize_error() {
+    let cases: [(Box<dyn Error + Send + Sync>, u16, &str); 3] = [
         (
-            StorageDriverError::TxnTooLarge { size: 100 },
-            MysqlErrorCode::TxnTooLarge,
+            Box::new(tikverr::TransactionTooLargeError { size: 100 }),
+            tidb::errcode::ErrTxnTooLarge,
             "Transaction is too large, size: 100",
         ),
         (
-            StorageDriverError::EntryTooLarge {
-                limit: 10,
-                size: 20,
-            },
-            MysqlErrorCode::EntryTooLarge,
+            Box::new(tikverr::EntryTooLargeError { limit: 10, size: 20 }),
+            tidb::errcode::ErrEntryTooLarge,
             "entry too large, the max entry size is 10, the size of data is 20",
         ),
         (
-            StorageDriverError::KeyTooLarge {
-                key_size: i64::from(u16::MAX) + 1,
-            },
-            MysqlErrorCode::KeyTooLarge,
+            Box::new(tikverr::KeyTooLargeError { key_size: (u16::MAX as isize) + 1 }),
+            tidb::errcode::ErrKeyTooLarge,
             "key is too large, the size of given key is 65536",
         ),
     ];
-
     for (source, expected_code, expected_message) in cases {
-        let converted = to_tidb_driver_error(&source);
-        let ConvertedDriverError::Kv(error) = &converted else {
+        let ConvertedDriverError::Terror(error) = to_tidb_err(source.as_ref()) else {
             panic!("source size errors must map to existing KV identities")
         };
-        assert_eq!(error.mysql_code(), expected_code);
-        assert!(converted.to_string().contains(expected_message));
+        assert_eq!(error.code().value(), expected_code as isize);
+        assert!(error.message().contains(expected_message), "{error}");
     }
 }
 
 #[test]
 fn immediate_read_path_identities_reuse_existing_kv_errors() {
-    let cases = [
-        (StorageDriverError::NotFound, MysqlErrorCode::NotExist),
-        (
-            StorageDriverError::CannotSetNilValue,
-            MysqlErrorCode::CannotSetNilValue,
-        ),
-        (StorageDriverError::InvalidTxn, MysqlErrorCode::InvalidTxn),
-    ];
-    for (source, expected_code) in cases {
-        let ConvertedDriverError::Kv(converted) = to_tidb_driver_error(&source) else {
-            panic!("source identity must map to its existing KV error")
-        };
-        assert_eq!(converted.mysql_code(), expected_code);
+    for (sentinel, expected_code) in [
+        (StaticError::NotExist, tidb::errcode::ErrNotExist),
+        (StaticError::CannotSetNilValue, tidb::errcode::ErrCannotSetNilValue),
+        (StaticError::InvalidTransaction, tidb::errcode::ErrInvalidTxn),
+    ] {
+        for error in wrapped(sentinel) {
+            let ConvertedDriverError::Terror(converted) = to_tidb_err(error.as_ref()) else {
+                panic!("source identity must map to its existing KV error")
+            };
+            assert_eq!(converted.code().value(), expected_code as isize);
+        }
     }
 }
 
 #[test]
-fn latch_write_conflict_preserves_start_ts_through_nested_wrappers() {
-    let source = StorageDriverError::WriteConflictInLatch {
-        start_ts: 408_090_278_408_224_772,
-    }
-    .context("stack")
-    .context("outer");
-
-    let ConvertedDriverError::Kv(converted) = to_tidb_driver_error(&source) else {
+fn latch_write_conflict_preserves_start_ts_through_wrappers() {
+    let latch = tikv_client::Error::WriteConflictInLatch(tikverr::WriteConflictInLatchError {
+        start_timestamp: 408_090_278_408_224_772,
+    });
+    let source = tikv_client::Error::Connection { source: Box::new(latch), address: "a".to_owned(), version: 1 };
+    let ConvertedDriverError::Terror(converted) = to_tidb_err(&source) else {
         panic!("latch conflicts must map to ErrWriteConflictInTiDB")
     };
-    assert_eq!(converted.mysql_code(), MysqlErrorCode::WriteConflictInTiDb);
+    assert_eq!(converted.code().value(), tidb::errcode::ErrWriteConflictInTiDB as isize);
     assert_eq!(
-        converted.to_string(),
+        converted.message(),
         "Write conflict, txnStartTS 408090278408224772 is stale [try again later]"
     );
 }
 
 #[test]
-fn shared_lock_lost_uses_the_tikv_catalog_identity_and_redacted_key() {
-    let source = StorageDriverError::SharedLockLost {
-        start_ts: 101,
-        key: "6B6579".to_owned(),
-    }
-    .context("stack");
-    let ConvertedDriverError::Kv(converted) = to_tidb_driver_error(&source) else {
-        panic!("shared lock loss must use the KV catalog identity")
-    };
-    assert_eq!(converted.mysql_code(), MysqlErrorCode::SharedLockLost);
-    assert_eq!(converted.rfc_code(), "tikv:9015");
-    assert_eq!(
-        converted.to_string(),
-        "Shared lock was lost during lock upgrade; transaction cannot continue, txnStartTS=101, key=6B6579"
-    );
-}
-
-#[test]
-fn unrecognized_errors_preserve_outer_context() {
-    let source = StorageDriverError::Other("client detail".to_owned()).context("outer");
-    assert_eq!(
-        to_tidb_driver_error(&source),
-        ConvertedDriverError::Passthrough(source.clone())
-    );
-    assert_eq!(
-        to_tidb_driver_error(&source).to_string(),
-        "outer: client detail"
-    );
-}
-
-#[test]
-fn explicit_region_unavailable_is_distinct_from_an_untyped_region_diagnostic() {
-    let ConvertedDriverError::Terror(explicit) =
-        to_tidb_driver_error(&StorageDriverError::RegionUnavailable)
-    else {
-        panic!("the explicit client-go identity must map to TiDB error 9005")
-    };
-    assert_eq!(
-        explicit.code().value(),
-        isize::try_from(tidb::errcode::ErrRegionUnavailable)
-            .expect("test error code must fit the source int domain")
-    );
-
-    let generic = StorageDriverError::Other("epoch not match".to_owned())
-        .context("region cache rejected response");
-    assert_eq!(
-        to_tidb_driver_error(&generic),
-        ConvertedDriverError::Passthrough(generic.clone())
-    );
-    assert!(to_tidb_driver_error(&generic)
-        .to_string()
-        .contains("epoch not match"));
+fn unrecognized_errors_pass_through() {
+    let source = tikv_client::Error::StringError("client detail".to_owned());
+    assert_eq!(to_tidb_err(&source), ConvertedDriverError::Passthrough);
+    // A region diagnostic is not client-go's ErrRegionUnavailable.
+    let generic = tikv_client::Error::StringError("epoch not match".to_owned());
+    assert_eq!(to_tidb_err(&generic), ConvertedDriverError::Passthrough);
 }
 
 #[test]
 fn every_typed_client_branch_uses_its_source_catalog_identity() {
-    let cases = vec![
+    let cases: Vec<(tikv_client::Error, TerrorClass, u16, &str)> = vec![
+        (StaticError::TiKvServerTimeout.into(), TerrorClass::TiKv, tidb::errcode::ErrTiKVServerTimeout, "TiKV server timeout"),
         (
-            StorageDriverError::TiKvServerTimeout,
-            TerrorClass::TiKv,
-            tidb::errcode::ErrTiKVServerTimeout,
-            "TiKV server timeout",
-        ),
-        (
-            StorageDriverError::PdServerTimeout {
-                message: "request deadline exceeded".to_owned(),
-            },
+            tikv_client::Error::PdServerTimeout(tikverr::new_pd_server_timeout("request deadline exceeded")),
             TerrorClass::TiKv,
             tidb::errcode::ErrPDServerTimeout,
             "PD server timeout: request deadline exceeded",
         ),
+        (StaticError::TiFlashServerTimeout.into(), TerrorClass::TiKv, tidb::errcode::ErrTiFlashServerTimeout, "TiFlash server timeout"),
+        (interrupted(1), TerrorClass::TiKv, tidb::errcode::ErrQueryInterrupted, "Query execution was interrupted"),
+        (interrupted(2), TerrorClass::Executor, tidb::errcode::ErrMaxExecTimeExceeded, "maximum statement execution time exceeded"),
+        (interrupted(3), TerrorClass::Executor, tidb::errcode::ErrMemoryExceedForQuery, "[conn=-1]"),
+        (interrupted(4), TerrorClass::Executor, tidb::errcode::ErrMemoryExceedForInstance, "[conn=-1]"),
+        (interrupted(5), TerrorClass::Executor, tidb::errcode::ErrResourceGroupQueryRunawayInterrupted, "[exceed tidb side]"),
+        (StaticError::TiKvServerBusy.into(), TerrorClass::TiKv, tidb::errcode::ErrTiKVServerBusy, "TiKV server is busy"),
+        (StaticError::TiFlashServerBusy.into(), TerrorClass::TiKv, tidb::errcode::ErrTiFlashServerBusy, "TiFlash server is busy"),
+        (StaticError::TiKvStaleCommand.into(), TerrorClass::TiKv, tidb::errcode::ErrTiKVStaleCommand, "TiKV server reports stale command"),
+        (StaticError::TiKvMaxTimestampNotSynced.into(), TerrorClass::TiKv, tidb::errcode::ErrTiKVMaxTimestampNotSynced, "TiKV max timestamp is not synced"),
+        (StaticError::LockAcquireFailedNoWait.into(), TerrorClass::TiKv, tidb::errcode::ErrLockAcquireFailAndNoWaitSet, "NOWAIT is set"),
+        (StaticError::ResolveLockTimeout.into(), TerrorClass::TiKv, tidb::errcode::ErrResolveLockTimeout, "Resolve lock timeout"),
+        (StaticError::LockWaitTimeout.into(), TerrorClass::TiKv, tidb::errcode::ErrLockWaitTimeout, "Lock wait timeout exceeded"),
+        (StaticError::RegionUnavailable.into(), TerrorClass::TiKv, tidb::errcode::ErrRegionUnavailable, "Region is unavailable"),
         (
-            StorageDriverError::TiFlashServerTimeout,
-            TerrorClass::TiKv,
-            tidb::errcode::ErrTiFlashServerTimeout,
-            "TiFlash server timeout",
-        ),
-        (
-            StorageDriverError::QueryInterrupted,
-            TerrorClass::TiKv,
-            tidb::errcode::ErrQueryInterrupted,
-            "Query execution was interrupted",
-        ),
-        (
-            StorageDriverError::MaxExecutionTimeExceeded,
-            TerrorClass::Executor,
-            tidb::errcode::ErrMaxExecTimeExceeded,
-            "maximum statement execution time exceeded",
-        ),
-        (
-            StorageDriverError::QueryMemoryExceeded,
-            TerrorClass::Executor,
-            tidb::errcode::ErrMemoryExceedForQuery,
-            "[conn=-1]",
-        ),
-        (
-            StorageDriverError::ServerMemoryExceeded,
-            TerrorClass::Executor,
-            tidb::errcode::ErrMemoryExceedForInstance,
-            "[conn=-1]",
-        ),
-        (
-            StorageDriverError::RunawayQueryExceeded,
-            TerrorClass::Executor,
-            tidb::errcode::ErrResourceGroupQueryRunawayInterrupted,
-            "[exceed tidb side]",
-        ),
-        (
-            StorageDriverError::TiKvServerBusy,
-            TerrorClass::TiKv,
-            tidb::errcode::ErrTiKVServerBusy,
-            "TiKV server is busy",
-        ),
-        (
-            StorageDriverError::TiFlashServerBusy,
-            TerrorClass::TiKv,
-            tidb::errcode::ErrTiFlashServerBusy,
-            "TiFlash server is busy",
-        ),
-        (
-            StorageDriverError::TiKvStaleCommand,
-            TerrorClass::TiKv,
-            tidb::errcode::ErrTiKVStaleCommand,
-            "TiKV server reports stale command",
-        ),
-        (
-            StorageDriverError::TiKvMaxTimestampNotSynced,
-            TerrorClass::TiKv,
-            tidb::errcode::ErrTiKVMaxTimestampNotSynced,
-            "TiKV max timestamp is not synced",
-        ),
-        (
-            StorageDriverError::LockAcquireFailAndNoWaitSet,
-            TerrorClass::TiKv,
-            tidb::errcode::ErrLockAcquireFailAndNoWaitSet,
-            "NOWAIT is set",
-        ),
-        (
-            StorageDriverError::ResolveLockTimeout,
-            TerrorClass::TiKv,
-            tidb::errcode::ErrResolveLockTimeout,
-            "Resolve lock timeout",
-        ),
-        (
-            StorageDriverError::LockWaitTimeout,
-            TerrorClass::TiKv,
-            tidb::errcode::ErrLockWaitTimeout,
-            "Lock wait timeout exceeded",
-        ),
-        (
-            StorageDriverError::RegionUnavailable,
-            TerrorClass::TiKv,
-            tidb::errcode::ErrRegionUnavailable,
-            "Region is unavailable",
-        ),
-        (
-            StorageDriverError::TokenLimit { store_id: 42 },
+            tikv_client::Error::TokenLimit(tikverr::TokenLimitError { store_id: 42 }),
             TerrorClass::TiKv,
             tidb::errcode::ErrTiKVStoreLimit,
             "store id = 42",
         ),
+        (StaticError::Unknown.into(), TerrorClass::TiKv, tidb::errcode::ErrUnknown, "Unknown error"),
         (
-            StorageDriverError::Unknown,
-            TerrorClass::TiKv,
-            tidb::errcode::ErrUnknown,
-            "Unknown error",
-        ),
-        (
-            StorageDriverError::ResourceGroupNotExists {
-                name: "latency-sensitive".to_owned(),
-            },
+            tikv_client::Error::PdResourceGroup(tikv_client::pd_errs::ClientGetResourceGroupError {
+                resource_group_name: "latency-sensitive".to_owned(),
+                cause: String::new(),
+                error: None,
+            }),
             TerrorClass::TiKv,
             tidb::errcode::ErrResourceGroupNotExists,
             "latency-sensitive",
         ),
         (
-            StorageDriverError::ResourceGroupConfigUnavailable,
+            tikv_client::Error::Pd(tikv_client::pd_errs::ERR_CLIENT_RESOURCE_GROUP_CONFIG_UNAVAILABLE.error()),
             TerrorClass::TiKv,
             tidb::errcode::ErrResourceGroupConfigUnavailable,
             "Resource group configuration is unavailable",
         ),
         (
-            StorageDriverError::ResourceGroupThrottled,
+            tikv_client::Error::Pd(tikv_client::pd_errs::ERR_CLIENT_RESOURCE_GROUP_THROTTLED.error()),
             TerrorClass::TiKv,
             tidb::errcode::ErrResourceGroupThrottled,
             "Exceeded resource group quota limitation",
@@ -305,9 +194,9 @@ fn every_typed_client_branch_uses_its_source_catalog_identity() {
     ];
 
     for (source, expected_class, expected_code, expected_message) in cases {
-        let wrapped = source.context("outer client context");
-        let ConvertedDriverError::Terror(converted) = to_tidb_driver_error(&wrapped) else {
-            panic!("typed source branch must map to a catalog terror error")
+        let wrapped = tikv_client::Error::Connection { source: Box::new(source), address: "a".to_owned(), version: 1 };
+        let ConvertedDriverError::Terror(converted) = to_tidb_err(&wrapped) else {
+            panic!("typed source branch must map to a catalog terror error: {wrapped}")
         };
         assert_eq!(converted.class(), expected_class);
         assert_eq!(
@@ -322,41 +211,46 @@ fn every_typed_client_branch_uses_its_source_catalog_identity() {
     }
 }
 
+fn interrupted(signal: u32) -> tikv_client::Error {
+    tikv_client::Error::QueryInterruptedWithSignal(tikverr::QueryInterruptedWithSignalError { signal })
+}
+
 #[test]
+#[allow(deprecated)]
 fn gc_abort_branches_preserve_current_and_legacy_argument_shapes() {
-    let current = to_tidb_driver_error(&StorageDriverError::TxnAbortedByGc {
-        txn_start_ts: 100,
-        txn_start_ts_time: "start-time".to_owned(),
-        txn_safe_point: 200,
-        txn_safe_point_time: "safe-point-time".to_owned(),
+    let at = |millis: u64| UNIX_EPOCH + Duration::from_millis(millis);
+    let go_time = |millis: i64| tidb_go_time_layout::go_unix_milli_string(millis);
+    let current = tikv_client::Error::TransactionAbortedByGc(tikverr::TransactionAbortedByGcError {
+        transaction_start_timestamp: 100,
+        transaction_start_time: at(1_000),
+        transaction_safe_point: 200,
+        transaction_safe_point_time: at(2_000),
     });
-    let ConvertedDriverError::Terror(current) = current else {
+    let ConvertedDriverError::Terror(current) = to_tidb_err(&current) else {
         panic!("current GC abort must use the TiKV error catalog")
     };
     assert_eq!(current.class(), TerrorClass::TiKv);
     assert_eq!(
         current.code().value(),
-        isize::try_from(tidb::errcode::ErrTxnAbortedByGC)
-            .expect("test error code must fit the source int domain")
+        isize::try_from(tidb::errcode::ErrTxnAbortedByGC).expect("test error code must fit the source int domain")
     );
-    assert!(current.message().contains(
-        "transaction start ts is 100 (start-time), txn safe point is 200 (safe-point-time)"
-    ));
+    assert!(current.message().contains(&format!(
+        "transaction start ts is 100 ({}), txn safe point is 200 ({})",
+        go_time(1_000),
+        go_time(2_000)
+    )));
 
-    let legacy = to_tidb_driver_error(&StorageDriverError::GcTooEarly {
-        txn_start_ts_time: "legacy-start".to_owned(),
-        gc_safe_point_time: "legacy-safe-point".to_owned(),
-    });
-    let ConvertedDriverError::Terror(legacy) = legacy else {
+    let legacy = tikverr::GcTooEarlyError { transaction_start: at(3_000), gc_safe_point: at(4_000) };
+    let ConvertedDriverError::Terror(legacy) = to_tidb_err(&legacy) else {
         panic!("legacy GC abort must use the current TiKV error identity")
     };
-    assert_eq!(legacy.class(), TerrorClass::TiKv);
     assert_eq!(
         legacy.code().value(),
-        isize::try_from(tidb::errcode::ErrTxnAbortedByGC)
-            .expect("test error code must fit the source int domain")
+        isize::try_from(tidb::errcode::ErrTxnAbortedByGC).expect("test error code must fit the source int domain")
     );
-    assert!(legacy.message().contains(
-        "transaction start ts is <unknown> (legacy-start), txn safe point is <unknown> (legacy-safe-point)"
-    ));
+    assert!(legacy.message().contains(&format!(
+        "transaction start ts is <unknown> ({}), txn safe point is <unknown> ({})",
+        go_time(3_000),
+        go_time(4_000)
+    )));
 }

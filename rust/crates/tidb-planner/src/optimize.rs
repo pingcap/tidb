@@ -954,6 +954,10 @@ pub fn optimize_query_stmt(
             return Ok(plan);
         }
     }
+    // Go `Optimize`: "postpone Warmup because binding may change the
+    // behaviour" -- every plan past `TryFastPlan` warms the transaction up
+    // before it is optimized (`optimize.go:361`).
+    ctx.advise_txn_warmup();
     // Go `optimize` -> `buildLogicalPlan` -> `PlanBuilder.Build`, past
     // `TryFastPlan`: the statement's one build, whose visit infos
     // `CheckPrivilege` reads before the optimizer runs.
@@ -1051,7 +1055,7 @@ pub trait PlannerBindingContext: BindingMatchContext {
     fn use_plan_baselines(&self) -> bool;
     /// Go `matchSQLBindingCore`'s deferred `DurationOptimizer.BindingMatch`.
     fn set_binding_match_duration(&mut self, elapsed: std::time::Duration);
-    /// Go `StmtCtx.AppendWarning` of a 1105 warning.
+    /// Go `StatementContext.AppendWarning` of a 1105 warning.
     fn append_binding_warning(&mut self, message: String);
     /// Go `SessionVars.FoundInBinding = true`.
     fn set_found_in_binding(&mut self);
@@ -1106,7 +1110,7 @@ pub fn filter_sem_restricted_hints(stmt: &mut Stmt) -> Vec<String> {
     }
 
     impl Filter {
-        fn retain(&mut self, hints: &mut Vec<tidb_ast::Hint>) {
+        fn retain(&mut self, hints: &mut tidb_ast::HintList) {
             hints.retain(
                 |hint| match tidb_sem_v2::is_restricted_hint(&hint.lower_name()) {
                     Ok(()) => true,
@@ -1830,19 +1834,13 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     fn non_prepared_hint_only_refuses(&self, statement: &Stmt) -> bool {
         let hint_only = self
             .get_session_vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
+            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
             .is_ok_and(|strategy| {
                 strategy.eq_ignore_ascii_case(
                     tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
                 )
             });
-        hint_only
-            && !self
-                .parse_statement_hints_without_catalog(
-                    statement,
-                    self.get_session_vars().current_db.as_str(),
-                )
-                .use_plan_cache
+        hint_only && !tidb_hint::contain_table_hint_in_stmt_node(statement, "use_plan_cache")
     }
 
     /// Whether the statement may use the non-prepared cache now.

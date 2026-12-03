@@ -18,6 +18,10 @@
 //! ([`crate::executor::ExecutorRuntimeStatsSource::register_stats`]). The
 //! collection itself and the cop-side stats live in `tidb_execdetails::runtime_stats`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod ruv2_metrics;
 pub mod exec_details;
 pub mod runtime_stats;

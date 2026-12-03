@@ -33,7 +33,7 @@ const RESOURCE_GROUP_MAX_WAIT_DURATION: Duration = Duration::from_secs(30);
 /// ID), started and installed as client-rust's resource-control
 /// interceptor (`tikv.SetResourceControlInterceptor`).
 pub fn init_resource_groups_controller(
-    store: &tidb_txnkv::driver::tikv_store::TikvStore,
+    store: &tidb_kv::driver::tikv_store::TikvStore,
     server_id: u64,
 ) -> Result<
     Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
@@ -46,7 +46,7 @@ pub fn init_resource_groups_controller(
 /// provider: Go takes the provider from `store.GetPDClient()`, which for
 /// unistore is its mock `pdClient`.
 pub fn start_resource_groups_controller_over<PdC: tikv_client::PdClient>(
-    store: &tidb_txnkv::driver::tikv_store::TikvStore<PdC>,
+    store: &tidb_kv::driver::tikv_store::TikvStore<PdC>,
     server_id: u64,
     provider: Arc<dyn tikv_client::pd_resource_group::controller::ResourceGroupProvider>,
 ) -> Result<
@@ -92,7 +92,7 @@ impl tidb_topsql_stmtstats::RuVersionProvider for DomainRuVersion {
 /// Go `Domain.Close`'s controller teardown: the interceptor is removed and
 /// the controller's loop stopped.
 pub fn stop_resource_groups_controller<PdC: tikv_client::PdClient>(
-    store: &tidb_txnkv::driver::tikv_store::TikvStore<PdC>,
+    store: &tidb_kv::driver::tikv_store::TikvStore<PdC>,
     controller: &Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
 ) {
     tikv_client::unset_resource_control_interceptor();
@@ -106,7 +106,7 @@ pub fn stop_resource_groups_controller<PdC: tikv_client::PdClient>(
 /// over the started controller.
 pub fn start_runaway_manager<PdC: tikv_client::PdClient>(
     domain: &Arc<tidb_domain_core::domain::Domain>,
-    store: &tidb_txnkv::driver::tikv_store::TikvStore<PdC>,
+    store: &tidb_kv::driver::tikv_store::TikvStore<PdC>,
     controller: &Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
 ) {
     domain.start_runaway_manager(Arc::new(RunawayResourceGroups {
@@ -117,7 +117,7 @@ pub fn start_runaway_manager<PdC: tikv_client::PdClient>(
 
 /// Go `*rmclient.ResourceGroupsController.GetResourceGroup`, blocking.
 struct RunawayResourceGroups<PdC: tikv_client::PdClient> {
-    store: tidb_txnkv::driver::tikv_store::TikvStore<PdC>,
+    store: tidb_kv::driver::tikv_store::TikvStore<PdC>,
     controller: Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
 }
 

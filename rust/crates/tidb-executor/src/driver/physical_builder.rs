@@ -556,10 +556,14 @@ fn checked_executor_with_stats(
 }
 
 impl Executor for SqlKillerCheckExec {
-    /// Go's per-executor base behavior this wrapper carries is not an
-    /// executor of its own: `Detach` asks the one it wraps.
-    fn detach(&mut self) -> bool {
-        self.child.detach()
+    /// Not an executor of Go's: every optional hook answers as the executor
+    /// it wraps does (Go's `Detach` included).
+    fn transparent_child(&mut self) -> Option<&mut dyn Executor> {
+        Some(self.child.as_mut())
+    }
+
+    fn transparent_child_ref(&self) -> Option<&dyn Executor> {
+        Some(self.child.as_ref())
     }
 
     fn open(&mut self) -> Result<(), crate::ExecError> {
@@ -675,17 +679,6 @@ impl Executor for SqlKillerCheckExec {
         self.child.new_chunk()
     }
 
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
-        self.child.table_access()
-    }
-
-    fn union_scan_reader(&mut self) -> Option<&mut dyn std::any::Any> {
-        self.child.union_scan_reader()
-    }
-
-    fn agg_tree_input_empty(&self) -> bool {
-        self.child.agg_tree_input_empty()
-    }
 }
 
 /// Go `BatchPointGetExec.initialize`'s `slices.SortFunc(e.handles, less)`.
@@ -816,12 +809,13 @@ pub(crate) fn build_check_table_lookups(
         let PhysicalPlan::IndexLookUpReader(reader) = plan else {
             return Err(DriverError::unsupported("an admin check reader is not an index lookup"));
         };
-        let Some(mut reader_exec) =
-            crate::index_lookup::IndexLookUpExecutor::build_no_range(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
-                .map_err(DriverError::from)?
-        else {
-            continue;
-        };
+        let mut reader_exec = crate::index_lookup::IndexLookUpExecutor::build_no_range_index_look_up_reader(
+            meta(ctx, plan, plan_schema(plan)?),
+            ctx,
+            catalog,
+            reader,
+        )
+        .map_err(DriverError::from)?;
         reader_exec.build_index_look_up_checker(reader).map_err(DriverError::from)?;
         reader_execs.push(reader_exec);
     }
@@ -980,6 +974,10 @@ pub(crate) fn correlated_index_range_rebuilder(
     let ctx = ctx.clone();
     Some(std::sync::Arc::new(move || {
         let access = substitute_correlated_access(&access_condition, &ctx)?;
+        // Disable memory fallback. Semantic fallback can still return
+        // residuals, whose predicates the planner retains in filters
+        // (including the suffix after a correlated TIMESTAMP equality); see
+        // SplitCorColAccessCondFromFilters.
         let (ranges, _, _) =
             tidb_ranger::detacher::detach_simple_cond_and_build_range_for_index_in(
                 &access,
@@ -1401,7 +1399,7 @@ fn build_mem_table(
     });
     let record_memory_consume = move |rows: &[Vec<tidb_datatype::Datum>]| {
         if let Some(tracker) = &memory {
-            tracker.consume(rows.iter().map(|row| tidb_datatype::estimated_mem_usage(row, 1)).sum());
+            let _ = tracker.consume(rows.iter().map(|row| tidb_datatype::estimated_mem_usage(row, 1)).sum());
         }
     };
     Ok(match table.rows() {
@@ -1802,6 +1800,135 @@ fn embedded_index_scan(plan: &PhysicalPlan) -> Option<&PhysicalIndexScan> {
         PhysicalPlan::IndexScan(scan) => Some(scan),
         _ => plan.children().iter().find_map(embedded_index_scan),
     }
+}
+
+/// Go `executorBuilder.attachAdaptiveLimitController`: the controller the
+/// Limit over `child` shares with an eligible ordered IndexLookUpJoin or
+/// IndexLookUp, attached to them; `None` when the shape is not supported.
+fn attach_adaptive_limit_controller(
+    demand_rows: u64,
+    child: &mut dyn Executor,
+    ctx: &crate::StmtContext,
+) -> Option<Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>> {
+    use tidb_executor_internal_exec::adaptive_limit_controller::{AdaptiveLimitConfig, AdaptiveLimitController};
+    if !ctx.enable_adaptive_limit_scan() {
+        return None;
+    }
+    let (init_chunk_size, max_chunk_size) = ctx.executor_chunk_sizes();
+    let index_lookup_size = ctx.index_lookup_size();
+    // Go `buildAdaptiveLimitConfig`.
+    let lookup_config = |index_paging: bool| {
+        let initial_lookup_window = adaptive_limit_initial_window(demand_rows, index_lookup_size);
+        AdaptiveLimitConfig {
+            demand_rows,
+            initial_lookup_window,
+            max_lookup_window: index_lookup_size as u64 * ctx.index_lookup_concurrency() as u64,
+            initial_lookup_batch_size: adaptive_limit_initial_lookup_batch_size(
+                initial_lookup_window,
+                index_paging,
+                max_chunk_size,
+                index_lookup_size,
+            ),
+            max_lookup_batch_size: index_lookup_size as u64,
+            ..AdaptiveLimitConfig::default()
+        }
+    };
+    // Only projections may intervene between Limit and an eligible join or
+    // reader.
+    let root = child.adaptive_limit_node()?;
+    if let Some(index_join) = root.downcast_mut::<tidb_executor_join::join::IndexLookUpJoin<crate::StmtContext>>() {
+        if !index_join.adaptive_limit_eligible() {
+            return None;
+        }
+        let index_join_batch_size = ctx.index_join_batch_size();
+        let initial_outer_window = adaptive_limit_initial_window(demand_rows, index_join_batch_size);
+        let max_outer_window = index_join_batch_size as u64 * ctx.index_lookup_join_concurrency() as u64;
+        let outer = index_join.outer_child_mut()?.adaptive_limit_node()?;
+        let controller = if outer.is::<crate::index_lookup::IndexLookUpExecutor>() {
+            let index_lookup = outer.downcast_mut::<crate::index_lookup::IndexLookUpExecutor>()?;
+            if !index_lookup.adaptive_limit_eligible() {
+                return None;
+            }
+            let mut config = lookup_config(index_lookup.index_paging());
+            config.initial_outer_window = initial_outer_window;
+            config.max_outer_window = max_outer_window;
+            let controller = Arc::new(AdaptiveLimitController::new(config));
+            index_lookup.set_adaptive_limit_controller(Arc::clone(&controller), false);
+            controller
+        } else if adaptive_limit_single_read_eligible(outer) {
+            Arc::new(AdaptiveLimitController::new_outer_join(AdaptiveLimitConfig {
+                demand_rows,
+                initial_outer_window: initial_outer_window.min(max_chunk_size as u64),
+                max_outer_window,
+                ..AdaptiveLimitConfig::default()
+            }))
+        } else {
+            return None;
+        };
+        index_join.set_adaptive_limit_controller(Arc::clone(&controller));
+        return Some(controller);
+    }
+    let index_lookup = root.downcast_mut::<crate::index_lookup::IndexLookUpExecutor>()?;
+    if !index_lookup.adaptive_limit_eligible() {
+        return None;
+    }
+    let mut config = lookup_config(index_lookup.index_paging());
+    if index_lookup.index_paging() {
+        let batch_floor = (init_chunk_size as u64).min(config.max_lookup_batch_size);
+        if config.initial_lookup_batch_size < batch_floor {
+            config.no_output_lookup_batch_size = batch_floor;
+            config.no_output_lookup_window = batch_floor * ctx.index_lookup_concurrency() as u64;
+        }
+    }
+    let controller = Arc::new(AdaptiveLimitController::new_lookup(config));
+    index_lookup.set_adaptive_limit_controller(Arc::clone(&controller), true);
+    Some(controller)
+}
+
+/// Go `adaptiveLimitInitialWindow`.
+fn adaptive_limit_initial_window(demand_rows: u64, ceiling: usize) -> u64 {
+    if demand_rows == 0 || ceiling <= 1 {
+        return 1;
+    }
+    demand_rows.min(ceiling as u64)
+}
+
+/// Go `adaptiveLimitInitialLookupBatchSize`: paging tasks stay aligned with
+/// the initial logical window; without paging, at least one chunk of
+/// execution granularity within the configured lookup batch limit.
+fn adaptive_limit_initial_lookup_batch_size(
+    initial_window: u64,
+    index_paging: bool,
+    max_chunk_size: usize,
+    max_batch_size: usize,
+) -> u64 {
+    if index_paging {
+        return initial_window;
+    }
+    initial_window.max(max_chunk_size as u64).min(max_batch_size as u64)
+}
+
+/// Go `TestAdaptiveLimitEligibility`'s window and batch helpers.
+#[cfg(test)]
+#[test]
+fn test_adaptive_limit_eligibility_windows() {
+    assert_eq!(adaptive_limit_initial_window(7, 1024), 7);
+    assert_eq!(adaptive_limit_initial_window(100_001, 1024), 1024);
+    assert_eq!(adaptive_limit_initial_lookup_batch_size(1, true, 32, 20000), 1);
+    assert_eq!(adaptive_limit_initial_lookup_batch_size(1, false, 32, 20000), 32);
+    assert_eq!(adaptive_limit_initial_lookup_batch_size(1000, false, 32, 20000), 1000);
+    assert_eq!(adaptive_limit_initial_lookup_batch_size(1000, false, 32, 128), 128);
+}
+
+/// Go `adaptiveLimitSingleReadEligible`.
+fn adaptive_limit_single_read_eligible(executor: &dyn std::any::Any) -> bool {
+    if let Some(reader) = executor.downcast_ref::<crate::index_reader::IndexReaderExecutor>() {
+        return reader.adaptive_limit_single_read_eligible();
+    }
+    if let Some(reader) = executor.downcast_ref::<crate::table_reader::TableReaderExecutor>() {
+        return reader.adaptive_limit_single_read_eligible();
+    }
+    false
 }
 
 fn embedded_table_scan(plan: &PhysicalPlan) -> Option<&PhysicalTableScan> {
@@ -2412,7 +2539,7 @@ impl DataReaderBuilder {
                     .map_err(driver)?
                     .ok_or_else(|| crate::ExecError::internal("an index join's inner aggregate has no Go aggfuncs"))?;
                 let mut e = build(child);
-                e.open_self();
+                e.open_self()?;
                 Ok(self.metered(plan, Box::new(e), 1))
             }
             // Go `buildHashJoinForIndexJoin`: the lookup child built for the
@@ -2455,7 +2582,15 @@ impl DataReaderBuilder {
                     child,
                     self.ctx.clone(),
                 );
-                e.open_self()?;
+                // Go's deferred `recover` turns the panic into the error.
+                tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/buildProjectionForIndexJoinPanic", |val| {
+                        if val.as_bool() == Some(true) {
+                            panic!("buildProjectionForIndexJoinPanic");
+                        }
+                    });
+                    e.open_self()
+                })?;
                 Ok(self.metered(plan, Box::new(e), 1))
             }
             _ => {
@@ -2550,10 +2685,10 @@ impl DataReaderBuilder {
                             let handle = keys.first()?.get_int64();
                             keys.iter()
                                 .all(|key| key.get_int64() == handle)
-                                .then(|| tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(handle)))
+                                .then(|| tidb_kv::Handle::Int(tidb_kv::IntHandle::new(handle)))
                         })
                         .collect::<Vec<_>>();
-                    handles.sort_by(|a, b| a.clone().compare(b).unwrap_or(std::cmp::Ordering::Equal));
+                    handles.sort_by(|a, b| a.compare(b).unwrap_or(std::cmp::Ordering::Equal));
                     let (kv_ranges, hints) = tidb_distsql::table_handles_to_kv_ranges(table_id, &handles);
                     e.build_table_reader_base(kv_ranges, hints)?;
                 }
@@ -2691,7 +2826,7 @@ impl DataReaderBuilder {
         used_partition_list: &[i64],
         probes: &tidb_executor_join::index_lookup::IndexJoinProbes,
         is_common_handle: bool,
-    ) -> Result<Vec<tidb_txnkv::KeyRange>, crate::ExecError> {
+    ) -> Result<Vec<tidb_kv::KeyRange>, crate::ExecError> {
         // Go `dedupHandles`: the contents whose keys are one integer handle.
         let contents: Vec<usize> = if is_common_handle {
             (0..probes.keys.len()).collect()
@@ -2703,9 +2838,9 @@ impl DataReaderBuilder {
                 })
                 .collect()
         };
-        let handles: Vec<tidb_txnkv::Handle> = contents
+        let handles: Vec<tidb_kv::Handle> = contents
             .iter()
-            .map(|&i| tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(probes.keys[i][0].get_int64())))
+            .map(|&i| tidb_kv::Handle::Int(tidb_kv::IntHandle::new(probes.keys[i][0].get_int64())))
             .collect();
         // Go `groupIndexJoinLookUpContentsByPartition`.
         let mut contents_by_pid: Vec<(i64, Vec<usize>)> = Vec::new();
@@ -2752,9 +2887,9 @@ impl DataReaderBuilder {
             }
         } else if can_locate_by_key {
             for (pid, group) in &contents_by_pid {
-                let part_handles: Vec<tidb_txnkv::Handle> = group
+                let part_handles: Vec<tidb_kv::Handle> = group
                     .iter()
-                    .map(|&i| tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(probes.keys[i][0].get_int64())))
+                    .map(|&i| tidb_kv::Handle::Int(tidb_kv::IntHandle::new(probes.keys[i][0].get_int64())))
                     .collect();
                 kv_ranges.extend(tidb_distsql::table_handles_to_kv_ranges(*pid, &part_handles).0);
             }
@@ -3174,6 +3309,10 @@ fn build_index_look_up_join(
         concurrency: ctx.index_lookup_join_concurrency(),
         max_batch_size: ctx.index_join_batch_size(),
         index_ranges: join.ranges.clone(),
+        // Go `AdaptiveLimitEligible`: the outer physical property keeps order.
+        adaptive_limit_eligible: plan
+            .child_req_prop(1 - join.inner_child_idx)
+            .is_some_and(tidb_planner_property::PhysicalProperty::need_keep_order),
         runtime_stats: ctx
             .executor_runtime_stats_source()
             .filter(|_| !state.untraced)
@@ -4021,7 +4160,7 @@ fn point_handles(
                             "a retained point-get common handle cannot be encoded",
                         )
                     })?;
-                let handle = tidb_txnkv::CommonHandle::new(encoded).map_err(|_| {
+                let handle = tidb_kv::CommonHandle::new(encoded).map_err(|_| {
                     DriverError::unsupported("a retained point-get common handle is invalid")
                 })?;
                 return Ok(tidb_table::tables::TableHandle::Common(
@@ -4270,7 +4409,7 @@ fn select_lock_executor(
         return Ok(child);
     };
     use tidb_planner_core_operator_logicalop::SelectLockType;
-    use tidb_txnkv::transaction::LockWaitTime;
+    use tidb_kv::transaction::LockWaitTime;
     if matches!(
         lock.lock.lock_type,
         SelectLockType::ForShare | SelectLockType::ForShareNoWait
@@ -4475,7 +4614,7 @@ fn point_lock(
     ctx: &crate::StmtContext,
 ) -> Option<crate::access_path::PointLock> {
     use tidb_planner_core_operator_logicalop::SelectLockType;
-    use tidb_txnkv::transaction::LockWaitTime;
+    use tidb_kv::transaction::LockWaitTime;
     if !lock {
         return None;
     }
@@ -4495,6 +4634,7 @@ fn point_lock(
         read_committed: selected.read_committed(),
         lock_state: selected.lock_state(),
         temporary_tables: std::sync::Arc::clone(ctx.txn_temporary_tables()),
+        kv_context: ctx.statement_kv_context(),
     })
 }
 
@@ -4598,7 +4738,18 @@ fn build_point_get(
     let table = table_with_plan_index(table, point.index_id, ctx)?;
     let snapshot_stats =
         configure_point_snapshot_read(ctx, plan.point_avg_row_size(true), snapshot_stats);
+    if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertPointReplicaOption") {
+        let assert_scope = val.string();
+        if ctx.replica_read().is_closest_read() && assert_scope != ctx.read_replica_scope() {
+            panic!("point get replica option fail");
+        }
+    }
     let schema = plan_schema(plan)?;
+    // Go `buildPointGet` / `buildBatchPointGet`: a cached table cannot
+    // return the commit timestamp.
+    if table.cache_status() == tidb_model::TableCacheStatusType::ENABLE {
+        validate_cached_table_schema(&schema)?;
+    }
     let output_columns = table_output_columns(&schema, &table)?;
     let executor_meta = ExecutorMeta::new(schema, i64::from(plan.base().base.id()), 1, 1)
         .with_alloc_pool(ctx.chunk_allocator());
@@ -4677,9 +4828,20 @@ fn build_batch_point_get(
         .physical_kv_table_by_id(batch.table_id)
         .ok_or_else(|| DriverError::unsupported("physical batch-point table ID is absent"))?;
     let table = table_with_plan_index(table, batch.index_id, ctx)?;
+    if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertBatchPointReplicaOption") {
+        let assert_scope = val.string();
+        if ctx.replica_read().is_closest_read() && assert_scope != ctx.read_replica_scope() {
+            panic!("batch point get replica option fail");
+        }
+    }
     let snapshot_stats =
         configure_point_snapshot_read(ctx, plan.point_avg_row_size(true), snapshot_stats);
     let schema = plan_schema(plan)?;
+    // Go `buildPointGet` / `buildBatchPointGet`: a cached table cannot
+    // return the commit timestamp.
+    if table.cache_status() == tidb_model::TableCacheStatusType::ENABLE {
+        validate_cached_table_schema(&schema)?;
+    }
     let output_columns = table_output_columns(&schema, &table)?;
     // Go buildBatchPointGet sizes both capacities to the retained access keys.
     let capacity = batch.ranges.len();
@@ -4785,8 +4947,8 @@ fn configure_point_snapshot_read(
         store.set_snapshot_read_options(options);
         return None;
     };
-    store.set_snapshot_read_options(tidb_txnkv::SnapshotReadOptions {
-        runtime_stats: Some(tidb_txnkv::SnapshotRuntimeStatsHandle(Arc::clone(&stats))),
+    store.set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
+        runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&stats))),
         ..options.clone()
     });
     Some(tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats {
@@ -4838,7 +5000,7 @@ fn build_partial_index_worker(
     selected: &[usize],
     physical_ids: &[i64],
     handle_cols: tidb_planner_util::handle_cols::HandleCols,
-    client: Arc<dyn tidb_txnkv::Client>,
+    client: Arc<dyn tidb_kv::Client>,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<crate::index_merge_reader::PartialIndexWorker, DriverError> {
@@ -4924,7 +5086,7 @@ fn build_partial_index_worker(
         desc: scan.desc,
         keep_order: scan.keep_order,
         start_ts: crate::statement_store(ctx).start_ts(),
-        net_data_size: partial.cop_net_data_size(true, tidb_config::tikvcfg::get_global_config().tikv_client.enable_chunk_rpc),
+        net_data_size: partial.cop_net_data_size(true, crate::builder_utils::enable_chunk_rpc(ctx)),
         plan_id: i64::from(partial.id()),
         initial_batch_size: crate::access_path::calculate_lookup_batch_size_with_cap(
             scan.base.base.stats_info().map(|stats| stats.row_count()),
@@ -5216,7 +5378,7 @@ fn build_index_merge_reader(
             start_ts: crate::statement_store(ctx).start_ts(),
             avg_row_size: table_plan.cop_avg_row_size(
                 false,
-                tidb_config::tikvcfg::get_global_config().tikv_client.enable_chunk_rpc,
+                crate::builder_utils::enable_chunk_rpc(ctx),
             ),
             physical_table_id: ts.physical_table_id,
             is_common_handle: table_info.is_common_handle,
@@ -6155,11 +6317,12 @@ fn register_snapshot_stats_on_close(
 /// takes the statement's read timestamp, which activates its transaction
 /// (`GetStmtReadTS` -> `ActivateTxn`) -- under a plain EXPLAIN too, whose
 /// executors are built and never read. A timestamp that fails to arrive is
-/// `0` here; the reader's first read reports the error.
-fn get_snapshot_ts(ctx: &crate::StmtContext) {
+/// the build's error, as Go's `getSnapshotTS` returns it.
+fn get_snapshot_ts(ctx: &crate::StmtContext) -> Result<(), DriverError> {
     if let Some(store) = ctx.txn_store() {
-        store.start_ts();
+        store.stmt_read_ts()?;
     }
+    Ok(())
 }
 
 fn build_with_state(
@@ -6208,17 +6371,17 @@ fn build_with_state(
             build_cluster_table_reader(plan, read, catalog, ctx)
         }
         PhysicalPlan::TableSample(sample) => {
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             build_table_sample(plan, sample, catalog, ctx)
         }
         PhysicalPlan::TableReader(_) | PhysicalPlan::IndexReader(_) => {
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             build_reader_node(plan, catalog, ctx, state)
         }
         PhysicalPlan::IndexLookUpReader(_) => {
             // Go `buildIndexLookUpReader`: `b.Ti.UseTableLookUp.Store(true)`.
             ctx.telemetry_info().use_table_lookup = true;
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             build_reader_node(plan, catalog, ctx, state)
         }
         PhysicalPlan::IndexMergeReader(reader) => {
@@ -6228,7 +6391,7 @@ fn build_with_state(
                 ti.use_index_merge = true;
                 ti.use_table_lookup = true;
             }
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             let executor = build_index_merge_reader(plan, reader, catalog, ctx, state)?;
             ctx.mark_physical_table_reader();
             Ok(executor)
@@ -6239,7 +6402,7 @@ fn build_with_state(
             let lock_ctx = point.select_lock.and_then(|_| ctx.for_update_view());
             let ctx = lock_ctx.as_ref().unwrap_or(ctx);
             // Go `buildPointGet`'s `b.getSnapshot()`.
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             let snapshot_stats = state.point_snapshot_runtime_stats();
             with_select_lock(
                 plan,
@@ -6259,7 +6422,7 @@ fn build_with_state(
             let lock_ctx = batch.select_lock.and_then(|_| ctx.for_update_view());
             let ctx = lock_ctx.as_ref().unwrap_or(ctx);
             // Go `buildBatchPointGet`'s `b.getSnapshot()`.
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             let snapshot_stats = state.point_snapshot_runtime_stats();
             with_select_lock(
                 plan,
@@ -6392,7 +6555,9 @@ fn build_with_state(
         }
         PhysicalPlan::Limit(limit) => {
             let child_plan = only_child(plan)?;
-            let child = build_with_state(child_plan, catalog, ctx, state)?;
+            let mut child = build_with_state(child_plan, catalog, ctx, state)?;
+            let adaptive_limit_controller =
+                attach_adaptive_limit_controller(limit.offset.saturating_add(limit.count), child.as_mut(), ctx);
             let schema = unary_schema(plan, child.as_ref());
             let max_chunk_size = ctx.executor_chunk_sizes().1;
             let init_cap = limit.count.min(max_chunk_size as u64) as usize;
@@ -6408,6 +6573,10 @@ fn build_with_state(
                 limit.count,
                 child,
             );
+            let mut executor = executor;
+            if let Some(controller) = adaptive_limit_controller {
+                executor.set_adaptive_limit_controller(controller);
+            }
             Ok(Box::new(executor) as Box<dyn Executor>)
         }
         PhysicalPlan::Sort(sort) => {
@@ -6587,11 +6756,11 @@ fn build_with_state(
         PhysicalPlan::IndexJoin(join) => {
             // Go `buildIndexLookUpJoin` -> `newDataReaderBuilder`'s
             // `getSnapshotTS`, for the inner reader it builds per task.
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             build_index_join(plan, join, None, catalog, ctx, state)
         }
         PhysicalPlan::IndexHashJoin(join) => {
-            get_snapshot_ts(ctx);
+            get_snapshot_ts(ctx)?;
             build_index_join(plan, &join.physical_index_join, Some(join.keep_outer_order), catalog, ctx, state)
         }
         PhysicalPlan::Apply(apply) => build_apply(plan, apply, catalog, ctx, state),
@@ -6714,7 +6883,7 @@ fn build_partial_worker_kv_ranges(
     table_info: &tidb_model::TableInfo,
     pruned_partitions: Option<&[i64]>,
     ctx: &crate::StmtContext,
-) -> Result<Vec<Vec<(i64, Vec<tidb_txnkv::KeyRange>)>>, DriverError> {
+) -> Result<Vec<Vec<(i64, Vec<tidb_kv::KeyRange>)>>, DriverError> {
     let zone = ctx.session_zone();
     let encoding = |error: tidb_distsql::KvRequestBuildError| DriverError::unsupported(format!("{error:?}"));
     merge
@@ -6891,13 +7060,13 @@ fn build_mem_index_merge_reader(
             .into_iter()
             .map(|handle| {
                 let inner = match handle.handle {
-                    tidb_table::tables::TableHandle::Int(value) => tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(value)),
-                    tidb_table::tables::TableHandle::Common(encoded) => tidb_txnkv::CommonHandle::new(encoded)
-                        .map(tidb_txnkv::Handle::Common)
+                    tidb_table::tables::TableHandle::Int(value) => tidb_kv::Handle::Int(tidb_kv::IntHandle::new(value)),
+                    tidb_table::tables::TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded)
+                        .map(tidb_kv::Handle::Common)
                         .map_err(|error| crate::ExecError::internal(format!("{error:?}")))?,
                 };
                 Ok(match handle.partition_id {
-                    Some(partition_id) => tidb_txnkv::Handle::Partition(tidb_txnkv::PartitionHandle::new(partition_id, Some(inner))),
+                    Some(partition_id) => tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(partition_id, Some(inner))),
                     None => inner,
                 })
             })
@@ -7034,13 +7203,13 @@ fn build_mem_index_lookup_reader(
                 .into_iter()
                 .map(|handle| {
                     let inner = match handle.handle {
-                        tidb_table::tables::TableHandle::Int(value) => tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(value)),
-                        tidb_table::tables::TableHandle::Common(encoded) => tidb_txnkv::CommonHandle::new(encoded)
-                            .map(tidb_txnkv::Handle::Common)
+                        tidb_table::tables::TableHandle::Int(value) => tidb_kv::Handle::Int(tidb_kv::IntHandle::new(value)),
+                        tidb_table::tables::TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded)
+                            .map(tidb_kv::Handle::Common)
                             .map_err(|error| crate::ExecError::internal(format!("{error:?}")))?,
                     };
                     Ok(match handle.partition_id {
-                        Some(partition_id) => tidb_txnkv::Handle::Partition(tidb_txnkv::PartitionHandle::new(partition_id, Some(inner))),
+                        Some(partition_id) => tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(partition_id, Some(inner))),
                         None => inner,
                     })
                 })
@@ -7237,7 +7406,7 @@ fn union_cache_under_buffer(
 /// entries over `ranges`, when the session has any.
 fn temporary_table_snapshot(
     ctx: &crate::StmtContext,
-    ranges: &[(tidb_txnkv::Key, tidb_txnkv::Key)],
+    ranges: &[(tidb_kv::Key, tidb_kv::Key)],
 ) -> Result<Option<Arc<tidb_kv::mem_buffer::MemBufferSnapshot>>, DriverError> {
     let Some(data) = ctx.temporary_table_data() else {
         return Ok(None);
@@ -7254,6 +7423,17 @@ fn temporary_table_snapshot(
         iter.close();
     }
     Ok(Some(Arc::new(tidb_kv::mem_buffer::MemBufferSnapshot { entries })))
+}
+
+/// Go `validateCachedTableSchema`.
+fn validate_cached_table_schema(schema: &tidb_expr::schema::Schema) -> Result<(), DriverError> {
+    if schema.columns.iter().any(|column| column.id == tidb_model::column::EXTRA_COMMIT_TS_ID) {
+        return Err(DriverError::from(tidb_terror::MysqlError::from_terror(
+            &tidb_table::table_errors::ERR_OPT_ON_CACHE_TABLE
+                .gen_with_stack_by_args(&[tidb_model::column::EXTRA_COMMIT_TS_NAME.into()]),
+        )));
+    }
+    Ok(())
 }
 
 /// What Go's `buildUnionScanFromReader` and `UnionScanExec.open` read
@@ -7310,8 +7490,8 @@ fn union_scan_source(
         .iter()
         .map(|id| {
             (
-                tidb_txnkv::Key::from_bytes(tidb_tablecodec::table_key::encode_table_prefix(*id)),
-                tidb_txnkv::Key::from_bytes(tidb_tablecodec::table_key::encode_table_prefix(
+                tidb_kv::Key::from_bytes(tidb_tablecodec::table_key::encode_table_prefix(*id)),
+                tidb_kv::Key::from_bytes(tidb_tablecodec::table_key::encode_table_prefix(
                     id.saturating_add(1),
                 )),
             )
@@ -7322,7 +7502,11 @@ fn union_scan_source(
     })?;
     // Go `handleCachedTable`: a cached table read inside its lease reads the
     // in-memory copy, which `getSnapIter` unions under the buffer, and its
-    // reader is a dummy (`setDummy`).
+    // reader is a dummy (`setDummy`); its schema may not hold the commit
+    // timestamp.
+    if table.cache_status() == tidb_model::TableCacheStatusType::ENABLE {
+        validate_cached_table_schema(&plan_schema(plan)?)?;
+    }
     let cache_table = cached_table_data(&table, ctx, true);
     // Go `getSnapIter`: the session's temporary table data, when it has any,
     // or else the table's cache, read under the buffer.
@@ -7743,6 +7927,7 @@ pub(super) fn open_query(
         && !ctx.optimistic_transaction()
         && !ctx.is_staleness()
     {
+        ctx.set_short_point_get();
         super::begin_point_get_region();
     } else {
         super::begin_run_stmt_region();
@@ -8693,8 +8878,8 @@ use super::*;
             physical_table_id: table_id,
             tbl_cols: schema.columns,
             ranges: vec![tidb_ranger::types::Range {
-                low_val: vec![tidb_datatype::Datum::Int(low)],
-                high_val: vec![tidb_datatype::Datum::Int(high)],
+                low_val: vec![tidb_datatype::Datum::Int(low)].into(),
+                high_val: vec![tidb_datatype::Datum::Int(high)].into(),
                 collators: vec![tidb_charset::Collation::Binary],
                 low_exclude: false,
                 high_exclude: false,
@@ -8761,8 +8946,8 @@ use super::*;
             index_id,
             index_name: "value_idx".to_owned(),
             ranges: vec![tidb_ranger::types::Range {
-                low_val: vec![tidb_datatype::Datum::Int(low)],
-                high_val: vec![tidb_datatype::Datum::Int(high)],
+                low_val: vec![tidb_datatype::Datum::Int(low)].into(),
+                high_val: vec![tidb_datatype::Datum::Int(high)].into(),
                 collators: vec![tidb_charset::Collation::Binary],
                 low_exclude: false,
                 high_exclude: false,

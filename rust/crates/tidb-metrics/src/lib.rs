@@ -16,6 +16,10 @@
 //! per Go file (`executor.go`, `session.go`, ...), each with the
 //! `init*Metrics` registration of its file.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod bindinfo;
 pub mod client_go_metrics;
 pub mod ddl;
@@ -27,6 +31,7 @@ pub mod gc_worker;
 pub mod globalsort;
 pub mod materialized_view;
 pub mod memory;
+pub mod metricsutil;
 pub mod meta;
 pub mod owner;
 pub mod panic;

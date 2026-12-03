@@ -15,6 +15,10 @@
 //! Go `pkg/lock`: `Checker`, one statement's table accesses against the
 //! session's `LOCK TABLES` set and the tables' locks.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 
 use tidb_ast::TableLockType;

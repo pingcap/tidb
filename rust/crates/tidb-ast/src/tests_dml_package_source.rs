@@ -104,7 +104,7 @@ fn empty_select() -> crate::SelectStmt {
         is_in_braces: false,
         with_before_braces: false,
         with: None,
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: Default::default(),
         sql_small_result: false,
         sql_big_result: false,
@@ -170,7 +170,7 @@ fn dml_visitor_cover() {
     // {&DeleteStmt{TableRefs(ON=ce), Tables, Where: ce, Limit{ce, ce}}} → 4.
     let delete = DeleteStmt {
         with: None,
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: Default::default(),
         quick: false,
         ignore: false,
@@ -331,7 +331,7 @@ fn dml_visitor_cover() {
 
     // {&InsertStmt{Table: tableRefsClause}} — nested ON=ce stays reachable.
     let inserted = crate::InsertStmt {
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: Default::default(),
         ignore: false,
         table: vec!["t".to_string()],
@@ -381,7 +381,7 @@ fn dml_visitor_cover() {
     // {&UpdateStmt{TableRefs}} with the embedded ON=ce reachable.
     let update = UpdateStmt {
         with: None,
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: Default::default(),
         ignore: false,
         kind: UpdateKind::Multi {

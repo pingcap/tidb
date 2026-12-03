@@ -24,15 +24,18 @@
 //! [`TableInfo::equals_id`] and [`TableInfo::hash64`]; Rust structural equality
 //! is deliberately not overloaded with that narrower planner identity.
 
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+
 use tidb_ast::CiString;
 use tidb_datatype::FieldTypeFlags;
 
 use tidb_planner_cascades_base::Hasher;
 use crate::column::ColumnInfo;
-use crate::engine_attribute::{build_storage_class_string, StorageClassTransitRule};
+use crate::engine_attribute::{shared_storage_class_string, StorageClassTransitRule};
 use crate::go_runtime::{GoNullClonePolicy, GoPointerAny, GoShared, GoSharedPointerSlice, GoTime};
 use tidb_goruntime::go_runtime::GoSharedSlice;
-use crate::index::{IndexInfo, RegionSplitPolicy};
+use crate::index::{IndexColumn, IndexInfo, RegionSplitPolicy};
 use crate::partition::PartitionInfo;
 use crate::placement::PolicyRefInfo;
 use crate::schema_state::SchemaState;
@@ -297,6 +300,60 @@ pub struct TableInfo {
     pub mode: TableMode,
 }
 
+#[derive(Default)]
+struct PrimaryKeyColumns {
+    by_name: HashMap<String, bool, foldhash::fast::RandomState>,
+    remaining: Option<std::vec::IntoIter<Option<GoShared<ColumnInfo>>>>,
+}
+
+impl PrimaryKeyColumns {
+    fn eligible(column: &ColumnInfo) -> bool {
+        !column.hidden && column.get_flag() & u64::from(FieldTypeFlags::NOT_NULL) != 0
+    }
+
+    fn check(&mut self, table: &TableInfo, columns: &GoSharedPointerSlice<IndexColumn>) -> bool {
+        // A handful of direct probes costs less than indexing all public columns.
+        const DIRECT_PROBES: usize = 8;
+        let short = columns.len() <= DIRECT_PROBES;
+        columns.iter_deref().all(|member| {
+            let member = member.read();
+            let name = tidb_mysql::to_lowercase_cow(member.name.lowercase());
+            if let Some(&value) = self.by_name.get(name.as_ref()) {
+                return value;
+            }
+            if short && self.remaining.is_none() && self.by_name.len() < DIRECT_PROBES {
+                let value = table
+                    .public_column_by_name(&name, |_, col| Self::eligible(col))
+                    .unwrap_or(false);
+                if table.indices.len() > 1 {
+                    self.by_name.insert(name.into_owned(), value);
+                }
+                return value;
+            }
+
+            // Advance in offset order. The first matching name wins, and
+            // FindColumnInfo panics at a nil slot only if it reaches that slot.
+            let remaining = self.remaining.get_or_insert_with(|| {
+                self.by_name.reserve(table.columns.len());
+                table.public_column_slots().into_iter()
+            });
+            for slot in remaining.by_ref() {
+                let handle = slot.expect("nil pointer in Go slice");
+                let column = handle.read();
+                let key = column.name.lowercase();
+                let value = *self
+                    .by_name
+                    .entry(key.to_owned())
+                    .or_insert_with(|| Self::eligible(&column));
+                if key == name {
+                    return value;
+                }
+            }
+            false
+        })
+    }
+}
+
 impl TableInfo {
     /// Go `TableInfo.Clone`: copy the scalar struct, then selectively allocate
     /// the pointer/slice fields named by the source method. Fields not named by
@@ -470,8 +527,7 @@ impl TableInfo {
     /// Go `GetPkColInfo`: the primary-key column (by the PRI-KEY flag).
     pub fn get_pk_col_info(&self) -> Option<GoShared<ColumnInfo>> {
         self.columns
-            .iter_deref()
-            .find(|column| column.read().get_flag() & u64::from(FieldTypeFlags::PRI_KEY) != 0)
+            .find_deref(|column| column.get_flag() & u64::from(FieldTypeFlags::PRI_KEY) != 0)
     }
 
     /// Mutable handle form of Go `GetPkColInfo`.
@@ -508,25 +564,27 @@ impl TableInfo {
     /// gap is retained as `None`, exactly matching the nil element Go leaves
     /// in its returned slice.
     pub fn cols(&self) -> GoSharedPointerSlice<ColumnInfo> {
+        GoSharedPointerSlice::from_handles_with_capacity(
+            self.public_column_slots(),
+            self.columns.len(),
+        )
+    }
+
+    fn public_column_slots(&self) -> Vec<Option<GoShared<ColumnInfo>>> {
         let mut slots = vec![None; self.columns.len()];
-        let mut max_offset: i64 = -1;
-        for column in self.columns.iter_deref() {
-            let col = column.read();
-            if col.state != SchemaState::PUBLIC {
-                continue;
+        let mut visible_len = 0;
+        let result: ControlFlow<()> = self.columns.visit_deref(|handle, column| {
+            if column.state == SchemaState::PUBLIC {
+                let offset = column.offset as usize;
+                // Index directly as Go does, including its bounds check.
+                slots[offset] = Some(handle.clone());
+                visible_len = visible_len.max(offset + 1);
             }
-            let off = col.offset as usize;
-            // Go indexes `publicColumns[col.Offset]` directly. Invalid
-            // metadata is an invariant violation and panics rather than being
-            // silently dropped.
-            slots[off] = Some(column.clone());
-            if col.offset > max_offset {
-                max_offset = col.offset;
-            }
-        }
-        let visible_len = (max_offset + 1) as usize;
+            ControlFlow::Continue(())
+        });
+        debug_assert!(result.is_continue());
         slots.truncate(visible_len);
-        GoSharedPointerSlice::from_handles_with_capacity(slots, self.columns.len())
+        slots
     }
 
     /// Compatibility spelling for callers that already named the Go gap.
@@ -537,7 +595,7 @@ impl TableInfo {
     /// Present public columns, used by Rust callers that explicitly do not
     /// consume Go's nil-gap invariant.
     pub fn present_cols(&self) -> Vec<GoShared<ColumnInfo>> {
-        self.cols().handles().into_iter().flatten().collect()
+        self.public_column_slots().into_iter().flatten().collect()
     }
 
     /// Mutable handles for the exact Go `Cols` result.
@@ -548,9 +606,40 @@ impl TableInfo {
     /// Go `FindPublicColumnByName`: the public column named `col_name_l`
     /// (already lower-cased).
     pub fn find_public_column_by_name(&self, col_name_l: &str) -> Option<GoShared<ColumnInfo>> {
-        self.cols()
-            .iter_deref()
-            .find(|column| column.read().name.lowercase() == col_name_l)
+        self.public_column_by_name(col_name_l, |handle, _| handle.clone())
+    }
+
+    fn public_column_by_name<T>(
+        &self,
+        col_name_l: &str,
+        project: impl Fn(&GoShared<ColumnInfo>, &ColumnInfo) -> T,
+    ) -> Option<T> {
+        let mut next_offset = 0;
+        let mut found = None;
+        let order = self.columns.visit_deref(|handle, column| {
+            if column.state == SchemaState::PUBLIC {
+                if column.offset != next_offset {
+                    return ControlFlow::Break(());
+                }
+                next_offset += 1;
+                if found.is_none() && column.name.lowercase() == col_name_l {
+                    found = Some(project(handle, column));
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        if order.is_continue() {
+            return found;
+        }
+        // Go searches offset order. A gap is nil, and the last column at a
+        // duplicated offset supplies the value at that slot.
+        self.public_column_slots()
+            .into_iter()
+            .map(|column| column.expect("nil pointer in Go slice"))
+            .find_map(|handle| {
+                let column = handle.read();
+                (column.name.lowercase() == col_name_l).then(|| project(&handle, &column))
+            })
     }
 
     /// Mutable handle form of Go `FindPublicColumnByName`.
@@ -561,55 +650,60 @@ impl TableInfo {
         self.find_public_column_by_name(col_name_l)
     }
 
-    /// Go `GetPrimaryKey`: the explicit primary index, else an implicit one
-    /// (a unique index over only non-null, non-hidden public columns).
+    /// Go `GetPrimaryKey`: the explicit primary index, else the first unique
+    /// unconditional index whose columns are all public, visible and non-nullable.
+    #[inline]
     pub fn get_primary_key(&self) -> Option<GoShared<IndexInfo>> {
-        let mut implicit_pk = None;
-        for key in self.indices.iter_deref() {
-            let index = key.read();
-            if index.primary {
-                drop(index);
+        if self.indices.is_empty() {
+            return None;
+        }
+        let mut next = 0;
+        let mut implicit = None;
+        let mut lookup = None;
+        while next < self.indices.len() {
+            // Copy the column slice header while reading the candidate, then
+            // release its locks before looking up any table or index columns.
+            let candidate = |handle: &GoShared<IndexInfo>, index: &IndexInfo| {
+                if index.primary {
+                    Some((handle.clone(), None))
+                } else if implicit.is_none()
+                    && index.unique
+                    && !index.columns.is_empty()
+                    && !index.has_condition()
+                {
+                    Some((handle.clone(), Some(index.columns.clone())))
+                } else {
+                    None
+                }
+            };
+            let found = if next + 1 == self.indices.len() {
+                let key = self.indices.get(next).expect("nil pointer in Go slice");
+                next += 1;
+                let index = key.read();
+                candidate(&key, &index)
+            } else {
+                self.indices
+                    .visit_deref_from(next, |handle, index| {
+                        next += 1;
+                        candidate(handle, index)
+                            .map_or(ControlFlow::Continue(()), ControlFlow::Break)
+                    })
+                    .break_value()
+            };
+            let Some((key, columns)) = found else {
+                break;
+            };
+            let Some(columns) = columns else {
                 return Some(key);
-            }
-            if index.columns.is_empty() {
-                continue;
-            }
-            if implicit_pk.is_none() && index.unique {
-                let mut all_col_not_null = true;
-                let mut skip = false;
-                for idx_col in index.columns.iter_deref() {
-                    let idx_col = idx_col.read();
-                    let col = self
-                        .cols()
-                        .iter_deref()
-                        .find(|column| column.read().name.lowercase() == idx_col.name.lowercase());
-                    match col {
-                        None => {
-                            skip = true;
-                            break;
-                        }
-                        Some(column) => {
-                            let column = column.read();
-                            if column.hidden {
-                                skip = true;
-                                break;
-                            }
-                            if column.get_flag() & u64::from(FieldTypeFlags::NOT_NULL) == 0 {
-                                all_col_not_null = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if skip {
-                    continue;
-                }
-                if all_col_not_null {
-                    implicit_pk = Some(key.clone());
-                }
+            };
+            if lookup
+                .get_or_insert_with(PrimaryKeyColumns::default)
+                .check(self, &columns)
+            {
+                implicit = Some(key);
             }
         }
-        implicit_pk
+        implicit
     }
 
     /// Mutable handle form of Go `GetPrimaryKey`.
@@ -619,9 +713,7 @@ impl TableInfo {
 
     /// Go `FindColumnByID`: the column with `id` (any state).
     pub fn find_column_by_id(&self, id: i64) -> Option<GoShared<ColumnInfo>> {
-        self.columns
-            .iter_deref()
-            .find(|column| column.read().id == id)
+        self.columns.find_deref(|column| column.id == id)
     }
 
     /// Mutable handle form of Go `FindColumnByID`.
@@ -631,10 +723,8 @@ impl TableInfo {
 
     /// Go `GetColumnByID`: the public column with `id`.
     pub fn get_column_by_id(&self, id: i64) -> Option<GoShared<ColumnInfo>> {
-        self.columns.iter_deref().find(|column| {
-            let column = column.read();
-            column.state == SchemaState::PUBLIC && column.id == id
-        })
+        self.columns
+            .find_deref(|column| column.state == SchemaState::PUBLIC && column.id == id)
     }
 
     /// Mutable handle form of Go `GetColumnByID`.
@@ -645,8 +735,7 @@ impl TableInfo {
     /// Go `FindIndexByName`: the index named `idx_name` (already lower-cased).
     pub fn find_index_by_name(&self, idx_name: &str) -> Option<GoShared<IndexInfo>> {
         self.indices
-            .iter_deref()
-            .find(|index| index.read().name.lowercase() == idx_name)
+            .find_deref(|index| index.name.lowercase() == idx_name)
     }
 
     /// Mutable handle form of Go `FindIndexByName`.
@@ -656,9 +745,7 @@ impl TableInfo {
 
     /// Go `FindIndexByID`: the index with `id`.
     pub fn find_index_by_id(&self, id: i64) -> Option<GoShared<IndexInfo>> {
-        self.indices
-            .iter_deref()
-            .find(|index| index.read().id == id)
+        self.indices.find_deref(|index| index.id == id)
     }
 
     /// Mutable handle form of Go `FindIndexByID`.
@@ -688,9 +775,8 @@ impl TableInfo {
 
     /// Go `GetAutoIncrementColInfo`: the auto-increment column, if any.
     pub fn get_auto_increment_col_info(&self) -> Option<GoShared<ColumnInfo>> {
-        self.columns.iter_deref().find(|column| {
-            column.read().get_flag() & u64::from(FieldTypeFlags::AUTO_INCREMENT) != 0
-        })
+        self.columns
+            .find_deref(|column| column.get_flag() & u64::from(FieldTypeFlags::AUTO_INCREMENT) != 0)
     }
 
     /// Mutable handle form of Go `GetAutoIncrementColInfo`.
@@ -779,12 +865,13 @@ impl TableInfo {
     pub fn clear_placement(&mut self) {
         self.placement_policy_ref = None;
         if let Some(partition) = &self.partition {
-            let partition = partition.write();
-            for index in 0..partition.definitions.len() {
-                partition
-                    .definitions
-                    .update(index, |definition| definition.placement_policy_ref = None);
-            }
+            partition.write().definitions.with_visible_mut(|definitions| {
+                for definition in definitions {
+                    if definition.placement_policy_ref.is_some() {
+                        definition.placement_policy_ref = None;
+                    }
+                }
+            });
         }
     }
 
@@ -796,10 +883,7 @@ impl TableInfo {
 
     /// Go `StorageClassString`: the JSON string describing the storage class.
     pub fn storage_class_string(&self) -> String {
-        build_storage_class_string(
-            &self.storage_class_tier,
-            &self.storage_class_transitions.snapshot(),
-        )
+        shared_storage_class_string(&self.storage_class_tier, &self.storage_class_transitions)
     }
 
     /// Go `MoveColumnInfo`: move the column at `from` to `to`, re-numbering
@@ -946,6 +1030,8 @@ mod tests {
         assert!(slots.get(0).is_none());
         assert_eq!(slots.get(1).unwrap().read().name.original(), "public");
         assert!(slots.get(1).unwrap().ptr_eq(&table.columns.get(1).unwrap()));
+        assert!(table.present_cols()[0].ptr_eq(&slots.get(1).unwrap()));
+        assert!(std::panic::catch_unwind(|| table.find_public_column_by_name("public")).is_err());
 
         let no_public = TableInfo {
             columns: vec![ColumnInfo {
@@ -1279,6 +1365,23 @@ mod tests {
     }
 
     #[test]
+    fn public_name_lookup_uses_offset_order_and_the_last_pointer_at_each_offset() {
+        let table = TableInfo {
+            columns: vec![
+                column("same", 1, true, false),
+                column("same", 0, true, false),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let last = table.columns.get(1).unwrap();
+        assert!(table.find_public_column_by_name("same").unwrap().ptr_eq(&last));
+
+        table.columns.get(0).unwrap().write().offset = 0;
+        assert!(table.find_public_column_by_name("same").unwrap().ptr_eq(&last));
+    }
+
+    #[test]
     fn cols_and_primary_key() {
         use crate::index::{IndexColumn, IndexInfo};
 
@@ -1365,6 +1468,61 @@ mod tests {
             ..Default::default()
         };
         assert!(std::panic::catch_unwind(|| implicit_candidate.get_primary_key()).is_err());
+    }
+
+    #[test]
+    fn primary_key_uses_go_unique_index_and_column_lookup_rules() {
+        let table = TableInfo {
+            columns: vec![column("a", 0, true, true)].into(),
+            indices: vec![IndexInfo {
+                unique: true,
+                columns: vec![crate::IndexColumn {
+                    name: CiString::new("a"),
+                    ..Default::default()
+                }]
+                .into(),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        };
+        let key = table.indices.get(0).unwrap();
+        key.write().condition_expr_string = "a > 0".into();
+        assert!(table.get_primary_key().is_none());
+
+        key.write().condition_expr_string.clear();
+        let member = key.read().columns.get(0).unwrap();
+        member.write().name = serde_json::from_str(r#"{"O":"A","L":"A"}"#).unwrap();
+        assert!(table.get_primary_key().unwrap().ptr_eq(&key));
+    }
+
+    #[test]
+    fn composite_primary_key_search_stops_at_the_first_matching_offset_or_gap() {
+        let member = crate::IndexColumn {
+            name: CiString::new("a"),
+            ..Default::default()
+        };
+        let table = TableInfo {
+            columns: vec![
+                column("a", 2, true, false),
+                column("a", 0, true, true),
+                column("pending", 1, false, true),
+            ]
+            .into(),
+            indices: vec![IndexInfo {
+                unique: true,
+                columns: vec![member; 16].into(),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        };
+        let key = table.indices.get(0).unwrap();
+        assert!(table.get_primary_key().unwrap().ptr_eq(&key));
+        key.read().columns.get(15).unwrap().write().name = CiString::new("missing");
+        assert!(std::panic::catch_unwind(|| table.get_primary_key()).is_err());
+        table.columns.get(1).unwrap().write().hidden = true;
+        assert!(table.get_primary_key().is_none());
     }
 
     #[test]

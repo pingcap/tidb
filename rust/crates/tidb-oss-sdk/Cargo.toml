@@ -34,4 +34,5 @@ chrono.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tokio = { workspace = true, features = ["test-util"] }

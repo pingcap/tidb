@@ -23,6 +23,8 @@ use tidb_variable::session_vars::DdlReorgVars;
 pub trait DdlSessionContext: Send + Sync {
     /// Go `NewMetaBuildContextWithSctx(sctx)`.
     fn metabuild_context(&self) -> tidb_metabuild::Context;
+    /// Go `SessionVars.InRestrictedSQL`: the statement is internal SQL.
+    fn in_restricted_sql(&self) -> bool;
     /// Go `SessionVars.EnableRowLevelChecksum` (the default is false).
     fn enable_row_level_checksum(&self) -> bool {
         false
@@ -83,11 +85,11 @@ pub trait DdlSessionContext: Send + Sync {
     fn like_default_escape(&self) -> u8;
     /// `default_collation_for_utf8mb4`.
     fn default_collation_for_utf8mb4(&self) -> &str;
-    /// Go `StmtCtx.AppendWarning`.
+    /// Go `StatementContext.AppendWarning`.
     fn append_warning_parts(&self, code: u16, message: &str);
-    /// Go `StmtCtx.AppendError`.
+    /// Go `StatementContext.AppendError`.
     fn append_error_parts(&self, code: u16, message: &str);
-    /// Go `StmtCtx.AppendNote`.
+    /// Go `StatementContext.AppendNote`.
     fn append_note_parts(&self, code: u16, message: &str);
     /// Go `SessionVars.PlacementMode == PlacementModeIgnore`.
     fn placement_mode_ignore(&self) -> bool;
@@ -116,7 +118,7 @@ pub trait DdlSessionContext: Send + Sync {
     /// The statement's warnings, taken.
     fn take_warnings(&self) -> Vec<tidb_context::SqlWarn>;
 
-    /// Go `StmtCtx.AppendWarning` / `AppendNote` / `AppendError` of a
+    /// Go `StatementContext.AppendWarning` / `AppendNote` / `AppendError` of a
     /// warning kept with its error.
     fn append_sql_warn(&self, warning: tidb_context::SqlWarn);
     /// The same session with a warning buffer of its own.
@@ -127,6 +129,10 @@ pub trait DdlSessionContext: Send + Sync {
 impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
     fn metabuild_context(&self) -> tidb_metabuild::Context {
         (**self).metabuild_context()
+    }
+
+    fn in_restricted_sql(&self) -> bool {
+        (**self).in_restricted_sql()
     }
 
     fn table_lock_context(&self) -> Option<tidb_sessionctx::SessionTableLocks> {

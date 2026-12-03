@@ -127,7 +127,7 @@ fn empty_select() -> crate::SelectStmt {
         is_in_braces: false,
         with_before_braces: false,
         with: None,
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: Default::default(),
         sql_small_result: false,
         sql_big_result: false,

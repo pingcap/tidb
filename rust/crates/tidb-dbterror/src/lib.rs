@@ -30,6 +30,10 @@
 //! `fmt.Sprintf`-composed template and cross-code definition is checked
 //! byte-for-byte rather than re-derived by hand.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod catalog_support;
 mod ddl_errors;
 

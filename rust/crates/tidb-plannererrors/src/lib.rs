@@ -22,6 +22,10 @@
 //! `NewStdErr` in Go -- code ErrAccessDenied with ErrAccessDeniedNoPassword's
 //! message -- ported via `registered_standard` with that catalog message.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::LazyLock;
 
 use tidb_terror::{TerrorClass, TerrorCode, TerrorError};

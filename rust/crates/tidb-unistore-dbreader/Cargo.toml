@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 tidb-proto = { path = "../tidb-proto" }
 tidb-unistore-kverrors = { path = "../tidb-unistore-kverrors" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

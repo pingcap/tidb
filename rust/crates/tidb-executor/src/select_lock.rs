@@ -24,10 +24,57 @@ use std::sync::{Arc, Mutex};
 use tidb_chunk::{chunk::Chunk, row::Row};
 use tidb_datatype::FieldType;
 use tidb_expr::schema::Schema;
-use tidb_txnkv::transaction::LockWaitTime;
+use tidb_kv::transaction::LockWaitTime;
 
 use crate::{ExecError, Executor};
 use tidb_sessionctx::select_lock::*;
+
+/// Go `newLockCtx(sctx, lockWaitTime, numKeys, inSharedMode)`
+/// (`executor/select.go:339`): the statement's for-update timestamp
+/// (`GetTxnManager(sctx).GetStmtForUpdateTS()`, which the caller resolves),
+/// and from the session the lock wait's start (`StmtCtx.GetLockWaitStartTime`,
+/// kept across the statement's retries), the kill signal, the transaction's
+/// lock expiry, a SELECT's `max_execution_time` deadline, the resource group
+/// tagger and the deadlock history hook. `InitCheckExistence` is the
+/// transaction's, which holds the statement's assertion level
+/// (`TikvTxn::lock_keys_in_statement`).
+#[must_use]
+pub fn new_lock_ctx(
+    for_update_ts: u64,
+    kv_context: Option<&tidb_kv::StatementKvContextCell>,
+    lock_wait: LockWaitTime,
+    in_shared_mode: bool,
+) -> tidb_kv::LockCtx {
+    let mut kv = kv_context.map(tidb_kv::StatementKvContextCell::get).unwrap_or_default();
+    let wait_start = match kv.lock_wait_start {
+        Some(start) => start,
+        None => {
+            let start = std::time::SystemTime::now();
+            if let Some(cell) = kv_context {
+                kv.lock_wait_start = Some(start);
+                cell.publish(kv.clone());
+            }
+            start
+        }
+    };
+    let mut lock_ctx = tidb_kv::LockCtx::new(for_update_ts, lock_wait.lock_wait_time(), wait_start);
+    lock_ctx.killed = kv.killed.clone();
+    lock_ctx.lock_expired = kv.lock_expired.clone();
+    lock_ctx.in_share_mode = in_shared_mode;
+    lock_ctx.max_execution_deadline = kv.max_execution_deadline;
+    if let Some(tagger) = kv.pessimistic_lock_resource_group_tagger.clone() {
+        lock_ctx.resource_group_tagger = Some(Arc::new(
+            move |request: &tikv_client::proto::kvrpcpb::PessimisticLockRequest| {
+                request.mutations.first().map_or_else(Vec::new, |mutation| tagger(&mutation.key))
+            },
+        ));
+    }
+    let keyspace = kv.keyspace_name;
+    lock_ctx.on_deadlock = Some(Arc::new(move |detail: &tikv_client::DeadlockError| {
+        tidb_deadlockhistory::recording::record_deadlock(&keyspace, detail);
+    }));
+    lock_ctx
+}
 
 /// A physical plan's record-key expression over a selected row. Each joined
 /// base table supplies one expression. `None` denotes a null-extended input
@@ -74,16 +121,21 @@ impl StatementLocker {
         if keys.is_empty() {
             return Ok(());
         }
-        let keys: Vec<tidb_txnkv::Key> = keys
+        let keys: Vec<tidb_kv::Key> = keys
             .into_iter()
-            .map(|key| tidb_txnkv::Key::from_bytes(key.clone()))
+            .map(|key| tidb_kv::Key::from_bytes(key.clone()))
             .collect();
         if let Some(state) = &self.lock_state {
             state.set(true);
         }
         let locked = self
             .store
-            .do_lock_keys(&keys, wait)
+            .stmt_for_update_ts()
+            .and_then(|for_update_ts| {
+                let kv_context = self.ctx.statement_kv_context();
+                let mut lock_ctx = new_lock_ctx(for_update_ts, kv_context.as_ref(), wait, false);
+                self.store.lock_keys(&mut lock_ctx, &keys)
+            })
             .map_err(tidb_table::tables::KvTableError::from);
         if let Some(state) = &self.lock_state {
             state.set(false);

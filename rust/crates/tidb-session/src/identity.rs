@@ -1504,14 +1504,14 @@ impl Session {
         if quota > 0 && tracker.bytes_consumed().saturating_add(bytes) >= quota {
             return false;
         }
-        tracker.consume(bytes);
+        let _ = tracker.consume(bytes);
         true
     }
 
     /// Releases bytes previously retained by `COM_STMT_SEND_LONG_DATA`.
     pub fn release_long_data(&self, bytes: i64) {
         if bytes > 0 {
-            self.session_memory.session_tracker().consume(-bytes);
+            let _ = self.session_memory.session_tracker().consume(-bytes);
         }
     }
 
@@ -1734,10 +1734,6 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
 
     fn strict_sql_mode(&self) -> bool {
         self.vars.sql_mode().has_strict_mode()
-    }
-
-    fn enable_mview(&self) -> bool {
-        self.vars.enable_mview()
     }
 
     fn is_local_temporary_table(&self, path: &[String]) -> bool {

@@ -19,6 +19,10 @@
 //! serving several (`rust/docs/design/2026-11-24-multi-keyspace-server.md`,
 //! §6.4).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::sync::RwLock;
 

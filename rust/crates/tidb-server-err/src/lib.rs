@@ -18,6 +18,10 @@
 //! catalogs. This module supplies the package-level `server:<code>` identities
 //! that Go creates with `dbterror.ClassServer.NewStd`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod servererr_errors;
 
 use std::sync::LazyLock;

@@ -140,6 +140,10 @@ pub(crate) fn do_analyze_without_reorg(txn: &JobTxn<'_>, job: &Job, tbl_info: &T
 /// Go `startAnalyzeAndWait`.
 pub(crate) fn start_analyze_and_wait(txn: &JobTxn<'_>, job: &Job, tbl_info: &TableInfo) {
     let (done, timed_out, failed) = analyze_table_inner(txn, job, tbl_info, &job.schema_name.to_string());
+    tidb_failpoint::inject_call_ref::<crate::cluster_ddl::AnalyzeTableDone>(
+        "github.com/pingcap/tidb/pkg/ddl/analyzeTableDone",
+        |f| f(job),
+    );
     if done || timed_out || failed {
         if done {
             set_analyze_state(job, analyze_state::DONE);
@@ -226,7 +230,10 @@ fn analyze_table_inner(
         // even after the caller has timed out and moved on; a thread that
         // reports nothing closes it.
         let (done_tx, done_rx) = mpsc::channel();
-        let db_table = format!("`{db_name}`.`{tbl_name}`");
+        let db_table = tidb_sqlescape::must_escape_sql_text(
+            "%n.%n",
+            &[tidb_sqlescape::SqlArg::from(db_name), tidb_sqlescape::SqlArg::from(tbl_name.as_str())],
+        );
         let job_id = job.id;
         let db = db_name.to_owned();
         let table = tbl_name.clone();
@@ -240,7 +247,7 @@ fn analyze_table_inner(
                     .exec_restricted_sql(
                         &tikv_client::util::with_internal_source_type(
                             &tikv_client::trace::TraceContext::new(),
-                            tidb_txnkv::INTERNAL_TXN_DDL,
+                            tidb_kv::INTERNAL_TXN_DDL,
                         ),
                         &[
                             std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session),
@@ -349,7 +356,7 @@ fn query_analyze_status_since(
     // throttling targets.
     let kctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+        tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
     );
     // set session time zone to UTC to match the time format in `startTimeStr`
     let original_time_zone = sess_ctx.time_zone();

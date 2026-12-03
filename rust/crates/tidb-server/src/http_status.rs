@@ -1701,7 +1701,7 @@ fn info_response(
             Ok(format!(
                 "{{\"is_owner\":{},\"max_procs\":{},\"gogc\":{}{}{fields}",
                 ddl_owner.is_some_and(|owner| owner.is_owner()),
-                tidb_txnkv::rpc::go_max_procs(),
+                tidb_kv::rpc::go_max_procs(),
                 tidb_util::gogc::get_gogc(),
                 if fields == "}" { "" } else { "," },
             ))
@@ -1793,7 +1793,7 @@ fn flash_replica_summary_response(path: &str, request: &str, routes: &StatusRout
         // domain only (multi-keyspace design §6.9).
         serde_json::Value::from(tidb_keyspace::get_keyspace_name_by_settings()),
         // The store codec's keyspace: `NulSpaceID` on a classic store.
-        tidb_txnkv::driver::tikv_store::NULL_KEYSPACE_ID,
+        tidb_kv::driver::tikv_store::NULL_KEYSPACE_ID,
         if on { "ON" } else { "OFF" },
         serde_json::Value::from(config.cse.columnar_store_type.clone()),
         table_count == 0,
@@ -2439,7 +2439,7 @@ mod schema_route_tests {
             serde_json::from_str(&info_response("/info", Some(&syncer), Some(manager)).unwrap().unwrap()).unwrap();
         assert_eq!(one["is_owner"], true);
         assert_eq!(one["gogc"], tidb_util::gogc::get_gogc());
-        assert_eq!(one["max_procs"], tidb_txnkv::rpc::go_max_procs());
+        assert_eq!(one["max_procs"], tidb_kv::rpc::go_max_procs());
         assert_eq!(one["ddl_id"], "node-1", "{one}");
         assert_eq!(one["listening_port"], 4000, "{one}");
         let body = info_response("/info", Some(&syncer), Some(manager)).unwrap().unwrap();

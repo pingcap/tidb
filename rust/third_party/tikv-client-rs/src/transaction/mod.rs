@@ -29,7 +29,8 @@ pub use snapshot_stats::{PointReadScanDetail, PointResponseStats};
 pub use sync_client::SyncTransactionClient;
 pub use sync_snapshot::SyncSnapshot;
 pub use sync_snapshot::SyncSnapshotIterator;
-pub use sync_transaction::SyncTransaction;
+pub use sync_transaction::{SyncKvSnapshot, SyncTransaction, SyncUnionStore};
+pub use union_store::UnionStore;
 pub use transaction::BinlogExecutor;
 pub use transaction::BinlogWriteResult;
 pub use transaction::CheckLevel;
@@ -50,6 +51,7 @@ pub use transaction::SchemaVersion;
 pub use transaction::SnapshotRequestType;
 pub use transaction::SnapshotResourceGroupTagger;
 pub use transaction::Transaction;
+pub use transaction::TxnInfo;
 pub use transaction::TransactionOptions;
 pub use transaction::TransactionResourceGroupTagger;
 pub use transaction::COMMIT_MAX_BACKOFF;
@@ -75,15 +77,16 @@ mod client;
 pub mod gc;
 mod kv_snapshot;
 pub(crate) mod latch;
-mod lock;
+// client-go `txnkv/txnlock/lock_resolver.go` lives at its Go path.
+pub(crate) use crate::txnkv::txnlock::lock_resolver as lock;
 pub mod lowering;
 mod priority;
 pub mod range_task;
 #[allow(dead_code)]
 mod rbt;
-mod requests;
-pub use lock::extract_lock_from_key_error;
-pub use lock::extract_locks_from_key_error;
+pub(crate) mod requests;
+pub use crate::txnkv::txnlock::lock::extract_lock_from_key_error;
+pub use crate::txnkv::txnlock::lock::extract_locks_from_key_error;
 pub(crate) use lock::reject_shared_locks;
 pub(crate) use lock::resolve_locks_for_read_with_context_result;
 pub(crate) use lock::resolve_locks_with_context;
@@ -99,7 +102,7 @@ pub use lock::ResolvingLock;
 pub use lock::ResolvingLocksGuard;
 pub use lock::ASYNC_RESOLVE_LOCK_SEMAPHORE_LIMIT;
 pub use lock::RESOLVED_CACHE_SIZE;
-pub use requests::{TransactionStatus, TransactionStatusKind};
+pub use crate::txnkv::txnlock::lock_resolver::TxnStatus;
 #[doc(hidden)]
 pub mod arena;
 mod snapshot;
@@ -107,6 +110,7 @@ mod snapshot_stats;
 mod sync_client;
 mod sync_snapshot;
 mod sync_transaction;
+mod union_store;
 mod txn_file;
 pub use txn_file::{
     build_txn_file_max_backoff_ms, close_txn_file_idle_connections, is_request_source_use_txn_file,

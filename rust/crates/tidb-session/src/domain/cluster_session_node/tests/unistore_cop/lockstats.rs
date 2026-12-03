@@ -73,6 +73,30 @@ fn test_lock_and_unlock_table_stats() {
     assert_eq!(stats_meta(&mut session, "t")[0].2, "3");
 }
 
+/// Go `lockstats.TestUpdateStatsAndUnlockTable`: unlocking merges the locked
+/// delta into `stats_meta` at the transaction's start ts, which
+/// `mockStatsVersion` replaces with 1000.
+#[test]
+fn unlock_merges_the_delta_at_the_mocked_stats_version() {
+    let (_stack, _users, mut session) = session_with(1210, "create table t(a int)");
+    rows(&mut session, "lock stats t");
+    rows(&mut session, "insert into t values (1), (2)");
+    rows(&mut session, "flush stats_delta *.*");
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/statistics/handle/lockstats/mockStatsVersion",
+        "return(true)",
+    );
+    rows(&mut session, "unlock stats t");
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            "select version, count, modify_count from mysql.stats_meta where table_id = \
+             (select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 't')",
+        )),
+        [["1000", "2", "2"]]
+    );
+}
+
 /// Go `TestLockAndUnlockTablesStats`.
 #[test]
 fn test_lock_and_unlock_tables_stats() {

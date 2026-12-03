@@ -9,9 +9,7 @@ use crate::domain::configured_user_store::ConfiguredUserStore;
 use tidb_ddl::real_tikv_ddl::cluster_ddl_error;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_datatype::Datum;
-use tidb_store_driver_error::pessimistic_lock_error::commit_outcome_to_sql_error;
 use tidb_ddl::real_tikv_ddl::classify_session_ddl_commit_error;
-use tidb_txnkv::transaction::{OptimisticCommitOutcome, OptimisticTransactionReceipt, RolledBackTransaction, TransactionCause, UndeterminedTransaction};
 
 
 
@@ -453,6 +451,7 @@ fn ddl_reports_preserve_warning_order_levels_and_statement_lifetime() {
                 schema_version: 12,
                 created_id: None,
                 warnings: notes.clone(),
+                seq_num: 0,
             }
         } else {
             ClusterDdlReport::AlreadySatisfied {
@@ -928,14 +927,10 @@ impl ClusterDdl for UndeterminedDdl {
 
 #[test]
 fn full_cluster_ddl_keeps_an_undetermined_verdict_connection_fatal() {
-    let outcome = OptimisticCommitOutcome::Undetermined(UndeterminedTransaction {
-        receipt: OptimisticTransactionReceipt::new(1, 2, b"key".to_vec(), 1),
-        cause: TransactionCause::Transport {
-            detail: "commit response lost".to_owned(),
-        },
-    });
-    let lock_error = commit_outcome_to_sql_error(&outcome)
-        .expect_err("an unknown commit verdict must not answer success");
+    // Go `ToTiDBErr`'s `ErrResultUndetermined` of a lost commit response.
+    let lock_error = commit_lock_error_of(tikv_client::Error::UndeterminedError(Box::new(
+        tikv_client::Error::StringError("commit response lost".to_owned()),
+    )));
     let ddl_error = classify_session_ddl_commit_error(61, lock_error);
     let query_error = cluster_ddl_error(ddl_error);
     let node = MockNode::start();
@@ -949,15 +944,10 @@ fn full_cluster_ddl_keeps_an_undetermined_verdict_connection_fatal() {
 
 #[test]
 fn full_cluster_ddl_keeps_a_region_backoff_error_coded_on_the_wire() {
-    let outcome = OptimisticCommitOutcome::RolledBack(RolledBackTransaction {
-        receipt: OptimisticTransactionReceipt::new(1, 2, b"key".to_vec(), 1),
-        cause: TransactionCause::BackoffExhausted {
-            terminal: tikv_client::retry::BO_REGION_SCHEDULING.terminal_error,
-            detail: "regionScheduling backoffer exhausted".to_owned(),
-        },
-    });
-    let lock_error = commit_outcome_to_sql_error(&outcome)
-        .expect_err("an exhausted region backoff cannot answer success");
+    // client-go's `BoRegionScheduling` sentinel once its budget runs out.
+    let lock_error = commit_lock_error_of(tikv_client::Error::Static(
+        tikv_client::error::StaticError::RegionUnavailable,
+    ));
     let query_error = cluster_ddl_error(classify_session_ddl_commit_error(61, lock_error));
     assert_eq!(
         query_error.code,

@@ -14,9 +14,10 @@
 
 //! Complete registry from `pkg/parser/charset/charset.go`.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{OnceLock, RwLock};
 
 use tidb_mysql::to_lowercase as go_simple_lowercase;
@@ -93,8 +94,11 @@ impl AsRef<str> for CharsetName {
 }
 
 impl PartialEq for CharsetName {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_ref() == other.as_ref()
+        let left = self.as_ref();
+        let right = other.as_ref();
+        left.len() == right.len() && (left.as_ptr() == right.as_ptr() || left == right)
     }
 }
 
@@ -180,6 +184,22 @@ impl Charset {
         }
     }
 
+    /// Resolves a collation ID to a supported charset without copying its names.
+    pub fn from_collation_id(id: i32) -> Option<Self> {
+        if id == 46 {
+            return Some(Self::Utf8Mb4);
+        }
+        let state = registry_state();
+        if let Some(slot) = state.charset_ids.get(id as usize) {
+            return CHARSET_TAGS
+                .get(usize::from(slot.load(AtomicOrdering::Acquire)))
+                .copied();
+        }
+        let guard = state.data.read().expect("charset registry lock poisoned");
+        let collation = guard.collations_by_id.get(&id)?;
+        Self::from_name(&collation.charset_name)
+    }
+
     /// Returns the charset's maximum bytes per character, which is what turns
     /// a column's character length into its `CHARACTER_OCTET_LENGTH`.
     pub const fn maxlen(self) -> i64 {
@@ -193,15 +213,19 @@ impl Charset {
 
     /// Returns the parser package's default collation.
     pub fn default_collation(self) -> Collation {
+        self.default_collation_in_mode(new_collation_enabled())
+    }
+
+    fn default_collation_in_mode(self, enabled: bool) -> Collation {
         match self {
             Self::Binary => Collation::Binary,
             Self::Ascii => Collation::AsciiBin,
             Self::Latin1 => Collation::Latin1Bin,
             Self::Utf8 => Collation::Utf8Bin,
             Self::Utf8Mb4 => Collation::Utf8Mb4Bin,
-            Self::Gbk if new_collation_enabled() => Collation::GbkChineseCi,
+            Self::Gbk if enabled => Collation::GbkChineseCi,
             Self::Gbk => Collation::GbkBin,
-            Self::Gb18030 if new_collation_enabled() => {
+            Self::Gb18030 if enabled => {
                 Collation::Gb18030ChineseCi
             }
             Self::Gb18030 => Collation::Gb18030Bin,
@@ -557,9 +581,86 @@ impl Registry {
     }
 }
 
+// The built-in collation IDs fit through 2048. Custom IDs outside this
+// range use the registry. The table only resolves supported charset enums.
+const CHARSET_ID_SLOTS: usize = 2049;
+const CHARSET_TAGS: [Charset; 7] = [
+    Charset::Binary,
+    Charset::Ascii,
+    Charset::Latin1,
+    Charset::Utf8,
+    Charset::Utf8Mb4,
+    Charset::Gbk,
+    Charset::Gb18030,
+];
+
+fn charset_tag(name: &str) -> u8 {
+    Charset::from_name(name)
+        .and_then(|charset| CHARSET_TAGS.iter().position(|&tag| tag == charset))
+        .map_or(u8::MAX, |tag| tag as u8)
+}
+
+struct RegistryState {
+    data: RwLock<Registry>,
+    charset_ids: [AtomicU8; CHARSET_ID_SLOTS],
+    builtin_widths: [AtomicUsize; CHARSET_TAGS.len()],
+    // A built-in default can be the legacy default (0), new default (1),
+    // or a custom/missing registration requiring the map (2).
+    builtin_defaults: [AtomicU8; CHARSET_TAGS.len()],
+    // A set bit means the registered charset or ID differs from the typed row.
+    changed_collation_names: AtomicU16,
+}
+
+impl RegistryState {
+    fn set_builtin_charset(&self, name: &str, width: usize, default: Option<&str>) {
+        // Registration stores the exact key. An uppercase spelling or
+        // utf8mb3 alias must not replace the canonical registry entry.
+        if let Some(tag) = Charset::from_name(name).filter(|tag| tag.name() == name) {
+            self.builtin_widths[tag as usize].store(width, AtomicOrdering::Release);
+            self.builtin_defaults[tag as usize].store(default_mode(tag, default), AtomicOrdering::Release);
+        }
+    }
+}
+
+fn default_mode(tag: Charset, default: Option<&str>) -> u8 {
+    if default == Some(tag.default_collation_in_mode(false).name()) {
+        0
+    } else if default == Some(tag.default_collation_in_mode(true).name()) {
+        1
+    } else {
+        2
+    }
+}
+
+fn registry_state() -> &'static RegistryState {
+    static REGISTRY: OnceLock<RegistryState> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let registry = Registry::source();
+        let charset_ids = [const { AtomicU8::new(u8::MAX) }; CHARSET_ID_SLOTS];
+        for collation in registry.collations_by_id.values() {
+            if let Some(slot) = charset_ids.get(collation.id as usize) {
+                slot.store(charset_tag(&collation.charset_name), AtomicOrdering::Relaxed);
+            }
+        }
+        let builtin_widths = [const { AtomicUsize::new(usize::MAX) }; CHARSET_TAGS.len()];
+        let builtin_defaults = [const { AtomicU8::new(2) }; CHARSET_TAGS.len()];
+        for tag in CHARSET_TAGS {
+            let default = &registry.supported[tag.name()].default_collation;
+            builtin_defaults[tag as usize].store(default_mode(tag, Some(default)), AtomicOrdering::Relaxed);
+            builtin_widths[tag as usize].store(registry.supported[tag.name()].maxlen, AtomicOrdering::Relaxed);
+        }
+        RegistryState {
+            builtin_defaults,
+            changed_collation_names: Default::default(),
+            builtin_widths,
+            data: RwLock::new(registry),
+            charset_ids,
+        }
+    })
+}
+
 fn registry() -> &'static RwLock<Registry> {
-    static REGISTRY: OnceLock<RwLock<Registry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| RwLock::new(Registry::source()))
+    &registry_state().data
 }
 
 // Go initializes this to enabled in `pkg/util/collate.init`; bootstrap later
@@ -580,8 +681,14 @@ pub fn set_new_collation_enabled_for_test(enabled: bool) {
 }
 
 fn set_new_collation_defaults(enabled: bool) {
-    let mut guard = registry().write().expect("charset registry lock poisoned");
+    let state = registry_state();
+    let mut guard = state.data.write().expect("charset registry lock poisoned");
     apply_new_collation_defaults(&mut guard, enabled);
+    for tag in [Charset::Gbk, Charset::Gb18030] {
+        if guard.supported.contains_key(tag.name()) {
+            state.builtin_defaults[tag as usize].store(u8::from(enabled), AtomicOrdering::Release);
+        }
+    }
 }
 
 /// Source `collate.switchDefaultCollation`: the Chinese charsets' default
@@ -669,13 +776,13 @@ pub fn valid_charset_and_collation(charset: &str, collation: &str) -> bool {
     } else {
         charset
     };
-    let Ok(info) = get_charset_info(charset) else {
-        return false;
-    };
-    collation.is_empty()
-        || info
-            .collations
-            .contains_key(utf8_alias(&go_simple_lowercase(collation)))
+    with_charset_info(charset, |info| {
+        collation.is_empty()
+            || info
+                .collations
+                .contains_key(utf8_alias(&lookup_name(collation)))
+    })
+    .unwrap_or(false)
 }
 
 /// Returns the legacy parser default; GBK and GB18030 are deliberately absent.
@@ -690,7 +797,15 @@ pub fn get_default_collation_legacy(charset: &str) -> Result<String, CharsetErro
 
 /// Returns a supported charset's default collation.
 pub fn get_default_collation(charset: &str) -> Result<String, CharsetError> {
-    Ok(get_charset_info(charset)?.default_collation)
+    default_collation_name(charset).map(Cow::into_owned)
+}
+
+/// Returns the current registered default, borrowing a built-in name when possible.
+pub fn default_collation_name(charset: &str) -> Result<Cow<'static, str>, CharsetError> {
+    if let Some((_, default)) = builtin_charset_names(charset) {
+        return Ok(Cow::Borrowed(default));
+    }
+    with_charset_info(charset, |info| Cow::Owned(info.default_collation.clone()))
 }
 
 /// Returns TiDB's default charset and collation.
@@ -698,26 +813,78 @@ pub const fn get_default_charset_and_collate() -> (&'static str, &'static str) {
     ("utf8mb4", "utf8mb4_bin")
 }
 
-/// Looks up supported charset information and distinguishes unsupported names.
-/// Whether `name` names a charset MySQL/go knows at all (supported or merely
-/// catalogued), case-insensitively. `SET NAMES` validation answers 1115 only
-/// for names outside this set.
+/// Returns whether the live registry supports this charset, case-insensitively.
 #[must_use]
 pub fn charset_known(name: &str) -> bool {
-    get_charset_info(name).is_ok()
+    with_charset_info(name, |_| ()).is_ok()
 }
 
+/// Looks up supported charset information and distinguishes unsupported names.
 pub fn get_charset_info(charset: &str) -> Result<CharsetInfo, CharsetError> {
-    let canonical = if charset.eq_ignore_ascii_case("utf8mb3") {
-        "utf8".to_owned()
+    with_charset_info(charset, Clone::clone)
+}
+
+/// Returns the registered canonical name and default collation together.
+pub fn charset_names(name: &str) -> Result<(Cow<'static, str>, Cow<'static, str>), CharsetError> {
+    if let Some((charset, default)) = builtin_charset_names(name) {
+        return Ok((Cow::Borrowed(charset), Cow::Borrowed(default)));
+    }
+    with_charset_info(name, |info| {
+        (Cow::Owned(info.name.clone()), Cow::Owned(info.default_collation.clone()))
+    })
+}
+
+fn builtin_charset_names(name: &str) -> Option<(&'static str, &'static str)> {
+    let tag = Charset::from_name(name)?;
+    let mode = registry_state().builtin_defaults[tag as usize].load(AtomicOrdering::Acquire);
+    (mode <= 1).then(|| (tag.name(), tag.default_collation_in_mode(mode == 1).name()))
+}
+
+/// Returns the typed collation when its registered ID and names still match
+/// the built-in definition. Other spellings and overrides use normal lookup.
+pub fn builtin_collation_by_name(name: &str) -> Option<Collation> {
+    let tag = exact_new_collation(name)?;
+    let changed = registry_state().changed_collation_names.load(AtomicOrdering::Acquire);
+    (changed & (1 << tag as usize) == 0).then_some(tag)
+}
+
+/// Reads the maximum byte width without cloning the charset's collations.
+pub fn get_charset_maxlen(charset: &str) -> Result<usize, CharsetError> {
+    if let Some(tag) = Charset::from_name(charset) {
+        let width = registry_state().builtin_widths[tag as usize].load(AtomicOrdering::Acquire);
+        if width != usize::MAX {
+            return Ok(width);
+        }
+    }
+    with_charset_info(charset, |info| info.maxlen)
+}
+
+// Most lookup keys already have their canonical ASCII spelling.
+fn lookup_name(name: &str) -> Cow<'_, str> {
+    if name
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        Cow::Borrowed(name)
     } else {
-        go_simple_lowercase(charset)
+        Cow::Owned(go_simple_lowercase(name))
+    }
+}
+
+fn with_charset_info<T>(
+    charset: &str,
+    read: impl FnOnce(&CharsetInfo) -> T,
+) -> Result<T, CharsetError> {
+    let canonical = if let Some(known) = Charset::from_name(charset) {
+        Cow::Borrowed(known.name())
+    } else {
+        lookup_name(charset)
     };
     let guard = registry().read().expect("charset registry lock poisoned");
-    if let Some(info) = guard.supported.get(&canonical) {
-        return Ok(info.clone());
+    if let Some(info) = guard.supported.get(canonical.as_ref()) {
+        return Ok(read(info));
     }
-    if guard.known.contains_key(&canonical) {
+    if guard.known.contains_key(canonical.as_ref()) {
         return Err(CharsetError::UnsupportedCharset(charset.to_owned()));
     }
     Err(CharsetError::UnknownCharset(charset.to_owned()))
@@ -758,20 +925,31 @@ pub fn known_charset_name(cs: &str) -> Option<&'static str> {
 /// every collation Go declares (`collationsNameMap`).
 #[must_use]
 pub fn collation_name(name: &str) -> Option<&'static str> {
-    let lower = go_simple_lowercase(name);
-    let alias = utf8_alias(&lower);
-    ALL_COLLATIONS.iter().find(|collation| collation.name == alias).map(|collation| collation.name)
+    static NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| ALL_COLLATIONS.iter().map(|row| row.name).collect());
+    names.get(utf8_alias(&lookup_name(name))).copied()
 }
 
 /// Looks up any registered collation name.
 pub fn get_collation_by_name(name: &str) -> Result<CollationInfo, CharsetError> {
+    with_collation_by_name(name, CollationInfo::clone)
+        .ok_or_else(|| CharsetError::UnknownCollation(name.to_owned()))
+}
+
+/// Looks up the ID of a registered collation without copying its metadata.
+#[must_use]
+pub fn get_collation_id_by_name(name: &str) -> Option<i32> {
+    with_collation_by_name(name, |collation| collation.id)
+}
+
+fn with_collation_by_name<T>(name: &str, read: impl FnOnce(&CollationInfo) -> T) -> Option<T> {
+    let name = lookup_name(name);
     registry()
         .read()
         .expect("charset registry lock poisoned")
         .collations_by_name
-        .get(utf8_alias(&go_simple_lowercase(name)))
-        .cloned()
-        .ok_or_else(|| CharsetError::UnknownCollation(name.to_owned()))
+        .get(utf8_alias(&name))
+        .map(read)
 }
 
 /// Go `newCollatorIDMap`'s keys (`pkg/util/collate/collate.go`): the
@@ -819,17 +997,18 @@ pub fn get_collation_by_id(id: i32) -> Result<CollationInfo, CharsetError> {
 
 /// Adds a custom supported charset.
 pub fn add_charset(charset: CharsetInfo) {
-    registry()
-        .write()
-        .expect("charset registry lock poisoned")
-        .supported
-        .insert(charset.name.clone(), charset);
+    let state = registry_state();
+    let mut guard = state.data.write().expect("charset registry lock poisoned");
+    state.set_builtin_charset(&charset.name, charset.maxlen, Some(&charset.default_collation));
+    guard.supported.insert(charset.name.clone(), charset);
 }
 
 /// Removes a custom supported charset.
 pub fn remove_charset(name: &str) {
-    let mut guard = registry().write().expect("charset registry lock poisoned");
+    let state = registry_state();
+    let mut guard = state.data.write().expect("charset registry lock poisoned");
     guard.supported.remove(name);
+    state.set_builtin_charset(name, usize::MAX, None);
     // Preserve both the source's name comparison and its range-over-original-
     // length mutation behavior exactly.
     let original_len = guard.supported_collations.len();
@@ -851,10 +1030,22 @@ pub fn remove_charset(name: &str) {
 
 /// Adds a collation to every applicable registry view.
 pub fn add_collation(collation: CollationInfo) {
-    registry()
-        .write()
-        .expect("charset registry lock poisoned")
-        .add_collation(collation);
+    let state = registry_state();
+    let slot = state.charset_ids.get(collation.id as usize);
+    let tag = charset_tag(&collation.charset_name);
+    let mut registry = state.data.write().expect("charset registry lock poisoned");
+    if let Some(builtin) = exact_new_collation(&collation.name) {
+        let bit = 1 << builtin as usize;
+        if builtin.id() == collation.id && builtin.charset().name() == collation.charset_name {
+            state.changed_collation_names.fetch_and(!bit, AtomicOrdering::Release);
+        } else {
+            state.changed_collation_names.fetch_or(bit, AtomicOrdering::Release);
+        }
+    }
+    registry.add_collation(collation);
+    if let Some(slot) = slot {
+        slot.store(tag, AtomicOrdering::Release);
+    }
 }
 
 /// Appends a collation to the supported list.
@@ -885,6 +1076,69 @@ mod tests {
         );
         for row in ALL_COLLATIONS {
             assert_eq!(get_collation_by_name(row.name).unwrap().id, row.id);
+            assert_eq!(get_collation_id_by_name(row.name), Some(row.id));
+        }
+        assert_eq!(get_collation_id_by_name("UTF8MB3_BIN"), Some(83));
+        assert_eq!(get_collation_id_by_name("not_a_collation"), None);
+    }
+
+    #[test]
+    fn charset_names_and_width_track_registry_changes_and_aliases() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap();
+        let original = get_charset_info("utf8").unwrap();
+        let mut replacement = original.clone();
+        replacement.maxlen = 8;
+        replacement.default_collation = "utf8_custom".to_owned();
+        add_charset(replacement.clone());
+        assert_eq!(get_charset_maxlen("UTF8MB3"), Ok(8));
+        assert_eq!(charset_names("UTF8MB3").unwrap().1, "utf8_custom");
+
+        replacement.name = "UTF8".to_owned();
+        replacement.maxlen = 16;
+        add_charset(replacement);
+        assert_eq!(get_charset_maxlen("UTF8"), Ok(8));
+        remove_charset("UTF8");
+
+        remove_charset("utf8");
+        assert!(charset_names("utf8mb3").is_err());
+        assert_eq!(
+            get_charset_maxlen("utf8mb3"),
+            Err(CharsetError::UnsupportedCharset("utf8mb3".to_owned()))
+        );
+        add_charset(original);
+        assert_eq!(get_charset_maxlen("utf8mb3"), Ok(3));
+        assert_eq!(charset_names("UTF8MB3").unwrap().1, "utf8_bin");
+    }
+
+    #[test]
+    fn charset_lookup_tracks_builtin_and_custom_collation_ids() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap();
+        for row in ALL_COLLATIONS {
+            let (name, _, error) = get_charset_info_by_id(row.id);
+            assert!(error.is_none(), "id {}", row.id);
+            assert_eq!(Charset::from_collation_id(row.id), Charset::from_name(&name));
+        }
+        for id in [2000, 50_000] {
+            assert_eq!(Charset::from_collation_id(id), None);
+            for (name, charset) in [
+                ("GBK", Some(Charset::Gbk)),
+                ("ascii", Some(Charset::Ascii)),
+                ("unsupported", None),
+            ] {
+                add_collation(CollationInfo {
+                    id,
+                    charset_name: name.to_owned(),
+                    name: format!("test_charset_lookup_{id}"),
+                    is_default: false,
+                    sortlen: 1,
+                    pad_attribute: PAD_SPACE.to_owned(),
+                });
+                assert_eq!(
+                    get_collation_id_by_name(&format!("TEST_CHARSET_LOOKUP_{id}")),
+                    Some(id)
+                );
+                assert_eq!(Charset::from_collation_id(id), charset);
+            }
         }
     }
 

@@ -19,6 +19,11 @@
 //! JSON dump (`json`) and `LoadStatsFromJSON` (`cluster_load_stats`,
 //! `real_tikv_load_stats`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
+pub mod table_size_stats;
 pub mod cluster_stats_load;
 pub mod cluster_stats_write;
 pub mod cluster_load_stats;

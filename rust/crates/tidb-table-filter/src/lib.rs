@@ -19,9 +19,14 @@
 //! quoted identifiers, `@file` imports, and legacy MySQL-replication rules.
 //!
 //! Go's `Filter`/`matcher` interfaces become the [`Filter`] trait (as
-//! `Box<dyn Filter>`) and the internal `Matcher` enum. Wildcards compile to
-//! regexes via the `regex` crate. Source-supported matching is covered by the
-//! package vectors; regex/io library diagnostics retain library-owned wording.
+//! `Box<dyn Filter>`) and the internal `Matcher` enum. Simple globs match
+//! directly, while the `regex` crate handles other patterns. Source-supported
+//! matching is covered by package vectors; regex/io diagnostics retain
+//! library-owned wording.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 
 mod column_filter;
 mod compat;
@@ -36,10 +41,16 @@ pub use compat::{
     Table,
 };
 
+use hashbrown::{DefaultHashBuilder, HashTable};
 use matchers::TableRule;
 use parser::{MatcherParser, RuleParser, TableRulesParser};
 use std::fmt;
-use tidb_mysql::to_lowercase as go_simple_lowercase;
+use std::hash::BuildHasher;
+use tidb_mysql::{to_lowercase as go_simple_lowercase, to_lowercase_cow as lowercase_name};
+
+// Probe a short prefix in priority order before hashing the names.
+const PRIORITY_PROBES: usize = 4;
+const MIN_INDEXED_LITERAL_RULES: usize = 8;
 
 /// Error returned by filter parsing.
 #[derive(Debug)]
@@ -75,16 +86,123 @@ pub trait Filter: Send + Sync {
 /// The concrete rule-list implementation of [`Filter`].
 pub(crate) struct TableFilter {
     rules: Vec<TableRule>,
+    literals: Option<LiteralTableRules>,
+}
+
+struct LiteralTableRules {
+    hasher: DefaultHashBuilder,
+    max_schema_len: usize,
+    max_table_len: usize,
+    tables: HashTable<usize>,
+    positive_schemas: HashTable<usize>,
+}
+
+impl LiteralTableRules {
+    fn new(rules: &[TableRule]) -> Option<Self> {
+        if rules.len() < MIN_INDEXED_LITERAL_RULES
+            || rules.iter().any(|r| r.schema.literal().is_none() || r.table.literal().is_none())
+        {
+            return None;
+        }
+        let hasher = DefaultHashBuilder::default();
+        let mut max_schema_len = 0;
+        let mut max_table_len = 0;
+        let mut tables = HashTable::with_capacity(rules.len());
+        let mut positive_schemas = HashTable::new();
+        // Keep the first rule for a table in priority order. Any positive
+        // literal rule includes its schema, even if that table is excluded.
+        for (i, rule) in rules.iter().enumerate() {
+            let key = Self::names(rule);
+            max_schema_len = max_schema_len.max(key.0.len());
+            max_table_len = max_table_len.max(key.1.len());
+            tables
+                .entry(
+                    hasher.hash_one(key),
+                    |&j: &usize| Self::names(&rules[j]) == key,
+                    |&j| hasher.hash_one(Self::names(&rules[j])),
+                )
+                .or_insert(i);
+            if rule.positive {
+                positive_schemas
+                    .entry(
+                        hasher.hash_one(key.0),
+                        |&j: &usize| Self::names(&rules[j]).0 == key.0,
+                        |&j| hasher.hash_one(Self::names(&rules[j]).0),
+                    )
+                    .or_insert(i);
+            }
+        }
+        Some(Self {
+            hasher,
+            max_schema_len,
+            max_table_len,
+            tables,
+            positive_schemas,
+        })
+    }
+
+    fn names(rule: &TableRule) -> (&str, &str) {
+        (
+            rule.schema.literal().expect("indexed schema literal"),
+            rule.table.literal().expect("indexed table literal"),
+        )
+    }
+}
+
+// Compare short identifiers in registers. The two words overlap for
+// lengths between the word size and twice that size.
+fn same_name(a: &str, b: &str) -> bool {
+    fn ends_equal<const N: usize>(a: &[u8], b: &[u8]) -> bool {
+        a.first_chunk::<N>() == b.first_chunk::<N>() && a.last_chunk::<N>() == b.last_chunk::<N>()
+    }
+
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    match a.len() {
+        2..=3 => ends_equal::<2>(a, b),
+        4..=7 => ends_equal::<4>(a, b),
+        8..=16 => ends_equal::<8>(a, b),
+        _ => a == b,
+    }
 }
 
 impl TableFilter {
     pub(crate) fn new(rules: Vec<TableRule>) -> Self {
-        TableFilter { rules }
+        let literals = LiteralTableRules::new(&rules);
+        TableFilter { rules, literals }
     }
 }
 
 impl Filter for TableFilter {
     fn match_table(&self, schema: &str, table: &str) -> bool {
+        if let [rule] = self.rules.as_slice() {
+            if let (Some(s), Some(t)) = (rule.schema.literal(), rule.table.literal()) {
+                return rule.positive && same_name(s, schema) && same_name(t, table);
+            }
+            return rule.positive
+                && rule.schema.match_string(schema)
+                && rule.table.match_string(table);
+        }
+        if let Some(index) = &self.literals {
+            for rule in &self.rules[..PRIORITY_PROBES] {
+                let (s, t) = LiteralTableRules::names(rule);
+                if t.len() == table.len() && same_name(s, schema) && same_name(t, table) {
+                    return rule.positive;
+                }
+            }
+            if schema.len() > index.max_schema_len || table.len() > index.max_table_len {
+                return false;
+            }
+            let key = (schema, table);
+            return index
+                .tables
+                .find(index.hasher.hash_one(key), |&i| {
+                    LiteralTableRules::names(&self.rules[i]) == key
+                })
+                .is_some_and(|&i| self.rules[i].positive);
+        }
         for rule in &self.rules {
             if rule.schema.match_string(schema) && rule.table.match_string(table) {
                 return rule.positive;
@@ -94,6 +212,27 @@ impl Filter for TableFilter {
     }
 
     fn match_schema(&self, schema: &str) -> bool {
+        if let Some(index) = &self.literals {
+            for rule in &self.rules[..PRIORITY_PROBES] {
+                if rule.positive {
+                    if same_name(LiteralTableRules::names(rule).0, schema) {
+                        return true;
+                    }
+                    if index.positive_schemas.len() == 1 {
+                        return false;
+                    }
+                }
+            }
+            if schema.len() > index.max_schema_len {
+                return false;
+            }
+            return index
+                .positive_schemas
+                .find(index.hasher.hash_one(schema), |&i| {
+                    LiteralTableRules::names(&self.rules[i]).0 == schema
+                })
+                .is_some();
+        }
         for rule in &self.rules {
             if rule.schema.match_string(schema) && (rule.positive || rule.table.match_all_strings())
             {
@@ -113,7 +252,7 @@ impl Filter for TableFilter {
                 positive: r.positive,
             })
             .collect();
-        Box::new(TableFilter { rules })
+        Box::new(TableFilter::new(rules))
     }
 }
 
@@ -125,11 +264,11 @@ struct LoweredFilter {
 impl Filter for LoweredFilter {
     fn match_table(&self, schema: &str, table: &str) -> bool {
         self.wrapped
-            .match_table(&go_simple_lowercase(schema), &go_simple_lowercase(table))
+            .match_table(&lowercase_name(schema), &lowercase_name(table))
     }
 
     fn match_schema(&self, schema: &str) -> bool {
-        self.wrapped.match_schema(&go_simple_lowercase(schema))
+        self.wrapped.match_schema(&lowercase_name(schema))
     }
 
     fn to_lower(&self) -> Box<dyn Filter> {
@@ -173,7 +312,7 @@ pub fn parse(args: &[&str]) -> Result<Box<dyn Filter>, FilterError> {
 
     p.rules.reverse();
 
-    Ok(Box::new(TableFilter { rules: p.rules }))
+    Ok(Box::new(TableFilter::new(p.rules)))
 }
 
 /// Returns a case-insensitive version of the input filter.
@@ -434,6 +573,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn literal_name_comparison_checks_every_byte() {
+        for len in 0..=20 {
+            let name = "a".repeat(len);
+            assert!(super::same_name(&name, &name));
+            assert!(!super::same_name(&name, &format!("{name}a")));
+            for i in 0..len {
+                let mut changed = name.clone();
+                changed.replace_range(i..i + 1, "z");
+                assert!(!super::same_name(&name, &changed));
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_literals_keep_table_and_schema_priority() {
+        let rules = [
+            "app.logs",
+            "app.orders",
+            "!private.one",
+            "archived.old",
+            "!archived.old",
+            "!app.logs",
+            "aux.items",
+            "!aux.items",
+            "app.reports",
+            "!app.orders",
+            "aux.items",
+        ];
+        let filter = parse(&rules).unwrap();
+        assert!(filter.match_table("aux", "items"));
+        assert!(!filter.match_table("app", "orders"));
+        assert!(!filter.match_table("app", "logs"));
+        assert!(filter.match_table("app", "reports"));
+        assert!(filter.match_schema("app"));
+        assert!(!filter.match_table("archived", "old"));
+        assert!(filter.match_schema("archived"));
+        assert!(!filter.match_schema("private"));
+        assert!(!filter.match_schema("absent"));
     }
 
     struct SchemaCase {

@@ -59,10 +59,12 @@
 //!   TiKV has no exact count, and the seam's own doc already says so.
 
 use tidb_kv::mem_buffer::MemBufferSnapshot;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use tidb_txnkv::Key;
+use tidb_model::{GoShared, TableInfo};
+use tidb_kv::Key;
 
 use tidb_kv::cluster_storage::{ClusterSnapshot, DuplicateKeyHint, SnapshotPairs};
 use tidb_kv::storage::{StagingHandle, StorageError, StorageIterator, TableStorage};
@@ -74,89 +76,62 @@ use tidb_kv::storage::{StagingHandle, StorageError, StorageIterator, TableStorag
 /// the membuffer rather than a copy of it -- which a statement rollback or a
 /// savepoint returns to.
 ///
-/// MemDB owns rollback. The SQL change position records only statement deltas
-/// and duplicate-key hints; it does not replay values or lock state.
+/// MemDB owns rollback: the checkpoint is the statement's staging handle
+/// (Go `LazyTxn.stagingHandle`), zero on a pipelined transaction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BufferCheckpoint {
-    change_len: usize,
     native: usize,
 }
 
-/// SQL statement-delta metadata, separate from MemDB rollback.
-#[derive(Clone, Debug)]
-enum StatementChange {
-    /// A presumption mark newly added for this key.
-    Presume { key: Key },
-}
+/// The store transaction's MemDB (client-go `KVTxn.GetMemBuffer`), held
+/// weakly: the transaction's end drops it, which is how a buffer learns that
+/// its transaction finished.
+pub type NativeMemDb = std::sync::Weak<tikv_client::transaction::unionstore::MemDb>;
 
-/// Borrows the store transaction's authoritative MemDB under its own lock.
-/// Returns false after the transaction has ended.
-pub type NativeMemBufferAccess = Arc<
-    dyn Fn(&mut dyn FnMut(&mut tikv_client::transaction::unionstore::MemDb)) -> bool + Send + Sync,
->;
-
+#[derive(Clone)]
 struct NativeMemBuffer {
-    local: tikv_client::transaction::unionstore::MemDb,
-    bound: Option<(u64, NativeMemBufferAccess)>,
+    local: Arc<tikv_client::transaction::unionstore::MemDb>,
+    bound: Option<(u64, NativeMemDb)>,
+    /// The footprint hook a statement installed while its transaction was
+    /// still pending: Go installs it right after `ActivateTxn`
+    /// (`session.Txn(true)`), on the transaction's MemDB.
+    pending_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 impl Default for NativeMemBuffer {
     fn default() -> Self {
-        let mut local = tikv_client::transaction::unionstore::MemDb::new();
+        let local = Arc::new(tikv_client::transaction::unionstore::MemDb::new());
         local.set_entry_size_limit(
-            tidb_txnkv::txn_entry_size_limit(),
-            tidb_txnkv::txn_total_size_limit(),
+            tidb_kv::txn_entry_size_limit(),
+            tidb_kv::txn_total_size_limit(),
         );
-        Self { local, bound: None }
+        Self { local, bound: None, pending_hook: None }
     }
 }
 
 fn buffer_error(error: Box<dyn std::error::Error + Send + Sync>) -> StorageError {
     match crate::driver::tikv_mem_buffer::TikvMemBufferError::from_native_write(error) {
-        crate::driver::tikv_mem_buffer::TikvMemBufferError::Kv(error) => StorageError::Sql(
-            tidb_terror::MysqlError::sql_error(error.mysql_code().as_u16(), error.to_string())
-                .with_identity(tidb_terror::TerrorIdentity::new(
-                    tidb_terror::TerrorClass::from_value(error.class().as_u8() as isize),
-                    tidb_terror::TerrorCode::new(error.mysql_code().as_u16() as isize),
-                )),
-        ),
+        // Go `terror.ToSQLError`.
+        crate::driver::tikv_mem_buffer::TikvMemBufferError::Kv(error) => {
+            StorageError::Sql(tidb_terror::MysqlError::from_terror(&error))
+        }
         error => StorageError::Backend(error.to_string()),
     }
 }
 
 impl NativeMemBuffer {
     fn read<T>(&self, f: impl FnOnce(&tikv_client::transaction::unionstore::MemDb) -> T) -> T {
-        let mut f = Some(f);
-        if let Some((_, access)) = &self.bound {
-            let mut answer = None;
-            assert!(
-                access(&mut |buffer| {
-                    answer = Some(f.take().unwrap()(buffer));
-                }),
-                "SQL buffer outlived its native transaction"
-            );
-            return answer.unwrap();
+        match &self.bound {
+            Some((_, native)) => f(&native
+                .upgrade()
+                .expect("SQL buffer outlived its native transaction")),
+            None => f(&self.local),
         }
-        f.take().unwrap()(&self.local)
     }
     fn write<T>(
-        &mut self,
-        f: impl FnOnce(&mut tikv_client::transaction::unionstore::MemDb) -> T,
+        &self,
+        f: impl FnOnce(&tikv_client::transaction::unionstore::MemDb) -> T,
     ) -> T {
-        let mut f = Some(f);
-        if let Some((_, access)) = &self.bound {
-            let mut answer = None;
-            assert!(
-                access(&mut |buffer| {
-                    answer = Some(f.take().unwrap()(buffer));
-                }),
-                "SQL buffer outlived its native transaction"
-            );
-            return answer.unwrap();
-        }
-        f.take().unwrap()(&mut self.local)
-    }
-    fn get_readonly(&self, key: &[u8]) -> Result<Vec<u8>, tikv_client::error::StaticError> {
-        self.read(|b| b.get_readonly(key))
+        self.read(f)
     }
     fn iter(
         &self,
@@ -175,20 +150,12 @@ impl NativeMemBuffer {
     fn stages(&self) -> Vec<tikv_client::transaction::arena::MemdbCheckpoint> {
         self.read(|b| b.stages())
     }
-    /// Drops the binding to a native transaction that has already finished
-    /// and reports whether it did. A statement whose lock or write request
-    /// fails terminally can end its transaction before the statement's own
-    /// rollback runs; the transaction's MemDB, and every write staged in it,
-    /// went away with it, so there is nothing left to roll back.
-    fn detach_finished(&mut self) -> bool {
-        let finished = self
-            .bound
+    /// Whether the bound native transaction already finished: its MemDB,
+    /// and every write staged in it, went away with it.
+    fn finished(&self) -> bool {
+        self.bound
             .as_ref()
-            .is_some_and(|(_, access)| !access(&mut |_| {}));
-        if finished {
-            self.bound = None;
-        }
-        finished
+            .is_some_and(|(_, native)| native.strong_count() == 0)
     }
     fn len(&self) -> usize {
         self.read(|b| b.len())
@@ -202,35 +169,114 @@ impl NativeMemBuffer {
     fn memory_footprint(&self) -> u64 {
         self.read(|b| b.memory_footprint())
     }
-    fn update_flags(&mut self, key: &[u8], flags: &[tikv_client::kv::FlagsOp]) {
+    fn update_flags(&self, key: &[u8], flags: &[tikv_client::kv::FlagsOp]) {
         self.write(|b| b.update_flags(key, flags))
     }
-    fn staging(&mut self) -> usize {
+    fn staging(&self) -> usize {
         self.write(|b| b.staging())
     }
-    fn cleanup(&mut self, handle: usize) {
+    fn cleanup(&self, handle: usize) {
         self.write(|b| b.cleanup(handle))
     }
-    fn release(&mut self, handle: usize) {
+    fn release(&self, handle: usize) {
         self.write(|b| b.release(handle))
     }
-    fn reset(&mut self) {
+    fn reset(&self) {
         self.write(|b| b.reset())
     }
+}
+
+/// Go `tikvTxn.idxNameCache`: the tables whose keys a transaction wrote,
+/// by physical and logical ID, so a duplicate found later -- by prewrite or
+/// a lock -- is named from the key and the schema
+/// (`extractKeyExistsErr`). A leaf lock: it is read while the transaction's
+/// own state is held.
+#[derive(Clone, Default)]
+pub struct TableInfoCache(Arc<Mutex<HashMap<i64, GoShared<TableInfo>>>>);
+
+impl TableInfoCache {
+    /// Go `tikvTxn.CacheTableInfo`.
+    pub fn cache_table_info(&self, id: i64, info: &GoShared<TableInfo>) {
+        let mut cache = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(id, GoShared::clone(info));
+        // For partition table, also cached tblInfo with TableID for global index.
+        let table_id = info.read().id;
+        if table_id != id {
+            cache.insert(table_id, GoShared::clone(info));
+        }
+    }
+
+    /// Go `tikvTxn.extractKeyExistsErr` once `value`, the transaction's
+    /// staged value for `key` (`SelectValueHistory`), is read.
+    #[must_use]
+    pub fn extract_key_exists_err(&self, key: &[u8], value: &[u8]) -> DuplicateKeyHint {
+        let cache = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::txn_error::extract_key_exists_err(key, value, |id| cache.get(&id).cloned())
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+}
+
+/// Go `LazyTxn.initStmtBuf` at the transaction's activation: a statement
+/// that took its staging handle while the transaction was still pending
+/// (`local` holds its stages and no write: Go activates before the first
+/// write, `Txn(true)`) gets the same handles on the transaction's MemDB
+/// `native`. A pipelined transaction takes no statement staging.
+pub fn init_stmt_buf(
+    native: &tikv_client::transaction::unionstore::MemDb,
+    local: &tikv_client::transaction::unionstore::MemDb,
+) {
+    assert!(
+        local.is_empty(),
+        "SQL writes staged before their transaction activated"
+    );
+    if native.is_managed_pipelined() {
+        return;
+    }
+    let stages = local.stages().len();
+    if stages > 0 {
+        assert!(
+            native.stages().is_empty(),
+            "a statement staged before activation meets the transaction's own stages"
+        );
+        for _ in 0..stages {
+            native.staging();
+        }
+    }
+}
+
+/// Go `GetMemDB().SelectValueHistory(key, len(value) != 0)`: the last
+/// non-delete value the transaction staged for `key`, empty without one.
+pub fn select_staged_value(buffer: &tikv_client::transaction::unionstore::MemDb, key: &[u8]) -> Vec<u8> {
+    buffer
+        .select_value_history(key, |value| !value.is_empty())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// SQL access to the client's MemDB. SQL retains only duplicate-key text and
 /// statement deltas; values, flags, checkpoints and rollback belong to MemDB.
 #[derive(Clone, Default)]
 pub struct MutationBuffer {
-    state: Arc<Mutex<BufferState>>,
+    /// The binding (Go `LazyTxn`'s transaction, whose MemDB the writes go
+    /// to): swapped whole when the buffer binds or its transaction ends, so
+    /// a staged write takes the MemDB's own lock alone.
+    state: Arc<arc_swap::ArcSwap<BufferState>>,
+    /// Go `tikvTxn.idxNameCache`.
+    idx_name_cache: TableInfoCache,
+    /// Go `LazyTxn.inStmtBufCleanup`: the statement-buffer owner sets this
+    /// only while the cleanup synchronously reports its memory footprint.
+    /// The cleanup must reconcile accounting without another cancellation
+    /// or quota action interrupting the rollback.
+    in_stmt_buf_cleanup: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct BufferState {
     memdb: NativeMemBuffer,
-    hints: BTreeMap<Key, DuplicateKeyHint>,
-    changes: Vec<StatementChange>,
 }
 impl std::fmt::Debug for MutationBuffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -241,77 +287,92 @@ impl std::fmt::Debug for MutationBuffer {
 }
 impl BufferState {
     fn get(&self, key: &Key) -> Option<Option<Vec<u8>>> {
-        self.memdb
-            .get_readonly(key.as_bytes())
-            .ok()
-            .map(|value| (!value.is_empty()).then_some(value))
+        self.with_value(key.as_bytes(), |value| value.map(<[u8]>::to_vec))
     }
-    fn stage(&mut self, key: Key, value: Option<Vec<u8>>) -> Result<(), StorageError> {
+
+    fn with_value<T>(&self, key: &[u8], mut consume: impl FnMut(Option<&[u8]>) -> T) -> Option<T> {
+        self.memdb
+            .read(|buffer| {
+                buffer.with_readonly_value(key, |value| {
+                    consume((!value.is_empty()).then_some(value))
+                })
+            })
+            .ok()
+    }
+    fn stage(&self, key: Key, value: Option<Vec<u8>>) -> Result<(), StorageError> {
         self.stage_batch(std::iter::once((
             key,
             value,
             false,
-            tidb_txnkv::AssertionOp::AssertNone,
+            tidb_kv::AssertionOp::AssertNone,
         )))
     }
     fn stage_batch(
-        &mut self,
-        writes: impl IntoIterator<Item = (Key, Option<Vec<u8>>, bool, tidb_txnkv::AssertionOp)>,
+        &self,
+        writes: impl IntoIterator<Item = (Key, Option<Vec<u8>>, bool, tidb_kv::AssertionOp)>,
     ) -> Result<(), StorageError> {
-        let Self { memdb, changes, .. } = self;
         // One native transaction borrow covers the entire statement batch.
-        memdb.write(|buffer| {
+        self.memdb.write(|buffer| {
             for (key, value, presume_not_exists, assertion) in writes {
-                let prior = buffer
-                    .get_readonly(key.as_bytes())
-                    .ok()
-                    .map(|value| (!value.is_empty()).then_some(value));
-                match value {
-                    Some(value) => buffer.set(key.as_bytes(), &value),
-                    None => buffer.delete(key.as_bytes()),
-                }
-                .map_err(buffer_error)?;
-                let was_absent = prior.is_none();
-                let native_flags = buffer
-                    .get_flags_readonly(key.as_bytes())
-                    .unwrap_or_default();
-                if !native_flags.has_assertion_flags() {
-                    use tidb_txnkv::AssertionOp;
-                    use tikv_client::kv::FlagsOp;
-                    let flag = match assertion {
-                        AssertionOp::AssertExist => Some(FlagsOp::SetAssertExist),
-                        AssertionOp::AssertNotExist => Some(FlagsOp::SetAssertNotExist),
-                        AssertionOp::AssertUnknown => Some(FlagsOp::SetAssertUnknown),
-                        AssertionOp::AssertNone => None,
-                    };
-                    if let Some(flag) = flag {
-                        buffer.update_flags(key.as_bytes(), &[flag]);
-                    }
-                }
-                if presume_not_exists && was_absent {
-                    Self::mark_presume_in(buffer, changes, &key);
-                }
+                // A mutation plan is built without the staged writes, so its
+                // presumption is decided here, as Go `index.create` decides
+                // it: only a key `GetLocal` misses defers the check (a staged
+                // value or tombstone does not).
+                let absent = buffer.get_readonly(key.as_bytes()).is_err();
+                let flags: &[tikv_client::kv::FlagsOp] = if presume_not_exists && absent {
+                    &[tikv_client::kv::FlagsOp::SetPresumeKeyNotExists]
+                } else {
+                    &[]
+                };
+                Self::set_with_flags_in(buffer, &key, value.as_deref(), flags, assertion)?;
             }
             Ok(())
         })
     }
-    fn mark_presume_in(
-        buffer: &mut tikv_client::transaction::unionstore::MemDb,
-        changes: &mut Vec<StatementChange>,
+    /// Go `MemBuffer.SetWithFlags` / `DeleteWithFlags` (`None` is the
+    /// tombstone) followed by the table owner's `setAssertion`, which only
+    /// the key's first assertion sets. The flags go with the write, so a
+    /// statement's `Cleanup` reverting the write takes back the
+    /// non-persistent ones (client-go `art.RevertVAddr`).
+    fn set_with_flags_in(
+        buffer: &tikv_client::transaction::unionstore::MemDb,
         key: &Key,
-    ) {
-        use tikv_client::kv::FlagsOp;
-        if !buffer
-            .get_flags_readonly(key.as_bytes())
-            .is_ok_and(|flags| flags.has_presume_key_not_exists())
-        {
-            buffer.update_flags(key.as_bytes(), &[FlagsOp::SetPresumeKeyNotExists]);
-            changes.push(StatementChange::Presume { key: key.clone() });
+        value: Option<&[u8]>,
+        flags: &[tikv_client::kv::FlagsOp],
+        assertion: tidb_kv::AssertionOp,
+    ) -> Result<(), StorageError> {
+        match value {
+            Some(value) => buffer.set_with_flags(key.as_bytes(), value, flags),
+            None => buffer.delete_with_flags(key.as_bytes(), flags),
         }
+        .map_err(buffer_error)?;
+        let native_flags = buffer
+            .get_flags_readonly(key.as_bytes())
+            .unwrap_or_default();
+        if !native_flags.has_assertion_flags() {
+            use tidb_kv::AssertionOp;
+            use tikv_client::kv::FlagsOp;
+            let flag = match assertion {
+                AssertionOp::AssertExist => Some(FlagsOp::SetAssertExist),
+                AssertionOp::AssertNotExist => Some(FlagsOp::SetAssertNotExist),
+                AssertionOp::AssertUnknown => Some(FlagsOp::SetAssertUnknown),
+                AssertionOp::AssertNone => None,
+            };
+            if let Some(flag) = flag {
+                buffer.update_flags(key.as_bytes(), &[flag]);
+            }
+        }
+        Ok(())
     }
-    fn mark_presume(&mut self, key: &Key) {
-        let Self { memdb, changes, .. } = self;
-        memdb.write(|buffer| Self::mark_presume_in(buffer, changes, key));
+    fn set_with_flags(
+        &self,
+        key: &Key,
+        value: Option<&[u8]>,
+        flags: &[tikv_client::kv::FlagsOp],
+        assertion: tidb_kv::AssertionOp,
+    ) -> Result<(), StorageError> {
+        self.memdb
+            .write(|buffer| Self::set_with_flags_in(buffer, key, value, flags, assertion))
     }
     fn entries(
         &self,
@@ -365,9 +426,9 @@ pub fn key_needs_pessimistic_lock(
         if tidb_config_kerneltype::is_next_gen() {
             return true;
         }
-        return match tidb_tablecodec::decode_temp_index_value(value) {
-            Ok(history) => history.last().is_some_and(|current| {
-                current.handle.is_some() || index_kv_is_unique(&current.value)
+        return match tidb_tablecodec::decode_current_temp_index_value(value) {
+            Ok(current) => current.is_some_and(|current| {
+                current.handle.is_some() || index_kv_is_unique(current.value)
             }),
             Err(error) => {
                 tracing::warn!(?error, "decode temp index value failed");
@@ -400,21 +461,16 @@ impl MutationBuffer {
         });
     }
 
-    /// Attach SQL staging to the native transaction. Pending statement writes
-    /// must be attached before acquiring locks; an empty handle can also attach
-    /// to a transaction that already owns locks without replacing its MemDB.
-    /// Go `kv.SizeLimits` for a transaction that is not open yet: the limits
-    /// its SQL writes are checked against until it opens (an open one keeps
-    /// the limits it activated with).
-    pub fn set_pending_size_limits(&self, entry_limit: u64, total_limit: u64) {
-        let mut state = self.state();
-        if state.memdb.bound.is_none() {
-            state.memdb.local.set_entry_size_limit(entry_limit, total_limit);
-        }
-    }
-
-    pub fn bind_native(&self, owner: u64, access: NativeMemBufferAccess) {
-        let mut state = self.state();
+    /// Binds this buffer to the native transaction `owner`. `adopt` runs
+    /// once against that transaction with the buffer's pending MemDB (see
+    /// [`init_stmt_buf`]) and answers the transaction's MemDB, or `None` when
+    /// the transaction has already finished.
+    pub fn bind_native(
+        &self,
+        owner: u64,
+        adopt: impl FnOnce(&tikv_client::transaction::unionstore::MemDb) -> Option<NativeMemDb>,
+    ) {
+        let state = self.state();
         if state
             .memdb
             .bound
@@ -427,46 +483,21 @@ impl MutationBuffer {
             state.memdb.bound.is_none(),
             "SQL buffer is still owned by another native transaction"
         );
-        let mut local = Some(std::mem::replace(
-            &mut state.memdb.local,
-            NativeMemBuffer::default().local,
-        ));
-        assert!(
-            access(&mut |buffer| {
-                if buffer.is_managed_pipelined() {
-                    // Go `LazyTxn.initStmtBuf` takes no statement staging on a
-                    // pipelined transaction, whose MemDB is its own: what the
-                    // statement staged before the activation is only its
-                    // checkpoints, which a pipelined flush cannot carry.
-                    let local = local.take().unwrap();
-                    assert!(local.is_empty(), "bind pending SQL writes before a pipelined transaction activates");
-                } else if buffer.is_empty() {
-                    // The transaction's own size limits (its activation's
-                    // `kv.SizeLimits`) stay in force over the SQL writes.
-                    let (entry_limit, total_limit) = buffer.entry_size_limit();
-                    *buffer = local.take().unwrap();
-                    buffer.set_entry_size_limit(entry_limit, total_limit);
-                } else {
-                    let local = local.as_ref().unwrap();
-                    assert!(
-                        local.is_empty() && local.stages().is_empty(),
-                        "bind pending SQL writes before acquiring locks"
-                    );
-                }
-            }),
-            "cannot bind a finished transaction"
-        );
-        state.memdb.bound = Some((owner, access));
+        let native = adopt(&state.memdb.local).expect("cannot bind a finished transaction");
+        if let Some(hook) = &state.memdb.pending_hook {
+            if let Some(memdb) = native.upgrade() {
+                memdb.set_memory_footprint_change_hook(Arc::clone(hook));
+            }
+        }
+        let mut bound = BufferState::default();
+        bound.memdb.bound = Some((owner, native));
+        self.state.store(Arc::new(bound));
     }
-    /// Transfer an unbound statement buffer to its newly opened transaction.
-    pub fn take_native_buffer(&self) -> tikv_client::transaction::unionstore::MemDb {
-        let mut state = self.state();
-        assert!(
-            state.memdb.bound.is_none(),
-            "a bound SQL buffer must commit through its native transaction"
-        );
-        state.changes.clear();
-        std::mem::replace(&mut state.memdb.local, NativeMemBuffer::default().local)
+    /// The bound native transaction's start timestamp and MemDB, if any: a
+    /// session that serves another owner's transaction (Go's DDL step
+    /// session, whose `Txn()` is the step's) binds its own buffer to it.
+    pub fn native_binding(&self) -> Option<(u64, NativeMemDb)> {
+        self.state().memdb.bound.clone()
     }
     /// The start timestamp of the bound native transaction, if any.
     pub fn native_owner(&self) -> Option<u64> {
@@ -487,7 +518,7 @@ impl MutationBuffer {
     /// section matches Go's single-threaded MemBuffer staging path.
     pub fn stage_owned_batch<I>(&self, writes: I) -> Result<(), StorageError>
     where
-        I: IntoIterator<Item = (Key, Option<Vec<u8>>, bool, tidb_txnkv::AssertionOp)>,
+        I: IntoIterator<Item = (Key, Option<Vec<u8>>, bool, tidb_kv::AssertionOp)>,
     {
         self.state().stage_batch(writes)
     }
@@ -501,33 +532,41 @@ impl MutationBuffer {
     pub fn get(&self, key: &Key) -> Option<Option<Vec<u8>>> {
         self.state().get(key)
     }
-    /// Marks a lazy absence check in the authoritative buffer.
-    pub fn mark_presume_key_not_exists(&self, key: &Key) {
-        self.state().mark_presume(key);
+    /// Go `MemBuffer.UpdateFlags`: flags for `key` with no write.
+    pub fn update_flags(&self, key: &Key, flags: &[tikv_client::kv::FlagsOp]) {
+        self.state().memdb.update_flags(key.as_bytes(), flags);
     }
-    /// Retains SQL duplicate-key text alongside a native absence check.
-    pub fn mark_presume_key_not_exists_with_hint(
+    /// Go `MemBuffer.SetWithFlags` / `DeleteWithFlags` (a `None` value is
+    /// the tombstone) followed by the owner's `setAssertion`.
+    pub fn set_with_flags(
         &self,
         key: &Key,
-        value: impl Into<String>,
-        index: impl Into<String>,
-    ) {
-        let mut state = self.state();
-        state.mark_presume(key);
-        state.hints.insert(
-            key.clone(),
-            DuplicateKeyHint {
-                value: value.into(),
-                key: index.into(),
-            },
-        );
+        value: Option<&[u8]>,
+        flags: &[tikv_client::kv::FlagsOp],
+        assertion: tidb_kv::AssertionOp,
+    ) -> Result<(), StorageError> {
+        self.state().set_with_flags(key, value, flags, assertion)
     }
-    /// Looks up SQL error text retained for a deferred duplicate.
-    pub fn duplicate_key_hint_for(&self, key: &[u8]) -> Option<DuplicateKeyHint> {
-        self.state()
-            .hints
-            .get(&Key::from_bytes(key.to_vec()))
-            .cloned()
+    /// Go `tikvTxn.CacheTableInfo`: a table whose keys this transaction
+    /// writes, to name a duplicate a deferred absence check finds.
+    pub fn cache_table_info(&self, id: i64, info: &GoShared<TableInfo>) {
+        self.idx_name_cache.cache_table_info(id, info);
+    }
+    /// The transaction's table-info cache, which a lock or commit holding
+    /// the transaction's MemDB reads to name a duplicate it meets.
+    #[must_use]
+    pub fn table_info_cache(&self) -> TableInfoCache {
+        self.idx_name_cache.clone()
+    }
+    /// Go `tikvTxn.extractKeyExistsErr` over this buffer's own MemDB: the
+    /// `ErrKeyExists` arguments for a key a deferred absence check found
+    /// present.
+    pub fn duplicate_key_hint_for(&self, key: &[u8]) -> DuplicateKeyHint {
+        let value = self
+            .state()
+            .memdb
+            .write(|buffer| select_staged_value(buffer, key));
+        self.idx_name_cache.extract_key_exists_err(key, &value)
     }
     /// Lists current native absence checks.
     pub fn presume_not_exists_keys(&self) -> BTreeSet<Vec<u8>> {
@@ -542,18 +581,9 @@ impl MutationBuffer {
         }
         keys
     }
-    /// Lists absence checks introduced after the SQL checkpoint.
-    pub fn presume_not_exists_since(&self, checkpoint: BufferCheckpoint) -> BTreeSet<Vec<u8>> {
-        self.state()
-            .changes
-            .iter()
-            .skip(checkpoint.change_len)
-            .map(|StatementChange::Presume { key }| key.as_bytes().to_vec())
-            .collect()
-    }
     /// Consumes current absence checks while preserving staged values.
     pub fn take_presume_not_exists(&self) -> BTreeSet<Key> {
-        let mut state = self.state();
+        let state = self.state();
         let keys: BTreeSet<Key> = {
             let mut iter = state.memdb.iter_with_flags(None, None);
             let mut keys = BTreeSet::new();
@@ -604,8 +634,13 @@ impl MutationBuffer {
         self.state().memdb.release(handle);
     }
 
+    /// Go `MemBuffer.RemoveFromBuffer(key)`.
+    pub fn remove_from_buffer(&self, key: &Key) {
+        self.state().memdb.write(|buffer| buffer.remove_from_buffer(key.as_bytes()));
+    }
+
     /// Go `MemBuffer.InspectStage(h, f)`.
-    pub fn inspect_stage(&self, handle: usize, inspect: &mut dyn FnMut(&Key, tidb_txnkv::KeyFlags, &[u8])) {
+    pub fn inspect_stage(&self, handle: usize, inspect: &mut dyn FnMut(&Key, tidb_kv::KeyFlags, &[u8])) {
         self.state().memdb.read(|buffer| {
             buffer.inspect_stage(handle, |key, flags, value| {
                 inspect(
@@ -619,7 +654,7 @@ impl MutationBuffer {
 
     /// Starts a native staging scope and records the SQL delta position.
     pub fn checkpoint(&self) -> BufferCheckpoint {
-        let mut state = self.state();
+        let state = self.state();
         // Go `LazyTxn.initStmtBuf`: no statement staging on a pipelined
         // transaction.
         let native = if state.memdb.read(|buffer| buffer.is_managed_pipelined()) {
@@ -627,10 +662,7 @@ impl MutationBuffer {
         } else {
             state.memdb.staging()
         };
-        BufferCheckpoint {
-            change_len: state.changes.len(),
-            native,
-        }
+        BufferCheckpoint { native }
     }
 
     /// Go `LazyTxn.IsPipelined`: the buffer is bound to a pipelined
@@ -646,7 +678,7 @@ impl MutationBuffer {
     ///
     /// The flush's failure (a key error the flush met is the statement's).
     pub fn may_flush(&self) -> Result<(), StorageError> {
-        let mut state = self.state();
+        let state = self.state();
         if !state.memdb.read(|buffer| buffer.is_managed_pipelined()) {
             return Ok(());
         }
@@ -655,25 +687,31 @@ impl MutationBuffer {
             // Go `extractKeyErr`: a key the flush found present is the
             // statement's `ErrKeyExists`, named by the row it staged.
             Err(tikv_client::transaction::unionstore::PipelinedError::KeyExists(error)) => {
-                let key = Key::from(error.already_exist.key.clone());
-                match state.hints.get(&key) {
-                    Some(hint) => Err(StorageError::Sql(tidb_terror::MysqlError::from_terror(
-                        &tidb_kv::kv_errors::ERR_KEY_EXISTS
-                            .gen_with_stack_by_args(&[hint.value.as_str().into(), hint.key.as_str().into()]),
-                    ))),
-                    None => Err(StorageError::Backend(error.to_string())),
-                }
+                // A pipelined transaction names the row by the value its
+                // flush carried (Go `errExist.Value`).
+                let hint = if error.value.is_empty() {
+                    DuplicateKeyHint {
+                        value: tidb_tablecodec::table_key::hex(&error.already_exist.key),
+                        key: "UNKNOWN".to_owned(),
+                    }
+                } else {
+                    self.idx_name_cache
+                        .extract_key_exists_err(&error.already_exist.key, &error.value)
+                };
+                Err(StorageError::Sql(tidb_terror::MysqlError::from_terror(
+                    &tidb_kv::kv_errors::ERR_KEY_EXISTS
+                        .gen_with_stack_by_args(&[hint.value.as_str().into(), hint.key.as_str().into()]),
+                )))
             }
             // Go `extractKeyErr` -> `newWriteConflictError`.
             Err(tikv_client::transaction::unionstore::PipelinedError::Client(error)) => {
-                match crate::driver::tikv_transaction::classify_client_cause(&error) {
-                    tidb_txnkv::transaction::TransactionCause::WriteConflict { detail, .. } => {
-                        Err(StorageError::Sql(tidb_terror::MysqlError::from_terror(
-                            &tidb_kv::kv_errors::ERR_WRITE_CONFLICT
-                                .gen_with_stack(format!("Write conflict, {detail} [try again later]")),
-                        )))
+                let text = error.to_string();
+                let error = crate::txn_error::extract_key_err(Box::new(error));
+                match tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>() {
+                    Some(conflict) if tidb_kv::ERR_WRITE_CONFLICT.equal(Some(conflict)) => {
+                        Err(StorageError::Sql(tidb_terror::MysqlError::from_terror(conflict)))
                     }
-                    _ => Err(StorageError::Backend(error.to_string())),
+                    _ => Err(StorageError::Backend(text)),
                 }
             }
             Err(error) => Err(StorageError::Backend(error.to_string())),
@@ -704,17 +742,13 @@ impl MutationBuffer {
     /// Ends a statement scope after its delta has been consumed. Outer SQL
     /// savepoints remain active; completed transaction scopes are already gone.
     pub fn release(&self, checkpoint: BufferCheckpoint) {
-        let mut state = self.state();
-        if state.memdb.detach_finished() {
-            state.changes.clear();
+        let state = self.state();
+        if self.detach_finished(&state) {
             return;
         }
         while checkpoint.native != 0 && state.memdb.stages().len() >= checkpoint.native {
             let handle = state.memdb.stages().len();
             state.memdb.release(handle);
-        }
-        if state.memdb.stages().is_empty() {
-            state.changes.clear();
         }
     }
     /// The buffered entries of the `[start, end)` ranges as they stand now,
@@ -795,9 +829,19 @@ impl MutationBuffer {
     /// Go `txn.SetMemoryFootprintChangeHook`: `hook` hears the
     /// authoritative MemDB's footprint each time it changes.
     pub fn set_memory_footprint_change_hook(&self, hook: Arc<dyn Fn(u64) + Send + Sync>) {
-        self.state()
+        let state = self.state();
+        state
             .memdb
-            .write(|buffer| buffer.set_memory_footprint_change_hook(hook));
+            .write(|buffer| buffer.set_memory_footprint_change_hook(Arc::clone(&hook)));
+        if state.memdb.bound.is_none() {
+            let mut pending = BufferState::clone(&state);
+            pending.memdb.pending_hook = Some(hook);
+            self.state.store(Arc::new(pending));
+        }
+    }
+    /// Go `LazyTxn.inStmtBufCleanup`, shared with the footprint hook.
+    pub fn in_stmt_buf_cleanup(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.in_stmt_buf_cleanup)
     }
     /// Go `txn.MemHookSet`.
     pub fn memory_hook_is_set(&self) -> bool {
@@ -811,27 +855,31 @@ impl MutationBuffer {
     /// native owner (only this boundary may detach it, as the cleanup also
     /// runs after that owner is consumed), and the local one is replaced.
     pub fn reset(&self) {
-        let mut state = self.state();
-        state.memdb = NativeMemBuffer::default();
-        state.changes.clear();
-        state.hints.clear();
+        self.state.store(Arc::default());
+        self.idx_name_cache.clear();
     }
     /// Rolls back through native staging while retaining the checkpoint for another retry.
     pub fn restore(&self, checkpoint: BufferCheckpoint) {
-        let mut state = self.state();
-        if state.memdb.detach_finished() {
-            state.changes.clear();
-            state.hints.clear();
+        let state = self.state();
+        if self.detach_finished(&state) {
             return;
         }
         // Go `LazyTxn.cleanupStmtBuf` skips a pipelined transaction: what it
         // flushed is the transaction's, which the statement's failure rolls
         // back as a whole.
         if state.memdb.read(|buffer| buffer.is_managed_pipelined()) {
-            state.changes.clear();
-            state.hints.clear();
             return;
         }
+        // Go `cleanupStmtBuf`: the flag holds while the cleanup reports its
+        // footprint, and goes back to what it was, as Go's defer.
+        struct Restore<'a>(&'a std::sync::atomic::AtomicBool, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.store(self.1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let flag = &*self.in_stmt_buf_cleanup;
+        let _restore = Restore(flag, flag.swap(true, std::sync::atomic::Ordering::SeqCst));
         if checkpoint.native == 0 {
             state.memdb.reset();
         } else {
@@ -841,20 +889,6 @@ impl MutationBuffer {
             }
             state.memdb.staging();
         }
-        let changed_marks: Vec<_> = state
-            .changes
-            .iter()
-            .skip(checkpoint.change_len)
-            .map(|StatementChange::Presume { key }| key.clone())
-            .collect();
-        for key in changed_marks {
-            state.memdb.update_flags(
-                key.as_bytes(),
-                &[tikv_client::kv::FlagsOp::DelPresumeKeyNotExists],
-            );
-            state.hints.remove(&key);
-        }
-        state.changes.truncate(checkpoint.change_len);
     }
     /// Go `MemBuffer.GetFlags`: the flags staged with `key`, if any.
     #[must_use]
@@ -862,10 +896,20 @@ impl MutationBuffer {
         self.state().memdb.read(|db| db.get_flags_readonly(key).ok())
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, BufferState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+    fn state(&self) -> arc_swap::Guard<Arc<BufferState>> {
+        self.state.load()
+    }
+    /// Drops the binding to a native transaction that has already finished
+    /// and reports whether it did. A statement whose lock or write request
+    /// fails terminally can end its transaction before the statement's own
+    /// rollback runs; the transaction's MemDB, and every write staged in it,
+    /// went away with it, so there is nothing left to roll back.
+    fn detach_finished(&self, state: &BufferState) -> bool {
+        let finished = state.memdb.finished();
+        if finished {
+            self.state.store(Arc::default());
+        }
+        finished
     }
 }
 
@@ -916,6 +960,21 @@ impl TableStorage for MemBufferStorage {
             Some(value) if !value.is_empty() => Ok(value),
             _ => Err(StorageError::NotFound),
         }
+    }
+
+    fn with_value(
+        &mut self,
+        key: Cow<'_, [u8]>,
+        consume: &mut dyn FnMut(Cow<'_, [u8]>),
+    ) -> Result<(), StorageError> {
+        let value = self
+            .0
+            .entries
+            .get(key.as_ref())
+            .filter(|value| !value.is_empty())
+            .ok_or(StorageError::NotFound)?;
+        consume(Cow::Borrowed(value));
+        Ok(())
     }
 
     fn set(&mut self, _key: Key, _value: Vec<u8>) -> Result<(), StorageError> {
@@ -976,13 +1035,17 @@ impl TableStorage for MemBufferStorage {
 /// An unbound slot is not an empty table: every read reports a backend error
 /// naming the missing snapshot, so a statement that somehow escapes the
 /// session's bind/unbind pairing fails loudly instead of reading nothing.
+///
+/// A statement boundary (bind, unbind) takes the slot's write lock; a read
+/// takes its read lock only to clone the bound snapshot, then reads without
+/// it, so a statement's readers read at once.
 #[derive(Debug, Default)]
 pub struct SwappableSnapshot {
-    bound: Option<Box<dyn ClusterSnapshot>>,
+    bound: std::sync::RwLock<Option<Arc<dyn ClusterSnapshot>>>,
     /// The session's read-timestamp slot, bound beside this one for a
     /// statement that reads at two timestamps (Go
     /// `GetSnapshotWithStmtReadTS` for its non-locking readers).
-    read_view: Option<Arc<Mutex<SwappableSnapshot>>>,
+    read_view: Option<Arc<SwappableSnapshot>>,
 }
 
 impl SwappableSnapshot {
@@ -995,16 +1058,16 @@ impl SwappableSnapshot {
     /// An unbound slot whose statements can also bind a read-timestamp view
     /// into `read_view` ([`Self::bind_read_view`]).
     #[must_use]
-    pub fn with_read_view(read_view: Arc<Mutex<SwappableSnapshot>>) -> Self {
-        SwappableSnapshot { bound: None, read_view: Some(read_view) }
+    pub fn with_read_view(read_view: Arc<SwappableSnapshot>) -> Self {
+        SwappableSnapshot { bound: Default::default(), read_view: Some(read_view) }
     }
 
     /// Binds the statement's read-timestamp snapshot into the read view (a
     /// slot without one drops it). [`Self::unbind`] releases it with the
     /// statement's snapshot.
-    pub fn bind_read_view(&mut self, snapshot: Box<dyn ClusterSnapshot>) {
+    pub fn bind_read_view(&self, snapshot: Box<dyn ClusterSnapshot>) {
         if let Some(read_view) = &self.read_view {
-            drop(read_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).bind(snapshot));
+            drop(read_view.bind(snapshot));
         }
     }
 
@@ -1012,27 +1075,52 @@ impl SwappableSnapshot {
     ///
     /// A returned `Some` means the previous statement never unbound; the
     /// caller owns finishing it.
-    pub fn bind(&mut self, snapshot: Box<dyn ClusterSnapshot>) -> Option<Box<dyn ClusterSnapshot>> {
-        self.bound.replace(snapshot)
+    pub fn bind(&self, snapshot: Box<dyn ClusterSnapshot>) -> Option<Arc<dyn ClusterSnapshot>> {
+        self.bound
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(Arc::from(snapshot))
+    }
+
+    /// Binds a snapshot an earlier statement unbound back as it was.
+    pub fn bind_shared(&self, snapshot: Arc<dyn ClusterSnapshot>) -> Option<Arc<dyn ClusterSnapshot>> {
+        self.bound
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(snapshot)
     }
 
     /// Takes the bound snapshot back, leaving the slot unbound; the read view
     /// is released with it.
-    pub fn unbind(&mut self) -> Option<Box<dyn ClusterSnapshot>> {
+    pub fn unbind(&self) -> Option<Arc<dyn ClusterSnapshot>> {
         if let Some(read_view) = &self.read_view {
-            drop(read_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unbind());
+            drop(read_view.unbind());
         }
-        self.bound.take()
+        self.bound
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Whether a statement's snapshot is currently bound.
     #[must_use]
-    pub const fn is_bound(&self) -> bool {
-        self.bound.is_some()
+    pub fn is_bound(&self) -> bool {
+        self.bound
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
-    fn snapshot(&mut self) -> Result<&mut Box<dyn ClusterSnapshot>, StorageError> {
-        self.bound.as_mut().ok_or_else(|| {
+    /// The bound snapshot, if any.
+    fn bound(&self) -> Option<Arc<dyn ClusterSnapshot>> {
+        self.bound
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn snapshot(&self) -> Result<Arc<dyn ClusterSnapshot>, StorageError> {
+        self.bound().ok_or_else(|| {
             StorageError::Backend(
                 "no statement snapshot is bound to this session's cluster storage".to_owned(),
             )
@@ -1041,65 +1129,62 @@ impl SwappableSnapshot {
 }
 
 impl ClusterSnapshot for SwappableSnapshot {
-    fn set_snapshot_read_options(&mut self, options: tidb_txnkv::SnapshotReadOptions) {
-        if let Some(snapshot) = self.bound.as_mut() {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
+        if let Some(snapshot) = self.bound() {
             snapshot.set_snapshot_read_options(options);
         }
     }
 
-    fn advise_keep_for_update_ts(&mut self, check_ts: bool) {
-        if let Some(snapshot) = self.bound.as_mut() {
-            snapshot.advise_keep_for_update_ts(check_ts);
+    fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
+        if let Some(snapshot) = self.bound() {
+            snapshot.set_check_ts_in_write_stmt(check_ts);
         }
     }
 
-    fn stmt_for_update_ts(&mut self) -> Result<u64, StorageError> {
+    fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.snapshot()?.stmt_for_update_ts()
     }
 
-    fn set_statement_kv_context(&mut self, context: &tidb_txnkv::StatementKvContextCell) {
-        if let Some(snapshot) = self.bound.as_mut() {
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
+        // A build with no statement snapshot bound (an EXPLAIN-only plan)
+        // reads nothing, as `start_ts` answers it; a bound one's failure to
+        // activate is the statement's.
+        self.bound().map_or(Ok(0), |snapshot| snapshot.stmt_read_ts())
+    }
+
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
+        if let Some(snapshot) = self.bound() {
             snapshot.set_statement_kv_context(context);
         }
     }
 
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
+    fn point_rpc_counts(&self) -> (u64, u64) {
         self.snapshot()
             .map_or((0, 0), |snapshot| snapshot.point_rpc_counts())
     }
 
-    fn lock_keys_for_read(
-        &mut self,
+    fn lock_keys(
+        &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
-        only_if_exists: bool,
     ) -> Result<(), StorageError> {
-        self.snapshot()?
-            .lock_keys_for_read(keys, wait, only_if_exists)
+        self.snapshot()?.lock_keys(lock_ctx, keys)
     }
 
-    fn do_lock_keys(
-        &mut self,
-        keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
-    ) -> Result<(), StorageError> {
-        self.snapshot()?.do_lock_keys(keys, wait)
-    }
-
-    fn prepare(&mut self) -> Result<(), StorageError> {
+    fn prepare(&self) -> Result<(), StorageError> {
         self.snapshot()?.prepare()
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.snapshot()?.get(key)
     }
 
-    fn batch_get(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.snapshot()?.batch_get(keys)
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1108,7 +1193,7 @@ impl ClusterSnapshot for SwappableSnapshot {
     }
 
     fn scan_committed(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1116,18 +1201,16 @@ impl ClusterSnapshot for SwappableSnapshot {
         self.snapshot()?.scan_committed(start, end, limit)
     }
 
-    fn get_committed(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.snapshot()?.get_committed(key)
     }
 
-    fn batch_get_committed(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.snapshot()?.batch_get_committed(keys)
     }
 
     fn start_ts(&self) -> u64 {
-        self.bound
-            .as_ref()
-            .map_or(0, |snapshot| snapshot.start_ts())
+        self.bound().map_or(0, |snapshot| snapshot.start_ts())
     }
 }
 
@@ -1136,68 +1219,61 @@ impl ClusterSnapshot for SwappableSnapshot {
 /// writes. A coprocessor reads exactly this; the transaction's own buffered
 /// rows reach a query only through the `UnionScanExec` above its reader.
 #[derive(Debug)]
-struct CommittedOnlySnapshot(Arc<Mutex<dyn ClusterSnapshot>>);
+struct CommittedOnlySnapshot(Arc<dyn ClusterSnapshot>);
 
 impl CommittedOnlySnapshot {
-    fn inner(&self) -> std::sync::MutexGuard<'_, dyn ClusterSnapshot + 'static> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn inner(&self) -> &dyn ClusterSnapshot {
+        &*self.0
     }
 }
 
 impl ClusterSnapshot for CommittedOnlySnapshot {
-    fn set_snapshot_read_options(&mut self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.inner().set_snapshot_read_options(options);
     }
 
-    fn advise_keep_for_update_ts(&mut self, check_ts: bool) {
-        self.inner().advise_keep_for_update_ts(check_ts);
+    fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
+        self.inner().set_check_ts_in_write_stmt(check_ts);
     }
 
-    fn stmt_for_update_ts(&mut self) -> Result<u64, StorageError> {
+    fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.inner().stmt_for_update_ts()
     }
 
-    fn set_statement_kv_context(&mut self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
+        self.inner().stmt_read_ts()
+    }
+
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         self.inner().set_statement_kv_context(context);
     }
 
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
+    fn point_rpc_counts(&self) -> (u64, u64) {
         self.inner().point_rpc_counts()
     }
 
-    fn lock_keys_for_read(
-        &mut self,
+    fn lock_keys(
+        &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
-        only_if_exists: bool,
     ) -> Result<(), StorageError> {
-        self.inner().lock_keys_for_read(keys, wait, only_if_exists)
+        self.inner().lock_keys(lock_ctx, keys)
     }
 
-    fn do_lock_keys(
-        &mut self,
-        keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
-    ) -> Result<(), StorageError> {
-        self.inner().do_lock_keys(keys, wait)
-    }
-
-    fn prepare(&mut self) -> Result<(), StorageError> {
+    fn prepare(&self) -> Result<(), StorageError> {
         self.inner().prepare()
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.inner().get_committed(key)
     }
 
-    fn batch_get(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.inner().batch_get_committed(keys)
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1206,7 +1282,7 @@ impl ClusterSnapshot for CommittedOnlySnapshot {
     }
 
     fn scan_committed(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1214,11 +1290,11 @@ impl ClusterSnapshot for CommittedOnlySnapshot {
         self.inner().scan_committed(start, end, limit)
     }
 
-    fn get_committed(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.inner().get_committed(key)
     }
 
-    fn batch_get_committed(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.inner().batch_get_committed(keys)
     }
 
@@ -1249,57 +1325,52 @@ impl CacheTableSnapshot {
 }
 
 impl ClusterSnapshot for CacheTableSnapshot {
-    fn set_snapshot_read_options(&mut self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.snapshot.set_snapshot_read_options(options);
     }
 
-    fn advise_keep_for_update_ts(&mut self, check_ts: bool) {
-        self.snapshot.advise_keep_for_update_ts(check_ts);
+    fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
+        self.snapshot.set_check_ts_in_write_stmt(check_ts);
     }
 
-    fn stmt_for_update_ts(&mut self) -> Result<u64, StorageError> {
+    fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.snapshot.stmt_for_update_ts()
     }
 
-    fn set_statement_kv_context(&mut self, context: &tidb_txnkv::StatementKvContextCell) {
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
+        self.snapshot.stmt_read_ts()
+    }
+
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         self.snapshot.set_statement_kv_context(context);
     }
 
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
+    fn point_rpc_counts(&self) -> (u64, u64) {
         self.snapshot.point_rpc_counts()
     }
 
-    fn lock_keys_for_read(
-        &mut self,
+    fn lock_keys(
+        &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
-        only_if_exists: bool,
     ) -> Result<(), StorageError> {
-        self.snapshot.lock_keys_for_read(keys, wait, only_if_exists)
+        self.snapshot.lock_keys(lock_ctx, keys)
     }
 
-    fn do_lock_keys(
-        &mut self,
-        keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
-    ) -> Result<(), StorageError> {
-        self.snapshot.do_lock_keys(keys, wait)
-    }
-
-    fn prepare(&mut self) -> Result<(), StorageError> {
+    fn prepare(&self) -> Result<(), StorageError> {
         self.snapshot.prepare()
     }
 
-    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(self.get_cached(key))
     }
 
-    fn batch_get(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         Ok(self.batch_get_cached(keys))
     }
 
     fn scan(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1308,7 +1379,7 @@ impl ClusterSnapshot for CacheTableSnapshot {
     }
 
     fn scan_committed(
-        &mut self,
+        &self,
         start: &Key,
         end: &Key,
         limit: Option<usize>,
@@ -1316,11 +1387,11 @@ impl ClusterSnapshot for CacheTableSnapshot {
         self.snapshot.scan_committed(start, end, limit)
     }
 
-    fn get_committed(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(self.get_cached(key))
     }
 
-    fn batch_get_committed(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         Ok(self.batch_get_cached(keys))
     }
 
@@ -1336,7 +1407,7 @@ impl ClusterSnapshot for CacheTableSnapshot {
 #[derive(Clone, Debug)]
 pub struct ClusterTableStorage {
     buffer: MutationBuffer,
-    snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+    snapshot: Arc<dyn ClusterSnapshot>,
     /// Whether THIS table handle was truncated (see [`Self::check_usable`]).
     ///
     /// Deliberately a plain `bool` and not shared: the buffer and the snapshot
@@ -1349,22 +1420,22 @@ pub struct ClusterTableStorage {
     /// Go `kv.Storage.GetMPPClient()`: the node's TiFlash MPP client, when it
     /// has one. A read named TiFlash without it is refused rather than
     /// answered from row storage.
-    mpp_client: Option<Arc<dyn tidb_txnkv::MppClient>>,
+    mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
     /// Go `kv.Storage.GetClient()`: the node's coprocessor client, when it
     /// was given one. `None` keeps every scan on the byte-level merge below.
-    client: Option<Arc<dyn tidb_txnkv::Client>>,
+    client: Option<Arc<dyn tidb_kv::Client>>,
     /// Go `sctx.GetStore()`: the node's storage new transactions begin on.
     kv_storage: Option<Arc<dyn tidb_kv::storage::KvStorage>>,
     /// The session's read-timestamp slot (Go `GetSnapshotWithStmtReadTS`),
     /// bound for a statement whose locking readers read at the for-update
     /// timestamp while its other readers read at the statement's read one.
-    read_view_slot: Option<Arc<Mutex<SwappableSnapshot>>>,
+    read_view_slot: Option<Arc<SwappableSnapshot>>,
 }
 
 impl ClusterTableStorage {
     /// Binds one session buffer to one statement snapshot.
     #[must_use]
-    pub fn new(buffer: MutationBuffer, snapshot: Arc<Mutex<dyn ClusterSnapshot>>) -> Self {
+    pub fn new(buffer: MutationBuffer, snapshot: Arc<dyn ClusterSnapshot>) -> Self {
         ClusterTableStorage {
             buffer,
             snapshot,
@@ -1379,7 +1450,7 @@ impl ClusterTableStorage {
     /// The session's read-timestamp slot, which [`TableStorage::statement_read_view`]
     /// reads through while a statement has it bound.
     #[must_use]
-    pub fn with_read_view_slot(mut self, slot: Arc<Mutex<SwappableSnapshot>>) -> Self {
+    pub fn with_read_view_slot(mut self, slot: Arc<SwappableSnapshot>) -> Self {
         self.read_view_slot = Some(slot);
         self
     }
@@ -1390,9 +1461,7 @@ impl ClusterTableStorage {
     pub fn snapshot_only(&self) -> Self {
         Self {
             buffer: MutationBuffer::new(),
-            snapshot: Arc::new(Mutex::new(CommittedOnlySnapshot(Arc::clone(
-                &self.snapshot,
-            )))),
+            snapshot: Arc::new(CommittedOnlySnapshot(Arc::clone(&self.snapshot))),
             ..self.clone()
         }
     }
@@ -1402,10 +1471,10 @@ impl ClusterTableStorage {
     #[must_use]
     pub fn with_cache_table_snapshot(&self, cache: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>) -> Self {
         Self {
-            snapshot: Arc::new(Mutex::new(CacheTableSnapshot {
+            snapshot: Arc::new(CacheTableSnapshot {
                 snapshot: CommittedOnlySnapshot(Arc::clone(&self.snapshot)),
                 cache,
-            })),
+            }),
             ..self.clone()
         }
     }
@@ -1414,7 +1483,7 @@ impl ClusterTableStorage {
     /// `kv.Storage.GetMPPClient()`), which serves the reads a plan names
     /// TiFlash for.
     #[must_use]
-    pub fn with_mpp_client(mut self, mpp: Arc<dyn tidb_txnkv::MppClient>) -> Self {
+    pub fn with_mpp_client(mut self, mpp: Arc<dyn tidb_kv::MppClient>) -> Self {
         self.mpp_client = Some(mpp);
         self
     }
@@ -1427,7 +1496,7 @@ impl ClusterTableStorage {
     /// The staged buffer is untouched by it: see
     /// the executor's remote scan for how the two are merged.
     #[must_use]
-    pub fn with_client(mut self, client: Arc<dyn tidb_txnkv::Client>) -> Self {
+    pub fn with_client(mut self, client: Arc<dyn tidb_kv::Client>) -> Self {
         self.client = Some(client);
         self
     }
@@ -1456,10 +1525,7 @@ impl ClusterTableStorage {
     }
 
     fn snapshot_get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        self.snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(key)
+        self.snapshot.get(key)
     }
 }
 
@@ -1484,25 +1550,26 @@ impl TableStorage for ClusterTableStorage {
         self.buffer.staged_bytes() as u64
     }
 
-    fn set_snapshot_read_options(&self, options: tidb_txnkv::SnapshotReadOptions) {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+
             .set_snapshot_read_options(options);
     }
 
-    fn advise_keep_for_update_ts(&self, check_ts: bool) {
+    fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
         self.snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .advise_keep_for_update_ts(check_ts);
+
+            .set_check_ts_in_write_stmt(check_ts);
     }
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
         self.snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+
             .stmt_for_update_ts()
+    }
+
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
+        self.snapshot.stmt_read_ts()
     }
 
     fn has_external_statement_rollback(&self) -> bool {
@@ -1528,17 +1595,19 @@ impl TableStorage for ClusterTableStorage {
     fn inspect_stage(
         &self,
         handle: StagingHandle,
-        inspect: &mut dyn FnMut(&Key, tidb_txnkv::KeyFlags, &[u8]),
+        inspect: &mut dyn FnMut(&Key, tidb_kv::KeyFlags, &[u8]),
     ) {
         if handle.0 != 0 {
             self.buffer.inspect_stage(handle.0, inspect);
         }
     }
 
+    fn remove_from_buffer(&mut self, key: &Key) {
+        self.buffer.remove_from_buffer(key);
+    }
+
     fn point_rpc_counts(&mut self) -> (u64, u64) {
         self.snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
             .point_rpc_counts()
     }
 
@@ -1547,29 +1616,13 @@ impl TableStorage for ClusterTableStorage {
         true
     }
 
-    fn lock_keys_for_read(
+    fn lock_keys(
         &mut self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
-        only_if_exists: bool,
     ) -> Result<(), StorageError> {
         self.check_usable()?;
-        self.snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .lock_keys_for_read(keys, wait, only_if_exists)
-    }
-
-    fn do_lock_keys(
-        &mut self,
-        keys: &[Key],
-        wait: tidb_txnkv::transaction::LockWaitTime,
-    ) -> Result<(), StorageError> {
-        self.check_usable()?;
-        self.snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .do_lock_keys(keys, wait)
+        self.snapshot.lock_keys(lock_ctx, keys)
     }
 
     fn get(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
@@ -1590,6 +1643,27 @@ impl TableStorage for ClusterTableStorage {
         }
     }
 
+    fn with_value(
+        &mut self,
+        key: Cow<'_, [u8]>,
+        consume: &mut dyn FnMut(Cow<'_, [u8]>),
+    ) -> Result<(), StorageError> {
+        self.check_usable()?;
+        tidb_kv::storage::note_storage_op(|ops| ops.gets += 1);
+        let staged = self.buffer.state().with_value(&key, |value| {
+            let value = value.ok_or(StorageError::NotFound)?;
+            consume(Cow::Borrowed(value));
+            Ok(())
+        });
+        if let Some(result) = staged {
+            return result;
+        }
+        let key = Key::from_bytes(key.into_owned());
+        let value = self.snapshot_get(&key)?.ok_or(StorageError::NotFound)?;
+        consume(Cow::Owned(value));
+        Ok(())
+    }
+
     fn get_local(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
         self.check_usable()?;
         // Strictly the staged writes -- never the snapshot. An empty answer
@@ -1601,13 +1675,8 @@ impl TableStorage for ClusterTableStorage {
         }
     }
 
-    fn mark_presume_key_not_exists(&mut self, key: &Key) {
-        self.buffer.mark_presume_key_not_exists(key);
-    }
-
-    fn mark_presume_key_not_exists_with_hint(&mut self, key: &Key, value: &str, index: &str) {
-        self.buffer
-            .mark_presume_key_not_exists_with_hint(key, value, index);
+    fn cache_table_info(&mut self, id: i64, info: &GoShared<TableInfo>) {
+        self.buffer.cache_table_info(id, info);
     }
 
     fn batch_get(&mut self, keys: &[Key]) -> Result<HashMap<Key, Vec<u8>>, StorageError> {
@@ -1630,8 +1699,6 @@ impl TableStorage for ClusterTableStorage {
         if !missing.is_empty() {
             let snapshot_values = self
                 .snapshot
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
                 .batch_get(&missing)?;
             for (key, value) in snapshot_values {
                 values.insert(Key::from_bytes(key), value);
@@ -1654,38 +1721,29 @@ impl TableStorage for ClusterTableStorage {
         &mut self,
         key: Key,
         value: Vec<u8>,
-        assertion: tidb_txnkv::AssertionOp,
+        assertion: tidb_kv::AssertionOp,
     ) -> Result<(), StorageError> {
         self.check_usable()?;
         self.buffer
             .stage_owned_batch([(key, Some(value), false, assertion)])
     }
 
-    fn set_with_constraint_check(
+    fn set_with_flags(
         &mut self,
         key: Key,
         value: Vec<u8>,
-        assertion: tidb_txnkv::AssertionOp,
-        check_in_prewrite: bool,
+        flags: &[tidb_kv::FlagsOp],
+        assertion: tidb_kv::AssertionOp,
     ) -> Result<(), StorageError> {
         self.check_usable()?;
-        let mut state = self.buffer.state();
-        state.stage_batch([(key.clone(), Some(value), false, assertion)])?;
-        // Native MemDB clears this flag on value writes. Set it in the same
-        // SQL buffer critical section after the value, matching SetWithFlags.
-        if check_in_prewrite {
-            state.memdb.update_flags(
-                key.as_bytes(),
-                &[tikv_client::kv::FlagsOp::SetNeedConstraintCheckInPrewrite],
-            );
-        }
-        Ok(())
+        let flags = crate::driver::tikv_mem_buffer::to_tikv_flags_ops(flags);
+        self.buffer.set_with_flags(&key, Some(&value), &flags, assertion)
     }
 
     fn delete_with_assertion(
         &mut self,
         key: Key,
-        assertion: tidb_txnkv::AssertionOp,
+        assertion: tidb_kv::AssertionOp,
     ) -> Result<(), StorageError> {
         self.check_usable()?;
         self.buffer
@@ -1740,8 +1798,6 @@ impl TableStorage for ClusterTableStorage {
         }
         tidb_kv::storage::note_storage_op(|ops| ops.scans += 1);
         self.snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
             .scan(start, end, Some(1))
             .map(|pairs| {
                 pairs
@@ -1759,8 +1815,6 @@ impl TableStorage for ClusterTableStorage {
         self.check_usable()?;
         tidb_kv::storage::note_storage_op(|ops| ops.scans += 1);
         self.snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
             .scan_committed(start, upper_bound, Some(1))
             .map(|pairs| {
                 pairs
@@ -1780,8 +1834,6 @@ impl TableStorage for ClusterTableStorage {
 
     fn start_ts(&self) -> u64 {
         self.snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
             .start_ts()
     }
 
@@ -1798,11 +1850,11 @@ impl TableStorage for ClusterTableStorage {
 
     /// A truncated handle has no coprocessor: its reads fall to `iter`,
     /// which refuses the handle.
-    fn client(&self) -> Option<Arc<dyn tidb_txnkv::Client>> {
+    fn client(&self) -> Option<Arc<dyn tidb_kv::Client>> {
         self.client.clone().filter(|_| !self.truncated)
     }
 
-    fn mpp_client(&self) -> Option<Arc<dyn tidb_txnkv::MppClient>> {
+    fn mpp_client(&self) -> Option<Arc<dyn tidb_kv::MppClient>> {
         self.mpp_client.clone()
     }
 
@@ -1819,11 +1871,11 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn snapshot_reader_at(&self, snapshot: Box<dyn ClusterSnapshot>) -> Option<Box<dyn TableStorage>> {
-        let mut slot = SwappableSnapshot::new();
+        let slot = SwappableSnapshot::new();
         drop(slot.bind(snapshot));
         Some(Box::new(Self {
             buffer: MutationBuffer::new(),
-            snapshot: Arc::new(Mutex::new(slot)) as Arc<Mutex<dyn ClusterSnapshot>>,
+            snapshot: Arc::new(slot) as Arc<dyn ClusterSnapshot>,
             read_view_slot: None,
             ..self.clone()
         }))
@@ -1831,11 +1883,11 @@ impl TableStorage for ClusterTableStorage {
 
     fn statement_read_view(&self) -> Option<Box<dyn TableStorage>> {
         let slot = self.read_view_slot.as_ref()?;
-        if !slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_bound() {
+        if !slot.is_bound() {
             return None;
         }
         Some(Box::new(Self {
-            snapshot: Arc::clone(slot) as Arc<Mutex<dyn ClusterSnapshot>>,
+            snapshot: Arc::clone(slot) as Arc<dyn ClusterSnapshot>,
             read_view_slot: None,
             ..self.clone()
         }))
@@ -1872,7 +1924,7 @@ const SNAPSHOT_BATCH: usize = 256;
 /// in key order.
 #[derive(Debug)]
 struct MergedIterator {
-    snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+    snapshot: Arc<dyn ClusterSnapshot>,
     /// Where the next refill starts, or `None` once the snapshot half of the
     /// range is drained.
     cursor: Option<Key>,
@@ -1893,7 +1945,7 @@ impl MergedIterator {
     /// Opens the cursor on the first merged pair of `[start, end)`, reading
     /// one snapshot batch to find it.
     fn open(
-        snapshot: Arc<Mutex<dyn ClusterSnapshot>>,
+        snapshot: Arc<dyn ClusterSnapshot>,
         start: Key,
         end: Key,
         staged: Vec<(Key, Option<Vec<u8>>)>,
@@ -1928,8 +1980,6 @@ impl MergedIterator {
         }
         let pairs = self
             .snapshot
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
             .scan(&start, &self.end, Some(SNAPSHOT_BATCH))?;
         // A short batch is the end of the range; a full one may not be, so the
         // next refill resumes at the smallest key this batch cannot have
@@ -2005,7 +2055,7 @@ impl StorageIterator for MergedIterator {
 
     fn next(&mut self) -> Result<(), StorageError> {
         if !self.valid() {
-            return Err(StorageError::InvalidIterator);
+            return Err(tidb_kv::storage::scanner_iterator_invalid());
         }
         self.advance()
     }
@@ -2027,6 +2077,62 @@ impl StorageIterator for MergedIterator {
 mod tests {
     use super::*;
     use crate::cluster_storage_test_util::*;
+
+    /// A snapshot whose point reads each wait, up to a deadline, until
+    /// `readers` reads are inside it at once.
+    #[derive(Debug)]
+    struct RendezvousSnapshot {
+        inside: Mutex<usize>,
+        arrived: std::sync::Condvar,
+        readers: usize,
+    }
+
+    impl ClusterSnapshot for RendezvousSnapshot {
+        fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+            let mut inside = self.inside.lock().unwrap();
+            *inside += 1;
+            self.arrived.notify_all();
+            let (inside, timeout) = self
+                .arrived
+                .wait_timeout_while(inside, std::time::Duration::from_secs(10), |inside| {
+                    *inside < self.readers
+                })
+                .unwrap();
+            assert!(!timeout.timed_out(), "{} of {} readers met", *inside, self.readers);
+            Ok(Some(key.as_bytes().to_vec()))
+        }
+
+        fn scan(
+            &self,
+            _start: &Key,
+            _end: &Key,
+            _limit: Option<usize>,
+        ) -> Result<SnapshotPairs, StorageError> {
+            Ok(SnapshotPairs::new())
+        }
+    }
+
+    /// Go executor workers read one statement's `KVSnapshot` concurrently
+    /// (`KVSnapshot.Get` holds `mu` only to copy its options): two readers
+    /// of one statement's storage are inside the snapshot read at once.
+    #[test]
+    fn readers_of_one_statement_snapshot_overlap() {
+        let snapshot: Arc<dyn ClusterSnapshot> = Arc::new(RendezvousSnapshot {
+            inside: Mutex::new(0),
+            arrived: std::sync::Condvar::new(),
+            readers: 2,
+        });
+        let storage = ClusterTableStorage::new(MutationBuffer::new(), snapshot);
+        let readers = (0..2u8)
+            .map(|reader| {
+                let mut storage = storage.clone();
+                std::thread::spawn(move || storage.get(&key(&[reader])))
+            })
+            .collect::<Vec<_>>();
+        for (reader, handle) in readers.into_iter().enumerate() {
+            assert_eq!(handle.join().unwrap().unwrap(), vec![reader as u8]);
+        }
+    }
 
     #[test]
     fn statement_locks_inspect_native_writes_even_when_values_are_equal() {
@@ -2070,15 +2176,18 @@ mod tests {
             .memdb
             .write(|native| native.set_entry_size_limit(10, 16));
         let oversized = buffer.set(key(b"123456"), b"12345".to_vec()).unwrap_err();
+        // Go `terror.ToSQLError`: the message without `Error()`'s `[kv:8025]`.
         assert!(matches!(oversized, StorageError::Sql(ref error)
-            if error.code == tidb_txnkv::MysqlErrorCode::EntryTooLarge.as_u16()));
+            if error.code == tidb_kv::ERR_ENTRY_TOO_LARGE.code().value() as u16
+                && error.message.starts_with("entry too large, the max entry size is 10, the size of data is ")));
         assert!(buffer.is_empty());
         buffer.set(key(b"a"), b"1234567".to_vec()).unwrap();
         let checkpoint = buffer.checkpoint();
         buffer.set(key(b"b"), b"1234567".to_vec()).unwrap();
         let oversized = buffer.set(key(b"c"), b"1".to_vec()).unwrap_err();
         assert!(matches!(oversized, StorageError::Sql(ref error)
-            if error.code == tidb_txnkv::MysqlErrorCode::TxnTooLarge.as_u16()));
+            if error.code == tidb_kv::ERR_TXN_TOO_LARGE.code().value() as u16
+                && error.message.starts_with("Transaction is too large, size: ")));
         buffer.restore(checkpoint);
         assert_eq!(buffer.len(), 1);
         assert_eq!(buffer.get(&key(b"a")), Some(Some(b"1234567".to_vec())));
@@ -2086,43 +2195,59 @@ mod tests {
         assert_eq!(buffer.get(&key(b"c")), None);
     }
 
+    /// A native transaction's MemDB slot: `finish` drops the MemDB as a
+    /// transaction's end does.
+    struct NativeTxn(Mutex<Option<Arc<tikv_client::transaction::unionstore::MemDb>>>);
+
+    impl NativeTxn {
+        fn new() -> Self {
+            Self(Mutex::new(Some(Arc::new(
+                tikv_client::transaction::unionstore::MemDb::default(),
+            ))))
+        }
+
+        fn memdb(&self) -> Arc<tikv_client::transaction::unionstore::MemDb> {
+            Arc::clone(self.0.lock().unwrap().as_ref().expect("open native transaction"))
+        }
+
+        fn finish(&self) {
+            self.0.lock().unwrap().take();
+        }
+
+        fn adopt(
+            &self,
+        ) -> impl FnOnce(&tikv_client::transaction::unionstore::MemDb) -> Option<NativeMemDb> + '_ {
+            move |local| {
+                let slot = self.0.lock().unwrap();
+                let native = slot.as_ref()?;
+                init_stmt_buf(native, local);
+                Some(Arc::downgrade(native))
+            }
+        }
+    }
+
     #[test]
-    fn owned_batch_borrows_the_native_buffer_once_and_keeps_statement_rollback() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    fn owned_batch_keeps_statement_rollback_in_the_native_buffer() {
         let buffer = MutationBuffer::new();
-        let native = Arc::new(Mutex::new(
-            tikv_client::transaction::unionstore::MemDb::default(),
-        ));
-        let accesses = Arc::new(AtomicUsize::new(0));
-        buffer.bind_native(42, {
-            let native = Arc::clone(&native);
-            let accesses = Arc::clone(&accesses);
-            Arc::new(move |visit| {
-                accesses.fetch_add(1, Ordering::Relaxed);
-                visit(&mut native.lock().unwrap());
-                true
-            })
-        });
+        let native = NativeTxn::new();
+        buffer.bind_native(42, native.adopt());
         let checkpoint = buffer.checkpoint();
-        accesses.store(0, Ordering::Relaxed);
         buffer
             .stage_owned_batch([
                 (
                     key(b"a"),
                     Some(b"value".to_vec()),
                     true,
-                    tidb_txnkv::AssertionOp::AssertNotExist,
+                    tidb_kv::AssertionOp::AssertNotExist,
                 ),
-                (key(b"b"), None, false, tidb_txnkv::AssertionOp::AssertNone),
+                (key(b"b"), None, false, tidb_kv::AssertionOp::AssertNone),
             ])
             .unwrap();
-        assert_eq!(accesses.load(Ordering::Relaxed), 1);
         assert_eq!(buffer.write_details(), (7, 2));
         assert_eq!(buffer.get(&key(b"a")), Some(Some(b"value".to_vec())));
         assert_eq!(buffer.get(&key(b"b")), Some(None));
         assert!(native
-            .lock()
-            .unwrap()
+            .memdb()
             .get_flags_readonly(b"a")
             .unwrap()
             .has_presume_key_not_exists());
@@ -2135,22 +2260,14 @@ mod tests {
     fn binding_an_empty_sql_handle_preserves_native_lock_metadata() {
         use tikv_client::kv::FlagsOp;
         let buffer = MutationBuffer::new();
-        let native = Arc::new(Mutex::new(
-            tikv_client::transaction::unionstore::MemDb::default(),
-        ));
-        native.lock().unwrap().update_flags(
+        let native = NativeTxn::new();
+        native.memdb().update_flags(
             b"locked",
             &[FlagsOp::SetKeyLocked, FlagsOp::SetAssertUnknown],
         );
-        buffer.bind_native(42, {
-            let native = native.clone();
-            Arc::new(move |visit| {
-                visit(&mut native.lock().unwrap());
-                true
-            })
-        });
+        buffer.bind_native(42, native.adopt());
         buffer.set(key(b"locked"), b"value".to_vec()).unwrap();
-        let native = native.lock().unwrap();
+        let native = native.memdb();
         let flags = native.get_flags_readonly(b"locked").unwrap();
         assert!(flags.has_locked());
         assert!(flags.has_assert_unknown());
@@ -2158,94 +2275,71 @@ mod tests {
     }
 
     #[test]
-    fn rollback_after_the_native_transaction_finished_detaches_the_buffer() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
+    fn binding_carries_a_pending_statement_staging_to_the_transaction() {
+        // Go `initStmtBuf` at activation: a statement's staging handle taken
+        // while the transaction was pending names the same stage after it.
         let buffer = MutationBuffer::new();
-        let native = Arc::new(Mutex::new(
-            tikv_client::transaction::unionstore::MemDb::default(),
-        ));
-        let finished = Arc::new(AtomicBool::new(false));
-        buffer.bind_native(42, {
-            let native = native.clone();
-            let finished = finished.clone();
-            Arc::new(move |visit| {
-                if finished.load(Ordering::SeqCst) {
-                    return false;
-                }
-                visit(&mut native.lock().unwrap());
-                true
-            })
-        });
+        let checkpoint = buffer.checkpoint();
+        let native = NativeTxn::new();
+        buffer.bind_native(42, native.adopt());
+        buffer.set(key(b"k"), b"v".to_vec()).unwrap();
+        assert_eq!(native.memdb().stages().len(), 1);
+        buffer.restore(checkpoint);
+        assert!(buffer.get(&key(b"k")).is_none());
+        buffer.release(checkpoint);
+        assert!(native.memdb().stages().is_empty());
+
+        // A write before activation is refused: Go activates first.
+        let early = MutationBuffer::new();
+        early.set(key(b"early"), b"value".to_vec()).unwrap();
+        let native = NativeTxn::new();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            early.bind_native(43, native.adopt());
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn rollback_after_the_native_transaction_finished_detaches_the_buffer() {
+        let buffer = MutationBuffer::new();
+        let native = NativeTxn::new();
+        buffer.bind_native(42, native.adopt());
         let checkpoint = buffer.checkpoint();
         buffer.set(key(b"k"), b"v".to_vec()).unwrap();
 
         // A terminal lock failure ends the transaction before the statement
         // rolls its writes back.
-        finished.store(true, Ordering::SeqCst);
+        native.finish();
         buffer.restore(checkpoint);
         buffer.release(checkpoint);
 
         // The buffer is free for the next transaction.
-        let next = Arc::new(Mutex::new(
-            tikv_client::transaction::unionstore::MemDb::default(),
-        ));
-        buffer.bind_native(43, {
-            let next = next.clone();
-            Arc::new(move |visit| {
-                visit(&mut next.lock().unwrap());
-                true
-            })
-        });
+        let next = NativeTxn::new();
+        buffer.bind_native(43, next.adopt());
         buffer.set(key(b"k2"), b"v2".to_vec()).unwrap();
-        assert_eq!(next.lock().unwrap().get_readonly(b"k2").unwrap(), b"v2");
+        assert_eq!(next.memdb().get_readonly(b"k2").unwrap(), b"v2");
     }
 
     #[test]
     fn bound_buffer_cannot_move_to_another_transaction() {
         let buffer = MutationBuffer::new();
-        let native = Arc::new(Mutex::new(
-            tikv_client::transaction::unionstore::MemDb::default(),
-        ));
-        let access: NativeMemBufferAccess = {
-            let native = native.clone();
-            Arc::new(move |visit| {
-                visit(&mut native.lock().unwrap());
-                true
-            })
-        };
-        buffer.bind_native(42, access.clone());
+        let native = NativeTxn::new();
+        buffer.bind_native(42, native.adopt());
         buffer.set(key(b"a"), b"value".to_vec()).unwrap();
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            buffer.take_native_buffer();
-        }))
-        .is_err());
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            buffer.bind_native(43, access);
+            buffer.bind_native(43, native.adopt());
         }))
         .is_err());
         assert_eq!(buffer.native_owner(), Some(42));
-        assert_eq!(native.lock().unwrap().get_readonly(b"a").unwrap(), b"value");
+        assert_eq!(native.memdb().get_readonly(b"a").unwrap(), b"value");
     }
 
     #[test]
     fn ended_native_owner_requires_transaction_reset_before_reuse() {
         let buffer = MutationBuffer::new();
-        let native = Arc::new(Mutex::new(Some(
-            tikv_client::transaction::unionstore::MemDb::default(),
-        )));
-        buffer.bind_native(42, {
-            let native = native.clone();
-            Arc::new(move |visit| {
-                if let Some(native) = native.lock().unwrap().as_mut() {
-                    visit(native);
-                    true
-                } else {
-                    false
-                }
-            })
-        });
-        native.lock().unwrap().take();
+        let native = NativeTxn::new();
+        buffer.bind_native(42, native.adopt());
+        native.finish();
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             buffer.is_empty();
         }))
@@ -2258,10 +2352,7 @@ mod tests {
         assert_eq!(buffer.native_owner(), None);
         assert!(buffer.is_empty());
         buffer.set(key(b"next"), b"value".to_vec()).unwrap();
-        assert_eq!(
-            buffer.take_native_buffer().get_readonly(b"next").unwrap(),
-            b"value"
-        );
+        assert_eq!(buffer.get(&key(b"next")), Some(Some(b"value".to_vec())));
     }
 
     #[test]
@@ -2280,7 +2371,6 @@ mod tests {
         assert_eq!(buffer.get(&key), Some(Some(b"old".to_vec())));
         buffer.release(savepoint);
         assert!(buffer.state().memdb.stages().is_empty());
-        assert!(buffer.state().changes.is_empty());
     }
 
     #[test]
@@ -2305,33 +2395,39 @@ mod tests {
         let buffer = MutationBuffer::new();
         let first = key(b"k1");
         let second = key(b"k2");
-        buffer.mark_presume_key_not_exists_with_hint(&first, "1", "t.PRIMARY");
-        buffer.set(first.clone(), b"v1".to_vec()).unwrap();
+        let presume = |key: &Key| {
+            buffer
+                .set_with_flags(key, Some(b"v"), &[tikv_client::kv::FlagsOp::SetPresumeKeyNotExists], tidb_kv::AssertionOp::AssertNone)
+                .unwrap();
+        };
+        presume(&first);
         // The statement's savepoint: the mark and its write are both in.
         let savepoint = buffer.checkpoint();
         assert!(buffer
             .presume_not_exists_keys()
             .contains(&first.as_bytes().to_vec()));
+        // Go `extractKeyExistsErr` on a key that is no table key.
         assert_eq!(
             buffer.duplicate_key_hint_for(first.as_bytes()),
-            Some(DuplicateKeyHint {
-                value: "1".to_owned(),
-                key: "t.PRIMARY".to_owned(),
-            })
+            DuplicateKeyHint {
+                value: "6b31".to_owned(),
+                key: "UNKNOWN".to_owned(),
+            }
         );
         // A second statement inserts another presumed-absent row ...
-        buffer.mark_presume_key_not_exists(&second);
-        buffer.set(second.clone(), b"v2".to_vec()).unwrap();
+        presume(&second);
         assert_eq!(
-            buffer.presume_not_exists_since(savepoint),
-            BTreeSet::from([second.as_bytes().to_vec()]),
-            "earlier INSERT commit flags are not new statement assertions"
+            buffer.presume_not_exists_keys(),
+            BTreeSet::from([first.as_bytes().to_vec(), second.as_bytes().to_vec()]),
         );
         // ... which then FAILS and rolls back to the savepoint: the withdrawn
         // write takes its presumption with it, while the earlier statement's
         // mark -- on a key the restored image still stages -- survives.
         buffer.restore(savepoint);
-        assert!(buffer.presume_not_exists_since(savepoint).is_empty());
+        assert_eq!(
+            buffer.presume_not_exists_keys(),
+            BTreeSet::from([first.as_bytes().to_vec()]),
+        );
         assert_eq!(buffer.take_presume_not_exists(), {
             let mut set = std::collections::BTreeSet::new();
             set.insert(first.clone());
@@ -2342,7 +2438,7 @@ mod tests {
         assert!(buffer.take_presume_not_exists().is_empty());
         // And ending the transaction empties the buffer and every remaining
         // presumption with it.
-        buffer.mark_presume_key_not_exists(&second);
+        presume(&second);
         buffer.reset();
         assert!(buffer.take_presume_not_exists().is_empty());
     }
@@ -2365,6 +2461,37 @@ mod tests {
         // A key in neither is missing, and nothing was committed.
         assert_eq!(store.get(&key(b"zz")), Err(StorageError::NotFound));
         assert!(snapshot.lock().unwrap().data.contains_key(b"a".as_slice()));
+    }
+
+    #[test]
+    fn with_value_borrows_staged_bytes_and_preserves_snapshot_fallback() {
+        use tidb_kv::storage::capture_storage_ops;
+
+        let (mut store, snapshot, _) = storage(&[(b"a", b"snap")]);
+        let key = key(b"a");
+        store
+            .with_value(Cow::Borrowed(key.as_bytes()), &mut |value| {
+                assert!(matches!(&value, Cow::Owned(_)));
+                assert_eq!(value.as_ref(), b"snap");
+            })
+            .unwrap();
+        store.set(key.clone(), b"mine".to_vec()).unwrap();
+        let (result, ops) = capture_storage_ops(|| {
+            store.with_value(Cow::Borrowed(key.as_bytes()), &mut |value| {
+                assert!(matches!(&value, Cow::Borrowed(_)));
+                assert_eq!(value.as_ref(), b"mine");
+            })
+        });
+        result.unwrap();
+        assert_eq!(ops.gets, 1);
+        store.delete(key.clone()).unwrap();
+        assert_eq!(
+            store.with_value(Cow::Borrowed(key.as_bytes()), &mut |_| {
+                panic!("tombstone reached the consumer")
+            }),
+            Err(StorageError::NotFound)
+        );
+        assert_eq!(snapshot.lock().unwrap().gets, [b"a".to_vec()]);
     }
 
     #[test]
@@ -2399,7 +2526,7 @@ mod tests {
             vec![(b"a".to_vec(), b"f".to_vec())]
         );
         // An exhausted cursor reports the source's iterator error.
-        assert_eq!(iterator.next(), Err(StorageError::InvalidIterator));
+        assert_eq!(iterator.next(), Err(tidb_kv::storage::scanner_iterator_invalid()));
     }
 
     #[test]
@@ -2420,7 +2547,7 @@ mod tests {
     }
 
     #[test]
-    fn transferring_the_native_buffer_keeps_tombstones_and_assertions() {
+    fn a_staged_delete_keeps_the_inserts_presumption_and_assertion() {
         let buffer = MutationBuffer::new();
         buffer.set(key(b"b"), b"value".to_vec()).unwrap();
         buffer
@@ -2429,32 +2556,29 @@ mod tests {
                     key(b"a"),
                     Some(b"insert".to_vec()),
                     true,
-                    tidb_txnkv::AssertionOp::AssertUnknown,
+                    tidb_kv::AssertionOp::AssertUnknown,
                 ),
-                (key(b"a"), None, false, tidb_txnkv::AssertionOp::AssertNone),
+                (key(b"a"), None, false, tidb_kv::AssertionOp::AssertNone),
             ])
             .unwrap();
-        let native = buffer.take_native_buffer();
-        assert_eq!(native.get_readonly(b"b").unwrap(), b"value");
-        assert!(native.get_readonly(b"a").unwrap().is_empty());
-        let flags = native.get_flags_readonly(b"a").unwrap();
+        assert_eq!(buffer.get(&key(b"b")), Some(Some(b"value".to_vec())));
+        assert_eq!(buffer.get(&key(b"a")), Some(None));
+        let flags = buffer.get_flags(b"a").unwrap();
         assert!(flags.has_presume_key_not_exists());
         assert!(flags.has_assert_unknown());
-        assert!(buffer.is_empty());
     }
 
     #[test]
-    fn retryable_snapshot_failures_reach_the_caller() {
+    fn snapshot_failures_reach_the_caller() {
         let (mut store, snapshot, _) = storage(&[(b"a", b"1")]);
-        snapshot.lock().unwrap().fail_with =
-            Some(StorageError::Retryable("region epoch is stale".to_owned()));
+        snapshot.lock().unwrap().fail_with = Some(StorageError::Backend("region epoch is stale".to_owned()));
         assert_eq!(
             store.get(&key(b"a")),
-            Err(StorageError::Retryable("region epoch is stale".to_owned()))
+            Err(StorageError::Backend("region epoch is stale".to_owned()))
         );
         assert!(matches!(
             store.iter(Some(&key(b"a")), Some(&key(b"b"))),
-            Err(StorageError::Retryable(_))
+            Err(StorageError::Backend(_))
         ));
     }
 
@@ -2475,8 +2599,8 @@ mod tests {
 
     #[test]
     fn a_rebound_slot_serves_the_new_statements_snapshot() {
-        let slot = Arc::new(Mutex::new(SwappableSnapshot::new()));
-        let handle: Arc<Mutex<dyn ClusterSnapshot>> = Arc::clone(&slot) as _;
+        let slot = Arc::new(SwappableSnapshot::new());
+        let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&slot) as _;
         let mut store = ClusterTableStorage::new(MutationBuffer::new(), handle);
         // An unbound slot is a loud error, never an empty table.
         assert!(matches!(
@@ -2488,24 +2612,22 @@ mod tests {
             data: [(b"a".to_vec(), b"first".to_vec())].into_iter().collect(),
             ..MockSnapshot::default()
         };
-        assert!(slot.lock().unwrap().bind(Box::new(first)).is_none());
+        assert!(slot.bind(Box::new(SharedMockSnapshot::new(first))).is_none());
         assert_eq!(store.get(&key(b"a")).unwrap(), b"first".to_vec());
 
         // The next statement's snapshot replaces it without touching the
         // table, which is the whole point of the slot.
         let previous = slot
-            .lock()
-            .unwrap()
-            .bind(Box::new(MockSnapshot {
+            .bind(Box::new(SharedMockSnapshot::new(MockSnapshot {
                 data: [(b"a".to_vec(), b"second".to_vec())].into_iter().collect(),
                 ..MockSnapshot::default()
-            }))
+            })))
             .expect("the first snapshot is still bound");
         drop(previous);
         assert_eq!(store.get(&key(b"a")).unwrap(), b"second".to_vec());
 
-        assert!(slot.lock().unwrap().unbind().is_some());
-        assert!(!slot.lock().unwrap().is_bound());
+        assert!(slot.unbind().is_some());
+        assert!(!slot.is_bound());
         assert!(matches!(
             store.get(&key(b"a")),
             Err(StorageError::Backend(_))
@@ -2570,10 +2692,10 @@ mod tests {
         rows: usize,
     ) -> (
         ClusterTableStorage,
-        Arc<Mutex<MockSnapshot>>,
+        Arc<SharedMockSnapshot>,
         MutationBuffer,
     ) {
-        let snapshot = Arc::new(Mutex::new(MockSnapshot {
+        let snapshot = Arc::new(SharedMockSnapshot::new(MockSnapshot {
             data: (0..rows)
                 .map(|index| (row_key(index), format!("snap{index}").into_bytes()))
                 .collect(),
@@ -2592,7 +2714,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let handle: Arc<Mutex<dyn ClusterSnapshot>> = Arc::clone(&snapshot) as _;
+        let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&snapshot) as _;
         (
             ClusterTableStorage::new(buffer.clone(), handle),
             snapshot,

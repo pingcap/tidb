@@ -240,6 +240,13 @@ pub trait ArbitrateHelper: Send + Sync {
     fn heap_inuse(&self) -> i64;
     /// Called when the pool is removed.
     fn finish(&self);
+    /// Go `Done`: the channel that cancels a pending allocation, read each
+    /// time the root pool restarts (Go `RestartEntryByContext`), so a
+    /// statement killer reset in between hands out a fresh one. `None`
+    /// leaves the context's own `cancel_ch`.
+    fn done(&self) -> Option<CancelChannel> {
+        None
+    }
 }
 
 /// A cancel signal source mirroring a Go `<-chan struct{}` that is closed
@@ -267,9 +274,8 @@ pub fn cancel_channel() -> (CancelHandle, CancelChannel) {
 }
 
 impl CancelChannel {
-    /// Adapts a statement killer's one-shot subscription to the allocator's
-    /// `select` receiver. The producer sends on both kill and reset, exactly
-    /// as Go closes the statement's kill-event channel in either case.
+    /// Adapts a statement killer's subscription to the allocator's
+    /// `select` receiver. Kill and reset both disconnect the receiver.
     pub fn from_kill_event(rx: Receiver<()>) -> CancelChannel {
         CancelChannel { rx }
     }
@@ -286,7 +292,9 @@ impl CancelChannel {
 /// Context & properties of a root pool that the arbitrator can access (Go
 /// `ArbitrationContext`).
 pub struct ArbitrationContext {
-    pub(crate) arbitrate_helper: Mutex<Option<Arc<dyn ArbitrateHelper>>>,
+    /// Go `arbitrateHelper`: set at construction; Go's tests overwrite it
+    /// in place, which an atomic pointer serves without a lock.
+    pub(crate) arbitrate_helper: arc_swap::ArcSwapOption<Arc<dyn ArbitrateHelper>>,
     pub(crate) cancel_ch: Option<CancelChannel>,
     pub(crate) mem_priority: ArbitrationPriority,
     pub(crate) stopped: AtomicBool,
@@ -304,7 +312,7 @@ impl ArbitrationContext {
         prefer_privilege: bool,
     ) -> Arc<ArbitrationContext> {
         Arc::new(ArbitrationContext {
-            arbitrate_helper: Mutex::new(arbitrate_helper),
+            arbitrate_helper: arc_swap::ArcSwapOption::new(arbitrate_helper.map(Arc::new)),
             cancel_ch,
             mem_priority,
             stopped: AtomicBool::new(false),
@@ -314,12 +322,13 @@ impl ArbitrationContext {
     }
 
     pub(crate) fn helper(&self) -> Option<Arc<dyn ArbitrateHelper>> {
-        self.arbitrate_helper.lock().unwrap().clone()
+        self.arbitrate_helper.load().as_deref().cloned()
     }
 
-    /// Replace the helper (test surface mirroring Go's direct field write).
-    pub fn set_helper(&self, h: Option<Arc<dyn ArbitrateHelper>>) {
-        *self.arbitrate_helper.lock().unwrap() = h;
+    /// Go's tests writing `arbitrateHelper` directly.
+    #[cfg(test)]
+    pub(crate) fn set_helper(&self, h: Option<Arc<dyn ArbitrateHelper>>) {
+        self.arbitrate_helper.store(h.map(Arc::new));
     }
 
     /// Whether the context can be acted on (Go `available`).
@@ -513,7 +522,6 @@ pub(crate) struct EntryQuotaShard {
 
 /// Sharded status map + priority/quota-ordered shards (Go `entryMap`).
 pub(crate) struct EntryMap {
-    pub(crate) quota_shards: [Vec<Mutex<EntryQuotaShard>>; MAX_ARBITRATION_PRIORITY],
     pub(crate) context_cache: Mutex<MapUidEntry>,
     pub(crate) context_cache_num: AtomicI64,
     pub(crate) shards: Vec<EntryMapShard>,
@@ -528,13 +536,6 @@ impl EntryMap {
         max_quota_shard: usize,
         min_quota_for_reclaim: i64,
     ) -> EntryMap {
-        let mut quota_shards: [Vec<Mutex<EntryQuotaShard>>; MAX_ARBITRATION_PRIORITY] =
-            [Vec::new(), Vec::new(), Vec::new()];
-        for qs in quota_shards.iter_mut() {
-            for _ in 0..max_quota_shard {
-                qs.push(Mutex::new(EntryQuotaShard::default()));
-            }
-        }
         let mut shards = Vec::with_capacity(shard_num as usize);
         for _ in 0..shard_num {
             shards.push(EntryMapShard {
@@ -542,7 +543,6 @@ impl EntryMap {
             });
         }
         EntryMap {
-            quota_shards,
             context_cache: Mutex::new(HashMap::new()),
             context_cache_num: AtomicI64::new(0),
             shards,
@@ -556,17 +556,21 @@ impl EntryMap {
         &self.shards[shard_index_by_uid(key, self.shards_mask) as usize]
     }
 
-    /// Go `entryMap.delete` (arbitrator-only).
-    pub(crate) fn delete(&self, entry: &Arc<RootPoolEntry>) {
+    /// Go `entryMap.quotaShards` for a new arbitrator: one shard per quota
+    /// class and priority.
+    pub(crate) fn new_quota_shards(
+        max_quota_shard: usize,
+    ) -> [Vec<EntryQuotaShard>; MAX_ARBITRATION_PRIORITY] {
+        std::array::from_fn(|_| (0..max_quota_shard).map(|_| EntryQuotaShard::default()).collect())
+    }
+
+    /// Go `entryMap.delete` (arbitrator-only, in the round).
+    pub(crate) fn delete(&self, round: &mut ExecMuState, entry: &Arc<RootPoolEntry>) {
         let uid = entry.pool.uid();
         {
             let mut st = entry.arbitrator_mu.lock().unwrap();
             if let Some((prio, pos)) = st.quota_shard.take() {
-                self.quota_shards[prio as usize][pos]
-                    .lock()
-                    .unwrap()
-                    .entries
-                    .remove(&uid);
+                round.quota_shards[prio as usize][pos].entries.remove(&uid);
                 st.quota = 0;
             }
         }
@@ -576,8 +580,8 @@ impl EntryMap {
         }
     }
 
-    /// Go `entryMap.addQuota` (arbitrator-only).
-    pub(crate) fn add_quota(&self, entry: &Arc<RootPoolEntry>, delta: i64) {
+    /// Go `entryMap.addQuota` (arbitrator-only, in the round).
+    pub(crate) fn add_quota(&self, round: &mut ExecMuState, entry: &Arc<RootPoolEntry>, delta: i64) {
         if delta == 0 {
             return;
         }
@@ -587,11 +591,7 @@ impl EntryMap {
 
         if st.quota == 0 {
             if let Some((prio, pos)) = st.quota_shard.take() {
-                self.quota_shards[prio as usize][pos]
-                    .lock()
-                    .unwrap()
-                    .entries
-                    .remove(&uid);
+                round.quota_shards[prio as usize][pos].entries.remove(&uid);
             }
             return;
         }
@@ -600,16 +600,10 @@ impl EntryMap {
         let new_pos = get_quota_shard(st.quota, self.max_quota_shard_index);
         if st.quota_shard != Some((prio, new_pos)) {
             if let Some((op, opos)) = st.quota_shard.take() {
-                self.quota_shards[op as usize][opos]
-                    .lock()
-                    .unwrap()
-                    .entries
-                    .remove(&uid);
+                round.quota_shards[op as usize][opos].entries.remove(&uid);
             }
             st.quota_shard = Some((prio, new_pos));
-            self.quota_shards[prio as usize][new_pos]
-                .lock()
-                .unwrap()
+            round.quota_shards[prio as usize][new_pos]
                 .entries
                 .insert(uid, Arc::clone(entry));
         }
@@ -823,6 +817,7 @@ pub(crate) struct MemProfile {
     pub(crate) ratio: i64,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct BlockedState {
     pub(crate) allocated: i64,
@@ -1190,11 +1185,22 @@ pub(crate) struct DigestShard {
     pub(crate) num: AtomicI64,
 }
 
+/// Go `MemArbitrator.execMu` and the round state it covers: `tick` holds it
+/// across `runOneRound`, and the round reads and writes `privilegedEntry`,
+/// `underKill`, `underCancel` and `entryMap.quotaShards` ("controlled by
+/// arbitrator") under it. `execMu.mode` and `execMu.blockedState`, which Go
+/// also reads outside the round (`//go:norace`), are atomics on
+/// [`MemArbitrator`].
 pub(crate) struct ExecMuState {
     pub(crate) start_time: SystemTime,
-    pub(crate) blocked_state: BlockedState,
-    pub(crate) mode: ArbitratorWorkMode,
-    pub(crate) await_free_kick_idx: u64,
+    /// Go `privilegedEntry`.
+    pub(crate) privileged_entry: Option<Arc<RootPoolEntry>>,
+    /// Go `underKill`.
+    pub(crate) under_kill: MapEntryWithMem,
+    /// Go `underCancel`.
+    pub(crate) under_cancel: MapEntryWithMem,
+    /// Go `entryMap.quotaShards`.
+    pub(crate) quota_shards: [Vec<EntryQuotaShard>; MAX_ARBITRATION_PRIORITY],
 }
 
 pub(crate) struct MemRiskState {
@@ -1214,12 +1220,18 @@ pub(crate) struct AwaitFreeState {
 /// The mem-arbitrator (Go `MemArbitrator`).
 pub struct MemArbitrator {
     pub(crate) exec_mu: Mutex<ExecMuState>,
-    pub(crate) actions: Mutex<Arc<MemArbitratorActions>>,
+    /// Go `execMu.mode`: written by the round, read outside it
+    /// (`reservedBuffer`, `//go:norace`).
+    pub(crate) exec_mode: AtomicI32,
+    /// Go `execMu.blockedState` (`allocated`, `utimeSec`), read outside
+    /// the round by the metrics (`lastBlockedAt`, `//go:norace`).
+    pub(crate) blocked_allocated: AtomicI64,
+    pub(crate) blocked_utime_sec: AtomicI64,
+    /// Go `actions`: set under `controlMu` before the arbitrator goroutine
+    /// starts, then read without a lock.
+    pub(crate) actions: arc_swap::ArcSwap<MemArbitratorActions>,
     pub(crate) control_running: AtomicBool,
     pub(crate) control_mu: Mutex<Option<Receiver<()>>>,
-    pub(crate) privileged_entry: Mutex<Option<Arc<RootPoolEntry>>>,
-    pub(crate) under_kill: Mutex<MapEntryWithMem>,
-    pub(crate) under_cancel: Mutex<MapEntryWithMem>,
     pub(crate) notifer: Notifer,
     pub(crate) cleanup_fifo: Mutex<WrapList<Arc<RootPoolEntry>>>,
     pub(crate) tasks: Mutex<Tasks>,
@@ -1229,7 +1241,11 @@ pub struct MemArbitrator {
     pub(crate) digest_num: AtomicI64,
     pub(crate) digest_limit: AtomicI64,
     pub(crate) entry_map: EntryMap,
-    pub(crate) await_free: Mutex<Option<Arc<AwaitFreeState>>>,
+    /// Go `awaitFree.pool` / `budget`: installed under `controlMu` before
+    /// the goroutine starts (`initAwaitFreePool`), then read without a lock.
+    pub(crate) await_free: arc_swap::ArcSwapOption<AwaitFreeState>,
+    /// Go `avoidance.awaitFreeBudgetKickOutIdx`.
+    pub(crate) await_free_kick_idx: AtomicU64,
     pub(crate) await_free_last_usage: Mutex<MemPoolQuotaUsage>,
     pub(crate) await_free_last_shrink_milli: AtomicI64,
 
@@ -1332,16 +1348,17 @@ impl MemArbitrator {
         let m = Arc::new(MemArbitrator {
             exec_mu: Mutex::new(ExecMuState {
                 start_time: SystemTime::UNIX_EPOCH,
-                blocked_state: BlockedState::default(),
-                mode: ArbitratorWorkMode::Disable,
-                await_free_kick_idx: 0,
+                privileged_entry: None,
+                under_kill: MapEntryWithMem::new(),
+                under_cancel: MapEntryWithMem::new(),
+                quota_shards: EntryMap::new_quota_shards(max_quota_shard_num),
             }),
-            actions: Mutex::new(Arc::new(MemArbitratorActions::default())),
+            exec_mode: AtomicI32::new(ArbitratorWorkMode::Disable as i32),
+            blocked_allocated: AtomicI64::new(0),
+            blocked_utime_sec: AtomicI64::new(0),
+            actions: arc_swap::ArcSwap::from_pointee(MemArbitratorActions::default()),
             control_running: AtomicBool::new(false),
             control_mu: Mutex::new(None),
-            privileged_entry: Mutex::new(None),
-            under_kill: Mutex::new(MapEntryWithMem::new()),
-            under_cancel: Mutex::new(MapEntryWithMem::new()),
             notifer: Notifer::new(),
             cleanup_fifo: Mutex::new(cleanup),
             tasks: Mutex::new(tasks),
@@ -1351,7 +1368,8 @@ impl MemArbitrator {
             digest_num: AtomicI64::new(0),
             digest_limit: AtomicI64::new(0),
             entry_map: EntryMap::init(shard_num, max_quota_shard_num, min_quota_for_reclaim),
-            await_free: Mutex::new(None),
+            await_free: arc_swap::ArcSwapOption::empty(),
+            await_free_kick_idx: AtomicU64::new(0),
             await_free_last_usage: Mutex::new(MemPoolQuotaUsage::default()),
             await_free_last_shrink_milli: AtomicI64::new(0),
             hc_mutex: Mutex::new(()),
@@ -1520,9 +1538,9 @@ impl MemArbitrator {
     }
 
     /// Go `extractFirstTaskEntry`.
-    pub(crate) fn extract_first_task_entry(&self) -> Option<Arc<RootPoolEntry>> {
+    pub(crate) fn extract_first_task_entry(&self, round: &ExecMuState) -> Option<Arc<RootPoolEntry>> {
         let tasks = self.tasks.lock().unwrap();
-        if let Some(pe) = self.privileged_entry.lock().unwrap().as_ref() {
+        if let Some(pe) = round.privileged_entry.as_ref() {
             if pe.task_mu.lock().unwrap().fifo.valid() {
                 let fifo = pe.task_mu.lock().unwrap().fifo;
                 let mut tasks = tasks;
@@ -1530,7 +1548,7 @@ impl MemArbitrator {
                 return Some(Arc::clone(pe));
             }
         }
-        if self.exec_mu.lock().unwrap().mode == ArbitratorWorkMode::Priority {
+        if self.exec_mode() == ArbitratorWorkMode::Priority {
             for priority in PRIORITIES.iter().rev() {
                 if let Some(e) = tasks.fifo_by_priority[*priority as usize].front() {
                     return Some(e);
@@ -1810,7 +1828,7 @@ impl MemArbitrator {
 
     /// Go `reservedBuffer`.
     pub fn reserved_buffer(&self) -> i64 {
-        if self.exec_mu.lock().unwrap().mode == ArbitratorWorkMode::Priority {
+        if self.exec_mode() == ArbitratorWorkMode::Priority {
             self.buffer_size.load(SeqCst)
         } else {
             0
@@ -1821,17 +1839,31 @@ impl MemArbitrator {
         self.buffer_size.store(v, SeqCst);
     }
 
+    /// Go `execMu.mode`.
+    pub(crate) fn exec_mode(&self) -> ArbitratorWorkMode {
+        ArbitratorWorkMode::from_i32(self.exec_mode.load(SeqCst))
+    }
+
+    /// Go `execMu.blockedState`.
+    #[cfg(test)]
+    pub(crate) fn blocked_state(&self) -> BlockedState {
+        let (allocated, utime_sec) = self.last_blocked_at();
+        BlockedState { allocated, utime_sec }
+    }
+
     pub(crate) fn last_blocked_at(&self) -> (i64, i64) {
-        let b = self.exec_mu.lock().unwrap().blocked_state;
-        (b.allocated, b.utime_sec)
+        (self.blocked_allocated.load(SeqCst), self.blocked_utime_sec.load(SeqCst))
+    }
+
+    /// Go `blockedState.reset`.
+    pub(crate) fn reset_blocked_at(&self) {
+        self.blocked_allocated.store(0, SeqCst);
+        self.blocked_utime_sec.store(0, SeqCst);
     }
 
     pub(crate) fn update_blocked_at(&self) {
-        let b = BlockedState {
-            allocated: self.allocated(),
-            utime_sec: self.approx_unix_time_sec(),
-        };
-        self.exec_mu.lock().unwrap().blocked_state = b;
+        self.blocked_allocated.store(self.allocated(), SeqCst);
+        self.blocked_utime_sec.store(self.approx_unix_time_sec(), SeqCst);
     }
 
     // ----- work mode -----

@@ -133,9 +133,7 @@ fn load_needed_histograms_on(
                 {
                     return Ok(());
                 }
-                if let Some(loaded) =
-                    read_stats_for_one_item(sctx, item.table_id, true, item.id, None, true)?
-                {
+                if let Some(loaded) = read_item_from_storage(sctx, item.table_id, true, item.id, None, true)? {
                     shared.update_item(item.table_id, loaded, &target.table);
                 }
                 return Ok(());
@@ -165,7 +163,7 @@ fn load_needed_histograms_on(
                 shared.update_item(item.table_id, empty, &target.table);
                 return Ok(());
             }
-            if let Some(loaded) = read_stats_for_one_item(
+            if let Some(loaded) = read_item_from_storage(
                 sctx,
                 item.table_id,
                 false,
@@ -197,6 +195,25 @@ fn skips_internal_column(item: &tidb_model::TableItemID) -> bool {
 ///
 /// A read that failed.
 pub fn read_stats_for_one_item<C: tidb_stats_handle_util::StatsSessionContext + ?Sized>(
+    sctx: &C,
+    table_id: i64,
+    is_index: bool,
+    id: i64,
+    column_type: Option<&FieldType>,
+    full_load: bool,
+) -> Result<Option<ClusterStatsItem>, tidb_sqlexec::SqlExecError> {
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOnePanic");
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOneFail")
+        .is_some_and(|value| value.bool())
+    {
+        return Err("gofail ReadStatsForOne error".into());
+    }
+    read_item_from_storage(sctx, table_id, is_index, id, column_type, full_load)
+}
+
+/// The storage reads of [`read_stats_for_one_item`], which the async load
+/// (Go `storage.LoadNeededHistograms`) shares without syncload's failpoints.
+fn read_item_from_storage<C: tidb_stats_handle_util::StatsSessionContext + ?Sized>(
     sctx: &C,
     table_id: i64,
     is_index: bool,
@@ -389,6 +406,7 @@ pub fn update_stats_cache(
             UpdateError::Cancelled => {
                 SystemTableError::Snapshot("statistics update was cancelled".to_owned())
             }
+            UpdateError::Panicked => SystemTableError::Snapshot("panic in StatsCacheImpl.Update".to_owned()),
         })
 }
 

@@ -15,20 +15,31 @@
 //! `ToTiDBErr` over the GC safe-point check's failure: the SQL error keeps
 //! the client error's text, Go's local times included, under TiKV's 9006.
 
-use tidb_store_driver_error::driver_error::{to_tidb_driver_error, ConvertedDriverError};
-use tidb_txnkv::VisibilityError;
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 
+use tidb_store_driver_error::driver_error::{to_tidb_err, ConvertedDriverError};
+
+/// Go `ToTiDBErr` -> `ErrTxnAbortedByGC` (9006) with client-go's
+/// `TxnStartTSTime` / `TxnSafePointTime`: `oracle.GetTimeFromTS` of each
+/// timestamp, printed by `time.Time.String()` in the local zone.
 #[test]
 fn the_sql_error_carries_gos_local_times() {
+    // `AS OF TIMESTAMP '2000-01-01 00:00:00'` under a Pacific-time Go
+    // server, and that cluster's txn safe point.
     let (start_ts, safe_point) = (248_175_289_958_400_000, 469_896_279_291_330_560);
-    let error = VisibilityError::TxnAbortedByGc {
-        txn_start_ts: start_ts,
-        txn_safe_point: safe_point,
-    };
-    let expected = error.to_string();
-    let ConvertedDriverError::Terror(converted) =
-        to_tidb_driver_error(&error.into_storage_driver_error())
-    else {
+    let start_time = tidb_go_time_layout::go_unix_milli_string(946_713_600_000);
+    let safe_point_time = tidb_go_time_layout::go_unix_milli_string(1_792_512_051_740);
+    let expected = format!(
+        "GC life time is shorter than transaction duration, transaction start ts is {start_ts} ({start_time}), txn safe point is {safe_point} ({safe_point_time})"
+    );
+    let error = tikv_client::Error::TransactionAbortedByGc(tikv_client::error::TransactionAbortedByGcError {
+        transaction_start_timestamp: start_ts,
+        transaction_start_time: tikv_client::oracle::get_time_from_ts(start_ts),
+        transaction_safe_point: safe_point,
+        transaction_safe_point_time: tikv_client::oracle::get_time_from_ts(safe_point),
+    });
+    let ConvertedDriverError::Terror(converted) = to_tidb_err(&error) else {
         panic!("a GC-aborted read must use the TiKV error catalog")
     };
     assert_eq!(converted.code().value(), 9006);

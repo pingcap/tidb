@@ -99,7 +99,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         };
         let context = tikv_client::util::with_internal_source_type(
             &tikv_client::trace::TraceContext::new(),
-            tidb_txnkv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+            tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
         );
         let options = [
             tidb_sqlexec::exec_option_with_snapshot(snapshot),
@@ -187,7 +187,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// predicate evaluates row by row against the same columns.
     /// Go `ShowExec.fetchShowAffinity`: one row per table (`table` level) or
     /// partition (`partition` level) carrying an AFFINITY, with its PD group's
-    /// state from `affinity.GetAllGroupStates` -- NULL where PD holds no such
+    /// state from `affinity.GetGroupStates` -- NULL where PD holds no such
     /// group. The rows follow `ListTablesWithSpecialAttribute` over infoschema
     /// v2: schema name, then table id, both descending, each table the
     /// extractor admits by its lowercased name.
@@ -255,6 +255,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 }
             }
         }
+        // Go checks `mysql.AllPrivMask` on each table, as SHOW PLACEMENT does.
+        infos.retain(|info| {
+            self.has_any_scoped_privilege(&info.db, &info.table, tidb_privilege::all_priv_mask())
+        });
         // A stable sort keeps a table's partitions in definition order.
         infos.sort_by(|left, right| {
             right
@@ -263,7 +267,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 .then(right.table_id.cmp(&left.table_id))
         });
         crate::multi_keyspace::refuse_on_multi_keyspace_node("SHOW AFFINITY")?;
-        let states = tidb_domain_affinity::get_all_group_states().map_err(|error| {
+        // Query only the groups of the tables the SHOW filters and the
+        // privileges admit.
+        let group_ids: Vec<String> = infos.iter().map(|info| info.group_id.clone()).collect();
+        let states = tidb_domain_affinity::get_group_states(&group_ids).map_err(|error| {
             DriverError::Mysql(crate::MysqlError::unknown(error.to_string()))
         })?;
         let rows = infos

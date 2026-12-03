@@ -224,8 +224,8 @@ fn process_admin_batch_processlist_reads_target_statement_state() {
     let peer = registry.register(4, String::new(), String::new(), String::new(), None);
     let mem = Tracker::new(1, -1);
     let disk = Tracker::new(2, -1);
-    mem.consume(123);
-    disk.consume(456);
+    let _ = mem.consume(123);
+    let _ = disk.consume(456);
     peer.set_trackers(mem.clone(), disk.clone());
     registry.statement_started_with_digest(
         4,
@@ -256,8 +256,8 @@ fn process_admin_batch_processlist_reads_target_statement_state() {
     ]];
     assert_eq!(row_text(observer.run(sql)), expected);
     observer.run("SET time_zone='America/Los_Angeles'").unwrap();
-    mem.consume(-23);
-    disk.consume(-56);
+    let _ = mem.consume(-23);
+    let _ = disk.consume(-56);
     expected[0][1] = "100".into();
     expected[0][2] = "400".into();
     expected[0][3] = format!("12-31 16:00:00.123({ts})");
@@ -659,8 +659,8 @@ fn kill_of_another_users_connection_accepts_connection_admin() {
     assert_eq!(
         row_text(bob.run("SHOW GRANTS FOR 'bob'@'%'")),
         [
-            ["GRANT USAGE ON *.* TO 'bob'@'%'"],
-            ["GRANT CONNECTION_ADMIN ON *.* TO 'bob'@'%'"],
+            ["GRANT USAGE ON *.* TO `bob`@`%`"],
+            ["GRANT CONNECTION_ADMIN ON *.* TO `bob`@`%`"],
         ]
     );
 

@@ -13,5 +13,8 @@
 // limitations under the License.
 
 // Keep process-default checks separate from library tests that mutate globals.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 mod pkg_meta_model_package_anchors;
 mod resource_group_semantics;

@@ -101,7 +101,7 @@ impl<C: Columns + 'static> StreamAggExec<C> {
 
     /// Go `OpenSelf`: the executor opened over its already open child
     /// (Go's index join builds one over each task's reader).
-    pub fn open_self(&mut self) {
+    pub fn open_self(&mut self) -> Result<(), ExecError> {
         self.child_result = self.child.new_chunk();
         self.executed = false;
         self.is_child_return_empty = true;
@@ -115,7 +115,9 @@ impl<C: Columns + 'static> StreamAggExec<C> {
         if let Some(stmt_mem_tracker) = &self.stmt_mem_tracker {
             self.mem_tracker.attach_to(stmt_mem_tracker);
         }
-        self.mem_tracker.consume(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result);
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
+        self.mem_tracker.consume(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result)?;
+        Ok(())
     }
 
     fn consume_one_group(&mut self, chk: &mut Chunk) -> Result<(), ExecError> {
@@ -158,10 +160,14 @@ impl<C: Columns + 'static> StreamAggExec<C> {
         for (agg_func, partial_result) in self.agg_funcs.iter().zip(self.partial_results.iter_mut()) {
             all_mem_delta += agg_func.update_partial_result(&self.ctx, &rows, partial_result)?;
         }
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
         if all_mem_delta != 0 {
             self.pending_mem_delta += all_mem_delta;
             if self.pending_mem_delta >= STREAM_AGG_MEM_DELTA_FLUSH_THRESHOLD {
-                self.mem_tracker.consume(self.pending_mem_delta);
+                tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/executor/aggregate/streamAggMemDeltaFlushForTest",
+                );
+                self.mem_tracker.consume(self.pending_mem_delta)?;
                 self.pending_mem_delta = 0;
             }
         }
@@ -176,7 +182,8 @@ impl<C: Columns + 'static> StreamAggExec<C> {
 
         let m_size = self.child_result.memory_usage();
         let result = self.child.next(&mut self.child_result);
-        self.mem_tracker.consume(self.child_result.memory_usage() - m_size);
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
+        self.mem_tracker.consume(self.child_result.memory_usage() - m_size)?;
         result?;
 
         // No more data.
@@ -201,8 +208,11 @@ impl<C: Columns + 'static> StreamAggExec<C> {
             agg_func.append_final_result_2_chunk(&self.ctx, partial_result, chk)?;
             agg_func.reset_partial_result(partial_result);
         }
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
+        // Every partial result is reset: clear the pending delta and reset
+        // the memory to the baseline.
         self.pending_mem_delta = 0;
-        self.mem_tracker.replace_bytes_used(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result);
+        self.mem_tracker.replace_bytes_used(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result)?;
         if self.agg_funcs.is_empty() {
             chk.set_num_virtual_rows(chk.num_rows() + 1);
         }
@@ -216,9 +226,15 @@ impl<C: Columns + Send + 'static> Executor for StreamAggExec<C> {
     }
 
     fn open(&mut self) -> Result<(), ExecError> {
+        let mut injected = Ok(());
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/aggregate/mockStreamAggExecBaseExecutorOpenReturnedError", |value| {
+            if value.as_bool() == Some(true) {
+                injected = Err(ExecError::internal("mock StreamAggExec.baseExecutor.Open returned error"));
+            }
+        });
+        injected?;
         self.child.open()?;
-        self.open_self();
-        Ok(())
+        self.open_self()
     }
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
@@ -233,7 +249,7 @@ impl<C: Columns + Send + 'static> Executor for StreamAggExec<C> {
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
-        self.mem_tracker.consume(-self.child_result.memory_usage() - self.mem_usage_of_initial_partial_result);
+        self.mem_tracker.consume(-self.child_result.memory_usage() - self.mem_usage_of_initial_partial_result)?;
         self.mem_usage_of_initial_partial_result = 0;
         self.partial_results.clear();
         self.group_rows.clear();

@@ -14,10 +14,13 @@
 
 //! Behavioral tests retained from Go.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_ddl_build::cluster::{merge_continuous_key_ranges, KeyRangeMayExclude};
 use tidb_model::{PartitionDefinition, PartitionInfo};
 use tidb_goruntime::go_runtime::GoSharedSlice;
-use tidb_txnkv::{Key, KeyRange};
+use tidb_kv::{Key, KeyRange};
 
 // --- TestFindNextNonTouchedPartitionID (pkg/ddl/ddl_test.go:323) ---
 //
@@ -118,4 +121,48 @@ fn merge_continuous_key_ranges_drops_excluded_and_coalesces_rest() {
         output(&[range(1, 2, true), range(2, 3, false), range(3, 4, true)]),
         vec![(vec![2], vec![3])]
     );
+}
+
+#[test]
+fn drop_partition_checks_stored_definitions_when_partitioning_is_disabled() {
+    use tidb_ast::{CiString, PartitionType};
+    use tidb_ddl_build::partition_ddl::check_drop_table_partition;
+    use tidb_model::{go_runtime::GoShared, TableInfo};
+
+    let table = TableInfo {
+        partition: Some(GoShared::new(PartitionInfo {
+            enable: false,
+            partition_type: PartitionType::RANGE,
+            definitions: ["P0", "P1"]
+                .into_iter()
+                .map(|name| PartitionDefinition {
+                    name: CiString::new(name),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let names = ["p0".to_owned(), "p1".to_owned()];
+    assert!(check_drop_table_partition(&table, &names[..1]).is_ok());
+    assert_eq!(
+        check_drop_table_partition(&table, &names).unwrap_err().code,
+        1508
+    );
+}
+
+#[test]
+fn inherited_placement_keeps_the_schema_policy_reference() {
+    use tidb_ddl_build::table_info_build::inherit_database_placement;
+    use tidb_model::{GoShared, PolicyRefInfo, TableInfo};
+
+    let policy = GoShared::new(PolicyRefInfo::default());
+    let mut table = TableInfo::default();
+    inherit_database_placement(&mut table, Some(&policy));
+    let inherited = table.placement_policy_ref.as_ref().unwrap();
+    assert!(inherited.ptr_eq(&policy));
+    policy.write().id = 42;
+    assert_eq!(inherited.read().id, 42);
 }

@@ -391,7 +391,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 vec![
                     // The text carries a byte that is not UTF-8 as its
                     // `raw_bytes` escape; Go's string holds the byte.
-                    Datum::Bytes(tidb_hack::raw_bytes::str_to_bytes(&record.sql).into_owned()),
+                    Datum::Bytes(tidb_hack::raw_bytes::string_into_bytes(record.sql)),
                     Datum::new_time(
                         Time::new(
                             core_time_from_datetime(start),
@@ -1581,7 +1581,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     fn reload_expr_pushdown_blacklist(&mut self) -> Result<(), DriverError> {
         let rows =
             // Go `LoadExprPushdownBlacklist`'s `kv.InternalTxnSysVar`.
-            self.exec_restricted_sql(tidb_txnkv::INTERNAL_TXN_SYS_VAR, "SELECT name, store_type FROM mysql.expr_pushdown_blacklist")?;
+            self.exec_restricted_sql(tidb_kv::INTERNAL_TXN_SYS_VAR, "SELECT name, store_type FROM mysql.expr_pushdown_blacklist")?;
         let mut loaded = crate::ExprPushDownBlacklist::new();
         for row in rows {
             let Some(name) = row
@@ -1609,7 +1609,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// the set as written.
     fn reload_opt_rule_blacklist(&mut self) -> Result<(), DriverError> {
         // Go `LoadOptRuleBlacklist`'s `kv.InternalTxnPrivilege`.
-        let rows = self.exec_restricted_sql(tidb_txnkv::INTERNAL_TXN_PRIVILEGE, "SELECT name FROM mysql.opt_rule_blacklist")?;
+        let rows = self.exec_restricted_sql(tidb_kv::INTERNAL_TXN_PRIVILEGE, "SELECT name FROM mysql.opt_rule_blacklist")?;
         let mut loaded = std::collections::HashSet::new();
         for row in rows {
             if let Some(name) = row

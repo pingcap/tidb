@@ -887,7 +887,9 @@ fn json_comparison_stays_above_the_mpp_reader_as_go() {
             "Selection_9 1.00 root  eq(test.t1.j, cast(cast(\"null\", json BINARY), json BINARY))",
             "└─TableReader_8 1.00 root  MppVersion: 3, data:ExchangeSender_7",
             "  └─ExchangeSender_7 1.00 mpp[tiflash]  ExchangeType: PassThrough",
-            "    └─TableFullScan_6 1.00 mpp[tiflash] table:t1 keep order:false, stats:partial[j:unInitialized]",
+            // Go master #69726: Selectivity skips the JSON column, so no
+            // `stats:partial[j:unInitialized]` (Go master testkit probe).
+            "    └─TableFullScan_6 1.00 mpp[tiflash] table:t1 keep order:false",
         ]
     );
     assert_eq!(text(&mut session, "show warnings"), [refused, refused]);
@@ -1200,7 +1202,6 @@ fn test_tiflash_partition_table_broadcast_join() {
 #[test]
 fn test_mpp_table_reader_cache_for_single_sql() {
     use std::sync::atomic::{AtomicI32, Ordering};
-    use tidb_planner_core_operator_physicalop::fragment::mock;
     let (stack, mut session) = tiflash_session(1, 2206);
     rows(&mut session, "create table t(a int, b int, primary key(a))");
     rows(&mut session, "alter table t set tiflash replica 1");
@@ -1251,12 +1252,18 @@ fn test_mpp_table_reader_cache_for_single_sql() {
     let hit_num = Arc::new(AtomicI32::new(0));
     let miss_num = Arc::new(AtomicI32::new(0));
     let (hit, miss) = (Arc::clone(&hit_num), Arc::clone(&miss_num));
-    mock::set_mpp_task_generator_table_reader_cache_hit(Some(Arc::new(move || {
-        hit.fetch_add(1, Ordering::SeqCst);
-    })));
-    mock::set_mpp_task_generator_table_reader_cache_miss(Some(Arc::new(move || {
-        miss.fetch_add(1, Ordering::SeqCst);
-    })));
+    let _hit = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/planner/core/operator/physicalop/mppTaskGeneratorTableReaderCacheHit",
+        move |_| {
+            hit.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    let _miss = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/planner/core/operator/physicalop/mppTaskGeneratorTableReaderCacheMiss",
+        move |_| {
+            miss.fetch_add(1, Ordering::SeqCst);
+        },
+    );
     for (sql, expect_hit_num, expect_miss_num) in test_cases {
         hit_num.store(0, Ordering::SeqCst);
         miss_num.store(0, Ordering::SeqCst);
@@ -1267,8 +1274,6 @@ fn test_mpp_table_reader_cache_for_single_sql() {
             "{sql}"
         );
     }
-    mock::set_mpp_task_generator_table_reader_cache_hit(None);
-    mock::set_mpp_task_generator_table_reader_cache_miss(None);
 }
 
 /// Go `TestTiflashSupportStaleRead`.
@@ -1810,7 +1815,7 @@ fn test_mpp_bcj_model_one_tiflash() {
 #[test]
 fn test_mpp_version_error() {
     let (_stack, mut session) = dispatch_retry_table(2195);
-    let newest = tidb_txnkv::MppVersion::NEWEST.as_i64();
+    let newest = tidb_kv::MppVersion::NEWEST.as_i64();
     tidb_failpoint::enable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/MppVersionError", &format!("return({})", newest + 1)).unwrap();
     query_error(&mut session, "select count(*) from t group by b");
     tidb_failpoint::disable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/MppVersionError");

@@ -282,6 +282,36 @@ fn test_adjust_sample_rate_note() {
     );
 }
 
+/// Go `getApproximateTableCountFromStorage`'s `calcSampleRateByStorageCount`
+/// (under its own package's path): PD answers, and its row count (one region,
+/// so `count(*)`) is far ahead of the empty `stats_meta` (`statsCountFarBehindPD`).
+#[test]
+fn calc_sample_rate_by_storage_count_makes_pd_answer() {
+    let (stack, _users, mut session) = stack_and_session(410);
+    for table in ["no_pd", "with_pd"] {
+        rows(&mut session, &format!("create table {table}(a int)"));
+    }
+    drain_stats_ddl_events(&stack.factory, &mut session);
+    for table in ["no_pd", "with_pd"] {
+        rows(&mut session, &format!("insert into {table} values (1), (2), (3)"));
+    }
+    session.update_stats_cache().expect("statsHandle.Update");
+    rows(&mut session, "analyze table no_pd");
+    assert_eq!(
+        joined(displayed(rows(&mut session, "show warnings"))),
+        ["Note 1105 Analyze use auto adjusted sample rate 1.000000 for table test.no_pd, reason to use this rate is \"TiDB assumes that the table is empty and cannot get row count from PD, use sample-rate=1\""]
+    );
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/internal/pdhelper/calcSampleRateByStorageCount",
+        "return(1)",
+    );
+    rows(&mut session, "analyze table with_pd");
+    assert_eq!(
+        joined(displayed(rows(&mut session, "show warnings"))),
+        ["Note 1105 Analyze use auto adjusted sample rate 1.000000 for table test.with_pd, reason to use this rate is \"Row count in stats_meta is much smaller compared with the row count got by PD, use min(1, 150000/3) as the sample-rate=1\""]
+    );
+}
+
 /// Go `TestIssue20874`.
 #[test]
 fn test_issue_20874() {
@@ -764,4 +794,135 @@ fn special_index_ndv_has_its_own_analyze_job() {
             "analyze ndv for index c"
         ]
     );
+}
+
+/// Go `TestAutoAnalyzeAwareGlobalVariableChange`: auto analyze follows
+/// `@@global.tidb_enable_analyze_snapshot`, reading at the snapshot it was
+/// built at (`injectAnalyzeSnapshot`) and keeping the count / modify count
+/// changes made while it ran (`injectBaseCount`, `injectBaseModifyCount`).
+#[test]
+fn test_auto_analyze_aware_global_variable_change() {
+    let (stack, _users, mut tk) = stack_and_session(2993);
+    assert_eq!(displayed(rows(&mut tk, "select @@global.tidb_enable_analyze_snapshot")), [["0"]]);
+    // We want to test that HandleAutoAnalyze is aware of setting @@global.tidb_enable_analyze_snapshot to 1 and reads data from snapshot.
+    rows(&mut tk, "set @@global.tidb_enable_analyze_snapshot = 1");
+    rows(&mut tk, "set @@global.tidb_analyze_version = 2");
+    rows(&mut tk, "create table t(a int)");
+    trigger_predicate_columns_collection(&stack, &mut tk, "t", &["a"]);
+    drain_stats_ddl_events(&stack.factory, &mut tk);
+    let tid = table_id_of(&mut tk, "t");
+    rows(&mut tk, "insert into t values(1),(2),(3)");
+    rows(&mut tk, "flush stats_delta *.*");
+    tk.update_stats_cache().expect("statsHandle.Update");
+    rows(&mut tk, "analyze table t");
+    let meta = format!("select count, modify_count from mysql.stats_meta where table_id = {tid}");
+    assert_eq!(displayed(rows(&mut tk, &meta)), [["3", "0"]]);
+
+    let original_min_cnt = tidb_stats::AUTO_ANALYZE_MIN_CNT.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let original_ratio = displayed(rows(&mut tk, "select @@global.tidb_auto_analyze_ratio"))[0][0].clone();
+    rows(&mut tk, "set global tidb_auto_analyze_ratio = 0.001");
+
+    rows(&mut tk, "begin");
+    let start_ts = displayed(rows(&mut tk, "select @@tidb_current_ts"))[0][0].clone();
+    rows(&mut tk, "commit");
+    rows(&mut tk, "insert into t values(4),(5),(6)");
+    rows(&mut tk, "flush stats_delta *.*");
+    tk.update_stats_cache().expect("statsHandle.Update");
+
+    // Simulate that the analyze would start before and finish after the second insert.
+    {
+        let _snapshot = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/injectAnalyzeSnapshot",
+            &format!("return({start_ts})"),
+        );
+        let _count = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/injectBaseCount", "return(3)");
+        let _modify =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/injectBaseModifyCount", "return(0)");
+        let refresher = stack.factory.auto_analyze_refresher(Duration::ZERO);
+        stack.factory.handle_auto_analyze_tick(true, Duration::ZERO);
+        refresher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wait_auto_analyze_finished_for_test();
+        // Check the count / modify_count changes during the analyze are not lost.
+        assert_eq!(displayed(rows(&mut tk, &meta)), [["6", "3"]]);
+        // Check the histogram is correct for the snapshot analyze.
+        assert_eq!(
+            displayed(rows(&mut tk, &format!("select distinct_count from mysql.stats_histograms where table_id = {tid}"))),
+            [["3"]]
+        );
+    }
+    tidb_stats::AUTO_ANALYZE_MIN_CNT.store(original_min_cnt, std::sync::atomic::Ordering::SeqCst);
+    rows(&mut tk, &format!("set global tidb_auto_analyze_ratio = {original_ratio}"));
+}
+
+/// Go `pkg/executor/analyze_test.go` `TestAnalyzeBuildsRequest`: the
+/// full-sampling request (`analyzeColumnsRequestBuilt`) is one unordered
+/// request at `tidb_analyze_distsql_scan_concurrency`, batched by
+/// `tidb_analyze_store_batch_size` (not `tidb_store_batch_size`), and covers
+/// both halves of an unsigned handle.
+#[test]
+fn test_analyze_builds_request() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let (_stack, _users, mut session) = stack_and_session(409);
+    assert_eq!(displayed(rows(&mut session, "select @@tidb_analyze_store_batch_size")), [["4"]]);
+    rows(&mut session, "set @@tidb_analyze_store_batch_size = 9");
+    assert_eq!(displayed(rows(&mut session, "select @@tidb_analyze_store_batch_size")), [["8"]]);
+    rows(&mut session, "set @@tidb_analyze_store_batch_size = 4");
+
+    let request_count = Arc::new(AtomicI64::new(0));
+    let last_request = Arc::new(std::sync::Mutex::new(None::<tidb_kv::KvRequestMetadata>));
+    let (count, last) = (Arc::clone(&request_count), Arc::clone(&last_request));
+    let _built = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/executor/analyzeColumnsRequestBuilt",
+        move |arg| {
+            let request = arg.downcast_mut::<tidb_kv::KvRequestMetadata>().expect("the built request");
+            *last.lock().unwrap() = Some(request.clone());
+            count.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+
+    rows(&mut session, "set @@tidb_analyze_distsql_scan_concurrency = 6");
+    rows(&mut session, "set @@tidb_store_batch_size = 8");
+    rows(&mut session, "create table tu(a bigint unsigned primary key)");
+    rows(&mut session, "insert into tu values (9223372036854775807), (9223372036854775808)");
+    rows(&mut session, "analyze table tu with 1 samplerate, 0 topn, 2 buckets");
+    assert_eq!(request_count.load(Ordering::SeqCst), 1);
+    {
+        let request = last_request.lock().unwrap();
+        let request = request.as_ref().expect("a request");
+        assert!(!request.keep_order);
+        assert!(request.allow_batch_task_data_merge);
+        assert!(request.execute_batch_tasks_serially);
+        assert_eq!(request.concurrency, 6);
+        assert_eq!(request.store_batch_size, 4);
+    }
+    let bounds: std::collections::HashSet<String> = displayed(rows(
+        &mut session,
+        "show stats_buckets where db_name = 'test' and table_name = 'tu' and column_name = 'a' and is_index = 0",
+    ))
+    .into_iter()
+    .flat_map(|row| [row[8].clone(), row[9].clone()])
+    .collect();
+    assert!(bounds.contains("9223372036854775807"), "{bounds:?}");
+    assert!(bounds.contains("9223372036854775808"), "{bounds:?}");
+
+    // An empty unsigned half must not stop the request before its signed
+    // range. Zero disables Analyze store batching without changing the
+    // generic setting.
+    rows(&mut session, "set @@tidb_analyze_store_batch_size = 0");
+    rows(&mut session, "truncate table tu");
+    rows(&mut session, "insert into tu values (1)");
+    rows(&mut session, "analyze table tu with 1 samplerate, 0 topn, 2 buckets");
+    assert_eq!(request_count.load(Ordering::SeqCst), 2);
+    {
+        let request = last_request.lock().unwrap();
+        let request = request.as_ref().expect("a request");
+        assert!(!request.allow_batch_task_data_merge);
+        assert!(!request.execute_batch_tasks_serially);
+        assert_eq!(request.store_batch_size, 0);
+    }
+    let meta = displayed(rows(&mut session, "show stats_meta where db_name = 'test' and table_name = 'tu'"));
+    assert_eq!(meta.len(), 1);
+    assert_eq!(meta[0][5], "1");
 }

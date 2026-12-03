@@ -18,6 +18,9 @@
 //! `NewStructure(txn, nil, prefix)`; here those are [`TxStructure::new`] and
 //! [`TxStructure::read_only`] over one [`MemoryTransaction`].
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_structure::{HashPair, StructureError, TxStructure};
 use tidb_meta::transaction::MemoryTransaction;
 use tidb_meta::MetaError;

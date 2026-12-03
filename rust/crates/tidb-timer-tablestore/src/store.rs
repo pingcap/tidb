@@ -186,7 +186,7 @@ pub fn execute_sql(
         INTERNAL_TIMER,
     );
     let arguments = args.iter().map(sql_argument).collect::<Vec<_>>();
-    tidb_sqlexec::execute_sql(&ctx, exec, sql, &arguments)
+    tidb_sqlexec::exec_sql(&ctx, exec, sql, &arguments)
         .map_err(|error| TimerError::message(error.to_string()))?
         .into_iter()
         .map(result_row)

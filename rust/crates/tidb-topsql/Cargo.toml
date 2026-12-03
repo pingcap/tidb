@@ -12,6 +12,9 @@ workspace = true
 
 [dependencies]
 tidb-cpuprofile = { path = "../tidb-cpuprofile" }
+tidb-failpoint = { path = "../tidb-failpoint" }
+tidb-log = { path = "../tidb-log" }
+tidb-logutil = { path = "../tidb-logutil" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-plancodec = { path = "../tidb-plancodec" }
 tidb-proto = { path = "../tidb-proto" }
@@ -19,3 +22,6 @@ tidb-topsql-collector = { path = "../tidb-topsql-collector" }
 tidb-topsql-reporter = { path = "../tidb-topsql-reporter" }
 tidb-topsql-state = { path = "../tidb-topsql-state" }
 tidb-topsql-stmtstats = { path = "../tidb-topsql-stmtstats" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

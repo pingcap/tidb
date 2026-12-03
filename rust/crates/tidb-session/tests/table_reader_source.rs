@@ -415,20 +415,19 @@ fn an_index_join_reads_a_partitioned_inner_table_per_task() {
     tk.must_exec("rollback");
 }
 
-/// Go `buildRespForGroupedRanges` assigns `e.kvRanges` on each call, so a
-/// keep-order read of an unsigned handle whose ranges straddle the int64
-/// boundary keeps only the second part's KV ranges, and the union scan over
-/// it never reads the buffered row in the first part (`2`); Go's rows
-/// (gorun).
+/// A keep-order read of an unsigned handle whose ranges straddle the int64
+/// boundary keeps both parts' KV ranges (Go master 96f2b0da322), so the union
+/// scan reads the buffered row in the first part (`2`) too; Go master's rows
+/// (gorun-master).
 #[test]
-fn a_union_scan_reads_the_buffer_over_the_last_part_of_an_unsigned_handles_ranges() {
+fn a_union_scan_reads_the_buffer_over_both_parts_of_an_unsigned_handles_ranges() {
     let mut tk = TestKit::new();
     tk.must_exec("create table tu (a bigint unsigned primary key clustered)");
     tk.must_exec("insert into tu values (1),(18446744073709551000)");
     tk.must_exec("begin");
     tk.must_exec("insert into tu values (2),(18446744073709551001)");
     tk.must_query("select a from tu where a > 0 order by a")
-        .check(["1", "18446744073709551000", "18446744073709551001"]);
+        .check(["1", "2", "18446744073709551000", "18446744073709551001"]);
     tk.must_exec("rollback");
 }
 /// A union scan over a reader of grouped ranges (Go
@@ -551,4 +550,34 @@ fn a_cached_index_scan_over_a_pruned_index_prefix_rebuilds_its_ranges() {
         tk.must_query("execute s using @x").check(second);
         tk.must_query("select @@last_plan_from_cache").check(["1"]);
     }
+}
+
+/// Go master 96f2b0da322 (`executor/union_scan.test`, issue 72432): a table
+/// scan of an unsigned clustered handle is split at the int64 boundary, and
+/// the transaction's own rows on both sides of it are read in handle order.
+#[test]
+fn union_scan_reads_both_parts_of_an_unsigned_clustered_handle() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("CREATE TABLE repro_union_scan_hint (id BIGINT UNSIGNED NOT NULL, tenant VARCHAR(128) NOT NULL, payload VARCHAR(128) DEFAULT NULL, PRIMARY KEY (id) /*T![clustered_index] CLUSTERED */, KEY idx_tenant (tenant))");
+    tk.must_exec("BEGIN");
+    tk.must_exec("INSERT INTO repro_union_scan_hint (id, tenant, payload) VALUES (9, 'csong', 'uncommitted')");
+    tk.must_query("SELECT * FROM repro_union_scan_hint WHERE tenant = 'csong' ORDER BY id").check(["9 csong uncommitted"]);
+    tk.must_query("SELECT /*+ USE_INDEX(repro_union_scan_hint) */ * FROM repro_union_scan_hint WHERE tenant = 'csong' ORDER BY id")
+        .check(["9 csong uncommitted"]);
+    tk.must_exec("INSERT INTO repro_union_scan_hint (id, tenant, payload) VALUES (9223372036854775807, 'csong', 'uncommitted'), (9223372036854775808, 'csong', 'uncommitted'), (18446744073709551615, 'csong', 'uncommitted')");
+    tk.must_query("SELECT /*+ USE_INDEX(repro_union_scan_hint) */ * FROM repro_union_scan_hint WHERE tenant = 'csong' ORDER BY id ASC").check([
+        "9 csong uncommitted",
+        "9223372036854775807 csong uncommitted",
+        "9223372036854775808 csong uncommitted",
+        "18446744073709551615 csong uncommitted",
+    ]);
+    tk.must_query("SELECT /*+ USE_INDEX(repro_union_scan_hint) */ * FROM repro_union_scan_hint WHERE tenant = 'csong' ORDER BY id DESC").check([
+        "18446744073709551615 csong uncommitted",
+        "9223372036854775808 csong uncommitted",
+        "9223372036854775807 csong uncommitted",
+        "9 csong uncommitted",
+    ]);
+    tk.must_exec("ROLLBACK");
+    tk.must_exec("DROP TABLE repro_union_scan_hint");
 }

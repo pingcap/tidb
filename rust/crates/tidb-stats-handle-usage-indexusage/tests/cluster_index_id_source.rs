@@ -14,6 +14,9 @@
 
 //! Source-backed tests for clustered-index ID selection.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_stats_handle_usage_indexusage::cluster_index_id::{cluster_index_id, ClusterIndexTableInfo, IndexInfo};
 
 #[test]

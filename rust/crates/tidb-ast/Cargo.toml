@@ -16,7 +16,9 @@ path = "tests/all.rs"
 workspace = true
 
 [dependencies]
+smol_str = { version = "0.3.7", default-features = false }
 tidb-go-url = { path = "../tidb-go-url" }
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-parser-format = { path = "../tidb-parser-format" }
 tidb-parser-opcode = { path = "../tidb-parser-opcode" }
@@ -30,6 +32,8 @@ tidb-lexer = { path = "../tidb-lexer" }
 tidb-mysql = { path = "../tidb-mysql" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 serde_json.workspace = true
 # `pkg/parser/ast`'s own Go tests live in external package `ast_test` and
 # import `github.com/pingcap/tidb/pkg/parser` to drive their Restore tests;

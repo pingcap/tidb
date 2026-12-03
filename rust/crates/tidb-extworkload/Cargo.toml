@@ -20,4 +20,5 @@ tidb-logutil = { path = "../tidb-logutil" }
 tidb-metrics = { path = "../tidb-metrics" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tokio-stream = { workspace = true, features = ["net"] }

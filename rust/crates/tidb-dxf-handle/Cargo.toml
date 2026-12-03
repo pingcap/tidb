@@ -17,7 +17,7 @@ failpoints = ["tidb-failpoint/failpoints"]
 [dependencies]
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-meta = { path = "../tidb-meta" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 tidb-owner = { path = "../tidb-owner" }
 chrono.workspace = true
@@ -43,4 +43,5 @@ tidb-objstore-recording = { path = "../tidb-objstore-recording" }
 tidb-sem-compat = { path = "../tidb-sem-compat" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-sem = { path = "../tidb-sem" }

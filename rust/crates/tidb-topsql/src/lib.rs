@@ -19,6 +19,10 @@
 //! parent labels ([`tidb_cpuprofile::labels::goroutine_labels`]) and set the
 //! result on the running thread.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::{Arc, LazyLock, RwLock};
 
 use tidb_cpuprofile::labels::{set_goroutine_labels, LabelSet};
@@ -160,6 +164,24 @@ pub fn attach_and_register_sql_info(
         set_goroutine_labels(Some(Arc::clone(&ctx)));
     }
     link_sql_text_with_digest(sql_digest.as_bytes(), normalized_sql, is_internal);
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/util/topsql/mockHighLoadForEachSQL", |val| {
+        // In integration test, some SQL run very fast that Top SQL pprof profile unable to sample data of those SQL,
+        // So need mock some high cpu load to make sure pprof profile successfully samples the data of those SQL.
+        // Attention: Top SQL pprof profile unable to sample data of those SQL which run very fast, this behavior is expected.
+        // The integration test was just want to make sure each type of SQL will be set goroutine labels and and can be collected.
+        if val.bool() {
+            let sql_prefixes = [
+                "insert", "update", "delete", "load", "replace", "select", "begin", "commit", "analyze", "explain",
+                "trace", "create", "set global",
+            ];
+            if mock_high_cpu_load(normalized_sql, &sql_prefixes, 1) {
+                tidb_logutil::bg_logger().info(
+                    "attach SQL info",
+                    &[tidb_log::Field::new("sql", tidb_log::Value::Str(normalized_sql.to_owned()))],
+                );
+            }
+        }
+    });
     Some(ctx)
 }
 
@@ -178,6 +200,12 @@ pub fn attach_sql_and_plan_info(
     if top_sql_enabled() {
         set_goroutine_labels(Some(Arc::clone(&ctx)));
     }
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/util/topsql/mockHighLoadForEachPlan", |val| {
+        // Work like mockHighLoadForEachSQL failpoint.
+        if val.bool() && mock_high_cpu_load("", &[""], 1) {
+            tidb_logutil::bg_logger().info("attach SQL info", &[]);
+        }
+    });
     Some(ctx)
 }
 

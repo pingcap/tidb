@@ -14,6 +14,10 @@
 
 //! Go `pkg/domain/infosync`: the PD-facing label, resource-manager, affinity
 //! and TiFlash replica clients.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub mod infosync_errors;
 pub mod info_syncer;
 pub mod pd_http;

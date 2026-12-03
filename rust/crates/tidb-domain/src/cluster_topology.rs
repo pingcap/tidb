@@ -19,7 +19,8 @@ use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use tidb_domain_serverinfo::serverinfo_syncer::{join_host_port, Syncer};
+use tidb_domain_serverinfo::serverinfo_syncer::Syncer;
+use tidb_go_net::join_host_port_number;
 use serde::Deserialize;
 
 /// Go infoschema.ServerInfo, before SQL datum conversion.
@@ -161,12 +162,38 @@ impl ClusterTopology {
     /// Go `infoschema.GetStoreServerInfo`: the TiKV and TiFlash stores PD
     /// lists. A node without PD discovery has no store to ask.
     pub fn get_store_server_info(&self) -> Result<Vec<ClusterServer>, String> {
-        let Some(discovery) = &self.discovery else {
-            return Err("pd unavailable".to_owned());
-        };
-        let mut servers: Vec<_> = discovery.stores()?.into_iter().map(|store| store.server).collect();
-        resolve_servers(&mut servers)?;
-        Ok(servers)
+        self.store_server_info().unwrap_or_else(|| Err("pd unavailable".to_owned()))
+    }
+
+    /// Go `GetStoreServerInfo`, or None when there is no PD to ask (an
+    /// embedded node, whose cluster tables list no store).
+    fn store_server_info(&self) -> Option<Result<Vec<ClusterServer>, String>> {
+        if let Some(mocked) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/mockStoreServerInfo")
+            .map(|value| value.string())
+            .filter(|mocked| !mocked.is_empty())
+        {
+            return Some(Ok(mocked
+                .split(';')
+                .map(|server| {
+                    let parts: Vec<&str> = server.split(',').collect();
+                    ClusterServer {
+                        server_type: parts[0].to_owned(),
+                        address: parts[1].to_owned(),
+                        status_address: parts[2].to_owned(),
+                        version: parts[3].to_owned(),
+                        git_hash: parts[4].to_owned(),
+                        start_timestamp: 0,
+                        ..ClusterServer::default()
+                    }
+                })
+                .collect()));
+        }
+        let discovery = self.discovery.as_ref()?;
+        Some(discovery.stores().and_then(|stores| {
+            let mut servers: Vec<_> = stores.into_iter().map(|store| store.server).collect();
+            resolve_servers(&mut servers)?;
+            Ok(servers)
+        }))
     }
 
     /// Go GetClusterServerInfo retriever ordering and fail-on-retriever-error contract.
@@ -190,8 +217,8 @@ impl ClusterTopology {
             };
             servers.push(ClusterServer {
                 server_type: "tidb".into(),
-                address: join_host_port(&info.ip, info.port),
-                status_address: join_host_port(&info.ip, info.status_port),
+                address: join_host_port_number(&info.ip, info.port),
+                status_address: join_host_port_number(&info.ip, info.status_port),
                 version,
                 git_hash: info.version_info.git_hash,
                 start_timestamp: info.start_timestamp,
@@ -206,13 +233,9 @@ impl ClusterTopology {
             let mut nodes = discovery.pd_servers(warnings)?;
             resolve_servers(&mut nodes)?;
             servers.extend(nodes);
-            let mut nodes: Vec<_> = discovery
-                .stores()?
-                .into_iter()
-                .map(|store| store.server)
-                .collect();
-            resolve_servers(&mut nodes)?;
-            servers.extend(nodes);
+        }
+        if let Some(stores) = self.store_server_info() {
+            servers.extend(stores?);
         }
         let proxy_start = servers.len();
         for (key, value) in self.syncer.topology_entries("/topology/tiproxy")? {

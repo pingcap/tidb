@@ -8,6 +8,8 @@ repository.workspace = true
 description = "Go pkg/meta/autoid for the TiDB Rust rewrite: the auto id allocator below pkg/table."
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
+tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-variable = { path = "../tidb-variable" }
@@ -22,11 +24,13 @@ tidb-pd-client = { path = "../tidb-pd-client" }
 tikv-client.workspace = true
 tonic.workspace = true
 tokio = { workspace = true }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-execdetails = { path = "../tidb-execdetails" }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tokio-stream = { workspace = true, features = ["net"] }

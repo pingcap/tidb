@@ -111,14 +111,14 @@ fn switch_mdl<S: StoreClient>(
     }
     tidb_vardef::set_enable_mdl(enable);
     let mut storage = MetaTxnStorage::new(opener, timeout);
-    let context = tidb_txnkv::RunInNewTxnContext {
-        request_source: Some(tidb_txnkv::RequestSource {
+    let context = tidb_kv::RunInNewTxnContext {
+        request_source: Some(tidb_kv::RequestSource {
             internal: true,
-            source_type: tidb_txnkv::INTERNAL_TXN_DDL.to_owned(),
+            source_type: tidb_kv::INTERNAL_TXN_DDL.to_owned(),
             explicit_source_type: String::new(),
         }),
     };
-    let written = tidb_txnkv::run_in_new_txn(&context, &mut storage, true, |transaction| {
+    let written = tidb_kv::run_in_new_txn(&context, &mut storage, true, |transaction| {
         let mutator = Mutator::new(&mut *transaction);
         let old_enable = mutator.get_metadata_lock().map_err(MetaTxnError::from)?.unwrap_or(false);
         if old_enable != enable {

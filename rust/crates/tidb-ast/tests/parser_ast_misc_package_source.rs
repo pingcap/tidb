@@ -109,7 +109,7 @@ fn star_select() -> SelectStmt {
         is_in_braces: false,
         with_before_braces: false,
         with: None,
-        hints: Vec::new(),
+        hints: Default::default(),
         priority: Default::default(),
         sql_small_result: false,
         sql_big_result: false,
@@ -648,79 +648,79 @@ fn table_optimizer_hint_restore() {
         ),
         // Table-list join/aggregate pushdown hints.
         (
-            hint("TIDB_SMJ", HintKind::Tables { qb_name: None, tables: vec![table("t1")] }),
+            hint("TIDB_SMJ", HintKind::Tables { qb_name: None, tables: vec![table("t1")].into() }),
             "TIDB_SMJ(`t1`)",
         ),
         (
-            hint("TIDB_SMJ", HintKind::Tables { qb_name: None, tables: vec![table("t1")] }),
+            hint("TIDB_SMJ", HintKind::Tables { qb_name: None, tables: vec![table("t1")].into() }),
             "TIDB_SMJ(`t1`)",
         ),
         (
-            hint("TIDB_SMJ", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")] }),
+            hint("TIDB_SMJ", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
             "TIDB_SMJ(`t1`, `t2`)",
         ),
         (
-            hint("TIDB_SMJ", qb_of(HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")] }, "sel1")),
+            hint("TIDB_SMJ", qb_of(HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }, "sel1")),
             "TIDB_SMJ(@`sel1` `t1`, `t2`)",
         ),
         (
-            hint("TIDB_SMJ", HintKind::Tables { qb_name: None, tables: vec![table_qb("t1", "sel1"), table_qb("t2", "sel2")] }),
+            hint("TIDB_SMJ", HintKind::Tables { qb_name: None, tables: vec![table_qb("t1", "sel1"), table_qb("t2", "sel2")].into() }),
             "TIDB_SMJ(`t1`@`sel1`, `t2`@`sel2`)",
         ),
         (
-            hint("TIDB_INLJ", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")] }),
+            hint("TIDB_INLJ", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
             "TIDB_INLJ(`t1`, `t2`)",
         ),
         (
-            hint("TIDB_INLJ", qb_of(HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")] }, "sel1")),
+            hint("TIDB_INLJ", qb_of(HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }, "sel1")),
             "TIDB_INLJ(@`sel1` `t1`, `t2`)",
         ),
         (
-            hint("TIDB_INLJ", HintKind::Tables { qb_name: None, tables: vec![table_qb("t1", "sel1"), table_qb("t2", "sel2")] }),
+            hint("TIDB_INLJ", HintKind::Tables { qb_name: None, tables: vec![table_qb("t1", "sel1"), table_qb("t2", "sel2")].into() }),
             "TIDB_INLJ(`t1`@`sel1`, `t2`@`sel2`)",
         ),
         (
-            hint("TIDB_HJ", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")] }),
+            hint("TIDB_HJ", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
             "TIDB_HJ(`t1`, `t2`)",
         ),
         (
-            hint("TIDB_HJ", qb_of(HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")] }, "sel1")),
+            hint("TIDB_HJ", qb_of(HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }, "sel1")),
             "TIDB_HJ(@`sel1` `t1`, `t2`)",
         ),
         (
-            hint("TIDB_HJ", HintKind::Tables { qb_name: None, tables: vec![table_qb("t1", "sel1"), table_qb("t2", "sel2")] }),
+            hint("TIDB_HJ", HintKind::Tables { qb_name: None, tables: vec![table_qb("t1", "sel1"), table_qb("t2", "sel2")].into() }),
             "TIDB_HJ(`t1`@`sel1`, `t2`@`sel2`)",
         ),
         (
-            hint("MERGE_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")] }),
+            hint("MERGE_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
             "MERGE_JOIN(`t1`, `t2`)",
         ),
         (
-            hint("BROADCAST_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")] }),
+            hint("BROADCAST_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
             "BROADCAST_JOIN(`t1`, `t2`)",
         ),
         (
-            hint("INL_HASH_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")] }),
+            hint("INL_HASH_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
             "INL_HASH_JOIN(`t1`, `t2`)",
         ),
         (
-            hint("INL_MERGE_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")] }),
+            hint("INL_MERGE_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
             "INL_MERGE_JOIN(`t1`, `t2`)",
         ),
         (
-            hint("INL_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")] }),
+            hint("INL_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
             "INL_JOIN(`t1`, `t2`)",
         ),
         (
-            hint("HASH_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")] }),
+            hint("HASH_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
             "HASH_JOIN(`t1`, `t2`)",
         ),
         (
-            hint("HASH_JOIN_BUILD", HintKind::Tables { qb_name: None, tables: vec![table("t1")] }),
+            hint("HASH_JOIN_BUILD", HintKind::Tables { qb_name: None, tables: vec![table("t1")].into() }),
             "HASH_JOIN_BUILD(`t1`)",
         ),
         (
-            hint("HASH_JOIN_PROBE", HintKind::Tables { qb_name: None, tables: vec![table("t1")] }),
+            hint("HASH_JOIN_PROBE", HintKind::Tables { qb_name: None, tables: vec![table("t1")].into() }),
             "HASH_JOIN_PROBE(`t1`)",
         ),
         (
@@ -1315,6 +1315,19 @@ fn redact_url() {
     for (input, want) in cases {
         assert_eq!(tidb_ast::redact_url(input), want, "input {input}");
     }
+}
+
+/// Go `forceRedactURL` (enabled by the importinto realtikv tests): every URL
+/// redacts as an s3 one, so a gs URL keeps and masks the s3 credentials.
+#[test]
+fn redact_url_force_redact_url() {
+    let url = "gs://test-show-job/t.csv?access-key=aaaaaa&secret-access-key=bbbbbb&endpoint=http://127.0.0.1:4443/storage/v1/";
+    assert_eq!(tidb_ast::redact_url(url), "gs://test-show-job/t.csv?endpoint=xxxxxx");
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/parser/ast/forceRedactURL", "return(true)");
+    assert_eq!(
+        tidb_ast::redact_url(url),
+        "gs://test-show-job/t.csv?access-key=xxxxxx&endpoint=xxxxxx&secret-access-key=xxxxxx"
+    );
 }
 
 /// `pkg/parser/ast/misc_test.go::TestAddQueryWatchStmtRestore`.

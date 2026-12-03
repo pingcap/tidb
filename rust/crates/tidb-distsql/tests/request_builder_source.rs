@@ -21,17 +21,17 @@ use tidb_codec::{encode_int, encode_key};
 use tidb_tablecodec::table_key::encode_row_key;
 use tidb_datatype::Datum;
 use tidb_distsql::{build_table_ranges, index_ranges_to_kv_ranges, table_handles_to_kv_ranges, table_ranges_to_kv_ranges, DistSqlContext, ExecutorKind, ExecutorShape, PagingConfig, RequestBuilder, RequestEnvelope, TableRangeSpec, DC_LABEL_KEY, DEFAULT_DIST_SQL_CONCURRENCY, GLOBAL_REPLICA_SCOPE};
-use tidb_txnkv::KeyRange;
-use tidb_txnkv::Priority;
-use tidb_txnkv::KvRequestMetadata;
-use tidb_txnkv::StoreType;
-use tidb_txnkv::StoreLabel;
-use tidb_txnkv::RequestType;
-use tidb_txnkv::RequestSource;
-use tidb_txnkv::ReplicaReadType;
-use tidb_txnkv::IsolationLevel;
+use tidb_kv::KeyRange;
+use tidb_kv::Priority;
+use tidb_kv::KvRequestMetadata;
+use tidb_kv::StoreType;
+use tidb_kv::StoreLabel;
+use tidb_kv::RequestType;
+use tidb_kv::RequestSource;
+use tidb_kv::ReplicaReadType;
+use tidb_kv::IsolationLevel;
 use tidb_proto::ResourceGroupTag;
-use tidb_txnkv::{Handle, IntHandle, Key, ResourceGroupTagBuilder};
+use tidb_kv::{Handle, IntHandle, Key, ResourceGroupTagBuilder};
 
 const DAG_BYTES: &[u8] = &[0x18, 0, 0x20, 0, 0x40, 0, 0x5a, 0];
 
@@ -40,8 +40,8 @@ const DAG_BYTES: &[u8] = &[0x18, 0, 0x20, 0, 0x40, 0, 0x5a, 0];
 fn range(low: Vec<Datum>, high: Vec<Datum>, low_exclude: bool, high_exclude: bool) -> Range {
     Range {
         collators: vec![tidb_charset::Collation::Binary; low.len()],
-        low_val: low,
-        high_val: high,
+        low_val: low.into(),
+        high_val: high.into(),
         low_exclude,
         high_exclude,
     }
@@ -360,6 +360,74 @@ fn test_index_look_up_push_down_scan_concurrency() {
     }
 }
 
+// Go pkg/distsql/request_builder_test.go::TestScanLimitConcurrencyWithRowCountUpperBound (e48ac5fef19).
+#[test]
+fn test_scan_limit_concurrency_with_row_count_upper_bound() {
+    let context = DistSqlContext::new();
+    let default_concurrency = context.request.dist_sql_concurrency as isize;
+    for (name, bound, concurrency) in [
+        ("NoBound", None, 1),
+        ("BoundBelowLimit", Some(35), default_concurrency),
+        ("BoundEqualsLimit", Some(100), default_concurrency),
+        ("BoundAboveLimit", Some(101), 1),
+    ] {
+        let dag = RequestEnvelope::new(vec![ExecutorShape::new(ExecutorKind::IndexScan), ExecutorShape::limit(100, None)]);
+        let mut builder = RequestBuilder::new();
+        match bound {
+            Some(bound) => builder.set_dag_request_bytes_with_row_count_upper_bound(&dag, DAG_BYTES.to_vec().into(), bound),
+            None => builder.set_dag_request(dag, DAG_BYTES),
+        };
+        builder.set_from_context(&context);
+        assert_eq!(builder.build().expect(name).concurrency, concurrency, "{name}");
+    }
+
+    // The bound only relaxes the plain Scan -> Limit case, not the
+    // pushed-down IndexLookUp one.
+    let dag = RequestEnvelope::new(vec![
+        ExecutorShape::new(ExecutorKind::IndexScan),
+        ExecutorShape::limit(100, Some(3)),
+        ExecutorShape::new(ExecutorKind::TableScan),
+        ExecutorShape::new(ExecutorKind::IndexLookup),
+    ]);
+    let mut builder = RequestBuilder::new();
+    builder
+        .set_dag_request_bytes_with_row_count_upper_bound(&dag, DAG_BYTES.to_vec().into(), 1)
+        .set_from_context(&context);
+    assert_eq!(builder.build().expect("lookup").concurrency, 1);
+}
+
+// Go pkg/distsql/request_builder_test.go::TestScanLimitWithMinimalConcurrency (e48ac5fef19).
+#[test]
+fn test_scan_limit_with_minimal_concurrency() {
+    use tidb_proto::tipb::{DagRequest, ExecType, Executor, Limit};
+    let scan = || Executor { tp: Some(ExecType::TypeIndexScan as i32), ..Executor::default() };
+    let limit_of = |n: u64, parent_idx: Option<u32>| Executor {
+        tp: Some(ExecType::TypeLimit as i32),
+        limit: Some(Box::new(Limit { limit: Some(n), ..Limit::default() })),
+        parent_idx,
+        ..Executor::default()
+    };
+    for (name, executors, expected) in [
+        ("ScanLimit", vec![scan(), limit_of(100, None)], Some(100)),
+        ("LargeLimit", vec![scan(), limit_of(tidb_distsql::ESTIMATED_REGION_ROW_COUNT, None)], None),
+        ("ScanOnly", vec![scan()], None),
+        ("ScanSelection", vec![scan(), Executor { tp: Some(ExecType::TypeSelection as i32), ..Executor::default() }], None),
+        (
+            "IndexLookUp",
+            vec![
+                scan(),
+                limit_of(100, Some(3)),
+                Executor { tp: Some(ExecType::TypeTableScan as i32), ..Executor::default() },
+                Executor { tp: Some(ExecType::TypeIndexLookUp as i32), ..Executor::default() },
+            ],
+            None,
+        ),
+    ] {
+        let dag = DagRequest { executors, ..DagRequest::default() };
+        assert_eq!(tidb_distsql::scan_limit_with_minimal_concurrency(&dag), expected, "{name}");
+    }
+}
+
 #[test]
 fn dag_concurrency_preserves_builder_call_order() {
     let ranges = vec![vec![], vec![], vec![], vec![], vec![], vec![]];
@@ -448,7 +516,7 @@ fn complete_metadata_setters_and_read_consistency_reach_transport_snapshot() {
         .set_paging(false)
         .set_replica_read(ReplicaReadType::Closest);
     let transport = builder
-        .build_transport_request(std::sync::Arc::new(tidb_txnkv::CancelHandle::default()))
+        .build_transport_request(std::sync::Arc::new(tidb_kv::CancelHandle::default()))
         .unwrap();
     let request = transport.metadata();
     assert_eq!(request.start_ts, 42);
@@ -643,7 +711,7 @@ fn test_request_builder_handle() {
         .set_dag_request(RequestEnvelope::new(Vec::new()), DAG_BYTES)
         .set_resource_group_tagger(ResourceGroupTagBuilder::new(None));
     let transport = builder
-        .build_transport_request(std::sync::Arc::new(tidb_txnkv::CancelHandle::default()))
+        .build_transport_request(std::sync::Arc::new(tidb_kv::CancelHandle::default()))
         .expect("transport envelope");
     let encoded = transport.resource_group_tag().expect("resource tag");
     let tag = ResourceGroupTag::decode(encoded.as_slice()).expect("valid tag");
@@ -656,11 +724,12 @@ fn go_partition_table_scan_keeps_partition_ids_next_to_ranges() {
     // `pkg/distsql/request_builder.go:311-314` keep TiFlash partition
     // ranges separate from ordinary `KeyRanges`.  Preserve source order and
     // bytes at the request boundary; region splitting is checked separately.
+    use std::sync::Arc;
     use tidb_distsql::KvRequestBuilder;
-    use tidb_txnkv::PartitionIdAndRanges;
+    use tidb_kv::{CancelHandle, PartitionIdAndRanges, TransportBinding};
 
     let mut builder = KvRequestBuilder::new();
-    builder.set_partition_id_and_ranges(vec![
+    let partitions = vec![
         PartitionIdAndRanges {
             id: 41,
             key_ranges: vec![KeyRange {
@@ -675,19 +744,42 @@ fn go_partition_table_scan_keeps_partition_ids_next_to_ranges() {
                 end_key: vec![5, 6].into(),
             }],
         },
-    ]);
+    ];
+    let partition_storage = partitions.as_ptr();
+    builder.set_partition_id_and_ranges(partitions);
 
-    let request = builder.build().expect("partition request build");
-    assert_eq!(request.partition_id_and_ranges.len(), 2);
-    assert_eq!(request.partition_id_and_ranges[0].id, 41);
+    let request = builder
+        .build_transport_request(Arc::new(CancelHandle::default()))
+        .expect("partition request build");
+    assert!(request.shared_metadata_for_send().is_err());
+    let bound = request.bind(TransportBinding::new()).expect("bind request");
+    let source_bound = request
+        .bind_with_request_source(
+            TransportBinding::new(),
+            RequestSource {
+                source_type: "stats".to_owned(),
+                ..RequestSource::default()
+            },
+        )
+        .expect("bind request with source");
+    assert!(std::ptr::eq(request.metadata(), bound.metadata()));
+    assert_eq!(bound.metadata().request_source.source_type, "");
+    assert_eq!(source_bound.metadata().request_source.source_type, "stats");
     assert_eq!(
-        request.partition_id_and_ranges[0].key_ranges[0].start_key,
-        vec![1, 2]
+        source_bound.metadata().partition_table_ranges().as_ptr(),
+        partition_storage
     );
-    assert_eq!(request.partition_id_and_ranges[1].id, 42);
-    assert_eq!(
-        request.partition_id_and_ranges[1].key_ranges[0].end_key,
-        vec![5, 6]
-    );
-    assert!(request.key_ranges.is_some());
+
+    let worker_metadata = bound.shared_metadata_for_send().expect("bound metadata");
+    assert!(std::ptr::eq(bound.metadata(), worker_metadata.as_ref()));
+    drop((request, bound, source_bound));
+
+    let partitions = worker_metadata.partition_table_ranges();
+    assert_eq!(partitions.as_ptr(), partition_storage);
+    assert_eq!(partitions.len(), 2);
+    assert_eq!(partitions[0].id, 41);
+    assert_eq!(partitions[0].key_ranges[0].start_key, vec![1, 2]);
+    assert_eq!(partitions[1].id, 42);
+    assert_eq!(partitions[1].key_ranges[0].end_key, vec![5, 6]);
+    assert!(worker_metadata.key_ranges.is_some());
 }

@@ -72,6 +72,11 @@ pub trait SessionVars: Any + Send + Sync {
     fn sql_killer(&self) -> Option<Arc<tidb_sqlkiller::SqlKiller>> {
         None
     }
+    /// Go `SessionVars.StmtCtx.MemTracker`, which `UNCOMPRESS` charges with
+    /// the declared length while it inflates.
+    fn stmt_mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
+        None
+    }
     /// Go `len(SessionVars.StmtCtx.TableIDs) != 0`: the statement reads a
     /// table.
     fn stmt_has_table_ids(&self) -> bool {
@@ -103,7 +108,7 @@ pub trait SessionVars: Any + Send + Sync {
         let _ = sequence_id;
         None
     }
-    /// Go `StmtCtx.GetOrStoreStmtCache(StmtSafeTSCacheKey, minSafeTS)`: the
+    /// Go `StatementContext.GetOrStoreStmtCache(StmtSafeTSCacheKey, minSafeTS)`: the
     /// min SafeTS the statement stored first, storing `min_safe_ts` when it
     /// stored none.
     fn get_or_store_stmt_safe_ts(&self, min_safe_ts: u64) -> u64 {

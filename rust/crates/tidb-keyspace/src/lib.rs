@@ -33,6 +33,10 @@
 //! process-level by nature and are the runtime identity of a single-keyspace
 //! node.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
@@ -41,11 +45,7 @@ use tidb_config_deploymode as deploymode;
 use tidb_config_kerneltype as kerneltype;
 use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
-use tidb_errno::errcode;
-use tidb_mysql::errors::ErrMessage;
 use tidb_log::{Field, Value};
-
-use tidb_dbterror::CLASS_DDL;
 
 /// Go `System`: the SYSTEM keyspace name.
 pub const SYSTEM: &str = "SYSTEM";
@@ -146,17 +146,6 @@ pub fn build_api_context(keyspace_name: &str) -> ApiContext {
     } else {
         ApiContext::V2(keyspace_name.to_owned())
     }
-}
-
-/// Go `exeerrors.ErrUserNameNeedPrefix` (class DDL, `mysql.ErrUsername`).
-fn err_user_name_need_prefix() -> TerrorError {
-    CLASS_DDL.new_std_err(
-        errcode::ErrUsername,
-        ErrMessage {
-            raw: "User name must start with `%s.` (use `%s.%s` instead)",
-            redact_arg_pos: &[],
-        },
-    )
 }
 
 /// Go `UsernamePolicy`, with `GetUsernamePolicy` deciding which rules apply.
@@ -295,31 +284,49 @@ impl KeyspaceContext {
     }
 }
 
+// Match the whole keyspace component without allocating a dotted prefix.
+fn strip_username_prefix<'a>(username: &'a str, prefix: &str) -> Option<&'a str> {
+    username.strip_prefix(prefix)?.strip_prefix('.')
+}
+
+#[inline(never)]
+fn username_prefix_error(prefix: &str, username: &str) -> TerrorError {
+    tidb_exeerrors::ERR_USER_NAME_NEED_PREFIX.gen_with_stack_by_args(&[
+        FormatArg::from(prefix),
+        FormatArg::from(prefix),
+        FormatArg::from(username),
+    ])
+}
+
 impl UsernamePolicy {
     /// Go `ValidateUsername`: under a non-empty prefix, the name must start
     /// with `prefix.`.
+    #[inline]
     pub fn validate_username(&self, username: &str) -> Result<(), TerrorError> {
         let Self::Prefix { user_prefix } = self else {
             return Ok(());
         };
-        if user_prefix.is_empty() || username.starts_with(&format!("{user_prefix}.")) {
+        if user_prefix.is_empty() || strip_username_prefix(username, user_prefix).is_some() {
             return Ok(());
         }
-        Err(err_user_name_need_prefix().fast_gen(
-            "User name must start with `%s.` (use `%s.%s` instead)",
-            &[
-                FormatArg::from(user_prefix.as_str()),
-                FormatArg::from(user_prefix.as_str()),
-                FormatArg::from(username),
-            ],
-        ))
+        Err(username_prefix_error(user_prefix, username))
     }
 
     /// Go `ValidateUsernameFormat`: a prefixed name has exactly one dot.
     pub fn validate_username_format(&self, username: &str) -> bool {
         match self {
             Self::Default => true,
-            Self::Prefix { .. } => username.matches('.').count() == 1,
+            Self::Prefix { .. } => {
+                let bytes = username.as_bytes();
+                // A byte accumulator fits every possible match on short names.
+                // For longer input stop searching as soon as a second dot is found.
+                if bytes.len() <= usize::from(u8::MAX) {
+                    bytes.iter().map(|&b| u8::from(b == b'.')).sum::<u8>() == 1
+                } else {
+                    memchr::memchr(b'.', bytes)
+                        .is_some_and(|first| memchr::memchr(b'.', &bytes[first + 1..]).is_none())
+                }
+            }
         }
     }
 
@@ -329,10 +336,14 @@ impl UsernamePolicy {
         let Self::Prefix { user_prefix } = self else {
             return Vec::new();
         };
-        if user_prefix.is_empty() || username.starts_with(&format!("{user_prefix}.")) {
+        if user_prefix.is_empty() || strip_username_prefix(username, user_prefix).is_some() {
             return Vec::new();
         }
-        vec![format!("{user_prefix}.{username}")]
+        let mut variant = String::with_capacity(user_prefix.len() + 1 + username.len());
+        variant.push_str(user_prefix);
+        variant.push('.');
+        variant.push_str(username);
+        vec![variant]
     }
 
     /// Go `GetOriginalUsername`: strips the prefix, or answers empty when the
@@ -344,8 +355,7 @@ impl UsernamePolicy {
         if user_prefix.is_empty() {
             return String::new();
         }
-        username
-            .strip_prefix(&format!("{user_prefix}."))
+        strip_username_prefix(username, user_prefix)
             .map_or_else(String::new, ToOwned::to_owned)
     }
 }
@@ -363,6 +373,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn username_format_counts_exactly_one_ascii_dot() {
+        let policy = UsernamePolicy::Prefix { user_prefix: "ks".into() };
+        for size in [0, 1, 254, 255, 256, 257, 512] {
+            let plain = "a".repeat(size);
+            assert!(!policy.validate_username_format(&plain));
+            assert!(policy.validate_username_format(&format!("{plain}.")));
+            assert!(!policy.validate_username_format(&format!(".{plain}.")));
+            assert_eq!(policy.validate_username_format(&".".repeat(size)), size == 1);
+        }
+        assert!(!policy.validate_username_format("ks．名"));
+        assert!(policy.validate_username_format("ks.名"));
+    }
 
     struct FakeCodec {
         v1: bool,
@@ -447,6 +471,7 @@ mod tests {
         assert!(!policy.validate_username_format("other.user.extra"));
 
         let error = policy.validate_username("user").unwrap_err();
+        assert!(error.stack().is_some());
         // The rendered form carries the identity: class ddl, code 1468
         // (mysql.ErrUsername), and the formatted message.
         assert_eq!(

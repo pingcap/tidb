@@ -14,3 +14,6 @@ workspace = true
 tidb-ddl-systable = { path = "../tidb-ddl-systable" }
 tidb-ddl = { path = "../tidb-ddl" }
 tidb-model = { path = "../tidb-model" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

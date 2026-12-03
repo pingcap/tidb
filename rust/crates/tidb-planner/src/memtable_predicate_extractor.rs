@@ -55,7 +55,7 @@ const METRIC_TABLE_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
 /// The session facts Go's `ExplainInfo` bodies read off `p.SCtx()`.
 pub trait MemTableExplainEnv {
-    /// Go `StmtCtx.TimeZone()`.
+    /// Go `StatementContext.TimeZone()`.
     fn time_zone(&self) -> SessionTimeZone;
     /// Go `SessionVars.SlowQueryFile`.
     fn slow_query_file(&self) -> String;
@@ -403,6 +403,7 @@ impl ExtractHelper {
                     extract_col_name,
                     &extract_cols,
                     need_like_to_regexp,
+                    to_lower,
                 )
             } else {
                 Self::extract_like_pattern(
@@ -410,53 +411,68 @@ impl ExtractHelper {
                     extract_col_name,
                     &extract_cols,
                     need_like_to_regexp,
+                    to_lower,
                 )
             };
-            match pattern {
-                Some(pattern) => patterns.push(if to_lower {
-                    go_to_lower(&pattern)
-                } else {
-                    pattern
-                }),
-                None => remained.push(expr),
+            let is_prefilter = pattern.as_ref().is_some_and(|(_, is_prefilter)| *is_prefilter);
+            if let Some((pattern, _)) = &pattern {
+                patterns.push(if to_lower { go_to_lower(pattern) } else { pattern.clone() });
+            }
+            // A prefilter narrows the scan but is not exactly equivalent to the
+            // predicate, so it is pushed down *and* kept for a scalar recheck.
+            if pattern.is_none() || is_prefilter {
+                remained.push(expr);
             }
         }
         (remained, patterns)
     }
 
-    /// Go `extractHelper.extractOrLikePattern`.
+    /// Go `extractHelper.extractOrLikePattern`: the DNF's patterns joined
+    /// by `|`, and whether any of them is only a prefilter.
     fn extract_or_like_pattern(
         function: &ScalarFunction,
         extract_col_name: &str,
         extract_cols: &BTreeMap<i64, String>,
         need_like_to_regexp: bool,
-    ) -> Option<String> {
+        to_lower: bool,
+    ) -> Option<(String, bool)> {
         let predicates = split_dnf_items(&Expression::ScalarFunction(function.clone()));
         if predicates.is_empty() {
             return None;
         }
         let mut parts = Vec::with_capacity(predicates.len());
+        let mut is_prefilter = false;
         for predicate in &predicates {
             let Expression::ScalarFunction(function) = predicate else {
                 return None;
             };
-            parts.push(Self::extract_like_pattern(
+            let (part, part_is_prefilter) = Self::extract_like_pattern(
                 function,
                 extract_col_name,
                 extract_cols,
                 need_like_to_regexp,
-            )?);
+                to_lower,
+            )?;
+            // One inexact branch makes the whole disjunction inexact.
+            is_prefilter = is_prefilter || part_is_prefilter;
+            parts.push(part);
         }
-        Some(parts.join("|"))
+        Some((parts.join("|"), is_prefilter))
     }
 
-    /// Go `extractHelper.extractLikePattern`.
+    /// Go `extractHelper.extractLikePattern`: the pushed-down pattern for a
+    /// single predicate. `to_lower` is whether the caller folds case on both
+    /// the pattern and the scanned value, which decides how a
+    /// case-insensitive ILIKE is represented; the flag is whether the pattern
+    /// only narrows the scan and is not exactly equivalent to the predicate,
+    /// so the caller must keep a scalar recheck.
     fn extract_like_pattern(
         function: &ScalarFunction,
         extract_col_name: &str,
         extract_cols: &BTreeMap<i64, String>,
         need_like_to_regexp: bool,
-    ) -> Option<String> {
+        to_lower: bool,
+    ) -> Option<(String, bool)> {
         let name = function_name(function);
         if !matches!(name, "eq" | "like" | "ilike" | "regexp" | "regexp_like") {
             return None;
@@ -468,11 +484,29 @@ impl ExtractHelper {
         }
         let value = datum_get_string(&datums[0]);
         match name {
-            "eq" => Some(format!("^{}$", quote_meta(&value))),
-            "like" | "ilike" if need_like_to_regexp => Some(
-                tidb_stringutil::compile_like_to_regexp(value.as_bytes(), b'\\'),
-            ),
-            _ => Some(value),
+            "eq" => Some((format!("^{}$", quote_meta(&value)), false)),
+            "like" | "ilike" => {
+                // The pushed-down pattern must honour the LIKE ESCAPE so it
+                // does not diverge from the original predicate (issue
+                // #69653); a non-constant escape skips extraction and lets
+                // the scalar predicate be rechecked.
+                let escape = like_escape_const(function)?;
+                if !need_like_to_regexp {
+                    return Some((value, false));
+                }
+                let pattern = tidb_stringutil::compile_like_to_regexp(value.as_bytes(), escape);
+                // ILIKE matches case-insensitively while the pattern above is
+                // case-sensitive. Callers that fold case lower both the
+                // pattern and the scanned value; the others get a scoped
+                // case-insensitive group, which is only a prefilter.
+                if name == "ilike" && !to_lower {
+                    return Some((format!("(?i:{pattern})"), true));
+                }
+                // Case-folding extractors only provide a prefilter for LIKE: its
+                // collation may require a case-sensitive match of the original value.
+                Some((pattern, name == "like" && to_lower))
+            }
+            _ => Some((value, false)),
         }
     }
 
@@ -2429,6 +2463,20 @@ pub fn cluster_log_extractors(plan: &PhysicalPlan) -> Vec<ClusterLogTableExtract
         .collect()
 }
 
+/// Go `likeEscapeConst`: the ESCAPE byte of a LIKE/ILIKE function when it is
+/// a plan-time constant. A non-constant, deferred, or parameterized escape
+/// answers `None`, telling the caller to skip pushdown and keep a scalar
+/// recheck (issue #69653).
+fn like_escape_const(function: &ScalarFunction) -> Option<u8> {
+    let Expression::Constant(escape) = function.get_args().get(2)? else {
+        return None;
+    };
+    if escape.deferred_expr.is_some() || escape.param_marker.is_some() {
+        return None;
+    }
+    Some(escape.value.get_int64() as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2444,5 +2492,95 @@ mod tests {
             datum_to_unix_nanos(&tidb_exprctx::NoColumns, &Datum::new_string_datum("2026-11-05 25:00:00"), &utc),
             None
         );
+    }
+
+    fn string_type() -> FieldType {
+        FieldType::new(FieldTypeCode::Varchar)
+    }
+
+    /// `message` over a one-column schema, with LIKE/ILIKE builders.
+    struct LikeFixture {
+        schema: Schema,
+        names: Vec<FieldName>,
+    }
+
+    impl LikeFixture {
+        fn new(column: &str) -> Self {
+            let name = FieldName::new(tidb_datatype::FieldNameMetadata {
+                column: tidb_datatype::IdentifierMetadata::new(column),
+                ..tidb_datatype::FieldNameMetadata::default()
+            });
+            let column = tidb_expr::column::Column::new(7, string_type());
+            Self { schema: Schema::new(vec![column]), names: vec![name] }
+        }
+
+        fn like(&self, func: &str, pattern: &str, escape: u8) -> Expression {
+            let column = Expression::Column(self.schema.columns[0].clone());
+            let pattern = Expression::Constant(Constant::new(Datum::new_string_datum(pattern), string_type()));
+            let escape = Expression::Constant(Constant::new(
+                Datum::Int(i64::from(escape)),
+                FieldType::new(FieldTypeCode::LongLong),
+            ));
+            tidb_expr::new_function::new_function(
+                &tidb_exprctx::NoColumns,
+                func,
+                FieldType::new(FieldTypeCode::LongLong),
+                vec![column, pattern, escape],
+            )
+            .unwrap()
+        }
+
+        fn or(&self, lhs: Expression, rhs: Expression) -> Expression {
+            tidb_expr::new_function::new_function(
+                &tidb_exprctx::NoColumns,
+                "or",
+                FieldType::new(FieldTypeCode::LongLong),
+                vec![lhs, rhs],
+            )
+            .unwrap()
+        }
+
+        /// The pushed-down patterns and how many predicates stay for a
+        /// scalar recheck.
+        fn extract(&self, column: &str, predicate: Expression, to_lower: bool, need_like_to_regexp: bool) -> (Vec<String>, usize) {
+            let (remained, patterns) = ExtractHelper::extract_like_pattern_col(
+                &self.schema,
+                &self.names,
+                vec![predicate],
+                column,
+                to_lower,
+                need_like_to_regexp,
+            );
+            (patterns, remained.len())
+        }
+    }
+
+    /// Go `TestClusterLogTableExtractor` (8b62b76214a): an ILIKE is pushed
+    /// down as a scoped case-insensitive group and kept for a recheck, a
+    /// custom ESCAPE compiles into the pattern, and a case-sensitive LIKE is
+    /// exact.
+    #[test]
+    fn cluster_log_like_patterns_honour_ilike_and_escape() {
+        let f = LikeFixture::new("message");
+        let log = |predicate| f.extract("message", predicate, false, true);
+        assert_eq!(log(f.like("ilike", "%error%", b'\\')), (vec!["(?i:^.*error.*$)".to_string()], 1));
+        assert_eq!(log(f.like("ilike", "%error#%%", b'#')), (vec!["(?i:^.*error%.*$)".to_string()], 1));
+        assert_eq!(
+            log(f.or(f.like("ilike", "%pd%", b'\\'), f.like("like", "%tikv%", b'\\'))),
+            (vec!["(?i:^.*pd.*$)|^.*tikv.*$".to_string()], 1)
+        );
+        assert_eq!(log(f.like("like", "%a#%b%", b'#')), (vec!["^.*a%b.*$".to_string()], 0));
+    }
+
+    /// Go `TestInfoSchemaTableExtractor`/`TestColumns` (ece360bd7f5): a
+    /// case-folding extractor keeps LIKE for a recheck, since its collation
+    /// may match the original value case-sensitively; ILIKE stays exact.
+    #[test]
+    fn case_folded_like_patterns_keep_the_like_for_a_recheck() {
+        let f = LikeFixture::new("table_name");
+        let names = |predicate| f.extract("table_name", predicate, true, true);
+        assert_eq!(names(f.like("like", "T%", b'\\')), (vec!["^t.*$".to_string()], 1));
+        assert_eq!(names(f.like("ilike", "T%", b'\\')), (vec!["^t.*$".to_string()], 0));
+        assert_eq!(names(f.like("like", "%#_%", b'#')), (vec!["^.*_.*$".to_string()], 1));
     }
 }

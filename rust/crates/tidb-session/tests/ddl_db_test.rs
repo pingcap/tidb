@@ -1,0 +1,74 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+
+//! Go `pkg/ddl/db_test.go`.
+
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+
+use crate::support::testkit::*;
+
+/// Go `TestDDLJobErrEntrySizeTooLarge`: a job whose update is too large
+/// (`mockErrEntrySizeTooLarge`) is cancelled, and later DDLs do not block.
+#[test]
+fn test_ddl_job_err_entry_size_too_large() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t (a int);");
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockErrEntrySizeTooLarge", "1*return(true)");
+    tk.must_get_err_code("rename table t to t1;", tidb_errno::errcode::ErrEntryTooLarge);
+    tk.must_exec("create table t1 (a int);");
+    tk.must_exec("alter table t add column b int;"); // Should not block.
+}
+
+/// Go `TestDDLJobErrorCount`: the cancelled job reaches history with the
+/// error counted once.
+#[test]
+fn test_ddl_job_error_count() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists ddl_error_table, new_ddl_error_table");
+    tk.must_exec("create table ddl_error_table(a int)");
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockErrEntrySizeTooLarge", "return(true)");
+    let job_id = Arc::new(AtomicI64::new(0));
+    let seen = Arc::clone(&job_id);
+    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", move |job| {
+        let job = job.downcast_mut::<tidb_model::Job>().expect("a DDL job");
+        seen.store(job.id, Ordering::SeqCst);
+    });
+
+    tk.must_get_err_code("rename table ddl_error_table to new_ddl_error_table", tidb_errno::errcode::ErrEntryTooLarge);
+
+    let job_id = job_id.load(Ordering::SeqCst);
+    tk.must_query(&format!(
+        "select json_extract(convert(job_meta using utf8mb4), '$.err_count'), json_extract(convert(job_meta using utf8mb4), '$.err.code'), json_extract(convert(job_meta using utf8mb4), '$.state') from mysql.tidb_ddl_history where job_id = {job_id}"
+    ))
+    .check(["1 8025 5"]);
+    tk.must_query("select * from ddl_error_table;").check_empty();
+}
+
+/// Go `TestTiDBDownBeforeUpdateGlobalVersion`: the owner goes down once
+/// right after a step committed; its recovery waits for exactly that
+/// version.
+#[test]
+fn test_tidb_down_before_update_global_version() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t(a int)");
+
+    let _down = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockDownBeforeUpdateGlobalVersion", "return(true)");
+    let _check = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/checkDownBeforeUpdateGlobalVersion", "return(true)");
+    tk.must_exec("alter table t add column b int");
+}

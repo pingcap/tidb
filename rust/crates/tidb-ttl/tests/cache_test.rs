@@ -38,6 +38,9 @@
 //!   table lists are built here from `TableInfo` values rather than from DDL,
 //!   because `createTTLTable` runs `CREATE TABLE` on a live store.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::time::Duration;
 
 use chrono::TimeZone as _;
@@ -69,7 +72,7 @@ use tidb_ttl::cache::ttlstatus::{
     row_to_table_status, select_from_ttl_table_status_with_id, JobStatus,
 };
 use tidb_ttl::session::{ResultRow, TtlSession};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 // -------------------------------------------------------------------------
 // base_test.go
@@ -1178,6 +1181,38 @@ fn column(id: i64, offset: i64, name: &str, field_type: FieldType) -> GoShared<C
         state: tidb_model::SchemaState::PUBLIC,
         ..Default::default()
     })
+}
+
+#[test]
+fn ttl_partition_lookup_retains_the_last_matching_definition() {
+    use tidb_model::{PartitionDefinition, PartitionInfo};
+    use tidb_ttl::cache::table::new_base_physical_table;
+
+    let definitions = [("JanUary", 10), ("February", 20), ("JANUARY", 30), ("March", 40)]
+        .into_iter()
+        .map(|(name, id)| PartitionDefinition {
+            name: CiString::new(name),
+            id,
+            comment: format!("definition {id}"),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let tbl = GoShared::new(TableInfo {
+        name: CiString::new("events"),
+        state: tidb_model::SchemaState::PUBLIC,
+        partition: Some(GoShared::new(PartitionInfo {
+            definitions: definitions.into(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let physical =
+        new_base_physical_table(CiString::new("test"), &tbl, CiString::new("january"), None)
+            .unwrap();
+    assert_eq!(physical.id, 30);
+    let selected = physical.partition_def.unwrap();
+    assert_eq!(selected.name.original(), "JANUARY");
+    assert_eq!(selected.comment, "definition 30");
 }
 
 /// Go `TestNewTTLTable`, with the tables built directly rather than through

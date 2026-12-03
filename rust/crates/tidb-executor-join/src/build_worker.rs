@@ -201,7 +201,7 @@ impl HashJoinV2Exec {
             *table = None;
         }
         let tracker = &self.hash_table_context.memory_tracker;
-        tracker.consume(-tracker.bytes_consumed());
+        let _ = tracker.consume(-tracker.bytes_consumed());
     }
 
     fn split_build_chunks(
@@ -287,14 +287,15 @@ impl HashJoinV2Exec {
                                             .lock()
                                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                                         let (worker, row_tables) = &mut *state;
+                                        crate::trigger_intest(5)?;
                                         let started = std::time::Instant::now();
-                                        worker
-                                            .process_one_chunk(
-                                                &chunk,
-                                                &mut build_context,
-                                                row_tables,
-                                            )
-                                            .map_err(build_error)?;
+                                        let processed = worker.process_one_chunk(
+                                            &chunk,
+                                            &mut build_context,
+                                            row_tables,
+                                        );
+                                        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/splitPartitionPanic");
+                                        processed.map_err(build_error)?;
                                         cost += started.elapsed();
                                     }
                                     memory.check().map_err(ExecError::from)?;
@@ -353,6 +354,32 @@ impl HashJoinV2Exec {
                     };
                 }
                 let produced = recover_worker_panic(|| {
+                    // Go `fetchBuildSideRows`, before its loop.
+                    let mut injected = Ok(());
+                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
+                        if value.bool() {
+                            injected = Err(ExecError::internal("issue30289 build return error"));
+                        }
+                    });
+                    injected?;
+                    let mut stop = false;
+                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue42662_1", |value| {
+                        if value.bool() {
+                            if memory.session_tracker().session_id.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                                // consume 170MB memory, this sql should be tracked into MemoryTop1Tracker
+                                let _ = owned_context.memory_tracker.consume(170 * 1024 * 1024);
+                            }
+                            stop = true;
+                        }
+                    });
+                    if stop {
+                        return Ok(());
+                    }
+                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
+                        if value.bool() {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                        }
+                    });
                     for _ in 0..concurrency + 2 {
                         spare.push(child.new_chunk());
                     }
@@ -379,6 +406,8 @@ impl HashJoinV2Exec {
                                 spill.spill_rows(&mut tables, None, false)?;
                             }
                         }
+                        crate::issue59377_intest()?;
+                        crate::trigger_intest(2)?;
                         let mut chunk = match spare.pop() {
                             Some(chunk) => chunk,
                             None => {
@@ -387,7 +416,15 @@ impl HashJoinV2Exec {
                                 chunk
                             }
                         };
-                        child.next(&mut chunk)?;
+                        let mut fetched = child.next(&mut chunk);
+                        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
+                            if value.bool() {
+                                fetched = Err(ExecError::internal("issue51998 build return error"));
+                            }
+                        });
+                        fetched?;
+                        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/errorFetchBuildSideRowsMockOOMPanic");
+                        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
                         if chunk.num_rows() == 0 {
                             break;
                         }
@@ -521,13 +558,19 @@ impl HashJoinV2Exec {
                             {
                                 let mut state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                                 let (worker, row_tables) = &mut *state;
-                                let started = std::time::Instant::now();
                                 if restored {
-                                    worker.process_one_restored_chunk(build_chunk, &mut build_context, row_tables)
+                                    crate::trigger_intest(3)?;
+                                    let started = std::time::Instant::now();
+                                    worker.process_one_restored_chunk(build_chunk, &mut build_context, row_tables).map_err(build_error)?;
+                                    cost += started.elapsed();
                                 } else {
-                                    worker.process_one_chunk(build_chunk, &mut build_context, row_tables)
-                                }.map_err(build_error)?;
-                                cost += started.elapsed();
+                                    crate::trigger_intest(5)?;
+                                    let started = std::time::Instant::now();
+                                    let processed = worker.process_one_chunk(build_chunk, &mut build_context, row_tables);
+                                    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/splitPartitionPanic");
+                                    processed.map_err(build_error)?;
+                                    cost += started.elapsed();
+                                }
                             }
                             memory.check().map_err(ExecError::from)?;
                             chunk.reset();
@@ -573,6 +616,34 @@ impl HashJoinV2Exec {
                 };
             }
             let produced = recover_worker_panic(|| {
+                if child.is_some() {
+                    // Go `fetchBuildSideRows`, before its loop.
+                    let mut injected = Ok(());
+                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
+                        if value.bool() {
+                            injected = Err(ExecError::internal("issue30289 build return error"));
+                        }
+                    });
+                    injected?;
+                    let mut stop = false;
+                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue42662_1", |value| {
+                        if value.bool() {
+                            if memory.session_tracker().session_id.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                                // consume 170MB memory, this sql should be tracked into MemoryTop1Tracker
+                                let _ = tracker.consume(170 * 1024 * 1024);
+                            }
+                            stop = true;
+                        }
+                    });
+                    if stop {
+                        return Ok(());
+                    }
+                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
+                        if value.bool() {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                        }
+                    });
+                }
                 // Allocate only the bounded resource pool, never the whole input.
                 for _ in 0..concurrency + 2 {
                     spare.push(match child.as_ref() {
@@ -605,6 +676,10 @@ impl HashJoinV2Exec {
                             spill.spill_rows(&mut tables, None, false)?;
                         }
                     }
+                    if child.is_some() {
+                        crate::issue59377_intest()?;
+                    }
+                    crate::trigger_intest(2)?;
                     let mut chunk = match spare.pop() {
                         Some(chunk) => chunk,
                         None => {
@@ -614,7 +689,15 @@ impl HashJoinV2Exec {
                         }
                     };
                     if let Some(child) = child.as_mut() {
-                        child.next(&mut chunk)?;
+                        let mut fetched = child.next(&mut chunk);
+                        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
+                            if value.bool() {
+                                fetched = Err(ExecError::internal("issue51998 build return error"));
+                            }
+                        });
+                        fetched?;
+                        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/errorFetchBuildSideRowsMockOOMPanic");
+                        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
                         if chunk.num_rows() == 0 {
                             break;
                         }
@@ -752,6 +835,8 @@ impl HashJoinV2Exec {
                         &tag_helper,
                         task.atomic,
                     );
+                    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/buildHashTablePanic");
+                    crate::trigger_intest(5)?;
                     memory.check().map_err(ExecError::from)
                 });
                 // Go `BuildWorkerV2.buildHashTable`'s deferred update; a

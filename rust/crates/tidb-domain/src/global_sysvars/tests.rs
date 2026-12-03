@@ -241,7 +241,7 @@ mod session_vars {
     fn dml_type_and_replica_read_use_go_typed_hooks() {
         let mut vars = session_vars();
         assert!(!vars.bulk_dml_enabled());
-        assert_eq!(vars.replica_read(), tidb_txnkv::ReplicaReadType::Leader);
+        assert_eq!(vars.replica_read(), tidb_kv::ReplicaReadType::Leader);
 
         vars.set_system(tidb_vardef::tidb_vars::TIDB_DML_TYPE, "standard".to_owned())
             .unwrap();
@@ -260,17 +260,17 @@ mod session_vars {
         }
 
         let modes = [
-            ("follower", tidb_txnkv::ReplicaReadType::Follower),
-            ("leader-and-follower", tidb_txnkv::ReplicaReadType::Mixed),
-            ("closest-replicas", tidb_txnkv::ReplicaReadType::Closest),
+            ("follower", tidb_kv::ReplicaReadType::Follower),
+            ("leader-and-follower", tidb_kv::ReplicaReadType::Mixed),
+            ("closest-replicas", tidb_kv::ReplicaReadType::Closest),
             (
                 "closest-adaptive",
-                tidb_txnkv::ReplicaReadType::ClosestAdaptive,
+                tidb_kv::ReplicaReadType::ClosestAdaptive,
             ),
-            ("learner", tidb_txnkv::ReplicaReadType::Learner),
+            ("learner", tidb_kv::ReplicaReadType::Learner),
             (
                 "prefer-leader",
-                tidb_txnkv::ReplicaReadType::PreferLeader,
+                tidb_kv::ReplicaReadType::PreferLeader,
             ),
         ];
         for (name, expected) in modes {
@@ -279,7 +279,7 @@ mod session_vars {
                     .set_system(tidb_vardef::tidb_vars::TIDB_REPLICA_READ, name.to_owned())
                     .expect_err("nextgen rejects non-leader replica reads");
                 assert_eq!(error.code, 1235);
-                assert_eq!(vars.replica_read(), tidb_txnkv::ReplicaReadType::Leader);
+                assert_eq!(vars.replica_read(), tidb_kv::ReplicaReadType::Leader);
             } else {
                 vars.set_system(tidb_vardef::tidb_vars::TIDB_REPLICA_READ, name.to_owned())
                     .unwrap();

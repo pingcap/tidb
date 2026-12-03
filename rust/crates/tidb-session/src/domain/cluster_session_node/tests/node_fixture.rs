@@ -14,7 +14,6 @@ use super::mock_seams::*;
 use crate::domain::configured_user_store::ConfiguredUserStore;
 use crate::domain::resultset_source::ResultSetSource;
 use crate::domain::session_api::{ConnectionCancellation, ConnectionClose};
-use tidb_store_driver_error::pessimistic_lock_error::cluster_commit_error;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use sha1::{Digest, Sha1};
 use std::net::SocketAddr;
@@ -26,7 +25,6 @@ use tidb_model::column::ColumnInfo as ModelColumnInfo;
 use tidb_model::db::DBInfo;
 use tidb_model::index::{IndexColumn, IndexInfo};
 use tidb_model::{SchemaState, TableInfo};
-use tidb_txnkv::transaction::{OptimisticCommitOutcome, OptimisticTransactionReceipt, TransactionCause, UndeterminedTransaction};
 
 pub(super) const ABC_HASH: &str = "*0D3CED9BEC10A777AEC23CCC353A8C08A633045E";
 pub(super) const SALT: [u8; 20] = [7; 20];
@@ -68,15 +66,23 @@ pub(super) fn assert_query_error_packet(
     );
 }
 
-pub(super) fn undetermined_cluster_commit_error(subject: &str) -> SqlQueryError {
-    let outcome = OptimisticCommitOutcome::Undetermined(UndeterminedTransaction {
-        receipt: OptimisticTransactionReceipt::new(1, 2, b"key".to_vec(), 1),
-        cause: TransactionCause::Transport {
-            detail: "commit response lost".to_owned(),
-        },
-    });
-    cluster_commit_error(&outcome, subject)
-        .expect("an unknown commit verdict must produce a connection-fatal error")
+/// The session's error for a commit that failed with client-go's `error`:
+/// `tikvTxn.Commit`'s `extractKeyErr`, then `ToSQLError`.
+pub(super) fn commit_error_of(error: tikv_client::Error) -> SqlQueryError {
+    tidb_store_driver_error::sql_query_error::lock_sql_error(&commit_lock_error_of(error))
+}
+
+/// [`commit_error_of`] before the wire conversion.
+pub(super) fn commit_lock_error_of(error: tikv_client::Error) -> tidb_store_driver_error::pessimistic_lock_error::LockSqlError {
+    let error = tidb_store_driver_txn::txn_error::extract_key_err(Box::new(error));
+    tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error)
+}
+
+/// A commit whose response was lost: Go's `ErrResultUndetermined`.
+pub(super) fn undetermined_cluster_commit_error(_subject: &str) -> SqlQueryError {
+    commit_error_of(tikv_client::Error::UndeterminedError(Box::new(
+        tikv_client::Error::StringError("commit response lost".to_owned()),
+    )))
 }
 
 /// A `BIGINT AUTO_INCREMENT PRIMARY KEY` column: the one shape whose written

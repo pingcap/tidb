@@ -207,7 +207,7 @@ struct RuntimeHandle<C: ?Sized> {
 }
 
 impl<C: ?Sized + 'static> Runtime<C> for RuntimeHandle<C> {
-    fn store(&self) -> Arc<dyn tidb_txnkv::kv_storage::Storage> {
+    fn store(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {
         self.sess_mgr.store()
     }
     /// Go `runtimeHandle.AlterTableMode`.

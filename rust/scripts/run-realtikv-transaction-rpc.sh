@@ -220,7 +220,7 @@ fi
 
 cd "${RUST_ROOT}"
 TXN_RPC_PD_ADDR="${PD_ADDR}" \
-  cargo test --offline --locked -p tidb-txnkv \
+  cargo test --offline --locked -p tidb-kv \
     --test all \
     tikv_transaction_rpc_realtikv_source::typed_transaction_commands_reach_real_tikv_and_leave_no_lock \
     -- --ignored --exact --nocapture >"${RUST_LOG}" 2>&1 || {

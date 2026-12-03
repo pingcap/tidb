@@ -1188,12 +1188,36 @@ pub fn set_data_for_attributes(
     use tidb_ddl_label as ddl_label;
     // Go `infosync.GetAllLabelRules`: the domain's label-rule manager, whose
     // rules of the domain's keyspace it lists.
-    let rules = info_syncer
+    let mut rules = info_syncer
         .label_rule_manager()
-        .get_all_label_rules(info_syncer.label_codec())
-        .map_err(|error| {
-            crate::DriverError::unsupported(format!("get the label rules failed: {error}"))
-        })?;
+        .get_all_label_rules(info_syncer.label_codec());
+    let mut skip_validate_table = false;
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockOutputOfAttributes").is_some() {
+        let rule = |id: &str, start_key: &str, end_key: &str| ddl_label::Rule {
+            id: id.to_owned(),
+            labels: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(
+                [("merge_option", "allow"), ("db", "test"), ("table", "test_label")]
+                    .map(|(key, value)| ddl_label::RegionLabel {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                        ..Default::default()
+                    })
+                    .to_vec(),
+            ),
+            rule_type: "key-range".to_owned(),
+            data: Some(tidb_model::GoShared::new(serde_json::json!([{ "start_key": start_key, "end_key": end_key }]))),
+            ..Default::default()
+        };
+        rules = Ok(vec![
+            rule("schema/test/test_label", "7480000000000000ff395f720000000000fa", "7480000000000000ff3a5f720000000000fa"),
+            rule("invalidIDtest", "7480000000000000ff395f720000000000fa", "7480000000000000ff3a5f720000000000fa"),
+            rule("schema/test/test_label", "aaaaa", "bbbbb"),
+        ]);
+        skip_validate_table = true;
+    }
+    let rules = rules.map_err(|error| {
+        crate::DriverError::unsupported(format!("get the label rules failed: {error}"))
+    })?;
     let mut rows = Vec::with_capacity(rules.len());
     for rule in rules {
         let Ok((db_name, table_name, partition_name)) = check_label_rule(&rule) else {
@@ -1202,7 +1226,9 @@ pub fn set_data_for_attributes(
         let Some(table_id) = decode_table_id_from_rule(&rule) else {
             continue;
         };
-        if table_or_partition_not_exist(catalog, &db_name, &table_name, &partition_name, table_id) {
+        if !skip_validate_table
+            && table_or_partition_not_exist(catalog, &db_name, &table_name, &partition_name, table_id)
+        {
             continue;
         }
         if table_name.is_empty()
@@ -1211,7 +1237,7 @@ pub fn set_data_for_attributes(
         {
             continue;
         }
-        let labels = ddl_label::restore_region_labels(&rule.labels.snapshot());
+        let labels = rule.labels.with_visible(ddl_label::restore_region_labels);
         let ranges = rule
             .data
             .as_ref()
@@ -1513,6 +1539,12 @@ fn tables_rows(
             ]);
             continue;
         }
+        // Go `getAutoIncrementID` asks whether the v2 cache holds the table
+        // before anything loads it (this row's own load would).
+        let cached_in_v2 = catalog.v2().is_none_or(|v2| {
+            v2.table_item_by_name(&schema, &table_name)
+                .is_some_and(|item| v2.table_is_cached(item.table_id))
+        });
         let table = match catalog.table_in(&schema, &table_name) {
             Some(TableEntry::Kv(table)) => table,
             Some(TableEntry::View(view)) => {
@@ -1542,8 +1574,18 @@ fn tables_rows(
             Datum::Int(0),
             // Go `getAutoIncrementID`: the allocator's `Base() + 1`, 0 while
             // it has drawn nothing; NULL without an auto-increment column.
+            // Under infoschema v2 a table the cache does not hold reports 0:
+            // "Loading table info from kv storage invalidates the cached
+            // auto_increment id."
             table
                 .allocated_auto_increment(Some(ctx as &dyn tidb_tblctx::MutateContext))
+                .map(|value| {
+                    if cached_in_v2 {
+                        value
+                    } else {
+                        0
+                    }
+                })
                 .map_or(Datum::Null, Datum::Int),
             // Go `table.GetUpdateTime().In(loc)`: the creating job's TSO in
             // the session's zone; NULL where the creating tier recorded none.

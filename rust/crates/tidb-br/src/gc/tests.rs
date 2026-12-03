@@ -85,3 +85,40 @@ fn keeper_sets_then_exits() {
     let calls = pd.service_calls.lock().unwrap().clone();
     assert!(calls.len() >= 2 && calls.iter().all(|c| c == &("br-k".to_owned(), 3, 9)), "{calls:?}");
 }
+
+/// Go `br_gc_keyspace_full_backup` / `TestGCKeyspace...`'s `hint-gc-*`
+/// signals: the global manager writes the safe point's ID, the keyspace
+/// manager its keyspace and ID, each after PD accepted the call.
+#[test]
+fn hint_gc_global_signal_files() {
+    let ctx = Context::background();
+    let dir = std::env::temp_dir().join(format!("br-hint-gc-global-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (set, del) = (dir.join("set"), dir.join("del"));
+    let _set = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/br/pkg/gc/hint-gc-global-set-safepoint", &format!("1*return(\"{}\")", set.display()));
+    let _del = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/br/pkg/gc/hint-gc-global-delete-safepoint", &format!("1*return(\"{}\")", del.display()));
+    let mgr = new_manager(Arc::new(MockPdClient::default()), NULLSPACE_ID);
+    let sp = BrServiceSafePoint { id: "br-g".into(), ttl: 300, backup_ts: 1000 };
+    mgr.set_service_safe_point(&ctx, &sp).unwrap();
+    mgr.delete_service_safe_point(&ctx, &sp).unwrap();
+    assert_eq!(std::fs::read_to_string(&set).unwrap(), "br-g");
+    assert_eq!(std::fs::read_to_string(&del).unwrap(), "br-g");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn hint_gc_keyspace_signal_files() {
+    let ctx = Context::background();
+    let dir = std::env::temp_dir().join(format!("br-hint-gc-keyspace-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (set, del) = (dir.join("set"), dir.join("del"));
+    let _set = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/br/pkg/gc/hint-gc-keyspace-set-barrier", &format!("1*return(\"{}\")", set.display()));
+    let _del = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/br/pkg/gc/hint-gc-keyspace-delete-barrier", &format!("1*return(\"{}\")", del.display()));
+    let mgr = new_manager(Arc::new(MockPdClient::default()), 7);
+    let sp = BrServiceSafePoint { id: "br-k".into(), ttl: 300, backup_ts: 1000 };
+    mgr.set_service_safe_point(&ctx, &sp).unwrap();
+    mgr.delete_service_safe_point(&ctx, &sp).unwrap();
+    assert_eq!(std::fs::read_to_string(&set).unwrap(), "keyspace=7\nid=br-k\n");
+    assert_eq!(std::fs::read_to_string(&del).unwrap(), "keyspace=7\nid=br-k\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

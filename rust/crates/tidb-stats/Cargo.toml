@@ -12,7 +12,9 @@ autotests = false
 workspace = true
 
 [dependencies]
+hashbrown.workspace = true
 tidb-expr = { path = "../tidb-expr" }
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-errno = { path = "../tidb-errno" }
@@ -32,10 +34,12 @@ tidb-codec = { path = "../tidb-codec" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-model = { path = "../tidb-model" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-ast = { path = "../tidb-ast" }
 tidb-stats-handle-globalstats = { path = "../tidb-stats-handle-globalstats" }
 serde_json.workspace = true

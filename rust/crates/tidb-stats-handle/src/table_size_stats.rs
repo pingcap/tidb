@@ -13,11 +13,11 @@
 // limitations under the License.
 
 //! The in-process store's [`TableSizeSource`]: the estimates Go's
-//! `cache.TableRowStatsCache` serves (`tidb_stats_handle_cache::table_size_stats`),
+//! `cache.TableRowStatsCache` serves (`tidb_stats_handle_storage::table_size_stats`),
 //! read from this handle's table statistics.
 
 use tidb_infoschema::SessionExtendedInfoSchema;
-use tidb_stats_handle_cache::table_size_stats::{estimates_from, TableSizeSource, TableStorageEstimate};
+use tidb_stats_handle_storage::table_size_stats::{estimates_from, TableSizeSource, TableStorageEstimate};
 
 /// The estimates of every stored table in `catalog`, from the catalog's own
 /// table statistics (the in-process store's statistics handle).

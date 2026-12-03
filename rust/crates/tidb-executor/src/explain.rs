@@ -146,6 +146,8 @@ fn plan_encodings(
         false,
         &[],
     );
+    let mut full = full;
+    mock_plan_row_count(physical, &mut full);
     let mut encoded = String::new();
     for root in &full {
         encode_observed_operator(root, 0, &mut encoded);
@@ -172,7 +174,40 @@ fn plan_encodings(
         false,
         &[],
     );
+    let mut costed = costed;
+    mock_plan_row_count(physical, &mut costed);
     (encoded_plan, explain_binary_plan(statement_context, costed))
+}
+
+/// Go `EncodeFlatPlan`'s `mockPlanRowCount`: every operator of the main
+/// plan's select part (`FlatPlanTree.GetSelectPlan`: below a DML root, up to
+/// its foreign-key checks and cascades) gets the failpoint's row count. Go
+/// sets it on the plans themselves, so the binary plan carries it too.
+fn mock_plan_row_count(physical: &PhysicalPlan, roots: &mut [ExplainOperator]) {
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/mockPlanRowCount", |value| {
+        fn set(operator: &mut ExplainOperator, rows: f64) {
+            operator.estimated_rows = Some(rows);
+            for child in &mut operator.children {
+                set(child, rows);
+            }
+        }
+        let rows = value.int() as f64;
+        let Some(main) = roots.first_mut() else {
+            return;
+        };
+        match physical {
+            PhysicalPlan::Dml(_) => {
+                for child in main
+                    .children
+                    .iter_mut()
+                    .take_while(|child| !child.operator.starts_with("Foreign_Key_"))
+                {
+                    set(child, rows);
+                }
+            }
+            _ => set(main, rows),
+        }
+    });
 }
 
 /// Derives and publishes the process-info fields for `physical`, rendering

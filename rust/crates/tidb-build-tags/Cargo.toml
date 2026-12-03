@@ -47,3 +47,6 @@ tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-systimemon = { path = "../tidb-systimemon" }
 tidb-traceevent = { path = "../tidb-traceevent" }
 tidb-tracing = { path = "../tidb-tracing" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

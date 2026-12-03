@@ -29,6 +29,8 @@
 pub(crate) mod sampling;
 mod virtual_samples;
 
+pub use sampling::encode_columns_request;
+
 use std::collections::{BTreeMap, HashSet};
 
 use tidb_datatype::UNSPECIFIED_LENGTH;
@@ -199,7 +201,7 @@ where
     let error = |e: String| AnalyzeError::unsupported(e);
     let num_buckets = usize::try_from(options.num_buckets).map_err(|_| error("invalid ANALYZE bucket count".to_owned()))?;
     let num_topn = u32::try_from(options.num_topn).map_err(|_| error("invalid ANALYZE TopN count".to_owned()))?;
-    let cancellation = std::sync::Arc::new(tidb_txnkv::CancelHandle::default());
+    let cancellation = std::sync::Arc::new(tidb_kv::CancelHandle::default());
     let _cancel_guard = sampling::SamplingCancellation::start(killer, cancellation.clone())?;
     // Go `buildAnalyzeIndexPushdown`.
     let exec = crate::analyze_idx::AnalyzeIndexExec {
@@ -511,6 +513,7 @@ mod tests {
                 &plan,
                 &schema,
                 collector,
+                None,
             )
             .unwrap();
             assert_eq!(result.stats.columns.len(), 1);
@@ -687,6 +690,8 @@ mod tests {
         let request = schema
             .request(&plan, &AnalyzeOptions::default(), 0.01, 0, 0)
             .unwrap();
+        let request: tidb_proto::tipb::AnalyzeReq =
+            prost::Message::decode(request.data.as_slice()).unwrap();
         let columns = request.col_req.unwrap();
         assert_eq!(columns.primary_column_ids, vec![8, 7]);
         assert_eq!(columns.column_groups[0].column_offsets, vec![1, 0]);
@@ -713,6 +718,8 @@ mod tests {
         let request = schema
             .request(&plan, &AnalyzeOptions::default(), 0.01, 0, 0)
             .unwrap();
+        let request: tidb_proto::tipb::AnalyzeReq =
+            prost::Message::decode(request.data.as_slice()).unwrap();
         let columns = request.col_req.unwrap();
         assert_eq!(columns.columns_info.len(), 2);
         assert_eq!(columns.columns_info[1].column_id, Some(-1));

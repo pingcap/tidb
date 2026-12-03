@@ -268,6 +268,13 @@ impl CteProducer {
         if !self.executor_opened {
             return Ok(());
         }
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mock_cte_exec_panic_avoid_deadlock")
+            .is_some_and(|val| val.bool())
+        {
+            // Go mocks an oom panic, `ErrMemoryExceedForQuery` for error
+            // identification in recovery work.
+            std::panic::panic_any(tidb_exeerrors::ERR_MEMORY_EXCEED_FOR_QUERY.clone());
+        }
         let mut first_error = self.seed.close().err();
         if let Some(recursive) = self.recursive.as_mut() {
             if let Err(error) = recursive.close() {
@@ -334,6 +341,7 @@ impl CteProducer {
     }
 
     fn compute_seed(&mut self) -> Result<(), ExecError> {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testCTESeedPanic");
         self.current_iteration = 0;
         self.iter_in.lock().unwrap().set_iter(0);
         let mut chunks = Vec::new();
@@ -422,6 +430,7 @@ impl CteProducer {
     }
 
     fn compute_recursive(&mut self) -> Result<(), ExecError> {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testCTERecursivePanic");
         if self.recursive.is_none() || self.iter_in.lock().unwrap().num_chunks() == 0 {
             return Ok(());
         }
@@ -437,6 +446,7 @@ impl CteProducer {
             return Ok(());
         }
 
+        let mut iter_num: u64 = 0;
         loop {
             let mut chunk = self
                 .recursive
@@ -453,6 +463,17 @@ impl CteProducer {
                     .ok_or_else(|| ExecError::internal("recursive CTE output storage is absent"))?
                     .add_chunk(chunk)?;
                 continue;
+            }
+            iter_num += 1;
+            if let Some(max_iter) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertIterTableSpillToDisk") {
+                if iter_num > 0
+                    && iter_num < max_iter.int() as u64
+                    && self.iter_in.lock().unwrap().disk_bytes() == 0
+                    && self.iter_out.as_ref().map_or(0, |output| output.disk_bytes()) == 0
+                    && self.result.lock().unwrap().disk_bytes() == 0
+                {
+                    panic!("assert row container spill disk failed");
+                }
             }
 
             self.finish_iteration()?;

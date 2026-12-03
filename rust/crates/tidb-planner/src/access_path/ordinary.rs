@@ -42,18 +42,16 @@ pub(crate) fn filter_selectivity(
         .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR)
 }
 
-/// Derive the range, physical key layout and filter partition together.
-/// Ordinary paths and OR branch alternatives must use the same detacher.
-/// Go `fillIndexPath` fills `path` in place: `FullIdxCols`, `IdxCols`, the
-/// ranges and access conditions, and (Go `deriveIndexPathStats`) the
-/// index/table filter partition.
+/// Go `fillIndexPath` with its `detachCondAndBuildRangeForPath`: fills
+/// `path` in place with `FullIdxCols`, `IdxCols` (the appended clustered
+/// handle included), the ranges, the access conditions, and every remaining
+/// condition as a table filter. Ordinary paths and OR branch alternatives
+/// use the same detacher.
 pub(crate) fn fill_index_path(
     source: &DataSource,
     path: &mut AccessPath,
     conditions: &[Expression],
     context: &AccessPathDerivationContext<'_>,
-    prefix_single_scan: bool,
-    correlated_access: bool,
 ) -> Result<(), PlanError> {
     let index = path.index.clone().expect("an index path reads its index");
     let index = &index;
@@ -65,7 +63,7 @@ pub(crate) fn fill_index_path(
     let suffix = source.handle_cols_to_append(index, &columns);
     full_columns.extend(suffix.iter().cloned().map(Some));
     columns.extend(suffix);
-    let mut detached = if conditions.is_empty() || columns.is_empty() {
+    let detached = if conditions.is_empty() || columns.is_empty() {
         tidb_ranger::detacher::DetachRangeResult {
             ranges: tidb_ranger::points::full_range(),
             remained_conds: conditions.to_vec(),
@@ -86,27 +84,13 @@ pub(crate) fn fill_index_path(
                 ),
                 // Go returns `ConvertTo`'s typed error as it is.
                 tidb_ranger::points::PointBuilderError::Terror(error) => PlanError::from(error),
+                // Go's `errInvalidTimestampRange` never leaves the ranger: it becomes
+                // a range fallback there.
+                error @ tidb_ranger::points::PointBuilderError::InvalidTimestampRange => PlanError::from(
+                    tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[error.to_string().into()]),
+                ),
             })?
     };
-    // IndexMerge partial readers do not rebuild ranges per outer row yet, so
-    // only ordinary paths take Go's correlated access prefix.
-    let correlated_access_count = if correlated_access {
-        split_correlated_access(&mut detached, &columns)
-    } else {
-        0
-    };
-    let (index_filters, table_filters): (Vec<_>, Vec<_>) = detached
-        .remained_conds
-        .iter()
-        .cloned()
-        .partition(|condition| {
-            tidb_planner_core_operator_logicalop::data_source::index_covers_condition(
-                source,
-                index,
-                condition,
-                prefix_single_scan,
-            )
-        });
     path.full_idx_cols = Some(full_columns);
     path.idx_cols = columns;
     path.ranges = detached.ranges;
@@ -115,38 +99,113 @@ pub(crate) fn fill_index_path(
     path.eq_or_in_cond_count = detached.eq_or_in_count;
     path.is_dnf_cond = detached.is_dnf_cond;
     path.min_access_conds_for_dnf_cond = detached.min_access_conds_for_dnf_cond;
-    path.index_filters = index_filters;
-    path.table_filters = table_filters;
+    path.index_filters = Vec::new();
+    path.table_filters = detached.remained_conds;
     path.count_after_index = None;
-    path.correlated_access_count = correlated_access_count;
+    path.correlated_access_count = 0;
+    path.const_col_ids = Vec::new();
+    // Go `detachCondAndBuildRangeForPath`: `ConstCols[i] = ColumnValues[i]
+    // != nil`.
+    path.const_cols = (0..path.idx_cols.len())
+        .map(|i| detached.column_values.get(i).is_some_and(Option::is_some))
+        .collect();
     Ok(())
+}
+
+/// Go `scaleCorColCountAfterAccess`: scales the min/max row estimates by the
+/// same factor the correlated equalities applied to CountAfterAccess. Those
+/// equalities cannot become ranges at plan time, so CountAfterAccess is
+/// re-derived by dividing by each correlated column's NDV while the min/max
+/// still describe the pre-split ranges; left alone, a path that started from
+/// a full range keeps a table-sized max next to a one-row estimate, and
+/// skyline pruning's risk comparison drops it before cost is considered.
+/// Scaling rather than collapsing keeps the spread the other predicates
+/// contributed.
+fn scale_cor_col_count_after_access(
+    count_after_access: f64,
+    min_count_after_access: &mut f64,
+    max_count_after_access: &mut f64,
+    count_before_split: f64,
+) {
+    if count_before_split <= 0.0 {
+        *min_count_after_access = count_after_access;
+        *max_count_after_access = count_after_access;
+        return;
+    }
+    let scale = count_after_access / count_before_split;
+    *min_count_after_access *= scale;
+    *max_count_after_access *= scale;
+}
+
+/// Go `deriveStats4DataSource`'s loop: `fillIndexPath` for every index path
+/// in `AllPossibleAccessPaths`, ahead of `deriveStatsByFilter`, whose
+/// `Selectivity` takes these paths' ranges as they are.
+pub(crate) fn fill_index_paths(
+    source: &mut DataSource,
+    context: &AccessPathDerivationContext<'_>,
+) -> Result<(), PlanError> {
+    for position in 0..source.all_possible_access_paths.len() {
+        if source.all_possible_access_paths[position].is_table_path() {
+            continue;
+        }
+        let mut path = source.all_possible_access_paths[position].clone();
+        fill_index_path(source, &mut path, &source.pushed_down_conds, context)?;
+        source.all_possible_access_paths[position] = path;
+    }
+    Ok(())
+}
+
+/// Go `splitIndexFilterConditions` as `deriveIndexPathStats` applies it:
+/// the table filters the index covers move to `IndexFilters`.
+pub(crate) fn split_index_filter_conditions(
+    source: &DataSource,
+    index: &tidb_model::GoShared<tidb_model::IndexInfo>,
+    path: &mut AccessPath,
+    prefix_single_scan: bool,
+) {
+    let (index_filters, table_filters): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut path.table_filters)
+            .into_iter()
+            .partition(|condition| {
+                tidb_planner_core_operator_logicalop::data_source::index_covers_condition(
+                    source,
+                    index,
+                    condition,
+                    prefix_single_scan,
+                )
+            });
+    path.index_filters.extend(index_filters);
+    path.table_filters = table_filters;
 }
 
 /// Go `deriveIndexPathStats` / `deriveCommonHandleTablePathStats`: when every
 /// access condition is an equality or IN, `SplitCorColAccessCondFromFilters`
 /// extends the access prefix with `index_col = correlated_col` filters (and
 /// at most one closing correlated range) whose ranges the executor rebuilds
-/// for every outer row. Returns how many conditions moved.
+/// for every outer row. Returns how many conditions moved, and the ids of
+/// the full-length columns their equalities pin (Go `markConstCol`).
 fn split_correlated_access(
-    detached: &mut tidb_ranger::detacher::DetachRangeResult,
+    access_conds: &mut Vec<Expression>,
+    remained_conds: &mut Vec<Expression>,
+    eq_or_in_count: usize,
     columns: &[(Column, i64)],
-) -> usize {
-    if columns.is_empty() || detached.eq_or_in_count != detached.access_conds.len() {
-        return 0;
+) -> (usize, Vec<i64>) {
+    if columns.is_empty() || eq_or_in_count != access_conds.len() {
+        return (0, Vec::new());
     }
     let (cols, lengths): (Vec<_>, Vec<_>) = columns.iter().cloned().unzip();
-    let (accesses, remained) = tidb_planner_core_operator_logicalop::data_source_paths::split_correlated_access_conditions(
-        &detached.remained_conds,
+    let (accesses, remained, const_cols) = tidb_planner_core_operator_logicalop::data_source_paths::split_correlated_access_conditions(
+        remained_conds,
         &cols,
         &lengths,
-        detached.eq_or_in_count,
+        eq_or_in_count,
     );
     let moved = accesses.len();
     if moved > 0 {
-        detached.access_conds.extend(accesses);
-        detached.remained_conds = remained;
+        access_conds.extend(accesses);
+        *remained_conds = remained;
     }
-    moved
+    (moved, const_cols.into_iter().map(|i| columns[i].0.unique_id).collect())
 }
 
 /// Go's CountAfterAccess for an access prefix extended by correlated
@@ -193,10 +252,18 @@ pub(crate) fn derive_index_path_stats(
         .cloned()
         .expect("an index path reads its index");
     let index = &index;
+    // Go `deriveStats4DataSource` filled every index path before
+    // `deriveStatsByFilter` (`fill_index_paths`).
     let mut path = source.all_possible_access_paths[position].clone();
-    fill_index_path(
-        source, &mut path, &source.pushed_down_conds, context, prefix_single_scan, true,
-    )?;
+    // Go `deriveIndexPathStats`: with every access condition an equality or
+    // IN, `SplitCorColAccessCondFromFilters` extends the access prefix.
+    (path.correlated_access_count, path.const_col_ids) = split_correlated_access(
+        &mut path.access_conds,
+        &mut path.table_filters,
+        path.eq_or_in_cond_count,
+        &path.idx_cols,
+    );
+    split_index_filter_conditions(source, index, &mut path, prefix_single_scan);
     let idx_cols = &path.idx_cols;
     // Go `detachCondAndBuildRangeForPath`: the path's `CountAfterAccess`
     // and its bounds come from the index's statistics over the ranges
@@ -230,16 +297,38 @@ pub(crate) fn derive_index_path_stats(
     let estimate = Some(derived)
         .map(|mut estimate| {
             if !correlated_columns.is_empty() {
+                let count_before_split = estimate.est;
                 estimate.est = correlated_access_count_after_access(
                     source,
                     estimate.est,
                     &correlated_columns,
                 );
+                scale_cor_col_count_after_access(
+                    estimate.est,
+                    &mut estimate.min_est,
+                    &mut estimate.max_est,
+                    count_before_split,
+                );
             }
             if let (Some(filtered), Some(table)) =
                 (source.base.base.stats_info(), source.table_stats.as_ref())
             {
-                if estimate.est + tidb_planner_core_cost::TOLERANCE_FACTOR < filtered.row_count() {
+                if estimate.est + tidb_planner_core_cost::TOLERANCE_FACTOR < filtered.row_count()
+                    && super::index_merge::path_ranges_include_appended_handle(&path)
+                {
+                    // Go `adjustCountAfterAccess`: "the handle predicates were
+                    // credited with deliberately damped exponential backoff, so
+                    // falling below the independence-leaning stats.RowCount is
+                    // expected ... Align to stats.RowCount without the
+                    // SelectionFactor penalty."
+                    estimate.min_est = if estimate.min_est > 0.0 {
+                        estimate.min_est.min(estimate.est)
+                    } else {
+                        estimate.est
+                    };
+                    estimate.est = filtered.row_count();
+                    estimate.max_est = estimate.max_est.max(estimate.est);
+                } else if estimate.est + tidb_planner_core_cost::TOLERANCE_FACTOR < filtered.row_count() {
                     estimate.min_est = if estimate.min_est > 0.0 {
                         estimate.min_est.min(estimate.est)
                     } else {
@@ -324,8 +413,14 @@ pub(crate) fn detach_table_path(
         ),
         // Go returns `ConvertTo`'s typed error as it is.
         tidb_ranger::points::PointBuilderError::Terror(error) => PlanError::from(error),
+        // Go's `errInvalidTimestampRange` never leaves the ranger: it becomes
+        // a range fallback there.
+        error @ tidb_ranger::points::PointBuilderError::InvalidTimestampRange => PlanError::from(
+            tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[error.to_string().into()]),
+        ),
     };
     let mut correlated_access_count = 0;
+    let mut const_col_ids = Vec::new();
     let detached = if common_index.is_some() {
         if conditions.is_empty() || common_columns.is_empty() {
             tidb_ranger::detacher::DetachRangeResult {
@@ -339,7 +434,13 @@ pub(crate) fn detach_table_path(
                 .detach_index_range(conditions, &columns, &lengths)
                 .map_err(map_error)?;
             if correlated_access {
-                correlated_access_count = split_correlated_access(&mut detached, &common_columns);
+                (correlated_access_count, const_col_ids) =
+                    split_correlated_access(
+                        &mut detached.access_conds,
+                        &mut detached.remained_conds,
+                        detached.eq_or_in_count,
+                        &common_columns,
+                    );
             }
             detached
         }
@@ -395,6 +496,15 @@ pub(crate) fn detach_table_path(
         }
         detached
     };
+    // Go `detachCondAndBuildRangeForPath` fills `ConstCols` for the
+    // common-handle path it builds ranges for.
+    path.const_cols = if common_index.is_some() {
+        (0..common_columns.len())
+            .map(|i| detached.column_values.get(i).is_some_and(Option::is_some))
+            .collect()
+    } else {
+        Vec::new()
+    };
     path.idx_cols = common_columns;
     path.ranges = detached.ranges;
     path.access_conds = detached.access_conds;
@@ -404,6 +514,7 @@ pub(crate) fn detach_table_path(
     path.min_access_conds_for_dnf_cond = detached.min_access_conds_for_dnf_cond;
     path.table_filters = detached.remained_conds;
     path.correlated_access_count = correlated_access_count;
+    path.const_col_ids = const_col_ids;
     path.row_estimate = None;
     Ok(())
 }
@@ -432,20 +543,26 @@ fn is_handle_eq_correlated(condition: &Expression, handle: &Column) -> bool {
 pub(crate) fn prune_estimate_range(
     ranges: &[tidb_ranger::Range],
     keep_columns: usize,
-) -> Vec<tidb_ranger::Range> {
-    ranges
+) -> Result<tidb_ranger::types::Ranges, tidb_codec::CodecError> {
+    // Go master 94b834d94b6: truncating a bound widens it to the whole
+    // prefix, so a bound that lost values becomes inclusive (otherwise
+    // `(10 1, 10 +inf]` would collapse to the empty `(10, 10]`), and ranges
+    // that collapse to the same prefix are merged so the prefix rows are not
+    // counted once per pruned range.
+    let estimate_ranges = ranges
         .iter()
         .map(|range| {
             let width = keep_columns.min(range.low_val.len());
             tidb_ranger::Range {
-                low_val: range.low_val[..width].to_vec(),
-                high_val: range.high_val[..width].to_vec(),
+                low_val: range.low_val[..width].to_vec().into(),
+                high_val: range.high_val[..width].to_vec().into(),
                 collators: range.collators[..width.min(range.collators.len())].to_vec(),
-                low_exclude: range.low_exclude,
-                high_exclude: range.high_exclude,
+                low_exclude: range.low_exclude && range.low_val.len() <= keep_columns,
+                high_exclude: range.high_exclude && range.high_val.len() <= keep_columns,
             }
         })
-        .collect()
+        .collect();
+    tidb_ranger::ranger::union_ranges(estimate_ranges, false)
 }
 
 /// Go `deriveTablePathStats` / `deriveCommonHandleTablePathStats` over the
@@ -493,18 +610,28 @@ pub(crate) fn fill_table_path(
             None => Some(estimate_int_table_path(source, path, context)?),
         };
     }
+    let mut count_before_split = None;
     if path.correlated_access_count > 0 {
         let first = path.eq_or_in_cond_count;
         let columns = path.idx_cols[first..first + path.correlated_access_count]
             .iter()
             .map(|(column, _)| column.clone())
             .collect::<Vec<_>>();
+        count_before_split = count_after_access;
         count_after_access = count_after_access
             .map(|count| correlated_access_count_after_access(source, count, &columns));
     }
     let estimate = common_estimate;
     let mut min_count_after_access = estimate.map_or(0.0, |estimate| estimate.min_est);
     let mut max_count_after_access = estimate.map_or(0.0, |estimate| estimate.max_est);
+    if let (Some(before), Some(count)) = (count_before_split, count_after_access) {
+        scale_cor_col_count_after_access(
+            count,
+            &mut min_count_after_access,
+            &mut max_count_after_access,
+            before,
+        );
+    }
     if let (Some(count), Some(filtered), Some(table)) = (
         count_after_access.as_mut(),
         source.base.base.stats_info(),

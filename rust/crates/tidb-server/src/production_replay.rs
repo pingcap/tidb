@@ -100,13 +100,23 @@ impl ReplaySession for UnistoreSession {
         // reads are the server's result-set packets, so the comparison reads
         // exactly those: the connection's own writer frames the result and it
         // is decoded as mysql-tester decodes it.
+        // Go `clientConn.dispatch`'s `initResultEncoder`, once per command:
+        // the session's `@@character_set_results`, as `mysql_connection`
+        // builds it (an unregistered name is Go's unset state).
+        let result_encoder = tidb_format_textrow::result_encoder::ResultEncoder::new(
+            QuerySession::result_charset(&self.session).as_ref(),
+        )
+        .unwrap_or_else(|_| tidb_format_textrow::result_encoder::ResultEncoder::null());
         let response = match QuerySession::execute_stmt(&mut self.session, sql, &stmt)
             .map_err(driver_error)?
         {
             Some(mut result) => Some(
                 crate::connection_resultset::write_connection_result_set(
                     result.source(),
-                    crate::resultset::ResultSetOptions::default(),
+                    crate::resultset::ResultSetOptions {
+                        result_encoder,
+                        ..crate::resultset::ResultSetOptions::default()
+                    },
                     1024,
                 )
                 .map_err(|error| source_error(error.cause))?,
@@ -252,6 +262,10 @@ struct UnistoreConnections {
     /// The node's status listener: the recording server served its CLUSTER_*
     /// tables' TiDB tasks there.
     _status: crate::http_status::StatusServer,
+    /// Go `BootstrapSession`'s `dom.InitDistTaskLoop()`, as the server's
+    /// main holds it: IMPORT INTO's prechecks run on the task manager's
+    /// sessions.
+    _dist_task_loop: tidb_domain_core::domain::dist_task::DistTaskLoop,
     users: Arc<ConfiguredUserStore>,
     sessions: BTreeMap<String, UnistoreSession>,
     current: String,
@@ -372,9 +386,12 @@ impl ReplayBackend for UnistoreConnections {
             stack.factory.session_manager(),
         );
         let status = crate::node_status::serve_status_for_test(&config, &stack.factory);
+        // Go `BootstrapSession` ends with `dom.InitDistTaskLoop()`.
+        let dist_task_loop = stack.factory.init_dist_task_loop()?;
         let mut pool = UnistoreConnections {
             stack,
             _status: status,
+            _dist_task_loop: dist_task_loop,
             users,
             sessions: BTreeMap::new(),
             current: DEFAULT_CONNECTION.to_owned(),
@@ -505,10 +522,6 @@ fn replay_topics() {
     }
 }
 
-/// Statements whose recording is older than the Go on this branch, each
-/// confirmed by running it through that Go: Go now prints `USE_INDEX(`t`)`
-/// where the recording has `USE_INDEX(`t` )`. Exact: a statement that stops
-/// diverging leaves the list.
 /// Statements whose recorded answer depends on when a background loop ticked
 /// relative to the statements, in TiDB and in this replay alike, so either
 /// answer is TiDB's: the estimate of `t`'s global (dynamic-prune) statistics
@@ -523,11 +536,37 @@ const TIMING_DEPENDENT_RECORDINGS: &[&str] = &[
     "[planner/core/casetest/partition/partition_pruner] explain format = 'brief' select * from t where b in (1,2) and a like '%a%';",
 ];
 
+/// Statements whose recording is older than the Go this rewrite follows,
+/// each confirmed against that Go: Go now prints `USE_INDEX(`t`)` where the
+/// recording has `USE_INDEX(`t` )`, and Go master's `executor/show` result
+/// lists SOUNDEX (7844a33138d) in `SHOW BUILTINS`; Go master's
+/// `ddl/column_modify` result (307fb3d6ead) allows converting a binary
+/// column to utf8, utf8mb4 and latin1, leaving it `varchar(10) CHARACTER SET
+/// latin1 COLLATE latin1_bin`; Go master (d152e4b78d3) answers LEFT JOIN
+/// LATERAL where the recording has `Error 3809`. An entry starting with
+/// `[topic]` matches that topic's statement only. Exact: a statement that
+/// stops diverging leaves the list.
 const STALE_RECORDINGS: &[&str] = &[
     "batch on a limit 10 dry run insert into t1 select /*+ USE_INDEX(t) */ * from t;",
     "batch on a limit 10 dry run insert into t1 select /*+ USE_INDEX(t) */ * from t on duplicate key update t1.b=t.b;",
     "batch on a limit 10 dry run delete /*+ USE_INDEX(t) */ from t;",
+    "show builtins;",
+    "[ddl/column_modify] alter table t modify column a varchar(10) charset utf8 collate utf8_bin;",
+    "[ddl/column_modify] alter table t modify column a varchar(10) charset utf8mb4 collate utf8mb4_bin;",
+    "[ddl/column_modify] alter table t modify column a varchar(10) charset latin1 collate latin1_bin;",
+    "[ddl/column_modify] show create table t;",
+    "[planner/core/lateral_join] select * from t1 left join lateral (select b from t2 where t2.a = t1.a limit 1) as lat on true order by t1.a;",
 ];
+
+/// Whether a divergence `headline` (`--- [topic] statement`) is the stale
+/// recording `entry`.
+fn stale_recording_matches(headline: &str, entry: &str) -> bool {
+    if entry.starts_with('[') {
+        headline.ends_with(entry)
+    } else {
+        headline.ends_with(&format!("] {entry}"))
+    }
+}
 
 /// The gate: every enrolled topic replays to its end and matches TiDB's
 /// recording, except [`STALE_RECORDINGS`], and no statement TiDB answered is
@@ -619,7 +658,7 @@ fn integration_corpus_matches_recordings() {
     let is_stale = |headline: &String| {
         STALE_RECORDINGS
             .iter()
-            .any(|sql| headline.ends_with(&format!("] {sql}")))
+            .any(|entry| stale_recording_matches(headline, entry))
     };
     let is_timing_dependent = |headline: &String| {
         TIMING_DEPENDENT_RECORDINGS.iter().any(|line| headline.ends_with(line))
@@ -630,7 +669,7 @@ fn integration_corpus_matches_recordings() {
         .collect();
     let still_stale = STALE_RECORDINGS
         .iter()
-        .filter(|sql| divergences.iter().any(|headline| headline.ends_with(&format!("] {sql}"))))
+        .filter(|entry| divergences.iter().any(|headline| stale_recording_matches(headline, entry)))
         .count();
     eprintln!(
         "integration corpus: {} topics, {} divergences ({} stale recordings), {} refused",
@@ -639,6 +678,11 @@ fn integration_corpus_matches_recordings() {
         still_stale,
         refused.len(),
     );
+    // The refusals print before the divergence assertion fires, so one run
+    // reports both lists.
+    if !refused.is_empty() && !real.is_empty() {
+        eprintln!("{} statements TiDB answered were refused:\n  {}", refused.len(), refused.join("\n  "));
+    }
     assert!(
         real.is_empty(),
         "{} statements diverge from TiDB's recording:\n  {}",

@@ -15,6 +15,9 @@
 //! The repository's sysvars on a node: `SET GLOBAL` runs the `SetGlobal`
 //! hooks `worker.go`'s `init` registers.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::sync::Arc;
 
 use tidb_session::domain::cluster_session_node::DomainSessions as _;

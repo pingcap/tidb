@@ -193,10 +193,36 @@ impl InfoSyncer {
 
     /// Go `initResourceManagerClient`: PD's client, or a fresh mock.
     pub fn init_resource_manager_client(&self, client: Option<Arc<dyn ResourceManagerClient>>) {
-        write(
-            &self.resource_manager_client,
-            client.unwrap_or_else(|| Arc::new(MockResourceManagerClient::new())),
-        );
+        let cli = client.unwrap_or_else(|| Arc::new(MockResourceManagerClient::new()));
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/domain/infosync/managerAlreadyCreateSomeGroups", |val| {
+            if val.bool() {
+                let ru_group = |name: &str| rmpb::ResourceGroup {
+                    name: name.to_owned(),
+                    mode: rmpb::GroupMode::RuMode as i32,
+                    r_u_settings: Some(rmpb::GroupRequestUnitSettings {
+                        r_u: Some(rmpb::TokenBucket {
+                            settings: Some(rmpb::TokenLimitSettings {
+                                fill_rate: 1_000_000,
+                                burst_limit: -1,
+                                ..rmpb::TokenLimitSettings::default()
+                            }),
+                            ..rmpb::TokenBucket::default()
+                        }),
+                        ..rmpb::GroupRequestUnitSettings::default()
+                    }),
+                    ..rmpb::ResourceGroup::default()
+                };
+                for name in [tidb_model::DEFAULT_RESOURCE_GROUP_NAME, "oltp"] {
+                    if let Err(error) = cli.add_resource_group(ru_group(name)) {
+                        tidb_logutil::bg_logger().warn(
+                            "fail to create default group",
+                            &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                        );
+                    }
+                }
+            }
+        });
+        write(&self.resource_manager_client, cli);
     }
 
     /// Go `InfoSyncer.pdHTTPCli`; `None` on a node without PD.
@@ -512,7 +538,7 @@ fn columnar_progress(
     table_id: i64,
     index_id: Option<i64>,
     tikv_stores: &[pd_http::StoreInfo],
-    ready_of: fn(&ColumnarStatusResp) -> u64,
+    ready_of: &dyn Fn(&ColumnarStatusResp, &pd_http::StoreInfo) -> Result<u64, String>,
 ) -> Result<f64, String> {
     let security = tiflash_replica_manager().security();
     let mut ready = 0;
@@ -536,7 +562,7 @@ fn columnar_progress(
             }
             continue;
         };
-        ready += ready_of(&columnar_status);
+        ready += ready_of(&columnar_status, store_stat)?;
         total += columnar_status.total;
     }
     if total == 0 {
@@ -547,7 +573,7 @@ fn columnar_progress(
 
 /// Go `infosync.CalculateColumnarProgress` calculates columnar progress.
 pub fn calculate_columnar_progress(table_id: i64, tikv_stores: &[pd_http::StoreInfo]) -> Result<f64, String> {
-    columnar_progress(table_id, None, tikv_stores, |status| status.ready)
+    columnar_progress(table_id, None, tikv_stores, &|status, _| Ok(status.ready))
 }
 
 /// Go `infosync.CalculateColumnarIndexProgress` calculates columnar index
@@ -555,9 +581,21 @@ pub fn calculate_columnar_progress(table_id: i64, tikv_stores: &[pd_http::StoreI
 pub fn calculate_columnar_index_progress(
     table_id: i64,
     index_id: i64,
+    columnar_index_type: tidb_model::ColumnarIndexType,
     tikv_stores: &[pd_http::StoreInfo],
 ) -> Result<f64, String> {
-    columnar_progress(table_id, Some(index_id), tikv_stores, |status| status.vector_index_ready)
+    columnar_progress(table_id, Some(index_id), tikv_stores, &|status, store_stat| {
+        if columnar_index_type == tidb_model::ColumnarIndexType::FULLTEXT {
+            if !status.has_fts_index_ready {
+                return Err(format!(
+                    "fts-index-ready not found in TiKV columnar_status response from {} (store {}); please check TiKV version",
+                    store_stat.store.status_address, store_stat.store.id
+                ));
+            }
+            return Ok(status.fts_index_ready);
+        }
+        Ok(status.vector_index_ready)
+    })
 }
 
 /// Go `infosync.GetTiFlashProgressStores`: the TiFlash write stores and the

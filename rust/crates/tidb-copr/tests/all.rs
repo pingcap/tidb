@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 mod key_ranges_source;
 mod cop_scan_string_selection_source;
 mod dag_zone_contract;

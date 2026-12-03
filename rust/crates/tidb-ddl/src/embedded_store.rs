@@ -25,7 +25,7 @@ use std::time::Duration;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_pd_client::ClusterSecurity;
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_unistore_tikv::kv_handler::KvHandler;
 use tidb_unistore_tikv::mvcc_store::MvccStore;
 use tidb_unistore_tikv::tso::InProcessPd;
@@ -62,7 +62,7 @@ pub struct InProcessStack {
     pub rpc: tidb_unistore::rpc::RpcClient,
     /// The store's request handler, whose committed data a bootstrapped
     /// store image is taken from.
-    pub handler: Arc<std::sync::Mutex<KvHandler>>,
+    pub handler: Arc<KvHandler>,
 }
 
 /// Builds [`InProcessStack`]; TiDB requests to peers use `security`, as Go's
@@ -97,7 +97,7 @@ pub fn in_process_stack_from_image_for_keyspace(
     if let Some(image) = image {
         store.load_data_image(image).map_err(SqlQueryError::unknown)?;
     }
-    let handler = Arc::new(std::sync::Mutex::new(KvHandler::new(store, Arc::clone(&regions))));
+    let handler = Arc::new(KvHandler::new(store, Arc::clone(&regions)));
     let (tikv_store, rpc) =
         embedded_tikv_store_for_keyspace(Arc::clone(&handler), Arc::clone(&regions), &pd, security,keyspace)?;
     // The bootstrapped cluster protocol -- async commit and 1PC are both ON
@@ -123,7 +123,7 @@ pub fn in_process_stack_from_image_for_keyspace(
 /// oracle, and loads its txn safe point from the mock PD's GC states like a
 /// real cluster's.
 pub fn embedded_tikv_store(
-    handler: Arc<std::sync::Mutex<KvHandler>>,
+    handler: Arc<KvHandler>,
     regions: Arc<tidb_unistore_tikv::region_manager::MockRegionManager>,
     pd: &InProcessPd,
     security: &ClusterSecurity,
@@ -139,7 +139,7 @@ pub fn embedded_tikv_store(
 
 /// Go `mockstore.newUnistore` with `WithCurrentKeyspaceMeta`.
 pub fn embedded_tikv_store_for_keyspace(
-    handler:Arc<std::sync::Mutex<KvHandler>>,
+    handler:Arc<KvHandler>,
     regions:Arc<tidb_unistore_tikv::region_manager::MockRegionManager>,
     pd:&InProcessPd,
     security:&ClusterSecurity,
@@ -148,7 +148,7 @@ pub fn embedded_tikv_store_for_keyspace(
     if let Some(meta)=keyspace.as_mut() {
         meta.config.entry("gc_management_type".into()).or_insert_with(||"keyspace_level".into());
     }
-    let mut config=tidb_txnkv::driver::tikv_store::cluster_security(security);
+    let mut config=tidb_kv::driver::tikv_store::cluster_security(security);
     if let Some(meta)=&keyspace {config=config.with_keyspace(&meta.name);}
     // Go `mockstore.NewMockStore` registers SYSTEM by default on nextgen.
     let keyspaces = if let Some(meta)=keyspace {vec![meta]} else if tidb_config_kerneltype::is_next_gen() {
@@ -174,7 +174,7 @@ pub fn embedded_tikv_store_for_keyspace(
 mod keyspace_tests {
     use super::*;
     use tidb_structure::transaction::RawTransaction as _;
-    use tidb_txnkv::{NewTxnStorage as _, NewTxnTransaction as _};
+    use tidb_kv::{NewTxnStorage as _, NewTxnTransaction as _};
 
     /// Go `zzprobe/o15_named_split.TestSplitRegionsInKeyspace`: split and
     /// duplicate/empty retries preserve logical transaction scan keys.
@@ -192,10 +192,10 @@ mod keyspace_tests {
                 let (_,result)=stack.tikv_store.block_on(stack.tikv_store.store().split_regions(keys,false,None));
                 result.unwrap();
             }
-            let mut txn=tidb_txnkv::kv_storage::Storage::begin_read_only(&stack.opener).unwrap();
-            let pairs=txn.scan(b"a",b"zz",None,&tidb_txnkv::rpc::UnaryCallContext::with_timeout(IN_PROCESS_TIMEOUT)).unwrap();
+            let mut txn=tidb_kv::kv_storage::Storage::begin_read_only(&stack.opener).unwrap();
+            let pairs=txn.scan(b"a",b"zz",None,&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), IN_PROCESS_TIMEOUT).0).unwrap();
             assert_eq!(pairs,vec![(b"a".to_vec(),b"a".to_vec()),(b"m".to_vec(),b"m".to_vec()),(b"z".to_vec(),b"z".to_vec())]);
-            txn.finish_without_writes().unwrap();
+            txn.rollback().unwrap();
         }
     }
 }

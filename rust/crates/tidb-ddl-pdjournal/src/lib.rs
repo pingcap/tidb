@@ -65,6 +65,10 @@
 //! be TiDB's is held back ([`HeldBack`]): its writes fail before PD
 //! ([`JournalError::HeldBack`]) until the operator resolves it.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod live;
 mod record;
 

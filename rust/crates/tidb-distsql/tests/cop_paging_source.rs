@@ -29,13 +29,13 @@ use tidb_copr::cop_paging::CopRuntimeConfig;
 use tidb_copr::cop_paging::ReadEngineGeneration;
 use tidb_copr::region_task::RegionTaskEnvelope;
 use tidb_copr::region_task::RegionTaskTopology;
-use tidb_txnkv::KeyRange;
+use tidb_kv::KeyRange;
 use tidb_copr::response_channel::ResponseChannelEvent;
 use tidb_proto::{
     CoprocessorExecDetails, CoprocessorExecDetailsV2, CoprocessorKeyRange, CoprocessorResponse,
     CoprocessorScanDetailV2, CoprocessorTimeDetail, CoprocessorTimeDetailV2, KvrpcLockInfo,
 };
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 use tidb_copr::key_ranges::KeyRanges;
 
 fn ranges(keys: &[&str]) -> KeyRanges {
@@ -53,8 +53,8 @@ fn ranges(keys: &[&str]) -> KeyRanges {
 
 fn split(start: &str, end: &str) -> CoprocessorKeyRange {
     CoprocessorKeyRange {
-        start: start.as_bytes().to_vec(),
-        end: end.as_bytes().to_vec(),
+        start: start.as_bytes().to_vec().into(),
+        end: end.as_bytes().to_vec().into(),
     }
 }
 
@@ -276,7 +276,7 @@ fn successful_page_updates_ema_grows_size_and_feeds_response_channel() {
                 start_key: b"e".to_vec().into(),
                 end_key: b"g".to_vec().into(),
             },
-        ],
+        ].into(),
         paging: true,
         paging_size: 128,
         ..Default::default()
@@ -304,7 +304,7 @@ fn successful_page_updates_ema_grows_size_and_feeds_response_channel() {
     assert_eq!(outcome.remaining_ranges[0].start_key, b"b");
     assert_eq!(state.predicted_read_bytes(), 1_000_000);
     assert_eq!(
-        state.next_response(),
+        state.next_response().map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(
             b"select-response".to_vec().into()
         ))
@@ -321,7 +321,7 @@ fn terminal_nil_range_cannot_resurrect_completed_paging_state() {
         ranges: vec![KeyRange {
             start_key: b"a".to_vec().into(),
             end_key: b"z".to_vec().into(),
-        }],
+        }].into(),
         paging: true,
         paging_size: 128,
         ..Default::default()
@@ -366,7 +366,7 @@ fn bounded_multi_page_channel_drains_then_emits_terminal_closed() {
         ranges: vec![KeyRange {
             start_key: b"a".to_vec().into(),
             end_key: b"z".to_vec().into(),
-        }],
+        }].into(),
         paging: true,
         paging_size: 128,
         response_channel_capacity: 2,
@@ -395,15 +395,15 @@ fn bounded_multi_page_channel_drains_then_emits_terminal_closed() {
         .unwrap();
 
     assert_eq!(
-        state.next_response(),
+        state.next_response().map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"page-1".to_vec().into()))
     );
     assert_eq!(
-        state.next_response(),
+        state.next_response().map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"page-2".to_vec().into()))
     );
-    assert_eq!(state.next_response(), Some(ResponseChannelEvent::Closed));
-    assert_eq!(state.next_response(), None);
+    assert_eq!(state.next_response().map(|(event, _)| event), Some(ResponseChannelEvent::Closed));
+    assert_eq!(state.next_response().map(|(event, _)| event), None);
 }
 
 #[test]
@@ -412,7 +412,7 @@ fn bounded_channel_applies_backpressure_before_continuation_mutation() {
         ranges: vec![KeyRange {
             start_key: b"a".to_vec().into(),
             end_key: b"z".to_vec().into(),
-        }],
+        }].into(),
         paging: true,
         paging_size: 128,
         response_channel_capacity: 1,
@@ -438,7 +438,7 @@ fn bounded_channel_applies_backpressure_before_continuation_mutation() {
         Err(CopPagingError::Backpressure { capacity: 1 })
     );
     assert_eq!(
-        state.next_response(),
+        state.next_response().map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"page-1".to_vec().into()))
     );
     let accepted = state
@@ -446,7 +446,7 @@ fn bounded_channel_applies_backpressure_before_continuation_mutation() {
         .unwrap();
     assert_eq!(accepted.remaining_ranges[0].start_key, b"t");
     assert_eq!(
-        state.next_response(),
+        state.next_response().map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"page-2".to_vec().into()))
     );
 }

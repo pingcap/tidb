@@ -12,6 +12,7 @@ description = "TiDB domain: Go pkg/domain's Domain and the cluster services it o
 test-util = []
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-mvservice = { path = "../tidb-mvservice" }
 tidb-timeutil = { path = "../tidb-timeutil" }
 tidb-metrics = { path = "../tidb-metrics" }
@@ -19,7 +20,6 @@ tidb-timer = { path = "../tidb-timer" }
 tidb-ingestor-ingestctrl = { path = "../tidb-ingestor-ingestctrl" }
 tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-domain-infosync = { path = "../tidb-domain-infosync" }
-tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-domain-crossks = { path = "../tidb-domain-crossks" }
 tidb-dxf-metering = { path = "../tidb-dxf-metering" }
 tidb-metering-sdk = { path = "../tidb-metering-sdk" }
@@ -111,7 +111,6 @@ tidb-stats-handle-cache = { path = "../tidb-stats-handle-cache" }
 tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
 tidb-stats-handle-metrics = { path = "../tidb-stats-handle-metrics" }
 tidb-stats-handle-usage = { path = "../tidb-stats-handle-usage" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-variable = { path = "../tidb-variable" }
@@ -124,6 +123,8 @@ serde_json.workspace = true
 workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
 flate2.workspace = true
 tidb-executor = { path = "../tidb-executor" }

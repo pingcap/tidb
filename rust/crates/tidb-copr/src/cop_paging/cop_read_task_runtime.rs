@@ -35,17 +35,16 @@ use crate::copr_cache::CoprCacheRequestContext;
 use crate::copr_cache::CoprCacheResponseContext;
 use crate::copr_cache::CoprCacheResponseOutcome;
 use crate::coprocessor_request::CoprocessorRequestEnvelope;
-use tidb_txnkv::KvRequestMetadata;
+use crate::key_ranges::KeyRanges;
+use tidb_kv::KvRequestMetadata;
 use crate::read_bytes_ema::ReadBytesEma;
 use crate::region_task::RegionTaskEnvelope;
 use crate::region_task::RegionTaskTopology;
-use tidb_txnkv::KeyRange;
-use tidb_txnkv::PartitionedKeyRanges;
-use tidb_txnkv::RequestType;
+use tidb_kv::KeyRange;
+use tidb_kv::PartitionedKeyRanges;
+use tidb_kv::RequestType;
 use crate::response_channel::ResponseChannelEvent;
-use tidb_txnkv::StoreType;
-
-const MAX_RANGES_PER_TASK_BUILD: usize = 25_000;
+use tidb_kv::StoreType;
 
 /// One immutable request attempt prepared before a transport owner exists.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,12 +54,6 @@ pub struct PreparedCopReadTask {
     page_index: u32,
     task: RegionTaskEnvelope,
     request: CoprocessorRequestEnvelope,
-    /// The request's protobuf encoding, built once. A task re-sends the same
-    /// immutable envelope on every retry and every limiter-wake re-poll, and
-    /// a perf capture of the SF50 q10 index-join probe showed those repeated
-    /// encodes running inline on the waking worker (17.6% encode + 7% varint
-    /// of the whole query); caching the bytes turns a re-send into a clone.
-    encoded_request: std::sync::OnceLock<Vec<u8>>,
     cache_key: Option<Vec<u8>>,
 }
 
@@ -96,13 +89,6 @@ impl PreparedCopReadTask {
     #[must_use]
     pub const fn request(&self) -> &CoprocessorRequestEnvelope {
         &self.request
-    }
-
-    /// The request's protobuf bytes, encoded once and reused by every send.
-    #[must_use]
-    pub fn encoded_request(&self) -> &Vec<u8> {
-        self.encoded_request
-            .get_or_init(|| self.request.encode_to_vec())
     }
 
     /// Exact cache key retained with the matching in-flight lookup.
@@ -234,7 +220,7 @@ impl CopReadTaskResponse {
     /// deprecated `ExecDetails` contributes its time detail and the write
     /// column family's scan counts.
     #[must_use]
-    pub fn collect_cop_runtime_stats(&self, callee_address: &str) -> tidb_txnkv::ResponseRuntimeStats {
+    pub fn collect_cop_runtime_stats(&self, callee_address: &str) -> tidb_kv::ResponseRuntimeStats {
         let mut scan = tikv_client::util::ScanDetail::default();
         let mut time = tikv_client::util::TimeDetail::default();
         if let Some(details) = &self.response.exec_details_v2 {
@@ -252,11 +238,14 @@ impl CopReadTaskResponse {
                 scan.total_keys = write.total;
             }
         }
-        tidb_txnkv::ResponseRuntimeStats {
+        tidb_kv::ResponseRuntimeStats {
             callee_address: callee_address.to_owned(),
             scan_detail: Some(scan),
             time_detail: time,
-            ..tidb_txnkv::ResponseRuntimeStats::default()
+            // Go `handleCopResponse`: `resp.detail.CoprCacheHit = true` for
+            // a hit the cache restores (an unrestorable one fails the task).
+            copr_cache_hit: self.response.is_cache_hit,
+            ..tidb_kv::ResponseRuntimeStats::default()
         }
     }
 }
@@ -332,7 +321,7 @@ pub struct FailedCopReadAttempt {
     attempt_id: u64,
     logical_task_id: u64,
     logical_task_index: usize,
-    ranges: Vec<KeyRange>,
+    ranges: KeyRanges,
     paging_size: u64,
 }
 
@@ -351,7 +340,7 @@ impl FailedCopReadAttempt {
 
     /// Exact ranges which the failed request had not consumed.
     #[must_use]
-    pub fn ranges(&self) -> &[KeyRange] {
+    pub fn ranges(&self) -> &KeyRanges {
         &self.ranges
     }
 
@@ -389,8 +378,6 @@ pub enum CopReadTaskError {
     MaxKeysRead,
     /// No request ranges were supplied.
     MissingRanges,
-    /// The source guard rejects more than 25,000 ranges per task build.
-    TooManyRanges,
     /// Region or bucket topology is malformed, stale, outside, or incomplete.
     InvalidTopology,
     /// A response did not match a currently active attempt.
@@ -421,7 +408,6 @@ impl CopReadTaskError {
             Self::PartitionedRanges => "partitioned_ranges",
             Self::MaxKeysRead => "max_keys_read",
             Self::MissingRanges => "missing_ranges",
-            Self::TooManyRanges => "too_many_ranges",
             Self::InvalidTopology => "invalid_topology",
             Self::UnmatchedResponse => "unmatched_response",
             Self::DuplicateResponse => "duplicate_response",
@@ -462,7 +448,6 @@ impl From<CopPagingError> for CopReadTaskError {
 /// Deterministic coordinator that stops immediately before RPC transport.
 pub struct CopReadTaskRuntime {
     // Go cop requests alias worker.req.Data, including across retries.
-    data: prost::bytes::Bytes,
     metadata: Arc<KvRequestMetadata>,
     tasks: Vec<LogicalCopReadTask>,
     in_flight: BTreeMap<u64, InFlightCopReadTask>,
@@ -477,7 +462,7 @@ pub struct CopReadTaskRuntime {
     ema: Arc<ReadBytesEma>,
     /// Go `copIterator.storeBatchedNum` and `storeBatchedFallbackNum`,
     /// which every worker of the iterator adds to.
-    store_batch: Arc<tidb_txnkv::StoreBatchCounts>,
+    store_batch: Arc<tidb_kv::StoreBatchCounts>,
 }
 
 impl std::fmt::Debug for CopReadTaskRuntime {
@@ -516,12 +501,8 @@ impl CopReadTaskRuntime {
         generation: ReadEngineGeneration,
         seed_read_bytes: u64,
     ) -> Result<Self, CopReadTaskError> {
-        // Go `CopClient.Send`: `if !checkStoreBatchCopr(req) {
-        // req.StoreBatchSize = 0 }`, before the tasks are built.
         let mut metadata = metadata.clone();
-        if !check_store_batch_copr(&metadata) {
-            metadata.store_batch_size = 0;
-        }
+        build_cop_iterator_request(&mut metadata);
         Self::prepare_inner(
             &metadata,
             topology,
@@ -584,7 +565,6 @@ impl CopReadTaskRuntime {
             .unwrap_or(u64::MAX)
             .saturating_add(1);
         let mut runtime = Self {
-            data: metadata.data.clone().unwrap_or_default().into(),
             metadata: Arc::new(metadata),
             tasks,
             in_flight: BTreeMap::new(),
@@ -638,10 +618,6 @@ impl CopReadTaskRuntime {
         self.tasks.iter().filter(|task| task.task.is_small()).count()
     }
 
-    pub(super) fn has_small_tasks(&self) -> bool {
-        self.tasks.iter().any(|task| task.task.is_small())
-    }
-
     /// Returns all immutable attempts in source preparation order.
     pub fn prepared_attempts(&self) -> impl Iterator<Item = &PreparedCopReadTask> {
         self.prepared.iter().map(AsRef::as_ref)
@@ -689,7 +665,6 @@ impl CopReadTaskRuntime {
                 (
                     id,
                     Self {
-                        data: self.data.clone(),
                         metadata: Arc::clone(&self.metadata),
                         tasks: vec![task],
                         in_flight,
@@ -790,7 +765,7 @@ impl CopReadTaskRuntime {
         attempt_id: u64,
         response: impl Into<CopReadTaskResponse>,
         process_time_nanos: Option<i64>,
-        runtime: Option<tidb_txnkv::ResponseRuntimeStats>,
+        runtime: Option<tidb_kv::ResponseRuntimeStats>,
         now: Duration,
     ) -> Result<CopReadAcceptedResponse, CopReadTaskError> {
         let (prepared, lookup, logical_task_index) = {
@@ -950,10 +925,10 @@ impl CopReadTaskRuntime {
     ///
     /// Pinned TiDB rebuilds only `task.ranges`; later logical tasks retain
     /// their independently prepared attempts and recover only if they fail.
-    pub fn retry_ranges_from(
+    pub fn retry_ranges_from<'a>(
         &self,
-        failed: &FailedCopReadAttempt,
-    ) -> Result<Vec<KeyRange>, CopReadTaskError> {
+        failed: &'a FailedCopReadAttempt,
+    ) -> Result<&'a KeyRanges, CopReadTaskError> {
         let current = self
             .tasks
             .get(failed.logical_task_index)
@@ -961,7 +936,7 @@ impl CopReadTaskRuntime {
         if current.task.task_id != failed.logical_task_id {
             return Err(CopReadTaskError::UnmatchedResponse);
         }
-        Ok(failed.ranges.clone())
+        Ok(failed.ranges())
     }
 
     /// Rebinds a failed attempt to one refreshed region topology.
@@ -974,7 +949,7 @@ impl CopReadTaskRuntime {
         failed: FailedCopReadAttempt,
         topology: &[RegionTaskTopology],
     ) -> Result<CopReadTaskReplacement, CopReadTaskError> {
-        let mut rebuilt = self.build_retry_tasks(failed.ranges.clone(), topology)?;
+        let mut rebuilt = self.build_retry_tasks(failed.ranges.to_ranges(), topology)?;
         if rebuilt.len() != 1 {
             return Err(CopReadTaskError::InvalidTopology);
         }
@@ -1022,7 +997,7 @@ impl CopReadTaskRuntime {
         }
 
         let ranges = self.retry_ranges_from(&failed)?;
-        let mut rebuilt = self.build_retry_tasks(ranges, topology)?;
+        let mut rebuilt = self.build_retry_tasks(ranges.to_ranges(), topology)?;
         if rebuilt.is_empty() {
             return Err(CopReadTaskError::InvalidTopology);
         }
@@ -1151,7 +1126,11 @@ impl CopReadTaskRuntime {
             let task = pending.remove(&batch.task_id).ok_or_else(|| {
                 CopReadTaskError::OtherError(format!("task id {} not found", batch.task_id))
             })?;
-            if let Some(region_error) = &batch.region_error {
+            let region_error = batch.region_error.clone().or_else(|| {
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/batchCopRegionError")
+                    .map(|_| Box::default())
+            });
+            if let Some(region_error) = &region_error {
                 remains.push(BatchedRemain {
                     task,
                     cause: BatchedRemainCause::RegionError(format!("{region_error:?}")),
@@ -1222,7 +1201,7 @@ impl CopReadTaskRuntime {
     }
 
     /// Go `copIterator`'s store-batch counts.
-    pub fn store_batch_counts(&self) -> Arc<tidb_txnkv::StoreBatchCounts> {
+    pub fn store_batch_counts(&self) -> Arc<tidb_kv::StoreBatchCounts> {
         Arc::clone(&self.store_batch)
     }
 
@@ -1233,7 +1212,7 @@ impl CopReadTaskRuntime {
         child: &RegionTaskEnvelope,
         topology: &[RegionTaskTopology],
     ) -> Result<Vec<RegionTaskEnvelope>, CopReadTaskError> {
-        self.build_retry_tasks(child.ranges.clone(), topology)
+        self.build_retry_tasks(child.ranges.to_ranges(), topology)
     }
 
     /// Runs `tasks` -- a batched parent's remains -- as logical tasks of
@@ -1293,7 +1272,7 @@ impl CopReadTaskRuntime {
     pub fn next_response(
         &mut self,
         logical_task_id: u64,
-    ) -> Option<ResponseChannelEvent<prost::bytes::Bytes>> {
+    ) -> Option<(ResponseChannelEvent<prost::bytes::Bytes>, i64)> {
         self.tasks
             .iter_mut()
             .find(|task| task.task.task_id == logical_task_id)
@@ -1313,7 +1292,7 @@ impl CopReadTaskRuntime {
     fn prepare_attempt(
         &mut self,
         logical_task_index: usize,
-        ranges: Vec<KeyRange>,
+        ranges: KeyRanges,
         paging_size: u64,
     ) -> Result<u64, CopReadTaskError> {
         let attempt_id = self.next_attempt_id;
@@ -1324,17 +1303,12 @@ impl CopReadTaskRuntime {
     fn prepare_attempt_with_id(
         &mut self,
         logical_task_index: usize,
-        ranges: Vec<KeyRange>,
+        ranges: KeyRanges,
         paging_size: u64,
         attempt_id: u64,
     ) -> Result<u64, CopReadTaskError> {
-        // The attempt carries its own ranges; the base task's are not copied
-        // along with the rest of the envelope.
-        let base_task = &mut self.tasks[logical_task_index].task;
-        let base_ranges = std::mem::take(&mut base_task.ranges);
-        let mut task = base_task.clone();
-        base_task.ranges = base_ranges;
-        task.ranges.clone_from(&ranges);
+        let mut task = self.tasks[logical_task_index].task.clone();
+        task.ranges = ranges.clone();
         task.paging_size = paging_size;
         let page_index = allocate_paging_task_index(
             &self.next_paging_task_index,
@@ -1356,14 +1330,16 @@ impl CopReadTaskRuntime {
             }
             _ => 0,
         };
-        let mut request = CoprocessorRequestEnvelope::from_metadata_with_data(
-            &self.metadata,
-            ranges,
-            self.data.clone(),
-        )
-        .with_paging_size(paging_size)
-        .with_max_keys_read(max_keys_read)
-        .with_batch_tasks(task.encode_batch_tasks());
+        let mut request =
+            CoprocessorRequestEnvelope::from_metadata_with_ranges(&self.metadata, ranges)
+                .with_paging_size(paging_size)
+                .with_max_keys_read(max_keys_read)
+                .with_batch_tasks(
+                    task.batch_task_list
+                        .iter()
+                        .map(RegionTaskEnvelope::to_proto)
+                        .collect(),
+                );
         let lookup = self.cache.as_ref().and_then(|cache| {
             cache.prepare_request(
                 &mut request,
@@ -1381,7 +1357,6 @@ impl CopReadTaskRuntime {
             page_index,
             task,
             request,
-            encoded_request: std::sync::OnceLock::new(),
             cache_key: lookup.as_ref().map(|lookup| lookup.key().to_vec()),
         });
         self.prepared.push(prepared.clone());
@@ -1403,6 +1378,9 @@ impl CopReadTaskRuntime {
     ) -> Result<Vec<RegionTaskEnvelope>, CopReadTaskError> {
         let mut metadata = self.metadata.as_ref().clone();
         metadata.key_ranges = Some(Arc::new(PartitionedKeyRanges::new_non_partitioned(ranges)));
+        // Go's retries build with `ignoreTiKVClientReadTimeout`: a retried
+        // task waits the default timeout.
+        metadata.tikv_client_read_timeout_ms = 0;
         build_region_tasks(&metadata, topology).ok_or(CopReadTaskError::InvalidTopology)
     }
 }
@@ -1412,6 +1390,25 @@ fn allocate_paging_task_index(counter: &AtomicU32, paging_active: bool) -> u32 {
         return 0;
     }
     counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
+/// Go `CopClient.BuildCopIterator`'s request normalization, before the tasks
+/// are built: its test hooks over paging, then `if
+/// !checkStoreBatchCopr(req) { req.StoreBatchSize = 0 }`.
+pub(super) fn build_cop_iterator_request(metadata: &mut KvRequestMetadata) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/DisablePaging").is_some() {
+        metadata.paging.enabled = false;
+        metadata.paging.size_bytes = 0;
+    }
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/checkKeyRangeSortedForPaging").is_some()
+        && (metadata.paging.enabled || metadata.paging.size_bytes > 0)
+        && !metadata.key_ranges.as_ref().is_none_or(|ranges| ranges.is_fully_sorted())
+    {
+        tidb_logutil::bg_logger().fatal("distsql request key range not sorted!", &[]);
+    }
+    if !check_store_batch_copr(metadata) {
+        metadata.store_batch_size = 0;
+    }
 }
 
 /// Go `checkStoreBatchCopr`: whether a request may batch tasks by store.
@@ -1424,7 +1421,7 @@ pub(super) fn check_store_batch_copr(metadata: &KvRequestMetadata) -> bool {
     {
         return false;
     }
-    if metadata.replica_read != tidb_txnkv::ReplicaReadType::Leader || metadata.keep_order {
+    if metadata.replica_read != tidb_kv::ReplicaReadType::Leader || metadata.keep_order {
         return false;
     }
     if metadata.paging.enabled || metadata.paging.size_bytes > 0 {
@@ -1452,7 +1449,7 @@ pub(super) fn validate_request(metadata: &KvRequestMetadata) -> Result<(), CopRe
     if !metadata.keep_order && !metadata.allow_unordered_response {
         return Err(CopReadTaskError::UnorderedResponse);
     }
-    if !metadata.partition_id_and_ranges.is_empty() {
+    if !metadata.partition_table_ranges().is_empty() {
         return Err(CopReadTaskError::PartitionedRanges);
     }
     let ranges = metadata
@@ -1461,15 +1458,6 @@ pub(super) fn validate_request(metadata: &KvRequestMetadata) -> Result<(), CopRe
         .ok_or(CopReadTaskError::MissingRanges)?;
     if ranges.is_partitioned() || ranges.partitions().len() != 1 {
         return Err(CopReadTaskError::PartitionedRanges);
-    }
-    let ranges = ranges
-        .partitions()
-        .first()
-        .ok_or(CopReadTaskError::MissingRanges)?;
-    // Go `buildCopTasks` over no ranges builds no task: the request reads
-    // nothing.
-    if ranges.len() > MAX_RANGES_PER_TASK_BUILD {
-        return Err(CopReadTaskError::TooManyRanges);
     }
     Ok(())
 }
@@ -1535,7 +1523,7 @@ mod tests {
         let mut metadata = KvRequestMetadata::default();
         metadata.request_type = RequestType::Dag;
         metadata.store_type = StoreType::TiKv;
-        metadata.data = Some(vec![42; 4096]);
+        metadata.data = Some(vec![42; 4096].into());
         metadata.keep_order = true;
         metadata.start_ts = 100;
         metadata.key_ranges = Some(
@@ -1606,7 +1594,7 @@ mod tests {
         let mut metadata = KvRequestMetadata::default();
         metadata.request_type = RequestType::Dag;
         metadata.store_type = StoreType::TiKv;
-        metadata.data = Some(vec![42; 4096]);
+        metadata.data = Some(vec![42; 4096].into());
         metadata.keep_order = true;
         metadata.start_ts = 100;
         metadata.key_ranges = Some(
@@ -1626,7 +1614,9 @@ mod tests {
         .unwrap();
         let data = &runtime.prepared[0].request.data;
         let ptr = data.as_ptr();
-        assert_eq!(&data[..], metadata.data.as_ref().unwrap().as_slice());
+        let original = metadata.data.as_deref().unwrap();
+        assert_eq!(&data[..], original);
+        assert_eq!(ptr, original.as_ptr());
         for attempt in &runtime.prepared {
             assert_eq!(
                 attempt.request.data.as_ptr(),
@@ -1646,7 +1636,7 @@ mod tests {
             let decoded =
                 tidb_proto::CoprocessorRequest::decode(retry.request.encode_to_vec().as_slice())
                     .unwrap();
-            assert_eq!(decoded.data, metadata.data.as_ref().unwrap().as_slice());
+            assert_eq!(decoded.data, original);
         }
     }
 
@@ -1667,7 +1657,7 @@ mod tests {
             let mut metadata = KvRequestMetadata::default();
             metadata.request_type = RequestType::Dag;
             metadata.store_type = StoreType::TiKv;
-            metadata.data = Some(b"dag".to_vec());
+            metadata.data = Some((&b"dag"[..]).into());
             metadata.keep_order = true;
             metadata.start_ts = 100;
             metadata.key_ranges = Some(

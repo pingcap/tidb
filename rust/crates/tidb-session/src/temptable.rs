@@ -62,8 +62,7 @@ pub(crate) fn bind_temporary_read_snapshot(
     session: &Session,
 ) -> bool {
     let unbound = !slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+
         .is_bound();
     if unbound {
         drop(crate::statement_lifecycle::bind_snapshot(
@@ -184,8 +183,8 @@ impl Session {
         let stage = data.staging();
         for tbl_id in local {
             let tbl_prefix =
-                tidb_txnkv::Key::from_bytes(tidb_tablecodec::table_key::encode_table_prefix(tbl_id));
-            let end_key = tidb_txnkv::Key::from_bytes(
+                tidb_kv::Key::from_bytes(tidb_tablecodec::table_key::encode_table_prefix(tbl_id));
+            let end_key = tidb_kv::Key::from_bytes(
                 tidb_tablecodec::table_key::encode_table_prefix(tbl_id + 1),
             );
             let pairs = buffer.snapshot_of(&[(tbl_prefix.clone(), end_key.clone())]);
@@ -223,12 +222,12 @@ impl Session {
         }
     }
 
-    /// Go `temptable.GetTemporaryTableDDL(sctx)`.
+    /// An adapter over `get_temporary_table_ddl`: Go `temptable.GetTemporaryTableDDL(sctx)`.
     pub(crate) fn temporary_table_ddl(&mut self) -> tidb_temptable::TemporaryTableDdl<'_, Self> {
         tidb_temptable::get_temporary_table_ddl(self)
     }
 
-    /// Go `SessionTables.TableByName` over `SessionVars.LocalTemporaryTables`.
+    /// An adapter over `table_by_name`: Go `SessionTables.TableByName` over `SessionVars.LocalTemporaryTables`.
     pub(crate) fn local_temporary_table(
         &self,
         schema: &str,

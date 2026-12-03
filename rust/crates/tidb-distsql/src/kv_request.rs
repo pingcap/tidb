@@ -27,7 +27,7 @@ pub const GLOBAL_REPLICA_SCOPE: &str = "global";
 /// Go placement's data-center label key used for closest reads.
 pub const DC_LABEL_KEY: &str = "zone";
 
-use tidb_txnkv::KvRequestMetadata;
+use tidb_kv::KvRequestMetadata;
 
 /// Projects the source context fields into a new request metadata value.
 #[must_use]
@@ -50,7 +50,7 @@ pub(crate) fn apply_session_metadata(
     request.task_id = session.task_id;
     request.replica_read = session.replica_read;
     request.tiflash_replica_read = session.tiflash_replica_read;
-    request.paging = tidb_txnkv::Paging {
+    request.paging = tidb_kv::Paging {
         enabled: session.paging.enabled,
         min_size: session.paging.min_size,
         max_size: session.paging.max_size,

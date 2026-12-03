@@ -25,8 +25,8 @@ use std::marker::PhantomData;
 
 use crate::batch_getter::{batch_get_from_layers, BatchBufferGetter};
 use crate::union_iter::UnionIter;
-use tidb_txnkv::{
-    BatchGetError, BatchGetOptions, BatchGetter, GetOptions, Getter, Key, KvError, KvIterator,
+use tidb_kv::{
+    BatchGetError, BatchGetOptions, BatchGetter, GetOptions, Getter, Key, KvIterator,
     Mutator, Retriever, ValueEntry, ERR_NOT_EXIST,
 };
 
@@ -36,7 +36,7 @@ pub trait TransactionReadError: BatchGetError {
     fn not_found() -> Self;
 }
 
-impl TransactionReadError for KvError {
+impl TransactionReadError for tidb_terror::TerrorError {
     fn not_found() -> Self {
         ERR_NOT_EXIST.clone()
     }

@@ -90,6 +90,18 @@ use tidb_driver_error::panic_recovery::recover_worker_panic;
 use crate::topn_chunk_heap::TopNChunkHeap;
 use crate::topn_spill::{SpilledRun, TopNSpillAction, SPILL_CHUNK_SIZE};
 
+/// Go `injectTopNRandomFail`.
+pub(crate) fn inject_top_n_random_fail(trigger_factor: i32) {
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/executor/sortexec/TopNRandomFail",
+        |value| {
+            if value.bool() && tidb_go_rand::int31n(10000) < trigger_factor {
+                panic!("panic is triggered by random fail");
+            }
+        },
+    );
+}
+
 /// Go `topNCompactionFactor`: rebuild the row store once it holds more than
 /// this many times the retained row count.
 const TOP_N_COMPACTION_FACTOR: usize = 4;
@@ -201,7 +213,7 @@ fn spill_parallel_worker_heap(
     }
     heap.clear();
     if *accounted != 0 {
-        tracker.consume(-*accounted);
+        tracker.consume(-*accounted)?;
         *accounted = 0;
     }
     Ok(())
@@ -266,7 +278,7 @@ impl ParallelTopNWorker {
         let bytes = self.heap.memory_usage();
         let delta = bytes - self.accounted;
         self.accounted = bytes;
-        self.tracker.consume(delta);
+        self.tracker.consume(delta)?;
         self.memory.check().map_err(ExecError::from)
     }
 
@@ -287,7 +299,7 @@ impl ParallelTopNWorker {
 impl Drop for ParallelTopNWorker {
     fn drop(&mut self) {
         self.heap.clear();
-        self.tracker.consume(-self.accounted);
+        let _ = self.tracker.consume(-self.accounted);
     }
 }
 
@@ -559,7 +571,7 @@ where
     /// drift.
     fn account(&mut self) -> Result<(), ExecError> {
         let bytes = self.heap.memory_usage();
-        self.tracker.replace_bytes_used(bytes);
+        self.tracker.replace_bytes_used(bytes)?;
         self.memory.check().map_err(ExecError::from)
     }
 
@@ -589,6 +601,7 @@ where
                 }
             }
             self.account()?;
+            inject_top_n_random_fail(1);
             if boundary_complete {
                 break;
             }
@@ -678,6 +691,8 @@ where
                     // for all workers: publication never parks a CPU thread.
                     let _ = completion_sender.send((worker, result));
                 }));
+
+                inject_top_n_random_fail(10);
                 // Go checkSpillAndExecute: no new input crosses a spill
                 // barrier until every admitted chunk and every spill finishes.
                 if self.need_spill.load(SeqCst) {
@@ -765,6 +780,8 @@ where
             if self.need_spill.load(SeqCst) {
                 break;
             }
+
+            inject_top_n_random_fail(1);
         }
         self.heap.init_ptrs();
         self.account()?;
@@ -796,6 +813,7 @@ where
                 self.heap.do_compaction();
             }
             self.account()?;
+            inject_top_n_random_fail(10);
             if self.need_spill.load(SeqCst) {
                 return Ok(false);
             }
@@ -861,7 +879,7 @@ where
             self.spilled_runs += 1;
         }
         self.heap.clear();
-        self.tracker.replace_bytes_used(0);
+        self.tracker.replace_bytes_used(0)?;
         self.need_spill.store(false, SeqCst);
         Ok(())
     }
@@ -889,7 +907,7 @@ where
             self.spilled_runs += 1;
         }
         self.heap.clear();
-        self.tracker.replace_bytes_used(0);
+        self.tracker.replace_bytes_used(0)?;
         self.need_spill.store(false, SeqCst);
         Ok(())
     }
@@ -1032,7 +1050,7 @@ where
         self.need_spill.store(false, SeqCst);
         // Go `TopNExec.Open`: an operator re-opened by an Apply's inner side
         // must not keep charging for the rows it just dropped.
-        self.tracker.replace_bytes_used(0);
+        self.tracker.replace_bytes_used(0)?;
         // Go `OpenSelf`: the spill action is registered on the session
         // tracker's HARD-limit slot, and only with
         // `tidb_enable_tmp_storage_on_oom` on.
@@ -1056,11 +1074,18 @@ where
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.reset();
         if !self.fetched {
-            self.fetch_and_select()?;
+            // Go `fetchChunks` and `executeTopN` recover a panic into the
+            // result channel.
+            tidb_driver_error::panic_recovery::recover_executor_panic(|| self.fetch_and_select())?;
             self.fetched = true;
         }
         if !self.runs.is_empty() {
-            return self.next_merged(req);
+            if let [only] = self.runs.as_mut_slice() {
+                only.generate_top_n_results_when_spill_only_once();
+            }
+            return tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+                self.next_merged(req)
+            });
         }
         let output_limit = self.rank_prefix.as_ref().map_or(self.heap.len(), |_| {
             self.heap.len().min(self.total_limit as usize)
@@ -1098,7 +1123,7 @@ where
                 .session_tracker()
                 .unbind_action_from_hard_limit(&action);
         }
-        self.tracker.replace_bytes_used(0);
+        self.tracker.replace_bytes_used(0)?;
         self.child.close()
     }
 
@@ -2645,5 +2670,82 @@ mod spill_tests {
         drop(exec);
         drop(memory);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Go `executeTopNInFailpoint`: drain until the end or the first error,
+    /// then close; an injected failure surfaces as an error, never a panic
+    /// out of `Next`, and `Close` always succeeds.
+    fn execute_top_n_in_failpoint(exec: &mut TopNExec<NoColumns>) {
+        exec.open().unwrap();
+        loop {
+            let mut req = exec.new_chunk();
+            match exec.next(&mut req) {
+                Ok(()) if req.num_rows() == 0 => break,
+                Ok(()) => {}
+                Err(error) => {
+                    let message = format!("{error:?}");
+                    assert!(
+                        message.contains("panic is triggered by random fail")
+                            || message.contains("random error is triggered"),
+                        "{message}"
+                    );
+                    break;
+                }
+            }
+        }
+        exec.close().unwrap();
+    }
+
+    /// Go `TestTopNSpillDiskFailpoint`: random TopN panics and spill-file
+    /// read errors, in memory and while spilling, leave no file behind.
+    #[test]
+    fn test_top_n_spill_disk_failpoint() {
+        let dir = scratch_temp_dir("TestTopNSpillDiskFailpoint");
+        let _random = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/sortexec/TopNRandomFail",
+            "return(true)",
+        );
+        let _disk = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/util/chunk/ChunkInDiskError",
+            "return(true)",
+        );
+        // Go `totalRowNum`.
+        let total = 10000_i64;
+        let rows = shuffled_rows(total);
+        let offset = u64::try_from(total / 10).unwrap();
+        let count = u64::try_from(total / 3).unwrap();
+        for _ in 0..10 {
+            let roomy = StatementMemory::new(1 << 30, OomAction::Cancel, 42)
+                .with_spill_storage(test_storage(&dir));
+            execute_top_n_in_failpoint(&mut topn(
+                &rows,
+                &[(0, false), (1, false)],
+                0,
+                count,
+                roomy.clone(),
+            ));
+            execute_top_n_in_failpoint(&mut topn(
+                &rows,
+                &[(0, false), (1, false)],
+                offset,
+                count,
+                roomy,
+            ));
+            execute_top_n_in_failpoint(&mut topn(
+                &rows,
+                &[(0, false), (1, false)],
+                0,
+                count,
+                tight(&dir),
+            ));
+            execute_top_n_in_failpoint(&mut topn(
+                &rows,
+                &[(0, false), (1, false)],
+                offset,
+                count,
+                tight(&dir),
+            ));
+        }
+        assert!(spill_files_in(&dir).is_empty(), "util.CheckNoLeakFiles");
     }
 }

@@ -514,3 +514,61 @@ fn json_function_argument_casts_match_go() {
     ];
     assert_jsons("JsonCastProbe", &pb_jsons(&exprs), &jsons("JsonCastProbe"));
 }
+
+/// Go `TestPushDownSwitcher`.
+#[test]
+fn test_push_down_switcher() {
+    let zone = SessionTimeZone::utc();
+    let pc = PbConverter::new(&MockContext, false, &zone);
+    // Note that so far ScalarFuncSigs here are not be pushed down when the
+    // failpoint PushDownTestSwitcher is disable, which is the prerequisite to
+    // pass this test.
+    let cases = [("sin", ScalarFuncSig::Sin, true), ("cos", ScalarFuncSig::Cos, false), ("tan", ScalarFuncSig::Tan, true)];
+    let funcs: Vec<Expression> = cases.iter().map(|(name, _, _)| func(name, vec![col(FieldTypeCode::Double, 1)])).collect();
+    let enabled: Vec<&str> = cases.iter().filter(|(_, _, enable)| *enable).map(|(name, _, _)| *name).collect();
+
+    const SWITCHER: &str = "github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher";
+    {
+        let _all = tidb_failpoint::enable_for_test(SWITCHER, r#"return("all")"#);
+        let pb_exprs = expressions_to_pb_list(&pc, &funcs).expect("every function is pushed");
+        assert_eq!(pb_exprs.len(), cases.len());
+        for (pb_expr, (name, sig, _)) in pb_exprs.iter().zip(&cases) {
+            assert_eq!(pb_expr.sig, Some(*sig as i32), "function: {name}");
+        }
+    }
+    {
+        let _all = tidb_failpoint::enable_for_test(SWITCHER, r#"return("all")"#);
+        // Negative-zero float constants must not be pushed down because
+        // protobuf encoding loses the sign bit and changes the behavior of
+        // ATAN2.
+        let atan2_with = |zero: f64| {
+            let constant = Expression::Constant(Constant::new(Datum::Real(zero), FieldType::new(FieldTypeCode::Double)));
+            crate::new_function::new_function(
+                &MockContext,
+                "atan2",
+                FieldType::new(FieldTypeCode::Double),
+                vec![col(FieldTypeCode::Double, 1), constant],
+            )
+            .unwrap()
+        };
+        assert!(pc.expr_to_pb(&atan2_with(-0.0)).is_none());
+        assert!(pc.expr_to_pb(&atan2_with(0.0)).is_some());
+    }
+    {
+        // All disabled
+        let _none = tidb_failpoint::enable_for_test(SWITCHER, r#"return("")"#);
+        for function in &funcs {
+            assert!(pc.expr_to_pb(function).is_none());
+        }
+    }
+    // Partial enabled
+    let _partial = tidb_failpoint::enable_for_test(SWITCHER, &format!(r#"return("{}")"#, enabled.join(",")));
+    for (function, (name, sig, enable)) in funcs.iter().zip(&cases) {
+        let pb_expr = pc.expr_to_pb(function);
+        if !enable {
+            assert!(pb_expr.is_none(), "function: {name}");
+            continue;
+        }
+        assert_eq!(pb_expr.expect("pushed").sig, Some(*sig as i32), "function: {name}");
+    }
+}

@@ -18,3 +18,6 @@ tidb-proto = { path = "../tidb-proto" }
 tidb-topsql-state = { path = "../tidb-topsql-state" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

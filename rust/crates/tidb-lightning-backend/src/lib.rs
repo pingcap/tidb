@@ -2,6 +2,10 @@
 //! importer writes engines through, and `EngineManager`, `OpenedEngine`
 //! and `ClosedEngine`, which name engines by table and engine ID.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::time::Duration;
 
 use tidb_gocontext::Context;

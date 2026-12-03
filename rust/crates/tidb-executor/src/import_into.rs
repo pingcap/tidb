@@ -232,7 +232,7 @@ pub trait ImportIntoSession {
     fn drain_eval_warnings(&mut self, ctx: &tidb_sessionctx::StmtContext);
     /// Go `sctx.(StatsCollector)`.
     fn import_stats_collector(&self) -> Option<&std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>>;
-    /// Go `StmtCtx.SetMessage`.
+    /// Go `StatementContext.SetMessage`.
     fn set_statement_message(&mut self, message: String);
     /// Go `sctx.GetSessionVars().SQLKiller`.
     fn sql_killer(&self) -> std::sync::Arc<tidb_sqlkiller::SqlKiller>;
@@ -289,7 +289,18 @@ pub trait ImportIntoExec: ImportIntoSession {
         plan: &tidb_planner::common_plans::ImportInto,
         stmt: &tidb_ast::ImportIntoStmt,
     ) -> Result<StmtOutput, DriverError> {
-        let ctx = tidb_dxf_storage::with_internal_source_type(&Context::background(), tidb_txnkv::INTERNAL_IMPORT_INTO);
+        // Go `ImportIntoExec.Open`: reject new user imports before opening
+        // children so maintenance admission does not start query execution
+        // or submit tasks.
+        if tidb_config_kerneltype::is_next_gen()
+            && tidb_config::config_tree::config::get_global_config().maintenance_mode
+            && !self.import_session_vars().restricted_sql
+        {
+            return Err(DriverError::from(tidb_terror::MysqlError::from_terror(
+                &tidb_exeerrors::ERR_MAINTENANCE_MODE.gen_with_stack_by_args(&["IMPORT INTO".into()]),
+            )));
+        }
+        let ctx = tidb_dxf_storage::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_IMPORT_INTO);
         self.build_import_into_checks(plan)?;
         let from_select = plan.select_plan.is_some();
         let enable_dist_task = self.enable_dist_task();
@@ -633,7 +644,7 @@ pub trait ImportIntoExec: ImportIntoSession {
 
     /// Go `ImportIntoActionExec.Next`: CANCEL IMPORT JOB.
     fn cancel_import_job(&self, job_id: i64) -> Result<StmtOutput, DriverError> {
-        let ctx = tidb_dxf_storage::with_internal_source_type(&Context::background(), tidb_txnkv::INTERNAL_DIST_TASK);
+        let ctx = tidb_dxf_storage::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_DIST_TASK);
         let (user, has_super) = (self.import_user(), self.import_has_super_priv());
         // Go `checkPrivilegeAndStatus`.
         let info = with_task_manager_session(|se| {
@@ -651,7 +662,7 @@ pub trait ImportIntoExec: ImportIntoSession {
 
     /// Go `ShowExec.fetchShowImportJobs`.
     fn show_import_jobs_rows(&self, job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError> {
-        let ctx = tidb_dxf_storage::with_internal_source_type(&Context::background(), tidb_txnkv::INTERNAL_DIST_TASK);
+        let ctx = tidb_dxf_storage::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_DIST_TASK);
         let (user, has_super) = (self.import_user(), self.import_has_super_priv());
         let zone = self.import_session_vars().session_time_zone();
         let infos = with_task_manager_session(|se| {
@@ -667,7 +678,7 @@ pub trait ImportIntoExec: ImportIntoSession {
 
     /// Go `ShowExec.fetchShowImportGroups`.
     fn show_import_groups_rows(&self, group_key: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
-        let ctx = tidb_dxf_storage::with_internal_source_type(&Context::background(), tidb_txnkv::INTERNAL_DIST_TASK);
+        let ctx = tidb_dxf_storage::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_DIST_TASK);
         let (user, has_super) = (self.import_user(), self.import_has_super_priv());
         let zone = self.import_session_vars().session_time_zone();
         let infos = with_task_manager_session(|se| {

@@ -18,6 +18,9 @@
 //! `pkg/planner/cascades/base/hash_equaler_test.go`: `TestStringLen` at line
 //! 33, `TestStructType` at line 88, and `TestHash64a` at line 113.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::any::Any;
 
 use tidb_planner_cascades_base::{Equals, Hash64, HashEquals};

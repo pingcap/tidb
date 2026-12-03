@@ -28,6 +28,7 @@ pub use op::*;
 use crate::select::restore_window_def;
 use crate::util::{
     back_quote, escape_string_literal, format_go_float, normalize_decimal, normalize_int,
+    push_back_quoted, push_name_path,
 };
 use crate::{Op, OrderItem, QueryStmt, RestoreContext, RestoreFlags, WindowOver};
 
@@ -1148,22 +1149,6 @@ pub(crate) fn restore_keyword(out: &mut String, keyword: &str, context: &Restore
     }
 }
 
-fn restore_binary_operand(
-    out: &mut String,
-    expr: &Expr,
-    context: &RestoreContext,
-    bracket_binary: bool,
-) {
-    let bracket = bracket_binary && matches!(expr, Expr::Between { .. });
-    if bracket {
-        out.push('(');
-    }
-    expr.restore_into_with_context(out, context);
-    if bracket {
-        out.push(')');
-    }
-}
-
 fn format_expr_list(exprs: &[Expr], out: &mut String, separator: &str) {
     for (index, expr) in exprs.iter().enumerate() {
         if index > 0 {
@@ -1228,15 +1213,6 @@ fn format_cast(cast: &CastExpr, out: &mut String) {
 /// Restores a qualified name path (`a`, `t.a`, ...), back-quoting each
 /// part. Shared by [`Expr::Column`] and [`Expr::MatchAgainst`]'s own column
 /// list, which has the exact same shape.
-fn restore_path(path: &[String], out: &mut String) {
-    for (i, part) in path.iter().enumerate() {
-        if i > 0 {
-            out.push('.');
-        }
-        out.push_str(&back_quote(part));
-    }
-}
-
 /// Restores a Go `ColumnName` path under `RestoreWithoutSchemaName` and
 /// `RestoreWithoutTableName`. The parser's paths have one (`col`), two
 /// (`table.col`), or three (`schema.table.col`) components; preserving that
@@ -1250,31 +1226,19 @@ fn restore_path_with_context(path: &[String], out: &mut String, context: &Restor
     let without_schema = flags.contains(RestoreFlags::WITHOUT_SCHEMA_NAME)
         || matches!(path, [_, table, _] if context.is_cte_table_name(table));
     let without_table = flags.contains(RestoreFlags::WITHOUT_TABLE_NAME);
-    if !without_schema && !without_table {
-        restore_path(path, out);
-        return;
-    }
-
-    let visible: Vec<&String> = match path {
-        [] | [_] => path.iter().collect(),
-        [table, column] if without_table => {
-            let _ = table;
-            vec![column]
-        }
-        [schema, table, column] => match (without_schema, without_table) {
-            (true, true) => vec![column],
-            (true, false) => vec![table, column],
-            (false, true) => vec![schema, column],
-            (false, false) => vec![schema, table, column],
-        },
-        _ => path.iter().collect(),
-    };
-    for (index, component) in visible.iter().enumerate() {
-        if index > 0 {
+    let visible = match path {
+        [_, _] if without_table => &path[1..],
+        [_, _, _] if without_schema && without_table => &path[2..],
+        [_, _, _] if without_schema => &path[1..],
+        [schema, _, column] if without_table => {
+            push_back_quoted(out, schema);
             out.push('.');
+            push_back_quoted(out, column);
+            return;
         }
-        out.push_str(&back_quote(component));
-    }
+        _ => path,
+    };
+    push_name_path(out, visible);
 }
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS

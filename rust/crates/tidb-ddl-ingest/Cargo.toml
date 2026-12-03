@@ -16,9 +16,9 @@ tidb-logutil = { path = "../tidb-logutil" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-datatype = { path = "../tidb-datatype" }
+tidb-rowcodec = { path = "../tidb-rowcodec" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tikv-client.workspace = true
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 nix.workspace = true
 tidb-memory = { path = "../tidb-memory" }
@@ -44,5 +44,6 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-lightning-common = { path = "../tidb-lightning-common" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tempfile.workspace = true
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }

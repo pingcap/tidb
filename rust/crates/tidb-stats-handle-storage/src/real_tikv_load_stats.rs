@@ -250,7 +250,7 @@ fn resolve_tables<S: StoreClient>(
         let catalog = load_info_schema(&mut snapshot).map_err(other)?;
         resolve_cluster_load_stats(&catalog, json).map_err(other)?
     };
-    transaction.finish_without_writes().map_err(other)?;
+    transaction.rollback().map_err(other)?;
     Ok(tables)
 }
 

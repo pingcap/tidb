@@ -42,13 +42,13 @@ use tikv_client::transaction::unionstore::{
     KvIterator as TikvKvIterator, MemDb, MemDbSnapshot, SnapshotError,
 };
 
-use tidb_txnkv::{BatchGetError, BatchGetOptions, GetOptions, Getter, ValueEntry};
+use tidb_kv::{BatchGetError, BatchGetOptions, GetOptions, Getter, ValueEntry};
 use crate::driver::mem_buffer::MemBufferBackend;
-use tidb_txnkv::StagingHandle;
+use tidb_kv::StagingHandle;
 use crate::driver::read::TransactionReadError;
-use tidb_txnkv::KvIterator;
-use tidb_txnkv::key_flags::AssertionState;
-use tidb_txnkv::{AssertionOp, FlagsOp, Key, KeyFlags};
+use tidb_kv::KvIterator;
+use tidb_kv::key_flags::AssertionState;
+use tidb_kv::{AssertionOp, FlagsOp, Key, KeyFlags};
 
 /// Error surface of the TiKV-client memory-buffer backend.
 ///
@@ -60,7 +60,7 @@ use tidb_txnkv::{AssertionOp, FlagsOp, Key, KeyFlags};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TikvMemBufferError {
     /// A native buffer failure with its TiDB SQL identity.
-    Kv(tidb_txnkv::KvError),
+    Kv(tidb_terror::TerrorError),
     /// The canonical TiDB not-found identity.
     NotFound,
     /// Client-go rejects storing an empty value through `Set`.
@@ -72,7 +72,7 @@ pub enum TikvMemBufferError {
 impl std::fmt::Display for TikvMemBufferError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Kv(error) => error.fmt(formatter),
+            Self::Kv(error) => formatter.write_str(error.message()),
             Self::NotFound => formatter.write_str("key not exist"),
             Self::CannotSetNilValue => formatter.write_str("can not set nil value"),
             Self::Backend(message) => formatter.write_str(message),
@@ -105,13 +105,13 @@ impl TikvMemBufferError {
     /// Converts native MemDB failures without discarding their SQL identity.
     pub fn from_native_write(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
         if let Some(error) = error.downcast_ref::<tikv_client::error::EntryTooLargeError>() {
-            return Self::Kv(tidb_txnkv::gen_entry_too_large_err(error.limit, error.size));
+            return Self::Kv(tidb_kv::ERR_ENTRY_TOO_LARGE.gen_with_stack_by_args(&[error.limit.into(), error.size.into()]));
         }
         if let Some(error) = error.downcast_ref::<tikv_client::error::TransactionTooLargeError>() {
-            return Self::Kv(tidb_txnkv::gen_txn_too_large_err(error.size as i64));
+            return Self::Kv(tidb_kv::ERR_TXN_TOO_LARGE.gen_with_stack_by_args(&[(error.size as i64).into()]));
         }
         if let Some(error) = error.downcast_ref::<tikv_client::error::KeyTooLargeError>() {
-            return Self::Kv(tidb_txnkv::gen_key_too_large_err(error.key_size as i64));
+            return Self::Kv(tidb_kv::ERR_KEY_TOO_LARGE.gen_with_stack_by_args(&[(error.key_size as i64).into()]));
         }
         match error.downcast_ref::<TikvStaticError>() {
             Some(TikvStaticError::CannotSetNilValue) => Self::CannotSetNilValue,
@@ -172,7 +172,7 @@ const fn to_tikv_assertion_op(operation: AssertionOp) -> TikvFlagsOp {
     }
 }
 
-fn to_tikv_flags_ops(operations: &[FlagsOp]) -> Vec<TikvFlagsOp> {
+pub(crate) fn to_tikv_flags_ops(operations: &[FlagsOp]) -> Vec<TikvFlagsOp> {
     operations.iter().copied().map(to_tikv_flags_op).collect()
 }
 
@@ -296,24 +296,19 @@ impl Getter for TikvMemBufferSnapshotGetter {
 /// (`Transaction::get_mem_buffer`, client-go's `KVTxn.GetMemBuffer`) rather
 /// than to a second buffer that would then need reconciling.
 pub struct TikvMemBufferBackend<'a> {
-    memdb: &'a mut MemDb,
+    memdb: &'a MemDb,
 }
 
 impl<'a> TikvMemBufferBackend<'a> {
     /// Attaches the TiDB buffer contract to one client-go buffer.
     #[must_use]
-    pub fn new(memdb: &'a mut MemDb) -> Self {
+    pub fn new(memdb: &'a MemDb) -> Self {
         Self { memdb }
     }
 
     /// Borrows the wrapped client-go buffer for client-specific operations.
     #[must_use]
     pub fn memdb(&self) -> &MemDb {
-        self.memdb
-    }
-
-    /// Mutably borrows the wrapped client-go buffer.
-    pub fn memdb_mut(&mut self) -> &mut MemDb {
         self.memdb
     }
 }

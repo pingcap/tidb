@@ -35,9 +35,13 @@
 use std::error::Error;
 use std::fmt;
 
-use tidb_ast::{DmlStmt, InsertStmt, RestoreContext, Stmt, Visitable, Visitor};
-use tidb_parser_format::RestoreFlags;
+use tidb_ast::{
+    DeleteKind, DmlStmt, Expr, InsertStmt, Join, JoinNode, QueryStmt, RestoreContext, SelectField,
+    SelectLock, SelectStmt, SetOprStmt, SetOprTermBody, Stmt, UpdateKind, Visitable, Visitor,
+    WithClause,
+};
 use tidb_hack::go_to_lower;
+use tidb_parser_format::RestoreFlags;
 
 /// Source `ErrPatternNotMatch`: patterns doesn't match.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -55,22 +59,187 @@ impl Error for ErrPatternNotMatch {}
 /// schema name, returns `db_name`; otherwise every table is qualified and
 /// the statement needs no default DB, so returns `""`.
 pub fn get_default_db(stmt: &Stmt, db_name: &str) -> String {
-    let mut stmt = stmt.clone();
-    let mut implicit = ImplicitDatabase {
-        has_implicit: false,
+    if db_name.is_empty() {
+        return String::new();
+    }
+    let implicit = match stmt {
+        Stmt::Query(query) => query_needs_db(query),
+        Stmt::Dml(dml) => match dml.as_ref() {
+            DmlStmt::Insert(insert) => {
+                insert.table.len() == 1
+                    || insert.source.as_deref().is_some_and(query_needs_db)
+                    || insert.rows.iter().flatten().any(expr_needs_db)
+                    || insert
+                        .on_duplicate
+                        .iter()
+                        .any(|item| expr_needs_db(&item.value))
+                    || insert.returning.iter().any(field_needs_db)
+                    || insert.hints.iter().any(visit_for_implicit_db)
+            }
+            _ => dml_needs_db(dml),
+        },
+        _ => visit_for_implicit_db(stmt),
     };
-    stmt.accept(&mut implicit);
-    if implicit.has_implicit {
+    if implicit {
         db_name.to_owned()
     } else {
         String::new()
     }
 }
 
+fn dml_needs_db(dml: &DmlStmt) -> bool {
+    let (with, hints, predicate, order, limit, returning) = match dml {
+        DmlStmt::Update(stmt) => {
+            let target_needs_db = match &stmt.kind {
+                UpdateKind::Single(table) => table.name.len() == 1,
+                UpdateKind::Multi { from, .. } => join_needs_db(from),
+            };
+            if target_needs_db || stmt.assignments.iter().any(|a| expr_needs_db(&a.value)) {
+                return true;
+            }
+            (
+                &stmt.with,
+                &stmt.hints,
+                &stmt.where_clause,
+                &stmt.order_by,
+                &stmt.limit,
+                &stmt.returning,
+            )
+        }
+        DmlStmt::Delete(stmt) => {
+            let target_needs_db = match &stmt.kind {
+                DeleteKind::Single(table) => table.name.len() == 1,
+                DeleteKind::Multi { from, targets, .. } => {
+                    targets.iter().any(|path| path.len() == 1) || join_needs_db(from)
+                }
+            };
+            if target_needs_db {
+                return true;
+            }
+            (
+                &stmt.with,
+                &stmt.hints,
+                &stmt.where_clause,
+                &stmt.order_by,
+                &stmt.limit,
+                &stmt.returning,
+            )
+        }
+        _ => return visit_for_implicit_db(dml),
+    };
+    with.as_ref().is_some_and(with_needs_db)
+        || predicate.as_ref().is_some_and(expr_needs_db)
+        || order.iter().any(|item| expr_needs_db(&item.expr))
+        || limit.as_ref().is_some_and(visit_for_implicit_db)
+        || returning.iter().any(field_needs_db)
+        || hints.iter().any(visit_for_implicit_db)
+}
+
+// Look at table paths before projections and predicates. Finding one bare
+// table decides the result even when the statement has thousands of values.
+fn query_needs_db(query: &QueryStmt) -> bool {
+    match query {
+        QueryStmt::Select(select) => select_needs_db(select),
+        QueryStmt::SetOpr(set) => set_needs_db(set),
+    }
+}
+
+fn with_needs_db(with: &WithClause) -> bool {
+    with.ctes.iter().any(|cte| query_needs_db(&cte.query))
+}
+
+fn set_needs_db(set: &SetOprStmt) -> bool {
+    set.terms.iter().any(|term| match &term.body {
+        SetOprTermBody::Select(select) => select_needs_db(select),
+        SetOprTermBody::Nested(nested) => set_needs_db(nested),
+    }) || set.with.as_ref().is_some_and(with_needs_db)
+        || set
+            .order_by
+            .iter()
+            .chain(&set.outer_order_by)
+            .any(|item| expr_needs_db(&item.expr))
+        || set.limit.as_ref().is_some_and(visit_for_implicit_db)
+        || set.outer_limit.as_ref().is_some_and(visit_for_implicit_db)
+}
+
+fn select_needs_db(select: &SelectStmt) -> bool {
+    select.from.as_ref().is_some_and(join_needs_db)
+        || select.where_clause.as_ref().is_some_and(expr_needs_db)
+        || select.fields.iter().any(field_needs_db)
+        || select.values.iter().flatten().any(expr_needs_db)
+        || select.with.as_ref().is_some_and(with_needs_db)
+        || select.group_by.iter().any(|item| expr_needs_db(&item.expr))
+        || select.having.as_ref().is_some_and(expr_needs_db)
+        || select
+            .windows
+            .iter()
+            .any(|(_, window)| visit_for_implicit_db(window))
+        || select.order_by.iter().any(|item| expr_needs_db(&item.expr))
+        || select.limit.as_ref().is_some_and(visit_for_implicit_db)
+        || select.lock.as_ref().is_some_and(lock_needs_db)
+        || select.hints.iter().any(visit_for_implicit_db)
+}
+
+fn join_needs_db(join: &Join) -> bool {
+    fn operand_needs_db(node: &JoinNode) -> bool {
+        match node {
+            JoinNode::Table(table) => table.name.len() == 1,
+            JoinNode::Derived { subquery, .. } => query_needs_db(subquery),
+            JoinNode::Join(join) => join_needs_db(join),
+        }
+    }
+    operand_needs_db(&join.left)
+        || join.right.as_ref().is_some_and(operand_needs_db)
+        || join.on.as_ref().is_some_and(expr_needs_db)
+}
+
+// The Rust lock clause stores paths directly where Go visits TableName nodes.
+fn lock_needs_db(lock: &SelectLock) -> bool {
+    lock.of.iter().any(|table| table.len() == 1)
+}
+
+fn field_needs_db(field: &SelectField) -> bool {
+    matches!(field, SelectField::Expr { expr, .. } if expr_needs_db(expr))
+}
+
+fn expr_needs_db(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_)
+        | Expr::Int(_)
+        | Expr::Decimal(_)
+        | Expr::Float(_)
+        | Expr::String(_)
+        | Expr::Null
+        | Expr::Bool(_)
+        | Expr::ParamMarker { .. } => false,
+        Expr::Binary(_, left, right) => expr_needs_db(left) || expr_needs_db(right),
+        Expr::InSubquery { expr, subquery, .. }
+        | Expr::CompareSubquery {
+            left: expr,
+            subquery,
+            ..
+        } => query_needs_db(subquery) || expr_needs_db(expr),
+        Expr::Subquery(query)
+        | Expr::Exists {
+            subquery: query, ..
+        } => query_needs_db(query),
+        _ => visit_for_implicit_db(expr),
+    }
+}
+
+// Reuse the AST visitor for other node kinds. Clone only the subtree that
+// needs its mutable interface.
+fn visit_for_implicit_db<T: Visitable + Clone>(node: &T) -> bool {
+    let mut visitor = ImplicitDatabase {
+        has_implicit: false,
+    };
+    node.clone().accept(&mut visitor);
+    visitor.has_implicit
+}
+
 /// Source `implicitDatabase` visitor. Go checks every `ast.TableName`'s
 /// `Schema`; in this AST those are [`tidb_ast::TableRef`] path nodes, plus
-/// the INSERT/REPLACE target, which is a plain path on [`InsertStmt`] and
-/// not a visited child node.
+/// the plain paths on [`InsertStmt`], [`DeleteKind`], and [`SelectLock`].
 struct ImplicitDatabase {
     has_implicit: bool,
 }
@@ -88,12 +257,18 @@ impl Visitor for ImplicitDatabase {
                 self.has_implicit = true;
             }
         }
+        if let Some(DeleteKind::Multi { targets, .. }) = node.downcast_ref::<DeleteKind>() {
+            self.has_implicit |= targets.iter().any(|path| path.len() == 1);
+        }
+        if let Some(lock) = node.downcast_ref::<SelectLock>() {
+            self.has_implicit |= lock_needs_db(lock);
+        }
         // Go: `return in, i.hasImplicit` -- once found, skip the rest.
         self.has_implicit
     }
 
     fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
-        true
+        !self.has_implicit
     }
 }
 

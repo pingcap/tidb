@@ -230,14 +230,15 @@ fn loaded_column_ndv_reaches_grouped_cluster_plans() {
     struct FixedStorageStatistics {
         calls: Arc<std::sync::atomic::AtomicUsize>,
         fail: Arc<std::sync::atomic::AtomicBool>,
-        values: tidb_stats_handle_cache::table_size_stats::TableRowStatsSnapshot,
+        values: tidb_stats_handle_storage::table_size_stats::TableRowStatsSnapshot,
     }
 
     impl crate::TableStorageStatsProvider for FixedStorageStatistics {
         fn load_table_row_stats(
             &self,
             _physical_ids: &[i64],
-        ) -> Result<tidb_stats_handle_cache::table_size_stats::TableRowStatsSnapshot, String> {
+            _need_col_length: bool,
+        ) -> Result<tidb_stats_handle_storage::table_size_stats::TableRowStatsSnapshot, String> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if self.fail.load(std::sync::atomic::Ordering::Acquire) {
                 return Err("stats read failed".to_owned());
@@ -313,7 +314,7 @@ fn loaded_column_ndv_reaches_grouped_cluster_plans() {
         fail: Arc::clone(&fail_storage_stats),
         // Three fixed-width BIGINT columns: 3,000,065 rows of 24 bytes
         // estimate a DATA_LENGTH of 72,001,560.
-        values: tidb_stats_handle_cache::table_size_stats::TableRowStatsSnapshot {
+        values: tidb_stats_handle_storage::table_size_stats::TableRowStatsSnapshot {
             table_rows: [(table_id, 3_000_065)].into_iter().collect(),
             column_lengths: Default::default(),
         },
@@ -388,11 +389,10 @@ fn loaded_column_ndv_reaches_grouped_cluster_plans() {
         .unwrap();
     assert_eq!(
         storage_stats_reads.load(std::sync::atomic::Ordering::Acquire),
-        3,
-        "Go's LogicalMemTable.PruneColumns does not list PARTITIONS, so \
-         the scan keeps its size columns and updateStatsCacheIfNeed \
-         (infoschema_reader.go:646-661) refreshes even for a \
-         TABLE_NAME-only projection"
+        2,
+        "Go master's LogicalMemTable.PruneColumns lists PARTITIONS, so a \
+         TABLE_NAME-only projection drops the size columns and \
+         buildTableSizeStats skips the read"
     );
     fail_storage_stats.store(true, std::sync::atomic::Ordering::Release);
     let rows = result_rows(session.run(

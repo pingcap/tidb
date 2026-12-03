@@ -14,7 +14,9 @@ workspace = true
 tidb-autoid = { path = "../tidb-autoid" }
 tidb-meta = { path = "../tidb-meta" }
 tidb-owner = { path = "../tidb-owner" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-failpoint = { path = "../tidb-failpoint" }
+tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
 tikv-client.workspace = true
@@ -22,5 +24,7 @@ tonic.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-ddl = { path = "../tidb-ddl" }
 tokio-stream = { workspace = true, features = ["net"] }

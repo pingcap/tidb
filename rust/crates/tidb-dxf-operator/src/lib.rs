@@ -14,6 +14,10 @@
 
 //! Complete native transcreation of Go `pkg/dxf/operator`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod compose;
 mod operator;
 mod pipeline;

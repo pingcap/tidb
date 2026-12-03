@@ -101,3 +101,116 @@ fn test_issue52978() {
     tk.must_query("select min(truncate(cast(-26340 as double), ref_11.a)) as c3 from t as ref_11;").check(["-26340"]);
     tk.must_exec("drop table if exists t");
 }
+
+/// Go `TestIssue24210`.
+#[test]
+fn test_issue24210() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+
+    // for ProjectionExec
+    let fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/mockProjectionExecBaseExecutorOpenReturnedError",
+        "return(true)",
+    );
+    let err = tk
+        .exec_to_err("select a from (select 1 as a, 2 as b) t")
+        .expect("an error");
+    assert_eq!(
+        err.message,
+        "mock ProjectionExec.baseExecutor.Open returned error"
+    );
+    drop(fp);
+
+    // for HashAggExec
+    let fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/aggregate/mockHashAggExecBaseExecutorOpenReturnedError",
+        "return(true)",
+    );
+    let err = tk
+        .exec_to_err("select sum(a) from (select 1 as a, 2 as b) t group by b")
+        .expect("an error");
+    assert_eq!(
+        err.message,
+        "mock HashAggExec.baseExecutor.Open returned error"
+    );
+    drop(fp);
+
+    // for StreamAggExec
+    let fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/aggregate/mockStreamAggExecBaseExecutorOpenReturnedError",
+        "return(true)",
+    );
+    let err = tk
+        .exec_to_err("select sum(a) from (select 1 as a, 2 as b) t")
+        .expect("an error");
+    assert_eq!(
+        err.message,
+        "mock StreamAggExec.baseExecutor.Open returned error"
+    );
+    drop(fp);
+
+    // for SelectionExec
+    let fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/mockSelectionExecBaseExecutorOpenReturnedError",
+        "return(true)",
+    );
+    let err = tk
+        .exec_to_err("select * from (select rand() as a) t where a > 0")
+        .expect("an error");
+    assert_eq!(
+        err.message,
+        "mock SelectionExec.baseExecutor.Open returned error"
+    );
+    drop(fp);
+}
+
+/// Go `TestIssue30289`.
+#[test]
+fn test_issue30289() {
+    let fp_name = "github.com/pingcap/tidb/pkg/executor/join/issue30289";
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t");
+    tk.must_exec("create table t(a int)");
+    let _fp = tidb_failpoint::enable_for_test(fp_name, "return(true)");
+    for hash_join_v2 in ["set tidb_hash_join_version = legacy", "set tidb_hash_join_version = optimized"] {
+        tk.must_exec(hash_join_v2);
+        let err = tk.exec_to_err("select /*+ hash_join(t1) */ * from t t1 join t t2 on t1.a=t2.a").expect("an error");
+        assert_eq!(err.message, "issue30289 build return error");
+    }
+}
+
+/// Go `TestIssue51998`.
+#[test]
+fn test_issue51998() {
+    let fp_name = "github.com/pingcap/tidb/pkg/executor/join/issue51998";
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t");
+    tk.must_exec("create table t(a int)");
+    let _fp = tidb_failpoint::enable_for_test(fp_name, "return(true)");
+    for hash_join_v2 in ["set tidb_hash_join_version = legacy", "set tidb_hash_join_version = optimized"] {
+        tk.must_exec(hash_join_v2);
+        let err = tk.exec_to_err("select /*+ hash_join(t1) */ * from t t1 join t t2 on t1.a=t2.a").expect("an error");
+        assert_eq!(err.message, "issue51998 build return error");
+    }
+}
+
+/// Go `TestFix31038`: with execution-info collection off, a cop request
+/// collects no runtime stats (`disable-collect-execution` panics if it
+/// does).
+#[test]
+fn test_fix_31038() {
+    let mut tk = TestKit::new();
+    tk.must_exec("set @@tidb_enable_collect_execution_info=0");
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t123");
+    tk.must_exec("create table t123 (id int);");
+    {
+        let _disabled =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/disable-collect-execution", "return(true)");
+        tk.must_query("select * from t123;");
+    }
+    tk.must_exec("set @@tidb_enable_collect_execution_info=1");
+}

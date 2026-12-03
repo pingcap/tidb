@@ -17,6 +17,9 @@
 //! `tidb_variable::process_scope` and the system-variable registry. This test fails when the two drift apart; run it with
 //! `UPDATE_MULTI_KEYSPACE_APPENDIX=1` to rewrite the appendix.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_vardef::classification::{StaticScope, PROCESS_STATICS};
 use tidb_vardef::snapshot::SNAPSHOT_STATICS;
 use tidb_variable::sysvar::{get_sys_var, SCOPE_GLOBAL, SCOPE_INSTANCE, SCOPE_SESSION};

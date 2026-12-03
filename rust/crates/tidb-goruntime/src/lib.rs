@@ -17,13 +17,21 @@
 //! (`go_runtime`), Go strings as byte sequences (`go_string`) and `strconv`'s
 //! number formatting (`go_strconv`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod go_bytes;
+pub mod go_crc64;
 pub mod go_heap;
 pub mod go_hex;
 pub mod go_pdqsort;
 pub mod worker_pool;
+pub mod wait_group;
+pub mod goroutine;
+pub mod recovered;
 pub mod go_runtime;
 pub mod go_strconv;
 mod go_string;
 
-pub use go_string::{decode_go_utf8_lossy, go_chars, GoChars, GoString, GoStringSource};
+pub use go_string::{append_go_json_string, decode_go_utf8_lossy, go_chars, GoChars, GoString, GoStringSource};

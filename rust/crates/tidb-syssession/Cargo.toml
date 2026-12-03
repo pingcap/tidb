@@ -16,6 +16,7 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-metabuild = { path = "../tidb-metabuild" }
 tidb-tblctx = { path = "../tidb-tblctx" }
 tidb-intest = { path = "../tidb-intest" }
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-codec = { path = "../tidb-codec" }
 tidb-infoschema = { path = "../tidb-infoschema" }
@@ -25,7 +26,6 @@ tidb-metadef = { path = "../tidb-metadef" }
 tidb-model = { path = "../tidb-model" }
 tidb-table = { path = "../tidb-table" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-resolve = { path = "../tidb-resolve" }
@@ -33,6 +33,8 @@ tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-parser = { path = "../tidb-parser" }
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-ddl-build = { path = "../tidb-ddl-build" }
 tidb-session = { path = "../tidb-session" }
 tidb-sessionctx = { path = "../tidb-sessionctx" }

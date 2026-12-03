@@ -86,7 +86,21 @@ impl AdminStmt {
 /// Back-quotes an identifier, doubling any embedded back-quote
 /// (`RestoreNameBackQuotes`).
 pub fn back_quote(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
+    let mut out = String::with_capacity(name.len() + 2);
+    push_back_quoted(&mut out, name);
+    out
+}
+
+pub(crate) fn push_back_quoted(out: &mut String, name: &str) {
+    out.push('`');
+    let mut rest = name;
+    while let Some(at) = rest.find('`') {
+        out.push_str(&rest[..=at]);
+        out.push('`');
+        rest = &rest[at + 1..];
+    }
+    out.push_str(rest);
+    out.push('`');
 }
 
 /// Go `ast.RedactedValue`: replaces a secret in redacted output.
@@ -112,7 +126,11 @@ pub fn redact_url(value: &str) -> String {
     u.raw_fragment.clear();
     // The allowlist maps known options to whether their values are masked.
     // Unknown keys may be new secrets, misspellings or parts of split values.
-    let query_keys: &[(&str, bool)] = match identifier_to_lower(&String::from_utf8_lossy(&u.scheme)).as_str() {
+    let mut scheme = String::from_utf8_lossy(&u.scheme).into_owned();
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/parser/ast/forceRedactURL", |_| {
+        scheme = "s3".to_owned();
+    });
+    let query_keys: &[(&str, bool)] = match identifier_to_lower(&scheme).as_str() {
         "s3" | "ks3" | "oss" => &[
             // Endpoints can embed userinfo or signed query credentials.
             ("endpoint", true),
@@ -293,6 +311,6 @@ pub fn push_name_path(out: &mut String, path: &[String]) {
         if i > 0 {
             out.push('.');
         }
-        out.push_str(&back_quote(part));
+        push_back_quoted(out, part);
     }
 }

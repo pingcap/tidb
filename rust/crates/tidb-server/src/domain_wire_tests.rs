@@ -22,7 +22,6 @@ mod tests {
     use tidb_ddl::real_tikv_ddl::ClusterDdlError;
     use tidb_ddl::real_tikv_ddl::cluster_ddl_error;
     use tidb_store_driver_error::sql_query_error::lock_sql_error;
-    use tidb_txnkv::transaction::TransactionCause;
 
     #[derive(Default)]
     struct RecordingPacketOutput(Vec<Vec<u8>>);
@@ -59,11 +58,9 @@ mod tests {
 
     #[test]
     fn commit_backoff_error_is_coded_on_the_wire() {
-        let driver_error = tidb_store_driver_error::pessimistic_lock_error::transaction_cause_to_sql_error(
-            &TransactionCause::BackoffExhausted {
-                terminal: tikv_client::retry::BO_STALE_CMD.terminal_error,
-                detail: "staleCommand backoffer exhausted".to_owned(),
-            },
+        let driver_error = tidb_store_driver_error::pessimistic_lock_error::backoff_exhausted_to_sql_error(
+            tikv_client::retry::BO_STALE_CMD.terminal_error,
+            "staleCommand backoffer exhausted",
         );
         let query_error = lock_sql_error(&driver_error);
         let mut output = RecordingPacketOutput::default();

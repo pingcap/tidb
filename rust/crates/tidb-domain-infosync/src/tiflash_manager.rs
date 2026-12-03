@@ -251,93 +251,333 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     }
 }
 
-/// Go `MockTiFlash`, the part DDL jobs read: the one TiFlash store its
-/// `HandleGetStoresStat` reports, and the placement rules its manager sets
-/// (`GlobalTiFlashPlacementRules`).
-pub struct MockTiFlash {
+/// Go `mockTiFlashTableInfo`: the regions TiFlash has synced for one table,
+/// and whether its schedule was accelerated.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MockTiFlashTableInfo {
+    /// Go `Regions`.
+    pub regions: Vec<i64>,
+    /// Go `Accel`.
+    pub accel: bool,
+}
+
+impl std::fmt::Display for MockTiFlashTableInfo {
+    /// Go `mockTiFlashTableInfo.String`: the region count, then one region
+    /// per line (an empty line for none) -- the sync-status body.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut regions = String::new();
+        for region in &self.regions {
+            regions.push_str(&region.to_string());
+            regions.push('\n');
+        }
+        if regions.is_empty() {
+            regions.push('\n');
+        }
+        write!(f, "{}\n{regions}", self.regions.len())
+    }
+}
+
+/// Go `MockTiFlash`'s state, under its mutex.
+struct MockTiFlashState {
+    group_index: i64,
     status_addr: String,
+    sync_status: std::collections::HashMap<i64, MockTiFlashTableInfo>,
+    store_info: std::collections::BTreeMap<u64, pd_http::MetaStore>,
+    global_tiflash_placement_rules: std::collections::HashMap<String, pd_http::Rule>,
+    pd_enabled: bool,
+    tiflash_delay: std::time::Duration,
     start_time: i64,
-    global_tiflash_placement_rules: Mutex<std::collections::HashMap<String, pd_http::Rule>>,
+    not_available: bool,
+    network_error: bool,
+}
+
+/// Go `MockTiFlash`: a TiFlash with the PD support DDL needs -- placement
+/// rules, store stats, region stats -- and a status server answering
+/// `/tiflash/sync-status/...` and `/config` over HTTP (Go's
+/// `httptest.Server`).
+pub struct MockTiFlash {
+    state: Arc<Mutex<MockTiFlashState>>,
+    server: Mutex<Option<MockTiFlashStatusServer>>,
+}
+
+/// Go `MockTiFlash.StatusServer`: a listener on a local port, served by one
+/// thread until closed.
+struct MockTiFlashStatusServer {
+    addr: std::net::SocketAddr,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockTiFlashStatusServer {
+    fn close(&mut self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wake the accept loop.
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for MockTiFlashStatusServer {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl MockTiFlash {
-    /// Go `NewMockTiFlash`.
+    /// Go `NewMockTiFlash`: a MockTiFlash with a mocked TiFlash server.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            status_addr: String::new(),
-            start_time: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)),
-            global_tiflash_placement_rules: Mutex::default(),
+        let tiflash = Self {
+            state: Arc::new(Mutex::new(MockTiFlashState {
+                group_index: 0,
+                status_addr: String::new(),
+                sync_status: std::collections::HashMap::new(),
+                store_info: std::collections::BTreeMap::new(),
+                global_tiflash_placement_rules: std::collections::HashMap::new(),
+                pd_enabled: true,
+                tiflash_delay: std::time::Duration::ZERO,
+                start_time: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)),
+                not_available: false,
+                network_error: false,
+            })),
+            server: Mutex::new(None),
+        };
+        tiflash.set_up_mock_tiflash_http_server();
+        tiflash
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MockTiFlashState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Go `setUpMockTiFlashHTTPServer`.
+    fn set_up_mock_tiflash_http_server(&self) {
+        let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state = Arc::clone(&self.state);
+        let stop = Arc::clone(&closed);
+        let status_port = addr.port();
+        let thread = std::thread::Builder::new()
+            .name("mock-tiflash-status".to_owned())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Ok(stream) = stream {
+                        serve_mock_tiflash_status(stream, &state, status_port);
+                    }
+                }
+            })
+            .ok();
+        self.lock().status_addr = addr.to_string();
+        *self.server.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(MockTiFlashStatusServer { addr, closed, thread });
+    }
+
+    /// Go `MockTiFlash.StatusAddr`.
+    #[must_use]
+    pub fn status_addr(&self) -> String {
+        self.lock().status_addr.clone()
+    }
+
+    /// Go `MockTiFlash.StatusServer.Close()`.
+    pub fn close_status_server(&self) {
+        if let Some(mut server) = self.server.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            server.close();
         }
     }
 
-    /// Go `HandleSetPlacementRule`: a rule of count zero is deleted. (Go's
-    /// mock also marks the table's regions synced, which nothing here reads.)
+    /// Go `HandleSetPlacementRule`: a rule of count zero is deleted; PD then
+    /// "schedules" TiFlash, so the table's one region is synced (after
+    /// `TiflashDelay`, when set).
     ///
     /// # Errors
     ///
     /// Go's `Can't parse rule` for an ID that is not `table-<id>-r`.
     pub fn handle_set_placement_rule(&self, rule: &pd_http::Rule) -> Result<(), String> {
-        let mut rules = self.global_tiflash_placement_rules.lock().unwrap_or_else(PoisonError::into_inner);
-        if rule.count == 0 {
-            rules.remove(&rule.id);
-        } else {
-            rules.insert(rule.id.clone(), rule.clone());
+        let mut state = self.lock();
+        state.group_index = tidb_placement::RULE_INDEX_TIFLASH;
+        if !state.pd_enabled {
+            info("pd server is manually disabled, just quit", &[]);
+            return Ok(());
         }
-        let parsed = rule
+        if rule.count == 0 {
+            state.global_tiflash_placement_rules.remove(&rule.id);
+        } else {
+            state.global_tiflash_placement_rules.insert(rule.id.clone(), rule.clone());
+        }
+        // Pd shall schedule TiFlash, we can mock here
+        let tid = rule
             .id
             .strip_prefix("table-")
             .and_then(|rest| rest.strip_suffix("-r"))
-            .is_some_and(|id| id.parse::<i64>().is_ok());
-        if !parsed {
-            return Err("Can't parse rule".to_owned());
+            .and_then(|id| id.parse::<i64>().ok())
+            .ok_or_else(|| "Can't parse rule".to_owned())?;
+        // Set up mock TiFlash replica
+        let synced = move |state: &mut MockTiFlashState| {
+            state.sync_status.entry(tid).or_default().regions = vec![1];
+        };
+        let delay = state.tiflash_delay;
+        if delay > std::time::Duration::ZERO {
+            let state = Arc::clone(&self.state);
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                info(
+                    "TiFlash replica is available after delay",
+                    &[Field::new("duration", Value::Str(format!("{delay:?}")))],
+                );
+                synced(&mut state.lock().unwrap_or_else(PoisonError::into_inner));
+            });
+        } else {
+            synced(&mut state);
         }
         Ok(())
     }
 
+    /// Go `HandleSetPlacementRuleBatch`.
+    ///
+    /// # Errors
+    ///
+    /// The first rule's error.
+    pub fn handle_set_placement_rule_batch(&self, rules: &[pd_http::Rule]) -> Result<(), String> {
+        for rule in rules {
+            self.handle_set_placement_rule(rule)?;
+        }
+        Ok(())
+    }
+
+    /// Go `ResetSyncStatus`.
+    pub fn reset_sync_status(&self, table_id: i64, can_available: bool) {
+        let mut state = self.lock();
+        if can_available {
+            state.sync_status.entry(table_id).or_default().regions = vec![1];
+        } else {
+            state.sync_status.remove(&table_id);
+        }
+    }
+
     /// Go `HandleDeletePlacementRule`.
     pub fn handle_delete_placement_rule(&self, rule_id: &str) {
-        self.global_tiflash_placement_rules
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(rule_id);
+        self.lock().global_tiflash_placement_rules.remove(rule_id);
+    }
+
+    /// Go `HandleGetGroupRules`.
+    #[must_use]
+    pub fn handle_get_group_rules(&self) -> Vec<pd_http::Rule> {
+        self.lock().global_tiflash_placement_rules.values().cloned().collect()
+    }
+
+    /// Go `HandlePostAccelerateSchedule` over the table's hex end key.
+    pub fn handle_post_accelerate_schedule(&self, table_id: i64) {
+        self.lock().sync_status.entry(table_id).or_default().accel = true;
+    }
+
+    /// Go `HandleGetPDRegionRecordStats`: always one region.
+    #[must_use]
+    pub fn handle_get_pd_region_record_stats(&self, _table_id: i64) -> i64 {
+        1
+    }
+
+    /// Go `AddStore`.
+    pub fn add_store(&self, store_id: u64, address: &str) {
+        let mut state = self.lock();
+        let store = mock_tiflash_store(i64::try_from(store_id).unwrap_or(i64::MAX), address, &state);
+        state.store_info.insert(store_id, store);
+    }
+
+    /// Go `HandleGetStoresStat`: the mocked TiFlash server's address, on one
+    /// default store when none was added.
+    #[must_use]
+    pub fn handle_get_stores_stat(&self) -> pd_http::StoresInfo {
+        let state = self.lock();
+        if state.store_info.is_empty() {
+            return pd_http::StoresInfo {
+                count: 1,
+                stores: vec![pd_http::StoreInfo {
+                    store: mock_tiflash_store(1, "127.0.0.1:3930", &state),
+                    ..Default::default()
+                }],
+            };
+        }
+        let stores: Vec<_> = state
+            .store_info
+            .values()
+            .map(|store| pd_http::StoreInfo { store: store.clone(), ..Default::default() })
+            .collect();
+        pd_http::StoresInfo { count: stores.len() as i64, stores }
+    }
+
+    /// Go `SetRuleGroupIndex`.
+    pub fn set_rule_group_index(&self, group_index: i64) {
+        self.lock().group_index = group_index;
+    }
+
+    /// Go `GetRuleGroupIndex`.
+    #[must_use]
+    pub fn get_rule_group_index(&self) -> i64 {
+        self.lock().group_index
+    }
+
+    /// Go `CheckPlacementRule`: whether a set rule precisely matches `rule`.
+    #[must_use]
+    pub fn check_placement_rule(&self, rule: &pd_http::Rule) -> bool {
+        self.lock()
+            .global_tiflash_placement_rules
+            .values()
+            .any(|set| is_rule_match(rule, &set.start_key, &set.end_key, set.count, &set.location_labels))
     }
 
     /// Go `MockTiFlash.GetPlacementRule`.
     #[must_use]
     pub fn get_placement_rule(&self, rule_id: &str) -> Option<pd_http::Rule> {
-        self.global_tiflash_placement_rules
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(rule_id)
-            .cloned()
+        self.lock().global_tiflash_placement_rules.get(rule_id).cloned()
     }
 
-    /// Go `HandleGetStoresStat`.
+    /// Go `CleanPlacementRules`.
+    pub fn clean_placement_rules(&self) {
+        self.lock().global_tiflash_placement_rules.clear();
+    }
+
+    /// Go `PlacementRulesLen`.
     #[must_use]
-    pub fn handle_get_stores_stat(&self) -> pd_http::StoresInfo {
-        pd_http::StoresInfo {
-            count: 1,
-            stores: vec![pd_http::StoreInfo {
-                store: pd_http::MetaStore {
-                    id: 1,
-                    address: "127.0.0.1:3930".to_owned(),
-                    state: 0,
-                    state_name: "Up".to_owned(),
-                    version: "4.0.0-alpha".to_owned(),
-                    status_address: self.status_addr.clone(),
-                    git_hash: "mock-tikv-githash".to_owned(),
-                    start_timestamp: self.start_time,
-                    labels: vec![pd_http::StoreLabel {
-                        key: "engine".to_owned(),
-                        value: "tiflash".to_owned(),
-                    }],
-                },
-                ..Default::default()
-            }],
-        }
+    pub fn placement_rules_len(&self) -> usize {
+        self.lock().global_tiflash_placement_rules.len()
+    }
+
+    /// Go `GetTableSyncStatus`.
+    #[must_use]
+    pub fn get_table_sync_status(&self, table_id: i64) -> Option<MockTiFlashTableInfo> {
+        self.lock().sync_status.get(&table_id).cloned()
+    }
+
+    /// Go `PdSwitch`.
+    pub fn pd_switch(&self, enabled: bool) {
+        self.lock().pd_enabled = enabled;
+    }
+
+    /// Go `SetNetworkError`.
+    pub fn set_network_error(&self, error: bool) {
+        self.lock().network_error = error;
+    }
+
+    /// Go `MockTiFlash.NotAvailable`.
+    pub fn set_not_available(&self, not_available: bool) {
+        self.lock().not_available = not_available;
+    }
+
+    /// Go `MockTiFlash.TiflashDelay`.
+    pub fn set_tiflash_delay(&self, delay: std::time::Duration) {
+        self.lock().tiflash_delay = delay;
     }
 }
 
@@ -345,6 +585,103 @@ impl Default for MockTiFlash {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Go `MockTiFlash`'s store record: `engine=tiflash`, its status server's
+/// address.
+fn mock_tiflash_store(id: i64, address: &str, state: &MockTiFlashState) -> pd_http::MetaStore {
+    pd_http::MetaStore {
+        id,
+        address: address.to_owned(),
+        state: 0,
+        state_name: "Up".to_owned(),
+        version: "4.0.0-alpha".to_owned(),
+        status_address: state.status_addr.clone(),
+        git_hash: "mock-tikv-githash".to_owned(),
+        start_timestamp: state.start_time,
+        labels: vec![pd_http::StoreLabel {
+            key: "engine".to_owned(),
+            value: "tiflash".to_owned(),
+        }],
+    }
+}
+
+/// Go `isRuleMatch`: compare the supposed rule with what was set.
+fn is_rule_match(rule: &pd_http::Rule, start_key: &[u8], end_key: &[u8], count: i64, labels: &[String]) -> bool {
+    if !(rule.start_key == start_key && rule.end_key == end_key) {
+        return false;
+    }
+    let tiflash = rule.label_constraints.iter().any(|constraint| {
+        constraint.key == "engine"
+            && constraint.values.len() == 1
+            && constraint.values[0] == "tiflash"
+            && constraint.op == pd_http::IN
+    });
+    tiflash && rule.location_labels == labels && rule.count == count && rule.role == pd_http::LEARNER
+}
+
+/// One request to Go's mock TiFlash status router.
+fn serve_mock_tiflash_status(mut stream: std::net::TcpStream, state: &Mutex<MockTiFlashState>, status_port: u16) {
+    use std::io::{BufRead, Write};
+    let mut reader = std::io::BufReader::new(match stream.try_clone() {
+        Ok(stream) => stream,
+        Err(_) => return,
+    });
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    // Drain the headers.
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if line == "\r\n" || line == "\n" => break,
+            Ok(_) => {}
+        }
+    }
+    let path = request_line.split_whitespace().nth(1).unwrap_or("");
+    let (status, body) = mock_tiflash_route(path, state, status_port);
+    let reason = if status == 200 { "OK" } else { "Not Found" };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.flush();
+}
+
+/// Go `setUpMockTiFlashHTTPServer`'s two routes.
+fn mock_tiflash_route(path: &str, state: &Mutex<MockTiFlashState>, status_port: u16) -> (u16, String) {
+    let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(rest) = path.strip_prefix("/tiflash/sync-status/keyspace/") {
+        if state.network_error {
+            return (404, String::new());
+        }
+        let mut parts = rest.split('/');
+        let (Some(keyspace), Some("table"), Some(table), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return (404, String::new());
+        };
+        if keyspace.parse::<u64>().is_err() {
+            return (404, String::new());
+        }
+        let Ok(table_id) = table.parse::<i64>() else {
+            return (404, String::new());
+        };
+        let Some(mut table) = state.sync_status.get(&table_id).cloned() else {
+            return (200, "0\n\n".to_owned());
+        };
+        if state.not_available {
+            // No region is available, so the table is not available.
+            table.regions.clear();
+        }
+        return (200, table.to_string());
+    }
+    if path == "/config" {
+        return (200, format!("{{\n    \"engine-store\": {{\n        \"http_port\": {status_port}\n    }}\n}}"));
+    }
+    (404, String::new())
 }
 
 /// Go `mockTiFlashReplicaManagerCtx`: every write is a no-op, and the stores
@@ -368,7 +705,11 @@ impl MockTiFlashReplicaManagerCtx {
 }
 
 impl TiFlashReplicaManager for MockTiFlashReplicaManagerCtx {
+    /// Go's mock: the mock TiFlash's rule group index.
     fn set_tiflash_group_config(&self) -> Result<(), String> {
+        if let Some(tiflash) = self.tiflash.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            tiflash.set_rule_group_index(tidb_placement::RULE_INDEX_TIFLASH);
+        }
         Ok(())
     }
 
@@ -388,15 +729,19 @@ impl TiFlashReplicaManager for MockTiFlashReplicaManagerCtx {
             self.record(format!("set {} {}", rule.id, rule.count));
         }
         if let Some(tiflash) = self.tiflash.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            for rule in rules {
-                tiflash.handle_set_placement_rule(rule)?;
-            }
+            tiflash.handle_set_placement_rule_batch(rules)?;
         }
         Ok(())
     }
 
+    /// Go's mock: `HandlePostAccelerateSchedule` per table (its end key).
     fn post_accelerate_schedule_batch(&self, table_ids: &[i64]) -> Result<(), String> {
         self.record(format!("accel {table_ids:?}"));
+        if let Some(tiflash) = self.tiflash.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            for &table_id in table_ids {
+                tiflash.handle_post_accelerate_schedule(table_id);
+            }
+        }
         Ok(())
     }
 
@@ -429,7 +774,7 @@ impl TiFlashReplicaManager for MockTiFlashReplicaManagerCtx {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|tiflash| tiflash.handle_get_stores_stat())
-            .ok_or_else(|| "MockTiFlash is not accessible".to_owned())
+            .ok_or_else(|| MOCK_TIFLASH_NOT_ACCESSIBLE.to_owned())
     }
 
     fn sync_tiflash_table_schema(&self, _table_id: i64, _stores: &[pd_http::StoreInfo]) -> Result<(), String> {
@@ -438,19 +783,23 @@ impl TiFlashReplicaManager for MockTiFlashReplicaManagerCtx {
 
     /// Go's mock: one region (`HandleGetPDRegionRecordStats`), none without
     /// a mock TiFlash.
-    fn get_region_count_from_pd(&self, _table_id: i64) -> Result<i64, String> {
-        Ok(i64::from(
-            self.tiflash
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_some(),
-        ))
+    fn get_region_count_from_pd(&self, table_id: i64) -> Result<i64, String> {
+        Ok(self
+            .tiflash
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |tiflash| tiflash.handle_get_pd_region_record_stats(table_id)))
     }
 
     fn set_mock_tiflash(&self, tiflash: Arc<MockTiFlash>) {
         *self.tiflash.lock().unwrap_or_else(PoisonError::into_inner) = Some(tiflash);
     }
 }
+
+/// Go `MockTiFlashError{"MockTiFlash is not accessible"}`: the mock
+/// manager's answer without a mock TiFlash.
+pub const MOCK_TIFLASH_NOT_ACCESSIBLE: &str = "MockTiFlash is not accessible";
 
 pub(crate) fn tiflash_enabled() -> bool {
     tidb_config::config_tree::config::get_global_config().cse.is_tiflash_enabled()
@@ -467,6 +816,10 @@ pub struct ColumnarStatusResp {
     pub ready: u64,
     /// `vector-index-ready`.
     pub vector_index_ready: u64,
+    /// `fts-index-ready`.
+    pub fts_index_ready: u64,
+    /// Whether the payload holds `fts-index-ready` (an older TiKV does not).
+    pub has_fts_index_ready: bool,
     /// `total`.
     pub total: u64,
 }
@@ -502,9 +855,12 @@ pub fn collect_columnar_status(
             .as_u64()
             .ok_or_else(|| format!("json: cannot unmarshal number {count} into Go struct field ColumnarStatusResp.{name} of type uint")),
     };
+    let has_fts_index_ready = !matches!(value.get("fts-index-ready"), None | Some(serde_json::Value::Null));
     let columnar_status = ColumnarStatusResp {
         ready: field("ready")?,
         vector_index_ready: field("vector-index-ready")?,
+        fts_index_ready: field("fts-index-ready")?,
+        has_fts_index_ready,
         total: field("total")?,
     };
     if columnar_status.ready != columnar_status.total {
@@ -627,7 +983,15 @@ pub fn calculate_tiflash_progress(
     let mut regions_with_peer = std::collections::HashSet::new();
     let mut peer_count = 0usize;
     for store in tiflash_stores {
-        let store_regions: std::collections::HashSet<_> = match collect(&store.store.status_address)
+        let mut collected = collect(&store.store.status_address);
+        // Go `getTiFlashPeerWithoutLagCount`: a test answers a Down store
+        // with an error.
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/domain/infosync/OneTiFlashStoreDown", |_| {
+            if store.store.state_name == "Down" {
+                collected = Err("mock TiFlash down".to_owned());
+            }
+        });
+        let store_regions: std::collections::HashSet<_> = match collected
         {
             Ok(regions) => regions.into_iter().collect(),
             // Down, offline or tombstone stores are skipped: PD migrates
@@ -710,6 +1074,30 @@ pub fn table_region_range(table_id: i64) -> (Vec<u8>, Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+    /// Go `NewMockTiFlash`'s status server: a table TiFlash has not synced
+    /// answers no region; a placement rule syncs its one region (Go's PD
+    /// scheduling mock), `NotAvailable` hides it, and a network error is a
+    /// 404 the status reader reports.
+    #[test]
+    fn mock_tiflash_status_server_answers_sync_status() {
+        let tiflash = super::MockTiFlash::new();
+        let addr = tiflash.status_addr();
+        assert!(!addr.is_empty());
+        let security = tidb_pd_client::ClusterSecurity::default();
+        assert_eq!(super::collect_tiflash_status(&security, &addr, 61).unwrap(), Vec::<i64>::new());
+        tiflash.handle_set_placement_rule(&super::make_new_rule(61, 1, &[])).unwrap();
+        assert_eq!(super::collect_tiflash_status(&security, &addr, 61).unwrap(), vec![1]);
+        assert_eq!(tiflash.placement_rules_len(), 1);
+        assert!(tiflash.check_placement_rule(&super::make_new_rule(61, 1, &[])));
+        assert!(!tiflash.check_placement_rule(&super::make_new_rule(61, 2, &[])));
+        tiflash.set_not_available(true);
+        assert_eq!(super::collect_tiflash_status(&security, &addr, 61).unwrap(), Vec::<i64>::new());
+        tiflash.set_not_available(false);
+        tiflash.set_network_error(true);
+        assert!(super::collect_tiflash_status(&security, &addr, 61).is_err());
+        tiflash.close_status_server();
+    }
+
     use super::*;
 
     #[test]

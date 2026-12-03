@@ -145,3 +145,231 @@ fn bare_count_star_over_covering_primary_answers() {
     assert_eq!(q(&mut tk, "SELECT COUNT(*) FROM t USE INDEX (PRIMARY)"), [["1"]]);
     assert_eq!(q(&mut tk, "SELECT 1 FROM t LIMIT 1"), [["1"]]);
 }
+
+/// Go `TestCoprocessorPagingReqKeyRangeSorted`: every paging request's key
+/// ranges are sorted (`checkKeyRangeSortedForPaging` aborts the process
+/// otherwise).
+#[test]
+fn test_coprocessor_paging_req_key_range_sorted() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 872);
+    let _sorted =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/checkKeyRangeSortedForPaging", "return");
+    exec_all(&mut tk, &[
+        "CREATE TABLE `UK_COLLATION19523` (`COL1` binary(1) DEFAULT NULL,`COL2` varchar(20) COLLATE utf8_general_ci DEFAULT NULL,`COL4` datetime DEFAULT NULL,`COL3` bigint(20) DEFAULT NULL,`COL5` float DEFAULT NULL,UNIQUE KEY `U_COL1` (`COL1`)) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci",
+        "prepare stmt from 'SELECT/*+ HASH_JOIN(t1, t2) */ * FROM UK_COLLATION19523 t1 JOIN UK_COLLATION19523 t2 ON t1.col1 > t2.col1 WHERE t1.col1 IN (?, ?, ?) AND t2.col1 < ?;';",
+        "set @a=0x4F, @b=0xF8, @c=NULL, @d=0xBF;",
+        "execute stmt using @a,@b,@c,@d;",
+        "set @a=0x00, @b=0xD2, @c=9179987834981541375, @d=0xF8;",
+        "execute stmt using @a,@b,@c,@d;",
+        "CREATE TABLE `IDT_COLLATION26873` (`COL1` varbinary(20) DEFAULT NULL,`COL2` varchar(20) COLLATE utf8_general_ci DEFAULT NULL,`COL4` datetime DEFAULT NULL,`COL3` bigint(20) DEFAULT NULL,`COL5` float DEFAULT NULL,KEY `U_COL1` (`COL1`))",
+        "prepare stmt from 'SELECT/*+ INL_JOIN(t1, t2) */ t2.* FROM IDT_COLLATION26873 t1 LEFT JOIN IDT_COLLATION26873 t2 ON t1.col1 = t2.col1 WHERE t1.col1 < ? AND t1.col1 IN (?, ?, ?);';",
+        "set @a=NULL, @b=NULL, @c=NULL, @d=NULL;",
+        "execute stmt using @a,@b,@c,@d;",
+        "set @a=0xE3253A6AC72A3A168EAF0E34A4779A947872CCCD, @b=0xD67BB26504EE152C2C356D7F6CAD897F03462963, @c=NULL, @d=0xDE735FEB375A4CF33479A39CA925470BFB229DB4;",
+        "execute stmt using @a,@b,@c,@d;",
+        "set @a=2606738829406840179, @b=1468233589368287363, @c=5174008984061521089, @d=7727946571160309462;",
+        "execute stmt using @a,@b,@c,@d;",
+        "set @a=0xFCABFE6198B6323EE8A46247EDD33830453B1BDE, @b=NULL, @c=6864108002939154648, @d=0xFCABFE6198B6323EE8A46247EDD33830453B1BDE;",
+        "execute stmt using @a,@b,@c,@d;",
+        "set @a=0xFCABFE6198B6323EE8A46247EDD33830453B1BDE, @b=0xFCABFE6198B6323EE8A46247EDD33830453B1BDE, @c=0xFCABFE6198B6323EE8A46247EDD33830453B1BDE, @d=0xFCABFE6198B6323EE8A46247EDD33830453B1BDE;",
+        "execute stmt using @a,@b,@c,@d;",
+        "CREATE TABLE `PK_SNPRE10114` (`COL1` varbinary(10) NOT NULL DEFAULT 'S',`COL2` varchar(20) DEFAULT NULL,`COL4` datetime DEFAULT NULL,`COL3` bigint(20) DEFAULT NULL,`COL5` float DEFAULT NULL,PRIMARY KEY (`COL1`) CLUSTERED)",
+        "prepare stmt from 'SELECT * FROM PK_SNPRE10114 WHERE col1 IN (?, ?, ?) AND (col2 IS NULL OR col2 IN (?, ?)) AND (col3 IS NULL OR col4 IS NULL);';",
+        "set @a=0x0D5BDAEB79074756F203, @b=NULL, @c=0x6A911AAAC728F1ED3B4F, @d=\"鏖秿垙麜濇凗辯Ũ卮伄幖轒ƀ漭蝏雓轊恿磔徵\", @e=\"訇廵纹髺釖寒近槩靏詗膦潳陒錃粓悧闒摔)乀\";",
+        "execute stmt using @a,@b,@c,@d,@e;",
+        "set @a=7775448739068993371, @b=5641728652098016210, @c=6774432238941172824, @d=\"HqpP5rN\", @e=\"8Fy\";",
+        "execute stmt using @a,@b,@c,@d,@e;",
+        "set @a=0x61219F79C90D3541F70E, @b=5501707547099269248, @c=0xEC43EFD30131DEA2CB8B, @d=\"呣丼蒢咿卻鹻铴础湜僂頃ǆ縍套衞陀碵碼幓9\", @e=\"鹹楞睕堚尛鉌翡佾搁紟精廬姆燵藝潐楻翇慸嵊\";",
+        "execute stmt using @a,@b,@c,@d,@e;",
+    ]);
+}
+
+/// Go `TestCoprocessorBatchByStore`: one range per task (`setRangesPerTask`)
+/// over split regions, batched by store at every `tidb_store_batch_size`, with
+/// and without paging, and again when every batched task falls back on a
+/// region error (`batchCopRegionError`).
+#[test]
+fn test_coprocessor_batch_by_store() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 871);
+    exec_all(&mut tk, &[
+        "drop table if exists t, t1",
+        "create table t(id int primary key, c1 int, c2 int, key i(c1))",
+        "create table t1(id int primary key, c1 int, c2 int, key i(c1)) partition by range(id) (
+    	partition p0 values less than(10000),
+    	partition p1 values less than (50000),
+    	partition p2 values less than (100000))",
+    ]);
+    for i in 0..10 {
+        exec_all(&mut tk, &[
+            &format!("insert into t values({}, {}, {})", i * 10000, i * 10000, i % 2),
+            &format!("insert into t1 values({}, {}, {})", i * 10000, i * 10000, i % 2),
+        ]);
+    }
+    assert_eq!(q(&mut tk, "split table t between (0) and (100000) regions 20"), [["20", "1"]]);
+    assert_eq!(q(&mut tk, "split table t1 between (0) and (100000) regions 20"), [["60", "1"]]);
+    let _ranges_per_task =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/setRangesPerTask", "return(1)");
+    let ranges = [
+        "(c1 >= 0 and c1 < 5000)",
+        "(c1 >= 10000 and c1 < 15000)",
+        "(c1 >= 20000 and c1 < 25000)",
+        "(c1 >= 30000 and c1 < 35000)",
+        "(c1 >= 40000 and c1 < 45000)",
+        "(c1 >= 50000 and c1 < 55000)",
+        "(c1 >= 60000 and c1 < 65000)",
+        "(c1 >= 70000 and c1 < 75000)",
+        "(c1 >= 80000 and c1 < 85000)",
+        "(c1 >= 90000 and c1 < 95000)",
+    ];
+    let even_rows = [
+        ["0", "0", "0"],
+        ["20000", "20000", "0"],
+        ["40000", "40000", "0"],
+        ["60000", "60000", "0"],
+        ["80000", "80000", "0"],
+    ];
+    let odd_rows = [
+        ["10000", "10000", "1"],
+        ["30000", "30000", "1"],
+        ["50000", "50000", "1"],
+        ["70000", "70000", "1"],
+        ["90000", "90000", "1"],
+    ];
+    let mut reverse_odd_rows = odd_rows;
+    reverse_odd_rows.reverse();
+    let sorted = |mut rows: Vec<Vec<String>>| {
+        rows.sort();
+        rows
+    };
+    for table in ["t", "t1"] {
+        let base_sql =
+            format!("select * from {table} force index(i) where id < 100000 and ({})", ranges.join(" or "));
+        for paging in ["on", "off"] {
+            rows(&mut tk, &format!("set session tidb_enable_paging={paging}"));
+            for size in 0..10 {
+                rows(&mut tk, &format!("set session tidb_store_batch_size={size}"));
+                for region_error in [false, true] {
+                    // every batched task will get region error and fallback.
+                    let _region_error = region_error.then(|| {
+                        tidb_failpoint::enable_for_test(
+                            "github.com/pingcap/tidb/pkg/store/copr/batchCopRegionError",
+                            "return",
+                        )
+                    });
+                    let context = format!("{table} paging={paging} size={size} region_error={region_error}");
+                    assert_eq!(sorted(q(&mut tk, &format!("{base_sql} and c2 = 0"))), even_rows, "{context}");
+                    assert_eq!(sorted(q(&mut tk, &format!("{base_sql} and c2 = 1"))), odd_rows, "{context}");
+                    assert_eq!(q(&mut tk, &format!("{base_sql} and c2 = 0 order by c1 asc")), even_rows, "{context}");
+                    assert_eq!(
+                        q(&mut tk, &format!("{base_sql} and c2 = 1 order by c1 desc")),
+                        reverse_odd_rows,
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Go `TestCoprocessorBlockIssues56916`: a read cooled down to one worker
+/// and no small-task workers (`issue56916`) still finishes.
+#[test]
+fn test_coprocessor_block_issues_56916() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 872);
+    let _issue56916 = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/issue56916", "return");
+    exec_all(&mut tk, &[
+        "use test",
+        "drop table if exists t_cooldown",
+        "create table t_cooldown (id int auto_increment, k int, unique index(id));",
+        "insert into t_cooldown (k) values (1);",
+        "insert into t_cooldown (k) select id from t_cooldown;",
+        "insert into t_cooldown (k) select id from t_cooldown;",
+        "insert into t_cooldown (k) select id from t_cooldown;",
+        "insert into t_cooldown (k) select id from t_cooldown;",
+        "split table t_cooldown by (1),(2),(3),(4),(5),(6),(7),(8),(9),(10);",
+    ]);
+    let contains_one = |rows: Vec<Vec<String>>| rows.iter().flatten().any(|cell| cell.contains('1'));
+    assert!(contains_one(q(&mut tk, "select * from t_cooldown use index(id) where id > 0 and id < 10")));
+    assert!(contains_one(q(
+        &mut tk,
+        "select * from t_cooldown use index(id) where id between 1 and 10 or id between 124660 and 132790;"
+    )));
+}
+
+/// Go `handleTaskOnce`'s `onBeforeSendReqCtx` (as Go
+/// `TestIndexLookUpPushDownCopTask` hooks it): every coprocessor request
+/// reaches the hook before it is sent, carrying the session's alias.
+#[test]
+fn on_before_send_req_ctx_sees_every_coprocessor_request() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 873);
+    exec_all(&mut tk, &[
+        "create table t_before_send(id int primary key, a int, b int, index a(a))",
+        "insert into t_before_send values(1,10,100),(2,20,200),(3,30,300)",
+        "set @@tidb_session_alias='test_before_send_req_ctx'",
+    ]);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hooked = Arc::clone(&seen);
+    let _hook = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx",
+        move |req: &mut dyn std::any::Any| {
+            let req = req.downcast_mut::<tidb_proto::CoprocessorRequest>().expect("a coprocessor request");
+            if req.connection_alias == "test_before_send_req_ctx" {
+                hooked.lock().unwrap().push(req.tp);
+            }
+        },
+    );
+    assert_eq!(q(&mut tk, "select * from t_before_send use index(a) where a > 0 order by id"), [
+        ["1", "10", "100"],
+        ["2", "20", "200"],
+        ["3", "30", "300"],
+    ]);
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "no coprocessor request reached the hook");
+}
+
+/// Go's `workerPool` with `tidb_index_lookup_concurrency = 1` never starts a
+/// table worker beside the running index worker (`needSpawn` wants
+/// `workers < 1`), so once the 50-slot result channel fills, the index worker
+/// waits on a reader that waits on a queued table task. Go master 727915525b9
+/// hangs on this statement (1500 rows: 47 table tasks, returns; 1800 rows:
+/// hangs). The index worker runs a queued table task itself when the channel
+/// is full.
+#[test]
+fn one_lookup_worker_drains_more_table_tasks_than_the_result_channel_holds() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 878);
+    exec_all(&mut tk, &[
+        "CREATE TABLE lookup_tasks (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, KEY ia(a))",
+        "SET tidb_index_lookup_size = 1, tidb_index_lookup_concurrency = 1",
+    ]);
+    let query = "SELECT b FROM lookup_tasks FORCE INDEX (ia) WHERE a > 0 ORDER BY a";
+    assert!(plan_lines(&mut tk, query).iter().any(|line| line.contains("IndexLookUp")));
+    assert!(q(&mut tk, query).is_empty());
+
+    let values = (1..=2000)
+        .map(|i| format!("({i},{i},{i})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    rows(&mut tk, &format!("INSERT INTO lookup_tasks VALUES {values}"));
+    let expected: Vec<_> = (1..=2000).map(|i| vec![i.to_string()]).collect();
+    assert_eq!(q(&mut tk, query), expected);
+    // More table tasks than the result channel's 50 slots.
+    let analyzed = q(&mut tk, &format!("EXPLAIN ANALYZE {query}"));
+    let lookup = analyzed
+        .iter()
+        .find(|row| row[0].contains("IndexLookUp"))
+        .unwrap_or_else(|| panic!("no IndexLookUp: {analyzed:?}"));
+    let info = lookup.iter().find(|cell| cell.contains("table_task:")).expect("table_task stats");
+    let num: usize = info
+        .split("table_task: {")
+        .nth(1)
+        .and_then(|rest| rest.split("num: ").nth(1))
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("table_task num in {info}"));
+    assert!(num > 51, "{info}");
+}

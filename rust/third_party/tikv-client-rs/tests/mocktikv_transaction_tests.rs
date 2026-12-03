@@ -14,7 +14,7 @@ async fn transactional_get_distinguishes_missing_from_empty_value() {
 
     let (_client, cluster, pd) = new_mock_tikv("", None).unwrap();
     bootstrap_with_single_store(&cluster);
-    let mut transaction = Transaction::new(
+    let transaction = Transaction::new(
         Timestamp::from_version(2),
         Arc::new(pd),
         TransactionOptions::new_optimistic().read_only(),
@@ -68,7 +68,7 @@ async fn transaction_commits_direct_staged_memdb_writes_without_a_drain() {
     );
     transaction.commit().await.unwrap();
 
-    let mut reader = Transaction::new(
+    let reader = Transaction::new(
         Timestamp::from_version(u64::MAX),
         pd,
         TransactionOptions::new_optimistic().read_only(),
@@ -114,7 +114,7 @@ async fn pd_routed_requests_share_the_mock_coprocessor_handler() {
             peer: region.leader.clone(),
             ..Default::default()
         }),
-        data: b"same handler".to_vec(),
+        data: b"same handler".to_vec().into(),
         ..Default::default()
     };
     let direct = client.dispatch(&request).await.unwrap();

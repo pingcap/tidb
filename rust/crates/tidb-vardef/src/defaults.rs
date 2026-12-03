@@ -51,6 +51,8 @@ pub const DEF_DIST_SQL_SCAN_CONCURRENCY: i64 = 15;
 pub const DEF_ANALYZE_DIST_SQL_SCAN_CONCURRENCY: i64 = 4;
 /// Go `DefTiDBAnalyzeStoreBatchSize` (= `4`).
 pub const DEF_TIDB_ANALYZE_STORE_BATCH_SIZE: i64 = 4;
+/// Go `DefTiDBDMLMaxExecutionTime`.
+pub const DEF_TIDB_DML_MAX_EXECUTION_TIME: i64 = 0;
 /// Go `DefBuildStatsConcurrency` (= `2`).
 pub const DEF_BUILD_STATS_CONCURRENCY: i64 = 2;
 /// Go `DefBuildSamplingStatsConcurrency` (= `2`).
@@ -487,6 +489,8 @@ pub const DEF_SYSDATE_IS_NOW: bool = false;
 pub const DEF_TIDB_ENABLE_PARALLEL_HASHAGG_SPILL: bool = true;
 /// Go `DefTiDBEnableMutationChecker` (= `false`).
 pub const DEF_TIDB_ENABLE_MUTATION_CHECKER: bool = false;
+/// Go `DefTiDBEnableAdaptiveLimitScan` (= `false`).
+pub const DEF_TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN: bool = false;
 /// Go `DefTiDBTxnAssertionLevel` (= `AssertionOffStr`).
 pub const DEF_TIDB_TXN_ASSERTION_LEVEL: &str = "OFF";
 /// Go `DefTiDBIgnorePreparedCacheCloseStmt` (= `false`).
@@ -641,6 +645,9 @@ pub const DEF_TIDB_ANALYZE_PARTITION_CONCURRENCY: i64 = 2;
 /// Go `DefTiDBOptRangeMaxSize` (= `64 * int64(size.MB)`).
 /// Resolved from 64 * int64(size.MB).
 pub const DEF_TIDB_OPT_RANGE_MAX_SIZE: i64 = 67108864;
+/// Go `DefTiDBOptRangeMaxCount`: the default range-count threshold for
+/// equality/IN preference in skyline pruning.
+pub const DEF_TIDB_OPT_RANGE_MAX_COUNT: i64 = 1000;
 /// Go `DefTiDBCostModelVer` (= `2`).
 pub const DEF_TIDB_COST_MODEL_VER: i64 = 2;
 /// Go `DefTiDBServerMemoryLimitSessMinSize` (= `128 << 20`).

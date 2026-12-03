@@ -15,6 +15,9 @@
 //! All topology-independent `tidb-meta` integration tests in one process.
 
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 mod go_vectors;
 mod iter_databases_source;
 mod job_name_go_vectors;

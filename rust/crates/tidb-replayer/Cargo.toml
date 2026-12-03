@@ -11,9 +11,14 @@ description = "TiDB pkg/util/replayer: plan replayer file helpers (Rust)."
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 getrandom.workspace = true
 base64.workspace = true
 flate2.workspace = true
 crc32fast.workspace = true
 tidb-objstore = { path = "../tidb-objstore" }
 tidb-gocontext = { path = "../tidb-gocontext" }
+
+[dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }

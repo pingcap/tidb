@@ -43,6 +43,10 @@
 //!   GENERICALLY so the bundle's shape survives without inventing one.
 //! * `y.SafeCopy` is a plain owned copy.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod db_writer;
 pub mod tikv;
 
@@ -128,8 +132,8 @@ impl Lock {
                 length += 2 + secondary.len();
             }
         }
-        let mut buf = vec![0_u8; LOCK_HDR_SIZE];
-        buf.reserve(length - LOCK_HDR_SIZE);
+        let mut buf = Vec::with_capacity(length);
+        buf.resize(LOCK_HDR_SIZE, 0);
         buf[0..8].copy_from_slice(&self.hdr.start_ts.to_le_bytes());
         buf[8..16].copy_from_slice(&self.hdr.for_update_ts.to_le_bytes());
         buf[16..24].copy_from_slice(&self.hdr.min_commit_ts.to_le_bytes());
@@ -143,11 +147,7 @@ impl Lock {
         buf.extend_from_slice(&self.primary);
         if self.hdr.secondary_num > 0 {
             for secondary in &self.secondaries {
-                buf.extend_from_slice(
-                    &u16::try_from(secondary.len())
-                        .expect("secondary key length fits u16, as Go's cast assumes")
-                        .to_le_bytes(),
-                );
+                buf.extend_from_slice(&(secondary.len() as u16).to_le_bytes());
                 buf.extend_from_slice(secondary);
             }
         }
@@ -175,17 +175,14 @@ impl Lock {
     /// Go `Lock.String` (`mvcc.go:120`).
     #[must_use]
     pub fn describe(&self) -> String {
+        let op = KvrpcOp::try_from(i32::from(self.hdr.op))
+            .map(|op| std::borrow::Cow::Borrowed(op.as_str_name()))
+            .unwrap_or_else(|_| std::borrow::Cow::Owned(self.hdr.op.to_string()));
         format!(
-            "Lock {{ Type: {}, StartTS: {},  ForUpdateTS: {}, Primary: {}, UseAsyncCommit: {} }}",
-            KvrpcOp::try_from(i32::from(self.hdr.op))
-                .map_or_else(|_| format!("{}", self.hdr.op), |op| format!("{op:?}")),
+            "Lock {{ Type: {op}, StartTS: {},  ForUpdateTS: {}, Primary: {}, UseAsyncCommit: {} }}",
             self.hdr.start_ts,
             self.hdr.for_update_ts,
-            // Go `hex.EncodeToString`, inlined: the workspace carries no hex crate.
-            self.primary
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>(),
+            tidb_goruntime::go_hex::encode_to_string(&self.primary),
             self.hdr.use_async_commit,
         )
     }
@@ -324,6 +321,16 @@ mod tests {
         assert_eq!(&buf[33..36], &[0, 0, 0], "Go's struct padding");
         assert_eq!(u32::from_le_bytes(buf[36..40].try_into().unwrap()), 2);
         assert_eq!(&buf[40..43], b"pk1");
+    }
+
+    #[test]
+    fn long_secondary_uses_go_uint16_length_and_copies_the_whole_key() {
+        let mut lock = Lock::default();
+        lock.hdr.secondary_num = 1;
+        lock.secondaries = vec![vec![0x5a; 65_537]];
+        let encoded = lock.marshal_binary();
+        assert_eq!(&encoded[LOCK_HDR_SIZE..LOCK_HDR_SIZE + 2], &[1, 0]);
+        assert_eq!(&encoded[LOCK_HDR_SIZE + 2..], &lock.secondaries[0]);
     }
 
     #[test]

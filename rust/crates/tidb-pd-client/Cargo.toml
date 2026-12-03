@@ -25,6 +25,7 @@ tokio-stream.workspace = true
 tonic.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tonic-prost.workspace = true
 prost.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

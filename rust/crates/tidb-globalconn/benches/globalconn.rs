@@ -14,6 +14,9 @@
 
 //! Executable translations of both `pkg/util/globalconn` benchmark families.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering::SeqCst};

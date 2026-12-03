@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-model = { path = "../tidb-model" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

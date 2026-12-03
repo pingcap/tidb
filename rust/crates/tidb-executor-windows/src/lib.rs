@@ -17,8 +17,13 @@
 //! `PipelinedWindowExec`, `OrderedWindowExec` and their builder, over the
 //! `AggFunc`s `aggfuncs.BuildWindowFunctions` builds.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod builder;
 mod pipelined_window;
+mod range_compare;
 mod window;
 
 pub use builder::{build, build_ordered, WindowPlan};

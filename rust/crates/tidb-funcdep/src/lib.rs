@@ -25,6 +25,10 @@
 //! the planner's `null_misc` (`pkg/planner/util.IsNullRejected`) supplies
 //! those NOT NULL facts.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod fd_graph;
 
 pub use fd_graph::{find_common_equiv_classes, FdSet, OuterJoinOptions};

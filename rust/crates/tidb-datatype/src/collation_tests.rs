@@ -56,6 +56,28 @@ impl Drop for NewCollationModeGuard {
     }
 }
 
+#[test]
+fn collator_support_follows_the_registered_id() {
+    let _mode = NewCollationModeGuard::set(true);
+    let implemented = tidb_charset::get_collation_by_name("utf8_general_ci").unwrap();
+    let other = tidb_charset::get_collation_by_name("utf8_czech_ci").unwrap();
+    tidb_charset::add_collation(tidb_charset::CollationInfo {
+        id: other.id, ..implemented.clone()
+    });
+    tidb_charset::add_collation(tidb_charset::CollationInfo {
+        id: implemented.id, ..other.clone()
+    });
+    let old_name_supported = get_supported_collation_by_name(&implemented.name).is_ok();
+    let new_name_supported = get_supported_collation_by_name(&other.name).is_ok();
+    let by_id = get_collator_by_id(implemented.id);
+    tidb_charset::add_collation(implemented);
+    tidb_charset::add_collation(other);
+
+    assert!(!old_name_supported);
+    assert!(new_name_supported);
+    assert_eq!(by_id, Collator::New(Collation::Utf8GeneralCi));
+}
+
 fn signed(ordering: Ordering) -> i8 {
     match ordering {
         Ordering::Less => -1,
@@ -378,7 +400,13 @@ fn test_campare_invalid_utf8_rune() {
             assert!(!invalid_after_prefix.is_empty());
             assert_eq!(suffix_after_invalid, invalid_after_prefix);
         } else {
-            assert_eq!(invalid_at_start, b"?");
+            // Go's GB18030 encoder can represent the decoded RuneError.
+            let replacement: &[u8] = if collation == Collation::Gb18030Bin {
+                b"\x84\x31\xA4\x37"
+            } else {
+                b"?"
+            };
+            assert_eq!(invalid_at_start, replacement);
             assert!(!invalid_after_prefix.is_empty());
             assert!(!suffix_after_invalid.is_empty());
         }
@@ -570,5 +598,22 @@ fn gb18030_bin_key_pads_four_byte_pua_runes_like_go() {
     assert_eq!(
         Collation::Gb18030Bin.compare("\u{E78D}".as_bytes(), "\u{E78D}".as_bytes()),
         Ordering::Equal
+    );
+}
+
+#[test]
+fn gb_binary_collations_follow_go_on_invalid_groups() {
+    let private_use = "\u{E78D}".as_bytes();
+    assert_eq!(Collation::GbkBin.key(private_use), b"?");
+    assert_eq!(Collation::GbkBin.key("\u{9FB9}".as_bytes()), b"?");
+    assert_eq!(Collation::GbkBin.compare(private_use, b"?"), Ordering::Equal);
+
+    // The UTF-8 lead byte tells Go to pass two bytes to the GB18030 encoder.
+    // This emits a RuneError followed by the ASCII 'a' as one group.
+    let malformed = b"\x80a";
+    assert_eq!(Collation::Gb18030Bin.key(malformed), b"\x84\x31\xA4\x37a");
+    assert_eq!(
+        Collation::Gb18030Bin.compare(malformed, "\u{FFFD}a".as_bytes()),
+        Ordering::Greater
     );
 }

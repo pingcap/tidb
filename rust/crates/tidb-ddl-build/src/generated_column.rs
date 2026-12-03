@@ -173,20 +173,8 @@ pub fn find_depended_column_names(
     table: &str,
     def: &tidb_ast::ColumnDef,
 ) -> Result<(bool, Vec<String>), MysqlError> {
-    #[derive(Default)]
-    struct ColumnNames(Vec<Vec<String>>);
-    impl tidb_ast::Visitor for ColumnNames {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            if let Some(tidb_ast::Expr::Column(path)) = node.downcast_mut::<tidb_ast::Expr>() {
-                self.0.push(path.clone());
-                return true;
-            }
-            false
-        }
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
-            true
-        }
-    }
+    use tidb_hack::GoCaseCompare;
+
     let Some(tidb_ast::ColumnOption::Generated { expression, .. }) = def
         .options
         .iter()
@@ -194,22 +182,16 @@ pub fn find_depended_column_names(
     else {
         return Ok((false, Vec::new()));
     };
-    let mut names = ColumnNames::default();
-    tidb_ast::Visitable::accept(&mut expression.clone(), &mut names);
-    let (schema, table) = (
-        tidb_hack::go_to_lower(schema),
-        tidb_hack::go_to_lower(table),
-    );
     let mut dependences = Vec::new();
-    for path in names.0 {
-        let (db, tbl, column) = match path.as_slice() {
+    visit_column_paths(expression, &mut |path| {
+        let (db, tbl, column) = match path {
             [column] => (None, None, column),
             [tbl, column] => (None, Some(tbl), column),
             [db, tbl, column, ..] => (Some(db), Some(tbl), column),
-            [] => continue,
+            [] => return Ok(()),
         };
         if let Some(db) = db.filter(|db| !db.is_empty() && !schema.is_empty()) {
-            if tidb_hack::go_to_lower(db) != schema {
+            if !db.go_lower_eq(schema) {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_WRONG_DB_NAME
                         .gen_with_stack_by_args(&[db.into()]),
@@ -217,19 +199,60 @@ pub fn find_depended_column_names(
             }
         }
         if let Some(tbl) = tbl.filter(|tbl| !tbl.is_empty() && !table.is_empty()) {
-            if tidb_hack::go_to_lower(tbl) != table {
+            if !tbl.go_lower_eq(table) {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_WRONG_TABLE_NAME
                         .gen_with_stack_by_args(&[tbl.into()]),
                 ));
             }
         }
-        let column = tidb_hack::go_to_lower(column);
-        if !dependences.contains(&column) {
-            dependences.push(column);
+        let column = tidb_mysql::to_lowercase_cow(column);
+        if !dependences.iter().any(|seen| seen == column.as_ref()) {
+            dependences.push(column.into_owned());
+        }
+        Ok(())
+    })?;
+    Ok((true, dependences))
+}
+
+/// Visit column paths in AST order. Arithmetic trees can be read directly;
+/// the general AST visitor also traverses nested statements and subqueries.
+fn visit_column_paths(
+    expr: &tidb_ast::Expr,
+    visit: &mut impl FnMut(&[String]) -> Result<(), MysqlError>,
+) -> Result<(), MysqlError> {
+    use tidb_ast::{Expr, Visitable, Visitor};
+
+    struct ColumnVisitor<'a, F> {
+        visit: &'a mut F,
+        result: Result<(), MysqlError>,
+    }
+    impl<F: FnMut(&[String]) -> Result<(), MysqlError>> Visitor for ColumnVisitor<'_, F> {
+        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+            if let Some(Expr::Column(path)) = node.downcast_ref::<Expr>() {
+                self.result = (self.visit)(path);
+                return true;
+            }
+            false
+        }
+
+        fn leave(&mut self, _: &mut dyn std::any::Any) -> bool {
+            self.result.is_ok()
         }
     }
-    Ok((true, dependences))
+    match expr {
+        Expr::Column(path) => visit(path),
+        Expr::Binary(_, left, right) => {
+            visit_column_paths(left, visit)?;
+            visit_column_paths(right, visit)
+        }
+        Expr::Paren(inner) | Expr::Unary(_, inner) => visit_column_paths(inner, visit),
+        _ => {
+            let mut visitor = ColumnVisitor { visit, result: Ok(()) };
+            expr.clone().accept(&mut visitor);
+            visitor.result
+        }
+    }
 }
 
 /// Go `columnDefToCol`'s generated arm plus `verifyColumnGeneration`: turns
@@ -314,7 +337,7 @@ pub fn build_generated_columns_with_like_default_escape(
             return Err(GeneratedDdlError::UnknownDependency(name));
         }
         dependencies_at.push((position, resolver.dependencies()));
-        built.push(Some(GeneratedColumn {
+        built.push(Some(GeneratedColumnDefinition {
             expr_text: expression.restore_with_flags_and_string_charset(
                 generated_restore_flags(),
                 connection_charset,
@@ -327,7 +350,7 @@ pub fn build_generated_columns_with_like_default_escape(
             build_like_default_escape: like_default_escape,
             zone_sensitive: resolver.zone_was_read(),
             like_default_escape_sensitive: resolver.like_default_escape_was_read(),
-        }));
+        }.into()));
     }
     // Go `checkGeneratedColumn`: once every column is read, a generated
     // column may not read the AUTO_INCREMENT column unless

@@ -24,9 +24,9 @@
 
 use std::collections::HashMap;
 
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
-use tidb_table::tables::index_entries::{convert_handle, duplicate_value_text};
+use tidb_table::tables::index_entries::convert_handle;
 use tidb_table::tables::row_decoder::RowDecoder;
 use tidb_table::tables::{Index, TableCommon, KvTableError, RowDecodeContext, TableHandle};
 
@@ -184,6 +184,44 @@ pub trait KvTableBackfill {
     ) -> Result<ReorgBatch, KvTableError>;
 }
 
+/// Go `testCheckReorgTimeout` (`ddl/column.go`): `MockReorgTimeoutInOneRegion`
+/// times out once.
+pub static TEST_CHECK_REORG_TIMEOUT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Go `mockNotOwnerErrOnce` (`ddl/index.go`): makes sure `notOwnerErr`
+/// is only mocked once.
+pub static MOCK_NOT_OWNER_ERR_ONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Go `baseIndexWorker.getIndexRecord`'s `MockGetIndexRecordErr`: the
+/// row's index record fails to decode, or the worker is no longer the
+/// owner once.
+fn mock_get_index_record_err(index: &Index, handle: &TableHandle) -> Option<KvTableError> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let once = |from: u32, to: u32| MOCK_NOT_OWNER_ERR_ONCE.compare_exchange(from, to, SeqCst, SeqCst).is_ok();
+    let mut failure = None;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/MockGetIndexRecordErr", |val| {
+        let Some(val) = val.as_string() else { return };
+        let name = index.read().name.original().to_owned();
+        failure = match val.as_str() {
+            "cantDecodeRecordErr" => Some(tidb_dbterror::ERR_CANT_DECODE_RECORD.gen_with_stack_by_args(&[
+                "index".to_owned().into(),
+                "mock can't decode record error".to_owned().into(),
+            ])),
+            "modifyColumnNotOwnerErr" if name == "_Idx$_idx_0" && handle.int_value() == Some(7168) && once(0, 1) => {
+                Some(tidb_dbterror::ERR_NOT_OWNER.gen_with_stack_by_args(&[]))
+            }
+            // For the case of the old TiDB version(do not exist the element
+            // information) is upgraded to the new TiDB version. First step,
+            // we need to exit "addPhysicalTableIndex".
+            "addIdxNotOwnerErr" if name == "idx2" && handle.int_value() == Some(6144) && once(1, 2) => {
+                Some(tidb_dbterror::ERR_NOT_OWNER.gen_with_stack_by_args(&[]))
+            }
+            _ => None,
+        };
+    });
+    failure.map(|error| KvTableError::Mysql(tidb_terror::MysqlError::from_terror(&error)))
+}
+
 impl KvTableBackfill for TableCommon {
     fn physical_record_range(
         &mut self,
@@ -301,14 +339,19 @@ impl KvTableBackfill for TableCommon {
         for (_, handle, row) in &rows {
             for index in &indexes {
                 batch.scanned += 1;
-                for entry in self.index_entry_keys(index, row, handle, physical_id, &zone)? {
-                    let key = Key::from_bytes(entry.key.clone());
+                let entries = self.index_entries_for_write(index, row, handle, physical_id, &zone)?;
+                // Go counts a record with an empty array as processed even
+                // though it has no index keys to delete; otherwise a record
+                // counts once one of its entries is deleted.
+                let mut cleaned = entries.is_empty();
+                for entry in entries {
+                    let key = Key::from_bytes(entry.key);
                     if entry.distinct {
                         match store.get(&key) {
                             Ok(value) if !value.is_empty() => {
                                 let stored = tidb_tablecodec::decode_handle_in_index_value(&value)
                                     .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
-                                if let Some(tidb_txnkv::Handle::Partition(stored)) = &stored {
+                                if let Some(tidb_kv::Handle::Partition(stored)) = &stored {
                                     if stored.partition_id() != physical_id {
                                         continue;
                                     }
@@ -318,9 +361,14 @@ impl KvTableBackfill for TableCommon {
                             Err(error) => return Err(error.into()),
                         }
                     }
+                    // Only the checked element: another element of the same
+                    // row may now belong to a surviving partition.
                     store.delete(key)?;
+                    cleaned = true;
                 }
-                batch.added += 1;
+                if cleaned {
+                    batch.added += 1;
+                }
             }
         }
         Ok(batch)
@@ -347,9 +395,15 @@ impl KvTableBackfill for TableCommon {
         // Go `batchCheckUniqueKey`: the batch's distinct keys read once; a key
         // the batch itself files counts for the rows after it.
         let mut filed: HashMap<Vec<u8>, TableHandle> = HashMap::new();
+        // Go `len(idxRecords)`: one record per index entry the rows make.
+        let mut idx_record_num = 0usize;
         for (row_key, handle, row) in &rows {
             batch.scanned += 1;
-            let entries = self.index_entry_keys(&index, row, handle, physical_id, &zone)?;
+            if let Some(error) = mock_get_index_record_err(&index, handle) {
+                return Err(error);
+            }
+            let entries = self.index_entries_for_write(&index, row, handle, physical_id, &zone)?;
+            idx_record_num += entries.len();
             let mut skip = index.read().unique;
             let mut pending = Vec::with_capacity(entries.len());
             for entry in entries {
@@ -384,8 +438,7 @@ impl KvTableBackfill for TableCommon {
                                 tidb_terror::MysqlError::from_terror(
                                     &tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(
                                         &[
-                                            (duplicate_value_text(&self.index_values(&index, row)))
-                                                .into(),
+                                            self.index_duplicate_value_text(&index, row).into(),
                                             (self.qualified_key(index.read().name.original())).into(),
                                         ],
                                     ),
@@ -423,6 +476,13 @@ impl KvTableBackfill for TableCommon {
             }
             batch.added += 1;
         }
+        // Go `addIndexTxnWorker.BackfillData`, after `batchCheckUniqueKey`.
+        // Go's worker fetches every index's records in one batch; this one
+        // backfills a single index per call, so it reports that index's.
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/addIndexTxnWorkerBackfillData",
+            &mut idx_record_num,
+        );
         Ok(batch)
     }
 
@@ -448,7 +508,7 @@ impl KvTableBackfill for TableCommon {
             handle: TableHandle,
             /// Go `temporaryIndexRecord.handle`, a global index's partition
             /// included.
-            raw_handle: tidb_txnkv::Handle,
+            raw_handle: tidb_kv::Handle,
             delete: bool,
             distinct: bool,
             skip: bool,
@@ -466,31 +526,27 @@ impl KvTableBackfill for TableCommon {
                 if key.as_slice() >= end || records.len() >= batch_count {
                     break;
                 }
-                let elements = tidb_tablecodec::decode_temp_index_value(iter.value())
+                let mut elements = tidb_tablecodec::decode_temp_index_value_refs(iter.value())
                     .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
                 scanned += elements.len() as u64;
                 // Go `decodeTempIndexHandleFromIndexKV`, before `FilterOverwritten`:
                 // an element without a handle in its value names the row
                 // through the key or the original index value.
-                let elements = elements
-                    .into_iter()
-                    .map(|mut element| {
-                        if element.handle.is_none() {
-                            element.handle = Some(
-                                tidb_tablecodec::decode_index_handle(
-                                    &key,
-                                    &element.value,
-                                    index.column_offsets.len(),
-                                )
-                                .map_err(|error| KvTableError::Decode(format!("{error:?}")))?
-                                .ok_or_else(|| {
-                                    KvTableError::Decode("temporary entry names no row".to_owned())
-                                })?,
-                            );
-                        }
-                        Ok(element)
-                    })
-                    .collect::<Result<Vec<_>, KvTableError>>()?;
+                for element in &mut elements {
+                    if element.handle.is_none() {
+                        element.handle = Some(
+                            tidb_tablecodec::decode_index_handle(
+                                &key,
+                                element.value,
+                                index.column_offsets.len(),
+                            )
+                            .map_err(|error| KvTableError::Decode(format!("{error:?}")))?
+                            .ok_or_else(|| {
+                                KvTableError::Decode("temporary entry names no row".to_owned())
+                            })?,
+                        );
+                    }
+                }
                 let elements = tidb_tablecodec::filter_overwritten_temp_index_values(elements);
                 let mut origin_key = key.clone();
                 tidb_tablecodec::temp_index_key_to_index_key(&mut origin_key)
@@ -501,17 +557,17 @@ impl KvTableBackfill for TableCommon {
                     {
                         continue;
                     }
-                    let raw_handle = element.handle.clone().expect("decoded before FilterOverwritten");
+                    let raw_handle = element.handle.expect("decoded before FilterOverwritten");
                     let handle = convert_handle(&raw_handle);
                     let distinct =
-                        !element.delete && tidb_tablecodec::index_kv_is_unique(&element.value);
+                        !element.delete && tidb_tablecodec::index_kv_is_unique(element.value);
                     records.push(TempRecord {
                         temp_key: key.clone(),
                         origin_key: origin_key.clone(),
                         value: if element.delete {
                             Vec::new()
                         } else {
-                            element.value.clone()
+                            element.value.to_vec()
                         },
                         handle,
                         raw_handle,
@@ -577,7 +633,7 @@ impl KvTableBackfill for TableCommon {
                                 // `EncodeRecordKey` reads a partition handle's
                                 // row in its own partition.
                                 let owner_physical_id = match &owner {
-                                    tidb_txnkv::Handle::Partition(partition) => partition.partition_id(),
+                                    tidb_kv::Handle::Partition(partition) => partition.partition_id(),
                                     _ => physical_id,
                                 };
                                 let row_key = self.record_key_of(owner_physical_id, &convert_handle(&owner));
@@ -782,6 +838,23 @@ impl KvTableBackfill for TableCommon {
                     None => warnings.push((warning.code, warning.message, 1)),
                 }
             }
+            // Go `getRowRecord`'s `MockReorgTimeoutInOneRegion`: the row
+            // with handle 3000 fails its batch once with
+            // `ErrWaitReorgTimeout`.
+            let mut timed_out = false;
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/MockReorgTimeoutInOneRegion", |val| {
+                timed_out = val.as_bool() == Some(true)
+                    && handle.int_value() == Some(3000)
+                    && TEST_CHECK_REORG_TIMEOUT
+                        .compare_exchange(0, 1, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+                        .is_ok();
+            });
+            if timed_out {
+                failure = Some(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
+                    &tidb_dbterror::ERR_WAIT_REORG_TIMEOUT.gen_with_stack_by_args(&[]),
+                )));
+                break;
+            }
             // The row as Go re-encodes it: every column it has, each at its
             // offset, with the changing column's value added.
             let mut write_row = public_row;
@@ -884,7 +957,7 @@ pub fn encode_index_kvs(
             if !table.index_condition_holds(index,row,zone)? {
                 continue;
             }
-            for entry in table.index_entry_keys(index,row,handle,physical_id,zone)? {
+            for entry in table.index_entries_for_write(index,row,handle,physical_id,zone)? {
                 let value=table.gen_index_value(index,&entry.values,row,handle,entry.distinct,physical_id,zone)?;
                 entries.push(IndexKV{index_id:index.read().id,key:entry.key,value,row_id:row_id.clone()});
             }

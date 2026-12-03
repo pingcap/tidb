@@ -5,6 +5,10 @@
 //! engine into local engines, then ingest them) and `post-process`
 //! (rebase the allocators and verify the checksum).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod clean_up;
 mod collect_conflicts;
 mod conflict_resolution;
@@ -102,7 +106,7 @@ pub trait ImportStore: Send + Sync {
     }
     /// Go `kv.Storage`'s `Begin` and `GetSnapshot`, which the conflict
     /// steps read and delete rows through. `None` for a store without TiKV.
-    fn kv_storage(&self) -> Option<Arc<dyn tidb_txnkv::kv_storage::Storage>> {
+    fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::kv_storage::Storage>> {
         None
     }
 }

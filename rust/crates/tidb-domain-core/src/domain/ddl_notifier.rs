@@ -60,13 +60,13 @@ impl ClusterNotifierSession {
         // Go `sess.Execute(ctx, sql, "ddl_notifier")`, then
         // `GetSessionVars().StmtCtx.AffectedRows()`.
         self.with_context(|context| {
-            crate::sys_session::exec_sql(context, tidb_txnkv::INTERNAL_DDL_NOTIFIER, sql, &[])
+            crate::sys_session::exec_sql(context, tidb_kv::INTERNAL_DDL_NOTIFIER, sql, &[])
                 .map(|_| tidb_stats_handle_util::StatsSessionContext::affected_rows(context))
         })
     }
 
     fn query(&self, sql: &str) -> Result<Vec<Vec<Datum>>, NotifierError> {
-        self.with_context(|context| crate::sys_session::exec_sql(context, tidb_txnkv::INTERNAL_DDL_NOTIFIER, sql, &[]))
+        self.with_context(|context| crate::sys_session::exec_sql(context, tidb_kv::INTERNAL_DDL_NOTIFIER, sql, &[]))
     }
 
 }
@@ -77,7 +77,7 @@ impl NotifierSession for ClusterNotifierSession {
     }
 
     fn begin_pessimistic(&mut self) -> Result<(), NotifierError> {
-        self.with_context(|context| context.new_txn(tidb_txnkv::INTERNAL_DDL_NOTIFIER, true))
+        self.with_context(|context| context.new_txn(tidb_kv::INTERNAL_DDL_NOTIFIER, true))
     }
 
     fn commit(&mut self) -> Result<(), NotifierError> {
@@ -206,9 +206,17 @@ fn build_notifier_with(
     ));
     let stats_handler: Handler = Arc::new(|session, event| {
         cluster_session(session)?.with_context(|context| {
-            let result = context
-                .handle_stats_ddl_event(event)
-                .map_err(notifier_error);
+            // Go `defer tidbutil.Recover(..., "ddlHandlerImpl.HandleDDLEvent", ...)`:
+            // a panic would stop the DDL notifier and a new stats owner would
+            // replay the same event, so it is logged and the event skipped.
+            let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                context.handle_stats_ddl_event(event).map_err(notifier_error)
+            }))
+            .map_err(|payload| {
+                tidb_logutil::log_recovered_panic("ddlHandlerImpl.HandleDDLEvent", payload.as_ref());
+            }) else {
+                return Ok(());
+            };
             finish_stats_handler(event, result).map_err(|error| error.to_string())
         })
     });

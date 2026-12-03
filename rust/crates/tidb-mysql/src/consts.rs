@@ -486,8 +486,21 @@ pub const fn set_sql_mode(original: SqlMode, add: SqlMode) -> SqlMode {
     SqlMode(original.0 | add.0)
 }
 
-/// Complete source SQL-mode-name map.
-pub const SQL_MODE_NAMES: &[(&str, SqlMode)] = &[
+macro_rules! sql_mode_names {
+    ($(($name:literal, $mode:ident)),+ $(,)?) => {
+        /// Complete source SQL-mode-name map.
+        pub const SQL_MODE_NAMES: &[(&str, SqlMode)] = &[$(($name, $mode)),+];
+
+        fn sql_mode_by_name(name: &str) -> Option<SqlMode> {
+            match name {
+                $($name => Some($mode),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+sql_mode_names![
     ("REAL_AS_FLOAT", ModeRealAsFloat),
     ("PIPES_AS_CONCAT", ModePipesAsConcat),
     ("ANSI_QUOTES", ModeANSIQuotes),
@@ -567,19 +580,37 @@ pub fn combination_sql_mode(name: &str) -> Option<&'static [&'static str]> {
 
 /// Uppercases, expands combinations, and removes duplicates in source order.
 pub fn format_sql_mode_str(input: &str) -> String {
-    let upper = crate::to_uppercase(input.trim_end_matches(' '));
-    let mut seen = HashSet::new();
+    // Trim ASCII spaces in blocks on padded session values.
+    let mut trimmed = input;
+    while let Some(prefix) = trimmed.strip_suffix("                ") {
+        trimmed = prefix;
+    }
+    let upper = crate::to_uppercase(trimmed.trim_end_matches(' '));
+    if !upper.contains(',') && combination_sql_mode(&upper).is_none() {
+        return upper;
+    }
+
+    let mut known = ModeNone;
+    let mut unknown = HashSet::new();
     let mut output = Vec::new();
+    let mut previous = "";
     for part in upper.split(',').filter(|part| !part.is_empty()) {
-        if let Some(parts) = combination_sql_mode(part) {
-            for item in parts {
-                if seen.insert(*item) {
-                    output.push(*item);
-                }
-            }
+        if part == previous {
+            continue;
         }
-        if seen.insert(part) {
-            output.push(part);
+        previous = part;
+        let expansion = combination_sql_mode(part).unwrap_or_default();
+        for name in expansion.iter().copied().chain(std::iter::once(part)) {
+            let new = if let Some(mode) = sql_mode_by_name(name) {
+                let new = !known.has(mode);
+                known = known | mode;
+                new
+            } else {
+                unknown.insert(name)
+            };
+            if new {
+                output.push(name);
+            }
         }
     }
     output.join(",")
@@ -607,25 +638,29 @@ impl Error for InvalidSqlMode {
 /// Parses an already-formatted comma-separated SQL mode, retaining Go's
 /// partial-result contract on the first invalid token.
 pub fn get_sql_mode(input: &str) -> Result<SqlMode, InvalidSqlMode> {
+    // No mode name approaches the catalog error's 200-rune precision. Once
+    // this prefix has no separator, it contains everything needed for an error.
+    const ERROR_RUNES: usize = 200;
+    const WINDOW: usize = ERROR_RUNES * 4;
     let mut result = ModeNone;
-    for value in input.split(',') {
-        match SQL_MODE_NAMES
-            .iter()
-            .find_map(|(name, mode)| (*name == value).then_some(*mode))
-        {
-            Some(mode) => result = result | mode,
-            None if value.is_empty() => {}
-            None => {
+    let mut remaining = input;
+    while !remaining.is_empty() {
+        let prefix = &remaining[..remaining.floor_char_boundary(WINDOW)];
+        let (value, more) = match prefix.split_once(',') {
+            Some((value, _)) => (value, &remaining[value.len() + 1..]),
+            None => (prefix, ""),
+        };
+        if !value.is_empty() {
+            let Some(mode) = sql_mode_by_name(value) else {
                 let sql_error = SqlError::new(
                     ErrWrongValueForVar,
                     &[FormatArg::from("sql_mode"), FormatArg::from(value)],
                 );
-                return Err(InvalidSqlMode {
-                    partial: result,
-                    sql_error,
-                });
-            }
+                return Err(InvalidSqlMode { partial: result, sql_error });
+            };
+            result = result | mode;
         }
+        remaining = more;
     }
     Ok(result)
 }

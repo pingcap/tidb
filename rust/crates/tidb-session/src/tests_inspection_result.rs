@@ -58,6 +58,9 @@ pub(crate) fn lock_mocks() -> MutexGuard<'static, ()> {
 struct InspectionContext {
     session: Session,
     _mocks: MutexGuard<'static, ()>,
+    /// Go `failpoint.EnableCall`s of `mockMergeMockInspectionTables` and
+    /// `mockMetricsTableData`, which read the values above.
+    _failpoints: [tidb_failpoint::Guard; 2],
 }
 
 impl InspectionContext {
@@ -78,6 +81,10 @@ impl InspectionContext {
         let mut context = Self {
             session: Session::new(),
             _mocks: mocks,
+            _failpoints: [
+                tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockMergeMockInspectionTables", "return"),
+                tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockMetricsTableData", "return"),
+            ],
         };
         context.set_metrics(metrics);
         context.session.run("use test").unwrap();
@@ -101,7 +108,6 @@ impl Drop for InspectionContext {
     fn drop(&mut self) {
         tidb_executor::inspection_result::mock::set_inspection_tables(None);
         tidb_executor::metrics_reader::mock::set_metrics_table_data(None);
-        tidb_executor::cluster_state::mock::set_cluster_log_server_info(None);
     }
 }
 
@@ -181,12 +187,13 @@ fn the_threshold_check_rule_reports_store_imbalance_and_leader_drops_like_go() {
 fn the_critical_error_rule_reports_errors_and_downed_servers_like_go() {
     let mut context = InspectionContext::new(critical_error_metrics(), default_tables());
     // Go's `mockClusterLogServerInfo` names diagnostics servers over empty
-    // log files: the cluster has no log line to report.
-    tidb_executor::cluster_state::mock::set_cluster_log_server_info(Some(Vec::new()));
-    assert_eq!(
-        context.query("select /*+ time_range('2020-02-12 10:35:00','2020-02-12 10:37:00') */ item, instance,status_address, value, details from information_schema.inspection_result where rule='critical-error'"),
-        CRITICAL_ERROR
-    );
+    // log files and checks only the rows; this session's store has no
+    // diagnostics server, which its log scan warns of, and no log line
+    // either.
+    let rows = row_text(context.session.run(
+        "select /*+ time_range('2020-02-12 10:35:00','2020-02-12 10:37:00') */ item, instance,status_address, value, details from information_schema.inspection_result where rule='critical-error'",
+    ));
+    assert_eq!(rows.into_iter().map(|row| row.join(" ")).collect::<Vec<_>>(), CRITICAL_ERROR);
 }
 
 /// Go `TestNodeLoadInspection`.

@@ -18,6 +18,9 @@
 //! UTF-8, JSON, and paths are uninteresting inputs, exactly as in the source
 //! target. Any extracted value must retain a valid nonzero binary-JSON type.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::io::{self, Read};
 
 use tidb_datatype::{parse_json_path_expr, BinaryJSON};

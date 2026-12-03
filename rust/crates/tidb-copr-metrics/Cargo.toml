@@ -11,3 +11,6 @@ description = "TiDB pkg/store/copr/metrics (Rust)."
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

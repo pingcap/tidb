@@ -21,11 +21,11 @@
 //! PD + TiKV playground and read the committed rows back at the derived commit
 //! timestamp, which is the only way to show the derivation was correct.
 
+use crate::realtikv_fixture::CommitMutations;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::{BufferMutation, CommittedProtocol, OptimisticCommitOutcome};
+use tidb_kv::transaction::BufferMutation;
 use tidb_store_driver_txn::transaction::{CommitProtocol, RealOptimisticTransactionOpener};
 
 /// Records the label of every RPC the transaction sends (client-go's
@@ -86,59 +86,57 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
         async_commit: true,
         one_pc: false,
     });
-    let transaction = opener.begin().expect("allocate one real start timestamp");
+    let mut transaction = opener.begin().expect("allocate one real start timestamp");
     let start_ts = transaction.start_ts();
+    // Go `kv.CommitHook`: client-go's `TxnInfo` names the protocol granted.
+    let commit_info = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let slot = commit_info.clone();
+    transaction.set_commit_hook(tidb_store_driver_txn::session_commit_protocol::CommitHook(
+        std::sync::Arc::new(move |info, _| *slot.lock().unwrap() = info),
+    ));
 
     let outcome = transaction
-        .commit(
+        .commit_mutations(
             vec![
                 BufferMutation::set_with_flags(
                     ASYNC_PRIMARY_KEY.to_vec(),
                     b"async-v1".to_vec(),
                     true,
-                    tidb_txnkv::AssertionOp::AssertNotExist,
+                    tidb_kv::AssertionOp::AssertNotExist,
                 )
                 .unwrap(),
                 BufferMutation::set_with_flags(
                     ASYNC_SECONDARY_KEY.to_vec(),
                     b"async-v2".to_vec(),
                     true,
-                    tidb_txnkv::AssertionOp::AssertNotExist,
+                    tidb_kv::AssertionOp::AssertNotExist,
                 )
                 .unwrap(),
             ],
-            &UnaryCallContext::with_timeout(RPC_TIMEOUT),
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0,
         )
         .expect("run a real async-commit transaction");
-    let OptimisticCommitOutcome::Committed(committed) = outcome else {
-        panic!("expected a committed async-commit outcome: {outcome:?}");
-    };
-    let receipt = &committed.receipt;
+    let receipt = &outcome;
+    let info = commit_info.lock().unwrap().clone();
     assert!(
-        committed.secondary_failures.is_empty(),
-        "async-commit follow-up commits failed: {:?}",
-        committed.secondary_failures
-    );
-    assert_eq!(
-        receipt.commit_protocol,
-        CommittedProtocol::AsyncCommit,
+        info.contains(r#""txn_commit_mode":"async_commit""#),
         "a real TiKV must grant async commit for a two-key transaction"
     );
     assert!(
-        receipt.commit_ts > start_ts,
+        *receipt > start_ts,
         "TiKV must answer with a min_commit_ts past the start timestamp"
     );
 
     // The transaction is readable at the timestamp the prewrites derived, which
     // is the observable proof that the derivation was the real commit point.
-    let mut reader = opener
+    let reader = opener
         .begin_read_only()
         .expect("open a reader after commit");
-    let call = UnaryCallContext::with_timeout(RPC_TIMEOUT);
+    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0;
     // `>=`, not `>`: TiKV answers with `start_ts + 1`, and PD's very next
     // allocation can be exactly that value. A snapshot at `commit_ts` still
     // sees the commit, which is the whole reason async commit may claim it.
-    assert!(reader.start_ts() >= receipt.commit_ts);
+    assert!(reader.start_ts() >= *receipt);
     for (key, expected) in [
         (ASYNC_PRIMARY_KEY, b"async-v1".as_slice()),
         (ASYNC_SECONDARY_KEY, b"async-v2".as_slice()),
@@ -152,7 +150,7 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
     println!(
         "async_commit_realtikv status=passed cluster_id={cluster_id} start_ts={start_ts} \
          commit_ts={}",
-        receipt.commit_ts,
+        *receipt,
     );
 }
 
@@ -171,30 +169,33 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
     });
     let mut transaction = opener.begin().expect("allocate one real start timestamp");
     let start_ts = transaction.start_ts();
+    // Go `kv.CommitHook`: client-go's `TxnInfo` names the protocol granted.
+    let commit_info = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let slot = commit_info.clone();
+    transaction.set_commit_hook(tidb_store_driver_txn::session_commit_protocol::CommitHook(
+        std::sync::Arc::new(move |info, _| *slot.lock().unwrap() = info),
+    ));
     let labels = record_rpc_labels(&mut transaction);
 
     let outcome = transaction
-        .commit(
+        .commit_mutations(
             vec![BufferMutation::set_with_flags(
                 ONE_PC_KEY.to_vec(),
                 b"one-pc-v1".to_vec(),
                 true,
-                tidb_txnkv::AssertionOp::AssertNotExist,
+                tidb_kv::AssertionOp::AssertNotExist,
             )
             .unwrap()],
-            &UnaryCallContext::with_timeout(RPC_TIMEOUT),
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0,
         )
         .expect("run a real 1PC transaction");
-    let OptimisticCommitOutcome::Committed(committed) = outcome else {
-        panic!("expected a committed 1PC outcome: {outcome:?}");
-    };
-    let receipt = &committed.receipt;
-    assert_eq!(
-        receipt.commit_protocol,
-        CommittedProtocol::OnePc,
+    let receipt = &outcome;
+    let info = commit_info.lock().unwrap().clone();
+    assert!(
+        info.contains(r#""txn_commit_mode":"1pc""#),
         "a real TiKV must grant 1PC for a single-region single-key transaction"
     );
-    assert!(receipt.commit_ts > start_ts);
+    assert!(*receipt > start_ts);
 
     // The load-bearing evidence: the transaction prewrote and sent no Commit
     // or rollback RPC after it.
@@ -211,17 +212,17 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
     );
     println!("one_pc_realtikv phase=no_commit_rpc rpcs={labels:?}");
 
-    let mut reader = opener
+    let reader = opener
         .begin_read_only()
         .expect("open a reader after commit");
     let read = reader
-        .snapshot_get(ONE_PC_KEY, &UnaryCallContext::with_timeout(RPC_TIMEOUT))
+        .snapshot_get(ONE_PC_KEY, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0)
         .expect("read back the 1PC-committed key");
     assert_eq!(read.value.as_deref(), Some(b"one-pc-v1".as_slice()));
 
     println!(
         "one_pc_realtikv status=passed cluster_id={cluster_id} start_ts={start_ts} \
          commit_ts={}",
-        receipt.commit_ts,
+        *receipt,
     );
 }

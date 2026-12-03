@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use tidb_copr::cop_paging::CopRuntimeConfig;
 use tidb_copr::cop_client::RealTiKvSessionTransportFactory;
-use tidb_txnkv::driver::tikv_store::TikvStore;
+use tidb_kv::driver::tikv_store::TikvStore;
 #[cfg(test)]
 use tidb_unistore_tikv::kv_handler::KvHandler;
 #[cfg(test)]
@@ -58,6 +58,9 @@ pub type InProcessReadTransport =
 /// ownership, no second worker per session.
 pub struct InProcessReadSessionFactory {
     tikv_store: Arc<TikvStore<tidb_unistore::mock::StorePdClient>>,
+    /// Go `KVStore`'s coprocessor cache (`copr.NewCopClient` builds it from
+    /// `tikv-client.copr-cache` for a mock store too).
+    copr_cache: Option<tidb_copr::copr_cache::CoprCache>,
 }
 
 impl RealTiKvSessionTransportFactory for InProcessReadSessionFactory {
@@ -68,6 +71,7 @@ impl RealTiKvSessionTransportFactory for InProcessReadSessionFactory {
             Arc::clone(&self.tikv_store),
             CopRuntimeConfig {
                 default_timeout: IN_PROCESS_TIMEOUT,
+                shared_cache: self.copr_cache.clone(),
                 ..CopRuntimeConfig::default()
             },
         ))
@@ -75,18 +79,19 @@ impl RealTiKvSessionTransportFactory for InProcessReadSessionFactory {
 
     fn send_batch(
         &self,
-        request: &tidb_txnkv::TransportRequest,
-    ) -> Result<Box<dyn tidb_txnkv::Response + Send>, String> {
+        request: &tidb_kv::TransportRequest,
+    ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         tidb_copr::batch_coprocessor::send_batch(&self.tikv_store, request)
     }
 }
 
 #[cfg(test)]
 mod transaction_buffer_tests {
+    use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
     use super::*;
     use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
     use tidb_store_driver_txn::cluster_storage::MutationBuffer;
-    use tidb_txnkv::{transaction::BufferMutation, AssertionOp, Key, UnaryCallContext};
+    use tidb_kv::{transaction::BufferMutation, AssertionOp, Key};
 
     /// Go `mockstore`'s `tikv.NewKVStore` over unistore: the embedded node's
     /// store loads its txn safe point from the mock PD (nothing GCed yet, so
@@ -96,35 +101,32 @@ mod transaction_buffer_tests {
     fn the_embedded_store_checks_visibility_against_its_txn_safe_point() {
         let pd = InProcessPd::new();
         let regions = Arc::new(tidb_unistore::cluster::new_region_manager());
-        let handler = Arc::new(std::sync::Mutex::new(KvHandler::new(
+        let handler = Arc::new(KvHandler::new(
             MvccStore::with_pd(pd.oracle()),
             Arc::clone(&regions),
-        )));
+        ));
         let (store, _rpc) =
             embedded_tikv_store(handler, regions, &pd, &ClusterSecurity::plaintext()).unwrap();
         let visibility = store.visibility();
-        assert_eq!(visibility(1), Ok(()));
+        assert!(visibility(1).is_ok());
 
         store
             .store()
             .update_txn_safe_point_cache(500, std::time::Instant::now());
-        assert_eq!(visibility(500), Ok(()));
-        assert_eq!(
-            visibility(499),
-            Err(tidb_txnkv::VisibilityError::TxnAbortedByGc {
-                txn_start_ts: 499,
-                txn_safe_point: 500,
-            })
-        );
+        assert!(visibility(500).is_ok());
+        let Err(tikv_client::Error::TransactionAbortedByGc(aborted)) = visibility(499) else {
+            panic!("client-go's ErrTxnAbortedByGC");
+        };
+        assert_eq!((aborted.transaction_start_timestamp, aborted.transaction_safe_point), (499, 500));
     }
 
     #[test]
-    fn unbound_session_commit_preserves_deleted_insert_constraint() {
+    fn session_commit_preserves_deleted_insert_constraint() {
         let (_pd, opener) = in_process_write_stack().unwrap();
-        let call = UnaryCallContext::with_timeout(IN_PROCESS_TIMEOUT);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), IN_PROCESS_TIMEOUT).0;
         let key = Key::from_bytes(b"existing".to_vec());
         let seed = opener.begin().unwrap();
-        seed.commit(
+        seed.commit_mutations(
             vec![BufferMutation::set(key.as_bytes(), b"original").unwrap()],
             &call,
         )
@@ -137,6 +139,7 @@ mod transaction_buffer_tests {
         )
         .unwrap();
         let buffer = MutationBuffer::new();
+        transaction.bind_mutation_buffer(&buffer);
         buffer
             .stage_owned_batch([
                 (
@@ -145,10 +148,9 @@ mod transaction_buffer_tests {
                     true,
                     AssertionOp::AssertUnknown,
                 ),
-                (key.clone(), None, false, AssertionOp::AssertNone),
+                (key.clone(), None, true, AssertionOp::AssertNone),
             ])
             .unwrap();
-        buffer.mark_presume_key_not_exists_with_hint(&key, "existing", "PRIMARY");
         let error = transaction
             .commit(&buffer)
             .expect_err("deleting a lazy insert must retain its native CheckNotExists mutation");
@@ -160,12 +162,12 @@ mod transaction_buffer_tests {
             reader.snapshot_get(key.as_bytes(), &call).unwrap().value,
             Some(b"original".to_vec())
         );
-        reader.finish_without_writes().unwrap();
+        reader.rollback().unwrap();
     }
 
     #[test]
     fn bound_session_commit_checks_tables_from_appended_mutations() {
-        use tidb_txnkv::transaction::{SchemaLeaseChecker, SchemaLeaseError};
+        use tidb_kv::transaction::{SchemaLeaseChecker, SchemaLeaseError};
         #[derive(Default)]
         struct CheckedTables(std::sync::Mutex<Vec<Vec<i64>>>);
         impl SchemaLeaseChecker for CheckedTables {
@@ -216,7 +218,17 @@ mod transaction_buffer_tests {
         .unwrap();
         let key = b"locked".to_vec();
         assert!(matches!(
-            transaction.lock_keys(vec![key.clone()]).unwrap(),
+            transaction
+                .lock_keys(
+                    &mut tidb_kv::LockCtx::new(
+                        transaction.for_update_ts(),
+                        tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
+                        std::time::SystemTime::now(),
+                    ),
+                    vec![key.clone()],
+                    Default::default(),
+                )
+                .unwrap(),
             tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome::Locked { .. }
         ));
         transaction
@@ -226,12 +238,12 @@ mod transaction_buffer_tests {
             )
             .unwrap();
         let mut reader = opener.begin().unwrap();
-        let call = UnaryCallContext::with_timeout(IN_PROCESS_TIMEOUT);
+        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), IN_PROCESS_TIMEOUT).0;
         assert_eq!(
             reader.snapshot_get(&key, &call).unwrap().value,
             Some(b"value".to_vec())
         );
-        reader.finish_without_writes().unwrap();
+        reader.rollback().unwrap();
     }
 }
 
@@ -243,11 +255,24 @@ mod transaction_buffer_tests {
 /// catalog, and coprocessor client the live `-store unistore` process
 /// serves.
 pub struct UnistoreClusterStack {
+    /// Go `PollTiFlashRoutine`, which the DDL runs on every store. Declared
+    /// first so it stops before the domain closes the DDL and sessions a
+    /// pass may be using (Go's `Domain.Close` cancels the routine's context
+    /// first).
+    pub _tiflash_replica_poll: tidb_ddl::tiflash_replica_manager::TiFlashReplicaPoller,
     pub factory: Arc<tidb_domain_core::domain::Domain>,
     pub schema_version: i64,
     pub stats: Arc<tidb_stats_handle_syncload::stats_watch::SharedStats>,
     pub _stats_maintenance:
         Option<tidb_domain_core::domain::stats_maintenance::StatsMaintenanceWorker>,
+    /// The `engine=tiflash` stores `mockstore.WithMockTiFlash` added,
+    /// `(store id, address)`.
+    pub mock_tiflash_stores: Vec<(u64, String)>,
+    /// Go `ddl.EnableTiFlashPoll` (`true`) / `DisableTiFlashPoll` (`false`)
+    /// on the domain's DDL.
+    pub set_tiflash_poll: Arc<dyn Fn(bool) + Send + Sync>,
+    /// Go `cluster.MockRegionManager`: the mock store's regions.
+    pub mock_region_manager: Arc<tidb_unistore_tikv::region_manager::MockRegionManager>,
     // Guards, dropped in declaration order: reload threads first, then the
     // store they read from.
     pub _reloader: tidb_infoschema_issyncer::catalog_watch::Syncer,
@@ -300,10 +325,14 @@ pub fn unistore_cluster_session_stack(
 /// `engine=tiflash` (`tiflash0`, `tiflash1`, ...), each with a peer on the
 /// store's one region (`BootstrapWithSingleStore`'s `region1`), which every
 /// later split copies.
-fn with_mock_tiflash(regions: &tidb_unistore_tikv::region_manager::MockRegionManager, nodes: usize) {
+///
+/// Answers the stores it added, `(store id, address)`.
+fn with_mock_tiflash(regions: &tidb_unistore_tikv::region_manager::MockRegionManager, nodes: usize) -> Vec<(u64, String)> {
     let region1 = tidb_unistore_tikv::region_manager::BOOTSTRAP_REGION_ID;
+    let mut stores = Vec::with_capacity(nodes);
     for index in 0..nodes {
         let store_id = regions.alloc_id();
+        stores.push((store_id, format!("tiflash{index}")));
         regions.add_store(
             store_id,
             &format!("tiflash{index}"),
@@ -314,6 +343,7 @@ fn with_mock_tiflash(regions: &tidb_unistore_tikv::region_manager::MockRegionMan
         );
         regions.add_peer(region1, store_id, regions.alloc_id());
     }
+    stores
 }
 
 /// Go testkit's bootstrapped store image (`tryMakeImage`): a store's
@@ -348,7 +378,6 @@ impl BootstrapImage {
             IN_PROCESS_TIMEOUT,
         )?;
         crate::bootstrap_publish::notify_committed_bootstrap(
-            &published.outcome,
             published.schema_version,
             None,
         )?;
@@ -364,8 +393,6 @@ impl BootstrapImage {
         let drained_by = std::time::Instant::now() + IN_PROCESS_TIMEOUT;
         while stack
             .handler
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .store
             .has_locks()
             && std::time::Instant::now() < drained_by
@@ -374,8 +401,6 @@ impl BootstrapImage {
         }
         let data = stack
             .handler
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .store
             .data_image();
         Ok(Self {
@@ -547,7 +572,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         keyspace,
     )
     .map_err(engine)?;
-    with_mock_tiflash(&regions, mock_tiflash);
+    let mock_tiflash_stores = with_mock_tiflash(&regions, mock_tiflash);
     // The store's regions as `SPLIT`, `SHOW TABLE ... REGIONS` and
     // `TABLESAMPLE REGIONS()` reach them: client-go's `SplitRegions` and
     // `LoadRegionsInKeyRange` over the store, as Go's mockstore runs them.
@@ -565,6 +590,8 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     let info_syncer = Arc::new(tidb_domain_infosync::info_syncer::InfoSyncer::new(
         tidb_keyspace::KeyspaceCodec::keyspace_id(tikv_store.as_ref()),
     ));
+    // Go `initResourceManagerClient(nil)`: the mock resource manager.
+    info_syncer.init_resource_manager_client(None);
     tidb_domain_infosync::info_syncer::set_global_info_syncer(Arc::clone(&info_syncer));
     let _info_syncer = tidb_domain_infosync::info_syncer::enter(Arc::clone(&info_syncer));
     // Go `initDomainSysVars` and `LoadSysVarCacheLoop`: the domain owns the
@@ -587,17 +614,30 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     // The bootstrap: every boot, because the store is empty every boot --
     // unless it starts from a bootstrapped image, whose resource manager
     // write is replayed instead.
+    // Go `bootstrapSessionImpl`: load the legacy ECDSA session-token gate
+    // before any bootstrap, upgrade, normal, or diagnostic domain can start.
+    crate::bootstrap::init_legacy_ecdsa_session_token(
+        &crate::bootstrap::TxnUpgradeStore::new(&opener, IN_PROCESS_TIMEOUT),
+        false,
+    )
+    .map_err(|error| engine(SqlQueryError::unknown(error)))?;
     let (schema_version, bootstrap_splits) = match image {
         None => {
             let bootstrap_started = std::time::Instant::now();
-            let (outcome, schema_version, bootstrap_splits) =
+            // Go `bootstrap(s)`: the owner of a fresh bootstrap disables
+            // legacy ECDSA session tokens without checking cluster versions.
+            crate::bootstrap::init_legacy_ecdsa_session_token(
+                &crate::bootstrap::TxnUpgradeStore::new(&opener, IN_PROCESS_TIMEOUT),
+                true,
+            )
+            .map_err(|error| engine(SqlQueryError::unknown(error)))?;
+            let (_, schema_version, bootstrap_splits) =
                 crate::bootstrap_publish::publish_bootstrap_with_splits(
                     &opener,
                     IN_PROCESS_TIMEOUT,
                 )
                 .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
             let schema_version = crate::bootstrap_publish::notify_committed_bootstrap(
-                &outcome,
                 schema_version,
                 None,
             )
@@ -620,7 +660,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     };
     // Go `EnableSplitTableRegion` (config `split-table`): the bootstrap cut
     // every system table's region on the fresh store.
-    if tidb_config::config_tree::config::get_global_config().split_table {
+    if tidb_ddl::ENABLE_SPLIT_TABLE_REGION.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         tidb_ddl::pre_split::split_bootstrap_tables(region_store.as_ref(), &bootstrap_splits);
     }
 
@@ -671,14 +711,24 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     );
     // Go mockstore's `GetMPPClient`: copr's `MPPClient` over the embedded
     // store's RPC client.
-    let mpp_client: Arc<dyn tidb_txnkv::MppClient> = {
+    let mpp_client: Arc<dyn tidb_kv::MppClient> = {
         let catalog = Arc::clone(&catalog);
         Arc::new(tidb_copr::mpp_client::MPPClient::new(
             (*tikv_store).clone(),
             move || catalog.get_latest().schema_meta_version(),
         ))
     };
-    let transport_factory = Arc::new(InProcessReadSessionFactory { tikv_store });
+    let copr_cache = {
+        let config = &tidb_config::tikvcfg::get_global_config().tikv_client.copr_cache;
+        tidb_copr::copr_cache::CoprCache::from_config(&tidb_copr::copr_cache::CoprCacheConfig {
+            capacity_mb: config.capacity_mb,
+            admission_max_ranges: config.admission_max_ranges,
+            admission_max_result_mb: config.admission_max_result_mb,
+            admission_min_process_ms: config.admission_min_process_ms,
+        })
+        .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?
+    };
+    let transport_factory = Arc::new(InProcessReadSessionFactory { tikv_store, copr_cache });
     // This node's own server-info record: the id Go mints with `uuid.New()`
     // for its DDL owner, and the address/ports/labels a peer would read.
     // With no etcd client the syncer publishes nothing and answers reads
@@ -699,7 +749,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         Some(&format!("embedded-authority-{}", opener.authority_id())),
         crate::domain::cluster_session_node::STATS_OWNER_KEY,
     ));
-    let kv_client: Arc<dyn tidb_txnkv::Client> = Arc::new(
+    let kv_client: Arc<dyn tidb_kv::Client> = Arc::new(
         tidb_copr::cop_client::CopClient::new(transport_factory),
     );
     let binding_owner_id = server_info.get_local_server_info().static_info.id.clone();
@@ -781,6 +831,13 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             config.stats_lease.slow_save_interval(),
         ),
     );
+    let tiflash_replica_control: Arc<dyn tidb_ddl::tiflash_replica_manager::TiFlashReplicaControl> =
+        Arc::clone(&cluster_ddl) as _;
+    let set_tiflash_poll: Arc<dyn Fn(bool) + Send + Sync> = {
+        let ddl = Arc::clone(&cluster_ddl);
+        Arc::new(move |enable| if enable { ddl.enable_tiflash_poll() } else { ddl.disable_tiflash_poll() })
+    };
+    let tiflash_catalog = Arc::clone(&catalog);
     let factory = Domain::new(
         Arc::new(RealClusterTransactions::new(
             opener.clone(),
@@ -820,7 +877,10 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         None,
     ))
     .with_stats_owner(stats_owner)
-    .with_schema_pins(schema_pins);
+    .with_schema_pins(schema_pins)
+    // Go `NewDomain`: the domain's one validator, which every session's
+    // commit and `DDLExec.toErr` check against.
+    .with_schema_validator(Arc::clone(&schema_validator));
     let factory = match spill_storage {
         Some(storage) => factory.with_spill_storage(storage),
         None => factory,
@@ -829,6 +889,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         Some(arbitrator) => factory.with_mem_arbitrator(arbitrator),
         None => factory,
     };
+    factory.set_stats_lease(config.stats_lease.slow_save_interval());
     factory.install_store_keyspace(opener.store().get_keyspace().to_owned());
     factory.install_info_syncer(info_syncer);
     let factory = factory.shared();
@@ -923,11 +984,19 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         )
         .map_err(|error| engine(SqlQueryError::unknown(error)))?;
 
+    let tiflash_replica_poll =
+        tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(tiflash_catalog, tiflash_replica_control)
+            .spawn();
+
     Ok(UnistoreClusterStack {
         factory,
         schema_version,
         stats,
         _stats_maintenance: stats_maintenance,
+        mock_tiflash_stores,
+        set_tiflash_poll,
+        mock_region_manager: Arc::clone(&regions),
+        _tiflash_replica_poll: tiflash_replica_poll,
         _reloader: reloader,
         _sysvar_reloader: sysvar_reloader,
         _privilege_reloader: privilege_reloader,
@@ -950,7 +1019,7 @@ mod meta_txn_tests {
     use tidb_store_driver_txn::meta_txn::MetaTxnStorage;
     use tidb_meta::transaction::Mutator;
     use tidb_structure::transaction::RawTransaction;
-    use tidb_txnkv::{run_in_new_txn, NewTxnStorage, NewTxnTransaction, RunInNewTxnContext};
+    use tidb_kv::{run_in_new_txn, NewTxnStorage, NewTxnTransaction, RunInNewTxnContext};
 
     /// The embedded stack: the PD oracle and the opener over the store.
     struct Stack {
@@ -966,6 +1035,23 @@ mod meta_txn_tests {
     /// A write is visible to the same transaction before commit, absent from
     /// every other transaction until then, and durable after it -- Go's memory
     /// buffer in front of the snapshot.
+    /// Go `kv.RunInNewTxn` retries a meta commit that lost a write conflict:
+    /// its error is `ErrWriteConflict`, which `kv.IsTxnRetryableError`
+    /// accepts.
+    #[test]
+    fn a_meta_commit_that_loses_a_write_conflict_is_retryable() {
+        let stack = stack();
+        let mut storage = MetaTxnStorage::new(&stack.opener, IN_PROCESS_TIMEOUT);
+        let mut loser = storage.begin().unwrap();
+        assert_eq!(loser.get(b"mt/conflict").unwrap(), None);
+        let mut winner = storage.begin().unwrap();
+        winner.set(b"mt/conflict".to_vec(), b"winner".to_vec()).unwrap();
+        NewTxnTransaction::commit(&mut winner).unwrap();
+        loser.set(b"mt/conflict".to_vec(), b"loser".to_vec()).unwrap();
+        let error = NewTxnTransaction::commit(&mut loser).unwrap_err();
+        assert!(tidb_kv::new_txn::NewTxnError::is_retryable(&error), "{error}");
+    }
+
     #[test]
     fn writes_read_back_before_commit_and_persist_after_it() {
         let stack = stack();
@@ -1136,7 +1222,7 @@ mod startup_schema_lease_tests {
             .expect("catalog reloader");
         let transaction = opener.begin_read_only().expect("commit-time timestamp");
         let commit_ts = transaction.start_ts();
-        transaction.finish_without_writes().expect("finish");
+        transaction.rollback().expect("finish");
         let (_, result) = validator.check(commit_ts, version, Some(&[]), false);
         assert_eq!(result, ValidatorResult::Succ);
     }

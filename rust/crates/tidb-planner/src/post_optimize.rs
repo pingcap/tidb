@@ -181,6 +181,11 @@ pub fn eliminate_physical_projection_for_update(
     plan: PhysicalPlan,
     col_ref_from_update_plan: &std::collections::BTreeSet<i64>,
 ) -> PhysicalPlan {
+    let mut disabled = false;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/DisableProjectionPostOptimization", |value| disabled = value.bool());
+    if disabled {
+        return plan;
+    }
     eliminate_projection_preserving_shuffle(
         plan,
         &mut std::collections::BTreeSet::new(),

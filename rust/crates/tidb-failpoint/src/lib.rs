@@ -22,6 +22,10 @@
 //! failpoint out.
 
 /// Go `failpoint.Value`: the term's `return` argument.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Value(Option<String>);
 
@@ -58,18 +62,24 @@ impl Value {
     }
 
     /// Go `v, ok := val.(string)`.
-    pub fn as_string(&self) -> Option<&str> {
-        self.0.as_deref()?.strip_prefix('"')?.strip_suffix('"')
+    pub fn as_string(&self) -> Option<String> {
+        go_quoted_string(self.0.as_deref()?)
     }
 
     /// Go `val.(string)`.
     pub fn string(&self) -> String {
-        self.0
-            .as_deref()
-            .and_then(|value| value.strip_prefix('"')?.strip_suffix('"'))
+        self.as_string()
             .unwrap_or_else(|| panic!("failpoint value {:?} is not a string", self.0))
-            .to_owned()
     }
+}
+
+/// Go failpoint `parseVal`'s `fmt.Sscanf(desc, "%q", &s)`: a double-quoted
+/// literal with Go escapes, or a back-quoted raw one.
+fn go_quoted_string(value: &str) -> Option<String> {
+    if !(value.starts_with('"') || value.starts_with('`')) {
+        return None;
+    }
+    String::from_utf8(tidb_go_strconv::unquote(value.as_bytes()).ok()?).ok()
 }
 
 /// Go `failpoint.Eval(name)`: the value when the failpoint fires.
@@ -99,7 +109,35 @@ pub fn enable(name: &str, terms: &str) -> Result<(), String> {
         cfg!(feature = "failpoints"),
         "failpoint {name} is enabled in a build without tidb-failpoint/failpoints"
     );
-    fail::cfg(name, terms)
+    fail::cfg(name, &go_panic_terms(terms))
+}
+
+/// Go failpoint `actPanic`: `panic(fmt.Sprintf("failpoint panic: %v", val))`
+/// with a value, `panic("failpoint panic")` without. `fail` panics with the
+/// action's raw argument (or its own text), so each `panic` term is given
+/// Go's message.
+fn go_panic_terms(terms: &str) -> String {
+    terms
+        .split("->")
+        .map(|term| {
+            let action_start = term
+                .char_indices()
+                .find(|&(_, c)| !(c.is_ascii_digit() || c == '.' || c == '%' || c == '*'))
+                .map_or(term.len(), |(index, _)| index);
+            let (prefix, action) = term.split_at(action_start);
+            if action == "panic" {
+                return format!("{prefix}panic(failpoint panic)");
+            }
+            match action.strip_prefix("panic(").and_then(|rest| rest.strip_suffix(')')) {
+                Some(value) => {
+                    let value = go_quoted_string(value).unwrap_or_else(|| value.to_owned());
+                    format!("{prefix}panic(failpoint panic: {value})")
+                }
+                None => term.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("->")
 }
 
 /// Go's `failpoint` package `init`: the failpoints `GO_FAILPOINTS` names
@@ -175,7 +213,7 @@ pub fn enable_call_for_test(name: &str, f: impl Fn(&mut dyn std::any::Any) + Sen
     Guard(name.to_owned())
 }
 
-/// Go `failpoint.InjectCall(name, args...)` whose arguments borrow from the
+/// An adapter over `inject_call`: Go `failpoint.InjectCall(name, args...)` whose arguments borrow from the
 /// site (Go passes `e`, `&err` and other pointers that `&mut dyn Any` cannot
 /// carry): while the failpoint is enabled, `call` runs with the function
 /// `enable_call_ref_for_test` registered, which has type `F`.
@@ -247,6 +285,17 @@ impl Drop for Guard {
 mod tests {
     use super::*;
 
+    /// Go failpoint `parseVal`: `return("...")` unescapes Go escapes and
+    /// `return(`...`)` keeps a raw string, both as `val.(string)`.
+    #[test]
+    fn string_values_scan_like_go_percent_q() {
+        let value = |text: &str| Value(Some(text.to_owned()));
+        assert_eq!(value(r#""a\"b\n""#).string(), "a\"b\n");
+        assert_eq!(value(r#"`{"k":"v\n"}`"#).string(), r#"{"k":"v\n"}"#);
+        assert_eq!(value("1").as_string(), None);
+        assert_eq!(value("true").as_string(), None);
+    }
+
     #[test]
     fn terms_and_values_are_gos() {
         let name = "github.com/pingcap/tidb/pkg/failpoint/x";
@@ -261,6 +310,21 @@ mod tests {
         assert_eq!(eval(name).unwrap().int(), -3);
         disable(name);
         assert_eq!(eval(name), None);
+    }
+
+    /// Go `actPanic`: `failpoint panic: <val>`, or `failpoint panic`.
+    #[test]
+    fn panic_terms_panic_with_gos_message() {
+        let name = "github.com/pingcap/tidb/pkg/failpoint/panic";
+        let message = |terms: &str| {
+            let _guard = enable_for_test(name, terms);
+            let payload = std::panic::catch_unwind(|| eval(name)).expect_err("the failpoint panics");
+            payload.downcast_ref::<String>().cloned().or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        };
+        assert_eq!(message("panic(\"x y\")").as_deref(), Some("failpoint panic: x y"));
+        assert_eq!(message("panic").as_deref(), Some("failpoint panic"));
+        assert_eq!(message("1*panic(3)").as_deref(), Some("failpoint panic: 3"));
+        assert_eq!(go_panic_terms("2*return(1)->panic"), "2*return(1)->panic(failpoint panic)");
     }
 
     type Borrowing = dyn Fn(&str, &mut Option<String>) + Send + Sync;

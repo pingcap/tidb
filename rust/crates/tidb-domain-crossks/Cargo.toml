@@ -9,7 +9,7 @@ description = "Go pkg/domain/crossks runtime ownership and eviction."
 
 [dependencies]
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-model = { path = "../tidb-model" }
 crossbeam-channel = "0.5"
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
@@ -19,6 +19,7 @@ tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-syssession = { path = "../tidb-syssession" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 
 [lints]

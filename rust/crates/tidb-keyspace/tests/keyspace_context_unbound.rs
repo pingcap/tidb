@@ -3,6 +3,9 @@
 //! executable with one test: it switches the process into multi-keyspace mode
 //! and unwinds there.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 /// A tenant-level path that finds no runtime identity on a multi-keyspace
 /// node trips the debug assertion instead of silently using the process's
 /// configured keyspace.

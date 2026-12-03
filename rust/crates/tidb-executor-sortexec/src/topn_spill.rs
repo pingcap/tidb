@@ -172,9 +172,17 @@ pub struct SpilledRun {
     /// The key of the row the cursor sits on, so the merge can compare heads
     /// without re-reading the cell.
     head_key: Option<Vec<Datum>>,
+    /// Go `GenerateTopNResultsWhenSpillOnlyOnce`: the run is the only one, so
+    /// it is read chunk by chunk with `injectTopNRandomFail(10)`.
+    spill_only_once: bool,
 }
 
 impl SpilledRun {
+    /// Marks this run as Go `GenerateTopNResultsWhenSpillOnlyOnce`'s input.
+    pub(crate) fn generate_top_n_results_when_spill_only_once(&mut self) {
+        self.spill_only_once = true;
+    }
+
     /// Go `spillHeap`: writes `rows` -- ALREADY in ascending order -- out as
     /// one run.
     ///
@@ -220,6 +228,7 @@ impl SpilledRun {
             chunk: None,
             row: 0,
             head_key: None,
+            spill_only_once: false,
         })
     }
 
@@ -285,6 +294,9 @@ impl SpilledRun {
                 .in_disk
                 .get_chunk(self.chunk_index)
                 .map_err(spill_error)?;
+            if self.spill_only_once {
+                crate::topn::inject_top_n_random_fail(10);
+            }
             self.chunk_index += 1;
             self.row = 0;
             self.chunk = Some(chunk);
@@ -320,9 +332,9 @@ mod tests {
     fn topn_requests_spill_at_exact_tenth_of_quota() {
         let quota = 100_i64;
         let topn_tracker = Tracker::new(1, -1);
-        topn_tracker.replace_bytes_used(quota / 10);
+        let _ = topn_tracker.replace_bytes_used(quota / 10);
         let triggered_tracker = Tracker::new(2, quota);
-        triggered_tracker.replace_bytes_used(quota);
+        let _ = triggered_tracker.replace_bytes_used(quota);
         let (action, need_spill) = TopNSpillAction::new(&topn_tracker);
 
         action.action(&triggered_tracker);

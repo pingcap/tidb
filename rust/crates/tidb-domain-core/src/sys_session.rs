@@ -86,7 +86,7 @@ pub fn exec_sql<S: tidb_syssession::SessionContext + ?Sized>(
         &tikv_client::trace::TraceContext::new(),
         source,
     );
-    tidb_sqlexec::execute_sql(&context, sctx.sql_executor().as_ref(), sql, arguments)
+    tidb_sqlexec::exec_sql(&context, sctx.sql_executor().as_ref(), sql, arguments)
         .map_err(|error| error.to_string())
 }
 

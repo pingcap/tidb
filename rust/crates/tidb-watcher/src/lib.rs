@@ -14,6 +14,10 @@
 
 //! Go `pkg/util/watcher`: polling file watcher.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 #[cfg(unix)]

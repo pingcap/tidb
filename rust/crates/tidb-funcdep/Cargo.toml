@@ -14,5 +14,6 @@ workspace = true
 tidb-intset = { path = "../tidb-intset" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }

@@ -15,6 +15,10 @@
 //! Go master `pkg/util/mviewutil` (`util.go`): the checks and key-layout
 //! lookups the planner and the DDL share for materialized views.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod refresh_source;
 
 use tidb_ast::{JoinNode, QueryStmt};

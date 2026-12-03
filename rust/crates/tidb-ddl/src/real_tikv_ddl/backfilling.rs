@@ -294,6 +294,7 @@ pub(super) fn load_table_ranges(
             tidb_log::Field::new("range count", tidb_log::Value::I64(ranges.len() as i64)),
         ],
     );
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterLoadTableRanges", &mut ranges.len());
     Ok(ranges)
 }
 
@@ -305,6 +306,7 @@ fn handle_backfill_task(
     task: ReorgBackfillTask,
     batch_cnt: usize,
     stop: &AtomicBool,
+    total: &AtomicI64,
 ) -> BackfillResult {
     let mut result = BackfillResult {
         task_id: task.id,
@@ -328,11 +330,20 @@ fn handle_backfill_task(
                 ..
             }) => {
                 result.added_count += added;
+                // Go: "Collect progress and warnings after each committed
+                // batch rather than from the total task result"
+                // (`rc.increaseRowCount`), so the job's row count moves
+                // while the task runs.
+                total.fetch_add(added as i64, Ordering::SeqCst);
                 merge_warnings(&mut result.warnings, batch_warnings);
                 result.next_key = next_key.clone();
                 start = next_key;
                 if done {
                     result.done = true;
+                    tidb_failpoint::inject_call(
+                        "github.com/pingcap/tidb/pkg/ddl/afterHandleBackfillTask",
+                        &mut exec.job.job_id.clone(),
+                    );
                     return result;
                 }
             }
@@ -437,7 +448,22 @@ pub(super) fn write_physical_table_record(
                     });
                     // A stopped step drains the tasks it will not run:
                     // `handle_backfill_task` returns them unstarted.
-                    let result = handle_backfill_task(exec, task, batch_cnt.load(Ordering::SeqCst), stop);
+                    // Go `backfillWorker.run`'s `util.Recover`: a panicking
+                    // task reports `ErrReorgPanic`.
+                    let task_id = task.id;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handle_backfill_task(exec, task, batch_cnt.load(Ordering::SeqCst), stop, total)
+                    }))
+                    .unwrap_or_else(|_| BackfillResult {
+                        task_id,
+                        added_count: 0,
+                        next_key: Vec::new(),
+                        warnings: Vec::new(),
+                        done: false,
+                        err: Some(TableRecordOutcome::Failed(LockSqlError::from(
+                            tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_REORG_PANIC.gen_with_stack_by_args(&[])),
+                        ))),
+                    });
                     let failed = result.err.is_some();
                     if result_tx.send(result).is_err() || failed {
                         stop.store(true, Ordering::SeqCst);
@@ -548,7 +574,6 @@ pub(super) fn write_physical_table_record(
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
             };
             cnt += 1;
-            total.fetch_add(result.added_count as i64, Ordering::SeqCst);
             merge_warnings(warnings, result.warnings);
             if let Some(err) = result.err {
                 tidb_ddl_logutil::ddl_logger().warn(
@@ -571,24 +596,22 @@ pub(super) fn write_physical_table_record(
             keeper.update_next_key(result.task_id, result.next_key);
             if cnt % (workers.len().max(1) * 4) == 0 {
                 (exec.update_reorg_meta)(&keeper.next_key);
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterUpdateReorgMeta", &mut ());
             }
         }
     });
     if let Some(error) = generate_error.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
         return Err(error);
     }
-    // A task stopped part way resumes where it stopped.
+    // Go persists the reorg handle only at the result loop's periodic
+    // checkpoint: a stopped, failed or finished backfill leaves it there,
+    // and a later run resumes from that checkpoint.
     let next_key = partial.remove(&keeper.current).unwrap_or(keeper.next_key);
     match failure {
         Some(TableRecordOutcome::Failed(error)) => Ok((TableRecordOutcome::Failed(error), next_key)),
-        // A stopped task (the job stopped being runnable) hands the job back
-        // with the handle where the tasks stopped.
-        Some(_) => {
-            (exec.update_reorg_meta)(&next_key);
-            Ok((TableRecordOutcome::Interrupted, next_key))
-        }
+        // A stopped task (the job stopped being runnable).
+        Some(_) => Ok((TableRecordOutcome::Interrupted, next_key)),
         None if stop.load(Ordering::SeqCst) || !all_done || next_key.as_slice() < end_key => {
-            (exec.update_reorg_meta)(&next_key);
             Ok((TableRecordOutcome::Interrupted, next_key))
         }
         None => {
@@ -599,7 +622,6 @@ pub(super) fn write_physical_table_record(
                     hex_field("start key", start_key),
                 ],
             );
-            (exec.update_reorg_meta)(&next_key);
             Ok((TableRecordOutcome::Done, next_key))
         }
     }
@@ -731,7 +753,10 @@ mod tests {
             ]
         );
         assert!(threads.lock().unwrap().len() > 1, "the tasks ran on several workers");
-        assert_eq!(updates.lock().unwrap().last().unwrap(), b"z");
+        // Go persists the handle only every `4 x workers` results: four
+        // results over four workers reach no checkpoint, and the finished
+        // backfill persists nothing.
+        assert!(updates.lock().unwrap().is_empty());
         let (_, digest) = tidb_parser::normalize_digest("ALTER TABLE t ADD INDEX i (a)");
         assert_eq!(
             *labelled.lock().unwrap(),

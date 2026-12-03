@@ -14,6 +14,9 @@
 
 //! `tidb-ddl`'s source tests, one binary.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 mod cluster_ddl_alter_source;
 mod cluster_ddl_source;
 mod fixture_ddl;

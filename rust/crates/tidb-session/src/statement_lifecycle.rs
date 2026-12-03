@@ -25,9 +25,7 @@
 //! advanced `for_update_ts`.
 
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
-use std::cell::Cell;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tidb_store_driver_txn::cluster_table_storage::{
     LockKeysOutcome, StatementLockFailure, StatementLockFailureSlot,
@@ -63,76 +61,6 @@ pub trait CatalogFollowing {
     fn rebuild(&mut self, session: &mut Session);
 }
 
-/// Go `kv.retryBackOffBase`, in milliseconds (`pkg/kv/txn.go:182-183`; the
-/// comment there says microsecond and the code multiplies by
-/// `time.Millisecond` -- the code is the contract).
-pub const RETRY_BACK_OFF_BASE_MS: u32 = 1;
-
-/// Go `kv.retryBackOffCap`, in milliseconds (`pkg/kv/txn.go:184-185`).
-pub const RETRY_BACK_OFF_CAP_MS: u32 = 100;
-
-/// Go `kv.BackOff` (`pkg/kv/txn.go:191-197`): exponential backoff with full
-/// jitter, sleeping a uniform draw from `[0, min(cap, base * 2^attempts))`
-/// milliseconds. `attempts` counts from 1, as Go's does -- it increments
-/// `retryCnt` before the sleep -- so the first wait is drawn from `[0, 2)ms`.
-///
-/// This is also what bounds a spinning retry in time as well as in count: even
-/// a statement that loses all ten races sleeps a capped amount rather than
-/// hammering the conflicting key.
-pub fn back_off(attempts: u32) {
-    std::thread::sleep(Duration::from_millis(u64::from(jitter_below(
-        back_off_upper_ms(attempts),
-    ))));
-}
-
-/// The exclusive upper bound, in milliseconds, of attempt `attempts`'s sleep:
-/// Go's `min(retryBackOffCap, retryBackOffBase * 2^attempts)`.
-pub fn back_off_upper_ms(attempts: u32) -> u32 {
-    RETRY_BACK_OFF_BASE_MS
-        .checked_shl(attempts)
-        .unwrap_or(u32::MAX)
-        .min(RETRY_BACK_OFF_CAP_MS)
-}
-
-/// A uniform draw from `[0, upper)`, the jitter half of [`back_off`].
-///
-/// This is a real generator rather than a clock reading, and the difference is
-/// measured rather than stylistic: this machine's `SystemTime` advances in
-/// 1000ns steps, so `subsec_nanos() % upper` is IDENTICALLY ZERO for every
-/// `upper` that divides 1000 -- which is the first three backoffs, `2`, `4`
-/// and `8` ms, exactly the ones that matter when two sessions are colliding on
-/// one key. Two conflicting connections would then both spin with no sleep and
-/// stay in lockstep. Seeding once per connection thread is what makes two
-/// racing sessions draw different sleeps at all.
-///
-/// The generator is `xorshift64*`; a backoff length needs decorrelation, not
-/// cryptographic quality, and this keeps the node free of a random-number
-/// dependency.
-pub fn jitter_below(upper: u32) -> u32 {
-    thread_local! {
-        static STATE: Cell<u64> = const { Cell::new(0) };
-    }
-    STATE.with(|state| {
-        let mut x = state.get();
-        if x == 0 {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |since| since.as_nanos() as u64);
-            // The thread-local's own address separates two connections that
-            // seeded within the same clock tick.
-            x = nanos ^ (state as *const Cell<u64> as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            if x == 0 {
-                x = 0x9E37_79B9_7F4A_7C15;
-            }
-        }
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        state.set(x);
-        u32::try_from((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % u64::from(upper)).unwrap_or(0)
-    })
-}
-
 /// One statement's transaction context: see
 /// [`StatementLifecycle::begin_statement_scope`].
 pub struct StatementScope {
@@ -166,7 +94,7 @@ pub struct StatementLifecycle<'a> {
     /// The session's open transaction.
     pub txn: &'a mut TxnManager,
     /// The slot every table of `session` reads through; rebound per statement.
-    pub slot: &'a Arc<Mutex<SwappableSnapshot>>,
+    pub slot: &'a Arc<SwappableSnapshot>,
     /// The catalog the connection follows.
     pub follower: &'a mut dyn CatalogFollowing,
     /// What a commit reads off the server.
@@ -193,7 +121,10 @@ impl StatementLifecycle<'_> {
         // Go `session.Txn(true)` -> `SetMemoryFootprintChangeHook`, once per
         // transaction buffer (`MemHookSet`).
         if !self.txn.buffer().memory_hook_is_set() {
-            if let Some(hook) = self.session.mem_db_footprint_hook() {
+            if let Some(hook) = self
+                .session
+                .mem_db_footprint_hook(self.txn.buffer().in_stmt_buf_cleanup())
+            {
                 self.txn.buffer().set_memory_footprint_change_hook(hook);
             }
         }
@@ -246,7 +177,7 @@ impl StatementLifecycle<'_> {
         self.session
             .set_selected_lock_keys(self.txn.explicit().map(|transaction| {
                 tidb_sessionctx::select_lock::SelectedLockKeys::new(
-                    tidb_txnkv::transaction::LockWaitTime::Timeout(
+                    tidb_kv::transaction::LockWaitTime::Timeout(
                         self.session.lock_wait_timeout(),
                     ),
                     self.session.vars().shared_lock_promotion(),
@@ -281,7 +212,7 @@ impl StatementLifecycle<'_> {
                         break Err(error);
                     }
                     retried += 1;
-                    back_off(retried);
+                    tidb_kv::back_off(retried);
                     // Go `session.retry`: `StmtCtx.ResetForRetry`.
                     self.session.set_retrying_statement(true);
                     // The ids the losing attempt assigned carry into the
@@ -298,6 +229,7 @@ impl StatementLifecycle<'_> {
                     // (`pkg/session/session.go:1207`), so a schema that moved
                     // under the conflict is picked up before the next try.
                     self.follower.rebuild_if_stale(self.session, self.txn);
+                    self.session.assert_txn_manager_in_rebuild_plan();
                     // An autocommit attempt's failure ended its transaction
                     // and reset the whole buffer; the replay is a new
                     // transaction with a statement checkpoint of its own.
@@ -374,6 +306,20 @@ impl StatementLifecycle<'_> {
                 ))
             });
         }
+        // Go `autoCommitAfterStmt`: inside a transaction,
+        // `shouldRollbackTxnOnError` rolls it back for a lost shared lock or a
+        // pessimistic transaction's deadlock (`RollbackTxn`: the session half,
+        // then the store's).
+        if let Err(error) = &outcome {
+            let pessimistic = self.txn.explicit().is_some_and(|txn| txn.is_pessimistic());
+            if self.txn.explicit().is_some()
+                && self.session.in_transaction()
+                && should_rollback_txn_on_error(error, pessimistic)
+            {
+                self.session.leave_txn_ctx_for_rollback();
+                let _ = self.discard_explicit();
+            }
+        }
         outcome
     }
 
@@ -447,7 +393,7 @@ impl StatementLifecycle<'_> {
             .set_autocommit_pessimistic_statement(pessimistic);
         let selected = pessimistic.then(|| {
             tidb_sessionctx::select_lock::SelectedLockKeys::new(
-                tidb_txnkv::transaction::LockWaitTime::Timeout(self.session.lock_wait_timeout()),
+                tidb_kv::transaction::LockWaitTime::Timeout(self.session.lock_wait_timeout()),
                 self.session.vars().shared_lock_promotion(),
             )
             .with_read_committed(self.session.is_read_committed())
@@ -519,10 +465,11 @@ impl StatementLifecycle<'_> {
     fn provider_retries_lock_error(&mut self, lock_error: LockSqlError) -> Result<(), SqlQueryError> {
         let error = transactions::sql_error(lock_error);
         let in_txn = self.session.in_transaction();
+        let transactions = std::sync::Arc::clone(self.txn.transactions());
         let Some(provider) = self.txn.provider_mut() else {
             return Err(error);
         };
-        let mut cx = SessionTxnContext { session: self.session, in_txn, locking_read: false };
+        let mut cx = SessionTxnContext { session: self.session, transactions: &transactions, in_txn, locking_read: false };
         match provider.on_stmt_error_for_next_action(
             &mut cx,
             tidb_sessiontxn::StmtErrorHandlePoint::AfterPessimisticLock,
@@ -538,10 +485,11 @@ impl StatementLifecycle<'_> {
     /// failed with `code` before any row reached the client.
     pub fn retry_after_query_error(&mut self, code: u16) -> bool {
         let in_txn = self.session.in_transaction();
+        let transactions = std::sync::Arc::clone(self.txn.transactions());
         let Some(provider) = self.txn.provider_mut() else {
             return false;
         };
-        let mut cx = SessionTxnContext { session: self.session, in_txn, locking_read: false };
+        let mut cx = SessionTxnContext { session: self.session, transactions: &transactions, in_txn, locking_read: false };
         matches!(
             provider.on_stmt_error_for_next_action(
                 &mut cx,
@@ -555,20 +503,22 @@ impl StatementLifecycle<'_> {
     /// Go `OnPessimisticStmtStart` on the session transaction's provider.
     fn on_provider_pessimistic_stmt_start(&mut self) -> Result<(), SqlQueryError> {
         let in_txn = self.session.in_transaction();
+        let transactions = std::sync::Arc::clone(self.txn.transactions());
         let Some(provider) = self.txn.provider_mut() else {
             return Ok(());
         };
-        let mut cx = SessionTxnContext { session: self.session, in_txn, locking_read: false };
+        let mut cx = SessionTxnContext { session: self.session, transactions: &transactions, in_txn, locking_read: false };
         provider.on_pessimistic_stmt_start(&mut cx)
     }
 
     /// Go `OnPessimisticStmtEnd` on the session transaction's provider.
     fn on_provider_pessimistic_stmt_end(&mut self, is_successful: bool) -> Result<(), SqlQueryError> {
         let in_txn = self.session.in_transaction();
+        let transactions = std::sync::Arc::clone(self.txn.transactions());
         let Some(provider) = self.txn.provider_mut() else {
             return Ok(());
         };
-        let mut cx = SessionTxnContext { session: self.session, in_txn, locking_read: false };
+        let mut cx = SessionTxnContext { session: self.session, transactions: &transactions, in_txn, locking_read: false };
         provider.on_pessimistic_stmt_end(&mut cx, is_successful)
     }
 
@@ -586,15 +536,37 @@ impl StatementLifecycle<'_> {
 
     fn on_provider_stmt(&mut self, retry: bool, node: Option<&tidb_ast::Stmt>) -> Result<(), SqlQueryError> {
         let in_txn = self.session.in_transaction();
+        let transactions = std::sync::Arc::clone(self.txn.transactions());
         let Some(provider) = self.txn.provider_mut() else {
             return Ok(());
         };
-        let mut cx = SessionTxnContext { session: self.session, in_txn, locking_read: false };
+        let mut cx = SessionTxnContext { session: self.session, transactions: &transactions, in_txn, locking_read: false };
         if retry {
             return provider.on_stmt_retry(&mut cx);
         }
+        // Go's `ExecuteStmt` starts the statement's provider once, before
+        // `Compile`; the statement's later event (an explicit transaction's
+        // DML in `handlePessimisticDML`) finds it started.
+        if node.is_none() && cx.session.stmt_provider_started() {
+            return Ok(());
+        }
         provider.on_stmt_start(&mut cx, node)?;
+        cx.session.set_stmt_provider_started();
         self.session.set_txn_plan_advisor(provider);
+        // Go `Compile` -> `planner.Optimize`'s warm-up (`optimize.go:361`)
+        // for a statement that has no fast plan and that this session
+        // compiles itself: the transaction statements (a `BEGIN`'s own
+        // timestamp request is its warm-up). Queries and DML warm up in the
+        // planner.
+        if node.is_some_and(|node| {
+            matches!(node, tidb_ast::Stmt::Session(control)
+                if !matches!(&**control, tidb_ast::SessionStmt::Begin(_)))
+        }) && !self.session.vars.bulk_dml_enabled()
+        {
+            if let Some(advisor) = self.session.txn_plan_advisor() {
+                advisor.advise_warmup();
+            }
+        }
         Ok(())
     }
 
@@ -608,9 +580,10 @@ impl StatementLifecycle<'_> {
         // `GetSnapshotWithStmtReadTS` / `GetSnapshotWithStmtForUpdateTS`; a
         // DML or locking read takes the for-update one).
         let in_txn = self.session.in_transaction();
+        let transactions = std::sync::Arc::clone(self.txn.transactions());
         if let Some(provider) = self.txn.provider_mut() {
             let locking_read = shape == StatementReadShape::LockingRead;
-            let mut cx = SessionTxnContext { session: self.session, in_txn, locking_read };
+            let mut cx = SessionTxnContext { session: self.session, transactions: &transactions, in_txn, locking_read };
             let snapshot = if is_dml || locking_read {
                 provider.get_snapshot_with_stmt_for_update_ts(&mut cx)
             } else {
@@ -621,14 +594,13 @@ impl StatementLifecycle<'_> {
             // timestamp (`GetSnapshotWithStmtReadTS`); an insert / update /
             // delete reads everything at the for-update one.
             if locking_read && !is_dml && provider.stmt_read_ts_precedes_for_update_ts() {
-                let mut read_cx = SessionTxnContext { session: cx.session, in_txn, locking_read: false };
+                let mut read_cx = SessionTxnContext { session: cx.session, transactions: &transactions, in_txn, locking_read: false };
                 let read_snapshot = provider.get_snapshot_with_stmt_read_ts(&mut read_cx)?;
                 self.slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+
                     .bind_read_view(read_snapshot);
             }
-            // Go `TxnCtx.SetForUpdateTS`: the statement's for-update
+            // Go `TransactionContext.SetForUpdateTS`: the statement's for-update
             // timestamp, which `tidb_last_query_info` reports.
             self.session
                 .current_for_update_ts()
@@ -707,11 +679,7 @@ impl StatementLifecycle<'_> {
         resource_group: &str,
     ) -> Result<ReadStatement, SqlQueryError> {
         self.on_provider_stmt_event(false)?;
-        if let Some(transaction) = self.txn.explicit() {
-            transaction
-                .set_resource_group_name(resource_group)
-                .map_err(SqlQueryError::unknown)?;
-        }
+        self.set_explicit_txn_resource_group(resource_group)?;
         // An optimistic transaction's locking read runs as a read; its lock
         // operator publishes the keys, which `end_read_statement` flags.
         if shape == StatementReadShape::LockingRead
@@ -722,7 +690,7 @@ impl StatementLifecycle<'_> {
         {
             self.session.set_selected_lock_keys(Some(
                 tidb_sessionctx::select_lock::SelectedLockKeys::new(
-                    tidb_txnkv::transaction::LockWaitTime::Timeout(
+                    tidb_kv::transaction::LockWaitTime::Timeout(
                         self.session.lock_wait_timeout(),
                     ),
                     self.session.vars().shared_lock_promotion(),
@@ -757,6 +725,8 @@ impl StatementLifecycle<'_> {
         statement: ReadStatement,
         success: bool,
     ) -> Result<(), SqlQueryError> {
+        // Go `finishStmt`'s failpoint returns before `autoCommitAfterStmt`.
+        let injected = finish_stmt_error(self.session);
         let finished = self.finish_snapshot();
         // Go `CommitTxn` / `RollbackTxn` -> `setLastTxnInfoBeforeTxnEnd`: the
         // autocommit read's transaction, when the statement activated one.
@@ -768,7 +738,9 @@ impl StatementLifecycle<'_> {
         if success && self.txn.explicit().is_some() {
             self.lock_optimistic_statement_keys();
         }
-        let result = if success {
+        let result = if let Some(error) = injected {
+            Err(error)
+        } else if success {
             finished
                 .and_then(|()| self.commit_if_session_left_transaction())
                 .and_then(|()| {
@@ -827,7 +799,38 @@ impl StatementLifecycle<'_> {
 
     /// Ends the explicit transaction by publishing its buffer at its own start
     /// timestamp; see [`TxnManager::commit`].
+    /// Go's resource group of an explicit transaction: a transaction not
+    /// yet activated starts in the statement's group (`session/txn.go`); an
+    /// active one moves only on the statement's hint or the rebind of a
+    /// dropped group (`optimize.go`, `rebindDroppedResourceGroup`).
+    fn set_explicit_txn_resource_group(&mut self, resource_group: &str) -> Result<(), SqlQueryError> {
+        // The open transaction moves to Go's `StmtCtx.ResourceGroupName`:
+        // the hinted group, or the session's after an unknown hint or a
+        // rebind.
+        // Before the statement compiles, an accepted hint shows as a group
+        // other than the session's.
+        let retarget = if self.session.statement_retargets_txn_resource_group() {
+            Some(self.session.active_resource_group().to_owned())
+        } else {
+            (resource_group != self.session.current_resource_group()).then(|| resource_group.to_owned())
+        };
+        if let Some(transaction) = self.txn.explicit() {
+            transaction
+                .set_activation_resource_group(resource_group)
+                .map_err(SqlQueryError::unknown)?;
+            if let Some(group) = retarget {
+                transaction
+                    .set_resource_group_name(&group)
+                    .map_err(SqlQueryError::unknown)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn commit_explicit(&mut self) -> Result<(), SqlQueryError> {
+        // Go rebinds a dropped group for COMMIT too, before it runs.
+        let group = self.session.active_resource_group().to_owned();
+        self.set_explicit_txn_resource_group(&group)?;
         self.finish_snapshot()?;
         self.txn.commit(self.session, self.hooks.as_ref())
     }
@@ -845,7 +848,7 @@ impl StatementLifecycle<'_> {
     }
 
     /// See [`bind_snapshot`].
-    pub fn bind(&self, snapshot: Box<dyn ClusterSnapshot>) -> Option<Box<dyn ClusterSnapshot>> {
+    pub fn bind(&self, snapshot: Box<dyn ClusterSnapshot>) -> Option<Arc<dyn ClusterSnapshot>> {
         bind_snapshot(self.slot, self.session, snapshot)
     }
 
@@ -876,13 +879,12 @@ pub fn autocommit_dml_is_pessimistic(session: &Session, retrying: bool) -> bool 
 }
 
 /// The slot every table of a session reads through.
-pub type SnapshotSlot = Arc<Mutex<SwappableSnapshot>>;
+pub type SnapshotSlot = Arc<SwappableSnapshot>;
 
 /// Starts any asynchronous work the bound snapshot needs; the first read still
 /// owns error delivery and timestamp publication.
 pub fn prepare_snapshot(slot: &SnapshotSlot) -> Result<(), SqlQueryError> {
-    slot.lock()
-        .unwrap_or_else(|poison| poison.into_inner())
+    slot
         .prepare()
         .map_err(|error| SqlQueryError::unknown(error.to_string()))
 }
@@ -892,17 +894,15 @@ pub fn prepare_snapshot(slot: &SnapshotSlot) -> Result<(), SqlQueryError> {
 pub fn bind_snapshot(
     slot: &SnapshotSlot,
     session: &Session,
-    mut snapshot: Box<dyn ClusterSnapshot>,
-) -> Option<Box<dyn ClusterSnapshot>> {
+    snapshot: Box<dyn ClusterSnapshot>,
+) -> Option<Arc<dyn ClusterSnapshot>> {
     // Go passes the statement ctx (its `RUDetails`) to every snapshot
     // call and sets the statement's resource-group tagger on it.
     snapshot.set_statement_kv_context(&session.statement_kv_context_cell());
     // Go `sessiontxn/isolation/base.go`: the transaction's snapshot reads a
     // temporary table's keys from the session, never the store.
     let snapshot = session.session_snapshot_interceptor(snapshot);
-    slot.lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .bind(snapshot)
+    slot.bind(snapshot)
 }
 
 /// Unbinds the statement's snapshot, ending the statement.
@@ -912,10 +912,7 @@ pub fn bind_snapshot(
 /// the statement, because the transaction outlives it. Either way the drop
 /// is what makes the ordering unconditional.
 pub fn finish_snapshot(slot: &SnapshotSlot) -> Result<(), SqlQueryError> {
-    let bound = slot
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .unbind();
+    let bound = slot.unbind();
     drop(bound);
     Ok(())
 }
@@ -942,8 +939,8 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
         self.session.foreign_key_check_in_shared_lock()
     }
 
-    fn statement_lock_wait(&self) -> tidb_txnkv::transaction::LockWaitTime {
-        tidb_txnkv::transaction::LockWaitTime::Timeout(self.session.lock_wait_timeout())
+    fn statement_lock_wait(&self) -> tidb_kv::transaction::LockWaitTime {
+        tidb_kv::transaction::LockWaitTime::Timeout(self.session.lock_wait_timeout())
     }
 
     fn statement_temporary_tables(&self) -> &tidb_tblctx::temporary_table::TemporaryTables {
@@ -958,20 +955,20 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
         self.session.record_pessimistic_lock_error(code);
     }
 
+    fn lock_ctx_inputs(&self) -> Option<(u64, tidb_kv::StatementKvContextCell)> {
+        // The provider's `GetStmtForUpdateTS` is its transaction's: the
+        // statement has run, so its for-update timestamp is resolved.
+        let transaction = self.txn.current()?;
+        Some((transaction.for_update_ts(), self.session.statement_kv_context_cell()))
+    }
+
     fn lock_txn_keys(
         &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
         keys: Vec<Vec<u8>>,
-        presume_not_exists: std::collections::BTreeSet<Vec<u8>>,
-        duplicate_hints: std::collections::BTreeMap<Vec<u8>, tidb_kv::cluster_storage::DuplicateKeyHint>,
-        wait: tidb_txnkv::transaction::LockWaitTime,
-        shared: bool,
+        duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Option<Result<LockKeysOutcome, String>> {
-        let transaction = self.txn.current()?;
-        Some(if shared {
-            transaction.lock_staged_keys_in_share_mode(keys, wait)
-        } else {
-            transaction.lock_staged_keys_with_assertions(keys, presume_not_exists, duplicate_hints, wait)
-        })
+        Some(self.txn.current()?.lock_keys(lock_ctx, keys, duplicate_hints))
     }
 }
 
@@ -984,10 +981,8 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
     }
 
     fn set_explicit_txn_statement_options(&mut self, resource_group: &str) -> Result<(), SqlQueryError> {
+        self.set_explicit_txn_resource_group(resource_group)?;
         if let Some(transaction) = self.txn.explicit() {
-            transaction
-                .set_resource_group_name(resource_group)
-                .map_err(SqlQueryError::unknown)?;
             transaction
                 .set_statement_assertion_level(
                     tidb_domain_core::session_transaction::set_options_on_txn_active(self.session.vars()).assertion_level,
@@ -1075,7 +1070,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
                 self.session.record_started_txn_info(start_ts);
             }
         }
-        // Go `TxnCtx.GetForUpdateTS` as the statement left it: a deferred
+        // Go `TransactionContext.GetForUpdateTS` as the statement left it: a deferred
         // handle advances the for-update timestamp at its first read, after
         // the open published the transaction's earlier one.
         if let Some(transaction) = self.txn.explicit() {
@@ -1092,12 +1087,18 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         StatementLifecycle::provider_retries_lock_error(self, lock_error)
     }
 
+    fn is_load_data_local(&self) -> bool {
+        // The connection accepted a LOCAL load for this statement
+        // (`preprocess_load_data_local`) and clears it once it finished.
+        self.session.local_infile_accepted
+    }
+
     fn record_statement_retry(&mut self) {
         self.session.record_statement_retry();
     }
 
     fn lock_error_retry_breakpoint(&self) {
-        tidb_breakpoint::inject(&*self.session, "lockErrorAndThenOnStmtRetryCalled");
+        tidb_breakpoint::inject(&*self.session, tidb_sessiontxn::failpoint::BREAK_POINT_ON_STMT_RETRY_AFTER_LOCK_ERROR);
     }
 
     fn take_execution_lock_failure(&self) -> Option<StatementLockFailure> {
@@ -1112,7 +1113,21 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         self.session.rerecord_last_query_error(error);
     }
 
+    fn pending_max_exec_time_error(&self) -> Option<SqlQueryError> {
+        // Go `handlePendingSQLKillerSignal`, for the timeout signal only.
+        let killer = self.session.sql_killer();
+        if killer.get_kill_signal() != tidb_sqlkiller::KillSignal::MaxExecTimeExceeded {
+            return None;
+        }
+        killer
+            .handle_signal()
+            .map(|error| SqlQueryError::from(tidb_terror::MysqlError::from_terror(&error)))
+    }
+
     fn finish_stmt(&mut self, read_ts: &Self::ReadTs) -> Result<(), SqlQueryError> {
+        if let Some(error) = finish_stmt_error(self.session) {
+            return Err(error);
+        }
         self.commit_if_session_left_transaction().and_then(|()| {
             // Go `finishStmt` -> `autoCommitAfterStmt`: outside a
             // transaction, `session.CommitTxn` -> `session.doCommitWithRetry`.
@@ -1145,5 +1160,50 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
             // statement checkpoint cannot outlive that owner.
             self.txn.buffer().reset();
         }
+    }
+}
+
+/// Go `finishStmt`'s `finishStmtError` failpoint: an integer value names the
+/// one connection that fails.
+fn finish_stmt_error(session: &Session) -> Option<SqlQueryError> {
+    let mut injected = None;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/finishStmtError", |val| {
+        let fail_current_session =
+            val.as_int().is_none_or(|connection_id| connection_id as u64 == session.connection_id());
+        if fail_current_session {
+            injected = Some(SqlQueryError::unknown("occur an error after finishStmt"));
+        }
+    });
+    injected
+}
+
+/// Go `shouldRollbackTxnOnError` (`pkg/session/tidb.go`): `ErrSharedLockLost`,
+/// or `exeerrors.ErrDeadlock` in a pessimistic transaction.
+fn should_rollback_txn_on_error(error: &SqlQueryError, pessimistic: bool) -> bool {
+    error.identity == Some(tidb_kv::ERR_SHARED_LOCK_LOST.identity())
+        || (pessimistic && error.identity == Some(tidb_exeerrors::ERR_DEADLOCK.identity()))
+}
+
+#[cfg(test)]
+mod should_rollback_txn_on_error_tests {
+    use super::should_rollback_txn_on_error;
+    use tidb_store_driver_error::sql_query_error::SqlQueryError;
+
+    fn error(terror: &tidb_terror::TerrorError) -> SqlQueryError {
+        SqlQueryError::from(tidb_terror::MysqlError::from_terror(terror))
+    }
+
+    /// Go `shouldRollbackTxnOnError`: `ErrSharedLockLost` always;
+    /// `ErrDeadlock` only in a pessimistic transaction; nothing else.
+    #[test]
+    fn rolls_back_for_a_lost_shared_lock_or_a_pessimistic_deadlock() {
+        let lost = error(&tidb_kv::ERR_SHARED_LOCK_LOST.fast_gen_by_args(&[1_u64.into(), "k".into()]));
+        assert!(should_rollback_txn_on_error(&lost, false));
+        assert!(should_rollback_txn_on_error(&lost, true));
+        let deadlock = error(&tidb_exeerrors::ERR_DEADLOCK.gen_with_stack_by_args(&[]));
+        assert!(should_rollback_txn_on_error(&deadlock, true));
+        assert!(!should_rollback_txn_on_error(&deadlock, false));
+        let region = error(&tidb_kv::tikv_errors::ERR_REGION_UNAVAILABLE);
+        assert!(!should_rollback_txn_on_error(&region, true));
     }
 }

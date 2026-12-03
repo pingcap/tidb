@@ -4,7 +4,7 @@
 # `https://github.com/ngaut/client-rust` (master branch) to the current
 # upstream tip, then reapplies this workspace's maintained patch set.
 #
-# Why this exists: `rust/crates/tidb-pd-client`, `rust/crates/tidb-txnkv`, and
+# Why this exists: `rust/crates/tidb-pd-client`, `rust/crates/tidb-kv`, and
 # `rust/crates/tidb-distsql` depend on `ngaut/client-rust` the way Go TiDB
 # depends on `github.com/tikv/client-go/v2`, instead of hand-transcreating PD
 # and TiKV client protocol logic. That upstream repository is actively

@@ -11,6 +11,7 @@ description = "TiDB pkg/executor/internal/exec (Rust)."
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-execdetails = { path = "../tidb-execdetails" }
 tidb-cpuprofile = { path = "../tidb-cpuprofile" }
@@ -20,7 +21,6 @@ tidb-ppcpuusage = { path = "../tidb-ppcpuusage" }
 tidb-stats = { path = "../tidb-stats" }
 tidb-stats-handle-usage-indexusage = { path = "../tidb-stats-handle-usage-indexusage" }
 tidb-table = { path = "../tidb-table" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-ranger = { path = "../tidb-ranger" }
@@ -31,7 +31,11 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-distsql = { path = "../tidb-distsql" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-proto = { path = "../tidb-proto" }
+tidb-gocontext = { path = "../tidb-gocontext" }
+crossbeam-channel = "0.5"
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-model = { path = "../tidb-model" }

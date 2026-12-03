@@ -16,7 +16,7 @@
 //! that take one: `meta.NewMutator(txn)` and `kv.RunInNewTxn`.
 //!
 //! Both loops were ported long ago -- `tidb_meta::transaction::Mutator`
-//! carries Go's whole `meta.Mutator` surface and `tidb_txnkv::run_in_new_txn`
+//! carries Go's whole `meta.Mutator` surface and `tidb_kv::run_in_new_txn`
 //! is Go's retry loop -- but neither had a production transaction under it.
 //! `Mutator` ran only over `MemoryTransaction`, and `run_in_new_txn` only over
 //! test storages, so every Go path written as
@@ -45,12 +45,10 @@ use std::time::Duration;
 use tidb_meta::transaction::MetaTransaction;
 use tidb_structure::transaction::{RawRangeVisitor, RawTransaction};
 use tidb_meta::MetaError;
-use tidb_txnkv::rpc::UnaryCallContext;
-use tidb_txnkv::transaction::{BufferMutation, OptimisticCommitOutcome};
+use tidb_kv::transaction::BufferMutation;
 use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
-use tidb_txnkv::{NewTxnError, NewTxnStorage, NewTxnTransaction, OptionKey, TxnOptionValue};
+use tidb_kv::{NewTxnError, NewTxnStorage, NewTxnTransaction, OptionKey, TxnOptionValue};
 
-use tidb_kv::key::prefix_scan_end;
 
 type LiveTransaction<S> = TikvTxn<S>;
 
@@ -92,6 +90,14 @@ impl std::error::Error for MetaTxnError {}
 impl NewTxnError for MetaTxnError {
     fn is_retryable(&self) -> bool {
         self.retryable
+    }
+
+    fn txn_retryable() -> Self {
+        Self::write_conflict(tidb_kv::kv_errors::ERR_TXN_RETRYABLE.to_string())
+    }
+
+    fn new_error(message: &str) -> Self {
+        Self::terminal(message)
     }
 }
 
@@ -143,8 +149,8 @@ where
             .ok_or_else(|| MetaError::Storage("the transaction has already finished".to_owned()))
     }
 
-    fn call(&self) -> UnaryCallContext {
-        UnaryCallContext::with_timeout(self.timeout)
+    fn call(&self) -> tidb_gocontext::Context {
+        tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0
     }
 
     /// The snapshot over `[start, end)` with the buffer applied on top, in key
@@ -217,11 +223,8 @@ where
     }
 
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MetaError> {
-        let Some(end) = prefix_scan_end(prefix) else {
-            return Err(MetaError::Storage(
-                "meta prefix has no finite scan end".to_owned(),
-            ));
-        };
+        // Go `structure`'s `[prefix, prefix.PrefixNext())`.
+        let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
         Ok(self.merged_range(prefix, &end)?.into_iter().collect())
     }
 
@@ -238,7 +241,7 @@ where
     }
 }
 
-impl<S> tidb_txnkv::TxnResourceGroup for MetaTxn<S>
+impl<S> tidb_kv::TxnResourceGroup for MetaTxn<S>
 where
     S: StoreClient,
 {
@@ -284,7 +287,7 @@ where
         self.writes.clear();
         match self.transaction.take() {
             Some(transaction) => transaction
-                .finish_without_writes()
+                .rollback()
                 .map(|_| ())
                 .map_err(|error| MetaTxnError::terminal(error.to_string())),
             None => Ok(()),
@@ -292,14 +295,14 @@ where
     }
 
     fn commit(&mut self) -> Result<(), MetaTxnError> {
-        let transaction = self
+        let mut transaction = self
             .transaction
             .take()
             .ok_or_else(|| MetaTxnError::terminal("the transaction has already finished"))?;
         if self.writes.is_empty() {
             // Go commits an empty memory buffer without a 2PC round trip.
             return transaction
-                .finish_without_writes()
+                .rollback()
                 .map(|_| ())
                 .map_err(|error| MetaTxnError::terminal(error.to_string()));
         }
@@ -313,31 +316,22 @@ where
             mutations.push(mutation);
         }
         let call = self.call();
-        match transaction
-            .commit(mutations, &call)
-            .map_err(|error| MetaTxnError::terminal(error.to_string()))?
-        {
-            OptimisticCommitOutcome::Committed(_) => Ok(()),
-            OptimisticCommitOutcome::RolledBack(rolled_back)
-                if matches!(
-                    rolled_back.cause,
-                    tidb_txnkv::transaction::TransactionCause::WriteConflict { .. }
-                ) =>
-            {
-                Err(MetaTxnError::write_conflict(format!(
-                    "{:?}",
-                    rolled_back.cause
-                )))
+        transaction
+            .stage_mutations(mutations)
+            .map_err(|error| MetaTxnError::terminal(error.to_string()))?;
+        // Go `RunInNewTxn` retries the commit's error when
+        // `kv.IsTxnRetryableError`.
+        match transaction.commit(&call) {
+            Ok(_) => Ok(()),
+            Err(error) if tidb_kv::is_txn_retryable_error(Some(&*error)) => {
+                Err(MetaTxnError::write_conflict(error.to_string()))
             }
-            other => Err(MetaTxnError::terminal(format!(
-                "meta transaction did not commit: {:?}",
-                other.state()
-            ))),
+            Err(error) => Err(MetaTxnError::terminal(error.to_string())),
         }
     }
 }
 
-/// Go `kv.Storage.Begin` for [`tidb_txnkv::run_in_new_txn`]: one fresh live
+/// Go `kv.Storage.Begin` for [`tidb_kv::run_in_new_txn`]: one fresh live
 /// transaction per attempt.
 pub struct MetaTxnStorage<'opener, S: StoreClient> {
     opener: &'opener RealOptimisticTransactionOpener<S>,
@@ -392,15 +386,15 @@ impl<S: StoreClient> tidb_meta::MetaStore for MetaStore<S> {
         f: &mut dyn FnMut(&mut dyn MetaTransaction) -> Result<(), MetaError>,
     ) -> Result<(), String> {
         if let Some(error) = ctx.err() { return Err(error.to_string()); }
-        let context = tidb_txnkv::RunInNewTxnContext {
-            request_source: Some(tidb_txnkv::RequestSource {
+        let context = tidb_kv::RunInNewTxnContext {
+            request_source: Some(tidb_kv::RequestSource {
                 internal: true,
                 source_type: source_type.to_owned(),
-                ..tidb_txnkv::RequestSource::default()
+                ..tidb_kv::RequestSource::default()
             }),
         };
         let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
-        tidb_txnkv::run_in_new_txn(&context, &mut storage, retryable, |txn| {
+        tidb_kv::run_in_new_txn(&context, &mut storage, retryable, |txn| {
             if let Some(error) = ctx.err() { return Err(MetaTxnError::terminal(error.to_string())); }
             f(txn).map_err(MetaTxnError::from)?;
             if let Some(error) = ctx.err() { return Err(MetaTxnError::terminal(error.to_string())); }

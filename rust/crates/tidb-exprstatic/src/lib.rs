@@ -80,6 +80,10 @@
 //!   the location is [`EvalContext::location`], so the pair carries the same
 //!   information.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod evalctx;
 pub mod exprctx;
 

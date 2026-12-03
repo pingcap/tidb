@@ -186,7 +186,7 @@ impl<'a> BuildContext<'a> {
     fn consume(&mut self, delta: i64) {
         self.consumed_memory += delta;
         if let Some(tracker) = self.memory_tracker {
-            tracker.consume(delta);
+            let _ = tracker.consume(delta);
         }
     }
 }

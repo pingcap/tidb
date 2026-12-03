@@ -14,3 +14,6 @@ workspace = true
 tikv-client.workspace = true
 serde_json = { workspace = true }
 tidb-datatype = { path = "../tidb-datatype" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

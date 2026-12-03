@@ -40,6 +40,18 @@ fn natural_precision_decimal_keys_are_go_byte_exact() {
     }
 }
 
+/// Go `tablecodec.TestDecodeBadDecical`: `errorInDecodeDecimal` fails the
+/// decode instead of panicking.
+#[test]
+fn error_in_decode_decimal_fails_decode_one() {
+    let encoded = encode_key(&[Datum::new_decimal(parse_decimal("0.111"))]).unwrap();
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/util/codec/errorInDecodeDecimal",
+        "return(true)",
+    );
+    assert!(decode_one(&encoded).is_err());
+}
+
 fn parse_decimal(literal: &str) -> Decimal {
     match literal.strip_prefix('-') {
         Some(magnitude) => Decimal::from_literal(magnitude).negate(),

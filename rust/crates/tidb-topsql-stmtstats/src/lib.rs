@@ -74,6 +74,10 @@
 //! performance harnesses rather than tests, and `TestMain`, whose `goleak`
 //! goroutine-leak check has no Rust counterpart.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod aggregator;
 mod kv_exec_count;
 mod rustats;

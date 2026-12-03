@@ -18,6 +18,10 @@
 //! metadata fixtures through the planner's existing [`TableSource`] seam; it
 //! does not add a production optimizer path.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_ast::{CiString, PartitionType, ViewSecurity};
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH};
 use tidb_model::go_runtime::{GoShared, GoSharedPointerSlice};
@@ -690,7 +694,7 @@ impl MockContext {
         &self.current_database
     }
 
-    /// Go `SessionVars.DivPrecisionIncrement`.
+    /// The statement's snapshot of Go `SessionVars.DivPrecisionIncrement`.
     #[must_use]
     pub const fn div_precision_increment(&self) -> u32 {
         self.div_precision_increment

@@ -37,6 +37,25 @@ pub use plan_cacheable_checker::PlanCacheableChecker;
 
 /// The session primitives Go's compiler reads through `sctx`.
 pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::PlanCacheContext {
+    /// Go `Preprocess(..., InPrepare)`'s stale read processor: the
+    /// `PreprocessorReturn.SnapshotTSEvaluator` each EXECUTE of the statement
+    /// being PREPAREd reads at, and the `InfoSchema` the PREPARE plans
+    /// against when it reads stale (`None`: the transaction's).
+    ///
+    /// # Errors
+    ///
+    /// Go's `ErrAsOf` refusals, and a read ts the store refuses.
+    fn prepare_stale_read(
+        &mut self,
+        statement: &Stmt,
+        preprocessed: &tidb_planner::preprocess::PreprocessorReturn,
+    ) -> Result<
+        (
+            Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+            Option<tidb_infoschema::SessionExtendedInfoSchema>,
+        ),
+        DriverError,
+    >;
 
 
     /// Holds an autocommit `EXPLAIN ANALYZE` write's rendering until the

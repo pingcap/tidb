@@ -17,6 +17,10 @@
 //! syncer, the label manager) are tidb-domain, which the DDL builder imports;
 //! this crate is the domain the session package opens sessions over.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod cluster_account_seam;
 pub mod bdr_role_store;
 pub mod cluster_auto_id_seam;

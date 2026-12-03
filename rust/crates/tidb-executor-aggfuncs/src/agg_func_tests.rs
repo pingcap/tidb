@@ -27,6 +27,194 @@ use tidb_goruntime::GoString;
 use crate::agg_builder::build;
 use crate::agg_func::AggFunc;
 
+#[test]
+fn null_decimal_spill_preserves_go_partial_result_payload() {
+    use crate::agg_func::BaseAggFunc;
+    use crate::func_first_row::{FirstRow, FirstRowKind};
+    use crate::func_max_min::{MaxMin, MaxMinKind};
+    use crate::spill_serialize_helper::SerializeHelper;
+
+    let base = BaseAggFunc {
+        args: Vec::new(),
+        ordinal: 0,
+        ret_tp: FieldType::new(FieldTypeCode::NewDecimal),
+    };
+    let cases: [(Box<dyn AggFunc>, &[u8]); 2] = [
+        (Box::new(FirstRow { base: base.clone(), kind: FirstRowKind::Decimal }), &[1, 1]),
+        (Box::new(MaxMin {
+            base,
+            is_max: true,
+            kind: MaxMinKind::Decimal,
+            collation: tidb_charset::Collation::DEFAULT,
+        }), &[1]),
+    ];
+    let (value, error) = tidb_datatype::MyDecimal::from_string(b"17.25");
+    assert!(error.is_none());
+    let fields = [FieldType::new(FieldTypeCode::Blob)];
+    for (function, flags) in cases {
+        // Go can retain the previous value when a partial result is reset.
+        let mut wire = flags.to_vec();
+        tidb_serialization::serialize_my_decimal(&value, &mut wire);
+        let mut spill = Chunk::new_chunk_with_capacity(&fields, 1);
+        spill.append_bytes(0, &wire);
+        let (mut results, _) = function.deserialize_partial_result(&spill);
+        let mut encoded = Chunk::new_chunk_with_capacity(&fields, 1);
+        function.serialize_partial_result(&mut results[0], &mut encoded, &mut SerializeHelper::new());
+        assert_eq!(encoded.get_row(0).get_bytes(0).as_ref(), wire);
+    }
+}
+
+#[test]
+fn string_spill_preserves_payload_when_null_or_reset() {
+    use crate::spill_serialize_helper::SerializeHelper;
+
+    let field = FieldType::new(FieldTypeCode::String);
+    let fields = [FieldType::new(FieldTypeCode::Blob)];
+    let value = [0xff; 64];
+    for (name, null_flags, value_flags, reset_flags) in [
+        ("firstrow", &[1, 1][..], &[0, 1][..], &[0, 0][..]),
+        ("max", &[1][..], &[0][..], &[1][..]),
+        ("min", &[1][..], &[0][..], &[1][..]),
+    ] {
+        let fixture = AggTest::with_field_type(name, field.clone(), 1, Vec::new());
+        let function = build(&NoColumns, &fixture.desc(false), 0).unwrap();
+        let wire = |flags: &[u8]| {
+            let mut cell = flags.to_vec();
+            tidb_serialization::serialize_bytes_buffer(&value, &mut cell);
+            cell
+        };
+        let mut spill = Chunk::new_chunk_with_capacity(&fields, 2);
+        spill.append_bytes(0, &wire(null_flags));
+        spill.append_bytes(0, &wire(value_flags));
+        // Like Go, restores use the logical count and physical cell order.
+        spill.set_sel(Some(vec![1, 0]));
+        let (mut restored, _) = function.deserialize_partial_result(&spill);
+        let alias = spill.column_handle(0);
+        let (mut from_alias, _) = function.deserialize_partial_result(&spill);
+        drop(alias);
+        drop(spill);
+
+        assert!(final_datum(function.as_ref(), &mut restored[0], &field).is_null());
+        assert_eq!(final_datum(function.as_ref(), &mut restored[1], &field).as_raw_bytes(), Some(value.as_slice()));
+        function.reset_partial_result(&mut restored[1]);
+        assert!(final_datum(function.as_ref(), &mut restored[1], &field).is_null());
+
+        let mut encoded = Chunk::new_chunk_with_capacity(&fields, 2);
+        let mut helper = SerializeHelper::new();
+        for state in &mut restored {
+            function.serialize_partial_result(state, &mut encoded, &mut helper);
+        }
+        assert_eq!(encoded.get_row(0).get_bytes(0).as_ref(), wire(null_flags), "{name}");
+        assert_eq!(encoded.get_row(1).get_bytes(0).as_ref(), wire(reset_flags), "{name}");
+        function.reset_partial_result(&mut from_alias[1]);
+        encoded.reset();
+        for state in &mut from_alias {
+            function.serialize_partial_result(state, &mut encoded, &mut helper);
+        }
+        assert_eq!(encoded.get_row(0).get_bytes(0).as_ref(), wire(null_flags), "{name} alias");
+        assert_eq!(encoded.get_row(1).get_bytes(0).as_ref(), wire(reset_flags), "{name} alias");
+    }
+}
+
+#[test]
+fn first_row_integer_spill_preserves_null_payload() {
+    use crate::agg_func::BaseAggFunc;
+    use crate::func_first_row::{FirstRow, FirstRowKind};
+    use crate::spill_serialize_helper::SerializeHelper;
+
+    let function = FirstRow {
+        base: BaseAggFunc {
+            args: Vec::new(),
+            ordinal: 0,
+            ret_tp: FieldType::new(FieldTypeCode::LongLong),
+        },
+        kind: FirstRowKind::Int,
+    };
+    let fields = [FieldType::new(FieldTypeCode::Blob)];
+    let mut spill = Chunk::new_chunk_with_capacity(&fields, 1);
+    let mut cell = vec![1, 1];
+    cell.extend_from_slice(&i64::MIN.to_ne_bytes());
+    spill.append_bytes(0, &cell);
+
+    let (mut restored, _) = function.deserialize_partial_result(&spill);
+    let mut encoded = Chunk::new_chunk_with_capacity(&fields, 1);
+    function.serialize_partial_result(&mut restored[0], &mut encoded, &mut SerializeHelper::new());
+    assert_eq!(encoded.get_row(0).get_bytes(0).as_ref(), cell);
+    assert!(final_datum(&function, &mut restored[0], &function.base.ret_tp).is_null());
+}
+
+#[test]
+fn first_row_unsigned_integer_spill_keeps_the_full_value() {
+    let field = unsigned_longlong();
+    let fixture = AggTest::with_field_type("firstrow", field.clone(), 1, Vec::new());
+    let function = build(&NoColumns, &fixture.desc(false), 0).expect("FIRST_ROW is implemented");
+    let (mut state, _) = function.alloc_partial_result();
+    let mut input = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 1);
+    input.append_uint64(0, u64::MAX);
+    update_each_row(function.as_ref(), &input, &mut state);
+
+    let fields = [FieldType::new(FieldTypeCode::Blob)];
+    let mut spill = Chunk::new_chunk_with_capacity(&fields, 1);
+    function.serialize_partial_result(
+        &mut state,
+        &mut spill,
+        &mut crate::spill_serialize_helper::SerializeHelper::new(),
+    );
+    let (mut restored, _) = function.deserialize_partial_result(&spill);
+    assert_datum_eq(
+        &final_datum(function.as_ref(), &mut restored[0], &field),
+        &Datum::UInt(u64::MAX),
+        "FIRST_ROW unsigned spill",
+    );
+}
+
+#[test]
+fn integer_max_min_spill_preserves_null_payload_until_reset() {
+    let fields = [FieldType::new(FieldTypeCode::Blob)];
+    for (name, field, value) in [
+        ("min", FieldType::new(FieldTypeCode::LongLong), i64::MIN.to_ne_bytes()),
+        ("max", unsigned_longlong(), u64::MAX.to_ne_bytes()),
+    ] {
+        let fixture = AggTest::with_field_type(name, field.clone(), 1, Vec::new());
+        let function = build(&NoColumns, &fixture.desc(false), 0).expect("MAX and MIN are implemented");
+        let mut spill = Chunk::new_chunk_with_capacity(&fields, 1);
+        let mut cell = [0; 9];
+        cell[0] = 1;
+        cell[1..].copy_from_slice(&value);
+        spill.append_bytes(0, &cell);
+        let (mut restored, _) = function.deserialize_partial_result(&spill);
+
+        let mut encoded = Chunk::new_chunk_with_capacity(&fields, 2);
+        let mut helper = crate::spill_serialize_helper::SerializeHelper::new();
+        function.serialize_partial_result(&mut restored[0], &mut encoded, &mut helper);
+        assert_eq!(encoded.get_row(0).get_bytes(0).as_ref(), cell);
+        assert!(final_datum(function.as_ref(), &mut restored[0], &field).is_null());
+
+        function.reset_partial_result(&mut restored[0]);
+        function.serialize_partial_result(&mut restored[0], &mut encoded, &mut helper);
+        assert_eq!(encoded.get_row(1).get_bytes(0).as_ref(), [1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+}
+
+#[test]
+fn unsigned_max_min_compares_across_the_signed_boundary() {
+    let field = unsigned_longlong();
+    let mut input = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 2);
+    input.append_uint64(0, 1);
+    input.append_uint64(0, u64::MAX);
+    for (name, expected) in [("max", u64::MAX), ("min", 1)] {
+        let fixture = AggTest::with_field_type(name, field.clone(), 2, Vec::new());
+        let function = build(&NoColumns, &fixture.desc(false), 0).expect("MAX and MIN are implemented");
+        let (mut state, _) = function.alloc_partial_result();
+        update_each_row(function.as_ref(), &input, &mut state);
+        assert_datum_eq(
+            &final_datum(function.as_ref(), &mut state, &field),
+            &Datum::UInt(expected),
+            "unsigned MAX or MIN",
+        );
+    }
+}
+
 /// Go `aggTest`.
 struct AggTest {
     key_type: FieldType,
@@ -974,6 +1162,44 @@ fn bit_funcs_over_no_rows_answer_their_starting_values() {
         let ret_type = unsigned_longlong();
         assert_datum_eq(&final_datum(func.as_ref(), &mut pr, &ret_type), &Datum::UInt(expected), name);
     }
+}
+
+#[test]
+fn bit_funcs_fold_selected_rows_across_chunk_boundaries() {
+    let field = FieldType::new(FieldTypeCode::LongLong);
+    let mut first = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 3);
+    first.append_int64(0, 1);
+    first.append_int64(0, -8);
+    first.append_int64(0, 4);
+    let alias = first.column_handle(0);
+
+    let mut second = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 2);
+    second.append_null(0);
+    second.append_int64(0, 2);
+    let rows = [
+        first.get_row(2),
+        first.get_row(0),
+        first.get_row(2),
+        second.get_row(0),
+        second.get_row(1),
+        first.get_row(1),
+    ];
+
+    for (name, expected) in [("bit_and", 0), ("bit_or", u64::MAX), ("bit_xor", (-5_i64) as u64)] {
+        let fixture = AggTest::with_field_type(name, field.clone(), rows.len(), Vec::new());
+        let func = build(&NoColumns, &fixture.desc(false), 0).unwrap();
+        let (mut partial, _) = func.alloc_partial_result();
+        func.update_partial_result(&NoColumns, &rows, &mut partial).unwrap();
+        assert_eq!(final_datum(func.as_ref(), &mut partial, &unsigned_longlong()), Datum::UInt(expected), "{name}");
+        if let Some(sliding) = func.as_sliding_window() {
+            func.reset_partial_result(&mut partial);
+            func.update_partial_result(&NoColumns, &rows[..5], &mut partial).unwrap();
+            let get_row = |index| Ok(rows[index as usize]);
+            sliding.slide(&NoColumns, &get_row, 0, 5, 2, 1, &mut partial).unwrap();
+            assert_eq!(final_datum(func.as_ref(), &mut partial, &unsigned_longlong()), Datum::UInt((-2_i64) as u64));
+        }
+    }
+    drop(alias);
 }
 
 /// Go `TestMergePartialResult4Varpop`, `...4Varsamp`, `...4Stddevpop` and
@@ -2021,5 +2247,102 @@ fn a_slide_removes_before_it_adds() {
         let get_row = |i: u64| Ok(chk.get_row(i as usize));
         sliding.slide(&NoColumns, &get_row, 0, 1, 1, 1, &mut pr).expect("the slide does not overflow");
         assert_datum_eq(&final_datum(func.as_ref(), &mut pr, &desc.base.ret_type), &expected, "slid sum");
+    }
+}
+
+/// Go `TestMemJsonObjectaggReplacement` (6ceba0c14ba): replacing a key's
+/// value charges the new payload and releases the old one (the key stays
+/// charged once), through updates one row at a time, merges and one batch;
+/// after a reset the old payloads are no longer charged.
+#[test]
+fn test_mem_json_objectagg_replacement() {
+    use crate::agg_func::{DEF_INT64_SIZE, DEF_INTERFACE_SIZE};
+    let large = "x".repeat(4096);
+    let json = |s: &str| Datum::Json(tidb_datatype::BinaryJSON::parse(&format!("\"{s}\"")).expect("a string document"));
+    let json_size = |s: &str| match json(s) {
+        Datum::Json(value) => value.value().len() as i64 + 1,
+        _ => unreachable!(),
+    };
+    let mut blob = FieldType::new(FieldTypeCode::Blob);
+    blob.set_charset_name("binary");
+    blob.set_collation_name("binary");
+    let bytes = |s: &str| Datum::new_bytes_datum(s.as_bytes().to_vec());
+    let string = |s: &str| Datum::new_string_datum(s.as_bytes().to_vec());
+    let cases: Vec<(&str, FieldType, Vec<Datum>, Vec<i64>)> = vec![
+        (
+            "string",
+            FieldType::new(FieldTypeCode::VarString),
+            vec![Datum::Null, string("a"), string(&large), string("b"), string("c"), Datum::Null, Datum::Null, string("d")],
+            vec![0, 1, 4096, 1, 1, 0, 0, 1],
+        ),
+        (
+            "json",
+            FieldType::new(FieldTypeCode::Json),
+            vec![Datum::Null, json("a"), json(&large), json("a"), json("a"), Datum::Null, Datum::Null, json("a")],
+            vec![0, json_size("a"), json_size(&large), json_size("a"), json_size("a"), 0, 0, json_size("a")],
+        ),
+        (
+            "opaque",
+            blob,
+            vec![Datum::Null, bytes("a"), bytes(&large), bytes("b"), bytes("c"), Datum::Null, Datum::Null, bytes("d")],
+            vec![0, 2, 4097, 2, 2, 0, 0, 2],
+        ),
+        (
+            "integer",
+            FieldType::new(FieldTypeCode::LongLong),
+            vec![Datum::Null, Datum::Int(1), Datum::Int(2), Datum::Null, Datum::Null, Datum::Int(3)],
+            vec![0, DEF_INT64_SIZE, DEF_INT64_SIZE, 0, 0, DEF_INT64_SIZE],
+        ),
+    ];
+    const KEY: &str = "duplicate";
+    for (name, value_type, values, payload_sizes) in cases {
+        for mode in ["update", "merge", "batch"] {
+            let key_type = FieldType::new(FieldTypeCode::VarString);
+            let tps = vec![key_type.clone(), value_type.clone()];
+            let args: Vec<Expression> = tps
+                .iter()
+                .enumerate()
+                .map(|(k, tp)| {
+                    let mut column = Column::new(k as i64 + 1, tp.clone());
+                    column.index = k as i64;
+                    Expression::Column(column)
+                })
+                .collect();
+            let desc = AggFuncDesc::new(&NoColumns, "json_objectagg", args, false).expect("descriptor builds");
+            let func = build(&NoColumns, &desc, 0).expect("json_objectagg is implemented");
+            let (mut pr, _) = func.alloc_partial_result();
+            let mut chk = Chunk::new_chunk_with_capacity(&tps, values.len());
+            for value in &values {
+                chk.append_datum(0, &string(KEY));
+                chk.append_datum(1, value);
+            }
+            let rows: Vec<_> = (0..values.len()).map(|i| chk.get_row(i)).collect();
+            // Repeating after reset also checks that old payloads are no
+            // longer charged.
+            for _ in 0..2 {
+                if mode == "batch" {
+                    let delta = func.update_partial_result(&NoColumns, &rows, &mut pr).unwrap();
+                    assert_eq!(delta, KEY.len() as i64 + DEF_INTERFACE_SIZE + payload_sizes[rows.len() - 1], "{name}/{mode}");
+                } else {
+                    for (i, row) in rows.iter().enumerate() {
+                        let delta = if mode == "merge" {
+                            let (mut src, _) = func.alloc_partial_result();
+                            func.update_partial_result(&NoColumns, &[*row], &mut src).unwrap();
+                            func.merge_partial_result(&NoColumns, &mut src, &mut pr).unwrap()
+                        } else {
+                            func.update_partial_result(&NoColumns, &[*row], &mut pr).unwrap()
+                        };
+                        let mut expected = payload_sizes[i];
+                        if i == 0 {
+                            expected += KEY.len() as i64 + DEF_INTERFACE_SIZE;
+                        } else {
+                            expected -= payload_sizes[i - 1];
+                        }
+                        assert_eq!(delta, expected, "{name}/{mode} value {i}");
+                    }
+                }
+                func.reset_partial_result(&mut pr);
+            }
+        }
     }
 }

@@ -20,6 +20,10 @@
 //! (TopSQL's SQL CPU collector, the status port's profile routes) parse it as
 //! Go's do. Each sample carries the [`labels`] its thread held when sampled.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod labels;
 mod pprof_api;
 

@@ -29,6 +29,9 @@
 //!
 //! The playground lifecycle is the runner's; nothing here is mocked.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,6 +49,17 @@ fn pd_address() -> String {
 
 fn row_key(handle: i64) -> Vec<u8> {
     encode_row_key_with_handle(TABLE_ID, &RecordHandle::Int(handle))
+}
+
+/// Go `kv.NewLockCtx(forUpdateTS, lockWaitTime, waitStartTime)`.
+fn new_lock_ctx<S: tidb_store_driver_txn::transaction::StoreClient>(
+    transaction: &SessionTransaction<S>,
+) -> tidb_kv::LockCtx {
+    tidb_kv::LockCtx::new(
+        transaction.for_update_ts(),
+        tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
+        std::time::SystemTime::now(),
+    )
 }
 
 #[test]
@@ -66,7 +80,7 @@ fn a_promoted_session_transaction_locks_fairly_when_the_switch_is_on() {
     );
 
     let outcome = transaction
-        .lock_keys(vec![row_key(1)])
+        .lock_keys(&mut new_lock_ctx(&transaction), vec![row_key(1)], Default::default())
         .expect("the first locking statement promotes the lazy pessimistic state");
     assert!(
         matches!(outcome, LockKeysOutcome::Locked { .. }),
@@ -91,7 +105,7 @@ fn a_promoted_session_transaction_stays_in_normal_mode_when_the_switch_is_off() 
         SessionTransaction::begin_pessimistic(opener, RPC_TIMEOUT, bootstrap_commit_protocol())
             .expect("a pessimistic transaction begins");
     let outcome = transaction
-        .lock_keys(vec![row_key(2)])
+        .lock_keys(&mut new_lock_ctx(&transaction), vec![row_key(2)], Default::default())
         .expect("the first locking statement promotes the lazy pessimistic state");
     assert!(matches!(outcome, LockKeysOutcome::Locked { .. }));
     assert!(

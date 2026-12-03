@@ -14,6 +14,9 @@
 
 //! Command-line entrypoint for `integration_parser_golden`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 fn main() {
     difftest::parser_oracle::run_cli();
 }

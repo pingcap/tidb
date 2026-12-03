@@ -17,6 +17,10 @@
 //! metadata (`BuildTableInfoWithStmt` and the builders under it), below the
 //! executor. The job workers that publish the metadata are `tidb-ddl`'s.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_terror::MysqlError;
 
 pub mod plan_error;
@@ -28,6 +32,7 @@ pub mod check_constraint;
 pub mod constraint_names;
 pub mod split_region;
 pub mod storage_class;
+pub mod modify_column_change;
 pub mod modify_column_type;
 pub mod partition_interval;
 pub mod table_partition_range;
@@ -245,7 +250,7 @@ pub fn ttl_info_from_options(
                     ))
                 })?;
             info = Some(tidb_model::TTLInfo {
-                column_name: tidb_ast::CiString::new(column.clone()),
+                column_name: tidb_ast::CiString::from(column.as_str()),
                 // Go `getTTLInfoInOptions` restores the magnitude with
                 // `RestoreStringSingleQuotes | RestoreNameBackQuotes` and
                 // NOTHING ELSE -- in particular without

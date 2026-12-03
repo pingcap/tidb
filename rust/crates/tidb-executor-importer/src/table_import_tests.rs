@@ -109,6 +109,45 @@ fn test_verify_checksum() {
     verify_checksum(&plan, &local, failed).unwrap();
 }
 
+/// Go `TestChecksumTable`'s `errWhenChecksum` cases: `ADMIN CHECKSUM TABLE`
+/// is tried three times, so three injected errors fail the checksum and one
+/// is retried away; an optional checksum skips the error.
+#[test]
+fn test_checksum_table_retries_err_when_checksum() {
+    struct Session;
+    impl ChecksumSession for Session {
+        fn exec_sql(&self, _sql: &str) -> Result<Vec<Vec<tidb_datatype::Datum>>, crate::DriverError> {
+            use tidb_datatype::Datum;
+            Ok(vec![vec![Datum::Bytes(b"db".to_vec()), Datum::Bytes(b"tb".to_vec()), Datum::UInt(1), Datum::UInt(1), Datum::UInt(1)]])
+        }
+        fn set_system_var(&self, _name: &str, _value: &str) -> Result<(), crate::DriverError> {
+            Ok(())
+        }
+        fn distsql_scan_concurrency(&self) -> usize {
+            15
+        }
+        fn set_distsql_scan_concurrency(&self, _n: usize) {}
+    }
+    const ERR_WHEN_CHECKSUM: &str = "github.com/pingcap/tidb/pkg/executor/importer/errWhenChecksum";
+    let local = tidb_lightning_verification::KvChecksum::make(1, 1, 1);
+    let mut plan = Plan { checksum: PostOpLevel::Required, distsql_scan_concurrency: 15, ..Plan::default() };
+    {
+        let _guard = tidb_failpoint::enable_for_test(ERR_WHEN_CHECKSUM, "3*return(true)");
+        let error = crate::DriverError::from(
+            verify_checksum(&plan, &local, || remote_checksum_table_by_sql(&Session, &plan)).unwrap_err(),
+        );
+        let message = error.to_mysql_error().error_string();
+        assert!(message.contains("occur an error when checksum"), "{message}");
+    }
+    {
+        let _guard = tidb_failpoint::enable_for_test(ERR_WHEN_CHECKSUM, "1*return(true)");
+        verify_checksum(&plan, &local, || remote_checksum_table_by_sql(&Session, &plan)).unwrap();
+    }
+    plan.checksum = PostOpLevel::Optional;
+    let _guard = tidb_failpoint::enable_for_test(ERR_WHEN_CHECKSUM, "3*return(true)");
+    verify_checksum(&plan, &local, || remote_checksum_table_by_sql(&Session, &plan)).unwrap();
+}
+
 /// Go `TestGetBackoffWeight`'s floor at `DefaultBackoffWeight`.
 #[test]
 fn test_get_backoff_weight() {

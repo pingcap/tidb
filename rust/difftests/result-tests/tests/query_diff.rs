@@ -34,6 +34,9 @@
 //!   > rust/difftests/corpus/query_golden.txt
 //! ```
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use difftest_result_tests::result_label;
 
 use std::fs;

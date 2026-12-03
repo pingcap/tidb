@@ -276,3 +276,89 @@ fn test_join2() {
     tk.must_exec("insert into t4 values(1, 1)");
     tk.must_query("select min(t2.b) from t1 right join t2 on t2.a=t1.a right join t3 on t2.a=t3.a left join t4 on t3.a=t4.a").check(["1"]);
 }
+
+/// Go `TestIssue20779`.
+#[test]
+fn test_issue20779() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t1");
+    tk.must_exec("create table t1(a int, b int, index idx(b));");
+    tk.must_exec("insert into t1 values(1, 1);");
+    tk.must_exec("insert into t1 select * from t1;");
+
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/testIssue20779", "return");
+    let err = tk
+        .exec_to_err("select /*+ inl_hash_join(t2) */ t1.b from t1 use index(idx) left join t1 t2 use index(idx) on t1.b=t2.b order by t1.b;")
+        .expect("the outer worker panics");
+    assert_eq!(err.message, "testIssue20779");
+}
+
+/// Go `TestIssue30211`.
+#[test]
+fn test_issue30211() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists t1, t2;");
+    tk.must_exec("create table t1(a int, index(a));");
+    tk.must_exec("create table t2(a int, index(a));");
+    let _fp2 = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/TestIssue49692", "return");
+
+    {
+        let _fp = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/join/TestIssue30211",
+            "panic(\"TestIssue30211 IndexJoinPanic\")",
+        );
+        let err = tk.exec_to_err("select /*+ inl_join(t1) */ * from t1 join t2 on t1.a = t2.a;").expect("an error");
+        assert_eq!(err.message, "failpoint panic: TestIssue30211 IndexJoinPanic");
+
+        let err = tk.exec_to_err("select /*+ inl_hash_join(t1) */ * from t1 join t2 on t1.a = t2.a;").expect("an error");
+        assert_eq!(err.message, "failpoint panic: TestIssue30211 IndexJoinPanic");
+    }
+    tk.must_exec("insert into t1 values(1),(2);");
+    tk.must_exec("insert into t2 values(1),(1),(2),(2);");
+
+    // the memory used in planner stage is less than the memory used in executor stage, so we have to use
+    // the Plan Cache so that the query will not be canceled during compilation.
+    tk.must_exec("prepare stmt1 from 'select /*+ inl_join(t1) */ * from t1 join t2 on t1.a = t2.a';");
+    tk.must_exec("prepare stmt2 from 'select /*+ inl_hash_join(t1) */ * from t1 join t2 on t1.a = t2.a';");
+    tk.must_query("execute stmt1;").check(["1 1", "1 1", "2 2", "2 2"]);
+    tk.must_query("execute stmt2;").check(["1 1", "1 1", "2 2", "2 2"]);
+
+    tk.must_exec("set @@tidb_mem_quota_query=1000;");
+    tk.must_exec("set tidb_index_join_batch_size = 1;");
+    tk.must_exec("SET GLOBAL tidb_mem_oom_action = 'CANCEL'");
+    let err = tk.exec_to_err("execute stmt1").expect("over quota");
+    assert_eq!(err.code, 8175, "{}", err.message);
+    let err = tk.exec_to_err("execute stmt2").expect("over quota");
+    assert_eq!(err.code, 8175, "{}", err.message);
+    tk.must_exec("SET GLOBAL tidb_mem_oom_action='LOG'");
+}
+
+/// Go `TestIssue49033`: a panic while the index join's inner worker builds
+/// its key ranges is the read's error.
+#[test]
+fn test_issue49033() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test;");
+    tk.must_exec("drop table if exists t, s;");
+    tk.must_exec("create table t(a int, index(a));");
+    tk.must_exec("create table s(a int, index(a));");
+    let values: Vec<String> = (1..=128).map(|i| format!("({i})")).collect();
+    tk.must_exec(&format!("insert into t values{};", values.join(", ")));
+    tk.must_exec("insert into s values(1), (128);");
+    tk.must_exec("set @@tidb_max_chunk_size=32;");
+    tk.must_exec("set @@tidb_index_lookup_join_concurrency=1;");
+    tk.must_exec("set @@tidb_index_join_batch_size=32;");
+    tk.must_query("select /*+ INL_HASH_JOIN(s) */ * from t join s on t.a=s.a;");
+    tk.must_query("select /*+ INL_HASH_JOIN(s) */ * from t join s on t.a=s.a order by t.a;");
+
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/testIssue49033", "return");
+    for sql in [
+        "select /*+ INL_HASH_JOIN(s) */ * from t join s on t.a=s.a order by t.a;",
+        "select /*+ INL_HASH_JOIN(s) */ * from t join s on t.a=s.a",
+    ] {
+        let err = tk.must_exec_to_err(sql);
+        assert_eq!(err.message, "testIssue49033", "{sql}");
+    }
+}

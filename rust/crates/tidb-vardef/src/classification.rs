@@ -73,6 +73,7 @@ pub const PROCESS_STATICS: &[ProcessStatic] = &[
     ProcessStatic { name: "ENABLE_MDL", sysvar: Some("tidb_enable_metadata_lock"), scope: StaticScope::Instance, governs: "metadata locking on a classic node (next-generation kernels, every multi-keyspace node among them, always lock)" },
     ProcessStatic { name: "DDL_FLASHBACK_CONCURRENCY", sysvar: Some("tidb_ddl_flashback_concurrency"), scope: StaticScope::Global, governs: "the keyspace's DDL jobs" },
     ProcessStatic { name: "DDL_REORG_WORKER_COUNTER", sysvar: Some("tidb_ddl_reorg_worker_cnt"), scope: StaticScope::Global, governs: "the keyspace's DDL jobs" },
+    ProcessStatic { name: "DISABLE_LEGACY_ECDSA_SESSION_TOKEN", sysvar: None, scope: StaticScope::Internal, governs: "the process's session-token signing certificate" },
     ProcessStatic { name: "DDL_REORG_BATCH_SIZE", sysvar: Some("tidb_ddl_reorg_batch_size"), scope: StaticScope::Global, governs: "the keyspace's DDL jobs" },
     ProcessStatic { name: "DDL_ERROR_COUNT_LIMIT", sysvar: Some("tidb_ddl_error_count_limit"), scope: StaticScope::Global, governs: "the keyspace's DDL jobs" },
     ProcessStatic { name: "MAX_AUTO_ANALYZE_TIME", sysvar: Some("tidb_max_auto_analyze_time"), scope: StaticScope::Global, governs: "the keyspace's auto-analyze" },

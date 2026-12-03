@@ -176,6 +176,17 @@ pub fn can_function_be_pushed(
     store: StoreType,
     blacklist: &std::collections::HashMap<String, u32>,
 ) -> bool {
+    // Use the failpoint to control whether to push down an expression in the
+    // integration test. Push down all expression if the `failpoint
+    // expression` is `all`, otherwise, check whether scalar function's name is
+    // contained in the enabled expression list (e.g.`ne,eq,lt`).
+    if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher") {
+        let enabled = val.string();
+        if enabled == "all" {
+            return true;
+        }
+        return enabled.split(',').any(|expr| expr.trim().to_lowercase() == policy.name);
+    }
     let supported = match store {
         StoreType::TiKv => scalar_expr_supported_by_tikv(policy),
         StoreType::TiFlash => scalar_expr_supported_by_flash(policy),

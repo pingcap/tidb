@@ -27,5 +27,6 @@ tidb-mysql = { path = "../tidb-mysql" }
 serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tempfile.workspace = true

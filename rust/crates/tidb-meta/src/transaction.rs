@@ -594,27 +594,6 @@ pub struct RuStats {
     pub previous: Option<Box<DailyRuStats>>,
 }
 
-/// One MVCC write record consumed by Go `GetOldestSchemaVersion`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct MvccWrite {
-    /// Inline short value of the write.
-    pub short_value: Vec<u8>,
-}
-
-/// The MVCC information needed by `GetOldestSchemaVersion`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct MvccInfo {
-    /// Writes in the order returned by TiKV; Go reads the last one.
-    pub writes: Vec<MvccWrite>,
-}
-
-/// Go helper boundary used by `GetOldestSchemaVersion`.
-pub trait MvccReader {
-    /// Reads MVCC info for one encoded key at the requested timestamp.
-    fn mvcc_by_encoded_key(&mut self, key: &[u8], timestamp: u64) -> Result<Option<MvccInfo>>;
-}
-
-
 /// Go `meta.Mutator`, sharing one transaction across clonable handles.
 pub struct Mutator<T> {
     transaction: Arc<Mutex<T>>,
@@ -1256,7 +1235,7 @@ impl<T: MetaTransaction> Mutator<T> {
         )
     }
 
-    /// Go `Mutator.ListTables`, filtering non-table fields from the database
+    /// An adapter over `list_tables`: Go `Mutator.ListTables`, filtering non-table fields from the database
     /// hash and preserving encoded field order.
     pub fn tables(&self, database_id: i64) -> Result<Vec<TableInfo>> {
         self.list_tables(database_id, || false)
@@ -1616,6 +1595,22 @@ impl<T: MetaTransaction> Mutator<T> {
             .map_err(|error| MetaError::InvalidJson(error.to_string()))?;
         let mut transaction = self.lock()?;
         meta_structure(&mut *transaction).set(key::REQUEST_UNIT_STATS, &encoded)
+    }
+
+    /// Go `Mutator.GetLegacyECDSASessionTokenDisabled`: whether legacy ECDSA
+    /// session tokens have been permanently disabled. A missing key preserves
+    /// upgrade compatibility.
+    pub fn get_legacy_ecdsa_session_token_disabled(&self) -> Result<bool> {
+        let mut transaction = self.lock()?;
+        Ok(meta_structure(&mut *transaction).get_int64(key::LEGACY_ECDSA_SESSION_TOKEN_DISABLED)? == 1)
+    }
+
+    /// Go `Mutator.SetLegacyECDSASessionTokenDisabled`: permanently disables
+    /// legacy ECDSA session tokens. The transition is one-way and repeated
+    /// writes are safe.
+    pub fn set_legacy_ecdsa_session_token_disabled(&self) -> Result<()> {
+        let mut transaction = self.lock()?;
+        meta_structure(&mut *transaction).set(key::LEGACY_ECDSA_SESSION_TOKEN_DISABLED, b"1")
     }
 
     /// Go `Mutator.GetBootstrapVersion`.

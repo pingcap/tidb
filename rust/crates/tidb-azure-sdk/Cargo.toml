@@ -27,4 +27,5 @@ http = "1"
 opendal = { version = "=0.55.0", features = ["services-azblob"] }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tempfile.workspace = true

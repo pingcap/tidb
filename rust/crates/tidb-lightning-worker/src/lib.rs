@@ -14,6 +14,10 @@
 
 //! Worker pool from Go `pkg/lightning/worker`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::Arc;
 use std::time::Instant;
 

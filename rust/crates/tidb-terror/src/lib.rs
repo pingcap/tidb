@@ -18,19 +18,23 @@
 //! registration and freeze behavior, RFC identities, MySQL conversion,
 //! compatible JSON, equality, logging/termination helpers, and stack capture.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod catalog_support;
 mod mysql_error;
 
 pub use mysql_error::MysqlError;
+pub use tidb_stacktrace::StackTrace;
 
-use std::backtrace::Backtrace;
 use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 use std::process;
 use std::sync::{Arc, LazyLock};
 
-use tidb_mysql::errors::{errcode, mysql_state, FormatArg, SqlError};
+use tidb_mysql::errors::{errcode, format_template, mysql_state, FormatArg, SqlError};
 use tidb_mysql::errors::ErrMessage;
 pub use tidb_terror_identity::{
     class_for_rfc_code, register_error_class, registration_frozen, TerrorClass, TerrorCode,
@@ -58,56 +62,73 @@ pub const CODE_MISS_CONNECTION_ID: TerrorCode = TerrorCode::new(1);
 pub const CODE_RESULT_UNDETERMINED: TerrorCode = TerrorCode::new(2);
 
 /// A generated TiDB terror error.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TerrorError {
     identity: TerrorIdentity,
-    rfc_code: Cow<'static, str>,
-    message: Cow<'static, str>,
+    text: Arc<ErrorText>,
+    rendered: Option<Arc<String>>,
     redact_arg_pos: &'static [usize],
-    stack: Option<Arc<Backtrace>>,
+    stack: Option<Arc<StackTrace>>,
     /// Source `cause`, set by `Wrap`.
     cause: Option<Arc<dyn Error + Send + Sync>>,
 }
 
+// Wrap and FastGenByArgs copy Go's immutable string headers. The message
+// allocation can still be moved into a wire error when this is its last owner.
+struct ErrorText {
+    // Adopt an owned RFC string and share its bytes when replacing a template.
+    rfc_code: bytes_utils::Str,
+    template: Cow<'static, str>,
+}
+
 impl TerrorError {
-    /// Constructs the compatibility form used by `pingcap/errors` without an RFC code.
-    pub fn compatible(code: TerrorCode, message: impl Into<String>) -> Self {
+    fn prototype(
+        identity: TerrorIdentity,
+        rfc_code: String,
+        message: Cow<'static, str>,
+        redact_arg_pos: &'static [usize],
+    ) -> Self {
         Self {
-            identity: TerrorIdentity::new(TerrorClass::from_value(0), code),
-            rfc_code: Cow::Borrowed(""),
-            message: Cow::Owned(message.into()),
-            redact_arg_pos: &[],
+            identity,
+            text: Arc::new(ErrorText {
+                rfc_code: rfc_code.into(),
+                template: message,
+            }),
+            rendered: None,
+            redact_arg_pos,
             stack: None,
             cause: None,
         }
+    }
+
+    /// Constructs the compatibility form used by `pingcap/errors` without an RFC code.
+    pub fn compatible(code: TerrorCode, message: impl Into<String>) -> Self {
+        Self::prototype(
+            TerrorIdentity::new(TerrorClass::from_value(0), code),
+            String::new(),
+            Cow::Owned(message.into()),
+            &[],
+        )
     }
 
     /// Defines a registered source error prototype, corresponding to `New` or
     /// `NewStdErr` during package initialization.
     pub fn registered(class: TerrorClass, code: TerrorCode, message: impl Into<String>) -> Self {
         register_error_code(class, code);
-        Self {
-            identity: TerrorIdentity::new(class, code),
-            rfc_code: Cow::Owned(TerrorIdentity::new(class, code).rfc_code()),
-            message: Cow::Owned(message.into()),
-            redact_arg_pos: &[],
-            stack: None,
-            cause: None,
-        }
+        Self::synthesize(class, code, message)
     }
 
     /// Source `NewStdErr`, retaining the shared catalog's redaction metadata
     /// for every generated message.
     pub fn registered_standard(class: TerrorClass, code: TerrorCode, message: ErrMessage) -> Self {
         register_error_code(class, code);
-        Self {
-            identity: TerrorIdentity::new(class, code),
-            rfc_code: Cow::Owned(TerrorIdentity::new(class, code).rfc_code()),
-            message: Cow::Borrowed(message.raw),
-            redact_arg_pos: message.redact_arg_pos,
-            stack: None,
-            cause: None,
-        }
+        let identity = TerrorIdentity::new(class, code);
+        Self::prototype(
+            identity,
+            identity.rfc_code(),
+            Cow::Borrowed(message.raw),
+            message.redact_arg_pos,
+        )
     }
 
     /// Source `NewStd`, resolving the complete checked MySQL message catalog.
@@ -124,14 +145,8 @@ impl TerrorError {
     /// Source `Synthesize`: creates an identity without registering its code
     /// for protocol conversion.
     pub fn synthesize(class: TerrorClass, code: TerrorCode, message: impl Into<String>) -> Self {
-        Self {
-            identity: TerrorIdentity::new(class, code),
-            rfc_code: Cow::Owned(TerrorIdentity::new(class, code).rfc_code()),
-            message: Cow::Owned(message.into()),
-            redact_arg_pos: &[],
-            stack: None,
-            cause: None,
-        }
+        let identity = TerrorIdentity::new(class, code);
+        Self::prototype(identity, identity.rfc_code(), Cow::Owned(message.into()), &[])
     }
 
     /// Source `errors.Normalize(message, errors.RFCCodeText(rfc_code),
@@ -140,26 +155,21 @@ impl TerrorError {
     pub fn normalize(message: impl Into<String>, rfc_code: impl Into<String>, code: TerrorCode) -> Self {
         let rfc_code = rfc_code.into();
         let class = class_for_rfc_code(&rfc_code).unwrap_or_else(|| TerrorClass::from_value(0));
-        Self {
-            identity: TerrorIdentity::new(class, code),
-            rfc_code: Cow::Owned(rfc_code),
-            message: Cow::Owned(message.into()),
-            redact_arg_pos: &[],
-            stack: None,
-            cause: None,
-        }
+        Self::prototype(
+            TerrorIdentity::new(class, code),
+            rfc_code,
+            Cow::Owned(message.into()),
+            &[],
+        )
     }
 
     /// Generates a contextual message while retaining the prototype identity.
     pub fn generate(&self, message: impl Into<String>) -> Self {
-        Self {
-            identity: self.identity,
-            rfc_code: self.rfc_code.clone(),
-            message: Cow::Owned(message.into()),
-            redact_arg_pos: self.redact_arg_pos,
-            stack: None,
-            cause: self.cause.clone(),
-        }
+        let text = Arc::new(ErrorText {
+            rfc_code: self.text.rfc_code.clone(),
+            template: Cow::Owned(message.into()),
+        });
+        self.format_with_text(text, &[])
     }
 
     /// Source `Wrap`: a copy of the error with `err` as its cause.
@@ -173,46 +183,56 @@ impl TerrorError {
     /// Source `GenWithStack`, using Rust's native captured backtrace.
     pub fn gen_with_stack(&self, message: impl Into<String>) -> Self {
         let mut generated = self.generate(message);
-        generated.stack = Some(Arc::new(Backtrace::force_capture()));
+        generated.stack = Some(Arc::new(StackTrace::capture()));
         generated
     }
 
     /// Source `GenWithStackByArgs`: formats the prototype's catalog message,
     /// applying its precision and redaction rules before capturing a stack.
     pub fn gen_with_stack_by_args(&self, arguments: &[FormatArg]) -> Self {
-        if arguments.is_empty() {
-            // Go GetMsg returns the template verbatim when there are no args.
-            return self.gen_with_stack(self.message());
-        }
-        let formatted = SqlError::new_f(
-            self.protocol_code(),
-            self.message(),
-            self.redact_arg_pos,
-            arguments,
-        );
-        self.gen_with_stack(formatted.message)
+        let mut generated = self.fast_gen_by_args(arguments);
+        generated.stack = Some(Arc::new(StackTrace::capture()));
+        generated
     }
 
     /// Source `FastGenByArgs`: formats the prototype's catalog message like
-    /// [`Self::generate_with_stack_by_args`], without capturing a stack.
+    /// [`Self::gen_with_stack_by_args`], without capturing a stack.
     pub fn fast_gen_by_args(&self, arguments: &[FormatArg]) -> Self {
-        if arguments.is_empty() {
-            return self.generate(self.message());
-        }
-        let formatted = SqlError::new_f(
-            self.protocol_code(),
-            self.message(),
-            self.redact_arg_pos,
-            arguments,
-        );
-        self.generate(formatted.message)
+        self.format_with_text(Arc::clone(&self.text), arguments)
     }
 
     /// Source `FastGen` formatting over the shared Go-format authority.
     pub fn fast_gen(&self, format: &str, arguments: &[FormatArg]) -> Self {
-        let formatted =
-            SqlError::new_f(self.protocol_code(), format, self.redact_arg_pos, arguments);
-        self.generate(formatted.message)
+        if std::ptr::eq(format, self.text.template.as_ref()) {
+            return self.fast_gen_by_args(arguments);
+        }
+        let text = Arc::new(ErrorText {
+            rfc_code: self.text.rfc_code.clone(),
+            template: Cow::Owned(format.to_owned()),
+        });
+        self.format_with_text(text, arguments)
+    }
+
+    fn format_with_text(&self, text: Arc<ErrorText>, arguments: &[FormatArg]) -> Self {
+        // Go retains the template independently of the latest arguments. A
+        // later FastGenByArgs with no arguments exposes the original text.
+        let rendered = if arguments.is_empty() {
+            None
+        } else {
+            Some(Arc::new(format_template(
+                &text.template,
+                self.redact_arg_pos,
+                arguments,
+            )))
+        };
+        Self {
+            identity: self.identity,
+            text,
+            rendered,
+            redact_arg_pos: self.redact_arg_pos,
+            stack: None,
+            cause: self.cause.clone(),
+        }
     }
 
     /// Returns the stable class/code identity.
@@ -232,16 +252,16 @@ impl TerrorError {
 
     /// Returns the generated message without the RFC prefix.
     pub fn message(&self) -> &str {
-        &self.message
+        self.rendered.as_deref().map_or(&self.text.template, String::as_str)
     }
 
     /// Returns the source RFC identity text.
     pub fn rfc_code(&self) -> &str {
-        &self.rfc_code
+        &self.text.rfc_code
     }
 
     /// Returns the captured Rust backtrace for a stack-generating operation.
-    pub fn stack(&self) -> Option<&Backtrace> {
+    pub fn stack(&self) -> Option<&StackTrace> {
         self.stack.as_deref()
     }
 
@@ -250,16 +270,32 @@ impl TerrorError {
         other
             .map(root_cause)
             .and_then(|other| other.downcast_ref::<Self>())
-            .is_some_and(|other| self.id() == other.id())
+            .is_some_and(|other| self == other)
     }
 
     /// Source `ToSQLError`. Synthesized/unregistered identities deliberately
     /// use `ErrUnknown`, matching `getMySQLErrorCode` fallback behavior.
     pub fn to_sql_error(&self) -> SqlError {
+        self.sql_error_with_message(self.message().to_owned())
+    }
+
+    fn into_sql_error(self) -> SqlError {
+        let mut error = self.sql_error_with_message(String::new());
+        error.message = match self.rendered {
+            Some(message) => Arc::unwrap_or_clone(message),
+            None => match Arc::try_unwrap(self.text) {
+                Ok(text) => text.template.into_owned(),
+                Err(text) => text.template.to_string(),
+            },
+        };
+        error
+    }
+
+    fn sql_error_with_message(&self, message: String) -> SqlError {
         let code = self.protocol_code();
         SqlError {
             code,
-            message: self.message.to_string(),
+            message,
             state: mysql_state(code),
             identity: Some(self.identity),
         }
@@ -279,30 +315,49 @@ impl TerrorError {
     /// Source `ID` (and `RFCCode`): the RFC code text, or the code when the
     /// error has none.
     pub fn id(&self) -> Cow<'_, str> {
-        if self.rfc_code.is_empty() {
+        if self.rfc_code().is_empty() {
             Cow::Owned(self.code().value().to_string())
         } else {
-            Cow::Borrowed(&self.rfc_code)
+            Cow::Borrowed(self.rfc_code())
         }
     }
 }
 
 impl PartialEq for TerrorError {
     fn eq(&self, other: &Self) -> bool {
-        self.id() == other.id()
+        match (self.rfc_code().is_empty(), other.rfc_code().is_empty()) {
+            (false, false) => {
+                std::ptr::eq(self.rfc_code(), other.rfc_code()) || self.rfc_code() == other.rfc_code()
+            }
+            (true, true) => self.code() == other.code(),
+            (true, false) => itoa::Buffer::new().format(self.code().value()) == other.rfc_code(),
+            (false, true) => self.rfc_code() == itoa::Buffer::new().format(other.code().value()),
+        }
     }
 }
 
 impl Eq for TerrorError {}
 
+impl fmt::Debug for TerrorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TerrorError")
+            .field("identity", &self.identity)
+            .field("rfc_code", &self.rfc_code())
+            .field("message", &self.message())
+            .field("redact_arg_pos", &self.redact_arg_pos)
+            .field("stack", &self.stack)
+            .field("cause", &self.cause)
+            .finish()
+    }
+}
+
 impl fmt::Display for TerrorError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let identity = if self.rfc_code.is_empty() {
-            self.code().value().to_string()
+        if self.rfc_code().is_empty() {
+            write!(formatter, "[{}]{}", self.code().value(), self.message())?;
         } else {
-            self.rfc_code.to_string()
-        };
-        write!(formatter, "[{identity}]{}", self.message)?;
+            write!(formatter, "[{}]{}", self.rfc_code(), self.message())?;
+        }
         if let Some(cause) = &self.cause {
             write!(formatter, ": {cause}")?;
         }
@@ -346,25 +401,36 @@ pub fn annotate(err: Arc<dyn Error + Send + Sync>, message: impl Into<String>) -
 /// Source `errors.GetErrStackMsg`: the messages along the error chain
 /// without their error codes, joined by ": ".
 pub fn get_err_stack_msg(err: Option<&(dyn Error + 'static)>) -> String {
-    let Some(err) = err else {
-        return String::new();
-    };
-    // Go's `messenger`s: `*Error` and `withMessage`.
-    let msg = if let Some(t_err) = err.downcast_ref::<TerrorError>() {
-        t_err.message()
-    } else if let Some(with_message) = err.downcast_ref::<WithMessage>() {
-        &with_message.msg
-    } else {
-        return err.to_string();
-    };
-    let cause_msg = get_err_stack_msg(err.source());
-    if msg.is_empty() {
-        cause_msg
-    } else if cause_msg.is_empty() {
-        msg.to_owned()
-    } else {
-        format!("{msg}: {cause_msg}")
+    fn append(output: &mut String, message: &str) {
+        if message.is_empty() {
+            return;
+        }
+        if !output.is_empty() {
+            output.push_str(": ");
+        }
+        output.push_str(message);
     }
+
+    let mut output = String::new();
+    let mut current = err;
+    while let Some(error) = current {
+        // Go recurses only through errors that expose a message.
+        let message = if let Some(terror) = error.downcast_ref::<TerrorError>() {
+            terror.message()
+        } else if let Some(context) = error.downcast_ref::<WithMessage>() {
+            &context.msg
+        } else {
+            let message = error.to_string();
+            if output.is_empty() {
+                return message;
+            }
+            append(&mut output, &message);
+            break;
+        };
+        append(&mut output, message);
+        current = error.source();
+    }
+    output
 }
 
 #[derive(Serialize)]
@@ -423,14 +489,12 @@ impl<'de> Deserialize<'de> for TerrorError {
             rfc_code
         };
         let class = class_for_rfc_code(&rfc_code).unwrap_or_else(|| TerrorClass::from_value(class));
-        Ok(Self {
-            identity: TerrorIdentity::new(class, TerrorCode::new(code)),
-            rfc_code: Cow::Owned(rfc_code),
-            message: Cow::Owned(compatible.message.unwrap_or_default()),
-            redact_arg_pos: &[],
-            stack: None,
-            cause: None,
-        })
+        Ok(Self::prototype(
+            TerrorIdentity::new(class, TerrorCode::new(code)),
+            rfc_code,
+            Cow::Owned(compatible.message.unwrap_or_default()),
+            &[],
+        ))
     }
 }
 
@@ -495,27 +559,8 @@ pub static ERR_RESULT_UNDETERMINED: LazyLock<TerrorError> = LazyLock::new(|| {
     )
 });
 
-/// Source `ErrorEqual`, including root-cause traversal and RFC identity rules.
-pub fn terror_error_equal(
-    left: Option<&(dyn Error + 'static)>,
-    right: Option<&(dyn Error + 'static)>,
-) -> bool {
-    let (Some(left), Some(right)) = (left, right) else {
-        return left.is_none() && right.is_none();
-    };
-    let left = root_cause(left);
-    let right = root_cause(right);
-    if std::ptr::eq(left, right) {
-        return true;
-    }
-    match (
-        left.downcast_ref::<TerrorError>(),
-        right.downcast_ref::<TerrorError>(),
-    ) {
-        (Some(left), Some(right)) => left.id() == right.id(),
-        _ => left.to_string() == right.to_string(),
-    }
-}
+/// Alias for the source `ErrorEqual` entry point.
+pub use error_equal as terror_error_equal;
 
 /// Source `GetErrClass`, resolved through the registered RFC class prefix.
 pub fn get_error_class(error: &TerrorError) -> Option<TerrorClass> {
@@ -528,14 +573,14 @@ where
     E: fmt::Display,
 {
     if let Err(error) = function() {
-        tracing::error!(error = %error, stack = %Backtrace::force_capture(), "function call errored");
+        tracing::error!(error = %error, stack = %StackTrace::capture(), "function call errored");
     }
 }
 
 /// Source `Log`: log a present error with a stack and ignore `None`.
 pub fn log(error: Option<&(dyn Error + 'static)>) {
     if let Some(error) = error {
-        tracing::error!(error = %error, stack = %Backtrace::force_capture(), "encountered error");
+        tracing::error!(error = %error, stack = %StackTrace::capture(), "encountered error");
     }
 }
 
@@ -550,7 +595,7 @@ pub fn must_nil(
     for close in cleanup {
         close();
     }
-    tracing::error!(error = %error, stack = %Backtrace::force_capture(), "unexpected error");
+    tracing::error!(error = %error, stack = %StackTrace::capture(), "unexpected error");
     process::exit(1);
 }
 
@@ -593,6 +638,163 @@ mod registered_std_tests {
         assert_eq!(nulls.code().value(), 0);
         assert_eq!(nulls.message(), "");
         assert_eq!(nulls.rfc_code(), "");
+    }
+}
+
+/// Source `ErrorEqual`: the two errors' causes are the same error, two
+/// terrors with one RFC code, or other errors with one message.
+pub fn error_equal(err1: Option<&(dyn Error + 'static)>, err2: Option<&(dyn Error + 'static)>) -> bool {
+    let (Some(left), Some(right)) = (err1, err2) else {
+        return err1.is_none() && err2.is_none();
+    };
+    let left = root_cause(left);
+    let right = root_cause(right);
+    if std::ptr::eq(left, right) {
+        return true;
+    }
+    match (left.downcast_ref::<TerrorError>(), right.downcast_ref::<TerrorError>()) {
+        (Some(left), Some(right)) => left == right,
+        _ => equal_messages(left, right),
+    }
+}
+
+// MysqlError displays its stored wire message verbatim.
+fn equal_messages(left: &(dyn Error + 'static), right: &(dyn Error + 'static)) -> bool {
+    match (left.downcast_ref::<MysqlError>(), right.downcast_ref::<MysqlError>()) {
+        (Some(left), Some(right)) => left.message == right.message,
+        (Some(left), None) => displays_message(right, left.message.as_bytes()),
+        (None, Some(right)) => displays_message(left, right.message.as_bytes()),
+        (None, None) => {
+            struct Message(smallvec::SmallVec<[u8; 64]>);
+            impl fmt::Write for Message {
+                fn write_str(&mut self, piece: &str) -> fmt::Result {
+                    self.0.extend_from_slice(piece.as_bytes());
+                    Ok(())
+                }
+            }
+            let mut message = Message(smallvec::SmallVec::new());
+            fmt::write(&mut message, format_args!("{left}")).expect("error failed to render");
+            displays_message(right, &message.0)
+        }
+    }
+}
+
+fn displays_message(error: &dyn Error, message: &[u8]) -> bool {
+    struct Compare<'a>(Option<&'a [u8]>);
+    impl fmt::Write for Compare<'_> {
+        fn write_str(&mut self, piece: &str) -> fmt::Result {
+            self.0 = self.0.and_then(|rest| rest.strip_prefix(piece.as_bytes()));
+            Ok(())
+        }
+    }
+    let mut compare = Compare(Some(message));
+    fmt::write(&mut compare, format_args!("{error}")).expect("error failed to render");
+    compare.0 == Some(&[])
+}
+
+/// Source `ErrorNotEqual`.
+pub fn error_not_equal(err1: Option<&(dyn Error + 'static)>, err2: Option<&(dyn Error + 'static)>) -> bool {
+    !error_equal(err1, err2)
+}
+
+#[cfg(test)]
+mod error_equal_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct TestError;
+    impl fmt::Display for TestError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("test error")
+        }
+    }
+    impl Error for TestError {}
+
+    #[test]
+    fn fast_gen_preserves_the_template_for_new_arguments() {
+        let proto = TerrorError::compatible(TerrorCode::new(42), "unused");
+        assert_eq!(proto.fast_gen("100%% (%d)", &[]).message(), "100%% (%d)");
+        let first = proto.fast_gen("item=%d", &[7.into()]);
+        assert_eq!(first.message(), "item=7");
+        let wrapped = first.wrap(Arc::new(TestError));
+        assert_eq!(wrapped.fast_gen_by_args(&[]).message(), "item=%d");
+        assert_eq!(wrapped.fast_gen_by_args(&[8.into()]).message(), "item=8");
+        assert_eq!(first.message(), "item=7");
+        let traced = wrapped.gen_with_stack_by_args(&[9.into()]);
+        assert_eq!(traced.message(), "item=9");
+        assert!(traced.stack().is_some());
+        assert_eq!(traced.fast_gen_by_args(&[]).message(), "item=%d");
+    }
+
+    #[test]
+    fn normalize_retains_an_owned_rfc_code() {
+        for spare_capacity in [0, 128] {
+            let mut code = "BR:Backup:雲".repeat(8);
+            code.reserve_exact(spare_capacity);
+            let original = code.as_ptr();
+            let error = TerrorError::normalize("one", code, TerrorCode::new(123));
+            assert_eq!(error.rfc_code().as_ptr(), original);
+            let other = error.fast_gen("two", &[]);
+            drop(error);
+            assert_eq!(other.rfc_code().as_ptr(), original);
+            assert_eq!(other.rfc_code(), "BR:Backup:雲".repeat(8));
+        }
+    }
+
+    #[test]
+    fn compare_numeric_ids_like_go_rfc_code() {
+        let numeric = TerrorError::compatible(TerrorCode::new(-123), "first");
+        let different = TerrorError::compatible(TerrorCode::new(-124), "first");
+        let text = TerrorError::normalize("second", "-123", TerrorCode::new(1));
+        let padded = TerrorError::normalize("second", "-0123", TerrorCode::new(-123));
+        for compare in [error_equal, terror_error_equal] {
+            assert!(!compare(Some(&numeric), Some(&different)));
+            assert!(compare(Some(&numeric), Some(&text)));
+            assert!(compare(Some(&text), Some(&numeric)));
+            assert!(!compare(Some(&numeric), Some(&padded)));
+        }
+    }
+
+    #[test]
+    fn compare_errors_of_distinct_types_at_the_same_address() {
+        #[derive(Debug)]
+        #[repr(transparent)]
+        struct Outer(std::io::Error);
+        impl fmt::Display for Outer {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("outer")
+            }
+        }
+        impl Error for Outer {}
+
+        let outer = Outer(std::io::Error::other("inner"));
+        assert!(std::ptr::addr_eq(&outer, &outer.0));
+        assert!(error_not_equal(Some(&outer), Some(&outer.0)));
+    }
+
+    /// Go `TestErrorEqual`'s `ErrorEqual` assertions (its `errors.Trace`
+    /// lines test pingcap/errors, which has no Rust port: Rust errors
+    /// propagate with `?`).
+    #[test]
+    fn test_error_equal() {
+        let e1 = TestError;
+        let e2 = annotate(Arc::new(TestError), "annotated");
+        let e4 = TestError;
+        assert!(error_equal(Some(&e1), Some(&e2)));
+        assert!(error_equal(Some(&e1), Some(&e4)));
+
+        assert!(error_equal(None, None));
+        assert!(error_not_equal(Some(&e1), None));
+        let code1 = TerrorCode::new(9001);
+        let code2 = TerrorCode::new(9002);
+        let te1 = TerrorError::synthesize(TerrorClass::Parser, code1, "abc");
+        let te3 = TerrorError::synthesize(TerrorClass::Kv, code1, "abc");
+        let te4 = TerrorError::synthesize(TerrorClass::Kv, code2, "abc");
+        assert!(!error_equal(Some(&te1), Some(&te3)));
+        assert!(!error_equal(Some(&te3), Some(&te4)));
+        // Two terrors with one RFC code are equal whatever their messages.
+        let te5 = TerrorError::synthesize(TerrorClass::Kv, code1, "other");
+        assert!(error_equal(Some(&te3), Some(&te5)));
     }
 }
 

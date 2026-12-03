@@ -23,6 +23,10 @@
 //! (`session_variables`, `events_statements_summary_by_digest`, ...) get
 //! their rows per statement, as the `information_schema` tables do.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod tables;
 
 use tidb_infoschema::SessionExtendedInfoSchema;

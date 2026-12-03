@@ -7,5 +7,13 @@ license.workspace = true
 repository.workspace = true
 description = "Go strconv.IsPrint and strconv.Quote, for TiDB's %q compatibility formatting (Rust rewrite)."
 
+[dependencies]
+simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
+utf8_iter = "1"
+memchr = "2"
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

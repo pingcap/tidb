@@ -15,4 +15,7 @@
 //! Aggregated source-derived owner package tests.
 
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 mod manager_source;

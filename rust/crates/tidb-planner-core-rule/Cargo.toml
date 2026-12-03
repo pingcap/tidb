@@ -11,6 +11,7 @@ description = "TiDB pkg/planner/core/rule (Rust)."
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation" }
@@ -40,6 +41,7 @@ tidb-table = { path = "../tidb-table" }
 tidb-context = { path = "../tidb-context" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-planner-core-cost = { path = "../tidb-planner-core-cost" }
 tidb-plannererrors = { path = "../tidb-plannererrors" }

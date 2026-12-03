@@ -28,6 +28,10 @@
 //! caller marshals or unmarshals them with `encoding/json`, which is what the
 //! typed helpers ([`command::trigger_new_ttl_job`]) do.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod command;
 pub use tidb_gocontext as context;
 pub mod notification;

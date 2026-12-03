@@ -37,7 +37,7 @@
 //! plan. The validator is [`tidb_infoschema_isvalidator`]; the node's reload
 //! pass renews its lease on every pass and records each diff's changed
 //! tables, and the transaction tier asks it at commit
-//! (`tidb_txnkv::transaction::SchemaLeaseChecker`).
+//! (`tidb_kv::transaction::SchemaLeaseChecker`).
 //!
 //! # Watch-triggered reload
 //!
@@ -115,10 +115,11 @@ pub type SchemaBuilder = Box<
 pub struct InfoCache {
     /// Go `Loader.crossKS`: historical reads use the same isolated loader.
     cross_ks: bool,
-    published: RwLock<Arc<SessionExtendedInfoSchema>>,
+    // Publishers hold the historical cache lock across admission and publication.
+    published: arc_swap::ArcSwap<SessionExtendedInfoSchema>,
     historical: Mutex<tidb_infoschema::cache::InfoCache>,
     capacity: AtomicUsize,
-    gc_store: RwLock<Option<Arc<dyn tidb_txnkv::kv_storage::Storage>>>,
+    gc_store: RwLock<Option<Arc<dyn tidb_kv::kv_storage::Storage>>>,
     gc_check: Mutex<(i64, std::time::Instant)>,
     /// Go `Data.recentMinTS`.
     pub data: Arc<tidb_infoschema::infoschema_v2::Data>,
@@ -154,7 +155,7 @@ impl InfoCache {
         historical.insert(built.clone(), built.schema_commit_ts());
         Self {
             cross_ks: false,
-            published: RwLock::new(Arc::clone(&built)),
+            published: arc_swap::ArcSwap::new(Arc::clone(&built)),
             historical: Mutex::new(historical),
             capacity: AtomicUsize::new(16),
             gc_store: RwLock::new(None),
@@ -178,7 +179,7 @@ impl InfoCache {
     pub fn is_cross_ks(&self) -> bool { self.cross_ks }
 
     /// Go `NewCache(store)`: install the store used to compact V2 btrees.
-    pub fn install_gc_store(&self, store: Arc<dyn tidb_txnkv::kv_storage::Storage>) {
+    pub fn install_gc_store(&self, store: Arc<dyn tidb_kv::kv_storage::Storage>) {
         *self.gc_store.write().unwrap() = Some(store);
     }
 
@@ -191,7 +192,9 @@ impl InfoCache {
         let Some(store) = self.gc_store.read().unwrap().clone() else { return; };
         let data = self.data.clone();
         let _ = std::thread::Builder::new().name("infoschema-gc".into()).spawn(move || {
-            if let Ok(Some(oldest)) = store.oldest_schema_version() { data.gc_old_version(oldest); }
+            // Go `InfoCache.gcOldVersion`: only a `helper.Storage` store.
+            let Some(helper) = store.as_helper_storage() else { return; };
+            if let Ok(oldest) = tidb_meta::transaction::get_oldest_schema_version(helper) { data.gc_old_version(oldest); }
         });
     }
 
@@ -205,7 +208,7 @@ impl InfoCache {
     /// when no DDL changed its schema version.
     pub fn refresh_snapshot_ts(&self, ts: u64) {
         let mut versions = self.historical.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut published = self.published.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let published = self.published.load();
         if !published.is_v2() { return; }
         let size = tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire);
         if size > 0 && self.data.cache_capacity() != size { self.data.set_cache_capacity(size); }
@@ -213,21 +216,26 @@ impl InfoCache {
         schema.set_schema_ts(ts);
         let schema = Arc::new(schema);
         versions.insert(schema.clone(), schema.schema_commit_ts());
-        *published = schema;
+        self.published.store(schema);
     }
 
     /// Go `InfoCache.GetBySnapshotTS`.
     pub fn get_by_snapshot_ts(&self, ts: u64) -> Option<Arc<SessionExtendedInfoSchema>> {
-        self.historical.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_by_snapshot_ts(ts).map(|schema| {
-            if schema.is_v2() {
-                let mut reader = (*schema).clone();
-                reader.set_schema_ts(ts);
-                Arc::new(reader)
-            } else { schema }
-        })
+        let schema = self
+            .historical
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_by_snapshot_ts(ts)?;
+        if schema.is_v2() {
+            let mut reader = (*schema).clone();
+            reader.set_schema_ts(ts);
+            Some(Arc::new(reader))
+        } else {
+            Some(schema)
+        }
     }
 
-    /// Go `InfoCache.InsertEmptySchemaVersion`.
+    /// An adapter over the historical cache's `insert_empty_schema_version`.
     pub fn insert_empty_schema_version(&self, version: i64) {
         self.historical.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_empty_schema_version(version);
     }
@@ -281,15 +289,13 @@ impl InfoCache {
         for built in versions.values_mut() {
             *built = self.build(built.metadata_copy(), None);
         }
-        let mut published = self
-            .published
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let published = self.published.load();
         let version = published.schema_meta_version();
-        *published = match versions.get(&version) {
+        let built = match versions.get(&version) {
             Some(built) => Arc::clone(built),
             None => self.build(published.metadata_copy(), None),
         };
+        self.published.store(built);
     }
 
     /// Serializes one reload (load, validator update, publication), as Go's
@@ -306,13 +312,15 @@ impl InfoCache {
         self.capacity.load(Ordering::Relaxed)
     }
 
-    /// Go `InfoCache.GetLatest`: the `InfoSchema` in force now. A poisoned
-    /// lock still yields the value: a panicking publisher cannot leave the
-    /// node unable to answer queries.
+    /// Go `InfoCache.GetLatest`: the `InfoSchema` in force now.
     #[must_use]
     pub fn get_latest(&self) -> Arc<SessionExtendedInfoSchema> {
-        let schema = self.published.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if schema.is_v2() { Arc::new((**schema).clone()) } else { Arc::clone(&schema) }
+        let schema = self.published.load();
+        if schema.is_v2() {
+            Arc::new((**schema).clone())
+        } else {
+            arc_swap::Guard::into_inner(schema)
+        }
     }
 
     /// Go `Loader.LoadWithTS(ts, isSnapshot)`: the schema at the snapshot's
@@ -331,7 +339,7 @@ impl InfoCache {
         if schema_ts == 0 && version > 0 {
             let store = self.gc_store.read().unwrap().clone();
             if let Some(store) = store {
-                schema_ts = store.mvcc_commit_ts(&tidb_meta::key::schema_diff_kv_key(version), start_ts).unwrap_or(0);
+                schema_ts = tidb_meta::transaction::get_schema_diff_commit_ts(&*store, version, start_ts).unwrap_or(0);
             }
         }
         let found = {
@@ -439,7 +447,7 @@ impl InfoCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(row_ids);
     }
 
-    /// Go `InfoCache.GetLatest` as the loader's diff base: a worker can
+    /// The historical cache's `get_latest` as the loader's diff base: a worker can
     /// cache a newer image before the domain publishes it to sessions.
     fn latest_cached(&self) -> Arc<SessionExtendedInfoSchema> {
         let latest = self
@@ -508,6 +516,14 @@ impl InfoCache {
             }
         }
         let reloaded = if changed {
+            if let Some(row_ids) = self
+                .row_ids
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_deref()
+            {
+                row_ids.rebuild_all_allocators();
+            }
             let mut catalog = crate::catalog_reload::load_info_schema_for_mode(snapshot, use_v2)?;
             catalog.set_schema_meta_version(version);
             ReloadedCatalog::Full {
@@ -556,7 +572,7 @@ impl InfoCache {
         Ok(reloaded)
     }
 
-    /// Go `InfoCache.Upsert(is, schemaTS)`: the cache holds `schema` alone and
+    /// The historical cache's `upsert(is, schemaTS)`, then publication: the cache holds `schema` alone and
     /// `GetLatest` answers it, older than what was published or not. ([`Self::upsert`]
     /// is Go's `Insert` followed by the syncer's publication.)
     pub fn upsert_replacing(&self, schema: Arc<SessionExtendedInfoSchema>, schema_ts: u64) {
@@ -569,10 +585,10 @@ impl InfoCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         versions.upsert(Arc::clone(&schema), schema_ts);
-        *self.published.write().unwrap_or_else(std::sync::PoisonError::into_inner) = schema;
+        self.published.store(schema);
     }
 
-    /// Go `InfoCache.Upsert`: admits `catalog` and publishes it unless a newer
+    /// The historical cache's `upsert`, then publication: admits `catalog` and publishes it unless a newer
     /// schema version is already published; returns whether it was published.
     ///
     /// Go's cache keeps schemas ordered by version and
@@ -596,9 +612,8 @@ impl InfoCache {
             .unwrap_or_else(|| self.build(catalog, Some(&self.get_latest())));
         let version = built.schema_meta_version();
         self.check_old_versions(version);
-        // Publication and retained-version admission share the same lock order
-        // as historical lookup, and holding the cache lock across the version
-        // comparison serializes concurrent publishers.
+        // Keep admission, the version check and publication under one lock
+        // so concurrent publishers preserve version order.
         let mut versions = self
             .historical
             .lock()
@@ -606,19 +621,16 @@ impl InfoCache {
         for &empty in built.empty_schema_versions() { versions.insert_empty_schema_version(empty); }
         versions.insert(Arc::clone(&built), built.schema_commit_ts());
         versions.resize(self.capacity.load(Ordering::Relaxed));
-        let mut guard = match self.published.write() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if version < guard.schema_meta_version() {
+        let current = self.published.load();
+        if version < current.schema_meta_version() {
             return false;
         }
-        if guard.is_v2() != built.is_v2() {
+        if current.is_v2() != built.is_v2() {
             versions.upsert(Arc::clone(&built), built.schema_commit_ts());
         } else {
             versions.insert(Arc::clone(&built), built.schema_commit_ts());
         }
-        *guard = built;
+        self.published.store(built);
         true
     }
 }
@@ -808,7 +820,6 @@ impl Syncer {
                     }
                     // Go `SyncLoop`: `failpoint.Inject("disableOnTickReload",
                     // func() { failpoint.Continue() })` on the ticker arm.
-                    #[cfg(feature = "failpoints")]
                     if !nudged
                         && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/issyncer/disableOnTickReload")
                             .is_some()
@@ -893,7 +904,6 @@ fn run_one_pass(
     // a log, and the live proof would be asserting nothing.
     let trigger = if nudged { "watch" } else { "tick" };
     // Go `Syncer.Reload`'s `ErrorMockReloadFailed`, before its lock.
-    #[cfg(feature = "failpoints")]
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed")
         .is_some_and(|val| val.bool())
     {

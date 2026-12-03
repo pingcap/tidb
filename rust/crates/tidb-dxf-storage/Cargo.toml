@@ -35,7 +35,10 @@ tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-stringutil = { path = "../tidb-stringutil" }
 tidb-syssession = { path = "../tidb-syssession" }
 tidb-terror = { path = "../tidb-terror" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-vardef = { path = "../tidb-vardef" }
 tikv-client.workspace = true
 tracing = "0.1"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

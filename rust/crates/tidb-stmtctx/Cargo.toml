@@ -13,3 +13,6 @@ tidb-ast = { path = "../tidb-ast" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

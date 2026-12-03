@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use tidb_txnkv::TraceInfo;
+use tidb_kv::TraceInfo;
 
 use super::ReadEngineGeneration;
 use crate::copr_cache::CoprCache;

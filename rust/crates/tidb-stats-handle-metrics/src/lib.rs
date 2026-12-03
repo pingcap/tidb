@@ -15,6 +15,10 @@
 //! Go `pkg/statistics/handle/metrics`: statistics-health bucket identities
 //! and the child metric handles bound to TiDB's shared metric families.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::{LazyLock, RwLock};
 
 use prometheus::{

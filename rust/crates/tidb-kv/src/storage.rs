@@ -30,10 +30,11 @@
 //! their behavior; callers must not infer an exact TiKV row count or a
 //! distributed TRUNCATE operation from the in-process implementation.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
-use tidb_txnkv::{
+use crate::{
     GetOptions, Getter, Key, KvIterator, MemStorage, Mutator, Retriever,
 };
 
@@ -79,33 +80,52 @@ pub enum StorageError {
     Sql(tidb_terror::MysqlError),
     /// Go `kv.ErrNotExist`: the key has no value.
     NotFound,
-    /// The iterator is exhausted, so it cannot advance further.
-    InvalidIterator,
-    /// The backend refused the operation and the caller cannot retry.
+    /// Go's error with no TiDB identity: its text (Go `ToSQLError` makes it
+    /// 1105 with that text).
     Backend(String),
-    /// The backend refused the operation but the statement may retry: a region
-    /// error, a stale epoch, or a resolvable lock. Never produced in-process.
-    Retryable(String),
 }
 
 impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StorageError::Sql(error) => error.fmt(f),
-            StorageError::NotFound => f.write_str("key not found"),
-            StorageError::InvalidIterator => f.write_str("iterator is exhausted"),
+            StorageError::NotFound => self.to_mysql_error().fmt(f),
             // Go passes a storage error up as it is: its text is its own.
-            StorageError::Backend(message) | StorageError::Retryable(message) => f.write_str(message),
+            StorageError::Backend(message) => f.write_str(message),
         }
     }
 }
 
 
-impl From<tidb_txnkv::MemStorageError> for StorageError {
-    fn from(error: tidb_txnkv::MemStorageError) -> Self {
+impl StorageError {
+    /// Go `ToSQLError`: an error with a TiDB identity keeps it (`kv.ErrNotExist`
+    /// is 8021); any other is 1105 with its text.
+    #[must_use]
+    pub fn to_mysql_error(&self) -> tidb_terror::MysqlError {
+        match self {
+            StorageError::Sql(error) => error.clone(),
+            StorageError::NotFound => tidb_terror::MysqlError::from_terror(&crate::ERR_NOT_EXIST),
+            StorageError::Backend(message) => tidb_terror::MysqlError::unknown(message.clone()),
+        }
+    }
+}
+
+/// client-go's scanner `Next` past its end: `errors.New("scanner iterator is
+/// invalid")` (`txnkv/txnsnapshot/scan.go`).
+#[must_use]
+pub fn scanner_iterator_invalid() -> StorageError {
+    StorageError::Backend("scanner iterator is invalid".to_owned())
+}
+
+impl From<crate::MemStorageError> for StorageError {
+    fn from(error: crate::MemStorageError) -> Self {
         match error {
-            tidb_txnkv::MemStorageError::NotFound => StorageError::NotFound,
-            tidb_txnkv::MemStorageError::InvalidIterator => StorageError::InvalidIterator,
+            crate::MemStorageError::NotFound => StorageError::NotFound,
+            // client-go's memdb iterator `Next` past its end
+            // (`internal/unionstore/art/art_iterator.go`).
+            crate::MemStorageError::InvalidIterator => {
+                StorageError::Backend("Art: iterator is finished".to_owned())
+            }
         }
     }
 }
@@ -203,10 +223,10 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     }
 
     /// Installs immutable statement policy on the native snapshot, where available.
-    fn set_snapshot_read_options(&self, _options: tidb_txnkv::SnapshotReadOptions) {}
+    fn set_snapshot_read_options(&self, _options: crate::SnapshotReadOptions) {}
 
-    /// See `ClusterSnapshot::advise_keep_for_update_ts`.
-    fn advise_keep_for_update_ts(&self, _check_ts: bool) {}
+    /// See `ClusterSnapshot::set_check_ts_in_write_stmt`.
+    fn set_check_ts_in_write_stmt(&self, _check_ts: bool) {}
 
     /// See `ClusterSnapshot::stmt_for_update_ts`.
     ///
@@ -214,6 +234,16 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     ///
     /// The fresh timestamp could not be fetched.
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
+        Ok(self.start_ts())
+    }
+
+    /// Go `TxnManager.GetStmtReadTS`: the statement's read timestamp, whose
+    /// failure to arrive (a refused activation) is the statement's error.
+    ///
+    /// # Errors
+    ///
+    /// The transaction could not be activated.
+    fn stmt_read_ts(&self) -> Result<u64, StorageError> {
         Ok(self.start_ts())
     }
 
@@ -227,6 +257,18 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// `kv.ErrNotExist`.
     fn get(&mut self, key: &Key) -> Result<Vec<u8>, StorageError>;
 
+    /// Reads one value and passes it to `consume` exactly once on success.
+    /// The backend may lend its bytes under a read guard. The consumer must
+    /// finish using them within the callback and must not reenter the backend.
+    fn with_value(
+        &mut self,
+        key: Cow<'_, [u8]>,
+        consume: &mut dyn FnMut(Cow<'_, [u8]>),
+    ) -> Result<(), StorageError> {
+        consume(Cow::Owned(self.get(&Key::from_bytes(key.into_owned()))?));
+        Ok(())
+    }
+
     /// Reads one key from the statement's OWN staged writes only -- Go
     /// `txn.GetMemBuffer().GetLocal`, the lazy insert duplicate check's read.
     /// `Ok(empty)` is a staged tombstone; [`StorageError::NotFound`] means the
@@ -237,20 +279,12 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         self.get(key)
     }
 
-    /// Marks one key an INSERT whose existence was presumed absent -- Go
-    /// `kv.SetPresumeKeyNotExists`, which turns the commit's mutation into
-    /// `Op_Insert` so prewrite rejects a key that turns out to exist. A
-    /// backend without per-key flags ignores the mark.
-    fn mark_presume_key_not_exists(&mut self, key: &Key) {
-        let _ = key;
-    }
-
-    /// Marks a presumed-absent key and retains the Go duplicate text for a
-    /// deferred prewrite assertion. Backends without a commit boundary keep
-    /// the ordinary mark only.
-    fn mark_presume_key_not_exists_with_hint(&mut self, key: &Key, value: &str, index: &str) {
-        let _ = (value, index);
-        self.mark_presume_key_not_exists(key);
+    /// Go `kv.Transaction.CacheTableInfo`: the table whose keys this write
+    /// presumes absent, so a duplicate found later (at prewrite or a lock)
+    /// is named from the key and the schema. A backend without a deferred
+    /// check has nothing to name and ignores it.
+    fn cache_table_info(&mut self, id: i64, info: &tidb_model::GoShared<tidb_model::TableInfo>) {
+        let _ = (id, info);
     }
 
     /// Attaches the transaction's staged-write log for one table write, or
@@ -293,20 +327,25 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         &mut self,
         key: Key,
         value: Vec<u8>,
-        _assertion: tidb_txnkv::AssertionOp,
+        _assertion: crate::AssertionOp,
     ) -> Result<(), StorageError> {
         self.set(key, value)
     }
 
-    /// Writes table-selected assertion and deferred uniqueness policy together.
-    /// Stores without a commit boundary already checked absence eagerly.
-    fn set_with_constraint_check(
+    /// Go `MemBuffer.SetWithFlags(key, value, flags...)` followed by the
+    /// owner's `setAssertion`. `SetPresumeKeyNotExists` makes the commit's
+    /// mutation `Op_Insert`, so prewrite rejects a key that turns out to
+    /// exist; it goes with the write, so the statement's `Cleanup` takes it
+    /// back with the write. Stores without per-key flags already checked
+    /// absence eagerly and write the value with its assertion alone.
+    fn set_with_flags(
         &mut self,
         key: Key,
         value: Vec<u8>,
-        assertion: tidb_txnkv::AssertionOp,
-        _check_in_prewrite: bool,
+        flags: &[crate::FlagsOp],
+        assertion: crate::AssertionOp,
     ) -> Result<(), StorageError> {
+        let _ = flags;
         self.set_with_assertion(key, value, assertion)
     }
 
@@ -318,7 +357,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     fn delete_with_assertion(
         &mut self,
         key: Key,
-        _assertion: tidb_txnkv::AssertionOp,
+        _assertion: crate::AssertionOp,
     ) -> Result<(), StorageError> {
         self.delete(key)
     }
@@ -385,19 +424,17 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         self.first(Some(start), Some(upper_bound))
     }
 
-    /// Go `PointGetExecutor.lockKeyIfNeeded` / `BatchPointGetExec`'s
-    /// `LockKeys` with `InitReturnValues`: a pessimistic transaction's
-    /// locking point read locks its record keys DURING execution, before it
-    /// reads them, and the read is answered from the lock responses
-    /// (`TxnCtx.SetPessimisticLockCache`). A backend whose statement takes no
-    /// pessimistic locks (the in-process store, an optimistic transaction)
-    /// answers `Ok(())` and the read proceeds unlocked. `only_if_exists` is
-    /// read committed's `lockKeyIfExists` (`LockCtx.LockOnlyIfExists`).
-    fn lock_keys_for_read(
+    /// Go `txn.LockKeys(ctx, lockCtx, keys)` from the statement's executors
+    /// (`doLockKeys`, `lockCtx` from `newLockCtx`): `SelectLockExec`'s rows,
+    /// a foreign-key check's keys, and a locking point read's record keys
+    /// (`PointGetExecutor.lockKeyIfNeeded` / `BatchPointGetExec` with
+    /// `InitReturnValues`; read committed's `LockOnlyIfExists`), whose reads
+    /// then answer from the returned values. A backend whose statement takes
+    /// no pessimistic locks (the in-process store) answers `Ok(())`.
+    fn lock_keys(
         &mut self,
+        _lock_ctx: &mut crate::LockCtx,
         _keys: &[Key],
-        _wait: tidb_txnkv::transaction::LockWaitTime,
-        _only_if_exists: bool,
     ) -> Result<(), StorageError> {
         Ok(())
     }
@@ -407,18 +444,6 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// as `Op_Lock` mutations that conflict with a concurrent write. A
     /// backend with no transaction buffer answers `Ok(())`.
     fn lock_keys_optimistically(&mut self, _keys: &[Key]) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    /// Go `doLockKeys` from `SelectLockExec.Next`: locks the record keys of
-    /// the rows the statement's plan returned, at the transaction's
-    /// for-update timestamp, without asking for their values. A backend whose
-    /// statement takes no pessimistic locks answers `Ok(())`.
-    fn do_lock_keys(
-        &mut self,
-        _keys: &[Key],
-        _wait: tidb_txnkv::transaction::LockWaitTime,
-    ) -> Result<(), StorageError> {
         Ok(())
     }
 
@@ -456,7 +481,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// Go `kv.Storage.GetClient()`: the coprocessor client this backend's
     /// requests are sent through. `None` for a backend with no coprocessor,
     /// which is the in-process engine.
-    fn client(&self) -> Option<std::sync::Arc<dyn tidb_txnkv::Client>> {
+    fn client(&self) -> Option<std::sync::Arc<dyn crate::Client>> {
         None
     }
 
@@ -478,7 +503,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
 
     /// Go `kv.Storage.GetMPPClient()`: the client a TiFlash read's MPP
     /// tasks are dispatched through. `None` for a backend with no TiFlash.
-    fn mpp_client(&self) -> Option<std::sync::Arc<dyn tidb_txnkv::MppClient>> {
+    fn mpp_client(&self) -> Option<std::sync::Arc<dyn crate::MppClient>> {
         None
     }
 
@@ -516,13 +541,17 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// into the enclosing stage.
     fn release(&mut self, _handle: StagingHandle) {}
 
+    /// Go `MemBuffer.RemoveFromBuffer(key)`: drops the key's buffered
+    /// write. A backend that stages nothing has none to drop.
+    fn remove_from_buffer(&mut self, _key: &Key) {}
+
     /// Go `MemBuffer.InspectStage(h, f)`: every key written since `handle`
     /// was opened, once, with its flags and current value (empty for a
     /// deletion). A backend that stages nothing reports nothing.
     fn inspect_stage(
         &self,
         _handle: StagingHandle,
-        _inspect: &mut dyn FnMut(&Key, tidb_txnkv::KeyFlags, &[u8]),
+        _inspect: &mut dyn FnMut(&Key, crate::KeyFlags, &[u8]),
     ) {
     }
 
@@ -601,7 +630,7 @@ impl StorageIterator for MaterializedStorageIterator {
 
     fn next(&mut self) -> Result<(), StorageError> {
         if !self.valid() {
-            return Err(StorageError::InvalidIterator);
+            return Err(scanner_iterator_invalid());
         }
         self.position += 1;
         Ok(())
@@ -612,7 +641,7 @@ impl StorageIterator for MaterializedStorageIterator {
     }
 }
 
-/// The in-process backend: a `tidb-txnkv` [`MemStorage`] behind
+/// The in-process backend: a `tidb-kv` [`MemStorage`] behind
 /// [`TableStorage`].
 ///
 /// NOT MODELLED (documented): MVCC versions, timestamps, locks, regions and
@@ -669,7 +698,7 @@ impl TableStorage for MemTableStorage {
     fn inspect_stage(
         &self,
         handle: StagingHandle,
-        inspect: &mut dyn FnMut(&Key, tidb_txnkv::KeyFlags, &[u8]),
+        inspect: &mut dyn FnMut(&Key, crate::KeyFlags, &[u8]),
     ) {
         if handle.0 == 0 || self.stages.len() < handle.0 {
             return;
@@ -684,7 +713,7 @@ impl TableStorage for MemTableStorage {
             let value = Getter::get(&mut inner, key, GetOptions::default())
                 .map(|entry| entry.value)
                 .unwrap_or_default();
-            inspect(key, tidb_txnkv::KeyFlags::default(), &value);
+            inspect(key, crate::KeyFlags::default(), &value);
         }
     }
 
@@ -703,8 +732,18 @@ impl TableStorage for MemTableStorage {
     fn get(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
         note_storage_op(|ops| ops.gets += 1);
         Getter::get(&mut self.inner, key, GetOptions::default())
-            .map(|entry| entry.value.clone())
+            .map(|entry| entry.value)
             .map_err(StorageError::from)
+    }
+
+    fn with_value(
+        &mut self,
+        key: Cow<'_, [u8]>,
+        consume: &mut dyn FnMut(Cow<'_, [u8]>),
+    ) -> Result<(), StorageError> {
+        note_storage_op(|ops| ops.gets += 1);
+        consume(Cow::Borrowed(self.inner.get_ref(&key)?));
+        Ok(())
     }
 
     fn size_bytes(&self) -> u64 {
@@ -901,6 +940,44 @@ mod tests {
     }
 
     #[test]
+    fn with_value_lends_the_in_process_buffer_and_counts_one_read() {
+        let mut store = MemTableStorage::new();
+        let key = key(b"a");
+        let bytes = vec![1, 2, 3];
+        let address = bytes.as_ptr().addr();
+        store.set(key.clone(), bytes).unwrap();
+        let (result, ops) = capture_storage_ops(|| {
+            store.with_value(Cow::Borrowed(key.as_bytes()), &mut |value| {
+                assert!(matches!(value, Cow::Borrowed(_)));
+                assert_eq!(value.as_ptr().addr(), address);
+                assert_eq!(value.as_ref(), [1, 2, 3]);
+            })
+        });
+        result.unwrap();
+        assert_eq!(ops.gets, 1);
+        store.delete(key.clone()).unwrap();
+        assert_eq!(
+            store.with_value(Cow::Borrowed(key.as_bytes()), &mut |_| {
+                panic!("missing value reached the consumer")
+            }),
+            Err(StorageError::NotFound)
+        );
+    }
+
+    /// Go `ToSQLError(kv.ErrNotExist)`: 8021 with the terror's message; an
+    /// error with no TiDB identity is 1105 with its own text.
+    #[test]
+    fn storage_errors_reach_sql_as_go_sends_them() {
+        let not_found = StorageError::NotFound.to_mysql_error();
+        assert_eq!(not_found, tidb_terror::MysqlError::from_terror(&crate::ERR_NOT_EXIST));
+        assert_eq!(not_found.code, 8021);
+        assert_eq!(StorageError::NotFound.to_string(), not_found.to_string());
+        let backend = StorageError::Backend("scanner iterator is invalid".to_owned()).to_mysql_error();
+        assert_eq!(backend.code, 1105);
+        assert_eq!(backend.to_string(), "scanner iterator is invalid");
+    }
+
+    #[test]
     fn iteration_is_half_open_and_ordered() {
         let mut store: Box<dyn TableStorage> = Box::new(MemTableStorage::new());
         for byte in *b"abcd" {
@@ -914,9 +991,12 @@ mod tests {
         }
         iterator.close();
         assert_eq!(seen, vec![b'b', b'c']);
-        // Advancing past the end reports the source iterator error.
+        // Advancing past the end reports client-go memdb's iterator error.
         let mut iterator = store.iter(Some(&key(b"z")), None).unwrap();
-        assert_eq!(iterator.next(), Err(StorageError::InvalidIterator));
+        assert_eq!(
+            iterator.next(),
+            Err(StorageError::Backend("Art: iterator is finished".to_owned()))
+        );
     }
 
     #[test]

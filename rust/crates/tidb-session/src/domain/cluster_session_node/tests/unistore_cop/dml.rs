@@ -191,3 +191,49 @@ fn write_diagnostics_batch_join_update_reports_source_row() {
     let refused = error(&mut tk, "UPDATE wr JOIN ws ON wr.id = ws.id SET wr.v = ws.id * 100 ORDER BY wr.id");
     assert_eq!((refused.code, refused.message.as_str()), (1264, "Out of range value for column 'v' at row 2"));
 }
+
+/// Go `commontest`'s `rpcCommitResult` `undeterminedResult`: the store's
+/// `UndeterminedResult` region error on the primary commit leaves the
+/// transaction's verdict unknown, which closes the connection without an
+/// ERR packet.
+#[test]
+fn an_undetermined_commit_result_closes_the_connection() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(421)).unwrap();
+    rows(&mut session, "create table test.undetermined (a int)");
+    rows(&mut session, "begin");
+    rows(&mut session, "insert into test.undetermined values (1)");
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcCommitResult",
+        r#"return("undeterminedResult")"#,
+    );
+    let error = session.node_conn().execute("commit").err().expect("the commit's verdict is unknown");
+    crate::domain::cluster_session_node::tests::node_fixture::assert_undetermined_closes_without_packet(&error);
+}
+
+/// Go `copIteratorWorker.handleTaskOnce`'s `handleTaskOnceError`: the
+/// coprocessor task fails, and so does the read.
+#[test]
+fn handle_task_once_error_fails_the_coprocessor_read() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(422)).unwrap();
+    rows(&mut session, "create table test.cop_err (a int)");
+    rows(&mut session, "insert into test.cop_err values (1), (2)");
+    let _guard =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/handleTaskOnceError", "return(true)");
+    let error: String = match session.node_conn().execute("select * from test.cop_err") {
+        Err(error) => error.to_string(),
+        Ok(mut result) => {
+            use crate::domain::resultset_source::ResultSetSource as _;
+            let source = result.source();
+            loop {
+                match source.next_batch(8) {
+                    Ok(batch) if batch.is_empty() => panic!("the read succeeded"),
+                    Ok(_) => {}
+                    Err(error) => break error.to_string(),
+                }
+            }
+        }
+    };
+    assert!(error.to_string().contains("mock handleTaskOnce error"), "{error}");
+}

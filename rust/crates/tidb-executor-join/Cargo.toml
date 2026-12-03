@@ -11,6 +11,8 @@ description = "TiDB pkg/executor/join (Rust)."
 workspace = true
 
 [dependencies]
+tidb-bitmap = { path = "../tidb-bitmap" }
+tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-cpuprofile = { path = "../tidb-cpuprofile" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-executor-internal-vecgroupchecker = { path = "../tidb-executor-internal-vecgroupchecker" }
@@ -27,6 +29,7 @@ tidb-hack = { path = "../tidb-hack" }
 tidb-serialization = { path = "../tidb-serialization" }
 tidb-spill-storage = { path = "../tidb-spill-storage" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
+tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-tracing = { path = "../tidb-tracing" }
 tidb-driver-error = { path = "../tidb-driver-error" }
@@ -35,9 +38,13 @@ tidb-chunk = { path = "../tidb-chunk" }
 tidb-codec = { path = "../tidb-codec" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
+tidb-failpoint = { path = "../tidb-failpoint" }
+tidb-go-rand = { path = "../tidb-go-rand" }
 tidb-mysql = { path = "../tidb-mysql" }
 tracing = "0.1"
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-vardef = { path = "../tidb-vardef" }

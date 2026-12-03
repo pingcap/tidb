@@ -39,6 +39,10 @@
 //! * `MemoryUsage` returns a source-shaped estimate over the Rust layout; see
 //!   [`tidb_planner_core_base`].
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod task;
 pub mod to_pb;
 pub mod enforce;
@@ -2696,7 +2700,7 @@ impl PhysicalExchangeSender {
 
 /// Go `*kv.MPPTask` as the fragments hold it: a task whose `Meta` is any
 /// `kv.MPPTaskMeta` (a store's task, or the coordinator's address).
-pub type MppTask = std::sync::Arc<tidb_txnkv::MppTask<std::sync::Arc<dyn tidb_txnkv::MppTaskLocation>>>;
+pub type MppTask = std::sync::Arc<tidb_kv::MppTask<std::sync::Arc<dyn tidb_kv::MppTaskLocation>>>;
 
 /// Go `physicalop.PhysicalExchangeReceiver` (`physical_exchange_receiver.go`):
 /// the passive side of an MPP exchange. Its sender is the sole physical child;
@@ -2872,7 +2876,7 @@ impl PhysicalTableReader {
     /// prefixes the pushed-down explain id with the session's
     /// `ChooseMppVersion()`, `mpp_version`.
     #[must_use]
-    pub fn explain_info(&self, ignore_suffix: bool, mpp_version: tidb_txnkv::MppVersion) -> String {
+    pub fn explain_info(&self, ignore_suffix: bool, mpp_version: tidb_kv::MppVersion) -> String {
         let data = format!(
             "data:{}",
             self.table_plan_explain(ignore_suffix).unwrap_or_default()
@@ -3002,7 +3006,10 @@ impl PhysicalIndexScan {
         is_double_read: bool,
         alloc_plan_column_id: &dyn Fn() -> Result<i64, PlanError>,
     ) -> Result<Vec<Column>, PlanError> {
-        let mut index_cols: Vec<Column> = Vec::with_capacity(index.columns.len() + 1);
+        // Go master f994e8da277: `IdxCols` may exceed the declared index
+        // columns when handle columns were appended (one for an int handle,
+        // possibly several for a common handle).
+        let mut index_cols: Vec<Column> = Vec::with_capacity(idx_cols.len().max(index.columns.len()) + 1);
         index_cols.extend(idx_cols.iter().cloned());
         for i in idx_cols.len()..index.columns.len() {
             if let Some(Some(column)) = idx_expr_cols.get(i) {
@@ -3021,7 +3028,12 @@ impl PhysicalIndexScan {
                 index_cols.push(column);
             }
         }
-        if table.is_common_handle {
+        // `fillIndexPath` may have appended the full common-handle suffix to
+        // `IdxCols`, in which case the columns already end with the handle;
+        // otherwise the handle segment is appended verbatim, complete even
+        // when a handle column repeats a declared index column, because the
+        // executor addresses the handle right after the declared columns.
+        if table.is_common_handle && idx_cols.len() <= index.columns.len() {
             index_cols.extend(idx_expr_cols.iter().skip(index.columns.len()).flatten().cloned());
         }
         let mut set_handle = index_cols.len() > index.columns.len();
@@ -4197,6 +4209,40 @@ impl Default for PhysicalHashAgg {
     }
 }
 
+/// Go `admitIndexJoinPropForAgg` (`base_physical_plan.go`, master
+/// 9e298833cf8): `admitIndexJoinProp` for an aggregation on the inner side
+/// of an index join. The join's other conditions in IndexJoinProp are only
+/// used to build runtime ranges (e.g. `a.c2 > t1.c2` on index(c1, c2)). A
+/// range on a column that is not a direct GROUP BY column would filter rows
+/// below the aggregation and split groups, so such conditions are dropped
+/// from the child prop. They are still evaluated by the index join above the
+/// aggregation, and equality-only access paths remain available.
+fn admit_index_join_prop_for_agg(
+    prop: &PhysicalProperty,
+    la: &tidb_planner_core_operator_logicalop::LogicalAggregation,
+) -> Option<tidb_planner_property::IndexJoinRuntimeProp> {
+    let mut child = prop.index_join_prop.clone()?;
+    if child.other_conditions.is_empty() {
+        return Some(child);
+    }
+    let group_by_cols: std::collections::HashSet<i64> = la
+        .group_by_items
+        .iter()
+        .filter_map(|item| match item {
+            tidb_expr::expression::Expression::Column(col) => Some(col.unique_id),
+            _ => None,
+        })
+        .collect();
+    let schema = la.base.base.schema();
+    child.other_conditions.retain(|cond| {
+        tidb_expr::simple_expr::extract_columns(cond).iter().all(|col| {
+            // columns from the outer side.
+            !schema.is_some_and(|schema| schema.contains(col)) || group_by_cols.contains(&col.unique_id)
+        })
+    });
+    Some(child)
+}
+
 /// Go `getHashAggs` (`physical_hash_agg.go:52`), the root/cop loop: a hash
 /// aggregate promises no order, so a required sort enumerates nothing; one
 /// candidate per task type — cop-single, cop-multi, root — each child
@@ -4297,7 +4343,8 @@ pub fn get_hash_aggs_with_mpp_options(
             expected_cnt: f64::MAX,
             cte_producer_status: prop.cte_producer_status,
             no_cop_push_down: prop.no_cop_push_down,
-            index_join_prop: prop.index_join_prop.clone(),
+            // mainly to fill indexJoinProp to childProp.
+            index_join_prop: admit_index_join_prop_for_agg(prop, agg),
             ..PhysicalProperty::default()
         };
         let stats = agg
@@ -4684,7 +4731,7 @@ pub fn get_stream_aggs(
                 expected_cnt: expected,
                 sort_items: child_sort.clone(),
                 no_cop_push_down: prop.no_cop_push_down,
-                index_join_prop: prop.index_join_prop.clone(),
+                index_join_prop: admit_index_join_prop_for_agg(prop, agg),
                 ..PhysicalProperty::default()
             };
             let stats = agg
@@ -4731,7 +4778,7 @@ pub fn get_stream_aggs(
                     sort_items: child_sort.clone(),
                     can_add_enforcer: true,
                     no_cop_push_down: prop.no_cop_push_down,
-                    index_join_prop: prop.index_join_prop.clone(),
+                    index_join_prop: admit_index_join_prop_for_agg(prop, agg),
                     ..PhysicalProperty::default()
                 };
                 let stats = agg

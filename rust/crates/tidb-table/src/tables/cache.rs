@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::{TableCommon, KvTableError};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 const CACHE_TABLE_SIZE_LIMIT: usize = 64 * (1 << 20);
 
@@ -255,7 +255,9 @@ impl CachedTable {
             let lease_time = super::state_remote::get_time_from_ts(data.lease);
             let now_time = super::state_remote::get_time_from_ts(ts);
             let distance = lease_time.saturating_sub(now_time);
-            if distance <= super::state_remote::duration_millis(lease_duration / 2) {
+            let trigger_failpoint =
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA1").is_some();
+            if distance <= super::state_remote::duration_millis(lease_duration / 2) || trigger_failpoint {
                 if let Some(handle) = self.take_state_remote_handle_no_wait() {
                     let table = std::sync::Arc::clone(self);
                     let data = std::sync::Arc::clone(&data);
@@ -387,6 +389,24 @@ impl CachedTable {
 
     /// Go `renewLease`.
     fn renew_lease(
+        &self,
+        mut handle: Box<dyn super::state_remote::StateRemote>,
+        ts: u64,
+        data: &CacheData,
+        lease_duration: std::time::Duration,
+    ) {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA2").is_some() {
+            self.put_state_remote_handle(handle);
+            TEST_MOCK_RENEW_LEASE_ABA2.recv();
+            handle = self.take_state_remote_handle();
+        }
+        self.renew_lease_with(handle, ts, data, lease_duration);
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA2").is_some() {
+            TEST_MOCK_RENEW_LEASE_ABA2.send();
+        }
+    }
+
+    fn renew_lease_with(
         &self,
         mut handle: Box<dyn super::state_remote::StateRemote>,
         ts: u64,
@@ -670,3 +690,28 @@ mod tests {
         assert!(table.check_write_size().is_err());
     }
 }
+
+/// Go `TestMockRenewLeaseABA2`: the unbuffered channel a test and the parked
+/// renewal (`mockRenewLeaseABA2`) hand each other turns on.
+pub struct TestRendezvous {
+    sender: std::sync::mpsc::SyncSender<()>,
+    receiver: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl TestRendezvous {
+    /// `ch <- struct{}{}`.
+    pub fn send(&self) {
+        let _ = self.sender.send(());
+    }
+
+    /// `<-ch`.
+    pub fn recv(&self) {
+        let _ = self.receiver.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
+    }
+}
+
+/// Go `TestMockRenewLeaseABA2`.
+pub static TEST_MOCK_RENEW_LEASE_ABA2: std::sync::LazyLock<TestRendezvous> = std::sync::LazyLock::new(|| {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+    TestRendezvous { sender, receiver: std::sync::Mutex::new(receiver) }
+});

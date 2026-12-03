@@ -1,3 +1,6 @@
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use autoid::auto_id_alloc_server::{AutoIdAlloc, AutoIdAllocServer};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6,7 +9,7 @@ use std::time::Duration;
 use tidb_autoid::auto_id_client::{AutoIdClient, AutoIdLeader};
 use tidb_autoid::cluster_auto_id::SinglePointAlloc;
 use tidb_autoid::cluster_auto_id::AutoIdServiceRpcError as Error;
-use tidb_autoid::AutoIdCall as UnaryCallContext;
+use tidb_autoid::AutoIdCall;
 use tidb_pd_client::ClusterSecurity;
 use tikv_client::proto::autoid;
 use tonic::{Request, Response, Status};
@@ -143,8 +146,8 @@ fn client(addresses: Vec<String>) -> (Arc<AutoIdClient>, Arc<Leader>) {
         leader,
     )
 }
-fn call() -> UnaryCallContext {
-    UnaryCallContext::with_timeout(Duration::from_secs(2))
+fn call() -> AutoIdCall {
+    AutoIdCall::with_timeout(Duration::from_secs(2))
 }
 
 #[test]
@@ -220,14 +223,14 @@ fn auto_id_owner_application_error_keeps_discovery_and_is_not_retried() {
 fn auto_id_owner_discovery_deadline_and_cancellation_join() {
     let (client, _) = client(vec![]);
     let alloc = SinglePointAlloc::new(client.clone(), 1, 2, false, u32::MAX);
-    let short = UnaryCallContext::with_timeout(Duration::from_millis(25));
+    let short = AutoIdCall::with_timeout(Duration::from_millis(25));
     assert!(alloc
         .alloc(&short, 1, 1, 1)
         .unwrap_err()
         .to_string()
         .contains("deadline"));
     let canceled = call();
-    canceled.cancellation().cancel();
+    canceled.cancel();
     assert!(alloc
         .alloc(&canceled, 1, 1, 1)
         .unwrap_err()
@@ -241,7 +244,7 @@ fn auto_id_owner_sql_kill_interrupts_service_discovery() {
     let (client, leader) = client(vec![]);
     let alloc = Arc::new(SinglePointAlloc::new(client, 1, 2, false, u32::MAX));
     let memory = tidb_variable::mem_quota::StatementMemory::default();
-    let call = UnaryCallContext::statement(&memory);
+    let call = AutoIdCall::statement(&memory);
     let worker = std::thread::spawn(move || alloc.alloc(&call, 1, 1, 1));
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while leader.lookups.load(Ordering::SeqCst) == 0 {

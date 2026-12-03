@@ -16,6 +16,10 @@
 //! encodes and `SET SESSION_STATES` restores, as Go's JSON, and the token a
 //! migrated session logs in with.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod sessionstates_errors;
 mod session_states;
 mod session_token;

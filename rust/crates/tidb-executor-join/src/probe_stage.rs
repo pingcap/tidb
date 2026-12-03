@@ -17,9 +17,11 @@
 //! The parent owns child Open/Close and the built table until this stage closes.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver as CompletionReceiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::Receiver as CompletionReceiver;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
+use tidb_goruntime::goroutine::GiveBack;
 use crossbeam_channel::{bounded, select_biased, Receiver, Sender, TryRecvError, TrySendError};
 use tidb_chunk::chunk::Chunk;
 
@@ -38,36 +40,28 @@ struct FetchRequest {
 }
 
 struct FetcherHandle {
-    scheduler: Arc<ProbeFetcher>,
+    /// Go `HashJoinCtx.finished`, read by the fetcher at each turn.
+    closed: Arc<AtomicBool>,
+    /// The fetcher goroutine has ended.
+    finished: Arc<AtomicBool>,
     requests: Option<Sender<FetchRequest>>,
     completion: CompletionReceiver<Option<Box<dyn Executor>>>,
 }
 
-struct FetcherState {
-    scheduled: bool,
-    closed: bool,
-    finished: bool,
-}
-
+/// Go `ProbeSideTupleFetcherBase`: the fetcher goroutine's own state. It
+/// alone calls the probe child, and its exit drops `inputs`, which is Go's
+/// `close(probeResultCh)` for every worker.
 struct ProbeFetcher {
     requests: Receiver<FetchRequest>,
-    source: Mutex<Option<Box<dyn Executor>>>,
-    // The fetcher holds its own clones of the workers' input senders for the
-    // batches it runs. Go's fetcher goroutine closes every worker's
-    // probeResultCh when it exits (hash_join_base.go
-    // handleProbeSideFetcherPanic, run on every exit via RunWithRecover); the
-    // Mutex lets `complete` drop these senders at that same point so workers
-    // see the disconnect even though the stage keeps the fetcher handle alive
-    // until the workers report Done.
-    inputs: Mutex<Vec<Sender<Chunk>>>,
+    inputs: Vec<Sender<Chunk>>,
     events: Sender<ProbeWorkerEvent>,
     close: Receiver<()>,
     killed: Receiver<()>,
     memory: StatementMemory,
     limit_fetch_size: bool,
     max_chunk_size: usize,
-    state: Mutex<FetcherState>,
-    completion: Mutex<Option<SyncSender<Option<Box<dyn Executor>>>>>,
+    closed: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
 }
 
 enum FetchResult {
@@ -75,13 +69,6 @@ enum FetchResult {
     Eof,
     Closed,
 }
-
-enum FetchBatchResult {
-    Continue,
-    Finished { notify: bool },
-}
-
-const FETCH_BATCH_SIZE: usize = 8;
 
 pub struct ProbeStage {
     events: Receiver<ProbeWorkerEvent>,
@@ -240,43 +227,39 @@ impl ProbeStage {
             return Ok(stage);
         }
 
-        // Go's startProbeFetcher owns a long-lived producer. Schedule its
-        // bounded fetch batches on the persistent execution pool rather than
-        // creating a native thread for every hash join. The completion channel
-        // returns the child after the producer has observed Close or EOF.
+        // Go `startProbeFetcher`: one goroutine runs `fetchProbeSideChunks`.
         let fetch_source = source
             .take()
             .ok_or_else(|| ExecError::internal("probe source missing for fetcher"))?;
         let (requests_tx, requests_rx) = bounded(concurrency);
-        let fetch_inputs = stage.inputs.clone();
-        let fetch_events = events_tx.clone();
-        let fetch_close = close.clone();
-        let fetch_memory = stage.memory.clone();
-        let fetch_limit = stage.limit_fetch_size;
-        let fetch_max_chunk_size = source_max_chunk_size;
         let (completion_tx, completion_rx) = std::sync::mpsc::sync_channel(1);
-        let fetcher = Arc::new(ProbeFetcher {
+        let closed = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let fetcher = ProbeFetcher {
             requests: requests_rx,
-            source: Mutex::new(Some(fetch_source)),
-            inputs: Mutex::new(fetch_inputs),
-            events: fetch_events,
-            close: fetch_close,
+            inputs: stage.inputs.clone(),
+            events: events_tx.clone(),
+            close: close.clone(),
             killed: stage.memory.sql_killer().get_kill_event_chan(),
-            memory: fetch_memory,
-            limit_fetch_size: fetch_limit,
-            max_chunk_size: fetch_max_chunk_size,
-            state: Mutex::new(FetcherState {
-                scheduled: false,
-                closed: false,
-                finished: false,
-            }),
-            completion: Mutex::new(Some(completion_tx)),
+            memory: stage.memory.clone(),
+            limit_fetch_size: stage.limit_fetch_size,
+            max_chunk_size: source_max_chunk_size,
+            closed: Arc::clone(&closed),
+            finished: Arc::clone(&finished),
+        };
+        // The fetcher's hold on the probe child: however the fetcher ends
+        // (or when its goroutine never starts), the child goes back.
+        let held = GiveBack::new(fetch_source, move |source| {
+            let _ = completion_tx.send(Some(source));
         });
         stage.fetcher = Some(FetcherHandle {
-            scheduler: fetcher,
+            closed,
+            finished,
             requests: Some(requests_tx),
             completion: completion_rx,
         });
+        tidb_goruntime::goroutine::go(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || fetcher.run(held)))
+            .map_err(|error| ExecError::internal(format!("hash join probe fetcher creation failure: {error}")))?;
         Ok(stage)
     }
 
@@ -293,7 +276,7 @@ impl ProbeStage {
         self.inputs.clear();
         if let Some(fetcher) = self.fetcher.as_mut() {
             fetcher.requests.take();
-            fetcher.scheduler.close();
+            fetcher.closed.store(true, Ordering::SeqCst);
         }
     }
 
@@ -305,7 +288,7 @@ impl ProbeStage {
         let Some(fetcher) = self.fetcher.as_ref() else {
             return Ok(false);
         };
-        if fetcher.scheduler.is_finished() {
+        if fetcher.finished.load(Ordering::SeqCst) {
             return Ok(false);
         }
         let Some(requests) = fetcher.requests.as_ref() else {
@@ -321,8 +304,7 @@ impl ProbeStage {
         if !sent {
             return Ok(false);
         }
-        fetcher.scheduler.schedule();
-        Ok(!fetcher.scheduler.is_finished())
+        Ok(!fetcher.finished.load(Ordering::SeqCst))
     }
 
     /// Go Next: reset the caller's chunk, swap a result's columns into it,
@@ -503,107 +485,52 @@ impl Drop for ProbeStage {
 }
 
 impl ProbeFetcher {
-    fn schedule(self: &Arc<Self>) {
-        let should_schedule = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.scheduled || state.finished {
-                false
-            } else {
-                state.scheduled = true;
-                true
-            }
-        };
-        if should_schedule {
-            let fetcher = Arc::clone(self);
-            tidb_goruntime::worker_pool::enqueue_public(Box::new(move || fetcher.run_batch()));
-        }
-    }
-
-    fn close(self: &Arc<Self>) {
-        {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.closed = true;
-        }
-        self.schedule();
-    }
-
-    fn is_finished(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .finished
-    }
-
-    fn run_batch(self: Arc<Self>) {
-        let Some(mut source) = self
-            .source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        else {
-            self.report_error(ExecError::internal("probe fetcher source missing"));
-            self.complete();
-            return;
-        };
-        let result = tidb_driver_error::panic_recovery::recover_worker_panic(|| self.run_batch_inner(&mut *source));
-        *self
-            .source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
+    /// Go `fetchProbeSideChunks`, run by the fetcher goroutine, with
+    /// `handleProbeSideFetcherPanic` at its exit.
+    fn run(self, mut held: GiveBack<Box<dyn Executor>>) {
+        let source = held.get_mut().as_mut();
+        let result =
+            tidb_driver_error::panic_recovery::recover_worker_panic(|| self.fetch_probe_side_chunks(source));
         match result {
-            Ok(FetchBatchResult::Continue) => self.reschedule(),
-            Ok(FetchBatchResult::Finished { notify }) => {
-                if notify {
-                    self.report_done();
-                }
-                self.complete();
-            }
-            Err(error) => {
-                self.report_error(error);
-                self.complete();
-            }
+            Ok(true) => self.report_done(),
+            Ok(false) => {}
+            Err(error) => self.report_error(error),
         }
+        self.finished.store(true, Ordering::SeqCst);
+        // Go closes every worker's probeResultCh, then the goroutine ends
+        // and the probe child is free again.
+        let Self { inputs, .. } = self;
+        drop(inputs);
+        drop(held);
     }
 
-    fn run_batch_inner(&self, source: &mut dyn Executor) -> Result<FetchBatchResult, ExecError> {
-        for _ in 0..FETCH_BATCH_SIZE {
+    /// Returns whether the probe child reached its end.
+    fn fetch_probe_side_chunks(&self, source: &mut dyn Executor) -> Result<bool, ExecError> {
+        loop {
             if self.is_closed() {
-                return Ok(FetchBatchResult::Finished { notify: false });
+                return Ok(false);
             }
-            let request = match self.requests.try_recv() {
-                Ok(request) => request,
-                Err(TryRecvError::Empty) => return Ok(FetchBatchResult::Continue),
-                Err(TryRecvError::Disconnected) => {
-                    return Ok(FetchBatchResult::Finished { notify: false })
-                }
+            let request = select_biased! {
+                recv(self.close) -> _ => return Ok(false),
+                recv(self.requests) -> request => match request {
+                    Ok(request) => request,
+                    Err(_) => return Ok(false),
+                },
             };
             match self.fetch_one(source, request)? {
                 FetchResult::Chunk { worker_id, chunk } => {
                     if !self.send_input(worker_id, chunk)? {
-                        return Ok(FetchBatchResult::Finished { notify: false });
+                        return Ok(false);
                     }
                 }
-                FetchResult::Eof => return Ok(FetchBatchResult::Finished { notify: true }),
-                FetchResult::Closed => return Ok(FetchBatchResult::Finished { notify: false }),
+                FetchResult::Eof => return Ok(true),
+                FetchResult::Closed => return Ok(false),
             }
         }
-        if self.is_closed() {
-            return Ok(FetchBatchResult::Finished { notify: false });
-        }
-        Ok(FetchBatchResult::Continue)
     }
 
     fn is_closed(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .closed
+        self.closed.load(Ordering::SeqCst)
     }
 
     fn fetch_one(
@@ -624,7 +551,10 @@ impl ProbeFetcher {
                     .chunk
                     .set_required_rows(request.required_rows as isize, self.max_chunk_size);
             }
-            source.next(&mut request.chunk)?;
+            let fetched = source.next(&mut request.chunk);
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+            fetched?;
+            crate::trigger_intest(2)?;
             self.memory.check()?;
             if self.is_closed() {
                 Ok(FetchResult::Closed)
@@ -655,17 +585,7 @@ impl ProbeFetcher {
     }
 
     fn send_input(&self, worker_id: usize, chunk: Chunk) -> Result<bool, ExecError> {
-        let input = {
-            let inputs = self
-                .inputs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            inputs.get(worker_id).cloned()
-        };
-        // `complete` dropped the senders once the source was drained; the
-        // worker finishes with its current data, so stop fetching without an
-        // error (Go's worker simply stops receiving on the closed channel).
-        let Some(input) = input else {
+        let Some(input) = self.inputs.get(worker_id) else {
             return Ok(false);
         };
         select_biased! {
@@ -679,65 +599,6 @@ impl ProbeFetcher {
             // worker report the original error instead of racing it with a
             // secondary channel-disconnection error.
             send(input, chunk) -> result => Ok(result.is_ok()),
-        }
-    }
-
-    fn reschedule(self: &Arc<Self>) {
-        let (should_schedule, should_finish) = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.scheduled = false;
-            if state.finished || state.closed {
-                (false, !state.finished)
-            } else if self.requests.is_empty() {
-                (false, false)
-            } else {
-                state.scheduled = true;
-                (true, false)
-            }
-        };
-        if should_finish {
-            self.complete();
-        } else if should_schedule {
-            let fetcher = Arc::clone(self);
-            tidb_goruntime::worker_pool::enqueue_public(Box::new(move || fetcher.run_batch()));
-        }
-    }
-
-    fn complete(&self) {
-        let source = self
-            .source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.scheduled = false;
-            state.finished = true;
-        }
-        // Go's fetcher goroutine closes every worker's probeResultCh when it
-        // exits (hash_join_base.go:88-96, run on every exit via
-        // RunWithRecover); without this the workers wait on an open channel
-        // and the stage waits for their Done events forever. The batches that
-        // race with this clear were spawned under `scheduled = true`, and
-        // `complete` only runs at their terminal point, so no later batch can
-        // observe the emptied vec.
-        self.inputs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        let completion = self
-            .completion
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(completion) = completion {
-            let _ = completion.send(source);
         }
     }
 }

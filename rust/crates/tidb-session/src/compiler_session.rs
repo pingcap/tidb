@@ -18,6 +18,19 @@
 use crate::*;
 
 impl tidb_executor::compiler::CompilerSession for Session {
+    fn prepare_stale_read(
+        &mut self,
+        statement: &tidb_ast::Stmt,
+        preprocessed: &tidb_planner::preprocess::PreprocessorReturn,
+    ) -> Result<
+        (
+            Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+            Option<SessionExtendedInfoSchema>,
+        ),
+        DriverError,
+    > {
+        Session::prepare_stale_read(self, statement, preprocessed)
+    }
 
 
     fn defer_explain_analyze_render(&mut self, write: tidb_executor::AnalyzedWrite) {

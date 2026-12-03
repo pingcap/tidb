@@ -15,14 +15,14 @@
 //! Explicit transport ownership at the `kv.Client.Send` boundary.
 //!
 //! The built request and its send binding are Go `pkg/kv`'s and live in
-//! `tidb_txnkv`; splitting one into region tasks is the coprocessor client's
+//! `tidb_kv`; splitting one into region tasks is the coprocessor client's
 //! `buildCopTasks`, which stays with the region-task builder here.
 
 use tidb_copr::region_task::build_region_tasks;
 use tidb_copr::region_task::RegionTaskEnvelope;
 use tidb_copr::region_task::RegionTaskTopology;
-use tidb_txnkv::KeyRange;
-use tidb_txnkv::{TransportRequest, TransportRequestError};
+use tidb_kv::KeyRange;
+use tidb_kv::{TransportRequest, TransportRequestError};
 
 /// Go `copr.buildCopTasks` / `SplitKeyRangesByLocations` over a built
 /// request.
@@ -77,7 +77,7 @@ impl RegionTaskRequest for TransportRequest {
         if limit > 0 {
             tasks.truncate(usize::try_from(limit).expect("positive limit fits usize"));
         }
-        Ok(tasks.into_iter().map(|task| task.ranges).collect())
+        Ok(tasks.into_iter().map(|task| task.ranges.to_ranges()).collect())
     }
 
     fn split_region_ranges(
@@ -98,7 +98,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use tidb_txnkv::TransportBinding;
+    use tidb_kv::TransportBinding;
     use crate::{CancelHandle, KvRequestBuilder, RequestType, GLOBAL_REPLICA_SCOPE};
 
     #[test]

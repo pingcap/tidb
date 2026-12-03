@@ -18,6 +18,10 @@
 //! (Go's `exprstatic`-backed contexts); the table layer never sees the
 //! session or the executor.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_datatype::ConversionFlags;
 
 mod static_mutate;
@@ -152,7 +156,7 @@ pub trait MutateContext: tidb_exprctx::Columns + Send + Sync {
     fn statement_memory(&self) -> tidb_variable::mem_quota::StatementMemory;
 
     /// The snapshot read options a read of `avg_row_bytes`-byte rows takes.
-    fn snapshot_read_options(&self, avg_row_bytes: f64) -> tidb_txnkv::SnapshotReadOptions;
+    fn snapshot_read_options(&self, avg_row_bytes: f64) -> tidb_kv::SnapshotReadOptions;
 
     /// Go's reorganization type flags.
     fn reorg_type_flags_with_sql_mode(&self) -> ConversionFlags;

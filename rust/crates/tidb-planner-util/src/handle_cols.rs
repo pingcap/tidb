@@ -403,7 +403,7 @@ impl CommonHandleCols {
         &self,
         zone: &tidb_datatype::SessionTimeZone,
         mut datum_buf: Vec<tidb_datatype::Datum>,
-    ) -> Result<tidb_txnkv::Handle, HandleColsError> {
+    ) -> Result<tidb_kv::Handle, HandleColsError> {
         let tbl_info = self.tbl_info.read();
         let idx_info = self.idx_info.read();
         let table_columns: Vec<_> = tbl_info.columns.iter_deref().collect();
@@ -416,7 +416,7 @@ impl CommonHandleCols {
             );
         }
         let handle_bytes = tidb_codec::encode_key_in_timezone(zone, &datum_buf)?;
-        Ok(tidb_txnkv::Handle::Common(tidb_txnkv::CommonHandle::new(handle_bytes)?))
+        Ok(tidb_kv::Handle::Common(tidb_kv::CommonHandle::new(handle_bytes)?))
     }
 
     fn ret_type(&self, i: usize) -> tidb_datatype::FieldType {
@@ -436,7 +436,7 @@ impl HandleCols {
         &self,
         zone: &tidb_datatype::SessionTimeZone,
         row: tidb_chunk::row::Row<'_>,
-    ) -> Result<tidb_txnkv::Handle, HandleColsError> {
+    ) -> Result<tidb_kv::Handle, HandleColsError> {
         match self {
             Self::Int(ib) => Ok(int_handle(row.get_int64(ib.col.index as usize))),
             Self::Common(cb) => {
@@ -459,7 +459,7 @@ impl HandleCols {
         &self,
         zone: &tidb_datatype::SessionTimeZone,
         row: tidb_chunk::row::Row<'_>,
-    ) -> Result<tidb_txnkv::Handle, HandleColsError> {
+    ) -> Result<tidb_kv::Handle, HandleColsError> {
         match self {
             Self::Int(_) => Ok(int_handle(row.get_int64(row.len() - 1))),
             Self::Common(cb) => {
@@ -480,7 +480,7 @@ impl HandleCols {
         &self,
         zone: &tidb_datatype::SessionTimeZone,
         row: tidb_chunk::row::Row<'_>,
-    ) -> Result<tidb_txnkv::Handle, HandleColsError> {
+    ) -> Result<tidb_kv::Handle, HandleColsError> {
         let handle = match self {
             Self::Int(_) => int_handle(row.get_int64(row.len() - 2)),
             Self::Common(cb) => {
@@ -490,7 +490,7 @@ impl HandleCols {
                 cb.build_handle_by_datums_buffer(zone, datum_buf)?
             }
         };
-        Ok(tidb_txnkv::Handle::Partition(tidb_txnkv::PartitionHandle::new(
+        Ok(tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(
             row.get_int64(row.len() - 1),
             Some(handle),
         )))
@@ -504,7 +504,7 @@ impl HandleCols {
         &self,
         zone: &tidb_datatype::SessionTimeZone,
         row: &[tidb_datatype::Datum],
-    ) -> Result<tidb_txnkv::Handle, HandleColsError> {
+    ) -> Result<tidb_kv::Handle, HandleColsError> {
         match self {
             Self::Int(ib) => Ok(int_handle(row[ib.col.index as usize].get_int64())),
             Self::Common(cb) => {
@@ -619,6 +619,6 @@ impl HandleCols {
     }
 }
 
-fn int_handle(value: i64) -> tidb_txnkv::Handle {
-    tidb_txnkv::Handle::Int(tidb_txnkv::IntHandle::new(value))
+fn int_handle(value: i64) -> tidb_kv::Handle {
+    tidb_kv::Handle::Int(tidb_kv::IntHandle::new(value))
 }

@@ -14,6 +14,9 @@
 
 //! Source-backed tests for hash-join version selection.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_executor_join_joinversion::{is_optimized_version, TIFLASH_HASH_JOIN_VERSION_DEFAULT};
 use tidb_executor_join_joinversion::HASH_JOIN_VERSION_LEGACY;
 use tidb_executor_join_joinversion::HASH_JOIN_VERSION_OPTIMIZED;

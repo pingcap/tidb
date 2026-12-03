@@ -64,6 +64,7 @@
 //! allocator wiring) are not reproduced; a declaration needing one is refused
 //! by name in [`build_table_info`], before any caller spends a timestamp.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::atomic::Ordering;
 
@@ -253,7 +254,7 @@ pub fn build_table_info_from_ast(
     // checkTableInfoValidWithStmt will do the constant fold the partition
     // expression first, then checkTableInfoValidExtra will pass the
     // tableInfo check successfully.
-    check_table_info_valid_with_stmt(context, &tb_info)?;
+    check_table_info_valid_with_stmt(context, &tb_info, &schema, &create.columns)?;
     check_table_info_valid_extra(
         &mut |warning| context.append_warning(warning),
         None,
@@ -270,9 +271,7 @@ pub fn inherit_database_placement(
     placement_policy_ref: Option<&tidb_model::GoShared<tidb_model::PolicyRefInfo>>,
 ) {
     if info.temp_table_type == tidb_model::TempTableType::NONE && info.placement_policy_ref.is_none() {
-        if let Some(reference) = placement_policy_ref {
-            info.placement_policy_ref = Some(tidb_model::GoShared::new(reference.read().clone()));
-        }
+        info.placement_policy_ref = placement_policy_ref.cloned();
     }
 }
 
@@ -352,17 +351,17 @@ fn build_table_info_with_column_types(
 
     // Go `BuildTableInfoWithStmt`: the table options' charset and collation,
     // then the database's, then the server default.
-    let default_utf8mb4_coll = context.get_default_collation_for_utf8mb4().to_owned();
+    let default_utf8mb4_coll = context.get_default_collation_for_utf8mb4();
     let (table_charset, table_collate) =
-        crate::column_types::get_charset_and_collate_in_table_option(
+        crate::column_types::get_charset_and_collate_in_table_option_ref(
             0,
             &create.table_options,
-            &default_utf8mb4_coll,
+            default_utf8mb4_coll,
         )
         .map_err(default_admission_error)?;
     let (table_charset, table_collate) = crate::column_types::resolve_charset_collation(
         &[(&table_charset, &table_collate), (db_charset, db_collate)],
-        &default_utf8mb4_coll,
+        default_utf8mb4_coll,
     )
     .map_err(default_admission_error)?;
 
@@ -466,12 +465,6 @@ fn build_table_info_with_column_types(
     } else {
         Vec::new()
     };
-    // go `BuildHiddenColumnInfo` runs per table-level index constraint: an
-    // expression key part becomes one hidden VIRTUAL generated column, so
-    // the AST of each part is captured here and synthesized once every real
-    // column exists (the hidden column's dependencies and the anonymous
-    // index's name resolve against the completed column list).
-    let mut constraint_exprs: Vec<Vec<Option<tidb_ast::Expr>>> = Vec::new();
     for constraint in &create.table_constraints {
         // Go `ast.ConstraintCheck` with the flag off — the DEFAULT — warns
         // and skips (`ddl/create_table.go:1470`), exactly like the
@@ -487,7 +480,6 @@ fn build_table_info_with_column_types(
         if let TableConstraint::ForeignKey(_) = constraint {
             continue;
         }
-        constraint_exprs.push(table_constraint_expr_parts(constraint));
         constraints.push(lower_table_constraint(constraint)?);
     }
     let out_primary_key: Option<Constraint> = constraints
@@ -507,10 +499,7 @@ fn build_table_info_with_column_types(
             &table_collate,
             context,
             enable_check_constraint,
-            GeneratedColumns::Deferred {
-                schema,
-                table: create.name.last().map_or("", String::as_str),
-            },
+            GeneratedColumns::Deferred,
         )?;
         // go `buildColumnsAndConstraints` warns `ErrWarnDeprecatedZerofill`
         // (1681) for every ZEROFILL column it builds -- and go's YEAR type
@@ -534,7 +523,6 @@ fn build_table_info_with_column_types(
         for (option, constraint) in inline {
             inline_slots.push((offset, option, constraints.len()));
             constraints.push(constraint);
-            constraint_exprs.push(Vec::new());
         }
         columns.push(info);
     }
@@ -566,9 +554,8 @@ fn build_table_info_with_column_types(
 
     // Go `setColumnFlagWithConstraint` runs in `buildColumnsAndConstraints`,
     // before `buildTableInfo` builds any hidden column, and skips every
-    // expression key part (`key.Expr != nil`): an expression index's hidden
-    // column carries no key flag. The expression parts are still unnamed
-    // here, so they match no column.
+    // expression key part (`key.Expr != nil`). Go stamps the first resolved
+    // column of an expression index after constructing the index.
     for constraint in &constraints {
         stamp_constraint_flags(&mut columns, constraint)?;
     }
@@ -583,23 +570,8 @@ fn build_table_info_with_column_types(
         create.name.last().map_or("", String::as_str),
         &mut columns,
         &mut constraints,
-        &constraint_exprs,
         context,
     )?;
-
-    let mut seen: Vec<String> = Vec::with_capacity(columns.len());
-    for column in &columns {
-        let lowercase = column.name.lowercase().to_owned();
-        if seen.contains(&lowercase) {
-            // Go `ErrDupFieldName` (1060): `Duplicate column name '%-.192s'`
-            // -- the lowercased collision is reported by its original name.
-            return Err(DdlAdmissionError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
-                    .gen_with_stack_by_args(&[column.name.original().into()]),
-            ));
-        }
-        seen.push(lowercase);
-    }
 
     let mut table = build_table(
         create,
@@ -806,11 +778,6 @@ fn build_table_info_with_column_types(
     )
     .map_err(default_admission_error)?;
     table.affinity = affinity.map(GoShared::new);
-    // Go `columnDefToCol` records each generated column's expression and
-    // dependences; `checkGeneratedColumn` (`checkTableInfoValidWithStmt`'s
-    // first step) is enforced by the same build
-    // (`generated_column::build_generated_columns*`), so it runs here.
-    check_generated_columns(create, &mut table, context)?;
     // Go `handleTableOptions` records the TTL definition;
     // `checkTableInfoValidWithStmt` validates it.
     table.ttl_info = crate::create_table_ttl_info(&create.table_options)
@@ -862,7 +829,7 @@ pub fn build_table_info_with_like(
             .map(Some)
             .collect(),
     );
-    info.name = CiString::new(table.to_owned());
+    info.name = CiString::from(table);
     info.auto_inc_id = 0;
     info.foreign_keys = tidb_model::GoSharedPointerSlice::from_handles(Vec::new());
     // Go master: a copy is a plain table -- no materialized view, log,
@@ -893,7 +860,7 @@ pub fn build_table_info_with_like(
         let mut constraint = constraint.write();
         constraint.name =
             CiString::new(format!("{}_chk_{}", tidb_hack::go_to_lower(table), offset + 1));
-        constraint.table = CiString::new(table.to_owned());
+        constraint.table = CiString::from(table);
     }
     Ok(info)
 }
@@ -927,22 +894,21 @@ pub fn set_create_table_split_policies(
 /// Go `checkTableInfoValidWithStmt` (`create_table.go:511`), run on the
 /// built `TableInfo` of a CREATE TABLE -- written out or copied by `LIKE`.
 ///
-/// Two of its steps are enforced where this port builds what they read:
-/// `checkGeneratedColumn` by [`build_table_info_with_stmt`]'s generated
-/// column build, and the partition checks (`checkPartitionDefinitionConstraints`,
-/// `rebuildStorageClassForPartitions`, `checkPartitionFuncType`,
-/// `checkPartitioningKeysConstraints`) by its partition build. A `LIKE` copy
-/// carries none of either: its statement declares no columns or partitions.
-/// Go's statement argument feeds only those two, so it is not taken here.
+/// The parsed column definitions retain the qualifiers and functions used in
+/// generated expressions. A CREATE TABLE LIKE statement has no definitions.
+/// Partition checks run while building the partition metadata.
 ///
 /// # Errors
 ///
-/// `ErrTableWithoutPrimaryKey` (3750) under `sql_require_primary_key`, or
-/// `checkTTLInfoValid`'s.
+/// A generated expression is invalid, a required primary key is absent, or
+/// the TTL definition is invalid.
 pub fn check_table_info_valid_with_stmt(
     ctx: &tidb_metabuild::Context,
     tb_info: &TableInfo,
+    schema: &str,
+    definitions: &[ColumnDef],
 ) -> Refusal<()> {
+    check_generated_columns(definitions, schema, tb_info.name.original(), ctx)?;
     // Check if table has a primary key if required.
     if ctx.primary_key_required() && tb_info.get_pk_name().original().is_empty() {
         return Err(DdlAdmissionError::from_terror(
@@ -1231,19 +1197,14 @@ pub fn check_ttl_info_valid(
     }
 }
 
-/// Go `checkTableInfoValidWithStmt` -> `checkGeneratedColumn`: once the table
-/// is built, every generated expression is resolved against ALL its declared
-/// columns -- a generated column may read a LATER ordinary one (`b int as
-/// (c+1), c int` is accepted), only an earlier generated one (3107), never an
-/// unknown name (1054), nor the AUTO_INCREMENT column unless
-/// `tidb_enable_auto_increment_in_generated` allows it (3109). The resolved
-/// text and dependences replace what `columnDefToCol` recorded.
+/// Go `checkGeneratedColumn` and `verifyColumnGeneration`.
 fn check_generated_columns(
-    create: &CreateTableStmt,
-    table: &mut TableInfo,
+    definitions: &[ColumnDef],
+    schema: &str,
+    table: &str,
     context: &tidb_metabuild::Context,
 ) -> Refusal<()> {
-    if !create.columns.iter().any(|column| {
+    if !definitions.iter().any(|column| {
         column
             .options
             .iter()
@@ -1251,43 +1212,60 @@ fn check_generated_columns(
     }) {
         return Ok(());
     }
-    // The declared columns lead `Columns` in definition order; hidden
-    // expression-index columns follow them.
-    let declared = table
-        .columns
-        .iter_deref()
-        .take(create.columns.len())
-        .collect::<Vec<_>>();
-    let names = declared
-        .iter()
-        .map(|column| column.read().name.original().to_owned())
-        .collect::<Vec<_>>();
-    let types = declared
-        .iter()
-        .map(|column| column.read().field_type.clone())
-        .collect::<Vec<_>>();
-    let built = crate::generated_column::build_generated_columns_with_like_default_escape(
-        &create.columns,
-        &names,
-        &types,
-        &context.get_expr_ctx().get_eval_ctx().time_zone(),
-        context.get_expr_ctx().get_eval_ctx().like_default_escape(),
-        context.enable_auto_increment_in_generated(),
-        context.get_expr_ctx().get_charset_info().0,
-    )
-    .map_err(generated_column_admission_error)?;
-    for (column, generated) in declared.iter().zip(built) {
-        let Some(generated) = generated else {
-            continue;
-        };
-        let mut column = column.write();
-        column.generated_expr_string = generated.expr_text;
-        column.generated_stored = generated.stored;
-        // Go `findDependedColumnNames` keys the set by `Name.L`.
-        for dependency in generated.dependencies {
-            column
-                .dependences
-                .insert(tidb_hack::go_to_lower(&dependency));
+    let mut columns = std::collections::HashMap::with_capacity(definitions.len());
+    let mut auto_increment = None;
+    for (position, def) in definitions.iter().enumerate() {
+        let name = tidb_mysql::to_lowercase_cow(&def.name);
+        for option in &def.options {
+            match option {
+                ColumnOption::Generated { expression, .. } => {
+                    crate::expression_index::check_illegal_fn_4_generated(
+                        name.as_ref(),
+                        crate::expression_index::GenType::Column,
+                        expression,
+                    )
+                    .map_err(default_admission_error)?;
+                }
+                ColumnOption::AutoIncrement => auto_increment = Some(name.clone()),
+                _ => {}
+            }
+        }
+        let (generated, dependencies) =
+            crate::generated_column::find_depended_column_names(schema, table, def)
+                .map_err(default_admission_error)?;
+        columns.insert(name, (position, generated, dependencies));
+    }
+    // Go checks auto-increment dependencies before checking declaration order.
+    if let Some(auto) = auto_increment.filter(|_| !context.enable_auto_increment_in_generated()) {
+        for (name, (_, _, dependencies)) in &columns {
+            if dependencies
+                .iter()
+                .any(|dependency| dependency == auto.as_ref())
+            {
+                return Err(DdlAdmissionError::from_terror(
+                    &tidb_dbterror::ERR_GENERATED_COLUMN_REF_AUTO_INC
+                        .gen_with_stack_by_args(&[name.as_ref().into()]),
+                ));
+            }
+        }
+    }
+    for def in definitions {
+        // Duplicate names resolve to their last definition, as in Go's map.
+        let name = tidb_mysql::to_lowercase_cow(&def.name);
+        let (position, _, dependencies) = &columns[name.as_ref()];
+        for dependency in dependencies {
+            let Some((source, generated, _)) = columns.get(dependency.as_str()) else {
+                return Err(generated_column_admission_error(
+                    tidb_table::generated_column::GeneratedDdlError::UnknownDependency(
+                        dependency.clone(),
+                    ),
+                ));
+            };
+            if *generated && source >= position {
+                return Err(generated_column_admission_error(
+                    tidb_table::generated_column::GeneratedDdlError::NonPrior,
+                ));
+            }
         }
     }
     Ok(())
@@ -1416,6 +1394,13 @@ struct Constraint {
     /// Go `Keys` as written, which a columnar index's `BuildIndexInfo`
     /// reads (Go builds no hidden column for it).
     keys: Vec<IndexPart>,
+}
+
+impl Constraint {
+    fn has_expression_index_columns(&self) -> bool {
+        !matches!(self.kind, ConstraintKind::Columnar(_))
+            && self.keys.iter().any(|part| matches!(part, IndexPart::Expr { .. }))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1964,7 +1949,7 @@ pub fn build_columnar_info_with_check(
             let part = &key_parts[0];
             Ok(ColumnarInfo {
                 full_text_info: Some(full_text_info),
-                column: CiString::new(part.name.clone()),
+                column: CiString::from(part.name.as_str()),
                 length: part.prefix_len,
                 desc: part.desc,
                 ..ColumnarInfo::default()
@@ -2127,23 +2112,6 @@ fn index_type_of(options: &IndexOptions) -> Option<IndexType> {
     })
 }
 
-/// The expression payload of each index part, position-aligned with the
-/// lowered constraint's parts: `Some` for an `IndexPart::Expr`, `None` for a
-/// named column. This is the AST go hands to `BuildHiddenColumnInfo`.
-fn table_constraint_expr_parts(constraint: &TableConstraint) -> Vec<Option<Expr>> {
-    let TableConstraint::Index(index) = constraint else {
-        return Vec::new();
-    };
-    index
-        .parts
-        .iter()
-        .map(|part| match part {
-            IndexPart::Column { .. } => None,
-            IndexPart::Expr { expr, .. } => Some(expr.clone()),
-        })
-        .collect()
-}
-
 /// go `BuildHiddenColumnInfo` (pkg/ddl/create_table.go:1590) plus
 /// `getAnonymousIndexPrefix`/`GetName4AnonymousIndex` (executor.go:4709):
 /// every expression key part of every table-level index becomes one hidden
@@ -2155,9 +2123,15 @@ fn synthesize_expression_index_columns(
     table: &str,
     columns: &mut Vec<ColumnInfo>,
     constraints: &mut [Constraint],
-    constraint_exprs: &[Vec<Option<Expr>>],
     context: &tidb_metabuild::Context,
 ) -> Refusal<()> {
+    let mut expression_indexes = constraints
+        .iter_mut()
+        .filter(|constraint| constraint.has_expression_index_columns())
+        .peekable();
+    if expression_indexes.peek().is_none() {
+        return Ok(());
+    }
     let names: Vec<String> = columns
         .iter()
         .map(|column| column.name.original().to_owned())
@@ -2165,17 +2139,13 @@ fn synthesize_expression_index_columns(
     let types: Vec<FieldType> = columns.iter().map(|c| c.field_type.clone()).collect();
     // `checkConstraintNames` has named every index, an expression index
     // included (`expression_index`, `expression_index_2`, ...).
-    for (constraint, exprs) in constraints.iter_mut().zip(constraint_exprs) {
-        // Inline constraints carry no key parts, and Go builds no hidden
-        // column for a columnar index (`constr.Tp != ast.ConstraintColumnar`).
-        if exprs.is_empty() || matches!(constraint.kind, ConstraintKind::Columnar(_)) {
-            continue;
-        }
-        if constraint.kind == ConstraintKind::PrimaryKey && exprs.iter().any(|expr| expr.is_some())
-        {
-            // Go builds each hidden column before it checks the primary key,
-            // so an expression Go refuses outright (1235) wins over 3756.
-            for expr in exprs.iter().flatten() {
+    for constraint in expression_indexes {
+        if constraint.kind == ConstraintKind::PrimaryKey {
+            // Check each expression before rejecting a functional primary key, as Go does.
+            for part in &constraint.keys {
+                let IndexPart::Expr { expr, .. } = part else {
+                    continue;
+                };
                 crate::expression_index::check_illegal_fn_4_generated(
                     "primary",
                     crate::expression_index::GenType::Index,
@@ -2190,26 +2160,11 @@ fn synthesize_expression_index_columns(
                     .gen_with_stack_by_args(&[]),
             ));
         }
-        let parts: Vec<_> = exprs
-            .iter()
-            .zip(&constraint.parts)
-            .map(|(expr, part)| match expr {
-                Some(expr) => IndexPart::Expr {
-                    expr: expr.clone(),
-                    desc: part.desc,
-                },
-                None => IndexPart::Column {
-                    name: part.name.clone(),
-                    prefix_len: None,
-                    desc: part.desc,
-                },
-            })
-            .collect();
         let hidden =
             crate::expression_index::build_hidden_columns_with_like_default_escape(
                 table,
                 &constraint.name,
-                &parts,
+                &constraint.keys,
                 &names,
                 &types,
                 &context.get_expr_ctx().get_eval_ctx().time_zone(),
@@ -2251,7 +2206,7 @@ pub fn hidden_index_column_info(
     hidden: crate::expression_index::HiddenIndexColumn,
     offset: usize,
 ) -> ColumnInfo {
-    let generated = hidden.generated;
+    let generated = hidden.generated.into_definition();
     // Go keys `Dependences` by `Name.L`.
     let mut dependences = GoStringSet::default();
     for dependency in generated.dependencies {
@@ -2394,7 +2349,7 @@ pub fn new_modified_column(
     let field_type = build_column_field_type(column, table_charset, table_collate, context)?;
     Ok(ColumnInfo {
         id: 0,
-        name: CiString::new(column.name.clone()),
+        name: CiString::from(column.name.as_str()),
         offset: 0,
         origin_default_value: GoAny::nil(),
         origin_default_value_bit: Default::default(),
@@ -2574,13 +2529,15 @@ pub fn process_modify_column_options(
 }
 
 /// Go `ProcessModifyColumnOptions`' restore flags for a generated
-/// expression: CREATE / ADD COLUMN's, keeping a table qualifier.
+/// expression: CREATE / ADD COLUMN's, schema and table qualifiers stripped
+/// (Go master f0599c2f6cc fixed a repeated `RestoreWithoutSchemaName`).
 fn modify_generated_restore_flags() -> tidb_parser_format::RestoreFlags {
     tidb_parser_format::RestoreFlags::STRING_SINGLE_QUOTES
         | tidb_parser_format::RestoreFlags::KEYWORD_LOWERCASE
         | tidb_parser_format::RestoreFlags::NAME_BACK_QUOTES
         | tidb_parser_format::RestoreFlags::SPACES_AROUND_BINARY_OPERATION
         | tidb_parser_format::RestoreFlags::WITHOUT_SCHEMA_NAME
+        | tidb_parser_format::RestoreFlags::WITHOUT_TABLE_NAME
 }
 
 /// Go `GetModifiableColumnJob`: once a MODIFY / CHANGE may change the
@@ -2854,9 +2811,13 @@ fn stamp_origin_default(
     } else {
         None
     };
-    if let Some(origin) = origin {
-        info.set_origin_default_value(ColumnDefaultValue::str(&origin))
-            .map_err(|error| DdlAdmissionError::plain(error.to_string()))?;
+    match origin {
+        Some(origin) => info
+            .set_origin_default_value(ColumnDefaultValue::str(&origin))
+            .map_err(|error| DdlAdmissionError::plain(error.to_string()))?,
+        // Go `SetOriginDefaultValue(nil)`: a MODIFY that copied the old
+        // column's origin default clears it.
+        None => info.origin_default_value = GoAny::nil(),
     }
     Ok(())
 }
@@ -2866,14 +2827,8 @@ fn stamp_origin_default(
 enum GeneratedColumns<'a> {
     /// ADD COLUMN: against the table's existing columns, now.
     Existing(&'a [ColumnInfo]),
-    /// CREATE TABLE: Go `columnDefToCol` records the expression text and
-    /// its dependences only, and `checkGeneratedColumn` resolves every
-    /// expression against the whole table once it is built. `schema` and
-    /// `table` judge a qualified column name.
-    Deferred {
-        schema: &'a str,
-        table: &'a str,
-    },
+    /// CREATE TABLE records expression text and unqualified dependencies.
+    Deferred,
 }
 
 /// Go `buildColumnAndConstraint`'s type steps for a column whose type is
@@ -2890,24 +2845,23 @@ fn built_column_field_type(
     context: &tidb_metabuild::Context,
 ) -> Refusal<FieldType> {
     let default_utf8mb4_coll = context.get_default_collation_for_utf8mb4();
-    let declared_charset = field_type.charset_name().to_owned();
-    let declared_collate = field_type.collation_name().to_owned();
-    let mut collate = declared_collate.clone();
-    if !declared_charset.is_empty() && collate.is_empty() {
-        collate = crate::column_types::get_default_collation(&declared_charset, default_utf8mb4_coll)
-            .map_err(default_admission_error)?;
-    }
-    let (charset, mut collate) = crate::column_types::resolve_charset_collation(
-        &[(&declared_charset, &collate), (table_charset, table_collate)],
+    let declared_charset = field_type.charset_name();
+    let declared_collate = field_type.collation_name();
+    let collation = if !declared_charset.is_empty() && declared_collate.is_empty() {
+        crate::column_types::get_default_collation_ref(declared_charset, default_utf8mb4_coll)
+            .map_err(default_admission_error)?
+    } else {
+        Cow::Borrowed(declared_collate)
+    };
+    let (charset, mut collate) = crate::column_types::resolve_charset_collation_ref(
+        &[(declared_charset, &collation), (table_charset, table_collate)],
         default_utf8mb4_coll,
     )
     .map_err(default_admission_error)?;
-    // Go `OverwriteCollationWithBinaryFlag`: a declared charset and collation
-    // ignore the binary flag; otherwise a binary string takes its charset's
-    // default collation.
+    // Go ignores the binary flag when both names are declared on the type.
     let ignore_binary_flag = !declared_charset.is_empty() && !declared_collate.is_empty();
     if !ignore_binary_flag && field_type.code().is_string() && field_type.has_flag(FieldTypeFlags::BINARY) {
-        if let Ok(default) = crate::column_types::get_default_collation(&charset, default_utf8mb4_coll) {
+        if let Ok(default) = crate::column_types::get_default_collation_ref(&charset, default_utf8mb4_coll) {
             collate = default;
         }
     }
@@ -2940,19 +2894,15 @@ fn build_column_field_type(
     // `OverwriteCollationWithBinaryFlag`.
     let default_utf8mb4_coll = context.get_default_collation_for_utf8mb4();
     let (chs, coll) =
-        crate::column_types::get_charset_and_collate_in_column_def(column, default_utf8mb4_coll)
+        crate::column_types::get_charset_and_collate_in_column_def_ref(column, default_utf8mb4_coll)
             .map_err(default_admission_error)?;
-    let (chs, coll) = crate::column_types::resolve_charset_collation(
+    let (charset, collate) = crate::column_types::resolve_charset_collation_ref(
         &[(&chs, &coll), (table_charset, table_collate)],
         default_utf8mb4_coll,
     )
     .map_err(default_admission_error)?;
-    let (charset, collate) = crate::column_types::overwrite_collation_with_binary_flag(
-        column,
-        chs,
-        coll,
-        default_utf8mb4_coll,
-    );
+    let collate = crate::column_types::binary_flag_collation(column, &charset, default_utf8mb4_coll)
+        .unwrap_or(collate);
 
     // `build_field_type` is what actually stamps `binary`/`binary` on a type
     // that carries no charset, so the resolved pair above is only an input.
@@ -3010,11 +2960,11 @@ fn build_column(
 ) -> Refusal<(ColumnInfo, Vec<(usize, Constraint)>)> {
     let name = &column.name;
     // Go `buildColumnAndConstraint`: the hidden handle's name is reserved.
-    let lower = tidb_hack::go_to_lower(name);
-    if lower == "_tidb_rowid" {
+    let column_name = CiString::from(name.as_str());
+    if column_name.lowercase() == "_tidb_rowid" {
         return Err(DdlAdmissionError::from_terror(
             &tidb_dbterror::ERR_WRONG_COLUMN_NAME
-                .gen_with_stack_by_args(&[lower.into()]),
+                .gen_with_stack_by_args(&[column_name.lowercase().into()]),
         ));
     }
     // A table-qualified column name (`CREATE TABLE t (t.a INT)`) was judged
@@ -3032,7 +2982,7 @@ fn build_column(
 
     let mut info = ColumnInfo {
         id: 0,
-        name: CiString::new(name.clone()),
+        name: column_name,
         offset: i64::try_from(offset).expect("a column offset fits in i64"),
         origin_default_value: GoAny::nil(),
         origin_default_value_bit: Default::default(),
@@ -3188,7 +3138,7 @@ fn build_column(
             ColumnOption::Comment(comment) => {
                 info.comment = crate::validate_comment_length(
                     comment,
-                    &lower,
+                    info.name.lowercase(),
                     crate::CommentOwner::Field,
                     context,
                 )
@@ -3198,21 +3148,17 @@ fn build_column(
                 expression, stored, ..
             } => {
                 let preceding = match generated_columns {
-                    GeneratedColumns::Deferred { schema, table, .. } => {
+                    GeneratedColumns::Deferred => {
                         info.generated_expr_string = expression
                             .restore_with_flags_and_string_charset(
                                 tidb_table::generated_column::generated_restore_flags(),
                                 context.get_expr_ctx().get_charset_info().0,
                             );
                         info.generated_stored = *stored;
-                        let (_, dependences) =
-                            crate::generated_column::find_depended_column_names(
-                                schema, table, column,
-                            )
-                            .map_err(default_admission_error)?;
-                        for dependency in dependences {
-                            info.dependences.insert(dependency);
-                        }
+                        let (_, dependencies) =
+                            crate::generated_column::find_depended_column_names("", "", column)
+                                .map_err(default_admission_error)?;
+                        info.dependences = GoStringSet::allocated(dependencies);
                         continue;
                     }
                     GeneratedColumns::Existing(preceding) => preceding,
@@ -3235,7 +3181,8 @@ fn build_column(
                     context.get_expr_ctx().get_eval_ctx().like_default_escape(),
                     context.get_expr_ctx().get_charset_info().0,
                 )
-                .map_err(generated_column_admission_error)?;
+                .map_err(generated_column_admission_error)?
+                .into_definition();
                 info.generated_expr_string = generated.expr_text;
                 info.generated_stored = generated.stored;
                 // Go `findDependedColumnNames` keys the set by `Name.L`.
@@ -3520,10 +3467,12 @@ fn process_default_value(
 
 /// Go `setColumnFlagWithConstraint`.
 fn stamp_constraint_flags(columns: &mut [ColumnInfo], constraint: &Constraint) -> Refusal<()> {
-    let find = |columns: &mut [ColumnInfo], name: &str| -> Option<usize> {
+    let find = |columns: &[ColumnInfo], name: &str| {
+        let key = tidb_mysql::to_lowercase_cow(name);
+        // Go overwrites the flag-setting map on each duplicate.
         columns
             .iter()
-            .position(|column| column.name.lowercase() == tidb_hack::go_to_lower(name))
+            .rposition(|column| column.name.lowercase() == key)
     };
     match constraint.kind {
         ConstraintKind::PrimaryKey => {
@@ -3590,10 +3539,9 @@ fn build_table(
     let table_name = create
         .name
         .last()
-        .cloned()
         .ok_or_else(|| DdlAdmissionError::plain("CREATE TABLE names no table"))?;
     let mut table = TableInfo {
-        name: CiString::new(table_name),
+        name: CiString::from(table_name.as_str()),
         charset,
         collate,
         state: SchemaState::PUBLIC,
@@ -3604,10 +3552,16 @@ fn build_table(
         table.max_column_id += 1;
         column.id = table.max_column_id;
     }
-    // Go `BuildIndexInfo`'s `allTableColumns := tblInfo.Columns`: the
-    // columns every index below is built over.
-    let all_table_columns = columns.clone();
     table.columns = columns.into();
+    // Go FindColumnInfo resolves the first column with the given lowercase name.
+    let mut columns_by_name = std::collections::HashMap::new();
+    if !constraints.is_empty() {
+        columns_by_name.reserve(table.columns.len());
+        for column in table.columns.iter_deref() {
+            let name = column.read().name.lowercase().to_owned();
+            columns_by_name.entry(name).or_insert(column);
+        }
+    }
 
     if constraints
         .iter()
@@ -3721,11 +3675,15 @@ fn build_table(
                 info.full_text_info.clone().map(GoShared::new),
             )
         });
-        let (index_columns, mv_index) = crate::index::build_index_columns(
+        let (index_columns, mv_index) = crate::index::build_index_columns_with(
             Some(context),
-            &all_table_columns,
             &parts,
             columnar_index_type,
+            |name| {
+                columns_by_name
+                    .get(tidb_mysql::to_lowercase_cow(name).as_ref())
+                    .map(GoShared::read)
+            },
         )
         .map_err(default_admission_error)?;
         table.max_index_id += 1;
@@ -3748,6 +3706,9 @@ fn build_table(
             ..IndexInfo::default()
         };
         build_index_condition(&table, &mut index, constraint.condition.as_ref(), context)?;
+        if constraint.has_expression_index_columns() {
+            crate::index::add_index_column_flag(&table, &index);
+        }
         index.comment = crate::validate_comment_length(
             &index.comment,
             index.name.original(),
@@ -4021,4 +3982,113 @@ pub fn default_ddl_statement_context() -> tidb_sessionctx::StmtContext {
         .with_strict(true)
         .with_date_modes(tidb_datatype::DateModes::TIDB_DEFAULT_SQL_MODE)
         .with_time_zone(tidb_datatype::SessionTimeZone::utc())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_column_errors_are_reported_at_statement_validation() {
+        let ctx = tidb_metabuild::Context::new_non_strict_context();
+        for (definitions, code) in [
+            ("a int, g int as (missing+1)", 1054),
+            ("a int, g int as (other.a+1)", 1103),
+            ("g int as (h+1), h int as (1)", 3107),
+            ("a int, g int as (missing+1), h int as (rand())", 3102),
+            ("a int as (b+1), A int, b int as (a+1)", 1060),
+        ] {
+            let sql = format!("create table t ({definitions})");
+            let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(&sql).unwrap() else {
+                panic!("expected DDL");
+            };
+            let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else {
+                panic!("expected CREATE TABLE");
+            };
+            let info =
+                build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", &ctx, false)
+                    .unwrap();
+            for column in info.columns.iter_deref() {
+                let column = column.read();
+                if column.is_generated() {
+                    assert!(column.dependences.is_allocated(), "{sql}");
+                }
+            }
+            let err = build_table_info_from_ast(create, "utf8mb4", "", &ctx, false).unwrap_err();
+            assert_eq!(err.code, code, "{sql}");
+        }
+    }
+
+    #[test]
+    fn expression_first_index_part_sets_hidden_column_key_flag() {
+        for (keys, flag) in [
+            ("((a+1))", FieldTypeFlags::UNIQUE_KEY),
+            ("((a+1)), b", FieldTypeFlags::MULTIPLE_KEY),
+        ] {
+            let sql = format!("create table t (a int, b int, unique key k ({keys}))");
+            let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(&sql).unwrap() else {
+                panic!("expected DDL");
+            };
+            let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else {
+                panic!("expected CREATE TABLE");
+            };
+            let ctx = tidb_metabuild::Context::new_non_strict_context();
+            let t = build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", &ctx, false)
+                .unwrap();
+            let column = t.columns.get(2).unwrap();
+            let column = column.read();
+            assert!(column.hidden);
+            assert!(column.field_type.has_flag(flag), "{sql}");
+        }
+    }
+
+    #[test]
+    fn duplicate_column_flags_and_index_offset_follow_go() {
+        let tidb_ast::Stmt::Ddl(ddl) =
+            tidb_parser::parse("create table t (aa int, Aa bigint, key k (AA))").unwrap()
+        else {
+            panic!("expected DDL");
+        };
+        let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else {
+            panic!("expected CREATE TABLE");
+        };
+        let context = tidb_metabuild::Context::new_non_strict_context();
+        let t =
+            build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", &context, false).unwrap();
+        let flags: Vec<_> = t
+            .columns
+            .iter_deref()
+            .map(|col| col.read().field_type.has_flag(FieldTypeFlags::MULTIPLE_KEY))
+            .collect();
+        assert_eq!(flags, [false, true]);
+        let key = t.indices.get(0).unwrap().read().columns.get(0).unwrap();
+        assert_eq!(key.read().offset, 0);
+        assert_eq!(key.read().name.original(), "aa");
+    }
+
+    #[test]
+    fn duplicate_column_is_reported_by_table_validation() {
+        let tidb_ast::Stmt::Ddl(ddl) =
+            tidb_parser::parse("create table orders (aa int, b int, Aa int)").unwrap()
+        else {
+            panic!("expected DDL");
+        };
+        let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else {
+            panic!("expected CREATE TABLE");
+        };
+        let context = tidb_metabuild::Context::new_non_strict_context();
+        let built =
+            build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", &context, false)
+                .unwrap();
+        let names: Vec<_> = built
+            .columns
+            .iter_deref()
+            .map(|column| column.read().name.original().to_owned())
+            .collect();
+        assert_eq!(names, ["aa", "b", "Aa"]);
+        let error = build_table_info_from_ast(create, "utf8mb4", "utf8mb4_bin", &context, false)
+            .unwrap_err();
+        assert_eq!(error.code, 1060);
+        assert_eq!(error.reason, "Duplicate column name 'Aa'");
+    }
 }

@@ -19,6 +19,10 @@
 //! Go's signed `time.Duration` nanoseconds and wrapping arithmetic; the SQL ID
 //! likewise wraps to zero.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::Mutex;
 
 /// Records TiDB/TiKV CPU usages.

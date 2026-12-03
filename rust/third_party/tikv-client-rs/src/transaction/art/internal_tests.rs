@@ -9,7 +9,7 @@ use super::*;
 #[test]
 fn test_expansion() {
     // expand leaf
-    let mut tree = Art::new();
+    let tree = Art::new();
     let prefix = vec![0u8; 20];
     let key = |suffix: &[u8]| -> Vec<u8> { prefix.iter().chain(suffix).copied().collect() };
     tree.set(&key(&[1, 1, 1, 1]), Some(&[1]), &[]).unwrap();
@@ -56,7 +56,7 @@ fn test_expansion() {
 #[test]
 fn test_snapshot_iterator_prevent_free_node() {
     for num in [4u8, 16, 48] {
-        let mut tree = Art::new();
+        let tree = Art::new();
         for i in 0..num {
             tree.set(&[0, i], Some(&[0, i]), &[]).unwrap();
         }
@@ -82,7 +82,7 @@ fn test_snapshot_iterator_prevent_free_node() {
 /// reachable and ordered when the prefix bytes around it differ.
 #[test]
 fn an_expanded_node_keeps_its_children_under_the_mismatched_prefix_byte() {
-    let mut tree = Art::new();
+    let tree = Art::new();
     let key = |suffix: &[u8]| -> Vec<u8> { [0u8; 20].iter().chain(suffix).copied().collect() };
     let keys = [key(&[1, 2, 3, 4]), key(&[1, 2, 3, 5]), key(&[1, 9])];
     for k in &keys {

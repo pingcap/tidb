@@ -48,7 +48,7 @@ pub struct NodeGcWorker {
 /// the node's one store.
 pub fn start_gc_worker(
     factory: &Arc<Domain>,
-    store: &tidb_txnkv::driver::tikv_store::TikvStore,
+    store: &tidb_kv::driver::tikv_store::TikvStore,
     opener: Arc<tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener>,
 ) -> Result<NodeGcWorker, String> {
     let worker = GcWorker::new(gc_worker_deps(factory, store, opener)).map_err(|error| error.to_string())?;
@@ -61,7 +61,7 @@ pub fn start_gc_worker(
 /// `RunResolveLocks`) runs over.
 pub fn gc_worker_deps<S: tidb_store_driver_txn::transaction::StoreClient + 'static>(
     factory: &Arc<Domain>,
-    store: &tidb_txnkv::driver::tikv_store::TikvStore<S>,
+    store: &tidb_kv::driver::tikv_store::TikvStore<S>,
     opener: Arc<tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>>,
 ) -> GcWorkerDeps {
     let client = Arc::new(TikvStoreClient::new(
@@ -192,7 +192,7 @@ fn mysql_error(error: tidb_terror::MysqlError) -> GcError {
 fn gc_context() -> impl tidb_sqlexec::ExecutionContext {
     tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
-        tidb_txnkv::INTERNAL_TXN_GC,
+        tidb_kv::INTERNAL_TXN_GC,
     )
 }
 
@@ -220,7 +220,7 @@ impl NodeGcSession<'_> {
 
     /// Go `ExecuteInternal` of a read: every row.
     fn query(&mut self, sql: &str) -> GcResult<Vec<Vec<tidb_datatype::Datum>>> {
-        tidb_sqlexec::execute_sql(&gc_context(), self.sql_executor()?, sql, &[])
+        tidb_sqlexec::exec_sql(&gc_context(), self.sql_executor()?, sql, &[])
             .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
             .map_err(mysql_error)
     }

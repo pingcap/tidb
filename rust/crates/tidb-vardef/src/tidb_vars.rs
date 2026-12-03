@@ -499,6 +499,9 @@ pub const TIDB_INDEX_JOIN_BATCH_SIZE: &str = "tidb_index_join_batch_size";
 /// Large value may do more work than needed if the query has a limit.
 /// Go `TiDBIndexLookupSize`.
 pub const TIDB_INDEX_LOOKUP_SIZE: &str = "tidb_index_lookup_size";
+/// TiDBEnableAdaptiveLimitScan enables statement-local adaptive admission for early-stop LIMIT scans.
+/// Go `TiDBEnableAdaptiveLimitScan`.
+pub const TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN: &str = "tidb_enable_adaptive_limit_scan";
 /// TiDBIndexLookupConcurrency is used for index lookup executor.
 /// A lookup task may have 'tidb_index_lookup_size' of handles at maximum, the handles may be distributed
 /// in many TiKV nodes, we execute multiple concurrent index lookup tasks concurrently to reduce the time
@@ -1101,6 +1104,11 @@ pub const TIDB_FOREIGN_KEY_CHECK_IN_SHARED_LOCK: &str = "tidb_foreign_key_check_
 /// limit for ranges.
 /// Go `TiDBOptRangeMaxSize`.
 pub const TIDB_OPT_RANGE_MAX_SIZE: &str = "tidb_opt_range_max_size";
+/// Go `TiDBOptRangeMaxCount` (master #70768): the range-count threshold above
+/// which skyline pruning does not prefer an access path for having more
+/// equality/IN predicates. It does not limit range construction; 0 disables
+/// the threshold.
+pub const TIDB_OPT_RANGE_MAX_COUNT: &str = "tidb_opt_range_max_count";
 /// TiDBOptAdvancedJoinHint indicates whether the join method hint is compatible with join order hint.
 /// Go `TiDBOptAdvancedJoinHint`.
 pub const TIDB_OPT_ADVANCED_JOIN_HINT: &str = "tidb_opt_advanced_join_hint";

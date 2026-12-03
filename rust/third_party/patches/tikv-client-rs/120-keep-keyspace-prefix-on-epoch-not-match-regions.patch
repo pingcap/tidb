@@ -78,10 +78,10 @@ index 6b5ce7078a..6ac4c8f745 100644
      async fn test_add_disjoint_regions() {
          let retry_client = Arc::new(MockRetryClient::default());
 diff --git a/src/request/keyspace.rs b/src/request/keyspace.rs
-index 29354e3b8d..a552f1f5ed 100644
+index 37ac3d438b..3d7d87c874 100644
 --- a/src/request/keyspace.rs
 +++ b/src/request/keyspace.rs
-@@ -682,10 +682,35 @@ impl ApiV2Codec {
+@@ -918,10 +918,35 @@ impl ApiV2Codec {
      ) -> crate::Result<()> {
          if let Some(key_not_in_region) = &mut error.key_not_in_region {
              key_not_in_region.key = self.decode_key(&key_not_in_region.key)?;
@@ -119,7 +119,7 @@ index 29354e3b8d..a552f1f5ed 100644
          if let Some(epoch_not_match) = &mut error.epoch_not_match {
              let mut decoded_regions = Vec::with_capacity(epoch_not_match.current_regions.len());
              for mut region in std::mem::take(&mut epoch_not_match.current_regions) {
-@@ -698,20 +723,61 @@ impl ApiV2Codec {
+@@ -934,20 +959,61 @@ impl ApiV2Codec {
                      Err(error) if is_keyspace_out_of_bound(&error) => {
                          // client-go omits sibling regions entirely outside this keyspace.
                      }
@@ -184,7 +184,7 @@ index 29354e3b8d..a552f1f5ed 100644
      /// Decodes API V2 bucket boundary keys with client-go's edge suppression.
      pub fn decode_bucket_keys(&self, keys: &[Vec<u8>]) -> crate::Result<Vec<Vec<u8>>> {
          let mut decoded_keys = Vec::with_capacity(keys.len());
-@@ -869,6 +935,18 @@ impl ApiV2Codec {
+@@ -1105,6 +1171,18 @@ impl ApiV2Codec {
      }
  }
  
@@ -204,10 +204,10 @@ index 29354e3b8d..a552f1f5ed 100644
      matches!(error, crate::Error::StringError(message) if message == "given key does not belong to the keyspace")
  }
 diff --git a/src/request/plan.rs b/src/request/plan.rs
-index 13f31ee612..62ec21f034 100644
+index 8e72d3e96c..a81f4e0bf7 100644
 --- a/src/request/plan.rs
 +++ b/src/request/plan.rs
-@@ -2090,10 +2090,11 @@ where
+@@ -2173,10 +2173,11 @@ where
                  // deadline exhaustion after its typed region-error branches.
                  Ok(RegionErrorRetry::Immediate)
              } else {
@@ -220,7 +220,7 @@ index 13f31ee612..62ec21f034 100644
                  ))
                  .await
              };
-@@ -2479,6 +2480,19 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
+@@ -2562,6 +2563,19 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
      pd_client: Arc<PdC>,
      e: errorpb::Error,
      region_store: RegionStore,
@@ -240,7 +240,7 @@ index 13f31ee612..62ec21f034 100644
  ) -> Result<RegionErrorRetry> {
      let ver_id = region_store.region_with_leader.ver_id();
      let store_id = region_store.region_with_leader.get_store_id();
-@@ -2545,19 +2559,19 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
+@@ -2628,19 +2642,19 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
          pd_client.invalidate_region_cache(ver_id).await;
          Err(Error::RegionError(Box::new(e)))
      } else if let Some(epoch_not_match) = e.epoch_not_match.clone() {
@@ -266,7 +266,7 @@ index 13f31ee612..62ec21f034 100644
              .await;
          // client-go updates the bucket cache but deliberately returns this
          // region error to its bucket-aware caller, which must reschedule the
-@@ -2635,6 +2649,18 @@ pub(crate) async fn on_region_epoch_not_match<PdC: PdClient>(
+@@ -2718,6 +2732,18 @@ pub(crate) async fn on_region_epoch_not_match<PdC: PdClient>(
      pd_client: Arc<PdC>,
      region_store: RegionStore,
      error: EpochNotMatch,
@@ -285,7 +285,7 @@ index 13f31ee612..62ec21f034 100644
  ) -> Result<EpochNotMatchOutcome> {
      let ver_id = region_store.region_with_leader.ver_id();
      if error.current_regions.is_empty() {
-@@ -2688,7 +2714,11 @@ pub(crate) async fn on_region_epoch_not_match<PdC: PdClient>(
+@@ -2771,7 +2797,11 @@ pub(crate) async fn on_region_epoch_not_match<PdC: PdClient>(
      let replacements = error
          .current_regions
          .into_iter()
@@ -298,7 +298,7 @@ index 13f31ee612..62ec21f034 100644
              let initial_leader_store_id = if response_is_tiflash {
                  region
                      .peers
-@@ -5796,6 +5826,205 @@ mod test {
+@@ -5913,6 +5943,205 @@ mod test {
          );
      }
  
@@ -505,7 +505,7 @@ index 13f31ee612..62ec21f034 100644
          let pd_client = Arc::new(MockPdClient::default());
          let mut replacement = MockPdClient::region2().region;
 diff --git a/src/request/shard.rs b/src/request/shard.rs
-index a2651fb52e..53d54a2b94 100644
+index 914223aa32..b9fdab255b 100644
 --- a/src/request/shard.rs
 +++ b/src/request/shard.rs
 @@ -103,6 +103,10 @@ macro_rules! impl_inner_shardable {
@@ -583,10 +583,10 @@ index ff3cdb59c3..a18a77928c 100644
                  )
                  .await;
                  backoff_or(backoff, Error::RegionError(region_error)).await?;
-diff --git a/src/transaction/lock.rs b/src/transaction/lock.rs
-index fd923d638e..90a0e05b77 100644
---- a/src/transaction/lock.rs
-+++ b/src/transaction/lock.rs
+diff --git a/src/txnkv/txnlock/lock_resolver.rs b/src/txnkv/txnlock/lock_resolver.rs
+index a6750d8b45..eb41d6d980 100644
+--- a/src/txnkv/txnlock/lock_resolver.rs
++++ b/src/txnkv/txnlock/lock_resolver.rs
 @@ -35,7 +35,7 @@ use crate::proto::kvrpcpb;
  use crate::proto::kvrpcpb::TxnInfo;
  use crate::proto::pdpb::Timestamp;
@@ -595,37 +595,20 @@ index fd923d638e..90a0e05b77 100644
 +use crate::request::plan::handle_region_error_in;
  use crate::request::plan::{invalidate_connection_for_error, is_grpc_error};
  use crate::request::CollectSingle;
- use crate::request::CollectWithShard;
-@@ -1643,8 +1643,13 @@ async fn resolve_lite_locks_with_retry_for_read_cleanup(
-                 Ok(_) => {}
-                 Err(Error::ExtractedErrors(mut errors)) => match errors.pop() {
-                     Some(Error::RegionError(error)) => {
--                        let action =
--                            handle_region_error(pd_client.clone(), *error.clone(), store).await?;
-+                        let action = handle_region_error_in(
-+                            pd_client.clone(),
-+                            *error.clone(),
-+                            store,
-+                            keyspace.response_codec(KeyMode::Txn),
-+                        )
-+                        .await?;
-                         use crate::request::plan::RegionErrorRetry;
-                         let config = match action {
-                             RegionErrorRetry::Backoff(config)
-@@ -1876,9 +1881,13 @@ async fn resolve_lock_with_retry_inner(
-                 // ResolveLockResponse can have at most 1 error
-                 match errors.pop() {
-                     Some(Error::RegionError(e)) => {
--                        let action =
--                            handle_region_error(pd_client.clone(), *e.clone(), store.clone())
--                                .await?;
-+                        let action = handle_region_error_in(
-+                            pd_client.clone(),
-+                            *e.clone(),
-+                            store.clone(),
-+                            keyspace.response_codec(KeyMode::Txn),
-+                        )
-+                        .await?;
-                         use crate::request::plan::RegionErrorRetry;
-                         match action {
-                             RegionErrorRetry::Immediate => {
+ use crate::request::EncodeKeyspace;
+@@ -1067,7 +1067,14 @@ where
+         Err(Error::ExtractedErrors(mut errors)) => match errors.pop() {
+             Some(Error::RegionError(e)) => {
+                 use crate::request::plan::RegionErrorRetry;
+-                let action = match handle_region_error(pd_client.clone(), *e.clone(), store).await {
++                let action = match handle_region_error_in(
++                    pd_client.clone(),
++                    *e.clone(),
++                    store,
++                    keyspace.response_codec(KeyMode::Txn),
++                )
++                .await
++                {
+                     Ok(action) => action,
+                     // The sender hands the region error back (a region not
+                     // found, a key not in region): client-go's caller backs

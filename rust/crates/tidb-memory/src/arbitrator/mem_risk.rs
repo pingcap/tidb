@@ -182,7 +182,7 @@ impl MemArbitrator {
             }
 
             if updated {
-                let actions = self.actions.lock().unwrap().clone();
+                let actions = self.actions.load_full();
                 (actions.info)(&format!(
                     "Update mem quota magnification ratio: ori={ori_ratio} new={new_ratio}"
                 ));
@@ -233,7 +233,7 @@ impl MemArbitrator {
         self.tick_last_milli.store(utime_milli, SeqCst);
 
         if let Some((start_ms, heap, quota, ratio)) = self.update_mem_magnification(utime_milli) {
-            let actions = self.actions.lock().unwrap().clone();
+            let actions = self.actions.load_full();
             (actions.info)(&format!(
                 "Mem profile timeline: last-blocked-heap={heap} last-blocked-quota={quota} last-ratio={ratio} start={start_ms}"
             ));
@@ -284,7 +284,7 @@ impl MemArbitrator {
     }
 
     /// Go `handleMemIssues`: returns true if memory state is safe.
-    pub(crate) fn handle_mem_issues(&self) -> bool {
+    pub(crate) fn handle_mem_issues(&self, round: &mut ExecMuState) -> bool {
         if self.at_mem_risk() {
             let gc_executed = self.try_runtime_gc();
             if !gc_executed {
@@ -293,13 +293,13 @@ impl MemArbitrator {
             if self.is_mem_no_risk() {
                 self.update_tracked_heap_stats();
                 self.update_avoid_size();
-                let actions = self.actions.lock().unwrap().clone();
+                let actions = self.actions.load_full();
                 (actions.info)("Memory is safe");
                 self.set_mem_safe();
                 return true;
             }
             self.do_reclaim_non_blocking_tasks();
-            self.handle_mem_risk(gc_executed);
+            self.handle_mem_risk(round, gc_executed);
             false
         } else if !self.is_mem_safe() {
             self.do_reclaim_non_blocking_tasks();
@@ -328,14 +328,14 @@ impl MemArbitrator {
         self.exec_metrics.risk_mem.fetch_add(1, SeqCst);
 
         {
-            let actions = self.actions.lock().unwrap().clone();
+            let actions = self.actions.load_full();
             (actions.warn)("Memory inuse reach threshold");
         }
         self.reclaim_heap();
 
         if let Some(mut mem_state) = self.calc_mem_risk() {
             if mem_state.magnif > DEF_MAX_MAGNIF {
-                let actions = self.actions.lock().unwrap().clone();
+                let actions = self.actions.load_full();
                 (actions.warn)("Memory pressure is abnormally high");
                 mem_state.magnif = DEF_MAX_MAGNIF;
             }
@@ -344,7 +344,7 @@ impl MemArbitrator {
                 self.do_set_mem_magnif(mem_state.magnif);
             }
             if let Err(err) = self.record_mem_state(&mem_state, "oom risk") {
-                let actions = self.actions.lock().unwrap().clone();
+                let actions = self.actions.load_full();
                 (actions.error)(&format!("Failed to save mem-risk: {err}"));
             }
         }
@@ -355,7 +355,7 @@ impl MemArbitrator {
     }
 
     /// Go `handleMemRisk`.
-    pub(crate) fn handle_mem_risk(&self, gc_executed: bool) {
+    pub(crate) fn handle_mem_risk(&self, round: &mut ExecMuState, gc_executed: bool) {
         let now = self.inner_time();
         let oom_risk = self.hc_mem_inuse.load(SeqCst) > self.limit();
         let (dur, last_free, risk_start) = {
@@ -379,11 +379,11 @@ impl MemArbitrator {
             self.enter_oom_risk();
             let mem_to_reclaim = self.hc_mem_inuse.load(SeqCst) - self.mem_risk();
             {
-                let actions = self.actions.lock().unwrap().clone();
+                let actions = self.actions.load_full();
                 (actions.warn)("`OOM RISK`: try to `KILL` running root pool");
             }
 
-            let (new_kill_num, _reclaiming) = self.kill_topn_entry(mem_to_reclaim);
+            let (new_kill_num, _reclaiming) = self.kill_topn_entry(round, mem_to_reclaim);
             if new_kill_num != 0 {
                 let t = self.inner_time();
                 {
@@ -396,12 +396,13 @@ impl MemArbitrator {
                         .unwrap_or(0),
                     SeqCst,
                 );
-                let actions = self.actions.lock().unwrap().clone();
+                let actions = self.actions.load_full();
                 (actions.warn)("Restart runtime memory check");
             } else {
                 let under_kill_num = {
-                    let uk = self.under_kill.lock().unwrap();
-                    uk.entries
+                    round
+                        .under_kill
+                        .entries
                         .values()
                         .filter(|e| !e.arbitrator_mu.lock().unwrap().under_kill.fail)
                         .count()
@@ -429,7 +430,7 @@ impl MemArbitrator {
                             break;
                         }
                     }
-                    let actions = self.actions.lock().unwrap().clone();
+                    let actions = self.actions.load_full();
                     if force_kill != 0 {
                         (actions.warn)(
                             "No more running root pool can be killed to resolve `OOM RISK`; KILL all awaiting tasks;",
@@ -442,7 +443,7 @@ impl MemArbitrator {
                 }
             }
         } else {
-            let actions = self.actions.lock().unwrap().clone();
+            let actions = self.actions.load_full();
             (actions.warn)("Runtime memory free speed meets require, start re-check");
         }
 
@@ -458,28 +459,20 @@ impl MemArbitrator {
     }
 
     /// Go `killTopnEntry`.
-    pub(crate) fn kill_topn_entry(&self, required: i64) -> (i32, i64) {
+    pub(crate) fn kill_topn_entry(&self, round: &mut ExecMuState, required: i64) -> (i32, i64) {
         let mut new_kill_num = 0;
         let mut reclaimed = 0i64;
 
-        if self.under_kill.lock().unwrap().num > 0 {
+        if round.under_kill.num > 0 {
             let now = self.inner_time();
-            let entries: Vec<Arc<RootPoolEntry>> = self
-                .under_kill
-                .lock()
-                .unwrap()
-                .entries
-                .values()
-                .cloned()
-                .collect();
-            for entry in entries {
+            for entry in round.under_kill.entries.values() {
                 let mut st = entry.arbitrator_mu.lock().unwrap();
                 if st.under_kill.fail {
                     continue;
                 }
                 let deadline = st.under_kill.start_time + DEF_KILL_CANCEL_CHECK_TIMEOUT;
                 if now >= deadline {
-                    let actions = self.actions.lock().unwrap().clone();
+                    let actions = self.actions.load_full();
                     (actions.error)(&format!(
                         "Failed to `KILL` root pool due to timeout: uid={} name={}",
                         entry.pool.uid(),
@@ -500,10 +493,7 @@ impl MemArbitrator {
             let mut pos = self.entry_map.max_quota_shard_index;
             while pos > self.entry_map.min_quota_shard_index_to_check {
                 pos -= 1;
-                let entries: Vec<(u64, Arc<RootPoolEntry>)> = self.entry_map.quota_shards
-                    [prio as usize][pos]
-                    .lock()
-                    .unwrap()
+                let entries: Vec<(u64, Arc<RootPoolEntry>)> = round.quota_shards[prio as usize][pos]
                     .entries
                     .iter()
                     .map(|(k, v)| (*k, Arc::clone(v)))
@@ -519,19 +509,19 @@ impl MemArbitrator {
                         if memory_used <= 0 {
                             continue;
                         }
-                        self.add_under_kill(&entry, memory_used, self.inner_time());
+                        self.add_under_kill(round, &entry, memory_used, self.inner_time());
                         reclaimed += memory_used;
                         ctx.stop(ArbitratorStopReason::OomRiskKill);
                         new_kill_num += 1;
                         self.exec_metrics.risk_oom_kill[prio as usize].fetch_add(1, SeqCst);
                         {
-                            let actions = self.actions.lock().unwrap().clone();
+                            let actions = self.actions.load_full();
                             (actions.warn)(&format!(
                                 "Start to `KILL` root pool: uid={uid} mem-used={memory_used}"
                             ));
                         }
                         if self.remove_task(&entry) {
-                            let actions = self.actions.lock().unwrap().clone();
+                            let actions = self.actions.load_full();
                             (actions.warn)(&format!(
                                 "Make the mem quota subscription failed: uid={uid}"
                             ));
@@ -566,7 +556,7 @@ impl MemArbitrator {
             return Err(err);
         }
         self.exec_metrics.action_record_succ.fetch_add(1, SeqCst);
-        let actions = self.actions.lock().unwrap().clone();
+        let actions = self.actions.load_full();
         (actions.info)(&format!("Record mem state: reason={reason} data={s:?}"));
         Ok(())
     }

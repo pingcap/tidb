@@ -13,9 +13,17 @@ fn fnv64a(bytes: &[u8]) -> u64 {
 }
 
 /// Go `IndexLookUpPushDownRunVerifier`'s `injectHandleFilter`.
-fn inject_handle_filter(hit_rate: u64) {
-    *tidb_unistore_cophandler::INJECT_INDEX_LOOKUP_HANDLE_FILTER.write().unwrap() =
-        Some(Arc::new(move |handle| hit_rate >= 10 || fnv64a(&handle.encoded()) % 10 < hit_rate));
+#[must_use]
+fn inject_handle_filter(hit_rate: u64) -> tidb_failpoint::Guard {
+    tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/store/mockstore/unistore/cophandler/inject-index-lookup-handle-filter",
+        move |filter| {
+            let filter = filter
+                .downcast_mut::<Option<Arc<tidb_unistore_cophandler::HandleFilter>>>()
+                .expect("the site passes its handle filter");
+            *filter = Some(Arc::new(move |handle| hit_rate >= 10 || fnv64a(&handle.encoded()) % 10 < hit_rate));
+        },
+    )
 }
 
 /// `operator:actRows:task` of each EXPLAIN ANALYZE row.
@@ -69,7 +77,7 @@ fn a_pushed_index_lookup_splits_its_rows_with_the_store_like_go() {
     for line in lines("hit=") {
         cases += 1;
         let hit_rate = line[0].strip_prefix("hit=").unwrap().parse().unwrap();
-        inject_handle_filter(hit_rate);
+        let _filter = inject_handle_filter(hit_rate);
         let mut case = line[1].rsplitn(3, '/');
         let limit: i64 = case.next().unwrap().parse().unwrap();
         let skip: i64 = case.next().unwrap().parse().unwrap();
@@ -102,7 +110,7 @@ fn a_pushed_index_lookup_splits_its_rows_with_the_store_like_go() {
     for line in lines("tp") {
         cases += 1;
         let (table, hit_rate) = line[0].split_once(" hit=").unwrap();
-        inject_handle_filter(hit_rate.parse().unwrap());
+        let _filter = inject_handle_filter(hit_rate.parse().unwrap());
         let sql = format!("select /*+ index_lookup_pushdown({table}, c)*/ * from {table} where 1");
         let mut ids = row_text(session.run(&sql)).iter().map(|row| row[0].clone()).collect::<Vec<_>>();
         ids.sort();
@@ -110,5 +118,4 @@ fn a_pushed_index_lookup_splits_its_rows_with_the_store_like_go() {
         assert_matches_go(line[2], &act_rows(&mut session, &sql));
     }
     assert_eq!(cases, 9);
-    *tidb_unistore_cophandler::INJECT_INDEX_LOOKUP_HANDLE_FILTER.write().unwrap() = None;
 }

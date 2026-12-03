@@ -18,6 +18,9 @@
 //! the Go tests are package-internal. These checks keep the exported platform
 //! fallbacks and signed quota result visible at the Rust package boundary.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_cgroup::{self as cgroup, CpuQuotaStatus, Version};
 
 #[cfg(not(target_os = "linux"))]

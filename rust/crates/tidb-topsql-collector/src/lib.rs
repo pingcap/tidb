@@ -16,6 +16,10 @@
 //! consumes the global CPU profiler's one-second profiles and sums their
 //! samples by the `sql_digest` / `plan_digest` labels statements set.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

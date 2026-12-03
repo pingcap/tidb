@@ -47,18 +47,6 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| {
-            payload
-                .downcast_ref::<&str>()
-                .map(|message| (*message).to_owned())
-        })
-        .unwrap_or_else(|| "sort row container failed".to_owned())
-}
-
 #[derive(Default)]
 struct SortedState {
     row_ptrs: Option<Vec<RowPtr>>,
@@ -76,7 +64,6 @@ struct SortedInner {
     resetting: std::sync::atomic::AtomicBool,
     action_spill: Mutex<Option<Arc<SortAndSpillDiskAction>>>,
     #[cfg(test)]
-    sort_error: Mutex<Option<String>>,
     #[cfg(test)]
     before_add_prepare: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -106,9 +93,13 @@ impl SortedInner {
             .as_mut()
             .expect("sorted pointers initialized");
         let sorted = catch_unwind(AssertUnwindSafe(|| -> Result<(), DiskError> {
-            #[cfg(test)]
-            if let Some(message) = lock_unpoisoned(&self.sort_error).clone() {
-                return Err(DiskError::Owned(message));
+            // Go `SortedRowContainer.Sort`.
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/util/chunk/errorDuringSortRowContainer",
+            )
+            .is_some_and(|value| value.bool())
+            {
+                panic!("sort meet error");
             }
 
             self.rows
@@ -117,6 +108,14 @@ impl SortedInner {
                         self.mem_tracker.handle_kill_signal();
                         comparisons = 0;
                     }
+                    // Go `keyColumnsLess`.
+                    if tidb_failpoint::eval(
+                        "github.com/pingcap/tidb/pkg/util/chunk/SignalCheckpointForSort",
+                    )
+                    .is_some_and(|value| value.bool())
+                    {
+                        comparisons += 1024;
+                    }
                     comparisons += 1;
                     self.compare_rows(left, right)
                 })
@@ -124,7 +123,7 @@ impl SortedInner {
         state.comparisons = comparisons;
         match sorted {
             Ok(result) => result,
-            Err(payload) => Err(DiskError::Owned(panic_message(payload.as_ref()))),
+            Err(payload) => Err(DiskError::Owned(tidb_goruntime::recovered::sprint(payload.as_ref()))),
         }
     }
 
@@ -155,7 +154,7 @@ impl SortedInner {
         state.comparisons = 0;
         drop(state);
         if bytes != 0 {
-            self.mem_tracker.consume(-bytes);
+            let _ = self.mem_tracker.consume(-bytes);
         }
     }
 }
@@ -208,7 +207,6 @@ impl SortedRowContainer {
             resetting: std::sync::atomic::AtomicBool::new(false),
             action_spill: Mutex::new(None),
             #[cfg(test)]
-            sort_error: Mutex::new(None),
             #[cfg(test)]
             before_add_prepare: Mutex::new(None),
         });
@@ -241,7 +239,7 @@ impl SortedRowContainer {
             self.inner
                 .pointer_bytes
                 .fetch_add(pointer_bytes, std::sync::atomic::Ordering::SeqCst);
-            self.inner.mem_tracker.consume(pointer_bytes);
+            let _ = self.inner.mem_tracker.consume(pointer_bytes);
             Ok(state)
         });
         match result {
@@ -391,11 +389,6 @@ impl SortedRowContainer {
     pub fn close(&mut self) {
         self.inner.rows.close_shared();
         self.inner.clear_pointer_state();
-    }
-
-    #[cfg(test)]
-    fn set_sort_error(&self, message: Option<&str>) {
-        *lock_unpoisoned(&self.inner.sort_error) = message.map(str::to_owned);
     }
 
     #[cfg(test)]
@@ -678,7 +671,7 @@ mod tests {
         rows.mem_tracker().attach_to(&statement);
         let unrelated = Tracker::new(-995, -1);
         unrelated.attach_to(&statement);
-        unrelated.consume(2);
+        let _ = unrelated.consume(2);
 
         let action = rows.action_spill();
         let fallback = Arc::new(CountingFallback::default());
@@ -711,7 +704,7 @@ mod tests {
             .expect("later action completes after spill");
         assert!(rows.already_spilled());
         assert_eq!(fallback.calls.load(SeqCst), 1);
-        unrelated.consume(-2);
+        let _ = unrelated.consume(-2);
         rows.close();
     }
 
@@ -737,7 +730,10 @@ mod tests {
         let mut chunk = Chunk::new(&fields(1), 1, 32);
         chunk.append_int64(0, 1);
         rows.add(chunk).unwrap();
-        rows.set_sort_error(Some("sort meet error"));
+        let _sort_error = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/util/chunk/errorDuringSortRowContainer",
+            "return(true)",
+        );
         rows.spill_to_disk();
         assert!(rows.already_spilled());
         let error = match rows.get_sorted_row(0) {
@@ -771,7 +767,7 @@ mod tests {
             2 * ROW_PTR_SIZE as i64
         );
         let trigger = Tracker::new(-996, 1);
-        trigger.consume(2);
+        let _ = trigger.consume(2);
         action.action(&trigger);
         assert!(!rows.already_spilled());
 
@@ -1057,7 +1053,10 @@ mod tests {
         rc.add(chk.clone()).expect("add");
         assert!(!rc.already_spilled());
 
-        rc.set_sort_error(Some("sort meet error"));
+        let _sort_error = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/util/chunk/errorDuringSortRowContainer",
+            "return(true)",
+        );
         rc.add(chk).expect("add");
         assert!(rc.already_spilled());
 

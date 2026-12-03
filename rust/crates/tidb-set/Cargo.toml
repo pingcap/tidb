@@ -17,6 +17,8 @@ intest = ["tidb-memory/intest"]
 jemalloc = ["tidb-memory/jemalloc"]
 
 [dependencies]
+foldhash.workspace = true
+hashbrown.workspace = true
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-memory = { path = "../tidb-memory" }
 tidb-mysql = { path = "../tidb-mysql" }
@@ -25,6 +27,7 @@ tidb-hack = { path = "../tidb-hack" }
 
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 
 [[bench]]

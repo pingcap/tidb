@@ -20,6 +20,10 @@
 //! likewise preserves the explicit close cascade used by checksum/encryption
 //! wrappers instead of relying on destructor timing.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::fmt;
 use std::io::{self, Write};
 

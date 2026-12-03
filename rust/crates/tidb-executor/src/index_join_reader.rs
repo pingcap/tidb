@@ -22,7 +22,7 @@ use tidb_driver_error::ExecError;
 use tidb_executor_join::index_lookup::IndexJoinProbes;
 use tidb_planner_core_operator_physicalop::ColWithCmpFuncManager;
 use tidb_ranger::types::Range;
-use tidb_txnkv::KeyRange;
+use tidb_kv::KeyRange;
 
 /// Go `buildKvRangesForIndexJoin`: each lookup content's keys written into
 /// the join's template `ranges` at their index offsets (`keyOff2IdxOff`),
@@ -86,12 +86,15 @@ pub(crate) fn build_kv_ranges_for_index_join(
         }
     }
     if let (Some(first), Some(tracker)) = (kv_ranges.first(), mem_tracker) {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIssue49033").is_some() {
+            panic!("testIssue49033");
+        }
         // Go `2 * cap(kvRanges[0].StartKey) * len(kvRanges)`: a key is made
         // at exactly its length.
-        tracker.consume((2 * first.start_key.len() * kv_ranges.len()) as i64);
+        tracker.consume((2 * first.start_key.len() * kv_ranges.len()) as i64)?;
     }
     if let (Some(first), Some(tracker)) = (tmp_datum_ranges.first(), mem_tracker) {
-        tracker.consume(2 * tidb_datatype::estimated_mem_usage(&first.low_val, tmp_datum_ranges.len()));
+        tracker.consume(2 * tidb_datatype::estimated_mem_usage(&first.low_val, tmp_datum_ranges.len()))?;
     }
     if cwc.is_none() {
         kv_ranges.sort_by(|a, b| a.start_key.cmp(&b.start_key));

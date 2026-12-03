@@ -41,7 +41,7 @@ use tidb_tablecodec::table_key::{
 };
 use tidb_codec::Encoder;
 use tidb_datatype::{Datum, SessionTimeZone};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 /// The read direction of [`TableCommon`]: the entry points that open a decoder
 /// or a cursor over the stored bytes.

@@ -253,7 +253,7 @@ pub trait UserTableExec: AccountSession {
     /// SQL (the committed tables).
     fn user_exists(&mut self, user: &str, host: &str) -> Result<bool, DriverError> {
         let rows = self.exec_restricted_sql(
-            tidb_txnkv::INTERNAL_TXN_PRIVILEGE,
+            tidb_kv::INTERNAL_TXN_PRIVILEGE,
             &format!(
                 "SELECT * FROM mysql.user WHERE User={} AND Host={};",
                 sql_str(user),

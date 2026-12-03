@@ -69,17 +69,26 @@ impl MemTableRead {
                 || self.table_name.eq_ignore_ascii_case("PARTITIONS"))
     }
 
-    /// Go `memtableRetriever.updateStatsCacheIfNeed`: whether the pruned
-    /// columns of `TABLES` / `PARTITIONS` need the table-size statistics.
+    /// Go `memtableRetriever.buildTableSizeStats`'s column scan over the
+    /// pruned columns of `TABLES` / `PARTITIONS`: `None` when no statistic is
+    /// needed, else whether the column sizes are (only `TABLE_ROWS` skips
+    /// them; issue 69818).
     #[must_use]
-    pub fn update_stats_cache_if_need(&self) -> bool {
-        self.is_table_with_storage_sizes()
-            && self.columns.iter().any(|column| {
-                matches!(
-                    column.to_ascii_uppercase().as_str(),
-                    "TABLE_ROWS" | "AVG_ROW_LENGTH" | "DATA_LENGTH" | "INDEX_LENGTH"
-                )
-            })
+    pub fn table_size_stats_need_col_length(&self) -> Option<bool> {
+        if !self.is_table_with_storage_sizes() {
+            return None;
+        }
+        let mut need_row_count = false;
+        for column in &self.columns {
+            match column.to_ascii_uppercase().as_str() {
+                "TABLE_ROWS" => need_row_count = true,
+                // The size columns are derived from both the row counts and
+                // the column lengths.
+                "AVG_ROW_LENGTH" | "DATA_LENGTH" | "INDEX_LENGTH" => return Some(true),
+                _ => {}
+            }
+        }
+        need_row_count.then_some(false)
     }
 
 }

@@ -16,6 +16,10 @@
 //! stores its TiDB metadata in -- the global one behind PD, or a dedicated
 //! group named in the keyspace's configuration.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_log::{Field, Value};
 use tikv_client::proto::keyspacepb::KeyspaceMeta;
 

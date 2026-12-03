@@ -24,16 +24,16 @@ use tidb_copr::region_task::RegionTaskEnvelope;
 use tidb_distsql::RegionTaskRequest;
 use tidb_copr::region_task::RegionTaskPeer;
 use tidb_copr::region_task::RegionTaskTopology;
-use tidb_txnkv::KeyRange;
-use tidb_txnkv::PartitionedKeyRanges;
-use tidb_txnkv::KvRequestMetadata;
-use tidb_txnkv::TransportRequest;
-use tidb_txnkv::StoreType;
+use tidb_kv::KeyRange;
+use tidb_kv::PartitionedKeyRanges;
+use tidb_kv::KvRequestMetadata;
+use tidb_kv::TransportRequest;
+use tidb_kv::StoreType;
 
 fn transport_request(metadata: KvRequestMetadata) -> TransportRequest {
     TransportRequest::new(
         metadata,
-        std::sync::Arc::new(tidb_txnkv::CancelHandle::default()),
+        std::sync::Arc::new(tidb_kv::CancelHandle::default()),
     )
 }
 use tidb_proto::StoreBatchTask;
@@ -738,4 +738,24 @@ fn store_batch_children_preserve_each_region_bucket_version_on_wire() {
     assert_eq!(tasks[1].batch_task_list.len(), 1);
     assert_eq!(tasks[1].batch_task_list[0].region_id, 3);
     assert_eq!(tasks[1].batch_task_list[0].task_id, 3);
+}
+
+/// Go `buildCopTasks`' `rangesPerTaskLimit` (`setRangesPerTask` lowers Go's
+/// 25,000): a region's ranges split into tasks of at most that many, each
+/// with the row count hint of the request ranges it reaches and a paging
+/// size that grows task by task.
+#[test]
+fn ranges_per_task_splits_a_region_into_tasks() {
+    let _limit =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/setRangesPerTask", "return(2)");
+    let topo = topology(&["", ""]);
+    let request = request(&["a", "b", "c", "d", "e", "f"], Some(vec![1, 2, 3]));
+    let mut metadata = request.metadata().clone();
+    metadata.paging.enabled = true;
+    metadata.paging.min_size = 128;
+    metadata.paging.max_size = 50000;
+    let tasks = transport_request(metadata).build_region_tasks(&topo).unwrap();
+    assert_tasks(&tasks, &[(1, &[("a", "b"), ("c", "d")]), (1, &[("e", "f")])]);
+    assert_eq!(tasks.iter().map(|task| task.row_count_hint).collect::<Vec<_>>(), [3, 3]);
+    assert_eq!(tasks.iter().map(|task| task.paging_size).collect::<Vec<_>>(), [128, 256]);
 }

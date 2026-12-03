@@ -27,6 +27,10 @@
 //! equivalent cargo feature `nextgen`. Kernel type is a binary-wide build
 //! choice; components built for different kernel types cannot be mixed.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 const CLASSIC_KERNEL_NAME: &str = "Classic";
 const NEXTGEN_KERNEL_NAME: &str = "Next Generation";
 

@@ -427,9 +427,20 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
     };
 
     let mut root_base = None;
+    // Go `Optimize`'s warm-up (`optimize.go:361`), for the statement's own
+    // plan past `TryFastPlan`; a cascade (`OptimizeForForeignKeyCascade`)
+    // and PREPARE's build do not run `Optimize`.
+    let optimize_warmup = || {
+        if cascade_plan_ids.is_none() && !matches!(visits, BuildVisits::Collect(_)) {
+            ctx.advise_txn_warmup();
+        }
+    };
 
     let select_plan = match source {
-        None => None,
+        None => {
+            optimize_warmup();
+            None
+        }
         Some(tidb_ast::QueryStmt::Select(select)) => {
             let multi_update =
                 update.filter(|update| matches!(update.kind, tidb_ast::UpdateKind::Multi { .. }));
@@ -488,6 +499,43 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                     .transpose()?
                     .flatten(),
             };
+            // Go `tryUpdatePointPlan`: `buildOrderedList` over the point plan,
+            // whose `rewriteAstExprWithPlanCtx` inits a `LogicalTableDual` for
+            // each assignment; an assignment it cannot resolve there (a
+            // column the point plan does not read, such as
+            // `_tidb_commit_ts`) leaves no fast plan, and the statement takes
+            // the full build.
+            let mut fast_update_parts = None;
+            let fast = match (fast, update.filter(|_| operator.eq_ignore_ascii_case("Update"))) {
+                (Some(point), Some(update)) => {
+                    for _ in &update.assignments {
+                        let _point_update_filler = plan_ids.alloc();
+                    }
+                    let parts = update_assignments_for_plan(update, catalog, current_db, ctx).and_then(|assignments| {
+                        let assigns = single_update_assigns(&assignments);
+                        fast_update_ordered_list(
+                            hooks,
+                            update,
+                            &assignments,
+                            &point,
+                            catalog,
+                            current_db,
+                            ctx,
+                            &plan_ids,
+                            &column_ids,
+                        )
+                        .map(|expressions| (assigns, expressions))
+                    });
+                    match parts {
+                        Ok(parts) => {
+                            fast_update_parts = Some(parts);
+                            Some(point)
+                        }
+                        Err(_) => None,
+                    }
+                }
+                (fast, _) => fast,
+            };
             if let Some(mut fast) = fast {
                 // Go's `Optimize` returns the fast plan without `optimize`'s
                 // `CheckPrivilege`: `checkFastPlanPrivilege` was its check.
@@ -501,38 +549,15 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                     }
                     _ => {}
                 }
-                // Go's point-UPDATE builder allocates one extra plan between
-                // the PointGet and the Update root; the DELETE builder does
-                // not.
-                // Go `buildOrderedList`'s `rewriteAstExprWithPlanCtx` inits a
-                // `LogicalTableDual` for each assignment.
-                if let Some(update) = update.filter(|_| operator.eq_ignore_ascii_case("Update")) {
-                    for _ in &update.assignments {
-                        let _point_update_filler = plan_ids.alloc();
-                    }
-                }
                 root_base = Some(BasePhysicalPlan::new(plan_ids, operator, 0));
-                if let Some(update) = update {
-                    // Go `tryUpdatePointPlan`'s `buildOrderedList`, over the
-                    // point plan.
-                    let assignments =
-                        update_assignments_for_plan(update, catalog, current_db, ctx)?;
-                    update_assigns = single_update_assigns(&assignments);
-                    update_expressions = fast_update_ordered_list(
-                        hooks,
-                        update,
-                        &assignments,
-                        &fast,
-                        catalog,
-                        current_db,
-                        ctx,
-                        &plan_ids,
-                        &column_ids,
-                    )?;
+                if let Some((assigns, expressions)) = fast_update_parts {
+                    update_assigns = assigns;
+                    update_expressions = expressions;
                     fast_update_list = true;
                 }
                 Some(fast)
             } else {
+                optimize_warmup();
                 // Go `optimize` past `TryFastPlan`: `PlanBuilder.Build`.
                 crate::optimize::record_plan_builder_metric(ctx);
                 // Go `buildDelete` prunes the read to what removing a record
@@ -582,7 +607,8 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                 Some(built.plan)
             }
         }
-        Some(query) => Some(
+        Some(query) => Some({
+            optimize_warmup();
             physical_query_plan_with_allocators(
                 hooks,
                 query,
@@ -598,8 +624,8 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                     BuildVisits::Discard
                 },
             )
-            .map_err(crate::optimize::planner_error_to_driver)?,
-        ),
+            .map_err(crate::optimize::planner_error_to_driver)?
+        }),
     };
 
     let base = root_base.ok_or_else(|| DriverError::unsupported("DML build produced no root"))?;
@@ -1220,9 +1246,13 @@ pub fn physical_dml_source_plan_with_allocators(
                         visit_info.extend(targets.update_write_visits(update)?);
                     }
                     MultiDmlRef::Delete(delete) => {
-                        // "If the delete is non-qualified it does not require Select
-                        // Priv".
-                        if delete.where_clause.is_none() && delete.order_by.is_empty() {
+                        // "Only an unqualified single-table delete can omit SELECT
+                        // privileges. Joined tables can be read by ON/USING even
+                        // without a WHERE clause."
+                        if delete.where_clause.is_none()
+                            && delete.order_by.is_empty()
+                            && deletes_from_a_single_table_name(delete)
+                        {
                             visit_info.pop();
                         }
                         visit_info.extend(targets.delete_write_visits(delete)?);
@@ -1527,6 +1557,17 @@ impl CascadeTarget for tidb_ast::UpdateStmt {
         match &self.kind {
             tidb_ast::UpdateKind::Single(table) => Some(table),
             tidb_ast::UpdateKind::Multi { .. } => None,
+        }
+    }
+}
+
+/// Go `getSingleTableNameAndAlias(ds.TableRefs) != nil`: the statement reads
+/// one table, named directly (no join, no derived table).
+fn deletes_from_a_single_table_name(delete: &tidb_ast::DeleteStmt) -> bool {
+    match &delete.kind {
+        tidb_ast::DeleteKind::Single(_) => true,
+        tidb_ast::DeleteKind::Multi { from, .. } => {
+            from.right.is_none() && matches!(from.left, tidb_ast::JoinNode::Table(_))
         }
     }
 }

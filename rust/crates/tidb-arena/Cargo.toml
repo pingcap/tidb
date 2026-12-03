@@ -11,3 +11,8 @@ description = "TiDB util/arena: Go pkg/util/arena (Rust rewrite)."
 workspace = true
 
 [dependencies]
+yoke = { version = "0.8", default-features = false, features = ["alloc"] }
+zerocopy = { version = "0.8", features = ["alloc"] }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

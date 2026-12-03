@@ -27,14 +27,17 @@
 //!   selection, aggregation and TopN use the same zone.
 //! * `mppCtx` / `HandleMPPDAGReq`: the MPP arm follows the MPP course.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod analyze;
 mod eval_context;
 mod mpp;
 mod mpp_exec;
 pub mod mpp_task;
 
-#[cfg(any(test, feature = "failpoints"))]
-pub use mpp_exec::{HandleFilter, INJECT_INDEX_LOOKUP_HANDLE_FILTER};
+pub use mpp_exec::HandleFilter;
 
 #[cfg(test)]
 #[path = "region_group_tests.rs"]
@@ -165,7 +168,7 @@ pub fn handle_mpp_dag_req(
     req: &coprocessor::Request,
     mpp_ctx: Arc<mpp_task::MppCtx>,
 ) -> coprocessor::Response {
-    let dag_req = match tipb::DagRequest::decode(req.data.as_slice()) {
+    let dag_req = match tipb::DagRequest::decode(req.data.as_ref()) {
         Ok(dag_req) => dag_req,
         Err(err) => return other_error(&err.to_string()),
     };
@@ -275,6 +278,45 @@ fn handle_cop_dag_request(
     store: &dyn tidb_unistore_dbreader::DbReader,
     req: &coprocessor::Request,
 ) -> coprocessor::Response {
+    if let Some(cache_version) =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/cophandler/mockCopCacheInUnistore")
+    {
+        if req.is_cache_enabled {
+            let cache_version = cache_version.int() as u64;
+            if cache_version == req.cache_if_match_version {
+                return coprocessor::Response {
+                    is_cache_hit: true,
+                    cache_last_version: cache_version,
+                    ..coprocessor::Response::default()
+                };
+            }
+            // Go's deferred marking of whatever the request answers.
+            let mut resp = handle_cop_dag_request_uncached(store, req);
+            resp.can_be_cached = true;
+            resp.cache_last_version = cache_version;
+            // Go's `ExecDetailsV2.TimeDetail` is the very `ExecDetails`
+            // object (`genRespWithMPPExec`), so the 500ms reaches both.
+            let aliased = resp.exec_details.as_ref().is_some_and(|details| details.time_detail.is_some());
+            resp.exec_details
+                .get_or_insert_with(Default::default)
+                .time_detail
+                .get_or_insert_with(Default::default)
+                .process_wall_time_ms = 500;
+            if aliased {
+                if let Some(time_detail) = resp.exec_details_v2.as_mut().and_then(|details| details.time_detail.as_mut()) {
+                    time_detail.process_wall_time_ms = 500;
+                }
+            }
+            return resp;
+        }
+    }
+    handle_cop_dag_request_uncached(store, req)
+}
+
+fn handle_cop_dag_request_uncached(
+    store: &dyn tidb_unistore_dbreader::DbReader,
+    req: &coprocessor::Request,
+) -> coprocessor::Response {
     let start_time = std::time::Instant::now();
     let context = match build_dag(req) {
         Ok(context) => context,
@@ -315,10 +357,7 @@ fn build_and_run_mpp_executor<'a>(
         None => executor_lists_to_tree(&dag_req.executors)?,
     };
     let counts = dag_req.collect_range_counts().then(|| {
-        Rc::new(RefCell::new(mpp_exec::RangeCounts {
-            counts: vec![0; context.key_ranges.len()],
-            ndvs: vec![0; context.key_ranges.len()],
-        }))
+        Rc::new(mpp_exec::RangeCounts::new(context.key_ranges.len()))
     });
     let paging = (context.paging_size > 0)
         .then(|| Rc::new(RefCell::new(coprocessor::KeyRange::default())));
@@ -341,10 +380,7 @@ fn build_and_run_mpp_executor<'a>(
     let last_range = paging
         .map(|paging| paging.take())
         .filter(|range| !(range.start.is_empty() && range.end.is_empty()));
-    let (counts, ndvs) = counts.map_or_else(Default::default, |counts| {
-        let counts = counts.borrow();
-        (counts.counts.clone(), counts.ndvs.clone())
-    });
+    let (counts, ndvs) = counts.map_or_else(Default::default, |counts| counts.values());
     Ok(MppRun {
         exec,
         chunks,
@@ -1061,7 +1097,7 @@ pub fn build_dag(req: &coprocessor::Request) -> Result<DagContext, String> {
     if req.tp != REQ_TYPE_DAG {
         return Err(format!("unsupported request type {}", req.tp));
     }
-    let dag_req = tipb::DagRequest::decode(req.data.as_slice())
+    let dag_req = tipb::DagRequest::decode(req.data.as_ref())
         .map_err(|decode_err| format!("invalid dag request: {decode_err}"))?;
     for executor in &dag_req.executors {
         tipb::ExecType::try_from(executor.tp.unwrap_or_default())
@@ -1488,10 +1524,10 @@ mod tests {
             &mut store,
             &coprocessor::Request {
                 tp: REQ_TYPE_DAG,
-                data,
+                data: data.into(),
                 ranges: vec![coprocessor::KeyRange {
-                    start: vec![1, 2],
-                    end: vec![1, 2],
+                    start: vec![1, 2].into(),
+                    end: vec![1, 2].into(),
                     ..coprocessor::KeyRange::default()
                 }],
                 ..coprocessor::Request::default()
@@ -1524,7 +1560,7 @@ mod tests {
         };
         let request = coprocessor::Request {
             tp: REQ_TYPE_DAG,
-            data: dag.encode_to_vec(),
+            data: dag.encode_to_vec().into(),
             ranges: vec![coprocessor::KeyRange::default()],
             ..Default::default()
         };
@@ -1543,7 +1579,7 @@ mod tests {
         dag.encode(&mut data).expect("encodes");
         let req = coprocessor::Request {
             tp: REQ_TYPE_DAG,
-            data,
+            data: data.into(),
             ranges: vec![coprocessor::KeyRange::default()],
             start_ts: 42,
             ..coprocessor::Request::default()
@@ -1567,7 +1603,7 @@ mod tests {
         named.encode(&mut data).expect("encodes");
         let context = build_dag(&coprocessor::Request {
             tp: REQ_TYPE_DAG,
-            data,
+            data: data.into(),
             ranges: vec![coprocessor::KeyRange::default()],
             ..coprocessor::Request::default()
         })
@@ -1716,10 +1752,10 @@ mod tests {
             &mut store,
             &coprocessor::Request {
                 tp: REQ_TYPE_DAG,
-                data,
+                data: data.into(),
                 ranges: vec![coprocessor::KeyRange {
-                    start: range_start,
-                    end: range_end,
+                    start: range_start.into(),
+                    end: range_end.into(),
                 }],
                 start_ts: 20,
                 ..coprocessor::Request::default()
@@ -1805,10 +1841,10 @@ mod tests {
             &mut store,
             &coprocessor::Request {
                 tp: REQ_TYPE_DAG,
-                data,
+                data: data.into(),
                 ranges: vec![coprocessor::KeyRange {
-                    start: range_start,
-                    end: range_end,
+                    start: range_start.into(),
+                    end: range_end.into(),
                 }],
                 start_ts: 20,
                 ..coprocessor::Request::default()
@@ -1909,10 +1945,10 @@ mod tests {
             &mut store,
             &coprocessor::Request {
                 tp: REQ_TYPE_DAG,
-                data,
+                data: data.into(),
                 ranges: vec![coprocessor::KeyRange {
-                    start: range_start,
-                    end: range_end,
+                    start: range_start.into(),
+                    end: range_end.into(),
                 }],
                 start_ts: 20,
                 ..coprocessor::Request::default()
@@ -2027,10 +2063,10 @@ mod tests {
             &mut store,
             &coprocessor::Request {
                 tp: REQ_TYPE_DAG,
-                data,
+                data: data.into(),
                 ranges: vec![coprocessor::KeyRange {
-                    start: range_start,
-                    end: range_end,
+                    start: range_start.into(),
+                    end: range_end.into(),
                 }],
                 start_ts: 9,
                 ..coprocessor::Request::default()
@@ -2087,10 +2123,10 @@ mod tests {
             &mut store,
             &coprocessor::Request {
                 tp: REQ_TYPE_DAG,
-                data,
+                data: data.into(),
                 ranges: vec![coprocessor::KeyRange {
-                    start: range_start,
-                    end: range_end,
+                    start: range_start.into(),
+                    end: range_end.into(),
                 }],
                 start_ts: 20,
                 ..coprocessor::Request::default()
@@ -2163,10 +2199,10 @@ mod tests {
             &mut store,
             &coprocessor::Request {
                 tp: REQ_TYPE_DAG,
-                data,
+                data: data.into(),
                 ranges: vec![coprocessor::KeyRange {
-                    start: range_start,
-                    end: range_end,
+                    start: range_start.into(),
+                    end: range_end.into(),
                 }],
                 start_ts: 20,
                 ..coprocessor::Request::default()
@@ -2280,10 +2316,10 @@ mod tests {
             &mut store,
             &coprocessor::Request {
                 tp: REQ_TYPE_DAG,
-                data,
+                data: data.into(),
                 ranges: vec![coprocessor::KeyRange {
-                    start: range_start,
-                    end: range_end,
+                    start: range_start.into(),
+                    end: range_end.into(),
                 }],
                 start_ts: 20,
                 ..coprocessor::Request::default()
@@ -2395,10 +2431,10 @@ mod tests {
             &mut store,
             &coprocessor::Request {
                 tp: REQ_TYPE_DAG,
-                data,
+                data: data.into(),
                 ranges: vec![coprocessor::KeyRange {
-                    start: range_start,
-                    end: range_end,
+                    start: range_start.into(),
+                    end: range_end.into(),
                 }],
                 start_ts: 20,
                 ..coprocessor::Request::default()
@@ -2519,10 +2555,10 @@ mod tests {
             &mut store,
             &coprocessor::Request {
                 tp: REQ_TYPE_DAG,
-                data,
+                data: data.into(),
                 ranges: vec![coprocessor::KeyRange {
-                    start: range_start,
-                    end: range_end,
+                    start: range_start.into(),
+                    end: range_end.into(),
                 }],
                 start_ts: 20,
                 ..coprocessor::Request::default()
@@ -2624,10 +2660,10 @@ mod tests {
         let (range_start, range_end) = tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
         coprocessor::Request {
             tp: REQ_TYPE_DAG,
-            data,
+            data: data.into(),
             ranges: vec![coprocessor::KeyRange {
-                start: range_start,
-                end: range_end,
+                start: range_start.into(),
+                end: range_end.into(),
             }],
             start_ts: 20,
             ..coprocessor::Request::default()

@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-log = { path = "../tidb-log" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

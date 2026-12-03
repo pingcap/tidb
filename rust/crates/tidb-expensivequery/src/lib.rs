@@ -25,6 +25,10 @@
 //! and per transaction (it carries the time over while `CurTxnStartTS`
 //! stays).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};

@@ -14,6 +14,10 @@
 
 //! Go `pkg/statistics/handle/autoanalyze/refresher`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use chrono::Utc;
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};

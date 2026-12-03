@@ -15,4 +15,7 @@ tidb-dxf = { path = "../tidb-dxf" }
 tidb-dxf-handle = { path = "../tidb-dxf-handle" }
 tidb-dxf-storage = { path = "../tidb-dxf-storage" }
 tidb-gocontext = { path = "../tidb-gocontext" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

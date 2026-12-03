@@ -470,6 +470,8 @@ pub fn cached_physical_query_plan(
     let physical = match fast {
         Some(physical) => physical,
         None => {
+            // Go `generateNewPlan` -> `Optimize`'s warm-up (`optimize.go:361`).
+            ctx.advise_txn_warmup();
             crate::statement_plan::planner_physical_query(
                 hooks,
                 query,
@@ -1271,6 +1273,9 @@ pub fn cached_dml_physical_plan(
     };
     if let tidb_ast::DmlStmt::Insert(insert) = dml.as_ref() {
         ctx.start_prepared_range_tracking();
+        // Go `generateNewPlan` -> `Optimize`'s warm-up: an INSERT has no fast
+        // plan (`optimize.go:361`).
+        ctx.advise_txn_warmup();
         let (built, _, _) =
             crate::statement_plan::insert_plan(hooks, insert, catalog, current_database, ctx, true)
                 .map_err(crate::optimize::planner_error_to_driver)?;

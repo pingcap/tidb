@@ -21,7 +21,7 @@
 use std::sync::{atomic::AtomicU64, Arc};
 
 use crate::{DistSqlContext, PagingConfig, Priority, ReplicaRead, ReplicaReadType, DistSQLContext};
-use tidb_txnkv::{IsolationLevel, RequestSource};
+use tidb_kv::{IsolationLevel, RequestSource};
 
 /// The immutable, dependency-closed request metadata produced by the builder.
 #[derive(Clone, Debug, Default)]
@@ -31,7 +31,7 @@ pub struct ReadRequestMetadata {
     /// Effective transaction isolation.
     pub isolation_level: IsolationLevel,
     /// Effective KV priority.
-    pub priority: tidb_txnkv::Priority,
+    pub priority: tidb_kv::Priority,
     /// Source `NotFillCache` setting.
     pub not_fill_cache: bool,
     /// Source statement task identifier.
@@ -63,9 +63,9 @@ pub struct ReadRequestMetadata {
     /// Shared statement-wide accumulator, when enabled.
     pub max_keys_read_counter: Option<Arc<AtomicU64>>,
     /// Query-scoped per-store coprocessor limiter.
-    pub query_cop_store_limiter: Option<Arc<tidb_txnkv::QueryCopStoreLimiter>>,
+    pub query_cop_store_limiter: Option<Arc<tidb_kv::QueryCopStoreLimiter>>,
     /// Go `SetFromSessionVars`'s `RunawayChecker`.
-    pub runaway_checker: Option<Arc<dyn tidb_txnkv::RunawayChecker>>,
+    pub runaway_checker: Option<Arc<dyn tidb_kv::RunawayChecker>>,
 }
 
 impl ReadRequestMetadata {
@@ -170,10 +170,10 @@ impl ReadRequestBuilder {
     }
 }
 
-const fn kv_priority(priority: Priority) -> tidb_txnkv::Priority {
+const fn kv_priority(priority: Priority) -> tidb_kv::Priority {
     match priority {
-        Priority::None | Priority::Delayed => tidb_txnkv::Priority::Normal,
-        Priority::Low => tidb_txnkv::Priority::Low,
-        Priority::High => tidb_txnkv::Priority::High,
+        Priority::None | Priority::Delayed => tidb_kv::Priority::Normal,
+        Priority::Low => tidb_kv::Priority::Low,
+        Priority::High => tidb_kv::Priority::High,
     }
 }

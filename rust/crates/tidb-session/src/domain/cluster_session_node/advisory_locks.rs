@@ -99,7 +99,7 @@ impl SessionAdvisoryLockService {
             .map_err(|error| AdvisoryLockError::Internal(error.message))?;
         // Go `advisoryLock`'s `kv.WithInternalSourceType(a.ctx,
         // kv.InternalTxnOthers)`.
-        session.set_internal_request_source(tidb_txnkv::INTERNAL_TXN_OTHERS);
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_OTHERS);
         Ok(AdvisoryLock { session })
     }
 }

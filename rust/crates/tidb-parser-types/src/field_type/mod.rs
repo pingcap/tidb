@@ -24,7 +24,7 @@ use crate::EvalType;
 use tidb_charset::{Charset, Collation};
 use tidb_goruntime::GoString;
 use tidb_parser_format::output_format;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
 
 pub use builder::FieldTypeBuilder;
@@ -487,16 +487,6 @@ impl FieldTypeCode {
             _ => (-1, -1),
         }
     }
-
-    /// Go `types.ConvertBetweenCharAndVarchar` (`field_type.go:1609`). The
-    /// `char -> varchar` half is gated on new collations, which this port
-    /// runs enabled (the bootstrap freezes
-    /// `new_collations_enabled_on_first_bootstrap` true), so the gate is a
-    /// constant here and named rather than threaded.
-    pub const fn convert_between_char_and_varchar(self, to: Self) -> bool {
-        (self.is_type_varchar() && matches!(to, Self::String))
-            || (matches!(self, Self::String) && to.is_type_varchar())
-    }
 }
 
 /// The source-backed `FieldType` metadata required to choose binary versus
@@ -539,11 +529,8 @@ impl PartialEq for FieldType {
         {
             return false;
         }
-        let self_elems = self.elems.snapshot();
-        let other_elems = other.elems.snapshot();
-        let self_flags = self.elems_is_binary_literal.snapshot();
-        let other_flags = other.elems_is_binary_literal.snapshot();
-        self_elems == other_elems && self_flags == other_flags
+        self.elems.equal_elements(&other.elems)
+            && self.elems_is_binary_literal.equal_elements(&other.elems_is_binary_literal)
     }
 }
 
@@ -950,6 +937,9 @@ impl FieldType {
 
     /// Mirrors the expression-oriented `FieldType.Equal` rules.
     pub fn equal(&self, other: &Self) -> bool {
+        if self.elems.len() != other.elems.len() {
+            return false;
+        }
         let type_equal = self.code() == other.code()
             || matches!(
                 (self.code(), other.code()),
@@ -966,12 +956,14 @@ impl FieldType {
             && self.collation_name == other.collation_name
             && flen_equal
             && self.is_unsigned() == other.is_unsigned()
-            && self.elems.snapshot() == other.elems.snapshot()
+            && self.elems.equal_elements(&other.elems)
     }
 
     /// Mirrors `FieldType.PartialEqual`, including NOT NULL semantics.
     pub fn partial_equal(&self, other: &Self, unsafe_string_length: bool) -> bool {
-        if self.has_flag(FieldTypeFlags::NOT_NULL) != other.has_flag(FieldTypeFlags::NOT_NULL) {
+        if self.elems.len() != other.elems.len()
+            || self.has_flag(FieldTypeFlags::NOT_NULL) != other.has_flag(FieldTypeFlags::NOT_NULL)
+        {
             return false;
         }
         if !unsafe_string_length
@@ -983,7 +975,7 @@ impl FieldType {
         self.charset_name == other.charset_name
             && self.collation_name == other.collation_name
             && self.is_unsigned() == other.is_unsigned()
-            && self.elems.snapshot() == other.elems.snapshot()
+            && self.elems.equal_elements(&other.elems)
     }
 
     /// Mirrors `FieldType.HasCharset`.
@@ -1176,7 +1168,10 @@ impl FieldType {
     /// Formats the compact information-schema spelling. The boolean is the
     /// source `TiDBStrictIntegerDisplayWidth` switch.
     pub fn compact_str(&self, strict_integer_display_width: bool) -> String {
-        let mut suffix = String::new();
+        let name = type_to_str(self.code(), &self.charset_name);
+        // InfoSchemaStr can append " unsigned" to a bare type name.
+        let mut output = String::with_capacity(name.len() + " unsigned".len());
+        output.push_str(name);
         let (default_flen, default_decimal) = self.code().default_length_and_decimal();
         let decimal_not_default = self.decimal != default_decimal
             && self.decimal != 0
@@ -1193,41 +1188,43 @@ impl FieldType {
         };
         match self.code() {
             FieldTypeCode::Enum | FieldTypeCode::Set => {
-                suffix.push_str("('");
+                output.push_str("('");
                 self.elems.with_visible(|elements| {
                     for (index, elem) in elements.iter().enumerate() {
                         if index != 0 {
-                            suffix.push_str("','");
+                            output.push_str("','");
                         }
                         // Go `OutputFormat` ranges over a string, replacing
                         // each invalid byte with U+FFFD before applying its
                         // four rune escapes.
-                        suffix.push_str(&output_format(&elem.to_utf8_lossy_go()));
+                        output.push_str(&output_format(&elem.to_utf8_lossy_go()));
                     }
                 });
-                suffix.push_str("')");
+                output.push_str("')");
             }
             FieldTypeCode::Timestamp | FieldTypeCode::Datetime | FieldTypeCode::Duration => {
                 if decimal_not_default {
-                    suffix = format!("({display_decimal})");
+                    write!(output, "({display_decimal})").unwrap();
                 }
             }
             FieldTypeCode::Double | FieldTypeCode::Float => {
                 if decimal_not_default {
-                    suffix = format!("({display_flen},{display_decimal})");
+                    write!(output, "({display_flen},{display_decimal})").unwrap();
                 }
             }
-            FieldTypeCode::NewDecimal => suffix = format!("({display_flen},{display_decimal})"),
+            FieldTypeCode::NewDecimal => {
+                write!(output, "({display_flen},{display_decimal})").unwrap();
+            }
             FieldTypeCode::Bit
             | FieldTypeCode::Varchar
             | FieldTypeCode::String
-            | FieldTypeCode::VarString => suffix = format!("({display_flen})"),
+            | FieldTypeCode::VarString => write!(output, "({display_flen})").unwrap(),
             FieldTypeCode::Tiny => {
                 if !strict_integer_display_width
                     || self.has_flag(FieldTypeFlags::ZEROFILL)
                     || display_flen == 1
                 {
-                    suffix = format!("({display_flen})");
+                    write!(output, "({display_flen})").unwrap();
                 }
             }
             FieldTypeCode::Short
@@ -1235,17 +1232,17 @@ impl FieldType {
             | FieldTypeCode::Long
             | FieldTypeCode::LongLong => {
                 if !strict_integer_display_width || self.has_flag(FieldTypeFlags::ZEROFILL) {
-                    suffix = format!("({display_flen})");
+                    write!(output, "({display_flen})").unwrap();
                 }
             }
-            FieldTypeCode::Year => suffix = format!("({})", self.flen),
+            FieldTypeCode::Year => write!(output, "({})", self.flen).unwrap(),
             FieldTypeCode::VectorFloat32 if self.flen != UNSPECIFIED_LENGTH => {
-                suffix = format!("({})", self.flen)
+                write!(output, "({})", self.flen).unwrap()
             }
-            FieldTypeCode::Null => suffix = "(0)".to_owned(),
+            FieldTypeCode::Null => output.push_str("(0)"),
             _ => {}
         }
-        format!("{}{}", type_to_str(self.code(), &self.charset_name), suffix)
+        output
     }
 
     /// Mirrors Go `table.Column.GetTypeDesc`: the compact spelling with the
@@ -1267,37 +1264,38 @@ impl FieldType {
 
     /// Mirrors `FieldType.InfoSchemaStr`.
     pub fn info_schema_str(&self, strict_integer_display_width: bool) -> String {
-        let suffix = if self.is_unsigned()
+        let mut output = self.compact_str(strict_integer_display_width);
+        if self.is_unsigned()
             && !matches!(self.code(), FieldTypeCode::Bit | FieldTypeCode::Year)
         {
-            " unsigned"
-        } else {
-            ""
-        };
-        format!("{}{suffix}", self.compact_str(strict_integer_display_width))
+            output.push_str(" unsigned");
+        }
+        output
     }
 
     /// Mirrors `FieldType.String` with TiDB's runtime display-width policy.
     pub fn source_string(&self) -> String {
-        let mut parts = vec![self.compact_str(STRICT_INTEGER_DISPLAY_WIDTH)];
+        let mut output = self.compact_str(STRICT_INTEGER_DISPLAY_WIDTH);
         if self.is_unsigned() {
-            parts.push("UNSIGNED".to_owned());
+            output.push_str(" UNSIGNED");
         }
         if self.has_flag(FieldTypeFlags::ZEROFILL) {
-            parts.push("ZEROFILL".to_owned());
+            output.push_str(" ZEROFILL");
         }
         if self.has_flag(FieldTypeFlags::BINARY) && self.code() != FieldTypeCode::String {
-            parts.push("BINARY".to_owned());
+            output.push_str(" BINARY");
         }
         if self.code().is_type_char() || self.code().is_type_blob() {
             if !self.charset_name.is_empty() && self.charset_name.as_ref() != "binary" {
-                parts.push(format!("CHARACTER SET {}", self.charset_name));
+                output.push_str(" CHARACTER SET ");
+                output.push_str(&self.charset_name);
             }
             if !self.collation_name.is_empty() && self.collation_name.as_ref() != "binary" {
-                parts.push(format!("COLLATE {}", self.collation_name));
+                output.push_str(" COLLATE ");
+                output.push_str(&self.collation_name);
             }
         }
-        parts.join(" ")
+        output
     }
 
     /// Restores the field type using Go's default restore flags into its
@@ -1317,12 +1315,7 @@ impl FieldType {
                             output.push(b',');
                         }
                         output.push(b'\'');
-                        for byte in elem.as_bytes() {
-                            output.push(*byte);
-                            if *byte == b'\'' {
-                                output.push(*byte);
-                            }
-                        }
+                        append_enum_bytes(&mut output, elem.as_bytes());
                         output.push(b'\'');
                     }
                 });
@@ -1357,7 +1350,7 @@ impl FieldType {
         if self.code().is_type_char() || self.code().is_type_blob() {
             if !self.charset_name.is_empty() && self.charset_name.as_ref() != "binary" {
                 output.extend_from_slice(b" CHARACTER SET ");
-                output.extend_from_slice(self.charset_name.to_uppercase().as_bytes());
+                output.extend_from_slice(tidb_mysql::to_uppercase_cow(&self.charset_name).as_bytes());
             }
             if !self.collation_name.is_empty() && self.collation_name.as_ref() != "binary" {
                 output.extend_from_slice(b" COLLATE ");
@@ -1372,7 +1365,13 @@ impl FieldType {
     /// authoritative method instead.
     #[must_use]
     pub fn restore(&self) -> String {
-        GoString::from(self.restore_bytes()).to_utf8_lossy_go()
+        let bytes = self.restore_bytes();
+        if bytes.len() >= 64 {
+            // Use the vectorized decoder on long ENUM and SET payloads.
+            return tidb_goruntime::decode_go_utf8_lossy(bytes.as_slice());
+        }
+        String::from_utf8(bytes)
+            .unwrap_or_else(|error| tidb_goruntime::decode_go_utf8_lossy(error.as_bytes()))
     }
 
     /// Restores the restricted type grammar used by `CAST` expressions.
@@ -1394,7 +1393,7 @@ impl FieldType {
                         && self.charset_name.as_ref() != "utf8mb4"
                     {
                         output.push_str(" CHARSET ");
-                        output.push_str(&self.charset_name.to_uppercase());
+                        output.push_str(&tidb_mysql::to_uppercase_cow(&self.charset_name));
                     }
                 }
             }
@@ -1437,6 +1436,36 @@ impl FieldType {
             output.push_str(" ARRAY");
         }
         output
+    }
+}
+
+// SQL restore doubles single quotes and preserves all other source bytes.
+fn append_enum_bytes(output: &mut Vec<u8>, value: &[u8]) {
+    let Some(first) = memchr::memchr(b'\'', value) else {
+        // Leave room for the closing quote and parenthesis.
+        output.reserve(value.len() + 2);
+        output.extend_from_slice(value);
+        return;
+    };
+    let quotes = 1 + memchr::memchr_iter(b'\'', &value[first + 1..]).count();
+    output.reserve(value.len() + quotes + 2);
+    output.extend_from_slice(&value[..first]);
+    let value = &value[first..];
+    if quotes > value.len() / 8 {
+        for &byte in value {
+            output.push(byte);
+            if byte == b'\'' {
+                output.push(byte);
+            }
+        }
+    } else {
+        let mut start = 0;
+        for index in memchr::memchr_iter(b'\'', value) {
+            output.extend_from_slice(&value[start..=index]);
+            // Include this quote again at the start of the next span.
+            start = index;
+        }
+        output.extend_from_slice(&value[start..]);
     }
 }
 
@@ -1548,6 +1577,13 @@ mod tests {
     /// Go `FieldType.RestoreAsCastType` emits the explicit charset clause for
     /// every charset other than `binary` and `utf8mb4`, including an empty
     /// source spelling. Keep that degenerate-but-observable output intact.
+    #[test]
+    fn restore_charset_uses_go_simple_uppercase() {
+        let field = FieldType::parser(FieldTypeCode::String).with_charset_name("ußﬂ");
+        assert_eq!(field.restore_bytes(), "CHAR CHARACTER SET Ußﬂ".as_bytes());
+        assert_eq!(field.restore_as_cast_type(true), "CHAR CHARSET Ußﬂ");
+    }
+
     #[test]
     fn restore_as_cast_type_keeps_explicit_empty_charset_clause() {
         let field_type = FieldType::new(FieldTypeCode::VarString)

@@ -73,7 +73,7 @@ impl<C: Columns + Send> Executor for ExpandExec<C> {
         self.input.reset();
         self.level = usize::MAX;
         self.done = false;
-        self.tracker.replace_bytes_used(self.input.memory_usage());
+        self.tracker.replace_bytes_used(self.input.memory_usage())?;
         Ok(())
     }
 
@@ -82,12 +82,13 @@ impl<C: Columns + Send> Executor for ExpandExec<C> {
         if self.done || self.levels.is_empty() {
             return Ok(());
         }
-        self.memory.check()?;
+        // The kill check before the call is `exec.Next`'s; the one after the
+        // charge below stands for Go's `memTracker.Consume`.
         if self.level >= self.levels.len() {
             self.input
                 .set_required_rows(req.required_rows() as isize, self.meta.max_chunk_size());
             self.child.next(&mut self.input)?;
-            self.tracker.replace_bytes_used(self.input.memory_usage());
+            self.tracker.replace_bytes_used(self.input.memory_usage())?;
             self.memory.check()?;
             if self.input.num_rows() == 0 {
                 self.done = true;
@@ -111,7 +112,7 @@ impl<C: Columns + Send> Executor for ExpandExec<C> {
 
     fn close(&mut self) -> Result<(), ExecError> {
         self.input = Chunk::new_empty_chunk(self.child.ret_field_types());
-        self.tracker.replace_bytes_used(0);
+        self.tracker.replace_bytes_used(0)?;
         self.child.close()
     }
     fn schema(&self) -> &Schema {
@@ -133,7 +134,7 @@ impl<C: Columns + Send> Executor for ExpandExec<C> {
 
 impl<C: Columns> Drop for ExpandExec<C> {
     fn drop(&mut self) {
-        self.tracker.replace_bytes_used(0);
+        let _ = self.tracker.replace_bytes_used(0);
     }
 }
 

@@ -3,6 +3,10 @@
 //! (`store.go`, `interface.go`). The S3 client itself is
 //! `tidb-planner-extstore`'s; flag parsing is not ported.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_proto::backup::S3;
 
 /// Go `OSSProvider`.

@@ -15,4 +15,8 @@
 //! Go `pkg/store/driver`: the node's one store over TiKV and PD (`tikvStore`)
 //! and the transaction options every session's transaction opens with.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod real_tikv_read;

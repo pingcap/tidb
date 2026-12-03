@@ -37,6 +37,10 @@
 //! [`crate::real_tikv_ddl::DdlSessionPool`] the node hands
 //! [`RealClusterDdl`].
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod cluster_bdr;
 /// Go `pkg/ddl/index.go` distributed-task control.
 pub mod index;
@@ -46,6 +50,8 @@ pub mod cluster_ddl;
 pub mod ddl_running_jobs;
 pub mod job_control;
 mod job_ctx;
+pub use job_ctx::SchemaVersionManager;
+pub use job_submitter::LimitJobCh;
 pub mod job_txn;
 mod job_submitter;
 pub mod ddl_affinity;
@@ -161,6 +167,11 @@ pub(crate) fn isolate_process_globals() -> bool {
 pub mod backfilling_dist_executor;
 /// Go distributed backfill scheduler.
 pub mod backfilling_dist_scheduler;
+
+/// Go `EnableSplitTableRegion` (`pkg/ddl/ddl.go`): whether a newly created
+/// table gets a Region of its own. Off unless the server's `split-table`
+/// turns it on (`setGlobalVars`), so a test's tables share one Region.
+pub static ENABLE_SPLIT_TABLE_REGION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Go `delayForAsyncCommit` (`pkg/ddl/ddl.go`): without the metadata lock,
 /// a DDL step that must not race an async-commit or 1PC transaction still

@@ -20,3 +20,6 @@ tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 rand = "0.10"
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

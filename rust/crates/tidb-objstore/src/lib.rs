@@ -6,6 +6,10 @@
 //! Errors are Go's `error.Error()` text; as in Go, none of them quotes a
 //! credential-bearing URL unredacted.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod options;
 
 mod cloud;

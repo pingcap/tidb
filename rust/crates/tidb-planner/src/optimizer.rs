@@ -102,6 +102,8 @@ pub trait OptimizeContext:
     fn in_explain_stmt(&self) -> bool;
     /// Go `SessionVars.RangeMaxSize`.
     fn range_max_size(&self) -> i64;
+    /// Go `SessionVars.RangeMaxCount`.
+    fn range_max_count(&self) -> i64;
     /// Go `SessionVars.SelectivityFactor`.
     fn selectivity_factor(&self) -> f64;
     /// Go's range-fallback warning hook (`StmtCtx.RecordRangeFallback`).
@@ -137,7 +139,7 @@ pub trait OptimizeContext:
     fn enable_outer_join_reorder(&self) -> bool;
     /// Go `SessionVars.EnableAdvancedJoinHint`.
     fn enable_advanced_join_hint(&self) -> bool;
-    /// Go `StmtCtx.GetIndexForce()`.
+    /// Go `StatementContext.GetIndexForce()`.
     fn get_index_force(&self) -> bool;
     /// Go `SessionVars.EnableSkewDistinctAgg`.
     fn enable_skew_distinct_agg(&self) -> bool;
@@ -183,7 +185,7 @@ pub trait OptimizeContext:
     fn set_alloc(&self, valid: bool);
     /// Go `SessionVars.MaxChunkSize`.
     fn max_chunk_size(&self) -> usize;
-    /// Go `StmtCtx.AppendWarning` / `AppendNote` for a task warning.
+    /// Go `StatementContext.AppendWarning` / `AppendNote` for a task warning.
     fn append_task_warning(&self, note: bool, code: u16, message: &str);
     /// Go `DurationOptimizer.LogicalOpt`.
     fn set_logical_opt(&self, duration: Duration);
@@ -416,7 +418,7 @@ pub fn check_partial_index_paths<C: OptimizeContext>(
     use tidb_planner_core_operator_logicalop::fold::{Descend, OwnedRewrite, fold_owned};
 
     struct PartialIndexChecker<'a> {
-        resolver: &'a tidb_expr::column_resolver::ZonedNoResolver,
+        resolver: &'a dyn tidb_expr::column_resolver::ColumnResolver,
         use_plan_cache: bool,
         opt_prefix_index_single_scan: bool,
     }
@@ -441,10 +443,9 @@ pub fn check_partial_index_paths<C: OptimizeContext>(
         }
     }
 
-    let resolver = tidb_expr::column_resolver::ZonedNoResolver::with_like_default_escape(
-        ctx.session_zone(),
-        tidb_exprctx::Columns::like_default_escape(ctx),
-    );
+    // Go parses the predicate with `ds.SCtx().GetExprCtx()`: the session's
+    // SQL mode and zone fold its constants as they fold the filters'.
+    let resolver = tidb_expr::column_resolver::ContextResolver(ctx);
     fold_owned(
         &mut PartialIndexChecker {
             resolver: &resolver,
@@ -518,6 +519,8 @@ pub fn physical_optimize<C: OptimizeContext>(
     col_ref_from_update_plan: &BTreeSet<i64>,
     used_stats_recorder: &dyn UsedStatsRecorder,
 ) -> Result<(PhysicalPlan, f64), PlanError> {
+    // Go `doOptimize`, right before `physicalOptimize`.
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/core/ConsumeVolcanoOptimizePanic");
     let begin_physical_opt = ctx.take_begin_physical_opt().unwrap_or_else(Instant::now);
     let optimizer_cost_env = ctx.optimizer_cost_env();
     let coster = Ver2Coster::from_env(optimizer_cost_env)
@@ -560,6 +563,12 @@ pub fn physical_optimize<C: OptimizeContext>(
     .with_partial_ordered_index_for_topn(ctx.is_partial_ordered_index_for_top_n_enabled())
     .with_opt_prefix_index_single_scan(ctx.opt_prefix_index_single_scan())
     .with_allow_prefer_range_scan(ctx.allow_prefer_range_scan())
+    .with_range_max_count(ctx.range_max_count())
+    // Go `compareCandidates`: `fixcontrol.GetIntWithDefault(..., Fix45132, 1000)`.
+    .with_index_join_skyline_threshold(
+        ctx.optimizer_fix_control()
+            .get_int_with_default(tidb_fixcontrol::FIX_45132, 1000) as f64,
+    )
     .with_prefer_index_merge_by_fix_control(
         ctx.optimizer_fix_control()
             .get_bool_with_default(tidb_fixcontrol::FIX_52869, false),
@@ -598,6 +607,7 @@ pub fn physical_optimize<C: OptimizeContext>(
     .with_limit_push_down_threshold(ctx.limit_push_down_threshold())
     .with_paging(optimizer_cost_env.session.enable_paging)
     .with_hash_join_concurrency(optimizer_cost_env.session.hash_join_concurrency.max(1.0) as usize)
+    .with_in_restricted_sql(ctx.in_restricted_sql())
     .with_use_hash_join_v2(optimizer_cost_env.session.use_hash_join_v2)
     .with_disable_hash_join(!ctx.enable_hash_join())
     .with_apply_cache_capacity(ctx.apply_cache_capacity())
@@ -900,6 +910,7 @@ impl InitStats<'_> {
             path.table_filters.clear();
             path.count_after_index = None;
             path.correlated_access_count = 0;
+            path.const_col_ids.clear();
             path.is_single_scan = None;
         }
         source.access_path_min_selectivity = 1.0;

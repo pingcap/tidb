@@ -5,24 +5,74 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Go pkg/kv for the TiDB Rust rewrite."
-
-[dependencies]
-tidb-dbterror = { path = "../tidb-dbterror" }
-tidb-exeerrors = { path = "../tidb-exeerrors" }
-tidb-errno = { path = "../tidb-errno" }
-tidb-terror = { path = "../tidb-terror" }
-async-trait.workspace = true
-base64.workspace = true
-serde = { workspace = true }
-serde_json = { workspace = true }
-smallvec = { workspace = true }
-tidb-txnkv = { path = "../tidb-txnkv" }
-tidb-intest = { path = "../tidb-intest" }
-tikv-client = { workspace = true }
-tokio = { workspace = true }
-
-[dev-dependencies]
+description = "Source-backed transactional KV primitives for the TiDB Rust rewrite."
+autotests = false
 
 [lints]
 workspace = true
+
+[dependencies]
+tidb-keyspace = { path = "../tidb-keyspace" }
+tidb-metaservice = { path = "../tidb-metaservice" }
+tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-dbterror = { path = "../tidb-dbterror" }
+tidb-exeerrors = { path = "../tidb-exeerrors" }
+tidb-model = { path = "../tidb-model" }
+tidb-intest = { path = "../tidb-intest" }
+base64.workspace = true
+serde = { workspace = true }
+smallvec = { workspace = true }
+tidb-errno = { path = "../tidb-errno" }
+tidb-terror = { path = "../tidb-terror" }
+tidb-mysql = { path = "../tidb-mysql" }
+tidb-trxevents = { path = "../tidb-trxevents" }
+tidb-tiflash = { path = "../tidb-tiflash" }
+tidb-resourcegrouptag = { path = "../tidb-resourcegrouptag" }
+tidb-go-time-layout = { path = "../tidb-go-time-layout" }
+tidb-logutil = { path = "../tidb-logutil" }
+tidb-paging = { path = "../tidb-paging" }
+tidb-memory = { path = "../tidb-memory" }
+tidb-tiflashcompute = { path = "../tidb-tiflashcompute" }
+tidb-tracing = { path = "../tidb-tracing" }
+tidb-metrics = { path = "../tidb-metrics" }
+reqwest = { workspace = true, features = ["blocking"] }
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures.workspace = true
+futures-timer.workspace = true
+hashbrown.workspace = true
+hyper.workspace = true
+prost.workspace = true
+serde_json.workspace = true
+tidb-codec = { path = "../tidb-codec" }
+tidb-datatype = { path = "../tidb-datatype" }
+tidb-hack = { path = "../tidb-hack" }
+tidb-log = { path = "../tidb-log" }
+tidb-proto = { path = "../tidb-proto" }
+tidb-pd-client = { path = "../tidb-pd-client" }
+tidb-vardef = { path = "../tidb-vardef" }
+tikv-client.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tidb-failpoint = { path = "../tidb-failpoint" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-store-driver-error = { path = "../tidb-store-driver-error" }
+tidb-tablecodec = { path = "../tidb-tablecodec" }
+tonic-prost.workspace = true
+
+[features]
+# Go's failpoints (tidb-failpoint), compiled in for tests.
+failpoints = ["tidb-failpoint/failpoints"]
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[bench]]
+name = "kv"
+harness = false

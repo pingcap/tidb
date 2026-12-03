@@ -20,3 +20,6 @@ tidb-context = { path = "../tidb-context" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-vardef = { path = "../tidb-vardef" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

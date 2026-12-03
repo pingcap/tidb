@@ -16,6 +16,10 @@
 //! Go `pkg/objstore/recording`: the requests and bytes a component made to
 //! object storage.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 

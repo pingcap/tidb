@@ -14,6 +14,10 @@
 
 //! Shared SQL execution contracts from `pkg/util/sqlexec`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::any::Any;
 use std::error::Error;
 use std::sync::Arc;
@@ -353,7 +357,7 @@ pub fn drain_record_set_and_close(
 }
 
 /// Go `ExecSQL`.
-pub fn execute_sql(
+pub fn exec_sql(
     context: &dyn ExecutionContext,
     executor: &dyn SqlExecutor,
     sql: &str,

@@ -19,7 +19,7 @@ use tidb_codec::{encode_int, encode_key};
 use tidb_tablecodec::table_key::encode_row_key;
 use tidb_datatype::Datum;
 use tidb_distsql::{table_handles_to_kv_ranges, KvRequestBuilder};
-use tidb_txnkv::{CommonHandle, Handle, IntHandle, PartitionHandle};
+use tidb_kv::{CommonHandle, Handle, IntHandle, PartitionHandle};
 
 fn int(value: i64) -> Handle {
     Handle::Int(IntHandle::new(value))
@@ -43,7 +43,7 @@ fn expected_range(table_id: i64, start: i64, end: i64) -> (Vec<u8>, Vec<u8>) {
     encode_int(&mut low, start);
     let mut high = Vec::new();
     encode_int(&mut high, end);
-    let high = tidb_txnkv::Key::from_bytes(high).prefix_next();
+    let high = tidb_kv::Key::from_bytes(high).prefix_next();
     (
         encode_row_key(table_id, &low),
         encode_row_key(table_id, high.as_bytes()),
@@ -136,7 +136,7 @@ fn common_handles_remain_canonical_point_ranges() {
     let (ranges, hints) = table_handles_to_kv_ranges(9, &handles);
     assert_eq!(hints, [1]);
     assert_eq!(ranges[0].start_key, encode_row_key(9, &stored));
-    let end = tidb_txnkv::Key::from_bytes(stored).next();
+    let end = tidb_kv::Key::from_bytes(stored).next();
     assert_eq!(ranges[0].end_key, encode_row_key(9, end.as_bytes()));
 }
 
@@ -151,7 +151,7 @@ fn partition_wrapped_common_handle_uses_physical_table_id() {
     let (ranges, hints) = table_handles_to_kv_ranges(9, &handles);
     assert_eq!(hints, [1]);
     assert_eq!(ranges[0].start_key, encode_row_key(17, &stored));
-    let end = tidb_txnkv::Key::from_bytes(stored).next();
+    let end = tidb_kv::Key::from_bytes(stored).next();
     assert_eq!(ranges[0].end_key, encode_row_key(17, end.as_bytes()));
 }
 

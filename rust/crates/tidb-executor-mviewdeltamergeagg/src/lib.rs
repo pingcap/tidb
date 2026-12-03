@@ -15,6 +15,10 @@
 //! Go master `pkg/executor/mviewdeltamergeagg`: the sink executor that merges
 //! a materialized view's aggregate deltas into its rows.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod exec;
 mod merge;
 mod merge_count;

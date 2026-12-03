@@ -20,6 +20,10 @@
 /// for a thread (address space, committed only as touched). The default
 /// 2 MB thread stack does not hold a debug build's commit path: the client's
 /// prewrite futures overflowed it and aborted the process.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub const WORKER_STACK_BYTES: usize = 32 * 1024 * 1024;
 
 /// Makes [`WORKER_STACK_BYTES`] the default stack of every thread this

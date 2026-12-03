@@ -3,6 +3,9 @@
 //! executable with one test: it changes the process's configured keyspace and
 //! multi-keyspace mode, and restores the mode even when an assertion fails.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 /// Restores the process's multi-keyspace mode when dropped, including while
 /// a failed assertion unwinds.
 struct RestoreMode(bool);

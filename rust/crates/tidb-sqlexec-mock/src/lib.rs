@@ -14,6 +14,10 @@
 
 //! Go `pkg/util/sqlexec/mock`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::VecDeque;
 use std::sync::Mutex;
 

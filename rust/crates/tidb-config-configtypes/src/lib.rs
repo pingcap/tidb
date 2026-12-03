@@ -20,6 +20,10 @@
 //! `KiB` style suffixes as powers of 1024. `Duration` keeps Go
 //! `time.ParseDuration`/`Duration.String()` semantics exactly.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::fmt;
 
 use serde::de::Error as _;

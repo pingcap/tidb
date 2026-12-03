@@ -65,7 +65,7 @@ use tidb_ranger::types::Range;
 #[derive(Clone, Debug)]
 pub(crate) struct PointLock {
     /// How long the lock request waits on a held key.
-    pub(crate) wait: tidb_txnkv::transaction::LockWaitTime,
+    pub(crate) wait: tidb_kv::transaction::LockWaitTime,
     /// Go `IsPessimisticReadConsistency`: lock only existing keys, after
     /// (batch) or while (`lockKeyIfExists`) reading them; repeatable read
     /// locks every named key before reading it.
@@ -74,6 +74,8 @@ pub(crate) struct PointLock {
     pub(crate) lock_state: Option<tidb_sessionctx::select_lock::LockStateObserver>,
     /// Go `TxnCtx.TemporaryTables`, whose keys `doLockKeys` skips.
     pub(crate) temporary_tables: tidb_tblctx::temporary_table::TemporaryTables,
+    /// The session's statement ctx values `newLockCtx` reads.
+    pub(crate) kv_context: Option<tidb_kv::StatementKvContextCell>,
 }
 
 impl PointLock {
@@ -81,7 +83,7 @@ impl PointLock {
     pub(crate) fn lock(
         &self,
         store: &mut dyn tidb_kv::storage::TableStorage,
-        keys: &[tidb_txnkv::Key],
+        keys: &[tidb_kv::Key],
         only_if_exists: bool,
     ) -> Result<(), ExecError> {
         // Go `doLockKeys`: "Skip the temporary table keys."
@@ -93,8 +95,17 @@ impl PointLock {
         if let Some(state) = &self.lock_state {
             state.set(true);
         }
+        // Go `lockKeyBase`: `newLockCtx`, `InitReturnValues`, read
+        // committed's `LockOnlyIfExists`, then `doLockKeys`.
         let locked = store
-            .lock_keys_for_read(keys, self.wait, only_if_exists)
+            .stmt_for_update_ts()
+            .and_then(|for_update_ts| {
+                let mut lock_ctx =
+                    crate::select_lock::new_lock_ctx(for_update_ts, self.kv_context.as_ref(), self.wait, false);
+                lock_ctx.init_return_values(keys.len());
+                lock_ctx.lock_only_if_exists = only_if_exists;
+                store.lock_keys(&mut lock_ctx, keys)
+            })
             .map_err(tidb_table::tables::KvTableError::from);
         if let Some(state) = &self.lock_state {
             state.set(false);

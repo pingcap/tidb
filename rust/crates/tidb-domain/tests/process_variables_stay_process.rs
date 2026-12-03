@@ -20,6 +20,9 @@
 //! over the process statics, still does. Separate executable: the test
 //! changes process state.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_domain::global_sysvars::GlobalSysvars;
 
 /// The process-wide products of the process variables under test, as the

@@ -157,7 +157,7 @@ impl BatchPointGetExec {
         &mut self,
         index_id: i64,
         index_values: &[Vec<Datum>],
-    ) -> Result<(Vec<TableHandle>, Vec<Option<tidb_txnkv::Key>>, Vec<tidb_txnkv::Key>), ExecError> {
+    ) -> Result<(Vec<TableHandle>, Vec<Option<tidb_kv::Key>>, Vec<tidb_kv::Key>), ExecError> {
         let zone = self.decode_context.zone().clone();
         if is_common_handle_read(&self.table, index_id) {
             let handles = index_values
@@ -210,11 +210,11 @@ impl BatchPointGetExec {
 
     /// The record keys of the handles at `positions`, then their index keys.
     fn lock_keys_at(
-        record_keys: &[tidb_txnkv::Key],
-        index_keys: &[Option<tidb_txnkv::Key>],
+        record_keys: &[tidb_kv::Key],
+        index_keys: &[Option<tidb_kv::Key>],
         positions: &[usize],
-    ) -> Vec<tidb_txnkv::Key> {
-        let mut keys: Vec<tidb_txnkv::Key> =
+    ) -> Vec<tidb_kv::Key> {
+        let mut keys: Vec<tidb_kv::Key> =
             positions.iter().filter_map(|position| record_keys.get(*position).cloned()).collect();
         keys.extend(positions.iter().filter_map(|position| index_keys.get(*position).cloned().flatten()));
         keys
@@ -231,6 +231,23 @@ impl BatchPointGetExec {
             self.handles = handles;
             index_keys = keys;
             missing_index_keys = missing;
+            if !common_handle_read {
+                // Go: "The injection is used to simulate following scenario:
+                // 1. Session A create a point get query but pause before second
+                // time `GET` kv from backend 2. Session B create an UPDATE query
+                // to update the record that will be obtained in step 1 3. Then
+                // point get retrieve data from backend after step 2 finished".
+                // Go closes the channel the statement's ctx carries; here the
+                // test registers that signal as step1's call.
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/batchPointGetRepeatableReadTest-step1", |_| {
+                    tidb_failpoint::inject_call(
+                        "github.com/pingcap/tidb/pkg/executor/batchPointGetRepeatableReadTest-step1",
+                        &mut (),
+                    );
+                    // Go: "Wait `UPDATE` finished".
+                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/batchPointGetRepeatableReadTest-step2", |_| {});
+                });
+            }
             if self.handles.is_empty() {
                 // Go: with no row found, repeatable read still locks every
                 // named index key.
@@ -285,7 +302,7 @@ impl BatchPointGetExec {
         // were not routed to one partition could name no key before reading
         // and locks what it found.
         if let Some(lock) = self.lock.clone().filter(|_| !locked_before_read) {
-            let mut lock_record_keys = vec![tidb_txnkv::Key::default(); found_keys.len()];
+            let mut lock_record_keys = vec![tidb_kv::Key::default(); found_keys.len()];
             let mut positions = Vec::new();
             for (position, key) in found_keys.iter().enumerate() {
                 if let Some(key) = key {
@@ -311,7 +328,7 @@ impl BatchPointGetExec {
         record_key: Option<Vec<u8>>,
         idx_key: Option<Vec<u8>>,
     ) -> ExecError {
-        let handles: Vec<tidb_txnkv::Handle> =
+        let handles: Vec<tidb_kv::Handle> =
             match self.handles.iter().map(crate::admin_check::kv_handle_of).collect() {
                 Ok(handles) => handles,
                 Err(error) => return ExecError::unsupported(format!("{error:?}")),
@@ -321,7 +338,7 @@ impl BatchPointGetExec {
         };
         let tbl = self.table.meta().read().clone();
         let idx = index.read().clone();
-        let handle_encode = |_: &tidb_txnkv::Handle| record_key.clone();
+        let handle_encode = |_: &tidb_kv::Handle| record_key.clone();
         let index_encode = |_: &tidb_logutil_consistency::RecordData| idx_key.clone();
         let reporter = tidb_logutil_consistency::Reporter {
             handle_encode: &handle_encode,

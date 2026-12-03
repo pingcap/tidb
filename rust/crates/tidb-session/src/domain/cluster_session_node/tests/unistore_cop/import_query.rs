@@ -441,7 +441,18 @@ fn test_import_query_step() {
     let many_sql = "import into query_many_dst from (select v from query_many) with thread=2";
     let (many_step, many_store, _many_dir) = new_query_step_executor(&stack, &mut tk, many_sql);
     let mut subtask = new_query_subtask(many_store.as_ref(), 4);
+    // Go `syncBeforeSortChunk`: each chunk's encoder reaches it.
+    let sorted_chunks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&sorted_chunks);
+    let sync_before_sort_chunk = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/dxf/importinto/syncBeforeSortChunk",
+        move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
+    );
     many_step.run_subtask(&ctx, &mut subtask).unwrap();
+    drop(sync_before_sort_chunk);
+    assert!(sorted_chunks.load(std::sync::atomic::Ordering::SeqCst) > 0);
     let output = query_step_output(many_store.as_ref(), &subtask);
     let data = output.sorted_data_meta.as_ref().unwrap();
     assert_eq!(data.total_kv_cnt, 2048);
@@ -511,3 +522,4 @@ fn test_import_query_routing() {
     tk.vars.in_mview_maintenance = false;
     assert!(err.contains("mock import from select setup error"), "{err}");
 }
+

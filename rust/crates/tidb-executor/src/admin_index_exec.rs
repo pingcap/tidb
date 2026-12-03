@@ -28,7 +28,7 @@ use tidb_kv::storage::{KvStorage, TableStorage};
 use tidb_model::{ColumnInfo, GoShared, TableInfo};
 use tidb_proto::tipb;
 use tidb_table::tables::{Index, TableCommon, TableHandle};
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use crate::range_group_merge::SelectResult as _;
 
@@ -192,7 +192,7 @@ fn limit_pb(count: u64) -> tipb::Executor {
 /// and the storage new transactions begin on.
 pub(crate) struct AdminIndexContext {
     pub(crate) ctx: crate::StmtContext,
-    pub(crate) client: Arc<dyn tidb_txnkv::Client>,
+    pub(crate) client: Arc<dyn tidb_kv::Client>,
     pub(crate) kv_storage: Arc<dyn KvStorage>,
     pub(crate) init_cap: usize,
     pub(crate) max_chunk_size: usize,
@@ -204,7 +204,7 @@ impl AdminIndexContext {
     fn select(
         &self,
         dag: tipb::DagRequest,
-        key_ranges: Vec<tidb_txnkv::KeyRange>,
+        key_ranges: Vec<tidb_kv::KeyRange>,
         start_ts: u64,
         field_types: &[FieldType],
     ) -> Result<tidb_distsql::select_response::SelectResponseIter, ExecError> {
@@ -215,8 +215,7 @@ impl AdminIndexContext {
             crate::cop_reader::TableRead {
                 store_type: tidb_kv::store_type::StoreType::TiKv,
                 dag,
-                key_ranges,
-                key_range_hints: Vec::new(),
+                key_ranges: tidb_kv::PartitionedKeyRanges::new_non_partitioned(key_ranges).into(),
                 partition_id_and_ranges: Vec::new(),
                 batch_cop: false,
                 schema_version: 0,
@@ -329,14 +328,14 @@ impl RecoverIndexExec {
     }
 
     /// Go `buildRecoverIndexKeyRanges`: `(startHandle, unlimited)`.
-    fn key_ranges(&self, start_handle: Option<&TableHandle>) -> Vec<tidb_txnkv::KeyRange> {
+    fn key_ranges(&self, start_handle: Option<&TableHandle>) -> Vec<tidb_kv::KeyRange> {
         let prefix = tidb_tablecodec::table_key::gen_table_record_prefix(self.physical_id);
         let start_key = match start_handle {
             None => Key::from_bytes(prefix.clone()).next(),
             Some(handle) => Key::from_bytes(tidb_tablecodec::table_key::encode_row_key(self.physical_id, &encoded_handle(handle))).prefix_next(),
         };
         let end_key = Key::from_bytes(prefix).prefix_next();
-        vec![tidb_txnkv::KeyRange { start_key, end_key }]
+        vec![tidb_kv::KeyRange { start_key, end_key }]
     }
 
     /// Go `Next`.
@@ -372,7 +371,7 @@ impl RecoverIndexExec {
             let mut result = BackfillResult::default();
             let mut failure = None;
             let storage = Arc::clone(&self.admin.kv_storage);
-            let outcome = storage.run_in_new_write_txn(tidb_txnkv::INTERNAL_TXN_ADMIN, &mut |start_ts, store| {
+            let outcome = storage.run_in_new_write_txn(tidb_kv::INTERNAL_TXN_ADMIN, &mut |start_ts, store| {
                 match self.backfill_index_in_txn(start_ts, store, current_handle.as_ref()) {
                     Ok(batch) => {
                         result = batch;
@@ -478,9 +477,12 @@ impl RecoverIndexExec {
         let mut distinct_flags = Vec::new();
         let mut row_idx = Vec::new();
         for (i, row) in rows.iter().enumerate() {
-            for entry in self.table.index_entry_keys(&self.index, &row.row, &row.handle, self.physical_id, &zone).map_err(kv_error)? {
-                batch_keys.push(Key::from_bytes(entry.key));
-                distinct_flags.push(entry.distinct);
+            let keys = self.table
+                .index_keys_for_check(&self.index, &row.row, &row.handle, self.physical_id, &zone)
+                .map_err(kv_error)?;
+            for (key, distinct) in keys {
+                batch_keys.push(Key::from_bytes(key));
+                distinct_flags.push(distinct);
                 row_idx.push(i);
             }
         }
@@ -531,7 +533,7 @@ impl RecoverIndexExec {
             store.lock_keys_optimistically(&[Key::from_bytes(record_key)]).map_err(storage_error)?;
             // `index.Create(..., table.WithIgnoreAssertion,
             // table.DupKeyCheckSkip)`: every entry of the row, unchecked.
-            for entry in self.table.index_entry_keys(&self.index, &row.row, &row.handle, self.physical_id, &zone).map_err(kv_error)? {
+            for entry in self.table.index_entries_for_write(&self.index, &row.row, &row.handle, self.physical_id, &zone).map_err(kv_error)? {
                 let value = self
                     .table
                     .gen_index_value(&self.index, &entry.values, &row.row, &row.handle, entry.distinct, self.physical_id, &zone)
@@ -640,7 +642,7 @@ impl CleanupIndexExec {
         loop {
             let mut failure = None;
             let storage = Arc::clone(&self.admin.kv_storage);
-            let outcome = storage.run_in_new_write_txn(tidb_txnkv::INTERNAL_TXN_ADMIN, &mut |start_ts, store| {
+            let outcome = storage.run_in_new_write_txn(tidb_kv::INTERNAL_TXN_ADMIN, &mut |start_ts, store| {
                 let attempt = self
                     .fetch_index(start_ts)
                     .and_then(|()| self.batch_get_record(store))
@@ -693,7 +695,7 @@ impl CleanupIndexExec {
         let dag = self.build_idx_dag_pb()?;
         // Go `buildIndexScan`: the full index range, from after the last key.
         let index_id = if self.index.read().global { self.table.meta().read().id } else { self.physical_id };
-        let mut key_ranges: Vec<tidb_txnkv::KeyRange> = tidb_distsql::index_ranges_to_kv_ranges(
+        let mut key_ranges: Vec<tidb_kv::KeyRange> = tidb_distsql::index_ranges_to_kv_ranges(
             Some(&tidb_exprctx::Columns::time_zone(&self.admin.ctx)),
             &[index_id],
             self.index.read().id,

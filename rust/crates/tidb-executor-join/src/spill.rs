@@ -434,7 +434,8 @@ impl HashJoinSpill {
                 return Err(error);
             }
             self.valid_rows += valid_rows;
-            self.tracker.consume(-released);
+            self.tracker.consume(-released)?;
+            crate::trigger_intest(10)?;
             self.memory.check().map_err(ExecError::from)
         });
         self.action.finish_spill();
@@ -467,6 +468,7 @@ impl HashJoinSpill {
         last_round: usize,
         max_round: usize,
     ) -> Result<(), ExecError> {
+        crate::trigger_intest(10)?;
         self.memory.check().map_err(ExecError::from)?;
         if last_round + 1 > max_round {
             return Err(ExecError::internal("Exceed max spill round"));
@@ -540,6 +542,8 @@ fn spill_segments(
                 disk.add(chunk)
                     .map_err(|error| ExecError::SpillFailed(error.to_string()))?;
                 chunk.reset();
+
+                crate::trigger_intest(2)?;
             }
             chunk.append_uint64(0, segment.hash_values[row]);
             chunk.append_bytes(1, &valid[row..row + 1]);

@@ -15,6 +15,10 @@
 //! Transcreation of Go `pkg/util/disk`: temporary-storage directory lifecycle
 //! and disk-usage tracker constructors.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 mod temp_dir;
 
 pub use temp_dir::{check_and_create_dir, check_and_init_temp_dir, clean_up, initialize_temp_dir};

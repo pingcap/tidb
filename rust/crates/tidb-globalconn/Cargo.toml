@@ -19,3 +19,6 @@ tracing = "0.1"
 [[bench]]
 name = "globalconn"
 harness = false
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

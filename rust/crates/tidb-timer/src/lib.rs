@@ -75,6 +75,10 @@
 //!   watch notifier in [`tidb_timer_tablestore::notifier`]).
 //! - [`runtime`] <- `pkg/timer/runtime` (complete package).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod client;
 pub mod cron;
 pub mod error;

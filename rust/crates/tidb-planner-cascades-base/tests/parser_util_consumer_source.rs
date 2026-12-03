@@ -14,6 +14,9 @@
 
 //! Consumer proof for the `pkg/parser/util.IHasher` dependency boundary.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_parser_util::IHasher;
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
 

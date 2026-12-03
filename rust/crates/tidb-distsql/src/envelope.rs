@@ -185,6 +185,19 @@ impl RequestEnvelope {
     /// partition count. Deferring the rule to Build loses builder call order.
     #[must_use]
     pub fn small_limit_concurrency(&self) -> Option<u64> {
+        self.small_limit_concurrency_for(self.partition_count, None)
+    }
+
+    /// `row_count_upper_bound` is Go `SetDAGRequestWithRowCountUpperBound`'s
+    /// proven bound of the rows the key ranges can return (e48ac5fef19): a
+    /// Scan -> Limit DAG keeps the normal concurrency when the bound is not
+    /// larger than the limit, since the limit can never be reached before
+    /// every cop task finishes.
+    pub(crate) fn small_limit_concurrency_for(
+        &self,
+        partition_count: usize,
+        row_count_upper_bound: Option<u64>,
+    ) -> Option<u64> {
         if self.executors.len() < 2 {
             return None;
         }
@@ -197,27 +210,45 @@ impl RequestEnvelope {
             .filter(|index| *index > 0)
             .and_then(|index| self.executors.get(index))
             .is_some_and(|executor| executor.kind == ExecutorKind::IndexLookup);
-        (small_limit && (self.executors.len() == 2 || index_lookup_pushdown))
-            .then_some(self.partition_count.max(1) as u64)
+        let scan_limit = self.executors.len() == 2
+            && row_count_upper_bound.is_none_or(|bound| second.limit.is_some_and(|limit| bound > limit));
+        (small_limit && (scan_limit || (self.executors.len() > 2 && index_lookup_pushdown)))
+            .then_some(partition_count.max(1) as u64)
     }
 
     /// Applies the only DAG rule owned by Go `Build` itself.
     #[must_use]
     pub fn build_concurrency(&self, current: u64, default_concurrency: u64) -> u64 {
-        if self.executors.len() == 1
-            && self.keep_order
-            && current == default_concurrency
-            && self.executors[0].kind.is_simple_scan()
-        {
-            2
-        } else {
-            current
-        }
+        build_dag_concurrency(self.is_single_scan(), self.keep_order, current, default_concurrency)
+    }
+
+    pub(crate) fn is_single_scan(&self) -> bool {
+        matches!(&self.executors[..], [executor] if executor.kind.is_simple_scan())
     }
 
     /// Returns the source `LimitSize` field from the terminal executor.
     #[must_use]
     pub fn limit_size(&self) -> Option<u64> {
         self.executors.last().and_then(|executor| executor.limit)
+    }
+}
+
+pub(crate) fn build_dag_concurrency(
+    single_scan: bool,
+    keep_order: bool,
+    current: u64,
+    default_concurrency: u64,
+) -> u64 {
+    if single_scan && keep_order && current == default_concurrency {
+        // When the concurrency is too small, Go's TestCoprocessorOOMAction
+        // can't trigger the OOM condition.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/distsql/testRateLimitActionMockConsumeAndAssert")
+            .is_some_and(|val| val.bool())
+        {
+            return current;
+        }
+        2
+    } else {
+        current
     }
 }

@@ -55,29 +55,6 @@ fn lock_operation(flags: KeyFlags) -> kvrpcpb::Op {
     }
 }
 
-fn assertion_from_flags(flags: KeyFlags) -> super::MutationAssertion {
-    if flags.has_assert_exist() {
-        super::MutationAssertion::Exist
-    } else if flags.has_assert_not_exist() {
-        super::MutationAssertion::NotExist
-    } else if flags.has_assert_unknown() {
-        super::MutationAssertion::Unknown
-    } else {
-        super::MutationAssertion::None
-    }
-}
-
-fn mutation_flags_from_key_flags(flags: KeyFlags) -> MutationFlags {
-    MutationFlags {
-        options: MutationOptions::default()
-            .assertion(assertion_from_flags(flags))
-            .need_constraint_check_in_prewrite(flags.has_need_constraint_check_in_prewrite()),
-        pessimistic_locked: flags.has_locked(),
-        shared_locked: flags.has_locked_in_share_mode(),
-        presume_key_not_exists: flags.has_presume_key_not_exists(),
-    }
-}
-
 pub(crate) fn proto_mutations_from_memdb(
     memdb: &MemDb,
     keyspace: Keyspace,
@@ -105,7 +82,7 @@ fn proto_mutations_from_memdb_with_filter(
         let key = iterator.key().to_vec();
         let mut mutation = kvrpcpb::Mutation {
             key: physical_key(&key),
-            assertion: assertion_from_flags(flags).to_proto() as i32,
+            assertion: MutationFlags::from(flags).assertion().to_proto() as i32,
             ..Default::default()
         };
         let operation = if !iterator.has_value() {
@@ -113,11 +90,7 @@ fn proto_mutations_from_memdb_with_filter(
         } else {
             let value = iterator.value().to_vec();
             let unnecessary = if let Some(filter) = filter {
-                match filter.is_unnecessary_key_value(
-                    &key,
-                    &value,
-                    mutation_flags_from_key_flags(flags),
-                ) {
+                match filter.is_unnecessary_key_value(&key, &value, flags.into()) {
                     Ok(unnecessary) => unnecessary,
                     Err(error) => return Err((mutations, error)),
                 }
@@ -275,15 +248,10 @@ pub struct Buffer {
     /// The transaction's single authoritative mutation store. Keys are kept
     /// logical here, like client-go's MemBuffer; physical keyspace prefixes
     /// are added only when constructing TiKV requests.
-    memdb: MemDb,
+    memdb: Arc<MemDb>,
     keyspace: Keyspace,
     primary_key: Option<Key>,
-    /// Snapshot read cache only. Transaction mutations and lock flags live
-    /// exclusively in `memdb`; locking reads never populate this cache.
-    snapshot_entries: BTreeMap<Key, Option<ValueEntry>>,
     is_pessimistic: bool,
-    snapshot_cache_hits: usize,
-    snapshot_cache_size_bytes: i64,
 }
 
 impl Buffer {
@@ -293,13 +261,10 @@ impl Buffer {
 
     pub(crate) fn new_with_keyspace(is_pessimistic: bool, keyspace: Keyspace) -> Buffer {
         Buffer {
-            memdb: MemDb::new(),
+            memdb: Arc::new(MemDb::new()),
             keyspace,
             primary_key: None,
-            snapshot_entries: BTreeMap::new(),
             is_pessimistic,
-            snapshot_cache_hits: 0,
-            snapshot_cache_size_bytes: 0,
         }
     }
 
@@ -327,9 +292,10 @@ impl Buffer {
 
     /// Returns the exact MemDB committed by this transaction. Its public key
     /// surface is logical for both API V1 and V2, matching client-go.
-    pub(crate) fn mem_buffer(&mut self) -> &mut MemDb {
-        &mut self.memdb
+    pub(crate) fn mem_buffer(&self) -> &Arc<MemDb> {
+        &self.memdb
     }
+
 
     pub(crate) fn mem_buffer_readonly(&self) -> &MemDb {
         &self.memdb
@@ -339,68 +305,12 @@ impl Buffer {
         self.memdb.memory_hook_is_set()
     }
 
-    /// Discard values cached by snapshot reads while retaining transaction mutations.
-    pub(crate) fn clear_cached_reads(&mut self) {
-        self.snapshot_entries.clear();
-        // Go SetSnapshotTS drops the map but retains cachedSize and hitCnt.
-    }
 
-    /// Return the number of source snapshot-cache hits observed by this
-    /// buffer. Clearing cached reads deliberately preserves this counter.
-    pub(crate) fn snapshot_cache_hit_count(&self) -> usize {
-        self.snapshot_cache_hits
-    }
 
-    /// Return the number of entries retained solely by snapshot reads.
-    /// Cached misses count as entries, matching client-go's snapshot cache.
-    pub(crate) fn snapshot_cache_size(&self) -> usize {
-        self.snapshot_entries.len()
-    }
 
-    pub(crate) fn snapshot_cache(&self) -> BTreeMap<Key, ValueEntry> {
-        self.snapshot_entries
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone().unwrap_or_default()))
-            .collect()
-    }
 
-    pub(crate) fn update_snapshot_cache(
-        &mut self,
-        keys: impl IntoIterator<Item = Key>,
-        values: &BTreeMap<Key, ValueEntry>,
-    ) {
-        self.update_snapshot_cache_with_limit(keys, values, SNAPSHOT_CACHE_SIZE_LIMIT);
-    }
 
-    fn update_snapshot_cache_with_limit(
-        &mut self,
-        keys: impl IntoIterator<Item = Key>,
-        values: &BTreeMap<Key, ValueEntry>,
-        size_limit: i64,
-    ) {
-        for key in keys {
-            if matches!(self.memdb_value(&key), MutationValue::Undetermined) {
-                self.update_source_snapshot_cache_entry(key.clone(), values.get(&key).cloned());
-            }
-        }
-        self.evict_unneeded_snapshot_cache(values, size_limit);
-    }
 
-    pub(crate) fn clean_snapshot_cache(&mut self, keys: impl IntoIterator<Item = Key>) {
-        for key in keys {
-            // Preserve client-go's probe-visible accounting exactly: CleanCache
-            // charges the key even when it is absent, and an existing entry
-            // additionally charges only its ValueEntry size.
-            self.snapshot_cache_size_bytes -= key.len() as i64;
-            if let Some(value) = self.snapshot_entries.remove(&key) {
-                self.snapshot_cache_size_bytes -= value
-                    .as_ref()
-                    .map_or(std::mem::size_of::<ValueEntry>() as i64, |value| {
-                        value.size() as i64
-                    });
-            }
-        }
-    }
 
     /// Set the primary key if it is not set
     pub fn primary_key_or(&mut self, key: &Key) {
@@ -418,6 +328,16 @@ impl Buffer {
 
     fn physical_key(&self, key: &[u8]) -> Key {
         Key::from(key.to_vec()).encode_keyspace(self.keyspace, KeyMode::Txn)
+    }
+
+    /// client-go `KVUnionStore`'s buffer half for the physical `key`: `None`
+    /// when the MemDB does not determine it (the snapshot answers), else its
+    /// value (`Some(None)` for a deletion).
+    pub(crate) fn local_value(&self, key: &Key) -> Option<Option<Value>> {
+        match self.memdb_value(key) {
+            MutationValue::Determined(value) => Some(value),
+            MutationValue::Undetermined => None,
+        }
     }
 
     fn memdb_value(&self, key: &Key) -> MutationValue {
@@ -464,7 +384,7 @@ impl Buffer {
     }
 
     pub(crate) fn cache_pipelined_batch_get(
-        &mut self,
+        &self,
         keys: impl IntoIterator<Item = Key>,
         values: &BTreeMap<Key, Value>,
     ) {
@@ -510,217 +430,24 @@ impl Buffer {
     /// Get a value from the buffer.
     /// If the returned value is None, it means the key doesn't exist in buffer yet.
     pub fn get(&self, key: &Key) -> Option<Value> {
-        match self.get_from_mutations(key) {
+        match self.memdb_value(key) {
             MutationValue::Determined(value) => value,
             MutationValue::Undetermined => None,
         }
     }
 
-    /// Get a value from the buffer. If the value is not present, run `f` to get
-    /// the value.
-    pub async fn get_or_else<F, Fut>(&mut self, key: Key, f: F) -> Result<Option<Value>>
-    where
-        F: FnOnce(Key) -> Fut,
-        Fut: Future<Output = Result<Option<Value>>>,
-    {
-        self.get_or_else_with_cache(key, true, f).await
-    }
 
-    /// Get a value from the buffer, optionally retaining a fetched read in
-    /// the local cache.
-    pub async fn get_or_else_with_cache<F, Fut>(
-        &mut self,
-        key: Key,
-        cache_result: bool,
-        f: F,
-    ) -> Result<Option<Value>>
-    where
-        F: FnOnce(Key) -> Fut,
-        Fut: Future<Output = Result<Option<Value>>>,
-    {
-        self.get_snapshot_entry_or_else(key, false, cache_result, |key| async move {
-            Ok(f(key).await?.map(|value| ValueEntry::new(value, 0)))
-        })
-        .await
-        .map(|entry| entry.map(|entry| entry.value))
-    }
 
-    /// Fetch a snapshot entry while retaining its optional commit timestamp.
-    /// A cached non-empty entry without a commit timestamp cannot satisfy a
-    /// later `ReturnCommitTs` read and is fetched again, as in client-go.
-    pub async fn get_snapshot_entry_or_else<F, Fut>(
-        &mut self,
-        key: Key,
-        return_commit_ts: bool,
-        cache_result: bool,
-        f: F,
-    ) -> Result<Option<ValueEntry>>
-    where
-        F: FnOnce(Key) -> Fut,
-        Fut: Future<Output = Result<Option<ValueEntry>>>,
-    {
-        if let MutationValue::Determined(value) = self.memdb_value(&key) {
-            return Ok(value.map(|value| ValueEntry::new(value, 0)));
-        }
-        if let Some(value) = self.cached_snapshot_entry(&key, return_commit_ts) {
-            return Ok(value);
-        }
-        let value = f(key.clone()).await?;
-        if cache_result {
-            self.update_point_snapshot_cache_entry(key, value.clone());
-        }
-        Ok(value.map(|mut entry| {
-            if !return_commit_ts {
-                entry.commit_ts = 0;
-            }
-            entry
-        }))
-    }
 
-    // Lock flags belong to MemDB. Snapshot entries retain their full metadata
-    // regardless of whether the transaction subsequently locks the same key.
-    fn cached_snapshot_entry(
-        &mut self,
-        key: &Key,
-        return_commit_ts: bool,
-    ) -> Option<Option<ValueEntry>> {
-        let value = self.snapshot_entries.get(key)?;
-        if value
-            .as_ref()
-            .is_some_and(|value| return_commit_ts && value.commit_ts == 0)
-        {
-            return None;
-        }
-        self.snapshot_cache_hits += 1;
-        Some(value.as_ref().map(|value| {
-            let mut value = value.clone();
-            if !return_commit_ts {
-                value.commit_ts = 0;
-            }
-            value
-        }))
-    }
 
-    /// Get multiple values from the buffer. If any are not present, run `f` to
-    /// get the missing values.
-    ///
-    /// only used for snapshot read (i.e. not for `batch_get_for_update`)
-    pub async fn batch_get_or_else<F, Fut>(
-        &mut self,
-        keys: impl Iterator<Item = Key>,
-        f: F,
-    ) -> Result<impl Iterator<Item = KvPair>>
-    where
-        F: FnOnce(Box<dyn Iterator<Item = Key> + Send>) -> Fut,
-        Fut: Future<Output = Result<Vec<KvPair>>>,
-    {
-        self.batch_get_or_else_with_cache(keys, true, f).await
-    }
 
-    /// Get multiple values from the buffer, optionally retaining fetched
-    /// values and misses in the local cache.
-    pub async fn batch_get_or_else_with_cache<F, Fut>(
-        &mut self,
-        keys: impl Iterator<Item = Key>,
-        cache_results: bool,
-        f: F,
-    ) -> Result<impl Iterator<Item = KvPair>>
-    where
-        F: FnOnce(Box<dyn Iterator<Item = Key> + Send>) -> Fut,
-        Fut: Future<Output = Result<Vec<KvPair>>>,
-    {
-        // Partition the keys into those we have buffered and those we have to
-        // get from the store. A cached miss is still a source snapshot-cache
-        // hit, even though it produces no output pair.
-        let mut undetermined_keys = Vec::new();
-        let mut cached_results = Vec::new();
-        for key in keys {
-            match self.memdb_value(&key) {
-                MutationValue::Determined(Some(value)) => {
-                    cached_results.push(KvPair(key, value));
-                }
-                MutationValue::Determined(None) => {}
-                MutationValue::Undetermined => match self.cached_snapshot_entry(&key, false) {
-                    Some(Some(value)) => cached_results.push(KvPair(key, value.value)),
-                    Some(None) => {}
-                    None => undetermined_keys.push(key),
-                },
-            }
-        }
 
-        let fetched_results = if undetermined_keys.is_empty() {
-            Vec::new()
-        } else {
-            f(Box::new(undetermined_keys.clone().into_iter())).await?
-        };
-        if cache_results {
-            let fetched_by_key = fetched_results
-                .iter()
-                .map(|pair| (pair.0.clone(), ValueEntry::new(pair.1.clone(), 0)))
-                .collect::<BTreeMap<_, _>>();
-            self.update_snapshot_cache(undetermined_keys, &fetched_by_key);
-        }
-
-        Ok(cached_results.into_iter().chain(fetched_results))
-    }
-
-    /// Batch variant of [`Self::get_snapshot_entry_or_else`]. The returned
-    /// map excludes missing keys, while the cache retains those misses.
-    pub async fn batch_get_snapshot_entries_or_else<F, Fut>(
-        &mut self,
-        keys: impl Iterator<Item = Key>,
-        return_commit_ts: bool,
-        cache_results: bool,
-        f: F,
-    ) -> Result<BTreeMap<Key, ValueEntry>>
-    where
-        F: FnOnce(Box<dyn Iterator<Item = Key> + Send>) -> Fut,
-        Fut: Future<Output = Result<BTreeMap<Key, ValueEntry>>>,
-    {
-        let mut cached_results = BTreeMap::new();
-        let mut undetermined_keys = Vec::new();
-        for key in keys {
-            match self.memdb_value(&key) {
-                MutationValue::Determined(Some(value)) => {
-                    cached_results.insert(key, ValueEntry::new(value, 0));
-                }
-                MutationValue::Determined(None) => {}
-                MutationValue::Undetermined => {
-                    match self.cached_snapshot_entry(&key, return_commit_ts) {
-                        Some(Some(value)) => {
-                            cached_results.insert(key, value);
-                        }
-                        Some(None) => {}
-                        None => undetermined_keys.push(key),
-                    }
-                }
-            }
-        }
-
-        let fetched_results = if undetermined_keys.is_empty() {
-            BTreeMap::new()
-        } else {
-            f(Box::new(undetermined_keys.clone().into_iter())).await?
-        };
-        if cache_results {
-            self.update_snapshot_cache(undetermined_keys, &fetched_results);
-        }
-
-        cached_results.extend(fetched_results.into_iter().map(|(key, mut value)| {
-            if !return_commit_ts {
-                value.commit_ts = 0;
-            }
-            (key, value)
-        }));
-        Ok(cached_results)
-    }
 
     /// Run `f` to fetch entries in `range` from TiKV. Combine them with mutations in local buffer. Returns the results.
     pub async fn scan_and_fetch<F, Fut>(
-        &mut self,
+        &self,
         range: BoundRange,
         limit: u32,
-        update_cache: bool,
         reverse: bool,
         f: F,
     ) -> Result<impl Iterator<Item = KvPair>>
@@ -728,74 +455,7 @@ impl Buffer {
         F: FnOnce(BoundRange, u32) -> Fut,
         Fut: Future<Output = Result<Vec<KvPair>>>,
     {
-        if self.memdb.is_managed_pipelined() {
-            return Err(crate::Error::StringError(
-                "pipelined memdb does not support Iter".to_owned(),
-            ));
-        }
-        // Collect the authoritative MemDB view before awaiting the remote
-        // fetch. The owned ART iterator includes tombstones and direct writes
-        // made through Transaction::get_mem_buffer().
-        let mut local_mutations = Vec::new();
-        let mut iterator = self.memdb.iter_with_flags(None, None);
-        while iterator.valid() {
-            if iterator.has_value() {
-                let key = self.physical_key(iterator.key());
-                if key_in_range(&key, &range) {
-                    local_mutations.push((key, iterator.value().to_vec()));
-                }
-            }
-            iterator
-                .next()
-                .expect("owned MemDB iterator advances deterministically");
-        }
-
-        // fetch from TiKV
-        // fetch more entries because some of them may be deleted.
-        let deleted_count = u32::try_from(
-            local_mutations
-                .iter()
-                .filter(|(_, value)| value.is_empty())
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
-        let redundant_limit = limit.saturating_add(deleted_count);
-
-        let mut results = f(range, redundant_limit)
-            .await?
-            .into_iter()
-            .map(|pair| pair.into())
-            .collect::<HashMap<Key, Value>>();
-
-        // override using local data
-        for (key, value) in local_mutations {
-            if value.is_empty() {
-                results.remove(&key);
-            } else {
-                results.insert(key, value);
-            }
-        }
-
-        // update local buffer
-        if update_cache {
-            for (k, v) in &results {
-                self.update_cache(k.clone(), Some(v.clone()));
-            }
-        }
-
-        let mut res = results
-            .into_iter()
-            .map(|(k, v)| KvPair::new(k, v))
-            .collect::<Vec<_>>();
-
-        // TODO: use `BTreeMap` instead of `HashMap` to avoid sorting.
-        if reverse {
-            res.sort_unstable_by(|a, b| b.key().cmp(a.key()));
-        } else {
-            res.sort_unstable_by(|a, b| a.key().cmp(b.key()));
-        }
-
-        Ok(res.into_iter().take(limit as usize))
+        scan_memdb_and_fetch(&self.memdb, self.keyspace, range, limit, reverse, f).await
     }
 
     /// Lock the given key if necessary.
@@ -957,7 +617,6 @@ impl Buffer {
     /// Put a value into the buffer (does not write through).
     pub fn put(&mut self, key: Key, value: Value) -> Result<()> {
         let logical_key = self.logical_key(&key);
-        self.remove_cached_entry(&key);
         self.memdb
             .set(&logical_key, &value)
             .map_err(|error| crate::Error::StringError(error.to_string()))
@@ -974,7 +633,6 @@ impl Buffer {
                 .memdb
                 .get_flags_readonly(&logical_key)
                 .is_ok_and(|flags| !flags.has_presume_key_not_exists());
-        self.remove_cached_entry(&key);
         let result = if was_plain_tombstone {
             self.memdb.set(&logical_key, &value)
         } else {
@@ -987,7 +645,6 @@ impl Buffer {
     /// Mark a value as deleted.
     pub fn delete(&mut self, key: Key) -> Result<()> {
         let logical_key = self.logical_key(&key);
-        self.remove_cached_entry(&key);
         self.memdb
             .delete(&logical_key)
             .map_err(|error| crate::Error::StringError(error.to_string()))
@@ -1048,7 +705,7 @@ impl Buffer {
     }
 
     pub(crate) fn mutation_flags(&self, key: &Key) -> MutationFlags {
-        mutation_flags_from_key_flags(self.memdb_flags(key))
+        self.memdb_flags(key).into()
     }
 
     pub(crate) fn constraint_check_keys(&self) -> BTreeSet<Vec<u8>> {
@@ -1075,7 +732,7 @@ impl Buffer {
             return None;
         }
         let exists = flags.has_locked_value_exists();
-        let assertion = assertion_from_flags(flags);
+        let assertion = MutationFlags::from(flags).assertion();
         let failed = match assertion {
             super::MutationAssertion::Exist => !exists,
             super::MutationAssertion::NotExist => exists,
@@ -1093,108 +750,14 @@ impl Buffer {
         self.memdb.size()
     }
 
-    fn get_from_mutations(&self, key: &Key) -> MutationValue {
-        match self.memdb_value(key) {
-            MutationValue::Undetermined => self
-                .snapshot_entries
-                .get(key)
-                .map(|value| {
-                    MutationValue::Determined(value.as_ref().map(|entry| entry.value.clone()))
-                })
-                .unwrap_or(MutationValue::Undetermined),
-            determined => determined,
-        }
-    }
 
-    fn update_cache(&mut self, key: Key, value: Option<Value>) {
-        self.update_cache_entry(key, value.map(|value| ValueEntry::new(value, 0)));
-    }
 
-    fn update_cache_entry(&mut self, key: Key, value: Option<ValueEntry>) {
-        if !matches!(self.memdb_value(&key), MutationValue::Undetermined) {
-            return;
-        }
-        if let Some(cached) = self.snapshot_entries.get(&key) {
-            assert_eq!(&value, cached);
-        } else {
-            self.replace_cached_entry(key, value);
-        }
-    }
 
-    fn update_point_snapshot_cache_entry(&mut self, key: Key, value: Option<ValueEntry>) {
-        self.update_point_snapshot_cache_entry_with_limit(key, value, SNAPSHOT_CACHE_SIZE_LIMIT);
-    }
 
-    fn update_point_snapshot_cache_entry_with_limit(
-        &mut self,
-        key: Key,
-        value: Option<ValueEntry>,
-        size_limit: i64,
-    ) {
-        if !matches!(self.memdb_value(&key), MutationValue::Undetermined) {
-            return;
-        }
-        let needed = BTreeMap::from([(key.clone(), value.clone().unwrap_or_default())]);
-        self.update_source_snapshot_cache_entry(key, value);
-        self.evict_unneeded_snapshot_cache(&needed, size_limit);
-    }
 
-    fn replace_cached_entry(&mut self, key: Key, value: Option<ValueEntry>) {
-        if let Some(old) = self.snapshot_entries.get(&key) {
-            self.snapshot_cache_size_bytes = self
-                .snapshot_cache_size_bytes
-                .saturating_sub(snapshot_cache_entry_size(&key, old));
-        }
-        self.snapshot_cache_size_bytes = self
-            .snapshot_cache_size_bytes
-            .saturating_add(snapshot_cache_entry_size(&key, &value));
-        self.snapshot_entries.insert(key, value);
-    }
 
-    fn update_source_snapshot_cache_entry(&mut self, key: Key, value: Option<ValueEntry>) {
-        // UpdateSnapshotCache adds the key and new ValueEntry, then subtracts
-        // only the old ValueEntry on replacement. This intentionally retains
-        // client-go's cumulative key-byte accounting.
-        self.snapshot_cache_size_bytes += snapshot_cache_entry_size(&key, &value);
-        if let Some(old) = self.snapshot_entries.get(&key) {
-            self.snapshot_cache_size_bytes -= old
-                .as_ref()
-                .map_or(std::mem::size_of::<ValueEntry>() as i64, |value| {
-                    value.size() as i64
-                });
-        }
-        self.snapshot_entries.insert(key, value);
-    }
 
-    fn remove_cached_entry(&mut self, key: &Key) {
-        if let Some(value) = self.snapshot_entries.remove(key) {
-            self.snapshot_cache_size_bytes = self
-                .snapshot_cache_size_bytes
-                .saturating_sub(snapshot_cache_entry_size(key, &value));
-        }
-    }
 
-    fn evict_unneeded_snapshot_cache(
-        &mut self,
-        needed: &BTreeMap<Key, ValueEntry>,
-        size_limit: i64,
-    ) {
-        if self.snapshot_cache_size_bytes < size_limit {
-            return;
-        }
-        let candidates = self
-            .snapshot_entries
-            .iter()
-            .filter(|(key, _)| !needed.contains_key(*key))
-            .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
-        for key in candidates {
-            self.remove_cached_entry(&key);
-            if self.snapshot_cache_size_bytes < size_limit {
-                break;
-            }
-        }
-    }
 }
 
 // The state of a value as known by the buffer.
@@ -1206,13 +769,92 @@ enum MutationValue {
     Undetermined,
 }
 
+
+/// client-go `KVUnionStore.Iter` drained to `limit` over the physical `range`:
+/// the MemDB's view (its tombstones hide the fetched pairs) over what `f`
+/// fetches, asked for as many more pairs as the MemDB deleted.
+pub(crate) async fn scan_memdb_and_fetch<F, Fut>(
+    memdb: &MemDb,
+    keyspace: Keyspace,
+    range: BoundRange,
+    limit: u32,
+    reverse: bool,
+    f: F,
+) -> Result<std::vec::IntoIter<KvPair>>
+where
+    F: FnOnce(BoundRange, u32) -> Fut,
+    Fut: Future<Output = Result<Vec<KvPair>>>,
+{
+    if memdb.is_managed_pipelined() {
+        return Err(crate::Error::StringError(
+            "pipelined memdb does not support Iter".to_owned(),
+        ));
+    }
+    // Collect the authoritative MemDB view before awaiting the remote
+    // fetch. The owned ART iterator includes tombstones and direct writes
+    // made through Transaction::get_mem_buffer().
+    let mut local_mutations = Vec::new();
+    let mut iterator = memdb.iter_with_flags(None, None);
+    while iterator.valid() {
+        if iterator.has_value() {
+            let key = Key::from(iterator.key().to_vec()).encode_keyspace(keyspace, KeyMode::Txn);
+            if key_in_range(&key, &range) {
+                local_mutations.push((key, iterator.value().to_vec()));
+            }
+        }
+        iterator
+            .next()
+            .expect("owned MemDB iterator advances deterministically");
+    }
+
+    // fetch from TiKV
+    // fetch more entries because some of them may be deleted.
+    let deleted_count = u32::try_from(
+        local_mutations
+            .iter()
+            .filter(|(_, value)| value.is_empty())
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let redundant_limit = limit.saturating_add(deleted_count);
+
+    let mut results = f(range, redundant_limit)
+        .await?
+        .into_iter()
+        .map(|pair| pair.into())
+        .collect::<HashMap<Key, Value>>();
+
+    // override using local data
+    for (key, value) in local_mutations {
+        if value.is_empty() {
+            results.remove(&key);
+        } else {
+            results.insert(key, value);
+        }
+    }
+
+    let mut res = results
+        .into_iter()
+        .map(|(k, v)| KvPair::new(k, v))
+        .collect::<Vec<_>>();
+
+    // TODO: use `BTreeMap` instead of `HashMap` to avoid sorting.
+    if reverse {
+        res.sort_unstable_by(|a, b| b.key().cmp(a.key()));
+    } else {
+        res.sort_unstable_by(|a, b| a.key().cmp(b.key()));
+    }
+
+    res.truncate(limit as usize);
+    Ok(res.into_iter())
+}
+
 #[cfg(test)]
 mod tests {
     use futures::executor::block_on;
     use futures::future::ready;
 
     use super::*;
-    use crate::internal_err;
 
     #[derive(Default)]
     struct SourceMockBatchStore {
@@ -1275,29 +917,20 @@ mod tests {
             .put(b"key2".to_vec().into(), b"value2".to_vec())
             .unwrap();
         assert_eq!(
-            block_on(
-                buffer.get_or_else(b"key1".to_vec().into(), move |_| ready(Err(internal_err!(
-                    ""
-                ))))
-            )
-            .unwrap()
-            .unwrap(),
-            b"value1".to_vec()
+            buffer.local_value(&b"key1".to_vec().into()),
+            Some(Some(b"value1".to_vec()))
         );
 
         buffer.delete(b"key2".to_vec().into()).unwrap();
         buffer
             .put(b"key1".to_vec().into(), b"value".to_vec())
             .unwrap();
+        assert_eq!(buffer.local_value(&b"key2".to_vec().into()), Some(None));
         assert_eq!(
-            block_on(buffer.batch_get_or_else(
-                vec![b"key2".to_vec().into(), b"key1".to_vec().into()].into_iter(),
-                move |_| ready(Ok(vec![])),
-            ))
-            .unwrap()
-            .collect::<Vec<_>>(),
-            vec![KvPair(Key::from(b"key1".to_vec()), b"value".to_vec(),),]
+            buffer.local_value(&b"key1".to_vec().into()),
+            Some(Some(b"value".to_vec()))
         );
+        assert_eq!(buffer.local_value(&b"key3".to_vec().into()), None);
     }
 
     #[test]
@@ -1310,29 +943,20 @@ mod tests {
             .insert(b"key2".to_vec().into(), b"value2".to_vec())
             .unwrap();
         assert_eq!(
-            block_on(
-                buffer.get_or_else(b"key1".to_vec().into(), move |_| ready(Err(internal_err!(
-                    ""
-                ))))
-            )
-            .unwrap()
-            .unwrap(),
-            b"value1".to_vec()
+            buffer.local_value(&b"key1".to_vec().into()),
+            Some(Some(b"value1".to_vec()))
         );
 
         buffer.delete(b"key2".to_vec().into()).unwrap();
         buffer
             .insert(b"key1".to_vec().into(), b"value".to_vec())
             .unwrap();
+        assert_eq!(buffer.local_value(&b"key2".to_vec().into()), Some(None));
         assert_eq!(
-            block_on(buffer.batch_get_or_else(
-                vec![b"key2".to_vec().into(), b"key1".to_vec().into()].into_iter(),
-                move |_| ready(Ok(vec![])),
-            ))
-            .unwrap()
-            .collect::<Vec<_>>(),
-            vec![KvPair(Key::from(b"key1".to_vec()), b"value".to_vec()),]
+            buffer.local_value(&b"key1".to_vec().into()),
+            Some(Some(b"value".to_vec()))
         );
+        assert_eq!(buffer.local_value(&b"key3".to_vec().into()), None);
     }
 
     #[test]
@@ -1383,49 +1007,6 @@ mod tests {
         assert_eq!(flags.assertion(), super::super::MutationAssertion::Exist);
     }
 
-    #[test]
-    fn repeat_reads_are_cached() {
-        let k1: Key = b"key1".to_vec().into();
-        let k1_ = k1.clone();
-        let k2: Key = b"key2".to_vec().into();
-        let k2_ = k2.clone();
-        let v1: Value = b"value1".to_vec();
-        let v1_ = v1.clone();
-        let v1__ = v1.clone();
-        let v2: Value = b"value2".to_vec();
-        let v2_ = v2.clone();
-
-        let mut buffer = Buffer::new(false);
-        let r1 = block_on(buffer.get_or_else(k1.clone(), move |_| ready(Ok(Some(v1_)))));
-        let r2 = block_on(buffer.get_or_else(k1.clone(), move |_| ready(Err(internal_err!("")))));
-        assert_eq!(r1.unwrap().unwrap(), v1);
-        assert_eq!(r2.unwrap().unwrap(), v1);
-
-        let mut buffer = Buffer::new(false);
-        let r1 = block_on(
-            buffer.batch_get_or_else(vec![k1.clone(), k2.clone()].into_iter(), move |_| {
-                ready(Ok(vec![(k1_, v1__).into(), (k2_, v2_).into()]))
-            }),
-        );
-        let r2 = block_on(buffer.get_or_else(k2.clone(), move |_| ready(Err(internal_err!("")))));
-        let r3 = block_on(
-            buffer.batch_get_or_else(vec![k1.clone(), k2.clone()].into_iter(), move |_| {
-                ready(Ok(vec![]))
-            }),
-        );
-        assert_eq!(
-            r1.unwrap().collect::<Vec<_>>(),
-            vec![
-                KvPair(k1.clone(), v1.clone()),
-                KvPair(k2.clone(), v2.clone())
-            ]
-        );
-        assert_eq!(r2.unwrap().unwrap(), v2);
-        assert_eq!(
-            r3.unwrap().collect::<Vec<_>>(),
-            vec![KvPair(k1, v1), KvPair(k2, v2)]
-        );
-    }
 
     #[test]
     #[allow(non_snake_case)]
@@ -1480,93 +1061,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn source_transaction_buffer_batch_getter_uses_authoritative_memdb() {
-        let keys = ["a", "b", "c", "d", "e"]
-            .into_iter()
-            .map(|key| Key::from(key.as_bytes().to_vec()))
-            .collect::<Vec<_>>();
-        let mut buffer = Buffer::new(false);
-        buffer.insert(keys[0].clone(), b"a1".to_vec()).unwrap();
-        buffer.delete(keys[1].clone()).unwrap();
 
-        let fetched = block_on(buffer.batch_get_snapshot_entries_or_else(
-            keys.clone().into_iter(),
-            true,
-            true,
-            |missing| {
-                assert_eq!(missing.collect::<Vec<_>>(), keys[2..].to_vec());
-                ready(Ok(BTreeMap::from([
-                    (keys[2].clone(), ValueEntry::new(b"c".to_vec(), 3)),
-                    (keys[3].clone(), ValueEntry::new(b"d".to_vec(), 4)),
-                ])))
-            },
-        ))
-        .unwrap();
-        assert_eq!(
-            fetched,
-            BTreeMap::from([
-                (keys[0].clone(), ValueEntry::new(b"a1".to_vec(), 0)),
-                (keys[2].clone(), ValueEntry::new(b"c".to_vec(), 3)),
-                (keys[3].clone(), ValueEntry::new(b"d".to_vec(), 4)),
-            ])
-        );
-
-        let without_commit_ts = block_on(buffer.batch_get_snapshot_entries_or_else(
-            keys.clone().into_iter(),
-            false,
-            true,
-            |_| {
-                ready(Err(internal_err!(
-                    "all snapshot entries and misses are cached"
-                )))
-            },
-        ))
-        .unwrap();
-        assert_eq!(
-            without_commit_ts,
-            BTreeMap::from([
-                (keys[0].clone(), ValueEntry::new(b"a1".to_vec(), 0)),
-                (keys[2].clone(), ValueEntry::new(b"c".to_vec(), 0)),
-                (keys[3].clone(), ValueEntry::new(b"d".to_vec(), 0)),
-            ])
-        );
-    }
-
-    fn assert_snapshot_cache_observability_counts_values_and_misses() {
-        let key: Key = b"missing".to_vec().into();
-        let mut buffer = Buffer::new(false);
-
-        let first = block_on(
-            buffer.batch_get_or_else(vec![key.clone()].into_iter(), |_| ready(Ok(Vec::new()))),
-        )
-        .unwrap()
-        .collect::<Vec<_>>();
-        let second = block_on(buffer.batch_get_or_else(vec![key].into_iter(), |_| {
-            ready(Err(internal_err!("cached snapshot miss must avoid fetch")))
-        }))
-        .unwrap()
-        .collect::<Vec<_>>();
-
-        assert!(first.is_empty());
-        assert!(second.is_empty());
-        assert_eq!(buffer.snapshot_cache_hit_count(), 1);
-        assert_eq!(buffer.snapshot_cache_size(), 1);
-        let accounted_size = buffer.snapshot_cache_size_bytes;
-        buffer.clear_cached_reads();
-        assert_eq!(buffer.snapshot_cache_hit_count(), 1);
-        assert_eq!(buffer.snapshot_cache_size(), 0);
-        assert_eq!(buffer.snapshot_cache_size_bytes, accounted_size);
-    }
 
     #[test]
     fn lock_return_values_do_not_replace_snapshot_reads() {
+        // A lock's returned value is the lock's, not a snapshot read: it
+        // locks the key in the MemDB and stages no value.
         let key: Key = b"record".to_vec().into();
         let mut buffer = Buffer::new(true);
-        buffer.update_snapshot_cache(
-            vec![key.clone()],
-            &BTreeMap::from([(key.clone(), ValueEntry::new(b"old".to_vec(), 7))]),
-        );
         let returned = crate::ReturnedValue {
             value: b"new".to_vec(),
             exists: true,
@@ -1575,19 +1077,8 @@ mod tests {
         buffer
             .lock_with_returned_value(key.clone(), false, Some(&returned))
             .unwrap();
-        assert!(
-            matches!(buffer.snapshot_entries.get(&key), Some(Some(value)) if value.value == b"old")
-        );
-        buffer.clear_cached_reads();
-        assert!(!buffer.snapshot_entries.contains_key(&key));
         assert!(buffer.memdb_flags(&key).has_locked());
-
-        let absent: Key = b"absent".to_vec().into();
-        buffer
-            .lock_with_returned_value(absent.clone(), false, Some(&returned))
-            .unwrap();
-        assert!(!buffer.snapshot_entries.contains_key(&absent));
-        assert!(buffer.memdb_flags(&absent).has_locked());
+        assert_eq!(buffer.local_value(&key), None);
     }
 
     #[test]
@@ -1595,10 +1086,7 @@ mod tests {
         let cached: Key = b"cached".to_vec().into();
         let missing: Key = b"missing".to_vec().into();
         let mut buffer = Buffer::new(true);
-        buffer.update_snapshot_cache(
-            vec![cached.clone(), missing],
-            &BTreeMap::from([(cached, ValueEntry::new(b"snapshot".to_vec(), 7))]),
-        );
+        let _ = (cached, missing);
         assert_eq!(buffer.len(), 0);
         assert_eq!(buffer.get_write_size(), 0);
         assert_eq!(buffer.memory_footprint(), 0);
@@ -1619,118 +1107,9 @@ mod tests {
         assert_eq!(buffer.memory_footprint(), 8192);
     }
 
-    fn assert_snapshot_cache_mutation_preserves_entries_and_cached_misses() {
-        let present: Key = b"present".to_vec().into();
-        let missing: Key = b"missing".to_vec().into();
-        let mut buffer = Buffer::new(false);
-        let values = BTreeMap::from([(present.clone(), ValueEntry::new(b"first".to_vec(), 41))]);
 
-        buffer.update_snapshot_cache(vec![present.clone(), missing.clone()], &values);
-        assert_eq!(
-            buffer.snapshot_cache(),
-            BTreeMap::from([
-                (present.clone(), ValueEntry::new(b"first".to_vec(), 41)),
-                (missing.clone(), ValueEntry::default()),
-            ])
-        );
 
-        let replacement =
-            BTreeMap::from([(present.clone(), ValueEntry::new(b"second".to_vec(), 42))]);
-        buffer.update_snapshot_cache(vec![present.clone()], &replacement);
-        assert_eq!(
-            buffer.snapshot_cache().get(&present),
-            Some(&ValueEntry::new(b"second".to_vec(), 42))
-        );
-        buffer.clean_snapshot_cache(vec![present]);
-        assert_eq!(
-            buffer.snapshot_cache(),
-            BTreeMap::from([(missing, ValueEntry::default())])
-        );
-    }
 
-    fn assert_snapshot_cache_limit_evicts_only_entries_unneeded_by_current_fill() {
-        let old: Key = b"old".to_vec().into();
-        let current: Key = b"current".to_vec().into();
-        let old_value = ValueEntry::new(b"old-value".to_vec(), 1);
-        let current_value = ValueEntry::new(b"current-value".to_vec(), 2);
-        let mut buffer = Buffer::new(false);
-        buffer.update_snapshot_cache_with_limit(
-            vec![old.clone()],
-            &BTreeMap::from([(old.clone(), old_value)]),
-            i64::MAX,
-        );
-        let current_size = snapshot_cache_entry_size(&current, &Some(current_value.clone()));
-
-        buffer.update_snapshot_cache_with_limit(
-            vec![current.clone()],
-            &BTreeMap::from([(current.clone(), current_value.clone())]),
-            current_size + 1,
-        );
-
-        assert_eq!(
-            buffer.snapshot_cache(),
-            BTreeMap::from([(current, current_value)])
-        );
-        assert_eq!(buffer.snapshot_cache_size_bytes, current_size);
-    }
-
-    #[test]
-    fn source_point_get_cache_limit_preserves_the_current_missing_key() {
-        let old: Key = b"old".to_vec().into();
-        let current: Key = b"current-missing".to_vec().into();
-        let mut buffer = Buffer::new(false);
-        buffer.update_point_snapshot_cache_entry_with_limit(
-            old.clone(),
-            Some(ValueEntry::new(b"old-value".to_vec(), 1)),
-            i64::MAX,
-        );
-        let current_size = snapshot_cache_entry_size(&current, &None);
-
-        buffer.update_point_snapshot_cache_entry_with_limit(
-            current.clone(),
-            None,
-            current_size + 1,
-        );
-
-        assert_eq!(
-            buffer.snapshot_cache(),
-            BTreeMap::from([(current, ValueEntry::default())])
-        );
-        assert_eq!(buffer.snapshot_cache_size_bytes, current_size);
-    }
-
-    fn assert_snapshot_cache_replacement_and_clean_keep_go_accounting() {
-        let present: Key = b"present".to_vec().into();
-        let absent: Key = b"absent".to_vec().into();
-        let first = Some(ValueEntry::new(b"first".to_vec(), 1));
-        let second = Some(ValueEntry::new(b"second".to_vec(), 2));
-        let mut buffer = Buffer::new(false);
-
-        buffer.update_point_snapshot_cache_entry_with_limit(
-            present.clone(),
-            first.clone(),
-            i64::MAX,
-        );
-        buffer.update_point_snapshot_cache_entry_with_limit(
-            present.clone(),
-            second.clone(),
-            i64::MAX,
-        );
-
-        // UpdateSnapshotCache subtracts only the old value on replacement,
-        // so the key bytes remain cumulatively charged.
-        assert_eq!(
-            buffer.snapshot_cache_size_bytes,
-            snapshot_cache_entry_size(&present, &second) + present.len() as i64
-        );
-
-        buffer.clean_snapshot_cache(vec![present.clone(), absent.clone()]);
-        assert_eq!(
-            buffer.snapshot_cache_size_bytes,
-            present.len() as i64 - absent.len() as i64
-        );
-        assert!(buffer.snapshot_cache().is_empty());
-    }
 
     #[test]
     fn scan_and_fetch_redundant_limit_does_not_overflow() {
@@ -1740,7 +1119,7 @@ mod tests {
         let range: BoundRange = (..).into();
         let res =
             block_on(
-                buffer.scan_and_fetch(range, u32::MAX, false, false, |_, redundant_limit| {
+                buffer.scan_and_fetch(range, u32::MAX, false, |_, redundant_limit| {
                     assert_eq!(redundant_limit, u32::MAX);
                     ready(Ok(Vec::<KvPair>::new()))
                 }),
@@ -1771,7 +1150,7 @@ mod tests {
 
         macro_rules! assert_entry_none {
             ($key: ident) => {
-                assert!(buffer.snapshot_entries.get(&$key).is_none())
+                assert!(buffer.local_value(&$key).is_none())
             };
         }
 
@@ -1806,28 +1185,12 @@ mod tests {
         buffer.lock(key.clone());
         buffer.unlock(&key);
         assert_entry_none!(key);
-
-        // Cached + Lock + Unlock = Cached
-        let key: Key = b"key5".to_vec().into();
-        let val: Value = b"value5".to_vec();
-        let val_ = val.clone();
-        let r = block_on(buffer.get_or_else(key.clone(), move |_| ready(Ok(Some(val_)))));
-        assert_eq!(r.unwrap().unwrap(), val);
-        buffer.lock(key.clone());
-        buffer.unlock(&key);
-        assert!(matches!(buffer.snapshot_entries.get(&key), Some(Some(_))));
-        assert_eq!(
-            block_on(buffer.get_or_else(key, move |_| ready(Err(internal_err!("")))))
-                .unwrap()
-                .unwrap(),
-            val
-        );
     }
 
     #[test]
     fn source_transaction_uses_the_exact_staged_memdb_for_reads_flags_and_commit() {
         let key = Key::from(b"direct".to_vec());
-        let mut buffer = Buffer::new(false);
+        let buffer = Buffer::new(false);
 
         let discarded = buffer.mem_buffer().staging();
         buffer
@@ -1884,7 +1247,7 @@ mod tests {
     #[test]
     fn source_api_v2_memdb_surface_keeps_logical_keys_and_commit_encodes_once() {
         let keyspace = Keyspace::try_enable(42).unwrap();
-        let mut buffer = Buffer::new_with_keyspace(false, keyspace);
+        let buffer = Buffer::new_with_keyspace(false, keyspace);
         buffer.mem_buffer().set(b"key", b"value").unwrap();
 
         let physical = Key::from(b"key".to_vec()).encode_keyspace(keyspace, KeyMode::Txn);
@@ -1898,7 +1261,7 @@ mod tests {
 
     #[test]
     fn source_direct_memdb_lock_flags_are_authoritative() {
-        let mut buffer = Buffer::new(true);
+        let buffer = Buffer::new(true);
         buffer.mem_buffer().update_flags(
             b"shared",
             &[
@@ -1919,94 +1282,5 @@ mod tests {
             .contains(b"shared".as_slice()));
     }
 
-    #[test]
-    #[allow(non_snake_case)]
-    fn source_go_txnkv_txnsnapshot_snapshot_test_TestSnapshotCache() {
-        assert_snapshot_cache_observability_counts_values_and_misses();
-        assert_snapshot_cache_mutation_preserves_entries_and_cached_misses();
-        assert_snapshot_cache_limit_evicts_only_entries_unneeded_by_current_fill();
-        assert_snapshot_cache_replacement_and_clean_keep_go_accounting();
-    }
 }
 
-#[cfg(test)]
-mod ownership_regressions {
-    use super::*;
-    #[tokio::test]
-    async fn locking_a_snapshot_cached_key_preserves_return_commit_ts() {
-        let mut buffer = Buffer::new(true);
-        let key: Key = vec![1].into();
-        buffer.update_snapshot_cache(
-            vec![key.clone()],
-            &BTreeMap::from([(key.clone(), ValueEntry::new(vec![42], 7))]),
-        );
-        buffer
-            .lock_with_returned_value(
-                key.clone(),
-                false,
-                Some(&crate::ReturnedValue {
-                    value: vec![43],
-                    exists: true,
-                    ..Default::default()
-                }),
-            )
-            .unwrap();
-        let entry = buffer
-            .get_snapshot_entry_or_else(key, true, true, |_| async {
-                panic!("already cached the commit timestamp")
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            entry.commit_ts, 7,
-            "locking must preserve snapshot ValueEntry metadata"
-        );
-    }
-
-    #[tokio::test]
-    async fn locked_snapshot_entries_share_cache_accounting_and_refetch_rules() {
-        for shared in [false, true] {
-            let key = Key::from(b"cached".to_vec());
-            let mut buffer = Buffer::new(true);
-            buffer.primary_key_or(&Key::from(b"primary".to_vec()));
-            buffer.update_snapshot_cache(
-                [key.clone()],
-                &BTreeMap::from([(key.clone(), ValueEntry::new(vec![42], 0))]),
-            );
-            let size = buffer.snapshot_cache_size_bytes;
-            buffer
-                .lock_with_returned_value(key.clone(), shared, None)
-                .unwrap();
-            assert_eq!(buffer.snapshot_cache_size(), 1);
-            assert_eq!(buffer.snapshot_cache_size_bytes, size);
-            let values = buffer
-                .batch_get_snapshot_entries_or_else(
-                    [key.clone()].into_iter(),
-                    true,
-                    true,
-                    |keys| async move {
-                        let key = keys.collect::<Vec<_>>().pop().unwrap();
-                        Ok(BTreeMap::from([(key, ValueEntry::new(vec![42], 7))]))
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(values[&key].commit_ts, 7);
-            let entry = buffer
-                .get_snapshot_entry_or_else(key.clone(), true, true, |_| async {
-                    panic!("eligible cache entry must be reused")
-                })
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(entry.commit_ts, 7);
-            assert_eq!(buffer.snapshot_cache_hit_count(), 1);
-            buffer.clean_snapshot_cache([key.clone()]);
-            assert_eq!(buffer.snapshot_cache_size(), 0);
-            assert!(buffer.memdb_flags(&key).has_locked());
-            buffer.unlock(&key);
-            assert_eq!(buffer.snapshot_cache_size(), 0);
-        }
-    }
-}

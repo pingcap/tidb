@@ -16,4 +16,8 @@
 //! subscriber, whose statements run on the DDL notifier's session inside
 //! the notifier's transaction.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod subscriber;

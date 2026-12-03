@@ -31,6 +31,9 @@
 //! `<topic>.golden.txt` the same way — never append to an existing topic's
 //! file unless the addition genuinely belongs to that topic.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::path::PathBuf;
 
 use difftest::{difftest_root, load_corpus_dir, validate_executable_corpora};

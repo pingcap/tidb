@@ -61,7 +61,7 @@ pub struct SessionTransactionOptions {
     /// `kv.ResourceGroupTagger`, and the statement ctx (with its `RUDetails`)
     /// every later call of the transaction is passed. `None` for a
     /// transaction no SQL session owns.
-    pub kv_context: Option<tidb_txnkv::StatementKvContextCell>,
+    pub kv_context: Option<tidb_kv::StatementKvContextCell>,
     /// The session's temporary tables, whose keys Go's
     /// `temporaryTableKVFilter` keeps out of the commit. `None` for a
     /// transaction no SQL session owns.
@@ -91,8 +91,57 @@ pub struct SessionTransactionOptions {
     /// `kv.ExplicitRequestSourceType` at activation (`SetTxnOption`,
     /// `prepareTxn`): the source every request of the transaction carries.
     /// `None` leaves the client's.
-    pub request_source: Option<tidb_txnkv::RequestSource>,
+    pub request_source: Option<tidb_kv::RequestSource>,
+    /// Go `kv.BackgroundGoroutineLifecycleHooks`, set at activation
+    /// (`baseTxnContextProvider.ActivateTxn`): the session's commit wait
+    /// group counts every background secondary-commit goroutine.
+    pub background_goroutine_lifecycle_hooks: Option<BackgroundGoroutineLifecycleHooks>,
+    /// Go `kv.CommitHook`, set at activation (`isolation/base.go`): client-go
+    /// hands it the commit's `TxnInfo` JSON, success or failure.
+    pub commit_hook: Option<CommitHook>,
 }
+
+/// Go `kv.CommitHook`'s `func(info string, err error)`. Equal when they are
+/// the same hook.
+#[derive(Clone)]
+pub struct CommitHook(pub std::sync::Arc<dyn Fn(String, Option<String>) + Send + Sync>);
+
+impl std::fmt::Debug for CommitHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CommitHook")
+    }
+}
+
+impl PartialEq for CommitHook {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CommitHook {}
+
+/// Go `kv.BackgroundGoroutineLifecycleHooks`' `transaction.LifecycleHooks`.
+/// Equal when they are the same hooks.
+#[derive(Clone)]
+pub struct BackgroundGoroutineLifecycleHooks(pub tikv_client::transaction::LifecycleHooks);
+
+impl std::fmt::Debug for BackgroundGoroutineLifecycleHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BackgroundGoroutineLifecycleHooks")
+    }
+}
+
+impl PartialEq for BackgroundGoroutineLifecycleHooks {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0.pre, &other.0.pre) {
+            (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for BackgroundGoroutineLifecycleHooks {}
 
 /// Go `kv.CommitTSUpperBoundCheck`'s `func(commitTS uint64) bool`: a commit
 /// ts it refuses fails the commit.
@@ -164,11 +213,38 @@ impl SessionTransactionOptions {
         if let Some(context) = self.kv_context {
             transaction.set_statement_kv_context(context);
         }
+        if let Some(hooks) = self.background_goroutine_lifecycle_hooks {
+            transaction.set_background_goroutine_lifecycle_hooks(hooks.0);
+        }
+        if let Some(hook) = self.commit_hook {
+            transaction.set_commit_hook(hook);
+        }
+    }
+
+    /// Go `txn.SetOption(kv.BackgroundGoroutineLifecycleHooks, ...)` over the
+    /// session's commit wait group (`GetCommitWaitGroup`).
+    #[must_use]
+    pub fn with_commit_wait_group(mut self, group: &std::sync::Arc<tidb_goruntime::wait_group::WaitGroup>) -> Self {
+        let (pre, post) = (std::sync::Arc::clone(group), std::sync::Arc::clone(group));
+        self.background_goroutine_lifecycle_hooks = Some(BackgroundGoroutineLifecycleHooks(
+            tikv_client::transaction::LifecycleHooks {
+                pre: Some(std::sync::Arc::new(move || pre.add(1))),
+                post: Some(std::sync::Arc::new(move || post.done())),
+            },
+        ));
+        self
+    }
+
+    /// Go `txn.SetOption(kv.CommitHook, hook)` (`isolation/base.go`).
+    #[must_use]
+    pub fn with_commit_hook(mut self, hook: CommitHook) -> Self {
+        self.commit_hook = Some(hook);
+        self
     }
 
     /// The source every request of the transaction carries.
     #[must_use]
-    pub fn with_request_source(mut self, source: tidb_txnkv::RequestSource) -> Self {
+    pub fn with_request_source(mut self, source: tidb_kv::RequestSource) -> Self {
         self.request_source = Some(source);
         self
     }
@@ -177,7 +253,7 @@ impl SessionTransactionOptions {
     #[must_use]
     pub fn with_statement_kv_context(
         mut self,
-        context: tidb_txnkv::StatementKvContextCell,
+        context: tidb_kv::StatementKvContextCell,
     ) -> Self {
         self.kv_context = Some(context);
         self
@@ -220,6 +296,7 @@ impl SessionTransactionOptions {
 pub struct TiDBKVFilter;
 
 impl tikv_client::KvFilter for TiDBKVFilter {
+    #[inline]
     fn is_unnecessary_key_value(
         &self,
         key: &[u8],
@@ -228,22 +305,26 @@ impl tikv_client::KvFilter for TiDBKVFilter {
     ) -> tikv_client::Result<bool> {
         let untouched = tidb_tablecodec::table_key::is_untouched_index_kv(key, value);
         if untouched && flags.presumes_key_not_exists() {
-            // Go `kv.Key.String`: lower-case hex.
-            let hex = |bytes: &[u8]| {
-                bytes
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            };
-            return Err(tikv_client::Error::StringError(format!(
-                "unexpected path the untouched key={} value={} contains PresumeKeyNotExists flag \
-                 keyFlags={flags:?}",
-                hex(key),
-                hex(value),
-            )));
+            return Err(untouched_index_error(key, value, flags));
         }
         Ok(untouched)
     }
+}
+
+#[cold]
+fn untouched_index_error(
+    key: &[u8],
+    value: &[u8],
+    flags: tikv_client::MutationFlags,
+) -> tikv_client::Error {
+    use tidb_tablecodec::table_key::hex;
+
+    tikv_client::Error::StringError(format!(
+        "unexpected path the untouched key={} value={} contains PresumeKeyNotExists flag keyFlags={}",
+        hex(key),
+        hex(value),
+        flags.bits(),
+    ))
 }
 
 /// Go `session.temporaryTableKVFilter`: a temporary table's pairs are never
@@ -291,18 +372,27 @@ impl From<CommitProtocol> for SessionTransactionOptions {
             kill_signal: None,
             commit_ts_upper_bound_check: None,
             request_source: None,
+            background_goroutine_lifecycle_hooks: None,
+            commit_hook: None,
         }
     }
 }
 
 /// Bootstrap permissions for low-level TiKV storage operations without a SQL
 /// session. SQL transaction activation must use its session variable snapshot.
+///
+/// The values a fresh session reads: Go `GlobalSystemVariableInitialValue`
+/// turns async commit and 1PC on only when `config.GetGlobalConfig().Store`
+/// is TiKV. A mock store (unistore) draws a 1PC commit ts from PD before its
+/// write lands, so a reader that starts in between misses the write and
+/// commits over it; Go never commits so there.
 #[must_use]
 pub fn bootstrap_commit_protocol() -> CommitProtocol {
     let environment = GlobalSysvarEnvironment {
-        store_is_tikv: true,
+        store_is_tikv: tidb_config::config_tree::config::get_global_config().store.0
+            == tidb_config::store::STORE_TYPE_TIKV,
         in_test: false,
-        next_gen: false,
+        next_gen: tidb_config_kerneltype::is_next_gen(),
     };
     CommitProtocol {
         async_commit: global_system_variable_initial_value(ENABLE_ASYNC_COMMIT, "OFF", environment)
@@ -314,6 +404,27 @@ pub fn bootstrap_commit_protocol() -> CommitProtocol {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untouched_index_error_preserves_key_value_and_all_flag_bits() {
+        use tikv_client::{KeyFlags, KvFilter, MutationFlags};
+
+        let key = b"t12345678_iabcdefgh\x00\xff";
+        let value = b"\xff\x00\x811";
+        for bits in [17, 4096, 12305] {
+            let flags = MutationFlags::from(KeyFlags::from_bits(bits));
+            let error = TiDBKVFilter
+                .is_unnecessary_key_value(key, value, flags)
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "unexpected path the untouched key=7431323334353637385f69616263646566676800ff \
+                     value=ff008131 contains PresumeKeyNotExists flag keyFlags={bits}"
+                )
+            );
+        }
+    }
 
     /// Go `temporaryTableKVFilter`: a temporary table's pair is never
     /// committed, whatever its value; another table's pair is judged by
@@ -338,12 +449,24 @@ mod tests {
     }
 
     /// A TiKV-backed node runs with both protocols on, and the registry default
-    /// alone would have said otherwise.
+    /// alone would have said otherwise; any other store runs with both off
+    /// (Go `GlobalSystemVariableInitialValue`).
     #[test]
     fn a_tikv_backed_node_enables_both_faster_commit_protocols() {
+        let restore = tidb_config::config_tree::config::restore_func();
+        tidb_config::config_tree::config::update_global(|config| {
+            config.store = tidb_config::store::StoreType(tidb_config::store::STORE_TYPE_TIKV.to_owned());
+        });
         let protocol = bootstrap_commit_protocol();
         assert!(protocol.async_commit);
         assert!(protocol.one_pc);
+        tidb_config::config_tree::config::update_global(|config| {
+            config.store = tidb_config::store::StoreType(tidb_config::store::STORE_TYPE_UNISTORE.to_owned());
+        });
+        let protocol = bootstrap_commit_protocol();
+        assert!(!protocol.async_commit);
+        assert!(!protocol.one_pc);
+        restore();
 
         let mock_store = GlobalSysvarEnvironment {
             store_is_tikv: false,

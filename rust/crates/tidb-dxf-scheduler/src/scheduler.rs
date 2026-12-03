@@ -759,7 +759,7 @@ impl BaseScheduler {
 
         // as other fields and generated key and index KV takes space too, we limit
         // the size of subtasks to 80% of the transaction limit.
-        let limit = ((tidb_txnkv::txn_total_size_limit() as f64 * 0.8) as u64).max(1);
+        let limit = ((tidb_kv::txn_total_size_limit() as f64 * 0.8) as u64).max(1);
         let in_batch = size >= limit;
         if in_batch {
             // On default, transaction size limit is controlled by tidb_mem_quota_query

@@ -97,15 +97,22 @@ fn gen_region_error_resp(
 /// store serves it.
 pub type UnistoreRPCClientSendHook = Arc<dyn Fn(&dyn Request) + Send + Sync>;
 
+/// Go `mockstore.WithClientHijacker`'s wrapping `tikv.Client.SendRequest(ctx,
+/// addr, req, timeout)`: `Some(response)` answers the request in the store's
+/// place; `None` sends it on to the wrapped client (`c.Client.SendRequest`).
+pub type UnistoreClientHijacker =
+    Arc<dyn Fn(&str, &dyn Request) -> Option<Result<Box<dyn Any>>> + Send + Sync>;
+
 /// Go `RPCClient`, addressed to one store (client-rust hands out a client
 /// per store address; Go checks the address per request).
 #[derive(Clone)]
 pub struct RpcClient {
-    handler: Arc<Mutex<KvHandler>>,
+    handler: Arc<KvHandler>,
     cluster: Arc<Cluster>,
     addr: String,
     closed: Arc<AtomicBool>,
     send_hook: Arc<Mutex<Option<UnistoreRPCClientSendHook>>>,
+    client_hijacker: Arc<Mutex<Option<UnistoreClientHijacker>>>,
 }
 
 /// Go `RPCClient` as the connector client-rust's PD client opens store
@@ -151,24 +158,42 @@ impl RpcClient {
     /// A client over the store's handlers and cluster, addressed to no store
     /// until [`Self::for_address`].
     #[must_use]
-    pub fn new(handler: Arc<Mutex<KvHandler>>, cluster: Arc<Cluster>) -> Self {
+    pub fn new(handler: Arc<KvHandler>, cluster: Arc<Cluster>) -> Self {
         Self {
             handler,
             cluster,
             addr: String::new(),
             closed: Arc::new(AtomicBool::new(false)),
             send_hook: Arc::new(Mutex::new(None)),
+            client_hijacker: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Go `UnistoreRPCClientSendHook.Store` (with its failpoint enabled):
-    /// every client sharing this store calls `hook` on each request first;
-    /// `None` removes it.
+    /// Go's tests' pair `failpoint.Enable(".../unistoreRPCClientSendHook")`
+    /// and `UnistoreRPCClientSendHook.Store(&hook)`: every client sharing
+    /// this store calls `hook` on each request first; `None` removes it and
+    /// disables the failpoint.
     pub fn set_send_hook(&self, hook: Option<UnistoreRPCClientSendHook>) {
+        const SEND_HOOK: &str = "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientSendHook";
+        if hook.is_some() {
+            tidb_failpoint::enable(SEND_HOOK, "return(true)").expect("the send hook failpoint enables");
+        } else {
+            tidb_failpoint::disable(SEND_HOOK);
+        }
         *self
             .send_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Go `mockstore.WithClientHijacker`: every client sharing this store
+    /// offers each request to `hijacker` before serving it; `None` removes
+    /// it.
+    pub fn set_client_hijacker(&self, hijacker: Option<UnistoreClientHijacker>) {
+        *self
+            .client_hijacker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hijacker;
     }
 
     /// The same client addressed to the store at `addr`.
@@ -182,19 +207,13 @@ impl RpcClient {
 
     /// The store's handlers, for seeding and inspection.
     #[must_use]
-    pub fn handler(&self) -> &Arc<Mutex<KvHandler>> {
+    pub fn handler(&self) -> &Arc<KvHandler> {
         &self.handler
     }
 
     /// Go `Close`: later requests fail as cancelled.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, KvHandler> {
-        self.handler
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `Cluster.handleDelay`: sleeps the delay a test scheduled.
@@ -224,7 +243,7 @@ impl RpcClient {
         };
         let start = decode(&region.start_key)?;
         let end = decode(&region.end_key)?;
-        let scan_resp = self.lock().kv_scan(&kvrpcpb::ScanRequest {
+        let scan_resp = self.handler.kv_scan(&kvrpcpb::ScanRequest {
             context: Some(kvrpcpb::Context {
                 region_id: region.id,
                 region_epoch: region.region_epoch,
@@ -259,7 +278,7 @@ impl RpcClient {
         let meta = req.meta.clone().unwrap_or_default();
         let rpc_client: Arc<dyn MppRpcClient> = Arc::new(self.clone());
         let mpp_handler = self
-            .lock()
+            .handler
             .create_mpp_task_handler(&meta, store_id, rpc_client)
             .map_err(Error::StringError)?;
         let store_addr = self
@@ -281,7 +300,7 @@ impl RpcClient {
         handler: Arc<MppTaskHandler>,
     ) {
         let task_id = handler.meta.task_id;
-        let (read_ctx, cop_req) = self.lock().mpp_dispatch_request(req, store_id, task_id);
+        let (read_ctx, cop_req) = self.handler.mpp_dispatch_request(req, store_id, task_id);
         let db_reader = SharedDbReader::new(Arc::clone(&self.handler), read_ctx, store_id);
         let mpp_ctx = Arc::new(MppCtx {
             rpc_client: Arc::clone(&handler.rpc_client),
@@ -297,7 +316,7 @@ impl RpcClient {
                 // Go's goroutine has no recover: its panic ends the process.
                 std::process::abort()
             });
-            let mut err = rpc.lock().remove_mpp_task_handler(task_id, store_id).err();
+            let mut err = rpc.handler.remove_mpp_task_handler(task_id, store_id).err();
             if !resp.other_error.is_empty() {
                 err = Some(resp.other_error);
             }
@@ -320,7 +339,7 @@ impl RpcClient {
         let max_retry_time = 5;
         let mut mpp_handler = None;
         for _ in 0..max_retry_time {
-            mpp_handler = self.lock().get_mpp_task_handler(sender_task_id, store_id)?;
+            mpp_handler = self.handler.get_mpp_task_handler(sender_task_id, store_id)?;
             if mpp_handler.is_some() {
                 break;
             }
@@ -382,8 +401,18 @@ impl MppRpcClient for RpcClient {
 impl tikv_client::tikv::Client for RpcClient {
     /// Go `RPCClient.SendRequest`.
     async fn dispatch(&self, req: &dyn Request) -> Result<Box<dyn Any>> {
+        // Go's hijacked client wraps the `RPCClient`: it sees the request
+        // before the store's own failpoints and hook.
+        let hijacker = self
+            .client_hijacker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(response) = hijacker.and_then(|hijacker| hijacker(&self.addr, req)) {
+            return response;
+        }
+        use tikv_client::proto::errorpb;
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcServerBusy").is_some_and(|val| val.bool()) {
-            use tikv_client::proto::errorpb;
             return gen_region_error_resp(
                 req,
                 errorpb::Error {
@@ -392,13 +421,61 @@ impl tikv_client::tikv::Client for RpcClient {
                 },
             );
         }
-        let hook = self
-            .send_hook
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(hook) = hook {
-            hook(req);
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/epochNotMatch").is_some_and(|val| val.bool()) {
+            return gen_region_error_resp(
+                req,
+                errorpb::Error { epoch_not_match: Some(errorpb::EpochNotMatch::default()), ..errorpb::Error::default() },
+            );
+        }
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientSendHook").is_some_and(|val| val.bool()) {
+            let hook = self
+                .send_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook(req);
+            }
+        }
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcTiKVAllowedOnAlmostFull").is_some_and(|val| val.bool()) {
+            let context = if let Some(request) = req.as_any().downcast_ref::<kvrpcpb::PrewriteRequest>() {
+                Some(request.context.as_ref())
+            } else {
+                req.as_any().downcast_ref::<kvrpcpb::CommitRequest>().map(|request| request.context.as_ref())
+            };
+            if let Some(context) = context {
+                if context.map_or(0, |context| context.disk_full_opt) != kvrpcpb::DiskFullOpt::AllowedOnAlmostFull as i32 {
+                    return gen_region_error_resp(
+                        req,
+                        errorpb::Error {
+                            disk_full: Some(errorpb::DiskFull { store_id: vec![1], reason: "disk full".to_owned() }),
+                            ..errorpb::Error::default()
+                        },
+                    );
+                }
+            }
+        }
+        // Go's `timeout` argument, which the client carries as the request's
+        // `MaxExecutionDurationMs`.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCDeadlineExceeded").is_some_and(|val| val.bool())
+            && req.max_execution_duration_ms() < 1000
+        {
+            return gen_region_error_resp(
+                req,
+                errorpb::Error { message: "Deadline is exceeded".to_owned(), ..errorpb::Error::default() },
+            );
+        }
+        if let Some(millis) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCSlowByInjestSleep") {
+            tokio::time::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64)).await;
+            return gen_region_error_resp(
+                req,
+                errorpb::Error { message: "Deadline is exceeded".to_owned(), ..errorpb::Error::default() },
+            );
+        }
+        if req.as_any().is::<coprocessor::Request>() {
+            if let Some(millis) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCSlowCop") {
+                tokio::time::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64)).await;
+            }
         }
         if self.closed.load(Ordering::Acquire) {
             // Go answers `context.Canceled`, which stops the backoff.
@@ -413,25 +490,61 @@ impl tikv_client::tikv::Client for RpcClient {
         macro_rules! serve {
             ($request:ty, $method:ident) => {
                 if let Some(request) = any.downcast_ref::<$request>() {
-                    let response = self.lock().$method(request);
+                    let response = serve_blocking(|| self.handler.$method(request));
                     return Ok(Box::new(response));
                 }
             };
         }
 
         serve!(kvrpcpb::GetRequest, kv_get);
-        serve!(kvrpcpb::ScanRequest, kv_scan);
+        if let Some(request) = any.downcast_ref::<kvrpcpb::ScanRequest>() {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcScanResult").is_some_and(|val| val.string() == "keyError") {
+                return Ok(Box::new(kvrpcpb::ScanResponse {
+                    error: Some(Box::new(locked_key_error(&request.start_key, request.version))),
+                    ..kvrpcpb::ScanResponse::default()
+                }));
+            }
+            return Ok(Box::new(serve_blocking(|| self.handler.kv_scan(request))));
+        }
         if let Some(request) = any.downcast_ref::<kvrpcpb::PrewriteRequest>() {
+            if let Some(result) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcPrewriteResult").and_then(|val| val.as_string()) {
+                match result.as_str() {
+                    "timeout" => return Err(Error::StringError("timeout".to_owned())),
+                    "notLeader" => {
+                        return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                            region_error: Some(Box::new(errorpb::Error {
+                                not_leader: Some(errorpb::NotLeader::default()),
+                                ..errorpb::Error::default()
+                            })),
+                            ..kvrpcpb::PrewriteResponse::default()
+                        }))
+                    }
+                    "writeConflict" => {
+                        return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                            errors: vec![kvrpcpb::KeyError {
+                                conflict: Some(kvrpcpb::WriteConflict::default()),
+                                ..kvrpcpb::KeyError::default()
+                            }],
+                            ..kvrpcpb::PrewriteResponse::default()
+                        }))
+                    }
+                    _ => {}
+                }
+            }
             self.handle_delay(request.start_version, request.context.as_ref())
                 .await;
-            return Ok(Box::new(self.lock().kv_prewrite(request)));
+            let response = serve_blocking(|| self.handler.kv_prewrite(request));
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcPrewriteTimeout").is_some_and(|val| val.bool()) {
+                return Err(undetermined_error());
+            }
+            return Ok(Box::new(response));
         }
         if let Some(request) = any.downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
             self.handle_delay(request.start_version, request.context.as_ref())
                 .await;
             // Go `Server.KvPessimisticLock`: a conflicting lock is waited for
             // with the store released, so its holder can finish.
-            let (response, wait) = self.lock().kv_pessimistic_lock_begin(request);
+            let (response, wait) = serve_blocking(|| self.handler.kv_pessimistic_lock_begin(request));
             let Some(wait) = wait else {
                 return Ok(Box::new(response));
             };
@@ -440,12 +553,46 @@ impl tikv_client::tikv::Client for RpcClient {
                 .await
                 .map_err(|error| Error::StringError(error.to_string()))?;
             return Ok(Box::new(
-                self.lock()
+                self.handler
                     .kv_pessimistic_lock_finish(request, response, wait, result),
             ));
         }
         serve!(kvrpcpb::PessimisticRollbackRequest, kv_pessimistic_rollback);
-        serve!(kvrpcpb::CommitRequest, kv_commit);
+        if let Some(request) = any.downcast_ref::<kvrpcpb::CommitRequest>() {
+            if let Some(result) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcCommitResult").map(|val| val.string()) {
+                let region_error = |error: errorpb::Error| {
+                    Ok(Box::new(kvrpcpb::CommitResponse { region_error: Some(Box::new(error)), ..kvrpcpb::CommitResponse::default() })
+                        as Box<dyn Any>)
+                };
+                match result.as_str() {
+                    "timeout" => return Err(Error::StringError("timeout".to_owned())),
+                    "notLeader" => {
+                        return region_error(errorpb::Error {
+                            not_leader: Some(errorpb::NotLeader::default()),
+                            ..errorpb::Error::default()
+                        })
+                    }
+                    "keyError" => {
+                        return Ok(Box::new(kvrpcpb::CommitResponse {
+                            error: Some(Box::default()),
+                            ..kvrpcpb::CommitResponse::default()
+                        }))
+                    }
+                    "undeterminedResult" => {
+                        return region_error(errorpb::Error {
+                            undetermined_result: Some(errorpb::UndeterminedResult::default()),
+                            ..errorpb::Error::default()
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let response = serve_blocking(|| self.handler.kv_commit(request));
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcCommitTimeout").is_some_and(|val| val.bool()) {
+                return Err(undetermined_error());
+            }
+            return Ok(Box::new(response));
+        }
         serve!(kvrpcpb::CleanupRequest, kv_cleanup);
         serve!(kvrpcpb::CheckTxnStatusRequest, kv_check_txn_status);
         serve!(
@@ -453,7 +600,16 @@ impl tikv_client::tikv::Client for RpcClient {
             kv_check_secondary_locks
         );
         serve!(kvrpcpb::TxnHeartBeatRequest, kv_txn_heart_beat);
-        serve!(kvrpcpb::BatchGetRequest, kv_batch_get);
+        if let Some(request) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcBatchGetResult").is_some_and(|val| val.string() == "keyError") {
+                let key = request.keys.first().cloned().unwrap_or_default();
+                return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                    error: Some(Box::new(locked_key_error(&key, request.version))),
+                    ..kvrpcpb::BatchGetResponse::default()
+                }));
+            }
+            return Ok(Box::new(serve_blocking(|| self.handler.kv_batch_get(request))));
+        }
         serve!(kvrpcpb::BatchRollbackRequest, kv_batch_rollback);
         serve!(kvrpcpb::ScanLockRequest, kv_scan_lock);
         serve!(kvrpcpb::ResolveLockRequest, kv_resolve_lock);
@@ -488,7 +644,7 @@ impl tikv_client::tikv::Client for RpcClient {
             // runs, answer as an already-received stream; `Recv` of the first
             // one answers `io.EOF` when there is none.
             let batch_responses = self
-                .lock()
+                .handler
                 .batch_coprocessor(request.request())
                 .map_err(Error::StringError)?;
             if batch_responses.is_empty() {
@@ -528,6 +684,9 @@ impl tikv_client::tikv::Client for RpcClient {
             .await
             .map_err(|error| Error::StringError(error.to_string()))?
             .map_err(Error::StringError)?;
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/establishMppConnectionErr").is_some_and(|val| val.bool()) {
+                return Err(Error::StringError("rpc error".to_owned()));
+            }
             let mut response = MppStreamResponse::from_packets(packets);
             // Go `mockMPPConnectionClient.Recv`: once the packets are read.
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppRecvTimeout")
@@ -558,6 +717,45 @@ impl tikv_client::tikv::Client for RpcClient {
     }
 }
 
+/// Go's `rpcScanResult` / `rpcBatchGetResult` `keyError`: a lock on `key`
+/// one version below the read.
+fn locked_key_error(key: &[u8], version: u64) -> kvrpcpb::KeyError {
+    kvrpcpb::KeyError {
+        locked: Some(kvrpcpb::LockInfo {
+            primary_lock: key.to_vec(),
+            lock_version: version.wrapping_sub(1),
+            key: key.to_vec(),
+            lock_ttl: 50,
+            txn_size: 1,
+            lock_type: kvrpcpb::Op::Put as i32,
+            ..kvrpcpb::LockInfo::default()
+        }),
+        ..kvrpcpb::KeyError::default()
+    }
+}
+
+/// Go `undeterminedErr` (`terror.ErrResultUndetermined`).
+fn undetermined_error() -> Error {
+    Error::UndeterminedError(Box::new(Error::StringError(
+        "Execution result undetermined".to_owned(),
+    )))
+}
+
+/// Go `RPCClient.SendRequest` calls the unistore server on the client's own
+/// goroutine, which parks while the server waits on latches or its writer
+/// and lets the other goroutines run. The server is synchronous here, so on
+/// the multi-thread runtime it runs in `block_in_place`: the worker's queued
+/// tasks move to another thread while it blocks. A current-thread runtime
+/// has no other thread to hand them to, and runs it inline.
+fn serve_blocking<T>(serve: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(serve)
+        }
+        _ => serve(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,10 +763,10 @@ mod tests {
 
     fn client() -> RpcClient {
         let rm = Arc::new(crate::cluster::new_region_manager());
-        let handler = Arc::new(Mutex::new(KvHandler::new(
+        let handler = Arc::new(KvHandler::new(
             tidb_unistore_tikv::mvcc_store::MvccStore::new(),
             Arc::clone(&rm),
-        )));
+        ));
         RpcClient::new(handler, Arc::new(Cluster::new(rm)))
     }
 
@@ -632,7 +830,7 @@ mod tests {
         assert_eq!(empty.message().await.unwrap(), None);
     }
 
-    fn put(handler: &Mutex<KvHandler>, handle: i64, b: i64) {
+    fn put(handler: &KvHandler, handle: i64, b: i64) {
         let key = tidb_tablecodec::table_key::encode_row_key_with_handle(
             90,
             &tidb_tablecodec::table_key::RecordHandle::Int(handle),
@@ -640,7 +838,7 @@ mod tests {
         let value =
             tidb_codec::encode_value(&[tidb_datatype::Datum::Int(2), tidb_datatype::Datum::Int(b)])
                 .unwrap();
-        let store = &mut handler.lock().unwrap().store;
+        let store = &handler.store;
         store
             .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
                 mutations: vec![tidb_proto::KvrpcMutation {
@@ -688,8 +886,6 @@ mod tests {
             &tidb_tablecodec::table_key::RecordHandle::Int(7),
         );
         rpc.handler
-            .lock()
-            .unwrap()
             .store
             .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
                 mutations: vec![tidb_proto::KvrpcMutation {
@@ -750,7 +946,7 @@ mod tests {
             regions: vec![coprocessor::RegionInfo {
                 region_id: region.id,
                 region_epoch: region.region_epoch.clone(),
-                ranges: vec![coprocessor::KeyRange { start, end }],
+                ranges: vec![coprocessor::KeyRange { start: start.into(), end: end.into() }],
                 ..coprocessor::RegionInfo::default()
             }],
             ..mpp::DispatchTaskRequest::default()
@@ -809,7 +1005,7 @@ mod tests {
 
         // The ended task leaves the store's task set.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while rpc.lock().get_mpp_task_handler(1, tiflash_id).unwrap().is_some() {
+        while rpc.handler.get_mpp_task_handler(1, tiflash_id).unwrap().is_some() {
             assert!(std::time::Instant::now() < deadline, "the task stayed");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

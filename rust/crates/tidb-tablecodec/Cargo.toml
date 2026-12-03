@@ -12,6 +12,9 @@ autotests = false
 workspace = true
 
 [dependencies]
+simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
+smallvec.workspace = true
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-errno = { path = "../tidb-errno" }
@@ -21,9 +24,10 @@ chrono.workspace = true
 chrono-tz.workspace = true
 tidb-codec = { path = "../tidb-codec" }
 tidb-datatype = { path = "../tidb-datatype" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 prost.workspace = true
 tidb-proto = { path = "../tidb-proto" }
 

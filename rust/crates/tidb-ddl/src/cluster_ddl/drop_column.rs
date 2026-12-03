@@ -34,6 +34,10 @@ pub(crate) fn drop_column_by_name<S: MetaSnapshot>(
     job_context: &dyn DdlSessionContext,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let (schema_id, stored) = locate_table(&catalog, schema, table)?;
+    tidb_failpoint::inject_call_ref::<crate::cluster_ddl::AfterGetSchemaAndTableByIdent>(
+        "github.com/pingcap/tidb/pkg/ddl/afterGetSchemaAndTableByIdent",
+        |f| f(job_context),
+    );
     let stored = stored.read();
     if !check_is_droppable_column(
         &catalog,
@@ -206,7 +210,7 @@ pub(super) fn on_drop_column(
         Err((true, error)) => {
             // Go: IF EXISTS turns the error into the job's warning.
             active.job.warning = Some(GoShared::new(
-                tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY.generate(error.to_string()),
+                tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY.generate(error.to_sql_error().message),
             ));
             active.job.state = JobState::DONE;
             return Ok(PersistedDdlActionStep {

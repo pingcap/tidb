@@ -11,3 +11,6 @@ description = "TiDB pkg/store/mockstore/unistore/util/lockwaiter: the pessimisti
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

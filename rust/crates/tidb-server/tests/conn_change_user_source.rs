@@ -1,0 +1,357 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+//! Go `pkg/server/conn_test.go`'s `COM_CHANGE_USER` tests
+//! (`TestChangeUserAuth`, `TestChangeUserAuthSwitch`), over a real socket:
+//! Go `handleChangeUser` authenticates the new account on the open
+//! connection, and either replaces the session or keeps the old one.
+
+#![allow(missing_docs)]
+
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+use sha1::{Digest, Sha1};
+use tidb_privilege::load::registry_from_user_rows;
+use tidb_privilege::loaded::LoadedUser;
+use tidb_privilege::{encode_password_for_plugin, PluginCredential};
+use tidb_protocol::{PacketReader, PacketWriter, DEFAULT_MAX_ALLOWED_PACKET};
+use tidb_server::command::COM_QUIT;
+use tidb_server::{
+    serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation,
+    ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext,
+};
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
+
+const CLIENT_PROTOCOL_41: u32 = 1 << 9;
+const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
+const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
+const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
+const COM_CHANGE_USER: u8 = 0x11;
+const NATIVE: &str = "mysql_native_password";
+const CACHING_SHA2: &str = "caching_sha2_password";
+const TIDB_SM3: &str = "tidb_sm3_password";
+
+struct Session;
+
+impl QuerySession for Session {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+        Ok(tidb_parser::parse(sql).unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+    }
+
+    fn execute_stmt<'a>(
+        &'a mut self,
+        _sql: &str,
+        _stmt: &tidb_ast::Stmt,
+    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+        unreachable!("no statement is issued by these tests")
+    }
+}
+
+#[derive(Default)]
+struct RecordingFactory {
+    contexts: Mutex<Vec<SessionContext>>,
+    keyspace: Option<Arc<tidb_keyspace::KeyspaceContext>>,
+}
+
+impl QuerySessionFactory for RecordingFactory {
+    type Session = Session;
+
+    fn open_session(&self, context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+        self.contexts.lock().unwrap().push(context);
+        Ok(Session)
+    }
+
+    fn keyspace_context(&self) -> Option<Arc<tidb_keyspace::KeyspaceContext>> {
+        self.keyspace.clone()
+    }
+}
+
+fn write_packet(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
+    let mut writer = PacketWriter::with_sequence(stream, sequence);
+    writer.write_packet(payload).unwrap();
+    writer.flush().unwrap();
+}
+
+fn handshake_salt(initial: &[u8]) -> Vec<u8> {
+    assert_eq!(initial[0], 10);
+    let version_end = initial[1..].iter().position(|byte| *byte == 0).map(|offset| offset + 1).unwrap();
+    let first = version_end + 1 + 4;
+    let second = first + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
+    let mut salt = initial[first..first + 8].to_vec();
+    salt.extend_from_slice(&initial[second..second + 12]);
+    salt
+}
+
+/// Go test `scramble`: the native response to `salt`, or the SHA-2/SM3
+/// one (which Go never verifies: their full authentication sends the
+/// cleartext).
+fn scramble(plugin: &str, password: &str, salt: &[u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return Vec::new();
+    }
+    if plugin == NATIVE {
+        let stage_one = Sha1::digest(password.as_bytes());
+        let stage_two = Sha1::digest(stage_one);
+        let mut challenge = Sha1::new();
+        challenge.update(salt);
+        challenge.update(stage_two);
+        let challenge = challenge.finalize();
+        return stage_one.iter().zip(challenge.iter()).map(|(a, b)| a ^ b).collect();
+    }
+    // Any non-empty response drives the same next step for the hashing
+    // plugins.
+    b"hashing-plugin-scramble".to_vec()
+}
+
+/// The account `CREATE USER '<user>' IDENTIFIED WITH <plugin> BY
+/// '<password>'` writes (Go stores a hash for SHA-2/SM3 even of '').
+fn account(user: &str, plugin: &str, password: &str) -> LoadedUser {
+    let stored = encode_password_for_plugin(plugin, &PluginCredential::By(password)).expect("a valid credential");
+    LoadedUser::new(user, "%", plugin, &stored)
+}
+
+struct Wire {
+    client: TcpStream,
+    reader: PacketReader<TcpStream>,
+    salt: Vec<u8>,
+}
+
+impl Wire {
+    fn read(&mut self, sequence: u8) -> Vec<u8> {
+        self.reader.set_sequence(sequence);
+        self.reader.read_packet().unwrap()
+    }
+}
+
+/// Serves one connection and logs in as `low_priv` (native, no password).
+fn serve_low_priv(
+    accounts: Vec<LoadedUser>,
+) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
+    serve_low_priv_in(None, accounts)
+}
+
+/// [`serve_low_priv`] over a factory of `keyspace`.
+fn serve_low_priv_in(
+    keyspace: Option<tidb_keyspace::KeyspaceContext>,
+    accounts: Vec<LoadedUser>,
+) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
+    let users = ConfiguredUserStore::from_accounts(registry_from_user_rows(accounts));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let factory = Arc::new(RecordingFactory { keyspace: keyspace.map(Arc::new), ..Default::default() });
+    let worker_factory = Arc::clone(&factory);
+    let worker = std::thread::spawn(move || {
+        let (stream, peer_addr) = listener.accept().unwrap();
+        serve_mysql_connection(
+            stream,
+            peer_addr,
+            ConnectionCancellation::default(),
+            worker_factory.as_ref(),
+            &users,
+            &Arc::new(ConnectionTracker::default()),
+            DEFAULT_MAX_ALLOWED_PACKET,
+        )
+        .map_err(|error| format!("{error:?}"))
+    });
+    let mut client = TcpStream::connect(address).unwrap();
+    let mut reader = PacketReader::new(client.try_clone().unwrap());
+    reader.set_sequence(0);
+    let greeting = reader.read_packet().unwrap();
+    let salt = handshake_salt(&greeting);
+    let capabilities = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_DEPRECATE_EOF;
+    let mut response = Vec::new();
+    response.extend_from_slice(&capabilities.to_le_bytes());
+    response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
+    response.push(46);
+    response.extend_from_slice(&[0; 23]);
+    response.extend_from_slice(b"low_priv\0");
+    response.push(0);
+    response.extend_from_slice(NATIVE.as_bytes());
+    response.push(0);
+    write_packet(&mut client, 1, &response);
+    let mut wire = Wire { client, reader, salt };
+    assert_eq!(wire.read(2)[0], 0, "low_priv logs in");
+    (wire, factory, worker)
+}
+
+/// A `COM_CHANGE_USER` payload: user, auth, an empty database, the
+/// two-byte character set, then the plugin (`None`: no plugin field).
+fn change_user_packet(user: &str, auth: &[u8], plugin: Option<&str>) -> Vec<u8> {
+    let mut data = vec![COM_CHANGE_USER];
+    data.extend_from_slice(user.as_bytes());
+    data.push(0);
+    data.push(u8::try_from(auth.len()).unwrap());
+    data.extend_from_slice(auth);
+    data.extend_from_slice(&[0, 0, 0]); // empty database and two-byte character set
+    if let Some(plugin) = plugin {
+        data.extend_from_slice(plugin.as_bytes());
+        data.push(0);
+    }
+    data
+}
+
+fn quit(mut wire: Wire, worker: std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
+    write_packet(&mut wire.client, 0, &[COM_QUIT]);
+    worker.join().unwrap().unwrap();
+}
+
+/// Go `TestChangeUserAuth`: a change that fails (`ChangeUserAuthSwitch`)
+/// answers its error and keeps the connection's session and user.
+#[test]
+fn test_change_user_auth() {
+    let (mut wire, factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, ""), account("user1", NATIVE, "")]);
+    {
+        let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/ChangeUserAuthSwitch", r#"return("TestChangeUserAuth")"#);
+        write_packet(&mut wire.client, 0, &change_user_packet("user1", &[], Some("unknown")));
+        let error = wire.read(1);
+        assert_eq!(error[0], 0xff, "an error packet");
+        assert!(String::from_utf8_lossy(&error).ends_with("TestChangeUserAuth"), "{error:?}");
+    }
+    assert_eq!(factory.contexts.lock().unwrap().len(), 1, "the old session stays");
+    // The connection still answers commands.
+    write_packet(&mut wire.client, 0, &[0x0e]); // COM_PING
+    assert_eq!(wire.read(1)[0], 0);
+    quit(wire, worker);
+}
+
+/// On a multi-keyspace node a change of user stays in the connection's
+/// keyspace, as its login did (multi-keyspace design §6.1): a plain name is
+/// that keyspace's prefixed account, and another keyspace's prefix is
+/// refused with the old session kept.
+#[test]
+fn a_change_of_user_stays_in_the_connections_keyspace() {
+    struct RestoreMode;
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            tidb_keyspace::set_multi_keyspace_mode(false);
+        }
+    }
+    let _mode = RestoreMode;
+    tidb_keyspace::set_multi_keyspace_mode(true);
+    let (mut wire, factory, worker) = serve_low_priv_in(
+        Some(tidb_keyspace::KeyspaceContext::new("ks_a", Some(1))),
+        ["ks_a.low_priv", "ks_a.user1", "ks_b.user1"].map(|user| account(user, NATIVE, "")).to_vec(),
+    );
+    write_packet(&mut wire.client, 0, &change_user_packet("ks_b.user1", &[], Some(NATIVE)));
+    let error = wire.read(1);
+    assert_eq!(error[0], 0xff, "an error packet");
+    assert_eq!(u16::from_le_bytes([error[1], error[2]]), tidb_errno::errcode::ErrUserPrefixMismatch);
+    assert_eq!(factory.contexts.lock().unwrap().len(), 1, "the old session stays");
+
+    write_packet(&mut wire.client, 0, &change_user_packet("user1", &[], Some(NATIVE)));
+    assert_eq!(wire.read(1)[0], 0, "OK");
+    assert_eq!(factory.contexts.lock().unwrap()[1].identity.username(), "ks_a.user1");
+    quit(wire, worker);
+}
+
+struct Case {
+    name: &'static str,
+    plugin: &'static str,
+    password: &'static str,
+    empty_switch: bool,
+    no_switch: bool,
+    wrong_password: bool,
+    omit_continuation: bool,
+}
+
+const fn case(name: &'static str, plugin: &'static str, password: &'static str) -> Case {
+    Case { name, plugin, password, empty_switch: false, no_switch: false, wrong_password: false, omit_continuation: false }
+}
+
+/// Go `TestChangeUserAuthSwitch`: the change switches to the new account's
+/// plugin, runs SHA-2/SM3 full authentication, refuses a wrong or missing
+/// answer with the old session kept, and a later change on the negotiated
+/// plugin needs no switch.
+#[test]
+fn test_change_user_auth_switch() {
+    let cases = [
+        case("native_empty", NATIVE, ""),
+        Case { empty_switch: true, ..case("native_empty_response", NATIVE, "password") },
+        Case { no_switch: true, ..case("native_no_switch", NATIVE, "password") },
+        case("sha2", CACHING_SHA2, "password"),
+        case("sha2_empty", CACHING_SHA2, ""),
+        Case { wrong_password: true, ..case("sha2_wrong_password", CACHING_SHA2, "password") },
+        Case { omit_continuation: true, ..case("sha2_read_error", CACHING_SHA2, "password") },
+        case("sm3", TIDB_SM3, "password"),
+        case("sm3_empty", TIDB_SM3, ""),
+        Case { omit_continuation: true, ..case("sm3_read_error", TIDB_SM3, "password") },
+    ];
+    for case in &cases {
+        for empty_plugin in [false, true] {
+            let label = format!("{}/empty_plugin={empty_plugin}", case.name);
+            let next_user = format!("{}_next", case.name);
+            let (mut wire, factory, worker) = serve_low_priv(vec![
+                account("low_priv", NATIVE, ""),
+                account(case.name, case.plugin, case.password),
+                account(&next_user, case.plugin, case.password),
+            ]);
+            let need_full_auth = case.plugin != NATIVE && !case.password.is_empty();
+            let initial_auth = scramble(NATIVE, "password", &wire.salt);
+            let plugin = if case.no_switch {
+                Some(NATIVE)
+            } else if empty_plugin {
+                Some("")
+            } else {
+                None
+            };
+            write_packet(&mut wire.client, 0, &change_user_packet(case.name, &initial_auth, plugin));
+            let mut sequence = 1;
+            if !case.no_switch {
+                let switch = AuthSwitchRequest::parse_payload(&wire.read(sequence)).unwrap();
+                assert_eq!(switch.client_plugin, case.plugin, "{label}");
+                assert_eq!(switch.auth_data, wire.salt, "{label}");
+                let response = if case.empty_switch { Vec::new() } else { scramble(case.plugin, case.password, &wire.salt) };
+                write_packet(&mut wire.client, sequence + 1, &response);
+                sequence += 2;
+                if need_full_auth {
+                    assert_eq!(wire.read(sequence), vec![1, 4], "{label}: fastAuthFail");
+                    if case.omit_continuation {
+                        // Go: the read fails with io.EOF and the connection ends.
+                        wire.client.shutdown(std::net::Shutdown::Write).unwrap();
+                        let _ended = worker.join().unwrap();
+                        assert_eq!(factory.contexts.lock().unwrap().len(), 1, "{label}");
+                        continue;
+                    }
+                    let password = if case.wrong_password { "wrong_password" } else { case.password };
+                    write_packet(&mut wire.client, sequence + 1, &[password.as_bytes(), &[0]].concat());
+                    sequence += 2;
+                }
+            }
+            let answer = wire.read(sequence);
+            let denied = case.empty_switch || case.wrong_password;
+            if denied {
+                assert_eq!(answer[0], 0xff, "{label}");
+                assert!(String::from_utf8_lossy(&answer).contains("Access denied"), "{label}: {answer:?}");
+                assert_eq!(factory.contexts.lock().unwrap().len(), 1, "{label}: the old session stays");
+                quit(wire, worker);
+                continue;
+            }
+            assert_eq!(answer[0], 0, "{label}: OK");
+            {
+                let contexts = factory.contexts.lock().unwrap();
+                assert_eq!(contexts.len(), 2, "{label}");
+                assert_eq!(contexts[1].identity.username(), case.name, "{label}");
+            }
+            if case.plugin == NATIVE {
+                quit(wire, worker);
+                continue;
+            }
+            // The next change uses the negotiated plugin and must
+            // authenticate without another plugin switch.
+            let initial_auth = scramble(case.plugin, case.password, &wire.salt);
+            write_packet(&mut wire.client, 0, &change_user_packet(&next_user, &initial_auth, Some(case.plugin)));
+            let mut sequence = 1;
+            if need_full_auth {
+                assert_eq!(wire.read(sequence), vec![1, 4], "{label}: next fastAuthFail");
+                write_packet(&mut wire.client, sequence + 1, &[case.password.as_bytes(), &[0]].concat());
+                sequence += 2;
+            }
+            assert_eq!(wire.read(sequence)[0], 0, "{label}: next OK");
+            assert_eq!(factory.contexts.lock().unwrap()[2].identity.username(), next_user, "{label}");
+            quit(wire, worker);
+        }
+    }
+}

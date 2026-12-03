@@ -511,6 +511,13 @@ impl SysvarReloader {
                     if stopping {
                         return;
                     }
+                    // Go: integration tests with several stores in one
+                    // process skip the rebuild.
+                    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/skipLoadSysVarCacheLoop")
+                        .is_some_and(|value| value.bool())
+                    {
+                        continue;
+                    }
                     worker_stats.passes.fetch_add(1, Ordering::AcqRel);
                     match reload() {
                         Ok(published) => {
@@ -614,6 +621,31 @@ mod reloader_tests {
         assert!(calls.load(Ordering::SeqCst) >= 1);
         assert_eq!(live.get("require_secure_transport").as_deref(), Ok("ON"));
         assert!(reloader.stats().reloads >= 1);
+    }
+
+    /// Go `skipLoadSysVarCacheLoop`: while on, a tick does not rebuild.
+    #[test]
+    fn skip_load_sys_var_cache_loop_skips_the_rebuild() {
+        let _guard = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/domain/skipLoadSysVarCacheLoop",
+            "return(true)",
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let read_calls = Arc::clone(&calls);
+        let mut reloader = SysvarReloader::spawn_with_read(
+            GlobalSysvars::new(),
+            StdDuration::from_millis(5),
+            SysvarPublicationFence::default(),
+            Box::new(move || {
+                read_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }),
+        )
+        .expect("a nonzero interval spawns");
+        std::thread::sleep(StdDuration::from_millis(100));
+        reloader.shutdown().expect("shutdown joins cleanly");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(reloader.stats().passes, 0);
     }
 
     #[test]

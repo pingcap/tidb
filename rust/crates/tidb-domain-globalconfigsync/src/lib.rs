@@ -15,6 +15,10 @@
 //! Go `pkg/domain/globalconfigsync`: a bounded notification channel and the
 //! single-item PD store boundary. The domain keeper owns consumption/lifetime.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, SyncSender},

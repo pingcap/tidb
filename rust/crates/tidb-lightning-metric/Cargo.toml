@@ -14,3 +14,6 @@ workspace = true
 tidb-promutil = { path = "../tidb-promutil" }
 prometheus = { version = "0.14", default-features = false }
 tikv-client.workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

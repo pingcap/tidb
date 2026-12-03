@@ -1,13 +1,16 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Lock-resolution operations shared by transactions and external read callers.
-//! The resolver algorithm and store-owned state live in `transaction::lock`.
+//! client-go `txnkv/txnlock`: lock resolution shared by transactions and
+//! external read callers.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use crate::proto::kvrpcpb;
 use crate::util::ResolveLockDetail;
+
+pub(crate) mod lock;
+pub(crate) mod lock_resolver;
 
 pub use crate::transaction::{Lock, LockResolver, ResolveLocksContext, ResolvingLocksGuard};
 

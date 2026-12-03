@@ -24,6 +24,10 @@
 //! integrating them with the live session slow-query recorder remains open.
 //! Preserve the original Go cases alongside these retained algorithms.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod domain_errors;
 pub mod cluster_discovery;
 pub mod cluster_topology;

@@ -18,3 +18,6 @@ tidb-dxf-storage = { path = "../tidb-dxf-storage" }
 tidb-dxf-taskexecutor = { path = "../tidb-dxf-taskexecutor" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-gomock = { path = "../tidb-gomock" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

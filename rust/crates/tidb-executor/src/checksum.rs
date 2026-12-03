@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 
 use prost::Message;
 use tidb_distsql::RequestBuilder;
-use tidb_txnkv::TransportRequest;
+use tidb_kv::TransportRequest;
 use tidb_proto::tipb;
 
 use tidb_kv::storage::StorageError;
@@ -76,16 +76,16 @@ struct RequestSettings {
     resource_group_name: String,
     explicit_request_source_type: String,
     statement: crate::StatementMemory,
-    rpc_interceptor: tidb_txnkv::RpcInterceptorOption,
+    rpc_interceptor: tidb_kv::RpcInterceptorOption,
     /// The statement ctx's values the requests carry: its `RUDetails`, which
     /// the sends charge, and its `StmtCtx.GetResourceGroupTagger`.
-    kv_context: tidb_txnkv::StatementKvContext,
+    kv_context: tidb_kv::StatementKvContext,
 }
 
 /// Go `ChecksumTableExec`.
 pub struct ChecksumTableExec {
     tables: Vec<ChecksumContext>,
-    client: Option<Arc<dyn tidb_txnkv::Client>>,
+    client: Option<Arc<dyn tidb_kv::Client>>,
     settings: RequestSettings,
 }
 
@@ -251,7 +251,7 @@ impl ChecksumTableExec {
     #[must_use]
     pub fn new(
         tables: Vec<ChecksumContext>,
-        client: Option<Arc<dyn tidb_txnkv::Client>>,
+        client: Option<Arc<dyn tidb_kv::Client>>,
         start_ts: u64,
         explicit_request_source_type: String,
         ctx: &StmtContext,
@@ -479,7 +479,7 @@ mod tests {
         };
         for task in [record, index] {
             let metadata = task.request.metadata();
-            assert_eq!(metadata.request_type, tidb_txnkv::RequestType::Checksum);
+            assert_eq!(metadata.request_type, tidb_kv::RequestType::Checksum);
             assert!(metadata.not_fill_cache);
             assert!(!metadata.paging.enabled);
             assert!(!metadata.keep_order);
@@ -524,7 +524,7 @@ mod tests {
         table.is_common_handle = true;
         let tasks = table.build_tasks(0, &settings()).unwrap();
         let low = tidb_codec::encode_key(&[Datum::MinNotNull]).unwrap();
-        let high = tidb_txnkv::Key::from_bytes(tidb_codec::encode_key(&[Datum::MaxValue]).unwrap())
+        let high = tidb_kv::Key::from_bytes(tidb_codec::encode_key(&[Datum::MaxValue]).unwrap())
             .prefix_next()
             .into_bytes();
         assert_eq!(
@@ -565,34 +565,34 @@ mod tests {
 
     struct Responses(VecDeque<Vec<u8>>);
 
-    impl tidb_txnkv::Response for Responses {
+    impl tidb_kv::Response for Responses {
         fn next(
             &mut self,
-        ) -> Result<Option<tidb_txnkv::QueryResultSubset>, tidb_txnkv::QueryResponseError> {
-            Ok(self.0.pop_front().map(|data| tidb_txnkv::QueryResultSubset {
+        ) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {
+            Ok(self.0.pop_front().map(|data| tidb_kv::QueryResultSubset {
                 data: data.into(),
                 runtime: None,
             }))
         }
 
-        fn close(&mut self) -> Result<(), tidb_txnkv::QueryResponseError> {
+        fn close(&mut self) -> Result<(), tidb_kv::QueryResponseError> {
             Ok(())
         }
     }
 
-    impl tidb_txnkv::Client for Regions {
-        fn send(&self, request: &tidb_txnkv::TransportRequest) -> Box<dyn tidb_txnkv::Response + Send> {
+    impl tidb_kv::Client for Regions {
+        fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         // Go `Send` answers every failure as a response (`copErrorResponse`).
-        (|| -> Result<Box<dyn tidb_txnkv::Response + Send>, String> {
+        (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
             assert_eq!(
                 request.metadata().request_type,
-                tidb_txnkv::RequestType::Checksum
+                tidb_kv::RequestType::Checksum
             );
             Ok(Box::new(Responses(
                 self.0.iter().map(Message::encode_to_vec).collect(),
             )))
         })()
-        .unwrap_or_else(|error| tidb_txnkv::CopErrorResponse::boxed(tidb_txnkv::QueryResponseError::Source(error)))
+        .unwrap_or_else(|error| tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error)))
     }
 
         fn is_request_type_supported(&self, _request_type: i64, _sub_type: i64) -> bool {
@@ -601,7 +601,7 @@ mod tests {
     }
 
     fn exec(
-        client: Option<Arc<dyn tidb_txnkv::Client>>,
+        client: Option<Arc<dyn tidb_kv::Client>>,
         tables: Vec<ChecksumContext>,
     ) -> ChecksumTableExec {
         ChecksumTableExec {

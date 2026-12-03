@@ -16,6 +16,10 @@
 //! `time.Now()` measures its monotonic reading -- the `m=+0.001` suffix of
 //! `time.Time.String()`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 

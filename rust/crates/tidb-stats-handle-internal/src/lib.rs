@@ -14,6 +14,10 @@
 
 //! Go `pkg/statistics/handle/internal`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::io::Write;
 
 use tidb_stats::{Histogram, Table, TopN};

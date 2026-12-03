@@ -14,6 +14,9 @@
 
 //! Command-line entrypoint for `integration_plan_inventory`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 fn main() {
     difftest::plan_inventory::run_cli();
 }

@@ -15,6 +15,10 @@
 //! `pkg/meta/metadef`: TiDB's system database/table identifiers, the
 //! memory/system-database predicates, and the system-table DDL.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod bootstrap_tables;
 pub mod db;
 pub mod system;

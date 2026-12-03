@@ -19,13 +19,17 @@
 //! `sessionctx.Context`; here the pool's session type `C` is the view its
 //! user declares (DXF's `tidb_dxf_storage::SessionContext`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::sync::Arc;
 
 /// Go `Runtime`: the view for reaching a keyspace through its store and
 /// sessions.
 pub trait Runtime<C: ?Sized>: Send + Sync {
     /// Go `Runtime.Store`: the runtime's target transaction store.
-    fn store(&self) -> Arc<dyn tidb_txnkv::kv_storage::Storage>;
+    fn store(&self) -> Arc<dyn tidb_kv::kv_storage::Storage>;
     /// Go `Runtime.AlterTableMode`.
     fn alter_table_mode(&self, ctx: &tidb_gocontext::Context, target: &tidb_model::AlterTableModeTarget) -> Result<(), String>;
     /// Go `Store().GetKeyspace()`: the keyspace of the runtime's store.

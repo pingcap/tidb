@@ -8,6 +8,7 @@ repository.workspace = true
 description = "TiDB sessionctx/sessionstates: the session state a migration carries (Rust rewrite)."
 
 [dependencies]
+tidb-vardef = { path = "../tidb-vardef" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-terror = { path = "../tidb-terror" }
@@ -27,6 +28,7 @@ tidb-mysql = { path = "../tidb-mysql" }
 x509-parser = { version = "=0.18.1", default-features = false }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tempfile = { workspace = true }
 # The package's own failpoints, on in its test build.

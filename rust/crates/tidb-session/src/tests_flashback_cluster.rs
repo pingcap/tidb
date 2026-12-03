@@ -70,7 +70,16 @@ fn physical(ts: u64) -> i64 {
 /// Go `flashback cluster to timestamp '<oracle.GetTimeFromTS(ts).Format(types.TimeFSPFormat)>'`.
 fn flashback_to(ts: u64) -> String {
     let time = chrono::Local.timestamp_millis_opt(physical(ts)).unwrap();
-    format!("flashback cluster to timestamp '{}'", time.format("%Y-%m-%d %H:%M:%S%.6f"))
+    // `.999999`: the fraction without trailing zeros, no point for a whole
+    // second.
+    let mut at = time.format("%Y-%m-%d %H:%M:%S").to_string();
+    let fraction = format!("{:06}", time.timestamp_subsec_micros());
+    let fraction = fraction.trim_end_matches('0');
+    if !fraction.is_empty() {
+        at.push('.');
+        at.push_str(fraction);
+    }
+    format!("flashback cluster to timestamp '{at}'")
 }
 
 /// The test's setup: `mockFlashbackTest`, `injectSafeTS` ten seconds after

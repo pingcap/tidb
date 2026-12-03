@@ -630,10 +630,12 @@ pub(super) fn batch_create_table_with_info<S: StoreClient>(
     Ok(report)
 }
 
-/// Go `CreateTableWithInfo` / `BatchCreateTableWithInfo` after a successful
-/// job: `preSplitAndScatterTable` (when `split-table` is on and the store
-/// splits), and under `StartMode::Br` `handleAutoIncID` in its own
-/// transaction.
+/// Go `createTableWithInfoPost`, after `CreateTableWithInfo` /
+/// `BatchCreateTableWithInfo`'s successful job: under `StartMode::Br`
+/// `handleAutoIncID` in its own transaction ("BR applies its own split
+/// strategy while restoring table data"), otherwise
+/// `preSplitAndScatterTable` (when `split-table` is on and the store
+/// splits).
 fn after_create_tables<S: StoreClient>(
     executor: &RealClusterDdl<S>,
     db_name: &str,
@@ -647,17 +649,17 @@ fn after_create_tables<S: StoreClient>(
     let schema_id = database.read().id;
     // Go `jobW.GetSystemVars(vardef.TiDBScatterRegion)`.
     let scatter_scope = context.ddl_reorg_vars().scatter_region.clone();
-    let split = tidb_config::config_tree::config::get_global_config().split_table;
     let regions = executor.scheduler.region_store.get().cloned();
     for name in names {
         let Some((_, table)) = catalog.table_info_by_name(db_name, name) else {
             continue;
         };
         let table = table.read().clone();
-        if let (true, Some(regions)) = (split, regions.as_ref()) {
-            crate::pre_split::pre_split_and_scatter(regions.as_ref(), &table, &scatter_scope);
-        }
-        if executor.scheduler.start_mode == crate::StartMode::Br {
+        if executor.scheduler.start_mode != crate::StartMode::Br {
+            if let Some(regions) = regions.as_ref() {
+                crate::pre_split::pre_split_and_scatter(regions.as_ref(), &table, &scatter_scope);
+            }
+        } else {
             let store = tidb_store_driver_txn::meta_txn::MetaStore::new(
                 Arc::clone(&executor.opener),
                 executor.timeout,
@@ -665,7 +667,7 @@ fn after_create_tables<S: StoreClient>(
             tidb_meta::MetaStore::run_in_new_txn(
                 &store,
                 &tidb_gocontext::Context::background(),
-                tidb_txnkv::INTERNAL_TXN_DDL,
+                tidb_kv::INTERNAL_TXN_DDL,
                 true,
                 &mut |txn| {
                     let meta = tidb_meta::transaction::Mutator::new(txn);
@@ -832,6 +834,10 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
                 Ok(ClusterDdlReport::AlreadySatisfied { detail, warnings })
             }
             Some(AddIndexSubmission::Job(spec, executor_warnings)) => {
+                // Go `DoDDLJobWrapper`: maintenance admission before a
+                // persistent job is submitted. Local temporary-table DDL
+                // submits no job and remains available.
+                check_user_ddl_job_allowed(context, spec.job.type_)?;
                 let spec = match capture_job_for_test(spec) {
                     Ok(()) => {
                         return Ok(ClusterDdlReport::AlreadySatisfied {
@@ -847,13 +853,20 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
                     &KvTableIndexBackfiller::new(
                         &self.scheduler.row_ids,
                         &self.scheduler.session_pool,
+                        &self.scheduler.schema_ver,
                     )
                     .with_region_store(self.scheduler.region_store.get().cloned())
                     .with_start_mode(self.scheduler.start_mode),
                     &spec,
                 )
                 .map_err(cluster_ddl_error)?;
-                let mut report = self.deliver_job_and_wait(context, *spec)?;
+                let action = spec.job.type_;
+                let report = self.deliver_job_and_wait(context, *spec);
+                // Go `ReorganizePartitions`, after its `doDDLJob2`.
+                if action == tidb_model::ActionType::ACTION_REORGANIZE_PARTITION {
+                    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterReorganizePartition", &mut ());
+                }
+                let mut report = report?;
                 let (ClusterDdlReport::Applied { warnings, .. }
                 | ClusterDdlReport::AlreadySatisfied { warnings, .. }) = &mut report;
                 let job_warnings = std::mem::replace(warnings, executor_warnings);
@@ -885,7 +898,7 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
         table: &tidb_model::TableInfo,
         column_id: i64,
     ) -> Result<bool, DdlPlanError> {
-        KvTableIndexBackfiller::new(&self.scheduler.row_ids, &self.scheduler.session_pool)
+        KvTableIndexBackfiller::new(&self.scheduler.row_ids, &self.scheduler.session_pool, &self.scheduler.schema_ver)
             .with_region_store(self.scheduler.region_store.get().cloned())
             .with_start_mode(self.scheduler.start_mode)
             .has_null_value(schema, table, column_id)
@@ -972,13 +985,21 @@ fn drop_table_object<E: ExecutorStore>(
     context: &DdlContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
     use tidb_ddl_build::table_lifecycle::{drop_objects, DropObjectsError};
-    let names = paths
+    let mut names = paths
         .iter()
         .map(|path| {
             split_name(path, current_db, "table")
                 .map_err(|e| SqlQueryError::from(e.to_mysql_error()))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // Go `orderDropTableObjectsByForeignKey`, under foreign_key_checks, for
+    // table objects only.
+    if object == ObjectType::Table && context.as_ref().foreign_key_checks() {
+        names = crate::cluster_ddl::drop_object::order_drop_table_objects_by_foreign_key(
+            &executor.latest_schema(),
+            &names,
+        );
+    }
     let mut last = ClusterDdlReport::AlreadySatisfied {
         detail: "no existing DROP targets".into(),
         warnings: Vec::new(),
@@ -1027,6 +1048,10 @@ fn drop_table_object<E: ExecutorStore>(
         match result {
             Ok(report) => {
                 last = report;
+                tidb_failpoint::inject_call(
+                    "github.com/pingcap/tidb/pkg/ddl/afterDropTableObject",
+                    &mut tidb_hack::go_to_lower(name),
+                );
                 Ok(true)
             }
             Err(error) if error.code == missing_error.to_sql_error().code => Ok(false),
@@ -1117,6 +1142,28 @@ pub fn rename_table<E: ExecutorStore>(
             upgrading,
         )
     })
+}
+
+/// Go `checkUserDDLJobAllowed`: in NextGen maintenance mode a user
+/// statement submits no new DDL job.
+pub(crate) fn check_user_ddl_job_allowed(
+    context: &dyn DdlSessionContext,
+    job_type: tidb_model::ActionType,
+) -> Result<(), SqlQueryError> {
+    // Releasing existing locks, including session-close cleanup, must remain
+    // available during maintenance so other sessions are not left blocked.
+    if job_type == tidb_model::ActionType::ACTION_UNLOCK_TABLE {
+        return Ok(());
+    }
+    if tidb_config_kerneltype::is_next_gen()
+        && tidb_config::config_tree::config::get_global_config().maintenance_mode
+        && !context.in_restricted_sql()
+    {
+        return Err(mysql_query_error(tidb_terror::MysqlError::from_terror(
+            &tidb_exeerrors::ERR_MAINTENANCE_MODE.gen_with_stack_by_args(&["DDL".into()]),
+        )));
+    }
+    Ok(())
 }
 
 /// Go `executor.DoDDLJobWrapper`: admit the built job, submit, and wait.
@@ -1707,6 +1754,8 @@ pub fn lock_tables<E: ExecutorStore>(
         context,
     )
     .map_err(plan_query_error)?;
+    // Go: check admission before recording provisional session locks.
+    check_user_ddl_job_allowed(context, tidb_model::ActionType::ACTION_LOCK_TABLE)?;
     // Go: added before the job, so a session killed once the job has run
     // still holds what it locked.
     if let Some(locks) = &session_locks {

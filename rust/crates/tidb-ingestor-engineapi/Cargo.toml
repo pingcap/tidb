@@ -15,4 +15,5 @@ serde.workspace = true
 tidb-gocontext = { path = "../tidb-gocontext" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 serde_json.workspace = true

@@ -105,7 +105,7 @@ impl PeerService {
         if request.tp != tidb_executor::coprocessor::REQ_TYPE_DAG {
             return Err(format!("unsupported request type {}", request.tp));
         }
-        let dag = tipb::DagRequest::decode(request.data.as_slice()).map_err(|e| e.to_string())?;
+        let dag = tipb::DagRequest::decode(request.data.as_ref()).map_err(|e| e.to_string())?;
         refuse_other_keyspaces(&dag)?;
         // Go `rpcServer.handleCopRequest` serves every request on a fresh
         // session over the node's store (`createSession`).
@@ -448,7 +448,7 @@ mod tests {
     fn request(dag: tipb::DagRequest) -> coprocessor::Request {
         coprocessor::Request {
             tp: 103,
-            data: dag.encode_to_vec(),
+            data: dag.encode_to_vec().into(),
             ..Default::default()
         }
     }
@@ -710,7 +710,7 @@ mod tests {
                         Ok(self.0.clone())
                     }
                 }
-                let mut tag = tidb_txnkv::ResourceGroupTagBuilder::new(None);
+                let mut tag = tidb_kv::ResourceGroupTagBuilder::new(None);
                 tag.set_sql_digest(&[0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x44]);
                 session.set_data_lock_waits_provider(Arc::new(Waits(vec![
                     tidb_kv::lock_waits::DataLockWait {
@@ -878,21 +878,26 @@ mod tests {
         }
     }
 
-    /// Go `SQLDigestTextRetriever` as Go's own tests drive it
-    /// (`mockLocalData` / `mockGlobalData` answering `runMockQuery`): the
-    /// texts come from the restricted statements `runFetchDigestQuery`
-    /// issues, the local summaries first and the cluster's for what remains.
+    /// Go `SQLDigestTextRetriever` as Go's own tests drive it (`mockQuery`
+    /// answering `runMockQuery`): the texts come from the restricted
+    /// statements `runFetchDigestQuery` issues, the local current summary
+    /// first, then the cluster's, then the histories for what remains.
     #[test]
     fn digest_text_retrieval_runs_gos_restricted_queries() {
         use std::collections::HashMap;
         use std::sync::atomic::AtomicBool;
         use std::sync::Mutex;
-        const LOCAL: &str = "select digest, digest_text from information_schema.statements_summary \
-                             union distinct select digest, digest_text from \
-                             information_schema.statements_summary_history";
-        const GLOBAL: &str = "select digest, digest_text from information_schema.cluster_statements_summary \
-                              union distinct select digest, digest_text from \
-                              information_schema.cluster_statements_summary_history";
+        const LOCAL: &str = "select distinct digest, digest_text from information_schema.statements_summary";
+        const GLOBAL: &str =
+            "select distinct digest, digest_text from information_schema.cluster_statements_summary";
+        const LOCAL_HISTORY: &str =
+            "select distinct digest, digest_text from information_schema.statements_summary_history";
+        const GLOBAL_HISTORY: &str =
+            "select distinct digest, digest_text from information_schema.cluster_statements_summary_history";
+        // The table a query reads (its text before the digest filter).
+        fn table(sql: &str) -> &str {
+            sql.split(" where ").next().unwrap()
+        }
         struct DigestSql {
             local: HashMap<String, String>,
             global: HashMap<String, String>,
@@ -947,7 +952,15 @@ mod tests {
                 if global && self.fail.load(Ordering::SeqCst) {
                     return Err("digest peer failure".into());
                 }
-                let data = if global { &self.global } else { &self.local };
+                // The histories hold nothing here.
+                let empty = HashMap::new();
+                let data = if table(sql).ends_with("_history") {
+                    &empty
+                } else if global {
+                    &self.global
+                } else {
+                    &self.local
+                };
                 // Go `runMockQuery`.
                 let rows = if in_values.is_empty() {
                     data.iter().collect::<Vec<_>>()
@@ -994,7 +1007,7 @@ mod tests {
                 digests
                     .iter()
                     .map(|digest| {
-                        let mut tag = tidb_txnkv::ResourceGroupTagBuilder::new(None);
+                        let mut tag = tidb_kv::ResourceGroupTagBuilder::new(None);
                         tag.set_sql_digest(digest);
                         tidb_kv::lock_waits::DataLockWait {
                             resource_group_tag: tag.encode_tag_with_key(&[]),
@@ -1030,17 +1043,19 @@ mod tests {
                 text
             );
         }
-        // `RetrieveLocal` lists every digest; `RetrieveGlobal` the unknown.
-        let sorted = |mut values: Vec<String>| {
-            values.sort();
-            values
-        };
+        // The local current summary lists every digest, the cluster's the
+        // unknown, then each history the still unknown (sorted, as Go's
+        // `unresolvedDigests`).
         let queries = sql.queries();
-        assert_eq!(queries.len(), 2);
+        assert_eq!(queries.len(), 4);
         assert_eq!(queries[0].0, format!("{LOCAL} where digest in (%?,%?,%?)"));
-        assert_eq!(sorted(queries[0].1.clone()), ["c1c2", "d1d2", "e1e2"]);
+        assert_eq!(queries[0].1, ["c1c2", "d1d2", "e1e2"]);
         assert_eq!(queries[1].0, format!("{GLOBAL} where digest in (%?,%?)"));
-        assert_eq!(sorted(queries[1].1.clone()), ["d1d2", "e1e2"]);
+        assert_eq!(queries[1].1, ["d1d2", "e1e2"]);
+        assert_eq!(queries[2].0, format!("{LOCAL_HISTORY} where digest in (%?)"));
+        assert_eq!(queries[2].1, ["e1e2"]);
+        assert_eq!(queries[3].0, format!("{GLOBAL_HISTORY} where digest in (%?)"));
+        assert_eq!(queries[3].1, ["e1e2"]);
         // A peer's text-only scan retrieves globally on the receiving node.
         {
             use tidb_deadlockhistory::{
@@ -1168,9 +1183,12 @@ mod tests {
             };
             assert_eq!(rows.len(), size);
             let queries = sql.queries();
-            assert_eq!(queries.len(), before + 2);
-            for (query, prefix) in queries[before..].iter().zip([LOCAL, GLOBAL]) {
-                assert!(query.0.starts_with(prefix));
+            assert_eq!(queries.len(), before + 4);
+            for (query, expected) in queries[before..]
+                .iter()
+                .zip([LOCAL, GLOBAL, LOCAL_HISTORY, GLOBAL_HISTORY])
+            {
+                assert_eq!(table(&query.0), expected);
                 assert_eq!(query.1.len(), if size <= 512 { size } else { 0 });
                 assert_eq!(query.0.contains(" where digest in ("), size <= 512);
             }
@@ -1319,7 +1337,7 @@ mod tests {
                 &self,
                 request: tonic::Request<coprocessor::Request>,
             ) -> Result<tonic::Response<coprocessor::Response>, tonic::Status> {
-                let dag = tipb::DagRequest::decode(request.into_inner().data.as_slice()).unwrap();
+                let dag = tipb::DagRequest::decode(request.into_inner().data).unwrap();
                 let table = dag.executors[0].tbl_scan.as_ref().and_then(|scan| scan.table_id);
                 self.0.lock().unwrap().push(table.unwrap_or_default());
                 Ok(tonic::Response::new(coprocessor::Response {
@@ -1337,7 +1355,7 @@ mod tests {
                 request: tonic::Request<coprocessor::Request>,
             ) -> Result<tonic::Response<coprocessor::Response>, tonic::Status> {
                 let request = request.into_inner();
-                let dag = tipb::DagRequest::decode(request.data.as_slice()).unwrap();
+                let dag = tipb::DagRequest::decode(request.data.as_ref()).unwrap();
                 let table = dag.executors[0].tbl_scan.as_ref().and_then(|scan| scan.table_id);
                 self.1.lock().unwrap().push(table.unwrap_or_default());
                 Ok(tonic::Response::new(self.0.handle(request)))
@@ -2193,7 +2211,7 @@ mod tests {
                 .is_empty());
             let invalid = coprocessor::Request {
                 tp: 103,
-                data: vec![255],
+                data: vec![255].into(),
                 ..Default::default()
             };
             assert!(!client
@@ -2767,7 +2785,7 @@ mod tests {
                 .map(|(start, end)| (format!("{PREFIX}{start}"), format!("{PREFIX}{end}")))
                 .collect();
             assert_eq!(got_ranges, want_ranges, "{sql}");
-            let dag = tipb::DagRequest::decode(request.data.as_slice()).unwrap();
+            let dag = tipb::DagRequest::decode(request.data.as_ref()).unwrap();
             assert_eq!(
                 (dag.time_zone_name.as_deref(), dag.time_zone_offset),
                 (Some(""), Some(0)),

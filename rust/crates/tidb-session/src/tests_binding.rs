@@ -57,6 +57,33 @@ fn joined(session: &mut Session, sql: &str) -> String {
         .join(";")
 }
 
+/// Go `TestBatchCreateBindingFromHistory`'s `CreateGlobalBindingNthFail`: one
+/// digest's failure fails the whole batch, and no binding is left.
+#[test]
+fn a_failed_digest_fails_the_whole_history_batch() {
+    let mut session = Session::new();
+    session.set_user("root@%".into(), "root@localhost".into());
+    session.run("CREATE TABLE t1(a INT, b INT, c INT, INDEX ia(a))").unwrap();
+    session.run("CREATE TABLE t2(a INT, b INT, c INT, INDEX ia(a))").unwrap();
+    session.run("INSERT INTO t1 SELECT * FROM t2 WHERE a = 1").unwrap();
+    session.run("UPDATE /*+ INL_JOIN(t2) */ t1, t2 SET t1.a = 1 WHERE t1.b = t2.a").unwrap();
+    session.run("DELETE /*+ HASH_JOIN(t1) */ t1 FROM t1 JOIN t2 WHERE t1.b = t2.a").unwrap();
+    session.run("SELECT * FROM t1 WHERE t1.a IN (SELECT a FROM t2)").unwrap();
+    session
+        .run(
+            "SELECT @digests:=GROUP_CONCAT(plan_digest) FROM information_schema.statements_summary \
+             WHERE table_names LIKE '%test.t1%' AND stmt_type != 'CreateTable'",
+        )
+        .unwrap();
+    {
+        let _guard =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/bindinfo/CreateGlobalBindingNthFail", "return(3)");
+        let error = session.run("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST @digests").unwrap_err();
+        assert!(error.to_string().contains("An injected error"), "{error}");
+        assert_eq!(joined(&mut session, "SHOW GLOBAL BINDINGS"), "");
+    }
+}
+
 /// A fresh session reports 0, which is the floor every other assertion here
 /// is measured against.
 ///
@@ -869,4 +896,50 @@ fn binding_over_an_insert_into_a_temporary_table_is_refused() {
             (8006, "`create binding` is unsupported on temporary tables.")
         );
     }
+}
+
+/// Go `TestPrepareCacheWithBinding`'s issue 57992 case (5ccce269d2b): a
+/// global binding matches the prepared statement after the SELECT alias
+/// used in GROUP BY is resolved, as it matches the query itself.
+#[test]
+fn test_prepare_cache_with_binding_issue_57992() {
+    let mut session = binding_session();
+    session.run("create table t_issue57992(d datetime)").expect("create");
+    let query = "select hour(`d`) as `hour` from t_issue57992 group by `hour`";
+    session
+        .run(&format!("create global binding for {query} using {query}"))
+        .expect("create binding");
+    assert!(query_text(&mut session, query).1.is_empty());
+    assert_eq!(matched(&mut session), "1");
+    session
+        .run(&format!("prepare stmt_issue57992 from '{query}'"))
+        .expect("prepare");
+    session.run("execute stmt_issue57992").expect("execute");
+    assert_eq!(matched(&mut session), "1");
+}
+
+/// Go `TestIssue68550` (8c9b48508c8): a binding that overrides the hints an
+/// EXPLAINed statement wrote warns as it does for the statement itself; no
+/// hint, or no binding, no warning.
+#[test]
+fn test_issue_68550() {
+    let mut session = Session::new();
+    session.run("create table t (a int, b int, key(a), key(b))").expect("create");
+    let expected = "Warning 1105 The system ignores the hints in the current query and uses the hints \
+                    specified in the bindSQL: SELECT /*+ use_index(`t` `a`)*/ * FROM `test`.`t` WHERE `a` = 1 AND `b` = 1";
+    let warnings = |session: &mut Session| -> Vec<String> {
+        query_text(session, "show warnings").1.into_iter().map(|row| row.join(" ")).collect()
+    };
+    session
+        .run("create global binding using select /*+ use_index(t, a) */ * from t where a=1 and b=1")
+        .expect("create binding");
+    query_text(&mut session, "explain select /*+ use_index(t, b) */ * from t where a=1 and b=1");
+    assert_eq!(warnings(&mut session), [expected]);
+    query_text(&mut session, "select /*+ use_index(t, b) */ * from t where a=1 and b=1");
+    assert_eq!(warnings(&mut session), [expected]);
+    query_text(&mut session, "explain select * from t where a=1 and b=1");
+    assert!(warnings(&mut session).is_empty());
+    session.run("drop global binding for select * from t where a=1 and b=1").expect("drop");
+    query_text(&mut session, "explain select /*+ use_index(t, b) */ * from t where a=1 and b=1");
+    assert!(warnings(&mut session).is_empty());
 }

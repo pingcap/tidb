@@ -1,6 +1,10 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/dxf/importinto/taskkey`.
 /// Go `ForJob`.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub fn for_job(job_id: i64) -> String {
     if tidb_config_kerneltype::is_next_gen() {
         return for_job_in_keyspace(&tidb_keyspace::get_keyspace_name_by_settings(), job_id);

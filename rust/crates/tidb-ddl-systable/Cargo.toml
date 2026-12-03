@@ -22,4 +22,7 @@ tidb-ddl-logutil = { path = "../tidb-ddl-logutil" }
 tidb-table = { path = "../tidb-table" }
 tidb-log = { path = "../tidb-log" }
 tidb-model = { path = "../tidb-model" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

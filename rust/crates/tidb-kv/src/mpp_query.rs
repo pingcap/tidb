@@ -17,7 +17,7 @@
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tidb_txnkv::MppQueryId;
+use crate::MppQueryId;
 
 // Go physicalop.AllocMPPQueryID starts the process counter at one.
 static MPP_QUERY_ID: AtomicU64 = AtomicU64::new(1);

@@ -14,6 +14,10 @@
 
 //! Server identity and fixed-width table rendering from `pkg/util/printer`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_log::{Field, Value};
 
 const RUST_VERSION: &str = tidb_versioninfo::TIDB_RUST_VERSION;

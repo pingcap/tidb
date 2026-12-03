@@ -16,6 +16,10 @@
 //! session that runs it -- creating, dropping and truncating the session's LOCAL
 //! temporary tables (Go `SessionVars.LocalTemporaryTables`).
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_driver_error::DriverError;
 use tidb_hack::go_to_lower;
 use tidb_infoschema::session_tables::{self, SessionTables};
@@ -24,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use tidb_kv::storage::StorageError;
 use tidb_model::db::DBInfo;
 use tidb_tablecodec::table_key::encode_table_prefix;
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 use tidb_variable::temporary_table_data::TemporaryTableData;
 
 pub mod interceptor;

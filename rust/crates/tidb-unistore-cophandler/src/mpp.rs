@@ -21,7 +21,6 @@
 //! * `extractKVRanges` validates and orders the request ranges; the store
 //!   reader carries no region bounds to clip them to.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -48,7 +47,7 @@ pub(crate) struct MppExecBuilder<'a> {
     pub(crate) db_reader: &'a dyn DbReader,
     pub(crate) key_ranges: Vec<coprocessor::KeyRange>,
     pub(crate) start_ts: u64,
-    pub(crate) counts: Option<Rc<RefCell<RangeCounts>>>,
+    pub(crate) counts: Option<Rc<RangeCounts>>,
     pub(crate) paging: Option<SharedPaging>,
     pub(crate) paging_size: u64,
     /// Go `mppCtx`: set when the DAG runs as an MPP task.
@@ -63,7 +62,7 @@ pub(crate) struct MppExecBuilder<'a> {
 fn build_mpp_table_scan_with_reader<'a>(
     sctx: &Arc<RequestEvalContext>,
     start_ts: u64,
-    counts: Option<Rc<RefCell<RangeCounts>>>,
+    counts: Option<Rc<RangeCounts>>,
     paging: Option<SharedPaging>,
     pb: &tipb::TableScan,
     reader: Box<dyn DbReader + 'a>,

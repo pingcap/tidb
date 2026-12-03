@@ -23,6 +23,7 @@ members = [
     "crates/tidb-planner-extstore",
     "crates/tidb-resourcegroup-runaway",
     "crates/tidb-terror",
+    "crates/tidb-stacktrace",
     "crates/tidb-errno",
     "crates/tidb-terror-identity",
     "crates/tidb-errmsg",
@@ -275,8 +276,6 @@ members = [
     "crates/tidb-stats-handle-logutil",
     "crates/tidb-stats-handle-metrics",
     "crates/tidb-stats-handle-internal",
-    "crates/tidb-stats-handle-cache-internal",
-    "crates/tidb-stats-handle-cache-internal-mapcache",
     "crates/tidb-stats-handle-cache-internal-lfu",
     "crates/tidb-stats-handle-cache-internal-testutil",
     "crates/tidb-stats-handle-cache-metrics",
@@ -290,7 +289,7 @@ members = [
     "crates/tidb-stats-handle-usage",
     "crates/tidb-codec",
     "crates/tidb-rowcodec",
-    "crates/tidb-txnkv",
+    "crates/tidb-kv",
     "crates/tidb-tiflash",
     "crates/tidb-trxevents",
     "crates/tidb-resourcegrouptag",
@@ -360,7 +359,6 @@ members = [
     "crates/tidb-util-config",
     "crates/tidb-util-serviceurl",
     "crates/tidb-variable",
-    "crates/tidb-kv",
     "crates/tidb-autoid",
     "crates/tidb-autoid-service",
     "crates/tidb-table",
@@ -406,6 +404,7 @@ members = [
     "crates/tidb-schemaver",
     "difftests",
     "difftests/result-tests",
+    "crates/tidb-jemalloc",
 ]
 # `third_party/tikv-client-rs` is a vendored, re-synced copy of
 # `ngaut/client-rust` and

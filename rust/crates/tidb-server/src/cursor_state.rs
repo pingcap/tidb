@@ -33,7 +33,7 @@ use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 pub(crate) struct CursorState {
     current_tso: Option<tidb_exprctx::CurrentTso>,
-    _start_ts_guard: Option<Arc<tidb_txnkv::StartTsGuard>>,
+    _start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
     columns: Vec<tidb_server_internal_column::ColumnInfo>,
     field_types: Vec<tidb_datatype::FieldType>,
     init_chunk_size: usize,
@@ -313,7 +313,7 @@ impl CursorState {
             {
                 // The cursor does not know its store's keyspace: it holds
                 // back every keyspace's GC (design §6.5).
-                self._start_ts_guard = Some(Arc::new(tidb_txnkv::ACTIVE_START_TS.shared().hold(ts)));
+                self._start_ts_guard = Some(Arc::new(tidb_kv::ACTIVE_START_TS.shared().hold(ts)));
             }
         }
     }
@@ -595,7 +595,7 @@ mod tests {
             },
         )
         .expect("cursor spill releases memory before CANCEL");
-        assert!(tidb_txnkv::ACTIVE_START_TS.snapshot_all().contains(&765432109));
+        assert!(tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&765432109));
         assert!(cursor.rows.already_spilled());
         assert_eq!(cursor.fetch_plan(u32::MAX), (64, true));
         assert_eq!(session_tracker.bytes_consumed(), 0);
@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(lifecycle.lock().unwrap().close, 1);
 
         drop(cursor);
-        assert!(!tidb_txnkv::ACTIVE_START_TS.snapshot_all().contains(&765432109));
+        assert!(!tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&765432109));
         assert_eq!(session_tracker.bytes_consumed(), 0);
         assert_eq!(disk_tracker.bytes_consumed(), 0);
         assert_eq!(storage.global_tracker().bytes_consumed(), 0);

@@ -15,6 +15,10 @@
 //! Native Rust mapping of `pkg/util/paging/paging.go`.
 
 /// The minimum paging size.
+
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
 pub const MIN_PAGING_SIZE: u64 = 128;
 const MAX_PAGING_SIZE_SHIFT: u32 = 7;
 const PAGING_SIZE_GROW: u64 = 2;

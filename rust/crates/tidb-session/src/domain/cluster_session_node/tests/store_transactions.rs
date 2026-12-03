@@ -24,7 +24,7 @@ use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_kv::storage::StorageError;
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use tidb_domain_core::cluster_transactions::*;
 
@@ -35,12 +35,12 @@ struct BatchCountingSnapshot {
 }
 
 impl ClusterSnapshot for BatchCountingSnapshot {
-    fn get(&mut self, _key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, _key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         self.get_calls.fetch_add(1, Ordering::Relaxed);
         Ok(None)
     }
 
-    fn batch_get(&mut self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         self.batch_get_calls.fetch_add(1, Ordering::Relaxed);
         Ok(keys
             .iter()
@@ -49,7 +49,7 @@ impl ClusterSnapshot for BatchCountingSnapshot {
     }
 
     fn scan(
-        &mut self,
+        &self,
         _start: &Key,
         _end: &Key,
         _limit: Option<usize>,
@@ -175,6 +175,8 @@ fn session_activation_retains_options_after_timestamp_future_failure() {
             kill_signal: None,
             commit_ts_upper_bound_check: None,
             request_source: None,
+            background_goroutine_lifecycle_hooks: None,
+            commit_hook: None,
         };
         let pending = transactions
             .prepare_autocommit_txn("default", pessimistic, false, false, None, options)
@@ -188,7 +190,7 @@ fn session_activation_retains_options_after_timestamp_future_failure() {
                 Key::from_bytes(b"absent"),
                 Some(b"value".to_vec()),
                 false,
-                tidb_txnkv::AssertionOp::AssertExist,
+                tidb_kv::AssertionOp::AssertExist,
             )])
             .unwrap();
         let error = transaction

@@ -48,11 +48,9 @@
 //! source. Confirm anything surprising, or anything that turns on cross-crate
 //! inlining, with `cargo bench --profile release`.
 
-/// The server binary runs on tikv-jemallocator (its default feature); the
-/// bench uses the same allocator so allocation-heavy paths, such as the
-/// join's row table segments, fault and reuse memory as they do in the node.
-#[global_allocator]
-static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -757,16 +755,16 @@ fn bench_read_task_setup() {
     use tidb_copr::cop_paging::ReadEngineGeneration;
     use tidb_copr::region_task::RegionTaskTopology;
     use tidb_distsql::RegionTaskRequest;
-    use tidb_txnkv::KeyRange;
-    use tidb_txnkv::PartitionedKeyRanges;
-    use tidb_txnkv::{CancelHandle, KvRequestMetadata, TransportRequest};
-    use tidb_txnkv::RequestType;
+    use tidb_kv::KeyRange;
+    use tidb_kv::PartitionedKeyRanges;
+    use tidb_kv::{CancelHandle, KvRequestMetadata, TransportRequest};
+    use tidb_kv::RequestType;
 
     for count in [1024_u32, 20_000] {
         let key = |index: u32| index.to_be_bytes().to_vec();
         let mut metadata = KvRequestMetadata::default();
         metadata.request_type = RequestType::Dag;
-        metadata.data = Some(b"dag".to_vec());
+        metadata.data = Some((&b"dag"[..]).into());
         metadata.keep_order = true;
         metadata.start_ts = 100;
         metadata.key_ranges = Some(

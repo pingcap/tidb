@@ -56,7 +56,7 @@ use tidb_metadef::BootstrapTable;
 use tidb_model::schema_diff::SchemaDiff;
 use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
-use tidb_txnkv::transaction::{BufferMutation, MutationSetError};
+use tidb_kv::transaction::{BufferMutation, MutationSetError};
 
 use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaSnapshot};
 use tidb_ddl::pre_split::BootstrapSplits;
@@ -270,7 +270,7 @@ pub(crate) fn bootstrap_default_resource_group() -> Result<
         .get_or_insert_with(|| Box::new(tidb_model::ResourceGroupSettings::new()));
     settings.background = Some(tidb_model::ResourceGroupShared::new(
         tidb_model::ResourceGroupBackgroundSettings {
-            job_types: Some(vec![tidb_txnkv::INTERNAL_TXN_STATS.to_owned()]),
+            job_types: Some(vec![tidb_kv::INTERNAL_TXN_STATS.to_owned()]),
             resource_util_limit: 0,
         },
     ));
@@ -335,11 +335,11 @@ fn schema_cache_size_kv_key() -> Vec<u8> {
 
 /// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)` for a retried meta
 /// transaction.
-fn ddl_txn_context() -> tidb_txnkv::RunInNewTxnContext {
-    tidb_txnkv::RunInNewTxnContext {
-        request_source: Some(tidb_txnkv::RequestSource {
+fn ddl_txn_context() -> tidb_kv::RunInNewTxnContext {
+    tidb_kv::RunInNewTxnContext {
+        request_source: Some(tidb_kv::RequestSource {
             internal: true,
-            source_type: tidb_txnkv::INTERNAL_TXN_DDL.to_owned(),
+            source_type: tidb_kv::INTERNAL_TXN_DDL.to_owned(),
             explicit_source_type: String::new(),
         }),
     }
@@ -395,7 +395,7 @@ pub fn bootstrap_schemas<S: tidb_store_driver_txn::transaction::StoreClient>(
     ];
     let mut batches = Vec::new();
     let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
-    tidb_txnkv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
+    tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
         batches.clear();
         let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
         let current = mutator.next_gen_boot_table_version()?.0;
@@ -470,7 +470,7 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
         .map_err(|error| error.to_string())?;
     let mut batches = Vec::new();
     let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
-    tidb_txnkv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
+    tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
         batches.clear();
         let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
         let current = mutator.ddl_table_version()?.0;
@@ -618,6 +618,10 @@ fn build_bootstrap_table(
     table: &BootstrapTable,
     start_ts: u64,
 ) -> Result<TableInfo, BootstrapError> {
+    // Go `createAndSplitTables` ranges over copies of the tables.
+    let mut table = *table;
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/session/mockCreateSystemTableSQL", &mut table);
+    let table = &table;
     let admission = |error| BootstrapError::Admission {
         table: table.name,
         error,
@@ -653,7 +657,21 @@ fn build_bootstrap_table(
     .map_err(admission)?;
     info.id = table.id;
     info.update_ts = start_ts;
+    check_system_table_constraint(&info).map_err(|detail| admission(DdlAdmissionError::plain(detail)))?;
     Ok(info)
+}
+
+/// Go `checkSystemTableConstraint` (`pkg/session/bootstrap.go`).
+fn check_system_table_constraint(info: &TableInfo) -> Result<(), &'static str> {
+    if info.partition.is_some() {
+        return Err("system table should not be partitioned table");
+    }
+    if info.sep_auto_inc() {
+        // AUTO_ID_CACHE=1 is implemented through GRPC service and requires owner
+        // election, system tables should not depend on that.
+        return Err("system table should not use AUTO_ID_CACHE=1");
+    }
+    Ok(())
 }
 
 fn encode_error(error: impl fmt::Display) -> BootstrapError {

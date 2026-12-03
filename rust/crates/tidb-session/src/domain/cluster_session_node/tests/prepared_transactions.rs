@@ -52,6 +52,24 @@ fn prepared_dml_retains_the_parse_tree_for_execute() {
     assert!(statement.template().is_some());
 }
 
+/// COM_STMT_EXECUTE uses the original savepoint identifier even if the
+/// connection stops treating double quotes as identifier quotes after PREPARE.
+#[test]
+fn prepared_savepoint_keeps_its_identifier_after_sql_mode_changes() {
+    let (mut session, _) = open_session();
+    session.node_conn().execute_write("SET sql_mode = 'ANSI_QUOTES'").unwrap();
+    let save = session.node_conn().prepare_general(r#"SAVEPOINT "hold""#).unwrap();
+    let undo = session.node_conn().prepare_general(r#"ROLLBACK TO SAVEPOINT "hold""#).unwrap();
+    session.node_conn().execute_write("SET sql_mode = ''").unwrap();
+
+    prepared(&mut session, "BEGIN");
+    session.node_conn().execute_general(&save, &[]).expect("execute the PREPARE-time savepoint");
+    session.node_conn().execute_write("INSERT INTO t (id, v) VALUES (1, 10)").unwrap();
+    session.node_conn().execute_general(&undo, &[]).expect("roll back to the PREPARE-time savepoint");
+    prepared(&mut session, "COMMIT");
+    assert!(rows(&mut session, "SELECT id FROM t WHERE id = 1").is_empty());
+}
+
 /// Go retains the resolved INSERT plan and only rebuilds its parameter values
 /// on later EXECUTEs. The retired Rust fast-DML arm rediscovered the table and
 /// column layout each time and therefore never produced a plan-cache hit.

@@ -16,3 +16,6 @@ failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints"]
 [dependencies]
 tidb-context = { path = "../tidb-context" }
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

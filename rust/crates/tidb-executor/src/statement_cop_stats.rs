@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use tidb_distsql::select_response::CopResponseSink;
 use tidb_distsql::SelectResultMetadata;
-use tidb_txnkv::ResponseRuntimeStats;
+use tidb_kv::ResponseRuntimeStats;
 use tidb_proto::ExecutorExecutionSummary;
 
 use tidb_execdetails::exec_details::{
@@ -48,7 +48,7 @@ impl StatementCopStats {
         }
     }
 
-    /// Go `StmtCtx.GetExecDetails`.
+    /// Go `StatementContext.GetExecDetails`.
     #[must_use]
     pub fn exec_details(&self) -> ExecDetails {
         self.exec_details.exec_details()
@@ -88,7 +88,7 @@ impl CopResponseSink for StatementCopStats {
         // statement RU v2 metrics, Go's nil-metrics case, so the merge always
         // runs. A summary that fails to decode leaves the details unchanged;
         // the sink has no error path for Go's returned error.
-        if metadata.store_type == tidb_txnkv::StoreType::TiFlash {
+        if metadata.store_type == tidb_kv::StoreType::TiFlash {
             if let Some(ru_details) = &self.ru_details {
                 let _ = tidb_execdetails::tiflash_stats::merge_tiflash_ru_consumption(
                     execution_summaries,
@@ -190,12 +190,12 @@ fn record_copr_cache_hit_telemetry(stats: &tidb_distsql::select_result_stats::Se
 }
 
 /// Go `kv.StoreType` of the select result, as the runtime-stats kind.
-fn runtime_store_type(store_type: tidb_txnkv::StoreType) -> tidb_kv::store_type::StoreType {
-    if store_type == tidb_txnkv::StoreType::TiFlash {
+fn runtime_store_type(store_type: tidb_kv::StoreType) -> tidb_kv::store_type::StoreType {
+    if store_type == tidb_kv::StoreType::TiFlash {
         tidb_kv::store_type::StoreType::TiFlash
-    } else if store_type == tidb_txnkv::StoreType::TiDb {
+    } else if store_type == tidb_kv::StoreType::TiDb {
         tidb_kv::store_type::StoreType::TiDb
-    } else if store_type == tidb_txnkv::StoreType::TiKv {
+    } else if store_type == tidb_kv::StoreType::TiKv {
         tidb_kv::store_type::StoreType::TiKv
     } else {
         tidb_kv::store_type::StoreType::Unspecified
@@ -283,7 +283,7 @@ impl CopResponseSink for RuntimeStatsCollSink {
             .iter()
             .find(|summary| valid(summary))
             .is_some_and(|summary| summary.executor_id.is_some());
-        if metadata.store_type == tidb_txnkv::StoreType::TiKv {
+        if metadata.store_type == tidb_kv::StoreType::TiKv {
             if execution_summaries.is_empty() {
                 // The response contributes no operator rows, but its
                 // request-root scan and time evidence remain.
@@ -360,7 +360,7 @@ mod runtime_stats_coll_sink_tests {
     use std::sync::Arc;
     use tidb_distsql::select_with_runtime_stats;
     use tidb_distsql::SelectInput;
-    use tidb_txnkv::StoreType;
+    use tidb_kv::StoreType;
 
     fn metadata(cop_plan_ids: Vec<isize>, root: isize) -> SelectResultMetadata {
         select_with_runtime_stats(
@@ -479,11 +479,11 @@ mod runtime_stats_coll_sink_tests {
             &metadata,
             &tidb_distsql::select_response::SelectResultClose {
                 fetch_duration: Duration::from_micros(756),
-                cop_info: Some(tidb_txnkv::CopInfo {
+                cop_info: Some(tidb_kv::CopInfo {
                     concurrency: 1,
                     extra_concurrency: 0,
                     build_task_elapsed: Duration::from_nanos(3_540),
-                    ..tidb_txnkv::CopInfo::default()
+                    ..tidb_kv::CopInfo::default()
                 }),
                 ..tidb_distsql::select_response::SelectResultClose::default()
             },

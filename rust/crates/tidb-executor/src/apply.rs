@@ -74,11 +74,11 @@ struct ApplyCacheRuntime<V> {
 }
 
 impl<V> ApplyCacheRuntime<V> {
-    fn new(config: ApplyCacheConfig) -> Self {
-        Self {
-            values: ApplyCache::new(config.capacity),
-            config,
-        }
+    /// Go `NewApplyCache` and `e.cache.GetMemTracker().AttachTo(e.memTracker)`.
+    fn new(config: ApplyCacheConfig, apply_tracker: &Arc<Tracker>) -> Self {
+        let values = ApplyCache::new(config.capacity);
+        values.get_mem_tracker().attach_to(apply_tracker);
+        Self { values, config }
     }
 
     fn key(&self, outer: &[Datum]) -> Result<Vec<u8>, ExecError> {
@@ -108,14 +108,14 @@ impl<V> ApplyCacheRuntime<V> {
         self.values.get(key)
     }
 
-    fn set(&self, key: Vec<u8>, value: Arc<V>, memory: i64) -> i64 {
-        let before = self.values.memory_consumed();
-        self.values.set_shared(key, value, memory);
-        self.values.memory_consumed() - before
+    /// Go `e.cache.Set`, charging the cache's tracker under the apply's.
+    fn set(&self, key: Vec<u8>, value: Arc<V>, memory: i64) -> Result<(), tidb_memory::KillStop> {
+        self.values.set_shared(key, value, memory).map(drop)
     }
 
-    fn memory_consumed(&self) -> i64 {
-        self.values.memory_consumed()
+    /// Drops the cache, its bytes leaving the apply's tracker.
+    fn release(self) {
+        self.values.get_mem_tracker().detach();
     }
 }
 
@@ -280,7 +280,7 @@ impl LateralApplyExec {
 
     fn release_cache(&mut self) {
         if let Some(cache) = self.cache.take() {
-            self.tracker.consume(-cache.memory_consumed());
+            cache.release();
         }
     }
 
@@ -301,7 +301,7 @@ impl Executor for LateralApplyExec {
         self.cache = self
             .cache_config
             .clone()
-            .map(ApplyCacheRuntime::<Vec<Vec<Datum>>>::new);
+            .map(|config| ApplyCacheRuntime::<Vec<Vec<Datum>>>::new(config, &self.tracker));
         Ok(())
     }
 
@@ -328,12 +328,7 @@ impl Executor for LateralApplyExec {
                 } else {
                     let inner = Arc::new((self.run_inner)(&values)?);
                     if let (Some(key), Some(cache)) = (cache_key, self.cache.as_ref()) {
-                        let delta = cache.set(
-                            key,
-                            Arc::clone(&inner),
-                            inner_relation_bytes(inner.as_ref()),
-                        );
-                        self.tracker.consume(delta);
+                        cache.set(key, Arc::clone(&inner), inner_relation_bytes(inner.as_ref()))?;
                         self.memory.check().map_err(ExecError::from)?;
                     }
                     inner
@@ -342,9 +337,9 @@ impl Executor for LateralApplyExec {
                 // (`hash_join_v1.go:1225`), so one outer row's whole inner
                 // relation is what the statement quota sees.
                 let inner_memory = inner_relation_bytes(inner.as_ref());
-                self.tracker.consume(inner_memory);
+                self.tracker.consume(inner_memory)?;
                 if let Err(error) = self.memory.check().map_err(ExecError::from) {
-                    self.tracker.consume(-inner_memory);
+                    self.tracker.consume(-inner_memory)?;
                     return Err(error);
                 }
                 self.pending = Some(LateralPending {
@@ -486,7 +481,7 @@ impl ApplyExec {
 
     fn release_cache(&mut self) {
         if let Some(cache) = self.cache.take() {
-            self.tracker.consume(-cache.memory_consumed());
+            cache.release();
         }
     }
 }
@@ -499,7 +494,7 @@ impl Executor for ApplyExec {
         self.cache = self
             .cache_config
             .clone()
-            .map(ApplyCacheRuntime::<Datum>::new);
+            .map(|config| ApplyCacheRuntime::<Datum>::new(config, &self.tracker));
         Ok(())
     }
 
@@ -539,8 +534,7 @@ impl Executor for ApplyExec {
             } else {
                 let inner = Arc::new((self.run_inner)(&values)?);
                 if let (Some(key), Some(cache)) = (cache_key, self.cache.as_ref()) {
-                    let delta = cache.set(key, Arc::clone(&inner), datum_bytes(inner.as_ref()));
-                    self.tracker.consume(delta);
+                    cache.set(key, Arc::clone(&inner), datum_bytes(inner.as_ref()))?;
                     self.memory.check().map_err(ExecError::from)?;
                 }
                 inner
@@ -549,16 +543,16 @@ impl Executor for ApplyExec {
             // holding; a scalar apply holds one value at a time, so this is
             // the whole of what it can accumulate.
             let inner_memory = datum_bytes(inner.as_ref());
-            self.tracker.consume(inner_memory);
+            self.tracker.consume(inner_memory)?;
             if let Err(error) = self.memory.check().map_err(ExecError::from) {
-                self.tracker.consume(-inner_memory);
+                self.tracker.consume(-inner_memory)?;
                 return Err(error);
             }
             for (c, value) in values.iter().enumerate() {
                 req.append_datum(c, value);
             }
             req.append_datum(values.len(), inner.as_ref());
-            self.tracker.consume(-inner_memory);
+            self.tracker.consume(-inner_memory)?;
         }
         Ok(())
     }
@@ -1219,6 +1213,33 @@ use tidb_exprctx::Columns;
         assert!(observed.bytes_consumed() > 0);
         apply.close().unwrap();
         assert_eq!(observed.bytes_consumed(), 0);
+    }
+
+    /// Go `NestedLoopApplyExec.Open` attaches the cache's tracker to the
+    /// apply's (`e.cache.GetMemTracker().AttachTo(e.memTracker)`), so what
+    /// `ApplyCache.Set` charges reaches the statement.
+    #[test]
+    fn the_apply_cache_charges_the_statement_for_its_entries() {
+        let consumed_after_one_row = |capacity: i64| {
+            let memory = StatementMemory::default();
+            let observed = memory.clone();
+            let mut apply = LateralApplyExec::new(
+                ExecutorMeta::new(schema_of(2), 1, 1, 1),
+                Box::new(Rows::ints(vec![7])),
+                Box::new(|_| Ok(vec![vec![Datum::Int(70)], vec![Datum::Int(71)]])),
+                memory,
+            )
+            .with_cache(capacity, vec![0], SessionTimeZone::default());
+            apply.open().unwrap();
+            let mut output = apply.new_chunk();
+            apply.next(&mut output).unwrap();
+            let consumed = observed.bytes_consumed();
+            apply.close().unwrap();
+            consumed
+        };
+        let uncached = consumed_after_one_row(0);
+        let cached = consumed_after_one_row(tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_APPLY_CACHE);
+        assert!(cached > uncached, "cached {cached} uncached {uncached}");
     }
 
     /// The inner relation is charged against the statement's budget and

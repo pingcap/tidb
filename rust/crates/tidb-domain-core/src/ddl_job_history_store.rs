@@ -24,7 +24,7 @@ use tidb_store_driver_txn::meta_txn::MetaTxnStorage;
 use tidb_meta::transaction::Mutator;
 use tidb_model::Job;
 use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
-use tidb_txnkv::{NewTxnStorage, NewTxnTransaction};
+use tidb_kv::{NewTxnStorage, NewTxnTransaction};
 
 /// Go `ddl.batchNumHistoryJobs`, the history read's page size.
 const BATCH_NUM_HISTORY_JOBS: i32 = 128;

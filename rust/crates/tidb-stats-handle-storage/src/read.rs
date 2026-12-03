@@ -188,6 +188,10 @@ fn histogram_from_storage_with_params<C: StatsSessionContext + ?Sized>(
     sctx: &C,
     params: &HistogramLoadParams<'_>,
 ) -> Result<Histogram, SqlExecError> {
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/statistics/handle/storage/beforeHistogramFromStorageWithParams",
+        &mut (params.table_id, params.is_index, params.hist_id),
+    );
     let sql = format!(
         "{}count, repeats, lower_bound, upper_bound, ndv from mysql.stats_buckets where table_id = %? and is_index = %? and hist_id = %? order by bucket_id",
         stats_select_prefix(params.priority)
@@ -535,6 +539,10 @@ fn topn_from_storage_with_params<C: StatsSessionContext + ?Sized>(
     priority: Priority,
     snapshot: u64,
 ) -> Result<Option<TopN>, SqlExecError> {
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/statistics/handle/storage/beforeTopNFromStorageWithParams",
+        &mut (tbl_id, is_index, hist_id, priority),
+    );
     let rows = exec_rows_at_snapshot(
         sctx,
         snapshot,

@@ -106,7 +106,6 @@ tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-owner = { path = "../tidb-owner" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-schemaver = { path = "../tidb-schemaver" }
-tidb-txnkv = { path = "../tidb-txnkv" }
 tidb-unistore = { path = "../tidb-unistore" }
 tidb-vardef = { path = "../tidb-vardef" }
 
@@ -126,7 +125,10 @@ tonic.workspace = true
 tokio = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 tidb-failpoint = { path = "../tidb-failpoint" }
+tidb-go-rand = { path = "../tidb-go-rand" }
 [dev-dependencies]
+tidb-store-driver-txn = { path = "../tidb-store-driver-txn", features = ["test-util"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-session = { path = "../tidb-session", features = ["failpoints"] }
 tidb-planner = { path = "../tidb-planner" }
@@ -144,6 +146,6 @@ path = "tests/all.rs"
 failpoints = [
     "tidb-failpoint/failpoints",
     "tidb-ddl-serverstate/failpoints",
-    "tidb-txnkv/failpoints",
+    "tidb-kv/failpoints",
     "tidb-build-tags/failpoints",
 ]

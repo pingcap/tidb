@@ -18,6 +18,9 @@
 //! static a keyspace snapshot keeps. Separate executable: the process-backed
 //! table's hooks write the process statics.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use tidb_domain::global_sysvars::GlobalSysvars;
 use tidb_vardef::classification::PROCESS_STATICS;
 use tidb_vardef::snapshot::SNAPSHOT_STATICS;

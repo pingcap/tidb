@@ -196,7 +196,10 @@ fn fixture(
             gate: gate.clone(),
             opens: opens.clone(),
             closes: closes.clone(),
-            fail: if id == 0 { failure } else { 0 },
+            // Every worker fails: which worker takes an outer row is the
+            // scheduler's choice, so a failure on one worker alone can miss
+            // every row.
+            fail: failure,
         };
         let joiner = new_joiner(
             context.clone(),
@@ -299,17 +302,17 @@ fn native_parallel_apply_unordered_results_and_shared_cache_retire() {
 fn native_parallel_apply_early_close_joins_full_output_queues_and_reopens() {
     let (mut executor, opens, closes) = fixture(true, true, 100, 0, None);
     for _ in 0..3 {
-        let mut input = lock(&executor.outer_exec).new_chunk();
+        let mut input = executor.outer_exec.as_ref().unwrap().new_chunk();
         for n in [1, 2, 3, 4] {
             input.append_datum(0, &Datum::Int(n));
         }
         // Replenish the reusable source fixture, just as a storage Open does.
         let feed = Arc::new(Mutex::new((Some(input), false)));
-        let schema = lock(&executor.outer_exec).schema().clone();
-        *lock(&executor.outer_exec) = Box::new(WorkerOuter::new(
+        let schema = executor.outer_exec.as_ref().unwrap().schema().clone();
+        executor.outer_exec = Some(Box::new(WorkerOuter::new(
             ExecutorMeta::new(schema.clone(), 1, 1, 4),
             feed,
-        ));
+        )));
         executor.open().unwrap();
         executor.next(&mut executor.new_chunk()).unwrap();
         executor.close().unwrap();
@@ -444,4 +447,20 @@ fn serial_apply_fallback_keeps_the_live_parent_context() {
         assert!(request.is_cancelled(), "serial fallback retains the current parent");
         assert!(parent.check().is_ok());
     }
+}
+#[test]
+fn native_parallel_apply_charges_the_outer_list_until_close() {
+    // Go Open attaches outerList's tracker under the executor's, and every
+    // outer chunk the outer worker keeps is charged there (List.Add).
+    let (mut executor, _, _) = fixture(true, false, 2, 0, None);
+    executor.open().unwrap();
+    drain(&mut executor).unwrap();
+    let outer_list = executor
+        .tracker
+        .search_tracker_without_lock(tidb_memory::LABEL_FOR_OUTER_LIST)
+        .expect("outer list tracker attached under the executor's");
+    assert!(outer_list.bytes_consumed() > 0);
+    executor.close().unwrap();
+    assert_eq!(outer_list.bytes_consumed(), 0);
+    assert_eq!(executor.memory.bytes_consumed(), 0);
 }

@@ -15,6 +15,10 @@
 //! Native allocator statistics used by the Rust transcreation of Go
 //! `pkg/util/memory`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 #[cfg(feature = "jemalloc")]
 use std::ffi::{c_char, c_void, CString};
 #[cfg(feature = "jemalloc")]

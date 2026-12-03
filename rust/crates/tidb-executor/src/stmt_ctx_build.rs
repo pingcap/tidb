@@ -81,6 +81,7 @@ pub struct StatementVarSnapshot {
     plan_replayer_capture_enabled: bool,
     opt_index_prune_threshold: i32,
     range_max_size: i64,
+    range_max_count: i64,
     opt_prefix_index_single_scan: bool,
     prefer_range_scan: bool,
     optimizer_use_invisible_indexes: bool,
@@ -140,6 +141,12 @@ pub struct StatementVarSnapshot {
     metric_schema_range_duration: i64,
     apply_cache_capacity: i64,
     enable_parallel_apply: bool,
+    /// Go `SessionVars.EnableChunkRPC` (`tidb_enable_chunk_rpc`).
+    enable_chunk_rpc: bool,
+    /// Go `SessionVars.TiFlashFineGrainedShuffleBatchSize`,
+    /// `EnableParallelHashaggSpill`, `TrackAggregateMemoryUsage` and
+    /// `SlowQueryFile`.
+    executor_session_vars: (u64, bool, bool, String),
     /// Go `SessionVars.AllowDeriveTopN` (`tidb_opt_derive_topn`).
     allow_derive_topn: bool,
     hashagg_partial_concurrency: usize,
@@ -197,7 +204,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// Drains physical locking operators without discarding their wait modes.
     fn take_selected_lock_requests(
         &self,
-    ) -> Vec<(tidb_txnkv::transaction::LockWaitTime, Vec<Vec<u8>>)> {
+    ) -> Vec<(tidb_kv::transaction::LockWaitTime, Vec<Vec<u8>>)> {
         self.selected_lock_keys_ref().as_ref().map_or_else(
             Vec::new,
             tidb_sessionctx::select_lock::SelectedLockKeys::take_requests,
@@ -516,13 +523,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         )
     }
 
-    /// Go `timeutil.ParseTimeZone`: `SYSTEM` is the host zone, a named zone
-    /// comes from the zone database, and a `+HH:MM`/`-HH:MM` string is a
-    /// fixed offset bounded to `[-12:59, +14:00]`.
-    ///
-    /// Runtime `SET` validates the value before it reaches this resolver.
-    /// An unparseable value can therefore only come from a foreign persisted
-    /// global-variable row; in that case the host zone is the safe fallback.
+    /// The statement's snapshot of the session time zone, which
+    /// `resolve_session_time_zone_value` parsed with
+    /// `tidb_timeutil::parse_time_zone` when `time_zone` was set.
     fn session_time_zone(&self) -> crate::SessionTimeZone {
         self.statement_var_snapshot().time_zone.clone()
     }
@@ -1063,6 +1066,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 || self.session_vars().enable_plan_replayed_continues_capture(),
             opt_index_prune_threshold: self.session_vars().opt_index_prune_threshold(),
             range_max_size: self.session_vars().range_max_size(),
+            range_max_count: self.session_vars().range_max_count(),
             opt_prefix_index_single_scan: self.session_vars().opt_prefix_index_single_scan(),
             prefer_range_scan: self.session_vars().allow_prefer_range_scan(),
             optimizer_use_invisible_indexes: self.session_vars().optimizer_use_invisible_indexes(),
@@ -1140,6 +1144,31 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             metric_schema_step: self.session_vars().metric_schema_step(),
             metric_schema_range_duration: self.session_vars().metric_schema_range_duration(),
             enable_parallel_apply: self.session_vars().enable_parallel_apply(),
+            enable_chunk_rpc: self
+                .session_vars()
+                .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_CHUNK_RPC)
+                .ok()
+                .is_none_or(|value| value.eq_ignore_ascii_case("on") || value == "1"),
+            executor_session_vars: {
+                let system = |name: &str| self.session_vars().get_system(name).ok();
+                let enabled = |name: &str, default: bool| {
+                    system(name).map_or(default, |value| value.eq_ignore_ascii_case("on") || value == "1")
+                };
+                (
+                    system(tidb_vardef::tidb_vars::TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE)
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64),
+                    enabled(
+                        tidb_vardef::tidb_vars::TIDB_ENABLE_PARALLEL_HASHAGG_SPILL,
+                        tidb_vardef::defaults::DEF_TIDB_ENABLE_PARALLEL_HASHAGG_SPILL,
+                    ),
+                    enabled(
+                        tidb_vardef::tidb_vars::TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
+                        tidb_vardef::defaults::DEF_TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
+                    ),
+                    system(tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE).unwrap_or_default(),
+                )
+            },
             allow_derive_topn: self.session_vars().allow_derive_topn(),
             apply_cache_capacity: self.session_vars().mem_quota_apply_cache(),
             hashagg_partial_concurrency: resolved_concurrency(self.session_vars().hash_agg_partial_concurrency()),
@@ -1269,7 +1298,27 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             }
         }
         ctx = ctx.with_result_write_chunk_slot(self.result_write_chunk_slot());
+        ctx = ctx.with_dml_max_execution_time(self.session_vars().dml_max_execution_time(), self.dml_timeout_exempt());
         ctx
+    }
+
+    /// Go `ExecStmt.getMaxExecutionTime`'s exemptions from
+    /// `tidb_dml_max_execution_time`: the DML that can commit incrementally.
+    fn dml_timeout_exempt(&self) -> tidb_sessionctx::DmlTimeoutExempt {
+        let vars = self.session_vars();
+        let on = |name: &str| vars.get_system(name).is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1");
+        let batch_dml = vars.vardef().enable_batch_dml().load(std::sync::atomic::Ordering::Relaxed)
+            && vars
+                .get_system("tidb_dml_batch_size")
+                .ok()
+                .and_then(|value| value.parse::<i64>().ok())
+                .is_some_and(|size| size > 0)
+            && !self.in_transaction();
+        tidb_sessionctx::DmlTimeoutExempt {
+            all: vars.in_non_transactional_dml || on("tidb_batch_commit"),
+            batch_insert: batch_dml && vars.batch_insert(),
+            batch_delete: batch_dml && on("tidb_batch_delete"),
+        }
     }
 
     fn session_statement_context(
@@ -1320,6 +1369,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let plan_replayer_capture_enabled = snapshot.plan_replayer_capture_enabled;
         let opt_index_prune_threshold = snapshot.opt_index_prune_threshold;
         let range_max_size = snapshot.range_max_size;
+        let range_max_count = snapshot.range_max_count;
         let opt_prefix_index_single_scan = snapshot.opt_prefix_index_single_scan;
         let prefer_range_scan = snapshot.prefer_range_scan;
         let optimizer_use_invisible_indexes = snapshot.optimizer_use_invisible_indexes;
@@ -1418,6 +1468,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let metric_schema = (snapshot.metric_schema_step, snapshot.metric_schema_range_duration);
         let apply_cache_capacity = snapshot.apply_cache_capacity;
         let enable_parallel_apply = snapshot.enable_parallel_apply;
+        let enable_chunk_rpc = snapshot.enable_chunk_rpc;
+        let (fine_grained_shuffle_batch_size, parallel_hashagg_spill, track_aggregate_memory, slow_query_file) =
+            snapshot.executor_session_vars.clone();
         let allow_derive_topn = snapshot.allow_derive_topn;
         let hashagg_partial_concurrency = snapshot.hashagg_partial_concurrency;
         let hashagg_final_concurrency = snapshot.hashagg_final_concurrency;
@@ -1507,6 +1560,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             row_id_shards: Arc::clone(&self.row_id_shards_ref()),
             planned_apply: Arc::clone(&self.planned_apply_ref()),
             read_from_table_cache: Arc::clone(self.read_from_table_cache_ref()),
+            short_point_get: Arc::clone(self.short_point_get_ref()),
             telemetry_info: Arc::clone(self.telemetry_info_ref()),
             sequences: Some(self.sequence_snapshot()),
             sequence_state: Arc::clone(self.sequence_last_values_ref()),
@@ -1654,6 +1708,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_metric_schema(metric_schema.0, metric_schema.1)
                     .with_apply_cache_capacity(apply_cache_capacity)
                     .with_parallel_apply(enable_parallel_apply)
+                .with_enable_chunk_rpc(enable_chunk_rpc)
+                .with_executor_session_vars(
+                    fine_grained_shuffle_batch_size,
+                    parallel_hashagg_spill,
+                    track_aggregate_memory,
+                    slow_query_file.clone(),
+                )
                     .with_allow_derive_topn(allow_derive_topn)
                     .with_block_encryption_mode(block_encryption_mode)
                     .with_parser_config(self.session_vars().build_parser_switches())
@@ -1680,6 +1741,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_table_delta(std::sync::Arc::clone(&self.transaction_table_delta_ref()))
                     .with_opt_index_prune_threshold(opt_index_prune_threshold)
                     .with_range_max_size(range_max_size)
+                    .with_range_max_count(range_max_count)
                     .with_opt_prefix_index_single_scan(opt_prefix_index_single_scan)
                     .with_prefer_range_scan(prefer_range_scan)
                     .with_optimizer_use_invisible_indexes(optimizer_use_invisible_indexes)
@@ -1694,7 +1756,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
                     .with_enable_no_decorrelate_in_select(enable_no_decorrelate_in_select)
                     .with_enable_skew_distinct_agg(enable_skew_distinct_agg)
-                    .with_query_cop_store_limiter(tidb_txnkv::new_query_cop_store_limiter(
+                    .with_query_cop_store_limiter(tidb_kv::new_query_cop_store_limiter(
                         self.session_vars().query_cop_store_limit() as isize,
                     ))
                     .with_enable_check_constraint(self.enable_check_constraint())
@@ -1724,6 +1786,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                             ),
                     )
                     .with_row_encoding_config(self.row_encoding_config())
+                    .with_enable_adaptive_limit_scan(
+                        self.session_vars()
+                            .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN)
+                            .map_or(tidb_vardef::defaults::DEF_TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN, |value| {
+                                tidb_vardef::option_values::tidb_opt_on(&value)
+                            }),
+                    )
                     .with_sysdate_is_now(sysdate_is_now)
                     .with_replica_read(replica_read)
                     .with_read_consistency(read_replica_scope, is_staleness)
@@ -1861,6 +1930,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_metric_schema(metric_schema.0, metric_schema.1)
                 .with_apply_cache_capacity(apply_cache_capacity)
                 .with_parallel_apply(enable_parallel_apply)
+                .with_enable_chunk_rpc(enable_chunk_rpc)
+                .with_executor_session_vars(
+                    fine_grained_shuffle_batch_size,
+                    parallel_hashagg_spill,
+                    track_aggregate_memory,
+                    slow_query_file.clone(),
+                )
                 .with_block_encryption_mode(block_encryption_mode)
                 .with_sysdate_is_now(sysdate_is_now)
                 .with_replica_read(replica_read)
@@ -1890,6 +1966,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_table_delta(std::sync::Arc::clone(&self.transaction_table_delta_ref()))
                 .with_opt_index_prune_threshold(opt_index_prune_threshold)
                 .with_range_max_size(range_max_size)
+                    .with_range_max_count(range_max_count)
                 .with_opt_prefix_index_single_scan(opt_prefix_index_single_scan)
                 .with_prefer_range_scan(prefer_range_scan)
                 .with_optimizer_use_invisible_indexes(optimizer_use_invisible_indexes)
@@ -1903,7 +1980,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
                 .with_enable_no_decorrelate_in_select(enable_no_decorrelate_in_select)
                 .with_enable_skew_distinct_agg(enable_skew_distinct_agg)
-                .with_query_cop_store_limiter(tidb_txnkv::new_query_cop_store_limiter(
+                .with_query_cop_store_limiter(tidb_kv::new_query_cop_store_limiter(
                     self.session_vars().query_cop_store_limit() as isize,
                 ))
                 .with_auto_increment_step(increment, offset)
@@ -1940,6 +2017,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     self.session_vars()
                         .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_MUTATION_CHECKER)
                         .map_or(tidb_vardef::defaults::DEF_TIDB_ENABLE_MUTATION_CHECKER, |value| {
+                            tidb_vardef::option_values::tidb_opt_on(&value)
+                        }),
+                )
+                .with_enable_adaptive_limit_scan(
+                    self.session_vars()
+                        .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN)
+                        .map_or(tidb_vardef::defaults::DEF_TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN, |value| {
                             tidb_vardef::option_values::tidb_opt_on(&value)
                         }),
                 )
@@ -2191,7 +2275,7 @@ impl From<&StmtOutput> for StatementCompletion {
 #[derive(Clone)]
 pub struct ResultMaterializationAuthority {
     current_tso: Option<crate::CurrentTso>,
-    start_ts_guard: Option<Arc<tidb_txnkv::StartTsGuard>>,
+    start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
     memory: crate::StatementMemory,
     init_chunk_size: usize,
     max_chunk_size: usize,
@@ -2234,7 +2318,7 @@ impl ResultMaterializationAuthority {
         // The result does not know its store's keyspace: it holds back
         // every keyspace's GC (design §6.5).
         self.start_ts_guard = (start_ts != 0 && start_ts != u64::MAX)
-            .then(|| Arc::new(tidb_txnkv::ACTIVE_START_TS.shared().hold(start_ts)));
+            .then(|| Arc::new(tidb_kv::ACTIVE_START_TS.shared().hold(start_ts)));
         self
     }
 
@@ -2252,7 +2336,7 @@ impl ResultMaterializationAuthority {
     }
 
     /// Transfers the pin to the connection-owned cursor without releasing it.
-    pub fn take_start_ts_guard(&mut self) -> Option<Arc<tidb_txnkv::StartTsGuard>> {
+    pub fn take_start_ts_guard(&mut self) -> Option<Arc<tidb_kv::StartTsGuard>> {
         self.start_ts_guard.take()
     }
 
@@ -2371,6 +2455,8 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn planned_apply_mut(&mut self) -> &mut Arc<std::sync::atomic::AtomicBool>;
     /// Go `StmtCtx.ReadFromTableCache`'s session cell.
     fn read_from_table_cache_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
+    /// Go `ExecStmt.PointGet`'s session cell.
+    fn short_point_get_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
     /// Go `ExecStmt.Ti`'s session cell.
     fn telemetry_info_ref(&self) -> &Arc<std::sync::Mutex<tidb_sessionctx::telemetry_info::TelemetryInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `prepared_params`, read.
@@ -2529,8 +2615,8 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Session primitive.
     fn statement_kv_exec_counter(&self) -> tidb_topsql_stmtstats::KvExecCounterHandle;
     /// The session's statement ctx values, shared with the transactions and
-    /// snapshots its statements use; see [`tidb_txnkv::StatementKvContextCell`].
-    fn statement_kv_context_cell(&self) -> tidb_txnkv::StatementKvContextCell;
+    /// snapshots its statements use; see [`tidb_kv::StatementKvContextCell`].
+    fn statement_kv_context_cell(&self) -> tidb_kv::StatementKvContextCell;
     /// Go `SessionVars.RUV2Metrics` of the running statement, which its
     /// executors record into; `None` outside a recorded statement.
     fn statement_ruv2_metrics(&self) -> Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
@@ -2542,13 +2628,13 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn statement_cop_response_sink(&self) -> Option<Arc<dyn crate::CopResponseSink>>;
     /// Go `SessionVars.ChooseMppVersion()`: `mpp_version`, the newest when
     /// unspecified.
-    fn choose_mpp_version(&self) -> tidb_txnkv::MppVersion {
+    fn choose_mpp_version(&self) -> tidb_kv::MppVersion {
         self.session_vars()
             .get_system(tidb_vardef::tidb_vars::MPP_VERSION)
             .ok()
-            .and_then(|value| tidb_txnkv::MppVersion::parse(&value))
-            .filter(|version| *version != tidb_txnkv::MppVersion::Unspecified)
-            .unwrap_or(tidb_txnkv::MppVersion::NEWEST)
+            .and_then(|value| tidb_kv::MppVersion::parse(&value))
+            .filter(|version| *version != tidb_kv::MppVersion::Unspecified)
+            .unwrap_or(tidb_kv::MppVersion::NEWEST)
     }
 
     /// Go `ChooseMppExchangeCompressionMode()` when `ChooseMppVersion()` is
@@ -2557,7 +2643,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn mpp_exchange_compression_mode(&self) -> tidb_vardef::modes::ExchangeCompressionMode {
         use tidb_vardef::modes::{to_exchange_compression_mode, ExchangeCompressionMode};
         let vars = self.session_vars();
-        if self.choose_mpp_version() < tidb_txnkv::MppVersion::V1 {
+        if self.choose_mpp_version() < tidb_kv::MppVersion::V1 {
             return ExchangeCompressionMode::NONE;
         }
         match vars
@@ -2669,7 +2755,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn related_table_ids_recorder(&self) -> Option<crate::MdlRelatedTableRecorder> {
         None
     }
-    /// Go `StmtCtx.GetStaleTSO` as `getStmtTimestamp` reads it before
+    /// Go `StatementContext.GetStaleTSO` as `getStmtTimestamp` reads it before
     /// `@@timestamp`: the statement's stale-read TSO, in seconds, once an
     /// `AS OF` expression installed its provider.
     fn stale_tso_timestamp(&self) -> Option<f64> {
@@ -2699,7 +2785,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn observe_parse_duration(&self, seconds: f64, internal: bool);
 }
 
-/// Go `session.UpdateColStatsUsage` over the session's collector: every
+/// An adapter over `update_col_stats_usage`: Go `session.UpdateColStatsUsage` over the session's collector: every
 /// item of one planning pass gets the same timestamp.
 pub(crate) fn col_stats_usage_updater(
     usage: &Option<Arc<tidb_stats_handle_usage::SessionStatsItem>>,
@@ -2712,8 +2798,8 @@ pub(crate) fn col_stats_usage_updater(
 
 /// Go `SetFromSessionVars`'s `RequestSource`: internal for restricted SQL,
 /// the session's `RequestSourceType` and `ExplicitRequestSourceType`.
-fn session_request_source(vars: &tidb_variable::SessionVars) -> tidb_txnkv::RequestSource {
-    tidb_txnkv::RequestSource {
+fn session_request_source(vars: &tidb_variable::SessionVars) -> tidb_kv::RequestSource {
+    tidb_kv::RequestSource {
         internal: vars.restricted_sql,
         source_type: vars.request_source_type.clone(),
         explicit_source_type: vars

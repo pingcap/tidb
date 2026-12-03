@@ -62,7 +62,7 @@ tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-table = { path = "../tidb-table" }
 tidb-terror = { path = "../tidb-terror" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 crc32fast.workspace = true
 tidb-exeerrors = { path = "../tidb-exeerrors" }
@@ -72,5 +72,6 @@ tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 chrono.workspace = true
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tempfile.workspace = true

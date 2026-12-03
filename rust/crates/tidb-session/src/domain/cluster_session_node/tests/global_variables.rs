@@ -23,7 +23,6 @@ use tidb_domain_core::cluster_sysvar_seam::{ClusterSysvarWriter, PendingSysvarCh
 use std::sync::Arc;
 use tidb_datatype::Datum;
 use crate::GlobalSysvars;
-use tidb_txnkv::transaction::{OptimisticCommitOutcome, OptimisticTransactionReceipt, RolledBackTransaction, TransactionCause};
 
 struct UndeterminedSysvarWriter(GlobalSysvars);
 
@@ -73,17 +72,10 @@ impl PendingSysvarChange for BackoffSysvarChange {
         _stored: &str,
         _pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
     ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
-        let outcome = OptimisticCommitOutcome::RolledBack(RolledBackTransaction {
-            receipt: OptimisticTransactionReceipt::new(1, 2, b"key".to_vec(), 1),
-            cause: TransactionCause::BackoffExhausted {
-                terminal: tikv_client::retry::BO_MAX_TS_NOT_SYNCED.terminal_error,
-                detail: "maxTimestampNotSynced backoffer exhausted".to_owned(),
-            },
-        });
-        Err(
-            tidb_store_driver_error::pessimistic_lock_error::cluster_commit_error(&outcome, "sysvar change")
-                .expect("an exhausted max-ts backoff cannot answer success"),
-        )
+        // client-go's `BoMaxTsNotSynced` sentinel once its budget runs out.
+        Err(commit_error_of(tikv_client::Error::Static(
+            tikv_client::error::StaticError::TiKvMaxTimestampNotSynced,
+        )))
     }
 }
 

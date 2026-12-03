@@ -16,7 +16,10 @@
 //! backup's table and index key space onto the IDs the restore target
 //! allocated.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+
+use tidb_goruntime::go_hex::encode_uppercase_to_string as hex_upper;
 
 use tidb_tablecodec::table_key::{encode_table_index_prefix, encode_table_prefix};
 use tidb_codec::{decode_bytes, encode_bytes};
@@ -461,30 +464,16 @@ pub fn validate_file_rewrite_rule(
     file: &File,
     rewrite_rules: Option<&RewriteRules>,
 ) -> Result<(), RestoreError> {
-    // Check if the start key has a matched rewrite key.
-    let (_, start_rule) = rewrite_raw_key(file.get_start_key(), rewrite_rules);
-    if rewrite_rules.is_some() && start_rule.is_none() {
-        return Err(RestoreError::annotate(
-            RestoreErrorKind::RestoreInvalidRewrite,
-            "cannot find rewrite rule",
-        ));
-    }
-    // Check if the end key has a matched rewrite key.
-    let (_, end_rule) = rewrite_raw_key(file.get_end_key(), rewrite_rules);
-    if rewrite_rules.is_some() && end_rule.is_none() {
-        return Err(RestoreError::annotate(
-            RestoreErrorKind::RestoreInvalidRewrite,
-            "cannot find rewrite rule",
-        ));
-    }
-    // The rewrite rules of the start key and the end key should be equal: there
-    // should be only one rewrite rule per file, and a file should be imported
-    // into exactly one region.
-    let start_new = start_rule.map_or(&[][..], |rule| rule.new_key_prefix.as_slice());
-    let end_new = end_rule.map_or(&[][..], |rule| rule.new_key_prefix.as_slice());
-    if start_new != end_new {
-        let start = start_rule.expect("different prefixes require a start rule");
-        let end = end_rule.expect("different prefixes require an end rule");
+    let Some(rules) = rewrite_rules else {
+        return Ok(());
+    };
+    let missing = || RestoreError::annotate(
+        RestoreErrorKind::RestoreInvalidRewrite,
+        "cannot find rewrite rule",
+    );
+    let start = match_raw_key(file.get_start_key(), rules).ok_or_else(missing)?;
+    let end = match_raw_key(file.get_end_key(), rules).ok_or_else(missing)?;
+    if start.new_key_prefix != end.new_key_prefix {
         return Err(RestoreError::annotate(
             RestoreErrorKind::RestoreInvalidRewrite,
             format!(
@@ -500,24 +489,11 @@ pub fn validate_file_rewrite_rule(
     Ok(())
 }
 
-/// Go's `%X` verb over a byte slice.
-fn hex_upper(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02X}")).collect()
-}
-
 /// Go `rewriteEncodedKey`: rewrites an encoded key and returns an encoded key.
-fn rewrite_encoded_key<'a>(
-    key: &[u8],
-    rewrite_rules: Option<&'a RewriteRules>,
-) -> (Option<Vec<u8>>, Option<&'a RewriteRule>) {
-    let Some(rules) = rewrite_rules else {
-        return (Some(key.to_vec()), None);
-    };
-    if !key.is_empty() {
-        let raw_key = decode_bytes(key).map_or_else(|_| Vec::new(), |(_, raw)| raw);
-        return rewrite_raw_key(&raw_key, Some(rules));
-    }
-    (None, None)
+fn rewrite_encoded_key(key: &[u8], rules: &RewriteRules) -> Option<Vec<u8>> {
+    let (_, raw) = decode_bytes(key).ok()?;
+    let rule = match_raw_key(&raw, rules)?;
+    Some(rewrite_and_encode_raw_key(&raw, Some(rule)))
 }
 
 /// Go `rewriteRawKey`: rewrites a raw key with a raw-key rewrite rule and
@@ -551,28 +527,44 @@ pub fn rewrite_and_encode_raw_key(key: &[u8], rule: Option<&RewriteRule>) -> Vec
 }
 
 /// Go `bytes.Replace(s, old, new, 1)`.
-fn replace_first(s: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
-    if old.is_empty() {
-        let mut out = new.to_vec();
-        out.extend_from_slice(s);
-        return out;
+fn replace_first<'a>(s: &'a [u8], old: &[u8], new: &[u8]) -> Cow<'a, [u8]> {
+    if old == new {
+        return Cow::Borrowed(s);
     }
-    if let Some(at) = s.windows(old.len()).position(|window| window == old) {
-        let mut out = Vec::with_capacity(s.len() - old.len() + new.len());
-        out.extend_from_slice(&s[..at]);
-        out.extend_from_slice(new);
-        out.extend_from_slice(&s[at + old.len()..]);
-        return out;
-    }
-    s.to_vec()
+    let Some(at) = find_replacement(s, old) else {
+        return Cow::Borrowed(s);
+    };
+    let mut out = Vec::with_capacity(s.len() - old.len() + new.len());
+    out.extend_from_slice(&s[..at]);
+    out.extend_from_slice(new);
+    out.extend_from_slice(&s[at + old.len()..]);
+    Cow::Owned(out)
 }
 
-/// Go `matchOldPrefix`.
-fn match_old_prefix<'a>(key: &[u8], rewrite_rules: &'a RewriteRules) -> Option<&'a RewriteRule> {
-    rewrite_rules
-        .data
-        .iter()
-        .find(|rule| key.starts_with(&rule.old_key_prefix))
+fn find_replacement(key: &[u8], old: &[u8]) -> Option<usize> {
+    if key.starts_with(old) {
+        return Some(0);
+    }
+    // Position zero was ruled out. Skip alignments with the wrong final byte.
+    let last = *old.last()?;
+    let first = memchr::memchr(last, key.get(old.len()..)?)? + 1;
+    memchr::memmem::find(&key[first..], old).map(|at| first + at)
+}
+
+fn match_old_prefix<'a>(key: &[u8], rules: &'a RewriteRules) -> Option<&'a RewriteRule> {
+    // Table and index prefixes often differ only in the final ID byte.
+    rules.data.iter().find(|rule| match rule.old_key_prefix.split_last() {
+        None => true,
+        Some((last, prefix)) => key.get(prefix.len()) == Some(last) && key.starts_with(prefix),
+    })
+}
+
+/// Go `rewriteRawKey` only calls `matchOldPrefix` for a nonempty key.
+fn match_raw_key<'a>(key: &[u8], rewrite_rules: &'a RewriteRules) -> Option<&'a RewriteRule> {
+    if key.is_empty() {
+        return None;
+    }
+    match_old_prefix(key, rewrite_rules)
 }
 
 /// Go `GetRewriteTableID`: the rewritten table ID for an original one.
@@ -588,18 +580,15 @@ pub fn find_matched_rewrite_rule<'a>(
     file: &dyn AppliedFile,
     rules: Option<&'a RewriteRules>,
 ) -> Option<&'a RewriteRule> {
-    let start_id = decode_table_id(file.get_start_key());
-    let end_id = decode_table_id(file.get_end_key());
-    if start_id != end_id {
+    let rules = rules?;
+    let start = file.get_start_key();
+    if decode_table_id(start) != decode_table_id(file.get_end_key()) {
         return None;
     }
-    let (_, rule) = rewrite_raw_key(file.get_start_key(), rules);
-    if rule.is_none() {
-        // Fall back to the encoded key.
-        let (_, rule) = rewrite_encoded_key(file.get_start_key(), rules);
-        return rule;
-    }
-    rule
+    match_raw_key(start, rules).or_else(|| {
+        let (_, raw_key) = decode_bytes(start).ok()?;
+        match_raw_key(&raw_key, rules)
+    })
 }
 
 /// Go `GetRewriteRawKeys`: rewrites the rules onto the raw key.
@@ -653,49 +642,41 @@ pub fn get_rewrite_encoded_keys(
     file: &dyn AppliedFile,
     rewrite_rules: Option<&RewriteRules>,
 ) -> Result<RewrittenKeys, RestoreError> {
-    let start_id = decode_table_id(file.get_start_key());
-    let end_id = decode_table_id(file.get_end_key());
-    if start_id != end_id {
+    let start = file.get_start_key();
+    let end = file.get_end_key();
+    if decode_table_id(start) != decode_table_id(end) {
         return Err(RestoreError::annotate(
             RestoreErrorKind::RestoreInvalidRewrite,
             "invalid table id",
         ));
     }
-    let (start_key, rule) = rewrite_encoded_key(file.get_start_key(), rewrite_rules);
-    if rewrite_rules.is_some() && rule.is_none() {
-        return Err(RestoreError::annotate(
+    let Some(rules) = rewrite_rules else {
+        return Ok((Some(start.to_vec()), Some(end.to_vec())));
+    };
+    let missing = |bound: &str, key: &[u8]| {
+        RestoreError::annotate(
             RestoreErrorKind::RestoreInvalidRewrite,
             format!(
-                "cannot find encode rewrite rule for start key, startKey: {}; rewrite rules: {}",
-                redact::key(file.get_start_key()),
-                rules_to_string(rewrite_rules)
+                "cannot find encode rewrite rule for {bound} key, {bound}Key: {}; rewrite rules: {rules}",
+                redact::key(key),
             ),
-        ));
-    }
-    let (end_key, rule) = rewrite_encoded_key(file.get_end_key(), rewrite_rules);
-    if rewrite_rules.is_some() && rule.is_none() {
-        return Err(RestoreError::annotate(
-            RestoreErrorKind::RestoreInvalidRewrite,
-            format!(
-                "cannot find encode rewrite rule for end key, endKey: {}; rewrite rules: {}",
-                redact::key(file.get_end_key()),
-                rules_to_string(rewrite_rules)
-            ),
-        ));
-    }
-    Ok((start_key, end_key))
+        )
+    };
+    let start_key = rewrite_encoded_key(start, rules).ok_or_else(|| missing("start", start))?;
+    let end_key = rewrite_encoded_key(end, rules).ok_or_else(|| missing("end", end))?;
+    Ok((Some(start_key), Some(end_key)))
 }
 
 /// Go `replacePrefix`: the data rules are searched first.
-fn replace_prefix(s: &[u8], rewrite_rules: &RewriteRules) -> (Vec<u8>, bool) {
-    for rule in &rewrite_rules.data {
-        if s.starts_with(&rule.old_key_prefix) {
-            let mut out = rule.new_key_prefix.clone();
-            out.extend_from_slice(&s[rule.old_key_prefix.len()..]);
-            return (out, true);
+fn replace_prefix(key: &mut Vec<u8>, rules: &RewriteRules) {
+    if let Some(rule) = match_old_prefix(key, rules) {
+        let old_len = rule.old_key_prefix.len();
+        if old_len == rule.new_key_prefix.len() {
+            key[..old_len].copy_from_slice(&rule.new_key_prefix);
+        } else {
+            key.splice(..old_len, rule.new_key_prefix.iter().copied());
         }
     }
-    (s.to_vec(), false)
 }
 
 /// Go `RewriteRange`: rewrites both bounds of a range in place.
@@ -704,13 +685,21 @@ fn replace_prefix(s: &[u8], rewrite_rules: &RewriteRules) -> (Vec<u8>, bool) {
 ///
 /// Returns [`RestoreErrorKind::RestoreTableIdMismatch`] when the two bounds
 /// address different tables.
+#[inline]
 pub fn rewrite_range(
     mut rg: Range,
     rewrite_rules: Option<&RewriteRules>,
 ) -> Result<Range, RestoreError> {
-    let Some(rules) = rewrite_rules else {
-        return Ok(rg);
-    };
+    if let Some(rules) = rewrite_rules {
+        rewrite_range_bounds(&mut rg, rules)?;
+    }
+    Ok(rg)
+}
+
+pub(super) fn rewrite_range_bounds(
+    rg: &mut Range,
+    rules: &RewriteRules,
+) -> Result<(), RestoreError> {
     let start_id = decode_table_id(rg.start_key());
     let end_id = decode_table_id(rg.end_key());
     if start_id != end_id {
@@ -719,11 +708,9 @@ pub fn rewrite_range(
             "table id mismatch",
         ));
     }
-    let (start_key, _) = replace_prefix(rg.start_key(), rules);
-    rg.key_range.start_key = start_key;
-    let (end_key, _) = replace_prefix(rg.end_key(), rules);
-    rg.key_range.end_key = end_key;
-    Ok(rg)
+    replace_prefix(&mut rg.key_range.start_key, rules);
+    replace_prefix(&mut rg.key_range.end_key, rules);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -776,6 +763,15 @@ mod tests {
         assert!(cloned.equal(&rules));
         cloned.data[0].ignore_after_timestamp += 1;
         assert!(!cloned.equal(&rules));
+    }
+
+    #[test]
+    fn raw_key_replacement_skips_false_matches_and_replaces_only_the_first() {
+        let r = rule(b"abc".to_vec(), b"X".to_vec());
+        assert_eq!(
+            rewrite_and_encode_raw_key(b"zzzcabcabc", Some(&r)),
+            encoded(b"zzzcXabc"),
+        );
     }
 
     fn rule(old: Vec<u8>, new: Vec<u8>) -> RewriteRule {

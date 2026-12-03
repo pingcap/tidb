@@ -14,18 +14,22 @@
 
 //! Shared AST model values transcreated from `pkg/parser/ast/model.go`.
 
+use smol_str::{SmolStr, StrExt};
 use std::hash::{Hash, Hasher};
-use tidb_mysql::to_lowercase as identifier_to_lower;
+use std::sync::Arc;
+use tidb_mysql::{to_lowercase_cow, utf8_to_case_cow};
 
 use serde::de::Deserializer;
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 
 /// A string retaining both its original and case-insensitive forms.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CiString {
-    original: String,
-    lowercase: String,
+    // None means the original has the same bytes as the lookup key.
+    original: Option<Arc<SmolStr>>,
+    // The lookup key is read on every comparison and partition scan.
+    lowercase: SmolStr,
 }
 
 impl CiString {
@@ -37,40 +41,125 @@ impl CiString {
     /// word-final sigma for `Σ` and expands `İ` to two codepoints, either of
     /// which hides a Go-created object from a Rust node and lets the same
     /// `CREATE TABLE` succeed twice.
+    #[inline]
     pub fn new(value: impl Into<String>) -> Self {
-        let original = value.into();
-        let lowercase = identifier_to_lower(&original);
-        Self {
-            original,
-            lowercase,
+        Self::from(value.into().as_str())
+    }
+
+    /// Constructs an identifier from decoded UTF-8, where private-use
+    /// characters are literal text rather than SQL lexer byte escapes.
+    #[inline]
+    pub fn from_utf8(value: &str) -> Self {
+        Self::from_text(value, utf8_to_case_cow::<false>)
+    }
+
+    #[inline]
+    fn from_text<'a>(
+        value: &'a str,
+        fold: impl FnOnce(&'a str) -> std::borrow::Cow<'a, str>,
+    ) -> Self {
+        match value.as_bytes() {
+            [] => return Self::default(),
+            [byte] if !byte.is_ascii_uppercase() => {
+                return Self {
+                    lowercase: SmolStr::new_inline(value),
+                    original: None,
+                };
+            }
+            _ => {}
+        }
+        Self::fold_text(value, fold)
+    }
+
+    fn fold_text<'a>(
+        value: &'a str,
+        fold: impl FnOnce(&'a str) -> std::borrow::Cow<'a, str>,
+    ) -> Self {
+        if value.len() <= SmolStr::INLINE_CAP && value.is_ascii() {
+            let lowercase = value.to_ascii_lowercase_smolstr();
+            return Self {
+                original: (lowercase.as_str() != value)
+                    .then(|| Arc::new(SmolStr::new_inline(value))),
+                lowercase,
+            };
+        }
+        match fold(value) {
+            std::borrow::Cow::Borrowed(key) => Self {
+                lowercase: SmolStr::new(key),
+                original: None,
+            },
+            std::borrow::Cow::Owned(key) => Self {
+                lowercase: key.into(),
+                original: Some(Arc::new(SmolStr::new(value))),
+            },
+        }
+    }
+
+    /// Applies independently decoded O and L fields to an existing Go CIStr.
+    pub fn merge_spellings(&mut self, original: Option<String>, lowercase: Option<String>) {
+        if let Some(lowercase) = lowercase {
+            // An omitted O retains its old value even when it shared L.
+            if original.is_none() && self.original.is_none() && lowercase != self.lowercase.as_str()
+            {
+                self.original = Some(Arc::new(self.lowercase.clone()));
+            }
+            self.lowercase = lowercase.into();
+        }
+        if let Some(original) = original {
+            self.original =
+                (self.lowercase.as_str() != original).then(|| Arc::new(original.into()));
         }
     }
 
     /// Returns the exact original spelling.
     pub fn original(&self) -> &str {
-        &self.original
+        self.original.as_deref().unwrap_or(&self.lowercase).as_str()
     }
 
     /// Returns the lower-case comparison key.
+    #[inline]
     pub fn lowercase(&self) -> &str {
-        &self.lowercase
+        self.lowercase.as_str()
     }
 
     /// Returns the source-compatible owned-memory estimate.
     pub fn memory_usage(&self) -> usize {
-        std::mem::size_of::<String>() * 2 + self.original.len() + self.lowercase.len()
+        std::mem::size_of::<&str>() * 2 + self.original().len() + self.lowercase.len()
+    }
+}
+
+/// Creates an owned identifier directly from a borrowed SQL lexer spelling.
+impl From<&str> for CiString {
+    #[inline]
+    fn from(value: &str) -> Self {
+        Self::from_text(value, to_lowercase_cow)
+    }
+}
+
+impl std::fmt::Debug for CiString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CiString")
+            .field("original", &self.original())
+            .field("lowercase", &self.lowercase())
+            .finish()
     }
 }
 
 impl std::fmt::Display for CiString {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.original)
+        formatter.write_str(self.original())
     }
 }
 
 impl PartialEq for CiString {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.lowercase == other.lowercase
+        let left = &self.lowercase;
+        let right = &other.lowercase;
+        // Cloning an inline spelling copies its bytes. Cloning a long
+        // spelling shares its allocation and can skip the byte comparison.
+        (left.len() > SmolStr::INLINE_CAP && std::ptr::eq(left.as_str(), right.as_str()))
+            || left == right
     }
 }
 
@@ -78,15 +167,15 @@ impl Eq for CiString {}
 
 impl Hash for CiString {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.lowercase.hash(state);
+        self.lowercase().hash(state);
     }
 }
 
 impl Serialize for CiString {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut value = serializer.serialize_struct("CiString", 2)?;
-        value.serialize_field("O", &self.original)?;
-        value.serialize_field("L", &self.lowercase)?;
+        value.serialize_field("O", self.original())?;
+        value.serialize_field("L", self.lowercase())?;
         value.end()
     }
 }
@@ -94,26 +183,58 @@ impl Serialize for CiString {
 impl<'de> Deserialize<'de> for CiString {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Representation {
-            Object {
-                #[serde(rename = "O", default)]
-                original: String,
-                #[serde(rename = "L", default)]
-                lowercase: String,
-            },
-            String(String),
+        #[serde(field_identifier)]
+        enum Field {
+            #[serde(rename = "O", alias = "o")]
+            Original,
+            #[serde(rename = "L", alias = "l")]
+            Lowercase,
+            #[serde(other)]
+            Other,
         }
-        Ok(match Representation::deserialize(deserializer)? {
-            Representation::Object {
-                original,
-                lowercase,
-            } => Self {
-                original,
-                lowercase,
-            },
-            Representation::String(original) => Self::new(original),
-        })
+
+        struct CiStringVisitor;
+        impl<'de> serde::de::Visitor<'de> for CiStringVisitor {
+            type Value = CiString;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an identifier string, an O/L object, or null")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(CiString::from_utf8(value))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(CiString::default())
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut original = String::new();
+                let mut lowercase = String::new();
+                while let Some(field) = map.next_key()? {
+                    let target = match field {
+                        Field::Original => &mut original,
+                        Field::Lowercase => &mut lowercase,
+                        Field::Other => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            continue;
+                        }
+                    };
+                    if let Some(value) = map.next_value::<Option<String>>()? {
+                        *target = value;
+                    }
+                }
+                Ok(CiString {
+                    original: (lowercase != original).then(|| Arc::new(original.into())),
+                    lowercase: lowercase.into(),
+                })
+            }
+        }
+        deserializer.deserialize_any(CiStringVisitor)
     }
 }
 
@@ -809,6 +930,50 @@ mod tests {
             serde_json::from_str(r#"{"O":"aaBB","L":"aabb"}"#).expect("object form");
         assert_eq!(from_object, from_string);
         assert_eq!(from_object.original(), "aaBB");
+    }
+
+    #[test]
+    fn identifier_memory_usage_counts_two_go_string_headers() {
+        let identifier = CiString::new("İ");
+        let header_bytes = 4 * std::mem::size_of::<usize>();
+        assert_eq!(CiString::default().memory_usage(), header_bytes);
+        assert_eq!(
+            identifier.memory_usage(),
+            header_bytes + "İ".len() + "i".len()
+        );
+    }
+
+    #[test]
+    fn object_spellings_follow_go_field_order_and_null_handling() {
+        let name: CiString =
+            serde_json::from_str(r#"{"O":"old","o":"New","O":null,"l":"lookup"}"#).unwrap();
+        assert_eq!((name.original(), name.lowercase()), ("New", "lookup"));
+        let empty: CiString = serde_json::from_str("null").unwrap();
+        assert_eq!((empty.original(), empty.lowercase()), ("", ""));
+    }
+
+    #[test]
+    fn decoded_catalog_name_preserves_literal_private_use() {
+        let name = "A\u{10ff80}Σ";
+        let decoded = CiString::from_utf8(name);
+        assert_eq!(decoded.original(), name);
+        assert_eq!(decoded.lowercase(), "a\u{10ff80}σ");
+        let restored: CiString = serde_json::from_value(serde_json::json!(name)).unwrap();
+        assert_eq!(restored, decoded);
+        assert_eq!(CiString::new(name).lowercase(), "a�σ");
+    }
+
+    #[test]
+    fn updating_one_spelling_preserves_the_other() {
+        for original in ["x", "long_lowercase_identifier_that_needs_shared_storage"] {
+            let mut name = CiString::new(original);
+            let saved = name.clone();
+            name.merge_spellings(Some("new".into()), None);
+            assert_eq!((name.original(), name.lowercase()), ("new", original));
+            name.merge_spellings(None, Some("EXACT".into()));
+            assert_eq!((name.original(), name.lowercase()), ("new", "EXACT"));
+            assert_eq!((saved.original(), saved.lowercase()), (original, original));
+        }
     }
 
     /// Go capture (go1.26.0): strings.ToLower("ΟΔΟΣ") == "οδοσ" with U+03C3,

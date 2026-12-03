@@ -38,7 +38,10 @@ tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-extworkload = { path = "../tidb-extworkload" }
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-owner = { path = "../tidb-owner" }
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 chrono-tz = { workspace = true }

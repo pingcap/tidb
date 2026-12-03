@@ -21,7 +21,7 @@ use tidb_metadef::MAX_USER_GLOBAL_ID;
 
 use tidb_infoschema::cluster_catalog::ClusterCatalogError;
 use tidb_terror::TerrorError;
-use tidb_txnkv::transaction::MutationSetError;
+use tidb_kv::transaction::MutationSetError;
 
 use crate::table_info_build::DdlAdmissionError;
 
@@ -132,6 +132,11 @@ impl DdlPlanError {
         if let Self::Source(error) = self {
             return error.clone();
         }
+        // Go `toTError`: a plain error persists as
+        // `ClassDDL.Synthesize(CodeUnknown, err.Error())`.
+        if self.is_plain_error() {
+            return unknown_ddl_job_error(self.to_string());
+        }
         // The Go definition the refusal was raised as: the job's `err` JSON
         // carries its class, code and RFC identity (`{"class":8,"code":1062,
         // "rfccode":"kv:1062"}`), exactly as Go persists a `*terror.Error`.
@@ -156,6 +161,25 @@ impl DdlPlanError {
     /// Converts a direct refusal through the same contract as durable history.
     pub fn to_sql_error(&self) -> tidb_mysql::errors::SqlError {
         ddl_job_error_to_sql_error(&self.to_job_error())
+    }
+
+    /// Whether Go raises this refusal as a plain `errors.Errorf` (1105, no
+    /// class).
+    #[must_use]
+    pub fn is_plain_error(&self) -> bool {
+        matches!(self, Self::Admission(error) if error.identity.is_none() && error.code == tidb_errno::errcode::ErrUnknown)
+    }
+
+    /// The error a statement that refuses before submitting its job returns:
+    /// Go hands the executor's error back as it is, so a plain error keeps
+    /// no class (`err.Error()` is its bare message); every other refusal is
+    /// the one its job would persist.
+    #[must_use]
+    pub fn to_statement_error(&self) -> tidb_terror::MysqlError {
+        if self.is_plain_error() {
+            return tidb_terror::MysqlError::unknown(self.to_string());
+        }
+        tidb_terror::MysqlError::from_sql_error(self.to_sql_error())
     }
 
     /// Go `proto.Equal(err)`: whether this is the Go error `proto` raises.

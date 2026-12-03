@@ -9,3 +9,6 @@ description = "Go pkg/objstore/recording: object storage request and traffic cou
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -11,6 +11,7 @@ description = "TiDB pkg/store/helper: the PD region reads the memory tables use 
 workspace = true
 
 [dependencies]
+hex = "0.4"
 serde = { workspace = true }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-logutil = { path = "../tidb-logutil" }
@@ -21,4 +22,6 @@ tidb-hack = { path = "../tidb-hack" }
 tidb-codec = { path = "../tidb-codec" }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-mysql = { path = "../tidb-mysql" }
-tidb-txnkv = { path = "../tidb-txnkv" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -15,6 +15,10 @@
 //! Go `pkg/parser/charset`: the character sets, their collations' registry
 //! and the encodings the parser and every later layer read.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod charset_errors;
 pub mod ascii_encoding;
 pub mod charset;

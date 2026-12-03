@@ -1,6 +1,10 @@
 //! Go `pkg/lightning/backend/encode`: what an encoder is configured with
 //! and what it produces.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::BTreeMap;
 use tidb_datatype::Datum;
 use tidb_lightning_verification::KvChecksum;

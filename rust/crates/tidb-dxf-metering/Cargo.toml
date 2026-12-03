@@ -24,5 +24,6 @@ tidb-dxf = { path = "../tidb-dxf" }
 tidb-objstore-recording = { path = "../tidb-objstore-recording" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 flate2.workspace = true
 tempfile.workspace = true

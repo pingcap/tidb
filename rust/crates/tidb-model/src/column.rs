@@ -31,10 +31,12 @@
 //! null type.
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::HashSet,
     fmt,
+    sync::{Arc, OnceLock},
 };
 
+use foldhash::fast::RandomState;
 use serde::de::{DeserializeSeed, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use tidb_ast::CiString;
@@ -80,31 +82,104 @@ pub const REMOVING_OBJ_PREFIX: &str = "_Tombstone$_";
 /// changing-column name, comparing candidates case-insensitively.
 #[must_use]
 pub fn gen_unique_changing_column_name(table: &TableInfo, old_column: &ColumnInfo) -> String {
-    let used: std::collections::HashSet<String> = table
-        .columns
-        .iter_deref()
-        .map(|column| column.read().name.lowercase().to_owned())
-        .collect();
-    let mut suffix = 0_u64;
-    loop {
-        let candidate = format!(
-            "{CHANGING_COLUMN_PREFIX}{}_{}",
-            old_column.name.original(),
-            suffix
-        );
-        if !used.contains(tidb_mysql::to_lowercase(&candidate).as_str()) {
-            return candidate;
+    unique_changing_name(CHANGING_COLUMN_PREFIX, &old_column.name, &table.columns, |col| {
+        &col.name
+    })
+}
+
+// Go probes names ending in 0, 1, ... . With N objects, at least one of
+// those first N+1 names is free. Only matching canonical suffixes below N
+// can affect the result.
+pub(crate) fn unique_changing_name<T>(
+    prefix: &str,
+    old: &CiString,
+    objects: &GoSharedPointerSlice<T>,
+    name: impl Fn(&T) -> &CiString,
+) -> String {
+    use std::fmt::Write;
+    use std::ops::ControlFlow;
+
+    let mut result = String::with_capacity(prefix.len() + old.original().len() + 2);
+    result.push_str(prefix);
+    result.push_str(old.original());
+    result.push('_');
+    let mut folded = None;
+    let mut used = Vec::new();
+    let _ = objects.visit_deref(|_, object| {
+        let key = name(object).lowercase();
+        // Both temporary-name prefixes start with an underscore.
+        if !key.starts_with('_') {
+            return ControlFlow::Continue(());
         }
-        suffix += 1;
+        let stem = folded.get_or_insert_with(|| tidb_mysql::to_lowercase_cow(&result));
+        if let Some(suffix) = key
+            .strip_prefix(stem.as_ref())
+            .and_then(changing_name_suffix)
+            .filter(|&suffix| suffix < objects.len())
+        {
+            if used.is_empty() {
+                used.resize(objects.len(), false);
+            }
+            used[suffix] = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    if used.is_empty() {
+        result.push('0');
+    } else {
+        let suffix = used
+            .iter()
+            .position(|&occupied| !occupied)
+            .unwrap_or(used.len());
+        write!(result, "{suffix}").expect("writing to a String cannot fail");
+    }
+    result
+}
+
+fn changing_name_suffix(digits: &str) -> Option<usize> {
+    match digits.as_bytes() {
+        b"0" => Some(0),
+        [b'1'..=b'9', ..] => digits.parse().ok(),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Default)]
+struct DependenceKeys {
+    keys: HashSet<GoString, RandomState>,
+    sorted: OnceLock<Arc<Vec<GoString>>>,
+}
+
+impl fmt::Debug for DependenceKeys {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_set().entries(self.sorted().iter()).finish()
+    }
+}
+
+impl DependenceKeys {
+    fn insert(&mut self, key: GoString) -> bool {
+        let inserted = self.keys.insert(key);
+        if inserted {
+            self.sorted.take();
+        }
+        inserted
+    }
+
+    fn sorted(&self) -> Arc<Vec<GoString>> {
+        Arc::clone(self.sorted.get_or_init(|| {
+            let mut keys: Vec<_> = self.keys.iter().map(|key| (key.as_bytes(), key)).collect();
+            keys.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            Arc::new(keys.into_iter().map(|(_, key)| key.clone()).collect())
+        }))
     }
 }
 
 /// Go `map[string]struct{}` with nil/allocation identity preserved.
 ///
 /// A nil map serializes as `null`, an allocated empty map as `{}`, and keys in
-/// an allocated map sort lexically through the underlying [`BTreeSet`].
+/// an allocated map serialize in byte order.
 #[derive(Clone, Debug, Default)]
-pub struct GoStringSet(Option<GoShared<BTreeSet<GoString>>>);
+pub struct GoStringSet(Option<GoShared<DependenceKeys>>);
 
 impl GoStringSet {
     /// Returns whether the source map has an allocation, independently of its
@@ -119,7 +194,7 @@ impl GoStringSet {
     pub fn is_empty(&self) -> bool {
         self.0
             .as_ref()
-            .is_none_or(|values| values.read().is_empty())
+            .is_none_or(|values| values.read().keys.is_empty())
     }
 
     /// Copies keys in their source byte order. The immutable string backing
@@ -128,25 +203,23 @@ impl GoStringSet {
     pub fn snapshot(&self) -> Vec<GoString> {
         self.0
             .as_ref()
-            .map_or_else(Vec::new, |values| values.read().iter().cloned().collect())
+            .map_or_else(Vec::new, |values| (*values.read().sorted()).clone())
     }
 
     /// Reports whether a dependency is present.
+    #[inline]
     #[must_use]
     pub fn contains(&self, value: &str) -> bool {
-        self.0.as_ref().is_some_and(|values| {
-            values
-                .read()
-                .iter()
-                .any(|key| key.as_bytes() == value.as_bytes())
-        })
+        self.0
+            .as_ref()
+            .is_some_and(|values| values.read().keys.contains(value.as_bytes()))
     }
 
     /// Inserts a dependency, allocating the map just as a Go map assignment
     /// requires.
     pub fn insert(&mut self, value: impl Into<GoString>) -> bool {
         self.0
-            .get_or_insert_with(|| GoShared::new(BTreeSet::new()))
+            .get_or_insert_with(|| GoShared::new(DependenceKeys::default()))
             .write()
             .insert(value.into())
     }
@@ -154,7 +227,9 @@ impl GoStringSet {
     /// Clears keys without changing nil versus allocated-empty identity.
     pub fn clear(&mut self) {
         if let Some(values) = &self.0 {
-            values.write().clear();
+            let mut values = values.write();
+            values.keys.clear();
+            values.sorted.take();
         }
     }
 
@@ -163,9 +238,10 @@ impl GoStringSet {
     where
         T: Into<GoString>,
     {
-        Self(Some(GoShared::new(
-            values.into_iter().map(Into::into).collect(),
-        )))
+        Self(Some(GoShared::new(DependenceKeys {
+            keys: values.into_iter().map(Into::into).collect(),
+            sorted: OnceLock::new(),
+        })))
     }
 
     /// Reports source map identity. Two structural `ColumnInfo` clones share
@@ -190,9 +266,10 @@ impl Serialize for GoStringSet {
             Some(values) => {
                 use serde::ser::SerializeMap;
 
-                let values = values.read().iter().cloned().collect::<Vec<_>>();
+                // Release the shared read lock before calling the serializer.
+                let values = values.read().sorted();
                 let mut object = serializer.serialize_map(Some(values.len()))?;
-                for key in values {
+                for key in values.iter() {
                     object.serialize_entry(&key.to_utf8_lossy_go(), &EmptyObject {})?;
                 }
                 object.end()
@@ -252,7 +329,7 @@ impl<'de> DeserializeSeed<'de> for GoStringSetSeed<'_> {
                         let values = self
                             .0
                              .0
-                            .get_or_insert_with(|| GoShared::new(BTreeSet::new()));
+                            .get_or_insert_with(|| GoShared::new(DependenceKeys::default()));
                         let mut first_error = None;
                         while let Some(key) = map.next_key::<String>()? {
                             let mut empty = EmptyObject::default();
@@ -918,9 +995,15 @@ pub fn find_column_info(
     cols: &GoSharedPointerSlice<ColumnInfo>,
     name: &str,
 ) -> Option<GoShared<ColumnInfo>> {
-    let name = tidb_mysql::to_lowercase(name);
-    cols.iter_deref()
-        .find(|column| column.read().name.lowercase() == name)
+    if cols.is_empty() {
+        return None;
+    }
+    let name = tidb_mysql::to_lowercase_cow(name);
+    let key = name.as_bytes();
+    cols.find_deref(|column| {
+        let stored = column.name.lowercase().as_bytes();
+        stored.len() == key.len() && stored.first() == key.first() && stored == key
+    })
 }
 
 /// Go `FindColumnInfoByID`: finds a column by ID.
@@ -934,27 +1017,142 @@ pub fn find_column_info_by_id(
 
 /// Go `table.FindCols`: resolves names in order, retaining the original
 /// column pointers, or returns the first missing name.
-pub fn find_cols(
+pub fn find_cols<S: AsRef<str>>(
     cols: &GoSharedPointerSlice<ColumnInfo>,
-    names: &[&str],
+    names: &[S],
     pk_is_handle: bool,
 ) -> (Option<GoSharedPointerSlice<ColumnInfo>>, String) {
-    let mut found = Vec::with_capacity(names.len());
-    for name in names {
-        if let Some(column) = find_column_info(cols, name) {
+    match find_col_handles(cols, names, pk_is_handle) {
+        Ok(found) => (Some(found), String::new()),
+        Err(i) => (None, names[i].as_ref().to_owned()),
+    }
+}
+
+/// [`find_cols`]'s search: the found handles, or the index of the first
+/// missing name.
+fn find_col_handles<S: AsRef<str>>(
+    cols: &GoSharedPointerSlice<ColumnInfo>,
+    names: &[S],
+    pk_is_handle: bool,
+) -> Result<GoSharedPointerSlice<ColumnInfo>, usize> {
+    use std::ops::ControlFlow;
+
+    let Some(first) = names.first() else {
+        return Ok(GoSharedPointerSlice::default());
+    };
+    if cols.is_empty() && (pk_is_handle || first.as_ref() != EXTRA_HANDLE_NAME) {
+        return Err(0);
+    }
+    let mut found: Vec<Option<GoShared<ColumnInfo>>> = Vec::new();
+    let mut indexed = None;
+    let mut visits = 0usize;
+    let mut recent = [usize::MAX; 8];
+    let index_cost = cols.len().saturating_add(names.len());
+    for (i, request) in names.iter().enumerate() {
+        let name = request.as_ref();
+        // A collision just evicts an entry; always compare the full name.
+        let slot =
+            (name.len() ^ usize::from(name.as_bytes().last().copied().unwrap_or(0))) % recent.len();
+        let previous = recent[slot];
+        if indexed.is_none() && previous < i && names[previous].as_ref() == name {
+            found.push(found[previous].clone());
+            continue;
+        }
+        // Build an index only after repeated searches have visited enough
+        // columns to pay for it. Early misses and early hits stay cheap.
+        if indexed.is_none() && names.len() - i >= 4 && visits > index_cost {
+            indexed = Some(find_folded_cols(cols, &names[i..]).into_iter());
+        }
+        let column = match &mut indexed {
+            Some(results) => results.next().expect("one slot per name"),
+            None if cols.is_empty() => None,
+            None => {
+                // Avoid reading a long query in full just to reject its first byte.
+                let ascii = name.len() <= 64 && name.is_ascii();
+                cols.visit_deref(|handle, column| {
+                    visits += 1;
+                    let original = column.name.original();
+                    // Equal rune counts and byte lengths imply that a name
+                    // matching an ASCII query of the same length is ASCII.
+                    let matches = if ascii && original.len() == name.len() {
+                        original.eq_ignore_ascii_case(name)
+                    } else {
+                        if let (Some(a), Some(b)) =
+                            (original.as_bytes().first(), name.as_bytes().first())
+                        {
+                            if (*a | *b).is_ascii() && !a.eq_ignore_ascii_case(b) {
+                                return ControlFlow::Continue(());
+                            }
+                        }
+                        tidb_mysql::equal_fold(original, name)
+                    };
+                    if matches {
+                        ControlFlow::Break(handle.clone())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .break_value()
+            }
+        };
+        if let Some(column) = column {
+            // Only real columns can share a result. Each synthetic row ID is fresh.
+            recent[slot] = i;
             found.push(Some(column));
-        } else if *name == EXTRA_HANDLE_NAME && !pk_is_handle {
+        } else if name == EXTRA_HANDLE_NAME && !pk_is_handle {
             let mut column = ColumnInfo::new_extra_handle_col_info();
             column.offset = cols.len() as i64;
             found.push(Some(GoShared::new(column)));
         } else {
-            return (None, (*name).to_owned());
+            return Err(i);
         }
     }
-    (
-        Some(GoSharedPointerSlice::from_handles(found)),
-        String::new(),
-    )
+    // Go 1.27 returns up to four pointers in an allocation sized for the result;
+    // longer append-built slices expose the grown pointer-array capacity.
+    let len = found.len();
+    let capacity = tidb_goruntime::go_runtime::go_64_slice_decode_capacity(
+        len.min(4),
+        len,
+        8,
+        GoSliceElementLayout::PointerBearing,
+    );
+    Ok(GoSharedPointerSlice::from_handles_with_capacity(
+        found, capacity,
+    ))
+}
+
+// Stop once every requested name has a first match. Inspecting the
+// remaining columns could dereference a nil pointer that Go never visits.
+fn find_folded_cols<S: AsRef<str>>(
+    cols: &GoSharedPointerSlice<ColumnInfo>,
+    names: &[S],
+) -> Vec<Option<GoShared<ColumnInfo>>> {
+    use std::collections::HashMap;
+    use std::ops::ControlFlow;
+
+    let keys: Vec<_> = names
+        .iter()
+        .map(|name| tidb_mysql::equal_fold_key(name.as_ref()))
+        .collect();
+    let mut wanted = HashMap::with_capacity_and_hasher(keys.len(), RandomState::default());
+    for key in &keys {
+        wanted.insert(key.as_ref(), None);
+    }
+    let mut missing = wanted.len();
+    let _ = cols.visit_deref(|handle, column| {
+        let key = tidb_mysql::equal_fold_key(column.name.original());
+        if let Some(slot @ None) = wanted.get_mut(key.as_ref()) {
+            *slot = Some(handle.clone());
+            missing -= 1;
+            if missing == 0 {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    keys.iter()
+        .map(|key| wanted[key.as_ref()].clone())
+        .collect()
 }
 
 /// Go `table.FindOnUpdateCols`: retains every source pointer carrying the
@@ -1010,20 +1208,88 @@ impl std::error::Error for DuplicateColumnError {}
 pub fn check_once(
     cols: &GoSharedPointerSlice<ColumnInfo>,
 ) -> Result<(), DuplicateColumnError> {
-    let mut names = HashSet::with_capacity(cols.len());
-    for column in cols.iter_deref() {
-        let name = column.read().name.clone();
-        if !names.insert(name.lowercase().to_owned()) {
-            return Err(DuplicateColumnError { name });
+    use std::ops::ControlFlow;
+
+    if cols.len() <= 1 {
+        if !cols.is_empty() {
+            // Go still dereferences the only column.
+            cols.get(0).expect("nil pointer in Go slice");
         }
+        return Ok(());
     }
-    Ok(())
+    let first_duplicate = if cols.len() <= 8 {
+        let mut names: [Option<CiString>; 8] = [const { None }; 8];
+        let mut count = 0;
+        let mut probe = 0;
+        cols.visit_deref(|_, col| {
+            let key = col.name.lowercase().as_bytes();
+            let blocks = key.as_chunks::<16>().0;
+            for prior in names[..count].iter().flatten() {
+                let seen = prior.lowercase().as_bytes();
+                if key.len() != seen.len() || key.last() != seen.last() {
+                    continue;
+                }
+                let old_blocks = seen.as_chunks::<16>().0;
+                if blocks.get(probe) != old_blocks.get(probe) {
+                    continue;
+                }
+                if seen == key {
+                    return ControlFlow::Break(col.name.clone());
+                }
+                // Reuse a differing block when long names share both ends.
+                if key.len() >= 64 {
+                    probe = blocks
+                        .iter()
+                        .zip(old_blocks)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(probe);
+                }
+            }
+            names[count] = Some(col.name.clone());
+            count += 1;
+            ControlFlow::Continue(())
+        })
+    } else {
+        let mut names = HashSet::with_capacity_and_hasher(cols.len(), RandomState::default());
+        cols.visit_deref(|_, col| {
+            if names.insert(col.name.clone()) {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(col.name.clone())
+            }
+        })
+    };
+    match first_duplicate {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(name) => Err(DuplicateColumnError { name }),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::go_any::{GoAnyPointer, GoAnySlice, GoAnyView, GoTypeIdentity, GoTypeKind};
+
+    #[test]
+    fn dependence_snapshot_follows_changes_through_shared_aliases() {
+        let set = GoStringSet::allocated(["b", "z"]);
+        let original_snapshot = set.snapshot();
+        assert_eq!(serde_json::to_string(&set).unwrap(), r#"{"b":{},"z":{}}"#);
+        let mut alias = set.clone();
+        assert!(alias.insert("a"));
+        let mut json = serde_json::Deserializer::from_str(r#"{"c":{},"z":{}}"#);
+        GoStringSetSeed(&mut alias).deserialize(&mut json).unwrap();
+        assert!(set.contains("c"));
+        assert_eq!(
+            serde_json::to_string(&set).unwrap(),
+            r#"{"a":{},"b":{},"c":{},"z":{}}"#,
+        );
+        alias.clear();
+        assert!(set.is_allocated());
+        assert!(set.is_empty());
+        assert_eq!(serde_json::to_string(&set).unwrap(), "{}");
+        assert_eq!(original_snapshot, [GoString::from("b"), GoString::from("z")]);
+    }
 
     #[test]
     fn versions_and_change_state() {
@@ -1063,6 +1329,17 @@ mod tests {
             gen_unique_changing_column_name(&table, &old),
             "_Col$_\u{130}_1"
         );
+    }
+
+    #[test]
+    fn changing_name_uses_the_first_free_canonical_suffix() {
+        let old = col("MiX", FieldTypeCode::Long);
+        let mut table = TableInfo::default();
+        table.columns = ["2", "3", "01", "+1", "0", "0", "18446744073709551616"]
+            .map(|suffix| col(&format!("_Col$_mix_{suffix}"), FieldTypeCode::Long))
+            .to_vec()
+            .into();
+        assert_eq!(gen_unique_changing_column_name(&table, &old), "_Col$_MiX_1");
     }
 
     // A minimal ColumnInfo for accessor tests.
@@ -1189,6 +1466,46 @@ mod tests {
     }
 
     #[test]
+    fn find_cols_uses_original_spellings_and_go_equal_fold() {
+        let mut first = col("ſ", FieldTypeCode::Long);
+        first.name.merge_spellings(None, Some("unrelated".into()));
+        let mut columns = vec![Some(col("İ", FieldTypeCode::Long)); 7];
+        columns.extend([Some(first), Some(col("S", FieldTypeCode::Long))]);
+        columns.push(None);
+        let cols = GoSharedPointerSlice::from_nullable(columns);
+
+        for (names, cap) in [(vec!["s"], 1), (vec!["S"; 3], 3), (vec!["S"; 24], 32)] {
+            let (found, missing) = find_cols(&cols, &names, true);
+            assert!(missing.is_empty());
+            let found = found.unwrap();
+            assert_eq!(found.len(), names.len());
+            assert_eq!(found.capacity(), cap);
+            let first = cols.get(7).unwrap();
+            assert!(found.iter_deref().all(|column| column.ptr_eq(&first)));
+        }
+        assert!(std::panic::catch_unwind(|| find_cols(&cols, &["i"], true)).is_err());
+        assert!(!find_cols::<&str>(&cols, &[], true).0.unwrap().is_allocated());
+    }
+
+    #[test]
+    fn repeated_find_cols_preserves_real_and_virtual_column_identities() {
+        let cols = GoSharedPointerSlice::from(vec![
+            col("ax", FieldTypeCode::Long),
+            col("bx", FieldTypeCode::Long),
+        ]);
+        let names = ["ax", "bx", "ax", "ax", EXTRA_HANDLE_NAME, EXTRA_HANDLE_NAME];
+        let found = find_col_handles(&cols, &names, false).unwrap();
+        for (i, src) in [0, 1, 0, 0].into_iter().enumerate() {
+            assert!(found.get(i).unwrap().ptr_eq(&cols.get(src).unwrap()));
+        }
+        assert!(!found.get(4).unwrap().ptr_eq(&found.get(5).unwrap()));
+        assert_eq!(
+            find_col_handles(&cols, &["ax", "bad", "bad"], true).unwrap_err(),
+            1
+        );
+    }
+
+    #[test]
     fn check_once_rejects_the_first_source_duplicate() {
         let column = GoShared::new(col("a", FieldTypeCode::Long));
         let duplicate =
@@ -1199,6 +1516,28 @@ mod tests {
         assert_eq!(error.to_string(), "Column 'a' specified twice");
 
         assert!(check_once(&GoSharedPointerSlice::default()).is_ok());
+    }
+
+    #[test]
+    fn check_once_compares_full_stored_keys_and_stops_at_the_first_duplicate() {
+        for size in [8, 9] {
+            let mut cols: Vec<_> = (0..size)
+                .map(|i| {
+                    let mut column = col("original", FieldTypeCode::Long);
+                    column
+                        .name
+                        .merge_spellings(None, Some(format!("prefix-{i}-same-tail")));
+                    Some(column)
+                })
+                .collect();
+            cols[size - 2].as_mut().unwrap().name.merge_spellings(
+                Some("first duplicate".into()),
+                Some("prefix-0-same-tail".into()),
+            );
+            cols[size - 1] = None;
+            let err = check_once(&GoSharedPointerSlice::from_nullable(cols)).unwrap_err();
+            assert_eq!(err.name().original(), "first duplicate");
+        }
     }
 
     // Go TestDefaultValue: plain and BIT columns plus JSON round trips,

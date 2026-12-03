@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 use crate::cluster_storage::*;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
@@ -38,7 +38,37 @@ pub struct MockSnapshot {
     pub fail_index_get: Option<(usize, StorageError)>,
 }
 
-impl ClusterSnapshot for MockSnapshot {
+/// A [`MockSnapshot`] its storage and its test share: reads count through
+/// the lock, and the test inspects the counts through [`Self::lock`].
+#[derive(Debug, Default)]
+pub struct SharedMockSnapshot(Mutex<MockSnapshot>);
+
+impl SharedMockSnapshot {
+    pub fn new(snapshot: MockSnapshot) -> Self {
+        Self(Mutex::new(snapshot))
+    }
+
+    pub fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, MockSnapshot>> {
+        self.0.lock()
+    }
+}
+
+impl ClusterSnapshot for SharedMockSnapshot {
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+        self.0.lock().unwrap().get(key)
+    }
+
+    fn scan(
+        &self,
+        start: &Key,
+        end: &Key,
+        limit: Option<usize>,
+    ) -> Result<SnapshotPairs, StorageError> {
+        self.0.lock().unwrap().scan(start, end, limit)
+    }
+}
+
+impl MockSnapshot {
     fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         if tidb_tablecodec::table_key::is_index_key(key.as_bytes()) {
             self.index_gets += 1;
@@ -89,10 +119,10 @@ pub fn storage(
     pairs: &[(&[u8], &[u8])],
 ) -> (
     ClusterTableStorage,
-    Arc<Mutex<MockSnapshot>>,
+    Arc<SharedMockSnapshot>,
     MutationBuffer,
 ) {
-    let snapshot = Arc::new(Mutex::new(MockSnapshot {
+    let snapshot = Arc::new(SharedMockSnapshot::new(MockSnapshot {
         data: pairs
             .iter()
             .map(|(key, value)| (key.to_vec(), value.to_vec()))
@@ -100,7 +130,7 @@ pub fn storage(
         ..MockSnapshot::default()
     }));
     let buffer = MutationBuffer::new();
-    let handle: Arc<Mutex<dyn ClusterSnapshot>> = Arc::clone(&snapshot) as _;
+    let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&snapshot) as _;
     (
         ClusterTableStorage::new(buffer.clone(), handle),
         snapshot,
@@ -171,21 +201,21 @@ impl tidb_unistore_dbreader::ExtraDbReaderProvider for OneRegionStore<'_> {
 }
 
 /// One coprocessor response, the whole answer in one subset.
-struct UnistoreCopResponse(Option<tidb_txnkv::QueryResultSubset>);
+struct UnistoreCopResponse(Option<tidb_kv::QueryResultSubset>);
 
-impl tidb_txnkv::Response for UnistoreCopResponse {
-    fn next(&mut self) -> Result<Option<tidb_txnkv::QueryResultSubset>, tidb_txnkv::QueryResponseError> {
+impl tidb_kv::Response for UnistoreCopResponse {
+    fn next(&mut self) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {
         Ok(self.0.take())
     }
 
-    fn close(&mut self) -> Result<(), tidb_txnkv::QueryResponseError> {
+    fn close(&mut self) -> Result<(), tidb_kv::QueryResponseError> {
         self.0 = None;
         Ok(())
     }
 }
 
-impl tidb_txnkv::Client for UnistoreCoprocessor {
-    fn send(&self, request: &tidb_txnkv::TransportRequest) -> Box<dyn tidb_txnkv::Response + Send> {
+impl tidb_kv::Client for UnistoreCoprocessor {
+    fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         let metadata = request.metadata();
         let ranges = metadata
             .key_ranges
@@ -196,13 +226,13 @@ impl tidb_txnkv::Client for UnistoreCoprocessor {
                     .iter()
                     .flatten()
                     .map(|range| tidb_proto::coprocessor::KeyRange {
-                        start: range.start_key.as_bytes().to_vec(),
-                        end: range.end_key.as_bytes().to_vec(),
+                        start: range.start_key.as_bytes().to_vec().into(),
+                        end: range.end_key.as_bytes().to_vec().into(),
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let mut store = tidb_unistore_tikv::mvcc_store::MvccStore::new();
+        let store = tidb_unistore_tikv::mvcc_store::MvccStore::new();
         let mutations: Vec<tidb_proto::KvrpcMutation> = (self.rows)(metadata.start_ts)
             .into_iter()
             .map(|(key, value)| tidb_proto::KvrpcMutation {
@@ -235,7 +265,7 @@ impl tidb_txnkv::Client for UnistoreCoprocessor {
             },
         );
         if !response.other_error.is_empty() {
-            return tidb_txnkv::CopErrorResponse::boxed(tidb_txnkv::QueryResponseError::Source(format!(
+            return tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(format!(
                 "coprocessor other error: {}",
                 response.other_error
             )));
@@ -249,16 +279,37 @@ impl tidb_txnkv::Client for UnistoreCoprocessor {
         if let (Some(counter), Ok(keys)) = (&metadata.max_keys_read_counter, u64::try_from(scan.processed_keys)) {
             counter.fetch_add(keys, std::sync::atomic::Ordering::Relaxed);
         }
-        Box::new(UnistoreCopResponse(Some(tidb_txnkv::QueryResultSubset {
+        Box::new(UnistoreCopResponse(Some(tidb_kv::QueryResultSubset {
             data: response.data.into(),
-            runtime: Some(tidb_txnkv::ResponseRuntimeStats {
+            runtime: Some(tidb_kv::ResponseRuntimeStats {
                 scan_detail: Some(scan),
-                ..tidb_txnkv::ResponseRuntimeStats::default()
+                ..tidb_kv::ResponseRuntimeStats::default()
             }),
         })))
     }
 
     fn is_request_type_supported(&self, _request_type: i64, _sub_type: i64) -> bool {
         true
+    }
+}
+
+/// Go's commit of `mutations` for a test: they go into the transaction's
+/// MemBuffer, then `Commit(ctx)`.
+pub trait CommitMutations {
+    fn commit_mutations(
+        self,
+        mutations: Vec<tidb_kv::transaction::BufferMutation>,
+        call: &tidb_gocontext::Context,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
+}
+
+impl<S: crate::transaction::StoreClient> CommitMutations for crate::transaction::client::TikvTxn<S> {
+    fn commit_mutations(
+        mut self,
+        mutations: Vec<tidb_kv::transaction::BufferMutation>,
+        call: &tidb_gocontext::Context,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        self.stage_mutations(mutations)?;
+        self.commit(call)
     }
 }

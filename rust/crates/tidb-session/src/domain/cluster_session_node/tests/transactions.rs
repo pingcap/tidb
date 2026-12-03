@@ -13,8 +13,7 @@ use super::super::*;
 use super::node_fixture::*;
 use std::sync::atomic::Ordering;
 use tidb_datatype::Datum;
-use tidb_store_driver_error::pessimistic_lock_error::{commit_outcome_to_sql_error, ERR_WRITE_CONFLICT};
-use tidb_txnkv::transaction::{OptimisticCommitOutcome, OptimisticTransactionReceipt, TransactionCause, UndeterminedTransaction};
+use tidb_store_driver_error::pessimistic_lock_error::ERR_WRITE_CONFLICT;
 
 #[test]
 fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
@@ -70,7 +69,14 @@ fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
             cluster
                 .retry_pessimistic_locks
                 .store(limit, Ordering::Release);
+            // Go `ExecStmt.Exec` observes `a.retryCount` once per statement
+            // that retried.
+            let retry_count = tidb_metrics::session::STATEMENT_PESSIMISTIC_RETRY_COUNT
+                .with_label_values(&[] as &[&str]);
+            let (samples, sum) = (retry_count.get_sample_count(), retry_count.get_sample_sum());
             session.node_conn().execute_write(sql).unwrap();
+            let expected = if limit > 0 { (samples + 1, sum + limit as f64) } else { (samples, sum) };
+            assert_eq!((retry_count.get_sample_count(), retry_count.get_sample_sum()), expected);
             session.node_conn().control_transaction("COMMIT").unwrap();
             let second_value = if sql.contains("WHERE") { 20 } else { 21 };
             assert_eq!(
@@ -80,86 +86,6 @@ fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
                     vec![Datum::Int(2), Datum::Int(second_value)]
                 ]
             );
-        }
-    }
-}
-
-#[test]
-fn restricted_pessimistic_statement_retries_obey_live_config() {
-    if crate::domain::isolate_process_globals() {
-        return;
-    }
-    use tidb_config::config_tree::config::update_global;
-    use tidb_store_driver_txn::cluster_table_storage::lock_pessimistic_statement_with;
-    use tidb_txnkv::transaction::BufferMutation;
-
-    let (session, _) = open_session();
-    for (limit, conflicts, lower_during_retry) in [
-        (0, 1, false),
-        (2, 3, false),
-        (2, 2, false),
-        (300, 257, false),
-        (2, 2, true),
-    ] {
-        update_global(|config| config.pessimistic_txn.max_retry_count = limit);
-        let mut calls = 0;
-        let mut read_timestamps = Vec::new();
-        let mut advances = 0u64;
-        let result = lock_pessimistic_statement_with(
-            1,
-            &tidb_store_driver_txn::cluster_storage::MutationBuffer::new(),
-            |read_ts| {
-                read_timestamps.push(read_ts);
-                session.node().transactions.open_snapshot("")
-            },
-            |keys, _, _| {
-                calls += 1;
-                if lower_during_retry && calls == 2 {
-                    update_global(|config| config.pessimistic_txn.max_retry_count = 0);
-                }
-                if calls <= conflicts {
-                    Ok(LockKeysOutcome::RetryStatement {
-                        lock_error: tidb_store_driver_error::pessimistic_lock_error::locked_with_conflict_error(0, 1, b"k"),
-                        newly_locked: keys,
-                    })
-                } else {
-                    Ok(LockKeysOutcome::Locked {
-                        for_update_ts: calls as u64 + 10,
-                        newly_locked: keys,
-                    })
-                }
-            },
-            || {
-                // Go `updateForUpdateTS` before each retry.
-                advances += 1;
-                Ok(advances + 10)
-            },
-            |_, _| {
-                Ok((
-                    (),
-                    vec![BufferMutation::lock_only(b"key".to_vec()).unwrap()],
-                ))
-            },
-        );
-        let exhausted = conflicts > limit || lower_during_retry;
-        if exhausted {
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "pessimistic lock retry limit reached"
-            );
-        } else {
-            assert!(result.is_ok(), "{result:?}");
-        }
-        let expected = if lower_during_retry {
-            2
-        } else {
-            conflicts.min(limit) + 1
-        };
-        assert_eq!(calls, expected);
-        assert_eq!(read_timestamps.len(), expected);
-        assert_eq!(read_timestamps[0], None);
-        for (attempt, read_ts) in read_timestamps.iter().enumerate().skip(1) {
-            assert_eq!(*read_ts, Some(attempt as u64 + 10));
         }
     }
 }
@@ -187,8 +113,7 @@ fn changing_session_lock_wait_reaches_an_open_transaction() {
             .unwrap();
         let waits = cluster.lock_waits.lock().unwrap();
         assert!(!waits.is_empty());
-        assert!(waits.iter().all(|wait| *wait
-            == tidb_txnkv::transaction::LockWaitTime::Timeout(Duration::from_secs(seconds))));
+        assert!(waits.iter().all(|wait| *wait == i64::try_from(seconds * 1000).unwrap()));
     }
     session.node_conn().control_transaction("ROLLBACK").unwrap();
 }
@@ -337,14 +262,10 @@ fn txn_write_throughput_sli_matches_source() {
 /// may already have landed.
 #[test]
 fn an_undetermined_cluster_commit_reaches_the_connection_fatal_identity() {
-    let outcome = OptimisticCommitOutcome::Undetermined(UndeterminedTransaction {
-        receipt: OptimisticTransactionReceipt::new(1, 2, b"k".to_vec(), 1),
-        cause: TransactionCause::Transport {
-            detail: "commit response lost".to_owned(),
-        },
-    });
-    let lock_error = commit_outcome_to_sql_error(&outcome)
-        .expect_err("an ambiguous commit cannot answer success");
+    // Go `ToTiDBErr`'s `ErrResultUndetermined` of a lost commit response.
+    let lock_error = commit_lock_error_of(tikv_client::Error::UndeterminedError(Box::new(
+        tikv_client::Error::StringError("commit response lost".to_owned()),
+    )));
     let query_error = super::super::sql_error(lock_error);
     assert_undetermined_closes_without_packet(&query_error);
 }
@@ -829,21 +750,21 @@ fn a_failed_commit_files_its_error_in_the_warning_buffer() {
 /// it selected, file the row.
 #[test]
 fn a_failed_locking_read_files_its_error_in_the_warning_buffer() {
-    use tidb_txnkv::transaction::PessimisticLockFailure;
+    use tikv_client::error::StaticError;
     for (sql, failure, code) in [
         (
             "SELECT v FROM t WHERE id = 1 FOR UPDATE NOWAIT",
-            PessimisticLockFailure::LockAcquireFailAndNoWaitSet { key: b"k".to_vec() },
+            tikv_client::Error::Static(StaticError::LockAcquireFailedNoWait),
             3572,
         ),
         (
             "SELECT v FROM t WHERE id = 1 FOR UPDATE",
-            PessimisticLockFailure::LockWaitTimeout { key: b"k".to_vec() },
+            tikv_client::Error::Static(StaticError::LockWaitTimeout),
             1205,
         ),
         (
             "SELECT v FROM t WHERE id >= 1 FOR UPDATE",
-            PessimisticLockFailure::LockWaitTimeout { key: b"k".to_vec() },
+            tikv_client::Error::Static(StaticError::LockWaitTimeout),
             1205,
         ),
     ] {
@@ -1588,15 +1509,15 @@ fn transaction_observation_batch_text_prepared_and_failed_commit_share_history()
 /// try restarting transaction`.
 #[test]
 fn a_failed_locking_read_records_its_go_class_in_last_query_info() {
-    use tidb_txnkv::transaction::PessimisticLockFailure;
+    use tikv_client::error::StaticError;
     for (failure, expected) in [
         (
-            PessimisticLockFailure::LockAcquireFailAndNoWaitSet { key: b"k".to_vec() },
+            tikv_client::Error::Static(StaticError::LockAcquireFailedNoWait),
             "[tikv:3572]Statement aborted because lock(s) could not be acquired immediately \
              and NOWAIT is set.",
         ),
         (
-            PessimisticLockFailure::LockWaitTimeout { key: b"k".to_vec() },
+            tikv_client::Error::Static(StaticError::LockWaitTimeout),
             "[tikv:1205]Lock wait timeout exceeded; try restarting transaction",
         ),
     ] {

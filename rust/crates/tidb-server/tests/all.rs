@@ -15,6 +15,9 @@
 //! All topology-independent `tidb-server` integration tests in one process.
 
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.
+
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
 mod auth_exchange_source;
 mod auth_identity_source;
 mod auth_plugin_registry_source;
@@ -22,6 +25,7 @@ mod auth_socket_login_source;
 mod binary_params_source;
 mod concurrent_mysql_sessions_source;
 mod configured_user_store_source;
+mod conn_change_user_source;
 mod error_packet_source;
 mod fallible_process_shutdown_source;
 mod grants_wire_protocol_source;
@@ -57,6 +61,7 @@ mod realtikv_addindextest4;
 mod realtikv_brietest;
 mod realtikv_txntest;
 mod realtikv_pessimistictest;
+mod realtikv_pipelineddmltest;
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
 tidb_planner_init::link!();

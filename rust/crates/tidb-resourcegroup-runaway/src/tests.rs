@@ -214,6 +214,26 @@ fn record_statements_follow_gos_text() {
     assert!(matches!(Param::Time(null_time()).as_arg(), SqlArg::Time(None)));
 }
 
+/// Go `checkThresholds`: `return(true)` makes each response's processed keys
+/// 100; an int past 50 milliseconds is the deadline's error.
+#[test]
+fn check_thresholds_failpoint_sets_keys_and_the_deadline_error() {
+    let groups = Arc::new(FakeGroups::default());
+    groups.put("rg1", Some(settings(rmpb::RunawayAction::Kill, 100)));
+    let (manager, _) = manager(Arc::clone(&groups));
+    let checker = manager.derive_checker("rg1", "select 1", "sd", "pd", Local::now()).expect("settings derive a checker");
+    {
+        let _keys = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/resourcegroup/runaway/checkThresholds", "return(true)");
+        let error = checker.check_thresholds(None, 1, None).expect("100 keys reach the threshold");
+        assert!(error.to_string().contains("ProcessedKeys = 100(100)"), "{error}");
+    }
+    let unlimited = manager.derive_checker("rg1", "select 2", "sd2", "pd2", Local::now()).expect("a checker");
+    unlimited.reset_total_processed_keys();
+    let _deadline = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/resourcegroup/runaway/checkThresholds", "return(60)");
+    let error = unlimited.check_thresholds(None, 0, None).expect("the injected deadline");
+    assert!(error.to_string().contains("Coprocessor task terminated due to exceeding the deadline"), "{error}");
+}
+
 /// Go `CheckThresholds` / `exceedsThresholds`: processed keys accumulate over
 /// the coprocessor responses; a KILL group's threshold interrupts with the
 /// cause, records one runaway row and keeps reporting the action.

@@ -14,3 +14,6 @@ workspace = true
 tidb-model = { path = "../tidb-model" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

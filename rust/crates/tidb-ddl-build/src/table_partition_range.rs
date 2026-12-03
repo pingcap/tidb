@@ -241,6 +241,15 @@ pub fn build_range_columns_bounds(
     Ok((dependency_names, field_types, less_than))
 }
 
+/// The failpoint of `checkPartitionDefinitionConstraints`'s RANGE branch
+/// (`ddl/partition.go:5538`), ahead of `checkPartitionByRange`: a panic the
+/// executor's `exec.Next` recovers into the statement's error.
+pub(crate) fn check_partition_by_range_err() {
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/CheckPartitionByRangeErr", |_| {
+        panic!("mockCheckPartitionByRangeErr");
+    });
+}
+
 /// Go `checkPartitionByRange` -> `checkRangeColumnsPartitionValue`
 /// (`ddl/partition.go:5296`): the bounds must strictly increase.
 ///

@@ -20,6 +20,10 @@
 //! map's case-sensitive lookup without introducing a second AST aggregate
 //! catalog or a cost-model/session owner.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use tidb_expression_aggregation::names;
 
 /// Default selectivity used when no more specific estimate is available.

@@ -216,11 +216,8 @@ impl SchemaCheckError {
     }
 }
 
-/// Go `kv.TxnRetryableMark` (`pkg/kv/error.go:27`).
-///
-/// boundary: Go `pkg/kv.TxnRetryableMark` — the one constant this file needs
-/// out of `pkg/kv`, which is otherwise unrelated to `pkg/domain`.
-pub const TXN_RETRYABLE_MARK: &str = "[try again later]";
+/// Go `kv.TxnRetryableMark`, from `pkg/kv` as Go's `domain` imports it.
+pub use tidb_kv::TXN_RETRYABLE_MARK;
 
 impl std::fmt::Display for SchemaCheckError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

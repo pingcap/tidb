@@ -217,6 +217,9 @@ pub enum ReorgResult {
     /// An index reorganization (Go `addTableIndex`) returned this error,
     /// which the next step handles as Go's `runReorgJobAndHandleErr`.
     Error(DdlPlanError),
+    /// Go `getReorgInfo` failed: the next step's own error, which
+    /// `countForError` counts and nothing turns into a rollback.
+    StepError(DdlPlanError),
     /// A materialized view's initial build finished at this read TS (Go
     /// master `setCreateMaterializedViewBuildReadTSInReorgCtx`).
     Built(u64),
@@ -784,18 +787,26 @@ pub(super) fn new_ddl_reorg_meta(
     schema: &str,
     store_count: usize,
 ) -> Result<tidb_model::DDLReorgMeta, DdlPlanError> {
-    init_job_reorg_meta_from_variables(context, schema, store_count, true, true)
+    init_job_reorg_meta_from_variables(context, schema, store_count, true, true, true)
 }
+
+/// Go `LastReorgMetaFastReorgDisabled`: whether a job on a system DB had
+/// fast reorg disabled (`reorgMetaRecordFastReorgDisabled`), for tests.
+pub static LAST_REORG_META_FAST_REORG_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Go `initJobReorgMetaFromVariables`: the session's reorganization
 /// settings when the job may reorganize (`setReorgParam`), and its
 /// distributed-task settings when it may run as one (`setDistTaskParam`).
+/// `validate_dist_task_at_submit` refuses a distributed reorg without fast
+/// reorg now (ADD INDEX / ADD PRIMARY KEY); MODIFY COLUMN checks it when its
+/// index reorg starts (`initForReorgIndexes`).
 pub(super) fn init_job_reorg_meta_from_variables(
     context: &dyn DdlSessionContext,
     schema: &str,
     store_count: usize,
     set_reorg_param: bool,
     set_dist_task_param: bool,
+    validate_dist_task_at_submit: bool,
 ) -> Result<tidb_model::DDLReorgMeta, DdlPlanError> {
     let vars = context.ddl_reorg_vars();
     let mut meta = tidb_model::DDLReorgMeta::new(
@@ -819,10 +830,19 @@ pub(super) fn init_job_reorg_meta_from_variables(
             vars.max_dist_task_nodes
         };
         if tidb_metadef::is_system_related_db(&schema.go_to_lower()) {
+            if meta.is_dist_reorg {
+                tidb_ddl_logutil::ddl_logger().info("cannot use distributed task execution on system DB", &[]);
+            }
             meta.is_dist_reorg = false;
             meta.is_fast_reorg = false;
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/reorgMetaRecordFastReorgDisabled", |_| {
+                LAST_REORG_META_FAST_REORG_DISABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
         }
-        if meta.is_dist_reorg && !meta.is_fast_reorg {
+        // MODIFY/CHANGE COLUMN reserves NeedReorg=true before execution
+        // classifies the conversion; defer its dist-reorg check until index
+        // reorg starts.
+        if validate_dist_task_at_submit && meta.is_dist_reorg && !meta.is_fast_reorg {
             return Err(DdlPlanError::Admission(
                 tidb_ddl_build::table_info_build::DdlAdmissionError::from_terror(
                     &tidb_dbterror::ERR_UNSUPPORTED_DIST_TASK.gen_with_stack_by_args(&[]),
@@ -830,6 +850,7 @@ pub(super) fn init_job_reorg_meta_from_variables(
             ));
         }
     }
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta", &mut meta);
     Ok(meta)
 }
 
@@ -920,6 +941,49 @@ pub(super) fn load_cloud_storage_uri(job_key: crate::job_ctx::JobKey, job: &Job)
     drop(meta);
     let mut job = job.clone();
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterLoadCloudStorageURI", &mut job);
+}
+
+/// Go `initForReorgIndexes`' first check: a distributed reorg needs fast
+/// reorg (`ErrUnsupportedDistTask`).
+pub(super) fn check_dist_reorg_is_fast_reorg(job: &Job) -> Result<(), DdlPlanError> {
+    if job.reorg_meta.as_ref().is_some_and(|meta| {
+        let meta = meta.read();
+        meta.is_dist_reorg && !meta.is_fast_reorg
+    }) {
+        return Err(DdlPlanError::Admission(
+            tidb_ddl_build::table_info_build::DdlAdmissionError::from_terror(
+                &tidb_dbterror::ERR_UNSUPPORTED_DIST_TASK.gen_with_stack_by_args(&[]),
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Go `initForReorgIndexes`' NextGen guard: global sort is the product
+/// design for ADD INDEX / MODIFY COLUMN there, and local sort is not
+/// supported. `LitInitialized` tells whether the ingest environment exists
+/// (without it `pickBackfillType` falls back to a txn-merge backfill, which
+/// does not sort locally), and a job that is not a fast reorganization (a
+/// system-schema job during upgrade) backfills by txn and does not sort.
+pub(super) fn check_next_gen_local_sort(job: &Job) -> Result<(), DdlPlanError> {
+    let Some(meta) = job.reorg_meta.as_ref() else {
+        return Ok(());
+    };
+    let (fast_reorg, cloud_storage) = {
+        let meta = meta.read();
+        (meta.is_fast_reorg, meta.use_cloud_storage)
+    };
+    if tidb_config_kerneltype::is_next_gen()
+        && tidb_ddl_ingest::env::LIT_INITIALIZED.load(std::sync::atomic::Ordering::Acquire)
+        && fast_reorg
+        && !cloud_storage
+    {
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_NOT_SUPPORTED_YET
+                .gen_with_stack_by_args(&["add index or modify column with local sort".into()]),
+        ));
+    }
+    Ok(())
 }
 
 /// Go `pickBackfillType`.
@@ -1056,7 +1120,11 @@ pub(super) fn table_step_with_diff(
                 | ActionType::ACTION_RENAME_TABLES
                 | ActionType::ACTION_EXCHANGE_TABLE_PARTITION
         );
-    let mut info = info.clone_like_go();
+    // Go `updateTable` stores the handler's table itself; a Go `Clone` here
+    // would persist its nil definition lists as empty ones. Only the
+    // top-level `UpdateTS` and `Revision` change, so a shallow copy keeps the
+    // caller's table as it was.
+    let mut info = info.clone();
     if need_update_ts {
         info.update_ts = start_ts;
     }
@@ -1324,7 +1392,13 @@ pub(super) fn plan_persisted_add_index_job_step(
     match original_state {
         SchemaState::NONE => {
             // Go `initForReorgIndexes`.
+            if let Err(error) = check_dist_reorg_is_fast_reorg(&active.job) {
+                return Err(cancel_ddl_job(active, error));
+            }
             load_cloud_storage_uri(txn.job_key(active.job.id), &active.job);
+            if let Err(error) = check_next_gen_local_sort(&active.job) {
+                return Err(cancel_ddl_job(active, error));
+            }
             let reorg_type = match pick_backfill_type(&active.job) {
                 Ok(reorg_type) => reorg_type,
                 Err(error) => return Err(cancel_ddl_job(active, error)),
@@ -1485,7 +1559,7 @@ pub(super) fn on_create_columnar_index(
                 return columnar_index_rollback_step(txn, active, &mut info, &indexes, error, start_ts);
             }
             let index_id = indexes[0].read().id;
-            match check_columnar_index_process(txn, &mut active.job, info.id, index_id) {
+            match check_columnar_index_process(txn, &mut active.job, &info, index_id) {
                 Ok(true) => {}
                 // Go `ErrWaitReorgTimeout`: the job runs this state again.
                 Ok(false) => return Ok(action_step(super::job_only_write(active.job.id, Vec::new()))),
@@ -1559,13 +1633,13 @@ fn columnar_index_rollback_step(
 fn check_columnar_index_process(
     txn: &JobTxn<'_>,
     job: &mut Job,
-    table_id: i64,
+    table: &TableInfo,
     index_id: i64,
 ) -> Result<bool, DdlPlanError> {
     let wait_timeout = std::time::Duration::from_millis(500);
     let started = std::time::Instant::now();
     while started.elapsed() < wait_timeout {
-        let (is_done, _, added_index_cnt) = check_columnar_index_process_once(txn, table_id, index_id)?;
+        let (is_done, _, added_index_cnt) = check_columnar_index_process_once(txn, table, index_id)?;
         job.row_count = added_index_cnt;
         if is_done {
             return Ok(true);
@@ -1576,16 +1650,27 @@ fn check_columnar_index_process(
 
 /// Go `checkColumnarIndexProcessFromTiKV` checks the backfill process of a
 /// columnar index from TiKV.
-pub(crate) fn check_columnar_index_process_from_tikv(table_id: i64, index_id: i64) -> Result<bool, DdlPlanError> {
+pub(crate) fn check_columnar_index_process_from_tikv(table: &TableInfo, index_id: i64) -> Result<bool, DdlPlanError> {
     use tidb_domain_infosync::{info_syncer, tiflash_manager};
+    let Some(index) = table.find_index_by_id(index_id) else {
+        return Err(DdlPlanError::Encode(format!("could not find indexInfo by {index_id}")));
+    };
+    let columnar_index_type = index.read().get_columnar_index_type();
+    if columnar_index_type == tidb_model::ColumnarIndexType::NA {
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX
+                .gen_with_stack_by_args(&["Columnar does not support index types.".into()]),
+        ));
+    }
     let tikv_stats = info_syncer::get_tiflash_stores_stat().map_err(DdlPlanError::Encode)?;
     let tikv_stores: Vec<_> = tikv_stats
         .stores
         .into_iter()
         .filter(|store| !tiflash_manager::is_tiflash_http_resp(&store.store))
         .collect();
-    let progress = info_syncer::calculate_columnar_index_progress(table_id, index_id, &tikv_stores)
-        .map_err(DdlPlanError::Encode)?;
+    let progress =
+        info_syncer::calculate_columnar_index_progress(table.id, index_id, columnar_index_type, &tikv_stores)
+            .map_err(DdlPlanError::Encode)?;
     Ok(progress >= 1.0)
 }
 
@@ -1593,9 +1678,10 @@ pub(crate) fn check_columnar_index_process_from_tikv(table_id: i64, index_id: i6
 /// rows not yet and already indexed.
 fn check_columnar_index_process_once(
     txn: &JobTxn<'_>,
-    table_id: i64,
+    table: &TableInfo,
     index_id: i64,
 ) -> Result<(bool, i64, i64), DdlPlanError> {
+    let table_id = table.id;
     #[cfg(feature = "failpoints")]
     if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess").map(|val| val.int()) {
         return match val {
@@ -1610,7 +1696,7 @@ fn check_columnar_index_process_once(
     let cse = &tidb_config::config_tree::config::get_global_config().cse;
     // If columnar store is enabled, Go checks the columnar index process
     // from TiKV (`CalculateColumnarIndexProgress`).
-    let done = !cse.is_columnar_store_enabled() || check_columnar_index_process_from_tikv(table_id, index_id)?;
+    let done = !cse.is_columnar_store_enabled() || check_columnar_index_process_from_tikv(table, index_id)?;
     // If TiFlash is not enabled, we return the result directly.
     if !cse.is_tiflash_enabled() {
         return Ok((done, 0, 0));
@@ -1647,6 +1733,22 @@ fn check_columnar_index_process_once(
         return Ok((false, 0, 0));
     }
     Ok((true, not_added_index_cnt, added_index_cnt))
+}
+
+/// Go's `create-index-stuck-*` failpoints: with a signal file's path as
+/// the value, the step waits, a second at a time, until that file exists.
+pub(crate) fn stuck_until_sig_file(val: &tidb_failpoint::Value) -> Result<(), DdlPlanError> {
+    let Some(sig_file) = val.as_string() else {
+        return Ok(());
+    };
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        match std::fs::metadata(&sig_file) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(DdlPlanError::Encode(error.to_string())),
+        }
+    }
 }
 
 /// Go `checkPrimaryKeyNotNull`: a nullable key column gets
@@ -1745,6 +1847,12 @@ fn plan_write_reorganization(
             }
         }
     }
+    // Inject the failpoint to prevent the progress of index creation.
+    let mut stuck = Ok(());
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/create-index-stuck-before-public", |val| {
+        stuck = stuck_until_sig_file(&val);
+    });
+    stuck?;
     let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
     // Go `asyncNotifyEvent(NewAddIndexEvent(...))`, skipped for the memory
     // and system databases.
@@ -1862,6 +1970,9 @@ pub(super) fn do_reorg_work_for_create_index(
             partition_phase: None,
             schema_id: active.job.schema_id,
         };
+    // Go `runReorgJobAndHandleErr`'s entry, with the job's index infos.
+    let mut all_index_infos: Vec<IndexInfo> = indexes.iter().map(|index| index.read().clone()).collect();
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeRunReorgJobAndHandleErr", &mut all_index_infos);
     let finished = match outcome.map(|outcome| &outcome.result) {
         // Go `getReorgInfo`: the first visit persists the txn.
         None if active.job.snapshot_version == 0 => {
@@ -1926,6 +2037,7 @@ pub(super) fn do_reorg_work_for_create_index(
             return run_reorg_job_error(active, crate::cluster_ddl::reorg_failure(*code, message, *identity));
         }
         Some(ReorgResult::Error(error)) => return run_reorg_job_error(active, error.clone()),
+        Some(ReorgResult::StepError(error)) => return Err(error.clone()),
     };
     active.job.row_count = finished;
     if active.job.reorg_meta.as_ref().is_some_and(|m|m.read().is_dist_reorg) { active.job.clear_resume_reason(); }
@@ -1990,6 +2102,9 @@ fn convert_add_index_to_rollback(
     error: DdlPlanError,
     start_ts: u64,
 ) -> Result<(DdlWrite, DdlPlanError), DdlPlanError> {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockConvertAddIdxJob2RollbackJobError").is_some_and(|val| val.bool()) {
+        return Err(DdlPlanError::plain_refusal("mock convert add index job to rollback job error"));
+    }
     let original_state = indexes[0].read().state;
     let mut drop_args = tidb_model::ModifyIndexArgs {
         partition_ids: partition_ids(info).into(),
@@ -2143,17 +2258,19 @@ fn plan_rollback_add_index(
 }
 
 /// Go `DropIndexColumnFlag`, `RemoveDependentHiddenColumns` and
-/// `removeIndexInfo`.
+/// `removeIndexInfo`. A hidden column another index still uses (a copy of the
+/// index a partition reorganization made) stays.
 pub(super) fn remove_index_and_hidden_columns(info: &mut TableInfo, index: &IndexInfo) {
     drop_index_column_flag(info, index);
     let hidden: Vec<String> = index
         .columns
         .iter_deref()
         .filter_map(|part| {
-            let offset = part.read().offset as usize;
-            info.columns.get(offset).and_then(|column| {
+            let offset = part.read().offset;
+            info.columns.get(offset as usize).and_then(|column| {
                 let column = column.read();
-                column.hidden.then(|| column.name.lowercase().to_owned())
+                (column.hidden && !is_column_used_by_other_index(info, index.id, offset))
+                    .then(|| column.name.lowercase().to_owned())
             })
         })
         .collect();
@@ -2194,6 +2311,16 @@ pub(super) fn remove_index_and_hidden_columns(info: &mut TableInfo, index: &Inde
     }
 }
 
+/// Go `isColumnUsedByOtherIndex`: whether an index other than `index_id`
+/// uses the column at `offset`, e.g. a copy of the index a partition
+/// reorganization made.
+fn is_column_used_by_other_index(info: &TableInfo, index_id: i64, offset: i64) -> bool {
+    info.indices.iter_deref().any(|other| {
+        let other = other.read();
+        other.id != index_id && other.columns.iter_deref().any(|part| part.read().offset == offset)
+    })
+}
+
 /// Go `DropIndexColumnFlag`: the flag the index gave its columns goes, and
 /// another index led by the same first column puts its own flag back.
 fn drop_index_column_flag(info: &TableInfo, index: &IndexInfo) {
@@ -2221,7 +2348,9 @@ fn drop_index_column_flag(info: &TableInfo, index: &IndexInfo) {
     let first_name = first.read().name.lowercase().to_owned();
     for other in info.indices.iter_deref() {
         let other = other.read();
-        if other.name.lowercase() == index.name.lowercase() {
+        // By id: a partition reorganization keeps index copies with the same
+        // name.
+        if other.id == index.id {
             continue;
         }
         if other
@@ -2243,6 +2372,12 @@ pub(super) fn rollingback_add_index(
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let _ = start_ts;
+    // Go `convertNotReorgAddIdxJob2RollbackJob`: a job that has not
+    // published any index metadata is cancelled as it is. A same-named index
+    // may belong to an earlier job and must not be rolled back here.
+    if active.job.schema_state == SchemaState::NONE {
+        return Err(cancelled_ddl_job(active));
+    }
     let stored = checked_job_table(txn, active, true)?;
     let stored = stored.read();
     let mut info = stored.clone_like_go();
@@ -2304,4 +2439,132 @@ pub(super) fn get_ddl_reorg_handle(
             // Go `meta.ErrDDLReorgElementNotExist`.
             DdlPlanError::Encode(format!("DDL job {} has no reorg handle", active.job.id))
         })
+}
+
+#[cfg(test)]
+mod next_gen_local_sort_tests {
+    use super::*;
+
+    /// Go `TestInitForReorgIndexesRequiresGlobalSort` (NextGen only): with
+    /// the ingest environment, a fast reorganization that would sort locally
+    /// is refused; without it, without fast reorg, or with cloud storage the
+    /// job proceeds.
+    #[test]
+    fn test_init_for_reorg_indexes_requires_global_sort() {
+        if !tidb_config_kerneltype::is_next_gen() {
+            return; // Go: "global sort is only enforced on the NextGen kernel".
+        }
+        use std::sync::atomic::Ordering;
+        let lit = &tidb_ddl_ingest::env::LIT_INITIALIZED;
+        let old = lit.load(Ordering::Acquire);
+        let new_job = |fast: bool, cloud: bool| {
+            let mut meta = tidb_model::reorg::DDLReorgMeta::default();
+            meta.is_fast_reorg = fast;
+            meta.is_dist_reorg = fast;
+            meta.use_cloud_storage = cloud;
+            let mut job = Job::default();
+            job.id = 1;
+            job.reorg_meta = Some(GoShared::new(meta));
+            job
+        };
+        // Without the ingest environment the backfill falls back to
+        // txn-merge, which does not sort locally.
+        lit.store(false, Ordering::Release);
+        assert!(check_next_gen_local_sort(&new_job(true, false)).is_ok());
+        // Local sort is refused when the ingest environment is available.
+        lit.store(true, Ordering::Release);
+        let error = check_next_gen_local_sort(&new_job(true, false)).unwrap_err();
+        assert!(error.equal(&tidb_dbterror::ERR_NOT_SUPPORTED_YET), "{error}");
+        assert!(error.to_string().contains("add index or modify column with local sort"), "{error}");
+        // Jobs without fast reorg don't sort locally.
+        assert!(check_next_gen_local_sort(&new_job(false, false)).is_ok());
+        // Global sort is allowed.
+        assert!(check_next_gen_local_sort(&new_job(true, true)).is_ok());
+        lit.store(old, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod rollingback_tests {
+    use super::*;
+
+    struct EmptySnapshot;
+
+    impl tidb_infoschema::cluster_catalog::MetaSnapshot for EmptySnapshot {
+        fn get(&mut self, _: &[u8]) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+            Ok(None)
+        }
+
+        fn scan_prefix(
+            &mut self,
+            _: &[u8],
+        ) -> Result<tidb_infoschema::cluster_catalog::MetaPairs, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Go `TestCancelQueuedAddIndexKeepsExistingIndex` (8523c574c48), its
+    /// queued half: a cancelled add-index job that has published no index
+    /// metadata is cancelled as it is, and a same-named public index from an
+    /// earlier job stays.
+    #[test]
+    fn test_cancel_queued_add_index_keeps_existing_index() {
+        for version in [tidb_model::JobVersion::V1, tidb_model::JobVersion::V2] {
+            let mut store = EmptySnapshot;
+            let mut txn = JobTxn::new(&mut store, 1, crate::job_txn::unused_step_session(crate::StartMode::Normal));
+            let mut job = Job::default();
+            job.id = 10;
+            job.version = version;
+            job.type_ = ActionType::ACTION_ADD_INDEX;
+            job.schema_id = 1;
+            job.table_id = 2;
+            job.state = tidb_model::JobState::CANCELLING;
+            let index = IndexInfo {
+                id: 3,
+                name: tidb_ast::CiString::new("idx"),
+                state: SchemaState::PUBLIC,
+                ..IndexInfo::default()
+            };
+            job.fill_args(Some(GoShared::new(tidb_model::ModifyIndexArgs {
+                index_args: vec![tidb_model::IndexArg {
+                    index_name: index.name.clone(),
+                    ..tidb_model::IndexArg::default()
+                }]
+                .into(),
+                ..tidb_model::ModifyIndexArgs::default()
+            })));
+            job.encode(true).unwrap();
+            let db = tidb_model::db::DBInfo { id: 1, name: tidb_ast::CiString::new("test"), ..Default::default() };
+            txn.meta().create_database(&db).unwrap();
+            let table = TableInfo {
+                id: 2,
+                name: tidb_ast::CiString::new("t"),
+                state: SchemaState::PUBLIC,
+                indices: vec![index].into(),
+                ..TableInfo::default()
+            };
+            txn.meta().create_table_or_view(1, &table).unwrap();
+            let mut active = tidb_ddl_systable::ddl_job_table::ActiveDdlJob {
+                job,
+                reorg: true,
+                schema_ids: "1".to_owned(),
+                table_ids: "2".to_owned(),
+                type_: i64::from(ActionType::ACTION_ADD_INDEX.0),
+                processing: true,
+            };
+            let Err(error) = rollingback_add_index(&mut txn, &mut active, 1) else {
+                panic!("{version:?}: the queued job was rolled back instead of cancelled");
+            };
+            assert!(error.to_string().contains("Cancelled DDL job"), "{version:?}: {error}");
+            let updated = txn.meta().table(1, 2).unwrap().unwrap();
+            assert_eq!(updated.indices.len(), 1);
+            let updated_index = updated.indices.iter_deref().next().unwrap();
+            assert_eq!(updated_index.read().id, 3);
+            // A queued job has not created an index. The public index belongs
+            // to an earlier job and must not become a rollback target.
+            assert_eq!(updated_index.read().state, SchemaState::PUBLIC, "{version:?}");
+            assert_eq!(active.job.state, tidb_model::JobState::CANCELLED, "{version:?}");
+            assert_eq!(active.job.schema_state, SchemaState::NONE, "{version:?}");
+        }
+    }
 }

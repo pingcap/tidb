@@ -14,6 +14,9 @@
 
 //! Benchmark translation for `BenchmarkGetCharsetDesc`.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 use std::hint::black_box;
 
 fn main() {

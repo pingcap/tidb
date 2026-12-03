@@ -71,36 +71,7 @@ use tidb_vardef::OomAction;
 
 
 
-/// Why [`StatementMemory::check`] stops a statement: the two outcomes of
-/// Go `SQLKiller.HandleSignal` this layer tells apart.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KillStop {
-    /// `QueryMemoryExceeded`: `exeerrors.ErrMemoryExceedForQuery` (8175)
-    /// for the connection Go's message names (`...try again.[conn=%d]`).
-    MemoryExceedForQuery {
-        /// The killer's connection id.
-        conn_id: u64,
-    },
-    /// Any other pending kill signal, as the error the killer yields.
-    Killed(tidb_mysql::errors::SqlError),
-}
-
-impl KillStop {
-    /// The statement error this stop reports: Go `SQLKiller.HandleSignal`'s
-    /// error, `exeerrors.ErrMemoryExceedForQuery` rendered from the ported
-    /// catalog for a memory kill.
-    #[must_use]
-    pub fn to_mysql_error(self) -> tidb_terror::MysqlError {
-        match self {
-            // Go `sqlkiller`: `exeerrors.ErrMemoryExceedForQuery.GenWithStackByArgs(connID)`.
-            KillStop::MemoryExceedForQuery { conn_id } => tidb_terror::MysqlError::from_terror(
-                &tidb_exeerrors::ERR_MEMORY_EXCEED_FOR_QUERY
-                    .gen_with_stack_by_args(&[conn_id.into()]),
-            ),
-            KillStop::Killed(error) => tidb_terror::MysqlError::from_sql_error(error),
-        }
-    }
-}
+pub use tidb_memory::KillStop;
 
 /// Go `PanicOnExceed` in everything but its panic: it sends
 /// `QueryMemoryExceeded` to a killer, once, and logs the overrun.
@@ -524,20 +495,20 @@ pub struct StatementMemory {
 /// parent, and each Open links its fresh generation to the parent's current
 /// generation. Closing an inner Apply cannot cancel its outer siblings.
 struct CoprocessorScope {
-    current: Mutex<Option<Arc<tidb_txnkv::CancelHandle>>>,
+    current: Mutex<Option<Arc<tidb_kv::CancelHandle>>>,
     parent: Option<Arc<CoprocessorScope>>,
 }
 impl CoprocessorScope {
     /// Go `context.WithCancel`'s parent-child registration.
-    fn new_generation(parent: Option<&Arc<Self>>) -> Arc<tidb_txnkv::CancelHandle> {
-        parent.map_or_else(|| Arc::new(tidb_txnkv::CancelHandle::default()), |parent| {
+    fn new_generation(parent: Option<&Arc<Self>>) -> Arc<tidb_kv::CancelHandle> {
+        parent.map_or_else(|| Arc::new(tidb_kv::CancelHandle::default()), |parent| {
             parent.request_child()
         })
     }
 
     /// Go `executorBuilder.buildApply.constructSerialExec`: without a started parallel owner there is
     /// no WithCancel context, so requests inherit the live parent directly.
-    fn request_child(&self) -> Arc<tidb_txnkv::CancelHandle> {
+    fn request_child(&self) -> Arc<tidb_kv::CancelHandle> {
         if let Some(current) = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
             return current.request_child();
         }
@@ -551,18 +522,6 @@ impl std::fmt::Debug for StatementMemory {
             .debug_struct("StatementMemory")
             .field("bytes_consumed", &self.bytes_consumed())
             .finish_non_exhaustive()
-    }
-}
-
-/// The statement an MPP call runs for: its killer is the call's `ctx`, and
-/// its tracker holds the packets the call buffers.
-impl tidb_txnkv::MppContext for StatementMemory {
-    fn check(&self) -> Result<(), tidb_terror::MysqlError> {
-        StatementMemory::check(self).map_err(KillStop::to_mysql_error)
-    }
-
-    fn consume(&self, bytes: i64) {
-        self.stmt_tracker().consume(bytes);
     }
 }
 
@@ -594,9 +553,9 @@ impl StatementMemory {
     /// Go `context.WithCancel(workerCtx)`: a request-local child.
     /// Closing a response cancels only this child;
     /// closing its Apply owner cancels every outstanding sibling request.
-    pub fn coprocessor_request_cancellation(&self) -> Arc<tidb_txnkv::CancelHandle> {
+    pub fn coprocessor_request_cancellation(&self) -> Arc<tidb_kv::CancelHandle> {
         self.coprocessor_scope.as_ref().map_or_else(
-            || Arc::new(tidb_txnkv::CancelHandle::default()),
+            || Arc::new(tidb_kv::CancelHandle::default()),
             |scope| scope.request_child(),
         )
     }
@@ -779,16 +738,7 @@ impl StatementMemory {
     /// An accounting operator calls this immediately after each `Consume`.
     /// Under `LOG` it can never fail, which is exactly the captured behavior.
     pub fn check(&self) -> Result<(), KillStop> {
-        match self.killer.get_kill_signal() {
-            KillSignal::QueryMemoryExceeded => Err(KillStop::MemoryExceedForQuery {
-                conn_id: self.killer.conn_id.load(SeqCst),
-            }),
-            KillSignal::UnspecifiedKillSignal => Ok(()),
-            _ => self
-                .killer
-                .handle_signal()
-                .map_or(Ok(()), |error| Err(KillStop::Killed(error.to_sql_error()))),
-        }
+        KillStop::from_killer(&self.killer).map_or(Ok(()), Err)
     }
 
 
@@ -894,11 +844,11 @@ impl WriteMemory {
     /// `Close` defers with `0`: what it still holds is released, and its
     /// `MaxConsumed` is kept for EXPLAIN ANALYZE.
     pub fn replace_bytes_used(&self, bytes: i64) {
-        self.tracker.replace_bytes_used(bytes);
+        let _ = self.tracker.replace_bytes_used(bytes);
     }
 
     fn consume(&self, bytes: i64) {
-        self.tracker.consume(bytes);
+        let _ = self.tracker.consume(bytes);
     }
 }
 

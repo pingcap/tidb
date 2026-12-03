@@ -16,6 +16,10 @@
 //! minimal `t[table_id]_[ri]` prefix, which `util/resourcegrouptag` labels
 //! requests by.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 const TABLE_PREFIX: u8 = b't';
 const TABLE_ID_LEN: usize = 8;
 const KIND_PREFIX_LEN: usize = 2;

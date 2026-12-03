@@ -44,9 +44,8 @@ pub struct SampleStream {
 /// Go `pmodel.Matrix`.
 pub type Matrix = Vec<SampleStream>;
 
-/// What Go's `mockMetricsTableData` and `mockMetricsPromData` failpoints read
-/// from the statement's context.
-#[cfg(any(test, feature = "test-util"))]
+/// Go's `__mockMetricsTableData` and `MockMetricsPromDataKey` context values,
+/// which the `mockMetricsTableData` and `mockMetricsPromData` failpoints read.
 pub mod mock {
     use super::{Datum, Matrix};
     use std::collections::HashMap;
@@ -120,9 +119,10 @@ impl MetricRetriever<'_> {
         if self.extractor.skip_request {
             return Ok(Vec::new());
         }
-        #[cfg(any(test, feature = "test-util"))]
-        if let Some(rows) = mock::metrics_table_data(self.table) {
-            return Ok(rows);
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockMetricsTableData").is_some() {
+            if let Some(rows) = mock::metrics_table_data(self.table) {
+                return Ok(rows);
+            }
         }
         let tbl_def = get_metric_table_def(self.table)
             .ok_or_else(|| format!("can not find metric table: {}", self.table))?;
@@ -147,9 +147,8 @@ impl MetricRetriever<'_> {
 
     /// Go `MetricRetriever.queryMetric`.
     fn query_metric(&self, tbl_def: &MetricTableDef, quantile: f64) -> Result<Matrix, QueryError> {
-        #[cfg(any(test, feature = "test-util"))]
-        if let Some(matrix) = mock::metrics_prom_data() {
-            return Ok(matrix);
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockMetricsPromData").is_some() {
+            return Ok(mock::metrics_prom_data().unwrap_or_default());
         }
         // Add retry to avoid network error.
         let mut prometheus_addr = Err(PrometheusAddrError::NotSet);

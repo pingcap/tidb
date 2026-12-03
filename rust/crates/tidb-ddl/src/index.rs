@@ -1,6 +1,38 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ddl/index.go`'s distributed add-index task controls.
 use tidb_model::GoShared;
+
+/// Go `MockDMLExecution`: the hook the `mockDMLExecution` failpoint calls
+/// after a backfill or global-index cleanup batch, test-only.
+pub static MOCK_DML_EXECUTION: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+
+/// An adapter over `inject`: Go `failpoint.Inject("mockDMLExecution", ...)`: `MockDMLExecution` runs
+/// when the failpoint answers true.
+pub(crate) fn inject_mock_dml_execution() {
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockDMLExecution", |value| {
+        if value.as_bool() == Some(true) {
+            if let Some(hook) = MOCK_DML_EXECUTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+                hook();
+            }
+        }
+    });
+}
+
+/// Go `MockDMLExecutionMerging`: the hook the `mockDMLExecutionMerging`
+/// failpoint calls after a temp-index merge batch, test-only.
+pub static MOCK_DML_EXECUTION_MERGING: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+
+/// Go `failpoint.Inject("mockDMLExecutionMerging", ...)`:
+/// `MockDMLExecutionMerging` runs when the failpoint answers true.
+pub(crate) fn inject_mock_dml_execution_merging() {
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockDMLExecutionMerging", |value| {
+        if value.as_bool() == Some(true) {
+            if let Some(hook) = MOCK_DML_EXECUTION_MERGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+                hook();
+            }
+        }
+    });
+}
 use tidb_model::job::{JOB_PAUSE_REASON_KV_DISK_FULL, JOB_RESUME_REASON_KV_DISK_FULL};
 use tidb_model::{AdminCommandOperator, Job, JobState};
 
@@ -198,7 +230,7 @@ pub fn modify_task_param_loop(
 /// `information_schema.tables`, else [`estimate_row_size_from_region`]; 0
 /// (logged) when neither answers.
 pub fn estimate_table_row_size<S: tikv_client::PdClient>(
-    store: &tidb_txnkv::driver::tikv_store::TikvStore<S>,
+    store: &tidb_kv::driver::tikv_store::TikvStore<S>,
     exec: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     table_id: i64,
 ) -> i64 {
@@ -239,7 +271,7 @@ pub fn estimate_table_row_size<S: tikv_client::PdClient>(
 /// Go `estimateRowSizeFromRegion`: PD's approximate size per key of the
 /// table's second record region (the first and last may hold neighbours).
 fn estimate_row_size_from_region<S: tikv_client::PdClient>(
-    store: &tidb_txnkv::driver::tikv_store::TikvStore<S>,
+    store: &tidb_kv::driver::tikv_store::TikvStore<S>,
     table_id: i64,
 ) -> Result<i64, String> {
     let pd_cli = store
@@ -515,6 +547,14 @@ pub(crate) fn is_retryable_error(
     while let Some(source) = cause.source() {
         cause = source;
     }
+    // Transient PD TSO stream errors.
+    if let Some(error) = cause.downcast_ref::<tikv_client::pd_errs::PdError>() {
+        if error.definition() == tikv_client::pd_errs::ERR_CLIENT_CREATE_TSO_STREAM
+            || error.definition() == tikv_client::pd_errs::ERR_CLIENT_TSO_STREAM_CLOSED
+        {
+            return true;
+        }
+    }
     if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
         return tidb_dbterror::REORG_RETRYABLE_ERR_CODES
             .contains(&tidb_terror::MysqlError::from_terror(error).code);
@@ -582,5 +622,41 @@ impl TaskKeyBuilder {
             labels.push("merge".to_owned());
         }
         labels.join("/")
+    }
+}
+
+#[cfg(test)]
+mod pd_retry_tests {
+    /// An error that annotates another, as Go `errors.Annotate` does.
+    #[derive(Debug)]
+    struct Wrapped(tikv_client::pd_errs::PdError);
+
+    impl std::fmt::Display for Wrapped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "wrapped: {}", self.0)
+        }
+    }
+
+    impl std::error::Error for Wrapped {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    /// Go `TestIsRetryableError`'s PD rows (08e20a9ea20): transient TSO
+    /// stream errors are retryable during reorg, wrapped or not; an
+    /// unrelated PD error is not made retryable.
+    #[test]
+    fn test_pd_tso_stream_errors_are_retryable() {
+        use tikv_client::pd_errs;
+        for error in [
+            pd_errs::client_create_tso_stream(pd_errs::RETRY_TIMEOUT_ERR),
+            pd_errs::ERR_CLIENT_TSO_STREAM_CLOSED.error(),
+        ] {
+            assert!(super::is_retryable_error(&error, false), "{error}");
+            assert!(super::is_retryable_error(&Wrapped(error.clone()), false), "{error}");
+        }
+        let unrelated = pd_errs::ERR_CLIENT_PROTO_UNMARSHAL.error();
+        assert!(!super::is_retryable_error(&unrelated, false), "{unrelated}");
     }
 }

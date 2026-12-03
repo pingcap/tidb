@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use tidb_txnkv::{BatchGetError, BatchGetOptions, BatchGetter, Getter, Key, ValueEntry};
+use tidb_kv::{BatchGetError, BatchGetOptions, BatchGetter, Getter, Key, ValueEntry};
 
 /// Batch-capable transaction buffer surface.
 ///

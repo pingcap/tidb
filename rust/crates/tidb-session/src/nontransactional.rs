@@ -64,7 +64,7 @@ impl Job {
             "job id: {}, estimated size: {}, sql: {}",
             self.job_id,
             self.job_size,
-            tidb_redact::string(redact, &self.sql)
+            tidb_redact::string_cow(redact, self.sql.as_str())
         )
     }
 }
@@ -164,6 +164,8 @@ pub struct NonTransactionalDml {
     stmt: BatchDmlStmt,
     read_staleness: Option<String>,
     shard_select_overrides: Option<(Option<String>, Option<String>)>,
+    /// Go `SessionVars.InNonTransactionalDML` before the statement.
+    in_non_transactional_dml: bool,
     phase: NonTransactionalPhase,
 }
 
@@ -249,9 +251,13 @@ impl Session {
         // NT-DML is a write operation and should not be affected by
         // read_staleness, which is supposed to affect only SELECT.
         let read_staleness = self.override_system_var("tidb_read_staleness", "0");
+        // Go `HandleNonTransactionalDML`: the statement and its internal
+        // statements are non-transactional DML.
+        let in_non_transactional_dml = std::mem::replace(&mut self.vars.in_non_transactional_dml, true);
         NonTransactionalDml {
             stmt: stmt.clone(),
             read_staleness,
+            in_non_transactional_dml,
             shard_select_overrides: None,
             phase: NonTransactionalPhase::Start,
         }
@@ -261,6 +267,7 @@ impl Session {
     pub fn finish_non_transactional_dml(&mut self, mut dml: NonTransactionalDml) {
         self.restore_shard_select_overrides(&mut dml);
         self.restore_system_var("tidb_read_staleness", dml.read_staleness);
+        self.vars.in_non_transactional_dml = dml.in_non_transactional_dml;
     }
 
     /// Advances the statement by the outcome of the last step.
@@ -282,14 +289,41 @@ impl Session {
                 },
                 NonTransactionalInput::ShardRows(rows),
             ) => {
-                self.restore_shard_select_overrides(dml);
-                let jobs =
-                    build_shard_jobs(&dml.stmt, rows?, shard_column_info.as_ref(), max_chunk_size)?;
+                // Go `buildShardJobs` restores `SelectLimit` right after the
+                // shard SELECT, and `MaxExecutionTime` only when it returns.
+                let max_execution_time = match dml.shard_select_overrides.take() {
+                    Some((select_limit, max_execution_time)) => {
+                        self.restore_system_var("sql_select_limit", select_limit);
+                        Some(max_execution_time)
+                    }
+                    None => None,
+                };
+                let mut jobs = rows.and_then(|rows| {
+                    build_shard_jobs(&dml.stmt, rows, shard_column_info.as_ref(), max_chunk_size)
+                });
+                if jobs.is_ok() {
+                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/CheckMaxExecutionTime", |value| {
+                        if value.bool() && self.vars.max_execution_time() > 0 {
+                            jobs = Err(plain_error("injected max execution time exceeded error"));
+                        }
+                    });
+                }
+                if let Some(max_execution_time) = max_execution_time {
+                    self.restore_system_var("max_execution_time", max_execution_time);
+                }
+                let jobs = jobs?;
                 let run = self.prepare_non_transactional_jobs(jobs, &dml.stmt, &table_name)?;
                 self.advance_non_transactional_jobs(dml, run)
             }
             (NonTransactionalPhase::Jobs(mut run), NonTransactionalInput::JobDone(outcome)) => {
                 let index = run.next;
+                // collect errors
+                let mut outcome = outcome;
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/batchDMLError", |value| {
+                    if value.bool() {
+                        outcome = Err(plain_error("injected batch(non-transactional) DML error"));
+                    }
+                });
                 if let Err(error) = outcome {
                     run.jobs[index].err = Some(error);
                 }
@@ -462,6 +496,12 @@ impl Session {
         {
             return Err(plain_error(
                 "can't do non-transactional DML when tidb_snapshot is set",
+            ));
+        }
+        if self.vars.txn_read_ts() != 0 {
+            // Preserve the pending read timestamp for the next statement.
+            return Err(plain_error(
+                "can't do non-transactional DML when tx_read_ts is set",
             ));
         }
 

@@ -14,15 +14,13 @@
 
 //! Shared outgoing TiDB memory-table/KILL requests (Go store/copr and executor).
 
-use prost::Message;
+use prost::{bytes::Bytes, Message};
 use std::{sync::Arc, time::Duration};
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_domain_serverinfo::serverinfo::ServerInfo;
 use crate::{DriverError, MysqlError, StmtContext};
-use tidb_distsql::remote_scan::PushdownScanColumn;
 use tidb_proto::{coprocessor, tipb};
-use tidb_txnkv::driver::tikv_store::TikvStore;
-use tidb_txnkv::rpc::UnaryCancellation;
+use tidb_kv::driver::tikv_store::TikvStore;
 
 /// Go copr's `SendReqCtx` to a TiDB address (`buildTiDBMemCopTasks`' tasks):
 /// the store's TiKV client, outside region routing.
@@ -35,8 +33,8 @@ trait PeerSender: Send + Sync {
         address: &str,
         request: coprocessor::Request,
         timeout: Duration,
-        cancel: &UnaryCancellation,
-        kv_context: &tidb_txnkv::StatementKvContext,
+        cancel: &tidb_gocontext::Context,
+        kv_context: &tidb_kv::StatementKvContext,
         stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
     ) -> Result<coprocessor::Response, tikv_client::Error>;
 }
@@ -47,8 +45,8 @@ impl<S: tikv_client::PdClient> PeerSender for TikvStore<S> {
         address: &str,
         mut request: coprocessor::Request,
         timeout: Duration,
-        cancel: &UnaryCancellation,
-        kv_context: &tidb_txnkv::StatementKvContext,
+        cancel: &tidb_gocontext::Context,
+        kv_context: &tidb_kv::StatementKvContext,
         stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
     ) -> Result<coprocessor::Response, tikv_client::Error> {
         self.block_on(async {
@@ -68,11 +66,8 @@ impl<S: tikv_client::PdClient> PeerSender for TikvStore<S> {
             let response = loop {
                 tokio::select! {
                     response = &mut send => break response,
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                        if cancel.is_cancelled() {
-                            break Err(tikv_client::Error::ContextCanceled);
-                        }
-                    }
+                    // Go `case <-ctx.Done()`.
+                    () = cancel.done_async() => break Err(tikv_client::Error::ContextCanceled),
                 }
             }?;
             response
@@ -157,8 +152,13 @@ impl ClusterPeerClient {
         // Go consumes the raw response once; successful SelectResponse warnings
         // (including unavailable peers) are not interpreted by killRemoteConn.
         self.with_cancellation(ctx, |cancel| {
-            for address in peer_addresses(servers, Some(id.server_id)) {
-                let _ = self.send(&address, &dag, &[], cancel)?;
+            let addresses = peer_addresses(servers, Some(id.server_id));
+            if addresses.is_empty() {
+                return Ok(());
+            }
+            let data = Bytes::from(dag.encode_to_vec());
+            for address in addresses {
+                let _ = self.send(&address, &data, &[], cancel)?;
             }
             Ok(())
         })
@@ -221,13 +221,13 @@ impl ClusterPeerClient {
         let columns_pb = selected
             .iter()
             .map(|(offset, field_type)| {
-                crate::cop_reader::column_to_proto(&PushdownScanColumn {
-                    id: (*offset + 1) as i64,
-                    field_type: (*field_type).clone(),
-                    is_handle: false,
-                    origin_default: None,
-                })
-                .map(|column| crate::dag_request::column_to_pb(&column))
+                crate::cop_reader::column_parts_to_proto(
+                    (*offset + 1) as i64,
+                    field_type,
+                    false,
+                    None,
+                )
+                .map(crate::dag_request::column_into_pb)
                 .ok_or_else(|| "unsupported cluster memory-table column".to_owned())
             })
             .collect::<Result<Vec<_>, _>>()
@@ -308,13 +308,19 @@ impl ClusterPeerClient {
     ) -> Result<PeerRows, DriverError> {
         self.with_cancellation(ctx, |cancel| {
             let mut result = PeerRows::default();
-            for batch in peer_addresses(servers, None).chunks(concurrency.max(1)) {
+            let addresses = peer_addresses(servers, None);
+            if addresses.is_empty() {
+                return Ok(result);
+            }
+            let data = Bytes::from(dag.encode_to_vec());
+            for batch in addresses.chunks(concurrency.max(1)) {
                 let responses = std::thread::scope(|scope| {
                     let handles: Vec<_> = batch
                         .iter()
                         .map(|address| {
+                            let data = &data;
                             scope.spawn(tidb_cpuprofile::labels::inherit(move || {
-                                self.send(address, dag, ranges, cancel)
+                                self.send(address, data, ranges, cancel)
                             }))
                         })
                         .collect();
@@ -356,14 +362,14 @@ impl ClusterPeerClient {
     fn send(
         &self,
         address: &str,
-        dag: &tipb::DagRequest,
+        data: &Bytes,
         ranges: &[coprocessor::KeyRange],
-        cancel: &UnaryCancellation,
+        cancel: &tidb_gocontext::Context,
     ) -> Result<coprocessor::Response, String> {
         let request = coprocessor::Request {
             tp: 103,
             start_ts: u64::MAX,
-            data: dag.encode_to_vec(),
+            data: data.clone(),
             ranges: ranges.to_vec(),
             ..Default::default()
         };
@@ -375,10 +381,10 @@ impl ClusterPeerClient {
             request,
             Duration::from_nanos(timeout.max(1) as u64),
             cancel,
-            &tidb_txnkv::StatementKvContext::default(),
+            &tidb_kv::StatementKvContext::default(),
             None,
         );
-        if cancel.is_cancelled() {
+        if cancel.err().is_some() {
             return Err("Query execution was interrupted".into());
         }
         let response = match response {
@@ -425,9 +431,9 @@ impl ClusterPeerClient {
     fn with_cancellation<T, E>(
         &self,
         ctx: &StmtContext,
-        run: impl FnOnce(&UnaryCancellation) -> Result<T, E>,
+        run: impl FnOnce(&tidb_gocontext::Context) -> Result<T, E>,
     ) -> Result<T, E> {
-        let cancel = UnaryCancellation::new();
+        let (call, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let killer = Arc::clone(ctx.statement_memory().sql_killer());
         let killed = killer.get_kill_event_chan();
         let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(0);
@@ -442,7 +448,7 @@ impl ClusterPeerClient {
             if killer.get_kill_signal() != tidb_sqlkiller::KillSignal::UnspecifiedKillSignal {
                 cancel.cancel();
             }
-            let result = run(cancel);
+            let result = run(&call);
             drop(done_tx);
             result
         })
@@ -474,10 +480,10 @@ impl std::fmt::Debug for TiDbMemCopClient {
     }
 }
 
-impl tidb_txnkv::Client for TiDbMemCopClient {
-    fn send(&self, request: &tidb_txnkv::TransportRequest) -> Box<dyn tidb_txnkv::Response + Send> {
+impl tidb_kv::Client for TiDbMemCopClient {
+    fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         // Go `Send` answers every failure as a response (`copErrorResponse`).
-        (|| -> Result<Box<dyn tidb_txnkv::Response + Send>, String> {
+        (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         let servers = (self.servers)()?;
         let metadata = request.metadata();
         // Go `buildTiDBMemCopTasks`.
@@ -517,7 +523,7 @@ impl tidb_txnkv::Client for TiDbMemCopClient {
             context: Some(context),
             tp: metadata.request_type.raw(),
             start_ts: metadata.start_ts,
-            data: metadata.data.clone().unwrap_or_default().into(),
+            data: metadata.data.clone().unwrap_or_default(),
             ranges: metadata
                 .key_ranges
                 .as_ref()
@@ -541,18 +547,18 @@ impl tidb_txnkv::Client for TiDbMemCopClient {
             kv_context: request.kv_context(),
             cancellation: request
                 .request_cancellation()
-                .map(|handle| handle.unary_cancellation())
+                .map(|handle| handle.context())
                 .unwrap_or_default(),
             concurrency,
             mem_tracker: metadata.mem_tracker.clone(),
             results: None,
         }))
     })()
-        .unwrap_or_else(|error| tidb_txnkv::CopErrorResponse::boxed(tidb_txnkv::QueryResponseError::Source(error)))
+        .unwrap_or_else(|error| tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error)))
     }
 
     fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
-        tidb_txnkv::RequestTypeSupportedChecker.is_request_type_supported(request_type, sub_type)
+        tidb_kv::RequestTypeSupportedChecker.is_request_type_supported(request_type, sub_type)
     }
 }
 
@@ -562,15 +568,15 @@ pub struct TiDbMemCopResponse {
     sender: Arc<dyn PeerSender>,
     tasks: Vec<String>,
     request: coprocessor::Request,
-    kv_context: tidb_txnkv::StatementKvContext,
-    cancellation: UnaryCancellation,
+    kv_context: tidb_kv::StatementKvContext,
+    cancellation: tidb_gocontext::Context,
     concurrency: usize,
     /// Go `copIterator.memTracker` (the request's `MemTracker`).
     mem_tracker: Option<Arc<tidb_memory::Tracker>>,
     /// The tasks' results once the workers ran them (Go's response channel).
     results: Option<
         std::collections::VecDeque<
-            Result<(tidb_txnkv::QueryResultSubset, i64), tidb_txnkv::QueryResponseError>,
+            Result<(tidb_kv::QueryResultSubset, i64), tidb_kv::QueryResponseError>,
         >,
     >,
 }
@@ -581,9 +587,9 @@ impl TiDbMemCopResponse {
     fn handle_task_once(
         &self,
         address: &str,
-    ) -> Result<(tidb_txnkv::QueryResultSubset, i64), tidb_txnkv::QueryResponseError> {
+    ) -> Result<(tidb_kv::QueryResultSubset, i64), tidb_kv::QueryResponseError> {
         // Go's `errors.Errorf`, an unknown (1105) error on the requester.
-        let failed = |message: String| tidb_txnkv::QueryResponseError::Sql { code: 1105, message };
+        let failed = |message: String| tidb_kv::QueryResponseError::Sql { code: 1105, message };
         let timeout = tidb_config::config_tree::config::get_global_config()
             .tikv_client
             .copr_req_timeout;
@@ -597,8 +603,8 @@ impl TiDbMemCopResponse {
             &self.kv_context,
             Some(Arc::clone(&req_stats)),
         );
-        if self.cancellation.is_cancelled() {
-            return Err(tidb_txnkv::QueryResponseError::Cancelled);
+        if self.cancellation.err().is_some() {
+            return Err(tidb_kv::QueryResponseError::Cancelled);
         }
         let response = match response {
             Ok(response) => response,
@@ -621,13 +627,13 @@ impl TiDbMemCopResponse {
             return Err(failed(format!("other error: {}", response.other_error)));
         }
         Ok((
-            tidb_txnkv::QueryResultSubset {
+            tidb_kv::QueryResultSubset {
                 data: response.data.into(),
-                runtime: Some(tidb_txnkv::ResponseRuntimeStats {
+                runtime: Some(tidb_kv::ResponseRuntimeStats {
                     callee_address: address.to_owned(),
                     request_rpc_stats_present: req_stats.rpc_type_count() > 0,
                     resp_time: cost_time,
-                    req_stats: Some(tidb_txnkv::RequestStatsSample(req_stats)),
+                    req_stats: Some(tidb_kv::RequestStatsSample(req_stats)),
                     ..Default::default()
                 }),
             },
@@ -639,7 +645,7 @@ impl TiDbMemCopResponse {
 /// Go `copIteratorWorker.handleTiDBSendReqErr`: a TiDB that cannot be
 /// reached answers a warning, with empty runtime statistics, and its
 /// `copResponse.MemSize`.
-fn handle_tidb_send_req_err(error: &tikv_client::Error, address: &str) -> (tidb_txnkv::QueryResultSubset, i64) {
+fn handle_tidb_send_req_err(error: &tikv_client::Error, address: &str) -> (tidb_kv::QueryResultSubset, i64) {
     // `errors.Cause`: the connection annotation is not the kind.
     let (code, message) = if matches!(
         error.cause(),
@@ -663,7 +669,7 @@ fn handle_tidb_send_req_err(error: &tikv_client::Error, address: &str) -> (tidb_
     };
     let mem_size = tidb_copr::cop_paging::cop_response_mem_size(&response, 0, true);
     (
-        tidb_txnkv::QueryResultSubset {
+        tidb_kv::QueryResultSubset {
             data: response.data.into(),
             runtime: None,
         },
@@ -671,8 +677,8 @@ fn handle_tidb_send_req_err(error: &tikv_client::Error, address: &str) -> (tidb_
     )
 }
 
-impl tidb_txnkv::Response for TiDbMemCopResponse {
-    fn next(&mut self) -> Result<Option<tidb_txnkv::QueryResultSubset>, tidb_txnkv::QueryResponseError> {
+impl tidb_kv::Response for TiDbMemCopResponse {
+    fn next(&mut self) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {
         if self.results.is_none() {
             // Go `copIterator.open`'s workers, `concurrency` at a time.
             let this = &*self;
@@ -691,7 +697,7 @@ impl tidb_txnkv::Response for TiDbMemCopResponse {
                         .into_iter()
                         .map(|worker| {
                             worker.join().unwrap_or_else(|_| {
-                                Err(tidb_txnkv::QueryResponseError::Source(
+                                Err(tidb_kv::QueryResponseError::Source(
                                     "cluster peer worker panicked".to_owned(),
                                 ))
                             })
@@ -701,51 +707,51 @@ impl tidb_txnkv::Response for TiDbMemCopResponse {
                 // Go `checkRespOOM`, as each worker's response arrives.
                 for answer in answers.iter().flatten() {
                     if let Some(tracker) = &self.mem_tracker {
-                        tracker.consume(answer.1);
+                        let _ = tracker.consume(answer.1);
                     }
                 }
                 results.extend(answers);
             }
             self.results = Some(results);
         }
-        if self.cancellation.is_cancelled() {
-            return Err(tidb_txnkv::QueryResponseError::Cancelled);
+        if self.cancellation.err().is_some() {
+            return Err(tidb_kv::QueryResponseError::Cancelled);
         }
         match self.results.as_mut().and_then(std::collections::VecDeque::pop_front) {
             None => Ok(None),
             // Go `copIterator.Next`'s `memTrackerConsumeResp`.
             Some(Ok((subset, mem_size))) => {
                 if let Some(tracker) = &self.mem_tracker {
-                    tracker.consume(-mem_size);
+                    let _ = tracker.consume(-mem_size);
                 }
                 Ok(Some(subset))
             }
             Some(Err(error)) => {
-                let _ = tidb_txnkv::Response::close(self);
+                let _ = tidb_kv::Response::close(self);
                 Err(error)
             }
         }
     }
 
-    fn close(&mut self) -> Result<(), tidb_txnkv::QueryResponseError> {
+    fn close(&mut self) -> Result<(), tidb_kv::QueryResponseError> {
         // The responses never taken leave the tracker with the iterator.
         for (_, mem_size) in self.results.take().into_iter().flatten().flatten() {
             if let Some(tracker) = &self.mem_tracker {
-                tracker.consume(-mem_size);
+                let _ = tracker.consume(-mem_size);
             }
         }
         self.results = Some(std::collections::VecDeque::new());
         Ok(())
     }
 
-    fn cop_info(&self) -> Option<tidb_txnkv::CopInfo> {
+    fn cop_info(&self) -> Option<tidb_kv::CopInfo> {
         // Go `BuildCopIterator` times only `buildCopTasks`; the TiDB tasks
         // leave `buildTaskElapsed` zero.
-        Some(tidb_txnkv::CopInfo {
+        Some(tidb_kv::CopInfo {
             concurrency: self.concurrency,
             extra_concurrency: 0,
             build_task_elapsed: Duration::ZERO,
-            ..tidb_txnkv::CopInfo::default()
+            ..tidb_kv::CopInfo::default()
         })
     }
 }

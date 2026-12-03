@@ -53,7 +53,7 @@
 //! * [`tidb_store_driver_txn::union_iter::UnionIter`] IS Go
 //!   `pkg/store/driver/txn.NewUnionIter`, including its own tombstone
 //!   skipping and its dirty-wins-on-equal-key rule.
-//! * [`tidb_txnkv::iteration::KvIterator`] is Go `kv.Iterator`; [`ScanIter`]
+//! * [`tidb_kv::iteration::KvIterator`] is Go `kv.Iterator`; [`ScanIter`]
 //!   is only its object-safe form (one fixed error type) so a range cursor
 //!   can be boxed.
 //! * [`MemTableDecoder`] is Go `memTableReader.decodeRecordKeyValue`
@@ -61,7 +61,7 @@
 //!   scan's columns: a new-format value through `rowcodec.BytesDecoder`
 //!   ([`tidb_rowcodec::decode_row_to_old_bytes`]), a legacy one through
 //!   `CutRowNew` with the handle and NULL columns filled.
-//! * [`tidb_tablecodec::decode_index_kv`] is Go `tablecodec.DecodeIndexKVEx`;
+//! * [`tidb_tablecodec::decode_index_kv_refs`] is Go `tablecodec.DecodeIndexKVEx`;
 //!   [`tidb_tablecodec::decode_index_handle`] is `tablecodec.DecodeIndexHandle`;
 //!   [`tidb_tablecodec::split_index_value`] is `tablecodec.SplitIndexValue`.
 //! * [`tidb_executor_internal_exec::predicate_pushdown::ScanFilterProbe`] is Go
@@ -114,12 +114,13 @@
 //!   `memIndexMergeReader.getMemRowsHandle` (:1146) return an error in Go;
 //!   they are the same error here.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_store_driver_txn::union_iter::UnionIter;
-use tidb_txnkv::{Handle as KvHandle, Key, KvIterator};
+use tidb_kv::{Handle as KvHandle, Key, KvIterator};
 
 use tidb_driver_error::ExecError;
 use tidb_table::tables::TableHandle;
@@ -149,7 +150,7 @@ impl From<ExecError> for MemReaderError {
 
 /// Go `kv.Iterator`, in the object-safe form a boxed range cursor needs.
 ///
-/// [`tidb_txnkv::iteration::KvIterator`] has an associated error type, so a
+/// [`tidb_kv::iteration::KvIterator`] has an associated error type, so a
 /// `dyn KvIterator` cannot be unified across sources. This trait fixes the
 /// error to [`MemReaderError`] and is otherwise the same contract; the blanket
 /// [`KvIterator`] impl below is what lets a `Box<dyn ScanIter>` be fed
@@ -194,7 +195,7 @@ impl KvIterator for Box<dyn ScanIter> {
 /// A cursor over an already materialized entry list.
 ///
 /// Go's buffer iterators are views over a live rbtree; a snapshot copy is what
-/// [`tidb_txnkv::mem_storage::MemIterator`] does too, and it is the shape a
+/// [`tidb_kv::mem_storage::MemIterator`] does too, and it is the shape a
 /// [`MemBufferSource`] implementation can always produce.
 pub struct VecScanIter {
     entries: Vec<(Key, Vec<u8>)>,
@@ -647,7 +648,8 @@ impl MemTableDecoder {
         tidb_codec::encode_value_in_timezone(&self.zone, &[datum]).map_err(|error| format!("{error:?}"))
     }
 
-    /// Go `tablecodec.DecodeRowKey`.
+    /// An adapter over `decode_row_key`: the row key's handle as a table
+    /// handle.
     fn record_handle(key: &[u8]) -> Result<TableHandle, MemReaderError> {
         match tidb_tablecodec::table_key::decode_row_key(key)
             .map_err(|error| MemReaderError::Decode(format!("{error:?}")))?
@@ -660,29 +662,37 @@ impl MemTableDecoder {
 
     /// Go `decodeRecordKeyValue` (:475) and `decodeRowData` (:484).
     fn decode_record(&self, key: &[u8], value: &[u8]) -> Result<(TableHandle, Vec<Datum>), MemReaderError> {
-        let decode = |error: String| MemReaderError::Decode(error);
         let handle = Self::record_handle(key)?;
-        let values = self.get_row_data(&handle, value)?;
-        let row = self
-            .columns
+        let row = self.decode_row_data(&handle, value)?;
+        Ok((handle, row))
+    }
+
+    fn decode_columns<'a>(
+        &self,
+        bytes_at: impl Fn(usize) -> &'a [u8],
+    ) -> Result<Vec<Datum>, MemReaderError> {
+        self.columns
             .iter()
             .enumerate()
             .map(|(i, col)| {
-                tidb_tablecodec::decode_column_value(&values[i], &col.read().field_type, Some(&self.zone))
-                    .map_err(|error| decode(format!("{error:?}")))
+                tidb_tablecodec::decode_column_value(
+                    bytes_at(i),
+                    &col.read().field_type,
+                    Some(&self.zone),
+                )
+                .map_err(|error| MemReaderError::Decode(format!("{error:?}")))
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((handle, row))
+            .collect()
     }
 
     /// Go `getRowData` (:501): a new-format row through the bytes decoder,
     /// an old one through `CutRowNew` with its handle and NULL columns
     /// filled.
-    fn get_row_data(&self, handle: &TableHandle, value: &[u8]) -> Result<Vec<Vec<u8>>, MemReaderError> {
+    fn decode_row_data(&self, handle: &TableHandle, value: &[u8]) -> Result<Vec<Datum>, MemReaderError> {
         let decode = |error: String| MemReaderError::Decode(error);
         let common = match handle {
             TableHandle::Common(encoded) => Some(
-                tidb_txnkv::CommonHandle::new(encoded.clone()).map_err(|error| decode(format!("{error:?}")))?,
+                tidb_kv::CommonHandle::new(encoded.clone()).map_err(|error| decode(format!("{error:?}")))?,
             ),
             TableHandle::Int(_) => None,
         };
@@ -697,7 +707,7 @@ impl MemTableDecoder {
                 (TableHandle::Common(_), None) => unreachable!("a common handle is decoded above"),
             };
             let def_val = |i: usize| self.def_val(i);
-            return tidb_rowcodec::decode_row_to_old_bytes(
+            let columns = tidb_rowcodec::decode_row_to_old_bytes(
                 value,
                 &self.rd_columns,
                 &self.col_ids,
@@ -706,11 +716,16 @@ impl MemTableDecoder {
                 &[],
                 Some(&def_val),
             )
-            .map_err(|error| decode(format!("{error:?}")));
-        }
-        let cut = tidb_tablecodec::cut_table_row(value, &self.col_ids)
             .map_err(|error| decode(format!("{error:?}")))?;
-        let mut values: Vec<Option<Vec<u8>>> = if cut.is_empty() { vec![None; self.col_ids.len()] } else { cut };
+            return self.decode_columns(|i| &columns[i]);
+        }
+        let cut = tidb_tablecodec::cut_table_row_refs(value, &self.col_ids)
+            .map_err(|error| decode(format!("{error:?}")))?;
+        let mut values: Vec<Option<Cow<'_, [u8]>>> = if cut.is_empty() {
+            vec![None; self.col_ids.len()]
+        } else {
+            cut.into_iter().map(|value| value.map(Cow::Borrowed)).collect()
+        };
         // Fill the handle and null columns.
         for col in &self.columns {
             let col = col.read();
@@ -722,7 +737,7 @@ impl MemTableDecoder {
                         // column: a prefixed clustered index stores part of
                         // it in the handle.
                         if *col_id == col.id && !col.field_type.need_restored_data() && values[offset].is_none() {
-                            values[offset] = common.encoded_column(i).map(<[u8]>::to_vec);
+                            values[offset] = common.encoded_column(i).map(Cow::Borrowed);
                             break;
                         }
                     }
@@ -738,19 +753,19 @@ impl MemTableDecoder {
                 } else {
                     Datum::Int(*value)
                 };
-                values[offset] = Some(
+                values[offset] = Some(Cow::Owned(
                     tidb_codec::encode_value_in_timezone(&self.zone, &[datum])
                         .map_err(|error| decode(format!("{error:?}")))?,
-                );
+                ));
                 continue;
             }
             if values[offset].is_some() {
                 continue;
             }
             // No need to fill the default value.
-            values[offset] = Some(vec![tidb_codec::NIL_FLAG]);
+            values[offset] = Some(Cow::Borrowed(&[tidb_codec::NIL_FLAG]));
         }
-        Ok(values.into_iter().map(Option::unwrap_or_default).collect())
+        self.decode_columns(|i| values[i].as_deref().unwrap_or_default())
     }
 }
 
@@ -1079,7 +1094,7 @@ impl MemIndexReader {
         } else {
             tidb_tablecodec::HandleStatus::Default
         };
-        let values = tidb_tablecodec::decode_index_kv(
+        let values = tidb_tablecodec::decode_index_kv_refs(
             self.meta.use_new_collation,
             key,
             value,
@@ -1524,7 +1539,7 @@ fn decode_table_id(key: &[u8]) -> Result<i64, MemReaderError> {
     Ok(table_id)
 }
 
-/// Bridges [`tidb_txnkv::Handle`] (what tablecodec decodes) to this crate's
+/// Bridges [`tidb_kv::Handle`] (what tablecodec decodes) to this crate's
 /// [`TableHandle`] plus Go's `kv.PartitionHandle` partition id.
 fn convert_handle(handle: &KvHandle) -> Result<MemHandle, MemReaderError> {
     match handle {
@@ -1550,6 +1565,41 @@ fn key_bytes(key: &Key) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_record_decoding_keeps_wide_bytes_and_fills_missing_columns() {
+        use tidb_datatype::{FieldType, FieldTypeCode};
+        use tidb_model::{column::{ColumnInfo, EXTRA_HANDLE_ID}, go_runtime::GoShared, TableInfo};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+
+        let columns = [
+            (7, FieldTypeCode::Blob),
+            (9, FieldTypeCode::LongLong),
+            (EXTRA_HANDLE_ID, FieldTypeCode::LongLong),
+        ]
+        .map(|(id, code)| GoShared::new(ColumnInfo {
+            id,
+            field_type: FieldType::new(code),
+            ..Default::default()
+        }));
+        let zone = tidb_datatype::SessionTimeZone::utc();
+        let decoder = MemTableDecoder::new(&TableInfo::default(), &columns, zone.clone());
+        let key = encode_row_key_with_handle(5, &RecordHandle::Int(17));
+        let value = Datum::Bytes(vec![0xff; 65_536]);
+        let encoded = tidb_tablecodec::encode_old_table_row(
+            Some(&zone),
+            std::slice::from_ref(&value),
+            &[7],
+        )
+        .unwrap();
+        let (handle, decoded) = decoder.decode_record(&key, &encoded).unwrap();
+        assert_eq!(handle, TableHandle::Int(17));
+        assert_eq!(decoded[0].go_bytes(), value.go_bytes());
+        assert_eq!(&decoded[1..], &[Datum::Null, Datum::Int(17)]);
+
+        let (_, empty) = decoder.decode_record(&key, &[tidb_codec::NIL_FLAG]).unwrap();
+        assert_eq!(empty, [Datum::Null, Datum::Null, Datum::Int(17)]);
+    }
 
     /// A [`MemBufferSource`] over a sorted map, with an optional second source
     /// standing in for Go's `cacheTable`/`TemporaryTableData`.

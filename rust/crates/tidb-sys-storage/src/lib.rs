@@ -20,6 +20,10 @@
 //! volume-wide free count, this honors per-user disk quotas. Go's remaining
 //! build variant does not query the OS and returns `math.MaxInt64`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::io;
 use std::path::Path;
 

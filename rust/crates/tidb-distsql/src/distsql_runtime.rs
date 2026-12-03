@@ -107,7 +107,7 @@ impl SelectResultMetadata {
     }
 }
 
-use tidb_txnkv::LimiterWaitStats;
+use tidb_kv::LimiterWaitStats;
 
 /// The bounded runtime statistics updated while consuming select responses.
 ///

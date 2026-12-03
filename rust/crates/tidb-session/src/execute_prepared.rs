@@ -80,6 +80,7 @@ impl Session {
             .ok_or(DriverError::from(
                 tidb_plannererrors::ERR_STMT_NOT_FOUND.gen_with_stack_by_args(&[]),
             ))?;
+        self.set_executing_snapshot_ts_evaluator(prepared.snapshot_ts_evaluator);
         // Go `planCachePreprocess` step 1, before any value is evaluated.
         if using.len() != prepared.param_count {
             return Err(DriverError::from(
@@ -142,7 +143,10 @@ impl Session {
             .is_ok()
             .then(|| self.prepared_plan_cache_refusal(&prepared.statement, &effective_statement))
             .flatten();
+        // A stale read plans afresh, as every other stale read here does
+        // (`prepared_plan_cache_environment`).
         if prepared.cacheable.is_ok()
+            && prepared.snapshot_ts_evaluator.is_none()
             && self.prepared_plan_cache_allowed_for_statement(&effective_statement)
         {
             let cached = match prepared.select_plan.as_ref() {

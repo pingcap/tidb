@@ -14,6 +14,10 @@
 
 //! Target database metadata from Go `pkg/lightning/importdef`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 

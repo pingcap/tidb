@@ -95,7 +95,8 @@ impl RealClusterAccountWriter {
         }
     }
 
-    /// Go `Domain.ServerID`, read as each privilege event is sent.
+    /// Sets the reader of the domain's server id (Go `Domain.ServerID`),
+    /// read as each privilege event is sent.
     #[must_use]
     pub fn with_server_id(mut self, server_id: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.server_id = server_id;

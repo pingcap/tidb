@@ -40,6 +40,10 @@
 //! assert!(!raw_key.is_empty());
 //! ```
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod meta_errors;
 pub mod element;
 pub mod error;

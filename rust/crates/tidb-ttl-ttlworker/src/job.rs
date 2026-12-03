@@ -168,7 +168,9 @@ impl TtlJob {
                 };
                 execute(finish_job_sql(self.table_id, now, &summary.summary_text, &self.id))?;
                 execute(remove_task_for_job(&self.id))?;
-                execute(finish_job_history_sql(&self.id, now, summary))
+                let mut result = execute(finish_job_history_sql(&self.id, now, summary));
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ttl/ttlworker/ttl-finish", &mut result);
+                result
             },
             TxnMode::PESSIMISTIC,
             None,

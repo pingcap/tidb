@@ -80,6 +80,9 @@ impl QuerySession for Session {
     fn extension_connection_event_info(&self) -> Option<tidb_extension::ConnEventInfo> {
         Session::extension_connection_event_info(self)
     }
+    fn session_user_for_log(&self) -> String {
+        Session::session_user_for_log(self)
+    }
     fn on_extension_stmt_end(
         &mut self,
         stmt_ctx_valid: bool,
@@ -229,6 +232,10 @@ impl QuerySession for Session {
         client_multi_statements: bool,
     ) -> Result<Vec<String>, SqlQueryError> {
         Session::split_statements(self, sql, client_multi_statements).map_err(map_error)
+    }
+
+    fn in_multi_stmts(&self) -> bool {
+        self.vars().in_multi_stmts
     }
 
     fn prefetch_point_plan_keys(&mut self, statements: &[String], sql: &str) -> Result<(), SqlQueryError> {

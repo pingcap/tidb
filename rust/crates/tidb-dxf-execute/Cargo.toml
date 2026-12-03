@@ -18,3 +18,6 @@ tidb-dxf = { path = "../tidb-dxf" }
 tidb-dxf-metering = { path = "../tidb-dxf-metering" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-objstore-recording = { path = "../tidb-objstore-recording" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

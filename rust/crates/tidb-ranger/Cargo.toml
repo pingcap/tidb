@@ -8,6 +8,7 @@ repository.workspace = true
 description = "TiDB range building: Go pkg/util/ranger (Rust rewrite)."
 
 [dependencies]
+chrono = { workspace = true }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-charset = { path = "../tidb-charset" }
@@ -22,8 +23,10 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
+tidb-model = { path = "../tidb-model" }
 
 [dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 
 [lints]

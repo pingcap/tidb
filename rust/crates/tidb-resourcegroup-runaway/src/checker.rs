@@ -340,7 +340,26 @@ impl Checker {
     /// accumulated usage. `err` is the response's error text; the answer is
     /// the error that replaces it, `None` to keep it.
     pub fn check_thresholds(&self, ru_detail: Option<&RuDetails>, process_keys: i64, err: Option<&str>) -> Option<TerrorError> {
-        self.settings.as_ref()?;
+        // Go `checkThresholds`: an int sleeps that many milliseconds, and
+        // past 50 the response's error is the deadline's; a bool makes the
+        // response's processed keys 100.
+        const DEADLINE: &str = "Coprocessor task terminated due to exceeding the deadline";
+        let mut process_keys = process_keys;
+        let mut injected = None;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/resourcegroup/runaway/checkThresholds", |value| {
+            if let Some(millis) = value.as_int() {
+                std::thread::sleep(std::time::Duration::from_millis(millis.max(0) as u64));
+                if millis > 50 {
+                    injected = Some(TerrorError::compatible(tidb_terror::TerrorCode::new(1105), DEADLINE));
+                }
+            } else if value.as_bool().is_some() {
+                process_keys = 100;
+            }
+        });
+        let err = if injected.is_some() { Some(DEADLINE) } else { err };
+        let Some(_) = self.settings.as_ref() else {
+            return injected;
+        };
         let now = Local::now();
         // decide whether to check the time.
         let check_time = err
@@ -351,13 +370,14 @@ impl Checker {
         let exceed_cause = self.exceeds_thresholds(check_time, ru_detail, total_processed_keys);
         // No need to mark as runaway if the query is not exceeded any threshold.
         if exceed_cause.is_empty() {
-            return None;
+            return injected;
         }
         self.mark_runaway_by_identify_in_runaway_settings(now, &exceed_cause);
         // Other actions are handled in `BeforeCopRequest`.
-        (self.settings_action() == rmpb::RunawayAction::Kill).then(|| {
-            tidb_exeerrors::ERR_RESOURCE_GROUP_QUERY_RUNAWAY_INTERRUPTED.fast_gen_by_args(&[exceed_cause.into()])
-        })
+        if self.settings_action() == rmpb::RunawayAction::Kill {
+            return Some(tidb_exeerrors::ERR_RESOURCE_GROUP_QUERY_RUNAWAY_INTERRUPTED.fast_gen_by_args(&[exceed_cause.into()]));
+        }
+        injected
     }
 
     /// Go `exceedsThresholds`; `now` is `None` for Go's `NullTime`, which no
@@ -395,7 +415,7 @@ fn resource_control_context(req: &mut kvrpcpb::Context) -> &mut kvrpcpb::Resourc
     req.resource_control_context.get_or_insert_with(Default::default)
 }
 
-impl tidb_txnkv::RunawayChecker for Checker {
+impl tidb_kv::RunawayChecker for Checker {
     fn before_executor(&self) -> Result<String, TerrorError> {
         Checker::before_executor(self)
     }

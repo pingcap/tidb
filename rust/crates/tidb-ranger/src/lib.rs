@@ -47,11 +47,16 @@
 //!   testkit/plan-level: their ranger-observable cores are pinned here,
 //!   and the plan-level halves belong to the driver's rule track.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 pub mod checker;
 pub mod detacher;
 mod go_cases;
 pub mod points;
 pub mod ranger;
+pub mod row_count_bound;
 pub mod types;
 
 pub use ranger::{range_single_col_to_string, ranges_to_string};

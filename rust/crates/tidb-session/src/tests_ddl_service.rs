@@ -61,6 +61,7 @@ fn a_dropped_current_database_is_deselected_and_job_warnings_reach_the_session()
             tidb_context::SqlWarn::with_code(WarningLevel::Note, 1007, "a note"),
             tidb_context::SqlWarn::with_code(WarningLevel::Warning, 1105, "a warning"),
         ],
+        seq_num: 0,
     }));
     session.begin_ddl_statement(&parsed).unwrap();
     session

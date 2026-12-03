@@ -1,6 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::cmp;
 use std::collections::BTreeMap;
 use std::iter;
 use std::sync::atomic::Ordering;
@@ -14,12 +13,10 @@ use crate::collect_single;
 use crate::common::Error::PessimisticLockError;
 use crate::kv::TXN_COMMIT_BATCH_SIZE;
 use crate::pd::PdClient;
-use crate::proto::kvrpcpb::Action;
 use crate::proto::kvrpcpb::LockInfo;
 use crate::proto::kvrpcpb::TxnHeartBeatResponse;
 use crate::proto::kvrpcpb::TxnInfo;
 use crate::proto::kvrpcpb::{self};
-use crate::proto::pdpb::Timestamp;
 use crate::range_request;
 use crate::region::RegionWithLeader;
 use crate::region_pinned;
@@ -27,10 +24,7 @@ use crate::request::Collect;
 use crate::request::CollectSingle;
 use crate::request::CollectWithShard;
 use crate::request::DefaultProcessor;
-use crate::request::EncodeKeyspace;
 use crate::request::HasNextBatch;
-use crate::request::KeyMode;
-use crate::request::Keyspace;
 use crate::request::KvRequest;
 use crate::request::Merge;
 use crate::request::NextBatch;
@@ -49,7 +43,6 @@ use crate::store::Request;
 use crate::store::Store;
 use crate::store::{region_stream_for_keys, region_stream_for_range};
 use crate::store::{HasKeyErrors, HasRegionError};
-use crate::timestamp::TimestampExt;
 use crate::transaction::requests::kvrpcpb::prewrite_request::PessimisticAction;
 use crate::transaction::HasLocks;
 use crate::util::iter::FlatMapOkIterExt;
@@ -1650,130 +1643,13 @@ impl SingleKey for kvrpcpb::CheckTxnStatusRequest {
 collect_single!(kvrpcpb::CheckTxnStatusResponse);
 
 impl Process<kvrpcpb::CheckTxnStatusResponse> for DefaultProcessor {
-    type Out = TransactionStatus;
+    type Out = crate::txnkv::txnlock::lock_resolver::TxnStatus;
 
     fn process(&self, input: Result<kvrpcpb::CheckTxnStatusResponse>) -> Result<Self::Out> {
         Ok(input?.into())
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct TransactionStatus {
-    pub kind: TransactionStatusKind,
-    pub action: kvrpcpb::Action,
-    /// Primary metadata is retained independently of TTL and final status, like Go.
-    pub primary_lock: Option<kvrpcpb::LockInfo>,
-    pub is_expired: bool, // Available only when kind is Locked.
-}
-
-impl From<kvrpcpb::CheckTxnStatusResponse> for TransactionStatus {
-    fn from(mut resp: kvrpcpb::CheckTxnStatusResponse) -> TransactionStatus {
-        TransactionStatus {
-            action: Action::try_from(resp.action).unwrap(),
-            kind: (resp.commit_version, resp.lock_ttl, resp.lock_info.clone()).into(),
-            primary_lock: resp.lock_info.take(),
-            is_expired: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum TransactionStatusKind {
-    Committed(Timestamp),
-    RolledBack,
-    Locked(u64, kvrpcpb::LockInfo), // None of ttl means expired.
-}
-
-impl TransactionStatus {
-    pub fn is_committed(&self) -> bool {
-        matches!(&self.kind, TransactionStatusKind::Committed(..))
-    }
-
-    pub fn is_rolled_back(&self) -> bool {
-        self.ttl() == 0
-            && self.commit_ts() == 0
-            && matches!(
-                self.action,
-                kvrpcpb::Action::NoAction
-                    | kvrpcpb::Action::LockNotExistRollback
-                    | kvrpcpb::Action::TtlExpireRollback
-            )
-    }
-
-    pub fn is_status_determined(&self) -> bool {
-        self.is_rolled_back() || self.is_committed()
-    }
-
-    pub fn commit_ts(&self) -> u64 {
-        match &self.kind {
-            TransactionStatusKind::Committed(timestamp) => timestamp.version(),
-            _ => 0,
-        }
-    }
-
-    pub fn ttl(&self) -> u64 {
-        match &self.kind {
-            TransactionStatusKind::Locked(ttl, ..) => *ttl,
-            _ => 0,
-        }
-    }
-
-    pub fn action(&self) -> kvrpcpb::Action {
-        self.action
-    }
-
-    pub fn check_ttl(&mut self, current: Timestamp) {
-        if let TransactionStatusKind::Locked(ref ttl, ref lock_info) = self.kind {
-            if current.physical - Timestamp::from_version(lock_info.lock_version).physical
-                >= *ttl as i64
-            {
-                self.is_expired = true
-            }
-        }
-    }
-
-    /// Whether this is a source-determined transaction status suitable for
-    /// lock-resolver caching. A locked response remains mutable even if its
-    /// TTL looks expired locally, so client-go never retains it.
-    pub fn is_cacheable(&self) -> bool {
-        self.is_status_determined()
-    }
-
-    pub fn status_cacheable(&self) -> bool {
-        self.is_cacheable()
-    }
-
-    pub fn has_same_determined_status(&self, other: &Self) -> bool {
-        (self.is_committed() && other.is_committed() && self.commit_ts() == other.commit_ts())
-            || (self.is_rolled_back() && other.is_rolled_back())
-    }
-}
-
-impl std::fmt::Display for TransactionStatus {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "ttl:{} commit_ts:{} action: {}",
-            self.ttl(),
-            self.commit_ts(),
-            self.action.as_str_name(),
-        )
-    }
-}
-
-impl From<(u64, u64, Option<kvrpcpb::LockInfo>)> for TransactionStatusKind {
-    fn from((ts, ttl, info): (u64, u64, Option<kvrpcpb::LockInfo>)) -> TransactionStatusKind {
-        // CheckTxnStatus gives a nonzero TTL precedence over CommitVersion.
-        // Primary metadata is retained separately by TransactionStatus.
-        if ttl != 0 {
-            TransactionStatusKind::Locked(ttl, info.unwrap_or_default())
-        } else if ts != 0 {
-            TransactionStatusKind::Committed(Timestamp::from_version(ts))
-        } else {
-            TransactionStatusKind::RolledBack
-        }
-    }
-}
 
 pub fn new_check_secondary_locks_request(
     keys: Vec<Vec<u8>>,
@@ -1803,144 +1679,6 @@ impl_txn_v2_response!(
 );
 
 shardable_keys!(kvrpcpb::CheckSecondaryLocksRequest);
-
-// CheckSecondaryLocks only returns locks that are still present. Keep each
-// request shard so the resolver can distinguish an all-present response from
-// a missing lock, which means TiKV has already determined the transaction.
-impl Merge<ResponseWithShard<kvrpcpb::CheckSecondaryLocksResponse, Vec<Vec<u8>>>>
-    for CollectWithShard
-{
-    type Out = SecondaryLocksStatus;
-
-    fn merge(
-        &self,
-        input: Vec<Result<ResponseWithShard<kvrpcpb::CheckSecondaryLocksResponse, Vec<Vec<u8>>>>>,
-    ) -> Result<Self::Out> {
-        let mut out = SecondaryLocksStatus {
-            locks: Vec::new(),
-            missing_lock: false,
-            missing_commit_ts: 0,
-            fallback_2pc: false,
-        };
-        for response in input {
-            let ResponseWithShard(resp, keys) = response?;
-            if resp.locks.len() < keys.len() {
-                if out.missing_lock && out.missing_commit_ts != resp.commit_ts {
-                    return Err(Error::InternalError {
-                        message: format!(
-                            "commit TS mismatch in async commit recovery: {} and {}",
-                            out.missing_commit_ts, resp.commit_ts
-                        ),
-                    });
-                }
-                out.missing_lock = true;
-                out.missing_commit_ts = resp.commit_ts;
-                // client-go does not retain locks from a partial response:
-                // TiKV resolves the remaining locks once the outcome is known.
-                continue;
-            }
-            out.locks.extend(resp.locks);
-        }
-        Ok(out)
-    }
-}
-
-#[derive(Debug)]
-pub struct SecondaryLocksStatus {
-    locks: Vec<LockInfo>,
-    missing_lock: bool,
-    missing_commit_ts: u64,
-    pub fallback_2pc: bool,
-}
-
-impl SecondaryLocksStatus {
-    pub(crate) fn empty() -> Self {
-        Self {
-            locks: Vec::new(),
-            missing_lock: false,
-            missing_commit_ts: 0,
-            fallback_2pc: false,
-        }
-    }
-
-    pub(crate) fn merge_from(&mut self, mut other: Self) -> Result<()> {
-        if other.missing_lock {
-            if self.missing_lock && self.missing_commit_ts != other.missing_commit_ts {
-                return Err(Error::InternalError {
-                    message: format!(
-                        "commit TS mismatch in async commit recovery: {} and {}",
-                        self.missing_commit_ts, other.missing_commit_ts
-                    ),
-                });
-            }
-            self.missing_lock = true;
-            self.missing_commit_ts = other.missing_commit_ts;
-        }
-        self.fallback_2pc |= other.fallback_2pc;
-        self.locks.append(&mut other.locks);
-        Ok(())
-    }
-
-    /// Returns `None` when a returned secondary is not an async-commit lock,
-    /// in which case client-go retries CheckTxnStatus in forced 2PC mode.
-    pub fn determine_commit_ts(
-        &mut self,
-        txn_id: u64,
-        primary_min_commit_ts: u64,
-    ) -> Result<Option<u64>> {
-        let mut min_commit_ts = primary_min_commit_ts;
-        for lock in &self.locks {
-            if lock.lock_version != txn_id {
-                return Err(Error::InternalError {
-                    message: format!(
-                        "unexpected timestamp, expected: {txn_id}, found: {}",
-                        lock.lock_version
-                    ),
-                });
-            }
-            if !lock.use_async_commit {
-                self.fallback_2pc = true;
-                return Ok(None);
-            }
-            min_commit_ts = cmp::max(min_commit_ts, lock.min_commit_ts);
-        }
-
-        if self.missing_lock {
-            if self.missing_commit_ts != 0 && self.missing_commit_ts < min_commit_ts {
-                return Err(Error::InternalError {
-                    message: format!(
-                        "commit TS must be greater or equal to min commit TS: commit ts: {}, min commit ts: {}",
-                        self.missing_commit_ts, min_commit_ts
-                    ),
-                });
-            }
-            Ok(Some(self.missing_commit_ts))
-        } else {
-            Ok(Some(min_commit_ts))
-        }
-    }
-
-    /// The source resolver only sends ResolveLock for returned secondaries
-    /// when every requested lock is present. A missing lock has already been
-    /// resolved by TiKV according to its returned commit timestamp, so only
-    /// the primary needs an explicit resolve request.
-    pub fn keys_to_resolve(&self, primary: &[u8], keyspace: Keyspace) -> Vec<Vec<u8>> {
-        if self.missing_lock {
-            return vec![primary.to_vec()];
-        }
-
-        self.locks
-            .iter()
-            .map(|lock| {
-                let key: Vec<u8> = Key::from(lock.key.clone())
-                    .encode_keyspace(keyspace, KeyMode::Txn)
-                    .into();
-                key
-            })
-            .chain(std::iter::once(primary.to_vec()))
-            .collect()
-    }
-}
 
 pair_locks!(kvrpcpb::BatchGetResponse);
 pair_locks!(kvrpcpb::ScanResponse);
@@ -2682,10 +2420,7 @@ impl Merge<kvrpcpb::BroadcastTxnStatusResponse> for Collect {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        new_prewrite_request, CollectPessimisticLock, SecondaryLocksStatus, TransactionStatus,
-        TransactionStatusKind,
-    };
+    use super::{new_prewrite_request, CollectPessimisticLock};
     use crate::common::Error::PessimisticLockError;
     use crate::common::Error::ResolveLockError;
     use crate::proto::errorpb;
@@ -2700,8 +2435,6 @@ mod tests {
     use crate::store::Request;
     use crate::transaction::HasLocks;
     use crate::KvPair;
-    use crate::Timestamp;
-    use crate::TimestampExt;
     use futures::StreamExt;
     use std::any::Any;
     use std::sync::Arc;
@@ -2827,64 +2560,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn source_nonfinal_rollback_actions_are_not_cached_as_rolled_back() {
-        for action in [
-            kvrpcpb::Action::MinCommitTsPushed,
-            kvrpcpb::Action::TtlExpirePessimisticRollback,
-            kvrpcpb::Action::LockNotExistDoNothing,
-        ] {
-            let status = TransactionStatus::from(kvrpcpb::CheckTxnStatusResponse {
-                action: action as i32,
-                ..Default::default()
-            });
-            assert!(!status.is_rolled_back(), "{action:?}");
-            assert!(!status.is_cacheable(), "{action:?}");
-        }
-    }
-
-    #[test]
-    fn source_status_response_prioritizes_live_ttl_over_commit_version() {
-        let status = TransactionStatus::from(kvrpcpb::CheckTxnStatusResponse {
-            lock_ttl: 1,
-            commit_version: 42,
-            ..Default::default()
-        });
-        assert_eq!(status.ttl(), 1);
-        assert_eq!(status.commit_ts(), 0);
-        assert!(!status.is_cacheable());
-    }
-
-    #[test]
-    fn source_lock_resolver_caches_only_determined_statuses() {
-        let locked = TransactionStatus {
-            kind: TransactionStatusKind::Locked(
-                1,
-                kvrpcpb::LockInfo {
-                    lock_version: 1 << 18,
-                    ..Default::default()
-                },
-            ),
-            action: kvrpcpb::Action::TtlExpireRollback,
-            primary_lock: None,
-            is_expired: true,
-        };
-        assert!(!locked.is_cacheable());
-
-        for kind in [
-            TransactionStatusKind::RolledBack,
-            TransactionStatusKind::Committed(Timestamp::from_version(42)),
-        ] {
-            assert!(TransactionStatus {
-                kind,
-                action: kvrpcpb::Action::NoAction,
-                primary_lock: None,
-                is_expired: false,
-            }
-            .is_cacheable());
-        }
-    }
-
     #[tokio::test]
     async fn source_snapshot_batch_get_batches_each_region_at_5120_keys() -> crate::Result<()> {
         let batch_sizes = Arc::new(Mutex::new(Vec::new()));
@@ -2958,117 +2633,6 @@ mod tests {
         );
 
         Ok(())
-    }
-
-    fn secondary_lock(txn_id: u64, min_commit_ts: u64) -> kvrpcpb::LockInfo {
-        kvrpcpb::LockInfo {
-            lock_version: txn_id,
-            min_commit_ts,
-            use_async_commit: true,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn source_async_commit_secondary_status_uses_missing_lock_commit_ts() {
-        let merger = CollectWithShard {};
-        let mut status: SecondaryLocksStatus = merger
-            .merge(vec![
-                Ok(ResponseWithShard(
-                    kvrpcpb::CheckSecondaryLocksResponse {
-                        // A non-zero response commit ts is ignored while all
-                        // locks in this shard remain present, as in client-go.
-                        commit_ts: 5,
-                        locks: vec![secondary_lock(7, 100)],
-                        ..Default::default()
-                    },
-                    vec![b"a".to_vec()],
-                )),
-                Ok(ResponseWithShard(
-                    kvrpcpb::CheckSecondaryLocksResponse {
-                        commit_ts: 120,
-                        locks: Vec::new(),
-                        ..Default::default()
-                    },
-                    vec![b"b".to_vec()],
-                )),
-            ])
-            .unwrap();
-
-        assert_eq!(status.determine_commit_ts(7, 80).unwrap(), Some(120));
-    }
-
-    #[test]
-    fn source_async_commit_secondary_status_uses_max_min_commit_ts_when_all_present() {
-        let merger = CollectWithShard {};
-        let mut status: SecondaryLocksStatus = merger
-            .merge(vec![
-                Ok(ResponseWithShard(
-                    kvrpcpb::CheckSecondaryLocksResponse {
-                        commit_ts: 5,
-                        locks: vec![secondary_lock(7, 100)],
-                        ..Default::default()
-                    },
-                    vec![b"a".to_vec()],
-                )),
-                Ok(ResponseWithShard(
-                    kvrpcpb::CheckSecondaryLocksResponse {
-                        commit_ts: 6,
-                        locks: vec![secondary_lock(7, 110)],
-                        ..Default::default()
-                    },
-                    vec![b"b".to_vec()],
-                )),
-            ])
-            .unwrap();
-
-        assert_eq!(status.determine_commit_ts(7, 80).unwrap(), Some(110));
-    }
-
-    #[test]
-    fn source_async_commit_secondary_status_rejects_inconsistent_missing_commit_ts() {
-        let merger = CollectWithShard {};
-        let error = merger
-            .merge(vec![
-                Ok(ResponseWithShard(
-                    kvrpcpb::CheckSecondaryLocksResponse {
-                        commit_ts: 120,
-                        ..Default::default()
-                    },
-                    vec![b"a".to_vec()],
-                )),
-                Ok(ResponseWithShard(
-                    kvrpcpb::CheckSecondaryLocksResponse {
-                        commit_ts: 121,
-                        ..Default::default()
-                    },
-                    vec![b"b".to_vec()],
-                )),
-            ])
-            .unwrap_err();
-
-        assert!(matches!(error, crate::Error::InternalError { .. }));
-    }
-
-    #[test]
-    fn source_async_commit_secondary_status_requests_forced_2pc_for_non_async_lock() {
-        let merger = CollectWithShard {};
-        let mut status: SecondaryLocksStatus = merger
-            .merge(vec![Ok(ResponseWithShard(
-                kvrpcpb::CheckSecondaryLocksResponse {
-                    locks: vec![kvrpcpb::LockInfo {
-                        lock_version: 7,
-                        use_async_commit: false,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-                vec![b"a".to_vec()],
-            ))])
-            .unwrap();
-
-        assert_eq!(status.determine_commit_ts(7, 1).unwrap(), None);
-        assert!(status.fallback_2pc);
     }
 
     #[test]
@@ -3806,13 +3370,13 @@ mod tests {
         let codec = ApiV2Codec::new(KeyMode::Txn, 7).unwrap();
         let request = crate::proto::coprocessor::Request {
             ranges: vec![crate::proto::coprocessor::KeyRange {
-                start: b"top-start".to_vec(),
-                end: b"top-end".to_vec(),
+                start: b"top-start".to_vec().into(),
+                end: b"top-end".to_vec().into(),
             }],
             tasks: vec![crate::proto::coprocessor::StoreBatchTask {
                 ranges: vec![crate::proto::coprocessor::KeyRange {
-                    start: b"task-start".to_vec(),
-                    end: b"task-end".to_vec(),
+                    start: b"task-start".to_vec().into(),
+                    end: b"task-end".to_vec().into(),
                 }],
                 ..Default::default()
             }],
@@ -3868,8 +3432,8 @@ mod tests {
             }),
             range: Some(
                 codec.encode_cop_range(&crate::proto::coprocessor::KeyRange {
-                    start: b"resume-start".to_vec(),
-                    end: b"resume-end".to_vec(),
+                    start: b"resume-start".to_vec().into(),
+                    end: b"resume-end".to_vec().into(),
                 }),
             ),
             ..Default::default()
@@ -3880,8 +3444,8 @@ mod tests {
         assert_eq!(response.locked.as_ref().unwrap().key, b"locked");
         assert_eq!(response.locked.as_ref().unwrap().primary_lock, b"primary");
         let range = response.range.unwrap();
-        assert_eq!(range.start, b"resume-start");
-        assert_eq!(range.end, b"resume-end");
+        assert_eq!(range.start.as_ref(), b"resume-start");
+        assert_eq!(range.end.as_ref(), b"resume-end");
         let batch_lock = response.batch_responses[0].locked.as_ref().unwrap();
         assert_eq!(batch_lock.key, b"batch-lock");
         assert_eq!(batch_lock.primary_lock, b"batch-primary");
@@ -3924,8 +3488,8 @@ mod tests {
         let codec = ApiV2Codec::new(KeyMode::Txn, 7).unwrap();
         let region = crate::proto::coprocessor::RegionInfo {
             ranges: vec![crate::proto::coprocessor::KeyRange {
-                start: b"region-start".to_vec(),
-                end: b"region-end".to_vec(),
+                start: b"region-start".to_vec().into(),
+                end: b"region-end".to_vec().into(),
             }],
             ..Default::default()
         };
@@ -3934,12 +3498,27 @@ mod tests {
             ..Default::default()
         };
 
-        let batch =
-            codec.encode_batch_coprocessor_request(&crate::proto::coprocessor::BatchRequest {
-                regions: vec![region.clone()],
-                table_regions: vec![table_region.clone()],
-                ..Default::default()
-            });
+        let source = crate::proto::coprocessor::BatchRequest {
+            data: vec![0xa5; 4096].into(),
+            regions: vec![region.clone()],
+            table_regions: vec![table_region.clone()],
+            ..Default::default()
+        };
+        let payload = source.data.as_ptr();
+        let regions = source.regions.as_ptr();
+        let partitions = source.table_regions.as_ptr();
+        let borrowed = codec.encode_batch_coprocessor_request(&source);
+        let (projected_regions, projected_tables) =
+            codec.encode_batch_coprocessor_regions(&source.regions, &source.table_regions);
+        assert_eq!(projected_regions, borrowed.regions);
+        assert_eq!(projected_tables, borrowed.table_regions);
+        assert_eq!(source.regions[0], region);
+        assert_eq!(source.table_regions[0], table_region);
+        let batch = codec.encode_owned_batch_coprocessor_request(source);
+        assert_eq!(batch, borrowed);
+        assert_eq!(batch.data.as_ptr(), payload);
+        assert_eq!(batch.regions.as_ptr(), regions);
+        assert_eq!(batch.table_regions.as_ptr(), partitions);
         assert_eq!(
             batch.regions[0].ranges[0].start,
             codec.encode_key(b"region-start")
@@ -3952,6 +3531,9 @@ mod tests {
             batch.table_regions[0].regions[0].ranges[0].start,
             codec.encode_key(b"region-start")
         );
+        let end = &batch.regions[0].ranges[0].end;
+        let next = &batch.table_regions[0].regions[0].ranges[0].start;
+        assert_eq!(end.as_ptr().addr() + end.len(), next.as_ptr().addr());
 
         let mpp = codec.encode_mpp_dispatch_task_request(&crate::proto::mpp::DispatchTaskRequest {
             meta: Some(crate::proto::mpp::TaskMeta::default()),

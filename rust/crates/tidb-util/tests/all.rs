@@ -14,5 +14,8 @@
 
 //! All `tidb-util` integration tests in one process.
 
+// Runs on jemalloc, as the server binary does.
+use tidb_jemalloc as _;
+
 mod prefix_filter_source;
 mod prefix_ops_source;
