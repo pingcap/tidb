@@ -556,14 +556,16 @@ func buildIndexLookUpChecker(b *executorBuilder, p *physicalop.PhysicalIndexLook
 func (b *executorBuilder) buildCheckTable(v *plannercore.CheckTable) exec.Executor {
 	canUseFastCheck := true
 	for _, idx := range v.IndexInfos {
-		if idx.MVIndex || idx.IsColumnarIndex() {
+		if idx.IsColumnarIndex() {
 			canUseFastCheck = false
 			break
 		}
-		for _, col := range idx.Columns {
-			if col.Length != types.UnspecifiedLength {
-				canUseFastCheck = false
-				break
+		if !idx.MVIndex {
+			for _, col := range idx.Columns {
+				if col.Length != types.UnspecifiedLength {
+					canUseFastCheck = false
+					break
+				}
 			}
 		}
 		if !canUseFastCheck {
