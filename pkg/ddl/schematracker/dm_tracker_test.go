@@ -493,6 +493,20 @@ func TestSchemaTrackerIgnoresNonBTreeIndexes(t *testing.T) {
 	require.Len(t, tblInfo.Indices, 1)
 	require.Equal(t, "b_2", tblInfo.Indices[0].Name.L)
 
+	// Anonymous name allocation must stay case-insensitive when the preliminary
+	// pass makes a table-level index name explicit: the regenerated inline
+	// UNIQUE still needs the upstream "B_2" name, otherwise the tracker stores
+	// two indexes named "B" and a later DROP INDEX removes both.
+	execCreate(t, tracker, "create table test.t_mixed_case (B int unique, key (B))")
+	tblInfo = mustTableByName(t, tracker, "test", "t_mixed_case")
+	require.Len(t, tblInfo.Indices, 2)
+	require.Equal(t, "b", tblInfo.Indices[0].Name.L)
+	require.Equal(t, "b_2", tblInfo.Indices[1].Name.L)
+	execDDL(t, tracker, "drop index B on test.t_mixed_case")
+	tblInfo = mustTableByName(t, tracker, "test", "t_mixed_case")
+	require.Len(t, tblInfo.Indices, 1)
+	require.Equal(t, "b_2", tblInfo.Indices[0].Name.L)
+
 	// With CHECK constraints enabled, the preliminary naming pass must expand
 	// inline constraints just like the builder: an anonymous table-level CHECK
 	// must not take a name reserved by an inline named CHECK.

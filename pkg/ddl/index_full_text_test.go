@@ -404,7 +404,43 @@ func TestBuildFullTextInfoColumnTypeCompatibility(t *testing.T) {
 				col := newColumn(testCase)
 				require.False(t, isFullTextStringColumnType(&col.FieldType))
 				_, err := build(col, parserType)
-				require.ErrorContains(t, err, "can only be used on a non-binary string-like column")
+				require.ErrorContains(t, err, "can only be used on a")
+			})
+		}
+	}
+
+	// STANDARD and MULTILINGUAL predate column-level parser definitions and
+	// were also accepted on binary string columns. Keep accepting them so a
+	// table dumped with SHOW CREATE can be recreated.
+	for _, parserType := range []ast.FullTextParserType{
+		ast.FullTextParserTypeStandardV1,
+		ast.FullTextParserTypeMultilingualV1,
+	} {
+		for _, testCase := range []columnTypeCase{
+			{name: "blob", tp: mysql.TypeBlob},
+			{name: "binary varchar", tp: mysql.TypeVarchar, binary: true},
+		} {
+			t.Run(parserType.SQLName()+" accepts legacy "+testCase.name, func(t *testing.T) {
+				info, err := build(newColumn(testCase), parserType)
+				require.NoError(t, err)
+				require.Equal(t, parserType, info.IndexFields[0].IndexFieldOption.AnalyzerType)
+			})
+		}
+	}
+
+	// Parsers introduced together with column-level definitions keep the
+	// stricter non-binary requirement.
+	for _, parserType := range []ast.FullTextParserType{
+		ast.FullTextParserTypeNgramV1,
+		ast.FullTextParserTypePathHierarchyV1,
+	} {
+		for _, testCase := range []columnTypeCase{
+			{name: "blob", tp: mysql.TypeBlob},
+			{name: "binary varchar", tp: mysql.TypeVarchar, binary: true},
+		} {
+			t.Run(parserType.SQLName()+" rejects binary "+testCase.name, func(t *testing.T) {
+				_, err := build(newColumn(testCase), parserType)
+				require.ErrorContains(t, err, "non-binary string-like column")
 			})
 		}
 	}
@@ -502,7 +538,7 @@ func TestCheckIndexInModifiableColumnsUsesFullTextAnalyzer(t *testing.T) {
 	require.ErrorContains(
 		t,
 		checkIndexInModifiableColumns(column(mysql.TypeLonglong), indexInfo, true),
-		"fulltext parser STANDARD can only be used on a non-binary string-like column",
+		"fulltext parser STANDARD can only be used on a string-like column",
 	)
 	indexInfo.FullTextInfo.IndexFields[0].IndexFieldOption.AnalyzerType = ast.FullTextParserTypeExactV1
 	require.NoError(t, checkIndexInModifiableColumns(column(mysql.TypeLonglong), indexInfo, true))
@@ -514,14 +550,12 @@ func TestCheckIndexInModifiableColumnsUsesFullTextAnalyzer(t *testing.T) {
 	)
 
 	// Metadata-only changes (e.g. RENAME COLUMN) must not revalidate an
-	// unchanged legacy BLOB column against the new restrictions.
+	// unchanged legacy BLOB column against the new restrictions. STANDARD also
+	// stays valid for binary strings because legacy FULLTEXT definitions must
+	// remain replayable.
 	indexInfo.FullTextInfo.IndexFields[0].IndexFieldOption.AnalyzerType = ast.FullTextParserTypeStandardV1
 	require.NoError(t, checkIndexInModifiableColumns(column(mysql.TypeBlob), indexInfo, false))
-	require.ErrorContains(
-		t,
-		checkIndexInModifiableColumns(column(mysql.TypeBlob), indexInfo, true),
-		"fulltext parser STANDARD can only be used on a non-binary string-like column",
-	)
+	require.NoError(t, checkIndexInModifiableColumns(column(mysql.TypeBlob), indexInfo, true))
 
 	legacyCol := &model.ColumnInfo{ID: 1, Name: ast.NewCIStr("value"), FieldType: *types.NewFieldType(mysql.TypeBlob)}
 	legacyInfo := &model.TableInfo{

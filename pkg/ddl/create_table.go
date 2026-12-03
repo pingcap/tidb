@@ -1228,13 +1228,16 @@ func setEmptyConstraintName(namesMap map[string]bool, constr *ast.Constraint) {
 			constrName = fmt.Sprintf("%s_%d", constrName, 2)
 			i = 3
 		}
-		for namesMap[constrName] {
+		// checkDuplicateConstraint stores lowercase keys, so probe and store
+		// lowercase here as well; otherwise an anonymous index can collide
+		// case-insensitively with an already named constraint.
+		for namesMap[strings.ToLower(constrName)] {
 			// We loop forever until we find constrName that haven't been used.
 			constrName = fmt.Sprintf("%s_%d", colName, i)
 			i++
 		}
 		constr.Name = constrName
-		namesMap[constrName] = true
+		namesMap[strings.ToLower(constrName)] = true
 	}
 }
 

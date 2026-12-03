@@ -307,7 +307,17 @@ func checkIndexColumn(col *model.ColumnInfo, indexColumnLen int, suppressTooLong
 	return nil
 }
 
+// isFullTextStringColumnType reports whether the column has a string type,
+// including binary strings. Legacy FULLTEXT indexes were created without a
+// column-level parser and accepted binary string columns, so their persisted
+// definitions must remain replayable.
 func isFullTextStringColumnType(fieldType *types.FieldType) bool {
+	return types.IsString(fieldType.GetType())
+}
+
+// isFullTextTextColumnType reports whether the column holds non-binary text,
+// which the parsers introduced with column-level definitions rely on.
+func isFullTextTextColumnType(fieldType *types.FieldType) bool {
 	return types.IsNonBinaryStr(fieldType)
 }
 
@@ -331,15 +341,24 @@ func checkFullTextParserColumnType(col *model.ColumnInfo, parserType ast.FullTex
 	fieldType := &col.FieldType
 	switch parserType {
 	case ast.FullTextParserTypeExactV1:
-		if isFullTextStringColumnType(fieldType) || isFullTextExactNativeColumnType(fieldType.GetType()) {
+		if isFullTextTextColumnType(fieldType) || isFullTextExactNativeColumnType(fieldType.GetType()) {
 			return nil
 		}
 		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(fmt.Sprintf(
 			"fulltext parser %s does not support column %s of type %s",
 			parserType.SQLName(), col.Name, fieldType.String()))
-	case ast.FullTextParserTypeStandardV1, ast.FullTextParserTypeMultilingualV1,
-		ast.FullTextParserTypeNgramV1, ast.FullTextParserTypePathHierarchyV1:
+	case ast.FullTextParserTypeStandardV1, ast.FullTextParserTypeMultilingualV1:
+		// These parsers predate column-level parser definitions and were also
+		// accepted on binary string columns. Keep that behavior so SHOW CREATE
+		// output of existing tables can be replayed.
 		if isFullTextStringColumnType(fieldType) {
+			return nil
+		}
+		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(fmt.Sprintf(
+			"fulltext parser %s can only be used on a string-like column, but column %s has type %s",
+			parserType.SQLName(), col.Name, fieldType.String()))
+	case ast.FullTextParserTypeNgramV1, ast.FullTextParserTypePathHierarchyV1:
+		if isFullTextTextColumnType(fieldType) {
 			return nil
 		}
 		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(fmt.Sprintf(

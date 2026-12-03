@@ -297,12 +297,18 @@ func TestFTSIndexSyntax(t *testing.T) {
 	// Multi-column FULLTEXT indexes are now accepted.
 	tk.MustExec("create table t(title TEXT, body TEXT, FULLTEXT KEY (`title`, `body`))")
 	tk.MustExec("drop table t")
+	// Legacy FULLTEXT definitions on binary string columns must remain
+	// replayable through SHOW CREATE.
+	tk.MustExec("create table t_legacy_blob (b BLOB, FULLTEXT KEY ft_b (b))")
+	tk.MustQuery("show create table t_legacy_blob").Check(testkit.Rows("t_legacy_blob CREATE TABLE `t_legacy_blob` (\n  `b` blob DEFAULT NULL,\n  FULLTEXT INDEX `ft_b`(`b`) WITH PARSER STANDARD\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
+	tk.MustExec("create table t_legacy_blob_replay (b BLOB, FULLTEXT INDEX ft_b (b) WITH PARSER STANDARD)")
+	tk.MustExec("drop table t_legacy_blob, t_legacy_blob_replay")
 	// Expression keys, prefix length and ASC/DESC ordering are no longer part of the FULLTEXT grammar.
 	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, FULLTEXT KEY ((`title`)))", `You have an error in your SQL syntax`)
 	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, FULLTEXT KEY (title(5)))", `You have an error in your SQL syntax`)
 	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, FULLTEXT KEY (title DESC))", `You have an error in your SQL syntax`)
 	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, FULLTEXT KEY (title ASC))", `You have an error in your SQL syntax`)
-	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, c INT, FULLTEXT KEY (c))", `can only be used on a non-binary string-like column`)
+	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, c INT, FULLTEXT KEY (c))", `can only be used on a string-like column`)
 	tk.MustContainErrMsg("create table t1(title TEXT, body TEXT, FULLTEXT KEY (title) WITH PARSER ngramx)", `Unsupported parser`)
 
 	tk.MustExec("create table t1(title TEXT, body TEXT, FULLTEXT KEY (title))")
