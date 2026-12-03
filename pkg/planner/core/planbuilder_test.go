@@ -1734,12 +1734,16 @@ func TestAnalyzeBucketAndTopNDefaultsFromGlobalVars(t *testing.T) {
 		vardef.AnalyzeDefaultNumTopN.Store(origTopN)
 	}()
 
-	vardef.AnalyzeDefaultNumBuckets.Store(512)
-	vardef.AnalyzeDefaultNumTopN.Store(150)
-	settings := loadAnalyzeSettings()
+	ctx := mock.NewContext()
+	vars := variable.NewMockGlobalAccessor4Tests()
+	ctx.GetSessionVars().GlobalVarsAccessor = vars
+	require.NoError(t, vars.SetGlobalSysVar(t.Context(), vardef.TiDBAnalyzeDefaultNumBuckets, "512"))
+	require.NoError(t, vars.SetGlobalSysVar(t.Context(), vardef.TiDBAnalyzeDefaultNumTopN, "150"))
+	settings, err := loadAnalyzeSettings(ctx)
+	require.NoError(t, err)
 
 	// A later change must not affect a statement that already read its defaults.
-	vardef.AnalyzeDefaultNumTopN.Store(100)
+	require.NoError(t, vars.SetGlobalSysVar(t.Context(), vardef.TiDBAnalyzeDefaultNumTopN, "100"))
 	hist := settings.resolve(nil).Histogram
 	require.Equal(t, uint64(512), hist.NumBuckets)
 	require.Equal(t, uint64(150), hist.NumTopN)

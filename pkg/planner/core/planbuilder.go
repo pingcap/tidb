@@ -3260,7 +3260,8 @@ var analyzeOptionLimit = map[ast.AnalyzeOptionType]uint64{
 	ast.AnalyzeOptNDVRate:       math.Float64bits(1),
 }
 
-// analyzeSettings is a snapshot of the global defaults for one ANALYZE.
+// analyzeSettings is a snapshot of the keyspace defaults for one ANALYZE.
+// A service node can analyze several keyspaces with different settings at once.
 // TopN reduced from 500 to 100 due to concerns over large number of TopN values collected for customers with many tables.
 // 100 is more inline with other databases. 100-256 is also common for NumBuckets with other databases.
 type analyzeSettings struct {
@@ -3271,15 +3272,36 @@ type analyzeSettings struct {
 	persistOptions      bool
 }
 
-func loadAnalyzeSettings() analyzeSettings {
-	settings := analyzeSettings{
-		defaultNumBuckets:   vardef.AnalyzeDefaultNumBuckets.Load(),
-		defaultNumTopN:      vardef.AnalyzeDefaultNumTopN.Load(),
-		sampledNDVThreshold: vardef.AnalyzeSampledNDVThreshold.Load(),
-		persistOptions:      vardef.PersistAnalyzeOptions.Load(),
+func loadAnalyzeSettings(ctx base.PlanContext) (analyzeSettings, error) {
+	values := make(map[string]string)
+	for _, name := range []string{
+		vardef.TiDBAnalyzeDefaultNumBuckets, vardef.TiDBAnalyzeDefaultNumTopN,
+		vardef.TiDBAnalyzeColumnOptions, vardef.TiDBAnalyzeSampledNDVThreshold, vardef.TiDBPersistAnalyzeOptions,
+	} {
+		val, err := ctx.GetSessionVars().GlobalVarsAccessor.GetGlobalSysVar(name)
+		if err != nil {
+			return analyzeSettings{}, err
+		}
+		values[name] = val
 	}
-	columnOptions := vardef.AnalyzeColumnOptions.Load()
-	switch columnOptions {
+	var settings analyzeSettings
+	var err error
+	settings.defaultNumBuckets, err = strconv.ParseUint(values[vardef.TiDBAnalyzeDefaultNumBuckets], 10, 64)
+	if err != nil {
+		return analyzeSettings{}, errors.Trace(err)
+	}
+	settings.defaultNumTopN, err = strconv.ParseUint(values[vardef.TiDBAnalyzeDefaultNumTopN], 10, 64)
+	if err != nil {
+		return analyzeSettings{}, errors.Trace(err)
+	}
+	settings.sampledNDVThreshold, err = strconv.ParseInt(values[vardef.TiDBAnalyzeSampledNDVThreshold], 10, 64)
+	if err != nil {
+		return analyzeSettings{}, errors.Trace(err)
+	}
+	settings.persistOptions = variable.TiDBOptOn(values[vardef.TiDBPersistAnalyzeOptions])
+	// SET GLOBAL accepts mixed case and stores the original spelling in mysql.global_variables.
+	columnOptions := values[vardef.TiDBAnalyzeColumnOptions]
+	switch strings.ToUpper(columnOptions) {
 	case ast.PredicateColumns.String():
 		settings.defaultColumnChoice = ast.PredicateColumns
 	case ast.AllColumns.String():
@@ -3289,7 +3311,7 @@ func loadAnalyzeSettings() analyzeSettings {
 		statslogutil.StatsLogger().Warn("Unknown default column choice, analyze all columns", zap.String("choice", columnOptions))
 		settings.defaultColumnChoice = ast.AllColumns
 	}
-	return settings
+	return settings, nil
 }
 
 // resolve applies defaults only after merging the explicit and saved options.
@@ -3413,7 +3435,10 @@ func (b *PlanBuilder) buildAnalyze(as *ast.AnalyzeTableStmt) (base.Plan, error) 
 	if err != nil {
 		return nil, err
 	}
-	settings := loadAnalyzeSettings()
+	settings, err := loadAnalyzeSettings(b.ctx)
+	if err != nil {
+		return nil, err
+	}
 	if bits, explicit := stmtOpts[ast.AnalyzeOptNDVRate]; explicit && math.Float64frombits(bits) < 1 && settings.sampledNDVThreshold == 0 {
 		return nil, errors.Errorf("sampled NDV is disabled because %s is 0", vardef.TiDBAnalyzeSampledNDVThreshold)
 	}
