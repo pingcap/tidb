@@ -308,7 +308,7 @@ func checkIndexColumn(col *model.ColumnInfo, indexColumnLen int, suppressTooLong
 }
 
 func isFullTextStringColumnType(fieldType *types.FieldType) bool {
-	return fieldType != nil && types.IsNonBinaryStr(fieldType)
+	return types.IsNonBinaryStr(fieldType)
 }
 
 func isFullTextExactNativeColumnType(tp byte) bool {
@@ -324,14 +324,10 @@ func isFullTextExactNativeColumnType(tp byte) bool {
 }
 
 func isSupportedFullTextColumnType(fieldType *types.FieldType) bool {
-	return isFullTextStringColumnType(fieldType) ||
-		(fieldType != nil && isFullTextExactNativeColumnType(fieldType.GetType()))
+	return isFullTextStringColumnType(fieldType) || isFullTextExactNativeColumnType(fieldType.GetType())
 }
 
 func checkFullTextParserColumnType(col *model.ColumnInfo, parserType ast.FullTextParserType) error {
-	if col == nil {
-		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index column does not exist")
-	}
 	fieldType := &col.FieldType
 	switch parserType {
 	case ast.FullTextParserTypeExactV1:
@@ -627,9 +623,7 @@ func buildFullTextInfoWithCheck(
 	if err := checkFullTextSupportedInStarter(); err != nil {
 		return nil, err
 	}
-	if indexOption != nil {
-		indexOption.NormalizeLegacyFullTextParserName()
-	}
+	indexOption.NormalizeLegacyFullTextParserName()
 	if len(fullTextIndexPartSpecifications) == 0 {
 		// Accept callers that only provide the generic, column-only projection.
 		fullTextIndexPartSpecifications = make([]*ast.FullTextIndexPartSpecification, 0, len(indexPartSpecifications))
@@ -649,6 +643,11 @@ func buildFullTextInfoWithCheck(
 	if len(fullTextIndexPartSpecifications) == 0 {
 		return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index must specify at least one column")
 	}
+	for _, part := range fullTextIndexPartSpecifications {
+		if part == nil || part.Column == nil {
+			return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index must specify column names")
+		}
+	}
 
 	hasColumnParserSpecs := false
 	for _, part := range fullTextIndexPartSpecifications {
@@ -665,8 +664,11 @@ func buildFullTextInfoWithCheck(
 	if indexOption != nil && indexOption.FullTextParser != nil {
 		sharedParser = indexOption.FullTextParser
 	}
+	var sharedFieldOption ast.FullTextIndexFieldOption
 	if !hasColumnParserSpecs {
-		if _, err := buildFullTextIndexFieldOption(sharedParser); err != nil {
+		var err error
+		sharedFieldOption, err = buildFullTextIndexFieldOption(sharedParser)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -674,9 +676,6 @@ func buildFullTextInfoWithCheck(
 	seenColumns := make(map[string]struct{}, len(fullTextIndexPartSpecifications))
 	indexFields := make([]ast.FullTextIndexFieldInfo, 0, len(fullTextIndexPartSpecifications))
 	for _, part := range fullTextIndexPartSpecifications {
-		if part == nil || part.Column == nil {
-			return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index must specify column names")
-		}
 		columnName := part.Column.Name.L
 		if _, ok := seenColumns[columnName]; ok {
 			return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(fmt.Sprintf("duplicate fulltext index column %s", part.Column.Name.O))
@@ -707,9 +706,13 @@ func buildFullTextInfoWithCheck(
 			}
 			seenParsers[parserSpec.ParserType] = struct{}{}
 
-			fieldOption, err := buildFullTextIndexFieldOption(parserSpec)
-			if err != nil {
-				return nil, err
+			fieldOption := sharedFieldOption
+			if hasColumnParserSpecs {
+				var err error
+				fieldOption, err = buildFullTextIndexFieldOption(parserSpec)
+				if err != nil {
+					return nil, err
+				}
 			}
 			indexFields = append(indexFields, ast.FullTextIndexFieldInfo{
 				ColumnID:         colInfo.ID,
@@ -733,29 +736,24 @@ func buildFullTextIndexFieldOption(parserSpec *ast.FullTextParserSpec) (ast.Full
 		AnalyzerType: parser,
 		EnableBM25:   true,
 	}
+	if errMsg := parserSpec.ValidateParams(); errMsg != "" {
+		return ast.FullTextIndexFieldOption{}, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(errMsg)
+	}
 	switch parser {
 	case ast.FullTextParserTypeNgramV1:
-		if parserSpec.PathHierarchy != nil {
-			return ast.FullTextIndexFieldOption{}, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext parser NGRAM does not support PATH_HIERARCHY parameters")
-		}
 		ngram, err := buildFullTextNgramOption(parserSpec.Ngram)
 		if err != nil {
 			return ast.FullTextIndexFieldOption{}, err
 		}
 		fieldOption.Ngram = ngram
 	case ast.FullTextParserTypePathHierarchyV1:
-		if parserSpec.Ngram != nil {
-			return ast.FullTextIndexFieldOption{}, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext parser PATH_HIERARCHY does not support NGRAM parameters")
-		}
 		pathHierarchy, err := buildFullTextPathHierarchyOption(parserSpec.PathHierarchy)
 		if err != nil {
 			return ast.FullTextIndexFieldOption{}, err
 		}
 		fieldOption.PathHierarchy = pathHierarchy
 	case ast.FullTextParserTypeStandardV1, ast.FullTextParserTypeMultilingualV1, ast.FullTextParserTypeExactV1:
-		if parserSpec.Ngram != nil || parserSpec.PathHierarchy != nil {
-			return ast.FullTextIndexFieldOption{}, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(fmt.Sprintf("fulltext parser %s does not support parameters", parser.SQLName()))
-		}
+		// These parsers accept no parameters; ValidateParams rejected any above.
 	default:
 		return ast.FullTextIndexFieldOption{}, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index must specify a valid parser")
 	}

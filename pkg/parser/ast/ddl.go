@@ -775,6 +775,30 @@ type FullTextParserSpec struct {
 	PathHierarchy *FullTextPathHierarchyParserParams `json:"path_hierarchy,omitempty"`
 }
 
+// ValidateParams returns the first parser-parameter conflict, or an empty string
+// when the parameters are supported by the selected parser. Parser-name
+// validity and numeric parameter validation are left to the callers.
+func (n *FullTextParserSpec) ValidateParams() string {
+	switch n.ParserType {
+	case FullTextParserTypeInvalid:
+		// Unsupported parser names are rejected by the parser preprocessor.
+		return ""
+	case FullTextParserTypeNgramV1:
+		if n.PathHierarchy != nil {
+			return "fulltext parser NGRAM does not support PATH_HIERARCHY parameters"
+		}
+	case FullTextParserTypePathHierarchyV1:
+		if n.Ngram != nil {
+			return "fulltext parser PATH_HIERARCHY does not support NGRAM parameters"
+		}
+	case FullTextParserTypeStandardV1, FullTextParserTypeMultilingualV1, FullTextParserTypeExactV1:
+		if n.Ngram != nil || n.PathHierarchy != nil {
+			return "fulltext parser " + n.ParserType.SQLName() + " does not support parameters"
+		}
+	}
+	return ""
+}
+
 // Restore restores a FULLTEXT parser specification.
 func (n *FullTextParserSpec) Restore(ctx *format.RestoreCtx) error {
 	if n.ParserType == FullTextParserTypeInvalid && n.ParserName.O != "" {

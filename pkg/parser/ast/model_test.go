@@ -128,7 +128,7 @@ func TestFullTextIndexInfoPrimaryFieldPreservesOrder(t *testing.T) {
 
 	require.True(t, ok)
 	require.Same(t, &info.IndexFields[0], field)
-	require.Equal(t, FullTextParserTypeMultilingualV1, info.AnalyzerTypeForColumn(1))
+	require.Equal(t, FullTextParserTypeMultilingualV1, field.IndexFieldOption.AnalyzerType)
 }
 
 func TestFullTextParserSQLNames(t *testing.T) {
@@ -146,8 +146,6 @@ func TestFullTextParserSQLNames(t *testing.T) {
 		require.Equal(t, testCase.sqlName, testCase.parserType.SQLName())
 		require.Equal(t, testCase.parserType, GetFullTextParserTypeBySQLName(testCase.sqlName))
 		require.Equal(t, testCase.parserType, GetFullTextParserTypeBySQLName(strings.ToLower(testCase.sqlName)))
-		require.Equal(t, testCase.parserType, GetFullTextParserTypeByName(string(testCase.parserType)))
-		require.Equal(t, testCase.parserType, GetFullTextParserTypeByName(strings.ToLower(string(testCase.parserType))))
 	}
 	require.Equal(t, FullTextParserTypeInvalid, GetFullTextParserTypeBySQLName("unknown"))
 	require.Equal(t, FullTextParserTypeInvalid, GetFullTextParserTypeBySQLName("PREFIX"))
@@ -193,6 +191,4 @@ func TestFullTextIndexInfoMultipleFieldsForColumn(t *testing.T) {
 	require.Equal(t, FullTextParserTypeExactV1, fields[0].IndexFieldOption.AnalyzerType)
 	require.Equal(t, FullTextParserTypePathHierarchyV1, fields[1].IndexFieldOption.AnalyzerType)
 	require.Equal(t, "/", fields[1].IndexFieldOption.PathHierarchy.Delimiter)
-	require.True(t, decoded.HasAnalyzerTypeForColumn(1, FullTextParserTypePathHierarchyV1))
-	require.False(t, decoded.HasAnalyzerTypeForColumn(2, FullTextParserTypePathHierarchyV1))
 }

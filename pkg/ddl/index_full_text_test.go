@@ -287,7 +287,7 @@ func TestBuildFullTextInfoRejectsInvalidParserAssignments(t *testing.T) {
 	}
 }
 
-func TestBuildFullTextInfoLegacyRejectsPrefixAndDesc(t *testing.T) {
+func TestBuildFullTextInfoRejectsPrefixAndDescForGenericParts(t *testing.T) {
 	setupStarterFTSTest(t)
 	tblInfo := &model.TableInfo{
 		Name: ast.NewCIStr("t"),
@@ -297,8 +297,10 @@ func TestBuildFullTextInfoLegacyRejectsPrefixAndDesc(t *testing.T) {
 	}
 	indexOption := &ast.IndexOption{Tp: ast.IndexTypeFulltext}
 
-	// The legacy COLUMNAR ... USING FULLTEXT path only supplies generic index parts;
-	// prefix length and DESC ordering must still be rejected.
+	// COLUMNAR ... USING FULLTEXT is not an executable SQL path in the current
+	// grammar. These programmatically constructed parts exercise the
+	// generic-to-typed fallback kept for old jobs; prefix length and DESC
+	// ordering must still be rejected.
 	_, err := buildFullTextInfoWithCheck(nil, []*ast.IndexPartSpecification{
 		{Column: &ast.ColumnName{Name: ast.NewCIStr("col1")}, Length: 10},
 	}, indexOption, tblInfo)

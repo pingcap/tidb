@@ -665,9 +665,6 @@ func isUnsupportedIndexOption(option *ast.IndexOption) bool {
 // isUnsupportedConstraint reports whether the constraint defines an index type
 // that the tracker does not maintain.
 func isUnsupportedConstraint(constr *ast.Constraint) bool {
-	if constr == nil {
-		return false
-	}
 	switch constr.Tp {
 	case ast.ConstraintFulltext, ast.ConstraintColumnar:
 		return true
@@ -696,7 +693,7 @@ func isUnsupportedConstraint(constr *ast.Constraint) bool {
 // Constraints are copied so that name allocation does not leak into the
 // caller's AST.
 func stmtForTrackerBuild(stmt *ast.CreateTableStmt) (*ast.CreateTableStmt, map[string]struct{}, error) {
-	if stmt == nil || len(stmt.Constraints) == 0 {
+	if len(stmt.Constraints) == 0 {
 		return stmt, nil, nil
 	}
 	cloned := *stmt
@@ -768,7 +765,7 @@ func isUnsupportedIndexKey(keyType ast.IndexKeyType, option *ast.IndexOption) bo
 // withoutUnsupportedIndexes returns a table info without non-btree indexes.
 // The original table info is left untouched.
 func withoutUnsupportedIndexes(info *model.TableInfo) *model.TableInfo {
-	if info == nil || len(info.Indices) == 0 {
+	if len(info.Indices) == 0 {
 		return info
 	}
 	indices := make([]*model.IndexInfo, 0, len(info.Indices))

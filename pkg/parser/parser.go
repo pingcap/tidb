@@ -101,35 +101,11 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 			return duplicate
 		}
 	}
-	if src.PathHierarchy != nil && src.PathHierarchy.Delimiter != nil {
-		if dst.PathHierarchy != nil && dst.PathHierarchy.Delimiter != nil {
+	if src.PathHierarchy != nil {
+		if dst.PathHierarchy != nil {
 			return "DELIMITER"
 		}
-		if dst.PathHierarchy == nil {
-			dst.PathHierarchy = &ast.FullTextPathHierarchyParserParams{}
-		}
-		dst.PathHierarchy.Delimiter = src.PathHierarchy.Delimiter
-	}
-	return ""
-}
-
-func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
-	switch spec.ParserType {
-	case ast.FullTextParserTypeInvalid:
-		// Unsupported parser names are rejected by the preprocessor.
-		return ""
-	case ast.FullTextParserTypeNgramV1:
-		if spec.PathHierarchy != nil {
-			return "fulltext parser NGRAM does not support DELIMITER"
-		}
-	case ast.FullTextParserTypePathHierarchyV1:
-		if spec.Ngram != nil {
-			return "fulltext parser PATH_HIERARCHY does not support NGRAM parameters"
-		}
-	case ast.FullTextParserTypeStandardV1, ast.FullTextParserTypeMultilingualV1, ast.FullTextParserTypeExactV1:
-		if spec.Ngram != nil || spec.PathHierarchy != nil {
-			return "fulltext parser " + spec.ParserType.SQLName() + " does not support parameters"
-		}
+		dst.PathHierarchy = src.PathHierarchy
 	}
 	return ""
 }
@@ -20547,7 +20523,7 @@ yynewstate:
 			if spec.ParserType == ast.FullTextParserTypeInvalid {
 				spec.ParserName = ast.NewCIStr(parserName)
 			}
-			if errMsg := validateFullTextParserParams(spec); errMsg != "" {
+			if errMsg := spec.ValidateParams(); errMsg != "" {
 				yylex.AppendError(yylex.Errorf("%s", errMsg))
 				return 1
 			}

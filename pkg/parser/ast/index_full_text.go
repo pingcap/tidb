@@ -111,28 +111,6 @@ func GetFullTextParserTypeBySQLName(name string) FullTextParserType {
 	}
 }
 
-// GetFullTextParserTypeByName resolves either a SQL parser name such as NGRAM
-// or a persisted parser type such as NGRAM_V1.
-func GetFullTextParserTypeByName(name string) FullTextParserType {
-	if parserType := GetFullTextParserTypeBySQLName(name); parserType != FullTextParserTypeInvalid {
-		return parserType
-	}
-	switch FullTextParserType(strings.ToUpper(name)) {
-	case FullTextParserTypeStandardV1:
-		return FullTextParserTypeStandardV1
-	case FullTextParserTypeMultilingualV1:
-		return FullTextParserTypeMultilingualV1
-	case FullTextParserTypeNgramV1:
-		return FullTextParserTypeNgramV1
-	case FullTextParserTypeExactV1:
-		return FullTextParserTypeExactV1
-	case FullTextParserTypePathHierarchyV1:
-		return FullTextParserTypePathHierarchyV1
-	default:
-		return FullTextParserTypeInvalid
-	}
-}
-
 // FullTextIndexInfo is the information of a FULLTEXT index.
 type FullTextIndexInfo struct {
 	// ParserType is the legacy parser metadata for indexes that have one parser
@@ -217,23 +195,4 @@ func (i *FullTextIndexInfo) IndexFieldsForColumn(columnID int64) []FullTextIndex
 		}
 	}
 	return fields
-}
-
-// HasAnalyzerTypeForColumn reports whether a column has the specified analyzer.
-func (i *FullTextIndexInfo) HasAnalyzerTypeForColumn(columnID int64, analyzer FullTextAnalyzerType) bool {
-	for _, field := range i.IndexFieldsForColumn(columnID) {
-		if field.IndexFieldOption.AnalyzerType == analyzer {
-			return true
-		}
-	}
-	return false
-}
-
-// AnalyzerTypeForColumn returns the primary analyzer type for a column.
-func (i *FullTextIndexInfo) AnalyzerTypeForColumn(columnID int64) FullTextAnalyzerType {
-	indexField, ok := i.PrimaryIndexFieldForColumn(columnID)
-	if !ok {
-		return FullTextParserTypeInvalid
-	}
-	return indexField.IndexFieldOption.AnalyzerType
 }
