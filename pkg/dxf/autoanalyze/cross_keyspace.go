@@ -25,9 +25,25 @@ import (
 	tidbmeta "github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/session/syssession"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/statistics"
 	statsanalyze "github.com/pingcap/tidb/pkg/statistics/handle/analyze"
+	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 )
+
+// dispatcherJobRecorder stores the dispatcher's process ID in the analyze jobs, not the local one,
+// because KILL can reach the dispatcher but not this next-gen DXF service node.
+type dispatcherJobRecorder struct {
+	statstypes.AnalyzeJobRecorder
+	procID uint64
+}
+
+// InsertAnalyzeJob implements types.AnalyzeJobRecorder.
+func (r dispatcherJobRecorder) InsertAnalyzeJob(job *statistics.AnalyzeJob, instance string, _ uint64) error {
+	// TODO: instance is the address of this service node, and users see it in SHOW ANALYZE STATUS.
+	// Hide it there when SEM is on, as TIDB_SERVERS_INFO does.
+	return r.AnalyzeJobRecorder.InsertAnalyzeJob(job, instance, r.procID)
+}
 
 func runCrossKeyspace(
 	ctx context.Context,
@@ -41,6 +57,7 @@ func runCrossKeyspace(
 	defer pool.Close()
 	localHandle := localDom.StatsHandle()
 	statsHandle := statsanalyze.NewHandleWithoutCache(pool, localHandle.Pool(), localHandle)
+	statsHandle.AnalyzeJobRecorder = dispatcherJobRecorder{AnalyzeJobRecorder: statsHandle.AnalyzeJobRecorder, procID: meta.ProcessID}
 
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnStatsForegroundPriority)
 	return statsutil.CallWithSCtx(pool, func(sctx sessionctx.Context) error {
