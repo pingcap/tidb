@@ -655,6 +655,8 @@ func TestNestedMaterializedViewFastRefresh(t *testing.T) {
 }
 
 func TestNestedMaterializedViewFastRefreshMinMax(t *testing.T) {
+	t.Run("string_collation", testNestedMaterializedViewStringMinMax)
+
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -685,6 +687,40 @@ func TestNestedMaterializedViewFastRefreshMinMax(t *testing.T) {
 		"1 2 10 5",
 		"2 1 8 8",
 	))
+}
+
+func testNestedMaterializedViewStringMinMax(t *testing.T) {
+	for _, method := range []string{"fast", "complete delta apply"} {
+		t.Run(method, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t_nested_string (g int not null, h int not null, v varchar(10) collate utf8mb4_general_ci not null, key(g, h))")
+			tk.MustExec("insert into t_nested_string values (1, 1, 'a')")
+			tk.MustExec("create materialized view log on t_nested_string (g, h, v)")
+			tk.MustExec("create materialized view mv_string_parent (g, h, cnt, mn, mx) as select g, h, count(*), min(v), max(v) from t_nested_string group by g, h")
+			tk.MustExec("create materialized view log on mv_string_parent (g, h, cnt, mn, mx)")
+			tk.MustExec("create materialized view mv_string_child (g, cnt, mn, mx) as select g, count(*), min(mn), max(mx) from mv_string_parent group by g")
+			tk.MustExec("create materialized view log on mv_string_child (g, cnt, mn, mx)")
+			tk.MustExec("create materialized view mv_string_leaf (g, cnt) as select g, count(*) from mv_string_child where hex(mn) = '61' group by g")
+
+			// The child consumes both parent refreshes in one batch. Its old bytes no longer exist.
+			tk.MustExec("delete from t_nested_string")
+			tk.MustExec("refresh materialized view mv_string_parent fast")
+			tk.MustQuery("select count(*) from mv_string_parent").Check(testkit.Rows("0"))
+			tk.MustExec("insert into t_nested_string values (1, 1, 'A')")
+			tk.MustExec("refresh materialized view mv_string_parent fast")
+			tk.MustQuery("select g, h, cnt, hex(mn), hex(mx) from mv_string_parent").Check(testkit.Rows("1 1 1 41 41"))
+			tk.MustExec("refresh materialized view mv_string_child " + method)
+			tk.MustQuery("select g, cnt, hex(mn), hex(mx) from mv_string_child").Check(testkit.Rows("1 1 41 41"))
+			tk.MustQuery("select hex(mn), hex(mx), `_MLOG$_OLD_NEW` from `$mlog$mv_string_child` order by `_MLOG$_OLD_NEW`").Check(testkit.Rows("61 61 -1", "41 41 1"))
+			tk.MustExec("refresh materialized view mv_string_leaf fast")
+			tk.MustQuery("select * from mv_string_leaf").Check(testkit.Rows())
+
+			tk.MustExec("refresh materialized view mv_string_child " + method)
+			tk.MustQuery("select count(*) from `$mlog$mv_string_child`").Check(testkit.Rows("2"))
+		})
+	}
 }
 
 func testMaterializedViewRefreshWritesMLog(t *testing.T, refreshMethod string) {
@@ -2669,6 +2705,7 @@ func TestMaterializedViewRefreshFastAsOfTimestampMinMaxUsesTargetSnapshotSchema(
 
 func TestMaterializedViewRefreshFastMinMax(t *testing.T) {
 	t.Run("bit", testMaterializedViewRefreshFastMinMaxBit)
+	t.Run("string_collation", testMaterializedViewRefreshStringMinMax)
 
 	store, _ := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
@@ -2693,6 +2730,49 @@ func TestMaterializedViewRefreshFastMinMax(t *testing.T) {
 		"1 2 20 10",
 		"2 2 12 8",
 	))
+}
+
+func testMaterializedViewRefreshStringMinMax(t *testing.T) {
+	for _, field := range []struct {
+		name, columnType, replacement, hexValue string
+	}{
+		{"case_insensitive", "varchar(10) collate utf8mb4_general_ci", "A", "41"},
+		{"trailing_space", "varchar(10) collate utf8mb4_bin", "a ", "6120"},
+		{"binary", "varbinary(10)", "A", "41"},
+	} {
+		t.Run(field.name, func(t *testing.T) {
+			for _, method := range []string{"fast", "complete delta apply"} {
+				t.Run(method, func(t *testing.T) {
+					store := testkit.CreateMockStore(t)
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("create table t_string_minmax (g int not null, v " + field.columnType + ", key(g))")
+					tk.MustExec("insert into t_string_minmax values (1, 'a'), (2, null)")
+					tk.MustExec("create materialized view log on t_string_minmax (g, v)")
+					tk.MustExec("create materialized view mv_string_minmax (g, cnt, mn, mx) as select g, count(*), min(v), max(v) from t_string_minmax group by g")
+					tk.MustExec("create materialized view log on mv_string_minmax (g, cnt, mn, mx)")
+					tk.MustExec("update t_string_minmax set v = '" + field.replacement + "' where g = 1")
+					tk.MustExec("refresh materialized view mv_string_minmax " + method)
+					tk.MustQuery("select g, cnt, hex(mn), hex(mx) from mv_string_minmax order by g").Check(testkit.Rows(
+						"1 1 "+field.hexValue+" "+field.hexValue, "2 1 <nil> <nil>",
+					))
+					tk.MustQuery("select g, hex(mn), hex(mx), `_MLOG$_OLD_NEW` from `$mlog$mv_string_minmax` order by `_MLOG$_OLD_NEW`").Check(testkit.Rows(
+						"1 61 61 -1", "1 "+field.hexValue+" "+field.hexValue+" 1",
+					))
+					tk.MustExec("refresh materialized view mv_string_minmax " + method)
+					tk.MustQuery("select count(*) from `$mlog$mv_string_minmax`").Check(testkit.Rows("2"))
+
+					// Byte comparison must preserve NULL equality and NULL transitions.
+					tk.MustExec("update t_string_minmax set v = null where g = 1")
+					tk.MustExec("update t_string_minmax set v = 'A' where g = 2")
+					tk.MustExec("refresh materialized view mv_string_minmax " + method)
+					tk.MustQuery("select g, cnt, hex(mn), hex(mx) from mv_string_minmax order by g").Check(testkit.Rows(
+						"1 1 <nil> <nil>", "2 1 41 41",
+					))
+				})
+			}
+		})
+	}
 }
 
 func TestMaterializedViewRefreshFastMinMaxUsesSupportingIndex(t *testing.T) {
