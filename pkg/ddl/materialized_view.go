@@ -690,6 +690,16 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 		return err
 	}
 
+	if sel.Where != nil {
+		// Current-time functions can be folded within one statement, but their
+		// results can change between refreshes without producing any MLog rows.
+		currentTimeChecker := &mviewCurrentTimeChecker{}
+		ast.Walk(sel.Where, currentTimeChecker)
+		if currentTimeChecker.hasCurrentTime {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause must be deterministic")
+		}
+	}
+
 	// Validate Stage-1 query contract and ensure MV LOG columns cover query references.
 	queryAnalysis, err := validateCreateMaterializedViewQuery(
 		ctx,
@@ -1941,6 +1951,29 @@ func resolveMViewColumnName(col *ast.ColumnName, baseTableName *ast.TableName, f
 		return "", infoschema.ErrColumnNotExists.GenWithStackByArgs(col.Name.O, baseTableName.Name.O)
 	}
 	return colName, nil
+}
+
+type mviewCurrentTimeChecker struct {
+	hasCurrentTime bool
+}
+
+func (c *mviewCurrentTimeChecker) Enter(node ast.Node) bool {
+	if fn, ok := node.(*ast.FuncCallExpr); ok {
+		switch fn.FnName.L {
+		case ast.Now, ast.CurrentTimestamp, ast.LocalTime, ast.LocalTimestamp,
+			ast.Curdate, ast.CurrentDate, ast.UTCDate,
+			ast.Curtime, ast.CurrentTime, ast.UTCTime, ast.UTCTimestamp, ast.Sysdate,
+			ast.TiDBCurrentTso:
+			c.hasCurrentTime = true
+		case ast.UnixTimestamp:
+			c.hasCurrentTime = len(fn.Args) == 0
+		}
+	}
+	return c.hasCurrentTime
+}
+
+func (c *mviewCurrentTimeChecker) Leave(ast.Node) bool {
+	return !c.hasCurrentTime
 }
 
 func collectColumnNamesInExpr(expr ast.ExprNode) []*ast.ColumnName {
