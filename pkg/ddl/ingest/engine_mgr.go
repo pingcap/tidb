@@ -37,11 +37,16 @@ func (bc *litBackendCtx) Register(indexIDs []int64, uniques []bool, tbl table.Ta
 		ret = append(ret, en)
 	}
 	if l := len(ret); l > 0 {
-		if l != len(indexIDs) {
+		if l != len(indexIDs) || l != len(bc.engineOrder) {
 			return nil, errors.Errorf(
-				"engines index ID number mismatch: job ID %d, required number of index IDs: %d, actual number of engines: %d",
-				bc.jobID, len(indexIDs), l,
+				"engines index ID number mismatch: job ID %d, required number of index IDs: %d, actual number of engines: %d, matched engines: %d",
+				bc.jobID, len(indexIDs), len(bc.engineOrder), l,
 			)
+		}
+		for i, ei := range bc.engineOrder {
+			if ei.indexID != indexIDs[i] {
+				return nil, errors.Errorf("engines index ID order mismatch: job ID %d", bc.jobID)
+			}
 		}
 		return ret, nil
 	}
@@ -59,7 +64,13 @@ func (bc *litBackendCtx) Register(indexIDs []int64, uniques []bool, tbl table.Ta
 	openedEngines := make(map[int64]*engineInfo, numIdx)
 
 	for i, indexID := range indexIDs {
-		openedEngine, err := mgr.OpenEngine(bc.ctx, cfg, tbl.Meta().Name.L, int32(indexID))
+		var openedEngine *backend.OpenedEngine
+		err := LitDiskRoot.PreCheckUsage()
+		if err == nil {
+			openedEngine, err = mgr.OpenEngine(bc.ctx, cfg, tbl.Meta().Name.L, int32(indexID))
+		} else {
+			logDiskUsageDiagnostics(bc.ctx, bc.jobID, "open-engine", zap.Int64("indexID", indexID))
+		}
 		if err != nil {
 			logutil.Logger(bc.ctx).Warn(LitErrCreateEngineFail,
 				zap.Int64("job ID", bc.jobID),
@@ -67,7 +78,9 @@ func (bc *litBackendCtx) Register(indexIDs []int64, uniques []bool, tbl table.Ta
 				zap.Error(err))
 
 			for _, e := range openedEngines {
-				e.Close(true)
+				// A resumed checkpoint can still refer to these local files if
+				// this attempt loses ownership and the job is retried.
+				e.Close(bc.checkpointMgr == nil)
 			}
 			return nil, errors.Trace(err)
 		}
@@ -88,6 +101,7 @@ func (bc *litBackendCtx) Register(indexIDs []int64, uniques []bool, tbl table.Ta
 		ei := openedEngines[indexID]
 		ret = append(ret, ei)
 		bc.engines[indexID] = ei
+		bc.engineOrder = append(bc.engineOrder, ei)
 	}
 	bc.tbl = tbl
 
@@ -137,6 +151,7 @@ func (bc *litBackendCtx) FinishAndUnregisterEngines(opt UnregisterOpt) error {
 	}
 
 	bc.engines = make(map[int64]*engineInfo, 10)
+	bc.engineOrder = nil
 
 	return nil
 }
