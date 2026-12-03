@@ -35,14 +35,15 @@ import (
 )
 
 const (
-	// gcBarrierInterval is the cadence for renewing active query snapshot barriers.
-	gcBarrierInterval = time.Minute
 	// gcBarrierConcurrency bounds concurrent metadata fetches and per-keyspace
 	// PD renewals within a round so slow calls do not starve later tasks past gcBarrierTTL.
 	gcBarrierConcurrency = 8
 )
 
 var (
+	// gcBarrierInterval is the cadence for renewing active query snapshot barriers
+	// and also bounds the per-round metadata fetch phase below gcBarrierTTL.
+	gcBarrierInterval = time.Minute
 	// gcBarrierTTL covers several renewal rounds and a DXF owner switch.
 	gcBarrierTTL = 5 * time.Minute
 	// gcBarrierTaskTimeout bounds each metadata lookup and PD RPC so one stalled
@@ -121,9 +122,14 @@ func (d *gcBarrierDaemon) runOnce(ctx context.Context) {
 }
 
 func (d *gcBarrierDaemon) fetchSnapshots(ctx context.Context, unknown []int64) []querySnapshotTarget {
+	fetchCtx, cancel := context.WithTimeout(ctx, gcBarrierInterval)
+	defer cancel()
 	results, err := mydump.ParallelProcess(ctx, unknown, gcBarrierConcurrency,
-		func(ctx context.Context, taskID int64) (querySnapshotTarget, error) {
-			callCtx, cancel := context.WithTimeout(ctx, gcBarrierTaskTimeout)
+		func(_ context.Context, taskID int64) (querySnapshotTarget, error) {
+			if fetchCtx.Err() != nil {
+				return querySnapshotTarget{}, nil
+			}
+			callCtx, cancel := context.WithTimeout(fetchCtx, gcBarrierTaskTimeout)
 			defer cancel()
 			target, err := d.readTaskSnapshot(callCtx, taskID)
 			if err != nil {

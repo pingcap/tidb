@@ -263,16 +263,21 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 		return d, taskMgr, pdCli
 	}
 
-	overrideTiming := func(t *testing.T, ttl, timeout time.Duration) {
+	overrideTiming := func(t *testing.T, interval, ttl, timeout time.Duration) {
 		t.Helper()
-		origTTL, origTimeout := gcBarrierTTL, gcBarrierTaskTimeout
+		origInterval, origTTL, origTimeout := gcBarrierInterval, gcBarrierTTL, gcBarrierTaskTimeout
+		if interval > 0 {
+			gcBarrierInterval = interval
+		}
 		if ttl > 0 {
 			gcBarrierTTL = ttl
 		}
 		if timeout > 0 {
 			gcBarrierTaskTimeout = timeout
 		}
-		t.Cleanup(func() { gcBarrierTTL, gcBarrierTaskTimeout = origTTL, origTimeout })
+		t.Cleanup(func() {
+			gcBarrierInterval, gcBarrierTTL, gcBarrierTaskTimeout = origInterval, origTTL, origTimeout
+		})
 	}
 
 	startAdvancingGC := func(t *testing.T, gcCli *expiringGCStatesClient, interval time.Duration, targetTS uint64) func() {
@@ -353,7 +358,7 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 			ttl           = 200 * time.Millisecond
 			taskTimeout   = 30 * time.Millisecond
 		)
-		overrideTiming(t, ttl, taskTimeout)
+		overrideTiming(t, 0, ttl, taskTimeout)
 		gcCli := &expiringGCStatesClient{
 			barriers: map[string]expiringBarrierEntry{
 				gcBarrierID(healthyReadTS): {ts: healthyReadTS, expiresAt: time.Now().Add(ttl)},
@@ -387,7 +392,7 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 			rpcDelay     = 20 * time.Millisecond
 			ttl          = 200 * time.Millisecond
 		)
-		overrideTiming(t, ttl, 0)
+		overrideTiming(t, 0, ttl, 0)
 		ksIDMap := make(map[string]uint32, ksCount)
 		gcCli := &expiringGCStatesClient{
 			delay: rpcDelay,
@@ -426,45 +431,54 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 		require.LessOrEqual(t, gcCli.advanceGC(pausedReadTS+1000), pausedReadTS)
 	})
 
-	t.Run("known barrier renews immediately even when new metadata backlog exceeds TTL", func(t *testing.T) {
+	t.Run("periodic loop keeps known barrier alive across metadata backlog exceeding TTL", func(t *testing.T) {
 		const (
 			pausedReadTS = uint64(100)
-			stalledCount = 24
-			ttl          = 150 * time.Millisecond
-			taskTimeout  = 40 * time.Millisecond
+			stalledCount = 64
+			interval     = 40 * time.Millisecond
+			ttl          = 200 * time.Millisecond
+			taskTimeout  = 30 * time.Millisecond
 		)
-		overrideTiming(t, ttl, taskTimeout)
+		// Unbounded, 64 stalled lookups / 8 workers * 30ms = 240ms > 200ms TTL.
+		// Bounding fetchSnapshots to gcBarrierInterval (40ms) keeps RunPeriodic
+		// renewing the cached barrier through 3+ rounds while GC tries to advance.
+		overrideTiming(t, interval, ttl, taskTimeout)
 		gcCli := &expiringGCStatesClient{}
 		d, taskMgr, _ := newEnv(t, gcCli, map[string]uint32{"ks-healthy": 1001})
 
 		pausedBase, pausedFull := makeQueryTask(t, 1, "ks-healthy", proto.TaskStatePaused, pausedReadTS)
-		round2Basics := make([]*proto.TaskBase, 0, stalledCount+1)
+		backlogBasics := make([]*proto.TaskBase, 0, stalledCount+1)
 		for i := int64(2); i <= stalledCount+1; i++ {
 			b, _ := makeQueryTask(t, i, fmt.Sprintf("ks-stalled-%d", i), proto.TaskStatePending, 500)
-			round2Basics = append(round2Basics, b)
+			backlogBasics = append(backlogBasics, b)
 		}
-		round2Basics = append(round2Basics, pausedBase)
+		backlogBasics = append(backlogBasics, pausedBase)
 
-		gomock.InOrder(
-			taskMgr.EXPECT().GetAllTasks(gomock.Any()).Return([]*proto.TaskBase{pausedBase}, nil),
-			taskMgr.EXPECT().GetAllTasks(gomock.Any()).Return(round2Basics, nil),
-		)
+		var rounds atomic.Int32
+		taskMgr.EXPECT().GetAllTasks(gomock.Any()).DoAndReturn(func(context.Context) ([]*proto.TaskBase, error) {
+			if rounds.Add(1) == 1 {
+				return []*proto.TaskBase{pausedBase}, nil
+			}
+			return backlogBasics, nil
+		}).AnyTimes()
 		taskMgr.EXPECT().GetTaskByID(gomock.Any(), int64(1)).Return(pausedFull, nil).Times(1)
 		taskMgr.EXPECT().GetTaskByID(gomock.Any(), gomock.Not(int64(1))).DoAndReturn(func(ctx context.Context, _ int64) (*proto.Task, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
-		}).Times(stalledCount)
+		}).AnyTimes()
 
-		d.runOnce(context.Background())
-		require.EqualValues(t, 1, gcCli.renewed.Load())
+		stopGC := startAdvancingGC(t, gcCli, 10*time.Millisecond, pausedReadTS+1000)
+		runCtx, cancel := context.WithCancel(context.Background())
+		var wg tidbutil.WaitGroupWrapper
+		wg.Run(func() { d.Run(runCtx) })
 
-		// Wait until 50ms remain (< 120ms backlog), then run round 2 under active GC.
-		time.Sleep(100 * time.Millisecond)
-		stopGC := startAdvancingGC(t, gcCli, 5*time.Millisecond, pausedReadTS+1000)
-		d.runOnce(context.Background())
+		require.Eventually(t, func() bool {
+			return gcCli.renewed.Load() >= 3
+		}, 2*time.Second, 10*time.Millisecond)
+		cancel()
+		wg.Wait()
 		stopGC()
 
-		require.EqualValues(t, 2, gcCli.renewed.Load())
 		require.Zero(t, gcCli.rejected.Load())
 		require.LessOrEqual(t, gcCli.advanceGC(pausedReadTS+1000), pausedReadTS)
 	})
