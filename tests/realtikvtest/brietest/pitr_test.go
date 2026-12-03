@@ -378,6 +378,7 @@ func (s simpleWorkload) cleanSimpleData(kit *LogBackupKit) {
 }
 
 func TestPiTRAndBackupInSQL(t *testing.T) {
+	t.Skip("storage-engine lacks legacy log backup: https://git.pingcap.cn/pingkai/storage-engine/issues/1397")
 	kit := NewLogBackupKit(t)
 	s := kit.simpleWorkload()
 	s.createSimpleTableWithData(kit)
@@ -408,6 +409,7 @@ func TestPiTRAndBackupInSQL(t *testing.T) {
 }
 
 func TestPiTRAndRestoreFromMid(t *testing.T) {
+	t.Skip("storage-engine lacks legacy log backup: https://git.pingcap.cn/pingkai/storage-engine/issues/1397")
 	kit := NewLogBackupKit(t)
 	s := kit.simpleWorkload()
 	s.createSimpleTableWithData(kit)
@@ -460,6 +462,7 @@ func TestPiTRAndRestoreFromMid(t *testing.T) {
 }
 
 func TestPiTRAndManyBackups(t *testing.T) {
+	t.Skip("storage-engine lacks legacy log backup: https://git.pingcap.cn/pingkai/storage-engine/issues/1397")
 	kit := NewLogBackupKit(t)
 	s := kit.simpleWorkload()
 	s.createSimpleTableWithData(kit)
@@ -607,6 +610,7 @@ func TestPiTRAndBothEncrypted(t *testing.T) {
 }
 
 func TestPiTRAndFailureRestore(t *testing.T) {
+	t.Skip("storage-engine lacks legacy log backup: https://git.pingcap.cn/pingkai/storage-engine/issues/1397")
 	kit := NewLogBackupKit(t)
 	s := kit.simpleWorkload()
 	s.createSimpleTableWithData(kit)

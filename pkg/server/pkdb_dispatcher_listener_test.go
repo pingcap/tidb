@@ -5,6 +5,7 @@ package server
 import (
 	"errors"
 	"net"
+	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -34,9 +35,15 @@ func TestSQLDispatcherPreservesPublicAddressWithSocketOnlyListener(t *testing.T)
 			cfg.Host = "127.0.0.1"
 			cfg.AdvertiseAddress = "127.0.0.1"
 			cfg.Port = port
-			cfg.Socket = filepath.Join(t.TempDir(), "go.sock")
+			// t.TempDir includes the test name, which exceeds the UDS path limit in CI.
+			dir, err := os.MkdirTemp("", "dispatcher-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			cfg.Socket = filepath.Join(dir, "go.sock")
 			s := &Server{cfg: cfg}
-			err := s.initTiDBListener()
+			err = s.initTiDBListener()
 			if s.listener != nil {
 				defer s.listener.Close()
 			}

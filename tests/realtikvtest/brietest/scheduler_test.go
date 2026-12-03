@@ -297,6 +297,7 @@ func checkSchedulerPausingBehavior(t *testing.T, baselineKeyRanges map[string][]
 // TestLogRestoreFineGrainedSchedulerPausing tests that log restore uses fine-grained
 // scheduler pausing when filters are specified
 func TestLogRestoreFineGrainedSchedulerPausing(t *testing.T) {
+	t.Skip("storage-engine lacks legacy log backup: https://git.pingcap.cn/pingkai/storage-engine/issues/1397")
 	kit := NewLogBackupKit(t)
 	taskName := "test-fine-grained-scheduler"
 

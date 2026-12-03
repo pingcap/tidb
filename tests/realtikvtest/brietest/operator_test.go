@@ -176,6 +176,7 @@ func verifySchedulerNotStopped(t *require.Assertions, cfg operator.PauseGcConfig
 }
 
 func TestOperator(t *testing.T) {
+	t.Skip("storage-engine lacks PrepareSnapshotBackup: https://git.pingcap.cn/pingkai/storage-engine/issues/1397")
 	req := require.New(t)
 	rd := make(chan struct{})
 	ex := make(chan struct{})
