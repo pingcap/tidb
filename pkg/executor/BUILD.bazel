@@ -125,6 +125,7 @@ go_library(
         "//pkg/config/diagnosticmode",
         "//pkg/config/kerneltype",
         "//pkg/ddl",
+        "//pkg/ddl/copr",
         "//pkg/ddl/label",
         "//pkg/ddl/placement",
         "//pkg/ddl/schematracker",

@@ -23,11 +23,11 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/ddl/copr"
 	"github.com/pingcap/tidb/pkg/distsql"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
@@ -515,33 +515,29 @@ func (w *checkIndexWorker) scanMVTableSide(
 	cb mvEntryCallback,
 ) error {
 	tblMeta := w.table.Meta()
-	plan := buildMVTableScanPlan(tblMeta, idxInfo)
-
-	exprCols, _, err := expression.ColumnInfos2ColumnsAndNames(
-		se.GetExprCtx(), ast.NewCIStr(w.e.dbName), tblMeta.Name, tblMeta.Columns, tblMeta,
-	)
+	sc := se.GetSessionVars().StmtCtx
+	copCtx, err := copr.NewCopContextSingleIndex(se.GetExprCtx(), sc.PushDownFlags(), tblMeta, idxInfo, kv.InternalTxnAdmin)
 	if err != nil {
 		return err
 	}
-	allVirtualIdx, allVirtualRetTypes := buildVirtualColumnInfo(expression.NewSchema(exprCols...), tblMeta.Columns)
-	virtualColIndex := make([]int, 0, len(allVirtualIdx))
-	virtualRetTypes := make([]*types.FieldType, 0, len(allVirtualRetTypes))
-	for i, colIdx := range allVirtualIdx {
-		if plan.neededCols[colIdx] {
-			virtualColIndex = append(virtualColIndex, colIdx)
-			virtualRetTypes = append(virtualRetTypes, allVirtualRetTypes[i])
+	base := copCtx.GetBase()
+	idxOffsets := copCtx.IndexColumnOutputOffsets(idxInfo.ID)
+	handleCols := buildMVHandleColsFromCopBase(tblMeta, base)
+
+	var condExpr expression.Expression
+	if idxInfo.HasCondition() {
+		schema, names := base.GetSchemaAndNames()
+		condExpr, err = expression.ParseSimpleExpr(
+			base.ExprCtx, idxInfo.ConditionExprString,
+			expression.WithInputSchemaAndNames(schema, names, tblMeta),
+		)
+		if err != nil {
+			return err
 		}
 	}
 
-	sc := se.GetSessionVars().StmtCtx
-	initCap := se.GetSessionVars().InitChunkSize
-	maxCap := se.GetSessionVars().MaxChunkSize
-	scanChk := chunk.New(plan.scanFieldTypes, initCap, maxCap)
-	fullChk := chunk.New(plan.fullFieldTypes, 0, 0)
-	var dummyCol0 *chunk.Column
-	if !plan.col0InScan {
-		dummyCol0 = chunk.NewColumn(types.NewFieldType(mysql.TypeLonglong), maxCap)
-	}
+	evalCtx := se.GetExprCtx().GetEvalCtx()
+	chk := chunk.New(base.FieldTypes, se.GetSessionVars().InitChunkSize, se.GetSessionVars().MaxChunkSize)
 	idxVals := make([]types.Datum, len(idxInfo.Columns))
 	rowSeenKeys := make(map[string]struct{})
 	var keyBuf []byte
@@ -555,7 +551,7 @@ func (w *checkIndexWorker) scanMVTableSide(
 
 	for _, phyTbl := range target.phyTables {
 		phyID := phyTbl.GetPhysicalID()
-		dagReq, err := buildMVTableScanDAGPB(se, tblMeta, phyID, plan.scanCols)
+		dagReq, err := buildMVTableScanDAGPB(se, tblMeta, phyID, base.ColumnInfos)
 		if err != nil {
 			return err
 		}
@@ -575,7 +571,7 @@ func (w *checkIndexWorker) scanMVTableSide(
 			return err
 		}
 
-		result, err := distsql.Select(ctx, se.GetDistSQLCtx(), kvReq, plan.scanFieldTypes)
+		result, err := distsql.Select(ctx, se.GetDistSQLCtx(), kvReq, base.FieldTypes)
 		if err != nil {
 			return err
 		}
@@ -583,36 +579,31 @@ func (w *checkIndexWorker) scanMVTableSide(
 		scanErr := func() error {
 			defer terror.Call(result.Close)
 			for {
-				if err := result.Next(ctx, scanChk); err != nil {
+				if err := result.Next(ctx, chk); err != nil {
 					return err
 				}
-				numRows := scanChk.NumRows()
-				if numRows == 0 {
+				if chk.NumRows() == 0 {
 					return nil
 				}
-				if dummyCol0 != nil {
-					dummyCol0.ResizeInt64(numRows, true)
-					fullChk.SetCol(0, dummyCol0)
-				}
-				for scanIdx, origOffset := range plan.scanOrigOffsets {
-					fullChk.SetCol(origOffset, scanChk.Column(scanIdx))
-				}
-				if err := table.FillVirtualColumnValue(virtualRetTypes, virtualColIndex, exprCols, tblMeta.Columns, se.GetExprCtx(), fullChk); err != nil {
+				if err := table.FillVirtualColumnValue(
+					base.VirtualColumnsFieldTypes, base.VirtualColumnsOutputOffsets,
+					base.ExprColumnInfos, base.ColumnInfos, se.GetExprCtx(), chk,
+				); err != nil {
 					return err
 				}
-				iter := chunk.NewIterator4Chunk(fullChk)
+				iter := chunk.NewIterator4Chunk(chk)
 				for row := iter.Begin(); row != iter.End(); row = iter.Next() {
-					if idxInfo.HasCondition() {
-						meet, err := target.idx.MeetPartialConditionWithChunk(row)
+					if condExpr != nil {
+						v, isNull, err := condExpr.EvalInt(evalCtx, row)
 						if err != nil {
 							return err
 						}
-						if !meet {
+						if isNull || v == 0 {
 							continue
 						}
 					}
 
-					handle, err := plan.handleCols.BuildHandle(sc, row)
+					handle, err := handleCols.BuildHandle(sc, row)
 					if err != nil {
 						return err
 					}
@@ -621,9 +612,8 @@ func (w *checkIndexWorker) scanMVTableSide(
 					}
 					handleHash := mvIndexHandleHash(handle.Encoded(), phyID, idxInfo.Global)
 
-					for i, idxCol := range idxInfo.Columns {
-						tblCol := tblMeta.Columns[idxCol.Offset]
-						val := row.GetDatum(idxCol.Offset, &tblCol.FieldType)
+					for i, off := range idxOffsets {
+						val := row.GetDatum(off, base.FieldTypes[off])
 						val.Copy(&idxVals[i])
 					}
 
@@ -753,125 +743,26 @@ func (w *checkIndexWorker) scanMVIndexSide(
 	}
 }
 
-type mvTableScanPlan struct {
-	scanCols        []*model.ColumnInfo
-	scanFieldTypes  []*types.FieldType
-	scanOrigOffsets []int
-	fullFieldTypes  []*types.FieldType
-	neededCols      []bool
-	handleCols      plannerutil.HandleCols
-	col0InScan      bool
-}
-
-// buildMVTableScanPlan projects the table scan to only the physical columns needed
-// by handle extraction, index columns, and transitive virtual-column dependencies
-// (falling back to all columns when a partial-index condition is present), while
-// mapping scanned columns back to original tblInfo.Columns offsets with zero copy.
-func buildMVTableScanPlan(tblInfo *model.TableInfo, idxInfo *model.IndexInfo) mvTableScanPlan {
-	numTblCols := len(tblInfo.Columns)
-	needed := make([]bool, numTblCols)
-	if idxInfo.HasCondition() {
-		for i := range needed {
-			needed[i] = true
-		}
-	} else {
-		switch {
-		case tblInfo.IsCommonHandle:
-			pkIdx := tables.FindPrimaryIndex(tblInfo)
-			for _, pkCol := range pkIdx.Columns {
-				needed[pkCol.Offset] = true
-			}
-		case tblInfo.PKIsHandle:
-			needed[tblInfo.GetPkColInfo().Offset] = true
-		}
-		for _, idxCol := range idxInfo.Columns {
-			needed[idxCol.Offset] = true
-		}
-		// Transitive closure over virtual generated column dependencies.
-		colByName := make(map[string]int, numTblCols)
-		for i, c := range tblInfo.Columns {
-			colByName[c.Name.L] = i
-		}
-		for changed := true; changed; {
-			changed = false
-			for i, c := range tblInfo.Columns {
-				if !needed[i] || !c.IsVirtualGenerated() {
-					continue
-				}
-				for depName := range c.Dependences {
-					if depIdx, ok := colByName[depName]; ok && !needed[depIdx] {
-						needed[depIdx] = true
-						changed = true
-					}
-				}
+func buildMVHandleColsFromCopBase(tblInfo *model.TableInfo, base *copr.CopContextBase) plannerutil.HandleCols {
+	if tblInfo.IsCommonHandle {
+		pkIdx := base.PrimaryKeyInfo
+		tblExprCols := make([]*expression.Column, len(tblInfo.Columns))
+		for i, pkCol := range pkIdx.Columns {
+			off := base.HandleOutputOffsets[i]
+			tblExprCols[pkCol.Offset] = &expression.Column{
+				ID:      tblInfo.Columns[pkCol.Offset].ID,
+				Index:   off,
+				RetType: base.FieldTypes[off],
 			}
 		}
+		return plannerutil.NewCommonHandleCols(tblInfo, pkIdx, tblExprCols)
 	}
-
-	fullFieldTypes := make([]*types.FieldType, numTblCols, numTblCols+1)
-	for i, c := range tblInfo.Columns {
-		fullFieldTypes[i] = &c.FieldType
-	}
-
-	scanCols := make([]*model.ColumnInfo, 0, numTblCols+1)
-	scanFieldTypes := make([]*types.FieldType, 0, numTblCols+1)
-	scanOrigOffsets := make([]int, 0, numTblCols+1)
-	col0InScan := false
-	for i, c := range tblInfo.Columns {
-		if !needed[i] || c.IsVirtualGenerated() {
-			continue
-		}
-		if i == 0 {
-			col0InScan = true
-		}
-		scanCols = append(scanCols, c)
-		scanFieldTypes = append(scanFieldTypes, &c.FieldType)
-		scanOrigOffsets = append(scanOrigOffsets, i)
-	}
-
-	var handleCols plannerutil.HandleCols
-	switch {
-	case tblInfo.IsCommonHandle:
-		pkIdx := tables.FindPrimaryIndex(tblInfo)
-		tblExprCols := make([]*expression.Column, numTblCols)
-		for i, c := range tblInfo.Columns {
-			tblExprCols[i] = &expression.Column{
-				ID:      c.ID,
-				Index:   i,
-				RetType: &c.FieldType,
-			}
-		}
-		handleCols = plannerutil.NewCommonHandleCols(tblInfo, pkIdx, tblExprCols)
-	case tblInfo.PKIsHandle:
-		pkCol := tblInfo.GetPkColInfo()
-		handleCols = plannerutil.NewIntHandleCols(&expression.Column{
-			ID:      pkCol.ID,
-			Index:   pkCol.Offset,
-			RetType: &pkCol.FieldType,
-		})
-	default:
-		extra := model.NewExtraHandleColInfo()
-		extra.Offset = numTblCols
-		scanCols = append(scanCols, extra)
-		scanFieldTypes = append(scanFieldTypes, &extra.FieldType)
-		scanOrigOffsets = append(scanOrigOffsets, numTblCols)
-		fullFieldTypes = append(fullFieldTypes, &extra.FieldType)
-		handleCols = plannerutil.NewIntHandleCols(&expression.Column{
-			ID:      model.ExtraHandleID,
-			Index:   numTblCols,
-			RetType: types.NewFieldType(mysql.TypeLonglong),
-		})
-	}
-
-	return mvTableScanPlan{
-		scanCols:        scanCols,
-		scanFieldTypes:  scanFieldTypes,
-		scanOrigOffsets: scanOrigOffsets,
-		fullFieldTypes:  fullFieldTypes,
-		neededCols:      needed,
-		handleCols:      handleCols,
-		col0InScan:      col0InScan,
-	}
+	off := base.HandleOutputOffsets[0]
+	return plannerutil.NewIntHandleCols(&expression.Column{
+		ID:      base.ColumnInfos[off].ID,
+		Index:   off,
+		RetType: base.FieldTypes[off],
+	})
 }
 
 // buildMVIndexScanCols builds the exact column layout expected by TiKV IndexScan:
