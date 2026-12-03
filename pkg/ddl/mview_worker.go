@@ -16,6 +16,7 @@ package ddl
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -25,6 +26,8 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
+	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
+	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -32,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
+	"github.com/pingcap/tidb/pkg/util/backoff"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/mviewutil"
@@ -39,7 +43,10 @@ import (
 	"go.uber.org/zap"
 )
 
-const materializedViewInfoDeleteBatchSize = 1000
+const (
+	materializedViewInfoDeleteBatchSize = 1000
+	mviewBuildElementType               = "_mvb_"
+)
 
 func (w *worker) onCreateMaterializedViewLog(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	args, err := model.GetCreateMaterializedViewLogArgs(job)
@@ -279,35 +286,46 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 		return ver, nil
 
 	case model.StateWriteReorganization:
+		var buildReadTS uint64
 		if w.getReorgCtx(job.ID) == nil {
-			hasRows, checkErr := w.hasCreateMaterializedViewBuildRows(jobCtx.stepCtx, job.SchemaName, mviewTableInfo.Name.O)
-			if checkErr != nil {
-				job.State = model.JobStateRollingback
-				return ver, errors.Trace(checkErr)
+			buildReadTS, err = w.loadCreateMaterializedViewBuildResult(jobCtx.stepCtx, job.ID, job.TableID)
+			if err != nil {
+				return ver, errors.Trace(err)
 			}
-			if hasRows {
-				job.State = model.JobStateRollingback
-				return ver, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: detected residual build rows on retry")
+			if buildReadTS == 0 {
+				hasRows, checkErr := w.hasCreateMaterializedViewBuildRows(jobCtx.stepCtx, job.SchemaName, mviewTableInfo.Name.O)
+				if checkErr != nil {
+					job.State = model.JobStateRollingback
+					return ver, errors.Trace(checkErr)
+				}
+				if hasRows {
+					job.State = model.JobStateRollingback
+					return ver, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: detected residual build rows on retry")
+				}
 			}
 		}
-		reorg := &reorgInfo{Job: job, jobCtx: jobCtx}
-		storeName := ""
-		if jobCtx.store != nil {
-			storeName = jobCtx.store.Name()
-		}
-		err = w.runReorgJob(jobCtx, reorg, mviewTableInfo, func() error {
-			return w.buildCreateMaterializedViewData(jobCtx.stepCtx, storeName, job, mviewTableInfo)
-		})
-		if err != nil {
-			if dbterror.ErrPausedDDLJob.Equal(err) || isCreateMaterializedViewPausedErr(jobCtx, err) || dbterror.ErrWaitReorgTimeout.Equal(err) {
-				return ver, nil
+		if buildReadTS != 0 {
+			job.SnapshotVer = buildReadTS
+		} else {
+			reorg := &reorgInfo{Job: job, jobCtx: jobCtx}
+			storeName := ""
+			if jobCtx.store != nil {
+				storeName = jobCtx.store.Name()
 			}
-			if isCreateMaterializedViewCancelledErr(jobCtx, err) {
+			err = w.runReorgJob(jobCtx, reorg, mviewTableInfo, func() error {
+				return w.buildCreateMaterializedViewData(jobCtx.stepCtx, storeName, job, mviewTableInfo)
+			})
+			if err != nil {
+				if dbterror.ErrPausedDDLJob.Equal(err) || isCreateMaterializedViewPausedErr(jobCtx, err) || dbterror.ErrWaitReorgTimeout.Equal(err) {
+					return ver, nil
+				}
+				if isCreateMaterializedViewCancelledErr(jobCtx, err) {
+					job.State = model.JobStateRollingback
+					return ver, nil
+				}
 				job.State = model.JobStateRollingback
-				return ver, nil
+				return ver, errors.Trace(err)
 			}
-			job.State = model.JobStateRollingback
-			return ver, errors.Trace(err)
 		}
 		failpoint.Inject("mockCreateMaterializedViewPostBuildRetryableErr", func(val failpoint.Value) {
 			if val.(bool) {
@@ -331,11 +349,15 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 			mlogIDs = append(mlogIDs, base.MaterializedViewBase.MLogID)
 		}
 		if err = w.upsertCreateMaterializedViewRefreshInfo(jobCtx, job.SchemaName, mviewTableInfo, job.SnapshotVer); err != nil {
-			job.State = model.JobStateRollingback
+			if !isRetryableJobError(err, job.ErrorCount) {
+				job.State = model.JobStateRollingback
+			}
 			return ver, errors.Trace(err)
 		}
 		if err := w.insertMViewRefreshSourceInfo(jobCtx, mviewTableInfo.ID, mlogIDs); err != nil {
-			job.State = model.JobStateRollingback
+			if !isRetryableJobError(err, job.ErrorCount) {
+				job.State = model.JobStateRollingback
+			}
 			return ver, errors.Trace(err)
 		}
 		failpoint.InjectCall("afterCreateMaterializedViewSuccessRefreshInfoUpsert")
@@ -346,12 +368,16 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 		})
 		mviewTableInfo.MaterializedView.InitBuildState = model.MViewInitBuildReady
 		if err = updateTable(jobCtx.metaMut, job.SchemaID, mviewTableInfo, true); err != nil {
-			job.State = model.JobStateRollingback
+			if !isRetryableJobError(err, job.ErrorCount) {
+				job.State = model.JobStateRollingback
+			}
 			return ver, errors.Trace(err)
 		}
 		ver, err = updateSchemaVersion(jobCtx, job)
 		if err != nil {
-			job.State = model.JobStateRollingback
+			if !isRetryableJobError(err, job.ErrorCount) {
+				job.State = model.JobStateRollingback
+			}
 			return ver, errors.Trace(err)
 		}
 		finished = append(finished, mviewTableInfo)
@@ -657,10 +683,106 @@ func initCreateMaterializedViewBuildSession(sessCtx sessionctx.Context, job *mod
 	}, nil
 }
 
-func (w *worker) setCreateMaterializedViewBuildReadTSInReorgCtx(jobID int64, readTS uint64) error {
-	rc := w.getReorgCtx(jobID)
+type mviewBuildResult struct {
+	ReadTS uint64 `json:"mview_build_read_tso"`
+}
+
+func readCreateMaterializedViewBuildResult(ctx context.Context, se *sess.Session, jobID, tableID int64) (uint64, error) {
+	rows, err := se.Execute(ctx,
+		"SELECT reorg_meta FROM mysql.tidb_ddl_reorg WHERE job_id = %? AND ele_id = %? AND ele_type = %? AND physical_id = %?",
+		"get-mview-build-result", jobID, tableID, mviewBuildElementType, tableID)
+	if err != nil || len(rows) == 0 {
+		return 0, errors.Trace(err)
+	}
+	var result mviewBuildResult
+	if err = json.Unmarshal(rows[0].GetBytes(0), &result); err != nil {
+		return 0, errors.Annotate(err, "decode materialized view build result")
+	}
+	if result.ReadTS == 0 {
+		return 0, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: invalid persisted build read tso")
+	}
+	return result.ReadTS, nil
+}
+
+func (w *worker) loadCreateMaterializedViewBuildResult(ctx context.Context, jobID, tableID int64) (uint64, error) {
+	// The outer DDL transaction can predate the completed build's checkpoint.
+	// Read through another session so retries observe the committed result.
+	sctx, err := w.sessPool.Get()
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	defer w.sessPool.Put(sctx)
+	return readCreateMaterializedViewBuildResult(ctx, sess.NewSession(sctx), jobID, tableID)
+}
+
+// finishCreateMaterializedViewBuild makes a successful build recoverable before
+// runReorgJob consumes its result and removes the in-memory reorg context.
+func (w *worker) finishCreateMaterializedViewBuild(ctx context.Context, job *model.Job, readTS uint64) error {
+	rc := w.getReorgCtx(job.ID)
 	if rc == nil {
 		return dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: reorg context missing")
+	}
+	if readTS == 0 {
+		return dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: invalid build read tso")
+	}
+	result, err := json.Marshal(mviewBuildResult{ReadTS: readTS})
+	if err != nil {
+		return errors.Trace(err)
+	}
+	sctx, err := w.sessPool.Get()
+	if err != nil {
+		return errors.Trace(err)
+	}
+	defer w.sessPool.Put(sctx)
+	se := sess.NewSession(sctx)
+	backoffer := backoff.NewExponential(scheduler.RetrySQLInterval, 2, scheduler.RetrySQLMaxInterval)
+	err = handle.RunWithRetry(ctx, scheduler.RetrySQLTimes, backoffer, logutil.DDLLogger().With(zap.Int64("jobID", job.ID)),
+		func(ctx context.Context) (bool, error) {
+			if err := w.isReorgRunnable(ctx, false); err != nil {
+				return false, err
+			}
+			err := func() error {
+				if err := se.BeginPessimistic(ctx); err != nil {
+					return err
+				}
+				defer se.Rollback()
+				// Serialize with terminal job removal, so an old worker cannot
+				// recreate a checkpoint after the job's cleanup has completed.
+				rows, err := se.Execute(ctx, "SELECT job_id FROM mysql.tidb_ddl_job WHERE job_id = %? FOR UPDATE",
+					"lock-mview-build-job", job.ID)
+				if err != nil {
+					return err
+				}
+				if len(rows) == 0 {
+					return dbterror.ErrCancelledDDLJob
+				}
+				// Keep a previously committed result immutable. Retrying an
+				// uncertain commit must not replace the successful build's TSO.
+				_, err = se.Execute(ctx,
+					"INSERT INTO mysql.tidb_ddl_reorg (job_id, ele_id, ele_type, physical_id, reorg_meta) VALUES (%?, %?, %?, %?, %?) ON DUPLICATE KEY UPDATE reorg_meta = reorg_meta",
+					"save-mview-build-result", job.ID, job.TableID, mviewBuildElementType, job.TableID, result)
+				if err != nil {
+					return err
+				}
+				persistedTS, err := readCreateMaterializedViewBuildResult(ctx, se, job.ID, job.TableID)
+				if err != nil {
+					return err
+				}
+				if persistedTS != readTS {
+					return dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: conflicting persisted build read tso")
+				}
+				failpoint.InjectCall("beforeCreateMaterializedViewBuildResultCommit", job.ID, readTS, &err)
+				if err != nil {
+					return err
+				}
+				err = se.Commit(ctx)
+				failpoint.InjectCall("afterCreateMaterializedViewBuildResultCommit", job.ID, readTS, &err)
+				return err
+			}()
+			return err != nil && isRetryableError(err, true), err
+		})
+	if err != nil {
+		return errors.Trace(err)
 	}
 	rc.setSnapshotVer(readTS)
 	return nil
@@ -690,7 +812,7 @@ func (w *worker) buildCreateMaterializedViewDataByImport(ctx context.Context, jo
 	if err != nil {
 		return errors.Trace(err)
 	}
-	return errors.Trace(w.setCreateMaterializedViewBuildReadTSInReorgCtx(job.ID, readTS))
+	return errors.Trace(w.finishCreateMaterializedViewBuild(ctx, job, readTS))
 }
 
 func (w *worker) buildCreateMaterializedViewDataByInsert(ctx context.Context, job *model.Job, mviewTableInfo *model.TableInfo) error {
@@ -716,7 +838,7 @@ func (w *worker) buildCreateMaterializedViewDataByInsert(ctx context.Context, jo
 	if err != nil {
 		return errors.Trace(err)
 	}
-	return errors.Trace(w.setCreateMaterializedViewBuildReadTSInReorgCtx(job.ID, readTS))
+	return errors.Trace(w.finishCreateMaterializedViewBuild(ctx, job, readTS))
 }
 
 func (w *worker) buildCreateMaterializedViewData(ctx context.Context, storeName string, job *model.Job, mviewTableInfo *model.TableInfo) error {
@@ -807,7 +929,9 @@ func (w *worker) upsertCreateMaterializedViewRefreshInfo(jobCtx *jobContext, mvi
 	}
 	lastSuccess := time.Now().Unix()
 	jobCtx.mustRollbackTxnOnError = true
-	return errors.Trace(execCreateMaterializedViewRefreshInfoUpsert(ctx, w.sess, mviewTableInfo.ID, readTS, &lastSuccess, next, shouldUpdate))
+	err = execCreateMaterializedViewRefreshInfoUpsert(ctx, w.sess, mviewTableInfo.ID, readTS, &lastSuccess, next, shouldUpdate)
+	failpoint.InjectCall("afterCreateMaterializedViewRefreshInfoWrite", &err)
+	return errors.Trace(err)
 }
 
 func (w *worker) upsertCreateMaterializedViewLogPurgeInfo(jobCtx *jobContext, mlogSchemaName string, mlogTableInfo *model.TableInfo) error {

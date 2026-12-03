@@ -419,6 +419,113 @@ func TestCreateMaterializedViewRefreshInfoUpsertFailureRollback(t *testing.T) {
 	require.Empty(t, baseTable.Meta().MaterializedViewBase.MViewIDs)
 }
 
+func TestCreateMaterializedViewRetryUsesBuildResult(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		failpoint        string
+		failResultCommit bool
+		ambiguousCommit  bool
+		failFinalTxn     bool
+		failRefreshInfo  bool
+		empty            bool
+	}{
+		{name: "after build", failpoint: "mockCreateMaterializedViewPostBuildRetryableErr"},
+		{name: "after refresh info", failpoint: "mockCreateMaterializedViewPostBuildAfterRefreshInfoUpsertRetryableErr"},
+		{name: "final metadata transaction", failFinalTxn: true},
+		{name: "refresh info write", failRefreshInfo: true},
+		{name: "result commit", failResultCommit: true},
+		{name: "ambiguous result commit", ambiguousCommit: true},
+		{name: "empty build", failpoint: "mockCreateMaterializedViewPostBuildRetryableErr", empty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t (a int, b int not null)")
+			if !tc.empty {
+				tk.MustExec("insert into t values (1, 10), (1, 5), (null, 7), (null, 3)")
+			}
+			tk.MustExec("create materialized view log on t (a, b) purge next date_add(now(), interval 1 hour)")
+			if tc.failpoint != "" {
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/"+tc.failpoint, "1*return(true)")
+			}
+			var builds, resultAttempts atomic.Int32
+			var readTS atomic.Uint64
+			var jobID atomic.Int64
+			var changedTS, uncommittedVisible, committedMissing atomic.Bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildMaintainMemQuotaApplied", func(int64) {
+				builds.Add(1)
+			})
+			checkTK := newMViewTestKit(t, store)
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeCreateMaterializedViewBuildResultCommit", func(id int64, ts uint64, err *error) {
+				jobID.Store(id)
+				if !readTS.CompareAndSwap(0, ts) && readTS.Load() != ts {
+					changedTS.Store(true)
+				}
+				if resultAttempts.Add(1) == 1 && tc.failResultCommit {
+					rows := checkTK.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_ddl_reorg where job_id = %d", id)).Rows()
+					uncommittedVisible.Store(fmt.Sprint(rows[0][0]) != "0")
+					*err = kv.ErrTxnRetryable
+				}
+			})
+			if tc.ambiguousCommit {
+				var injected atomic.Bool
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterCreateMaterializedViewBuildResultCommit", func(id int64, _ uint64, err *error) {
+					if injected.CompareAndSwap(false, true) {
+						rows := checkTK.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_ddl_reorg where job_id = %d", id)).Rows()
+						committedMissing.Store(fmt.Sprint(rows[0][0]) != "1")
+						*err = kv.ErrTxnRetryable
+					}
+				})
+			}
+			var refreshFailed atomic.Bool
+			if tc.failRefreshInfo {
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterCreateMaterializedViewRefreshInfoWrite", func(err *error) {
+					if *err == nil && refreshFailed.CompareAndSwap(false, true) {
+						*err = kv.ErrTxnRetryable
+					}
+				})
+			}
+			var finalFailed atomic.Bool
+			if tc.failFinalTxn {
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable", func(job *model.Job, err *error) {
+					if job.Type == model.ActionCreateMaterializedView && job.IsDone() && finalFailed.CompareAndSwap(false, true) {
+						*err = kv.ErrTxnRetryable
+					}
+				})
+			}
+
+			tk.MustExec("create materialized view mv_retry (a, s, cnt) refresh fast next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t group by a")
+			if tc.empty {
+				tk.MustQuery("select * from mv_retry").Check(testkit.Rows())
+			} else {
+				tk.MustQuery("select a, s, cnt from mv_retry order by a").Check(testkit.Rows("<nil> 10 2", "1 15 2"))
+			}
+			require.EqualValues(t, 1, builds.Load())
+			require.NotZero(t, readTS.Load())
+			require.False(t, changedTS.Load(), "read TSO changed between result-write attempts")
+			require.False(t, uncommittedVisible.Load(), "uncommitted build result became visible")
+			require.False(t, committedMissing.Load(), "committed build result was lost")
+			if tc.failResultCommit || tc.ambiguousCommit {
+				require.EqualValues(t, 2, resultAttempts.Load())
+			}
+			if tc.failFinalTxn {
+				require.True(t, finalFailed.Load())
+			}
+			if tc.failRefreshInfo {
+				require.True(t, refreshFailed.Load())
+			}
+			mv, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_retry"))
+			require.NoError(t, err)
+			require.True(t, mv.Meta().MaterializedView.GetInitBuildState().IsReady())
+			tk.MustQuery(fmt.Sprintf("select LAST_SUCCESS_READ_TSO from mysql.tidb_mview_refresh_info where MVIEW_ID = %d", mv.Meta().ID)).Check(testkit.Rows(fmt.Sprint(readTS.Load())))
+			require.Eventually(t, func() bool {
+				return len(checkTK.MustQuery(fmt.Sprintf("select job_id from mysql.tidb_ddl_reorg where job_id = %d", jobID.Load())).Rows()) == 0
+			}, 5*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
 func TestCreateMaterializedViewRetryWithResidualBuildRowsRollback(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
@@ -431,6 +538,15 @@ func TestCreateMaterializedViewRetryWithResidualBuildRowsRollback(t *testing.T) 
 	defer func() {
 		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewPostBuildRetryableErr"))
 	}()
+
+	checkTK := newMViewTestKit(t, store)
+	var removed atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable", func(job *model.Job, _ *error) {
+		if job.Type == model.ActionCreateMaterializedView && job.SchemaState == model.StateWriteReorganization && job.SnapshotVer != 0 && removed.CompareAndSwap(false, true) {
+			// An imported table without a durable success result is still unsafe to reuse.
+			checkTK.MustExec(fmt.Sprintf("delete from mysql.tidb_ddl_reorg where job_id = %d", job.ID))
+		}
+	})
 
 	err := tk.ExecToErr("create materialized view mv_retry_residual (a, s, cnt) refresh fast next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t group by a")
 	require.Error(t, err)
@@ -709,19 +825,17 @@ func TestCreateMaterializedViewSuccessRefreshInfoVisibilityBeforeCommit(t *testi
 
 	release()
 	err = <-ddlDone
-	require.Error(t, err)
-	require.ErrorContains(t, err, "detected residual build rows on retry")
-	require.NotContains(t, err.Error(), "Duplicate entry")
-	tk.MustQuery("show tables like 'mv_upsert_visibility'").Check(testkit.Rows())
-	tk.MustQuery("select count(*) from mysql.tidb_mview_refresh_info").Check(testkit.Rows("0"))
-	tk.MustQuery("select count(*) from mysql.tidb_mview_fast_refresh_source_info").Check(testkit.Rows("0"))
+	require.NoError(t, err)
+	tk.MustQuery("select a, s, cnt from mv_upsert_visibility order by a").Check(testkit.Rows("1 15 2", "2 7 1"))
+	tk.MustQuery("select count(*) from mysql.tidb_mview_refresh_info").Check(testkit.Rows("1"))
+	tk.MustQuery("select count(*) from mysql.tidb_mview_fast_refresh_source_info").Check(testkit.Rows("1"))
 
 	is := dom.InfoSchema()
 	baseTable, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
 	require.NoError(t, err)
 	require.NotNil(t, baseTable.Meta().MaterializedViewBase)
 	require.NotZero(t, baseTable.Meta().MaterializedViewBase.MLogID)
-	require.Empty(t, baseTable.Meta().MaterializedViewBase.MViewIDs)
+	require.Len(t, baseTable.Meta().MaterializedViewBase.MViewIDs, 1)
 }
 
 func TestCreateMaterializedViewPauseAndResume(t *testing.T) {
