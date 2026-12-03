@@ -16,16 +16,20 @@ package autoanalyze_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/dxf/autoanalyze"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/session/syssession"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -49,6 +53,7 @@ func TestAnalyzeUserTableOnServiceNode(t *testing.T) {
 	cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 2})
 	defer cluster.Terminate(t)
 	keyspaceIDs := map[string]uint32{keyspace.System: 1, userKS: 2}
+	etcdClis := make(map[string]*clientv3.Client, len(keyspaceIDs))
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/domain/crossks/injectETCDCli",
 		func(cliP **clientv3.Client, ks string) {
 			id, ok := keyspaceIDs[ks]
@@ -62,6 +67,7 @@ func TestAnalyzeUserTableOnServiceNode(t *testing.T) {
 				codec, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id}, Name: ks})
 				require.NoError(t, err)
 				etcd.SetEtcdCliByNamespace(cli, keyspace.MakeKeyspaceEtcdNamespace(codec))
+				etcdClis[ks] = cli
 				*cliP = cli
 				return
 			}
@@ -163,6 +169,44 @@ func TestAnalyzeUserTableOnServiceNode(t *testing.T) {
 	require.NoError(t, run(ctRef, "analyze table %n.%n", "test", "ct"))
 	userTK.MustQuery("select count from mysql.stats_meta where table_id = ?", ctID).Check(testkit.Rows("3"))
 
+	// The analyze settings come from the user keyspace. The process-level values
+	// hold those of the SYSTEM keyspace on a service node, so they are set apart here.
+	userTK.MustExec("create table st (a int primary key, b int, c int, e int, index idx_b(b))")
+	userTK.MustExec("insert into st values (1, 1, 1, 1), (2, 2, 2, 2)")
+	userTK.MustQuery("select * from st where c > 0")
+	require.NoError(t, userDom.StatsHandle().Usage().DumpColStatsUsageToKV())
+	require.NoError(t, userDom.StatsHandle().Usage().DumpStatsDeltaToKV(true))
+	ndvThreshold := userTK.MustQuery("select @@global.tidb_analyze_sampled_ndv_threshold").Rows()[0][0].(string)
+	userTK.MustExec("set global tidb_analyze_default_num_buckets = 64")
+	userTK.MustExec("set global tidb_analyze_column_options = 'PREDICATE'")
+	userTK.MustExec("set global tidb_analyze_sampled_ndv_threshold = 0")
+	// The runtime caches the global variables of the user keyspace. Like the
+	// sysvar cache of a domain, it reloads them when etcd notifies a change.
+	_, err = etcdClis[userKS].Put(ctx, ddlutil.SysVarCacheKey, "")
+	require.NoError(t, err)
+	userGlobalVars, err := sysDom.GetKSGlobalVarAccessor(userKS)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		val, err := userGlobalVars.GetGlobalSysVar(vardef.TiDBAnalyzeColumnOptions)
+		return err == nil && val == "PREDICATE"
+	}, 10*time.Second, 50*time.Millisecond)
+	// The user keyspace keeps the default of tidb_persist_analyze_options, which is ON.
+	vardef.PersistAnalyzeOptions.Store(false)
+	vardef.AnalyzeDefaultNumBuckets.Store(256)
+	vardef.AnalyzeColumnOptions.Store("ALL")
+	// The table has more rows than this threshold, so this value would sample NDV.
+	vardef.AnalyzeSampledNDVThreshold.Store(1)
+	stID, stRef := tableRef("st")
+	require.NoError(t, run(stRef, "analyze table %n.%n", "test", "st"))
+	vardef.PersistAnalyzeOptions.Store(true)
+	userTK.MustExec("set global tidb_analyze_default_num_buckets = 256")
+	userTK.MustExec("set global tidb_analyze_column_options = 'ALL'")
+	userTK.MustExec("set global tidb_analyze_sampled_ndv_threshold = " + ndvThreshold)
+	userTK.MustQuery("select job_info like '%64 buckets%', job_info like '%all columns%' from mysql.analyze_jobs where table_name = 'st'").Check(testkit.Rows("1 0"))
+	// The options are saved only if the planner and the executor both read ON from the user keyspace.
+	userTK.MustQuery("select count(*) from mysql.analyze_options where table_id = ?", stID).Check(testkit.Rows("1"))
+	userTK.MustQuery("select count(*) from mysql.analyze_jobs where table_name = 'st' and job_info like '%ndvrate%'").Check(testkit.Rows("0"))
+
 	// The usage of a dropped column is removed before the statement reads the predicate columns.
 	userTK.MustExec("create table dc (a int primary key, b int, c int)")
 	userTK.MustExec("insert into dc values (1, 1, 1), (2, 2, 2)")
@@ -200,6 +244,41 @@ func TestAnalyzeUserTableOnServiceNode(t *testing.T) {
 	_, fkcRef := tableRef("fkc")
 	require.NoError(t, run(fkcRef, "analyze table %n.%n", "test", "fkc"))
 	userTK.MustQuery("select count(*) from mysql.analyze_jobs where table_name in ('t', 'pt', 'gpt', 'gc', 'fkc') and state != 'finished'").Check(testkit.Rows("0"))
+
+	// With tidb_enable_analyze_snapshot of the user keyspace, the rows written during the statement
+	// are added to the count that the statement reads at its start.
+	userTK.MustExec("set global tidb_enable_analyze_snapshot = ON")
+	_, err = etcdClis[userKS].Put(ctx, ddlutil.SysVarCacheKey, "")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		val, err := userGlobalVars.GetGlobalSysVar(vardef.TiDBEnableAnalyzeSnapshot)
+		return err == nil && val == "ON"
+	}, 10*time.Second, 50*time.Millisecond)
+	userTK.MustExec("create table sn (a int primary key, b int, index ib(b))")
+	userTK.MustExec("insert into sn values (1, 1), (2, 2), (3, 3)")
+	// run does not flush the stats deltas.
+	require.NoError(t, userDom.StatsHandle().Usage().DumpStatsDeltaToKV(true))
+	snID, snRef := tableRef("sn")
+	require.NoError(t, run(snRef, "analyze table %n.%n", "test", "sn"))
+	userTK.MustQuery("select count, modify_count from mysql.stats_meta where table_id = ?", snID).Check(testkit.Rows("3 0"))
+	var written atomic.Bool
+	writeErr := make(chan error, 1)
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/analyzeBeforeSendToSaveResults", func() {
+		if !written.CompareAndSwap(false, true) {
+			return
+		}
+		_, err := userTK.Exec("insert into sn values (4, 4), (5, 5)")
+		if err == nil {
+			err = userDom.StatsHandle().Usage().DumpStatsDeltaToKV(true)
+		}
+		writeErr <- err
+	})
+	require.NoError(t, run(snRef, "analyze table %n.%n", "test", "sn"))
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/executor/analyzeBeforeSendToSaveResults")
+	require.NoError(t, <-writeErr)
+	// The statement read 3 rows. With the snapshot OFF, the count would be 3.
+	userTK.MustQuery("select count, modify_count from mysql.stats_meta where table_id = ?", snID).Check(testkit.Rows("5 2"))
+	userTK.MustExec("set global tidb_enable_analyze_snapshot = OFF")
 
 	// A table dropped after the dispatch is not analyzed.
 	userTK.MustExec("drop table dc")
