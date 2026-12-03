@@ -69,6 +69,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -661,6 +662,40 @@ func IsFastPlan(p base.Plan) bool {
 	return false
 }
 
+//go:noinline
+func prepareRestrictedAnalyzeVars(ctx context.Context, sctx sessionctx.Context) func() {
+	sessVars := sctx.GetSessionVars()
+	oriStats, ok := sessVars.GetSystemVar(vardef.TiDBBuildStatsConcurrency)
+	if !ok {
+		oriStats = strconv.Itoa(vardef.DefBuildStatsConcurrency)
+	}
+	oriScan := sessVars.AnalyzeDistSQLScanConcurrency()
+	oriIso, ok := sessVars.GetSystemVar(vardef.TxnIsolation)
+	if !ok {
+		oriIso = "REPEATABLE-READ"
+	}
+	autoConcurrency, err1 := sessVars.GetSessionOrGlobalSystemVar(ctx, vardef.TiDBAutoBuildStatsConcurrency)
+	terror.Log(err1)
+	if err1 == nil {
+		terror.Log(sessVars.SetSystemVar(vardef.TiDBBuildStatsConcurrency, autoConcurrency))
+	}
+	sVal, err2 := sessVars.GetSessionOrGlobalSystemVar(ctx, vardef.TiDBSysProcScanConcurrency)
+	terror.Log(err2)
+	if err2 == nil {
+		concurrency, err3 := strconv.ParseInt(sVal, 10, 64)
+		terror.Log(err3)
+		if err3 == nil {
+			sessVars.SetAnalyzeDistSQLScanConcurrency(int(concurrency))
+		}
+	}
+	terror.Log(sessVars.SetSystemVar(vardef.TxnIsolation, ast.ReadCommitted))
+	return func() {
+		terror.Log(sessVars.SetSystemVar(vardef.TiDBBuildStatsConcurrency, oriStats))
+		sessVars.SetAnalyzeDistSQLScanConcurrency(oriScan)
+		terror.Log(sessVars.SetSystemVar(vardef.TxnIsolation, oriIso))
+	}
+}
+
 // Exec builds an Executor from a plan. If the Executor doesn't return result,
 // like the INSERT, UPDATE statements, it executes in this function. If the Executor returns
 // result, execution is done after this function returns, in the returned sqlexec.RecordSet Next method.
@@ -722,7 +757,9 @@ func (a *ExecStmt) Exec(ctx context.Context) (rs sqlexec.RecordSet, err error) {
 			panic(r)
 		}
 		err = recoverdErr
-		logutil.Logger(ctx).Warn("execute sql panic", zap.String("sql", a.GetTextToLog(false)), zap.Stack("stack"))
+		hack.Cold(func() {
+			logutil.Logger(ctx).Warn("execute sql panic", zap.String("sql", a.GetTextToLog(false)), zap.Stack("stack"))
+		})
 	}()
 
 	failpoint.Inject("assertStaleTSO", func(val failpoint.Value) {
@@ -740,35 +777,8 @@ func (a *ExecStmt) Exec(ctx context.Context) (rs sqlexec.RecordSet, err error) {
 	})
 	ctx = util.SetSessionID(ctx, sctx.GetSessionVars().ConnectionID)
 	if _, ok := a.Plan.(*plannercore.Analyze); ok && sctx.GetSessionVars().InRestrictedSQL {
-		oriStats, ok := sctx.GetSessionVars().GetSystemVar(vardef.TiDBBuildStatsConcurrency)
-		if !ok {
-			oriStats = strconv.Itoa(vardef.DefBuildStatsConcurrency)
-		}
-		oriScan := sctx.GetSessionVars().AnalyzeDistSQLScanConcurrency()
-		oriIso, ok := sctx.GetSessionVars().GetSystemVar(vardef.TxnIsolation)
-		if !ok {
-			oriIso = "REPEATABLE-READ"
-		}
-		autoConcurrency, err1 := sctx.GetSessionVars().GetSessionOrGlobalSystemVar(ctx, vardef.TiDBAutoBuildStatsConcurrency)
-		terror.Log(err1)
-		if err1 == nil {
-			terror.Log(sctx.GetSessionVars().SetSystemVar(vardef.TiDBBuildStatsConcurrency, autoConcurrency))
-		}
-		sVal, err2 := sctx.GetSessionVars().GetSessionOrGlobalSystemVar(ctx, vardef.TiDBSysProcScanConcurrency)
-		terror.Log(err2)
-		if err2 == nil {
-			concurrency, err3 := strconv.ParseInt(sVal, 10, 64)
-			terror.Log(err3)
-			if err3 == nil {
-				sctx.GetSessionVars().SetAnalyzeDistSQLScanConcurrency(int(concurrency))
-			}
-		}
-		terror.Log(sctx.GetSessionVars().SetSystemVar(vardef.TxnIsolation, ast.ReadCommitted))
-		defer func() {
-			terror.Log(sctx.GetSessionVars().SetSystemVar(vardef.TiDBBuildStatsConcurrency, oriStats))
-			sctx.GetSessionVars().SetAnalyzeDistSQLScanConcurrency(oriScan)
-			terror.Log(sctx.GetSessionVars().SetSystemVar(vardef.TxnIsolation, oriIso))
-		}()
+		restore := prepareRestrictedAnalyzeVars(ctx, sctx)
+		defer restore()
 	}
 
 	if sctx.GetSessionVars().StmtCtx.HasMemQuotaHint {

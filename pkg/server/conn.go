@@ -1152,20 +1152,119 @@ func (cc *clientConn) initConnect(ctx context.Context) error {
 }
 
 // Run reads client query and writes query result to client in for loop, if there is a panic during query handling,
+//
+//go:noinline
+func (cc *clientConn) handleRunPanic(ctx context.Context, r any) {
+	logutil.Logger(ctx).Error("connection running loop panic",
+		zap.Stringer("lastSQL", getLastStmtInConn{cc}),
+		zap.String("err", fmt.Sprintf("%v", r)),
+		zap.Stack("stack"),
+	)
+	err := cc.writeError(ctx, fmt.Errorf("%v", r))
+	terror.Log(err)
+	metrics.PanicCounter.WithLabelValues(metrics.LabelSession).Inc()
+}
+
+//go:noinline
+func (cc *clientConn) handleReadPacketErr(ctx context.Context, err error, waitTimeout uint64, start time.Time) {
+	if terror.ErrorNotEqual(err, io.EOF) {
+		if netErr, isNetErr := errors.Cause(err).(net.Error); isNetErr && netErr.Timeout() {
+			if cc.getStatus() == connStatusWaitShutdown {
+				logutil.Logger(ctx).Info("read packet timeout because of killed connection")
+			} else {
+				idleTime := time.Since(start)
+				tidbGatewayConnID := cc.attrs[tidbGatewayAttrsConnKey]
+				cc.server.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, "read packet timeout")
+				logutil.Logger(ctx).Info("read packet timeout, close this connection",
+					zap.Duration("idle", idleTime),
+					zap.Uint64("waitTimeout", waitTimeout),
+					zap.Error(err),
+				)
+			}
+		} else if errors.ErrorEqual(err, servererr.ErrNetPacketTooLarge) {
+			err := cc.writeError(ctx, err)
+			if err != nil {
+				terror.Log(err)
+			}
+		} else {
+			errStack := errors.ErrorStack(err)
+			if !strings.Contains(errStack, "use of closed network connection") {
+				logutil.Logger(ctx).Warn("read packet failed, close this connection",
+					zap.Error(errors.SuspendStack(err)))
+			}
+		}
+	}
+	server_metrics.DisconnectByClientWithError.Inc()
+}
+
+//go:noinline
+func (cc *clientConn) handleDispatchErr(ctx context.Context, cmd byte, startTime time.Time, err error) bool {
+	cc.audit(context.Background(), plugin.Error) // tell the plugin API there was a dispatch error
+	if terror.ErrorEqual(err, io.EOF) {
+		cc.addQueryMetrics(cmd, startTime, nil)
+		server_metrics.DisconnectNormal.Inc()
+		return true
+	} else if terror.ErrResultUndetermined.Equal(err) {
+		logutil.Logger(ctx).Warn("result undetermined, close this connection", zap.Error(err))
+		server_metrics.DisconnectErrorUndetermined.Inc()
+		return true
+	} else if terror.ErrCritical.Equal(err) {
+		metrics.CriticalErrorCounter.Add(1)
+		logutil.Logger(ctx).Fatal("critical error, stop the server", zap.Error(err))
+	}
+	var txnMode string
+	if ctx := cc.getCtx(); ctx != nil {
+		txnMode = ctx.GetSessionVars().GetReadableTxnMode()
+	}
+	vars := cc.getCtx().GetSessionVars()
+	for _, dbName := range metricsutil.GetDBNames(vars) {
+		metrics.ExecuteErrorCounter.WithLabelValues(metrics.ExecuteErrorToLabel(err), dbName, vars.ResourceGroupName).Inc()
+	}
+
+	if storeerr.ErrLockAcquireFailAndNoWaitSet.Equal(err) {
+		logutil.Logger(ctx).Debug("Expected error for FOR UPDATE NOWAIT", zap.Error(err))
+	} else {
+		var timestamp uint64
+		if ctx := cc.getCtx(); ctx != nil && ctx.GetSessionVars() != nil && ctx.GetSessionVars().TxnCtx != nil {
+			timestamp = ctx.GetSessionVars().TxnCtx.StartTS
+			if timestamp == 0 && ctx.GetSessionVars().TxnCtx.StaleReadTs > 0 {
+				// for state-read query.
+				timestamp = ctx.GetSessionVars().TxnCtx.StaleReadTs
+			}
+		}
+		sqlStmt := getLastStmtInConn{cc}.String()
+		if sqlStmt == `select $$` {
+			// MySQL Client sends `select $$` on connection. This is used to detect support for
+			// dollar quoted function or procedure body
+			// We suppress this here to reduce the log volume and noise.
+			//
+			// As the statement is hardcoded in MySQL, we don't need to `strings.EqualFold()` this.
+			//
+			// https://github.com/mysql/mysql-server/blob/447eb26e094b444a88c532028647e48228c3c04f/client/mysql.cc#L1288-L1292
+			logutil.Logger(ctx).Debug("command dispatched failed for `select $$`, this is expected")
+		} else {
+			logutil.Logger(ctx).Warn("command dispatched failed",
+				zap.String("connInfo", cc.String()),
+				zap.String("command", mysql.Command2Str[cmd]),
+				zap.String("status", cc.SessionStatusToString()),
+				zap.String("sql", sqlStmt),
+				zap.String("txn_mode", txnMode),
+				zap.Uint64("timestamp", timestamp),
+				zap.String("err", errStrForLog(err, cc.ctx.GetSessionVars().EnableRedactLog)),
+			)
+		}
+	}
+	err1 := cc.writeError(ctx, err)
+	terror.Log(err1)
+	return false
+}
+
 // it will be recovered and log the panic error.
 // This function returns and the connection is closed if there is an IO error or there is a panic.
 func (cc *clientConn) Run(ctx context.Context) {
 	defer func() {
-		r := recover()
-		if r != nil {
-			logutil.Logger(ctx).Error("connection running loop panic",
-				zap.Stringer("lastSQL", getLastStmtInConn{cc}),
-				zap.String("err", fmt.Sprintf("%v", r)),
-				zap.Stack("stack"),
-			)
-			err := cc.writeError(ctx, fmt.Errorf("%v", r))
-			terror.Log(err)
-			metrics.PanicCounter.WithLabelValues(metrics.LabelSession).Inc()
+		if r := recover(); r != nil {
+			cc.handleRunPanic(ctx, r)
 		}
 		util.WithRecovery(
 			func() {
@@ -1226,34 +1325,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 		start := time.Now()
 		data, err := cc.readPacket()
 		if err != nil {
-			if terror.ErrorNotEqual(err, io.EOF) {
-				if netErr, isNetErr := errors.Cause(err).(net.Error); isNetErr && netErr.Timeout() {
-					if cc.getStatus() == connStatusWaitShutdown {
-						logutil.Logger(ctx).Info("read packet timeout because of killed connection")
-					} else {
-						idleTime := time.Since(start)
-						tidbGatewayConnID := cc.attrs[tidbGatewayAttrsConnKey]
-						cc.server.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, "read packet timeout")
-						logutil.Logger(ctx).Info("read packet timeout, close this connection",
-							zap.Duration("idle", idleTime),
-							zap.Uint64("waitTimeout", waitTimeout),
-							zap.Error(err),
-						)
-					}
-				} else if errors.ErrorEqual(err, servererr.ErrNetPacketTooLarge) {
-					err := cc.writeError(ctx, err)
-					if err != nil {
-						terror.Log(err)
-					}
-				} else {
-					errStack := errors.ErrorStack(err)
-					if !strings.Contains(errStack, "use of closed network connection") {
-						logutil.Logger(ctx).Warn("read packet failed, close this connection",
-							zap.Error(errors.SuspendStack(err)))
-					}
-				}
-			}
-			server_metrics.DisconnectByClientWithError.Inc()
+			cc.handleReadPacketErr(ctx, err, waitTimeout, start)
 			return
 		}
 
@@ -1279,64 +1351,8 @@ func (cc *clientConn) Run(ctx context.Context) {
 		cc.chunkAlloc.Reset()
 		trace.DiscardOrFlush(ctx)
 
-		if err != nil {
-			cc.audit(context.Background(), plugin.Error) // tell the plugin API there was a dispatch error
-			if terror.ErrorEqual(err, io.EOF) {
-				cc.addQueryMetrics(data[0], startTime, nil)
-				server_metrics.DisconnectNormal.Inc()
-				return
-			} else if terror.ErrResultUndetermined.Equal(err) {
-				logutil.Logger(ctx).Warn("result undetermined, close this connection", zap.Error(err))
-				server_metrics.DisconnectErrorUndetermined.Inc()
-				return
-			} else if terror.ErrCritical.Equal(err) {
-				metrics.CriticalErrorCounter.Add(1)
-				logutil.Logger(ctx).Fatal("critical error, stop the server", zap.Error(err))
-			}
-			var txnMode string
-			if ctx := cc.getCtx(); ctx != nil {
-				txnMode = ctx.GetSessionVars().GetReadableTxnMode()
-			}
-			vars := cc.getCtx().GetSessionVars()
-			for _, dbName := range metricsutil.GetDBNames(vars) {
-				metrics.ExecuteErrorCounter.WithLabelValues(metrics.ExecuteErrorToLabel(err), dbName, vars.ResourceGroupName).Inc()
-			}
-
-			if storeerr.ErrLockAcquireFailAndNoWaitSet.Equal(err) {
-				logutil.Logger(ctx).Debug("Expected error for FOR UPDATE NOWAIT", zap.Error(err))
-			} else {
-				var timestamp uint64
-				if ctx := cc.getCtx(); ctx != nil && ctx.GetSessionVars() != nil && ctx.GetSessionVars().TxnCtx != nil {
-					timestamp = ctx.GetSessionVars().TxnCtx.StartTS
-					if timestamp == 0 && ctx.GetSessionVars().TxnCtx.StaleReadTs > 0 {
-						// for state-read query.
-						timestamp = ctx.GetSessionVars().TxnCtx.StaleReadTs
-					}
-				}
-				sqlStmt := getLastStmtInConn{cc}.String()
-				if sqlStmt == `select $$` {
-					// MySQL Client sends `select $$` on connection. This is used to detect support for
-					// dollar quoted function or procedure body
-					// We suppress this here to reduce the log volume and noise.
-					//
-					// As the statement is hardcoded in MySQL, we don't need to `strings.EqualFold()` this.
-					//
-					// https://github.com/mysql/mysql-server/blob/447eb26e094b444a88c532028647e48228c3c04f/client/mysql.cc#L1288-L1292
-					logutil.Logger(ctx).Debug("command dispatched failed for `select $$`, this is expected")
-				} else {
-					logutil.Logger(ctx).Warn("command dispatched failed",
-						zap.String("connInfo", cc.String()),
-						zap.String("command", mysql.Command2Str[data[0]]),
-						zap.String("status", cc.SessionStatusToString()),
-						zap.String("sql", sqlStmt),
-						zap.String("txn_mode", txnMode),
-						zap.Uint64("timestamp", timestamp),
-						zap.String("err", errStrForLog(err, cc.ctx.GetSessionVars().EnableRedactLog)),
-					)
-				}
-			}
-			err1 := cc.writeError(ctx, err)
-			terror.Log(err1)
+		if err != nil && cc.handleDispatchErr(ctx, data[0], startTime, err) {
+			return
 		}
 		cc.addQueryMetrics(data[0], startTime, err)
 		cc.pkt.SetSequence(0)
@@ -1441,6 +1457,81 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 // dispatch handles client request based on command which is the first byte of the data.
 // It also gets a token from server which is used to limit the concurrently handling clients.
 // The most frequently used command is ComQuery.
+//
+//go:noinline
+func (cc *clientConn) setupDispatchTracing(ctx context.Context) (newCtx, topsqlRestoreCtx, pprofRestoreCtx context.Context, traceTask *trace.Task) {
+	if topsqlstate.TopProfilingEnabled() {
+		topsqlRestoreCtx = ctx
+		sqlID := cc.ctx.GetSessionVars().SQLCPUUsages.AllocNewSQLID()
+		ctx = topsql.AttachAndRegisterProcessInfo(ctx, cc.connectionID, sqlID)
+	}
+	if vardef.EnablePProfSQLCPU.Load() {
+		label := getLastStmtInConn{cc}.PProfLabel()
+		if len(label) > 0 {
+			pprofRestoreCtx = ctx
+			ctx = pprof.WithLabels(ctx, pprof.Labels("sql", label))
+			pprof.SetGoroutineLabels(ctx)
+		}
+	}
+	if trace.IsEnabled() {
+		lc := getLastStmtInConn{cc}
+		sqlType := lc.PProfLabel()
+		if len(sqlType) > 0 {
+			ctx, traceTask = trace.NewTask(ctx, sqlType)
+			trace.Log(ctx, "sql", lc.String())
+			ctx = logutil.WithTraceLogger(ctx, tracing.TraceInfoFromContext(ctx))
+
+			taskID := *(*uint64)(unsafe.Pointer(traceTask))
+			ctx = pprof.WithLabels(ctx, pprof.Labels("trace", strconv.FormatUint(taskID, 10)))
+			pprof.SetGoroutineLabels(ctx)
+		}
+	}
+	return ctx, topsqlRestoreCtx, pprofRestoreCtx, traceTask
+}
+
+//go:noinline
+func (cc *clientConn) dispatchSlowCmd(ctx context.Context, cmd byte, data []byte, dataStr string) error {
+	switch cmd {
+	case mysql.ComInitDB:
+		node, err := cc.useDB(ctx, dataStr)
+		cc.onExtensionStmtEnd(node, false, err)
+		if err != nil {
+			return err
+		}
+		return cc.writeOK(ctx)
+	case mysql.ComFieldList:
+		return cc.handleFieldList(ctx, dataStr)
+	// ComCreateDB, ComDropDB
+	case mysql.ComRefresh:
+		return cc.handleRefresh(ctx, data[0])
+	case mysql.ComShutdown: // redirect to SQL
+		if err := cc.handleQuery(ctx, "SHUTDOWN"); err != nil {
+			return err
+		}
+		return cc.writeOK(ctx)
+	case mysql.ComStatistics:
+		return cc.writeStats(ctx)
+	case mysql.ComChangeUser:
+		return cc.handleChangeUser(ctx, data)
+	// ComBinlogDump, ComTableDump, ComConnectOut, ComRegisterSlave
+	case mysql.ComStmtPrepare:
+		// For issue 39132, same as ComQuery
+		if len(data) > 0 && data[len(data)-1] == 0 {
+			data = data[:len(data)-1]
+			dataStr = string(hack.String(data))
+		}
+		return cc.HandleStmtPrepare(ctx, dataStr)
+	case mysql.ComStmtFetch:
+		return cc.handleStmtFetch(ctx, data)
+	// ComDaemon, ComBinlogDumpGtid
+	case mysql.ComResetConnection:
+		return cc.handleResetConnection(ctx)
+	// ComEnd
+	default:
+		return mysql.NewErrf(mysql.ErrUnknown, "command %d not supported now", nil, cmd)
+	}
+}
+
 func (cc *clientConn) dispatch(ctx context.Context, data []byte) error {
 	defer func() {
 		// reset killed for each request
@@ -1471,34 +1562,18 @@ func (cc *clientConn) dispatch(ctx context.Context, data []byte) error {
 	cc.lastPacket = data
 	cmd := data[0]
 	data = data[1:]
-	if topsqlstate.TopProfilingEnabled() {
-		rawCtx := ctx
-		defer pprof.SetGoroutineLabels(rawCtx)
-		sqlID := cc.ctx.GetSessionVars().SQLCPUUsages.AllocNewSQLID()
-		ctx = topsql.AttachAndRegisterProcessInfo(ctx, cc.connectionID, sqlID)
-	}
-	if vardef.EnablePProfSQLCPU.Load() {
-		label := getLastStmtInConn{cc}.PProfLabel()
-		if len(label) > 0 {
-			defer pprof.SetGoroutineLabels(ctx)
-			ctx = pprof.WithLabels(ctx, pprof.Labels("sql", label))
-			pprof.SetGoroutineLabels(ctx)
+	if topsqlstate.TopProfilingEnabled() || vardef.EnablePProfSQLCPU.Load() || trace.IsEnabled() {
+		var topsqlRestoreCtx, pprofRestoreCtx context.Context
+		var traceTask *trace.Task
+		ctx, topsqlRestoreCtx, pprofRestoreCtx, traceTask = cc.setupDispatchTracing(ctx)
+		if topsqlRestoreCtx != nil {
+			defer pprof.SetGoroutineLabels(topsqlRestoreCtx)
 		}
-	}
-	if trace.IsEnabled() {
-		lc := getLastStmtInConn{cc}
-		sqlType := lc.PProfLabel()
-		if len(sqlType) > 0 {
-			var task *trace.Task
-			ctx, task = trace.NewTask(ctx, sqlType)
-			defer task.End()
-
-			trace.Log(ctx, "sql", lc.String())
-			ctx = logutil.WithTraceLogger(ctx, tracing.TraceInfoFromContext(ctx))
-
-			taskID := *(*uint64)(unsafe.Pointer(task))
-			ctx = pprof.WithLabels(ctx, pprof.Labels("trace", strconv.FormatUint(taskID, 10)))
-			pprof.SetGoroutineLabels(ctx)
+		if pprofRestoreCtx != nil {
+			defer pprof.SetGoroutineLabels(pprofRestoreCtx)
+		}
+		if traceTask != nil {
+			defer traceTask.End()
 		}
 	}
 	token := cc.server.getToken()
@@ -1536,13 +1611,6 @@ func (cc *clientConn) dispatch(ctx context.Context, data []byte) error {
 	case mysql.ComQuit:
 		cc.logConnectionEvent(ctx, "logout")
 		return io.EOF
-	case mysql.ComInitDB:
-		node, err := cc.useDB(ctx, dataStr)
-		cc.onExtensionStmtEnd(node, false, err)
-		if err != nil {
-			return err
-		}
-		return cc.writeOK(ctx)
 	case mysql.ComQuery: // Most frequently used command.
 		// For issue 1989
 		// Input payload may end with byte '\0', we didn't find related mysql document about it, but mysql
@@ -1553,34 +1621,12 @@ func (cc *clientConn) dispatch(ctx context.Context, data []byte) error {
 			dataStr = string(hack.String(data))
 		}
 		return cc.handleQuery(ctx, dataStr)
-	case mysql.ComFieldList:
-		return cc.handleFieldList(ctx, dataStr)
-	// ComCreateDB, ComDropDB
-	case mysql.ComRefresh:
-		return cc.handleRefresh(ctx, data[0])
-	case mysql.ComShutdown: // redirect to SQL
-		if err := cc.handleQuery(ctx, "SHUTDOWN"); err != nil {
-			return err
-		}
-		return cc.writeOK(ctx)
-	case mysql.ComStatistics:
-		return cc.writeStats(ctx)
 	// ComProcessInfo, ComConnect, ComProcessKill, ComDebug
 	case mysql.ComPing:
 		if cc.server.health.Load() {
 			return cc.writeOK(ctx)
 		}
 		return servererr.ErrServerShutdown
-	case mysql.ComChangeUser:
-		return cc.handleChangeUser(ctx, data)
-	// ComBinlogDump, ComTableDump, ComConnectOut, ComRegisterSlave
-	case mysql.ComStmtPrepare:
-		// For issue 39132, same as ComQuery
-		if len(data) > 0 && data[len(data)-1] == 0 {
-			data = data[:len(data)-1]
-			dataStr = string(hack.String(data))
-		}
-		return cc.HandleStmtPrepare(ctx, dataStr)
 	case mysql.ComStmtExecute:
 		return cc.handleStmtExecute(ctx, data)
 	case mysql.ComStmtSendLongData:
@@ -1591,14 +1637,8 @@ func (cc *clientConn) dispatch(ctx context.Context, data []byte) error {
 		return cc.handleStmtReset(ctx, data)
 	case mysql.ComSetOption:
 		return cc.handleSetOption(ctx, data)
-	case mysql.ComStmtFetch:
-		return cc.handleStmtFetch(ctx, data)
-	// ComDaemon, ComBinlogDumpGtid
-	case mysql.ComResetConnection:
-		return cc.handleResetConnection(ctx)
-	// ComEnd
 	default:
-		return mysql.NewErrf(mysql.ErrUnknown, "command %d not supported now", nil, cmd)
+		return cc.dispatchSlowCmd(ctx, cmd, data, dataStr)
 	}
 }
 

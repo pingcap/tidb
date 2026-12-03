@@ -57,6 +57,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
@@ -900,7 +901,6 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 	e.idxWorkerWg.Add(1)
 	e.pool.submit(func() {
 		defer trace.StartRegion(ctx, "IndexLookUpIndexTask").End()
-		growWorkerStack16K()
 		defer func() {
 			close(e.resultCh)
 			e.idxWorkerWg.Done()
@@ -980,77 +980,99 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 			cancel()
 			if err != nil {
 				worker.syncErr(err)
-				return
 			}
 			return
 		}
 
-		sharedCoprRequestLimiter := getMergeSortSharedCoprRequestLimiter(needMerge, e.dctx.DistSQLConcurrency)
-		mergeSortIndexScanConcurrency := getMergeSortIndexScanConcurrency(needMerge, len(kvRanges), e.dctx.DistSQLConcurrency)
-		results := make([]distsql.SelectResult, 0, len(kvRanges))
-		for idx := range kvRanges {
-			// check if executor is closed
-			finished := false
-			select {
-			case <-e.finished:
-				finished = true
-			default:
-			}
-			if finished {
-				break
-			}
-			result, err := e.buildIndexSelectResultForRange(
-				ctx,
-				idx,
-				kvRanges[idx],
-				tblScanIdxForRewritePartitionID,
-				tps,
-				idxID,
-				tracker,
-				len(kvRanges),
-				worker.batchSize,
-				mergeSortIndexScanConcurrency,
-				sharedCoprRequestLimiter,
-			)
-			if err != nil {
-				for _, r := range results {
-					_ = r.Close()
-				}
-				worker.syncErr(err)
-				return
-			}
-			results = append(results, result)
-		}
-		if len(results) == 0 {
-			return
-		}
+		e.runIndexWorkerMergeSort(
+			ctx,
+			worker,
+			kvRanges,
+			tblScanIdxForRewritePartitionID,
+			tps,
+			idxID,
+			tracker,
+			indexTypes,
+		)
+	})
+	return nil
+}
 
-		// e.Schema() is not the output schema for indexReader, and by-items related columns
-		// are put at first in `buildIndexReq`, so use nil schema here.
-		ssr := distsql.NewSortedSelectResults(e.ectx.GetEvalCtx(), results, nil, e.byItems, e.memTracker)
-		results = []distsql.SelectResult{ssr}
-
-		ctx1, cancel := context.WithCancel(ctx)
-		var selResultList selectResultList
-		if e.indexLookUpPushDown {
-			var err error
-			selResultList, err = newSelectResultRowIterList(results, [][]*types.FieldType{indexTypes})
-			if err != nil {
-				cancel()
-				worker.syncErr(err)
-				return
-			}
-		} else {
-			selResultList = newSelectResultList(results)
+//go:noinline
+func (e *IndexLookUpExecutor) runIndexWorkerMergeSort(
+	ctx context.Context,
+	worker *indexWorker,
+	kvRanges [][]kv.KeyRange,
+	tblScanIdxForRewritePartitionID int,
+	tps []*types.FieldType,
+	idxID int,
+	tracker *memory.Tracker,
+	indexTypes []*types.FieldType,
+) {
+	sharedCoprRequestLimiter := getMergeSortSharedCoprRequestLimiter(true, e.dctx.DistSQLConcurrency)
+	mergeSortIndexScanConcurrency := getMergeSortIndexScanConcurrency(true, len(kvRanges), e.dctx.DistSQLConcurrency)
+	results := make([]distsql.SelectResult, 0, len(kvRanges))
+	for idx := range kvRanges {
+		// check if executor is closed
+		finished := false
+		select {
+		case <-e.finished:
+			finished = true
+		default:
 		}
-		err := worker.fetchHandles(ctx1, selResultList, indexTypes)
-		cancel()
+		if finished {
+			break
+		}
+		result, err := e.buildIndexSelectResultForRange(
+			ctx,
+			idx,
+			kvRanges[idx],
+			tblScanIdxForRewritePartitionID,
+			tps,
+			idxID,
+			tracker,
+			len(kvRanges),
+			worker.batchSize,
+			mergeSortIndexScanConcurrency,
+			sharedCoprRequestLimiter,
+		)
 		if err != nil {
+			for _, r := range results {
+				_ = r.Close()
+			}
 			worker.syncErr(err)
 			return
 		}
-	})
-	return nil
+		results = append(results, result)
+	}
+	if len(results) == 0 {
+		return
+	}
+
+	// e.Schema() is not the output schema for indexReader, and by-items related columns
+	// are put at first in `buildIndexReq`, so use nil schema here.
+	ssr := distsql.NewSortedSelectResults(e.ectx.GetEvalCtx(), results, nil, e.byItems, e.memTracker)
+	results = []distsql.SelectResult{ssr}
+
+	ctx1, cancel := context.WithCancel(ctx)
+	var selResultList selectResultList
+	if e.indexLookUpPushDown {
+		var err error
+		selResultList, err = newSelectResultRowIterList(results, [][]*types.FieldType{indexTypes})
+		if err != nil {
+			cancel()
+			worker.syncErr(err)
+			return
+		}
+	} else {
+		selResultList = newSelectResultList(results)
+	}
+	err := worker.fetchHandles(ctx1, selResultList, indexTypes)
+	cancel()
+	if err != nil {
+		worker.syncErr(err)
+		return
+	}
 }
 
 func getIndexScanMaxInFlight(distSQLConcurrency int) int {
@@ -1202,26 +1224,27 @@ func (e *IndexLookUpExecutor) buildTableReader(ctx context.Context, task *lookup
 	if e.partitionTableMode && task.partitionTable != nil {
 		table = task.partitionTable
 	}
-	tableReaderExec := &TableReaderExecutor{
-		BaseExecutorV2:             e.BuildNewBaseExecutorV2(e.stmtRuntimeStatsColl, e.Schema(), e.getTableRootPlanID()),
-		tableReaderExecutorContext: e.tableReaderExecutorContext,
-		table:                      table,
-		dagPB:                      e.tableRequest,
-		startTS:                    e.startTS,
-		txnScope:                   e.txnScope,
-		readReplicaScope:           e.readReplicaScope,
-		isStaleness:                e.isStaleness,
-		columns:                    e.columns,
-		corColInFilter:             e.corColInTblSide,
-		plans:                      e.tblPlans,
-		netDataSize:                e.avgRowSize * float64(len(task.handles)),
-		byItems:                    e.byItems,
-	}
+	tableReaderExec := new(TableReaderExecutor)
+	tableReaderExec.BaseExecutorV2 = e.BuildNewBaseExecutorV2(e.stmtRuntimeStatsColl, e.Schema(), e.getTableRootPlanID())
+	tableReaderExec.tableReaderExecutorContext = e.tableReaderExecutorContext
+	tableReaderExec.table = table
+	tableReaderExec.dagPB = e.tableRequest
+	tableReaderExec.startTS = e.startTS
+	tableReaderExec.txnScope = e.txnScope
+	tableReaderExec.readReplicaScope = e.readReplicaScope
+	tableReaderExec.isStaleness = e.isStaleness
+	tableReaderExec.columns = e.columns
+	tableReaderExec.corColInFilter = e.corColInTblSide
+	tableReaderExec.plans = e.tblPlans
+	tableReaderExec.netDataSize = e.avgRowSize * float64(len(task.handles))
+	tableReaderExec.byItems = e.byItems
 	tableReaderExec.buildVirtualColumnInfo()
 	tableReader, err := e.dataReaderBuilder.buildTableReaderFromHandles(ctx, tableReaderExec, task.handles, true)
 	if err != nil {
 		if ctx.Err() != context.Canceled {
-			logutil.Logger(ctx).Error("build table reader from handles failed", zap.Error(err))
+			hack.Cold(func() {
+				logutil.Logger(ctx).Error("build table reader from handles failed", zap.Error(err))
+			})
 		}
 		return nil, err
 	}
@@ -1547,7 +1570,9 @@ func (data *extractedLookupTaskData) trimAdaptiveLimitReservation(
 func (w *indexWorker) fetchHandles(ctx context.Context, results selectResultList, indexTypes []*types.FieldType) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			logutil.Logger(ctx).Warn("indexWorker in IndexLookupExecutor panicked", zap.Any("recover", r), zap.Stack("stack"))
+			hack.Cold(func() {
+				logutil.Logger(ctx).Warn("indexWorker in IndexLookupExecutor panicked", zap.Any("recover", r), zap.Stack("stack"))
+			})
 			err = util.GetRecoverError(r)
 		}
 	}()
@@ -1591,7 +1616,9 @@ func (w *indexWorker) fetchHandles(ctx context.Context, results selectResultList
 func (w *indexWorker) fetchHandlesRolling(ctx context.Context, maxInFlight int, kvRangesCount int, indexTypes []*types.FieldType, buildNext nextSelectResultBuilder) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			logutil.Logger(ctx).Warn("indexWorker in IndexLookupExecutor panicked", zap.Any("recover", r), zap.Stack("stack"))
+			hack.Cold(func() {
+				logutil.Logger(ctx).Warn("indexWorker in IndexLookupExecutor panicked", zap.Any("recover", r), zap.Stack("stack"))
+			})
 			err = util.GetRecoverError(r)
 		}
 	}()
@@ -1781,7 +1808,6 @@ func (w *indexWorker) buildAndDispatchLookupTasks(ctx context.Context, curResult
 				case <-e.finished:
 					return
 				default:
-					growWorkerStack16K()
 					execTableTask(e, tableLookUpTask)
 				}
 			})
@@ -2405,7 +2431,9 @@ func (w *tableWorker) executeTask(ctx context.Context, task *lookupTableTask) er
 	task.buildDoneTime = time.Now()
 	if err != nil {
 		if ctx.Err() != context.Canceled {
-			logutil.Logger(ctx).Error("build table reader failed", zap.Error(err))
+			hack.Cold(func() {
+				logutil.Logger(ctx).Error("build table reader failed", zap.Error(err))
+			})
 		}
 		return err
 	}
@@ -2435,7 +2463,9 @@ func (w *tableWorker) executeTask(ctx context.Context, task *lookupTableTask) er
 		err = exec.Next(ctx, tableReader, chk)
 		if err != nil {
 			if ctx.Err() != context.Canceled {
-				logutil.Logger(ctx).Warn("table reader fetch next chunk failed", zap.Error(err))
+				hack.Cold(func() {
+					logutil.Logger(ctx).Warn("table reader fetch next chunk failed", zap.Error(err))
+				})
 			}
 			return err
 		}
@@ -2460,54 +2490,68 @@ func (w *tableWorker) executeTask(ctx context.Context, task *lookupTableTask) er
 		task.memTracker.Consume(memUsage)
 	}
 	if w.keepOrder {
-		task.rowIdx = make([]int, 0, len(task.rows))
-		for i := range task.rows {
-			handle, err := w.idxLookup.getHandle(task.rows[i], w.handleIdx, w.idxLookup.isCommonHandle(), getHandleFromTable)
-			if err != nil {
-				return err
-			}
-			rowIdx, _ := task.indexOrder.Get(handle)
-			task.rowIdx = append(task.rowIdx, rowIdx.([]int)[0])
+		if err := w.sortTaskRowsByIndexOrder(task); err != nil {
+			return err
 		}
-		{
-			memUsage := int64(cap(task.rowIdx) * int(size.SizeOfInt))
-			task.memUsage += memUsage
-			task.memTracker.Consume(memUsage)
-		}
-		sort.Sort(task)
 	}
 
 	if handleCnt != len(task.rows) && !util.HasCancelled(ctx) &&
 		!w.idxLookup.weakConsistency {
-		if len(w.idxLookup.tblPlans) == 1 {
-			obtainedHandlesMap := kv.NewHandleMap()
-			for _, row := range task.rows {
-				handle, err := w.idxLookup.getHandle(row, w.handleIdx, w.idxLookup.isCommonHandle(), getHandleFromTable)
-				if err != nil {
-					return err
-				}
-				obtainedHandlesMap.Set(handle, true)
-			}
-			missHds := GetLackHandles(task.handles, obtainedHandlesMap)
-			return (&consistency.Reporter{
-				HandleEncode: func(hd kv.Handle) kv.Key {
-					return tablecodec.EncodeRecordKey(w.idxLookup.table.RecordPrefix(), hd)
-				},
-				Tbl:             w.idxLookup.table.Meta(),
-				Idx:             w.idxLookup.index,
-				EnableRedactLog: w.idxLookup.enableRedactLog,
-				Storage:         w.idxLookup.storage,
-			}).ReportLookupInconsistent(ctx,
-				handleCnt,
-				len(task.rows),
-				missHds,
-				task.handles,
-				nil,
-				//missRecords,
-			)
+		if err := w.reportInconsistentLookup(ctx, task, handleCnt); err != nil {
+			return err
 		}
 	}
 
+	return nil
+}
+
+//go:noinline
+func (w *tableWorker) sortTaskRowsByIndexOrder(task *lookupTableTask) error {
+	task.rowIdx = make([]int, 0, len(task.rows))
+	for i := range task.rows {
+		handle, err := w.idxLookup.getHandle(task.rows[i], w.handleIdx, w.idxLookup.isCommonHandle(), getHandleFromTable)
+		if err != nil {
+			return err
+		}
+		rowIdx, _ := task.indexOrder.Get(handle)
+		task.rowIdx = append(task.rowIdx, rowIdx.([]int)[0])
+	}
+	memUsage := int64(cap(task.rowIdx) * int(size.SizeOfInt))
+	task.memUsage += memUsage
+	task.memTracker.Consume(memUsage)
+	sort.Sort(task)
+	return nil
+}
+
+//go:noinline
+func (w *tableWorker) reportInconsistentLookup(ctx context.Context, task *lookupTableTask, handleCnt int) error {
+	if len(w.idxLookup.tblPlans) == 1 {
+		obtainedHandlesMap := kv.NewHandleMap()
+		for _, row := range task.rows {
+			handle, err := w.idxLookup.getHandle(row, w.handleIdx, w.idxLookup.isCommonHandle(), getHandleFromTable)
+			if err != nil {
+				return err
+			}
+			obtainedHandlesMap.Set(handle, true)
+		}
+		missHds := GetLackHandles(task.handles, obtainedHandlesMap)
+		return (&consistency.Reporter{
+			HandleEncode: func(hd kv.Handle) kv.Key {
+				return tablecodec.EncodeRecordKey(w.idxLookup.table.RecordPrefix(), hd)
+			},
+			Tbl:             w.idxLookup.table.Meta(),
+			Idx:             w.idxLookup.index,
+			EnableRedactLog: w.idxLookup.enableRedactLog,
+			Storage:         w.idxLookup.storage,
+		}).ReportLookupInconsistent(ctx,
+			handleCnt,
+			len(task.rows),
+			missHds,
+			task.handles,
+			nil,
+			//missRecords,
+		)
+	}
 	return nil
 }
 

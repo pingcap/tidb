@@ -246,8 +246,8 @@ type statementRUCalculator struct {
 	report  *statementRUFullReport
 }
 
-func newStatementRUCalculator(setup statementRUCalculationSetup) statementRUCalculator {
-	calculator := statementRUCalculator{
+func initStatementRUCalculator(calculator *statementRUCalculator, setup statementRUCalculationSetup) {
+	*calculator = statementRUCalculator{
 		units: ruv2.StmtUnits{
 			FrontendCompileBytes: setup.frontendCompileBytes,
 		},
@@ -255,6 +255,11 @@ func newStatementRUCalculator(setup statementRUCalculationSetup) statementRUCalc
 	if setup.fullReport {
 		calculator.report = new(statementRUFullReport)
 	}
+}
+
+func newStatementRUCalculator(setup statementRUCalculationSetup) statementRUCalculator {
+	var calculator statementRUCalculator
+	initStatementRUCalculator(&calculator, setup)
 	return calculator
 }
 
@@ -302,13 +307,15 @@ func classifyStatementRUScanEvidence(totalKeys, processedKeys, processedBytes, t
 	return statementRUScanEvidence{state: statementRUScanEvidenceValid, scanBytes: scanBytes}
 }
 
-func (calculator statementRUCalculator) finalize() (statementRUFinalizedSnapshot, bool) {
+//go:noinline
+func (calculator *statementRUCalculator) finalizeInto(out *statementRUFinalizedSnapshot) bool {
 	weights := currentStatementRUWeights()
 	result, ok := ruv2.Calculate(calculator.units, weights)
 	if !ok {
-		return statementRUFailed(statementRUOperatorInvalid), false
+		*out = statementRUFailed(statementRUOperatorInvalid)
+		return false
 	}
-	engineRU := calculator.engineResult(weights)
+	engineRU := calculator.engineResult(&weights)
 	// TotalRU already includes the original TiFlash RU, so add only the extra
 	// (multiplier - 1) copies: total - original TiFlash RU + scaled TiFlash RU.
 	result.TotalRU += engineRU.TiFlash * (statementRUTiFlashMultiplier - 1)
@@ -316,20 +323,29 @@ func (calculator statementRUCalculator) finalize() (statementRUFinalizedSnapshot
 	engineRU.TiFlash *= statementRUTiFlashMultiplier
 	for _, ru := range [...]float64{result.TotalRU, engineRU.TiDB, engineRU.TiKV, engineRU.TiFlash} {
 		if ru < 0 || math.IsNaN(ru) || math.IsInf(ru, 0) {
-			return statementRUFailed(statementRUOperatorInvalid), false
+			*out = statementRUFailed(statementRUOperatorInvalid)
+			return false
 		}
 	}
-	if calculator.report != nil {
-		calculator.report = calculator.report.freeze(calculator.units)
+	report := calculator.report
+	if report != nil {
+		report = report.freeze(&calculator.units)
 	}
-	return statementRUFinalizedSnapshot{
+	*out = statementRUFinalizedSnapshot{
 		units:            calculator.units,
 		result:           result,
 		engineRU:         engineRU,
-		report:           calculator.report,
+		report:           report,
 		calibrationState: statementRUCalibrationIncomplete,
 		sqlType:          "select",
-	}, true
+	}
+	return true
+}
+
+func (calculator statementRUCalculator) finalize() (statementRUFinalizedSnapshot, bool) {
+	var finalized statementRUFinalizedSnapshot
+	ok := calculator.finalizeInto(&finalized)
+	return finalized, ok
 }
 
 func publishStatementRUFinalizedSnapshot(

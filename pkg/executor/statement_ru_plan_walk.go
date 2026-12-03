@@ -185,74 +185,7 @@ func (a *ExecStmt) finishStatementRU(terminalErr error) float64 {
 			}
 		}()
 
-		if statementRUFinalOutcome(owner.finalOutcome.Load()) != statementRUFinalOutcomeSuccess || terminalErr != nil {
-			if terminalErr != nil {
-				finalized.failure = statementRUStatementError
-			}
-			return
-		}
-		// Match the executed target, including EXPLAIN ANALYZE, against the
-		// flat-plan view borrowed from StatementContext.
-		planInfo := classifyStatementRUPlan(a.Plan)
-		if a.Ctx == nil || planInfo.plan == nil {
-			finalized.failure = statementRUInvalid
-			return
-		}
-
-		sessVars := a.Ctx.GetSessionVars()
-		// The snapshots catch eligibility that disappeared before terminal; the
-		// live checks catch a classification entered after owner installation.
-		if sessVars == nil || sessVars.StmtCtx == nil || owner.cursorAtInstall ||
-			((owner.restrictedSQLAtInstall || sessVars.InRestrictedSQL) && !owner.ttlJobAtInstall) ||
-			sessVars.HasStatusFlag(mysql.ServerStatusCursorExists) {
-			finalized.failure = statementRUIneligible
-			return
-		}
-		if planInfo.kind == statementRUPlanCommit {
-			if !owner.rootEOF.Load() {
-				return
-			}
-			// COMMIT has no flattened physical operator. Its transaction
-			// payload belongs here, after the session has committed successfully.
-			calculator := newStatementRUCalculator(calculationSetup)
-			writes := snapshotStatementRUWrites(sessVars.StmtCtx.GetExecDetails().CommitDetail)
-			calculator.units.WriteKeys = float64(writes.keys)
-			calculator.units.WriteBytes = float64(writes.bytes)
-			finalized, publishFinalized = calculator.finalize()
-			finalized.sqlType = "commit" // An empty COMMIT still has its own statement type.
-			return
-		}
-
-		if planInfo.kind == statementRUPlanPointLookup {
-			finalized, publishFinalized = calculateStatementRUPointLookup(
-				planInfo.plan.ID(),
-				sessVars.StmtCtx.RuntimeStatsColl,
-				sessVars.RUV2Metrics,
-				calculationSetup,
-				owner.rootEOF.Load(),
-			)
-			return
-		}
-		flat := getFlatPlan(sessVars.StmtCtx)
-		if flat == nil {
-			finalized.failure = statementRUInvalid
-			return
-		}
-
-		// The flat plan must be rooted at this statement's executed target.
-		// General flat-plan generation identity is not statement-RU evidence.
-		if len(flat.Main) == 0 || flat.Main[0] == nil || flat.Main[0].Origin != planInfo.plan {
-			finalized.failure = statementRUInvalid
-			return
-		}
-		finalized, publishFinalized = calculateStatementRU(
-			flat,
-			sessVars.StmtCtx.RuntimeStatsColl,
-			sessVars.RUV2Metrics,
-			snapshotStatementRUWrites(sessVars.StmtCtx.GetExecDetails().CommitDetail),
-			calculationSetup,
-			owner.rootEOF.Load(),
-		)
+		publishFinalized = a.computeStatementRU(owner, calculationSetup, terminalErr, &finalized)
 	})
 	if publishFinalized {
 		finalized.ttlJob = owner.ttlJobAtInstall
@@ -262,6 +195,86 @@ func (a *ExecStmt) finishStatementRU(terminalErr error) float64 {
 	return 0
 }
 
+//go:noinline
+func (a *ExecStmt) computeStatementRU(
+	owner *statementRUOwner,
+	calculationSetup statementRUCalculationSetup,
+	terminalErr error,
+	finalized *statementRUFinalizedSnapshot,
+) bool {
+	if statementRUFinalOutcome(owner.finalOutcome.Load()) != statementRUFinalOutcomeSuccess || terminalErr != nil {
+		if terminalErr != nil {
+			finalized.failure = statementRUStatementError
+		}
+		return false
+	}
+	// Match the executed target, including EXPLAIN ANALYZE, against the
+	// flat-plan view borrowed from StatementContext.
+	planInfo := classifyStatementRUPlan(a.Plan)
+	if a.Ctx == nil || planInfo.plan == nil {
+		finalized.failure = statementRUInvalid
+		return false
+	}
+
+	sessVars := a.Ctx.GetSessionVars()
+	// The snapshots catch eligibility that disappeared before terminal; the
+	// live checks catch a classification entered after owner installation.
+	if sessVars == nil || sessVars.StmtCtx == nil || owner.cursorAtInstall ||
+		((owner.restrictedSQLAtInstall || sessVars.InRestrictedSQL) && !owner.ttlJobAtInstall) ||
+		sessVars.HasStatusFlag(mysql.ServerStatusCursorExists) {
+		finalized.failure = statementRUIneligible
+		return false
+	}
+	if planInfo.kind == statementRUPlanCommit {
+		if !owner.rootEOF.Load() {
+			return false
+		}
+		// COMMIT has no flattened physical operator. Its transaction
+		// payload belongs here, after the session has committed successfully.
+		var calculator statementRUCalculator
+		initStatementRUCalculator(&calculator, calculationSetup)
+		writes := snapshotStatementRUWrites(sessVars.StmtCtx.GetExecDetails().CommitDetail)
+		calculator.units.WriteKeys = float64(writes.keys)
+		calculator.units.WriteBytes = float64(writes.bytes)
+		ok := calculator.finalizeInto(finalized)
+		finalized.sqlType = "commit" // An empty COMMIT still has its own statement type.
+		return ok
+	}
+
+	if planInfo.kind == statementRUPlanPointLookup {
+		return calculateStatementRUPointLookupInto(
+			planInfo.plan.ID(),
+			sessVars.StmtCtx.RuntimeStatsColl,
+			sessVars.RUV2Metrics,
+			calculationSetup,
+			owner.rootEOF.Load(),
+			finalized,
+		)
+	}
+	flat := getFlatPlan(sessVars.StmtCtx)
+	if flat == nil {
+		finalized.failure = statementRUInvalid
+		return false
+	}
+
+	// The flat plan must be rooted at this statement's executed target.
+	// General flat-plan generation identity is not statement-RU evidence.
+	if len(flat.Main) == 0 || flat.Main[0] == nil || flat.Main[0].Origin != planInfo.plan {
+		finalized.failure = statementRUInvalid
+		return false
+	}
+	return calculateStatementRUInternalInto(
+		flat,
+		sessVars.StmtCtx.RuntimeStatsColl,
+		sessVars.RUV2Metrics,
+		snapshotStatementRUWrites(sessVars.StmtCtx.GetExecDetails().CommitDetail),
+		calculationSetup,
+		owner.rootEOF.Load(),
+		nil,
+		finalized,
+	)
+}
+
 func calculateStatementRUPointLookup(
 	planID int,
 	runtimeStatsColl *execdetails.RuntimeStatsColl,
@@ -269,19 +282,36 @@ func calculateStatementRUPointLookup(
 	setup statementRUCalculationSetup,
 	rootEOF bool,
 ) (statementRUFinalizedSnapshot, bool) {
+	var finalized statementRUFinalizedSnapshot
+	ok := calculateStatementRUPointLookupInto(planID, runtimeStatsColl, metrics, setup, rootEOF, &finalized)
+	return finalized, ok
+}
+
+//go:noinline
+func calculateStatementRUPointLookupInto(
+	planID int,
+	runtimeStatsColl *execdetails.RuntimeStatsColl,
+	metrics *execdetails.RUV2Metrics,
+	setup statementRUCalculationSetup,
+	rootEOF bool,
+	out *statementRUFinalizedSnapshot,
+) bool {
 	if planID <= 0 {
-		return statementRUFailed(statementRUOperatorInvalid), false
+		*out = statementRUFailed(statementRUOperatorInvalid)
+		return false
 	}
-	calculator, ok := newStatementRUTerminalCalculator(metrics, setup, rootEOF)
-	if !ok {
-		return statementRUTerminalFailure(rootEOF), false
+	var calculator statementRUCalculator
+	if !initStatementRUTerminalCalculator(&calculator, metrics, setup, rootEOF) {
+		*out = statementRUTerminalFailure(rootEOF)
+		return false
 	}
 	var beforePoint ruv2.StmtUnits
 	if calculator.report != nil {
 		beforePoint = calculator.units
 	}
 	if state := collectStatementRUPointLookupEvidence(planID, runtimeStatsColl, &calculator); state != statementRUOperatorComplete {
-		return statementRUFailed(state), false
+		*out = statementRUFailed(state)
+		return false
 	}
 	calculator.units.OperatorNum++
 	calculator.compute[statementRUTiDB].operatorNum++
@@ -289,7 +319,7 @@ func calculateStatementRUPointLookup(
 		pointUnits := calculator.units.Sub(beforePoint)
 		calculator.report.addOperator(statementRUTiDB, statementRUPointLookup, pointUnits)
 	}
-	return calculator.finalize()
+	return calculator.finalizeInto(out)
 }
 
 // calculateStatementRU directly walks borrowed flat-plan occurrences without
@@ -345,12 +375,30 @@ func calculateStatementRUInternal(
 	rootEOF bool,
 	operatorRUs *plannercore.ExplainRUResult,
 ) (statementRUFinalizedSnapshot, bool) {
+	var finalized statementRUFinalizedSnapshot
+	ok := calculateStatementRUInternalInto(flat, runtimeStatsColl, metrics, writes, setup, rootEOF, operatorRUs, &finalized)
+	return finalized, ok
+}
+
+//go:noinline
+func calculateStatementRUInternalInto(
+	flat *plannercore.FlatPhysicalPlan,
+	runtimeStatsColl *execdetails.RuntimeStatsColl,
+	metrics *execdetails.RUV2Metrics,
+	writes statementRUWriteSnapshot,
+	setup statementRUCalculationSetup,
+	rootEOF bool,
+	operatorRUs *plannercore.ExplainRUResult,
+	out *statementRUFinalizedSnapshot,
+) bool {
 	if flat == nil || len(flat.Main) == 0 || flat.Main[0] == nil || flat.Main[0].Origin == nil {
-		return statementRUFailed(statementRUOperatorInvalid), false
+		*out = statementRUFailed(statementRUOperatorInvalid)
+		return false
 	}
-	calculator, ok := newStatementRUTerminalCalculator(metrics, setup, rootEOF)
-	if !ok {
-		return statementRUTerminalFailure(rootEOF), false
+	var calculator statementRUCalculator
+	if !initStatementRUTerminalCalculator(&calculator, metrics, setup, rootEOF) {
+		*out = statementRUTerminalFailure(rootEOF)
+		return false
 	}
 	planInfo := classifyStatementRUPlan(flat.Main[0].Origin)
 	if planInfo.kind == statementRUPlanWrite || planInfo.kind == statementRUPlanCommit {
@@ -366,76 +414,86 @@ func calculateStatementRUInternal(
 	if planInfo.kind == statementRUPlanWrite {
 		calculator.units.WriteStatement = 1
 	}
-	mainRootUnits := calculator.units
-	mainResult := calculateStatementRUPlan(
+	var mainRootUnitsPtr *ruv2.StmtUnits
+	var mainRootUnits ruv2.StmtUnits
+	if operatorRUs != nil {
+		mainRootUnits = calculator.units
+		mainRootUnitsPtr = &mainRootUnits
+	}
+	mainResult := calculateStatementRUPlanFast(
 		flat.Main,
 		0,
 		runtimeStatsColl,
 		&calculator,
-		mainRootUnits,
+		mainRootUnitsPtr,
 		statementRUExplainTree(operatorRUs, statementRUForestMain, 0),
 	)
 	if mainResult.state != statementRUOperatorComplete {
-		return statementRUFailed(mainResult.state), false
+		*out = statementRUFailed(mainResult.state)
+		return false
 	}
 	// FlattenPhysicalPlan deduplicates definitions by CTE.IDForStorage. Walking
 	// each tree once therefore charges one shared producer once; consumers stay
 	// in their owning trees and keep their own output-row evidence for parents.
 	for treeOrdinal, tree := range flat.CTEs {
-		result := calculateStatementRUPlan(
+		result := calculateStatementRUPlanFast(
 			tree,
 			0,
 			runtimeStatsColl,
 			&calculator,
-			ruv2.StmtUnits{},
+			nil,
 			statementRUExplainTree(operatorRUs, statementRUForestCTE, treeOrdinal),
 		)
 		if result.state != statementRUOperatorComplete {
-			return statementRUFailed(result.state), false
+			*out = statementRUFailed(result.state)
+			return false
 		}
 	}
 	for treeOrdinal, tree := range flat.ScalarSubQueries {
-		result := calculateStatementRUPlan(
+		result := calculateStatementRUPlanFast(
 			tree,
 			0,
 			runtimeStatsColl,
 			&calculator,
-			ruv2.StmtUnits{},
+			nil,
 			statementRUExplainTree(operatorRUs, statementRUForestScalarSubQuery, treeOrdinal),
 		)
 		if result.state != statementRUOperatorComplete {
-			return statementRUFailed(result.state), false
+			*out = statementRUFailed(result.state)
+			return false
 		}
 	}
-	finalized, ok := calculator.finalize()
+	ok := calculator.finalizeInto(out)
 	if ok {
-		finalized.sqlType = planInfo.sqlType
+		out.sqlType = planInfo.sqlType
 	}
-	return finalized, ok
+	return ok
 }
 
-func newStatementRUTerminalCalculator(
+func initStatementRUTerminalCalculator(
+	calculator *statementRUCalculator,
 	metrics *execdetails.RUV2Metrics,
 	setup statementRUCalculationSetup,
 	rootEOF bool,
-) (statementRUCalculator, bool) {
+) bool {
 	if !rootEOF {
-		return statementRUCalculator{}, false
+		return false
 	}
-	calculator := newStatementRUCalculator(setup)
+	initStatementRUCalculator(calculator, setup)
 	// Add the statement-wide RUv2 TiKV coprocessor response bytes once.
 	// Per-reader accounting would count the same aggregate more than once.
 	if metrics != nil && !metrics.Bypass() {
 		netBytes := metrics.TiKVCoprocessorResponseBytes()
 		if netBytes < 0 {
-			return statementRUCalculator{}, false
+			*calculator = statementRUCalculator{}
+			return false
 		}
 		calculator.units.NetBytes = float64(netBytes)
 		if calculator.report != nil && netBytes != 0 {
 			calculator.report.add(statementRUTiKV, statementRUCopTransport, ruv2.StmtUnits{NetBytes: float64(netBytes)})
 		}
 	}
-	return calculator, true
+	return true
 }
 
 type statementRUForestKind uint8
@@ -469,6 +527,84 @@ func statementRUExplainTree(
 	return nil
 }
 
+type statementRUOperatorExplainSnapshots struct {
+	beforeSubtree           ruv2.StmtUnits
+	beforeSubtreeTiFlashRU  float64
+	beforeOperator          ruv2.StmtUnits
+	beforeOperatorTiFlashRU float64
+}
+
+//go:noinline
+func beginStatementRUOperatorSnapshots(
+	calculator *statementRUCalculator,
+	operatorRUs []plannercore.ExplainRUOperatorResult,
+) *statementRUOperatorExplainSnapshots {
+	snapshots := &statementRUOperatorExplainSnapshots{}
+	if operatorRUs != nil {
+		snapshots.beforeSubtree = calculator.units
+		snapshots.beforeSubtreeTiFlashRU = calculator.tiFlashRU(currentStatementRUWeightsPointer())
+	}
+	return snapshots
+}
+
+func currentStatementRUWeightsPointer() *ruv2.StmtWeights {
+	weights := currentStatementRUWeights()
+	return &weights
+}
+
+//go:noinline
+func recordStatementRUOperatorBeforeSelf(
+	snapshots *statementRUOperatorExplainSnapshots,
+	calculator *statementRUCalculator,
+	operatorRUs []plannercore.ExplainRUOperatorResult,
+) {
+	snapshots.beforeOperator = calculator.units
+	if operatorRUs != nil {
+		snapshots.beforeOperatorTiFlashRU = calculator.tiFlashRU(currentStatementRUWeightsPointer())
+	}
+}
+
+//go:noinline
+func recordStatementRUOperatorAfterSelf(
+	snapshots *statementRUOperatorExplainSnapshots,
+	calculator *statementRUCalculator,
+	tree plannercore.FlatPlanTree,
+	operator *plannercore.FlatOperator,
+	operatorIndex int,
+	engine statementRUEngine,
+	rootOwnedUnits *ruv2.StmtUnits,
+	operatorRUs []plannercore.ExplainRUOperatorResult,
+) bool {
+	selfUnits := calculator.units.Sub(snapshots.beforeOperator)
+	if calculator.report != nil {
+		reportUnits := selfUnits
+		if reader, ok := operator.Origin.(*physicalop.PhysicalTableReader); ok && reader.StoreType == kv.TiFlash {
+			calculator.report.add(statementRUTiFlash, statementRUReader, ruv2.StmtUnits{ScanBytes: reportUnits.ScanBytes})
+			reportUnits.ScanBytes = 0
+		}
+		calculator.report.addOperator(engine, statementRUOperatorForPlan(operator.Origin), reportUnits)
+	}
+	if operatorRUs != nil {
+		if len(operatorRUs) != len(tree) {
+			return false
+		}
+		cumUnits := calculator.units.Sub(snapshots.beforeSubtree)
+		if operatorIndex == 0 && rootOwnedUnits != nil {
+			selfUnits = selfUnits.Add(*rootOwnedUnits)
+			cumUnits = cumUnits.Add(*rootOwnedUnits)
+		}
+		weights := currentStatementRUWeights()
+		selfResult, _ := ruv2.Calculate(selfUnits, weights)
+		cumResult, _ := ruv2.Calculate(cumUnits, weights)
+		tiFlashRU := calculator.tiFlashRU(&weights)
+		selfResult.TotalRU += (tiFlashRU - snapshots.beforeOperatorTiFlashRU) * (statementRUTiFlashMultiplier - 1)
+		cumResult.TotalRU += (tiFlashRU - snapshots.beforeSubtreeTiFlashRU) * (statementRUTiFlashMultiplier - 1)
+		operatorRUs[operatorIndex].SelfRU = selfResult.TotalRU
+		operatorRUs[operatorIndex].CumRU = cumResult.TotalRU
+	}
+	return true
+}
+
 // calculateStatementRUPlan evaluates one subtree from a canonical
 // preorder-serialized tree, visiting children before their parent. ChildrenIdx
 // is the only production edge routing. Each parent receives its direct-child
@@ -483,10 +619,32 @@ func calculateStatementRUPlan(
 	rootOwnedUnits ruv2.StmtUnits,
 	operatorRUs []plannercore.ExplainRUOperatorResult,
 ) statementRUOperatorResult {
+	var rootUnitsPtr *ruv2.StmtUnits
+	if operatorRUs != nil && operatorIndex == 0 {
+		rootUnitsPtr = &rootOwnedUnits
+	}
+	return calculateStatementRUPlanFast(
+		tree,
+		operatorIndex,
+		runtimeStatsColl,
+		calculator,
+		rootUnitsPtr,
+		operatorRUs,
+	)
+}
+
+func calculateStatementRUPlanFast(
+	tree plannercore.FlatPlanTree,
+	operatorIndex int,
+	runtimeStatsColl *execdetails.RuntimeStatsColl,
+	calculator *statementRUCalculator,
+	rootOwnedUnits *ruv2.StmtUnits,
+	operatorRUs []plannercore.ExplainRUOperatorResult,
+) statementRUOperatorResult {
 	if !validateStatementRUFlatTree(tree) {
 		return statementRUOperatorResult{state: statementRUOperatorInvalid}
 	}
-	return calculateStatementRUPlanChildFirst(
+	return calculateStatementRUPlanChildFirstFast(
 		tree,
 		operatorIndex,
 		runtimeStatsColl,
@@ -544,6 +702,30 @@ func calculateStatementRUPlanChildFirst(
 	rootOwnedUnits ruv2.StmtUnits,
 	operatorRUs []plannercore.ExplainRUOperatorResult,
 ) statementRUOperatorResult {
+	var rootUnitsPtr *ruv2.StmtUnits
+	if operatorRUs != nil && operatorIndex == 0 {
+		rootUnitsPtr = &rootOwnedUnits
+	}
+	return calculateStatementRUPlanChildFirstFast(
+		tree,
+		operatorIndex,
+		runtimeStatsColl,
+		calculator,
+		remainingDepth,
+		rootUnitsPtr,
+		operatorRUs,
+	)
+}
+
+func calculateStatementRUPlanChildFirstFast(
+	tree plannercore.FlatPlanTree,
+	operatorIndex int,
+	runtimeStatsColl *execdetails.RuntimeStatsColl,
+	calculator *statementRUCalculator,
+	remainingDepth int,
+	rootOwnedUnits *ruv2.StmtUnits,
+	operatorRUs []plannercore.ExplainRUOperatorResult,
+) statementRUOperatorResult {
 	if operatorIndex < 0 || operatorIndex >= len(tree) || calculator == nil || remainingDepth <= 0 {
 		return statementRUOperatorResult{state: statementRUOperatorInvalid}
 	}
@@ -551,16 +733,14 @@ func calculateStatementRUPlanChildFirst(
 	if operator == nil || operator.Origin == nil {
 		return statementRUOperatorResult{state: statementRUOperatorInvalid}
 	}
-	var beforeSubtree ruv2.StmtUnits
-	var beforeSubtreeTiFlashRU float64
-	if operatorRUs != nil {
-		beforeSubtree = calculator.units
-		beforeSubtreeTiFlashRU = calculator.tiFlashRU(currentStatementRUWeights())
+	var snapshots *statementRUOperatorExplainSnapshots
+	if calculator.report != nil || operatorRUs != nil {
+		snapshots = beginStatementRUOperatorSnapshots(calculator, operatorRUs)
 	}
 	children := make([]statementRUOperatorResult, len(operator.ChildrenIdx))
 	childState := statementRUOperatorComplete
 	for childOrdinal, childIndex := range operator.ChildrenIdx {
-		children[childOrdinal] = calculateStatementRUPlanChildFirst(
+		children[childOrdinal] = calculateStatementRUPlanChildFirstFast(
 			tree,
 			childIndex,
 			runtimeStatsColl,
@@ -606,13 +786,8 @@ func calculateStatementRUPlanChildFirst(
 
 	beforeCPU, beforeHashState := calculator.units.CPUWork, calculator.units.HashStateRows
 	beforeJoinOutput, beforeNet, beforeCrossAZ := calculator.units.JoinOutputRows, calculator.units.NetBytes, calculator.units.CrossAZNetBytes
-	var beforeOperator ruv2.StmtUnits
-	var beforeOperatorTiFlashRU float64
-	if calculator.report != nil || operatorRUs != nil {
-		beforeOperator = calculator.units
-	}
-	if operatorRUs != nil {
-		beforeOperatorTiFlashRU = calculator.tiFlashRU(currentStatementRUWeights())
+	if snapshots != nil {
+		recordStatementRUOperatorBeforeSelf(snapshots, calculator, operatorRUs)
 	}
 
 	switch origin := operator.Origin.(type) {
@@ -1014,35 +1189,10 @@ func calculateStatementRUPlanChildFirst(
 	compute.joinOutputRows += calculator.units.JoinOutputRows - beforeJoinOutput
 	compute.netBytes += calculator.units.NetBytes - beforeNet
 	compute.crossAZNetBytes += calculator.units.CrossAZNetBytes - beforeCrossAZ
-	var selfUnits ruv2.StmtUnits
-	if calculator.report != nil || operatorRUs != nil {
-		selfUnits = calculator.units.Sub(beforeOperator)
-	}
-	if calculator.report != nil {
-		reportUnits := selfUnits
-		if reader, ok := operator.Origin.(*physicalop.PhysicalTableReader); ok && reader.StoreType == kv.TiFlash {
-			calculator.report.add(statementRUTiFlash, statementRUReader, ruv2.StmtUnits{ScanBytes: reportUnits.ScanBytes})
-			reportUnits.ScanBytes = 0
-		}
-		calculator.report.addOperator(engine, statementRUOperatorForPlan(operator.Origin), reportUnits)
-	}
-	if operatorRUs != nil {
-		if len(operatorRUs) != len(tree) {
+	if snapshots != nil {
+		if !recordStatementRUOperatorAfterSelf(snapshots, calculator, tree, operator, operatorIndex, engine, rootOwnedUnits, operatorRUs) {
 			return statementRUOperatorResult{state: statementRUOperatorInvalid}
 		}
-		cumUnits := calculator.units.Sub(beforeSubtree)
-		if operatorIndex == 0 {
-			selfUnits = selfUnits.Add(rootOwnedUnits)
-			cumUnits = cumUnits.Add(rootOwnedUnits)
-		}
-		weights := currentStatementRUWeights()
-		selfResult, _ := ruv2.Calculate(selfUnits, weights)
-		cumResult, _ := ruv2.Calculate(cumUnits, weights)
-		tiFlashRU := calculator.tiFlashRU(weights)
-		selfResult.TotalRU += (tiFlashRU - beforeOperatorTiFlashRU) * (statementRUTiFlashMultiplier - 1)
-		cumResult.TotalRU += (tiFlashRU - beforeSubtreeTiFlashRU) * (statementRUTiFlashMultiplier - 1)
-		operatorRUs[operatorIndex].SelfRU = selfResult.TotalRU
-		operatorRUs[operatorIndex].CumRU = cumResult.TotalRU
 	}
 
 	return statementRUOperatorResult{

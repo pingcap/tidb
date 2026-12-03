@@ -5739,7 +5739,7 @@ func newClosestReadAdjuster(dctx *distsqlctx.DistSQLContext, req *kv.Request, ne
 	}
 }
 
-func (builder *dataReaderBuilder) buildTableReaderBase(ctx context.Context, e *TableReaderExecutor, reqBuilderWithRange distsql.RequestBuilder) (*TableReaderExecutor, error) {
+func (builder *dataReaderBuilder) buildTableReaderBase(ctx context.Context, e *TableReaderExecutor, reqBuilderWithRange *distsql.RequestBuilder) (*TableReaderExecutor, error) {
 	startTS, err := builder.getSnapshotTS()
 	if err != nil {
 		return nil, err
@@ -5787,13 +5787,13 @@ func (builder *dataReaderBuilder) buildTableReaderFromHandles(ctx context.Contex
 	} else {
 		b.SetKeyRanges(nil)
 	}
-	return builder.buildTableReaderBase(ctx, e, b)
+	return builder.buildTableReaderBase(ctx, e, &b)
 }
 
 func (builder *dataReaderBuilder) buildTableReaderFromKvRanges(ctx context.Context, e *TableReaderExecutor, ranges []kv.KeyRange) (exec.Executor, error) {
 	var b distsql.RequestBuilder
 	b.SetKeyRanges(ranges)
-	return builder.buildTableReaderBase(ctx, e, b)
+	return builder.buildTableReaderBase(ctx, e, &b)
 }
 
 func (builder *dataReaderBuilder) buildIndexReaderForIndexJoin(ctx context.Context, v *physicalop.PhysicalIndexReader,

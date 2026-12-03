@@ -54,6 +54,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/domainutil"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/tracing"
 	"go.uber.org/zap"
@@ -2668,6 +2669,160 @@ func (p *preprocessor) hasAutoConvertWarning(colDef *ast.ColumnDef) bool {
 	return false
 }
 
+//go:noinline
+func checkSchemaReadOnlyWithoutMDL(sctx base.PlanContext, dbName ast.CIStr, tbl table.Table, is infoschema.InfoSchema) error {
+	vars := sctx.GetSessionVars()
+	if vars.SnapshotInfoschema != nil || vars.TxnCtx.IsStaleness || tbl.Meta().TempTableType == model.TempTableLocal {
+		return nil
+	}
+	// Publish the first access before checking the latest flag. Either the
+	// DDL sees this transaction, or this access sees its published flag.
+	tables := vars.GetRelatedTableForReadOnly()
+	if _, loaded := tables.LoadOrStore(tbl.Meta().ID, dbName); !loaded {
+		dbInfo, exists := is.SchemaByName(dbName)
+		latestIS := sctx.GetLatestISWithoutSessExt()
+		latestDB, latestExists := latestIS.SchemaByName(dbName)
+		if exists && latestExists && dbInfo.ReadOnly != latestDB.ReadOnly {
+			tables.Delete(tbl.Meta().ID)
+			return domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbInfo.Name.L)
+		}
+	}
+	return nil
+}
+
+//go:noinline
+func lockMDLAndUpdateTableSchema(
+	ctx context.Context,
+	sctx base.PlanContext,
+	dbName ast.CIStr,
+	tbl table.Table,
+	is infoschema.InfoSchema,
+	skipLock bool,
+) (retTbl table.Table, lockedID int64, done bool, err error) {
+	tableInfo := tbl.Meta()
+	dbInfo, _ := is.SchemaByName(dbName)
+	// Activation must recheck these accesses even with MDL: a database-level
+	// read-only job does not acquire the table's metadata lock.
+	sctx.GetSessionVars().GetRelatedTableForReadOnly().Store(tableInfo.ID, dbName)
+	if _, ok := sctx.GetSessionVars().GetRelatedTableForMDL().Load(tableInfo.ID); !ok {
+		if se, ok := is.(*infoschema.SessionExtendedInfoSchema); ok && skipLock && se.MdlTables != nil {
+			if _, ok := se.MdlTables.TableByID(tableInfo.ID); ok {
+				// Already attach.
+				return tbl, 0, true, nil
+			}
+		}
+
+		// We need to write 0 to the map to block the txn.
+		// If we don't write 0, consider the following case:
+		// the background mdl check loop gets the mdl lock from this txn. But the domain infoSchema may be changed before writing the ver to the map.
+		// In this case, this TiDB wrongly gets the mdl lock.
+		if !skipLock {
+			sctx.GetSessionVars().GetRelatedTableForMDL().Store(tableInfo.ID, int64(0))
+			lockedID = tableInfo.ID
+		}
+		latestIS := sctx.GetLatestISWithoutSessExt().(infoschema.InfoSchema)
+		domainSchemaVer := latestIS.SchemaMetaVersion()
+		tbl, err = latestIS.TableByName(ctx, dbName, tableInfo.Name)
+		if err != nil {
+			return nil, lockedID, false, err
+		}
+		dbInfoLatest, _ := latestIS.SchemaByName(dbName)
+		if dbInfo.ReadOnly != dbInfoLatest.ReadOnly {
+			return nil, lockedID, false, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbInfo.Name.L)
+		}
+		if !skipLock {
+			sctx.GetSessionVars().GetRelatedTableForMDL().Store(tbl.Meta().ID, domainSchemaVer)
+			lockedID = tbl.Meta().ID
+		}
+		// Check the table change, if adding new public index or modify a column, we need to handle them.
+		if tbl.Meta().Revision != tableInfo.Revision && !sctx.GetSessionVars().IsPessimisticReadConsistency() {
+			var copyTableInfo *model.TableInfo
+
+			infoIndices := make(map[string]int64, len(tableInfo.Indices))
+			for _, idx := range tableInfo.Indices {
+				infoIndices[idx.Name.L] = idx.ID
+			}
+
+			for i, idx := range tbl.Meta().Indices {
+				if idx.State != model.StatePublic {
+					continue
+				}
+				id, found := infoIndices[idx.Name.L]
+				if !found || id != idx.ID {
+					if copyTableInfo == nil {
+						copyTableInfo = tbl.Meta().Clone()
+					}
+					copyTableInfo.Indices[i].State = model.StateWriteReorganization
+					dbInfo, _ := latestIS.SchemaByName(dbName)
+					allocs := autoid.NewAllocatorsFromTblInfo(latestIS.GetAutoIDRequirement(), dbInfo.ID, copyTableInfo)
+					tbl, err = table.TableFromMeta(allocs, copyTableInfo)
+					if err != nil {
+						return nil, lockedID, false, err
+					}
+				}
+			}
+			// Check the column change.
+			infoColumns := make(map[string]int64, len(tableInfo.Columns))
+			for _, col := range tableInfo.Columns {
+				infoColumns[col.Name.L] = col.ID
+			}
+			for _, col := range tbl.Meta().Columns {
+				if col.State != model.StatePublic {
+					continue
+				}
+				colid, found := infoColumns[col.Name.L]
+				if found && colid != col.ID {
+					hack.Cold(func() {
+						logutil.BgLogger().Info("public column changed",
+							zap.String("column", col.Name.L), zap.String("old_col", col.Name.L),
+							zap.Int64("new id", col.ID), zap.Int64("old id", col.ID))
+					})
+					return nil, lockedID, false, domain.ErrInfoSchemaChanged.GenWithStack("public column %s has changed", col.Name)
+				}
+			}
+		}
+
+		se, ok := is.(*infoschema.SessionExtendedInfoSchema)
+		if !ok {
+			hack.Cold(func() {
+				logutil.BgLogger().Error("InfoSchema is not SessionExtendedInfoSchema", zap.Stack("stack"))
+			})
+			return nil, lockedID, false, errors.New("InfoSchema is not SessionExtendedInfoSchema")
+		}
+		if se.MdlTables != nil {
+			if attachedTbl, attached := se.MdlTables.TableByID(tbl.Meta().ID); attached {
+				if attachedTbl.Meta().Revision != tbl.Meta().Revision {
+					return nil, lockedID, false, domain.ErrInfoSchemaChanged.GenWithStack("table %s.%s has changed", dbName.L, tbl.Meta().Name.L)
+				}
+				return attachedTbl, lockedID, true, nil
+			}
+		}
+		db, _ := infoschema.SchemaByTable(latestIS, tbl.Meta())
+		err = se.UpdateTableInfo(db, tbl)
+		if err != nil {
+			return nil, lockedID, false, err
+		}
+		if tbl.Meta().ID != tableInfo.ID || hasNewColumnID(tableInfo, tbl.Meta()) {
+			// The table was replaced under a new ID, for example by TRUNCATE
+			// TABLE or EXCHANGE PARTITION, or has a column under an ID the
+			// transaction's schema does not have, for example after a MODIFY
+			// COLUMN that rewrites the rows. The DDL moved the masking policies
+			// to the new IDs, which the transaction's schema has no policy for,
+			// so resolve the policies of the table in the schema it was taken
+			// from.
+			se.SetMaskingPolicySchema(tableInfo.ID, tbl.Meta().ID, latestIS)
+		}
+		curTxn, err := sctx.Txn(false)
+		if err != nil {
+			return nil, lockedID, false, err
+		}
+		if curTxn.Valid() {
+			curTxn.SetOption(kv.TableToColumnMaps, nil)
+		}
+	}
+	return tbl, lockedID, false, nil
+}
+
 func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanContext, dbName ast.CIStr, tbl table.Table, is infoschema.InfoSchema) (retTbl table.Table, err error) {
 	skipLock := false
 	var lockedID int64
@@ -2698,21 +2853,8 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 	}()
 
 	if !sctx.GetSessionVars().TxnCtx.EnableMDL {
-		vars := sctx.GetSessionVars()
-		if vars.SnapshotInfoschema != nil || vars.TxnCtx.IsStaleness || tbl.Meta().TempTableType == model.TempTableLocal {
-			return tbl, nil
-		}
-		// Publish the first access before checking the latest flag. Either the
-		// DDL sees this transaction, or this access sees its published flag.
-		tables := vars.GetRelatedTableForReadOnly()
-		if _, loaded := tables.LoadOrStore(tbl.Meta().ID, dbName); !loaded {
-			dbInfo, exists := is.SchemaByName(dbName)
-			latestIS := sctx.GetLatestISWithoutSessExt()
-			latestDB, latestExists := latestIS.SchemaByName(dbName)
-			if exists && latestExists && dbInfo.ReadOnly != latestDB.ReadOnly {
-				tables.Delete(tbl.Meta().ID)
-				return nil, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbInfo.Name.L)
-			}
+		if err := checkSchemaReadOnlyWithoutMDL(sctx, dbName, tbl, is); err != nil {
+			return nil, err
 		}
 		failpoint.InjectCall("afterCheckSchemaReadOnlyWithoutMDL", dbName)
 		return tbl, nil
@@ -2776,122 +2918,9 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 		sctx.GetSessionVars().RecordSkippedMDL(tbl.Meta(), true)
 		return tbl, nil
 	}
-	tableInfo := tbl.Meta()
-	dbInfo, _ := is.SchemaByName(dbName)
-	// Activation must recheck these accesses even with MDL: a database-level
-	// read-only job does not acquire the table's metadata lock.
-	sctx.GetSessionVars().GetRelatedTableForReadOnly().Store(tableInfo.ID, dbName)
-	if _, ok := sctx.GetSessionVars().GetRelatedTableForMDL().Load(tableInfo.ID); !ok {
-		if se, ok := is.(*infoschema.SessionExtendedInfoSchema); ok && skipLock && se.MdlTables != nil {
-			if _, ok := se.MdlTables.TableByID(tableInfo.ID); ok {
-				// Already attach.
-				return tbl, nil
-			}
-		}
-
-		// We need to write 0 to the map to block the txn.
-		// If we don't write 0, consider the following case:
-		// the background mdl check loop gets the mdl lock from this txn. But the domain infoSchema may be changed before writing the ver to the map.
-		// In this case, this TiDB wrongly gets the mdl lock.
-		if !skipLock {
-			sctx.GetSessionVars().GetRelatedTableForMDL().Store(tableInfo.ID, int64(0))
-			lockedID = tableInfo.ID
-		}
-		latestIS := sctx.GetLatestISWithoutSessExt().(infoschema.InfoSchema)
-		domainSchemaVer := latestIS.SchemaMetaVersion()
-		tbl, err = latestIS.TableByName(ctx, dbName, tableInfo.Name)
-		if err != nil {
-			return nil, err
-		}
-		dbInfoLatest, _ := latestIS.SchemaByName(dbName)
-		if dbInfo.ReadOnly != dbInfoLatest.ReadOnly {
-			return nil, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbInfo.Name.L)
-		}
-		if !skipLock {
-			sctx.GetSessionVars().GetRelatedTableForMDL().Store(tbl.Meta().ID, domainSchemaVer)
-			lockedID = tbl.Meta().ID
-		}
-		// Check the table change, if adding new public index or modify a column, we need to handle them.
-		if tbl.Meta().Revision != tableInfo.Revision && !sctx.GetSessionVars().IsPessimisticReadConsistency() {
-			var copyTableInfo *model.TableInfo
-
-			infoIndices := make(map[string]int64, len(tableInfo.Indices))
-			for _, idx := range tableInfo.Indices {
-				infoIndices[idx.Name.L] = idx.ID
-			}
-
-			for i, idx := range tbl.Meta().Indices {
-				if idx.State != model.StatePublic {
-					continue
-				}
-				id, found := infoIndices[idx.Name.L]
-				if !found || id != idx.ID {
-					if copyTableInfo == nil {
-						copyTableInfo = tbl.Meta().Clone()
-					}
-					copyTableInfo.Indices[i].State = model.StateWriteReorganization
-					dbInfo, _ := latestIS.SchemaByName(dbName)
-					allocs := autoid.NewAllocatorsFromTblInfo(latestIS.GetAutoIDRequirement(), dbInfo.ID, copyTableInfo)
-					tbl, err = table.TableFromMeta(allocs, copyTableInfo)
-					if err != nil {
-						return nil, err
-					}
-				}
-			}
-			// Check the column change.
-			infoColumns := make(map[string]int64, len(tableInfo.Columns))
-			for _, col := range tableInfo.Columns {
-				infoColumns[col.Name.L] = col.ID
-			}
-			for _, col := range tbl.Meta().Columns {
-				if col.State != model.StatePublic {
-					continue
-				}
-				colid, found := infoColumns[col.Name.L]
-				if found && colid != col.ID {
-					logutil.BgLogger().Info("public column changed",
-						zap.String("column", col.Name.L), zap.String("old_col", col.Name.L),
-						zap.Int64("new id", col.ID), zap.Int64("old id", col.ID))
-					return nil, domain.ErrInfoSchemaChanged.GenWithStack("public column %s has changed", col.Name)
-				}
-			}
-		}
-
-		se, ok := is.(*infoschema.SessionExtendedInfoSchema)
-		if !ok {
-			logutil.BgLogger().Error("InfoSchema is not SessionExtendedInfoSchema", zap.Stack("stack"))
-			return nil, errors.New("InfoSchema is not SessionExtendedInfoSchema")
-		}
-		if se.MdlTables != nil {
-			if attachedTbl, attached := se.MdlTables.TableByID(tbl.Meta().ID); attached {
-				if attachedTbl.Meta().Revision != tbl.Meta().Revision {
-					return nil, domain.ErrInfoSchemaChanged.GenWithStack("table %s.%s has changed", dbName.L, tbl.Meta().Name.L)
-				}
-				return attachedTbl, nil
-			}
-		}
-		db, _ := infoschema.SchemaByTable(latestIS, tbl.Meta())
-		err = se.UpdateTableInfo(db, tbl)
-		if err != nil {
-			return nil, err
-		}
-		if tbl.Meta().ID != tableInfo.ID || hasNewColumnID(tableInfo, tbl.Meta()) {
-			// The table was replaced under a new ID, for example by TRUNCATE
-			// TABLE or EXCHANGE PARTITION, or has a column under an ID the
-			// transaction's schema does not have, for example after a MODIFY
-			// COLUMN that rewrites the rows. The DDL moved the masking policies
-			// to the new IDs, which the transaction's schema has no policy for,
-			// so resolve the policies of the table in the schema it was taken
-			// from.
-			se.SetMaskingPolicySchema(tableInfo.ID, tbl.Meta().ID, latestIS)
-		}
-		curTxn, err := sctx.Txn(false)
-		if err != nil {
-			return nil, err
-		}
-		if curTxn.Valid() {
-			curTxn.SetOption(kv.TableToColumnMaps, nil)
-		}
+	tbl, lockedID, done, err := lockMDLAndUpdateTableSchema(ctx, sctx, dbName, tbl, is, skipLock)
+	if err != nil || done {
+		return tbl, err
 	}
 	if mvBase := tbl.Meta().MaterializedViewBase; !skipLock && !sctx.GetSessionVars().StmtCtx.IsReadOnly &&
 		tbl.Meta().State == model.StatePublic && mvBase != nil && mvBase.MLogID != 0 {

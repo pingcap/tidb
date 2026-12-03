@@ -848,31 +848,35 @@ func (s *session) doCommitWithRetry(ctx context.Context) error {
 	// Emit txn.commit.start trace event
 	startTS := s.sessionVars.TxnCtx.StartTS
 	if traceevent.IsEnabled(traceevent.TxnLifecycle) {
-		traceevent.TraceEvent(ctx, traceevent.TxnLifecycle, "txn.commit.start",
-			zap.Uint64("start_ts", startTS),
-			zap.Bool("pessimistic", isPessimistic),
-			zap.Bool("pipelined", isPipelined),
-			zap.Int("txn_size", txnSize),
-			zap.Uint64("conn_id", s.sessionVars.ConnectionID),
-		)
+		hack.Cold(func() {
+			traceevent.TraceEvent(ctx, traceevent.TxnLifecycle, "txn.commit.start",
+				zap.Uint64("start_ts", startTS),
+				zap.Bool("pessimistic", isPessimistic),
+				zap.Bool("pipelined", isPipelined),
+				zap.Int("txn_size", txnSize),
+				zap.Uint64("conn_id", s.sessionVars.ConnectionID),
+			)
+		})
 	}
 
 	// Defer txn.commit.finish to capture final result
 	defer func() {
 		if traceevent.IsEnabled(traceevent.TxnLifecycle) {
-			fields := []zap.Field{
-				zap.Uint64("start_ts", startTS),
-				zap.Bool("pessimistic", isPessimistic),
-				zap.Bool("pipelined", isPipelined),
-				zap.Uint64("conn_id", s.sessionVars.ConnectionID),
-			}
-			if s.txn.lastCommitTS > 0 {
-				fields = append(fields, zap.Uint64("commit_ts", s.txn.lastCommitTS))
-			}
-			if err != nil {
-				fields = append(fields, zap.Error(err))
-			}
-			traceevent.TraceEvent(ctx, traceevent.TxnLifecycle, "txn.commit.finish", fields...)
+			hack.Cold(func() {
+				fields := []zap.Field{
+					zap.Uint64("start_ts", startTS),
+					zap.Bool("pessimistic", isPessimistic),
+					zap.Bool("pipelined", isPipelined),
+					zap.Uint64("conn_id", s.sessionVars.ConnectionID),
+				}
+				if s.txn.lastCommitTS > 0 {
+					fields = append(fields, zap.Uint64("commit_ts", s.txn.lastCommitTS))
+				}
+				if err != nil {
+					fields = append(fields, zap.Error(err))
+				}
+				traceevent.TraceEvent(ctx, traceevent.TxnLifecycle, "txn.commit.finish", fields...)
+			})
 		}
 	}()
 
@@ -892,24 +896,28 @@ func (s *session) doCommitWithRetry(ctx context.Context) error {
 		// BatchInsert already commit the first batch 1000 rows, then it commit 1000-2000 and retry the statement,
 		// Finally t1 will have more data than t2, with no errors return to user!
 		if s.isTxnRetryableError(err) && !s.sessionVars.BatchInsert && commitRetryLimit > 0 && !isPessimistic && !isPipelined {
-			logutil.Logger(ctx).Warn("sql",
-				zap.String("label", s.GetSQLLabel()),
-				zap.Error(err),
-				zap.String("txn", s.txn.GoString()))
+			hack.Cold(func() {
+				logutil.Logger(ctx).Warn("sql",
+					zap.String("label", s.GetSQLLabel()),
+					zap.Error(err),
+					zap.String("txn", s.txn.GoString()))
+			})
 			// Transactions will retry 2 ~ commitRetryLimit times.
 			// We make larger transactions retry less times to prevent cluster resource outage.
 			txnSizeRate := float64(txnSize) / float64(kv.TxnTotalSizeLimit.Load())
 			maxRetryCount := commitRetryLimit - int64(float64(commitRetryLimit-1)*txnSizeRate)
 			err = s.retry(ctx, uint(maxRetryCount))
 		} else if !errIsNoisy(err) {
-			logutil.Logger(ctx).Warn("can not retry txn",
-				zap.String("label", s.GetSQLLabel()),
-				zap.Error(err),
-				zap.Bool("IsBatchInsert", s.sessionVars.BatchInsert),
-				zap.Bool("IsPessimistic", isPessimistic),
-				zap.Bool("InRestrictedSQL", s.sessionVars.InRestrictedSQL),
-				zap.Int64("tidb_retry_limit", s.sessionVars.RetryLimit),
-				zap.Bool("tidb_disable_txn_auto_retry", s.sessionVars.DisableTxnAutoRetry))
+			hack.Cold(func() {
+				logutil.Logger(ctx).Warn("can not retry txn",
+					zap.String("label", s.GetSQLLabel()),
+					zap.Error(err),
+					zap.Bool("IsBatchInsert", s.sessionVars.BatchInsert),
+					zap.Bool("IsPessimistic", isPessimistic),
+					zap.Bool("InRestrictedSQL", s.sessionVars.InRestrictedSQL),
+					zap.Int64("tidb_retry_limit", s.sessionVars.RetryLimit),
+					zap.Bool("tidb_disable_txn_auto_retry", s.sessionVars.DisableTxnAutoRetry))
+			})
 		}
 	}
 	counter := s.sessionVars.TxnCtx.StatementCount
@@ -918,9 +926,11 @@ func (s *session) doCommitWithRetry(ctx context.Context) error {
 
 	if err != nil {
 		if !errIsNoisy(err) {
-			logutil.Logger(ctx).Warn("commit failed",
-				zap.String("finished txn", s.txn.GoString()),
-				zap.Error(err))
+			hack.Cold(func() {
+				logutil.Logger(ctx).Warn("commit failed",
+					zap.String("finished txn", s.txn.GoString()),
+					zap.Error(err))
+			})
 		}
 		return err
 	}
@@ -2635,47 +2645,17 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	s.setRequestSource(ctx, stmtLabel, stmtNode)
 
 	globalMemArbitrator := memory.GlobalMemArbitrator()
-	execUseArbitrator := globalMemArbitrator != nil && sessVars.ConnectionID != 0 &&
+	var releaseCompileQuota func()
+	if globalMemArbitrator != nil && sessVars.ConnectionID != 0 &&
 		sessVars.MemArbitrator.WaitAverse != variable.MemArbitratorNolimit &&
-		sessVars.StmtCtx.MemSensitive
-	compilePlanMemQuota := int64(0) // mem quota for compiler & optimizer
-	quotaReserved := int64(0)
-	if execUseArbitrator {
-		compilePlanMemQuota = approxCompilePlanMemQuota(normalizedSQL, sessVars.StmtCtx.InSelectStmt)
-		execUseArbitrator = compilePlanMemQuota > 0
-	}
-
-	releaseCommonQuota := func() { // release common quota
-		if quotaReserved > 0 {
-			_ = globalMemArbitrator.ConsumeQuotaFromAwaitFreePool(sessVars.ConnectionID, -quotaReserved)
-			quotaReserved = 0
+		sessVars.StmtCtx.MemSensitive {
+		var err error
+		releaseCompileQuota, err = s.reserveCompileMemQuota(ctx, globalMemArbitrator, normalizedSQL)
+		if err != nil {
+			return nil, err
 		}
-	}
-
-	if execUseArbitrator {
-		if globalMemArbitrator.AtMemRisk() {
-			if s.sessionPlanCache != nil && s.sessionPlanCache.Size() > 0 {
-				s.sessionPlanCache.DeleteAll()
-			}
-			dur := defOOMRiskCheckDur
-			for globalMemArbitrator.AtMemRisk() {
-				if globalMemArbitrator.AtOOMRisk() {
-					metrics.GlobalMemArbitratorSubTasks.ForceKillPlan.Inc()
-					return nil, exeerrors.ErrQueryExecStopped.GenWithStackByArgs(memory.ArbitratorOOMRiskKill.String()+defSuffixCompilePlan, sessVars.ConnectionID)
-				}
-				if e := ctx.Err(); e != nil {
-					return nil, e
-				}
-				time.Sleep(dur)
-				dur = min(dur*2, time.Second)
-			}
-		}
-
-		ok := globalMemArbitrator.ConsumeQuotaFromAwaitFreePool(sessVars.ConnectionID, compilePlanMemQuota)
-		quotaReserved += compilePlanMemQuota
-		defer releaseCommonQuota()
-		if !ok && s.sessionPlanCache != nil && s.sessionPlanCache.Size() > 0 {
-			s.sessionPlanCache.DeleteAll()
+		if releaseCompileQuota != nil {
+			defer releaseCompileQuota()
 		}
 	}
 
@@ -2754,42 +2734,12 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	if sessVars.MemArbitrator.WaitAverse == variable.MemArbitratorNolimit {
 		metrics.GlobalMemArbitratorSubTasks.NoLimit.Inc()
 	}
-	if execUseArbitrator {
-		releaseCommonQuota()
-
-		reserveSize := min(sessVars.MemArbitrator.QueryReserved, memory.DefMaxLimit)
-
-		memPriority := memory.ArbitrationPriorityMedium
-
-		if sg, ok := domain.GetDomain(s).InfoSchema().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); ok {
-			switch sg.Priority {
-			case ast.LowPriorityValue:
-				memPriority = memory.ArbitrationPriorityLow
-			case ast.MediumPriorityValue:
-				memPriority = memory.ArbitrationPriorityMedium
-			case ast.HighPriorityValue:
-				memPriority = memory.ArbitrationPriorityHigh
-			}
+	if releaseCompileQuota != nil {
+		releaseCompileQuota()
+		tracker, err := s.initQueryMemArbitrator(globalMemArbitrator, normalizedSQL)
+		if err != nil {
+			return nil, err
 		}
-
-		digestID := buildMemArbitratorDigestID(
-			normalizedSQL,
-			sessVars.CurrentDB,
-		)
-
-		tracker := sessVars.StmtCtx.MemTracker
-		if !tracker.InitMemArbitrator(
-			globalMemArbitrator,
-			sessVars.MemTracker.Killer,
-			digestID,
-			memPriority,
-			sessVars.MemArbitrator.WaitAverse == variable.MemArbitratorWaitAverseEnable,
-			reserveSize,
-			s.isInternal(),
-		) {
-			return nil, errors.New("failed to init mem-arbitrator")
-		}
-
 		defer func() { // detach mem-arbitrator and rethrow panic if any
 			if r := recover(); r != nil {
 				tracker.DetachMemArbitrator(true)
@@ -2870,16 +2820,99 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		return nil, sessVars.StmtCtx.RedactExecError(err)
 	}
 	if !s.isInternal() && config.GetGlobalConfig().EnableTelemetry {
-		telemetry.CurrentExecuteCount.Inc()
-		tiFlashPushDown, tiFlashExchangePushDown := plannercore.IsTiFlashContained(stmt.Plan)
-		if tiFlashPushDown {
-			telemetry.CurrentTiFlashPushDownCount.Inc()
-		}
-		if tiFlashExchangePushDown {
-			telemetry.CurrentTiFlashExchangePushDownCount.Inc()
-		}
+		hack.Cold(func() {
+			telemetry.CurrentExecuteCount.Inc()
+			tiFlashPushDown, tiFlashExchangePushDown := plannercore.IsTiFlashContained(stmt.Plan)
+			if tiFlashPushDown {
+				telemetry.CurrentTiFlashPushDownCount.Inc()
+			}
+			if tiFlashExchangePushDown {
+				telemetry.CurrentTiFlashExchangePushDownCount.Inc()
+			}
+		})
 	}
 	return recordSet, nil
+}
+
+//go:noinline
+func (s *session) reserveCompileMemQuota(
+	ctx context.Context,
+	globalMemArbitrator *memory.MemArbitrator,
+	normalizedSQL string,
+) (func(), error) {
+	sessVars := s.sessionVars
+	compilePlanMemQuota := approxCompilePlanMemQuota(normalizedSQL, sessVars.StmtCtx.InSelectStmt)
+	if compilePlanMemQuota <= 0 {
+		return nil, nil
+	}
+	if globalMemArbitrator.AtMemRisk() {
+		if s.sessionPlanCache != nil && s.sessionPlanCache.Size() > 0 {
+			s.sessionPlanCache.DeleteAll()
+		}
+		dur := defOOMRiskCheckDur
+		for globalMemArbitrator.AtMemRisk() {
+			if globalMemArbitrator.AtOOMRisk() {
+				metrics.GlobalMemArbitratorSubTasks.ForceKillPlan.Inc()
+				return nil, exeerrors.ErrQueryExecStopped.GenWithStackByArgs(memory.ArbitratorOOMRiskKill.String()+defSuffixCompilePlan, sessVars.ConnectionID)
+			}
+			if e := ctx.Err(); e != nil {
+				return nil, e
+			}
+			time.Sleep(dur)
+			dur = min(dur*2, time.Second)
+		}
+	}
+
+	ok := globalMemArbitrator.ConsumeQuotaFromAwaitFreePool(sessVars.ConnectionID, compilePlanMemQuota)
+	if !ok && s.sessionPlanCache != nil && s.sessionPlanCache.Size() > 0 {
+		s.sessionPlanCache.DeleteAll()
+	}
+	released := false
+	return func() {
+		if !released {
+			released = true
+			_ = globalMemArbitrator.ConsumeQuotaFromAwaitFreePool(sessVars.ConnectionID, -compilePlanMemQuota)
+		}
+	}, nil
+}
+
+//go:noinline
+func (s *session) initQueryMemArbitrator(
+	globalMemArbitrator *memory.MemArbitrator,
+	normalizedSQL string,
+) (*memory.Tracker, error) {
+	sessVars := s.sessionVars
+	reserveSize := min(sessVars.MemArbitrator.QueryReserved, memory.DefMaxLimit)
+	memPriority := memory.ArbitrationPriorityMedium
+	if sg, ok := domain.GetDomain(s).InfoSchema().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); ok {
+		switch sg.Priority {
+		case ast.LowPriorityValue:
+			memPriority = memory.ArbitrationPriorityLow
+		case ast.MediumPriorityValue:
+			memPriority = memory.ArbitrationPriorityMedium
+		case ast.HighPriorityValue:
+			memPriority = memory.ArbitrationPriorityHigh
+		}
+	}
+
+	digestID := buildMemArbitratorDigestID(
+		normalizedSQL,
+		sessVars.CurrentDB,
+	)
+
+	tracker := sessVars.StmtCtx.MemTracker
+	if !tracker.InitMemArbitrator(
+		globalMemArbitrator,
+		sessVars.MemTracker.Killer,
+		digestID,
+		memPriority,
+		sessVars.MemArbitrator.WaitAverse == variable.MemArbitratorWaitAverseEnable,
+		reserveSize,
+		s.isInternal(),
+	) {
+		return nil, errors.New("failed to init mem-arbitrator")
+	}
+	return tracker, nil
 }
 
 func buildMemArbitratorDigestID(
@@ -3110,16 +3143,18 @@ func runStmt(ctx context.Context, se *session, s sqlexec.Statement) (rs sqlexec.
 
 	// Emit stmt.start trace event
 	if traceevent.IsEnabled(traceevent.StmtLifecycle) {
-		fields := []zap.Field{
-			zap.String("sql_digest", sqlDigest),
-			zap.Bool("autocommit", se.sessionVars.IsAutocommit()),
-			zap.Uint64("conn_id", se.sessionVars.ConnectionID),
-		}
-		// Include previous trace ID to create statement chain
-		if len(prevTraceID) > 0 {
-			fields = append(fields, zap.String("prev_trace_id", redact.Key(prevTraceID)))
-		}
-		traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.start", fields...)
+		hack.Cold(func() {
+			fields := []zap.Field{
+				zap.String("sql_digest", sqlDigest),
+				zap.Bool("autocommit", se.sessionVars.IsAutocommit()),
+				zap.Uint64("conn_id", se.sessionVars.ConnectionID),
+			}
+			// Include previous trace ID to create statement chain
+			if len(prevTraceID) > 0 {
+				fields = append(fields, zap.String("prev_trace_id", redact.Key(prevTraceID)))
+			}
+			traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.start", fields...)
+		})
 	}
 	// Not using closure to avoid unnecessary memory allocation.
 	traceevent.CheckFlightRecorderDumpTrigger(ctx, "dump_trigger.user_command.sql_digest", sqlDigestAlias{sqlDigest}.sqlDigestDumpTriggerCheck)
@@ -3131,24 +3166,26 @@ func runStmt(ctx context.Context, se *session, s sqlexec.Statement) (rs sqlexec.
 	// Defer stmt.finish trace event to capture final state including errors
 	defer func() {
 		if traceevent.IsEnabled(traceevent.StmtLifecycle) {
-			stmtCtx := se.sessionVars.StmtCtx
-			sqlDigest, _ := stmtCtx.SQLDigest()
-			_, planDigest := stmtCtx.GetPlanDigest()
-			var planDigestHex string
-			if planDigest != nil {
-				planDigestHex = hex.EncodeToString(planDigest.Bytes())
-			}
-			fields := []zap.Field{
-				zap.String("sql_digest", sqlDigest),
-				zap.String("plan_digest", planDigestHex),
-				zap.Bool("autocommit", se.sessionVars.IsAutocommit()),
-				zap.Uint64("conn_id", se.sessionVars.ConnectionID),
-				zap.Int("retry_count", se.sessionVars.TxnCtx.StatementCount),
-			}
-			if err != nil {
-				fields = append(fields, zap.Error(err))
-			}
-			traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.finish", fields...)
+			hack.Cold(func() {
+				stmtCtx := se.sessionVars.StmtCtx
+				sqlDigest, _ := stmtCtx.SQLDigest()
+				_, planDigest := stmtCtx.GetPlanDigest()
+				var planDigestHex string
+				if planDigest != nil {
+					planDigestHex = hex.EncodeToString(planDigest.Bytes())
+				}
+				fields := []zap.Field{
+					zap.String("sql_digest", sqlDigest),
+					zap.String("plan_digest", planDigestHex),
+					zap.Bool("autocommit", se.sessionVars.IsAutocommit()),
+					zap.Uint64("conn_id", se.sessionVars.ConnectionID),
+					zap.Int("retry_count", se.sessionVars.TxnCtx.StatementCount),
+				}
+				if err != nil {
+					fields = append(fields, zap.Error(err))
+				}
+				traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.finish", fields...)
+			})
 		}
 	}()
 
@@ -3215,8 +3252,10 @@ func runStmt(ctx context.Context, se *session, s sqlexec.Statement) (rs sqlexec.
 				if err := se.CommitTxn(ctx); err != nil {
 					s.(*executor.ExecStmt).RecordStatementRUFinalOutcome(false)
 					if closeErr := executor.CloseRecordSetWithError(rs, err); closeErr != nil {
-						logutil.Logger(ctx).Error("close EXPLAIN ANALYZE DML record set after commit error failed",
-							zap.Error(closeErr), zap.NamedError("commitError", err))
+						hack.Cold(func() {
+							logutil.Logger(ctx).Error("close EXPLAIN ANALYZE DML record set after commit error failed",
+								zap.Error(closeErr), zap.NamedError("commitError", err))
+						})
 					}
 					return nil, err
 				}

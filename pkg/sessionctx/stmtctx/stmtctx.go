@@ -653,24 +653,31 @@ func (sc *StatementContext) Reset() bool {
 		}
 		defer sc.StaleTSOProvider.Unlock()
 	}
-	*sc = StatementContext{
-		ctxID:               contextutil.GenContextID(),
-		CTEStorageMap:       sc.CTEStorageMap,
-		LockTableIDs:        sc.LockTableIDs,
-		TableStats:          sc.TableStats,
-		RelatedTableIDs:     sc.RelatedTableIDs,
-		TblInfo2UnionScan:   sc.TblInfo2UnionScan,
-		WarnHandler:         sc.WarnHandler,
-		ExtraWarnHandler:    sc.ExtraWarnHandler,
-		IndexUsageCollector: sc.IndexUsageCollector,
-		mu:                  sc.mu,
-		stmtCache:           sc.stmtCache,
-		StaleTSOProvider:    sc.StaleTSOProvider,
-	}
-	sc.mu = sc.mu.reset()
+	cteStorageMap := sc.CTEStorageMap
+	lockTableIDs := sc.LockTableIDs
+	tableStats := sc.TableStats
+	relatedTableIDs := sc.RelatedTableIDs
+	tblInfo2UnionScan := sc.TblInfo2UnionScan
+	warnHandler := sc.WarnHandler
+	extraWarnHandler := sc.ExtraWarnHandler
+	indexUsageCollector := sc.IndexUsageCollector
+	mu := sc.mu
+	stmtCache := sc.stmtCache
+	staleTSOProvider := sc.StaleTSOProvider
+	*sc = StatementContext{}
+	sc.ctxID = contextutil.GenContextID()
+	sc.CTEStorageMap = cteStorageMap
+	sc.LockTableIDs = lockTableIDs
+	sc.TableStats = tableStats
+	sc.RelatedTableIDs = relatedTableIDs
+	sc.TblInfo2UnionScan = tblInfo2UnionScan
+	sc.WarnHandler = warnHandler
+	sc.ExtraWarnHandler = extraWarnHandler
+	sc.IndexUsageCollector = indexUsageCollector
+	sc.mu = mu.reset()
 	sc.affectedRows.Store(0)
-	sc.stmtCache = sc.stmtCache.reset()
-	sc.StaleTSOProvider = sc.StaleTSOProvider.reset()
+	sc.stmtCache = stmtCache.reset()
+	sc.StaleTSOProvider = staleTSOProvider.reset()
 	sc.typeCtx = types.NewContext(types.DefaultStmtFlags, time.UTC, sc.EvalWarnAppender())
 	sc.errCtx = newErrCtx(sc.typeCtx, DefaultStmtErrLevels, sc.EvalWarnAppender())
 	sc.PlanCacheTracker = contextutil.NewPlanCacheTracker(sc)

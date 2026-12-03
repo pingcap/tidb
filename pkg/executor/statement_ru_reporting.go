@@ -196,9 +196,9 @@ func (report *statementRUFullReport) addOperator(engine statementRUEngine, opera
 	}
 }
 
-func (calculator statementRUCalculator) engineResult(weights ruv2.StmtWeights) statementRUEngineResult {
-	tidb, tikv, tiflash := calculator.compute[statementRUTiDB], calculator.compute[statementRUTiKV], calculator.compute[statementRUTiFlash]
-	units := calculator.units
+func (calculator *statementRUCalculator) engineResult(weights *ruv2.StmtWeights) statementRUEngineResult {
+	tidb, tikv, tiflash := &calculator.compute[statementRUTiDB], &calculator.compute[statementRUTiKV], &calculator.compute[statementRUTiFlash]
+	units := &calculator.units
 	return statementRUEngineResult{
 		TiDB: weights.CPUWork*tidb.cpuWork + weights.HashStateRow*tidb.hashStateRows +
 			weights.OperatorNum*tidb.operatorNum + weights.JoinOutputRow*(units.JoinOutputRows-tiflash.joinOutputRows) +
@@ -210,44 +210,46 @@ func (calculator statementRUCalculator) engineResult(weights ruv2.StmtWeights) s
 	}
 }
 
-func (calculator statementRUCalculator) tiFlashRU(weights ruv2.StmtWeights) float64 {
-	tiflash := calculator.compute[statementRUTiFlash]
+func (calculator *statementRUCalculator) tiFlashRU(weights *ruv2.StmtWeights) float64 {
+	tiflash := &calculator.compute[statementRUTiFlash]
 	return weights.CPUWork*tiflash.cpuWork + weights.HashStateRow*tiflash.hashStateRows +
 		weights.OperatorNum*tiflash.operatorNum + weights.JoinOutputRow*tiflash.joinOutputRows +
 		weights.ScanByte*tiflash.scanBytes + weights.NetByte*tiflash.netBytes + weights.CrossAZNetByte*tiflash.crossAZNetBytes
 }
 
 // freeze adds statement-level evidence to an independent copy of the operator report.
-func (report statementRUFullReport) freeze(units ruv2.StmtUnits) *statementRUFullReport {
+func (report *statementRUFullReport) freeze(units *ruv2.StmtUnits) *statementRUFullReport {
+	out := new(statementRUFullReport)
+	*out = *report
 	hasWrite := units.WriteStatement != 0
 	hasKVWrite := units.WriteKeys != 0 || units.WriteBytes != 0
 
 	// Size the snapshot for missing pairs before copying, so adding the
 	// statement-level evidence cannot grow the cloned overflow slice.
-	count := int(report.count)
-	if report.slots[statementRUTiDB][statementRUFrontend] == 0 {
+	count := int(out.count)
+	if out.slots[statementRUTiDB][statementRUFrontend] == 0 {
 		count++
 	}
-	if hasWrite && report.slots[statementRUTiDB][statementRUWrite] == 0 {
+	if hasWrite && out.slots[statementRUTiDB][statementRUWrite] == 0 {
 		count++
 	}
-	if hasKVWrite && report.slots[statementRUTiKV][statementRUKVWrite] == 0 {
+	if hasKVWrite && out.slots[statementRUTiKV][statementRUKVWrite] == 0 {
 		count++
 	}
-	if overflowCount := count - len(report.inline); overflowCount > 0 {
-		overflow := make([]statementRUReportEntry, len(report.overflow), overflowCount)
-		copy(overflow, report.overflow)
-		report.overflow = overflow
+	if overflowCount := count - len(out.inline); overflowCount > 0 {
+		overflow := make([]statementRUReportEntry, len(out.overflow), overflowCount)
+		copy(overflow, out.overflow)
+		out.overflow = overflow
 	}
 
-	report.add(statementRUTiDB, statementRUFrontend, ruv2.StmtUnits{FrontendCompileBytes: units.FrontendCompileBytes})
+	out.add(statementRUTiDB, statementRUFrontend, ruv2.StmtUnits{FrontendCompileBytes: units.FrontendCompileBytes})
 	if hasWrite {
-		report.add(statementRUTiDB, statementRUWrite, ruv2.StmtUnits{WriteStatement: units.WriteStatement})
+		out.add(statementRUTiDB, statementRUWrite, ruv2.StmtUnits{WriteStatement: units.WriteStatement})
 	}
 	if hasKVWrite {
-		report.add(statementRUTiKV, statementRUKVWrite, ruv2.StmtUnits{WriteKeys: units.WriteKeys, WriteBytes: units.WriteBytes})
+		out.add(statementRUTiKV, statementRUKVWrite, ruv2.StmtUnits{WriteKeys: units.WriteKeys, WriteBytes: units.WriteBytes})
 	}
-	return &report
+	return out
 }
 
 type statementRUUnitCounter struct {

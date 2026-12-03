@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/sessiontxn/isolation"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/traceevent"
 	"go.uber.org/zap"
@@ -171,17 +172,19 @@ func (m *txnManager) EnterNewTxn(ctx context.Context, r *sessiontxn.EnterNewTxnR
 
 	// Emit txn.enter trace event
 	if traceevent.IsEnabled(traceevent.TxnLifecycle) {
-		sessVars := m.sctx.GetSessionVars()
-		fields := []zap.Field{
-			zap.Int("type", int(r.Type)),
-			zap.Uint64("conn_id", sessVars.ConnectionID),
-			zap.Bool("explicit", r.Type == sessiontxn.EnterNewTxnWithBeginStmt),
-		}
-		// Add startTS if transaction context is available
-		if sessVars.TxnCtx != nil && sessVars.TxnCtx.StartTS > 0 {
-			fields = append(fields, zap.Uint64("start_ts", sessVars.TxnCtx.StartTS))
-		}
-		traceevent.TraceEvent(ctx, traceevent.TxnLifecycle, "txn.enter", fields...)
+		hack.Cold(func() {
+			sessVars := m.sctx.GetSessionVars()
+			fields := []zap.Field{
+				zap.Int("type", int(r.Type)),
+				zap.Uint64("conn_id", sessVars.ConnectionID),
+				zap.Bool("explicit", r.Type == sessiontxn.EnterNewTxnWithBeginStmt),
+			}
+			// Add startTS if transaction context is available
+			if sessVars.TxnCtx != nil && sessVars.TxnCtx.StartTS > 0 {
+				fields = append(fields, zap.Uint64("start_ts", sessVars.TxnCtx.StartTS))
+			}
+			traceevent.TraceEvent(ctx, traceevent.TxnLifecycle, "txn.enter", fields...)
+		})
 	}
 
 	m.resetEvents()
@@ -201,22 +204,26 @@ func (m *txnManager) OnTxnEnd() {
 
 	// Emit txn.end trace event
 	if traceevent.IsEnabled(traceevent.TxnLifecycle) {
-		sessVars := m.sctx.GetSessionVars()
-		traceevent.TraceEvent(context.Background(), traceevent.TxnLifecycle, "txn.end",
-			zap.Duration("duration", duration),
-			zap.Uint64("stmt_count", uint64(sessVars.TxnCtx.StatementCount)),
-			zap.Bool("slow", slow),
-			zap.Uint64("conn_id", sessVars.ConnectionID),
-		)
+		hack.Cold(func() {
+			sessVars := m.sctx.GetSessionVars()
+			traceevent.TraceEvent(context.Background(), traceevent.TxnLifecycle, "txn.end",
+				zap.Duration("duration", duration),
+				zap.Uint64("stmt_count", uint64(sessVars.TxnCtx.StatementCount)),
+				zap.Bool("slow", slow),
+				zap.Uint64("conn_id", sessVars.ConnectionID),
+			)
+		})
 	}
 
 	if slow {
-		logutil.BgLogger().Info(
-			"slow transaction", zap.Duration("duration", duration),
-			zap.Uint64("conn", m.sctx.GetSessionVars().ConnectionID),
-			zap.Uint64("txnStartTS", m.sctx.GetSessionVars().TxnCtx.StartTS),
-			zap.Objects("events", m.events),
-		)
+		hack.Cold(func() {
+			logutil.BgLogger().Info(
+				"slow transaction", zap.Duration("duration", duration),
+				zap.Uint64("conn", m.sctx.GetSessionVars().ConnectionID),
+				zap.Uint64("txnStartTS", m.sctx.GetSessionVars().TxnCtx.StartTS),
+				zap.Objects("events", m.events),
+			)
+		})
 	}
 
 	m.lastInstant = time.Now()
