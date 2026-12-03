@@ -875,13 +875,11 @@ mod tiflash_cluster_http_tests {
                 ))],
             )
             .unwrap();
-        let manager = TiFlashReplicaManager::with_pd_http_client(
-            catalog,
-            Arc::new(Owner),
-            pd_http_client,
-            &security,
-        )
-        .unwrap();
+        // Go `initTiFlashReplicaManager` over the store's PD HTTP client.
+        tidb_domain_infosync::tiflash_manager::init_tiflash_replica_manager(Some(Arc::new(
+            tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(&pd_http_client, &security),
+        )));
+        let manager = TiFlashReplicaManager::new(catalog, Arc::new(Owner));
         let mut poller = manager.spawn();
         let request = received
             .recv_timeout(Duration::from_secs(10))
@@ -890,7 +888,10 @@ mod tiflash_cluster_http_tests {
         worker.join().unwrap();
         fs::remove_file(ca_path).unwrap();
         if trust_server {
-            assert!(request.unwrap().starts_with("GET /pd/api/v1/stores "));
+            // Go `PollTiFlashRoutine`'s first PD request is
+            // `SetTiFlashGroupConfig`'s rule group read; any request
+            // reaching the peer shows the CA and https were used.
+            assert!(request.unwrap().starts_with("GET /pd/api/v1/"));
         } else {
             assert!(
                 request.is_none(),

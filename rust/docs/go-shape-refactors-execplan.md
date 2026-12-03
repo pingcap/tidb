@@ -988,7 +988,7 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   BeforeRefreshTiFlashTickerLoop, waitForAddPartition, ...). Steps:
   [x] 1 infosync.MockTiFlash whole (sync status, HTTP status server,
   PD switch, delay, NotAvailable, NetworkError, stores, rule checks) and
-  the mock manager routing to it; [ ] 2 the DDL poller reaches PD and
+  the mock manager routing to it; [x] 2 the DDL poller reaches PD and
   TiFlash through the infosync manager (Go's refreshTiFlashTicker calls
   infosync.*), so a mock-TiFlash stack drives it; [ ] 3 a TestKit stack
   with Go's createTiFlashContext (mock TiFlash, poll interval, owner);

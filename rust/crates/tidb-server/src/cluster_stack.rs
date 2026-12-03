@@ -1086,7 +1086,6 @@ fn new_cluster_domain(
     let replica_poll = tidb_session::domain::cluster_session_node::build_tiflash_replica_poll(
         Arc::clone(&catalog),
         pd_http_client,
-        &config.cluster_security,
         cluster_ddl.clone(),
     );
     let global_config_keeper =
