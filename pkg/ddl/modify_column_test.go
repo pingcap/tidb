@@ -16,6 +16,7 @@ package ddl_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -1879,6 +1880,140 @@ func TestModifyColumnResumeLegacyReorgJob(t *testing.T) {
 			}
 			tk.MustQuery("select a from t").Check(testkit.Rows("abc"))
 			tk.MustExec("admin check table t")
+		})
+	}
+}
+
+func TestModifyColumnResumeLegacyReorgStageAfterOwnerChange(t *testing.T) {
+	for _, checkpoint := range []struct {
+		name           string
+		stage          model.ReorgStage
+		elementKey     []byte
+		multipleIdxs   bool
+		restartIndexes bool
+	}{
+		{"column", model.ReorgStageModifyColumnUpdateColumn, meta.ColumnElementKey, false, false},
+		{"index", model.ReorgStageModifyColumnRecreateIndex, meta.IndexElementKey, false, false},
+		{"multipleIndexes", model.ReorgStageModifyColumnRecreateIndex, meta.IndexElementKey, true, true},
+	} {
+		t.Run(checkpoint.name, func(t *testing.T) {
+			tc := testkit.NewDistExecutionContext(t, 2)
+			defer tc.Close()
+			admin := testkit.NewTestKit(t, tc.Store)
+			writer := testkit.NewTestKit(t, tc.Store)
+			admin.MustExec("use test")
+			writer.MustExec("use test")
+			admin.MustExec("create table t (id int primary key, b varchar(16), key idx(b))")
+			if checkpoint.multipleIdxs {
+				admin.MustExec("alter table t add index idx2(b, id)")
+			}
+			admin.MustExec("insert into t values (1, '10'), (2, '20')")
+
+			oldOwner, nextOwner := tc.GetDomain(0), tc.GetDomain(1)
+			if !oldOwner.DDL().OwnerManager().IsOwner() {
+				oldOwner, nextOwner = nextOwner, oldOwner
+			}
+			require.True(t, oldOwner.DDL().OwnerManager().IsOwner())
+
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta", func(m *model.DDLReorgMeta) {
+				m.IsFastReorg = false
+				m.IsDistReorg = false
+			})
+			ready := make(chan int64, 1)
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			handoff := make(chan struct{})
+			restartedIndex := make(chan struct{}, 1)
+			var pause sync.Once
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+				if job.Type != model.ActionModifyColumn || job.SchemaState != model.StateWriteReorganization {
+					return
+				}
+				select {
+				case <-handoff:
+					if job.ReorgMeta.Stage == model.ReorgStageModifyColumnRecreateIndex && job.SnapshotVer == 0 {
+						select {
+						case restartedIndex <- struct{}{}:
+						default:
+						}
+					}
+				default:
+				}
+				if job.SnapshotVer != 0 && job.ReorgMeta.Stage == checkpoint.stage {
+					pause.Do(func() {
+						ready <- job.ID
+						<-resume
+					})
+				}
+			})
+
+			ddlCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := writer.ExecWithContext(ddlCtx, "alter table t modify column b int")
+				done <- err
+			}()
+
+			var jobID int64
+			select {
+			case jobID = <-ready:
+			case err := <-done:
+				t.Fatalf("DDL finished before the reorg checkpoint: %v", err)
+			case <-time.After(30 * time.Second):
+				t.Fatal("DDL did not reach the reorg checkpoint")
+			}
+
+			data := fmt.Sprint(admin.MustQuery("select job_meta from mysql.tidb_ddl_job where job_id = ?", jobID).Rows()[0][0])
+			var jobMeta map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal([]byte(data), &jobMeta))
+			var reorgMeta map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(jobMeta["reorg_meta"], &reorgMeta))
+			require.Equal(t, fmt.Sprint(checkpoint.stage), string(reorgMeta["stage"]))
+			delete(reorgMeta, "stage")
+			var err error
+			jobMeta["reorg_meta"], err = json.Marshal(reorgMeta)
+			require.NoError(t, err)
+			encoded, err := json.Marshal(jobMeta)
+			require.NoError(t, err)
+			var legacyJob model.Job
+			require.NoError(t, json.Unmarshal(encoded, &legacyJob))
+			require.Equal(t, model.ReorgStageNone, legacyJob.ReorgMeta.Stage)
+			require.NotZero(t, legacyJob.SnapshotVer)
+			element, _, _, _, err := ddl.NewReorgHandlerForTest(admin.Session()).GetDDLReorgHandle(&legacyJob)
+			require.NoError(t, err)
+			require.Equal(t, checkpoint.elementKey, element.TypeKey)
+			admin.MustExec("update mysql.tidb_ddl_job set job_meta = ? where job_id = ?", string(encoded), jobID)
+
+			close(handoff)
+			tc.TriggerOwnerChange()
+			require.Eventually(t, nextOwner.DDL().OwnerManager().IsOwner, 10*time.Second, 10*time.Millisecond)
+			release()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(30 * time.Second):
+				t.Fatal("DDL did not finish after the legacy job changed owner")
+			}
+			if checkpoint.stage == model.ReorgStageModifyColumnRecreateIndex {
+				select {
+				case <-restartedIndex:
+					if !checkpoint.restartIndexes {
+						t.Fatal("legacy index checkpoint was restarted")
+					}
+				default:
+					if checkpoint.restartIndexes {
+						t.Fatal("multiple indexes were not restarted from the beginning")
+					}
+				}
+			}
+			admin.MustQuery("select id, b from t order by id").Check(testkit.Rows("1 10", "2 20"))
+			admin.MustQuery("select id, b from t use index(idx) where b in (10, 20) order by id").Check(testkit.Rows("1 10", "2 20"))
+			if checkpoint.multipleIdxs {
+				admin.MustQuery("select id, b from t use index(idx2) where b in (10, 20) order by id").Check(testkit.Rows("1 10", "2 20"))
+			}
+			admin.MustExec("admin check table t")
 		})
 	}
 }
