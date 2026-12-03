@@ -25,6 +25,7 @@ mod auth_socket_login_source;
 mod binary_params_source;
 mod concurrent_mysql_sessions_source;
 mod configured_user_store_source;
+mod conn_change_user_source;
 mod error_packet_source;
 mod fallible_process_shutdown_source;
 mod grants_wire_protocol_source;

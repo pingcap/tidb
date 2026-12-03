@@ -1054,6 +1054,16 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   violation (job 704); ALTER CONSTRAINT ENFORCED over a violating row is
   a session test (alter_check_enforced_rollback_source, Go master
   confirmed: 3819, NOT ENFORCED kept, rollback done/write only).
+- [x] R5-77 (2026-12-03) COM_CHANGE_USER (Go `handleChangeUser`, master
+  6c869bc1432 / 1bcfcd48663 / e5efa812b7c / f1be26c3f1c) with Go
+  TestChangeUserAuth and TestChangeUserAuthSwitch over a socket. The
+  handshake's inline authentication became `authenticate` (Go
+  checkAuthPlugin + authSwitchRequest + authSha/authSM3 +
+  openSessionAndDoAuth), shared by both callers over `AuthExchange`
+  (the raw handshake reader or the command codec). Found: plugin
+  negotiation compared against the server's default plugin; Go compares
+  `cc.authPlugin`, which a completed switch changes (so a later change of
+  user on the negotiated plugin needs no switch).
 - [x] R5-76 (2026-12-03) mockCreateSystemTableSQL (Go
   TestBootstrapInNextGenInvalidSystemTable), managerAlreadyCreateSomeGroups
   (Go TestAlreadyExistsDefaultResourceGroup), skipInitGlobalVarFromSystemDB,

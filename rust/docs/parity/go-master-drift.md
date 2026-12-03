@@ -23,7 +23,6 @@ Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/i
 - 47dc1214658: `tidb_redact_log` defaults ON (OFF in test builds). The default alone makes Rust's internal sessions redact plan text (restricted EXPLAIN, EXPLAIN EXPLORE, MV refresh EXPLAIN print `?`). Go keeps them literal through `rebuildSysVarCache` running every `SetGlobal` hook on a borrowed pooled session, `planGenerator.Generate` taking the caller's mode, and tests setting `EnableRedactLog = Off`. Blocked on Rust having no `sysSessionPool` reuse (`open_system_session` builds a fresh session per internal statement).
 - 35232111b23, dc52119f4a5: NextGen starter privilege reset and the redacted global-variables API.
 - Bootstrap upgrade steps stop at version 263; every later master upgrade step (`upgradeToVer318` of 93a01d31f6d among them) is unported.
-- COM_CHANGE_USER is unimplemented (answers 1047), so 6c869bc1432, 1bcfcd48663, e5efa812b7c, f1be26c3f1c have nothing to land on.
 - 25050b53f84: needs storage constructors that may fill or clear the backend's credentials (`SendCredentials`).
 - 6775607e08c: a parser grammar change the Rust parser takes from the Go hparser branch.
 - ab7355f7981 (rest; its affinity cleanup, job-step state restore, flashback order and multi-schema diff are ported): Rust has no `handleUpdateJobError`, so a job row too large to write (`kv.ErrEntryTooLarge`) neither cancels the job nor cleans up its affinity groups; the `afterAsyncNotifyEvent` failpoint and the storage-class half of `checkpointStorageClassTransitionStep` have no Rust site.
