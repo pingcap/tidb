@@ -57,6 +57,7 @@ import (
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
+	"github.com/pingcap/tidb/pkg/lightning/common"
 	litconfig "github.com/pingcap/tidb/pkg/lightning/config"
 	lightningmetric "github.com/pingcap/tidb/pkg/lightning/metric"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -1424,6 +1425,9 @@ func initForReorgIndexes(w *worker, job *model.Job, idxInfos []*model.IndexInfo)
 	if len(idxInfos) == 0 {
 		return nil
 	}
+	if job.ReorgMeta.IsDistReorg && !job.ReorgMeta.IsFastReorg {
+		return dbterror.ErrUnsupportedDistTask
+	}
 	loadCloudStorageURI(w, job)
 	// On a NextGen cluster, global sort is the product design for add index /
 	// modify column; local sort is not supported. So, like IMPORT INTO, reject
@@ -2093,6 +2097,9 @@ func isRetryableError(err error, retryUnknown bool) bool {
 		if strings.Contains(errMsg, m) {
 			return true
 		}
+	}
+	if common.IsRetryableError(err) {
+		return true
 	}
 	originErr := errors.Cause(err)
 	if pderr.ErrClientCreateTSOStream.Equal(originErr) || pderr.ErrClientTSOStreamClosed.Equal(originErr) {
