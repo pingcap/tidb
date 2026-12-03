@@ -16,6 +16,7 @@ package affinity
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -67,6 +68,14 @@ func (m *mockPDClient) GetAffinityGroupsByPrefix(ctx context.Context, prefix str
 
 func (m *mockPDClient) BatchDeleteAffinityGroups(ctx context.Context, ids []string, force bool) error {
 	return m.Called(ctx, ids, force).Error(0)
+}
+
+func (m *mockPDClient) GetRegionLabelRulesByIDs(ctx context.Context, ruleIDs []string) ([]*pdhttp.LabelRule, error) {
+	args := m.Called(ctx, ruleIDs)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*pdhttp.LabelRule), args.Error(1)
 }
 
 func TestDeleteAffinityGroups(t *testing.T) {
@@ -570,4 +579,201 @@ func TestGetAffinityGroupsByPrefixMockManager(t *testing.T) {
 	require.Len(t, gotAgain, 2)
 	require.Equal(t, 1, gotAgain["g1"].RangeCount)
 	require.Contains(t, gotAgain, "g2")
+}
+
+func TestGetAffinityGroupKeyRangesPDManager(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("empty and blank IDs skip PD request", func(t *testing.T) {
+		client := &mockPDClient{}
+		mgr := &pdManager{Client: client}
+
+		got, err := mgr.GetAffinityGroupKeyRanges(ctx, nil)
+		require.NoError(t, err)
+		require.Empty(t, got)
+
+		got, err = mgr.GetAffinityGroupKeyRanges(ctx, []string{"", ""})
+		require.NoError(t, err)
+		require.Empty(t, got)
+
+		prevMgr := manager
+		manager = nil
+		t.Cleanup(func() { manager = prevMgr })
+		got, err = GetGroupKeyRanges(ctx, []string{"g1"})
+		require.NoError(t, err)
+		require.Empty(t, got)
+
+		client.AssertNotCalled(t, "GetRegionLabelRulesByIDs", mock.Anything, mock.Anything)
+	})
+
+	t.Run("batches over 100 IDs and decodes PD JSON label rule data", func(t *testing.T) {
+		client := &mockPDClient{}
+		prevMgr, prevCli := manager, pdClient
+		InitManager(client)
+		t.Cleanup(func() {
+			manager, pdClient = prevMgr, prevCli
+		})
+
+		ids := make([]string, 125)
+		ruleIDs := make([]string, 125)
+		expected := make(map[string][]pdhttp.AffinityGroupKeyRange, 125)
+		for i := range ids {
+			id := fmt.Sprintf("_tidb_t_%d", 1000+i)
+			ids[i] = id
+			ruleIDs[i] = "affinity_group/" + id
+			start := []byte(fmt.Sprintf("t%04d", i))
+			end := []byte(fmt.Sprintf("t%04d", i+1))
+			expected[id] = []pdhttp.AffinityGroupKeyRange{{StartKey: start, EndKey: end}}
+		}
+		expected[ids[1]] = []pdhttp.AffinityGroupKeyRange{
+			{StartKey: []byte("r1_a"), EndKey: []byte("r1_b")},
+			{StartKey: []byte("r2_a"), EndKey: []byte("r2_b")},
+		}
+
+		makeRuleBatch := func(batchIDs []string) []*pdhttp.LabelRule {
+			rules := make([]*pdhttp.LabelRule, len(batchIDs))
+			for i, id := range batchIDs {
+				ranges := expected[id]
+				items := make([]any, len(ranges))
+				for j, r := range ranges {
+					items[j] = map[string]any{
+						"start_key": hex.EncodeToString(r.StartKey),
+						"end_key":   hex.EncodeToString(r.EndKey),
+					}
+				}
+				rules[i] = &pdhttp.LabelRule{
+					ID:       "affinity_group/" + id,
+					RuleType: "key-range",
+					Data:     items,
+				}
+			}
+			return rules
+		}
+
+		client.On("GetRegionLabelRulesByIDs", ctx, ruleIDs[:100]).Return(makeRuleBatch(ids[:100]), nil).Once()
+		client.On("GetRegionLabelRulesByIDs", ctx, ruleIDs[100:]).Return(makeRuleBatch(ids[100:]), nil).Once()
+
+		callIDs := make([]string, 0, len(ids)+3)
+		callIDs = append(callIDs, ids...)
+		callIDs = append(callIDs, ids[0], "", ids[len(ids)-1])
+		origCallIDs := append([]string(nil), callIDs...)
+
+		got, err := GetGroupKeyRanges(ctx, callIDs)
+		require.NoError(t, err)
+		require.Equal(t, expected, got)
+		require.Equal(t, origCallIDs, callIDs)
+		client.AssertExpectations(t)
+	})
+
+	t.Run("non-key-range unrequested and malformed rules fail closed without breaking valid groups", func(t *testing.T) {
+		client := &mockPDClient{}
+		mgr := &pdManager{Client: client}
+
+		reqIDs := []string{
+			"valid",
+			"wrong_type",
+			"nil_data",
+			"empty_data",
+			"bad_hex",
+			"missing_end",
+			"non_string_key",
+			"non_map_elem",
+			"dup_corrupt",
+			"dup_conflicting_valid",
+		}
+		ruleIDs := make([]string, len(reqIDs))
+		for i, id := range reqIDs {
+			ruleIDs[i] = "affinity_group/" + id
+		}
+
+		rules := []*pdhttp.LabelRule{
+			nil,
+			{ID: "schema/test/t1", RuleType: "key-range", Data: []any{map[string]any{"start_key": "61", "end_key": "62"}}},
+			{ID: "affinity_group/", RuleType: "key-range", Data: []any{map[string]any{"start_key": "61", "end_key": "62"}}},
+			{ID: "affinity_group/unrequested", RuleType: "key-range", Data: []any{map[string]any{"start_key": "61", "end_key": "62"}}},
+			{ID: "affinity_group/valid", RuleType: "key-range", Data: []any{map[string]any{"start_key": "7480", "end_key": "7481"}}},
+			{ID: "affinity_group/wrong_type", RuleType: "key-prefix", Data: []any{map[string]any{"start_key": "7480", "end_key": "7481"}}},
+			{ID: "affinity_group/nil_data", RuleType: "key-range", Data: nil},
+			{ID: "affinity_group/empty_data", RuleType: "key-range", Data: []any{}},
+			{ID: "affinity_group/bad_hex", RuleType: "key-range", Data: []any{map[string]any{"start_key": "zzzz", "end_key": "7481"}}},
+			{ID: "affinity_group/missing_end", RuleType: "key-range", Data: []any{map[string]any{"start_key": "7480"}}},
+			{ID: "affinity_group/non_string_key", RuleType: "key-range", Data: []any{map[string]any{"start_key": 123, "end_key": "7481"}}},
+			{ID: "affinity_group/non_map_elem", RuleType: "key-range", Data: []any{"not-a-map"}},
+			{ID: "affinity_group/dup_corrupt", RuleType: "key-range", Data: []any{map[string]any{"start_key": "7480", "end_key": "7481"}}},
+			{ID: "affinity_group/dup_corrupt", RuleType: "key-range", Data: []any{map[string]any{"start_key": "bad", "end_key": "7481"}}},
+			{ID: "affinity_group/dup_conflicting_valid", RuleType: "key-range", Data: []any{map[string]any{"start_key": "7480", "end_key": "7481"}}},
+			{ID: "affinity_group/dup_conflicting_valid", RuleType: "key-range", Data: []any{map[string]any{"start_key": "7800", "end_key": "7801"}}},
+		}
+		client.On("GetRegionLabelRulesByIDs", ctx, ruleIDs).Return(rules, nil).Once()
+
+		got, err := mgr.GetAffinityGroupKeyRanges(ctx, reqIDs)
+		require.NoError(t, err)
+		require.Equal(t, map[string][]pdhttp.AffinityGroupKeyRange{
+			"valid": {{StartKey: []byte{0x74, 0x80}, EndKey: []byte{0x74, 0x81}}},
+		}, got)
+		client.AssertExpectations(t)
+	})
+
+	t.Run("unsupported and transient error handling", func(t *testing.T) {
+		client := &mockPDClient{}
+		mgr := &pdManager{Client: client}
+		ruleIDs := []string{"affinity_group/g1"}
+
+		for _, code := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented} {
+			client.On("GetRegionLabelRulesByIDs", ctx, ruleIDs).Return(nil, pdStatusErr(code)).Once()
+			got, err := mgr.GetAffinityGroupKeyRanges(ctx, []string{"g1"})
+			require.ErrorIs(t, err, ErrAffinityNotSupported)
+			require.Nil(t, got)
+		}
+
+		for _, transientErr := range []error{
+			pdStatusErr(http.StatusServiceUnavailable),
+			errors.New("dial tcp timeout"),
+		} {
+			client.On("GetRegionLabelRulesByIDs", ctx, ruleIDs).Return(nil, transientErr).Once()
+			got, err := mgr.GetAffinityGroupKeyRanges(ctx, []string{"g1"})
+			require.ErrorIs(t, err, transientErr)
+			require.Nil(t, got)
+		}
+		client.AssertExpectations(t)
+	})
+}
+
+func TestGetAffinityGroupKeyRangesMockManager(t *testing.T) {
+	ctx := context.Background()
+	mgr := NewMockManager()
+
+	inStart := []byte("start_g1")
+	inEnd := []byte("end_g1")
+	require.NoError(t, mgr.CreateAffinityGroupsIfNotExists(ctx, map[string][]pdhttp.AffinityGroupKeyRange{
+		"g1": {{StartKey: inStart, EndKey: inEnd}},
+		"g2": {{StartKey: []byte("c"), EndKey: []byte("d")}},
+	}))
+	// Mutating caller input after create must not affect stored ranges.
+	inStart[0] = 'X'
+
+	// Re-creating existing g1 with different ranges is a no-op (SkipExistCheck).
+	require.NoError(t, mgr.CreateReplacementAffinityGroupsIfNotExists(ctx, map[string][]pdhttp.AffinityGroupKeyRange{
+		"g1": {{StartKey: []byte("overwritten"), EndKey: []byte("overwritten_end")}},
+		"g3": {{StartKey: []byte("e"), EndKey: []byte("f")}},
+	}, nil))
+
+	got, err := mgr.GetAffinityGroupKeyRanges(ctx, []string{"g1", "g3", "missing"})
+	require.NoError(t, err)
+	require.Equal(t, map[string][]pdhttp.AffinityGroupKeyRange{
+		"g1": {{StartKey: []byte("start_g1"), EndKey: []byte("end_g1")}},
+		"g3": {{StartKey: []byte("e"), EndKey: []byte("f")}},
+	}, got)
+
+	// Mutating returned slice/bytes must not affect subsequent reads.
+	got["g1"][0].StartKey[0] = 'Z'
+	got["g1"] = append(got["g1"], pdhttp.AffinityGroupKeyRange{StartKey: []byte("extra")})
+
+	require.NoError(t, mgr.DeleteAffinityGroups(ctx, []string{"g3"}))
+	gotAgain, err := mgr.GetAffinityGroupKeyRanges(ctx, []string{"g1", "g2", "g3"})
+	require.NoError(t, err)
+	require.Equal(t, map[string][]pdhttp.AffinityGroupKeyRange{
+		"g1": {{StartKey: []byte("start_g1"), EndKey: []byte("end_g1")}},
+		"g2": {{StartKey: []byte("c"), EndKey: []byte("d")}},
+	}, gotAgain)
 }

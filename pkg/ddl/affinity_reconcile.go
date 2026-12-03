@@ -15,6 +15,7 @@
 package ddl
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -133,6 +134,79 @@ func hasUnmatchedPDGroups(
 		}
 	}
 	return false
+}
+
+func hasAffinityTables(is infoschema.InfoSchema) bool {
+	if is == nil {
+		return false
+	}
+	for _, res := range is.ListTablesWithSpecialAttribute(infoschemacontext.AffinityAttribute) {
+		if len(res.TableInfos) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+type contextSnapshot struct {
+	kv.Snapshot
+	ctx context.Context
+}
+
+func (s contextSnapshot) Get(_ context.Context, k kv.Key, options ...kv.GetOption) (kv.ValueEntry, error) {
+	return s.Snapshot.Get(s.ctx, k, options...)
+}
+
+func (s contextSnapshot) BatchGet(_ context.Context, keys []kv.Key, options ...kv.BatchGetOption) (map[string]kv.ValueEntry, error) {
+	return s.Snapshot.BatchGet(s.ctx, keys, options...)
+}
+
+func filterClassicOwnedOrphans(
+	ctx context.Context,
+	codec tikv.Codec,
+	candidates []parsedPDGroup,
+) (map[string]struct{}, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	if label.UseKeyspaceAwareRules(codec) {
+		owned := make(map[string]struct{}, len(candidates))
+		for _, info := range candidates {
+			owned[info.id] = struct{}{}
+		}
+		return owned, nil
+	}
+
+	ids := make([]string, len(candidates))
+	for i, info := range candidates {
+		ids[i] = info.id
+	}
+	slices.Sort(ids)
+
+	rangesByID, err := affinity.GetGroupKeyRanges(ctx, ids)
+	if err != nil {
+		if errors.ErrorEqual(err, affinity.ErrAffinityNotSupported) {
+			return nil, nil
+		}
+		return nil, errors.Trace(err)
+	}
+
+	owned := make(map[string]struct{}, len(candidates))
+	for _, info := range candidates {
+		ranges := rangesByID[info.id]
+		if len(ranges) != 1 {
+			continue
+		}
+		physicalID := info.tableID
+		if info.isPartition {
+			physicalID = info.partitionID
+		}
+		want := buildAffinityGroupKeyRange(codec, physicalID)
+		if bytes.Equal(ranges[0].StartKey, want.StartKey) && bytes.Equal(ranges[0].EndKey, want.EndKey) {
+			owned[info.id] = struct{}{}
+		}
+	}
+	return owned, nil
 }
 
 // affinityReconciler periodically reconciles PD affinity groups against TiDB
@@ -285,8 +359,7 @@ func (r *affinityReconciler) reconcileOnce(ctx context.Context, sctx sessionctx.
 	failpoint.InjectCall("afterAffinityReconcileReadPD")
 
 	if len(pdGroups) == 0 && r.infoCache != nil {
-		if latest := r.infoCache.GetLatest(); latest != nil &&
-			len(latest.ListTablesWithSpecialAttribute(infoschemacontext.AffinityAttribute)) == 0 {
+		if latest := r.infoCache.GetLatest(); latest != nil && !hasAffinityTables(latest) {
 			return nil
 		}
 	}
@@ -323,12 +396,16 @@ func (r *affinityReconciler) reconcileOnce(ctx context.Context, sctx sessionctx.
 		return nil
 	}
 
-	currentOrphans := make(map[string]struct{})
-	for groupID, info := range pdGroups {
+	unmatched := make([]parsedPDGroup, 0, len(pdGroups))
+	for _, info := range pdGroups {
 		if isGroupProtectedFromDeletion(info, snap.expectedGroups, snap.inFlight, snap.pendingGC) {
 			continue
 		}
-		currentOrphans[groupID] = struct{}{}
+		unmatched = append(unmatched, info)
+	}
+	currentOrphans, err := filterClassicOwnedOrphans(ctx, codec, unmatched)
+	if err != nil {
+		return errors.Trace(err)
 	}
 	if len(currentOrphans) == 0 {
 		r.clear()
@@ -338,7 +415,7 @@ func (r *affinityReconciler) reconcileOnce(ctx context.Context, sctx sessionctx.
 
 	// Two-round confirmation: a group must be observed as an orphan in two
 	// consecutive rounds before deletion.
-	var toDelete []string
+	toDelete := make([]string, 0, len(currentOrphans))
 	r.mu.Lock()
 	if r.suspectOrphans == nil {
 		r.suspectOrphans = make(map[string]struct{})
@@ -385,18 +462,22 @@ func (r *affinityReconciler) loadReconcileSnapshot(
 	if sctx == nil {
 		return nil, errors.New("session context is nil during affinity reconcile")
 	}
+	// Sample minJobID before establishing the snapshot StartTS so any job with
+	// ID < minJobID is guaranteed to have committed before StartTS.
+	minJobID := r.currMinJobID()
 	se := sess.NewSession(sctx)
 	if err := se.Begin(ctx); err != nil {
 		return nil, errors.Trace(err)
 	}
 	defer se.Rollback()
+	failpoint.InjectCall("afterAffinityReconcileBeginTxn", initial)
 
 	txn, err := se.Txn()
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 
-	inFlight, err := loadInFlightAffinityProtection(ctx, se, r.currMinJobID())
+	inFlight, err := loadInFlightAffinityProtection(ctx, se, minJobID)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -407,12 +488,12 @@ func (r *affinityReconciler) loadReconcileSnapshot(
 		failpoint.InjectCall("afterAffinityReconcileReadDDLJobs")
 	}
 
-	neededVer, err := meta.NewReader(txn).GetSchemaVersionWithNonEmptyDiff()
+	neededVer, err := meta.NewReader(contextSnapshot{Snapshot: txn, ctx: ctx}).GetSchemaVersionWithNonEmptyDiff()
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 	is := r.infoCache.GetByVersion(neededVer)
-	if is == nil {
+	if is == nil || is.SchemaMetaVersion() != neededVer {
 		return &reconcileSnapshot{schemaSynced: false, inFlight: inFlight}, nil
 	}
 
@@ -571,14 +652,29 @@ func (r *affinityReconciler) deleteOrphansUnderGate(
 		return nil
 	}
 
-	filtered := make([]string, 0, len(toDelete))
-	var skipped []string
+	candidates := make([]parsedPDGroup, 0, len(toDelete))
+	skipped := make([]string, 0, len(toDelete))
 	for _, id := range toDelete {
-		if isGroupProtectedFromDeletion(pdGroups[id], recheckSnap.expectedGroups, recheckSnap.inFlight, recheckSnap.pendingGC) {
+		info := pdGroups[id]
+		if isGroupProtectedFromDeletion(info, recheckSnap.expectedGroups, recheckSnap.inFlight, recheckSnap.pendingGC) {
 			skipped = append(skipped, id)
 			continue
 		}
-		filtered = append(filtered, id)
+		candidates = append(candidates, info)
+	}
+	owned, err := filterClassicOwnedOrphans(gateCtx, codec, candidates)
+	if err != nil {
+		logutil.DDLLogger().Warn("reconcile failed to verify orphan affinity group key ranges before deletion", zap.Error(err))
+		r.clear()
+		return errors.Trace(err)
+	}
+	filtered := make([]string, 0, len(candidates))
+	for _, info := range candidates {
+		if _, ok := owned[info.id]; !ok {
+			skipped = append(skipped, info.id)
+			continue
+		}
+		filtered = append(filtered, info.id)
 	}
 	if len(skipped) > 0 {
 		r.mu.Lock()

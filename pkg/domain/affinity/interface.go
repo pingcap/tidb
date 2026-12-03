@@ -206,6 +206,16 @@ func GetGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.A
 	return manager.GetAffinityGroupsByPrefix(ctx, prefix)
 }
 
+// GetGroupKeyRanges gets the key ranges of affinity groups from PD's region
+// label rules ("affinity_group/<id>"). It returns ErrAffinityNotSupported when
+// PD lacks the region label rules HTTP API.
+func GetGroupKeyRanges(ctx context.Context, ids []string) (map[string][]pdhttp.AffinityGroupKeyRange, error) {
+	if len(ids) == 0 || manager == nil {
+		return make(map[string][]pdhttp.AffinityGroupKeyRange), nil
+	}
+	return manager.GetAffinityGroupKeyRanges(ctx, ids)
+}
+
 // isUnsupportedError reports whether err carries a PD HTTP response status
 // showing that PD does not support the affinity group HTTP API (404/405/501 on
 // an older PD). Errors without a response status, such as network, timeout, or
