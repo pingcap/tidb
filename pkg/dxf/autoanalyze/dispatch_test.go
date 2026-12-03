@@ -43,9 +43,6 @@ import (
 )
 
 func TestAutoAnalyzeThroughDXF(t *testing.T) {
-	if kerneltype.IsNextGen() {
-		t.Skip("the next-gen kernel does not run auto-analyze statements as DXF tasks yet")
-	}
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -57,6 +54,9 @@ func TestAutoAnalyzeThroughDXF(t *testing.T) {
 	vardef.ServiceScope.Store("stats-owner")
 	defer vardef.ServiceScope.Store("")
 	targetScope := ""
+	if kerneltype.IsNextGen() {
+		targetScope = handle.NextGenTargetScope
+	}
 
 	ctx := context.Background()
 	h := dom.StatsHandle()
@@ -150,7 +150,7 @@ func TestAutoAnalyzeThroughDXF(t *testing.T) {
 				}
 			},
 		)
-		meta, err := json.Marshal(&autoanalyze.TaskMeta{SQL: c.sql, Params: c.params, TableID: caseInfo.ID})
+		meta, err := json.Marshal(&autoanalyze.TaskMeta{SQL: c.sql, Params: c.params, DBID: caseInfo.DBID, TableID: caseInfo.ID})
 		require.NoError(t, err)
 		tasks := len(tk.MustQuery(allTasks).Rows())
 		taskKey := fmt.Sprintf("%s/%s/%d/other-owner-%d", keyspace, proto.AutoAnalyze, caseInfo.ID, i)
@@ -221,9 +221,6 @@ func TestAutoAnalyzeThroughDXF(t *testing.T) {
 // owner while the statement runs as a DXF task. A kill must cancel the task,
 // except a kill by the graceful shutdown of the stats owner.
 func TestKillDispatchedAutoAnalyze(t *testing.T) {
-	if kerneltype.IsNextGen() {
-		t.Skip("the next-gen kernel does not run auto-analyze statements as DXF tasks yet")
-	}
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")

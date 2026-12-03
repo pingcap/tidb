@@ -15,6 +15,8 @@
 package autoanalyze
 
 var (
+	// RunCrossKeyspace exports runCrossKeyspace for test.
+	RunCrossKeyspace = runCrossKeyspace
 	// OrderByUsedSlots exports orderByUsedSlots for test.
 	OrderByUsedSlots = orderByUsedSlots
 	// PlaceTask places a task the way the schedulers of this process do, for test.
