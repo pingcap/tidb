@@ -38,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -491,6 +492,32 @@ func TestSchemaTrackerIgnoresNonBTreeIndexes(t *testing.T) {
 	tblInfo = mustTableByName(t, tracker, "test", "t_inline_anon")
 	require.Len(t, tblInfo.Indices, 1)
 	require.Equal(t, "b_2", tblInfo.Indices[0].Name.L)
+
+	// With CHECK constraints enabled, the preliminary naming pass must expand
+	// inline constraints just like the builder: an anonymous table-level CHECK
+	// must not take a name reserved by an inline named CHECK.
+	prevCheckConstraint := vardef.EnableCheckConstraint.Load()
+	vardef.EnableCheckConstraint.Store(true)
+	defer vardef.EnableCheckConstraint.Store(prevCheckConstraint)
+
+	checkTracker := schematracker.NewSchemaTracker(2)
+	checkTracker.CreateTestDB(nil)
+	execCreate(t, checkTracker, "create table test.t (a int constraint t_chk_1 check (a > 0), check (a < 100))")
+	tblInfo = mustTableByName(t, checkTracker, "test", "t")
+	require.Len(t, tblInfo.Constraints, 2)
+	require.Equal(t, "t_chk_2", tblInfo.Constraints[0].Name.L)
+	require.Equal(t, "t_chk_1", tblInfo.Constraints[1].Name.L)
+
+	// The same expansion keeps the generated name of an inline UNIQUE index
+	// aligned, so a later DROP INDEX targets the same index upstream.
+	uniqueTracker := schematracker.NewSchemaTracker(2)
+	uniqueTracker.CreateTestDB(nil)
+	execCreate(t, uniqueTracker, "create table test.t (t_chk_1 int unique, check (t_chk_1 > 0))")
+	tblInfo = mustTableByName(t, uniqueTracker, "test", "t")
+	require.Len(t, tblInfo.Indices, 1)
+	require.Equal(t, "t_chk_1", tblInfo.Indices[0].Name.L)
+	require.Len(t, tblInfo.Constraints, 1)
+	require.Equal(t, "t_chk_2", tblInfo.Constraints[0].Name.L)
 
 	// Name allocation must not leak into the caller's AST.
 	p := parser.New()

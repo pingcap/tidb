@@ -189,9 +189,10 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	// Check index prefix length for the first time
 	if job.SchemaState == model.StateNone {
 		columns := getReplacedColumns(tblInfo, oldCol, args.Column)
+		typeChanged := !oldCol.FieldType.Equal(&args.Column.FieldType)
 		allIdxs := buildRelatedIndexInfos(tblInfo, oldCol.ID)
 		for _, idx := range allIdxs {
-			if err := checkIndexInModifiableColumns(columns, idx); err != nil {
+			if err := checkIndexInModifiableColumns(columns, idx, typeChanged); err != nil {
 				job.State = model.JobStateCancelled
 				return ver, errors.Trace(err)
 			}
@@ -2566,7 +2567,8 @@ func checkColumnWithIndexConstraint(tbInfo *model.TableInfo, originalCol, newCol
 		if !modified {
 			return
 		}
-		err = checkIndexInModifiableColumns(columns, indexInfo)
+		typeChanged := !originalCol.FieldType.Equal(&newCol.FieldType)
+		err = checkIndexInModifiableColumns(columns, indexInfo, typeChanged)
 		if err != nil {
 			return
 		}
@@ -2599,7 +2601,7 @@ func checkColumnWithIndexConstraint(tbInfo *model.TableInfo, originalCol, newCol
 	return nil
 }
 
-func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.IndexInfo) error {
+func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.IndexInfo, typeChanged bool) error {
 	indexType := idxInfo.GetColumnarIndexType()
 	for _, ic := range idxInfo.Columns {
 		col := model.FindColumnInfo(columns, ic.Name.L)
@@ -2607,7 +2609,7 @@ func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.I
 			return dbterror.ErrKeyColumnDoesNotExits.GenWithStack("column does not exist: %s", ic.Name)
 		}
 
-		if indexType == model.ColumnarIndexTypeFulltext {
+		if indexType == model.ColumnarIndexTypeFulltext && typeChanged {
 			for _, field := range idxInfo.FullTextInfo.IndexFieldsForColumn(col.ID) {
 				if err := checkFullTextParserColumnType(col, field.IndexFieldOption.AnalyzerType); err != nil {
 					return err

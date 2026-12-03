@@ -705,9 +705,10 @@ func stmtForTrackerBuild(stmt *ast.CreateTableStmt) (*ast.CreateTableStmt, map[s
 		}
 		cloned.Constraints = append(cloned.Constraints, &c)
 	}
-	// Names are allocated over the table-level constraints first; column-level
-	// constraints are expanded and appended after them by the builder, so their
-	// absence here does not affect these names.
+	// Names are allocated over the same complete constraint list the builder
+	// uses, including the constraints it expands from column options, so the
+	// remaining indexes keep the names they would get upstream. See
+	// ddl.AssignAnonymousConstraintNames.
 	if err := ddl.AssignAnonymousConstraintNames(&cloned); err != nil {
 		return nil, nil, errors.Trace(err)
 	}

@@ -501,17 +501,39 @@ func TestCheckIndexInModifiableColumnsUsesFullTextAnalyzer(t *testing.T) {
 
 	require.ErrorContains(
 		t,
-		checkIndexInModifiableColumns(column(mysql.TypeLonglong), indexInfo),
+		checkIndexInModifiableColumns(column(mysql.TypeLonglong), indexInfo, true),
 		"fulltext parser STANDARD can only be used on a non-binary string-like column",
 	)
 	indexInfo.FullTextInfo.IndexFields[0].IndexFieldOption.AnalyzerType = ast.FullTextParserTypeExactV1
-	require.NoError(t, checkIndexInModifiableColumns(column(mysql.TypeLonglong), indexInfo))
-	require.NoError(t, checkIndexInModifiableColumns(column(mysql.TypeEnum), indexInfo))
+	require.NoError(t, checkIndexInModifiableColumns(column(mysql.TypeLonglong), indexInfo, true))
+	require.NoError(t, checkIndexInModifiableColumns(column(mysql.TypeEnum), indexInfo, true))
 	require.ErrorContains(
 		t,
-		checkIndexInModifiableColumns(column(mysql.TypeNewDecimal), indexInfo),
+		checkIndexInModifiableColumns(column(mysql.TypeNewDecimal), indexInfo, true),
 		"fulltext parser EXACT does not support column value",
 	)
+
+	// Metadata-only changes (e.g. RENAME COLUMN) must not revalidate an
+	// unchanged legacy BLOB column against the new restrictions.
+	indexInfo.FullTextInfo.IndexFields[0].IndexFieldOption.AnalyzerType = ast.FullTextParserTypeStandardV1
+	require.NoError(t, checkIndexInModifiableColumns(column(mysql.TypeBlob), indexInfo, false))
+	require.ErrorContains(
+		t,
+		checkIndexInModifiableColumns(column(mysql.TypeBlob), indexInfo, true),
+		"fulltext parser STANDARD can only be used on a non-binary string-like column",
+	)
+
+	legacyCol := &model.ColumnInfo{ID: 1, Name: ast.NewCIStr("value"), FieldType: *types.NewFieldType(mysql.TypeBlob)}
+	legacyInfo := &model.TableInfo{
+		Columns: []*model.ColumnInfo{legacyCol},
+		Indices: []*model.IndexInfo{{
+			Columns:      []*model.IndexColumn{{Name: ast.NewCIStr("value"), Offset: 0}},
+			FullTextInfo: indexInfo.FullTextInfo,
+		}},
+	}
+	renamedCol := legacyCol.Clone()
+	renamedCol.Name = ast.NewCIStr("renamed")
+	require.NoError(t, checkColumnWithIndexConstraint(legacyInfo, legacyCol, renamedCol))
 }
 
 func setupStarterFTSTest(t *testing.T) {
