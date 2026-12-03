@@ -1681,6 +1681,9 @@ func (s *session) ParseWithParams(ctx context.Context, sql string, args ...any) 
 // we need to be able to ROLLBACK in any arbitrary order
 // in order to release the locks.
 func (s *session) GetAdvisoryLock(lockName string, timeout int64) error {
+	if s.advisoryLocks == nil {
+		s.advisoryLocks = make(map[string]*advisoryLock)
+	}
 	if lock, ok := s.advisoryLocks[lockName]; ok {
 		lock.IncrReferences()
 		return nil
@@ -1690,7 +1693,12 @@ func (s *session) GetAdvisoryLock(lockName string, timeout int64) error {
 		return err
 	}
 	infosync.StoreInternalSession(sess)
-	lock := &advisoryLock{session: sess, ctx: context.TODO(), owner: s.ShowProcess().ID}
+	// Sessions created by CreateSession (e.g. the status API) have no process info.
+	var owner uint64
+	if processInfo := s.ShowProcess(); processInfo != nil {
+		owner = processInfo.ID
+	}
+	lock := &advisoryLock{session: sess, ctx: context.TODO(), owner: owner}
 	err = lock.GetLock(lockName, timeout)
 	if err != nil {
 		return err
