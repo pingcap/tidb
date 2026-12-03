@@ -1,5 +1,8 @@
 load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
+# Include both layouts; the compiler selects the active experiment's files.
+# gazelle:build_tags goexperiment.mapsplitgroup
+
 go_library(
     name = "hack",
     srcs = [
