@@ -17,6 +17,7 @@ package physicalop
 import (
 	"context"
 	"fmt"
+	"sync"
 	"unsafe"
 
 	"github.com/pingcap/errors"
@@ -439,7 +440,9 @@ func buildOnDeleteOrUpdateFKTrigger(
 	if !fkMatchesReferredParent(candidateFK, parentSchema, parentTable, updateCols, tp) {
 		return nil, nil, nil
 	}
-	_, hadChildMDL := ctx.GetSessionVars().GetRelatedTableForMDL().Load(childTable.Meta().ID)
+	origChildID := childTable.Meta().ID
+	mdlMap := ctx.GetSessionVars().GetRelatedTableForMDL()
+	mdlSnap := captureMDLForIDs(mdlMap, origChildID)
 	childTable, err = PinAndCheckFKTable(context.Background(), ctx, referredFK.ChildSchema, childTable, is)
 	if err != nil {
 		if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
@@ -449,9 +452,7 @@ func buildOnDeleteOrUpdateFKTrigger(
 	}
 	fk = model.FindFKInfoByName(childTable.Meta().ForeignKeys, referredFK.ChildFKName.L)
 	if !fkMatchesReferredParent(fk, parentSchema, parentTable, updateCols, tp) {
-		if !hadChildMDL {
-			ctx.GetSessionVars().GetRelatedTableForMDL().Delete(childTable.Meta().ID)
-		}
+		restoreMDLForIDs(mdlMap, mdlSnap, origChildID, childTable.Meta().ID)
 		return nil, nil, nil
 	}
 	refreshedReferredFK := *referredFK
@@ -531,6 +532,32 @@ func fkMatchesReferredParent(fk *model.FKInfo, parentSchema, parentTable string,
 	return true
 }
 
+type mdlSnapshot map[int64]any
+
+func captureMDLForIDs(mdlMap *sync.Map, extraIDs ...int64) mdlSnapshot {
+	snap := make(mdlSnapshot, len(extraIDs)+2)
+	mdlMap.Range(func(k, v any) bool {
+		if id, ok := k.(int64); ok {
+			snap[id] = v
+		}
+		return true
+	})
+	return snap
+}
+
+func restoreMDLForIDs(mdlMap *sync.Map, snap mdlSnapshot, ids ...int64) {
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if prev, ok := snap[id]; ok {
+			mdlMap.Store(id, prev)
+		} else {
+			mdlMap.Delete(id)
+		}
+	}
+}
+
 // PinAndCheckFKTable refreshes unnamed FK table metadata, registers its MDL
 // dependency when executing a statement, and verifies TableModeNormal.
 func PinAndCheckFKTable(
@@ -550,9 +577,10 @@ func PinAndCheckFKTable(
 	}
 	origTblInfo := tbl.Meta()
 	if err := checkLatestFKTableModeIsNormal(sctx, schemaName, origTblInfo); err != nil {
-		vars.GetRelatedTableForMDL().Delete(origTblInfo.ID)
 		return nil, err
 	}
+	mdlMap := vars.GetRelatedTableForMDL()
+	mdlSnap := captureMDLForIDs(mdlMap, origTblInfo.ID)
 	_, isSessExt := is.(*infoschema.SessionExtendedInfoSchema)
 	if isSessExt && !vars.StmtCtx.InExplainStmt && TryLockMDLAndUpdateSchemaIfNecessary != nil {
 		refreshedTbl, err := TryLockMDLAndUpdateSchemaIfNecessary(ctx, sctx, schemaName, tbl, is)
@@ -562,8 +590,7 @@ func PinAndCheckFKTable(
 		tbl = refreshedTbl
 	}
 	if err := checkFKTableModeIsNormal(sctx, schemaName, tbl.Meta()); err != nil {
-		vars.GetRelatedTableForMDL().Delete(origTblInfo.ID)
-		vars.GetRelatedTableForMDL().Delete(tbl.Meta().ID)
+		restoreMDLForIDs(mdlMap, mdlSnap, origTblInfo.ID, tbl.Meta().ID)
 		return nil, err
 	}
 	return tbl, nil

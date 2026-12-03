@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/errno"
@@ -1937,13 +1938,37 @@ func TestForeignKeyWithTableMode(t *testing.T) {
 	tk.MustQuery("select * from c_repoint").Check(testkit.Rows("10 1"))
 	tk.MustExec("drop table c_repoint, p_repoint_1, p_repoint_2")
 
+	// Verify that a failed FK mode check in a subsequent statement preserves an MDL
+	// registration that already existed in the transaction's MDL map.
+	parent1Info = getTableInfo(t, domain, "test", "parent_1")
+	priorSchemaVer := domain.InfoSchema().SchemaMetaVersion()
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeImport)
+	tkPriorMDL := testkit.NewTestKit(t, store)
+	tkPriorMDL.MustExec("use test")
+	tkPriorMDL.MustExec("begin pessimistic")
+	tkPriorMDL.MustQuery("select * from t_fk_unrelated").Check(testkit.Rows("1"))
+	tkPriorMDL.Session().GetSessionVars().GetRelatedTableForMDL().Store(parent1Info.ID, priorSchemaVer)
+	tkPriorMDL.MustGetErrCode("insert into child_delete_cascade values(991, 1)", errno.ErrProtectedTableMode)
+	afterFailMDLVal, stillHasPriorMDL := tkPriorMDL.Session().GetSessionVars().GetRelatedTableForMDL().Load(parent1Info.ID)
+	require.True(t, stillHasPriorMDL)
+	require.Equal(t, priorSchemaVer, afterFailMDLVal)
+	tkPriorMDL.MustExec("rollback")
+	parent1Info = getTableInfo(t, domain, "test", "parent_1")
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeNormal)
+
 	// Verify warm session-cached prepared child INSERT plans reject a protected parent
-	// both with metadata lock enabled and disabled.
+	// both with metadata lock enabled and disabled (Classic) or enabled (NextGen).
 	tkCache := testkit.NewTestKit(t, store)
 	tkCache.MustExec("use test")
 	tkCache.MustExec("prepare stmt_fk_ins from 'insert into child_delete_cascade values(?, ?)'")
-	for _, mdlVal := range []string{"ON", "OFF"} {
-		tk.MustExec("set global tidb_enable_metadata_lock = " + mdlVal)
+	mdlVals := []string{"ON", "OFF"}
+	if kerneltype.IsNextGen() {
+		mdlVals = []string{"ON"}
+	}
+	for _, mdlVal := range mdlVals {
+		if !kerneltype.IsNextGen() {
+			tk.MustExec("set global tidb_enable_metadata_lock = " + mdlVal)
+		}
 		tkCache.MustExec("set @id = 994, @pid = 1")
 		tkCache.MustExec("execute stmt_fk_ins using @id, @pid")
 		tkCache.MustExec("set @id = 995, @pid = 1")
@@ -1961,7 +1986,9 @@ func TestForeignKeyWithTableMode(t *testing.T) {
 		parent1Info = getTableInfo(t, domain, "test", "parent_1")
 		testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeNormal)
 	}
-	tk.MustExec("set global tidb_enable_metadata_lock = ON")
+	if !kerneltype.IsNextGen() {
+		tk.MustExec("set global tidb_enable_metadata_lock = ON")
+	}
 	tkCache.MustExec("deallocate prepare stmt_fk_ins")
 	tk.MustExec("drop table t_fk_unrelated")
 	testutil.SetTableMode(ctx, t, store, de, dbInfo, childCascadeInfo, model.TableModeImport)
