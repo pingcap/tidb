@@ -1962,7 +1962,8 @@ func (c *mviewCurrentTimeChecker) Enter(node ast.Node) bool {
 		switch fn.FnName.L {
 		case ast.Now, ast.CurrentTimestamp, ast.LocalTime, ast.LocalTimestamp,
 			ast.Curdate, ast.CurrentDate, ast.UTCDate,
-			ast.Curtime, ast.CurrentTime, ast.UTCTime, ast.UTCTimestamp, ast.Sysdate:
+			ast.Curtime, ast.CurrentTime, ast.UTCTime, ast.UTCTimestamp, ast.Sysdate,
+			ast.TiDBCurrentTso:
 			c.hasCurrentTime = true
 		case ast.UnixTimestamp:
 			c.hasCurrentTime = len(fn.Args) == 0

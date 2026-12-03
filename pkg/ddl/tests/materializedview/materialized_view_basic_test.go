@@ -338,10 +338,13 @@ func TestCreateMaterializedViewRejectsTimeDependentWhere(t *testing.T) {
 		"deadline > utc_timestamp(6)",
 		"deadline > sysdate(6)",
 		"unix_timestamp() > 0",
+		"tidb_current_tso() > 0",
+		"deadline > tidb_parse_tso(tidb_current_tso())",
 		"deadline > date_add(now(6), interval 1 day)",
 		"deadline > coalesce(now(6), deadline)",
 		"unix_timestamp(deadline) > unix_timestamp(now(6))",
 		"if(1, 1, deadline > now(6)) = 1",
+		"if(1, 1, deadline > tidb_parse_tso(tidb_current_tso())) = 1",
 	} {
 		t.Run(predicate, func(t *testing.T) {
 			err := tk.ExecToErr(fmt.Sprintf("create materialized view mv_time_where_%d (g, cnt) refresh fast as select g, count(*) from t_mv_time_where where %s group by g", i, predicate))
@@ -353,6 +356,7 @@ func TestCreateMaterializedViewRejectsTimeDependentWhere(t *testing.T) {
 		"deadline > '2000-01-01'",
 		"date_add(deadline, interval 1 day) > '2000-01-01'",
 		"unix_timestamp(deadline) > unix_timestamp('2000-01-01')",
+		"deadline > tidb_parse_tso(404411537129996288)",
 	} {
 		// Current-time functions remain valid in the refresh schedule.
 		tk.MustExec(fmt.Sprintf("create materialized view mv_time_where_ok (g, cnt) refresh fast next date_add(now(), interval 1 hour) as select g, count(*) from t_mv_time_where where %s group by g", predicate))
