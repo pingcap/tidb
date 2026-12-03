@@ -173,8 +173,10 @@ func runAsTask(
 	failpoint.InjectCall("afterFindActiveTask")
 	adopted := task != nil
 	if adopted {
-		adopted = waitTask(ctx, task, killed, shuttingDown) == nil
+		_, waitErr := waitTask(ctx, task, killed, shuttingDown)
+		adopted = waitErr == nil
 	}
+	stopped := false
 	if !adopted {
 		// A kill up to here ends the statement before it has a task of its own.
 		if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
@@ -184,7 +186,7 @@ func runAsTask(
 		if err != nil {
 			return err
 		}
-		err = waitTask(ctx, task, killed, shuttingDown)
+		stopped, err = waitTask(ctx, task, killed, shuttingDown)
 	}
 	if err == nil {
 		// Refresh the dispatching node's cache before returning success. The priority
@@ -195,6 +197,9 @@ func runAsTask(
 	}
 	if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
 		err = killErr
+	}
+	if stopped && kerneltype.IsNextGen() {
+		failLeftJobs(sctx, taskMeta, procID)
 	}
 	statslogutil.StatsLogger().Info("auto analyze dispatched through DXF",
 		zap.Int64("taskID", task.ID), zap.String("taskKey", task.Key), zap.Bool("adopted", adopted),
@@ -332,9 +337,10 @@ func targetScope() string {
 	return ""
 }
 
-// waitTask waits until the task succeeds. A kill also cancels the task and waits for its end,
-// at most cancelWaitTimeout. A shutdown of this node only ends the wait: the task runs on.
-func waitTask(ctx context.Context, task *proto.TaskBase, killed <-chan struct{}, shuttingDown func() bool) error {
+// waitTask waits until the task succeeds, and reports whether the task has stopped. A kill also
+// cancels the task and waits for its end, at most cancelWaitTimeout. A shutdown of this node only
+// ends the wait: the task runs on.
+func waitTask(ctx context.Context, task *proto.TaskBase, killed <-chan struct{}, shuttingDown func() bool) (stopped bool, _ error) {
 	waitCtx, stopWaiting := context.WithCancel(ctx)
 	defer stopWaiting()
 	var wg sync.WaitGroup
@@ -361,12 +367,31 @@ func waitTask(ctx context.Context, task *proto.TaskBase, killed <-chan struct{},
 	stopWaiting()
 	wg.Wait()
 	if err != nil {
-		return errors.Trace(err)
+		// A task that did not succeed comes with an error.
+		return found != nil, errors.Trace(err)
 	}
 	if found.State != proto.TaskStateSucceed {
-		return errors.Errorf("auto analyze task %d stopped with state %s", task.ID, found.State)
+		return true, errors.Errorf("auto analyze task %d stopped with state %s", task.ID, found.State)
 	}
-	return nil
+	return true, nil
+}
+
+// failLeftJobs fails the jobs of the statement of a stopped task that still show as running. A
+// DXF service node that stops during the statement leaves them so, with procID as their process.
+func failLeftJobs(sctx sessionctx.Context, meta *TaskMeta, procID uint64) {
+	is := sctx.GetLatestInfoSchema()
+	dbInfo, dbExists := is.SchemaByID(meta.DBID)
+	tblInfo, tblExists := is.TableInfoByID(meta.TableID)
+	if !dbExists || !tblExists {
+		return
+	}
+	_, _, err := statsutil.ExecRows(sctx, "UPDATE mysql.analyze_jobs SET state = 'failed', fail_reason = %?, process_id = NULL "+
+		"WHERE table_schema = %? AND table_name = %? AND state IN ('pending', 'running') AND process_id = %?",
+		"The auto analyze task stopped before the job ended", dbInfo.Name.O, tblInfo.Name.O, procID)
+	if err != nil {
+		statslogutil.StatsLogger().Warn("fail the jobs left by an auto analyze task failed",
+			zap.Int64("tableID", meta.TableID), zap.Error(err))
+	}
 }
 
 // cancelTask cancels the task, and tries again on failure until ctx is done.
