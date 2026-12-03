@@ -169,6 +169,69 @@ func TestPacketIOReadLoopClose(t *testing.T) {
 	}
 }
 
+type panicReadConn struct {
+	net.Conn
+}
+
+func (*panicReadConn) Read([]byte) (int, error) {
+	panic("injected reader panic")
+}
+
+func TestPacketIOReadLoopPanic(t *testing.T) {
+	for _, source := range []string{"transport", "decoder"} {
+		for _, readKind := range []string{"command", "continuation"} {
+			t.Run(source+"/"+readKind, func(t *testing.T) {
+				client, server := net.Pipe()
+				defer client.Close()
+				panicking := &panicReadConn{Conn: server}
+				var transport net.Conn = panicking
+				if source == "decoder" {
+					transport = server
+				}
+				conn := util.NewBufferedReadConn(transport)
+				defer conn.Close()
+				p := New(conn)
+				if source == "decoder" {
+					p.SetCompressionAlgorithm(mysql.CompressionZlib)
+					// Panic only when a request reaches the compressed decoder.
+					p.compressedReader.r = panicking
+				}
+				p.StartReadLoop()
+				result := make(chan error, 1)
+				go func() {
+					var err error
+					if readKind == "command" {
+						_, err = p.ReadCommand()
+					} else {
+						_, err = p.ReadPacket()
+					}
+					result <- err
+				}()
+				select {
+				case err := <-result:
+					require.ErrorIs(t, err, net.ErrClosed)
+				case <-time.After(time.Second):
+					t.Fatal("reader panic did not release the packet waiter")
+				}
+				require.Eventually(t, func() bool { return conn.IsAlive() == 0 }, time.Second, time.Millisecond)
+				select {
+				case <-conn.Done():
+					t.Fatal("reader panic must leave connection cleanup to its owner")
+				default:
+				}
+				closed := make(chan error, 1)
+				go func() { closed <- conn.Close() }()
+				select {
+				case err := <-closed:
+					require.NoError(t, err)
+				case <-time.After(time.Second):
+					t.Fatal("Close did not join the panicked reader")
+				}
+			})
+		}
+	}
+}
+
 func TestPacketIOReadLoopMultiPacket(t *testing.T) {
 	for _, compression := range []int{mysql.CompressionNone, mysql.CompressionZlib, mysql.CompressionZstd} {
 		t.Run(fmt.Sprint(compression), func(t *testing.T) {

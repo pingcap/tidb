@@ -152,13 +152,18 @@ func (conn *BufferedReadConn) observeReadError(err error) {
 // other goroutines. Startup must not run concurrently with Close.
 // The callback must return when Done closes. After a terminal transport error,
 // it may continue serving buffered bytes and the retained error until Close.
+// Reader panics are recovered and logged, and any exit marks the connection dead.
+// The connection owner remains responsible for calling Close.
 func (conn *BufferedReadConn) StartReadLoop(readLoop func()) bool {
 	if conn.isClosed() || conn.started {
 		return false
 	}
 	conn.started = true
 	conn.alive.CompareAndSwap(-1, 1)
-	conn.readLoopWG.Run(readLoop)
+	conn.readLoopWG.RunWithLog(func() {
+		defer conn.alive.Store(0)
+		readLoop()
+	})
 	return true
 }
 
@@ -215,8 +220,8 @@ func (conn *BufferedReadConn) Close() error {
 }
 
 // IsAlive returns -1 before the reader starts, 1 while the peer is presumed
-// alive, and 0 after a terminal read error or Close. A full prefetch buffer can
-// delay EOF detection until the protocol reader consumes buffered bytes.
+// alive, and 0 after a terminal read error, reader exit, or Close. A full prefetch
+// buffer can delay EOF detection until the protocol reader consumes buffered bytes.
 func (conn *BufferedReadConn) IsAlive() int {
 	return int(conn.alive.Load())
 }
