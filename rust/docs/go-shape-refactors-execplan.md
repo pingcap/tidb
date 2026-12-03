@@ -1054,14 +1054,27 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   violation (job 704); ALTER CONSTRAINT ENFORCED over a violating row is
   a session test (alter_check_enforced_rollback_source, Go master
   confirmed: 3819, NOT ENFORCED kept, rollback done/write only).
+- [x] R5-80 (2026-12-03) brie-task-register-{always-grant,keepalive-stop,
+  failed-to-grant,failed-to-reput,retry-interval} with Go
+  TestTaskRegisterFailedGrant / FailedReput (over a lease-aware fake etcd;
+  the test holds the failpoints past one keepalive interval so the retry
+  path runs, which Go's timing does not guarantee). Found: Rust's
+  keepaliveLoop retried a failed grant or put at the next keepalive tick
+  (TTL/3) instead of Go's RECREATE loop with `sleepRetryInterval`
+  (`RegisterRetryInternal`, 10s); it now has Go's CONSUMERESP / RECREATE
+  shape.
+- [x] R5-79 (2026-12-03) mergeOverlappingFiles with Go TestAlterJobOnDXFWithGlobalSort's
+  merge half (realtikv). Found: `admin alter ddl jobs ... thread` during the
+  merge-sort step changed nothing: Rust's MergeOperator ran scoped threads.
+  It is now Go's `AsyncOperator` over a tunable worker pool
+  (`SimpleDataSource` -> `MergeOperator` pipeline), and the DDL merge-sort
+  executor keeps it (`mergeOp`) for `ResourceModified`. The failed group's own
+  error is still what `MergeOverlappingFiles` returns (callers match it).
 - [x] R5-78 (2026-12-03) mockPrepareMeetsEpochNotMatch (Go tests it in
   realtikv flashbacktest only), checkImportIntoTableIsEmpty (realtikv
   importintotest only), reorgMetaRecordFastReorgDisabled (with the system-DB
   log line; Go asserts it in TestTiDBUpgradeToVer136, here an index job on a
-  mysql table). Deferred: mergeOverlappingFiles with
-  mergeSortExecutor.ResourceModified (Rust MergeOperator runs scoped threads,
-  not a tunable AsyncOperator worker pool, so `admin alter ddl jobs ...
-  thread` during the merge step changes nothing), mockRandomPlanID (Rust's
+  mysql table). Deferred: mockRandomPlanID (Rust's
   buildLogicalPlan has no PlanID.Store(0) point; Go TestNormalizedDigest
   unported), the DXF collation flag (drift register, 09d214004a2).
 - [x] R5-77 (2026-12-03) COM_CHANGE_USER (Go `handleChangeUser`, master

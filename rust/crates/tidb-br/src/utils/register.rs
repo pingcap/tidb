@@ -113,7 +113,6 @@ impl TaskRegister {
         let (client, key, second_ttl) =
             (Arc::clone(&self.client), self.key.clone(), self.second_ttl);
         let ttl = Duration::from_secs(u64::try_from(second_ttl).unwrap_or(0));
-        let threshold = (ttl / 4).max(MIN_TIME_LEFT_THRESHOLD);
         let interval = (ttl / 3).max(Duration::from_secs(1));
         let handle = std::thread::Builder::new()
             .name("br-task-register".into())
@@ -124,7 +123,6 @@ impl TaskRegister {
                     second_ttl,
                     lease,
                     ttl,
-                    threshold,
                     interval,
                     &stop_rx,
                 )
@@ -181,62 +179,118 @@ impl TaskRegister {
     }
 }
 
-/// Go `keepaliveLoop`: refreshes the lease; once refreshes fail and the
-/// lease is near its end, grants a new one and puts the key again. Returns
-/// the lease in use when stopped.
-#[allow(clippy::too_many_arguments)]
+/// Go `RegisterRetryInternal`.
+pub const REGISTER_RETRY_INTERNAL: Duration = Duration::from_secs(10);
+
+/// Whether `stop` has fired (Go `ctx.Done()` in a `select` with `default`).
+fn stopped(stop: &crossbeam_channel::Receiver<()>) -> bool {
+    !matches!(stop.try_recv(), Err(crossbeam_channel::TryRecvError::Empty))
+}
+
+/// Go `keepaliveLoop`: consumes the lease's keepalive responses (one every
+/// `interval`, as etcd's KeepAlive stream sends them); once the lease is
+/// gone, grants a new one when the old is near its end, puts the key again,
+/// and recreates the keepalive, retrying every `RegisterRetryInternal`.
+/// Returns the lease in use when stopped.
 fn keepalive_loop(
     client: &dyn RegisterEtcd,
     key: &str,
     second_ttl: i64,
     mut lease: i64,
     ttl: Duration,
-    threshold: Duration,
     interval: Duration,
     stop: &crossbeam_channel::Receiver<()>,
 ) -> i64 {
+    let mut time_left_threshold = (ttl / 4).max(MIN_TIME_LEFT_THRESHOLD);
     let mut last_update = std::time::Instant::now();
-    let mut need_reput = false;
+    tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/utils/brie-task-register-always-grant", |_| {
+        time_left_threshold = ttl;
+    });
     loop {
-        match stop.recv_timeout(interval) {
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-            _ => return lease,
-        }
-        if !need_reput && client.lease_keep_alive_once(lease).is_ok() {
-            last_update = std::time::Instant::now();
-            continue;
-        }
-        if !need_reput {
-            tidb_log::warn("the keepalive channel is closed, try to recreate it", &[]);
-        }
-        if ttl.saturating_sub(last_update.elapsed()) <= threshold {
-            match client.lease_grant(second_ttl) {
-                Ok(l) => {
-                    lease = l;
-                    last_update = std::time::Instant::now();
-                    need_reput = true;
-                }
-                Err(e) => {
+        // CONSUMERESP
+        loop {
+            tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/utils/brie-task-register-keepalive-stop", |_| {
+                if let Err(e) = client.lease_revoke(lease) {
                     tidb_log::warn(
-                        "failed to grant lease",
+                        "brie-task-register-keepalive-stop",
                         &[tidb_log::Field::new("error", tidb_log::Value::Str(e))],
                     );
+                }
+            });
+            match stop.recv_timeout(interval) {
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                _ => return lease,
+            }
+            if client.lease_keep_alive_once(lease).is_err() {
+                break;
+            }
+            last_update = std::time::Instant::now();
+        }
+        tidb_log::warn("the keepalive channel is closed, try to recreate it", &[]);
+        let mut need_reput_kv = false;
+        // RECREATE
+        loop {
+            let time_gap = last_update.elapsed();
+            if ttl.saturating_sub(time_gap) <= time_left_threshold {
+                let mut grant_err = None;
+                tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/utils/brie-task-register-failed-to-grant", |_| {
+                    grant_err = Some("failpoint-error".to_owned());
+                });
+                let granted = match grant_err {
+                    Some(e) => Err(e),
+                    None => client.lease_grant(second_ttl),
+                };
+                match granted {
+                    Ok(l) => {
+                        lease = l;
+                        last_update = std::time::Instant::now();
+                        need_reput_kv = true;
+                    }
+                    Err(e) => {
+                        if stopped(stop) {
+                            return lease;
+                        }
+                        tidb_log::warn("failed to grant lease", &[tidb_log::Field::new("error", tidb_log::Value::Str(e))]);
+                        sleep_retry_interval();
+                        continue;
+                    }
+                }
+            }
+            if need_reput_kv {
+                let mut reput_err = None;
+                tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/utils/brie-task-register-failed-to-reput", |_| {
+                    reput_err = Some("failpoint-error".to_owned());
+                });
+                let reput = match reput_err {
+                    Some(e) => Err(e),
+                    // If the lease has expired, need to put the key again.
+                    None => client.put_with_lease(key, b"", lease),
+                };
+                if let Err(e) = reput {
+                    if stopped(stop) {
+                        return lease;
+                    }
+                    tidb_log::warn("failed to put new kv", &[tidb_log::Field::new("error", tidb_log::Value::Str(e))]);
+                    sleep_retry_interval();
                     continue;
                 }
+                need_reput_kv = false;
             }
-        }
-        if need_reput {
-            match client.put_with_lease(key, b"", lease) {
-                Ok(()) => need_reput = false,
-                Err(e) => {
-                    tidb_log::warn(
-                        "failed to put new kv",
-                        &[tidb_log::Field::new("error", tidb_log::Value::Str(e))],
-                    );
-                }
-            }
+            // recreate keepalive: the next CONSUMERESP round keeps `lease`.
+            break;
         }
     }
+}
+
+/// Go `taskRegister.sleepRetryInterval`.
+fn sleep_retry_interval() {
+    let mut interval = REGISTER_RETRY_INTERNAL;
+    tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/utils/brie-task-register-retry-interval", |val| {
+        if let Some(v) = val.as_int().filter(|v| *v > 0) {
+            interval = Duration::from_millis(v as u64);
+        }
+    });
+    std::thread::sleep(interval);
 }
 
 #[cfg(test)]
@@ -351,5 +405,94 @@ mod tests {
             ]
         );
         assert_eq!(calls.last().unwrap(), "revoke 2");
+    }
+
+    /// An etcd whose revoked lease takes its keys with it, as etcd's does.
+    #[derive(Default)]
+    struct LeaseEtcd {
+        keys: Mutex<std::collections::BTreeMap<String, i64>>,
+        leases: Mutex<std::collections::BTreeSet<i64>>,
+        next_lease: Mutex<i64>,
+    }
+
+    impl RegisterEtcd for LeaseEtcd {
+        fn get_key_lease(&self, key: &str) -> Result<Option<i64>, String> {
+            Ok(self.keys.lock().unwrap().get(key).copied())
+        }
+        fn lease_grant(&self, _: i64) -> Result<i64, String> {
+            let mut next = self.next_lease.lock().unwrap();
+            *next += 1;
+            self.leases.lock().unwrap().insert(*next);
+            Ok(*next)
+        }
+        fn put_with_lease(&self, key: &str, _: &[u8], lease: i64) -> Result<(), String> {
+            if !self.leases.lock().unwrap().contains(&lease) {
+                return Err("etcdserver: requested lease not found".to_owned());
+            }
+            self.keys.lock().unwrap().insert(key.to_owned(), lease);
+            Ok(())
+        }
+        fn lease_keep_alive_once(&self, lease: i64) -> Result<(), String> {
+            if self.leases.lock().unwrap().contains(&lease) {
+                Ok(())
+            } else {
+                Err("etcdserver: requested lease not found".to_owned())
+            }
+        }
+        fn lease_revoke(&self, lease: i64) -> Result<(), String> {
+            if !self.leases.lock().unwrap().remove(&lease) {
+                return Err("etcdserver: requested lease not found".to_owned());
+            }
+            self.keys.lock().unwrap().retain(|_, l| *l != lease);
+            Ok(())
+        }
+    }
+
+    /// Go `require.Eventually(cond, 5*time.Second, 50*time.Millisecond)`.
+    fn eventually(cond: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "condition never held");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Go `TestTaskRegisterFailedGrant` and `TestTaskRegisterFailedReput`:
+    /// with the keepalive stopped (`brie-task-register-keepalive-stop`) the
+    /// key disappears with its lease; while granting (or putting) fails the
+    /// loop retries every `brie-task-register-retry-interval`; once both
+    /// failpoints are off the key is registered again.
+    fn register_recovers_after(failpoint: &str) {
+        let etcd = Arc::new(LeaseEtcd::default());
+        let mut register = TaskRegister::new_with_ttl(etcd.clone(), Duration::from_secs(3), RegisterTaskType::Restore, "test");
+        let failed = tidb_failpoint::enable_for_test(failpoint, "return(true)");
+        let _always = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/br/pkg/utils/brie-task-register-always-grant", "return(true)");
+        let stop = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/br/pkg/utils/brie-task-register-keepalive-stop", "return(true)");
+        let _retry = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/br/pkg/utils/brie-task-register-retry-interval", "return(200)");
+        register.register_task().unwrap();
+
+        eventually(|| etcd.keys.lock().unwrap().is_empty());
+        // Past one keepalive interval (1s), so the failing grant or put is
+        // retrying every 200ms when the failpoints go: the key must be back
+        // well before a 10s `RegisterRetryInternal` would allow.
+        std::thread::sleep(Duration::from_millis(1500));
+
+        drop(stop);
+        drop(failed);
+        eventually(|| !etcd.keys.lock().unwrap().is_empty());
+        for key in etcd.keys.lock().unwrap().keys() {
+            assert_eq!(key, "/tidb/brie/import/restore/test");
+        }
+        register.close().unwrap();
+    }
+
+    #[test]
+    fn test_task_register_failed_grant() {
+        register_recovers_after("github.com/pingcap/tidb/br/pkg/utils/brie-task-register-failed-to-grant");
+    }
+
+    #[test]
+    fn test_task_register_failed_reput() {
+        register_recovers_after("github.com/pingcap/tidb/br/pkg/utils/brie-task-register-failed-to-reput");
     }
 }
