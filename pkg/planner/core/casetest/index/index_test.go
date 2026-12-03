@@ -1022,5 +1022,35 @@ primary key(a,b,id,c) clustered, key idx_j(a,b,c,id) where j is not null)`)
 		tk.MustExec("set time_zone='+02:00'")
 		tk.MustQuery("select count(*) from tz force index(ix) where a=1 and v > '2026-01-01 00:00:00+00:00'").Check(testkit.Rows("0"))
 		tk.MustExec("set time_zone=default")
+		testPartialIndexReaderOutput(t, tk)
 	})
+}
+
+func testPartialIndexReaderOutput(t *testing.T, tk *testkit.TestKit) {
+	t.Helper()
+	tk.MustExec("create table s(v tinyint, a bigint, key ix(a) where v is not null)")
+	tk.MustExec("insert into s values (null,1),(1,2),(1,3)")
+	tk.MustExec("create table r(a bigint, b bigint)")
+	tk.MustExec("insert into r values (1,4),(2,4),(3,4)")
+
+	// v is narrower than a. TopN needs a to sort, and the join references a twice.
+	// Neither should pick the filter-only v as its output placeholder.
+	top := "select 1 from s where v is not null order by a limit 1"
+	join := "select count(*) from s join r on s.a=r.a and s.a+1<r.b where s.v is not null"
+	for _, q := range []string{top, join} {
+		tk.MustQuery("explain format='brief' " + q).CheckContain("IndexReader")
+		tk.MustQuery(q).Check(testkit.Rows("1"))
+	}
+
+	// UnionScan needs v to check dirty rows even though the query only returns a.
+	rows := "select a from s force index(ix) where v is not null order by a"
+	tk.MustExec("begin")
+	tk.MustExec("update s set v=1 where a=1")
+	tk.MustExec("update s set v=null where a=2")
+	tk.MustExec("delete from s where a=3")
+	tk.MustExec("insert into s values (1,4),(null,5)")
+	tk.MustQuery("explain format='brief' " + rows).MultiCheckContain([]string{"UnionScan", "IndexLookUp"})
+	tk.MustQuery(rows).Check(testkit.Rows("1", "4"))
+	tk.MustExec("rollback")
+	tk.MustQuery(rows).Check(testkit.Rows("2", "3"))
 }

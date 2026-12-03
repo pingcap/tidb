@@ -265,21 +265,43 @@ func (ds *DataSource) PruneColumns(parentUsedCols []*expression.Column) (base.Lo
 	if ds.HandleCols != nil && ds.HandleCols.IsInt() && ds.Schema().ColumnIndex(ds.HandleCols.GetCol(0)) == -1 {
 		ds.HandleCols = nil
 	}
-	// Current DataSource operator contains all the filters on this table, and the columns used by these filters are always included
-	// in the output schema. Even if they are not needed by DataSource's parent operator. Thus add a projection here to prune useless columns
-	// Limit to MPP tasks, because TiKV can't benefit from this now(projection can't be pushed down to TiKV now).
-	// If the parent operator need no columns from the DataSource, we return the smallest column. Don't add the empty proj.
+	// MPP can avoid returning columns used only by DataSource filters.
+	var outputCols []*expression.Column
 	if !addOneHandle && ds.Schema().Len() > len(parentUsedCols) && len(parentUsedCols) > 0 && ds.SCtx().GetSessionVars().IsMPPEnforced() &&
 		(ds.TableInfo.TiFlashReplica != nil || UsedHypoTiFlashReplicas(ds.SCtx().GetSessionVars(), ds.DBName, ds.TableInfo)) {
-		proj := LogicalProjection{
-			Exprs: expression.Column2Exprs(parentUsedCols),
-		}.Init(ds.SCtx(), ds.QueryBlockOffset())
-		proj.SetStats(ds.StatsInfo())
-		proj.SetSchema(expression.NewSchema(parentUsedCols...))
-		proj.SetChildren(ds)
-		return proj, nil
+		outputCols = parentUsedCols
+	} else if ds.needsNotNullIndexProjection() {
+		outputCols = ds.ColsRequiringFullLen
 	}
-	return ds, nil
+	if len(outputCols) == 0 {
+		return ds, nil
+	}
+	proj := LogicalProjection{
+		Exprs: expression.Column2Exprs(outputCols),
+	}.Init(ds.SCtx(), ds.QueryBlockOffset())
+	proj.SetStats(ds.StatsInfo())
+	proj.SetSchema(expression.NewSchema(slices.Clone(outputCols)...))
+	proj.SetChildren(ds)
+	return proj, nil
+}
+
+// A partial index reader can omit the column used by its IS NOT NULL filter.
+// Hide that column before a parent such as TopN or Join chooses a placeholder
+// from the child's schema. UnionScan includes its condition columns in its
+// requirements, so they remain visible when it needs to check dirty rows.
+func (ds *DataSource) needsNotNullIndexProjection() bool {
+	required := ds.ColsRequiringFullLen
+	if len(required) == 0 || len(required) == ds.Schema().Len() {
+		return false
+	}
+	output := expression.NewSchema(required...)
+	for _, path := range ds.PossibleAccessPaths {
+		predicate := ds.matchNotNullIndexFilter(path.Index, ds.PushedDownConds)
+		if predicate != nil && !output.Contains(notNullIndexColumn(predicate)) {
+			return true
+		}
+	}
+	return false
 }
 
 // HasTiFlash checks whether the table has TiFlash replicas (real or hypothetical).
