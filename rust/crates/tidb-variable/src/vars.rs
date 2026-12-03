@@ -2350,19 +2350,19 @@ pub fn parse_read_timestamp(
 /// value bootstrap seeds into `mysql.global_variables` and `SET x = DEFAULT`
 /// resolves to.
 ///
-/// `store_is_tikv` is a PROCESS fact in Go (`config.GetGlobalConfig().Store`)
-/// that this tier is not told, so `tidb_enable_async_commit`/`tidb_enable_1pc`
-/// resolve to their non-TiKV-store defaults here. `in_test` is Go's
+/// `store_is_tikv` is Go's `config.GetGlobalConfig().Store == tikv`, which
+/// turns on `tidb_enable_async_commit`/`tidb_enable_1pc`. `in_test` is Go's
 /// `intest.InTest`: a test build bootstraps `tidb_mem_oom_action = LOG` and
-/// `tidb_enable_auto_analyze = OFF`.
+/// `tidb_enable_auto_analyze = OFF`. `next_gen` is `kerneltype.IsNextGen()`.
 pub fn global_system_variable_initial_value(def: &SysVarDef) -> String {
     tidb_vardef::global_sysvar_initial::global_system_variable_initial_value(
         def.name,
         &crate::sysvar::effective_default(def),
         tidb_vardef::global_sysvar_initial::GlobalSysvarEnvironment {
-            store_is_tikv: false,
+            store_is_tikv: tidb_config::config_tree::config::get_global_config().store.0
+                == tidb_config::store::STORE_TYPE_TIKV,
             in_test: tidb_intest::IN_TEST,
-            next_gen: false,
+            next_gen: tidb_config_kerneltype::is_next_gen(),
         },
     )
 }
@@ -2926,3 +2926,26 @@ impl SessionVars {
     }
 }
 
+
+#[cfg(test)]
+mod global_initial_value_tests {
+    use super::*;
+
+    /// Go `GlobalSystemVariableInitialValue`: async commit and 1PC start ON
+    /// only when `config.GetGlobalConfig().Store` is TiKV.
+    #[test]
+    fn async_commit_and_1pc_start_on_only_over_tikv() {
+        use tidb_config::config_tree::config::{restore_func, update_global};
+        use tidb_config::store::{StoreType, STORE_TYPE_TIKV, STORE_TYPE_UNISTORE};
+        let restore = restore_func();
+        let initial = |name| {
+            global_system_variable_initial_value(crate::sysvar::get_sys_var(name).expect("registered"))
+        };
+        for (store, expected) in [(STORE_TYPE_TIKV, "ON"), (STORE_TYPE_UNISTORE, "OFF")] {
+            update_global(|config| config.store = StoreType(store.to_owned()));
+            assert_eq!(initial("tidb_enable_async_commit"), expected, "{store}");
+            assert_eq!(initial("tidb_enable_1pc"), expected, "{store}");
+        }
+        restore();
+    }
+}

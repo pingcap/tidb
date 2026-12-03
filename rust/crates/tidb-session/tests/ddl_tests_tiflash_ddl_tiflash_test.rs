@@ -339,14 +339,11 @@ fn test_tiflash_truncate_table() {
 /// Go `TestTiFlashMassiveReplicaAvailable`: TiFlash table shall be
 /// eventually available, even with lots of small table created.
 ///
-/// Ignored while an open bug stands (ExecPlan R-tiflash, "duplicate schema
-/// version"): a CREATE TABLE and the poller's concurrent
-/// UpdateTiFlashReplicaStatus job can both publish the same schema version,
-/// so the created table is lost from the catalog ("Table ... doesn't exist"
-/// on the next statement, about 1 in 16 runs under 16-way load). Go
-/// serializes version generation with `schemaVersionManager`.
+/// Its CREATE TABLEs race the poller's UpdateTiFlashReplicaStatus jobs: a
+/// step committed with unistore 1PC once lost a CREATE TABLE to a job that
+/// read the version key before the write landed (Go keeps 1PC off unless
+/// the store is TiKV).
 #[test]
-#[ignore = "duplicate schema version under concurrent DDL jobs (ExecPlan R-tiflash)"]
 fn test_tiflash_massive_replica_available() {
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");

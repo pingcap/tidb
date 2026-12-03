@@ -995,22 +995,26 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   settable, TestKit::new_with_tiflash_context is createTiFlashContext;
   [ ] 4 the tests: 9 of 32 ported (TestTiFlashReplicaAvailable,
   TestSetPlacementRuleNormal, PartitionTable{Normal,Block}, Truncate/
-  FailTruncate/DropPartition, TruncateTable, Massive (ignored, below)).
+  FailTruncate/DropPartition, TruncateTable, Massive).
   Found and fixed on the way: Go DoDDLJobWrapper's `case <-e.ctx.Done()`
   (a statement waiting for its job returns context canceled when the DDL
   closes; Rust waited forever, hanging teardown).
-  OPEN BUG (duplicate schema version): under 16-way load about 1 in 16
-  TestTiFlashMassiveReplicaAvailable runs loses a CREATE TABLE -- the
-  session's create job and the poller's UpdateTiFlashReplicaStatus job
-  both log `mdl gets lock, update self version to owner` at the SAME
-  version (jobs 357 and 359 at 236), so one diff replaced the other and
-  the next statement answers 1146. Go serializes version generation with
-  schemaVersionManager (lockSchemaVersion before GenSchemaVersion, unlock
-  after the step commits); Rust has no port and generates the version in
-  the job txn (tidb-structure inc). Next: find why the two job txns both
-  commit the version key (conflict detection on this path, or a counter
-  read from a stale snapshot), port schemaVersionManager, then
-  un-ignore the test and stress it 16x.
+  Found and fixed: duplicate schema version (one CREATE TABLE lost in ~1
+  of 16 Massive runs under 16-way load). Instrumented commits showed job
+  271 BEGIN at a ts one tick past job 269's commit ts, yet read the old
+  SchemaVersionKey and committed the same version with no conflict:
+  unistore 1PC draws its commit ts from PD before its write lands (Go
+  unistore's prewriteMutations has the same window), and the DDL step ran
+  1PC because bootstrap_commit_protocol hard-coded store_is_tikv. Go
+  turns async commit / 1PC on only when config.Store is TiKV
+  (GlobalSystemVariableInitialValue); both Rust sites (the bootstrap
+  protocol and tidb-variable's initial value, which hard-coded the
+  opposite) now read config.Store and kerneltype. 48/48 Massive runs, 0
+  duplicate versions in 15,309 committed steps.
+  [ ] 5 port schemaVersionManager (Go ddl.go: lockSchemaVersion, then
+  GenSchemaVersion in its own RunInNewTxn, unlock after the step commits);
+  Rust still generates the version inside the job txn and relies on the
+  write conflict + step retry.
 - [x] R5-74 (2026-12-03) analyzeSamplingBuild{Before,After}ReleaseCollectorMemory
   with Go TestAnalyzeV2ReleaseColumnCollectorMemoryImmediately. Found: the
   Rust subBuildWorker charged nothing to the columns executor's tracker; Go

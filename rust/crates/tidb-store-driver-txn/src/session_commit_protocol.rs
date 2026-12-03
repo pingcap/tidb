@@ -380,12 +380,19 @@ impl From<CommitProtocol> for SessionTransactionOptions {
 
 /// Bootstrap permissions for low-level TiKV storage operations without a SQL
 /// session. SQL transaction activation must use its session variable snapshot.
+///
+/// The values a fresh session reads: Go `GlobalSystemVariableInitialValue`
+/// turns async commit and 1PC on only when `config.GetGlobalConfig().Store`
+/// is TiKV. A mock store (unistore) draws a 1PC commit ts from PD before its
+/// write lands, so a reader that starts in between misses the write and
+/// commits over it; Go never commits so there.
 #[must_use]
 pub fn bootstrap_commit_protocol() -> CommitProtocol {
     let environment = GlobalSysvarEnvironment {
-        store_is_tikv: true,
+        store_is_tikv: tidb_config::config_tree::config::get_global_config().store.0
+            == tidb_config::store::STORE_TYPE_TIKV,
         in_test: false,
-        next_gen: false,
+        next_gen: tidb_config_kerneltype::is_next_gen(),
     };
     CommitProtocol {
         async_commit: global_system_variable_initial_value(ENABLE_ASYNC_COMMIT, "OFF", environment)
@@ -442,12 +449,24 @@ mod tests {
     }
 
     /// A TiKV-backed node runs with both protocols on, and the registry default
-    /// alone would have said otherwise.
+    /// alone would have said otherwise; any other store runs with both off
+    /// (Go `GlobalSystemVariableInitialValue`).
     #[test]
     fn a_tikv_backed_node_enables_both_faster_commit_protocols() {
+        let restore = tidb_config::config_tree::config::restore_func();
+        tidb_config::config_tree::config::update_global(|config| {
+            config.store = tidb_config::store::StoreType(tidb_config::store::STORE_TYPE_TIKV.to_owned());
+        });
         let protocol = bootstrap_commit_protocol();
         assert!(protocol.async_commit);
         assert!(protocol.one_pc);
+        tidb_config::config_tree::config::update_global(|config| {
+            config.store = tidb_config::store::StoreType(tidb_config::store::STORE_TYPE_UNISTORE.to_owned());
+        });
+        let protocol = bootstrap_commit_protocol();
+        assert!(!protocol.async_commit);
+        assert!(!protocol.one_pc);
+        restore();
 
         let mock_store = GlobalSysvarEnvironment {
             store_is_tikv: false,
