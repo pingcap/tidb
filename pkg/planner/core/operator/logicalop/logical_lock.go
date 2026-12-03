@@ -153,6 +153,15 @@ func IsSelectForShareLockType(lockType ast.SelectLockType) bool {
 	return false
 }
 
+// IsNoopSelectForShareLock reports whether a lock clause of the given type acquires no locks
+// because it is a `for share` clause that is only accepted as a noop: without
+// `tidb_enable_shared_lock_promotion`, such a clause reaches execution only when
+// `tidb_enable_noop_functions` allows it. The decision is made per lock clause, so that a noop
+// `for share` in one query block does not disable the locks of another query block.
+func IsNoopSelectForShareLock(lockType ast.SelectLockType, sharedLockPromotion bool) bool {
+	return IsSelectForShareLockType(lockType) && !sharedLockPromotion
+}
+
 // IsSupportedSelectLockType checks if the lockType is supported to acquire pessimsitic locks if necessary.
 func IsSupportedSelectLockType(lockType ast.SelectLockType) bool {
 	return IsSelectForUpdateLockType(lockType) || IsSelectForShareLockType(lockType)

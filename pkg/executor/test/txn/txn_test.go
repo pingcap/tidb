@@ -800,3 +800,82 @@ func TestInnodbLockWaitTimeout(t *testing.T) {
 		tk.MustExec("commit")
 	}
 }
+
+// TestNoopForShareIsDecidedPerLockClause checks that a `for share` clause that is only a noop
+// (noop functions enabled, shared lock promotion disabled) acquires no locks by itself, and
+// does not disable the locks of a `for update` in another query block of the same statement.
+// See https://github.com/pingcap/tidb/issues/74111.
+func TestNoopForShareIsDecidedPerLockClause(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk2 := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk2.MustExec("use test")
+	tk.MustExec("create table t1 (id int primary key, v int)")
+	tk.MustExec("create table t2 (id int primary key, v int)")
+	tk.MustExec("insert into t1 values (1, 1), (2, 2), (3, 3)")
+	tk.MustExec("insert into t2 values (1, 1), (2, 2), (3, 3)")
+
+	// isLocked reports whether another session is blocked from locking the row id = 1.
+	isLocked := func(table string) bool {
+		tk2.MustExec("begin pessimistic")
+		defer tk2.MustExec("rollback")
+		err := tk2.ExecToErr("select * from " + table + " where id = 1 for update nowait")
+		if err == nil {
+			return false
+		}
+		require.ErrorContains(t, err, "NOWAIT is set")
+		return true
+	}
+
+	cases := []struct {
+		sql string
+		// hasForUpdate: the statement has a `for update` clause on t1.
+		hasForUpdate bool
+		// forShareTable is the table read by the `for share` clause.
+		forShareTable string
+	}{
+		{"select id from t1 where id in (select id from t2 for share) for update", true, "t2"},
+		{"select id from t1 where id in (select id from t2 for share nowait) for update", true, "t2"},
+		{"select id from t1 where id in (select id from t2 lock in share mode) for update", true, "t2"},
+		{"select id from t1 where id = (select id from t2 where id = 1 for share) for update", true, "t2"},
+		// A noop `for share` alone: point get, batch point get and table scan.
+		{"select id from t1 where id = 1 for share", false, "t1"},
+		{"select id from t1 where id in (1, 2) for share nowait", false, "t1"},
+		{"select id from t1 where v < 100 lock in share mode", false, "t1"},
+	}
+	for _, promotion := range []bool{false, true} {
+		tk.MustExec(fmt.Sprintf("set @@tidb_enable_shared_lock_promotion = %v", promotion))
+		for _, noopMode := range []string{"ON", "WARN"} {
+			tk.MustExec("set @@tidb_enable_noop_functions = " + noopMode)
+			for _, tc := range cases {
+				tk.MustExec("prepare st from '" + tc.sql + "'")
+				// The prepared statement runs twice to cover both a plan cache miss and a hit.
+				for _, run := range []string{tc.sql, "execute st", "execute st"} {
+					comment := fmt.Sprintf("promotion: %v, noop: %s, sql: %s, run: %s", promotion, noopMode, tc.sql, run)
+					tk.MustExec("begin pessimistic")
+					tk.MustQuery(run)
+					if run == tc.sql {
+						// The noop is reported only in WARN mode.
+						warnings := tk.MustQuery("show warnings").Rows()
+						if noopMode == "WARN" && !promotion {
+							require.Len(t, warnings, 1, comment)
+							require.Contains(t, warnings[0][2], "LOCK IN SHARE MODE has only noop implementation", comment)
+						} else {
+							require.Empty(t, warnings, comment)
+						}
+					}
+					locked := map[string]bool{"t1": isLocked("t1"), "t2": isLocked("t2")}
+					tk.MustExec("rollback")
+
+					expected := map[string]bool{"t1": tc.hasForUpdate, "t2": false}
+					if promotion {
+						// With shared lock promotion `for share` executes as `for update`.
+						expected[tc.forShareTable] = true
+					}
+					require.Equal(t, expected, locked, comment)
+				}
+			}
+		}
+	}
+}

@@ -588,11 +588,6 @@ type StatementContext struct {
 	// RelatedTableIDs stores the IDs of tables used in statement.
 	RelatedTableIDs map[int64]struct{}
 
-	// ForShareLockEnabledByNoop indicates whether the current statement contains `for share` clause
-	// and the `for share` execution is enabled by `tidb_enable_noop_functions`, no locks should be
-	// acquired in this case.
-	ForShareLockEnabledByNoop bool
-
 	// IgnoreCalcFoundRows indicates that SQL_CALC_FOUND_ROWS is ignored for this
 	// statement because its shape has no native count plan and
 	// tidb_enable_noop_functions is ON or WARN.

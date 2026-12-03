@@ -1768,18 +1768,11 @@ func (p *preprocessor) checkConstraintGrammar(stmt *ast.Constraint) {
 func (p *preprocessor) checkSelectNoopFuncs(stmt *ast.SelectStmt) {
 	noopFuncsMode := p.sctx.GetSessionVars().NoopFuncsMode
 	if noopFuncsMode == variable.OnInt {
-		// Set `ForShareLockEnabledByNoop` properly before returning.
-		// When `tidb_enable_shared_lock_promotion` is enabled, the `for share` statements would be
-		// executed as `for update` statements despite setting of noop functions.
-		if stmt.LockInfo != nil && (stmt.LockInfo.LockType == ast.SelectLockForShare ||
-			stmt.LockInfo.LockType == ast.SelectLockForShareNoWait) &&
-			!p.sctx.GetSessionVars().SharedLockPromotion {
-			p.sctx.GetSessionVars().StmtCtx.ForShareLockEnabledByNoop = true
-		}
 		return
 	}
 	// When `tidb_enable_shared_lock_promotion` is enabled, the `for share` statements would be
-	// executed as `for update` statements.
+	// executed as `for update` statements. Otherwise the clause is a noop: the lock builders
+	// skip it per lock clause, see `logicalop.IsNoopSelectForShareLock`.
 	if stmt.LockInfo != nil && (stmt.LockInfo.LockType == ast.SelectLockForShare ||
 		stmt.LockInfo.LockType == ast.SelectLockForShareNoWait) &&
 		!p.sctx.GetSessionVars().SharedLockPromotion {
@@ -1790,7 +1783,6 @@ func (p *preprocessor) checkSelectNoopFuncs(stmt *ast.SelectStmt) {
 		}
 		// NoopFuncsMode is Warn, append an error
 		p.sctx.GetSessionVars().StmtCtx.AppendWarning(err)
-		p.sctx.GetSessionVars().StmtCtx.ForShareLockEnabledByNoop = true
 	}
 }
 
