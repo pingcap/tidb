@@ -124,7 +124,7 @@ func (m *pdManager) DeleteAffinityGroups(ctx context.Context, ids []string) erro
 		err := m.Client.BatchDeleteAffinityGroups(ctx, ids[i:end], true)
 		// PD ignores missing group IDs for a forced batch delete. Older PD
 		// versions without the affinity endpoint return unsupported status codes.
-		if IsUnsupportedError(err) {
+		if isUnsupportedError(err) {
 			return nil
 		}
 		if err != nil && !isPDGroupNotFound(err) {
@@ -190,8 +190,8 @@ func (m *pdManager) GetAffinityGroups(ctx context.Context, ids []string) (map[st
 // GetAffinityGroupsByPrefix gets the affinity groups whose IDs start with prefix from PD.
 func (m *pdManager) GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
 	groups, err := m.Client.GetAffinityGroupsByPrefix(ctx, prefix)
-	if IsUnsupportedError(err) {
-		return make(map[string]*pdhttp.AffinityGroupState), nil
+	if isUnsupportedError(err) {
+		return nil, errors.Annotate(ErrAffinityNotSupported, err.Error())
 	}
 	return groups, err
 }

@@ -40,6 +40,8 @@ var (
 var (
 	// ErrGroupNotFound means that PD has no affinity group with a requested ID.
 	ErrGroupNotFound = errors.New("affinity group not found in PD")
+	// ErrAffinityNotSupported means that PD has no HTTP API for affinity groups.
+	ErrAffinityNotSupported = errors.New("PD does not support affinity groups")
 	// ErrPolicyNotSupported means that PD has no API to set the balance policy of affinity groups.
 	ErrPolicyNotSupported = errors.New("PD does not support the balance policy of affinity groups")
 )
@@ -195,7 +197,8 @@ func GetGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGr
 
 // GetGroupsByPrefix gets the affinity groups in PD whose IDs start with prefix.
 // PD versions without prefix filtering return all groups, so callers must
-// still filter the result.
+// still filter the result. It returns ErrAffinityNotSupported when PD lacks the
+// affinity HTTP API.
 func GetGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
 	if manager == nil {
 		return make(map[string]*pdhttp.AffinityGroupState), nil
@@ -203,12 +206,12 @@ func GetGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.A
 	return manager.GetAffinityGroupsByPrefix(ctx, prefix)
 }
 
-// IsUnsupportedError reports whether err carries a PD HTTP response status
+// isUnsupportedError reports whether err carries a PD HTTP response status
 // showing that PD does not support the affinity group HTTP API (404/405/501 on
 // an older PD). Errors without a response status, such as network, timeout, or
 // proxy CONNECT failures, return false because PD may not have received the
 // request. Transient 5xx errors also return false.
-func IsUnsupportedError(err error) bool {
+func isUnsupportedError(err error) bool {
 	if isPDGroupNotFound(err) {
 		return false
 	}

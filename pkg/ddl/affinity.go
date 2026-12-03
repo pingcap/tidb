@@ -352,6 +352,17 @@ func setAffinityPolicyInPD(jobCtx *jobContext, tblInfo *model.TableInfo, groupID
 	}
 }
 func deleteTableAffinityGroupsWithTimeout(jobCtx *jobContext, tblInfo *model.TableInfo, partitionDefs []model.PartitionDefinition) error {
+	groups, err := buildAffinityGroupDefinitions(jobCtx.store.GetCodec(), tblInfo, partitionDefs)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	return deleteAffinityGroupIDsWithTimeout(jobCtx, collectAffinityGroupIDs(groups))
+}
+
+func deleteAffinityGroupIDsWithTimeout(jobCtx *jobContext, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
 	// Rollback and post-commit cleanup can run after the step context is canceled.
 	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
 	defer cancel()
@@ -360,11 +371,7 @@ func deleteTableAffinityGroupsWithTimeout(jobCtx *jobContext, tblInfo *model.Tab
 		return errors.Trace(err)
 	}
 	defer jobCtx.affinityPDGate.unlock()
-	groups, err := buildAffinityGroupDefinitions(jobCtx.store.GetCodec(), tblInfo, partitionDefs)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	return affinity.DeleteGroupsWithRetry(ctx, collectAffinityGroupIDs(groups))
+	return affinity.DeleteGroupsWithRetry(ctx, ids)
 }
 
 // partitionDefinitionsFromIDs returns an explicit list even when ids is empty.
@@ -492,6 +499,9 @@ func resolveDropSchemaAffinityGroupIDs(
 ) ([]string, error) {
 	pdGroups, err := affinity.GetGroupsByPrefix(ctx, affinityGroupIDPrefix(codec))
 	if err != nil {
+		if errors.ErrorEqual(err, affinity.ErrAffinityNotSupported) {
+			return nil, nil
+		}
 		return nil, errors.Trace(err)
 	}
 	if len(pdGroups) == 0 {

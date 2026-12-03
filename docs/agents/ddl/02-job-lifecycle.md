@@ -98,8 +98,9 @@ Affinity groups follow two rules:
   the groups for GC so `RECOVER` and `FLASHBACK` retain the groups and their
   PD balance policies; if an older GC leader consumes `mysql.gc_delete_range`
   rows first (for example after handover to an older DDL owner, an unknown
-  topology, or a timed-out fallback cleanup), unused retired groups may remain
-  in PD.
+  topology, or a timed-out fallback cleanup), any unused retired groups left
+  behind in PD (as well as active groups missing in PD) are later reconciled by
+  the DDL owner's background affinity reconciler (`pkg/ddl/affinity_reconcile.go`).
 - When a CREATE TABLE, materialized view shadow creation, batch create,
   TRUNCATE TABLE, TRUNCATE PARTITION, or ALTER TABLE ... AFFINITY job ends
   cancelled, `deleteAffinityGroupsOfCancelledJob` runs before cancellation commits. It

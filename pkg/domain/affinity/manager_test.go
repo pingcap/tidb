@@ -534,8 +534,8 @@ func TestGetAffinityGroupsByPrefixPDManager(t *testing.T) {
 	for _, code := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented} {
 		client.On("GetAffinityGroupsByPrefix", mock.Anything, "_tidb_").Return(nil, pdStatusErr(code)).Once()
 		got, err = mgr.GetAffinityGroupsByPrefix(ctx, "_tidb_")
-		require.NoError(t, err)
-		require.Empty(t, got)
+		require.ErrorIs(t, err, ErrAffinityNotSupported)
+		require.Nil(t, got)
 	}
 
 	transientErr := pdStatusErr(http.StatusServiceUnavailable)

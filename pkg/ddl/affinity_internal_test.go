@@ -16,7 +16,6 @@ package ddl
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -141,6 +140,26 @@ func TestAffinityDeleteWithTimeoutContext(t *testing.T) {
 		require.True(t, cli.hasDeadline)
 		require.GreaterOrEqual(t, cli.deadline.Sub(start), affinityCleanupTimeout+80*time.Millisecond,
 			"DeleteGroupsWithRetry must receive a fresh cleanup deadline after topology lookup returns")
+	})
+
+	t.Run("delete_ids_with_timeout_acquires_pd_gate", func(t *testing.T) {
+		cli := &contextAffinityPDClient{}
+		affinity.InitManager(cli)
+		t.Cleanup(func() { affinity.InitManager(nil) })
+
+		gate := newAffinityPDGate()
+		require.NoError(t, gate.lock(context.Background()))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := deleteAffinityGroupIDsWithTimeout(&jobContext{ctx: ctx, affinityPDGate: gate}, []string{"_tidb_t_10"})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, cli.calls)
+
+		gate.unlock()
+		require.NoError(t, deleteAffinityGroupIDsWithTimeout(&jobContext{ctx: context.Background(), affinityPDGate: gate}, []string{"_tidb_t_10"}))
+		require.Equal(t, 1, cli.calls)
+		require.True(t, cli.hasDeadline)
 	})
 }
 
@@ -303,141 +322,74 @@ func TestCheckGCAffinityTopology(t *testing.T) {
 	require.Equal(t, gcAffinityTopologyAllSupported, topo)
 }
 
-func TestCollectInFlightJobProtection(t *testing.T) {
-	t.Run("flashback skips round", func(t *testing.T) {
+func TestAffinityApplyInFlightJobRow(t *testing.T) {
+	t.Run("flashback cluster skips entire round", func(t *testing.T) {
 		prot := newInFlightAffinityProtection()
-		err := collectInFlightJobProtection(&model.Job{Type: model.ActionFlashbackCluster}, prot)
-		require.NoError(t, err)
+		require.NoError(t, applyInFlightJobRow(model.ActionFlashbackCluster, "0", "0", prot))
 		require.True(t, prot.skipRound)
 	})
 
-	t.Run("create table and batch create tables", func(t *testing.T) {
-		j1 := &model.Job{Version: model.JobVersion2, Type: model.ActionCreateTable, TableID: 100}
-		j1.FillArgs(&model.CreateTableArgs{
-			TableInfo: &model.TableInfo{
-				ID: 100,
-				Partition: &model.PartitionInfo{
-					Definitions: []model.PartitionDefinition{{ID: 101}, {ID: 102}},
-				},
-			},
-		})
-		j2 := &model.Job{Version: model.JobVersion2, Type: model.ActionCreateTables}
-		j2.FillArgs(&model.BatchCreateTableArgs{
-			Tables: []*model.CreateTableArgs{
-				{TableInfo: &model.TableInfo{ID: 200}},
-				{TableInfo: &model.TableInfo{ID: 201, Partition: &model.PartitionInfo{Definitions: []model.PartitionDefinition{{ID: 202}}}}},
-			},
-		})
+	t.Run("comma-separated table_ids protect all objects and suppress repair", func(t *testing.T) {
 		prot := newInFlightAffinityProtection()
-		require.NoError(t, collectInFlightJobProtection(j1, prot))
-		require.NoError(t, collectInFlightJobProtection(j2, prot))
-		for _, id := range []int64{100, 101, 102, 200, 201, 202} {
-			require.Contains(t, prot.protectedTableIDs, id)
-		}
-	})
-
-	t.Run("truncate table and partition", func(t *testing.T) {
-		j1 := &model.Job{Version: model.JobVersion2, Type: model.ActionTruncateTable, TableID: 300}
-		j1.FillArgs(&model.TruncateTableArgs{
-			NewTableID:      301,
-			NewPartitionIDs: []int64{302, 303},
-			OldPartitionIDs: []int64{304, 305},
-		})
-		prot := newInFlightAffinityProtection()
-		require.NoError(t, collectInFlightJobProtection(j1, prot))
-		for _, id := range []int64{300, 301, 302, 303, 304, 305} {
-			require.Contains(t, prot.protectedTableIDs, id)
-		}
-		require.Contains(t, prot.mutatingTableIDs, int64(300))
-		require.Contains(t, prot.mutatingTableIDs, int64(301))
-	})
-
-	t.Run("alter table affinity protects and suppresses repair", func(t *testing.T) {
-		j := &model.Job{Version: model.JobVersion2, Type: model.ActionAlterTableAffinity, TableID: 400}
-		prot := newInFlightAffinityProtection()
-		require.NoError(t, collectInFlightJobProtection(j, prot))
-		require.Contains(t, prot.protectedTableIDs, int64(400))
-		require.Contains(t, prot.mutatingTableIDs, int64(400))
-	})
-
-	t.Run("recover table and schema", func(t *testing.T) {
-		j1 := &model.Job{Version: model.JobVersion2, Type: model.ActionRecoverTable, TableID: 500}
-		j1.FillArgs(&model.RecoverArgs{
-			RecoverInfo: &model.RecoverSchemaInfo{
-				RecoverTableInfos: []*model.RecoverTableInfo{
-					{TableInfo: &model.TableInfo{ID: 500, Partition: &model.PartitionInfo{Definitions: []model.PartitionDefinition{{ID: 501}}}}},
-				},
-			},
-		})
-		prot := newInFlightAffinityProtection()
-		require.NoError(t, collectInFlightJobProtection(j1, prot))
-		require.Contains(t, prot.protectedTableIDs, int64(500))
-		require.Contains(t, prot.protectedTableIDs, int64(501))
+		require.NoError(t, applyInFlightJobRow(model.ActionTruncateTable, "10", "300,301", prot))
+		require.False(t, prot.skipRound)
 		require.False(t, prot.skipDeletion)
-
-		j2 := &model.Job{Version: model.JobVersion2, Type: model.ActionRecoverSchema, SchemaID: 50}
-		j2.FillArgs(&model.RecoverArgs{
-			RecoverInfo: &model.RecoverSchemaInfo{LoadTablesOnExecute: true},
-		})
-		prot2 := newInFlightAffinityProtection()
-		require.NoError(t, collectInFlightJobProtection(j2, prot2))
-		require.True(t, prot2.skipDeletion)
+		require.Contains(t, prot.activeTableIDs, int64(300))
+		require.Contains(t, prot.activeTableIDs, int64(301))
+		require.True(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 10, tableID: 300}))
+		require.True(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 10, tableID: 301}))
+		require.False(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 10, tableID: 302}))
 	})
 
-	t.Run("drop schema unfinished vs finished", func(t *testing.T) {
-		jRunning := &model.Job{Version: model.JobVersion2, Type: model.ActionDropSchema, SchemaID: 60, State: model.JobStateRunning}
-		prot := newInFlightAffinityProtection()
-		require.NoError(t, collectInFlightJobProtection(jRunning, prot))
-		require.Contains(t, prot.mutatingSchemaIDs, int64(60))
-		require.True(t, prot.skipDeletion)
-
-		jDone := &model.Job{Version: model.JobVersion2, Type: model.ActionDropSchema, SchemaID: 60, State: model.JobStateDone}
-		jDone.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: []int64{601, 602}})
-		protDone := newInFlightAffinityProtection()
-		require.NoError(t, collectInFlightJobProtection(jDone, protDone))
-		require.Contains(t, protDone.mutatingSchemaIDs, int64(60))
-		require.Contains(t, protDone.protectedTableIDs, int64(601))
-		require.Contains(t, protDone.protectedTableIDs, int64(602))
-		require.False(t, protDone.skipDeletion)
-	})
-
-	t.Run("multi schema change recurses into subjobs", func(t *testing.T) {
-		parent := &model.Job{
-			Version: model.JobVersion2,
-			Type:    model.ActionMultiSchemaChange,
-			TableID: 700,
-			MultiSchemaInfo: &model.MultiSchemaInfo{
-				SubJobs: []*model.SubJob{
-					{Type: model.ActionAlterTableAffinity},
-				},
-			},
+	t.Run("zero or empty table_ids skip deletion and mark schema mutating", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			tp        model.ActionType
+			schemaIDs string
+			tableIDs  string
+		}{
+			{name: "drop_schema_zero", tp: model.ActionDropSchema, schemaIDs: "60", tableIDs: "0"},
+			{name: "create_tables_empty", tp: model.ActionCreateTables, schemaIDs: "60,61", tableIDs: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prot := newInFlightAffinityProtection()
+				require.NoError(t, applyInFlightJobRow(tc.tp, tc.schemaIDs, tc.tableIDs, prot))
+				require.True(t, prot.skipDeletion)
+				require.Contains(t, prot.mutatingSchemaIDs, int64(60))
+				require.True(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 60, tableID: 999}))
+			})
 		}
-		prot := newInFlightAffinityProtection()
-		require.NoError(t, collectInFlightJobProtection(parent, prot))
-		require.Contains(t, prot.protectedTableIDs, int64(700))
-		require.Contains(t, prot.mutatingTableIDs, int64(700))
 	})
 
-	t.Run("corrupted args returns error fail-closed", func(t *testing.T) {
-		bad := &model.Job{
-			Version: model.JobVersion2,
-			Type:    model.ActionCreateTable,
-			RawArgs: json.RawMessage(`{invalid-json`),
+	t.Run("partitioning reorg actions skip deletion even with positive table_ids", func(t *testing.T) {
+		for _, tp := range []model.ActionType{model.ActionAlterTablePartitioning, model.ActionRemovePartitioning} {
+			prot := newInFlightAffinityProtection()
+			require.NoError(t, applyInFlightJobRow(tp, "70", "700", prot))
+			require.True(t, prot.skipDeletion)
+			require.Contains(t, prot.activeTableIDs, int64(700))
+			require.Contains(t, prot.mutatingSchemaIDs, int64(70))
 		}
-		prot := newInFlightAffinityProtection()
-		require.Error(t, collectInFlightJobProtection(bad, prot))
+	})
+
+	t.Run("malformed schema_ids or table_ids fails closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			schemaIDs string
+			tableIDs  string
+		}{
+			{schemaIDs: "1", tableIDs: "abc"},
+			{schemaIDs: "1", tableIDs: "100,"},
+			{schemaIDs: "bad", tableIDs: "100"},
+		} {
+			prot := newInFlightAffinityProtection()
+			require.Error(t, applyInFlightJobRow(model.ActionCreateTable, tc.schemaIDs, tc.tableIDs, prot))
+		}
 	})
 }
 
 // AffinityReconcilerConfigForTest configures an affinityReconciler in tests.
 type AffinityReconcilerConfigForTest struct {
-	GracePeriod       *time.Duration
-	BatchSize         *int
-	Now               func() time.Time
-	SchemaLoader      SchemaLoader
-	ClearSchemaLoader bool
-	Codec             tikv.Codec
-	IsOwner           func() bool
+	Codec   tikv.Codec
+	IsOwner func() bool
 }
 
 // ConfigureAffinityReconcilerForTest mutates test settings on d's affinityReconciler
@@ -445,27 +397,9 @@ type AffinityReconcilerConfigForTest struct {
 func ConfigureAffinityReconcilerForTest(d DDL, cfg AffinityReconcilerConfigForTest) func() {
 	dd := d.(*ddl)
 	r := dd.affinityReconciler
-	origGrace := r.gracePeriod
-	origBatch := r.batchSize
-	origNow := r.now
-	origLoader := r.schemaLoader
 	origStore := r.store
 	origIsOwner := r.isOwner
 
-	if cfg.GracePeriod != nil {
-		r.gracePeriod = *cfg.GracePeriod
-	}
-	if cfg.BatchSize != nil {
-		r.batchSize = *cfg.BatchSize
-	}
-	if cfg.Now != nil {
-		r.now = cfg.Now
-	}
-	if cfg.ClearSchemaLoader {
-		r.schemaLoader = nil
-	} else if cfg.SchemaLoader != nil {
-		r.schemaLoader = cfg.SchemaLoader
-	}
 	if cfg.Codec != nil {
 		r.store = &mockStoreWithCodec{Storage: r.store, codec: cfg.Codec}
 	}
@@ -474,10 +408,6 @@ func ConfigureAffinityReconcilerForTest(d DDL, cfg AffinityReconcilerConfigForTe
 	}
 
 	return func() {
-		r.gracePeriod = origGrace
-		r.batchSize = origBatch
-		r.now = origNow
-		r.schemaLoader = origLoader
 		r.store = origStore
 		r.isOwner = origIsOwner
 	}
@@ -501,12 +431,4 @@ func RunAffinityReconcileTickWithClosedPoolForTest(ctx context.Context, d DDL) {
 // ClearAffinityReconcilerForTest clears suspect orphans (simulating owner retirement).
 func ClearAffinityReconcilerForTest(d DDL) {
 	d.(*ddl).affinityReconciler.clear()
-}
-
-// AffinityReconcilerSuspectCountForTest returns the current suspect orphan count.
-func AffinityReconcilerSuspectCountForTest(d DDL) int {
-	r := d.(*ddl).affinityReconciler
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.suspectOrphans)
 }

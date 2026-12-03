@@ -17,8 +17,8 @@ package ddl_test
 import (
 	"context"
 	"encoding/hex"
-	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/tablecodec"
@@ -48,7 +49,9 @@ type reconcilePDClient struct {
 	mu              sync.Mutex
 	groups          map[string]*pdhttp.AffinityGroupState
 	getAllErr       error
+	getAllCalls     int
 	createErr       error
+	createCalls     [][]string
 	deleteErr       error
 	deleteErrOnceOn string
 	deleteBatches   [][]string
@@ -63,15 +66,14 @@ func newReconcilePDClient() *reconcilePDClient {
 	}
 }
 
-func (c *reconcilePDClient) seedGroup(id string, createTS uint64) {
+func (c *reconcilePDClient) seedGroup(ids ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.groups[id] = &pdhttp.AffinityGroupState{
-		AffinityGroup: pdhttp.AffinityGroup{
-			ID:              id,
-			CreateTimestamp: createTS,
-		},
-		RangeCount: 1,
+	for _, id := range ids {
+		c.groups[id] = &pdhttp.AffinityGroupState{
+			AffinityGroup: pdhttp.AffinityGroup{ID: id},
+			RangeCount:    1,
+		}
 	}
 }
 
@@ -82,10 +84,21 @@ func (c *reconcilePDClient) hasGroup(id string) bool {
 	return ok
 }
 
-func (c *reconcilePDClient) deleteGroupDirect(id string) {
+func (c *reconcilePDClient) groupPolicy(id string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.groups, id)
+	if st, ok := c.groups[id]; ok {
+		return st.BalancePolicy
+	}
+	return ""
+}
+
+func (c *reconcilePDClient) deleteGroupDirect(ids ...string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, id := range ids {
+		delete(c.groups, id)
+	}
 }
 
 func (c *reconcilePDClient) CreateAffinityGroups(_ context.Context, groups map[string][]pdhttp.AffinityGroupKeyRange, _ ...pdhttp.CreateAffinityGroupsOption) (map[string]*pdhttp.AffinityGroupState, error) {
@@ -103,21 +116,18 @@ func (c *reconcilePDClient) CreateAffinityGroups(_ context.Context, groups map[s
 	}
 
 	c.mu.Lock()
+	c.createCalls = append(c.createCalls, slices.Clone(ids))
 	if c.createErr != nil {
 		err := c.createErr
 		c.mu.Unlock()
 		return nil, err
 	}
-	now := uint64(time.Now().Unix())
 	res := make(map[string]*pdhttp.AffinityGroupState, len(groups))
 	for id, ranges := range groups {
 		if _, exists := c.groups[id]; !exists {
 			c.groups[id] = &pdhttp.AffinityGroupState{
-				AffinityGroup: pdhttp.AffinityGroup{
-					ID:              id,
-					CreateTimestamp: now,
-				},
-				RangeCount: len(ranges),
+				AffinityGroup: pdhttp.AffinityGroup{ID: id},
+				RangeCount:    len(ranges),
 			}
 		}
 		res[id] = c.groups[id]
@@ -189,6 +199,7 @@ func (c *reconcilePDClient) UpdateAffinityGroupPolicies(_ context.Context, ids [
 func (c *reconcilePDClient) GetAffinityGroupsByPrefix(_ context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.getAllCalls++
 	if c.getAllErr != nil {
 		return nil, c.getAllErr
 	}
@@ -203,20 +214,10 @@ func (c *reconcilePDClient) GetAffinityGroupsByPrefix(_ context.Context, prefix 
 	return res, nil
 }
 
-type mockReloadErrLoader struct {
-	err error
-}
-
-func (m mockReloadErrLoader) Reload() error {
-	return m.err
-}
-
-func insertFakeDDLJob(t *testing.T, tk *testkit.TestKit, job *model.Job) {
+func insertFakeDDLJobRow(t *testing.T, tk *testkit.TestKit, jobID int64, jobType model.ActionType, schemaIDs, tableIDs string) {
 	t.Helper()
-	raw, err := job.Encode(true)
-	require.NoError(t, err)
-	tk.MustExec("insert into mysql.tidb_ddl_job (job_id, reorg, schema_ids, table_ids, job_meta, type, processing) values (?, 0, ?, ?, ?, ?, 0)",
-		job.ID, fmt.Sprint(job.SchemaID), fmt.Sprint(job.TableID), raw, int(job.Type))
+	tk.MustExec("insert into mysql.tidb_ddl_job (job_id, reorg, schema_ids, table_ids, job_meta, type, processing) values (?, 0, ?, ?, '', ?, 0)",
+		jobID, schemaIDs, tableIDs, int(jobType))
 }
 
 func deleteFakeDDLJob(t *testing.T, tk *testkit.TestKit, jobID int64) {
@@ -224,7 +225,7 @@ func deleteFakeDDLJob(t *testing.T, tk *testkit.TestKit, jobID int64) {
 	tk.MustExec("delete from mysql.tidb_ddl_job where job_id = ?", jobID)
 }
 
-func setupReconcileTest(t *testing.T, zeroGrace bool) (kv.Storage, *domain.Domain, *testkit.TestKit, *reconcilePDClient) {
+func setupReconcileTest(t *testing.T) (kv.Storage, *domain.Domain, *testkit.TestKit, *reconcilePDClient) {
 	t.Helper()
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	cli := newReconcilePDClient()
@@ -233,18 +234,11 @@ func setupReconcileTest(t *testing.T, zeroGrace bool) (kv.Storage, *domain.Domai
 
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
-	if zeroGrace {
-		z := time.Duration(0)
-		restore := ddl.ConfigureAffinityReconcilerForTest(dom.DDL(), ddl.AffinityReconcilerConfigForTest{
-			GracePeriod: &z,
-		})
-		t.Cleanup(restore)
-	}
 	return store, dom, tk, cli
 }
 
 func TestAffinityReconcileRepairAndUnsupportedPD(t *testing.T) {
-	store, dom, tk, cli := setupReconcileTest(t, false)
+	store, dom, tk, cli := setupReconcileTest(t)
 	tk.MustExec("create table t1(a int) affinity='table'")
 	tk.MustExec("create table tp1(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
 
@@ -259,8 +253,7 @@ func TestAffinityReconcileRepairAndUnsupportedPD(t *testing.T) {
 	p1Group := ddl.GetPartitionAffinityGroupID(codec, tp1.Meta().ID, tp1.Meta().Partition.Definitions[1].ID)
 
 	// Simulate PD losing groups; reconcile must recreate them.
-	cli.deleteGroupDirect(t1Group)
-	cli.deleteGroupDirect(p0Group)
+	cli.deleteGroupDirect(t1Group, p0Group)
 	require.False(t, cli.hasGroup(t1Group))
 	require.False(t, cli.hasGroup(p0Group))
 	require.True(t, cli.hasGroup(p1Group))
@@ -270,92 +263,75 @@ func TestAffinityReconcileRepairAndUnsupportedPD(t *testing.T) {
 	require.True(t, cli.hasGroup(p0Group))
 	require.True(t, cli.hasGroup(p1Group))
 
-	// Old PD returning 404 unsupported must be silently skipped without error.
+	// Old PD returning 404 unsupported must short-circuit at T1 after 1 PD RPC
+	// with 0 CreateAffinityGroups calls and 0 tidb_ddl_job queries.
 	cli.mu.Lock()
 	cli.getAllErr = fmt.Errorf("request pd http api failed with status: '404 Not Found', body: '404 page not found'")
+	cli.getAllCalls = 0
+	cli.createCalls = nil
 	cli.mu.Unlock()
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockAffinityReconcileGetDDLJobsErr", "return(true)")
+	defer testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/mockAffinityReconcileGetDDLJobsErr")
+
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	cli.mu.Lock()
+	require.Equal(t, 1, cli.getAllCalls)
+	require.Empty(t, cli.createCalls)
+	cli.mu.Unlock()
 }
 
-func TestAffinityReconcileTwoRoundGracePeriodOwnerSwitchAndBatching(t *testing.T) {
-	store, dom, tk, cli := setupReconcileTest(t, false)
+func TestAffinityReconcileTwoRoundOwnerSwitchAndDeleteBatching(t *testing.T) {
+	store, dom, tk, cli := setupReconcileTest(t)
 	codec := store.GetCodec()
 
-	baseNow := time.Unix(1_700_000_000, 0)
-	curNow := baseNow
-	grace := 5 * time.Minute
-	batchSize := 2
-	restore := ddl.ConfigureAffinityReconcilerForTest(dom.DDL(), ddl.AffinityReconcilerConfigForTest{
-		GracePeriod: &grace,
-		BatchSize:   &batchSize,
-		Now:         func() time.Time { return curNow },
-	})
-	t.Cleanup(restore)
-
-	// Seed 3 old orphans + 1 fresh orphan (within grace period).
-	oldOrphans := []string{
-		ddl.GetTableAffinityGroupID(codec, 900001),
-		ddl.GetTableAffinityGroupID(codec, 900002),
-		ddl.GetTableAffinityGroupID(codec, 900003),
+	orphans := make([]string, 105)
+	for i := range orphans {
+		orphans[i] = ddl.GetTableAffinityGroupID(codec, int64(900001+i))
 	}
-	for _, id := range oldOrphans {
-		cli.seedGroup(id, uint64(baseNow.Add(-10*time.Minute).Unix()))
-	}
-	freshOrphan := ddl.GetTableAffinityGroupID(codec, 900004)
-	cli.seedGroup(freshOrphan, uint64(baseNow.Add(-1*time.Minute).Unix()))
+	slices.Sort(orphans)
+	cli.seedGroup(orphans...)
 
-	// Round 1: old orphans recorded as suspect, none deleted yet.
+	// Round 1: orphans are recorded as suspect, none deleted yet.
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.Equal(t, 3, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
-	for _, id := range oldOrphans {
-		require.True(t, cli.hasGroup(id))
-	}
-	require.True(t, cli.hasGroup(freshOrphan))
+	require.True(t, cli.hasGroup(orphans[0]))
+	require.True(t, cli.hasGroup(orphans[104]))
 
 	// Owner retirement clears suspectOrphans, so the next round is treated as Round 1 again.
 	ddl.ClearAffinityReconcilerForTest(dom.DDL())
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.Equal(t, 3, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
-	for _, id := range oldOrphans {
-		require.True(t, cli.hasGroup(id))
-	}
+	require.True(t, cli.hasGroup(orphans[0]))
+	require.True(t, cli.hasGroup(orphans[104]))
 
-	// Round 2 with batch failure on the first batch (size 2): batch 1 stays in suspectOrphans, batch 2 succeeds.
+	// Round 2 chunks into [100, 5]; fail chunk 2 after chunk 1 succeeds.
 	cli.mu.Lock()
-	cli.deleteErrOnceOn = oldOrphans[0]
+	cli.deleteErrOnceOn = orphans[100]
+	cli.deleteBatches = nil
 	cli.mu.Unlock()
 	err := ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session())
 	require.Error(t, err)
 	cli.mu.Lock()
-	require.Equal(t, [][]string{{oldOrphans[0], oldOrphans[1]}, {oldOrphans[2]}}, cli.deleteBatches)
+	require.Len(t, cli.deleteBatches, 2)
+	require.Len(t, cli.deleteBatches[0], 100)
+	require.Equal(t, orphans[100:], cli.deleteBatches[1])
+	cli.deleteBatches = nil
 	cli.mu.Unlock()
-	require.True(t, cli.hasGroup(oldOrphans[0]))
-	require.True(t, cli.hasGroup(oldOrphans[1]))
-	require.False(t, cli.hasGroup(oldOrphans[2]))
-	require.Equal(t, 2, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
-	require.True(t, cli.hasGroup(freshOrphan))
+	require.False(t, cli.hasGroup(orphans[0]))
+	require.False(t, cli.hasGroup(orphans[99]))
+	require.True(t, cli.hasGroup(orphans[100]))
+	require.True(t, cli.hasGroup(orphans[104]))
 
-	// Round 3: failed batch retries immediately and succeeds.
+	// Round 3: failed chunk stayed in suspectOrphans and succeeds on the next pass.
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.False(t, cli.hasGroup(oldOrphans[0]))
-	require.False(t, cli.hasGroup(oldOrphans[1]))
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
-	// Fresh orphan is still protected by grace period.
-	require.True(t, cli.hasGroup(freshOrphan))
-
-	// Advance clock past grace period: takes 2 consecutive rounds to delete freshOrphan.
-	curNow = baseNow.Add(6 * time.Minute)
-	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.True(t, cli.hasGroup(freshOrphan))
-	require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
-	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.False(t, cli.hasGroup(freshOrphan))
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
+	cli.mu.Lock()
+	require.Equal(t, [][]string{orphans[100:]}, cli.deleteBatches)
+	cli.mu.Unlock()
+	for _, id := range orphans {
+		require.False(t, cli.hasGroup(id))
+	}
 }
 
 func TestAffinityReconcileKeyspaceIsolation(t *testing.T) {
-	store, dom, tk, cli := setupReconcileTest(t, true)
+	store, dom, tk, cli := setupReconcileTest(t)
 
 	ks42, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
 		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 42},
@@ -382,15 +358,12 @@ func TestAffinityReconcileKeyspaceIsolation(t *testing.T) {
 		otherKS = ddl.GetTableAffinityGroupID(ks43, 880005)
 	}
 
-	cli.seedGroup(ownOrphanTable, 0)
-	cli.seedGroup(ownOrphanPart, 0)
-	cli.seedGroup(thirdParty, 0)
-	cli.seedGroup(otherKS, 0)
+	cli.seedGroup(ownOrphanTable, ownOrphanPart, thirdParty, otherKS)
 	if kerneltype.IsNextGen() {
-		cli.seedGroup(otherClassic, 0)
+		cli.seedGroup(otherClassic)
 	} else {
 		// In Classic mode, NextGen-prefixed groups must never be touched.
-		cli.seedGroup("_tidb_ks42_t_880006", 0)
+		cli.seedGroup("_tidb_ks42_t_880006")
 	}
 
 	// Two rounds delete ONLY current namespace orphans.
@@ -405,6 +378,16 @@ func TestAffinityReconcileKeyspaceIsolation(t *testing.T) {
 		require.True(t, cli.hasGroup(otherClassic), "classic group must never be deleted by NextGen keyspace")
 	} else {
 		require.True(t, cli.hasGroup("_tidb_ks42_t_880006"), "NextGen keyspace group must never be deleted by Classic TiDB")
+
+		// Classic mode configured with an API V2 keyspace writes unprefixed _tidb_t_* IDs,
+		// so reconciler must skip rather than delete across shared-PD keyspaces.
+		classicKSOrphan := "_tidb_t_880099"
+		cli.seedGroup(classicKSOrphan)
+		restoreKS := ddl.ConfigureAffinityReconcilerForTest(dom.DDL(), ddl.AffinityReconcilerConfigForTest{Codec: ks42})
+		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+		restoreKS()
+		require.True(t, cli.hasGroup(classicKSOrphan), "Classic + API V2 keyspace guard must skip reconciliation")
 	}
 }
 
@@ -412,7 +395,7 @@ func TestAffinityReconcileProtectsPendingGCDeleteRange(t *testing.T) {
 	ddlutil.EmulatorGCDisable()
 	t.Cleanup(ddlutil.EmulatorGCEnable)
 
-	store, dom, tk, cli := setupReconcileTest(t, true)
+	store, dom, tk, cli := setupReconcileTest(t)
 	codec := store.GetCodec()
 
 	// Table and partition in mysql.gc_delete_range (pending GC).
@@ -436,9 +419,7 @@ func TestAffinityReconcileProtectsPendingGCDeleteRange(t *testing.T) {
 	pendingTblGroup := ddl.GetTableAffinityGroupID(codec, pendingTblID)
 	pendingPartGroup := ddl.GetPartitionAffinityGroupID(codec, pendingPartParentID, pendingPartID)
 	doneTblGroup := ddl.GetTableAffinityGroupID(codec, doneTblID)
-	cli.seedGroup(pendingTblGroup, 0)
-	cli.seedGroup(pendingPartGroup, 0)
-	cli.seedGroup(doneTblGroup, 0)
+	cli.seedGroup(pendingTblGroup, pendingPartGroup, doneTblGroup)
 
 	// Two rounds: pending GC groups stay protected; gc_delete_range_done group is deleted.
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
@@ -450,7 +431,7 @@ func TestAffinityReconcileProtectsPendingGCDeleteRange(t *testing.T) {
 }
 
 func TestAffinityReconcileProtectsInFlightDDLAndConcurrentCommit(t *testing.T) {
-	store, dom, tk, cli := setupReconcileTest(t, true)
+	store, dom, tk, cli := setupReconcileTest(t)
 	codec := store.GetCodec()
 
 	restore := ddl.ConfigureAffinityReconcilerForTest(dom.DDL(), ddl.AffinityReconcilerConfigForTest{
@@ -458,67 +439,82 @@ func TestAffinityReconcileProtectsInFlightDDLAndConcurrentCommit(t *testing.T) {
 	})
 	t.Cleanup(restore)
 
-	// Stop DDL owner scheduler so our synthetic jobs in mysql.tidb_ddl_job stay in-flight.
+	// Stop DDL owner scheduler so synthetic jobs in mysql.tidb_ddl_job stay in-flight.
 	require.NoError(t, dom.DDL().Stop())
 
-	// 1. In-flight CREATE TABLE, TRUNCATE TABLE, TRUNCATE PARTITION, ALTER AFFINITY, RECOVER TABLE.
+	// 1. In-flight CREATE TABLE, TRUNCATE TABLE ("old,new"), TRUNCATE PARTITION, RECOVER TABLE.
 	createGroup := ddl.GetTableAffinityGroupID(codec, 920001)
+	truncOldGroup := ddl.GetTableAffinityGroupID(codec, 920002)
 	truncNewGroup := ddl.GetTableAffinityGroupID(codec, 920003)
 	truncPartNewGroup := ddl.GetPartitionAffinityGroupID(codec, 920004, 920005)
 	recoverGroup := ddl.GetTableAffinityGroupID(codec, 920006)
 	realOrphan := ddl.GetTableAffinityGroupID(codec, 920099)
 
-	for _, id := range []string{createGroup, truncNewGroup, truncPartNewGroup, recoverGroup, realOrphan} {
-		cli.seedGroup(id, 0)
+	cli.seedGroup(createGroup, truncOldGroup, truncNewGroup, truncPartNewGroup, recoverGroup, realOrphan)
+
+	inFlightRows := []struct {
+		id       int64
+		tp       model.ActionType
+		tableIDs string
+	}{
+		{id: 880001, tp: model.ActionCreateTable, tableIDs: "920001"},
+		{id: 880002, tp: model.ActionTruncateTable, tableIDs: "920002,920003"},
+		{id: 880003, tp: model.ActionTruncateTablePartition, tableIDs: "920004"},
+		{id: 880004, tp: model.ActionRecoverTable, tableIDs: "920006"},
 	}
-
-	jCreate := &model.Job{ID: 880001, Version: model.JobVersion2, Type: model.ActionCreateTable, SchemaID: 1, TableID: 920001}
-	jCreate.FillArgs(&model.CreateTableArgs{TableInfo: &model.TableInfo{ID: 920001}})
-	jTrunc := &model.Job{ID: 880002, Version: model.JobVersion2, Type: model.ActionTruncateTable, SchemaID: 1, TableID: 920002}
-	jTrunc.FillArgs(&model.TruncateTableArgs{NewTableID: 920003})
-	jTruncPart := &model.Job{ID: 880003, Version: model.JobVersion2, Type: model.ActionTruncateTablePartition, SchemaID: 1, TableID: 920004}
-	jTruncPart.FillArgs(&model.TruncateTableArgs{NewPartitionIDs: []int64{920005}, OldPartitionIDs: []int64{920015}})
-	jRecover := &model.Job{ID: 880004, Version: model.JobVersion2, Type: model.ActionRecoverTable, SchemaID: 1, TableID: 920006}
-	jRecover.FillArgs(&model.RecoverArgs{RecoverInfo: &model.RecoverSchemaInfo{
-		RecoverTableInfos: []*model.RecoverTableInfo{{TableInfo: &model.TableInfo{ID: 920006}}},
-	}})
-
-	for _, j := range []*model.Job{jCreate, jTrunc, jTruncPart, jRecover} {
-		insertFakeDDLJob(t, tk, j)
-		id := j.ID
-		t.Cleanup(func() { deleteFakeDDLJob(t, tk, id) })
+	for _, r := range inFlightRows {
+		insertFakeDDLJobRow(t, tk, r.id, r.tp, "1", r.tableIDs)
+		jobID := r.id
+		t.Cleanup(func() { deleteFakeDDLJob(t, tk, jobID) })
 	}
 
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 
 	require.True(t, cli.hasGroup(createGroup))
+	require.True(t, cli.hasGroup(truncOldGroup))
 	require.True(t, cli.hasGroup(truncNewGroup))
 	require.True(t, cli.hasGroup(truncPartNewGroup))
 	require.True(t, cli.hasGroup(recoverGroup))
 	require.False(t, cli.hasGroup(realOrphan))
 
-	// 2. FlashbackCluster skips the entire round (neither creates nor deletes).
-	flashbackOrphan := ddl.GetTableAffinityGroupID(codec, 920100)
-	cli.seedGroup(flashbackOrphan, 0)
-	jFlashback := &model.Job{ID: 880005, Version: model.JobVersion2, Type: model.ActionFlashbackCluster}
-	insertFakeDDLJob(t, tk, jFlashback)
+	// 2. SQL-enqueued ActionCreateTables with table_ids="0" suppresses orphan deletion.
+	batchOrphan := ddl.GetTableAffinityGroupID(codec, 920098)
+	cli.seedGroup(batchOrphan)
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	insertFakeDDLJobRow(t, tk, 880005, model.ActionCreateTables, "1", "0")
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.True(t, cli.hasGroup(batchOrphan), "table_ids='0' must suppress orphan deletion")
+	deleteFakeDDLJob(t, tk, 880005)
+	// First round after suppression must not delete batchOrphan because suspects were reset.
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.True(t, cli.hasGroup(batchOrphan))
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.False(t, cli.hasGroup(batchOrphan))
+
+	// 3. FlashbackCluster skips the entire round and resets suspects.
+	flashbackOrphan := ddl.GetTableAffinityGroupID(codec, 920100)
+	cli.seedGroup(flashbackOrphan)
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	insertFakeDDLJobRow(t, tk, 880006, model.ActionFlashbackCluster, "0", "0")
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	require.True(t, cli.hasGroup(flashbackOrphan))
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
-	deleteFakeDDLJob(t, tk, jFlashback.ID)
+	deleteFakeDDLJob(t, tk, 880006)
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.True(t, cli.hasGroup(flashbackOrphan))
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.False(t, cli.hasGroup(flashbackOrphan))
 }
 
 func TestAffinityReconcileReverseLifecycleConcurrentCommit(t *testing.T) {
 	ddlutil.EmulatorGCDisable()
 	t.Cleanup(ddlutil.EmulatorGCEnable)
 
-	store, dom, tk, cli := setupReconcileTest(t, true)
+	store, dom, tk, cli := setupReconcileTest(t)
 	codec := store.GetCodec()
 
-	// Scenario B: DROP TABLE commits between T2 (tidb_ddl_job) and T3 (InfoSchema) ->
-	// its group was in PD at T1, not in InfoSchema at T3, and T4 gc_delete_range protects it.
+	// Scenario B: DROP TABLE commits right after tidb_ddl_job read inside loadReconcileSnapshot ->
+	// single-txn StartTS = S keeps InfoSchema and gc_delete_range consistent without tearing.
 	tk.MustExec("create table t_drop_race(a int) affinity='table'")
 	tDrop, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_drop_race"))
 	require.NoError(t, err)
@@ -533,17 +529,13 @@ func TestAffinityReconcileReverseLifecycleConcurrentCommit(t *testing.T) {
 		}
 	})
 
-	// Run two rounds: even though DROP committed between T2 and T3, T4 reads gc_delete_range and protects it.
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	require.True(t, droppedOnce.Load())
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.True(t, cli.hasGroup(dropGroupID), "table dropped between T2 and T3 must stay protected by T4 gc_delete_range")
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
+	require.True(t, cli.hasGroup(dropGroupID), "table dropped concurrently with snapshot must stay protected")
 
-	// Scenario A (CR 1): CREATE TABLE creates its PD group and pauses BEFORE the
-	// job finishes; reconciler reads that group in its FIRST PD snapshot (T1),
-	// then the hook releases CREATE TABLE and waits for it to finish BEFORE T2
-	// (tidb_ddl_job) so the job is gone by T2 and T3 InfoSchema must protect it.
+	// Scenario A: CREATE TABLE creates its PD group and pauses BEFORE the job finishes;
+	// reconciler reads that group in T1, then CREATE finishes before snapshot S so InfoSchema protects it.
 	pdGroupCreatedCh := make(chan string, 1)
 	releaseCreateCh := make(chan struct{})
 	releaseCreate := sync.OnceFunc(func() { close(releaseCreateCh) })
@@ -580,58 +572,236 @@ func TestAffinityReconcileReverseLifecycleConcurrentCommit(t *testing.T) {
 		}
 	})
 
-	// Round 1 sees createGroupID in T1, CREATE finishes before T2, and T3 protects it.
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	require.True(t, releasedOnce.Load())
-	require.True(t, cli.hasGroup(createGroupID), "table created before T2 must stay protected by T3 InfoSchema")
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()), "round 1 must NOT mark the group suspect")
-
-	// Round 2 also keeps the group intact.
+	require.True(t, cli.hasGroup(createGroupID), "table created before snapshot S must stay protected by InfoSchema")
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	require.True(t, cli.hasGroup(createGroupID))
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
+}
+
+func TestAffinityReconcileConcurrentRecoverTablePreservesGroupAndPolicy(t *testing.T) {
+	ddlutil.EmulatorGCDisable()
+	t.Cleanup(ddlutil.EmulatorGCEnable)
+
+	store, dom, tk, cli := setupReconcileTest(t)
+	safePoint := time.Now().Add(-time.Hour).Format("20060102-15:04:05 -0700")
+	tk.MustExec("insert into mysql.tidb values ('tikv_gc_safe_point', ?, '') on duplicate key update variable_value = values(variable_value)", safePoint)
+	t.Cleanup(func() {
+		tk.MustExec("delete from mysql.tidb where variable_name = 'tikv_gc_safe_point'")
+	})
+
+	t.Run("recover commits during atomic snapshot without backward-transition tearing", func(t *testing.T) {
+		tk.MustExec("create table t_rec_snap(a int) affinity='table'")
+		tk.MustExec("alter table t_rec_snap affinity_policy='fixed'")
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_rec_snap"))
+		require.NoError(t, err)
+		groupID := ddl.GetTableAffinityGroupID(store.GetCodec(), tbl.Meta().ID)
+		require.Equal(t, "fixed", cli.groupPolicy(groupID))
+		tk.MustExec("drop table t_rec_snap")
+
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+		var recovered atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterAffinityReconcileReadDDLJobs", func() {
+			if recovered.CompareAndSwap(false, true) {
+				tk2.MustExec("recover table t_rec_snap")
+			}
+		})
+
+		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+		require.True(t, recovered.Load())
+		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+		require.True(t, cli.hasGroup(groupID), "recovered table group must never be deleted")
+		require.Equal(t, "fixed", cli.groupPolicy(groupID), "recovered table custom policy must remain intact")
+	})
+
+	t.Run("recover commits before delete gate after prior suspect observation", func(t *testing.T) {
+		tk.MustExec("create table t_rec_gate(a int)")
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_rec_gate"))
+		require.NoError(t, err)
+		groupID := ddl.GetTableAffinityGroupID(store.GetCodec(), tbl.Meta().ID)
+
+		// Round 1: leftover PD group for t_rec_gate (AFFINITY='') enters suspectOrphans.
+		cli.seedGroup(groupID)
+		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+
+		// Round 2: groupID enters toDelete, then before delete gate acquires pdGate,
+		// t_rec_gate enables affinity + custom policy, drops, and recovers.
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+		var recovered atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileDeleteGate", func() {
+			if recovered.CompareAndSwap(false, true) {
+				tk2.MustExec("alter table t_rec_gate affinity='table'")
+				tk2.MustExec("alter table t_rec_gate affinity_policy='fixed'")
+				tk2.MustExec("drop table t_rec_gate")
+				tk2.MustExec("recover table t_rec_gate")
+			}
+		})
+
+		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+		require.True(t, recovered.Load())
+		require.True(t, cli.hasGroup(groupID), "gate recheck must preserve recovered active table's PD group")
+		require.Equal(t, "fixed", cli.groupPolicy(groupID), "custom AFFINITY_POLICY must not be lost")
+
+		// Subsequent clean round also keeps the recovered group and policy intact.
+		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+		require.True(t, cli.hasGroup(groupID))
+		require.Equal(t, "fixed", cli.groupPolicy(groupID))
+	})
+}
+
+func TestAffinityReconcileLaggingInfoCacheFailsClosed(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomainWithSchemaLease(t, 10*time.Minute)
+	cli := newReconcilePDClient()
+	affinity.InitManager(cli)
+	t.Cleanup(func() { affinity.InitManager(nil) })
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_lag(a int)")
+	dbInfo, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+	require.True(t, ok)
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_lag"))
+	require.NoError(t, err)
+
+	orphanID := ddl.GetTableAffinityGroupID(store.GetCodec(), 925001)
+	cli.seedGroup(orphanID)
+
+	// Round 1 marks orphanID suspect.
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.True(t, cli.hasGroup(orphanID))
+
+	// Advance KV schema version + non-empty SchemaDiff without updating InfoCache (simulating SyncLoop lag).
+	var schVer int64
+	adminCtx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnAdmin)
+	require.NoError(t, kv.RunInNewTxn(adminCtx, store, true, func(_ context.Context, txn kv.Transaction) error {
+		mu := meta.NewMutator(txn)
+		var genErr error
+		schVer, genErr = mu.GenSchemaVersion()
+		if genErr != nil {
+			return genErr
+		}
+		return mu.SetSchemaDiff(&model.SchemaDiff{
+			Version:  schVer,
+			Type:     model.ActionModifyTableComment,
+			SchemaID: dbInfo.ID,
+			TableID:  tbl.Meta().ID,
+		})
+	}))
+	require.Less(t, dom.InfoSchema().SchemaMetaVersion(), schVer)
+
+	// Lagging InfoCache must fail closed (nil error, no Reload(), resets suspects).
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.Less(t, dom.InfoSchema().SchemaMetaVersion(), schVer, "reconcileOnce must not call Reload()")
+	require.True(t, cli.hasGroup(orphanID))
+
+	// Cancelled context exits immediately without calling PD.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cli.mu.Lock()
+	callsBefore := cli.getAllCalls
+	cli.mu.Unlock()
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(cancelledCtx, dom.DDL(), tk.Session()))
+	cli.mu.Lock()
+	require.Equal(t, callsBefore, cli.getAllCalls)
+	cli.mu.Unlock()
+
+	// Catch up InfoCache; orphanID must still require 2 consecutive clean rounds because lagging round reset suspects.
+	require.NoError(t, dom.Reload())
+	require.Equal(t, schVer, dom.InfoSchema().SchemaMetaVersion())
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.True(t, cli.hasGroup(orphanID), "orphan must survive 1st clean round after lagging InfoCache reset")
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.False(t, cli.hasGroup(orphanID))
+}
+
+func TestAffinityReconcileSteadyStateSkipsGCRangeAndBatchesRepair(t *testing.T) {
+	store, dom, tk, cli := setupReconcileTest(t)
+	codec := store.GetCodec()
+
+	// 1. Steady state (pdGroups == expectedGroups) must NOT scan mysql.gc_delete_range.
+	tk.MustExec("create table t_steady(a int) affinity='table'")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockAffinityReconcileLoadGCRangesErr", "return(true)")
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/mockAffinityReconcileLoadGCRangesErr")
+
+	// 2. >100 missing partition groups are repaired in chunks of <= 100.
+	var partDefs []string
+	for i := range 120 {
+		partDefs = append(partDefs, fmt.Sprintf("partition p%d values less than (%d)", i, (i+1)*10))
+	}
+	tk.MustExec(fmt.Sprintf("create table tp_many(a int) affinity='partition' partition by range(a) (%s)", strings.Join(partDefs, ", ")))
+	tpMany, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("tp_many"))
+	require.NoError(t, err)
+	require.Len(t, tpMany.Meta().Partition.Definitions, 120)
+
+	missingIDs := make([]string, 0, 120)
+	for _, def := range tpMany.Meta().Partition.Definitions {
+		missingIDs = append(missingIDs, ddl.GetPartitionAffinityGroupID(codec, tpMany.Meta().ID, def.ID))
+	}
+	cli.deleteGroupDirect(missingIDs...)
+	cli.mu.Lock()
+	cli.createCalls = nil
+	cli.mu.Unlock()
+
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	cli.mu.Lock()
+	require.Len(t, cli.createCalls, 2)
+	require.Len(t, cli.createCalls[0], 100)
+	require.Len(t, cli.createCalls[1], 20)
+	cli.mu.Unlock()
+	for _, id := range missingIDs {
+		require.True(t, cli.hasGroup(id))
+	}
 }
 
 func TestAffinityReconcileFailClosedAndAlterFallback(t *testing.T) {
-	store, dom, tk, cli := setupReconcileTest(t, true)
+	store, dom, tk, cli := setupReconcileTest(t)
 	codec := store.GetCodec()
 
-	// Pre-seed a confirmed suspect orphan (1 round already observed).
 	orphanID := ddl.GetTableAffinityGroupID(codec, 930001)
-	cli.seedGroup(orphanID, 0)
-	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
+	cli.seedGroup(orphanID)
 
 	// 1. tidb_ddl_job query error -> fail-closed, 0 deletions, invalidates prior suspects.
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockAffinityReconcileGetDDLJobsErr", "return(true)")
 	require.Error(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/mockAffinityReconcileGetDDLJobsErr")
 	require.True(t, cli.hasGroup(orphanID))
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
-	// Re-observe orphanID in round 1 before testing reload failure.
+	// 1st clean round after tidb_ddl_job error must NOT delete orphanID (suspects were reset),
+	// and re-seeds orphanID into suspectOrphans for the next check.
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
-
-	// 2. schemaLoader.Reload() error -> fail-closed, 0 deletions, invalidates prior suspects.
-	restoreLoader := ddl.ConfigureAffinityReconcilerForTest(dom.DDL(), ddl.AffinityReconcilerConfigForTest{
-		SchemaLoader: mockReloadErrLoader{err: errors.New("injected reload failure")},
-	})
-	require.Error(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	restoreLoader()
 	require.True(t, cli.hasGroup(orphanID))
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
-	// Re-observe orphanID in round 1 before testing gc_delete_range failure.
-	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
-
-	// 3. gc_delete_range query error -> fail-closed, 0 deletions, invalidates prior suspects.
+	// 2. gc_delete_range query error -> fail-closed, 0 deletions, invalidates prior suspects.
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockAffinityReconcileLoadGCRangesErr", "return(true)")
 	require.Error(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/mockAffinityReconcileLoadGCRangesErr")
 	require.True(t, cli.hasGroup(orphanID))
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
+
+	// 3. Repair failure aborts round, does NOT delete prior suspect orphan, and resets suspects.
+	tk.MustExec("create table t_repair_err(a int) affinity='table'")
+	tRepairErr, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_repair_err"))
+	require.NoError(t, err)
+	repairGroupID := ddl.GetTableAffinityGroupID(codec, tRepairErr.Meta().ID)
+
+	// Round 1 observes orphanID while repairGroupID is still healthy.
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.True(t, cli.hasGroup(orphanID))
+
+	// Round 2 fails PD CreateAffinityGroups when repairGroupID is missing.
+	cli.deleteGroupDirect(repairGroupID)
+	cli.mu.Lock()
+	cli.createErr = fmt.Errorf("request pd http api failed with status: '%d Bad Request', body: 'injected repair failure'", http.StatusBadRequest)
+	cli.deleteBatches = nil
+	cli.mu.Unlock()
+	require.Error(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	cli.mu.Lock()
+	cli.createErr = nil
+	require.Empty(t, cli.deleteBatches, "repair failure must abort round before orphan deletion")
+	cli.mu.Unlock()
+	require.True(t, cli.hasGroup(orphanID))
 
 	// 4. ALTER TABLE ... AFFINITY = '' with PD delete failure -> DDL still succeeds, reconcile cleans up.
 	tk.MustExec("create table t_alter(a int) affinity='table'")
@@ -644,39 +814,37 @@ func TestAffinityReconcileFailClosedAndAlterFallback(t *testing.T) {
 	cli.deleteErr = fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'temporary error'")
 	cli.mu.Unlock()
 	tk.MustExec("alter table t_alter affinity=''")
-	// Group remains because immediate best-effort delete failed.
 	require.True(t, cli.hasGroup(alterGroupID))
 
-	// Recover PD and run two reconcile rounds: first re-observation must NOT delete
-	// orphanID (its prior suspect state was invalidated by the gc_delete_range error).
+	// Recover PD: Round 3 repairs repairGroupID and does NOT delete orphanID yet (suspects were reset by repair failure);
+	// Round 4 confirms two consecutive clean rounds and deletes both alterGroupID and orphanID.
 	cli.mu.Lock()
 	cli.deleteErr = nil
 	cli.mu.Unlock()
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.True(t, cli.hasGroup(repairGroupID))
 	require.True(t, cli.hasGroup(alterGroupID))
-	require.True(t, cli.hasGroup(orphanID), "orphan must NOT be deleted on first re-observation after an unclassified round")
+	require.True(t, cli.hasGroup(orphanID), "orphan must survive 1st clean round after repair failure reset")
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	require.False(t, cli.hasGroup(alterGroupID))
 	require.False(t, cli.hasGroup(orphanID))
 }
 
 func TestAffinityReconcileSuppressesRepairDuringAlterAffinity(t *testing.T) {
-	store, dom, tk, cli := setupReconcileTest(t, false)
+	store, dom, tk, cli := setupReconcileTest(t)
 	tk.MustExec("create table t_mut(a int) affinity='table'")
 	tMut, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_mut"))
 	require.NoError(t, err)
 	groupID := ddl.GetTableAffinityGroupID(store.GetCodec(), tMut.Meta().ID)
 
-	// Stop DDL owner scheduler so our synthetic ALTER job remains in tidb_ddl_job.
 	restore := ddl.ConfigureAffinityReconcilerForTest(dom.DDL(), ddl.AffinityReconcilerConfigForTest{
 		IsOwner: func() bool { return true },
 	})
 	t.Cleanup(restore)
 	require.NoError(t, dom.DDL().Stop())
 	cli.deleteGroupDirect(groupID)
-	jAlter := &model.Job{ID: 880010, Version: model.JobVersion2, Type: model.ActionAlterTableAffinity, SchemaID: 1, TableID: tMut.Meta().ID}
-	insertFakeDDLJob(t, tk, jAlter)
-	t.Cleanup(func() { deleteFakeDDLJob(t, tk, jAlter.ID) })
+	insertFakeDDLJobRow(t, tk, 880010, model.ActionAlterTableAffinity, "1", fmt.Sprint(tMut.Meta().ID))
+	t.Cleanup(func() { deleteFakeDDLJob(t, tk, 880010) })
 
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	require.False(t, cli.hasGroup(groupID), "reconcile must suppress repair while ALTER AFFINITY is in-flight")
@@ -688,19 +856,18 @@ func TestAffinityReconcileRepairPreventsZombieResurrection(t *testing.T) {
 		mutation  string
 		expectHas bool
 	}{
-		{name: "alter affinity off after T3", mutation: "alter table t_zombie affinity=''", expectHas: false},
-		{name: "drop table after T3", mutation: "drop table t_zombie", expectHas: false},
+		{name: "alter affinity off after snapshot", mutation: "alter table t_zombie affinity=''", expectHas: false},
+		{name: "drop table after snapshot", mutation: "drop table t_zombie", expectHas: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ddlutil.EmulatorGCDisable()
 			t.Cleanup(ddlutil.EmulatorGCEnable)
 
-			store, dom, tk, cli := setupReconcileTest(t, false)
+			store, dom, tk, cli := setupReconcileTest(t)
 			tk.MustExec("create table t_zombie(a int) affinity='table'")
 			tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_zombie"))
 			require.NoError(t, err)
 			groupID := ddl.GetTableAffinityGroupID(store.GetCodec(), tbl.Meta().ID)
-			// Simulate PD missing the group at T1 so reconcile selects it as a repair candidate.
 			cli.deleteGroupDirect(groupID)
 			require.False(t, cli.hasGroup(groupID))
 
@@ -715,40 +882,38 @@ func TestAffinityReconcileRepairPreventsZombieResurrection(t *testing.T) {
 
 			require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 			require.True(t, mutated.Load())
-			require.Equal(t, tc.expectHas, cli.hasGroup(groupID), "repair must not resurrect a group disabled or dropped after T3")
+			require.Equal(t, tc.expectHas, cli.hasGroup(groupID), "repair must not resurrect a group disabled or dropped after initial snapshot")
 		})
 	}
 }
 
-func TestAffinityReconcileEmptyPDSkipsT4AndNilSchemaLoaderFailsClosed(t *testing.T) {
-	store, dom, tk, cli := setupReconcileTest(t, true)
+func TestAffinityReconcileEmptyPDSkipsGCRangeAndResetsSuspects(t *testing.T) {
+	store, dom, tk, cli := setupReconcileTest(t)
 	codec := store.GetCodec()
 
 	// Seed an orphan and mark it suspect in round 1.
 	orphanID := ddl.GetTableAffinityGroupID(codec, 940001)
-	cli.seedGroup(orphanID, 0)
+	cli.seedGroup(orphanID)
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
+	require.True(t, cli.hasGroup(orphanID))
 
 	// Remove all PD groups; with len(pdGroups)==0, reconcile must clear suspectOrphans
-	// and skip T4 (even if T4 is configured to fail).
+	// and skip scanning gc_delete_range (even if configured to fail).
 	cli.deleteGroupDirect(orphanID)
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockAffinityReconcileLoadGCRangesErr", "return(true)")
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/mockAffinityReconcileLoadGCRangesErr")
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
-	// Nil schemaLoader must fail closed.
-	restoreLoader := ddl.ConfigureAffinityReconcilerForTest(dom.DDL(), ddl.AffinityReconcilerConfigForTest{
-		ClearSchemaLoader: true,
-	})
-	err := ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session())
-	restoreLoader()
-	require.ErrorContains(t, err, "schemaLoader is nil")
+	// Re-seeding orphanID requires 2 full rounds because empty-PD round reset suspects.
+	cli.seedGroup(orphanID)
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.True(t, cli.hasGroup(orphanID))
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.False(t, cli.hasGroup(orphanID))
 }
 
 func TestAffinityReconcileFlashbackOnSecondDDLReadAbortsEntirePass(t *testing.T) {
-	store, dom, tk, cli := setupReconcileTest(t, true)
+	store, dom, tk, cli := setupReconcileTest(t)
 	tk.MustExec("create table t_fb(a int) affinity='table'")
 	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_fb"))
 	require.NoError(t, err)
@@ -759,44 +924,46 @@ func TestAffinityReconcileFlashbackOnSecondDDLReadAbortsEntirePass(t *testing.T)
 		IsOwner: func() bool { return true },
 	})
 	t.Cleanup(restore)
-
-	// Stop DDL owner scheduler so our synthetic FLASHBACK CLUSTER job stays in tidb_ddl_job.
 	require.NoError(t, dom.DDL().Stop())
 
-	// Round 1 marks an orphan suspect (eligible for deletion in round 2).
+	// Round 1 marks an orphan suspect.
 	orphanID := ddl.GetTableAffinityGroupID(codec, 950001)
-	cli.seedGroup(orphanID, 0)
+	cli.seedGroup(orphanID)
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
+	require.True(t, cli.hasGroup(orphanID))
 
-	// Delete t_fb's group so round 2 enters repairMissingGroups (second DDL job read).
+	// Delete t_fb's group so round 2 enters repairMissingGroups (second snapshot under gate).
 	cli.deleteGroupDirect(tableGroup)
 
-	// Inject FLASHBACK CLUSTER after T3 InfoSchema read, right before repair's second DDL read.
 	tk2 := testkit.NewTestKit(t, store)
-	jFlashback := &model.Job{ID: 880099, Version: model.JobVersion2, Type: model.ActionFlashbackCluster}
 	var injected atomic.Bool
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterAffinityReconcileReadInfoSchema", func() {
 		if injected.CompareAndSwap(false, true) {
-			insertFakeDDLJob(t, tk2, jFlashback)
+			insertFakeDDLJobRow(t, tk2, 880099, model.ActionFlashbackCluster, "0", "0")
 		}
 	})
-	t.Cleanup(func() { deleteFakeDDLJob(t, tk2, jFlashback.ID) })
+	t.Cleanup(func() { deleteFakeDDLJob(t, tk2, 880099) })
 
-	// Round 2 detects FLASHBACK CLUSTER on repair's second DDL read: must abort the
-	// entire pass (neither repair tableGroup nor delete orphanID) and clear suspectOrphans.
+	// Round 2 detects FLASHBACK CLUSTER under repair gate: aborts entire pass and resets suspects.
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	require.True(t, injected.Load())
 	require.False(t, cli.hasGroup(tableGroup), "repair must be aborted when FLASHBACK CLUSTER is queued")
-	require.True(t, cli.hasGroup(orphanID), "orphan deletion must be aborted when FLASHBACK CLUSTER is detected on second DDL read")
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()), "suspectOrphans must be cleared on FLASHBACK CLUSTER abort")
+	require.True(t, cli.hasGroup(orphanID), "orphan deletion must be aborted when FLASHBACK CLUSTER is detected")
+
+	// Remove FLASHBACK CLUSTER: orphanID still needs 2 consecutive rounds because suspects were cleared.
+	deleteFakeDDLJob(t, tk2, 880099)
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.True(t, cli.hasGroup(tableGroup))
+	require.True(t, cli.hasGroup(orphanID))
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.False(t, cli.hasGroup(orphanID))
 }
 
 func TestAffinityReconcileDropIndexDoesNotProtectTable(t *testing.T) {
 	ddlutil.EmulatorGCDisable()
 	t.Cleanup(ddlutil.EmulatorGCEnable)
 
-	store, dom, tk, cli := setupReconcileTest(t, true)
+	store, dom, tk, cli := setupReconcileTest(t)
 	codec := store.GetCodec()
 
 	tk.MustExec("create table t_idx_gc(a int, b int, index idx_b(b)) affinity='table'")
@@ -810,11 +977,10 @@ func TestAffinityReconcileDropIndexDoesNotProtectTable(t *testing.T) {
 	rows := tk.MustQuery("select count(*) from mysql.gc_delete_range").Rows()
 	require.NotEqual(t, "0", rows[0][0])
 
-	// Also insert a partially-resumed table delete range (start_key inside _i, end_key at t<id+1>)
-	// to verify it STILL protects its retired table ID.
+	// Partially-resumed table delete range (start_key inside _i, end_key at t<id+1>) still protects its retired table ID.
 	partialTblID := int64(960001)
 	partialGroup := ddl.GetTableAffinityGroupID(codec, partialTblID)
-	cli.seedGroup(partialGroup, 0)
+	cli.seedGroup(partialGroup)
 	tk.MustExec("insert into mysql.gc_delete_range (job_id, element_id, start_key, end_key, ts) values (?, ?, ?, ?, ?)",
 		99050, 1,
 		hex.EncodeToString(tablecodec.EncodeTableIndexPrefix(partialTblID, 1)),
@@ -824,15 +990,12 @@ func TestAffinityReconcileDropIndexDoesNotProtectTable(t *testing.T) {
 		tk.MustExec("delete from mysql.gc_delete_range where job_id = 99050")
 	})
 
-	// Disable affinity while PD delete transiently fails -> group stays orphaned.
 	cli.mu.Lock()
 	cli.deleteErr = fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'temporary'")
 	cli.mu.Unlock()
 	tk.MustExec("alter table t_idx_gc affinity=''")
 	require.True(t, cli.hasGroup(tblGroup))
 
-	// Recover PD and run two reconcile rounds: DROP INDEX range must NOT protect t_idx_gc,
-	// whereas the partially-resumed table delete range MUST remain protected.
 	cli.mu.Lock()
 	cli.deleteErr = nil
 	cli.mu.Unlock()
@@ -844,45 +1007,39 @@ func TestAffinityReconcileDropIndexDoesNotProtectTable(t *testing.T) {
 }
 
 func TestAffinityReconcileInvalidatesSuspectsOnDeletionSuppression(t *testing.T) {
-	store, dom, tk, cli := setupReconcileTest(t, true)
+	store, dom, tk, cli := setupReconcileTest(t)
 	codec := store.GetCodec()
 
 	restore := ddl.ConfigureAffinityReconcilerForTest(dom.DDL(), ddl.AffinityReconcilerConfigForTest{
 		IsOwner: func() bool { return true },
 	})
 	t.Cleanup(restore)
-
 	require.NoError(t, dom.DDL().Stop())
 
 	orphanID := ddl.GetTableAffinityGroupID(codec, 970001)
-	cli.seedGroup(orphanID, 0)
+	cli.seedGroup(orphanID)
 
 	// Round 1 marks orphan suspect.
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
-	// Round 2 has running DROP SCHEMA -> skipDeletion exit must clear suspectOrphans.
-	jDropDB := &model.Job{ID: 880111, Version: model.JobVersion2, Type: model.ActionDropSchema, SchemaID: 77, State: model.JobStateRunning}
-	insertFakeDDLJob(t, tk, jDropDB)
+	// Round 2 has running DROP SCHEMA (table_ids="0") -> skipDeletion exit clears suspectOrphans.
+	insertFakeDDLJobRow(t, tk, 880111, model.ActionDropSchema, "77", "0")
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	require.True(t, cli.hasGroup(orphanID))
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
-	deleteFakeDDLJob(t, tk, jDropDB.ID)
+	deleteFakeDDLJob(t, tk, 880111)
 
 	// Round 3 is first re-observation -> must NOT delete yet.
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	require.True(t, cli.hasGroup(orphanID))
-	require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
 	// Round 4 confirms and deletes.
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	require.False(t, cli.hasGroup(orphanID))
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 }
 
 func TestAffinityReconcileSerializedWithAlterTableAffinity(t *testing.T) {
 	t.Run("repair vs alter disable: alter commits first", func(t *testing.T) {
-		store, dom, tk, cli := setupReconcileTest(t, false)
+		store, dom, tk, cli := setupReconcileTest(t)
 		tk.MustExec("create table t_race1(a int) affinity='table'")
 		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_race1"))
 		require.NoError(t, err)
@@ -904,7 +1061,7 @@ func TestAffinityReconcileSerializedWithAlterTableAffinity(t *testing.T) {
 	})
 
 	t.Run("repair vs alter disable: repair enters gate first", func(t *testing.T) {
-		store, dom, tk, cli := setupReconcileTest(t, false)
+		store, dom, tk, cli := setupReconcileTest(t)
 		tk.MustExec("create table t_race2(a int) affinity='table'")
 		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_race2"))
 		require.NoError(t, err)
@@ -959,18 +1116,15 @@ func TestAffinityReconcileSerializedWithAlterTableAffinity(t *testing.T) {
 	})
 
 	t.Run("orphan delete vs alter re-enable: alter commits first", func(t *testing.T) {
-		store, dom, tk, cli := setupReconcileTest(t, true)
+		store, dom, tk, cli := setupReconcileTest(t)
 		tk.MustExec("create table t_race3(a int)")
 		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_race3"))
 		require.NoError(t, err)
 		groupID := ddl.GetTableAffinityGroupID(store.GetCodec(), tbl.Meta().ID)
 
-		// Seed a stale orphan using t_race3's table ID and confirm it in round 1.
-		cli.seedGroup(groupID, 0)
+		cli.seedGroup(groupID)
 		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-		require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
-		// In round 2, right before orphan delete acquires pdGate, ALTER re-enables affinity.
 		tk2 := testkit.NewTestKit(t, store)
 		tk2.MustExec("use test")
 		var altered atomic.Bool
@@ -983,20 +1137,17 @@ func TestAffinityReconcileSerializedWithAlterTableAffinity(t *testing.T) {
 		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 		require.True(t, altered.Load())
 		require.True(t, cli.hasGroup(groupID), "orphan delete must recheck under gate and skip deleting newly active group")
-		require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 	})
 
 	t.Run("orphan delete vs alter re-enable: delete enters gate first", func(t *testing.T) {
-		store, dom, tk, cli := setupReconcileTest(t, true)
+		store, dom, tk, cli := setupReconcileTest(t)
 		tk.MustExec("create table t_race4(a int)")
 		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_race4"))
 		require.NoError(t, err)
 		groupID := ddl.GetTableAffinityGroupID(store.GetCodec(), tbl.Meta().ID)
 
-		// Seed stale orphan and mark suspect in round 1.
-		cli.seedGroup(groupID, 0)
+		cli.seedGroup(groupID)
 		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-		require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
 		deleteInProgress := make(chan struct{})
 		releaseDelete := make(chan struct{})
@@ -1046,64 +1197,42 @@ func TestAffinityReconcileSerializedWithAlterTableAffinity(t *testing.T) {
 	})
 }
 
-type hookSchemaLoader struct {
-	base     ddl.SchemaLoader
-	onReload func()
-}
-
-func (h *hookSchemaLoader) Reload() error {
-	if h.onReload != nil {
-		h.onReload()
-	}
-	if h.base != nil {
-		return h.base.Reload()
-	}
-	return nil
-}
-
 func TestAffinityReconcileRechecksPendingGCUnderGate(t *testing.T) {
-	t.Run("drop after T4 before delete gate preserves group for RECOVER TABLE", func(t *testing.T) {
+	t.Run("drop before delete gate preserves group for RECOVER TABLE", func(t *testing.T) {
 		ddlutil.EmulatorGCDisable()
 		t.Cleanup(ddlutil.EmulatorGCEnable)
 
-		store, dom, tk, cli := setupReconcileTest(t, true)
+		store, dom, tk, cli := setupReconcileTest(t)
 		safePoint := time.Now().Add(-time.Hour).Format("20060102-15:04:05 -0700")
 		tk.MustExec("insert into mysql.tidb values ('tikv_gc_safe_point', ?, '') on duplicate key update variable_value = values(variable_value)", safePoint)
 		t.Cleanup(func() {
 			tk.MustExec("delete from mysql.tidb where variable_name = 'tikv_gc_safe_point'")
 		})
-		tk.MustExec("create table t_drop_after_t4(a int)")
-		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_drop_after_t4"))
+		tk.MustExec("create table t_drop_before_gate(a int)")
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_drop_before_gate"))
 		require.NoError(t, err)
 		tableID := tbl.Meta().ID
 		groupID := ddl.GetTableAffinityGroupID(store.GetCodec(), tableID)
 
-		// Seed a stale orphan group for t_drop_after_t4's ID and observe it in round 1.
-		cli.seedGroup(groupID, 0)
+		cli.seedGroup(groupID)
 		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-		require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
-		// In round 2, after T4 classifies groupID into toDelete and right before
-		// deleteOrphanBatchUnderGate acquires pdGate, enable affinity and DROP TABLE
-		// so the table leaves InfoSchema/tidb_ddl_job and gains a new mysql.gc_delete_range row.
 		tk2 := testkit.NewTestKit(t, store)
 		tk2.MustExec("use test")
 		var dropped atomic.Bool
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileDeleteGate", func() {
 			if dropped.CompareAndSwap(false, true) {
-				tk2.MustExec("alter table t_drop_after_t4 affinity='table'")
-				tk2.MustExec("drop table t_drop_after_t4")
+				tk2.MustExec("alter table t_drop_before_gate affinity='table'")
+				tk2.MustExec("drop table t_drop_before_gate")
 			}
 		})
 
 		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 		require.True(t, dropped.Load())
 		require.True(t, cli.hasGroup(groupID), "group protected by fresh gc_delete_range row under gate must not be deleted")
-		require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
-		// RECOVER TABLE restores the same physical table ID with its PD affinity group intact.
-		tk.MustExec("recover table t_drop_after_t4")
-		recovered, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_drop_after_t4"))
+		tk.MustExec("recover table t_drop_before_gate")
+		recovered, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_drop_before_gate"))
 		require.NoError(t, err)
 		require.Equal(t, tableID, recovered.Meta().ID)
 		require.NotNil(t, recovered.Meta().Affinity)
@@ -1111,15 +1240,12 @@ func TestAffinityReconcileRechecksPendingGCUnderGate(t *testing.T) {
 	})
 
 	t.Run("gc_delete_range read failure under delete gate fails closed and clears suspects", func(t *testing.T) {
-		store, dom, tk, cli := setupReconcileTest(t, true)
+		store, dom, tk, cli := setupReconcileTest(t)
 		orphanID := ddl.GetTableAffinityGroupID(store.GetCodec(), 980001)
 
-		// Round 1 marks orphanID suspect.
-		cli.seedGroup(orphanID, 0)
+		cli.seedGroup(orphanID)
 		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-		require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
-		// Round 2 passes T4, then fails loadPendingGCPhysicalIDs inside deleteOrphanBatchUnderGate.
 		var injected atomic.Bool
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileDeleteGate", func() {
 			if injected.CompareAndSwap(false, true) {
@@ -1131,15 +1257,19 @@ func TestAffinityReconcileRechecksPendingGCUnderGate(t *testing.T) {
 		require.Error(t, err)
 		require.True(t, injected.Load())
 		require.True(t, cli.hasGroup(orphanID), "orphan must not be deleted when gate gc_delete_range recheck fails")
-		require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()), "suspectOrphans must be cleared when gate gc_delete_range recheck fails")
+
+		// Suspects were cleared: 1st clean round keeps orphanID; 2nd deletes it.
+		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+		require.True(t, cli.hasGroup(orphanID))
+		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+		require.False(t, cli.hasGroup(orphanID))
 	})
 
 	t.Run("panic under delete gate releases the gate", func(t *testing.T) {
-		store, dom, tk, cli := setupReconcileTest(t, true)
+		store, dom, tk, cli := setupReconcileTest(t)
 		orphanID := ddl.GetTableAffinityGroupID(store.GetCodec(), 980002)
-		cli.seedGroup(orphanID, 0)
+		cli.seedGroup(orphanID)
 		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-		require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
 		var injected atomic.Bool
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileDeleteGate", func() {
@@ -1153,7 +1283,6 @@ func TestAffinityReconcileRechecksPendingGCUnderGate(t *testing.T) {
 		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/mockAffinityReconcileLoadGCRangesErr")
 		require.True(t, injected.Load())
 
-		// Affinity DDL takes the gate, so it blocks forever if the panic leaked it.
 		tk2 := testkit.NewTestKit(t, store)
 		tk2.MustExec("use test")
 		done := make(chan error, 1)
@@ -1171,33 +1300,26 @@ func TestAffinityReconcileRechecksPendingGCUnderGate(t *testing.T) {
 }
 
 func TestAffinityReconcileSessionAcquireFailureClearsSuspects(t *testing.T) {
-	store, dom, tk, cli := setupReconcileTest(t, true)
+	store, dom, tk, cli := setupReconcileTest(t)
 	orphanID := ddl.GetTableAffinityGroupID(store.GetCodec(), 981001)
 
-	// Round 1 marks orphan suspect.
-	cli.seedGroup(orphanID, 0)
+	cli.seedGroup(orphanID)
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
 	// Round 2 fails sessPool.Get() -> suspectOrphans must be cleared.
 	ddl.RunAffinityReconcileTickWithClosedPoolForTest(context.Background(), dom.DDL())
 	require.True(t, cli.hasGroup(orphanID))
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
-	// Round 3 is the first re-observation after the cleared state -> must NOT delete yet.
+	// Round 3 is the first re-observation -> must NOT delete yet; Round 4 deletes.
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	require.True(t, cli.hasGroup(orphanID))
-	require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
-
-	// Round 4 confirms two consecutive observations and deletes.
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	require.False(t, cli.hasGroup(orphanID))
-	require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 }
 
 func TestAffinityReconcileOwnerLossInsideGateAbortsPDWrite(t *testing.T) {
 	t.Run("repair aborts without calling PD when ownership is lost inside gate", func(t *testing.T) {
-		store, dom, tk, cli := setupReconcileTest(t, true)
+		store, dom, tk, cli := setupReconcileTest(t)
 		tk.MustExec("create table t_owner_repair(a int) affinity='table'")
 		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_owner_repair"))
 		require.NoError(t, err)
@@ -1206,27 +1328,15 @@ func TestAffinityReconcileOwnerLossInsideGateAbortsPDWrite(t *testing.T) {
 
 		var isOwner atomic.Bool
 		isOwner.Store(true)
-		var reloadCount atomic.Int32
 		restore := ddl.ConfigureAffinityReconcilerForTest(dom.DDL(), ddl.AffinityReconcilerConfigForTest{
 			IsOwner: func() bool { return isOwner.Load() },
-			SchemaLoader: &hookSchemaLoader{
-				base: dom,
-				onReload: func() {
-					// Reload #1 is round 1 T3, #2 is round 2 T3, #3 is inside repairMissingBatchUnderGate.
-					if reloadCount.Add(1) == 3 {
-						isOwner.Store(false)
-					}
-				},
-			},
 		})
 		t.Cleanup(restore)
 
-		// Round 1 seeds a suspect orphan so we also verify suspectOrphans is cleared on abort.
-		cli.seedGroup(orphanID, 0)
+		// Round 1 marks orphanID suspect so we also verify suspectOrphans is cleared on abort.
+		cli.seedGroup(orphanID)
 		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-		require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
-		// Delete t_owner_repair's group so round 2 enters repairMissingBatchUnderGate.
 		cli.deleteGroupDirect(groupID)
 		var createCalled atomic.Bool
 		cli.mu.Lock()
@@ -1237,40 +1347,39 @@ func TestAffinityReconcileOwnerLossInsideGateAbortsPDWrite(t *testing.T) {
 			cli.onBeforeCreate = nil
 			cli.mu.Unlock()
 		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileRepairGate", func() {
+			isOwner.Store(false)
+		})
 
 		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 		require.False(t, isOwner.Load())
 		require.False(t, createCalled.Load(), "PD CreateAffinityGroups must not be called after ownership loss inside gate")
 		require.False(t, cli.hasGroup(groupID))
 		require.True(t, cli.hasGroup(orphanID))
-		require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
+
+		// Restore ownership: orphanID still requires 2 rounds because abort cleared suspects.
+		isOwner.Store(true)
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileRepairGate")
+		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+		require.True(t, cli.hasGroup(groupID))
+		require.True(t, cli.hasGroup(orphanID))
+		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+		require.False(t, cli.hasGroup(orphanID))
 	})
 
 	t.Run("delete aborts without calling PD when ownership is lost inside gate", func(t *testing.T) {
-		store, dom, tk, cli := setupReconcileTest(t, true)
+		store, dom, tk, cli := setupReconcileTest(t)
 		orphanID := ddl.GetTableAffinityGroupID(store.GetCodec(), 982002)
 
 		var isOwner atomic.Bool
 		isOwner.Store(true)
-		var reloadCount atomic.Int32
 		restore := ddl.ConfigureAffinityReconcilerForTest(dom.DDL(), ddl.AffinityReconcilerConfigForTest{
 			IsOwner: func() bool { return isOwner.Load() },
-			SchemaLoader: &hookSchemaLoader{
-				base: dom,
-				onReload: func() {
-					// Reload #1 is round 1 T3, #2 is round 2 T3, #3 is inside deleteOrphanBatchUnderGate.
-					if reloadCount.Add(1) == 3 {
-						isOwner.Store(false)
-					}
-				},
-			},
 		})
 		t.Cleanup(restore)
 
-		// Round 1 marks orphan suspect.
-		cli.seedGroup(orphanID, 0)
+		cli.seedGroup(orphanID)
 		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-		require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
 
 		var deleteCalled atomic.Bool
 		cli.mu.Lock()
@@ -1281,12 +1390,21 @@ func TestAffinityReconcileOwnerLossInsideGateAbortsPDWrite(t *testing.T) {
 			cli.onBeforeDelete = nil
 			cli.mu.Unlock()
 		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileDeleteGate", func() {
+			isOwner.Store(false)
+		})
 
-		// Round 2 loses ownership inside deleteOrphanBatchUnderGate right before PD delete.
 		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 		require.False(t, isOwner.Load())
 		require.False(t, deleteCalled.Load(), "PD BatchDeleteAffinityGroups must not be called after ownership loss inside gate")
 		require.True(t, cli.hasGroup(orphanID))
-		require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
+
+		// Restore ownership: orphanID still requires 2 rounds because abort cleared suspects.
+		isOwner.Store(true)
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileDeleteGate")
+		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+		require.True(t, cli.hasGroup(orphanID))
+		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+		require.False(t, cli.hasGroup(orphanID))
 	})
 }
