@@ -92,6 +92,7 @@ func PruneIndexesByWhereAndOrder(ds *logicalop.DataSource, paths []*util.AccessP
 	tablePaths := make([]*util.AccessPath, 0, 1)
 	mvIndexPaths := make([]*util.AccessPath, 0, 1)
 	indexMergeIndexPaths := make([]*util.AccessPath, 0, 1)
+	var partialIndexes []*util.AccessPath
 	preferMerge := ShouldPreferIndexMerge(ds)
 
 	// Check if IndexMerge hints specify specific index names
@@ -128,6 +129,10 @@ func PruneIndexesByWhereAndOrder(ds *logicalop.DataSource, paths []*util.AccessP
 		// Skip paths with nil Index
 		if path.Index == nil {
 			continue
+		}
+
+		if path.Index.HasCondition() {
+			partialIndexes = append(partialIndexes, path)
 		}
 
 		// Calculate coverage for this index
@@ -197,15 +202,29 @@ func PruneIndexesByWhereAndOrder(ds *logicalop.DataSource, paths []*util.AccessP
 	maxToKeep := max(threshold, defaultMaxIndexes)
 	result := buildFinalResult(tablePaths, mvIndexPaths, indexMergeIndexPaths, preferredIndexes, maxToKeep, onlyPruneZeroScore, req)
 
+	// Index membership can filter rows even when the key covers no additional
+	// interesting columns. Use spare slots for such paths after ranking keys, so
+	// the predicate cannot displace a more selective index.
+	rankedPathCount := len(result)
+	limit := len(tablePaths) + len(mvIndexPaths) + len(indexMergeIndexPaths) + maxToKeep
+	for _, path := range partialIndexes {
+		if !onlyPruneZeroScore && len(result) >= limit {
+			break
+		}
+		if !slices.Contains(result, path) && ds.HasMatchedNotNullNonKeyPredicate(path.Index) {
+			result = append(result, path)
+		}
+	}
+
 	failpoint.InjectCall("InjectCheckForIndexPrune", result)
 
 	// Safety check: if we ended up with nothing, return the original paths
-	if len(result) == 0 {
+	if rankedPathCount == 0 {
 		return paths
 	}
 
 	// Additional safety: if we only have table paths and MVIndex paths and no regular indexes, keep original
-	if len(result) == len(tablePaths)+len(mvIndexPaths) && len(preferredIndexes) == 0 {
+	if rankedPathCount == len(tablePaths)+len(mvIndexPaths) && len(preferredIndexes) == 0 {
 		return paths
 	}
 
