@@ -156,7 +156,20 @@ func TestSwissTable(t *testing.T) {
 			}
 		}
 		sz := m.RealBytes()
-		require.True(t, sz == 2165296, sz)
+		// Runtime hash randomness can change which tables split, even with a fixed map seed.
+		sm := ToSwissMap(m.M)
+		expected := uint64(unsafe.Sizeof(*sm.Data)) + uint64(sm.Data.dirLen)*uint64(unsafe.Sizeof(uintptr(0)))
+		tables := make(map[*testMapTable]struct{})
+		for i := range sm.Data.dirLen {
+			table := sm.Data.directoryAt(uintptr(i))
+			if _, seen := tables[table]; seen {
+				continue
+			}
+			tables[table] = struct{}{}
+			require.Zero(t, uint64(table.capacity)%testMapGroupSlots)
+			expected += uint64(unsafe.Sizeof(*table)) + uint64(table.capacity)/testMapGroupSlots*uint64(sm.Type.GroupSize)
+		}
+		require.Equal(t, expected, sz)
 		require.True(t, delta == 2702278, delta)
 		require.True(t, delta == int64(m.Bytes))
 		require.True(t, mockSeedForTest == m.unwrap().seed)
@@ -312,16 +325,18 @@ func TestMapABIMemoryConstants(t *testing.T) {
 		actual   SwissMapWrap
 		expected int
 	}{
-		{"MapStringToAny", ToSwissMap(make(map[string]any)), DefBucketMemoryUsageForMapStringToAny},
-		{"SetString", ToSwissMap(make(map[string]struct{})), DefBucketMemoryUsageForSetString},
-		{"SetFloat64", ToSwissMap(make(map[float64]struct{})), DefBucketMemoryUsageForSetFloat64},
-		{"SetInt64", ToSwissMap(make(map[int64]struct{})), DefBucketMemoryUsageForSetInt64},
+		{"MapStringToAny", ToSwissMap(map[string]any{"key": 1}), DefBucketMemoryUsageForMapStringToAny},
+		{"SetString", ToSwissMap(map[string]struct{}{"key": {}}), DefBucketMemoryUsageForSetString},
+		{"SetFloat64", ToSwissMap(map[float64]struct{}{1: {}}), DefBucketMemoryUsageForSetFloat64},
+		{"SetInt64", ToSwissMap(map[int64]struct{}{1: {}}), DefBucketMemoryUsageForSetInt64},
 		// The decimal set stores a pointer, whose target does not affect group size.
-		{"MapStringToDecimal", ToSwissMap(make(map[string]*int)), DefBucketMemoryUsageForMapStringToDecimal},
-		{"MapStringToString", ToSwissMap(make(map[string]string)), DefBucketMemoryUsageForMapStringToString},
+		{"MapStringToDecimal", ToSwissMap(map[string]*int{"key": nil}), DefBucketMemoryUsageForMapStringToDecimal},
+		{"MapStringToString", ToSwissMap(map[string]string{"key": "value"}), DefBucketMemoryUsageForMapStringToString},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			require.Zero(t, tc.actual.Data.dirLen)
+			require.NotNil(t, tc.actual.Data.dirPtr)
 			t.Logf("groupSize=%d memoryConstant=%d", tc.actual.Type.GroupSize, tc.expected)
 			metadata := reflect.ValueOf(*tc.actual.Type)
 			for _, name := range []string{"SlotSize", "KeysOff", "KeyStride", "ElemsOff", "ElemStride", "ElemOff", "Flags"} {
