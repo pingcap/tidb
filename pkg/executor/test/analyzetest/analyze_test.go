@@ -41,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics"
+	statsanalyze "github.com/pingcap/tidb/pkg/statistics/handle/analyze"
 	statstestutil "github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/analyzehelper"
@@ -2365,8 +2366,15 @@ partition by range (a) (
 	tk.MustExec(fmt.Sprintf(
 		"update mysql.stats_histograms set stats_ver = 1 where table_id = %d", p1ID,
 	))
+	// Only the last partition has v1 stats. Check storage before refreshing the cache.
+	ids := []int64{tblInfo.ID, p0ID, p1ID}
+	storageHandle := statsanalyze.NewHandleWithoutCache(h.Pool(), h.Pool(), h)
+	matches, err := storageHandle.AnalyzeVersionMatches(ids, statistics.Version2)
+	require.NoError(t, err)
+	require.False(t, matches)
+
 	h.ClearForTest()
-	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema(), p1ID, p0ID, tblInfo.ID))
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema(), ids...))
 	require.Equal(t, statistics.Version1, h.GetPhysicalTableStats(p1ID, tblInfo).StatsVer)
 	require.Equal(t, statistics.Version2, h.GetPhysicalTableStats(p0ID, tblInfo).StatsVer)
 
@@ -2385,6 +2393,14 @@ partition by range (a) (
 		"select count(*) from mysql.stats_histograms where table_id = %d and is_index = 0 and stats_ver = 2",
 		p1ID,
 	)).Check(testkit.Rows("4"))
+	matches, err = storageHandle.AnalyzeVersionMatches(ids, statistics.Version2)
+	require.NoError(t, err)
+	require.True(t, matches)
+
+	// Let BEGIN succeed, then fail the stats_meta read.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/statistics/handle/util/ExecRowsTimeout", "1*off->1*return()")
+	_, err = storageHandle.AnalyzeVersionMatches(ids, statistics.Version2)
+	require.ErrorContains(t, err, "inject timeout error")
 }
 
 func TestAnalyzeNDVRate(t *testing.T) {

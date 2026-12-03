@@ -49,6 +49,17 @@ type StatsCache interface {
 	statstypes.StatsCacheLoader
 }
 
+// StatsSaver saves ANALYZE results and the column or index statistics from a global merge.
+type StatsSaver interface {
+	statstypes.AnalyzeResultSaver
+	statstypes.ColOrIdxStatsSaver
+}
+
+// NewStatsSaver creates a saver that uses sessions from pool without a stats cache.
+func NewStatsSaver(pool util.SessionPool, lease util.LeaseGetter) StatsSaver {
+	return newStatsSaver(pool, lease)
+}
+
 // statsSaver saves analyze results and the stats of columns and indexes in the sessions of a
 // pool. The lease tells when a save is so slow that other TiDB nodes can miss it.
 type statsSaver struct {
@@ -70,6 +81,12 @@ type statsMetaReader struct {
 // It needs no stats cache.
 func newStatsMetaReader(pool util.SessionPool) *statsMetaReader {
 	return &statsMetaReader{pool: pool}
+}
+
+// NewStatsMetaReader creates a statstypes.StatsMetaReader that reads in the sessions of pool.
+// It needs no stats cache.
+func NewStatsMetaReader(pool util.SessionPool) statstypes.StatsMetaReader {
+	return newStatsMetaReader(pool)
 }
 
 // ReadWriter reads and writes the stats in the storage. It updates the stats cache only when it
