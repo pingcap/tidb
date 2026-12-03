@@ -513,6 +513,7 @@ mod tests {
                 &plan,
                 &schema,
                 collector,
+                None,
             )
             .unwrap();
             assert_eq!(result.stats.columns.len(), 1);

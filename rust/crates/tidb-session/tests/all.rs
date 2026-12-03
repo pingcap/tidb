@@ -178,6 +178,7 @@ mod executor_test_seqtest_seq_executor_test;
 mod ddl_db_test;
 mod ddl_table_split_test;
 mod executor_copr_cache_test;
+mod executor_analyze_test;
 mod executor_executor_failpoint_test;
 mod explain_analyze_shape_source;
 mod explain_plan_source;

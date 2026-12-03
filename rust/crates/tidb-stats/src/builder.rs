@@ -59,6 +59,10 @@ const TOPN_PRUNING_THRESHOLD: usize = 10;
 /// Go `bucketNDVDivisor`.
 const BUCKET_NDV_DIVISOR: i64 = 2;
 
+/// Go `statistics.EmptySampleItemSize`: `unsafe.Sizeof(SampleItem{})`, 96 =
+/// 72 (datum) + 8 (int) + 16 (handle interface).
+pub const EMPTY_SAMPLE_ITEM_SIZE: i64 = 96;
+
 /// One sampled value, in both the form the builder compares and the form the
 /// histogram stores.
 ///

@@ -50,7 +50,7 @@ use tidb_codec::encode_value;
 use tidb_codec::{append_value_refs_in_timezone, estimate_value_size};
 use tidb_charset::Collation;
 use tidb_datatype::{CollationCollator, Datum, EvalType, FieldType, FieldTypeCode};
-use tidb_stats::builder::{build_hist_and_topn, BuildOptions, SampleCollector, SampleItem};
+use tidb_stats::builder::{build_hist_and_topn, BuildOptions, SampleCollector, SampleItem, EMPTY_SAMPLE_ITEM_SIZE};
 use tidb_stats::cmsketch::TopN;
 use tidb_stats::histogram::Histogram;
 use tidb_stats::row_sample_collector::{
@@ -721,6 +721,7 @@ impl<'a> AnalyzeRun<'a> {
             slot_stats,
             sampled,
             1,
+            None,
         )
     }
 
@@ -731,6 +732,7 @@ impl<'a> AnalyzeRun<'a> {
         self,
         collector: RowSampleCollector,
         concurrency: usize,
+        mem_tracker: Option<&std::sync::Arc<tidb_memory::Tracker>>,
         decode_and_build_handle: impl FnMut(&mut Vec<Datum>) -> Result<tidb_kv::Handle, AnalyzeError>,
     ) -> Result<AnalyzedTable, AnalyzeError> {
         let (count, slots, samples) = collector.into_decoded_parts(decode_and_build_handle)?;
@@ -751,6 +753,7 @@ impl<'a> AnalyzeRun<'a> {
             slots,
             samples,
             concurrency,
+            mem_tracker,
         )
     }
 
@@ -762,17 +765,23 @@ impl<'a> AnalyzeRun<'a> {
         slot_stats: Vec<tidb_stats::row_sample_collector::SlotStats>,
         sampled: Vec<tidb_stats::row_sample_collector::SampledRow>,
         concurrency: usize,
+        mem_tracker: Option<&std::sync::Arc<tidb_memory::Tracker>>,
     ) -> Result<AnalyzedTable, AnalyzeError> {
         // Go `buildSamplingStats`' build half: one `samplingBuildTask` per
         // column, then per index, run by `subBuildWorker`s.
         let column_count = plan.columns.len();
         let total = column_count + plan.indexes.len();
         let build = |slice_pos: usize| -> Result<Option<AnalyzedHistogram>, AnalyzeError> {
-            if slice_pos < column_count {
-                Self::build_column(plan, options, scanned_rows, &slot_stats, &sampled, slice_pos)
+            let mut memory = CollectorMemory::new(mem_tracker);
+            let built = if slice_pos < column_count {
+                Self::build_column(plan, options, scanned_rows, &slot_stats, &sampled, slice_pos, &mut memory)
             } else {
-                Self::build_index(plan, options, scanned_rows, &slot_stats, &sampled, slice_pos - column_count).map(Some)
-            }
+                Self::build_index(plan, options, scanned_rows, &slot_stats, &sampled, slice_pos - column_count, &mut memory)
+                    .map(Some)
+            };
+            // Go `releaseCollectorMemory`, after the build or its error.
+            memory.release_collector();
+            built
         };
         let built = (0..total).map(|_| std::sync::Mutex::new(None)).collect::<Vec<_>>();
         let (task_tx, task_rx) = crossbeam_channel::bounded::<usize>(total.max(1));
@@ -833,11 +842,15 @@ impl<'a> AnalyzeRun<'a> {
         slot_stats: &[tidb_stats::row_sample_collector::SlotStats],
         sampled: &[tidb_stats::row_sample_collector::SampledRow],
         position: usize,
+        memory: &mut CollectorMemory<'_>,
     ) -> Result<Option<AnalyzedHistogram>, AnalyzeError> {
         let column = &plan.columns[position];
         if plan.virtual_columns.contains(&column.id) {
             return Ok(None);
         }
+        // Go: "consume mandatory memory at the beginning, including empty
+        // SampleItems of all sample rows"; 8 is the slice's pointer.
+        memory.consume_collector(sampled.len() as i64 * (8 + EMPTY_SAMPLE_ITEM_SIZE));
         let slot = &slot_stats[position];
         let mut collected = SampleCollector {
             samples: Vec::new(),
@@ -860,7 +873,13 @@ impl<'a> AnalyzeRun<'a> {
             if value_length(sampled_value) > MAX_SAMPLE_VALUE_LENGTH {
                 continue;
             }
-            let value = column.stored_value(sampled_value).into_owned();
+            let value = column.stored_value(sampled_value);
+            // Go: a collation key is new bytes (`collator.Key`), charged as
+            // its capacity.
+            if let Cow::Owned(Datum::Bytes(key)) = &value {
+                memory.consume_buffered(key.capacity() as i64);
+            }
+            let value = value.into_owned();
             collected.samples.push(SampleItem {
                 encoded: encode_key_of(&value, &plan.time_zone)?,
                 value,
@@ -874,7 +893,9 @@ impl<'a> AnalyzeRun<'a> {
         if plan.unique_covered[position] {
             built_with.num_topn = 0;
         }
+        memory.flush_buffered();
         let built = build_hist_and_topn(column.id, &collected, built_with, true);
+        memory.consume_final(&built.histogram, built.topn.as_ref());
         Ok(Some(AnalyzedHistogram {
             id: column.id,
             stats_ver: STATS_VERSION_2,
@@ -892,8 +913,12 @@ impl<'a> AnalyzeRun<'a> {
         slot_stats: &[tidb_stats::row_sample_collector::SlotStats],
         sampled: &[tidb_stats::row_sample_collector::SampledRow],
         position: usize,
+        memory: &mut CollectorMemory<'_>,
     ) -> Result<AnalyzedHistogram, AnalyzeError> {
         let index = &plan.indexes[position];
+        // Go: "8 is size of reference, 8 is the size of
+        // `b := make([]byte, 0, 8)`".
+        memory.consume_collector(sampled.len() as i64 * (8 + EMPTY_SAMPLE_ITEM_SIZE + 8));
         let slot = &slot_stats[plan.index_slot(position)];
         let mut collected = SampleCollector {
             samples: Vec::new(),
@@ -907,6 +932,10 @@ impl<'a> AnalyzeRun<'a> {
             let Some(encoded) = plan.index_sample(index, &row.columns)? else {
                 continue;
             };
+            // Go: "We already accounted 8 bytes before the loop started".
+            if encoded.capacity() > 8 {
+                memory.consume_buffered(encoded.capacity() as i64 - 8);
+            }
             collected.samples.push(SampleItem {
                 value: Datum::Bytes(encoded.clone()),
                 encoded,
@@ -920,7 +949,9 @@ impl<'a> AnalyzeRun<'a> {
         if index.single_column_unique {
             built_with.num_topn = 0;
         }
+        memory.flush_buffered();
         let built = build_hist_and_topn(index.id, &collected, built_with, false);
+        memory.consume_final(&built.histogram, built.topn.as_ref());
         Ok(AnalyzedHistogram {
             id: index.id,
             stats_ver: STATS_VERSION_2,
@@ -928,6 +959,80 @@ impl<'a> AnalyzeRun<'a> {
             topn: built.topn,
             fm_sketch: slot.fm_sketch.clone(),
         })
+    }
+}
+
+/// Go `subBuildWorker`'s accounting of one build task on the columns
+/// executor's tracker: the collector's mandatory and buffered bytes
+/// (`collector.MemSize`), released after the build, and the built
+/// histogram's and TopN's bytes, kept.
+struct CollectorMemory<'a> {
+    tracker: Option<&'a std::sync::Arc<tidb_memory::Tracker>>,
+    /// Go `collector.MemSize`.
+    collector_mem_size: i64,
+    /// Go `curBufferedMemSize`: charges not yet sent to the tracker.
+    cur_buffered: i64,
+    /// Go `totalBuffered`: bytes that become part of `collector.MemSize`.
+    total_buffered: i64,
+}
+
+impl<'a> CollectorMemory<'a> {
+    fn new(tracker: Option<&'a std::sync::Arc<tidb_memory::Tracker>>) -> Self {
+        Self { tracker, collector_mem_size: 0, cur_buffered: 0, total_buffered: 0 }
+    }
+
+    fn consume_collector(&mut self, bytes: i64) {
+        self.collector_mem_size = bytes;
+        if let Some(tracker) = self.tracker {
+            let _ = tracker.consume(bytes);
+        }
+    }
+
+    /// Go `consumeBuffered`.
+    fn consume_buffered(&mut self, bytes: i64) {
+        self.total_buffered += bytes;
+        if let Some(tracker) = self.tracker {
+            let _ = tracker.buffered_consume(&mut self.cur_buffered, bytes);
+        }
+    }
+
+    /// Go `flushBuffered(&collectorMemSize)`.
+    fn flush_buffered(&mut self) {
+        if self.cur_buffered != 0 {
+            if let Some(tracker) = self.tracker {
+                let _ = tracker.consume(self.cur_buffered);
+            }
+            self.cur_buffered = 0;
+        }
+        self.collector_mem_size += self.total_buffered;
+        self.total_buffered = 0;
+    }
+
+    /// Go `finalMemSize := hist.MemoryUsage() + topn.MemoryUsage()`.
+    fn consume_final(&self, histogram: &Histogram, topn: Option<&TopN>) {
+        if let Some(tracker) = self.tracker {
+            let final_mem_size = histogram.memory_usage() + topn.map_or(0, |topn| topn.memory_usage() as i64);
+            let _ = tracker.consume(final_mem_size);
+        }
+    }
+
+    /// Go `releaseCollectorMemory`.
+    fn release_collector(&mut self) {
+        let Some(tracker) = self.tracker else {
+            return;
+        };
+        let collector_mem_size = self.collector_mem_size;
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/executor/analyzeSamplingBuildBeforeReleaseCollectorMemory",
+            &mut (collector_mem_size, tracker.bytes_consumed()),
+        );
+        debug_assert!(collector_mem_size >= 0, "collector memory size should be non-negative");
+        tracker.release(collector_mem_size);
+        self.collector_mem_size = 0;
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/executor/analyzeSamplingBuildAfterReleaseCollectorMemory",
+            &mut (collector_mem_size, tracker.bytes_consumed()),
+        );
     }
 }
 
@@ -1098,6 +1203,7 @@ mod tests {
                     slots,
                     Vec::new(),
                     1,
+                    None,
                 )
                 .unwrap();
                 let expected = if unique {
@@ -1146,7 +1252,7 @@ mod tests {
         };
         let run = AnalyzeRun::start(&plan, &options, Some(100)).unwrap();
         let built = run
-            .finish_collector(collector, 2, |row| {
+            .finish_collector(collector, 2, None, |row| {
                 for datum in row.iter_mut() {
                     let Datum::Bytes(bytes) = datum else {
                         panic!("expected encoded sample")

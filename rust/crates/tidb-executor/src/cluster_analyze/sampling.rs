@@ -881,7 +881,7 @@ where
         snapshot,
         &plan,
         &schema,
-        collector,
+        collector,        Some(&mem_tracker),
     )
 }
 
@@ -1025,10 +1025,11 @@ pub(super) fn finish_samples(
     plan: &AnalyzePlan,
     schema: &SamplingSchema,
     collector: tidb_stats::row_sample_collector::RowSampleCollector,
+    mem_tracker: Option<&std::sync::Arc<tidb_memory::Tracker>>,
 ) -> Result<super::AnalyzeReport, AnalyzeError> {
     let run = crate::analyze::AnalyzeRun::start(plan, &statement.options, realtime_count)?;
     let timezone = statement.eval_context.session_zone();
-    let analyzed = run.finish_collector(collector, statement.sampling_stats_concurrency, |row| {
+    let analyzed = run.finish_collector(collector, statement.sampling_stats_concurrency, mem_tracker, |row| {
         let handle = schema.decode_handle(row, &timezone)?;
         virtuals.materialize(row, &statement.eval_context)?;
         Ok(handle)

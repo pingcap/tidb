@@ -981,6 +981,16 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   author answers each row (add the call, cite or Go-name the counterpart,
   or name the structure doing it). Go `defer` -> Rust `Drop`: a port that
   names a type reaches its `drop` body.
+- [x] R5-74 (2026-12-03) analyzeSamplingBuild{Before,After}ReleaseCollectorMemory
+  with Go TestAnalyzeV2ReleaseColumnCollectorMemoryImmediately. Found: the
+  Rust subBuildWorker charged nothing to the columns executor's tracker; Go
+  charges each collector's mandatory bytes (EmptySampleItemSize = 96 per
+  sample) and its collation-key or index-key bytes during the build,
+  releases them after it, and keeps the histogram's and TopN's bytes, so
+  tidb_mem_quota_analyze and the global analyze tracker saw the build.
+  Deferred: mockAnalyzeMergeWorkerSlowConsume (Go's test drives the
+  instance memory-limit handler over a live session manager, which the
+  TestKit stack does not run).
 - [x] R5-73 (2026-12-03) copr rate-limit failpoints (ticase-4169/4170/4171,
   testRateLimitActionMockConsumeAndAssert in copr and distsql,
   testRateLimitActionMockWaitMax) with Go TestCoprocessorOOMAction and
