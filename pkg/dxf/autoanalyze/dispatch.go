@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
+	statsautoanalyze "github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze"
 	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
 	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
@@ -180,8 +181,10 @@ func runAsTask(
 	failpoint.InjectCall("afterFindActiveTask")
 	adopted := task != nil
 	if adopted {
-		adopted = waitTask(ctx, task, killed, killedByShutdown) == nil
+		_, waitErr := waitTask(ctx, task, killed, killedByShutdown)
+		adopted = waitErr == nil
 	}
+	stopped := false
 	if !adopted {
 		// A kill up to here ends the statement before it has a task of its own.
 		if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
@@ -191,7 +194,7 @@ func runAsTask(
 		if err != nil {
 			return err
 		}
-		err = waitTask(ctx, task, killed, killedByShutdown)
+		stopped, err = waitTask(ctx, task, killed, killedByShutdown)
 	}
 	if err == nil {
 		// The statement ran on another node, which does not update the stats cache of this node.
@@ -200,6 +203,9 @@ func runAsTask(
 	}
 	if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
 		err = killErr
+	}
+	if stopped && kerneltype.IsNextGen() {
+		failLeftJobs(sctx, taskMeta, procID)
 	}
 	statslogutil.StatsLogger().Info("auto analyze dispatched through DXF",
 		zap.Int64("taskID", task.ID), zap.String("taskKey", task.Key), zap.Bool("adopted", adopted),
@@ -322,10 +328,10 @@ func targetScope() string {
 	return ""
 }
 
-// waitTask waits until the task succeeds. A kill also cancels the task and waits for its end,
-// at most cancelWaitTimeout. If the kill comes from the shutdown of this node, the task is not
-// cancelled, and only the wait ends.
-func waitTask(ctx context.Context, task *proto.TaskBase, killed <-chan struct{}, killedByShutdown func() bool) error {
+// waitTask waits until the task succeeds, and reports whether the task has stopped. A kill also
+// cancels the task and waits for its end, at most cancelWaitTimeout. If the kill comes from the
+// shutdown of this node, the task is not cancelled, and only the wait ends.
+func waitTask(ctx context.Context, task *proto.TaskBase, killed <-chan struct{}, killedByShutdown func() bool) (stopped bool, _ error) {
 	waitCtx, stopWaiting := context.WithCancel(ctx)
 	defer stopWaiting()
 	// The wait blocks this goroutine, so a helper goroutine ends it at a kill.
@@ -336,22 +342,38 @@ func waitTask(ctx context.Context, task *proto.TaskBase, killed <-chan struct{},
 		case <-waitCtx.Done():
 		}
 	}()
-	found, err := handle.WaitTaskDoneOrPausedWithResult(waitCtx, task.ID)
+	stoppedTask, err := handle.WaitTaskDoneOrPausedWithResult(waitCtx, task.ID)
 	// At a shutdown, keep the task: the next stats owner waits for it. The task fails only if
 	// this node runs the subtask, because the shutdown also kills that statement.
 	if err != nil && waitCtx.Err() != nil && !killedByShutdown() {
 		cancelCtx, cancel := context.WithTimeout(ctx, cancelWaitTimeout)
 		defer cancel()
 		cancelTask(cancelCtx, task.Key)
-		found, err = handle.WaitTaskDoneOrPausedWithResult(cancelCtx, task.ID)
+		stoppedTask, err = handle.WaitTaskDoneOrPausedWithResult(cancelCtx, task.ID)
 	}
 	if err != nil {
-		return errors.Trace(err)
+		// A task that did not succeed comes with an error.
+		return stoppedTask != nil, errors.Trace(err)
 	}
-	if found.State != proto.TaskStateSucceed {
-		return errors.Errorf("auto analyze task %d stopped with state %s", task.ID, found.State)
+	if stoppedTask.State != proto.TaskStateSucceed {
+		return true, errors.Errorf("auto analyze task %d stopped with state %s", task.ID, stoppedTask.State)
 	}
-	return nil
+	return true, nil
+}
+
+// failLeftJobs fails the unfinished jobs that a crashed next-gen DXF service node leaves. The
+// periodic cleanup skips them if the node restarts with the same IP:Port.
+func failLeftJobs(sctx sessionctx.Context, meta *TaskMeta, procID uint64) {
+	is := sctx.GetLatestInfoSchema()
+	dbInfo, dbExists := is.SchemaByID(meta.DBID)
+	tblInfo, tblExists := is.TableInfoByID(meta.TableID)
+	if !dbExists || !tblExists {
+		return
+	}
+	if err := statsautoanalyze.FailUnfinishedAnalyzeJobs(sctx, dbInfo.Name.O, tblInfo.Name.O, procID); err != nil {
+		statslogutil.StatsLogger().Warn("fail the jobs left by an auto analyze task failed",
+			zap.Int64("tableID", meta.TableID), zap.Error(err))
+	}
 }
 
 // cancelTask cancels the task, and tries again on failure until ctx is done.
