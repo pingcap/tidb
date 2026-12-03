@@ -15,9 +15,12 @@
 package core
 
 import (
+	"slices"
+
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
+	"github.com/pingcap/tidb/pkg/planner/util"
 )
 
 // preparePossibleProperties traverses the plan tree by a post-order method,
@@ -35,6 +38,42 @@ func preparePossibleProperties(lp base.LogicalPlan) [][]*expression.Column {
 			}
 		}
 		childrenProperties = append(childrenProperties, preparePossibleProperties(child))
+		if proj, ok := lp.(*logicalop.LogicalProjection); ok {
+			prepareProjectedTopNIndexSchema(proj, child)
+		}
 	}
 	return lp.PreparePossibleProperties(lp.Schema(), childrenProperties...)
+}
+
+// A v8.5 TopN forwards its child's schema. When a projection consumes that
+// TopN, only projected columns, order keys and partition keys are required.
+// Keep them in the child's order for PhysicalLimit.ResolveIndices.
+func prepareProjectedTopNIndexSchema(proj *logicalop.LogicalProjection, child base.LogicalPlan) {
+	topN, ok := child.(*logicalop.LogicalTopN)
+	if !ok {
+		return
+	}
+	ds, ok := topN.Children()[0].(*logicalop.DataSource)
+	if !ok || !slices.ContainsFunc(ds.PossibleAccessPaths, func(path *util.AccessPath) bool {
+		return path.NotNullPredicate != nil
+	}) {
+		return
+	}
+	required := expression.ExtractColumnsFromExpressions(nil, proj.Exprs, nil)
+	for _, item := range topN.ByItems {
+		required = append(required, expression.ExtractColumns(item.Expr)...)
+	}
+	for _, item := range topN.GetPartitionBy() {
+		required = append(required, item.Col)
+	}
+	needed := expression.NewSchema(required...)
+	output := expression.NewSchema()
+	for _, col := range ds.Schema().Columns {
+		if needed.Contains(col) {
+			output.Append(col)
+		}
+	}
+	if output.Len() > 0 {
+		ds.PartialIndexParentSchema = output
+	}
 }

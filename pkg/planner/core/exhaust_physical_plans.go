@@ -2498,6 +2498,11 @@ func getPhysLimits(lt *logicalop.LogicalTopN, prop *property.PhysicalProperty) [
 	if !pushLimitOrTopNForcibly(lt, true) {
 		allTaskTypes = append(allTaskTypes, property.RootTaskType)
 	}
+	schema := lt.Schema()
+	if ds, ok := lt.Children()[0].(*logicalop.DataSource); ok && ds.PartialIndexParentSchema != nil {
+		// Use the same output slots when an ordered index turns this TopN into a limit.
+		schema = ds.PartialIndexParentSchema
+	}
 	ret := make([]base.PhysicalPlan, 0, len(allTaskTypes))
 	for _, tp := range allTaskTypes {
 		resultProp := &property.PhysicalProperty{TaskTp: tp, ExpectedCnt: float64(lt.Count + lt.Offset), SortItems: p.SortItems, CTEProducerStatus: prop.CTEProducerStatus}
@@ -2506,7 +2511,7 @@ func getPhysLimits(lt *logicalop.LogicalTopN, prop *property.PhysicalProperty) [
 			Offset:      lt.Offset,
 			PartitionBy: lt.GetPartitionBy(),
 		}.Init(lt.SCtx(), lt.StatsInfo(), lt.QueryBlockOffset(), resultProp)
-		limit.SetSchema(lt.Schema())
+		limit.SetSchema(schema)
 		ret = append(ret, limit)
 	}
 	return ret
