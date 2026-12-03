@@ -1275,15 +1275,15 @@ func TestMaskingPolicyComparisonOnNotNullColumn(t *testing.T) {
 	}
 	for _, declaration := range []string{"not null", "null"} {
 		tk.MustExec("create table cmp_source(id int primary key, u int unsigned " + declaration +
-			", ti tinyint " + declaration + ", b bigint " + declaration + ", key(u))")
-		tk.MustExec("insert into cmp_source values (1, 1, 1, 1)")
+			", ti tinyint " + declaration + ", b bigint " + declaration + ", tm time " + declaration + ", key(u))")
+		tk.MustExec("insert into cmp_source values (1, 1, 1, 1, '12:34:56')")
 		for _, tc := range cases {
 			tk.MustQuery("select " + tc.expr + " from cmp_source").Check(testkit.Rows(tc.raw))
 		}
 		for _, tc := range derived {
 			tk.MustQuery("select " + tc.expr + " from cmp_source").Check(testkit.Rows(tc.raw))
 		}
-		for _, col := range []string{"u", "ti", "b"} {
+		for _, col := range []string{"u", "ti", "b", "tm"} {
 			tk.MustExec("create masking policy p_" + col + " on cmp_source(" + col + ") as mask_null(" + col + ")")
 		}
 		for _, tc := range cases {
@@ -1345,6 +1345,34 @@ func TestMaskingPolicyComparisonOnNotNullColumn(t *testing.T) {
 		tk.MustExec("alter table cmp_source disable masking policy p_b")
 		tk.MustQuery("select b, b <=> 18446744073709551615, 18446744073709551615 <=> b from cmp_source").
 			Check(testkit.Rows("1 0 0"))
+
+		// An invalid TIME literal can match a policy's string result. Keep
+		// the original comparison until the policy has been substituted.
+		tk.MustExec("alter table cmp_source modify masking policy p_tm set expression = 'not-a-time'")
+		for _, expr := range []string{
+			"tm <=> 'not-a-time'",
+			"'not-a-time' <=> tm",
+			"if(tm <=> 'not-a-time', 1, 0)",
+			"case when tm <=> 'not-a-time' then 1 else 0 end",
+		} {
+			tk.MustQuery("select tm, " + expr + " from cmp_source").Check(testkit.Rows("not-a-time 1"))
+			tk.MustQuery("select x from (select " + expr + " as x from cmp_source) s").Check(testkit.Rows("1"))
+		}
+		if declaration == "null" {
+			tk.MustExec("insert into cmp_source values (2, 2, 2, 2, null)")
+			tk.MustQuery("select tm, tm <=> 'not-a-time', 'not-a-time' <=> tm from cmp_source where id = 2").
+				Check(testkit.Rows("not-a-time 1 1"))
+		}
+		tk.MustQuery("select tm from cmp_source where tm <=> 'not-a-time'").Check(testkit.Rows())
+		tk.MustExec("alter table cmp_source disable masking policy p_tm")
+		tk.MustQuery("select tm, tm <=> 'not-a-time', 'not-a-time' <=> tm from cmp_source where id = 1").
+			Check(testkit.Rows("12:34:56 0 0"))
+		if declaration == "null" {
+			// Other columns still have policies, but an unmasked NULL TIME
+			// must not match the invalid literal's failed cast.
+			tk.MustQuery("select tm, tm <=> 'not-a-time', 'not-a-time' <=> tm from cmp_source where id = 2").
+				Check(testkit.Rows("<nil> 0 0"))
+		}
 		tk.MustExec("drop table cmp_source")
 	}
 }

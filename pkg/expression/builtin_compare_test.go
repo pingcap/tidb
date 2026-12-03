@@ -507,4 +507,18 @@ func TestRefineArgsWithNullableColumn(t *testing.T) {
 			}
 		}
 	}
+
+	// An invalid TIME constant must keep the column dependency for masking,
+	// without making a NULL column match the failed cast's NULL result.
+	durationColumn := &Column{RetType: types.NewFieldType(mysql.TypeDuration)}
+	invalidDuration := primitiveValsToConstants(ctx, []any{"not-a-time"})[0]
+	for _, args := range [][]Expression{{durationColumn, invalidDuration}, {invalidDuration, durationColumn}} {
+		expr, err := NewFunction(skipNotNullFoldingBuildContext{ctx}, ast.NullEQ, types.NewFieldType(mysql.TypeLonglong), args...)
+		require.NoError(t, err)
+		require.Equal(t, []*Column{durationColumn}, ExtractColumns(expr))
+		value, isNull, err := expr.EvalInt(ctx, chunk.MutRowFromValues(nil).ToRow())
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Zero(t, value)
+	}
 }
