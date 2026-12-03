@@ -588,12 +588,22 @@ func testPartialIndexReaderOutput(t *testing.T, tk *testkit.TestKit) {
 	tk.MustExec("create table r(a bigint, b bigint)")
 	tk.MustExec("insert into r values (1,4),(2,4),(3,4)")
 
-	// v is narrower than a. TopN needs a to sort, and the join references a twice.
-	// If either uses v as an output placeholder, the reader must supply it.
-	top := "select 1 from s where v is not null order by a limit 1"
-	join := "select count(*) from s join r on s.a=r.a and s.a+1<r.b where s.v is not null"
-	for _, q := range []string{top, join} {
-		tk.MustQuery(q).Check(testkit.Rows("1"))
+	// The count can use a table scan. Keep its result check, and exercise the
+	// index reader with the same join predicates and an explicit output column.
+	join := " join r on s.a=r.a and s.a+1<r.b where s.v is not null"
+	tk.MustQuery("select count(*) from s" + join).Check(testkit.Rows("1"))
+	for _, tc := range []struct {
+		sql  string
+		want string
+	}{
+		{"select 1 from s where v is not null order by a limit 1", "1"},
+		{"select s.a from s force index(ix)" + join, "2"},
+	} {
+		plan := tk.MustQuery("explain format='brief' " + tc.sql)
+		plan.MultiCheckContain([]string{"IndexReader", "table:s, index:ix(a)"})
+		plan.CheckNotContain("IndexLookUp")
+		plan.CheckNotContain("test.s.v")
+		tk.MustQuery(tc.sql).Check(testkit.Rows(tc.want))
 	}
 
 	// A window with no arguments still exposes all of its child's output slots.
@@ -686,20 +696,22 @@ func TestSingleScanUnderJoin(t *testing.T) {
 		tk.MustExec("insert into k values (1), (2), (3), (4)")
 		for _, tc := range []struct {
 			sql        string
+			joinOp     string
 			singleScan bool
 			result     []string
 		}{
 			// `c is null` is covered by the prefix of c, so t is read in a single scan.
-			{"select /*+ use_index(t, ibc) hash_join(t) */ count(*) from k join t on t.id = k.id where t.b = 1 and t.c is null", true, []string{"2"}},
-			{"select /*+ use_index(t, ibc) merge_join(t) */ k.id from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", true, []string{"1", "3"}},
-			{"select /*+ inl_join(t) use_index(t, ibc) */ k.id, t.id from k join t on t.b = k.id where t.c is null order by k.id, t.id", true, []string{"1 1", "1 3", "2 4"}},
+			{"select /*+ use_index(t, ibc) hash_join(t) */ count(*) from k join t on t.id = k.id where t.b = 1 and t.c is null", "HashJoin", true, []string{"2"}},
+			{"select /*+ use_index(t, ibc) merge_join(t) */ k.id from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", "MergeJoin", true, []string{"1", "3"}},
+			{"select /*+ inl_join(t) use_index(t, ibc) */ k.id, t.id from k join t on t.b = k.id where t.c is null order by k.id, t.id", "IndexJoin", true, []string{"1 1", "1 3", "2 4"}},
 			// Columns that the index does not have, or only has a prefix of, still need the table.
-			{"select /*+ use_index(t, ibc) hash_join(t) */ k.id, t.d from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", false, []string{"1 1", "3 3"}},
-			{"select /*+ use_index(t, ibc) hash_join(t) */ k.id, t.c from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", false, []string{"1 <nil>", "3 <nil>"}},
-			{"select /*+ use_index(t, ibc) hash_join(t) */ k.id from k join t on t.id = k.id where t.b = 1 and t.c = 'abcdefg' order by k.id", false, []string{"2"}},
+			{"select /*+ use_index(t, ibc) hash_join(t) */ k.id, t.d from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", "HashJoin", false, []string{"1 1", "3 3"}},
+			{"select /*+ use_index(t, ibc) hash_join(t) */ k.id, t.c from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", "HashJoin", false, []string{"1 <nil>", "3 <nil>"}},
+			{"select /*+ use_index(t, ibc) hash_join(t) */ k.id from k join t on t.id = k.id where t.b = 1 and t.c = 'abcdefg' order by k.id", "HashJoin", false, []string{"2"}},
 		} {
 			plan := fmt.Sprintf("%v", tk.MustQuery("explain format = 'brief' "+tc.sql).Rows())
 			require.Contains(t, plan, "index:ibc", tc.sql)
+			require.Contains(t, plan, tc.joinOp, tc.sql)
 			if tc.singleScan {
 				require.NotContains(t, plan, "IndexLookUp", tc.sql)
 			} else {
