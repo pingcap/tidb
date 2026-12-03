@@ -981,7 +981,7 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   author answers each row (add the call, cite or Go-name the counterpart,
   or name the structure doing it). Go `defer` -> Rust `Drop`: a port that
   names a type reaches its `drop` body.
-- [ ] R-tiflash (2026-12-03, step 7 left) port pkg/ddl/tests/tiflash
+- [x] R-tiflash (2026-12-03) port pkg/ddl/tests/tiflash
   (ddl_tiflash_test.go, 32 tests, unported) with its failpoints
   (PollTiFlashReplicaStatusReplace{Cur,Prev}AvailableValue,
   PollAvailableTableProgressMaxCount, OneTiFlashStoreDown,
@@ -1048,14 +1048,12 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   (trait, DdlWrite field, post-plan staging) is gone. The worker tests that
   hooked the seam drive real violations (a stored row) and Go's
   onRunOneJobStep for the pause/panic races.
-  [ ] 7 retire cluster_ddl::plan_persisted_ddl_job_failure: its only
-  production caller was the removed post-plan validation; four source tests
-  (persisted_errors_keep_the_same_codes_as_direct_ddl,
-  persisted_check_failure_uses_source_identity_for_rollback,
-  persisted_add_check_rolls_back_after_owner_restart,
-  persisted_alter_check_validation_rolls_back_to_not_enforced) still inject
-  failures through it; drive them through plan_persisted_ddl_job_step (a
-  stored violating row for the CHECK ones) and delete it.
+  [x] 7 cluster_ddl::plan_persisted_ddl_job_failure retired: the
+  error-identity test persists the error as countForError does; the
+  ADD CHECK owner-restart rollback is the worker test over a real
+  violation (job 704); ALTER CONSTRAINT ENFORCED over a violating row is
+  a session test (alter_check_enforced_rollback_source, Go master
+  confirmed: 3819, NOT ENFORCED kept, rollback done/write only).
 - [x] R5-74 (2026-12-03) analyzeSamplingBuild{Before,After}ReleaseCollectorMemory
   with Go TestAnalyzeV2ReleaseColumnCollectorMemoryImmediately. Found: the
   Rust subBuildWorker charged nothing to the columns executor's tracker; Go

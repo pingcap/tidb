@@ -36,6 +36,7 @@ mod add_truncate_partition_source;
 mod aggregate_arith_source;
 mod aggregate_edge_semantics_source;
 mod alter_add_check_existing_source;
+mod alter_check_enforced_rollback_source;
 mod alter_sequence_increment_source;
 mod alter_ttl_source;
 mod analyze_histogram_option_source;

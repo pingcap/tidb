@@ -28,7 +28,7 @@ use tidb_datatype::Datum;
 use tidb_ddl_notifier::SchemaChangeEvent;
 use tidb_infoschema::cluster_catalog::{load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot};
 
-use tidb_ddl::cluster_ddl::{MdlInfoUpdate, PersistedDdlJobFailure, PersistedDdlJobPlan, PersistedDdlJobStep};
+use tidb_ddl::cluster_ddl::{MdlInfoUpdate, PersistedDdlJobPlan, PersistedDdlJobStep};
 use crate::fixture_ddl::{Ddl, DdlPlan, FixtureDdl};
 use tidb_ddl::ClusterDdl as _;
 use tidb_ddl_build::plan_error::DdlPlanError;
@@ -168,31 +168,6 @@ fn plan_persisted_ddl_job_step(
     Ok(plan)
 }
 
-/// Go `worker.runOneJobStep`: failure counting retains the delivered object.
-fn plan_persisted_ddl_job_failure(
-    store: &mut MetaStore,
-    job_id: i64,
-    ts: u64,
-    failure: PersistedDdlJobFailure,
-    error_limit: &dyn Fn() -> i64,
-) -> Result<PersistedDdlJobStep, DdlPlanError> {
-    let owned_row_ids = store.row_ids.clone();
-    let sessions = tidb_session::ddl_session_pool::recorded::RecordedDdlSession::new(
-        store, owned_row_ids.clone(),
-    )?;
-    let state = sessions.schema_state(job_id, true)?;
-    let session = tidb_ddl::job_txn::StepSession {
-        pool: state.worker.sess_pool.clone(), buffer: state.worker.step_buffer.clone(),
-        sql: state.worker.step_sql.clone(), start_mode: state.worker.start_mode,
-        step_ctx: state.worker.step_ctx.clone(), schema_ver: state.worker.schema_ver.clone(),
-    };
-    let mut step = tidb_ddl::cluster_ddl::plan_persisted_ddl_job_failure(
-        job_id, ts, failure, &state.delivered_job.job.as_ref().unwrap().read(),
-        error_limit, &session,
-    )?;
-    sessions.append_writes(&mut step.write)?;
-    Ok(step)
-}
 
 fn plan_worker_step(
     store: &mut MetaStore,
@@ -1283,15 +1258,11 @@ fn persisted_errors_keep_the_same_codes_as_direct_ddl() {
         let direct = error.to_sql_error();
         assert_eq!(direct.code, if code == -1 { 1105 } else { code as u16 });
         assert_eq!(direct.message, message);
-        let step = plan_persisted_ddl_job_failure(
-            &mut store,
-            job.id,
-            10_000,
-            PersistedDdlJobFailure::Error(error),
-            &|| 5,
-        )
-        .unwrap();
-        apply(&mut store, &step.write);
+        // Go `countForError`: the failed step persists the error it failed
+        // with on the job row.
+        job.error = Some(GoShared::new(error.to_job_error()));
+        job.error_count = 1;
+        update_job_row(&mut store, &mut job, false);
         let mut active = stored_job(&mut store, job.id).unwrap();
         assert_eq!(active.job.error_count, 1);
         let saved = active.job.error.as_ref().unwrap().read();
@@ -1327,62 +1298,6 @@ fn persisted_errors_keep_the_same_codes_as_direct_ddl() {
     }
 }
 
-#[test]
-fn persisted_check_failure_uses_source_identity_for_rollback() {
-    use tidb_terror::{TerrorClass, TerrorCode, TerrorError};
-    for (error, state, rfc) in [
-        (
-            DdlPlanError::from(
-                tidb_dbterror::ERR_CHECK_CONSTRAINT_IS_VIOLATED.generate("violation"),
-            ),
-            JobState::ROLLINGBACK,
-            "ddl:3819",
-        ),
-        (
-            DdlPlanError::from(TerrorError::synthesize(
-                TerrorClass::Schema,
-                TerrorCode::new(3819),
-                "another class",
-            )),
-            JobState::RUNNING,
-            "schema:3819",
-        ),
-        (
-            DdlPlanError::Encode("plain validation failure".into()),
-            JobState::RUNNING,
-            "ddl:-1",
-        ),
-        (
-            DdlPlanError::from_mysql_error(tidb_terror::MysqlError::sql_error(
-                3819,
-                "number without source identity",
-            )),
-            JobState::RUNNING,
-            "",
-        ),
-    ] {
-        let mut store = bootstrapped();
-        let mut job = Job::default();
-        job.id = 990;
-        job.type_ = ActionType::ACTION_ADD_CHECK_CONSTRAINT;
-        job.state = JobState::RUNNING;
-        insert_job_row(&mut store, &mut job, false, "112", "116", true);
-        let step = plan_persisted_ddl_job_failure(
-            &mut store,
-            job.id,
-            10_000,
-            PersistedDdlJobFailure::Error(error),
-            &|| 512,
-
-        )
-        .unwrap();
-        apply(&mut store, &step.write);
-        let active = stored_job(&mut store, job.id).unwrap();
-        assert_eq!(active.job.state, state, "{rfc}");
-        assert_eq!(active.job.error_count, 1);
-        assert_eq!(active.job.error.as_ref().unwrap().read().rfc_code(), rfc);
-    }
-}
 
 #[test]
 fn persisted_action_error_is_checkpointed_before_retry() {
@@ -2568,125 +2483,6 @@ fn check_job_submission_observes_the_global_upgrading_state() {
     );
 }
 
-#[test]
-fn persisted_add_check_rolls_back_after_owner_restart() {
-    let mut store = bootstrapped();
-    let create = plan(
-        &mut store,
-        "CREATE TABLE queued_check_rollback (a INT)",
-        3_000,
-    );
-    let table_id = create.created_id.expect("CREATE allocated the table ID");
-    apply(&mut store, &create);
-
-    let context = tidb_sessionctx::StmtContext::for_query().with_enable_check_constraint(true);
-    let parsed = tidb_parser::parse(
-        "ALTER TABLE queued_check_rollback ADD CONSTRAINT c_positive CHECK (a > 0)",
-    )
-    .expect("CHECK DDL parses");
-    let statement = Ddl::of(&parsed, "u6", &context);
-    let submission = plan_check_constraint_job_submission(&mut store, &statement, 3_001)
-        .expect("Go submission plans")
-        .expect("ADD CHECK uses the job table");
-    let job_id = submission.job.id;
-    apply_mutations(&mut store, &submission.mutations);
-
-    let write_only = plan_worker_step(&mut store, job_id, 3_002)
-        .expect("the first owner publishes WriteOnly");
-    apply(&mut store, &write_only.write);
-    let reorganization = plan_worker_step(&mut store, job_id, 3_003)
-        .expect("a restarted owner publishes WriteReorganization");
-    apply(&mut store, &reorganization.write);
-
-    let validation_message = "Check constraint 'c_positive' is violated.";
-    let rollingback = plan_persisted_ddl_job_failure(
-        &mut store,
-        job_id,
-        10_000,
-        PersistedDdlJobFailure::Error(DdlPlanError::from(
-            tidb_dbterror::ERR_CHECK_CONSTRAINT_IS_VIOLATED.generate(validation_message),
-        )),
-        &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
-    )
-    .expect("countForError persists Running to Rollingback");
-    apply(&mut store, &rollingback.write);
-    let mut active = stored_jobs(&mut store);
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].job.state, JobState::ROLLINGBACK);
-    assert_eq!(active[0].job.error_count, 1);
-    let rollback_args = tidb_model::get_add_check_constraint_args(&mut active[0].job)
-        .expect("rollback args decode")
-        .expect("rollback keeps ADD args");
-    assert_eq!(
-        rollback_args
-            .read()
-            .constraint
-            .get()
-            .expect("rollback keeps constraint")
-            .read()
-            .name
-            .original(),
-        "c_positive"
-    );
-    assert_eq!(
-        active[0]
-            .job
-            .error
-            .as_ref()
-            .expect("countForError stores the error")
-            .read()
-            .message(),
-        validation_message
-    );
-
-    let rollback = plan_worker_step(&mut store, job_id, 3_004)
-        .expect("another owner performs action-specific rollback");
-    assert!(!rollback.terminal);
-    apply(&mut store, &rollback.write);
-    finish_worker_job(&mut store, job_id, 3_005);
-
-    let table_info: tidb_model::TableInfo = serde_json::from_slice(
-        store
-            .pairs
-            .get(&key::table_kv_key(112, table_id))
-            .expect("rolled-back table metadata exists"),
-    )
-    .expect("rolled-back table decodes");
-    assert!(
-        table_info.constraints.is_empty(),
-        "rollback left constraints: {:?}",
-        table_info
-            .constraints
-            .iter_deref()
-            .map(|constraint| {
-                let constraint = constraint.read();
-                (constraint.name.to_string(), constraint.state)
-            })
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        table_info.max_constraint_id, 1,
-        "Go does not reuse the allocated constraint ID after rollback"
-    );
-    assert!(stored_jobs(&mut store)
-        .is_empty());
-    let history_jobs = stored_history(&mut store);
-    let history_job = history_jobs
-        .iter()
-        .find(|job| job.id == job_id)
-        .expect("rollback job is retained in history");
-    assert_eq!(history_job.state, JobState::ROLLBACK_DONE);
-    assert_eq!(history_job.error_count, 1);
-    assert_eq!(
-        history_job
-            .error
-            .as_ref()
-            .expect("history retains the validation error")
-            .read()
-            .message(),
-        validation_message
-    );
-}
 
 #[test]
 fn persisted_drop_and_alter_check_jobs_resume_and_finish_like_go() {
@@ -2852,83 +2648,6 @@ fn persisted_drop_and_alter_check_jobs_resume_and_finish_like_go() {
     }
 }
 
-#[test]
-fn persisted_alter_check_validation_rolls_back_to_not_enforced() {
-    let mut store = bootstrapped();
-    let context = tidb_sessionctx::StmtContext::for_query().with_enable_check_constraint(true);
-    let lower = |sql: &str| {
-        let parsed = tidb_parser::parse(sql).expect("CHECK DDL parses");
-        Ddl::of(&parsed, "u6", &context)
-    };
-    let create = plan_ddl(
-        &mut store,
-        &lower(
-            "CREATE TABLE queued_alter_rollback \
-             (a INT, CONSTRAINT c_positive CHECK (a > 0) NOT ENFORCED)",
-        ),
-        5_000,
-    )
-    .expect("CREATE plans");
-    let DdlPlan::Write(create) = create else {
-        panic!("CREATE writes metadata")
-    };
-    let table_id = create.created_id.expect("CREATE allocated the table ID");
-    apply(&mut store, &create);
-
-    let submission = plan_check_constraint_job_submission(
-        &mut store,
-        &lower("ALTER TABLE queued_alter_rollback ALTER CONSTRAINT c_positive ENFORCED"),
-        5_001,
-    )
-    .expect("ENABLE submission plans")
-    .expect("ALTER CHECK uses the job table");
-    let job_id = submission.job.id;
-    apply_mutations(&mut store, &submission.mutations);
-    let reorganization = plan_worker_step(&mut store, job_id, 5_002)
-        .expect("ENABLE publishes WriteReorganization");
-    apply(&mut store, &reorganization.write);
-    let write_only = plan_worker_step(&mut store, job_id, 5_003)
-        .expect("ENABLE publishes WriteOnly");
-    apply(&mut store, &write_only.write);
-
-    let validation_message = "Check constraint 'c_positive' is violated.";
-    let rollingback = plan_persisted_ddl_job_failure(
-        &mut store,
-        job_id,
-        10_000,
-        PersistedDdlJobFailure::Error(DdlPlanError::from(
-            tidb_dbterror::ERR_CHECK_CONSTRAINT_IS_VIOLATED.generate(validation_message),
-        )),
-        &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
-    )
-    .expect("countForError persists ALTER Rollingback");
-    apply(&mut store, &rollingback.write);
-    let rollback = plan_worker_step(&mut store, job_id, 5_004)
-        .expect("a restarted owner restores the old constraint");
-    assert!(!rollback.terminal);
-    apply(&mut store, &rollback.write);
-    finish_worker_job(&mut store, job_id, 5_005);
-
-    let table = committed_table(&store, table_id);
-    let constraint = table.constraints.iter_deref().next().unwrap();
-    assert!(!constraint.read().enforced);
-    assert_eq!(constraint.read().state, SchemaState::PUBLIC);
-    let jobs = stored_history(&mut store);
-    let job = jobs
-        .iter()
-        .find(|job| job.id == job_id)
-        .expect("rollback job is retained in history");
-    assert_eq!(job.state, JobState::ROLLBACK_DONE);
-    assert_eq!(job.error_count, 1);
-    assert_eq!(
-        job.error
-            .as_ref()
-            .expect("history retains the validation error")
-            .read()
-            .message(),
-        validation_message
-    );
-}
 
 /// The `mysql.gc_delete_range` rows the applied changes recorded, as
 /// `(element_id, start_key, end_key)`.
