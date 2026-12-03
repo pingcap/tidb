@@ -78,6 +78,10 @@ func (p *PDHelper) GetApproximateTableCountFromStorage(
 	ctx context.Context, sctx sessionctx.Context,
 	tid int64, dbName, tableName, partitionName string,
 ) (float64, bool) {
+	failpoint.Inject("calcSampleRateByStorageCount", func() {
+		// Force the TiDB thinking that there's PD and the count of region is small.
+		failpoint.Return(countTableRows(ctx, sctx, dbName, tableName, partitionName))
+	})
 	key := approximateTableCountKey(tid, dbName, tableName, partitionName)
 	if item := p.cacheForApproximateTableCountFromStorage.Get(key); item != nil {
 		return item.Value(), true
@@ -96,13 +100,6 @@ func getApproximateTableCountFromStorage(
 		return 0, false
 	}
 	regionStats, err := helper.NewHelper(tikvStore).GetPDRegionStats(ctx, tid, true)
-	failpoint.Inject("calcSampleRateByStorageCount", func() {
-		// Force the TiDB thinking that there's PD and the count of region is small.
-		err = nil
-		regionStats.Count = 1
-		// Set a very large approximate count.
-		regionStats.StorageKeys = 1000000
-	})
 	if err != nil {
 		return 0, false
 	}
@@ -125,6 +122,13 @@ func countTableRows(ctx context.Context, sctx sessionctx.Context, dbName, tableN
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnStatsForegroundPriority)
 	var rows []chunk.Row
 	err := statsutil.CallWithSCtx(domain.GetAnalyzeStatsHandle(sctx).SPool(), func(internalSctx sessionctx.Context) error {
+		if sctx.IsCrossKS() {
+			// A cross keyspace session loads only system tables, so use the schema of the statement.
+			// Clear it at the end, because the pool lends the session to queries on system tables.
+			vars := internalSctx.GetSessionVars()
+			vars.SnapshotInfoschema = sctx.GetSessionVars().SnapshotInfoschema
+			defer func() { vars.SnapshotInfoschema = nil }()
+		}
 		var err error
 		rows, _, err = statsutil.ExecRowsWithCtx(ctx, internalSctx, sql.String())
 		return err
@@ -136,5 +140,7 @@ func countTableRows(ctx context.Context, sctx sessionctx.Context, dbName, tableN
 	if len(rows) == 0 || rows[0].Len() == 0 {
 		return 0, false
 	}
-	return float64(rows[0].GetInt64(0)), true
+	count := rows[0].GetInt64(0)
+	failpoint.InjectCall("afterCountTableRows", partitionName, count)
+	return float64(count), true
 }
