@@ -30,6 +30,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	intest.InTest = true
 	intest.EnableAssert = true
 	intest.EnableInternalCheck = true
 
