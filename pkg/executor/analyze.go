@@ -121,6 +121,18 @@ func flushStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, pla
 	return flushStatsDelta(ctx, sctx, collectStatsDeltaFlushObjectsForAnalyze(plan))
 }
 
+// FlushTableStatsDeltaForAnalyze must run on a TiDB node in the table's keyspace.
+// A node in another keyspace can see a newly inserted row but cannot flush the
+// pending row count delta on the node that handled the insert.
+func FlushTableStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, dbName, tableName ast.CIStr) error {
+	flushObjects := []*ast.StatsObject{{
+		StatsObjectScope: ast.StatsObjectScopeTable,
+		DBName:           dbName,
+		TableName:        tableName,
+	}}
+	return flushStatsDelta(ctx, sctx, flushObjects)
+}
+
 func flushStatsDelta(ctx context.Context, sctx sessionctx.Context, flushObjects []*ast.StatsObject) error {
 	if len(flushObjects) == 0 {
 		return nil
