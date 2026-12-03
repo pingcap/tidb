@@ -748,6 +748,14 @@ func (la *LogicalAggregation) pushDownPredicates(cond expression.Expression, gro
 		if len(la.GroupByItems) == 0 {
 			return nil, []expression.Expression{cond}
 		}
+		// A nondeterministic predicate, such as RAND(), is evaluated once per group above the
+		// aggregation but once per input row below it. Pushing it down can filter out part of a
+		// group and change the aggregate results, even if it only references GROUP BY columns.
+		// CheckNonDeterministic treats constants as deterministic, so a NOW() kept as a deferred
+		// constant by the plan cache is still pushed down.
+		if expression.CheckNonDeterministic(c) {
+			return nil, []expression.Expression{cond}
+		}
 		return pushDownFunc(c, groupByColumns, exprsOriginal)
 	default:
 		ret = append(ret, cond)
