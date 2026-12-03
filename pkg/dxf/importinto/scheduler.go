@@ -906,6 +906,16 @@ func (sch *importScheduler) finishJob(ctx context.Context, logger *zap.Logger,
 				if err2 != nil {
 					return err2
 				}
+				// Retry the whole callback on conflicts: SQL-only replay would
+				// bypass the affected-row check that gates the stats delta.
+				se.GetSessionVars().TxnCtx.CouldRetry = false
+				exec := se.GetSQLExecutor()
+				if err := importer.FinishJob(ctx, exec, taskMeta.JobID, &taskMeta.Summary); err != nil {
+					return err
+				}
+				if se.GetSessionVars().StmtCtx.AffectedRows() == 0 {
+					return nil
+				}
 
 				// we only fill the delta change of the table when the task is
 				// done, and let auto-analyze to do analyzing. depending on the
@@ -917,9 +927,12 @@ func (sch *importScheduler) finishJob(ctx context.Context, logger *zap.Logger,
 				// so if the table is small, there is no analyze triggered.
 				if err := statsstorage.UpdateStatsMeta(ctx, se, txn.StartTS(), tableStatsDelta); err != nil {
 					logger.Warn("flush table stats failed", zap.Error(err))
+					// Some statement errors roll back the job transition too.
+					if !txn.Valid() {
+						return err
+					}
 				}
-				exec := se.GetSQLExecutor()
-				return importer.FinishJob(ctx, exec, taskMeta.JobID, &taskMeta.Summary)
+				return nil
 			})
 		},
 	)

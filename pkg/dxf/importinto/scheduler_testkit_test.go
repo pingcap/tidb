@@ -47,6 +47,9 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/util/breakpoint"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/util"
 	"go.uber.org/mock/gomock"
@@ -100,6 +103,7 @@ func TestSchedulerExtLocalSort(t *testing.T) {
 		Plan: importer.Plan{
 			DBName: "test",
 			TableInfo: &model.TableInfo{
+				ID:    1,
 				Name:  ast.NewCIStr("t"),
 				State: model.StatePublic,
 			},
@@ -167,10 +171,24 @@ func TestSchedulerExtLocalSort(t *testing.T) {
 	require.Len(t, subtaskMetas, 0)
 	task.Step = ext.GetNextStep(&task.TaskBase)
 	require.Equal(t, proto.StepDone, task.Step)
+	taskMeta := &taskinfo.TaskMeta{}
+	require.NoError(t, json.Unmarshal(task.Meta, taskMeta))
+	taskMeta.Summary.ImportedRows = 100
+	task.Meta, err = json.Marshal(taskMeta)
+	require.NoError(t, err)
+	tk.MustExec("insert into mysql.stats_meta (version, table_id, count, modify_count) values (1, 1, 10, 5)")
 	require.NoError(t, ext.OnDone(ctx, d, task))
 	gotJobInfo, err = importer.GetJob(ctx, conn, jobID, "root", true)
 	require.NoError(t, err)
 	require.Equal(t, "finished", gotJobInfo.Status)
+	tk.MustQuery("select count, modify_count from mysql.stats_meta where table_id = 1").Check(testkit.Rows("110 105"))
+
+	// OnDone is retried if persisting the final DXF task state fails.
+	require.NoError(t, ext.OnDone(ctx, d, task))
+	tk.MustQuery("select count, modify_count from mysql.stats_meta where table_id = 1").Check(testkit.Rows("110 105"))
+	retriedJobInfo, err := importer.GetJob(ctx, conn, jobID, "root", true)
+	require.NoError(t, err)
+	require.Equal(t, gotJobInfo, retriedJobInfo)
 
 	// create another job, fail it before start (task reverted at init step).
 	// it should be marked as failed instead of being left pending.
@@ -264,6 +282,122 @@ func TestSchedulerExtLocalSort(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "cancelled", gotJobInfo.Status)
 	require.Equal(t, "", gotJobInfo.Step)
+}
+
+func TestSchedulerFinishJobConcurrent(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set tidb_txn_mode = 'optimistic'")
+	tk.MustExec("insert into mysql.stats_meta (version, table_id, count, modify_count) values (1, 1, 10, 5)")
+	tk.Session().GetSessionVars().InRestrictedSQL = true
+	pool := pools.NewResourcePool(func() (pools.Resource, error) {
+		return tk.Session(), nil
+	}, 1, 1, time.Second)
+	defer pool.Close()
+	mgr := storage.NewTaskManager(pool)
+	ctx := util.WithInternalSourceType(context.Background(), "taskManager")
+	conn := tk.Session().GetSQLExecutor()
+	jobID, err := importer.CreateJob(ctx, conn, "test", "t", 1,
+		"root", "", &importer.ImportParameters{}, 123)
+	require.NoError(t, err)
+	require.NoError(t, importer.StartJob(ctx, conn, jobID, importer.JobStepImporting))
+	summary := importer.Summary{ImportedRows: 100}
+	meta, err := json.Marshal(&taskinfo.TaskMeta{
+		JobID:   jobID,
+		Plan:    importer.Plan{TableInfo: &model.TableInfo{ID: 1}},
+		Summary: summary,
+	})
+	require.NoError(t, err)
+	task := &proto.Task{Meta: meta}
+	ext := importinto.NewImportSchedulerForTest(proto.ImportStepImport, task,
+		scheduler.NewParamForTest(mgr, newImportTestRuntime(ctrl, store, pool)))
+
+	// Complete the same job after the first transaction's snapshot is established.
+	// A conflicting commit must retry the Go callback, including its stats gate.
+	otherTK := testkit.NewTestKit(t, store)
+	otherFinished := false
+	tk.Session().SetValue(breakpoint.NotifyBreakPointFuncKey, func(_ string) {
+		if otherFinished || !tk.Session().GetSessionVars().StmtCtx.InUpdateStmt {
+			return
+		}
+		otherFinished = true
+		otherTK.MustExec("begin")
+		require.NoError(t, importer.FinishJob(ctx, otherTK.Session().GetSQLExecutor(), jobID, &summary))
+		otherTK.MustExec("update mysql.stats_meta set count = count + 100, modify_count = modify_count + 100 where table_id = 1")
+		otherTK.MustExec("commit")
+	})
+	defer tk.Session().ClearValue(breakpoint.NotifyBreakPointFuncKey)
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/util/breakpoint/beforeExecutorFirstRun", "return")
+	require.NoError(t, ext.OnDone(ctx, nil, task))
+	require.True(t, otherFinished)
+	tk.MustQueryWithContext(ctx, "select count, modify_count from mysql.stats_meta where table_id = 1").Check(testkit.Rows("110 105"))
+	job, err := importer.GetJob(ctx, conn, jobID, "root", true)
+	require.NoError(t, err)
+	require.Equal(t, importer.JobStatusFinished, job.Status)
+	require.Equal(t, summary, *job.Summary)
+}
+
+func TestSchedulerFinishJobStatsFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantStats string
+	}{
+		{"statement error", errors.New("injected stats error"), "10 5"},
+		{"deadlock", exeerrors.ErrDeadlock, "110 105"},
+		{"shared lock lost", kv.ErrSharedLockLost.GenWithStackByArgs(0, "6B6579"), "110 105"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("set tidb_txn_mode = 'pessimistic'")
+			tk.MustExec("insert into mysql.stats_meta (version, table_id, count, modify_count) values (1, 1, 10, 5)")
+			pool := pools.NewResourcePool(func() (pools.Resource, error) {
+				return tk.Session(), nil
+			}, 1, 1, time.Second)
+			defer pool.Close()
+			mgr := storage.NewTaskManager(pool)
+			ctx := util.WithInternalSourceType(context.Background(), "taskManager")
+			conn := tk.Session().GetSQLExecutor()
+			jobID, err := importer.CreateJob(ctx, conn, "test", "t", 1,
+				"root", "", &importer.ImportParameters{}, 123)
+			require.NoError(t, err)
+			require.NoError(t, importer.StartJob(ctx, conn, jobID, importer.JobStepImporting))
+			meta, err := json.Marshal(&taskinfo.TaskMeta{
+				JobID:   jobID,
+				Plan:    importer.Plan{TableInfo: &model.TableInfo{ID: 1}},
+				Summary: importer.Summary{ImportedRows: 100},
+			})
+			require.NoError(t, err)
+			task := &proto.Task{Meta: meta}
+			ext := importinto.NewImportSchedulerForTest(proto.ImportStepImport, task,
+				scheduler.NewParamForTest(mgr, newImportTestRuntime(ctrl, store, pool)))
+
+			// Fail the stats write after FinishJob. Some SQL errors roll back
+			// the whole transaction, including the preceding job transition.
+			injected := false
+			vars := tk.Session().GetSessionVars()
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/session/afterRunStmtExec",
+				func(killer *sqlkiller.SQLKiller, _ bool, stmtErr *error) {
+					if killer != &vars.SQLKiller || injected || !vars.StmtCtx.InInsertStmt {
+						return
+					}
+					require.Contains(t, vars.StmtCtx.OriginalSQL, "mysql.stats_meta")
+					injected = true
+					*stmtErr = tc.err
+				})
+			require.NoError(t, ext.OnDone(ctx, nil, task))
+			require.True(t, injected)
+			job, err := importer.GetJob(ctx, conn, jobID, "root", true)
+			require.NoError(t, err)
+			require.Equal(t, importer.JobStatusFinished, job.Status)
+			tk.MustQuery("select count, modify_count from mysql.stats_meta where table_id = 1").Check(testkit.Rows(tc.wantStats))
+			require.NoError(t, ext.OnDone(ctx, nil, task))
+			tk.MustQuery("select count, modify_count from mysql.stats_meta where table_id = 1").Check(testkit.Rows(tc.wantStats))
+		})
+	}
 }
 
 func TestSchedulerPrepareEnabledJobTransitionsFromPreparingToFirstBusinessPhase(t *testing.T) {
