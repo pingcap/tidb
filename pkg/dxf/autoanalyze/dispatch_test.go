@@ -320,6 +320,10 @@ func TestKillDispatchedAutoAnalyze(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return tk.MustQuery("select count(*) from mysql.analyze_jobs where state = 'running'").Rows()[0][0] == "2"
 	}, 30*time.Second, 50*time.Millisecond)
+	// A DXF service node that stops during the statement leaves its job running, with the ID
+	// of the waiting process.
+	tk.MustExec("insert into mysql.analyze_jobs (table_schema, table_name, job_info, state, instance, process_id) "+
+		"values ('test', 't', 'left running', 'running', '10.0.0.9:4000', ?)", waitingID)
 	dom.SysProcTracker().KillSysProcess(waitingID)
 
 	select {
@@ -337,6 +341,11 @@ func TestKillDispatchedAutoAnalyze(t *testing.T) {
 	// The task carried the ID of the waiting process, which a KILL can reach.
 	tk.MustQuery("select json_extract(convert(meta using utf8mb4), '$.process_id') from (select meta from mysql.tidb_global_task " +
 		"union all select meta from mysql.tidb_global_task_history) tasks").Check(testkit.Rows(fmt.Sprint(waitingID)))
+	// The job fails when the task stops. Only a service node of the next-gen kernel shows that ID.
+	if kerneltype.IsNextGen() {
+		tk.MustQuery("select state from mysql.analyze_jobs where job_info = 'left running'").Check(testkit.Rows("failed"))
+	}
+	tk.MustExec("delete from mysql.analyze_jobs where job_info = 'left running'")
 
 	// The stats owner shuts down gracefully. The test kills only the process that waits for the
 	// task, as for a task that runs on another node. The wait ends, and the task continues.

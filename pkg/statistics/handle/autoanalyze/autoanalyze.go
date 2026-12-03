@@ -313,6 +313,15 @@ func CleanupCorruptedAnalyzeJobsOnDeadInstances(
 	return nil
 }
 
+// FailUnfinishedAnalyzeJobs fails the pending and running jobs of the table that have procID as
+// their process. Call it only after the ANALYZE statement of these jobs has stopped.
+func FailUnfinishedAnalyzeJobs(sctx sessionctx.Context, schema, table string, procID uint64) error {
+	const sql = "UPDATE mysql.analyze_jobs SET state = 'failed', fail_reason = %?, process_id = NULL " +
+		"WHERE table_schema = %? AND table_name = %? AND state IN ('pending', 'running') AND process_id = %?"
+	_, _, err := statsutil.ExecRows(sctx, sql, "The auto analyze task stopped before the job ended", schema, table, procID)
+	return errors.Trace(err)
+}
+
 // HandleAutoAnalyze analyzes the outdated tables. (The change percent of the table exceeds the threshold)
 // It also analyzes newly created tables and newly added indexes.
 func (sa *Analyzer) HandleAutoAnalyze() (analyzed bool) {
@@ -489,11 +498,13 @@ func finishAnalyzeJob(sctx sessionctx.Context, job *statistics.AnalyzeJob, analy
 			args = []any{job.EndTime.UTC().Format(types.TimeFormat), statistics.AnalyzeFailed, failReason, *job.ID}
 		}
 	} else {
+		// A cleanup can mark the job failed while its save still runs. The save succeeded, so
+		// clear the fail_reason of that cleanup.
 		if analyzeType == statistics.TableAnalysisJob {
-			sql = "UPDATE mysql.analyze_jobs SET processed_rows = processed_rows + %?, end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, process_id = NULL WHERE id = %?"
+			sql = "UPDATE mysql.analyze_jobs SET processed_rows = processed_rows + %?, end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, fail_reason = NULL, process_id = NULL WHERE id = %?"
 			args = []any{job.Progress.GetDeltaCount(), job.EndTime.UTC().Format(types.TimeFormat), statistics.AnalyzeFinished, *job.ID}
 		} else {
-			sql = "UPDATE mysql.analyze_jobs SET end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, process_id = NULL WHERE id = %?"
+			sql = "UPDATE mysql.analyze_jobs SET end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, fail_reason = NULL, process_id = NULL WHERE id = %?"
 			args = []any{job.EndTime.UTC().Format(types.TimeFormat), statistics.AnalyzeFinished, *job.ID}
 		}
 	}
