@@ -702,6 +702,23 @@ func TestSelectLockSkipLocked(t *testing.T) {
 	tk.MustExec("set session tidb_enable_noop_functions = default")
 	tk.MustContainErrMsg("select a_id from tc for update skip locked", notSupportedErr)
 
+	// A noop FOR SHARE SKIP LOCKED in a subquery must not disable the locks of the outer
+	// FOR UPDATE: another session must fail to lock the same row.
+	tk2 := testkit.NewTestKit(t, store)
+	tk2.MustExec("use test")
+	for _, mode := range []string{"ON", "WARN"} {
+		tk.MustExec("set session tidb_enable_noop_functions = " + mode)
+		tk.MustExec("begin pessimistic")
+		tk.MustQuery("select a_id from tc where id in (select id from tc for share skip locked) for update").
+			Check(testkit.Rows("100"))
+		tk2.MustExec("begin pessimistic")
+		tk2.MustContainErrMsg("select * from tc where id = 1 for update nowait",
+			"lock(s) could not be acquired immediately and NOWAIT is set")
+		tk2.MustExec("rollback")
+		tk.MustExec("rollback")
+	}
+	tk.MustExec("set session tidb_enable_noop_functions = default")
+
 	// With shared lock promotion, FOR SHARE executes as FOR UPDATE, which would need real
 	// skip-locked support.
 	tk.MustExec("set session tidb_enable_shared_lock_promotion = 1")
