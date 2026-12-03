@@ -15,9 +15,22 @@
 package analyze
 
 import (
+	"context"
+
+	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/statistics"
+	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze"
+	"github.com/pingcap/tidb/pkg/statistics/handle/globalstats"
+	"github.com/pingcap/tidb/pkg/statistics/handle/lockstats"
+	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
+	"github.com/pingcap/tidb/pkg/statistics/handle/storage"
 	"github.com/pingcap/tidb/pkg/statistics/handle/types"
+	"github.com/pingcap/tidb/pkg/statistics/handle/usage"
 	"github.com/pingcap/tidb/pkg/statistics/handle/util"
+	"go.uber.org/zap"
 )
 
 // Handle is the part of the stats handle that an ANALYZE statement uses. It is a set of
@@ -35,6 +48,72 @@ type Handle struct {
 	types.GlobalStatsMerger
 }
 
+// NewHandleWithoutCache creates the stats handle of ANALYZE in a session that has no stats
+// cache, such as a session without a domain. Its components work on the storage in the sessions of
+// pool, and ANALYZE reuses the goroutines of goroutines.
+func NewHandleWithoutCache(pool util.SessionPool, goroutines util.GoroutinePool, lease util.LeaseGetter) *Handle {
+	tableStats := &storageTableStatsGetter{pool: pool, lease: lease}
+	return &Handle{
+		GoroutinePool:            goroutines,
+		PhysicalTableStatsGetter: tableStats,
+		AnalyzeVersionChecker:    tableStats,
+		StatsCacheLoader:         noStatsCache{},
+		StatsMetaReader:          storage.NewStatsMetaReader(pool),
+		AnalyzeResultSaver:       storage.NewAnalyzeResultSaver(pool, lease),
+		LockedTablesGetter:       lockstats.NewLocker(pool),
+		PredicateColumnsGetter:   usage.NewPredicateColumnsGetter(pool),
+		AnalyzeJobRecorder:       autoanalyze.NewAnalyzeJobRecorder(pool),
+		GlobalStatsMerger: globalstats.NewMerger(
+			pool, util.NewTableInfoGetter(), storage.NewColOrIdxStatsSaver(pool, lease)),
+	}
+}
+
+// storageTableStatsGetter reads the stats of tables from the storage in the sessions of pool.
+type storageTableStatsGetter struct {
+	pool  util.SessionPool
+	lease util.LeaseGetter
+}
+
+// GetPhysicalTableStats implements types.PhysicalTableStatsGetter. Like handle.Handle, it returns
+// pseudo stats when the storage has none.
+func (g *storageTableStatsGetter) GetPhysicalTableStats(physicalTableID int64, tblInfo *model.TableInfo) *statistics.Table {
+	var tbl *statistics.Table
+	err := util.CallWithSCtx(g.pool.SPool(), func(sctx sessionctx.Context) error {
+		var err error
+		tbl, err = storage.TableStatsFromStorage(sctx, 0, tblInfo, physicalTableID, false, g.lease.Lease(), nil)
+		return err
+	}, util.FlagWrapTxn)
+	if err != nil {
+		statslogutil.StatsLogger().Warn("failed to read table stats", zap.Int64("physicalID", physicalTableID), zap.Error(err))
+	}
+	if tbl == nil {
+		tbl = statistics.PseudoTable(tblInfo, false, true)
+		tbl.PhysicalID = physicalTableID
+	}
+	return tbl
+}
+
+// AnalyzeVersionMatches implements types.AnalyzeVersionChecker. It reads the versions of all the
+// tables at once: a load of the stats of each table takes a transaction per partition. A failed read
+// is an error: taken as a match, it would skip the rewrite of stats of another version.
+func (g *storageTableStatsGetter) AnalyzeVersionMatches(physicalIDs types.PhysicalIDsOfTable, requestedVersion int) (bool, error) {
+	var versions map[int64]int64
+	err := util.CallWithSCtx(g.pool.SPool(), func(sctx sessionctx.Context) error {
+		var err error
+		versions, err = storage.AnalyzedStatsVersions(sctx, physicalIDs)
+		return err
+	}, util.FlagWrapTxn)
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	for _, physicalID := range physicalIDs {
+		if version, ok := versions[physicalID]; ok && version != int64(requestedVersion) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // NewTableStatsVersionChecker returns a version checker that reads the cached stats from getter.
 func NewTableStatsVersionChecker(getter types.NonPseudoPhysicalTableStatsGetter) types.AnalyzeVersionChecker {
 	return tableStatsVersionChecker{getter: getter}
@@ -47,12 +126,21 @@ type tableStatsVersionChecker struct {
 }
 
 // AnalyzeVersionMatches implements types.AnalyzeVersionChecker.
-func (c tableStatsVersionChecker) AnalyzeVersionMatches(physicalIDs types.PhysicalIDsOfTable, requestedVersion int) bool {
+func (c tableStatsVersionChecker) AnalyzeVersionMatches(physicalIDs types.PhysicalIDsOfTable, requestedVersion int) (bool, error) {
 	for _, physicalID := range physicalIDs {
 		tblStats, _ := c.getter.GetNonPseudoPhysicalTableStats(physicalID)
 		if !statistics.AnalyzeVersionMatchesForTableStats(tblStats, requestedVersion) {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
+}
+
+// noStatsCache is the stats cache loader of a handle without a stats cache. The node that
+// dispatched the statement loads the new stats into its own cache.
+type noStatsCache struct{}
+
+// Update implements types.StatsCacheLoader.
+func (noStatsCache) Update(context.Context, infoschema.InfoSchema, ...int64) error {
+	return nil
 }
