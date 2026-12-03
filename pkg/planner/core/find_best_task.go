@@ -2775,9 +2775,6 @@ func applySkipScanToCopTask(candidate *candidatePath, cop *physicalop.CopTask) b
 	scan := cop.Plan()
 	originalRows := scan.StatsCount()
 	rows := min(candidate.skipScanNDV, originalRows)
-	if !(rows > 0 && rows < originalRows) {
-		return false
-	}
 	switch scan := scan.(type) {
 	case *physicalop.PhysicalIndexScan:
 		scan.SkipScan, scan.SkipScanPrefixColumnCount = true, prefixCount
