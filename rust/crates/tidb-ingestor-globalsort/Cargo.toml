@@ -16,6 +16,7 @@ hex = "0.4"
 serde.workspace = true
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-dxf-execute = { path = "../tidb-dxf-execute" }
+tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-gocontext = { path = "../tidb-gocontext" }
@@ -29,6 +30,8 @@ tidb-logutil = { path = "../tidb-logutil" }
 tidb-mathutil = { path = "../tidb-mathutil" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-objstore = { path = "../tidb-objstore" }
+tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
+tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

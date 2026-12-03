@@ -730,6 +730,7 @@ impl MergeSortStepExecutor {
         let on_dup = get_on_dup_for_kv_group(&indices_gen_kv, &sm.kv_group, self.meta.plan.get_on_dup_key_mode())?;
         let res = self.get_resource();
         let op = tidb_ingestor_globalsort::MergeOperator::new(
+            ctx,
             Arc::clone(&store),
             res.memory_per_core(),
             &subtask_prefix(self.task_id, subtask.base.id),

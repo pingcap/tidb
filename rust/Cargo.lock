@@ -8104,6 +8104,7 @@ dependencies = [
  "tempfile",
  "tidb-config-configtypes",
  "tidb-dxf-execute",
+ "tidb-dxf-operator",
  "tidb-failpoint",
  "tidb-go-strconv",
  "tidb-gocontext",
@@ -8118,6 +8119,8 @@ dependencies = [
  "tidb-mathutil",
  "tidb-metrics",
  "tidb-objstore",
+ "tidb-resourcemanager-pool-workerpool",
+ "tidb-resourcemanager-util",
  "uuid",
 ]
 

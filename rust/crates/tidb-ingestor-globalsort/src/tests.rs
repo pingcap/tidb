@@ -183,6 +183,7 @@ fn run_sort_case(on_dup: OnDuplicateKey) -> Value {
     let sink = Arc::clone(&merged);
     let summary = Arc::new(SubtaskSummary::default());
     let op = MergeOperator::new(
+        &ctx,
         Arc::clone(&store),
         64 << 20,
         "7/40",

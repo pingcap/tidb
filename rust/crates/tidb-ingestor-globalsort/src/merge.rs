@@ -2,11 +2,13 @@
 //! Go `merge.go`: merge sort of overlapping sorted KV files into fewer,
 //! non-overlapping ones.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use tidb_dxf_execute::{Collector, SubtaskSummary};
+use operator::{compose, AsyncOperator, AsyncPipeline, Context as OperatorContext, Operator, OperatorError, SimpleDataSource, TunableOperator};
 use tidb_gocontext::Context;
+use tidb_resourcemanager_pool_workerpool::{TaskMayPanic, Worker, WorkerPool};
 use tidb_ingestor_engineapi::OnDuplicateKey;
 use tidb_ingestor_simplesst::{
     MergeKVIter, OnWriterCloseFunc, WriterBuilder, DEFAULT_ONE_WRITER_MEM_SIZE_LIMIT, DEFAULT_READ_BUFFER_SIZE,
@@ -48,18 +50,18 @@ impl Collector for MergeCollector {
     }
 }
 
-/// Go `MergeOperator`: merges groups of files on `concurrency` workers,
-/// each writing one file with a [`tidb_ingestor_simplesst::OneFileWriter`].
+/// Go `MergeOperator`: an `AsyncOperator` whose workers each merge one group
+/// of files into one new file with a [`tidb_ingestor_simplesst::OneFileWriter`];
+/// its pool can be resized while it runs (`TuneWorkerPoolSize`).
 pub struct MergeOperator {
-    store: Arc<dyn Storage>,
-    total_reader_memory_size: i64,
-    new_file_prefix: String,
-    block_size: usize,
-    on_writer_close: OnWriterCloseFunc,
-    collector: Option<Arc<dyn Collector>>,
+    /// Go the embedded `*operator.AsyncOperator`.
+    op: Arc<AsyncOperator<MergeMinimalTask, ()>>,
+    /// Go `workerpool.Context` the operator runs under.
+    ctx: Arc<OperatorContext>,
     concurrency: usize,
-    check_hotspot: bool,
-    on_dup: OnDuplicateKey,
+    /// The first failed group's own error: Go's `ctx.OperatorErr()` keeps
+    /// the worker's error value, which callers match.
+    first_err: Arc<Mutex<Option<crate::Error>>>,
 }
 
 /// Go `getMergeReaderMemory`.
@@ -68,10 +70,11 @@ fn get_merge_reader_memory(memory_per_core: i64, concurrency: usize) -> i64 {
 }
 
 impl MergeOperator {
-    /// Go `NewMergeOperator`.
+    /// Go `NewMergeOperator`, over Go `workerpool.NewContext(ctx)`.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
+        ctx: &Context,
         store: Arc<dyn Storage>,
         memory_per_core: i64,
         new_file_prefix: &str,
@@ -88,17 +91,49 @@ impl MergeOperator {
             "create merge operator",
             &[int_field("memory-per-core", memory_per_core), int_field("total-reader-memory-size", total_reader_memory_size)],
         );
-        Self {
+        // Go's workers run under the workerpool context itself, which an
+        // operator error cancels; here a failing worker cancels the
+        // workers' context.
+        let (worker_ctx, cancel) = Context::with_cancel(ctx);
+        let op_ctx = Arc::new(OperatorContext::with_parent(worker_ctx.done()));
+        let first_err = Arc::new(Mutex::new(None));
+        let worker = MergeWorker {
+            ctx: worker_ctx,
+            cancel,
             store,
             total_reader_memory_size,
             new_file_prefix: new_file_prefix.to_owned(),
             block_size,
             on_writer_close,
             collector,
-            concurrency,
             check_hotspot,
             on_dup,
+            first_err: Arc::clone(&first_err),
+        };
+        let pool = WorkerPool::new(
+            "mergeOperator".to_owned(),
+            tidb_resourcemanager_util::Component::ImportInto,
+            concurrency as isize,
+            move || Some(Box::new(worker.clone()) as Box<dyn Worker<MergeMinimalTask, (), OperatorError>>),
+            vec![],
+        );
+        Self {
+            op: Arc::new(AsyncOperator::new(Arc::clone(&op_ctx), pool)),
+            ctx: op_ctx,
+            concurrency,
+            first_err,
         }
+    }
+
+    /// Go `GetWorkerPoolSize`.
+    #[must_use]
+    pub fn get_worker_pool_size(&self) -> i32 {
+        self.op.worker_pool_size()
+    }
+
+    /// Go `TuneWorkerPoolSize`.
+    pub fn tune_worker_pool_size(&self, worker_num: i32, wait: bool) {
+        self.op.tune_worker_pool_size(worker_num, wait);
     }
 }
 
@@ -109,6 +144,60 @@ struct MergeMinimalTask {
     writer_id: String,
 }
 
+impl TaskMayPanic<OperatorError> for MergeMinimalTask {
+    /// Go `RecoverArgs`.
+    fn recover_args(&self) -> (String, String, Option<OperatorError>) {
+        ("merge_sort".to_owned(), "mergeMinimalTask".to_owned(), None)
+    }
+}
+
+/// Go `mergeWorker`.
+#[derive(Clone)]
+struct MergeWorker {
+    ctx: Context,
+    cancel: tidb_gocontext::CancelFunc,
+    store: Arc<dyn Storage>,
+    total_reader_memory_size: i64,
+    new_file_prefix: String,
+    block_size: usize,
+    on_writer_close: OnWriterCloseFunc,
+    collector: Option<Arc<dyn Collector>>,
+    check_hotspot: bool,
+    on_dup: OnDuplicateKey,
+    first_err: Arc<Mutex<Option<crate::Error>>>,
+}
+
+impl Worker<MergeMinimalTask, (), OperatorError> for MergeWorker {
+    /// Go `HandleTask`.
+    fn handle_task(&mut self, task: MergeMinimalTask, _: &mut dyn FnMut(())) -> std::result::Result<(), OperatorError> {
+        let memory_size_per_group = self.total_reader_memory_size / task.active_group_count as i64;
+        merge_overlapping_files_internal(
+            &self.ctx,
+            &task.files,
+            &self.store,
+            &self.new_file_prefix,
+            &task.writer_id,
+            self.block_size,
+            &self.on_writer_close,
+            self.collector.as_deref(),
+            self.check_hotspot,
+            self.on_dup,
+            memory_size_per_group,
+        )
+        .map_err(|error| {
+            let operator_error = OperatorError::new(error.to_string());
+            self.first_err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(error);
+            self.cancel.cancel();
+            operator_error
+        })
+    }
+
+    /// Go `Close`.
+    fn close(&mut self) -> std::result::Result<(), OperatorError> {
+        Ok(())
+    }
+}
+
 /// Go `MergeOverlappingFiles`: splits `paths` into groups
 /// ([`split_data_files`]) and merges each group into one new file under the
 /// operator's prefix, with a random writer ID.
@@ -117,56 +206,35 @@ struct MergeMinimalTask {
 /// A group failed to merge; the first failure cancels the others.
 pub fn merge_overlapping_files(ctx: &Context, paths: &[String], op: &MergeOperator) -> Result<()> {
     let concurrency = op.concurrency;
-    let groups = split_data_files(paths, concurrency);
+    let data_files_slice = split_data_files(paths, concurrency);
     tidb_log::info(
         "start to merge overlapping files",
         &[
             int_field("file-count", paths.len() as i64),
-            int_field("file-groups", groups.len() as i64),
+            int_field("file-groups", data_files_slice.len() as i64),
             int_field("concurrency", concurrency as i64),
         ],
     );
-    let active_group_count = groups.len().min(concurrency);
-    let tasks: Vec<MergeMinimalTask> = groups
+    let active_group_count = data_files_slice.len().min(concurrency);
+    let merge_tasks: Vec<MergeMinimalTask> = data_files_slice
         .into_iter()
         .map(|files| MergeMinimalTask { files, active_group_count, writer_id: uuid::Uuid::new_v4().to_string() })
         .collect();
-    let (worker_ctx, cancel) = Context::with_cancel(ctx);
-    let next = AtomicUsize::new(0);
-    let first_err: Mutex<Option<crate::Error>> = Mutex::new(None);
-    std::thread::scope(|scope| {
-        for _ in 0..concurrency.min(tasks.len()) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::SeqCst);
-                if i >= tasks.len() || worker_ctx.err().is_some() {
-                    return;
-                }
-                let task = &tasks[i];
-                // Go `mergeWorker.HandleTask`.
-                let memory_size_per_group = op.total_reader_memory_size / task.active_group_count as i64;
-                if let Err(e) = merge_overlapping_files_internal(
-                    &worker_ctx,
-                    &task.files,
-                    &op.store,
-                    &op.new_file_prefix,
-                    &task.writer_id,
-                    op.block_size,
-                    &op.on_writer_close,
-                    op.collector.as_deref(),
-                    op.check_hotspot,
-                    op.on_dup,
-                    memory_size_per_group,
-                ) {
-                    first_err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
-                    cancel.cancel();
-                    return;
-                }
-            });
+
+    let source_op = Arc::new(SimpleDataSource::new(Arc::clone(&op.ctx), merge_tasks));
+    compose(source_op.as_ref(), op.op.as_ref());
+    let pipe = AsyncPipeline::new(vec![source_op as Arc<dyn Operator>, Arc::clone(&op.op) as Arc<dyn Operator>]);
+    pipe.execute().map_err(|error| crate::other(error.to_string()))?;
+    let closed = pipe.close();
+    if op.ctx.operator_err().is_some() {
+        if let Some(error) = op.first_err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            return Err(error);
         }
-    });
-    if let Some(e) = first_err.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
-        return Err(e);
     }
+    if let Some(error) = op.ctx.operator_err() {
+        return Err(crate::other(error.to_string()));
+    }
+    closed.map_err(|error| crate::other(error.to_string()))?;
     if let Some(e) = ctx.err() {
         return Err(crate::other(e.to_string()));
     }
