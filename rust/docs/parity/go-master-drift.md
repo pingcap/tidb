@@ -11,7 +11,7 @@ A second, function-level list: `python3 -I rust/scripts/go-func-drift.py ../goma
 Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/integrationtest`, the two topics Go master dropped copied in; 2026-11-28 at 727915525b9): each row below is a statement that diverges from, or is refused against, Go master's recording.
 - 2bb0d68d5da (`expression/noop_functions`): native SQL_CALC_FOUND_ROWS / FOUND_ROWS(), 5 statements.
 - 72f98c5258b, 6bc5d4ccbac, cae12c19861 (`sessionctx/setvar`): `tidb_paging_size_bytes` (global budget applied to existing sessions), 5 statements.
-- 50f33bcf3ed (`planner/core/indexmerge_path`): ranges on a multi-valued index's trailing non-array column, 9 statements.
+- `planner/core/indexmerge_path`, 2 statements that 50f33bcf3ed's new cases expose (its ranges are ported): EXPLAIN's index-only single multi-valued IndexMerge (`canBuildSingleMVIndexOnlyIndexMerge`, 44174cf4745, older than the branch), and the keep-order union IndexMerge with an embedded limit over an MV partial path whose trailing column carries the range (Rust plans a root TopN).
 - ece360bd7f5 (`infoschema/infoschema`, `infoschema/tables`): LIKE filters kept after case-folded metadata extraction. 65ac2fad582 (TABLE_ROWS-only queries skip stats_histograms; PARTITIONS prunes its columns) is ported (R5-10).
 - 7778eaf1a6b (`planner/cardinality/selectivity`): NDV for integer handles and composite unique keys, 5 statements.
 - a1d6054838a (`tpch`): outer filters propagated through IN subqueries with non-null keys, 1 statement.

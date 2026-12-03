@@ -184,7 +184,7 @@ fn init_unfinished_path_from_expr<'a>(
     // case 2: try to use the previous logic to handle mv index
     if is_mv_index_path(path) {
         let (access_filters, remaining_filters, tp) =
-            collect_filters_4_mv_index(ctx.expression_evaluator, &cnf_items, &idx_cols);
+            collect_filters_4_mv_index(ctx.expression_evaluator, &cnf_items, &idx_cols, Some(&super::mv_index::declared_lengths(index)));
         if !access_filters.is_empty()
             && matches!(
                 tp,

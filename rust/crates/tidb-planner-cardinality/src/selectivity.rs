@@ -72,6 +72,7 @@ pub trait MvIndexFilters {
         evaluate: &ExpressionEvaluator<'_>,
         filters: &[Expression],
         idx_cols: &[Column],
+        declared_lengths: &[i64],
     ) -> Vec<Expression>;
     /// The partial paths' filter sets and whether they intersect
     /// (`buildPartialPaths4MVIndex`).
@@ -96,6 +97,7 @@ impl MvIndexFilters for NoMvIndexFilters {
         _evaluate: &ExpressionEvaluator<'_>,
         _filters: &[Expression],
         _idx_cols: &[Column],
+        _declared_lengths: &[i64],
     ) -> Vec<Expression> {
         Vec::new()
     }
@@ -670,7 +672,7 @@ fn mask_and_selectivity_for_mv_index(
     if cols.is_empty() {
         return None;
     }
-    let access_conds = ctx.mv_index.collect_access_filters(ctx.evaluate, exprs, cols);
+    let access_conds = ctx.mv_index.collect_access_filters(ctx.evaluate, exprs, cols, column_lengths);
     let (filter_sets, is_intersection) = ctx
         .mv_index
         .partial_access_filters(ctx.evaluate, &access_conds, cols)
