@@ -282,12 +282,12 @@ func TestAnalyzeUserTableOnServiceNode(t *testing.T) {
 	userTK.MustQuery("select count, modify_count from mysql.stats_meta where table_id = ?", snID).Check(testkit.Rows("5 2"))
 	userTK.MustExec("set global tidb_enable_analyze_snapshot = OFF")
 
-	// A kill while a save worker holds a result. The statement ends after the worker: the jobs end
-	// even though the pool closes after it.
+	// A kill while a save worker holds a result. The jobs show the process of the dispatcher, and
+	// the statement ends after the worker: the jobs end even though the pool closes after it.
 	userTK.MustExec("create table kp (a int, b int) partition by hash(a) partitions 4")
 	userTK.MustExec("insert into kp values (1, 1), (2, 2), (3, 3), (4, 4)")
 	_, kpRef := tableRef("kp")
-	kpRef.SQL, kpRef.Params = "analyze table %n.%n", []string{"test", "kp"}
+	kpRef.SQL, kpRef.Params, kpRef.ProcessID = "analyze table %n.%n", []string{"test", "kp"}, 12345
 	workerPaused, releaseWorker := make(chan struct{}), make(chan struct{})
 	sendPaused, releaseSend := make(chan struct{}), make(chan struct{})
 	var workerCalls, sendCalls atomic.Int64
@@ -314,6 +314,8 @@ func TestAnalyzeUserTableOnServiceNode(t *testing.T) {
 			require.FailNow(t, "the statement did not reach the save of its results")
 		}
 	}
+	userTK.MustQuery("select distinct process_id from mysql.analyze_jobs where table_name = 'kp' and process_id is not null").
+		Check(testkit.Rows("12345"))
 	processes := sysDom.SysProcTracker().GetSysProcessList()
 	require.Len(t, processes, 1)
 	for id := range processes {

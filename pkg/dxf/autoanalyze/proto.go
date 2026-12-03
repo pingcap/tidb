@@ -36,6 +36,9 @@ type TaskMeta struct {
 	// statement session gets an info schema with only this table.
 	DBID    int64 `json:"db_id"`
 	TableID int64 `json:"table_id"`
+	// ProcessID is the ID of the process on the stats owner that submits the task and waits for it.
+	// The jobs on a DXF service node show it, because a KILL in the task keyspace cannot reach that node.
+	ProcessID uint64 `json:"process_id"`
 }
 
 func (m *TaskMeta) args() []any {

@@ -128,14 +128,15 @@ func runAsTask(
 		// DXF is not ready on this node yet. The priority queue analyzes the table again later.
 		return errors.Trace(err)
 	}
-	meta, err := json.Marshal(taskMeta)
-	if err != nil {
-		return errors.Trace(err)
-	}
 
 	sessVars := sctx.GetSessionVars()
 	procID := procIDs.AutoAnalyzeProcID()
 	defer procIDs.ReleaseAutoAnalyzeProcID(procID)
+	taskMeta.ProcessID = procID
+	meta, err := json.Marshal(taskMeta)
+	if err != nil {
+		return errors.Trace(err)
+	}
 	// It runs before the session shows as a process, so nothing of the last
 	// statement shows even for a moment.
 	forgetLastStatement(sctx)

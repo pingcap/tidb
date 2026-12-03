@@ -28,7 +28,9 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/session/syssession"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/statistics"
 	statsanalyze "github.com/pingcap/tidb/pkg/statistics/handle/analyze"
+	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 )
 
@@ -86,6 +88,18 @@ func (p *statementPool) Close() {
 	p.taken = nil
 }
 
+// dispatcherJobRecorder records the jobs with the process ID of the dispatcher. The ID of the
+// statement belongs to this node, which a KILL in the task keyspace cannot reach.
+type dispatcherJobRecorder struct {
+	statstypes.AnalyzeJobRecorder
+	procID uint64
+}
+
+// InsertAnalyzeJob implements types.AnalyzeJobRecorder.
+func (r dispatcherJobRecorder) InsertAnalyzeJob(job *statistics.AnalyzeJob, instance string, _ uint64) error {
+	return r.AnalyzeJobRecorder.InsertAnalyzeJob(job, instance, r.procID)
+}
+
 // runOnServiceNode runs the statement of meta with the runtime of the task
 // keyspace, on a node that does not belong to that keyspace.
 func runOnServiceNode(
@@ -99,6 +113,7 @@ func runOnServiceNode(
 	// The stats handle of this node lends its goroutine pool and its stats lease.
 	localHandle := localDom.StatsHandle()
 	statsHandle := statsanalyze.NewHandleWithoutCache(statsutil.NewSessionPool(pool), localHandle.Pool(), localHandle)
+	statsHandle.AnalyzeJobRecorder = dispatcherJobRecorder{AnalyzeJobRecorder: statsHandle.AnalyzeJobRecorder, procID: meta.ProcessID}
 
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnStatsForegroundPriority)
 	return statsutil.CallWithSCtx(pool, func(sctx sessionctx.Context) error {
