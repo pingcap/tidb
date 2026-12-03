@@ -305,6 +305,7 @@ func (ds *DataSource) PruneColumns(parentUsedCols []*expression.Column, opt *opt
 	if ds.HandleCols != nil && ds.HandleCols.IsInt() && ds.Schema().ColumnIndex(ds.HandleCols.GetCol(0)) == -1 {
 		ds.HandleCols = nil
 	}
+	ds.refreshSingleScanOfIndexPaths()
 	// Current DataSource operator contains all the filters on this table, and the columns used by these filters are always included
 	// in the output schema. Even if they are not needed by DataSource's parent operator. Thus add a projection here to prune useless columns
 	// Limit to MPP tasks, because TiKV can't benefit from this now(projection can't be pushed down to TiKV now).
@@ -321,11 +322,42 @@ func (ds *DataSource) PruneColumns(parentUsedCols []*expression.Column, opt *opt
 	return ds, nil
 }
 
+<<<<<<< HEAD
 // FindBestTask implements the base.LogicalPlan.<3rd> interface.
 // It will enumerate all the available indices and choose a plan with least cost.
 func (ds *DataSource) FindBestTask(prop *property.PhysicalProperty, planCounter *base.PlanCounterTp,
 	opt *optimizetrace.PhysicalOptimizeOp) (t base.Task, cntPlan int64, err error) {
 	return utilfuncp.FindBestTask4LogicalDataSource(ds, prop, planCounter, opt)
+=======
+// refreshSingleScanOfIndexPaths recomputes IsSingleScan of the index paths after column
+// pruning changed ColsRequiringFullLen. IsSingleScan is set when stats are derived, and stats
+// can be derived before the last column pruning, for example by join reorder. At that point a
+// column that only a pushed-down condition uses can still be in ColsRequiringFullLen, because
+// the condition was above the join in the first column pruning. Without the refresh, the path
+// keeps a table lookup it does not need, for example for a prefix index and `c IS NULL`.
+func (ds *DataSource) refreshSingleScanOfIndexPaths() {
+	if ds.StatsInfo() == nil {
+		// Stats are derived later, after the last column pruning.
+		return
+	}
+	for _, paths := range [][]*util.AccessPath{ds.AllPossibleAccessPaths, ds.PossibleAccessPaths} {
+		for _, path := range paths {
+			if path.IsTablePath() || path.Index == nil || path.Index.MVIndex ||
+				len(path.PartialIndexPaths) > 0 || len(path.PartialAlternativeIndexPaths) > 0 {
+				continue
+			}
+			path.IsSingleScan = ds.IsSingleScan(path.FullIdxCols, path.FullIdxColLens)
+		}
+	}
+}
+
+// HasTiFlash checks whether the table has TiFlash replicas (real or hypothetical).
+// It does not include MPP gating; callers should check IsMPPAllowed() separately when needed.
+func (ds *DataSource) HasTiFlash() bool {
+	return (ds.TableInfo.TiFlashReplica != nil && ds.TableInfo.TiFlashReplica.Available &&
+		ds.TableInfo.TiFlashReplica.Count > 0) ||
+		UsedHypoTiFlashReplicas(ds.SCtx().GetSessionVars(), ds.DBName, ds.TableInfo)
+>>>>>>> b7007a1a7ef (planner: refresh IsSingleScan of index paths after the last column pruning (#73744))
 }
 
 // BuildKeyInfo implements base.LogicalPlan.<4th> interface.

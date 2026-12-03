@@ -9,7 +9,11 @@ go_test(
     ],
     data = glob(["testdata/**"]),
     flaky = True,
+<<<<<<< HEAD
     shard_count = 11,
+=======
+    shard_count = 18,
+>>>>>>> b7007a1a7ef (planner: refresh IsSingleScan of index paths after the last column pruning (#73744))
     deps = [
         "//pkg/domain",
         "//pkg/domain/infosync",
