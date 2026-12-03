@@ -901,6 +901,7 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 	e.idxWorkerWg.Add(1)
 	e.pool.submit(func() {
 		defer trace.StartRegion(ctx, "IndexLookUpIndexTask").End()
+		growWorkerStack16K()
 		defer func() {
 			close(e.resultCh)
 			e.idxWorkerWg.Done()
@@ -1808,6 +1809,7 @@ func (w *indexWorker) buildAndDispatchLookupTasks(ctx context.Context, curResult
 				case <-e.finished:
 					return
 				default:
+					growWorkerStack16K()
 					execTableTask(e, tableLookUpTask)
 				}
 			})
