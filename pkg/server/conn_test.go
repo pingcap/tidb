@@ -123,7 +123,7 @@ func TestIssue33699(t *testing.T) {
 			out: []byte{0x7, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x2, 0x0, 0x0, 0x0},
 		}
 		inBytes := append([]byte{changeUserReq.com}, changeUserReq.in...)
-		err = cc.dispatch(context.Background(), inBytes)
+		err = cc.dispatch(context.Background(), packetio.Command{Type: inBytes[0], Data: inBytes[1:]})
 		require.Equal(t, changeUserReq.err, err)
 		if err == nil {
 			err = cc.flush(context.TODO())
@@ -191,6 +191,84 @@ func TestIssue33699(t *testing.T) {
 	}
 }
 
+<<<<<<< HEAD
+=======
+func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	metrics.ConnGauge.Reset()
+
+	metrics.ConnGauge.WithLabelValues(resourcegroup.DefaultResourceGroupName).Inc()
+
+	requireCounter := func(rgTest, defaultGroup float64) {
+		require.Equal(t, rgTest, promtestutils.ToFloat64(metrics.ConnGauge.WithLabelValues("rg_test")))
+		require.Equal(t, defaultGroup, promtestutils.ToFloat64(metrics.ConnGauge.WithLabelValues(resourcegroup.DefaultResourceGroupName)))
+	}
+
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create resource group rg_test RU_PER_SEC = 1000;")
+	tk.MustExec("set resource group rg_test")
+	requireCounter(1, 0)
+
+	tidbdrv := NewTiDBDriver(store)
+	cfg := serverutil.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	cfg.Status.ReportStatus = false
+	server, err := NewServer(cfg, tidbdrv)
+	require.NoError(t, err)
+	defer server.Close()
+
+	var outBuffer bytes.Buffer
+	cc := &clientConn{
+		connectionID: 1,
+		salt:         []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14},
+		server:       server,
+		pkt:          packetio.NewForTest(bufio.NewWriter(&outBuffer)),
+		collation:    mysql.DefaultCollationID,
+		peerHost:     "localhost",
+		alloc:        arena.NewAllocator(512),
+		chunkAlloc:   chunk.NewAllocator(),
+		capability:   mysql.ClientProtocol41,
+	}
+	cc.SetCtx(&TiDBContext{Session: tk.Session()})
+
+	changeUser := func(user, db string) error {
+		data := append([]byte(user), 0x0, 0x0)
+		data = append(data, []byte(db)...)
+		data = append(data, 0x0)
+		return cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComChangeUser, Data: data})
+	}
+
+	require.NoError(t, changeUser("root", "test"))
+	requireCounter(0, 1)
+
+	_, err = cc.ctx.Session.Execute(context.Background(), "set resource group rg_test")
+	require.NoError(t, err)
+	requireCounter(1, 0)
+	err = cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComResetConnection, Data: []byte{}})
+	require.NoError(t, err)
+	requireCounter(0, 1)
+
+	// Change to a user bound to a resource group, where authentication itself moves the counter.
+	tk.MustExec("create user u_rg resource group rg_test")
+	require.NoError(t, changeUser("u_rg", ""))
+	requireCounter(1, 0)
+	require.NoError(t, changeUser("u_rg", ""))
+	requireCounter(1, 0)
+
+	// Authentication succeeds and binds the group, then useDB fails and the old session is restored.
+	require.Error(t, changeUser("u_rg", "no_such_db"))
+	require.Equal(t, "u_rg", cc.user)
+	requireCounter(1, 0)
+
+	require.Error(t, changeUser("no_such_user", ""))
+	require.Equal(t, "u_rg", cc.user)
+	requireCounter(1, 0)
+
+	require.NoError(t, changeUser("root", ""))
+	requireCounter(0, 1)
+}
+
+>>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
 func TestMalformHandshakeHeader(t *testing.T) {
 	data := []byte{0x00}
 	var p handshake.Response41
@@ -634,7 +712,7 @@ func testDispatch(t *testing.T, inputs []dispatchInput, capability uint32) {
 	cc.SetCtx(tc)
 	for _, cs := range inputs {
 		inBytes := append([]byte{cs.com}, cs.in...)
-		err := cc.dispatch(context.Background(), inBytes)
+		err := cc.dispatch(context.Background(), packetio.Command{Type: inBytes[0], Data: inBytes[1:]})
 		require.Equal(t, cs.err, err)
 		if err == nil {
 			err = cc.flush(context.TODO())
@@ -764,6 +842,212 @@ func TestConnExecutionTimeout(t *testing.T) {
 	require.NoError(t, err)
 }
 
+<<<<<<< HEAD
+=======
+func TestKillConnectionReadCannotBeReset(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	srv := CreateMockServer(t, store)
+	defer srv.Close()
+
+	conn, ok := CreateMockConn(t, srv).(*mockConn)
+	require.True(t, ok)
+	client, server := net.Pipe()
+	defer client.Close()
+	bufReadConn := serverutil.NewBufferedReadConn(server)
+	pkt := packetio.New(bufReadConn)
+	pkt.StartReadLoop()
+	conn.bufReadConn = bufReadConn
+	conn.pkt = pkt
+	defer conn.Close()
+
+	// KILL can arrive after Run has entered the reading state but before
+	// PacketIO sets its next per-packet deadline.
+	srv.Kill(conn.ID(), false, false, false)
+	conn.pkt.SetReadTimeout(time.Hour)
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := conn.pkt.ReadPacket()
+		readErr <- err
+	}()
+	select {
+	case err := <-readErr:
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	case <-time.After(3 * time.Second):
+		t.Fatal("killed connection blocked after PacketIO reset the read deadline")
+	}
+}
+
+func TestConnCopRPCExecutionTimeout(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create table test.cop_rpc_timeout (v int)")
+	tk.MustExec("insert into test.cop_rpc_timeout values (1)")
+	srv := CreateMockServer(t, store)
+	defer srv.Close()
+
+	// The inline Cop worker delivers the error returned by SendRequest.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/distsql/TryCopLiteWorker", "return(0)")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientSendHook", "return(true)")
+	query := append([]byte{mysql.ComQuery}, "select /*+ MAX_EXECUTION_TIME(100000) */ v from test.cop_rpc_timeout"...)
+
+	for _, timedOut := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sql timeout=%t", timedOut), func(t *testing.T) {
+			conn := CreateMockConn(t, srv)
+			defer conn.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var sent atomic.Bool
+			hook := func(req *tikvrpc.Request) {
+				if req.Type != tikvrpc.CmdCop || req.Cop().GetConnectionId() != conn.ID() || !sent.CompareAndSwap(false, true) {
+					return
+				}
+				if timedOut {
+					srv.Kill(conn.ID(), true, true, false)
+				} else {
+					cancel()
+				}
+			}
+			previousHook := unistore.UnistoreRPCClientSendHook.Swap(&hook)
+			t.Cleanup(func() { unistore.UnistoreRPCClientSendHook.Store(previousHook) })
+
+			err := conn.Dispatch(ctx, query)
+			require.True(t, sent.Load(), "Cop RPC did not reach SendRequest")
+			if timedOut {
+				require.ErrorIs(t, err, exeerrors.ErrMaxExecTimeExceeded)
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			require.NoError(t, conn.Dispatch(context.Background(), query))
+		})
+	}
+}
+
+func TestConnDMLExecutionTimeout(t *testing.T) {
+	const dmlTimeout = 500
+
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	setup := testkit.NewTestKit(t, store)
+	setup.MustExec("use test")
+	setup.MustExec("create table dml_timeout (id int primary key)")
+
+	srv := CreateMockServer(t, store)
+	defer srv.Close()
+	go dom.ExpensiveQueryHandle().SetSessionManager(srv).Run()
+
+	runBlockedRPC := func(
+		t *testing.T,
+		conn MockConn,
+		sql string,
+		target tikvrpc.CmdType,
+		rpcResultAfterTimeout func(*tikvrpc.Response, error) (*tikvrpc.Response, error),
+	) error {
+		t.Helper()
+		require.NoError(t, failpoint.Enable("tikvclient/onRPCFinishedHook", "return"))
+		defer func() {
+			require.NoError(t, failpoint.Disable("tikvclient/onRPCFinishedHook"))
+		}()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var enteredOnce, releaseOnce sync.Once
+		releaseHook := func() {
+			releaseOnce.Do(func() { close(release) })
+		}
+		defer releaseHook()
+
+		hook := func(req *tikvrpc.Request, resp *tikvrpc.Response, rpcErr error) (*tikvrpc.Response, error) {
+			if req.Type != target {
+				return resp, rpcErr
+			}
+			// Block the primary commit response to exercise classic 2PC outcome handling.
+			if target == tikvrpc.CmdCommit && req.Commit().GetCommitRole() != kvrpcpb.CommitRole_Primary {
+				return resp, rpcErr
+			}
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+			return rpcResultAfterTimeout(resp, rpcErr)
+		}
+		ctx, cancel := context.WithCancel(context.WithValue(context.Background(), "onRPCFinishedHook", hook))
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- conn.Dispatch(ctx, append([]byte{mysql.ComQuery}, sql...))
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s RPC was not reached", target)
+		}
+		require.Eventually(t, func() bool {
+			pi := conn.Context().ShowProcess()
+			return pi != nil && pi.MaxExecutionTime == dmlTimeout &&
+				conn.Context().GetSessionVars().SQLKiller.GetKillSignal() == sqlkiller.MaxExecTimeExceeded
+		}, 5*time.Second, 10*time.Millisecond)
+
+		// killQuery sets the SQLKiller signal before canceling the dispatch context.
+		// Cancel the parent explicitly so the hook result is observed with a canceled
+		// request context even if the test sees the signal in that narrow interval.
+		cancel()
+		releaseHook()
+		select {
+		case err := <-errCh:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("statement did not return after releasing the RPC hook")
+		}
+		return nil
+	}
+	returnCanceled := func(*tikvrpc.Response, error) (*tikvrpc.Response, error) {
+		return nil, context.Canceled
+	}
+	returnOriginal := func(resp *tikvrpc.Response, rpcErr error) (*tikvrpc.Response, error) {
+		return resp, rpcErr
+	}
+
+	configureConn := func(t *testing.T) (MockConn, *testkit.TestKit) {
+		t.Helper()
+		conn := CreateMockConn(t, srv)
+		tk := testkit.NewTestKitWithSession(t, store, conn.Context().Session)
+		tk.MustExec("use test")
+		tk.MustExec("set tidb_enable_1pc = OFF")
+		tk.MustExec("set tidb_enable_async_commit = OFF")
+		tk.MustExec("set tidb_dml_max_execution_time = 500")
+		return conn, tk
+	}
+
+	t.Run("explicit commit", func(t *testing.T) {
+		conn, tk := configureConn(t)
+		defer conn.Close()
+		tk.MustExec("begin optimistic")
+		tk.MustExec("insert into dml_timeout values (2)")
+		err := runBlockedRPC(t, conn, "commit", tikvrpc.CmdPrewrite, returnCanceled)
+		require.True(t, exeerrors.ErrMaxExecTimeExceeded.Equal(err), "%v", err)
+		require.NoError(t, conn.Dispatch(context.Background(), append([]byte{mysql.ComQuery}, "select 1"...)))
+	})
+
+	t.Run("autocommit commit succeeds after timeout", func(t *testing.T) {
+		conn, _ := configureConn(t)
+		defer conn.Close()
+		err := runBlockedRPC(t, conn, "insert into dml_timeout values (4)", tikvrpc.CmdCommit, returnOriginal)
+		require.NoError(t, err)
+		setup.MustQuery("select id from dml_timeout where id = 4").Check(testkit.Rows("4"))
+		require.NoError(t, conn.Dispatch(context.Background(), append([]byte{mysql.ComQuery}, "select 1"...)))
+	})
+
+	t.Run("explicit commit result undetermined after timeout", func(t *testing.T) {
+		conn, tk := configureConn(t)
+		defer conn.Close()
+		tk.MustExec("begin optimistic")
+		tk.MustExec("insert into dml_timeout values (5)")
+		err := runBlockedRPC(t, conn, "commit", tikvrpc.CmdCommit, returnCanceled)
+		require.True(t, terror.ErrResultUndetermined.Equal(err), "%v", err)
+		setup.MustQuery("select id from dml_timeout where id = 5").Check(testkit.Rows("5"))
+	})
+}
+
+>>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
 func TestShutDown(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 
@@ -1585,6 +1869,305 @@ func TestChangeUserAuth(t *testing.T) {
 	require.Equal(t, "root", cc.user)
 }
 
+<<<<<<< HEAD
+=======
+func TestChangeUserAuthSwitch(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER low_priv")
+	salt := []byte("12345678901234567890")
+	scramble := func(plugin, password string) []byte {
+		if password == "" {
+			return []byte{}
+		}
+		hash := auth.Sha256Hash
+		if plugin == mysql.AuthNativePassword {
+			hash = auth.Sha1Hash
+		} else if plugin == mysql.AuthTiDBSM3Password {
+			hash = auth.Sm3Hash
+		}
+		stage1 := hash([]byte(password))
+		stage2 := hash(stage1)
+		var mask []byte
+		if plugin == mysql.AuthNativePassword {
+			mask = hash(append(append([]byte{}, salt...), stage2...))
+		} else {
+			mask = hash(append(stage2, salt...))
+		}
+		for i := range stage1 {
+			stage1[i] ^= mask[i]
+		}
+		return stage1
+	}
+	cfg := serverutil.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	srv, err := NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	defer srv.Close()
+
+	for _, testCase := range []struct {
+		name             string
+		plugin           string
+		password         string
+		emptySwitch      bool
+		noSwitch         bool
+		wrongPassword    bool
+		omitContinuation bool
+	}{
+		{name: "native_empty", plugin: mysql.AuthNativePassword},
+		{name: "native_empty_response", plugin: mysql.AuthNativePassword, password: "password", emptySwitch: true},
+		{name: "native_no_switch", plugin: mysql.AuthNativePassword, password: "password", noSwitch: true},
+		{name: "sha2", plugin: mysql.AuthCachingSha2Password, password: "password"},
+		{name: "sha2_empty", plugin: mysql.AuthCachingSha2Password},
+		{name: "sha2_wrong_password", plugin: mysql.AuthCachingSha2Password, password: "password", wrongPassword: true},
+		{name: "sha2_read_error", plugin: mysql.AuthCachingSha2Password, password: "password", omitContinuation: true},
+		{name: "sm3", plugin: mysql.AuthTiDBSM3Password, password: "password"},
+		{name: "sm3_empty", plugin: mysql.AuthTiDBSM3Password},
+		{name: "sm3_read_error", plugin: mysql.AuthTiDBSM3Password, password: "password", omitContinuation: true},
+	} {
+		tk.MustExec(fmt.Sprintf("CREATE USER '%s' IDENTIFIED WITH %s BY '%s'", testCase.name, testCase.plugin, testCase.password))
+		for _, emptyPlugin := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/empty_plugin=%t", testCase.name, emptyPlugin), func(t *testing.T) {
+				var input, output bytes.Buffer
+				needFullAuth := testCase.plugin != mysql.AuthNativePassword && testCase.password != ""
+				if !testCase.noSwitch {
+					response := scramble(testCase.plugin, testCase.password)
+					if testCase.emptySwitch {
+						response = []byte{}
+					}
+					input.Write(append([]byte{byte(len(response)), 0, 0, 1}, response...))
+					if needFullAuth && !testCase.omitContinuation {
+						password := testCase.password
+						if testCase.wrongPassword {
+							password = "wrong_password"
+						}
+						response = append([]byte(password), 0)
+						input.Write(append([]byte{byte(len(response)), 0, 0, 3}, response...))
+					}
+				}
+				brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: input})
+				pkt := packetio.New(brc)
+				pkt.SetBufWriter(bufio.NewWriter(&output))
+				// Cover both synchronous authentication and the post-handshake reader.
+				if emptyPlugin {
+					pkt.StartReadLoop()
+					t.Cleanup(func() { require.NoError(t, brc.Close()) })
+				}
+				cc := &clientConn{
+					connectionID: 1,
+					alloc:        arena.NewAllocator(1024),
+					chunkAlloc:   chunk.NewAllocator(),
+					peerHost:     "localhost",
+					collation:    mysql.DefaultCollationID,
+					capability:   mysql.ClientProtocol41 | mysql.ClientPluginAuth,
+					pkt:          pkt,
+					bufReadConn:  brc,
+					server:       srv,
+					user:         "low_priv",
+					authPlugin:   mysql.AuthNativePassword,
+					salt:         salt,
+					tlsConnState: &tls.ConnectionState{HandshakeComplete: true},
+				}
+				se, err := session.CreateSession4Test(store)
+				require.NoError(t, err)
+				require.NoError(t, se.Auth(&auth.UserIdentity{Username: "low_priv", Hostname: "localhost"}, nil, nil, nil))
+				oldCtx := &TiDBContext{Session: se, stmts: make(map[int]*TiDBStatement)}
+				cc.SetCtx(oldCtx)
+				defer func() { require.NoError(t, cc.getCtx().Close()) }()
+
+				initialAuth := scramble(mysql.AuthNativePassword, "password")
+				data := append([]byte(testCase.name), 0, byte(len(initialAuth)))
+				data = append(data, initialAuth...)
+				data = append(data, 0, 0, 0) // empty database and two-byte character set
+				if testCase.noSwitch {
+					data = append(data, mysql.AuthNativePassword...)
+					data = append(data, 0)
+				} else if emptyPlugin {
+					data = append(data, 0)
+				}
+				err = cc.handleChangeUser(context.Background(), data)
+				denied := testCase.emptySwitch || testCase.wrongPassword || testCase.omitContinuation
+				if denied {
+					if testCase.omitContinuation {
+						require.ErrorIs(t, err, io.EOF)
+					} else {
+						require.ErrorContains(t, err, "Access denied")
+					}
+					require.Same(t, oldCtx, cc.getCtx())
+					require.Equal(t, "low_priv", cc.user)
+					require.Equal(t, mysql.AuthNativePassword, cc.authPlugin)
+					testkit.NewTestKitWithSession(t, store, se).MustQuery("SELECT CURRENT_USER()").Check(testkit.Rows("low_priv@%"))
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, testCase.name, cc.ctx.GetSessionVars().User.Username)
+				}
+				require.NoError(t, cc.flush(context.Background()))
+				packets := packetio.New(serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: output}))
+				if !testCase.noSwitch {
+					response, err := packets.ReadPacket()
+					require.NoError(t, err)
+					expected := append([]byte{mysql.AuthSwitchRequest}, testCase.plugin...)
+					expected = append(expected, 0)
+					expected = append(expected, salt...)
+					require.Equal(t, append(expected, 0), response)
+					packets.SetSequence(2)
+					if needFullAuth {
+						response, err = packets.ReadPacket()
+						require.NoError(t, err)
+						require.Equal(t, []byte{1, 4}, response)
+						packets.SetSequence(4)
+					}
+				}
+				if !denied {
+					response, err := packets.ReadPacket()
+					require.NoError(t, err)
+					require.Equal(t, mysql.OKHeader, response[0])
+				}
+				if denied || testCase.plugin == mysql.AuthNativePassword {
+					return
+				}
+
+				// The next change uses the negotiated plugin and must authenticate
+				// without another plugin switch.
+				nextUser := testCase.name + "_next"
+				tk.MustExec(fmt.Sprintf("CREATE USER IF NOT EXISTS '%s' IDENTIFIED WITH %s BY '%s'", nextUser, testCase.plugin, testCase.password))
+				require.Equal(t, testCase.plugin, cc.authPlugin)
+				var continuation bytes.Buffer
+				if needFullAuth {
+					response := append([]byte(testCase.password), 0)
+					continuation.Write(append([]byte{byte(len(response)), 0, 0, 1}, response...))
+				}
+				if emptyPlugin {
+					// Stop the old reader before replacing its transport for the next exchange.
+					require.NoError(t, brc.Close())
+					cc.pkt = nil
+				}
+				cc.setConn(&testutil.BytesConn{Buffer: continuation})
+				cc.pkt.SetBufWriter(bufio.NewWriter(&output))
+				cc.pkt.SetSequence(0)
+				output.Reset()
+				if emptyPlugin {
+					cc.pkt.StartReadLoop()
+					nextConn := cc.bufReadConn
+					t.Cleanup(func() { require.NoError(t, nextConn.Close()) })
+				}
+				initialAuth = scramble(testCase.plugin, testCase.password)
+				data = append([]byte(nextUser), 0, byte(len(initialAuth)))
+				data = append(data, initialAuth...)
+				data = append(data, 0, 0, 0) // empty database and two-byte character set
+				data = append(data, testCase.plugin...)
+				data = append(data, 0)
+				require.NoError(t, cc.handleChangeUser(context.Background(), data))
+				require.Equal(t, nextUser, cc.ctx.GetSessionVars().User.Username)
+				require.NoError(t, cc.flush(context.Background()))
+				packets = packetio.New(serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: output}))
+				if needFullAuth {
+					response, err := packets.ReadPacket()
+					require.NoError(t, err)
+					require.Equal(t, []byte{1, 4}, response)
+					packets.SetSequence(2)
+				}
+				response, err := packets.ReadPacket()
+				require.NoError(t, err)
+				require.Equal(t, mysql.OKHeader, response[0])
+			})
+		}
+	}
+}
+
+func TestChangeUserAuthSocket(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER low_priv")
+	tk.MustExec("CREATE USER socket_user IDENTIFIED WITH auth_socket")
+	tk.MustExec("CREATE USER socket_mapped IDENTIFIED WITH auth_socket AS 'socket_os_user'")
+
+	cfg := serverutil.NewTestConfig()
+	cfg.Port = 0
+	cfg.Status.StatusPort = 0
+	srv, err := NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	defer srv.Close()
+	t.Cleanup(func() { mockOSUserForAuthSocketTest.Store(nil) })
+
+	for _, protocol := range []struct {
+		name       string
+		capability uint32
+		plugin     []byte
+	}{
+		{name: "legacy", capability: mysql.ClientProtocol41},
+		{name: "empty_plugin", capability: mysql.ClientProtocol41 | mysql.ClientPluginAuth, plugin: []byte{0}},
+		{name: "omitted_plugin", capability: mysql.ClientProtocol41 | mysql.ClientPluginAuth},
+		{name: "native_plugin", capability: mysql.ClientProtocol41 | mysql.ClientPluginAuth, plugin: append([]byte(mysql.AuthNativePassword), 0)},
+	} {
+		t.Run(protocol.name, func(t *testing.T) {
+			for _, testCase := range []struct {
+				name   string
+				user   string
+				auth   string
+				unix   bool
+				osUser string
+				denied bool
+			}{
+				{name: "tcp_forged_username", user: "socket_user", auth: "socket_user", denied: true},
+				{name: "tcp_empty_auth", user: "socket_user", denied: true},
+				{name: "tcp_forged_mapping", user: "socket_mapped", auth: "socket_os_user", denied: true},
+				{name: "unix_forged_username", user: "socket_user", auth: "socket_user", unix: true, osUser: "other_os_user", denied: true},
+				{name: "unix_empty_auth", user: "socket_user", unix: true, osUser: "other_os_user", denied: true},
+				{name: "unix_forged_mapping", user: "socket_mapped", auth: "socket_os_user", unix: true, osUser: "other_os_user", denied: true},
+				{name: "unix_matching_username", user: "socket_user", auth: "untrusted_client_data", unix: true, osUser: "socket_user"},
+				{name: "unix_matching_mapping", user: "socket_mapped", unix: true, osUser: "socket_os_user"},
+			} {
+				t.Run(testCase.name, func(t *testing.T) {
+					mockOSUserForAuthSocketTest.Store(&testCase.osUser)
+					cc := &clientConn{
+						connectionID:  1,
+						alloc:         arena.NewAllocator(1024),
+						chunkAlloc:    chunk.NewAllocator(),
+						peerHost:      "localhost",
+						collation:     mysql.DefaultCollationID,
+						capability:    protocol.capability,
+						pkt:           packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+						server:        srv,
+						user:          "low_priv",
+						dbname:        "test",
+						authPlugin:    mysql.AuthNativePassword,
+						isUnixSocket:  testCase.unix,
+						socketCredUID: uint32(os.Getuid()),
+					}
+					se, err := session.CreateSession4Test(store)
+					require.NoError(t, err)
+					require.NoError(t, se.Auth(&auth.UserIdentity{Username: "low_priv", Hostname: "localhost"}, nil, nil, nil))
+					oldCtx := &TiDBContext{Session: se, stmts: make(map[int]*TiDBStatement)}
+					cc.SetCtx(oldCtx)
+					defer func() { require.NoError(t, cc.getCtx().Close()) }()
+
+					data := append([]byte(testCase.user), 0, byte(len(testCase.auth)))
+					data = append(data, testCase.auth...)
+					data = append(data, 0, 0, 0) // empty database and two-byte character set
+					data = append(data, protocol.plugin...)
+					err = cc.handleChangeUser(context.Background(), data)
+					if testCase.denied {
+						require.ErrorContains(t, err, "Access denied")
+						require.Same(t, oldCtx, cc.getCtx())
+						require.Equal(t, "low_priv", cc.user)
+						require.Equal(t, "test", cc.dbname)
+						require.Equal(t, mysql.AuthNativePassword, cc.authPlugin)
+						require.Equal(t, "low_priv", cc.ctx.GetSessionVars().User.Username)
+						testkit.NewTestKitWithSession(t, store, cc.ctx.Session).
+							MustQuery("SELECT CURRENT_USER()").Check(testkit.Rows("low_priv@%"))
+						return
+					}
+					require.NoError(t, err)
+					require.Equal(t, testCase.user, cc.ctx.GetSessionVars().User.Username)
+					require.Equal(t, mysql.AuthSocket, cc.ctx.GetSessionVars().User.AuthPlugin)
+				})
+			}
+		})
+	}
+}
+
+>>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
 func TestChangeUserAuthFailureRestoresOldSession(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 
@@ -1918,7 +2501,7 @@ func TestExtensionChangeUser(t *testing.T) {
 	// change user.
 	doDispatch := func(req dispatchInput) {
 		inBytes := append([]byte{req.com}, req.in...)
-		err = cc.dispatch(context.Background(), inBytes)
+		err = cc.dispatch(context.Background(), packetio.Command{Type: inBytes[0], Data: inBytes[1:]})
 		require.Equal(t, req.err, err)
 		if err == nil {
 			err = cc.flush(context.TODO())

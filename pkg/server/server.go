@@ -768,6 +768,9 @@ func (s *Server) onConn(conn *clientConn) {
 	}
 	defer conn.decreaseUserConnectionCount()
 
+	// The handshake is complete. Start observing disconnects before publishing
+	// the connection, so KILL and shutdown cannot race with reader startup.
+	conn.pkt.StartReadLoop()
 	if !s.registerConn(conn) {
 		return
 	}
@@ -989,6 +992,14 @@ func (s *Server) Kill(connectionID uint64, query bool, maxExecutionTime bool, ru
 			if err := conn.bufReadConn.SetWriteDeadline(time.Now()); err != nil {
 				logutil.BgLogger().Warn("error setting write deadline for kill.", zap.Error(err))
 			}
+<<<<<<< HEAD
+=======
+			conn.bufReadConn.AbortReads()
+		}
+		if normalCloseMsg != "" && s.StandbyController != nil {
+			tidbGatewayConnID := conn.attrs[tidbGatewayAttrsConnKey]
+			s.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, normalCloseMsg)
+>>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
 		}
 	}
 	killQuery(conn, maxExecutionTime, runaway)
