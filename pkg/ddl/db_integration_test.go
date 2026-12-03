@@ -2156,6 +2156,7 @@ func TestGeneratedColumnWeekMode(t *testing.T) {
 					// An unchanged definition must not capture a new session's week mode.
 					tk.MustExec("set default_week_format=3")
 					tk.MustExec("alter table t_legacy " + change.definition + " int as (week(d)) " + storage + " comment 'preserved'")
+					require.NotContains(t, lastDDLJobQuery(tk), ", 3")
 					col := external.GetTableByName(t, tk, "test", "t_legacy").Meta().Columns[1]
 					require.Equal(t, "week(`d`)", col.GeneratedExprString)
 					require.Equal(t, "preserved", col.Comment)
@@ -2188,6 +2189,138 @@ func TestGeneratedColumnWeekMode(t *testing.T) {
 			tk.MustExec(fmt.Sprintf("set default_week_format=%d", mode))
 			tk.MustExec("insert into t_modes(d,m) values ('2023-01-01',3)")
 			tk.MustQuery("select distinct s,n,w0,w3,wn,wm,we from t_modes").Check(testkit.Rows("52 104 1 52 1 52 52"))
+		}
+	})
+}
+
+func TestGeneratedColumnWeekModeDDLReplay(t *testing.T) {
+	original := config.GetGlobalConfig().Experimental.AllowsExpressionIndex
+	t.Cleanup(func() {
+		config.UpdateGlobal(func(conf *config.Config) { conf.Experimental.AllowsExpressionIndex = original })
+	})
+	config.UpdateGlobal(func(conf *config.Config) { conf.Experimental.AllowsExpressionIndex = true })
+	store := testkit.CreateMockStore(t)
+	upstream := testkit.NewTestKit(t, store)
+	downstream := testkit.NewTestKit(t, store)
+	for i, tk := range []*testkit.TestKit{upstream, downstream} {
+		db := fmt.Sprintf("week_replay_%d", i)
+		tk.MustExec("drop database if exists " + db)
+		tk.MustExec("create database " + db)
+		tk.MustExec("use " + db)
+	}
+	t.Run("literal conversion in query text", func(t *testing.T) {
+		for _, definition := range []string{
+			"create table t(d date, w int as (week(d)+length('\n')))",
+			"create table t(d date, key idx((week(d)+length('\n'))))",
+		} {
+			upstream.MustExec("drop table if exists t")
+			downstream.MustExec("drop table if exists t")
+			upstream.MustExec("set default_week_format=3")
+			downstream.MustExec("set default_week_format=0")
+			upstream.MustExec(definition)
+			query := lastDDLJobQuery(upstream)
+			require.Contains(t, query, "0x0a")
+			downstream.MustExec(query)
+			for i, tk := range []*testkit.TestKit{upstream, downstream} {
+				col := external.GetTableByName(t, tk, fmt.Sprintf("week_replay_%d", i), "t").Meta().Columns[1]
+				require.Contains(t, col.GeneratedExprString, "week(`d`, 3)")
+				tk.MustExec("set default_week_format=0")
+				tk.MustExec("insert into t(d) values ('2023-01-01')")
+				if !col.Hidden {
+					tk.MustQuery("select w from t").Check(testkit.Rows("53"))
+				}
+				tk.MustExec("admin check table t")
+			}
+		}
+	})
+	t.Run("prepared statement reuse", func(t *testing.T) {
+		upstream.MustExec("drop table if exists t")
+		downstream.MustExec("drop table if exists t")
+		upstream.MustExec("set default_week_format=0")
+		upstream.MustExec("prepare week_ddl from 'create table t(d date, w int as (week(d)))'")
+		upstream.MustExec("set default_week_format=3")
+		upstream.MustExec("execute week_ddl")
+		query := lastDDLJobQuery(upstream)
+		downstream.MustExec("set default_week_format=0")
+		downstream.MustExec(query)
+		downstream.MustExec("insert into t(d) values ('2023-01-01')")
+		downstream.MustQuery("select w from t").Check(testkit.Rows("52"))
+		upstream.MustExec("drop table t")
+		upstream.MustExec("set default_week_format=0")
+		upstream.MustExec("execute week_ddl")
+		require.Equal(t, "create table t(d date, w int as (week(d, 0)))", lastDDLJobQuery(upstream))
+		upstream.MustExec("deallocate prepare week_ddl")
+	})
+	for _, tc := range []struct {
+		name, setup, ddl, query string
+	}{
+		{"create virtual", "", "create table t(d date, w int as (week(d)), key idx(w))", "select w from t force index(idx)"},
+		{"create stored", "", "create table t(d date, w int as (week(d)) stored)", "select w from t"},
+		{"add", "create table t(d date)", "alter table t add column w int as (week(d))", "select w from t"},
+		{"modify", "create table t(d date, w int as (dayofmonth(d)))", "alter table t modify column w int as (week(d))", "select w from t"},
+		{"change", "create table t(d date, old_w int as (dayofmonth(d)))", "alter table t change column old_w w int as (week(d))", "select w from t"},
+		{"create expression index", "", "create table t(d date, key idx((week(d))))", "select week(d,3) from t force index(idx) where week(d,3)=52"},
+		{"add expression index", "create table t(d date)", "alter table t add index idx((week(d)))", "select week(d,3) from t force index(idx) where week(d,3)=52"},
+		{"standalone expression index", "create table t(d date)", "create index idx on t((week(d)))", "select week(d,3) from t force index(idx) where week(d,3)=52"},
+		{"multi schema", "create table t(d date)", "alter table t add column w int as (week(d)), add column explicit_w int as (week(d,0)), add index idx((week(d)))", "select w,explicit_w from t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, tk := range []*testkit.TestKit{upstream, downstream} {
+				tk.MustExec("drop table if exists t")
+				if tc.setup != "" {
+					tk.MustExec(tc.setup)
+				}
+			}
+			upstream.MustExec("set default_week_format=3")
+			downstream.MustExec("set default_week_format=0")
+			upstream.MustExec(tc.ddl)
+			query := lastDDLJobQuery(upstream)
+			downstream.MustExec(query)
+			upstreamCols := external.GetTableByName(t, upstream, "week_replay_0", "t").Meta().Columns
+			downstreamCols := external.GetTableByName(t, downstream, "week_replay_1", "t").Meta().Columns
+			require.Len(t, downstreamCols, len(upstreamCols))
+			for i, col := range upstreamCols {
+				require.Equal(t, col.GeneratedExprString, downstreamCols[i].GeneratedExprString, "replayed SQL: %s", query)
+			}
+			for _, tk := range []*testkit.TestKit{upstream, downstream} {
+				tk.MustExec("set default_week_format=0")
+				tk.MustExec("insert into t(d) values ('2023-01-01')")
+				if tc.name == "multi schema" {
+					tk.MustQuery(tc.query).Check(testkit.Rows("52 1"))
+				} else {
+					tk.MustQuery(tc.query).Check(testkit.Rows("52"))
+				}
+				tk.MustExec("admin check table t")
+			}
+		})
+	}
+	t.Run("legacy and new columns in one job", func(t *testing.T) {
+		for _, tk := range []*testkit.TestKit{upstream, downstream} {
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t(d date, legacy int as (week(d)) stored)")
+			info := external.GetTableByName(t, tk, tk.Session().GetSessionVars().CurrentDB, "t").Meta().Clone()
+			info.Columns[1].GeneratedExprString = "week(`d`)"
+			db, ok := domain.GetDomain(tk.Session()).InfoSchema().SchemaByName(ast.NewCIStr(tk.Session().GetSessionVars().CurrentDB))
+			require.True(t, ok)
+			require.NoError(t, kv.RunInNewTxn(context.Background(), store, true, func(_ context.Context, txn kv.Transaction) error {
+				return meta.NewMutator(txn).UpdateTable(db.ID, info)
+			}))
+			tk.MustExec("alter table t add column extra int")
+		}
+		upstream.MustExec("set default_week_format=3")
+		downstream.MustExec("set default_week_format=0")
+		upstream.MustExec("alter table t modify column legacy int as (week(d)) stored comment 'preserved', add column w int as (week(d))")
+		query := lastDDLJobQuery(upstream)
+		require.Equal(t, "alter table t modify column legacy int as (week(d)) stored comment 'preserved', add column w int as (week(d, 3))", query)
+		downstream.MustExec(query)
+		for i, tk := range []*testkit.TestKit{upstream, downstream} {
+			cols := external.GetTableByName(t, tk, fmt.Sprintf("week_replay_%d", i), "t").Meta().Columns
+			require.Equal(t, "week(`d`)", cols[1].GeneratedExprString)
+			require.Equal(t, "week(`d`, 3)", cols[3].GeneratedExprString)
+			tk.MustExec("set default_week_format=0")
+			tk.MustExec("insert into t(d) values ('2023-01-01')")
+			tk.MustQuery("select legacy,w from t").Check(testkit.Rows("1 52"))
+			tk.MustExec("admin check table t")
 		}
 	})
 }

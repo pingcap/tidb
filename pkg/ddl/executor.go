@@ -8347,7 +8347,9 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 		return err
 	}
 	// Get a global job ID and put the DDL job in the queue.
-	setDDLJobQuery(ctx, job)
+	if err := setDDLJobQuery(ctx, jobW); err != nil {
+		return err
+	}
 	// A job can wait behind a read-only transition after its SQL passed
 	// preprocessing. Persist the submitter's bypass decision for the owner.
 	job.CheckSchemaReadOnly = job.Type != model.ActionModifySchemaReadOnly &&
@@ -8652,13 +8654,16 @@ func recordLastDDLInfo(ctx sessionctx.Context, job *model.Job) {
 	ctx.GetSessionVars().LastDDLInfo.SeqNum = job.SeqNum
 }
 
-func setDDLJobQuery(ctx sessionctx.Context, job *model.Job) {
+func setDDLJobQuery(ctx sessionctx.Context, jobW *JobWrapper) error {
+	job := jobW.Job
 	switch job.Type {
 	case model.ActionUpdateTiFlashReplicaStatus, model.ActionUnlockTable:
 		job.Query = ""
 	default:
 		job.Query, _ = ctx.Value(sessionctx.QueryString).(string)
+		return rewriteGeneratedColumnWeekModeQuery(ctx, jobW)
 	}
+	return nil
 }
 
 var (

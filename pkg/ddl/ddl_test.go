@@ -884,6 +884,65 @@ func TestNormalizeGeneratedColumnWeekMode(t *testing.T) {
 	})
 }
 
+func TestGeneratedColumnWeekModeQueryText(t *testing.T) {
+	for _, sqlMode := range []mysql.SQLMode{mysql.ModeNone, mysql.ModeNoBackslashEscapes, mysql.ModeANSIQuotes} {
+		for _, tc := range []struct{ original, replay string }{
+			{"WEEK(d /* ) */)", "WEEK(d /* ) */, 3)"},
+			{"week(d # )\n)", "week(d # )\n, 3)"},
+			{"week(d -- )\n)", "week(d -- )\n, 3)"},
+			{"week(if(')'=')', d, null))", "week(if(')'=')', d, null), 3)"},
+			{"week(trim(both null from d))", "week(trim(both null from d), 3)"},
+			{"week(date_add(d, interval week(d) day)) + week(d,0)", "week(date_add(d, interval week(d, 3) day), 3) + week(d,0)"},
+			{"week(/*!50100 ( */ d) /*! ) */", "week(/*!50100 ( */ d) /*! , 3) */"},
+			{"week(/*T![auto_rand] ( */ d) /*T! ) */", "week(/*T![auto_rand] ( */ d) /*T! , 3) */"},
+			{"week(d /*T![unknown] ) */)", "week(d /*T![unknown] ) */, 3)"},
+			{"week(d,0)", "week(d,0)"},
+			{"week(d,0)) AS (week(d)", "week(d,0)) AS (week(d, 3)"},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", sqlMode, tc.original), func(t *testing.T) {
+				ctx := mock.NewContext()
+				ctx.GetSessionVars().SQLMode = sqlMode
+				require.NoError(t, ctx.GetSessionVars().SetSystemVar("default_week_format", "3"))
+				require.NoError(t, ctx.GetSessionVars().SetSystemVar(vardef.TiDBEnableStrictDoubleTypeCheck, "0"))
+				require.NoError(t, ctx.GetSessionVars().SetSystemVar(vardef.TiDBEnableWindowFunction, "0"))
+				// Keep unrelated literal spelling, escaping and comments byte-for-byte.
+				prefix := "CREATE TABLE t(d date, rank int, f double(10), w int AS ("
+				suffix := "), tag varchar(20) default 'a\\\\b)' comment 'week(d)')"
+				query := prefix + tc.original + suffix
+				p := parser.New()
+				p.SetSQLMode(sqlMode)
+				p.SetParserConfig(ctx.GetSessionVars().BuildParserConfig())
+				stmt, err := p.ParseOneStmt(query, "", "")
+				require.NoError(t, err)
+				info, err := BuildTableInfoWithStmt(NewMetaBuildContextWithSctx(ctx), stmt.(*ast.CreateTableStmt), "utf8mb4", "utf8mb4_bin", nil)
+				require.NoError(t, err)
+				// PREPARE retains the AST even if these settings change before EXECUTE.
+				require.NoError(t, ctx.GetSessionVars().SetSystemVar(vardef.TiDBEnableStrictDoubleTypeCheck, "1"))
+				require.NoError(t, ctx.GetSessionVars().SetSystemVar(vardef.TiDBEnableWindowFunction, "1"))
+				jobW := NewJobWrapperWithArgs(&model.Job{Type: model.ActionCreateTable, Query: query}, &model.CreateTableArgs{TableInfo: info}, false)
+				require.NoError(t, rewriteGeneratedColumnWeekModeQuery(ctx, jobW))
+				require.Equal(t, prefix+tc.replay+suffix, jobW.Query)
+				_, err = p.ParseOneStmt(jobW.Query, "", "")
+				require.NoError(t, err)
+			})
+		}
+	}
+	t.Run("prepared SQL mode drift retains existing history", func(t *testing.T) {
+		ctx := mock.NewContext()
+		ctx.GetSessionVars().SQLMode = mysql.ModeANSIQuotes
+		query := `create table t(d date, tag varchar(20) default "text", w int as (week(d)))`
+		p := parser.New()
+		p.SetSQLMode(mysql.ModeANSIQuotes)
+		_, err := p.ParseOneStmt(query, "", "")
+		require.Error(t, err)
+		jobW := NewJobWrapperWithArgs(&model.Job{Type: model.ActionAddColumn, Query: query}, &model.TableColumnArgs{
+			Col: &model.ColumnInfo{Name: ast.NewCIStr("w"), GeneratedExprString: "week(`d`, 3)"},
+		}, false)
+		require.NoError(t, rewriteGeneratedColumnWeekModeQuery(ctx, jobW))
+		require.Equal(t, query, jobW.Query)
+	})
+}
+
 func TestCheckGeneratedColumnExprsAllowsRepair(t *testing.T) {
 	sctx := mock.NewContext()
 	ctx := NewMetaBuildContextWithSctx(sctx)

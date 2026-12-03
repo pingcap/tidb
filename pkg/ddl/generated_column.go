@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/expression/exprctx"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/sessionctx"
@@ -46,7 +47,7 @@ func normalizeGeneratedColumnWeekMode(ctx exprctx.EvalContext, expr ast.ExprNode
 	}
 	visitor := &generatedColumnWeekModeVisitor{}
 	ast.Walk(expr, visitor)
-	if !visitor.found {
+	if len(visitor.calls) == 0 {
 		return expr, nil
 	}
 
@@ -81,7 +82,7 @@ func normalizeGeneratedColumnWeekMode(ctx exprctx.EvalContext, expr ast.ExprNode
 type generatedColumnWeekModeVisitor struct {
 	// A nil mode scans without modifying the caller's tree.
 	mode        *int
-	found       bool
+	calls       []*ast.FuncCallExpr
 	literals    []*driver.ValueExpr
 	nextLiteral int
 	casts       []*ast.FuncCastExpr
@@ -120,8 +121,8 @@ func (v *generatedColumnWeekModeVisitor) Enter(n ast.Node) bool {
 			literal.SetType(original.GetType().Clone())
 		}
 	}
-	if fn, ok := n.(*ast.FuncCallExpr); ok && fn.FnName.L == ast.Week && len(fn.Args) == 1 {
-		v.found = true
+	if fn, ok := n.(*ast.FuncCallExpr); ok && v.mode == nil && fn.FnName.L == ast.Week && len(fn.Args) == 1 {
+		v.calls = append(v.calls, fn)
 	}
 	return false
 }
@@ -138,6 +139,185 @@ func (v *generatedColumnWeekModeVisitor) Leave(n ast.Node) bool {
 		}
 	}
 	return true
+}
+
+// rewriteGeneratedColumnWeekModeQuery carries the metadata's captured modes into
+// the SQL consumed by DDL replay, including the final multi-schema parent job.
+func rewriteGeneratedColumnWeekModeQuery(ctx sessionctx.Context, jobW *JobWrapper) error {
+	query := jobW.Query
+	if !strings.Contains(strings.ToLower(query), ast.Week) {
+		return nil
+	}
+	v := &generatedColumnWeekModeQueryVisitor{
+		ctx: ctx.GetExprCtx().GetEvalCtx(), columns: make(map[string]string),
+		offsets: make(map[int]struct{}),
+	}
+	addColumns := func(cols ...*model.ColumnInfo) {
+		for _, col := range cols {
+			if col == nil || !col.IsGenerated() {
+				continue
+			}
+			if col.Hidden {
+				v.hasHidden = true
+			} else {
+				v.columns[col.Name.L] = col.GeneratedExprString
+			}
+		}
+	}
+	addArgs := func(args model.JobArgs) {
+		switch a := args.(type) {
+		case *model.CreateTableArgs:
+			addColumns(a.TableInfo.Columns...)
+		case *model.TableColumnArgs:
+			addColumns(a.Col)
+		case *model.ModifyColumnArgs:
+			addColumns(a.Column)
+		case *model.ModifyIndexArgs:
+			for _, index := range a.IndexArgs {
+				addColumns(index.HiddenCols...)
+			}
+		}
+	}
+	addArgs(jobW.JobArgs)
+	if jobW.Type == model.ActionMultiSchemaChange {
+		for _, sub := range jobW.MultiSchemaInfo.SubJobs {
+			addArgs(sub.JobArgs)
+		}
+	}
+	if len(v.columns) == 0 && !v.hasHidden {
+		return nil
+	}
+	p := parser.New()
+	p.SetSQLMode(ctx.GetSessionVars().SQLMode)
+	parserConfig := ctx.GetSessionVars().BuildParserConfig()
+	parserConfig.SkipPositionRecording = false
+	// The SQL has already been admitted. PREPARE may have used more permissive
+	// settings than EXECUTE; only its structure and source positions are needed.
+	parserConfig.EnableStrictDoubleTypeCheck = false
+	parserConfig.EnableWindowFunction = false
+	p.SetParserConfig(parserConfig)
+	charset, collation := ctx.GetSessionVars().GetCharsetInfo()
+	stmt, err := p.ParseOneStmt(query, charset, collation)
+	if err != nil {
+		// A prepared statement can outlive its parsing SQL mode. Its history
+		// already requires that original mode to replay; do not introduce a
+		// submission failure or guess a different interpretation of its text.
+		return nil
+	}
+	if !ast.Walk(stmt, v) {
+		return v.err
+	}
+	if len(v.offsets) == 0 {
+		return nil
+	}
+	mode := v.ctx.GetDefaultWeekFormatMode()
+	if mode == "" {
+		mode = "0"
+	}
+	// Insert into the original text rather than restoring the AST: restoration
+	// can change literals, TRIM arguments, and unrelated statement options.
+	scanner := parser.NewScanner(query)
+	scanner.SetSQLMode(ctx.GetSessionVars().SQLMode)
+	var sb strings.Builder
+	var stack []bool
+	pending, last, inserted := false, 0, 0
+	for {
+		token, offset := scanner.LexWithOffset()
+		if token == 0 {
+			break
+		}
+		if _, ok := v.offsets[offset]; ok {
+			pending = true
+		}
+		switch token {
+		case '(':
+			stack = append(stack, pending)
+			pending = false
+		case ')':
+			if len(stack) == 0 {
+				return errors.New("unbalanced DDL query during WEEK normalization")
+			}
+			if stack[len(stack)-1] {
+				sb.WriteString(query[last:offset])
+				sb.WriteString(", " + mode)
+				last = offset
+				inserted++
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	if _, errs := scanner.Errors(); len(errs) > 0 {
+		return errors.Trace(errs[0])
+	}
+	if inserted != len(v.offsets) {
+		return errors.New("WEEK call positions changed during DDL query normalization")
+	}
+	sb.WriteString(query[last:])
+	jobW.Query = sb.String()
+	return nil
+}
+
+type generatedColumnWeekModeQueryVisitor struct {
+	ctx       exprctx.EvalContext
+	columns   map[string]string
+	hasHidden bool
+	offsets   map[int]struct{}
+	err       error
+}
+
+func (v *generatedColumnWeekModeQueryVisitor) Enter(n ast.Node) bool {
+	switch node := n.(type) {
+	case *ast.ColumnDef:
+		if expected, ok := v.columns[node.Name.Name.L]; ok {
+			// Metadata construction applies repeated generated clauses in order.
+			for i := len(node.Options) - 1; i >= 0; i-- {
+				opt := node.Options[i]
+				if opt.Tp == ast.ColumnOptionGenerated {
+					v.err = v.collect(opt.Expr, expected)
+					break
+				}
+			}
+		}
+		return true
+	case *ast.IndexPartSpecification:
+		if node.Expr != nil && v.hasHidden {
+			// All new hidden columns pass through WEEK normalization. Unlike
+			// MODIFY/CHANGE, expression indexes have no unchanged-legacy path.
+			v.err = v.collect(node.Expr, "")
+		}
+		return true
+	}
+	return false
+}
+
+func (v *generatedColumnWeekModeQueryVisitor) Leave(ast.Node) bool {
+	return v.err == nil
+}
+
+func (v *generatedColumnWeekModeQueryVisitor) collect(expr ast.ExprNode, expected string) error {
+	calls := &generatedColumnWeekModeVisitor{}
+	ast.Walk(expr, calls)
+	if len(calls.calls) == 0 {
+		return nil
+	}
+	if expected != "" {
+		persisted, err := generatedexpr.ParseExpression(expected)
+		if err != nil {
+			return err
+		}
+		legacy := &generatedColumnWeekModeVisitor{}
+		ast.Walk(persisted, legacy)
+		if len(legacy.calls) > 0 {
+			// Unchanged legacy MODIFY/CHANGE definitions retain raw WEEK calls.
+			return nil
+		}
+	}
+	// Do not compare complete expression strings: Stmt.Text can turn a control
+	// character literal into hex without changing which WEEK calls need a mode.
+	for _, call := range calls.calls {
+		v.offsets[call.OriginTextPosition()] = struct{}{}
+	}
+	return nil
 }
 
 // columnGenerationInDDL is a struct for validating generated columns in DDL.

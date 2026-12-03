@@ -382,6 +382,15 @@ func (s *Scanner) LexLiteral() interface{} {
 	return symType.item
 }
 
+// LexWithOffset returns the next token and its byte offset in the input SQL.
+// Parentheses use their character code; zero denotes end of input.
+// This allows source edits to use the same quote and comment rules as parsing.
+func (s *Scanner) LexWithOffset() (token, offset int) {
+	var symType yySymType
+	token = s.Lex(&symType)
+	return token, symType.offset
+}
+
 // SetSQLMode sets the SQL mode for scanner.
 func (s *Scanner) SetSQLMode(mode mysql.SQLMode) {
 	s.sqlMode = mode
