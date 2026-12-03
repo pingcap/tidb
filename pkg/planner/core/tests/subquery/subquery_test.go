@@ -125,6 +125,7 @@ func TestInSubqueryRewrite(t *testing.T) {
 		for _, rhs := range []string{
 			"select r.k from rand_rhs r join rand_filter f on f.p = r.id where rand(9) > 0.5",
 			"select r.k from rand_filter f left join rand_rhs r on f.p = r.id and rand(9) > 0.5",
+			"select r.k from rand_filter f left join rand_rhs r on f.p = r.id and rand(9) > 0.5 where f.p >= 1",
 			"select k from (select r.k, rand(9) as v from rand_rhs r join rand_filter f on f.p = r.id) d where v > 0.5",
 		} {
 			query := "select id from rand_outer where k in (" + rhs + ")"
@@ -136,6 +137,11 @@ func TestInSubqueryRewrite(t *testing.T) {
 		query := "select id from rand_outer where id in (select r.id from rand_rhs r join rand_filter f on f.p = r.id where rand(9) > 0.5)"
 		tk.MustQuery(query).Check(testkit.Rows())
 		tk.MustQuery("explain format='brief' " + query).CheckContain("group by:test.rand_rhs.id")
+
+		// An unused expression in a derived table does not participate in the IN comparison.
+		query = "select id from rand_outer where k in (select k from (select id, k, rand(9) as unused from rand_rhs) d where id = 1)"
+		tk.MustQuery("explain format='brief' " + query).CheckContain("group by:test.rand_outer.id")
+		tk.MustQuery(query).Sort().Check(testkit.Rows("1", "2"))
 
 		// The first IN can request a correlate round for the entire UNION.
 		// The second IN must still evaluate RAND only once for its single RHS match.

@@ -925,10 +925,15 @@ func TestCartesianProduct(t *testing.T) {
 		tk.MustQuery(query).Sort().Check(testkit.Rows("1", "2"))
 		tk.MustQuery("explain format='brief' " + query).CheckContain("semi join")
 	}
-	// One cross-table equality is enough, even if the other IN component is constant.
-	query := "select c1 from t where ('a' collate utf8mb4_general_ci, c1) in (select k, n from r)"
+	// One cross-table equality still permits grouping the RHS keys.
+	query := "select c1 from t where (1, c1) in (select 1, n from r)"
 	tk.MustQuery(query).Check(testkit.Rows("1"))
 	tk.MustQuery("explain format='brief' " + query).CheckContain("inner join")
+
+	// The same equality cannot enable outer-handle dedup when RHS grouping is unsafe.
+	query = "select c1 from t where ('a' collate utf8mb4_general_ci, c1) in (select k, n from r)"
+	tk.MustQuery(query).Check(testkit.Rows("1"))
+	tk.MustQuery("explain format='brief' " + query).CheckContain("semi join")
 }
 
 func TestBatchInsertDelete(t *testing.T) {

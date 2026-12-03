@@ -1430,28 +1430,36 @@ func isInnerColumnOrCastOf(expr expression.Expression, col *expression.Column) b
 	return ok && c.EqualColumn(col)
 }
 
-// Both join reorder after outer-handle dedup and a correlated Apply can evaluate
-// an RHS predicate once per outer match instead of once per RHS row.
+// Check the WHERE and ON predicates directly below the RHS SELECT projection.
+// Join reorder and correlated Apply can evaluate them per outer match.
 func inSubqueryPredicatesAreImmutable(p base.LogicalPlan) bool {
+	if proj, ok := p.(*logicalop.LogicalProjection); ok {
+		p = proj.Children()[0]
+	}
+	if sel, ok := p.(*logicalop.LogicalSelection); ok {
+		if !sliceutil.AllOf(sel.Conditions, expression.IsImmutableFunc) {
+			return false
+		}
+		p = sel.Children()[0]
+		if proj, ok := p.(*logicalop.LogicalProjection); ok {
+			// WHERE can directly reference a volatile derived column by name.
+			for _, col := range expression.ExtractColumnsFromExpressions(sel.Conditions, nil) {
+				if i := proj.Schema().ColumnIndex(col); i >= 0 && !expression.IsImmutableFunc(proj.Exprs[i]) {
+					return false
+				}
+			}
+		}
+	}
 	if apply, ok := p.(*logicalop.LogicalApply); ok {
 		p = &apply.LogicalJoin
 	}
-	var exprs []expression.Expression
-	switch x := p.(type) {
-	case *logicalop.LogicalSelection:
-		exprs = x.Conditions
-	case *logicalop.LogicalProjection:
-		// A filter on a derived column can reference a volatile expression here.
-		exprs = x.Exprs
-	case *logicalop.LogicalJoin:
+	if join, ok := p.(*logicalop.LogicalJoin); ok {
 		// At plan construction, equal conditions compare plain columns.
-		if !sliceutil.AllOf(x.LeftConditions, expression.IsImmutableFunc) ||
-			!sliceutil.AllOf(x.RightConditions, expression.IsImmutableFunc) {
-			return false
-		}
-		exprs = x.OtherConditions
+		return sliceutil.AllOf(join.LeftConditions, expression.IsImmutableFunc) &&
+			sliceutil.AllOf(join.RightConditions, expression.IsImmutableFunc) &&
+			sliceutil.AllOf(join.OtherConditions, expression.IsImmutableFunc)
 	}
-	return sliceutil.AllOf(exprs, expression.IsImmutableFunc) && sliceutil.AllOf(p.Children(), inSubqueryPredicatesAreImmutable)
+	return true
 }
 
 // exposeInSubqueryOuterHandle exposes the handle of each original outer row, even
@@ -1580,11 +1588,12 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 			sessVars.StmtCtx.MarkAlternativeLogicalPlanPreferCorrelate()
 		}
 		// Without a cross-table equality, rewriting IN would create a forbidden Cartesian join.
-		if !sessVars.EnableCorrelateSubquery && (AllowCartesianProduct.Load() || slices.ContainsFunc(onConds, isCrossTableEQ)) {
+		allowCartesian := AllowCartesianProduct.Load()
+		if !sessVars.EnableCorrelateSubquery && (allowCartesian || slices.ContainsFunc(onConds, isCrossTableEQ)) {
 			keys = er.inSubqueryDistinctKeys(lexpr, onConds, np)
-			if keys == nil && !planCtx.builder.buildingCTE && inSubqueryPredicatesAreImmutable(np) {
-				// When RHS grouping is unsafe, deduplicate the original outer
-				// rows after the join if their handles survive the rewrite.
+			if keys == nil && allowCartesian && !planCtx.builder.buildingCTE && inSubqueryPredicatesAreImmutable(np) {
+				// Deduplicating after the join lets reorder introduce a Cartesian
+				// join between the outer table and a table from the subquery.
 				outerHandle = exposeInSubqueryOuterHandle(outer)
 			}
 		}
@@ -1638,7 +1647,7 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 			if planCtx.builder.ctx.GetSessionVars().EnableCorrelateSubquery {
 				if ap, ok := planCtx.plan.(*logicalop.LogicalApply); ok {
 					// Another IN may have requested this round for the whole statement.
-					ap.PreferCorrelate = inSubqueryPredicatesAreImmutable(np)
+					ap.PreferCorrelate = projectionIsImmutable(np) && inSubqueryPredicatesAreImmutable(np)
 				}
 			}
 		}
