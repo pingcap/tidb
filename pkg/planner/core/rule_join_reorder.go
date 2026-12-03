@@ -15,9 +15,7 @@
 package core
 
 import (
-	"bytes"
 	"context"
-	"fmt"
 	"slices"
 
 	"github.com/pingcap/tidb/pkg/expression"
@@ -26,12 +24,9 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/joinorder"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/util"
-	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	h "github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
-	"github.com/pingcap/tidb/pkg/util/plancodec"
-	"github.com/pingcap/tidb/pkg/util/tracing"
 )
 
 // extractJoinGroup extracts all the join nodes connected with continuous
@@ -279,22 +274,20 @@ type joinTypeWithExtMsg struct {
 }
 
 // Optimize implements the base.LogicalOptRule.<0th> interface.
-func (s *JoinReOrderSolver) Optimize(_ context.Context, p base.LogicalPlan, opt *optimizetrace.LogicalOptimizeOp) (base.LogicalPlan, bool, error) {
+func (s *JoinReOrderSolver) Optimize(_ context.Context, p base.LogicalPlan) (base.LogicalPlan, bool, error) {
 	if p.SCtx().GetSessionVars().TiDBOptEnableAdvancedJoinReorder {
 		p, err := joinorder.Optimize(p)
 		return p, false, err
 	}
 	planChanged := false
-	tracer := &joinReorderTrace{cost: map[string]float64{}, opt: opt}
-	tracer.traceJoinReorder(p)
-	p, err := s.optimizeRecursive(p.SCtx(), p, tracer)
-	tracer.traceJoinReorder(p)
-	appendJoinReorderTraceStep(tracer, p, opt)
+
+	p, err := s.optimizeRecursive(p.SCtx(), p)
+
 	return p, planChanged, err
 }
 
 // optimizeRecursive recursively collects join groups and applies join reorder algorithm for each group.
-func (s *JoinReOrderSolver) optimizeRecursive(ctx base.PlanContext, p base.LogicalPlan, tracer *joinReorderTrace) (base.LogicalPlan, error) {
+func (s *JoinReOrderSolver) optimizeRecursive(ctx base.PlanContext, p base.LogicalPlan) (base.LogicalPlan, error) {
 	if _, ok := p.(*logicalop.LogicalCTE); ok {
 		return p, nil
 	}
@@ -306,7 +299,7 @@ func (s *JoinReOrderSolver) optimizeRecursive(ctx base.PlanContext, p base.Logic
 		curJoinGroup, joinTypes, joinOrderHintInfo, hasOuterJoin := result.group, result.joinTypes, result.joinOrderHintInfo, result.hasOuterJoin
 		if len(curJoinGroup) > 1 {
 			for i := range curJoinGroup {
-				curJoinGroup[i], err = s.optimizeRecursive(ctx, curJoinGroup[i], tracer)
+				curJoinGroup[i], err = s.optimizeRecursive(ctx, curJoinGroup[i])
 				if err != nil {
 					return nil, err
 				}
@@ -321,7 +314,7 @@ func (s *JoinReOrderSolver) optimizeRecursive(ctx base.PlanContext, p base.Logic
 					saved := ctx.GetSessionVars().TiDBOptJoinReorderThroughProj
 					ctx.GetSessionVars().TiDBOptJoinReorderThroughProj = false
 					defer func() { ctx.GetSessionVars().TiDBOptJoinReorderThroughProj = saved }()
-					return s.optimizeRecursive(ctx, origJoinRoot, tracer)
+					return s.optimizeRecursive(ctx, origJoinRoot)
 				}
 				return nil, err
 			}
@@ -351,7 +344,7 @@ func (s *JoinReOrderSolver) optimizeRecursive(ctx base.PlanContext, p base.Logic
 
 			if leadingHintInfo != nil && leadingHintInfo.LeadingJoinOrder != nil {
 				if useGreedy {
-					ok, leftJoinGroup := baseGroupSolver.generateLeadingJoinGroup(curJoinGroup, leadingHintInfo, hasOuterJoin, tracer.opt)
+					ok, leftJoinGroup := baseGroupSolver.generateLeadingJoinGroup(curJoinGroup, leadingHintInfo, hasOuterJoin)
 					if !ok {
 						ctx.GetSessionVars().StmtCtx.SetHintWarning(
 							"leading hint is inapplicable, check if the leading hint table is valid")
@@ -367,13 +360,13 @@ func (s *JoinReOrderSolver) optimizeRecursive(ctx base.PlanContext, p base.Logic
 				groupSolver := &joinReorderGreedySolver{
 					baseSingleGroupJoinOrderSolver: baseGroupSolver,
 				}
-				p, err = groupSolver.solve(curJoinGroup, tracer)
+				p, err = groupSolver.solve(curJoinGroup)
 			} else {
 				dpSolver := &joinReorderDPSolver{
 					baseSingleGroupJoinOrderSolver: baseGroupSolver,
 				}
 				dpSolver.newJoin = dpSolver.newJoinWithEdges
-				p, err = dpSolver.solve(curJoinGroup, tracer)
+				p, err = dpSolver.solve(curJoinGroup)
 			}
 			if err != nil {
 				return fallbackOnErr(err)
@@ -390,7 +383,7 @@ func (s *JoinReOrderSolver) optimizeRecursive(ctx base.PlanContext, p base.Logic
 	}
 	newChildren := make([]base.LogicalPlan, 0, len(p.Children()))
 	for _, child := range p.Children() {
-		newChild, err := s.optimizeRecursive(ctx, child, tracer)
+		newChild, err := s.optimizeRecursive(ctx, child)
 		if err != nil {
 			return nil, err
 		}
@@ -522,7 +515,7 @@ func mergeColExprMap(dst, src map[int64]expression.Expression) map[int64]express
 	return dst
 }
 
-func (s *baseSingleGroupJoinOrderSolver) generateLeadingJoinGroup(curJoinGroup []base.LogicalPlan, hintInfo *h.PlanHints, hasOuterJoin bool, opt *optimizetrace.LogicalOptimizeOp) (bool, []base.LogicalPlan) {
+func (s *baseSingleGroupJoinOrderSolver) generateLeadingJoinGroup(curJoinGroup []base.LogicalPlan, hintInfo *h.PlanHints, hasOuterJoin bool) (bool, []base.LogicalPlan) {
 	var leadingJoinGroup []base.LogicalPlan
 	leftJoinGroup := make([]base.LogicalPlan, len(curJoinGroup))
 	copy(leftJoinGroup, curJoinGroup)
@@ -585,7 +578,7 @@ func (s *baseSingleGroupJoinOrderSolver) generateLeadingJoinGroup(curJoinGroup [
 			// If the joinGroups contain the outer join, we disable the cartesian product.
 			return false, nil
 		}
-		leadingJoin, s.otherConds = s.makeJoin(leadingJoin, leadingJoinGroup[0], usedEdges, joinType, opt)
+		leadingJoin, s.otherConds = s.makeJoin(leadingJoin, leadingJoinGroup[0], usedEdges, joinType)
 		leadingJoinGroup = leadingJoinGroup[1:]
 	}
 	s.leadingJoinGroup = leadingJoin
@@ -593,7 +586,7 @@ func (s *baseSingleGroupJoinOrderSolver) generateLeadingJoinGroup(curJoinGroup [
 }
 
 // generateJoinOrderNode used to derive the stats for the joinNodePlans and generate the jrNode groups based on the cost.
-func (s *baseSingleGroupJoinOrderSolver) generateJoinOrderNode(joinNodePlans []base.LogicalPlan, tracer *joinReorderTrace) ([]*jrNode, error) {
+func (s *baseSingleGroupJoinOrderSolver) generateJoinOrderNode(joinNodePlans []base.LogicalPlan) ([]*jrNode, error) {
 	joinGroup := make([]*jrNode, 0, len(joinNodePlans))
 	for _, node := range joinNodePlans {
 		_, err := node.RecursiveDeriveStats(nil)
@@ -605,7 +598,6 @@ func (s *baseSingleGroupJoinOrderSolver) generateJoinOrderNode(joinNodePlans []b
 			p:       node,
 			cumCost: cost,
 		})
-		tracer.appendLogicalJoinCost(node, cost)
 	}
 	return joinGroup, nil
 }
@@ -720,7 +712,7 @@ func (s *baseSingleGroupJoinOrderSolver) propagateJoinMethodHint(oldPlanID, newP
 }
 
 // makeJoin build join tree for the nodes which have equal conditions to connect them.
-func (s *baseSingleGroupJoinOrderSolver) makeJoin(leftPlan, rightPlan base.LogicalPlan, eqEdges []*expression.ScalarFunction, joinType *joinTypeWithExtMsg, opt *optimizetrace.LogicalOptimizeOp) (base.LogicalPlan, []expression.Expression) {
+func (s *baseSingleGroupJoinOrderSolver) makeJoin(leftPlan, rightPlan base.LogicalPlan, eqEdges []*expression.ScalarFunction, joinType *joinTypeWithExtMsg) (base.LogicalPlan, []expression.Expression) {
 	remainOtherConds := make([]expression.Expression, len(s.otherConds))
 	copy(remainOtherConds, s.otherConds)
 	var (
@@ -774,7 +766,7 @@ func (s *baseSingleGroupJoinOrderSolver) makeJoin(leftPlan, rightPlan base.Logic
 		// so noway here we got remainOBOtherConds remained.
 	}
 	return s.newJoinWithEdges(leftPlan, rightPlan, eqEdges,
-		append(otherConds, obOtherConds...), append(leftConds, obLeftConds...), append(rightConds, obRightConds...), joinType.JoinType, opt), remainOtherConds
+		append(otherConds, obOtherConds...), append(leftConds, obLeftConds...), append(rightConds, obRightConds...), joinType.JoinType), remainOtherConds
 }
 
 // makeBushyJoin build bushy tree for the nodes which have no equal condition to connect them.
@@ -826,7 +818,7 @@ func (s *baseSingleGroupJoinOrderSolver) newCartesianJoin(lChild, rChild base.Lo
 }
 
 func (s *baseSingleGroupJoinOrderSolver) newJoinWithEdges(lChild, rChild base.LogicalPlan,
-	eqEdges []*expression.ScalarFunction, otherConds, leftConds, rightConds []expression.Expression, joinType logicalop.JoinType, opt *optimizetrace.LogicalOptimizeOp) base.LogicalPlan {
+	eqEdges []*expression.ScalarFunction, otherConds, leftConds, rightConds []expression.Expression, joinType logicalop.JoinType) base.LogicalPlan {
 	newJoin := s.newCartesianJoin(lChild, rChild)
 	newJoin.EqualConditions = eqEdges
 	newJoin.OtherConditions = otherConds
@@ -836,12 +828,12 @@ func (s *baseSingleGroupJoinOrderSolver) newJoinWithEdges(lChild, rChild base.Lo
 	if newJoin.JoinType == logicalop.InnerJoin {
 		if newJoin.LeftConditions != nil {
 			left := newJoin.Children()[0]
-			logicalop.AddSelection(newJoin, left, newJoin.LeftConditions, 0, opt)
+			logicalop.AddSelection(newJoin, left, newJoin.LeftConditions, 0)
 			newJoin.LeftConditions = nil
 		}
 		if newJoin.RightConditions != nil {
 			right := newJoin.Children()[1]
-			logicalop.AddSelection(newJoin, right, newJoin.RightConditions, 1, opt)
+			logicalop.AddSelection(newJoin, right, newJoin.RightConditions, 1)
 			newJoin.RightConditions = nil
 		}
 	}
@@ -856,139 +848,4 @@ func (*baseSingleGroupJoinOrderSolver) calcJoinCumCost(join base.LogicalPlan, lN
 // Name implements the base.LogicalOptRule.<1st> interface.
 func (*JoinReOrderSolver) Name() string {
 	return "join_reorder"
-}
-
-func appendJoinReorderTraceStep(tracer *joinReorderTrace, plan base.LogicalPlan, opt *optimizetrace.LogicalOptimizeOp) {
-	if len(tracer.initial) < 1 || len(tracer.final) < 1 {
-		return
-	}
-	action := func() string {
-		return fmt.Sprintf("join order becomes %v from original %v", tracer.final, tracer.initial)
-	}
-	reason := func() string {
-		buffer := bytes.NewBufferString("join cost during reorder: [")
-		var joins []string
-		for join := range tracer.cost {
-			joins = append(joins, join)
-		}
-		slices.Sort(joins)
-		for i, join := range joins {
-			if i > 0 {
-				buffer.WriteString(",")
-			}
-			fmt.Fprintf(buffer, "[%s, cost:%v]", join, tracer.cost[join])
-		}
-		buffer.WriteString("]")
-		return buffer.String()
-	}
-	opt.AppendStepToCurrent(plan.ID(), plan.TP(), reason, action)
-}
-
-func allJoinOrderToString(tt []*tracing.PlanTrace) string {
-	if len(tt) == 1 {
-		return joinOrderToString(tt[0])
-	}
-	buffer := bytes.NewBufferString("[")
-	for i, t := range tt {
-		if i > 0 {
-			buffer.WriteString(",")
-		}
-		buffer.WriteString(joinOrderToString(t))
-	}
-	buffer.WriteString("]")
-	return buffer.String()
-}
-
-// joinOrderToString let Join(DataSource, DataSource) become '(t1*t2)'
-func joinOrderToString(t *tracing.PlanTrace) string {
-	if t.TP == plancodec.TypeJoin {
-		buffer := bytes.NewBufferString("(")
-		for i, child := range t.Children {
-			if i > 0 {
-				buffer.WriteString("*")
-			}
-			buffer.WriteString(joinOrderToString(child))
-		}
-		buffer.WriteString(")")
-		return buffer.String()
-	} else if t.TP == plancodec.TypeDataSource {
-		return t.ExplainInfo[6:]
-	}
-	return ""
-}
-
-// extractJoinAndDataSource will only keep join and dataSource operator and remove other operators.
-// For example: Proj->Join->(Proj->DataSource, DataSource) will become Join->(DataSource, DataSource)
-func extractJoinAndDataSource(t *tracing.PlanTrace) []*tracing.PlanTrace {
-	roots := findRoots(t)
-	if len(roots) < 1 {
-		return nil
-	}
-	rr := make([]*tracing.PlanTrace, 0, len(roots))
-	for _, root := range roots {
-		simplify(root)
-		rr = append(rr, root)
-	}
-	return rr
-}
-
-// simplify only keeps Join and DataSource operators, and discard other operators.
-func simplify(node *tracing.PlanTrace) {
-	if len(node.Children) < 1 {
-		return
-	}
-	for valid := false; !valid; {
-		valid = true
-		newChildren := make([]*tracing.PlanTrace, 0)
-		for _, child := range node.Children {
-			if child.TP != plancodec.TypeDataSource && child.TP != plancodec.TypeJoin {
-				newChildren = append(newChildren, child.Children...)
-				valid = false
-			} else {
-				newChildren = append(newChildren, child)
-			}
-		}
-		node.Children = newChildren
-	}
-	for _, child := range node.Children {
-		simplify(child)
-	}
-}
-
-func findRoots(t *tracing.PlanTrace) []*tracing.PlanTrace {
-	if t.TP == plancodec.TypeJoin || t.TP == plancodec.TypeDataSource {
-		return []*tracing.PlanTrace{t}
-	}
-	//nolint: prealloc
-	var r []*tracing.PlanTrace
-	for _, child := range t.Children {
-		r = append(r, findRoots(child)...)
-	}
-	return r
-}
-
-type joinReorderTrace struct {
-	opt     *optimizetrace.LogicalOptimizeOp
-	initial string
-	final   string
-	cost    map[string]float64
-}
-
-func (t *joinReorderTrace) traceJoinReorder(p base.LogicalPlan) {
-	if t == nil || t.opt == nil || t.opt.TracerIsNil() {
-		return
-	}
-	if len(t.initial) > 0 {
-		t.final = allJoinOrderToString(extractJoinAndDataSource(p.BuildPlanTrace()))
-		return
-	}
-	t.initial = allJoinOrderToString(extractJoinAndDataSource(p.BuildPlanTrace()))
-}
-
-func (t *joinReorderTrace) appendLogicalJoinCost(join base.LogicalPlan, cost float64) {
-	if t == nil || t.opt == nil || t.opt.TracerIsNil() {
-		return
-	}
-	joinMapKey := allJoinOrderToString(extractJoinAndDataSource(join.BuildPlanTrace()))
-	t.cost[joinMapKey] = cost
 }

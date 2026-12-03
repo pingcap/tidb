@@ -24,7 +24,6 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/util"
-	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
@@ -36,7 +35,7 @@ import (
 type CorrelateSolver struct{}
 
 // Optimize implements base.LogicalOptRule.<0th> interface.
-func (s *CorrelateSolver) Optimize(ctx context.Context, p base.LogicalPlan, _ *optimizetrace.LogicalOptimizeOp) (retPlan base.LogicalPlan, retChanged bool, retErr error) {
+func (s *CorrelateSolver) Optimize(ctx context.Context, p base.LogicalPlan) (retPlan base.LogicalPlan, retChanged bool, retErr error) {
 	defer func() {
 		if r := recover(); r != nil {
 			logutil.BgLogger().Warn("CorrelateSolver panic",
@@ -172,7 +171,7 @@ func (s *CorrelateSolver) correlate(ctx context.Context, p base.LogicalPlan) (ba
 	// PPD has already finished by the time this rule runs, so without this
 	// local pass the predicates would stay in the Selection and the inner
 	// side could only do full scans.
-	_, innerPlan := sel.PredicatePushDown(nil, nil)
+	_, innerPlan := sel.PredicatePushDown(nil)
 
 	// Reset stats on DataSources that received correlated conditions so DeriveStats
 	// re-runs during physical optimization. This is necessary because the original

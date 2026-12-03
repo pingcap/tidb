@@ -3995,28 +3995,6 @@ func TestFastPathInvalidBatchPointGet(t *testing.T) {
 	}
 }
 
-func TestTraceFastPlan(t *testing.T) {
-	s := createPlannerSuite()
-	defer s.Close()
-	s.ctx.GetSessionVars().StmtCtx.EnableOptimizeTrace = true
-	defer func() {
-		s.ctx.GetSessionVars().StmtCtx.EnableOptimizeTrace = false
-	}()
-	s.ctx.GetSessionVars().SnapshotInfoschema = s.is
-	sql := "select * from t where a=1"
-	comment := fmt.Sprintf("sql:%s", sql)
-	stmt, err := s.p.ParseOneStmt(sql, "", "")
-	require.NoError(t, err, comment)
-	nodeW := resolve.NewNodeW(stmt)
-	err = Preprocess(context.Background(), s.sctx, nodeW, WithPreprocessorReturn(&PreprocessorReturn{InfoSchema: s.is}))
-	require.NoError(t, err, comment)
-	plan := TryFastPlan(s.ctx, nodeW)
-	require.NotNil(t, plan)
-	require.NotNil(t, s.ctx.GetSessionVars().StmtCtx.OptimizeTracer)
-	require.NotNil(t, s.ctx.GetSessionVars().StmtCtx.OptimizeTracer.FinalPlan)
-	require.True(t, s.ctx.GetSessionVars().StmtCtx.OptimizeTracer.IsFastPlan)
-}
-
 func TestWindowLogicalPlanAmbiguous(t *testing.T) {
 	sql := "select a, max(a) over(), sum(a) over() from t"
 	var planString string

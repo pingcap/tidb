@@ -23,7 +23,6 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
-	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 )
@@ -61,7 +60,7 @@ func (p *LogicalUnionScan) ExplainInfo() string {
 // HashCode inherits BaseLogicalPlan.LogicalPlan.<0th> implementation.
 
 // PredicatePushDown implements base.LogicalPlan.<1st> interface.
-func (p *LogicalUnionScan) PredicatePushDown(predicates []expression.Expression, opt *optimizetrace.LogicalOptimizeOp) ([]expression.Expression, base.LogicalPlan) {
+func (p *LogicalUnionScan) PredicatePushDown(predicates []expression.Expression) ([]expression.Expression, base.LogicalPlan) {
 	var predicatesWithVCol, predicatesWithoutVCol []expression.Expression
 	// predicates with virtual columns can't be pushed down to TiKV/TiFlash so they'll be put into a Projection
 	// below the UnionScan, but the current UnionScan doesn't support placing Projection below it, see #53951.
@@ -73,7 +72,7 @@ func (p *LogicalUnionScan) PredicatePushDown(predicates []expression.Expression,
 		}
 	}
 	predicates = predicatesWithoutVCol
-	retainedPredicates, _ := p.Children()[0].PredicatePushDown(predicates, opt)
+	retainedPredicates, _ := p.Children()[0].PredicatePushDown(predicates)
 	p.Conditions = make([]expression.Expression, 0, len(predicates))
 	p.Conditions = append(p.Conditions, predicates...)
 	// The conditions in UnionScan is only used for added rows, so parent Selection should not be removed.
@@ -82,7 +81,7 @@ func (p *LogicalUnionScan) PredicatePushDown(predicates []expression.Expression,
 }
 
 // PruneColumns implements base.LogicalPlan.<2nd> interface.
-func (p *LogicalUnionScan) PruneColumns(parentUsedCols []*expression.Column, opt *optimizetrace.LogicalOptimizeOp) (base.LogicalPlan, error) {
+func (p *LogicalUnionScan) PruneColumns(parentUsedCols []*expression.Column) (base.LogicalPlan, error) {
 	for i := 0; i < p.HandleCols.NumCols(); i++ {
 		parentUsedCols = append(parentUsedCols, p.HandleCols.GetCol(i))
 	}
@@ -94,7 +93,7 @@ func (p *LogicalUnionScan) PruneColumns(parentUsedCols []*expression.Column, opt
 	condCols := expression.ExtractColumnsFromExpressions(nil, p.Conditions, nil)
 	parentUsedCols = append(parentUsedCols, condCols...)
 	var err error
-	p.Children()[0], err = p.Children()[0].PruneColumns(parentUsedCols, opt)
+	p.Children()[0], err = p.Children()[0].PruneColumns(parentUsedCols)
 	if err != nil {
 		return nil, err
 	}

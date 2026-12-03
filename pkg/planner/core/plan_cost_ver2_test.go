@@ -30,7 +30,6 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
-	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/tests/realtikvtest"
@@ -131,6 +130,37 @@ func TestCostModelTraceVer2(t *testing.T) {
 	}
 }
 
+func TestExplainCostTraceFormatCaseInsensitive(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@session.tidb_cost_model_version=2")
+	tk.MustExec("create table t_cost_trace(a int, b int, key idx_a(a))")
+
+	queries := []struct {
+		name string
+		sql  string
+	}{
+		{name: "table_scan", sql: "select * from t_cost_trace use index()"},
+		{name: "index_scan", sql: "select a from t_cost_trace use index(idx_a) where a > 6"},
+	}
+	for _, query := range queries {
+		t.Run(query.name, func(t *testing.T) {
+			expected := tk.MustQuery("explain format='cost_trace' " + query.sql).Rows()
+			require.NotEmpty(t, expected)
+			for _, row := range expected {
+				require.NotEqual(t, "N/A", row[3])
+			}
+			for _, format := range []string{"COST_TRACE", "CoSt_TrAcE"} {
+				t.Run(format, func(t *testing.T) {
+					actual := tk.MustQuery(fmt.Sprintf("explain format='%s' %s", format, query.sql)).Rows()
+					require.Equal(t, expected, actual)
+				})
+			}
+		})
+	}
+}
+
 func BenchmarkGetPlanCost(b *testing.B) {
 	store := testkit.CreateMockStore(b)
 	tk := testkit.NewTestKit(b, store)
@@ -153,14 +183,14 @@ func BenchmarkGetPlanCost(b *testing.B) {
 		b.Fatal(err)
 	}
 	phyPlan := plan.(base.PhysicalPlan)
-	_, err = core.GetPlanCost(phyPlan, property.RootTaskType, optimizetrace.NewDefaultPlanCostOption().WithCostFlag(costusage.CostFlagRecalculate))
+	_, err = core.GetPlanCost(phyPlan, property.RootTaskType, costusage.NewDefaultPlanCostOption().WithCostFlag(costusage.CostFlagRecalculate))
 	if err != nil {
 		b.Fatal(err)
 	}
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = core.GetPlanCost(phyPlan, property.RootTaskType, optimizetrace.NewDefaultPlanCostOption().WithCostFlag(costusage.CostFlagRecalculate))
+		_, _ = core.GetPlanCost(phyPlan, property.RootTaskType, costusage.NewDefaultPlanCostOption().WithCostFlag(costusage.CostFlagRecalculate))
 	}
 }
 
