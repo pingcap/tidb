@@ -345,6 +345,11 @@ impl NodeConn {
     fn mock_store(&self) -> &Arc<MockStoreDomain> {
         self.store.as_ref().expect("a session on a mock store")
     }
+    /// The `engine=tiflash` stores `mockstore.WithMockTiFlash` added.
+    pub(crate) fn mock_tiflash_stores(&self) -> Vec<(u64, String)> {
+        self.mock_store().stack.mock_tiflash_stores.clone()
+    }
+
     /// The channel a test build's DDL sends each schema change event to.
     pub(crate) fn stats_ddl_event_ch(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
         self.mock_store().stack.factory.ddl_event_ch()

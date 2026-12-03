@@ -255,11 +255,19 @@ mod transaction_buffer_tests {
 /// catalog, and coprocessor client the live `-store unistore` process
 /// serves.
 pub struct UnistoreClusterStack {
+    /// Go `PollTiFlashRoutine`, which the DDL runs on every store. Declared
+    /// first so it stops before the domain closes the DDL and sessions a
+    /// pass may be using (Go's `Domain.Close` cancels the routine's context
+    /// first).
+    pub _tiflash_replica_poll: tidb_ddl::tiflash_replica_manager::TiFlashReplicaPoller,
     pub factory: Arc<tidb_domain_core::domain::Domain>,
     pub schema_version: i64,
     pub stats: Arc<tidb_stats_handle_syncload::stats_watch::SharedStats>,
     pub _stats_maintenance:
         Option<tidb_domain_core::domain::stats_maintenance::StatsMaintenanceWorker>,
+    /// The `engine=tiflash` stores `mockstore.WithMockTiFlash` added,
+    /// `(store id, address)`.
+    pub mock_tiflash_stores: Vec<(u64, String)>,
     // Guards, dropped in declaration order: reload threads first, then the
     // store they read from.
     pub _reloader: tidb_infoschema_issyncer::catalog_watch::Syncer,
@@ -312,10 +320,14 @@ pub fn unistore_cluster_session_stack(
 /// `engine=tiflash` (`tiflash0`, `tiflash1`, ...), each with a peer on the
 /// store's one region (`BootstrapWithSingleStore`'s `region1`), which every
 /// later split copies.
-fn with_mock_tiflash(regions: &tidb_unistore_tikv::region_manager::MockRegionManager, nodes: usize) {
+///
+/// Answers the stores it added, `(store id, address)`.
+fn with_mock_tiflash(regions: &tidb_unistore_tikv::region_manager::MockRegionManager, nodes: usize) -> Vec<(u64, String)> {
     let region1 = tidb_unistore_tikv::region_manager::BOOTSTRAP_REGION_ID;
+    let mut stores = Vec::with_capacity(nodes);
     for index in 0..nodes {
         let store_id = regions.alloc_id();
+        stores.push((store_id, format!("tiflash{index}")));
         regions.add_store(
             store_id,
             &format!("tiflash{index}"),
@@ -326,6 +338,7 @@ fn with_mock_tiflash(regions: &tidb_unistore_tikv::region_manager::MockRegionMan
         );
         regions.add_peer(region1, store_id, regions.alloc_id());
     }
+    stores
 }
 
 /// Go testkit's bootstrapped store image (`tryMakeImage`): a store's
@@ -554,7 +567,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         keyspace,
     )
     .map_err(engine)?;
-    with_mock_tiflash(&regions, mock_tiflash);
+    let mock_tiflash_stores = with_mock_tiflash(&regions, mock_tiflash);
     // The store's regions as `SPLIT`, `SHOW TABLE ... REGIONS` and
     // `TABLESAMPLE REGIONS()` reach them: client-go's `SplitRegions` and
     // `LoadRegionsInKeyRange` over the store, as Go's mockstore runs them.
@@ -812,6 +825,9 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             config.stats_lease.slow_save_interval(),
         ),
     );
+    let tiflash_replica_control: Arc<dyn tidb_ddl::tiflash_replica_manager::TiFlashReplicaControl> =
+        Arc::clone(&cluster_ddl) as _;
+    let tiflash_catalog = Arc::clone(&catalog);
     let factory = Domain::new(
         Arc::new(RealClusterTransactions::new(
             opener.clone(),
@@ -956,11 +972,16 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         )
         .map_err(|error| engine(SqlQueryError::unknown(error)))?;
 
+    let tiflash_replica_poll =
+        tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(tiflash_catalog, tiflash_replica_control)
+            .spawn();
     Ok(UnistoreClusterStack {
         factory,
         schema_version,
         stats,
         _stats_maintenance: stats_maintenance,
+        mock_tiflash_stores,
+        _tiflash_replica_poll: tiflash_replica_poll,
         _reloader: reloader,
         _sysvar_reloader: sysvar_reloader,
         _privilege_reloader: privilege_reloader,

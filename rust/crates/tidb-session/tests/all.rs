@@ -119,6 +119,7 @@ mod ddl_multi_schema_change_test;
 mod ddl_job_scheduler_testkit_test;
 mod ddl_fail_injection_source;
 mod ddl_tests_fail_fail_db_test;
+mod ddl_tests_tiflash_ddl_tiflash_test;
 mod ddl_integration_reorg_backfill_source;
 mod ddl_placement_policy_test;
 mod ddl_sequence_source;

@@ -990,9 +990,27 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   PD switch, delay, NotAvailable, NetworkError, stores, rule checks) and
   the mock manager routing to it; [x] 2 the DDL poller reaches PD and
   TiFlash through the infosync manager (Go's refreshTiFlashTicker calls
-  infosync.*), so a mock-TiFlash stack drives it; [ ] 3 a TestKit stack
-  with Go's createTiFlashContext (mock TiFlash, poll interval, owner);
-  [ ] 4 the tests.
+  infosync.*), so a mock-TiFlash stack drives it; [x] 3 every unistore
+  stack runs PollTiFlashRoutine (Go's domain does), PollTiFlashInterval is
+  settable, TestKit::new_with_tiflash_context is createTiFlashContext;
+  [ ] 4 the tests: 9 of 32 ported (TestTiFlashReplicaAvailable,
+  TestSetPlacementRuleNormal, PartitionTable{Normal,Block}, Truncate/
+  FailTruncate/DropPartition, TruncateTable, Massive (ignored, below)).
+  Found and fixed on the way: Go DoDDLJobWrapper's `case <-e.ctx.Done()`
+  (a statement waiting for its job returns context canceled when the DDL
+  closes; Rust waited forever, hanging teardown).
+  OPEN BUG (duplicate schema version): under 16-way load about 1 in 16
+  TestTiFlashMassiveReplicaAvailable runs loses a CREATE TABLE -- the
+  session's create job and the poller's UpdateTiFlashReplicaStatus job
+  both log `mdl gets lock, update self version to owner` at the SAME
+  version (jobs 357 and 359 at 236), so one diff replaced the other and
+  the next statement answers 1146. Go serializes version generation with
+  schemaVersionManager (lockSchemaVersion before GenSchemaVersion, unlock
+  after the step commits); Rust has no port and generates the version in
+  the job txn (tidb-structure inc). Next: find why the two job txns both
+  commit the version key (conflict detection on this path, or a counter
+  read from a stale snapshot), port schemaVersionManager, then
+  un-ignore the test and stress it 16x.
 - [x] R5-74 (2026-12-03) analyzeSamplingBuild{Before,After}ReleaseCollectorMemory
   with Go TestAnalyzeV2ReleaseColumnCollectorMemoryImmediately. Found: the
   Rust subBuildWorker charged nothing to the columns executor's tracker; Go

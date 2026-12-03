@@ -773,7 +773,7 @@ impl TiFlashReplicaManager for MockTiFlashReplicaManagerCtx {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|tiflash| tiflash.handle_get_stores_stat())
-            .ok_or_else(|| "MockTiFlash is not accessible".to_owned())
+            .ok_or_else(|| MOCK_TIFLASH_NOT_ACCESSIBLE.to_owned())
     }
 
     fn sync_tiflash_table_schema(&self, _table_id: i64, _stores: &[pd_http::StoreInfo]) -> Result<(), String> {
@@ -795,6 +795,10 @@ impl TiFlashReplicaManager for MockTiFlashReplicaManagerCtx {
         *self.tiflash.lock().unwrap_or_else(PoisonError::into_inner) = Some(tiflash);
     }
 }
+
+/// Go `MockTiFlashError{"MockTiFlash is not accessible"}`: the mock
+/// manager's answer without a mock TiFlash.
+pub const MOCK_TIFLASH_NOT_ACCESSIBLE: &str = "MockTiFlash is not accessible";
 
 /// The info syncer's `tiflashReplicaManager`.
 static TIFLASH_REPLICA_MANAGER: Mutex<Option<Arc<dyn TiFlashReplicaManager>>> = Mutex::new(None);

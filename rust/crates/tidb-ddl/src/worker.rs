@@ -1577,6 +1577,9 @@ where
     server_state: Arc<dyn Syncer>,
     /// Go `ddl.cancel` of the context the state syncer runs under.
     server_state_cancel: tidb_gocontext::CancelFunc,
+    /// Go `d.ctx` (`executor.ctx`): cancelled by `ddl.close`, which ends a
+    /// statement still waiting for its job (`DoDDLJobWrapper`).
+    ctx: GoContext,
     min_job_id_refresher: Arc<MinJobIdRefresher>,
     min_job_id_stop: Sender<()>,
     min_job_id_worker: Mutex<Option<JoinHandle<()>>>,
@@ -1834,6 +1837,7 @@ where
             owner_is_global: global_owner.is_some(),
             server_state,
             server_state_cancel,
+            ctx: server_state_context.clone(),
             min_job_id_refresher,
             min_job_id_stop,
             min_job_id_worker: Mutex::new(Some(min_job_id_worker)),
@@ -1970,6 +1974,12 @@ where
                         }
                     }
                 }
+            }
+            // Go `case <-e.ctx.Done()`: the DDL closed under the waiting
+            // statement.
+            if self.ctx.err().is_some() {
+                tidb_ddl_logutil::ddl_logger().info("DoDDLJob will quit because context done", &[]);
+                return Err(SqlQueryError::unknown("context canceled"));
             }
             if let Some(job) =
                 load_history_persisted_ddl_job(Arc::clone(&self.opener), ddl_job_id, self.timeout)

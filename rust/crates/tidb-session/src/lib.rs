@@ -3043,6 +3043,13 @@ impl Session {
             .unwrap_or_else(|error| panic!("handle DDL events: {error}"));
     }
 
+    /// The `engine=tiflash` stores of this session's mock store, `(store
+    /// id, address)`.
+    #[doc(hidden)]
+    pub fn mock_tiflash_stores_for_test(&self) -> Vec<(u64, String)> {
+        self.node().mock_tiflash_stores()
+    }
+
     /// Go `dom.StatsHandle().DDL().DDLEventCh()` on this session's node.
     #[doc(hidden)]
     pub fn stats_ddl_event_ch_for_test(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {

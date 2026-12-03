@@ -50,8 +50,23 @@ use tikv_client::pd_http;
 /// cluster dispatches and reports under.
 pub const NULL_KEYSPACE_ID: u32 = 4294967295;
 
-/// Go `DefaultTiFlashPollInterval` (ddl_tiflash_api.go: `2 * time.Second`).
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Go `PollTiFlashInterval`: the interval between every poll, 2s unless a
+/// test sets it (Go's package variable).
+static POLL_TIFLASH_INTERVAL_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2000);
+
+/// Go `PollTiFlashInterval`.
+#[must_use]
+pub fn poll_tiflash_interval() -> Duration {
+    Duration::from_millis(POLL_TIFLASH_INTERVAL_MILLIS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Sets Go's `PollTiFlashInterval`.
+pub fn set_poll_tiflash_interval(interval: Duration) {
+    POLL_TIFLASH_INTERVAL_MILLIS.store(
+        u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
 
 /// DDL capabilities used by the poller; the DDL executor owns publication.
 pub trait TiFlashReplicaControl: Send + Sync {
@@ -179,13 +194,14 @@ pub struct TiFlashReplicaPoller {
 }
 
 impl TiFlashReplicaPoller {
-    fn start(interval: Duration, mut poll: impl FnMut() + Send + 'static) -> Self {
+    fn start(mut poll: impl FnMut() + Send + 'static) -> Self {
         let (stop, stopped) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("tiflash-replica-poll".to_owned())
             .spawn(move || {
+                // Go `time.After(PollTiFlashInterval)`, read every round.
                 while matches!(
-                    stopped.recv_timeout(interval),
+                    stopped.recv_timeout(poll_tiflash_interval()),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
                     poll();
@@ -230,10 +246,17 @@ impl TiFlashReplicaManager {
 
     /// Starts one worker whose returned owner must be retained until node shutdown.
     pub fn spawn(self) -> TiFlashReplicaPoller {
-        TiFlashReplicaPoller::start(POLL_INTERVAL, move || {
+        TiFlashReplicaPoller::start(move || {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/BeforeRefreshTiFlashTickerLoop").is_some() {
+                return;
+            }
             if let Err(error) = self.poll_once() {
-                tidb_ddl_logutil::ddl_logger()
-                    .warn("refreshTiFlashTicker returns error", &[zap_error(&error)]);
+                // Go: a `*infosync.MockTiFlashError` is suppressed -- a test
+                // without TiFlash set up no MockTiFlash.
+                if error != tidb_domain_infosync::tiflash_manager::MOCK_TIFLASH_NOT_ACCESSIBLE {
+                    tidb_ddl_logutil::ddl_logger()
+                        .warn("refreshTiFlashTicker returns error", &[zap_error(&error)]);
+                }
             }
             if tidb_config_kerneltype::is_next_gen() && self.ddl.is_owner() {
                 let tick = self.state.lock().expect("TiFlash poll state").counter;
@@ -1519,7 +1542,8 @@ mod tests {
     fn shutdown_wakes_an_idle_worker_and_releases_its_capabilities() {
         let capability = Arc::new(());
         let retained = Arc::downgrade(&capability);
-        let mut poller = TiFlashReplicaPoller::start(Duration::from_secs(3600), move || {
+        set_poll_tiflash_interval(Duration::from_secs(3600));
+        let mut poller = TiFlashReplicaPoller::start(move || {
             let _ = &capability;
             panic!("an idle worker must be stopped before its interval");
         });
@@ -1537,7 +1561,8 @@ mod tests {
         let (finished, done) = mpsc::channel();
         let capability = Arc::new(());
         let retained = Arc::downgrade(&capability);
-        let mut poller = TiFlashReplicaPoller::start(Duration::from_millis(1), move || {
+        set_poll_tiflash_interval(Duration::from_millis(1));
+        let mut poller = TiFlashReplicaPoller::start(move || {
             let _ = &capability;
             started.send(()).unwrap();
             blocked.recv_timeout(Duration::from_secs(5)).unwrap();

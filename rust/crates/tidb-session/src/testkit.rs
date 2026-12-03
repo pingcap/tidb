@@ -60,6 +60,22 @@ impl TestKit {
         tk
     }
 
+    /// Go `createTiFlashContext` (`pkg/ddl/tests/tiflash`): a store with two
+    /// TiFlash stores (`tiflash0`, `tiflash1`), a `MockTiFlash` that knows
+    /// them installed as infosync's (`infosync.SetMockTiFlash`), and
+    /// `PollTiFlashInterval` at one second.
+    #[must_use]
+    pub fn new_with_tiflash_context() -> (Self, std::sync::Arc<tidb_domain_infosync::tiflash_manager::MockTiFlash>) {
+        tidb_ddl::tiflash_replica_manager::set_poll_tiflash_interval(std::time::Duration::from_millis(1000));
+        let tiflash = std::sync::Arc::new(tidb_domain_infosync::tiflash_manager::MockTiFlash::new());
+        let tk = Self::new_with_mock_tiflash(2);
+        for (store_id, address) in tk.session.mock_tiflash_stores_for_test() {
+            tiflash.add_store(store_id, &address);
+        }
+        tidb_domain_infosync::tiflash_manager::set_mock_tiflash(std::sync::Arc::clone(&tiflash));
+        (tk, tiflash)
+    }
+
     /// Go `testkit.NewTestKit(t, store)` on this kit's store: another
     /// connection, with no current database (Go tests `use` one
     /// explicitly).
