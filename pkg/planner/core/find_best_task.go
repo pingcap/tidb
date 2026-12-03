@@ -776,10 +776,13 @@ type indexMergePathMatch struct {
 
 // candidatePath is used to maintain required info for skyline pruning.
 type candidatePath struct {
-	path              *util.AccessPath
-	accessCondsColMap util.Col2Len // accessCondsColMap maps Column.UniqueID to column length for the columns in AccessConds.
-	indexCondsColMap  util.Col2Len // indexCondsColMap maps Column.UniqueID to column length for the columns in AccessConds and indexFilters.
-	matchPropResult   property.PhysicalPropMatchResult
+	// TODO: This field is temporary for IS NOT NULL partial indexes. Remove it
+	// once partial index planning derives residual filters and reader output columns together.
+	notNullIndexReaderSchema *expression.Schema
+	path                     *util.AccessPath
+	accessCondsColMap        util.Col2Len // accessCondsColMap maps Column.UniqueID to column length for the columns in AccessConds.
+	indexCondsColMap         util.Col2Len // indexCondsColMap maps Column.UniqueID to column length for the columns in AccessConds and indexFilters.
+	matchPropResult          property.PhysicalPropMatchResult
 	// matchedSortCols records the index columns satisfying SortItems for this candidate.
 	// Keep this property-specific mapping off the shared AccessPath.
 	matchedSortCols []*expression.Column
@@ -1775,8 +1778,15 @@ func getTableCandidate(ds *logicalop.DataSource, path *util.AccessPath, prop *pr
 	return candidate
 }
 
-func getIndexCandidate(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) *candidatePath {
-	candidate := &candidatePath{path: path}
+func getIndexCandidate(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty, readerSchema *expression.Schema) *candidatePath {
+	if readerSchema != nil {
+		// IndexJoin and IndexMerge keep the shared path and its residual filter.
+		covered := *path
+		covered.IsSingleScan = true
+		covered.TableFilters = nil
+		path = &covered
+	}
+	candidate := &candidatePath{path: path, notNullIndexReaderSchema: readerSchema}
 	candidate.matchPropResult, candidate.matchedSortCols = matchProperty(ds, path, prop)
 	// Because the skyline pruning already prune the indexes that cannot provide partial order
 	// when prop has PartialOrderInfo physical property,
@@ -1836,6 +1846,7 @@ func buildPrunedRangeAccessPath(ds *logicalop.DataSource, originalPath *util.Acc
 		IsUkShardIndexPath:    originalPath.IsUkShardIndexPath,
 		IndexLookUpPushDownBy: originalPath.IndexLookUpPushDownBy,
 		NoncacheableReason:    originalPath.NoncacheableReason,
+		NotNullPredicate:      originalPath.NotNullPredicate,
 	}
 	prunedPath.ConstCols = make([]bool, len(originalPath.IdxCols))
 	if res.ColumnValues != nil {
@@ -1950,7 +1961,11 @@ func appendPrunedRangeCandidates(ds *logicalop.DataSource, prop *property.Physic
 			if prunedPath.MaxCountAfterAccess > savedSeeks*prunedRangeMaxRowsPerSavedSeek {
 				continue
 			}
-			prunedCandidate := getIndexCandidate(ds, prunedPath, prop)
+			if candidate.notNullIndexReaderSchema != nil {
+				// The shorter range has a new set of residual filters.
+				prunedPath.IsSingleScan = false
+			}
+			prunedCandidate := getIndexCandidate(ds, prunedPath, prop, ds.NotNullIndexSchema(prunedPath))
 			// Skyline pruning guarantees the original path matches a required partial order,
 			// but derived candidates skip skyline pruning, and dropping range columns can break
 			// that match.
@@ -2112,14 +2127,13 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 			// 3. This index is forced to choose.
 			// 4. The needed columns are all covered by index columns(and handleCol).
 			// 5. Match PartialOrderInfo physical property to be considered for partial order optimization (new condition).
-			keepIndex := len(path.AccessConds) > 0 || !prop.IsSortItemEmpty() || path.Forced || path.IsSingleScan || matchPartialOrderIndex
+			readerSchema := ds.NotNullIndexSchema(path)
+			keepIndex := len(path.AccessConds) > 0 || !prop.IsSortItemEmpty() || path.Forced || path.IsSingleScan || readerSchema != nil || matchPartialOrderIndex
 			if !keepIndex {
 				// If none of the above conditions are met, this index will be directly pruned here.
 				continue
 			}
-
-			// After passing the check, generate the candidate
-			currentCandidate = getIndexCandidate(ds, path, prop)
+			currentCandidate = getIndexCandidate(ds, path, prop, readerSchema)
 		}
 		pruned := false
 		for i := len(candidates) - 1; i >= 0; i-- {
@@ -2935,6 +2949,9 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 
 	path := candidate.path
 	is := physicalop.GetOriginalPhysicalIndexScan(ds, prop, path, candidate.matchPropResult.Matched(), candidate.path.IsSingleScan)
+	if candidate.notNullIndexReaderSchema != nil {
+		is.DataSourceSchema = candidate.notNullIndexReaderSchema
+	}
 	cop := &physicalop.CopTask{
 		IndexPlan:   is,
 		TblColHists: ds.TblColHists,
