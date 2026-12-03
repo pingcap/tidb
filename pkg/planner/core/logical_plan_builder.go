@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -5177,6 +5178,13 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	possiblePaths, err := getPossibleAccessPaths(b.ctx, b.TableHints(), tn.IndexHints, tbl, dbName, tblName, b.isForUpdateRead, b.optFlag&rule.FlagPartitionProcessor > 0)
 	if err != nil {
 		return nil, err
+	}
+
+	if tn.TableSample != nil {
+		// A table sample reads table rows, so partial-index membership cannot satisfy its filters.
+		possiblePaths = slices.DeleteFunc(possiblePaths, func(path *util.AccessPath) bool {
+			return path.Index != nil && path.Index.HasCondition()
+		})
 	}
 
 	if tableInfo.IsView() {
