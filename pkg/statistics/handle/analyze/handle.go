@@ -15,6 +15,7 @@
 package analyze
 
 import (
+	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/statistics/handle/types"
 	"github.com/pingcap/tidb/pkg/statistics/handle/util"
 )
@@ -24,6 +25,7 @@ import (
 type Handle struct {
 	util.GoroutinePool
 	types.PhysicalTableStatsGetter
+	types.AnalyzeVersionChecker
 	types.StatsCacheLoader
 	types.StatsMetaReader
 	types.AnalyzeResultSaver
@@ -31,4 +33,26 @@ type Handle struct {
 	types.PredicateColumnsGetter
 	types.AnalyzeJobRecorder
 	types.GlobalStatsMerger
+}
+
+// NewTableStatsVersionChecker returns a version checker that reads the cached stats from getter.
+func NewTableStatsVersionChecker(getter types.NonPseudoPhysicalTableStatsGetter) types.AnalyzeVersionChecker {
+	return tableStatsVersionChecker{getter: getter}
+}
+
+// tableStatsVersionChecker checks cached stats. It does not create pseudo stats on a miss, because
+// missing stats match any version, as pseudo stats do.
+type tableStatsVersionChecker struct {
+	getter types.NonPseudoPhysicalTableStatsGetter
+}
+
+// AnalyzeVersionMatches implements types.AnalyzeVersionChecker.
+func (c tableStatsVersionChecker) AnalyzeVersionMatches(physicalIDs types.PhysicalIDsOfTable, requestedVersion int) bool {
+	for _, physicalID := range physicalIDs {
+		tblStats, _ := c.getter.GetNonPseudoPhysicalTableStats(physicalID)
+		if !statistics.AnalyzeVersionMatchesForTableStats(tblStats, requestedVersion) {
+			return false
+		}
+	}
+	return true
 }
