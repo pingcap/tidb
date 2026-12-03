@@ -114,9 +114,9 @@ func TestBalanceOneTask(t *testing.T) {
 			},
 			expectedUsedSlots: map[string]int{"tidb1": 8, "tidb2": 16},
 		},
-		// for a non-preemptible task, running subtasks stay on live tidb1 (lacking slots)
-		// and live tidb4 (ineligible, e.g. after a background node joins), while their
-		// pending subtasks and dead tidb3's running subtask move to tidb2.
+		// for a non-preemptible task, running subtasks stay on eligible live tidb1
+		// (lacking slots), while its pending subtask, dead tidb3's running subtask,
+		// and ineligible tidb4's subtasks (e.g. after a background node joins) move to tidb2.
 		{
 			subtasks: []*proto.SubtaskBase{
 				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
@@ -132,13 +132,13 @@ func TestBalanceOneTask(t *testing.T) {
 				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
 				{ID: 2, ExecID: "tidb2", State: proto.SubtaskStatePending},
 				{ID: 3, ExecID: "tidb2", State: proto.SubtaskStateRunning},
-				{ID: 4, ExecID: "tidb4", State: proto.SubtaskStateRunning},
+				{ID: 4, ExecID: "tidb2", State: proto.SubtaskStateRunning},
 				{ID: 5, ExecID: "tidb2", State: proto.SubtaskStatePending},
 			},
-			expectedUsedSlots: map[string]int{"tidb1": 24, "tidb2": 16, "tidb4": 16},
+			expectedUsedSlots: map[string]int{"tidb1": 24, "tidb2": 16, "tidb4": 0},
 		},
-		// retained running subtasks outside adjustedNodes are excluded from averageSubtaskCnt,
-		// so the 3 remaining pending subtasks balance 2:1 across tidb2 and tidb5 instead of 3:0.
+		// retained running subtasks on eligible nodes lacking slots are excluded from
+		// averageSubtaskCnt, so the 3 remaining pending subtasks balance 2:1 across tidb2 and tidb5.
 		{
 			subtasks: []*proto.SubtaskBase{
 				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
@@ -147,9 +147,9 @@ func TestBalanceOneTask(t *testing.T) {
 				{ID: 4, ExecID: "tidb2", State: proto.SubtaskStatePending},
 				{ID: 5, ExecID: "tidb2", State: proto.SubtaskStatePending},
 			},
-			eligibleNodes:  []string{"tidb2", "tidb5"},
+			eligibleNodes:  []string{"tidb1", "tidb4", "tidb2", "tidb5"},
 			nonPreemptible: true,
-			initUsedSlots:  map[string]int{"tidb1": 0, "tidb2": 0, "tidb4": 0, "tidb5": 0},
+			initUsedSlots:  map[string]int{"tidb1": 8, "tidb2": 0, "tidb4": 8, "tidb5": 0},
 			expectedSubtasks: []*proto.SubtaskBase{
 				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
 				{ID: 2, ExecID: "tidb4", State: proto.SubtaskStateRunning},
@@ -157,9 +157,9 @@ func TestBalanceOneTask(t *testing.T) {
 				{ID: 4, ExecID: "tidb2", State: proto.SubtaskStatePending},
 				{ID: 5, ExecID: "tidb5", State: proto.SubtaskStatePending},
 			},
-			expectedUsedSlots: map[string]int{"tidb1": 16, "tidb2": 16, "tidb4": 16, "tidb5": 16},
+			expectedUsedSlots: map[string]int{"tidb1": 24, "tidb2": 16, "tidb4": 24, "tidb5": 16},
 		},
-		// After maxNodeCount is capped at 2, tidb1 (outside eligible) and tidb2 (inside eligible)
+		// After maxNodeCount is capped at 2, eligible tidb1 (lacking slots) and tidb2
 		// both run protected subtasks, so only tidb2 can accept pending subtasks from tidb3.
 		{
 			subtasks: []*proto.SubtaskBase{
@@ -168,17 +168,17 @@ func TestBalanceOneTask(t *testing.T) {
 				{ID: 3, ExecID: "tidb3", State: proto.SubtaskStatePending},
 				{ID: 4, ExecID: "tidb3", State: proto.SubtaskStatePending},
 			},
-			eligibleNodes:  []string{"tidb3", "tidb2"},
+			eligibleNodes:  []string{"tidb1", "tidb3", "tidb2"},
 			maxNodeCount:   2,
 			nonPreemptible: true,
-			initUsedSlots:  map[string]int{"tidb1": 0, "tidb2": 0, "tidb3": 0},
+			initUsedSlots:  map[string]int{"tidb1": 8, "tidb2": 0, "tidb3": 0},
 			expectedSubtasks: []*proto.SubtaskBase{
 				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
 				{ID: 2, ExecID: "tidb2", State: proto.SubtaskStateRunning},
 				{ID: 3, ExecID: "tidb2", State: proto.SubtaskStatePending},
 				{ID: 4, ExecID: "tidb2", State: proto.SubtaskStatePending},
 			},
-			expectedUsedSlots: map[string]int{"tidb1": 16, "tidb2": 16, "tidb3": 0},
+			expectedUsedSlots: map[string]int{"tidb1": 24, "tidb2": 16, "tidb3": 0},
 		},
 		// When maxNodeCount shrinks from 3 to 1 while 3 eligible nodes run protected subtasks,
 		// limit stays 1 (tidb1): running subtasks on tidb2/tidb3 stay, while their pending
@@ -241,22 +241,22 @@ func TestBalanceOneTask(t *testing.T) {
 			},
 			expectedUsedSlots: map[string]int{"tidb1": 24, "tidb2": 8},
 		},
-		// maxNodeCount is exhausted by tidb1 which runs a protected subtask but is no
-		// longer eligible (e.g. after a background node joins), leave assignments alone.
+		// maxNodeCount is exhausted by eligible tidb1 (lacking slots) running a protected
+		// subtask, so leave assignments alone and charge tidb1.
 		{
 			subtasks: []*proto.SubtaskBase{
 				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
 				{ID: 2, ExecID: "tidb1", State: proto.SubtaskStatePending},
 			},
-			eligibleNodes:  []string{"tidb2"},
+			eligibleNodes:  []string{"tidb1", "tidb2"},
 			maxNodeCount:   1,
 			nonPreemptible: true,
-			initUsedSlots:  map[string]int{"tidb1": 0, "tidb2": 0},
+			initUsedSlots:  map[string]int{"tidb1": 8, "tidb2": 0},
 			expectedSubtasks: []*proto.SubtaskBase{
 				{ID: 1, ExecID: "tidb1", State: proto.SubtaskStateRunning},
 				{ID: 2, ExecID: "tidb1", State: proto.SubtaskStatePending},
 			},
-			expectedUsedSlots: map[string]int{"tidb1": 16, "tidb2": 0},
+			expectedUsedSlots: map[string]int{"tidb1": 24, "tidb2": 0},
 		},
 		// running subtasks are not re-scheduled if the node is eligible, we leave it un-balanced.
 		// task executor should mark those subtasks as pending, then we can balance them.

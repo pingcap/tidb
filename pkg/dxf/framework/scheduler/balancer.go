@@ -16,6 +16,7 @@ package scheduler
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"time"
 
@@ -99,10 +100,12 @@ func (b *balancer) balance(ctx context.Context, sm *Manager) {
 	}
 }
 
-func (b *balancer) liveRunningNodes(subtasks []*proto.SubtaskBase) map[string]bool {
+func (b *balancer) liveRunningNodes(subtasks []*proto.SubtaskBase, eligibleNodes []string) map[string]bool {
 	var nodes map[string]bool
 	for _, st := range subtasks {
-		if _, alive := b.currUsedSlots[st.ExecID]; alive && st.State == proto.SubtaskStateRunning {
+		if _, alive := b.currUsedSlots[st.ExecID]; alive &&
+			st.State == proto.SubtaskStateRunning &&
+			slices.Contains(eligibleNodes, st.ExecID) {
 			if nodes == nil {
 				nodes = make(map[string]bool)
 			}
@@ -208,7 +211,7 @@ func (b *balancer) doBalanceSubtasks(ctx context.Context, task *proto.Task, elig
 	}
 	var runningNodes map[string]bool
 	if task.ExtraParams.NonPreemptible {
-		runningNodes = b.liveRunningNodes(subtasks)
+		runningNodes = b.liveRunningNodes(subtasks, eligibleNodes)
 	}
 	addRunningUsedSlots := func() {
 		for node := range runningNodes {
@@ -237,8 +240,8 @@ func (b *balancer) doBalanceSubtasks(ctx context.Context, task *proto.Task, elig
 	oldTaskNodes := getNodesOfSubtasks(subtasks)
 	adjustedNodes = b.orderAndFilterNodes(task, adjustedNodes, subtasks, oldTaskNodes, runningNodes)
 	if len(adjustedNodes) == 0 {
-		// All MaxNodeCount slots are occupied by running subtasks on live nodes
-		// outside the candidate set. Leave assignments alone and charge those nodes.
+		// All MaxNodeCount slots are occupied by running subtasks on eligible live
+		// nodes lacking free slots. Leave assignments alone and charge those nodes.
 		addRunningUsedSlots()
 		return nil
 	}
@@ -262,8 +265,7 @@ func (b *balancer) doBalanceSubtasks(ctx context.Context, task *proto.Task, elig
 	for _, subtask := range subtasks {
 		if _, ok := adjustedNodeMap[subtask.ExecID]; !ok && runningNodes[subtask.ExecID] &&
 			subtask.State == proto.SubtaskStateRunning {
-			// Running subtasks can finish on a live node even if it lacks free slots
-			// or is no longer eligible for new subtasks (e.g. after a background node joins).
+			// Running subtasks can finish on an eligible live node even if it lacks free slots.
 			balanceableCnt--
 			continue
 		}
