@@ -17,8 +17,41 @@ package redact
 import (
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/stretchr/testify/require"
 )
+
+func TestBatchPointGetOperatorInfoRedaction(t *testing.T) {
+	for _, testCase := range []struct {
+		name              string
+		redactMode        string
+		readsMaskedColumn bool
+		expectedHandles   string
+	}{
+		{name: "off", redactMode: "OFF", expectedHandles: "[12 13]"},
+		{name: "on", redactMode: "ON", expectedHandles: "[? ?]"},
+		{name: "marker", redactMode: "MARKER", expectedHandles: "[‹12› ‹13›]"},
+		{name: "masked column with off", redactMode: "OFF", readsMaskedColumn: true, expectedHandles: "[? ?]"},
+		{name: "masked column with on", redactMode: "ON", readsMaskedColumn: true, expectedHandles: "[? ?]"},
+		{name: "masked column with marker", redactMode: "MARKER", readsMaskedColumn: true, expectedHandles: "[? ?]"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := mock.NewContext()
+			vars := ctx.GetSessionVars()
+			vars.EnableRedactLog = testCase.redactMode
+			vars.StmtCtx.ReadsMaskedColumn = testCase.readsMaskedColumn
+			plan := &core.BatchPointGetPlan{Handles: []kv.Handle{kv.IntHandle(12), kv.IntHandle(13)}}
+			plan.SetSCtx(ctx.GetPlanCtx())
+
+			require.Equal(t, "handle:"+testCase.expectedHandles+", keep order:false, desc:false", plan.OperatorInfo(false))
+			require.Equal(t, "handle:?, keep order:false, desc:false", plan.OperatorInfo(true))
+			require.Equal(t, testCase.redactMode, vars.EnableRedactLog)
+		})
+	}
+}
 
 func TestRedactExplain(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
@@ -45,7 +78,7 @@ func TestRedactExplain(t *testing.T) {
 		Check(testkit.Rows(
 			"Projection_8 2.50 root  ‹1›->Column#5",
 			"└─HashJoin_10 2.50 root  left outer join, equal:[eq(test.t.a, test.tlist.a)]",
-			"  ├─Batch_Point_Get_11(Build) 2.00 root table:t handle:[12 13], keep order:false, desc:false",
+			"  ├─Batch_Point_Get_11(Build) 2.00 root table:t handle:[‹12› ‹13›], keep order:false, desc:false",
 			"  └─TableReader_14(Probe) 20.00 root partition:dual data:Selection_13",
 			"    └─Selection_13 20.00 cop[tikv]  in(test.tlist.a, ‹12›, ‹13›), not(isnull(test.tlist.a))",
 			"      └─TableFullScan_12 10000.00 cop[tikv] table:tlist keep order:false, stats:pseudo"))
@@ -118,7 +151,7 @@ func TestRedactExplain(t *testing.T) {
 		Check(testkit.Rows(
 			"Projection_8 2.50 root  ?->Column#5",
 			"└─HashJoin_10 2.50 root  left outer join, equal:[eq(test.t.a, test.tlist.a)]",
-			"  ├─Batch_Point_Get_11(Build) 2.00 root table:t handle:[12 13], keep order:false, desc:false",
+			"  ├─Batch_Point_Get_11(Build) 2.00 root table:t handle:[? ?], keep order:false, desc:false",
 			"  └─TableReader_14(Probe) 20.00 root partition:dual data:Selection_13",
 			"    └─Selection_13 20.00 cop[tikv]  in(test.tlist.a, ?, ?), not(isnull(test.tlist.a))",
 			"      └─TableFullScan_12 10000.00 cop[tikv] table:tlist keep order:false, stats:pseudo"))
