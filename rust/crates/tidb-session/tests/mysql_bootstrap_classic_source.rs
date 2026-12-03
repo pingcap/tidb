@@ -242,7 +242,6 @@ fn history_rows_are_the_classic_go_jobs() {
     let jobs = history_jobs(&mut store);
     let go: BTreeMap<String, Value> = serde_json::from_str(GO_JOBS).unwrap();
     assert_eq!(jobs.len(), go.len());
-    let mut previous_sequence = None;
     for mut job in jobs {
         let expected = &go[&job.id.to_string()];
         let actual: Value = serde_json::from_slice(&job.encode(false).unwrap()).unwrap();
@@ -273,13 +272,9 @@ fn history_rows_are_the_classic_go_jobs() {
             "job {}",
             job.id
         );
-        // Go numbers the history from 1 in finishing order; Rust's counter is
-        // the process's, so the order is what a bootstrap can promise.
-        let sequence = actual["seq_num"].as_i64().unwrap();
-        if let Some(previous) = previous_sequence {
-            assert_eq!(sequence, previous + 1, "job {}", job.id);
-        }
-        previous_sequence = Some(sequence);
+        // Go numbers the history from 1 in finishing order: the bootstrapping
+        // owner's job scheduler's seqAllocator.
+        assert_eq!(actual["seq_num"], expected["seq_num"], "job {}", job.id);
     }
 }
 

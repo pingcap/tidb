@@ -188,12 +188,18 @@ fn is_table_meta_key(raw_key: &[u8]) -> bool {
 
 /// Go's TSO, as far as this planner needs one: every submission and every
 /// worker transaction gets a later timestamp than the one before it.
-struct Clock(u64);
+struct Clock(u64, std::sync::Arc<std::sync::atomic::AtomicU64>);
 
 impl Clock {
     fn tick(&mut self) -> u64 {
         self.0 += 1;
         self.0
+    }
+
+    /// Go `jobScheduler.seqAllocator` of the bootstrapping owner: the
+    /// bootstrap's jobs finish 1, 2, 3, ...
+    fn seq_allocator(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        std::sync::Arc::clone(&self.1)
     }
 }
 
@@ -293,8 +299,9 @@ fn run_ddl_job<S: MetaSnapshot>(
     loop {
         let sessions = crate::ddl_session_pool::recorded::RecordedDdlSession::new(overlay, row_ids.clone())
             .map_err(|error| job_error(error.to_string()))?;
-        let schema_state = sessions.schema_state(job_id, true)
+        let mut schema_state = sessions.schema_state(job_id, true)
             .map_err(|error| job_error(error.to_string()))?;
+        schema_state.worker.seq_allocator = clock.seq_allocator();
         let plan = plan_persisted_ddl_job_step(
             overlay,
             job_id,
@@ -520,7 +527,7 @@ fn plan_with_executor<S: MetaSnapshot>(
         None
     };
     let mut overlay = Overlay::new(snapshot);
-    let mut clock = Clock(start_ts);
+    let mut clock = Clock(start_ts, Default::default());
 
     // Go `bootstrap`'s first step, `InitMDLVariableForBootstrap`.
     overlay.apply(&[BufferMutation::set(
