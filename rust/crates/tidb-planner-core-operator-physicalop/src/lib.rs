@@ -4209,6 +4209,40 @@ impl Default for PhysicalHashAgg {
     }
 }
 
+/// Go `admitIndexJoinPropForAgg` (`base_physical_plan.go`, master
+/// 9e298833cf8): `admitIndexJoinProp` for an aggregation on the inner side
+/// of an index join. The join's other conditions in IndexJoinProp are only
+/// used to build runtime ranges (e.g. `a.c2 > t1.c2` on index(c1, c2)). A
+/// range on a column that is not a direct GROUP BY column would filter rows
+/// below the aggregation and split groups, so such conditions are dropped
+/// from the child prop. They are still evaluated by the index join above the
+/// aggregation, and equality-only access paths remain available.
+fn admit_index_join_prop_for_agg(
+    prop: &PhysicalProperty,
+    la: &tidb_planner_core_operator_logicalop::LogicalAggregation,
+) -> Option<tidb_planner_property::IndexJoinRuntimeProp> {
+    let mut child = prop.index_join_prop.clone()?;
+    if child.other_conditions.is_empty() {
+        return Some(child);
+    }
+    let group_by_cols: std::collections::HashSet<i64> = la
+        .group_by_items
+        .iter()
+        .filter_map(|item| match item {
+            tidb_expr::expression::Expression::Column(col) => Some(col.unique_id),
+            _ => None,
+        })
+        .collect();
+    let schema = la.base.base.schema();
+    child.other_conditions.retain(|cond| {
+        tidb_expr::simple_expr::extract_columns(cond).iter().all(|col| {
+            // columns from the outer side.
+            !schema.is_some_and(|schema| schema.contains(col)) || group_by_cols.contains(&col.unique_id)
+        })
+    });
+    Some(child)
+}
+
 /// Go `getHashAggs` (`physical_hash_agg.go:52`), the root/cop loop: a hash
 /// aggregate promises no order, so a required sort enumerates nothing; one
 /// candidate per task type — cop-single, cop-multi, root — each child
@@ -4309,7 +4343,8 @@ pub fn get_hash_aggs_with_mpp_options(
             expected_cnt: f64::MAX,
             cte_producer_status: prop.cte_producer_status,
             no_cop_push_down: prop.no_cop_push_down,
-            index_join_prop: prop.index_join_prop.clone(),
+            // mainly to fill indexJoinProp to childProp.
+            index_join_prop: admit_index_join_prop_for_agg(prop, agg),
             ..PhysicalProperty::default()
         };
         let stats = agg
@@ -4696,7 +4731,7 @@ pub fn get_stream_aggs(
                 expected_cnt: expected,
                 sort_items: child_sort.clone(),
                 no_cop_push_down: prop.no_cop_push_down,
-                index_join_prop: prop.index_join_prop.clone(),
+                index_join_prop: admit_index_join_prop_for_agg(prop, agg),
                 ..PhysicalProperty::default()
             };
             let stats = agg
@@ -4743,7 +4778,7 @@ pub fn get_stream_aggs(
                     sort_items: child_sort.clone(),
                     can_add_enforcer: true,
                     no_cop_push_down: prop.no_cop_push_down,
-                    index_join_prop: prop.index_join_prop.clone(),
+                    index_join_prop: admit_index_join_prop_for_agg(prop, agg),
                     ..PhysicalProperty::default()
                 };
                 let stats = agg
