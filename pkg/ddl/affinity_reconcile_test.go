@@ -1133,6 +1133,41 @@ func TestAffinityReconcileRechecksPendingGCUnderGate(t *testing.T) {
 		require.True(t, cli.hasGroup(orphanID), "orphan must not be deleted when gate gc_delete_range recheck fails")
 		require.Zero(t, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()), "suspectOrphans must be cleared when gate gc_delete_range recheck fails")
 	})
+
+	t.Run("panic under delete gate releases the gate", func(t *testing.T) {
+		store, dom, tk, cli := setupReconcileTest(t, true)
+		orphanID := ddl.GetTableAffinityGroupID(store.GetCodec(), 980002)
+		cli.seedGroup(orphanID, 0)
+		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+		require.Equal(t, 1, ddl.AffinityReconcilerSuspectCountForTest(dom.DDL()))
+
+		var injected atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileDeleteGate", func() {
+			if injected.CompareAndSwap(false, true) {
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockAffinityReconcileLoadGCRangesErr", "panic")
+			}
+		})
+		require.Panics(t, func() {
+			_ = ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session())
+		})
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/mockAffinityReconcileLoadGCRangesErr")
+		require.True(t, injected.Load())
+
+		// Affinity DDL takes the gate, so it blocks forever if the panic leaked it.
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+		done := make(chan error, 1)
+		go func() {
+			_, err := tk2.Exec("create table t_after_gate_panic(a int) affinity='table'")
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(30 * time.Second):
+			require.FailNow(t, "affinity DDL is blocked by a leaked PD gate")
+		}
+	})
 }
 
 func TestAffinityReconcileSessionAcquireFailureClearsSuspects(t *testing.T) {

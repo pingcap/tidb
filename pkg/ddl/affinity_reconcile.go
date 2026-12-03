@@ -233,10 +233,10 @@ func (r *affinityReconciler) runOneTick(ctx context.Context, sessPool *sess.Pool
 		}
 		return
 	}
+	defer sessPool.Put(sctx)
 	roundCtx, cancel := context.WithTimeout(kv.WithInternalSourceType(ctx, kv.InternalTxnDDL), affinityReconcileTimeout)
 	err = r.reconcileOnce(roundCtx, sctx)
 	cancel()
-	sessPool.Put(sctx)
 	if err != nil && ctx.Err() == nil {
 		logutil.DDLLogger().Warn("affinity reconcile failed", zap.Error(err))
 	}
@@ -399,14 +399,21 @@ func (r *affinityReconciler) reconcileOnce(ctx context.Context, sctx sessionctx.
 		batch := toDelete[i:end]
 
 		failpoint.InjectCall("beforeAffinityReconcileDeleteGate")
-		if err := r.pdGate.lock(ctx); err != nil {
+		var abort, skipDel bool
+		var batchErr error
+		if err := func() error {
+			if err := r.pdGate.lock(ctx); err != nil {
+				return err
+			}
+			defer r.pdGate.unlock()
+			abort, skipDel, batchErr = r.deleteOrphanBatchUnderGate(ctx, sctx, codec, pdGroups, batch)
+			return nil
+		}(); err != nil {
 			if deleteErr == nil {
 				deleteErr = err
 			}
 			break
 		}
-		abort, skipDel, batchErr := r.deleteOrphanBatchUnderGate(ctx, sctx, codec, pdGroups, batch)
-		r.pdGate.unlock()
 		if abort {
 			r.clear()
 			return errors.Trace(batchErr)
@@ -615,14 +622,21 @@ func (r *affinityReconciler) repairMissingGroups(
 		batchIDs := remainingIDs[i:end]
 
 		failpoint.InjectCall("beforeAffinityReconcileRepairGate")
-		if err := r.pdGate.lock(ctx); err != nil {
+		var abort, skipDel bool
+		var batchErr error
+		if err := func() error {
+			if err := r.pdGate.lock(ctx); err != nil {
+				return err
+			}
+			defer r.pdGate.unlock()
+			abort, skipDel, batchErr = r.repairMissingBatchUnderGate(ctx, sctx, codec, batchIDs)
+			return nil
+		}(); err != nil {
 			if repairErr == nil {
 				repairErr = err
 			}
 			break
 		}
-		abort, skipDel, batchErr := r.repairMissingBatchUnderGate(ctx, sctx, codec, batchIDs)
-		r.pdGate.unlock()
 		if abort {
 			return true, false, nil
 		}
