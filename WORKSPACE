@@ -47,15 +47,10 @@ http_archive(
     # v0.64.2 is not available on mirror.bazel.build. Restricted builders must
     # preseed this checksum-verified archive or allow the official release URL.
     urls = [
-<<<<<<< HEAD
-        "http://bazel-cache.pingcap.net:8080/bazel-contrib/rules_go/releases/download/v0.60.0/rules_go-v0.60.0.zip",
-        "http://ats.apps.svc/bazel-contrib/rules_go/releases/download/v0.60.0/rules_go-v0.60.0.zip",
-        "https://cache.hawkingrei.com/bazel-contrib/rules_go/releases/download/v0.60.0/rules_go-v0.60.0.zip",
-        "https://mirror.bazel.build/github.com/bazel-contrib/rules_go/releases/download/v0.60.0/rules_go-v0.60.0.zip",
-        "https://github.com/bazel-contrib/rules_go/releases/download/v0.60.0/rules_go-v0.60.0.zip",
-=======
+        "http://bazel-cache.pingcap.net:8080/bazel-contrib/rules_go/releases/download/v0.64.2/rules_go-v0.64.2.zip",
+        "http://ats.apps.svc/bazel-contrib/rules_go/releases/download/v0.64.2/rules_go-v0.64.2.zip",
+        "https://cache.hawkingrei.com/bazel-contrib/rules_go/releases/download/v0.64.2/rules_go-v0.64.2.zip",
         "https://github.com/bazel-contrib/rules_go/releases/download/v0.64.2/rules_go-v0.64.2.zip",
->>>>>>> 18ec04a2d8f (build: prepare Bazel tooling for Go 1.27 (#72082))
     ],
 )
 
@@ -102,7 +97,7 @@ load("@io_bazel_rules_go//go:deps.bzl", "go_download_sdk", "go_register_toolchai
 load("//:DEPS.bzl", "go_deps")
 
 # gazelle:repository_macro DEPS.bzl%go_deps
-# Declare the patched x/tools v0.47.0 before go_rules_dependencies(), whose
+# Declare the patched x/tools v0.48.0 before go_rules_dependencies(), whose
 # fallback is v0.30.0. Existing repository declarations take precedence.
 go_deps()
 

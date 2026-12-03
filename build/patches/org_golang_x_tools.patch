@@ -1,7 +1,7 @@
 Subject: [PATCH] backport Go 1.27 export-data V5 support
 
 The V5 reader and format definitions are copied unchanged from the released
-upstream golang.org/x/tools v0.50.0 (go.dev/issue/81188). Keep v0.47.0's Go 1.25
+upstream golang.org/x/tools v0.50.0 (go.dev/issue/81188). Keep v0.48.0's Go 1.25
 minimum instead of upgrading to v0.50.0, which requires Go 1.26. This Bazel-only
 backport can be removed when the module/toolchain upgrade permits that release.
 
