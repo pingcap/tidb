@@ -12,7 +12,6 @@ Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/i
 - 2bb0d68d5da (`expression/noop_functions`): native SQL_CALC_FOUND_ROWS / FOUND_ROWS(), 5 statements.
 - 72f98c5258b, 6bc5d4ccbac, cae12c19861 (`sessionctx/setvar`): `tidb_paging_size_bytes` (global budget applied to existing sessions), 5 statements.
 - `planner/core/indexmerge_path`, 2 statements that 50f33bcf3ed's new cases expose (its ranges are ported): EXPLAIN's index-only single multi-valued IndexMerge (`canBuildSingleMVIndexOnlyIndexMerge`, 44174cf4745, older than the branch), and the keep-order union IndexMerge with an embedded limit over an MV partial path whose trailing column carries the range (Rust plans a root TopN).
-- ece360bd7f5 (`infoschema/infoschema`, `infoschema/tables`): LIKE filters kept after case-folded metadata extraction. 65ac2fad582 (TABLE_ROWS-only queries skip stats_histograms; PARTITIONS prunes its columns) is ported (R5-10).
 - 7778eaf1a6b (`planner/cardinality/selectivity`): NDV for integer handles and composite unique keys, 5 statements.
 - a1d6054838a (`tpch`): outer filters propagated through IN subqueries with non-null keys, 1 statement.
 
@@ -55,7 +54,6 @@ Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/i
 - 807e18edaff 2026-08-04 2/2 importinto: log chunk count and size (#70271)
 - 70323e9d84c 2026-08-06 2/2 resource group: starter mode support degrade to default RU group (#68105)
 - bff12635288 2026-08-06 1/1 server: limit the size for COM_STMT_SEND_LONG_DATA in each connection (#70350)
-- 8b62b76214a 2026-08-07 4/4 planner: recheck LIKE/ILIKE with a non-default ESCAPE on memtable scans (#69670)
 - 31c9768698c 2026-08-10 17/17 planner: add metrics for RU v3 (#70380)
 - 3f3660863c5 2026-08-13 3/3 ingestor: wait for region job workers to exit on cancellation (#70180)
 - bbd051d8a6b 2026-08-26 1/1 parser: add direct in-place AST visitor traversal (#70624)

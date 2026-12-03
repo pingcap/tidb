@@ -106,8 +106,8 @@ fn a_cluster_log_search_needs_bounds_and_a_filter() {
 }
 
 /// Go `InfoSchemaBaseExtractor`: names are lower-cased and matched
-/// case-insensitively, `LIKE` becomes a case-insensitive regexp, and EXPLAIN
-/// prints both.
+/// case-insensitively, `LIKE` becomes a case-insensitive prefilter that keeps
+/// the predicate for a recheck, and EXPLAIN prints both.
 #[test]
 fn information_schema_names_are_claimed_case_insensitively() {
     let mut session = Session::new();
@@ -140,13 +140,57 @@ fn information_schema_names_are_claimed_case_insensitively() {
             &mut session,
             "select * from information_schema.tables where table_name like 'T%'"
         ),
+        // Go master ece360bd7f5: the case-folded pattern only narrows the
+        // scan, so the LIKE stays for a case-sensitive recheck; ILIKE is exact.
+        vec![
+            vec!["root", "", "like(Column, \"T%\", 92)"],
+            vec!["root", "table:TABLES", "table_name_pattern:[t%]"]
+        ]
+    );
+    assert_eq!(
+        explain(
+            &mut session,
+            "select * from information_schema.tables where table_name ilike 'T%'"
+        ),
         vec![vec!["root", "table:TABLES", "table_name_pattern:[t%]"]]
     );
     assert_eq!(
         row_text(session.run(
             "select index_name from information_schema.statistics where table_schema='test' and table_name like 'T' and index_name='IDX1'"
         )),
+        // The recheck runs under the column's utf8mb4_bin collation, where
+        // `'t' LIKE 'T'` is false (Go master ece360bd7f5, issue #70825).
+        Vec::<Vec<String>>::new()
+    );
+    assert_eq!(
+        row_text(session.run(
+            "select index_name from information_schema.statistics where table_schema='test' and table_name like 't' and index_name='IDX1'"
+        )),
         vec![vec!["idx1"]]
+    );
+}
+
+/// Go `TestInfoSchemaTableNameLikeEscape` (8b62b76214a): with `ESCAPE '#'`,
+/// `#_` is a literal underscore, and the pushed-down pattern is compiled with
+/// that escape, so the scan matches exactly the predicate.
+#[test]
+fn an_information_schema_like_honours_its_escape() {
+    let mut session = Session::new();
+    session.run("create database like_escape").unwrap();
+    session.run("use like_escape").unwrap();
+    session.run("create table `abc_def` (a int)").unwrap();
+    session.run("create table `abc#x` (a int)").unwrap();
+    assert_eq!(
+        row_text(session.run(
+            "select table_name, table_name like '%#_%' escape '#' as self_true from information_schema.tables where table_schema = 'like_escape' and table_name like '%#_%' escape '#'"
+        )),
+        vec![vec!["abc_def", "1"]]
+    );
+    assert_eq!(
+        row_text(session.run(
+            "select table_name from information_schema.tables where table_schema = 'like_escape' and table_name like 'abc%' order by table_name"
+        )),
+        vec![vec!["abc#x"], vec!["abc_def"]]
     );
 }
 
