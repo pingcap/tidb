@@ -349,7 +349,9 @@ async fn build_batch_cop_tasks_consistent_hash<S: tikv_client::PdClient>(
         break stores_str;
     };
     let rpc_ctxs = get_tiflash_compute_rpc_contexts(dispatch_policy, &tasks, &stores_str)?;
-    Ok(batch_cop_tasks_by_addr(tasks, rpc_ctxs))
+    let res = batch_cop_tasks_by_addr(tasks, rpc_ctxs);
+    failpoint_check_for_consistent_hash(&res);
+    Ok(res)
 }
 
 /// Go `buildBatchCopTasksConsistentHashForPD`: the regions over PD's alive
@@ -386,8 +388,33 @@ async fn build_batch_cop_tasks_consistent_hash_for_pd<S: tikv_client::PdClient>(
             backoff_tiflash_rpc(bo, ctx, "Cannot find region with TiFlash peer".to_owned()).await?;
             continue;
         }
-        return Ok(batch_cop_tasks_by_addr(tasks, rpc_ctxs));
+        let res = batch_cop_tasks_by_addr(tasks, rpc_ctxs);
+        failpoint_check_for_consistent_hash(&res);
+        return Ok(res);
     }
+}
+
+/// Go `failpointCheckForConsistentHash`: every task goes to one of the
+/// tiflash_compute nodes the failpoint lists, separated by semicolons. This
+/// failpoint is tested in a test-infra case, which sets up a cluster.
+fn failpoint_check_for_consistent_hash(tasks: &[BatchCopTask]) {
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/copr/checkOnlyDispatchToTiFlashComputeNodes", |val| {
+        let str = val.string();
+        let addrs: Vec<&str> = str.split(';').collect();
+        assert!(
+            !addrs.is_empty(),
+            "unexpected length of tiflash_compute node addrs: {}, {str}",
+            addrs.len()
+        );
+        let addr_map: std::collections::HashSet<&str> = addrs.into_iter().collect();
+        for batch_task in tasks {
+            assert!(
+                addr_map.contains(batch_task.store_addr.as_str()),
+                "batchCopTask send to node which is not tiflash_compute: {}(tiflash_compute nodes: {str})",
+                batch_task.store_addr
+            );
+        }
+    });
 }
 
 /// Go `failpointCheckWhichPolicy`.

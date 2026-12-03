@@ -338,6 +338,7 @@ mod quote_ord_source;
 mod range_intersection_source;
 mod ranger_points_source;
 mod regexp_family_source;
+mod resourcegroup_tests_resource_group_test;
 mod rename_check_dependent_column_source;
 mod rename_column_partitioned_show_source;
 mod rename_generated_base_source;

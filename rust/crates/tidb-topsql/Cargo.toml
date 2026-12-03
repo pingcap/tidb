@@ -12,6 +12,9 @@ workspace = true
 
 [dependencies]
 tidb-cpuprofile = { path = "../tidb-cpuprofile" }
+tidb-failpoint = { path = "../tidb-failpoint" }
+tidb-log = { path = "../tidb-log" }
+tidb-logutil = { path = "../tidb-logutil" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-plancodec = { path = "../tidb-plancodec" }
 tidb-proto = { path = "../tidb-proto" }

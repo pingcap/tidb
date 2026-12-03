@@ -386,3 +386,22 @@ fn history_jobs(store: &mut MetaStore) -> Vec<tidb_model::Job> {
     .history_jobs()
     .unwrap()
 }
+
+/// Go `TestBootstrapInNextGenInvalidSystemTable`
+/// (`session/test/bootstraptest/bootstrap_upgrade_test.go`): a system table
+/// whose SQL (`mockCreateSystemTableSQL`) builds a partitioned table stops
+/// the bootstrap. Go skips it on the Classic kernel, where `BootstrapSession`
+/// never runs `bootstrapSchemas`; this file plans the NextGen layout on
+/// either kernel.
+#[test]
+fn test_bootstrap_in_next_gen_invalid_system_table() {
+    let _sql = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/session/mockCreateSystemTableSQL", |arg| {
+        let table = arg.downcast_mut::<tidb_metadef::BootstrapTable>().expect("mockCreateSystemTableSQL passes the table");
+        table.create_sql = "create table t(id int primary key) partition by hash(id) partitions 4";
+    });
+    let mut store = MetaStore::default();
+    let err = plan_mysql_bootstrap(&mut store, 467_996_279_696_261_139, &environment())
+        .expect_err("a partitioned system table refuses the bootstrap")
+        .to_string();
+    assert!(err.contains("system table should not be partitioned table"), "{err}");
+}

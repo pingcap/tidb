@@ -177,7 +177,14 @@ where
             init_mdl_variable(opener, PRODUCTION_CONTROL_PLANE_TIMEOUT)?;
         }
     }
-    init_global_var_from_system_db(opener)
+    let mut skip_init_global_var_from_system_db = false;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/skipInitGlobalVarFromSystemDB", |val| {
+        skip_init_global_var_from_system_db = val.bool();
+    });
+    if !skip_init_global_var_from_system_db {
+        init_global_var_from_system_db(opener)?;
+    }
+    Ok(())
 }
 
 /// Go `initGlobalVarFromSystemDB`'s system time zone: the one the bootstrap

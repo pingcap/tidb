@@ -158,8 +158,36 @@ fn client() -> Arc<dyn ResourceManagerClient> {
 /// Go `InfoSyncer.initResourceManagerClient`: PD's client, or the mock when
 /// there is none.
 pub fn init_resource_manager_client(client: Option<Arc<dyn ResourceManagerClient>>) {
-    *CLIENT.lock().unwrap_or_else(PoisonError::into_inner) =
-        Some(client.unwrap_or_else(|| Arc::new(MockResourceManagerClient::new())));
+    let cli = client.unwrap_or_else(|| Arc::new(MockResourceManagerClient::new()));
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/domain/infosync/managerAlreadyCreateSomeGroups", |val| {
+        if val.bool() {
+            let ru_group = |name: &str| rmpb::ResourceGroup {
+                name: name.to_owned(),
+                mode: rmpb::GroupMode::RuMode as i32,
+                r_u_settings: Some(rmpb::GroupRequestUnitSettings {
+                    r_u: Some(rmpb::TokenBucket {
+                        settings: Some(rmpb::TokenLimitSettings {
+                            fill_rate: 1_000_000,
+                            burst_limit: -1,
+                            ..rmpb::TokenLimitSettings::default()
+                        }),
+                        ..rmpb::TokenBucket::default()
+                    }),
+                    ..rmpb::GroupRequestUnitSettings::default()
+                }),
+                ..rmpb::ResourceGroup::default()
+            };
+            for name in [tidb_model::DEFAULT_RESOURCE_GROUP_NAME, "oltp"] {
+                if let Err(error) = cli.add_resource_group(ru_group(name)) {
+                    tidb_logutil::bg_logger().warn(
+                        "fail to create default group",
+                        &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                    );
+                }
+            }
+        }
+    });
+    *CLIENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(cli);
 }
 
 /// Go `infosync.GetResourceGroup`.

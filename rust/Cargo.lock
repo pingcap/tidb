@@ -11990,7 +11990,10 @@ name = "tidb-topsql"
 version = "0.0.0"
 dependencies = [
  "tidb-cpuprofile",
+ "tidb-failpoint",
  "tidb-jemalloc",
+ "tidb-log",
+ "tidb-logutil",
  "tidb-parser",
  "tidb-plancodec",
  "tidb-proto",

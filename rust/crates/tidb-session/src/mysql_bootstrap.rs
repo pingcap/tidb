@@ -618,6 +618,10 @@ fn build_bootstrap_table(
     table: &BootstrapTable,
     start_ts: u64,
 ) -> Result<TableInfo, BootstrapError> {
+    // Go `createAndSplitTables` ranges over copies of the tables.
+    let mut table = *table;
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/session/mockCreateSystemTableSQL", &mut table);
+    let table = &table;
     let admission = |error| BootstrapError::Admission {
         table: table.name,
         error,
@@ -653,7 +657,21 @@ fn build_bootstrap_table(
     .map_err(admission)?;
     info.id = table.id;
     info.update_ts = start_ts;
+    check_system_table_constraint(&info).map_err(|detail| admission(DdlAdmissionError::plain(detail)))?;
     Ok(info)
+}
+
+/// Go `checkSystemTableConstraint` (`pkg/session/bootstrap.go`).
+fn check_system_table_constraint(info: &TableInfo) -> Result<(), &'static str> {
+    if info.partition.is_some() {
+        return Err("system table should not be partitioned table");
+    }
+    if info.sep_auto_inc() {
+        // AUTO_ID_CACHE=1 is implemented through GRPC service and requires owner
+        // election, system tables should not depend on that.
+        return Err("system table should not use AUTO_ID_CACHE=1");
+    }
+    Ok(())
 }
 
 fn encode_error(error: impl fmt::Display) -> BootstrapError {

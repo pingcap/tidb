@@ -1054,6 +1054,22 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   violation (job 704); ALTER CONSTRAINT ENFORCED over a violating row is
   a session test (alter_check_enforced_rollback_source, Go master
   confirmed: 3819, NOT ENFORCED kept, rollback done/write only).
+- [x] R5-76 (2026-12-03) mockCreateSystemTableSQL (Go
+  TestBootstrapInNextGenInvalidSystemTable), managerAlreadyCreateSomeGroups
+  (Go TestAlreadyExistsDefaultResourceGroup), skipInitGlobalVarFromSystemDB,
+  checkOnlyDispatchToTiFlashComputeNodes (Go tests it in test-infra only),
+  mockHighLoadForEachSQL/Plan (Go tests them through a server TopSQL
+  harness). Found: Rust built system tables without Go
+  checkSystemTableConstraint (no partitioning, no AUTO_ID_CACHE=1).
+  Deferred: checkOptimizeCountOne and
+  failIfAlternativeLogicalPlanRoundTriggered as one unit (optimize_query's
+  13 callers pass a bare QueryStmt; Go compares node.Node.OriginalText(),
+  which lives on the Stmt wrapper), mockHighLoadForOptimize (planner has no
+  StmtCtx.OriginalSQL), NewImportPlan (Go's test panics in the callback and
+  the statement still succeeds; the recover point is not yet traced),
+  panicInSplitKeyRangesByBuckets / pauseCopIterTaskSender (no Go-shaped
+  SplitKeyRangesByBuckets / copIteratorTaskSender), MockReplaceDDL (domain
+  Init wiring), mockSessionPoolReturnError (no util.Pool port).
 - [x] R5-75 (2026-12-03) DDL failpoints CheckPartitionByRangeErr,
   MockReorgTimeoutInOneRegion, addIndexTxnWorkerBackfillData,
   mockInfiniteReorgLogic, storeCloseInLoop, MockGetIndexRecordErr
