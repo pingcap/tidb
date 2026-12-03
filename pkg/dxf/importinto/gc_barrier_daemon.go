@@ -134,6 +134,7 @@ func (d *gcBarrierDaemon) fetchSnapshots(ctx context.Context, unknown []int64) [
 		}
 	}
 
+	// Bounded by gcBarrierInterval; if SYSTEM-keyspace metadata is severely degraded on takeover, deferred barrier expiry is expected.
 	fetchCtx, cancel := context.WithTimeout(ctx, gcBarrierInterval)
 	defer cancel()
 	var nextID atomic.Int64
