@@ -1353,6 +1353,9 @@ func (w *worker) doModifyColumnTypeWithData(
 						stage = model.ReorgStageModifyColumnRecreateIndex
 					}
 				}
+				// Legacy indexes require transactional backfill, even when a
+				// multi-schema parent enabled fast reorg before backfill started.
+				job.ReorgMeta.ReorgTp = model.ReorgTypeTxn
 				job.ReorgMeta.Stage = stage
 			}
 			switch job.ReorgMeta.Stage {

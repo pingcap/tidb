@@ -1891,10 +1891,12 @@ func TestModifyColumnResumeLegacyReorgStageAfterOwnerChange(t *testing.T) {
 		elementKey     []byte
 		multipleIdxs   bool
 		restartIndexes bool
+		beforeBackfill bool
 	}{
-		{"column", model.ReorgStageModifyColumnUpdateColumn, meta.ColumnElementKey, false, false},
-		{"index", model.ReorgStageModifyColumnRecreateIndex, meta.IndexElementKey, false, false},
-		{"multipleIndexes", model.ReorgStageModifyColumnRecreateIndex, meta.IndexElementKey, true, true},
+		{name: "column", stage: model.ReorgStageModifyColumnUpdateColumn, elementKey: meta.ColumnElementKey},
+		{name: "index", stage: model.ReorgStageModifyColumnRecreateIndex, elementKey: meta.IndexElementKey},
+		{name: "multipleIndexes", stage: model.ReorgStageModifyColumnRecreateIndex, elementKey: meta.IndexElementKey, multipleIdxs: true, restartIndexes: true},
+		{name: "beforeBackfillWithFastReorg", stage: model.ReorgStageModifyColumnUpdateColumn, beforeBackfill: true},
 	} {
 		t.Run(checkpoint.name, func(t *testing.T) {
 			tc := testkit.NewDistExecutionContext(t, 2)
@@ -1940,7 +1942,7 @@ func TestModifyColumnResumeLegacyReorgStageAfterOwnerChange(t *testing.T) {
 					}
 				default:
 				}
-				if job.SnapshotVer != 0 && job.ReorgMeta.Stage == checkpoint.stage {
+				if (job.SnapshotVer == 0) == checkpoint.beforeBackfill && job.ReorgMeta.Stage == checkpoint.stage {
 					pause.Do(func() {
 						ready <- job.ID
 						<-resume
@@ -1972,6 +1974,13 @@ func TestModifyColumnResumeLegacyReorgStageAfterOwnerChange(t *testing.T) {
 			require.NoError(t, json.Unmarshal(jobMeta["reorg_meta"], &reorgMeta))
 			require.Equal(t, fmt.Sprint(checkpoint.stage), string(reorgMeta["stage"]))
 			delete(reorgMeta, "stage")
+			if checkpoint.beforeBackfill {
+				// A legacy MODIFY COLUMN sub-job can inherit fast reorg from an
+				// ADD INDEX in the same ALTER. Before its first reorg step, it has
+				// not yet selected transactional backfill or created a checkpoint.
+				reorgMeta["is_fast_reorg"] = json.RawMessage("true")
+				delete(reorgMeta, "reorg_tp")
+			}
 			var err error
 			jobMeta["reorg_meta"], err = json.Marshal(reorgMeta)
 			require.NoError(t, err)
@@ -1980,10 +1989,16 @@ func TestModifyColumnResumeLegacyReorgStageAfterOwnerChange(t *testing.T) {
 			var legacyJob model.Job
 			require.NoError(t, json.Unmarshal(encoded, &legacyJob))
 			require.Equal(t, model.ReorgStageNone, legacyJob.ReorgMeta.Stage)
-			require.NotZero(t, legacyJob.SnapshotVer)
 			element, _, _, _, err := ddl.NewReorgHandlerForTest(admin.Session()).GetDDLReorgHandle(&legacyJob)
-			require.NoError(t, err)
-			require.Equal(t, checkpoint.elementKey, element.TypeKey)
+			if checkpoint.beforeBackfill {
+				require.Zero(t, legacyJob.SnapshotVer)
+				require.Equal(t, model.ReorgTypeNone, legacyJob.ReorgMeta.ReorgTp)
+				require.True(t, meta.ErrDDLReorgElementNotExist.Equal(err))
+			} else {
+				require.NotZero(t, legacyJob.SnapshotVer)
+				require.NoError(t, err)
+				require.Equal(t, checkpoint.elementKey, element.TypeKey)
+			}
 			admin.MustExec("update mysql.tidb_ddl_job set job_meta = ? where job_id = ?", string(encoded), jobID)
 
 			close(handoff)
