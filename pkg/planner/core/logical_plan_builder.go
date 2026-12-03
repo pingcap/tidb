@@ -5292,10 +5292,13 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 			if !b.ctx.GetSessionVars().StmtCtx.UseDynamicPruneMode {
 				b.optFlag = b.optFlag | rule.FlagPartitionProcessor
 			} else {
-				h := domain.GetDomain(b.ctx).StatsHandle()
-				tblStats := h.GetPhysicalTableStats(tableInfo.ID, tableInfo)
+				// A session without a domain, such as a cross keyspace session, has no stats cache. Static
+				// pruning cannot give it better stats, so it keeps dynamic pruning.
+				globalStatsReady := true
+				if do := domain.GetDomain(b.ctx); do != nil {
+					globalStatsReady = do.StatsHandle().GetPhysicalTableStats(tableInfo.ID, tableInfo).IsAnalyzed()
+				}
 				isDynamicEnabled := b.ctx.GetSessionVars().IsDynamicPartitionPruneEnabled()
-				globalStatsReady := tblStats.IsAnalyzed()
 				skipMissingPartition := b.ctx.GetSessionVars().SkipMissingPartitionStats
 				// If we already enabled the tidb_skip_missing_partition_stats, the global stats can be treated as exist.
 				allowDynamicWithoutStats := fixcontrol.GetBoolWithDefault(b.ctx.GetSessionVars().GetOptimizerFixControlMap(), fixcontrol.Fix44262, skipMissingPartition)

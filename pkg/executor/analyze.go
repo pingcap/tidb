@@ -113,6 +113,11 @@ func runningUnderGoTest() bool {
 // tasks will capture base count / modify_count from mysql.stats_meta. Without this, a stale
 // pre-analyze delta can be applied later and double count rows or modifications.
 func flushStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, plan *core.Analyze) error {
+	if sctx.GetPlanCtx().IsCrossKS() {
+		// On next-gen, a DXF service node runs ANALYZE for tables of other keyspaces. It cannot broadcast
+		// to the TiDB servers that hold their deltas, so the flush must happen before ANALYZE starts.
+		return nil
+	}
 	return flushStatsDelta(ctx, sctx, collectStatsDeltaFlushObjectsForAnalyze(plan))
 }
 
