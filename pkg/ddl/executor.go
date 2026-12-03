@@ -6788,9 +6788,17 @@ func (e *executor) LockTables(ctx sessionctx.Context, stmt *ast.LockTablesStmt) 
 	// AddTableLock here is avoiding this job was executed successfully but the session was killed before return.
 	ctx.AddTableLock(lockTables)
 	err := e.doDDLJob2(ctx, job, args)
+	// TODO(expxiaoli): Generalize LOCK TABLES rollback via convertJob2RollbackJob
+	// and reconcile session locks with the persisted result. Other errors may follow
+	// partial execution, so retain provisional session locks for cleanup for now.
 	if err == nil {
 		ctx.ReleaseTableLocks(unlockTables)
 		ctx.AddTableLock(lockTables)
+	} else if infoschema.ErrSchemaInReadOnlyMode.Equal(err) {
+		// The owner rejects read-only schemas before changing any persisted locks.
+		// Remove provisional locks and restore the previous session lock types.
+		ctx.ReleaseTableLocks(lockTables)
+		ctx.AddTableLock(unlockTables)
 	}
 	return errors.Trace(err)
 }
@@ -8350,8 +8358,10 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 	setDDLJobQuery(ctx, job)
 	// A job can wait behind a read-only transition after its SQL passed
 	// preprocessing. Persist the submitter's bypass decision for the owner.
+	// RefreshMeta must publish restored metadata even for a read-only database.
 	job.CheckSchemaReadOnly = job.Type != model.ActionModifySchemaReadOnly &&
 		job.Type != model.ActionCreateSchema && job.Type != model.ActionUpdateTiFlashReplicaStatus &&
+		job.Type != model.ActionRefreshMeta &&
 		job.Type != model.ActionUnlockTable &&
 		!privilege.HasExplicitReplicaWriterAdmin(ctx)
 	if job.CheckSchemaReadOnly {

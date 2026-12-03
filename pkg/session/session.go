@@ -2125,6 +2125,9 @@ func (s *session) ParseWithParams(ctx context.Context, sql string, args ...any) 
 // we need to be able to ROLLBACK in any arbitrary order
 // in order to release the locks.
 func (s *session) GetAdvisoryLock(lockName string, timeout int64) error {
+	if s.advisoryLocks == nil {
+		s.advisoryLocks = make(map[string]*advisoryLock)
+	}
 	if lock, ok := s.advisoryLocks[lockName]; ok {
 		lock.IncrReferences()
 		return nil
