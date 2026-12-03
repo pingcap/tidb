@@ -43,8 +43,7 @@ type greedyJoinResult struct {
 //
 // cumulative join cost = CumCount(lhs) + CumCount(rhs) + RowCount(join)
 //
-//	For base node, its CumCount equals to the sum of the count of its subtree.
-//	See baseNodeCumCost for more details.
+//	For a leaf of the join group, CumCount is the sum of its subtree's estimated row counts.
 //
 // TODO: this formula can be changed to real physical cost in future.
 //

@@ -16,6 +16,7 @@ go_library(
         "//pkg/planner/core/base",
         "//pkg/planner/core/operator/logicalop",
         "//pkg/planner/util",
+        "//pkg/sessionctx/stmtctx",
         "//pkg/util/hint",
         "//pkg/util/intest",
         "//pkg/util/intset",
@@ -37,6 +38,8 @@ go_test(
     flaky = True,
     deps = [
         "//pkg/planner/core/operator/logicalop",
+        "//pkg/planner/property",
+        "//pkg/sessionctx/stmtctx",
         "//pkg/util/intset",
         "//pkg/util/mock",
         "@com_github_bits_and_blooms_bitset//:bitset",

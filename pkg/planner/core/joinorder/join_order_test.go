@@ -18,6 +18,8 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
+	"github.com/pingcap/tidb/pkg/planner/property"
+	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -78,4 +80,43 @@ func TestCloneNodesForGreedyStartIsolation(t *testing.T) {
 	cloned[0].p = logicalop.LogicalTableDual{RowCount: 1}.Init(ctx, 0)
 	require.Nil(t, original[0].p)
 	require.NotNil(t, cloned[0].p)
+}
+
+func TestArmGreedyOutputRowsRound(t *testing.T) {
+	ctx := mock.NewContext()
+
+	leaf := func(rows float64) *Node {
+		p := logicalop.LogicalTableDual{}.Init(ctx, 0)
+		p.SetStats(&property.StatsInfo{RowCount: rows})
+		return &Node{p: p, cumCost: LegacyLeafCost(p)}
+	}
+	input := logicalop.LogicalTableDual{}.Init(ctx, 0)
+	input.SetStats(&property.StatsInfo{RowCount: 8_000_000})
+	agg := logicalop.LogicalAggregation{}.Init(ctx, 0)
+	agg.SetChildren(input)
+	agg.SetStats(&property.StatsInfo{RowCount: 10})
+	require.Equal(t, 8_000_010.0, LegacyLeafCost(agg))
+	require.Equal(t, 10.0, outputRowsLeafCost(agg))
+	inflated := &Node{p: agg, cumCost: LegacyLeafCost(agg)}
+
+	vars := ctx.GetSessionVars()
+	sc := vars.StmtCtx
+	check := func(nodes []*Node, enabled bool, want stmtctx.AlternativeRoundState) {
+		t.Helper()
+		vars.EnableAlternativeLogicalPlans = enabled
+		sc.ResetAlternativeLogicalPlanSignals()
+		armGreedyOutputRowsRound(ctx, nodes)
+		require.Equal(t, want, sc.AlternativeLogicalPlanGreedyOutputRows)
+	}
+	// Base relations cost the same either way.
+	check([]*Node{leaf(1), leaf(2), leaf(3)}, true, stmtctx.AlternativeRoundNone)
+	// Two inputs only commute, which the physical optimizer covers.
+	check([]*Node{inflated, leaf(2)}, true, stmtctx.AlternativeRoundNone)
+	check([]*Node{leaf(1), inflated, leaf(3)}, false, stmtctx.AlternativeRoundNone)
+	check([]*Node{leaf(1), inflated, leaf(3)}, true, stmtctx.AlternativeRoundEligible)
+
+	// The round's own build leaves it active.
+	sc.AlternativeLogicalPlanGreedyOutputRows = stmtctx.AlternativeRoundActive
+	sc.MarkAlternativeLogicalPlanGreedyOutputRows()
+	require.Equal(t, stmtctx.AlternativeRoundActive, sc.AlternativeLogicalPlanGreedyOutputRows)
 }
