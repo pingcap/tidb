@@ -202,6 +202,87 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	require.Equal(t, "t", tableName)
 	require.Equal(t, int64(4), modifyCount)
 	require.Equal(t, int64(8), count)
+<<<<<<< HEAD
+=======
+	require.NoError(t, rows.Close())
+
+	// Extra. check the plan replayer file not exists
+	resp2, err := client.FetchStatus(filepath.Join("/plan_replayer/dump/", filename+"a"))
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, resp2.Body.Close())
+	}()
+	body, err = io.ReadAll(resp2.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(body), "can't find dump file")
+}
+
+func TestPlanReplayerLoadWithSemicolonInColumnComment(t *testing.T) {
+	origin := config.GetGlobalConfig().TempDir
+	defer func() {
+		config.GetGlobalConfig().TempDir = origin
+	}()
+	config.GetGlobalConfig().TempDir = t.TempDir()
+	store := testkit.CreateMockStore(t)
+	dom, err := session.GetDomain(store)
+	require.NoError(t, err)
+	server, client := prepareServerAndClientForTest(t, store, dom)
+	defer server.Close()
+
+	db, err := sql.Open("mysql", client.GetDSN())
+	require.NoError(t, err, "Error connecting")
+	defer func() {
+		err := db.Close()
+		require.NoError(t, err)
+	}()
+	tk := testkit.NewDBTestKit(t, db)
+	tk.MustExec("create database planReplayerSemicolon")
+	tk.MustExec("use planReplayerSemicolon")
+	tk.MustExec("create table t(k1 int, k2 int comment 'xx;xxx')")
+	tk.MustExec("analyze table t")
+	rows := tk.MustQuery("plan replayer dump explain select * from t")
+	filename := requirePlanReplayerFileTokenFromRows(t, rows)
+
+	resp, err := client.FetchStatus(filepath.Join("/plan_replayer/dump/", filename))
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, resp.Body.Close())
+	}()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	path := t.TempDir()
+	path = filepath.Join(path, "plan_replayer.zip")
+	fp, err := os.Create(path)
+	require.NoError(t, err)
+	require.NotNil(t, fp)
+	defer func() {
+		require.NoError(t, fp.Close())
+		require.NoError(t, os.Remove(path))
+	}()
+	_, err = io.Copy(fp, bytes.NewReader(body))
+	require.NoError(t, err)
+	require.NoError(t, fp.Sync())
+
+	db2, err := sql.Open("mysql", client.GetDSN(func(config *mysql.Config) {
+		config.AllowAllFiles = true
+	}))
+	require.NoError(t, err, "Error connecting")
+	defer func() {
+		err := db2.Close()
+		require.NoError(t, err)
+	}()
+	tk2 := testkit.NewDBTestKit(t, db2)
+	tk2.MustExec("use planReplayerSemicolon")
+	tk2.MustExec(`SET FOREIGN_KEY_CHECKS = 0;`)
+	tk2.MustExec("drop table planReplayerSemicolon.t")
+	tk2.MustExec(`SET FOREIGN_KEY_CHECKS = 1;`)
+	tk2.MustExec(fmt.Sprintf(`plan replayer load "%s"`, path))
+	tk2.MustExec("use planReplayerSemicolon")
+	rows = tk2.MustQuery("show create table t")
+	require.True(t, rows.Next(), "unexpected data")
+	require.NoError(t, rows.Close())
+>>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
 }
 
 // prepareData4PlanReplayer trigger tidb to dump 2 plan replayer files,
@@ -246,7 +327,8 @@ func prepareData4PlanReplayer(t *testing.T, client *testserverclient.TestServerC
 	require.Equal(t, filename, filename2)
 
 	tk.MustExec("plan replayer capture 'e5796985ccafe2f71126ed6c0ac939ffa015a8c0744a24b7aee6d587103fd2f7' '*'")
-	tk.MustQuery("select * from t")
+	rows = tk.MustQuery("select * from t")
+	require.NoError(t, rows.Close())
 	task := replayerHandle.DrainTask()
 	require.NotNil(t, task)
 	worker := replayerHandle.GetWorker()
@@ -453,6 +535,7 @@ func TestIssue43192(t *testing.T) {
 	err = rows.Scan(&count)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count)
+	require.NoError(t, rows.Close())
 }
 
 func prepareData4Issue43192(t *testing.T, client *testserverclient.TestServerClient, dom *domain.Domain) string {
@@ -719,6 +802,18 @@ JOIN test_table t2 ON t1.id = t2.id;
 	err = rows.Scan(&count)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count)
+<<<<<<< HEAD
+=======
+	require.NoError(t, rows.Close())
+	rows = tk.MustQuery("select count(*) from mysql.bind_info")
+	require.True(t, rows.Next(), "unexpected data")
+	err = rows.Scan(&count)
+	require.NoError(t, err)
+	// because we truncated bind_info before loading, so it is without builtin_pseudo_sql_for_bind_lock.
+	// It is only for test.test_table.
+	require.Equal(t, int64(1), count)
+	require.NoError(t, rows.Close())
+>>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
 }
 
 func forEachFileInZipBytes(t *testing.T, b []byte, fn func(file *zip.File)) {

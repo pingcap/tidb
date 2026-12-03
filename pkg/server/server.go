@@ -733,6 +733,9 @@ func (s *Server) onConn(conn *clientConn) {
 	}
 	defer conn.decreaseUserConnectionCount()
 
+	// The handshake is complete. Start observing disconnects before publishing
+	// the connection, so KILL and shutdown cannot race with reader startup.
+	conn.pkt.StartReadLoop()
 	if !s.registerConn(conn) {
 		return
 	}
@@ -970,9 +973,7 @@ func (s *Server) Kill(connectionID uint64, query bool, maxExecutionTime bool, ru
 			if err := conn.bufReadConn.SetWriteDeadline(time.Now()); err != nil {
 				logutil.BgLogger().Warn("error setting write deadline for kill.", zap.Error(err))
 			}
-			if err := conn.bufReadConn.SetReadDeadline(time.Now()); err != nil {
-				logutil.BgLogger().Warn("error setting read deadline for kill.", zap.Error(err))
-			}
+			conn.bufReadConn.AbortReads()
 		}
 	}
 	killQuery(conn, maxExecutionTime, runaway)
@@ -1023,11 +1024,6 @@ func (s *Server) KillAllConnections() {
 		conn.setStatus(connStatusShutdown)
 		if err := conn.closeWithoutLock(); err != nil {
 			terror.Log(err)
-		}
-		if conn.bufReadConn != nil {
-			if err := conn.bufReadConn.SetReadDeadline(time.Now()); err != nil {
-				logutil.BgLogger().Warn("error setting read deadline for kill.", zap.Error(err))
-			}
 		}
 		killQuery(conn, false, false)
 	}
