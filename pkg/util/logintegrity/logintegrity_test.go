@@ -20,8 +20,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -341,81 +343,103 @@ func TestWriterTruncatesPartialManifestRecord(t *testing.T) {
 	require.NoError(t, verifyChain(records))
 }
 
+// TestVerifyFile covers the rules that bind a file to the seals of the
+// manifest: the file a final seal names must match it exactly, the active file
+// must start with what its last checkpoint covers, and a file that continues
+// that checkpoint is covered while its rotation is under way. Anything else is
+// not covered, and a change to a sealed file is an error.
 func TestVerifyFile(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "tidb-audit.log")
-	require.NoError(t, os.WriteFile(logPath, []byte("hello world"), 0o600))
-
 	manifest := filepath.Join(dir, "log-integrity", "tidb-audit.log.manifest")
-	now := time.Date(2026, 11, 11, 8, 0, 0, 0, time.UTC)
-	clock := now
-	out := &memoryOutput{}
+	out := &lumberjack.Logger{Filename: logPath, MaxSize: 1024}
 	w, err := NewWriter(Config{
-		LogPath:      filepath.Join(t.TempDir(), "tidb-audit.log"),
+		LogPath:      logPath,
 		ManifestPath: manifest,
 		Output:       out,
 		Rotate:       out.Rotate,
 		Signer:       testSigner(),
-		Now:          func() time.Time { return clock },
 	})
 	require.NoError(t, err)
-	_, err = w.Write([]byte("hello"))
+	t.Cleanup(func() { _ = out.Close() })
+	rotatedContent := []byte("rotated\nrecord")
+	_, err = w.Write(rotatedContent)
 	require.NoError(t, err)
+	require.NoError(t, w.Rotate())
+	_, err = w.Write([]byte("active"))
+	require.NoError(t, err)
+	// No Close: like a server that runs on, the active file ends after its
+	// last checkpoint.
 	require.NoError(t, w.Checkpoint(ReasonTimer))
-	clock = now.Add(time.Second)
-	_, err = w.Write([]byte(" world"))
-	require.NoError(t, err)
-	require.NoError(t, w.Close())
 
 	records, err := ReadManifest(manifest)
 	require.NoError(t, err)
+	require.NoError(t, VerifyManifest(records, testSigner()))
 	require.Len(t, records, 2)
-	signer := testSigner()
-	require.NoError(t, VerifyManifest(records, signer))
+	rotated := filepath.Join(dir, records[0].File)
+	require.Equal(t, ReasonRotate, records[0].Reason)
+	other := filepath.Join(dir, "tidb-audit-2000-01-01T00-00-00.000.log")
 
-	// The active file uses the newest seal, which covers the whole file.
-	res, err := VerifyFile(logPath, records, signer, FileVerifyOptions{StartTime: now.Add(-time.Second)})
-	require.NoError(t, err)
-	require.True(t, res.Verified)
-	require.Equal(t, uint64(2), res.Seq)
-	require.Equal(t, int64(11), res.SealedSize)
+	const (
+		errMismatch = "digest mismatch"
+		errAppended = "content was appended after the file was sealed"
+		errRemoved  = "bytes were removed after the seal was written"
+	)
+	for _, tt := range []struct {
+		name     string
+		path     string
+		data     []byte
+		verified bool
+		err      string
+	}{
+		{"the rotated file as sealed", rotated, rotatedContent, true, ""},
+		{"a byte changed in the rotated file", rotated,
+			[]byte("Rotated\nrecord"), false, errMismatch},
+		{"a record appended to the rotated file", rotated,
+			append(append([]byte{}, rotatedContent...), '\n'), false, errAppended},
+		{"the rotated file cut short", rotated, rotatedContent[:8], false, errRemoved},
+		{"the active file at its checkpoint", logPath, []byte("active"), true, ""},
+		{"the active file past its checkpoint", logPath,
+			[]byte("active and more"), true, ""},
+		{"a byte changed in the active file", logPath, []byte("Xctive"), false, errMismatch},
+		{"the active file cut short", logPath, []byte("act"), false, errRemoved},
+		{"the file a rotation just moved aside", other,
+			[]byte("active and more"), true, ""},
+		{"a copy of the rotated file under another name", other, rotatedContent, false, ""},
+		{"a file that continues no seal", other, []byte("forged"), false, ""},
+		{"another file shorter than the last seal", other, []byte("act"), false, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.path == other {
+				require.NoError(t, os.WriteFile(tt.path, tt.data, 0o600))
+				defer os.Remove(tt.path)
+			} else {
+				original, err := os.ReadFile(tt.path)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(tt.path, tt.data, 0o600))
+				defer func() { require.NoError(t, os.WriteFile(tt.path, original, 0o600)) }()
+			}
+			verified, err := VerifyFile(tt.path, records)
+			if tt.err == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.err)
+			}
+			require.Equal(t, tt.verified, verified)
+		})
+	}
 
-	// A rotation time before the second seal selects the first seal; only the
-	// sealed prefix is checked. A file that is fully covered by a later seal is
-	// still verified against that seal, so use a shorter file here.
-	prefixPath := filepath.Join(t.TempDir(), "tidb-audit.log")
-	require.NoError(t, os.WriteFile(prefixPath, []byte("hello"), 0o600))
-	res, err = VerifyFile(prefixPath, records, signer, FileVerifyOptions{RotateTime: now.Add(500 * time.Millisecond)})
-	require.NoError(t, err)
-	require.True(t, res.Verified)
-	require.Equal(t, uint64(1), res.Seq)
-	require.Equal(t, int64(5), res.SealedSize)
-	require.Equal(t, int64(5), res.FileSize)
+	// The chain is checked before any file.
+	broken := append([]Record{}, records...)
+	broken[1].PrevMAC = "broken"
+	_, err = VerifyFile(rotated, broken)
+	require.ErrorContains(t, err, "prev_mac")
 
-	// No seal exists before the first record, so the window is still reported.
-	// Use a file name that no seal names, otherwise identity matching would
-	// verify it regardless of the window.
-	unnamedPath := filepath.Join(t.TempDir(), "other.log")
-	require.NoError(t, os.WriteFile(unnamedPath, []byte("HELLO"), 0o600))
-	res, err = VerifyFile(unnamedPath, records, signer, FileVerifyOptions{RotateTime: now.Add(-time.Second)})
-	require.NoError(t, err)
-	require.False(t, res.Verified)
-	require.Equal(t, 0, res.WindowRecords)
-	require.Zero(t, res.Seq)
-
-	// Tampering with sealed bytes is detected, and the selected seal is still
-	// reported so callers can describe what they expected.
-	require.NoError(t, os.WriteFile(logPath, []byte("HELLO world"), 0o600))
-	res, err = VerifyFile(logPath, records, signer, FileVerifyOptions{StartTime: now.Add(-time.Second)})
-	require.ErrorContains(t, err, "digest mismatch", "the error must name the failure for operators")
-	require.Equal(t, 2, res.WindowRecords)
-	require.Equal(t, uint64(2), res.Seq)
-	require.Equal(t, int64(11), res.SealedSize)
-	require.Equal(t, now.Add(time.Second).Format(time.RFC3339Nano), res.SealedAt)
-
-	records[1].MAC = records[0].MAC
-	require.ErrorContains(t, VerifyManifest(records, signer), "record 2: mac mismatch",
-		"the error must identify the tampered record and the reason")
+	// VerifyFile trusts the MACs; VerifyManifest is what checks them, and
+	// names the record and the reason.
+	tampered := append([]Record{}, records...)
+	tampered[1].MAC = tampered[0].MAC
+	require.ErrorContains(t, VerifyManifest(tampered, testSigner()), "record 2: mac mismatch")
 }
 
 func TestVerifyChainRejectsReorder(t *testing.T) {
@@ -456,64 +480,85 @@ func recordMatchesAny(rec Record, files []string) bool {
 	return false
 }
 
+// TestManifestCompaction: compaction follows file names. Four rotations leave
+// four sealed files. The two oldest are then removed the way the retention
+// policy removes them, and the compaction at the next rotation drops exactly
+// their seals. The number of files plays no part any more, so a file that
+// disappears for another reason loses its seals at the next compaction too;
+// until then a reader reports it as missing.
 func TestManifestCompaction(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "tidb-audit.log")
 	manifest := filepath.Join(dir, "log-integrity", "tidb-audit.log.manifest")
+	out := &lumberjack.Logger{Filename: logPath, MaxSize: 1024}
 	base := time.Date(2026, 11, 11, 8, 0, 0, 0, time.UTC)
-	// Two log files are retained, so at most two file groups may stay in the
-	// manifest. Compaction is driven by how many files exist, not by time.
-	for _, name := range []string{
-		"tidb-audit-2026-11-11T06-00-00.000.log",
-		"tidb-audit-2026-11-11T07-00-00.000.log",
-	} {
-		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600))
-	}
-
-	out := &memoryOutput{}
 	clock := base
-	w, err := NewWriter(Config{
+	cfg := Config{
 		LogPath:      logPath,
 		ManifestPath: manifest,
 		Output:       out,
 		Rotate:       out.Rotate,
 		Signer:       testSigner(),
 		Now:          func() time.Time { return clock },
-	})
+	}
+	w, err := NewWriter(cfg)
 	require.NoError(t, err)
-	for i := 0; i < 4; i++ {
-		_, err = w.Write([]byte("abcd"))
+	rotate := func() {
+		_, err := w.Write([]byte("abcd"))
 		require.NoError(t, err)
 		require.NoError(t, w.Rotate())
 		clock = clock.Add(30 * time.Minute)
+		// lumberjack names backups to the millisecond.
+		time.Sleep(2 * time.Millisecond)
+	}
+	for range 4 {
+		rotate()
 	}
 
 	records, err := ReadManifest(manifest)
 	require.NoError(t, err)
 	require.NoError(t, VerifyManifest(records, testSigner()))
-	require.Len(t, records, 2, "only the newest file groups should be kept")
-	require.Equal(t, uint64(3), records[0].Seq)
-	require.Equal(t, uint64(4), records[1].Seq)
-	require.Equal(t, records[0].MAC, records[1].PrevMAC)
+	sealed := FinalSeals(records)
+	require.Len(t, sealed, 4, "every rotated file is named by its rotation seal")
+	names := slices.Sorted(maps.Keys(sealed))
+	for _, name := range names[:2] {
+		require.NoError(t, os.Remove(filepath.Join(dir, name)))
+	}
+
+	rotate()
+	records, err = ReadManifest(manifest)
+	require.NoError(t, err)
+	require.NoError(t, VerifyManifest(records, testSigner()))
+	// The two removed files are gone from the manifest, the other three,
+	// the one rotated last included, keep their seals.
+	sealed = FinalSeals(records)
+	require.Len(t, sealed, 3, "only the seals of the files that were removed are dropped")
+	for _, name := range names[:2] {
+		require.NotContains(t, sealed, name)
+	}
+	for _, name := range names[2:] {
+		require.Contains(t, sealed, name)
+	}
+	for _, rec := range records {
+		require.GreaterOrEqual(t, rec.Seq, uint64(3), "no seal of a retained file is dropped")
+	}
+	require.NoError(t, verifyChain(records))
 	require.NoError(t, w.Close())
 }
 
-// TestCompactionKeepsCrashFile checks that compaction keeps the seal of a file
-// that a crash left with an unsealed tail.
+// TestCompactionKeepsCrashFile: a crash left a file with an unsealed tail.
 //
 //	t1: the process writes "sealed-prefix" to tidb-audit.log and a timer
 //	    checkpoint seals those 13 bytes as seq 1. It then writes "-crash-tail"
 //	    and dies before the next checkpoint and before Close.
-//	t2: at restart the old file is rotated aside as
-//	    tidb-audit-2026-11-11T08-02-00.000.log (21 bytes); its mtime is set to
-//	    one minute after the seal, so it looks newer than seq 1.
-//	t3: the new process writes "new-process-log" to a fresh tidb-audit.log,
-//	    seals and rotates it at t1+1h, then closes. Compaction now runs: the two
-//	    retained files are the crash file and the active file, so seq 1 (crash
-//	    file) and the new seals must both survive.
-//	t4: verifying the crash file selects seq 1 by file name, accepts the sealed
-//	    13-byte prefix and treats the 8-byte crash tail as unverified content
-//	    rather than tampering.
+//	t2: at restart the new writer rotates that file aside. Seq 1 matches a
+//	    prefix of it, so the 8 tail bytes are sealed as found: seq 2 is an
+//	    adoption seal that names the file.
+//	t3: the new process writes "new-process-log", seals and rotates it, then
+//	    closes. Compaction keeps both groups: both files exist.
+//	t4: verifying the crash file uses the adoption seal by name and covers all
+//	    21 bytes. UnsealedBytes tells the 8 bytes that no seal protected while
+//	    they were written.
 func TestCompactionKeepsCrashFile(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "tidb-audit.log")
@@ -522,7 +567,7 @@ func TestCompactionKeepsCrashFile(t *testing.T) {
 
 	sealed := []byte("sealed-prefix")
 	tail := []byte("-crash-tail")
-	out := &memoryOutput{}
+	out := &lumberjack.Logger{Filename: logPath, MaxSize: 1024}
 	w, err := NewWriter(Config{
 		LogPath:      logPath,
 		ManifestPath: manifest,
@@ -534,43 +579,439 @@ func TestCompactionKeepsCrashFile(t *testing.T) {
 	_, err = w.Write(sealed)
 	require.NoError(t, err)
 	require.NoError(t, w.Checkpoint(ReasonTimer))
-	// Simulate the process exiting without a final seal: no Close call.
+	// Simulate the process exiting without a final seal: no Close call, and
+	// the tail written after the last checkpoint stays in the file.
+	require.NoError(t, out.Close())
+	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	require.NoError(t, err)
+	_, err = f.Write(tail)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
 
-	backup := filepath.Join(dir, "tidb-audit-2026-11-11T08-02-00.000.log")
-	require.NoError(t, os.WriteFile(backup, append(append([]byte{}, sealed...), tail...), 0o600))
-	// The crash tail makes the file newer than its last seal.
-	crashTime := base.Add(time.Minute)
-	require.NoError(t, os.Chtimes(backup, crashTime, crashTime))
-	// Startup rotates a non-empty file, so a new active file exists too.
-	require.NoError(t, os.WriteFile(logPath, nil, 0o600))
-
+	var adopted []int64
+	out2 := &lumberjack.Logger{Filename: logPath, MaxSize: 1024}
 	w, err = NewWriter(Config{
 		LogPath:      logPath,
 		ManifestPath: manifest,
-		Output:       out,
-		Rotate:       out.Rotate,
+		Output:       out2,
+		Rotate:       out2.Rotate,
 		Signer:       testSigner(),
 		Now:          func() time.Time { return base.Add(time.Hour) },
+		OnAdopt:      func(_ string, unsealed int64) { adopted = append(adopted, unsealed) },
 	})
 	require.NoError(t, err)
 	_, err = w.Write([]byte("new-process-log"))
 	require.NoError(t, err)
+	// lumberjack names backups to the millisecond: keep this rotation apart
+	// from the one at startup.
+	time.Sleep(2 * time.Millisecond)
 	require.NoError(t, w.Rotate())
 	require.NoError(t, w.Close())
 
 	records, err := ReadManifest(manifest)
 	require.NoError(t, err)
 	require.NoError(t, VerifyManifest(records, testSigner()))
-	require.Equal(t, uint64(1), records[0].Seq, "the crash file's seal must be retained")
+	require.Equal(t, []int64{int64(len(tail))}, adopted)
+	require.Len(t, records, 3)
+	require.Equal(t, uint64(1), records[0].Seq, "the crash file's first seal is retained")
+	require.Equal(t, ReasonAdopt, records[1].Reason)
+	crashFile := filepath.Join(dir, records[1].File)
+	require.NotEqual(t, logPath, crashFile, "the adoption seal names the file, not the active one")
+	content, err := os.ReadFile(crashFile)
+	require.NoError(t, err)
+	require.Equal(t, append(append([]byte{}, sealed...), tail...), content)
+	require.Equal(t, records[0].FileID, records[1].FileID, "the adoption seal continues the file's group")
 
-	// The unsealed tail does not invalidate the sealed prefix.
-	res, err := VerifyFile(backup, records, testSigner(), FileVerifyOptions{
-		StartTime:  base.Add(-time.Second),
-		RotateTime: base.Add(2 * time.Minute),
+	verified, err := VerifyFile(crashFile, records)
+	require.NoError(t, err)
+	require.True(t, verified)
+	require.Equal(t, int64(len(tail)), UnsealedBytes(records, records[1]))
+}
+
+// adoptStage writes content to the active file with a first writer and leaves
+// the directory in the state of a stop: sealed or not, as the caller decides.
+type adoptStage struct {
+	dir      string
+	logPath  string
+	manifest string
+	out      *lumberjack.Logger
+}
+
+func newAdoptStage(t *testing.T) *adoptStage {
+	t.Helper()
+	dir := t.TempDir()
+	stage := &adoptStage{
+		dir:      dir,
+		logPath:  filepath.Join(dir, "tidb-audit.log"),
+		manifest: filepath.Join(dir, "log-integrity", "tidb-audit.log.manifest"),
+		out:      &lumberjack.Logger{Filename: filepath.Join(dir, "tidb-audit.log"), MaxSize: 1024},
+	}
+	return stage
+}
+
+func (s *adoptStage) writer(t *testing.T, extra Config) *Writer {
+	t.Helper()
+	cfg := Config{
+		LogPath:      s.logPath,
+		ManifestPath: s.manifest,
+		Output:       s.out,
+		Rotate:       s.out.Rotate,
+		Signer:       testSigner(),
+	}
+	if extra.OnAdopt != nil {
+		cfg.OnAdopt = extra.OnAdopt
+	}
+	if extra.OnError != nil {
+		cfg.OnError = extra.OnError
+	}
+	if extra.Signer != nil {
+		cfg.Signer = extra.Signer
+	}
+	w, err := NewWriter(cfg)
+	require.NoError(t, err)
+	return w
+}
+
+// TestAdoptLeftovers covers what a writer does with the bytes a previous writer
+// left behind, for every state they can be in. The file the previous writer
+// left as the active one is where it left it: the next writer rotates it aside.
+func TestAdoptLeftovers(t *testing.T) {
+	tests := []struct {
+		name string
+		// prepare writes with the first writer and leaves it without Close.
+		prepare func(t *testing.T, s *adoptStage, w *Writer)
+		// tamper changes the active file after the first writer is gone.
+		tamper      func(t *testing.T, path string)
+		wantReas    []Reason
+		wantAdopted []int64
+		wantError   string
+	}{
+		{
+			name: "clean stop: the close seal already covers the file",
+			prepare: func(t *testing.T, _ *adoptStage, w *Writer) {
+				_, err := w.Write([]byte("clean"))
+				require.NoError(t, err)
+				require.NoError(t, w.Close())
+			},
+			wantReas: []Reason{ReasonClose, ReasonRotate},
+		},
+		{
+			name: "crash between a checkpoint and the next seal",
+			prepare: func(t *testing.T, _ *adoptStage, w *Writer) {
+				_, err := w.Write([]byte("sealed"))
+				require.NoError(t, err)
+				require.NoError(t, w.Checkpoint(ReasonTimer))
+				_, err = w.Write([]byte("-tail"))
+				require.NoError(t, err)
+			},
+			wantReas:    []Reason{ReasonTimer, ReasonAdopt},
+			wantAdopted: []int64{5},
+		},
+		{
+			name: "no seal at all, written before the first checkpoint",
+			prepare: func(t *testing.T, _ *adoptStage, w *Writer) {
+				_, err := w.Write([]byte("fresh"))
+				require.NoError(t, err)
+			},
+			wantReas:    []Reason{ReasonAdopt},
+			wantAdopted: []int64{5},
+		},
+		{
+			name: "cut shorter than its seal",
+			prepare: func(t *testing.T, _ *adoptStage, w *Writer) {
+				_, err := w.Write([]byte("sealed"))
+				require.NoError(t, err)
+				require.NoError(t, w.Checkpoint(ReasonTimer))
+			},
+			tamper: func(t *testing.T, path string) {
+				require.NoError(t, os.WriteFile(path, []byte("sea"), 0o600))
+			},
+			wantReas:  []Reason{ReasonTimer},
+			wantError: "does not match its last seal",
+		},
+		{
+			name: "changed where the seal should match",
+			prepare: func(t *testing.T, _ *adoptStage, w *Writer) {
+				_, err := w.Write([]byte("sealed"))
+				require.NoError(t, err)
+				require.NoError(t, w.Checkpoint(ReasonTimer))
+			},
+			tamper: func(t *testing.T, path string) {
+				require.NoError(t, os.WriteFile(path, []byte("xealed"), 0o600))
+			},
+			wantReas:  []Reason{ReasonTimer},
+			wantError: "does not match its last seal",
+		},
+		{
+			name: "longer, but changed inside the sealed part",
+			prepare: func(t *testing.T, _ *adoptStage, w *Writer) {
+				_, err := w.Write([]byte("sealed"))
+				require.NoError(t, err)
+				require.NoError(t, w.Checkpoint(ReasonTimer))
+			},
+			tamper: func(t *testing.T, path string) {
+				require.NoError(t, os.WriteFile(path, []byte("xealed-tail"), 0o600))
+			},
+			wantReas:  []Reason{ReasonTimer},
+			wantError: "does not match its last seal",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newAdoptStage(t)
+			first := s.writer(t, Config{})
+			tt.prepare(t, s, first)
+			require.NoError(t, s.out.Close())
+			if tt.tamper != nil {
+				tt.tamper(t, s.logPath)
+			}
+			before, err := ReadManifest(s.manifest)
+			require.NoError(t, err)
+
+			// The next writer rotates the file aside and judges it by what
+			// the previous writer sealed.
+			var adopted []int64
+			var reported []string
+			s.out = &lumberjack.Logger{Filename: s.logPath, MaxSize: 1024}
+			second := s.writer(t, Config{
+				OnAdopt: func(_ string, unsealed int64) { adopted = append(adopted, unsealed) },
+				OnError: func(err error) { reported = append(reported, err.Error()) },
+			})
+			require.NoError(t, second.Close())
+
+			records, err := ReadManifest(s.manifest)
+			require.NoError(t, err)
+			require.NoError(t, VerifyManifest(records, testSigner()))
+			var reasons []Reason
+			for _, rec := range records {
+				reasons = append(reasons, rec.Reason)
+			}
+			require.Equal(t, tt.wantReas, reasons)
+			require.Equal(t, tt.wantAdopted, adopted)
+			if tt.wantError == "" {
+				require.Empty(t, reported)
+			} else {
+				require.Len(t, reported, 1)
+				require.Contains(t, reported[0], tt.wantError)
+			}
+			final := FinalSeals(records)
+			if tt.wantError != "" {
+				// A file that contradicts its seals is left unsealed, so a reader rejects it.
+				require.Empty(t, final)
+				return
+			}
+			require.Len(t, final, 1, "only the leftover is sealed")
+			var name string
+			var seal Record
+			for name, seal = range final {
+			}
+			require.Equal(t, records[len(records)-1].Seq, seal.Seq)
+			if len(before) > 0 {
+				require.Equal(t, before[len(before)-1].FileID, seal.FileID)
+			}
+			rotated := filepath.Join(s.dir, name)
+			info, err := os.Stat(rotated)
+			require.NoError(t, err)
+			require.Equal(t, info.Size(), seal.Size)
+			verified, err := VerifyFile(rotated, records)
+			require.NoError(t, err)
+			require.True(t, verified)
+		})
+	}
+}
+
+// TestAdoptCrashBetweenRotationAndSeal: the process died after a file was
+// rotated but before its rotation seal was appended, and the next process wrote
+// a new active file that it never sealed either. The checkpoint seal at the end
+// of the manifest belongs to the rotated file, which the leftover does not
+// match; the writer must not take that for tampering with the leftover.
+func TestAdoptCrashBetweenRotationAndSeal(t *testing.T) {
+	s := newAdoptStage(t)
+	first := s.writer(t, Config{})
+	_, err := first.Write([]byte("file-one"))
+	require.NoError(t, err)
+	require.NoError(t, first.Checkpoint(ReasonTimer))
+	require.NoError(t, s.out.Close())
+	// The rotation happened, its seal did not, and a tail was written after the checkpoint.
+	firstName := "tidb-audit-2026-11-11T08-00-00.000.log"
+	firstPath := filepath.Join(s.dir, firstName)
+	require.NoError(t, os.Rename(s.logPath, firstPath))
+	f, err := os.OpenFile(firstPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	require.NoError(t, err)
+	_, err = f.Write([]byte("-tail"))
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	// The next process wrote a new active file and stopped before its first
+	// checkpoint. It is still the active file, so the writer that comes next
+	// rotates it aside.
+	require.NoError(t, os.WriteFile(s.logPath, []byte("file-two"), 0o600))
+
+	var adopted []string
+	var reported []string
+	s.out = &lumberjack.Logger{Filename: s.logPath, MaxSize: 1024}
+	second := s.writer(t, Config{
+		OnAdopt: func(file string, unsealed int64) { adopted = append(adopted, fmt.Sprintf("%s:%d", file, unsealed)) },
+		OnError: func(err error) { reported = append(reported, err.Error()) },
+	})
+	require.NoError(t, second.Close())
+	require.Empty(t, reported)
+
+	records, err := ReadManifest(s.manifest)
+	require.NoError(t, err)
+	require.NoError(t, VerifyManifest(records, testSigner()))
+	require.Len(t, records, 3)
+	require.Equal(t, []Reason{ReasonTimer, ReasonAdopt, ReasonAdopt}, []Reason{records[0].Reason, records[1].Reason, records[2].Reason})
+	require.Equal(t, firstName, records[1].File, "the rotated file is sealed under its own name")
+	require.Equal(t, records[0].FileID, records[1].FileID, "the rotated file keeps its group")
+	secondName := records[2].File
+	require.Equal(t, "file-two", string(mustReadFile(t, filepath.Join(s.dir, secondName))), "the file the previous process left as the active one")
+	require.NotEqual(t, records[1].FileID, records[2].FileID, "the never-sealed file gets a group of its own")
+	require.Equal(t, []string{firstName + ":5", secondName + ":8"}, adopted)
+	for path, size := range map[string]int64{firstPath: 13, filepath.Join(s.dir, secondName): 8} {
+		verified, err := VerifyFile(path, records)
+		require.NoError(t, err)
+		require.True(t, verified)
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, size, info.Size())
+	}
+}
+
+// TestAdoptLeavesUnknownFilesAlone: a rotated file that no seal covers and that
+// was not the active file is not sealed. Nothing shows that the product wrote
+// it, and sealing it would vouch for it. Neither is a copy of a sealed file:
+// the product writes a file once.
+func TestAdoptLeavesUnknownFilesAlone(t *testing.T) {
+	s := newAdoptStage(t)
+	planted := filepath.Join(s.dir, "tidb-audit-2026-01-01T00-00-00.000.log")
+	require.NoError(t, os.WriteFile(planted, []byte("planted"), 0o600))
+	first := s.writer(t, Config{})
+	_, err := first.Write([]byte("clean"))
+	require.NoError(t, err)
+	require.NoError(t, first.Close())
+	require.NoError(t, s.out.Close())
+	// A copy of the closed active file under another name: the same bytes as
+	// the file the next writer is about to rotate aside.
+	copyOfActive := filepath.Join(s.dir, "tidb-audit-2026-01-02T00-00-00.000.log")
+	require.NoError(t, os.WriteFile(copyOfActive, []byte("clean"), 0o600))
+	// A copy of that file once it is sealed by name.
+	copyOfRotated := filepath.Join(s.dir, "tidb-audit-2026-01-03T00-00-00.000.log")
+
+	s.out = &lumberjack.Logger{Filename: s.logPath, MaxSize: 1024}
+	second := s.writer(t, Config{})
+	require.NoError(t, second.Close())
+	records, err := ReadManifest(s.manifest)
+	require.NoError(t, err)
+	require.Equal(t, []Reason{ReasonClose, ReasonRotate}, []Reason{records[0].Reason, records[1].Reason})
+	final := FinalSeals(records)
+	require.Equal(t, 1, len(final), "only the file the first writer left is sealed")
+	var rotated string
+	for rotated = range final {
+	}
+	require.NotEqual(t, filepath.Base(planted), rotated)
+	require.NotEqual(t, filepath.Base(copyOfActive), rotated)
+	require.Equal(t, "clean", string(mustReadFile(t, filepath.Join(s.dir, rotated))))
+
+	require.NoError(t, os.WriteFile(copyOfRotated, []byte("clean"), 0o600))
+	third := s.writer(t, Config{})
+	require.NoError(t, third.Close())
+	records, err = ReadManifest(s.manifest)
+	require.NoError(t, err)
+	require.Len(t, records, 2, "a copy of a sealed rotated file is not sealed either")
+	require.Equal(t, []string{rotated}, slices.Sorted(maps.Keys(FinalSeals(records))))
+}
+
+// TestAdoptRetriedWhenSignerUnavailable: the signer may not be ready when the
+// writer starts, for example with the software backend before the key store is
+// installed. The leftover is then sealed before the next seal.
+func TestAdoptRetriedWhenSignerUnavailable(t *testing.T) {
+	s := newAdoptStage(t)
+	first := s.writer(t, Config{})
+	_, err := first.Write([]byte("sealed"))
+	require.NoError(t, err)
+	require.NoError(t, first.Checkpoint(ReasonTimer))
+	_, err = first.Write([]byte("-tail"))
+	require.NoError(t, err)
+	require.NoError(t, s.out.Close())
+
+	ready := false
+	signer := func(data []byte) ([]byte, uint32, error) {
+		if !ready {
+			return nil, 0, errors.New("signer not ready")
+		}
+		return testSigner()(data)
+	}
+	var reported []string
+	s.out = &lumberjack.Logger{Filename: s.logPath, MaxSize: 1024}
+	second := s.writer(t, Config{Signer: signer, OnError: func(err error) { reported = append(reported, err.Error()) }})
+	require.Len(t, reported, 1)
+	require.Contains(t, reported[0], "signer not ready")
+
+	ready = true
+	_, err = second.Write([]byte("new"))
+	require.NoError(t, err)
+	require.NoError(t, second.Checkpoint(ReasonTimer))
+	require.NoError(t, second.Close())
+
+	records, err := ReadManifest(s.manifest)
+	require.NoError(t, err)
+	require.NoError(t, VerifyManifest(records, signer))
+	require.Equal(t, []Reason{ReasonTimer, ReasonAdopt, ReasonTimer}, []Reason{records[0].Reason, records[1].Reason, records[2].Reason})
+	leftover := filepath.Join(s.dir, records[1].File)
+	require.Equal(t, "sealed-tail", string(mustReadFile(t, leftover)))
+	verified, err := VerifyFile(leftover, records)
+	require.NoError(t, err)
+	require.True(t, verified)
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return data
+}
+
+// TestManifestCreatedWithFirstSeal: a writer that never seals leaves no
+// manifest behind, so a directory whose audit log was never written stays as
+// it is.
+func TestManifestCreatedWithFirstSeal(t *testing.T) {
+	s := newAdoptStage(t)
+	w := s.writer(t, Config{})
+	_, err := os.Stat(s.manifest)
+	require.True(t, os.IsNotExist(err))
+	_, err = w.Write([]byte("hello"))
+	require.NoError(t, err)
+	_, err = os.Stat(s.manifest)
+	require.True(t, os.IsNotExist(err), "a checkpoint seals nothing until the manifest is needed")
+	require.NoError(t, w.Checkpoint(ReasonTimer))
+	_, err = os.Stat(s.manifest)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+}
+
+// TestFinalSealsIgnoresUnnamed: a rotation seal names no file when the rotation
+// produced no new name. It binds nothing, so it must not make compaction drop
+// its group.
+func TestFinalSealsIgnoresUnnamed(t *testing.T) {
+	out := &memoryOutput{}
+	manifest := filepath.Join(t.TempDir(), "manifest")
+	w, err := NewWriter(Config{
+		LogPath:      filepath.Join(t.TempDir(), "tidb-audit.log"),
+		ManifestPath: manifest,
+		Output:       out,
+		Rotate:       out.Rotate,
+		Signer:       testSigner(),
 	})
 	require.NoError(t, err)
-	require.True(t, res.Verified)
-	require.Equal(t, int64(len(sealed)), res.SealedSize)
+	_, err = w.Write([]byte("abcd"))
+	require.NoError(t, err)
+	require.NoError(t, w.Checkpoint(ReasonTimer))
+	require.NoError(t, w.Rotate())
+	records, err := ReadManifest(manifest)
+	require.NoError(t, err)
+	require.Len(t, records, 2)
+	require.Equal(t, "", records[1].File)
+	require.Empty(t, FinalSeals(records))
 }
 
 // TestRotationSealNamesRotatedFile reproduces the skew between zap entry
@@ -617,19 +1058,15 @@ func TestRotationSealNamesRotatedFile(t *testing.T) {
 	require.NotEmpty(t, backup)
 	require.Equal(t, filepath.Base(backup), records[0].File)
 
-	signer := testSigner()
-	res, err := VerifyFile(backup, records, signer, FileVerifyOptions{
-		StartTime:  base,
-		RotateTime: base.Add(time.Second),
-	})
+	verified, err := VerifyFile(backup, records)
 	require.NoError(t, err)
-	require.True(t, res.Verified, "the rotated file must use its own final seal")
+	require.True(t, verified, "the rotated file must use its own final seal")
 
-	// The new file has no checkpoint yet. The previous file's seal must not be
-	// applied to it, so this is reported as uncovered, not as tampering.
-	res, err = VerifyFile(logPath, records, signer, FileVerifyOptions{StartTime: base.Add(time.Second)})
+	// The new file has no checkpoint yet, and the rotation seal of another
+	// file does not cover it: it is not covered, which is no error.
+	verified, err = VerifyFile(logPath, records)
 	require.NoError(t, err)
-	require.False(t, res.Verified)
+	require.False(t, verified)
 }
 
 // TestVerifyRejectsAppendedRotatedFile ensures a rotation seal covers the whole
@@ -666,10 +1103,9 @@ func TestVerifyRejectsAppendedRotatedFile(t *testing.T) {
 	}
 	require.NotEmpty(t, backup)
 
-	signer := testSigner()
-	res, err := VerifyFile(backup, records, signer, FileVerifyOptions{})
+	verified, err := VerifyFile(backup, records)
 	require.NoError(t, err)
-	require.True(t, res.Verified)
+	require.True(t, verified)
 
 	f, err := os.OpenFile(backup, os.O_WRONLY|os.O_APPEND, 0)
 	require.NoError(t, err)
@@ -677,54 +1113,8 @@ func TestVerifyRejectsAppendedRotatedFile(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	res, err = VerifyFile(backup, records, signer, FileVerifyOptions{})
-	require.ErrorContains(t, err, "content was appended after rotation",
+	verified, err = VerifyFile(backup, records)
+	require.ErrorContains(t, err, "content was appended after the file was sealed",
 		"the error must explain that the sealed file grew, not just fail")
-	require.False(t, res.Verified)
-	require.Equal(t, int64(len("original\n")), res.SealedSize)
-}
-
-// TestActiveFileIgnoresSealsFromPreviousGeneration checks that a seal naming
-// the active file is not reused for a new generation of that file.
-//
-//	t1: process A writes "old" to tidb-audit.log and Closes. The close seal
-//	    (seq 1) names tidb-audit.log and covers 3 bytes.
-//	t2: process A exits. At restart the old file is rotated aside as
-//	    tidb-audit-2026-11-11T08-00-00.000.log, so seq 1 now describes that
-//	    rotated file (same base name recorded, different file on disk).
-//	t3: process B creates a new tidb-audit.log and writes "new" (also 3 bytes,
-//	    same size as seq 1's seal).
-//	t4: verifying the new active file is given StartTime = t1+1h, so seq 1 does
-//	    not fall into its window; size and base name alone must not match it.
-//	    The file is reported as uncovered instead of being verified or flagged
-//	    as tampered.
-func TestActiveFileIgnoresSealsFromPreviousGeneration(t *testing.T) {
-	dir := t.TempDir()
-	logPath := filepath.Join(dir, "tidb-audit.log")
-	manifest := filepath.Join(dir, "log-integrity", "tidb-audit.log.manifest")
-	old := time.Date(2026, 11, 11, 8, 0, 0, 0, time.UTC)
-	out := &memoryOutput{}
-	w, err := NewWriter(Config{
-		LogPath:      logPath,
-		ManifestPath: manifest,
-		Output:       out,
-		Signer:       testSigner(),
-		Now:          func() time.Time { return old },
-	})
-	require.NoError(t, err)
-	_, err = w.Write([]byte("old"))
-	require.NoError(t, err)
-	require.NoError(t, w.Close())
-
-	// Startup rotated the old file away and a new active file was created.
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "tidb-audit-2026-11-11T08-00-00.000.log"), []byte("old"), 0o600))
-	require.NoError(t, os.WriteFile(logPath, []byte("new"), 0o600))
-
-	records, err := ReadManifest(manifest)
-	require.NoError(t, err)
-	res, err := VerifyFile(logPath, records, testSigner(), FileVerifyOptions{
-		StartTime: old.Add(time.Hour),
-	})
-	require.NoError(t, err)
-	require.False(t, res.Verified, "an old generation's seal must not cover the new file")
+	require.False(t, verified)
 }

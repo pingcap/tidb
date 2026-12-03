@@ -28,7 +28,6 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/util/logcrypt"
-	"github.com/pingcap/tidb/pkg/util/logintegrity"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -241,49 +240,6 @@ func TestAuditLogParseLogSkipsMalformed(t *testing.T) {
 	}
 }
 
-func TestAuditLogSealWindow(t *testing.T) {
-	// auditLogRotatedName formats the estimated name with time.Local to match
-	// lumberjack's LocalTime=true. Pin time.Local so the expectation does not
-	// depend on the time zone of the machine running the test.
-	zone := time.FixedZone("UTC+8", 8*60*60)
-	origLocal := time.Local
-	time.Local = zone
-	t.Cleanup(func() { time.Local = origLocal })
-
-	start := time.Date(2026, 11, 11, 16, 0, 0, 0, zone)
-	rotate := start.Add(time.Hour)
-
-	got := auditLogSealWindow("/logs/tidb-audit.log", start, rotate, logintegrity.FileVerifyResult{
-		FileSize:      100,
-		Seq:           7,
-		SealedSize:    90,
-		SealedAt:      "2026-11-11T08:30:00Z",
-		WindowRecords: 3,
-	})
-	for _, want := range []string{
-		"size 100",
-		"[first line 2026-11-11T16:00:00+08:00",
-		"2026-11-11T17:00:00+08:00",
-		"3 seal(s)",
-		"selected seal seq 7 sealed at 2026-11-11T08:30:00Z covers 90 bytes",
-		"tidb-audit-2026-11-11T17-00-00.000.log",
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("window %q does not contain %q", got, want)
-		}
-	}
-
-	active := auditLogSealWindow("/logs/tidb-audit.log", start, time.Time{}, logintegrity.FileVerifyResult{FileSize: 100})
-	for _, want := range []string{"[first line 2026-11-11T16:00:00+08:00, open)", "no seal selected"} {
-		if !strings.Contains(active, want) {
-			t.Errorf("active window %q does not contain %q", active, want)
-		}
-	}
-	if strings.Contains(active, "estimated rotated name") {
-		t.Errorf("active window %q should not guess a rotated name", active)
-	}
-}
-
 func TestAuditLogEncryptedFileErrors(t *testing.T) {
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(cfg *config.Config) { cfg.Security.SMCrypto.Backend = config.SMCryptoBackendSoftware })
@@ -331,6 +287,67 @@ func TestAuditLogReaderSwitchError(t *testing.T) {
 			}
 			_, err = read(t.Context(), bufio.NewReader(reader), &offset{}, 10)
 			require.ErrorContains(t, err, "read header")
+		})
+	}
+}
+
+func TestAuditLogPaddingLineIsNotReported(t *testing.T) {
+	first := encodeAuditLogText(t, []zap.Field{zap.String(auditLogID, "first")})
+	last := encodeAuditLogText(t, []zap.Field{zap.String(auditLogID, "last")})
+	e := &auditLogRetriever{outputCols: []*model.ColumnInfo{{}}}
+	factory, err := e.getColumnValueFactoryByNameAuditLog(auditLogID, 0)
+	require.NoError(t, err)
+	e.columnValueFactoryMap = map[string]auditLogColumnValueFactory{auditLogID: factory}
+	sctx := mock.NewContext()
+	// The zero padding of the last block of an encrypted file is a line of
+	// its own after the last record.
+	rows, err := e.parseLog(context.Background(), sctx, []string{first, "\x00\x00\x00\x00\x00\x00\x00\x00", last}, offset{})
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	require.Empty(t, sctx.GetSessionVars().StmtCtx.GetWarnings())
+}
+
+// A file that is still being written, and a file that passed integrity
+// verification, end with an incomplete line when a crash cut them. The line
+// is not a record and is not reported. A file that was not verified keeps the
+// line, so that parsing reports it.
+func TestAuditLogTornTail(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		active   bool
+		verified bool
+		wantRows int
+		wantWarn int
+	}{
+		{name: "active file", active: true, wantRows: 1},
+		{name: "verified rotated file", verified: true, wantRows: 1},
+		{name: "unverified rotated file", wantRows: 1, wantWarn: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f, err := os.CreateTemp(t.TempDir(), "audit")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, f.Close()) })
+			_, err = f.WriteString(encodeAuditLogText(t, []zap.Field{zap.String(auditLogID, "whole")}) + "\n[2026/11/20 10:00:00.000 +08:00] [INFO] [ID=tor")
+			require.NoError(t, err)
+			e := &auditLogRetriever{checker: &auditLogChecker{}, outputCols: []*model.ColumnInfo{{}}}
+			factory, err := e.getColumnValueFactoryByNameAuditLog(auditLogID, 0)
+			require.NoError(t, err)
+			e.columnValueFactoryMap = map[string]auditLogColumnValueFactory{auditLogID: factory}
+			e.files = []logFile{{file: f, path: f.Name(), verified: tt.verified}}
+			e.activeLogPath = "another-file"
+			if tt.active {
+				e.activeLogPath = f.Name()
+			}
+			reader, err := e.getNextReader()
+			require.NoError(t, err)
+			logs, err := e.getBatchLog(t.Context(), reader, &offset{}, 10)
+			require.NoError(t, err)
+			sctx := mock.NewContext()
+			rows, err := e.parseLog(t.Context(), sctx, logs[0], offset{})
+			require.NoError(t, err)
+			require.Len(t, rows, tt.wantRows)
+			require.Equal(t, "whole", rows[0][0].GetString())
+			require.Len(t, sctx.GetSessionVars().StmtCtx.GetWarnings(), tt.wantWarn)
 		})
 	}
 }

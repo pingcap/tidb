@@ -79,12 +79,6 @@ const (
 	auditLogAuditOPArgs   = "AUDIT_OP_ARGS"
 
 	auditLogInfo = "INFO"
-
-	// auditLogSealTimeFormat is used in integrity diagnostics.
-	auditLogSealTimeFormat = time.RFC3339Nano
-	// auditLogRotateTimeFormat matches lumberjack's backupTimeFormat, which is
-	// inserted between the base name and the extension of a rotated file.
-	auditLogRotateTimeFormat = "2006-01-02T15-04-05.000"
 )
 
 type auditLog struct {
@@ -141,6 +135,9 @@ type auditLogRetriever struct {
 	wg            sync.WaitGroup
 	auditLog      string
 	logType       string
+	// activeLogPath is the log file that is being written, as opposed to the
+	// rotated ones. Its last line may be incomplete while it is being read.
+	activeLogPath string
 }
 
 func (e *auditLogRetriever) retrieve(ctx context.Context, sctx sessionctx.Context) ([][]types.Datum, error) {
@@ -212,6 +209,7 @@ func (e *auditLogRetriever) initialize(ctx context.Context, sctx sessionctx.Cont
 	} else {
 		auditLogFileName = e.auditLog
 	}
+	e.activeLogPath = filepath.Clean(auditLogFileName)
 	e.files, err = e.getAllFiles(ctx, sctx, auditLogFileName)
 	if e.extractor.Desc {
 		slices.Reverse(e.files)
@@ -407,6 +405,7 @@ func (e *auditLogRetriever) getBatchLog(ctx context.Context, reader *bufio.Reade
 			lineByte, err := getOneLine(reader)
 			if err != nil {
 				if err == io.EOF {
+					log = e.dropTornTail(log)
 					e.fileLine = 0
 					newReader, err := e.getNextReader()
 					if newReader == nil || err != nil {
@@ -452,6 +451,11 @@ func (e *auditLogRetriever) getBatchLogForReversedScan(ctx context.Context, read
 		lineByte, err := getOneLine(reader)
 		if err != nil {
 			if err == io.EOF {
+				if n := len(logs); n > 0 {
+					// The last block is the current block itself.
+					logs[n-1] = e.dropTornTail(logs[n-1])
+					log = logs[n-1]
+				}
 				if len(log) == 0 {
 					decomposedAuditLogTasks := decomposeToAuditLogTasks(logs, num)
 					offset.length = len(decomposedAuditLogTasks)
@@ -477,6 +481,34 @@ func (e *auditLogRetriever) getBatchLogForReversedScan(ctx context.Context, read
 		log = make([]string, 0, 8)
 	}
 	return decomposeToAuditLogTasks(logs, num), err
+}
+
+// dropTornTail removes the last line of the file that was just read when that
+// line has no newline at its end, which means it is incomplete. Such a line is
+// expected at the end of the active file, which is still being written, and at
+// the end of a file that passed integrity verification, which a crash cut
+// short. In both cases the line is not a record and is not reported. Any
+// other file keeps its incomplete line, so that parsing reports it.
+func (e *auditLogRetriever) dropTornTail(log []string) []string {
+	if len(log) == 0 || strings.HasSuffix(log[len(log)-1], "\n") {
+		return log
+	}
+	idx := e.fileIdx - 1
+	if idx < 0 || idx >= len(e.files) {
+		return log
+	}
+	file := e.files[idx]
+	if file.path != e.activeLogPath && !file.verified {
+		return log
+	}
+	return log[:len(log)-1]
+}
+
+// isPaddingLine reports whether a line holds nothing but zero bytes. The
+// encryption pads the last block of a file with zeros, and that padding is the
+// last line of every sealed encrypted file. It holds no record.
+func isPaddingLine(line string) bool {
+	return strings.Trim(line, "\x00") == ""
 }
 
 func decomposeToAuditLogTasks(logs []auditLogBlock, num int) [][]string {
@@ -792,6 +824,9 @@ func (e *auditLogRetriever) parseLog(ctx context.Context, sctx sessionctx.Contex
 			return nil, ctx.Err()
 		}
 		fileLine := getLineIndex(offset, index)
+		if isPaddingLine(line) {
+			continue
+		}
 		if strings.ToUpper(e.logType) == "JSON" {
 			e.getRowJSON(line, al)
 		} else if err := e.getRowText(line, al); err != nil {
@@ -881,98 +916,156 @@ func (e *auditLogRetriever) getColumnValueFactoryByNameAuditLog(colName string, 
 	}
 }
 
-// loadIntegrityRecords loads and authenticates the audit log manifest. It
-// returns nil when integrity protection is not configured or has no records.
-func (e *auditLogRetriever) loadIntegrityRecords(ctx context.Context, logFilePath string) ([]logintegrity.Record, logintegrity.Signer, error) {
+// auditLogIntegrity is what the reader holds about the seals of one log
+// directory.
+type auditLogIntegrity struct {
+	records []logintegrity.Record
+	signer  logintegrity.Signer
+	// final names, for every file a rotation or adoption seal describes, the
+	// seal that must cover it.
+	final map[string]logintegrity.Record
+	// noManifest is set when SM crypto is configured but the directory holds
+	// no manifest, so nothing in it was ever sealed.
+	noManifest   bool
+	manifestPath string
+}
+
+// loadIntegrity authenticates the seal manifest of the log directory. It
+// returns nil when integrity protection is not configured. A directory without
+// a manifest is not an error here: verify decides whether that is acceptable.
+func (e *auditLogRetriever) loadIntegrity(ctx context.Context, logFilePath string) (*auditLogIntegrity, error) {
 	if !config.GetGlobalConfig().Security.SMCrypto.IsEnabled() {
-		return nil, nil, nil
+		return nil, nil
 	}
 	manifestPath := filepath.Join(filepath.Dir(logFilePath), "log-integrity", filepath.Base(logFilePath)+".manifest")
 	if _, err := os.Stat(manifestPath); err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil, nil
+			return &auditLogIntegrity{noManifest: true, manifestPath: manifestPath}, nil
 		}
-		return nil, nil, err
+		return nil, err
 	}
 	records, err := logintegrity.ReadManifest(manifestPath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read audit log integrity manifest %s: %w", manifestPath, err)
+		return nil, fmt.Errorf("read audit log integrity manifest %s: %w", manifestPath, err)
 	}
+	integrity := &auditLogIntegrity{records: records, manifestPath: manifestPath}
 	if len(records) == 0 {
-		return nil, nil, nil
+		return integrity, nil
 	}
 	signer := func(data []byte) ([]byte, uint32, error) {
 		return smcrypto.HMACSM3Managed(ctx, data)
 	}
 	if err := logintegrity.VerifyManifest(records, signer); err != nil {
-		return nil, nil, fmt.Errorf("audit log integrity manifest %s: %w", manifestPath, err)
+		return nil, fmt.Errorf("audit log integrity manifest %s: %w", manifestPath, err)
 	}
-	return records, signer, nil
+	integrity.signer = signer
+	integrity.final = logintegrity.FinalSeals(records)
+	return integrity, nil
 }
 
-// verifyAuditLogFile checks one audit log file. A digest or MAC mismatch fails
-// the query; a file without coverage only produces a warning.
+// namesFile reports whether a seal names the file, which then has to exist
+// and to match that seal, empty or not.
+func (a *auditLogIntegrity) namesFile(name string) bool {
+	_, ok := a.final[name]
+	return ok
+}
+
+// verify checks the log files of the directory against the seals before any of
+// them is read. The manifest decides what must hold:
 //
-// startTime is the timestamp of the file's first line and rotateTime is the
-// timestamp of the first line of the next newer file. Seal timestamps fall
-// strictly between the two: a seal is written before the file is rotated, and
-// the next file cannot receive a line before that rotation. Therefore the seals
-// belonging to this file are exactly the records in [startTime, rotateTime),
-// and the last one covers all of its durable bytes. No filename parsing is
-// needed.
-func (e *auditLogRetriever) verifyAuditLogFile(sctx sessionctx.Context, logFilePath string, file *auditLogFile, rotateTime time.Time, records []logintegrity.Record, signer logintegrity.Signer) error {
-	active := rotateTime.IsZero()
-	path := file.path
-	startTime := file.start
-	if file.encrypted != audit.LogEncrypted() {
-		// Integrity verification across encryption configuration changes is not
-		// supported yet. Warn and read these historical files without verification.
-		sctx.GetSessionVars().StmtCtx.AppendWarning(fmt.Errorf(
-			"audit log file %s has the format of audit-log-encrypted=%v, but the instance is configured with audit-log-encrypted=%v; its seals were written with the other setting and are not checked",
-			path, file.encrypted, audit.LogEncrypted()))
+//   - A file that a rotation or adoption seal names must exist and match that
+//     seal exactly.
+//   - Any other rotated file is rejected, whatever it looks like: a forged
+//     file, a file whose header was damaged so that it passes for a plain one,
+//     a copy of a sealed file, or a file whose seals were cut off the head of
+//     the manifest. The one exception is a file that extends the last seal of
+//     the manifest: the file is then being rotated, or the process stopped
+//     between the rotation and its seal, and the next start seals the tail as
+//     found.
+//   - The active file must match its newest seal, as a prefix: the bytes after
+//     the last checkpoint are not sealed yet. It is not checked while it has no
+//     seal of its own, which is the case between a rotation and the first
+//     checkpoint after it.
+//
+// A file whose tail was sealed as found after an unclean stop is reported with
+// a warning: those bytes were written without a seal.
+func (a *auditLogIntegrity) verify(sctx sessionctx.Context, logFilePath string, files []auditLogFile) error {
+	base := filepath.Base(logFilePath)
+	byName := make(map[string]*auditLogFile, len(files))
+	for i := range files {
+		byName[filepath.Base(files[i].path)] = &files[i]
+	}
+	if a.noManifest || a.signer == nil {
+		// A sealing writer creates the manifest before it seals anything, and
+		// it seals a file before rotating it. Other files in the directory were
+		// therefore never sealed, and nothing can be told about them.
+		for _, f := range files {
+			if f.size > 0 && filepath.Base(f.path) != base {
+				if a.noManifest {
+					return fmt.Errorf("audit log integrity manifest %s does not exist, so %s cannot be verified", a.manifestPath, f.path)
+				}
+				return fmt.Errorf("audit log file %s is not covered by an integrity seal: the manifest %s holds no seal", f.path, a.manifestPath)
+			}
+		}
 		return nil
 	}
-	res, err := logintegrity.VerifyFile(path, records, signer, logintegrity.FileVerifyOptions{
-		StartTime:  startTime,
-		RotateTime: rotateTime,
-	})
-	if err != nil {
-		return fmt.Errorf("audit log file %s: %s: %w", path, auditLogSealWindow(logFilePath, startTime, rotateTime, res), err)
+	// The files the manifest promises must be there.
+	for name, rec := range a.final {
+		if name == base {
+			continue
+		}
+		if f, ok := byName[name]; !ok || f.size == 0 {
+			return fmt.Errorf("sealed audit log file %s is missing: seal seq %d covers %d bytes written up to %s",
+				filepath.Join(filepath.Dir(logFilePath), name), rec.Seq, rec.Size, rec.SealedAt)
+		}
 	}
-	if !res.Verified && !active {
-		sctx.GetSessionVars().StmtCtx.AppendWarning(fmt.Errorf(
-			"audit log file %s is not covered by an integrity seal: %s; the file may have been written before integrity protection was enabled, or its seal may be missing",
-			path, auditLogSealWindow(logFilePath, startTime, rotateTime, res)))
+	var last logintegrity.Record
+	if n := len(a.records); n > 0 {
+		last = a.records[n-1]
+	}
+	for i := range files {
+		f := &files[i]
+		if f.size == 0 {
+			continue
+		}
+		name := filepath.Base(f.path)
+		if name == base && (last.Seq == 0 || last.File != base || isFinalSeal(last)) {
+			// The active file, written since the last rotation and not
+			// checkpointed yet.
+			continue
+		}
+		verified, err := logintegrity.VerifyFile(f.path, a.records)
+		if err != nil {
+			return fmt.Errorf("audit log file %s: %w", f.path, err)
+		}
+		if !verified {
+			return fmt.Errorf("audit log file %s (size %d) is not covered by an integrity seal: no rotation or adoption seal names it and it does not continue the last seal of the manifest; the file was not written by this server, or its seals are missing",
+				f.path, f.size)
+		}
+		seal, named := a.final[name]
+		if !named {
+			// Verified without a name, so the file continues the last seal of
+			// the active file: it is the active file itself, or the file a
+			// rotation just moved aside before its seal was written. The next
+			// start seals the tail of that file as found.
+			continue
+		}
+		f.verified = true
+		if seal.Reason == logintegrity.ReasonAdopt {
+			if unsealed := logintegrity.UnsealedBytes(a.records, seal); unsealed > 0 {
+				sctx.GetSessionVars().StmtCtx.AppendWarning(fmt.Errorf(
+					"audit log file %s holds %d byte(s) that no seal covered while they were written, after an unclean stop; they were sealed as found when the server started",
+					f.path, unsealed))
+			}
+		}
 	}
 	return nil
 }
 
-// auditLogSealWindow describes the seal search window and the selected seal of
-// a file for warnings and errors, including a best-effort rotated file name.
-func auditLogSealWindow(logFilePath string, startTime, rotateTime time.Time, res logintegrity.FileVerifyResult) string {
-	windowEnd := "open"
-	if !rotateTime.IsZero() {
-		windowEnd = rotateTime.Format(auditLogSealTimeFormat)
-	}
-	parts := []string{fmt.Sprintf("size %d, seal window [first line %s, %s), %d seal(s)",
-		res.FileSize, startTime.Format(auditLogSealTimeFormat), windowEnd, res.WindowRecords)}
-	if res.Seq == 0 {
-		return strings.Join(append(parts, "no seal selected"), ", ")
-	}
-	parts = append(parts, fmt.Sprintf("selected seal seq %d sealed at %s covers %d bytes",
-		res.Seq, res.SealedAt, res.SealedSize))
-	if !rotateTime.IsZero() {
-		parts = append(parts, fmt.Sprintf("estimated rotated name %q", auditLogRotatedName(logFilePath, rotateTime)))
-	}
-	return strings.Join(parts, ", ")
-}
-
-// auditLogRotatedName guesses the name lumberjack gives a rotated audit log
-// file. It is only used to help locate files in warnings.
-func auditLogRotatedName(logFilePath string, rotateTime time.Time) string {
-	ext := filepath.Ext(logFilePath)
-	base := strings.TrimSuffix(filepath.Base(logFilePath), ext)
-	return fmt.Sprintf("%s-%s%s", base, rotateTime.Local().Format(auditLogRotateTimeFormat), ext)
+// isFinalSeal reports whether a seal names the file it describes and covers
+// all of it.
+func isFinalSeal(rec logintegrity.Record) bool {
+	return rec.Reason == logintegrity.ReasonRotate || rec.Reason == logintegrity.ReasonAdopt
 }
 
 // auditLogFile is an audit log file found in the log directory.
@@ -980,8 +1073,12 @@ type auditLogFile struct {
 	path       string
 	file       *os.File
 	start      time.Time
+	size       int64
 	compressed bool
 	encrypted  bool
+	// verified is set once the whole file matched a seal. An incomplete last
+	// line is then the work of a crash, not of tampering, and is not reported.
+	verified bool
 }
 
 // getAllFiles is used to get all audit-log needed to parse, it is exported for test.
@@ -998,7 +1095,7 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 	logDir := filepath.Dir(logFilePath)
 	ext := filepath.Ext(logFilePath)
 	prefix := logFilePath[:len(logFilePath)-len(ext)]
-	integrityRecords, integritySigner, err := e.loadIntegrityRecords(ctx, logFilePath)
+	integrity, err := e.loadIntegrity(ctx, logFilePath)
 	if err != nil {
 		return nil, err
 	}
@@ -1049,9 +1146,22 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 				terror.Log(file.Close())
 			}
 		}()
+		st, err := file.Stat()
+		if err != nil {
+			return handleErr(err)
+		}
+		// A file that no seal names and that holds nothing holds nothing to
+		// verify either. A sealed file that was emptied is kept: verification
+		// reports it.
+		sealed := integrity != nil && integrity.namesFile(info.Name())
+		if st.Size() == 0 && !sealed {
+			skip = true
+			return nil
+		}
 		// Encryption is not recorded outside the file, so a file is read
 		// according to the header it starts with. Files written before the
-		// setting was enabled stay readable this way.
+		// setting was enabled stay readable this way. The header is trusted
+		// only after the bytes behind it matched a seal.
 		encrypted, err := logcrypt.IsEncrypted(path)
 		if err != nil {
 			return handleErr(err)
@@ -1062,12 +1172,18 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 			if encrypted && err != io.EOF {
 				return fmt.Errorf("read encrypted audit log file %s: %w", path, err)
 			}
-			return handleErr(err)
+			if !sealed && (integrity == nil || st.Size() == 0) {
+				return handleErr(err)
+			}
+			// Under integrity protection a file whose first line cannot be
+			// read is not skipped: its bytes are checked against the seals
+			// first, and only a file that holds up is reported as unreadable.
 		}
 		candidates = append(candidates, auditLogFile{
 			path:       path,
 			file:       file,
 			start:      fileStartTime,
+			size:       st.Size(),
 			compressed: compressed,
 			encrypted:  encrypted,
 		})
@@ -1088,10 +1204,16 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 		}
 		return strings.Compare(a.path, b.path)
 	})
-	// Integrity is checked only for the files this query reads: hashing every
-	// file in the directory on each query is expensive. The search window still
-	// uses the next file in the directory, not just the next returned file, so a
-	// missing file widens the window and is not silently skipped.
+	if integrity != nil {
+		// Every file is verified before any is read, the ones outside the
+		// time range of the query included: a file that does not hold up must
+		// fail the query whichever records it claims to hold. A failure closes
+		// every file, so nothing of the directory is served.
+		if err := integrity.verify(sctx, logFilePath, candidates); err != nil {
+			closeAll(candidates)
+			return nil, err
+		}
+	}
 	var kept []int
 	for i := range candidates {
 		file := &candidates[i]
@@ -1166,18 +1288,6 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 		}
 		kept = filtered
 	}
-	if integritySigner != nil {
-		for _, idx := range kept {
-			var rotateTime time.Time
-			if idx+1 < len(candidates) {
-				rotateTime = candidates[idx+1].start
-			}
-			if err := e.verifyAuditLogFile(sctx, logFilePath, &candidates[idx], rotateTime, integrityRecords, integritySigner); err != nil {
-				closeAll(candidates)
-				return nil, err
-			}
-		}
-	}
 	ret := make([]logFile, 0, len(kept))
 	for _, idx := range kept {
 		file := &candidates[idx]
@@ -1192,6 +1302,7 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 			compressed: file.compressed,
 			path:       file.path,
 			encrypted:  file.encrypted,
+			verified:   file.verified,
 		})
 	}
 	return ret, nil

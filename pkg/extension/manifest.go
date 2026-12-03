@@ -80,10 +80,18 @@ func WithSessionHandlerFactory(factory func() *SessionHandler) Option {
 }
 
 // WithClose specifies the close function of an extension.
-// It will be invoked when `extension.Reset` is called
+// It will be invoked when the server stops serving and when
+// `extension.Reset` is called
 func WithClose(fn func()) Option {
 	return func(m *Manifest) {
 		m.close = fn
+	}
+}
+
+// Close invokes the close function of the extension when it has one.
+func (m *Manifest) Close() {
+	if m != nil && m.close != nil {
+		m.close()
 	}
 }
 

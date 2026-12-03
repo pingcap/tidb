@@ -33,6 +33,14 @@
 // rewrites the manifest atomically and keeps the remaining records, their
 // sequence numbers and MAC links, so only the start of the chain moves. See
 // TestManifestCompaction.
+//
+// The manifest alone decides what a reader must verify: every file a seal names
+// must exist and match that seal, and a file no seal covers is rejected. The
+// chain has no anchor at its head, so dropping leading records verifies fine;
+// what catches it is that the files they sealed are then uncovered. A writer
+// that starts on a directory another writer left behind gives those bytes a
+// final seal first, so a normal stop, a crash or a restart never leaves a
+// legitimate file uncovered. See Writer.adoptLeftoversLocked.
 package logintegrity
 
 import (
@@ -48,6 +56,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -73,14 +82,17 @@ type Config struct {
 	// LogPath is the active log file. Its directory is used to decide which
 	// seals can be dropped: a seal is kept while its log file still exists.
 	LogPath string
-	// ManifestPath is the append-only seal manifest.
+	// ManifestPath is the append-only seal manifest. It is created with the
+	// first seal, so a directory that never held one is left alone.
 	ManifestPath string
 	// Output receives the log bytes.
 	Output io.Writer
 	// Sync flushes the active log file. It is called before a seal is written
 	// so the recorded digest only describes durable bytes.
 	Sync func() error
-	// Rotate rotates the active log file. The Writer calls it after sealing.
+	// Rotate rotates the active log file. The Writer calls it after sealing,
+	// and once before the first seal when the active file holds bytes of a
+	// previous writer, so that every file is sealed from its first byte.
 	Rotate func() error
 	// Signer computes HMAC-SM3 over the record payload.
 	Signer Signer
@@ -93,6 +105,9 @@ type Config struct {
 	// OnError receives non-fatal sealing errors, such as a temporarily
 	// unavailable crypto card.
 	OnError func(error)
+	// OnAdopt reports a file, or unsealed bytes at the end of one, that was
+	// sealed as found because a previous writer left it without a final seal.
+	OnAdopt func(file string, unsealed int64)
 }
 
 // Reason says why a seal was written.
@@ -105,7 +120,17 @@ const (
 	ReasonRotate Reason = "rotate"
 	// ReasonClose seals the active file when the writer is closed.
 	ReasonClose Reason = "close"
+	// ReasonAdopt seals, as found, bytes that a previous writer left without
+	// a final seal: the tail of a file that was rotated before its seal was
+	// written, or a file that had no seal yet when the process stopped. No
+	// seal protected those bytes while they were written, so a reader reports
+	// them with a warning.
+	ReasonAdopt Reason = "adopt"
 )
+
+// finalReasons are the reasons of a seal that names the file it describes and
+// covers all of it: the file must exist and match the seal exactly.
+var finalReasons = map[Reason]struct{}{ReasonRotate: {}, ReasonAdopt: {}}
 
 // Payload is the authenticated part of a manifest record.
 type Payload struct {
@@ -149,11 +174,22 @@ type Writer struct {
 	seq      uint64
 	prevMAC  string
 	closed   bool
+	// adoptPending is set when the files a previous writer left behind could
+	// not be sealed as found, for example because the signer was unavailable
+	// at startup. The next seal retries.
+	adoptPending bool
+	// leftover is the name of the file that held the bytes of the previous
+	// writer until this writer rotated it aside, or "" when there were none.
+	leftover string
+	// leftoverDone is set once the leftover has been sealed or rejected, so a
+	// retry does not judge it again.
+	leftoverDone bool
 }
 
 var _ zapcore.WriteSyncer = (*Writer)(nil)
 
-// NewWriter creates a writer and its append-only manifest.
+// NewWriter creates a writer and continues the manifest of the log directory.
+// The manifest file itself is created with the first seal.
 func NewWriter(cfg Config) (*Writer, error) {
 	if cfg.Output == nil {
 		return nil, errors.New("logintegrity: output is required")
@@ -167,17 +203,32 @@ func NewWriter(cfg Config) (*Writer, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	if err := os.MkdirAll(filepath.Dir(cfg.ManifestPath), 0o700); err != nil {
-		return nil, fmt.Errorf("logintegrity: create manifest directory: %w", err)
+	w := &Writer{cfg: cfg}
+	if err := w.openManifest(); err != nil {
+		return nil, err
 	}
-	f, err := os.OpenFile(cfg.ManifestPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	if err := w.startFile(); err != nil {
+		_ = w.closeManifest()
+		return nil, err
+	}
+	return w, nil
+}
+
+// openManifest opens the manifest of a previous writer, when there is one,
+// and continues its chain. A manifest that does not exist yet is not created
+// here: the first seal does that.
+func (w *Writer) openManifest() error {
+	f, err := os.OpenFile(w.cfg.ManifestPath, os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("logintegrity: open manifest: %w", err)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("logintegrity: open manifest: %w", err)
 	}
 	records, validEnd, err := readManifest(f)
 	if err != nil {
 		_ = f.Close()
-		return nil, err
+		return err
 	}
 	if st, statErr := f.Stat(); statErr == nil && st.Size() > validEnd {
 		// A crash while appending leaves an incomplete record after validEnd.
@@ -187,20 +238,39 @@ func NewWriter(cfg Config) (*Writer, error) {
 		// unsealed tail is handled separately by verification.
 		if err := f.Truncate(validEnd); err != nil {
 			_ = f.Close()
-			return nil, fmt.Errorf("logintegrity: truncate partial manifest record: %w", err)
+			return fmt.Errorf("logintegrity: truncate partial manifest record: %w", err)
 		}
 	}
-	w := &Writer{cfg: cfg, manifest: f}
+	w.manifest = f
 	if len(records) > 0 {
 		last := records[len(records)-1]
 		w.seq = last.Seq
 		w.prevMAC = last.MAC
 	}
-	if err := w.newFile(); err != nil {
-		_ = f.Close()
-		return nil, err
+	return nil
+}
+
+// createManifest opens the manifest for appending, creating it and its
+// directory. The caller holds w.mu.
+func (w *Writer) createManifest() error {
+	if err := os.MkdirAll(filepath.Dir(w.cfg.ManifestPath), 0o700); err != nil {
+		return fmt.Errorf("logintegrity: create manifest directory: %w", err)
 	}
-	return w, nil
+	f, err := os.OpenFile(w.cfg.ManifestPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("logintegrity: open manifest: %w", err)
+	}
+	w.manifest = f
+	return nil
+}
+
+func (w *Writer) closeManifest() error {
+	if w.manifest == nil {
+		return nil
+	}
+	err := w.manifest.Close()
+	w.manifest = nil
+	return err
 }
 
 // newFileID returns a random identifier that links seals to one log file. It
@@ -214,7 +284,11 @@ func newFileID() (string, error) {
 	return hex.EncodeToString(id[:]), nil
 }
 
-func (w *Writer) newFile() error {
+// startFile begins a new active file when the writer starts: it moves the bytes
+// of a previous writer to a file of their own, resets the digest, drops the
+// seals of files that are gone and seals, as found, what the previous writer
+// left without a final seal.
+func (w *Writer) startFile() error {
 	id, err := newFileID()
 	if err != nil {
 		return err
@@ -222,28 +296,48 @@ func (w *Writer) newFile() error {
 	w.fileID = id
 	w.digest = smsoft.NewSM3()
 	w.size = 0
-	// The rotated file is now the one that log rotation may remove next, so
-	// drop seals for files that are already gone.
+	if w.leftover, err = w.rotateLeftover(); err != nil {
+		return err
+	}
 	if err := w.compactLocked(); err != nil {
 		w.report(err)
+	}
+	if err := w.adoptLeftoversLocked(); err != nil {
+		w.report(err)
+		w.adoptPending = true
 	}
 	return nil
 }
 
-// compactLocked drops seals of log files that are no longer retained.
+// rotateLeftover moves the bytes a previous writer left in the active file to
+// a file of their own and returns its name, or "" when there were none.
+func (w *Writer) rotateLeftover() (string, error) {
+	st, err := os.Stat(w.cfg.LogPath)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if st.Size() == 0 {
+		return "", nil
+	}
+	return w.rotateFile()
+}
+
+// compactLocked drops the seals of log files that are no longer in the log
+// directory.
 //
-// Seals are grouped by file_id and groups are written in the order files were
-// created, which is also the order in which log rotation removes them (oldest
-// first). Keeping the newest len(files) groups therefore keeps every seal whose
-// file still exists, including a file whose unsealed crash tail left its mtime
-// later than its last seal. If there are fewer groups than files (some files
-// were never sealed), nothing is dropped: the manifest may then keep seals for
-// files that are already gone, which is safe and self-corrects once retention
-// removes the unsealed files.
+// A group is identified by the file its final rotation or adoption seal names,
+// never by counting files: a file that was removed by the retention policy is
+// gone together with its group, while a file that disappeared in any other way
+// keeps its group, so a reader reports it as missing. A group whose final seal
+// is a checkpoint or the close seal of what was the active file names the
+// active file and is kept; the writer that starts next gives that file a seal
+// with its rotated name.
 func (w *Writer) compactLocked() error {
-	files, err := w.retainedFileCount()
-	if err != nil || files == 0 {
-		return err
+	if w.manifest == nil {
+		return nil
 	}
 	if _, err := w.manifest.Seek(0, io.SeekStart); err != nil {
 		return fmt.Errorf("logintegrity: seek manifest: %w", err)
@@ -252,31 +346,72 @@ func (w *Writer) compactLocked() error {
 	if err != nil {
 		return err
 	}
-	starts := groupStarts(records)
-	if len(starts) <= files {
-		return nil
+	retained, err := w.retainedFileNames()
+	if err != nil || retained == nil {
+		// Without a listing nothing is known to be gone.
+		return err
 	}
-	return w.rewriteManifest(records[starts[len(starts)-files]:])
-}
-
-// groupStarts returns the index of the first record of every file_id group.
-// Records of one file are contiguous because a file is sealed in order.
-func groupStarts(records []Record) []int {
-	var starts []int
-	for i := range records {
-		if i == 0 || records[i].FileID != records[i-1].FileID {
-			starts = append(starts, i)
+	gone := make(map[string]struct{})
+	for name, rec := range FinalSeals(records) {
+		if _, ok := retained[name]; !ok {
+			gone[rec.FileID] = struct{}{}
 		}
 	}
-	return starts
+	if len(gone) == 0 {
+		return nil
+	}
+	kept := make([]Record, 0, len(records))
+	for _, rec := range records {
+		if _, drop := gone[rec.FileID]; !drop {
+			kept = append(kept, rec)
+		}
+	}
+	if len(kept) == len(records) {
+		return nil
+	}
+	return w.rewriteManifest(kept)
 }
 
-// retainedFileCount returns how many audit log files, including the active one,
-// are currently in the log directory. A zero count means the log directory does
-// not exist yet.
-func (w *Writer) retainedFileCount() (int, error) {
+// FinalSeals returns, for every file that a rotation or adoption seal names,
+// the newest seal that names it. These are the files the manifest promises:
+// each must exist and match its seal.
+func FinalSeals(records []Record) map[string]Record {
+	final := make(map[string]Record)
+	for _, rec := range records {
+		if _, ok := finalReasons[rec.Reason]; !ok || rec.File == "" {
+			continue
+		}
+		if last, ok := final[rec.File]; !ok || rec.Seq > last.Seq {
+			final[rec.File] = rec
+		}
+	}
+	return final
+}
+
+// UnsealedBytes returns how many bytes of the file an adoption seal describes
+// were covered by no earlier seal of the same file: the bytes beyond the
+// previous seal of that file, or the whole file when there is none.
+func UnsealedBytes(records []Record, adopt Record) int64 {
+	for i := len(records) - 1; i >= 0; i-- {
+		if records[i].Seq != adopt.Seq {
+			continue
+		}
+		for j := i - 1; j >= 0; j-- {
+			if records[j].FileID != adopt.FileID {
+				continue
+			}
+			return max(adopt.Size-records[j].Size, 0)
+		}
+	}
+	return adopt.Size
+}
+
+// retainedFileNames lists the base names of the log files in the log
+// directory, the active one included. A directory that does not exist yet
+// yields no listing, and so does an empty LogPath.
+func (w *Writer) retainedFileNames() (map[string]struct{}, error) {
 	if w.cfg.LogPath == "" {
-		return 0, nil
+		return nil, nil
 	}
 	dir := filepath.Dir(w.cfg.LogPath)
 	base := filepath.Base(w.cfg.LogPath)
@@ -284,18 +419,270 @@ func (w *Writer) retainedFileCount() (int, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return 0, nil
+			return nil, nil
 		}
-		return 0, err
+		return nil, err
 	}
-	n := 0
+	names := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
 			continue
 		}
-		n++
+		names[entry.Name()] = struct{}{}
 	}
-	return n, nil
+	return names, nil
+}
+
+// adoptCand is a rotated file that no rotation or adoption seal names yet,
+// with the newest seal whose digest matches a prefix of the file.
+type adoptCand struct {
+	name   string
+	size   int64
+	digest string
+	match  Record
+	found  bool
+}
+
+// adoptLeftoversLocked gives a final seal to the bytes that a previous writer
+// left without one. It runs when a writer starts on a directory that already
+// holds log files: after a restart, a crash or a change of the audit log
+// configuration. Only files that no rotation or adoption seal names are looked
+// at. The leftover is the file the active one was moved to when this writer
+// started; its bytes are known to be what the previous writer left, while of
+// any other file that can only be told from its content.
+//
+//   - A file that matches a checkpoint or the close seal of the active file
+//     exactly gets a rotation seal with its name. This is the usual case after
+//     a clean stop: the close seal named the active file, which is now the
+//     leftover.
+//   - A file that extends such a seal gets an adoption seal for the tail. The
+//     process stopped between a checkpoint and its next seal, or between a
+//     rotation and the rotation seal.
+//   - The leftover that has no seal at all, written after the last rotation
+//     and before the first checkpoint, gets an adoption seal for the whole
+//     file.
+//   - The leftover that contradicts the last seal, shorter than it or with
+//     other bytes where it should match, is not sealed: it was cut or changed,
+//     and a reader rejects it. The error is reported once.
+//   - Any other file is left alone, and a reader rejects it: a copy of a sealed
+//     file, or a file no seal ever covered.
+//
+// The returned error is for what could not be decided, such as a signer that
+// is unavailable at startup; the caller retries at the next seal.
+func (w *Writer) adoptLeftoversLocked() error {
+	dir := filepath.Dir(w.cfg.LogPath)
+	base := filepath.Base(w.cfg.LogPath)
+	prefix := strings.TrimSuffix(base, filepath.Ext(base))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var records []Record
+	if w.manifest != nil {
+		if _, err := w.manifest.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("logintegrity: seek manifest: %w", err)
+		}
+		records, _, err = readManifest(w.manifest)
+		if err != nil {
+			return err
+		}
+	}
+	named := FinalSeals(records)
+	sizes := make([]int64, 0, len(records))
+	seen := make(map[int64]struct{}, len(records))
+	for _, rec := range records {
+		if rec.Size <= 0 {
+			continue
+		}
+		if _, ok := seen[rec.Size]; ok {
+			continue
+		}
+		seen[rec.Size] = struct{}{}
+		sizes = append(sizes, rec.Size)
+	}
+	slices.Sort(sizes)
+
+	cands := make([]adoptCand, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == base || entry.IsDir() || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		if _, ok := named[name]; ok {
+			continue
+		}
+		c, err := matchSeal(filepath.Join(dir, name), records, sizes)
+		if err != nil {
+			// An unreadable file is left to the reader, which reports it.
+			w.report(err)
+			continue
+		}
+		if c.size == 0 {
+			continue
+		}
+		c.name = name
+		cands = append(cands, c)
+	}
+
+	// The last seal of the manifest, when it is a checkpoint or the close seal
+	// of the active file, describes the leftover active file, unless another
+	// unnamed file matches it: the process crashed between rotating that file
+	// and writing its rotation seal.
+	var last Record
+	lastNamesActive := false
+	if len(records) > 0 {
+		last = records[len(records)-1]
+		lastNamesActive = last.File == base && !isFinal(last)
+	}
+	lastOwned := ""
+	// Two files that match the same seal are copies of one file. The product
+	// writes a file once, so none of them is vouched for but the leftover, whose
+	// rotation the caller saw.
+	shares := make(map[uint64]int)
+	for _, c := range cands {
+		if !c.found {
+			continue
+		}
+		shares[c.match.Seq]++
+		if c.match.Seq == last.Seq {
+			lastOwned = c.name
+		}
+	}
+
+	var errs []error
+	for _, c := range cands {
+		leftover := c.name == w.leftover
+		if leftover && w.leftoverDone {
+			continue
+		}
+		// A file continues the active file when the seal it matches is a
+		// checkpoint or the close seal of the active file. A file that matches
+		// the seal of a rotated file is a copy of it, and is left alone.
+		continues := c.found && c.match.File == base && !isFinal(c.match)
+		switch {
+		case continues && (leftover || shares[c.match.Seq] == 1) && (!leftover || !lastNamesActive || lastOwned != "" || c.match.Seq == last.Seq):
+			if c.match.Size == c.size {
+				err = w.appendSeal(ReasonRotate, c, c.match.FileID)
+			} else {
+				err = w.appendSeal(ReasonAdopt, c, c.match.FileID)
+				w.adopted(c.name, c.size-c.match.Size)
+			}
+		case !leftover:
+			continue
+		case !c.found && (!lastNamesActive || lastOwned != ""):
+			var id string
+			if id, err = newFileID(); err != nil {
+				break
+			}
+			err = w.appendSeal(ReasonAdopt, c, id)
+			w.adopted(c.name, c.size)
+		default:
+			// The leftover contradicts the seal that should cover it.
+			w.leftoverDone = true
+			w.report(fmt.Errorf("logintegrity: %s does not match its last seal (seq %d covers %d bytes, the file has %d); it is left unsealed and audit log readers will reject it", filepath.Join(dir, c.name), last.Seq, last.Size, c.size))
+			continue
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("logintegrity: seal %s as found: %w", filepath.Join(dir, c.name), err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func isFinal(rec Record) bool {
+	_, ok := finalReasons[rec.Reason]
+	return ok
+}
+
+// appendSeal writes a seal that describes the bytes of c, found on disk, as
+// opposed to bytes this writer wrote.
+func (w *Writer) appendSeal(reason Reason, c adoptCand, fileID string) error {
+	return w.appendRecordLocked(Payload{
+		Version:  FormatVersion,
+		Reason:   reason,
+		File:     c.name,
+		FileID:   fileID,
+		Size:     c.size,
+		Digest:   c.digest,
+		Seq:      w.seq + 1,
+		PrevMAC:  w.prevMAC,
+		SealedAt: w.cfg.Now().UTC().Format(time.RFC3339Nano),
+	})
+}
+
+func (w *Writer) adopted(file string, unsealed int64) {
+	if w.cfg.OnAdopt != nil {
+		w.cfg.OnAdopt(file, unsealed)
+	}
+}
+
+// matchSeal finds the newest seal whose digest matches a prefix of the file at
+// path. The file is read once whatever the number of sizes.
+func matchSeal(path string, records []Record, sizes []int64) (adoptCand, error) {
+	digests, size, err := prefixDigests(path, sizes)
+	if err != nil {
+		return adoptCand{}, err
+	}
+	c := adoptCand{size: size, digest: digests[size]}
+	for i := len(records) - 1; i >= 0; i-- {
+		if got, ok := digests[records[i].Size]; ok && got == records[i].Digest {
+			c.match = records[i]
+			c.found = true
+			break
+		}
+	}
+	return c, nil
+}
+
+// prefixDigests hashes path from the start and returns the digest of its first
+// n bytes for every size in sizes, which must be sorted, that is not larger
+// than the file. The digest of everything read is stored under the number of
+// bytes read, which is the file size unless the file changed while being read,
+// so a caller that passes no sizes still gets the digest of the whole file.
+func prefixDigests(path string, sizes []int64) (map[int64]string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, 0, fmt.Errorf("logintegrity: stat %s: %w", path, err)
+	}
+	digests := make(map[int64]string, len(sizes)+1)
+	h := smsoft.NewSM3()
+	buf := make([]byte, 64*1024)
+	var offset int64
+	var readErr error
+	for _, size := range sizes {
+		if size > st.Size() {
+			break
+		}
+		for offset < size && readErr == nil {
+			n, err := f.Read(buf[:min(int64(len(buf)), size-offset)])
+			offset += int64(n)
+			h.Write(buf[:n])
+			readErr = err
+		}
+		if offset < size {
+			// The file changed while it was read. Its size is not trusted
+			// beyond this point.
+			break
+		}
+		digests[size] = hex.EncodeToString(h.Sum(nil))
+	}
+	if readErr == nil {
+		n, err := io.Copy(h, f)
+		offset += n
+		if err != nil {
+			return nil, 0, fmt.Errorf("logintegrity: hash %s: %w", path, err)
+		}
+	}
+	digests[offset] = hex.EncodeToString(h.Sum(nil))
+	return digests, offset, nil
 }
 
 // rewriteManifest replaces the manifest with records. It writes a temporary
@@ -409,7 +796,7 @@ func (w *Writer) Close() error {
 		firstErr = err
 	}
 	w.closed = true
-	if err := w.manifest.Close(); err != nil && firstErr == nil {
+	if err := w.closeManifest(); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	if closer, ok := w.cfg.Output.(io.Closer); ok {
@@ -429,9 +816,6 @@ func (w *Writer) Close() error {
 // append loses only the final seal; the file's earlier checkpoints remain and
 // verification reports the unsealed tail.
 func (w *Writer) rotateLocked() error {
-	if w.cfg.Rotate == nil {
-		return errors.New("logintegrity: rotate function is required")
-	}
 	var pl *Payload
 	if w.size > 0 {
 		p, err := w.payloadLocked(ReasonRotate, "")
@@ -440,15 +824,14 @@ func (w *Writer) rotateLocked() error {
 		}
 		pl = &p
 	}
-	before := w.logFileNames()
 	id, err := newFileID()
 	if err != nil {
 		return err
 	}
-	if err := w.cfg.Rotate(); err != nil {
-		return fmt.Errorf("logintegrity: rotate log: %w", err)
+	rotated, err := w.rotateFile()
+	if err != nil {
+		return err
 	}
-	rotated := w.findRotatedFile(before)
 	w.fileID = id
 	w.digest = smsoft.NewSM3()
 	w.size = 0
@@ -473,6 +856,19 @@ func (w *Writer) activeFileName() string {
 		return ""
 	}
 	return filepath.Base(w.cfg.LogPath)
+}
+
+// rotateFile rotates the active log file and returns the name of the file it
+// was moved to, or "" when rotation gave it no new name.
+func (w *Writer) rotateFile() (string, error) {
+	if w.cfg.Rotate == nil {
+		return "", errors.New("logintegrity: rotate function is required")
+	}
+	before := w.logFileNames()
+	if err := w.cfg.Rotate(); err != nil {
+		return "", fmt.Errorf("logintegrity: rotate log: %w", err)
+	}
+	return w.findRotatedFile(before), nil
 }
 
 // logFileNames lists the base names of the files in the log directory in
@@ -522,6 +918,15 @@ func (w *Writer) findRotatedFile(before []string) string {
 }
 
 func (w *Writer) sealLocked(reason Reason) error {
+	if w.adoptPending {
+		// The files a previous writer left behind could not be sealed when
+		// this writer started. Try again before every seal.
+		if err := w.adoptLeftoversLocked(); err != nil {
+			w.report(err)
+		} else {
+			w.adoptPending = false
+		}
+	}
 	if w.size == 0 {
 		return nil
 	}
@@ -556,6 +961,11 @@ func (w *Writer) payloadLocked(reason Reason, file string) (Payload, error) {
 // appendRecordLocked signs pl, appends it to the manifest and advances the
 // chain state.
 func (w *Writer) appendRecordLocked(pl Payload) error {
+	if w.manifest == nil {
+		if err := w.createManifest(); err != nil {
+			return err
+		}
+	}
 	canonical, err := json.Marshal(pl)
 	if err != nil {
 		return fmt.Errorf("logintegrity: marshal seal payload: %w", err)
@@ -702,6 +1112,12 @@ func (r Record) verifyMAC(signer Signer) error {
 // VerifyManifest checks the record chain and every record's MAC without
 // reading the log files. Use it when some sealed files may no longer exist.
 // The chain may start at any sequence number after compaction.
+//
+// TODO: The cost grows with the number of records and every audit log query
+// pays it, with one HMAC call on the crypto card per record (about 0.6 ms).
+// With the default settings the manifest holds up to about 16000 records, so
+// a query can spend about 9 s here. Either cache the verified prefix of the
+// manifest across queries or drop superseded seals when compacting.
 func VerifyManifest(records []Record, signer Signer) error {
 	if err := verifyChain(records); err != nil {
 		return err
@@ -714,292 +1130,72 @@ func VerifyManifest(records []Record, signer Signer) error {
 	return nil
 }
 
-// FileVerifyOptions selects the seal that is expected to cover path.
-type FileVerifyOptions struct {
-	// RotateTime is the rotation timestamp embedded in a rotated file name.
-	// It is zero for the active file.
-	RotateTime time.Time
-	// StartTime is the creation time of the log file, usually the timestamp of
-	// its first line. Only seals written at or after it are considered.
-	StartTime time.Time
-}
-
-// FileVerifyResult describes the outcome of VerifyFile. Seq, SealedSize,
-// SealedAt, WindowRecords and FileSize are filled in whenever they are known,
-// including when verification fails, so callers can report what was expected.
-type FileVerifyResult struct {
-	// Verified is true when a seal matched the file content.
-	Verified bool
-	// Seq is the sequence number of the selected seal.
-	Seq uint64
-	// SealedSize is the number of bytes covered by the selected seal.
-	SealedSize int64
-	// SealedAt is the RFC3339Nano timestamp of the selected seal.
-	SealedAt string
-	// WindowRecords is the number of seals inside the selected window.
-	WindowRecords int
-	// FileSize is the total uncompressed size of the log file.
-	FileSize int64
-}
-
-// VerifyFile checks one log file against the seals that can cover it. records
-// must be the full manifest. When RotateTime is zero the file is active and may
-// legitimately have an unsealed tail; otherwise the file is a rotated one.
+// VerifyFile checks one log file against the seals in records, which must be
+// the whole manifest; their MACs are what VerifyManifest checks. A file is
+// bound to its seals by name, never by time:
 //
-// A file is bound to its seal by content, not by time: the seal selected for a
-// rotated file is the one whose size equals the file size and whose digest
-// matches the file. This matters because zap timestamps an entry before the
-// writer sees it, so the rotation seal of a file can be written after the first
-// line of the next file. Timestamps are only used to bound the fallback search
-// for files whose last seal covers a prefix (the active file or a crash tail).
-func VerifyFile(path string, records []Record, signer Signer, opts FileVerifyOptions) (FileVerifyResult, error) {
-	if signer == nil {
-		return FileVerifyResult{}, errors.New("logintegrity: signer is required")
-	}
+//   - A rotation or adoption seal names the file. It must match that seal
+//     exactly.
+//   - No seal names it, and the last record is a checkpoint or the close seal
+//     of the active file. The active file must then start with the bytes that
+//     seal covers, as the bytes after the last checkpoint are not sealed yet.
+//     Any other file is covered only when it starts with them: it is being
+//     rotated, or the process stopped between the rotation and its seal.
+//   - Any other file is not covered. That is not an error here: whether it
+//     may be read is for the caller to decide.
+func VerifyFile(path string, records []Record) (bool, error) {
 	if err := verifyChain(records); err != nil {
-		return FileVerifyResult{}, err
+		return false, err
 	}
 	fileSize, digest, err := fileDigest(path, -1)
 	if err != nil {
-		return FileVerifyResult{}, err
+		return false, err
 	}
-	fileDigestHex := hex.EncodeToString(digest)
-	res := FileVerifyResult{FileSize: fileSize}
-	windowCount, err := countWindow(records, opts)
-	if err != nil {
-		return FileVerifyResult{}, err
+	if rec, ok := finalSeal(records, filepath.Base(path)); ok {
+		switch {
+		case fileSize > rec.Size:
+			return false, fmt.Errorf("logintegrity: %s has %d bytes, but seal seq %d covers %d: content was appended after the file was sealed", path, fileSize, rec.Seq, rec.Size)
+		case fileSize < rec.Size:
+			return false, fmt.Errorf("logintegrity: %s has %d bytes, but seal seq %d covers %d: bytes were removed after the seal was written", path, fileSize, rec.Seq, rec.Size)
+		case hex.EncodeToString(digest) != rec.Digest:
+			return false, fmt.Errorf("logintegrity: %s: digest mismatch", path)
+		}
+		return true, nil
 	}
-	res.WindowRecords = windowCount
-	base := filepath.Base(path)
-
-	// Prefer seals that name this file. A rotation seal names the file it
-	// sealed, and checkpoints/close name the active file, so this binds a seal
-	// to a file without relying on timestamps.
-	if rec, ok := rotationSeal(records, base); ok {
-		fillResult(&res, rec)
-		if rec.Size > fileSize {
-			return res, fmt.Errorf("logintegrity: %s has %d bytes, seal covers %d", path, fileSize, rec.Size)
-		}
-		if rec.Size < fileSize {
-			return res, fmt.Errorf("logintegrity: %s has %d bytes but its final seal covers %d: content was appended after rotation", path, fileSize, rec.Size)
-		}
-		if rec.Digest != fileDigestHex {
-			return res, fmt.Errorf("logintegrity: %s: digest mismatch", path)
-		}
-		if err := rec.verifyMAC(signer); err != nil {
-			return res, fmt.Errorf("logintegrity: %s: %w", path, err)
-		}
-		res.Verified = true
-		return res, nil
-	}
-	if rec, ok := activeSeal(records, base, fileSize, opts); ok {
-		fillResult(&res, rec)
-		if rec.Size > fileSize {
-			return res, fmt.Errorf("logintegrity: %s has %d bytes, seal covers %d", path, fileSize, rec.Size)
-		}
-		if !matchesPrefix(path, rec, nil) {
-			return res, fmt.Errorf("logintegrity: %s: digest mismatch", path)
-		}
-		if err := rec.verifyMAC(signer); err != nil {
-			return res, fmt.Errorf("logintegrity: %s: %w", path, err)
-		}
-		res.Verified = true
-		return res, nil
-	}
-
-	// A record whose sealed size equals the file size and whose digest matches
-	// describes exactly this file. Normally that is the rotation seal of a
-	// rotated file, but it also matches the active file when the last write
-	// happened to end on a checkpoint. Newest first so the latest seal wins.
-	for i := len(records) - 1; i >= 0; i-- {
-		rec := records[i]
-		if rec.Size != fileSize {
-			continue
-		}
-		if rec.Digest != fileDigestHex {
-			inside, err := inWindow(rec, opts)
-			if err != nil {
-				return FileVerifyResult{}, err
-			}
-			if inside {
-				fillResult(&res, rec)
-				return res, fmt.Errorf("logintegrity: %s: digest mismatch", path)
-			}
-			continue
-		}
-		if err := rec.verifyMAC(signer); err != nil {
-			fillResult(&res, rec)
-			return res, fmt.Errorf("logintegrity: %s: %w", path, err)
-		}
-		fillResult(&res, rec)
-		res.Verified = true
-		return res, nil
-	}
-
-	// A rotated file must not grow after its final seal: the rotation seal
-	// covers the whole file, so extra bytes are injected content, not a crash
-	// tail. The prefix still matches, which binds the seal to this file.
-	for i := len(records) - 1; i >= 0; i-- {
-		rec := records[i]
-		if rec.Reason != ReasonRotate || rec.Size < 0 || rec.Size >= fileSize {
-			continue
-		}
-		if !matchesPrefix(path, rec, nil) {
-			continue
-		}
-		fillResult(&res, rec)
-		return res, fmt.Errorf("logintegrity: %s has %d bytes but its final seal covers %d: content was appended after rotation", path, fileSize, rec.Size)
-	}
-
-	// Fallback for a file whose last seal only covers a prefix: the active file
-	// before its next checkpoint, or a file that was rotated after a crash.
-	// Restrict to the file's timestamp window so a seal from a neighbouring
-	// file is not mistaken for coverage.
-	cache := make(map[int64]string)
-	for i := len(records) - 1; i >= 0; i-- {
-		rec := records[i]
-		if rec.Size < 0 || rec.Size > fileSize {
-			continue
-		}
-		inside, err := inWindow(rec, opts)
-		if err != nil {
-			return FileVerifyResult{}, err
-		}
-		if !inside {
-			continue
-		}
-		if !matchesPrefix(path, rec, cache) {
-			continue
-		}
-		if err := rec.verifyMAC(signer); err != nil {
-			fillResult(&res, rec)
-			return res, fmt.Errorf("logintegrity: %s: %w", path, err)
-		}
-		fillResult(&res, rec)
-		res.Verified = true
-		return res, nil
-	}
-
-	// No seal matches. If a seal in the window expects more bytes than the file
-	// has, the file was truncated after being sealed.
-	for i := len(records) - 1; i >= 0; i-- {
-		rec := records[i]
-		if rec.Size <= fileSize {
-			continue
-		}
-		inside, err := inWindow(rec, opts)
-		if err != nil {
-			return FileVerifyResult{}, err
-		}
-		if !inside {
-			continue
-		}
-		fillResult(&res, rec)
-		return res, fmt.Errorf("logintegrity: %s has %d bytes, seal covers %d", path, fileSize, rec.Size)
-	}
-	return res, nil
-}
-
-// rotationSeal returns the rotation seal that names the file, newest first.
-func rotationSeal(records []Record, base string) (Record, bool) {
-	for i := len(records) - 1; i >= 0; i-- {
-		rec := records[i]
-		if rec.Reason == ReasonRotate && rec.File == base {
-			return rec, true
-		}
-	}
-	return Record{}, false
-}
-
-// activeSeal returns the newest checkpoint or close seal that names the active
-// file and fits within fileSize. It returns as soon as such a seal is found.
-// The newest seal is not always returned: when it is larger than the file, the
-// file was truncated after that seal was written, so older seals inside the
-// window are still worth checking for one that covers the surviving bytes.
-// Falling back to the newest seal when none fits lets the caller report the
-// truncation with the seal that should have covered the file.
-//
-// The timestamp window matters here: a previous process may have sealed a file
-// with the same base name before it was rotated away at startup, and those
-// records must not be applied to the new active file.
-func activeSeal(records []Record, base string, fileSize int64, opts FileVerifyOptions) (Record, bool) {
-	var newest Record
-	found := false
-	for i := len(records) - 1; i >= 0; i-- {
-		rec := records[i]
-		if rec.Reason == ReasonRotate || rec.File != base {
-			continue
-		}
-		inside, err := inWindow(rec, opts)
-		if err != nil || !inside {
-			continue
-		}
-		// Remember the newest seal first: if no seal fits the file, the caller
-		// still needs it to report the truncation. Keep scanning while it does
-		// not fit in case an older seal covers the bytes that remain.
-		if !found {
-			newest = rec
-			found = true
-		}
-		if rec.Size <= fileSize {
-			return rec, true
-		}
-	}
-	return newest, found
-}
-
-func fillResult(res *FileVerifyResult, rec Record) {
-	res.Seq = rec.Seq
-	res.SealedSize = rec.Size
-	res.SealedAt = rec.SealedAt
-}
-
-// matchesPrefix reports whether the first rec.Size bytes of path digest to the
-// record digest. cache avoids re-hashing the same prefix size.
-func matchesPrefix(path string, rec Record, cache map[int64]string) bool {
-	if rec.Size < 0 {
-		return false
-	}
-	got, ok := cache[rec.Size]
-	if !ok {
-		_, digest, err := fileDigest(path, rec.Size)
-		if err != nil {
-			return false
-		}
-		got = hex.EncodeToString(digest)
-		if cache != nil {
-			cache[rec.Size] = got
-		}
-	}
-	return got == rec.Digest
-}
-
-func inWindow(rec Record, opts FileVerifyOptions) (bool, error) {
-	sealedAt, err := time.Parse(time.RFC3339Nano, rec.SealedAt)
-	if err != nil {
-		return false, fmt.Errorf("logintegrity: parse record %d sealed_at: %w", rec.Seq, err)
-	}
-	if !opts.StartTime.IsZero() && sealedAt.Before(opts.StartTime) {
+	if len(records) == 0 || isFinal(records[len(records)-1]) {
 		return false, nil
 	}
-	if !opts.RotateTime.IsZero() && sealedAt.After(opts.RotateTime) {
+	last := records[len(records)-1]
+	active := last.File == filepath.Base(path)
+	if fileSize < last.Size {
+		if active {
+			return false, fmt.Errorf("logintegrity: %s has %d bytes, but seal seq %d covers %d: bytes were removed after the seal was written", path, fileSize, last.Seq, last.Size)
+		}
+		return false, nil
+	}
+	if fileSize != last.Size {
+		if _, digest, err = fileDigest(path, last.Size); err != nil {
+			return false, err
+		}
+	}
+	if hex.EncodeToString(digest) != last.Digest {
+		if active {
+			return false, fmt.Errorf("logintegrity: %s: digest mismatch", path)
+		}
 		return false, nil
 	}
 	return true, nil
 }
 
-func countWindow(records []Record, opts FileVerifyOptions) (int, error) {
-	n := 0
-	for i := range records {
-		inside, err := inWindow(records[i], opts)
-		if err != nil {
-			return 0, err
-		}
-		if inside {
-			n++
+// finalSeal returns the newest rotation or adoption seal that names the file.
+func finalSeal(records []Record, base string) (Record, bool) {
+	for i := len(records) - 1; i >= 0; i-- {
+		rec := records[i]
+		if rec.File == base && isFinal(rec) {
+			return rec, true
 		}
 	}
-	return n, nil
+	return Record{}, false
 }
 
 // fileDigest hashes path. A negative limit hashes the whole file; otherwise it

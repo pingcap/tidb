@@ -45,6 +45,18 @@ func (es *Extensions) Bootstrap(ctx BootstrapContext) error {
 	return nil
 }
 
+// Close invokes the close function of every extension. tidb-server calls it
+// once the server stopped serving, so an extension can flush and seal what it
+// holds before the process exits.
+func (es *Extensions) Close() {
+	if es == nil {
+		return
+	}
+	for _, m := range es.manifests {
+		m.Close()
+	}
+}
+
 // GetAccessCheckFuncs returns spec functions of the custom access check
 func (es *Extensions) GetAccessCheckFuncs() (funcs []AccessCheckFunc) {
 	if es == nil {

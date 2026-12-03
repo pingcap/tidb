@@ -937,6 +937,13 @@ func cleanup(svr *server.Server, storage kv.Storage, dom *domain.Domain) {
 	closeStmtSummary()
 	topsql.Close()
 	cgmon.StopCgroupMonitor()
+	// Last, once nothing writes any more: extensions flush and seal what they
+	// hold, the audit log writes its final seal here.
+	if extensions, err := extension.GetExtensions(); err == nil {
+		extensions.Close()
+	} else {
+		terror.Log(err)
+	}
 }
 
 func stringToList(repairString string) []string {

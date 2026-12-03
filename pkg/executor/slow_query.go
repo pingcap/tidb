@@ -1215,6 +1215,7 @@ type logFile struct {
 	compressed bool       // The file is compressed or not
 	path       string     // The path of the file, used to report it in diagnostics
 	encrypted  bool       // The file is encrypted with logcrypt
+	verified   bool       // The whole file matched an integrity seal (audit log only)
 }
 
 // getAllFiles is used to get all slow-log needed to parse, it is exported for test.
