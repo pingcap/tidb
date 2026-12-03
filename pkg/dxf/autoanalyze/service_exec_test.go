@@ -256,10 +256,12 @@ func TestAnalyzeUserTableOnServiceNode(t *testing.T) {
 	}, 10*time.Second, 50*time.Millisecond)
 	userTK.MustExec("create table sn (a int primary key, b int, index ib(b))")
 	userTK.MustExec("insert into sn values (1, 1), (2, 2), (3, 3)")
-	// run does not flush the stats deltas.
-	require.NoError(t, userDom.StatsHandle().Usage().DumpStatsDeltaToKV(true))
+	// The dispatcher flushes the stats deltas before it submits a task, and run does not.
 	snID, snRef := tableRef("sn")
+	require.NoError(t, autoanalyze.FlushStatsDelta(userTK.Session(), &snRef))
 	require.NoError(t, run(snRef, "analyze table %n.%n", "test", "sn"))
+	// A delta that was not flushed before the statement would add its rows again.
+	require.NoError(t, userDom.StatsHandle().Usage().DumpStatsDeltaToKV(true))
 	userTK.MustQuery("select count, modify_count from mysql.stats_meta where table_id = ?", snID).Check(testkit.Rows("3 0"))
 	var written atomic.Bool
 	writeErr := make(chan error, 1)

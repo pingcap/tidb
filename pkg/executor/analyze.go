@@ -34,6 +34,7 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core"
@@ -113,35 +114,29 @@ func flushStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, pla
 		// Whoever asks a node of another keyspace to analyze must first flush in the table's keyspace.
 		return nil
 	}
-	flushObjects := collectStatsDeltaFlushObjectsForAnalyze(plan)
-	if len(flushObjects) == 0 {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	return flushStatsDelta(ctx, sctx, collectStatsDeltaFlushObjectsForAnalyze(plan), func() []int64 {
+		return collectAnalyzeStatsDeltaTargetIDsForTest(plan)
+	})
+}
 
-	// HACK: test binaries have no real RPC peer to broadcast to; dump locally instead.
-	if runningUnderGoTest() {
-		flushedLocally, err := flushAnalyzeStatsDeltaForTest(ctx, sctx, plan)
-		if err != nil {
-			return err
+// FlushTableStatsDeltaForAnalyze flushes the pending stats deltas of the table and its partitions on
+// the TiDB servers of the session's keyspace, the same way ANALYZE does before it builds its tasks.
+// It is for a node that asks a node of another keyspace to analyze the table.
+func FlushTableStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, dbName ast.CIStr, tblInfo *model.TableInfo) error {
+	flushObjects := []*ast.StatsObject{{
+		StatsObjectScope: ast.StatsObjectScopeTable,
+		DBName:           dbName,
+		TableName:        tblInfo.Name,
+	}}
+	return flushStatsDelta(ctx, sctx, flushObjects, func() []int64 {
+		ids := []int64{tblInfo.ID}
+		if pi := tblInfo.GetPartitionInfo(); pi != nil {
+			for _, def := range pi.Definitions {
+				ids = append(ids, def.ID)
+			}
 		}
-		if flushedLocally {
-			return nil
-		}
-	}
-
-	stmt := &ast.FlushStmt{
-		Tp:           ast.FlushStatsDelta,
-		IsCluster:    true,
-		FlushObjects: flushObjects,
-	}
-	sql, err := restoreFlushStatsDeltaSQL(stmt)
-	if err != nil {
-		return err
-	}
-	return tryBroadcast(ctx, sctx, sql)
+		return ids
+	})
 }
 
 // tryBroadcast runs FLUSH STATS_DELTA ... CLUSTER to flush every TiDB's pending
@@ -212,7 +207,7 @@ func collectStatsDeltaFlushObjectsForAnalyze(plan *core.Analyze) []*ast.StatsObj
 	return flushObjects
 }
 
-func flushAnalyzeStatsDeltaForTest(ctx context.Context, sctx sessionctx.Context, plan *core.Analyze) (bool, error) {
+func flushAnalyzeStatsDeltaForTest(ctx context.Context, sctx sessionctx.Context, targetIDs func() []int64) (bool, error) {
 	canBroadcast, err := canBroadcastAnalyzeStatsDeltaForTest(ctx)
 	if err != nil {
 		return false, err
@@ -222,11 +217,11 @@ func flushAnalyzeStatsDeltaForTest(ctx context.Context, sctx sessionctx.Context,
 	if canBroadcast {
 		return false, nil
 	}
-	targetIDs := collectAnalyzeStatsDeltaTargetIDsForTest(plan)
-	if len(targetIDs) == 0 {
+	ids := targetIDs()
+	if len(ids) == 0 {
 		return false, nil
 	}
-	return true, domain.GetDomain(sctx).StatsHandle().Usage().DumpStatsDeltaToKV(true, targetIDs...)
+	return true, domain.GetDomain(sctx).StatsHandle().Usage().DumpStatsDeltaToKV(true, ids...)
 }
 
 func canBroadcastAnalyzeStatsDeltaForTest(ctx context.Context) (bool, error) {
@@ -1053,4 +1048,37 @@ func handleGlobalStats(needGlobalStats bool, globalStatsMap globalStatsMap, resu
 			}
 		}
 	}
+}
+
+// flushStatsDelta flushes the pending stats deltas of flushObjects on the TiDB servers. In a test
+// binary that cannot broadcast, it dumps the deltas of the IDs from targetIDs locally instead.
+func flushStatsDelta(ctx context.Context, sctx sessionctx.Context, flushObjects []*ast.StatsObject, targetIDs func() []int64) error {
+	if len(flushObjects) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// HACK: test binaries have no real RPC peer to broadcast to; dump locally instead.
+	if runningUnderGoTest() {
+		flushedLocally, err := flushAnalyzeStatsDeltaForTest(ctx, sctx, targetIDs)
+		if err != nil {
+			return err
+		}
+		if flushedLocally {
+			return nil
+		}
+	}
+
+	stmt := &ast.FlushStmt{
+		Tp:           ast.FlushStatsDelta,
+		IsCluster:    true,
+		FlushObjects: flushObjects,
+	}
+	sql, err := restoreFlushStatsDeltaSQL(stmt)
+	if err != nil {
+		return err
+	}
+	return tryBroadcast(ctx, sctx, sql)
 }
