@@ -181,6 +181,7 @@ mod executor_test_seqtest_seq_executor_test;
 mod ddl_db_test;
 mod ddl_job_submitter_test;
 mod ddl_tests_fastcreatetable_fastcreatetable_test;
+mod ddl_tests_indexmerge_merge_test;
 mod ddl_table_split_test;
 mod executor_copr_cache_test;
 mod executor_analyze_test;
