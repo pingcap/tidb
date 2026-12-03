@@ -409,15 +409,16 @@ func applyFastCheckSysSessionVars(sysVars, userVars *variable.SessionVars) {
 	}
 }
 
-func (w *checkIndexWorker) initSessCtx(se sessionctx.Context) (restore func()) {
+func (w *checkIndexWorker) initSessCtx(se sessionctx.Context) (restore func(), err error) {
 	sessVars := se.GetSessionVars()
 	backup := backupFastCheckSysSessionVars(sessVars)
 	applyFastCheckSysSessionVars(sessVars, w.sctx.GetSessionVars())
 	snapshot := w.e.Ctx().GetSessionVars().SnapshotTS
 	if snapshot != 0 {
-		_, err := se.GetSQLExecutor().ExecuteInternal(w.e.contextCtx, fmt.Sprintf("set session tidb_snapshot = %d", snapshot))
-		if err != nil {
+		if _, err = se.GetSQLExecutor().ExecuteInternal(w.e.contextCtx, fmt.Sprintf("set session tidb_snapshot = %d", snapshot)); err != nil {
 			logutil.BgLogger().Error("fail to set tidb_snapshot", zap.Error(err), zap.Uint64("snapshot ts", snapshot))
+			backup.restoreTo(sessVars)
+			return nil, err
 		}
 	}
 
@@ -429,7 +430,7 @@ func (w *checkIndexWorker) initSessCtx(se sessionctx.Context) (restore func()) {
 				logutil.BgLogger().Error("fail to set tidb_snapshot to 0", zap.Error(err))
 			}
 		}
-	}
+	}, nil
 }
 
 func queryToRow(ctx context.Context, se sessionctx.Context, sql string) ([]chunk.Row, error) {
@@ -513,7 +514,11 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 	if err != nil {
 		return err
 	}
-	restoreCtx := w.initSessCtx(se)
+	restoreCtx, err := w.initSessCtx(se)
+	if err != nil {
+		w.e.BaseExecutor.ReleaseSysSession(ctx, se)
+		return err
+	}
 	defer func() {
 		restoreCtx()
 		w.e.BaseExecutor.ReleaseSysSession(ctx, se)

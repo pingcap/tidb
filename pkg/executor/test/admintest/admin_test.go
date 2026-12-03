@@ -1282,6 +1282,11 @@ func TestFastAdminCheckTableWithMultiValuedIndex(t *testing.T) {
 	tk.MustExec("create table t_tz_mv (pk int primary key, ts timestamp, j json, index idx(ts, (cast(j as signed array))))")
 	tk.MustExec("insert into t_tz_mv values (1, '2025-01-01 08:00:00', '[1, 2]'), (2, '2025-06-15 23:30:00', '[3]')")
 	tk.MustExec("admin check table t_tz_mv")
+
+	// 15. Regression: table scan column projection skips unused leading BLOB and unrelated virtual columns.
+	tk.MustExec("create table t_proj (unused_blob blob, unused_vgen int as (pk + 100) virtual, pk int primary key, j json, index idx((cast(j as signed array))))")
+	tk.MustExec("insert into t_proj (unused_blob, pk, j) values (repeat('x', 1024), 1, '[1, 2]'), (repeat('y', 1024), 2, '[]'), (null, 3, null)")
+	tk.MustExec("admin check table t_proj")
 }
 
 func TestAdminCheckPartitionTableFailed(t *testing.T) {
