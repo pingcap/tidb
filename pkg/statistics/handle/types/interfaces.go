@@ -221,6 +221,16 @@ type PhysicalTableStatsGetter interface {
 	GetPhysicalTableStats(physicalTableID int64, tblInfo *model.TableInfo) *statistics.Table
 }
 
+// PhysicalIDsOfTable are the table ID or partition IDs of one table.
+type PhysicalIDsOfTable []int64
+
+// AnalyzeVersionChecker checks the analyze version of the stats that an ANALYZE replaces.
+type AnalyzeVersionChecker interface {
+	// AnalyzeVersionMatches reports whether the stats of each ID in physicalIDs are missing, pseudo,
+	// unanalyzed, or of requestedVersion.
+	AnalyzeVersionMatches(physicalIDs PhysicalIDsOfTable, requestedVersion int) bool
+}
+
 // NonPseudoPhysicalTableStatsGetter gives the cached statistics of a table or partition.
 type NonPseudoPhysicalTableStatsGetter interface {
 	// GetNonPseudoPhysicalTableStats retrieves the statistics for a physical table from cache. Unlike

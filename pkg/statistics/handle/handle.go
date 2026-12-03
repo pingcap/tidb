@@ -212,6 +212,7 @@ func NewHandle(
 		analyzeHandle: &analyze.Handle{
 			GoroutinePool:            statsPool,
 			PhysicalTableStatsGetter: tableStats,
+			AnalyzeVersionChecker:    analyze.NewTableStatsVersionChecker(tableStats),
 			StatsCacheLoader:         statsCache,
 			StatsMetaReader:          readWriter,
 			AnalyzeResultSaver:       readWriter,
