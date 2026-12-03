@@ -289,3 +289,64 @@ func TestDumpServiceColumnFilterValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestDumpServiceTablesListRejectsMissingTables(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create database test_dump")
+	tk.MustExec("create table test_dump.present (id int primary key, v varchar(32))")
+	tk.MustExec("insert into test_dump.present values (1, 'first'), (2, 'second'), (3, 'third')")
+	tk.MustExec("create view test_dump.present_view as select id from test_dump.present")
+
+	for _, testCase := range []struct {
+		name   string
+		tables []string
+		err    string
+	}{
+		{name: "mixed", tables: []string{"test_dump.present", "test_dump.missing"}, err: "--tables-list: table `test_dump`.`missing` does not exist"},
+		{name: "all missing", tables: []string{"test_dump.missing", "other_db.gone"}, err: "--tables-list: tables `other_db`.`gone`, `test_dump`.`missing` do not exist"},
+		{name: "all present", tables: []string{"test_dump.present"}},
+		{name: "different case", tables: []string{"TEST_DUMP.Present"}},
+		{name: "view", tables: []string{"test_dump.present", "test_dump.present_view"}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			socket := dumpservicetest.Start(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				dumpservicetest.ServeRequest(store, writer, request)
+			}))
+			conf := DefaultConfig()
+			conf.DumpService = (&url.URL{Scheme: "unix", Path: socket}).String()
+			conf.OutputDirPath = t.TempDir()
+			conf.StatusAddr = ""
+			conf.FileType = FileFormatCSVString
+			conf.NoHeader = true
+			conf.SpecifiedTables = true
+			var err error
+			conf.Tables, err = GetConfTables(testCase.tables)
+			require.NoError(t, err)
+			filter, err := ParseTableFilter(testCase.tables, []string{"*.*", DefaultTableFilter})
+			require.NoError(t, err)
+			conf.TableFilter = tf.CaseInsensitive(filter)
+			dumper, err := NewDumper(context.Background(), conf)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, dumper.Close()) })
+			err = dumper.Dump()
+			if testCase.err != "" {
+				require.EqualError(t, err, testCase.err)
+				entries, err := os.ReadDir(conf.OutputDirPath)
+				require.NoError(t, err)
+				require.Empty(t, entries, "a missing table must fail before files are written")
+				return
+			}
+			require.NoError(t, err)
+			files, err := filepath.Glob(filepath.Join(conf.OutputDirPath, "test_dump.present.*.csv"))
+			require.NoError(t, err)
+			var content []byte
+			for _, file := range files {
+				data, err := os.ReadFile(file)
+				require.NoError(t, err)
+				content = append(content, data...)
+			}
+			require.Equal(t, "1,\"first\"\r\n2,\"second\"\r\n3,\"third\"\r\n", string(content))
+		})
+	}
+}

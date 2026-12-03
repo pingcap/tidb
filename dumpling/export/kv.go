@@ -157,6 +157,7 @@ func (d *Dumper) loadKVTables(reader tidbmeta.Reader) ([]kvDatabaseTables, error
 		return nil, err
 	}
 	selected := make([]kvDatabaseTables, 0, len(databases))
+	var found []tableName
 	for _, database := range databases {
 		if database.State != model.StatePublic || !d.conf.TableFilter.MatchSchema(database.Name.O) {
 			continue
@@ -166,8 +167,11 @@ func (d *Dumper) loadKVTables(reader tidbmeta.Reader) ([]kvDatabaseTables, error
 			if err := d.tctx.Err(); err != nil {
 				return err
 			}
-			if table.State != model.StatePublic || table.IsView() || table.IsSequence() ||
-				!d.conf.TableFilter.MatchTable(database.Name.O, table.Name.O) {
+			if table.State != model.StatePublic || !d.conf.TableFilter.MatchTable(database.Name.O, table.Name.O) {
+				return nil
+			}
+			found = append(found, tableName{db: database.Name.O, table: table.Name.O})
+			if table.IsView() || table.IsSequence() {
 				return nil
 			}
 			tables = append(tables, table)
@@ -187,7 +191,37 @@ func (d *Dumper) loadKVTables(reader tidbmeta.Reader) ([]kvDatabaseTables, error
 	slices.SortFunc(selected, func(left, right kvDatabaseTables) int {
 		return model.LessDBInfo(left.database, right.database)
 	})
+	if d.conf.SpecifiedTables {
+		if err := checkKVSpecifiedTablesExist(d.conf.Tables, found); err != nil {
+			return nil, err
+		}
+	}
 	return selected, nil
+}
+
+// checkKVSpecifiedTablesExist reports tables requested by --tables-list that
+// are absent from the snapshot, because the table filter alone silently skips them.
+// found only holds names accepted by the table filter, so comparing them
+// case-insensitively keeps the filter's case rules.
+func checkKVSpecifiedTablesExist(requested DatabaseTables, found []tableName) error {
+	var missing []string
+	for db, tables := range requested {
+		for _, table := range tables {
+			if !slices.ContainsFunc(found, func(name tableName) bool {
+				return strings.EqualFold(name.db, db) && strings.EqualFold(name.table, table.Name)
+			}) {
+				missing = append(missing, fmt.Sprintf("`%s`.`%s`", escapeString(db), escapeString(table.Name)))
+			}
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	slices.Sort(missing)
+	if len(missing) == 1 {
+		return errors.Errorf("--tables-list: table %s does not exist", missing[0])
+	}
+	return errors.Errorf("--tables-list: tables %s do not exist", strings.Join(missing, ", "))
 }
 
 func (d *Dumper) prepareKVTableMeta(reader tidbmeta.Reader, databases []kvDatabaseTables) (map[tableName]*kvTableMeta, error) {
