@@ -21,6 +21,8 @@ package ddl_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -31,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
 )
@@ -255,6 +258,90 @@ func TestDDLHistoryBasic(t *testing.T) {
 		require.Empty(t, gotArgs.BuildSources)
 	}
 	kv.TxnEntrySizeLimit.Store(origLimit)
+
+	// Cancelled V2 ActionRenameTable jobs compacted to null RawArgs across either
+	// table or meta ErrEntryTooLarge fallbacks must remain listable via both
+	// ADMIN SHOW DDL JOBS and INFORMATION_SCHEMA.DDL_JOBS (falling back to job.TableName).
+	tk := testkit.NewTestKit(t, store)
+	longOldSchema := "db_old_" + strings.Repeat("s", 50)
+	longNewTable := "tbl_new_" + strings.Repeat("n", 50)
+	for _, tc := range []struct {
+		jobID    int64
+		oldTable string
+		metaOnly bool
+	}{
+		{jobID: 1000001, oldTable: "old_rename_tbl_table", metaOnly: false},
+		{jobID: 1000002, oldTable: "old_rename_tbl_meta", metaOnly: true},
+	} {
+		renameJob := &model.Job{
+			ID:         tc.jobID,
+			Version:    model.JobVersion2,
+			Type:       model.ActionRenameTable,
+			State:      model.JobStateCancelled,
+			SchemaName: "test",
+			TableName:  tc.oldTable,
+			BinlogInfo: &model.HistoryInfo{FinishedTS: 1},
+			Query:      "/* " + strings.Repeat("q", 3400) + " */ rename table " + tc.oldTable + " to " + longNewTable,
+		}
+		renameJob.FillArgs(&model.RenameTableArgs{
+			OldSchemaID:   2,
+			OldSchemaName: ast.NewCIStr(longOldSchema),
+			NewTableName:  ast.NewCIStr(longNewTable),
+		})
+		fullBytes, encErr := renameJob.Encode(true)
+		require.NoError(t, encErr)
+		renameJob.ClearDecodedArgs()
+
+		if tc.metaOnly {
+			kv.TxnEntrySizeLimit.Store(origLimit)
+		} else {
+			kv.TxnEntrySizeLimit.Store(uint64(len(fullBytes) + 20))
+		}
+		err = kv.RunInNewTxn(ctx, store, false, func(ctx context.Context, txn kv.Transaction) error {
+			if tc.metaOnly {
+				txn.SetOption(kv.SizeLimits, kv.TxnSizeLimits{
+					Entry: uint64(len(fullBytes) - 40),
+					Total: kv.TxnTotalSizeLimit.Load(),
+				})
+			}
+			m := meta.NewMutator(txn)
+			return ddl.AddHistoryDDLJob(context.Background(), sess, m, renameJob, false)
+		})
+		require.NoError(t, err)
+		kv.TxnEntrySizeLimit.Store(origLimit)
+
+		gotRename, getErr := ddl.GetHistoryJobByID(sessCtx, tc.jobID)
+		require.NoError(t, getErr)
+		require.Equal(t, model.JobStateCancelled, gotRename.State)
+		require.Equal(t, "null", string(gotRename.RawArgs))
+		require.NotNil(t, gotRename.BinlogInfo)
+		require.Nil(t, gotRename.BinlogInfo.TableInfo)
+		_, argErr := model.GetRenameTableArgs(gotRename)
+		require.Error(t, argErr)
+
+		jobIDStr := strconv.FormatInt(tc.jobID, 10)
+		showRows := tk.MustQuery("ADMIN SHOW DDL JOBS 10").Rows()
+		foundInShow := false
+		for _, row := range showRows {
+			if row[0] == jobIDStr {
+				foundInShow = true
+				require.Equal(t, "test", row[1])
+				require.Equal(t, tc.oldTable, row[2])
+				require.Equal(t, "rename table", row[3])
+				require.Equal(t, "cancelled", row[11])
+			}
+		}
+		require.True(t, foundInShow, "cancelled rename job %d not found in ADMIN SHOW DDL JOBS", tc.jobID)
+
+		tk.MustQuery(fmt.Sprintf(
+			"SELECT JOB_ID, DB_NAME, TABLE_NAME, JOB_TYPE, STATE FROM INFORMATION_SCHEMA.DDL_JOBS WHERE JOB_ID = %d",
+			tc.jobID,
+		)).Check(testkit.RowsWithSep("|", fmt.Sprintf("%s|test|%s|rename table|cancelled", jobIDStr, tc.oldTable)))
+		tk.MustQuery(fmt.Sprintf(
+			"SELECT JOB_ID, DB_NAME, TABLE_NAME, JOB_TYPE, STATE FROM INFORMATION_SCHEMA.DDL_JOBS WHERE DB_NAME = 'test' AND TABLE_NAME = '%s'",
+			tc.oldTable,
+		)).Check(testkit.RowsWithSep("|", fmt.Sprintf("%s|test|%s|rename table|cancelled", jobIDStr, tc.oldTable)))
+	}
 }
 
 func TestScanHistoryDDLJobsWithErrorLimit(t *testing.T) {

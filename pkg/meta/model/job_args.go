@@ -651,6 +651,9 @@ func GetRenameTableArgs(job *Job) (*RenameTableArgs, error) {
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	if args == nil {
+		return nil, errors.New("rename table args is nil")
+	}
 	// NewSchemaID is used for checkAndRenameTables, which is not set for rename table.
 	args.NewSchemaID = job.SchemaID
 	return args, nil

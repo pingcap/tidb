@@ -964,6 +964,105 @@ func TestStepSavepointPanicAndErrEntryTooLarge(t *testing.T) {
 			},
 		)
 	})
+
+	t.Run("near-limit cancelled rename table remains listable", func(t *testing.T) {
+		dbName := "db_near_limit_rename_" + strings.Repeat("d", 36)
+		srcTbl := "t_rename_src"
+		dstTbl := "t_rename_dst_" + strings.Repeat("n", 44)
+		tk.MustExec("CREATE DATABASE " + dbName)
+		t.Cleanup(func() {
+			tk.MustExec("DROP DATABASE IF EXISTS " + dbName)
+		})
+		tk.MustExec("USE " + dbName)
+		t.Cleanup(func() {
+			tk.MustExec("USE test")
+		})
+		tk.MustExec("CREATE TABLE " + srcTbl + " (a INT)")
+		withDDLErrorCountLimit(t, tk, 0)
+
+		origLimit := kv.TxnEntrySizeLimit.Load()
+		t.Cleanup(func() {
+			kv.TxnEntrySizeLimit.Store(origLimit)
+		})
+
+		var (
+			jobID      atomic.Int64
+			limitArmed atomic.Bool
+			snapErr    error
+			mu         sync.Mutex
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(jobW *model.JobW) {
+			if jobW.Job.Type != model.ActionRenameTable || jobW.Job.TableName != srcTbl {
+				return
+			}
+			jobID.Store(jobW.Job.ID)
+			if !limitArmed.Swap(true) {
+				jobKey := tablecodec.EncodeRowKeyWithHandle(metadef.TiDBDDLJobTableID, kv.IntHandle(jobW.Job.ID))
+				val, err := store.GetSnapshot(kv.MaxVersion).Get(context.Background(), jobKey)
+				mu.Lock()
+				snapErr = err
+				mu.Unlock()
+				if err == nil {
+					// Leave headroom below the error+history metadata growth so
+					// AddHistoryDDLJob hits ErrEntryTooLarge with full RenameTableArgs
+					// and succeeds once RawArgs is compacted to null.
+					kv.TxnEntrySizeLimit.Store(uint64(len(jobKey) + len(val.Value) + 64))
+				}
+			}
+		})
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob", `1*panic("injected rename step panic")`)
+
+		renameSQL := fmt.Sprintf("/* %s */ RENAME TABLE %s TO %s", strings.Repeat("q", 32*1024), srcTbl, dstTbl)
+		err := tk.ExecToErr(renameSQL)
+		kv.TxnEntrySizeLimit.Store(origLimit)
+
+		mu.Lock()
+		gotSnapErr := snapErr
+		mu.Unlock()
+		require.NoError(t, gotSnapErr)
+		require.True(t, limitArmed.Load())
+		require.ErrorContains(t, err, "panic in handling DDL logic and error count beyond the limitation 0, cancelled")
+
+		historyJob, getErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, getErr)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateCancelled, historyJob.State)
+		require.Equal(t, "null", string(historyJob.RawArgs))
+		require.NotNil(t, historyJob.BinlogInfo)
+		require.Nil(t, historyJob.BinlogInfo.TableInfo)
+		_, argErr := model.GetRenameTableArgs(historyJob)
+		require.Error(t, argErr)
+
+		histRows := tk.MustQuery(fmt.Sprintf("SELECT job_meta FROM mysql.tidb_ddl_history WHERE job_id = %d", jobID.Load())).Rows()
+		require.Len(t, histRows, 1)
+		tableHistoryJob := &model.Job{}
+		require.NoError(t, tableHistoryJob.Decode([]byte(histRows[0][0].(string))))
+		require.Equal(t, model.JobStateCancelled, tableHistoryJob.State)
+		require.Equal(t, "null", string(tableHistoryJob.RawArgs))
+
+		jobIDStr := strconv.FormatInt(jobID.Load(), 10)
+		showRows := tk.MustQuery("ADMIN SHOW DDL JOBS 10").Rows()
+		foundInShow := false
+		for _, row := range showRows {
+			if row[0] == jobIDStr {
+				foundInShow = true
+				require.Equal(t, dbName, row[1])
+				require.Equal(t, srcTbl, row[2])
+				require.Equal(t, "rename table", row[3])
+				require.Equal(t, "cancelled", row[11])
+			}
+		}
+		require.True(t, foundInShow, "cancelled rename job %d not found in ADMIN SHOW DDL JOBS", jobID.Load())
+
+		tk.MustQuery(fmt.Sprintf(
+			"SELECT JOB_ID, DB_NAME, TABLE_NAME, JOB_TYPE, STATE FROM INFORMATION_SCHEMA.DDL_JOBS WHERE JOB_ID = %d",
+			jobID.Load(),
+		)).Check(testkit.RowsWithSep("|", fmt.Sprintf("%s|%s|%s|rename table|cancelled", jobIDStr, dbName, srcTbl)))
+		tk.MustQuery(fmt.Sprintf(
+			"SELECT JOB_ID, DB_NAME, TABLE_NAME, JOB_TYPE, STATE FROM INFORMATION_SCHEMA.DDL_JOBS WHERE DB_NAME = '%s' AND TABLE_NAME = '%s' AND JOB_TYPE = 'rename table'",
+			dbName, srcTbl,
+		)).Check(testkit.RowsWithSep("|", fmt.Sprintf("%s|%s|%s|rename table|cancelled", jobIDStr, dbName, srcTbl)))
+	})
 }
 
 func TestMultiSchemaRollbackSubJobPanicAdvancesAndFinishes(t *testing.T) {

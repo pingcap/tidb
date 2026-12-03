@@ -103,7 +103,9 @@ Affinity groups follow two rules:
   history still hits `kv.ErrEntryTooLarge` after cleanup has run,
   `AddHistoryDDLJob` compacts or clears the job arguments (retaining compact
   `NewMLogID` args for cancelled `ActionMViewRefreshOutOfPlaceCutover` jobs so
-  deferred placement GC can still clean up the replacement log) and retries so
+  deferred placement GC can still clean up the replacement log, while
+  `GetRenameTableArgs` rejects null V2 args so `ADMIN SHOW DDL JOBS` and
+  `INFORMATION_SCHEMA.DDL_JOBS` fall back to `job.TableName`) and retries so
   cancellation stays bounded. For partition truncation, cleanup preserves groups
   for IDs already in committed definitions.
   The helper covers PD committing only part of a creation request, groups left

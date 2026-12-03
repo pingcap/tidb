@@ -524,6 +524,29 @@ func TestRenameTableArgs(t *testing.T) {
 		args, err := GetRenameTableArgs(j2)
 		require.NoError(t, err)
 		require.Equal(t, inArgs, args)
+
+		// Compacted history jobs can persist null raw_args; GetRenameTableArgs
+		// must not panic on null arguments.
+		nullJob := &Job{
+			Version:  jobver,
+			Type:     ActionRenameTable,
+			SchemaID: 42,
+			RawArgs:  []byte("null"),
+		}
+		gotArgs, err := GetRenameTableArgs(nullJob)
+		if jobver == JobVersion2 {
+			require.Error(t, err)
+			require.Nil(t, gotArgs)
+			// Cached nil args on subsequent lookups must still return an error.
+			gotArgs, err = GetRenameTableArgs(nullJob)
+			require.Error(t, err)
+			require.Nil(t, gotArgs)
+		} else {
+			require.NoError(t, err)
+			require.NotNil(t, gotArgs)
+			require.Empty(t, gotArgs.NewTableName.L)
+			require.Equal(t, int64(42), gotArgs.NewSchemaID)
+		}
 	}
 }
 
