@@ -184,6 +184,44 @@ pub trait KvTableBackfill {
     ) -> Result<ReorgBatch, KvTableError>;
 }
 
+/// Go `testCheckReorgTimeout` (`ddl/column.go`): `MockReorgTimeoutInOneRegion`
+/// times out once.
+pub static TEST_CHECK_REORG_TIMEOUT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Go `mockNotOwnerErrOnce` (`ddl/index.go`): makes sure `notOwnerErr`
+/// is only mocked once.
+pub static MOCK_NOT_OWNER_ERR_ONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Go `baseIndexWorker.getIndexRecord`'s `MockGetIndexRecordErr`: the
+/// row's index record fails to decode, or the worker is no longer the
+/// owner once.
+fn mock_get_index_record_err(index: &Index, handle: &TableHandle) -> Option<KvTableError> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let once = |from: u32, to: u32| MOCK_NOT_OWNER_ERR_ONCE.compare_exchange(from, to, SeqCst, SeqCst).is_ok();
+    let mut failure = None;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/MockGetIndexRecordErr", |val| {
+        let Some(val) = val.as_string() else { return };
+        let name = index.read().name.original().to_owned();
+        failure = match val.as_str() {
+            "cantDecodeRecordErr" => Some(tidb_dbterror::ERR_CANT_DECODE_RECORD.gen_with_stack_by_args(&[
+                "index".to_owned().into(),
+                "mock can't decode record error".to_owned().into(),
+            ])),
+            "modifyColumnNotOwnerErr" if name == "_Idx$_idx_0" && handle.int_value() == Some(7168) && once(0, 1) => {
+                Some(tidb_dbterror::ERR_NOT_OWNER.gen_with_stack_by_args(&[]))
+            }
+            // For the case of the old TiDB version(do not exist the element
+            // information) is upgraded to the new TiDB version. First step,
+            // we need to exit "addPhysicalTableIndex".
+            "addIdxNotOwnerErr" if name == "idx2" && handle.int_value() == Some(6144) && once(1, 2) => {
+                Some(tidb_dbterror::ERR_NOT_OWNER.gen_with_stack_by_args(&[]))
+            }
+            _ => None,
+        };
+    });
+    failure.map(|error| KvTableError::Mysql(tidb_terror::MysqlError::from_terror(&error)))
+}
+
 impl KvTableBackfill for TableCommon {
     fn physical_record_range(
         &mut self,
@@ -357,9 +395,15 @@ impl KvTableBackfill for TableCommon {
         // Go `batchCheckUniqueKey`: the batch's distinct keys read once; a key
         // the batch itself files counts for the rows after it.
         let mut filed: HashMap<Vec<u8>, TableHandle> = HashMap::new();
+        // Go `len(idxRecords)`: one record per index entry the rows make.
+        let mut idx_record_num = 0usize;
         for (row_key, handle, row) in &rows {
             batch.scanned += 1;
+            if let Some(error) = mock_get_index_record_err(&index, handle) {
+                return Err(error);
+            }
             let entries = self.index_entries_for_write(&index, row, handle, physical_id, &zone)?;
+            idx_record_num += entries.len();
             let mut skip = index.read().unique;
             let mut pending = Vec::with_capacity(entries.len());
             for entry in entries {
@@ -432,6 +476,13 @@ impl KvTableBackfill for TableCommon {
             }
             batch.added += 1;
         }
+        // Go `addIndexTxnWorker.BackfillData`, after `batchCheckUniqueKey`.
+        // Go's worker fetches every index's records in one batch; this one
+        // backfills a single index per call, so it reports that index's.
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/addIndexTxnWorkerBackfillData",
+            &mut idx_record_num,
+        );
         Ok(batch)
     }
 
@@ -786,6 +837,23 @@ impl KvTableBackfill for TableCommon {
                     Some((_, _, count)) => *count += 1,
                     None => warnings.push((warning.code, warning.message, 1)),
                 }
+            }
+            // Go `getRowRecord`'s `MockReorgTimeoutInOneRegion`: the row
+            // with handle 3000 fails its batch once with
+            // `ErrWaitReorgTimeout`.
+            let mut timed_out = false;
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/MockReorgTimeoutInOneRegion", |val| {
+                timed_out = val.as_bool() == Some(true)
+                    && handle.int_value() == Some(3000)
+                    && TEST_CHECK_REORG_TIMEOUT
+                        .compare_exchange(0, 1, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+                        .is_ok();
+            });
+            if timed_out {
+                failure = Some(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
+                    &tidb_dbterror::ERR_WAIT_REORG_TIMEOUT.gen_with_stack_by_args(&[]),
+                )));
+                break;
             }
             // The row as Go re-encodes it: every column it has, each at its
             // offset, with the changing column's value added.

@@ -449,7 +449,17 @@ pub trait DdlExec {
         // Go `DDLExec.Next`'s `NewTxnInStmt` (`executor/ddl.go:151`).
         self.new_txn_in_stmt()?;
         self.record_new_txn_in_stmt();
-        let executed = self.execute_ddl(sql, parsed).map_err(|error| self.ddl_to_err(error, stmt_schema_ver));
+        // Go `exec.Next`'s recover (`executor/internal/exec/executor.go:451`):
+        // a panic in `DDLExec.Next` answers `util.GetRecoverError`, after
+        // Next's deferred `IsDDLJobInQueue` reset and without `toErr`.
+        let executed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.execute_ddl(sql, parsed)
+        })) {
+            Ok(executed) => executed.map_err(|error| self.ddl_to_err(error, stmt_schema_ver)),
+            Err(payload) => Err(map_error(DriverError::from(
+                tidb_driver_error::panic_recovery::get_recover_error(payload.as_ref()),
+            ))),
+        };
         // Go `DDLExec.Next`'s deferred `StmtCtx.IsDDLJobInQueue.Store(false)`.
         self.clear_ddl_job_in_queue();
         executed?;

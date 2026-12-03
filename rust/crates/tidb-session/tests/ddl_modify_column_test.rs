@@ -262,3 +262,29 @@ fn test_modify_column_with_indexes_write_conflict() {
     }
     drop(load_diffs.lock().unwrap().take());
 }
+
+/// Go `TestModifyColumnTypeWhenInterception`: a reorg timeout in one region
+/// (`MockReorgTimeoutInOneRegion`) re-runs the job, and every row's warning
+/// is still counted once.
+#[test]
+fn test_modify_column_type_when_interception() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+
+    // Test normal warnings.
+    tk.must_exec("create table t(a int primary key, b decimal(4,2))");
+
+    let count = 1024 * 4;
+    // Add some rows.
+    let values = (1..=count).map(|i| format!("({i}, {:.6})", 11.22)).collect::<Vec<_>>().join(",");
+    tk.must_exec(&format!("insert into t values{values}"));
+    // Make the regions scale like: [1, 1024), [1024, 2048), [2048, 3072), [3072, 4096]
+    tk.must_query("split table t between(0) and (4096) regions 4");
+
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/MockReorgTimeoutInOneRegion", "return(true)");
+    tk.must_exec("alter table t modify column b decimal(3,1)");
+    tk.must_query("show warnings").check([
+        "Warning 1292 4096 warnings with this error code, first warning: Truncated incorrect DECIMAL value: '11.22'",
+    ]);
+    assert_eq!(tidb_ddl_build::table_backfill::TEST_CHECK_REORG_TIMEOUT.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

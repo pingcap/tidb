@@ -1977,6 +1977,7 @@ where
         let mut checks = 0;
         let mut notify = self.scheduler.ddl_job_done_ch_map.load(ddl_job_id);
         loop {
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/storeCloseInLoop", &mut ());
             match notify.as_ref() {
                 // A closed signal is read once; later rounds wait on the
                 // ticker alone.

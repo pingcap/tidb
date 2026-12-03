@@ -746,6 +746,7 @@ pub fn add_table_partitions(
                 // Comparing only `less_than.last()` against `added.first()`
                 // let `ADD PARTITION (p2 VALUES LESS THAN (30), p3 VALUES
                 // LESS THAN (20))` through -- Go answers 1493.
+                crate::table_partition_range::check_partition_by_range_err();
                 let mut current = match less_than.last() {
                     Some(RangeBound::MaxValue) => {
                         return Err(tidb_terror::MysqlError::from_terror(
@@ -837,6 +838,7 @@ pub fn add_table_partitions(
                 // THEMSELVES were accepted.
                 let mut combined = less_than.clone();
                 combined.extend(added_bounds.iter().cloned());
+                crate::table_partition_range::check_partition_by_range_err();
                 crate::table_partition_range::check_partition_by_range(
                     &combined,
                     field_types,

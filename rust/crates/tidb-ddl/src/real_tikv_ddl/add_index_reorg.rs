@@ -615,7 +615,17 @@ impl ReorgSlot {
             Ok(result) => {
                 self.lock().take();
                 take_warnings(warnings);
-                result
+                // Go `runReorgJob` returns the reorganization's error as it
+                // is, and every caller answers `ErrWaitReorgTimeout` as its
+                // own wait timing out: the job keeps its state and re-runs.
+                result.map(|result| match result {
+                    ReorgResult::Failed { rows, identity: Some(identity), .. }
+                        if identity == tidb_dbterror::ERR_WAIT_REORG_TIMEOUT.identity() =>
+                    {
+                        ReorgResult::Progress(rows)
+                    }
+                    result => result,
+                })
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunReorgJobTimeout", &mut ());
@@ -755,6 +765,22 @@ where
             {
                 panic!("panic test in reorgPartitionAfterDataCopy");
             }
+            // Go `modifyTableColumn`'s `mockInfiniteReorgLogic`: the
+            // column rewrite signals it runs and waits for its step context
+            // to be cancelled.
+            if reorg.column.is_some()
+                && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockInfiniteReorgLogic").is_some()
+            {
+                let _ = TEST_REORG_GOROUTINE_RUNNING.0.send(());
+                while !step_cancelled.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // Job is cancelled. So it can't be done.
+                let error = tidb_terror::MysqlError::from_terror(
+                    &tidb_dbterror::ERR_CANCELLED_DDL_JOB.gen_with_stack_by_args(&[]),
+                );
+                return Ok(sql_failure(&error.into(), total.load(Ordering::SeqCst)));
+            }
             run_local_reorg(
                 &opener,
                 timeout,
@@ -783,6 +809,13 @@ where
         })
     })
 }
+
+/// Go `TestReorgGoroutineRunning` (`ddl/column.go`): only used in test to
+/// indicate the reorg goroutine has been started (an unbuffered channel).
+pub static TEST_REORG_GOROUTINE_RUNNING: std::sync::LazyLock<(
+    crossbeam_channel::Sender<()>,
+    crossbeam_channel::Receiver<()>,
+)> = std::sync::LazyLock::new(|| crossbeam_channel::bounded(0));
 
 /// Go's local `reorgFn` from `handle` on: every physical table's backfill or
 /// temp-index merge, `total` and `warnings` counting as it goes.

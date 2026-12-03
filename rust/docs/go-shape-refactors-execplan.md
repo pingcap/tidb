@@ -1054,6 +1054,24 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   violation (job 704); ALTER CONSTRAINT ENFORCED over a violating row is
   a session test (alter_check_enforced_rollback_source, Go master
   confirmed: 3819, NOT ENFORCED kept, rollback done/write only).
+- [x] R5-75 (2026-12-03) DDL failpoints CheckPartitionByRangeErr,
+  MockReorgTimeoutInOneRegion, addIndexTxnWorkerBackfillData,
+  mockInfiniteReorgLogic, storeCloseInLoop, MockGetIndexRecordErr
+  (getIndexRecord), mockInsertValueAfterCheckNull and
+  mockDelayInModifyColumnTypeWithData, with Go TestPartitionAddPanic,
+  TestModifyColumnTypeWhenInterception, TestModifyColumnWithIndex,
+  TestCancelCTCInReorgStateWillCauseGoroutineLeak, TestDoDDLJobQuit and
+  TestModifyColumnPartitionedTableRollbackCleanup. Found two mismatches:
+  a panic in DDLExec.Next unwound through the session where Go's exec.Next
+  recovers it into the statement's error (util.GetRecoverError), and a
+  backfill's ErrWaitReorgTimeout rolled the job back where Go's
+  runReorgJob callers keep the job's state and re-run it (now
+  ReorgResult::Progress, the wait timeout's own outcome). Deferred: the
+  reorg.go legacy-upgrade path as one unit (MockGetIndexRecordErr's two
+  getReorgInfo sites, Go's ErrDDLReorgElementNotExist answer with
+  SnapshotVer reset where Rust's get_ddl_reorg_handle answers an Encode
+  error, and TestModifyColumnReorgInfo, the only test that drives it);
+  PartitionBackfillData/NonClustered (multi_domain_test.go is unported).
 - [x] R5-74 (2026-12-03) analyzeSamplingBuild{Before,After}ReleaseCollectorMemory
   with Go TestAnalyzeV2ReleaseColumnCollectorMemoryImmediately. Found: the
   Rust subBuildWorker charged nothing to the columns executor's tracker; Go

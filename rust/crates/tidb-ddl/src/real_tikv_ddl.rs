@@ -48,6 +48,7 @@ use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
 use tidb_infoschema_issyncer::real_tikv_catalog::{SnapshotMetaSnapshot, TransactionMetaSnapshot};
 
 pub(crate) mod add_index_reorg;
+pub use add_index_reorg::TEST_REORG_GOROUTINE_RUNNING;
 /// Go `operator.AsyncPipeline` of the ingest backfill, as Go's test hooks see it.
 pub use add_index_reorg::ingest::PipelineError;
 pub use add_index_reorg::operators as backfilling_operators;

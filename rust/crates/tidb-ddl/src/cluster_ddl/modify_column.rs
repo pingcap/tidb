@@ -3139,6 +3139,22 @@ fn do_modify_column_type_with_data(
                 active.job.state = JobState::ROLLINGBACK;
                 return Err(error);
             }
+            // Go `mockInsertValueAfterCheckNull`: another of the worker's
+            // sessions runs the given statement; its failure cancels the job.
+            if let Some(sql) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockInsertValueAfterCheckNull")
+                .and_then(|val| val.as_string())
+            {
+                let pool = txn.session().pool;
+                let se = pool.get().map_err(|error| DdlPlanError::plain_refusal(error.message))?;
+                let kctx = tikv_client::util::with_internal_source_type(
+                    &tikv_client::trace::TraceContext::new(),
+                    tidb_kv::INTERNAL_TXN_DDL,
+                );
+                if let Err(error) = se.get_restricted_sql_executor().exec_restricted_sql(&kctx, &[], &sql, &[]) {
+                    active.job.state = JobState::CANCELLED;
+                    return Err(DdlPlanError::plain_refusal(error.to_string()));
+                }
+            }
             check_table_info_valid(&target.info)?;
             let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
             active.job.schema_state = SchemaState::DELETE_ONLY;
@@ -3440,6 +3456,9 @@ fn do_reorg_work_for_modify_column(
         }
         None | Some(ReorgResult::Interrupted) => {
             let handle = add_index::get_ddl_reorg_handle(snapshot, active)?;
+            // Go: a failpoint to pause here and verify other components
+            // (`curl -X PUT -d "pause" .../mockDelayInModifyColumnTypeWithData`).
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockDelayInModifyColumnTypeWithData", |_| {});
             ColumnReorgVisit::Step(reorg_request(
                 &active.job,
                 request(active, ReorgStageRequest::Run(handle)),

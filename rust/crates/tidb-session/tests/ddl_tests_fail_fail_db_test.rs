@@ -345,3 +345,20 @@ fn test_partition_add_index_gc() {
     let _safe_point = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockUpdateCachedSafePoint", "return(true)");
     tk.must_exec("alter table partition_add_idx add index idx (id, hired)");
 }
+
+/// Go `TestPartitionAddPanic` (`pkg/ddl/tests/fail/fail_db_test.go`): the
+/// RANGE check panicking (`CheckPartitionByRangeErr`) fails ADD PARTITION
+/// with the recovered error, and the table keeps its partitions.
+#[test]
+fn test_partition_add_panic() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test;");
+    tk.must_exec("drop table if exists t;");
+    tk.must_exec("create table t (a int) partition by range(a) (partition p0 values less than (10));");
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/CheckPartitionByRangeErr", "return(true)");
+
+    assert!(tk.exec("alter table t add partition (partition p1 values less than (20));").is_err());
+    let result = tk.must_query("show create table t").rows()[0][1].clone();
+    assert!(result.contains("PARTITION `p0` VALUES LESS THAN (10)"), "{result}");
+    assert!(!result.contains("PARTITION `p0` VALUES LESS THAN (20)"), "{result}");
+}

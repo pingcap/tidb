@@ -21,6 +21,7 @@ use tidb_jemalloc as _;
 tidb_planner_init::link!();
 
 mod planner_core_casetest_index_index_test;
+mod session_test_session_test;
 mod session_test_variable_variable_test;
 mod support;
 
@@ -110,6 +111,7 @@ mod db_integration_b103_source;
 mod db_integration_ddl_types_source;
 mod db_rename_b103_source;
 mod db_table_b103_source;
+mod ddl_column_test;
 mod ddl_column_type_change_test;
 mod ddl_db_change_test;
 mod ddl_db_integration_test;

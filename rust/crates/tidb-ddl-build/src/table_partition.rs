@@ -414,6 +414,7 @@ fn build_table_partitioning_inner(
             ));
         }
         check_partition_columns_unique(&dependencies)?;
+        super::table_partition_range::check_partition_by_range_err();
         super::table_partition_range::check_partition_by_range(
             &less_than,
             &field_types,
@@ -534,6 +535,7 @@ fn build_table_partitioning_inner(
         unsigned,
     } = &kind
     {
+        super::table_partition_range::check_partition_by_range_err();
         super::table_partition_range::check_range_partition_value(less_than, *unsigned)?;
     }
     if let Some(duplicate) = deferred {
