@@ -529,8 +529,14 @@ func TestNewImportControllerLocalBackendStartFailure(t *testing.T) {
 
 type checkpointTestStorage struct {
 	storeapi.Storage
-	uri        string
-	failWrites bool
+	uri            string
+	failWrites     bool
+	failDeletes    bool
+	failRenames    bool
+	respectContext bool
+	writeCtx       context.Context
+	deleteCtx      context.Context
+	renameCtx      context.Context
 }
 
 func (s *checkpointTestStorage) URI() string {
@@ -541,10 +547,36 @@ func (s *checkpointTestStorage) URI() string {
 }
 
 func (s *checkpointTestStorage) WriteFile(ctx context.Context, name string, data []byte) error {
+	s.writeCtx = ctx
+	if s.respectContext && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if s.failWrites {
 		return errors.New("checkpoint marker write failed")
 	}
 	return s.Storage.WriteFile(ctx, name, data)
+}
+
+func (s *checkpointTestStorage) DeleteFile(ctx context.Context, name string) error {
+	s.deleteCtx = ctx
+	if s.respectContext && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if s.failDeletes {
+		return errors.New("checkpoint removal failed")
+	}
+	return s.Storage.DeleteFile(ctx, name)
+}
+
+func (s *checkpointTestStorage) Rename(ctx context.Context, oldName, newName string) error {
+	s.renameCtx = ctx
+	if s.respectContext && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if s.failRenames {
+		return errors.New("checkpoint rename failed")
+	}
+	return s.Storage.Rename(ctx, oldName, newName)
 }
 
 func TestCompletedFileCheckpointCannotResume(t *testing.T) {
@@ -595,7 +627,7 @@ func TestCompletedFileCheckpointCannotResume(t *testing.T) {
 			oldCfg.TaskID = 123
 			oldCfg.TikvImporter.Backend = config.BackendTiDB
 			require.NoError(t, cpdb.Initialize(ctx, oldCfg, map[string]*importdef.DBInfo{}))
-			require.NoError(t, cpdb.MarkCompleted())
+			require.NoError(t, cpdb.MarkCompleted(ctx))
 
 			cfg := config.NewConfig()
 			cfg.TaskID = 456
@@ -619,6 +651,55 @@ func TestCompletedFileCheckpointCannotResume(t *testing.T) {
 
 func TestCleanCheckpointsMarksFileCompleted(t *testing.T) {
 	ctx := context.Background()
+	t.Run("cancellation after import still marks remote file", func(t *testing.T) {
+		taskCtx, cancel := context.WithCancel(ctx)
+		storage := &checkpointTestStorage{Storage: objstore.NewMemStorage(), respectContext: true}
+		cpdb, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(taskCtx, storage.URI(), storage, "cp.pb")
+		require.NoError(t, err)
+		cfg := config.NewConfig()
+		cfg.Checkpoint.Enable = true
+		cfg.Checkpoint.KeepAfterSuccess = config.CheckpointOrigin
+		require.NoError(t, cpdb.Initialize(taskCtx, cfg, map[string]*importdef.DBInfo{}))
+		cancel()
+
+		controller := &Controller{cfg: cfg, checkpointsDB: cpdb, saveCpCh: make(chan saveCp)}
+		require.NoError(t, controller.cleanCheckpoints(taskCtx))
+		reopened, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(ctx, storage.URI(), storage, "cp.pb")
+		require.NoError(t, err)
+		require.True(t, reopened.IsCompleted())
+	})
+	for _, tc := range []struct {
+		name string
+		keep config.CheckpointKeepStrategy
+	}{
+		{name: "cancellation still removes remote file", keep: config.CheckpointRemove},
+		{name: "cancellation still renames remote file", keep: config.CheckpointRename},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			taskCtx, cancel := context.WithCancel(ctx)
+			storage := &checkpointTestStorage{Storage: objstore.NewMemStorage(), respectContext: true}
+			cpdb, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(taskCtx, storage.URI(), storage, "cp.pb")
+			require.NoError(t, err)
+			cfg := config.NewConfig()
+			cfg.TaskID = 123
+			cfg.Checkpoint.Enable = true
+			cfg.Checkpoint.KeepAfterSuccess = tc.keep
+			require.NoError(t, cpdb.Initialize(taskCtx, cfg, map[string]*importdef.DBInfo{}))
+			cancel()
+
+			controller := &Controller{cfg: cfg, checkpointsDB: cpdb, saveCpCh: make(chan saveCp)}
+			require.NoError(t, controller.cleanCheckpoints(taskCtx))
+			exists, err := storage.FileExists(ctx, "cp.pb")
+			require.NoError(t, err)
+			require.False(t, exists)
+			if tc.keep == config.CheckpointRename {
+				backup, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(ctx, storage.URI(), storage, "cp.pb.123.bak")
+				require.NoError(t, err)
+				require.True(t, backup.IsCompleted())
+			}
+		})
+	}
+
 	t.Run("ordinary disabled checkpoint", func(t *testing.T) {
 		cfg := config.NewConfig()
 		cfg.Checkpoint.Enable = false
@@ -634,10 +715,16 @@ func TestCleanCheckpointsMarksFileCompleted(t *testing.T) {
 		name              string
 		keep              config.CheckpointKeepStrategy
 		failWrite         bool
+		failDelete        bool
+		failRename        bool
 		disableCheckpoint bool
 	}{
 		{name: "origin retention", keep: config.CheckpointOrigin},
-		{name: "marker write failure", keep: config.CheckpointRemove, failWrite: true},
+		{name: "marker write failure warns on retained file", keep: config.CheckpointOrigin, failWrite: true},
+		{name: "marker write failure falls back to removal", keep: config.CheckpointRemove, failWrite: true},
+		{name: "marker and removal failure leaves unsafe file", keep: config.CheckpointRemove, failWrite: true, failDelete: true},
+		{name: "marker write failure falls back to rename", keep: config.CheckpointRename, failWrite: true},
+		{name: "marker and rename failure leaves unsafe file", keep: config.CheckpointRename, failWrite: true, failRename: true},
 		{name: "storage override with checkpoints disabled", keep: config.CheckpointRemove, disableCheckpoint: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -651,12 +738,42 @@ func TestCleanCheckpointsMarksFileCompleted(t *testing.T) {
 			require.NoError(t, cpdb.Initialize(ctx, cfg, map[string]*importdef.DBInfo{}))
 
 			storage.failWrites = tc.failWrite
+			storage.failDeletes = tc.failDelete
+			storage.failRenames = tc.failRename
 			controller := &Controller{cfg: cfg, checkpointsDB: cpdb, saveCpCh: make(chan saveCp)}
 			err = controller.cleanCheckpoints(ctx)
-			if tc.failWrite {
+			if tc.failWrite && (tc.failDelete || tc.keep == config.CheckpointRename || tc.keep == config.CheckpointOrigin) {
 				require.ErrorContains(t, err, "checkpoint marker write failed")
+				if tc.keep == config.CheckpointRename && !tc.failRename {
+					require.ErrorContains(t, err, "renamed backup is unsafe to reuse")
+					require.ErrorContains(t, err, ".123.bak")
+				} else {
+					require.ErrorContains(t, err, "choose another checkpoint file path")
+				}
+				if tc.failDelete {
+					require.ErrorContains(t, err, "checkpoint removal failed")
+				}
+				if tc.failRename {
+					require.ErrorContains(t, err, "checkpoint rename failed")
+				}
 			} else {
 				require.NoError(t, err)
+			}
+			if tc.failWrite && !tc.failDelete && !tc.failRename && tc.keep != config.CheckpointOrigin {
+				exists, err := storage.FileExists(ctx, "cp.pb")
+				require.NoError(t, err)
+				require.False(t, exists)
+				if tc.keep == config.CheckpointRename {
+					backup, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(ctx, storage.URI(), storage, "cp.pb.123.bak")
+					require.NoError(t, err)
+					require.False(t, backup.IsCompleted())
+				}
+			}
+			if tc.failWrite && tc.keep == config.CheckpointRemove {
+				require.False(t, storage.writeCtx == storage.deleteCtx, "removal must have a fresh timeout after marker failure")
+			}
+			if tc.failWrite && tc.keep == config.CheckpointRename {
+				require.False(t, storage.writeCtx == storage.renameCtx, "rename must have a fresh timeout after marker failure")
 			}
 
 			reopened, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(ctx, storage.URI(), storage, "cp.pb")

@@ -297,7 +297,7 @@ func TestRemoveAllCheckpoints(t *testing.T) {
 
 		cfg := newTestConfig()
 		require.NoError(t, fileDB.Initialize(ctx, cfg, map[string]*importdef.DBInfo{}))
-		require.NoError(t, fileDB.MarkCompleted())
+		require.NoError(t, fileDB.MarkCompleted(ctx))
 
 		reopened, err := checkpoints.NewFileCheckpointsDB(ctx, path)
 		require.NoError(t, err)
@@ -323,7 +323,7 @@ func TestRemoveAllCheckpoints(t *testing.T) {
 		require.NoError(t, err)
 		cfg := newTestConfig()
 		require.NoError(t, fileDB.Initialize(ctx, cfg, map[string]*importdef.DBInfo{}))
-		require.NoError(t, fileDB.MarkCompleted())
+		require.NoError(t, fileDB.MarkCompleted(ctx))
 
 		err = fileDB.RemoveCheckpoint(ctx, common.AllTables)
 		require.ErrorContains(t, err, "checkpoint delete failed")
@@ -343,7 +343,7 @@ func TestRemoveAllCheckpoints(t *testing.T) {
 		require.NoError(t, err)
 		cfg := newTestConfig()
 		require.NoError(t, fileDB.Initialize(ctx, cfg, map[string]*importdef.DBInfo{}))
-		require.NoError(t, fileDB.MarkCompleted())
+		require.NoError(t, fileDB.MarkCompleted(ctx))
 		require.NoError(t, fileDB.MoveCheckpoints(ctx, cfg.TaskID))
 		require.NoError(t, fileDB.Close())
 

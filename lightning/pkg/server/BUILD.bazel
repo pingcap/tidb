@@ -61,9 +61,10 @@ go_test(
     ],
     embed = [":server"],
     flaky = True,
-    shard_count = 10,
+    shard_count = 11,
     deps = [
         "//lightning/pkg/checkpoints",
+        "//lightning/pkg/importinto",
         "//lightning/pkg/importinto/mock",
         "//lightning/pkg/progress",
         "//pkg/lightning/config",

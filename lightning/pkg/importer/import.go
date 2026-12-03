@@ -1870,16 +1870,39 @@ func (rc *Controller) cleanCheckpoints(ctx context.Context) error {
 
 	task := logger.Begin(zap.InfoLevel, "clean checkpoints")
 	var err error
+	cleanupCtx := ctx
 	if isFile {
-		err = fileDB.MarkCompleted()
+		markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+		err = fileDB.MarkCompleted(markCtx)
+		cancel()
+		// Give retention cleanup its own timeout if persisting the marker timed out.
+		cleanupCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+		defer cancel()
 	}
-	if err == nil && rc.cfg.Checkpoint.Enable {
+	if rc.cfg.Checkpoint.Enable {
 		switch rc.cfg.Checkpoint.KeepAfterSuccess {
 		case config.CheckpointRename:
-			err = rc.checkpointsDB.MoveCheckpoints(ctx, rc.cfg.TaskID)
+			moveErr := rc.checkpointsDB.MoveCheckpoints(cleanupCtx, rc.cfg.TaskID)
+			if moveErr == nil && err != nil {
+				err = errors.Annotatef(err, "import completed but checkpoint marker could not be written; renamed backup is unsafe to reuse (suffix .%d.bak); remove it or choose another checkpoint file path", rc.cfg.TaskID)
+			} else if moveErr != nil && err != nil {
+				err = errors.Annotate(multierr.Append(err, moveErr), "completed checkpoint could not be marked or renamed; choose another checkpoint file path or remove or rename the old file")
+			} else {
+				err = moveErr
+			}
 		case config.CheckpointRemove:
-			err = rc.checkpointsDB.RemoveCheckpoint(ctx, common.AllTables)
+			removeErr := rc.checkpointsDB.RemoveCheckpoint(cleanupCtx, common.AllTables)
+			if removeErr == nil {
+				err = nil
+			} else if err != nil {
+				err = errors.Annotate(multierr.Append(err, removeErr), "completed checkpoint could not be marked or removed; choose another checkpoint file path or remove or rename the old file")
+			} else {
+				err = removeErr
+			}
 		}
+	}
+	if isFile && err != nil && (!rc.cfg.Checkpoint.Enable || rc.cfg.Checkpoint.KeepAfterSuccess == config.CheckpointOrigin) {
+		err = errors.Annotate(err, "completed checkpoint could not be marked; choose another checkpoint file path or remove or rename the old file")
 	}
 	task.End(zap.ErrorLevel, err)
 	if err != nil {

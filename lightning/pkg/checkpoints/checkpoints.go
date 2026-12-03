@@ -1273,11 +1273,15 @@ func separateCompletePath(completePath string) (fileName string, newPath string,
 }
 
 func (cpdb *FileCheckpointsDB) save() error {
+	return cpdb.saveWithContext(cpdb.ctx)
+}
+
+func (cpdb *FileCheckpointsDB) saveWithContext(ctx context.Context) error {
 	serialized, err := cpdb.checkpoints.Marshal()
 	if err != nil {
 		return errors.Trace(err)
 	}
-	if err := cpdb.exStorage.WriteFile(cpdb.ctx, cpdb.fileName, serialized); err != nil {
+	if err := cpdb.exStorage.WriteFile(ctx, cpdb.fileName, serialized); err != nil {
 		return err
 	}
 	cpdb.removed = false
@@ -1292,13 +1296,13 @@ func (cpdb *FileCheckpointsDB) IsCompleted() bool {
 }
 
 // MarkCompleted persists that the task using this file checkpoint completed.
-func (cpdb *FileCheckpointsDB) MarkCompleted() error {
+func (cpdb *FileCheckpointsDB) MarkCompleted(ctx context.Context) error {
 	cpdb.lock.Lock()
 	defer cpdb.lock.Unlock()
 
 	wasCompleted := cpdb.checkpoints.Completed
 	cpdb.checkpoints.Completed = true
-	if err := cpdb.save(); err != nil {
+	if err := cpdb.saveWithContext(ctx); err != nil {
 		cpdb.checkpoints.Completed = wasCompleted
 		return errors.Trace(err)
 	}
@@ -1952,12 +1956,12 @@ func (cpdb *MySQLCheckpointsDB) DumpChunks(ctx context.Context, writer io.Writer
 }
 
 // RemoveCheckpoint implements CheckpointsDB.RemoveCheckpoint.
-func (cpdb *FileCheckpointsDB) RemoveCheckpoint(_ context.Context, tableName string) error {
+func (cpdb *FileCheckpointsDB) RemoveCheckpoint(ctx context.Context, tableName string) error {
 	cpdb.lock.Lock()
 	defer cpdb.lock.Unlock()
 
 	if tableName == allTables {
-		if err := cpdb.exStorage.DeleteFile(cpdb.ctx, cpdb.fileName); err != nil {
+		if err := cpdb.exStorage.DeleteFile(ctx, cpdb.fileName); err != nil {
 			return errors.Trace(err)
 		}
 		cpdb.checkpoints.Reset()
@@ -1966,16 +1970,16 @@ func (cpdb *FileCheckpointsDB) RemoveCheckpoint(_ context.Context, tableName str
 	}
 
 	delete(cpdb.checkpoints.Checkpoints, tableName)
-	return errors.Trace(cpdb.save())
+	return errors.Trace(cpdb.saveWithContext(ctx))
 }
 
 // MoveCheckpoints implements CheckpointsDB.MoveCheckpoints.
-func (cpdb *FileCheckpointsDB) MoveCheckpoints(_ context.Context, taskID int64) error {
+func (cpdb *FileCheckpointsDB) MoveCheckpoints(ctx context.Context, taskID int64) error {
 	cpdb.lock.Lock()
 	defer cpdb.lock.Unlock()
 
 	newFileName := fmt.Sprintf("%s.%d.bak", cpdb.fileName, taskID)
-	if err := cpdb.exStorage.Rename(cpdb.ctx, cpdb.fileName, newFileName); err != nil {
+	if err := cpdb.exStorage.Rename(ctx, cpdb.fileName, newFileName); err != nil {
 		return err
 	}
 	cpdb.removed = true

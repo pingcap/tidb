@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
+	"go.uber.org/multierr"
 	"go.uber.org/zap"
 )
 
@@ -235,22 +236,29 @@ func (i *Importer) runOnce(ctx context.Context) error {
 	if err := i.orchestrator.SubmitAndWait(ctx, tables); err != nil {
 		return err
 	}
-	if fileMgr, ok := i.cpMgr.(*FileCheckpointManager); ok {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := fileMgr.MarkCompleted(ctx); err != nil {
-			return err
-		}
+	checkpointCtx := ctx
+	fileMgr, isFile := i.cpMgr.(*FileCheckpointManager)
+	var markErr error
+	if isFile {
+		// A canceled task must still persist completion before this file can be reused.
+		checkpointCtx = context.WithoutCancel(ctx)
+		markErr = fileMgr.MarkCompleted(checkpointCtx)
 	}
 
 	if i.cfg.Checkpoint.Enable && i.cfg.Checkpoint.KeepAfterSuccess == config.CheckpointRemove {
 		i.logger.Info("removing all checkpoints")
-		if err := i.cpMgr.Remove(ctx, common.AllTables); err != nil {
+		if err := i.cpMgr.Remove(checkpointCtx, common.AllTables); err != nil {
 			i.logger.Warn("failed to remove checkpoints", zap.Error(err))
+			if markErr != nil {
+				return errors.Annotate(multierr.Append(markErr, err), "completed checkpoint could not be marked or removed; choose a new checkpoint file path or remove or rename the old file")
+			}
 		}
+		return nil
 	}
 
+	if markErr != nil {
+		return errors.Annotate(markErr, "completed checkpoint could not be marked; choose a new checkpoint file path or remove or rename the old file")
+	}
 	return nil
 }
 
