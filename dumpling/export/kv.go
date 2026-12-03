@@ -204,12 +204,16 @@ func (d *Dumper) loadKVTables(reader tidbmeta.Reader) ([]kvDatabaseTables, error
 // found only holds names accepted by the table filter, so comparing them
 // case-insensitively keeps the filter's case rules.
 func checkKVSpecifiedTablesExist(requested DatabaseTables, found []tableName) error {
+	// Lowercased keys match the way TiDB resolves names (model.CIStr.L).
+	foundSet := make(map[tableName]struct{}, len(found))
+	for _, name := range found {
+		foundSet[tableName{db: strings.ToLower(name.db), table: strings.ToLower(name.table)}] = struct{}{}
+	}
 	var missing []string
 	for db, tables := range requested {
+		lowerDB := strings.ToLower(db)
 		for _, table := range tables {
-			if !slices.ContainsFunc(found, func(name tableName) bool {
-				return strings.EqualFold(name.db, db) && strings.EqualFold(name.table, table.Name)
-			}) {
+			if _, ok := foundSet[tableName{db: lowerDB, table: strings.ToLower(table.Name)}]; !ok {
 				missing = append(missing, fmt.Sprintf("`%s`.`%s`", escapeString(db), escapeString(table.Name)))
 			}
 		}
