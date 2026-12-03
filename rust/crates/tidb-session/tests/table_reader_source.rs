@@ -415,20 +415,19 @@ fn an_index_join_reads_a_partitioned_inner_table_per_task() {
     tk.must_exec("rollback");
 }
 
-/// Go `buildRespForGroupedRanges` assigns `e.kvRanges` on each call, so a
-/// keep-order read of an unsigned handle whose ranges straddle the int64
-/// boundary keeps only the second part's KV ranges, and the union scan over
-/// it never reads the buffered row in the first part (`2`); Go's rows
-/// (gorun).
+/// A keep-order read of an unsigned handle whose ranges straddle the int64
+/// boundary keeps both parts' KV ranges (Go master 96f2b0da322), so the union
+/// scan reads the buffered row in the first part (`2`) too; Go master's rows
+/// (gorun-master).
 #[test]
-fn a_union_scan_reads_the_buffer_over_the_last_part_of_an_unsigned_handles_ranges() {
+fn a_union_scan_reads_the_buffer_over_both_parts_of_an_unsigned_handles_ranges() {
     let mut tk = TestKit::new();
     tk.must_exec("create table tu (a bigint unsigned primary key clustered)");
     tk.must_exec("insert into tu values (1),(18446744073709551000)");
     tk.must_exec("begin");
     tk.must_exec("insert into tu values (2),(18446744073709551001)");
     tk.must_query("select a from tu where a > 0 order by a")
-        .check(["1", "18446744073709551000", "18446744073709551001"]);
+        .check(["1", "2", "18446744073709551000", "18446744073709551001"]);
     tk.must_exec("rollback");
 }
 /// A union scan over a reader of grouped ranges (Go
