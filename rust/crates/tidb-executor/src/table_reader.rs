@@ -997,15 +997,22 @@ impl Executor for TableReaderExecutor {
             self.kv_ranges = Some(tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_ranges).into());
             return Ok(());
         }
-        // Go `buildRespForGroupedRanges` assigns `e.kvRanges` on each call,
-        // so after a second part they are that part's alone.
         let first_result = self.build_resp_for_grouped_ranges(&statement, &dag, &first_part_grouped_ranges)?;
         self.results.extend(first_result);
         if second_part_grouped_ranges.is_empty() {
             return Ok(());
         }
+        // Each call to buildRespForGroupedRanges replaces e.kvRanges. Preserve the first part so
+        // UnionScan can read transaction-local rows from both sides of the unsigned handle boundary.
+        let first_kv_ranges = self.kv_ranges.take();
         let second_result = self.build_resp_for_grouped_ranges(&statement, &dag, &second_part_grouped_ranges)?;
         self.results.extend(second_result);
+        // The split follows scan order, but UnionScan reverses the ranges for descending scans.
+        // Keep the two parts in ascending handle order before passing them to UnionScan.
+        let first = first_kv_ranges.map(|ranges| ranges.first_partition_ranges().to_vec()).unwrap_or_default();
+        let second = self.kv_ranges.as_ref().map(|ranges| ranges.first_partition_ranges().to_vec()).unwrap_or_default();
+        let combined = if self.desc { [second, first].concat() } else { [first, second].concat() };
+        self.kv_ranges = Some(tidb_kv::PartitionedKeyRanges::new_non_partitioned(combined).into());
         Ok(())
     }
 

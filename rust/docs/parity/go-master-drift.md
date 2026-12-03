@@ -15,7 +15,6 @@ Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/i
 - 50f33bcf3ed (`planner/core/indexmerge_path`): ranges on a multi-valued index's trailing non-array column, 9 statements.
 - ece360bd7f5 (`infoschema/infoschema`, `infoschema/tables`): LIKE filters kept after case-folded metadata extraction. 65ac2fad582 (TABLE_ROWS-only queries skip stats_histograms; PARTITIONS prunes its columns) is ported (R5-10).
 - 7778eaf1a6b (`planner/cardinality/selectivity`): NDV for integer handles and composite unique keys, 5 statements.
-- 96f2b0da322 (`executor/union_scan`): transaction scan ranges for unsigned clustered primary keys, 2 statements.
 - a1d6054838a (`tpch`): outer filters propagated through IN subqueries with non-null keys, 1 statement.
 - d5f9ca5690c (`executor/import_into`): IMPORT INTO a TTL-enabled table is refused, 1 statement.
 

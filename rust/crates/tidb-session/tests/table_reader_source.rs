@@ -552,3 +552,33 @@ fn a_cached_index_scan_over_a_pruned_index_prefix_rebuilds_its_ranges() {
         tk.must_query("select @@last_plan_from_cache").check(["1"]);
     }
 }
+
+/// Go master 96f2b0da322 (`executor/union_scan.test`, issue 72432): a table
+/// scan of an unsigned clustered handle is split at the int64 boundary, and
+/// the transaction's own rows on both sides of it are read in handle order.
+#[test]
+fn union_scan_reads_both_parts_of_an_unsigned_clustered_handle() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("CREATE TABLE repro_union_scan_hint (id BIGINT UNSIGNED NOT NULL, tenant VARCHAR(128) NOT NULL, payload VARCHAR(128) DEFAULT NULL, PRIMARY KEY (id) /*T![clustered_index] CLUSTERED */, KEY idx_tenant (tenant))");
+    tk.must_exec("BEGIN");
+    tk.must_exec("INSERT INTO repro_union_scan_hint (id, tenant, payload) VALUES (9, 'csong', 'uncommitted')");
+    tk.must_query("SELECT * FROM repro_union_scan_hint WHERE tenant = 'csong' ORDER BY id").check(["9 csong uncommitted"]);
+    tk.must_query("SELECT /*+ USE_INDEX(repro_union_scan_hint) */ * FROM repro_union_scan_hint WHERE tenant = 'csong' ORDER BY id")
+        .check(["9 csong uncommitted"]);
+    tk.must_exec("INSERT INTO repro_union_scan_hint (id, tenant, payload) VALUES (9223372036854775807, 'csong', 'uncommitted'), (9223372036854775808, 'csong', 'uncommitted'), (18446744073709551615, 'csong', 'uncommitted')");
+    tk.must_query("SELECT /*+ USE_INDEX(repro_union_scan_hint) */ * FROM repro_union_scan_hint WHERE tenant = 'csong' ORDER BY id ASC").check([
+        "9 csong uncommitted",
+        "9223372036854775807 csong uncommitted",
+        "9223372036854775808 csong uncommitted",
+        "18446744073709551615 csong uncommitted",
+    ]);
+    tk.must_query("SELECT /*+ USE_INDEX(repro_union_scan_hint) */ * FROM repro_union_scan_hint WHERE tenant = 'csong' ORDER BY id DESC").check([
+        "18446744073709551615 csong uncommitted",
+        "9223372036854775808 csong uncommitted",
+        "9223372036854775807 csong uncommitted",
+        "9 csong uncommitted",
+    ]);
+    tk.must_exec("ROLLBACK");
+    tk.must_exec("DROP TABLE repro_union_scan_hint");
+}
