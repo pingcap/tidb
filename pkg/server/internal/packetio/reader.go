@@ -42,6 +42,17 @@ type packetReadResult struct {
 	commandType byte
 }
 
+// packetReadLoop separates transport read-ahead from protocol decoding.
+// A request selects command parsing or a raw upload/authentication payload and
+// hands packet-state ownership to the reader until it delivers the result.
+// Reads and writes share sequence counters, so decoding must wait for the
+// handler's preceding writes, counter resets, and configuration changes. A
+// results-only channel, even unbuffered, would block delivery but not the
+// decoding that precedes it.
+//
+// Between requests the reader only prefetches transport bytes. Eagerly decoding
+// another packet and blocking on its result would also stop further reads that
+// could observe EOF or TLS close_notify while the handler executes a statement.
 type packetReadLoop struct {
 	requests chan packetReadKind
 	results  chan packetReadResult
@@ -104,8 +115,14 @@ func (p *PacketIO) waitForReadRequest(loop *packetReadLoop) (packetReadKind, boo
 		default:
 		}
 		if !prefetchStopped && p.bufReadConn.Buffered() < p.bufReadConn.Size() {
-			// Peek retains bytes for the protocol decoder. Keep filling the
-			// fixed buffer so a close after pending input is still observed.
+			// bufio.Reader.Peek may read from the transport while retaining bytes
+			// for the decoder. Buffered()+1 requires more input (or an error),
+			// instead of repeatedly inspecting the same bytes. The transport
+			// read can fill the remaining buffer; it is not a one-byte read.
+			// Repeating this lets us observe EOF/TLS close_notify after pending
+			// input, while retaining that input for the decoder. A full buffer
+			// delays further EOF detection until decoding consumes some bytes.
+			// requestRead wakes a blocked Peek with an immediate deadline.
 			_, err := p.bufReadConn.Peek(p.bufReadConn.Buffered() + 1)
 			prefetchStopped = err != nil
 			continue
