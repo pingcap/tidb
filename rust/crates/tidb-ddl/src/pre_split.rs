@@ -94,15 +94,15 @@ pub fn pre_split_and_scatter(store: &dyn RegionStore, table: &TableInfo, scatter
         .unwrap_or_default();
     // Go runs the split in the background when nothing is scattered; the
     // regions it leaves are the same.
-    let region_ids = if partitions.is_empty() {
-        split_table_region(store, table, scatter_scope)
+    if partitions.is_empty() {
+        split_table_region(store, table, scatter_scope);
     } else {
-        split_partition_table_region(store, table, &partitions, scatter_scope)
-    };
-    if !scatter_scope.is_empty() {
-        wait_scatter_region_finish(store, &region_ids);
+        split_partition_table_region(store, table, &partitions, scatter_scope);
     }
 }
+
+/// Go `vardef.ScatterTable`.
+pub(crate) const SCATTER_TABLE: &str = "table";
 
 /// Go `hasExplicitRegionSplitConfig` without split policies.
 fn has_explicit_region_split_config(table: &TableInfo) -> bool {
@@ -110,21 +110,24 @@ fn has_explicit_region_split_config(table: &TableInfo) -> bool {
 }
 
 /// Go `splitTableRegion` without split policies.
-fn split_table_region(store: &dyn RegionStore, table: &TableInfo, scope: &str) -> Vec<u64> {
-    if sharding_bits(table) > 0 && table.pre_split_regions > 0 {
+fn split_table_region(store: &dyn RegionStore, table: &TableInfo, scope: &str) {
+    let region_ids = if sharding_bits(table) > 0 && table.pre_split_regions > 0 {
         pre_split_physical_table_by_shard_row_id(store, table, table.id, scope)
     } else {
         vec![split_record_region(store, table, table.id, scope)]
+    };
+    if !scope.is_empty() {
+        wait_scatter_region_finish(store, &region_ids);
     }
 }
 
 /// Go `splitPartitionTableRegion` without split policies.
-fn split_partition_table_region(
+pub(crate) fn split_partition_table_region(
     store: &dyn RegionStore,
     table: &TableInfo,
     partitions: &[i64],
     scope: &str,
-) -> Vec<u64> {
+) {
     let mut region_ids = Vec::new();
     if sharding_bits(table) > 0 && table.pre_split_regions > 0 {
         let (scatter, table_id) = scatter_config(scope, table.id);
@@ -140,7 +143,9 @@ fn split_partition_table_region(
             region_ids.push(split_record_region(store, table, partition, scope));
         }
     }
-    region_ids
+    if !scope.is_empty() {
+        wait_scatter_region_finish(store, &region_ids);
+    }
 }
 
 /// Go `preSplitPhysicalTableByShardRowID`: `2^PRE_SPLIT_REGIONS` record

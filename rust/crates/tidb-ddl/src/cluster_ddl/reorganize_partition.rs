@@ -666,6 +666,7 @@ pub(super) fn on_reorganize_partition(
             let bundles =
                 super::partition::alter_table_partition_bundles(txn, &info, adding.clone())
                     .map_err(|error| cancel_ddl_job(active, error))?;
+            let adding_ids: Vec<i64> = adding.iter().map(|definition| definition.id).collect();
             // `alterTableLabelRule` over the table's ids and the adding ones.
             let mut spanning = info.clone_like_go();
             if let Some(partition) = &spanning.partition {
@@ -684,6 +685,16 @@ pub(super) fn on_reorganize_partition(
                     label_rules::PartitionLabelJob::AddOrReorganize,
                 )
                 .map_err(|error| cancel_ddl_job(active, error))?;
+            // Go: split the new partitions after validation and before
+            // writes begin (`ScatterTable` waits for the scatter).
+            if let Some(store) = txn.region_store() {
+                crate::pre_split::split_partition_table_region(
+                    store.as_ref(),
+                    &info,
+                    &adding_ids,
+                    crate::pre_split::SCATTER_TABLE,
+                );
+            }
             if active.job.type_ == ActionType::ACTION_REORGANIZE_PARTITION {
                 partition.write().set_original_partition_ids();
             }

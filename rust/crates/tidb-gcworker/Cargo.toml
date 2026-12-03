@@ -58,3 +58,12 @@ fail = { version = "0.4", features = ["failpoints"] }
 # Go's `tikvclient/...` failpoints, which the GC tests enable.
 tikv-client = { workspace = true, features = ["failpoints"] }
 tidb-unistore = { path = "../tidb-unistore" }
+# Go `pkg/testkit` over a mock TiFlash (`ddl/tests/tiflash`'s GC tests).
+tidb-session = { path = "../tidb-session", features = ["testkit", "failpoints"] }
+tidb-ddl-util = { path = "../tidb-ddl-util" }
+tidb-infoschema = { path = "../tidb-infoschema" }
+chrono = { workspace = true }
+tidb-unistore-tikv = { path = "../tidb-unistore-tikv" }
+tidb-codec = { path = "../tidb-codec" }
+tidb-tablecodec = { path = "../tidb-tablecodec" }
+tidb-placement = { path = "../tidb-placement" }

@@ -981,7 +981,7 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   author answers each row (add the call, cite or Go-name the counterpart,
   or name the structure doing it). Go `defer` -> Rust `Drop`: a port that
   names a type reaches its `drop` body.
-- [ ] R-tiflash (2026-12-03, in progress) port pkg/ddl/tests/tiflash
+- [ ] R-tiflash (2026-12-03, step 7 left) port pkg/ddl/tests/tiflash
   (ddl_tiflash_test.go, 32 tests, unported) with its failpoints
   (PollTiFlashReplicaStatusReplace{Cur,Prev}AvailableValue,
   PollAvailableTableProgressMaxCount, OneTiFlashStoreDown,
@@ -993,11 +993,15 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   infosync.*), so a mock-TiFlash stack drives it; [x] 3 every unistore
   stack runs PollTiFlashRoutine (Go's domain does), PollTiFlashInterval is
   settable, TestKit::new_with_tiflash_context is createTiFlashContext;
-  [ ] 4 the tests: 29 of 32 ported. Left: the three that need Go's mock
-  GC worker (TestTiFlashNoRedundantPDRules, TestSetPlacementRuleWithGCWorker,
-  TestTiFlashReorgPartition); tidb-gcworker sits above tidb-session, so
-  they go to a tidb-gcworker (or tidb-server) test target over TestKit's
-  stack. Batch 2 ported the poller's failpoints (OneTiFlashStoreDown x2,
+  [x] 4 the tests: all 32 ported. The three over Go's mock GC worker
+  (TestTiFlashNoRedundantPDRules, TestSetPlacementRuleWithGCWorker,
+  TestTiFlashReorgPartition) live in tidb-gcworker's test target (the GC
+  worker sits above the session); TestKit reaches the store through
+  Session::gc_worker_parts_for_test / mock_region_manager_for_test.
+  ReorgPartition found: REORGANIZE PARTITION never split the new
+  partitions' regions; Go's onReorganizePartition always does
+  (splitPartitionTableRegion, ScatterTable, not gated by split-table), so
+  the TiFlash replica wait saw region1's TiFlash peers and never waited. Batch 2 ported the poller's failpoints (OneTiFlashStoreDown x2,
   PollAvailableTableProgressMaxCount, waitForAddPartition,
   PollTiFlashReplicaStatusReplace{Prev,Cur}AvailableValue,
   skipUpdateTableReplicaInfoInLoop, BatchAddTiFlashSendDone,

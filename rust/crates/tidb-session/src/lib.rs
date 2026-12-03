@@ -3050,6 +3050,19 @@ impl Session {
         self.node().mock_tiflash_stores()
     }
 
+    /// Go `s.cluster.MockRegionManager` of this session's mock store.
+    #[doc(hidden)]
+    pub fn mock_region_manager_for_test(&self) -> Arc<tidb_unistore_tikv::region_manager::MockRegionManager> {
+        self.node().mock_region_manager()
+    }
+
+    /// The domain and store of this session's mock store, for a GC worker
+    /// over it (Go `gcworker.NewMockGCWorker(store)`).
+    #[doc(hidden)]
+    pub fn gc_worker_parts_for_test(&self) -> (Arc<tidb_domain_core::domain::Domain>, tidb_ddl::embedded_store::InProcessOpener) {
+        self.node().gc_worker_parts()
+    }
+
     /// Go `ddl.EnableTiFlashPoll(dom.DDL())` (`true`) /
     /// `ddl.DisableTiFlashPoll(dom.DDL())` (`false`).
     #[doc(hidden)]

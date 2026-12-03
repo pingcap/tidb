@@ -54,6 +54,11 @@ pub const NULL_KEYSPACE_ID: u32 = 4294967295;
 /// test sets it (Go's package variable).
 static POLL_TIFLASH_INTERVAL_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2000);
 
+/// Go `PullTiFlashPdTick`: the number of intervals before a full sync of
+/// every TiFlash PD rule and table. No poll reads it in Go either; tests set
+/// it (`createTiFlashContext`, `SetPdLoop`).
+pub static PULL_TIFLASH_PD_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(30 * 5);
+
 /// Go `RefreshProgressMaxTableCount`: the most available tables whose
 /// progress one poll refreshes.
 pub const REFRESH_PROGRESS_MAX_TABLE_COUNT: u64 = 1000;

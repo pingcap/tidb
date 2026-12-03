@@ -350,6 +350,18 @@ impl NodeConn {
         self.mock_store().stack.mock_tiflash_stores.clone()
     }
 
+    /// Go `cluster.MockRegionManager` of this mock store.
+    pub(crate) fn mock_region_manager(&self) -> Arc<tidb_unistore_tikv::region_manager::MockRegionManager> {
+        Arc::clone(&self.mock_store().stack.mock_region_manager)
+    }
+
+    /// The domain and store a GC worker over this mock store runs on (Go
+    /// `gcworker.NewMockGCWorker(store)`).
+    pub(crate) fn gc_worker_parts(&self) -> (Arc<tidb_domain_core::domain::Domain>, tidb_ddl::embedded_store::InProcessOpener) {
+        let stack = &self.mock_store().stack;
+        (Arc::clone(&stack.factory), stack.opener.clone())
+    }
+
     /// Go `ddl.EnableTiFlashPoll` / `DisableTiFlashPoll` on the store's DDL.
     pub(crate) fn set_tiflash_poll(&self, enable: bool) {
         (self.mock_store().stack.set_tiflash_poll)(enable);

@@ -271,6 +271,8 @@ pub struct UnistoreClusterStack {
     /// Go `ddl.EnableTiFlashPoll` (`true`) / `DisableTiFlashPoll` (`false`)
     /// on the domain's DDL.
     pub set_tiflash_poll: Arc<dyn Fn(bool) + Send + Sync>,
+    /// Go `cluster.MockRegionManager`: the mock store's regions.
+    pub mock_region_manager: Arc<tidb_unistore_tikv::region_manager::MockRegionManager>,
     // Guards, dropped in declaration order: reload threads first, then the
     // store they read from.
     pub _reloader: tidb_infoschema_issyncer::catalog_watch::Syncer,
@@ -990,6 +992,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         _stats_maintenance: stats_maintenance,
         mock_tiflash_stores,
         set_tiflash_poll,
+        mock_region_manager: Arc::clone(&regions),
         _tiflash_replica_poll: tiflash_replica_poll,
         _reloader: reloader,
         _sysvar_reloader: sysvar_reloader,

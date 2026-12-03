@@ -67,6 +67,7 @@ impl TestKit {
     #[must_use]
     pub fn new_with_tiflash_context() -> (Self, std::sync::Arc<tidb_domain_infosync::tiflash_manager::MockTiFlash>) {
         tidb_ddl::tiflash_replica_manager::set_poll_tiflash_interval(std::time::Duration::from_millis(1000));
+        tidb_ddl::tiflash_replica_manager::PULL_TIFLASH_PD_TICK.store(60, std::sync::atomic::Ordering::SeqCst);
         let tiflash = std::sync::Arc::new(tidb_domain_infosync::tiflash_manager::MockTiFlash::new());
         let tk = Self::new_with_mock_tiflash(2);
         for (store_id, address) in tk.session.mock_tiflash_stores_for_test() {
