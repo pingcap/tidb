@@ -543,9 +543,7 @@ const TIMING_DEPENDENT_RECORDINGS: &[&str] = &[
 /// `ddl/column_modify` result (307fb3d6ead) allows converting a binary
 /// column to utf8, utf8mb4 and latin1, leaving it `varchar(10) CHARACTER SET
 /// latin1 COLLATE latin1_bin`; Go master (d152e4b78d3) answers LEFT JOIN
-/// LATERAL where the recording has `Error 3809`; Go master (65ac2fad582)
-/// prunes `information_schema.partitions`' unused columns, so its plan has no
-/// Projection. An entry starting with
+/// LATERAL where the recording has `Error 3809`. An entry starting with
 /// `[topic]` matches that topic's statement only. Exact: a statement that
 /// stops diverging leaves the list.
 const STALE_RECORDINGS: &[&str] = &[
@@ -558,7 +556,6 @@ const STALE_RECORDINGS: &[&str] = &[
     "[ddl/column_modify] alter table t modify column a varchar(10) charset latin1 collate latin1_bin;",
     "[ddl/column_modify] show create table t;",
     "[planner/core/lateral_join] select * from t1 left join lateral (select b from t2 where t2.a = t1.a limit 1) as lat on true order by t1.a;",
-    "[infoschema/infoschema] explain format='brief' select TABLE_NAME, PARTITION_NAME from information_schema.partitions where table_name like 'pt0' and table_schema = 'infoschema__infoschema';",
 ];
 
 /// Whether a divergence `headline` (`--- [topic] statement`) is the stale

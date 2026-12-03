@@ -26,7 +26,7 @@ use crate::expr_util::predicates::{maybe_over_optimized_4_plan_cache, remove_dup
 use crate::expr_util::substitute::{
     build_not_null_expr, column_substitute_impl, SubstituteOptions,
 };
-use crate::expression::Expression;
+use crate::expression::{is_eq_cond_from_in, Expression};
 use crate::scalar_function::is_unfoldable_function;
 use crate::schema::Schema;
 use crate::simple_expr::{compose_cnf_condition, compose_dnf_condition, extract_columns};
@@ -611,25 +611,42 @@ fn propagate_outer_columns(
     filter_conditions: &[Expression],
     valid: Option<&dyn Fn(&Expression) -> bool>,
 ) {
-    if null_sensitive {
-        return;
-    }
     let original_join_len = join_conditions.len();
-    let direct_keys = join_conditions[..original_join_len]
-        .iter()
-        .filter_map(|condition| {
-            outer_join_key(condition, outer, inner)
-                .map(|(outer_column, inner_column)| (outer_column.clone(), inner_column.clone()))
-        })
-        .collect::<Vec<_>>();
+    let not_null = |column: Option<&Column>| {
+        column
+            .and_then(Column::get_static_type)
+            .is_some_and(|field_type| field_type.has_flag(FieldTypeFlags::NOT_NULL))
+    };
+    // Go `visited`: the join conditions used as `outerCol = innerCol` keys.
+    let mut visited = vec![false; original_join_len];
+    let mut direct_keys = Vec::new();
+    for (offset, condition) in join_conditions[..original_join_len].iter().enumerate() {
+        let Some((outer_column, inner_column)) = outer_join_key(condition, outer, inner) else {
+            continue;
+        };
+        // Null-sensitive joins (LeftOuterSemiJoin, AntiLeftOuterSemiJoin,
+        // AntiSemiJoin) propagate only over a plain equality whose keys are
+        // both NOT NULL in the children's schemas, where `=` is two-valued:
+        // a nullable key or a null-aware IN operand can turn an UNKNOWN into
+        // 0 (Go a1d6054838a).
+        if null_sensitive
+            && (is_eq_cond_from_in(condition)
+                || !not_null(outer.retrieve_column(outer_column))
+                || !not_null(inner.retrieve_column(inner_column)))
+        {
+            continue;
+        }
+        visited[offset] = true;
+        direct_keys.push((outer_column.clone(), inner_column.clone()));
+    }
     let opts = SubstituteOptions::new(builder);
     for (_, inner_column) in &direct_keys {
-        if !inner_column
-            .get_static_type()
-            .is_some_and(|field_type| field_type.has_flag(FieldTypeFlags::NOT_NULL))
-        {
+        // Go `childCol`: the inner child's column, whose flag a lower outer
+        // join's null extension clears.
+        let child_column = inner.retrieve_column(inner_column).unwrap_or(inner_column);
+        if !not_null(Some(child_column)) {
             if let Ok(condition) =
-                build_not_null_expr(Expression::Column(inner_column.clone()), &opts)
+                build_not_null_expr(Expression::Column(child_column.clone()), &opts)
             {
                 join_conditions.push(condition);
             }
@@ -676,10 +693,8 @@ fn propagate_outer_columns(
             ) else {
                 continue;
             };
-            for condition in &original_join_conditions {
-                if outer_join_key(condition, outer, inner).is_some()
-                    || !expression_from_schema(condition, &merged)
-                {
+            for (offset, condition) in original_join_conditions.iter().enumerate() {
+                if visited[offset] || !expression_from_schema(condition, &merged) {
                     continue;
                 }
                 if let Some(derived) =

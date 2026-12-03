@@ -831,3 +831,50 @@ fn vectorized_constant_fills_whole_output_chunks() {
         );
     }
 }
+
+/// Go `propOuterJoinConstSolver.propagateColumnEQ` under `nullSensitive`
+/// (a1d6054838a): a plain `outer = inner` key propagates only when both keys
+/// are NOT NULL in the children's schemas. The keys' own column refs keep
+/// their NOT NULL flag here, as a ref does under a lower outer join that
+/// null-extends the schema column.
+#[test]
+fn test_null_sensitive_outer_join_propagates_only_over_not_null_schema_keys() {
+    let not_null = || {
+        let mut field_type = longlong_type();
+        field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+        field_type
+    };
+    let not_null_column = |unique_id| Expression::Column(Column::new(unique_id, not_null()));
+    let builder = RealFunctionBuilder::new(&NoColumns);
+    let derives_inner_filter = |outer_not_null: bool, inner_not_null: bool| {
+        let schema_column = |unique_id, not_null_flag: bool| {
+            Column::new(unique_id, if not_null_flag { not_null() } else { longlong_type() })
+        };
+        let outer = crate::schema::Schema::new(vec![schema_column(0, outer_not_null)]);
+        let inner = crate::schema::Schema::new(vec![schema_column(1, inner_not_null)]);
+        let result = crate::constant_propagation::prop_const_for_outer_join(
+            &builder,
+            false,
+            vec![build("eq", vec![not_null_column(0), not_null_column(1)])],
+            vec![build("gt", vec![not_null_column(0), int_const(1)])],
+            &outer,
+            &inner,
+            true,
+            true,
+            None,
+        );
+        result.join_conditions.iter().any(|condition| {
+            let Expression::ScalarFunction(function) = condition else {
+                return false;
+            };
+            matches!(
+                function.get_args(),
+                [Expression::Column(column), Expression::Constant(_)]
+                    if function.func_name.lowercase() == "gt" && column.unique_id == 1
+            )
+        })
+    };
+    assert!(derives_inner_filter(true, true));
+    assert!(!derives_inner_filter(false, true), "null-extended outer key");
+    assert!(!derives_inner_filter(true, false), "nullable inner key");
+}
