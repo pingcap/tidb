@@ -3902,9 +3902,7 @@ func GlobalSystemVariableInitialValue(varName, varVal string) string {
 			varVal = "0"
 		}
 	case DefaultAuthPlugin:
-		// The fused SQL frontend currently authenticates native-password users only.
-		// This initialization policy does not replace persisted global settings.
-		if versioninfo.TiDBXMode || intest.InTest {
+		if intest.InTest {
 			varVal = mysql.AuthNativePassword
 		}
 	// For the following sysvars, we change the default

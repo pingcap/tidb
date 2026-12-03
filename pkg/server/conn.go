@@ -234,6 +234,10 @@ func (cc *clientConn) getCtx() *TiDBContext {
 }
 
 func (cc *clientConn) SetCtx(ctx *TiDBContext) {
+	if ctx != nil && (cc.isDispatcherV1Session() ||
+		cc.attrs[dispatcherEngineAttr] == dispatcherEngineV1 && cc.isProtectedSQLDispatcherSocket()) {
+		ctx.GetSessionVars().SetTiDBXExecutionEngine(dispatcherEngineV1)
+	}
 	cc.ctx.Lock()
 	cc.ctx.TiDBContext = ctx
 	cc.ctx.Unlock()
@@ -495,8 +499,12 @@ func (cc *clientConn) writeInitialHandshake(ctx context.Context) error {
 	data = append(data, cc.salt[0:8]...)
 	// filler [00]
 	data = append(data, 0)
-	// capability flag lower 2 bytes, using default capability here
-	data = append(data, byte(cc.server.capability), byte(cc.server.capability>>8))
+	capability := cc.server.capability
+	if cc.isProtectedSQLDispatcherSocket() {
+		capability |= dispatcherContinuationCapability
+	}
+	// capability flag lower 2 bytes
+	data = append(data, byte(capability), byte(capability>>8))
 	// charset
 	if cc.collation == 0 {
 		cc.collation = uint8(mysql.DefaultCollationID)
@@ -505,8 +513,8 @@ func (cc *clientConn) writeInitialHandshake(ctx context.Context) error {
 	// status
 	data = dump.Uint16(data, mysql.ServerStatusAutocommit)
 	// below 13 byte may not be used
-	// capability flag upper 2 bytes, using default capability here
-	data = append(data, byte(cc.server.capability>>16), byte(cc.server.capability>>24))
+	// capability flag upper 2 bytes
+	data = append(data, byte(capability>>16), byte(capability>>24))
 	// length of auth-plugin-data
 	data = append(data, byte(len(cc.salt)+1))
 	// server tlcp capability
@@ -1154,6 +1162,11 @@ func (cc *clientConn) initInputEncoder(ctx context.Context) {
 // initConnect runs the initConnect SQL statement if it has been specified.
 // The semantics are MySQL compatible.
 func (cc *clientConn) initConnect(ctx context.Context) error {
+	// Authentication has already succeeded. The public Rust session ran its
+	// first-login initialization before opening this protected continuation.
+	if cc.attrs[dispatcherContinuationAttr] == "v1" && cc.isProtectedSQLDispatcherSocket() {
+		return nil
+	}
 	val, err := cc.ctx.GetSessionVars().GlobalVarsAccessor.GetGlobalSysVar(variable.InitConnect)
 	if err != nil {
 		return err

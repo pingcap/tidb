@@ -74,7 +74,19 @@ import (
 	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"go.uber.org/automaxprocs/maxprocs"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+const pkdbRegisterMetricsMaxRetries = 5
+
+func pkdbRegisterMetricsWithRetry(registerMetrics func() error) error {
+	return util.RunWithRetry(pkdbRegisterMetricsMaxRetries, util.RetryInterval, func() (bool, error) {
+		err := registerMetrics()
+		cause := errors.Cause(err)
+		return cause == context.DeadlineExceeded || status.Code(cause) == codes.DeadlineExceeded, err
+	})
+}
 
 // Flag Names
 const (
@@ -282,7 +294,7 @@ func runTiDBServer(shutdownCtx context.Context, args []string) {
 		os.Exit(0)
 	}
 	registerStores()
-	err := metricsutil.RegisterMetrics()
+	err := pkdbRegisterMetricsWithRetry(metricsutil.RegisterMetrics)
 	terror.MustNil(err)
 
 	if variable.EnableTmpStorageOnOOM.Load() {

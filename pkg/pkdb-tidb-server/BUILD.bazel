@@ -1,4 +1,4 @@
-load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "pkdb-tidb-server",
@@ -65,7 +65,19 @@ go_library(
         "@com_github_prometheus_client_golang//prometheus/push",
         "@com_github_tikv_client_go_v2//tikv",
         "@com_github_tikv_client_go_v2//txnkv/transaction",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
         "@org_uber_go_automaxprocs//maxprocs",
         "@org_uber_go_zap//:zap",
+    ],
+)
+
+go_test(
+    name = "pkdb-tidb-server_test",
+    srcs = ["pkdb_metrics_test.go"],
+    embed = [":pkdb-tidb-server"],
+    deps = [
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
     ],
 )

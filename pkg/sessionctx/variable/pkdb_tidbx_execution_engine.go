@@ -15,6 +15,12 @@ import (
 // lower case form.
 var TiDBXExecutionEngines = []string{"v1", "v2", "auto"}
 
+// SetTiDBXExecutionEngine records the trusted Dispatcher's connection owner.
+// SQL session writes remain read-only; GLOBAL writes affect only new connections.
+func (s *SessionVars) SetTiDBXExecutionEngine(engine string) {
+	s.systems[TiDBXExecutionEngine] = engine
+}
+
 // tidbxExecutionEngineSysVar is the persistent execution owner used by the
 // connections that are created after the write. `SET GLOBAL` validates the value,
 // stores it in `mysql.global_variables` and reuses the existing sysvar cache
@@ -51,9 +57,10 @@ var TiDBXExecutionEngines = []string{"v1", "v2", "auto"}
 // GLOBAL value, so `SELECT @@SESSION.tidbx_execution_engine`,
 // `SELECT @@tidbx_execution_engine`, `SHOW SESSION VARIABLES` and
 // `information_schema.SESSION_VARIABLES` all report it. On a Go-owned (`v1` handoff)
-// connection the dispatcher answers those read shapes from the connection's own owner
-// before the descriptor is reached, while `SET SESSION` always arrives here on the
-// normal query path and is refused, exactly as on every other connection.
+// connection the server records v1 in the session cache when it installs the
+// authenticated session context. This also covers aliases and expressions that
+// do not use the dispatcher's canonical-query shortcut. `SET SESSION` remains
+// read-only on every connection.
 //
 // The `fusion` gated `pkdb_sysvar.go` is the home of the FFI dependent variables;
 // this one has no FFI dependency and therefore lives in its own file so that the

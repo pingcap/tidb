@@ -14,6 +14,9 @@ const (
 	dispatcherEngineV1      = "v1"
 	dispatcherReadinessAttr = "tidbx_readiness_probe"
 	dispatcherReadinessV1   = "v1"
+	// Rust checks this backend-only capability before marking an authenticated continuation.
+	dispatcherContinuationCapability uint32 = 1 << 30
+	dispatcherContinuationAttr              = "tidbx_session_continuation"
 )
 
 // SQLDispatcherSocketOnly disables the Go SQL TCP listener while preserving

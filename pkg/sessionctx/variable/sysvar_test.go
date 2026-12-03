@@ -1912,7 +1912,7 @@ func TestFusionInitialAuthPlugin(t *testing.T) {
 	for _, fused := range []bool{false, true} {
 		versioninfo.TiDBXMode = fused
 		want := declaredDefault
-		if fused || intest.InTest {
+		if intest.InTest {
 			want = mysql.AuthNativePassword
 		}
 		require.Equal(t, want, GlobalSystemVariableInitialValue(DefaultAuthPlugin, declaredDefault), "fused=%v", fused)
