@@ -24,7 +24,6 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	"github.com/pingcap/tidb/pkg/infoschema"
-	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
@@ -175,6 +174,7 @@ func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job
 	return ver, nil
 }
 
+<<<<<<< HEAD
 // storageClassTransitionStagingError marks failures that require rolling back
 // history SQL and the metadata changes released by its preceding statements.
 type storageClassTransitionStagingError struct {
@@ -244,6 +244,8 @@ func checkpointStorageClassTransitionStep(se *sess.Session, txn kv.Transaction, 
 	}
 }
 
+=======
+>>>>>>> 2098c6222d2 (ddl: introduce unified step savepoint and outcome contract (#73643))
 type pendingStorageClassTransition struct {
 	tblInfo       *model.TableInfo
 	old           map[int64]physicalStorageClass
@@ -298,10 +300,7 @@ func (pending pendingStorageClassTransition) stage(
 		pending.schemaName,
 		pending.tableName,
 	)
-	if err != nil {
-		return &storageClassTransitionStagingError{cause: err}
-	}
-	return nil
+	return errors.Trace(err)
 }
 
 func (w *worker) flushPendingStorageClassTransitions(jobCtx *jobContext) error {
