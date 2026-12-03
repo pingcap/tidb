@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,10 +33,29 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
 	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
 	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
+	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
+	"github.com/pingcap/tidb/pkg/util/intest"
+	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"go.uber.org/zap"
 )
+
+const (
+	// cancelRetryInterval is how long to wait before trying to cancel a task again.
+	cancelRetryInterval = time.Second
+	// cancelWaitTimeout is how long a killed statement waits for the end of its task. DXF stops a
+	// cancelled task within seconds; the limit ends the wait if this node cannot read the task.
+	cancelWaitTimeout = 10 * time.Second
+)
+
+// waitingProcess is implemented by the sessions that can show a statement while they only wait
+// for the task that runs it.
+type waitingProcess interface {
+	ForgetLastStatement()
+	ShowAsRunning(sql string) (done func())
+}
 
 // Register registers the auto-analyze task type to DXF.
 func Register() {
@@ -53,13 +73,19 @@ func Register() {
 
 // Dispatcher runs the auto-analyze statements of a stats handle as DXF tasks.
 type Dispatcher struct {
-	statsCache statstypes.StatsCacheLoader
+	statsCache     statstypes.StatsCacheLoader
+	procIDs        statsutil.AutoAnalyzeProcIDGenerator
+	sysProcTracker sysproctrack.Tracker
 }
 
-// NewDispatcher creates a Dispatcher. After a task succeeds, it loads the new stats of the table
-// into statsCache.
-func NewDispatcher(statsCache statstypes.StatsCacheLoader) *Dispatcher {
-	return &Dispatcher{statsCache: statsCache}
+// NewDispatcher creates a Dispatcher. The dispatcher tracks each wait in sysProcTracker under an ID
+// from procIDs, and loads the new stats into statsCache after a task succeeds.
+func NewDispatcher(
+	statsCache statstypes.StatsCacheLoader,
+	procIDs statsutil.AutoAnalyzeProcIDGenerator,
+	sysProcTracker sysproctrack.Tracker,
+) *Dispatcher {
+	return &Dispatcher{statsCache: statsCache, procIDs: procIDs, sysProcTracker: sysProcTracker}
 }
 
 // Dispatch implements exec.Dispatcher.
@@ -77,14 +103,16 @@ func (d *Dispatcher) Dispatch(
 	if err != nil {
 		return err
 	}
-	return runAsTask(sctx, d.statsCache, taskMeta)
+	return runAsTask(sctx, d.statsCache, d.procIDs, d.sysProcTracker, taskMeta)
 }
 
-// runAsTask runs the statement as a DXF task and waits for it, so the slot of
-// tidb_auto_analyze_concurrency stays taken.
+// runAsTask runs the statement as a DXF task and waits for it as an auto-analyze process,
+// so that the slot of tidb_auto_analyze_concurrency stays taken and a kill reaches the task.
 func runAsTask(
 	sctx sessionctx.Context,
 	statsCache statstypes.StatsCacheLoader,
+	procIDs statsutil.AutoAnalyzeProcIDGenerator,
+	sysProcTracker sysproctrack.Tracker,
 	taskMeta *TaskMeta,
 ) error {
 	taskMgr, err := storage.GetDXFSvcTaskMgr()
@@ -96,6 +124,23 @@ func runAsTask(
 	if err != nil {
 		return errors.Trace(err)
 	}
+
+	sessVars := sctx.GetSessionVars()
+	procID := procIDs.AutoAnalyzeProcID()
+	defer procIDs.ReleaseAutoAnalyzeProcID(procID)
+	// The session still holds the runaway checker of its last statement, whose old deadline would
+	// get the waiting process killed. Drop it before Track makes the session visible.
+	forgetLastStatement(sctx)
+	tracker := statsutil.NewAutoAnalyzeTracker(sysProcTracker.Track, sysProcTracker.UnTrack)
+	if err := tracker.Track(procID, sctx); err != nil {
+		return errors.Trace(err)
+	}
+	// Untracking also resets the killer, so no kill signal is left to the next
+	// user of the session.
+	defer tracker.UnTrack(procID)
+	// Tracking resets the killer, so the channel must be taken after it.
+	killed := sessVars.SQLKiller.GetKillEventChan()
+	defer showAsRunning(sctx, taskMeta)()
 
 	keyspace := sctx.GetStore().GetKeyspace()
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalDistTask)
@@ -112,19 +157,26 @@ func runAsTask(
 	failpoint.InjectCall("afterFindActiveTask")
 	adopted := task != nil
 	if adopted {
-		adopted = waitTask(ctx, task) == nil
+		adopted = waitTask(ctx, task, killed) == nil
 	}
 	if !adopted {
+		// A kill up to here ends the statement before it has a task of its own.
+		if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
+			return killErr
+		}
 		task, err = submitTask(ctx, keyPrefix+uuid.NewString(), keyspace, meta)
 		if err != nil {
 			return err
 		}
-		err = waitTask(ctx, task)
+		err = waitTask(ctx, task, killed)
 	}
 	if err == nil {
 		// The statement ran on another node, which does not update the stats cache of this node.
 		// Without this load, the priority queue can analyze the table again from the old stats.
 		err = loadTableStats(ctx, sctx, statsCache, taskMeta.TableID)
+	}
+	if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
+		err = killErr
 	}
 	statslogutil.StatsLogger().Info("auto analyze dispatched through DXF",
 		zap.Int64("taskID", task.ID), zap.String("taskKey", task.Key), zap.Bool("adopted", adopted),
@@ -149,6 +201,31 @@ func loadTableStats(ctx context.Context, sctx sessionctx.Context, statsCache sta
 		}
 	}
 	return errors.Trace(statsCache.Update(ctx, is, ids...))
+}
+
+// forgetLastStatement drops what the session keeps of its last statement. The runaway checker of
+// that statement has a deadline in the past, and it would get the waiting process killed.
+func forgetLastStatement(sctx sessionctx.Context) {
+	proc, ok := sctx.(waitingProcess)
+	intest.Assert(ok, "the session cannot drop the state of its last statement")
+	if ok {
+		proc.ForgetLastStatement()
+	}
+}
+
+// showAsRunning shows the statement as the running query of the session until done is called.
+// The process list of this node then shows it, and tidb_max_auto_analyze_time applies to it.
+func showAsRunning(sctx sessionctx.Context, meta *TaskMeta) (done func()) {
+	proc, ok := sctx.(waitingProcess)
+	intest.Assert(ok, "the session cannot show the statement of the task")
+	if !ok {
+		return func() {}
+	}
+	sql, err := sqlescape.EscapeSQL(meta.SQL, meta.args()...)
+	if err != nil {
+		sql = meta.SQL
+	}
+	return proc.ShowAsRunning(sql)
 }
 
 // newTaskMeta builds the task meta of the statement. The meta holds identifiers only.
@@ -207,9 +284,30 @@ func targetScope() string {
 	return ""
 }
 
-// waitTask waits until the task succeeds.
-func waitTask(ctx context.Context, task *proto.TaskBase) error {
-	found, err := handle.WaitTaskDoneOrPausedWithResult(ctx, task.ID)
+// waitTask waits until the task succeeds. A kill also cancels the task and waits for its end,
+// at most cancelWaitTimeout.
+func waitTask(ctx context.Context, task *proto.TaskBase, killed <-chan struct{}) error {
+	waitCtx, stopWaiting := context.WithCancel(ctx)
+	defer stopWaiting()
+	// A helper goroutine reacts to a kill, because this goroutine blocks in the wait.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		select {
+		case <-killed:
+		case <-waitCtx.Done():
+			return
+		}
+		timer := time.AfterFunc(cancelWaitTimeout, stopWaiting)
+		defer timer.Stop()
+		cancelTask(waitCtx, task.Key)
+		// Stay until the wait ends: a return here stops the timer, and with it the time limit.
+		<-waitCtx.Done()
+	})
+	found, err := handle.WaitTaskDoneOrPausedWithResult(waitCtx, task.ID)
+	// Release the helper, which else blocks until a kill, and wait for its end: no cancel call
+	// must continue after this function.
+	stopWaiting()
+	wg.Wait()
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -217,4 +315,20 @@ func waitTask(ctx context.Context, task *proto.TaskBase) error {
 		return errors.Errorf("auto analyze task %d stopped with state %s", task.ID, found.State)
 	}
 	return nil
+}
+
+// cancelTask cancels the task, and tries again on failure until ctx is done.
+func cancelTask(ctx context.Context, taskKey string) {
+	for {
+		err := handle.CancelTask(ctx, taskKey)
+		if err == nil {
+			return
+		}
+		statslogutil.StatsLogger().Warn("cancel auto analyze task failed", zap.String("taskKey", taskKey), zap.Error(err))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(cancelRetryInterval):
+		}
+	}
 }

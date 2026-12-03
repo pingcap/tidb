@@ -1882,6 +1882,28 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 	s.processInfo.Store(&pi)
 }
 
+// ForgetLastStatement drops the statement context and the process info of the last statement, for
+// a session that then shows as a process without a statement of its own. The warnings and the
+// SET_VAR restores of the last statement are lost.
+func (s *session) ForgetLastStatement() {
+	// The old context has the runaway checker of the last statement. Its deadline is in the
+	// past, so the checker would get the process killed.
+	s.sessionVars.StmtCtx = s.sessionVars.InitStatementContext()
+	// SetProcessInfo copies the plan of the old process info when the new statement has none.
+	s.processInfo.Store(nil)
+}
+
+// ShowAsRunning shows sql as the running statement of an internal session until done is called.
+// Track the session as a process first: the process info takes the process ID of that moment.
+func (s *session) ShowAsRunning(sql string) (done func()) {
+	// An internal session has no command, so its statements show as ComSleep. Another command
+	// would show the start TS of the last transaction of the session, and hold back GC.
+	s.SetProcessInfo(sql, time.Now(), mysql.ComSleep, 0)
+	return func() {
+		s.SetProcessInfo("", time.Now(), mysql.ComSleep, 0)
+	}
+}
+
 // UpdateProcessInfo updates the session's process info for the running statement.
 func (s *session) UpdateProcessInfo() {
 	pi := s.ShowProcess()
