@@ -860,7 +860,13 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
                     &spec,
                 )
                 .map_err(cluster_ddl_error)?;
-                let mut report = self.deliver_job_and_wait(context, *spec)?;
+                let action = spec.job.type_;
+                let report = self.deliver_job_and_wait(context, *spec);
+                // Go `ReorganizePartitions`, after its `doDDLJob2`.
+                if action == tidb_model::ActionType::ACTION_REORGANIZE_PARTITION {
+                    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterReorganizePartition", &mut ());
+                }
+                let mut report = report?;
                 let (ClusterDdlReport::Applied { warnings, .. }
                 | ClusterDdlReport::AlreadySatisfied { warnings, .. }) = &mut report;
                 let job_warnings = std::mem::replace(warnings, executor_warnings);

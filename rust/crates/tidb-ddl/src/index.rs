@@ -17,6 +17,22 @@ pub(crate) fn inject_mock_dml_execution() {
         }
     });
 }
+
+/// Go `MockDMLExecutionMerging`: the hook the `mockDMLExecutionMerging`
+/// failpoint calls after a temp-index merge batch, test-only.
+pub static MOCK_DML_EXECUTION_MERGING: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+
+/// Go `failpoint.Inject("mockDMLExecutionMerging", ...)`:
+/// `MockDMLExecutionMerging` runs when the failpoint answers true.
+pub(crate) fn inject_mock_dml_execution_merging() {
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockDMLExecutionMerging", |value| {
+        if value.as_bool() == Some(true) {
+            if let Some(hook) = MOCK_DML_EXECUTION_MERGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+                hook();
+            }
+        }
+    });
+}
 use tidb_model::job::{JOB_PAUSE_REASON_KV_DISK_FULL, JOB_RESUME_REASON_KV_DISK_FULL};
 use tidb_model::{AdminCommandOperator, Job, JobState};
 

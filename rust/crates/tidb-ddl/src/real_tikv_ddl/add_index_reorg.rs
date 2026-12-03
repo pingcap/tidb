@@ -846,6 +846,17 @@ where
         } else if resuming {
             items.push((None, current.start_key.clone(), current.end_key.clone()));
         } else {
+            // Go `getNextPartitionInfo`: a test moves the cached txn safe
+            // point to now before the next partition is read.
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockUpdateCachedSafePoint", |val| {
+                if val.bool() {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |since| since.as_millis() as u64);
+                    opener.store().store().update_txn_safe_point_cache(now << 18, std::time::Instant::now());
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+            });
             // Go `updateReorgInfo`: the next partition's range, persisted.
             let range = reorg_transaction(opener, timeout, &crate::job_ctx::backfill_request_source(reorg.job_id), |_, snapshot, buffer, _| {
                 Ok((
@@ -1192,6 +1203,12 @@ where
         );
         let detail = match step {
             Err(ClusterDdlError::ConcurrentSchemaChange { detail, .. }) => detail,
+            Ok(step) => {
+                // Go `AddIndexMergeDataInTxn` /
+                // `mergeTempIndexExecutorHandleOneRange`, after the batch.
+                crate::index::inject_mock_dml_execution_merging();
+                return Ok(step);
+            }
             other => return other,
         };
         // Go `isReorgRunnable` before the retry.

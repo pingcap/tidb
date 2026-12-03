@@ -3558,6 +3558,14 @@ fn finish_persisted_ddl_job(
     if active.job.state == JobState::DONE {
         active.job.state = JobState::SYNCED;
     }
+    // Inject the failpoint to prevent the progress of index creation.
+    let mut stuck = Ok(());
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/create-index-stuck-before-ddlhistory", |val| {
+        if active.job.type_ == ActionType::ACTION_ADD_INDEX {
+            stuck = add_index::stuck_until_sig_file(&val);
+        }
+    });
+    stuck?;
     if let Some(binlog) = active.job.binlog_info.as_ref() {
         binlog.write().finished_ts = start_ts;
     }

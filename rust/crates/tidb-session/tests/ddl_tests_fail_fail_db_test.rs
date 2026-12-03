@@ -317,3 +317,31 @@ fn backfill_worker_panic_rolls_the_add_index_back() {
     tk.must_exec("set @@global.tidb_enable_dist_task = default");
     tk.must_exec("admin check table t");
 }
+
+/// Go `TestPartitionAddIndexGC`: the cached txn safe point moves to now
+/// between partitions of an ADD INDEX (`mockUpdateCachedSafePoint`).
+#[test]
+fn test_partition_add_index_gc() {
+    let mut tk = TestKit::new();
+    if tk.must_query("select @@tidb_schema_cache_size > 0").rows() == [vec!["1".to_owned()]] {
+        // This test mock GC expire time exceeded, it's ok for infoschema v1 because it does not visit the network.
+        // While in infoschema v2, SchemaTable call meta.ListTables and fail.
+        return;
+    }
+    tk.must_exec("use test");
+    tk.must_exec(
+        "create table partition_add_idx (
+	id int not null,
+	hired date not null
+	)
+	partition by range( year(hired) ) (
+	partition p1 values less than (1991),
+	partition p5 values less than (2008),
+	partition p7 values less than (2018)
+	);",
+    );
+    tk.must_exec("insert into partition_add_idx values(1, '2010-01-01'), (2, '1990-01-01'), (3, '2001-01-01')");
+
+    let _safe_point = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockUpdateCachedSafePoint", "return(true)");
+    tk.must_exec("alter table partition_add_idx add index idx (id, hired)");
+}

@@ -1715,6 +1715,22 @@ fn check_columnar_index_process_once(
     Ok((true, not_added_index_cnt, added_index_cnt))
 }
 
+/// Go's `create-index-stuck-*` failpoints: with a signal file's path as
+/// the value, the step waits, a second at a time, until that file exists.
+pub(crate) fn stuck_until_sig_file(val: &tidb_failpoint::Value) -> Result<(), DdlPlanError> {
+    let Some(sig_file) = val.as_string() else {
+        return Ok(());
+    };
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        match std::fs::metadata(&sig_file) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(DdlPlanError::Encode(error.to_string())),
+        }
+    }
+}
+
 /// Go `checkPrimaryKeyNotNull`: a nullable key column gets
 /// `PreventNullInsertFlag`; one holding a NULL refuses the key.
 fn check_primary_key_not_null(info: &mut TableInfo, index: &IndexInfo) {
@@ -1811,6 +1827,12 @@ fn plan_write_reorganization(
             }
         }
     }
+    // Inject the failpoint to prevent the progress of index creation.
+    let mut stuck = Ok(());
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/create-index-stuck-before-public", |val| {
+        stuck = stuck_until_sig_file(&val);
+    });
+    stuck?;
     let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
     // Go `asyncNotifyEvent(NewAddIndexEvent(...))`, skipped for the memory
     // and system databases.
@@ -1928,6 +1950,9 @@ pub(super) fn do_reorg_work_for_create_index(
             partition_phase: None,
             schema_id: active.job.schema_id,
         };
+    // Go `runReorgJobAndHandleErr`'s entry, with the job's index infos.
+    let mut all_index_infos: Vec<IndexInfo> = indexes.iter().map(|index| index.read().clone()).collect();
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeRunReorgJobAndHandleErr", &mut all_index_infos);
     let finished = match outcome.map(|outcome| &outcome.result) {
         // Go `getReorgInfo`: the first visit persists the txn.
         None if active.job.snapshot_version == 0 => {
