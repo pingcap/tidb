@@ -1254,6 +1254,7 @@ func TestMaskingPolicyIfnullFallback(t *testing.T) {
 func TestMaskingPolicyComparisonOnNotNullColumn(t *testing.T) {
 	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 	tk.MustExec("use test")
+	tk.MustExec("set tidb_enable_non_prepared_plan_cache = 0")
 	// Each comparison is constant for the original NOT NULL column, so its raw
 	// result is known without reading the row.
 	cases := []struct{ expr, raw string }{
@@ -1327,6 +1328,23 @@ func TestMaskingPolicyComparisonOnNotNullColumn(t *testing.T) {
 			tk.MustExec("set @p = " + param)
 			tk.MustQuery("execute cmp_decimal using @p, @p").Check(testkit.Rows("<nil> <nil>"))
 		}
+
+		// NULL-safe comparisons must follow the policy's unsigned type instead
+		// of folding to false using the original signed column's range.
+		tk.MustExec("alter table cmp_source modify masking policy p_b set expression = 18446744073709551615")
+		for _, expr := range []string{
+			"b <=> 18446744073709551615",
+			"18446744073709551615 <=> b",
+			"if(b <=> 18446744073709551615, 1, 0)",
+			"case when b <=> 18446744073709551615 then 1 else 0 end",
+		} {
+			tk.MustQuery("select b, " + expr + " from cmp_source").Check(testkit.Rows("18446744073709551615 1"))
+			tk.MustQuery("select x from (select " + expr + " as x from cmp_source) s").Check(testkit.Rows("1"))
+		}
+		tk.MustQuery("select b from cmp_source where b <=> 18446744073709551615").Check(testkit.Rows())
+		tk.MustExec("alter table cmp_source disable masking policy p_b")
+		tk.MustQuery("select b, b <=> 18446744073709551615, 18446744073709551615 <=> b from cmp_source").
+			Check(testkit.Rows("1 0 0"))
 		tk.MustExec("drop table cmp_source")
 	}
 }
