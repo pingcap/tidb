@@ -43,6 +43,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	sessiontypes "github.com/pingcap/tidb/pkg/session/types"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	storepkg "github.com/pingcap/tidb/pkg/store"
@@ -4104,11 +4105,13 @@ func doBootstrapSQLFile(s sessiontypes.Session) error {
 // All the statements run in a single transaction.
 func doDMLWorks(s sessiontypes.Session) {
 	mustExecute(s, "BEGIN")
+	rootHost := "%"
 	// Keep the bootstrap root available even when the global password lifetime is nonzero.
 	if config.GetGlobalConfig().Security.SecureBootstrap {
 		// If secure bootstrap is enabled, we create a root@localhost account which can login with auth_socket.
 		// i.e. mysql -S /tmp/tidb.sock -uroot
 		// The auth_socket plugin will validate that the user matches $USER.
+		rootHost = "localhost"
 		u, err := osuser.Current()
 		if err != nil {
 			logutil.BgLogger().Fatal("failed to read current user. unable to secure bootstrap.", zap.Error(err))
@@ -4122,6 +4125,9 @@ func doDMLWorks(s sessiontypes.Session) {
 			Super_priv,Create_tmp_table_priv,Lock_tables_priv,Execute_priv,Create_view_priv,Show_view_priv,Create_routine_priv,Alter_routine_priv,Index_priv,Create_user_priv,Event_priv,Repl_slave_priv,Repl_client_priv,Trigger_priv,Create_role_priv,Drop_role_priv,Account_locked,
 		    Shutdown_priv,Reload_priv,FILE_priv,Config_priv,Create_Tablespace_Priv,User_attributes,Token_issuer,Password_lifetime) VALUES
 		("%", "root", "", "mysql_native_password", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "Y", "Y", null, "", 0)`)
+	}
+	if config.GetGlobalConfig().Security.SMCrypto.IsEnabled() {
+		signBootstrapRoot(s, rootHost)
 	}
 
 	// For GLOBAL scoped system variables, insert the initial value
@@ -4181,6 +4187,30 @@ func doDMLWorks(s sessiontypes.Session) {
 			return
 		}
 		logutil.BgLogger().Fatal("doDMLWorks failed", zap.Error(err))
+	}
+}
+
+// signBootstrapRoot signs the root account that bootstrap has just written, in
+// the bootstrap transaction, so a new cluster is usable as soon as it starts.
+// Only that row is signed; rows that are unsigned for any other reason are
+// left for the explicit initialization to review. A missing key must not fail
+// the installation: the account then stays denied until that initialization.
+func signBootstrapRoot(s sessiontypes.Session, host string) {
+	executor, ok := s.(sqlexec.RestrictedSQLExecutor)
+	if !ok {
+		return
+	}
+	// Restricted SQL on the current session is parsed with the client charset
+	// unless the session is marked internal. During bootstrap that charset is
+	// unknown and the binary literals of a signature would be mangled.
+	vars := s.GetSessionVars()
+	origin := vars.InRestrictedSQL
+	vars.InRestrictedSQL = true
+	defer func() { vars.InRestrictedSQL = origin }()
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
+	if err := privileges.SignPrivilegeRecords(ctx, executor, privileges.UserPrivilegeKey("root", host)); err != nil {
+		logutil.BgLogger().Warn("privilege integrity baseline for the bootstrap root account was not created; "+
+			"the account stays denied until the explicit SM crypto key initialization", zap.Error(err))
 	}
 }
 

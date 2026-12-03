@@ -3798,9 +3798,30 @@ func executeDutySeparation(s types.Session, sql string, args ...any) error {
 	_, err := s.ExecuteInternal(ctx, sql, args...)
 	defer cancel()
 	if err != nil {
-		logutil.BgLogger().Fatal("failed to execute grant admin role", zap.Error(err))
+		msg, fields := dutySeparationFatalLog(sql)
+		logutil.BgLogger().Fatal(msg, append(fields, zap.Error(err))...)
 	}
 	return err
+}
+
+func dutySeparationFatalLog(sql string) (string, []zap.Field) {
+	msg := "TiDB exits during startup because creating or granting a duty separation admin role failed. " +
+		"TiDB does not serve with duty separation incomplete: all four admin roles must be created and granted " +
+		"before the node starts. Fix the cause and restart TiDB; startup resumes with the admin roles that are still missing."
+	fields := []zap.Field{
+		zap.String("config", "security.tidb-enable-duty-separation-mode"),
+		zap.String("sql", sql),
+	}
+	smCrypto := config.GetGlobalConfig().Security.SMCrypto
+	if smCrypto.IsEnabled() {
+		msg += " SM crypto is enabled, so every privilege row is signed when it is written; " +
+			"check that the key is available on this node."
+		fields = append(fields, zap.String("sm-crypto-backend", smCrypto.Backend))
+		if smCrypto.Backend == config.SMCryptoBackendFisecCryptoCard {
+			fields = append(fields, zap.Uint32("hmac-sm3-key-index", smCrypto.FisecCryptoCard.HMACSM3KeyIndex))
+		}
+	}
+	return msg, fields
 }
 
 // GrantDutySeparation creates the 4 admin roles and grants corresponding privilege.
@@ -3824,8 +3845,15 @@ func checkAndGrantDutySeparation(store kv.Storage) error {
 		return err
 	}
 
-	// if the TiDBEnableDutySeparationMode is On already, do not need to grant duty repeatedly.
-	if variable.EnableDutySeparationMode.Load() {
+	// Do not grant duty repeatedly once tidb_enable_duty_separation_mode is On. The stored
+	// value decides: the process-wide flag is loaded from the table by the first statement a
+	// node runs, which a starting node has not run yet.
+	enabled, err := sess.GetSessionVars().GlobalVarsAccessor.GetGlobalSysVar(variable.TiDBEnableDutySeparationMode)
+	if err != nil {
+		logutil.BgLogger().Error("failed to read config", zap.String("item", variable.TiDBEnableDutySeparationMode), zap.Error(err))
+		return err
+	}
+	if variable.TiDBOptOn(enabled) {
 		return nil
 	}
 
@@ -3908,9 +3936,8 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	}
 	ver := getStoreBootstrapVersionWithCache(store)
 	verEE := getStoreEEBootstrapVersion(store)
-	startMode := ddl.Normal
 	if ver < currentBootstrapVersion || verEE < currentEEBootstrapVersion {
-		startMode = runInBootstrapSession(store, ver, verEE)
+		runInBootstrapSession(store, ver, verEE)
 	} else {
 		err = InitMDLVariable(store)
 		if err != nil {
@@ -3982,20 +4009,21 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	// To deal with the location partition failure caused by inconsistent NewCollationEnabled values(see issue #32416).
 	rebuildAllPartitionValueMapAndSorted(ctx, ses[0])
 
-	// Establish privilege baselines once at startup, with system tables and the
-	// keyring store ready, before loading the cache or accepting privilege writes.
+	// Startup never creates privilege baselines: creating one trusts the current
+	// row contents, so re-signing here would bless a tampered row whose
+	// signature was deleted. Unsigned rows stay denied until an administrator
+	// runs the explicit initialization and reviews what it signs; only report
+	// them, without blocking startup.
 	if cfg.Security.SMCrypto.IsEnabled() {
-		integrityInitStart := time.Now()
-		logutil.BgLogger().Info("start initializing privilege integrity")
-		if err := privileges.InitializePrivilegeIntegrity(ctx, ses[3].GetRestrictedSQLExecutor()); err != nil {
-			// Keep the admin key-provisioning endpoints available when auto-create
-			// is disabled. Cache verification denies privileges without valid
-			// signatures; explicit key initialization retries baseline creation.
-			logutil.BgLogger().Warn("initialize privilege integrity failed",
-				zap.Duration("elapsed", time.Since(integrityInitStart)), zap.Error(err))
-		} else {
-			logutil.BgLogger().Info("initialize privilege integrity finished",
-				zap.Duration("elapsed", time.Since(integrityInitStart)))
+		unsigned, total, err := privileges.CountUnsignedPrivilegeRecords(ctx, ses[3].GetRestrictedSQLExecutor())
+		if err != nil {
+			logutil.BgLogger().Warn("count privilege records without integrity baseline failed", zap.Error(err))
+		} else if unsigned > 0 {
+			logutil.BgLogger().Warn("privilege records without an integrity baseline are denied until explicit initialization",
+				zap.Int("unsigned", unsigned),
+				zap.Int("total", total),
+				zap.String("software backend", "POST /api/v1/admin/sm-crypto/keyring/init"),
+				zap.String("crypto card backend", "POST /api/v1/admin/sm-crypto/hardware-key/init"))
 		}
 	}
 
@@ -4007,7 +4035,7 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	}
 
 	// check TiDBEnableDutySeparationMode config and grant duty separation
-	if (startMode == ddl.Bootstrap || startMode == ddl.Upgrade) && cfg.Security.TidbEnableDutySeparationMode {
+	if cfg.Security.TidbEnableDutySeparationMode {
 		if err := checkAndGrantDutySeparation(store); err != nil {
 			return nil, err
 		}

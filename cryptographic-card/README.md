@@ -91,11 +91,45 @@ hmac-sm3-key-index = 6000
 curl -X POST http://127.0.0.1:10080/api/v1/admin/sm-crypto/hardware-key/init
 ```
 
-成功返回 `{"result":"ok","key-index":6000}`。索引中已有密钥时接口直接返回成功，
+成功返回 `{"result":"ok","key-index":6000,"privilege-baselines":[...]}`，
+其中 `privilege-baselines` 见下节。索引中已有密钥时接口直接返回成功，
 不会覆盖。
 
 测试时建议通过 `TIDB_TEST_SM_CRYPTO_HMAC_KEY_INDEX` 指定一个独立的测试索引，
 避免影响生产索引。测试会先向该索引导入固定密钥，再与软件 HMAC-SM3 结果比对。
+
+### 权限完整性基线
+
+启用 SM crypto 后端后，`mysql.user` 等权限表的每一行都带 HMAC-SM3 签名，没有
+签名的行在鉴权时被拒绝。**节点启动不会自动为无签名的行补签**：补签等于信任行的
+当前内容，篡改授权行再删掉签名行的人本可以借一次重启让伪造的权限生效。
+
+新装集群不需要手工建基线：bootstrap 在写入 root 账号的同一个事务里为这一行签名
+（`--secure-bootstrap` 时是 root@localhost），集群启动后即可登录。bootstrap 只签自己
+写入的这一行，不会去签表里其他无签名的行。如果 bootstrap 时拿不到密钥（关闭了
+`security.sm-crypto.auto-create`，或执行 bootstrap 的节点上没有可用的密码卡），
+安装照常完成，root 暂时无签名。
+
+以下场景需要管理员显式初始化一次基线，软件后端用
+`POST /api/v1/admin/sm-crypto/keyring/init`，密码卡后端用
+`POST /api/v1/admin/sm-crypto/hardware-key/init`：
+
+- bootstrap 时密钥不可用的新装集群；
+- 为已有集群开启 SM crypto；
+- 升级到引入 `mysql.tidb_privilege_integrity` 的版本；
+- 从备份恢复出没有签名的权限行之后。
+
+在此之前所有账号（包括 root）都能认证，但没有任何授权。启动日志会提示：
+
+```text
+[WARN] [session.go:...] ["privilege records without an integrity baseline are denied until explicit initialization"] [unsigned=N] [total=M] ...
+```
+
+初始化接口只为没有签名的行补签，已有签名不会被替换。返回值的 `privilege-baselines`
+和 WARN 日志会列出这次签了哪些记录（如 `mysql.user{host=%, user=root}`），调用后应
+逐条确认，避免把来源不明的行一并签入。接口不需要鉴权，状态端口（默认 10080）应只对
+运维网络开放。补签在一个事务内完成，行数多时耗时较长（约每行几毫秒），接口对这一步
+的超时是 10 分钟。
 
 ## 服务器侧 UKey 身份认证
 

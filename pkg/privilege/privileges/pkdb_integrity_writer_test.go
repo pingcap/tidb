@@ -264,9 +264,9 @@ func TestPrivilegeIntegrityConcurrentInitialization(t *testing.T) {
 	// Concurrency is simulated with the after-hook: the moment the outer
 	// initialization takes its metadata snapshot (the first SELECT over
 	// mysql.tidb_privilege_integrity), the hook runs a complete second
-	// initialization on another session — as if another node finished
-	// initializing between our snapshot and our writes. REPLACE makes both
-	// writers converge on identical signatures for the same rows.
+	// initialization on another session — as if another administrator
+	// finished initializing between our snapshot and our writes. REPLACE makes
+	// both writers converge on identical signatures for the same rows.
 	store, root := setupPrivilegeIntegrity(t)
 	other := testkit.NewTestKit(t, store)
 	root.MustExec("create user a@'%'")
@@ -274,18 +274,21 @@ func TestPrivilegeIntegrityConcurrentInitialization(t *testing.T) {
 	root.MustExec("delete from mysql.tidb_privilege_integrity")
 	const signaturesSQL = "select hex(digest) from mysql.tidb_privilege_integrity order by record_type,record_key"
 	var concurrentSignatures [][]any
-	require.NoError(t, privileges.InitializePrivilegeIntegrity(context.Background(), hookExecutor{
+	signed, err := privileges.InitializePrivilegeIntegrity(context.Background(), hookExecutor{
 		RestrictedSQLExecutor: root.Session().GetRestrictedSQLExecutor(),
 		after: func(sql string) {
 			if concurrentSignatures != nil || !strings.HasPrefix(sql, "SELECT record_type,") {
 				return
 			}
-			// Another node initializes after our metadata snapshot. Both
+			// The other initialization lands after our metadata snapshot. Both
 			// initializations must finish with valid signatures for the same rows.
-			require.NoError(t, privileges.InitializePrivilegeIntegrity(context.Background(), other.Session().GetRestrictedSQLExecutor()))
+			_, err := privileges.InitializePrivilegeIntegrity(context.Background(), other.Session().GetRestrictedSQLExecutor())
+			require.NoError(t, err)
 			concurrentSignatures = other.MustQuery(signaturesSQL).Rows()
 		},
-	}))
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, signed, "both writers sign every row they found unsigned")
 	require.NotEmpty(t, concurrentSignatures)
 	require.Equal(t, concurrentSignatures, root.MustQuery(signaturesSQL).Rows())
 	var p privileges.MySQLPrivilege

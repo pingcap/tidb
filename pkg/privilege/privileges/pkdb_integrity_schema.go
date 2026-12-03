@@ -131,6 +131,19 @@ func (k PrivilegeRecordKey) mapKey() integrityRecordMapKey {
 	return integrityRecordMapKey{recordType: string(k.table), recordKey: string(k.encoded())}
 }
 
+// String renders the table and key columns for logs and admin output.
+func (k PrivilegeRecordKey) String() string {
+	spec := privilegeRecordSchemas[k.table]
+	if spec == nil || len(k.values) != len(spec.keys) {
+		return "mysql." + string(k.table)
+	}
+	parts := make([]string, len(k.values))
+	for i, col := range spec.keys {
+		parts[i] = col + "=" + k.values[i]
+	}
+	return "mysql." + string(k.table) + "{" + strings.Join(parts, ", ") + "}"
+}
+
 func (k PrivilegeRecordKey) predicate() (string, []any, error) {
 	spec := privilegeRecordSchemas[k.table]
 	if len(k.values) != len(spec.keys) {

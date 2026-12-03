@@ -15,7 +15,10 @@
 package privileges_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"sync"
@@ -133,7 +136,8 @@ func TestPrivilegeIntegrityEndToEnd(t *testing.T) {
 	keyStore := &keytest.Store{}
 	smcrypto.SetStore(keyStore)
 	defer smcrypto.SetStore(nil)
-	require.NoError(t, privileges.InitializePrivilegeIntegrity(context.Background(), root.Session().GetRestrictedSQLExecutor()))
+	// The explicit initialization reports every baseline it creates.
+	require.Equal(t, []string{"mysql.user{host=%, user=root}"}, initializeBaseline(t, root))
 	root.MustExec("create user a@'%', b@'%'")
 	root.MustExec("create role r@'%'")
 	root.MustExec("create role upstream@'%'")
@@ -142,7 +146,7 @@ func TestPrivilegeIntegrityEndToEnd(t *testing.T) {
 	root.MustExec("grant select on test.* to a@'%', b@'%'")
 	root.MustExec("grant update on test.* to r@'%'")
 	root.MustExec("grant r@'%' to a@'%'")
-	// Startup initialized the baselines before any protected writes.
+	// The baselines existed before any protected writes.
 	// LoadAll itself only verifies the resulting snapshot.
 	var reusable privileges.MySQLPrivilege
 	require.NoError(t, reusable.LoadAll(root.Session().GetRestrictedSQLExecutor()))
@@ -222,6 +226,18 @@ func TestPrivilegeIntegrityEndToEnd(t *testing.T) {
 	require.False(t, check(a, mysql.SelectPriv))
 }
 
+// initializeBaseline runs the explicit initialization and returns the names
+// of the records it signed.
+func initializeBaseline(t *testing.T, root *testkit.TestKit) []string {
+	signed, err := privileges.InitializePrivilegeIntegrity(context.Background(), root.Session().GetRestrictedSQLExecutor())
+	require.NoError(t, err)
+	names := make([]string, len(signed))
+	for i, key := range signed {
+		names[i] = key.String()
+	}
+	return names
+}
+
 func setupPrivilegeIntegrity(t *testing.T) (kv.Storage, *testkit.TestKit) {
 	store := createStoreAndPrepareDB(t)
 	root := testkit.NewTestKit(t, store)
@@ -235,7 +251,7 @@ func setupPrivilegeIntegrity(t *testing.T) (kv.Storage, *testkit.TestKit) {
 		c.Security.SMCrypto.AutoCreate = true
 	})
 	smcrypto.SetStore(&keytest.Store{})
-	require.NoError(t, privileges.InitializePrivilegeIntegrity(context.Background(), root.Session().GetRestrictedSQLExecutor()))
+	initializeBaseline(t, root)
 	return store, root
 }
 
@@ -346,7 +362,9 @@ func TestPrivilegeIntegrityInitializationFailure(t *testing.T) {
 	root.MustExec("grant select on test.* to a@'%'")
 	root.MustExec("delete from mysql.tidb_privilege_integrity")
 	smcrypto.SetStore(nil)
-	require.Error(t, privileges.InitializePrivilegeIntegrity(context.Background(), root.Session().GetRestrictedSQLExecutor()))
+	signed, err := privileges.InitializePrivilegeIntegrity(context.Background(), root.Session().GetRestrictedSQLExecutor())
+	require.Error(t, err)
+	require.Empty(t, signed)
 	root.MustQuery("select count(*) from mysql.tidb_privilege_integrity").Check(testkit.Rows("0"))
 	// Neither cache reload nor a write may bypass failed initialization.
 	root.MustExec("flush privileges")
@@ -366,7 +384,7 @@ func TestPrivilegeIntegrityInitializationFailure(t *testing.T) {
 		if canceled {
 			expectedErr = context.Canceled
 		}
-		err := privileges.InitializePrivilegeIntegrity(ctx, hookExecutor{
+		signed, err := privileges.InitializePrivilegeIntegrity(ctx, hookExecutor{
 			RestrictedSQLExecutor: root.Session().GetRestrictedSQLExecutor(),
 			before: func(sql string) error {
 				if strings.HasPrefix(sql, "REPLACE INTO mysql.tidb_privilege_integrity") {
@@ -383,16 +401,107 @@ func TestPrivilegeIntegrityInitializationFailure(t *testing.T) {
 		})
 		cancel()
 		require.ErrorIs(t, err, expectedErr)
+		require.Empty(t, signed)
 		require.Equal(t, 2, writes)
 		require.False(t, root.Session().GetSessionVars().InTxn())
 		root.MustQuery("select count(*) from mysql.tidb_privilege_integrity").Check(testkit.Rows("0"))
 	}
-	// Retrying startup initialization is explicit, atomic and idempotent.
-	require.NoError(t, privileges.InitializePrivilegeIntegrity(context.Background(), root.Session().GetRestrictedSQLExecutor()))
+	// Retrying the explicit initialization is atomic and idempotent: it keeps
+	// existing signatures and reports only the records it newly signed.
+	require.ElementsMatch(t, []string{
+		"mysql.db{host=%, db=test, user=a}",
+		"mysql.global_priv{host=%, user=a}",
+		"mysql.user{host=%, user=a}",
+		"mysql.user{host=%, user=root}",
+	}, initializeBaseline(t, root))
 	before := root.MustQuery("select hex(digest) from mysql.tidb_privilege_integrity order by record_type,record_key").Rows()
 	require.NotEmpty(t, before)
-	require.NoError(t, privileges.InitializePrivilegeIntegrity(context.Background(), root.Session().GetRestrictedSQLExecutor()))
+	require.Empty(t, initializeBaseline(t, root))
 	require.Equal(t, before, root.MustQuery("select hex(digest) from mysql.tidb_privilege_integrity order by record_type,record_key").Rows())
 	require.NoError(t, p.LoadAll(root.Session().GetRestrictedSQLExecutor()))
 	require.True(t, p.RequestVerification(nil, "a", "%", "test", "t", "", mysql.SelectPriv))
+}
+
+// Startup only counts unsigned rows: it never signs them, so a tampered row
+// whose signature was deleted stays denied across a restart until an
+// administrator runs the explicit initialization.
+func TestPrivilegeIntegrityUnsignedCount(t *testing.T) {
+	_, root := setupPrivilegeIntegrity(t)
+	count := func() (unsigned, total int) {
+		executor := root.Session().GetRestrictedSQLExecutor()
+		u, total, err := privileges.CountUnsignedPrivilegeRecords(context.Background(), executor)
+		require.NoError(t, err)
+		return u, total
+	}
+	signed, total := count()
+	require.Equal(t, 1, total, "root has one mysql.user row")
+	require.Zero(t, signed)
+	root.MustExec("create user a@'%'")
+	root.MustExec("grant select on test.* to a@'%'")
+	_, total = count()
+	require.Equal(t, 4, total)
+	require.Zero(t, signed, "protected writes sign their own rows")
+	// A tampered row keeps its signature and is reported as signed: only a
+	// missing baseline counts here, verification handles the rest.
+	root.MustExec("update mysql.user set Super_priv='Y' where User='a'")
+	unsigned, _ := count()
+	require.Zero(t, unsigned)
+	root.MustExec("delete from mysql.tidb_privilege_integrity where record_type='user' and record_key=unhex(?)",
+		userRecordKeyHex(t, root, "a"))
+	unsigned, _ = count()
+	require.Equal(t, 1, unsigned)
+	// Counting must not depend on the signing service.
+	smcrypto.SetStore(nil)
+	unsigned, _ = count()
+	require.Equal(t, 1, unsigned)
+}
+
+// SignPrivilegeRecords signs exactly the requested records, inside the
+// caller's transaction, and never adopts other unsigned rows.
+func TestPrivilegeIntegritySignPrivilegeRecords(t *testing.T) {
+	_, root := setupPrivilegeIntegrity(t)
+	root.MustExec("create user a@'%'")
+	root.MustExec("delete from mysql.tidb_privilege_integrity")
+	executor := root.Session().GetRestrictedSQLExecutor()
+	ctx := context.Background()
+	count := func() (signed, total int) {
+		unsigned, total, err := privileges.CountUnsignedPrivilegeRecords(ctx, executor)
+		require.NoError(t, err)
+		return total - unsigned, total
+	}
+	signed, total := count()
+	require.Equal(t, 3, total, "root, a and a's global_priv rows")
+	require.Zero(t, signed)
+
+	// The signature follows the caller's transaction.
+	root.MustExec("begin")
+	require.NoError(t, privileges.SignPrivilegeRecords(ctx, executor, privileges.UserPrivilegeKey("a", "%")))
+	root.MustExec("rollback")
+	signed, _ = count()
+	require.Zero(t, signed)
+
+	require.NoError(t, privileges.SignPrivilegeRecords(ctx, executor, privileges.UserPrivilegeKey("a", "%")))
+	signed, _ = count()
+	require.Equal(t, 1, signed, "only a's mysql.user row is signed")
+	require.Equal(t, []string{"mysql.global_priv{host=%, user=a}", "mysql.user{host=%, user=root}"},
+		initializeBaseline(t, root))
+	require.Error(t, privileges.SignPrivilegeRecords(ctx, executor, privileges.UserPrivilegeKey("missing", "%")))
+}
+
+// userRecordKeyHex returns the encoded record_key of a user's mysql.user
+// signature. The key is the canonical encoding, whose last field is the
+// length-prefixed user name.
+func userRecordKeyHex(t *testing.T, root *testkit.TestKit, user string) string {
+	suffix := binary.BigEndian.AppendUint64(nil, uint64(len(user)))
+	suffix = append(suffix, user...)
+	const userKeysSQL = "select hex(record_key) from mysql.tidb_privilege_integrity where record_type='user'"
+	for _, row := range root.MustQuery(userKeysSQL).Rows() {
+		key, err := hex.DecodeString(row[0].(string))
+		require.NoError(t, err)
+		if bytes.HasSuffix(key, suffix) {
+			return row[0].(string)
+		}
+	}
+	require.FailNow(t, "no mysql.user signature for", user)
+	return ""
 }

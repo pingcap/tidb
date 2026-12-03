@@ -23,10 +23,18 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
+	"go.uber.org/zap"
 )
 
-const smCryptoKeyringInitTimeout = 10 * time.Second
+const (
+	smCryptoKeyringInitTimeout = 10 * time.Second
+	// smCryptoPrivilegeBaselineTimeout bounds the explicit baseline creation,
+	// which signs every unsigned privilege row in one transaction at a few
+	// milliseconds per row.
+	smCryptoPrivilegeBaselineTimeout = 10 * time.Minute
+)
 
 // handleSMCryptoKeyringInit creates the cluster managed SM crypto key when it
 // does not exist yet. It is the explicit initialization path for deployments
@@ -48,15 +56,12 @@ func (s *Server) handleSMCryptoKeyringInit(w http.ResponseWriter, r *http.Reques
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if err := s.initializePrivilegeIntegrity(ctx); err != nil {
+	signed, err := s.initializePrivilegeIntegrity(r.Context())
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"result":  "ok",
-		"version": version,
-	})
+	writeSMCryptoInitResult(w, map[string]any{"version": version}, signed)
 }
 
 // handleSMCryptoHardwareKeyInit creates the hardware HMAC-SM3 key at the
@@ -77,31 +82,54 @@ func (s *Server) handleSMCryptoHardwareKeyInit(w http.ResponseWriter, r *http.Re
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), smCryptoKeyringInitTimeout)
-	defer cancel()
-	if err := s.initializePrivilegeIntegrity(ctx); err != nil {
+	signed, err := s.initializePrivilegeIntegrity(r.Context())
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"result":    "ok",
-		"key-index": keyIndex,
-	})
+	writeSMCryptoInitResult(w, map[string]any{"key-index": keyIndex}, signed)
 }
 
-// Explicit key provisioning also finishes baselines that could not be created
-// at startup. Ordinary privilege reloads remain read-only, including when the
-// key service recovers, so they cannot silently bless unsigned rows.
-func (s *Server) initializePrivilegeIntegrity(ctx context.Context) error {
+func writeSMCryptoInitResult(w http.ResponseWriter, fields map[string]any, signed []string) {
+	fields["result"] = "ok"
+	fields["privilege-baselines"] = signed
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(fields)
+}
+
+// Explicit key provisioning is the only path that creates baselines for rows
+// the protected writers did not sign: node startup and ordinary privilege
+// reloads stay read-only, even when the key service recovers, so a restart or
+// a reload can never silently bless unsigned rows. Because creating a baseline
+// trusts the current row contents, every signed record is logged and returned
+// for review. The returned names are empty when every row already has a baseline.
+func (s *Server) initializePrivilegeIntegrity(ctx context.Context) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, smCryptoPrivilegeBaselineTimeout)
+	defer cancel()
 	pool := s.dom.SysSessionPool()
 	se, err := pool.Get()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer pool.Put(se)
-	if err := privileges.InitializePrivilegeIntegrity(ctx, se.(sessionctx.Context).GetRestrictedSQLExecutor()); err != nil {
-		return err
+	signed, err := privileges.InitializePrivilegeIntegrity(ctx, se.(sessionctx.Context).GetRestrictedSQLExecutor())
+	if err != nil {
+		logutil.BgLogger().Warn("explicit privilege integrity initialization failed", zap.Error(err))
+		return nil, err
 	}
-	return s.dom.NotifyUpdatePrivilege()
+	names := make([]string, len(signed))
+	for i, key := range signed {
+		names[i] = key.String()
+	}
+	// Log before reloading, so the audit entry exists even if the reload fails.
+	if len(names) == 0 {
+		logutil.BgLogger().Info("explicit privilege integrity initialization found no unsigned records")
+	} else {
+		logutil.BgLogger().Warn("explicit privilege integrity initialization created baselines; review the signed records",
+			zap.Int("count", len(names)), zap.Strings("records", names))
+	}
+	if err := s.dom.NotifyUpdatePrivilege(); err != nil {
+		return nil, err
+	}
+	return names, nil
 }

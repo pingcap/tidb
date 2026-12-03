@@ -42,8 +42,8 @@ import (
 
 // useSMCryptoPasswordBackend installs the software SM crypto backend with an
 // in-memory keyring so tidb_hmac_sm3_password accounts can be managed. The
-// store must already be created; existing privilege rows are signed exactly
-// like node startup does when the backend is enabled.
+// store must already be created; existing privilege rows are signed like the
+// explicit initialization does when the backend is enabled.
 func useSMCryptoPasswordBackend(t *testing.T, store kv.Storage) {
 	original := *config.GetGlobalConfig()
 	t.Cleanup(func() {
@@ -56,7 +56,8 @@ func useSMCryptoPasswordBackend(t *testing.T, store kv.Storage) {
 	})
 	smcrypto.SetStore(&keytest.Store{})
 	root := testkit.NewTestKit(t, store)
-	require.NoError(t, privileges.InitializePrivilegeIntegrity(context.Background(), root.Session().GetRestrictedSQLExecutor()))
+	_, err := privileges.InitializePrivilegeIntegrity(context.Background(), root.Session().GetRestrictedSQLExecutor())
+	require.NoError(t, err)
 }
 
 func TestValidatePassword(t *testing.T) {

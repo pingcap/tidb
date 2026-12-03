@@ -15,6 +15,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -85,13 +86,19 @@ func TestSMCryptoKeyringInitPrivilegeIntegrity(t *testing.T) {
 	}
 	tk.MustQuery("select count(*) from mysql.tidb_privilege_integrity").Check(testkit.Rows("0"))
 	require.False(t, authorized(), "startup without a key must deny unsigned privileges")
-	initialize := func() {
+	// The response lists every record whose baseline the call created.
+	initialize := func(signed ...string) {
+		if signed == nil {
+			signed = []string{}
+		}
 		w := httptest.NewRecorder()
 		srv.handleSMCryptoKeyringInit(w, httptest.NewRequest(http.MethodPost, "/api/v1/admin/sm-crypto/keyring/init", nil))
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		require.JSONEq(t, `{"result":"ok","version":1}`, w.Body.String())
+		expected, err := json.Marshal(signed)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"result":"ok","version":1,"privilege-baselines":`+string(expected)+`}`, w.Body.String())
 	}
-	initialize()
+	initialize("mysql.user{host=%, user=root}")
 	require.True(t, authorized(), "explicit initialization must refresh the privilege cache")
 	tk.MustExec("create user signed@'%'")
 	signatures := tk.MustQuery("select hex(digest) from mysql.tidb_privilege_integrity order by record_type,record_key").Rows()
@@ -102,4 +109,9 @@ func TestSMCryptoKeyringInitPrivilegeIntegrity(t *testing.T) {
 	initialize()
 	require.False(t, authorized())
 	require.Equal(t, signatures, tk.MustQuery("select hex(digest) from mysql.tidb_privilege_integrity order by record_type,record_key").Rows())
+	// Deleted baselines are created again and reported, so a review of the
+	// output reveals rows that appeared without the protected writer.
+	tk.MustExec("delete from mysql.tidb_privilege_integrity where record_type='global_priv'")
+	initialize("mysql.global_priv{host=%, user=signed}")
+	tk.MustQuery("select count(*) from mysql.tidb_privilege_integrity").Check(testkit.Rows("3"))
 }
