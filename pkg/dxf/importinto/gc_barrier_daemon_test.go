@@ -482,4 +482,55 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 		require.Zero(t, gcCli.rejected.Load())
 		require.LessOrEqual(t, gcCli.advanceGC(pausedReadTS+1000), pausedReadTS)
 	})
+
+	t.Run("fresh owner advances scan cursor past stalled prefix", func(t *testing.T) {
+		const (
+			pausedReadTS = uint64(100)
+			stalledCount = 16
+			interval     = 35 * time.Millisecond
+			ttl          = 250 * time.Millisecond
+			taskTimeout  = 30 * time.Millisecond
+		)
+		// Round 1 spends its 35ms budget on the first 8 stalled tasks (30ms each),
+		// leaving the healthy task (#17) skipped. Round 2 rotates past the prefix
+		// and discovers + renews task #17 before its existing barrier expires.
+		overrideTiming(t, interval, ttl, taskTimeout)
+		gcCli := &expiringGCStatesClient{
+			barriers: map[string]expiringBarrierEntry{
+				gcBarrierID(pausedReadTS): {ts: pausedReadTS, expiresAt: time.Now().Add(ttl)},
+			},
+		}
+		d, taskMgr, _ := newEnv(t, gcCli, map[string]uint32{"ks-healthy": 1001})
+
+		healthyID := int64(stalledCount + 1)
+		basics := make([]*proto.TaskBase, 0, stalledCount+1)
+		for i := int64(1); i <= stalledCount; i++ {
+			b, _ := makeQueryTask(t, i, fmt.Sprintf("ks-stalled-%d", i), proto.TaskStatePending, 500)
+			basics = append(basics, b)
+		}
+		healthyBase, healthyFull := makeQueryTask(t, healthyID, "ks-healthy", proto.TaskStatePaused, pausedReadTS)
+		basics = append(basics, healthyBase)
+
+		taskMgr.EXPECT().GetAllTasks(gomock.Any()).Return(basics, nil).AnyTimes()
+		taskMgr.EXPECT().GetTaskByID(gomock.Any(), healthyID).Return(healthyFull, nil).Times(1)
+		taskMgr.EXPECT().GetTaskByID(gomock.Any(), gomock.Not(healthyID)).DoAndReturn(func(ctx context.Context, _ int64) (*proto.Task, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}).AnyTimes()
+
+		stopGC := startAdvancingGC(t, gcCli, 10*time.Millisecond, pausedReadTS+1000)
+		runCtx, cancel := context.WithCancel(context.Background())
+		var wg tidbutil.WaitGroupWrapper
+		wg.Run(func() { d.Run(runCtx) })
+
+		require.Eventually(t, func() bool {
+			return gcCli.renewed.Load() >= 2
+		}, 2*time.Second, 10*time.Millisecond)
+		cancel()
+		wg.Wait()
+		stopGC()
+
+		require.Zero(t, gcCli.rejected.Load())
+		require.LessOrEqual(t, gcCli.advanceGC(pausedReadTS+1000), pausedReadTS)
+	})
 }

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -66,6 +67,8 @@ type gcBarrierDaemon struct {
 	ksIDs sync.Map
 	// taskSnapshots caches task ID (int64) -> querySnapshotTarget
 	taskSnapshots sync.Map
+	// nextFetchID resumes uncached metadata scans where the previous round's budget ran out.
+	nextFetchID int64
 }
 
 func isEligibleTask(task *proto.TaskBase) bool {
@@ -117,16 +120,27 @@ func (d *gcBarrierDaemon) runOnce(ctx context.Context) {
 	// Renew already-known snapshots first, then fetch metadata for newly seen taskSnapshots
 	// and renew their barriers.
 	d.renewTargets(ctx, known)
-	fetched := d.fetchSnapshots(ctx, unknown)
-	d.renewTargets(ctx, fetched)
+	if len(unknown) > 0 {
+		fetched := d.fetchSnapshots(ctx, unknown)
+		d.renewTargets(ctx, fetched)
+	}
 }
 
 func (d *gcBarrierDaemon) fetchSnapshots(ctx context.Context, unknown []int64) []querySnapshotTarget {
+	slices.Sort(unknown)
+	if d.nextFetchID != 0 {
+		if idx, _ := slices.BinarySearch(unknown, d.nextFetchID); idx > 0 && idx < len(unknown) {
+			unknown = append(unknown[idx:], unknown[:idx]...)
+		}
+	}
+
 	fetchCtx, cancel := context.WithTimeout(ctx, gcBarrierInterval)
 	defer cancel()
+	var nextID atomic.Int64
 	results, err := mydump.ParallelProcess(ctx, unknown, gcBarrierConcurrency,
 		func(_ context.Context, taskID int64) (querySnapshotTarget, error) {
 			if fetchCtx.Err() != nil {
+				nextID.CompareAndSwap(0, taskID)
 				return querySnapshotTarget{}, nil
 			}
 			callCtx, cancel := context.WithTimeout(fetchCtx, gcBarrierTaskTimeout)
@@ -141,6 +155,7 @@ func (d *gcBarrierDaemon) fetchSnapshots(ctx context.Context, unknown []int64) [
 			}
 			return target, nil
 		})
+	d.nextFetchID = nextID.Load()
 	if err != nil {
 		return nil
 	}
