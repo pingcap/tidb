@@ -109,6 +109,12 @@ impl RecordedDdlSession {
                 auto_ids: None,
                 start_mode: tidb_ddl::StartMode::Normal,
                 step_ctx: Default::default(),
+                // Go `jobContext.schemaVersionManager` over the session's
+                // store: a generated version lands in the store the
+                // recording diffs.
+                schema_ver: std::sync::Arc::new(tidb_ddl::SchemaVersionManager::new(std::sync::Arc::new(
+                    tidb_store_driver_txn::meta_txn::MetaStore::new(std::sync::Arc::new(self.opener.clone()), Duration::from_secs(20)),
+                ))),
                 advisory_locks: Default::default(),
             },
         ))

@@ -516,13 +516,9 @@ pub(super) fn on_rename_table(
         let infos = args.read().rename_table_infos.get();
         infos.iter_deref().map(|info| info.read().clone()).collect()
     };
-    // Go `updateSchemaVersion`'s `GenSchemaVersion`; its `SetSchemaDiff` is
+    // Go `updateSchemaVersion`'s `setSchemaVersion`; its `SetSchemaDiff` is
     // `push_version` once the diff is complete.
-    let schema_version = {
-        let meta = txn.meta();
-        meta.gen_schema_version()
-            .map_err(|error| job_meta_error(&meta, error))?
-    };
+    let schema_version = super::set_schema_version(&txn.session(), active.job.id)?;
     let mut diff = SchemaDiff {
         version: schema_version,
         action_type: active.job.type_,

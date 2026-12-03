@@ -262,6 +262,12 @@ const GO_BINARY_CHAR_TABLE: &str = r#"{"id":83,"name":{"O":"Blobs","L":"blobs"},
 fn recorded_cluster() -> RecordedSnapshot {
     let mut snapshot = RecordedSnapshot::default();
     snapshot.put(key::schema_version_kv_key(), value::encode_int_value(412));
+    // The latest version's diff, which a cluster stores with every version a
+    // committed step generated.
+    snapshot.put(
+        key::schema_diff_kv_key(412),
+        value::serialize_schema_diff(&tidb_model::SchemaDiff { version: 412, ..Default::default() }).unwrap(),
+    );
     snapshot.put(key::database_kv_key(3), GO_DBINFO);
     snapshot.put(key::table_kv_key(3, 77), GO_SUPPORTED_TABLE);
     snapshot.put(key::table_kv_key(3, 78), GO_NULLABLE_TABLE);
@@ -384,6 +390,10 @@ fn executor_schema_is_the_latest_image_only_at_the_snapshot_version() {
     // The node is behind the snapshot: its image is not the snapshot's.
     let mut behind = recorded_cluster();
     behind.put(key::schema_version_kv_key(), value::encode_int_value(413));
+    behind.put(
+        key::schema_diff_kv_key(413),
+        value::serialize_schema_diff(&tidb_model::SchemaDiff { version: 413, ..Default::default() }).unwrap(),
+    );
     behind.latest = Some(std::sync::Arc::clone(&latest));
     let image = load_executor_info_schema(&mut behind).expect("catalog loads");
     assert!(!std::sync::Arc::ptr_eq(&image, &latest));
@@ -393,6 +403,18 @@ fn executor_schema_is_the_latest_image_only_at_the_snapshot_version() {
     let mut none = recorded_cluster();
     let image = load_executor_info_schema(&mut none).expect("catalog loads");
     assert_eq!(image.schema_meta_version(), 412);
+
+    // A version a step generated but has not committed its diff for is not
+    // loaded (Go `GetSchemaVersionWithNonEmptyDiff`): the node's image is
+    // still the snapshot's, and a full load stops at the last diff.
+    let mut in_flight = recorded_cluster();
+    in_flight.put(key::schema_version_kv_key(), value::encode_int_value(413));
+    in_flight.latest = Some(std::sync::Arc::clone(&latest));
+    let image = load_executor_info_schema(&mut in_flight).expect("catalog loads");
+    assert!(std::sync::Arc::ptr_eq(&image, &latest));
+    let mut in_flight = recorded_cluster();
+    in_flight.put(key::schema_version_kv_key(), value::encode_int_value(413));
+    assert_eq!(load_info_schema(&mut in_flight).expect("catalog loads").schema_meta_version(), 412);
 }
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.

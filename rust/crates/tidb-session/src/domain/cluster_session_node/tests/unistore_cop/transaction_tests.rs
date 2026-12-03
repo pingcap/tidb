@@ -5206,6 +5206,9 @@ fn a_step_sessions_statements_all_commit_with_the_step_as_go() {
             sql: Default::default(),
             start_mode: tidb_ddl::StartMode::Normal,
             step_ctx: Default::default(),
+            schema_ver: Arc::new(tidb_ddl::SchemaVersionManager::new(Arc::new(
+                tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::new(stack.opener.clone()), std::time::Duration::from_secs(20)),
+            ))),
         };
         for a in [1, 2, 3] {
             step.execute(

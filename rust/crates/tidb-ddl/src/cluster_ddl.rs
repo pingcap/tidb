@@ -2760,6 +2760,7 @@ fn step_session(worker: &DdlStepWorker) -> crate::job_txn::StepSession {
         sql: std::sync::Arc::clone(&worker.step_sql),
         start_mode: worker.start_mode,
         step_ctx: std::sync::Arc::clone(&worker.step_ctx),
+        schema_ver: std::sync::Arc::clone(&worker.schema_ver),
     }
 }
 
@@ -4015,9 +4016,21 @@ fn plan_persisted_check_constraint_job_step(
     })
 }
 
-/// Go `updateSchemaVersion`: the job's next schema version from meta's
-/// counter (`setSchemaVersion` -> `GenSchemaVersion`), stamped on `diff`
-/// and stored (`SetSchemaDiff`).
+/// Go `jobCtx.setSchemaVersion(jobCtx, job)`: the next schema version,
+/// generated under the DDL's schema version lock, which the job holds until
+/// its step commits.
+pub(super) fn set_schema_version(
+    session: &crate::job_txn::StepSession,
+    job_id: i64,
+) -> Result<i64, DdlPlanError> {
+    session
+        .schema_ver
+        .set_schema_version(job_id)
+        .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)))
+}
+
+/// Go `updateSchemaVersion`: the job's next schema version
+/// (`setSchemaVersion`), stamped on `diff` and stored (`SetSchemaDiff`).
 pub(super) fn update_schema_version(
     meta: &JobMeta<'_, '_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
@@ -4031,7 +4044,8 @@ pub(super) fn update_schema_version(
         return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)));
     }
     let meta_error = |error| job_meta_error(meta, error);
-    let schema_version = meta.gen_schema_version().map_err(meta_error)?;
+    let session = meta.inspect(|txn| txn.session()).map_err(meta_error)?;
+    let schema_version = set_schema_version(&session, active.job.id)?;
     diff.version = schema_version;
     meta.set_schema_diff(&diff).map_err(meta_error)?;
     active.job.last_schema_version = schema_version;

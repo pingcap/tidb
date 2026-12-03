@@ -1011,10 +1011,20 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   protocol and tidb-variable's initial value, which hard-coded the
   opposite) now read config.Store and kerneltype. 48/48 Massive runs, 0
   duplicate versions in 15,309 committed steps.
-  [ ] 5 port schemaVersionManager (Go ddl.go: lockSchemaVersion, then
-  GenSchemaVersion in its own RunInNewTxn, unlock after the step commits);
-  Rust still generates the version inside the job txn and relies on the
-  write conflict + step retry.
+  [x] 5 schemaVersionManager (Go ddl.go): one per DDL (the scheduler's,
+  reached through the backfiller as Go's jobContext embeds ddlCtx's),
+  lockSchemaVersion then GenSchemaVersion in its own RunInNewTxn, unlocked
+  at every exit of the step (a drop guard in commit_cluster_ddl_phase).
+  It exposed two loaders reading the raw SchemaVersionKey where Go reads
+  GetSchemaVersionWithNonEmptyDiff (cluster_catalog's full load and
+  load_executor_info_schema); both fixed. Tests that counted versions now
+  count the one a failed attempt consumes, as Go does.
+  [ ] 6 CHECK constraint validation order: Go's onAddCheckConstraint runs
+  verifyRemainRecordsForCheckConstraint (restricted SQL on a pool session)
+  BEFORE updateVersionAndTableInfo; Rust plans the step (generating the
+  version) and validates afterwards through CheckConstraintValidator, so a
+  failed or panicking validation reserves an empty version Go never
+  generates. Port the validation into the WRITE_REORGANIZATION arm.
 - [x] R5-74 (2026-12-03) analyzeSamplingBuild{Before,After}ReleaseCollectorMemory
   with Go TestAnalyzeV2ReleaseColumnCollectorMemoryImmediately. Found: the
   Rust subBuildWorker charged nothing to the columns executor's tracker; Go

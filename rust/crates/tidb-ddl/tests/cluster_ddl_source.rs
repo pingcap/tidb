@@ -75,7 +75,7 @@ fn register_mdl(store: &mut MetaStore, mdl: &MdlInfoUpdate, job_id: i64, version
         buffer: state.worker.step_buffer.clone(),
         sql: state.worker.step_sql.clone(),
         start_mode: state.worker.start_mode,
-        step_ctx: state.worker.step_ctx.clone(),
+        step_ctx: state.worker.step_ctx.clone(), schema_ver: state.worker.schema_ver.clone(),
     };
     mdl.register(&step, 30_000, job_id, version, owner).unwrap();
     drop(step);
@@ -184,7 +184,7 @@ fn plan_persisted_ddl_job_failure(
     let session = tidb_ddl::job_txn::StepSession {
         pool: state.worker.sess_pool.clone(), buffer: state.worker.step_buffer.clone(),
         sql: state.worker.step_sql.clone(), start_mode: state.worker.start_mode,
-        step_ctx: state.worker.step_ctx.clone(),
+        step_ctx: state.worker.step_ctx.clone(), schema_ver: state.worker.schema_ver.clone(),
     };
     let mut step = tidb_ddl::cluster_ddl::plan_persisted_ddl_job_failure(
         job_id, ts, failure, &state.delivered_job.job.as_ref().unwrap().read(),
@@ -336,6 +336,11 @@ pub(crate) fn bootstrapped() -> MetaStore {
     let mut store = MetaStore::default();
     store.put(key::next_global_id_kv_key(), b"116".to_vec());
     store.put(key::schema_version_kv_key(), b"60".to_vec());
+    // The diff of the latest version, which every committed step stores.
+    store.put(
+        key::schema_diff_kv_key(60),
+        tidb_meta::value::serialize_schema_diff(&tidb_model::SchemaDiff { version: 60, ..Default::default() }).unwrap(),
+    );
     store.put(
         key::database_kv_key(112),
         br#"{"id":112,"db_name":{"O":"u6","L":"u6"},"charset":"utf8mb4","collate":"utf8mb4_bin","Deprecated":{},"state":5,"policy_ref_info":null}"#.to_vec(),
@@ -548,7 +553,7 @@ fn persisted_catalog_actions_share_sync_and_history_lifecycle() {
             let session = tidb_ddl::job_txn::StepSession {
                 pool: state.worker.sess_pool.clone(), buffer: state.worker.step_buffer.clone(),
                 sql: state.worker.step_sql.clone(), start_mode: state.worker.start_mode,
-                step_ctx: state.worker.step_ctx.clone(),
+                step_ctx: state.worker.step_ctx.clone(), schema_ver: state.worker.schema_ver.clone(),
             };
             mdl.register(&session, 20_000 + phases as u64, job.id, step.write.schema_version, "first-owner").unwrap();
             let rows = session.execute(20_000 + phases as u64,

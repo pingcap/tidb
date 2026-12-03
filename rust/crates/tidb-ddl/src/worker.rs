@@ -1111,6 +1111,8 @@ where
     auto_ids: Arc<std::sync::OnceLock<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>>,
     /// Go `ddlCtx.startMode`.
     start_mode: crate::StartMode,
+    /// Go `ddlCtx.schemaVersionManager`.
+    schema_ver: Arc<crate::SchemaVersionManager>,
 }
 
 impl<S> PersistedDdlScheduler<S>
@@ -1187,6 +1189,7 @@ where
         region_store: Arc<std::sync::OnceLock<Arc<dyn tidb_kv::region_map::RegionStore>>>,
         auto_ids: Arc<std::sync::OnceLock<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>>,
         start_mode: crate::StartMode,
+        schema_ver: Arc<crate::SchemaVersionManager>,
     ) {
         must_reload_schemas(schema_sync.as_ref(), &stopped, DDL_SCHEDULER_INTERVAL);
         if stop.load(Ordering::Acquire) {
@@ -1314,6 +1317,7 @@ where
                             let region_store = region_store.get().cloned();
                             let auto_ids = auto_ids.get().cloned();
                             let running_jobs = Arc::clone(&running_jobs);
+                            let schema_ver = Arc::clone(&schema_ver);
                             let pool = Arc::clone(target_pool);
                             let job_desc = job.to_string();
                             move || {
@@ -1328,7 +1332,7 @@ where
                                     }
                                 };
                                 let backfiller =
-                                    KvTableIndexBackfiller::new(&row_ids, &session_pool)
+                                    KvTableIndexBackfiller::new(&row_ids, &session_pool, &schema_ver)
                                         .with_region_store(region_store)
                                         .with_auto_ids(auto_ids)
                                         .with_start_mode(start_mode)
@@ -1511,6 +1515,7 @@ where
                 let region_store = Arc::clone(&self.region_store);
                 let auto_ids = Arc::clone(&self.auto_ids);
                 let start_mode = self.start_mode;
+                let schema_ver = Arc::clone(&self.schema_ver);
                 let owner = self
                     .owner
                     .lock()
@@ -1538,6 +1543,7 @@ where
                         region_store,
                         auto_ids,
                         start_mode,
+                        schema_ver,
                     )
                 }
             })
@@ -1789,6 +1795,9 @@ where
             region_store: Arc::default(),
             auto_ids: Arc::default(),
             start_mode: executor_start_mode,
+            schema_ver: Arc::new(crate::SchemaVersionManager::new(Arc::new(
+                tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&opener), timeout),
+            ))),
         });
         let owner: Arc<dyn tidb_owner::Manager> = match (global_owner.as_ref(), notifier.as_ref()) {
             (Some(manager), _) => manager.owner_manager(),
@@ -1812,7 +1821,7 @@ where
                 server_info:Arc::clone(&server_info) as Arc<dyn tidb_dxf_scheduler::ServerInfoSource>,
                 backfiller:Arc::new({let scheduler=Arc::downgrade(&scheduler);move || {
                     let scheduler=scheduler.upgrade().expect("DDL owns backfill task factories");
-                    Arc::new(KvTableIndexBackfiller::new(&scheduler.row_ids,&scheduler.session_pool)
+                    Arc::new(KvTableIndexBackfiller::new(&scheduler.row_ids,&scheduler.session_pool,&scheduler.schema_ver)
                         .with_start_mode(scheduler.start_mode).with_region_store(scheduler.region_store.get().cloned())
                         .with_auto_ids(scheduler.auto_ids.get().cloned())) as Arc<dyn IndexBackfiller>
                 }}),
@@ -2258,7 +2267,10 @@ mod schema_sync_tests {
                 (**opener).clone(), Duration::from_secs(20), Arc::clone(&row_ids), true,
                 Duration::from_millis(500), // Go testkit's schema lease.
             ).unwrap();
-        KvTableIndexBackfiller::new(&row_ids, &pool)
+        let schema_ver = Arc::new(crate::SchemaVersionManager::new(Arc::new(
+            tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(opener), Duration::from_secs(20)),
+        )));
+        KvTableIndexBackfiller::new(&row_ids, &pool, &schema_ver)
     }
 
     #[test]
@@ -2489,9 +2501,18 @@ mod schema_sync_tests {
         );
         // Every committed DROP phase waits in non-MDL mode too, while
         // notification errors do not prevent the self-version acknowledgement.
-        let start = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
-            .unwrap()
-            .schema_meta_version();
+        // Each phase generates the version after the stored counter (Go
+        // `GenSchemaVersion`), past any reserved version without a diff.
+        let start = {
+            let mut tx = opener.begin().unwrap();
+            let raw = tidb_infoschema::cluster_catalog::MetaSnapshot::get(
+                &mut TransactionMetaSnapshot::new(&mut tx, timeout),
+                &key::schema_version_kv_key(),
+            )
+                .unwrap()
+                .unwrap();
+            String::from_utf8(raw).unwrap().parse::<i64>().unwrap()
+        };
         job.id = 602;
         job.type_ = ActionType::ACTION_DROP_SCHEMA;
         job.state = JobState::QUEUEING;
@@ -2652,8 +2673,11 @@ mod schema_sync_tests {
             JobState::QUEUEING
         );
         assert!(run(500, Some(&FailedNotifier), &|| Ok(())).is_err());
+        // The attempt that lost ownership before committing had generated
+        // its version in a transaction of its own (Go `setSchemaVersion`),
+        // so the committed step takes the next one.
         assert_eq!(
-            *barrier.waits.lock().unwrap(), vec![(500, before + 1)],
+            *barrier.waits.lock().unwrap(), vec![(500, before + 2)],
             "Go delivery refreshes after the notification failure and recovers the committed barrier"
         );
         assert!(matches!(
@@ -2663,7 +2687,7 @@ mod schema_sync_tests {
         let active = load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].state, JobState::DONE);
-        assert_eq!(active[0].last_schema_version, before + 1);
+        assert_eq!(active[0].last_schema_version, before + 2);
         assert!(load_history_persisted_ddl_job(opener.clone(), 500, timeout)
             .unwrap()
             .is_none());
@@ -2674,7 +2698,7 @@ mod schema_sync_tests {
             .unwrap()
             .unwrap();
         assert_eq!(history.state, JobState::SYNCED);
-        assert_eq!(history.last_schema_version, before + 1);
+        assert_eq!(history.last_schema_version, before + 2);
         assert_eq!(
             tidb_model::get_create_schema_args(&mut history)
                 .unwrap()
@@ -2689,7 +2713,7 @@ mod schema_sync_tests {
         );
         assert_eq!(
             *barrier.waits.lock().unwrap(),
-            vec![(500, before + 1), (500, before + 1), (500, before + 1)]
+            vec![(500, before + 2), (500, before + 2), (500, before + 2)]
         );
         assert_eq!(*barrier.cleaned.lock().unwrap(), vec![500]);
         assert!(load_active_persisted_ddl_jobs(opener.clone(), timeout, 0)
@@ -2713,10 +2737,10 @@ mod schema_sync_tests {
         assert_eq!(
             &waits[3..],
             &[
-                (502, before + 2),
-                (502, before + 2),
                 (502, before + 3),
-                (502, before + 4)
+                (502, before + 3),
+                (502, before + 4),
+                (502, before + 5)
             ]
         );
         assert_eq!(
@@ -2765,7 +2789,7 @@ mod schema_sync_tests {
             tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
                 .unwrap()
                 .schema_meta_version(),
-            before + 4
+            before + 5
         );
 
         // Pausing releases the worker without finishing the SQL job. Owner
@@ -2825,7 +2849,7 @@ mod schema_sync_tests {
             .is_none());
         let catalog =
             tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
-        assert_eq!(catalog.schema_meta_version(), before + 4);
+        assert_eq!(catalog.schema_meta_version(), before + 5);
         assert!(!catalog
             .stored_schemas()
             .iter()
@@ -3327,7 +3351,19 @@ mod schema_sync_tests {
         tx.rollback().unwrap();
         let after =
             tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
-        assert_eq!(after.schema_meta_version(), before_panic_version);
+        // Nothing was published: a version the panicking steps generated (in
+        // its own transaction, Go `setSchemaVersion`) carries no diff.
+        {
+            use tidb_infoschema::cluster_catalog::MetaSnapshot;
+            use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
+            let mut tx = opener.begin().unwrap();
+            let mut snapshot = TransactionMetaSnapshot::new(&mut tx, timeout);
+            let raw = snapshot.get(&tidb_meta::key::schema_version_kv_key()).unwrap().unwrap();
+            let raw = String::from_utf8(raw).unwrap().parse::<i64>().unwrap();
+            for version in before_panic_version + 1..=raw {
+                assert!(snapshot.get(&tidb_meta::key::schema_diff_kv_key(version)).unwrap().is_none(), "{version}");
+            }
+        }
         let stored_table = after
             .stored_schemas()
             .iter()
@@ -4401,14 +4437,18 @@ struct KvTableIndexBackfiller {
     /// owns DDL, and whether its worker was stopped; `None` for a worker
     /// that always owns it.
     owner: Option<(Arc<dyn tidb_owner::Manager>, Arc<AtomicBool>)>,
+    /// Go `ddlCtx.schemaVersionManager`.
+    schema_ver: Arc<crate::SchemaVersionManager>,
 }
 
 impl KvTableIndexBackfiller {
     fn new(
         row_ids: &Arc<dyn tidb_table::table_from_meta::TableAutoIds>,
         session_pool: &Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
+        schema_ver: &Arc<crate::SchemaVersionManager>,
     ) -> Self {
         Self {
+            schema_ver: Arc::clone(schema_ver),
             row_ids: Arc::clone(row_ids),
             session_pool: Arc::clone(session_pool),
             region_store: None,
@@ -4447,13 +4487,18 @@ pub fn new_index_backfiller(
     row_ids: &Arc<dyn tidb_table::table_from_meta::TableAutoIds>,
     session_pool: &Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     region_store: Option<Arc<dyn tidb_kv::region_map::RegionStore>>,
+    schema_ver: &Arc<crate::SchemaVersionManager>,
 ) -> Arc<dyn IndexBackfiller + Send> {
-    Arc::new(KvTableIndexBackfiller::new(row_ids, session_pool).with_region_store(region_store))
+    Arc::new(KvTableIndexBackfiller::new(row_ids, session_pool, schema_ver).with_region_store(region_store))
 }
 
 impl IndexBackfiller for KvTableIndexBackfiller {
     fn shared(&self) -> Arc<dyn IndexBackfiller + Send> {
         Arc::new(self.clone())
+    }
+
+    fn schema_version_manager(&self) -> Arc<crate::SchemaVersionManager> {
+        Arc::clone(&self.schema_ver)
     }
 
     fn check_owner(&self) -> Result<(), String> {

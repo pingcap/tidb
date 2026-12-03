@@ -424,6 +424,9 @@ pub trait IndexBackfiller: Sync {
         crate::StartMode::Normal
     }
 
+    /// Go `ddlCtx.schemaVersionManager`: the DDL's one, shared by every job.
+    fn schema_version_manager(&self) -> Arc<crate::SchemaVersionManager>;
+
     /// Go `jobCtx.store`'s region cache and PD client. `None` for a worker
     /// without one.
     fn region_store(&self) -> Option<Arc<dyn tidb_kv::region_map::RegionStore>> {
@@ -1018,6 +1021,7 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
         auto_ids: backfiller.auto_id_client(),
         start_mode: backfiller.start_mode(),
         step_ctx: Default::default(),
+        schema_ver: backfiller.schema_version_manager(),
         advisory_locks: Default::default(),
     };
     let mut schema_state = crate::cluster_ddl::DdlJobSchemaState::new(
@@ -1667,6 +1671,10 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     // Go `transitOneJobStep`: `jobCtx.mustRollbackTxnOnError = false`.
     schema_state.worker.step_ctx = Default::default();
     let sess_pool = Arc::clone(&schema_state.worker.sess_pool);
+    // Go `transitOneJobStep`: a version generated in this step stays locked
+    // until the step commits, and every exit unlocks it.
+    let schema_ver = Arc::clone(&schema_state.worker.schema_ver);
+    let _unlock_schema_version = UnlockSchemaVersion(Arc::clone(&schema_ver), phase.ddl_job_id);
     let plan = {
         let mut snapshot = SnapshotMetaSnapshot::new(
             transaction
@@ -1770,6 +1778,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
                 sql: Arc::clone(&step_sql),
                 start_mode: backfiller.start_mode(),
                 step_ctx: Default::default(),
+                schema_ver: Arc::clone(&schema_ver),
             };
             let checkpoint = plan_persisted_ddl_job_failure(
                 ddl_job_id, start_ts, failure, &job,
@@ -1846,7 +1855,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             &crate::job_txn::StepSession {
                 pool: Arc::clone(&sess_pool), buffer: buffer.clone(),
                 sql: Arc::clone(&step_sql), start_mode: backfiller.start_mode(),
-                step_ctx: Default::default(),
+                step_ctx: Default::default(), schema_ver: Arc::clone(&schema_ver),
             }, start_ts, write.ddl_job_id, write.schema_version, owner_id,
         );
         if let Err(error) = registered {
@@ -1907,6 +1916,16 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
                 ))
             }
         }
+    }
+}
+
+/// Go `jobCtx.unlockSchemaVersion(jobCtx, job.ID)` at every exit of
+/// `transitOneJobStep`.
+struct UnlockSchemaVersion(Arc<crate::SchemaVersionManager>, i64);
+
+impl Drop for UnlockSchemaVersion {
+    fn drop(&mut self) {
+        self.0.unlock_schema_version(self.1);
     }
 }
 

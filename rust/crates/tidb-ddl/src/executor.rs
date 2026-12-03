@@ -853,6 +853,7 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
                     &KvTableIndexBackfiller::new(
                         &self.scheduler.row_ids,
                         &self.scheduler.session_pool,
+                        &self.scheduler.schema_ver,
                     )
                     .with_region_store(self.scheduler.region_store.get().cloned())
                     .with_start_mode(self.scheduler.start_mode),
@@ -891,7 +892,7 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
         table: &tidb_model::TableInfo,
         column_id: i64,
     ) -> Result<bool, DdlPlanError> {
-        KvTableIndexBackfiller::new(&self.scheduler.row_ids, &self.scheduler.session_pool)
+        KvTableIndexBackfiller::new(&self.scheduler.row_ids, &self.scheduler.session_pool, &self.scheduler.schema_ver)
             .with_region_store(self.scheduler.region_store.get().cloned())
             .with_start_mode(self.scheduler.start_mode)
             .has_null_value(schema, table, column_id)

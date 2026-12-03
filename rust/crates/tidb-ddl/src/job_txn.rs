@@ -210,6 +210,8 @@ pub struct StepSession {
     pub start_mode: crate::StartMode,
     /// Go `jobContext`'s per-step state.
     pub step_ctx: JobStepContextRef,
+    /// Go `jobContext.schemaVersionManager`, the DDL's one.
+    pub schema_ver: std::sync::Arc<crate::SchemaVersionManager>,
 }
 
 /// Go `jobContext`'s per-step state, shared by a step's worker and every
@@ -394,11 +396,26 @@ pub(crate) fn unused_step_session(start_mode: crate::StartMode) -> StepSession {
         }
     }
 
+    struct UnusedStore;
+
+    impl tidb_meta::MetaStore for UnusedStore {
+        fn run_in_new_txn(
+            &self,
+            _: &tidb_gocontext::Context,
+            _: &str,
+            _: bool,
+            _: &mut dyn FnMut(&mut dyn tidb_meta::transaction::MetaTransaction) -> Result<(), tidb_meta::MetaError>,
+        ) -> Result<(), String> {
+            unreachable!("the test's step generates no schema version")
+        }
+    }
+
     StepSession {
         pool: std::sync::Arc::new(UnusedPool),
         buffer: Default::default(),
         sql: Default::default(),
         start_mode,
         step_ctx: Default::default(),
+        schema_ver: std::sync::Arc::new(crate::SchemaVersionManager::new(std::sync::Arc::new(UnusedStore))),
     }
 }
