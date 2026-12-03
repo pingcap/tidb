@@ -56,6 +56,7 @@ go_test(
     timeout = "moderate",
     srcs = [
         "gc_affinity_test.go",
+        "gc_worker_intest_test.go",  #keep
         "gc_worker_test.go",
         "main_test.go",
     ],
@@ -87,7 +88,7 @@ go_test(
         "//pkg/store/mockstore/unistore",
         "//pkg/testkit/testmain",
         "//pkg/testkit/testsetup",
-        "//pkg/util/intest",
+        "//pkg/util/intest",  #keep
         "//pkg/util/memory",
         "@com_github_pingcap_errors//:errors",
         "@com_github_pingcap_failpoint//:failpoint",

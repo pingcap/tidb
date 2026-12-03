@@ -158,11 +158,9 @@ func readMem() (allocated, heapInUse uint64) {
 func enableIntestAssertForTest(t *testing.T) {
 	t.Helper()
 
-	oldInTest, oldEnableAssert := intest.InTest, intest.EnableAssert
-	intest.InTest = true
+	oldEnableAssert := intest.EnableAssert
 	intest.EnableAssert = true
 	t.Cleanup(func() {
-		intest.InTest = oldInTest
 		intest.EnableAssert = oldEnableAssert
 	})
 }
