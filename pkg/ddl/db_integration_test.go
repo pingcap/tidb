@@ -401,6 +401,41 @@ func TestTableDDLWithTimeType(t *testing.T) {
 	tk.MustExec("drop table t")
 }
 
+func TestGeometryColumnNotSupported(t *testing.T) {
+	store := testkit.CreateMockStore(t, mockstore.WithDDLChecker())
+
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	for _, tp := range []string{"geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geometrycollection", "geomcollection"} {
+		tk.MustGetErrCode(fmt.Sprintf("create table t (a int, g %s)", tp), errno.ErrNotSupportedYet)
+	}
+	tk.MustGetErrMsg("create table t (g point not null srid 4326)", "[ddl:1235]This version of TiDB doesn't yet support 'geometry columns'")
+	tk.MustGetErrCode("create table t (g geometry as (null) stored srid 0)", errno.ErrNotSupportedYet)
+	for _, def := range []string{"1", "'abc'", "x'00'", "(1)"} {
+		tk.MustGetErrCode("create table t (g point default "+def+")", errno.ErrNotSupportedYet)
+	}
+	tk.MustGetErrMsg("create table t (a int srid 4326)", "[ddl:1221]Incorrect usage of SRID and non-geometry column")
+	tk.MustGetErrCode("create table t (a varchar(10) not null srid 0)", errno.ErrWrongUsage)
+	tk.MustGetErrMsg("create table t (g point not null srid 4326, spatial key sk (g))", "[ddl:8200]SPATIAL index is not supported")
+
+	tk.MustExec("create table t (a int, b int)")
+	tk.MustGetErrCode("alter table t add column g point", errno.ErrNotSupportedYet)
+	tk.MustGetErrCode("alter table t add column g geometry srid 4326", errno.ErrNotSupportedYet)
+	tk.MustGetErrCode("alter table t add column c int srid 0", errno.ErrWrongUsage)
+	tk.MustGetErrCode("alter table t modify column a point", errno.ErrNotSupportedYet)
+	tk.MustGetErrCode("alter table t change column a g geomcollection srid 0", errno.ErrNotSupportedYet)
+	tk.MustGetErrCode("alter table t modify column a int srid 4326", errno.ErrWrongUsage)
+	tk.MustGetErrCode("alter table t change column a c bigint srid 0", errno.ErrWrongUsage)
+	tk.MustGetErrCode("alter table t add column c int, modify column b int srid 0", errno.ErrWrongUsage)
+	tk.MustGetErrMsg("alter table t add spatial index sk (a)", "[ddl:8200]SPATIAL index is not supported")
+	tk.MustGetErrMsg("create spatial index sk on t (a)", "[ddl:8200]SPATIAL index is not supported")
+	tk.MustQuery("show create table t").Check(testkit.Rows("t CREATE TABLE `t` (\n" +
+		"  `a` int(11) DEFAULT NULL,\n" +
+		"  `b` int(11) DEFAULT NULL\n" +
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
+	tk.MustExec("drop table t")
+}
+
 func TestUpdateMultipleTable(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -1877,6 +1912,117 @@ func TestSqlFunctionsInGeneratedColumns(t *testing.T) {
 	// NOTE (#18150): In creating generated column, row value is not allowed.
 	tk.MustGetErrCode("create table t (a int, b int as ((a, a)))", errno.ErrGeneratedColumnRowValueIsNotAllowed)
 	tk.MustExec("create table t (a int, b int as ((a)))")
+
+	t.Run("validation does not expose zero-date warnings", func(t *testing.T) {
+		for _, ddl := range []struct {
+			name  string
+			setup string
+			stmt  string
+		}{
+			{"create", "", "create table zero_date (a int, b int as (year('0000-00-00 00:00:00')) virtual)"},
+			{"add", "create table zero_date (a int)", "alter table zero_date add column b int as (year('0000-00-00 00:00:00')) virtual"},
+			{"modify", "create table zero_date (a int, b int as (a + 1) virtual)", "alter table zero_date modify column b int as (year('0000-00-00 00:00:00')) virtual"},
+		} {
+			t.Run(ddl.name, func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("set sql_mode = 'NO_ZERO_DATE'")
+				t.Cleanup(func() { tk.MustExec("drop table if exists zero_date") })
+				if ddl.setup != "" {
+					tk.MustExec(ddl.setup)
+				}
+				tk.MustExec(ddl.stmt)
+				tk.MustQuery("show warnings").Check(testkit.Rows())
+				tk.MustExec("insert into zero_date (a) values (1)")
+				tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1292 Incorrect datetime value: '0000-00-00 00:00:00.000000'"))
+			})
+		}
+	})
+
+	t.Run("reject MATCH before persisting generated columns", func(t *testing.T) {
+		for _, expr := range []string{
+			"match(a) against ('b')",
+			"match(a) against ('b' in boolean mode)",
+			"abs(match(a) against ('b' in natural language mode))",
+		} {
+			for _, ddl := range []struct {
+				name    string
+				setup   string
+				stmt    string
+				columns []string
+			}{
+				{"create", "", "create table match_generated (a varchar(20), r int as (%s) virtual)", nil},
+				{"add", "create table match_generated (a varchar(20))", "alter table match_generated add column r int as (%s) virtual", []string{"a"}},
+				{"modify", "create table match_generated (a varchar(20), r int as (length(a)) virtual)", "alter table match_generated modify column r int as (%s) virtual", []string{"a", "r"}},
+				{"partitioned add", "create table match_generated (id int, a varchar(20)) partition by range (id) (partition p values less than (10))", "alter table match_generated add column r int as (%s) virtual", []string{"id", "a"}},
+			} {
+				t.Run(ddl.name+"/"+expr, func(t *testing.T) {
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					t.Cleanup(func() { tk.MustExec("drop table if exists match_generated") })
+					if ddl.setup != "" {
+						tk.MustExec(ddl.setup)
+					}
+					err := tk.ExecToErr(fmt.Sprintf(ddl.stmt, expr))
+					require.EqualError(t, err, "[ddl:3763]Expression of generated column 'r' contains a disallowed function: match.")
+					sqlErr := terror.ToSQLError(errors.Cause(err).(*terror.Error))
+					require.Equal(t, uint16(3763), sqlErr.Code)
+					require.Equal(t, "HY000", sqlErr.State)
+					require.NoError(t, domain.GetDomain(tk.Session()).Reload())
+					tk.MustQuery("select column_name from information_schema.columns where table_schema = 'test' and table_name = 'match_generated' order by ordinal_position").Check(testkit.Rows(ddl.columns...))
+					if ddl.name == "modify" {
+						tk.MustExec("insert into match_generated (a) values ('abc')")
+						tk.MustQuery("select r from match_generated").Check(testkit.Rows("3"))
+					}
+				})
+			}
+		}
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustGetErrCode("create table match_index (a varchar(20), key idx ((match(a) against ('b'))))", errno.ErrFunctionalIndexFunctionIsNotAllowed)
+	})
+
+	t.Run("reject invalid JSON argument types in CREATE TABLE", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustGetErrCode("create table invalid_json_create (c0 int, c1 int as (json_contains(c0, '1')) virtual)", errno.ErrInvalidTypeForJSON)
+		tk.MustGetErrCode("create table invalid_json_stored (c0 int, c1 int as (json_extract(c0, '$.number')) stored)", errno.ErrInvalidTypeForJSON)
+		tk.MustExec("create table valid_json_generated (c0 json, c1 int as (json_contains(c0, '1')) virtual)")
+		tk.MustExec("insert into valid_json_generated (c0) values ('[1]')")
+		tk.MustQuery("select c1 from valid_json_generated").Check(testkit.Rows("1"))
+	})
+
+	t.Run("reject invalid JSON argument types in ADD COLUMN", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table invalid_json_alter (c0 int)")
+		tk.MustGetErrCode("alter table invalid_json_alter add column c1 int as (json_extract(c0, '$.number')) virtual", errno.ErrInvalidTypeForJSON)
+		tk.MustQuery("select column_name from information_schema.columns where table_schema = 'test' and table_name = 'invalid_json_alter'").Check(testkit.Rows("c0"))
+		tk.MustExec("create table after_invalid_json_generated (id int)")
+		require.NoError(t, domain.GetDomain(tk.Session()).Reload())
+	})
+
+	t.Run("reject invalid JSON argument types in partitioned ADD COLUMN", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table invalid_json_partitioned (c0 int) partition by range (c0) (partition p values less than (10))")
+		tk.MustGetErrCode("alter table invalid_json_partitioned add column c1 int as (json_contains(c0, '1')) virtual", errno.ErrInvalidTypeForJSON)
+		tk.MustQuery("select column_name from information_schema.columns where table_schema = 'test' and table_name = 'invalid_json_partitioned'").Check(testkit.Rows("c0"))
+		tk.MustExec("alter table invalid_json_partitioned add column c2 int")
+		tk.MustExec("insert into invalid_json_partitioned (c0) values (1)")
+		tk.MustQuery("select c0 from invalid_json_partitioned").Check(testkit.Rows("1"))
+		tk.MustExec("create table after_invalid_json_partitioned (id int)")
+		require.NoError(t, domain.GetDomain(tk.Session()).Reload())
+	})
+
+	t.Run("reject invalid JSON argument types in MODIFY COLUMN", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table invalid_json_modify (c0 int, c1 int as (c0 + 1) virtual)")
+		tk.MustGetErrCode("alter table invalid_json_modify modify column c1 int as (json_contains(c0, '1')) virtual", errno.ErrInvalidTypeForJSON)
+		tk.MustExec("insert into invalid_json_modify (c0) values (1)")
+		tk.MustQuery("select c1 from invalid_json_modify").Check(testkit.Rows("2"))
+	})
 }
 
 func TestSchemaNameAndTableNameInGeneratedExpr(t *testing.T) {

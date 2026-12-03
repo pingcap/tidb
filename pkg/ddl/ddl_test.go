@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/testargsv1"
 	distsqlctx "github.com/pingcap/tidb/pkg/distsql/context"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -48,12 +49,52 @@ import (
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/collate"
+	contextutil "github.com/pingcap/tidb/pkg/util/context"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/generic"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
+
+func TestJobStepStateRestore(t *testing.T) {
+	job := &model.Job{
+		SchemaState: model.StateWriteReorganization,
+		BinlogInfo:  &model.HistoryInfo{SchemaVersion: 1},
+		ResumeReason: &model.JobResumeReason{
+			Type: model.JobResumeReasonKVDiskFull,
+		},
+		MultiSchemaInfo: &model.MultiSchemaInfo{SubJobs: []*model.SubJob{{
+			Type: model.ActionAddColumn, State: model.JobStateRunning, SchemaState: model.StateWriteReorganization,
+		}}},
+		ReorgMeta: &model.DDLReorgMeta{},
+	}
+	restoreAll, _ := snapshotJobStepState(job)
+	job.SchemaState = model.StatePublic
+	job.BinlogInfo.SchemaVersion = 2
+	job.BinlogInfo.TableInfo = &model.TableInfo{ID: 99}
+	job.ResumeReason = nil
+	job.LastSchemaVersion = 2
+	job.MultiSchemaInfo.SubJobs[0].State = model.JobStateDone
+	job.MultiSchemaInfo.SubJobs[0].SchemaState = model.StatePublic
+	job.State = model.JobStateCancelling
+	job.Error = toTError(dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("retry"))
+	job.ErrorCount = 1
+	job.ReorgMeta.UseCloudStorage = true
+	restoreAll(job.Error)
+	require.Equal(t, model.StateWriteReorganization, job.SchemaState)
+	require.EqualValues(t, 1, job.BinlogInfo.SchemaVersion)
+	require.Nil(t, job.BinlogInfo.TableInfo)
+	require.True(t, job.HasResumeReason(model.JobResumeReasonKVDiskFull))
+	require.Zero(t, job.LastSchemaVersion)
+	require.Equal(t, model.JobStateRunning, job.MultiSchemaInfo.SubJobs[0].State)
+	require.Equal(t, model.StateWriteReorganization, job.MultiSchemaInfo.SubJobs[0].SchemaState)
+	require.Equal(t, model.JobStateCancelling, job.State)
+	require.ErrorContains(t, job.Error, "retry")
+	require.EqualValues(t, 1, job.ErrorCount)
+	require.True(t, job.ReorgMeta.UseCloudStorage)
+}
 
 func TestDiagnosticModeDisallowsSwitchMDL(t *testing.T) {
 	t.Cleanup(diagnosticmode.SetForTest(true))
@@ -352,7 +393,7 @@ func TestModifyColumn(t *testing.T) {
 		{"int", "int unsigned", nil},
 		{"varchar(10)", "text", nil},
 		{"varbinary(10)", "blob", nil},
-		{"text", "blob", dbterror.ErrUnsupportedModifyCharset.GenWithStackByArgs("charset from utf8mb4 to binary")},
+		{"text", "blob", nil},
 		{"varchar(10)", "varchar(8)", nil},
 		{"varchar(10)", "varchar(11)", nil},
 		{"varchar(10) character set utf8 collate utf8_bin", "varchar(10) character set utf8", nil},
@@ -368,18 +409,251 @@ func TestModifyColumn(t *testing.T) {
 		{"varchar(10) character set gbk", "char(10) character set utf8", dbterror.ErrUnsupportedModifyCharset.GenWithStackByArgs("charset from gbk to utf8")},
 		{"varchar(10) character set utf8", "char(10) character set gbk", dbterror.ErrUnsupportedModifyCharset.GenWithStackByArgs("charset from utf8 to gbk")},
 		{"varchar(10) character set utf8", "varchar(10) character set gbk", dbterror.ErrUnsupportedModifyCharset.GenWithStackByArgs("charset from utf8 to gbk")},
+		{"varchar(10) character set gbk collate gbk_bin", "varchar(10) character set gbk collate gbk_chinese_ci", dbterror.ErrUnsupportedModifyCharset.GenWithStackByArgs("change collate from gbk_bin to gbk_chinese_ci")},
 		{"varchar(10) character set gbk", "varchar(255) character set gbk", nil},
+		{"binary(4)", "char(10)", nil},
+		{"varchar(10)", "varchar(10) character set ascii", nil},
+		{"varchar(10)", "varchar(8) character set ascii", nil},
+		{"char(4) character set utf8mb4", "varchar(10) character set ascii", nil},
+		{"date", "bit(8)", dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("change from original type date to bit(8) is currently unsupported yet")},
 	}
 	for _, tt := range tests {
 		colA := colDefStrToColInfo(t, tt.origin, ctx)
 		colB := colDefStrToColInfo(t, tt.to, ctx)
-		err := checkModifyTypes(colA, colB, false)
+		tbl := &model.TableInfo{Columns: []*model.ColumnInfo{colA}}
+		_, err := analyzeModifyColumn(tbl, colA, colB)
 		if err == nil {
 			require.NoErrorf(t, tt.err, "origin:%v, to:%v", tt.origin, tt.to)
 		} else {
 			require.EqualError(t, err, tt.err.Error())
 		}
 	}
+
+	t.Run("primaryKeyAndIndexedCollation", func(t *testing.T) {
+		newIndexedTable := func(col *model.ColumnInfo) *model.TableInfo {
+			col.ID = 1
+			col.Offset = 0
+			return &model.TableInfo{
+				Columns: []*model.ColumnInfo{col},
+				Indices: []*model.IndexInfo{{
+					ID:      1,
+					Name:    ast.NewCIStr("idx_a"),
+					Columns: []*model.IndexColumn{{Name: col.Name, Offset: 0, Length: -1}},
+				}},
+			}
+		}
+
+		pkOld := colDefStrToColInfo(t, "int", ctx)
+		pkOld.AddFlag(mysql.PriKeyFlag)
+		pkNew := colDefStrToColInfo(t, "tinyint", ctx)
+		_, err := analyzeModifyColumn(newIndexedTable(pkOld), pkOld, pkNew)
+		require.EqualError(t, err, "[ddl:8200]Unsupported modify column: this column has primary key flag")
+
+		pkCharsetOld := colDefStrToColInfo(t, "varchar(10) character set utf8mb4", ctx)
+		pkCharsetOld.AddFlag(mysql.PriKeyFlag)
+		pkCharsetNew := colDefStrToColInfo(t, "varchar(10) character set ascii", ctx)
+		_, err = analyzeModifyColumn(newIndexedTable(pkCharsetOld), pkCharsetOld, pkCharsetNew)
+		require.EqualError(t, err, "[ddl:8200]Unsupported modify column: this column has primary key flag")
+
+		pkCollateOld := colDefStrToColInfo(t, "varchar(10) collate utf8_bin", ctx)
+		pkCollateOld.AddFlag(mysql.PriKeyFlag)
+		pkCollateNew := colDefStrToColInfo(t, "varchar(10) collate utf8_general_ci", ctx)
+		_, err = analyzeModifyColumn(newIndexedTable(pkCollateOld), pkCollateOld, pkCollateNew)
+		require.EqualError(t, err, "[ddl:8200]Unsupported modify column: this column has primary key flag")
+
+		idxOld := colDefStrToColInfo(t, "varchar(10) collate utf8_bin", ctx)
+		idxNew := colDefStrToColInfo(t, "varchar(10) collate utf8_general_ci", ctx)
+		idxTbl := newIndexedTable(idxOld)
+		change, err := analyzeModifyColumn(idxTbl, idxOld, idxNew)
+		require.NoError(t, err)
+		require.Equal(t, model.ModifyTypeIndexReorg, change)
+		resolved, err := resolveModifyColumnType(idxTbl, idxOld, idxNew, model.ModifyTypeNone, mysql.ModeStrictAllTables)
+		require.NoError(t, err)
+		require.Equal(t, model.ModifyTypeReorg, resolved)
+
+		textOld := colDefStrToColInfo(t, "text collate utf8_bin", ctx)
+		textNew := colDefStrToColInfo(t, "text collate utf8_general_ci", ctx)
+		change, err = analyzeModifyColumn(newIndexedTable(textOld), textOld, textNew)
+		require.NoError(t, err)
+		require.Equal(t, model.ModifyTypeReorg, change)
+
+		reorgOld := colDefStrToColInfo(t, "char(20) collate utf8mb4_bin", ctx)
+		reorgNew := colDefStrToColInfo(t, "varchar(10) collate utf8_unicode_ci", ctx)
+		_, err = analyzeModifyColumn(newIndexedTable(reorgOld), reorgOld, reorgNew)
+		require.NoError(t, err)
+
+		origNewCollate := collate.NewCollationEnabled()
+		t.Cleanup(func() { collate.SetNewCollationEnabledForTest(origNewCollate) })
+
+		collate.SetNewCollationEnabledForTest(false)
+		oldCollatePKOld := colDefStrToColInfo(t, "char(4) character set utf8", ctx)
+		oldCollatePKOld.AddFlag(mysql.PriKeyFlag)
+		oldCollatePKNew := colDefStrToColInfo(t, "varchar(8) character set utf8", ctx)
+		change, err = analyzeModifyColumn(newIndexedTable(oldCollatePKOld), oldCollatePKOld, oldCollatePKNew)
+		require.NoError(t, err)
+		require.Equal(t, model.ModifyTypeNoReorg, change)
+
+		collate.SetNewCollationEnabledForTest(true)
+		newCollateBinPKOld := colDefStrToColInfo(t, "char(4) character set utf8 collate utf8_bin", ctx)
+		newCollateBinPKOld.AddFlag(mysql.PriKeyFlag)
+		newCollateBinPKNew := colDefStrToColInfo(t, "varchar(8) character set utf8 collate utf8_bin", ctx)
+		_, err = analyzeModifyColumn(newIndexedTable(newCollateBinPKOld), newCollateBinPKOld, newCollateBinPKNew)
+		require.EqualError(t, err, "[ddl:8200]Unsupported modify column: this column has primary key flag")
+
+		newCollateCIPKOld := colDefStrToColInfo(t, "char(4) character set utf8 collate utf8_general_ci", ctx)
+		newCollateCIPKOld.AddFlag(mysql.PriKeyFlag)
+		newCollateCIPKNew := colDefStrToColInfo(t, "varchar(8) character set utf8 collate utf8_general_ci", ctx)
+		change, err = analyzeModifyColumn(newIndexedTable(newCollateCIPKOld), newCollateCIPKOld, newCollateCIPKNew)
+		require.NoError(t, err)
+		require.Equal(t, model.ModifyTypeNoReorg, change)
+	})
+
+	t.Run("resolveModifyColumnType", func(t *testing.T) {
+		newTable := func(col *model.ColumnInfo, hasIndex, partitioned, hasTiFlash bool) *model.TableInfo {
+			col.ID = 1
+			col.Offset = 0
+			tbl := &model.TableInfo{Columns: []*model.ColumnInfo{col}}
+			if hasIndex {
+				tbl.Indices = []*model.IndexInfo{{
+					ID:      1,
+					Name:    ast.NewCIStr("idx_a"),
+					Columns: []*model.IndexColumn{{Name: col.Name, Offset: 0, Length: -1}},
+				}}
+			}
+			if partitioned {
+				tbl.Partition = &model.PartitionInfo{}
+			}
+			if hasTiFlash {
+				tbl.TiFlashReplica = &model.TiFlashReplicaInfo{Count: 1}
+			}
+			return tbl
+		}
+
+		for _, tc := range []struct {
+			name        string
+			origin      string
+			to          string
+			hasIndex    bool
+			partitioned bool
+			hasTiFlash  bool
+			storedType  model.ModifyColumnType
+			sqlMode     mysql.SQLMode
+			wantInitial model.ModifyColumnType
+			wantPostPre model.ModifyColumnType
+		}{
+			{
+				name:        "intWidening",
+				origin:      "int",
+				to:          "bigint",
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypeNoReorg,
+			},
+			{
+				name:        "intWideningNullToNotNull",
+				origin:      "int",
+				to:          "bigint not null",
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypeNoReorgWithCheck,
+			},
+			{
+				name:        "intNarrowStrict",
+				origin:      "bigint",
+				to:          "int",
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypeNoReorgWithCheck,
+			},
+			{
+				name:        "intNarrowNonStrict",
+				origin:      "bigint",
+				to:          "int",
+				sqlMode:     mysql.ModeNone,
+				wantInitial: model.ModifyTypeReorg,
+			},
+			{
+				name:        "intNarrowLegacyTypeNull",
+				origin:      "bigint",
+				to:          "int",
+				storedType:  model.ModifyColumnType(mysql.TypeNull),
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypeReorg,
+			},
+			{
+				name:        "intNarrowPartitioned",
+				origin:      "bigint",
+				to:          "int",
+				partitioned: true,
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypeReorg,
+			},
+			{
+				name:        "intNarrowTiFlash",
+				origin:      "bigint",
+				to:          "int",
+				hasTiFlash:  true,
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypeReorg,
+			},
+			{
+				name:        "intSignToggleStatsFallback",
+				origin:      "int",
+				to:          "int unsigned",
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypeReorg,
+			},
+			{
+				name:        "varcharToCharPrecheckNoIndex",
+				origin:      "varchar(20) collate utf8mb4_bin",
+				to:          "char(10) collate utf8mb4_bin",
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypePrecheck,
+				wantPostPre: model.ModifyTypeNoReorgWithCheck,
+			},
+			{
+				name:        "varcharToCharPrecheckIndexedBin",
+				origin:      "varchar(20) collate utf8mb4_bin",
+				to:          "char(10) collate utf8mb4_bin",
+				hasIndex:    true,
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypePrecheck,
+				wantPostPre: model.ModifyTypeIndexReorg,
+			},
+			{
+				name:        "charToVarcharNoIndex",
+				origin:      "char(10) collate utf8mb4_bin",
+				to:          "varchar(20) collate utf8mb4_bin",
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypeNoReorg,
+			},
+			{
+				name:        "charToVarcharIndexedBin",
+				origin:      "char(10) collate utf8mb4_bin",
+				to:          "varchar(20) collate utf8mb4_bin",
+				hasIndex:    true,
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypeIndexReorg,
+			},
+			{
+				name:        "binaryWideningReorg",
+				origin:      "binary(4)",
+				to:          "binary(8)",
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypeReorg,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				oldCol := colDefStrToColInfo(t, tc.origin, ctx)
+				newCol := colDefStrToColInfo(t, tc.to, ctx)
+				tbl := newTable(oldCol, tc.hasIndex, tc.partitioned, tc.hasTiFlash)
+				got, err := resolveModifyColumnType(tbl, oldCol, newCol, tc.storedType, tc.sqlMode)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantInitial, got)
+				if tc.wantPostPre != model.ModifyTypeNone {
+					post := resolveModifyColumnTypeAfterPrecheck(tbl, oldCol, newCol, got, tc.sqlMode)
+					require.Equal(t, tc.wantPostPre, post)
+				}
+			})
+		}
+	})
 }
 
 func TestProcessModifyColumnOptionsGenerated(t *testing.T) {
@@ -431,6 +705,74 @@ func TestProcessModifyColumnOptionsGenerated(t *testing.T) {
 		require.Equal(t, tc.expectedExpr, col.GeneratedExprString, "generated expr string mismatch for %q", tc.alterTableSQL)
 		require.Equal(t, tc.expectedStored, col.GeneratedStored)
 		require.NotNil(t, col.GeneratedExpr)
+	}
+}
+
+func TestCheckGeneratedColumnExprsAllowsRepair(t *testing.T) {
+	sctx := mock.NewContext()
+	ctx := NewMetaBuildContextWithSctx(sctx)
+	stmt, err := parser.New().ParseOneStmt("create table t (c0 int, c1 int as (json_contains(c0, '1')) virtual)", "", "")
+	require.NoError(t, err)
+	tblInfo, err := BuildTableInfoWithStmt(ctx, stmt.(*ast.CreateTableStmt), "utf8mb4", "utf8mb4_bin", nil)
+	require.NoError(t, err)
+
+	stmt, err = parser.New().ParseOneStmt("alter table t modify column c1 int as (c0 + 1) virtual", "", "")
+	require.NoError(t, err)
+	expr := stmt.(*ast.AlterTableStmt).Specs[0].NewColumns[0].Options[0].Expr
+	originalBuilder := expression.BuildSimpleExpr
+	t.Cleanup(func() { expression.BuildSimpleExpr = originalBuilder })
+	buildErr := fmt.Errorf("invalid generated expression")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{{"success", nil}, {"builder error", buildErr}} {
+		t.Run(tc.name, func(t *testing.T) {
+			sctx := mock.NewContext()
+			originalCtx := sctx.GetExprCtx().GetEvalCtx()
+			originalCtx.AppendWarning(fmt.Errorf("existing warning"))
+			originalCtx.AppendNote(fmt.Errorf("existing note"))
+			originalWarnings := originalCtx.CopyWarnings(nil)
+			var validationWarnings []contextutil.SQLWarn
+			calls := 0
+			// The planner cannot be imported into this package. Install a scoped
+			// builder to verify that validation uses a flat schema even when an
+			// existing generated expression cannot be rebuilt.
+			expression.BuildSimpleExpr = func(ctx expression.BuildContext, node ast.ExprNode, opts ...expression.BuildOption) (expression.Expression, error) {
+				calls++
+				require.Same(t, expr, node)
+				var options expression.BuildOptions
+				for _, opt := range opts {
+					opt(&options)
+				}
+				require.Same(t, tblInfo, options.SourceTable)
+				require.Len(t, options.InputSchema.Columns, 2)
+				for i, col := range options.InputSchema.Columns {
+					require.Nil(t, col.VirtualExpr)
+					require.Equal(t, &tblInfo.Columns[i].FieldType, col.RetType)
+					require.Equal(t, tblInfo.Columns[i].Name, options.InputNames[i].ColName)
+				}
+				evalCtx := ctx.GetEvalCtx()
+				typeCtx, originalTypeCtx := evalCtx.TypeCtx(), originalCtx.TypeCtx()
+				errCtx, originalErrCtx := evalCtx.ErrCtx(), originalCtx.ErrCtx()
+				require.Equal(t, originalTypeCtx.Flags(), typeCtx.Flags())
+				require.Equal(t, originalErrCtx.LevelMap(), errCtx.LevelMap())
+				require.Equal(t, originalCtx.SQLMode(), evalCtx.SQLMode())
+				require.Equal(t, originalCtx.GetOptionalPropSet(), evalCtx.GetOptionalPropSet())
+				evalCtx.AppendWarning(fmt.Errorf("direct warning"))
+				evalCtx.AppendNote(fmt.Errorf("direct note"))
+				typeCtx.AppendWarning(fmt.Errorf("type warning"))
+				errCtx.AppendWarning(fmt.Errorf("error warning"))
+				errCtx.AppendNote(fmt.Errorf("error note"))
+				validationWarnings = evalCtx.CopyWarnings(nil)
+				require.Equal(t, len(validationWarnings), evalCtx.WarningCount())
+				return nil, tc.err
+			}
+			err := checkGeneratedColumnExprs(sctx.GetExprCtx(), ast.NewCIStr("test"), tblInfo, expr)
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, 1, calls)
+			require.Equal(t, originalWarnings, originalCtx.CopyWarnings(nil))
+			require.Len(t, validationWarnings, 5)
+		})
 	}
 }
 
@@ -696,16 +1038,19 @@ func TestDetectAndUpdateClassicCompatibility(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	d := &ddl{ddlCtx: &ddlCtx{ctx: ctx, store: store}}
 
+	originalJobVersion := model.GetJobVerInUse()
+	originalGlobalIndexV1 := model.GetGlobalIndexV1Supported()
 	originalDisabled := vardef.IsLegacyECDSASessionTokenDisabled()
+	t.Cleanup(func() {
+		model.SetJobVerInUse(originalJobVersion)
+		model.SetGlobalIndexV1Supported(originalGlobalIndexV1)
+		vardef.SetLegacyECDSASessionTokenDisabled(originalDisabled)
+	})
 	reset := func() {
 		model.SetJobVerInUse(model.JobVersion1)
 		model.SetGlobalIndexV1Supported(false)
 		vardef.SetLegacyECDSASessionTokenDisabled(kerneltype.IsNextGen())
 	}
-	t.Cleanup(func() {
-		reset()
-		vardef.SetLegacyECDSASessionTokenDisabled(originalDisabled)
-	})
 	// other ut in the same address space might change it
 	reset()
 	require.Equal(t, model.JobVersion1, model.GetJobVerInUse())

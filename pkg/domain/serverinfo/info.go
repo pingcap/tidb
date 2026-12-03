@@ -80,6 +80,14 @@ type StaticInfo struct {
 	// RPC target, such as standalone BR. Missing/false means the node can serve
 	// TiDB-type RPC requests, which keeps compatibility with older server info.
 	DisableRPC bool `json:"disable_rpc,omitempty"`
+	// SchemaReadOnly advertises that this node preserves and enforces DBInfo.ReadOnly.
+	// Older nodes omit it and must prevent activation during a rolling upgrade.
+	SchemaReadOnly bool `json:"schema_read_only,omitempty"`
+	// GCAffinityGroups advertises that this node's GC worker deletes retired PD
+	// affinity groups during delete-range GC. Older nodes omit it, causing DDL to
+	// delete retired groups post-commit while topology shows any serving TiDB
+	// node without support.
+	GCAffinityGroups bool `json:"gc_affinity_groups,omitempty"`
 }
 
 // IsAssumed checks if the StaticInfo is assumed to be in a keyspace other than its own.

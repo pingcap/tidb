@@ -411,6 +411,9 @@ func CreateNewColumn(ctx sessionctx.Context, schema *model.DBInfo, spec *ast.Alt
 			if err := verifyColumnGenerationSingle(duplicateColNames, cols, spec.Position); err != nil {
 				return nil, errors.Trace(err)
 			}
+			if err := checkGeneratedColumnExprs(ctx.GetExprCtx(), schema.Name, t.Meta(), option.Expr); err != nil {
+				return nil, errors.Trace(err)
+			}
 		}
 		// Specially, since sequence has been supported, if a newly added column has a
 		// sequence nextval function as it's default value option, it won't fill the
@@ -631,6 +634,10 @@ func checkTooBigFieldLengthAndTryAutoConvert(ctx *metabuild.Context, tp *types.F
 // columnDefToCol converts ColumnDef to Col and TableConstraints.
 // outPriKeyConstraint is the primary key constraint out of column definition. such as: create table t1 (id int , age int, primary key(id));
 func columnDefToCol(ctx *metabuild.Context, offset int, colDef *ast.ColumnDef, outPriKeyConstraint *ast.Constraint) (*table.Column, []*ast.Constraint, error) {
+	// Reject geometry columns before their options, since a default value can't be converted to geometry yet.
+	if colDef.Tp.GetType() == mysql.TypeGeometry {
+		return nil, nil, dbterror.ErrNotSupportedYet.GenWithStackByArgs("geometry columns")
+	}
 	var constraints = make([]*ast.Constraint, 0)
 	col := table.ToColumn(&model.ColumnInfo{
 		Offset:    offset,
@@ -738,6 +745,11 @@ func columnDefToCol(ctx *metabuild.Context, offset int, colDef *ast.ColumnDef, o
 				}
 			case ast.ColumnOptionFulltext:
 				ctx.AppendWarning(dbterror.ErrTableCantHandleFt.FastGenByArgs())
+			case ast.ColumnOptionSRID:
+				// A geometry column was rejected at the start of columnDefToCol.
+				if col.GetType() != mysql.TypeGeometry {
+					return nil, nil, dbterror.ErrWrongUsage.GenWithStackByArgs("SRID", "non-geometry column")
+				}
 			case ast.ColumnOptionCheck:
 				if !vardef.EnableCheckConstraint.Load() {
 					ctx.AppendWarning(errCheckConstraintIsOff)
