@@ -229,7 +229,6 @@ func TestMViewBuildCancelPausedTask(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, worker.StopMViewBuildForTest(f.ctx, f.job))
 	})
-
 }
 
 func TestMViewBuildReconnectRetry(t *testing.T) {
