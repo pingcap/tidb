@@ -572,6 +572,7 @@ func (w *worker) doModifyColumnTypeWithData(
 		}
 		switch job.AnalyzeState {
 		case model.AnalyzeStateNone:
+<<<<<<< HEAD
 			// reorg the index data.
 			var done bool
 			done, ver, err = doReorgWorkForModifyColumn(w, jobCtx, job, tbl, oldCol, changingCol, changingIdxs)
@@ -583,6 +584,64 @@ func (w *worker) doModifyColumnTypeWithData(
 			} else {
 				job.AnalyzeState = model.AnalyzeStateSkipped
 				checkAndMarkNonRevertible(job)
+=======
+			if job.ReorgMeta.Stage == model.ReorgStageNone {
+				// Jobs created before staged reorg can reach this state without a stage.
+				stage := model.ReorgStageModifyColumnUpdateColumn
+				if job.SnapshotVer != 0 && len(changingIdxs) == 1 {
+					sctx, err := w.sessPool.Get()
+					if err != nil {
+						return ver, errors.Trace(err)
+					}
+					element, _, _, _, err := newReorgHandler(sess.NewSession(sctx)).GetDDLReorgHandle(job)
+					w.sessPool.Put(sctx)
+					if err != nil && !meta.ErrDDLReorgElementNotExist.Equal(err) {
+						return ver, errors.Trace(err)
+					}
+					// The current index worker builds all changing indexes together, so
+					// only a single index can resume from a legacy index checkpoint.
+					if err == nil && element != nil && bytes.Equal(element.TypeKey, meta.IndexElementKey) && element.ID == changingIdxs[0].ID {
+						stage = model.ReorgStageModifyColumnRecreateIndex
+					}
+				}
+				// Legacy indexes require transactional backfill, even when a
+				// multi-schema parent enabled fast reorg before backfill started.
+				job.ReorgMeta.ReorgTp = model.ReorgTypeTxn
+				job.ReorgMeta.Stage = stage
+			}
+			switch job.ReorgMeta.Stage {
+			case model.ReorgStageModifyColumnUpdateColumn:
+				var done bool
+				reorgElements := BuildElements(changingCol, changingIdxs)
+				done, ver, err = doReorgWorkForModifyColumn(jobCtx, w, job, tbl, oldCol, reorgElements)
+				if !done {
+					return ver, err
+				}
+				// The row reorg persists only a job-stage change, so account the
+				// RU staged by its backfill transactions here.
+				accountPendingReorgRU(jobCtx, job, err)
+				if len(changingIdxs) > 0 {
+					job.SnapshotVer = 0
+					job.ReorgMeta.Stage = model.ReorgStageModifyColumnRecreateIndex
+				} else {
+					job.ReorgMeta.Stage = model.ReorgStageModifyColumnCompleted
+				}
+			case model.ReorgStageModifyColumnRecreateIndex:
+				var done bool
+				done, ver, err = doReorgWorkForCreateIndex(w, jobCtx, job, tbl, changingIdxs)
+				if !done {
+					return ver, err
+				}
+				job.ReorgMeta.Stage = model.ReorgStageModifyColumnCompleted
+			case model.ReorgStageModifyColumnCompleted:
+				// For multi-schema change, analyze is done by parent job.
+				if job.MultiSchemaInfo == nil && checkNeedAnalyze(job, tblInfo) {
+					job.ReorgMeta.AnalyzeState = model.AnalyzeStateRunning
+				} else {
+					job.ReorgMeta.AnalyzeState = model.AnalyzeStateSkipped
+					checkAndMarkNonRevertible(job)
+				}
+>>>>>>> 40314ab235e (ddl: resume legacy modify column reorg after owner change (#74122))
 			}
 		case model.AnalyzeStateRunning:
 			// after all old index data are reorged. re-analyze it.
