@@ -110,6 +110,17 @@ func (s *joinReorderDPSolver) solve(joinGroup []base.LogicalPlan, tracer *joinRe
 			expr:       cond,
 		})
 	}
+<<<<<<< HEAD
+=======
+
+	// Now derive stats/costs for the (possibly Selection-wrapped) join group nodes.
+	joinGroupNodes, err := generateJoinOrderNode(joinGroup)
+	if err != nil {
+		return nil, err
+	}
+	s.curJoinGroup = joinGroupNodes
+
+>>>>>>> 62c036ff635 (planner: try a greedy join order by output rows as an alternative logical plan (#65907))
 	visited := make([]bool, len(joinGroup))
 	nodeID2VisitID := make([]int, len(joinGroup))
 	var joins []base.LogicalPlan
