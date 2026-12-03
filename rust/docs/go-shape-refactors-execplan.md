@@ -1019,12 +1019,23 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   GetSchemaVersionWithNonEmptyDiff (cluster_catalog's full load and
   load_executor_info_schema); both fixed. Tests that counted versions now
   count the one a failed attempt consumes, as Go does.
-  [ ] 6 CHECK constraint validation order: Go's onAddCheckConstraint runs
-  verifyRemainRecordsForCheckConstraint (restricted SQL on a pool session)
-  BEFORE updateVersionAndTableInfo; Rust plans the step (generating the
-  version) and validates afterwards through CheckConstraintValidator, so a
-  failed or panicking validation reserves an empty version Go never
-  generates. Port the validation into the WRITE_REORGANIZATION arm.
+  [x] 6 CHECK constraint validation order: Go's onAddCheckConstraint /
+  onAlterCheckConstraint run verifyRemainRecordsForCheckConstraint
+  (restricted SQL on a pool session) BEFORE updateVersionAndTableInfo and
+  set JobStateRollingback on a violation. Rust planned the step (generating
+  the version) and validated afterwards through a CheckConstraintValidator
+  seam; the validation now runs in the two arms, and the seam
+  (trait, DdlWrite field, post-plan staging) is gone. The worker tests that
+  hooked the seam drive real violations (a stored row) and Go's
+  onRunOneJobStep for the pause/panic races.
+  [ ] 7 retire cluster_ddl::plan_persisted_ddl_job_failure: its only
+  production caller was the removed post-plan validation; four source tests
+  (persisted_errors_keep_the_same_codes_as_direct_ddl,
+  persisted_check_failure_uses_source_identity_for_rollback,
+  persisted_add_check_rolls_back_after_owner_restart,
+  persisted_alter_check_validation_rolls_back_to_not_enforced) still inject
+  failures through it; drive them through plan_persisted_ddl_job_step (a
+  stored violating row for the CHECK ones) and delete it.
 - [x] R5-74 (2026-12-03) analyzeSamplingBuild{Before,After}ReleaseCollectorMemory
   with Go TestAnalyzeV2ReleaseColumnCollectorMemoryImmediately. Found: the
   Rust subBuildWorker charged nothing to the columns executor's tracker; Go

@@ -39,7 +39,7 @@ use tidb_store_driver_txn::transaction::StoreClient;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 use tidb_infoschema::cluster_catalog::{load_info_schema, MetaSnapshot};
-use crate::cluster_ddl::{plan_persisted_ddl_job_failure, plan_persisted_ddl_job_step, recover_ddl_action, CheckConstraintValidation, DdlWrite, ExchangePartitionValidation, MdlInfoUpdate, PersistedDdlJobFailure, PersistedDdlJobPlan};
+use crate::cluster_ddl::{plan_persisted_ddl_job_step, DdlWrite, ExchangePartitionValidation, MdlInfoUpdate, PersistedDdlJobPlan};
 use tidb_ddl_build::plan_error::DdlPlanError;
 
 use tidb_store_driver_txn::cluster_table_storage::{LockKeysOutcome, SessionTransaction};
@@ -658,19 +658,6 @@ fn foreign_key_check_unavailable() -> LockSqlError {
     ))
 }
 
-/// Executes Go's existing-row CHECK validation from the DDL transaction's
-/// own row snapshot before the candidate metadata is published.
-pub trait CheckConstraintValidator {
-    /// Proves every stored row satisfies the candidate enforced constraint.
-    /// Retains source error identity for the worker's checkpoint and rollback
-    /// decision; conversion to the SQL wire format happens after completion.
-    fn validate(
-        &self,
-        plan: &CheckConstraintValidation,
-        snapshot: Arc<dyn ClusterSnapshot>,
-        buffer: &MutationBuffer,
-    ) -> Result<(), DdlPlanError>;
-}
 
 
 
@@ -994,7 +981,6 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
     job_done: Option<&JobDoneCh>,
     notifier: Option<&dyn SchemaVersionNotifier>,
     backfiller: &dyn IndexBackfiller,
-    check_constraint_validator: &dyn CheckConstraintValidator,
     schema_sync: &dyn DdlSchemaSync,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     wait_retry: &dyn Fn(Duration) -> Result<(), String>,
@@ -1032,7 +1018,7 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
     let outcome = (|| loop {
         let result = transit_one_job_step_and_wait_sync(
             &opener, &mut job_w, &mut schema_state, timeout, job_done, notifier,
-            backfiller, check_constraint_validator, schema_sync, check_owner, wait_retry, &reorg_slot,
+            backfiller, schema_sync, check_owner, wait_retry, &reorg_slot,
         );
         match result {
             Ok(()) if job_w.job.as_ref().unwrap().read().in_final_state() => {
@@ -1074,7 +1060,6 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
     job_done: Option<&JobDoneCh>,
     notifier: Option<&dyn SchemaVersionNotifier>,
     backfiller: &dyn IndexBackfiller,
-    check_constraint_validator: &dyn CheckConstraintValidator,
     schema_sync: &dyn DdlSchemaSync,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     wait_retry: &dyn Fn(Duration) -> Result<(), String>,
@@ -1102,7 +1087,6 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
             timeout,
             notifier,
             backfiller,
-            check_constraint_validator,
             schema_sync.owner_id(),
         )?;
         match outcome {
@@ -1611,7 +1595,6 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     timeout: Duration,
     notifier: Option<&dyn SchemaVersionNotifier>,
     backfiller: &dyn IndexBackfiller,
-    check_constraint_validator: &dyn CheckConstraintValidator,
     owner_id: &str,
 ) -> Result<DdlPhaseOutcome, ClusterDdlError> {
     (phase.check_owner)().map_err(ClusterDdlError::SchemaSync)?;
@@ -1732,74 +1715,10 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             return Err(error.into());
         }
     };
-    let mut persisted_job_terminal = step.terminal;
-    let mut run_error = step.run_error.map(|error| (error, step.error_count));
+    let persisted_job_terminal = step.terminal;
+    let run_error = step.run_error.map(|error| (error, step.error_count));
     let mut job = step.job;
-    let mut write = step.write;
-    if write.check_constraint_validation.is_some() {
-        let stage_action = || {
-            transaction
-                .snapshot()
-                .map_err(|error| ClusterDdlError::backfill_storage(error))
-                .and_then(|snapshot| {
-                    let slot = Arc::new(SwappableSnapshot::new());
-                    slot
-                .bind(snapshot);
-                    let handle: Arc<dyn ClusterSnapshot> = slot;
-                    if let Some(validation) = &write.check_constraint_validation {
-                        check_constraint_validator
-                            .validate(validation, Arc::clone(&handle), &buffer)
-                            .map_err(ClusterDdlError::Plan)?;
-                    }
-                    Ok(())
-                })
-        };
-        let staged = recover_ddl_action(stage_action);
-        let failure = match staged {
-            Ok(Ok(())) => None,
-            Err(()) => Some(PersistedDdlJobFailure::Panic),
-            Ok(Err(error)) => Some(PersistedDdlJobFailure::Error(match error {
-                ClusterDdlError::Plan(error) => error,
-                error => DdlPlanError::Encode(error.to_string()),
-            })),
-        };
-        if let Some(failure) = failure {
-            let ddl_job_id = phase.ddl_job_id;
-            // Rust's planned metadata and staged rows are not applied until
-            // commit. Discard both, as Go resets failed action mutations, but
-            // keep this transaction's snapshot and conflict protection: the
-            // step's staged rows go with its staging scope, and the
-            // checkpoint's own statements stage after it.
-            end_step_session(&step_sql);
-            buffer.restore(step_start);
-            let session = crate::job_txn::StepSession {
-                pool: Arc::clone(&sess_pool),
-                buffer: buffer.clone(),
-                sql: Arc::clone(&step_sql),
-                start_mode: backfiller.start_mode(),
-                step_ctx: Default::default(),
-                schema_ver: Arc::clone(&schema_ver),
-            };
-            let checkpoint = plan_persisted_ddl_job_failure(
-                ddl_job_id, start_ts, failure, &job,
-                &|| refresh_ddl_error_count_limit(&*sess_pool, ddl_job_id), &session,
-            );
-            let checkpoint = match checkpoint {
-                Ok(checkpoint) => checkpoint,
-                Err(error) => {
-                    end_step_session(&step_sql);
-                    let _ = transaction.rollback();
-                    return Err(error.into());
-                }
-            };
-            write = checkpoint.write;
-            job = checkpoint.job;
-            persisted_job_terminal = checkpoint.terminal;
-            run_error = checkpoint
-                .run_error
-                .map(|error| (error, checkpoint.error_count));
-        }
-    }
+    let write = step.write;
     let placement_receipt = if let Some(pd_http_client) = opener.store().pd_http_client() {
         match deliver_placement_bundles(&pd_http_client, &write.placement_bundles, timeout) {
             Ok(receipt) => receipt,

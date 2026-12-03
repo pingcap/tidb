@@ -39,7 +39,7 @@ use tidb_store_driver_txn::transaction::StoreClient;
 use tidb_ddl_serverstate::{EtcdSyncer, MemSyncer, Syncer};
 use tidb_gocontext::Context as GoContext;
 use tidb_infoschema_issyncer::catalog_watch::{CatalogReloadPass, InfoCache};
-use crate::cluster_ddl::{CheckConstraintValidation, ExchangePartitionValidation};
+use crate::cluster_ddl::ExchangePartitionValidation;
 use tidb_ddl_build::plan_error::DdlPlanError;
 use crate::ddl_job_scheduler::{must_reload_schemas, SchemaLoader};
 use tidb_ddl_systable::MinJobIdRefresher;
@@ -47,7 +47,7 @@ use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
 use tidb_infoschema_issyncer::real_tikv_catalog::reload;
 use crate::real_tikv_ddl::{
     load_history_persisted_ddl_job, run_persisted_ddl_job,
-    CheckConstraintValidator, ClusterDdlReport,
+    ClusterDdlReport,
     DdlSchemaSync, IndexBackfiller, PersistedDdlJobOutcome, SchemaVersionNotifier,
 };
 
@@ -1348,7 +1348,6 @@ where
                                     job_done.as_deref(),
                                     notifier_ref,
                                     &backfiller,
-                                    &backfiller,
                                     schema_sync.as_ref(),
                                     &check_owner,
                                     &|delay| wait_ddl_retry_until_stopped(&stop, delay),
@@ -2162,7 +2161,6 @@ mod schema_sync_tests {
         job_done: Option<&crate::real_tikv_ddl::JobDoneCh>,
         notifier: Option<&dyn SchemaVersionNotifier>,
         backfiller: &dyn IndexBackfiller,
-        validator: &dyn CheckConstraintValidator,
         sync: &dyn DdlSchemaSync,
         check_owner: &(dyn Fn() -> Result<(), String> + Sync),
         wait_retry: &dyn Fn(Duration) -> Result<(), String>,
@@ -2203,7 +2201,7 @@ mod schema_sync_tests {
             result
         };
         let result = crate::real_tikv_ddl::run_persisted_ddl_job(
-            Arc::clone(&opener), job_w, timeout, job_done, notifier, backfiller, validator,
+            Arc::clone(&opener), job_w, timeout, job_done, notifier, backfiller,
             &sync, &check, &wait,
         );
         if result.is_err() && paused() {
@@ -2457,7 +2455,6 @@ mod schema_sync_tests {
                 None,
                 Some(&notifier),
                 &test_backfiller(&opener),
-                &test_backfiller(&opener),
                 &barrier,
                 &|| Ok(()),
                 &|_| panic!("no action error retry expected"),
@@ -2643,7 +2640,6 @@ mod schema_sync_tests {
                 timeout,
                 None,
                 notifier,
-                &test_backfiller(&opener),
                 &test_backfiller(&opener),
                 &barrier,
                 check,
@@ -3056,7 +3052,6 @@ mod schema_sync_tests {
                 None,
                 None,
                 &test_backfiller(&opener),
-                &test_backfiller(&opener),
                 &barrier,
                 &|| Ok(()),
                 &|delay| {
@@ -3099,35 +3094,43 @@ mod schema_sync_tests {
             assert!(history.error.is_some());
         }
 
-        // An ADMIN pause committed during validation must win over a stale
-        // validation error. A detached checkpoint would overwrite PAUSING.
-        struct PauseDuringValidation<F>(F);
-        impl<F: Fn(&MutationBuffer)> CheckConstraintValidator for PauseDuringValidation<F> {
-            fn validate(
-                &self,
-                _: &CheckConstraintValidation,
-                _: Arc<dyn ClusterSnapshot>,
-                buffer: &MutationBuffer,
-            ) -> Result<(), DdlPlanError> {
-                (self.0)(buffer);
-                Err(tidb_dbterror::ERR_CHECK_CONSTRAINT_IS_VIOLATED
-                    .fast_gen_by_args(&["c".into()])
-                    .into())
-            }
-        }
+        // An ADMIN pause committed during a step whose CHECK validation fails
+        // must win over the stale error. A detached checkpoint would
+        // overwrite PAUSING. The step validates stored rows with restricted
+        // SQL on the worker's pool (Go `verifyRemainRecordsForCheckConstraint`),
+        // and table 701 holds a row the constraint refuses.
         let constraint = tidb_model::table::ConstraintInfo {
             name: tidb_ast::CiString::new("c"),
+            expr_string: "`a` > 0".to_owned(),
             state: SchemaState::WRITE_REORGANIZATION,
             enforced: true,
             ..Default::default()
         };
-        let table = tidb_model::TableInfo {
-            id: 701,
-            name: tidb_ast::CiString::new("pause_during_validation"),
-            state: SchemaState::PUBLIC,
-            constraints: vec![constraint.clone()].into(),
-            ..Default::default()
-        };
+        let mut table = tidb_meta::value::parse_table_info(
+            br#"{"id":701,"name":{"O":"pause_during_validation","L":"pause_during_validation"},"cols":[{"id":1,"name":{"O":"a","L":"a"},"offset":0,"type":{"Tp":3,"Flag":0,"Flen":11,"Decimal":0,"Charset":"binary","Collate":"binary","Elems":null,"Array":false},"state":5,"version":2}],"index_info":null,"state":5,"pk_is_handle":false,"max_col_id":1,"version":5}"#,
+            505,
+        )
+        .unwrap();
+        // The row lands before the constraint does (an enforced constraint
+        // in WRITE_REORGANIZATION already refuses it on write).
+        let tx = opener.begin().unwrap();
+        tx.commit_mutations(
+            vec![tidb_kv::transaction::BufferMutation::set(
+                tidb_meta::key::table_kv_key(505, 701),
+                tidb_meta::value::serialize_table_info(&table).unwrap(),
+            )
+            .unwrap()],
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0,
+        )
+        .unwrap();
+        {
+            use tidb_ddl_build::session_pool::DdlSessionPool;
+            test_backfiller(&opener)
+                .session_pool
+                .exec_restricted_sql("insert into `pause_database`.`pause_during_validation` values (0)")
+                .unwrap();
+        }
+        table.constraints = vec![constraint.clone()].into();
         let tx = opener.begin().unwrap();
                     tx.commit_mutations(
                 vec![tidb_kv::transaction::BufferMutation::set(
@@ -3153,9 +3156,31 @@ mod schema_sync_tests {
             constraint: GoField::new(Some(GoShared::new(submitted))),
         })));
         seed(&mut check_job);
-        let validator = PauseDuringValidation(|_: &MutationBuffer| {
-            set_job_row_state(&opener, timeout, 700, JobState::PAUSING);
-        });
+        // Go `onRunOneJobStep`: the pause commits while the step runs.
+        let pause_once = {
+            let opener = Arc::clone(&opener);
+            let fired = AtomicBool::new(false);
+            move |_: &mut dyn std::any::Any| {
+                if !fired.swap(true, Ordering::SeqCst) {
+                    set_job_row_state(&opener, timeout, 700, JobState::PAUSING);
+                }
+            }
+        };
+        let pause_during_step =
+            tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", pause_once);
+        // Go validates before `updateVersionAndTableInfo`: the refused step
+        // generates no schema version.
+        let raw_schema_version = || {
+            use tidb_infoschema::cluster_catalog::MetaSnapshot;
+            use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
+            let mut tx = opener.begin().unwrap();
+            let raw = TransactionMetaSnapshot::new(&mut tx, timeout)
+                .get(&tidb_meta::key::schema_version_kv_key())
+                .unwrap()
+                .unwrap();
+            String::from_utf8(raw).unwrap().parse::<i64>().unwrap()
+        };
+        let version_before_refusal = raw_schema_version();
         let result = run_persisted_ddl_job(
             opener.clone(),
             700,
@@ -3163,11 +3188,12 @@ mod schema_sync_tests {
             None,
             None,
             &test_backfiller(&opener),
-            &validator,
             &barrier,
             &|| Ok(()),
             &|_| panic!("this job must not wait after an action error"),
         );
+        drop(pause_during_step);
+        assert_eq!(raw_schema_version(), version_before_refusal);
         assert_eq!(result.unwrap(), PersistedDdlJobOutcome::Paused);
         let active = load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap();
         assert_eq!(active[0].state, JobState::PAUSED);
@@ -3189,7 +3215,6 @@ mod schema_sync_tests {
             None,
             None,
             &test_backfiller(&opener),
-            &PauseDuringValidation(|_: &MutationBuffer| {}),
             &barrier,
             &|| Ok(()),
             &|_| panic!("this job must not wait after an action error"),
@@ -3235,7 +3260,6 @@ mod schema_sync_tests {
             None,
             None,
             &test_backfiller(&opener),
-            &PauseDuringValidation(|_: &MutationBuffer| {}),
             &barrier,
             &|| Ok(()),
             &|_| panic!("CHECK failure is not retryable"),
@@ -3264,9 +3288,10 @@ mod schema_sync_tests {
             (sql_error.code, sql_error.state, sql_error.message)
         );
 
-        // Restore the CHECK intermediate state and force its validator to
-        // panic. The worker must discard the incomplete action and persist
-        // Go's cancellation outcome under the current limit.
+        // Restore the CHECK intermediate state and panic in its step (Go
+        // `onRunOneJobStep`, under runOneJobStep's recover). The worker must
+        // discard the incomplete action and persist Go's cancellation outcome
+        // under the current limit.
         let panic_count = tidb_metrics::panic::PANIC_TOTAL
             .with_label_values(&["ddl-worker"])
             .get();
@@ -3287,13 +3312,10 @@ mod schema_sync_tests {
             tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
                 .unwrap()
                 .schema_meta_version();
-        let marker = tidb_meta::key::table_kv_key(505, 999);
-        let panicking = PauseDuringValidation(|buffer: &MutationBuffer| {
-            buffer
-                .set(marker.clone().into(), b"unfinished action".to_vec())
-                .unwrap();
-            panic!("DDL validation panic");
-        });
+        let panicking = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep",
+            |_: &mut dyn std::any::Any| panic!("DDL step panic"),
+        );
         let checks = std::sync::atomic::AtomicUsize::new(0);
         let lost_owner = || {
             if checks.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -3309,7 +3331,6 @@ mod schema_sync_tests {
             None,
             None,
             &test_backfiller(&opener),
-            &panicking,
             &barrier,
             &lost_owner,
             &|_| panic!("lost owner must not wait"),
@@ -3325,7 +3346,6 @@ mod schema_sync_tests {
             None,
             None,
             &test_backfiller(&opener),
-            &panicking,
             &barrier,
             &|| Ok(()),
             &|_| panic!("this job must not wait after an action error"),
@@ -3339,16 +3359,7 @@ mod schema_sync_tests {
         let error = history.error.as_ref().unwrap().read();
         assert_eq!(error.class(), tidb_terror::TerrorClass::Ddl);
         assert_eq!(error.code(), tidb_terror::CODE_UNKNOWN);
-        let mut tx = opener.begin_read_only().unwrap();
-        assert!(tx
-            .snapshot_get(
-                &marker,
-                &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0
-            )
-            .unwrap()
-            .value
-            .is_none());
-        tx.rollback().unwrap();
+        drop(panicking);
         let after =
             tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
         // Nothing was published: a version the panicking steps generated (in
@@ -3384,10 +3395,15 @@ mod schema_sync_tests {
         let set_job_state = |state| {
             set_job_row_state(&opener, timeout, 703, state);
         };
-        let pause_then_panic = PauseDuringValidation(|buffer: &MutationBuffer| {
-            set_job_state(JobState::PAUSING);
-            (panicking.0)(buffer);
-        });
+        let pause_then_panic = {
+            let opener = Arc::clone(&opener);
+            move |_: &mut dyn std::any::Any| {
+                set_job_row_state(&opener, timeout, 703, JobState::PAUSING);
+                panic!("DDL step panic");
+            }
+        };
+        let pause_then_panic =
+            tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", pause_then_panic);
         assert_eq!(
             run_persisted_ddl_job(
                 opener.clone(),
@@ -3396,7 +3412,6 @@ mod schema_sync_tests {
                 None,
                 None,
                 &test_backfiller(&opener),
-                &pause_then_panic,
                 &barrier,
                 &|| Ok(()),
                 &|_| panic!("this job must not wait after an action error"),
@@ -3410,7 +3425,18 @@ mod schema_sync_tests {
         assert!(load_history_persisted_ddl_job(opener.clone(), 703, timeout)
             .unwrap()
             .is_none());
+        drop(pause_then_panic);
         set_job_state(JobState::QUEUEING);
+        // The CHECK step panics once; the cancellation step after it runs.
+        let panicked = AtomicBool::new(false);
+        let panicking = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep",
+            move |_: &mut dyn std::any::Any| {
+                if !panicked.swap(true, Ordering::SeqCst) {
+                    panic!("DDL step panic");
+                }
+            },
+        );
         assert_eq!(
             run_persisted_ddl_job(
                 opener.clone(),
@@ -3419,7 +3445,6 @@ mod schema_sync_tests {
                 None,
                 None,
                 &test_backfiller(&opener),
-                &panicking,
                 &barrier,
                 &|| Ok(()),
                 &|_| panic!("this job must not wait after an action error"),
@@ -3427,6 +3452,7 @@ mod schema_sync_tests {
             .unwrap(),
             PersistedDdlJobOutcome::Finished
         );
+        drop(panicking);
         let history = load_history_persisted_ddl_job(opener.clone(), 703, timeout)
             .unwrap()
             .unwrap();
@@ -3555,7 +3581,6 @@ mod schema_sync_tests {
             timeout,
             Some(&done),
             None,
-            &test_backfiller(&opener),
             &test_backfiller(&opener),
             &Synced,
             &|| Ok(()),
@@ -4830,47 +4855,6 @@ impl KvTableIndexBackfiller {
             plan,
         )
         .map_err(LockSqlError::from)
-    }
-}
-
-impl CheckConstraintValidator for KvTableIndexBackfiller {
-    /// Go `verifyRemainRecordsForCheckConstraint`: one restricted query for a
-    /// stored row the constraint's own expression refuses.
-    fn validate(
-        &self,
-        plan: &CheckConstraintValidation,
-        _snapshot: Arc<dyn ClusterSnapshot>,
-        _buffer: &MutationBuffer,
-    ) -> Result<(), DdlPlanError> {
-        // Inject a fail-point to skip the remaining records check.
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockVerifyRemainDataSuccess").is_some_and(|val| val.bool()) {
-            return Ok(());
-        }
-        use tidb_hack::GoToLower;
-        let constraint_name = plan.constraint_name.go_to_lower();
-        let expr_string = plan
-            .table
-            .constraints
-            .iter_deref()
-            .find(|constraint| constraint.read().name.lowercase() == constraint_name)
-            .map(|constraint| constraint.read().expr_string.clone())
-            .ok_or_else(|| {
-                DdlPlanError::Encode(format!("check constraint '{constraint_name}' is absent"))
-            })?;
-        let sql = format!(
-            "select 1 from `{}`.`{}` where not {} limit 1",
-            plan.schema.go_to_lower(),
-            plan.table.name.lowercase(),
-            expr_string
-        );
-        let rows = self
-            .session_pool
-            .exec_restricted_sql(&sql)
-            .map_err(|error| DdlPlanError::from(tidb_ddl_build::foreign_key::refusal(error)))?;
-        if !rows.is_empty() {
-            return Err(check_constraint_violated(&constraint_name));
-        }
-        Ok(())
     }
 }
 

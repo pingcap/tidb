@@ -316,10 +316,7 @@ fn run_ddl_job<S: MetaSnapshot>(
         // The side effects the owner makes beside the commit have no object
         // in the bootstrap: system tables carry no placement, label rule or
         // affinity group, and the bootstrap's statements create no index.
-        if !write.label_rules.is_empty()
-            || !write.placement_bundles.is_empty()
-            || write.check_constraint_validation.is_some()
-        {
+        if !write.label_rules.is_empty() || !write.placement_bundles.is_empty() {
             return Err(job_error(
                 "the job carries a side effect the bootstrap cannot publish".to_owned(),
             ));

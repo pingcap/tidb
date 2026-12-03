@@ -1964,7 +1964,6 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
         assert!(!step.terminal, "{action}: pause must retain the active job");
         assert_eq!(step.write.schema_version, 0, "{action}");
         assert!(step.write.mdl_info_update.is_none());
-        assert!(step.write.check_constraint_validation.is_none());
         assert!(step.write.placement_bundles.is_empty());
         assert_eq!(store.pairs, before, "planning must not mutate storage");
         apply(&mut store, &step.write);
@@ -2437,7 +2436,6 @@ fn check_job_submission_precedes_every_schema_transition() {
     let public = plan_worker_step(&mut store, job_id, 2_004)
         .expect("a final fresh owner validates and finishes the job");
     assert!(!public.terminal);
-    assert!(public.write.check_constraint_validation.is_some());
     apply(&mut store, &public.write);
     finish_worker_job(&mut store, job_id, 2_005);
     let table_info: tidb_model::TableInfo = serde_json::from_slice(
@@ -2644,7 +2642,6 @@ fn persisted_add_check_rolls_back_after_owner_restart() {
     let rollback = plan_worker_step(&mut store, job_id, 3_004)
         .expect("another owner performs action-specific rollback");
     assert!(!rollback.terminal);
-    assert!(rollback.write.check_constraint_validation.is_none());
     apply(&mut store, &rollback.write);
     finish_worker_job(&mut store, job_id, 3_005);
 
@@ -2791,7 +2788,6 @@ fn persisted_drop_and_alter_check_jobs_resume_and_finish_like_go() {
     let enable_done = plan_worker_step(&mut store, enable_job_id, 4_007)
         .expect("a final owner validates and finishes ENABLE");
     assert!(!enable_done.terminal);
-    assert!(enable_done.write.check_constraint_validation.is_some());
     apply(&mut store, &enable_done.write);
     finish_worker_job(&mut store, enable_job_id, 4_008);
     let table = committed_table(&store, table_id);
@@ -2815,7 +2811,6 @@ fn persisted_drop_and_alter_check_jobs_resume_and_finish_like_go() {
     let disable_done = plan_worker_step(&mut store, disable_job_id, 4_009)
         .expect("DISABLE finishes in one owner step");
     assert!(!disable_done.terminal);
-    assert!(disable_done.write.check_constraint_validation.is_none());
     apply(&mut store, &disable_done.write);
     finish_worker_job(&mut store, disable_job_id, 4_010);
     let table = committed_table(&store, table_id);

@@ -3613,6 +3613,55 @@ fn finish_persisted_ddl_job(
     })
 }
 
+/// Go `onAddCheckConstraint` / `onAlterCheckConstraint`'s
+/// `verifyRemainRecordsForCheckConstraint` before the version update: a
+/// stored row the constraint refuses rolls the job back.
+fn verify_check_constraint_or_roll_back(
+    txn: &JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    db_name: &str,
+    table_name: &str,
+    constraint: &tidb_model::table::ConstraintInfo,
+) -> Result<(), DdlPlanError> {
+    let verified = verify_remain_records_for_check_constraint(txn, db_name, table_name, constraint);
+    if let Err(error) = &verified {
+        if error.equal(&tidb_dbterror::ERR_CHECK_CONSTRAINT_IS_VIOLATED) {
+            active.job.state = JobState::ROLLINGBACK;
+        }
+    }
+    verified
+}
+
+/// Go `worker.verifyRemainRecordsForCheckConstraint`: one restricted query,
+/// on a session of the worker's pool, for a stored row the constraint's own
+/// expression refuses.
+fn verify_remain_records_for_check_constraint(
+    txn: &JobTxn<'_>,
+    db_name: &str,
+    table_name: &str,
+    constraint: &tidb_model::table::ConstraintInfo,
+) -> Result<(), DdlPlanError> {
+    // Inject a fail-point to skip the remaining records check.
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockVerifyRemainDataSuccess").is_some_and(|val| val.bool()) {
+        return Ok(());
+    }
+    let sql = format!(
+        "select 1 from `{db_name}`.`{table_name}` where not {} limit 1",
+        constraint.expr_string
+    );
+    let rows = txn
+        .session()
+        .pool
+        .exec_restricted_sql(&sql)
+        .map_err(|error| DdlPlanError::from(tidb_ddl_build::foreign_key::refusal(error)))?;
+    if !rows.is_empty() {
+        return Err(tidb_dbterror::ERR_CHECK_CONSTRAINT_IS_VIOLATED
+            .gen_with_stack_by_args(&[FormatArg::from(constraint.name.lowercase())])
+            .into());
+    }
+    Ok(())
+}
+
 /// Plans one CHECK worker step from `mysql.tidb_ddl_job` and current table
 /// metadata, matching pinned Go `runOneJobStep` plus the three CHECK action
 /// handlers.
@@ -3633,7 +3682,6 @@ fn plan_persisted_check_constraint_job_step(
         .expect("checked_job_table checked the database");
     let cancelling = active.job.is_cancelling();
     let mut info = stored.clone_like_go();
-    let mut validation = None;
     let mut terminal = false;
     let mut schema_changed = true;
 
@@ -3784,14 +3832,14 @@ fn plan_persisted_check_constraint_job_step(
                             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
                         }
                         SchemaState::WRITE_REORGANIZATION => {
+                            verify_check_constraint_or_roll_back(
+                                txn,
+                                active,
+                                &database.read().name.lowercase(),
+                                &info.name.lowercase(),
+                                &constraint,
+                            )?;
                             constraint.state = SchemaState::PUBLIC;
-                            let constraint_name = constraint.name.original().to_owned();
-                            drop(constraint);
-                            validation = Some(CheckConstraintValidation {
-                                schema: database.read().name.original().to_owned(),
-                                table: Box::new(info.clone_like_go()),
-                                constraint_name,
-                            });
                             terminal = true;
                         }
                         state => {
@@ -3944,14 +3992,14 @@ fn plan_persisted_check_constraint_job_step(
                         active.job.schema_state = SchemaState::WRITE_ONLY;
                     }
                     SchemaState::WRITE_ONLY => {
+                        verify_check_constraint_or_roll_back(
+                            txn,
+                            active,
+                            &database.read().name.lowercase(),
+                            &info.name.lowercase(),
+                            &constraint,
+                        )?;
                         constraint.state = SchemaState::PUBLIC;
-                        let constraint_name = constraint.name.original().to_owned();
-                        drop(constraint);
-                        validation = Some(CheckConstraintValidation {
-                            schema: database.read().name.original().to_owned(),
-                            table: Box::new(info.clone_like_go()),
-                            constraint_name,
-                        });
                         terminal = true;
                     }
                     _ => {
@@ -4001,7 +4049,6 @@ fn plan_persisted_check_constraint_job_step(
             schema_version,
             diff,
             created_id: None,
-            check_constraint_validation: validation,
             mdl_info_update: None,
             label_rules: Vec::new(),
             warnings: Vec::new(),
@@ -4132,7 +4179,6 @@ fn plan_persisted_create_schema_job_step(
             schema_version,
             diff,
             created_id: Some(db_info.id),
-            check_constraint_validation: None,
             mdl_info_update: None,
             label_rules: Vec::new(),
             warnings: Vec::new(),
@@ -4301,7 +4347,6 @@ fn plan_persisted_create_tables_job_step(
             schema_version,
             diff,
             created_id: None,
-            check_constraint_validation: None,
             mdl_info_update: None,
             label_rules: Vec::new(),
             warnings: Vec::new(),
@@ -4493,7 +4538,6 @@ fn plan_persisted_drop_schema_job_step(
             schema_version,
             diff,
             created_id: None,
-            check_constraint_validation: None,
             mdl_info_update: None,
             label_rules: label_rules.steps,
             warnings: Vec::new(),
@@ -4717,7 +4761,6 @@ fn plan_persisted_drop_table_job_step(
             schema_version,
             diff,
             created_id: None,
-            check_constraint_validation: None,
             mdl_info_update: None,
             label_rules: Vec::new(),
             warnings: Vec::new(),
@@ -4882,7 +4925,6 @@ pub fn job_only_write(ddl_job_id: i64, mutations: Vec<BufferMutation>) -> DdlWri
         schema_version: 0,
         diff: SchemaDiff::default(),
         created_id: None,
-        check_constraint_validation: None,
         mdl_info_update: None,
         label_rules: Vec::new(),
         warnings: Vec::new(),
@@ -5235,9 +5277,11 @@ pub enum PersistedDdlJobFailure {
     Panic,
 }
 
-/// Go `worker.runOneJobStep`: checkpoint a failure on the delivered job.
-/// The caller commits this job-only write using that same transaction, so a racing
-/// pause/cancel causes a write conflict instead of being overwritten.
+/// Checkpoints a failure injected into the delivered job: the job-only write
+/// an action error or panic leaves (`countForError` / `countForPanic`).
+/// No production path calls it -- actions report their failures through
+/// [`plan_persisted_ddl_job_step`] -- and the source tests that inject
+/// failures through it are to move to that path (ExecPlan R-tiflash step 7).
 pub fn plan_persisted_ddl_job_failure(
     ddl_job_id: i64,
     start_ts: u64,
@@ -5302,8 +5346,6 @@ pub struct DdlWrite {
     pub diff: SchemaDiff,
     /// The object the change created, if it created one.
     pub created_id: Option<i64>,
-    /// Existing-row validation owed before an enforced CHECK becomes public.
-    pub check_constraint_validation: Option<CheckConstraintValidation>,
     /// The `mysql.tidb_mdl_info` row that must be replaced atomically with
     /// this schema phase before the owner waits for acknowledgements.
     pub mdl_info_update: Option<MdlInfoUpdate>,
@@ -5551,18 +5593,6 @@ impl LabelRuleSteps {
 
 use tidb_ddl_build::session_pool::ForeignKeyCheck;
 
-
-/// The candidate table shape whose enforced CHECK must hold for every
-/// existing row before its metadata can be published.
-#[derive(Clone, Debug)]
-pub struct CheckConstraintValidation {
-    /// The table's database (Go `dbInfo.Name`).
-    pub schema: String,
-    /// Candidate metadata, including the newly enforced constraint.
-    pub table: Box<TableInfo>,
-    /// The constraint whose violation Go reports as 3819.
-    pub constraint_name: String,
-}
 
 /// Whether a table option is one of Go's TTL family.
 /// Go `AlterTable`'s `ast.AlterTableOption` loop over one specification's

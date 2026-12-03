@@ -1094,9 +1094,6 @@ fn merge_write(merged: &mut DdlWrite, write: DdlWrite) {
     merged.label_rules.extend(write.label_rules);
     merged.warnings.extend(write.warnings);
     merged.placement_bundles.extend(write.placement_bundles);
-    if merged.check_constraint_validation.is_none() {
-        merged.check_constraint_validation = write.check_constraint_validation;
-    }
 }
 
 /// Go `finishMultiSchemaJob`: done under the newest sub-job version,
