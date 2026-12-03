@@ -168,7 +168,16 @@ type FileCheckpointManager struct {
 	filePath    string
 	storage     *objstore.LocalStorage
 	checkpoints map[string]*TableCheckpoint
+	completed   bool
 	mu          sync.RWMutex
+}
+
+const fileCheckpointVersion = 1
+
+type fileCheckpointEnvelope struct {
+	Version     int                         `json:"version"`
+	Completed   bool                        `json:"completed"`
+	Checkpoints map[string]*TableCheckpoint `json:"checkpoints"`
 }
 
 // NewFileCheckpointManager creates a new FileCheckpointManager.
@@ -177,6 +186,28 @@ func NewFileCheckpointManager(filePath string) *FileCheckpointManager {
 		filePath:    filePath,
 		checkpoints: make(map[string]*TableCheckpoint),
 	}
+}
+
+// IsCompleted reports whether the whole import finished successfully.
+func (m *FileCheckpointManager) IsCompleted() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.completed
+}
+
+// MarkCompleted persists completion of the whole import.
+func (m *FileCheckpointManager) MarkCompleted(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.completed {
+		return nil
+	}
+	m.completed = true
+	if err := m.save(ctx); err != nil {
+		m.completed = false
+		return err
+	}
+	return nil
 }
 
 // Initialize loads checkpoints from the backing file.
@@ -195,19 +226,66 @@ func (m *FileCheckpointManager) Initialize(ctx context.Context) error {
 	content, err := m.storage.ReadFile(ctx, filepath.Base(m.filePath))
 	if err != nil {
 		if os.IsNotExist(err) {
+			m.checkpoints = make(map[string]*TableCheckpoint)
+			m.completed = false
 			return nil
 		}
 		return errors.Trace(err)
 	}
 
 	if len(content) == 0 {
-		return nil
+		return common.ErrInvalidCheckpoint.GenWithStack("checkpoint file is empty")
 	}
 
-	if err := json.Unmarshal(content, &m.checkpoints); err != nil {
+	checkpoints, completed, err := decodeFileCheckpoints(content)
+	if err != nil {
 		return errors.Trace(err)
 	}
+	m.checkpoints = checkpoints
+	m.completed = completed
 	return nil
+}
+
+func decodeFileCheckpoints(content []byte) (map[string]*TableCheckpoint, bool, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(content, &fields); err != nil {
+		return nil, false, errors.Trace(err)
+	}
+	if fields == nil {
+		return nil, false, errors.New("invalid checkpoint file: expected a JSON object")
+	}
+
+	_, hasVersion := fields["version"]
+	_, hasCompleted := fields["completed"]
+	_, hasCheckpoints := fields["checkpoints"]
+	var checkpoints map[string]*TableCheckpoint
+	completed := false
+	if hasVersion || hasCompleted || hasCheckpoints {
+		if !hasVersion || !hasCompleted || !hasCheckpoints || len(fields) != 3 {
+			return nil, false, errors.New("invalid checkpoint file: malformed envelope")
+		}
+		var version int
+		if err := json.Unmarshal(fields["version"], &version); err != nil || version != fileCheckpointVersion {
+			return nil, false, errors.New("invalid checkpoint file: unsupported envelope version")
+		}
+		var completedValue *bool
+		if err := json.Unmarshal(fields["completed"], &completedValue); err != nil || completedValue == nil {
+			return nil, false, errors.New("invalid checkpoint file: malformed completion marker")
+		}
+		if err := json.Unmarshal(fields["checkpoints"], &checkpoints); err != nil || checkpoints == nil {
+			return nil, false, errors.New("invalid checkpoint file: malformed checkpoints map")
+		}
+		completed = *completedValue
+	} else if err := json.Unmarshal(content, &checkpoints); err != nil {
+		return nil, false, errors.Trace(err)
+	}
+
+	for _, cp := range checkpoints {
+		if cp == nil {
+			return nil, false, errors.New("invalid checkpoint file: null checkpoint entry")
+		}
+	}
+	return checkpoints, completed, nil
 }
 
 // Get retrieves a checkpoint by database and table name.
@@ -238,11 +316,12 @@ func (m *FileCheckpointManager) Remove(ctx context.Context, tableName string) er
 	defer m.mu.Unlock()
 
 	if tableName == common.AllTables {
-		m.checkpoints = make(map[string]*TableCheckpoint)
 		// remove file
 		if err := m.storage.DeleteFile(ctx, filepath.Base(m.filePath)); err != nil {
 			return errors.Trace(err)
 		}
+		m.checkpoints = make(map[string]*TableCheckpoint)
+		m.completed = false
 		return nil
 	}
 
@@ -357,7 +436,11 @@ func (m *FileCheckpointManager) GetCheckpoints(_ context.Context) ([]*TableCheck
 }
 
 func (m *FileCheckpointManager) save(ctx context.Context) error {
-	content, err := json.MarshalIndent(m.checkpoints, "", "  ")
+	content, err := json.MarshalIndent(fileCheckpointEnvelope{
+		Version:     fileCheckpointVersion,
+		Completed:   m.completed,
+		Checkpoints: m.checkpoints,
+	}, "", "  ")
 	if err != nil {
 		return errors.Trace(err)
 	}

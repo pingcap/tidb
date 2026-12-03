@@ -331,6 +331,10 @@ func NewImportControllerWithPauser(
 		}
 	}
 
+	if fileDB, ok := cpdb.(*checkpoints.FileCheckpointsDB); ok && fileDB.IsCompleted() {
+		return nil, common.ErrInvalidCheckpoint.GenWithStack("the checkpoint file belongs to a completed task; choose another checkpoint file path (checkpoint.dsn or the caller-supplied storage file name), or remove or rename the existing old file")
+	}
+
 	taskCp, err := cpdb.TaskCheckpoint(ctx)
 	if err != nil {
 		return nil, common.ErrReadCheckpoint.Wrap(err).GenWithStack("get task checkpoint failed")
@@ -1854,7 +1858,8 @@ func (rc *Controller) waitCheckpointFinish() {
 func (rc *Controller) cleanCheckpoints(ctx context.Context) error {
 	rc.waitCheckpointFinish()
 
-	if !rc.cfg.Checkpoint.Enable {
+	fileDB, isFile := rc.checkpointsDB.(*checkpoints.FileCheckpointsDB)
+	if !rc.cfg.Checkpoint.Enable && !isFile {
 		return nil
 	}
 
@@ -1865,11 +1870,16 @@ func (rc *Controller) cleanCheckpoints(ctx context.Context) error {
 
 	task := logger.Begin(zap.InfoLevel, "clean checkpoints")
 	var err error
-	switch rc.cfg.Checkpoint.KeepAfterSuccess {
-	case config.CheckpointRename:
-		err = rc.checkpointsDB.MoveCheckpoints(ctx, rc.cfg.TaskID)
-	case config.CheckpointRemove:
-		err = rc.checkpointsDB.RemoveCheckpoint(ctx, common.AllTables)
+	if isFile {
+		err = fileDB.MarkCompleted()
+	}
+	if err == nil && rc.cfg.Checkpoint.Enable {
+		switch rc.cfg.Checkpoint.KeepAfterSuccess {
+		case config.CheckpointRename:
+			err = rc.checkpointsDB.MoveCheckpoints(ctx, rc.cfg.TaskID)
+		case config.CheckpointRemove:
+			err = rc.checkpointsDB.RemoveCheckpoint(ctx, common.AllTables)
+		}
 	}
 	task.End(zap.ErrorLevel, err)
 	if err != nil {

@@ -119,6 +119,17 @@ func NewImporter(
 		imp.logger = log.L().With(zap.String("backend", "import-into"))
 	}
 
+	if imp.cpMgr == nil && cfg.Checkpoint.Enable && cfg.Checkpoint.Driver == config.CheckpointDriverFile {
+		imp.cpMgr = NewFileCheckpointManager(cfg.Checkpoint.DSN)
+	}
+	if fileMgr, ok := imp.cpMgr.(*FileCheckpointManager); ok {
+		if err := fileMgr.Initialize(ctx); err != nil {
+			return nil, err
+		}
+		if fileMgr.IsCompleted() {
+			return nil, common.ErrInvalidCheckpoint.GenWithStack("the checkpoint file belongs to a completed import; choose a new checkpoint file path or remove or rename the old file")
+		}
+	}
 	if imp.sdk == nil {
 		sdkOpts := []importsdk.SDKOption{
 			importsdk.WithSQLMode(cfg.TiDB.SQLMode),
@@ -136,7 +147,6 @@ func NewImporter(
 		}
 		imp.sdk = sdk
 	}
-
 	if imp.cpMgr == nil {
 		cpMgr, err := NewCheckpointManager(cfg)
 		if err != nil {
@@ -144,9 +154,10 @@ func NewImporter(
 		}
 		imp.cpMgr = cpMgr
 	}
-
-	if err := imp.cpMgr.Initialize(ctx); err != nil {
-		return nil, err
+	if _, ok := imp.cpMgr.(*FileCheckpointManager); !ok {
+		if err := imp.cpMgr.Initialize(ctx); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := imp.initGroupKey(ctx); err != nil {
@@ -223,6 +234,14 @@ func (i *Importer) runOnce(ctx context.Context) error {
 	// Use orchestrator to handle submission and monitoring
 	if err := i.orchestrator.SubmitAndWait(ctx, tables); err != nil {
 		return err
+	}
+	if fileMgr, ok := i.cpMgr.(*FileCheckpointManager); ok {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := fileMgr.MarkCompleted(ctx); err != nil {
+			return err
+		}
 	}
 
 	if i.cfg.Checkpoint.Enable && i.cfg.Checkpoint.KeepAfterSuccess == config.CheckpointRemove {

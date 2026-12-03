@@ -36,6 +36,8 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/types"
@@ -523,4 +525,143 @@ func TestNewImportControllerLocalBackendStartFailure(t *testing.T) {
 	_, err = NewImportControllerWithPauser(context.Background(), cfg, &ControllerParam{DB: db})
 	require.ErrorContains(t, err, "invalid sorted-kv-dir")
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+type checkpointTestStorage struct {
+	storeapi.Storage
+	uri        string
+	failWrites bool
+}
+
+func (s *checkpointTestStorage) URI() string {
+	if s.uri != "" {
+		return s.uri
+	}
+	return s.Storage.URI()
+}
+
+func (s *checkpointTestStorage) WriteFile(ctx context.Context, name string, data []byte) error {
+	if s.failWrites {
+		return errors.New("checkpoint marker write failed")
+	}
+	return s.Storage.WriteFile(ctx, name, data)
+}
+
+func TestCompletedFileCheckpointCannotResume(t *testing.T) {
+	ctx := context.Background()
+	const secret = "SECRET_CHECKPOINT_TOKEN"
+	prepareOverride := func(t *testing.T) (*checkpoints.FileCheckpointsDB, *ControllerParam, string) {
+		storage := &checkpointTestStorage{
+			Storage: objstore.NewMemStorage(),
+			uri:     "s3://bucket/checkpoints?secret-access-key=" + secret,
+		}
+		cpdb, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(ctx, storage.URI(), storage, "cp.pb")
+		require.NoError(t, err)
+		return cpdb, &ControllerParam{
+			Status:            &LightningStatus{},
+			DumpFileStorage:   objstore.NewMemStorage(),
+			CheckpointStorage: storage,
+			CheckpointName:    "cp.pb",
+		}, ""
+	}
+
+	for _, tc := range []struct {
+		name              string
+		prepare           func(t *testing.T) (*checkpoints.FileCheckpointsDB, *ControllerParam, string)
+		disableCheckpoint bool
+	}{
+		{
+			name: "configured DSN",
+			prepare: func(t *testing.T) (*checkpoints.FileCheckpointsDB, *ControllerParam, string) {
+				path := filepath.Join(t.TempDir(), "cp-"+secret+".pb")
+				cpdb, err := checkpoints.NewFileCheckpointsDB(ctx, path)
+				require.NoError(t, err)
+				return cpdb, &ControllerParam{Status: &LightningStatus{}, DumpFileStorage: objstore.NewMemStorage()}, path
+			},
+		},
+		{
+			name:    "storage override",
+			prepare: prepareOverride,
+		},
+		{
+			name:              "storage override with checkpoints disabled",
+			prepare:           prepareOverride,
+			disableCheckpoint: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cpdb, param, path := tc.prepare(t)
+			oldCfg := config.NewConfig()
+			oldCfg.TaskID = 123
+			oldCfg.TikvImporter.Backend = config.BackendTiDB
+			require.NoError(t, cpdb.Initialize(ctx, oldCfg, map[string]*importdef.DBInfo{}))
+			require.NoError(t, cpdb.MarkCompleted())
+
+			cfg := config.NewConfig()
+			cfg.TaskID = 456
+			cfg.TikvImporter.Backend = config.BackendTiDB
+			cfg.App.CheckRequirements = false
+			cfg.Checkpoint.Driver = config.CheckpointDriverFile
+			cfg.Checkpoint.DSN = path
+			cfg.Checkpoint.Enable = !tc.disableCheckpoint
+			_, err := NewImportControllerWithPauser(ctx, cfg, param)
+			require.Error(t, err)
+			require.True(t, common.ErrInvalidCheckpoint.Equal(err))
+			require.ErrorContains(t, err, "choose another checkpoint file path")
+			require.ErrorContains(t, err, "checkpoint.dsn")
+			require.ErrorContains(t, err, "storage file name")
+			require.ErrorContains(t, err, "remove or rename")
+			require.NotContains(t, err.Error(), secret)
+			require.Equal(t, int64(456), cfg.TaskID)
+		})
+	}
+}
+
+func TestCleanCheckpointsMarksFileCompleted(t *testing.T) {
+	ctx := context.Background()
+	t.Run("ordinary disabled checkpoint", func(t *testing.T) {
+		cfg := config.NewConfig()
+		cfg.Checkpoint.Enable = false
+		controller := &Controller{
+			cfg:           cfg,
+			checkpointsDB: checkpoints.NewNullCheckpointsDB(),
+			saveCpCh:      make(chan saveCp),
+		}
+		require.NoError(t, controller.cleanCheckpoints(ctx))
+	})
+
+	for _, tc := range []struct {
+		name              string
+		keep              config.CheckpointKeepStrategy
+		failWrite         bool
+		disableCheckpoint bool
+	}{
+		{name: "origin retention", keep: config.CheckpointOrigin},
+		{name: "marker write failure", keep: config.CheckpointRemove, failWrite: true},
+		{name: "storage override with checkpoints disabled", keep: config.CheckpointRemove, disableCheckpoint: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage := &checkpointTestStorage{Storage: objstore.NewMemStorage()}
+			cpdb, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(ctx, storage.URI(), storage, "cp.pb")
+			require.NoError(t, err)
+			cfg := config.NewConfig()
+			cfg.TaskID = 123
+			cfg.Checkpoint.KeepAfterSuccess = tc.keep
+			cfg.Checkpoint.Enable = !tc.disableCheckpoint
+			require.NoError(t, cpdb.Initialize(ctx, cfg, map[string]*importdef.DBInfo{}))
+
+			storage.failWrites = tc.failWrite
+			controller := &Controller{cfg: cfg, checkpointsDB: cpdb, saveCpCh: make(chan saveCp)}
+			err = controller.cleanCheckpoints(ctx)
+			if tc.failWrite {
+				require.ErrorContains(t, err, "checkpoint marker write failed")
+			} else {
+				require.NoError(t, err)
+			}
+
+			reopened, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(ctx, storage.URI(), storage, "cp.pb")
+			require.NoError(t, err)
+			require.Equal(t, !tc.failWrite, reopened.IsCompleted())
+		})
+	}
 }

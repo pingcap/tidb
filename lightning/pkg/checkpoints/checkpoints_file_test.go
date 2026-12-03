@@ -16,6 +16,7 @@ package checkpoints_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -28,6 +29,8 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
 	"github.com/pingcap/tidb/pkg/lightning/verification"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/stretchr/testify/require"
 )
@@ -170,6 +173,14 @@ func setInvalidStatus(cpdb *checkpoints.FileCheckpointsDB) {
 	})
 }
 
+type deleteFailStorage struct {
+	storeapi.Storage
+}
+
+func (s deleteFailStorage) DeleteFile(context.Context, string) error {
+	return errors.New("checkpoint delete failed")
+}
+
 func TestGet(t *testing.T) {
 	ctx := context.Background()
 	expectT2 := &checkpoints.TableCheckpoint{
@@ -277,6 +288,95 @@ func TestRemoveAllCheckpoints(t *testing.T) {
 	cp, err = cpdb.Get(ctx, "`db2`.`t3`")
 	require.Nil(t, cp)
 	require.True(t, errors.IsNotFound(err))
+
+	t.Run("completed checkpoint remains readable and removable", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "cp.pb")
+		fileDB, err := checkpoints.NewFileCheckpointsDB(ctx, path)
+		require.NoError(t, err)
+		require.False(t, fileDB.IsCompleted())
+
+		cfg := newTestConfig()
+		require.NoError(t, fileDB.Initialize(ctx, cfg, map[string]*importdef.DBInfo{}))
+		require.NoError(t, fileDB.MarkCompleted())
+
+		reopened, err := checkpoints.NewFileCheckpointsDB(ctx, path)
+		require.NoError(t, err)
+		require.True(t, reopened.IsCompleted())
+		task, err := reopened.TaskCheckpoint(ctx)
+		require.NoError(t, err)
+		require.Equal(t, cfg.TaskID, task.TaskID)
+		require.NoError(t, reopened.RemoveCheckpoint(ctx, common.AllTables))
+		_, err = os.Stat(path)
+		require.True(t, os.IsNotExist(err))
+		// Checkpoint management closes the DB after removing checkpoints.
+		require.NoError(t, reopened.Close())
+		_, err = os.Stat(path)
+		require.True(t, os.IsNotExist(err))
+		afterRemoval, err := checkpoints.NewFileCheckpointsDB(ctx, path)
+		require.NoError(t, err)
+		require.False(t, afterRemoval.IsCompleted())
+	})
+
+	t.Run("failed removal preserves completion after close", func(t *testing.T) {
+		storage := deleteFailStorage{Storage: objstore.NewMemStorage()}
+		fileDB, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(ctx, storage.URI(), storage, "cp.pb")
+		require.NoError(t, err)
+		cfg := newTestConfig()
+		require.NoError(t, fileDB.Initialize(ctx, cfg, map[string]*importdef.DBInfo{}))
+		require.NoError(t, fileDB.MarkCompleted())
+
+		err = fileDB.RemoveCheckpoint(ctx, common.AllTables)
+		require.ErrorContains(t, err, "checkpoint delete failed")
+		require.NoError(t, fileDB.Close())
+
+		reopened, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(ctx, storage.URI(), storage, "cp.pb")
+		require.NoError(t, err)
+		require.True(t, reopened.IsCompleted())
+		task, err := reopened.TaskCheckpoint(ctx)
+		require.NoError(t, err)
+		require.Equal(t, cfg.TaskID, task.TaskID)
+	})
+
+	t.Run("renamed checkpoint remains only in marked backup after close", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "cp.pb")
+		fileDB, err := checkpoints.NewFileCheckpointsDB(ctx, path)
+		require.NoError(t, err)
+		cfg := newTestConfig()
+		require.NoError(t, fileDB.Initialize(ctx, cfg, map[string]*importdef.DBInfo{}))
+		require.NoError(t, fileDB.MarkCompleted())
+		require.NoError(t, fileDB.MoveCheckpoints(ctx, cfg.TaskID))
+		require.NoError(t, fileDB.Close())
+
+		_, err = os.Stat(path)
+		require.True(t, os.IsNotExist(err))
+		backup, err := checkpoints.NewFileCheckpointsDB(ctx, path+".123.bak")
+		require.NoError(t, err)
+		require.True(t, backup.IsCompleted())
+	})
+}
+
+func TestFileCheckpointsRejectMalformedProtobuf(t *testing.T) {
+	const secret = "SECRET_CHECKPOINT_TOKEN"
+	for _, tc := range []struct {
+		name    string
+		content []byte
+		wantErr string
+	}{
+		{name: "truncated wire", content: []byte{0xff}, wantErr: "unexpected EOF"},
+		{name: "missing table checkpoint", content: []byte{0x0a, 0x03, 0x0a, 0x01, 0x78}, wantErr: "missing table checkpoint"},
+		{name: "missing engine checkpoint", content: []byte{0x0a, 0x09, 0x0a, 0x01, 0x78, 0x12, 0x04, 0x42, 0x02, 0x08, 0x00}, wantErr: "missing engine checkpoint"},
+		{name: "missing chunk checkpoint", content: []byte{0x0a, 0x10, 0x0a, 0x01, 0x74, 0x12, 0x0b, 0x42, 0x09, 0x08, 0x00, 0x12, 0x05, 0x12, 0x03, 0x0a, 0x01, 0x63}, wantErr: "missing chunk checkpoint"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cp-"+secret+".pb")
+			require.NoError(t, os.WriteFile(path, tc.content, 0o600))
+
+			cpdb, err := checkpoints.NewFileCheckpointsDB(context.Background(), path)
+			require.Nil(t, cpdb)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.NotContains(t, err.Error(), secret)
+		})
+	}
 }
 
 func TestRemoveOneCheckpoint(t *testing.T) {

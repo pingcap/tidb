@@ -1135,6 +1135,7 @@ type FileCheckpointsDB struct {
 	path        string
 	fileName    string
 	exStorage   storeapi.Storage
+	removed     bool // Close must not recreate a removed or renamed checkpoint.
 }
 
 func newFileCheckpointsDB(
@@ -1155,7 +1156,7 @@ func newFileCheckpointsDB(
 	}
 
 	if cpdb.fileName == "" {
-		return nil, errors.Errorf("the checkpoint DSN '%s' must not be a directory", path)
+		return nil, errors.New("the checkpoint DSN must point to a file, not a directory")
 	}
 
 	exist, err := cpdb.exStorage.FileExists(ctx, cpdb.fileName)
@@ -1163,10 +1164,7 @@ func newFileCheckpointsDB(
 		return nil, errors.Trace(err)
 	}
 	if !exist {
-		logutil.Logger(ctx).Info("open checkpoint file failed, going to create a new one",
-			zap.String("path", path),
-			log.ShortError(err),
-		)
+		logutil.Logger(ctx).Info("checkpoint file does not exist, going to create a new one")
 		return cpdb, nil
 	}
 	content, err := cpdb.exStorage.ReadFile(ctx, cpdb.fileName)
@@ -1175,7 +1173,7 @@ func newFileCheckpointsDB(
 	}
 	err = cpdb.checkpoints.Unmarshal(content)
 	if err != nil {
-		logutil.Logger(ctx).Error("checkpoint file is broken", zap.String("path", path), zap.Error(err))
+		return nil, errors.Annotate(err, "failed to decode checkpoint file")
 	}
 	// FIXME: patch for empty map may need initialize manually, because currently
 	// FIXME: a map of zero size -> marshall -> unmarshall -> become nil, see checkpoint_test.go
@@ -1183,12 +1181,23 @@ func newFileCheckpointsDB(
 		cpdb.checkpoints.Checkpoints = map[string]*checkpointspb.TableCheckpointModel{}
 	}
 	for _, table := range cpdb.checkpoints.Checkpoints {
+		if table == nil {
+			return nil, errors.New("failed to decode checkpoint file: missing table checkpoint")
+		}
 		if table.Engines == nil {
 			table.Engines = map[int32]*checkpointspb.EngineCheckpointModel{}
 		}
 		for _, engine := range table.Engines {
+			if engine == nil {
+				return nil, errors.New("failed to decode checkpoint file: missing engine checkpoint")
+			}
 			if engine.Chunks == nil {
 				engine.Chunks = map[string]*checkpointspb.ChunkCheckpointModel{}
+			}
+			for _, chunk := range engine.Chunks {
+				if chunk == nil {
+					return nil, errors.New("failed to decode checkpoint file: missing chunk checkpoint")
+				}
 			}
 		}
 	}
@@ -1268,7 +1277,32 @@ func (cpdb *FileCheckpointsDB) save() error {
 	if err != nil {
 		return errors.Trace(err)
 	}
-	return cpdb.exStorage.WriteFile(cpdb.ctx, cpdb.fileName, serialized)
+	if err := cpdb.exStorage.WriteFile(cpdb.ctx, cpdb.fileName, serialized); err != nil {
+		return err
+	}
+	cpdb.removed = false
+	return nil
+}
+
+// IsCompleted reports whether the file checkpoint belongs to a completed task.
+func (cpdb *FileCheckpointsDB) IsCompleted() bool {
+	cpdb.lock.Lock()
+	defer cpdb.lock.Unlock()
+	return cpdb.checkpoints.Completed
+}
+
+// MarkCompleted persists that the task using this file checkpoint completed.
+func (cpdb *FileCheckpointsDB) MarkCompleted() error {
+	cpdb.lock.Lock()
+	defer cpdb.lock.Unlock()
+
+	wasCompleted := cpdb.checkpoints.Completed
+	cpdb.checkpoints.Completed = true
+	if err := cpdb.save(); err != nil {
+		cpdb.checkpoints.Completed = wasCompleted
+		return errors.Trace(err)
+	}
+	return nil
 }
 
 // Initialize implements CheckpointsDB.Initialize.
@@ -1349,6 +1383,9 @@ func (cpdb *FileCheckpointsDB) Close() error {
 	cpdb.lock.Lock()
 	defer cpdb.lock.Unlock()
 
+	if cpdb.removed {
+		return nil
+	}
 	return errors.Trace(cpdb.save())
 }
 
@@ -1920,8 +1957,12 @@ func (cpdb *FileCheckpointsDB) RemoveCheckpoint(_ context.Context, tableName str
 	defer cpdb.lock.Unlock()
 
 	if tableName == allTables {
+		if err := cpdb.exStorage.DeleteFile(cpdb.ctx, cpdb.fileName); err != nil {
+			return errors.Trace(err)
+		}
 		cpdb.checkpoints.Reset()
-		return errors.Trace(cpdb.exStorage.DeleteFile(cpdb.ctx, cpdb.fileName))
+		cpdb.removed = true
+		return nil
 	}
 
 	delete(cpdb.checkpoints.Checkpoints, tableName)
@@ -1934,7 +1975,11 @@ func (cpdb *FileCheckpointsDB) MoveCheckpoints(_ context.Context, taskID int64) 
 	defer cpdb.lock.Unlock()
 
 	newFileName := fmt.Sprintf("%s.%d.bak", cpdb.fileName, taskID)
-	return cpdb.exStorage.Rename(cpdb.ctx, cpdb.fileName, newFileName)
+	if err := cpdb.exStorage.Rename(cpdb.ctx, cpdb.fileName, newFileName); err != nil {
+		return err
+	}
+	cpdb.removed = true
+	return nil
 }
 
 // GetLocalStoringTables implements CheckpointsDB.GetLocalStoringTables.
