@@ -722,6 +722,10 @@ mod tests {
         assert_eq!(cache.version(), 0);
         cache.update(&[table(2, 3)], &[1], false);
         assert_eq!(cache.version(), 3);
+        // The LFU applies a set asynchronously (ristretto's set buffer): the
+        // queued insert of 1 lands before its queued deletion, so the
+        // deletion is only observable once both are applied.
+        cache.wait_for_async_updates();
         assert!(cache.get(1).is_none());
     }
 
@@ -885,9 +889,16 @@ mod tests {
 
         assert_eq!(*source.requested.lock().unwrap(), vec![vec![1, 4]]);
         assert_eq!(*source.loaded_ids.lock().unwrap(), vec![4, 3]);
+        // Table 2's queued insert lands before its queued deletion.
+        cache.wait_for_async_updates();
         assert!(cache.get(2).is_none());
         assert!(cache.get(3).is_none());
-        let reused = cache.get(1).unwrap();
+        // Go `LFU.Get` reads Ristretto first: a non-resident key put twice
+        // before its buffer drains keeps the first value resident (the
+        // second insert is rejected and only republished, evicted, in the
+        // key set), so the refreshed payload is read from `Values`.
+        let values = cache.values();
+        let reused = values.iter().find(|table| table.hist_coll.physical_id == 1).unwrap();
         assert_eq!(reused.version, 11);
         assert_eq!(reused.hist_coll.realtime_count, 30);
         assert_eq!(reused.hist_coll.modify_count, 3);
