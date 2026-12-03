@@ -45,8 +45,12 @@ type Dispatcher interface {
 }
 
 // NewDispatcherFunc creates the Dispatcher of a stats handle from the parts of the handle that the
-// dispatcher shares: the stats cache.
-type NewDispatcherFunc func(statsCache statstypes.StatsCacheLoader) Dispatcher
+// dispatcher shares: the stats cache, and the process IDs and the tracker of auto-analyze.
+type NewDispatcherFunc func(
+	statsCache statstypes.StatsCacheLoader,
+	procIDs statsutil.AutoAnalyzeProcIDGenerator,
+	sysProcTracker sysproctrack.Tracker,
+) Dispatcher
 
 // Runner runs the auto-analyze statements.
 type Runner struct {
@@ -143,7 +147,22 @@ func RunAnalyzeStmtWithCtx(
 		sqlexec.ExecOptionUseCurSession,
 		sqlexec.ExecOptionWithSysProcTrack(autoAnalyzeProcID, autoAnalyzeTracker.Track, autoAnalyzeTracker.UnTrack),
 	}
-	defer procIDs.ReleaseAutoAnalyzeProcID(autoAnalyzeProcID)
+	// Kill the process when ctx is cancelled: some steps, like the global stats merge, check only
+	// the SQL killer. If ctx is cancelled before the statement starts, the session clears the kill,
+	// but then checks ctx and does not run the statement.
+	killed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(killed)
+		sysProcTracker.KillSysProcess(autoAnalyzeProcID)
+	})
+	defer func() {
+		// The kill must be over before the ID is released: a released ID can be
+		// given to another process.
+		if killStarted := !stop(); killStarted {
+			<-killed
+		}
+		procIDs.ReleaseAutoAnalyzeProcID(autoAnalyzeProcID)
+	}()
 	return statsutil.ExecWithOptsWithCtx(ctx, sctx, optFuncs, sql, params...)
 }
 
