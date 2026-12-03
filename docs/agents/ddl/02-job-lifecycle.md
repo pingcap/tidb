@@ -50,19 +50,30 @@ The submitter-side wait loop assumes this simplified sequence (see the comment i
 
 Internal SQL can move earlier metadata writes out of the current statement buffer.
 Steps that use `jobContext.mustRollbackTxnOnError` discard the entire transaction
-on error before persisting either a retry or a cancelled job. This also protects
-TRUNCATE TABLE when masking-policy SQL has already flushed the old table deletion;
-`sess.Reset()` alone only discards the current statement buffer.
+on error before persisting either a retry or a cancelled job. Actions migrated to
+the unified step-boundary contract (`stepSavepoint` and `stepOutcome` in
+`pkg/ddl/step_savepoint.go`, such as `ActionModifyEngineAttribute`,
+`ActionMultiSchemaChange`, and recovered step panics) capture an entry
+`MemDBCheckpoint` (when `txn.Len() == 0`), `TransactionContext` savepoint, and
+entry job bytes before `runOneJobStep`; on discard, they either roll back
+in-place on the same optimistic TSO or fall back to transaction rollback, reopen,
+and `checkJobMetaUnchanged` while restoring a fresh `*model.Job` baseline from the
+captured bytes. This also protects TRUNCATE TABLE when masking-policy SQL has
+already flushed the old table deletion; `sess.Reset()` alone only discards the
+current statement buffer.
 
-A full transaction rollback restores the job's schema state, binlog information
-and resume reason, and clears the last schema version before job persistence.
-This also applies when the job enters cancellation or rollback, preserving the
-sub-job states that record those decisions. For a retry after full transaction
-rollback or `sess.Reset()` statement rollback, the worker also restores the
-multi-schema sub-jobs and keeps the previous raw arguments. Error accounting
-and durable `ReorgMeta` choices survive restoration. Storage-class history
-staging failures use the same snapshot when restoring their transaction
-checkpoint.
+For unmigrated actions, a full transaction rollback restores the job's schema
+state, binlog information and resume reason, and clears the last schema version
+before job persistence. This also applies when the job enters cancellation or
+rollback, preserving the sub-job states that record those decisions. For a retry
+after full transaction rollback or `sess.Reset()` statement rollback, the worker
+also restores the multi-schema sub-jobs and keeps the previous raw arguments.
+Error accounting and durable `ReorgMeta` choices (such as `UseCloudStorage` and
+terminal `AnalyzeState` transitions) survive restoration.
+When a multi-schema rollback or non-revertible step panics, the worker discards
+its partial writes and keeps retrying from the persisted state even past the DDL
+error limit, so pending rollback cleanup and irreversible roll-forward work are
+never abandoned with residual non-public metadata.
 
 `ALTER SCHEMA ... READ ONLY` retains its schema state after a failed step.
 The rollback handler uses `StatePendingReadOnly` to distinguish a job that
@@ -109,7 +120,14 @@ Affinity groups follow two rules:
   transaction that records the cancellation. For truncate jobs, cleanup reads
   the arguments from before the job-row update so it can find the replacement
   IDs even if encoding wrote finished arguments. The history entry still uses
-  the encoded job arguments. For partition truncation, cleanup preserves groups
+  the encoded job arguments when they fit; if recording a cancelled job in
+  history still hits `kv.ErrEntryTooLarge` after cleanup has run,
+  `AddHistoryDDLJob` compacts or clears the job arguments (retaining compact
+  `NewMLogID` args for cancelled `ActionMViewRefreshOutOfPlaceCutover` jobs so
+  deferred placement GC can still clean up the replacement log, while
+  `GetRenameTableArgs` rejects null V2 args so `ADMIN SHOW DDL JOBS` and
+  `INFORMATION_SCHEMA.DDL_JOBS` fall back to `job.TableName`) and retries so
+  cancellation stays bounded. For partition truncation, cleanup preserves groups
   for IDs already in committed definitions.
   The helper covers PD committing only part of a creation request, groups left
   by an earlier attempt, and cancellation by `ADMIN CANCEL DDL JOBS` or the
