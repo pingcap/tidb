@@ -1030,8 +1030,15 @@ func TestStepSavepointPanicAndErrEntryTooLarge(t *testing.T) {
 		require.Equal(t, "null", string(historyJob.RawArgs))
 		require.NotNil(t, historyJob.BinlogInfo)
 		require.Nil(t, historyJob.BinlogInfo.TableInfo)
-		_, argErr := model.GetRenameTableArgs(historyJob)
-		require.Error(t, argErr)
+		gotArgs, argErr := model.GetRenameTableArgs(historyJob)
+		if historyJob.Version == model.JobVersion2 {
+			require.Error(t, argErr)
+			require.Nil(t, gotArgs)
+		} else {
+			require.NoError(t, argErr)
+			require.NotNil(t, gotArgs)
+			require.Empty(t, gotArgs.NewTableName.L)
+		}
 
 		histRows := tk.MustQuery(fmt.Sprintf("SELECT job_meta FROM mysql.tidb_ddl_history WHERE job_id = %d", jobID.Load())).Rows()
 		require.Len(t, histRows, 1)
