@@ -217,6 +217,21 @@ fn test_change_user_auth() {
     quit(wire, worker);
 }
 
+/// Go `handleResetConnection` reopens the session for `SessionVars.User`, the
+/// account that the last change of user left, not the one that logged in.
+#[test]
+fn a_reset_keeps_the_changed_user() {
+    let (mut wire, factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, ""), account("user1", NATIVE, "")]);
+    write_packet(&mut wire.client, 0, &change_user_packet("user1", &[], Some(NATIVE)));
+    assert_eq!(wire.read(1)[0], 0, "OK");
+    write_packet(&mut wire.client, 0, &[0x1f]); // COM_RESET_CONNECTION
+    assert_eq!(wire.read(1)[0], 0, "OK");
+    let users: Vec<_> =
+        factory.contexts.lock().unwrap().iter().map(|context| context.identity.username().to_owned()).collect();
+    assert_eq!(users, ["low_priv", "user1", "user1"]);
+    quit(wire, worker);
+}
+
 /// On a multi-keyspace node a change of user stays in the connection's
 /// keyspace, as its login did (multi-keyspace design §6.1): a plain name is
 /// that keyspace's prefixed account, and another keyspace's prefix is
