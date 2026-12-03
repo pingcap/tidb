@@ -153,6 +153,7 @@ mod enum_set_write_source;
 mod executor_batch_point_get_test;
 mod executor_distribute_table_test;
 mod executor_insert_test;
+mod executor_join_test_indexjoin_index_lookup_merge_join_test;
 mod executor_join_test_mergejoin_merge_join_test;
 mod executor_parallel_apply_test;
 mod executor_partition_table_test;
