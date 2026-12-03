@@ -349,6 +349,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             timeout,
             metadata: Arc::new(metadata),
             runtime,
+            response_charge: 0,
             logical_order,
             active_attempts,
             logical_index: 0,
@@ -412,6 +413,9 @@ pub struct NativeCopResponse<S: ?Sized> {
     timeout: Duration,
     metadata: Arc<tidb_kv::KvRequestMetadata>,
     runtime: CopReadTaskRuntime,
+    /// What `checkRespOOM` charged for the responses this source returned
+    /// and its consumer has not yet released.
+    response_charge: i64,
     logical_order: Vec<u64>,
     active_attempts: BTreeMap<u64, u64>,
     logical_index: usize,
@@ -1007,7 +1011,11 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
                 self.closed = true;
                 return Ok(None);
             };
-            match self.runtime.next_response(logical_task_id) {
+            let event = self.runtime.next_response(logical_task_id).map(|(event, charge)| {
+                self.response_charge += charge;
+                event
+            });
+            match event {
                 Some(ResponseChannelEvent::Result(data)) => {
                     self.check_visibility()?;
                     return Ok(Some(QueryResultSubset {
@@ -1121,6 +1129,14 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCo
         tidb_kv::Response::next(self)
     }
 
+    fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
+        self.metadata.mem_tracker.clone()
+    }
+
+    fn take_response_charge(&mut self) -> i64 {
+        std::mem::take(&mut self.response_charge)
+    }
+
     fn task_count(&self) -> usize {
         self.logical_order.len()
     }
@@ -1166,17 +1182,13 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
 
     fn start_worker(&mut self) {}
 
-    /// Go `copIterator.open`: one source per task for the worker pool, unless
-    /// one worker would take them all in order anyway.
+    /// Go `copIterator.open`: one source per task for the worker pool, even
+    /// for one worker -- each task retires on its own, which is where the
+    /// rate-limit action destroys a send token (`destroyTokenIfNeeded`).
     fn into_tasks(mut self) -> Vec<Self> {
         // Go's copIterator over no task has no worker to feed.
         if self.logical_order.is_empty() {
             return Vec::new();
-        }
-        if self.metadata.concurrency <= 1
-            && (self.metadata.request_source.internal || !self.runtime.has_small_tasks())
-        {
-            return vec![self];
         }
         self.runtime
             .take_tasks()
@@ -1195,6 +1207,7 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
                 timeout: self.timeout,
                 metadata: Arc::clone(&self.metadata),
                 runtime,
+                response_charge: 0,
                 logical_order: vec![logical_task_id],
                 active_attempts: self
                     .active_attempts
@@ -1517,6 +1530,7 @@ mod lock_hint_tests {
             timeout: Duration::from_secs(60),
             metadata: Arc::new(runtime.request_metadata().clone()),
             runtime,
+            response_charge: 0,
             logical_order,
             active_attempts,
             logical_index: 0,

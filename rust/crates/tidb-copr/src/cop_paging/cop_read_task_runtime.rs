@@ -618,10 +618,6 @@ impl CopReadTaskRuntime {
         self.tasks.iter().filter(|task| task.task.is_small()).count()
     }
 
-    pub(super) fn has_small_tasks(&self) -> bool {
-        self.tasks.iter().any(|task| task.task.is_small())
-    }
-
     /// Returns all immutable attempts in source preparation order.
     pub fn prepared_attempts(&self) -> impl Iterator<Item = &PreparedCopReadTask> {
         self.prepared.iter().map(AsRef::as_ref)
@@ -1276,7 +1272,7 @@ impl CopReadTaskRuntime {
     pub fn next_response(
         &mut self,
         logical_task_id: u64,
-    ) -> Option<ResponseChannelEvent<prost::bytes::Bytes>> {
+    ) -> Option<(ResponseChannelEvent<prost::bytes::Bytes>, i64)> {
         self.tasks
             .iter_mut()
             .find(|task| task.task.task_id == logical_task_id)

@@ -981,6 +981,16 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   author answers each row (add the call, cite or Go-name the counterpart,
   or name the structure doing it). Go `defer` -> Rust `Drop`: a port that
   names a type reaches its `drop` body.
+- [x] R5-73 (2026-12-03) copr rate-limit failpoints (ticase-4169/4170/4171,
+  testRateLimitActionMockConsumeAndAssert in copr and distsql,
+  testRateLimitActionMockWaitMax) with Go TestCoprocessorOOMAction and
+  TestCoprocessorOOMTicase. Found two mismatches: a cop response's MemSize
+  left the request tracker when its worker drained it, not when the
+  consumer took it (Go recvFromRespCh's memTrackerConsumeResp), so buffered
+  responses never counted against tidb_mem_quota_query nor woke the
+  rate-limit action; and into_tasks kept every task in one source at
+  concurrency 1, so the rate-limit action retired (and destroyed tokens)
+  once per request instead of once per task and never fell back to CANCEL.
 - [x] R5-72 (2026-12-03) beforePollDDLJob (outermost non-rollback step;
   Go TestMultiSchemaChangePollJobCount: 30 runs, 10 polls) and
   checkOwnerCheckAllVersionsWaitTime (Go TestCreateTableNoBlock). Found:

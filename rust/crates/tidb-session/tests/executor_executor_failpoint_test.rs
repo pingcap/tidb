@@ -235,3 +235,52 @@ fn test_tikv_client_read_timeout() {
     tk.must_exec("set @@tidb_replica_read='closest-replicas';");
     check_cop(explain_row(&mut tk, "explain analyze select * from t as of timestamp(@a) where b > 1", 3));
 }
+
+/// Go `TestCoprocessorOOMTicase`: `ticase-4169` charges the request's
+/// tracker twice past the quota as each coprocessor worker ends, under the
+/// LOG action; the query still answers every row and the tracker saw more
+/// than the quota. (Go keeps its `ticase-4170`/`4171` cases commented out.)
+#[test]
+fn test_coprocessor_oom_ticase() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("set @@tidb_wait_split_region_finish=1");
+    // create table for non keep-order case
+    tk.must_exec("drop table if exists t5");
+    tk.must_exec("create table t5(id int)");
+    tk.must_query("split table t5 between (0) and (10000) regions 10").check(["9 1"]);
+    // create table for keep-order case
+    tk.must_exec("drop table if exists t6");
+    tk.must_exec("create table t6(id int, index(id))");
+    tk.must_query("split table t6 between (0) and (10000) regions 10").check(["10 1"]);
+    tk.must_query("split table t6 INDEX id between (0) and (10000) regions 10;").check(["10 1"]);
+    let count = 10;
+    for i in 0..count {
+        tk.must_exec(&format!("insert into t5 (id) values ({i})"));
+        tk.must_exec(&format!("insert into t6 (id) values ({i})"));
+    }
+    tk.must_exec("SET GLOBAL tidb_mem_oom_action='LOG'");
+    let testcases = [("keep Order", "select id from t6 order by id"), ("non keep Order", "select id from t5")];
+    let expect: Vec<String> = (0..count).map(|i| i.to_string()).collect();
+    let mock = tidb_copr::cop_paging::MOCK_RESPONSE_SIZE_FOR_TEST;
+    let f = |tk: &TestKit| {
+        for (name, sql) in testcases {
+            // larger than one copResponse, smaller than 2 copResponse
+            let quota = 2 * mock - 100;
+            let mut se = tk.new_tk();
+            se.must_exec("use test");
+            se.must_exec(&format!("set @@tidb_mem_quota_query={quota};"));
+            se.must_query(sql).sort().check(&expect);
+            // assert oom action worked by max consumed > memory quota
+            let (memory, _) = se.session().stmt_ctx_trackers().expect("the statement's trackers");
+            assert!(memory.max_consumed() > quota, "{name}: {} <= {quota}", memory.max_consumed());
+        }
+    };
+
+    // ticase-4169, trigger oom action twice after workers consuming all the data
+    {
+        let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/ticase-4169", "return(true)");
+        f(&tk);
+    }
+    tk.must_exec("SET GLOBAL tidb_mem_oom_action = DEFAULT");
+}

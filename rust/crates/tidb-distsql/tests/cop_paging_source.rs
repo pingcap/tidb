@@ -304,7 +304,7 @@ fn successful_page_updates_ema_grows_size_and_feeds_response_channel() {
     assert_eq!(outcome.remaining_ranges[0].start_key, b"b");
     assert_eq!(state.predicted_read_bytes(), 1_000_000);
     assert_eq!(
-        state.next_response(),
+        state.next_response().map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(
             b"select-response".to_vec().into()
         ))
@@ -395,15 +395,15 @@ fn bounded_multi_page_channel_drains_then_emits_terminal_closed() {
         .unwrap();
 
     assert_eq!(
-        state.next_response(),
+        state.next_response().map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"page-1".to_vec().into()))
     );
     assert_eq!(
-        state.next_response(),
+        state.next_response().map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"page-2".to_vec().into()))
     );
-    assert_eq!(state.next_response(), Some(ResponseChannelEvent::Closed));
-    assert_eq!(state.next_response(), None);
+    assert_eq!(state.next_response().map(|(event, _)| event), Some(ResponseChannelEvent::Closed));
+    assert_eq!(state.next_response().map(|(event, _)| event), None);
 }
 
 #[test]
@@ -438,7 +438,7 @@ fn bounded_channel_applies_backpressure_before_continuation_mutation() {
         Err(CopPagingError::Backpressure { capacity: 1 })
     );
     assert_eq!(
-        state.next_response(),
+        state.next_response().map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"page-1".to_vec().into()))
     );
     let accepted = state
@@ -446,7 +446,7 @@ fn bounded_channel_applies_backpressure_before_continuation_mutation() {
         .unwrap();
     assert_eq!(accepted.remaining_ranges[0].start_key, b"t");
     assert_eq!(
-        state.next_response(),
+        state.next_response().map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"page-2".to_vec().into()))
     );
 }

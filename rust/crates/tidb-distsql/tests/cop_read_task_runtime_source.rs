@@ -130,10 +130,10 @@ fn checked_tasks_share_ema_and_publish_only_to_their_ordered_channels() {
     assert_eq!(runtime.predicted_read_bytes(), 4096);
     assert_eq!(runtime.task_predicted_read_bytes(2), Some(4096));
     assert_eq!(
-        runtime.next_response(1),
+        runtime.next_response(1).map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"region-1".to_vec().into()))
     );
-    assert_eq!(runtime.next_response(2), None);
+    assert_eq!(runtime.next_response(2).map(|(event, _)| event), None);
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn cache_is_prepared_per_attempt_restored_before_paging_and_rebuilt_for_continua
     assert_eq!(continued.request().paging_size, 4);
     assert_ne!(continued.cache_key().unwrap(), initial_key);
     assert_eq!(
-        runtime.next_response(1),
+        runtime.next_response(1).map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"cached-page".to_vec().into()))
     );
 
@@ -252,7 +252,7 @@ fn cache_is_prepared_per_attempt_restored_before_paging_and_rebuilt_for_continua
     assert_eq!(replay_continued.request().ranges.to_ranges(), [range("m", "z")]);
     assert_ne!(replay_continued.cache_key().unwrap(), replay_initial_key);
     assert_eq!(
-        replay.next_response(1),
+        replay.next_response(1).map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"cached-page".to_vec().into()))
     );
 }
@@ -401,7 +401,7 @@ fn embedded_response_errors_precede_cache_ema_paging_and_attempt_mutation() {
         assert_eq!(runtime.in_flight_attempt_ids(), [1]);
         assert_eq!(runtime.predicted_read_bytes(), 0);
         assert!(runtime.cache().unwrap().get(&cache_key).is_none());
-        assert_eq!(runtime.next_response(1), None);
+        assert_eq!(runtime.next_response(1).map(|(event, _)| event), None);
         assert_eq!(runtime.prepared_attempts().count(), 1);
     }
 }
@@ -514,7 +514,7 @@ fn region_error_attempt_is_consumed_once_without_success_state_mutation() {
     assert!(runtime.in_flight_attempt_ids().is_empty());
     assert_eq!(runtime.predicted_read_bytes(), 0);
     assert!(runtime.cache().unwrap().get(&cache_key).is_none());
-    assert_eq!(runtime.next_response(1), None);
+    assert_eq!(runtime.next_response(1).map(|(event, _)| event), None);
     assert_eq!(
         runtime.consume_region_error(1).unwrap_err().kind(),
         "duplicate_response"
@@ -551,8 +551,8 @@ fn transport_failure_rebinds_only_response_ownership_without_success_state_mutat
     assert_eq!(runtime.prepared_attempt(2).unwrap(), &future);
     assert_eq!(runtime.predicted_read_bytes(), 0);
     assert!(runtime.cache().unwrap().get(&failed_cache_key).is_none());
-    assert_eq!(runtime.next_response(1), None);
-    assert_eq!(runtime.next_response(2), None);
+    assert_eq!(runtime.next_response(1).map(|(event, _)| event), None);
+    assert_eq!(runtime.next_response(2).map(|(event, _)| event), None);
     assert_eq!(
         runtime.consume_failed_attempt(1).unwrap_err().kind(),
         "duplicate_response"
@@ -631,7 +631,7 @@ fn rebuild_splits_only_failed_task_and_preserves_prior_page_and_future_attempt()
     );
     assert_eq!(runtime.predicted_read_bytes(), 4096);
     assert_eq!(
-        runtime.next_response(1),
+        runtime.next_response(1).map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"prior-page".to_vec().into()))
     );
     runtime
@@ -643,7 +643,7 @@ fn rebuild_splits_only_failed_task_and_preserves_prior_page_and_future_attempt()
         )
         .unwrap();
     assert_eq!(
-        runtime.next_response(2),
+        runtime.next_response(2).map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"future-task".to_vec().into()))
     );
 }
@@ -699,7 +699,7 @@ fn backpressure_rejects_before_cache_or_paging_mutation() {
     assert!(runtime.in_flight_attempt_ids().contains(&attempt_id));
 
     assert!(matches!(
-        runtime.next_response(1),
+        runtime.next_response(1).map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(_))
     ));
     let accepted = runtime

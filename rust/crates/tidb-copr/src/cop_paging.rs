@@ -459,30 +459,38 @@ impl CopPagingState {
 
     /// Go `copIteratorWorker.checkRespOOM`: a fetched response is charged
     /// while it waits for the consumer.
-    fn check_resp_oom(&mut self, consumed: i64) {
+    fn check_resp_oom(&mut self, mut consumed: i64) {
         if let Some(tracker) = &self.mem_tracker {
+            // Go: every response but `finCopResp` (which this queue never
+            // holds) counts as `MockResponseSizeForTest`; the release when it
+            // is taken (`memTrackerConsumeResp`) gives back what was charged.
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/testRateLimitActionMockConsumeAndAssert")
+                .is_some_and(|val| val.bool())
+            {
+                consumed = MOCK_RESPONSE_SIZE_FOR_TEST;
+            }
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ConsumeRandomPanic");
             let _ = tracker.consume(consumed);
         }
         self.charged.push_back(consumed);
     }
 
-    /// Drains the next accepted response or terminal lifecycle event. A
-    /// response leaves the tracker as it is taken (Go `copIterator.Next`'s
-    /// `memTrackerConsumeResp`).
-    pub fn next_response(&mut self) -> Option<ResponseChannelEvent<prost::bytes::Bytes>> {
-        let event = self.responses.next_event();
-        if matches!(
-            event.as_ref(),
-            Some(ResponseChannelEvent::Result(_) | ResponseChannelEvent::ResultWithRuntime { .. })
+    /// Drains the next accepted response or terminal lifecycle event, with
+    /// what `check_resp_oom` charged for a response. The charge stays on the
+    /// tracker until the iterator's consumer takes the response (Go
+    /// `copIterator.recvFromRespCh`'s `memTrackerConsumeResp`).
+    pub fn next_response(&mut self) -> Option<(ResponseChannelEvent<prost::bytes::Bytes>, i64)> {
+        let event = self.responses.next_event()?;
+        let charge = if matches!(
+            &event,
+            ResponseChannelEvent::Result(_) | ResponseChannelEvent::ResultWithRuntime { .. }
         ) {
             self.queued_responses -= 1;
-            let consumed = self.charged.pop_front().unwrap_or(0);
-            if let Some(tracker) = &self.mem_tracker {
-                let _ = tracker.consume(-consumed);
-            }
-        }
-        event
+            self.charged.pop_front().unwrap_or(0)
+        } else {
+            0
+        };
+        Some((event, charge))
     }
 
     /// Returns the current EMA prediction.
@@ -548,6 +556,9 @@ impl BatchBucketVersionUpdate {
     }
 }
 
+/// Go `MockResponseSizeForTest`: the size tests charge for one response.
+pub const MOCK_RESPONSE_SIZE_FOR_TEST: i64 = 100 * 1024 * 1024;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,9 +592,10 @@ mod tests {
         );
     }
 
-    /// Go `checkRespOOM` / `memTrackerConsumeResp`: a response holds its
-    /// `MemSize` on the request's tracker from its arrival until the
-    /// consumer takes it.
+    /// Go `checkRespOOM`: a response holds its `MemSize` on the request's
+    /// tracker from its arrival; draining it from the task hands the charge
+    /// on, still held, for the iterator's consumer to release
+    /// (`memTrackerConsumeResp`).
     #[test]
     fn a_queued_response_holds_its_mem_size_until_taken() {
         let tracker = tidb_memory::Tracker::new(1, -1);
@@ -613,8 +625,10 @@ mod tests {
         // The task's start key (4), `sizeofExecDetails` and the protobuf.
         let mem_size = 4 + 160 + prost::Message::encoded_len(&response) as i64;
         assert_eq!(tracker.bytes_consumed(), mem_size);
-        assert!(matches!(paging.next_response(), Some(ResponseChannelEvent::ResultWithRuntime { .. })));
-        assert_eq!(tracker.bytes_consumed(), 0);
+        let (event, charge) = paging.next_response().expect("the queued response");
+        assert!(matches!(event, ResponseChannelEvent::ResultWithRuntime { .. }));
+        assert_eq!(charge, mem_size);
+        assert_eq!(tracker.bytes_consumed(), mem_size, "still held until the consumer takes it");
         assert_eq!(tracker.max_consumed(), mem_size);
     }
 }

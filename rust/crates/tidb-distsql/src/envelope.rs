@@ -240,6 +240,13 @@ pub(crate) fn build_dag_concurrency(
     default_concurrency: u64,
 ) -> u64 {
     if single_scan && keep_order && current == default_concurrency {
+        // When the concurrency is too small, Go's TestCoprocessorOOMAction
+        // can't trigger the OOM condition.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/distsql/testRateLimitActionMockConsumeAndAssert")
+            .is_some_and(|val| val.bool())
+        {
+            return current;
+        }
         2
     } else {
         current
