@@ -49,7 +49,11 @@ go_test(
     data = glob(["**"]),
     embed = [":config"],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 39,
+=======
+    shard_count = 42,
+>>>>>>> 3a30ff20633 (gcworker: add an operator-controlled GC freeze (#73196))
     deps = [
         "//pkg/config/deploymode",
         "//pkg/config/diagnosticmode",
