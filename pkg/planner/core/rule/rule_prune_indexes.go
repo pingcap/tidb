@@ -532,11 +532,10 @@ func scoreIndexPath(
 
 	// A partial index can still filter out SQL NULLs when its useful key
 	// prefix is identical to the clustered handle. Count that predicate
-	// separately from the key columns used to build ranges.
+	// separately and keep only physical key columns in the coverage signature.
 	if path.Index != nil && path.Index.HasCondition() {
-		if col := ds.MatchedJSONNotNullIndexColumn(path.Index); col != nil {
+		if col := ds.MatchedNotNullNonKeyColumn(path.Index); col != nil && !slices.Contains(score.coveredColumnIDs, col.ID) {
 			score.interestingCount++
-			score.coveredColumnIDs = append(score.coveredColumnIDs, col.ID)
 			score.coversNonDiscounted = true
 		}
 	}

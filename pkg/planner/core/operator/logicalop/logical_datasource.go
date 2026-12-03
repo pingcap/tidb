@@ -71,7 +71,8 @@ type DataSource struct {
 	TableAsName *ast.CIStr `hash64-equals:"true"`
 	// IndexMergeHints are the hint for indexmerge.
 	IndexMergeHints []h.HintedIndex
-	// PushedDownConds are the conditions that will be pushed down to coprocessor.
+	// PushedDownConds are filters handled by the access path. Physical planning
+	// keeps filters unsupported by the selected store in the root task.
 	PushedDownConds []expression.Expression `hash64-equals:"true"`
 	// TiFlashLMFilterColumnIDs are columns forced as TiFlash late-materialization filter columns by hints.
 	TiFlashLMFilterColumnIDs []int64 `hash64-equals:"true"`
@@ -195,6 +196,19 @@ func (ds *DataSource) PredicatePushDown(predicates []expression.Expression) ([]e
 		return nil, dual, nil
 	}
 	ds.PushedDownConds, predicates = expression.PushDownExprs(util.GetPushDownCtx(ds.SCtx()), predicates, kv.UnSpecified)
+	// Some column types (e.g. SET) cannot be sent to a coprocessor. Keep an
+	// exact partial-index predicate with the access paths so an index reader
+	// can discharge it. Other scans still evaluate it as a residual filter.
+	for _, path := range ds.PossibleAccessPaths {
+		if len(predicates) == 0 {
+			break
+		}
+		cond := ds.matchNotNullIndexFilter(path.Index, predicates)
+		if cond != nil {
+			ds.PushedDownConds = append(ds.PushedDownConds, cond)
+			predicates = slices.DeleteFunc(predicates, func(filter expression.Expression) bool { return cond.Equals(filter) })
+		}
+	}
 	return predicates, ds, nil
 }
 
@@ -885,30 +899,27 @@ func (ds *DataSource) partialIndexConds(index *model.IndexInfo) []expression.Exp
 	return expression.SplitCNFItems(expr)
 }
 
-// jsonNotNullColumn extracts the JSON column from a bound partial index definition
-// WHERE j IS NOT NULL. ISNULL implicitly casts its JSON argument to a string.
-// Callers matching a query filter must compare the whole predicate, including that cast.
-func jsonNotNullColumn(predicate expression.Expression) *expression.Column {
-	for _, name := range []string{ast.UnaryNot, ast.IsNull, ast.Cast} {
+// notNullIndexColumn extracts the column from a bound WHERE col IS NOT NULL
+// index predicate. ISNULL may insert a cast when binding a bare column (e.g. JSON).
+// Match the entire bound predicate, including that cast, against query filters.
+func notNullIndexColumn(predicate expression.Expression) *expression.Column {
+	for _, name := range []string{ast.UnaryNot, ast.IsNull} {
 		fn, ok := predicate.(*expression.ScalarFunction)
 		if !ok || fn.FuncName.L != name || len(fn.GetArgs()) != 1 {
 			return nil
 		}
-		if name == ast.Cast && fn.RetType.EvalType() != types.ETString {
-			return nil
-		}
 		predicate = fn.GetArgs()[0]
 	}
-	col, ok := predicate.(*expression.Column)
-	if !ok || col.RetType.GetType() != mysql.TypeJSON {
-		return nil
+	if cast, ok := predicate.(*expression.ScalarFunction); ok && cast.FuncName.L == ast.Cast && len(cast.GetArgs()) == 1 {
+		predicate = cast.GetArgs()[0]
 	}
+	col, _ := predicate.(*expression.Column)
 	return col
 }
 
-func (ds *DataSource) matchedJSONNotNullPredicate(indexConds []expression.Expression) expression.Expression {
-	if len(indexConds) == 1 && jsonNotNullColumn(indexConds[0]) != nil {
-		for _, cond := range ds.PushedDownConds {
+func matchedNotNullPredicate(indexConds, filters []expression.Expression) expression.Expression {
+	if len(indexConds) == 1 && notNullIndexColumn(indexConds[0]) != nil {
+		for _, cond := range filters {
 			if indexConds[0].Equals(cond) {
 				return cond
 			}
@@ -917,24 +928,37 @@ func (ds *DataSource) matchedJSONNotNullPredicate(indexConds []expression.Expres
 	return nil
 }
 
-// MatchedJSONNotNullIndexColumn identifies a query filter provided by index
-// membership itself, even before the final column pruning determines the reader's output.
-func (ds *DataSource) MatchedJSONNotNullIndexColumn(index *model.IndexInfo) *expression.Column {
-	if !index.HasCondition() || len(index.AffectColumn) != 1 {
+// Only bind the index definition if a filter tests its predicate column for NULL.
+func (ds *DataSource) matchNotNullIndexFilter(index *model.IndexInfo, filters []expression.Expression) expression.Expression {
+	if index == nil || !index.HasCondition() || len(index.AffectColumn) != 1 {
 		return nil
 	}
 	offset := index.AffectColumn[0].Offset
-	if offset < 0 || offset >= len(ds.TableInfo.Columns) || ds.TableInfo.Columns[offset].GetType() != mysql.TypeJSON {
+	if offset < 0 || offset >= len(ds.TableInfo.Columns) {
 		return nil
 	}
-	return jsonNotNullColumn(ds.matchedJSONNotNullPredicate(ds.partialIndexConds(index)))
+	for _, filter := range filters {
+		if col := notNullIndexColumn(filter); col != nil && col.ID == ds.TableInfo.Columns[offset].ID {
+			return matchedNotNullPredicate(ds.partialIndexConds(index), filters)
+		}
+	}
+	return nil
 }
 
-// JSONNotNullIndexSchema returns the ordinary index reader's output when the
-// only unavailable column is used exclusively by the index's JSON IS NOT NULL
+// MatchedNotNullNonKeyColumn identifies an additional filter column covered by
+// index membership during index pruning, before the reader's output is known.
+func (ds *DataSource) MatchedNotNullNonKeyColumn(index *model.IndexInfo) *expression.Column {
+	if len(index.AffectColumn) != 1 || index.FindColumnByName(index.AffectColumn[0].Name.L) != nil {
+		return nil
+	}
+	return notNullIndexColumn(ds.matchNotNullIndexFilter(index, ds.PushedDownConds))
+}
+
+// NotNullIndexSchema returns the ordinary index reader's output when the
+// only unavailable column is used exclusively by the index's IS NOT NULL
 // predicate. A nil result keeps the original lookup path.
-func (ds *DataSource) JSONNotNullIndexSchema(path *util.AccessPath) *expression.Schema {
-	predicate := path.JSONNotNullPredicate
+func (ds *DataSource) NotNullIndexSchema(path *util.AccessPath) *expression.Schema {
+	predicate := path.NotNullPredicate
 	if predicate == nil || ds.ColsRequiringFullLen == nil || len(path.TableFilters) != 1 || !predicate.Equals(path.TableFilters[0]) {
 		return nil
 	}
@@ -942,7 +966,7 @@ func (ds *DataSource) JSONNotNullIndexSchema(path *util.AccessPath) *expression.
 	if path.Index.Unique && path.OnlyPointRange(ds.SCtx().GetSessionVars().StmtCtx.TypeCtx()) {
 		return nil
 	}
-	col := jsonNotNullColumn(predicate)
+	col := notNullIndexColumn(predicate)
 	schema := ds.Schema()
 	pos := schema.ColumnIndex(col)
 	if pos < 0 || expression.NewSchema(ds.ColsRequiringFullLen...).Contains(col) {
@@ -987,14 +1011,14 @@ func (ds *DataSource) CheckPartialIndexes() {
 			removedPaths[path.Index.ID] = struct{}{}
 			continue
 		}
-		path.JSONNotNullPredicate = ds.matchedJSONNotNullPredicate(cnfExprs)
+		path.NotNullPredicate = matchedNotNullPredicate(cnfExprs, ds.PushedDownConds)
 		if path.Forced {
 			partialIndexUsedHint = true
 		}
 		// A special handler for plan cache.
 		// We only do it for single IS NOT NULL constraint now.
 		if ds.SCtx().GetSessionVars().StmtCtx.UseCache() {
-			if path.JSONNotNullPredicate == nil && !partidx.AlwaysMeetConstraints(ds.SCtx(), cnfExprs, ds.PushedDownConds) {
+			if path.NotNullPredicate == nil && !partidx.AlwaysMeetConstraints(ds.SCtx(), cnfExprs, ds.PushedDownConds) {
 				path.NoncacheableReason = "IndexScan of partial index is uncacheable"
 			}
 		}

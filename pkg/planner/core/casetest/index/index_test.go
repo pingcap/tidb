@@ -958,6 +958,56 @@ primary key(a,b,id,c) clustered, key idx_j(a,b,c,id) where j is not null)`)
 		tk.MustQuery(fmt.Sprintf("explain for connection %d", process.ID)).CheckContain("IndexReader")
 		tk.MustQuery("select 1 from t force index(idx_j) where j is not null limit 1").Check(testkit.Rows("1"))
 
+		for _, tc := range []struct{ typ, value string }{
+			{"int", "0"}, {"decimal(8,2)", "1.25"}, {"double", "2.5"},
+			{"varchar(16)", "''"}, {"blob", "x'00'"}, {"bit(4)", "b'0000'"},
+			{"enum('x','y')", "'x'"}, {"set('x','y')", "''"},
+			{"date", "'2025-01-01'"}, {"timestamp", "'2025-01-01 01:02:03'"},
+			{"time", "'00:00:00'"}, {"vector(2)", "'[1,2]'"},
+		} {
+			tk.MustExec("drop table if exists typed")
+			tk.MustExec("create table typed(a int, v " + tc.typ + ", key ix(a) where v is not null)")
+			tk.MustExec("insert into typed values (1,null),(2," + tc.value + ")")
+			from := " from typed force index(ix) where v is not null"
+			checkPlan("select a"+from, "IndexReader")
+			tk.MustQuery("select a" + from).Check(testkit.Rows("2"))
+			checkPlan("select v"+from, "IndexLookUp")
+			tk.MustQuery("select count(v)" + from).Check(testkit.Rows("1"))
+			tk.MustQuery("select a from typed where v is not null order by a limit 1").Check(testkit.Rows("2"))
+		}
+		tk.MustExec("drop table typed")
+		// A root-only SET filter still applies when an ordinary unique index wins.
+		tk.MustExec("create table typed(a int, b int, v set('x'), unique key ub(b), key ix(a) where v is not null)")
+		tk.MustExec("insert into typed values (1,10,null),(2,20,'x')")
+		lookup := "select a from typed where b in (10,20) and v is not null"
+		checkPlan(lookup, "Batch_Point_Get")
+		tk.MustQuery(lookup).Check(testkit.Rows("2"))
+		tk.MustExec("drop table typed")
+		tk.MustExec("create table typed(a int, v varchar(16), key ix(a) where v is not null)")
+		tk.MustExec("insert into typed values (1,'invalid'),(2,'2025-01-01'),(3,null)")
+		withCast := "select a from typed force index(ix) where v is not null and cast(v as date) is not null"
+		checkPlan(withCast, "IndexLookUp")
+		tk.MustQuery(withCast).Check(testkit.Rows("2"))
+
+		// The predicate column v gives ix a filtering benefit. Treating it as a
+		// key column would let broad dominate ix before broad's predicate is checked.
+		tk.MustExec("create table competing(a int, v int, key ix(a) where v is not null, key broad(a,v) where a>1000)")
+		tk.MustExec("set tidb_opt_index_prune_threshold=1")
+		checkPlan("select a from competing where a between 1 and 100 and v is not null", "index:ix(a)")
+		tk.MustExec("set tidb_opt_index_prune_threshold=default")
+
+		// The sampled region starts with the NULL row. Its partial index must
+		// not discharge the SET filter on behalf of the table sample.
+		tk.MustExec("create table sampled(a int, v set('x'), payload int, key ix(a) where v is not null)")
+		tk.MustExec("insert into sampled values(1,null,42)")
+		tk.MustExec("create table u(id int)")
+		tk.MustExec("insert into u values(1)")
+		for _, hint := range []string{"", " force index(ix)"} {
+			from := " from sampled" + hint + " tablesample regions() cross join u"
+			tk.MustQuery("select sampled.*" + from).Check(testkit.Rows("1 <nil> 42"))
+			tk.MustQuery("select sampled.*" + from + " where sampled.v is not null").Check(testkit.Rows())
+		}
+
 		// Limit uses the first of two equally wide columns as its placeholder.
 		tk.MustExec("create table l(j json, k longblob, key ix(k(8)) where j is not null)")
 		tk.MustExec("insert into l values ('{}', null), (null, null), ('null', 'a')")
