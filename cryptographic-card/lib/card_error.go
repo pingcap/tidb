@@ -19,6 +19,10 @@ import (
 	"fmt"
 )
 
+// SM4BlockSize is the block size of SM4 in bytes. It is defined here so every
+// build, supported or not, can reason about block aligned card calls.
+const SM4BlockSize = 16
+
 // Card error encoding. The low 11 bits carry the vendor error code defined in
 // fm_def.h; the upper bits carry per-call context.
 const (

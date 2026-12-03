@@ -11,7 +11,6 @@ import (
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/terror"
-	"github.com/pingcap/tidb/pkg/util/logintegrity"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -233,8 +232,8 @@ func (m *LogManager) Close() {
 	m.Lock()
 	defer m.Unlock()
 	if logger := m.logger(); logger != nil {
-		if err := logger.checkpointWithReason(logintegrity.ReasonClose); err != nil {
-			logutil.BgLogger().Error("Fail to checkpoint audit log integrity on close", zap.Error(err))
+		if err := logger.Close(); err != nil {
+			logutil.BgLogger().Error("Fail to close audit log", zap.Error(err))
 		}
 	}
 	m.ctx = nil
@@ -455,7 +454,7 @@ func (m *LogManager) refreshLoggerRef() error {
 		if cfg := m.loggerCfg; cfg.Enabled && cfg.FileMaxLifetime > 0 {
 			newLogger.loopCheckLogMaxLifetime(time.Duration(m.loggerCfg.FileMaxLifetime) * time.Second)
 		}
-		if cfg := m.loggerCfg; cfg.Enabled && cfg.IntegrityCheckpointIntervalSec > 0 && newLogger.checkpoint != nil {
+		if cfg := m.loggerCfg; cfg.Enabled && cfg.IntegrityCheckpointIntervalSec > 0 && newLogger.writers.checkpoint != nil {
 			newLogger.loopCheckpoint(time.Duration(cfg.IntegrityCheckpointIntervalSec) * time.Second)
 		}
 		if oldLogger != nil && oldLogger.cfg.Enabled && oldLogger.cancel != nil {

@@ -27,6 +27,9 @@ func TestSMCryptoConfig(t *testing.T) {
 	require.Empty(t, cfg.Security.SMCrypto.Backend)
 	require.True(t, cfg.Security.SMCrypto.AutoCreate)
 	require.Equal(t, DefaultSMCryptoHMACSM3KeyIndex, cfg.Security.SMCrypto.FisecCryptoCard.HMACSM3KeyIndex)
+	require.Equal(t, DefaultSMCryptoAuditLogKeyIndex, cfg.Security.SMCrypto.FisecCryptoCard.AuditLogKeyIndex)
+	require.False(t, cfg.Security.SMCrypto.AuditLogEncrypted)
+	require.False(t, cfg.Security.SMCrypto.IsAuditLogEncrypted())
 	require.NoError(t, cfg.Valid())
 	metadata, err := toml.Decode(`
 [security.sm-crypto]
@@ -36,6 +39,7 @@ auto-create = false
 sdf-library-path = "/missing/libsgd.so"
 cpc-library-path = "/missing/libfmpcie7api.so"
 hmac-sm3-key-index = 6001
+audit-log-key-index = 6002
 [security.sm-crypto.ukey-auth]
 enabled = true
 library-path = "/missing/libUSBKEYapi.so"
@@ -48,10 +52,19 @@ sm2-ca-cert = "/missing/ukey-ca.crt"
 	require.Equal(t, "/missing/libsgd.so", cfg.Security.SMCrypto.FisecCryptoCard.SDFLibraryPath)
 	require.Equal(t, "/missing/libfmpcie7api.so", cfg.Security.SMCrypto.FisecCryptoCard.CPCLibraryPath)
 	require.Equal(t, uint32(6001), cfg.Security.SMCrypto.FisecCryptoCard.HMACSM3KeyIndex)
+	require.Equal(t, uint32(6002), cfg.Security.SMCrypto.FisecCryptoCard.AuditLogKeyIndex)
 	require.False(t, cfg.Security.SMCrypto.AutoCreate)
 	require.True(t, cfg.Security.SMCrypto.UKeyAuth.Enabled)
 	require.Equal(t, "/missing/libUSBKEYapi.so", cfg.Security.SMCrypto.UKeyAuth.LibraryPath)
 	require.Equal(t, "/missing/ukey-ca.crt", cfg.Security.SMCrypto.UKeyAuth.CACertPath)
+	// Audit log encryption is only available with the crypto card, so enabling
+	// it with another backend is rejected instead of silently writing plaintext.
+	cfg.Security.SMCrypto.AuditLogEncrypted = true
+	require.True(t, cfg.Security.SMCrypto.IsAuditLogEncrypted())
+	cfg.Security.SMCrypto.Backend = SMCryptoBackendSoftware
+	require.False(t, cfg.Security.SMCrypto.IsAuditLogEncrypted())
+	require.ErrorContains(t, cfg.Valid(), "security.sm-crypto.audit-log-encrypted requires security.sm-crypto.backend")
+	cfg.Security.SMCrypto.AuditLogEncrypted = false
 	// Validation must not check library or CA file existence.
 	require.NoError(t, cfg.Valid())
 	cfg.Security.SMCrypto.Backend = SMCryptoBackendSoftware

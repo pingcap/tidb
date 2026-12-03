@@ -15,7 +15,9 @@
 package executor
 
 import (
+	"bufio"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,9 +25,12 @@ import (
 	"time"
 
 	"github.com/pingcap/log"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/util/logcrypt"
 	"github.com/pingcap/tidb/pkg/util/logintegrity"
 	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -276,5 +281,56 @@ func TestAuditLogSealWindow(t *testing.T) {
 	}
 	if strings.Contains(active, "estimated rotated name") {
 		t.Errorf("active window %q should not guess a rotated name", active)
+	}
+}
+
+func TestAuditLogEncryptedFileErrors(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(cfg *config.Config) { cfg.Security.SMCrypto.Backend = config.SMCryptoBackendSoftware })
+	for _, tt := range []struct {
+		name string
+		data []byte
+		err  string
+	}{
+		{"truncated_header", []byte(logcrypt.Magic), "read header"},
+		{"unavailable_key", append([]byte(logcrypt.Magic), make([]byte, 2*logcrypt.BlockSize)...), "requires"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "audit.log")
+			require.NoError(t, os.WriteFile(path, tt.data, 0o600))
+			e := &auditLogRetriever{checker: &auditLogChecker{}}
+			files, err := e.getAllFiles(t.Context(), mock.NewContext(), path)
+			require.ErrorContains(t, err, tt.err)
+			require.Empty(t, files)
+		})
+	}
+}
+
+func TestAuditLogReaderSwitchError(t *testing.T) {
+	for _, desc := range []bool{false, true} {
+		t.Run(fmt.Sprint(desc), func(t *testing.T) {
+			first, err := os.CreateTemp(t.TempDir(), "audit")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, first.Close()) })
+			_, err = first.WriteString("first line\n")
+			require.NoError(t, err)
+			broken, err := os.CreateTemp(t.TempDir(), "audit")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, broken.Close()) })
+			_, err = broken.WriteString(logcrypt.Magic)
+			require.NoError(t, err)
+			e := &auditLogRetriever{files: []logFile{
+				{file: first, path: first.Name()},
+				{file: broken, path: broken.Name(), encrypted: true},
+			}}
+			reader, err := e.getNextReader()
+			require.NoError(t, err)
+			read := e.getBatchLog
+			if desc {
+				read = e.getBatchLogForReversedScan
+			}
+			_, err = read(t.Context(), bufio.NewReader(reader), &offset{}, 10)
+			require.ErrorContains(t, err, "read header")
+		})
 	}
 }

@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/hack"
+	"github.com/pingcap/tidb/pkg/util/logcrypt"
 	"github.com/pingcap/tidb/pkg/util/logintegrity"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
@@ -264,21 +265,23 @@ func (e *auditLogRetriever) getPreviousReader() (*bufio.Reader, error) {
 		return nil, nil
 	}
 	file := e.files[fileIdx]
-	_, err := file.file.Seek(0, io.SeekStart)
+	reader, err := e.newFileReader(file.path, file.file, file.compressed, file.encrypted)
 	if err != nil {
 		return nil, err
 	}
-	var reader *bufio.Reader
-	if !file.compressed {
-		reader = bufio.NewReader(file.file)
-	} else {
-		gr, err := gzip.NewReader(file.file)
-		if err != nil {
-			return nil, err
-		}
-		reader = bufio.NewReader(gr)
+	return bufio.NewReader(reader), nil
+}
+
+// reportReaderError hands err to the consumer of the task list, so a file that
+// cannot be read fails the query instead of ending the scan silently.
+func (e *auditLogRetriever) reportReaderError(ctx context.Context, err error) {
+	t := auditLogTask{}
+	t.resultCh = make(chan parsedAuditLog, 1)
+	select {
+	case <-ctx.Done():
+	case e.taskList <- t:
+		e.sendParsedAuditLogCh(t, parsedAuditLog{nil, err})
 	}
-	return reader, nil
 }
 
 func (e *auditLogRetriever) getNextReader() (*bufio.Reader, error) {
@@ -286,22 +289,47 @@ func (e *auditLogRetriever) getNextReader() (*bufio.Reader, error) {
 	if file == nil {
 		return nil, nil
 	}
-	var reader *bufio.Reader
-	if !file.compressed {
-		reader = bufio.NewReader(file.file)
-	} else {
-		gr, err := gzip.NewReader(file.file)
+	reader, err := e.newFileReader(file.path, file.file, file.compressed, file.encrypted)
+	if err != nil {
+		return nil, err
+	}
+	return bufio.NewReader(reader), nil
+}
+
+// newFileReader reads plaintext lines from the start of a log file.
+func (*auditLogRetriever) newFileReader(path string, file *os.File, compressed, encrypted bool) (io.Reader, error) {
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	var reader io.Reader = file
+	if encrypted {
+		decrypted, err := logcrypt.NewReader(reader, config.GetGlobalConfig().Security.SMCrypto.FisecCryptoCard.AuditLogKeyIndex)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt audit log file %s: %w", path, err)
+		}
+		reader = decrypted
+	}
+	if compressed {
+		gr, err := gzip.NewReader(reader)
 		if err != nil {
 			return nil, err
 		}
-		reader = bufio.NewReader(gr)
+		reader = gr
 	}
 	return reader, nil
 }
 
 func (e *auditLogRetriever) parseDataForAuditLog(ctx context.Context, sctx sessionctx.Context) {
 	defer e.wg.Done()
-	reader, _ := e.getNextReader()
+	reader, err := e.getNextReader()
+	if err != nil {
+		// A file that cannot be opened, for example an encrypted one whose
+		// header is damaged or whose crypto card key is unavailable, must fail
+		// the query: returning no rows would look like an empty audit log.
+		e.reportReaderError(ctx, err)
+		close(e.taskList)
+		return
+	}
 	if reader == nil {
 		close(e.taskList)
 		return
@@ -392,18 +420,23 @@ func (e *auditLogRetriever) getBatchLog(ctx context.Context, reader *bufio.Reade
 			}
 			line = string(hack.String(lineByte))
 			log = append(log, line)
+			break
 		}
 	}
 	return [][]string{log}, err
 }
 
-func (e *auditLogRetriever) getBatchLogForReversedScan(ctx context.Context, reader *bufio.Reader, offset *offset, num int) ([][]string, error) {
+func (e *auditLogRetriever) getBatchLogForReversedScan(ctx context.Context, reader *bufio.Reader, offset *offset, num int) (_ [][]string, retErr error) {
 	// reader maybe change when read previous file.
 	inputReader := reader
 	defer func() {
-		newReader, _ := e.getNextReader()
-		if newReader != nil {
-			inputReader.Reset(newReader)
+		if retErr != nil {
+			return
+		}
+		var next *bufio.Reader
+		next, retErr = e.getNextReader()
+		if next != nil {
+			inputReader.Reset(next)
 		}
 	}()
 	var line string
@@ -427,7 +460,7 @@ func (e *auditLogRetriever) getBatchLogForReversedScan(ctx context.Context, read
 				e.fileLine = 0
 				reader, err = e.getPreviousReader()
 				if reader == nil || err != nil {
-					return decomposeToAuditLogTasks(logs, num), nil
+					return decomposeToAuditLogTasks(logs, num), err
 				}
 				scanPreviousFile = true
 				continue
@@ -492,14 +525,8 @@ func (e *auditLogRetriever) parseAuditLog(ctx context.Context, sctx sessionctx.C
 			logs, err = e.getBatchLogForReversedScan(ctx, reader, &offset, logNum)
 		}
 		if err != nil {
-			t := auditLogTask{}
-			t.resultCh = make(chan parsedAuditLog, 1)
-			select {
-			case <-ctx.Done():
-				return
-			case e.taskList <- t:
-			}
-			e.sendParsedAuditLogCh(t, parsedAuditLog{nil, err})
+			e.reportReaderError(ctx, err)
+			return
 		}
 		if len(logs) == 0 || len(logs[0]) == 0 {
 			break
@@ -893,8 +920,18 @@ func (e *auditLogRetriever) loadIntegrityRecords(ctx context.Context, logFilePat
 // belonging to this file are exactly the records in [startTime, rotateTime),
 // and the last one covers all of its durable bytes. No filename parsing is
 // needed.
-func (e *auditLogRetriever) verifyAuditLogFile(sctx sessionctx.Context, logFilePath, path string, startTime, rotateTime time.Time, records []logintegrity.Record, signer logintegrity.Signer) error {
+func (e *auditLogRetriever) verifyAuditLogFile(sctx sessionctx.Context, logFilePath string, file *auditLogFile, rotateTime time.Time, records []logintegrity.Record, signer logintegrity.Signer) error {
 	active := rotateTime.IsZero()
+	path := file.path
+	startTime := file.start
+	if file.encrypted != audit.LogEncrypted() {
+		// Integrity verification across encryption configuration changes is not
+		// supported yet. Warn and read these historical files without verification.
+		sctx.GetSessionVars().StmtCtx.AppendWarning(fmt.Errorf(
+			"audit log file %s has the format of audit-log-encrypted=%v, but the instance is configured with audit-log-encrypted=%v; its seals were written with the other setting and are not checked",
+			path, file.encrypted, audit.LogEncrypted()))
+		return nil
+	}
 	res, err := logintegrity.VerifyFile(path, records, signer, logintegrity.FileVerifyOptions{
 		StartTime:  startTime,
 		RotateTime: rotateTime,
@@ -944,6 +981,7 @@ type auditLogFile struct {
 	file       *os.File
 	start      time.Time
 	compressed bool
+	encrypted  bool
 }
 
 // getAllFiles is used to get all audit-log needed to parse, it is exported for test.
@@ -1011,9 +1049,19 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 				terror.Log(file.Close())
 			}
 		}()
-		// Get the file start time.
-		fileStartTime, err := e.getFileStartTime(ctx, file, compressed)
+		// Encryption is not recorded outside the file, so a file is read
+		// according to the header it starts with. Files written before the
+		// setting was enabled stay readable this way.
+		encrypted, err := logcrypt.IsEncrypted(path)
 		if err != nil {
+			return handleErr(err)
+		}
+		// Get the file start time.
+		fileStartTime, err := e.getFileStartTime(path, file, compressed, encrypted)
+		if err != nil {
+			if encrypted && err != io.EOF {
+				return fmt.Errorf("read encrypted audit log file %s: %w", path, err)
+			}
 			return handleErr(err)
 		}
 		candidates = append(candidates, auditLogFile{
@@ -1021,6 +1069,7 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 			file:       file,
 			start:      fileStartTime,
 			compressed: compressed,
+			encrypted:  encrypted,
 		})
 		skip = true
 		return nil
@@ -1062,7 +1111,10 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 			// If we want to get the end time from a compressed file,
 			// we need uncompress the whole file which is very slow and consume
 			// a lot of memory, so it is checked with the next file below.
-			if !file.compressed {
+			// The end of an encrypted file is a block boundary, not a line
+			// boundary, so only files that can be read backwards cheaply
+			// provide it.
+			if !file.compressed && !file.encrypted {
 				fileEndTime, err := e.getFileEndTime(ctx, file.file)
 				if err != nil {
 					closeFile(file)
@@ -1087,6 +1139,8 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 	}
 	// Assume no time range overlap in log files and remove unnecessary log files
 	// for compressed files: the next file's start time is this file's end.
+	// TODO: Apply this file pruning to encrypted logs too. Their rows are still
+	// filtered by timestamp, but queries currently scan unnecessary old files.
 	if e.checker.enableTimeCheck {
 		var filtered []int
 		for n, idx := range kept {
@@ -1118,7 +1172,7 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 			if idx+1 < len(candidates) {
 				rotateTime = candidates[idx+1].start
 			}
-			if err := e.verifyAuditLogFile(sctx, logFilePath, candidates[idx].path, candidates[idx].start, rotateTime, integrityRecords, integritySigner); err != nil {
+			if err := e.verifyAuditLogFile(sctx, logFilePath, &candidates[idx], rotateTime, integrityRecords, integritySigner); err != nil {
 				closeAll(candidates)
 				return nil, err
 			}
@@ -1136,34 +1190,25 @@ func (e *auditLogRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Con
 			file:       file.file,
 			start:      types.NewTime(types.FromGoTime(file.start), mysql.TypeDatetime, types.MaxFsp),
 			compressed: file.compressed,
+			path:       file.path,
+			encrypted:  file.encrypted,
 		})
 	}
 	return ret, nil
 }
 
-func (*auditLogRetriever) getFileStartTime(ctx context.Context, file *os.File, compressed bool) (time.Time, error) {
+func (e *auditLogRetriever) getFileStartTime(path string, file *os.File, compressed, encrypted bool) (time.Time, error) {
 	var t time.Time
-	_, err := file.Seek(0, io.SeekStart)
+	reader, err := e.newFileReader(path, file, compressed, encrypted)
 	if err != nil {
 		return t, err
 	}
-	var reader *bufio.Reader
-	if !compressed {
-		reader = bufio.NewReader(file)
-	} else {
-		gr, err := gzip.NewReader(file)
-		if err != nil {
-			return t, err
-		}
-		reader = bufio.NewReader(gr)
-	}
-	lineByte, err := getOneLine(reader)
+	line, err := getOneLine(bufio.NewReader(reader))
 	if err != nil {
 		return t, err
 	}
-	line := string(lineByte)
 
-	fields := strings.Split(line, "] [")
+	fields := strings.Split(string(line), "] [")
 	if len(fields) <= 0 || len(fields[0]) <= 10 {
 		return t, errors.Errorf("malform audit query file %v", file.Name())
 	}

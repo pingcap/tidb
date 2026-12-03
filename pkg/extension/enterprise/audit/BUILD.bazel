@@ -25,6 +25,7 @@ go_library(
         "//pkg/types",
         "//pkg/util",
         "//pkg/util/chunk",
+        "//pkg/util/logcrypt",
         "//pkg/util/logintegrity",
         "//pkg/util/logutil",
         "//pkg/util/pkdb_smcrypto",
@@ -57,6 +58,9 @@ go_test(
     deps = [
         "//pkg/config",
         "//pkg/parser",
+        "//pkg/util/logcrypt",
+        "//pkg/util/logintegrity",
+        "//pkg/util/pkdb_smsoft",
         "@com_github_stretchr_testify//require",
         "@org_uber_go_zap//:zap",
     ],

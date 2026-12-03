@@ -1213,6 +1213,8 @@ type logFile struct {
 	file       *os.File   // The opened file handle
 	start      types.Time // The start time of the log file
 	compressed bool       // The file is compressed or not
+	path       string     // The path of the file, used to report it in diagnostics
+	encrypted  bool       // The file is encrypted with logcrypt
 }
 
 // getAllFiles is used to get all slow-log needed to parse, it is exported for test.

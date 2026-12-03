@@ -3,9 +3,11 @@ package audit
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/util/logcrypt"
 	"github.com/pingcap/tidb/pkg/util/logintegrity"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	smcrypto "github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
@@ -70,6 +73,13 @@ func integrityActive(cfg LoggerConfig) bool {
 	return cfg.Enabled && config.GetGlobalConfig().Security.SMCrypto.IsEnabled()
 }
 
+// LogEncrypted reports whether audit log files are written encrypted. The setting
+// lives in the config file and only the crypto card backend supports it, so the
+// value read at startup decides the format of every file.
+func LogEncrypted() bool {
+	return config.GetGlobalConfig().Security.SMCrypto.IsAuditLogEncrypted()
+}
+
 // LoggerConfig is the config for logger
 type LoggerConfig struct {
 	zapLoggerConfig
@@ -85,76 +95,68 @@ type LoggerConfig struct {
 
 // Logger is used to log audit logs
 type Logger struct {
-	zapLogger  *zap.Logger
-	rotate     func() error
-	checkpoint func(logintegrity.Reason) error
-	cfg        LoggerConfig
+	writers *logWriters
+	cfg     LoggerConfig
 
 	ctx    context.Context
 	cancel context.CancelFunc
 }
 
-// LoggerWithConfig creates a new Logger, it will reuse some inner states if possible
-func LoggerWithConfig(ctx context.Context, cfg LoggerConfig, old *Logger) (_ *Logger, err error) {
+// LoggerWithConfig creates a new Logger, reusing its writers when possible.
+func LoggerWithConfig(ctx context.Context, cfg LoggerConfig, old *Logger) (*Logger, error) {
 	if old != nil && old.cfg == cfg {
 		return old, nil
 	}
-
-	var zapLogger *zap.Logger
-	var rotate func() error
-	var checkpoint func(logintegrity.Reason) error
-
-	if old == nil || old.cfg.zapCfgChanged(cfg) || integrityActive(old.cfg) != integrityActive(cfg) {
-		if zapLogger, rotate, checkpoint, err = newZapLogger(cfg); err != nil {
+	var w *logWriters
+	if old != nil {
+		w = old.writers
+	}
+	if w == nil || old.cfg.zapCfgChanged(cfg) || integrityActive(old.cfg) != integrityActive(cfg) {
+		var err error
+		// TODO: Handle buffered encrypted data when rebuilding an active writer.
+		w, err = newZapLogger(cfg)
+		if err != nil {
 			return nil, err
 		}
-	} else {
-		zapLogger = old.zapLogger
-		rotate = old.rotate
-		checkpoint = old.checkpoint
 	}
-
 	subCtx, cancel := context.WithCancel(ctx)
-	return &Logger{
-		zapLogger:  zapLogger,
-		rotate:     rotate,
-		checkpoint: checkpoint,
-		cfg:        cfg,
-		ctx:        subCtx,
-		cancel:     cancel,
-	}, nil
+	return &Logger{writers: w, cfg: cfg, ctx: subCtx, cancel: cancel}, nil
 }
 
-// Rotate rotates the log
+// Rotate rotates the log.
 func (l *Logger) Rotate() error {
-	if l == nil {
+	if l == nil || l.writers == nil {
 		return errors.New("audit logger is not initialized")
 	}
-	return l.rotate()
+	return l.writers.Rotate()
 }
 
-// Checkpoint seals the bytes written to the active audit log file so far.
+// Checkpoint seals the bytes already written to the active file.
 func (l *Logger) Checkpoint() error {
-	return l.checkpointWithReason(logintegrity.ReasonTimer)
-}
-
-func (l *Logger) checkpointWithReason(reason logintegrity.Reason) error {
-	if l == nil {
+	if l == nil || l.writers == nil {
 		return errors.New("audit logger is not initialized")
 	}
-	if l.checkpoint == nil {
+	return l.writers.Checkpoint()
+}
+
+// Close flushes the final encrypted block, seals the file and closes the writers.
+func (l *Logger) Close() error {
+	if l == nil || l.writers == nil {
 		return nil
 	}
-	return l.checkpoint(reason)
+	if l.cancel != nil {
+		l.cancel()
+	}
+	return l.writers.Close()
 }
 
 // Event logs the event
 func (l *Logger) Event(fields []zap.Field) {
-	if l == nil {
+	if l == nil || l.writers == nil {
 		terror.Log(errors.New("audit logger is not initialized"))
 		return
 	}
-	l.zapLogger.Info("", fields...)
+	l.writers.zapLogger.Info("", fields...)
 }
 
 func (l *Logger) loopCheckpoint(interval time.Duration) {
@@ -240,11 +242,8 @@ func getFilePath(configPath string, format string) (string, error) {
 	return strings.ReplaceAll(configPath, "%e", getServerEndpoint()), nil
 }
 
-// newAuditLogWriter builds the rotated audit log writer. Compression must stay
-// disabled: integrity seals are computed over the plain bytes the process
-// writes, and the verifier does not decompress .gz files. If compression is
-// ever enabled, logintegrity has to be extended first; see
-// TestAuditLogCompressionDisabled.
+// newAuditLogWriter builds the rotated file writer. Compression changes the
+// sealed bytes and is therefore disabled, including for encrypted logs.
 func newAuditLogWriter(filename string, maxSize, maxBackups, maxAge int) *lumberjack.Logger {
 	return &lumberjack.Logger{
 		Filename:   filename,
@@ -255,10 +254,106 @@ func newAuditLogWriter(filename string, maxSize, maxBackups, maxAge int) *lumber
 	}
 }
 
-func newZapLogger(cfg LoggerConfig) (*zap.Logger, func() error, func(logintegrity.Reason) error, error) {
+// logWriters serializes writes, checkpoints, rotation and shutdown. Size
+// rotation happens before encryption so a CBC stream never spans files.
+type logWriters struct {
+	mu         sync.Mutex
+	zapLogger  *zap.Logger
+	output     zapcore.WriteSyncer
+	rotate     func() error
+	checkpoint func(logintegrity.Reason) error
+	close      func() error
+	encrypting *logcrypt.Writer
+	size       int64 // Input bytes in the current file, including a buffered tail.
+	maxSize    int64
+	rotating   bool
+	closed     bool
+}
+
+func (w *logWriters) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, os.ErrClosed
+	}
+	if w.rotating || w.maxSize > 0 && w.size > 0 && w.size+int64(len(p)) > w.maxSize {
+		if err := w.rotateLocked(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := w.output.Write(p)
+	w.size += int64(n)
+	return n, err
+}
+
+func (w *logWriters) Sync() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.output.Sync()
+}
+
+func (w *logWriters) Checkpoint() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return os.ErrClosed
+	}
+	if w.checkpoint == nil {
+		return nil
+	}
+	return w.checkpoint(logintegrity.ReasonTimer)
+}
+
+func (w *logWriters) Rotate() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return os.ErrClosed
+	}
+	return w.rotateLocked()
+}
+
+func (w *logWriters) rotateLocked() error {
+	// If rotation fails after padding the tail, retry it before accepting more
+	// input: padding must never appear in the middle of a file.
+	w.rotating = true
+	if err := w.flushLocked(); err != nil {
+		return err
+	}
+	return w.rotate()
+}
+
+func (w *logWriters) flushLocked() error {
+	if w.encrypting != nil {
+		_, err := w.encrypting.Flush()
+		return err
+	}
+	return nil
+}
+
+func (w *logWriters) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil
+	}
+	if err := w.flushLocked(); err != nil {
+		return err
+	}
+	w.closed = true
+	return w.close()
+}
+
+func newZapLogger(cfg LoggerConfig) (*logWriters, error) {
+	return newZapLoggerWith(cfg, func(data []byte) ([]byte, uint32, error) {
+		return smcrypto.HMACSM3Managed(context.Background(), data)
+	}, logcrypt.NewWriter)
+}
+
+func newZapLoggerWith(cfg LoggerConfig, signer logintegrity.Signer, newEncrypting func(io.Writer) (*logcrypt.Writer, error)) (_ *logWriters, err error) {
 	if st, err := os.Stat(cfg.Filepath); err == nil {
 		if st.IsDir() {
-			return nil, nil, nil, errors.New("can't use directory as log file name")
+			return nil, errors.New("can't use directory as log file name")
 		}
 	}
 
@@ -274,64 +369,76 @@ func newZapLogger(cfg LoggerConfig) (*zap.Logger, func() error, func(logintegrit
 	}
 
 	integrityEnabled := integrityActive(cfg)
+	encrypted := LogEncrypted()
 	maxSize := zapCfg.File.MaxSize
-	if integrityEnabled {
-		// Integrity rotation is driven by the sealing writer so a file is
-		// always sealed before it is rotated. Keep lumberjack's own size
-		// rotation out of the way; it still handles backup retention.
+	w := &logWriters{}
+	if encrypted || integrityEnabled {
 		maxSize = maxLumberjackSizeMB
+		w.maxSize = cfg.FileMaxSize * 1024 * 1024
 	}
-	// use lumberjack to logrotate
-	writer := newAuditLogWriter(zapCfg.File.Filename, maxSize, zapCfg.File.MaxBackups, zapCfg.File.MaxDays)
-
-	output := zapcore.AddSync(writer)
-	rotate := writer.Rotate
-	var checkpoint func(logintegrity.Reason) error
-	if integrityEnabled {
-		// The online digest only covers bytes written through this sealing
-		// writer. Any content that already exists cannot be vouched for, so
-		// rotate a non-empty log into its own file before starting a new
-		// stream. This also applies when a configuration change recreates the
-		// logger on the same path; skipping it there would produce a seal whose
-		// digest covers only the bytes written after the reload.
-		if st, err := os.Stat(cfg.Filepath); err == nil && st.Size() > 0 {
-			if err := writer.Rotate(); err != nil {
-				return nil, nil, nil, err
-			}
+	writer := newAuditLogWriter(cfg.Filepath, maxSize, cfg.FileReservedBackups, cfg.FileReservedDays)
+	w.output = zapcore.AddSync(writer)
+	w.close = writer.Close
+	defer func() {
+		if err != nil {
+			_ = w.close()
 		}
-		sealingWriter, err := logintegrity.NewWriter(logintegrity.Config{
+	}()
+	if encrypted || integrityEnabled {
+		if err := rotateNonEmptyFile(cfg.Filepath, writer); err != nil {
+			return nil, err
+		}
+	}
+	w.rotate = func() error {
+		if err := writer.Rotate(); err != nil {
+			return err
+		}
+		w.size = 0
+		w.rotating = false
+		if w.encrypting != nil {
+			_, err := w.encrypting.Rotate()
+			return err
+		}
+		return nil
+	}
+	if integrityEnabled {
+		sealing, err := logintegrity.NewWriter(logintegrity.Config{
 			LogPath:      cfg.Filepath,
 			ManifestPath: integrityManifestPath(cfg.Filepath),
 			Output:       writer,
-			Sync: func() error {
-				return syncFile(cfg.Filepath)
-			},
-			Rotate: writer.Rotate,
-			Signer: func(data []byte) ([]byte, uint32, error) {
-				return smcrypto.HMACSM3Managed(context.Background(), data)
-			},
-			MaxFileSize: cfg.FileMaxSize * 1024 * 1024,
-			Now:         time.Now,
+			Sync:         func() error { return syncFile(cfg.Filepath) },
+			Rotate:       w.rotate,
+			Signer:       signer,
+			Now:          time.Now,
 			OnError: func(err error) {
 				logutil.BgLogger().Error("Fail to seal audit log integrity", zap.Error(err))
 			},
 		})
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
-		output = sealingWriter
-		rotate = sealingWriter.Rotate
-		checkpoint = sealingWriter.Checkpoint
+		w.output = sealing
+		w.rotate = sealing.Rotate
+		w.checkpoint = sealing.Checkpoint
+		w.close = sealing.Close
+	}
+	if encrypted {
+		// Seal the header and ciphertext actually written to the file.
+		w.encrypting, err = newEncrypting(w.output)
+		if err != nil {
+			return nil, err
+		}
+		w.output = w.encrypting
 	}
 
 	logger, props, err := log.InitLoggerWithWriteSyncer(
 		zapCfg,
-		output,
+		w,
 		zapcore.AddSync(&errLogWriter{}),
 	)
 
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 
 	var newEncoder zapcore.Encoder
@@ -349,15 +456,28 @@ func newZapLogger(cfg LoggerConfig) (*zap.Logger, func() error, func(logintegrit
 		}))
 	}
 
-	return logger, rotate, checkpoint, nil
+	w.zapLogger = logger
+	return w, nil
 }
 
-// maxLumberjackSizeMB is deliberately larger than the maximum audit log size
-// allowed by tidb_audit_log_file_max_size (100GB = 102400MB). Lumberjack never
-// rotates on its own; the sealing writer is the only size-based rotation
-// trigger, so every file is sealed before it is rotated. Keep this value
-// within lumberjack's int range.
-const maxLumberjackSizeMB = 1 << 20 // 1 TiB
+// Protected logs rotate in logWriters before encryption and sealing. Keep
+// lumberjack's automatic rotation above the supported 100 GiB log limit.
+const maxLumberjackSizeMB = 1 << 20
+
+// rotateNonEmptyFile keeps bytes from a previous writer in their own file.
+func rotateNonEmptyFile(path string, writer *lumberjack.Logger) error {
+	st, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if st.Size() == 0 {
+		return nil
+	}
+	return writer.Rotate()
+}
 
 func integrityManifestPath(logPath string) string {
 	return filepath.Join(filepath.Dir(logPath), "log-integrity", filepath.Base(logPath)+".manifest")

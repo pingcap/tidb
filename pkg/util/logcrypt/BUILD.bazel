@@ -1,0 +1,26 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "logcrypt",
+    srcs = ["logcrypt.go"],
+    importpath = "github.com/pingcap/tidb/pkg/util/logcrypt",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/config",
+        "//pkg/util/logutil",
+        "//pkg/util/pkdb_smcrypto",
+        "@org_uber_go_zap//:zap",
+        "@org_uber_go_zap//zapcore",
+    ],
+)
+
+go_test(
+    name = "logcrypt_test",
+    srcs = ["logcrypt_test.go"],
+    embed = [":logcrypt"],
+    deps = [
+        "//pkg/util/pkdb_smcrypto",
+        "//pkg/util/pkdb_smsoft",
+        "@com_github_stretchr_testify//require",
+    ],
+)

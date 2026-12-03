@@ -151,6 +151,24 @@ int fm_cpc_hmac_sm3_key_index(FM_HANDLE hDev, FM_U32 u32KeyID,
 	return (int)pkdb_FM_CPC_HMAC_FINAL_Ctx(hDev, k0opad, &ctx, out, outLen);
 }
 
+// fm_cpc_sm4_bin is an exact-length wrapper of FM_CPC_Encrypt/FM_CPC_Decrypt
+// for callers with binary data: the input length is passed explicitly and the
+// output is returned with the length the device reports, so a block containing a
+// NUL byte is neither padded nor truncated on the way in or out.
+int fm_cpc_sm4_bin(FM_HANDLE hDev, FM_U32 u32KeyID, FM_U32 u32WorkMode, int decrypt,
+		unsigned char *input, unsigned int inputLen, unsigned char *output,
+		unsigned int *outLen, unsigned char *iv, unsigned int ivLen) {
+	FM_RET rv;
+	if (decrypt) {
+		rv = pkdb_FM_CPC_Decrypt(hDev, (FM_HKEY)(FM_UP)u32KeyID, FM_ALG_SM4, u32WorkMode,
+			input, inputLen, output, outLen, NULL, 0, iv, ivLen);
+	} else {
+		rv = pkdb_FM_CPC_Encrypt(hDev, (FM_HKEY)(FM_UP)u32KeyID, FM_ALG_SM4, u32WorkMode,
+			input, inputLen, output, outLen, NULL, 0, iv, ivLen);
+	}
+	return (int)rv;
+}
+
 // fm_cpc_gen_key asks the device to generate a random symmetric key and store it
 // at u32KeyID. pu8Key is NULL: per the vendor manual the device only returns the
 // key when pu8Key is not NULL, so the key never leaves the card.
@@ -195,6 +213,7 @@ var (
 	FM_ALGMODE_CBC = (uint)(C.FM_ALGMODE_CBC)
 	FM_ALGMODE_CFB = (uint)(C.FM_ALGMODE_CFB)
 	FM_ALGMODE_OFB = (uint)(C.FM_ALGMODE_OFB)
+	FM_ALGMODE_CTR = (uint)(C.FM_ALGMODE_CTR)
 	// from FM_HKEY_FROM_HOST; void * cannot cast to uint
 	FM_USE_IMPORT_KEY = (uint)(0x02ffffff)
 )
@@ -253,16 +272,18 @@ func FMCPCEncrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workM
 		return "", err
 	}
 
-	cinput := C.CString(input)
-	defer C.free(unsafe.Pointer(cinput))
+	// input and pubkey are binary, so either can hold a NUL byte, and the length
+	// handed to the card counts every byte. CBytes copies that many.
+	cinput := C.CBytes([]byte(input))
+	defer C.free(cinput)
 	inputLen := len(input)
-	cpubkey := C.CString(string(pubkey))
-	defer C.free(unsafe.Pointer(cpubkey))
+	cpubkey := C.CBytes(pubkey)
+	defer C.free(cpubkey)
 	cIVkey := C.CString(IVkey)
 	defer C.free(unsafe.Pointer(cIVkey))
 
 	outdata := unsafe.Pointer(nil)
-	res := C.sdf_encrypt(phDevice, C.uint(keyID), C.uint(algorithmType), C.uint(workMode), cinput, C.int(inputLen), &outdata, (*C.int)(unsafe.Pointer(&outdataLen)), cpubkey,
+	res := C.sdf_encrypt(phDevice, C.uint(keyID), C.uint(algorithmType), C.uint(workMode), (*C.char)(cinput), C.int(inputLen), &outdata, (*C.int)(unsafe.Pointer(&outdataLen)), (*C.char)(cpubkey),
 		C.int(len(string(pubkey))), cIVkey, C.int(len(IVkey)))
 	rv = int(res)
 	if res != 0 {
@@ -292,16 +313,18 @@ func FMCPCDecrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workM
 	if err != nil {
 		return "", err
 	}
-	cinput := C.CString(input)
-	defer C.free(unsafe.Pointer(cinput))
+	// input and pubkey are binary, so either can hold a NUL byte, and the length
+	// handed to the card counts every byte. CBytes copies that many.
+	cinput := C.CBytes([]byte(input))
+	defer C.free(cinput)
 	inputLen := len(input)
-	cpubkey := C.CString(string(pubkey))
-	defer C.free(unsafe.Pointer(cpubkey))
+	cpubkey := C.CBytes(pubkey)
+	defer C.free(cpubkey)
 	cIVkey := C.CString(IVkey)
 	defer C.free(unsafe.Pointer(cIVkey))
 
 	outdata := unsafe.Pointer(nil)
-	res := C.sdf_decrypt(phDevice, C.uint(keyID), C.uint(algorithmType), C.uint(workMode), cinput, C.int(inputLen), &outdata, (*C.int)(unsafe.Pointer(&outdataLen)), cpubkey,
+	res := C.sdf_decrypt(phDevice, C.uint(keyID), C.uint(algorithmType), C.uint(workMode), (*C.char)(cinput), C.int(inputLen), &outdata, (*C.int)(unsafe.Pointer(&outdataLen)), (*C.char)(cpubkey),
 		C.int(len(string(pubkey))), cIVkey, C.int(len(IVkey)))
 	rv = int(res)
 	if res != 0 {
@@ -316,6 +339,67 @@ func FMCPCDecrypt(phDevice unsafe.Pointer, keyID uint, algorithmType uint, workM
 	encData := C.GoStringN((*C.char)(unsafe.Pointer(outdata)), C.int(outdataLen))
 	C.free(unsafe.Pointer(outdata))
 	return encData, nil
+}
+
+// FMCPCSM4Encrypt encrypts data with the device key stored at keyIndex in the
+// given mode. The key is never exported to the host. data must be a multiple of
+// SM4BlockSize; for CBC mode iv must be one block, for ECB pass nil.
+func FMCPCSM4Encrypt(phDevice unsafe.Pointer, keyIndex uint, workMode uint, iv, data []byte) (result []byte, err error) {
+	return sm4Bin(phDevice, keyIndex, workMode, false, iv, data)
+}
+
+// FMCPCSM4Decrypt decrypts data with the device key stored at keyIndex. Its
+// arguments follow FMCPCSM4Encrypt.
+func FMCPCSM4Decrypt(phDevice unsafe.Pointer, keyIndex uint, workMode uint, iv, data []byte) (result []byte, err error) {
+	return sm4Bin(phDevice, keyIndex, workMode, true, iv, data)
+}
+
+func sm4Bin(phDevice unsafe.Pointer, keyIndex uint, workMode uint, decrypt bool, iv, data []byte) (result []byte, err error) {
+	op := "FM_CPC_Encrypt"
+	if decrypt {
+		op = "FM_CPC_Decrypt"
+	}
+	start := logCardCallStart(op, zap.Uint("key_index", keyIndex), zap.Uint("work_mode", workMode), zap.Int("data_length", len(data)))
+	var rv int
+	defer func() {
+		logCardCallEnd(op, start, rv, err, zap.Uint("key_index", keyIndex), zap.Uint("work_mode", workMode), zap.Int("data_length", len(data)))
+	}()
+	if len(data) == 0 || len(data)%SM4BlockSize != 0 {
+		return nil, errors.Errorf("%s data length %d is not a positive multiple of %d", op, len(data), SM4BlockSize)
+	}
+	if workMode == FM_ALGMODE_CBC && len(iv) != SM4BlockSize {
+		return nil, errors.Errorf("%s CBC mode requires a %d byte IV", op, SM4BlockSize)
+	}
+	if workMode != FM_ALGMODE_CBC && workMode != FM_ALGMODE_ECB {
+		return nil, errors.Errorf("%s unsupported work mode %d", op, workMode)
+	}
+
+	cinput := C.CBytes(data)
+	defer C.free(cinput)
+	out := make([]byte, len(data)+SM4BlockSize)
+	outLen := C.uint(len(out))
+	var civ unsafe.Pointer
+	var civLen C.uint
+	if len(iv) > 0 {
+		civ = C.CBytes(iv)
+		defer C.free(civ)
+		civLen = C.uint(len(iv))
+	}
+	cdecrypt := C.int(0)
+	if decrypt {
+		cdecrypt = C.int(1)
+	}
+	res := C.fm_cpc_sm4_bin(phDevice, C.uint(keyIndex), C.uint(workMode), cdecrypt,
+		(*C.uchar)(cinput), C.uint(len(data)), (*C.uchar)(unsafe.Pointer(&out[0])), &outLen,
+		(*C.uchar)(civ), civLen)
+	rv = int(res)
+	if res != 0 {
+		return nil, cardError(op, res)
+	}
+	if outLen == 0 || int(outLen) > len(out) {
+		return nil, errors.Errorf("%s returned invalid length %d", op, uint32(outLen))
+	}
+	return out[:outLen], nil
 }
 
 func FMCPCExportKey(phDevice unsafe.Pointer, keyID uint) (result string, err error) {

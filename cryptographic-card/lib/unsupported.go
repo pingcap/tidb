@@ -25,6 +25,7 @@ var (
 	FM_ALGMODE_CBC uint = 0
 	FM_ALGMODE_CFB uint = 0
 	FM_ALGMODE_OFB uint = 0
+	FM_ALGMODE_CTR uint = 0
 
 	// from FM_HKEY_FROM_HOST; void * cannot cast to uint
 	FM_USE_IMPORT_KEY uint = 0x02ffffff
@@ -88,6 +89,14 @@ func FMCPCEncrypt(unsafe.Pointer, uint, uint, uint, string, []byte, string) (str
 
 func FMCPCDecrypt(unsafe.Pointer, uint, uint, uint, string, []byte, string) (string, error) {
 	return "", errUnsupportedPlatform
+}
+
+func FMCPCSM4Encrypt(unsafe.Pointer, uint, uint, []byte, []byte) ([]byte, error) {
+	return nil, errUnsupportedPlatform
+}
+
+func FMCPCSM4Decrypt(unsafe.Pointer, uint, uint, []byte, []byte) ([]byte, error) {
+	return nil, errUnsupportedPlatform
 }
 
 func FMCPCExportKey(unsafe.Pointer, uint) (string, error) { return "", errUnsupportedPlatform }

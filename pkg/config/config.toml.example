@@ -253,6 +253,11 @@ backend = ""
 # Create the managed SM crypto key on first use. Disable it when key creation
 # must be an explicit, auditable operation.
 auto-create = true
+# Encrypt the audit log files with the crypto card key below. Only the
+# fisec-crypto-card backend supports it. It is read at startup and takes effect
+# for the files written afterwards: an existing plaintext audit log is rotated
+# away, not rewritten, and both formats stay readable. Disabled by default.
+audit-log-encrypted = false
 
 # Empty paths use libsgd.so / libfmpcie7api.so in the system loader's search
 # path. Dependencies (including libUSBKEYapi.so) must also be searchable.
@@ -262,6 +267,9 @@ cpc-library-path = ""
 # Device key index for hardware HMAC-SM3. The key stays on the card. The
 # deployment must reserve this slot on the card for TiDB.
 hmac-sm3-key-index = 6000
+# Device key index for the SM4 key that encrypts audit log files when
+# audit-log-encrypted is enabled. The key stays on the card.
+audit-log-key-index = 6001
 
 # Server-side smart-key (UKey) authentication. The UKey is attached to the
 # TiDB server; clients only send the user PIN. It requires an SM crypto backend
