@@ -442,7 +442,7 @@ func buildOnDeleteOrUpdateFKTrigger(
 	}
 	origChildID := childTable.Meta().ID
 	mdlMap := ctx.GetSessionVars().GetRelatedTableForMDL()
-	mdlSnap := captureMDLForIDs(mdlMap, origChildID)
+	mdlSnap := captureMDLForID(mdlMap, origChildID)
 	childTable, err = PinAndCheckFKTable(context.Background(), ctx, referredFK.ChildSchema, childTable, is)
 	if err != nil {
 		if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
@@ -532,25 +532,46 @@ func fkMatchesReferredParent(fk *model.FKInfo, parentSchema, parentTable string,
 	return true
 }
 
-type mdlSnapshot map[int64]any
+type mdlSnapshot struct {
+	fastID  int64
+	fastVal any
+	hasFast bool
+	entries map[int64]any
+}
 
-func captureMDLForIDs(mdlMap *sync.Map, extraIDs ...int64) mdlSnapshot {
-	snap := make(mdlSnapshot, len(extraIDs)+2)
+func captureMDLForID(mdlMap *sync.Map, origID int64) mdlSnapshot {
+	if prev, ok := mdlMap.Load(origID); ok {
+		return mdlSnapshot{fastID: origID, fastVal: prev, hasFast: true}
+	}
+	entries := make(map[int64]any, 4)
 	mdlMap.Range(func(k, v any) bool {
 		if id, ok := k.(int64); ok {
-			snap[id] = v
+			entries[id] = v
 		}
 		return true
 	})
-	return snap
+	return mdlSnapshot{entries: entries}
 }
 
 func restoreMDLForIDs(mdlMap *sync.Map, snap mdlSnapshot, ids ...int64) {
+	if snap.hasFast {
+		for _, id := range ids {
+			if id == 0 {
+				continue
+			}
+			if id == snap.fastID {
+				mdlMap.Store(id, snap.fastVal)
+			} else {
+				mdlMap.Delete(id)
+			}
+		}
+		return
+	}
 	for _, id := range ids {
 		if id == 0 {
 			continue
 		}
-		if prev, ok := snap[id]; ok {
+		if prev, ok := snap.entries[id]; ok {
 			mdlMap.Store(id, prev)
 		} else {
 			mdlMap.Delete(id)
@@ -580,7 +601,7 @@ func PinAndCheckFKTable(
 		return nil, err
 	}
 	mdlMap := vars.GetRelatedTableForMDL()
-	mdlSnap := captureMDLForIDs(mdlMap, origTblInfo.ID)
+	mdlSnap := captureMDLForID(mdlMap, origTblInfo.ID)
 	_, isSessExt := is.(*infoschema.SessionExtendedInfoSchema)
 	if isSessExt && !vars.StmtCtx.InExplainStmt && TryLockMDLAndUpdateSchemaIfNecessary != nil {
 		refreshedTbl, err := TryLockMDLAndUpdateSchemaIfNecessary(ctx, sctx, schemaName, tbl, is)
