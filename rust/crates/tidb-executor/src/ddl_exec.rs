@@ -44,9 +44,16 @@ pub fn map_error(error: DriverError) -> SqlQueryError {
     SqlQueryError::from(mapped).with_cause(error)
 }
 
+/// Go `convertKillFlag`: a killed batch answers ErrQueryInterrupted; the
+/// failpoint-only abort answers nothing.
+fn convert_kill_flag(killed: u32) -> Result<(), SqlQueryError> {
+    tidb_ddl_build::ddl_executor::convert_kill_flag(killed)
+        .map_err(|error| SqlQueryError::from(crate::MysqlError::from_terror(&error)))
+}
+
 /// A DDL planning refusal as Go's executor raises it.
 fn ddl_error(error: &tidb_ddl_build::plan_error::DdlPlanError) -> DriverError {
-    DriverError::Mysql(crate::MysqlError::from_sql_error(error.to_sql_error()))
+    DriverError::Mysql(error.to_statement_error())
 }
 
 /// The connection Go's `DDLExec` runs over: the session (Go `sctx`) and the
@@ -491,8 +498,9 @@ pub trait DdlExec {
         let (mut origin_version, mut pending_count, mut force_check) = (0_i64, 0_u32, false);
         for table in tables {
             let table = table.read();
-            if tidb_ddl_build::ddl_executor::is_session_done(&killer).0 {
-                return Ok(());
+            let (done, killed) = tidb_ddl_build::ddl_executor::is_session_done(&killer);
+            if done {
+                return convert_kill_flag(killed);
             }
             let current = table
                 .tiflash_replica
@@ -514,8 +522,8 @@ pub trait DdlExec {
                 continue;
             }
             if (succeeded + failed) % CHECK_PENDING_TABLES_LIMIT == 0 || force_check {
-                let finished;
-                (finished, origin_version, pending_count, force_check) = self
+                let (finished, killed);
+                (finished, origin_version, pending_count, force_check, killed) = self
                     .wait_pending_tiflash_table_threshold(
                         &killer,
                         origin_version,
@@ -523,7 +531,7 @@ pub trait DdlExec {
                         threshold,
                     );
                 if finished {
-                    return Ok(());
+                    return convert_kill_flag(killed);
                 }
             }
             match self.run_set_tiflash_replica(
@@ -535,7 +543,15 @@ pub trait DdlExec {
                 labels,
             ) {
                 Ok(_) => succeeded += 1,
-                Err(_) => {
+                Err(error) => {
+                    // KILL cancelled this job; return the error and do not
+                    // process remaining tables.
+                    let code = error.clone().to_mysql_error().code;
+                    if code == tidb_errno::errcode::ErrCancelledDDLJob
+                        || code == tidb_errno::errcode::ErrQueryInterrupted
+                    {
+                        return Err(map_error(error));
+                    }
                     one_fail = table.id;
                     failed += 1;
                 }
@@ -556,19 +572,26 @@ pub trait DdlExec {
     /// apart, of the unavailable TiFlash replicas in the latest schema
     /// (`getPendingTiFlashTableCount`, recounted only on a new schema
     /// version). Answers whether the session is done, the version and count
-    /// seen, and whether the wait timed out (a forced check next time).
+    /// seen, whether the wait timed out (a forced check next time), and the
+    /// kill flag.
     fn wait_pending_tiflash_table_threshold(
         &self,
         killer: &tidb_sqlkiller::SqlKiller,
         mut origin_version: i64,
         mut pending_count: u32,
         threshold: u32,
-    ) -> (bool, i64, u32, bool) {
-        const RETRY: usize = 7;
-        const WAIT: std::time::Duration = std::time::Duration::from_millis(3000);
-        for _ in 0..RETRY {
-            if tidb_ddl_build::ddl_executor::is_session_done(killer).0 {
-                return (true, origin_version, pending_count, false);
+    ) -> (bool, i64, u32, bool, u32) {
+        // Go `tiflashCheckPendingTablesRetry` / `tiflashCheckPendingTablesWaitTime`.
+        let mut retry: usize = 7;
+        let mut wait = std::time::Duration::from_millis(3000);
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/FastFailCheckTiFlashPendingTables", |value| {
+            retry = value.int() as usize;
+            wait = std::time::Duration::from_millis(200);
+        });
+        for _ in 0..retry {
+            let (done, killed) = tidb_ddl_build::ddl_executor::is_session_done(killer);
+            if done {
+                return (true, origin_version, pending_count, false, killed);
             }
             let latest = self.published_catalog();
             if latest.schema_meta_version() != origin_version {
@@ -577,11 +600,11 @@ pub trait DdlExec {
                     tidb_ddl::cluster_ddl::alter_schema::pending_tiflash_table_count(&latest);
             }
             if pending_count < threshold {
-                return (false, origin_version, pending_count, false);
+                return (false, origin_version, pending_count, false, 0);
             }
-            std::thread::sleep(WAIT);
+            std::thread::sleep(wait);
         }
-        (false, origin_version, pending_count, true)
+        (false, origin_version, pending_count, true, 0)
     }
 
     /// Executes DDL whose metadata belongs to this connection rather than to

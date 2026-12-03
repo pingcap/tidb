@@ -268,6 +268,9 @@ pub struct UnistoreClusterStack {
     /// The `engine=tiflash` stores `mockstore.WithMockTiFlash` added,
     /// `(store id, address)`.
     pub mock_tiflash_stores: Vec<(u64, String)>,
+    /// Go `ddl.EnableTiFlashPoll` (`true`) / `DisableTiFlashPoll` (`false`)
+    /// on the domain's DDL.
+    pub set_tiflash_poll: Arc<dyn Fn(bool) + Send + Sync>,
     // Guards, dropped in declaration order: reload threads first, then the
     // store they read from.
     pub _reloader: tidb_infoschema_issyncer::catalog_watch::Syncer,
@@ -827,6 +830,10 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     );
     let tiflash_replica_control: Arc<dyn tidb_ddl::tiflash_replica_manager::TiFlashReplicaControl> =
         Arc::clone(&cluster_ddl) as _;
+    let set_tiflash_poll: Arc<dyn Fn(bool) + Send + Sync> = {
+        let ddl = Arc::clone(&cluster_ddl);
+        Arc::new(move |enable| if enable { ddl.enable_tiflash_poll() } else { ddl.disable_tiflash_poll() })
+    };
     let tiflash_catalog = Arc::clone(&catalog);
     let factory = Domain::new(
         Arc::new(RealClusterTransactions::new(
@@ -975,12 +982,14 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     let tiflash_replica_poll =
         tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(tiflash_catalog, tiflash_replica_control)
             .spawn();
+
     Ok(UnistoreClusterStack {
         factory,
         schema_version,
         stats,
         _stats_maintenance: stats_maintenance,
         mock_tiflash_stores,
+        set_tiflash_poll,
         _tiflash_replica_poll: tiflash_replica_poll,
         _reloader: reloader,
         _sysvar_reloader: sysvar_reloader,

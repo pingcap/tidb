@@ -350,6 +350,11 @@ impl NodeConn {
         self.mock_store().stack.mock_tiflash_stores.clone()
     }
 
+    /// Go `ddl.EnableTiFlashPoll` / `DisableTiFlashPoll` on the store's DDL.
+    pub(crate) fn set_tiflash_poll(&self, enable: bool) {
+        (self.mock_store().stack.set_tiflash_poll)(enable);
+    }
+
     /// The channel a test build's DDL sends each schema change event to.
     pub(crate) fn stats_ddl_event_ch(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
         self.mock_store().stack.factory.ddl_event_ch()

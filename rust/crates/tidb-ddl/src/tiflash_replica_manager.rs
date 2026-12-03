@@ -54,6 +54,10 @@ pub const NULL_KEYSPACE_ID: u32 = 4294967295;
 /// test sets it (Go's package variable).
 static POLL_TIFLASH_INTERVAL_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2000);
 
+/// Go `RefreshProgressMaxTableCount`: the most available tables whose
+/// progress one poll refreshes.
+pub const REFRESH_PROGRESS_MAX_TABLE_COUNT: u64 = 1000;
+
 /// Go `PollTiFlashInterval`.
 #[must_use]
 pub fn poll_tiflash_interval() -> Duration {
@@ -78,6 +82,10 @@ pub trait TiFlashReplicaControl: Send + Sync {
     /// Go `refreshTiFlashPlacementRules`' repair: an `ActionSetTiFlashReplica`
     /// job with `ResetAvailable`, submitted directly.
     fn reset_tiflash_replica(&self, schema: &str, table: &str, count: u64, labels: Vec<String>) -> Result<(), (u16, String)>;
+    /// Go `ddl.IsTiFlashPollEnabled`.
+    fn is_tiflash_poll_enabled(&self) -> bool {
+        true
+    }
 }
 
 /// Go `RefreshRulesTick`.
@@ -100,41 +108,283 @@ struct PollState {
     /// Go `hasSetTiFlashGroup` and `nextSetTiFlashGroupTime`.
     has_set_tiflash_group: bool,
     next_set_tiflash_group_time: Option<std::time::Instant>,
-    counter: u64,
-    /// Go `TiFlashManagementContext.TiFlashStores` and `TiKVStores`.
-    tiflash_stores: Vec<pd_http::StoreInfo>,
-    tikv_stores: Vec<pd_http::StoreInfo>,
-    backoff: HashMap<i64, BackoffElement>,
-    pending: VecDeque<i64>,
+    /// Go `PollTiFlashRoutine`'s `pollTiflashContext`.
+    ctx: TiFlashManagementContext,
 }
 
-struct BackoffElement {
-    counter: usize,
-    threshold: f64,
-    total: usize,
+/// Go `TiFlashManagementContext`: the poller's state across rounds.
+#[derive(Debug, Default)]
+pub struct TiFlashManagementContext {
+    /// The latest TiFlash write stores.
+    pub tiflash_stores: Vec<pd_http::StoreInfo>,
+    pub tikv_stores: Vec<pd_http::StoreInfo>,
+    pub poll_counter: u64,
+    pub backoff: PollTiFlashBackoffContext,
+    /// Tables waiting for a progress update after they became available.
+    pub updating_progress_tables: VecDeque<AvailableTableID>,
 }
 
-impl Default for BackoffElement {
-    fn default() -> Self {
-        Self {
-            counter: 0,
-            threshold: 1.0,
-            total: 0,
-        }
+impl TiFlashManagementContext {
+    /// Go `NewTiFlashManagementContext`.
+    ///
+    /// # Errors
+    ///
+    /// The backoff constants' error, which Go's are not.
+    pub fn new() -> Result<Self, String> {
+        Ok(Self {
+            backoff: PollTiFlashBackoffContext::new(
+                POLL_TIFLASH_BACKOFF_MIN_TICK,
+                POLL_TIFLASH_BACKOFF_MAX_TICK,
+                POLL_TIFLASH_BACKOFF_CAPACITY,
+                POLL_TIFLASH_BACKOFF_RATE,
+            )?,
+            ..Self::default()
+        })
     }
 }
 
-impl BackoffElement {
-    // Go Tick grows BEFORE incrementing, including float-to-int truncation.
-    fn tick(&mut self) -> bool {
-        let grew = self.counter >= self.threshold as usize;
-        if grew {
-            self.threshold = (self.threshold.max(1.0) * 1.5).min(10.0);
-            self.counter = 0;
+/// Go `AvailableTableID`: an available table waiting for its progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AvailableTableID {
+    pub id: i64,
+    pub is_partition: bool,
+}
+
+/// Go `PollAvailableTableProgress`: refreshes the progress of at most
+/// `RefreshProgressMaxTableCount` available tables, dropping each from the
+/// queue; a table dropped, truncated or without a replica since, or whose
+/// progress fails, just leaves the queue.
+pub fn poll_available_table_progress(
+    schemas: &tidb_infoschema::SessionExtendedInfoSchema,
+    poll_tiflash_context: &mut TiFlashManagementContext,
+) {
+    let mut poll_max_count = REFRESH_PROGRESS_MAX_TABLE_COUNT;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/PollAvailableTableProgressMaxCount", |val| {
+        poll_max_count = val.int() as u64;
+    });
+    let replica_tables = replica_tables(schemas);
+    while poll_max_count > 0 {
+        let Some(available_table_id) = poll_tiflash_context.updating_progress_tables.pop_front() else {
+            break;
+        };
+        poll_max_count -= 1;
+        let id = available_table_id.id;
+        let Some(table) = replica_tables.iter().find(|table| table.id == id) else {
+            tidb_ddl_logutil::ddl_logger().info(
+                if available_table_id.is_partition {
+                    "get table by partition failed, may be dropped or truncated"
+                } else {
+                    "get table id failed, may be dropped or truncated"
+                },
+                &[Field::new(if available_table_id.is_partition { "partitionID" } else { "tableID" }, Value::I64(id))],
+            );
+            continue;
+        };
+        let cse = &tidb_config::config_tree::config::get_global_config().cse;
+        let mut tiflash_progress = 1.0;
+        let mut columnar_progress = 1.0;
+        if cse.is_tiflash_enabled() {
+            match tidb_domain_infosync::tiflash_manager::tiflash_replica_manager().calculate_tiflash_progress(
+                id,
+                table.count,
+                &poll_tiflash_context.tiflash_stores,
+            ) {
+                Ok((progress, _)) => tiflash_progress = progress,
+                Err(_) => continue,
+            }
         }
-        self.counter += 1;
-        self.total += 1;
-        grew
+        if cse.is_columnar_store_enabled() {
+            match tidb_domain_infosync::tiflash_manager::calculate_columnar_progress(id, &poll_tiflash_context.tikv_stores) {
+                Ok(progress) => columnar_progress = progress,
+                Err(error) => {
+                    tidb_ddl_logutil::ddl_logger().error(
+                        "calculate columnar progress failed",
+                        &[
+                            zap_error(&error),
+                            Field::new("tableID", Value::I64(id)),
+                            Field::new("IsPartition", Value::Bool(available_table_id.is_partition)),
+                        ],
+                    );
+                    continue;
+                }
+            }
+        }
+        tidb_domain_infosync::tiflash_manager::update_tiflash_progress_cache(id, tiflash_progress.min(columnar_progress));
+    }
+}
+
+/// Go `TiFlashTick`: a backoff threshold.
+pub type TiFlashTick = f64;
+
+/// Go `PollTiFlashBackoffMaxTick`.
+pub const POLL_TIFLASH_BACKOFF_MAX_TICK: TiFlashTick = 10.0;
+/// Go `PollTiFlashBackoffMinTick`.
+pub const POLL_TIFLASH_BACKOFF_MIN_TICK: TiFlashTick = 1.0;
+/// Go `PollTiFlashBackoffCapacity`.
+pub const POLL_TIFLASH_BACKOFF_CAPACITY: i64 = 1000;
+/// Go `PollTiFlashBackoffRate`.
+pub const POLL_TIFLASH_BACKOFF_RATE: TiFlashTick = 1.5;
+
+/// Go `PollTiFlashBackoffElement`: `counter` increases every tick; once it
+/// reaches `threshold` it resets while `threshold` grows. `total_counter`
+/// counts every tick since the element was created.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PollTiFlashBackoffElement {
+    pub counter: i64,
+    pub threshold: TiFlashTick,
+    pub total_counter: i64,
+}
+
+impl PollTiFlashBackoffElement {
+    /// Go `NewPollTiFlashBackoffElement`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            counter: 0,
+            threshold: POLL_TIFLASH_BACKOFF_MIN_TICK,
+            total_counter: 0,
+        }
+    }
+
+    /// Go `NeedGrow`.
+    #[must_use]
+    pub fn need_grow(&self) -> bool {
+        self.counter >= self.threshold as i64
+    }
+
+    /// Go `doGrow`.
+    fn do_grow(&mut self, min_threshold: TiFlashTick, max_threshold: TiFlashTick, rate: TiFlashTick) {
+        if self.threshold < min_threshold {
+            self.threshold = min_threshold;
+        }
+        if self.threshold * rate > max_threshold {
+            self.threshold = max_threshold;
+        } else {
+            self.threshold *= rate;
+        }
+        self.counter = 0;
+    }
+
+    /// Go `MaybeGrow`.
+    fn maybe_grow(&mut self, min_threshold: TiFlashTick, max_threshold: TiFlashTick, rate: TiFlashTick) -> bool {
+        if !self.need_grow() {
+            return false;
+        }
+        self.do_grow(min_threshold, max_threshold, rate);
+        true
+    }
+}
+
+impl Default for PollTiFlashBackoffElement {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Go `PollTiFlashBackoffContext`: every backoff state, at most `capacity`
+/// tables.
+#[derive(Debug)]
+pub struct PollTiFlashBackoffContext {
+    pub min_threshold: TiFlashTick,
+    pub max_threshold: TiFlashTick,
+    pub capacity: i64,
+    pub rate: TiFlashTick,
+    elements: HashMap<i64, PollTiFlashBackoffElement>,
+}
+
+impl PollTiFlashBackoffContext {
+    /// Go `NewPollTiFlashBackoffContext`.
+    ///
+    /// # Errors
+    ///
+    /// Go's messages for an inverted range, a minimum below one, a negative
+    /// capacity or a rate of at most one.
+    pub fn new(
+        min_threshold: TiFlashTick,
+        max_threshold: TiFlashTick,
+        capacity: i64,
+        rate: TiFlashTick,
+    ) -> Result<Self, String> {
+        if max_threshold < min_threshold {
+            return Err("`maxThreshold` should always be larger than `minThreshold`".to_owned());
+        }
+        if min_threshold < 1.0 {
+            return Err("`minThreshold` should not be less than 1".to_owned());
+        }
+        if capacity < 0 {
+            return Err("negative `capacity`".to_owned());
+        }
+        if rate <= 1.0 {
+            return Err("`rate` should always be larger than 1".to_owned());
+        }
+        Ok(Self {
+            min_threshold,
+            max_threshold,
+            capacity,
+            rate,
+            elements: HashMap::new(),
+        })
+    }
+
+    /// Go `Tick`: whether the threshold grew during this tick, whether `id`
+    /// is in the pool, and how many ticks it has counted.
+    pub fn tick(&mut self, id: i64) -> (bool, bool, i64) {
+        let (min, max, rate) = (self.min_threshold, self.max_threshold, self.rate);
+        let Some(e) = self.elements.get_mut(&id) else {
+            return (false, false, 0);
+        };
+        let grew = e.maybe_grow(min, max, rate);
+        e.counter += 1;
+        e.total_counter += 1;
+        (grew, true, e.total_counter)
+    }
+
+    /// Go `Remove`.
+    pub fn remove(&mut self, id: i64) -> bool {
+        self.elements.remove(&id).is_some()
+    }
+
+    /// Go `Get`.
+    #[must_use]
+    pub fn get(&self, id: i64) -> Option<&PollTiFlashBackoffElement> {
+        self.elements.get(&id)
+    }
+
+    /// Go `Put`: records `id` when there is room.
+    pub fn put(&mut self, id: i64) -> bool {
+        if self.elements.contains_key(&id) {
+            return true;
+        }
+        if (self.len() as i64) < self.capacity {
+            self.elements.insert(id, PollTiFlashBackoffElement::new());
+            return true;
+        }
+        false
+    }
+
+    /// Go `Len`.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.elements.len()
+    }
+
+    /// Whether the pool is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.elements.is_empty()
+    }
+}
+
+impl Default for PollTiFlashBackoffContext {
+    /// Go `NewTiFlashManagementContext`'s backoff.
+    fn default() -> Self {
+        Self::new(
+            POLL_TIFLASH_BACKOFF_MIN_TICK,
+            POLL_TIFLASH_BACKOFF_MAX_TICK,
+            POLL_TIFLASH_BACKOFF_CAPACITY,
+            POLL_TIFLASH_BACKOFF_RATE,
+        )
+        .expect("Go's backoff constants are valid")
     }
 }
 
@@ -247,6 +497,9 @@ impl TiFlashReplicaManager {
     /// Starts one worker whose returned owner must be retained until node shutdown.
     pub fn spawn(self) -> TiFlashReplicaPoller {
         TiFlashReplicaPoller::start(move || {
+            if !self.ddl.is_tiflash_poll_enabled() {
+                return;
+            }
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/BeforeRefreshTiFlashTickerLoop").is_some() {
                 return;
             }
@@ -259,7 +512,7 @@ impl TiFlashReplicaManager {
                 }
             }
             if tidb_config_kerneltype::is_next_gen() && self.ddl.is_owner() {
-                let tick = self.state.lock().expect("TiFlash poll state").counter;
+                let tick = self.state.lock().expect("TiFlash poll state").ctx.poll_counter;
                 self.refresh_tiflash_placement_rules(&self.catalog.get_latest(), tick);
             }
         })
@@ -294,7 +547,7 @@ impl TiFlashReplicaManager {
         }
         let catalog = self.catalog.get_latest();
         let mut state = self.state.lock().expect("TiFlash poll state");
-        if state.counter % 5 == 0 {
+        if state.ctx.poll_counter % 5 == 0 {
             // Go `updateTiFlashWriteStores`: `infosync.GetTiFlashStoresStat`.
             match tidb_domain_infosync::tiflash_manager::get_tiflash_stores_stat() {
                 // Go `updateTiFlashWriteStores`: the TiFlash read nodes are
@@ -306,18 +559,24 @@ impl TiFlashReplicaManager {
                         .into_iter()
                         .filter(|store| !is_tiflash(&store.store) || is_tiflash_write_http_resp(&store.store))
                         .partition(|store| is_tiflash(&store.store));
-                    state.tiflash_stores = tiflash_stores;
-                    state.tikv_stores = tikv_stores;
+                    state.ctx.tiflash_stores = tiflash_stores;
+                    state.ctx.tikv_stores = tikv_stores;
                 }
                 Err(error) => {
-                    state.counter = 0;
+                    state.ctx.poll_counter = 0;
                     return Err(error);
                 }
             }
         }
-        state.counter += 1;
-        let stores = state.tiflash_stores.clone();
-        let tikv_stores = state.tikv_stores.clone();
+        // Go `refreshTiFlashTicker`: a test marks one TiFlash store down.
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/OneTiFlashStoreDown", |_| {
+            if let Some(store) = state.ctx.tiflash_stores.first_mut() {
+                store.store.state_name = "Down".to_owned();
+            }
+        });
+        state.ctx.poll_counter += 1;
+        let stores = state.ctx.tiflash_stores.clone();
+        let tikv_stores = state.ctx.tikv_stores.clone();
         let cse = &tidb_config::config_tree::config::get_global_config().cse;
         let check_tiflash = cse.is_tiflash_enabled();
         let check_columnar = cse.is_columnar_store_enabled();
@@ -328,56 +587,39 @@ impl TiFlashReplicaManager {
         if stores.is_empty() && replica_tables.is_empty() {
             return Ok(());
         }
-        // Bounded refresh of already available replicas, as PollAvailableTableProgress.
-        for _ in 0..1000 {
-            let Some(id) = state.pending.pop_front() else {
-                break;
-            };
-            let Some(table) = replica_tables.iter().find(|table| table.id == id) else {
-                continue;
-            };
-            let mut tiflash_progress = 1.0;
-            let mut columnar_progress = 1.0;
-            if check_tiflash {
-                match self.progress(id, table.count, &stores) {
-                    Ok((_, progress)) => tiflash_progress = progress,
-                    Err(_) => continue,
+        poll_available_table_progress(&catalog, &mut state.ctx);
+        // Go `refreshTiFlashTicker`: a test waits while a physical table the
+        // poller collected is in neither the table nor the partition map yet.
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/waitForAddPartition", |val| {
+            for table in &replica_tables {
+                let latest = self.catalog.get_latest();
+                if latest.table_by_id(table.id).is_none() && latest.find_table_by_partition_id(table.id).is_none() {
+                    tidb_ddl_logutil::ddl_logger().info("waitForAddPartition", &[]);
+                    std::thread::sleep(Duration::from_secs(val.int() as u64));
                 }
             }
-            if check_columnar {
-                match tidb_domain_infosync::tiflash_manager::calculate_columnar_progress(id, &tikv_stores) {
-                    Ok(progress) => columnar_progress = progress,
-                    Err(error) => {
-                        tidb_ddl_logutil::ddl_logger().error(
-                            "calculate columnar progress failed",
-                            &[
-                                zap_error(&error),
-                                Field::new("tableID", Value::I64(id)),
-                                Field::new("IsPartition", Value::Bool(table.is_partition)),
-                            ],
-                        );
-                        continue;
-                    }
-                }
-            }
-            self.record_progress(&mut state, id, tiflash_progress.min(columnar_progress));
-        }
-        let refill_pending = state.pending.is_empty();
+        });
+        let refill_pending = state.ctx.updating_progress_tables.is_empty();
 
         for table in &replica_tables {
             let table_id = table.id;
             let count = table.count;
-            if table.available || table.logical_available {
+            let mut available = table.available;
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/ddl/PollTiFlashReplicaStatusReplacePrevAvailableValue",
+                |val| available = val.bool(),
+            );
+            if available || table.logical_available {
                 if refill_pending {
-                    state.pending.push_front(table_id);
+                    state.ctx.updating_progress_tables.push_front(AvailableTableID {
+                        id: table_id,
+                        is_partition: table.is_partition,
+                    });
                 }
                 continue;
             }
-            if state
-                .backoff
-                .get_mut(&table_id)
-                .is_some_and(|entry| !entry.tick())
-            {
+            let (enabled, inqueue, _) = state.ctx.backoff.tick(table_id);
+            if inqueue && !enabled {
                 tidb_ddl_logutil::ddl_logger().info(
                     "Escape checking available status due to backoff",
                     &[Field::new("tableId", Value::I64(table_id))],
@@ -427,12 +669,17 @@ impl TiFlashReplicaManager {
             // where availProgress is the ONE-replica progress (every
             // region carries at least one learner peer) bounded by the
             // columnar one.
-            let available = one_replica_progress >= 1.0;
+            let mut available = one_replica_progress >= 1.0;
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/ddl/PollTiFlashReplicaStatusReplaceCurAvailableValue",
+                |val| available = val.bool(),
+            );
             self.record_progress(&mut state, table_id, full_progress);
+            // Go: keep the table in backoff until all replicas are built.
             if full_progress == 1.0 {
-                state.backoff.remove(&table_id);
-            } else if state.backoff.len() < 1000 {
-                state.backoff.entry(table_id).or_default();
+                state.ctx.backoff.remove(table_id);
+            } else {
+                state.ctx.backoff.put(table_id);
             }
             // Go ddl_tiflash_api.go:505-515.
             let progress_fields = [
@@ -450,6 +697,10 @@ impl TiFlashReplicaManager {
                 "Tiflash replica is available and all Region replicas have been built"
             };
             tidb_ddl_logutil::ddl_logger().info(message, &progress_fields);
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/skipUpdateTableReplicaInfoInLoop").is_some() {
+                continue;
+            }
+            // Will call `onUpdateFlashReplicaStatus` to update `TiFlashReplica`.
             if let Err((code, error)) = self.ddl.update_replica_status(table_id, available) {
                 let fields = [
                     zap_error(&error),
@@ -775,19 +1026,20 @@ mod tests {
 
     #[test]
     fn tiflash_batch_backoff_grows_before_increment_with_fractional_thresholds() {
-        let mut entry = BackoffElement::default();
-        assert!(!entry.tick());
-        assert!(entry.tick());
-        assert_eq!(entry.threshold, 1.5);
-        assert!(entry.tick());
-        assert_eq!(entry.threshold, 2.25);
-        assert!(!entry.tick());
-        assert!(entry.tick());
+        let mut backoff = PollTiFlashBackoffContext::default();
+        assert!(backoff.put(1));
+        assert!(!backoff.tick(1).0);
+        assert!(backoff.tick(1).0);
+        assert_eq!(backoff.get(1).unwrap().threshold, 1.5);
+        assert!(backoff.tick(1).0);
+        assert_eq!(backoff.get(1).unwrap().threshold, 2.25);
+        assert!(!backoff.tick(1).0);
+        assert!(backoff.tick(1).0);
         for _ in 0..200 {
-            entry.tick();
+            backoff.tick(1);
         }
-        assert_eq!(entry.threshold, 10.0);
-        assert_eq!(entry.total, 205);
+        assert_eq!(backoff.get(1).unwrap().threshold, 10.0);
+        assert_eq!(backoff.get(1).unwrap().total_counter, 205);
     }
 
     /// Fifty ticks from unchanged Go master backoff source, not a Rust-derived expectation.
@@ -845,13 +1097,16 @@ mod tests {
             (false, 10.0, 10),
             (true, 10.0, 1),
         ];
-        let mut entry = BackoffElement::default();
+        let mut backoff = PollTiFlashBackoffContext::default();
+        assert!(backoff.put(1));
         for (index, (grew, threshold, counter)) in expected.into_iter().enumerate() {
+            let grew_now = backoff.tick(1).0;
+            let entry = backoff.get(1).unwrap();
             assert_eq!(
-                (entry.tick(), entry.threshold, entry.counter),
+                (grew_now, entry.threshold, entry.counter),
                 (grew, threshold, counter)
             );
-            assert_eq!(entry.total, index + 1);
+            assert_eq!(entry.total_counter, index as i64 + 1);
         }
     }
 

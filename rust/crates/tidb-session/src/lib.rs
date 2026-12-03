@@ -3050,6 +3050,13 @@ impl Session {
         self.node().mock_tiflash_stores()
     }
 
+    /// Go `ddl.EnableTiFlashPoll(dom.DDL())` (`true`) /
+    /// `ddl.DisableTiFlashPoll(dom.DDL())` (`false`).
+    #[doc(hidden)]
+    pub fn set_tiflash_poll_for_test(&self, enable: bool) {
+        self.node().set_tiflash_poll(enable);
+    }
+
     /// Go `dom.StatsHandle().DDL().DDLEventCh()` on this session's node.
     #[doc(hidden)]
     pub fn stats_ddl_event_ch_for_test(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {

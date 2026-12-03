@@ -213,11 +213,19 @@ fn check_system_schema_id(
 
 /// Go `oracle.GetTimeFromTS(ts).Format(types.TimeFSPFormat)`.
 fn flashback_ts_string(ts: u64) -> String {
-    chrono::DateTime::from_timestamp_millis(physical(ts))
+    let time = chrono::DateTime::from_timestamp_millis(physical(ts))
         .expect("a TSO's physical part is a valid instant")
-        .with_timezone(&chrono::Local)
-        .format("%Y-%m-%d %H:%M:%S%.6f")
-        .to_string()
+        .with_timezone(&chrono::Local);
+    // Go `types.TimeFSPFormat` ("2006-01-02 15:04:05.999999"): the fraction
+    // without its trailing zeros, and no point for a whole second.
+    let mut formatted = time.format("%Y-%m-%d %H:%M:%S").to_string();
+    let fraction = format!("{:06}", time.timestamp_subsec_micros());
+    let fraction = fraction.trim_end_matches('0');
+    if !fraction.is_empty() {
+        formatted.push('.');
+        formatted.push_str(fraction);
+    }
+    formatted
 }
 
 /// Go `checkAndSetFlashbackClusterInfo`.

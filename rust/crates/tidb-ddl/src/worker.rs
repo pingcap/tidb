@@ -1596,6 +1596,8 @@ where
     job_version_detector: Mutex<Option<(Sender<()>, JoinHandle<()>)>>,
     /// Go `JobSubmitter`: every job this node's sessions submit.
     submitter: crate::job_submitter::JobSubmitter,
+    /// Go `enableTiFlashPoll`: whether `PollTiFlashRoutine` polls.
+    enable_tiflash_poll: AtomicBool,
 }
 
 /// Go `ddl.Start`'s owner half.
@@ -1851,7 +1853,18 @@ where
             min_job_id_worker: Mutex::new(Some(min_job_id_worker)),
             clean_up_temp_dir_loop: Mutex::new(clean_up_temp_dir_loop),
             job_version_detector: Mutex::new(job_version_detector),
+            enable_tiflash_poll: AtomicBool::new(true),
         })
+    }
+
+    /// Go `EnableTiFlashPoll`.
+    pub fn enable_tiflash_poll(&self) {
+        self.enable_tiflash_poll.store(true, Ordering::SeqCst);
+    }
+
+    /// Go `DisableTiFlashPoll`.
+    pub fn disable_tiflash_poll(&self) {
+        self.enable_tiflash_poll.store(false, Ordering::SeqCst);
     }
 
     fn reload_catalog(&self) -> Result<(), String> {
@@ -4279,6 +4292,10 @@ where
 {
     fn is_owner(&self) -> bool {
         self.owner.is_owner()
+    }
+
+    fn is_tiflash_poll_enabled(&self) -> bool {
+        self.enable_tiflash_poll.load(Ordering::SeqCst)
     }
 
     fn update_replica_status(&self, table_id: i64, available: bool) -> Result<(), (u16, String)> {

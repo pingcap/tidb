@@ -993,9 +993,25 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   infosync.*), so a mock-TiFlash stack drives it; [x] 3 every unistore
   stack runs PollTiFlashRoutine (Go's domain does), PollTiFlashInterval is
   settable, TestKit::new_with_tiflash_context is createTiFlashContext;
-  [ ] 4 the tests: 9 of 32 ported (TestTiFlashReplicaAvailable,
-  TestSetPlacementRuleNormal, PartitionTable{Normal,Block}, Truncate/
-  FailTruncate/DropPartition, TruncateTable, Massive).
+  [ ] 4 the tests: 29 of 32 ported. Left: the three that need Go's mock
+  GC worker (TestTiFlashNoRedundantPDRules, TestSetPlacementRuleWithGCWorker,
+  TestTiFlashReorgPartition); tidb-gcworker sits above tidb-session, so
+  they go to a tidb-gcworker (or tidb-server) test target over TestKit's
+  stack. Batch 2 ported the poller's failpoints (OneTiFlashStoreDown x2,
+  PollAvailableTableProgressMaxCount, waitForAddPartition,
+  PollTiFlashReplicaStatusReplace{Prev,Cur}AvailableValue,
+  skipUpdateTableReplicaInfoInLoop, BatchAddTiFlashSendDone,
+  FastFailCheckTiFlashPendingTables), Go's PollTiFlashBackoffContext,
+  TiFlashManagementContext and PollAvailableTableProgress whole, and the
+  ddl's enableTiFlashPoll switch. Found and fixed: DROP TABLE kept the
+  table's TiFlash progress (Go onDropTableOrView deletes it); a killed
+  ALTER DATABASE SET TIFLASH REPLICA returned OK (Go convertKillFlag ->
+  1317) and a cancelled/interrupted job counted as a failure (Go returns
+  it); flashback's timestamp printed six fraction digits (Go
+  TimeFSPFormat trims); a plain errors.Errorf refusal printed `[:1105]`
+  (Go: bare message before the job, `[ddl:-1]` from a job -- toTError).
+  Go-master drift noted, not ported: checkColumnarStorageEnabled in the
+  batch loop (CSE columnar only).
   Found and fixed on the way: Go DoDDLJobWrapper's `case <-e.ctx.Done()`
   (a statement waiting for its job returns context canceled when the DDL
   closes; Rust waited forever, hanging teardown).

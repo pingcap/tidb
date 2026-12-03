@@ -4666,6 +4666,10 @@ fn plan_persisted_drop_table_job_step(
             meta.drop_table_or_view(database_id, table.id).map_err(meta_error)?;
             meta.auto_ids(database_id, table.id).delete().map_err(meta_error)?;
         }
+        if table.tiflash_replica.is_some() {
+            // Go `infosync.DeleteTiFlashTableSyncProgress`.
+            tidb_domain_infosync::tiflash_manager::delete_tiflash_table_sync_progress(&table);
+        }
         // Go `asyncNotifyEvent(NewDropTableEvent)` for a table.
         if !table.is_sequence()
             && !table.is_view()

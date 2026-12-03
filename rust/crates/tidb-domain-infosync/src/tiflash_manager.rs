@@ -1101,7 +1101,15 @@ pub fn calculate_tiflash_progress(
     let mut regions_with_peer = std::collections::HashSet::new();
     let mut peer_count = 0usize;
     for store in tiflash_stores {
-        let store_regions: std::collections::HashSet<_> = match collect(&store.store.status_address)
+        let mut collected = collect(&store.store.status_address);
+        // Go `getTiFlashPeerWithoutLagCount`: a test answers a Down store
+        // with an error.
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/domain/infosync/OneTiFlashStoreDown", |_| {
+            if store.store.state_name == "Down" {
+                collected = Err("mock TiFlash down".to_owned());
+            }
+        });
+        let store_regions: std::collections::HashSet<_> = match collected
         {
             Ok(regions) => regions.into_iter().collect(),
             // Down, offline or tombstone stores are skipped: PD migrates
