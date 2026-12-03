@@ -696,7 +696,7 @@ func readCreateMaterializedViewBuildResult(ctx context.Context, se *sess.Session
 	}
 	var result mviewBuildResult
 	if err = json.Unmarshal(rows[0].GetBytes(0), &result); err != nil {
-		return 0, errors.Annotate(err, "decode materialized view build result")
+		return 0, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: decode persisted build result: " + err.Error())
 	}
 	if result.ReadTS == 0 {
 		return 0, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: invalid persisted build read tso")
@@ -705,6 +705,11 @@ func readCreateMaterializedViewBuildResult(ctx context.Context, se *sess.Session
 }
 
 func (w *worker) loadCreateMaterializedViewBuildResult(ctx context.Context, jobID, tableID int64) (uint64, error) {
+	var loadErr error
+	failpoint.InjectCall("beforeLoadCreateMaterializedViewBuildResult", jobID, &loadErr)
+	if loadErr != nil {
+		return 0, errors.Trace(loadErr)
+	}
 	// The outer DDL transaction can predate the completed build's checkpoint.
 	// Read through another session so retries observe the committed result.
 	sctx, err := w.sessPool.Get()
@@ -735,53 +740,87 @@ func (w *worker) finishCreateMaterializedViewBuild(ctx context.Context, job *mod
 	}
 	defer w.sessPool.Put(sctx)
 	se := sess.NewSession(sctx)
-	backoffer := backoff.NewExponential(scheduler.RetrySQLInterval, 2, scheduler.RetrySQLMaxInterval)
-	err = handle.RunWithRetry(ctx, scheduler.RetrySQLTimes, backoffer, logutil.DDLLogger().With(zap.Int64("jobID", job.ID)),
-		func(ctx context.Context) (bool, error) {
-			if err := w.isReorgRunnable(ctx, false); err != nil {
-				return false, err
+	retryTimes := scheduler.RetrySQLTimes
+	retryInterval, retryMaxInterval := scheduler.RetrySQLInterval, scheduler.RetrySQLMaxInterval
+	failpoint.Inject("fastCreateMaterializedViewBuildResultRetry", func() {
+		retryTimes = 2
+		retryInterval, retryMaxInterval = 10*time.Millisecond, 10*time.Millisecond
+	})
+	backoffer := backoff.NewExponential(retryInterval, 2, retryMaxInterval)
+	for {
+		err = handle.RunWithRetry(ctx, retryTimes, backoffer, logutil.DDLLogger().With(zap.Int64("jobID", job.ID)),
+			func(ctx context.Context) (bool, error) {
+				if err := w.isReorgRunnable(ctx, false); err != nil {
+					return false, err
+				}
+				err := func() error {
+					if err := se.BeginPessimistic(ctx); err != nil {
+						return err
+					}
+					defer se.Rollback()
+					// Serialize with terminal job removal, so an old worker cannot
+					// recreate a checkpoint after the job's cleanup has completed.
+					rows, err := se.Execute(ctx, "SELECT job_id FROM mysql.tidb_ddl_job WHERE job_id = %? FOR UPDATE",
+						"lock-mview-build-job", job.ID)
+					if err != nil {
+						return err
+					}
+					if len(rows) == 0 {
+						return dbterror.ErrCancelledDDLJob
+					}
+					// Keep a previously committed result immutable. Retrying an
+					// uncertain commit must not replace the successful build's TSO.
+					_, err = se.Execute(ctx,
+						"INSERT INTO mysql.tidb_ddl_reorg (job_id, ele_id, ele_type, physical_id, reorg_meta) VALUES (%?, %?, %?, %?, %?) ON DUPLICATE KEY UPDATE reorg_meta = reorg_meta",
+						"save-mview-build-result", job.ID, job.TableID, mviewBuildElementType, job.TableID, result)
+					if err != nil {
+						return err
+					}
+					persistedTS, err := readCreateMaterializedViewBuildResult(ctx, se, job.ID, job.TableID)
+					if err != nil {
+						return err
+					}
+					if persistedTS != readTS {
+						return dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: conflicting persisted build read tso")
+					}
+					failpoint.InjectCall("beforeCreateMaterializedViewBuildResultCommit", job.ID, readTS, &err)
+					if err != nil {
+						return err
+					}
+					err = se.Commit(ctx)
+					failpoint.InjectCall("afterCreateMaterializedViewBuildResultCommit", job.ID, readTS, &err)
+					return err
+				}()
+				return err != nil && isRetryableError(err, true), err
+			})
+		if err == nil {
+			break
+		}
+		if runnableErr := w.isReorgRunnable(ctx, false); runnableErr != nil {
+			return errors.Trace(runnableErr)
+		}
+		if !isRetryableError(err, true) {
+			return errors.Trace(err)
+		}
+		// A failed commit response can hide a durable result. Keep the
+		// completed import and its original TSO until saving or a fresh read
+		// confirms success; the outer reorg driver can still yield normally.
+		persistedTS, loadErr := w.loadCreateMaterializedViewBuildResult(ctx, job.ID, job.TableID)
+		if loadErr != nil {
+			if !isRetryableError(loadErr, true) {
+				return errors.Trace(loadErr)
 			}
-			err := func() error {
-				if err := se.BeginPessimistic(ctx); err != nil {
-					return err
-				}
-				defer se.Rollback()
-				// Serialize with terminal job removal, so an old worker cannot
-				// recreate a checkpoint after the job's cleanup has completed.
-				rows, err := se.Execute(ctx, "SELECT job_id FROM mysql.tidb_ddl_job WHERE job_id = %? FOR UPDATE",
-					"lock-mview-build-job", job.ID)
-				if err != nil {
-					return err
-				}
-				if len(rows) == 0 {
-					return dbterror.ErrCancelledDDLJob
-				}
-				// Keep a previously committed result immutable. Retrying an
-				// uncertain commit must not replace the successful build's TSO.
-				_, err = se.Execute(ctx,
-					"INSERT INTO mysql.tidb_ddl_reorg (job_id, ele_id, ele_type, physical_id, reorg_meta) VALUES (%?, %?, %?, %?, %?) ON DUPLICATE KEY UPDATE reorg_meta = reorg_meta",
-					"save-mview-build-result", job.ID, job.TableID, mviewBuildElementType, job.TableID, result)
-				if err != nil {
-					return err
-				}
-				persistedTS, err := readCreateMaterializedViewBuildResult(ctx, se, job.ID, job.TableID)
-				if err != nil {
-					return err
-				}
-				if persistedTS != readTS {
-					return dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: conflicting persisted build read tso")
-				}
-				failpoint.InjectCall("beforeCreateMaterializedViewBuildResultCommit", job.ID, readTS, &err)
-				if err != nil {
-					return err
-				}
-				err = se.Commit(ctx)
-				failpoint.InjectCall("afterCreateMaterializedViewBuildResultCommit", job.ID, readTS, &err)
-				return err
-			}()
-			return err != nil && isRetryableError(err, true), err
-		})
-	if err != nil {
+			continue
+		}
+		if persistedTS == 0 {
+			continue
+		}
+		if persistedTS != readTS {
+			return dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: conflicting persisted build read tso")
+		}
+		break
+	}
+	if err := w.isReorgRunnable(ctx, false); err != nil {
 		return errors.Trace(err)
 	}
 	rc.setSnapshotVer(readTS)
