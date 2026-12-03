@@ -347,7 +347,9 @@ func (p *BasePhysicalPlan) CloneWithSelf(newCtx base.PlanContext, newSelf base.P
 		if prop == nil {
 			continue
 		}
-		base.childrenReqProps = append(base.childrenReqProps, prop.CloneEssentialFields())
+		clonedProp := prop.CloneEssentialFields()
+		clonedProp.SkipScanInfo = prop.SkipScanInfo
+		base.childrenReqProps = append(base.childrenReqProps, clonedProp)
 	}
 	return base, nil
 }
