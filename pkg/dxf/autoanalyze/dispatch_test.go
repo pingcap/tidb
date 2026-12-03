@@ -334,6 +334,9 @@ func TestKillDispatchedAutoAnalyze(t *testing.T) {
 		return len(tasks) == 1 && tasks[0][0] == "AutoAnalyze" && tasks[0][1] == "reverted" &&
 			len(dom.SysProcTracker().GetSysProcessList()) == 0
 	}, 30*time.Second, 50*time.Millisecond)
+	// The task carried the ID of the waiting process, which a KILL can reach.
+	tk.MustQuery("select json_extract(convert(meta using utf8mb4), '$.process_id') from (select meta from mysql.tidb_global_task " +
+		"union all select meta from mysql.tidb_global_task_history) tasks").Check(testkit.Rows(fmt.Sprint(waitingID)))
 
 	// The stats owner shuts down gracefully. The test kills only the process that waits for the
 	// task, as for a task that runs on another node. The wait ends, and the task continues.
