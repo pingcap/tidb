@@ -2471,7 +2471,11 @@ func (do *Domain) autoAnalyzeTableFailuresWorker() {
 				return
 			}
 			lastRefresh = time.Now()
-			do.updateAutoAnalyzeTableFailuresMetric()
+			if !do.updateAutoAnalyzeTableFailuresMetric() {
+				// The ownership was lost during the refresh. Refresh again on the first check
+				// as the owner, even if no check sees this instance as a non-owner in between.
+				lastRefresh = time.Time{}
+			}
 		})
 	}
 	check()
@@ -2492,22 +2496,26 @@ func resetAutoAnalyzeTableFailuresMetric() {
 	metrics.AutoAnalyzeTableFailuresUpdateTime.Set(0)
 }
 
-func (do *Domain) updateAutoAnalyzeTableFailuresMetric() {
+// updateAutoAnalyzeTableFailuresMetric refreshes the metric. It returns false if this instance
+// lost the stats ownership during the refresh, in which case the metric is cleared. A query
+// error returns true, so the worker waits for the normal interval before it tries again.
+func (do *Domain) updateAutoAnalyzeTableFailuresMetric() bool {
 	ctx, cancel := context.WithTimeout(handleutil.StatsCtx, autoAnalyzeTableFailuresQueryTimeout)
 	defer cancel()
 	maxFailures, err := do.StatsHandle().AutoAnalyze().MaxAutoAnalyzeFailuresPerTable(ctx, time.Now().Add(-autoAnalyzeTableFailuresWindow))
 	if err != nil {
 		// Keep the last value. The update time stops moving, so alerts can tell the value is stale.
 		logutil.BgLogger().Warn("get auto analyze failures per table failed", zap.Error(err))
-		return
+		return true
 	}
 	if !do.statsOwner.IsOwner() {
 		// The ownership was lost during the query. Do not publish the result.
 		resetAutoAnalyzeTableFailuresMetric()
-		return
+		return false
 	}
 	metrics.AutoAnalyzeTableFailures.Set(float64(maxFailures))
 	metrics.AutoAnalyzeTableFailuresUpdateTime.Set(float64(time.Now().Unix()))
+	return true
 }
 
 // callWithRecover calls fn and recovers a panic in it. gcStatsWorker uses it for each
