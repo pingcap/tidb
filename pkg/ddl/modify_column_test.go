@@ -22,11 +22,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -1909,7 +1911,13 @@ func TestModifyColumnResumeLegacyReorgStageAfterOwnerChange(t *testing.T) {
 			if checkpoint.multipleIdxs {
 				admin.MustExec("alter table t add index idx2(b, id)")
 			}
-			admin.MustExec("insert into t values (1, '10'), (2, '20')")
+			var expectedRows []string
+			for i := range 10 {
+				id := i * 10000
+				admin.MustExec("insert into t values (?, ?)", id, fmt.Sprint(id))
+				expectedRows = append(expectedRows, fmt.Sprintf("%d %d", id, id))
+			}
+			admin.MustQuery("split table t between (0) and (100000) regions 10").Check(testkit.Rows("10 1"))
 
 			oldOwner, nextOwner := tc.GetDomain(0), tc.GetDomain(1)
 			if !oldOwner.DDL().OwnerManager().IsOwner() {
@@ -1920,34 +1928,69 @@ func TestModifyColumnResumeLegacyReorgStageAfterOwnerChange(t *testing.T) {
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta", func(m *model.DDLReorgMeta) {
 				m.IsFastReorg = false
 				m.IsDistReorg = false
+				m.Concurrency.Store(1)
 			})
 			ready := make(chan int64, 1)
 			resume := make(chan struct{})
 			release := sync.OnceFunc(func() { close(resume) })
 			defer release()
 			handoff := make(chan struct{})
-			restartedIndex := make(chan struct{}, 1)
-			var pause sync.Once
-			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
-				if job.Type != model.ActionModifyColumn || job.SchemaState != model.StateWriteReorganization {
+			progressed := make(chan struct{})
+			type scanCheckpoint struct {
+				snapshot uint64
+				startKey kv.Key
+			}
+			resumedScan := make(chan scanCheckpoint, 1)
+			var initialStartKey kv.Key
+			var targetStage atomic.Bool
+			var finishedTasks atomic.Int32
+			var pause, pauseBackfill, recordInitialScan, recordResumedScan sync.Once
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWritePhysicalTableRecord", func(job *model.Job, startKey kv.Key) {
+				if job.Type != model.ActionModifyColumn || job.ReorgMeta.Stage != checkpoint.stage {
 					return
 				}
+				targetStage.Store(true)
 				select {
 				case <-handoff:
-					if job.ReorgMeta.Stage == model.ReorgStageModifyColumnRecreateIndex && job.SnapshotVer == 0 {
-						select {
-						case restartedIndex <- struct{}{}:
-						default:
-						}
-					}
+					recordResumedScan.Do(func() {
+						resumedScan <- scanCheckpoint{snapshot: job.SnapshotVer, startKey: startKey.Clone()}
+					})
 				default:
+					recordInitialScan.Do(func() { initialStartKey = startKey.Clone() })
 				}
-				if (job.SnapshotVer == 0) == checkpoint.beforeBackfill && job.ReorgMeta.Stage == checkpoint.stage {
-					pause.Do(func() {
-						ready <- job.ID
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterHandleBackfillTask", func(_ int64) {
+				if !checkpoint.beforeBackfill && targetStage.Load() && finishedTasks.Add(1) == 5 {
+					// One worker checkpoints every four tasks. Hold the fifth result
+					// so the old collector cannot advance the checkpoint after handoff.
+					<-resume
+				}
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterUpdateReorgMeta", func() {
+				if !checkpoint.beforeBackfill && targetStage.Load() {
+					pauseBackfill.Do(func() {
+						close(progressed)
 						<-resume
 					})
 				}
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+				if job.Type != model.ActionModifyColumn || job.SchemaState != model.StateWriteReorganization || job.ReorgMeta.Stage != checkpoint.stage {
+					return
+				}
+				if !checkpoint.beforeBackfill {
+					select {
+					case <-progressed:
+					default:
+						return
+					}
+				}
+				// Pause the scheduler only after it commits the advanced checkpoint's
+				// job metadata, so the test can replace it without racing another step.
+				pause.Do(func() {
+					ready <- job.ID
+					<-resume
+				})
 			})
 
 			ddlCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -1989,7 +2032,7 @@ func TestModifyColumnResumeLegacyReorgStageAfterOwnerChange(t *testing.T) {
 			var legacyJob model.Job
 			require.NoError(t, json.Unmarshal(encoded, &legacyJob))
 			require.Equal(t, model.ReorgStageNone, legacyJob.ReorgMeta.Stage)
-			element, _, _, _, err := ddl.NewReorgHandlerForTest(admin.Session()).GetDDLReorgHandle(&legacyJob)
+			element, savedStartKey, savedEndKey, _, err := ddl.NewReorgHandlerForTest(admin.Session()).GetDDLReorgHandle(&legacyJob)
 			if checkpoint.beforeBackfill {
 				require.Zero(t, legacyJob.SnapshotVer)
 				require.Equal(t, model.ReorgTypeNone, legacyJob.ReorgMeta.ReorgTp)
@@ -1998,6 +2041,8 @@ func TestModifyColumnResumeLegacyReorgStageAfterOwnerChange(t *testing.T) {
 				require.NotZero(t, legacyJob.SnapshotVer)
 				require.NoError(t, err)
 				require.Equal(t, checkpoint.elementKey, element.TypeKey)
+				require.Greater(t, savedStartKey.Cmp(initialStartKey), 0, "checkpoint did not advance")
+				require.Less(t, savedStartKey.Cmp(savedEndKey), 0, "backfill already finished")
 			}
 			admin.MustExec("update mysql.tidb_ddl_job set job_meta = ? where job_id = ?", string(encoded), jobID)
 
@@ -2011,22 +2056,22 @@ func TestModifyColumnResumeLegacyReorgStageAfterOwnerChange(t *testing.T) {
 			case <-time.After(30 * time.Second):
 				t.Fatal("DDL did not finish after the legacy job changed owner")
 			}
-			if checkpoint.stage == model.ReorgStageModifyColumnRecreateIndex {
-				select {
-				case <-restartedIndex:
-					if !checkpoint.restartIndexes {
-						t.Fatal("legacy index checkpoint was restarted")
-					}
-				default:
-					if checkpoint.restartIndexes {
-						t.Fatal("multiple indexes were not restarted from the beginning")
-					}
+			select {
+			case scan := <-resumedScan:
+				if checkpoint.restartIndexes {
+					require.Greater(t, scan.snapshot, legacyJob.SnapshotVer)
+					require.Equal(t, initialStartKey, scan.startKey, "multiple indexes did not restart from the beginning")
+				} else if !checkpoint.beforeBackfill {
+					require.Equal(t, legacyJob.SnapshotVer, scan.snapshot, "legacy snapshot was reset")
+					require.Equal(t, savedStartKey, scan.startKey, "legacy checkpoint was reset")
 				}
+			default:
+				t.Fatal("no backfill scan after owner change")
 			}
-			admin.MustQuery("select id, b from t order by id").Check(testkit.Rows("1 10", "2 20"))
-			admin.MustQuery("select id, b from t use index(idx) where b in (10, 20) order by id").Check(testkit.Rows("1 10", "2 20"))
+			admin.MustQuery("select id, b from t order by id").Check(testkit.Rows(expectedRows...))
+			admin.MustQuery("select id, b from t force index(idx) order by id").Check(testkit.Rows(expectedRows...))
 			if checkpoint.multipleIdxs {
-				admin.MustQuery("select id, b from t use index(idx2) where b in (10, 20) order by id").Check(testkit.Rows("1 10", "2 20"))
+				admin.MustQuery("select id, b from t force index(idx2) order by id").Check(testkit.Rows(expectedRows...))
 			}
 			admin.MustExec("admin check table t")
 		})
