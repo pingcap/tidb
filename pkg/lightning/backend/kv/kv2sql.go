@@ -95,8 +95,7 @@ func (t *TableKVDecoder) IterRawIndexKeys(h kv.Handle, rawRow []byte, fn func([]
 	evalCtx := t.se.GetExprCtx().GetEvalCtx()
 	ec, loc := evalCtx.ErrCtx(), evalCtx.Location()
 	for _, index := range indices {
-		// skip clustered PK
-		if index.Meta().Primary && isCommonHandle {
+		if index.Meta().IsNgramBloomIndex() || (index.Meta().Primary && isCommonHandle) {
 			continue
 		}
 

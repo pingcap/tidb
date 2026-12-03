@@ -518,7 +518,8 @@ func GetDropIndexInfos(
 	cols := tblInfo.Columns
 loop:
 	for _, idxInfo := range tblInfo.Indices {
-		if idxInfo.State != model.StatePublic {
+		// TiFlash builds NGRAM_BLOOM as it writes the imported data.
+		if idxInfo.State != model.StatePublic || idxInfo.IsNgramBloomIndex() {
 			remainIndexes = append(remainIndexes, idxInfo)
 			continue
 		}
@@ -593,6 +594,9 @@ loop:
 			colStrs = append(colStrs, colStr)
 		}
 		fmt.Fprintf(&buf, "(%s)", strings.Join(colStrs, ","))
+		if desiredIdxInfo.IsNgramBloomIndex() {
+			fmt.Fprintf(&buf, " USING %s GRAM_SIZE %d", desiredIdxInfo.Tp, desiredIdxInfo.NgramGramSize)
+		}
 
 		if desiredIdxInfo.Invisible {
 			fmt.Fprint(&buf, " INVISIBLE")

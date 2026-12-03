@@ -29,9 +29,12 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/executor/internal/builder"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
+	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/store/mockstore/unistore"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -61,6 +64,67 @@ func withMockTiFlash(nodes int) mockstore.MockTiKVStoreOption {
 		}),
 		mockstore.WithStoreType(mockstore.EmbedUnistore),
 	)
+}
+
+func TestTiFlashNGramBloomSwitch(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	const readVar = "select @@tidb_enable_tiflash_ngram_bloom"
+	tk.MustQuery(readVar).Check(testkit.Rows("1"))
+	tk.MustExec("set global tidb_enable_tiflash_ngram_bloom=off")
+	defer tk.MustExec("set global tidb_enable_tiflash_ngram_bloom=on")
+	other := testkit.NewTestKit(t, store)
+	other.MustQuery(readVar).Check(testkit.Rows("0"))
+	tk.MustQuery(readVar).Check(testkit.Rows("1"))
+	tk.MustQuery("select /*+ set_var(tidb_enable_tiflash_ngram_bloom=off) */ @@tidb_enable_tiflash_ngram_bloom").Check(testkit.Rows("0"))
+	tk.MustQuery("show warnings").Check(testkit.Rows())
+	tk.MustQuery(readVar).Check(testkit.Rows("1"))
+
+	// Check the actual DAG built for both stores, including the flags already set by this statement.
+	flags := func(storeType kv.StoreType) uint64 {
+		scan := plannercore.PhysicalTableScan{Table: &model.TableInfo{ID: 42}, StoreType: storeType}.Init(tk.Session().GetPlanCtx(), 0)
+		dag, err := builder.ConstructDAGReq(tk.Session(), []base.PhysicalPlan{scan}, storeType)
+		require.NoError(t, err)
+		return dag.Flags
+	}
+	for _, enabled := range []bool{true, false, true} {
+		tk.MustExec(fmt.Sprintf("set session tidb_enable_tiflash_ngram_bloom=%t", enabled))
+		tk.MustQuery("select 1").Check(testkit.Rows("1"))
+		baseFlags := tk.Session().GetSessionVars().StmtCtx.PushDownFlags()
+		require.Equal(t, baseFlags, flags(kv.TiKV))
+		wantFlags := baseFlags
+		if !enabled {
+			wantFlags |= model.FlagDisableTiFlashNGramBloom
+		}
+		require.Equal(t, wantFlags, flags(kv.TiFlash))
+	}
+}
+
+func TestNGramBloomAdminCheck(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t, mockstore.WithMockTiFlash(1)))
+	tk.MustExec("use test")
+	tk.MustExec(`create table t(label varchar(64), v vector(3),
+		index b(label), fulltext index f(label),
+		vector index vec((vec_cosine_distance(v))) using hnsw)`)
+	tk.MustExec("create index n on t(label) using ngram_bloom")
+
+	for _, name := range []string{"b", "f", "vec"} {
+		tk.MustExec("admin check index t " + name)
+		plan := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*plannercore.CheckTable)
+		require.Len(t, plan.IndexLookUpReaders, 1, name)
+		require.Len(t, plan.IndexInfos, 1, name)
+		require.Equal(t, name, plan.IndexInfos[0].Name.L)
+	}
+	tk.MustExec("admin check table t")
+	plan := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*plannercore.CheckTable)
+	require.Len(t, plan.IndexLookUpReaders, 3)
+	var names []string
+	for _, index := range plan.IndexInfos {
+		names = append(names, index.Name.L)
+	}
+	require.ElementsMatch(t, []string{"b", "f", "vec"}, names)
+	tk.MustContainErrMsg("admin check index t n", "ADMIN CHECK INDEX is not supported for NGRAM_BLOOM")
+	tk.MustContainErrMsg("admin check index t n (0, 10)", "ADMIN CHECK INDEX is not supported for NGRAM_BLOOM")
 }
 
 func TestNonsupportCharsetTable(t *testing.T) {

@@ -1788,6 +1788,9 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			err = e.ExchangeTablePartition(sctx, ident, spec)
 		case ast.AlterTableAddConstraint:
 			constr := spec.Constraint
+			if isNgramBloomOption(constr.Option) && constr.Tp != ast.ConstraintIndex && constr.Tp != ast.ConstraintKey {
+				return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires an ordinary non-unique index")
+			}
 			switch spec.Constraint.Tp {
 			case ast.ConstraintKey, ast.ConstraintIndex:
 				err = e.createIndex(sctx, ident, ast.IndexKeyTypeNone, pmodel.NewCIStr(constr.Name),
@@ -1802,7 +1805,7 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			case ast.ConstraintPrimaryKey:
 				err = e.CreatePrimaryKey(sctx, ident, pmodel.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option)
 			case ast.ConstraintFulltext:
-				err = e.createFullTextIndex(sctx, ident, pmodel.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option, constr.IfNotExists)
+				err = e.createMetadataOnlyIndex(sctx, model.ActionAddFullTextIndex, ident, pmodel.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option, constr.IfNotExists)
 			case ast.ConstraintCheck:
 				if !variable.EnableCheckConstraint.Load() {
 					sctx.GetSessionVars().StmtCtx.AppendWarning(errCheckConstraintIsOff)
@@ -4667,6 +4670,9 @@ func checkCreateGlobalIndex(ec errctx.Context, tblInfo *model.TableInfo, indexNa
 
 func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexName pmodel.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption) error {
+	if isNgramBloomOption(indexOption) {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM cannot be used for a primary key")
+	}
 	if indexOption != nil && indexOption.PrimaryKeyTp == pmodel.PrimaryKeyTypeClustered {
 		return dbterror.ErrUnsupportedModifyPrimaryKey.GenWithStack("Adding clustered primary key is not supported. " +
 			"Please consider adding NONCLUSTERED primary key instead")
@@ -4901,21 +4907,23 @@ func checkTableTypeForFullTextIndex(tblInfo *model.TableInfo) error {
 	return nil
 }
 
-func (e *executor) createFullTextIndex(ctx sessionctx.Context, ti ast.Ident, indexName pmodel.CIStr,
+func (e *executor) createMetadataOnlyIndex(ctx sessionctx.Context, action model.ActionType, ti ast.Ident, indexName pmodel.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption, ifNotExists bool) error {
 	schema, t, err := e.getSchemaAndTableByIdent(ti)
 	if err != nil {
 		return errors.Trace(err)
 	}
-	if err := checkTableTypeForFullTextIndex(t.Meta()); err != nil {
-		return errors.Trace(err)
+	if action == model.ActionAddFullTextIndex {
+		if err := checkTableTypeForFullTextIndex(t.Meta()); err != nil {
+			return errors.Trace(err)
+		}
 	}
 	metaBuildCtx := NewMetaBuildContextWithSctx(ctx)
 	indexName, _, err = checkIndexNameAndColumns(metaBuildCtx, t, indexName, indexPartSpecifications, false, ifNotExists)
 	if err != nil || indexName.L == "" {
 		return errors.Trace(err)
 	}
-	if _, err = buildFullTextIndexInfo(t.Meta(), indexName, indexPartSpecifications, indexOption, model.StateNone); err != nil {
+	if _, err = buildMetadataOnlyIndexInfo(action, t.Meta(), indexName, indexPartSpecifications, indexOption, model.StateNone); err != nil {
 		return errors.Trace(err)
 	}
 	if indexOption != nil {
@@ -4927,7 +4935,7 @@ func (e *executor) createFullTextIndex(ctx sessionctx.Context, ti ast.Ident, ind
 
 	job := buildAddIndexJobWithoutTypeAndArgs(ctx, schema, t)
 	job.Version = model.GetJobVerInUse()
-	job.Type = model.ActionAddFullTextIndex
+	job.Type = action
 	for _, spec := range indexPartSpecifications {
 		spec.Expr = nil
 	}
@@ -4994,12 +5002,17 @@ func (*executor) addHypoIndexIntoCtx(ctx sessionctx.Context, schemaName, tableNa
 
 func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast.IndexKeyType, indexName pmodel.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption, ifNotExists bool) error {
-	// not support Spatial and FullText index
+	if isNgramBloomOption(indexOption) {
+		if keyType != ast.IndexKeyTypeNone {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires an ordinary non-unique index")
+		}
+		return e.createMetadataOnlyIndex(ctx, model.ActionAddNgramBloomIndex, ti, indexName, indexPartSpecifications, indexOption, ifNotExists)
+	}
 	if keyType == ast.IndexKeyTypeSpatial {
 		return dbterror.ErrUnsupportedIndexType.GenWithStack("SPATIAL index is not supported")
 	}
 	if keyType == ast.IndexKeyTypeFullText {
-		return e.createFullTextIndex(ctx, ti, indexName, indexPartSpecifications, indexOption, ifNotExists)
+		return e.createMetadataOnlyIndex(ctx, model.ActionAddFullTextIndex, ti, indexName, indexPartSpecifications, indexOption, ifNotExists)
 	}
 	if keyType == ast.IndexKeyTypeVector {
 		return e.createVectorIndex(ctx, ti, indexName, indexPartSpecifications, indexOption, ifNotExists)

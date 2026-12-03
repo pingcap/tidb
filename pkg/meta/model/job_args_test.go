@@ -1048,15 +1048,22 @@ func TestAddIndexArgs(t *testing.T) {
 	for _, v := range []JobVersion{JobVersion1, JobVersion2} {
 		inArgs.IndexArgs[0].IsVector = false
 		inArgs.IndexArgs[0].IsPK = false
-		j2 := &Job{}
-		require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, ActionAddFullTextIndex)))
+		for _, action := range []ActionType{ActionAddFullTextIndex, ActionAddNgramBloomIndex} {
+			inArgs.IndexArgs[0].IndexOption.NgramGramSize = nil
+			if action == ActionAddNgramBloomIndex {
+				size := uint64(2)
+				inArgs.IndexArgs[0].IndexOption.NgramGramSize = &size
+			}
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, action)))
 
-		args, err := GetModifyIndexArgs(j2)
-		require.NoError(t, err)
-		a := args.IndexArgs[0]
-		require.Equal(t, inArgs.IndexArgs[0].IndexName, a.IndexName)
-		require.Equal(t, inArgs.IndexArgs[0].IndexPartSpecifications, a.IndexPartSpecifications)
-		require.Equal(t, inArgs.IndexArgs[0].IndexOption, a.IndexOption)
+			args, err := GetModifyIndexArgs(j2)
+			require.NoError(t, err)
+			a := args.IndexArgs[0]
+			require.Equal(t, inArgs.IndexArgs[0].IndexName, a.IndexName)
+			require.Equal(t, inArgs.IndexArgs[0].IndexPartSpecifications, a.IndexPartSpecifications)
+			require.Equal(t, inArgs.IndexArgs[0].IndexOption, a.IndexOption)
+		}
 	}
 
 	for _, v := range []JobVersion{JobVersion1, JobVersion2} {

@@ -1192,6 +1192,8 @@ func isColumnCanDropWithIndex(colName string, indices []*model.IndexInfo) error 
 					errMsg := "with composite index covered or Primary Key covered now"
 					if indexInfo.VectorInfo != nil {
 						errMsg = "with Vector Key covered now"
+					} else if indexInfo.IsNgramBloomIndex() {
+						errMsg = "with NGRAM_BLOOM index covered"
 					} else if indexInfo.FullTextInfo != nil {
 						errMsg = "with FULLTEXT index covered now"
 					}

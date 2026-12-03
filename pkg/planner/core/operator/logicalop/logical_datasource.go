@@ -697,7 +697,7 @@ func (ds *DataSource) HandleColsToAppend(path *util.AccessPath, declaredCols []*
 		// handle, and MV/columnar indexes build their ranges specially, so appended columns
 		// would not align with the physical key layout. V0-new-collation string handles are
 		// stored as sortKey bytes without restored data and cannot be ranged over.
-		if path.Index.Global || path.Index.MVIndex || (path.Index.VectorInfo != nil || path.Index.FullTextInfo != nil) ||
+		if path.Index.Global || path.Index.MVIndex || path.Index.IsNonKVIndex() ||
 			ds.HasV0NewCollationStringHandle() {
 			return nil, nil
 		}

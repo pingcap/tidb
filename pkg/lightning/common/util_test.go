@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/parser"
+	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/util/dbutil/dbutiltest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -301,4 +302,24 @@ CREATE TABLE multi_indexes (
 		require.Equal(t, tt.singleSQL, singleSQL)
 		require.Equal(t, tt.multiSQLs, multiSQLs)
 	}
+
+	info, err := dbutiltest.GetTableInfoBySQL("CREATE TABLE assets (label VARCHAR(200), INDEX n(label) COMMENT 'asset labels', INDEX b(label))", p)
+	require.NoError(t, err)
+	info.Indices[0].Tp = pmodel.IndexTypeNgramBloom
+	info.Indices[0].NgramGramSize = 3
+	keep, drop := common.GetDropIndexInfos(info)
+	require.Len(t, keep, 1)
+	require.Equal(t, "n", keep[0].Name.L)
+	require.Len(t, drop, 1)
+	require.Equal(t, "b", drop[0].Name.L)
+
+	cur := info.Clone()
+	cur.Indices = drop
+	single, multi := common.BuildAddIndexSQL("`test`.`assets`", cur, info)
+	require.Equal(t, "ALTER TABLE `test`.`assets` ADD KEY `n`(`label`) USING NGRAM_BLOOM GRAM_SIZE 3 COMMENT 'asset labels'", single)
+	require.Equal(t, []string{single}, multi)
+	info.Indices[0].NgramGramSize = 2
+	single, multi = common.BuildAddIndexSQL("`test`.`assets`", cur, info)
+	require.Equal(t, "ALTER TABLE `test`.`assets` ADD KEY `n`(`label`) USING NGRAM_BLOOM GRAM_SIZE 2 COMMENT 'asset labels'", single)
+	require.Equal(t, []string{single}, multi)
 }

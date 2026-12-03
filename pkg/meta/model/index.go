@@ -172,6 +172,7 @@ type IndexInfo struct {
 	MVIndex             bool               `json:"mv_index"`                      // Whether the index is multivalued index.
 	VectorInfo          *VectorIndexInfo   `json:"vector_index"`                  // VectorInfo is the vector index information.
 	FullTextInfo        *FullTextIndexInfo `json:"full_text_index,omitempty"`     // FullTextInfo is the FULLTEXT index information.
+	NgramGramSize       uint64             `json:"ngram_gram_size,omitempty"`     // Number of characters per gram for NGRAM_BLOOM indexes.
 	ConditionExprString string             `json:"partial_condition_expr_string"` // ConditionExprString is the string representation of the partial index condition.
 	AffectColumn        []*IndexColumn     `json:"affect_column,omitempty"`       // AffectColumn is the columns related to the index.
 	// Version of global index key format for non-clustered tables.
@@ -263,10 +264,15 @@ func (index *IndexInfo) IsPublic() bool {
 	return index.State == StatePublic
 }
 
+// IsNgramBloomIndex reports whether TiFlash builds per-pack Bloom filters for this index.
+func (index *IndexInfo) IsNgramBloomIndex() bool {
+	return index.Tp == model.IndexTypeNgramBloom
+}
+
 // IsTiFlashLocalIndex checks whether the index is a TiFlash local index.
 // For a TiFlash local index, no actual index data need to be written to KV layer.
 func (index *IndexInfo) IsTiFlashLocalIndex() bool {
-	return index.VectorInfo != nil
+	return index.VectorInfo != nil || index.IsNgramBloomIndex()
 }
 
 // IsNonKVIndex reports whether the index is metadata-only in TiDB's KV layer.

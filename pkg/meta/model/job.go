@@ -119,7 +119,8 @@ const (
 	ActionModifySchemaSoftDeleteAndActiveActive ActionType = 80 // reserve for soft-delete and active-active feature
 
 	// Downstream actions use [200, 256) to avoid conflicts with upstream v8.5 actions.
-	ActionAddFullTextIndex ActionType = 200
+	ActionAddFullTextIndex   ActionType = 200
+	ActionAddNgramBloomIndex ActionType = 201
 )
 
 // ActionMap is the map of DDL ActionType to string.
@@ -198,6 +199,7 @@ var ActionMap = map[ActionType]string{
 	ActionAlterTableSoftDeleteInfo:              "alter soft delete info",
 	ActionModifySchemaSoftDeleteAndActiveActive: "modify schema soft delete and active active",
 	ActionAddFullTextIndex:                      "add fulltext index",
+	ActionAddNgramBloomIndex:                    "add ngram bloom index",
 
 	// `ActionAlterTableAlterPartition` is removed and will never be used.
 	// Just left a tombstone here for compatibility.

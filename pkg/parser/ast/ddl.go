@@ -728,14 +728,15 @@ const (
 type IndexOption struct {
 	node
 
-	KeyBlockSize uint64
-	Tp           model.IndexType
-	Comment      string
-	ParserName   model.CIStr
-	Visibility   IndexVisibility
-	PrimaryKeyTp model.PrimaryKeyType
-	Global       bool
-	Condition    ExprNode `json:"-"` // Condition contains expr nodes, which cannot marshal for DDL job arguments. It's used for partial index.
+	KeyBlockSize  uint64
+	NgramGramSize *uint64 `json:",omitempty"`
+	Tp            model.IndexType
+	Comment       string
+	ParserName    model.CIStr
+	Visibility    IndexVisibility
+	PrimaryKeyTp  model.PrimaryKeyType
+	Global        bool
+	Condition     ExprNode `json:"-"` // Condition contains expr nodes, which cannot marshal for DDL job arguments. It's used for partial index.
 }
 
 // IsEmpty is true if only default options are given
@@ -743,6 +744,7 @@ type IndexOption struct {
 func (n *IndexOption) IsEmpty() bool {
 	if n.PrimaryKeyTp != model.PrimaryKeyTypeDefault ||
 		n.KeyBlockSize > 0 ||
+		n.NgramGramSize != nil ||
 		n.Tp != model.IndexTypeInvalid ||
 		len(n.ParserName.O) > 0 ||
 		n.Comment != "" ||
@@ -779,6 +781,15 @@ func (n *IndexOption) Restore(ctx *format.RestoreCtx) error {
 		}
 		ctx.WriteKeyWord("USING ")
 		ctx.WritePlain(n.Tp.String())
+		hasPrevOption = true
+	}
+
+	if n.NgramGramSize != nil {
+		if hasPrevOption {
+			ctx.WritePlain(" ")
+		}
+		ctx.WriteKeyWord("GRAM_SIZE ")
+		ctx.WritePlainf("%d", *n.NgramGramSize)
 		hasPrevOption = true
 	}
 

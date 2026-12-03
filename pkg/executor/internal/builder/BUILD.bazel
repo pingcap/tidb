@@ -8,6 +8,7 @@ go_library(
     deps = [
         "//pkg/distsql",
         "//pkg/kv",
+        "//pkg/meta/model",
         "//pkg/planner/core/base",
         "//pkg/planner/planctx",
         "//pkg/sessionctx",

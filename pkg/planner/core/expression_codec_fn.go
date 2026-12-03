@@ -194,6 +194,9 @@ func (h tidbCodecFuncHelper) encodeIndexKeyFromRow(
 	if idxInfo == nil {
 		return nil, false, errors.New("index not found")
 	}
+	if idxInfo.IsNgramBloomIndex() {
+		return nil, false, errors.New("NGRAM_BLOOM indexes have no TiKV index keys")
+	}
 
 	pkLen := 1
 	var pkIdx *model.IndexInfo

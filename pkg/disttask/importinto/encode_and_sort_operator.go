@@ -212,8 +212,7 @@ type genKVIndex struct {
 func getIndicesGenKV(tblInfo *model.TableInfo) map[int64]genKVIndex {
 	res := make(map[int64]genKVIndex, len(tblInfo.Indices))
 	for _, idxInfo := range tblInfo.Indices {
-		// all public non-primary index generates index KVs
-		if idxInfo.State != model.StatePublic {
+		if idxInfo.State != model.StatePublic || idxInfo.IsNgramBloomIndex() {
 			continue
 		}
 		if idxInfo.Primary && tblInfo.HasClusteredIndex() {
