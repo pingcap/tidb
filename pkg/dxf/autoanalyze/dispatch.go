@@ -26,6 +26,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
@@ -245,6 +246,7 @@ func newTaskMeta(tblInfo *model.TableInfo, sql string, params []any) (*TaskMeta,
 	meta := &TaskMeta{
 		SQL:     sql,
 		Params:  make([]string, 0, len(params)),
+		DBID:    tblInfo.DBID,
 		TableID: tblInfo.ID,
 	}
 	for _, p := range params {
@@ -304,6 +306,9 @@ func submitTask(ctx context.Context, taskKey, keyspace string, meta []byte) (*pr
 // targetScope returns the scope of the nodes that run the tasks. On the classic kernel it is empty:
 // DXF then prefers the background nodes, and the scope of the stats owner does not limit the tasks.
 func targetScope() string {
+	if kerneltype.IsNextGen() {
+		return handle.NextGenTargetScope
+	}
 	return ""
 }
 

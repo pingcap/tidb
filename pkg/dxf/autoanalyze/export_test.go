@@ -15,6 +15,10 @@
 package autoanalyze
 
 var (
+	// RunOnServiceNode exports runOnServiceNode for test.
+	RunOnServiceNode = runOnServiceNode
+	// TableInfoSchema exports tableInfoSchema for test.
+	TableInfoSchema = tableInfoSchema
 	// OrderByUsedSlots exports orderByUsedSlots for test.
 	OrderByUsedSlots = orderByUsedSlots
 	// PlaceTask places a task the way the schedulers of this process do, for test.

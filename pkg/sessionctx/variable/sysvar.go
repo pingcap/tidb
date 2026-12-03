@@ -1811,12 +1811,7 @@ var defaultSysVars = []*SysVar{
 			return normalizedValue, nil
 		},
 	},
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBEnableDistTaskAutoAnalyze, Value: BoolToOnOff(vardef.DefTiDBEnableDistTaskAutoAnalyze), Type: vardef.TypeBool, Validation: func(_ *SessionVars, val string, _ string, _ vardef.ScopeFlag) (string, error) {
-		if kerneltype.IsNextGen() && TiDBOptOn(val) {
-			return vardef.Off, ErrNotSupportedInNextGen.FastGenByArgs(vardef.TiDBEnableDistTaskAutoAnalyze)
-		}
-		return val, nil
-	}, SetGlobal: func(_ context.Context, _ *SessionVars, val string) error {
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBEnableDistTaskAutoAnalyze, Value: BoolToOnOff(vardef.DefTiDBEnableDistTaskAutoAnalyze), Type: vardef.TypeBool, SetGlobal: func(_ context.Context, _ *SessionVars, val string) error {
 		vardef.EnableDistTaskAutoAnalyze.Store(TiDBOptOn(val))
 		return nil
 	}, GetGlobal: func(_ context.Context, _ *SessionVars) (string, error) {
