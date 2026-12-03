@@ -1054,6 +1054,16 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   violation (job 704); ALTER CONSTRAINT ENFORCED over a violating row is
   a session test (alter_check_enforced_rollback_source, Go master
   confirmed: 3819, NOT ENFORCED kept, rollback done/write only).
+- [x] R5-78 (2026-12-03) mockPrepareMeetsEpochNotMatch (Go tests it in
+  realtikv flashbacktest only), checkImportIntoTableIsEmpty (realtikv
+  importintotest only), reorgMetaRecordFastReorgDisabled (with the system-DB
+  log line; Go asserts it in TestTiDBUpgradeToVer136, here an index job on a
+  mysql table). Deferred: mergeOverlappingFiles with
+  mergeSortExecutor.ResourceModified (Rust MergeOperator runs scoped threads,
+  not a tunable AsyncOperator worker pool, so `admin alter ddl jobs ...
+  thread` during the merge step changes nothing), mockRandomPlanID (Rust's
+  buildLogicalPlan has no PlanID.Store(0) point; Go TestNormalizedDigest
+  unported), the DXF collation flag (drift register, 09d214004a2).
 - [x] R5-77 (2026-12-03) COM_CHANGE_USER (Go `handleChangeUser`, master
   6c869bc1432 / 1bcfcd48663 / e5efa812b7c / f1be26c3f1c) with Go
   TestChangeUserAuth and TestChangeUserAuthSwitch over a socket. The

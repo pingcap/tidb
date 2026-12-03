@@ -78,6 +78,17 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
     }
 
     fn table_is_empty(&self, table: &tidb_model::TableInfo) -> Result<bool, String> {
+        let mut mocked = None;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/checkImportIntoTableIsEmpty", |val| {
+            mocked = match val.as_string().as_deref() {
+                Some("error") => Some(Err("check is empty get error".to_owned())),
+                Some("notEmpty") => Some(Ok(false)),
+                _ => None,
+            };
+        });
+        if let Some(mocked) = mocked {
+            return mocked;
+        }
         let mut ids = vec![table.id];
         if let Some(partition) = &table.partition {
             ids = partition.read().definitions.snapshot().iter().map(|d| d.id).collect();

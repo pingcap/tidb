@@ -790,6 +790,10 @@ pub(super) fn new_ddl_reorg_meta(
     init_job_reorg_meta_from_variables(context, schema, store_count, true, true, true)
 }
 
+/// Go `LastReorgMetaFastReorgDisabled`: whether a job on a system DB had
+/// fast reorg disabled (`reorgMetaRecordFastReorgDisabled`), for tests.
+pub static LAST_REORG_META_FAST_REORG_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Go `initJobReorgMetaFromVariables`: the session's reorganization
 /// settings when the job may reorganize (`setReorgParam`), and its
 /// distributed-task settings when it may run as one (`setDistTaskParam`).
@@ -826,8 +830,14 @@ pub(super) fn init_job_reorg_meta_from_variables(
             vars.max_dist_task_nodes
         };
         if tidb_metadef::is_system_related_db(&schema.go_to_lower()) {
+            if meta.is_dist_reorg {
+                tidb_ddl_logutil::ddl_logger().info("cannot use distributed task execution on system DB", &[]);
+            }
             meta.is_dist_reorg = false;
             meta.is_fast_reorg = false;
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/reorgMetaRecordFastReorgDisabled", |_| {
+                LAST_REORG_META_FAST_REORG_DISABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
         }
         // MODIFY/CHANGE COLUMN reserves NeedReorg=true before execution
         // classifies the conversion; defer its dist-reorg check until index

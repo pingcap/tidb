@@ -280,9 +280,22 @@ async fn send_prepare_flashback_to_version_rpc<S: tikv_client::PdClient>(
             version: flashback_ts,
             ..Default::default()
         };
-        let sent = store
+        let mut sent = store
             .send_req(Arc::clone(&bo), request, &loc.ver_id(), FLASHBACK_TIMEOUT)
             .await;
+        // Go `mockPrepareMeetsEpochNotMatch`: the region's first attempt
+        // meets a stale epoch.
+        if matches!(sent, Ok(_) | Err(tikv_client::Error::RegionError(_)))
+            && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockPrepareMeetsEpochNotMatch")
+                .is_some_and(|val| val.bool())
+            && bo.lock().await.errors_num() == 0
+        {
+            sent = Err(tikv_client::Error::RegionError(Box::new(tikv_client::proto::errorpb::Error {
+                message: "stale epoch".to_owned(),
+                epoch_not_match: Some(tikv_client::proto::errorpb::EpochNotMatch::default()),
+                ..Default::default()
+            })));
+        }
         let response = match sent {
             Ok(response) => response,
             Err(tikv_client::Error::RegionError(region_error)) => {

@@ -362,3 +362,20 @@ fn test_partition_add_panic() {
     assert!(result.contains("PARTITION `p0` VALUES LESS THAN (10)"), "{result}");
     assert!(!result.contains("PARTITION `p0` VALUES LESS THAN (20)"), "{result}");
 }
+
+/// Go `TestTiDBUpgradeToVer136`'s `reorgMetaRecordFastReorgDisabled`
+/// assertion (`pkg/session/bootstrap_test.go`): an index reorganization on a
+/// system database runs without fast reorg, which the failpoint records in
+/// `LastReorgMetaFastReorgDisabled`.
+#[test]
+fn reorg_meta_record_fast_reorg_disabled_on_a_system_db() {
+    let mut tk = TestKit::new();
+    tk.must_exec("set global tidb_ddl_enable_fast_reorg = 1");
+    tk.must_exec("create table mysql.fp_sys_t (a int)");
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/reorgMetaRecordFastReorgDisabled", "return");
+    tk.must_exec("create table test.fp_user_t (a int)");
+    tk.must_exec("alter table test.fp_user_t add index i(a)");
+    assert!(!tidb_ddl::cluster_ddl::add_index::LAST_REORG_META_FAST_REORG_DISABLED.load(std::sync::atomic::Ordering::SeqCst));
+    tk.must_exec("alter table mysql.fp_sys_t add index i(a)");
+    assert!(tidb_ddl::cluster_ddl::add_index::LAST_REORG_META_FAST_REORG_DISABLED.load(std::sync::atomic::Ordering::SeqCst));
+}
