@@ -419,7 +419,16 @@ impl Listener {
     ) {
         let store_id = self.store_id;
         loop {
-            let msg = match cli.recv() {
+            // Shall we use RecvMsg for better performance?
+            // Note that the spans.Full requires the input slice be immutable.
+            let mut received = cli.recv();
+            // Go `failpoint.InjectCall("listen_flush_stream", s.storeID, &err)`.
+            let mut listen = (self.store_id, received.as_ref().err().cloned());
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/br/pkg/streamhelper/listen_flush_stream", &mut listen);
+            if let Some(err) = listen.1 {
+                received = Err(err);
+            }
+            let msg = match received {
                 Ok(msg) => msg,
                 Err(err) => {
                     tidb_log::info(

@@ -1068,6 +1068,36 @@ fn test_normal_error() {
     assert_eq!(cp, s.min_value());
 }
 
+/// Go `TestEncounterError`: a stream that fails once
+/// (`listen_flush_stream`) leaves a pending error, and handling it resubscribes.
+#[test]
+fn test_encounter_error() {
+    let ctx = Context::background();
+    let c = Cluster::new_basic(4, true);
+    c.split_and_scatter(&["0001", "0002", "0003", "0008", "0009", "0010", "0100", "0956", "1000"]);
+    let mut sub = new_subscriber(&c);
+    install_subscribe_support(&c);
+    sub.update_store_topology(&ctx).unwrap();
+
+    let once = std::sync::Once::new();
+    let _listen = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/br/pkg/streamhelper/listen_flush_stream",
+        move |args| {
+            let (_store_id, err) = args.downcast_mut::<(u64, Option<errors::Error>)>().unwrap();
+            once.call_once(|| *err = Some(errors::errorf("context canceled")));
+        },
+    );
+
+    c.flush_all();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while sub.pending_errors().is_ok() {
+        assert!(std::time::Instant::now() < deadline, "the stream's error was never pending");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    sub.handle_errors();
+    sub.pending_errors().unwrap();
+}
+
 /// Go `TestHasFailureStores`: an unsupported store's error isn't retried
 /// until the store restarts.
 #[test]

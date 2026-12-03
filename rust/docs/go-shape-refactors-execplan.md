@@ -1054,6 +1054,18 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   violation (job 704); ALTER CONSTRAINT ENFORCED over a violating row is
   a session test (alter_check_enforced_rollback_source, Go master
   confirmed: 3819, NOT ENFORCED kept, rollback done/write only).
+- [x] R5-81 (2026-12-03) BR: hint-gc-{global-set-safepoint,
+  global-delete-safepoint,keyspace-set-barrier,keyspace-delete-barrier}
+  (Go tests them only in br integration scripts and realtikv brietest;
+  here over the mock PD), listen_flush_stream with Go TestEncounterError,
+  run-snapshot-restore-about-to-finish (realtikv pitr only). The drift
+  register gains 3305e7995d3 (snapshot restore's global-index repair). No
+  Rust site: br/pkg/task/stream.go's six and br/pkg/stream's
+  load-ingested-ssts-err (RunStreamRestore unported, no SQL caller), the
+  streamhelper advancer_* watch sites (callback watch; no
+  WaitGlobalCheckpointAdvance), ingestctrl mockJobWgDone / fakeRegionJobs /
+  injectVariables / skipStartWorker (hooks into Go's package-global test
+  harness; Rust's TestDoImport port drives a mock import client).
 - [x] R5-80 (2026-12-03) brie-task-register-{always-grant,keepalive-stop,
   failed-to-grant,failed-to-reput,retry-interval} with Go
   TestTaskRegisterFailedGrant / FailedReput (over a lease-aware fake etcd;

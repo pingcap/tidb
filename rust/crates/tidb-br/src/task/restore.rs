@@ -2264,6 +2264,13 @@ fn run_snapshot_restore_inner(
         load_sys_table_physical,
     )?;
 
+    // Go `failpoint.InjectCall("run-snapshot-restore-about-to-finish", &err)`.
+    let mut err: Option<errors::Error> = None;
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/br/pkg/task/run-snapshot-restore-about-to-finish", &mut err);
+    if let Some(err) = err {
+        return Err(err);
+    }
+
     cleanup.can_restore_schedulers = true;
     tidb_log::info("snapshot restore success", &[]);
     crate::summary::set_success_status(true);
