@@ -117,8 +117,7 @@ func TestGCBarrierDaemonSetsBarrier(t *testing.T) {
 	require.NoError(t, err)
 
 	runForQuery := func(query *importer.QuerySource, step proto.Step) {
-		ctrl := gomock.NewController(t)
-		taskMgr := mock.NewMockTaskManager(ctrl)
+		taskMgr := mock.NewMockTaskManager(gomock.NewController(t))
 		bs, err := (&LogicalPlan{Plan: importer.Plan{QuerySource: query}}).ToTaskMeta()
 		require.NoError(t, err)
 		basic := proto.TaskBase{
@@ -131,11 +130,7 @@ func TestGCBarrierDaemonSetsBarrier(t *testing.T) {
 		taskMgr.EXPECT().GetAllTasks(gomock.Any()).Return([]*proto.TaskBase{&basic}, nil)
 		taskMgr.EXPECT().GetTaskByID(gomock.Any(), int64(1)).Return(&proto.Task{TaskBase: basic, Meta: bs}, nil)
 		d := &gcBarrierDaemon{
-			param: scheduler.DaemonParam{
-				Store:       store,
-				TaskManager: taskMgr,
-				Logger:      zap.NewNop(),
-			},
+			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
 		}
 		d.runOnce(ctx)
 	}
@@ -252,25 +247,64 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 		t.Helper()
 		meta, err := (&LogicalPlan{Plan: importer.Plan{QuerySource: &importer.QuerySource{ReadTS: readTS}}}).ToTaskMeta()
 		require.NoError(t, err)
-		b := &proto.TaskBase{
-			ID:       id,
-			Type:     proto.ImportInto,
-			State:    state,
-			Step:     proto.ImportStepQuery,
-			Keyspace: ks,
-		}
+		b := &proto.TaskBase{ID: id, Type: proto.ImportInto, State: state, Step: proto.ImportStepQuery, Keyspace: ks}
 		return b, &proto.Task{TaskBase: *b, Meta: meta}
 	}
 
-	t.Run("deduplicates tasks in same keyspace to min ReadTS", func(t *testing.T) {
-		gcCli := &expiringGCStatesClient{barriers: make(map[string]expiringBarrierEntry)}
-		store := &expiringBarrierStorage{
-			Storage:       baseStore,
-			StorageWithPD: pdStore,
-			pdCli:         &expiringBarrierPDClient{gcClient: gcCli},
+	newEnv := func(t *testing.T, gcCli *expiringGCStatesClient, ksIDs map[string]uint32) (*gcBarrierDaemon, *mock.MockTaskManager, *expiringBarrierPDClient) {
+		t.Helper()
+		if gcCli.barriers == nil {
+			gcCli.barriers = make(map[string]expiringBarrierEntry)
 		}
-		ctrl := gomock.NewController(t)
-		taskMgr := mock.NewMockTaskManager(ctrl)
+		pdCli := &expiringBarrierPDClient{gcClient: gcCli, ksIDs: ksIDs}
+		store := &expiringBarrierStorage{Storage: baseStore, StorageWithPD: pdStore, pdCli: pdCli}
+		taskMgr := mock.NewMockTaskManager(gomock.NewController(t))
+		d := &gcBarrierDaemon{param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()}}
+		return d, taskMgr, pdCli
+	}
+
+	overrideTiming := func(t *testing.T, ttl, timeout time.Duration) {
+		t.Helper()
+		origTTL, origTimeout := gcBarrierTTL, gcBarrierTaskTimeout
+		if ttl > 0 {
+			gcBarrierTTL = ttl
+		}
+		if timeout > 0 {
+			gcBarrierTaskTimeout = timeout
+		}
+		t.Cleanup(func() { gcBarrierTTL, gcBarrierTaskTimeout = origTTL, origTimeout })
+	}
+
+	startAdvancingGC := func(t *testing.T, gcCli *expiringGCStatesClient, interval time.Duration, targetTS uint64) func() {
+		t.Helper()
+		stopGC := make(chan struct{})
+		var gcWG tidbutil.WaitGroupWrapper
+		gcWG.Run(func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopGC:
+					return
+				case <-ticker.C:
+					gcCli.advanceGC(targetTS)
+				}
+			}
+		})
+		var once sync.Once
+		stop := func() {
+			once.Do(func() {
+				close(stopGC)
+				gcWG.Wait()
+			})
+		}
+		t.Cleanup(stop)
+		return stop
+	}
+
+	t.Run("deduplicates tasks in same keyspace to min ReadTS", func(t *testing.T) {
+		gcCli := &expiringGCStatesClient{}
+		d, taskMgr, _ := newEnv(t, gcCli, nil)
 
 		readTSs := []uint64{300, 100, 200}
 		basics := make([]*proto.TaskBase, 0, len(readTSs))
@@ -285,9 +319,6 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 			return tasksByID[id], nil
 		}).Times(len(readTSs))
 
-		d := &gcBarrierDaemon{
-			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
-		}
 		d.runOnce(context.Background())
 
 		require.EqualValues(t, 1, gcCli.renewed.Load())
@@ -295,19 +326,8 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 	})
 
 	t.Run("expired minimum does not starve newer valid snapshot", func(t *testing.T) {
-		// Paused task A (TS=100) is already below txnSafePoint=150; pending task B
-		// (TS=200) in the same keyspace must still get a GC barrier.
-		gcCli := &expiringGCStatesClient{
-			txnSafePoint: 150,
-			barriers:     make(map[string]expiringBarrierEntry),
-		}
-		store := &expiringBarrierStorage{
-			Storage:       baseStore,
-			StorageWithPD: pdStore,
-			pdCli:         &expiringBarrierPDClient{gcClient: gcCli},
-		}
-		ctrl := gomock.NewController(t)
-		taskMgr := mock.NewMockTaskManager(ctrl)
+		gcCli := &expiringGCStatesClient{txnSafePoint: 150}
+		d, taskMgr, _ := newEnv(t, gcCli, nil)
 
 		b1, full1 := makeQueryTask(t, 1, baseStore.GetKeyspace(), proto.TaskStatePaused, 100)
 		b2, full2 := makeQueryTask(t, 2, baseStore.GetKeyspace(), proto.TaskStatePending, 200)
@@ -318,9 +338,6 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 			return tasksByID[id], nil
 		}).Times(3)
 
-		d := &gcBarrierDaemon{
-			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
-		}
 		d.runOnce(context.Background())
 
 		require.EqualValues(t, 1, gcCli.rejected.Load())
@@ -336,19 +353,14 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 			ttl           = 200 * time.Millisecond
 			taskTimeout   = 30 * time.Millisecond
 		)
+		overrideTiming(t, ttl, taskTimeout)
 		gcCli := &expiringGCStatesClient{
 			barriers: map[string]expiringBarrierEntry{
 				gcBarrierID(healthyReadTS): {ts: healthyReadTS, expiresAt: time.Now().Add(ttl)},
 			},
 		}
-		pdCli := &expiringBarrierPDClient{
-			gcClient: gcCli,
-			ksIDs:    map[string]uint32{"ks-healthy": 1001},
-		}
-		store := &expiringBarrierStorage{Storage: baseStore, StorageWithPD: pdStore, pdCli: pdCli}
+		d, taskMgr, _ := newEnv(t, gcCli, map[string]uint32{"ks-healthy": 1001})
 
-		ctrl := gomock.NewController(t)
-		taskMgr := mock.NewMockTaskManager(ctrl)
 		stalledBase, _ := makeQueryTask(t, 1, "ks-stalled", proto.TaskStatePending, 100)
 		healthyBase, healthyFull := makeQueryTask(t, 2, "ks-healthy", proto.TaskStatePaused, healthyReadTS)
 		taskMgr.EXPECT().GetAllTasks(gomock.Any()).Return([]*proto.TaskBase{stalledBase, healthyBase}, nil)
@@ -360,14 +372,6 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 			return healthyFull, nil
 		}).Times(2)
 
-		origTTL, origTimeout := gcBarrierTTL, gcBarrierTaskTimeout
-		gcBarrierTTL, gcBarrierTaskTimeout = ttl, taskTimeout
-		t.Cleanup(func() {
-			gcBarrierTTL, gcBarrierTaskTimeout = origTTL, origTimeout
-		})
-		d := &gcBarrierDaemon{
-			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
-		}
 		start := time.Now()
 		d.runOnce(context.Background())
 
@@ -377,16 +381,13 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 	})
 
 	t.Run("renews across many keyspaces before barrier expires under active GC", func(t *testing.T) {
-		// 24 distinct keyspaces * 20ms each would take 480ms serially (> 200ms TTL),
-		// letting GC advance past the paused task's ReadTS. Bounded concurrency (8)
-		// completes all 24 renewals in ~60ms (< 200ms TTL).
 		const (
 			ksCount      = 24
 			pausedReadTS = uint64(100)
 			rpcDelay     = 20 * time.Millisecond
 			ttl          = 200 * time.Millisecond
 		)
-
+		overrideTiming(t, ttl, 0)
 		ksIDMap := make(map[string]uint32, ksCount)
 		gcCli := &expiringGCStatesClient{
 			delay: rpcDelay,
@@ -394,59 +395,30 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 				gcBarrierID(pausedReadTS): {ts: pausedReadTS, expiresAt: time.Now().Add(ttl)},
 			},
 		}
-		pdCli := &expiringBarrierPDClient{gcClient: gcCli, ksIDs: ksIDMap}
-		store := &expiringBarrierStorage{Storage: baseStore, StorageWithPD: pdStore, pdCli: pdCli}
+		d, taskMgr, pdCli := newEnv(t, gcCli, ksIDMap)
 
-		ctrl := gomock.NewController(t)
-		taskMgr := mock.NewMockTaskManager(ctrl)
 		basics := make([]*proto.TaskBase, 0, ksCount)
 		tasksByID := make(map[int64]*proto.Task, ksCount)
 		for i := int64(1); i <= ksCount; i++ {
 			ksName := fmt.Sprintf("ks-%d", i)
 			ksIDMap[ksName] = uint32(1000 + i)
-			readTS := pausedReadTS + uint64(i)
-			state := proto.TaskStatePending
+			readTS, state := pausedReadTS+uint64(i), proto.TaskStatePending
 			if i == ksCount {
-				readTS = pausedReadTS
-				state = proto.TaskStatePaused
+				readTS, state = pausedReadTS, proto.TaskStatePaused
 			}
 			b, full := makeQueryTask(t, i, ksName, state, readTS)
 			basics = append(basics, b)
 			tasksByID[i] = full
 		}
 		taskMgr.EXPECT().GetAllTasks(gomock.Any()).Return(basics, nil).Times(2)
-		// Second round reuses cached taskSnapshots, so GetTaskByID is only called once per task.
 		taskMgr.EXPECT().GetTaskByID(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, id int64) (*proto.Task, error) {
 			return tasksByID[id], nil
 		}).Times(ksCount)
 
-		stopGC := make(chan struct{})
-		var gcWG tidbutil.WaitGroupWrapper
-		gcWG.Run(func() {
-			ticker := time.NewTicker(10 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stopGC:
-					return
-				case <-ticker.C:
-					gcCli.advanceGC(pausedReadTS + 1000)
-				}
-			}
-		})
-
-		origTTL := gcBarrierTTL
-		gcBarrierTTL = ttl
-		t.Cleanup(func() { gcBarrierTTL = origTTL })
-		d := &gcBarrierDaemon{
-			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
-		}
+		stopGC := startAdvancingGC(t, gcCli, 10*time.Millisecond, pausedReadTS+1000)
 		d.runOnce(context.Background())
-		// Second round verifies keyspace ID cache hits (no extra LoadKeyspace calls).
 		d.runOnce(context.Background())
-
-		close(stopGC)
-		gcWG.Wait()
+		stopGC()
 
 		require.EqualValues(t, ksCount*2, gcCli.renewed.Load())
 		require.Zero(t, gcCli.rejected.Load())
@@ -461,21 +433,10 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 			ttl          = 150 * time.Millisecond
 			taskTimeout  = 40 * time.Millisecond
 		)
-		// 24 stalled lookups / 8 workers * 40ms = 120ms. After sleeping 100ms, only
-		// 50ms remain on round 1's 150ms barrier, so waiting on the backlog would
-		// let GC expire it. Renewing known snapshots first extends it to 250ms,
-		// surviving the entire 120ms backlog under active GC.
-		gcCli := &expiringGCStatesClient{
-			barriers: make(map[string]expiringBarrierEntry),
-		}
-		pdCli := &expiringBarrierPDClient{
-			gcClient: gcCli,
-			ksIDs:    map[string]uint32{"ks-healthy": 1001},
-		}
-		store := &expiringBarrierStorage{Storage: baseStore, StorageWithPD: pdStore, pdCli: pdCli}
+		overrideTiming(t, ttl, taskTimeout)
+		gcCli := &expiringGCStatesClient{}
+		d, taskMgr, _ := newEnv(t, gcCli, map[string]uint32{"ks-healthy": 1001})
 
-		ctrl := gomock.NewController(t)
-		taskMgr := mock.NewMockTaskManager(ctrl)
 		pausedBase, pausedFull := makeQueryTask(t, 1, "ks-healthy", proto.TaskStatePaused, pausedReadTS)
 		round2Basics := make([]*proto.TaskBase, 0, stalledCount+1)
 		for i := int64(2); i <= stalledCount+1; i++ {
@@ -494,40 +455,14 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 			return nil, ctx.Err()
 		}).Times(stalledCount)
 
-		origTTL, origTimeout := gcBarrierTTL, gcBarrierTaskTimeout
-		gcBarrierTTL, gcBarrierTaskTimeout = ttl, taskTimeout
-		t.Cleanup(func() {
-			gcBarrierTTL, gcBarrierTaskTimeout = origTTL, origTimeout
-		})
-		d := &gcBarrierDaemon{
-			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
-		}
-		// Round 1 discovers and caches the paused task.
 		d.runOnce(context.Background())
 		require.EqualValues(t, 1, gcCli.renewed.Load())
 
-		// Wait until only 50ms remain on the 150ms barrier (< 120ms backlog), then
-		// run round 2 while GC continuously tries to advance.
+		// Wait until 50ms remain (< 120ms backlog), then run round 2 under active GC.
 		time.Sleep(100 * time.Millisecond)
-		stopGC := make(chan struct{})
-		var gcWG tidbutil.WaitGroupWrapper
-		gcWG.Run(func() {
-			ticker := time.NewTicker(5 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stopGC:
-					return
-				case <-ticker.C:
-					gcCli.advanceGC(pausedReadTS + 1000)
-				}
-			}
-		})
-
+		stopGC := startAdvancingGC(t, gcCli, 5*time.Millisecond, pausedReadTS+1000)
 		d.runOnce(context.Background())
-
-		close(stopGC)
-		gcWG.Wait()
+		stopGC()
 
 		require.EqualValues(t, 2, gcCli.renewed.Load())
 		require.Zero(t, gcCli.rejected.Load())

@@ -63,8 +63,7 @@ type gcBarrierDaemon struct {
 	param scheduler.DaemonParam
 	// ksIDs caches keyspace name (string) -> keyspace ID (uint32) for this ownership term.
 	ksIDs sync.Map
-	// taskSnapshots caches task ID (int64) -> immutable querySnapshotTarget
-	// (readTS == 0 means non-query import) for currently eligible tasks.
+	// taskSnapshots caches task ID (int64) -> querySnapshotTarget
 	taskSnapshots sync.Map
 }
 
@@ -85,15 +84,14 @@ func (d *gcBarrierDaemon) Run(ctx context.Context) {
 func (d *gcBarrierDaemon) runOnce(ctx context.Context) {
 	tasks, err := d.param.TaskManager.GetAllTasks(ctx)
 	if err != nil {
-		if ctx.Err() == nil {
-			d.param.Logger.Warn("get tasks for gc barrier daemon failed", zap.Error(err))
-		}
+		d.param.Logger.Warn("get tasks for gc barrier daemon failed", zap.Error(err))
 		return
 	}
 
 	eligibleSet := make(map[int64]struct{}, len(tasks))
 	known := make([]querySnapshotTarget, 0, len(tasks))
 	unknown := make([]int64, 0, len(tasks))
+
 	for _, basic := range tasks {
 		if !isEligibleTask(basic) {
 			continue
@@ -115,15 +113,9 @@ func (d *gcBarrierDaemon) runOnce(ctx context.Context) {
 		return true
 	})
 
-	// Step 1: renew already-known snapshots immediately so a metadata backlog
-	// for newly arrived tasks cannot expire existing barriers.
-	d.renewTargets(ctx, known)
-	if len(unknown) == 0 || ctx.Err() != nil {
-		return
-	}
-
-	// Step 2: fetch metadata for newly seen tasks, cache immutable snapshots,
+	// Renew already-known snapshots first, then fetch metadata for newly seen taskSnapshots
 	// and renew their barriers.
+	d.renewTargets(ctx, known)
 	fetched := d.fetchSnapshots(ctx, unknown)
 	d.renewTargets(ctx, fetched)
 }
@@ -135,9 +127,7 @@ func (d *gcBarrierDaemon) fetchSnapshots(ctx context.Context, unknown []int64) [
 			defer cancel()
 			target, err := d.readTaskSnapshot(callCtx, taskID)
 			if err != nil {
-				if ctx.Err() == nil {
-					d.param.Logger.Warn("read query snapshot metadata failed", zap.Int64("task-id", taskID), zap.Error(err))
-				}
+				d.param.Logger.Warn("read query snapshot metadata failed", zap.Int64("task-id", taskID), zap.Error(err))
 				return querySnapshotTarget{}, nil
 			}
 			if target.taskID != 0 {
