@@ -282,6 +282,62 @@ func TestAnalyzeUserTableOnServiceNode(t *testing.T) {
 	userTK.MustQuery("select count, modify_count from mysql.stats_meta where table_id = ?", snID).Check(testkit.Rows("5 2"))
 	userTK.MustExec("set global tidb_enable_analyze_snapshot = OFF")
 
+	// A kill while a save worker holds a result. The statement ends after the worker: the jobs end
+	// even though the pool closes after it.
+	userTK.MustExec("create table kp (a int, b int) partition by hash(a) partitions 4")
+	userTK.MustExec("insert into kp values (1, 1), (2, 2), (3, 3), (4, 4)")
+	_, kpRef := tableRef("kp")
+	kpRef.SQL, kpRef.Params = "analyze table %n.%n", []string{"test", "kp"}
+	workerPaused, releaseWorker := make(chan struct{}), make(chan struct{})
+	sendPaused, releaseSend := make(chan struct{}), make(chan struct{})
+	var workerCalls, sendCalls atomic.Int64
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/analyzeSaveWorkerBeforeHandleSignal", func() {
+		if workerCalls.Add(1) == 1 {
+			close(workerPaused)
+			<-releaseWorker
+		}
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/analyzeBeforeSendToSaveResults", func() {
+		if sendCalls.Add(1) == 3 {
+			close(sendPaused)
+			<-releaseSend
+		}
+	})
+	done := make(chan error, 1)
+	go func() {
+		done <- autoanalyze.RunOnServiceNode(ctx, runtime, sysDom, &kpRef)
+	}()
+	for _, paused := range []chan struct{}{workerPaused, sendPaused} {
+		select {
+		case <-paused:
+		case <-time.After(30 * time.Second):
+			require.FailNow(t, "the statement did not reach the save of its results")
+		}
+	}
+	processes := sysDom.SysProcTracker().GetSysProcessList()
+	require.Len(t, processes, 1)
+	for id := range processes {
+		sysDom.SysProcTracker().KillSysProcess(id)
+	}
+	close(releaseSend)
+	// The worker goes on after a while, or once the statement has ended.
+	select {
+	case err = <-done:
+		close(releaseWorker)
+	case <-time.After(time.Second):
+		close(releaseWorker)
+		select {
+		case err = <-done:
+		case <-time.After(30 * time.Second):
+			require.FailNow(t, "the statement did not end after the kill")
+		}
+	}
+	require.Error(t, err)
+	userTK.MustQuery("select count(*) from mysql.analyze_jobs where table_name = 'kp' and state in ('pending', 'running')").
+		Check(testkit.Rows("0"))
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/executor/analyzeSaveWorkerBeforeHandleSignal")
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/executor/analyzeBeforeSendToSaveResults")
+
 	// A table dropped after the dispatch is not analyzed.
 	userTK.MustExec("drop table dc")
 	require.ErrorContains(t, run(dcRef, "analyze table %n.%n", "test", "dc"), "doesn't exist")

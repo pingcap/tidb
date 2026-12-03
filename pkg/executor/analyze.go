@@ -813,6 +813,9 @@ func (e *AnalyzeExec) handleResultsErrorWithConcurrency(
 	for panicCnt < buildStatsConcurrency {
 		if err := e.Ctx().GetSessionVars().SQLKiller.HandleSignal(); err != nil {
 			close(saveResultsCh)
+			// The save workers end the jobs of the results they hold. Wait for them: on a DXF
+			// service node, the sessions they use close when the statement ends.
+			wg.Wait()
 			return err
 		}
 		results, ok := <-resultsCh
