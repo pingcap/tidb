@@ -981,6 +981,18 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   author answers each row (add the call, cite or Go-name the counterpart,
   or name the structure doing it). Go `defer` -> Rust `Drop`: a port that
   names a type reaches its `drop` body.
+- [ ] R-tiflash (2026-12-03, in progress) port pkg/ddl/tests/tiflash
+  (ddl_tiflash_test.go, 32 tests, unported) with its failpoints
+  (PollTiFlashReplicaStatusReplace{Cur,Prev}AvailableValue,
+  PollAvailableTableProgressMaxCount, OneTiFlashStoreDown,
+  BeforeRefreshTiFlashTickerLoop, waitForAddPartition, ...). Steps:
+  [x] 1 infosync.MockTiFlash whole (sync status, HTTP status server,
+  PD switch, delay, NotAvailable, NetworkError, stores, rule checks) and
+  the mock manager routing to it; [ ] 2 the DDL poller reaches PD and
+  TiFlash through the infosync manager (Go's refreshTiFlashTicker calls
+  infosync.*), so a mock-TiFlash stack drives it; [ ] 3 a TestKit stack
+  with Go's createTiFlashContext (mock TiFlash, poll interval, owner);
+  [ ] 4 the tests.
 - [x] R5-74 (2026-12-03) analyzeSamplingBuild{Before,After}ReleaseCollectorMemory
   with Go TestAnalyzeV2ReleaseColumnCollectorMemoryImmediately. Found: the
   Rust subBuildWorker charged nothing to the columns executor's tracker; Go
