@@ -115,6 +115,7 @@ var BDRActionMap = map[DDLBDRType][]ActionType{
 		ActionMViewRefreshOutOfPlaceCutover,
 		ActionCreateMaterializedViewShadow,
 		ActionModifyEngineAttribute,
+		ActionRecalculateStorageClassInterval,
 		ActionAlterTableMode,
 		ActionRefreshMeta,
 		ActionModifySchemaReadOnly,

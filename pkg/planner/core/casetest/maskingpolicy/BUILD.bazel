@@ -8,7 +8,7 @@ go_test(
         "restrict_test.go",
     ],
     flaky = True,
-    shard_count = 18,
+    shard_count = 19,
     deps = [
         "//pkg/errno",
         "//pkg/parser/auth",
@@ -17,6 +17,7 @@ go_test(
         "//pkg/testkit",
         "//pkg/testkit/testmain",
         "//pkg/testkit/testsetup",
+        "//pkg/util/dbterror/plannererrors",
         "@com_github_stretchr_testify//require",
         "@org_uber_go_goleak//:goleak",
     ],

@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -624,6 +625,10 @@ func initCreateMaterializedViewBuildSession(sessCtx sessionctx.Context, job *mod
 	if job == nil || job.ReorgMeta == nil {
 		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: missing reorg metadata")
 	}
+	authorizedSchema, _ := job.GetSystemVars(mviewBuildReadOnlySchemaKey)
+	if authorizedSchema != "" && authorizedSchema != job.SchemaName {
+		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: read-only authorization does not match job schema")
+	}
 	sessVars := sessCtx.GetSessionVars() //nolint:forbidigo
 	target, err := MViewExecutionSessionVarsFromJob(job, sessVars)
 	if err != nil {
@@ -638,6 +643,10 @@ func initCreateMaterializedViewBuildSession(sessCtx sessionctx.Context, job *mod
 	if err != nil {
 		restoreExecution()
 		return nil, errors.Trace(err)
+	}
+	restoreAuthorization := func() {}
+	if authorizedSchema != "" {
+		restoreAuthorization = privilege.WithInternalSchemaReadOnlyBypass(sessCtx, authorizedSchema)
 	}
 	failpoint.InjectCall("createMaterializedViewBuildMaintainMemQuotaApplied", sessVars.MemQuotaQuery)
 	failpoint.InjectCall(
@@ -660,6 +669,7 @@ func initCreateMaterializedViewBuildSession(sessCtx sessionctx.Context, job *mod
 		sessVars.MViewMaintainImportDiskQuota,
 	)
 	return func() {
+		restoreAuthorization()
 		restore()
 		restoreExecution()
 	}, nil

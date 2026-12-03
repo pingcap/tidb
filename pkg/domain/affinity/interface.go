@@ -146,7 +146,7 @@ func IsRetryablePolicyError(err error) bool {
 // DeleteGroups removes affinity groups in PD with force=true. It succeeds if
 // the groups are already absent or PD does not support affinity groups.
 func DeleteGroups(ctx context.Context, ids []string) error {
-	if len(ids) == 0 {
+	if len(ids) == 0 || manager == nil {
 		return nil
 	}
 	return manager.DeleteAffinityGroups(ctx, ids)
@@ -191,6 +191,31 @@ func GetGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGr
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
 	return manager.GetAffinityGroups(ctx, ids)
+}
+
+// GetGroupsByPrefix gets the affinity groups in PD whose IDs start with prefix.
+// PD versions without prefix filtering return all groups, so callers must
+// still filter the result.
+func GetGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
+	if manager == nil {
+		return make(map[string]*pdhttp.AffinityGroupState), nil
+	}
+	return manager.GetAffinityGroupsByPrefix(ctx, prefix)
+}
+
+// isUnsupportedError reports whether err carries a PD HTTP response status
+// showing that PD does not support the affinity group HTTP API (404/405/501 on
+// an older PD). Errors without a response status, such as network, timeout, or
+// proxy CONNECT failures, return false because PD may not have received the
+// request. Transient 5xx errors also return false.
+func isUnsupportedError(err error) bool {
+	if isPDGroupNotFound(err) {
+		return false
+	}
+	code, ok := extractPDHTTPStatusCode(err)
+	return ok && (code == http.StatusNotFound ||
+		code == http.StatusMethodNotAllowed ||
+		code == http.StatusNotImplemented)
 }
 
 // GetGroupStates gets the requested affinity group states from PD for SHOW AFFINITY.
