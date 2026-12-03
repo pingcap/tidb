@@ -101,8 +101,10 @@ Affinity groups follow two rules:
   IDs even if encoding wrote finished arguments. The history entry still uses
   the encoded job arguments when they fit; if recording a cancelled job in
   history still hits `kv.ErrEntryTooLarge` after cleanup has run,
-  `AddHistoryDDLJob` clears the job arguments and retries so cancellation stays
-  bounded. For partition truncation, cleanup preserves groups
+  `AddHistoryDDLJob` compacts or clears the job arguments (retaining compact
+  `NewMLogID` args for cancelled `ActionMViewRefreshOutOfPlaceCutover` jobs so
+  deferred placement GC can still clean up the replacement log) and retries so
+  cancellation stays bounded. For partition truncation, cleanup preserves groups
   for IDs already in committed definitions.
   The helper covers PD committing only part of a creation request, groups left
   by an earlier attempt, and cancellation by `ADMIN CANCEL DDL JOBS` or the

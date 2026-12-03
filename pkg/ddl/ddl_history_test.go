@@ -196,6 +196,65 @@ func TestDDLHistoryBasic(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, model.JobStateCancelled, gotMetaOnly.State)
 	require.Equal(t, "null", string(gotMetaOnly.RawArgs))
+
+	// Cancelled ActionMViewRefreshOutOfPlaceCutover jobs must retain compact
+	// NewMLogID arguments (rather than null) across both table and meta
+	// ErrEntryTooLarge fallbacks so deferred placement GC can clean up NewMLogID.
+	largeSources := make([]model.MViewRefreshSource, 200)
+	for i := range largeSources {
+		largeSources[i] = model.MViewRefreshSource{TableID: int64(1000 + i), MLogID: int64(2000 + i)}
+	}
+	for _, tc := range []struct {
+		jobID    int64
+		ver      model.JobVersion
+		metaOnly bool
+	}{
+		{jobID: 6, ver: model.JobVersion2, metaOnly: false},
+		{jobID: 7, ver: model.JobVersion2, metaOnly: true},
+		{jobID: 8, ver: model.JobVersion1, metaOnly: false},
+	} {
+		cutoverJob := &model.Job{
+			ID:      tc.jobID,
+			Version: tc.ver,
+			Type:    model.ActionMViewRefreshOutOfPlaceCutover,
+			State:   model.JobStateCancelled,
+		}
+		cutoverJob.FillArgs(&model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
+			OldMViewID:    20,
+			ShadowTableID: 30,
+			OldMLogID:     40,
+			NewMLogID:     50,
+			BuildSources:  largeSources,
+		})
+		_, encErr := cutoverJob.Encode(true)
+		require.NoError(t, encErr)
+		cutoverJob.ClearDecodedArgs()
+
+		if tc.metaOnly {
+			kv.TxnEntrySizeLimit.Store(origLimit)
+		} else {
+			kv.TxnEntrySizeLimit.Store(4096)
+		}
+		err = kv.RunInNewTxn(ctx, store, false, func(ctx context.Context, txn kv.Transaction) error {
+			if tc.metaOnly {
+				txn.SetOption(kv.SizeLimits, kv.TxnSizeLimits{Entry: 4096, Total: kv.TxnTotalSizeLimit.Load()})
+			}
+			m := meta.NewMutator(txn)
+			return ddl.AddHistoryDDLJob(context.Background(), sess, m, cutoverJob, false)
+		})
+		require.NoError(t, err)
+
+		gotCutover, getErr := ddl.GetHistoryJobByID(sessCtx, tc.jobID)
+		require.NoError(t, getErr)
+		require.Equal(t, model.JobStateCancelled, gotCutover.State)
+		require.NotEqual(t, "null", string(gotCutover.RawArgs))
+		gotArgs, argErr := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(gotCutover)
+		require.NoError(t, argErr)
+		require.NotNil(t, gotArgs)
+		require.Equal(t, int64(50), gotArgs.NewMLogID)
+		require.Empty(t, gotArgs.BuildSources)
+	}
+	kv.TxnEntrySizeLimit.Store(origLimit)
 }
 
 func TestScanHistoryDDLJobsWithErrorLimit(t *testing.T) {

@@ -43,7 +43,24 @@ const (
 	DefNumGetDDLHistoryJobs = 2048
 )
 
-func clearCancelledJobArgsForHistory(job *model.Job) {
+func compactCancelledJobArgsForHistory(job *model.Job) bool {
+	if job.Type == model.ActionMViewRefreshOutOfPlaceCutover {
+		if job.Version != model.JobVersion1 && job.Version != model.JobVersion2 {
+			return false
+		}
+		args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
+		if err != nil || args == nil {
+			return false
+		}
+		// Deferred placement GC and DDL sanity checks still read NewMLogID from
+		// cancelled cutover history jobs; retain compact args rather than null.
+		job.ClearDecodedArgs()
+		job.RawArgs = nil
+		job.FillArgs(&model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
+			NewMLogID: args.NewMLogID,
+		})
+		return true
+	}
 	job.ClearDecodedArgs()
 	job.RawArgs = nil
 	if job.MultiSchemaInfo != nil {
@@ -53,6 +70,7 @@ func clearCancelledJobArgsForHistory(job *model.Job) {
 			job.MultiSchemaInfo.SubJobs[i] = cloned
 		}
 	}
+	return true
 }
 
 func addHistoryDDLJobOnce(ctx context.Context, sess *sess.Session, t *meta.Mutator, job *model.Job, updateRawArgs bool) error {
@@ -67,16 +85,14 @@ func addHistoryDDLJobOnce(ctx context.Context, sess *sess.Session, t *meta.Mutat
 func AddHistoryDDLJob(ctx context.Context, sess *sess.Session, t *meta.Mutator, job *model.Job, updateRawArgs bool) error {
 	tableErr := addHistoryDDLJob2Table(ctx, sess, job, updateRawArgs)
 	if tableErr != nil {
-		if job.IsCancelled() && kv.ErrEntryTooLarge.Equal(tableErr) {
-			clearCancelledJobArgsForHistory(job)
+		if job.IsCancelled() && kv.ErrEntryTooLarge.Equal(tableErr) && compactCancelledJobArgsForHistory(job) {
 			return addHistoryDDLJobOnce(ctx, sess, t, job, true)
 		}
 		logutil.DDLLogger().Info("failed to add DDL job to history table", zap.Error(tableErr))
 	}
 	// we always add history DDL job to job list at this moment.
 	metaErr := t.AddHistoryDDLJob(job, updateRawArgs)
-	if job.IsCancelled() && kv.ErrEntryTooLarge.Equal(metaErr) {
-		clearCancelledJobArgsForHistory(job)
+	if job.IsCancelled() && kv.ErrEntryTooLarge.Equal(metaErr) && compactCancelledJobArgsForHistory(job) {
 		if tableErr != nil {
 			return addHistoryDDLJobOnce(ctx, sess, t, job, true)
 		}
