@@ -1255,6 +1255,103 @@ func TestSchemaReadOnlyRecoveryAndCancellation(t *testing.T) {
 }
 
 func TestSchemaReadOnlyReviewFixes(t *testing.T) {
+	for _, lockState := range []string{"none", "read", "mixed"} {
+		t.Run("FailedLockRequest/"+lockState, func(t *testing.T) {
+			enableReadOnlyDDLFp(t)
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			admin := testkit.NewTestKit(t, store)
+			a, b := testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
+			admin.MustExec("create database rw")
+			admin.MustExec("create database ro")
+			admin.MustExec("create table rw.t(a int)")
+			admin.MustExec("create table ro.t(a int)")
+			admin.MustExec("create user locker")
+			admin.MustExec("grant select, insert, lock tables on rw.* to locker")
+			admin.MustExec("grant select, lock tables on ro.* to locker")
+			require.NoError(t, a.Session().Auth(&auth.UserIdentity{Username: "locker", Hostname: "%"}, nil, nil, nil))
+			require.NoError(t, b.Session().Auth(&auth.UserIdentity{Username: "locker", Hostname: "%"}, nil, nil, nil))
+			admin.MustExec("alter database ro read only = 1")
+			a.MustExec("set autocommit = 1")
+			b.MustExec("set autocommit = 1")
+			defer a.MustExec("unlock tables")
+			defer b.MustExec("unlock tables")
+			if lockState != "none" {
+				lockSQL := "lock tables rw.t read"
+				if lockState == "mixed" {
+					admin.MustExec("create table rw.u(a int)")
+					lockSQL += ", rw.u write"
+				}
+				a.MustExec(lockSQL)
+				a.MustGetErrCode("insert into rw.t values (0)", 1099)
+			}
+			oldLocks := a.Session().GetAllTableLocks()
+			a.MustGetErrCode("lock tables rw.t write, ro.t read", 3989)
+			require.ElementsMatch(t, oldLocks, a.Session().GetAllTableLocks())
+			checkTableLock(t, admin, "ro", "t", pmodel.TableLockNone)
+			if lockState != "none" {
+				checkTableLock(t, a, "rw", "t", pmodel.TableLockRead)
+			} else {
+				checkTableLock(t, admin, "rw", "t", pmodel.TableLockNone)
+			}
+			if lockState == "mixed" {
+				checkTableLock(t, a, "rw", "u", pmodel.TableLockWrite)
+				a.MustExec("insert into rw.u values (1)")
+				a.MustQuery("select * from rw.u").Check(testkit.Rows("1"))
+			}
+			b.MustExec("lock tables rw.t read")
+			tbl, err := dom.InfoSchema().TableByName(context.Background(), pmodel.NewCIStr("rw"), pmodel.NewCIStr("t"))
+			require.NoError(t, err)
+			require.Equal(t, pmodel.TableLockRead, tbl.Meta().Lock.Tp)
+			if lockState != "none" {
+				require.Len(t, tbl.Meta().Lock.Sessions, 2)
+				a.MustGetErrCode("insert into rw.t values (1)", 1099)
+			} else {
+				require.Len(t, tbl.Meta().Lock.Sessions, 1)
+				a.MustGetErrCode("insert into rw.t values (1)", 8020)
+			}
+			b.MustQuery("select * from rw.t").Check(testkit.Rows())
+		})
+	}
+	for _, release := range []string{"unlock", "disconnect"} {
+		t.Run("FailedLockAfterProgress/"+release, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk, other := testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
+			tk.MustExec("create table test.old_t(a int)")
+			tk.MustExec("create table test.new_t(a int)")
+			tk.MustExec("create table test.next_t(a int)")
+			tk.MustExec("lock tables test.old_t read")
+			const beforeStep = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
+			const updateError = "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr"
+			testfailpoint.EnableCall(t, beforeStep, func(job *model.Job) {
+				if job.Type != model.ActionLockTable {
+					return
+				}
+				args, err := model.GetLockTablesArgs(job)
+				require.NoError(t, err)
+				if args.IndexOfLock == 1 {
+					// Fail only after the old lock was released and the first new lock committed.
+					testfailpoint.Enable(t, updateError, "return(2)")
+				}
+			})
+			err := tk.ExecToErr("lock tables test.new_t write, test.next_t write")
+			testfailpoint.Disable(t, beforeStep)
+			testfailpoint.Disable(t, updateError)
+			require.ErrorContains(t, err, "mock update version and tableInfo error")
+			// Keep provisional entries so cleanup can release the committed lock.
+			require.Len(t, tk.Session().GetAllTableLocks(), 3)
+			checkTableLock(t, other, "test", "old_t", pmodel.TableLockNone)
+			checkTableLock(t, tk, "test", "new_t", pmodel.TableLockWrite)
+			checkTableLock(t, other, "test", "next_t", pmodel.TableLockNone)
+			if release == "unlock" {
+				tk.MustExec("unlock tables")
+				require.Empty(t, tk.Session().GetAllTableLocks())
+			} else {
+				tk.Session().Close()
+			}
+			other.MustExec("lock tables test.old_t write, test.new_t write, test.next_t write")
+			other.MustExec("unlock tables")
+		})
+	}
 	for _, release := range []string{"unlock", "disconnect", "cleanup"} {
 		t.Run("ReleaseTableLock/"+release, func(t *testing.T) {
 			enableReadOnlyDDLFp(t)
