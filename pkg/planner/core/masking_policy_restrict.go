@@ -357,21 +357,12 @@ func (b *PlanBuilder) extractMaskingPolicySourceColumns(
 }
 
 // checkMaskingPolicyStateWrite rejects an expression that keeps the value of
-<<<<<<< HEAD
-// stored in session state, such as a user variable assignment, when stored
-// reads a column that is masked for the current session. Masking applies to
-// the statement result only, so a later statement could read the original
-// value back from that state. In ON DUPLICATE KEY UPDATE, the columns of
-// insertPlan's table are read from the existing row rather than from p.
-func (b *PlanBuilder) checkMaskingPolicyStateWrite(ctx context.Context, p base.LogicalPlan, insertPlan *Insert, stored expression.Expression, shape string) error {
-=======
 // stored in observable state, such as session state or shared sequence state,
 // when stored reads a column that is masked for the current session. Masking
 // applies to the statement result only, so a later statement could read the
 // original value back from that state. In ON DUPLICATE KEY UPDATE, the columns
 // of insertPlan's table are read from the existing row rather than from p.
-func (b *PlanBuilder) checkMaskingPolicyStateWrite(ctx context.Context, p base.LogicalPlan, insertPlan *physicalop.Insert, stored expression.Expression, shape string) error {
->>>>>>> 0f46bfd13f8 (planner: prevent SETVAL from bypassing masking policies (#74033))
+func (b *PlanBuilder) checkMaskingPolicyStateWrite(ctx context.Context, p base.LogicalPlan, insertPlan *Insert, stored expression.Expression, shape string) error {
 	cols := expression.ExtractColumns(stored)
 	sv := b.ctx.GetSessionVars()
 	if b.is == nil || p == nil || sv.InRestrictedSQL || len(cols) == 0 && len(expression.ExtractCorColumns(stored)) == 0 {

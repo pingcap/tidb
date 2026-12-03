@@ -8,15 +8,10 @@ go_test(
         "timeout_test.go",
     ],
     flaky = True,
-<<<<<<< HEAD:pkg/bindinfo/tests/timeout/BUILD.bazel
-=======
-    shard_count = 19,
->>>>>>> 0f46bfd13f8 (planner: prevent SETVAL from bypassing masking policies (#74033)):pkg/planner/core/casetest/maskingpolicy/BUILD.bazel
     deps = [
         "//pkg/bindinfo",
         "//pkg/testkit",
         "//pkg/testkit/testsetup",
-        "//pkg/util/dbterror/plannererrors",
         "@com_github_stretchr_testify//require",
         "@org_uber_go_goleak//:goleak",
     ],
