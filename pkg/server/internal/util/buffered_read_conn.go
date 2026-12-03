@@ -33,15 +33,15 @@ const DefaultReaderSize = 16 * 1024
 // and Size; deadlines, interruption, liveness, and Close are concurrency-safe.
 type BufferedReadConn struct {
 	net.Conn
-	rb          *bufio.Reader
-	done        chan struct{} // Closed under mu; also records that Close has begun.
-	readErr     error         // Only the reader accesses this retained terminal error.
-	deadline    time.Time     // Protected by mu.
-	readLoopWG  tidbutil.WaitGroupWrapper
-	mu          sync.Mutex // Serializes Close, deadlines, and permanent interruption.
-	alive       atomic.Int32
-	interrupted atomic.Bool
-	started     bool // Only accessed by the connection owner during startup.
+	rb              *bufio.Reader
+	done            chan struct{} // Closed under mu; also records that Close has begun.
+	terminalReadErr error         // Only the reader accesses this retained terminal error.
+	deadline        time.Time     // Protected by mu.
+	readLoopWG      tidbutil.WaitGroupWrapper
+	mu              sync.Mutex // Serializes Close, deadlines, and permanent interruption.
+	alive           atomic.Int32
+	interrupted     atomic.Bool
+	started         bool // Only accessed by the connection owner during startup.
 }
 
 // NewBufferedReadConn creates a BufferedReadConn.
@@ -63,11 +63,11 @@ func (conn *BufferedReadConn) Read(data []byte) (int, error) {
 	if len(data) == 0 {
 		return 0, nil
 	}
-	if conn.rb.Buffered() == 0 && conn.readErr != nil {
-		return 0, conn.readErr
+	if conn.rb.Buffered() == 0 && conn.terminalReadErr != nil {
+		return 0, conn.terminalReadErr
 	}
 	n, err := conn.rb.Read(data)
-	if n == 0 && conn.retryReadTimeout(err) {
+	if n == 0 && conn.shouldRetryReadTimeout(err) {
 		n, err = conn.rb.Read(data)
 	}
 	conn.observeReadError(err)
@@ -80,12 +80,12 @@ func (conn *BufferedReadConn) Peek(n int) ([]byte, error) {
 	if err := conn.readStopped(); err != nil {
 		return nil, err
 	}
-	if conn.readErr != nil && n > conn.rb.Buffered() {
+	if conn.terminalReadErr != nil && n > conn.rb.Buffered() {
 		data, _ := conn.rb.Peek(conn.rb.Buffered())
-		return data, conn.readErr
+		return data, conn.terminalReadErr
 	}
 	data, err := conn.rb.Peek(n)
-	if conn.retryReadTimeout(err) {
+	if conn.shouldRetryReadTimeout(err) {
 		data, err = conn.rb.Peek(n)
 	}
 	conn.observeReadError(err)
@@ -96,7 +96,7 @@ func (conn *BufferedReadConn) Peek(n int) ([]byte, error) {
 // after an idle Peek succeeds. Once the wake deadline is cleared or refreshed,
 // that cached error must not abort decoding or stop subsequent idle prefetch.
 // Retry once only while the current deadline still allows reading.
-func (conn *BufferedReadConn) retryReadTimeout(err error) bool {
+func (conn *BufferedReadConn) shouldRetryReadTimeout(err error) bool {
 	if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
 		return false
 	}
@@ -142,7 +142,7 @@ func (conn *BufferedReadConn) observeReadError(err error) {
 	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 		return
 	}
-	conn.readErr = err
+	conn.terminalReadErr = err
 	conn.alive.Store(0)
 }
 
@@ -182,9 +182,9 @@ func (conn *BufferedReadConn) SetReadDeadline(deadline time.Time) error {
 	return nil
 }
 
-// InterruptRead permanently interrupts reads, including reads of buffered data.
+// AbortReads permanently interrupts reads, including reads of buffered data.
 // Serialization with SetReadDeadline prevents a later refresh from undoing KILL.
-func (conn *BufferedReadConn) InterruptRead() {
+func (conn *BufferedReadConn) AbortReads() {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	if conn.interrupted.Swap(true) || conn.isClosed() {

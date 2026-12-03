@@ -118,7 +118,7 @@ func TestPacketIOReadLoopDeadline(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 	require.Equal(t, 1, conn.IsAlive())
 	p.SetReadTimeout(time.Hour)
-	conn.InterruptRead()
+	conn.AbortReads()
 	_, err = p.ReadPacket()
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 }

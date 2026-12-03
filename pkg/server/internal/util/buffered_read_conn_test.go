@@ -210,7 +210,7 @@ func TestBufferedReadConnReadLoopPreservesDataAndDeadline(t *testing.T) {
 	}
 }
 
-func TestBufferedReadConnInterruptRead(t *testing.T) {
+func TestBufferedReadConnAbortReads(t *testing.T) {
 	for _, beforeStart := range []bool{false, true} {
 		t.Run(map[bool]string{false: "running", true: "before start"}[beforeStart], func(t *testing.T) {
 			client, server := testutil.NewTCPConnPair(t)
@@ -220,10 +220,10 @@ func TestBufferedReadConnInterruptRead(t *testing.T) {
 			_, err = conn.Peek(1)
 			require.NoError(t, err)
 			if beforeStart {
-				conn.InterruptRead()
+				conn.AbortReads()
 			}
 			actions := startReadActions(t, conn)
-			conn.InterruptRead()
+			conn.AbortReads()
 			require.ErrorIs(t, conn.SetReadDeadline(time.Time{}), os.ErrDeadlineExceeded)
 			require.ErrorIs(t, conn.SetReadDeadline(time.Now().Add(time.Hour)), os.ErrDeadlineExceeded)
 			runReadAction(t, actions, func() { _, err = conn.Read(make([]byte, 1)) })
@@ -256,7 +256,7 @@ func TestBufferedReadConnInterruptRead(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("network reader did not start")
 		}
-		conn.InterruptRead()
+		conn.AbortReads()
 		select {
 		case err := <-result:
 			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
