@@ -20,6 +20,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -1570,6 +1571,19 @@ func (m *minMaxStringMerger) mergeChunk(input *chunk.Chunk, computedByOrder []*c
 			if cmpOld == 0 {
 				decision = minMaxDecisionRecompute
 			}
+		}
+
+		// Collation-equivalent delta counts do not prove that the old bytes still exist.
+		// Keep a strictly better surviving addition on the fast path; otherwise recheck
+		// an old extremum touched by deletion. The binary collation needs no extra check.
+		if decision == minMaxDecisionUseOld && oldExists && removeExists &&
+			m.retTp.GetCollate() != charset.CollationBin && m.collator.Compare(removeVal, oldVal) == 0 {
+			decision = minMaxDecisionRecompute
+		}
+		// Positive net counts also cannot prove the added representative survives.
+		// sameExtremumValue implies that both added and removed values exist.
+		if decision == minMaxDecisionUseAdded && sameExtremumValue && m.retTp.GetCollate() != charset.CollationBin {
+			decision = minMaxDecisionRecompute
 		}
 
 		switch decision {
