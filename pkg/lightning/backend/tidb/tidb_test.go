@@ -567,19 +567,16 @@ func TestFetchRemoteTableModelsConcurrency(t *testing.T) {
 	require.Equal(t, int64(109), tableInfos["t9"].ID)
 }
 
-func TestFetchRemoteTableModelsTableIDFallback(t *testing.T) {
+func TestFetchRemoteTableModelsTableIDErrors(t *testing.T) {
 	const primaryQuery = "\\QSELECT c.table_name, c.column_name, c.column_type, c.generation_expression, c.extra, t.tidb_table_id FROM information_schema.columns AS c JOIN information_schema.tables AS t ON c.table_schema = t.table_schema AND c.table_name = t.table_name WHERE c.table_schema = ? AND c.table_name IN (?) ORDER BY c.table_name, c.ordinal_position;\\E"
-	const fallbackQuery = "\\QSELECT table_name, column_name, column_type, generation_expression, extra, 0 AS tidb_table_id FROM information_schema.columns WHERE table_schema = ? AND table_name IN (?) ORDER BY table_name, ordinal_position;\\E"
 	for _, testCase := range []struct {
-		name          string
-		queryError    error
-		fallbackError error
-		badID         bool
-		wantError     string
+		name       string
+		queryError error
+		badID      bool
+		wantError  string
 	}{
-		{name: "unsupported table ID", queryError: &gmysql.MySQLError{Number: mysql.ErrBadField, Message: "Unknown column tidb_table_id"}},
+		{name: "unsupported table ID", queryError: &gmysql.MySQLError{Number: mysql.ErrBadField, Message: "Unknown column tidb_table_id"}, wantError: "Unknown column tidb_table_id"},
 		{name: "permission denied", queryError: &gmysql.MySQLError{Number: mysql.ErrAccessDenied, Message: "Access denied"}, wantError: "Access denied"},
-		{name: "fallback error", queryError: &gmysql.MySQLError{Number: mysql.ErrBadField}, fallbackError: sql.ErrNoRows, wantError: "no rows"},
 		{name: "invalid table ID", badID: true, wantError: "converting driver.Value type string"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -592,36 +589,11 @@ func TestFetchRemoteTableModelsTableIDFallback(t *testing.T) {
 					AddRow("t", "id", "bigint(20)", "", "", "not an ID"))
 			} else {
 				query.WillReturnError(testCase.queryError)
-				if testCase.queryError.(*gmysql.MySQLError).Number == mysql.ErrBadField {
-					fallback := s.mockDB.ExpectQuery(fallbackQuery).WithArgs("test", "t")
-					if testCase.fallbackError != nil {
-						fallback.WillReturnError(testCase.fallbackError)
-					} else {
-						fallback.WillReturnRows(sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra", "tidb_table_id"}).
-							AddRow("t", "id", "bigint(20)", "", "", 0))
-					}
-				}
 			}
-			if testCase.wantError == "" {
-				s.mockDB.ExpectQuery("SHOW TABLE `test`.`t` NEXT_ROW_ID").
-					WillReturnRows(sqlmock.NewRows([]string{"DB_NAME", "TABLE_NAME", "COLUMN_NAME", "NEXT_GLOBAL_ROW_ID", "ID_TYPE"}).
-						AddRow("test", "t", "id", int64(1), "AUTO_INCREMENT"))
-				s.mockDB.ExpectCommit()
-			} else {
-				s.mockDB.ExpectRollback()
-			}
+			s.mockDB.ExpectRollback()
 			tableInfos, err := tidb.NewTargetInfoGetter(s.dbHandle).FetchRemoteTableModels(context.Background(), "test", []string{"t"})
-			if testCase.wantError != "" {
-				require.ErrorContains(t, err, testCase.wantError)
-				require.Nil(t, tableInfos)
-			} else {
-				require.NoError(t, err)
-				require.Len(t, tableInfos, 1)
-				require.Zero(t, tableInfos["t"].ID)
-				require.Len(t, tableInfos["t"].Columns, 1)
-				require.Equal(t, "id", tableInfos["t"].Columns[0].Name.O)
-				require.True(t, mysql.HasAutoIncrementFlag(tableInfos["t"].Columns[0].GetFlag()))
-			}
+			require.ErrorContains(t, err, testCase.wantError)
+			require.Nil(t, tableInfos)
 		})
 	}
 }

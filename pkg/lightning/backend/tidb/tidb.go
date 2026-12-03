@@ -214,17 +214,6 @@ func (b *targetInfoGetter) FetchRemoteTableModels(
 						WHERE c.table_schema = ? AND c.table_name IN (?`+strings.Repeat(",?", end-start-1)+`)
 						ORDER BY c.table_name, c.ordinal_position;
 					`, args...)
-					if mysqlErr, ok := errors.Cause(err).(*gmysql.MySQLError); ok && mysqlErr.Number == mysql.ErrBadField {
-						// Older targets and MySQL may not expose TiDB table IDs. Keep discovery
-						// compatible, but checkpoint validation must reject an unknown identity.
-						//nolint:gosec
-						rows, err = tx.Query(`
-							SELECT table_name, column_name, column_type, generation_expression, extra, 0 AS tidb_table_id
-							FROM information_schema.columns
-							WHERE table_schema = ? AND table_name IN (?`+strings.Repeat(",?", end-start-1)+`)
-							ORDER BY table_name, ordinal_position;
-						`, args...)
-					}
 					if err != nil {
 						return err
 					}
