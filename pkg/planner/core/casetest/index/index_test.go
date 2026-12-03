@@ -470,3 +470,130 @@ func TestSkylinePruningWithMissingIndexStats(t *testing.T) {
 	plan.CheckContain("index:idx_id(id)")
 	tk.MustQuery(query).Check(testkit.Rows("1 1 1 1 payload"))
 }
+<<<<<<< HEAD
+=======
+
+func TestForceIndexLimit(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec(`use test`)
+		tk.MustExec(`CREATE TABLE tb (
+  object_id bigint(20),
+  a bigint(20) ,
+  b bigint(20) ,
+  c bigint(20) ,
+  PRIMARY KEY (object_id),
+  KEY ab (a,b))`)
+		tk.MustQuery(`explain format = 'plan_tree' select count(1) from (select /* issue:54213 */ /*+ force_index(tb, ab) */ 1 from tb where a=1 and b=1 limit 100) a`).Check(
+			testkit.Rows("StreamAgg root  funcs:count(1)->Column",
+				"└─Limit root  offset:0, count:100",
+				"  └─IndexReader root  index:Limit",
+				"    └─Limit cop[tikv]  offset:0, count:100",
+				"      └─IndexRangeScan cop[tikv] table:tb, index:ab(a, b) range:[1 1,1 1], keep order:false, stats:pseudo"))
+	})
+}
+
+func TestCorrelatedColumnPathNotPrunedByRisk(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@tidb_enable_collect_execution_info=0")
+	tk.MustExec("create table t_outer (id char(36) primary key)")
+	tk.MustExec("insert into t_outer values (lpad(5,36,'0')), (lpad(7,36,'0'))")
+	// idx_a is only reachable through the correlated equality, so at plan time it
+	// starts from a full range, while idx_b covers 50 rows through a constant. The
+	// correlated estimate must carry a matching min/max: leaving idx_a with a
+	// table-sized MaxCountAfterAccess next to its one-row estimate makes skyline
+	// pruning drop it for phantom risk before cost is ever considered.
+	tk.MustExec(`create table t (
+		id char(36) primary key,
+		a char(36) default null,
+		b char(36) not null,
+		v char(36) not null,
+		key idx_a (a),
+		key idx_b (b))`)
+	var values strings.Builder
+	for i := 1; i <= 1000; i++ {
+		if i > 1 {
+			values.WriteString(",")
+		}
+		fmt.Fprintf(&values, "(lpad(%d,36,'0'),lpad(%d,36,'0'),lpad(%d,36,'0'),lpad(%d,36,'0'))", i, i, i%20, i)
+	}
+	tk.MustExec("insert into t values " + values.String())
+	tk.MustExec("analyze table t")
+	tk.MustExec("analyze table t_outer")
+
+	rows := tk.MustQuery(`explain format = 'brief'
+		select o.id, (select t.v from t where t.a = o.id and t.b = lpad(5,36,'0') limit 1) from t_outer o`).Rows()
+	plan := make([]string, 0, len(rows))
+	for _, row := range rows {
+		cols := make([]string, 0, len(row))
+		for _, col := range row {
+			cols = append(cols, fmt.Sprintf("%v", col))
+		}
+		plan = append(plan, strings.Join(cols, " "))
+	}
+	joined := strings.Join(plan, "\n")
+	require.Contains(t, joined, "index:idx_a(a) range: decided by [eq(test.t.a, test.t_outer.id)]", joined)
+	require.NotContains(t, joined, "index:idx_b(b)", joined)
+
+	tk.MustQuery(`select o.id, (select t.v from t where t.a = o.id and t.b = lpad(5,36,'0') limit 1) from t_outer o`).
+		Sort().Check(testkit.Rows(
+		"000000000000000000000000000000000005 000000000000000000000000000000000005",
+		"000000000000000000000000000000000007 <nil>"))
+}
+
+func TestPartialIndexInvalidTimestampRange(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("set time_zone = 'UTC'")
+		tk.MustExec("set sql_mode = 'ALLOW_INVALID_DATES'")
+		tk.MustExec("create table t_invalid_timestamp (k int, ts timestamp, index idx(k) where ts < '0000-00-00 12:00:00')")
+		tk.MustExec("insert into t_invalid_timestamp values (0, '0000-00-00 00:00:00'), (1, '2017-03-01 00:00:00')")
+		tk.MustQuery("select k from t_invalid_timestamp ignore index (idx) where ts >= '2017-03-01'").Check(testkit.Rows("1"))
+		tk.MustQuery("select k from t_invalid_timestamp force index (idx) where ts >= '2017-03-01'").Check(testkit.Rows("1"))
+		tk.MustQuery("explain select k from t_invalid_timestamp force index (idx) where ts >= '2017-03-01'").CheckNotContain("index:idx")
+
+		// Exact predicate matching remains valid even when its range is approximate.
+		tk.MustQuery("select k from t_invalid_timestamp force index (idx) where ts < '0000-00-00 12:00:00'").Check(testkit.Rows("0"))
+		tk.MustQuery("explain select k from t_invalid_timestamp force index (idx) where ts < '0000-00-00 12:00:00'").CheckContain("index:idx")
+	})
+}
+
+// TestSingleScanUnderJoin checks that an index that covers the query once the conditions are
+// pushed down is read in a single scan under a join too. Join reorder derives stats, and so
+// IsSingleScan, before the last column pruning, while a column that only a pushed-down
+// condition uses is still required by the parent of the data source.
+func TestSingleScanUnderJoin(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t, k")
+		tk.MustExec("create table t (id int primary key, b int, c varchar(20), d int, key ibc(b, c(5)))")
+		tk.MustExec("create table k (id int primary key)")
+		tk.MustExec("insert into t values (1, 1, null, 1), (2, 1, 'abcdefg', 2), (3, 1, null, 3), (4, 2, null, 4)")
+		tk.MustExec("insert into k values (1), (2), (3), (4)")
+		for _, tc := range []struct {
+			sql        string
+			singleScan bool
+			result     []string
+		}{
+			// `c is null` is covered by the prefix of c, so t is read in a single scan.
+			{"select /*+ use_index(t, ibc) hash_join(t) */ count(*) from k join t on t.id = k.id where t.b = 1 and t.c is null", true, []string{"2"}},
+			{"select /*+ use_index(t, ibc) merge_join(t) */ k.id from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", true, []string{"1", "3"}},
+			{"select /*+ inl_join(t) use_index(t, ibc) */ k.id, t.id from k join t on t.b = k.id where t.c is null order by k.id, t.id", true, []string{"1 1", "1 3", "2 4"}},
+			// Columns that the index does not have, or only has a prefix of, still need the table.
+			{"select /*+ use_index(t, ibc) hash_join(t) */ k.id, t.d from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", false, []string{"1 1", "3 3"}},
+			{"select /*+ use_index(t, ibc) hash_join(t) */ k.id, t.c from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", false, []string{"1 <nil>", "3 <nil>"}},
+			{"select /*+ use_index(t, ibc) hash_join(t) */ k.id from k join t on t.id = k.id where t.b = 1 and t.c = 'abcdefg' order by k.id", false, []string{"2"}},
+		} {
+			plan := fmt.Sprintf("%v", tk.MustQuery("explain format = 'brief' "+tc.sql).Rows())
+			require.Contains(t, plan, "index:ibc", tc.sql)
+			if tc.singleScan {
+				require.NotContains(t, plan, "IndexLookUp", tc.sql)
+			} else {
+				require.Contains(t, plan, "IndexLookUp", tc.sql)
+			}
+			tk.MustQuery(tc.sql).Check(testkit.Rows(tc.result...))
+		}
+	})
+}
+>>>>>>> b7007a1a7ef (planner: refresh IsSingleScan of index paths after the last column pruning (#73744))
