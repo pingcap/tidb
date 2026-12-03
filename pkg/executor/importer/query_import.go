@@ -80,6 +80,10 @@ func BuildQueryImportPlan(ctx context.Context, sctx sessionctx.Context, req *Que
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	// Establish protection before reading source metadata at this snapshot.
+	if err := SetQueryGCBarrier(ctx, sctx.GetStore(), version.Ver); err != nil {
+		return nil, err
+	}
 	// Capture the session before the checks below run statements in it.
 	query, err := newQuerySourceAtSnapshot(ctx, sctx, version.Ver, req.DBID, req.SourceTableIDs)
 	if err != nil {

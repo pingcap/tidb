@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -41,6 +42,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/stretchr/testify/require"
+	pdgc "github.com/tikv/pd/client/clients/gc"
 )
 
 func TestCreateMViewBuildImportJob(t *testing.T) {
@@ -442,6 +444,45 @@ func TestMViewBuildDDLControl(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("MV task waiter did not observe DXF completion")
 			}
+		})
+	}
+}
+
+func TestMViewBuildSubmitGCBarrier(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("expired=%t", expired), func(t *testing.T) {
+			f := newMViewTaskTest(t, nil)
+			pdClient := f.store.(kv.StorageWithPD).GetPDClient()
+			ksID := uint32(f.store.GetCodec().GetKeyspaceID())
+			gcClient := pdClient.GetGCStatesClient(ksID)
+			if expired {
+				// Simulate expiration of the preparation barrier before submission.
+				_, err := gcClient.SetGCBarrier(f.ctx, "import-into-query-100", 100, 5*time.Minute)
+				require.NoError(t, err)
+				_, err = gcClient.DeleteGCBarrier(f.ctx, "import-into-query-100")
+				require.NoError(t, err)
+				_, err = pdClient.GetGCInternalController(ksID).AdvanceTxnSafePoint(f.ctx, 101)
+				require.NoError(t, err)
+			}
+			worker := ddl.NewMViewBuildWorkerForTest(f.ctx, f.store, f.pool)
+			key := taskkey.ForJob(f.importJobID)
+			_, err := worker.SubmitMViewBuildForTest(f.ctx, f.mgr, key, &proto.Task{TaskBase: proto.TaskBase{RequiredSlots: 1, MaxNodeCount: 1}, Meta: f.meta})
+			if expired {
+				require.Error(t, err)
+				_, lookupErr := f.mgr.GetTaskByKeyWithHistory(f.ctx, key)
+				require.ErrorIs(t, lookupErr, storage.ErrTaskNotFound)
+				return
+			}
+			require.NoError(t, err)
+			state, err := gcClient.GetGCState(f.ctx, pdgc.ExcludeGCBarriers(false))
+			require.NoError(t, err)
+			barriers, err := state.GetGCBarriers()
+			require.NoError(t, err)
+			barrierTS := make(map[string]uint64, len(barriers))
+			for _, barrier := range barriers {
+				barrierTS[barrier.BarrierID] = barrier.BarrierTS
+			}
+			require.EqualValues(t, 100, barrierTS["import-into-query-100"])
 		})
 	}
 }

@@ -136,13 +136,21 @@ func (w *worker) findOrSubmitMViewDistTask(ctx, stepCtx context.Context, mgr *st
 }
 
 func (w *worker) submitMViewDistTask(ctx context.Context, mgr *storage.TaskManager, key string, spec *proto.Task) (*proto.Task, error) {
+	readTS, err := mviewBuildReadTS(spec.Meta)
+	if err != nil {
+		return nil, err
+	}
+	// Renew after preparation, before making the task visible to workers.
+	if err := importer.SetQueryGCBarrier(ctx, w.store, readTS); err != nil {
+		return nil, err
+	}
 	task, submitErr := handle.SubmitTask(ctx, key, proto.ImportInto, w.store.GetKeyspace(), spec.RequiredSlots,
 		handle.GetTargetScope(), spec.MaxNodeCount, spec.Meta)
 	if submitErr == nil {
 		return task, nil
 	}
 	// A response may be lost after the task has committed.
-	task, err := mgr.GetTaskByKeyWithHistory(ctx, key)
+	task, err = mgr.GetTaskByKeyWithHistory(ctx, key)
 	if err != nil {
 		return nil, errors.Trace(submitErr)
 	}
