@@ -568,7 +568,7 @@ func (ds *DataSource) Convert2Gathers() (gathers []base.LogicalPlan) {
 			path.IdxCols, path.IdxColLens, path.FullIdxCols, path.FullIdxColLens =
 				util.IndexInfo2Cols(ds.Columns, ds.Schema().Columns, path.Index)
 			// If index columns can cover all the needed columns, we can use a IndexGather + IndexScan.
-			if ds.IsSingleScan(path.Index, path.FullIdxCols, path.FullIdxColLens) {
+			if ds.IsSingleScan(path.FullIdxCols, path.FullIdxColLens) {
 				gathers = append(gathers, ds.buildIndexGather(path))
 			}
 			// TODO: If index columns can not cover the schema, use IndexLookUpGather.
@@ -752,107 +752,21 @@ func preferKeyColumnFromTable(dataSource *DataSource, originColumns []*expressio
 }
 
 // IsSingleScan checks whether all the needed columns and conditions can be covered by the index.
-// The conditions that are true for every row of index when it's a partial index are not
-// evaluated when reading from it (see RemoveConditionsGuaranteedByIndex), so they don't need
-// to be covered. index can be nil.
-func (ds *DataSource) IsSingleScan(index *model.IndexInfo, indexColumns []*expression.Column, idxColLens []int) bool {
-	if !ds.isIndexCoveringNeededColumns(index, indexColumns, idxColLens) {
-		return false
-	}
-	// When every schema column is used only by guaranteed conditions, for example
-	// `select 1 ... where j is not null` on an index `where j is not null`, the index
-	// scan would output no column, but the operators above still reference one of them.
-	// Read the table instead.
-	return ds.SingleScanSchema(index, indexColumns, idxColLens).Len() > 0
-}
-
-func (ds *DataSource) isIndexCoveringNeededColumns(index *model.IndexInfo, indexColumns []*expression.Column, idxColLens []int) bool {
-	if ds.ColsRequiringFullLen == nil {
+func (ds *DataSource) IsSingleScan(indexColumns []*expression.Column, idxColLens []int) bool {
+	if !ds.SCtx().GetSessionVars().OptPrefixIndexSingleScan || ds.ColsRequiringFullLen == nil {
 		// ds.ColsRequiringFullLen is set at (*DataSource).PruneColumns. In some cases we don't reach (*DataSource).PruneColumns
 		// and ds.ColsRequiringFullLen is nil, so we fall back to ds.isIndexCoveringColumns(ds.schema.Columns, indexColumns, idxColLens).
 		return ds.IsIndexCoveringColumns(ds.Schema().Columns, indexColumns, idxColLens)
 	}
-	if !ds.SCtx().GetSessionVars().OptPrefixIndexSingleScan {
-		// Every column in the schema must be fully covered, except the columns that only
-		// conditions guaranteed by the partial index use.
-		return ds.IsIndexCoveringColumns(ds.columnsExceptGuaranteedOnly(index), indexColumns, idxColLens)
-	}
 	if !ds.IsIndexCoveringColumns(ds.ColsRequiringFullLen, indexColumns, idxColLens) {
 		return false
 	}
-	indexConds := ds.PartialIndexConds(index)
 	for _, cond := range ds.AllConds {
-		if ds.isGuaranteedByIndexConds(indexConds, cond) {
-			continue
-		}
 		if !ds.IsIndexCoveringCondition(cond, indexColumns, idxColLens) {
 			return false
 		}
 	}
 	return true
-}
-
-// columnsExceptGuaranteedOnly returns the schema columns without the ones that only the
-// conditions guaranteed by the partial index use: columns that are not output and are not
-// used by any other condition.
-func (ds *DataSource) columnsExceptGuaranteedOnly(index *model.IndexInfo) []*expression.Column {
-	columns := ds.Schema().Columns
-	indexConds := ds.PartialIndexConds(index)
-	if len(indexConds) == 0 {
-		return columns
-	}
-	var guaranteedConds, otherConds []expression.Expression
-	for _, cond := range ds.AllConds {
-		if ds.isGuaranteedByIndexConds(indexConds, cond) {
-			guaranteedConds = append(guaranteedConds, cond)
-		} else {
-			otherConds = append(otherConds, cond)
-		}
-	}
-	if len(guaranteedConds) == 0 {
-		return columns
-	}
-	guaranteedCols := expression.NewSchema(expression.ExtractColumnsFromExpressions(guaranteedConds, nil)...)
-	otherCols := expression.NewSchema(expression.ExtractColumnsFromExpressions(otherConds, nil)...)
-	outputCols := expression.NewSchema(ds.ColsRequiringFullLen...)
-	needed := make([]*expression.Column, 0, len(columns))
-	for _, col := range columns {
-		if guaranteedCols.Contains(col) && !otherCols.Contains(col) && !outputCols.Contains(col) {
-			continue
-		}
-		needed = append(needed, col)
-	}
-	return needed
-}
-
-// SingleScanSchema returns the schema that a scan reading only the index (no table lookup)
-// should output. The data source schema still has the columns that conditions use, but
-// IsSingleScan does not require the columns of conditions that a partial index guarantees
-// to be in the index. Nothing above the scan reads them, because those conditions are not
-// evaluated, so they are left out here. Otherwise the reader would output a column that
-// the index does not have.
-func (ds *DataSource) SingleScanSchema(index *model.IndexInfo, indexColumns []*expression.Column, idxColLens []int) *expression.Schema {
-	schema := ds.Schema()
-	if index == nil || index.ConditionExprString == "" {
-		return schema
-	}
-	var kept []*expression.Column
-	for i, col := range schema.Columns {
-		if ds.indexCoveringColumn(col, indexColumns, idxColLens, true) {
-			if kept != nil {
-				kept = append(kept, col)
-			}
-			continue
-		}
-		if kept == nil {
-			kept = make([]*expression.Column, 0, schema.Len()-1)
-			kept = append(kept, schema.Columns[:i]...)
-		}
-	}
-	if kept == nil {
-		return schema
-	}
-	return expression.NewSchema(kept...)
 }
 
 // IsIndexCoveringColumns checks whether all the needed columns can be covered by the index.
@@ -950,10 +864,10 @@ func (ds *DataSource) AppendTableCol(col *expression.Column) {
 	ds.TblColsByID[col.ID] = col
 }
 
-// PartialIndexConds returns the CNF items of the WHERE condition of a partial index, built on
+// partialIndexConds returns the CNF items of the WHERE condition of a partial index, built on
 // the columns of ds. It returns nil if index is not a partial index, or if the condition can't
 // be built on ds, e.g. because the columns it references were pruned.
-func (ds *DataSource) PartialIndexConds(index *model.IndexInfo) []expression.Expression {
+func (ds *DataSource) partialIndexConds(index *model.IndexInfo) []expression.Expression {
 	if index == nil || index.ConditionExprString == "" {
 		return nil
 	}
@@ -971,45 +885,83 @@ func (ds *DataSource) PartialIndexConds(index *model.IndexInfo) []expression.Exp
 	return expression.SplitCNFItems(expr)
 }
 
-// isGuaranteedByIndexConds returns whether cond is true for every row of an index whose
-// WHERE condition has the CNF items indexConds, because cond is one of them. A cond with
-// constants that may change between executions of a cached plan is never guaranteed, since
-// the index condition only guarantees the values in its definition.
-func (ds *DataSource) isGuaranteedByIndexConds(indexConds []expression.Expression, cond expression.Expression) bool {
-	for _, indexCond := range indexConds {
-		if partidx.IsSameCondition(ds.SCtx().GetExprCtx(), cond, indexCond) {
-			return true
+// jsonNotNullColumn extracts the JSON column from a bound partial index definition
+// WHERE j IS NOT NULL. ISNULL implicitly casts its JSON argument to a string.
+// Callers matching a query filter must compare the whole predicate, including that cast.
+func jsonNotNullColumn(predicate expression.Expression) *expression.Column {
+	for _, name := range []string{ast.UnaryNot, ast.IsNull, ast.Cast} {
+		fn, ok := predicate.(*expression.ScalarFunction)
+		if !ok || fn.FuncName.L != name || len(fn.GetArgs()) != 1 {
+			return nil
 		}
+		if name == ast.Cast && fn.RetType.EvalType() != types.ETString {
+			return nil
+		}
+		predicate = fn.GetArgs()[0]
 	}
-	return false
+	col, ok := predicate.(*expression.Column)
+	if !ok || col.RetType.GetType() != mysql.TypeJSON {
+		return nil
+	}
+	return col
 }
 
-// RemoveConditionsGuaranteedByIndex returns conds without the conditions that are true for
-// every row of the partial index, see isGuaranteedByIndexConds. Such conditions don't need to
-// be evaluated when reading from the index, so the columns they reference don't need to be
-// covered by it. conds is not modified. It returns conds itself if nothing is removed.
-func (ds *DataSource) RemoveConditionsGuaranteedByIndex(index *model.IndexInfo, conds []expression.Expression) []expression.Expression {
-	indexConds := ds.PartialIndexConds(index)
-	if len(indexConds) == 0 {
-		return conds
-	}
-	var remained []expression.Expression
-	for i, cond := range conds {
-		if !ds.isGuaranteedByIndexConds(indexConds, cond) {
-			if remained != nil {
-				remained = append(remained, cond)
+func (ds *DataSource) matchedJSONNotNullPredicate(indexConds []expression.Expression) expression.Expression {
+	if len(indexConds) == 1 && jsonNotNullColumn(indexConds[0]) != nil {
+		for _, cond := range ds.PushedDownConds {
+			if indexConds[0].Equals(cond) {
+				return cond
 			}
-			continue
-		}
-		if remained == nil {
-			remained = make([]expression.Expression, 0, len(conds)-1)
-			remained = append(remained, conds[:i]...)
 		}
 	}
-	if remained == nil {
-		return conds
+	return nil
+}
+
+// MatchedJSONNotNullIndexColumn identifies a query filter provided by index
+// membership itself, even before the final column pruning determines the reader's output.
+func (ds *DataSource) MatchedJSONNotNullIndexColumn(index *model.IndexInfo) *expression.Column {
+	if !index.HasCondition() || len(index.AffectColumn) != 1 {
+		return nil
 	}
-	return remained
+	offset := index.AffectColumn[0].Offset
+	if offset < 0 || offset >= len(ds.TableInfo.Columns) || ds.TableInfo.Columns[offset].GetType() != mysql.TypeJSON {
+		return nil
+	}
+	return jsonNotNullColumn(ds.matchedJSONNotNullPredicate(ds.partialIndexConds(index)))
+}
+
+// JSONNotNullIndexSchema returns the ordinary index reader's output when the
+// only unavailable column is used exclusively by the index's JSON IS NOT NULL
+// predicate. A nil result keeps the original lookup path.
+func (ds *DataSource) JSONNotNullIndexSchema(path *util.AccessPath) *expression.Schema {
+	predicate := path.JSONNotNullPredicate
+	if predicate == nil || ds.ColsRequiringFullLen == nil || len(path.TableFilters) != 1 || !predicate.Equals(path.TableFilters[0]) {
+		return nil
+	}
+	// Keep the existing unique point/batch-point access path for complete key lookups.
+	if path.Index.Unique && path.OnlyPointRange(ds.SCtx().GetSessionVars().StmtCtx.TypeCtx()) {
+		return nil
+	}
+	col := jsonNotNullColumn(predicate)
+	schema := ds.Schema()
+	pos := schema.ColumnIndex(col)
+	if pos < 0 || expression.NewSchema(ds.ColsRequiringFullLen...).Contains(col) {
+		return nil
+	}
+	// A Limit with a constant projection can still need a specific placeholder.
+	if len(ds.ColsRequiringFullLen) == 0 && pos == ds.smallestColumnIndex() {
+		return nil
+	}
+	for _, cond := range ds.AllConds {
+		if !predicate.Equals(cond) && !ds.IsIndexCoveringCondition(cond, path.FullIdxCols, path.FullIdxColLens) {
+			return nil
+		}
+	}
+	columns := slices.Delete(slices.Clone(schema.Columns), pos, pos+1)
+	if !ds.IsIndexCoveringColumns(columns, path.FullIdxCols, path.FullIdxColLens) {
+		return nil
+	}
+	return expression.NewSchema(columns...)
 }
 
 // CheckPartialIndexes checks and removes the partial indexes that cannot be used according to the pushed down conditions.
@@ -1027,7 +979,7 @@ func (ds *DataSource) CheckPartialIndexes() {
 			continue
 		}
 		hasPartialIndex = true
-		cnfExprs := ds.PartialIndexConds(path.Index)
+		cnfExprs := ds.partialIndexConds(path.Index)
 		if len(cnfExprs) == 0 || !partidx.CheckConstraints(ds.SCtx(), cnfExprs, ds.PushedDownConds) {
 			if removedPaths == nil {
 				removedPaths = make(map[int64]struct{})
@@ -1035,13 +987,14 @@ func (ds *DataSource) CheckPartialIndexes() {
 			removedPaths[path.Index.ID] = struct{}{}
 			continue
 		}
+		path.JSONNotNullPredicate = ds.matchedJSONNotNullPredicate(cnfExprs)
 		if path.Forced {
 			partialIndexUsedHint = true
 		}
 		// A special handler for plan cache.
 		// We only do it for single IS NOT NULL constraint now.
 		if ds.SCtx().GetSessionVars().StmtCtx.UseCache() {
-			if !partidx.AlwaysMeetConstraints(ds.SCtx(), cnfExprs, ds.PushedDownConds) {
+			if path.JSONNotNullPredicate == nil && !partidx.AlwaysMeetConstraints(ds.SCtx(), cnfExprs, ds.PushedDownConds) {
 				path.NoncacheableReason = "IndexScan of partial index is uncacheable"
 			}
 		}

@@ -74,6 +74,10 @@ type AccessPath struct {
 	EqOrInCondCount int
 	IndexFilters    []expression.Expression
 	TableFilters    []expression.Expression
+	// JSONNotNullPredicate is an explicit query filter also guaranteed by this index's WHERE json_col IS NOT NULL.
+	// TODO: Remove this JSON-specific field once partial index planning tracks
+	// which query predicates each access path guarantees.
+	JSONNotNullPredicate expression.Expression
 	// PartialIndexPaths store all index access paths.
 	// If there are extra filters, store them in TableFilters.
 	PartialIndexPaths []*AccessPath
@@ -212,6 +216,9 @@ func (path *AccessPath) Clone() *AccessPath {
 		GroupedRanges:                make([][]*ranger.Range, 0, len(path.GroupedRanges)),
 		GroupByColIdxs:               slices.Clone(path.GroupByColIdxs),
 		NoncacheableReason:           path.NoncacheableReason,
+	}
+	if path.JSONNotNullPredicate != nil {
+		ret.JSONNotNullPredicate = path.JSONNotNullPredicate.Clone()
 	}
 	if path.IndexMergeORSourceFilter != nil {
 		ret.IndexMergeORSourceFilter = path.IndexMergeORSourceFilter.Clone()

@@ -168,7 +168,7 @@ func PruneIndexesByWhereAndOrder(ds *logicalop.DataSource, paths []*util.AccessP
 		idxScore := scoreIndexPath(ds, path, req, tableColumns)
 
 		if path.FullIdxCols != nil {
-			path.IsSingleScan = ds.IsSingleScan(path.Index, path.FullIdxCols, path.FullIdxColLens)
+			path.IsSingleScan = ds.IsSingleScan(path.FullIdxCols, path.FullIdxColLens)
 		}
 
 		// Check if this index is specified in IndexMerge hints
@@ -478,7 +478,6 @@ func scoreIndexPath(
 				return score
 			}
 		}
-		// Pre check for partial index passed, continue to calculate the score.
 	}
 
 	if path.FullIdxCols != nil {
@@ -528,6 +527,17 @@ func scoreIndexPath(
 				// the full column information needed to determine if columns are consecutive
 				// in the index. This is acceptable as the user indicated.
 			}
+		}
+	}
+
+	// A partial index can still filter out SQL NULLs when its useful key
+	// prefix is identical to the clustered handle. Count that predicate
+	// separately from the key columns used to build ranges.
+	if path.Index != nil && path.Index.HasCondition() {
+		if col := ds.MatchedJSONNotNullIndexColumn(path.Index); col != nil {
+			score.interestingCount++
+			score.coveredColumnIDs = append(score.coveredColumnIDs, col.ID)
+			score.coversNonDiscounted = true
 		}
 	}
 
