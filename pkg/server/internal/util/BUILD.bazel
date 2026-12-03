@@ -11,6 +11,10 @@ go_library(
     deps = [
         "//pkg/config",
         "//pkg/parser/charset",
+<<<<<<< HEAD
+=======
+        "//pkg/util",
+>>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
     ],
 )
 
@@ -20,6 +24,14 @@ go_test(
     srcs = ["util_test.go"],
     embed = [":util"],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 4,
     deps = ["@com_github_stretchr_testify//require"],
+=======
+    shard_count = 12,
+    deps = [
+        "//pkg/server/internal/testutil",
+        "@com_github_stretchr_testify//require",
+    ],
+>>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
 )
