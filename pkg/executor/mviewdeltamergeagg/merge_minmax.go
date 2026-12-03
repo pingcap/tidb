@@ -1573,17 +1573,16 @@ func (m *minMaxStringMerger) mergeChunk(input *chunk.Chunk, computedByOrder []*c
 			}
 		}
 
-		// Collation-equivalent delta counts do not prove that the old bytes still exist.
-		// Keep a strictly better surviving addition on the fast path; otherwise recheck
-		// an old extremum touched by deletion. The binary collation needs no extra check.
-		if decision == minMaxDecisionUseOld && oldExists && removeExists &&
-			m.retTp.GetCollate() != charset.CollationBin && m.collator.Compare(removeVal, oldVal) == 0 {
-			decision = minMaxDecisionRecompute
-		}
-		// Positive net counts also cannot prove the added representative survives.
-		// sameExtremumValue implies that both added and removed values exist.
-		if decision == minMaxDecisionUseAdded && sameExtremumValue && m.retTp.GetCollate() != charset.CollationBin {
-			decision = minMaxDecisionRecompute
+		// For collations other than binary, equal extrema may have different bytes.
+		// A matching removal can delete the chosen old or added representation even
+		// with positive net counts, so recompute to find a surviving representation.
+		if m.retTp.GetCollate() != charset.CollationBin {
+			if decision == minMaxDecisionUseOld && oldExists && removeExists &&
+				m.collator.Compare(removeVal, oldVal) == 0 {
+				decision = minMaxDecisionRecompute
+			} else if decision == minMaxDecisionUseAdded && sameExtremumValue {
+				decision = minMaxDecisionRecompute
+			}
 		}
 
 		switch decision {
