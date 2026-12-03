@@ -20,6 +20,8 @@ package ddl_test
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/ngaut/pools"
@@ -124,6 +126,76 @@ func TestDDLHistoryBasic(t *testing.T) {
 	})
 
 	require.NoError(t, err)
+
+	// Cancelled jobs with near-limit top-level or multi-schema sub-job RawArgs
+	// fall back to cleared args when history persistence hits kv.ErrEntryTooLarge.
+	origLimit := kv.TxnEntrySizeLimit.Load()
+	t.Cleanup(func() {
+		kv.TxnEntrySizeLimit.Store(origLimit)
+	})
+	kv.TxnEntrySizeLimit.Store(4096)
+	largeRawArgs := json.RawMessage(`{"pad":"` + strings.Repeat("a", 5000) + `"}`)
+
+	err = kv.RunInNewTxn(ctx, store, false, func(ctx context.Context, txn kv.Transaction) error {
+		m := meta.NewMutator(txn)
+		cancelledMulti := &model.Job{
+			ID:      3,
+			Version: model.JobVersion2,
+			Type:    model.ActionMultiSchemaChange,
+			State:   model.JobStateCancelled,
+			RawArgs: largeRawArgs,
+			MultiSchemaInfo: &model.MultiSchemaInfo{
+				SubJobs: []*model.SubJob{
+					{Type: model.ActionModifyEngineAttribute, RawArgs: largeRawArgs},
+				},
+			},
+		}
+		return ddl.AddHistoryDDLJob(context.Background(), sess, m, cancelledMulti, false)
+	})
+	require.NoError(t, err)
+
+	gotCancelled, err := ddl.GetHistoryJobByID(sessCtx, 3)
+	require.NoError(t, err)
+	require.Equal(t, model.JobStateCancelled, gotCancelled.State)
+	require.Equal(t, "null", string(gotCancelled.RawArgs))
+	require.Len(t, gotCancelled.MultiSchemaInfo.SubJobs, 1)
+	require.Equal(t, "null", string(gotCancelled.MultiSchemaInfo.SubJobs[0].RawArgs))
+
+	// Non-cancelled jobs must not silently strip RawArgs on ErrEntryTooLarge.
+	err = kv.RunInNewTxn(ctx, store, false, func(ctx context.Context, txn kv.Transaction) error {
+		m := meta.NewMutator(txn)
+		syncedJob := &model.Job{
+			ID:      4,
+			Version: model.JobVersion2,
+			Type:    model.ActionModifyEngineAttribute,
+			State:   model.JobStateSynced,
+			RawArgs: largeRawArgs,
+		}
+		return ddl.AddHistoryDDLJob(context.Background(), sess, m, syncedJob, false)
+	})
+	require.True(t, kv.ErrEntryTooLarge.Equal(err), "%v", err)
+
+	// When only meta HSet hits kv.ErrEntryTooLarge, cancelled jobs still fall back
+	// to cleared args and succeed.
+	kv.TxnEntrySizeLimit.Store(origLimit)
+	err = kv.RunInNewTxn(ctx, store, false, func(ctx context.Context, txn kv.Transaction) error {
+		txn.SetOption(kv.SizeLimits, kv.TxnSizeLimits{Entry: 4096, Total: kv.TxnTotalSizeLimit.Load()})
+		m := meta.NewMutator(txn)
+		cancelledMetaOnly := &model.Job{
+			ID:      5,
+			Version: model.JobVersion2,
+			Type:    model.ActionModifyEngineAttribute,
+			State:   model.JobStateCancelled,
+			RawArgs: largeRawArgs,
+		}
+		return ddl.AddHistoryDDLJob(context.Background(), sess, m, cancelledMetaOnly, false)
+	})
+	require.NoError(t, err)
+
+	gotMetaOnly, err := ddl.GetHistoryJobByID(sessCtx, 5)
+	require.NoError(t, err)
+	require.Equal(t, model.JobStateCancelled, gotMetaOnly.State)
+	require.Equal(t, "null", string(gotMetaOnly.RawArgs))
 }
 
 func TestScanHistoryDDLJobsWithErrorLimit(t *testing.T) {

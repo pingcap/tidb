@@ -187,6 +187,15 @@ func (sp *stepSavepoint) restoreJob(
 	return &restored, nil
 }
 
+func isTerminalAnalyzeState(state int8) bool {
+	switch state {
+	case model.AnalyzeStateSkipped, model.AnalyzeStateDone, model.AnalyzeStateTimeout, model.AnalyzeStateFailed:
+		return true
+	default:
+		return false
+	}
+}
+
 // applyAbortedStepDiagnostics transfers post-runOneJobStep error accounting and
 // durable runtime choices from postStep onto the decoded entry baseline.
 func applyAbortedStepDiagnostics(restored, postStep *model.Job) {
@@ -194,8 +203,14 @@ func applyAbortedStepDiagnostics(restored, postStep *model.Job) {
 	restored.ErrorCount = postStep.ErrorCount
 	restored.RealStartTS = postStep.RealStartTS
 	restored.LastSchemaVersion = 0
-	if restored.ReorgMeta != nil && postStep.ReorgMeta != nil && postStep.ReorgMeta.UseCloudStorage {
-		restored.ReorgMeta.UseCloudStorage = true
+	if restored.ReorgMeta != nil && postStep.ReorgMeta != nil {
+		if postStep.ReorgMeta.UseCloudStorage {
+			restored.ReorgMeta.UseCloudStorage = true
+		}
+		if !isTerminalAnalyzeState(restored.ReorgMeta.AnalyzeState) &&
+			isTerminalAnalyzeState(postStep.ReorgMeta.AnalyzeState) {
+			restored.ReorgMeta.AnalyzeState = postStep.ReorgMeta.AnalyzeState
+		}
 	}
 	if postStep.IsCancelling() || postStep.IsCancelled() {
 		restored.State = postStep.State

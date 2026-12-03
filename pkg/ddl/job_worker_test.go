@@ -31,11 +31,13 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util"
@@ -853,6 +855,114 @@ func TestStepSavepointPanicAndErrEntryTooLarge(t *testing.T) {
 		require.NotEqual(t, "null", string(historyJob.RawArgs))
 		require.Equal(t, string(rawArgs), string(historyJob.RawArgs))
 		require.Positive(t, historyJob.BinlogInfo.FinishedTS)
+	})
+
+	runNearLimitCancelledHistoryCase := func(
+		t *testing.T,
+		tblName string,
+		errLimit int64,
+		fpName string,
+		fpExpr string,
+		checkErr func(t *testing.T, err error, histErr error),
+	) {
+		defer config.RestoreFunc()()
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.EnableStorageClass = true
+		})
+		tk.MustExec("CREATE TABLE " + tblName + " (a INT)")
+		withDDLErrorCountLimit(t, tk, errLimit)
+
+		origLimit := kv.TxnEntrySizeLimit.Load()
+		t.Cleanup(func() {
+			kv.TxnEntrySizeLimit.Store(origLimit)
+		})
+
+		var (
+			jobID        atomic.Int64
+			stepAttempts atomic.Int64
+			limitArmed   atomic.Bool
+			snapErr      error
+			mu           sync.Mutex
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(jobW *model.JobW) {
+			if jobW.Job.Type != model.ActionModifyEngineAttribute || jobW.Job.TableName != tblName {
+				return
+			}
+			jobID.Store(jobW.Job.ID)
+			stepAttempts.Add(1)
+			if !limitArmed.Swap(true) {
+				jobKey := tablecodec.EncodeRowKeyWithHandle(metadef.TiDBDDLJobTableID, kv.IntHandle(jobW.Job.ID))
+				val, err := store.GetSnapshot(kv.MaxVersion).Get(context.Background(), jobKey)
+				mu.Lock()
+				snapErr = err
+				mu.Unlock()
+				if err == nil {
+					// Leave tight headroom above the submitted job entry so error
+					// accounting pushes both the active-job update and preserved-args
+					// history writes past the real unionstore entry size limit.
+					kv.TxnEntrySizeLimit.Store(uint64(len(jobKey) + len(val.Value) + 12))
+				}
+			}
+		})
+		testfailpoint.Enable(t, fpName, fpExpr)
+
+		payload := fmt.Sprintf(`{"storage_class":"IA","pad":"%s"}`, strings.Repeat("a", 32*1024))
+		err := tk.ExecToErr(fmt.Sprintf("ALTER TABLE %s ENGINE_ATTRIBUTE = '%s'", tblName, payload))
+
+		mu.Lock()
+		gotSnapErr := snapErr
+		mu.Unlock()
+		require.NoError(t, gotSnapErr)
+		require.True(t, limitArmed.Load())
+		require.Equal(t, int64(1), stepAttempts.Load(), "near-limit cancellation must complete in one bounded step")
+
+		historyJob, getErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, getErr)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateCancelled, historyJob.State)
+		require.Equal(t, "null", string(historyJob.RawArgs))
+		require.Positive(t, historyJob.BinlogInfo.FinishedTS)
+		checkErr(t, err, historyJob.Error)
+
+		rows := tk.MustQuery(fmt.Sprintf("SELECT job_meta FROM mysql.tidb_ddl_history WHERE job_id = %d", jobID.Load())).Rows()
+		require.Len(t, rows, 1)
+		tableHistoryJob := &model.Job{}
+		require.NoError(t, tableHistoryJob.Decode([]byte(rows[0][0].(string))))
+		require.Equal(t, model.JobStateCancelled, tableHistoryJob.State)
+		require.Equal(t, "null", string(tableHistoryJob.RawArgs))
+
+		tbl, tblErr := domain.GetDomain(tk.Session()).InfoSchema().TableByName(
+			context.Background(), ast.NewCIStr("test"), ast.NewCIStr(tblName))
+		require.NoError(t, tblErr)
+		require.Empty(t, tbl.Meta().EngineAttribute)
+	}
+
+	t.Run("near-limit RawArgs falls back to cleared args on updateDDLJob ErrEntryTooLarge", func(t *testing.T) {
+		runNearLimitCancelledHistoryCase(
+			t,
+			"t_near_limit_update",
+			2,
+			"github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr",
+			"1*return(1)",
+			func(t *testing.T, err error, histErr error) {
+				require.True(t, kv.ErrEntryTooLarge.Equal(err), "%v", err)
+				require.True(t, kv.ErrEntryTooLarge.Equal(histErr), "%v", histErr)
+			},
+		)
+	})
+
+	t.Run("near-limit RawArgs falls back to cleared args on direct finalize", func(t *testing.T) {
+		runNearLimitCancelledHistoryCase(
+			t,
+			"t_near_limit_direct",
+			0,
+			"github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob",
+			`1*panic("injected near-limit step panic")`,
+			func(t *testing.T, err error, histErr error) {
+				require.ErrorContains(t, err, "panic in handling DDL logic and error count beyond the limitation 0, cancelled")
+				require.ErrorContains(t, histErr, "panic in handling DDL logic and error count beyond the limitation 0, cancelled")
+			},
+		)
 	})
 }
 

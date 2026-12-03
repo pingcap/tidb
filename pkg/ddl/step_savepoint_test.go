@@ -356,6 +356,43 @@ func TestStepSavepointRestoreJobPreservesDiagnostics(t *testing.T) {
 			require.Equal(t, tc.wantState, got.State)
 		})
 	}
+
+	// Preserves terminal ReorgMeta.AnalyzeState transitions (such as Timeout
+	// after startAnalyzeAndWait clears its timer), while leaving non-terminal
+	// transitions reverted and already-terminal states intact.
+	for _, tc := range []struct {
+		name             string
+		entryAnalyze     int8
+		postAnalyze      int8
+		wantAnalyzeState int8
+	}{
+		{"running to timeout", model.AnalyzeStateRunning, model.AnalyzeStateTimeout, model.AnalyzeStateTimeout},
+		{"running to done", model.AnalyzeStateRunning, model.AnalyzeStateDone, model.AnalyzeStateDone},
+		{"running to failed", model.AnalyzeStateRunning, model.AnalyzeStateFailed, model.AnalyzeStateFailed},
+		{"none to skipped", model.AnalyzeStateNone, model.AnalyzeStateSkipped, model.AnalyzeStateSkipped},
+		{"none to running reverts", model.AnalyzeStateNone, model.AnalyzeStateRunning, model.AnalyzeStateNone},
+		{"terminal state not overwritten", model.AnalyzeStateTimeout, model.AnalyzeStateDone, model.AnalyzeStateTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			analyzeJob := &model.Job{
+				ID:        203,
+				Version:   model.JobVersion2,
+				Type:      model.ActionMultiSchemaChange,
+				State:     model.JobStateRunning,
+				ReorgMeta: &model.DDLReorgMeta{AnalyzeState: tc.entryAnalyze},
+			}
+			analyzeBytes, encErr := analyzeJob.Encode(true)
+			require.NoError(t, encErr)
+			asp, capErr := captureStepSavepoint(se, txn, model.NewJobW(analyzeJob, analyzeBytes))
+			require.NoError(t, capErr)
+
+			post := analyzeJob.Clone()
+			post.ReorgMeta.AnalyzeState = tc.postAnalyze
+			got, resErr := asp.restoreJob(&jobContext{}, post, nil)
+			require.NoError(t, resErr)
+			require.Equal(t, tc.wantAnalyzeState, got.ReorgMeta.AnalyzeState)
+		})
+	}
 }
 
 func TestResolveStepOutcomeContracts(t *testing.T) {

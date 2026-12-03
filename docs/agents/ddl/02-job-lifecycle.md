@@ -68,7 +68,8 @@ before job persistence. This also applies when the job enters cancellation or
 rollback, preserving the sub-job states that record those decisions. For a retry
 after full transaction rollback or `sess.Reset()` statement rollback, the worker
 also restores the multi-schema sub-jobs and keeps the previous raw arguments.
-Error accounting and durable `ReorgMeta` choices survive restoration.
+Error accounting and durable `ReorgMeta` choices (such as `UseCloudStorage` and
+terminal `AnalyzeState` transitions) survive restoration.
 When a multi-schema rollback or non-revertible step panics, the worker discards
 its partial writes and keeps retrying from the persisted state even past the DDL
 error limit, so pending rollback cleanup and irreversible roll-forward work are
@@ -98,7 +99,10 @@ Affinity groups follow two rules:
   transaction that records the cancellation. For truncate jobs, cleanup reads
   the arguments from before the job-row update so it can find the replacement
   IDs even if encoding wrote finished arguments. The history entry still uses
-  the encoded job arguments. For partition truncation, cleanup preserves groups
+  the encoded job arguments when they fit; if recording a cancelled job in
+  history still hits `kv.ErrEntryTooLarge` after cleanup has run,
+  `AddHistoryDDLJob` clears the job arguments and retries so cancellation stays
+  bounded. For partition truncation, cleanup preserves groups
   for IDs already in committed definitions.
   The helper covers PD committing only part of a creation request, groups left
   by an earlier attempt, and cancellation by `ADMIN CANCEL DDL JOBS` or the
