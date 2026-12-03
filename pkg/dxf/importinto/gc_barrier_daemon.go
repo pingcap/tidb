@@ -156,6 +156,11 @@ func (d *gcBarrierDaemon) fetchSnapshots(ctx context.Context, unknown []int64) [
 			return target, nil
 		})
 	d.nextFetchID = nextID.Load()
+	if d.nextFetchID != 0 {
+		d.param.Logger.Warn("metadata fetch phase timed out, deferring remaining tasks",
+			zap.Int("total", len(unknown)),
+			zap.Int64("next-task-id", d.nextFetchID))
+	}
 	if err != nil {
 		return nil
 	}
