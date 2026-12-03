@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/ddl"
 	ddlsess "github.com/pingcap/tidb/pkg/ddl/session"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
@@ -32,9 +33,12 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func newMViewTestKit(t testing.TB, store kv.Storage) *testkit.TestKit {
@@ -428,22 +432,29 @@ func TestCreateMaterializedViewRetryUsesBuildResult(t *testing.T) {
 		exhaustRetries   bool
 		failResultRead   bool
 		cancelRetry      bool
+		abortRetry       bool
+		uncertainAbsent  bool
+		errorLimit       int
+		observeRollback  bool
 		invalidResult    string
 		wantErr          string
 		failFinalTxn     bool
 		failRefreshInfo  bool
 		empty            bool
 	}{
+		{name: "successful result commit", observeRollback: true},
 		{name: "after build", failpoint: "mockCreateMaterializedViewPostBuildRetryableErr"},
 		{name: "after refresh info", failpoint: "mockCreateMaterializedViewPostBuildAfterRefreshInfoUpsertRetryableErr"},
 		{name: "final metadata transaction", failFinalTxn: true},
 		{name: "refresh info write", failRefreshInfo: true},
 		{name: "result commit", failResultCommit: true},
-		{name: "ambiguous result commit", ambiguousCommit: true},
+		{name: "ambiguous result commit", ambiguousCommit: true, observeRollback: true},
 		{name: "ambiguous result commit retry exhaustion", ambiguousCommit: true, exhaustRetries: true},
 		{name: "ambiguous result commit read retry", ambiguousCommit: true, exhaustRetries: true, failResultRead: true},
 		{name: "result commit retry exhaustion", failResultCommit: true, exhaustRetries: true},
 		{name: "result commit read retry", failResultCommit: true, exhaustRetries: true, failResultRead: true},
+		{name: "known aborted retry budget", failResultCommit: true, exhaustRetries: true, abortRetry: true, errorLimit: 2, wantErr: kv.ErrTxnRetryable.Error()},
+		{name: "uncertain commit missing result", ambiguousCommit: true, exhaustRetries: true, failResultRead: true, uncertainAbsent: true, errorLimit: 1},
 		{name: "cancel result retry", exhaustRetries: true, cancelRetry: true},
 		{name: "conflicting result", ambiguousCommit: true, exhaustRetries: true, invalidResult: "conflict", wantErr: "conflicting persisted build read tso"},
 		{name: "invalid result json", ambiguousCommit: true, exhaustRetries: true, invalidResult: "invalid", wantErr: "decode persisted build result"},
@@ -464,6 +475,11 @@ func TestCreateMaterializedViewRetryUsesBuildResult(t *testing.T) {
 			}
 			if tc.exhaustRetries {
 				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/fastCreateMaterializedViewBuildResultRetry", "return(true)")
+			}
+			if tc.errorLimit != 0 {
+				originalLimit := tk.MustQuery("select @@global.tidb_ddl_error_count_limit").Rows()[0][0]
+				tk.MustExec(fmt.Sprintf("set global tidb_ddl_error_count_limit = %d", tc.errorLimit))
+				t.Cleanup(func() { tk.MustExec(fmt.Sprintf("set global tidb_ddl_error_count_limit = %v", originalLimit)) })
 			}
 			var builds, resultAttempts, resultLoads atomic.Int32
 			var readTS atomic.Uint64
@@ -501,7 +517,7 @@ func TestCreateMaterializedViewRetryUsesBuildResult(t *testing.T) {
 				if tc.failResultRead {
 					failedAttempts = 4
 				}
-				failCommit := tc.cancelRetry || tc.exhaustRetries && attempt <= failedAttempts && (!tc.ambiguousCommit || attempt > 1)
+				failCommit := tc.cancelRetry || tc.abortRetry || tc.exhaustRetries && attempt <= failedAttempts && (!tc.ambiguousCommit || attempt > 1)
 				if failCommit || attempt == 1 && tc.failResultCommit {
 					if attempt == 1 && tc.failResultCommit {
 						rows, queryErr := checkSession.Execute(context.Background(), "select count(*) from mysql.tidb_ddl_reorg where job_id = %?", "test-mview-result-visibility", id)
@@ -526,7 +542,12 @@ func TestCreateMaterializedViewRetryUsesBuildResult(t *testing.T) {
 							return
 						}
 						committedMissing.Store(rows[0].GetInt64(0) != 1)
-						*err = kv.ErrTxnRetryable
+						if tc.uncertainAbsent {
+							// Model an uncertain commit that did not persist its result.
+							_, deleteErr := checkSession.Execute(context.Background(), "delete from mysql.tidb_ddl_reorg where job_id = %?", "test-uncertain-mview-result", id)
+							recordCallbackError(deleteErr)
+						}
+						*err = terror.ErrResultUndetermined
 					}
 				})
 			}
@@ -535,6 +556,11 @@ func TestCreateMaterializedViewRetryUsesBuildResult(t *testing.T) {
 					return
 				}
 				load := resultLoads.Add(1)
+				// Stop the old unbounded loop so this regression fails promptly.
+				if tc.abortRetry && load > int32(tc.errorLimit) {
+					*err = kv.ErrEntryTooLarge
+					return
+				}
 				if tc.invalidResult != "" && load == 1 {
 					result := fmt.Sprintf(`{"mview_build_read_tso":%d}`, readTS.Load()+1)
 					if tc.invalidResult == "invalid" {
@@ -575,7 +601,17 @@ func TestCreateMaterializedViewRetryUsesBuildResult(t *testing.T) {
 				})
 			}
 
+			var observedLogs *observer.ObservedLogs
+			if tc.observeRollback {
+				core, logs := observer.New(zap.ErrorLevel)
+				observedLogs = logs
+				restoreLog := log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.ErrorLevel)})
+				defer restoreLog()
+			}
 			createErr := tk.ExecToErr("create materialized view mv_retry (a, s, cnt) refresh fast next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t group by a")
+			if observedLogs != nil {
+				require.Empty(t, observedLogs.FilterMessage("txnManager failed to handle OnStmtRollback").All())
+			}
 			assertNoCallbackError()
 			require.Eventually(t, func() bool {
 				rows, err := checkSession.Execute(context.Background(), "select job_id from mysql.tidb_ddl_reorg where job_id = %?", "test-mview-result-cleanup", jobID.Load())
@@ -589,6 +625,10 @@ func TestCreateMaterializedViewRetryUsesBuildResult(t *testing.T) {
 					wantErr = "Cancelled DDL job"
 				}
 				require.ErrorContains(t, createErr, wantErr)
+				if tc.abortRetry {
+					require.EqualValues(t, tc.errorLimit, resultLoads.Load())
+					require.EqualValues(t, tc.errorLimit*2, resultAttempts.Load())
+				}
 				require.EqualValues(t, 1, builds.Load())
 				require.Positive(t, resultLoads.Load())
 				require.False(t, changedTS.Load())
@@ -612,7 +652,7 @@ func TestCreateMaterializedViewRetryUsesBuildResult(t *testing.T) {
 				if tc.failResultRead {
 					wantAttempts, wantLoads = 4, 2
 				}
-				if !tc.ambiguousCommit {
+				if !tc.ambiguousCommit || tc.uncertainAbsent {
 					wantAttempts++
 				}
 				require.Equal(t, wantAttempts, resultAttempts.Load())

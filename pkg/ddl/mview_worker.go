@@ -32,8 +32,10 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/util/backoff"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -747,6 +749,8 @@ func (w *worker) finishCreateMaterializedViewBuild(ctx context.Context, job *mod
 		retryInterval, retryMaxInterval = 10*time.Millisecond, 10*time.Millisecond
 	})
 	backoffer := backoff.NewExponential(retryInterval, 2, retryMaxInterval)
+	retryErrorCount := job.ErrorCount
+	commitUndetermined := false
 	for {
 		err = handle.RunWithRetry(ctx, retryTimes, backoffer, logutil.DDLLogger().With(zap.Int64("jobID", job.ID)),
 			func(ctx context.Context) (bool, error) {
@@ -757,7 +761,12 @@ func (w *worker) finishCreateMaterializedViewBuild(ctx context.Context, job *mod
 					if err := se.BeginPessimistic(ctx); err != nil {
 						return err
 					}
-					defer se.Rollback()
+					txnFinished := false
+					defer func() {
+						if !txnFinished {
+							se.Rollback()
+						}
+					}()
 					// Serialize with terminal job removal, so an old worker cannot
 					// recreate a checkpoint after the job's cleanup has completed.
 					rows, err := se.Execute(ctx, "SELECT job_id FROM mysql.tidb_ddl_job WHERE job_id = %? FOR UPDATE",
@@ -788,7 +797,11 @@ func (w *worker) finishCreateMaterializedViewBuild(ctx context.Context, job *mod
 						return err
 					}
 					err = se.Commit(ctx)
+					// CommitTxn ends the session transaction even on an uncertain result.
+					txnFinished = true
 					failpoint.InjectCall("afterCreateMaterializedViewBuildResultCommit", job.ID, readTS, &err)
+					// Later aborted attempts must not erase an unresolved commit.
+					commitUndetermined = commitUndetermined || terror.ErrResultUndetermined.Equal(err)
 					return err
 				}()
 				return err != nil && isRetryableError(err, true), err
@@ -813,6 +826,15 @@ func (w *worker) finishCreateMaterializedViewBuild(ctx context.Context, job *mod
 			continue
 		}
 		if persistedTS == 0 {
+			if !commitUndetermined {
+				if loadErr := w.loadGlobalVars(vardef.TiDBDDLErrorCountLimit); loadErr != nil {
+					logutil.DDLLogger().Warn("load DDL error count limit failed", zap.Int64("jobID", job.ID), zap.Error(loadErr))
+				}
+				if !isRetryableJobError(err, retryErrorCount) {
+					return errors.Annotate(err, "create materialized view: build result persistence retries exhausted")
+				}
+				retryErrorCount++
+			}
 			continue
 		}
 		if persistedTS != readTS {
