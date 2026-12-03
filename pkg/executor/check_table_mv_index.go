@@ -79,7 +79,7 @@ type mvCheckTarget struct {
 // mvIndexEntryHash computes a non-linear 128-bit digest of (idxKey, handle[, phyID])
 // so that XOR aggregation cannot suffer algebraic cancellation (e.g. swapped index entries
 // between two rows that CRC64 would cancel out due to GF(2) linearity).
-func mvIndexEntryHash(key, handleEncoded []byte, phyID int64, isGlobal bool) (uint64, uint64) {
+func mvIndexEntryHash(key, handleEncoded []byte, phyID int64, isGlobal bool) (lo, hi uint64) {
 	need := 4 + len(key) + 4 + len(handleEncoded)
 	if isGlobal {
 		need += 8
