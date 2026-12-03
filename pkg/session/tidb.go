@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
-	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/schematracker"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -140,11 +139,7 @@ func (dm *domainMap) getWithEtcdClient(
 			opts.serverInfoSyncerOptions...,
 		)
 		d.SetExternalWorkloadManager(opts.extWorkloadMgr)
-		// Without a dispatcher, the auto-analyze statements run on this node. The next-gen kernel
-		// does not run them as DXF tasks yet.
-		if kerneltype.IsClassic() {
-			d.SetAutoAnalyzeDispatcher(newAutoAnalyzeDispatcher(d.AutoAnalyzeStopped))
-		}
+		d.SetAutoAnalyzeDispatcher(newAutoAnalyzeDispatcher(d.AutoAnalyzeStopped))
 
 		var ddlInjector func(ddl.DDL, ddl.Executor, *infoschema.InfoCache) *schematracker.Checker
 		if injector, ok := store.(schematracker.StorageDDLInjector); ok {
