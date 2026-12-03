@@ -116,29 +116,24 @@ func (s *LogicalSchemaProducer) SetSchemaAndNames(schema *expression.Schema, nam
 	s.names = names
 }
 
-// smallestColumnIndex picks the placeholder used when the parent needs only a row count.
-func (s *LogicalSchemaProducer) smallestColumnIndex() int {
-	minColLen := math.MaxInt
-	chosenPos := 0
-	for i, col := range s.schema.Columns {
-		flen := col.GetType(s.SCtx().GetExprCtx().GetEvalCtx()).GetFlen()
-		if flen < minColLen {
-			chosenPos = i
-			minColLen = flen
-		}
-	}
-	return chosenPos
-}
-
 // InlineProjection prunes unneeded columns inline an executor.
 func (s *LogicalSchemaProducer) InlineProjection(parentUsedCols []*expression.Column) {
 	prunedColumns := make([]*expression.Column, 0)
 	used := expression.GetUsedList(s.SCtx().GetExprCtx().GetEvalCtx(), parentUsedCols, s.Schema())
 	if len(parentUsedCols) == 0 {
 		// When this operator output no columns, we return its smallest column for safety.
+		minColLen := math.MaxInt
+		chosenPos := 0
+		for i, col := range s.schema.Columns {
+			flen := col.GetType(s.SCtx().GetExprCtx().GetEvalCtx()).GetFlen()
+			if flen < minColLen {
+				chosenPos = i
+				minColLen = flen
+			}
+		}
 		// It should be always true.
 		if len(used) > 0 {
-			used[s.smallestColumnIndex()] = true
+			used[chosenPos] = true
 		}
 	}
 	for i := len(used) - 1; i >= 0; i-- {

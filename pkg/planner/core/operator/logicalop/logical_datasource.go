@@ -136,6 +136,13 @@ type DataSource struct {
 	// It is used to decide whether single scan is enough when reading from an index.
 	ColsRequiringFullLen []*expression.Column
 
+	// PartialIndexParentSchema is set after logical pruning for direct consumers
+	// that resolve their inputs by column ID. Their output may include a
+	// placeholder chosen after PruneColumns recorded ColsRequiringFullLen.
+	// TODO: Remove this field once DataSource tracks columns used internally
+	// separately from its required output columns, including parent-selected placeholders.
+	PartialIndexParentSchema *expression.Schema
+
 	// AccessPathMinSelectivity is the minimal selectivity among the access paths.
 	// It's calculated after we generated the access paths and estimated row count for them, and before entering findBestTask.
 	// It considers CountAfterIndex for index paths and CountAfterAccess for table paths and index merge paths.
@@ -195,20 +202,12 @@ func (ds *DataSource) PredicatePushDown(predicates []expression.Expression) ([]e
 	if dual != nil {
 		return nil, dual, nil
 	}
-	ds.PushedDownConds, predicates = expression.PushDownExprs(util.GetPushDownCtx(ds.SCtx()), predicates, kv.UnSpecified)
-	// Some column types (e.g. SET) cannot be sent to a coprocessor. Keep an
-	// exact partial-index predicate with the access paths so an index reader
-	// can discharge it. Other scans still evaluate it as a residual filter.
-	for _, path := range ds.PossibleAccessPaths {
-		if len(predicates) == 0 {
-			break
-		}
-		cond := ds.matchNotNullIndexFilter(path.Index, predicates)
-		if cond != nil {
-			ds.PushedDownConds = append(ds.PushedDownConds, cond)
-			predicates = slices.DeleteFunc(predicates, func(filter expression.Expression) bool { return cond.Equals(filter) })
-		}
+	// TableSample does not evaluate DataSource filters. Keep them above the sample.
+	if ds.SampleInfo != nil {
+		ds.PushedDownConds = nil
+		return predicates, ds, nil
 	}
+	ds.PushedDownConds, predicates = expression.PushDownExprs(util.GetPushDownCtx(ds.SCtx()), predicates, kv.UnSpecified)
 	return predicates, ds, nil
 }
 
@@ -265,43 +264,21 @@ func (ds *DataSource) PruneColumns(parentUsedCols []*expression.Column) (base.Lo
 	if ds.HandleCols != nil && ds.HandleCols.IsInt() && ds.Schema().ColumnIndex(ds.HandleCols.GetCol(0)) == -1 {
 		ds.HandleCols = nil
 	}
-	// MPP can avoid returning columns used only by DataSource filters.
-	var outputCols []*expression.Column
+	// Current DataSource operator contains all the filters on this table, and the columns used by these filters are always included
+	// in the output schema. Even if they are not needed by DataSource's parent operator. Thus add a projection here to prune useless columns
+	// Limit to MPP tasks, because TiKV can't benefit from this now(projection can't be pushed down to TiKV now).
+	// If the parent operator need no columns from the DataSource, we return the smallest column. Don't add the empty proj.
 	if !addOneHandle && ds.Schema().Len() > len(parentUsedCols) && len(parentUsedCols) > 0 && ds.SCtx().GetSessionVars().IsMPPEnforced() &&
 		(ds.TableInfo.TiFlashReplica != nil || UsedHypoTiFlashReplicas(ds.SCtx().GetSessionVars(), ds.DBName, ds.TableInfo)) {
-		outputCols = parentUsedCols
-	} else if ds.needsNotNullIndexProjection() {
-		outputCols = ds.ColsRequiringFullLen
+		proj := LogicalProjection{
+			Exprs: expression.Column2Exprs(parentUsedCols),
+		}.Init(ds.SCtx(), ds.QueryBlockOffset())
+		proj.SetStats(ds.StatsInfo())
+		proj.SetSchema(expression.NewSchema(parentUsedCols...))
+		proj.SetChildren(ds)
+		return proj, nil
 	}
-	if len(outputCols) == 0 {
-		return ds, nil
-	}
-	proj := LogicalProjection{
-		Exprs: expression.Column2Exprs(outputCols),
-	}.Init(ds.SCtx(), ds.QueryBlockOffset())
-	proj.SetStats(ds.StatsInfo())
-	proj.SetSchema(expression.NewSchema(slices.Clone(outputCols)...))
-	proj.SetChildren(ds)
-	return proj, nil
-}
-
-// A partial index reader can omit the column used by its IS NOT NULL filter.
-// Hide that column before a parent such as TopN or Join chooses a placeholder
-// from the child's schema. UnionScan includes its condition columns in its
-// requirements, so they remain visible when it needs to check dirty rows.
-func (ds *DataSource) needsNotNullIndexProjection() bool {
-	required := ds.ColsRequiringFullLen
-	if len(required) == 0 || len(required) == ds.Schema().Len() {
-		return false
-	}
-	output := expression.NewSchema(required...)
-	for _, path := range ds.PossibleAccessPaths {
-		predicate := ds.matchNotNullIndexFilter(path.Index, ds.PushedDownConds)
-		if predicate != nil && !output.Contains(notNullIndexColumn(predicate)) {
-			return true
-		}
-	}
-	return false
+	return ds, nil
 }
 
 // HasTiFlash checks whether the table has TiFlash replicas (real or hypothetical).
@@ -900,19 +877,23 @@ func (ds *DataSource) AppendTableCol(col *expression.Column) {
 	ds.TblColsByID[col.ID] = col
 }
 
-// partialIndexConds returns the CNF items of the WHERE condition of a partial index, built on
-// the columns of ds. It returns nil if index is not a partial index, or if the condition can't
-// be built on ds, e.g. because the columns it references were pruned.
-func (ds *DataSource) partialIndexConds(index *model.IndexInfo) []expression.Expression {
-	if index == nil || index.ConditionExprString == "" {
-		return nil
-	}
+func (ds *DataSource) partialIndexColumnNames() types.NameSlice {
 	columnNames := make(types.NameSlice, 0, ds.schema.Len())
 	for i := range ds.Schema().Columns {
 		columnNames = append(columnNames, &types.FieldName{
 			TblName: ds.TableInfo.Name,
 			ColName: ds.Columns[i].Name,
 		})
+	}
+	return columnNames
+}
+
+// partialIndexConds returns the CNF items of the WHERE condition of a partial index, built on
+// the columns of ds. It returns nil if index is not a partial index, or if the condition can't
+// be built on ds, e.g. because the columns it references were pruned.
+func (ds *DataSource) partialIndexConds(index *model.IndexInfo, columnNames types.NameSlice) []expression.Expression {
+	if index == nil || index.ConditionExprString == "" {
+		return nil
 	}
 	expr, err := expression.ParseSimpleExpr(ds.SCtx().GetExprCtx(), index.ConditionExprString, expression.WithInputSchemaAndNames(ds.schema, columnNames, ds.TableInfo))
 	if err != nil {
@@ -921,10 +902,7 @@ func (ds *DataSource) partialIndexConds(index *model.IndexInfo) []expression.Exp
 	return expression.SplitCNFItems(expr)
 }
 
-// notNullIndexColumn extracts the column from a bound WHERE col IS NOT NULL
-// index predicate. ISNULL may insert a cast when binding a bare column (e.g. JSON).
-// Match the entire bound predicate, including that cast, against query filters.
-func notNullIndexColumn(predicate expression.Expression) *expression.Column {
+func notNullArgument(predicate expression.Expression) expression.Expression {
 	for _, name := range []string{ast.UnaryNot, ast.IsNull} {
 		fn, ok := predicate.(*expression.ScalarFunction)
 		if !ok || fn.FuncName.L != name || len(fn.GetArgs()) != 1 {
@@ -932,6 +910,12 @@ func notNullIndexColumn(predicate expression.Expression) *expression.Column {
 		}
 		predicate = fn.GetArgs()[0]
 	}
+	return predicate
+}
+
+// ISNULL may insert a cast when binding a bare column (for example, JSON).
+func notNullIndexColumn(predicate expression.Expression) *expression.Column {
+	predicate = notNullArgument(predicate)
 	if cast, ok := predicate.(*expression.ScalarFunction); ok && cast.FuncName.L == ast.Cast && len(cast.GetArgs()) == 1 {
 		predicate = cast.GetArgs()[0]
 	}
@@ -940,40 +924,38 @@ func notNullIndexColumn(predicate expression.Expression) *expression.Column {
 }
 
 func matchedNotNullPredicate(indexConds, filters []expression.Expression) expression.Expression {
-	if len(indexConds) == 1 && notNullIndexColumn(indexConds[0]) != nil {
-		for _, cond := range filters {
-			if indexConds[0].Equals(cond) {
-				return cond
-			}
+	if len(indexConds) != 1 || notNullIndexColumn(indexConds[0]) == nil {
+		return nil
+	}
+	bareCol, bare := notNullArgument(indexConds[0]).(*expression.Column)
+	for _, cond := range filters {
+		// SQL nullness of a bare column depends only on its binding. A query
+		// may already have derived collation metadata on that same column.
+		// For a cast, require equality of the complete bound expression.
+		if (bare && bareCol.EqualColumn(notNullArgument(cond))) || indexConds[0].Equals(cond) {
+			return cond
 		}
 	}
 	return nil
 }
 
-// Only bind the index definition if a filter tests its predicate column for NULL.
-func (ds *DataSource) matchNotNullIndexFilter(index *model.IndexInfo, filters []expression.Expression) expression.Expression {
-	if index == nil || !index.HasCondition() || len(index.AffectColumn) != 1 {
-		return nil
+// HasMatchedNotNullNonKeyPredicate checks for a filter guaranteed by
+// index membership during index pruning, before the reader's output is known.
+func (ds *DataSource) HasMatchedNotNullNonKeyPredicate(index *model.IndexInfo) bool {
+	if len(index.AffectColumn) != 1 || index.FindColumnByName(index.AffectColumn[0].Name.L) != nil {
+		return false
 	}
 	offset := index.AffectColumn[0].Offset
 	if offset < 0 || offset >= len(ds.TableInfo.Columns) {
-		return nil
+		return false
 	}
-	for _, filter := range filters {
+	// Bind the definition only if a query filter tests this column for nullness.
+	for _, filter := range ds.PushedDownConds {
 		if col := notNullIndexColumn(filter); col != nil && col.ID == ds.TableInfo.Columns[offset].ID {
-			return matchedNotNullPredicate(ds.partialIndexConds(index), filters)
+			return matchedNotNullPredicate(ds.partialIndexConds(index, ds.partialIndexColumnNames()), ds.PushedDownConds) != nil
 		}
 	}
-	return nil
-}
-
-// MatchedNotNullNonKeyColumn identifies an additional filter column covered by
-// index membership during index pruning, before the reader's output is known.
-func (ds *DataSource) MatchedNotNullNonKeyColumn(index *model.IndexInfo) *expression.Column {
-	if len(index.AffectColumn) != 1 || index.FindColumnByName(index.AffectColumn[0].Name.L) != nil {
-		return nil
-	}
-	return notNullIndexColumn(ds.matchNotNullIndexFilter(index, ds.PushedDownConds))
+	return false
 }
 
 // NotNullIndexSchema returns the ordinary index reader's output when the
@@ -981,7 +963,10 @@ func (ds *DataSource) MatchedNotNullNonKeyColumn(index *model.IndexInfo) *expres
 // predicate. A nil result keeps the original lookup path.
 func (ds *DataSource) NotNullIndexSchema(path *util.AccessPath) *expression.Schema {
 	predicate := path.NotNullPredicate
-	if predicate == nil || ds.ColsRequiringFullLen == nil || len(path.TableFilters) != 1 || !predicate.Equals(path.TableFilters[0]) {
+	if predicate == nil || ds.PartialIndexParentSchema == nil || ds.ColsRequiringFullLen == nil {
+		return nil
+	}
+	if len(path.TableFilters) != 1 || !predicate.Equals(path.TableFilters[0]) {
 		return nil
 	}
 	// Keep the existing unique point/batch-point access path for complete key lookups.
@@ -991,11 +976,11 @@ func (ds *DataSource) NotNullIndexSchema(path *util.AccessPath) *expression.Sche
 	col := notNullIndexColumn(predicate)
 	schema := ds.Schema()
 	pos := schema.ColumnIndex(col)
-	if pos < 0 || expression.NewSchema(ds.ColsRequiringFullLen...).Contains(col) {
+	if pos < 0 || ds.PartialIndexParentSchema.Contains(col) || expression.NewSchema(ds.ColsRequiringFullLen...).Contains(col) {
 		return nil
 	}
-	// A Limit with a constant projection can still need a specific placeholder.
-	if len(ds.ColsRequiringFullLen) == 0 && pos == ds.smallestColumnIndex() {
+	// The reader must still return at least one column.
+	if schema.Len() == 1 {
 		return nil
 	}
 	for _, cond := range ds.AllConds {
@@ -1004,8 +989,19 @@ func (ds *DataSource) NotNullIndexSchema(path *util.AccessPath) *expression.Sche
 		}
 	}
 	columns := slices.Delete(slices.Clone(schema.Columns), pos, pos+1)
-	if !ds.IsIndexCoveringColumns(columns, path.FullIdxCols, path.FullIdxColLens) {
-		return nil
+	for _, output := range columns {
+		if output.VirtualExpr != nil {
+			// Equal virtual expressions can have different column constraints. The
+			// reader must return the indexed value of this exact generated column.
+			i := slices.IndexFunc(path.FullIdxCols, func(key *expression.Column) bool {
+				return key != nil && output.EqualColumn(key)
+			})
+			if i < 0 || (path.FullIdxColLens[i] != types.UnspecifiedLength && path.FullIdxColLens[i] != output.RetType.GetFlen()) {
+				return nil
+			}
+		} else if !ds.indexCoveringColumn(output, path.FullIdxCols, path.FullIdxColLens, false) {
+			return nil
+		}
 	}
 	return expression.NewSchema(columns...)
 }
@@ -1016,6 +1012,7 @@ func (ds *DataSource) NotNullIndexSchema(path *util.AccessPath) *expression.Sche
 // And we specially implement a `AlwaysMeetConstraints` function for IS NOT NULL constraint to make it suitable for plan cache.
 // It's a special handler now, and it's not easy to extend to other constraints.
 func (ds *DataSource) CheckPartialIndexes() {
+	var columnNames types.NameSlice
 	var removedPaths map[int64]struct{}
 	partialIndexUsedHint, hasPartialIndex := false, false
 	for _, path := range ds.PossibleAccessPaths {
@@ -1025,7 +1022,10 @@ func (ds *DataSource) CheckPartialIndexes() {
 			continue
 		}
 		hasPartialIndex = true
-		cnfExprs := ds.partialIndexConds(path.Index)
+		if columnNames == nil {
+			columnNames = ds.partialIndexColumnNames()
+		}
+		cnfExprs := ds.partialIndexConds(path.Index, columnNames)
 		if len(cnfExprs) == 0 || !partidx.CheckConstraints(ds.SCtx(), cnfExprs, ds.PushedDownConds) {
 			if removedPaths == nil {
 				removedPaths = make(map[int64]struct{})
