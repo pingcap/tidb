@@ -63,6 +63,9 @@ type gcBarrierDaemon struct {
 	param scheduler.DaemonParam
 	// ksIDs caches keyspace name (string) -> keyspace ID (uint32) for this ownership term.
 	ksIDs sync.Map
+	// taskSnapshots caches task ID (int64) -> immutable querySnapshotTarget
+	// (readTS == 0 means non-query import) for currently eligible tasks.
+	taskSnapshots sync.Map
 }
 
 func isEligibleTask(task *proto.TaskBase) bool {
@@ -87,31 +90,46 @@ func (d *gcBarrierDaemon) runOnce(ctx context.Context) {
 		}
 		return
 	}
-	eligible := make([]int64, 0, len(tasks))
+
+	eligibleSet := make(map[int64]struct{}, len(tasks))
+	known := make([]querySnapshotTarget, 0, len(tasks))
+	unknown := make([]int64, 0, len(tasks))
 	for _, basic := range tasks {
-		if isEligibleTask(basic) {
-			eligible = append(eligible, basic.ID)
+		if !isEligibleTask(basic) {
+			continue
+		}
+		eligibleSet[basic.ID] = struct{}{}
+		if cached, ok := d.taskSnapshots.Load(basic.ID); ok {
+			target := cached.(querySnapshotTarget)
+			if target.readTS != 0 {
+				known = append(known, target)
+			}
+		} else {
+			unknown = append(unknown, basic.ID)
 		}
 	}
+	d.taskSnapshots.Range(func(k, _ any) bool {
+		if _, ok := eligibleSet[k.(int64)]; !ok {
+			d.taskSnapshots.Delete(k)
+		}
+		return true
+	})
 
-	// Step 1: fetch metadata concurrently into preallocated slots, then group
-	// distinct ReadTS targets by keyspace in ascending ReadTS order.
-	groups := d.collectKeyspaceTargets(ctx, eligible)
-	if len(groups) == 0 || ctx.Err() != nil {
+	// Step 1: renew already-known snapshots immediately so a metadata backlog
+	// for newly arrived tasks cannot expire existing barriers.
+	d.renewTargets(ctx, known)
+	if len(unknown) == 0 || ctx.Err() != nil {
 		return
 	}
 
-	// Step 2: renew one barrier per keyspace (falling through to the next larger
-	// ReadTS if an older snapshot was already rejected by PD).
-	_, _ = mydump.ParallelProcess(ctx, groups, gcBarrierConcurrency,
-		func(ctx context.Context, group []querySnapshotTarget) (struct{}, error) {
-			d.renewKeyspace(ctx, group)
-			return struct{}{}, nil
-		})
+	// Step 2: fetch metadata for newly seen tasks, cache immutable snapshots,
+	// and renew their barriers.
+	fetched := d.fetchSnapshots(ctx, unknown)
+	d.renewTargets(ctx, fetched)
 }
 
-func (d *gcBarrierDaemon) collectKeyspaceTargets(ctx context.Context, eligible []int64) [][]querySnapshotTarget {
-	results, err := mydump.ParallelProcess(ctx, eligible, gcBarrierConcurrency,
+func (d *gcBarrierDaemon) fetchSnapshots(ctx context.Context, unknown []int64) []querySnapshotTarget {
+	results, err := mydump.ParallelProcess(ctx, unknown, gcBarrierConcurrency,
 		func(ctx context.Context, taskID int64) (querySnapshotTarget, error) {
 			callCtx, cancel := context.WithTimeout(ctx, gcBarrierTaskTimeout)
 			defer cancel()
@@ -122,12 +140,21 @@ func (d *gcBarrierDaemon) collectKeyspaceTargets(ctx context.Context, eligible [
 				}
 				return querySnapshotTarget{}, nil
 			}
+			if target.taskID != 0 {
+				d.taskSnapshots.Store(taskID, target)
+			}
 			return target, nil
 		})
 	if err != nil {
 		return nil
 	}
+	return results
+}
 
+func (d *gcBarrierDaemon) renewTargets(ctx context.Context, results []querySnapshotTarget) {
+	if len(results) == 0 || ctx.Err() != nil {
+		return
+	}
 	targets := make([]querySnapshotTarget, 0, len(results))
 	for _, target := range results {
 		if target.readTS != 0 {
@@ -135,7 +162,7 @@ func (d *gcBarrierDaemon) collectKeyspaceTargets(ctx context.Context, eligible [
 		}
 	}
 	if len(targets) == 0 {
-		return nil
+		return
 	}
 
 	slices.SortFunc(targets, func(a, b querySnapshotTarget) int {
@@ -157,7 +184,12 @@ func (d *gcBarrierDaemon) collectKeyspaceTargets(ctx context.Context, eligible [
 		groups = append(groups, targets[start:end])
 		start = end
 	}
-	return groups
+
+	_, _ = mydump.ParallelProcess(ctx, groups, gcBarrierConcurrency,
+		func(ctx context.Context, group []querySnapshotTarget) (struct{}, error) {
+			d.renewKeyspace(ctx, group)
+			return struct{}{}, nil
+		})
 }
 
 func (d *gcBarrierDaemon) renewKeyspace(ctx context.Context, group []querySnapshotTarget) {
@@ -196,14 +228,14 @@ func (d *gcBarrierDaemon) readTaskSnapshot(ctx context.Context, taskID int64) (q
 	if err := json.Unmarshal(task.Meta, &taskMeta); err != nil {
 		return querySnapshotTarget{}, errors.Trace(err)
 	}
-	if taskMeta.Plan.QuerySource == nil || taskMeta.Plan.QuerySource.ReadTS == 0 {
-		return querySnapshotTarget{}, nil
-	}
-	return querySnapshotTarget{
+	target := querySnapshotTarget{
 		keyspace: task.Keyspace,
 		taskID:   task.ID,
-		readTS:   taskMeta.Plan.QuerySource.ReadTS,
-	}, nil
+	}
+	if taskMeta.Plan.QuerySource != nil {
+		target.readTS = taskMeta.Plan.QuerySource.ReadTS
+	}
+	return target, nil
 }
 
 func (d *gcBarrierDaemon) setGCBarrier(ctx context.Context, keyspaceName string, readTS uint64) error {

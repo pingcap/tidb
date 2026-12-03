@@ -415,9 +415,10 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 			tasksByID[i] = full
 		}
 		taskMgr.EXPECT().GetAllTasks(gomock.Any()).Return(basics, nil).Times(2)
+		// Second round reuses cached taskSnapshots, so GetTaskByID is only called once per task.
 		taskMgr.EXPECT().GetTaskByID(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, id int64) (*proto.Task, error) {
 			return tasksByID[id], nil
-		}).Times(ksCount * 2)
+		}).Times(ksCount)
 
 		stopGC := make(chan struct{})
 		var gcWG tidbutil.WaitGroupWrapper
@@ -450,6 +451,86 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 		require.EqualValues(t, ksCount*2, gcCli.renewed.Load())
 		require.Zero(t, gcCli.rejected.Load())
 		require.EqualValues(t, ksCount, pdCli.loadCalls.Load())
+		require.LessOrEqual(t, gcCli.advanceGC(pausedReadTS+1000), pausedReadTS)
+	})
+
+	t.Run("known barrier renews immediately even when new metadata backlog exceeds TTL", func(t *testing.T) {
+		const (
+			pausedReadTS = uint64(100)
+			stalledCount = 24
+			ttl          = 150 * time.Millisecond
+			taskTimeout  = 40 * time.Millisecond
+		)
+		// 24 stalled lookups / 8 workers * 40ms = 120ms. After sleeping 100ms, only
+		// 50ms remain on round 1's 150ms barrier, so waiting on the backlog would
+		// let GC expire it. Renewing known snapshots first extends it to 250ms,
+		// surviving the entire 120ms backlog under active GC.
+		gcCli := &expiringGCStatesClient{
+			barriers: make(map[string]expiringBarrierEntry),
+		}
+		pdCli := &expiringBarrierPDClient{
+			gcClient: gcCli,
+			ksIDs:    map[string]uint32{"ks-healthy": 1001},
+		}
+		store := &expiringBarrierStorage{Storage: baseStore, StorageWithPD: pdStore, pdCli: pdCli}
+
+		ctrl := gomock.NewController(t)
+		taskMgr := mock.NewMockTaskManager(ctrl)
+		pausedBase, pausedFull := makeQueryTask(t, 1, "ks-healthy", proto.TaskStatePaused, pausedReadTS)
+		round2Basics := make([]*proto.TaskBase, 0, stalledCount+1)
+		for i := int64(2); i <= stalledCount+1; i++ {
+			b, _ := makeQueryTask(t, i, fmt.Sprintf("ks-stalled-%d", i), proto.TaskStatePending, 500)
+			round2Basics = append(round2Basics, b)
+		}
+		round2Basics = append(round2Basics, pausedBase)
+
+		gomock.InOrder(
+			taskMgr.EXPECT().GetAllTasks(gomock.Any()).Return([]*proto.TaskBase{pausedBase}, nil),
+			taskMgr.EXPECT().GetAllTasks(gomock.Any()).Return(round2Basics, nil),
+		)
+		taskMgr.EXPECT().GetTaskByID(gomock.Any(), int64(1)).Return(pausedFull, nil).Times(1)
+		taskMgr.EXPECT().GetTaskByID(gomock.Any(), gomock.Not(int64(1))).DoAndReturn(func(ctx context.Context, _ int64) (*proto.Task, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}).Times(stalledCount)
+
+		origTTL, origTimeout := gcBarrierTTL, gcBarrierTaskTimeout
+		gcBarrierTTL, gcBarrierTaskTimeout = ttl, taskTimeout
+		t.Cleanup(func() {
+			gcBarrierTTL, gcBarrierTaskTimeout = origTTL, origTimeout
+		})
+		d := &gcBarrierDaemon{
+			param: scheduler.DaemonParam{Store: store, TaskManager: taskMgr, Logger: zap.NewNop()},
+		}
+		// Round 1 discovers and caches the paused task.
+		d.runOnce(context.Background())
+		require.EqualValues(t, 1, gcCli.renewed.Load())
+
+		// Wait until only 50ms remain on the 150ms barrier (< 120ms backlog), then
+		// run round 2 while GC continuously tries to advance.
+		time.Sleep(100 * time.Millisecond)
+		stopGC := make(chan struct{})
+		var gcWG tidbutil.WaitGroupWrapper
+		gcWG.Run(func() {
+			ticker := time.NewTicker(5 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopGC:
+					return
+				case <-ticker.C:
+					gcCli.advanceGC(pausedReadTS + 1000)
+				}
+			}
+		})
+
+		d.runOnce(context.Background())
+
+		close(stopGC)
+		gcWG.Wait()
+
+		require.EqualValues(t, 2, gcCli.renewed.Load())
+		require.Zero(t, gcCli.rejected.Load())
 		require.LessOrEqual(t, gcCli.advanceGC(pausedReadTS+1000), pausedReadTS)
 	})
 }
