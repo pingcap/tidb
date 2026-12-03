@@ -1025,6 +1025,17 @@ key idx_c (tenant_id, col_id) where c > 10)`)
 		plan = fmt.Sprintf("%v", tk.MustQuery("explain format = 'brief' "+tzQuery).Rows())
 		require.Contains(t, plan, "IndexLookUp")
 		tk.MustQuery(tzQuery).Check(testkit.Rows("0"))
+		// A literal with a time zone offset is converted to the session time zone, so the
+		// same holds for DATETIME and DATE columns.
+		tk.MustExec("set @@time_zone = '+00:00'")
+		tk.MustExec("drop table if exists dt_review")
+		tk.MustExec("create table dt_review (a int, dt datetime, d date, key ix(a) where dt > '2026-01-01 00:00:00+00:00', key ixd(a) where d > '2025-12-31 23:00:00+00:00')")
+		tk.MustExec("insert into dt_review values (1, '2026-01-01 01:00:00', '2026-01-01')")
+		tk.MustExec("set @@time_zone = '+02:00'")
+		tk.MustQuery("select count(*) from dt_review ignore index(ix) where a = 1 and dt > '2026-01-01 00:00:00+00:00'").Check(testkit.Rows("0"))
+		tk.MustQuery("select count(*) from dt_review force index(ix) where a = 1 and dt > '2026-01-01 00:00:00+00:00'").Check(testkit.Rows("0"))
+		tk.MustQuery("select count(*) from dt_review ignore index(ixd) where a = 1 and d > '2025-12-31 23:00:00+00:00'").Check(testkit.Rows("0"))
+		tk.MustQuery("select count(*) from dt_review force index(ixd) where a = 1 and d > '2025-12-31 23:00:00+00:00'").Check(testkit.Rows("0"))
 		tk.MustExec("set @@time_zone = default")
 		// The guaranteed condition is also skipped when prefix index single scan is off.
 		tk.MustExec("set @@tidb_opt_prefix_index_single_scan = 0")

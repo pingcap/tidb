@@ -17,8 +17,8 @@ package partidx
 import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/planctx"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/pingcap/tidb/pkg/util/ranger/context"
@@ -153,9 +153,11 @@ func implIsNotNull(rangerctx *context.RangerContext, targetCol *expression.Colum
 // column, but it rejects rows with 'A' that the index has. So the collation and coercibility
 // of every sub-expression must also match. A filter with constants that may change between
 // executions of a cached plan is never the same condition.
-// A comparison on a TIMESTAMP column depends on the session time zone, and the index keeps the
-// rows that met the condition in the time zone used when each row was written, so such a
-// condition is never the same condition either. `IS [NOT] NULL` does not depend on it.
+// A comparison on a DATE, DATETIME or TIMESTAMP column can depend on the session time zone:
+// a TIMESTAMP value is read in it, and a literal with a time zone offset such as
+// '2026-01-01 00:00:00+00:00' is converted to it. The index keeps the rows that met the
+// condition in the time zone used when each row was written, so such a condition is never the
+// same condition either. `IS [NOT] NULL` does not depend on the time zone.
 func IsSameCondition(ctx expression.BuildContext, filter, indexCond expression.Expression) bool {
 	evalCtx := ctx.GetEvalCtx()
 	return filter.Equal(evalCtx, indexCond) &&
@@ -167,7 +169,7 @@ func IsSameCondition(ctx expression.BuildContext, filter, indexCond expression.E
 func dependsOnTimeZone(evalCtx expression.EvalContext, expr expression.Expression) bool {
 	switch x := expr.(type) {
 	case *expression.Column:
-		return x.GetType(evalCtx).GetType() == mysql.TypeTimestamp
+		return types.IsTypeTime(x.GetType(evalCtx).GetType())
 	case *expression.ScalarFunction:
 		if x.FuncName.L == ast.IsNull {
 			return false
