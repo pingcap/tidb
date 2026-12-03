@@ -195,8 +195,26 @@ func (msm *MockSessionManager) KillNonFlashbackClusterConn() {
 // CheckOldRunningTxn is to get all startTS of every transactions running in the current internal sessions
 func (msm *MockSessionManager) CheckOldRunningTxn(job2ver map[int64]int64, job2ids map[int64]string) {
 	msm.mu.Lock()
+	sessions := make([]sessionapi.Session, 0, len(msm.Conn))
 	for _, se := range msm.Conn {
+<<<<<<< HEAD
 		session.RemoveLockDDLJobs(se, job2ver, job2ids, false)
+=======
+		sessions = append(sessions, se)
+	}
+	internalSessions := make([]any, 0, len(msm.internalSessions))
+	for se := range msm.internalSessions {
+		internalSessions = append(internalSessions, se)
+>>>>>>> fd418040e3b (*: include internal sessions in MDL checks for user tables (#72149))
 	}
 	msm.mu.Unlock()
+
+	for _, se := range sessions {
+		variable.RemoveLockDDLJobs(se.GetSessionVars(), jobs, false)
+	}
+	for _, se := range internalSessions {
+		if sv, ok := se.(interface{ GetSessionVars() *variable.SessionVars }); ok {
+			variable.RemoveLockDDLJobs(sv.GetSessionVars(), jobs, false)
+		}
+	}
 }
