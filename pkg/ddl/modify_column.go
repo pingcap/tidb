@@ -1018,6 +1018,30 @@ func (w *worker) doModifyColumnTypeWithData(
 		}
 		switch job.ReorgMeta.AnalyzeState {
 		case model.AnalyzeStateNone:
+			if job.ReorgMeta.Stage == model.ReorgStageNone {
+				// Jobs created before staged reorg can reach this state without a stage.
+				stage := model.ReorgStageModifyColumnUpdateColumn
+				if job.SnapshotVer != 0 && len(changingIdxs) == 1 {
+					sctx, err := w.sessPool.Get()
+					if err != nil {
+						return ver, errors.Trace(err)
+					}
+					element, _, _, _, err := newReorgHandler(sess.NewSession(sctx)).GetDDLReorgHandle(job)
+					w.sessPool.Put(sctx)
+					if err != nil && !meta.ErrDDLReorgElementNotExist.Equal(err) {
+						return ver, errors.Trace(err)
+					}
+					// The current index worker builds all changing indexes together, so
+					// only a single index can resume from a legacy index checkpoint.
+					if err == nil && element != nil && bytes.Equal(element.TypeKey, meta.IndexElementKey) && element.ID == changingIdxs[0].ID {
+						stage = model.ReorgStageModifyColumnRecreateIndex
+					}
+				}
+				// Legacy indexes require transactional backfill, even when a
+				// multi-schema parent enabled fast reorg before backfill started.
+				job.ReorgMeta.ReorgTp = model.ReorgTypeTxn
+				job.ReorgMeta.Stage = stage
+			}
 			switch job.ReorgMeta.Stage {
 			case model.ReorgStageModifyColumnUpdateColumn:
 				var done bool
