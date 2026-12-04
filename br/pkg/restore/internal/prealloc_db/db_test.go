@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -554,6 +555,99 @@ func TestDB_ExecDDL(t *testing.T) {
 	for _, ddlJob := range ddlJobs {
 		err = db.ExecDDL(ctx, ddlJob)
 		assert.NoError(t, err)
+	}
+
+	for _, readOnly := range []int{1, 0} {
+		for _, priorTableDDL := range []bool{false, true} {
+			t.Run(fmt.Sprintf("ImplicitReadOnlyTarget/readOnly=%d/priorTableDDL=%t", readOnly, priorTableDDL), func(t *testing.T) {
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return")
+				s := utiltest.CreateRestoreSchemaSuite(t)
+				tk := testkit.NewTestKit(t, s.Mock.Storage)
+				lastJob := func(action model.ActionType) *model.Job {
+					t.Helper()
+					m := meta.NewReader(s.Mock.Storage.GetSnapshot(kv.NewVersion(math.MaxUint64)))
+					it, err := m.GetLastHistoryDDLJobsIterator()
+					require.NoError(t, err)
+					jobs, err := it.GetLastJobs(30, nil)
+					require.NoError(t, err)
+					for _, job := range jobs {
+						if job.Type == action {
+							return job
+						}
+					}
+					t.Fatalf("missing history job %s", action)
+					return nil
+				}
+
+				tk.MustExec("create database ro character set utf8mb4 collate utf8mb4_bin")
+				tk.MustExec("create database rw character set utf8mb4 collate utf8mb4_bin")
+				tk.MustExec("create table ro.t(a int)")
+				tk.MustExec("create table rw.t(a int)")
+				tk.MustExec("alter table rw.t add column b int")
+				tableJob := lastJob(model.ActionAddColumn)
+				tk.MustExec("use ro")
+				if readOnly == 0 {
+					tk.MustExec("alter database ro read only = 1")
+				}
+				query := fmt.Sprintf("alter database read only = %d", readOnly)
+				tk.MustExec(query)
+				readOnlyJob := lastJob(model.ActionModifySchemaReadOnly)
+				require.Equal(t, "ro", readOnlyJob.SchemaName)
+				require.Equal(t, query, readOnlyJob.Query)
+				require.Nil(t, readOnlyJob.BinlogInfo.TableInfo)
+				require.Equal(t, readOnly == 1, readOnlyJob.BinlogInfo.DBInfo.ReadOnly)
+				tk.MustExec("use rw")
+				charsetQuery := "alter database default character set latin1 collate latin1_bin"
+				tk.MustExec(charsetQuery)
+				charsetJob := lastJob(model.ActionModifySchemaCharsetAndCollate)
+				require.Equal(t, "rw", charsetJob.SchemaName)
+				require.Equal(t, charsetQuery, charsetJob.Query)
+				require.Nil(t, charsetJob.BinlogInfo.TableInfo)
+
+				// Recreate the pre-incremental state and replay the persisted source jobs.
+				tk.MustExec("alter database rw character set utf8mb4 collate utf8mb4_bin")
+				tk.MustExec("alter table rw.t drop column b")
+				for _, name := range []string{"ro", "rw"} {
+					tk.MustExec(fmt.Sprintf("alter database %s read only = %d", name, 1-readOnly))
+				}
+				replayDB, _, err := preallocdb.NewDB(gluetidb.New(), s.Mock.Storage, "")
+				require.NoError(t, err)
+				defer replayDB.Close()
+				require.Empty(t, replayDB.Session().GetSessionCtx().GetSessionVars().CurrentDB)
+				if priorTableDDL {
+					require.NoError(t, replayDB.ExecDDL(ctx, tableJob))
+					require.Equal(t, "rw", replayDB.Session().GetSessionCtx().GetSessionVars().CurrentDB)
+				}
+				require.NoError(t, replayDB.ExecDDL(ctx, readOnlyJob))
+
+				checkReadOnly := func(name string, wantReadOnly bool) {
+					t.Helper()
+					info, ok := s.Mock.Domain.InfoSchema().SchemaByName(ast.NewCIStr(name))
+					require.True(t, ok)
+					require.Equal(t, wantReadOnly, info.ReadOnly, name)
+					query := fmt.Sprintf("insert into %s.t(a) values (1)", name)
+					if wantReadOnly {
+						tk.MustGetErrCode(query, 3989)
+					} else {
+						tk.MustExec(query)
+					}
+				}
+				checkReadOnly("ro", readOnly == 1)
+				checkReadOnly("rw", readOnly == 0)
+				t.Run("ImplicitCharsetTarget", func(t *testing.T) {
+					require.NoError(t, replayDB.ExecDDL(ctx, charsetJob))
+					ro, ok := s.Mock.Domain.InfoSchema().SchemaByName(ast.NewCIStr("ro"))
+					require.True(t, ok)
+					require.Equal(t, "utf8mb4", ro.Charset)
+					require.Equal(t, "utf8mb4_bin", ro.Collate)
+					rw, ok := s.Mock.Domain.InfoSchema().SchemaByName(ast.NewCIStr("rw"))
+					require.True(t, ok)
+					require.Equal(t, "latin1", rw.Charset)
+					require.Equal(t, "latin1_bin", rw.Collate)
+				})
+			})
+		}
 	}
 }
 

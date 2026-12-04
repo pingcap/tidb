@@ -33,7 +33,7 @@ var (
 	_ Joiner = &nullAwareAntiSemiJoiner{}
 	_ Joiner = &leftOuterSemiJoiner{}
 	_ Joiner = &antiLeftOuterSemiJoiner{}
-	_ Joiner = &nullAwareAntiLeftOuterSemiJoiner{}
+	_ Joiner = &nullAwareOuterSemiJoiner{}
 	_ Joiner = &leftOuterJoiner{}
 	_ Joiner = &rightOuterJoiner{}
 	_ Joiner = &innerJoiner{}
@@ -110,6 +110,10 @@ type Joiner interface {
 	// parameter passed to `OnMissMatch`.
 	OnMissMatch(hasNull bool, outer chunk.Row, chk *chunk.Chunk)
 
+	// ReleaseRowReferences drops shallow references to input rows once the caller
+	// has finished processing them. The joiner remains reusable.
+	ReleaseRowReferences()
+
 	// isSemiJoinWithoutCondition returns if it's a semi join and has no condition.
 	// If true, at most one matched row is needed to match inners, which can optimize a lot when
 	// there are a lot of matched rows.
@@ -121,7 +125,7 @@ type Joiner interface {
 
 // JoinerType returns the join type of a Joiner.
 func JoinerType(j Joiner) plannerbase.JoinType {
-	switch j.(type) {
+	switch j := j.(type) {
 	case *semiJoiner:
 		return plannerbase.SemiJoin
 	case *antiSemiJoiner:
@@ -130,6 +134,11 @@ func JoinerType(j Joiner) plannerbase.JoinType {
 		return plannerbase.LeftOuterSemiJoin
 	case *antiLeftOuterSemiJoiner:
 		return plannerbase.AntiLeftOuterSemiJoin
+	case *nullAwareOuterSemiJoiner:
+		if j.anti {
+			return plannerbase.AntiLeftOuterSemiJoin
+		}
+		return plannerbase.LeftOuterSemiJoin
 	case *leftOuterJoiner:
 		return plannerbase.LeftOuterJoin
 	case *rightOuterJoiner:
@@ -188,11 +197,14 @@ func NewJoiner(ctx sessionctx.Context, joinType plannerbase.JoinType,
 		return &antiSemiJoiner{base}
 	case plannerbase.LeftOuterSemiJoin:
 		base.shallowRow = chunk.MutRowFromTypes(shallowRowType)
+		if isNA {
+			return newNullAwareOuterSemiJoiner(base, false)
+		}
 		return &leftOuterSemiJoiner{base}
 	case plannerbase.AntiLeftOuterSemiJoin:
 		base.shallowRow = chunk.MutRowFromTypes(shallowRowType)
 		if isNA {
-			return &nullAwareAntiLeftOuterSemiJoiner{baseJoiner: base}
+			return newNullAwareOuterSemiJoiner(base, true)
 		}
 		return &antiLeftOuterSemiJoiner{base}
 	case plannerbase.LeftOuterJoin, plannerbase.RightOuterJoin, plannerbase.InnerJoin:
@@ -273,6 +285,10 @@ type baseJoiner struct {
 	// 1. every columns are used if lUsed/rUsed is nil.
 	// 2. no columns are used if lUsed/rUsed is not nil but the size of lUsed/rUsed is 0.
 	lUsed, rUsed []int
+}
+
+func (j *baseJoiner) ReleaseRowReferences() {
+	j.shallowRow.ReleaseShallowReferences()
 }
 
 func (j *baseJoiner) initDefaultInner(innerTypes []*types.FieldType, defaultInner []types.Datum) {
@@ -480,7 +496,7 @@ func (j *semiJoiner) Clone() Joiner {
 	return &semiJoiner{baseJoiner: j.baseJoiner.Clone()}
 }
 
-// NAAJType is join detail type only used by null-aware AntiLeftOuterSemiJoin.
+// NAAJType is join detail type used by null-aware LeftOuterSemiJoin and AntiLeftOuterSemiJoin.
 type NAAJType byte
 
 const (
@@ -720,38 +736,53 @@ func (j *leftOuterSemiJoiner) Clone() Joiner {
 	return &leftOuterSemiJoiner{baseJoiner: j.baseJoiner.Clone()}
 }
 
-type nullAwareAntiLeftOuterSemiJoiner struct {
+type nullAwareOuterSemiJoiner struct {
 	baseJoiner
+
+	anti       bool  // false: IN; true: NOT IN
+	matchValue int64 // Result for a non-NULL exact match (1 for IN, 0 for NOT IN).
 }
 
-func (naal *nullAwareAntiLeftOuterSemiJoiner) TryToMatchInners(outer chunk.Row, inners chunk.Iterator, chk *chunk.Chunk, opt ...NAAJType) (matched bool, _ bool, err error) {
+func newNullAwareOuterSemiJoiner(base baseJoiner, anti bool) *nullAwareOuterSemiJoiner {
+	matchValue := int64(1)
+	if anti {
+		matchValue = 0
+	}
+	return &nullAwareOuterSemiJoiner{
+		baseJoiner: base,
+		anti:       anti,
+		matchValue: matchValue,
+	}
+}
+
+func (j *nullAwareOuterSemiJoiner) TryToMatchInners(outer chunk.Row, inners chunk.Iterator, chk *chunk.Chunk, opt ...NAAJType) (matched bool, _ bool, err error) {
 	if inners.Len() == 0 {
 		return false, false, nil
 	}
-	// Difference between nullAwareAntiLeftOuterSemiJoiner and AntiLeftOuterSemiJoiner.
-	// AntiLeftOuterSemiJoiner conditions contain NA-EQ and inner filters. In EvalBool, once either side has a null value in NA-EQ
-	//     column operand, it will lead a false matched, and a true value of isNull. (which only admit not-null same key match)
-	// nullAwareAntiLeftOuterSemiJoiner conditions only contain inner filters. in EvalBool, any filter null or false will contribute
-	//     to false matched, in other words, the isNull is permanently false.
-	if len(naal.conditions) == 0 {
-		naal.addJoinedRow()
-		// no inner filter other condition means all matched. (inners are valid source)
-		naal.onMatch(outer, chk, opt...)
+	// Difference between nullAwareOuterSemiJoiner and leftOuterSemiJoiner/antiLeftOuterSemiJoiner:
+	// Non-null-aware outer semi joiner conditions contain NA-EQ and inner filters; in EvalBool, once either side
+	//     has a null value in a NA-EQ operand, it yields matched=false and isNull=true.
+	// nullAwareOuterSemiJoiner conditions only contain inner filters; in EvalBool, any false or null filter means
+	//     the inner row is excluded from the subquery set, so isNull is always false.
+	if len(j.conditions) == 0 {
+		j.addJoinedRow()
+		// no inner filter other condition means all matched (inners are valid source).
+		j.onMatch(outer, chk, opt...)
 		inners.ReachEnd()
 		return true, false, nil
 	}
 
-	evalCtx := naal.ctx.GetExprCtx().GetEvalCtx()
+	evalCtx := j.ctx.GetExprCtx().GetEvalCtx()
 	for inner := inners.Current(); inner != inners.End(); inner = inners.Next() {
-		naal.makeShallowJoinRow(false, inner, outer)
+		j.makeShallowJoinRow(false, inner, outer)
 
-		valid, _, err := expression.EvalBool(evalCtx, naal.conditions, naal.shallowRow.ToRow())
+		valid, _, err := expression.EvalBool(evalCtx, j.conditions, j.shallowRow.ToRow())
 		if err != nil {
 			return false, false, err
 		}
 		if valid {
-			// once find a valid inner row, we can determine the result already.
-			naal.onMatch(outer, chk, opt...)
+			// once we find a valid inner row, we can determine the result already.
+			j.onMatch(outer, chk, opt...)
 			inners.ReachEnd()
 			return true, false, nil
 		}
@@ -760,43 +791,46 @@ func (naal *nullAwareAntiLeftOuterSemiJoiner) TryToMatchInners(outer chunk.Row, 
 	return false, false, err
 }
 
-func (naal *nullAwareAntiLeftOuterSemiJoiner) onMatch(outer chunk.Row, chk *chunk.Chunk, opt ...NAAJType) {
+func (j *nullAwareOuterSemiJoiner) onMatch(outer chunk.Row, chk *chunk.Chunk, opt ...NAAJType) {
 	switch opt[0] {
 	case LeftNotNullRightNotNull:
-		// either side are not null. (x NOT IN (x...)) --> (rhs, 0)
-		lWide := chk.AppendRowByColIdxs(outer, naal.lUsed)
-		chk.AppendInt64(lWide, 0)
+		// neither side has null in NA-EQ keys:
+		// x IN (x, ...) --> (lhs, 1); x NOT IN (x, ...) --> (lhs, 0).
+		lWide := chk.AppendRowByColIdxs(outer, j.lUsed)
+		chk.AppendInt64(lWide, j.matchValue)
 	case LeftNotNullRightHasNull:
-		// right side has a null NA-EQ key. (x NOT IN (null...)) --> (rhs, null)
-		lWide := chk.AppendRowByColIdxs(outer, naal.lUsed)
+		// right side has a matching null NA-EQ key:
+		// x IN/NOT IN (null, ...) --> (lhs, null).
+		lWide := chk.AppendRowByColIdxs(outer, j.lUsed)
 		chk.AppendNull(lWide)
 	case LeftHasNullRightHasNull, LeftHasNullRightNotNull:
-		// left side has a null NA-EQ key. (null NOT IN (what ever valid inner)) --(rhs, null)
-		lWide := chk.AppendRowByColIdxs(outer, naal.lUsed)
+		// left side has a null NA-EQ key and right side has at least one compatible valid inner row:
+		// (..., null) IN/NOT IN (valid inner) --> (lhs, null).
+		lWide := chk.AppendRowByColIdxs(outer, j.lUsed)
 		chk.AppendNull(lWide)
 	}
 }
 
-func (naal *nullAwareAntiLeftOuterSemiJoiner) OnMissMatch(_ bool, outer chunk.Row, chk *chunk.Chunk) {
-	// once come to here, it means we couldn't make it in previous short paths.
-	// cases like:
-	// 1: null/x NOT IN (empty set)
-	// 2: x NOT IN (non-empty set without x and null)
-	lWide := chk.AppendRowByColIdxs(outer, naal.lUsed)
-	chk.AppendInt64(lWide, 1)
+func (j *nullAwareOuterSemiJoiner) OnMissMatch(_ bool, outer chunk.Row, chk *chunk.Chunk) {
+	// Reached when no compatible valid inner row exists:
+	// 1: null/x IN/NOT IN (empty set)
+	// 2: x IN/NOT IN (non-empty set without x and compatible null)
+	// Appends 0 for IN and 1 for NOT IN.
+	lWide := chk.AppendRowByColIdxs(outer, j.lUsed)
+	chk.AppendInt64(lWide, 1-j.matchValue)
 }
 
-func (*nullAwareAntiLeftOuterSemiJoiner) TryToMatchOuters(chunk.Iterator, chunk.Row, *chunk.Chunk, []outerRowStatusFlag) (_ []outerRowStatusFlag, err error) {
+func (*nullAwareOuterSemiJoiner) TryToMatchOuters(chunk.Iterator, chunk.Row, *chunk.Chunk, []outerRowStatusFlag) (_ []outerRowStatusFlag, err error) {
 	// todo:
 	return nil, err
 }
 
-func (naal *nullAwareAntiLeftOuterSemiJoiner) isSemiJoinWithoutCondition() bool {
-	return len(naal.conditions) == 0
+func (j *nullAwareOuterSemiJoiner) isSemiJoinWithoutCondition() bool {
+	return len(j.conditions) == 0
 }
 
-func (naal *nullAwareAntiLeftOuterSemiJoiner) Clone() Joiner {
-	return &nullAwareAntiLeftOuterSemiJoiner{baseJoiner: naal.baseJoiner.Clone()}
+func (j *nullAwareOuterSemiJoiner) Clone() Joiner {
+	return newNullAwareOuterSemiJoiner(j.baseJoiner.Clone(), j.anti)
 }
 
 type antiLeftOuterSemiJoiner struct {

@@ -119,7 +119,7 @@ go_test(
     ],
     embed = [":common"],
     flaky = True,
-    shard_count = 30,
+    shard_count = 31,
     deps = [
         "//br/pkg/errors",
         "//pkg/autoid_service",
@@ -133,6 +133,7 @@ go_test(
         "//pkg/meta/model",
         "//pkg/parser",
         "//pkg/parser/ast",
+        "//pkg/server",
         "//pkg/store/driver/error",
         "//pkg/store/mockstore",
         "//pkg/testkit",
