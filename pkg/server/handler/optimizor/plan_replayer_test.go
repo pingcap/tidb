@@ -559,6 +559,8 @@ func prepareData4Issue56458(t *testing.T, client *testserverclient.TestServerCli
 	require.NoError(t, rows.Close())
 	rows = tk.MustQuery("select @@tidb_last_plan_replayer_token")
 	require.True(t, rows.Next(), "unexpected data")
+	require.NoError(t, rows.Close())
+	require.Zero(t, db.Stats().InUse, "plan replayer token query must release its SQL connection")
 	return filename
 }
 
@@ -621,6 +623,8 @@ JOIN test_table t2 ON t1.id = t2.id;
 	require.NoError(t, rows.Close())
 	rows = tk.MustQuery("select @@tidb_last_plan_replayer_token")
 	require.True(t, rows.Next(), "unexpected data")
+	require.NoError(t, rows.Close())
+	require.Zero(t, db.Stats().InUse, "plan replayer token query must release its SQL connection")
 	return filename
 }
 
