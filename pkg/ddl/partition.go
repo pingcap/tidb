@@ -4627,17 +4627,18 @@ func checkExchangePartitionRecordValidation(
 		if pi.Num == 1 {
 			checkNt = false
 		} else {
-			buf.WriteString("mod(")
+			// HASH routing interprets the expression as int64, even for unsigned
+			// values, and takes the absolute value after computing the remainder.
+			buf.WriteString("abs(mod(cast(")
 			buf.WriteString(pi.Expr)
-			buf.WriteString(", %?) != %?")
+			buf.WriteString(" as signed), %?)) != %?")
 			paramList = append(paramList, pi.Num, index)
 			if index != 0 {
 				// TODO: if hash result can't be NULL, we can remove the check part.
 				// For example hash(id), but id is defined not NULL.
-				buf.WriteString(" or mod(")
+				buf.WriteString(" or (")
 				buf.WriteString(pi.Expr)
-				buf.WriteString(", %?) is null")
-				paramList = append(paramList, pi.Num, index)
+				buf.WriteString(") is null")
 			}
 		}
 	case ast.PartitionTypeRange:

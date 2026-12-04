@@ -3646,6 +3646,61 @@ interval (10) first partition less than (10) last partition less than (50) null 
 		" PARTITION `P_LT_2023-01-04 00:00:00` VALUES LESS THAN ('2023-01-04 00:00:00'))"))
 }
 
+func TestExchangeHashPartitionValidation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tests := []struct {
+		columnType string
+		value      string
+		partitions [2]int
+	}{
+		{"bigint unsigned", "9223372036854775808", [2]int{2, 0}},
+		{"bigint unsigned", "9223372036854775809", [2]int{1, 3}},
+		{"bigint unsigned", "18446744073709551615", [2]int{1, 1}},
+		{"bigint", "-1", [2]int{1, 1}},
+		{"bigint", "-9223372036854775808", [2]int{2, 0}},
+		{"bigint", "0", [2]int{0, 0}},
+		{"bigint", "1", [2]int{1, 1}},
+		{"bigint", "null", [2]int{0, 0}},
+	}
+	for _, tt := range tests {
+		for _, expr := range []string{"a", "a + 0"} {
+			for i, numPartitions := range []int{3, 4} {
+				t.Run(fmt.Sprintf("%s/%s/%s/%d", tt.columnType, tt.value, expr, numPartitions), func(t *testing.T) {
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("set @@tidb_enable_exchange_partition = 1")
+					tk.MustExec("drop table if exists pt, nt")
+					tk.MustExec(fmt.Sprintf("create table pt (a %s) partition by hash (%s) partitions %d", tt.columnType, expr, numPartitions))
+					tk.MustExec(fmt.Sprintf("create table nt (a %s)", tt.columnType))
+					partition := tt.partitions[i]
+					value := tt.value
+					predicate := "a = " + value
+					if value == "null" {
+						value = "<nil>"
+						predicate = "a is null"
+					}
+
+					// Establish the destination using ordinary INSERT before checking EXCHANGE.
+					tk.MustExec("insert into pt values (" + tt.value + ")")
+					tk.MustQuery(fmt.Sprintf("select a from pt partition (p%d)", partition)).Check(testkit.Rows(value))
+					tk.MustExec("delete from pt")
+					tk.MustExec("insert into nt values (" + tt.value + ")")
+					for wrongPartition := range numPartitions {
+						if wrongPartition != partition {
+							tk.MustGetErrCode(fmt.Sprintf("alter table pt exchange partition p%d with table nt", wrongPartition), errno.ErrRowDoesNotMatchPartition)
+						}
+					}
+					tk.MustExec(fmt.Sprintf("alter table pt exchange partition p%d with table nt", partition))
+					tk.MustQuery("select a from pt").Check(testkit.Rows(value))
+					tk.MustPartition("select a from pt where "+predicate, fmt.Sprintf("p%d", partition)).Check(testkit.Rows(value))
+					tk.MustQuery(fmt.Sprintf("select a from pt partition (p%d)", partition)).Check(testkit.Rows(value))
+					tk.MustQuery("select a from nt").Check(testkit.Rows())
+				})
+			}
+		}
+	}
+}
+
 // TODO: check EXCHANGE how it handles null (for all types of partitioning!!!)
 func TestExchangeValidateHandleNullValue(t *testing.T) {
 	store := testkit.CreateMockStore(t)
