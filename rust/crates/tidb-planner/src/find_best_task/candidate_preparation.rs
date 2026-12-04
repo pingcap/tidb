@@ -31,8 +31,9 @@ pub(super) struct PreparedOrdinaryPaths<'a> {
     pub empty_range: bool,
 }
 
-/// Go `skylinePruning` over the logically derived paths, which
-/// `derivePathStatsAndTryHeuristics` has already pruned. `None` means this request does not enumerate ordinary paths:
+/// The ordinary (non-merge) candidates of Go's skyline pruning over the
+/// logically derived paths, which `derivePathStatsAndTryHeuristics` has
+/// already pruned. `None` means this request does not enumerate ordinary paths:
 /// an index-join probe prices only the path its rules choose, and a source that
 /// logical derivation never reached (a hand-built planner unit-test source)
 /// keeps every path unpruned.
@@ -244,7 +245,10 @@ pub(super) struct PreparedDataSourcePaths<'a> {
     pub merge_positions: Vec<usize>,
 }
 
-/// Resolve candidate identities and merge alternatives before converting any path.
+/// Go `skylinePruning`: every path's candidate before converting any path --
+/// a union of alternatives converges (`convergeIndexMergeCandidate`), a
+/// finished merge path matches the property (`getIndexMergeCandidate`), and
+/// the ordinary paths are pruned against each other.
 pub(super) fn prepare_access_paths<'a>(
     ds: &'a DataSource,
     paths: &[&'a AccessPath],
@@ -276,9 +280,16 @@ pub(super) fn prepare_access_paths<'a>(
                     }
                 } else if !path.partial_index_paths.is_empty() {
                     // Go `isMatchPropForIndexMerge` refuses an order to an
-                    // intersection; a finished union keeps no order here
-                    // either, since its partials scan single element values.
-                    if prop.is_sort_item_empty() {
+                    // intersection; a finished union converges as Go's
+                    // `getIndexMergeCandidate` matches it.
+                    if !path.index_merge_is_intersection {
+                        if let Some(path) =
+                            super::index_merge_union::converge_finished_index_merge_path(ds, path, prop)
+                        {
+                            merges.push(PreparedMerge::Union(path));
+                            merge_positions.push(position);
+                        }
+                    } else if prop.is_sort_item_empty() {
                         merges.push(PreparedMerge::IndexMerge(path));
                         merge_positions.push(position);
                     }

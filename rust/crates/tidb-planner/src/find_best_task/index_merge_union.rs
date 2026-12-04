@@ -322,6 +322,8 @@ pub(super) fn converge_union_index_merge_path<'a>(
     {
         table_filters.push(source_filter.clone());
     }
+    // Go `useMVIndex`: a chosen MV alternative marks the converged path.
+    let access_mv_index = partials.iter().any(|partial| is_mv_alternative(partial));
     Some(ConvergedUnionPath {
         partials,
         partial_matches,
@@ -331,21 +333,94 @@ pub(super) fn converge_union_index_merge_path<'a>(
         total_rows,
         table_filters,
         expected_cnt: prop.expected_cnt,
-        by_items: prop
-            .sort_items
+        by_items: sort_by_items(ds, &prop.sort_items),
+        access_mv_index,
+        mv_covered_conds: Vec::new(),
+    })
+}
+
+/// The reader's sort items, over the data source's own table columns.
+fn sort_by_items(
+    ds: &DataSource,
+    sort_items: &[tidb_planner_property::SortItem],
+) -> Vec<tidb_expression_aggregation::ByItems> {
+    sort_items
+        .iter()
+        .map(|item| {
+            let column = ds
+                .table_columns
+                .iter()
+                .find(|column| column.unique_id == item.col.unique_id)
+                .unwrap_or(&item.col);
+            tidb_expression_aggregation::ByItems {
+                expr: Expression::Column(column.clone()),
+                desc: item.desc,
+            }
+        })
+        .collect()
+}
+
+/// Go `getIndexMergeCandidate` over a finished (non-intersection) union
+/// path: `isMatchPropForIndexMerge` matches every partial path against the
+/// sort items (or, with none, the advisory ones), and Go
+/// `convertToIndexMergeScan` refuses a required order a partial cannot
+/// deliver. Each partial path is its own converged partial.
+pub(super) fn converge_finished_index_merge_path<'a>(
+    ds: &DataSource,
+    path: &'a AccessPath,
+    prop: &tidb_planner_property::PhysicalProperty,
+) -> Option<ConvergedUnionPath<'a>> {
+    use tidb_planner_property::PhysicalPropMatchResult;
+    debug_assert!(!path.index_merge_is_intersection);
+    let all_same_order =
+        |items: &[tidb_planner_property::SortItem]| items.iter().all(|item| item.desc == items[0].desc);
+    let advisory = prop.is_sort_item_empty()
+        && !prop.advisory_sort_items.is_empty()
+        && all_same_order(&prop.advisory_sort_items);
+    let sort_items = if advisory {
+        &prop.advisory_sort_items
+    } else {
+        &prop.sort_items
+    };
+    let partials: Vec<&[AccessPath]> =
+        path.partial_index_paths.iter().map(std::slice::from_ref).collect();
+    let matched = if sort_items.is_empty() || !all_same_order(sort_items) {
+        None
+    } else {
+        partials
             .iter()
-            .map(|item| {
-                let column = ds
-                    .table_columns
-                    .iter()
-                    .find(|column| column.unique_id == item.col.unique_id)
-                    .unwrap_or(&item.col);
-                tidb_expression_aggregation::ByItems {
-                    expr: Expression::Column(column.clone()),
-                    desc: item.desc,
-                }
+            .map(|partial| partial_matches_order(ds, partial, sort_items))
+            .collect::<Option<Vec<_>>>()
+    };
+    if matched.is_none() && !prop.is_sort_item_empty() {
+        return None;
+    }
+    let (partial_matches, partial_groups) = match matched {
+        Some(groups) => groups
+            .into_iter()
+            .map(|groups| {
+                let result = if groups.is_empty() {
+                    PhysicalPropMatchResult::Matched
+                } else {
+                    PhysicalPropMatchResult::MatchedNeedMergeSort
+                };
+                (result, groups)
             })
-            .collect(),
+            .unzip(),
+        None => (vec![PhysicalPropMatchResult::NotMatched; partials.len()], vec![Vec::new(); partials.len()]),
+    };
+    Some(ConvergedUnionPath {
+        partials,
+        partial_matches,
+        partial_groups,
+        advisory,
+        desc: sort_items.first().is_some_and(|item| item.desc),
+        total_rows: path.count_after_access().unwrap_or(0.0),
+        table_filters: path.table_filters.clone(),
+        expected_cnt: prop.expected_cnt,
+        by_items: sort_by_items(ds, &prop.sort_items),
+        access_mv_index: path.index_merge_access_mv_index,
+        mv_covered_conds: path.index_merge_mv_covered_conds.clone(),
     })
 }
 
@@ -368,6 +443,10 @@ pub(super) struct ConvergedUnionPath<'a> {
     table_filters: Vec<Expression>,
     expected_cnt: f64,
     by_items: Vec<tidb_expression_aggregation::ByItems>,
+    /// Go `IndexMergeAccessMVIndex`.
+    access_mv_index: bool,
+    /// Go `IndexMergeMVCoveredConds`.
+    mv_covered_conds: Vec<Expression>,
 }
 
 // Go's partial scans and merge table probe scale the original table profile,
@@ -399,6 +478,8 @@ pub(super) fn build_converged_union_index_merge_task(
         table_filters,
         expected_cnt,
         by_items,
+        access_mv_index,
+        mv_covered_conds,
     } = path;
     let (advisory, desc, mut total_rows) = (*advisory, *desc, *total_rows);
     let datasource_rows = ds.base.base.stats_info().map(|stats| stats.row_count());
@@ -633,6 +714,30 @@ pub(super) fn build_converged_union_index_merge_task(
         }
     }
 
+    if can_build_single_mv_index_only_index_merge(ds, *access_mv_index, partials, table_filters, ctx) {
+        // Go 44174cf4745: no table scan; table filters (none, by the check)
+        // can only be evaluated at root.
+        let mut root_task_conds = partial_remaining;
+        root_task_conds.extend(table_filters.iter().cloned());
+        return Ok(Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
+            phys_plan_part_info: Some(tidb_planner_core_operator_physicalop::PhysPlanPartInfo::from_data_source(ds)),
+            table_plan: None,
+            idx_merge_part_plans: partial_plans_raw,
+            keep_order: !by_items.is_empty(),
+            idx_merge_access_mv_index: *access_mv_index,
+            idx_merge_mv_covered_conds: mv_covered_conds.clone(),
+            idx_merge_order: Some(tidb_planner_core_operator_physicalop::task::IndexMergeOrder {
+                advisory,
+                partial_matches: partial_matches.clone(),
+                by_items: by_items.clone(),
+            }),
+            stats_context: ctx.task_stats_context(ds, &root_task_conds),
+            root_task_conds,
+            index_plan_finished: true,
+            common_handle_cols: ds.common_handle_cols.clone(),
+            ..Default::default()
+        }));
+    }
     let table_plan = Some({
         let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
             ctx.allocator,
@@ -752,12 +857,49 @@ pub(super) fn build_converged_union_index_merge_task(
             partial_matches: partial_matches.clone(),
             by_items: by_items.clone(),
         }),
+        idx_merge_access_mv_index: *access_mv_index,
+        idx_merge_mv_covered_conds: mv_covered_conds.clone(),
         stats_context: ctx.task_stats_context(ds, &root_task_conds),
         root_task_conds,
         index_plan_finished,
         common_handle_cols: ds.common_handle_cols.clone(),
         ..Default::default()
     }))
+}
+
+/// Go `canBuildSingleMVIndexOnlyIndexMerge`: a union index merge over one
+/// multi-valued partial path that covers every predicate and every selected
+/// column needs no table side. Limited to a plain EXPLAIN until the executor
+/// supports it.
+fn can_build_single_mv_index_only_index_merge(
+    ds: &DataSource,
+    access_mv_index: bool,
+    partials: &[&[AccessPath]],
+    table_filters: &[Expression],
+    ctx: &DispatchContext<'_>,
+) -> bool {
+    if !ctx.in_plain_explain || !access_mv_index {
+        return false;
+    }
+    let [[partial]] = partials else {
+        return false;
+    };
+    let Some(index) = partial.index_info().filter(|index| index.read().mv_index) else {
+        return false;
+    };
+    // Requirement 1: all predicates are covered by the partial index path.
+    if !table_filters.is_empty() {
+        return false;
+    }
+    // Requirement 2: selected columns are covered by this partial index path.
+    let selected = ds
+        .cols_requiring_full_len
+        .clone()
+        .or_else(|| ds.base.base.schema().map(|schema| schema.columns.clone()))
+        .unwrap_or_default();
+    selected.iter().all(|column| {
+        tidb_planner_core_operator_logicalop::data_source::index_covers_expression_column(ds, index, column, false)
+    })
 }
 
 /// Go `setIndexMergeTableScanHandleCols`: the data source's handle columns,

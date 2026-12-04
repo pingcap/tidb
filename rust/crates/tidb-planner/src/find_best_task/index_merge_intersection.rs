@@ -122,27 +122,6 @@ pub(super) fn build_prepared_index_merge_task(
         partial_plans_raw.push(partial_plan);
     }
 
-    // Go `canBuildSingleMVIndexOnlyIndexMerge`: a plain EXPLAIN shows an
-    // index-only plan when one covered multi-valued partial path answers it.
-    if can_build_single_mv_index_only_index_merge(ds, path, ctx) {
-        let mut root_task_conds = partial_remaining;
-        // Table filters can only be evaluated at root (the check admits
-        // none).
-        root_task_conds.extend(path.table_filters.iter().cloned());
-        return Ok(Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
-            phys_plan_part_info: Some(tidb_planner_core_operator_physicalop::PhysPlanPartInfo::from_data_source(ds)),
-            table_plan: None,
-            idx_merge_part_plans: partial_plans_raw,
-            idx_merge_is_intersection: path.index_merge_is_intersection,
-            idx_merge_access_mv_index: path.index_merge_access_mv_index,
-            idx_merge_mv_covered_conds: path.index_merge_mv_covered_conds.clone(),
-            index_plan_finished: true,
-            stats_context: ctx.task_stats_context(ds, &root_task_conds),
-            root_task_conds,
-            common_handle_cols: ds.common_handle_cols.clone(),
-            ..Default::default()
-        }));
-    }
     let schema = ds.base.base.schema().cloned().unwrap_or_default();
     let mut table_scan_base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
         ctx.allocator,
@@ -250,39 +229,3 @@ pub(super) fn build_prepared_index_merge_task(
     }))
 }
 
-/// Go `canBuildSingleMVIndexOnlyIndexMerge`: a union index merge over one
-/// multi-valued partial path that covers every predicate and every selected
-/// column needs no table side. Limited to a plain EXPLAIN until the executor
-/// supports it.
-fn can_build_single_mv_index_only_index_merge(
-    ds: &DataSource,
-    path: &tidb_planner_util::path::AccessPath,
-    ctx: &DispatchContext<'_>,
-) -> bool {
-    if !ctx.in_plain_explain {
-        return false;
-    }
-    if path.index_merge_is_intersection
-        || !path.index_merge_access_mv_index
-        || path.partial_index_paths.len() != 1
-    {
-        return false;
-    }
-    let partial = &path.partial_index_paths[0];
-    let Some(index) = partial.index_info().filter(|index| index.read().mv_index) else {
-        return false;
-    };
-    // Requirement 1: all predicates are covered by the partial index path.
-    if !path.table_filters.is_empty() {
-        return false;
-    }
-    // Requirement 2: selected columns are covered by this partial index path.
-    let selected = ds
-        .cols_requiring_full_len
-        .clone()
-        .or_else(|| ds.base.base.schema().map(|schema| schema.columns.clone()))
-        .unwrap_or_default();
-    selected.iter().all(|column| {
-        tidb_planner_core_operator_logicalop::data_source::index_covers_expression_column(ds, index, column, false)
-    })
-}

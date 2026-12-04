@@ -172,6 +172,7 @@ mod executor_test_cte_cte_test;
 mod executor_test_ddl_ddl_test;
 mod executor_test_executor_executor_test;
 mod executor_test_indexmergereadtest_index_merge_reader_test;
+mod planner_core_indexmerge_path_source;
 mod executor_test_infoschema_infoschema_test;
 mod executor_test_issuetest_executor_issue_test;
 mod executor_test_jointest_hashjoin_hash_join_test;
