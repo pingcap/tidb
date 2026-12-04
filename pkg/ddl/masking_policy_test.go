@@ -236,6 +236,51 @@ func TestMaskingPolicyRenameColumnUpdatesPolicy(t *testing.T) {
 	tk.MustQuery("select column_name, expression from mysql.tidb_masking_policy where policy_name = 'p_rename_col'").
 		Check(testkit.Rows("c_new MASK_FULL(`c_new`)"))
 	tk.MustQuery("select c_new from t_rename_col").Check(testkit.Rows("XXXXX"))
+
+	for _, alter := range []string{
+		"rename column c to c_new",
+		"change column c c_new varchar(20) not null default 'redacted'",
+	} {
+		for _, tc := range []struct {
+			name, expr, rewritten, result string
+		}{
+			{"default", "default(c)", "DEFAULT(`c_new`)", "redacted"},
+			{"nested_default", "concat(default(c), '-', c)", "CONCAT(DEFAULT(`c_new`), _UTF8MB4'-', `c_new`)", "redacted-secret"},
+		} {
+			t.Run(alter+"/"+tc.name, func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("create table t(c varchar(20) not null default 'redacted')")
+				tk.MustExec("insert into t values ('secret')")
+				tk.MustExec("create masking policy p on t(c) as " + tc.expr)
+				tk.MustQuery("select c from t").Check(testkit.Rows(tc.result))
+
+				tk.MustExec("alter table t " + alter)
+				tk.MustQuery("select c_new from t").Check(testkit.Rows(tc.result))
+				tk.MustQuery("select * from t").Check(testkit.Rows(tc.result))
+				tk.MustQuery("select column_name, expression from mysql.tidb_masking_policy where policy_name = 'p'").
+					Check(testkit.Rows("c_new " + tc.rewritten))
+			})
+		}
+	}
+
+	t.Run("invalid_expression_rolls_back", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t(c varchar(20) not null default 'redacted')")
+		tk.MustExec("insert into t values ('secret')")
+		tk.MustExec("create masking policy p on t(c) as default(c)")
+
+		// Simulate an invalid stored policy to verify validation before publication.
+		tk.MustExec("update mysql.tidb_masking_policy set expression = 'concat(default(c), missing_col)' where policy_name = 'p'")
+		tk.MustGetErrCode("alter table t rename column c to c_new", errno.ErrBadField)
+		tk.MustQuery("select column_name from information_schema.columns where table_schema = 'test' and table_name = 't'").
+			Check(testkit.Rows("c"))
+		tk.MustQuery("select column_name, expression from mysql.tidb_masking_policy where policy_name = 'p'").
+			Check(testkit.Rows("c concat(default(c), missing_col)"))
+	})
 }
 
 func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
