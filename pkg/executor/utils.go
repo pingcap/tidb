@@ -269,6 +269,6 @@ func (p *workerPool) run() {
 
 //go:noinline
 func growWorkerStack16K() {
-	var data [8192]byte
+	var data [16384]byte
 	runtime.KeepAlive(&data)
 }
