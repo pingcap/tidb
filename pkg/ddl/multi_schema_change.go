@@ -181,6 +181,7 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 		}
 		jobCtx.deferStorageClassTransitionStaging = false
 		if len(actionTypes) > 1 {
+<<<<<<< HEAD
 			// only single table schema changes can be put into a multi-schema-change
 			// job except AddForeignKey which is handled separately in the first loop.
 			// so this diff is enough, but it wound be better to accumulate all the diffs,
@@ -193,6 +194,17 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 				SubActionTypes: actionTypes,
 			}); err != nil {
 				return ver, err
+=======
+			// Publish every related table updated under the shared schema version.
+			diff.Version = ver
+			diff.SubActionTypes = actionTypes
+			failpoint.InjectCall("beforeSetMultiSchemaDiff", job, &err)
+			if err == nil {
+				err = metaMut.SetSchemaDiff(diff)
+			}
+			if err != nil {
+				return discardBatch(err)
+>>>>>>> 3189a0ef128 (ddl: persist generated WEEK modes in metadata and job session vars (#74052))
 			}
 		}
 		if err = w.flushPendingStorageClassTransitions(jobCtx); err != nil {
