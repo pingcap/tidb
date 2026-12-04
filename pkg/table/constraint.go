@@ -125,6 +125,8 @@ var unsupportedNodeForCheckConstraint = map[string]struct{}{
 	ast.UUIDShort:        {},
 	ast.Sleep:            {},
 	ast.EmbedText:        {},
+
+	ast.VersionWithUpdate: {},
 }
 
 type checkConstraintChecker struct {

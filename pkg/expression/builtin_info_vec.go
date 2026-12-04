@@ -385,6 +385,20 @@ func (b *builtinVersionSig) vecEvalString(ctx EvalContext, input *chunk.Chunk, r
 	return nil
 }
 
+func (b *builtinVersionWithUpdateSig) vectorized() bool {
+	return true
+}
+
+func (b *builtinVersionWithUpdateSig) vecEvalString(ctx EvalContext, input *chunk.Chunk, result *chunk.Column) error {
+	n := input.NumRows()
+	result.ReserveString(n)
+	v := versionWithUpdate(mysql.ServerVersion)
+	for range n {
+		result.AppendString(v)
+	}
+	return nil
+}
+
 func (b *builtinTiDBMVCCInfoSig) vectorized() bool {
 	return false
 }
