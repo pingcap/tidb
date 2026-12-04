@@ -67,6 +67,7 @@ isolate_symbols() {
 	objcopy \
 		--redefine-sym sha512_224_init=gmssl_sha512_224_init \
 		--redefine-sym sha512_256_init=gmssl_sha512_256_init \
+		--redefine-sym bn_sub=gmssl_bn_sub \
 		"$1"
 }
 
