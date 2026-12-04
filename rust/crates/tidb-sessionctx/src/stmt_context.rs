@@ -569,6 +569,69 @@ impl StatementRunaway {
     }
 }
 
+/// Go `StatementContext`'s mutable per-statement part (`stmtCtxMu` and the
+/// atomics): created fresh where Go's `ResetContextOfStmt` makes a new
+/// `StmtCtx`, and shared by every context the statement builds (each
+/// planning round, the executor's, a cached plan's rebind).
+#[derive(Debug, Default)]
+pub struct StmtCtxShared {
+    /// Go `StmtCtx.IgnoreCalcFoundRows`.
+    ignore_calc_found_rows: AtomicBool,
+    /// Go `StmtCtx.mu.foundRows`, `None` before `SetFoundRows`.
+    found_rows: Mutex<Option<u64>>,
+    /// Go `StmtCtx.ReadFromTableCache`: a read of this statement was served
+    /// by a cached table's in-memory copy.
+    read_from_table_cache: AtomicBool,
+    /// Go `ExecStmt.PointGet`: the statement ran the short point-get path.
+    short_point_get: AtomicBool,
+}
+
+impl StmtCtxShared {
+    /// Go `StmtCtx.IgnoreCalcFoundRows`.
+    #[must_use]
+    pub fn ignore_calc_found_rows(&self) -> bool {
+        self.ignore_calc_found_rows.load(Ordering::Acquire)
+    }
+
+    /// Go `StmtCtx.IgnoreCalcFoundRows = value`.
+    pub fn set_ignore_calc_found_rows(&self, value: bool) {
+        self.ignore_calc_found_rows.store(value, Ordering::Release);
+    }
+
+    /// Go `StmtCtx.SetFoundRows`.
+    pub fn set_found_rows(&self, rows: u64) {
+        *self.found_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rows);
+    }
+
+    /// Go `StmtCtx.FoundRows()`, `None` before `SetFoundRows`.
+    #[must_use]
+    pub fn found_rows(&self) -> Option<u64> {
+        *self.found_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Go `StmtCtx.ReadFromTableCache`.
+    #[must_use]
+    pub fn read_from_table_cache(&self) -> bool {
+        self.read_from_table_cache.load(Ordering::Acquire)
+    }
+
+    /// Go `StmtCtx.ReadFromTableCache = value`.
+    pub fn set_read_from_table_cache(&self, value: bool) {
+        self.read_from_table_cache.store(value, Ordering::Release);
+    }
+
+    /// Go `ExecStmt.PointGet`.
+    #[must_use]
+    pub fn short_point_get(&self) -> bool {
+        self.short_point_get.load(Ordering::Acquire)
+    }
+
+    /// Go `ExecStmt.PointGet = value`.
+    pub fn set_short_point_get(&self, value: bool) {
+        self.short_point_get.store(value, Ordering::Release);
+    }
+}
+
 /// Existing session inputs and statement owners supplied to a new context.
 ///
 /// Passing owners directly avoids constructing and discarding defaults. State
@@ -613,14 +676,8 @@ pub struct StmtContextSessionState {
     pub row_id_shards: Arc<Mutex<RowIdShardGenerator>>,
     /// Session's statement-plan Apply publication cell.
     pub planned_apply: Arc<AtomicBool>,
-    /// The session's cell for Go `StmtCtx.ReadFromTableCache`.
-    pub read_from_table_cache: Arc<AtomicBool>,
-    /// The session's cell for Go `StmtCtx.IgnoreCalcFoundRows`.
-    pub ignore_calc_found_rows: Arc<AtomicBool>,
-    /// The session's cell for Go `StmtCtx.mu.foundRows`.
-    pub found_rows: Arc<Mutex<Option<u64>>>,
-    /// The session's cell for Go `ExecStmt.PointGet`'s short path.
-    pub short_point_get: Arc<AtomicBool>,
+    /// The statement's [`StmtCtxShared`].
+    pub shared: Arc<StmtCtxShared>,
     /// The session's cell for Go `ExecStmt.Ti`.
     pub telemetry_info: Arc<Mutex<crate::telemetry_info::TelemetryInfo>>,
     /// Current catalog sequence snapshot; `None` reaches no sequence.
@@ -709,10 +766,7 @@ impl Default for StmtContextSessionState {
             retry_auto_ids: Arc::default(),
             row_id_shards: Arc::default(),
             planned_apply: Arc::default(),
-            read_from_table_cache: Arc::default(),
-            ignore_calc_found_rows: Arc::default(),
-            found_rows: Arc::default(),
-            short_point_get: Arc::default(),
+            shared: Arc::default(),
             telemetry_info: Arc::default(),
             sequences: None,
             sequence_state: Arc::default(),
@@ -1300,19 +1354,8 @@ pub struct StmtContextData {
     /// `getTableScanPenalty` surcharges EVERY risky full table scan, hinted
     /// or not. An atomic because parallel stats/agg workers share the ctx.
     index_force: Arc<AtomicBool>,
-    /// Go `StmtCtx.ReadFromTableCache`: a read of this statement was served
-    /// by a cached table's in-memory copy.
-    read_from_table_cache: Arc<AtomicBool>,
-    /// Go `StmtCtx.IgnoreCalcFoundRows`: `SQL_CALC_FOUND_ROWS` is ignored
-    /// for this statement because its shape has no native count plan and
-    /// `tidb_enable_noop_functions` is ON or WARN. The preprocessor and a
-    /// view expanded while planning set it.
-    ignore_calc_found_rows: Arc<AtomicBool>,
-    /// Go `StmtCtx.mu.foundRows`: the final row count `SetFoundRows` set
-    /// after successful result consumption, `None` before it.
-    found_rows: Arc<Mutex<Option<u64>>>,
-    /// Go `ExecStmt.PointGet`: the statement ran the short point-get path.
-    short_point_get: Arc<AtomicBool>,
+    /// Go `StatementContext`'s mutable per-statement part.
+    shared: Arc<StmtCtxShared>,
     /// Go `ExecStmt.Ti`, which the executor builder writes.
     telemetry_info: Arc<Mutex<crate::telemetry_info::TelemetryInfo>>,
     /// The exact Go `func(string)` value copied from the session context.
@@ -3766,10 +3809,7 @@ impl StmtContext {
             before_executor_first_run: session.before_executor_first_run,
             runaway: session.runaway,
             index_force: Arc::default(),
-            read_from_table_cache: Arc::clone(&session.read_from_table_cache),
-            ignore_calc_found_rows: Arc::clone(&session.ignore_calc_found_rows),
-            found_rows: Arc::clone(&session.found_rows),
-            short_point_get: Arc::clone(&session.short_point_get),
+            shared: session.shared,
             telemetry_info: Arc::clone(&session.telemetry_info),
             breakpoint_notify_func: session.breakpoint_notify_func,
             division_by_zero,
@@ -5253,9 +5293,7 @@ impl StmtContext {
     /// Go `restoreLogicalPlanBuildCtx`.
     pub fn restore_logical_plan_build_ctx(&self, saved: &LogicalPlanBuildState) {
         self.truncate_warnings(saved.warnings);
-        self.0
-            .ignore_calc_found_rows
-            .store(saved.ignore_calc_found_rows, Ordering::Release);
+        self.0.shared.set_ignore_calc_found_rows(saved.ignore_calc_found_rows);
         self.extra_warnings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5802,42 +5840,42 @@ impl StmtContext {
 
     /// Go `StmtCtx.ReadFromTableCache = true`.
     pub fn set_read_from_table_cache(&self) {
-        self.0.read_from_table_cache.store(true, Ordering::Release);
+        self.0.shared.set_read_from_table_cache(true);
     }
 
     /// Go `ExecStmt.PointGet` in place of `runStmt`: the statement took the
     /// short point-get path.
     pub fn set_short_point_get(&self) {
-        self.0.short_point_get.store(true, Ordering::Release);
+        self.0.shared.set_short_point_get(true);
     }
 
     /// Go `StmtCtx.IgnoreCalcFoundRows`.
     #[must_use]
     pub fn ignore_calc_found_rows(&self) -> bool {
-        self.0.ignore_calc_found_rows.load(Ordering::Acquire)
+        self.0.shared.ignore_calc_found_rows()
     }
 
     /// Go `StmtCtx.SetFoundRows`: the final row count after successful
     /// result consumption.
     pub fn set_found_rows(&self, rows: u64) {
-        *self.0.found_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rows);
+        self.0.shared.set_found_rows(rows);
     }
 
     /// Go `StmtCtx.FoundRows()`, `None` before `SetFoundRows`.
     #[must_use]
     pub fn found_rows(&self) -> Option<u64> {
-        *self.0.found_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0.shared.found_rows()
     }
 
     /// Go `StmtCtx.IgnoreCalcFoundRows = true`.
     pub fn set_ignore_calc_found_rows(&self) {
-        self.0.ignore_calc_found_rows.store(true, Ordering::Release);
+        self.0.shared.set_ignore_calc_found_rows(true);
     }
 
     /// Go `StmtCtx.ReadFromTableCache`.
     #[must_use]
     pub fn read_from_table_cache(&self) -> bool {
-        self.0.read_from_table_cache.load(Ordering::Acquire)
+        self.0.shared.read_from_table_cache()
     }
 
     /// Go `b.Ti` under `withStmtCtxLock`: the statement's telemetry, which

@@ -913,8 +913,7 @@ impl Session {
         // warning is recorded at most once per statement, checked against
         // the statement's warnings (planning can walk the statement again).
         if scan.ignore_calc_found_rows {
-            self.ignore_calc_found_rows
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.stmt_ctx_shared.set_ignore_calc_found_rows(true);
         }
         for warning in std::mem::take(&mut scan.noop_warnings) {
             if warning.message().contains("SQL_CALC_FOUND_ROWS")

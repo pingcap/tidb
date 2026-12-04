@@ -937,7 +937,7 @@ impl Session {
         for warning in execution.take_planning_warnings() {
             self.append_sql_warning(warning);
         }
-        self.short_point_get.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.stmt_ctx_shared.set_short_point_get(false);
         // Checked once the cached plan opens: a plan that falls back (a stale
         // read's included) compiles again on the statement path, which sets
         // the statement's transaction context up first.
@@ -2214,7 +2214,7 @@ impl Session {
     /// `buildExecutor`'s. (A PREPARE's column probe may take the short path
     /// inside the PREPARE, which Go's PREPARE does not run.)
     fn assert_executed_statement_path(&mut self) {
-        if self.short_point_get.load(std::sync::atomic::Ordering::Acquire) {
+        if self.stmt_ctx_shared.short_point_get() {
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInShortPointGetPlan", |_| {
                 self.record_assert("assertTxnManagerInShortPointGetPlan");
                 assert!(!self.is_stmt_staleness(), "stale read should not reach the short point get");
@@ -2402,10 +2402,8 @@ impl Session {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         // Go's statement context starts without `ReadFromTableCache` and
         // without `WaitLockLeaseTime`.
-        self.read_from_table_cache
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        self.short_point_get
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.stmt_ctx_shared.set_read_from_table_cache(false);
+        self.stmt_ctx_shared.set_short_point_get(false);
         self.wait_lock_lease_time = std::time::Duration::ZERO;
         // Go's row-id shard generator belongs to the TRANSACTION, so a
         // statement that IS its own transaction starts a fresh run. Inside an

@@ -979,15 +979,9 @@ pub struct Session {
     /// statement now running planned an Apply. Read by the prepared plan
     /// cache (Go's `PhysicalApply` refusal) and cleared per statement.
     planned_apply: Arc<std::sync::atomic::AtomicBool>,
-    /// Go `StmtCtx.ReadFromTableCache` of the statement now running, which
-    /// `FinishExecuteStmt` counts.
-    read_from_table_cache: Arc<std::sync::atomic::AtomicBool>,
-    /// Go `StmtCtx.IgnoreCalcFoundRows` of the statement now running.
-    pub(crate) ignore_calc_found_rows: Arc<std::sync::atomic::AtomicBool>,
-    /// Go `StmtCtx.mu.foundRows` of the statement now running.
-    pub(crate) found_rows: Arc<std::sync::Mutex<Option<u64>>>,
-    /// Go `ExecStmt.PointGet`: the statement took the short point-get path.
-    short_point_get: Arc<std::sync::atomic::AtomicBool>,
+    /// The [`tidb_sessionctx::StmtCtxShared`] of the statement now running
+    /// (Go `vars.StmtCtx`'s mutable part).
+    pub(crate) stmt_ctx_shared: Arc<tidb_sessionctx::StmtCtxShared>,
     /// Go `doCommit`'s `CommitDetailCtxKey` value for the running
     /// statement, merged into its exec details when it finishes.
     statement_commit_details: tikv_client::util::SharedCommitDetails,
@@ -1271,10 +1265,7 @@ impl Session {
             pushdown_blacklists: blacklist::PushdownBlacklists::default(),
             client_local_file_reader: None,
             planned_apply: Arc::default(),
-            read_from_table_cache: Arc::default(),
-            ignore_calc_found_rows: Arc::default(),
-            found_rows: Arc::default(),
-            short_point_get: Arc::default(),
+            stmt_ctx_shared: Arc::default(),
             statement_commit_details: Arc::default(),
             txn_fair_locking: (false, false),
             telemetry_info: Arc::default(),
@@ -3266,11 +3257,8 @@ impl Session {
             return Ok(());
         }
         // Go `ResetContextOfStmt`'s new `StmtCtx`, once per statement (an
-        // EXECUTE's included) and before `Compile`: no count yet and no
-        // SQL_CALC_FOUND_ROWS fallback.
-        *self.found_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.ignore_calc_found_rows
-            .store(false, std::sync::atomic::Ordering::Release);
+        // EXECUTE's included) and before `Compile`.
+        self.stmt_ctx_shared = Arc::default();
         self.begin_process_plan_info();
         // Go's fresh `StmtCtx.StaleTSOProvider` per statement.
         self.stale_tso_now = None;
@@ -3569,8 +3557,7 @@ impl Session {
     /// Go `StmtCtx.ReadFromTableCache` of the last statement.
     #[must_use]
     pub fn read_from_table_cache(&self) -> bool {
-        self.read_from_table_cache
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.stmt_ctx_shared.read_from_table_cache()
     }
 
     fn finish_statement_state(&mut self, result: &Result<StatementCompletion, DriverError>) {
@@ -3581,10 +3568,7 @@ impl Session {
         self.move_parse_warnings_behind_execution(result.is_ok());
         // Go `FinishExecuteStmt`: a statement that read a cached table's
         // in-memory copy counts once.
-        if self
-            .read_from_table_cache
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if self.stmt_ctx_shared.read_from_table_cache() {
             tidb_metrics::server::READ_FROM_TABLECACHE_TOTAL.inc();
         }
         // Go ExecStmt.FinishExecuteStmt clears MPPQueryInfo only at completion.

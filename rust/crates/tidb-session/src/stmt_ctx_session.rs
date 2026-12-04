@@ -170,20 +170,8 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.telemetry_info
     }
 
-    fn short_point_get_ref(&self) -> &Arc<std::sync::atomic::AtomicBool> {
-        &self.short_point_get
-    }
-
-    fn read_from_table_cache_ref(&self) -> &Arc<std::sync::atomic::AtomicBool> {
-        &self.read_from_table_cache
-    }
-
-    fn ignore_calc_found_rows_ref(&self) -> &Arc<std::sync::atomic::AtomicBool> {
-        &self.ignore_calc_found_rows
-    }
-
-    fn found_rows_ref(&self) -> &Arc<std::sync::Mutex<Option<u64>>> {
-        &self.found_rows
+    fn stmt_ctx_shared(&self) -> &Arc<tidb_sessionctx::StmtCtxShared> {
+        &self.stmt_ctx_shared
     }
 
     fn prepared_params_ref(&self) -> &Option<Arc<[Datum]>> {

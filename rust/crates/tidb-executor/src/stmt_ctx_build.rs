@@ -1555,10 +1555,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             retry_auto_ids: Arc::clone(&self.retry_auto_ids_ref()),
             row_id_shards: Arc::clone(&self.row_id_shards_ref()),
             planned_apply: Arc::clone(&self.planned_apply_ref()),
-            read_from_table_cache: Arc::clone(self.read_from_table_cache_ref()),
-            ignore_calc_found_rows: Arc::clone(self.ignore_calc_found_rows_ref()),
-            found_rows: Arc::clone(self.found_rows_ref()),
-            short_point_get: Arc::clone(self.short_point_get_ref()),
+            shared: Arc::clone(self.stmt_ctx_shared()),
             telemetry_info: Arc::clone(self.telemetry_info_ref()),
             sequences: Some(self.sequence_snapshot()),
             sequence_state: Arc::clone(self.sequence_last_values_ref()),
@@ -2225,11 +2222,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // `SQL_CALC_FOUND_ROWS` total), else the rows returned, unless the
         // statement preserves the preceding `FOUND_ROWS()`.
         if let Ok(StatementCompletion::Rows(Some(rows))) = result {
-            let rows = self
-                .found_rows_ref()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .unwrap_or(*rows);
+            let rows = self.stmt_ctx_shared().found_rows().unwrap_or(*rows);
             let vars = self.session_vars_mut();
             if !vars.preserve_found_rows {
                 vars.last_found_rows = rows;
@@ -2462,14 +2455,9 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn planned_apply_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
     /// Go `SessionVars` / `StmtCtx` state `planned_apply`, mutably.
     fn planned_apply_mut(&mut self) -> &mut Arc<std::sync::atomic::AtomicBool>;
-    /// Go `StmtCtx.ReadFromTableCache`'s session cell.
-    fn read_from_table_cache_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
-    /// Go `StmtCtx.IgnoreCalcFoundRows`'s session cell.
-    fn ignore_calc_found_rows_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
-    /// Go `StmtCtx.mu.foundRows`' session cell.
-    fn found_rows_ref(&self) -> &Arc<std::sync::Mutex<Option<u64>>>;
-    /// Go `ExecStmt.PointGet`'s session cell.
-    fn short_point_get_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
+    /// The current statement's [`tidb_sessionctx::StmtCtxShared`] (Go's
+    /// `vars.StmtCtx`), which `ResetContextOfStmt` replaces.
+    fn stmt_ctx_shared(&self) -> &Arc<tidb_sessionctx::StmtCtxShared>;
     /// Go `ExecStmt.Ti`'s session cell.
     fn telemetry_info_ref(&self) -> &Arc<std::sync::Mutex<tidb_sessionctx::telemetry_info::TelemetryInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `prepared_params`, read.
