@@ -16,6 +16,7 @@ package ddl_test
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -215,8 +216,8 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 		// Neither MODIFY TABLE COMMENT nor DROP COLUMN calls asyncNotifyEvent.
 		// Seq 0 (COMMENT) is retryable on UpdateTable error and calls FinishTableJob
 		// with non-zero SchemaVersion and TableInfo; Seq 1 (DROP COLUMN, SkipVersion=true)
-		// keeps TableInfo byte length unchanged while post-loop SetSchemaDiff adds
-		// sub_action_types and deterministically exceeds limit.
+		// keeps TableInfo byte length unchanged. Inject an error at the post-loop
+		// SetSchemaDiff so the failed step must restore both sub-jobs.
 		const sql = "alter table t comment = 'v2', drop column d1"
 
 		store := testkit.CreateMockStore(t)
@@ -228,11 +229,6 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 		originalWait := ddl.GetWaitTimeWhenErrorOccurred()
 		ddl.SetWaitTimeWhenErrorOccurred(time.Millisecond)
 		t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(originalWait) })
-		originalLimit := kv.TxnTotalSizeLimit.Load()
-		t.Cleanup(func() { kv.TxnTotalSizeLimit.Store(originalLimit) })
-
-		var limit atomic.Uint64
-		limit.Store(750)
 		var batchFinished, injected, rolledBack, capturedPersisted atomic.Bool
 		var dirtyBinlogVer atomic.Int64
 		var dirtyHasTbl atomic.Bool
@@ -271,7 +267,6 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 			beforeSubJobs = []*model.SubJob{subs[0].Clone(), subs[1].Clone()}
 			mu.Unlock()
 			batchFinished.Store(false)
-			kv.TxnTotalSizeLimit.Store(limit.Load())
 		})
 		testfailpoint.EnableCall(
 			t, "github.com/pingcap/tidb/pkg/ddl/afterBatchedMultiSchemaParentJobUpdate",
@@ -285,18 +280,9 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 				}
 			},
 		)
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
-			kv.TxnTotalSizeLimit.Store(originalLimit)
-			if job.Query != sql || injected.Load() || job.Error == nil {
-				return
-			}
-			if batchFinished.Load() {
-				// Both sub-jobs succeeded, so the failed write is the post-loop SetSchemaDiff.
-				injected.Store(true)
-			} else if _, size, ok := strings.Cut(job.Error.Error(), "size: "); ok {
-				if n, err := strconv.ParseUint(strings.TrimSpace(size), 10, 64); err == nil {
-					limit.Store(n + 1)
-				}
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeSetMultiSchemaDiff", func(job *model.Job, err *error) {
+			if job.Query == sql && batchFinished.Load() && injected.CompareAndSwap(false, true) {
+				*err = errors.New("injected post-loop SetSchemaDiff error")
 			}
 		})
 		testfailpoint.EnableCall(

@@ -8354,6 +8354,12 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 	if err := job.CheckInvolvingSchemaInfo(); err != nil {
 		return err
 	}
+	// Preserve the submitting session's week mode for DDL replay consumers.
+	// Consumers must apply this variable before replaying the unchanged job.Query.
+	if job.SessionVars == nil {
+		job.SessionVars = make(map[string]string)
+	}
+	job.AddSystemVars(vardef.DefaultWeekFormat, ctx.GetExprCtx().GetEvalCtx().GetDefaultWeekFormatMode())
 	// Get a global job ID and put the DDL job in the queue.
 	setDDLJobQuery(ctx, job)
 	// A job can wait behind a read-only transition after its SQL passed
