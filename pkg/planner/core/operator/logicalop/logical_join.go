@@ -1861,16 +1861,25 @@ func (p *LogicalJoin) updateEQCond() {
 	}
 	adjustKeyForm(lKeys, rKeys, false)
 
-	// A regular equality (e.g. a correlation predicate) already supplies a hash
-	// key. In that case keep the IN comparison as a residual predicate.
-	// Apply evaluates membership row by row and cannot probe null-aware keys.
+	// step2: if no normal EqualConditions were extracted, try to extract IN equalities
+	// from OtherConditions into NAEQConditions for null-aware semi joins.
+	//
+	// Keep LeftOuterSemiJoin LogicalApply on its existing path: Apply evaluates each
+	// outer row directly and moves any NA keys back into other conditions anyway.
 	if _, isApply := p.Self().(*LogicalApply); isApply && p.JoinType == base.LeftOuterSemiJoin {
 		return
 	}
+	// If regular EqualConditions (e.g. a correlation predicate) already supply hash
+	// keys, leave IN comparisons in OtherConditions instead of mixing normal and NA keys.
 	canUseNAKeys := p.JoinType == base.LeftOuterSemiJoin || p.JoinType == base.AntiSemiJoin || p.JoinType == base.AntiLeftOuterSemiJoin
 	if !canUseNAKeys || len(p.EqualConditions) != 0 || !p.SCtx().GetSessionVars().OptimizerEnableNAAJ {
 		return
 	}
+	// All IN equalities must move into NAEQConditions together: null-aware joins
+	// evaluate remaining OtherConditions as subquery WHERE filters, so splitting a
+	// multi-column IN across NAEQConditions and OtherConditions (e.g. when a side
+	// does not bind cleanly to one child or has mutable effects that adjustKeyForm
+	// would push back to OtherConditions) would break three-valued IN semantics.
 	lNAKeys := make([]expression.Expression, 0, len(p.OtherConditions))
 	rNAKeys := make([]expression.Expression, 0, len(p.OtherConditions))
 	var otherCond expression.CNFExprs
@@ -1887,8 +1896,6 @@ func (p *LogicalJoin) updateEQCond() {
 				return
 			}
 		}
-		// All nullable IN comparisons must participate in the key. The
-		// null-aware join evaluates residuals as subquery WHERE predicates.
 		if expression.IsMutableEffectsExpr(lExpr) || expression.IsMutableEffectsExpr(rExpr) {
 			return
 		}

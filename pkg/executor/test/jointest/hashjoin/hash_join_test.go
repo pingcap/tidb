@@ -1049,16 +1049,20 @@ func TestNullAwareLeftOuterSemiJoin(t *testing.T) {
 	plan := func(sql string) string {
 		return fmt.Sprint(tk.MustQuery("explain format='brief' " + sql).Rows())
 	}
+	// Toggle switch, plan selection, and empty build side.
 	tk.MustExec("set tidb_enable_null_aware_anti_join=off")
 	require.Contains(t, plan(single), "CARTESIAN left outer semi join")
 	tk.MustExec("set tidb_enable_null_aware_anti_join=on")
 	require.Contains(t, plan(single), "Null-aware left outer semi join")
 	require.Contains(t, plan(tuple), "Null-aware left outer semi join")
 	tk.MustQuery(single).Check(testkit.Rows("0", "0", "0", "0", "0", "0"))
+
+	// Non-null build row: single-key and multi-key three-valued matching with collation.
 	tk.MustExec("insert into r values (1,'A',2)")
 	tk.MustQuery(single).Check(testkit.Rows("1", "1", "0", "<nil>", "0", "1"))
-	// With only (1,'A') on the build side, (NULL,'a') is unknown and (2,NULL) is false.
 	tk.MustQuery(tuple).Check(testkit.Rows("a 1 1", "x 2 0", "x 3 0", "a 4 <nil>", "<nil> 5 0", "a 6 0"))
+
+	// Build side with NULL rows: IN / NOT IN symmetry and outer-side left cond.
 	tk.MustExec("insert into r values (null,'z',3)")
 	tk.MustQuery(single).Check(testkit.Rows("1", "1", "<nil>", "<nil>", "<nil>", "1"))
 	tk.MustQuery("select a not in (select a from r) from l order by id").
@@ -1068,10 +1072,14 @@ func TestNullAwareLeftOuterSemiJoin(t *testing.T) {
 	require.Contains(t, filterPlan, "Null-aware left outer semi join")
 	require.Contains(t, filterPlan, "left cond:")
 	tk.MustQuery(outerFilter).Check(testkit.Rows("0", "0", "<nil>", "0", "<nil>", "0"))
+
+	// Full build side with duplicates and partial NULLs.
 	tk.MustExec("insert into r values (1,'A',2),(1,null,2),(2,'x',null)")
 	tk.MustQuery(single).Check(testkit.Rows("1", "1", "1", "<nil>", "1", "1"))
 	want := testkit.Rows("a 1 1", "x 2 <nil>", "x 3 0", "a 4 <nil>", "<nil> 5 <nil>", "a 6 0")
 	tk.MustQuery(tuple).Check(want)
+
+	// Fallback paths that must stay off null-aware hash join.
 	ordinaryKey := "select l.b in (select r.b from r where r.a=l.a) from l order by id"
 	require.NotContains(t, plan(ordinaryKey), "Null-aware")
 	tk.MustQuery(ordinaryKey).Check(testkit.Rows("1", "<nil>", "1", "0", "<nil>", "1"))
