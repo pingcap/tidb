@@ -460,6 +460,7 @@ go_test(
         "//pkg/util/deeptest",
         "//pkg/util/domainutil",
         "//pkg/util/gcutil",
+        "//pkg/util/generatedexpr",
         "//pkg/util/generic",
         "//pkg/util/mathutil",
         "//pkg/util/mock",

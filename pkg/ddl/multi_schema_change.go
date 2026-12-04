@@ -296,7 +296,11 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			// Publish every related table updated under the shared schema version.
 			diff.Version = ver
 			diff.SubActionTypes = actionTypes
-			if err = metaMut.SetSchemaDiff(diff); err != nil {
+			failpoint.InjectCall("beforeSetMultiSchemaDiff", job, &err)
+			if err == nil {
+				err = metaMut.SetSchemaDiff(diff)
+			}
+			if err != nil {
 				return discardBatch(err)
 			}
 		}
