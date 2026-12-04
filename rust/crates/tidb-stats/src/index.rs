@@ -173,30 +173,84 @@ pub fn index_is_all_evicted(index: Option<&Index>) -> bool {
     index.is_none_or(Index::is_all_evicted)
 }
 
-/// Go `IsSingleColNonPrefixUniqueIndex`: only a public, unconditional full
-/// single-column key proves distinctness of every non-NULL value.
-#[must_use]
-pub fn is_single_col_non_prefix_unique_index(index: &tidb_model::IndexInfo) -> bool {
-    index.state == tidb_model::SchemaState::PUBLIC
-        && (index.unique || index.primary)
-        && index.columns.len() == 1
-        && !index.has_prefix_index()
-        && !index.has_condition()
-}
-
-/// Go `UniqueBySchema`, including primary and invisible indexes.
+/// Go `UniqueBySchema`: the schema keeps every non-NULL value of the column
+/// or index with the given ID distinct: the integer handle column, an index
+/// that `isUniqueKey` accepts, or the column of such an index with one column.
 #[must_use]
 pub fn unique_by_schema(table: &tidb_model::TableInfo, is_index: bool, id: i64) -> bool {
+    unique_by_schema_scoped(table, is_index, id, false)
+}
+
+/// Go `UniqueByLocalIndex`: [`unique_by_schema`]'s checks, excluding global
+/// indexes.
+#[must_use]
+pub fn unique_by_local_index(table: &tidb_model::TableInfo, is_index: bool, id: i64) -> bool {
+    unique_by_schema_scoped(table, is_index, id, true)
+}
+
+/// Go `uniqueBySchema`.
+fn unique_by_schema_scoped(
+    table: &tidb_model::TableInfo,
+    is_index: bool,
+    id: i64,
+    local_only: bool,
+) -> bool {
+    // A clustered integer primary key has no entry in `Indices`. Check its
+    // column separately so ANALYZE uses the row count as its NDV and skips
+    // TopN.
+    if !is_index && table.pk_is_handle {
+        if let Some(pk) = table.get_pk_col_info() {
+            if pk.read().id == id {
+                return true;
+            }
+        }
+    }
+    // Partition statistics can come from different ANALYZE snapshots. With a
+    // global unique index, a value can move to another partition and remain
+    // in the old partition's statistics, so summing their NDVs can count it
+    // twice. Local unique indexes include the partition key, so each key
+    // value stays in one partition. `local_only` requires this stronger
+    // guarantee; a single ANALYZE snapshot can use global indexes to prove
+    // uniqueness.
     table.indices.iter_deref().any(|index| {
         let index = index.read();
-        is_single_col_non_prefix_unique_index(&index)
-            && if is_index {
-                index.id == id
-            } else {
-                table
-                    .columns
-                    .get(index.columns.get(0).unwrap().read().offset as usize)
-                    .is_some_and(|column| column.read().id == id)
-            }
+        if (local_only && index.global) || !is_unique_key(table, &index) {
+            return false;
+        }
+        if is_index {
+            return index.id == id;
+        }
+        index.columns.len() == 1
+            && table
+                .columns
+                .get(index.columns.get(0).map_or(usize::MAX, |column| column.read().offset as usize))
+                .is_some_and(|column| column.read().id == id)
+    })
+}
+
+/// Go `isUniqueKey`: a public unique or primary index with no prefix column
+/// and no condition, as the stats of a partial index include the rows outside
+/// its condition. A composite key repeats when a column is NULL, so all
+/// columns of a composite key must be NOT NULL.
+fn is_unique_key(table: &tidb_model::TableInfo, index: &tidb_model::IndexInfo) -> bool {
+    if index.state != tidb_model::SchemaState::PUBLIC
+        || !(index.unique || index.primary)
+        || index.has_prefix_index()
+        || index.has_condition()
+    {
+        return false;
+    }
+    if index.columns.len() == 1 {
+        return true;
+    }
+    // For a single-column index, NULL values are excluded from NDV.
+    // Composite keys such as (1, NULL) are counted, but UNIQUE allows them
+    // to repeat. All columns must be NOT NULL to guarantee NDV equals row
+    // count.
+    index.columns.iter_deref().all(|column| {
+        table
+            .columns
+            .get(column.read().offset as usize)
+            .is_some_and(|info| tidb_mysql::types::has_not_null_flag(info.read().get_flag() as usize))
     })
 }

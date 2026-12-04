@@ -372,7 +372,8 @@ fn cluster_analyze_plan(
         }
         indexes.push(AnalyzedIndex {
             id: index.id,
-            single_column_unique: tidb_stats::index::is_single_col_non_prefix_unique_index(&index),
+            // Go `analyze_col_sampling`: `UniqueBySchema(tableInfo, true, id)`.
+            single_column_unique: tidb_stats::index::unique_by_schema(table, true, index.id),
             column_positions,
             prefix_lengths,
         });

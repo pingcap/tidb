@@ -335,8 +335,9 @@ pub struct AnalyzedIndex {
     pub column_positions: Vec<usize>,
     /// Go `IndexColumn.Length`, in key-part order.
     pub prefix_lengths: Vec<i64>,
-    /// Go `IndexInfo.Unique` on a one-column index: what switches the TopN
-    /// off for the index AND for the column it covers, because a value that
+    /// Go `UniqueBySchema(tableInfo, true, id)`: the index's key is distinct
+    /// (a one-column key, or a composite NOT NULL key), which switches its
+    /// TopN off, and a one-column key's column's too, because a value that
     /// occurs at most once has no "top" to list.
     pub single_column_unique: bool,
 }
@@ -373,11 +374,10 @@ impl AnalyzePlan {
                     )));
                 }
             }
-            if let (true, Some(first)) = (
-                index.single_column_unique,
-                index.column_positions.first().copied(),
-            ) {
-                unique_covered[first] = true;
+            // Only a one-column key proves its column distinct (Go
+            // `uniqueBySchema`'s `len(idx.Columns) == 1`).
+            if let (true, [first]) = (index.single_column_unique, index.column_positions.as_slice()) {
+                unique_covered[*first] = true;
             }
         }
         Ok(Self {

@@ -163,57 +163,91 @@ fn source_memory_excludes_fm_sketch() {
 #[test]
 fn stats_ndv_batch_schema_unique_admission_and_local_partition_bounds() {
     use tidb_model::{IndexColumn, IndexInfo, SchemaState, TableInfo};
-    use tidb_stats_handle_globalstats::{is_local_unique, unique_global_ndv};
-    use tidb_stats::index::{is_single_col_non_prefix_unique_index, unique_by_schema};
-    let mut index = IndexInfo {
+    use tidb_stats::index::{unique_by_local_index, unique_by_schema};
+    use tidb_stats_handle_globalstats::unique_global_ndv;
+    let column_with = |id: i64, flags: usize| {
+        let mut field_type = tidb_model::ColumnInfo::default().field_type;
+        field_type.add_flags(flags as u32);
+        tidb_model::ColumnInfo {
+            id,
+            offset: id - 3,
+            field_type,
+            ..tidb_model::ColumnInfo::default()
+        }
+    };
+    let not_null_flag = tidb_mysql::types::NotNullFlag;
+    let column = |id: i64, not_null: bool| column_with(id, if not_null { not_null_flag } else { 0 });
+    let key = |offsets: &[usize]| IndexInfo {
         id: 9,
         unique: true,
         state: SchemaState::PUBLIC,
-        columns: vec![IndexColumn {
-            offset: 0,
-            length: -1,
-            ..IndexColumn::default()
-        }]
-        .into(),
+        columns: offsets
+            .iter()
+            .map(|offset| IndexColumn {
+                offset: *offset as i64,
+                length: -1,
+                ..IndexColumn::default()
+            })
+            .collect::<Vec<_>>()
+            .into(),
         ..IndexInfo::default()
     };
-    let table = TableInfo {
-        columns: vec![tidb_model::ColumnInfo {
-            id: 3,
-            ..tidb_model::ColumnInfo::default()
-        }]
-        .into(),
+    let table_of = |index: &IndexInfo, columns: Vec<tidb_model::ColumnInfo>| TableInfo {
+        columns: columns.into(),
         indices: vec![index.clone()].into(),
         ..TableInfo::default()
     };
+    // A one-column key proves its index and its column; a global index only
+    // for one ANALYZE snapshot (`UniqueBySchema`), not across partitions
+    // (`UniqueByLocalIndex`).
+    let mut index = key(&[0]);
+    let table = table_of(&index, vec![column(3, false)]);
     for (is_index, id) in [(false, 3), (true, 9)] {
         assert!(unique_by_schema(&table, is_index, id));
-        assert!(is_local_unique(&table, is_index, id));
+        assert!(unique_by_local_index(&table, is_index, id));
         assert!(!unique_by_schema(&table, is_index, 99));
         table.indices.get(0).unwrap().write().global = true;
         assert!(unique_by_schema(&table, is_index, id));
-        assert!(!is_local_unique(&table, is_index, id));
+        assert!(!unique_by_local_index(&table, is_index, id));
         table.indices.get(0).unwrap().write().global = false;
     }
+    // Go `isUniqueKey`: public, unique or primary, no prefix, no condition.
+    let unique_index = |index: &IndexInfo| unique_by_schema(&table_of(index, vec![column(3, false)]), true, 9);
     index.unique = false;
     index.primary = true;
-    assert!(is_single_col_non_prefix_unique_index(&index));
+    assert!(unique_index(&index));
     index.primary = false;
-    assert!(!is_single_col_non_prefix_unique_index(&index));
+    assert!(!unique_index(&index));
     index.unique = true;
     index.invisible = true;
-    assert!(is_single_col_non_prefix_unique_index(&index));
+    assert!(unique_index(&index));
     index.condition_expr_string = "a > 0".into();
-    assert!(!is_single_col_non_prefix_unique_index(&index));
+    assert!(!unique_index(&index));
     index.condition_expr_string.clear();
     index.columns.get(0).unwrap().write().length = 3;
-    assert!(!is_single_col_non_prefix_unique_index(&index));
+    assert!(!unique_index(&index));
     index.columns.get(0).unwrap().write().length = -1;
     index.state = SchemaState::WRITE_ONLY;
-    assert!(!is_single_col_non_prefix_unique_index(&index));
-    index.state = SchemaState::PUBLIC;
-    index.columns = vec![IndexColumn::default(), IndexColumn::default()].into();
-    assert!(!is_single_col_non_prefix_unique_index(&index));
+    assert!(!unique_index(&index));
+    // Go 7778eaf1a6b: a composite key is distinct only when every column is
+    // NOT NULL, and it proves no single column.
+    let composite = key(&[0, 1]);
+    let nullable = table_of(&composite, vec![column(3, true), column(4, false)]);
+    assert!(!unique_by_schema(&nullable, true, 9));
+    let not_null = table_of(&composite, vec![column(3, true), column(4, true)]);
+    assert!(unique_by_schema(&not_null, true, 9));
+    assert!(unique_by_local_index(&not_null, true, 9));
+    assert!(!unique_by_schema(&not_null, false, 3));
+    // The integer handle has no index entry but is distinct.
+    let mut handle = TableInfo {
+        columns: vec![column_with(3, not_null_flag | tidb_mysql::types::PriKeyFlag)].into(),
+        pk_is_handle: true,
+        ..TableInfo::default()
+    };
+    assert!(unique_by_schema(&handle, false, 3));
+    assert!(unique_by_local_index(&handle, false, 3));
+    handle.pk_is_handle = false;
+    assert!(!unique_by_schema(&handle, false, 3));
     let hists = [
         tidb_stats::Histogram {
             ndv: 4,

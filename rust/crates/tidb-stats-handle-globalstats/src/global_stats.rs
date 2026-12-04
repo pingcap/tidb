@@ -36,7 +36,7 @@ use tidb_stats_handle_storage::stats_read_writer::{self, StatsSessionPool};
 use tidb_stats_handle_util::StatsSessionContext;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
-use crate::{is_local_unique, merge_partition_histogram_topn, unique_global_ndv, GlobalStatsMergeError};
+use crate::{merge_partition_histogram_topn, unique_global_ndv, GlobalStatsMergeError};
 
 /// Go `statstypes.GlobalStatsInfo`: what one global merge covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -630,7 +630,7 @@ impl<'a> GlobalStatsMerger<'a> {
         }
         while let Ok((idx, wrapper)) = histogram_and_topn.recv() {
             let hist_id = self.hist_ids[idx];
-            let ndv = if is_local_unique(self.global_table_info, is_index, hist_id) {
+            let ndv = if tidb_stats::index::unique_by_local_index(self.global_table_info, is_index, hist_id) {
                 unique_global_ndv(&wrapper.all_hg, self.global_stats.count)
             } else {
                 self.global_stats_ndv[idx]
