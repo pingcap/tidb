@@ -1,0 +1,24 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "analyze",
+    srcs = ["handle.go"],
+    importpath = "github.com/pingcap/tidb/pkg/statistics/handle/analyze",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/infoschema",
+        "//pkg/meta/model",
+        "//pkg/sessionctx",
+        "//pkg/statistics",
+        "//pkg/statistics/handle/autoanalyze",
+        "//pkg/statistics/handle/globalstats",
+        "//pkg/statistics/handle/lockstats",
+        "//pkg/statistics/handle/logutil",
+        "//pkg/statistics/handle/storage",
+        "//pkg/statistics/handle/types",
+        "//pkg/statistics/handle/usage",
+        "//pkg/statistics/handle/util",
+        "@com_github_pingcap_errors//:errors",
+        "@org_uber_go_zap//:zap",
+    ],
+)
