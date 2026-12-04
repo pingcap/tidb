@@ -15,10 +15,10 @@
 package indexadvisor
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	s "github.com/pingcap/tidb/pkg/util/set"
@@ -34,12 +34,16 @@ import (
 */
 
 // adviseIndexes implements the auto-admin algorithm.
-func adviseIndexes(querySet s.Set[Query], indexableColSet s.Set[Column],
-	optimizer Optimizer, option *Option) (result, allCandidates s.Set[Index], err error) {
+func adviseIndexes(ctx context.Context, querySet s.Set[Query], indexableColSet s.Set[Column],
+	optimizer Optimizer, option *Option, checkKilled func() error) (result, allCandidates s.Set[Index], err error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, option.Timeout, fmt.Errorf("index advisor timeout after %v", option.Timeout))
+	defer cancel()
+
 	aa := &autoAdmin{
+		ctx:           ctx,
+		checkKilled:   checkKilled,
 		optimizer:     optimizer,
 		option:        option,
-		startAt:       time.Now(),
 		allCandidates: s.NewSet[Index](),
 	}
 
@@ -51,9 +55,10 @@ func adviseIndexes(querySet s.Set[Query], indexableColSet s.Set[Column],
 }
 
 type autoAdmin struct {
-	optimizer Optimizer
-	option    *Option
-	startAt   time.Time
+	optimizer   Optimizer
+	option      *Option
+	ctx         context.Context
+	checkKilled func() error
 
 	allCandidates s.Set[Index]
 }
@@ -75,7 +80,7 @@ func (aa *autoAdmin) calculateBestIndexes(querySet s.Set[Query],
 	for _, col := range indexableColSet.ToList() {
 		potentialIndexes.Add(NewIndex(col.SchemaName, col.TableName, aa.tempIndexName(col), col.ColumnName))
 	}
-	if err := aa.timeout(); err != nil {
+	if err := aa.checkInterrupted(); err != nil {
 		return nil, nil, err
 	}
 
@@ -99,7 +104,7 @@ func (aa *autoAdmin) calculateBestIndexes(querySet s.Set[Query],
 			potentialIndexes = currentBestIndexes
 			potentialIndexes.Add(aa.createMultiColumnIndexes(indexableColSet, currentBestIndexes).ToList()...)
 		}
-		if err := aa.timeout(); err != nil {
+		if err := aa.checkInterrupted(); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -118,19 +123,19 @@ func (aa *autoAdmin) calculateBestIndexes(querySet s.Set[Query],
 		return nil, nil, err
 	}
 
-	currentBestIndexes, err = aa.cutDown(currentBestIndexes, querySet, aa.optimizer, aa.option.MaxNumIndexes)
+	currentBestIndexes, err = aa.cutDown(currentBestIndexes, querySet, aa.option.MaxNumIndexes)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	if err := aa.timeout(); err != nil {
+	if err := aa.checkInterrupted(); err != nil {
 		return nil, nil, err
 	}
 
 	// try to add more indexes if the number of indexes is less than maxIndexes
 	for limit := 0; limit < 3 && currentBestIndexes.Size() < aa.option.MaxNumIndexes; limit++ {
 		potentialIndexes = s.DiffSet(potentialIndexes, currentBestIndexes)
-		currentCost, err := evaluateIndexSetCost(querySet, aa.optimizer, currentBestIndexes)
+		currentCost, err := aa.evaluateIndexSetCost(querySet, currentBestIndexes)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -144,7 +149,7 @@ func (aa *autoAdmin) calculateBestIndexes(querySet s.Set[Query],
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := aa.timeout(); err != nil {
+		if err := aa.checkInterrupted(); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -156,7 +161,7 @@ func (aa *autoAdmin) calculateBestIndexes(querySet s.Set[Query],
 
 // cutDown removes indexes from candidateIndexes until the number of indexes is less than or equal to maxIndexes.
 func (aa *autoAdmin) cutDown(candidateIndexes s.Set[Index],
-	querySet s.Set[Query], op Optimizer, maxIndexes int) (s.Set[Index], error) {
+	querySet s.Set[Query], maxIndexes int) (s.Set[Index], error) {
 	if candidateIndexes.Size() <= maxIndexes {
 		return candidateIndexes, nil
 	}
@@ -166,7 +171,7 @@ func (aa *autoAdmin) cutDown(candidateIndexes s.Set[Index],
 	var targetIndex Index
 	for i, idx := range candidateIndexes.ToList() {
 		candidateIndexes.Remove(idx)
-		cost, err := evaluateIndexSetCost(querySet, op, candidateIndexes)
+		cost, err := aa.evaluateIndexSetCost(querySet, candidateIndexes)
 		if err != nil {
 			return nil, err
 		}
@@ -179,13 +184,13 @@ func (aa *autoAdmin) cutDown(candidateIndexes s.Set[Index],
 	}
 
 	candidateIndexes.Remove(targetIndex)
-	return aa.cutDown(candidateIndexes, querySet, op, maxIndexes)
+	return aa.cutDown(candidateIndexes, querySet, maxIndexes)
 }
 
 func (aa *autoAdmin) heuristicCoveredIndexes(
 	candidateIndexes s.Set[Index], querySet s.Set[Query]) (s.Set[Index], error) {
 	// build an index (b, a) for `select a from t where b=1` to convert IndexLookup to IndexScan
-	currentCost, err := evaluateIndexSetCost(querySet, aa.optimizer, candidateIndexes)
+	currentCost, err := aa.evaluateIndexSetCost(querySet, candidateIndexes)
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +249,7 @@ func (aa *autoAdmin) heuristicCoveredIndexes(
 			}
 			candidateIndexes.Add(coverIndex)
 			aa.recordCandidates(candidateIndexes)
-			cost, err := evaluateIndexSetCost(querySet, aa.optimizer, candidateIndexes)
+			cost, err := aa.evaluateIndexSetCost(querySet, candidateIndexes)
 			if err != nil {
 				return nil, err
 			}
@@ -269,7 +274,7 @@ func (aa *autoAdmin) heuristicCoveredIndexes(
 func (aa *autoAdmin) heuristicMergeIndexes(
 	candidateIndexes s.Set[Index], querySet s.Set[Query]) (s.Set[Index], error) {
 	// try to build index s.Set {(c1), (c2)} for predicate like `where c1=1 or c2=2` so that index-merge can be applied.
-	currentCost, err := evaluateIndexSetCost(querySet, aa.optimizer, candidateIndexes)
+	currentCost, err := aa.evaluateIndexSetCost(querySet, candidateIndexes)
 	if err != nil {
 		return nil, err
 	}
@@ -331,7 +336,7 @@ func (aa *autoAdmin) heuristicMergeIndexes(
 		// check whether these new indexes for IndexMerge can bring some benefits.
 		newCandidateIndexes := s.UnionSet(candidateIndexes, newIndexes)
 		aa.recordCandidates(newCandidateIndexes)
-		newCost, err := evaluateIndexSetCost(querySet, aa.optimizer, newCandidateIndexes)
+		newCost, err := aa.evaluateIndexSetCost(querySet, newCandidateIndexes)
 		if err != nil {
 			return nil, err
 		}
@@ -380,7 +385,7 @@ func (aa *autoAdmin) createMultiColumnIndexes(indexableColsSet s.Set[Column], in
 func (aa *autoAdmin) filterIndexes(querySet s.Set[Query], indexSet s.Set[Index]) (s.Set[Index], error) {
 	indexList := indexSet.ToList()
 	filteredIndexes := s.NewSet[Index]()
-	originalCost, err := evaluateIndexSetCost(querySet, aa.optimizer, indexSet)
+	originalCost, err := aa.evaluateIndexSetCost(querySet, indexSet)
 	if err != nil {
 		return nil, err
 	}
@@ -402,7 +407,7 @@ func (aa *autoAdmin) filterIndexes(querySet s.Set[Query], indexSet s.Set[Index])
 
 		// rule 2
 		indexSet.Remove(x)
-		newCost, err := evaluateIndexSetCost(querySet, aa.optimizer, indexSet)
+		newCost, err := aa.evaluateIndexSetCost(querySet, indexSet)
 		if err != nil {
 			return nil, err
 		}
@@ -500,7 +505,7 @@ func (aa *autoAdmin) enumerateGreedy(querySet s.Set[Query], currentIndexes s.Set
 	}
 
 	// find the best s.Set
-	bestSet, bestCost, err := chooseBestIndexSet(querySet, aa.optimizer, indexCombinations)
+	bestSet, bestCost, err := aa.chooseBestIndexSet(querySet, indexCombinations)
 	if err != nil {
 		return nil, bestCost, err
 	}
@@ -528,7 +533,7 @@ func (aa *autoAdmin) enumerateNaive(querySet s.Set[Query],
 		indexCombinations = append(indexCombinations, s.CombSet(candidateIndexes, numberOfIndexes)...)
 	}
 
-	lowestCostIndexes, lowestCost, err := chooseBestIndexSet(querySet, aa.optimizer, indexCombinations)
+	lowestCostIndexes, lowestCost, err := aa.chooseBestIndexSet(querySet, indexCombinations)
 	if err != nil {
 		return nil, lowestCost, err
 	}
@@ -537,14 +542,20 @@ func (aa *autoAdmin) enumerateNaive(querySet s.Set[Query],
 }
 
 func (aa *autoAdmin) potentialIndexesForQuery(query Query, potentialIndexes s.Set[Index]) (s.Set[Index], error) {
+	if err := aa.checkInterrupted(); err != nil {
+		return nil, err
+	}
 	indexes := s.NewSet[Index]()
+	if potentialIndexes.Size() == 0 {
+		return indexes, nil
+	}
+	indexableColumns, err := CollectIndexableColumnsFromQuery(query, aa.optimizer)
+	if err != nil {
+		return nil, err
+	}
 	for _, index := range potentialIndexes.ToList() {
 		// The leading index column must be referenced by the query.
-		indexableColSetOfQuery, err := CollectIndexableColumnsFromQuery(query, aa.optimizer)
-		if err != nil {
-			return nil, err
-		}
-		if indexableColSetOfQuery.Contains(index.Columns[0]) {
+		if indexableColumns.Contains(index.Columns[0]) {
 			indexes.Add(index)
 		}
 	}
@@ -565,9 +576,9 @@ func (*autoAdmin) tempIndexName(cols ...Column) string {
 	return fmt.Sprintf("idx_%v", uuid.New().String())
 }
 
-func (aa *autoAdmin) timeout() error {
-	if time.Since(aa.startAt) > aa.option.Timeout {
-		return fmt.Errorf("index advisor timeout after %v", aa.option.Timeout)
+func (aa *autoAdmin) checkInterrupted() error {
+	if aa.ctx.Err() != nil {
+		return context.Cause(aa.ctx)
 	}
-	return nil
+	return aa.checkKilled()
 }
