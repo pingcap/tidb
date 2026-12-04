@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/compressedio"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/israce"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -1599,7 +1600,7 @@ func newBenchCSVParserSuite(b *testing.B) *benchCSVParserSuite {
 	return &s
 }
 
-func BenchmarkReadRowUsingMydumpCSVParser(b *testing.B) {
+func benchmarkReadRowUsingMydumpCSVParser(b *testing.B, reuseRecordBuffer bool) {
 	s := newBenchCSVParserSuite(b)
 
 	file, err := os.Open(s.csvPath)
@@ -1608,7 +1609,10 @@ func BenchmarkReadRowUsingMydumpCSVParser(b *testing.B) {
 		require.NoError(b, file.Close())
 	}()
 
-	cfg := config.CSVConfig{FieldsTerminatedBy: ","}
+	cfg := config.CSVConfig{
+		FieldsTerminatedBy: ",",
+		ReuseRecordBuffer:  reuseRecordBuffer,
+	}
 	parser, err := mydump.NewCSVParser(context.Background(), &cfg, file, 65536, ioWorkersForCSV, false, nil)
 	require.NoError(b, err)
 	parser.SetLogger(log.Logger{Logger: zap.NewNop()})
@@ -1627,6 +1631,14 @@ func BenchmarkReadRowUsingMydumpCSVParser(b *testing.B) {
 		b.Fatal(err)
 	}
 	require.Equal(b, b.N, rowsCount)
+}
+
+func BenchmarkReadRowUsingMydumpCSVParser(b *testing.B) {
+	benchmarkReadRowUsingMydumpCSVParser(b, false)
+}
+
+func BenchmarkReadRowUsingMydumpCSVParserReuseBuffer(b *testing.B) {
+	benchmarkReadRowUsingMydumpCSVParser(b, true)
 }
 
 func BenchmarkReadRowUsingEncodingCSV(b *testing.B) {
@@ -1727,5 +1739,90 @@ func TestHeaderSchemaMatch(t *testing.T) {
 		}
 		assert.ErrorIsf(t, errors.Cause(parser.ReadRow()), io.EOF, comment)
 		assert.Equal(t, tc.ExpectedColumns, parser.Columns(), comment)
+	}
+}
+
+func TestCSVParserReuseRecordBuffer(t *testing.T) {
+	cfg := config.CSVConfig{
+		FieldsTerminatedBy: ",",
+		FieldsEnclosedBy:   `"`,
+		FieldsEscapedBy:    `\`,
+		FieldNullDefinedBy: []string{`\N`},
+		Header:             true,
+		HeaderSchemaMatch:  true,
+	}
+	inputData := "id,name,note\n1,\"alpha\",\"first,row\"\n2,\\N,\"second\"\"row\"\n3,中文,\"\\\\N\"\n"
+
+	// Default mode (reuseRecordBuffer == false) keeps previously read strings valid
+	// across subsequent ReadRow calls (required by callers such as LOAD DATA).
+	defaultParser, err := mydump.NewCSVParser(context.Background(), &cfg, mydump.NewStringReader(inputData), int64(config.ReadBlockSize), ioWorkersForCSV, true, nil)
+	require.NoError(t, err)
+	var defaultRows [][]types.Datum
+	for {
+		err = defaultParser.ReadRow()
+		if errors.Cause(err) == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		rowCopy := make([]types.Datum, len(defaultParser.LastRow().Row))
+		copy(rowCopy, defaultParser.LastRow().Row)
+		defaultRows = append(defaultRows, rowCopy)
+		defaultParser.RecycleRow(defaultParser.LastRow())
+	}
+	require.Len(t, defaultRows, 3)
+	require.Equal(t, []string{"id", "name", "note"}, defaultParser.Columns())
+	require.Equal(t, "alpha", defaultRows[0][1].GetString())
+	require.Equal(t, "first,row", defaultRows[0][2].GetString())
+	require.True(t, defaultRows[1][1].IsNull())
+	require.Equal(t, `second"row`, defaultRows[1][2].GetString())
+	require.Equal(t, "中文", defaultRows[2][1].GetString())
+	require.Equal(t, `\N`, defaultRows[2][2].GetString())
+
+	// Opt-in reuse mode produces identical datums and preserves parsed header columns.
+	reuseCfg := cfg
+	reuseCfg.ReuseRecordBuffer = true
+	reuseParser, err := mydump.NewCSVParser(context.Background(), &reuseCfg, mydump.NewStringReader(inputData), int64(config.ReadBlockSize), ioWorkersForCSV, true, nil)
+	require.NoError(t, err)
+	for i, want := range defaultRows {
+		require.NoError(t, reuseParser.ReadRow())
+		got := reuseParser.LastRow().Row
+		require.Len(t, got, len(want), "row %d length mismatch", i)
+		for j := range want {
+			require.Equal(t, want[j].Kind(), got[j].Kind(), "row %d col %d kind mismatch", i, j)
+			if !want[j].IsNull() {
+				require.Equal(t, want[j].GetString(), got[j].GetString(), "row %d col %d value mismatch", i, j)
+			}
+		}
+		reuseParser.RecycleRow(reuseParser.LastRow())
+	}
+	require.ErrorIs(t, errors.Cause(reuseParser.ReadRow()), io.EOF)
+	require.Equal(t, []string{"id", "name", "note"}, reuseParser.Columns())
+
+	// Skip strict allocation assertion under -race because zeropool/sync.Pool
+	// randomly drops pooled datum slices during race instrumentation.
+	if !israce.RaceEnabled {
+		line := "12345,abcdefg,987654321,hello_world\n"
+		repeated := strings.Repeat(line, 200)
+		benchCfg := config.CSVConfig{
+			FieldsTerminatedBy: ",",
+			FieldsEnclosedBy:   `"`,
+			FieldsEscapedBy:    `\`,
+			FieldNullDefinedBy: []string{`\N`},
+			ReuseRecordBuffer:  true,
+		}
+		allocParser, err := mydump.NewCSVParser(context.Background(), &benchCfg, mydump.NewStringReader(repeated), int64(config.ReadBlockSize), nil, false, nil)
+		require.NoError(t, err)
+		// Warm up buffers and rowPool.
+		for range 5 {
+			require.NoError(t, allocParser.ReadRow())
+			allocParser.RecycleRow(allocParser.LastRow())
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			if err := allocParser.ReadRow(); err != nil {
+				t.Fatal(err)
+			}
+			allocParser.RecycleRow(allocParser.LastRow())
+		})
+		require.Equal(t, float64(0), allocs)
 	}
 }
