@@ -102,6 +102,9 @@ func Selectivity(
 	extractedCols = slices.CompactFunc(extractedCols, func(a, b *expression.Column) bool {
 		return a.ID == b.ID
 	})
+	// The base columns that virtualColumnStatsNodes has handled: true when its
+	// nodes cover the conditions on the virtual columns over them.
+	coveredBases := make(map[int64]bool)
 	for _, col := range extractedCols {
 		if col.IsHidden && col.VirtualExpr != nil {
 			// For expression index, only the index stats should be used,
@@ -113,6 +116,10 @@ func Selectivity(
 			// multi-valued indexes over them are analyzed), so they contribute no
 			// selectivity. Skip them to avoid recording a meaningless, stats-load-
 			// timing-dependent status that surfaces as stats:partial[<json col>:...].
+			continue
+		}
+		if vcolNodes, handled := virtualColumnStatsNodes(ctx, coll, col, remainedExprs, coveredBases); handled {
+			nodes = append(nodes, vcolNodes...)
 			continue
 		}
 		id := col.UniqueID
@@ -938,7 +945,7 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	}
 
 	// 2. Get the available stats, make sure it's a ver2 stats and get the needed data structure from it.
-	isIndex, i := findAvailableStatsForCol(sctx, coll, col.UniqueID)
+	isIndex, i := findAvailableStatsForCol(sctx, coll, col.UniqueID, col.ID)
 	if i < 0 {
 		return false, 0, nil
 	}
@@ -1070,9 +1077,12 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	return true, res, err
 }
 
-func findAvailableStatsForCol(sctx planctx.PlanContext, coll *statistics.HistColl, uniqueID int64) (isIndex bool, idx int64) {
+// findAvailableStatsForCol finds the column or single-column index statistics
+// of the column with the given UniqueID. colID is the column's ID in the
+// table, whose statistics are requested for loading when they are missing.
+func findAvailableStatsForCol(sctx planctx.PlanContext, coll *statistics.HistColl, uniqueID, colID int64) (isIndex bool, idx int64) {
 	// try to find available stats in column stats
-	if colStats := coll.GetCol(uniqueID); !statistics.ColumnStatsIsInvalid(colStats, sctx, coll, uniqueID) && colStats.IsFullLoad() {
+	if colStats := coll.GetCol(uniqueID); !statistics.ColumnStatsIsInvalid(colStats, sctx, coll, colID) && colStats.IsFullLoad() {
 		return false, uniqueID
 	}
 	// try to find available stats in single column index stats (except for prefix index)
