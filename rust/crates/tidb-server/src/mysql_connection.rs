@@ -1728,16 +1728,30 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     }
     events.emit(tidb_extension::ConnEventTp::HandshakeAccepted);
     log_connection_event(&engine, connection_id, &peer_addr.remote_addr(), "login_success");
+    // Go `SessionVars.User`: the account the connection runs as, which
+    // COM_CHANGE_USER replaces and a reset keeps.
+    let current_identity = std::cell::RefCell::new(session_context.identity.clone());
     let reset_session = |engine: &mut F::Session| -> Result<(), SqlQueryError> {
         let database = engine.current_database().to_owned();
-        engine.close_for_reset();
-        let mut replacement = factory.open_session(session_context.clone())?;
-        replacement.set_collation(handshake_collation)?;
-        replacement.auth_without_verification();
-        if !database.is_empty() {
-            replacement.select_database(&database)?;
+        let mut context = session_context.clone();
+        context.identity = current_identity.borrow().clone();
+        let mut replacement = factory.open_session(context)?;
+        let setup = replacement.set_collation(handshake_collation).and_then(|()| {
+            replacement.auth_without_verification();
+            if database.is_empty() {
+                Ok(())
+            } else {
+                replacement.select_database(&database)
+            }
+        });
+        if let Err(error) = setup {
+            replacement.close_for_reset();
+            return Err(error);
         }
         replacement.attach_client_conn_writer();
+        // The connection keeps its session until the new one is ready: after
+        // an error it goes on with the old one.
+        engine.close_for_reset();
         *engine = replacement;
         Ok(())
     };
@@ -1827,7 +1841,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
             Err(AuthRefusal::Io(error)) => return Err(error),
         };
         let mut context = session_context.clone();
-        context.identity = identity;
+        context.identity = identity.clone();
         let mut info = events.info.connection_info.clone();
         info.user.clone_from(&new_user);
         info.db.clone_from(&new_db_name);
@@ -1872,6 +1886,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         };
         engine.close_for_reset();
         *engine = replacement;
+        *current_identity.borrow_mut() = identity;
         *cc_auth_plugin.borrow_mut() = auth_plugin;
         events.info.connection_info = info;
         // Go `handleCommonConnectionReset`.

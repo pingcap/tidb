@@ -212,6 +212,8 @@ pub fn truncate_process_info(info: &str, full: bool) -> String {
 }
 
 struct ProcessEntry {
+    /// Its guard is dropped; the connection's session is gone.
+    retired: bool,
     user: String,
     host: String,
     db: String,
@@ -584,6 +586,7 @@ impl ProcessRegistry {
         kill: Option<Arc<dyn ProcessKillTarget>>,
     ) -> ProcessGuard {
         let entry = Arc::new(Mutex::new(ProcessEntry {
+            retired: false,
             user,
             host,
             db,
@@ -616,12 +619,13 @@ impl ProcessRegistry {
             conn_attrs: std::collections::BTreeMap::new(),
             tls_status: None,
         }));
-        self.lock().insert(id, Arc::clone(&entry));
+        let replaced = self.lock().insert(id, Arc::clone(&entry));
         ProcessGuard {
             registry: self.clone(),
             internal_owner: None,
             id,
             entry,
+            replaced,
         }
     }
 
@@ -1209,6 +1213,9 @@ pub struct ProcessGuard {
     internal_owner: Option<ProcessRegistry>,
     id: u64,
     entry: SharedProcessEntry,
+    /// The entry that this one replaced under `id`. A change of user opens
+    /// its session beside the connection's, and one of the two goes.
+    replaced: Option<SharedProcessEntry>,
 }
 
 /// Live internal-session capability carried through restricted SQL tracking.
@@ -1395,7 +1402,20 @@ impl std::fmt::Debug for ProcessGuard {
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
         self.transaction_observer().finished();
-        self.registry.lock().remove(&self.id);
+        let retired = |entry: &SharedProcessEntry| {
+            entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retired
+        };
+        self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retired = true;
+        // The connection's other session keeps its place in the list.
+        let replaced = self.replaced.take().filter(|entry| !retired(entry));
+        let mut entries = self.registry.lock();
+        if entries.get(&self.id).is_some_and(|entry| Arc::ptr_eq(entry, &self.entry)) {
+            match replaced {
+                Some(entry) => entries.insert(self.id, entry),
+                None => entries.remove(&self.id),
+            };
+        }
+        drop(entries);
         if let Some(owner) = &self.internal_owner {
             owner
                 .internal
@@ -1434,6 +1454,25 @@ pub fn normalize_statement_digest(sql: &str) -> (String, tidb_parser::Digest) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change of user opens the new session under the same connection ID.
+    /// The session that stays keeps the connection in the process list.
+    #[test]
+    fn the_session_that_stays_keeps_its_process_entry() {
+        let registry = ProcessRegistry::default();
+        let open = |user: &str| registry.register(1, user.to_owned(), "%".to_owned(), String::new(), None);
+        let users = || registry.snapshot().into_iter().map(|row| row.user).collect::<Vec<_>>();
+        let first = open("first");
+        // The change fails after its session opened.
+        drop(open("refused"));
+        assert_eq!(users(), ["first"]);
+        // The change succeeds, and the old session closes.
+        let second = open("second");
+        drop(first);
+        assert_eq!(users(), ["second"]);
+        drop(second);
+        assert!(users().is_empty());
+    }
 
     /// Go `Server.GetConAttrs` and `GetStatusVars`: every client, or the
     /// clients of one user name and peer host.
