@@ -199,7 +199,7 @@ func rewriteGeneratedColumnWeekModeQuery(ctx sessionctx.Context, jobW *JobWrappe
 	parserConfig.EnableStrictDoubleTypeCheck = false
 	parserConfig.EnableWindowFunction = false
 	p.SetParserConfig(parserConfig)
-	charset, collation := ctx.GetSessionVars().GetCharsetInfo()
+	charset, collation := ctx.GetExprCtx().GetCharsetInfo()
 	stmt, err := p.ParseOneStmt(query, charset, collation)
 	if err != nil {
 		// A prepared statement can outlive its parsing SQL mode. Its history
