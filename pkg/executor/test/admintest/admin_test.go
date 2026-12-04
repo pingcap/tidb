@@ -221,6 +221,9 @@ func TestAdminRecoverMVIndex(t *testing.T) {
 
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
+	// Test slow admin check path explicitly; fast MV-index check is covered by
+	// TestFastAdminCheckTableWithMultiValuedIndex.
+	tk.MustExec("set tidb_enable_fast_table_check = off")
 	tk.MustExec("drop table if exists t")
 	tk.MustExec("create table t(pk int primary key, a json, index idx((cast(a as signed array))))")
 	tk.MustExec("insert into t values (0, '[0,1,2]')")
@@ -267,6 +270,9 @@ func TestAdminCleanupMVIndex(t *testing.T) {
 
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
+	// Test slow admin check path explicitly; fast MV-index check is covered by
+	// TestFastAdminCheckTableWithMultiValuedIndex.
+	tk.MustExec("set tidb_enable_fast_table_check = off")
 	tk.MustExec("drop table if exists t")
 	tk.MustExec("create table t(pk int primary key, a json, index idx((cast(a as signed array))))")
 	tk.MustExec("insert into t values (0, '[0,1,2]')")
@@ -880,6 +886,9 @@ func TestAdminCheckTableWithMultiValuedIndex(t *testing.T) {
 
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
+	// Test slow admin check path explicitly; fast MV-index check is covered by
+	// TestFastAdminCheckTableWithMultiValuedIndex.
+	tk.MustExec("set tidb_enable_fast_table_check = off")
 	tk.MustExec("drop table if exists t")
 	tk.MustExec("create table t(pk int primary key, a json, index idx((cast(a as signed array))))")
 	tk.MustExec("insert into t values (0, '[0,2,4]')")
@@ -979,18 +988,305 @@ func TestAdminCheckTableWithMultiValuedIndex(t *testing.T) {
 	err = tk.ExecToErr("admin check table t")
 	require.Error(t, err)
 
-	// MV indexes always use the slow checker, even when fast checking is enabled.
+	// Slow checker rejects partial MV indexes, while fast checker supports them.
 	tk.MustExec("create table t_partial(a json, flag set('a','b'), index idx((cast(a as signed array))) where flag = 1)")
 	for _, withRows := range []bool{false, true} {
 		if withRows {
 			tk.MustExec("insert into t_partial values ('[1,2]', 'a'), ('[3,4]', 'b'), ('[5]', null)")
 		}
-		for _, fastCheck := range []string{"off", "on"} {
-			tk.MustExec("set tidb_enable_fast_table_check = " + fastCheck)
-			tk.MustGetErrCode("admin check table t_partial", mysql.ErrCheckPartialIndexWithoutFastCheck)
-			tk.MustGetErrCode("admin check index t_partial idx", mysql.ErrCheckPartialIndexWithoutFastCheck)
-		}
+		tk.MustExec("set tidb_enable_fast_table_check = off")
+		tk.MustGetErrCode("admin check table t_partial", mysql.ErrCheckPartialIndexWithoutFastCheck)
+		tk.MustGetErrCode("admin check index t_partial idx", mysql.ErrCheckPartialIndexWithoutFastCheck)
+
+		tk.MustExec("set tidb_enable_fast_table_check = on")
+		tk.MustExec("admin check table t_partial")
+		tk.MustExec("admin check index t_partial idx")
 	}
+}
+
+func TestFastAdminCheckTableWithMultiValuedIndex(t *testing.T) {
+	store, domain := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_enable_fast_table_check = on")
+
+	// 1. Various array element types, NULLs, empty arrays, duplicate elements, collations, and JSON path expressions.
+	tk.MustExec(`create table t_types (
+		pk int primary key,
+		j_signed json,
+		j_unsigned json,
+		j_char json,
+		j_date json,
+		j_dt json,
+		j_double json,
+		j_obj json,
+		index idx_signed ((cast(j_signed as signed array))),
+		index idx_unsigned ((cast(j_unsigned as unsigned array))),
+		index idx_char ((cast(j_char as char(16) array))),
+		index idx_date ((cast(j_date as date array))),
+		index idx_dt ((cast(j_dt as datetime array))),
+		index idx_double ((cast(j_double as double array))),
+		index idx_path ((cast(j_obj->'$.tags' as char(16) array)))
+	) charset=utf8mb4 collate=utf8mb4_general_ci`)
+	tk.MustExec(`insert into t_types values
+		(1, '[-10, 0, 10, 10]', '[0, 1, 2]', '["Abc", "def", "abc", "a", "a "]', json_array(date '2024-01-01', date '2024-12-31'), json_array(timestamp '2024-01-01 12:34:56'), '[1.25, 3.5, -0.0, 0.0]', '{"tags": ["go", "tidb"]}'),
+		(2, '[]', '[]', '[]', '[]', '[]', '[]', '{"tags": []}'),
+		(3, null, null, null, null, null, null, null),
+		(4, '[42]', '[99, 100]', '["hello"]', json_array(date '2025-06-15'), json_array(timestamp '2025-06-15 00:00:00'), '[0.0, -5.5]', '{"tags": ["mv"]}')`)
+	tk.MustExec("admin check table t_types")
+
+	// 2. Composite MV-index (including PK column inside composite MV-index) and non-clustered (_tidb_rowid) table.
+	tk.MustExec(`create table t_comp (
+		pk int primary key,
+		a int,
+		b varchar(16),
+		j json,
+		index idx_comp (a, (cast(j as unsigned array)), b),
+		index idx_pk_mv (pk, (cast(j as unsigned array)))
+	)`)
+	tk.MustExec(`insert into t_comp values (1, 10, 'x', '[1, 2, 3]'), (2, 20, 'y', '[]'), (3, 30, null, null)`)
+	tk.MustExec("admin check table t_comp")
+
+	tk.MustExec(`create table t_rowid (
+		a int,
+		j json,
+		index idx_mv ((cast(j as signed array)))
+	)`)
+	tk.MustExec(`insert into t_rowid values (1, '[1, 2]'), (2, '[]'), (3, null), (4, '[2, 3, 3]')`)
+	tk.MustExec("admin check table t_rowid")
+
+	// 3. Clustered common handle (composite primary key) + unique MV-index.
+	tk.MustExec(`create table t_common (
+		k1 varchar(16),
+		k2 int,
+		j json,
+		primary key (k1, k2) clustered,
+		unique index idx_umv ((cast(j as signed array)))
+	)`)
+	tk.MustExec(`insert into t_common values ('a', 1, '[1, 2]'), ('b', 2, '[3, 4]'), ('c', 3, '[]'), ('d', 4, null), ('e', 5, null)`)
+	tk.MustExec("admin check table t_common")
+
+	// 4. Partitioned table with local MV-index.
+	tk.MustExec(`create table t_part (
+		pk int primary key,
+		j json,
+		index idx_mv ((cast(j as signed array)))
+	) partition by hash(pk) partitions 4`)
+	tk.MustExec(`insert into t_part values (0, '[0, 1]'), (1, '[1, 2]'), (2, '[2, 3]'), (3, '[]'), (4, null), (5, '[5, 6]')`)
+	tk.MustExec("admin check table t_part")
+
+	// 5. Force bucketed path on consistent table via failpoint.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/forceAdminCheckBucketed", "return(true)")
+	tk.MustExec("admin check table t_types")
+	tk.MustExec("admin check table t_common")
+	tk.MustExec("admin check table t_part")
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/executor/forceAdminCheckBucketed")
+
+	// 6. Corruption detection with small bucket size to exercise multi-round bucketing.
+	oldBucketSize := executor.CheckTableFastBucketSize.Swap(4)
+	defer executor.CheckTableFastBucketSize.Store(oldBucketSize)
+
+	tk.MustExec("create table t_corrupt (pk int primary key, a json, index idx((cast(a as signed array))))")
+	for i := range 30 {
+		tk.MustExec("insert into t_corrupt values (?, ?)", i, fmt.Sprintf("[%d, %d]", i, i+100))
+	}
+	tk.MustExec("admin check table t_corrupt")
+
+	sctx := mock.NewContext()
+	sctx.Store = store
+	tctx := sctx.GetTableCtx()
+	is := domain.InfoSchema()
+	tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_corrupt"))
+	require.NoError(t, err)
+	tblInfo := tbl.Meta()
+	cpIdx := tblInfo.Indices[0].Clone()
+	cpIdx.MVIndex = false
+	indexOpr, err := tables.NewIndex(tblInfo.ID, tblInfo, cpIdx)
+	require.NoError(t, err)
+
+	// 6a. Extra index entry on an existing handle.
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	_, err = indexOpr.Create(tctx, txn, types.MakeDatums(int64(999)), kv.IntHandle(5), nil)
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(context.Background()))
+	err = tk.ExecToErr("admin check table t_corrupt")
+	require.Error(t, err)
+	require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err), err)
+	require.Contains(t, err.Error(), "handle: 5")
+
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	require.NoError(t, indexOpr.Delete(tctx, txn, types.MakeDatums(int64(999)), kv.IntHandle(5)))
+	require.NoError(t, txn.Commit(context.Background()))
+	tk.MustExec("admin check table t_corrupt")
+
+	// 6b. Missing index entry on an existing handle.
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	require.NoError(t, indexOpr.Delete(tctx, txn, types.MakeDatums(int64(12)), kv.IntHandle(12)))
+	require.NoError(t, txn.Commit(context.Background()))
+	err = tk.ExecToErr("admin check table t_corrupt")
+	require.Error(t, err)
+	require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err), err)
+	require.Contains(t, err.Error(), "handle: 12")
+
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	_, err = indexOpr.Create(tctx, txn, types.MakeDatums(int64(12)), kv.IntHandle(12), nil)
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(context.Background()))
+	tk.MustExec("admin check table t_corrupt")
+
+	// 6c. Orphan index entry for a non-existent handle.
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	_, err = indexOpr.Create(tctx, txn, types.MakeDatums(int64(777)), kv.IntHandle(777), nil)
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(context.Background()))
+	err = tk.ExecToErr("admin check index t_corrupt idx")
+	require.Error(t, err)
+	require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err), err)
+	require.Contains(t, err.Error(), "handle: 777")
+
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	require.NoError(t, indexOpr.Delete(tctx, txn, types.MakeDatums(int64(777)), kv.IntHandle(777)))
+	require.NoError(t, txn.Commit(context.Background()))
+	tk.MustExec("admin check table t_corrupt")
+
+	// 6d. Corruption in a specific partition of a partitioned table.
+	partTbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_part"))
+	require.NoError(t, err)
+	partTblInfo := partTbl.Meta()
+	partIdxInfo := partTblInfo.Indices[0].Clone()
+	partIdxInfo.MVIndex = false
+	pid := partTblInfo.GetPartitionInfo().Definitions[1].ID
+	partIdxOpr, err := tables.NewIndex(pid, partTblInfo, partIdxInfo)
+	require.NoError(t, err)
+
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	require.NoError(t, partIdxOpr.Delete(tctx, txn, types.MakeDatums(int64(1)), kv.IntHandle(1)))
+	require.NoError(t, txn.Commit(context.Background()))
+	err = tk.ExecToErr("admin check table t_part")
+	require.Error(t, err)
+	require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err), err)
+	require.Contains(t, err.Error(), "handle: 1")
+
+	// 7. Partial MV-index corruption detection (extra entry for row failing WHERE condition).
+	tk.MustExec("create table t_partial_mv (pk int primary key, a json, flag int, index idx((cast(a as signed array))) where flag = 1)")
+	tk.MustExec("insert into t_partial_mv values (1, '[1, 2]', 1), (2, '[3, 4]', 0), (3, '[5]', null)")
+	tk.MustExec("admin check table t_partial_mv")
+
+	partialTbl, err := domain.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_partial_mv"))
+	require.NoError(t, err)
+	partialTblInfo := partialTbl.Meta()
+	partialIdxInfo := partialTblInfo.Indices[0].Clone()
+	partialIdxInfo.MVIndex = false
+	partialIdxOpr, err := tables.NewIndex(partialTblInfo.ID, partialTblInfo, partialIdxInfo)
+	require.NoError(t, err)
+
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	_, err = partialIdxOpr.Create(tctx, txn, types.MakeDatums(int64(3)), kv.IntHandle(2), nil)
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(context.Background()))
+	err = tk.ExecToErr("admin check table t_partial_mv")
+	require.Error(t, err)
+	require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err), err)
+	require.Contains(t, err.Error(), "handle: 2")
+
+	// 8. Regression: swapped MV-index values between two rows must not cancel out in XOR.
+	tk.MustExec("create table t_swap (pk int primary key, a json, index idx((cast(a as signed array))))")
+	tk.MustExec("insert into t_swap values (1, '[1]'), (2, '[2]')")
+	tk.MustExec("admin check table t_swap")
+
+	swapTbl, err := domain.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_swap"))
+	require.NoError(t, err)
+	swapTblInfo := swapTbl.Meta()
+	swapIdxInfo := swapTblInfo.Indices[0].Clone()
+	swapIdxInfo.MVIndex = false
+	swapIdxOpr, err := tables.NewIndex(swapTblInfo.ID, swapTblInfo, swapIdxInfo)
+	require.NoError(t, err)
+
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	require.NoError(t, swapIdxOpr.Delete(tctx, txn, types.MakeDatums(int64(1)), kv.IntHandle(1)))
+	require.NoError(t, swapIdxOpr.Delete(tctx, txn, types.MakeDatums(int64(2)), kv.IntHandle(2)))
+	_, err = swapIdxOpr.Create(tctx, txn, types.MakeDatums(int64(2)), kv.IntHandle(1), nil)
+	require.NoError(t, err)
+	_, err = swapIdxOpr.Create(tctx, txn, types.MakeDatums(int64(1)), kv.IntHandle(2), nil)
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(context.Background()))
+	err = tk.ExecToErr("admin check table t_swap")
+	require.Error(t, err)
+	require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err), err)
+
+	// 9. Regression: single row with > lookupCheckThreshold (100) array elements hitting
+	// bucket refinement overflow boundary must still preserve a valid (offset, mod) filter.
+	executor.CheckTableFastBucketSize.Store(1024)
+	tk.MustExec("create table t_big_array (pk int primary key, a json, index idx((cast(a as signed array))))")
+	var arrBuf strings.Builder
+	arrBuf.WriteByte('[')
+	for i := range 150 {
+		if i > 0 {
+			arrBuf.WriteByte(',')
+		}
+		fmt.Fprintf(&arrBuf, "%d", i)
+	}
+	arrBuf.WriteByte(']')
+	tk.MustExec("insert into t_big_array values (1, ?)", arrBuf.String())
+	tk.MustExec("admin check table t_big_array")
+
+	bigArrTbl, err := domain.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_big_array"))
+	require.NoError(t, err)
+	bigArrTblInfo := bigArrTbl.Meta()
+	bigArrIdxInfo := bigArrTblInfo.Indices[0].Clone()
+	bigArrIdxInfo.MVIndex = false
+	bigArrIdxOpr, err := tables.NewIndex(bigArrTblInfo.ID, bigArrTblInfo, bigArrIdxInfo)
+	require.NoError(t, err)
+
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	require.NoError(t, bigArrIdxOpr.Delete(tctx, txn, types.MakeDatums(int64(5)), kv.IntHandle(1)))
+	require.NoError(t, txn.Commit(context.Background()))
+	err = tk.ExecToErr("admin check table t_big_array")
+	require.Error(t, err)
+	require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err), err)
+	require.Contains(t, err.Error(), "handle: 1")
+
+	// 10. Regression: composite MV-index containing a STORED generated column must not panic.
+	tk.MustExec("create table t_stored_gen (pk int primary key, g int as (pk + 1) stored, a json, index idx(g, (cast(a as signed array))))")
+	tk.MustExec("insert into t_stored_gen (pk, a) values (1, '[1, 2]'), (2, '[]'), (3, null)")
+	tk.MustExec("admin check table t_stored_gen")
+
+	// 11. Regression: chained virtual generated columns (g1 -> g2) referenced by composite MV-index.
+	tk.MustExec("create table t_chained_vgen (pk int primary key, g1 int as (pk + 1) virtual, g2 int as (g1 + 1) virtual, a json, index idx(g2, (cast(a as signed array))))")
+	tk.MustExec("insert into t_chained_vgen (pk, a) values (1, '[10, 20]'), (2, '[]'), (3, null)")
+	tk.MustExec("admin check table t_chained_vgen")
+
+	// 12. Regression: virtual generated column whose expression type differs from declared column type (INT -> VARCHAR).
+	tk.MustExec("create table t_typed_vgen (pk int primary key, g varchar(10) as (pk) virtual, a json, index idx(g, (cast(a as signed array))))")
+	tk.MustExec("insert into t_typed_vgen (pk, a) values (1, '[1, 2]'), (42, '[3]'), (100, null)")
+	tk.MustExec("admin check table t_typed_vgen")
+
+	// 13. Regression: virtual generated column depending on div_precision_increment (3 / 2 = 1.5 -> rounds to 2).
+	tk.MustExec("create table t_div_vgen (pk int primary key, j json, g int as (pk / 2) virtual, index idx(g, (cast(j as signed array))))")
+	tk.MustExec("insert into t_div_vgen (pk, j) values (3, '[1]'), (5, '[2, 3]')")
+	tk.MustExec("admin check table t_div_vgen")
+
+	// 14. Regression: non-UTC session time_zone with TIMESTAMP column in composite MV-index.
+	tk.MustExec("set time_zone = '+08:00'")
+	defer tk.MustExec("set time_zone = DEFAULT")
+	tk.MustExec("create table t_tz_mv (pk int primary key, ts timestamp, j json, index idx(ts, (cast(j as signed array))))")
+	tk.MustExec("insert into t_tz_mv values (1, '2025-01-01 08:00:00', '[1, 2]'), (2, '2025-06-15 23:30:00', '[3]')")
+	tk.MustExec("admin check table t_tz_mv")
+
+	// 15. Regression: table scan column projection skips unused leading BLOB and unrelated virtual columns.
+	tk.MustExec("create table t_proj (unused_blob blob, unused_vgen int as (pk + 100) virtual, pk int primary key, j json, index idx((cast(j as signed array))))")
+	tk.MustExec("insert into t_proj (unused_blob, pk, j) values (repeat('x', 1024), 1, '[1, 2]'), (repeat('y', 1024), 2, '[]'), (null, 3, null)")
+	tk.MustExec("admin check table t_proj")
 }
 
 func TestAdminCheckPartitionTableFailed(t *testing.T) {

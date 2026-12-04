@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -29,9 +30,11 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool"
 	poolutil "github.com/pingcap/tidb/pkg/resourcemanager/util"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
@@ -344,9 +347,15 @@ type fastCheckSysSessionVarsBackup struct {
 	executorConcurrency          int
 	maxExecutionTime             uint64
 	tikvClientReadTimeout        uint64
+	divPrecisionIncrement        int
+	timeZone                     *time.Location
+	sqlMode                      mysql.SQLMode
+	defaultWeekFormat            string
+	hasDefaultWeekFormat         bool
 }
 
 func backupFastCheckSysSessionVars(sv *variable.SessionVars) fastCheckSysSessionVarsBackup {
+	weekFmt, hasWeekFmt := sv.GetSystemVar(vardef.DefaultWeekFormat)
 	return fastCheckSysSessionVarsBackup{
 		optimizerUseInvisibleIndexes: sv.OptimizerUseInvisibleIndexes,
 		memQuotaQuery:                sv.MemQuotaQuery,
@@ -354,6 +363,11 @@ func backupFastCheckSysSessionVars(sv *variable.SessionVars) fastCheckSysSession
 		executorConcurrency:          sv.ExecutorConcurrency,
 		maxExecutionTime:             sv.MaxExecutionTime,
 		tikvClientReadTimeout:        sv.TiKVClientReadTimeout,
+		divPrecisionIncrement:        sv.DivPrecisionIncrement,
+		timeZone:                     sv.TimeZone,
+		sqlMode:                      sv.SQLMode,
+		defaultWeekFormat:            weekFmt,
+		hasDefaultWeekFormat:         hasWeekFmt,
 	}
 }
 
@@ -367,6 +381,14 @@ func (b fastCheckSysSessionVarsBackup) restoreTo(sv *variable.SessionVars) {
 	sv.ExecutorConcurrency = b.executorConcurrency
 	sv.MaxExecutionTime = b.maxExecutionTime
 	sv.TiKVClientReadTimeout = b.tikvClientReadTimeout
+	sv.DivPrecisionIncrement = b.divPrecisionIncrement
+	sv.TimeZone = b.timeZone
+	sv.SQLMode = b.sqlMode
+	if b.hasDefaultWeekFormat {
+		_ = sv.SetSystemVarWithoutValidation(vardef.DefaultWeekFormat, b.defaultWeekFormat)
+	} else {
+		_ = sv.SetSystemVarWithoutValidation(vardef.DefaultWeekFormat, vardef.DefDefaultWeekFormat)
+	}
 }
 
 func applyFastCheckSysSessionVars(sysVars, userVars *variable.SessionVars) {
@@ -379,17 +401,24 @@ func applyFastCheckSysSessionVars(sysVars, userVars *variable.SessionVars) {
 	sysVars.ExecutorConcurrency = userVars.ExecutorConcurrency
 	sysVars.MaxExecutionTime = userVars.MaxExecutionTime
 	sysVars.TiKVClientReadTimeout = userVars.TiKVClientReadTimeout
+	sysVars.DivPrecisionIncrement = userVars.DivPrecisionIncrement
+	sysVars.TimeZone = userVars.TimeZone
+	sysVars.SQLMode = userVars.SQLMode
+	if weekFmt, ok := userVars.GetSystemVar(vardef.DefaultWeekFormat); ok {
+		_ = sysVars.SetSystemVarWithoutValidation(vardef.DefaultWeekFormat, weekFmt)
+	}
 }
 
-func (w *checkIndexWorker) initSessCtx(se sessionctx.Context) (restore func()) {
+func (w *checkIndexWorker) initSessCtx(se sessionctx.Context) (restore func(), err error) {
 	sessVars := se.GetSessionVars()
 	backup := backupFastCheckSysSessionVars(sessVars)
 	applyFastCheckSysSessionVars(sessVars, w.sctx.GetSessionVars())
 	snapshot := w.e.Ctx().GetSessionVars().SnapshotTS
 	if snapshot != 0 {
-		_, err := se.GetSQLExecutor().ExecuteInternal(w.e.contextCtx, fmt.Sprintf("set session tidb_snapshot = %d", snapshot))
-		if err != nil {
+		if _, err = se.GetSQLExecutor().ExecuteInternal(w.e.contextCtx, fmt.Sprintf("set session tidb_snapshot = %d", snapshot)); err != nil {
 			logutil.BgLogger().Error("fail to set tidb_snapshot", zap.Error(err), zap.Uint64("snapshot ts", snapshot))
+			backup.restoreTo(sessVars)
+			return nil, err
 		}
 	}
 
@@ -401,7 +430,7 @@ func (w *checkIndexWorker) initSessCtx(se sessionctx.Context) (restore func()) {
 				logutil.BgLogger().Error("fail to set tidb_snapshot to 0", zap.Error(err))
 			}
 		}
-	}
+	}, nil
 }
 
 func queryToRow(ctx context.Context, se sessionctx.Context, sql string) ([]chunk.Row, error) {
@@ -485,7 +514,11 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 	if err != nil {
 		return err
 	}
-	restoreCtx := w.initSessCtx(se)
+	restoreCtx, err := w.initSessCtx(se)
+	if err != nil {
+		w.e.BaseExecutor.ReleaseSysSession(ctx, se)
+		return err
+	}
 	defer func() {
 		restoreCtx()
 		w.e.BaseExecutor.ReleaseSysSession(ctx, se)
@@ -494,6 +527,10 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 	failpoint.InjectCall("fastCheckTableAfterInitSessCtx", se.GetSessionVars(), &fpErr)
 	if fpErr != nil {
 		return fpErr
+	}
+
+	if idxInfo.MVIndex {
+		return w.checkMVIndex(ctx, se, idxInfo)
 	}
 
 	tblMeta := w.table.Meta()
