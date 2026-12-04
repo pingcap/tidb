@@ -100,6 +100,8 @@ pub trait OptimizeContext:
     fn no_index_merge_hint(&self) -> bool;
     /// Go `StmtCtx.InExplainStmt`.
     fn in_explain_stmt(&self) -> bool;
+    /// Go `StmtCtx.InExplainAnalyzeStmt`.
+    fn in_explain_analyze_stmt(&self) -> bool;
     /// Go `SessionVars.RangeMaxSize`.
     fn range_max_size(&self) -> i64;
     /// Go `SessionVars.RangeMaxCount`.
@@ -608,6 +610,7 @@ pub fn physical_optimize<C: OptimizeContext>(
     .with_paging(optimizer_cost_env.session.enable_paging)
     .with_hash_join_concurrency(optimizer_cost_env.session.hash_join_concurrency.max(1.0) as usize)
     .with_in_restricted_sql(ctx.in_restricted_sql())
+    .with_plain_explain(ctx.in_explain_stmt() && !ctx.in_explain_analyze_stmt())
     .with_use_hash_join_v2(optimizer_cost_env.session.use_hash_join_v2)
     .with_disable_hash_join(!ctx.enable_hash_join())
     .with_apply_cache_capacity(ctx.apply_cache_capacity())

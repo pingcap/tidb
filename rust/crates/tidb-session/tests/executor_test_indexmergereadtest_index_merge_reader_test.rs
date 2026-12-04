@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! Go `pkg/executor/test/indexmergereadtest/index_merge_reader_test.go`
-//! (`TestIndexMergeLimitNotPushedOnPartialSideButKeepOrder`, the failpoint
+//! (`TestIndexMergeLimitNotPushedOnPartialSideButKeepOrder`,
+//! `TestMVIndexMergePlanTree`, the failpoint
 //! tests `TestIntersectionWorkerPanic`, `TestIndexMergeProcessWorkerHang`,
 //! `TestIndexMergePanic`, `TestIndexMergeError`,
 //! `TestIndexMergeCoprGoroutinesLeak`), on the mock store through the
@@ -84,6 +85,31 @@ fn test_index_merge_limit_not_pushed_on_partial_side_but_keep_order() {
         let normal_result = tk.must_query(&query_with_normal_index).sort();
         tk.must_query(&query_with_index_merge).sort().check_result(&normal_result);
     }
+}
+
+/// Go `TestMVIndexMergePlanTree` (Go 44174cf4745): a covering MV index makes
+/// an index-only IndexMerge, whose plain EXPLAIN shows no probe side; a
+/// column outside the index keeps the TableRowIDScan probe.
+#[test]
+fn test_mv_index_merge_plan_tree() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("set @@tidb_enable_index_merge=1");
+    tk.must_exec("drop table if exists t_mv_idx_only");
+    tk.must_exec("create table t_mv_idx_only (a int, b int, j json, index idx((cast(j as signed array)), a))");
+
+    tk.must_query("explain format='plan_tree' select /*+ use_index_merge(t_mv_idx_only, idx) */ a from t_mv_idx_only where 1 member of (j)").check([
+        "Projection root  test.t_mv_idx_only.a",
+        "└─IndexMerge root  type: union",
+        "  └─IndexRangeScan(Build) cop[tikv] table:t_mv_idx_only, index:idx(cast(`j` as signed array), a) range:[1,1], keep order:false, stats:pseudo",
+    ]);
+
+    tk.must_query("explain format='plan_tree' select /*+ use_index_merge(t_mv_idx_only, idx) */ b from t_mv_idx_only where 1 member of (j)").check([
+        "Projection root  test.t_mv_idx_only.b",
+        "└─IndexMerge root  type: union",
+        "  ├─IndexRangeScan(Build) cop[tikv] table:t_mv_idx_only, index:idx(cast(`j` as signed array), a) range:[1,1], keep order:false, stats:pseudo",
+        "  └─TableRowIDScan(Probe) cop[tikv] table:t_mv_idx_only keep order:false, stats:pseudo",
+    ]);
 }
 
 fn query_to_err(tk: &mut TestKit, sql: &str) -> String {

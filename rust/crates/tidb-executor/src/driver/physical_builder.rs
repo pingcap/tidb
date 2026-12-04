@@ -6389,6 +6389,17 @@ fn build_with_state(
                 ti.use_index_merge = true;
                 ti.use_table_lookup = true;
             }
+            if reader.table_plan.is_none() {
+                // Go 44174cf4745: an index-only merge has no table plan. A
+                // plain EXPLAIN never runs its target, so Go builds nothing
+                // (a nil executor) and displays the plan; anything else fails.
+                if ctx.in_explain_stmt() && !ctx.in_explain_analyze_stmt() {
+                    return Ok(Box::new(TableDualExec::new(meta(ctx, plan, plan_schema(plan)?), 0)));
+                }
+                return Err(DriverError::unsupported(
+                    "IndexMerge executor requires a table scan under IndexMerge",
+                ));
+            }
             get_snapshot_ts(ctx)?;
             let executor = build_index_merge_reader(plan, reader, catalog, ctx, state)?;
             ctx.mark_physical_table_reader();

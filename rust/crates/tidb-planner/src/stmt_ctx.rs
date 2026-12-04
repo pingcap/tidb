@@ -220,6 +220,9 @@ impl crate::optimizer::OptimizeContext for StmtContext {
     fn in_explain_stmt(&self) -> bool {
         StmtContext::in_explain_stmt(self)
     }
+    fn in_explain_analyze_stmt(&self) -> bool {
+        StmtContext::in_explain_analyze_stmt(self)
+    }
     fn range_max_size(&self) -> i64 {
         StmtContext::range_max_size(self)
     }

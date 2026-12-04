@@ -156,6 +156,9 @@ pub struct DispatchContext<'a> {
     pub hash_join_concurrency: usize,
     /// Go `SessionVars.InRestrictedSQL`, which the test failpoints skip.
     pub in_restricted_sql: bool,
+    /// Go `StmtCtx.InExplainStmt && !StmtCtx.InExplainAnalyzeStmt`: a plain
+    /// EXPLAIN, which never executes the plan it builds.
+    pub in_plain_explain: bool,
     /// Resolved session settings for the shuffle rewrite.
     pub shuffle_options: crate::shuffle_optimize::ShuffleOptions,
     /// Go `SessionVars.RiskGroupNDVSkewRatio` for cardinality estimates.
@@ -291,6 +294,7 @@ impl<'a> DispatchContext<'a> {
             // Go `vardef.DefOptLimitPushDownThreshold`.
             limit_push_down_threshold: 5_000,
             enable_paging: true,
+            in_plain_explain: false,
             hash_join_concurrency: 5,
             in_restricted_sql: false,
             shuffle_options: Default::default(),
@@ -538,6 +542,14 @@ impl<'a> DispatchContext<'a> {
     #[must_use]
     pub const fn with_limit_push_down_threshold(mut self, threshold: u64) -> Self {
         self.limit_push_down_threshold = threshold;
+        self
+    }
+
+    /// The same context in a plain EXPLAIN (Go `StmtCtx.InExplainStmt &&
+    /// !InExplainAnalyzeStmt`).
+    #[must_use]
+    pub const fn with_plain_explain(mut self, in_plain_explain: bool) -> Self {
+        self.in_plain_explain = in_plain_explain;
         self
     }
 

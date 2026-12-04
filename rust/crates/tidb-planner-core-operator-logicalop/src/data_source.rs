@@ -1502,7 +1502,8 @@ pub fn index_path_is_single_scan(
     (0..ds.columns.len()).all(|position| index_covers_column(ds, source_index, position, false))
 }
 
-fn index_covers_expression_column(
+/// Go `isIndexCoveringColumns` for one column of the data source's schema.
+pub fn index_covers_expression_column(
     ds: &crate::DataSource,
     index: &tidb_model::GoShared<tidb_model::IndexInfo>,
     column: &tidb_expr::column::Column,
