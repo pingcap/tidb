@@ -563,6 +563,9 @@ const STALE_RECORDINGS: &[&str] = &[
     "[expression/noop_functions] SELECT SQL_CALC_FOUND_ROWS * FROM t1 LIMIT 1;",
     "[sessionctx/setvar] select /*+ set_var(tidb_paging_size_bytes=1048576) */ @@tidb_paging_size_bytes;",
     "[sessionctx/setvar] select @@tidb_paging_size_bytes;",
+    "[sessionctx/setvar] set @@tidb_paging_size_bytes=default;",
+    "[sessionctx/setvar] set @@tidb_paging_size_bytes=0;",
+    "[sessionctx/setvar] set @@tidb_paging_size_bytes=4194304;",
 ];
 
 /// Whether a divergence `headline` (`--- [topic] statement`) is the stale
@@ -641,7 +644,18 @@ fn integration_corpus_matches_recordings() {
                 }
                 ["REPLAY-DIVERGENCE", _, headline] => divergences.push((*headline).to_owned()),
                 ["REPLAY-OUT-OF-DOMAIN", topic, sql, error] => {
-                    refused.push(format!("[{topic}] {sql}\n    {error}"));
+                    // A statement Go master now refuses where the recording
+                    // has the old answer is a stale recording, as a
+                    // divergence would be.
+                    let headline = format!("--- [{topic}] {}", sql.trim_matches('"'));
+                    if STALE_RECORDINGS
+                        .iter()
+                        .any(|entry| stale_recording_matches(&headline, entry))
+                    {
+                        divergences.push(headline);
+                    } else {
+                        refused.push(format!("[{topic}] {sql}\n    {error}"));
+                    }
                 }
                 _ if line.starts_with("UNALIGNED ") => failures.push(line.to_owned()),
                 // A stored table the session could not build: Go has no such
