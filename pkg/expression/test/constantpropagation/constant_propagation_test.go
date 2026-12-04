@@ -96,7 +96,7 @@ func TestBinaryColumnConstantPropagation(t *testing.T) {
 	tk.MustExec("insert into t2 values ('A'), ('a')")
 	tk.MustQuery("select * from t1, t2 where t1.a = t2.a and t1.a = 'a'").Check(testkit.Rows("a a"))
 	tk.MustQuery("select * from t1 left join t2 on t1.a = t2.a where t1.a = 'a'").Check(testkit.Rows("a a"))
-	tk.MustQuery("select * from t2 left join t1 on t1.a = t2.a and t1.a = 'a' order by t2.a").Check(testkit.Rows("A <nil>", "a a"))
+	tk.MustQuery("select * from t2 left join t1 on t1.a = t2.a and t1.a = 'a'").Sort().Check(testkit.Rows("A <nil>", "a a"))
 
 	// Comparisons that are not byte-wise must not propagate: an explicit COLLATE pads spaces, and a numeric
 	// comparison matches '01' = 1.
