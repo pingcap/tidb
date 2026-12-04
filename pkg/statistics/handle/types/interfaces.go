@@ -37,7 +37,7 @@ type ColStatsTimeInfo struct {
 // PredicateColumnsGetter gives the predicate columns of a table.
 type PredicateColumnsGetter interface {
 	// GetPredicateColumns returns IDs of predicate columns, which are the columns whose stats are used(needed) when generating query plans.
-	GetPredicateColumns(tableID int64) ([]int64, error)
+	GetPredicateColumns(tblInfo *model.TableInfo) ([]int64, error)
 }
 
 // PriorityQueueSnapshot is the snapshot of the stats priority queue.
@@ -219,6 +219,16 @@ type PhysicalTableStatsGetter interface {
 	// GetPhysicalTableStats retrieves the statistics for a physical table from cache or creates a pseudo statistics table.
 	// physicalTableID can be a table ID or partition ID.
 	GetPhysicalTableStats(physicalTableID int64, tblInfo *model.TableInfo) *statistics.Table
+}
+
+// PhysicalIDsOfTable are the table ID or partition IDs of one table.
+type PhysicalIDsOfTable []int64
+
+// AnalyzeVersionChecker checks the analyze version of the stats that an ANALYZE replaces.
+type AnalyzeVersionChecker interface {
+	// AnalyzeVersionMatches reports whether the stats of each ID in physicalIDs are missing, pseudo,
+	// unanalyzed, or of requestedVersion.
+	AnalyzeVersionMatches(physicalIDs PhysicalIDsOfTable, requestedVersion int) (bool, error)
 }
 
 // NonPseudoPhysicalTableStatsGetter gives the cached statistics of a table or partition.

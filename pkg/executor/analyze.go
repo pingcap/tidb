@@ -34,6 +34,7 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core"
@@ -42,7 +43,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/statistics"
-	statshandle "github.com/pingcap/tidb/pkg/statistics/handle"
+	"github.com/pingcap/tidb/pkg/statistics/handle/analyze"
 	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
 	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
 	handleutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
@@ -71,6 +72,9 @@ type AnalyzeExec struct {
 	gp         *gp.Pool
 	// errExitCh is used to notice the worker that the whole analyze task is finished when to meet error.
 	errExitCh chan struct{}
+	// sampledNDVThreshold is tidb_analyze_sampled_ndv_threshold of the session
+	// keyspace, read one time, so that all tasks of the statement use one value.
+	sampledNDVThreshold int64
 }
 
 var (
@@ -105,35 +109,34 @@ func runningUnderGoTest() bool {
 // tasks will capture base count / modify_count from mysql.stats_meta. Without this, a stale
 // pre-analyze delta can be applied later and double count rows or modifications.
 func flushStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, plan *core.Analyze) error {
-	flushObjects := collectStatsDeltaFlushObjectsForAnalyze(plan)
-	if len(flushObjects) == 0 {
+	if sctx.GetPlanCtx().IsCrossKS() {
+		// The broadcast goes to the TiDB servers of the keyspace of this TiDB, not of the session.
+		// Whoever asks a node of another keyspace to analyze must first flush in the table's keyspace.
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	return flushStatsDelta(ctx, sctx, collectStatsDeltaFlushObjectsForAnalyze(plan), func() []int64 {
+		return collectAnalyzeStatsDeltaTargetIDsForTest(plan)
+	})
+}
 
-	// HACK: test binaries have no real RPC peer to broadcast to; dump locally instead.
-	if runningUnderGoTest() {
-		flushedLocally, err := flushAnalyzeStatsDeltaForTest(ctx, sctx, plan)
-		if err != nil {
-			return err
+// FlushTableStatsDeltaForAnalyze flushes the pending stats deltas of the table and its partitions on
+// the TiDB servers of the session's keyspace, the same way ANALYZE does before it builds its tasks.
+// It is for a node that asks a node of another keyspace to analyze the table.
+func FlushTableStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, dbName ast.CIStr, tblInfo *model.TableInfo) error {
+	flushObjects := []*ast.StatsObject{{
+		StatsObjectScope: ast.StatsObjectScopeTable,
+		DBName:           dbName,
+		TableName:        tblInfo.Name,
+	}}
+	return flushStatsDelta(ctx, sctx, flushObjects, func() []int64 {
+		ids := []int64{tblInfo.ID}
+		if pi := tblInfo.GetPartitionInfo(); pi != nil {
+			for _, def := range pi.Definitions {
+				ids = append(ids, def.ID)
+			}
 		}
-		if flushedLocally {
-			return nil
-		}
-	}
-
-	stmt := &ast.FlushStmt{
-		Tp:           ast.FlushStatsDelta,
-		IsCluster:    true,
-		FlushObjects: flushObjects,
-	}
-	sql, err := restoreFlushStatsDeltaSQL(stmt)
-	if err != nil {
-		return err
-	}
-	return tryBroadcast(ctx, sctx, sql)
+		return ids
+	})
 }
 
 // tryBroadcast runs FLUSH STATS_DELTA ... CLUSTER to flush every TiDB's pending
@@ -204,7 +207,7 @@ func collectStatsDeltaFlushObjectsForAnalyze(plan *core.Analyze) []*ast.StatsObj
 	return flushObjects
 }
 
-func flushAnalyzeStatsDeltaForTest(ctx context.Context, sctx sessionctx.Context, plan *core.Analyze) (bool, error) {
+func flushAnalyzeStatsDeltaForTest(ctx context.Context, sctx sessionctx.Context, targetIDs func() []int64) (bool, error) {
 	canBroadcast, err := canBroadcastAnalyzeStatsDeltaForTest(ctx)
 	if err != nil {
 		return false, err
@@ -214,11 +217,11 @@ func flushAnalyzeStatsDeltaForTest(ctx context.Context, sctx sessionctx.Context,
 	if canBroadcast {
 		return false, nil
 	}
-	targetIDs := collectAnalyzeStatsDeltaTargetIDsForTest(plan)
-	if len(targetIDs) == 0 {
+	ids := targetIDs()
+	if len(ids) == 0 {
 		return false, nil
 	}
-	return true, domain.GetDomain(sctx).StatsHandle().Usage().DumpStatsDeltaToKV(true, targetIDs...)
+	return true, domain.GetDomain(sctx).StatsHandle().Usage().DumpStatsDeltaToKV(true, ids...)
 }
 
 func canBroadcastAnalyzeStatsDeltaForTest(ctx context.Context) (bool, error) {
@@ -320,7 +323,7 @@ func (e *AnalyzeExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 		return err
 	}
 	warnLockedTableMsg(sessionVars, needAnalyzeTableCnt, skippedTables)
-	warnUnusedNDVRate(sessionVars, tasks)
+	warnUnusedNDVRate(sessionVars, tasks, e.sampledNDVThreshold)
 
 	if len(tasks) == 0 {
 		return nil
@@ -478,7 +481,7 @@ func (e *AnalyzeExec) waitFinish(ctx context.Context, g *errgroup.Group, results
 }
 
 // filterAndCollectTasks filters the tasks that are not locked and collects the table IDs.
-func filterAndCollectTasks(tasks []*analyzeTask, statsHandle *statshandle.AnalyzeHandle, is infoschema.InfoSchema) ([]*analyzeTask, uint, []string, error) {
+func filterAndCollectTasks(tasks []*analyzeTask, statsHandle *analyze.Handle, is infoschema.InfoSchema) ([]*analyzeTask, uint, []string, error) {
 	var (
 		filteredTasks       []*analyzeTask
 		skippedTables       []string
@@ -542,7 +545,7 @@ func filterAndCollectTasks(tasks []*analyzeTask, statsHandle *statshandle.Analyz
 }
 
 // getLockedTableAndPartitionIDs queries the locked tables and partitions.
-func getLockedTableAndPartitionIDs(statsHandle *statshandle.AnalyzeHandle, tasks []*analyzeTask) (map[int64]struct{}, error) {
+func getLockedTableAndPartitionIDs(statsHandle *analyze.Handle, tasks []*analyzeTask) (map[int64]struct{}, error) {
 	tidAndPids := make([]int64, 0, len(tasks))
 	// Check the locked tables in one transaction.
 	// We need to check all tables and its partitions.
@@ -576,10 +579,9 @@ func warnLockedTableMsg(sessionVars *variable.SessionVars, needAnalyzeTableCnt u
 
 // warnUnusedNDVRate warns when the tables and partitions to analyze ask for an
 // NDVRATE below 1, in the statement or in saved options, but none samples rows
-// because none has more than tidb_analyze_sampled_ndv_threshold rows.
-func warnUnusedNDVRate(sessionVars *variable.SessionVars, tasks []*analyzeTask) {
+// because none has more than threshold rows.
+func warnUnusedNDVRate(sessionVars *variable.SessionVars, tasks []*analyzeTask, threshold int64) {
 	// Zero turns sampled NDV off, so skip the warning.
-	threshold := vardef.AnalyzeSampledNDVThreshold.Load()
 	if threshold == 0 {
 		return
 	}
@@ -640,8 +642,12 @@ func writeSavedAnalyzeOption(sql *strings.Builder, rawOpts map[ast.AnalyzeOption
 }
 
 func (e *AnalyzeExec) saveAnalyzeOptions() error {
-	if !vardef.PersistAnalyzeOptions.Load() || len(e.OptionsMap) == 0 {
+	if len(e.OptionsMap) == 0 {
 		return nil
+	}
+	persist, err := core.PersistAnalyzeOptions(e.Ctx().GetPlanCtx())
+	if err != nil || !persist {
+		return err
 	}
 	// only to save table options if dynamic prune mode
 	dynamicPrune := variable.PartitionPruneMode(e.Ctx().GetSessionVars().PartitionPruneMode.Load()) == variable.Dynamic
@@ -688,7 +694,7 @@ func (e *AnalyzeExec) saveAnalyzeOptions() error {
 	}
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
 	exec := e.Ctx().GetRestrictedSQLExecutor()
-	_, _, err := exec.ExecRestrictedSQL(ctx, nil, sql.String())
+	_, _, err = exec.ExecRestrictedSQL(ctx, nil, sql.String())
 	if err != nil {
 		return err
 	}
@@ -807,6 +813,9 @@ func (e *AnalyzeExec) handleResultsErrorWithConcurrency(
 	for panicCnt < buildStatsConcurrency {
 		if err := e.Ctx().GetSessionVars().SQLKiller.HandleSignal(); err != nil {
 			close(saveResultsCh)
+			// The save workers end the jobs of the results they hold. Wait for them: on a DXF
+			// service node, the sessions they use close when the statement ends.
+			wg.Wait()
 			return err
 		}
 		results, ok := <-resultsCh
@@ -890,7 +899,7 @@ func analyzeWorkerExitErr(ctx context.Context, errExitCh <-chan struct{}) error 
 
 // trySendAnalyzeResult may drop and destroy result when the statement is already
 // aborting, so callers should not reuse result after calling it.
-func (e *AnalyzeExec) trySendAnalyzeResult(ctx context.Context, statsHandle *statshandle.AnalyzeHandle, resultsCh chan<- *statistics.AnalyzeResults, result *statistics.AnalyzeResults) {
+func (e *AnalyzeExec) trySendAnalyzeResult(ctx context.Context, statsHandle *analyze.Handle, resultsCh chan<- *statistics.AnalyzeResults, result *statistics.AnalyzeResults) {
 	select {
 	case resultsCh <- result:
 		failpoint.InjectCall("analyzeResultSent")
@@ -992,7 +1001,7 @@ func AddNewAnalyzeJob(ctx sessionctx.Context, job *statistics.AnalyzeJob) {
 	}
 }
 
-func finishJobWithLog(statsHandle *statshandle.AnalyzeHandle, job *statistics.AnalyzeJob, analyzeErr error) {
+func finishJobWithLog(statsHandle *analyze.Handle, job *statistics.AnalyzeJob, analyzeErr error) {
 	statsHandle.FinishAnalyzeJob(job, analyzeErr, statistics.TableAnalysisJob)
 	if job != nil {
 		var state string
@@ -1042,4 +1051,37 @@ func handleGlobalStats(needGlobalStats bool, globalStatsMap globalStatsMap, resu
 			}
 		}
 	}
+}
+
+// flushStatsDelta flushes the pending stats deltas of flushObjects on the TiDB servers. In a test
+// binary that cannot broadcast, it dumps the deltas of the IDs from targetIDs locally instead.
+func flushStatsDelta(ctx context.Context, sctx sessionctx.Context, flushObjects []*ast.StatsObject, targetIDs func() []int64) error {
+	if len(flushObjects) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// HACK: test binaries have no real RPC peer to broadcast to; dump locally instead.
+	if runningUnderGoTest() {
+		flushedLocally, err := flushAnalyzeStatsDeltaForTest(ctx, sctx, targetIDs)
+		if err != nil {
+			return err
+		}
+		if flushedLocally {
+			return nil
+		}
+	}
+
+	stmt := &ast.FlushStmt{
+		Tp:           ast.FlushStatsDelta,
+		IsCluster:    true,
+		FlushObjects: flushObjects,
+	}
+	sql, err := restoreFlushStatsDeltaSQL(stmt)
+	if err != nil {
+		return err
+	}
+	return tryBroadcast(ctx, sctx, sql)
 }
