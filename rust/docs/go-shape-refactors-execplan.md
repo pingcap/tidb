@@ -1344,6 +1344,75 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   0.14) are upstream as ngaut/client-rust 9b662cb (lib suite 1825 passed);
   the patch directory is gone and the vendored copy equals upstream.
 
+### E. Statement spine (new, 2026-12-05; after the calc-found-rows port)
+
+Why: the Go files with the most master churn since 2026-07-10 are
+`session.go` (43 commits), `planbuilder.go` (35), `sysvar.go` (32) and
+`tidb_vars.go` (30). Their Rust counterparts carry the thickest copy layers.
+Porting Go's one-field `StmtCtx.IgnoreCalcFoundRows` touched 11 files, and two
+of its bugs came from the split pipeline: a per-statement reset ran after
+preprocess, and DDL dropped the walk's noop warnings.
+Root cause: Rust inverts Go's crate direction (`tidb-sessionctx` depends on
+`tidb-variable`, and `tidb-stmtctx` is a 437-line stub). `StmtContext` is a
+copy-on-write `Arc` (~298 fields, 216 `with_*` setters; Go has 142 fields), so
+per-statement state lives in session-owned cells. Session variables are copied
+through `StatementVarSnapshot` (~130 fields), `StmtSessionVars`,
+`StmtCtxSession` (136 methods) and `PlanBuilder` fields. Go's `ExecuteStmt` →
+`ResetContextOfStmt` → `Compile` → `runStmt` runs as two orchestrators
+(`dispatch.rs` and the cluster node's `run_statement`), three compile
+functions and about 20 entry points.
+Deferred: stable AST node ids. The marker scheme covers Go's pointer-keyed
+maps, and the one painful identity match (the precompiled walk found by deep
+AST equality) disappears with E3.
+
+- [ ] E0 Fence (no behavior change): a census "spine" section with a ratchet
+  (`StmtContextData` fields, `with_*` setters, snapshot fields,
+  `StmtCtxSession` methods, `Session` fields, copied `PlanBuilder` fields,
+  `statement_context*` builders, record-set types); a vardef/sysvar drift
+  check against `tidb_vars.go`/`sysvar.go`; a final replay verdict line.
+- [ ] E1 Record set and builder init:
+  - E1.1 `PendingQuery::collect` drains through the one `next` with one EOF
+    hook, and `collect_with_found_rows` goes.
+  - E1.2 `retain_chunks` keeps publishing nothing. Go's
+    `runPessimisticSelectForUpdate` drains a statement-less `recordSet`, so
+    FOR UPDATE keeps the preceding `FOUND_ROWS()` (verified with
+    gorun-master; test `a_pessimistic_for_update_keeps_the_preceding_found_rows`).
+  - E1.3 `Session::set_found_rows` is the only writer of `last_found_rows`.
+  - E1.4 `planner_bridge.rs` and then `statement_plan.rs` call
+    `PlanBuilder::init_session_vars()`. The second one changes behavior, so
+    check it against gorun-master.
+- [ ] E2 One StmtCtx per statement:
+  - E2.0 Classify every `StmtContextData` and `Session` field as a Go
+    `StatementContext` field, a SessionVars snapshot, an expression-context
+    property, a session handle, `TxnCtx`, or `session`.
+  - E2.1 A fresh `StmtCtxShared` (Go `stmtCtxMu` plus the atomics), created
+    at the `ResetContextOfStmt` boundary (`begin_statement_execution`).
+  - Then move one cell per slice: `ignore_calc_found_rows`, `found_rows`,
+    `read_from_table_cache`, `short_point_get`, `planned_apply`,
+    plan-cache-unqualified, related table ids, affected rows, statement kind,
+    `preserve_found_rows`, `in_set_session_states_stmt` (a Go StmtCtx field).
+    Each slice deletes the session field, the session-state field, the
+    accessor and the manual reset.
+  - Then typed sysvars behind one copy-on-write `Arc`, one family per slice,
+    with a sysbench ladder before and after.
+- [ ] E3 One `ExecuteStmt`/`Compile`:
+  - A `CompiledStmt` (Go `ExecStmt`) carries the walked statement and the
+    preprocess answers; `precompiled`/`take_precompiled_preprocess` go.
+  - One `execute_stmt` in `executeStmtImpl` order; the node's `run_statement`
+    keeps connection-level work only.
+  - The four inlined `GetPlanFromPlanCache` step-3 sites become one call.
+- [ ] E4 `PlanBuilder` reads its statement context instead of copied fields;
+  one `planner.Optimize` entry (about 14 today).
+- [ ] E5 Statement `context.Context` (with R3): the StmtCtx owns a cancel
+  context; `Executor::open/next` take it; port Go's `ctx.Err()` sites and
+  cancel-mid-statement tests.
+- [ ] E6 Testkit parity (R4): streaming `tk.exec` record sets,
+  `ExecWithContext`, `MockSessionManager`, the instance-plan-cache key.
+
+Gates: one revertable commit per slice, with nextest on its crates. Each phase
+ends with the scoped gate and replay; E2 and E3 also run the realtikv
+transaction runners and sysbench. Sharing changes pass the stress rule.
+
 ## Surprises & Discoveries
 
 - Go `pkg/kv` lives in two crates with the dependency inverted: `tidb-kv`
@@ -1375,6 +1444,11 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   admits the first of several queued sets of one key).
 
 ## Decision Log
+
+- 2026-12-05: statement spine (E) next, from a reviewed plan: E0/E1 first
+  (small, measurable), then E2 (the root), E3, E4. Stable AST node ids
+  rejected for now. EXPLAIN ANALYZE's direct drain stays (Go
+  `executeAnalyzeExec` drains too).
 
 - 2026-11-30: package boundaries (B) before the rest of R2. R2b-3 was
   blocked by the inverted `tidb-kv` -> `tidb-txnkv` dependency, R2e needs the
