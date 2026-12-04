@@ -1666,7 +1666,8 @@ impl Session {
         self.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         // Go `ResetContextOfStmt`'s `PreserveFoundRows`, by the statement it
         // compiles (an EXECUTE's prepared statement).
-        self.vars.preserve_found_rows = preserve_found_rows(&stmt);
+        self.stmt_ctx_shared
+            .set_preserve_found_rows(preserve_found_rows(&stmt));
         self.check_sem_stmt(sql, &stmt)?;
         for warning in tidb_planner::optimize::filter_sem_restricted_hints(&mut stmt) {
             self.append_warning(WarningLevel::Warning, 1105, warning);

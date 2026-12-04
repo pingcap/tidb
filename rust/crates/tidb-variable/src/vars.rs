@@ -496,9 +496,6 @@ pub struct SessionVars {
     /// Go `SessionVars.InSetSessionStatesStmt`: the running statement is
     /// `SET SESSION_STATES`, which keeps the previous `ROW_COUNT()`.
     pub in_set_session_states_stmt: bool,
-    /// Go `StmtCtx.PreserveFoundRows`: result consumption does not replace
-    /// the preceding `FOUND_ROWS()` value (plain EXPLAIN, introspective SHOW).
-    pub preserve_found_rows: bool,
     /// The id the last statement allocated, which the OK packet carries and
     /// which is 0 for a statement that allocated nothing.
     /// (Go `SessionVars.StmtCtx.InsertID`.)
@@ -889,7 +886,6 @@ impl Default for SessionVars {
                 .load(std::sync::atomic::Ordering::SeqCst),
             last_insert_id: 0,
             in_set_session_states_stmt: false,
-            preserve_found_rows: false,
             statement_insert_id: 0,
             prev_row_count: 0,
             last_found_rows: 0,

@@ -2222,10 +2222,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // `SQL_CALC_FOUND_ROWS` total), else the rows returned, unless the
         // statement preserves the preceding `FOUND_ROWS()`.
         if let Ok(StatementCompletion::Rows(Some(rows))) = result {
-            let rows = self.stmt_ctx_shared().found_rows().unwrap_or(*rows);
-            let vars = self.session_vars_mut();
-            if !vars.preserve_found_rows {
-                vars.last_found_rows = rows;
+            let shared = self.stmt_ctx_shared();
+            let rows = shared.found_rows().unwrap_or(*rows);
+            if !shared.preserve_found_rows() {
+                self.session_vars_mut().last_found_rows = rows;
             }
         }
         // Go preserves StmtCtx.PrevAffectedRows across SET SESSION_STATES.

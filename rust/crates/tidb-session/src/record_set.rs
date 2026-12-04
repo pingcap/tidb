@@ -79,7 +79,7 @@ impl tidb_executor::record_set::RecordSetSession for Session {
 
     fn set_found_rows(&mut self, rows: u64) {
         self.stmt_ctx_shared.set_found_rows(rows);
-        if !self.vars.preserve_found_rows {
+        if !self.stmt_ctx_shared.preserve_found_rows() {
             self.vars.last_found_rows = rows;
         }
     }

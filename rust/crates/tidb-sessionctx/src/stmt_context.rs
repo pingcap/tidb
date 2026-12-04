@@ -584,6 +584,9 @@ pub struct StmtCtxShared {
     read_from_table_cache: AtomicBool,
     /// The statement ran the short point-get path (Go's `ExecStmt.PointGet`).
     short_point_get: AtomicBool,
+    /// Go `StmtCtx.PreserveFoundRows`: result consumption does not replace
+    /// the preceding `FOUND_ROWS()` value.
+    preserve_found_rows: AtomicBool,
 }
 
 impl StmtCtxShared {
@@ -630,6 +633,17 @@ impl StmtCtxShared {
     /// Records whether the statement ran the short point-get path.
     pub fn set_short_point_get(&self, value: bool) {
         self.short_point_get.store(value, Ordering::Release);
+    }
+
+    /// Go `StmtCtx.PreserveFoundRows`.
+    #[must_use]
+    pub fn preserve_found_rows(&self) -> bool {
+        self.preserve_found_rows.load(Ordering::Acquire)
+    }
+
+    /// Go `StmtCtx.PreserveFoundRows = value`.
+    pub fn set_preserve_found_rows(&self, value: bool) {
+        self.preserve_found_rows.store(value, Ordering::Release);
     }
 }
 
