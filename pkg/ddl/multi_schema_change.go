@@ -104,8 +104,13 @@ func discardRevertibleSubJobFailure(
 		if !res.panicked {
 			preserveRetryableSubJobProgress(restored, subIdx, prevSnapshotVer, postSubSnapshot, res.err)
 		}
-		if !postSubSnapshot.IsNormal() && restored.MultiSchemaInfo != nil {
-			handleRevertibleException(restored, &model.SubJob{State: postSubSnapshot.State}, failedSubErr)
+		if !postSubSnapshot.IsNormal() && restored.MultiSchemaInfo != nil && subIdx < len(restored.MultiSchemaInfo.SubJobs) {
+			dstSub := restored.MultiSchemaInfo.SubJobs[subIdx]
+			switch postSubSnapshot.State {
+			case model.JobStateRollingback, model.JobStateCancelled, model.JobStateCancelling:
+				dstSub.State = postSubSnapshot.State
+			}
+			handleRevertibleException(restored, dstSub, failedSubErr)
 		}
 	})
 	outcome.panicked = res.panicked

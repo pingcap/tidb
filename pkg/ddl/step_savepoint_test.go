@@ -780,6 +780,55 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 		require.Equal(t, model.JobStateRollingback, job.State)
 	})
 
+	t.Run("discardRevertibleSubJobFailure preserves failed sub-job Rollingback state on restore", func(t *testing.T) {
+		ctx := context.Background()
+		w, _ := newSavepointTestWorker(ctx, t, store, nil, nil)
+		require.NoError(t, w.sess.Begin(ctx))
+		txn, err := w.sess.Txn()
+		require.NoError(t, err)
+
+		entryJob := &model.Job{
+			ID:      31,
+			Version: model.JobVersion2,
+			Type:    model.ActionMultiSchemaChange,
+			State:   model.JobStateRunning,
+			MultiSchemaInfo: &model.MultiSchemaInfo{
+				Revertible: true,
+				SubJobs: []*model.SubJob{
+					{Type: model.ActionAddIndex, State: model.JobStateRunning, SchemaState: model.StateWriteReorganization, Revertible: false},
+					{Type: model.ActionAddForeignKey, State: model.JobStateRunning, SchemaState: model.StateWriteOnly, Revertible: true},
+					{Type: model.ActionAddColumn, State: model.JobStateQueueing, SchemaState: model.StateNone, Revertible: true},
+				},
+			},
+		}
+		entryBytes, err := entryJob.Encode(true)
+		require.NoError(t, err)
+		sp, err := captureStepSavepoint(w.sess, txn, model.NewJobW(entryJob, entryBytes))
+		require.NoError(t, err)
+
+		// Simulate sub-job 1 failing checkForeignKeyConstrain and transitioning to JobStateRollingback.
+		sub1 := entryJob.MultiSchemaInfo.SubJobs[1]
+		sub1.State = model.JobStateRollingback
+		fkErr := dbterror.ErrNoReferencedRow2.FastGenByArgs("fk")
+		proxyJob := sub1.ToProxyJob(entryJob, 1)
+		proxyJob.Error = toTError(fkErr)
+		jobCtx := &jobContext{ctx: ctx, logger: zap.NewNop(), metaMut: meta.NewMutator(txn)}
+
+		ver, err := discardRevertibleSubJobFailure(jobCtx, entryJob, 1, 0, sub1, &proxyJob, runStepResult{err: fkErr})
+		require.Zero(t, ver)
+		require.Error(t, err)
+		require.NotNil(t, jobCtx.stepOutcome)
+		require.True(t, jobCtx.stepOutcome.discardWrites)
+		require.True(t, jobCtx.stepOutcome.restoreEntryJob)
+
+		restored, err := sp.restoreJob(jobCtx, entryJob, jobCtx.stepOutcome.err, jobCtx.stepOutcome.panicked, jobCtx.stepOutcome.applyJobDelta)
+		require.NoError(t, err)
+		require.Equal(t, model.JobStateRollingback, restored.State)
+		require.Equal(t, model.JobStateCancelling, restored.MultiSchemaInfo.SubJobs[0].State)
+		require.Equal(t, model.JobStateRollingback, restored.MultiSchemaInfo.SubJobs[1].State)
+		require.Equal(t, model.JobStateCancelled, restored.MultiSchemaInfo.SubJobs[2].State)
+	})
+
 	t.Run("restored baseline preserves RawArgs in persisted row even if outcome updateRawArgs is true", func(t *testing.T) {
 		ctx := context.Background()
 		ownerID := "rawargs-owner"
