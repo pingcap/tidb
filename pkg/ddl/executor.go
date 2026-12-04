@@ -8346,6 +8346,12 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 	if err := job.CheckInvolvingSchemaInfo(); err != nil {
 		return err
 	}
+	// Keep the submitting session's week mode for reference and future consumers.
+	// Replay correctness still relies on the explicit modes in job.Query.
+	if job.SessionVars == nil {
+		job.SessionVars = make(map[string]string)
+	}
+	job.AddSystemVars(vardef.DefaultWeekFormat, ctx.GetExprCtx().GetEvalCtx().GetDefaultWeekFormatMode())
 	// Get a global job ID and put the DDL job in the queue.
 	if err := setDDLJobQuery(ctx, jobW); err != nil {
 		return err

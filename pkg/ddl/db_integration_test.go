@@ -2202,6 +2202,22 @@ func TestGeneratedColumnWeekModeDDLReplay(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	upstream := testkit.NewTestKit(t, store)
 	downstream := testkit.NewTestKit(t, store)
+	checkCapturedMode := func(t *testing.T, mode string) {
+		t.Helper()
+		rows := upstream.MustQuery("admin show ddl job queries limit 1").Rows()
+		jobID, err := strconv.ParseInt(rows[0][0].(string), 10, 64)
+		require.NoError(t, err)
+		var job *model.Job
+		require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(_ context.Context, txn kv.Transaction) error {
+			job, err = meta.NewMutator(txn).GetHistoryDDLJob(jobID)
+			return err
+		}))
+		require.NotNil(t, job)
+		require.Equal(t, mode, job.SessionVars[vardef.DefaultWeekFormat])
+		if job.Type == model.ActionCreateTable {
+			require.Contains(t, job.SessionVars, vardef.TiDBScatterRegion)
+		}
+	}
 	for i, tk := range []*testkit.TestKit{upstream, downstream} {
 		db := fmt.Sprintf("week_replay_%d", i)
 		tk.MustExec("drop database if exists " + db)
@@ -2240,6 +2256,7 @@ func TestGeneratedColumnWeekModeDDLReplay(t *testing.T) {
 		upstream.MustExec("prepare week_ddl from 'create table t(d date, w int as (week(d)))'")
 		upstream.MustExec("set default_week_format=3")
 		upstream.MustExec("execute week_ddl")
+		checkCapturedMode(t, "3")
 		query := lastDDLJobQuery(upstream)
 		downstream.MustExec("set default_week_format=0")
 		downstream.MustExec(query)
@@ -2248,6 +2265,7 @@ func TestGeneratedColumnWeekModeDDLReplay(t *testing.T) {
 		upstream.MustExec("drop table t")
 		upstream.MustExec("set default_week_format=0")
 		upstream.MustExec("execute week_ddl")
+		checkCapturedMode(t, "0")
 		require.Equal(t, "create table t(d date, w int as (week(d, 0)))", lastDDLJobQuery(upstream))
 		upstream.MustExec("deallocate prepare week_ddl")
 	})
@@ -2274,6 +2292,7 @@ func TestGeneratedColumnWeekModeDDLReplay(t *testing.T) {
 			upstream.MustExec("set default_week_format=3")
 			downstream.MustExec("set default_week_format=0")
 			upstream.MustExec(tc.ddl)
+			checkCapturedMode(t, "3")
 			query := lastDDLJobQuery(upstream)
 			downstream.MustExec(query)
 			upstreamCols := external.GetTableByName(t, upstream, "week_replay_0", "t").Meta().Columns

@@ -143,6 +143,9 @@ func (v *generatedColumnWeekModeVisitor) Leave(n ast.Node) bool {
 
 // rewriteGeneratedColumnWeekModeQuery carries the metadata's captured modes into
 // the SQL consumed by DDL replay, including the final multi-schema parent job.
+// Keeping the SQL self-contained lets existing TiCDC/BR versions replay the
+// captured mode correctly. Relying only on Job.SessionVars would require users to
+// upgrade those tools to restore default_week_format before executing the DDL.
 func rewriteGeneratedColumnWeekModeQuery(ctx sessionctx.Context, jobW *JobWrapper) error {
 	query := jobW.Query
 	if !strings.Contains(strings.ToLower(query), ast.Week) {
