@@ -85,7 +85,13 @@ func (uc *unicode0900AICICollator) Compare(a, b string) int {
 		}
 
 		if an == 0 || bn == 0 {
-			return sign(int(an) - int(bn))
+			if an < bn {
+				return -1
+			}
+			if an > bn {
+				return 1
+			}
+			return 0
 		}
 
 		if an == bn {
