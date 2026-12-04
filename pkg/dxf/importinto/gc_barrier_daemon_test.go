@@ -140,7 +140,7 @@ func TestGCBarrierDaemonSetsBarrier(t *testing.T) {
 	require.Empty(t, barriers())
 
 	runForQuery(&importer.QuerySource{ReadTS: ver.Ver}, proto.ImportStepQuery)
-	require.Equal(t, []string{gcBarrierID(ver.Ver)}, barriers())
+	require.Equal(t, []string{importer.QueryGCBarrierID(ver.Ver)}, barriers())
 	res, err := ctl.AdvanceTxnSafePoint(ctx, ver.Ver+100)
 	require.NoError(t, err)
 	require.Equal(t, ver.Ver, res.NewTxnSafePoint)
@@ -327,7 +327,7 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 		d.runOnce(context.Background())
 
 		require.EqualValues(t, 1, gcCli.renewed.Load())
-		require.Contains(t, gcCli.barriers, gcBarrierID(100))
+		require.Contains(t, gcCli.barriers, importer.QueryGCBarrierID(100))
 	})
 
 	t.Run("expired minimum does not starve newer valid snapshot", func(t *testing.T) {
@@ -347,8 +347,8 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 
 		require.EqualValues(t, 1, gcCli.rejected.Load())
 		require.EqualValues(t, 1, gcCli.renewed.Load())
-		require.Contains(t, gcCli.barriers, gcBarrierID(200))
-		require.NotContains(t, gcCli.barriers, gcBarrierID(300))
+		require.Contains(t, gcCli.barriers, importer.QueryGCBarrierID(200))
+		require.NotContains(t, gcCli.barriers, importer.QueryGCBarrierID(300))
 		require.EqualValues(t, 200, gcCli.advanceGC(500))
 	})
 
@@ -361,7 +361,7 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 		overrideTiming(t, 0, ttl, taskTimeout)
 		gcCli := &expiringGCStatesClient{
 			barriers: map[string]expiringBarrierEntry{
-				gcBarrierID(healthyReadTS): {ts: healthyReadTS, expiresAt: time.Now().Add(ttl)},
+				importer.QueryGCBarrierID(healthyReadTS): {ts: healthyReadTS, expiresAt: time.Now().Add(ttl)},
 			},
 		}
 		d, taskMgr, _ := newEnv(t, gcCli, map[string]uint32{"ks-healthy": 1001})
@@ -397,7 +397,7 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 		gcCli := &expiringGCStatesClient{
 			delay: rpcDelay,
 			barriers: map[string]expiringBarrierEntry{
-				gcBarrierID(pausedReadTS): {ts: pausedReadTS, expiresAt: time.Now().Add(ttl)},
+				importer.QueryGCBarrierID(pausedReadTS): {ts: pausedReadTS, expiresAt: time.Now().Add(ttl)},
 			},
 		}
 		d, taskMgr, pdCli := newEnv(t, gcCli, ksIDMap)
@@ -497,7 +497,7 @@ func TestGCBarrierDaemonPerKeyspaceMinAndConcurrentRenewal(t *testing.T) {
 		overrideTiming(t, interval, ttl, taskTimeout)
 		gcCli := &expiringGCStatesClient{
 			barriers: map[string]expiringBarrierEntry{
-				gcBarrierID(pausedReadTS): {ts: pausedReadTS, expiresAt: time.Now().Add(ttl)},
+				importer.QueryGCBarrierID(pausedReadTS): {ts: pausedReadTS, expiresAt: time.Now().Add(ttl)},
 			},
 		}
 		d, taskMgr, _ := newEnv(t, gcCli, map[string]uint32{"ks-healthy": 1001})

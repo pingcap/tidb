@@ -18,7 +18,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -30,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/importinto/taskinfo"
+	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
 	"go.uber.org/zap"
@@ -46,7 +46,7 @@ var (
 	// and also bounds the per-round metadata fetch phase below gcBarrierTTL.
 	gcBarrierInterval = time.Minute
 	// gcBarrierTTL covers several renewal rounds and a DXF owner switch.
-	gcBarrierTTL = 5 * time.Minute
+	gcBarrierTTL = importer.QueryGCBarrierTTL
 	// gcBarrierTaskTimeout bounds each metadata lookup and PD RPC so one stalled
 	// call cannot block a renewal worker indefinitely.
 	gcBarrierTaskTimeout = 15 * time.Second
@@ -74,10 +74,6 @@ type gcBarrierDaemon struct {
 func isEligibleTask(task *proto.TaskBase) bool {
 	return task.Type == proto.ImportInto && !task.IsDone() &&
 		(task.Step == proto.StepInit || task.Step == proto.StepPrepared || task.Step == proto.ImportStepQuery)
-}
-
-func gcBarrierID(readTS uint64) string {
-	return fmt.Sprintf("import-into-query-%d", readTS)
 }
 
 // Run implements scheduler.Daemon.
@@ -274,7 +270,7 @@ func (d *gcBarrierDaemon) setGCBarrier(ctx context.Context, keyspaceName string,
 		ksID = meta.GetId()
 		d.ksIDs.Store(keyspaceName, ksID)
 	}
-	_, err := pdCli.GetGCStatesClient(ksID).SetGCBarrier(ctx, gcBarrierID(readTS), readTS, gcBarrierTTL)
+	_, err := pdCli.GetGCStatesClient(ksID).SetGCBarrier(ctx, importer.QueryGCBarrierID(readTS), readTS, gcBarrierTTL)
 	return errors.Trace(err)
 }
 

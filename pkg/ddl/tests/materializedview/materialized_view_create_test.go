@@ -498,6 +498,18 @@ func TestCreateMaterializedViewHistoryJobSchemaVersion(t *testing.T) {
 }
 
 func TestCreateMaterializedViewCancelRollback(t *testing.T) {
+	for _, useImportJob := range []bool{true, false} {
+		name := "insert build"
+		if useImportJob {
+			name = "import job build"
+		}
+		t.Run(name, func(t *testing.T) {
+			testCreateMaterializedViewCancelRollback(t, useImportJob)
+		})
+	}
+}
+
+func testCreateMaterializedViewCancelRollback(t *testing.T, useImportJob bool) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
@@ -506,6 +518,34 @@ func TestCreateMaterializedViewCancelRollback(t *testing.T) {
 	tk.MustExec("create materialized view log on t (a, b) purge next date_add(now(), interval 1 hour)")
 	tkCancel := newMViewTestKit(t, store)
 	tkCancel.MustExec("use test")
+
+	if useImportJob {
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMViewBuildImportJob", "return")
+	}
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/updateProgressIntervalInMs", "return(10)")
+	rollbackStep := false
+	rollbackState := make(chan model.JobState, 1)
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if job.Type == model.ActionCreateMaterializedView {
+			rollbackStep = job.IsRollingback()
+		}
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
+		if job.Type == model.ActionCreateMaterializedView && rollbackStep {
+			select {
+			case rollbackState <- job.State:
+			default:
+			}
+		}
+	})
+	// A reorg wait timeout proves that the build goroutine is running.
+	buildRunning := make(chan struct{}, 1)
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/onRunReorgJobTimeout", func() {
+		select {
+		case buildRunning <- struct{}{}:
+		default:
+		}
+	})
 
 	const pauseBuildFailpoint = "github.com/pingcap/tidb/pkg/ddl/pauseCreateMaterializedViewBuild"
 	require.NoError(t, failpoint.Enable(pauseBuildFailpoint, "pause"))
@@ -523,23 +563,29 @@ func TestCreateMaterializedViewCancelRollback(t *testing.T) {
 		ddlDone <- tkDDL.ExecToErr("create materialized view mv_cancel (a, s, cnt) refresh fast next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t group by a")
 	}()
 
-	jobID := ""
-	require.Eventually(t, func() bool {
-		rows := tkCancel.MustQuery("admin show ddl jobs where JOB_TYPE='create materialized view'").Rows()
-		if len(rows) == 0 || len(rows[0]) < 5 || strings.ToLower(fmt.Sprint(rows[0][4])) != "write reorganization" {
-			return false
-		}
-		jobID = fmt.Sprint(rows[0][0])
-		return jobID != ""
-	}, 30*time.Second, 100*time.Millisecond)
+	select {
+	case <-buildRunning:
+	case <-time.After(30 * time.Second):
+		t.Fatal("build did not start")
+	}
+	rows := tkCancel.MustQuery("admin show ddl jobs where JOB_TYPE='create materialized view'").Rows()
+	require.NotEmpty(t, rows)
+	jobID := fmt.Sprint(rows[0][0])
 
 	tkCancel.MustExec("admin cancel ddl jobs " + jobID)
+	// A rollback step must leave the table intact while the build is still running.
+	select {
+	case state := <-rollbackState:
+		require.Equal(t, model.JobStateRollingback, state)
+	case <-time.After(30 * time.Second):
+		t.Fatal("rollback did not check the running build")
+	}
 	require.NoError(t, failpoint.Disable(pauseBuildFailpoint))
 	enabled = false
 
 	err := <-ddlDone
 	require.ErrorContains(t, err, "Cancelled DDL job")
-	rows := tkCancel.MustQuery("admin show ddl jobs where JOB_ID=" + jobID).Rows()
+	rows = tkCancel.MustQuery("admin show ddl jobs where JOB_ID=" + jobID).Rows()
 	require.Equal(t, "rollback done", rows[0][len(rows[0])-2])
 	tk.MustQuery("show tables like 'mv_cancel'").Check(testkit.Rows())
 	tk.MustQuery("select count(*) from mysql.tidb_mview_refresh_info").Check(testkit.Rows("0"))

@@ -16,6 +16,7 @@ package importer
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"time"
@@ -35,6 +36,25 @@ import (
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 )
+
+// QueryGCBarrierTTL bridges preparation, task submission, and daemon renewal.
+const QueryGCBarrierTTL = 5 * time.Minute
+
+// QueryGCBarrierID identifies the snapshot barrier shared with the DXF daemon.
+func QueryGCBarrierID(readTS uint64) string {
+	return fmt.Sprintf("import-into-query-%d", readTS)
+}
+
+// SetQueryGCBarrier protects readTS in the store's keyspace before using it.
+// Failed preparation or submission leaves the barrier to expire naturally.
+func SetQueryGCBarrier(ctx context.Context, store tidbkv.Storage, readTS uint64) error {
+	s, ok := store.(tidbkv.StorageWithPD)
+	if !ok || s.GetPDClient() == nil {
+		return errors.New("GC barrier requires a storage with PD")
+	}
+	_, err := s.GetPDClient().GetGCStatesClient(uint32(store.GetCodec().GetKeyspaceID())).SetGCBarrier(ctx, QueryGCBarrierID(readTS), readTS, QueryGCBarrierTTL)
+	return errors.Trace(err)
+}
 
 // QuerySource is the SELECT of IMPORT INTO ... FROM SELECT as the source of an
 // import: what a worker needs to run the same query as the submitter, captured

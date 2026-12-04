@@ -26,10 +26,12 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
+	pdgc "github.com/tikv/pd/client/clients/gc"
 )
 
 func newQueryImportSession(t *testing.T, store kv.Storage) *testkit.TestKit {
@@ -37,6 +39,12 @@ func newQueryImportSession(t *testing.T, store kv.Storage) *testkit.TestKit {
 	tk.MustExec("use test")
 	tk.Session().GetSessionVars().InMViewMaintenance = true
 	return tk
+}
+
+type queryImportSessionWithoutPD struct{ sessionctx.Context }
+
+func (s queryImportSessionWithoutPD) GetStore() kv.Storage {
+	return struct{ kv.Storage }{s.Context.GetStore()}
 }
 
 func TestBuildQueryImportPlan(t *testing.T) {
@@ -72,6 +80,16 @@ func TestBuildQueryImportPlan(t *testing.T) {
 	directTK.Session().GetSessionVars().ResourceGroupName = "rg1"
 	direct, err := importer.BuildQueryImportPlan(ctx, directTK.Session(), request)
 	require.NoError(t, err)
+	gcClient := store.(kv.StorageWithPD).GetPDClient().GetGCStatesClient(uint32(store.GetCodec().GetKeyspaceID()))
+	gcState, err := gcClient.GetGCState(ctx, pdgc.ExcludeGCBarriers(false))
+	require.NoError(t, err)
+	barriers, err := gcState.GetGCBarriers()
+	require.NoError(t, err)
+	barrierTS := make(map[string]uint64, len(barriers))
+	for _, barrier := range barriers {
+		barrierTS[barrier.BarrierID] = barrier.BarrierTS
+	}
+	require.Equal(t, direct.QuerySource.ReadTS, barrierTS[fmt.Sprintf("import-into-query-%d", direct.QuerySource.ReadTS)])
 	txn, err := directTK.Session().Txn(false)
 	require.NoError(t, err)
 	require.False(t, txn.Valid())
@@ -80,6 +98,12 @@ func TestBuildQueryImportPlan(t *testing.T) {
 	require.Equal(t, "rg1", direct.QuerySource.SessionStates.ResourceGroupName)
 	require.Equal(t, []importer.SourceTable{{DBID: request.DBID, ID: srcTbl.Meta().ID,
 		Revision: srcTbl.Meta().Revision}}, direct.QuerySource.Tables)
+
+	t.Run("barrier failure stops preparation", func(t *testing.T) {
+		se := queryImportSessionWithoutPD{newQueryImportSession(t, store).Session()}
+		_, err := importer.BuildQueryImportPlan(ctx, se, request)
+		require.ErrorContains(t, err, "GC barrier requires a storage with PD")
+	})
 
 	t.Run("preserves source table order and missing entries", func(t *testing.T) {
 		tk.MustExec("create table src_other(a int, b int)")
