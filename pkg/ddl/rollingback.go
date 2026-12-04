@@ -15,13 +15,11 @@
 package ddl
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
-	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -707,11 +705,9 @@ func deleteAffinityGroupsOfTablesNotCreated(jobCtx *jobContext, job *model.Job, 
 	if len(ids) == 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
-	defer cancel()
 	logutil.DDLLogger().Info("deleting affinity groups of tables the cancelled job did not create",
 		zap.Int64("jobID", job.ID), zap.Strings("groupIDs", ids))
-	return affinity.DeleteGroupsWithRetry(ctx, ids)
+	return deleteAffinityGroupIDsWithTimeout(jobCtx, ids)
 }
 
 // deleteAlterTableAffinityNewGroups deletes the groups of the new level of a

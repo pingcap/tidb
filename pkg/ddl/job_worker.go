@@ -95,6 +95,7 @@ type jobContext struct {
 	eventPublishStore             notifier.Store
 	sysTblMgr                     systable.Manager
 	storageClassTransitionManager *storageClassTransitionManager
+	affinityPDGate                *affinityPDGate
 
 	// per job fields, they are not changed in the life cycle of this context.
 

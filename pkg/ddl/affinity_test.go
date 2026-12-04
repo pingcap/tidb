@@ -2428,8 +2428,12 @@ func (c *affinity404PDClient) BatchDeleteAffinityGroups(context.Context, []strin
 	return c.notFoundErr()
 }
 
+func (c *affinity404PDClient) GetAffinityGroupsByPrefix(context.Context, string) (map[string]*pdhttp.AffinityGroupState, error) {
+	return nil, c.notFoundErr()
+}
+
 func TestShowAffinityAndDDLOnOldPDWithoutAffinityAPI(t *testing.T) {
-	store := testkit.CreateMockStore(t)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t_existing_aff(a int) affinity='table'")
@@ -2448,6 +2452,9 @@ func TestShowAffinityAndDDLOnOldPDWithoutAffinityAPI(t *testing.T) {
 	tk.MustContainErrMsg("create table t_new_aff(a int) affinity='table'", "404 page not found")
 	tk.MustQuery("show tables like 't_new_aff'").Check(testkit.Rows())
 	tk.MustContainErrMsg("alter table t_plain affinity='table'", "404 page not found")
+
+	// Reconciler recognizes unsupported PD and skips silently without error.
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 }
 
 func TestParseAffinityGroupID(t *testing.T) {

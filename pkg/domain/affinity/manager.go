@@ -16,10 +16,12 @@ package affinity
 
 import (
 	"context"
+	"encoding/hex"
 	stderrors "errors"
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +40,7 @@ type Manager interface {
 	DeleteAffinityGroups(ctx context.Context, ids []string) error
 	GetAffinityGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGroupState, error)
 	GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error)
+	GetAffinityGroupKeyRanges(ctx context.Context, ids []string) (map[string][]pdhttp.AffinityGroupKeyRange, error)
 	// UpdateAffinityGroupPolicies sets the balance policy of the affinity groups.
 	// It returns ErrGroupNotFound if a group does not exist, and
 	// ErrPolicyNotSupported if PD has no API to set balance policies.
@@ -57,6 +60,10 @@ const (
 	// pdGroupNotFoundCode is in the body of the 404 response of PD for a missing
 	// group. A 404 response without it means that PD does not have the API.
 	pdGroupNotFoundCode = "PD:affinity:ErrAffinityGroupNotFound"
+	// affinityGroupLabelRulePrefix is the region label rule ID prefix PD uses for
+	// affinity group key-range rules.
+	affinityGroupLabelRulePrefix = "affinity_group/"
+	keyRangeLabelRuleType        = "key-range"
 )
 
 // NewPDManager creates a new affinity manager that uses PD HTTP client.
@@ -191,9 +198,119 @@ func (m *pdManager) GetAffinityGroups(ctx context.Context, ids []string) (map[st
 func (m *pdManager) GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
 	groups, err := m.Client.GetAffinityGroupsByPrefix(ctx, prefix)
 	if isUnsupportedError(err) {
-		return make(map[string]*pdhttp.AffinityGroupState), nil
+		return nil, errors.Annotate(ErrAffinityNotSupported, err.Error())
 	}
 	return groups, err
+}
+
+// GetAffinityGroupKeyRanges gets the key ranges of affinity groups from PD's
+// region label rules ("affinity_group/<id>").
+func (m *pdManager) GetAffinityGroupKeyRanges(ctx context.Context, ids []string) (map[string][]pdhttp.AffinityGroupKeyRange, error) {
+	if len(ids) == 0 {
+		return make(map[string][]pdhttp.AffinityGroupKeyRange), nil
+	}
+
+	uniqueIDs := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return make(map[string][]pdhttp.AffinityGroupKeyRange), nil
+	}
+
+	result := make(map[string][]pdhttp.AffinityGroupKeyRange, len(uniqueIDs))
+	for start := 0; start < len(uniqueIDs); start += maxAffinityGroupIDsCount {
+		end := min(start+maxAffinityGroupIDsCount, len(uniqueIDs))
+		batch := uniqueIDs[start:end]
+		ruleIDs := make([]string, len(batch))
+		batchWanted := make(map[string]struct{}, len(batch))
+		for j, id := range batch {
+			ruleIDs[j] = affinityGroupLabelRulePrefix + id
+			batchWanted[id] = struct{}{}
+		}
+		rules, err := m.Client.GetRegionLabelRulesByIDs(ctx, ruleIDs)
+		if isUnsupportedError(err) {
+			return nil, errors.Annotate(ErrAffinityNotSupported, err.Error())
+		}
+		if err != nil {
+			return nil, err
+		}
+		seenRule := make(map[string]struct{}, len(batch))
+		for _, rule := range rules {
+			if rule == nil {
+				continue
+			}
+			groupID, ok := strings.CutPrefix(rule.ID, affinityGroupLabelRulePrefix)
+			if !ok || groupID == "" {
+				continue
+			}
+			if _, wanted := batchWanted[groupID]; !wanted {
+				continue
+			}
+			if _, dup := seenRule[groupID]; dup {
+				delete(result, groupID)
+				continue
+			}
+			seenRule[groupID] = struct{}{}
+			if rule.RuleType != keyRangeLabelRuleType {
+				continue
+			}
+			ranges, valid := decodeLabelRuleKeyRanges(rule.Data)
+			if !valid {
+				continue
+			}
+			result[groupID] = ranges
+		}
+	}
+	return result, nil
+}
+
+func decodeHexKeyRange(startHex, endHex string) (pdhttp.AffinityGroupKeyRange, bool) {
+	startKey, err := hex.DecodeString(startHex)
+	if err != nil {
+		return pdhttp.AffinityGroupKeyRange{}, false
+	}
+	endKey, err := hex.DecodeString(endHex)
+	if err != nil {
+		return pdhttp.AffinityGroupKeyRange{}, false
+	}
+	return pdhttp.AffinityGroupKeyRange{
+		StartKey: startKey,
+		EndKey:   endKey,
+	}, true
+}
+
+func decodeLabelRuleKeyRanges(data any) ([]pdhttp.AffinityGroupKeyRange, bool) {
+	items, ok := data.([]any)
+	if !ok || len(items) == 0 {
+		return nil, false
+	}
+	ranges := make([]pdhttp.AffinityGroupKeyRange, 0, len(items))
+	for _, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		startHex, ok1 := m["start_key"].(string)
+		endHex, ok2 := m["end_key"].(string)
+		if !ok1 || !ok2 {
+			return nil, false
+		}
+		kr, ok := decodeHexKeyRange(startHex, endHex)
+		if !ok {
+			return nil, false
+		}
+		ranges = append(ranges, kr)
+	}
+	return ranges, true
 }
 
 func isValidAffinityGroupState(id string, state *pdhttp.AffinityGroupState) bool {
@@ -264,13 +381,29 @@ func extractPDHTTPStatusCode(err error) (int, bool) {
 type mockManager struct {
 	sync.RWMutex
 	groups map[string]*pdhttp.AffinityGroupState
+	ranges map[string][]pdhttp.AffinityGroupKeyRange
 }
 
 // NewMockManager creates a mock affinity manager for testing.
 func NewMockManager() Manager {
 	return &mockManager{
 		groups: make(map[string]*pdhttp.AffinityGroupState),
+		ranges: make(map[string][]pdhttp.AffinityGroupKeyRange),
 	}
+}
+
+func cloneKeyRanges(ranges []pdhttp.AffinityGroupKeyRange) []pdhttp.AffinityGroupKeyRange {
+	if ranges == nil {
+		return nil
+	}
+	cloned := make([]pdhttp.AffinityGroupKeyRange, len(ranges))
+	for i, r := range ranges {
+		cloned[i] = pdhttp.AffinityGroupKeyRange{
+			StartKey: slices.Clone(r.StartKey),
+			EndKey:   slices.Clone(r.EndKey),
+		}
+	}
+	return cloned
 }
 
 func (m *mockManager) CreateAffinityGroupsIfNotExists(ctx context.Context, groups map[string][]pdhttp.AffinityGroupKeyRange) error {
@@ -286,6 +419,9 @@ func (m *mockManager) CreateReplacementAffinityGroupsIfNotExists(_ context.Conte
 
 	if m.groups == nil {
 		m.groups = make(map[string]*pdhttp.AffinityGroupState)
+	}
+	if m.ranges == nil {
+		m.ranges = make(map[string][]pdhttp.AffinityGroupKeyRange)
 	}
 
 	// Idempotent: only create groups that don't already exist. As in PD, a new
@@ -304,6 +440,7 @@ func (m *mockManager) CreateReplacementAffinityGroupsIfNotExists(_ context.Conte
 				state.BalancePolicy = source.BalancePolicy
 			}
 			created[id] = state
+			m.ranges[id] = cloneKeyRanges(ranges)
 		}
 	}
 	maps.Copy(m.groups, created)
@@ -335,6 +472,7 @@ func (m *mockManager) DeleteAffinityGroups(_ context.Context, ids []string) erro
 	m.Lock()
 	for _, id := range ids {
 		delete(m.groups, id)
+		delete(m.ranges, id)
 	}
 	m.Unlock()
 	return nil
@@ -364,6 +502,19 @@ func (m *mockManager) GetAffinityGroupsByPrefix(_ context.Context, prefix string
 		}
 		copied := *state
 		result[id] = &copied
+	}
+	return result, nil
+}
+
+func (m *mockManager) GetAffinityGroupKeyRanges(_ context.Context, ids []string) (map[string][]pdhttp.AffinityGroupKeyRange, error) {
+	m.RLock()
+	defer m.RUnlock()
+
+	result := make(map[string][]pdhttp.AffinityGroupKeyRange, len(ids))
+	for _, id := range ids {
+		if ranges, ok := m.ranges[id]; ok {
+			result[id] = cloneKeyRanges(ranges)
+		}
 	}
 	return result, nil
 }

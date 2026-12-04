@@ -16,15 +16,23 @@ package ddl
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ngaut/pools"
+	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
+	"github.com/pingcap/tidb/pkg/infoschema"
+	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
 	tikv "github.com/tikv/client-go/v2/tikv"
@@ -136,6 +144,26 @@ func TestAffinityDeleteWithTimeoutContext(t *testing.T) {
 		require.True(t, cli.hasDeadline)
 		require.GreaterOrEqual(t, cli.deadline.Sub(start), affinityCleanupTimeout+80*time.Millisecond,
 			"DeleteGroupsWithRetry must receive a fresh cleanup deadline after topology lookup returns")
+	})
+
+	t.Run("delete_ids_with_timeout_acquires_pd_gate", func(t *testing.T) {
+		cli := &contextAffinityPDClient{}
+		affinity.InitManager(cli)
+		t.Cleanup(func() { affinity.InitManager(nil) })
+
+		gate := newAffinityPDGate()
+		require.NoError(t, gate.lock(context.Background()))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := deleteAffinityGroupIDsWithTimeout(&jobContext{ctx: ctx, affinityPDGate: gate}, []string{"_tidb_t_10"})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, cli.calls)
+
+		gate.unlock()
+		require.NoError(t, deleteAffinityGroupIDsWithTimeout(&jobContext{ctx: context.Background(), affinityPDGate: gate}, []string{"_tidb_t_10"}))
+		require.Equal(t, 1, cli.calls)
+		require.True(t, cli.hasDeadline)
 	})
 }
 
@@ -296,4 +324,365 @@ func TestCheckGCAffinityTopology(t *testing.T) {
 	topo, err = checkGCAffinityTopology(ctx)
 	require.NoError(t, err)
 	require.Equal(t, gcAffinityTopologyAllSupported, topo)
+}
+
+func TestAffinityApplyInFlightJobRow(t *testing.T) {
+	t.Run("flashback cluster skips entire round", func(t *testing.T) {
+		prot := newInFlightAffinityProtection()
+		require.NoError(t, applyInFlightJobRow(model.ActionFlashbackCluster, "0", "0", prot))
+		require.True(t, prot.skipRound)
+	})
+
+	t.Run("comma-separated table_ids protect all objects and suppress repair", func(t *testing.T) {
+		prot := newInFlightAffinityProtection()
+		require.NoError(t, applyInFlightJobRow(model.ActionTruncateTable, "10", "300,301", prot))
+		require.False(t, prot.skipRound)
+		require.False(t, prot.skipDeletion)
+		require.Contains(t, prot.activeTableIDs, int64(300))
+		require.Contains(t, prot.activeTableIDs, int64(301))
+		require.True(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 10, tableID: 300}))
+		require.True(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 10, tableID: 301}))
+		require.False(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 10, tableID: 302}))
+	})
+
+	t.Run("zero or empty table_ids skip deletion and mark schema mutating", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			tp        model.ActionType
+			schemaIDs string
+			tableIDs  string
+		}{
+			{name: "drop_schema_zero", tp: model.ActionDropSchema, schemaIDs: "60", tableIDs: "0"},
+			{name: "create_tables_empty", tp: model.ActionCreateTables, schemaIDs: "60,61", tableIDs: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prot := newInFlightAffinityProtection()
+				require.NoError(t, applyInFlightJobRow(tc.tp, tc.schemaIDs, tc.tableIDs, prot))
+				require.True(t, prot.skipDeletion)
+				require.Contains(t, prot.mutatingSchemaIDs, int64(60))
+				require.True(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 60, tableID: 999}))
+			})
+		}
+	})
+
+	t.Run("partitioning reorg actions skip deletion even with positive table_ids", func(t *testing.T) {
+		for _, tp := range []model.ActionType{model.ActionAlterTablePartitioning, model.ActionRemovePartitioning} {
+			prot := newInFlightAffinityProtection()
+			require.NoError(t, applyInFlightJobRow(tp, "70", "700", prot))
+			require.True(t, prot.skipDeletion)
+			require.Contains(t, prot.activeTableIDs, int64(700))
+			require.Contains(t, prot.mutatingSchemaIDs, int64(70))
+		}
+	})
+
+	t.Run("malformed schema_ids or table_ids fails closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			schemaIDs string
+			tableIDs  string
+		}{
+			{schemaIDs: "1", tableIDs: "abc"},
+			{schemaIDs: "1", tableIDs: "100,"},
+			{schemaIDs: "bad", tableIDs: "100"},
+		} {
+			prot := newInFlightAffinityProtection()
+			require.Error(t, applyInFlightJobRow(model.ActionCreateTable, tc.schemaIDs, tc.tableIDs, prot))
+		}
+	})
+}
+
+// AffinityReconcilerConfigForTest configures an affinityReconciler in tests.
+type AffinityReconcilerConfigForTest struct {
+	Codec    tikv.Codec
+	IsOwner  func() bool
+	MinJobID func() int64
+}
+
+// ConfigureAffinityReconcilerForTest mutates test settings on d's affinityReconciler
+// and returns a restore callback.
+func ConfigureAffinityReconcilerForTest(d DDL, cfg AffinityReconcilerConfigForTest) func() {
+	dd := d.(*ddl)
+	r := dd.affinityReconciler
+	origStore := r.store
+	origIsOwner := r.isOwner
+	origMinJobID := r.minJobID
+
+	if cfg.Codec != nil {
+		r.store = &mockStoreWithCodec{Storage: r.store, codec: cfg.Codec}
+	}
+	if cfg.IsOwner != nil {
+		r.isOwner = cfg.IsOwner
+	}
+	if cfg.MinJobID != nil {
+		r.minJobID = cfg.MinJobID
+	}
+
+	return func() {
+		r.store = origStore
+		r.isOwner = origIsOwner
+		r.minJobID = origMinJobID
+	}
+}
+
+// ReconcileAffinityOnceForTest triggers one reconciliation pass synchronously.
+func ReconcileAffinityOnceForTest(ctx context.Context, d DDL, sctx sessionctx.Context) error {
+	return d.(*ddl).affinityReconciler.reconcileOnce(ctx, sctx)
+}
+
+// RunAffinityReconcileTickWithClosedPoolForTest runs one reconciler tick against
+// a closed session pool so sessPool.Get() returns an error.
+func RunAffinityReconcileTickWithClosedPoolForTest(ctx context.Context, d DDL) {
+	pool := sess.NewSessionPool(pools.NewResourcePool(func() (pools.Resource, error) {
+		return nil, errors.New("unused")
+	}, 1, 1, 0))
+	pool.Close()
+	d.(*ddl).affinityReconciler.runOneTick(ctx, pool)
+}
+
+// ClearAffinityReconcilerForTest clears suspect orphans (simulating owner retirement).
+func ClearAffinityReconcilerForTest(d DDL) {
+	d.(*ddl).affinityReconciler.clear()
+}
+
+type blockingForegroundPDClient struct {
+	pdhttp.Client
+	createEntered chan struct{}
+	releaseCreate chan struct{}
+	deleteCalls   atomic.Int32
+}
+
+func (c *blockingForegroundPDClient) CreateAffinityGroups(
+	_ context.Context,
+	groups map[string][]pdhttp.AffinityGroupKeyRange,
+	_ ...pdhttp.CreateAffinityGroupsOption,
+) (map[string]*pdhttp.AffinityGroupState, error) {
+	close(c.createEntered)
+	<-c.releaseCreate
+	states := make(map[string]*pdhttp.AffinityGroupState, len(groups))
+	for id, ranges := range groups {
+		states[id] = &pdhttp.AffinityGroupState{
+			AffinityGroup: pdhttp.AffinityGroup{ID: id},
+			RangeCount:    len(ranges),
+		}
+	}
+	return states, nil
+}
+
+func (c *blockingForegroundPDClient) BatchDeleteAffinityGroups(context.Context, []string, bool) error {
+	c.deleteCalls.Add(1)
+	return nil
+}
+
+func TestAffinityPDGateRWConcurrencyAndWriterPreference(t *testing.T) {
+	t.Run("nil_and_zero_value_safety", func(t *testing.T) {
+		var nilGate *affinityPDGate
+		require.NoError(t, nilGate.rLock(context.Background()))
+		nilGate.rUnlock()
+		require.NoError(t, nilGate.lock(context.Background()))
+		nilGate.unlock()
+
+		zeroGate := &affinityPDGate{}
+		require.NoError(t, zeroGate.rLock(context.Background()))
+		require.NoError(t, zeroGate.rLock(nil)) //nolint:staticcheck // SA1012: intentionally test nil context support
+		zeroGate.rUnlock()
+		zeroGate.rUnlock()
+		require.NoError(t, zeroGate.lock(nil)) //nolint:staticcheck // SA1012: intentionally test nil context support
+		zeroGate.unlock()
+	})
+
+	t.Run("foreground_ddl_operations_share_rlock_concurrently", func(t *testing.T) {
+		cli := &blockingForegroundPDClient{
+			createEntered: make(chan struct{}),
+			releaseCreate: make(chan struct{}),
+		}
+		releaseOnce := sync.OnceFunc(func() { close(cli.releaseCreate) })
+		t.Cleanup(releaseOnce)
+		affinity.InitManager(cli)
+		t.Cleanup(func() { affinity.InitManager(nil) })
+
+		gate := newAffinityPDGate()
+		store := &mockStoreWithCodec{}
+
+		createErrCh := make(chan error, 1)
+		go func() {
+			jobCtx := &jobContext{ctx: context.Background(), store: store, affinityPDGate: gate}
+			tblA := &model.TableInfo{
+				ID:       101,
+				Name:     ast.NewCIStr("t_a"),
+				Affinity: &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable},
+			}
+			createErrCh <- createTableAffinityGroupsInPD(jobCtx, tblA)
+		}()
+
+		<-cli.createEntered
+
+		// While table A's create holds rLock inside PD, table B's delete and table C's
+		// rolling-upgrade cleanup must both complete concurrently without blocking.
+		jobCtxB := &jobContext{ctx: context.Background(), store: store, affinityPDGate: gate}
+		require.NoError(t, deleteAffinityGroupIDsWithTimeout(jobCtxB, []string{"_tidb_t_102"}))
+		require.Equal(t, int32(1), cli.deleteCalls.Load())
+
+		jobC := &model.Job{
+			Version:    model.JobVersion2,
+			ID:         103,
+			Type:       model.ActionDropTable,
+			TableID:    103,
+			BinlogInfo: &model.HistoryInfo{},
+		}
+		jobC.FinishTableJob(model.JobStateDone, model.StateNone, 1, &model.TableInfo{
+			ID:       103,
+			Name:     ast.NewCIStr("t_c"),
+			Affinity: &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable},
+		})
+		jobC.FillFinishedArgs(&model.DropTableArgs{})
+		cleanupRetiredAffinityGroupsWithCheck(jobCtxB, jobC, func(context.Context) (gcAffinityTopology, error) {
+			return gcAffinityTopologyHasIncompatible, nil
+		})
+		require.Equal(t, int32(2), cli.deleteCalls.Load())
+
+		releaseOnce()
+		require.NoError(t, <-createErrCh)
+	})
+
+	t.Run("writer_preference_blocks_new_readers_and_waits_for_active_readers", func(t *testing.T) {
+		gate := newAffinityPDGate()
+		require.NoError(t, gate.rLock(context.Background()))
+
+		writerAcquired := make(chan struct{})
+		writerRelease := make(chan struct{})
+		writerDone := make(chan error, 1)
+		go func() {
+			if err := gate.lock(context.Background()); err != nil {
+				writerDone <- err
+				return
+			}
+			close(writerAcquired)
+			<-writerRelease
+			gate.unlock()
+			writerDone <- nil
+		}()
+
+		// Wait deterministically until the writer registers pendingWriters > 0.
+		require.Eventually(t, func() bool {
+			gate.mu.Lock()
+			defer gate.mu.Unlock()
+			return gate.pendingWriters == 1
+		}, 5*time.Second, time.Millisecond)
+
+		// New reader must block behind pendingWriters even while R1 holds rLock.
+		shortCtx, cancelShort := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancelShort()
+		require.ErrorIs(t, gate.rLock(shortCtx), context.DeadlineExceeded)
+
+		reader2Acquired := make(chan struct{})
+		go func() {
+			if err := gate.rLock(context.Background()); err == nil {
+				close(reader2Acquired)
+			}
+		}()
+
+		select {
+		case <-writerAcquired:
+			require.FailNow(t, "writer must wait for active rLock to finish")
+		case <-reader2Acquired:
+			require.FailNow(t, "queued reader must not bypass pending writer")
+		default:
+		}
+
+		// Releasing R1 hands exclusive ownership to the pending writer before R2.
+		gate.rUnlock()
+		<-writerAcquired
+		select {
+		case <-reader2Acquired:
+			require.FailNow(t, "queued reader must wait while writer holds exclusive lock")
+		default:
+		}
+
+		close(writerRelease)
+		require.NoError(t, <-writerDone)
+		<-reader2Acquired
+		gate.rUnlock()
+	})
+
+	t.Run("cancelled_waiting_writer_wakes_queued_readers_while_active_reader_is_held", func(t *testing.T) {
+		gate := newAffinityPDGate()
+		// Active R1 holds rLock throughout the writer's wait and cancellation.
+		require.NoError(t, gate.rLock(context.Background()))
+		defer gate.rUnlock()
+
+		writerCtx, cancelWriter := context.WithCancel(context.Background())
+		writerErrCh := make(chan error, 1)
+		go func() {
+			writerErrCh <- gate.lock(writerCtx)
+		}()
+
+		require.Eventually(t, func() bool {
+			gate.mu.Lock()
+			defer gate.mu.Unlock()
+			return gate.pendingWriters == 1
+		}, 5*time.Second, time.Millisecond)
+
+		// Queue R2 and R3 behind the pending writer.
+		const queuedReaders = 2
+		readerAcquired := make(chan struct{}, queuedReaders)
+		readerErrs := make(chan error, queuedReaders)
+		for range queuedReaders {
+			go func() {
+				rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				err := gate.rLock(rCtx)
+				if err == nil {
+					readerAcquired <- struct{}{}
+				}
+				readerErrs <- err
+			}()
+		}
+
+		// Ensure queued readers are parked on g.notify while pendingWriters == 1.
+		probeCtx, cancelProbe := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancelProbe()
+		require.ErrorIs(t, gate.rLock(probeCtx), context.DeadlineExceeded)
+
+		// Cancel the waiting writer while R1 STILL holds rLock: R2 and R3 must wake immediately.
+		cancelWriter()
+		require.ErrorIs(t, <-writerErrCh, context.Canceled)
+
+		for range queuedReaders {
+			select {
+			case <-readerAcquired:
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "queued reader hung after waiting writer cancelled")
+			}
+			require.NoError(t, <-readerErrs)
+		}
+		for range queuedReaders {
+			gate.rUnlock()
+		}
+	})
+}
+
+type stubAttributeInfoSchema struct {
+	infoschema.InfoSchema
+	results []infoschemacontext.TableInfoResult
+}
+
+func (s stubAttributeInfoSchema) ListTablesWithSpecialAttribute(infoschemacontext.SpecialAttributeFilter) []infoschemacontext.TableInfoResult {
+	return s.results
+}
+
+func TestHasAffinityTables(t *testing.T) {
+	require.False(t, hasAffinityTables(nil))
+	require.False(t, hasAffinityTables(stubAttributeInfoSchema{}))
+	// InfoSchema V1 returns one TableInfoResult per database with empty TableInfos.
+	require.False(t, hasAffinityTables(stubAttributeInfoSchema{
+		results: []infoschemacontext.TableInfoResult{
+			{DBName: ast.NewCIStr("mysql")},
+			{DBName: ast.NewCIStr("test"), TableInfos: []*model.TableInfo{}},
+		},
+	}))
+	require.True(t, hasAffinityTables(stubAttributeInfoSchema{
+		results: []infoschemacontext.TableInfoResult{
+			{DBName: ast.NewCIStr("mysql")},
+			{DBName: ast.NewCIStr("test"), TableInfos: []*model.TableInfo{{ID: 1}}},
+		},
+	}))
 }

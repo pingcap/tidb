@@ -40,6 +40,8 @@ var (
 var (
 	// ErrGroupNotFound means that PD has no affinity group with a requested ID.
 	ErrGroupNotFound = errors.New("affinity group not found in PD")
+	// ErrAffinityNotSupported means that PD has no HTTP API for affinity groups.
+	ErrAffinityNotSupported = errors.New("PD does not support affinity groups")
 	// ErrPolicyNotSupported means that PD has no API to set the balance policy of affinity groups.
 	ErrPolicyNotSupported = errors.New("PD does not support the balance policy of affinity groups")
 )
@@ -195,12 +197,23 @@ func GetGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGr
 
 // GetGroupsByPrefix gets the affinity groups in PD whose IDs start with prefix.
 // PD versions without prefix filtering return all groups, so callers must
-// still filter the result.
+// still filter the result. It returns ErrAffinityNotSupported when PD lacks the
+// affinity HTTP API.
 func GetGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
 	if manager == nil {
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
 	return manager.GetAffinityGroupsByPrefix(ctx, prefix)
+}
+
+// GetGroupKeyRanges gets the key ranges of affinity groups from PD's region
+// label rules ("affinity_group/<id>"). It returns ErrAffinityNotSupported when
+// PD lacks the region label rules HTTP API.
+func GetGroupKeyRanges(ctx context.Context, ids []string) (map[string][]pdhttp.AffinityGroupKeyRange, error) {
+	if len(ids) == 0 || manager == nil {
+		return make(map[string][]pdhttp.AffinityGroupKeyRange), nil
+	}
+	return manager.GetAffinityGroupKeyRanges(ctx, ids)
 }
 
 // isUnsupportedError reports whether err carries a PD HTTP response status

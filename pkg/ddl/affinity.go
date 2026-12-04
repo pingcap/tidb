@@ -20,9 +20,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
@@ -38,6 +40,139 @@ import (
 )
 
 const affinityCleanupTimeout = 10 * time.Second
+
+// affinityPDGate coordinates PD affinity group mutations on the DDL owner:
+// foreground affinity DDL operations run concurrently under rLock/rUnlock,
+// while the background affinityReconciler acquires an exclusive
+// writer-preferring lock via lock/unlock.
+type affinityPDGate struct {
+	mu             sync.Mutex
+	readers        int
+	writer         bool
+	pendingWriters int
+	notify         chan struct{}
+}
+
+func newAffinityPDGate() *affinityPDGate {
+	return &affinityPDGate{notify: make(chan struct{})}
+}
+
+func (g *affinityPDGate) waitChLocked() <-chan struct{} {
+	if g.notify == nil {
+		g.notify = make(chan struct{})
+	}
+	return g.notify
+}
+
+func (g *affinityPDGate) broadcastLocked() {
+	if g.notify != nil {
+		close(g.notify)
+	}
+	g.notify = make(chan struct{})
+}
+
+func (g *affinityPDGate) rLock(ctx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	g.mu.Lock()
+	for g.writer || g.pendingWriters > 0 {
+		wait := g.waitChLocked()
+		g.mu.Unlock()
+		if ctx == nil {
+			<-wait
+		} else {
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		g.mu.Lock()
+	}
+	g.readers++
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *affinityPDGate) rUnlock() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.readers--
+	if g.readers < 0 {
+		g.mu.Unlock()
+		panic("ddl: rUnlock of unlocked affinityPDGate")
+	}
+	if g.readers == 0 && g.pendingWriters > 0 {
+		g.broadcastLocked()
+	}
+	g.mu.Unlock()
+}
+
+func (g *affinityPDGate) lock(ctx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	g.mu.Lock()
+	g.pendingWriters++
+	for g.writer || g.readers > 0 {
+		wait := g.waitChLocked()
+		g.mu.Unlock()
+		if ctx == nil {
+			<-wait
+		} else {
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				g.abortPendingWriter()
+				return ctx.Err()
+			}
+		}
+		if ctx != nil && ctx.Err() != nil {
+			g.abortPendingWriter()
+			return ctx.Err()
+		}
+		g.mu.Lock()
+	}
+	g.pendingWriters--
+	g.writer = true
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *affinityPDGate) abortPendingWriter() {
+	g.mu.Lock()
+	g.pendingWriters--
+	if g.pendingWriters == 0 && !g.writer {
+		g.broadcastLocked()
+	}
+	g.mu.Unlock()
+}
+
+func (g *affinityPDGate) unlock() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if !g.writer {
+		g.mu.Unlock()
+		panic("ddl: unlock of unlocked affinityPDGate")
+	}
+	g.writer = false
+	g.broadcastLocked()
+	g.mu.Unlock()
+}
 
 // GetTableAffinityGroupID returns the affinity group ID for a table, including
 // the keyspace ID when the table uses a NextGen keyspace codec.
@@ -200,6 +335,12 @@ func createReplacementAffinityGroupsInPD(jobCtx *jobContext, tblInfo *model.Tabl
 		return nil
 	}
 
+	failpoint.InjectCall("beforeAffinityDDLPDOp")
+	if err := jobCtx.affinityPDGate.rLock(ctx); err != nil {
+		return errors.Trace(err)
+	}
+	defer jobCtx.affinityPDGate.rUnlock()
+
 	logutil.DDLLogger().Info("creating affinity groups in PD",
 		zap.Int64("tableID", tblInfo.ID),
 		zap.Strings("groupIDs", collectAffinityGroupIDs(groups)),
@@ -309,14 +450,26 @@ func setAffinityPolicyInPD(jobCtx *jobContext, tblInfo *model.TableInfo, groupID
 	}
 }
 func deleteTableAffinityGroupsWithTimeout(jobCtx *jobContext, tblInfo *model.TableInfo, partitionDefs []model.PartitionDefinition) error {
-	// Rollback and post-commit cleanup can run after the step context is canceled.
-	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
-	defer cancel()
 	groups, err := buildAffinityGroupDefinitions(jobCtx.store.GetCodec(), tblInfo, partitionDefs)
 	if err != nil {
 		return errors.Trace(err)
 	}
-	return affinity.DeleteGroupsWithRetry(ctx, collectAffinityGroupIDs(groups))
+	return deleteAffinityGroupIDsWithTimeout(jobCtx, collectAffinityGroupIDs(groups))
+}
+
+func deleteAffinityGroupIDsWithTimeout(jobCtx *jobContext, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	// Rollback and post-commit cleanup can run after the step context is canceled.
+	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
+	defer cancel()
+	failpoint.InjectCall("beforeAffinityDDLPDOp")
+	if err := jobCtx.affinityPDGate.rLock(ctx); err != nil {
+		return errors.Trace(err)
+	}
+	defer jobCtx.affinityPDGate.rUnlock()
+	return affinity.DeleteGroupsWithRetry(ctx, ids)
 }
 
 // partitionDefinitionsFromIDs returns an explicit list even when ids is empty.
@@ -444,6 +597,9 @@ func resolveDropSchemaAffinityGroupIDs(
 ) ([]string, error) {
 	pdGroups, err := affinity.GetGroupsByPrefix(ctx, affinityGroupIDPrefix(codec))
 	if err != nil {
+		if errors.ErrorEqual(err, affinity.ErrAffinityNotSupported) {
+			return nil, nil
+		}
 		return nil, errors.Trace(err)
 	}
 	if len(pdGroups) == 0 {
@@ -556,6 +712,13 @@ func cleanupRetiredAffinityGroupsWithCheck(
 	}
 	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
 	defer cancel()
+	failpoint.InjectCall("beforeAffinityDDLPDOp")
+	if err := jobCtx.affinityPDGate.rLock(ctx); err != nil {
+		logutil.DDLLogger().Warn("failed to acquire affinity PD gate during rolling upgrade",
+			zap.Int64("jobID", job.ID), zap.Error(err))
+		return
+	}
+	defer jobCtx.affinityPDGate.rUnlock()
 	if len(droppedSchemaIDs) > 0 {
 		// Scope post-commit DROP DATABASE cleanup strictly to physical IDs retired
 		// by this drop so earlier truncated partitions still inside the GC window
