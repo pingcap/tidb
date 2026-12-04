@@ -3207,6 +3207,12 @@ fn show_where_reads_subqueries_as_a_selection() {
         ),
         ["b"]
     );
+    // Go's closing projection keeps the Show's own six columns: the
+    // subquery's join column does not leak into the result.
+    assert_eq!(
+        row_text(session.run("show columns from t where field in (select 'b') and true")),
+        [["b", "int", "YES", "", "NULL", ""]]
+    );
     assert!(fields(
         &mut session,
         "show columns from t where field in (select 'b') and false"
