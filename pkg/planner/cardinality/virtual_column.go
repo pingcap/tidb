@@ -16,6 +16,7 @@ package cardinality
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -90,9 +91,11 @@ func keepsTrailingSpaceEquivalence(col, base *expression.Column) bool {
 
 // ignoresTrailingSpaces reports whether expr only compares columns with
 // constants (=, <=>, <>, <, <=, >, >=, IN, IS NULL, combined with AND, OR and
-// NOT), which a PAD SPACE collation does regardless of trailing spaces. LIKE
-// and REGEXP are accepted too: GetSelectivityByFilter already estimates them
-// on the base column from the same values.
+// NOT) in a PAD SPACE collation, which compares the same regardless of
+// trailing spaces, or matches them with a LIKE or ILIKE pattern that can't
+// tell trailing spaces apart either (see likeIgnoresTrailingSpaces). A NO PAD
+// collation, such as `g = 'a ' COLLATE utf8mb4_0900_bin`, and REGEXP can tell
+// 'a ' from 'a', which the statistics values have lost.
 func ignoresTrailingSpaces(expr expression.Expression) bool {
 	f, ok := expr.(*expression.ScalarFunction)
 	if !ok {
@@ -102,8 +105,9 @@ func ignoresTrailingSpaces(expr expression.Expression) bool {
 	switch f.FuncName.L {
 	case ast.LogicAnd, ast.LogicOr, ast.UnaryNot:
 		return !slices.ContainsFunc(args, func(arg expression.Expression) bool { return !ignoresTrailingSpaces(arg) })
-	case ast.EQ, ast.NullEQ, ast.NE, ast.LT, ast.LE, ast.GT, ast.GE, ast.In, ast.IsNull,
-		ast.Like, ast.Ilike, ast.Regexp, ast.RegexpLike:
+	case ast.Like, ast.Ilike:
+		return likeIgnoresTrailingSpaces(args)
+	case ast.EQ, ast.NullEQ, ast.NE, ast.LT, ast.LE, ast.GT, ast.GE, ast.In, ast.IsNull:
 		for _, arg := range args {
 			switch arg.(type) {
 			case *expression.Column, *expression.Constant:
@@ -111,9 +115,41 @@ func ignoresTrailingSpaces(expr expression.Expression) bool {
 				return false
 			}
 		}
-		return true
+		if f.FuncName.L == ast.IsNull || args[0].GetType(nil).EvalType() != types.ETString {
+			return true
+		}
+		_, collation := f.CharsetAndCollation()
+		return collate.IsPadSpaceCollation(collation)
 	}
 	return false
+}
+
+// likeIgnoresTrailingSpaces reports whether args, those of `column LIKE
+// pattern`, match a value with or without trailing spaces alike: the pattern
+// is a constant that ends with an unescaped % and has no space, _ or escape
+// character, so the trailing % matches any trailing spaces and nothing else
+// in the pattern can match a space.
+func likeIgnoresTrailingSpaces(args []expression.Expression) bool {
+	if len(args) < 2 {
+		return false
+	}
+	if _, ok := args[0].(*expression.Column); !ok {
+		return false
+	}
+	pattern, ok := args[1].(*expression.Constant)
+	if !ok || pattern.DeferredExpr != nil || pattern.ParamMarker != nil || pattern.Value.Kind() != types.KindString {
+		return false
+	}
+	escape := byte('\\')
+	if len(args) > 2 {
+		e, ok := args[2].(*expression.Constant)
+		if !ok || e.DeferredExpr != nil || e.ParamMarker != nil || e.Value.Kind() != types.KindInt64 {
+			return false
+		}
+		escape = byte(e.Value.GetInt64())
+	}
+	p := pattern.Value.GetString()
+	return strings.HasSuffix(p, "%") && !strings.ContainsAny(p, " _") && strings.IndexByte(p, escape) < 0
 }
 
 // castMatchesColumnValue reports whether CAST(generation expression AS col's
@@ -399,7 +435,14 @@ func fractionOfBasePoints(
 	if total <= 0 {
 		return -1
 	}
-	return matched / total
+	// The estimate of baseConds is at most the table's row count, while each
+	// point that doesn't occur still gets the estimate of a value outside the
+	// statistics. So over many such points, total exceeds the estimate of
+	// baseConds, and the fraction must be of that estimate.
+	if realtime := float64(coll.RealtimeCount); realtime > 0 && total > realtime {
+		total = realtime
+	}
+	return min(matched/total, 1)
 }
 
 // isSafeToEvaluate reports whether evaluating expr while planning can't change

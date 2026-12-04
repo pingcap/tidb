@@ -1147,6 +1147,10 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 	}
 	require.InDelta(t, 0.001, selectivityOfWhere(t, tk, stats16,
 		"select * from t16 where c in ("+strings.Join(inList, ",")+") and g = 4"), 0.0005)
+	// The points that don't occur get the estimate of an unknown value each,
+	// which must not dilute the frequent one: c in (...) is at most every row.
+	require.InDelta(t, 0.999, selectivityOfWhere(t, tk, stats16,
+		"select * from t16 where c in ("+strings.Join(inList, ",")+") and g = 2"), 0.01)
 
 	// A string point stands for a single value only in c's own collation. With
 	// c in utf8mb4_general_ci, c = 'A' matches 'A' and 'a', which g in
@@ -1200,6 +1204,23 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 	estRows = getTableReaderEstRows(t, tk, "select * from t13 where g = 1")
 	require.Less(t, estRows, 500.0)
 	require.Equal(t, estRows, getTableReaderEstRows(t, tk, "select * from t13 where g = 2"))
+	// Nor can a NO PAD comparison or a LIKE or REGEXP pattern that can tell
+	// trailing spaces apart be estimated from 'a'. g = 'a' in a NO PAD
+	// collation matches no row ('a ' differs), but every value of c's
+	// statistics; the patterns match every row, but no value of them.
+	tk.MustExec(`create table t18(id int primary key, c varchar(8) collate utf8mb4_bin,
+		g varchar(8) collate utf8mb4_bin as (lower(c)) virtual)`)
+	tk.MustExec(`insert into t18(id, c)
+		select x.a, 'A ' from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t18 all columns with 64 buckets, 100 topn")
+	tk.MustQuery("select count(*) from t18 where g = 'a' collate utf8mb4_0900_bin").Check(testkit.Rows("0"))
+	require.Less(t, getTableReaderEstRows(t, tk, "select * from t18 where g = 'a' collate utf8mb4_0900_bin"), 500.0)
+	for _, cond := range []string{"g like '% '", "g like 'a_'", "g regexp ' $'"} {
+		tk.MustQuery("select count(*) from t18 where " + cond).Check(testkit.Rows("1000"))
+		require.Greater(t, getTableReaderEstRows(t, tk, "select * from t18 where "+cond), 1.0, cond)
+	}
+	// A pattern ending in % that has no space or _ is still estimated from c.
+	require.InDelta(t, 1000.0, getTableReaderEstRows(t, tk, "select * from t18 where g like 'a%'"), 1)
 
 	// The statistics of c are loaded for lc without the indexes on c or on the
 	// other virtual columns over c, which the estimate doesn't use.
@@ -1241,11 +1262,15 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 	// t15's column ID.
 	tk.MustQuery("explain select * from t join t15 on t.id = t15.id where t15.g = 7")
 	tk.MustExec("set @@tidb_stats_load_sync_wait = 3000")
+	cID := tbl15.Meta().FindPublicColumnByName("c").ID
+	queuedC := false
 	for _, item := range asyncload.AsyncLoadHistogramNeededItems.AllItems() {
 		if item.TableID == tbl15.Meta().ID && !item.IsIndex {
 			require.NotNil(t, tbl15.Meta().GetColumnByID(item.ID), "queued column %d", item.ID)
+			queuedC = queuedC || item.ID == cID
 		}
 	}
+	require.True(t, queuedC, "t15.c is not queued for loading")
 
 	// The index (k, g) covers k = 1 and g = 0, so the node for g and h together
 	// partially overlaps it; h = 0 is still estimated from c on its own:
