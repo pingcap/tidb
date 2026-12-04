@@ -461,22 +461,26 @@ func TestKillDuringIndexHashJoinProbe(t *testing.T) {
 	mustKeepOrder(ordered)
 	queries = append(queries, ordered)
 
-	fp := "github.com/pingcap/tidb/pkg/executor/join/killedDuringIndexHashJoinProbe"
-	require.NoError(t, failpoint.Enable(fp, "return(true)"))
+	probeFP := "github.com/pingcap/tidb/pkg/executor/join/killedDuringIndexHashJoinProbe"
+	require.NoError(t, failpoint.Enable(probeFP, "return(true)"))
+	t.Cleanup(func() {
+		require.NoError(t, failpoint.Disable(probeFP))
+	})
 	for _, q := range queries {
 		err := tk.QueryToErr(q)
 		require.Equal(t, exeerrors.ErrQueryInterrupted, err, q)
 	}
-	require.NoError(t, failpoint.Disable(fp))
+	// Disable it before the next phase so that phase checks its own checkpoint.
+	require.NoError(t, failpoint.Disable(probeFP))
 
 	// Hot key, semi join that keeps the outer order and matches no row, so every
 	// pair is checked when matching the collected inner rows of each outer row.
 	orderedNone := hot("select /*+ INL_HASH_JOIN(i@sel_2) */ o.id from %s o where exists (select 1 from %s i where i.k = o.k and mod(i.id, 2) > mod(o.v, 2) + 5) order by o.id")
 	mustKeepOrder(orderedNone)
-	fp = "github.com/pingcap/tidb/pkg/executor/join/killedDuringIndexHashJoinMatchInOrder"
-	require.NoError(t, failpoint.Enable(fp, "return(true)"))
+	matchInOrderFP := "github.com/pingcap/tidb/pkg/executor/join/killedDuringIndexHashJoinMatchInOrder"
+	require.NoError(t, failpoint.Enable(matchInOrderFP, "return(true)"))
 	defer func() {
-		require.NoError(t, failpoint.Disable(fp))
+		require.NoError(t, failpoint.Disable(matchInOrderFP))
 	}()
 	err := tk.QueryToErr(orderedNone)
 	require.Equal(t, exeerrors.ErrQueryInterrupted, err, orderedNone)
