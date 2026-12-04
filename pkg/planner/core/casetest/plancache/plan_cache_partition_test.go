@@ -313,3 +313,37 @@ partition by hash (a) partitions 3`)
 	require.False(t, tk.Session().GetSessionVars().FoundInPlanCache)
 	tk.MustQuery(`show warnings`).Check(testkit.Rows("Warning 1105 skip prepared plan-cache: query accesses partitioned tables is un-cacheable if tidb_partition_pruning_mode = 'static'"))
 }
+
+// TestPlanCacheGlobalIndexPartitionPruning is for https://github.com/pingcap/tidb/issues/74187.
+func TestPlanCacheGlobalIndexPartitionPruning(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`set tidb_partition_prune_mode = 'dynamic'`)
+	tk.MustExec(`drop table if exists t`)
+	tk.MustExec(`create table t (p int, b int, c int, key g(b) global)
+		partition by range(p) (partition p0 values less than (10), partition p1 values less than (20))`)
+	tk.MustExec(`insert into t values (1, 7, 100), (11, 7, 200)`)
+	tk.MustExec(`analyze table t`)
+
+	tk.MustExec(`prepare st from 'select c from t force index(g) where p = ? and b = 7'`)
+	tk.MustExec(`set @p = 1`)
+	tk.MustQuery(`execute st using @p`).Check(testkit.Rows("100"))
+	tk.MustQuery(`execute st using @p`).Check(testkit.Rows("100"))
+	tk.MustExec(`set @p = 11`)
+	tk.MustQuery(`execute st using @p`).Check(testkit.Rows("200"))
+	// Flags are checked after the rows, so the rows are what fails without the fix.
+	require.False(t, tk.Session().GetSessionVars().FoundInPlanCache)
+	tk.MustQuery(`show warnings`).Check(testkit.Rows("Warning 1105 skip prepared plan-cache: global index with partition pruning depending on parameters"))
+	tk.MustExec(`set @p = 1`)
+	tk.MustQuery(`execute st using @p`).Check(testkit.Rows("100"))
+	tk.MustExec(`set @p = 100`)
+	tk.MustQuery(`execute st using @p`).Check(testkit.Rows())
+
+	// No parameter in the conditions, so the plan stays cacheable.
+	tk.MustExec(`prepare st2 from 'select c from t force index(g) where p = 11 and b = 7 limit ?'`)
+	tk.MustExec(`set @c = 5`)
+	tk.MustQuery(`execute st2 using @c`).Check(testkit.Rows("200"))
+	tk.MustQuery(`execute st2 using @c`).Check(testkit.Rows("200"))
+	require.True(t, tk.Session().GetSessionVars().FoundInPlanCache)
+}
