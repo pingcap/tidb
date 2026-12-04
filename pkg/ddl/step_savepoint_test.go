@@ -827,6 +827,41 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 		require.Equal(t, model.JobStateCancelling, restored.MultiSchemaInfo.SubJobs[0].State)
 		require.Equal(t, model.JobStateRollingback, restored.MultiSchemaInfo.SubJobs[1].State)
 		require.Equal(t, model.JobStateCancelled, restored.MultiSchemaInfo.SubJobs[2].State)
+
+		// A failed sub-job still at StateNone must fall through to Cancelling so
+		// convertJob2RollbackJob cancels it without publishing a no-op rollback version.
+		noneJob := &model.Job{
+			ID:      32,
+			Version: model.JobVersion2,
+			Type:    model.ActionMultiSchemaChange,
+			State:   model.JobStateRunning,
+			MultiSchemaInfo: &model.MultiSchemaInfo{
+				Revertible: true,
+				SubJobs: []*model.SubJob{
+					{Type: model.ActionModifyColumn, State: model.JobStateRunning, SchemaState: model.StateNone, Revertible: false},
+					{Type: model.ActionModifyColumn, State: model.JobStateRunning, SchemaState: model.StateNone, Revertible: false},
+				},
+			},
+		}
+		noneBytes, err := noneJob.Encode(true)
+		require.NoError(t, err)
+		noneSP, err := captureStepSavepoint(w.sess, txn, model.NewJobW(noneJob, noneBytes))
+		require.NoError(t, err)
+
+		noneSub1 := noneJob.MultiSchemaInfo.SubJobs[1]
+		noneSub1.State = model.JobStateRollingback
+		noneProxy := noneSub1.ToProxyJob(noneJob, 1)
+		modErr := errors.New("mock update version error")
+		noneProxy.Error = toTError(modErr)
+		noneCtx := &jobContext{ctx: ctx, logger: zap.NewNop(), metaMut: meta.NewMutator(txn)}
+		_, err = discardRevertibleSubJobFailure(noneCtx, noneJob, 1, 0, noneSub1, &noneProxy, runStepResult{err: modErr})
+		require.Error(t, err)
+
+		restoredNone, err := noneSP.restoreJob(noneCtx, noneJob, noneCtx.stepOutcome.err, noneCtx.stepOutcome.panicked, noneCtx.stepOutcome.applyJobDelta)
+		require.NoError(t, err)
+		require.Equal(t, model.JobStateRollingback, restoredNone.State)
+		require.Equal(t, model.JobStateCancelling, restoredNone.MultiSchemaInfo.SubJobs[0].State)
+		require.Equal(t, model.JobStateCancelling, restoredNone.MultiSchemaInfo.SubJobs[1].State)
 	})
 
 	t.Run("restored baseline preserves RawArgs in persisted row even if outcome updateRawArgs is true", func(t *testing.T) {

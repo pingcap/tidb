@@ -104,13 +104,21 @@ func discardRevertibleSubJobFailure(
 		if !res.panicked {
 			preserveRetryableSubJobProgress(restored, subIdx, prevSnapshotVer, postSubSnapshot, res.err)
 		}
-		if !postSubSnapshot.IsNormal() && restored.MultiSchemaInfo != nil && subIdx < len(restored.MultiSchemaInfo.SubJobs) {
-			dstSub := restored.MultiSchemaInfo.SubJobs[subIdx]
-			switch postSubSnapshot.State {
-			case model.JobStateRollingback, model.JobStateCancelled, model.JobStateCancelling:
-				dstSub.State = postSubSnapshot.State
+		if !postSubSnapshot.IsNormal() && restored.MultiSchemaInfo != nil {
+			if subIdx < len(restored.MultiSchemaInfo.SubJobs) {
+				dstSub := restored.MultiSchemaInfo.SubJobs[subIdx]
+				if postSubSnapshot.State == model.JobStateCancelled ||
+					(postSubSnapshot.State == model.JobStateRollingback && dstSub.SchemaState != model.StateNone) {
+					// Keep Rollingback when the failed sub-job already published
+					// non-public metadata in an earlier step (e.g. ActionAddForeignKey
+					// in StateWriteOnly, whose cancel handler rolls forward instead of
+					// dropping the FK). Sub-jobs still at StateNone fall through to
+					// Cancelling so convertJob2RollbackJob can cancel them directly
+					// without publishing a no-op rollback schema version.
+					dstSub.State = postSubSnapshot.State
+				}
 			}
-			handleRevertibleException(restored, dstSub, failedSubErr)
+			handleRevertibleException(restored, &model.SubJob{State: postSubSnapshot.State}, failedSubErr)
 		}
 	})
 	outcome.panicked = res.panicked
