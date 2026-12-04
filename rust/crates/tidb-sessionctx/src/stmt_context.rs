@@ -582,7 +582,7 @@ pub struct StmtCtxShared {
     /// Go `StmtCtx.ReadFromTableCache`: a read of this statement was served
     /// by a cached table's in-memory copy.
     read_from_table_cache: AtomicBool,
-    /// Go `ExecStmt.PointGet`: the statement ran the short point-get path.
+    /// The statement ran the short point-get path (Go's `ExecStmt.PointGet`).
     short_point_get: AtomicBool,
 }
 
@@ -620,13 +620,14 @@ impl StmtCtxShared {
         self.read_from_table_cache.store(value, Ordering::Release);
     }
 
-    /// Go `ExecStmt.PointGet`.
+    /// Whether the statement ran the short point-get path (Go's
+    /// `ExecStmt.PointGet` in place of `runStmt`).
     #[must_use]
     pub fn short_point_get(&self) -> bool {
         self.short_point_get.load(Ordering::Acquire)
     }
 
-    /// Go `ExecStmt.PointGet = value`.
+    /// Records whether the statement ran the short point-get path.
     pub fn set_short_point_get(&self, value: bool) {
         self.short_point_get.store(value, Ordering::Release);
     }
