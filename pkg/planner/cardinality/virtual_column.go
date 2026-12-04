@@ -348,11 +348,11 @@ func virtualColumnStatsNodes(
 
 // fractionOfBasePoints returns the fraction of the rows whose base value
 // satisfies the point conditions baseConds (see isPointCondition) that also
-// satisfy conds, with each of vcols substituted. Each point is weighted by the
-// number of rows that base's statistics estimate for it, so a frequent point
-// counts more than a rare one, as it does in the estimate of baseConds. It
-// returns -1 when no point satisfies baseConds or the conditions can't be
-// evaluated.
+// satisfy conds, with each of vcols substituted: the row count that base's
+// statistics estimate for the points satisfying both, over that for the
+// points satisfying baseConds. So a frequent point counts more than a rare
+// one, as it does in the estimate of baseConds. It returns -1 when no point
+// satisfies baseConds or the conditions can't be evaluated.
 func fractionOfBasePoints(
 	ctx planctx.PlanContext,
 	coll *statistics.HistColl,
@@ -413,36 +413,51 @@ func fractionOfBasePoints(
 	if err != nil {
 		return -1
 	}
+	// Each set of points is estimated in one call, as c's own node estimates
+	// the point conditions: a call estimates at least one row, so estimating
+	// each point on its own would count a row for every point that doesn't
+	// occur.
+	// A value in several point conditions is a single point.
 	collator := collate.GetCollator(base.RetType.GetCollate())
-	var matched, total float64
+	var pointRanges, matchedRanges []*ranger.Range
+	seen := make(map[string]struct{}, points.NumRows())
 	for i := range points.NumRows() {
 		if !isPoint[i] {
 			continue
 		}
 		value := points.GetRow(i).GetDatum(0, base.RetType)
-		rg := &ranger.Range{
-			LowVal: []types.Datum{value}, HighVal: []types.Datum{value}, Collators: []collate.Collator{collator},
-		}
-		rows, err := GetRowCountByColumnRanges(ctx, coll, base.UniqueID, []*ranger.Range{rg}, false)
+		key, err := value.ToString()
 		if err != nil {
 			return -1
 		}
-		total += rows.Est
+		key = string(rune(value.Kind())) + key
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		rg := &ranger.Range{
+			LowVal: []types.Datum{value}, HighVal: []types.Datum{value}, Collators: []collate.Collator{collator},
+		}
+		pointRanges = append(pointRanges, rg)
 		if matches[i] {
-			matched += rows.Est
+			matchedRanges = append(matchedRanges, rg)
 		}
 	}
-	if total <= 0 {
+	if len(pointRanges) == 0 {
 		return -1
 	}
-	// The estimate of baseConds is at most the table's row count, while each
-	// point that doesn't occur still gets the estimate of a value outside the
-	// statistics. So over many such points, total exceeds the estimate of
-	// baseConds, and the fraction must be of that estimate.
-	if realtime := float64(coll.RealtimeCount); realtime > 0 && total > realtime {
-		total = realtime
+	total, err := GetRowCountByColumnRanges(ctx, coll, base.UniqueID, pointRanges, false)
+	if err != nil || total.Est <= 0 {
+		return -1
 	}
-	return min(matched/total, 1)
+	if len(matchedRanges) == 0 {
+		return 0
+	}
+	matched, err := GetRowCountByColumnRanges(ctx, coll, base.UniqueID, matchedRanges, false)
+	if err != nil {
+		return -1
+	}
+	return min(matched.Est/total.Est, 1)
 }
 
 // isSafeToEvaluate reports whether evaluating expr while planning can't change

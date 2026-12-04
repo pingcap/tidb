@@ -1147,10 +1147,27 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 	}
 	require.InDelta(t, 0.001, selectivityOfWhere(t, tk, stats16,
 		"select * from t16 where c in ("+strings.Join(inList, ",")+") and g = 4"), 0.0005)
-	// The points that don't occur get the estimate of an unknown value each,
-	// which must not dilute the frequent one: c in (...) is at most every row.
+	// The points that don't occur must not dilute the frequent one: the
+	// points are estimated together, as c in (...) is on its own.
 	require.InDelta(t, 0.999, selectivityOfWhere(t, tk, stats16,
 		"select * from t16 where c in ("+strings.Join(inList, ",")+") and g = 2"), 0.01)
+	// Also when most rows are outside the IN list, so that c in (...) is far
+	// below the table's row count: 999 of 10,000 rows.
+	tk.MustExec("set @@cte_max_recursion_depth = 10000")
+	tk.MustExec("create table t19(id int primary key, c int, g bigint as (c * 2) virtual)")
+	tk.MustExec(`insert into t19(id, c)
+		select x.a, if(x.a <= 999, 1, 3000) from (with recursive x as (select 1 as a union all select a + 1 from x where a < 10000) select a from x) as x`)
+	tk.MustExec("set @@cte_max_recursion_depth = default")
+	tk.MustExec("analyze table t19 all columns with 64 buckets, 100 topn")
+	getTableReaderEstRows(t, tk, "select * from t19 where g > 0")
+	tbl19, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t19"))
+	require.NoError(t, err)
+	stats19 := h.GetPhysicalTableStats(tbl19.Meta().ID, tbl19.Meta())
+	require.InDelta(t, 0.0999, selectivityOfWhere(t, tk, stats19,
+		"select * from t19 where c in ("+strings.Join(inList, ",")+") and g = 2"), 0.001)
+	// A value in several point conditions counts once.
+	require.InDelta(t, 0.0999, selectivityOfWhere(t, tk, stats19,
+		"select * from t19 where c in (1, 2, 3) and c in (1, 2, 4) and g = 2"), 0.001)
 
 	// A string point stands for a single value only in c's own collation. With
 	// c in utf8mb4_general_ci, c = 'A' matches 'A' and 'a', which g in
