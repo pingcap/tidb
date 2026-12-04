@@ -517,11 +517,12 @@ fn noop_function_gate() {
     session.run("SELECT b FROM t FOR UPDATE NOWAIT").unwrap();
     session.run("SELECT b FROM t FOR UPDATE OF t").unwrap();
 
-    // Captured: the shared lock and SQL_CALC_FOUND_ROWS are 1235.
+    // Captured: the shared lock is 1235. SQL_CALC_FOUND_ROWS has a native
+    // count plan since Go master 2bb0d68d5da.
+    session.run("SELECT SQL_CALC_FOUND_ROWS b FROM t LIMIT 1").unwrap();
     for sql in [
         "SELECT b FROM t FOR SHARE",
         "SELECT b FROM t LOCK IN SHARE MODE",
-        "SELECT SQL_CALC_FOUND_ROWS b FROM t LIMIT 1",
         "SELECT b FROM t GROUP BY b DESC",
     ] {
         assert!(

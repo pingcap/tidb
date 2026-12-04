@@ -104,11 +104,16 @@ impl PendingQuery {
             execute_opened_at: _,
         } = self;
         session.set_last_result_names(record_set.output_names().to_vec(), record_set.current_db());
-        let result = record_set.collect();
+        let result = record_set.collect_with_found_rows();
         context.drain_fold_warnings();
         session.drain_eval_warnings(&context);
+        // Go `recordSet.Next` at EOF: the root executor's total (an EXPLAIN
+        // ANALYZE recorded its analyzed one), else the rows returned.
+        if let Ok(((_, rows), total)) = &result {
+            session.set_found_rows(total.or_else(|| context.found_rows()).unwrap_or(rows.len() as u64));
+        }
         let finished = transaction_end.finish(session);
-        let (columns, rows) = result?;
+        let ((columns, rows), _) = result?;
         finished?;
         Ok(StmtOutput::Rows { columns, rows })
     }
@@ -214,9 +219,20 @@ impl StatementRecordSet {
         match &result {
             // Go chunkRowRecordSet does not update LastFoundRows while replaying retained rows.
             Ok(()) if retained => {}
+            // Go `recordSet.Next`: an empty chunk after a successful read is
+            // EOF, which publishes the root executor's total, else the rows
+            // returned.
             Ok(()) if req.num_rows() == 0 => {
                 self.exhausted = true;
-                session.session_vars_mut().last_found_rows = self.found_rows;
+                if let Some(total) = self
+                    .query
+                    .record_set
+                    .found_rows()
+                    .or_else(|| self.query.context.found_rows())
+                {
+                    self.found_rows = total;
+                }
+                session.set_found_rows(self.found_rows);
             }
             Ok(()) => self.found_rows += req.num_rows() as u64,
             Err(error) => {
@@ -367,6 +383,9 @@ pub trait RecordSetSession: crate::stmt_ctx_build::ResetContextOfStmt {
     fn set_last_result_names(&mut self, names: Vec<tidb_datatype::FieldNameMetadata>, current_db: &str);
     /// Go `ExecStmt.FinishExecuteStmt`: the statement's completion state.
     fn finish_statement_state(&mut self, result: &Result<StatementCompletion, DriverError>);
+    /// Go `recordSet.Next` at EOF: `StmtCtx.SetFoundRows(rows)`, and
+    /// `LastFoundRows = rows` unless `StmtCtx.PreserveFoundRows`.
+    fn set_found_rows(&mut self, rows: u64);
     /// Go `StmtCtx`'s write-response phase duration.
     fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration);
     /// The cells the result writer sent, for the statement's observation.

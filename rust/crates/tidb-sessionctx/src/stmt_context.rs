@@ -511,6 +511,9 @@ pub struct LogicalPlanBuildState {
     tracker: Option<(bool, tidb_context::PlanCacheType, String, bool, bool)>,
     skip_plan_cache_reason: Option<String>,
     plan_cache_unqualified: Option<String>,
+    /// Go `ignoreCalcFoundRows`: a view expanded by one round can fall
+    /// back to the noop, which the next round must not inherit.
+    ignore_calc_found_rows: bool,
 }
 
 impl std::ops::Deref for StmtContext {
@@ -612,6 +615,10 @@ pub struct StmtContextSessionState {
     pub planned_apply: Arc<AtomicBool>,
     /// The session's cell for Go `StmtCtx.ReadFromTableCache`.
     pub read_from_table_cache: Arc<AtomicBool>,
+    /// The session's cell for Go `StmtCtx.IgnoreCalcFoundRows`.
+    pub ignore_calc_found_rows: Arc<AtomicBool>,
+    /// The session's cell for Go `StmtCtx.mu.foundRows`.
+    pub found_rows: Arc<Mutex<Option<u64>>>,
     /// The session's cell for Go `ExecStmt.PointGet`'s short path.
     pub short_point_get: Arc<AtomicBool>,
     /// The session's cell for Go `ExecStmt.Ti`.
@@ -703,6 +710,8 @@ impl Default for StmtContextSessionState {
             row_id_shards: Arc::default(),
             planned_apply: Arc::default(),
             read_from_table_cache: Arc::default(),
+            ignore_calc_found_rows: Arc::default(),
+            found_rows: Arc::default(),
             short_point_get: Arc::default(),
             telemetry_info: Arc::default(),
             sequences: None,
@@ -1294,6 +1303,14 @@ pub struct StmtContextData {
     /// Go `StmtCtx.ReadFromTableCache`: a read of this statement was served
     /// by a cached table's in-memory copy.
     read_from_table_cache: Arc<AtomicBool>,
+    /// Go `StmtCtx.IgnoreCalcFoundRows`: `SQL_CALC_FOUND_ROWS` is ignored
+    /// for this statement because its shape has no native count plan and
+    /// `tidb_enable_noop_functions` is ON or WARN. The preprocessor and a
+    /// view expanded while planning set it.
+    ignore_calc_found_rows: Arc<AtomicBool>,
+    /// Go `StmtCtx.mu.foundRows`: the final row count `SetFoundRows` set
+    /// after successful result consumption, `None` before it.
+    found_rows: Arc<Mutex<Option<u64>>>,
     /// Go `ExecStmt.PointGet`: the statement ran the short point-get path.
     short_point_get: Arc<AtomicBool>,
     /// Go `ExecStmt.Ti`, which the executor builder writes.
@@ -1883,6 +1900,8 @@ pub struct StmtContextData {
     /// Go `SessionVars.SkipMissingPartitionStats`
     /// (`tidb_skip_missing_partition_stats`).
     skip_missing_partition_stats: bool,
+    /// Go `SessionVars.NoopFuncsMode` (`tidb_enable_noop_functions`).
+    noop_funcs_mode: tidb_variable::set_hooks::NoopFuncsMode,
     /// The sequences reachable from this statement, keyed by lowercase
     /// `db.name`.
     ///
@@ -3101,6 +3120,13 @@ context_configuration! {
         self
     }
 
+    /// Sets the statement's snapshot of `tidb_enable_noop_functions`.
+    #[must_use]
+    pub fn with_noop_funcs_mode(mut self, mode: tidb_variable::set_hooks::NoopFuncsMode) -> Self {
+        self.noop_funcs_mode = mode;
+        self
+    }
+
     /// Sets Go `SessionVars.SkipMissingPartitionStats`.
     #[must_use]
     pub fn with_skip_missing_partition_stats(mut self, skip: bool) -> Self {
@@ -3741,6 +3767,8 @@ impl StmtContext {
             runaway: session.runaway,
             index_force: Arc::default(),
             read_from_table_cache: Arc::clone(&session.read_from_table_cache),
+            ignore_calc_found_rows: Arc::clone(&session.ignore_calc_found_rows),
+            found_rows: Arc::clone(&session.found_rows),
             short_point_get: Arc::clone(&session.short_point_get),
             telemetry_info: Arc::clone(&session.telemetry_info),
             breakpoint_notify_func: session.breakpoint_notify_func,
@@ -3952,6 +3980,7 @@ impl StmtContext {
             dynamic_prune_disabled: Arc::new(AtomicBool::new(false)),
             skip_missing_partition_stats:
                 tidb_vardef::defaults::DEF_TIDB_SKIP_MISSING_PARTITION_STATS,
+            noop_funcs_mode: tidb_variable::set_hooks::NoopFuncsMode::Off,
             sequences: session.sequences,
             sequence_state: session.sequence_state,
             memory,
@@ -5217,12 +5246,16 @@ impl StmtContext {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone()
             }),
+            ignore_calc_found_rows: self.ignore_calc_found_rows(),
         }
     }
 
     /// Go `restoreLogicalPlanBuildCtx`.
     pub fn restore_logical_plan_build_ctx(&self, saved: &LogicalPlanBuildState) {
         self.truncate_warnings(saved.warnings);
+        self.0
+            .ignore_calc_found_rows
+            .store(saved.ignore_calc_found_rows, Ordering::Release);
         self.extra_warnings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5778,6 +5811,29 @@ impl StmtContext {
         self.0.short_point_get.store(true, Ordering::Release);
     }
 
+    /// Go `StmtCtx.IgnoreCalcFoundRows`.
+    #[must_use]
+    pub fn ignore_calc_found_rows(&self) -> bool {
+        self.0.ignore_calc_found_rows.load(Ordering::Acquire)
+    }
+
+    /// Go `StmtCtx.SetFoundRows`: the final row count after successful
+    /// result consumption.
+    pub fn set_found_rows(&self, rows: u64) {
+        *self.0.found_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rows);
+    }
+
+    /// Go `StmtCtx.FoundRows()`, `None` before `SetFoundRows`.
+    #[must_use]
+    pub fn found_rows(&self) -> Option<u64> {
+        *self.0.found_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Go `StmtCtx.IgnoreCalcFoundRows = true`.
+    pub fn set_ignore_calc_found_rows(&self) {
+        self.0.ignore_calc_found_rows.store(true, Ordering::Release);
+    }
+
     /// Go `StmtCtx.ReadFromTableCache`.
     #[must_use]
     pub fn read_from_table_cache(&self) -> bool {
@@ -6023,6 +6079,13 @@ impl StmtContext {
     #[must_use]
     pub fn skip_missing_partition_stats(&self) -> bool {
         self.skip_missing_partition_stats
+    }
+
+    /// The statement's snapshot of `tidb_enable_noop_functions`, which the
+    /// planner reads through `b.ctx` while expanding views.
+    #[must_use]
+    pub fn noop_funcs_mode(&self) -> tidb_variable::set_hooks::NoopFuncsMode {
+        self.noop_funcs_mode
     }
 
     /// Go `StmtCtx.UseDynamicPruneMode = false`: the statement falls back to

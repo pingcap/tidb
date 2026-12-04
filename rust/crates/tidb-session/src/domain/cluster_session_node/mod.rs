@@ -2854,6 +2854,12 @@ impl<'s> ClusterServerSession<'s> {
         // The node's own executors answer whatever shape the plan has.
         let route = self.route_for(stmt, &executor)?;
         if !matches!(route, StatementRoute::Ordinary) {
+            // Go's preprocessor writes `StmtCtx` as it walks (the noop
+            // warnings, `IgnoreCalcFoundRows`); a stored-state statement
+            // leaves the funnel whose compile phase would take that walk.
+            if let Some((_, mut scan)) = self.session.take_precompiled_preprocess(stmt) {
+                self.session.record_preprocess_effects(&mut scan);
+            }
             return Ok(CompiledStatement::StoredState(route));
         }
         // The session's FLUSH commits it the same way (`SimpleExec.autoNewTxn`).

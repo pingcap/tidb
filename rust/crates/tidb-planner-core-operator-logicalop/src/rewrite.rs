@@ -1720,11 +1720,14 @@ impl OwnedRewrite for PushDownTopN<'_> {
                     !matches!(child, LogicalPlan::TableDual(_))
                         && child.schema().is_none_or(Schema::is_empty)
                 });
+                // Go `slices.ContainsFunc(p.Exprs, HasAssignSetVarFunc)`: only
+                // an assignment of a computed value pins the TopN above; a
+                // plain `@v := col` lets it through.
                 if child_has_no_columns
                     || op
                         .exprs
                         .iter()
-                        .any(tidb_expr::evaluator::has_get_set_var_func)
+                        .any(tidb_expr::expr_util::predicates::has_assign_set_var_func)
                 {
                     self.stash.push(PendingTopN::Reattach(incoming));
                     return Descend::Children(vec![None; child_count]);

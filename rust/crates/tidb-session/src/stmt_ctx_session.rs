@@ -178,6 +178,14 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.read_from_table_cache
     }
 
+    fn ignore_calc_found_rows_ref(&self) -> &Arc<std::sync::atomic::AtomicBool> {
+        &self.ignore_calc_found_rows
+    }
+
+    fn found_rows_ref(&self) -> &Arc<std::sync::Mutex<Option<u64>>> {
+        &self.found_rows
+    }
+
     fn prepared_params_ref(&self) -> &Option<Arc<[Datum]>> {
         &self.prepared_params
     }

@@ -77,6 +77,13 @@ impl tidb_executor::record_set::RecordSetSession for Session {
         Session::finish_statement_state(self, result);
     }
 
+    fn set_found_rows(&mut self, rows: u64) {
+        *self.found_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rows);
+        if !self.vars.preserve_found_rows {
+            self.vars.last_found_rows = rows;
+        }
+    }
+
     fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration) {
         Session::add_write_sql_resp_duration(self, duration);
     }

@@ -515,6 +515,7 @@ fn go_executor_next_region(plan: &PhysicalPlan) -> Option<&'static str> {
         PhysicalPlan::CTE(_) => "*executor.CTEExec.Next",
         PhysicalPlan::CTETable(_) => "*executor.CTETableReaderExec.Next",
         PhysicalPlan::Sequence(_) => "*executor.SequenceExec.Next",
+        PhysicalPlan::CalcFoundRows(_) => "*executor.CalcFoundRowsExec.Next",
         PhysicalPlan::UnionScan(_) => "*executor.UnionScanExec.Next",
         PhysicalPlan::TableSample(_) => "*executor.TableSampleExecutor.Next",
         PhysicalPlan::Expand(_) => "*executor.ExpandExec.Next",
@@ -6814,6 +6815,28 @@ fn build_with_state(
                 rows.as_ref().clone(),
             )) as Box<dyn Executor>)
         }
+        // Go `executorBuilder.buildCalcFoundRows`: the data child, then the
+        // count child, both of the statement's one build.
+        PhysicalPlan::CalcFoundRows(_) => {
+            let [data_plan, count_plan] = plan.children() else {
+                return Err(DriverError::unsupported("CalcFoundRows needs a data and a count child"));
+            };
+            let data = build_with_state(data_plan, catalog, ctx, state)?;
+            let count = build_with_state(count_plan, catalog, ctx, state)?;
+            // Go `StmtCtx.CTEStorageMap`: the producers both builds set up.
+            let cte_producers = state
+                .cte_slots
+                .values()
+                .filter_map(|slot| slot.producer.clone())
+                .collect();
+            let schema = data.schema().clone();
+            Ok(Box::new(crate::calc_found_rows::CalcFoundRowsExec::new(
+                meta(ctx, plan, schema),
+                data,
+                count,
+                cte_producers,
+            )) as Box<dyn Executor>)
+        }
         _ => Err(DriverError::unsupported(format!(
             "physical executor construction for {} is not implemented",
             plan.base().base.tp()
@@ -7998,6 +8021,11 @@ pub(crate) fn execute_for_explain(
             if req.num_rows() == 0 {
                 break;
             }
+        }
+        // Go `ExplainExec.FoundRows`: the analyzed executor's completed
+        // total, which the EXPLAIN's result set publishes at its EOF.
+        if let Some(total) = root.found_rows() {
+            ctx.set_found_rows(total);
         }
         Ok::<(), DriverError>(())
     })();

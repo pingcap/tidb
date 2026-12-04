@@ -982,6 +982,10 @@ pub struct Session {
     /// Go `StmtCtx.ReadFromTableCache` of the statement now running, which
     /// `FinishExecuteStmt` counts.
     read_from_table_cache: Arc<std::sync::atomic::AtomicBool>,
+    /// Go `StmtCtx.IgnoreCalcFoundRows` of the statement now running.
+    pub(crate) ignore_calc_found_rows: Arc<std::sync::atomic::AtomicBool>,
+    /// Go `StmtCtx.mu.foundRows` of the statement now running.
+    pub(crate) found_rows: Arc<std::sync::Mutex<Option<u64>>>,
     /// Go `ExecStmt.PointGet`: the statement took the short point-get path.
     short_point_get: Arc<std::sync::atomic::AtomicBool>,
     /// Go `doCommit`'s `CommitDetailCtxKey` value for the running
@@ -1268,6 +1272,8 @@ impl Session {
             client_local_file_reader: None,
             planned_apply: Arc::default(),
             read_from_table_cache: Arc::default(),
+            ignore_calc_found_rows: Arc::default(),
+            found_rows: Arc::default(),
             short_point_get: Arc::default(),
             statement_commit_details: Arc::default(),
             txn_fair_locking: (false, false),
@@ -3259,6 +3265,12 @@ impl Session {
         if std::mem::take(&mut self.retrying_statement) {
             return Ok(());
         }
+        // Go `ResetContextOfStmt`'s new `StmtCtx`, once per statement (an
+        // EXECUTE's included) and before `Compile`: no count yet and no
+        // SQL_CALC_FOUND_ROWS fallback.
+        *self.found_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.ignore_calc_found_rows
+            .store(false, std::sync::atomic::Ordering::Release);
         self.begin_process_plan_info();
         // Go's fresh `StmtCtx.StaleTSOProvider` per statement.
         self.stale_tso_now = None;

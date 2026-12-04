@@ -1169,8 +1169,16 @@ impl PlanCacheStmt {
             dirty_tables: dirty_statement_tables(catalog, &self.table_keys, dirty_ids),
             relate_version: relate_versions(catalog, &self.table_keys),
         };
+        // Go: with the schema unchanged, `revalidateSQLCalcFoundRows`
+        // re-applies `tidb_enable_noop_functions`; a statement that falls
+        // back to the noop neither uses nor populates the cache, so mode
+        // changes and view-triggered fallbacks are always rechecked.
+        if let Some(ctx) = ctx {
+            crate::calc_found_rows::revalidate_sql_calc_found_rows(statement, ctx)
+                .map_err(crate::optimize::planner_error_to_driver)?;
+        }
         let refusal = environment.refusal(self.stmt_info);
-        let admitted = refusal.is_none();
+        let admitted = refusal.is_none() && !ctx.is_some_and(StmtContext::ignore_calc_found_rows);
         let cached = admitted
             .then(|| cache.get(&cache_key, &parameter_types))
             .flatten();
@@ -1221,8 +1229,9 @@ impl PlanCacheStmt {
                 let Some((mut plan, cacheable)) = generate_new_plan(bound, &ctx)? else {
                     return Ok(None);
                 };
-                // A rejected cache candidate still executes its plan once.
-                let cacheable = cacheable && admitted;
+                // A rejected cache candidate still executes its plan once;
+                // a view expanded while planning can fall back to the noop.
+                let cacheable = cacheable && admitted && !ctx.ignore_calc_found_rows();
                 // Go `generateNewPlan` caches the tree it just optimized
                 // without rebuilding it; a rebuild this tree cannot pass
                 // (a prefix column keeps its filter) fails on the next hit

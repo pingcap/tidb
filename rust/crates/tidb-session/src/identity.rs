@@ -883,12 +883,50 @@ impl Session {
         ))
     }
 
+    /// Go `Preprocess`'s walk alone, for a caller that records nothing on
+    /// the statement (an internal refresh's own session).
+    pub(crate) fn ddl_preprocess(
+        &self,
+        stmt: &tidb_ast::Stmt,
+    ) -> Result<tidb_planner::preprocess::PreprocessorReturn, DriverError> {
+        tidb_planner::preprocess::preprocess(&mut stmt.clone(), self)
+            .map_err(tidb_executor::driver::planner_error_to_driver)
+    }
+
     /// Go `Preprocess`, whose errors precede both grant checking and
     /// implicit commits.
-    pub fn validate_ddl_preprocess(&self, stmt: &tidb_ast::Stmt) -> Result<(), DriverError> {
-        tidb_planner::preprocess::preprocess(&mut stmt.clone(), self)
-            .map(drop)
-            .map_err(tidb_executor::driver::planner_error_to_driver)
+    pub fn validate_ddl_preprocess(&mut self, stmt: &tidb_ast::Stmt) -> Result<(), DriverError> {
+        let mut scan = self.ddl_preprocess(stmt)?;
+        self.record_preprocess_effects(&mut scan);
+        Ok(())
+    }
+
+    /// Go `handleUnsupportedCalcFoundRows` and `checkSelectNoopFuncs`, which
+    /// write `StmtCtx` as the walk reaches each clause: the fallback flag and
+    /// the noop warnings, taken out of `scan` so no later step records them
+    /// again.
+    pub(crate) fn record_preprocess_effects(
+        &mut self,
+        scan: &mut tidb_planner::preprocess::PreprocessorReturn,
+    ) {
+        // Go `handleUnsupportedCalcFoundRows`: the SQL_CALC_FOUND_ROWS noop
+        // warning is recorded at most once per statement, checked against
+        // the statement's warnings (planning can walk the statement again).
+        if scan.ignore_calc_found_rows {
+            self.ignore_calc_found_rows
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        for warning in std::mem::take(&mut scan.noop_warnings) {
+            if warning.message().contains("SQL_CALC_FOUND_ROWS")
+                && self.warnings.iter().any(|existing| existing.message() == warning.message())
+            {
+                continue;
+            }
+            self.append_driver_error(
+                crate::WarningLevel::Warning,
+                &tidb_executor::driver::planner_error_to_driver(warning),
+            );
+        }
     }
 
     /// Go `CheckPrivilege` (and `CheckTableLock`) over a plan's visit

@@ -1898,6 +1898,11 @@ pub(crate) fn attach2_task_in(
         // producers are wired elsewhere, not through this attach. The
         // all-MPP arm builds an MppTask over the last child's partition type
         // and carries its hash-column contract into the composed fragment.
+        // Go builds `PhysicalCalcFoundRows` after physical optimization
+        // (`NewPhysicalCalcFoundRows`); it never reaches a task attach.
+        PhysicalPlan::CalcFoundRows(_) => Err(PlanError::internal(
+            "PhysicalCalcFoundRows is built after physical optimization",
+        )),
         PhysicalPlan::Sequence(_) => {
             let mut all = vec![first];
             all.append(&mut tasks);

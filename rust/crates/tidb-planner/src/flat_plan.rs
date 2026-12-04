@@ -1581,6 +1581,8 @@ fn physical_operator_own_info(
         PhysicalPlan::Sequence(_) => {
             tidb_planner_core_operator_physicalop::PhysicalSequence::explain_info().to_owned()
         }
+        // Go `PhysicalCalcFoundRows` inherits the base `ExplainInfo`: empty.
+        PhysicalPlan::CalcFoundRows(_) => String::new(),
         // Go `PhysicalTableReader.ExplainInfo`: the table plan's ExplainID,
         // which names a scan with runtime or correlated ranges
         // `TableRangeScan` exactly as the scan's own row does.

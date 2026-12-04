@@ -9,7 +9,6 @@ A second, function-level list: `python3 -I rust/scripts/go-func-drift.py ../goma
 ## Verified gaps
 
 Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/integrationtest`, the two topics Go master dropped copied in; 2026-11-28 at 727915525b9): each row below is a statement that diverges from, or is refused against, Go master's recording.
-- 2bb0d68d5da (`expression/noop_functions`): native SQL_CALC_FOUND_ROWS / FOUND_ROWS(), 5 statements.
 - 72f98c5258b, 6bc5d4ccbac, cae12c19861 (`sessionctx/setvar`): `tidb_paging_size_bytes` (global budget applied to existing sessions), 5 statements.
 - `planner/core/indexmerge_path`, 2 statements that 50f33bcf3ed's new cases expose (its ranges are ported): EXPLAIN's index-only single multi-valued IndexMerge (`canBuildSingleMVIndexOnlyIndexMerge`, 44174cf4745, older than the branch), and the keep-order union IndexMerge with an embedded limit over an MV partial path whose trailing column carries the range (Rust plans a root TopN).
 - 7778eaf1a6b (`planner/cardinality/selectivity`): NDV for integer handles and composite unique keys, 5 statements.
@@ -126,7 +125,6 @@ Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/i
 - 0419c93284f 2026-08-25 8/9 planner: fill "explain format='ru'" results (#70631)
 - 35599163cae 2026-11-12 8/9 session: initialize MDL before starting the DDL scheduler during upgrade (#70464)
 - f840673761d 2026-11-23 8/9 session variable: Add the skip index scan variable and hint (#73436)
-- 17da27f1213 2026-11-24 8/9 planner: fall back unsupported SQL_CALC_FOUND_ROWS shapes under tidb_enable_noop_functions
 - bd9159edd1e 2026-08-07 30/34 executor: support auto-embedding generated columns (#70344)
 - 8947a33f183 2026-11-11 15/17 server: skip small packets and pool zlib and zstd compressors in the compressed protocol (
 - ea373a0d839 2026-08-05 48/55 executor: Support disk spilling for parallel Distinct Aggregate (#69591)
@@ -172,7 +170,6 @@ Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/i
 - cce8ac7d6fe 2026-09-29 5/7 ddl: account RU for add-index temp-index merge (#71650)
 - a17d9ca1220 2026-08-07 49/69 statistics: replace separate TopN merge with combined TopN+histogram merge for global stat
 - 6e7213df1bb 2026-10-14 12/17 statistics: save sampled FM sketches and merge them across partitions (#71882)
-- 2bb0d68d5da 2026-11-20 25/37 planner, executor: support native SQL_CALC_FOUND_ROWS (#73439)
 - 0b84b155df1 2026-07-24 2/3 objstore: add concurrent Azure block upload (#69887)
 - 4fc95de7828 2026-07-24 12/18 dumpformat: extract CSV framing from dumpling (#69187)
 - 4b2a5bb6c33 2026-08-10 2/3 sessionctx, config: gate FK shared-lock sysvar on next-gen (#70328)

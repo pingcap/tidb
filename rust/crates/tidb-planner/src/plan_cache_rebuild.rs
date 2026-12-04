@@ -562,6 +562,7 @@ fn bind_plan_expressions(
         | PhysicalPlan::Lock(_)
         | PhysicalPlan::UnionAll(_)
         | PhysicalPlan::Sequence(_)
+        | PhysicalPlan::CalcFoundRows(_)
         | PhysicalPlan::TableReader(_)
         | PhysicalPlan::ExchangeSender(_)
         | PhysicalPlan::IndexScan(_)

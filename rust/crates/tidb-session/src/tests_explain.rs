@@ -7275,17 +7275,18 @@ fn update_lock_and_lookup_shapes_follow_go() {
 }
 
 /// Go's preprocessor checks the statement inside an EXPLAIN: a shared lock
-/// or `SQL_CALC_FOUND_ROWS` is refused with 1235 unless noop functions are on.
+/// is refused with 1235 unless noop functions are on. (`SQL_CALC_FOUND_ROWS`
+/// has a native count plan since Go master 2bb0d68d5da.)
 #[test]
 fn explain_refuses_noop_select_clauses_like_the_bare_select() {
     let mut session = Session::new();
     session
         .run("create table te (id int primary key, x int)")
         .unwrap();
+    session.run("explain select sql_calc_found_rows * from te").unwrap();
     for sql in [
         "explain select * from te where id = 1 lock in share mode",
         "explain select * from te where x = 1 for share",
-        "explain select sql_calc_found_rows * from te",
     ] {
         let error = session.run(sql).unwrap_err();
         assert!(

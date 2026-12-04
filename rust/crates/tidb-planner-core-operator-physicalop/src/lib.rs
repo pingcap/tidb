@@ -49,6 +49,7 @@ pub mod enforce;
 pub mod final_mode_agg;
 pub mod fragment;
 pub mod fk_plan;
+pub mod physical_calc_found_rows;
 pub mod physical_table_reader;
 pub mod pushdown;
 
@@ -5177,6 +5178,8 @@ pub enum PhysicalPlan {
     UnionAll(PhysicalUnionAll),
     /// Go `physicalop.PhysicalSequence`.
     Sequence(PhysicalSequence),
+    /// Go `physicalop.PhysicalCalcFoundRows`.
+    CalcFoundRows(physical_calc_found_rows::PhysicalCalcFoundRows),
     /// Go `physicalop.PhysicalApply`.
     Apply(PhysicalApply),
     /// Go `physicalop.PhysicalTableReader`.
@@ -5260,6 +5263,7 @@ impl PhysicalPlan {
             Self::Lock(op) => &op.base,
             Self::UnionAll(op) => &op.base,
             Self::Sequence(op) => &op.base,
+            Self::CalcFoundRows(op) => &op.base,
             Self::Apply(op) => &op.hash_join.base,
             Self::TableReader(op) => &op.base,
             Self::ExchangeSender(op) => &op.base,
@@ -5310,6 +5314,7 @@ impl PhysicalPlan {
             Self::Lock(op) => &mut op.base,
             Self::UnionAll(op) => &mut op.base,
             Self::Sequence(op) => &mut op.base,
+            Self::CalcFoundRows(op) => &mut op.base,
             Self::Apply(op) => &mut op.hash_join.base,
             Self::TableReader(op) => &mut op.base,
             Self::ExchangeSender(op) => &mut op.base,
@@ -6042,6 +6047,9 @@ impl PhysicalPlan {
                 mpp: op.mpp,
             }),
             Self::Sequence(op) => Self::Sequence(PhysicalSequence {
+                base: base_of(&op.base),
+            }),
+            Self::CalcFoundRows(op) => Self::CalcFoundRows(physical_calc_found_rows::PhysicalCalcFoundRows {
                 base: base_of(&op.base),
             }),
             Self::Apply(op) => Self::Apply(PhysicalApply {

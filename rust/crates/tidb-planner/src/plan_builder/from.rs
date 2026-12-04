@@ -1675,6 +1675,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             collation,
         )
         .map_err(|error| PlanError::internal(error.compatibility_message(&view.select_sql)))?;
+        // Go: view definitions are expanded after preprocessing. Check them
+        // as inner queries, preserving legacy modifiers as noops and
+        // rejecting or falling back on non-repeatable expressions.
+        if self.building_found_rows {
+            if let tidb_ast::Stmt::Query(query) = &statement {
+                self.check_view_for_found_rows(query)?;
+            }
+        }
         let (view_hint_handler, view_hint_state) =
             tidb_hint::QBHintHandler::for_view_body(&mut statement, inherited_hints);
         let tidb_ast::Stmt::Query(query) = statement else {

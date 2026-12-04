@@ -307,6 +307,9 @@ fn build_fast_point_physical_plan(
             .optimizer_fix_control()
             .get_bool_with_default(tidb_fixcontrol::FIX_52592, false)
         || select.into_outfile.is_some()
+        // Go `TryFastPlan`: SQL_CALC_FOUND_ROWS must reach PlanBuilder to
+        // build the count branch (`shouldCalcFoundRows`).
+        || (select.calc_found_rows && !ctx.ignore_calc_found_rows())
         // Go `tryPointGetPlan` accepts a locking read and `getLockWaitTime`
         // sets `Lock` only when `PessimisticLockEligible` (autocommit off, or
         // a transaction open): an autocommit `FOR UPDATE` is a plain

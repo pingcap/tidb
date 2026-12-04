@@ -124,6 +124,14 @@ pub trait Executor: Send {
         self.transparent_child_ref().is_some_and(|child| child.agg_tree_input_empty())
     }
 
+    /// Go `Executor.FoundRows`: a completed query total, or `None` to use
+    /// returned-row counting. The result set asks only after a successful
+    /// EOF. Go's `BaseExecutorV2` answers `(0, false)`; a wrapper with no Go
+    /// executor of its own answers as the executor it wraps.
+    fn found_rows(&self) -> Option<u64> {
+        self.transparent_child_ref().and_then(|child| child.found_rows())
+    }
+
     /// Go `Executor.Detach` with `executor.Detach`'s walk of its children:
     /// whether this executor and every child of it can keep running after
     /// the session context moves on to another statement. Go's detached copy

@@ -397,9 +397,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         node: &tidb_resolve::NodeW<QueryStmt>,
         is_cte: bool,
     ) -> Result<LogicalPlan, PlanError> {
+        self.prepare_query_node(node);
+        self.build_query_stmt(&node.node, is_cte)
+    }
+
+    /// [`Self::build_query_node`]'s setup before the statement's build.
+    pub(crate) fn prepare_query_node(&mut self, node: &tidb_resolve::NodeW<QueryStmt>) {
         self.resolve_ctx = node.get_resolve_context();
         self.add_opt_flag(tidb_planner_core_rule::flags::PRUNE_COLUMNS);
-        self.build_query_stmt(&node.node, is_cte)
     }
 
     /// Go `buildResultSetNode`'s two statement arms (`:577-580`), which is how

@@ -112,6 +112,7 @@ mod tests_max_keys_read;
 mod tests_mdl_related;
 mod tests_mem_quota;
 mod tests_memory_tables;
+mod tests_calc_found_rows;
 mod tests_memtable_extractor;
 mod tests_merge_join_mixed_key_types;
 mod tests_mixed_sign_index_join;

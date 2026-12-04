@@ -169,6 +169,7 @@ pub mod analyze;
 mod aggregation_tests;
 pub mod catalog;
 pub mod create_view;
+pub mod calc_found_rows;
 pub mod cte;
 pub mod delete_pruning;
 pub mod dml_source;
@@ -766,6 +767,18 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub alloc_id_for_cte_storage: i32,
     /// Go `buildingViewStack`, the recursive-view guard.
     pub building_view_stack: BTreeSet<SchemaTableKey>,
+    /// Go `foundRowsPlan`: the logical count branch of the top-level
+    /// SELECT's `SQL_CALC_FOUND_ROWS`.
+    pub found_rows_plan: Option<LogicalPlan>,
+    /// Go `buildingFoundRows`: true while building the data and count plans
+    /// for `SQL_CALC_FOUND_ROWS`. View definitions are unavailable during
+    /// preprocessing, so their expressions are checked when expanded to keep
+    /// the two plans from reading different rows.
+    pub building_found_rows: bool,
+    /// The statement context Go's found-rows build reads through `b.ctx`
+    /// (`StmtCtx.IgnoreCalcFoundRows`, `NoopFuncsMode`, warnings); `None`
+    /// for a build that is no statement's, which never counts.
+    pub found_rows_stmt_ctx: Option<tidb_sessionctx::StmtContext>,
     /// Go `b.visitInfo`: the privileges the plan being built needs.
     pub visit_info: Vec<visit_info::VisitInfo>,
 
@@ -1883,6 +1896,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             name_map_cte: BTreeSet::new(),
             alloc_id_for_cte_storage: 0,
             building_view_stack: BTreeSet::new(),
+            found_rows_plan: None,
+            building_found_rows: false,
+            found_rows_stmt_ctx: None,
             visit_info: Vec::new(),
             sub_query_ctx: SubQueryCtx::NotHandlingSubquery,
             sub_query_hint_flags: 0,

@@ -35,9 +35,10 @@ use tidb_context::WarningLevel;
 /// Go `SessionVars.NoopFuncsMode` (`pkg/sessionctx/variable/session.go:1338`),
 /// Go's `OffInt` / `OnInt` / `WarnInt`, set by `tidb_enable_noop_functions`
 /// (`sysvar.go:2734`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum NoopFuncsMode {
     /// `OFF` (the default): a noop-only clause is refused.
+    #[default]
     Off,
     /// `ON`: the clause is accepted and does nothing.
     On,

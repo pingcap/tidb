@@ -137,7 +137,7 @@ macro_rules! plan_types {
             }
         }
 
-        const PLAN_TYPES: [&str; 64] = [$($constant),+];
+        const PLAN_TYPES: [&str; 67] = [$($constant),+];
     };
 }
 
@@ -207,6 +207,10 @@ plan_types!(
     (TYPE_PHYSICAL_CTE_SOURCE, "PhysicalCTESource"),
     // Go master appends Analyze to preserve all existing physical IDs.
     (TYPE_ANALYZE, "Analyze"),
+    (TYPE_MVIEW_DELTA_MERGE, "MViewDeltaMerge"),
+    (TYPE_MVIEW_COMPLETE_DELTA_APPLY, "MViewCompleteDeltaApply"),
+    // Go master 2bb0d68d5da: a page and its unlimited row count.
+    (TYPE_CALC_FOUND_ROWS, "CalcFoundRows"),
 );
 
 /// A plan type which intentionally has no stable physical ID.
@@ -1282,7 +1286,15 @@ mod tests {
         assert_eq!(TYPE_ANALYZE, "Analyze");
         assert_eq!(type_string_to_physical_id(TYPE_ANALYZE), 64);
         assert_eq!(physical_id_to_type_string(64), TYPE_ANALYZE);
-        assert_eq!(physical_id_to_type_string(65), "UnknownPlanID65");
+        assert_eq!(physical_id_to_type_string(68), "UnknownPlanID68");
+    }
+
+    #[test]
+    fn calc_found_rows_plan_id_matches_go_master() {
+        assert_eq!(type_string_to_physical_id(TYPE_MVIEW_DELTA_MERGE), 65);
+        assert_eq!(type_string_to_physical_id(TYPE_MVIEW_COMPLETE_DELTA_APPLY), 66);
+        assert_eq!(type_string_to_physical_id(TYPE_CALC_FOUND_ROWS), 67);
+        assert_eq!(physical_id_to_type_string(67), "CalcFoundRows");
     }
 
     #[test]

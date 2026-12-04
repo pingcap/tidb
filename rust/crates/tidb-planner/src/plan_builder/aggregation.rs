@@ -1310,8 +1310,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // They are refreshed when an aggregate argument lowers a subquery,
         // because the lowering inserts an Apply into the child.
         let (mut schema, mut names) = snapshot_schema_and_names(&plan);
-        // `:280` a `ROLLUP` block's Expand supplies the extra group keys.
-        let rollup_expand = self.current_block_expand.clone();
+        // `:275` a `ROLLUP` block's Expand supplies the extra group keys
+        // when it is this aggregation's child (`p.(*logicalop.LogicalExpand)`).
+        let rollup_expand = matches!(plan, LogicalPlan::Expand(_))
+            .then(|| self.current_block_expand.clone())
+            .flatten();
 
         let mut descriptors: Vec<AggFuncDesc> = Vec::with_capacity(agg_funcs.len());
         let mut schema_columns: Vec<Column> = Vec::with_capacity(agg_funcs.len());

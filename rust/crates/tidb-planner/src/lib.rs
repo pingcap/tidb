@@ -139,6 +139,7 @@ pub mod plan_cost_ver2;
 pub mod plan_hint;
 pub mod point_get_value;
 pub mod preprocess;
+pub mod calc_found_rows;
 pub mod transaction_control;
 pub mod show_predicate_extractor;
 pub mod show_schema;

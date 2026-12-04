@@ -148,6 +148,7 @@ pub mod mview;
 pub mod index_merge_reader;
 pub mod kv_table;
 pub mod limit;
+pub mod calc_found_rows;
 pub mod load_data;
 pub mod max_one_row;
 use tidb_variable::mem_quota;

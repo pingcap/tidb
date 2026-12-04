@@ -1664,6 +1664,9 @@ impl Session {
         }
         // Go `ResetContextOfStmt`'s new `StmtCtx`: no related tables yet.
         self.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        // Go `ResetContextOfStmt`'s `PreserveFoundRows`, by the statement it
+        // compiles (an EXECUTE's prepared statement).
+        self.vars.preserve_found_rows = preserve_found_rows(&stmt);
         self.check_sem_stmt(sql, &stmt)?;
         for warning in tidb_planner::optimize::filter_sem_restricted_hints(&mut stmt) {
             self.append_warning(WarningLevel::Warning, 1105, warning);
@@ -1688,13 +1691,9 @@ impl Session {
                 .map_err(tidb_executor::driver::planner_error_to_driver)?,
         };
         drop(region);
-        // Go `checkSelectNoopFuncs` warns as the walk reaches each clause.
-        for warning in std::mem::take(&mut scan.noop_warnings) {
-            self.append_driver_error(
-                crate::WarningLevel::Warning,
-                &tidb_executor::driver::planner_error_to_driver(warning),
-            );
-        }
+        // Go's walk writes `StmtCtx` as it goes: `IgnoreCalcFoundRows` and
+        // the noop warnings, after the reset above.
+        self.record_preprocess_effects(&mut scan);
         // An execution of a prepared statement preprocesses its EXECUTE,
         // which reads no variable under a SELECT.
         self.readonly_user_vars = std::sync::Arc::new(if prepared.is_none() {
@@ -2258,6 +2257,7 @@ impl Session {
         // failed INSERT leaves 0).
         self.statement_kind = statement_kind_of(&stmt);
         self.statement_read_only = stmt.is_read_only(true);
+
         self.begin_statement_keys_read();
         // Go `buildDo`: DO evaluates its expressions as a Projection over a
         // one-row TableDual and discards the row, so `DO @a := 1` assigns and
@@ -3328,5 +3328,44 @@ impl tidb_executor::builder::BuildSession for Session {
             Some(services) => services.ddl.alter_ddl_job(alter),
             None => Err(DriverError::Mysql(tidb_executor::operate_ddl_jobs::ddl_job_not_running(alter.job_id))),
         }
+    }
+}
+
+/// Go `ResetContextOfStmt`'s `sc.PreserveFoundRows`: plain EXPLAIN preserves
+/// the count (DESCRIBE table follows SHOW COLUMNS), as does EXPLAIN FOR
+/// CONNECTION; some SHOW statements leave `FOUND_ROWS()` unchanged in MySQL,
+/// TiDB's additional SHOW CREATE forms follow the same introspection rule,
+/// and SHOW SESSION_STATES preserves it when exporting session state.
+fn preserve_found_rows(stmt: &Stmt) -> bool {
+    use tidb_ast::{AdminStmt, ShowStmtType};
+    let Stmt::Admin(admin) = stmt else {
+        return false;
+    };
+    match admin.as_ref() {
+        AdminStmt::Explain(explain) => {
+            !matches!(explain.statement(), Some(Stmt::Admin(inner)) if matches!(inner.as_ref(), AdminStmt::Show(_)))
+                && !explain.analyze
+        }
+        AdminStmt::ExplainFor(_) => true,
+        AdminStmt::Show(show) => match show.tp {
+            // SHOW COUNT(*) WARNINGS/ERRORS sets FOUND_ROWS() to 1.
+            ShowStmtType::Warnings | ShowStmtType::Errors => !show.count_warnings_or_errors,
+            ShowStmtType::CreateTable
+            | ShowStmtType::CreateView
+            | ShowStmtType::CreateDatabase
+            | ShowStmtType::CreateUser
+            | ShowStmtType::CreateSequence
+            | ShowStmtType::CreatePlacementPolicy
+            | ShowStmtType::CreateResourceGroup
+            | ShowStmtType::Grants
+            | ShowStmtType::Privileges
+            | ShowStmtType::Profiles
+            | ShowStmtType::MasterStatus
+            | ShowStmtType::BinlogStatus
+            | ShowStmtType::ProcessList
+            | ShowStmtType::SessionStates => true,
+            _ => false,
+        },
+        _ => false,
     }
 }

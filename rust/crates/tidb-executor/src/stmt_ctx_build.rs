@@ -122,6 +122,7 @@ pub struct StatementVarSnapshot {
     index_merge: bool,
     static_partition_prune: bool,
     skip_missing_partition_stats: bool,
+    noop_funcs_mode: tidb_variable::set_hooks::NoopFuncsMode,
     select_limit: u64,
     new_only_full_group_by_check: bool,
     auto_increment_in_generated: bool,
@@ -1106,6 +1107,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .session_vars()
                 .partition_prune_mode().eq_ignore_ascii_case("static"),
             skip_missing_partition_stats: self.session_vars().skip_missing_partition_stats(),
+            noop_funcs_mode: self.session_vars().noop_funcs_mode(false),
             new_only_full_group_by_check: self.session_vars().optimizer_enable_new_only_full_group_by_check(),
             auto_increment_in_generated: self.session_vars().enable_auto_increment_in_generated(),
             primary_key_required: self.session_vars().primary_key_required(),
@@ -1554,6 +1556,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             row_id_shards: Arc::clone(&self.row_id_shards_ref()),
             planned_apply: Arc::clone(&self.planned_apply_ref()),
             read_from_table_cache: Arc::clone(self.read_from_table_cache_ref()),
+            ignore_calc_found_rows: Arc::clone(self.ignore_calc_found_rows_ref()),
+            found_rows: Arc::clone(self.found_rows_ref()),
             short_point_get: Arc::clone(self.short_point_get_ref()),
             telemetry_info: Arc::clone(self.telemetry_info_ref()),
             sequences: Some(self.sequence_snapshot()),
@@ -1655,6 +1659,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_allow_write_row_id(allow_write_row_id)
                     .with_static_partition_prune(static_partition_prune)
                     .with_skip_missing_partition_stats(skip_missing_partition_stats)
+                    .with_noop_funcs_mode(snapshot.noop_funcs_mode)
                     .with_new_only_full_group_by_check(new_only_full_group_by_check)
                     .with_auto_increment_in_generated(snapshot.auto_increment_in_generated)
                     .with_primary_key_required(
@@ -2073,7 +2078,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_index_merge(index_merge)
                 .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
                 .with_static_partition_prune(static_partition_prune)
-                .with_skip_missing_partition_stats(skip_missing_partition_stats);
+                .with_skip_missing_partition_stats(skip_missing_partition_stats)
+                .with_noop_funcs_mode(snapshot.noop_funcs_mode);
             if let Some(parameters) = &self.prepared_params_ref() {
                 let _ = ctx.with_prepared_params(Arc::clone(parameters));
             }
@@ -2215,8 +2221,19 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         if let Some(published) = published {
             self.session_vars_mut().last_insert_id = published;
         }
+        // Go `recordSet.Next` at EOF: the count `SetFoundRows` published (a
+        // `SQL_CALC_FOUND_ROWS` total), else the rows returned, unless the
+        // statement preserves the preceding `FOUND_ROWS()`.
         if let Ok(StatementCompletion::Rows(Some(rows))) = result {
-            self.session_vars_mut().last_found_rows = *rows;
+            let rows = self
+                .found_rows_ref()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or(*rows);
+            let vars = self.session_vars_mut();
+            if !vars.preserve_found_rows {
+                vars.last_found_rows = rows;
+            }
         }
         // Go preserves StmtCtx.PrevAffectedRows across SET SESSION_STATES.
         if self.session_vars().in_set_session_states_stmt {
@@ -2447,6 +2464,10 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn planned_apply_mut(&mut self) -> &mut Arc<std::sync::atomic::AtomicBool>;
     /// Go `StmtCtx.ReadFromTableCache`'s session cell.
     fn read_from_table_cache_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
+    /// Go `StmtCtx.IgnoreCalcFoundRows`'s session cell.
+    fn ignore_calc_found_rows_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
+    /// Go `StmtCtx.mu.foundRows`' session cell.
+    fn found_rows_ref(&self) -> &Arc<std::sync::Mutex<Option<u64>>>;
     /// Go `ExecStmt.PointGet`'s session cell.
     fn short_point_get_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
     /// Go `ExecStmt.Ti`'s session cell.

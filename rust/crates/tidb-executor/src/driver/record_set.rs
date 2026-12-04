@@ -31,6 +31,8 @@ pub struct RecordSet {
     memory: StatementMemory,
     init_cap: usize,
     max_chunk_size: usize,
+    /// Go `e.FoundRows()` of the root executor, read at the successful EOF.
+    found_rows: Option<u64>,
 }
 
 impl RecordSet {
@@ -53,6 +55,7 @@ impl RecordSet {
             output_names: Vec::new(),
             current_db: String::new(),
             memory,
+            found_rows: None,
         })
     }
 
@@ -149,7 +152,18 @@ impl RecordSet {
         })?;
         executor.next(req)?;
         self.memory.check()?;
+        if req.num_rows() == 0 {
+            self.found_rows = executor.found_rows();
+        }
         Ok(())
+    }
+
+    /// Go `recordSet.Next`'s `e.FoundRows()` after a successful EOF: the
+    /// root executor's completed query total, or `None` to count the
+    /// returned rows.
+    #[must_use]
+    pub const fn found_rows(&self) -> Option<u64> {
+        self.found_rows
     }
 
     /// Releases the executor once, including when its Close reports an error.
@@ -162,7 +176,13 @@ impl RecordSet {
 
     /// Materializes for consumers that explicitly require owned values,
     /// using the same chunk-producing execution as streaming consumers.
-    pub fn collect(mut self) -> Result<SelectMeta, DriverError> {
+    pub fn collect(self) -> Result<SelectMeta, DriverError> {
+        self.collect_with_found_rows().map(|(meta, _)| meta)
+    }
+
+    /// [`Self::collect`] with Go `recordSet.Next`'s `e.FoundRows()` at EOF:
+    /// the root executor's completed total, if it has one.
+    pub fn collect_with_found_rows(mut self) -> Result<(SelectMeta, Option<u64>), DriverError> {
         let types: Vec<_> = self.columns.iter().map(|(_, ty)| ty.clone()).collect();
         let mut req = self.new_chunk();
         let mut rows = Vec::new();
@@ -176,7 +196,7 @@ impl RecordSet {
             }
         }
         self.finish()?;
-        Ok((std::mem::take(&mut self.columns), rows))
+        Ok(((std::mem::take(&mut self.columns), rows), self.found_rows))
     }
 }
 

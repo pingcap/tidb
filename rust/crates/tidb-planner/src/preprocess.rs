@@ -146,6 +146,10 @@ pub struct PreprocessorReturn {
     /// Go `checkSelectNoopFuncs`' warnings under `tidb_enable_noop_functions
     /// = WARN`, in walk order.
     pub noop_warnings: Vec<PlanError>,
+    /// Go `StmtCtx.IgnoreCalcFoundRows`: the statement's
+    /// `SQL_CALC_FOUND_ROWS` has no native count plan and
+    /// `tidb_enable_noop_functions` accepted it as a noop.
+    pub ignore_calc_found_rows: bool,
 }
 
 /// Go `Preprocess`: one walk of the statement that checks what the planner
@@ -186,8 +190,10 @@ fn preprocess_with(
     ctx: &dyn PreprocessContext,
     in_prepare: bool,
 ) -> Result<PreprocessorReturn, PlanError> {
+    let found_rows = crate::calc_found_rows::FoundRowsPlacement::new(stmt);
     let mut preprocessor = Preprocessor {
         ctx,
+        found_rows,
         in_prepare,
         stmt_tp: StmtType::Invalid,
         vars_mutable: std::collections::HashSet::new(),
@@ -204,6 +210,9 @@ fn preprocess_with(
 /// Go `preprocessor`.
 struct Preprocessor<'a> {
     ctx: &'a dyn PreprocessContext,
+    /// Go `foundRowsPreprocessor`'s placement, walked with the preprocessor
+    /// (`preprocessSQLCalcFoundRows`).
+    found_rows: crate::calc_found_rows::FoundRowsPlacement,
     /// Go `preprocessor.flag & inPrepare`.
     in_prepare: bool,
     stmt_tp: StmtType,
@@ -267,9 +276,6 @@ impl Preprocessor<'_> {
             return;
         }
         let mut clauses = Vec::new();
-        if select.calc_found_rows {
-            clauses.push("SQL_CALC_FOUND_ROWS");
-        }
         // Go rewrites a shared lock to the FOR UPDATE path before the check
         // when shared-lock promotion is on.
         if share_lock(&select.lock) && !self.ctx.shared_lock_promotion() {
@@ -413,8 +419,23 @@ fn check_commit_ts_write(columns: &[&str], assignments: &[tidb_ast::Assignment])
 impl Visitor for Preprocessor<'_> {
     fn enter(&mut self, node: &mut dyn Any) -> bool {
         if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
+            // Go `foundRowsPreprocessor.Enter`, before the preprocessor's own.
+            match self.found_rows.check_select(self.ctx.noop_funcs_mode(), select) {
+                Err(err) => self.err = Some(err),
+                Ok(Some(crate::calc_found_rows::UnsupportedCalcFoundRows::Ignore(warning))) => {
+                    self.result.ignore_calc_found_rows = true;
+                    if let Some(warning) = warning {
+                        if !self.result.noop_warnings.iter().any(|existing| existing.to_string() == warning.to_string()) {
+                            self.result.noop_warnings.push(warning);
+                        }
+                    }
+                }
+                Ok(None) => {}
+            }
             self.stmt_tp = StmtType::Select;
-            self.check_select_noop_funcs(select);
+            if self.err.is_none() {
+                self.check_select_noop_funcs(select);
+            }
         } else if node.is::<tidb_ast::DeleteStmt>() {
             self.stmt_tp = StmtType::Delete;
         } else if let Some(update) = node.downcast_ref::<tidb_ast::UpdateStmt>() {
