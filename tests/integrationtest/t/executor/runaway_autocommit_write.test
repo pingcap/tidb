@@ -1,0 +1,42 @@
+USE test;
+CREATE TABLE runaway_write (i INT PRIMARY KEY, v BLOB);
+CREATE RESOURCE GROUP runaway_write_rg RU_PER_SEC=10000 QUERY_LIMIT=(RU=10 ACTION=KILL WATCH EXACT DURATION='1m');
+SET RESOURCE GROUP runaway_write_rg;
+--replace_regex /Projected RU = [0-9.]+ actual \+ [0-9.]+ estimated commit WRU/Projected RU = <actual> actual + <estimated> estimated commit WRU/
+--error 8253
+INSERT INTO runaway_write VALUES (1, REPEAT('a', 60000));
+SET RESOURCE GROUP default;
+SELECT COUNT(*) FROM information_schema.runaway_watches WHERE resource_group_name='runaway_write_rg' AND watch='Exact';
+--replace_column 1 <watch_id>
+query QUERY WATCH ADD RESOURCE GROUP runaway_write_rg ACTION DRYRUN SQL TEXT SIMILAR TO 'INSERT INTO runaway_write VALUES (9, REPEAT(\'example\', 20))';
+SELECT COUNT(*) FROM information_schema.runaway_watches WHERE resource_group_name='runaway_write_rg' AND watch='Similar';
+SET RESOURCE GROUP runaway_write_rg;
+--replace_regex /Projected RU = [0-9.]+ actual \+ [0-9.]+ estimated commit WRU/Projected RU = <actual> actual + <estimated> estimated commit WRU/
+--error 8253
+INSERT INTO runaway_write VALUES (9, REPEAT('b', 60000));
+BEGIN;
+INSERT INTO runaway_write VALUES (2, REPEAT('b', 60000));
+COMMIT;
+SET RESOURCE GROUP default;
+SELECT i, LENGTH(v) FROM runaway_write;
+CREATE RESOURCE GROUP runaway_switch_rg RU_PER_SEC=10000 QUERY_LIMIT=(RU=10 ACTION=SWITCH_GROUP(default));
+SET RESOURCE GROUP runaway_switch_rg;
+INSERT INTO runaway_write SELECT i+1, v FROM runaway_write;
+UPDATE runaway_write SET v=REPEAT('c', 60000) WHERE i=3;
+DELETE FROM runaway_write WHERE i=2;
+SET RESOURCE GROUP default;
+SELECT i, LEFT(v,1) FROM runaway_write;
+DROP RESOURCE GROUP runaway_switch_rg;
+DROP TABLE runaway_write;
+DROP RESOURCE GROUP runaway_write_rg;
+CREATE RESOURCE GROUP runaway_temp_rg RU_PER_SEC=10000 QUERY_LIMIT=(EXEC_ELAPSED='5ms' ACTION=KILL);
+CREATE TEMPORARY TABLE runaway_local (i INT);
+INSERT INTO runaway_local VALUES (7);
+SET RESOURCE GROUP runaway_temp_rg;
+--replace_regex /(ElapsedTime = |runaway exceed tidb side).*/<elapsed-time limit>]/
+--error 8253
+INSERT INTO runaway_local VALUES (SLEEP(0.05));
+SET RESOURCE GROUP default;
+SELECT i FROM runaway_local ORDER BY i;
+DROP TABLE runaway_local;
+DROP RESOURCE GROUP runaway_temp_rg;

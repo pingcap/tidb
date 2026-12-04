@@ -546,7 +546,11 @@ func (s *session) TxnInfo() *txninfo.TxnInfo {
 }
 
 func (s *session) doCommit(ctx context.Context) error {
+	w, _ := s.sessionVars.StmtCtx.RunawayChecker.(kv.WriteRunawayPolicy)
 	if !s.txn.Valid() {
+		if w != nil {
+			return w.BeforeCommit(transaction.CommitCost{})
+		}
 		return nil
 	}
 
@@ -557,7 +561,21 @@ func (s *session) doCommit(ctx context.Context) error {
 	}()
 	// check if the transaction is read-only
 	if s.txn.IsReadOnly() {
+		if w != nil {
+			return w.BeforeCommit(transaction.CommitCost{})
+		}
 		return nil
+	}
+	if w != nil {
+		var stop func()
+		ctx, stop = w.CommitContext(ctx)
+		defer stop()
+		defer func() {
+			// A canceled preparation can still own pessimistic locks.
+			if ctx.Err() != nil && s.txn.Valid() {
+				s.RollbackTxn(context.WithoutCancel(ctx))
+			}
+		}()
 	}
 	// check if the cluster is read-only
 	if !s.sessionVars.InRestrictedSQL && (vardef.RestrictedReadOnly.Load() || vardef.VarTiDBSuperReadOnly.Load()) {
@@ -602,7 +620,7 @@ func (s *session) doCommit(ctx context.Context) error {
 		return err
 	}
 
-	err = s.commitTxnWithTemporaryData(tikvutil.SetSessionID(ctx, sessVars.ConnectionID), &s.txn)
+	err = s.commitTxnWithTemporaryData(tikvutil.SetSessionID(ctx, sessVars.ConnectionID), w)
 	if err != nil {
 		err = s.handleAssertionFailure(ctx, err)
 	}
@@ -714,7 +732,18 @@ func (s *session) handleAssertionFailure(ctx context.Context, err error) error {
 	return newErr
 }
 
-func (s *session) commitTxnWithTemporaryData(ctx context.Context, txn kv.Transaction) error {
+func (s *session) commitTxnWithTemporaryData(ctx context.Context, w kv.WriteRunawayPolicy) error {
+	commit := func() error {
+		if err := s.txn.Commit(ctx); err != nil {
+			return err
+		}
+		// With no remote mutations, client-go returns without admission or a commit TS.
+		// Check the local write before publishing any staged temporary-table data.
+		if w != nil && s.txn.lastCommitTS == 0 {
+			return w.BeforeCommit(transaction.CommitCost{})
+		}
+		return nil
+	}
 	sessVars := s.sessionVars
 	txnTempTables := sessVars.TxnCtx.TemporaryTables
 	if len(txnTempTables) == 0 {
@@ -722,7 +751,7 @@ func (s *session) commitTxnWithTemporaryData(ctx context.Context, txn kv.Transac
 			ms := v.(int)
 			time.Sleep(time.Millisecond * time.Duration(ms))
 		})
-		return txn.Commit(ctx)
+		return commit()
 	}
 
 	sessionData := sessVars.TemporaryTableData
@@ -793,7 +822,7 @@ func (s *session) commitTxnWithTemporaryData(ctx context.Context, txn kv.Transac
 		}
 	}
 
-	err := txn.Commit(ctx)
+	err := commit()
 	if err != nil {
 		return err
 	}
@@ -831,6 +860,9 @@ func (s *session) doCommitWithRetry(ctx context.Context) error {
 	}()
 	if !s.txn.Valid() {
 		// If the transaction is invalid, maybe it has already been rolled back by the client.
+		if w, ok := s.sessionVars.StmtCtx.RunawayChecker.(kv.WriteRunawayPolicy); ok {
+			return w.BeforeCommit(transaction.CommitCost{})
+		}
 		return nil
 	}
 	isInternalTxn := false
@@ -3079,6 +3111,7 @@ func resetStmtTraceID(ctx context.Context, se *session) (context.Context, []byte
 
 // runStmt executes the sqlexec.Statement and commit or rollback the current transaction.
 func runStmt(ctx context.Context, se *session, s sqlexec.Statement) (rs sqlexec.RecordSet, err error) {
+	defer s.(*executor.ExecStmt).FinishWriteRunaway()
 	failpoint.Inject("assertTxnManagerInRunStmt", func() {
 		sessiontxn.RecordAssert(se, "assertTxnManagerInRunStmt", true)
 		if stmt, ok := s.(*executor.ExecStmt); ok {
@@ -6153,8 +6186,22 @@ func (s *session) NewStmtIndexUsageCollector() *indexusage.StmtIndexUsageCollect
 	return indexusage.NewStmtIndexUsageCollector(s.idxUsageCollector)
 }
 
-// usePipelinedDmlOrWarn returns the current statement can be executed as a pipelined DML.
+// IsPipelinedDML reports the effective DML mode without activating the transaction.
+func (s *session) IsPipelinedDML(ctx context.Context) bool {
+	if s.txn.Valid() {
+		return s.txn.IsPipelined()
+	}
+	if s.txn.pending() {
+		return s.txn.txnFuture.pipelined
+	}
+	return s.usePipelinedDML(ctx, nil)
+}
+
 func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
+	return s.usePipelinedDML(ctx, s.sessionVars.StmtCtx)
+}
+
+func (s *session) usePipelinedDML(ctx context.Context, warnings *stmtctx.StatementContext) bool {
 	if !s.sessionVars.BulkDMLEnabled {
 		return false
 	}
@@ -6165,16 +6212,21 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 	if stmtCtx.IsReadOnly {
 		return false
 	}
+	warn := func(err error) {
+		if warnings != nil {
+			warnings.AppendWarning(err)
+		}
+	}
 	// The Starter deploy mode schedules background workloads on separate worker
 	// instances that do not support the pipelined protocol, so fall back to the
 	// standard path there.
 	if deploymode.IsStarter() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML is not supported in this deployment. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML is not supported in this deployment. Fallback to standard mode"))
 		return false
 	}
 	vars := s.GetSessionVars()
 	if !vars.TxnCtx.EnableMDL {
-		stmtCtx.AppendWarning(
+		warn(
 			errors.New(
 				"Pipelined DML can not be used without Metadata Lock. Fallback to standard mode",
 			),
@@ -6182,30 +6234,30 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 		return false
 	}
 	if (vars.BatchCommit || vars.BatchInsert || vars.BatchDelete) && vars.DMLBatchSize > 0 && vardef.EnableBatchDML.Load() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used with the deprecated Batch DML. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML can not be used with the deprecated Batch DML. Fallback to standard mode"))
 		return false
 	}
 	if !(stmtCtx.InInsertStmt || stmtCtx.InDeleteStmt || stmtCtx.InUpdateStmt) {
 		if !stmtCtx.IsReadOnly {
-			stmtCtx.AppendWarning(errors.New("Pipelined DML can only be used for auto-commit INSERT, REPLACE, UPDATE or DELETE. Fallback to standard mode"))
+			warn(errors.New("Pipelined DML can only be used for auto-commit INSERT, REPLACE, UPDATE or DELETE. Fallback to standard mode"))
 		}
 		return false
 	}
 	if s.isInternal() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used for internal SQL. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML can not be used for internal SQL. Fallback to standard mode"))
 		return false
 	}
 	if vars.InTxn() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used in transaction. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML can not be used in transaction. Fallback to standard mode"))
 		return false
 	}
 	if !vars.IsAutocommit() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML can only be used in autocommit mode. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML can only be used in autocommit mode. Fallback to standard mode"))
 		return false
 	}
 	if s.GetSessionVars().ConstraintCheckInPlace {
 		// we enforce that pipelined DML must lazily check key.
-		stmtCtx.AppendWarning(
+		warn(
 			errors.New(
 				"Pipelined DML can not be used when tidb_constraint_check_in_place=ON. " +
 					"Fallback to standard mode",
@@ -6215,26 +6267,26 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 	}
 	is, ok := s.GetLatestInfoSchema().(infoschema.InfoSchema)
 	if !ok {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML failed to get latest InfoSchema. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML failed to get latest InfoSchema. Fallback to standard mode"))
 		return false
 	}
 	for _, t := range stmtCtx.Tables {
 		// get table schema from current infoschema
 		tbl, err := is.TableByName(ctx, ast.NewCIStr(t.DB), ast.NewCIStr(t.Table))
 		if err != nil {
-			stmtCtx.AppendWarning(errors.New("Pipelined DML failed to get table schema. Fallback to standard mode"))
+			warn(errors.New("Pipelined DML failed to get table schema. Fallback to standard mode"))
 			return false
 		}
 		if tbl.Meta().IsView() {
-			stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used on view. Fallback to standard mode"))
+			warn(errors.New("Pipelined DML can not be used on view. Fallback to standard mode"))
 			return false
 		}
 		if tbl.Meta().IsSequence() {
-			stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used on sequence. Fallback to standard mode"))
+			warn(errors.New("Pipelined DML can not be used on sequence. Fallback to standard mode"))
 			return false
 		}
 		if vars.ForeignKeyChecks && (len(tbl.Meta().ForeignKeys) > 0 || len(is.GetTableReferredForeignKeys(t.DB, t.Table)) > 0) {
-			stmtCtx.AppendWarning(
+			warn(
 				errors.New(
 					"Pipelined DML can not be used on table with foreign keys when foreign_key_checks = ON. Fallback to standard mode",
 				),
@@ -6242,7 +6294,7 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 			return false
 		}
 		if tbl.Meta().TempTableType != model.TempTableNone {
-			stmtCtx.AppendWarning(
+			warn(
 				errors.New(
 					"Pipelined DML can not be used on temporary tables. " +
 						"Fallback to standard mode",
@@ -6251,7 +6303,7 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 			return false
 		}
 		if tbl.Meta().TableCacheStatusType != model.TableCacheStatusDisable {
-			stmtCtx.AppendWarning(
+			warn(
 				errors.New(
 					"Pipelined DML can not be used on cached tables. " +
 						"Fallback to standard mode",
@@ -6264,7 +6316,7 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 	// tidb_dml_type=bulk will invalidate the config pessimistic-auto-commit.
 	// The behavior is as if the config is set to false. But we generate a warning for it.
 	if config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Load() {
-		stmtCtx.AppendWarning(
+		warn(
 			errors.New(
 				"pessimistic-auto-commit config is ignored in favor of Pipelined DML",
 			),

@@ -39,6 +39,7 @@ type Checker struct {
 	manager           *Manager
 	resourceGroupName string
 	originalSQL       string
+	writeSQL          string
 	sqlDigest         string
 	planDigest        string
 
@@ -92,6 +93,19 @@ func NewChecker(
 
 // DeriveChecker derives a RunawayChecker from the given resource group
 func (rm *Manager) DeriveChecker(resourceGroupName, originalSQL, sqlDigest, planDigest string, startTime time.Time) *Checker {
+	return rm.deriveChecker(resourceGroupName, originalSQL, sqlDigest, planDigest, startTime, false)
+}
+
+// DeriveWriteChecker keeps DML literals out of watch identities and records.
+func (rm *Manager) DeriveWriteChecker(resourceGroupName, normalizedSQL, sqlDigest, planDigest string, startTime time.Time, buffered bool) *Checker {
+	checker := rm.deriveChecker(resourceGroupName, "", sqlDigest, planDigest, startTime, buffered)
+	if checker != nil {
+		checker.writeSQL = normalizedSQL
+	}
+	return checker
+}
+
+func (rm *Manager) deriveChecker(resourceGroupName, originalSQL, sqlDigest, planDigest string, startTime time.Time, write bool) *Checker {
 	// Diagnostic queries must not enforce runaway rules or produce records for
 	// the disabled background flush loop.
 	if diagnosticmode.Enabled() {
@@ -103,7 +117,7 @@ func (rm *Manager) DeriveChecker(resourceGroupName, originalSQL, sqlDigest, plan
 		return nil
 	}
 	// Only check the normal statement.
-	if len(planDigest) == 0 {
+	if len(planDigest) == 0 && !write {
 		return nil
 	}
 	if group.RunawaySettings == nil && rm.getActiveWatchCount(resourceGroupName) == 0 {
@@ -138,6 +152,9 @@ func (r *Checker) BeforeExecutor() (string, error) {
 	)
 	// Check if the query matches any specified watch rules.
 	for _, convict := range r.getConvictIdentifiers() {
+		if convict == "" {
+			continue
+		}
 		watched, action, switchGroupName, exceedCause = r.manager.examineWatchList(r.resourceGroupName, convict)
 		if !watched {
 			continue
@@ -268,6 +285,11 @@ func (r *Checker) markQuarantine(now *time.Time, exceedCause string) {
 	if r.settings == nil || r.settings.Watch == nil {
 		return
 	}
+	convict := r.getSettingConvictIdentifier()
+	// An EXACT watch must round-trip without truncation to avoid matching a prefix.
+	if convict == "" || len(convict) > maxRunawayTextBytes {
+		return
+	}
 	// If the latest group settings have been changed, do not mark quarantine.
 	group, err := r.manager.ResourceGroupCtl.GetResourceGroup(r.resourceGroupName)
 	if err != nil || group == nil || !proto.Equal(r.settings, group.RunawaySettings) {
@@ -275,7 +297,7 @@ func (r *Checker) markQuarantine(now *time.Time, exceedCause string) {
 	}
 	ttl := time.Duration(r.settings.Watch.LastingDurationMs) * time.Millisecond
 
-	r.manager.markQuarantine(r.resourceGroupName, r.getSettingConvictIdentifier(), r.settings.Watch.Type,
+	r.manager.markQuarantine(r.resourceGroupName, convict, r.settings.Watch.Type,
 		r.settings.Action, r.settings.SwitchGroupName, ttl, now, exceedCause)
 }
 

@@ -22,6 +22,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	mysql "github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/terror"
@@ -218,4 +219,44 @@ func TestQueryWatchIssue56897(t *testing.T) {
 	require.Nil(t, err)
 	_, err = tk.Exec("use mysql")
 	require.Nil(t, err)
+}
+
+func TestAutocommitWriteRunaway(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table watched (id int)")
+	require.ErrorContains(t, tk.QueryToErr("query watch add action kill sql text plan to 'insert into test.watched values (1)'"), "no plan digest")
+	require.ErrorContains(t, tk.QueryToErr("query watch add action kill sql text exact to 'replace into watched values (6)'"), "EXACT query watches are not supported")
+	tk.MustExec("replace into watched values (7)")
+	tk.MustQuery("query watch add action kill sql text similar to 'insert into watched values (1)'")
+	tk.EventuallyMustQueryAndCheck("select count(*) from information_schema.runaway_watches where watch = 'Similar'", nil, testkit.Rows("1"), 10*time.Second, 100*time.Millisecond)
+	tk.MustGetErrCode("insert into watched values (2)", mysql.ErrResourceGroupQueryRunawayQuarantine)
+	tk.MustExec("set tidb_batch_commit=on")
+	tk.MustGetErrCode("insert into watched values (8)", mysql.ErrResourceGroupQueryRunawayQuarantine)
+	tk.MustExec("set tidb_batch_commit=off")
+	tk.MustExec("prepare w from 'insert into watched values (?)'")
+	tk.MustExec("set @id=3")
+	tk.MustGetErrCode("execute w using @id", mysql.ErrResourceGroupQueryRunawayQuarantine)
+	tk.MustExec("begin")
+	tk.MustExec("insert into watched values (4)")
+	tk.MustExec("commit")
+	tk.MustExec("set autocommit=0")
+	tk.MustExec("insert into watched values (5)")
+	tk.MustExec("commit")
+	tk.MustQuery("select id from watched order by id").Check(testkit.Rows("4", "5", "7"))
+	tk.MustExec("set autocommit=1")
+	tk.MustQuery("query watch add action dryrun sql text plan to 'select * from test.watched'")
+	if kerneltype.IsClassic() {
+		tk.MustExec("create resource group runaway_bulk_rg ru_per_sec=10000 query_limit=(ru=10 action=kill)")
+		tk.MustExec("create table bulk_watched (id int primary key, v blob)")
+		tk.MustExec("set resource group runaway_bulk_rg")
+		tk.MustExec("set tidb_batch_commit=on")
+		tk.MustGetErrCode("insert into bulk_watched values (1, repeat('a', 60000))", mysql.ErrResourceGroupQueryRunawayInterrupted)
+		tk.MustExec("insert into bulk_watched values (2, 'a')")
+		tk.MustExec("set tidb_batch_commit=off")
+		tk.MustExec("set tidb_dml_type='bulk'")
+		tk.MustExec("set tidb_constraint_check_in_place=on")
+		tk.MustGetErrCode("insert into bulk_watched values (3, repeat('a', 60000))", mysql.ErrResourceGroupQueryRunawayInterrupted)
+		tk.MustQuery("select id from bulk_watched").Check(testkit.Rows("2"))
+	}
 }
