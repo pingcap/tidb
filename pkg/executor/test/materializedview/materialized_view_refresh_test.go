@@ -2880,6 +2880,111 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceUpdatesMLogDependencies(t *tes
 }
 
 func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverFailure(t *testing.T) {
+	for _, stage := range []string{"lock_phases", "refresh_before_submit", "refresh_before_lock", "lock_conflict", "cleanup"} {
+		t.Run(stage, func(t *testing.T) {
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t (a int not null, b int not null)")
+			tk.MustExec("insert into t values (1, 10)")
+			tk.MustExec("create materialized view log on t (a, b)")
+			tk.MustExec("create materialized view mv (a, s, cnt) refresh fast as select a, sum(b), count(*) from t group by a")
+			mv, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv"))
+			require.NoError(t, err)
+			mvID := mv.Meta().ID
+			lockName := fmt.Sprintf("mv_refresh_%d_%d", mv.Meta().DBID, mvID)
+			infoSQL := fmt.Sprintf("select LAST_SUCCESS_READ_TSO from mysql.tidb_mview_refresh_info where MVIEW_ID = %d", mvID)
+			expectedInfo := tk.MustQuery(infoSQL).Rows()
+			tk.MustExec("insert into t values (2, 20)")
+			tkConcurrent := newMViewTestKit(t, store)
+			tkConcurrent.MustExec("use test")
+			defer tkConcurrent.Session().ReleaseAllAdvisoryLocks()
+
+			var shadowUnlocked, buildLocked, queueUnlocked, cutoverLocked, syncLocked, cleanupUnlocked atomic.Bool
+			var attempts atomic.Int32
+			var cutoverID atomic.Int64
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterCreateShadow", func() {
+				shadowUnlocked.Store(tkConcurrent.Session().IsUsedAdvisoryLock(lockName) == 0)
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterAcquireAdvisoryLock", func() {
+				buildLocked.Store(tkConcurrent.Session().IsUsedAdvisoryLock(lockName) != 0)
+			})
+			advanceRefresh := func() {
+				tkConcurrent.MustExec("insert into t values (3, 30)")
+				tkConcurrent.MustExec("refresh materialized view mv fast")
+				expectedInfo = tkConcurrent.MustQuery(infoSQL).Rows()
+			}
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterReleaseBuildLock", func() {
+				queueUnlocked.Store(tkConcurrent.Session().IsUsedAdvisoryLock(lockName) == 0)
+				if stage == "refresh_before_submit" {
+					advanceRefresh()
+				} else if stage == "lock_conflict" {
+					require.NoError(t, tkConcurrent.Session().GetAdvisoryLock(lockName, 1))
+				}
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/mViewOutOfPlaceBeforeAcquireRefreshLock", func(job *model.Job) {
+				cutoverID.Store(job.ID)
+				if attempts.Add(1) == 1 && stage == "refresh_before_lock" {
+					// The worker already opened its optimistic DDL transaction.
+					// Its stale info-row snapshot must conflict, then reject on retry.
+					advanceRefresh()
+				}
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/mViewOutOfPlaceAfterAcquireRefreshLock", func(*model.Job) {
+				cutoverLocked.Store(tkConcurrent.Session().IsUsedAdvisoryLock(lockName) != 0)
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, ver int64) {
+				if job.Type == model.ActionMViewRefreshOutOfPlaceCutover && ver != 0 {
+					syncLocked.Store(tkConcurrent.Session().IsUsedAdvisoryLock(lockName) != 0)
+				}
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeDeliveryJob", func(job *model.Job) {
+				if job.Type == model.ActionDropMaterializedViewShadow {
+					cleanupUnlocked.Store(tkConcurrent.Session().IsUsedAdvisoryLock(lockName) == 0)
+				}
+			})
+			if stage == "cleanup" {
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewOutOfPlaceBuildErrorAfterLoadShadow", `return("mock shadow build failure")`)
+			}
+
+			err = tk.ExecToErr("refresh materialized view mv complete out of place")
+			require.True(t, shadowUnlocked.Load(), "shadow creation must not hold the refresh lock")
+			require.True(t, buildLocked.Load(), "shadow loading must hold the refresh lock")
+			if stage == "lock_phases" {
+				require.NoError(t, err)
+				require.True(t, queueUnlocked.Load())
+				require.True(t, cutoverLocked.Load())
+				require.True(t, syncLocked.Load(), "cutover lock must survive schema synchronization")
+			} else {
+				switch stage {
+				case "lock_conflict":
+					require.True(t, exeerrors.ErrMVAdvisoryLockConflict.Equal(err), "%v", err)
+					require.EqualValues(t, 1, attempts.Load(), "lock conflicts must terminate cutover")
+					require.True(t, tkConcurrent.Session().ReleaseAdvisoryLock(lockName))
+				case "cleanup":
+					require.ErrorContains(t, err, "mock shadow build failure")
+					require.True(t, cleanupUnlocked.Load(), "release the build lock before cleanup DDL")
+				default:
+					require.ErrorContains(t, err, "stale LAST_SUCCESS_READ_TSO")
+					if stage == "refresh_before_lock" {
+						require.GreaterOrEqual(t, attempts.Load(), int32(2))
+					}
+				}
+				currentMV, lookupErr := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv"))
+				require.NoError(t, lookupErr)
+				require.Equal(t, mvID, currentMV.Meta().ID)
+				require.Equal(t, expectedInfo, tk.MustQuery(infoSQL).Rows(), "failed cutover must preserve refresh info")
+				if cutoverID.Load() != 0 {
+					job, historyErr := ddl.GetHistoryJobByID(tk.Session(), cutoverID.Load())
+					require.NoError(t, historyErr)
+					require.NotNil(t, job)
+					require.Equal(t, model.JobStateCancelled, job.State)
+				}
+			}
+			require.Zero(t, tkConcurrent.Session().IsUsedAdvisoryLock(lockName))
+			tk.MustQuery("show tables like '\\_\\_mv\\_shadow\\_%'").Check(testkit.Rows())
+		})
+	}
 	t.Run("refresh_info_rollback", func(t *testing.T) {
 		store, dom := testkit.CreateMockStoreAndDomain(t)
 		tk := newMViewTestKit(t, store)

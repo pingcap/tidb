@@ -473,35 +473,21 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 	failpoint.InjectCall("refreshMaterializedViewAfterInitSession", sessVars.SQLMode, sessVars.Location().String(), refreshSctx)
 
 	mviewID = tblInfo.ID
-	advisoryLockName, err := acquireMVRefreshAdvisoryLock(refreshSctx, schemaName, tblInfo)
-	if err != nil {
-		return err
+	if refreshMode != ast.RefreshMaterializedViewModeCompleteOutOfPlace {
+		releaseLock, lockErr := acquireMVRefreshAdvisoryLock(refreshSctx, schemaName, tblInfo)
+		if lockErr != nil {
+			return lockErr
+		}
+		defer func() {
+			if releaseErr := releaseLock(); releaseErr != nil {
+				if err == nil {
+					err = releaseErr
+				} else {
+					err = errors.Annotate(err, releaseErr.Error())
+				}
+			}
+		}()
 	}
-	defer func() {
-		releasedCnt := releaseMVRefreshAdvisoryLockFully(refreshSctx, advisoryLockName)
-		if releasedCnt == 1 {
-			return
-		}
-		invariantErr := errors.Errorf(
-			"refresh materialized view: advisory lock cleanup invariant violated (lock=%s released=%d)",
-			advisoryLockName,
-			releasedCnt,
-		)
-		logutil.BgLogger().Error(
-			"refresh materialized view advisory lock cleanup invariant violated",
-			zap.String("schema", schemaName.O),
-			zap.String("mview", tblInfo.Name.O),
-			zap.Int64("schemaID", tblInfo.DBID),
-			zap.Int64("mviewID", mviewID),
-			zap.String("lockName", advisoryLockName),
-			zap.Int("releasedCount", releasedCnt),
-		)
-		if err == nil {
-			err = invariantErr
-			return
-		}
-		err = errors.Annotate(err, invariantErr.Error())
-	}()
 	// CREATE publishes input logs with ready state. Missing registration is metadata corruption.
 	registeredLogs, err := mviewutil.ReadRefreshSourceIDs(kctx, sqlExec, mviewID)
 	if err != nil {
@@ -510,7 +496,9 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 	if len(registeredLogs) == 0 {
 		return errors.Errorf("refresh materialized view: input log records are missing for %s.%s", schemaName.O, tblInfo.Name.O)
 	}
-	failpoint.InjectCall("refreshMaterializedViewAfterAcquireAdvisoryLock")
+	if refreshMode != ast.RefreshMaterializedViewModeCompleteOutOfPlace {
+		failpoint.InjectCall("refreshMaterializedViewAfterAcquireAdvisoryLock")
+	}
 	failpoint.Inject("mockRefreshMaterializedViewErrorBeforeInsertHist", func(val failpoint.Value) {
 		if msg, ok := val.(string); ok {
 			failpoint.Return(errors.New(msg))
@@ -639,8 +627,6 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 			schemaName,
 			tblInfo,
 			stepSet,
-			expectedRefreshInfo.lastSuccessReadTSO,
-			expectedRefreshInfo.lastSuccessReadTSONull,
 			refreshExecutionVars,
 		)
 		if err != nil {
@@ -1041,8 +1027,6 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 	schemaName ast.CIStr,
 	tblInfo *model.TableInfo,
 	stepSet mvRefreshStepSet,
-	expectedLastSuccessReadTSO uint64,
-	expectedLastSuccessReadTSONull bool,
 	targetExecutionVars variable.MViewExecutionSessionVars,
 ) (buildReadTSO uint64, err error) {
 	const slowOverheadThreshold = 5 * time.Second
@@ -1199,6 +1183,26 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 
 	failpoint.InjectCall("refreshMaterializedViewOutOfPlaceAfterCreateShadow")
 	failpoint.Inject("pauseRefreshMaterializedViewOutOfPlaceAfterCreateShadow", func() {})
+	// DDL queue waits must not prevent other refreshes. Serialize only the
+	// shadow build here; the cutover worker acquires its own refresh lock.
+	releaseLock, err := acquireMVRefreshAdvisoryLock(refreshSctx, schemaName, tblInfo)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if releaseErr := releaseLock(); releaseErr != nil {
+			if err == nil {
+				err = releaseErr
+			} else {
+				err = errors.Annotate(err, releaseErr.Error())
+			}
+		}
+	}()
+	lockedRefreshInfo, err := readRefreshInfoSnapshot(kctx, refreshSctx.GetSQLExecutor(), tblInfo.ID)
+	if err != nil {
+		return 0, err
+	}
+	failpoint.InjectCall("refreshMaterializedViewAfterAcquireAdvisoryLock")
 	storeName := e.Ctx().GetStore().Name()
 	if err := observeMVRefreshStep(e.stepObserver, stepSet.dataChangeOutOfPlaceLoadShadow, func() error {
 		loadShadowStart := time.Now()
@@ -1255,6 +1259,10 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 	}
 	failpoint.InjectCall("refreshMaterializedViewOutOfPlaceAfterBuildDataLoad", buildReadTSO)
 	failpoint.Inject("pauseRefreshMaterializedViewOutOfPlaceAfterBuildDataLoad", func() {})
+	if err := releaseLock(); err != nil {
+		return 0, err
+	}
+	failpoint.InjectCall("refreshMaterializedViewOutOfPlaceAfterReleaseBuildLock")
 	var shadowTableID int64
 	expectedOldMViewRevision := tblInfo.Revision
 	if err := observeMVRefreshStep(e.stepObserver, stepSet.dataChangeOutOfPlaceCutover, func() error {
@@ -1306,8 +1314,8 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 			buildReadTSO,
 			confirmedSources,
 			&expectedOldMViewRevision,
-			expectedLastSuccessReadTSO,
-			expectedLastSuccessReadTSONull,
+			lockedRefreshInfo.lastSuccessReadTSO,
+			lockedRefreshInfo.lastSuccessReadTSONull,
 			nextRefreshUnixSeconds,
 			shouldUpdateNextRefreshUnixSeconds,
 		); err != nil {
@@ -1795,19 +1803,44 @@ func acquireMVRefreshAdvisoryLock(
 	refreshSctx sessionctx.Context,
 	schemaName ast.CIStr,
 	tblInfo *model.TableInfo,
-) (string, error) {
+) (release func() error, err error) {
 	lockName := mviewutil.RefreshAdvisoryLockName(tblInfo.DBID, tblInfo.ID)
 	if err := refreshSctx.GetAdvisoryLock(lockName, mvRefreshAdvisoryLockTimeoutSec); err != nil {
 		if storeerr.ErrLockWaitTimeout.Equal(err) {
-			return lockName, exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
+			return nil, exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
 				"another refresh is running for materialized view %s.%s, please retry later",
 				schemaName.O,
 				tblInfo.Name.O,
 			))
 		}
-		return lockName, errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
-	return lockName, nil
+	// OOP releases before cutover but also defers cleanup for build failures.
+	released := false
+	return func() error {
+		if released {
+			return nil
+		}
+		released = true
+		releasedCnt := releaseMVRefreshAdvisoryLockFully(refreshSctx, lockName)
+		if releasedCnt == 1 {
+			return nil
+		}
+		invariantErr := errors.Errorf(
+			"refresh materialized view: advisory lock cleanup invariant violated (lock=%s released=%d)",
+			lockName, releasedCnt,
+		)
+		logutil.BgLogger().Error(
+			"refresh materialized view advisory lock cleanup invariant violated",
+			zap.String("schema", schemaName.O),
+			zap.String("mview", tblInfo.Name.O),
+			zap.Int64("schemaID", tblInfo.DBID),
+			zap.Int64("mviewID", tblInfo.ID),
+			zap.String("lockName", lockName),
+			zap.Int("releasedCount", releasedCnt),
+		)
+		return invariantErr
+	}, nil
 }
 
 func releaseMVRefreshAdvisoryLockFully(refreshSctx sessionctx.Context, lockName string) int {

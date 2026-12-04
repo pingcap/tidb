@@ -119,7 +119,7 @@ func TestMaterializedViewRefreshStaleSchema(t *testing.T) {
 			const reloadFailure = "github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed"
 			testfailpoint.Enable(t, reloadFailure, "return(true)")
 			var entryReached atomic.Bool
-			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterAcquireAdvisoryLock", func() {
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInsertRefreshHistRunning", func() {
 				if entryReached.CompareAndSwap(false, true) {
 					// Entry must not force a reload. The shadow/cutover DDLs still
 					// require ordinary schema synchronization afterwards.
