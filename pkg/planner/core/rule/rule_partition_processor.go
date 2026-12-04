@@ -1782,6 +1782,7 @@ func (*PartitionProcessor) resolveAccessPaths(ds *logicalop.DataSource) error {
 	if err != nil {
 		return err
 	}
+	ds.MarkSkipScanHintPath(possiblePaths)
 	// partition processor path pruning should affect the all paths.
 	allPaths := make([]*util.AccessPath, len(possiblePaths))
 	copy(allPaths, possiblePaths)
