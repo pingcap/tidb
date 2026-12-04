@@ -3148,6 +3148,12 @@ fn build_index_join(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let key_flags = |key: &tidb_expr::column::Column| key.ret_type.as_ref().map_or(0, FieldType::raw_flags);
+    let hash_key_flags: Vec<(u64, u64)> = left_keys
+        .iter()
+        .zip(right_keys)
+        .map(|(left, right)| (key_flags(left), key_flags(right)))
+        .collect();
     let other_conditions = resolve_expressions(&join.other_conditions, &condition_schema)?;
     let (probe_keys, probe_parts) = index_join_probe_shape(join)?;
     let probe_key_domains = index_join_probe_key_domains(join, &probe_parts, catalog, ctx)?;
@@ -3210,6 +3216,7 @@ fn build_index_join(
         outer,
         lookup,
         equalities,
+        hash_key_flags,
         other_conditions,
         left_types,
         right_types,
@@ -3253,6 +3260,7 @@ fn build_index_look_up_join(
     outer: Box<dyn Executor>,
     lookup: IndexLookupPlan,
     equalities: Vec<Expression>,
+    hash_key_flags: Vec<(u64, u64)>,
     other_conditions: Vec<Expression>,
     left_types: Vec<FieldType>,
     right_types: Vec<FieldType>,
@@ -3292,6 +3300,7 @@ fn build_index_look_up_join(
         outer,
         plan: lookup,
         equalities,
+        hash_key_flags,
         left_width: left_types.len(),
         joiner,
         is_outer_join: matches!(

@@ -107,6 +107,11 @@ pub struct IndexLookUpJoinBuild<C: Columns> {
     /// The join's equalities over the left-then-right row, one per hash key
     /// (Go `OuterHashKeys` / `InnerHashKeys`).
     pub equalities: Vec<Expression>,
+    /// Each hash key column's own flag word, (left, right) in `equalities`
+    /// order: Go `buildIndexLookUpJoin` hashes with the join KEY's type flags
+    /// (`SetFlag(col.RetType.GetFlag())`), so an ENUM compared with an int
+    /// hashes as its number (`EnumSetAsIntFlag`).
+    pub hash_key_flags: Vec<(u64, u64)>,
     /// The left child's width in that row.
     pub left_width: usize,
     pub joiner: Box<dyn Joiner>,
@@ -140,6 +145,8 @@ pub(super) struct IndexLookUpJoinParts<C: Columns> {
     pub(super) worker_ranges_bytes: i64,
     pub(super) runtime_stats: Option<(Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, i64)>,
     pub(super) stats: Option<Arc<IndexLookUpJoinRuntimeStats>>,
+    /// [`IndexLookUpJoinBuild::hash_key_flags`].
+    pub(super) hash_key_flags: Vec<(u64, u64)>,
 }
 
 impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoinParts<C> {
@@ -151,6 +158,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoinParts<C> {
             outer,
             plan,
             equalities,
+            hash_key_flags,
             left_width,
             joiner,
             is_outer_join,
@@ -169,6 +177,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoinParts<C> {
             return Err(ExecError::unsupported(
                 "an index lookup join key has no comparable encoding",
             ));
+        }
+        if hash_key_flags.len() != equalities.len() {
+            return Err(ExecError::internal("an index lookup join hash key has no type flags"));
         }
         let tracker = memory.operator_tracker(meta.id());
         let stats = runtime_stats
@@ -214,6 +225,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoinParts<C> {
             worker_ranges_bytes,
             runtime_stats,
             stats,
+            hash_key_flags,
         })
     }
 }

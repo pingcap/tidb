@@ -111,14 +111,25 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
         };
         let mut outer_hash = HashKeys { cols: Vec::new(), types: Vec::new() };
         let mut inner_hash = HashKeys { cols: Vec::new(), types: Vec::new() };
-        for key in &parts.shared.keys {
+        for (key, (left_flags, right_flags)) in parts.shared.keys.iter().zip(&parts.hash_key_flags) {
             let (outer_col, inner_col) = (side(key, true), side(key, false));
-            let inner_type = parts.shared.inner_types[inner_col].clone();
+            let (outer_flags, inner_flags) = if outer_is_left {
+                (*left_flags, *right_flags)
+            } else {
+                (*right_flags, *left_flags)
+            };
+            // Go `buildIndexLookUpJoin`: the hash types are the join KEY's
+            // ("When a hybrid type column is hashed multiple times, we need
+            // to distinguish what field types are used"), its flag word over
+            // the child's type.
+            let mut inner_type = parts.shared.inner_types[inner_col].clone();
+            inner_type.set_raw_flags(inner_flags);
             // Go `buildIndexLookUpJoin`: "Use the probe table's collation".
             let mut outer_type = parts.shared.outer_types[outer_col].clone();
             if outer_type.eval_type() == tidb_datatype::EvalType::String {
                 outer_type.set_collation(inner_type.collation());
             }
+            outer_type.set_raw_flags(outer_flags);
             outer_hash.cols.push(outer_col);
             outer_hash.types.push(outer_type);
             inner_hash.cols.push(inner_col);

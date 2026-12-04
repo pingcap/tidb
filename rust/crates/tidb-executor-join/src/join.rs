@@ -1150,8 +1150,16 @@ fn index_task_probes<C: Columns>(
                 continue;
             }
             let row = outer.rows.get_row(ptr);
-            let Some(hash_key) =
-                construct_datum_hash_key(keys, plan, row, outer_types, inner_types, &outer_offset, &inner_offset)
+            let Some(hash_key) = construct_datum_hash_key(
+                ctx,
+                keys,
+                plan,
+                row,
+                outer_types,
+                inner_types,
+                &outer_offset,
+                &inner_offset,
+            )?
             else {
                 encoded.append_null(0);
                 continue;
@@ -1232,11 +1240,15 @@ fn index_task_probes<C: Columns>(
     Ok(probes_by_key.into_iter().map(|(_, probe)| probe).collect())
 }
 
-/// Go `constructDatumLookupKey`'s hash key: every equality key's outer value
-/// converted into its inner column's type, or `None` when the row can match
-/// nothing -- an outer NULL under `=`, or a value the inner type cannot hold
-/// unchanged. The probe keys convert into their lookup object's columns.
-fn construct_datum_hash_key(
+/// Go `innerWorker.constructDatumLookupKey`: each outer key value converted
+/// into the inner key's type (`ConvertTo` under the statement's type
+/// context), which must compare equal to the original under the inner key's
+/// collation; a NULL in a `=` key, a conversion that overflows, or one that
+/// changes the value looks nothing up (`None`). Truncation into an ENUM or
+/// SET keeps the converted value, as Go's `ErrTruncated` exception does.
+#[allow(clippy::too_many_arguments)]
+fn construct_datum_hash_key<C: Columns>(
+    ctx: &C,
     keys: &[EquiKey],
     plan: &IndexProbePlan,
     row: Row<'_>,
@@ -1244,14 +1256,14 @@ fn construct_datum_hash_key(
     inner_types: &[FieldType],
     outer_offset: &dyn Fn(&EquiKey) -> usize,
     inner_offset: &dyn Fn(&EquiKey) -> usize,
-) -> Option<Vec<Datum>> {
+) -> Result<Option<Vec<Datum>>, ExecError> {
     let mut hash_key = Vec::with_capacity(keys.len());
     for (at, key) in keys.iter().enumerate() {
         let offset = outer_offset(key);
         let value = row.get_datum(offset, &outer_types[offset]);
         if value.is_null() {
             if !key.null_safe {
-                return None;
+                return Ok(None);
             }
             hash_key.push(value);
             continue;
@@ -1264,11 +1276,72 @@ fn construct_datum_hash_key(
         }
         let field_type = match plan.probe_keys.iter().position(|probe| *probe == at) {
             Some(probe) => &plan.probe_key_domains[probe].field_type,
-            None => inner_types.get(inner_offset(key))?,
+            None => match inner_types.get(inner_offset(key)) {
+                Some(field_type) => field_type,
+                None => return Ok(None),
+            },
         };
-        hash_key.push(tidb_planner::point_get_value::point_get_value(field_type, &value)?);
+        let Some(inner_value) = convert_lookup_key(ctx, &value, field_type)? else {
+            return Ok(None);
+        };
+        hash_key.push(inner_value);
     }
-    Some(hash_key)
+    Ok(Some(hash_key))
+}
+
+/// One key of Go `constructDatumLookupKey`: `outerValue.ConvertTo(sc.TypeCtx(),
+/// innerColType)`, then `outerValue.Compare(&innerValue, HashCollator)`.
+fn convert_lookup_key<C: Columns>(
+    ctx: &C,
+    value: &Datum,
+    inner_type: &FieldType,
+) -> Result<Option<Datum>, ExecError> {
+    use tidb_datatype::types_errors::{ERR_OVERFLOW, ERR_TRUNCATED, ERR_WARN_DATA_OUT_OF_RANGE};
+    let warnings = tidb_expr::constant::ConversionWarnings(ctx);
+    let zone = ctx.time_zone();
+    let context = tidb_datatype::ConversionContext::new(
+        ctx.type_flags(),
+        tidb_datatype::ConversionLocation::from_time_zone(&zone),
+        &warnings,
+    );
+    // Go `buildIndexLookUpJoin`'s `innerTypes`: a string key converts at
+    // `UnspecifiedLength` ("otherwise there would be truncate error", issue
+    // 21232); a too-long outer value then compares unequal and looks nothing
+    // up.
+    let unspecified;
+    let target = if inner_type.eval_type() == tidb_datatype::EvalType::String {
+        let mut widened = inner_type.clone();
+        widened.set_flen(tidb_datatype::UNSPECIFIED_LENGTH);
+        unspecified = widened;
+        &unspecified
+    } else {
+        inner_type
+    };
+    let converted = value
+        .convert_to_in_context(target, &context, &zone)
+        .map_err(|error| ExecError::internal(format!("index join lookup key conversion: {error}")))?;
+    if let Some(error) = &converted.error {
+        let enum_or_set = matches!(
+            inner_type.code(),
+            tidb_datatype::FieldTypeCode::Enum | tidb_datatype::FieldTypeCode::Set
+        );
+        if !(ERR_TRUNCATED.equal(Some(error)) && enum_or_set) {
+            // "If the converted outerValue overflows or invalid to
+            // innerValue, we don't need to lookup it."
+            if ERR_OVERFLOW.equal(Some(error)) || ERR_WARN_DATA_OUT_OF_RANGE.equal(Some(error)) {
+                return Ok(None);
+            }
+            return Err(ExecError::Eval(tidb_exprctx::EvalError::Conversion(error.clone())));
+        }
+    }
+    let inner_value = converted.value;
+    // "If the converted outerValue is not equal to the origin outerValue, we
+    // don't need to lookup it."
+    match value.compare(&inner_value, inner_type.collation()) {
+        Ok(std::cmp::Ordering::Equal) => Ok(Some(inner_value)),
+        Ok(_) => Ok(None),
+        Err(error) => Err(ExecError::internal(format!("index join lookup key compare: {error}"))),
+    }
 }
 
 /// A charge to a tracker, released when dropped.
