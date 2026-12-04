@@ -104,8 +104,7 @@ func (e *runtimeEntry) startClosing() {
 //
 // Runtime state transitions are serialized by mu. Initialization, worker
 // startup, teardown and waits happen outside mu. TiKV store opens and closes
-// share a driver mutex, so cold acquisitions can still wait on work for another
-// keyspace.
+// share a lifecycle lock for each keyspace name.
 type Manager struct {
 	// the store of current instance
 	store kv.Storage
