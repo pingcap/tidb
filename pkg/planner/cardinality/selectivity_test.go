@@ -1126,6 +1126,52 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 	selectivityOfWhere(t, tk, stats10, "select * from t10 where last_insert_id(g) > 0")
 	tk.MustQuery("select last_insert_id()").Check(testkit.Rows("123"))
 
+	// Points are weighted by their frequency in c's statistics: c = 1 has 999
+	// rows and c = 2 one, so c in (1, 2) and g = 4 is one row (0.001), not half
+	// of the 1000 that c in (1, 2) estimates.
+	tk.MustExec("create table t16(id int primary key, c int, g bigint as (c * 2) virtual)")
+	tk.MustExec(`insert into t16(id, c)
+		select x.a, if(x.a = 1000, 2, 1) from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t16 all columns with 64 buckets, 100 topn")
+	getTableReaderEstRows(t, tk, "select * from t16 where g > 0")
+	tbl16, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t16"))
+	require.NoError(t, err)
+	stats16 := h.GetPhysicalTableStats(tbl16.Meta().ID, tbl16.Meta())
+	require.InDelta(t, 0.001, selectivityOfWhere(t, tk, stats16, "select * from t16 where c in (1, 2) and g = 4"), 0.0005)
+	require.InDelta(t, 0.999, selectivityOfWhere(t, tk, stats16, "select * from t16 where c in (1, 2) and g = 2"), 0.0005)
+	// A long IN list is evaluated in one pass: points of c that don't occur
+	// weigh next to nothing.
+	inList := make([]string, 0, 2000)
+	for i := 1; i <= 2000; i++ {
+		inList = append(inList, strconv.Itoa(i))
+	}
+	require.InDelta(t, 0.001, selectivityOfWhere(t, tk, stats16,
+		"select * from t16 where c in ("+strings.Join(inList, ",")+") and g = 4"), 0.0005)
+
+	// A string point stands for a single value only in c's own collation. With
+	// c in utf8mb4_general_ci, c = 'A' matches 'A' and 'a', which g in
+	// utf8mb4_bin tells apart, and the statistics of c hold collation keys, so
+	// g isn't estimated from them. With c in utf8mb4_bin, c = 'A' COLLATE
+	// utf8mb4_general_ci isn't a point either. Evaluating g = 'A' at 'A' alone
+	// would keep all the rows of the condition on c: half of them match.
+	for _, tc := range []struct{ collation, cond string }{
+		{"utf8mb4_general_ci", "c = 'A'"},
+		{"utf8mb4_bin", "c = 'A' collate utf8mb4_general_ci"},
+	} {
+		tk.MustExec("drop table if exists t17")
+		tk.MustExec(`create table t17(id int primary key, c varchar(8) collate ` + tc.collation + `,
+			g varchar(8) collate utf8mb4_bin as (c) virtual)`)
+		tk.MustExec(`insert into t17(id, c)
+			select x.a, if(mod(x.a, 2) = 0, 'A', 'a') from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+		tk.MustExec("analyze table t17 all columns with 64 buckets, 100 topn")
+		sql := "select * from t17 where " + tc.cond + " and g = 'A'"
+		getTableReaderEstRows(t, tk, sql)
+		tbl17, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t17"))
+		require.NoError(t, err)
+		stats17 := h.GetPhysicalTableStats(tbl17.Meta().ID, tbl17.Meta())
+		require.Less(t, selectivityOfWhere(t, tk, stats17, sql), 0.9, tc.collation)
+	}
+
 	// With TopN estimation of string matches disabled, a LIKE on lc keeps the
 	// configured default, as on any other column, and the other conditions are
 	// still estimated from c: 0.5 * 0.3.
