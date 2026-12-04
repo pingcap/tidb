@@ -423,11 +423,6 @@ func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session)
 			return errors.Trace(err)
 		}
 		intest.Assert(job.Version > 0, "job version should be greater than 0")
-		if cancelled, err := s.cancelTimedOutMViewRefreshDDL(&job, jobBinary); err != nil {
-			return errors.Trace(err)
-		} else if cancelled {
-			continue
-		}
 
 		targetPool := s.generalDDLWorkerPool
 		if reorgJob {

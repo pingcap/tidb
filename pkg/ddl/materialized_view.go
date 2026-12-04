@@ -52,7 +52,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
-	"github.com/pingcap/tidb/pkg/util/traceevent"
 	"go.uber.org/zap"
 )
 
@@ -64,7 +63,7 @@ const (
 	alterMaterializedScheduleInfoUpdateLockWaitTimeoutSec = int64(10)
 	mviewCutoverPurgeLockWaitTimeoutSec                   = int64(5)
 	mviewCutoverPurgeLockTimeout                          = time.Minute
-	mviewRefreshOutOfPlaceDDLQueueTimeout                 = time.Minute
+	mviewCutoverRefreshLockWaitTimeoutSec                 = int64(1)
 	mviewShadowTableRetention                             = 7 * 24 * time.Hour
 )
 
@@ -2038,43 +2037,23 @@ func (*mvDefinitionHintDBNameNormalizer) Leave(ast.Node) bool {
 	return true
 }
 
-func (s *jobScheduler) cancelTimedOutMViewRefreshDDL(job *model.Job, jobBinary []byte) (bool, error) {
-	if job.Type != model.ActionCreateMaterializedViewShadow && job.Type != model.ActionMViewRefreshOutOfPlaceCutover {
-		return false, nil
+func (w *worker) acquireMVRefreshAdvisoryLockForCutover(job *model.Job) error {
+	failpoint.InjectCall("mViewOutOfPlaceBeforeAcquireRefreshLock", job)
+	lockName := mviewutil.RefreshAdvisoryLockName(job.SchemaID, job.TableID)
+	if err := w.sess.GetAdvisoryLock(lockName, mviewCutoverRefreshLockWaitTimeoutSec); err != nil {
+		if storeerr.ErrLockWaitTimeout.Equal(err) {
+			job.State = model.JobStateCancelled
+			return exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
+				"another refresh is running for materialized view %s.%s, please retry later",
+				job.SchemaName, job.TableName,
+			))
+		}
+		return errors.Trace(err)
 	}
-	// Resuming a previously running job can also put it in Queueing state.
-	// Only initial queueing is bounded; an active cutover must finish normally.
-	if !job.NotStarted() || job.RealStartTS != 0 || job.SchemaState != model.StateNone || job.StartTS == 0 {
-		return false, nil
-	}
-	timeout := mviewRefreshOutOfPlaceDDLQueueTimeout
-	failpoint.Inject("mockMViewOutOfPlaceDDLQueueTimeout", func(val failpoint.Value) {
-		timeout = time.Duration(val.(int)) * time.Millisecond
-	})
-	// Use the persisted submission time so an owner change cannot reset the budget.
-	if time.Since(model.TSConvert2Time(job.StartTS)) < timeout || s.generalDDLWorkerPool.available() == 0 {
-		return false, nil
-	}
-	wk, err := s.generalDDLWorkerPool.get()
-	if err != nil {
-		return false, errors.Trace(err)
-	}
-	if wk == nil {
-		return false, nil
-	}
-	defer s.generalDDLWorkerPool.put(wk)
-	jobW := model.NewJobW(job, jobBinary)
-	jobW.State = model.JobStateCancelled
-	jobW.Error = toTError(exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
-		"refresh materialized view complete OUT OF PLACE DDL job %d timed out waiting in the DDL queue; retry refresh", jobW.ID)))
-	trace := traceevent.NewTrace()
-	jobCtx := s.getJobRunCtx(trace, jobW.ID, jobW.TraceInfo)
-	defer trace.DiscardOrFlush(jobCtx.ctx)
-	// No schema changes have run. Finish cancellation through the worker's
-	// job-meta and owner checks before releasing the refresh lock. If this fails,
-	// return to the scheduler instead of retrying with transient cancelled state.
-	_, err = wk.transitOneJobStep(jobCtx, jobW)
-	return err == nil, errors.Trace(err)
+	// The worker retains this lock across retries and schema synchronization;
+	// deliveryJob releases it when the job finishes or relinquishes its worker.
+	failpoint.InjectCall("mViewOutOfPlaceAfterAcquireRefreshLock", job)
+	return nil
 }
 
 // CreateMaterializedViewShadowTable creates the protected physical table used
