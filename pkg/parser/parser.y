@@ -15202,7 +15202,13 @@ FloatOpt:
 Precision:
 	'(' LengthNum ',' LengthNum ')'
 	{
-		$$ = &ast.FloatOpt{Flen: int($2.(uint64)), Decimal: int($4.(uint64))}
+		flen, decimal := int($2.(uint64)), int($4.(uint64))
+		if flen < 0 || decimal < 0 {
+			// The value does not fit in an int and would wrap to a negative length or scale.
+			yylex.AppendError(yylex.Errorf(""))
+			return 1
+		}
+		$$ = &ast.FloatOpt{Flen: flen, Decimal: decimal}
 	}
 
 OptBinMod:
