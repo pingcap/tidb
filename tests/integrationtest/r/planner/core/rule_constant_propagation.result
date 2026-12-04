@@ -343,85 +343,85 @@ insert into t values (1, 'a'), (2, 'b'), (3, 'c'), (null, 'n');
 insert into s values (1, 'x'), (2, 'y'), (4, 'z'), (null, 'm');
 insert into u values (1, 'a'), (2, 'b'), (3, 'c');
 insert into v values (1, 'A'), (2, 'b'), (5, 'e');
-explain format='plan_tree' select * from t, (select * from s where s.id in (1, 2)) tmp where t.id=tmp.id; -- inner join, IN is propagated to the other child;
-id	task	access object	operator info
-HashJoin	root		inner join, equal:[eq(planner__core__rule_constant_propagation.t.id, planner__core__rule_constant_propagation.s.id)]
-├─TableReader(Build)	root		data:Selection
-│ └─Selection	cop[tikv]		in(planner__core__rule_constant_propagation.s.id, 1, 2), not(isnull(planner__core__rule_constant_propagation.s.id))
-│   └─TableFullScan	cop[tikv]	table:s	keep order:false, stats:pseudo
-└─TableReader(Probe)	root		data:Selection
-  └─Selection	cop[tikv]		in(planner__core__rule_constant_propagation.t.id, 1, 2), not(isnull(planner__core__rule_constant_propagation.t.id))
-    └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
-explain format='plan_tree' select * from (select * from t where t.id in (1, 2)) tmp left join s on tmp.id=s.id; -- left join, IN on the outer child reaches the inner child;
-id	task	access object	operator info
-HashJoin	root		left outer join, left side:TableReader, equal:[eq(planner__core__rule_constant_propagation.t.id, planner__core__rule_constant_propagation.s.id)]
-├─TableReader(Build)	root		data:Selection
-│ └─Selection	cop[tikv]		in(planner__core__rule_constant_propagation.s.id, 1, 2), not(isnull(planner__core__rule_constant_propagation.s.id))
-│   └─TableFullScan	cop[tikv]	table:s	keep order:false, stats:pseudo
-└─TableReader(Probe)	root		data:Selection
-  └─Selection	cop[tikv]		in(planner__core__rule_constant_propagation.t.id, 1, 2)
-    └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
-explain format='plan_tree' select * from t left join (select * from s where s.id in (1, 2)) tmp on t.id=tmp.id; -- can't, IN is on the inner child of left join;
-id	task	access object	operator info
-HashJoin	root		left outer join, left side:TableReader, equal:[eq(planner__core__rule_constant_propagation.t.id, planner__core__rule_constant_propagation.s.id)]
-├─TableReader(Build)	root		data:Selection
-│ └─Selection	cop[tikv]		in(planner__core__rule_constant_propagation.s.id, 1, 2), not(isnull(planner__core__rule_constant_propagation.s.id))
-│   └─TableFullScan	cop[tikv]	table:s	keep order:false, stats:pseudo
-└─TableReader(Probe)	root		data:TableFullScan
-  └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
-explain format='plan_tree' select * from (select * from t where t.id in (1, 2)) tmp right join s on tmp.id=s.id; -- can't, IN is on the inner child of right join;
-id	task	access object	operator info
-HashJoin	root		right outer join, left side:TableReader, equal:[eq(planner__core__rule_constant_propagation.t.id, planner__core__rule_constant_propagation.s.id)]
-├─TableReader(Build)	root		data:Selection
-│ └─Selection	cop[tikv]		in(planner__core__rule_constant_propagation.t.id, 1, 2), not(isnull(planner__core__rule_constant_propagation.t.id))
-│   └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
-└─TableReader(Probe)	root		data:TableFullScan
-  └─TableFullScan	cop[tikv]	table:s	keep order:false, stats:pseudo
-explain format='plan_tree' select * from (select id as id1 from t where t.id in (1, 2)) tmp left join s on tmp.id1=s.id; -- IN passes through the projection;
-id	task	access object	operator info
-HashJoin	root		left outer join, left side:TableReader, equal:[eq(planner__core__rule_constant_propagation.t.id, planner__core__rule_constant_propagation.s.id)]
-├─TableReader(Build)	root		data:Selection
-│ └─Selection	cop[tikv]		in(planner__core__rule_constant_propagation.t.id, 1, 2)
-│   └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
-└─TableReader(Probe)	root		data:Selection
-  └─Selection	cop[tikv]		in(planner__core__rule_constant_propagation.s.id, 1, 2), not(isnull(planner__core__rule_constant_propagation.s.id))
-    └─TableFullScan	cop[tikv]	table:s	keep order:false, stats:pseudo
-explain format='plan_tree' select * from (select * from u where u.name in ('a', 'b')) tmp left join v on tmp.name=v.name; -- string IN, the constants' collation (connection collation) matches the column's;
-id	task	access object	operator info
-HashJoin	root		left outer join, left side:TableReader, equal:[eq(planner__core__rule_constant_propagation.u.name, planner__core__rule_constant_propagation.v.name)]
-├─TableReader(Build)	root		data:Selection
-│ └─Selection	cop[tikv]		in(planner__core__rule_constant_propagation.v.name, "a", "b"), not(isnull(planner__core__rule_constant_propagation.v.name))
-│   └─TableFullScan	cop[tikv]	table:v	keep order:false, stats:pseudo
-└─TableReader(Probe)	root		data:Selection
-  └─Selection	cop[tikv]		in(planner__core__rule_constant_propagation.u.name, "a", "b")
-    └─TableFullScan	cop[tikv]	table:u	keep order:false, stats:pseudo
-explain format='plan_tree' select * from (select * from t where t.name in ('a', 'b')) tmp left join s on tmp.name=s.name; -- can't, the column is utf8mb4_bin but the constants have the connection collation;
-id	task	access object	operator info
-HashJoin	root		left outer join, left side:TableReader, equal:[eq(planner__core__rule_constant_propagation.t.name, planner__core__rule_constant_propagation.s.name)]
-├─TableReader(Build)	root		data:Selection
-│ └─Selection	cop[tikv]		in(planner__core__rule_constant_propagation.t.name, "a", "b")
-│   └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
-└─TableReader(Probe)	root		data:Selection
-  └─Selection	cop[tikv]		not(isnull(planner__core__rule_constant_propagation.s.name))
-    └─TableFullScan	cop[tikv]	table:s	keep order:false, stats:pseudo
-explain format='plan_tree' select * from (select * from t where t.id in (1, length(t.name))) tmp left join s on tmp.id=s.id; -- can't, IN list has a non-constant item;
-id	task	access object	operator info
-HashJoin	root		left outer join, left side:TableReader, equal:[eq(planner__core__rule_constant_propagation.t.id, planner__core__rule_constant_propagation.s.id)]
-├─TableReader(Build)	root		data:Selection
-│ └─Selection	cop[tikv]		in(planner__core__rule_constant_propagation.t.id, 1, length(planner__core__rule_constant_propagation.t.name))
-│   └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
-└─TableReader(Probe)	root		data:Selection
-  └─Selection	cop[tikv]		not(isnull(planner__core__rule_constant_propagation.s.id))
-    └─TableFullScan	cop[tikv]	table:s	keep order:false, stats:pseudo
-explain format='plan_tree' select * from (select * from t where t.id not in (1, 2)) tmp left join s on tmp.id=s.id; -- can't, NOT IN;
-id	task	access object	operator info
-HashJoin	root		left outer join, left side:TableReader, equal:[eq(planner__core__rule_constant_propagation.t.id, planner__core__rule_constant_propagation.s.id)]
-├─TableReader(Build)	root		data:Selection
-│ └─Selection	cop[tikv]		not(in(planner__core__rule_constant_propagation.t.id, 1, 2))
-│   └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
-└─TableReader(Probe)	root		data:Selection
-  └─Selection	cop[tikv]		not(isnull(planner__core__rule_constant_propagation.s.id))
-    └─TableFullScan	cop[tikv]	table:s	keep order:false, stats:pseudo
+explain format='brief' select * from t, (select * from s where s.id in (1, 2)) tmp where t.id=tmp.id; -- inner join, IN is propagated to the other child;
+id	estRows	task	access object	operator info
+HashJoin	25.00	root		inner join, equal:[eq(planner__core__rule_constant_propagation.t.id, planner__core__rule_constant_propagation.s.id)]
+├─TableReader(Build)	20.00	root		data:Selection
+│ └─Selection	20.00	cop[tikv]		in(planner__core__rule_constant_propagation.s.id, 1, 2), not(isnull(planner__core__rule_constant_propagation.s.id))
+│   └─TableFullScan	10000.00	cop[tikv]	table:s	keep order:false, stats:pseudo
+└─TableReader(Probe)	20.00	root		data:Selection
+  └─Selection	20.00	cop[tikv]		in(planner__core__rule_constant_propagation.t.id, 1, 2), not(isnull(planner__core__rule_constant_propagation.t.id))
+    └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='brief' select * from (select * from t where t.id in (1, 2)) tmp left join s on tmp.id=s.id; -- left join, IN on the outer child reaches the inner child;
+id	estRows	task	access object	operator info
+HashJoin	25.00	root		left outer join, equal:[eq(planner__core__rule_constant_propagation.t.id, planner__core__rule_constant_propagation.s.id)]
+├─TableReader(Build)	20.00	root		data:Selection
+│ └─Selection	20.00	cop[tikv]		in(planner__core__rule_constant_propagation.s.id, 1, 2), not(isnull(planner__core__rule_constant_propagation.s.id))
+│   └─TableFullScan	10000.00	cop[tikv]	table:s	keep order:false, stats:pseudo
+└─TableReader(Probe)	20.00	root		data:Selection
+  └─Selection	20.00	cop[tikv]		in(planner__core__rule_constant_propagation.t.id, 1, 2)
+    └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='brief' select * from t left join (select * from s where s.id in (1, 2)) tmp on t.id=tmp.id; -- can't, IN is on the inner child of left join;
+id	estRows	task	access object	operator info
+HashJoin	10000.00	root		left outer join, equal:[eq(planner__core__rule_constant_propagation.t.id, planner__core__rule_constant_propagation.s.id)]
+├─TableReader(Build)	20.00	root		data:Selection
+│ └─Selection	20.00	cop[tikv]		in(planner__core__rule_constant_propagation.s.id, 1, 2), not(isnull(planner__core__rule_constant_propagation.s.id))
+│   └─TableFullScan	10000.00	cop[tikv]	table:s	keep order:false, stats:pseudo
+└─TableReader(Probe)	10000.00	root		data:TableFullScan
+  └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='brief' select * from (select * from t where t.id in (1, 2)) tmp right join s on tmp.id=s.id; -- can't, IN is on the inner child of right join;
+id	estRows	task	access object	operator info
+HashJoin	10000.00	root		right outer join, equal:[eq(planner__core__rule_constant_propagation.t.id, planner__core__rule_constant_propagation.s.id)]
+├─TableReader(Build)	20.00	root		data:Selection
+│ └─Selection	20.00	cop[tikv]		in(planner__core__rule_constant_propagation.t.id, 1, 2), not(isnull(planner__core__rule_constant_propagation.t.id))
+│   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
+└─TableReader(Probe)	10000.00	root		data:TableFullScan
+  └─TableFullScan	10000.00	cop[tikv]	table:s	keep order:false, stats:pseudo
+explain format='brief' select * from (select id as id1 from t where t.id in (1, 2)) tmp left join s on tmp.id1=s.id; -- IN passes through the projection;
+id	estRows	task	access object	operator info
+HashJoin	25.00	root		left outer join, equal:[eq(planner__core__rule_constant_propagation.t.id, planner__core__rule_constant_propagation.s.id)]
+├─TableReader(Build)	20.00	root		data:Selection
+│ └─Selection	20.00	cop[tikv]		in(planner__core__rule_constant_propagation.t.id, 1, 2)
+│   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
+└─TableReader(Probe)	20.00	root		data:Selection
+  └─Selection	20.00	cop[tikv]		in(planner__core__rule_constant_propagation.s.id, 1, 2), not(isnull(planner__core__rule_constant_propagation.s.id))
+    └─TableFullScan	10000.00	cop[tikv]	table:s	keep order:false, stats:pseudo
+explain format='brief' select * from (select * from u where u.name in ('a', 'b')) tmp left join v on tmp.name=v.name; -- string IN, the constants' collation (connection collation) matches the column's;
+id	estRows	task	access object	operator info
+HashJoin	25.00	root		left outer join, equal:[eq(planner__core__rule_constant_propagation.u.name, planner__core__rule_constant_propagation.v.name)]
+├─TableReader(Build)	20.00	root		data:Selection
+│ └─Selection	20.00	cop[tikv]		in(planner__core__rule_constant_propagation.v.name, "a", "b"), not(isnull(planner__core__rule_constant_propagation.v.name))
+│   └─TableFullScan	10000.00	cop[tikv]	table:v	keep order:false, stats:pseudo
+└─TableReader(Probe)	20.00	root		data:Selection
+  └─Selection	20.00	cop[tikv]		in(planner__core__rule_constant_propagation.u.name, "a", "b")
+    └─TableFullScan	10000.00	cop[tikv]	table:u	keep order:false, stats:pseudo
+explain format='brief' select * from (select * from t where t.name in ('a', 'b')) tmp left join s on tmp.name=s.name; -- can't, the column is utf8mb4_bin but the constants have the connection collation;
+id	estRows	task	access object	operator info
+HashJoin	25.00	root		left outer join, equal:[eq(planner__core__rule_constant_propagation.t.name, planner__core__rule_constant_propagation.s.name)]
+├─TableReader(Build)	20.00	root		data:Selection
+│ └─Selection	20.00	cop[tikv]		in(planner__core__rule_constant_propagation.t.name, "a", "b")
+│   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
+└─TableReader(Probe)	9990.00	root		data:Selection
+  └─Selection	9990.00	cop[tikv]		not(isnull(planner__core__rule_constant_propagation.s.name))
+    └─TableFullScan	10000.00	cop[tikv]	table:s	keep order:false, stats:pseudo
+explain format='brief' select * from (select * from t where t.id in (1, length(t.name))) tmp left join s on tmp.id=s.id; -- can't, IN list has a non-constant item;
+id	estRows	task	access object	operator info
+HashJoin	10000.00	root		left outer join, equal:[eq(planner__core__rule_constant_propagation.t.id, planner__core__rule_constant_propagation.s.id)]
+├─TableReader(Build)	8000.00	root		data:Selection
+│ └─Selection	8000.00	cop[tikv]		in(planner__core__rule_constant_propagation.t.id, 1, length(planner__core__rule_constant_propagation.t.name))
+│   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
+└─TableReader(Probe)	9990.00	root		data:Selection
+  └─Selection	9990.00	cop[tikv]		not(isnull(planner__core__rule_constant_propagation.s.id))
+    └─TableFullScan	10000.00	cop[tikv]	table:s	keep order:false, stats:pseudo
+explain format='brief' select * from (select * from t where t.id not in (1, 2)) tmp left join s on tmp.id=s.id; -- can't, NOT IN;
+id	estRows	task	access object	operator info
+HashJoin	4479.17	root		left outer join, equal:[eq(planner__core__rule_constant_propagation.t.id, planner__core__rule_constant_propagation.s.id)]
+├─TableReader(Build)	3583.33	root		data:Selection
+│ └─Selection	3583.33	cop[tikv]		not(in(planner__core__rule_constant_propagation.t.id, 1, 2))
+│   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
+└─TableReader(Probe)	9990.00	root		data:Selection
+  └─Selection	9990.00	cop[tikv]		not(isnull(planner__core__rule_constant_propagation.s.id))
+    └─TableFullScan	10000.00	cop[tikv]	table:s	keep order:false, stats:pseudo
 select * from (select * from t where t.id in (1, 2, 3)) tmp left join s on tmp.id=s.id order by tmp.id;
 id	name	id	name
 1	a	1	x
