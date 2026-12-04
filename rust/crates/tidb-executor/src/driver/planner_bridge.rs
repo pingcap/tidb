@@ -300,34 +300,10 @@ pub(crate) fn statistics_usage_before_and_after_logical_optimization(
         tidb_planner::optimize::dynamic_prune_fallback(catalog, ctx, table_id, table_name)
     };
     let mut builder = PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, session_zone.clone());
-    builder.enable_pipelined_window_exec = ctx.enable_pipelined_window_exec();
-    builder.enable_full_outer_join = ctx.enable_full_outer_join();
-    builder.enable_cascades_planner = ctx.enable_cascades_planner();
-    builder.new_only_full_group_by_check = ctx.new_only_full_group_by_check();
-    builder.only_full_group_by = ctx.only_full_group_by();
-    builder.enable_unsafe_substitute = ctx.enable_unsafe_substitute();
-    builder.enable_force_inline_cte = ctx.enable_force_inline_cte();
-    builder.enable_mpp_shared_cte_execution = ctx.enable_mpp_shared_cte_execution();
-    builder.skip_cte_consumer_counts = ctx.skip_cte_consumer_counts();
-    builder.oracle_mode = ctx.ddl_sql_mode() & tidb_mysql::consts::ModeOracle.0 != 0;
-    builder.remove_orderby_in_subquery = ctx.remove_orderby_in_subquery();
-    builder.set_isolation_read_engines(ctx.isolation_read_engines());
-    builder.set_tiflash_engine_removed_due_to_strict_sql_mode(
-        ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
-    );
-    builder.advanced_join_hint = ctx.enable_advanced_join_hint();
-    builder.in_explain_stmt = ctx.in_explain_stmt();
-    builder.in_explain_analyze_stmt = ctx.in_explain_analyze_stmt();
-    builder.explain_non_evaled_sub_query = ctx.explain_non_evaled_sub_query();
-    builder.parser_config = ctx.parser_config();
+    // Go `PlanBuilder.Init(sctx, ...)`: the session variables the build reads.
+    builder.init_session_vars();
     builder.set_partition_processor_enabled(ctx.static_partition_prune());
     builder.set_dynamic_prune_fallback(&prune_fallback);
-    builder.flags.allow_in_subq_to_join_and_agg = ctx.allow_in_subq_to_join_and_agg();
-    builder.flags.enable_semi_join_rewrite = ctx.enable_semi_join_rewrite();
-    builder.flags.enable_correlate_subquery = ctx.enable_correlate_subquery();
-    builder.flags.enable_no_decorrelate_in_select = ctx.enable_no_decorrelate_in_select();
-    builder.enable_skew_distinct_agg = ctx.enable_skew_distinct_agg();
-    builder.index_lookup_push_down_session = ctx.index_lookup_push_down_session();
     let node = tidb_resolve::NodeW::new(query.clone());
     let plan = builder.build_query_node(&node, false)?;
     let flags = builder.get_opt_flag();

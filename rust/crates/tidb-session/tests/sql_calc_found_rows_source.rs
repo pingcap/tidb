@@ -643,3 +643,20 @@ fn test_sql_calc_found_rows_cte_plan_cache() {
         }
     }
 }
+
+/// Go `PlanBuilder.Init` reads the session's variables for every build,
+/// PREPARE's included: a FULL OUTER JOIN is refused at PREPARE while
+/// `tidb_enable_full_outer_join` is off and prepared once it is on
+/// (gorun-master). (The privilege visit-info build, whose errors
+/// `required_table_privileges` ignores, initializes the same way.)
+#[test]
+fn prepare_builds_with_the_sessions_planner_variables() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table a(x int)");
+    tk.must_exec("create table b(x int)");
+    tk.must_exec("set tidb_enable_full_outer_join=OFF");
+    tk.must_exec_to_err("prepare s1 from 'select * from a full outer join b on a.x=b.x'");
+    tk.must_exec("set tidb_enable_full_outer_join=ON");
+    tk.must_exec("prepare s2 from 'select * from a full outer join b on a.x=b.x'");
+}

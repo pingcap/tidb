@@ -723,16 +723,8 @@ fn query_visit_info_inner(
     let mut builder = PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, session_zone.clone())
         .with_subquery_evaluator(&evaluator)
         .with_default_evaluator(&defaults);
-    builder.only_full_group_by = ctx.only_full_group_by();
-    builder.enable_unsafe_substitute = ctx.enable_unsafe_substitute();
-    builder.enable_force_inline_cte = ctx.enable_force_inline_cte();
-    builder.enable_mpp_shared_cte_execution = ctx.enable_mpp_shared_cte_execution();
-    builder.skip_cte_consumer_counts = ctx.skip_cte_consumer_counts();
-    builder.oracle_mode = ctx.ddl_sql_mode() & tidb_mysql::consts::ModeOracle.0 != 0;
-    builder.in_explain_stmt = ctx.in_explain_stmt();
-    builder.in_explain_analyze_stmt = ctx.in_explain_analyze_stmt();
-    builder.explain_non_evaled_sub_query = ctx.explain_non_evaled_sub_query();
-    builder.parser_config = ctx.parser_config();
+    // Go `PlanBuilder.Init(sctx, ...)`: the session variables the build reads.
+    builder.init_session_vars();
     let node = tidb_resolve::NodeW::new(query.clone());
     builder
         .build_query_node(&node, false)
