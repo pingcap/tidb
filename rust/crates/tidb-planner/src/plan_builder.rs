@@ -5640,6 +5640,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             return Ok(LogicalPlan::TableDual(dual));
         }
         let mut logical_limit = LogicalLimit::new(self.base(LogicalLimit::TYPE), offset, count);
+        // Go: `if hint := b.TableHints(); hint != nil { li.PreferLimitToCop = ... }`.
+        logical_limit.prefer_limit_to_cop = self.hints.prefer_limit_to_cop;
         logical_limit.base.set_children(vec![plan]);
         Ok(LogicalPlan::Limit(logical_limit))
     }

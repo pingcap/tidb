@@ -267,16 +267,19 @@ pub struct RewriterHints {
     pub prefer_agg_type: u32,
     /// Go `TableHintInfo.PreferAggToCop`.
     pub prefer_agg_to_cop: bool,
+    /// Go `PlanHints.PreferLimitToCop`, read by `buildLimit`.
+    pub prefer_limit_to_cop: bool,
 }
 
 
 impl RewriterHints {
-    /// Adapts Go `PlanHints` to the two fields expression rewriting consumes.
+    /// Adapts Go `PlanHints` to the fields the builder and rewriter consume.
     #[must_use]
     pub const fn from_plan_hints(hints: &tidb_hint::PlanHints) -> Self {
         Self {
             prefer_agg_type: hints.prefer_agg_type,
             prefer_agg_to_cop: hints.prefer_agg_to_cop,
+            prefer_limit_to_cop: hints.prefer_limit_to_cop,
         }
     }
 
