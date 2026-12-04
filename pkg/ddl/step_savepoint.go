@@ -232,13 +232,19 @@ func applyAbortedStepDiagnostics(restored, postStep *model.Job, runJobErr error,
 	restored.ErrorCount = postStep.ErrorCount
 	restored.RealStartTS = postStep.RealStartTS
 	restored.LastSchemaVersion = 0
-	if restored.ReorgMeta != nil && postStep.ReorgMeta != nil {
-		if postStep.ReorgMeta.UseCloudStorage {
-			restored.ReorgMeta.UseCloudStorage = true
+	if postStep.ReorgMeta != nil {
+		ensureReorgMeta := func() *model.DDLReorgMeta {
+			if restored.ReorgMeta == nil {
+				restored.ReorgMeta = &model.DDLReorgMeta{}
+			}
+			return restored.ReorgMeta
 		}
-		if !isTerminalAnalyzeState(restored.ReorgMeta.AnalyzeState) &&
+		if postStep.ReorgMeta.UseCloudStorage {
+			ensureReorgMeta().UseCloudStorage = true
+		}
+		if (restored.ReorgMeta == nil || !isTerminalAnalyzeState(restored.ReorgMeta.AnalyzeState)) &&
 			isTerminalAnalyzeState(postStep.ReorgMeta.AnalyzeState) {
-			restored.ReorgMeta.AnalyzeState = postStep.ReorgMeta.AnalyzeState
+			ensureReorgMeta().AnalyzeState = postStep.ReorgMeta.AnalyzeState
 		}
 	}
 	if !panicked && !postStep.IsRollingback() && !postStep.IsCancelling() && !postStep.IsCancelled() {
@@ -247,12 +253,19 @@ func applyAbortedStepDiagnostics(restored, postStep *model.Job, runJobErr error,
 			// after out-of-transaction checkpoints (such as completed partitions).
 			restored.SetRowCount(postStep.GetRowCount())
 		}
-		if restored.ReorgMeta != nil && postStep.ReorgMeta != nil {
-			if postStep.ReorgMeta.Warnings != nil {
-				restored.ReorgMeta.Warnings = maps.Clone(postStep.ReorgMeta.Warnings)
-			}
-			if postStep.ReorgMeta.WarningsCount != nil {
-				restored.ReorgMeta.WarningsCount = maps.Clone(postStep.ReorgMeta.WarningsCount)
+		if postStep.ReorgMeta != nil {
+			if restored.ReorgMeta != nil {
+				if postStep.ReorgMeta.Warnings != nil {
+					restored.ReorgMeta.Warnings = maps.Clone(postStep.ReorgMeta.Warnings)
+				}
+				if postStep.ReorgMeta.WarningsCount != nil {
+					restored.ReorgMeta.WarningsCount = maps.Clone(postStep.ReorgMeta.WarningsCount)
+				}
+			} else if len(postStep.ReorgMeta.Warnings) > 0 || len(postStep.ReorgMeta.WarningsCount) > 0 {
+				restored.ReorgMeta = &model.DDLReorgMeta{
+					Warnings:      maps.Clone(postStep.ReorgMeta.Warnings),
+					WarningsCount: maps.Clone(postStep.ReorgMeta.WarningsCount),
+				}
 			}
 		}
 	}

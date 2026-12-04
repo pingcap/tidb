@@ -570,6 +570,49 @@ func TestStepSavepointRestoreJobPreservesDiagnostics(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("nil entry ReorgMeta preserves non-empty warnings without mutating empty attempts", func(t *testing.T) {
+			base := &model.Job{
+				ID:      210,
+				Version: model.JobVersion2,
+				Type:    model.ActionAddIndex,
+				State:   model.JobStateRunning,
+			}
+			raw, encErr := base.Encode(true)
+			require.NoError(t, encErr)
+			bsp, capErr := captureStepSavepoint(se, txn, model.NewJobW(base, raw))
+			require.NoError(t, capErr)
+
+			emptyPost := base.Clone()
+			emptyPost.ReorgMeta = &model.DDLReorgMeta{}
+			gotEmpty, resErr := bsp.restoreJob(&jobContext{}, emptyPost, errors.New("retry"), false, nil)
+			require.NoError(t, resErr)
+			require.Nil(t, gotEmpty.ReorgMeta)
+
+			warnPost := base.Clone()
+			warnPost.ReorgMeta = &model.DDLReorgMeta{
+				Warnings:      map[errors.ErrorID]*terror.Error{"w1": warn},
+				WarningsCount: map[errors.ErrorID]int64{"w1": 2},
+			}
+			gotWarn, resErr := bsp.restoreJob(&jobContext{}, warnPost, errors.New("retry"), false, nil)
+			require.NoError(t, resErr)
+			require.NotNil(t, gotWarn.ReorgMeta)
+			require.Equal(t, map[errors.ErrorID]*terror.Error{"w1": warn}, gotWarn.ReorgMeta.Warnings)
+			require.Equal(t, map[errors.ErrorID]int64{"w1": 2}, gotWarn.ReorgMeta.WarningsCount)
+
+			cloudWarnPost := base.Clone()
+			cloudWarnPost.ReorgMeta = &model.DDLReorgMeta{
+				UseCloudStorage: true,
+				Warnings:        map[errors.ErrorID]*terror.Error{"w2": warn},
+				WarningsCount:   map[errors.ErrorID]int64{"w2": 1},
+			}
+			gotCloudWarn, resErr := bsp.restoreJob(&jobContext{}, cloudWarnPost, errors.New("retry"), false, nil)
+			require.NoError(t, resErr)
+			require.NotNil(t, gotCloudWarn.ReorgMeta)
+			require.True(t, gotCloudWarn.ReorgMeta.UseCloudStorage)
+			require.Equal(t, map[errors.ErrorID]*terror.Error{"w2": warn}, gotCloudWarn.ReorgMeta.Warnings)
+			require.Equal(t, map[errors.ErrorID]int64{"w2": 1}, gotCloudWarn.ReorgMeta.WarningsCount)
+		})
 	})
 }
 
