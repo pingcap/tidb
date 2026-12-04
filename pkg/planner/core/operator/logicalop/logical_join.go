@@ -1278,10 +1278,14 @@ func (p *LogicalJoin) pushDownTopNToChild(topN *LogicalTopN, idx int) (base.Logi
 		innerJoinKey := make([]*expression.Column, 0, len(p.EqualConditions))
 		isNullEQ := false
 		for _, eqCond := range p.EqualConditions {
-			innerJoinKey = append(innerJoinKey, eqCond.GetArgs()[1].(*expression.Column))
 			if eqCond.FuncName.L == ast.NullEQ {
 				isNullEQ = true
 			}
+			innerKey := eqCond.GetArgs()[1].(*expression.Column)
+			if !expression.JoinKeyCollationCompatible(eqCond, innerKey) {
+				continue
+			}
+			innerJoinKey = append(innerJoinKey, innerKey)
 		}
 		// If it's unique key(unique with not null), we can push the offset down safely whatever the join key is normal eq or nulleq.
 		// If the join key is nulleq, then we can only push the offset down when the inner side is unique key.
@@ -1296,10 +1300,14 @@ func (p *LogicalJoin) pushDownTopNToChild(topN *LogicalTopN, idx int) (base.Logi
 		innerJoinKey := make([]*expression.Column, 0, len(p.EqualConditions))
 		isNullEQ := false
 		for _, eqCond := range p.EqualConditions {
-			innerJoinKey = append(innerJoinKey, eqCond.GetArgs()[0].(*expression.Column))
 			if eqCond.FuncName.L == ast.NullEQ {
 				isNullEQ = true
 			}
+			innerKey := eqCond.GetArgs()[0].(*expression.Column)
+			if !expression.JoinKeyCollationCompatible(eqCond, innerKey) {
+				continue
+			}
+			innerJoinKey = append(innerJoinKey, innerKey)
 		}
 		if innerChild.Schema().IsUnique(true, innerJoinKey...) ||
 			(!isNullEQ && innerChild.Schema().IsUnique(false, innerJoinKey...)) {
