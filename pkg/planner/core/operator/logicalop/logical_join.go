@@ -150,6 +150,9 @@ func (p *LogicalJoin) ReplaceExprColumns(replace map[string]*expression.Column) 
 	for i, equalExpr := range p.EqualConditions {
 		p.EqualConditions[i] = ruleutil.ResolveExprAndReplace(equalExpr, replace).(*expression.ScalarFunction)
 	}
+	for i, eq := range p.NAEQConditions {
+		p.NAEQConditions[i] = ruleutil.ResolveExprAndReplace(eq, replace).(*expression.ScalarFunction)
+	}
 	for i, leftExpr := range p.LeftConditions {
 		p.LeftConditions[i] = ruleutil.ResolveExprAndReplace(leftExpr, replace)
 	}
@@ -769,7 +772,7 @@ func (p *LogicalJoin) GetJoinChildStatsAndSchema() (stats0, stats1 *property.Sta
 
 // *************************** end implementation of logicalPlan interface ***************************
 
-// IsNAAJ checks if the join is a non-adjacent-join.
+// IsNAAJ reports whether the semi join uses null-aware equality keys.
 func (p *LogicalJoin) IsNAAJ() bool {
 	return len(p.NAEQConditions) > 0
 }
@@ -1859,34 +1862,40 @@ func (p *LogicalJoin) updateEQCond() {
 	}
 	adjustKeyForm(lKeys, rKeys, false)
 
-	// Step2: when step1 is finished, then we can determine whether we need to extract NA-EQ from OtherCondition to NAEQConditions.
-	// when there are still no EqualConditions, let's try to be a NAAJ.
-	// todo: by now, when there is already a normal EQ condition, just keep NA-EQ as other-condition filters above it.
-	// eg: select * from stu where stu.name not in (select name from exam where exam.stu_id = stu.id);
-	// combination of <stu.name NAEQ exam.name> and <exam.stu_id EQ stu.id> for join key is little complicated for now.
-	canBeNAAJ := (p.JoinType == base.AntiSemiJoin || p.JoinType == base.AntiLeftOuterSemiJoin) && len(p.EqualConditions) == 0
-	if canBeNAAJ && p.SCtx().GetSessionVars().OptimizerEnableNAAJ {
-		var otherCond expression.CNFExprs
-		for i := range p.OtherConditions {
-			eqCond, ok := p.OtherConditions[i].(*expression.ScalarFunction)
-			if ok && eqCond.FuncName.L == ast.EQ && expression.IsEQCondFromIn(eqCond) {
-				// here must be a EQCondFromIn.
-				lExpr, rExpr := eqCond.GetArgs()[0], eqCond.GetArgs()[1]
-				if expression.ExprFromSchema(lExpr, lChild.Schema()) && expression.ExprFromSchema(rExpr, rChild.Schema()) {
-					lNAKeys = append(lNAKeys, lExpr)
-					rNAKeys = append(rNAKeys, rExpr)
-				} else if expression.ExprFromSchema(lExpr, rChild.Schema()) && expression.ExprFromSchema(rExpr, lChild.Schema()) {
-					lNAKeys = append(lNAKeys, rExpr)
-					rNAKeys = append(rNAKeys, lExpr)
-				}
-				continue
-			}
-			otherCond = append(otherCond, p.OtherConditions[i])
-		}
-		p.OtherConditions = otherCond
-		// here is for cases like: select (a+1, b*3) not in (select a,b from t2) from t1.
-		adjustKeyForm(lNAKeys, rNAKeys, true)
+	// A regular equality (e.g. a correlation predicate) already supplies a hash
+	// key. In that case keep the IN comparison as a residual predicate.
+	// Apply evaluates membership row by row and cannot probe null-aware keys.
+	if _, isApply := p.Self().(*LogicalApply); isApply && p.JoinType == base.LeftOuterSemiJoin {
+		return
 	}
+	canUseNAKeys := p.JoinType == base.LeftOuterSemiJoin || p.JoinType == base.AntiSemiJoin || p.JoinType == base.AntiLeftOuterSemiJoin
+	if !canUseNAKeys || len(p.EqualConditions) != 0 || !p.SCtx().GetSessionVars().OptimizerEnableNAAJ {
+		return
+	}
+	var otherCond expression.CNFExprs
+	for _, cond := range p.OtherConditions {
+		if !expression.IsEQCondFromIn(cond) {
+			otherCond = append(otherCond, cond)
+			continue
+		}
+		args := cond.(*expression.ScalarFunction).GetArgs()
+		lExpr, rExpr := args[0], args[1]
+		if !expression.ExprFromSchema(lExpr, lChild.Schema()) || !expression.ExprFromSchema(rExpr, rChild.Schema()) {
+			lExpr, rExpr = rExpr, lExpr
+			if !expression.ExprFromSchema(lExpr, lChild.Schema()) || !expression.ExprFromSchema(rExpr, rChild.Schema()) {
+				return
+			}
+		}
+		// All nullable IN comparisons must participate in the key. The
+		// null-aware join evaluates residuals as subquery WHERE predicates.
+		if expression.IsMutableEffectsExpr(lExpr) || expression.IsMutableEffectsExpr(rExpr) {
+			return
+		}
+		lNAKeys = append(lNAKeys, lExpr)
+		rNAKeys = append(rNAKeys, rExpr)
+	}
+	p.OtherConditions = otherCond
+	adjustKeyForm(lNAKeys, rNAKeys, true)
 }
 
 func isCastWrappedJoinKey(expr expression.Expression, originalCol *expression.Column) bool {
