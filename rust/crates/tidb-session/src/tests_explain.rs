@@ -2071,7 +2071,7 @@ fn explain_partial_stats_match_go_plan_matrix() {
     session.run("ANALYZE TABLE tp").unwrap();
 
     let shared = session.shared_catalog();
-    let (tp_id, tp_b_id, tp_original, t_id, t_original) = {
+    let (tp_id, tp_b_id, tp_original, t_id, t_original, t2_id, t2_original) = {
         let catalog = shared.lock().unwrap();
         let table = match catalog.table_in("test", "tp").unwrap() {
             tidb_infoschema::TableEntry::Kv(table) => table,
@@ -2087,12 +2087,18 @@ fn explain_partial_stats_match_go_plan_matrix() {
             tidb_infoschema::TableEntry::Kv(table) => table,
             _ => panic!("t is not a KV table"),
         };
+        let t2 = match catalog.table_in("test", "t2").unwrap() {
+            tidb_infoschema::TableEntry::Kv(table) => table,
+            _ => panic!("t2 is not a KV table"),
+        };
         (
             table.table_id(),
             column_b_id,
             catalog.table_statistics_in(&shared.stats_handle(), table.table_id()).unwrap().clone(),
             t.table_id(),
             catalog.table_statistics_in(&shared.stats_handle(), t.table_id()).unwrap().clone(),
+            t2.table_id(),
+            catalog.table_statistics_in(&shared.stats_handle(), t2.table_id()).unwrap().clone(),
         )
     };
 
@@ -2173,11 +2179,18 @@ fn explain_partial_stats_match_go_plan_matrix() {
         .map(|row| row.join("\t"))
         .collect::<Vec<_>>()
         .join("\n");
+    // With full statistics Go master builds two hash joins (gorun-master;
+    // t2's integer handle counts as unique since 7778eaf1a6b).
     assert!(
-        plan_text.contains("IndexHashJoin"),
+        plan_text.starts_with("HashJoin") && !plan_text.contains("IndexHashJoin"),
         "Go plan shape missing: {plan_text}"
     );
+    // Go's last case sees t and t2 both `allEvicted` (`stats:partial[a:
+    // allEvicted]` on each in plan_stats_suite_out.json).
     session.publish_table_statistics_for_test(&shared.lock().unwrap(), t_id, &evicted_t);
+    let evicted_t2 = t2_original.copy_as(tidb_stats::CopyIntent::AllDataWritable);
+    evict_all(&evicted_t2);
+    session.publish_table_statistics_for_test(&shared.lock().unwrap(), t2_id, &evicted_t2);
     let plan = row_text(session.run(query_partition_join));
     let plan_text = plan
         .iter()
