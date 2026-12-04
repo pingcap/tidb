@@ -15,10 +15,12 @@
 package rule
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/stretchr/testify/require"
@@ -200,6 +202,46 @@ func TestPredicatePushdownSuite(t *testing.T) {
 		tk.MustQuery(query).Check(testkit.Rows("1 1"))
 		tk.MustQuery(strings.ReplaceAll(query, "t0.data_status=t1.c0", "t1.c0=t0.data_status")).Check(testkit.Rows("1 1"))
 		tk.MustQuery(strings.ReplaceAll(query, "t0.data_status=t1.c0", "t1.c0<=>t0.data_status")).Check(testkit.Rows("1 1"))
+	})
+	t.Run("keep nondeterministic predicates above grouped aggregation", func(t *testing.T) {
+		// issue:74078
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("create table t (k int)")
+		tk.MustExec("insert into t values (1), (1)")
+		// The only group is (1, 2). RAND(9) returns 0.4068... first, so filtering the grouped
+		// result returns nothing. Filtering the input rows instead keeps the second row,
+		// for which RAND(9) returns 0.8774..., and returns (1, 1).
+		tk.MustQuery("select k, n from (select k, count(*) as n from t group by k) d where rand(9) > 0.5").Check(testkit.Rows())
+		tk.MustQuery("explain format = 'plan_tree' select k, n from (select k, count(*) as n from t group by k) d where rand(9) > 0.5").Check(testkit.Rows(
+			"Projection root  test.t.k, Column",
+			"└─Selection root  gt(rand(9), 0.5)",
+			"  └─HashAgg root  group by:test.t.k, funcs:count(Column)->Column, funcs:firstrow(test.t.k)->test.t.k",
+			"    └─TableReader root  data:HashAgg",
+			"      └─HashAgg cop[tikv]  group by:test.t.k, funcs:count(1)->Column",
+			"        └─TableFullScan cop[tikv] table:t keep order:false, stats:pseudo"))
+		// A nondeterministic predicate on a GROUP BY column stays above the aggregation, while the
+		// deterministic one is still pushed down.
+		tk.MustQuery("explain format = 'plan_tree' select k, n from (select k, count(*) as n from t group by k) d where k > 0 and k > rand(9)").Check(testkit.Rows(
+			"Projection root  test.t.k, Column",
+			"└─Selection root  gt(cast(test.t.k, double BINARY), rand(9))",
+			"  └─HashAgg root  group by:test.t.k, funcs:count(Column)->Column, funcs:firstrow(test.t.k)->test.t.k",
+			"    └─TableReader root  data:HashAgg",
+			"      └─HashAgg cop[tikv]  group by:test.t.k, funcs:count(1)->Column",
+			"        └─Selection cop[tikv]  gt(test.t.k, 0)",
+			"          └─TableFullScan cop[tikv] table:t keep order:false, stats:pseudo"))
+		// NOW() is kept as a deferred constant in a cached plan. It is the same for every row,
+		// so the predicate is still pushed down and used to build the index range.
+		tk.MustExec("create table t_now (created datetime, key(created))")
+		tk.MustExec("prepare st from 'select created, n from (select created, count(*) as n from t_now group by created) d where created > now() - interval 1 day'")
+		tk.MustExec("execute st")
+		tk.MustExec("execute st")
+		require.True(t, tk.Session().GetSessionVars().FoundInPlanCache)
+		process := tk.Session().ShowProcess()
+		tk.Session().SetSessionManager(&testkit.MockSessionManager{PS: []*sessmgr.ProcessInfo{process}})
+		plan := strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery(fmt.Sprintf("explain for connection %d", process.ID)).Rows()), "\n")
+		require.Contains(t, plan, "IndexRangeScan", plan)
+		require.NotContains(t, plan, "Selection", plan)
 	})
 	t.Run("TestConstantPropagateWithCollation", testConstantPropagateWithCollation)
 	t.Run("TestPredicatePushDown", testPredicatePushDown)
