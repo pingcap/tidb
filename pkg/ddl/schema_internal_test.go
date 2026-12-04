@@ -641,12 +641,9 @@ func TestRecoverSchemaRemovesGCDeleteRangeOnce(t *testing.T) {
 	}
 	require.NoError(t, w.removeRecoverSchemaGCDeleteRange(jobCtx, 777, recoverTbls))
 	require.Equal(t, []int64{777}, delMgr.jobIDs)
-	require.True(t, jobCtx.mustRollbackTxnOnError)
 
 	// Legacy fallback when schema DropJobID is 0 still deletes shared DropJobID only once.
 	delMgr.jobIDs = nil
-	jobCtx.mustRollbackTxnOnError = false
 	require.NoError(t, w.removeRecoverSchemaGCDeleteRange(jobCtx, 0, recoverTbls))
 	require.Equal(t, []int64{777}, delMgr.jobIDs)
-	require.True(t, jobCtx.mustRollbackTxnOnError)
 }

@@ -17,12 +17,12 @@ package ddl
 import (
 	"context"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/pingcap/errors"
 	ddlmock "github.com/pingcap/tidb/pkg/ddl/mock"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/owner"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
@@ -307,7 +308,7 @@ func TestStepSavepointRestoreJobPreservesDiagnostics(t *testing.T) {
 	job.LastSchemaVersion = 99
 	job.ReorgMeta.UseCloudStorage = true
 
-	restoredJob, err := sp.restoreJob(jobCtx, job, func(restored, _ *model.Job) {
+	restoredJob, err := sp.restoreJob(jobCtx, job, nil, false, func(restored, _ *model.Job) {
 		restored.Warning = toTError(dbterror.ErrCancelledDDLJob)
 	})
 	require.NoError(t, err)
@@ -331,6 +332,37 @@ func TestStepSavepointRestoreJobPreservesDiagnostics(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, `{"storage_class":"IA"}`, restoredArgs.EngineAttribute)
 
+	t.Run("captures pre-step in-memory job mutations while preserving jobW.Bytes", func(t *testing.T) {
+		orig := &model.Job{
+			ID:      209,
+			Version: model.JobVersion2,
+			Type:    model.ActionModifyEngineAttribute,
+			State:   model.JobStateRunning,
+		}
+		orig.FillArgs(&model.ModifyTableEngineAttributeArgs{EngineAttribute: `{"storage_class":"STANDARD"}`})
+		durableBytes, encErr := orig.Encode(true)
+		require.NoError(t, encErr)
+
+		// Simulate a beforeRunOneJobStep hook rewriting RawArgs without touching jobW.Bytes.
+		jobW := model.NewJobW(orig, append([]byte(nil), durableBytes...))
+		jobW.Job.FillArgs(&model.ModifyTableEngineAttributeArgs{EngineAttribute: `{"storage_class":"IA"}`})
+		_, encErr = jobW.Job.Encode(true)
+		require.NoError(t, encErr)
+
+		msp, capErr := captureStepSavepoint(se, txn, jobW)
+		require.NoError(t, capErr)
+		require.True(t, msp.hasDurableBytes)
+		require.Equal(t, durableBytes, jobW.Bytes)
+
+		post := jobW.Job.Clone()
+		post.FillArgs(&model.ModifyTableEngineAttributeArgs{EngineAttribute: `{"storage_class":"GLACIER"}`})
+		got, resErr := msp.restoreJob(&jobContext{}, post, errors.New("retry"), false, nil)
+		require.NoError(t, resErr)
+		gotArgs, argsErr := model.GetModifyTableEngineAttributeArgs(got)
+		require.NoError(t, argsErr)
+		require.Equal(t, `{"storage_class":"IA"}`, gotArgs.EngineAttribute)
+	})
+
 	// Preserves runOneJobStep's entry Queueing -> Running transition on retry
 	// (including single-step Done rollbacks), while leaving Queueing -> Queueing untouched.
 	for _, tc := range []struct {
@@ -351,7 +383,7 @@ func TestStepSavepointRestoreJobPreservesDiagnostics(t *testing.T) {
 
 			post := queued.Clone()
 			post.State = tc.postState
-			got, resErr := qsp.restoreJob(&jobContext{}, post, nil)
+			got, resErr := qsp.restoreJob(&jobContext{}, post, nil, false, nil)
 			require.NoError(t, resErr)
 			require.Equal(t, tc.wantState, got.State)
 		})
@@ -388,29 +420,190 @@ func TestStepSavepointRestoreJobPreservesDiagnostics(t *testing.T) {
 
 			post := analyzeJob.Clone()
 			post.ReorgMeta.AnalyzeState = tc.postAnalyze
-			got, resErr := asp.restoreJob(&jobContext{}, post, nil)
+			got, resErr := asp.restoreJob(&jobContext{}, post, nil, false, nil)
 			require.NoError(t, resErr)
 			require.Equal(t, tc.wantAnalyzeState, got.ReorgMeta.AnalyzeState)
 		})
 	}
+
+	t.Run("modify schema read only retains StatePendingReadOnly on error and panic", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			jobType   model.ActionType
+			postState model.JobState
+			panicked  bool
+			want      model.SchemaState
+		}{
+			{"read only retryable error", model.ActionModifySchemaReadOnly, model.JobStateRunning, false, model.StatePendingReadOnly},
+			{"read only panic cancelling", model.ActionModifySchemaReadOnly, model.JobStateCancelling, true, model.StatePendingReadOnly},
+			{"read only cancelled reverts", model.ActionModifySchemaReadOnly, model.JobStateCancelled, false, model.StateNone},
+			{"other action reverts", model.ActionCreateTable, model.JobStateRunning, false, model.StateNone},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := &model.Job{
+					ID:          204,
+					Version:     model.JobVersion2,
+					Type:        tc.jobType,
+					State:       model.JobStateRunning,
+					SchemaState: model.StateNone,
+				}
+				raw, encErr := base.Encode(true)
+				require.NoError(t, encErr)
+				bsp, capErr := captureStepSavepoint(se, txn, model.NewJobW(base, raw))
+				require.NoError(t, capErr)
+
+				post := base.Clone()
+				post.State = tc.postState
+				post.SchemaState = model.StatePendingReadOnly
+				got, resErr := bsp.restoreJob(&jobContext{}, post, errors.New("boom"), tc.panicked, nil)
+				require.NoError(t, resErr)
+				require.Equal(t, tc.want, got.SchemaState)
+			})
+		}
+	})
+
+	t.Run("snapshotVer zeroing survives only non-panicked ErrDDLReorgElementNotExist", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			runErr   error
+			panicked bool
+			wantVer  uint64
+		}{
+			{"reorg element not exist keeps zero", meta.ErrDDLReorgElementNotExist, false, 0},
+			{"other error reverts snapshotVer", errors.New("update version failed"), false, 12345},
+			{"panic reverts snapshotVer", meta.ErrDDLReorgElementNotExist, true, 12345},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := &model.Job{
+					ID:          205,
+					Version:     model.JobVersion2,
+					Type:        model.ActionAddIndex,
+					State:       model.JobStateRunning,
+					SnapshotVer: 12345,
+				}
+				raw, encErr := base.Encode(true)
+				require.NoError(t, encErr)
+				bsp, capErr := captureStepSavepoint(se, txn, model.NewJobW(base, raw))
+				require.NoError(t, capErr)
+
+				post := base.Clone()
+				post.SnapshotVer = 0
+				got, resErr := bsp.restoreJob(&jobContext{}, post, tc.runErr, tc.panicked, nil)
+				require.NoError(t, resErr)
+				require.Equal(t, tc.wantVer, got.SnapshotVer)
+			})
+		}
+	})
+
+	t.Run("non-panicked rollback transition survives while mid-rollback done reverts", func(t *testing.T) {
+		running := &model.Job{ID: 206, Version: model.JobVersion2, Type: model.ActionModifyColumn, State: model.JobStateRunning}
+		raw, encErr := running.Encode(true)
+		require.NoError(t, encErr)
+		rsp, capErr := captureStepSavepoint(se, txn, model.NewJobW(running, raw))
+		require.NoError(t, capErr)
+
+		postRB := running.Clone()
+		postRB.State = model.JobStateRollingback
+		got, resErr := rsp.restoreJob(&jobContext{}, postRB, errors.New("fail"), false, nil)
+		require.NoError(t, resErr)
+		require.Equal(t, model.JobStateRollingback, got.State)
+
+		gotPanicked, resErr := rsp.restoreJob(&jobContext{}, postRB, nil, true, nil)
+		require.NoError(t, resErr)
+		require.Equal(t, model.JobStateRunning, gotPanicked.State)
+
+		rollingback := &model.Job{ID: 207, Version: model.JobVersion2, Type: model.ActionAddCheckConstraint, State: model.JobStateRollingback}
+		rbRaw, encErr := rollingback.Encode(true)
+		require.NoError(t, encErr)
+		rbsp, capErr := captureStepSavepoint(se, txn, model.NewJobW(rollingback, rbRaw))
+		require.NoError(t, capErr)
+
+		postDone := rollingback.Clone()
+		postDone.State = model.JobStateRollbackDone
+		gotMidRB, resErr := rbsp.restoreJob(&jobContext{}, postDone, errors.New("update version failed"), false, nil)
+		require.NoError(t, resErr)
+		require.Equal(t, model.JobStateRollingback, gotMidRB.State)
+	})
+
+	t.Run("reorg warnings and standalone rowCount survive retryable error only", func(t *testing.T) {
+		warn := toTError(dbterror.ErrCancelledDDLJob)
+		for _, tc := range []struct {
+			name      string
+			postState model.JobState
+			panicked  bool
+			wantKept  bool
+		}{
+			{"retryable running error", model.JobStateRunning, false, true},
+			{"panicked step", model.JobStateRunning, true, false},
+			{"rollingback step", model.JobStateRollingback, false, false},
+			{"cancelling step", model.JobStateCancelling, false, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := &model.Job{
+					ID:        208,
+					Version:   model.JobVersion2,
+					Type:      model.ActionAddIndex,
+					State:     model.JobStateRunning,
+					RowCount:  3,
+					ReorgMeta: &model.DDLReorgMeta{},
+				}
+				raw, encErr := base.Encode(true)
+				require.NoError(t, encErr)
+				bsp, capErr := captureStepSavepoint(se, txn, model.NewJobW(base, raw))
+				require.NoError(t, capErr)
+
+				post := base.Clone()
+				post.State = tc.postState
+				post.SetRowCount(10)
+				post.ReorgMeta.Warnings = map[errors.ErrorID]*terror.Error{"w1": warn}
+				post.ReorgMeta.WarningsCount = map[errors.ErrorID]int64{"w1": 2}
+				got, resErr := bsp.restoreJob(&jobContext{}, post, errors.New("retry"), tc.panicked, nil)
+				require.NoError(t, resErr)
+				if tc.wantKept {
+					require.Equal(t, int64(10), got.GetRowCount())
+					require.Equal(t, map[errors.ErrorID]*terror.Error{"w1": warn}, got.ReorgMeta.Warnings)
+					require.Equal(t, map[errors.ErrorID]int64{"w1": 2}, got.ReorgMeta.WarningsCount)
+				} else {
+					require.Equal(t, int64(3), got.GetRowCount())
+					require.Empty(t, got.ReorgMeta.Warnings)
+					require.Empty(t, got.ReorgMeta.WarningsCount)
+				}
+			})
+		}
+	})
 }
 
 func TestResolveStepOutcomeContracts(t *testing.T) {
-	t.Run("panic on unmigrated action uses stepSavepoint", func(t *testing.T) {
+	t.Run("panic overrides explicit stepOutcome and finalizes when cancelled", func(t *testing.T) {
 		res := runStepResult{ver: 15, updateRawArgs: true, panicked: true}
 		job := &model.Job{Type: model.ActionCreateTable, State: model.JobStateCancelling}
-		outcome, ok := resolveStepOutcome(job, &jobContext{}, res)
-		require.True(t, ok)
+		jobCtx := &jobContext{}
+		keepRollbackTransition(jobCtx, 15)
+		outcome := resolveStepOutcome(job, jobCtx, res)
 		require.True(t, outcome.discardWrites)
 		require.True(t, outcome.restoreEntryJob)
+		require.True(t, outcome.panicked)
 		require.Equal(t, stepFinishUpdateJob, outcome.finish)
 		require.Zero(t, outcome.schemaVer)
 		require.False(t, outcome.updateRawArgs)
 
 		job.State = model.JobStateCancelled
-		outcome, ok = resolveStepOutcome(job, &jobContext{}, res)
-		require.True(t, ok)
+		outcome = resolveStepOutcome(job, jobCtx, res)
 		require.Equal(t, stepFinishFinalizeJob, outcome.finish)
+	})
+
+	t.Run("keepRollbackTransition keeps schemaVer and args on errored rollback conversion", func(t *testing.T) {
+		keepRollbackTransition(nil, 10) // nil-safe no-op
+		job := &model.Job{Type: model.ActionAddPrimaryKey, State: model.JobStateRollingback}
+		jobCtx := &jobContext{}
+		keepRollbackTransition(jobCtx, 27)
+		outcome := resolveStepOutcome(job, jobCtx, runStepResult{ver: 27, updateRawArgs: true, err: errors.New("invalid use of null")})
+		require.False(t, outcome.discardWrites)
+		require.False(t, outcome.restoreEntryJob)
+		require.Equal(t, stepFinishUpdateJob, outcome.finish)
+		require.Equal(t, int64(27), outcome.schemaVer)
+		require.True(t, outcome.updateRawArgs)
+		require.NoError(t, outcome.err)
 	})
 
 	t.Run("explicit stepOutcome upgrades cancelled discard to finalize", func(t *testing.T) {
@@ -418,8 +611,7 @@ func TestResolveStepOutcomeContracts(t *testing.T) {
 		jobCtx := &jobContext{
 			stepOutcome: discardStepOutcome(errors.New("boom"), nil),
 		}
-		outcome, ok := resolveStepOutcome(job, jobCtx, runStepResult{})
-		require.True(t, ok)
+		outcome := resolveStepOutcome(job, jobCtx, runStepResult{})
 		require.Equal(t, stepFinishFinalizeJob, outcome.finish)
 	})
 
@@ -432,48 +624,43 @@ func TestResolveStepOutcomeContracts(t *testing.T) {
 				err:           dbterror.ErrPausedDDLJob,
 			},
 		}
-		outcome, ok := resolveStepOutcome(job, jobCtx, runStepResult{err: dbterror.ErrPausedDDLJob})
-		require.True(t, ok)
+		outcome := resolveStepOutcome(job, jobCtx, runStepResult{err: dbterror.ErrPausedDDLJob})
 		require.True(t, outcome.discardWrites)
 		require.False(t, outcome.restoreEntryJob)
 		require.Equal(t, stepFinishUpdateJob, outcome.finish)
 		require.True(t, dbterror.ErrPausedDDLJob.Equal(outcome.err))
 	})
 
-	t.Run("migrated actions default by result", func(t *testing.T) {
-		migrated := []*model.Job{
+	t.Run("all actions default by result", func(t *testing.T) {
+		jobs := []*model.Job{
+			{Type: model.ActionCreateTable},
+			{Type: model.ActionAddIndex},
+			{Type: model.ActionModifyColumn},
+			{Type: model.ActionModifySchemaReadOnly},
 			{Type: model.ActionModifyEngineAttribute},
 			{Type: model.ActionMultiSchemaChange},
 		}
-		for _, job := range migrated {
+		for _, job := range jobs {
 			job.State = model.JobStateRunning
-			out, ok := resolveStepOutcome(job, &jobContext{}, runStepResult{ver: 8, updateRawArgs: true})
-			require.True(t, ok)
+			out := resolveStepOutcome(job, &jobContext{}, runStepResult{ver: 8, updateRawArgs: true})
 			require.False(t, out.discardWrites)
 			require.False(t, out.restoreEntryJob)
 			require.Equal(t, stepFinishUpdateJob, out.finish)
 			require.Equal(t, int64(8), out.schemaVer)
 			require.True(t, out.updateRawArgs)
 
-			out, ok = resolveStepOutcome(job, &jobContext{}, runStepResult{ver: 8, err: errors.New("fail")})
-			require.True(t, ok)
+			out = resolveStepOutcome(job, &jobContext{}, runStepResult{ver: 8, err: errors.New("fail")})
 			require.True(t, out.discardWrites)
 			require.True(t, out.restoreEntryJob)
 			require.Equal(t, stepFinishUpdateJob, out.finish)
 			require.Zero(t, out.schemaVer)
 
 			job.State = model.JobStateCancelled
-			out, ok = resolveStepOutcome(job, &jobContext{}, runStepResult{})
-			require.True(t, ok)
+			out = resolveStepOutcome(job, &jobContext{}, runStepResult{})
 			require.True(t, out.discardWrites)
 			require.True(t, out.restoreEntryJob)
 			require.Equal(t, stepFinishFinalizeJob, out.finish)
 		}
-	})
-
-	t.Run("unmigrated action without panic falls back to legacy", func(t *testing.T) {
-		_, ok := resolveStepOutcome(&model.Job{Type: model.ActionCreateTable, State: model.JobStateRunning}, &jobContext{}, runStepResult{})
-		require.False(t, ok)
 	})
 }
 
