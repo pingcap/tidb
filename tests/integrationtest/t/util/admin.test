@@ -6,6 +6,17 @@ drop table if exists t;
 create table t(a bigint unsigned primary key, b int, c int, index idx(a, b));
 insert into t values(1, 1, 1);
 admin check table t;
+
+# Index names containing backticks remain valid in the internal check queries.
+drop table if exists quoted_index;
+create table quoted_index (id int, key ```idx`(id), key `i````dx```(id));
+admin check table quoted_index;
+insert into quoted_index values (1), (2), (null);
+admin check table quoted_index;
+admin check index quoted_index ```idx`;
+admin check index quoted_index `i````dx```;
+drop table quoted_index;
+
 drop table if exists t1;
 CREATE TABLE t1 (c1 int);
 INSERT INTO t1 SET c1 = 1;
