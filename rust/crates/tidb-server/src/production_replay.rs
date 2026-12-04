@@ -681,6 +681,18 @@ fn integration_corpus_matches_recordings() {
         still_stale,
         refused.len(),
     );
+    // One verdict line a reader can grep for, whatever else the run printed.
+    eprintln!(
+        "REPLAY-VERDICT {} real_divergences={} stale_no_longer_diverging={} refused={}",
+        if real.is_empty() && still_stale == STALE_RECORDINGS.len() && refused.is_empty() {
+            "PASS"
+        } else {
+            "FAIL"
+        },
+        real.len(),
+        STALE_RECORDINGS.len() - still_stale,
+        refused.len(),
+    );
     // The refusals print before the divergence assertion fires, so one run
     // reports both lists.
     if !refused.is_empty() && !real.is_empty() {
