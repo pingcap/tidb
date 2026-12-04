@@ -53,6 +53,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
+	"github.com/pingcap/tidb/pkg/util/traceevent"
 	"go.uber.org/zap"
 )
 
@@ -64,11 +65,51 @@ const (
 	alterMaterializedScheduleInfoUpdateLockWaitTimeoutSec = int64(10)
 	mviewCutoverPurgeLockWaitTimeoutSec                   = int64(5)
 	mviewCutoverPurgeLockTimeout                          = time.Minute
+	mviewRefreshOutOfPlaceDDLQueueTimeout                 = time.Minute
 	mviewShadowTableRetention                             = 7 * 24 * time.Hour
 )
 
 // This job-only authorization stays in a map preserved by pre-fix owner codecs.
 const mviewBuildReadOnlySchemaKey = "__tidb_mview_build_read_only_schema"
+
+func (s *jobScheduler) cancelTimedOutMViewRefreshDDL(job *model.Job, jobBinary []byte) (bool, error) {
+	if job.Type != model.ActionCreateMaterializedViewShadow && job.Type != model.ActionMViewRefreshOutOfPlaceCutover {
+		return false, nil
+	}
+	// Resuming a previously running job can also put it in Queueing state.
+	// Only initial queueing is bounded; an active cutover must finish normally.
+	if !job.NotStarted() || job.RealStartTS != 0 || job.SchemaState != model.StateNone || job.StartTS == 0 {
+		return false, nil
+	}
+	timeout := mviewRefreshOutOfPlaceDDLQueueTimeout
+	failpoint.Inject("mockMViewOutOfPlaceDDLQueueTimeout", func(val failpoint.Value) {
+		timeout = time.Duration(val.(int)) * time.Millisecond
+	})
+	// Use the persisted submission time so an owner change cannot reset the budget.
+	if time.Since(model.TSConvert2Time(job.StartTS)) < timeout || s.generalDDLWorkerPool.available() == 0 {
+		return false, nil
+	}
+	wk, err := s.generalDDLWorkerPool.get()
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	if wk == nil {
+		return false, nil
+	}
+	defer s.generalDDLWorkerPool.put(wk)
+	jobW := model.NewJobW(job, jobBinary)
+	jobW.State = model.JobStateCancelled
+	jobW.Error = toTError(exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
+		"refresh materialized view complete OUT OF PLACE DDL job %d timed out waiting in the DDL queue; retry refresh", jobW.ID)))
+	trace := traceevent.NewTrace()
+	jobCtx := s.getJobRunCtx(trace, jobW.ID, jobW.TraceInfo)
+	defer trace.DiscardOrFlush(jobCtx.ctx)
+	// No schema changes have run. Finish cancellation through the worker's
+	// job-meta and owner checks before releasing the refresh lock. If this fails,
+	// return to the scheduler instead of retrying with transient cancelled state.
+	_, err = wk.transitOneJobStep(jobCtx, jobW)
+	return err == nil, errors.Trace(err)
+}
 
 func (w *worker) acquireMLogPurgeAdvisoryLockForCutover(jobCtx *jobContext, job *model.Job, mlogID int64) (err error) {
 	timeout := mviewCutoverPurgeLockTimeout
