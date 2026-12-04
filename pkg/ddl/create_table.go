@@ -640,25 +640,27 @@ func checkTableInfoValidWithStmt(ctx *metabuild.Context, tbInfo *model.TableInfo
 	return nil
 }
 
-func checkGeneratedColumn(ctx *metabuild.Context, schemaName ast.CIStr, tbInfo *model.TableInfo, colDefs []*ast.ColumnDef) error {
+func checkGeneratedColumn(ctx *metabuild.Context, schemaName ast.CIStr, tblInfo *model.TableInfo, colDefs []*ast.ColumnDef) error {
 	var colName2Generation = make(map[string]columnGenerationInDDL, len(colDefs))
+	var generatedExprs []ast.ExprNode
 	var exists bool
 	var autoIncrementColumn string
 	for i, colDef := range colDefs {
 		for _, option := range colDef.Options {
 			if option.Tp == ast.ColumnOptionGenerated {
-				if err := checkIllegalFn4Generated(ctx.GetExprCtx(), schemaName, tbInfo, colDef.Name.Name.L, typeColumn, option.Expr); err != nil {
+				if err := checkIllegalFn4Generated(ctx.GetExprCtx(), schemaName, tblInfo, colDef.Name.Name.L, typeColumn, option.Expr); err != nil {
 					return errors.Trace(err)
 				}
 				if err := checkEmbedTextGeneratedColumn(colDef.Name.Name.L, option.Expr, option.Stored); err != nil {
 					return errors.Trace(err)
 				}
+				generatedExprs = append(generatedExprs, option.Expr)
 			}
 		}
 		if containsColumnOption(colDef, ast.ColumnOptionAutoIncrement) {
 			exists, autoIncrementColumn = true, colDef.Name.Name.L
 		}
-		generated, depCols, err := findDependedColumnNames(schemaName, tbInfo.Name, colDef)
+		generated, depCols, err := findDependedColumnNames(schemaName, tblInfo.Name, colDef)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -712,7 +714,7 @@ func checkGeneratedColumn(ctx *metabuild.Context, schemaName ast.CIStr, tbInfo *
 			}
 		}
 	}
-	return nil
+	return checkGeneratedColumnExprs(ctx.GetExprCtx(), schemaName, tblInfo, generatedExprs...)
 }
 
 func checkColumnarIndexIfNeedTiFlashReplica(store kv.Storage, dbName ast.CIStr, tblInfo *model.TableInfo) error {

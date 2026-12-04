@@ -16,6 +16,7 @@ package ddl_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1190,7 +1191,224 @@ func TestSchemaReadOnlyRecoveryAndCancellation(t *testing.T) {
 	})
 }
 
+func TestCreateMaterializedViewReadOnlyOwnerRecovery(t *testing.T) {
+	for _, preserveAuthorization := range []bool{true, false} {
+		t.Run(fmt.Sprintf("PreserveAuthorization=%t", preserveAuthorization), func(t *testing.T) {
+			enableReadOnlyDDLFp(t)
+			tc := testkit.NewDistExecutionContext(t, 2)
+			defer tc.Close()
+			admin := testkit.NewTestKit(t, tc.Store)
+			writer := testkit.NewTestKit(t, tc.Store)
+			admin.MustExec("set tidb_mview_enable = on")
+			admin.MustExec("create database ro")
+			admin.MustExec("create table ro.t(a int not null)")
+			admin.MustExec("insert into ro.t values (1), (1), (2)")
+			admin.MustExec("create materialized view log on ro.t(a)")
+			admin.MustExec("create user 'writer'@'%'")
+			admin.MustExec("grant select, create view on ro.* to 'writer'@'%'")
+			admin.MustExec("grant RESTRICTED_REPLICA_WRITER_ADMIN on *.* to 'writer'@'%'")
+			require.NoError(t, writer.Session().Auth(&auth.UserIdentity{Username: "writer", Hostname: "%"}, nil, nil, nil))
+			writer.MustExec("set tidb_mview_enable = on")
+			admin.MustExec("alter database ro read only = 1")
+			oldOwner, nextOwner := tc.GetDomain(0), tc.GetDomain(1)
+			if !oldOwner.DDL().OwnerManager().IsOwner() {
+				oldOwner, nextOwner = nextOwner, oldOwner
+			}
+			require.True(t, oldOwner.DDL().OwnerManager().IsOwner())
+			ready := make(chan int64, 1)
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			var paused atomic.Bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+				if job.Type == model.ActionCreateMaterializedView && job.SchemaState == model.StateWriteReorganization && paused.CompareAndSwap(false, true) {
+					ready <- job.ID
+					<-resume
+				}
+			})
+			done := make(chan error, 1)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				done <- writer.ExecToErr("create materialized view ro.mv(a, cnt) as select a, count(1) from ro.t group by a")
+			}()
+			defer func() { release(); wg.Wait() }()
+			var jobID int64
+			select {
+			case jobID = <-ready:
+			case err := <-done:
+				t.Fatalf("DDL finished before the recovery checkpoint: %v", err)
+			case <-time.After(30 * time.Second):
+				t.Fatal("DDL did not reach the recovery checkpoint")
+			}
+			// Reproduce a pre-fix owner's codec: it preserves session_vars but drops
+			// the new top-level field when rewriting a persisted job before build.
+			data := fmt.Sprint(admin.MustQuery("select job_meta from mysql.tidb_ddl_job where job_id = ?", jobID).Rows()[0][0])
+			var legacyJob map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal([]byte(data), &legacyJob))
+			delete(legacyJob, "mview_build_read_only_schema")
+			if !preserveAuthorization {
+				delete(legacyJob, "session_vars")
+			}
+			encoded, err := json.Marshal(legacyJob)
+			require.NoError(t, err)
+			admin.MustExec("update mysql.tidb_ddl_job set job_meta = ? where job_id = ?", string(encoded), jobID)
+			tc.TriggerOwnerChange()
+			require.Eventually(t, nextOwner.DDL().OwnerManager().IsOwner, 10*time.Second, 10*time.Millisecond)
+			release()
+			select {
+			case err := <-done:
+				if preserveAuthorization {
+					require.NoError(t, err)
+					admin.MustQuery("select * from ro.mv order by a").Check(testkit.Rows("1 2", "2 1"))
+				} else {
+					require.ErrorContains(t, err, "read only mode")
+					admin.MustQuery("show tables from ro like 'mv'").Check(testkit.Rows())
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("DDL did not finish after owner recovery")
+			}
+			require.False(t, oldOwner.DDL().OwnerManager().IsOwner())
+		})
+	}
+}
+
 func TestSchemaReadOnlyReviewFixes(t *testing.T) {
+	for _, lockState := range []string{"none", "read", "mixed"} {
+		t.Run("FailedLockRequest/"+lockState, func(t *testing.T) {
+			enableReadOnlyDDLFp(t)
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			admin := testkit.NewTestKit(t, store)
+			a, b := testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
+			admin.MustExec("create database rw")
+			admin.MustExec("create database ro")
+			admin.MustExec("create table rw.t(a int)")
+			admin.MustExec("create table ro.t(a int)")
+			admin.MustExec("create user locker")
+			admin.MustExec("grant select, insert, lock tables on rw.* to locker")
+			admin.MustExec("grant select, lock tables on ro.* to locker")
+			require.NoError(t, a.Session().Auth(&auth.UserIdentity{Username: "locker", Hostname: "%"}, nil, nil, nil))
+			require.NoError(t, b.Session().Auth(&auth.UserIdentity{Username: "locker", Hostname: "%"}, nil, nil, nil))
+			admin.MustExec("alter database ro read only = 1")
+			a.MustExec("set autocommit = 1")
+			b.MustExec("set autocommit = 1")
+			defer a.MustExec("unlock tables")
+			defer b.MustExec("unlock tables")
+			if lockState != "none" {
+				lockSQL := "lock tables rw.t read"
+				if lockState == "mixed" {
+					admin.MustExec("create table rw.u(a int)")
+					lockSQL += ", rw.u write"
+				}
+				a.MustExec(lockSQL)
+				a.MustGetErrCode("insert into rw.t values (0)", 1099)
+			}
+			oldLocks := a.Session().GetAllTableLocks()
+			a.MustGetErrCode("lock tables rw.t write, ro.t read", 3989)
+			require.ElementsMatch(t, oldLocks, a.Session().GetAllTableLocks())
+			checkTableLock(t, admin, "ro", "t", ast.TableLockNone)
+			if lockState != "none" {
+				checkTableLock(t, a, "rw", "t", ast.TableLockRead)
+			} else {
+				checkTableLock(t, admin, "rw", "t", ast.TableLockNone)
+			}
+			if lockState == "mixed" {
+				checkTableLock(t, a, "rw", "u", ast.TableLockWrite)
+				a.MustExec("insert into rw.u values (1)")
+				a.MustQuery("select * from rw.u").Check(testkit.Rows("1"))
+			}
+			b.MustExec("lock tables rw.t read")
+			tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("rw"), ast.NewCIStr("t"))
+			require.NoError(t, err)
+			require.Equal(t, ast.TableLockRead, tbl.Meta().Lock.Tp)
+			if lockState != "none" {
+				require.Len(t, tbl.Meta().Lock.Sessions, 2)
+				a.MustGetErrCode("insert into rw.t values (1)", 1099)
+			} else {
+				require.Len(t, tbl.Meta().Lock.Sessions, 1)
+				a.MustGetErrCode("insert into rw.t values (1)", 8020)
+			}
+			b.MustQuery("select * from rw.t").Check(testkit.Rows())
+		})
+	}
+	for _, release := range []string{"unlock", "disconnect"} {
+		t.Run("FailedLockAfterProgress/"+release, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk, other := testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
+			tk.MustExec("create table test.old_t(a int)")
+			tk.MustExec("create table test.new_t(a int)")
+			tk.MustExec("create table test.next_t(a int)")
+			tk.MustExec("lock tables test.old_t read")
+			const beforeStep = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
+			const updateError = "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr"
+			testfailpoint.EnableCall(t, beforeStep, func(job *model.Job) {
+				if job.Type != model.ActionLockTable {
+					return
+				}
+				args, err := model.GetLockTablesArgs(job)
+				require.NoError(t, err)
+				if args.IndexOfLock == 1 {
+					// Fail only after the old lock was released and the first new lock committed.
+					testfailpoint.Enable(t, updateError, "return(2)")
+				}
+			})
+			err := tk.ExecToErr("lock tables test.new_t write, test.next_t write")
+			testfailpoint.Disable(t, beforeStep)
+			testfailpoint.Disable(t, updateError)
+			require.ErrorContains(t, err, "mock update version and tableInfo error")
+			// Keep provisional entries so cleanup can release the committed lock.
+			require.Len(t, tk.Session().GetAllTableLocks(), 3)
+			checkTableLock(t, other, "test", "old_t", ast.TableLockNone)
+			checkTableLock(t, tk, "test", "new_t", ast.TableLockWrite)
+			checkTableLock(t, other, "test", "next_t", ast.TableLockNone)
+			if release == "unlock" {
+				tk.MustExec("unlock tables")
+				require.Empty(t, tk.Session().GetAllTableLocks())
+			} else {
+				tk.Session().Close()
+			}
+			other.MustExec("lock tables test.old_t write, test.new_t write, test.next_t write")
+			other.MustExec("unlock tables")
+		})
+	}
+	t.Run("CreateMaterializedViewReplicaWriter", func(t *testing.T) {
+		enableReadOnlyDDLFp(t)
+		store := testkit.CreateMockStore(t)
+		admin := testkit.NewTestKit(t, store)
+		writer := testkit.NewTestKit(t, store)
+		admin.MustExec("set tidb_mview_enable = on")
+		admin.MustExec("create database ro")
+		admin.MustExec("create table ro.t(a int not null)")
+		admin.MustExec("insert into ro.t values (1), (1), (2)")
+		admin.MustExec("create materialized view log on ro.t(a)")
+		admin.MustExec("create user 'writer'@'%'")
+		admin.MustExec("grant select, create view on ro.* to 'writer'@'%'")
+		require.NoError(t, writer.Session().Auth(&auth.UserIdentity{Username: "writer", Hostname: "%"}, nil, nil, nil))
+		writer.MustExec("set tidb_mview_enable = on")
+		writer.MustGetErrCode("set @@session.__tidb_mview_build_read_only_schema = 'ro'", 1193)
+		writer.MustExec("set @__tidb_mview_build_read_only_schema = 'ro'")
+		writer.MustQuery("select /*+ set_var(__tidb_mview_build_read_only_schema='ro') */ 1").Check(testkit.Rows("1"))
+		writer.MustQuery("show warnings").CheckAt([]int{1}, testkit.Rows("3128"))
+		require.False(t, privilege.CanWriteReadOnlySchema(writer.Session(), "ro"))
+		var checked atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type == model.ActionCreateMaterializedView && job.TableName == "mv_untrusted" {
+				require.Empty(t, job.SessionVars["__tidb_mview_build_read_only_schema"])
+				checked.Store(true)
+			}
+		})
+		writer.MustExec("create materialized view ro.mv_untrusted(a, cnt) as select a, count(1) from ro.t group by a")
+		require.True(t, checked.Load())
+		admin.MustExec("alter database ro read only = 1")
+		sql := "create materialized view ro.mv(a, cnt) as select a, count(1) from ro.t group by a"
+		writer.MustGetErrCode(sql, 3989)
+		admin.MustExec("grant RESTRICTED_REPLICA_WRITER_ADMIN on *.* to 'writer'@'%'")
+		writer.MustExec(sql)
+		writer.MustQuery("select * from ro.mv order by a").Check(testkit.Rows("1 2", "2 1"))
+		admin.MustQuery("show create database ro").Check(testkit.Rows("ro CREATE DATABASE `ro` /*!40100 DEFAULT CHARACTER SET utf8mb4 */ /* READ ONLY = 1 */"))
+		admin.MustExec("revoke RESTRICTED_REPLICA_WRITER_ADMIN on *.* from 'writer'@'%'")
+		writer.MustGetErrCode("create materialized view ro.mv_denied(a, cnt) as select a, count(1) from ro.t group by a", 3989)
+	})
 	for _, release := range []string{"unlock", "disconnect", "cleanup"} {
 		t.Run("ReleaseTableLock/"+release, func(t *testing.T) {
 			enableReadOnlyDDLFp(t)

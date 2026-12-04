@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
+	contextutil "github.com/pingcap/tidb/pkg/util/context"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 )
 
@@ -144,6 +145,38 @@ func findDependedColumnNames(schemaName ast.CIStr, tableName ast.CIStr, colDef *
 		}
 	}
 	return
+}
+
+// checkGeneratedColumnExprs builds new generated expressions against the table's
+// column types before DDL persists them. For non-partitioned tables, TableFromMeta
+// only resolves generated ASTs, so invalid argument types can otherwise persist.
+func checkGeneratedColumnExprs(ctx expression.BuildContext, schemaName ast.CIStr, tblInfo *model.TableInfo, exprs ...ast.ExprNode) error {
+	if len(exprs) == 0 {
+		return nil
+	}
+	if expression.BuildSimpleExpr == nil {
+		// Standalone metadata parsers may not initialize the planner.
+		return nil
+	}
+	if schemaName.L == "" {
+		schemaName = ast.NewCIStr(ctx.GetEvalCtx().CurrentDB())
+	}
+	// Use a flat schema so an older invalid virtual expression does not block
+	// ALTER TABLE from replacing it with a valid definition.
+	exprCols, names := expression.ColumnInfos2ColumnsNoExpr(ctx, schemaName, tblInfo.Name, tblInfo.Cols())
+	options := []expression.BuildOption{
+		expression.WithInputSchemaAndNames(expression.NewSchema(exprCols...), names, tblInfo),
+		expression.WithAllowCastArray(true),
+	}
+	// Constant and implicit-cast folding can produce speculative warnings.
+	// Record them separately without changing the statement's error policies.
+	ctx = exprctx.CtxWithWarnHandler(ctx, contextutil.NewStaticWarnHandler(0))
+	for _, expr := range exprs {
+		if _, err := expression.BuildSimpleExpr(ctx, expr, options...); err != nil {
+			return errors.Trace(err)
+		}
+	}
+	return nil
 }
 
 // FindColumnNamesInExpr returns a slice of ast.ColumnName which is referred in expr.
@@ -283,12 +316,16 @@ func checkModifyGeneratedColumn(sctx sessionctx.Context, schemaName ast.CIStr, t
 		if err := checkIndexOrStored(tbl, oldCol, newCol); err != nil {
 			return errors.Trace(err)
 		}
+		if err := checkGeneratedColumnExprs(sctx.GetExprCtx(), schemaName, tbl.Meta(), newCol.GeneratedExpr.Internal()); err != nil {
+			return errors.Trace(err)
+		}
 	}
 	return nil
 }
 
 type illegalFunctionChecker struct {
 	hasIllegalFunc        bool
+	hasMatchAgainst       bool
 	hasAggFunc            bool
 	hasRowVal             bool // hasRowVal checks whether the functional index refers to a row value
 	hasWindowFunc         bool
@@ -328,6 +365,9 @@ func (c *illegalFunctionChecker) Enter(inNode ast.Node) (skipChildren bool) {
 	case *ast.SubqueryExpr, *ast.ValuesExpr, *ast.VariableExpr:
 		// Subquery & `values(x)` & variable is not allowed
 		c.hasIllegalFunc = true
+		return true
+	case *ast.MatchAgainst:
+		c.hasMatchAgainst = true
 		return true
 	case *ast.AggregateFuncExpr:
 		// Aggregate function is not allowed
@@ -388,9 +428,12 @@ func checkIllegalFn4Generated(ctx exprctx.BuildContext, schemaName ast.CIStr, tb
 		}
 	}
 	ast.Walk(expr, &c)
-	if c.hasIllegalFunc {
+	if c.hasIllegalFunc || c.hasMatchAgainst {
 		switch genType {
 		case typeColumn:
+			if c.hasMatchAgainst && !c.hasIllegalFunc {
+				return dbterror.ErrGeneratedColumnNamedFunctionIsNotAllowed.GenWithStackByArgs(name, "match")
+			}
 			return dbterror.ErrGeneratedColumnFunctionIsNotAllowed.GenWithStackByArgs(name)
 		case typeIndex:
 			return dbterror.ErrFunctionalIndexFunctionIsNotAllowed.GenWithStackByArgs(name)
