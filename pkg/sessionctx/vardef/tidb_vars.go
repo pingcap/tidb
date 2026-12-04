@@ -1309,6 +1309,9 @@ const (
 	TiDBMaxAutoAnalyzeTime = "tidb_max_auto_analyze_time"
 	// TiDBAutoAnalyzeConcurrency is the concurrency of the auto analyze
 	TiDBAutoAnalyzeConcurrency = "tidb_auto_analyze_concurrency"
+	// TiDBEnableDistTaskAutoAnalyze indicates whether the stats owner runs the auto-analyze
+	// statements as DXF tasks.
+	TiDBEnableDistTaskAutoAnalyze = "tidb_enable_dist_task_auto_analyze"
 	// TiDBEnableDistTask indicates whether to enable the distributed execute background tasks(For example DDL, Import etc).
 	TiDBEnableDistTask = "tidb_enable_dist_task"
 	// TiDBMaxDistTaskNodes indicates the max node count that could be used by distributed execution framework.
@@ -1832,6 +1835,7 @@ const (
 	DefTiDBMemOOMAction                               = "CANCEL"
 	DefTiDBMaxAutoAnalyzeTime                         = 12 * 60 * 60
 	DefTiDBAutoAnalyzeConcurrency                     = 3
+	DefTiDBEnableDistTaskAutoAnalyze                  = true
 	DefTiDBEnablePrepPlanCache                        = true
 	DefTiDBPrepPlanCacheSize                          = 100
 	DefTiDBSessionPlanCacheSize                       = 100
@@ -2088,6 +2092,7 @@ var (
 	enableMDL                           = atomic.NewBool(false)
 	AutoAnalyzePartitionBatchSize       = atomic.NewInt64(DefTiDBAutoAnalyzePartitionBatchSize)
 	AutoAnalyzeConcurrency              = atomic.NewInt32(DefTiDBAutoAnalyzeConcurrency)
+	EnableDistTaskAutoAnalyze           = atomic.NewBool(DefTiDBEnableDistTaskAutoAnalyze)
 	// TODO: set value by session variable
 	EnableWorkloadBasedLearning   = atomic.NewBool(DefTiDBEnableWorkloadBasedLearning)
 	WorkloadBasedLearningInterval = atomic.NewDuration(DefTiDBWorkloadBasedLearningInterval)
