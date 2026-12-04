@@ -8032,6 +8032,7 @@ FullTextParserSpec:
 			yylex.AppendError(yylex.Errorf("%s", errMsg))
 			return 1
 		}
+		spec.SetNoBackslashEscapes(parser.lexer.sqlMode.HasNoBackslashEscapesMode())
 		$$ = spec
 	}
 

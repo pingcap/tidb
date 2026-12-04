@@ -1304,7 +1304,7 @@ func buildColumnConstraintsForNaming(colDefs []*ast.ColumnDef) []*ast.Constraint
 			Column: colDef.Name,
 			Length: types.UnspecifiedLength,
 		}}
-		var hasPrimaryKey, hasUniqueKey bool
+		var hasPrimaryKey bool
 		for _, opt := range colDef.Options {
 			switch opt.Tp {
 			case ast.ColumnOptionPrimaryKey:
@@ -1324,15 +1324,14 @@ func buildColumnConstraintsForNaming(colDefs []*ast.ColumnDef) []*ast.Constraint
 				constraints = append(constraints, constr)
 				hasPrimaryKey = true
 			case ast.ColumnOptionUniqKey:
-				if hasUniqueKey {
-					continue
-				}
+				// columnDefToCol emits a constraint for every UNIQUE option: its
+				// duplicate guard checks mysql.UniqueFlag, which is never set, so
+				// repeated options are not collapsed. Mirror that here.
 				constr := &ast.Constraint{Tp: ast.ConstraintUniqKey, Keys: keys}
 				if opt.StrValue == "Global" {
 					constr.Option = &ast.IndexOption{Global: true}
 				}
 				constraints = append(constraints, constr)
-				hasUniqueKey = true
 			case ast.ColumnOptionCheck:
 				if !vardef.EnableCheckConstraint.Load() {
 					continue

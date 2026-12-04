@@ -6997,6 +6997,9 @@ func (e *executor) RepairTable(ctx sessionctx.Context, createStmt *ast.CreateTab
 	}
 	newTableInfo.AutoIncID = oldTableInfo.AutoIncID
 	// If any old columnInfo has lost, that means the old column ID lost too, repair failed.
+	// FULLTEXT field references are recorded by the freshly built column IDs, so
+	// remap them together with the columns.
+	columnIDMap := make(map[int64]int64, len(newTableInfo.Columns))
 	for i, newOne := range newTableInfo.Columns {
 		old := oldTableInfo.FindPublicColumnByName(newOne.Name.L)
 		if old == nil {
@@ -7008,7 +7011,19 @@ func (e *executor) RepairTable(ctx sessionctx.Context, createStmt *ast.CreateTab
 		if newOne.GetFlen() != old.GetFlen() {
 			logutil.DDLLogger().Warn("admin repair table : Column " + newOne.Name.L + " flen is not equal to the old one")
 		}
+		columnIDMap[newOne.ID] = old.ID
 		newTableInfo.Columns[i].ID = old.ID
+	}
+	for _, idx := range newTableInfo.Indices {
+		if idx.FullTextInfo == nil {
+			continue
+		}
+		for i := range idx.FullTextInfo.IndexFields {
+			field := &idx.FullTextInfo.IndexFields[i]
+			if oldID, ok := columnIDMap[field.ColumnID]; ok {
+				field.ColumnID = oldID
+			}
+		}
 	}
 	// If any old indexInfo has lost, that means the index ID lost too, so did the data, repair failed.
 	for i, newOne := range newTableInfo.Indices {

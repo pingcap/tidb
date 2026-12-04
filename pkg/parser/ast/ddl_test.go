@@ -15,10 +15,13 @@ package ast_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/parser"
 	. "github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -270,6 +273,7 @@ func TestDDLConstraintRestore(t *testing.T) {
 		{"fulltext key full_id (parent_id)", "FULLTEXT `full_id`(`parent_id`)"},
 		{"fulltext INDEX full_id (parent_id)", "FULLTEXT `full_id`(`parent_id`)"},
 		{"fulltext INDEX full_id (parent_id with (multilingual, ngram(min_gram = 3)), id with (exact, path_hierarchy(delimiter = '/')))", "FULLTEXT `full_id`(`parent_id` WITH (MULTILINGUAL, NGRAM(MIN_GRAM = 3)), `id` WITH (EXACT, PATH_HIERARCHY(DELIMITER = '/')))"},
+		{"fulltext INDEX full_id (id with (path_hierarchy(delimiter = '\\\\')))", "FULLTEXT `full_id`(`id` WITH (PATH_HIERARCHY(DELIMITER = '\\\\')))"},
 		{"PRIMARY KEY (id)", "PRIMARY KEY(`id`)"},
 		{"PRIMARY KEY (id) key_block_size = 32 using hash comment 'hello'", "PRIMARY KEY(`id`) KEY_BLOCK_SIZE=32 USING HASH COMMENT 'hello'"},
 		{"PRIMARY KEY ((id+1))", "PRIMARY KEY((`id`+1))"},
@@ -300,6 +304,32 @@ func TestDDLConstraintRestore(t *testing.T) {
 	runNodeRestoreTestWithFlags(t, specialCommentCases,
 		"CREATE TABLE child (id INT, parent_id INT, %s)",
 		extractNodeFunc, format.DefaultRestoreFlags|format.RestoreTiDBSpecialComment)
+
+	// The delimiter is restored in the SQL mode it was parsed in, both for
+	// column-level and index-level parser definitions.
+	for _, testCase := range []struct {
+		source string
+		expect string
+	}{
+		{
+			`CREATE TABLE child (id INT, parent_id INT, FULLTEXT full_id (id WITH (PATH_HIERARCHY(DELIMITER = '\'))))`,
+			"FULLTEXT `full_id`(`id` WITH (PATH_HIERARCHY(DELIMITER = '\\')))",
+		},
+		{
+			`CREATE TABLE child (id INT, parent_id INT, FULLTEXT INDEX full_id (id) WITH PARSER PATH_HIERARCHY(DELIMITER = '\'))`,
+			"FULLTEXT `full_id`(`id`) WITH PARSER PATH_HIERARCHY(DELIMITER = '\\')",
+		},
+	} {
+		p := parser.New()
+		p.SetSQLMode(mysql.ModeNoBackslashEscapes)
+		stmt, err := p.ParseOneStmt(testCase.source, "", "")
+		require.NoError(t, err)
+		var sb strings.Builder
+		require.NoError(t, stmt.(*CreateTableStmt).Constraints[0].Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)))
+		require.Equal(t, testCase.expect, sb.String())
+		_, err = p.ParseOneStmt("CREATE TABLE child (id INT, parent_id INT, "+sb.String()+")", "", "")
+		require.NoError(t, err)
+	}
 }
 
 func TestDDLColumnOptionRestore(t *testing.T) {

@@ -533,6 +533,40 @@ func TestSchemaTrackerIgnoresNonBTreeIndexes(t *testing.T) {
 	require.Len(t, tblInfo.Constraints, 1)
 	require.Equal(t, "t_chk_2", tblInfo.Constraints[0].Name.L)
 
+	// Repeated inline options must be expanded exactly like the builder: its
+	// duplicate guard reads mysql.UniqueFlag, which is never set, so every
+	// UNIQUE option yields a constraint. Compare independently parsed ASTs so
+	// neither side reuses names allocated by the other.
+	repeatedSQL := "create table test.t_repeated (t_chk int unique unique, check (t_chk > 0), check (t_chk < 100))"
+	repeatedTracker := schematracker.NewSchemaTracker(2)
+	repeatedTracker.CreateTestDB(nil)
+	execCreate(t, repeatedTracker, repeatedSQL)
+	tblInfo = mustTableByName(t, repeatedTracker, "test", "t_repeated")
+
+	upstreamParser := parser.New()
+	upstreamStmt, err := upstreamParser.ParseOneStmt(repeatedSQL, "", "")
+	require.NoError(t, err)
+	upstreamInfo, err := ddl.BuildTableInfoWithStmt(
+		ddl.NewMetaBuildContextWithSctx(mock.NewContext()),
+		upstreamStmt.(*ast.CreateTableStmt), "utf8mb4", "utf8mb4_bin", nil)
+	require.NoError(t, err)
+
+	names := func(info *model.TableInfo) ([]string, []string) {
+		indices := make([]string, 0, len(info.Indices))
+		for _, idx := range info.Indices {
+			indices = append(indices, idx.Name.L)
+		}
+		constraints := make([]string, 0, len(info.Constraints))
+		for _, constr := range info.Constraints {
+			constraints = append(constraints, constr.Name.L)
+		}
+		return indices, constraints
+	}
+	repeatedIndices, repeatedConstraints := names(tblInfo)
+	upstreamIndices, upstreamConstraints := names(upstreamInfo)
+	require.Equal(t, upstreamIndices, repeatedIndices)
+	require.Equal(t, upstreamConstraints, repeatedConstraints)
+
 	// Name allocation must not leak into the caller's AST.
 	p := parser.New()
 	stmt, err := p.ParseOneStmt("create table test.t_ast (b varchar(32) unique, fulltext (b))", "", "")
