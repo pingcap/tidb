@@ -2302,6 +2302,48 @@ func TestDecodetoChunkReuse(t *testing.T) {
 	rs.Close()
 }
 
+func TestDecimalMulLeadingZeros(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table decimal_mul (b decimal(38,6))")
+	tk.MustExec("insert into decimal_mul values ('99999999999999999999999999999999.567891')")
+	tk.MustExec("create table decimal_to_float (c decimal(9,4))")
+	tk.MustExec("insert into decimal_to_float values (0.0063), (-0.0063)")
+	tk.MustExec("create table decimal_underflow (a decimal(30,30), b decimal(30,30))")
+	tk.MustExec("insert into decimal_underflow values ('0.000000000000000000000000000001', '0.000000000000000000000000000001'), ('-0.000000000000000000000000000001', '0.000000000000000000000000000001')")
+	tk.MustExec("set @@session.div_precision_increment = 4")
+	for _, vectorized := range []string{"OFF", "ON"} {
+		tk.MustExec("set tidb_enable_vectorized_expression = " + vectorized)
+		tk.MustQuery(`select 99999999999999999999999999999999.000000 *
+			00000000000000000000000000000001.999999`).Check(
+			testkit.Rows("199999899999999999999999999999998.000001000000"))
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+		for _, factor := range []string{"1.123456", "00000000000000000000000000000001.123456"} {
+			tk.MustQuery("select b * " + factor + ", " + factor + " * b from decimal_mul").Check(
+				testkit.Rows("112345599999999999999999999999999.514544551296 112345599999999999999999999999999.514544551296"))
+			tk.MustQuery("show warnings").Check(testkit.Rows())
+		}
+
+		// Issue 1 from review: ToFloat64 rounding must be consistent across leading-zero representations.
+		// Constant folding + PropagateType widens the folded constant's scale to 30 (0.0000000315),
+		// while column evaluation passes digitsFrac=10, resultFrac=9 directly to ToFloat64 (0.000000032).
+		tk.MustQuery("select cast((cast(0.0063 as decimal(9,4)) / 100000) * 0.5 as double), cast((cast(0.0063 as decimal(9,4)) / 100000) * 000000000.5 as double)").Check(
+			testkit.Rows("0.0000000315 0.0000000315"))
+		tk.MustQuery("select cast((c / 100000) * 0.5 as double), cast((c / 100000) * 000000000.5 as double) from decimal_to_float order by c desc").Check(
+			testkit.Rows("0.000000032 0.000000032", "-0.000000032 -0.000000032"))
+
+		// Issue 2 from review: underflowed products must agree between = 0, < 0, IS TRUE, IS FALSE, and NOT.
+		tk.MustQuery(`select p = 0, p < 0, -p < 0, p is true, p is false, not p from (
+			select 0.000000000000000000000000000000000000001 * 0.000000000000000000000000000000001 as p
+			union all
+			select -0.000000000000000000000000000000000000001 * 0.000000000000000000000000000000001 as p
+		) t`).Check(
+			testkit.Rows("1 0 0 0 1 1", "1 0 0 0 1 1"))
+		tk.MustQuery("select (a * b) = 0, (a * b) < 0, -(a * b) < 0, (a * b) is true, (a * b) is false, not (a * b), if(a * b, 1, 0) from decimal_underflow").Check(
+			testkit.Rows("1 0 0 0 1 1 0", "1 0 0 0 1 1 0"))
+	}
+}
+
 func TestIssue16697(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 
