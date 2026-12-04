@@ -118,6 +118,10 @@ impl tidb_executor::compiler::CompilerSession for Session {
         Session::bind_statement_hints(self, stmt)
     }
 
+    fn try_add_extra_limit(&self, stmt: &mut Stmt) {
+        Session::try_add_extra_limit(self, stmt);
+    }
+
     fn explore_plans_for_sql(
         &mut self,
         sql_or_digest: &str,

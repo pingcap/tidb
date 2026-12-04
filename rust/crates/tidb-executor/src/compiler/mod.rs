@@ -176,6 +176,8 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
     ) -> Result<crate::StmtContext, DriverError>;
     /// Session primitive.
     fn bind_statement_hints(&mut self, stmt: &Stmt) -> Option<Stmt>;
+    /// Go `core.TryAddExtraLimit` under the session's `sql_select_limit`.
+    fn try_add_extra_limit(&self, stmt: &mut Stmt);
 
     /// Go `domain.GetDomain(sctx).BindingHandle().ExplorePlansForSQL`:
     /// `EXPLAIN EXPLORE`'s plan candidates.

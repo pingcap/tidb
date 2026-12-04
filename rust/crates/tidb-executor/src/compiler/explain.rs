@@ -143,7 +143,11 @@ pub trait ExplainCompile: super::CompilerSession {
         if let Some(bound) = bound.as_ref() {
             self.apply_set_var_hints(bound)?;
         }
-        let target = bound.as_ref().unwrap_or(target);
+        // Go `planner.Optimize`: "add the extra Limit after matching the bind
+        // record" -- `TryAddExtraLimit` caps the statement the EXPLAIN wraps.
+        let mut target = bound.unwrap_or_else(|| target.clone());
+        self.try_add_extra_limit(&mut target);
+        let target = &target;
         // EXPLAIN follows the same resolved privilege boundary as execution;
         // ANALYZE can write, and plain EXPLAIN still exposes the target plan.
         self.require_explain_statement_privileges(target)?;

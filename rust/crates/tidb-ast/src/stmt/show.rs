@@ -162,6 +162,30 @@ pub struct ShowStmt {
 }
 
 impl ShowStmt {
+    /// Go `ShowStmt.NeedLimitRSRow`: the SHOW forms whose result rows a
+    /// LIMIT (and so `sql_select_limit`) may cut, as MySQL does; the
+    /// single-row forms, MySQL syntax extensions and the rest keep every row.
+    #[must_use]
+    pub fn need_limit_rs_row(&self) -> bool {
+        matches!(
+            self.tp,
+            ShowStmtType::Engines
+                | ShowStmtType::Databases
+                | ShowStmtType::Tables
+                | ShowStmtType::MaterializedViews
+                | ShowStmtType::MaterializedViewLogs
+                | ShowStmtType::Columns
+                | ShowStmtType::TableStatus
+                | ShowStmtType::Warnings
+                | ShowStmtType::Charset
+                | ShowStmtType::Variables
+                | ShowStmtType::Status
+                | ShowStmtType::Collation
+                | ShowStmtType::Index
+                | ShowStmtType::Plugins
+        )
+    }
+
     /// A statement of type `tp` with every other field at Go's zero value.
     #[must_use]
     pub fn new(tp: ShowStmtType) -> Self {

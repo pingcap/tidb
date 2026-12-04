@@ -892,39 +892,54 @@ impl Session {
     }
 
     /// Go `preprocess.go:TryAddExtraLimit`: while `sql_select_limit` is not
-    /// at its `MaxUint64` default, a SELECT or set operation that writes no
-    /// LIMIT of its own is given one, so the variable caps the result the same
-    /// way an explicit `LIMIT n` would. A statement that DOES write a LIMIT is
-    /// left alone, even one asking for more rows than the cap.
-    ///
-    /// DEFERRED (documented): Go's `ShowStmt` arm, gated on `NeedLimitRSRow()`
-    /// -- the subset of SHOW forms whose rows a LIMIT may cut -- and its
-    /// `ExplainStmt` arm, which caps the wrapped statement rather than the
-    /// EXPLAIN. `SELECT ... INTO OUTFILE` is excluded exactly as Go excludes
-    /// it, even though this tier refuses that clause anyway.
+    /// at its `MaxUint64` default (and the session is not running internal
+    /// SQL), a SELECT or set operation that writes no LIMIT of its own is
+    /// given one, so the variable caps the result the same way an explicit
+    /// `LIMIT n` would; an EXPLAIN caps the statement it wraps, and a SHOW
+    /// whose rows a LIMIT may cut (`NeedLimitRSRow`) is capped too. A
+    /// statement that DOES write a LIMIT is left alone, even one asking for
+    /// more rows than the cap, and `SELECT ... INTO OUTFILE` is excluded.
     pub(crate) fn try_add_extra_limit(&self, stmt: &mut Stmt) {
         let cap = self.vars.select_limit();
-        if cap == u64::MAX {
+        if cap == u64::MAX || self.vars.restricted_sql {
             return;
         }
-        let limit = tidb_ast::Limit {
-            offset: None,
-            count: tidb_ast::Expr::Int(cap.to_string()),
-        };
-        if let Stmt::Query(query) = stmt {
-            match &mut **query {
-                tidb_ast::QueryStmt::Select(select) => {
-                    if select.limit.is_none() && select.into_outfile.is_none() {
-                        select.limit = Some(limit);
-                    }
-                }
-                tidb_ast::QueryStmt::SetOpr(set_opr) => {
-                    if set_opr.limit.is_none() {
-                        set_opr.limit = Some(limit);
-                    }
+        add_extra_limit(stmt, cap);
+    }
+}
+
+fn add_extra_limit(stmt: &mut Stmt, cap: u64) {
+    let limit = || tidb_ast::Limit {
+        offset: None,
+        count: tidb_ast::Expr::Int(cap.to_string()),
+    };
+    match stmt {
+        Stmt::Query(query) => match &mut **query {
+            tidb_ast::QueryStmt::Select(select) => {
+                if select.limit.is_none() && select.into_outfile.is_none() {
+                    select.limit = Some(limit());
                 }
             }
-        }
+            tidb_ast::QueryStmt::SetOpr(set_opr) => {
+                if set_opr.limit.is_none() {
+                    set_opr.limit = Some(limit());
+                }
+            }
+        },
+        Stmt::Admin(admin) => match &mut **admin {
+            tidb_ast::AdminStmt::Explain(explain) => {
+                if let Some(inner) = explain.statement_mut() {
+                    add_extra_limit(inner, cap);
+                }
+            }
+            tidb_ast::AdminStmt::Show(show) => {
+                if show.limit.is_none() && show.need_limit_rs_row() {
+                    show.limit = Some(limit());
+                }
+            }
+            _ => {}
+        },
+        _ => {}
     }
 }
 
