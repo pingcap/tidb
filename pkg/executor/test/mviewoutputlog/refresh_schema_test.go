@@ -158,16 +158,21 @@ func TestMaterializedViewRefreshStaleSchema(t *testing.T) {
 
 func TestMaterializedViewRefreshConcurrentCreateMLog(t *testing.T) {
 	for _, tc := range []struct {
-		mode     string
-		rollback bool
+		mode       string
+		rollback   bool
+		pauseStage string
+		reject     bool
 	}{
-		{"fast", false},
-		{"complete delta apply", false},
-		{"complete in place", false},
-		{"complete in place", true},
-		{"complete out of place", false},
+		{"fast", false, "after_data", false},
+		{"complete delta apply", false, "after_data", false},
+		{"complete in place", false, "after_data", false},
+		{"complete in place", true, "after_data", false},
+		{"complete out of place", false, "after_data", false},
+		{"complete in place", false, "before_begin", true},
+		{"complete in place", false, "after_begin", true},
+		{"complete in place", false, "after_target_mdl", false},
 	} {
-		t.Run(fmt.Sprintf("%s/rollback=%t", tc.mode, tc.rollback), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/rollback=%t/%s", tc.mode, tc.rollback, tc.pauseStage), func(t *testing.T) {
 			store, dom := testkit.CreateMockStoreAndDomain(t)
 			tk := newMViewTestKit(t, store)
 			tk.MustExec("use test")
@@ -176,6 +181,10 @@ func TestMaterializedViewRefreshConcurrentCreateMLog(t *testing.T) {
 			tk.MustExec("create materialized view log on t_mlog_refresh (a, b)")
 			tk.MustExec("create materialized view mv_mlog_refresh (a, s, cnt) refresh fast as select a, sum(b), count(1) from t_mlog_refresh group by a")
 			tk.MustExec("insert into t_mlog_refresh values (2, 20)")
+			mv, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_mlog_refresh"))
+			require.NoError(t, err)
+			progressSQL := fmt.Sprintf("select LAST_SUCCESS_READ_TSO from mysql.tidb_mview_refresh_info where MVIEW_ID = %d", mv.Meta().ID)
+			beforeReadTSO := tk.MustQuery(progressSQL).Rows()
 
 			paused := make(chan struct{})
 			resume := make(chan struct{})
@@ -188,6 +197,14 @@ func TestMaterializedViewRefreshConcurrentCreateMLog(t *testing.T) {
 				}
 			}
 			pauseFailpoint := "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterDataChanges"
+			switch tc.pauseStage {
+			case "before_begin":
+				pauseFailpoint = "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterAcquireAdvisoryLock"
+			case "after_begin":
+				pauseFailpoint = "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterBegin"
+			case "after_target_mdl":
+				pauseFailpoint = "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewCompleteInPlaceAfterAcquireMDL"
+			}
 			if tc.mode == "complete out of place" {
 				pauseFailpoint = "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterBuildDataLoad"
 				testfailpoint.EnableCall(t, pauseFailpoint, func(uint64) { pause() })
@@ -260,12 +277,23 @@ func TestMaterializedViewRefreshConcurrentCreateMLog(t *testing.T) {
 					t.Fatalf("CREATE MLog must wait for the refresh transaction's MDL: %v", err)
 				case <-time.After(500 * time.Millisecond):
 				}
+				if tc.reject || tc.pauseStage == "after_target_mdl" {
+					// The output log is visible to a new target access even while
+					// CREATE waits for the outer refresh statement's MDL.
+					require.Eventually(t, func() bool {
+						current, ok := dom.InfoSchema().TableByID(context.Background(), mv.Meta().ID)
+						return ok && current.Meta().MaterializedViewBase != nil && current.Meta().MaterializedViewBase.MLogID != 0
+					}, 15*time.Second, 10*time.Millisecond)
+				}
 			}
 			release()
 			select {
 			case err := <-refreshDone:
 				refreshFinished = true
-				if tc.rollback {
+				if tc.reject {
+					require.ErrorContains(t, err, "complete IN PLACE is not supported")
+					require.ErrorContains(t, err, "with a materialized view log")
+				} else if tc.rollback {
 					require.ErrorContains(t, err, "rollback refresh for lock test")
 				} else if tc.mode == "complete out of place" {
 					require.ErrorContains(t, err, "stale old materialized view revision")
@@ -288,16 +316,32 @@ func TestMaterializedViewRefreshConcurrentCreateMLog(t *testing.T) {
 			if tc.mode == "complete out of place" {
 				tkRefresh.MustExec("refresh materialized view mv_mlog_refresh complete out of place")
 			}
-			if tc.rollback {
+			if tc.rollback || tc.reject {
 				tk.MustQuery("select * from mv_mlog_refresh order by a").Check(testkit.Rows("1 10 1"))
 			} else {
 				tk.MustQuery("select * from mv_mlog_refresh order by a").Check(testkit.Rows("1 10 1", "2 20 1"))
 			}
-			mv, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_mlog_refresh"))
+			if tc.reject {
+				require.Equal(t, beforeReadTSO, tk.MustQuery(progressSQL).Rows())
+			}
+			mv, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_mlog_refresh"))
 			require.NoError(t, err)
 			mlog, ok := dom.InfoSchema().TableByID(context.Background(), mv.Meta().MaterializedViewBase.MLogID)
 			require.True(t, ok)
 			require.Equal(t, mv.Meta().ID, mlog.Meta().MaterializedViewLog.BaseTableID)
+			if tc.mode == "complete in place" {
+				tk.MustQuery("select a, s, cnt from `$mlog$mv_mlog_refresh`").Check(testkit.Rows())
+			}
+			if tc.reject || tc.pauseStage == "after_target_mdl" {
+				tk.MustExec("insert into t_mlog_refresh values (3, 30)")
+				tkRefresh.MustExec("refresh materialized view mv_mlog_refresh fast")
+				tk.MustQuery("select * from mv_mlog_refresh order by a").Check(testkit.Rows("1 10 1", "2 20 1", "3 30 1"))
+				if tc.reject {
+					tk.MustQuery("select a, s, cnt from `$mlog$mv_mlog_refresh` order by a").Check(testkit.Rows("2 20 1", "3 30 1"))
+				} else {
+					tk.MustQuery("select a, s, cnt from `$mlog$mv_mlog_refresh`").Check(testkit.Rows("3 30 1"))
+				}
+			}
 			tk.MustQuery("show tables like '\\_\\_mv\\_shadow\\_%'").Check(testkit.Rows())
 		})
 	}

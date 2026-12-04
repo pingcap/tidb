@@ -44,6 +44,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
 	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/util"
@@ -405,15 +406,6 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 	if err := checkRefreshMaterializedViewBaseTableSelect(e.Ctx(), domain.GetDomain(e.Ctx()).InfoSchema(), tblInfo.MaterializedView); err != nil {
 		return err
 	}
-	if refreshMode == ast.RefreshMaterializedViewModeCompleteInPlace {
-		if baseInfo := tblInfo.MaterializedViewBase; baseInfo != nil && baseInfo.MLogID != 0 {
-			return errors.Errorf(
-				"refresh materialized view complete IN PLACE is not supported for materialized view %s.%s with a materialized view log",
-				schemaName.O,
-				tblInfo.Name.O,
-			)
-		}
-	}
 	reportRefreshFailed := tblInfo.MaterializedView != nil && tblInfo.MaterializedView.AlertRefreshFailed
 	mviewID = tblInfo.ID
 	refreshHistRunningInserted := false
@@ -510,19 +502,6 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		}
 		err = errors.Annotate(err, invariantErr.Error())
 	}()
-	if refreshMode == ast.RefreshMaterializedViewModeCompleteInPlace {
-		currentTbl, ok := domain.GetDomain(e.Ctx()).InfoSchema().TableByID(context.Background(), tblInfo.ID)
-		if !ok {
-			return infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName, tblInfo.Name)
-		}
-		if baseInfo := currentTbl.Meta().MaterializedViewBase; baseInfo != nil && baseInfo.MLogID != 0 {
-			return errors.Errorf(
-				"refresh materialized view complete IN PLACE is not supported for materialized view %s.%s with a materialized view log",
-				schemaName.O,
-				tblInfo.Name.O,
-			)
-		}
-	}
 	// CREATE publishes input logs with ready state. Missing registration is metadata corruption.
 	registeredLogs, err := mviewutil.ReadRefreshSourceIDs(kctx, sqlExec, mviewID)
 	if err != nil {
@@ -917,6 +896,11 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		}
 	}
 
+	if refreshMode == ast.RefreshMaterializedViewModeCompleteInPlace {
+		if err := checkMVRefreshCompleteInPlaceTarget(kctx, refreshSctx, schemaName, tblInfo); err != nil {
+			return finalizeFailure(err)
+		}
+	}
 	if err := executeRefreshMaterializedViewDataChanges(
 		kctx,
 		sqlExec,
@@ -2058,6 +2042,37 @@ func executeRefreshMaterializedViewDataChanges(
 	default:
 		return errors.New("refresh materialized view: unknown mode")
 	}
+}
+
+func checkMVRefreshCompleteInPlaceTarget(
+	kctx context.Context,
+	refreshSctx sessionctx.Context,
+	schemaName ast.CIStr,
+	tblInfo *model.TableInfo,
+) error {
+	// BEGIN alone does not pin the target table. This zero-row read acquires MDL
+	// so the check and subsequent writes use the same table metadata version.
+	selectSQL := sqlescape.MustEscapeSQL("SELECT 1 FROM %n.%n LIMIT 0", schemaName.O, tblInfo.Name.O)
+	if _, err := sqlexec.ExecSQL(kctx, refreshSctx.GetSQLExecutor(), selectSQL); err != nil {
+		return errors.Trace(err)
+	}
+	failpoint.InjectCall("refreshMaterializedViewCompleteInPlaceAfterAcquireMDL")
+	is := sessiontxn.GetTxnManager(refreshSctx).GetTxnInfoSchema()
+	currentTbl, err := is.TableByName(kctx, schemaName, tblInfo.Name)
+	if err != nil {
+		return err
+	}
+	if currentTbl.Meta().ID != tblInfo.ID {
+		return infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName.O, tblInfo.Name.O)
+	}
+	if baseInfo := currentTbl.Meta().MaterializedViewBase; baseInfo != nil && baseInfo.MLogID != 0 {
+		return errors.Errorf(
+			"refresh materialized view complete IN PLACE is not supported for materialized view %s.%s with a materialized view log",
+			schemaName.O,
+			tblInfo.Name.O,
+		)
+	}
+	return nil
 }
 
 func executeRefreshMaterializedViewCompleteInPlace(
