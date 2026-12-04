@@ -17,6 +17,7 @@ package physicalop
 import (
 	"context"
 	"fmt"
+	"sync"
 	"unsafe"
 
 	"github.com/pingcap/errors"
@@ -227,7 +228,7 @@ func (*Insert) buildOnReplaceReferredFKTriggers(ctx base.PlanContext, is infosch
 	fkChecks := make([]*FKCheck, 0, len(referredFKs))
 	fkCascades := make([]*FKCascade, 0, len(referredFKs))
 	for _, referredFK := range referredFKs {
-		fkCheck, fkCascade, err := buildOnDeleteOrUpdateFKTrigger(ctx, is, referredFK, FKCascadeOnDelete)
+		fkCheck, fkCascade, err := buildOnDeleteOrUpdateFKTrigger(ctx, is, dbName, tblInfo.Name.L, nil, referredFK, FKCascadeOnDelete)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -300,7 +301,7 @@ func (del *Delete) BuildOnDeleteFKTriggers(ctx base.PlanContext, is infoschema.I
 		}
 		referredFKs := is.GetTableReferredForeignKeys(dbInfo.Name.L, tblInfo.Name.L)
 		for _, referredFK := range referredFKs {
-			fkCheck, fkCascade, err := buildOnDeleteOrUpdateFKTrigger(ctx, is, referredFK, FKCascadeOnDelete)
+			fkCheck, fkCascade, err := buildOnDeleteOrUpdateFKTrigger(ctx, is, dbInfo.Name.L, tblInfo.Name.L, nil, referredFK, FKCascadeOnDelete)
 			if err != nil {
 				return err
 			}
@@ -324,10 +325,7 @@ func buildOnUpdateReferredFKTriggers(ctx base.PlanContext, is infoschema.InfoSch
 	fkChecks := make([]*FKCheck, 0, len(referredFKs))
 	fkCascades := make([]*FKCascade, 0, len(referredFKs))
 	for _, referredFK := range referredFKs {
-		if !isMapContainAnyCols(updateCols, referredFK.Cols...) {
-			continue
-		}
-		fkCheck, fkCascade, err := buildOnDeleteOrUpdateFKTrigger(ctx, is, referredFK, FKCascadeOnUpdate)
+		fkCheck, fkCascade, err := buildOnDeleteOrUpdateFKTrigger(ctx, is, dbName, tblInfo.Name.L, updateCols, referredFK, FKCascadeOnUpdate)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -408,18 +406,60 @@ func (updt *Update) buildTbl2UpdateColumns() map[int64]map[string]struct{} {
 	return tblID2UpdateColumns
 }
 
-func buildOnDeleteOrUpdateFKTrigger(ctx base.PlanContext, is infoschema.InfoSchema, referredFK *model.ReferredFKInfo, tp FKCascadeType) (*FKCheck, *FKCascade, error) {
+// TryLockMDLAndUpdateSchemaIfNecessary refreshes unnamed table metadata and
+// registers MDL dependencies for foreign-key checks/cascades; wired by core.
+var TryLockMDLAndUpdateSchemaIfNecessary func(
+	ctx context.Context,
+	sctx base.PlanContext,
+	dbName ast.CIStr,
+	tbl table.Table,
+	is infoschema.InfoSchema,
+) (table.Table, error)
+
+func buildOnDeleteOrUpdateFKTrigger(
+	ctx base.PlanContext,
+	is infoschema.InfoSchema,
+	parentSchema, parentTable string,
+	updateCols map[string]struct{},
+	referredFK *model.ReferredFKInfo,
+	tp FKCascadeType,
+) (*FKCheck, *FKCascade, error) {
 	childTable, err := is.TableByName(context.Background(), referredFK.ChildSchema, referredFK.ChildTable)
 	if err != nil {
 		return nil, nil, nil
 	}
 	fk := model.FindFKInfoByName(childTable.Meta().ForeignKeys, referredFK.ChildFKName.L)
-	if fk == nil || fk.Version < 1 {
+	candidateFK := fk
+	if latestIS := ctx.GetLatestISWithoutSessExt(); latestIS != nil {
+		if latestChild, ok := latestIS.TableInfoByID(childTable.Meta().ID); ok && latestChild != nil {
+			candidateFK = model.FindFKInfoByName(latestChild.ForeignKeys, referredFK.ChildFKName.L)
+		} else if latestByName, err := latestIS.TableInfoByName(referredFK.ChildSchema, referredFK.ChildTable); err == nil && latestByName != nil {
+			candidateFK = model.FindFKInfoByName(latestByName.ForeignKeys, referredFK.ChildFKName.L)
+		}
+	}
+	if !fkMatchesReferredParent(candidateFK, parentSchema, parentTable, updateCols, tp) {
 		return nil, nil, nil
 	}
-	if err := dbutil.CheckTableModeIsNormal(childTable.Meta().Name, childTable.Meta().Mode); err != nil {
+	origChildID := childTable.Meta().ID
+	mdlMap := ctx.GetSessionVars().GetRelatedTableForMDL()
+	mdlSnap := captureMDLForID(mdlMap, origChildID)
+	childTable, err = PinAndCheckFKTable(context.Background(), ctx, referredFK.ChildSchema, childTable, is)
+	if err != nil {
+		if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+			return nil, nil, nil
+		}
 		return nil, nil, err
 	}
+	fk = model.FindFKInfoByName(childTable.Meta().ForeignKeys, referredFK.ChildFKName.L)
+	if !fkMatchesReferredParent(fk, parentSchema, parentTable, updateCols, tp) {
+		restoreMDLForIDs(mdlMap, mdlSnap, origChildID, childTable.Meta().ID)
+		return nil, nil, nil
+	}
+	refreshedReferredFK := *referredFK
+	refreshedReferredFK.Cols = fk.RefCols
+	refreshedReferredFK.ChildTable = childTable.Meta().Name
+	refreshedReferredFK.ChildFKName = fk.Name
+	referredFK = &refreshedReferredFK
 	var fkReferOption ast.ReferOptionType
 	if fk.State != model.StatePublic {
 		fkReferOption = ast.ReferOptionRestrict
@@ -463,6 +503,13 @@ func buildFKCheckOnModifyChildTable(ctx base.PlanContext, is infoschema.InfoSche
 	if err != nil {
 		return nil, nil
 	}
+	referTable, err = PinAndCheckFKTable(context.Background(), ctx, fk.RefSchema, referTable, is)
+	if err != nil {
+		if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
 	fkCheck, err := buildFKCheck(ctx, referTable, fk.RefCols, failedErr)
 	if err != nil {
 		return nil, err
@@ -470,6 +517,216 @@ func buildFKCheckOnModifyChildTable(ctx base.PlanContext, is infoschema.InfoSche
 	fkCheck.CheckExist = true
 	fkCheck.FK = fk
 	return fkCheck, nil
+}
+
+func fkMatchesReferredParent(fk *model.FKInfo, parentSchema, parentTable string, updateCols map[string]struct{}, tp FKCascadeType) bool {
+	if fk == nil || fk.Version < 1 {
+		return false
+	}
+	if fk.RefSchema.L != parentSchema || fk.RefTable.L != parentTable {
+		return false
+	}
+	if tp == FKCascadeOnUpdate && !isMapContainAnyCols(updateCols, fk.RefCols...) {
+		return false
+	}
+	return true
+}
+
+type mdlSnapshot struct {
+	fastID  int64
+	fastVal any
+	hasFast bool
+	entries map[int64]any
+}
+
+func captureMDLForID(mdlMap *sync.Map, origID int64) mdlSnapshot {
+	if prev, ok := mdlMap.Load(origID); ok {
+		return mdlSnapshot{fastID: origID, fastVal: prev, hasFast: true}
+	}
+	entries := make(map[int64]any, 4)
+	mdlMap.Range(func(k, v any) bool {
+		if id, ok := k.(int64); ok {
+			entries[id] = v
+		}
+		return true
+	})
+	return mdlSnapshot{entries: entries}
+}
+
+func restoreMDLForIDs(mdlMap *sync.Map, snap mdlSnapshot, ids ...int64) {
+	if snap.hasFast {
+		for _, id := range ids {
+			if id == 0 {
+				continue
+			}
+			if id == snap.fastID {
+				mdlMap.Store(id, snap.fastVal)
+			} else {
+				mdlMap.Delete(id)
+			}
+		}
+		return
+	}
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if prev, ok := snap.entries[id]; ok {
+			mdlMap.Store(id, prev)
+		} else {
+			mdlMap.Delete(id)
+		}
+	}
+}
+
+// PinAndCheckFKTable refreshes unnamed FK table metadata, registers its MDL
+// dependency when executing a statement, and verifies TableModeNormal.
+func PinAndCheckFKTable(
+	ctx context.Context,
+	sctx base.PlanContext,
+	schemaName ast.CIStr,
+	tbl table.Table,
+	is infoschema.InfoSchema,
+) (table.Table, error) {
+	vars := sctx.GetSessionVars()
+	if vars.StmtCtx.StmtType == "Prepare" {
+		if vars.StmtCtx.RelatedTableIDs == nil {
+			vars.StmtCtx.RelatedTableIDs = make(map[int64]struct{})
+		}
+		vars.StmtCtx.RelatedTableIDs[tbl.Meta().ID] = struct{}{}
+		return tbl, nil
+	}
+	origTblInfo := tbl.Meta()
+	if err := checkLatestFKTableModeIsNormal(sctx, schemaName, origTblInfo); err != nil {
+		return nil, err
+	}
+	mdlMap := vars.GetRelatedTableForMDL()
+	mdlSnap := captureMDLForID(mdlMap, origTblInfo.ID)
+	_, isSessExt := is.(*infoschema.SessionExtendedInfoSchema)
+	if isSessExt && !vars.StmtCtx.InExplainStmt && TryLockMDLAndUpdateSchemaIfNecessary != nil {
+		refreshedTbl, err := TryLockMDLAndUpdateSchemaIfNecessary(ctx, sctx, schemaName, tbl, is)
+		if err != nil {
+			return nil, err
+		}
+		tbl = refreshedTbl
+	}
+	if err := checkFKTableModeIsNormal(sctx, schemaName, tbl.Meta()); err != nil {
+		restoreMDLForIDs(mdlMap, mdlSnap, origTblInfo.ID, tbl.Meta().ID)
+		return nil, err
+	}
+	return tbl, nil
+}
+
+// CheckCachedPlanFKTables refreshes and validates unnamed FK parent/child tables
+// before reusing a cached DML plan. It returns (false, nil) when an FK table's
+// schema changed in Normal mode so the caller rebuilds the plan.
+func CheckCachedPlanFKTables(ctx context.Context, sctx base.PlanContext, is infoschema.InfoSchema, plan base.Plan) (bool, error) {
+	if !sctx.GetSessionVars().ForeignKeyChecks {
+		return true, nil
+	}
+	checkTbl := func(tbl table.Table) (bool, error) {
+		if tbl == nil {
+			return true, nil
+		}
+		curTbl, ok := is.TableByID(ctx, tbl.Meta().ID)
+		if !ok {
+			return false, nil
+		}
+		var schemaName ast.CIStr
+		if dbInfo, ok := infoschema.SchemaByTable(is, curTbl.Meta()); ok && dbInfo != nil {
+			schemaName = dbInfo.Name
+		} else if latestIS := sctx.GetLatestISWithoutSessExt(); latestIS != nil {
+			if dbInfo, ok := latestIS.SchemaByID(curTbl.Meta().DBID); ok && dbInfo != nil {
+				schemaName = dbInfo.Name
+			}
+		}
+		refreshed, err := PinAndCheckFKTable(ctx, sctx, schemaName, curTbl, is)
+		if err != nil {
+			if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if refreshed.Meta().ID != tbl.Meta().ID || refreshed.Meta().Revision != tbl.Meta().Revision {
+			return false, nil
+		}
+		return true, nil
+	}
+	checkSlice := func(checks []*FKCheck, cascades []*FKCascade) (bool, error) {
+		for _, fkc := range checks {
+			if fkc == nil {
+				continue
+			}
+			ok, err := checkTbl(fkc.Tbl)
+			if !ok || err != nil {
+				return false, err
+			}
+		}
+		for _, fkcas := range cascades {
+			if fkcas == nil {
+				continue
+			}
+			ok, err := checkTbl(fkcas.ChildTable)
+			if !ok || err != nil {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+	switch p := plan.(type) {
+	case *Insert:
+		return checkSlice(p.FKChecks, p.FKCascades)
+	case *Update:
+		for _, checks := range p.FKChecks {
+			ok, err := checkSlice(checks, nil)
+			if !ok || err != nil {
+				return false, err
+			}
+		}
+		for _, cascades := range p.FKCascades {
+			ok, err := checkSlice(nil, cascades)
+			if !ok || err != nil {
+				return false, err
+			}
+		}
+	case *Delete:
+		for _, checks := range p.FKChecks {
+			ok, err := checkSlice(checks, nil)
+			if !ok || err != nil {
+				return false, err
+			}
+		}
+		for _, cascades := range p.FKCascades {
+			ok, err := checkSlice(nil, cascades)
+			if !ok || err != nil {
+				return false, err
+			}
+		}
+	}
+	return true, nil
+}
+
+func checkFKTableModeIsNormal(ctx base.PlanContext, schemaName ast.CIStr, tblInfo *model.TableInfo) error {
+	if err := dbutil.CheckTableModeIsNormal(tblInfo.Name, tblInfo.Mode); err != nil {
+		return err
+	}
+	return checkLatestFKTableModeIsNormal(ctx, schemaName, tblInfo)
+}
+
+func checkLatestFKTableModeIsNormal(ctx base.PlanContext, schemaName ast.CIStr, tblInfo *model.TableInfo) error {
+	if latestIS := ctx.GetLatestISWithoutSessExt(); latestIS != nil {
+		if latestTbl, ok := latestIS.TableInfoByID(tblInfo.ID); ok && latestTbl != nil {
+			if err := dbutil.CheckTableModeIsNormal(latestTbl.Name, latestTbl.Mode); err != nil {
+				return err
+			}
+		}
+		if latestByName, err := latestIS.TableInfoByName(schemaName, tblInfo.Name); err == nil && latestByName != nil && latestByName.ID != tblInfo.ID {
+			if err := dbutil.CheckTableModeIsNormal(latestByName.Name, latestByName.Mode); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func buildFKCheckForReferredFK(ctx base.PlanContext, childTable table.Table, fk *model.FKInfo, referredFK *model.ReferredFKInfo) (*FKCheck, error) {
