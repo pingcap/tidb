@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package packetio
+package internal
 
 import (
 	"fmt"
@@ -48,8 +48,8 @@ func TestPacketIOReadLoopTLSCommands(t *testing.T) {
 			observed := &observedTLSReadConn{Conn: serverTLS}
 			conn := util.NewBufferedReadConn(observed)
 			t.Cleanup(func() { _ = conn.Close() })
-			p := New(conn)
-			peer := New(util.NewBufferedReadConn(clientTLS))
+			p := NewPacketIO(conn)
+			peer := NewPacketIO(util.NewBufferedReadConn(clientTLS))
 			if compression != mysql.CompressionNone {
 				p.SetCompressionAlgorithm(compression)
 				peer.SetCompressionAlgorithm(compression)
@@ -93,8 +93,8 @@ func TestPacketIOReadLoopTLSCloseAfterReadDeadline(t *testing.T) {
 	clientTLS, serverTLS := testutil.NewTLSConnPair(t)
 	conn := util.NewBufferedReadConn(serverTLS)
 	t.Cleanup(func() { _ = conn.Close() })
-	p := New(conn)
-	peer := New(util.NewBufferedReadConn(clientTLS))
+	p := NewPacketIO(conn)
+	peer := NewPacketIO(util.NewBufferedReadConn(clientTLS))
 	const readTimeout = 20 * time.Millisecond
 	p.SetReadTimeout(readTimeout)
 	p.StartReadLoop()

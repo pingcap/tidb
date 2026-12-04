@@ -24,14 +24,9 @@ go_test(
     ],
     embed = [":util"],
     flaky = True,
-<<<<<<< HEAD
-    shard_count = 8,
-    deps = ["@com_github_stretchr_testify//require"],
-=======
-    shard_count = 12,
+    shard_count = 13,
     deps = [
         "//pkg/server/internal/testutil",
         "@com_github_stretchr_testify//require",
     ],
->>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
 )

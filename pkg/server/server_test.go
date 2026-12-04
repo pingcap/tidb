@@ -18,27 +18,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-<<<<<<< HEAD
 	"encoding/json"
-	"os"
-=======
 	"io"
 	"net"
-	"net/http"
->>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
-<<<<<<< HEAD
 	"github.com/pingcap/failpoint"
-=======
-	"github.com/pingcap/tidb/pkg/config/deploymode"
-	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
-	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/extension"
-	"github.com/pingcap/tidb/pkg/keyspace"
->>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/server/internal"
@@ -100,7 +89,7 @@ func TestOptimizerDebugTrace(t *testing.T) {
 	optSuiteData := testDataMap["optimizer_suite"]
 	optSuiteData.LoadTestCases(t, &in, &out)
 	for i, cmdString := range in {
-		require.NoError(t, cc.dispatch(ctx, []byte(cmdString)))
+		require.NoError(t, cc.dispatch(ctx, internal.Command{Type: cmdString[0], Data: []byte(cmdString[1:])}))
 		traceInfo := cc.ctx.Session.GetSessionVars().StmtCtx.OptimizerDebugTrace
 		var buf bytes.Buffer
 		encoder := json.NewEncoder(&buf)
@@ -161,7 +150,7 @@ func TestIssue46197(t *testing.T) {
 	tk.MustExec("use test")
 	tk.MustExec("create table t1 (a int, b int)")
 
-	require.NoError(t, cc.dispatch(ctx, packetio.Command{Type: mysql.ComQuery, Data: []byte("plan replayer dump explain 'a.txt'")}))
+	require.NoError(t, cc.dispatch(ctx, internal.Command{Type: mysql.ComQuery, Data: []byte("plan replayer dump explain 'a.txt'")}))
 
 	// clean up
 	path := testdata.ConvertRowsToStrings(tk.MustQuery("select @@tidb_last_plan_replayer_token").Rows())
@@ -281,7 +270,7 @@ func TestOnConnStartsReaderBeforeRun(t *testing.T) {
 	})
 
 	require.NoError(t, peerConn.SetDeadline(time.Now().Add(10*time.Second)))
-	packets := packetio.New(util.NewBufferedReadConn(peerConn))
+	packets := internal.NewPacketIO(util.NewBufferedReadConn(peerConn))
 	packets.SetReadTimeout(10 * time.Second)
 	_, err = packets.ReadPacket()
 	require.NoError(t, err)

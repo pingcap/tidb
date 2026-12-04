@@ -70,7 +70,7 @@ func (mc *mockConn) Dispatch(ctx context.Context, data []byte) error {
 	if len(data) == 0 {
 		return tmysql.ErrMalformPacket
 	}
-	return mc.dispatch(ctx, packetio.Command{Type: data[0], Data: data[1:]})
+	return mc.dispatch(ctx, internal.Command{Type: data[0], Data: data[1:]})
 }
 
 // Close implements MockConn.Close

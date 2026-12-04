@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package packetio
+package internal
 
 import (
 	"bytes"
@@ -39,8 +39,8 @@ func TestPacketIOReadLoopContinuations(t *testing.T) {
 			defer client.Close()
 			conn := util.NewBufferedReadConn(server)
 			defer conn.Close()
-			p := New(conn)
-			peer := New(util.NewBufferedReadConn(client))
+			p := NewPacketIO(conn)
+			peer := NewPacketIO(util.NewBufferedReadConn(client))
 			if compression != mysql.CompressionNone {
 				p.SetCompressionAlgorithm(compression)
 				peer.SetCompressionAlgorithm(compression)
@@ -111,7 +111,7 @@ func TestPacketIOReadLoopDeadline(t *testing.T) {
 	defer client.Close()
 	conn := util.NewBufferedReadConn(server)
 	defer conn.Close()
-	p := New(conn)
+	p := NewPacketIO(conn)
 	p.StartReadLoop()
 	p.SetReadTimeout(20 * time.Millisecond)
 	_, err := p.ReadPacket()
@@ -137,7 +137,7 @@ func TestPacketIOReadLoopCommandValidation(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			conn := util.NewBufferedReadConn(&testutil.BytesConn{Buffer: *bytes.NewBuffer(tt.wire)})
 			defer conn.Close()
-			p := New(conn)
+			p := NewPacketIO(conn)
 			p.StartReadLoop()
 			// Update policy after startup; the reader must use this request's
 			// limit rather than a snapshot taken at handshake time.
@@ -153,7 +153,7 @@ func TestPacketIOReadLoopClose(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
 	conn := util.NewBufferedReadConn(server)
-	p := New(conn)
+	p := NewPacketIO(conn)
 	p.StartReadLoop()
 	result := make(chan error, 1)
 	go func() {
@@ -190,7 +190,7 @@ func TestPacketIOReadLoopPanic(t *testing.T) {
 				}
 				conn := util.NewBufferedReadConn(transport)
 				defer conn.Close()
-				p := New(conn)
+				p := NewPacketIO(conn)
 				if source == "decoder" {
 					p.SetCompressionAlgorithm(mysql.CompressionZlib)
 					// Panic only when a request reaches the compressed decoder.
@@ -239,8 +239,8 @@ func TestPacketIOReadLoopMultiPacket(t *testing.T) {
 			defer client.Close()
 			conn := util.NewBufferedReadConn(server)
 			defer conn.Close()
-			p := New(conn)
-			peer := New(util.NewBufferedReadConn(client))
+			p := NewPacketIO(conn)
+			peer := NewPacketIO(util.NewBufferedReadConn(client))
 			if compression != mysql.CompressionNone {
 				p.SetCompressionAlgorithm(compression)
 				peer.SetCompressionAlgorithm(compression)
@@ -312,7 +312,7 @@ func TestPacketIOReadLoopCachedWakeTimeout(t *testing.T) {
 			}
 			conn := util.NewBufferedReadConn(underlying)
 			defer conn.Close()
-			p := New(conn)
+			p := NewPacketIO(conn)
 			p.StartReadLoop()
 			<-underlying.started
 			command, err := p.ReadCommand()

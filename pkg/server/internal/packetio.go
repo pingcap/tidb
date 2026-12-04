@@ -491,7 +491,12 @@ func (cr *compressedReader) Read(data []byte) (n int, err error) {
 					return n, errors.Trace(err)
 				}
 			case mysql.CompressionZstd:
-				zstdReader, err := zstd.NewReader(cr.r, zstd.WithDecoderConcurrency(1))
+				// Consume the full envelope before decoding; zstd can leave trailing frame bytes unread.
+				compressed := make([]byte, compressedLength)
+				if _, err := io.ReadFull(cr.r, compressed); err != nil {
+					return n, errors.Trace(err)
+				}
+				zstdReader, err := zstd.NewReader(bytes.NewReader(compressed), zstd.WithDecoderConcurrency(1))
 				if err != nil {
 					return n, errors.Trace(err)
 				}
