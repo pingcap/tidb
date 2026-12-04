@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/ddl/label"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -422,6 +423,8 @@ func TestRecoverSchemaRenewsGCBarrierWhilePreparationBlocked(t *testing.T) {
 	origRenewInterval := recoverGCBarrierRenewInterval
 	recoverGCBarrierRenewInterval = 20 * time.Millisecond
 	t.Cleanup(func() { recoverGCBarrierRenewInterval = origRenewInterval })
+	infoCache := infoschema.NewCache(nil, 1)
+	infoCache.Insert(infoschema.MockInfoSchema(nil), 0)
 
 	setupRecoverSchemaEnv := func(t *testing.T, onSetBarrier func(call int, barrierID string, barrierTS uint64, ttl time.Duration) error) (
 		*worker,
@@ -533,6 +536,7 @@ func TestRecoverSchemaRenewsGCBarrierWhilePreparationBlocked(t *testing.T) {
 		go func() {
 			err := kv.RunInNewTxn(ctx, wrappedStore, false, func(txnCtx context.Context, txn kv.Transaction) error {
 				jobCtx := &jobContext{
+					infoCache:            infoCache,
 					metaMut:              meta.NewMutator(txn),
 					store:                wrappedStore,
 					stepCtx:              txnCtx,
@@ -596,6 +600,7 @@ func TestRecoverSchemaRenewsGCBarrierWhilePreparationBlocked(t *testing.T) {
 		go func() {
 			err := kv.RunInNewTxn(ctx, wrappedStore, false, func(txnCtx context.Context, txn kv.Transaction) error {
 				jobCtx := &jobContext{
+					infoCache:            infoCache,
 					metaMut:              meta.NewMutator(txn),
 					store:                wrappedStore,
 					stepCtx:              txnCtx,
