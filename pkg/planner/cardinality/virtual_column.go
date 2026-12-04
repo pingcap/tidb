@@ -419,7 +419,8 @@ func fractionOfBasePoints(
 	// occur.
 	// A value in several point conditions is a single point.
 	collator := collate.GetCollator(base.RetType.GetCollate())
-	var pointRanges, matchedRanges []*ranger.Range
+	pointRanges := make([]*ranger.Range, 0, points.NumRows())
+	matchedRanges := make([]*ranger.Range, 0, points.NumRows())
 	seen := make(map[string]struct{}, points.NumRows())
 	for i := range points.NumRows() {
 		if !isPoint[i] {
