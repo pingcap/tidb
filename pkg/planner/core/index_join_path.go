@@ -947,9 +947,10 @@ func collectIndexJoinOuterKeyFilters(ctx expression.EvalContext, outer base.Logi
 	if len(outerKeys) == 0 {
 		return nil
 	}
-	var filters []expression.Expression
-	seen := make(map[string]struct{})
-	for _, cond := range collectEnforcedConds(outer) {
+	conds := collectEnforcedConds(outer)
+	filters := make([]expression.Expression, 0, len(conds))
+	seen := make(map[string]struct{}, len(conds))
+	for _, cond := range conds {
 		col := keyComparisonFilterColumn(ctx, cond)
 		if col == nil || !slices.ContainsFunc(outerKeys, func(key *expression.Column) bool { return key.EqualColumn(col) }) {
 			continue
@@ -1136,12 +1137,14 @@ func keyComparisonFilterColumn(ctx expression.EvalContext, cond expression.Expre
 }
 
 // indexJoinPathBoundKeys reports, for each inner join key offset, whether the chosen path builds its
-// probe ranges from that key.
+// probe ranges from that key's full value. A prefix index column binds only the key's prefix, so the
+// probe also returns rows with other key values that a filter on the key would still remove.
 func indexJoinPathBoundKeys(result *indexJoinPathResult) func(keyOff int) bool {
+	idxColLens := result.chosenPath.IdxColLens
 	return func(keyOff int) bool {
 		for idxOff, k := range result.idxOff2KeyOff {
 			if k == keyOff && idxOff < result.usedColsLen {
-				return true
+				return idxOff < len(idxColLens) && idxColLens[idxOff] == types.UnspecifiedLength
 			}
 		}
 		return false

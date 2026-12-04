@@ -455,7 +455,8 @@ IndexJoin	root		inner join, inner:IndexLookUp, outer key:planner__core__casetest
 │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__index__index.t2.e)), not(isnull(planner__core__casetest__index__index.t2.g))
 │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
 └─IndexLookUp(Probe)	root		
-  ├─IndexRangeScan(Build)	cop[tikv]	table:t1, index:idx_a_b_c_d(a, b, c, d)	range: decided by [eq(planner__core__casetest__index__index.t1.b, planner__core__casetest__index__index.t2.e) eq(planner__core__casetest__index__index.t1.d, planner__core__casetest__index__index.t2.g) in(planner__core__casetest__index__index.t1.a, 1, 3) in(planner__core__casetest__index__index.t1.c, aaa, bbb)], keep order:false, stats:pseudo
+  ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__index__index.t1.d))
+  │ └─IndexRangeScan	cop[tikv]	table:t1, index:idx_a_b_c_d(a, b, c, d)	range: decided by [eq(planner__core__casetest__index__index.t1.b, planner__core__casetest__index__index.t2.e) eq(planner__core__casetest__index__index.t1.d, planner__core__casetest__index__index.t2.g) in(planner__core__casetest__index__index.t1.a, 1, 3) in(planner__core__casetest__index__index.t1.c, aaa, bbb)], keep order:false, stats:pseudo
   └─Selection(Probe)	cop[tikv]		in(planner__core__casetest__index__index.t1.c, "aaa", "bbb")
     └─TableRowIDScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
 show warnings;

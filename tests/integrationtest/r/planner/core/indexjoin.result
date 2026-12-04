@@ -1602,3 +1602,24 @@ select /*+ hash_join(i) */ o.s, i.s from o left join i on o.s = i.s and i.s <> _
 s	s
 A	NULL
 b	b
+drop table if exists tp1, tp2;
+create table tp1 (a int, s varchar(10) collate utf8mb4_general_ci);
+create table tp2 (a int, s varchar(10) collate utf8mb4_general_ci, key k(s(1)));
+insert into tp1 values (1, 'ab'), (2, 'cd'), (3, 'ef');
+insert into tp2 values (1, 'ab'), (2, 'ac'), (3, 'cd'), (4, 'cx'), (5, 'ef');
+explain format='plan_tree' select /*+ inl_join(tp2) */ * from tp1 join tp2 on tp1.s = tp2.s where tp1.s in ('ab', 'cd'); -- kept, a prefix index column binds only the key's prefix, so the filter still narrows the probe;
+id	task	access object	operator info
+Projection	root		planner__core__indexjoin.tp1.a, planner__core__indexjoin.tp1.s, planner__core__indexjoin.tp2.a, planner__core__indexjoin.tp2.s
+└─IndexJoin	root		inner join, inner:IndexLookUp, outer key:planner__core__indexjoin.tp1.s, inner key:planner__core__indexjoin.tp2.s, equal cond:eq(planner__core__indexjoin.tp1.s, planner__core__indexjoin.tp2.s)
+  ├─TableReader(Build)	root		data:Selection
+  │ └─Selection	cop[tikv]		in(planner__core__indexjoin.tp1.s, "ab", "cd"), not(isnull(planner__core__indexjoin.tp1.s))
+  │   └─TableFullScan	cop[tikv]	table:tp1	keep order:false, stats:pseudo
+  └─IndexLookUp(Probe)	root		
+    ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__indexjoin.tp2.s))
+    │ └─IndexRangeScan	cop[tikv]	table:tp2, index:k(s)	range: decided by [eq(planner__core__indexjoin.tp2.s, planner__core__indexjoin.tp1.s)], keep order:false, stats:pseudo
+    └─Selection(Probe)	cop[tikv]		in(planner__core__indexjoin.tp2.s, "ab", "cd")
+      └─TableRowIDScan	cop[tikv]	table:tp2	keep order:false, stats:pseudo
+select /*+ inl_join(tp2) */ * from tp1 join tp2 on tp1.s = tp2.s where tp1.s in ('ab', 'cd') order by tp1.a, tp2.a;
+a	s	a	s
+1	ab	1	ab
+2	cd	3	cd
