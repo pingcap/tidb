@@ -17,7 +17,6 @@ package cardinality
 import (
 	"slices"
 
-	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
@@ -27,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
+	"github.com/pingcap/tidb/pkg/util/ranger"
 )
 
 // VirtualColumnBaseColumn returns the only stored column that the generation
@@ -284,7 +284,7 @@ func virtualColumnStatsNodes(
 	// estimated given them: c's own node estimates the point conditions.
 	estimate := func(vcols []*expression.Column, conds []expression.Expression) float64 {
 		if len(baseConds) > 0 {
-			return fractionOfBasePoints(ctx, base, vcols, conds, baseConds)
+			return fractionOfBasePoints(ctx, coll, base, vcols, conds, baseConds)
 		}
 		return selectivityOverBaseColumn(ctx, coll, vcols, conds)
 	}
@@ -310,79 +310,96 @@ func virtualColumnStatsNodes(
 	return nodes, true
 }
 
-// fractionOfBasePoints returns the fraction of the values of base that satisfy
-// conds, with each of vcols substituted, among the values that satisfy the
-// point conditions baseConds (see isPointCondition). Each value counts once:
-// their frequencies are left to the estimate of baseConds. It returns -1 when
-// no value satisfies baseConds or the conditions can't be evaluated.
+// fractionOfBasePoints returns the fraction of the rows whose base value
+// satisfies the point conditions baseConds (see isPointCondition) that also
+// satisfy conds, with each of vcols substituted. Each point is weighted by the
+// number of rows that base's statistics estimate for it, so a frequent point
+// counts more than a rare one, as it does in the estimate of baseConds. It
+// returns -1 when no point satisfies baseConds or the conditions can't be
+// evaluated.
 func fractionOfBasePoints(
 	ctx planctx.PlanContext,
+	coll *statistics.HistColl,
 	base *expression.Column,
 	vcols []*expression.Column,
 	conds, baseConds []expression.Expression,
 ) float64 {
-	evalCtx := ctx.GetExprCtx().GetEvalCtx()
-	var points []types.Datum
+	exprCtx := ctx.GetExprCtx()
+	evalCtx := exprCtx.GetEvalCtx()
+	points := chunk.NewChunkWithCapacity([]*types.FieldType{base.RetType}, len(baseConds))
 	for _, cond := range baseConds {
 		f := cond.(*expression.ScalarFunction)
 		if f.FuncName.L == ast.IsNull {
-			points = append(points, types.Datum{})
+			points.AppendNull(0)
 			continue
 		}
 		for _, arg := range f.GetArgs() {
-			if c, ok := arg.(*expression.Constant); ok {
-				d, err := c.Eval(evalCtx, chunk.Row{})
-				if err != nil {
-					return -1
-				}
-				points = append(points, d)
+			c, ok := arg.(*expression.Constant)
+			if !ok {
+				continue
 			}
+			d, err := c.Eval(evalCtx, chunk.Row{})
+			if err != nil {
+				return -1
+			}
+			value, err := d.ConvertTo(evalCtx.TypeCtx(), base.RetType)
+			if err != nil {
+				return -1
+			}
+			points.AppendDatum(0, &value)
 		}
 	}
 	all := append(slices.Clip(conds), baseConds...)
-	filter := substituteVirtualColumns(ctx, vcols, expression.ComposeCNFCondition(ctx.GetExprCtx(), all...))
+	filter := substituteVirtualColumns(ctx, vcols, expression.ComposeCNFCondition(exprCtx, all...))
 	if filter == nil {
 		return -1
 	}
-	pointFilter := expression.ComposeCNFCondition(ctx.GetExprCtx(), baseConds...)
+	// The filters read base from the only column of points, evaluated in one
+	// pass rather than substituted for each point: an IN list can have many.
+	schema := expression.NewSchema(base)
+	filter, err := filter.ResolveIndices(schema)
+	if err != nil {
+		return -1
+	}
+	pointFilter, err := expression.ComposeCNFCondition(exprCtx, baseConds...).ResolveIndices(schema)
+	if err != nil {
+		return -1
+	}
 	warnHandler := ctx.GetSessionVars().StmtCtx.WarnHandler
 	warnCount := warnHandler.WarningCount()
 	defer warnHandler.TruncateWarnings(warnCount)
-	var matched, total int
-	for _, point := range points {
-		value, err := point.ConvertTo(evalCtx.TypeCtx(), base.RetType)
-		if err != nil {
-			return -1
-		}
-		atPoint := func(expr expression.Expression) (bool, error) {
-			constant := &expression.Constant{Value: value, RetType: base.RetType.Clone()}
-			hasFail, res := expression.ColumnSubstituteAll(ctx.GetExprCtx(), expr.Clone(), expression.NewSchema(base), []expression.Expression{constant})
-			if hasFail {
-				return false, errors.New("can't substitute the base column")
-			}
-			ok, _, err := expression.EvalBool(evalCtx, expression.CNFExprs{res}, chunk.Row{})
-			return ok, err
-		}
-		isPoint, err := atPoint(pointFilter)
-		if err != nil {
-			return -1
-		}
-		if !isPoint {
-			continue
-		}
-		total++
-		ok, err := atPoint(filter)
-		if err != nil {
-			return -1
-		}
-		if ok {
-			matched++
-		}
-	}
-	if total == 0 {
+	vecEnabled := ctx.GetSessionVars().EnableVectorizedExpression
+	isPoint, err := expression.VectorizedFilter(evalCtx, vecEnabled, []expression.Expression{pointFilter}, chunk.NewIterator4Chunk(points), nil)
+	if err != nil {
 		return -1
 	}
-	return float64(matched) / float64(total)
+	matches, err := expression.VectorizedFilter(evalCtx, vecEnabled, []expression.Expression{filter}, chunk.NewIterator4Chunk(points), nil)
+	if err != nil {
+		return -1
+	}
+	collator := collate.GetCollator(base.RetType.GetCollate())
+	var matched, total float64
+	for i := range points.NumRows() {
+		if !isPoint[i] {
+			continue
+		}
+		value := points.GetRow(i).GetDatum(0, base.RetType)
+		rg := &ranger.Range{
+			LowVal: []types.Datum{value}, HighVal: []types.Datum{value}, Collators: []collate.Collator{collator},
+		}
+		rows, err := GetRowCountByColumnRanges(ctx, coll, base.UniqueID, []*ranger.Range{rg}, false)
+		if err != nil {
+			return -1
+		}
+		total += rows.Est
+		if matches[i] {
+			matched += rows.Est
+		}
+	}
+	if total <= 0 {
+		return -1
+	}
+	return matched / total
 }
 
 // isSafeToEvaluate reports whether evaluating expr while planning can't change
@@ -406,10 +423,16 @@ func isSafeToEvaluate(expr expression.Expression) bool {
 }
 
 // isPointCondition reports whether expr is `col = constant`, `col IN
-// (constants)` or `col IS NULL`.
+// (constants)` or `col IS NULL`, comparing strings in a collation compatible
+// with col's, as the ranger requires for a point range: in another, such as
+// `c = 'A' COLLATE utf8mb4_general_ci`, the constant stands for several values.
 func isPointCondition(expr expression.Expression, col *expression.Column) bool {
 	f, ok := expr.(*expression.ScalarFunction)
 	if !ok {
+		return false
+	}
+	if _, collation := f.CharsetAndCollation(); f.FuncName.L != ast.IsNull &&
+		col.RetType.EvalType() == types.ETString && !collate.CompatibleCollate(col.RetType.GetCollate(), collation) {
 		return false
 	}
 	isCol := func(e expression.Expression) bool {
@@ -508,10 +531,18 @@ func canEstimateFromBaseColumn(ctx planctx.PlanContext, coll *statistics.HistCol
 // column of type tp decode to values of that type, so expressions over the
 // column can be evaluated on them. Temporal values decode as packed integers,
 // and ENUM, SET and BIT as their internal representation. FLOAT values decode
-// as float64, which a FLOAT chunk column can't hold.
+// as float64, which a FLOAT chunk column can't hold. The values of a string
+// column with a new collation other than a binary one are its collation keys,
+// as in GetSelectivityByFilter: they can't stand for the strings, and a
+// condition in another collation, such as a virtual column `AS (c)` in
+// utf8mb4_bin over c in utf8mb4_general_ci, tells apart the strings that one
+// key stands for.
 func hasRestorableStatsValues(tp *types.FieldType) bool {
 	switch tp.GetType() {
 	case mysql.TypeEnum, mysql.TypeSet, mysql.TypeBit, mysql.TypeFloat:
+		return false
+	}
+	if types.IsString(tp.GetType()) && collate.NewCollationEnabled() && !collate.IsBinCollation(tp.GetCollate()) {
 		return false
 	}
 	switch tp.EvalType() {
