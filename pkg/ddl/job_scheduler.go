@@ -48,6 +48,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/etcd"
 	"github.com/pingcap/tidb/pkg/util/generic"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -431,6 +432,7 @@ func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session)
 	if err != nil {
 		return errors.Trace(err)
 	}
+	pausedJobs := newRunningJobs()
 	for _, row := range rows {
 		reorgJob := row.GetInt64(0) == 1
 		jobBinary := row.GetBytes(1)
@@ -441,6 +443,13 @@ func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session)
 			return errors.Trace(err)
 		}
 		intest.Assert(job.Version > 0, "job version should be greater than 0")
+		involving := job.GetInvolvingSchemaInfo()
+		blockedByPausedDDL := !pausedJobs.checkRunnable(job.ID, involving)
+		if job.IsPaused() || job.IsPausing() || blockedByPausedDDL {
+			// Include indirect dependencies: a job waiting behind a paused job
+			// can itself prevent a later OOP DDL from running.
+			pausedJobs.addPending(involving)
+		}
 
 		targetPool := s.generalDDLWorkerPool
 		if reorgJob {
@@ -449,7 +458,6 @@ func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session)
 				targetPool = s.bgJobWorkerPool
 			}
 		}
-		involving := job.GetInvolvingSchemaInfo()
 		if targetPool.available() == 0 {
 			s.runningJobs.addPending(involving)
 			continue
@@ -466,7 +474,10 @@ func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session)
 
 		isRunnable = s.runningJobs.checkRunnable(job.ID, involving)
 		failpoint.InjectCall("afterCheckJobRunnable", &job, isRunnable)
-		if !isRunnable {
+		rejectPausedOOP := !isRunnable && blockedByPausedDDL && job.NotStarted() &&
+			job.RealStartTS == 0 && job.SchemaState == model.StateNone &&
+			(job.Type == model.ActionCreateMaterializedViewShadow || job.Type == model.ActionMViewRefreshOutOfPlaceCutover)
+		if !isRunnable && !rejectPausedOOP {
 			s.runningJobs.addPending(involving)
 			continue
 		}
@@ -484,12 +495,34 @@ func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session)
 			continue
 		}
 
+		if rejectPausedOOP {
+			err := s.cancelMViewRefreshBlockedByPausedDDL(wk, model.NewJobW(&job, jobBinary))
+			targetPool.put(wk)
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		s.deliveryJob(ctx, wk, targetPool, model.NewJobW(&job, jobBinary))
 		if s.workerPoolExhausted() {
 			break
 		}
 	}
 	return nil
+}
+
+func (s *jobScheduler) cancelMViewRefreshBlockedByPausedDDL(wk *worker, jobW *model.JobW) error {
+	// This unstarted job has no schema changes to undo. Finish its cancellation
+	// without waiting for its dependencies, using the worker's job-meta and owner
+	// checks. On failure, let the scheduler recheck dependencies before retrying.
+	jobW.State = model.JobStateCancelled
+	jobW.Error = toTError(exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
+		"refresh materialized view complete OUT OF PLACE DDL job %d is blocked by a paused DDL job; resume or cancel the blocking DDL job and retry refresh", jobW.ID)))
+	trace := traceevent.NewTrace()
+	jobCtx := s.getJobRunCtx(trace, jobW.ID, jobW.TraceInfo)
+	defer trace.DiscardOrFlush(jobCtx.ctx)
+	_, err := wk.transitOneJobStep(jobCtx, jobW)
+	return err
 }
 
 // mustReloadSchemas is used to reload schema when we become the DDL owner, in case
