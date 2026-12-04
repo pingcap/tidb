@@ -2056,6 +2056,10 @@ func (w *indexWorker) buildCompletedTask(taskID int, rows []chunk.Row) *lookupTa
 		for row := iter.Begin(); row != iter.End(); row = iter.Next() {
 			task.rows = append(task.rows, row)
 		}
+		// Charge the evaluated chunk like tableWorker.executeTask does; getResultTask releases it.
+		task.memTracker = w.memTracker
+		task.memUsage = chk.MemoryUsage() + int64(cap(task.rows))*int64(unsafe.Sizeof(chunk.Row{}))
+		task.memTracker.Consume(task.memUsage)
 	}
 	task.doneCh <- nil
 	return task
