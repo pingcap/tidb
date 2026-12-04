@@ -101,6 +101,23 @@ func TestOptimisticTxnContextProviderTS(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), readTS)
 	require.Equal(t, uint64(math.MaxUint64), updateTS)
 
+	// The same autocommit point plan uses a fresh transaction TS when disabled.
+	tk.MustExec("set session tidb_enable_point_get_max_ts = off")
+	compareTS = getOracleTS(t, se)
+	provider = initializeOptimisticProvider(t, tk, false)
+	require.NoError(t, provider.OnStmtStart(context.TODO(), stmt))
+	require.NoError(t, provider.AdviseOptimizeWithPlan(plan))
+	readTS, err = provider.GetStmtReadTS()
+	require.NoError(t, err)
+	require.Greater(t, readTS, compareTS)
+	require.Less(t, readTS, uint64(math.MaxUint64))
+	tk.MustExec("set session tidb_enable_point_get_max_ts = on")
+
+	setTxnTk.MustExec("set global tidb_enable_point_get_max_ts = off")
+	testkit.NewTestKit(t, store).MustQuery("select @@session.tidb_enable_point_get_max_ts").Check(testkit.Rows("0"))
+	setTxnTk.MustQuery("select @@session.tidb_enable_point_get_max_ts").Check(testkit.Rows("1"))
+	setTxnTk.MustExec("set global tidb_enable_point_get_max_ts = on")
+
 	// when it is in explicit txn, we should not use `math.MaxUint64`
 	compareTS = getOracleTS(t, se)
 	provider = initializeOptimisticProvider(t, tk, true)
