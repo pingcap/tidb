@@ -3026,7 +3026,7 @@ func getSessionLastTxnCommitTSO(sctx sessionctx.Context) (*uint64, error) {
 	if sctx == nil || sctx.GetSessionVars() == nil {
 		return nil, errors.New("refresh materialized view: session vars are nil")
 	}
-	lastTxnInfo := sctx.GetSessionVars().LastTxnInfo
+	lastTxnInfo := sctx.GetSessionVars().GetLastTxnInfo()
 	if len(lastTxnInfo) == 0 {
 		return nil, errors.New("refresh materialized view: last transaction info is empty")
 	}
