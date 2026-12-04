@@ -1,0 +1,26 @@
+drop table if exists t_v;
+set @@tidb_scatter_region='table';
+create table t_v(id int primary key, b int, payload int, v int as (b+1) virtual, vn int as (case when b = 20 then null else b*2 end) virtual, key ib(b));
+insert into t_v(id, b, payload) values (1,10,100),(2,20,200),(3,30,300),(4,40,400);
+explain select /*+ index_lookup_pushdown(t_v, ib) */ id, payload, v, vn from t_v where b > 0 order by id;
+id	estRows	task	access object	operator info
+Sort_5	3333.33	root		executor__index_lookup_pushdown_virtual_col.t_v.id
+└─Projection_7	3333.33	root		executor__index_lookup_pushdown_virtual_col.t_v.id, executor__index_lookup_pushdown_virtual_col.t_v.payload, executor__index_lookup_pushdown_virtual_col.t_v.v, executor__index_lookup_pushdown_virtual_col.t_v.vn
+  └─IndexLookUp_10	3333.33	root		
+    ├─LocalIndexLookUp_12(Build)	3333.33	cop[tikv]		index handle offsets:[1]
+    │ ├─IndexRangeScan_8(Build)	3333.33	cop[tikv]	table:t_v, index:ib(b)	range:(0,+inf], keep order:false, stats:pseudo
+    │ └─TableRowIDScan_11(Probe)	3333.33	cop[tikv]	table:t_v	keep order:false, stats:pseudo
+    └─TableRowIDScan_9(Probe)	0.00	cop[tikv]	table:t_v	keep order:false, stats:pseudo
+select /*+ index_lookup_pushdown(t_v, ib) */ id, payload, v, vn from t_v where b > 0 order by id;
+id	payload	v	vn
+1	100	11	20
+2	200	21	NULL
+3	300	31	60
+4	400	41	80
+select /*+ NO_INDEX_LOOKUP_PUSHDOWN(t_v) */ id, payload, v, vn from t_v where b > 0 order by id;
+id	payload	v	vn
+1	100	11	20
+2	200	21	NULL
+3	300	31	60
+4	400	41	80
+drop table t_v;
