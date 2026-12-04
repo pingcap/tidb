@@ -480,6 +480,7 @@ func TestAlterMaterializedViewLogAddColumnPausedRefresh(t *testing.T) {
 			}
 			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/infoschema/issyncer/disableOnTickReload")
 			if tc.refreshMode == "complete out of place" {
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMViewOutOfPlaceDDLQueueTimeout", "return(1000)")
 				var shadowCreated atomic.Bool
 				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterCreateShadow", func() {
 					shadowCreated.Store(true)
@@ -526,7 +527,7 @@ func TestAlterMaterializedViewLogAddColumnPausedRefresh(t *testing.T) {
 				select {
 				case err := <-refreshDone:
 					refreshFinished = true
-					require.ErrorContains(t, err, "blocked by a paused DDL job")
+					require.ErrorContains(t, err, "timed out waiting in the DDL queue")
 				case <-time.After(15 * time.Second):
 					t.Fatal("OOP did not fail while ADD COLUMN remained paused")
 				}
@@ -800,8 +801,9 @@ func TestDropMaterializedViewRechecksOwnedLog(t *testing.T) {
 }
 
 func TestMaterializedViewRefreshOutOfPlacePausedDDLQueue(t *testing.T) {
-	for _, stage := range []string{"shadow", "cutover", "unrelated"} {
+	for _, stage := range []string{"shadow", "cutover", "running_shadow", "running_cutover", "short_wait", "ordinary", "unrelated"} {
 		t.Run(stage, func(t *testing.T) {
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMViewOutOfPlaceDDLQueueTimeout", "return(2000)")
 			store, dom := testkit.CreateMockStoreAndDomain(t)
 			tk := newMViewTestKit(t, store)
 			tk.MustExec("use test")
@@ -821,6 +823,10 @@ func TestMaterializedViewRefreshOutOfPlacePausedDDLQueue(t *testing.T) {
 				tk.MustExec("create materialized view log on t_oop_unrelated (a)")
 				mlogName = "$mlog$t_oop_unrelated"
 				alterSQL = "alter materialized view log on t_oop_unrelated add column (b)"
+			} else if stage == "ordinary" {
+				tk.MustExec("create table t_oop_ordinary (a int)")
+				mlogName = "t_oop_ordinary"
+				alterSQL = "alter table t_oop_ordinary add column b int"
 			}
 			tkDDL := newMViewTestKit(t, store)
 			tkDDL.MustExec("use test")
@@ -873,7 +879,8 @@ func TestMaterializedViewRefreshOutOfPlacePausedDDLQueue(t *testing.T) {
 				}
 			})
 			refreshDDLType := model.ActionCreateMaterializedViewShadow
-			if stage == "cutover" {
+			isCutover := stage == "cutover" || stage == "running_cutover"
+			if isCutover {
 				refreshDDLType = model.ActionMViewRefreshOutOfPlaceCutover
 				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterBuildDataLoad", func(uint64) {
 					if holdBuildOnce.CompareAndSwap(false, true) {
@@ -881,6 +888,8 @@ func TestMaterializedViewRefreshOutOfPlacePausedDDLQueue(t *testing.T) {
 						<-releaseBuild
 					}
 				})
+			} else if stage == "ordinary" {
+				refreshDDLType = model.ActionAddColumn
 			}
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterCheckJobRunnable", func(job *model.Job, runnable bool) {
 				if job.Type == refreshDDLType && job.SchemaID == mv.Meta().DBID {
@@ -893,10 +902,14 @@ func TestMaterializedViewRefreshOutOfPlacePausedDDLQueue(t *testing.T) {
 			startRefresh := func() {
 				refreshStarted = true
 				go func() {
-					refreshDone <- tkRefresh.ExecToErr("refresh materialized view mv_oop_queue complete out of place")
+					sql := "refresh materialized view mv_oop_queue complete out of place"
+					if stage == "ordinary" {
+						sql = "alter table t_oop_ordinary add column c int"
+					}
+					refreshDone <- tkRefresh.ExecToErr(sql)
 				}()
 			}
-			if stage == "cutover" {
+			if isCutover {
 				startRefresh()
 				select {
 				case <-buildHeld:
@@ -912,10 +925,10 @@ func TestMaterializedViewRefreshOutOfPlacePausedDDLQueue(t *testing.T) {
 				t.Fatal("timeout waiting for ADD COLUMN")
 			}
 			if stage != "unrelated" {
-				if stage == "shadow" {
-					startRefresh()
-				} else {
+				if isCutover {
 					release(releaseBuild)
+				} else {
+					startRefresh()
 				}
 				select {
 				case <-blocked:
@@ -929,26 +942,58 @@ func TestMaterializedViewRefreshOutOfPlacePausedDDLQueue(t *testing.T) {
 				case <-time.After(200 * time.Millisecond):
 				}
 			}
-			errs, err := ddl.PauseJobs(context.Background(), tk.Session(), []int64{ddlID.Load()})
-			require.NoError(t, err)
-			require.Len(t, errs, 1)
-			require.NoError(t, errs[0])
-			release(releaseDDL)
-			select {
-			case <-paused:
-			case <-time.After(15 * time.Second):
-				t.Fatal("timeout waiting for ADD COLUMN to pause")
+			pauseDDL := stage != "running_shadow" && stage != "running_cutover"
+			if pauseDDL {
+				errs, err := ddl.PauseJobs(context.Background(), tk.Session(), []int64{ddlID.Load()})
+				require.NoError(t, err)
+				require.Len(t, errs, 1)
+				require.NoError(t, errs[0])
+				release(releaseDDL)
+				select {
+				case <-paused:
+				case <-time.After(15 * time.Second):
+					t.Fatal("timeout waiting for ADD COLUMN to pause")
+				}
 			}
 			if stage == "unrelated" {
 				startRefresh()
 			}
+			resumeDDL := func() {
+				if pauseDDL {
+					errs, err := ddl.ResumeJobs(context.Background(), tk.Session(), []int64{ddlID.Load()})
+					require.NoError(t, err)
+					require.Len(t, errs, 1)
+					require.NoError(t, errs[0])
+				}
+				release(releaseDDL)
+				select {
+				case err := <-ddlDone:
+					ddlFinished = true
+					require.NoError(t, err)
+				case <-time.After(15 * time.Second):
+					t.Fatal("timeout waiting for ADD COLUMN completion")
+				}
+			}
+			if stage == "ordinary" {
+				// An ordinary DDL must remain queued beyond the OOP-only budget.
+				select {
+				case err := <-refreshDone:
+					refreshFinished = true
+					t.Fatalf("ordinary DDL must keep waiting for its dependency: %v", err)
+				case <-time.After(2500 * time.Millisecond):
+				}
+			}
+			if stage == "short_wait" || stage == "ordinary" {
+				resumeDDL()
+			}
+			expectTimeout := stage != "unrelated" && stage != "short_wait" && stage != "ordinary"
 			select {
 			case err := <-refreshDone:
 				refreshFinished = true
-				if stage == "unrelated" {
+				if !expectTimeout {
 					require.NoError(t, err)
 				} else {
-					require.ErrorContains(t, err, "blocked by a paused DDL job")
+					require.ErrorContains(t, err, "timed out waiting in the DDL queue")
 					historyJob, err := ddl.GetHistoryJobByID(tk.Session(), refreshDDLID.Load())
 					require.NoError(t, err)
 					require.NotNil(t, historyJob)
@@ -956,25 +1001,19 @@ func TestMaterializedViewRefreshOutOfPlacePausedDDLQueue(t *testing.T) {
 					tk.MustQuery("select * from mv_oop_queue order by a").Check(testkit.Rows("1 10 1"))
 				}
 			case <-time.After(15 * time.Second):
-				t.Fatal("OOP did not finish while ADD COLUMN remained paused")
+				t.Fatal("OOP did not finish while ADD COLUMN remained blocked")
 			}
 			require.Equal(t, uint64(0), tk.Session().IsUsedAdvisoryLock(lockName))
-			tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_ddl_job where type = %d", refreshDDLType)).Check(testkit.Rows("0"))
+			if stage != "ordinary" {
+				tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_ddl_job where type = %d", refreshDDLType)).Check(testkit.Rows("0"))
+			}
 			tk.MustQuery("show tables like '\\_\\_mv\\_shadow\\_%'").Check(testkit.Rows())
 			tk.MustExec("refresh materialized view mv_oop_queue fast")
 			tk.MustQuery("select * from mv_oop_queue order by a").Check(testkit.Rows("1 10 1", "2 20 1"))
-			errs, err = ddl.ResumeJobs(context.Background(), tk.Session(), []int64{ddlID.Load()})
-			require.NoError(t, err)
-			require.Len(t, errs, 1)
-			require.NoError(t, errs[0])
-			select {
-			case err := <-ddlDone:
-				ddlFinished = true
-				require.NoError(t, err)
-			case <-time.After(15 * time.Second):
-				t.Fatal("timeout waiting for ADD COLUMN completion")
+			if !ddlFinished {
+				resumeDDL()
 			}
-			if stage != "unrelated" {
+			if expectTimeout {
 				tkRefresh.MustExec("refresh materialized view mv_oop_queue complete out of place")
 			}
 			tk.MustQuery("select * from mv_oop_queue order by a").Check(testkit.Rows("1 10 1", "2 20 1"))
