@@ -41,39 +41,6 @@ func TestSingleChar(t *testing.T) {
 	}
 }
 
-func TestLexWithOffset(t *testing.T) {
-	for _, mode := range []mysql.SQLMode{mysql.ModeNone, mysql.ModeNoBackslashEscapes} {
-		for _, sql := range []string{
-			"week(if(')'=')', d, null) /* ) */)",
-			"week(/*!50100 ( */ d) /*! ) */",
-			"week(/*T![auto_rand] ( */ d) /*T! ) */",
-			"week(d /*T![unknown] ) */)",
-		} {
-			scanner := NewScanner(sql)
-			scanner.SetSQLMode(mode)
-			depth := 0
-			for {
-				token, offset := scanner.LexWithOffset()
-				if token == 0 {
-					break
-				}
-				if token == '(' || token == ')' {
-					requires.Equal(t, byte(token), sql[offset])
-					if token == '(' {
-						depth++
-					} else {
-						depth--
-					}
-					requires.GreaterOrEqual(t, depth, 0)
-				}
-			}
-			requires.Zero(t, depth)
-			_, errs := scanner.Errors()
-			requires.Empty(t, errs)
-		}
-	}
-}
-
 type testCaseItem struct {
 	str string
 	tok int

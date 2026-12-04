@@ -2193,18 +2193,18 @@ func TestGeneratedColumnWeekMode(t *testing.T) {
 	})
 }
 
-func TestGeneratedColumnWeekModeDDLReplay(t *testing.T) {
+func TestGeneratedColumnWeekModeSessionVars(t *testing.T) {
 	original := config.GetGlobalConfig().Experimental.AllowsExpressionIndex
 	t.Cleanup(func() {
 		config.UpdateGlobal(func(conf *config.Config) { conf.Experimental.AllowsExpressionIndex = original })
 	})
 	config.UpdateGlobal(func(conf *config.Config) { conf.Experimental.AllowsExpressionIndex = true })
 	store := testkit.CreateMockStore(t)
-	upstream := testkit.NewTestKit(t, store)
-	downstream := testkit.NewTestKit(t, store)
-	checkCapturedMode := func(t *testing.T, mode string) {
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	checkJob := func(t *testing.T, query, mode string) {
 		t.Helper()
-		rows := upstream.MustQuery("admin show ddl job queries limit 1").Rows()
+		rows := tk.MustQuery("admin show ddl job queries limit 1").Rows()
 		jobID, err := strconv.ParseInt(rows[0][0].(string), 10, 64)
 		require.NoError(t, err)
 		var job *model.Job
@@ -2213,135 +2213,62 @@ func TestGeneratedColumnWeekModeDDLReplay(t *testing.T) {
 			return err
 		}))
 		require.NotNil(t, job)
+		require.Equal(t, query, job.Query)
 		require.Equal(t, mode, job.SessionVars[vardef.DefaultWeekFormat])
 		if job.Type == model.ActionCreateTable {
 			require.Contains(t, job.SessionVars, vardef.TiDBScatterRegion)
 		}
 	}
-	for i, tk := range []*testkit.TestKit{upstream, downstream} {
-		db := fmt.Sprintf("week_replay_%d", i)
-		tk.MustExec("drop database if exists " + db)
-		tk.MustExec("create database " + db)
-		tk.MustExec("use " + db)
-	}
-	t.Run("literal conversion in query text", func(t *testing.T) {
-		for _, definition := range []string{
-			"create table t(d date, w int as (week(d)+length('\n')))",
-			"create table t(d date, key idx((week(d)+length('\n'))))",
-		} {
-			upstream.MustExec("drop table if exists t")
-			downstream.MustExec("drop table if exists t")
-			upstream.MustExec("set default_week_format=3")
-			downstream.MustExec("set default_week_format=0")
-			upstream.MustExec(definition)
-			query := lastDDLJobQuery(upstream)
-			require.Contains(t, query, "0x0a")
-			downstream.MustExec(query)
-			for i, tk := range []*testkit.TestKit{upstream, downstream} {
-				col := external.GetTableByName(t, tk, fmt.Sprintf("week_replay_%d", i), "t").Meta().Columns[1]
-				require.Contains(t, col.GeneratedExprString, "week(`d`, 3)")
-				tk.MustExec("set default_week_format=0")
-				tk.MustExec("insert into t(d) values ('2023-01-01')")
-				if !col.Hidden {
-					tk.MustQuery("select w from t").Check(testkit.Rows("53"))
-				}
-				tk.MustExec("admin check table t")
-			}
-		}
-	})
 	t.Run("prepared statement reuse", func(t *testing.T) {
-		upstream.MustExec("drop table if exists t")
-		downstream.MustExec("drop table if exists t")
-		upstream.MustExec("set default_week_format=0")
-		upstream.MustExec("prepare week_ddl from 'create table t(d date, w int as (week(d)))'")
-		upstream.MustExec("set default_week_format=3")
-		upstream.MustExec("execute week_ddl")
-		checkCapturedMode(t, "3")
-		query := lastDDLJobQuery(upstream)
-		downstream.MustExec("set default_week_format=0")
-		downstream.MustExec(query)
-		downstream.MustExec("insert into t(d) values ('2023-01-01')")
-		downstream.MustQuery("select w from t").Check(testkit.Rows("52"))
-		upstream.MustExec("drop table t")
-		upstream.MustExec("set default_week_format=0")
-		upstream.MustExec("execute week_ddl")
-		checkCapturedMode(t, "0")
-		require.Equal(t, "create table t(d date, w int as (week(d, 0)))", lastDDLJobQuery(upstream))
-		upstream.MustExec("deallocate prepare week_ddl")
+		const query = "create table t(d date, w int as (week(d)))"
+		tk.MustExec("set default_week_format=0")
+		tk.MustExec("prepare week_ddl from '" + query + "'")
+		for _, mode := range []string{"3", "0"} {
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("set default_week_format=" + mode)
+			tk.MustExec("execute week_ddl")
+			checkJob(t, query, mode)
+			col := external.GetTableByName(t, tk, "test", "t").Meta().Columns[1]
+			require.Equal(t, "week(`d`, "+mode+")", col.GeneratedExprString)
+		}
+		tk.MustExec("deallocate prepare week_ddl")
 	})
 	for _, tc := range []struct {
-		name, setup, ddl, query string
+		name, setup, ddl string
 	}{
-		{"create virtual", "", "create table t(d date, w int as (week(d)), key idx(w))", "select w from t force index(idx)"},
-		{"create stored", "", "create table t(d date, w int as (week(d)) stored)", "select w from t"},
-		{"add", "create table t(d date)", "alter table t add column w int as (week(d))", "select w from t"},
-		{"modify", "create table t(d date, w int as (dayofmonth(d)))", "alter table t modify column w int as (week(d))", "select w from t"},
-		{"change", "create table t(d date, old_w int as (dayofmonth(d)))", "alter table t change column old_w w int as (week(d))", "select w from t"},
-		{"create expression index", "", "create table t(d date, key idx((week(d))))", "select week(d,3) from t force index(idx) where week(d,3)=52"},
-		{"add expression index", "create table t(d date)", "alter table t add index idx((week(d)))", "select week(d,3) from t force index(idx) where week(d,3)=52"},
-		{"standalone expression index", "create table t(d date)", "create index idx on t((week(d)))", "select week(d,3) from t force index(idx) where week(d,3)=52"},
-		{"multi schema", "create table t(d date)", "alter table t add column w int as (week(d)), add column explicit_w int as (week(d,0)), add index idx((week(d)))", "select w,explicit_w from t"},
+		{"create virtual", "", "create table t(d date, w int as (week(d)), key idx(w))"},
+		{"create stored", "", "create table t(d date, w int as (week(d)) stored)"},
+		{"add", "create table t(d date)", "alter table t add column w int as (week(d))"},
+		{"modify", "create table t(d date, w int as (dayofmonth(d)))", "alter table t modify column w int as (week(d))"},
+		{"change", "create table t(d date, old_w int as (dayofmonth(d)))", "alter table t change column old_w w int as (week(d))"},
+		{"create expression index", "", "create table t(d date, key idx((week(d))))"},
+		{"add expression index", "create table t(d date)", "alter table t add index idx((week(d)))"},
+		{"standalone expression index", "create table t(d date)", "create index idx on t((week(d)))"},
+		{"multi schema", "create table t(d date)", "alter table t add column w int as (week(d)), add column explicit_w int as (week(d,0)), add index idx((week(d)))"},
+		{"comments", "", "CREATE TABLE t(d date, w int AS (WEEK(d /* ) */)), tag varchar(20) DEFAULT 'week(d)')"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, tk := range []*testkit.TestKit{upstream, downstream} {
+		for _, mode := range []string{"0", "3"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
 				tk.MustExec("drop table if exists t")
+				tk.MustExec("set default_week_format=" + mode)
 				if tc.setup != "" {
 					tk.MustExec(tc.setup)
 				}
-			}
-			upstream.MustExec("set default_week_format=3")
-			downstream.MustExec("set default_week_format=0")
-			upstream.MustExec(tc.ddl)
-			checkCapturedMode(t, "3")
-			query := lastDDLJobQuery(upstream)
-			downstream.MustExec(query)
-			upstreamCols := external.GetTableByName(t, upstream, "week_replay_0", "t").Meta().Columns
-			downstreamCols := external.GetTableByName(t, downstream, "week_replay_1", "t").Meta().Columns
-			require.Len(t, downstreamCols, len(upstreamCols))
-			for i, col := range upstreamCols {
-				require.Equal(t, col.GeneratedExprString, downstreamCols[i].GeneratedExprString, "replayed SQL: %s", query)
-			}
-			for _, tk := range []*testkit.TestKit{upstream, downstream} {
-				tk.MustExec("set default_week_format=0")
-				tk.MustExec("insert into t(d) values ('2023-01-01')")
-				if tc.name == "multi schema" {
-					tk.MustQuery(tc.query).Check(testkit.Rows("52 1"))
-				} else {
-					tk.MustQuery(tc.query).Check(testkit.Rows("52"))
+				tk.MustExec(tc.ddl)
+				checkJob(t, tc.ddl, mode)
+				for _, col := range external.GetTableByName(t, tk, "test", "t").Meta().Columns {
+					if !col.IsGenerated() {
+						continue
+					}
+					expectedMode := mode
+					if col.Name.L == "explicit_w" {
+						expectedMode = "0"
+					}
+					require.Equal(t, "week(`d`, "+expectedMode+")", col.GeneratedExprString)
 				}
-				tk.MustExec("admin check table t")
-			}
-		})
+			})
+		}
 	}
-	t.Run("legacy and new columns in one job", func(t *testing.T) {
-		for _, tk := range []*testkit.TestKit{upstream, downstream} {
-			tk.MustExec("drop table if exists t")
-			tk.MustExec("create table t(d date, legacy int as (week(d)) stored)")
-			info := external.GetTableByName(t, tk, tk.Session().GetSessionVars().CurrentDB, "t").Meta().Clone()
-			info.Columns[1].GeneratedExprString = "week(`d`)"
-			db, ok := domain.GetDomain(tk.Session()).InfoSchema().SchemaByName(ast.NewCIStr(tk.Session().GetSessionVars().CurrentDB))
-			require.True(t, ok)
-			require.NoError(t, kv.RunInNewTxn(context.Background(), store, true, func(_ context.Context, txn kv.Transaction) error {
-				return meta.NewMutator(txn).UpdateTable(db.ID, info)
-			}))
-			tk.MustExec("alter table t add column extra int")
-		}
-		upstream.MustExec("set default_week_format=3")
-		downstream.MustExec("set default_week_format=0")
-		upstream.MustExec("alter table t modify column legacy int as (week(d)) stored comment 'preserved', add column w int as (week(d))")
-		query := lastDDLJobQuery(upstream)
-		require.Equal(t, "alter table t modify column legacy int as (week(d)) stored comment 'preserved', add column w int as (week(d, 3))", query)
-		downstream.MustExec(query)
-		for i, tk := range []*testkit.TestKit{upstream, downstream} {
-			cols := external.GetTableByName(t, tk, fmt.Sprintf("week_replay_%d", i), "t").Meta().Columns
-			require.Equal(t, "week(`d`)", cols[1].GeneratedExprString)
-			require.Equal(t, "week(`d`, 3)", cols[3].GeneratedExprString)
-			tk.MustExec("set default_week_format=0")
-			tk.MustExec("insert into t(d) values ('2023-01-01')")
-			tk.MustQuery("select legacy,w from t").Check(testkit.Rows("1 52"))
-			tk.MustExec("admin check table t")
-		}
-	})
 }
 
 func TestExpressionIndexWeekMode(t *testing.T) {

@@ -8346,16 +8346,14 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 	if err := job.CheckInvolvingSchemaInfo(); err != nil {
 		return err
 	}
-	// Keep the submitting session's week mode for reference and future consumers.
-	// Replay correctness still relies on the explicit modes in job.Query.
+	// Preserve the submitting session's week mode for DDL replay consumers.
+	// Consumers must apply this variable before replaying the unchanged job.Query.
 	if job.SessionVars == nil {
 		job.SessionVars = make(map[string]string)
 	}
 	job.AddSystemVars(vardef.DefaultWeekFormat, ctx.GetExprCtx().GetEvalCtx().GetDefaultWeekFormatMode())
 	// Get a global job ID and put the DDL job in the queue.
-	if err := setDDLJobQuery(ctx, jobW); err != nil {
-		return err
-	}
+	setDDLJobQuery(ctx, job)
 	// A job can wait behind a read-only transition after its SQL passed
 	// preprocessing. Persist the submitter's bypass decision for the owner.
 	job.CheckSchemaReadOnly = job.Type != model.ActionModifySchemaReadOnly &&
@@ -8660,16 +8658,13 @@ func recordLastDDLInfo(ctx sessionctx.Context, job *model.Job) {
 	ctx.GetSessionVars().LastDDLInfo.SeqNum = job.SeqNum
 }
 
-func setDDLJobQuery(ctx sessionctx.Context, jobW *JobWrapper) error {
-	job := jobW.Job
+func setDDLJobQuery(ctx sessionctx.Context, job *model.Job) {
 	switch job.Type {
 	case model.ActionUpdateTiFlashReplicaStatus, model.ActionUnlockTable:
 		job.Query = ""
 	default:
 		job.Query, _ = ctx.Value(sessionctx.QueryString).(string)
-		return rewriteGeneratedColumnWeekModeQuery(ctx, jobW)
 	}
-	return nil
 }
 
 var (
