@@ -176,13 +176,7 @@ impl RecordSet {
 
     /// Materializes for consumers that explicitly require owned values,
     /// using the same chunk-producing execution as streaming consumers.
-    pub fn collect(self) -> Result<SelectMeta, DriverError> {
-        self.collect_with_found_rows().map(|(meta, _)| meta)
-    }
-
-    /// [`Self::collect`] with Go `recordSet.Next`'s `e.FoundRows()` at EOF:
-    /// the root executor's completed total, if it has one.
-    pub fn collect_with_found_rows(mut self) -> Result<(SelectMeta, Option<u64>), DriverError> {
+    pub fn collect(mut self) -> Result<SelectMeta, DriverError> {
         let types: Vec<_> = self.columns.iter().map(|(_, ty)| ty.clone()).collect();
         let mut req = self.new_chunk();
         let mut rows = Vec::new();
@@ -196,7 +190,7 @@ impl RecordSet {
             }
         }
         self.finish()?;
-        Ok(((std::mem::take(&mut self.columns), rows), self.found_rows))
+        Ok((std::mem::take(&mut self.columns), rows))
     }
 }
 

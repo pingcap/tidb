@@ -92,28 +92,32 @@ impl PendingQuery {
         result.and(finished)
     }
 
+    /// Materializes the statement's rows through [`StatementRecordSet::next`],
+    /// whose EOF publishes the found rows (Go `recordSet.Next`), then
+    /// finishes it. The caller publishes the statement's completion.
     fn collect<S: RecordSetSession>(self, session: &mut S) -> Result<StmtOutput, DriverError> {
-        S::observe_execute_duration(
-            self.execute_opened_at.elapsed().as_secs_f64(),
-            false,
+        session.set_last_result_names(
+            self.record_set.output_names().to_vec(),
+            self.record_set.current_db(),
         );
-        let Self {
-            record_set,
-            context,
-            transaction_end,
-            execute_opened_at: _,
-        } = self;
-        session.set_last_result_names(record_set.output_names().to_vec(), record_set.current_db());
-        let result = record_set.collect_with_found_rows();
-        context.drain_fold_warnings();
-        session.drain_eval_warnings(&context);
-        // Go `recordSet.Next` at EOF: the root executor's total (an EXPLAIN
-        // ANALYZE recorded its analyzed one), else the rows returned.
-        if let Ok(((_, rows), total)) = &result {
-            session.set_found_rows(total.or_else(|| context.found_rows()).unwrap_or(rows.len() as u64));
-        }
-        let finished = transaction_end.finish(session);
-        let ((columns, rows), _) = result?;
+        let columns = self.record_set.columns().to_vec();
+        let types: Vec<_> = columns.iter().map(|(_, ty)| ty.clone()).collect();
+        let mut record_set = StatementRecordSet::new(self);
+        let mut req = record_set.new_chunk();
+        let mut rows = Vec::new();
+        let drained = loop {
+            if let Err(error) = record_set.next(session, &mut req) {
+                break Err(error);
+            }
+            if req.num_rows() == 0 {
+                break Ok(());
+            }
+            for index in 0..req.num_rows() {
+                rows.push(req.get_row(index).get_datum_row(&types));
+            }
+        };
+        let finished = record_set.finish(session);
+        drained?;
         finished?;
         Ok(StmtOutput::Rows { columns, rows })
     }
