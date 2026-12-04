@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	derr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/store/driver/options"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/tikv/client-go/v2/metrics"
@@ -710,15 +711,17 @@ func (c *RegionCache) SplitKeyRangesByLocations(bo *Backoffer, ranges *KeyRanges
 			// boundary is narrower than expected, or upstream metadata anomalies).
 			// Re-locate the remaining ranges via LocateKey instead of returning an error.
 			if reLocateCount >= maxReLocateOnOverflow {
-				logutil.Logger(ctx).Error("SplitKeyRangesByLocations: re-locate overflow budget exhausted",
-					zap.Int("reLocateCount", reLocateCount),
-					zap.Int("maxReLocateOnOverflow", maxReLocateOnOverflow),
-					zap.Int("locationCount", len(locs)),
-					zap.Int("remainingRangeCount", ranges.Len()),
-					zap.Any("remainingRangeIssues", rangeIssuesForKeyRanges(ranges)),
-					formatLocationCoverageSummary("locationCoverageSummary", locs, len(locs)-1),
-					formatRanges(ranges),
-					zap.Stack("stack"))
+				hack.Cold(func() {
+					logutil.Logger(ctx).Error("SplitKeyRangesByLocations: re-locate overflow budget exhausted",
+						zap.Int("reLocateCount", reLocateCount),
+						zap.Int("maxReLocateOnOverflow", maxReLocateOnOverflow),
+						zap.Int("locationCount", len(locs)),
+						zap.Int("remainingRangeCount", ranges.Len()),
+						zap.Any("remainingRangeIssues", rangeIssuesForKeyRanges(ranges)),
+						formatLocationCoverageSummary("locationCoverageSummary", locs, len(locs)-1),
+						formatRanges(ranges),
+						zap.Stack("stack"))
+				})
 				err = errors.Errorf("SplitKeyRangesByLocations: re-locate overflow budget exhausted after %d attempts, %d ranges remaining",
 					reLocateCount, ranges.Len())
 				return nil, err
@@ -729,13 +732,15 @@ func (c *RegionCache) SplitKeyRangesByLocations(bo *Backoffer, ranges *KeyRanges
 				return nil, derr.ToTiDBErr(locErr)
 			}
 			if reLocateCount == 0 {
-				logutil.Logger(ctx).Warn("SplitKeyRangesByLocations: re-locating overflow ranges beyond pre-fetched locations",
-					zap.Int("locationCount", len(locs)),
-					zap.Int("remainingRangeCount", ranges.Len()),
-					zap.Uint64("newRegionID", newLoc.Region.GetID()),
-					keyField("newLocStart", newLoc.StartKey),
-					keyField("newLocEnd", newLoc.EndKey),
-					formatLocationCoverageSummary("locationCoverageSummary", locs, len(locs)-1))
+				hack.Cold(func() {
+					logutil.Logger(ctx).Warn("SplitKeyRangesByLocations: re-locating overflow ranges beyond pre-fetched locations",
+						zap.Int("locationCount", len(locs)),
+						zap.Int("remainingRangeCount", ranges.Len()),
+						zap.Uint64("newRegionID", newLoc.Region.GetID()),
+						keyField("newLocStart", newLoc.StartKey),
+						keyField("newLocEnd", newLoc.EndKey),
+						formatLocationCoverageSummary("locationCoverageSummary", locs, len(locs)-1))
+				})
 			}
 			locs = append(locs, newLoc)
 			reLocateCount++
@@ -751,18 +756,20 @@ func (c *RegionCache) SplitKeyRangesByLocations(bo *Backoffer, ranges *KeyRanges
 		if isBreak && ranges.Len() > 0 && !loc.Contains(ranges.At(0).StartKey) {
 			// This indicates an internal inconsistency between returned locations and remaining ranges.
 			// Do not panic in production; report it as an error so upper layers can retry or surface it.
-			logutil.Logger(ctx).Error("SplitKeyRangesByLocations: break early but remaining ranges start outside location",
-				zap.Uint64("regionID", loc.Region.GetID()),
-				zap.Uint64("regionVer", loc.Region.GetVer()),
-				zap.Uint64("regionConfVer", loc.Region.GetConfVer()),
-				formatLocation(loc),
-				keyField("rangeStart", ranges.At(0).StartKey),
-				zap.Int("rangeCount", ranges.Len()),
-				zap.Int("locationIndex", nextLocIndex-1),
-				zap.Int("totalLocations", len(locs)),
-				zap.Any("rangeIssues", rangeIssuesForKeyRanges(ranges)),
-				formatLocationCoverageSummary("locationCoverageSummary", locs, nextLocIndex-1),
-				zap.Stack("stack"))
+			hack.Cold(func() {
+				logutil.Logger(ctx).Error("SplitKeyRangesByLocations: break early but remaining ranges start outside location",
+					zap.Uint64("regionID", loc.Region.GetID()),
+					zap.Uint64("regionVer", loc.Region.GetVer()),
+					zap.Uint64("regionConfVer", loc.Region.GetConfVer()),
+					formatLocation(loc),
+					keyField("rangeStart", ranges.At(0).StartKey),
+					zap.Int("rangeCount", ranges.Len()),
+					zap.Int("locationIndex", nextLocIndex-1),
+					zap.Int("totalLocations", len(locs)),
+					zap.Any("rangeIssues", rangeIssuesForKeyRanges(ranges)),
+					formatLocationCoverageSummary("locationCoverageSummary", locs, nextLocIndex-1),
+					zap.Stack("stack"))
+			})
 			return nil, errors.Errorf("SplitKeyRangesByLocations: remaining ranges start outside location")
 		}
 		if isBreak {
@@ -800,48 +807,50 @@ func (c *RegionCache) SplitKeyRangesByBuckets(bo *Backoffer, ranges *KeyRanges) 
 	// This adds zero overhead in the normal case, only runs on panic
 	defer func() {
 		if r := recover(); r != nil {
-			// Panic occurred - query PD for all regions to compare with cache
-			logutil.Logger(ctx).Error("Panic during bucket splitting - querying PD for fresh region data",
-				zap.Any("panicValue", r),
-				zap.Int("panicLocationIndex", locIdx),
-				zap.Int("cachedLocationCount", len(locs)))
+			hack.Cold(func() {
+				// Panic occurred - query PD for all regions to compare with cache
+				logutil.Logger(ctx).Error("Panic during bucket splitting - querying PD for fresh region data",
+					zap.Any("panicValue", r),
+					zap.Int("panicLocationIndex", locIdx),
+					zap.Int("cachedLocationCount", len(locs)))
 
-			// Query PD directly for each region to see current state
-			// Also extract tikv.KeyLocations for coverage validation
-			tikvLocs := make([]*tikv.KeyLocation, 0, len(locs))
-			for i, loc := range locs {
-				tikvLocs = append(tikvLocs, loc.Location)
+				// Query PD directly for each region to see current state
+				// Also extract tikv.KeyLocations for coverage validation
+				tikvLocs := make([]*tikv.KeyLocation, 0, len(locs))
+				for i, loc := range locs {
+					tikvLocs = append(tikvLocs, loc.Location)
 
-				logutil.Logger(ctx).Warn("Cached region info",
-					zap.Int("index", i),
-					zap.Uint64("regionID", loc.Location.Region.GetID()),
-					zap.Uint64("regionVer", loc.Location.Region.GetVer()),
-					zap.Uint64("regionConfVer", loc.Location.Region.GetConfVer()),
-					formatLocation(loc.Location))
-
-				// Query PD for current state
-				pdLoc, err := c.RegionCache.LocateRegionByIDFromPD(bo.TiKVBackoffer(), loc.Location.Region.GetID())
-				if err != nil {
-					logutil.Logger(ctx).Warn("Failed to query PD for region",
+					logutil.Logger(ctx).Warn("Cached region info",
+						zap.Int("index", i),
 						zap.Uint64("regionID", loc.Location.Region.GetID()),
-						zap.Error(err))
-					continue
+						zap.Uint64("regionVer", loc.Location.Region.GetVer()),
+						zap.Uint64("regionConfVer", loc.Location.Region.GetConfVer()),
+						formatLocation(loc.Location))
+
+					// Query PD for current state
+					pdLoc, err := c.RegionCache.LocateRegionByIDFromPD(bo.TiKVBackoffer(), loc.Location.Region.GetID())
+					if err != nil {
+						logutil.Logger(ctx).Warn("Failed to query PD for region",
+							zap.Uint64("regionID", loc.Location.Region.GetID()),
+							zap.Error(err))
+						continue
+					}
+
+					logutil.Logger(ctx).Warn("PD region info",
+						zap.Int("index", i),
+						zap.Uint64("regionID", pdLoc.Region.GetID()),
+						zap.Uint64("regionVer", pdLoc.Region.GetVer()),
+						zap.Uint64("regionConfVer", pdLoc.Region.GetConfVer()),
+						formatLocation(pdLoc),
+						zap.Bool("versionChanged", loc.Location.Region.GetVer() != pdLoc.Region.GetVer()),
+						zap.Bool("boundaryChanged", !bytes.Equal(loc.Location.StartKey, pdLoc.StartKey) || !bytes.Equal(loc.Location.EndKey, pdLoc.EndKey)))
 				}
 
-				logutil.Logger(ctx).Warn("PD region info",
-					zap.Int("index", i),
-					zap.Uint64("regionID", pdLoc.Region.GetID()),
-					zap.Uint64("regionVer", pdLoc.Region.GetVer()),
-					zap.Uint64("regionConfVer", pdLoc.Region.GetConfVer()),
-					formatLocation(pdLoc),
-					zap.Bool("versionChanged", loc.Location.Region.GetVer() != pdLoc.Region.GetVer()),
-					zap.Bool("boundaryChanged", !bytes.Equal(loc.Location.StartKey, pdLoc.StartKey) || !bytes.Equal(loc.Location.EndKey, pdLoc.EndKey)))
-			}
-
-			// Validate if locations cover ranges
-			valid := validateLocationCoverage(ctx, kvRanges, tikvLocs)
-			logutil.Logger(ctx).Warn("Location coverage validation result",
-				zap.Bool("valid", valid))
+				// Validate if locations cover ranges
+				valid := validateLocationCoverage(ctx, kvRanges, tikvLocs)
+				logutil.Logger(ctx).Warn("Location coverage validation result",
+					zap.Bool("valid", valid))
+			})
 
 			// Re-panic with original error
 			panic(r)
@@ -867,99 +876,101 @@ func (c *RegionCache) SplitKeyRangesByBuckets(bo *Backoffer, ranges *KeyRanges) 
 		// Buckets are a performance optimization. If bucket splitting encounters inconsistent
 		// metadata (or would make no progress), fall back to region-only splitting to maximize
 		// correctness and stability.
-		tikvLocs := make([]*tikv.KeyLocation, 0, len(locs))
-		for _, l := range locs {
-			tikvLocs = append(tikvLocs, l.Location)
-		}
-		coverageValid := validateLocationCoverage(ctx, kvRanges, tikvLocs)
-		rangeIssues := rangeIssuesForTiKVKeyRanges(kvRanges)
-		// Always log fallback for production debugging. Buckets are an optimization; falling back indicates either
-		// stale bucket metadata, range/location mismatch, or other unexpected inputs.
-		cachedLoc := locs[locIdx].Location
-		cachedLocRanges := locs[locIdx].Ranges
-		badIdx, badRange, badReason := firstOutOfBoundKeyRangeInLocation(cachedLocRanges, cachedLoc.StartKey, cachedLoc.EndKey)
-		locationHasBuckets := cachedLoc.Buckets != nil && len(cachedLoc.Buckets.Keys) > 0
-		bucketKeyCount := 0
-		if cachedLoc.Buckets != nil {
-			bucketKeyCount = len(cachedLoc.Buckets.Keys)
-		}
-		locationRangeIssues := rangeIssuesForKeyRanges(cachedLocRanges)
-		fields := []zap.Field{
-			zap.String("reason", fallback.reason),
-			zap.Int("locationIndex", locIdx),
-			zap.Int("locationCount", len(locs)),
-			zap.Int("rangeCount", len(kvRanges)),
-			zap.Bool("coverageValid", coverageValid),
-			zap.Any("rangeIssues", rangeIssues),
-			zap.Int("locationRangeCount", cachedLocRanges.Len()),
-			zap.Any("locationRangeIssues", locationRangeIssues),
-			zap.Bool("locationHasBuckets", locationHasBuckets),
-			zap.Uint64("locationBucketsVer", cachedLoc.GetBucketVersion()),
-			zap.Int("locationBucketKeyCount", bucketKeyCount),
-			keyField("fallbackRangeStartKey", fallback.startKey),
-			keyField("fallbackRangeEndKey", fallback.endKey),
-			zap.Uint64("regionID", cachedLoc.Region.GetID()),
-			zap.Uint64("regionVer", cachedLoc.Region.GetVer()),
-			zap.Uint64("regionConfVer", cachedLoc.Region.GetConfVer()),
-			keyField("locationStart", cachedLoc.StartKey),
-			keyField("locationEnd", cachedLoc.EndKey),
-			zap.Int("remainingRangeCount", fallback.remainingRangeCount),
-			formatLocationCoverageSummary("locationCoverageSummary", tikvLocs, locIdx),
-		}
-		if badIdx >= 0 {
-			fields = append(fields,
-				zap.Int("outOfBoundRangeIndex", badIdx),
-				zap.String("outOfBoundReason", badReason),
-				keyField("outOfBoundRangeStartKey", badRange.StartKey),
-				keyField("outOfBoundRangeEndKey", badRange.EndKey),
-			)
-		}
-		if len(fallback.startKey) > 0 {
-			cacheLoc := c.RegionCache.TryLocateKey(fallback.startKey)
-			if cacheLoc == nil {
+		hack.Cold(func() {
+			tikvLocs := make([]*tikv.KeyLocation, 0, len(locs))
+			for _, l := range locs {
+				tikvLocs = append(tikvLocs, l.Location)
+			}
+			coverageValid := validateLocationCoverage(ctx, kvRanges, tikvLocs)
+			rangeIssues := rangeIssuesForTiKVKeyRanges(kvRanges)
+			// Always log fallback for production debugging. Buckets are an optimization; falling back indicates either
+			// stale bucket metadata, range/location mismatch, or other unexpected inputs.
+			cachedLoc := locs[locIdx].Location
+			cachedLocRanges := locs[locIdx].Ranges
+			badIdx, badRange, badReason := firstOutOfBoundKeyRangeInLocation(cachedLocRanges, cachedLoc.StartKey, cachedLoc.EndKey)
+			locationHasBuckets := cachedLoc.Buckets != nil && len(cachedLoc.Buckets.Keys) > 0
+			bucketKeyCount := 0
+			if cachedLoc.Buckets != nil {
+				bucketKeyCount = len(cachedLoc.Buckets.Keys)
+			}
+			locationRangeIssues := rangeIssuesForKeyRanges(cachedLocRanges)
+			fields := []zap.Field{
+				zap.String("reason", fallback.reason),
+				zap.Int("locationIndex", locIdx),
+				zap.Int("locationCount", len(locs)),
+				zap.Int("rangeCount", len(kvRanges)),
+				zap.Bool("coverageValid", coverageValid),
+				zap.Any("rangeIssues", rangeIssues),
+				zap.Int("locationRangeCount", cachedLocRanges.Len()),
+				zap.Any("locationRangeIssues", locationRangeIssues),
+				zap.Bool("locationHasBuckets", locationHasBuckets),
+				zap.Uint64("locationBucketsVer", cachedLoc.GetBucketVersion()),
+				zap.Int("locationBucketKeyCount", bucketKeyCount),
+				keyField("fallbackRangeStartKey", fallback.startKey),
+				keyField("fallbackRangeEndKey", fallback.endKey),
+				zap.Uint64("regionID", cachedLoc.Region.GetID()),
+				zap.Uint64("regionVer", cachedLoc.Region.GetVer()),
+				zap.Uint64("regionConfVer", cachedLoc.Region.GetConfVer()),
+				keyField("locationStart", cachedLoc.StartKey),
+				keyField("locationEnd", cachedLoc.EndKey),
+				zap.Int("remainingRangeCount", fallback.remainingRangeCount),
+				formatLocationCoverageSummary("locationCoverageSummary", tikvLocs, locIdx),
+			}
+			if badIdx >= 0 {
 				fields = append(fields,
-					zap.Bool("cacheLocateByFallbackStartMissing", true),
-				)
-			} else {
-				fields = append(fields,
-					formatKeyLocation("cacheLocateByFallbackStart", cacheLoc),
+					zap.Int("outOfBoundRangeIndex", badIdx),
+					zap.String("outOfBoundReason", badReason),
+					keyField("outOfBoundRangeStartKey", badRange.StartKey),
+					keyField("outOfBoundRangeEndKey", badRange.EndKey),
 				)
 			}
-		}
-		// Best-effort: query PD directly for region boundary comparison.
-		pdLoc, pdErr := c.RegionCache.LocateRegionByIDFromPD(bo.TiKVBackoffer(), cachedLoc.Region.GetID())
-		if pdErr != nil {
-			fields = append(fields, zap.Error(pdErr))
-		} else {
-			fields = append(fields,
-				zap.Uint64("pdRegionVer", pdLoc.Region.GetVer()),
-				zap.Uint64("pdRegionConfVer", pdLoc.Region.GetConfVer()),
-				keyField("pdRegionStartKey", pdLoc.StartKey),
-				keyField("pdRegionEndKey", pdLoc.EndKey),
-				zap.Bool("pdEpochChanged", pdLoc.Region.GetVer() != cachedLoc.Region.GetVer() || pdLoc.Region.GetConfVer() != cachedLoc.Region.GetConfVer()),
-				zap.Bool("pdBoundaryChanged", !bytes.Equal(pdLoc.StartKey, cachedLoc.StartKey) || !bytes.Equal(pdLoc.EndKey, cachedLoc.EndKey)),
-			)
-			if pdLoc.Buckets != nil {
-				fields = append(fields,
-					zap.Uint64("pdBucketsVer", pdLoc.GetBucketVersion()),
-					zap.Int("pdBucketKeyCount", len(pdLoc.Buckets.Keys)),
-				)
-			} else {
-				fields = append(fields, zap.Bool("pdBucketsNil", true))
+			if len(fallback.startKey) > 0 {
+				cacheLoc := c.RegionCache.TryLocateKey(fallback.startKey)
+				if cacheLoc == nil {
+					fields = append(fields,
+						zap.Bool("cacheLocateByFallbackStartMissing", true),
+					)
+				} else {
+					fields = append(fields,
+						formatKeyLocation("cacheLocateByFallbackStart", cacheLoc),
+					)
+				}
 			}
-		}
-		if fallback.bucketStart != nil || fallback.bucketEnd != nil {
+			// Best-effort: query PD directly for region boundary comparison.
+			pdLoc, pdErr := c.RegionCache.LocateRegionByIDFromPD(bo.TiKVBackoffer(), cachedLoc.Region.GetID())
+			if pdErr != nil {
+				fields = append(fields, zap.Error(pdErr))
+			} else {
+				fields = append(fields,
+					zap.Uint64("pdRegionVer", pdLoc.Region.GetVer()),
+					zap.Uint64("pdRegionConfVer", pdLoc.Region.GetConfVer()),
+					keyField("pdRegionStartKey", pdLoc.StartKey),
+					keyField("pdRegionEndKey", pdLoc.EndKey),
+					zap.Bool("pdEpochChanged", pdLoc.Region.GetVer() != cachedLoc.Region.GetVer() || pdLoc.Region.GetConfVer() != cachedLoc.Region.GetConfVer()),
+					zap.Bool("pdBoundaryChanged", !bytes.Equal(pdLoc.StartKey, cachedLoc.StartKey) || !bytes.Equal(pdLoc.EndKey, cachedLoc.EndKey)),
+				)
+				if pdLoc.Buckets != nil {
+					fields = append(fields,
+						zap.Uint64("pdBucketsVer", pdLoc.GetBucketVersion()),
+						zap.Int("pdBucketKeyCount", len(pdLoc.Buckets.Keys)),
+					)
+				} else {
+					fields = append(fields, zap.Bool("pdBucketsNil", true))
+				}
+			}
+			if fallback.bucketStart != nil || fallback.bucketEnd != nil {
+				fields = append(fields,
+					keyField("fallbackBucketStartKey", fallback.bucketStart),
+					keyField("fallbackBucketEndKey", fallback.bucketEnd),
+				)
+			}
 			fields = append(fields,
-				keyField("fallbackBucketStartKey", fallback.bucketStart),
-				keyField("fallbackBucketEndKey", fallback.bucketEnd),
+				formatLocation(cachedLoc),
+				formatRanges(cachedLocRanges),
+				zap.Stack("stack"),
 			)
-		}
-		fields = append(fields,
-			formatLocation(cachedLoc),
-			formatRanges(cachedLocRanges),
-			zap.Stack("stack"),
-		)
-		logutil.Logger(ctx).Warn("SplitKeyRangesByBuckets fell back to region-only splitting", fields...)
+			logutil.Logger(ctx).Warn("SplitKeyRangesByBuckets fell back to region-only splitting", fields...)
+		})
 
 		locs, err := c.SplitKeyRangesByLocations(bo, ranges, UnspecifiedLimit, false, false)
 		if err != nil {

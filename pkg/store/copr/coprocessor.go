@@ -52,6 +52,7 @@ import (
 	util2 "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/paging"
@@ -532,11 +533,13 @@ func buildCopTasks(bo *Backoffer, ranges *KeyRanges, opt *buildCopTaskOpt) ([]*c
 	ctx := bo.GetCtx()
 	defer tracing.StartRegion(ctx, "copr.buildCopTasks").End()
 	if traceevent.IsEnabled(traceevent.KvRequest) {
-		traceevent.TraceEvent(ctx, traceevent.KvRequest, "copr.build_ranges",
-			zap.Uint64("connID", req.ConnID),
-			zap.String("connAlias", req.ConnAlias),
-			zap.Int("rangeCount", ranges.Len()),
-			formatRanges(ranges))
+		hack.Cold(func() {
+			traceevent.TraceEvent(ctx, traceevent.KvRequest, "copr.build_ranges",
+				zap.Uint64("connID", req.ConnID),
+				zap.String("connAlias", req.ConnAlias),
+				zap.Int("rangeCount", ranges.Len()),
+				formatRanges(ranges))
+		})
 	}
 	reordered := ensureMonotonicKeyRanges(ctx, ranges)
 	cmdType := tikvrpc.CmdCop
@@ -594,13 +597,15 @@ func buildCopTasks(bo *Backoffer, ranges *KeyRanges, opt *buildCopTaskOpt) ([]*c
 		}
 		coverageValid := validateLocationCoverage(ctx, kvRanges, tikvLocs)
 		if !coverageValid {
-			logutil.Logger(ctx).Error("skip-buckets SplitKeyRangesByLocations produced invalid location coverage",
-				zap.Int("locationCount", len(locs)),
-				zap.Int("rangeCount", ranges.Len()),
-				zap.Any("rangeIssues", rangeIssuesForKeyRanges(ranges)),
-				formatRanges(ranges),
-				zap.Stack("stack"),
-			)
+			hack.Cold(func() {
+				logutil.Logger(ctx).Error("skip-buckets SplitKeyRangesByLocations produced invalid location coverage",
+					zap.Int("locationCount", len(locs)),
+					zap.Int("rangeCount", ranges.Len()),
+					zap.Any("rangeIssues", rangeIssuesForKeyRanges(ranges)),
+					formatRanges(ranges),
+					zap.Stack("stack"),
+				)
+			})
 		}
 
 		for locIdx, loc := range locs {
@@ -611,46 +616,48 @@ func buildCopTasks(bo *Backoffer, ranges *KeyRanges, opt *buildCopTaskOpt) ([]*c
 			if badIdx < 0 {
 				continue
 			}
-			fields := []zap.Field{
-				zap.Int("locationIndex", locIdx),
-				zap.Int("locationCount", len(locs)),
-				zap.Int("locationRangeCount", loc.Ranges.Len()),
-				zap.Any("locationRangeIssues", rangeIssuesForKeyRanges(loc.Ranges)),
-				zap.Int("outOfBoundRangeIndex", badIdx),
-				zap.String("outOfBoundReason", badReason),
-				keyField("outOfBoundRangeStartKey", badRange.StartKey),
-				keyField("outOfBoundRangeEndKey", badRange.EndKey),
-				zap.Uint64("regionID", loc.Location.Region.GetID()),
-				zap.Uint64("regionVer", loc.Location.Region.GetVer()),
-				zap.Uint64("regionConfVer", loc.Location.Region.GetConfVer()),
-				keyField("locationStart", loc.Location.StartKey),
-				keyField("locationEnd", loc.Location.EndKey),
-			}
-			cacheLoc := cache.RegionCache.TryLocateKey(badRange.StartKey)
-			if cacheLoc == nil {
-				fields = append(fields, zap.Bool("cacheLocateByBadRangeStartMissing", true))
-			} else {
-				fields = append(fields, formatKeyLocation("cacheLocateByBadRangeStart", cacheLoc))
-			}
-			pdLoc, pdErr := cache.RegionCache.LocateRegionByIDFromPD(bo.TiKVBackoffer(), loc.Location.Region.GetID())
-			if pdErr != nil {
-				fields = append(fields, zap.Error(pdErr))
-			} else {
+			hack.Cold(func() {
+				fields := []zap.Field{
+					zap.Int("locationIndex", locIdx),
+					zap.Int("locationCount", len(locs)),
+					zap.Int("locationRangeCount", loc.Ranges.Len()),
+					zap.Any("locationRangeIssues", rangeIssuesForKeyRanges(loc.Ranges)),
+					zap.Int("outOfBoundRangeIndex", badIdx),
+					zap.String("outOfBoundReason", badReason),
+					keyField("outOfBoundRangeStartKey", badRange.StartKey),
+					keyField("outOfBoundRangeEndKey", badRange.EndKey),
+					zap.Uint64("regionID", loc.Location.Region.GetID()),
+					zap.Uint64("regionVer", loc.Location.Region.GetVer()),
+					zap.Uint64("regionConfVer", loc.Location.Region.GetConfVer()),
+					keyField("locationStart", loc.Location.StartKey),
+					keyField("locationEnd", loc.Location.EndKey),
+				}
+				cacheLoc := cache.RegionCache.TryLocateKey(badRange.StartKey)
+				if cacheLoc == nil {
+					fields = append(fields, zap.Bool("cacheLocateByBadRangeStartMissing", true))
+				} else {
+					fields = append(fields, formatKeyLocation("cacheLocateByBadRangeStart", cacheLoc))
+				}
+				pdLoc, pdErr := cache.RegionCache.LocateRegionByIDFromPD(bo.TiKVBackoffer(), loc.Location.Region.GetID())
+				if pdErr != nil {
+					fields = append(fields, zap.Error(pdErr))
+				} else {
+					fields = append(fields,
+						zap.Uint64("pdRegionVer", pdLoc.Region.GetVer()),
+						zap.Uint64("pdRegionConfVer", pdLoc.Region.GetConfVer()),
+						keyField("pdRegionStartKey", pdLoc.StartKey),
+						keyField("pdRegionEndKey", pdLoc.EndKey),
+						zap.Bool("pdEpochChanged", pdLoc.Region.GetVer() != loc.Location.Region.GetVer() || pdLoc.Region.GetConfVer() != loc.Location.Region.GetConfVer()),
+						zap.Bool("pdBoundaryChanged", !bytes.Equal(pdLoc.StartKey, loc.Location.StartKey) || !bytes.Equal(pdLoc.EndKey, loc.Location.EndKey)),
+					)
+				}
 				fields = append(fields,
-					zap.Uint64("pdRegionVer", pdLoc.Region.GetVer()),
-					zap.Uint64("pdRegionConfVer", pdLoc.Region.GetConfVer()),
-					keyField("pdRegionStartKey", pdLoc.StartKey),
-					keyField("pdRegionEndKey", pdLoc.EndKey),
-					zap.Bool("pdEpochChanged", pdLoc.Region.GetVer() != loc.Location.Region.GetVer() || pdLoc.Region.GetConfVer() != loc.Location.Region.GetConfVer()),
-					zap.Bool("pdBoundaryChanged", !bytes.Equal(pdLoc.StartKey, loc.Location.StartKey) || !bytes.Equal(pdLoc.EndKey, loc.Location.EndKey)),
+					formatLocation(loc.Location),
+					formatRanges(loc.Ranges),
+					zap.Stack("stack"),
 				)
-			}
-			fields = append(fields,
-				formatLocation(loc.Location),
-				formatRanges(loc.Ranges),
-				zap.Stack("stack"),
-			)
-			logutil.Logger(ctx).Error("skip-buckets SplitKeyRangesByLocations produced out-of-bound ranges before sending", fields...)
+				logutil.Logger(ctx).Error("skip-buckets SplitKeyRangesByLocations produced out-of-bound ranges before sending", fields...)
+			})
 		}
 	}
 	// Channel buffer is 2 for handling region split.
@@ -752,10 +759,12 @@ func buildCopTasks(bo *Backoffer, ranges *KeyRanges, opt *buildCopTaskOpt) ([]*c
 	tasks := builder.build()
 	elapsed := time.Since(start)
 	if elapsed > time.Millisecond*500 {
-		logutil.BgLogger().Warn("buildCopTasks takes too much time",
-			zap.Duration("elapsed", elapsed),
-			zap.Int("range len", rangesLen),
-			zap.Int("task len", len(tasks)))
+		hack.Cold(func() {
+			logutil.BgLogger().Warn("buildCopTasks takes too much time",
+				zap.Duration("elapsed", elapsed),
+				zap.Int("range len", rangesLen),
+				zap.Int("task len", len(tasks)))
+		})
 	}
 	if opt.elapsed != nil {
 		*opt.elapsed = *opt.elapsed + elapsed
@@ -2291,8 +2300,10 @@ func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, lockHints *req
 			// the problem isn't stale bucket metadata. We use bounded self-healing retries first,
 			// then fail when retry budget is exhausted.
 			if task.skipBuckets {
-				fields := buildExceedsBoundDiagFields(worker.req, task, rpcCtx, worker.store.GetRegionCache(), bo, otherErr, resp.pbResp.GetLatestBucketsVersion())
-				logutil.Logger(bo.GetCtx()).Error("Request range exceeds bound persists after bucket-less retry", fields...)
+				hack.Cold(func() {
+					fields := buildExceedsBoundDiagFields(worker.req, task, rpcCtx, worker.store.GetRegionCache(), bo, otherErr, resp.pbResp.GetLatestBucketsVersion())
+					logutil.Logger(bo.GetCtx()).Error("Request range exceeds bound persists after bucket-less retry", fields...)
+				})
 				if task.exceedsBoundRetry >= maxExceedsBoundRetries {
 					return nil, errors.Errorf(
 						"request range exceeds bound persists after bucket-less retry and exceeded retry budget, "+
@@ -2301,15 +2312,17 @@ func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, lockHints *req
 						task.exceedsBoundRetry, maxExceedsBoundRetries, otherErr)
 				}
 
-				logutil.Logger(bo.GetCtx()).Warn("Retrying persists-after-skipBuckets request range exceeds bound",
-					zap.Uint64("connID", worker.req.ConnID),
-					zap.String("connAlias", worker.req.ConnAlias),
-					zap.Uint64("txnStartTS", worker.req.StartTs),
-					zap.Uint64("regionID", task.region.GetID()),
-					zap.Uint64("regionVer", task.region.GetVer()),
-					zap.Uint64("regionConfVer", task.region.GetConfVer()),
-					zap.Int("retry", task.exceedsBoundRetry+1),
-					zap.Int("maxRetry", maxExceedsBoundRetries))
+				hack.Cold(func() {
+					logutil.Logger(bo.GetCtx()).Warn("Retrying persists-after-skipBuckets request range exceeds bound",
+						zap.Uint64("connID", worker.req.ConnID),
+						zap.String("connAlias", worker.req.ConnAlias),
+						zap.Uint64("txnStartTS", worker.req.StartTs),
+						zap.Uint64("regionID", task.region.GetID()),
+						zap.Uint64("regionVer", task.region.GetVer()),
+						zap.Uint64("regionConfVer", task.region.GetConfVer()),
+						zap.Int("retry", task.exceedsBoundRetry+1),
+						zap.Int("maxRetry", maxExceedsBoundRetries))
+				})
 
 				// Self-healing retry: invalidate and rebuild in skip-buckets mode.
 				worker.store.GetRegionCache().InvalidateCachedRegion(task.region)
@@ -2336,8 +2349,10 @@ func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, lockHints *req
 
 			// Important: log enough context here even if the retry succeeds, so we can
 			// still diagnose the root cause in production.
-			fields := buildExceedsBoundDiagFields(worker.req, task, rpcCtx, worker.store.GetRegionCache(), bo, otherErr, resp.pbResp.GetLatestBucketsVersion())
-			logutil.Logger(bo.GetCtx()).Warn("Request range exceeds bound - invalidating cache and retrying without buckets", fields...)
+			hack.Cold(func() {
+				fields := buildExceedsBoundDiagFields(worker.req, task, rpcCtx, worker.store.GetRegionCache(), bo, otherErr, resp.pbResp.GetLatestBucketsVersion())
+				logutil.Logger(bo.GetCtx()).Warn("Request range exceeds bound - invalidating cache and retrying without buckets", fields...)
+			})
 
 			// Invalidate the cached region to force refresh from PD
 			worker.store.GetRegionCache().InvalidateCachedRegion(task.region)
@@ -2367,26 +2382,28 @@ func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, lockHints *req
 			return worker.handleBatchRemainsOnErr(bo, lockHints, rpcCtx, remains, resp.pbResp, task)
 		}
 
-		otherErrFields := []zap.Field{
-			zap.Uint64("connID", worker.req.ConnID),
-			zap.String("connAlias", worker.req.ConnAlias),
-			zap.Uint64("txnStartTS", worker.req.StartTs),
-			zap.Uint64("regionID", task.region.GetID()),
-			zap.Uint64("regionVer", task.region.GetVer()),
-			zap.Uint64("regionConfVer", task.region.GetConfVer()),
-			zap.Uint64("bucketsVer", task.bucketsVer),
-			zap.Uint64("latestBucketsVer", resp.pbResp.GetLatestBucketsVersion()),
-			zap.Int("rangeNums", task.ranges.Len()),
-			zap.String("storeAddr", task.storeAddr),
-			zap.String("error", otherErr),
-		}
-		if task.ranges.Len() > 0 {
-			otherErrFields = append(otherErrFields,
-				keyField("firstRangeStartKey", task.ranges.At(0).StartKey),
-				keyField("lastRangeEndKey", task.ranges.At(task.ranges.Len()-1).EndKey),
-			)
-		}
-		logutil.Logger(bo.GetCtx()).Warn("other error", otherErrFields...)
+		hack.Cold(func() {
+			otherErrFields := []zap.Field{
+				zap.Uint64("connID", worker.req.ConnID),
+				zap.String("connAlias", worker.req.ConnAlias),
+				zap.Uint64("txnStartTS", worker.req.StartTs),
+				zap.Uint64("regionID", task.region.GetID()),
+				zap.Uint64("regionVer", task.region.GetVer()),
+				zap.Uint64("regionConfVer", task.region.GetConfVer()),
+				zap.Uint64("bucketsVer", task.bucketsVer),
+				zap.Uint64("latestBucketsVer", resp.pbResp.GetLatestBucketsVersion()),
+				zap.Int("rangeNums", task.ranges.Len()),
+				zap.String("storeAddr", task.storeAddr),
+				zap.String("error", otherErr),
+			}
+			if task.ranges.Len() > 0 {
+				otherErrFields = append(otherErrFields,
+					keyField("firstRangeStartKey", task.ranges.At(0).StartKey),
+					keyField("lastRangeEndKey", task.ranges.At(task.ranges.Len()-1).EndKey),
+				)
+			}
+			logutil.Logger(bo.GetCtx()).Warn("other error", otherErrFields...)
+		})
 
 		if strings.Contains(err.Error(), "write conflict") {
 			return nil, kv.ErrWriteConflict.FastGen("%s", otherErr)
