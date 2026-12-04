@@ -1947,10 +1947,8 @@ func preferMppBCJ(super base.LogicalPlan) bool {
 }
 
 func canExprsInJoinPushdown(p *logicalop.LogicalJoin, storeType kv.StoreType) bool {
-	equalExprs := make([]expression.Expression, 0, len(p.EqualConditions))
-	for _, eqCondition := range p.EqualConditions {
-		equalExprs = append(equalExprs, eqCondition)
-	}
+	equalExprs := expression.ScalarFuncs2Exprs(p.EqualConditions)
+	equalExprs = append(equalExprs, expression.ScalarFuncs2Exprs(p.NAEQConditions)...)
 	pushDownCtx := util.GetPushDownCtx(p.SCtx())
 	if !expression.CanExprsPushDown(pushDownCtx, equalExprs, storeType) {
 		return false
