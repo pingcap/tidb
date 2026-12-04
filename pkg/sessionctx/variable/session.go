@@ -1923,6 +1923,13 @@ type SessionVars struct {
 	// EnableLazyCursorFetch defines whether to enable the lazy cursor fetch.
 	EnableLazyCursorFetch bool
 
+	// EnableSelectForShare permits explicit locking reads to acquire shared row locks.
+	EnableSelectForShare bool
+
+	// RestoringPreparedStmts is true while DecodeStates replays previously prepared
+	// statements during session migration.
+	RestoringPreparedStmts bool
+
 	// SharedLockPromotion indicates whether the `select for lock` statements would be executed as the
 	// `select for update` statements which do acquire pessimsitic locks.
 	SharedLockPromotion bool
@@ -4170,11 +4177,16 @@ func (s *SessionVars) UseLowResolutionTSO() bool {
 	return !s.InRestrictedSQL && s.lowResolutionTSO && s.ConnectionID > 0
 }
 
+// UseSelectForShare reports whether this clause requests a native shared lock.
+func (s *SessionVars) UseSelectForShare(lock *ast.SelectLockInfo) bool {
+	return s.EnableSelectForShare && lock.IsForShare()
+}
+
 // PessimisticLockEligible indicates whether pessimistic lock should not be ignored for the current
 // statement execution. There are cases the `for update` clause should not take effect, like being
 // executed in an autocommit session.
-func (s *SessionVars) PessimisticLockEligible() bool {
-	if s.StmtCtx.ForShareLockEnabledByNoop {
+func (s *SessionVars) PessimisticLockEligible(lock *ast.SelectLockInfo) bool {
+	if lock.IsForShare() && s.StmtCtx.ForShareLockEnabledByNoop {
 		return false
 	}
 	// Pessimistic locks is needed for DML statements even they are executed in auto-commit mode.

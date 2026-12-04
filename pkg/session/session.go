@@ -3410,6 +3410,10 @@ func (s *session) PrepareStmt(sql string) (stmtID uint32, paramCount int, fields
 			if cached.Stmt.SchemaVersion == is.SchemaMetaVersion() {
 				newStmt, rebuildErr := s.rebuildFromPrepareCache(ctx, cached, sql)
 				if rebuildErr == nil {
+					if err = plannercore.CheckPreparedPriv(ctx, s, newStmt, is); err != nil {
+						s.rollbackOnError(ctx)
+						return
+					}
 					stmtID = s.sessionVars.GetNextPreparedStmtID()
 					if err = s.sessionVars.AddPreparedStmt(stmtID, newStmt); err != nil {
 						s.rollbackOnError(ctx)
@@ -3502,16 +3506,17 @@ func (s *session) rebuildFromPrepareCache(
 		ResolveCtx: nodeW.GetResolveContext(),
 
 		// Immutable fields – safe to share with the cached template:
-		StmtDB:              cached.Stmt.StmtDB,
-		StmtText:            cached.Stmt.StmtText,
-		VisitInfos:          cached.Stmt.VisitInfos,
-		NormalizedSQL:       cached.Stmt.NormalizedSQL,
-		SQLDigest:           cached.Stmt.SQLDigest,
-		ForUpdateRead:       cached.Stmt.ForUpdateRead,
-		SnapshotTSEvaluator: cached.Stmt.SnapshotTSEvaluator,
-		StmtCacheable:       cached.Stmt.StmtCacheable,
-		UncacheableReason:   cached.Stmt.UncacheableReason,
-		SchemaVersion:       cached.Stmt.SchemaVersion,
+		StmtDB:                cached.Stmt.StmtDB,
+		StmtText:              cached.Stmt.StmtText,
+		VisitInfos:            cached.Stmt.VisitInfos,
+		ForShareLockVisitInfo: cached.Stmt.ForShareLockVisitInfo,
+		NormalizedSQL:         cached.Stmt.NormalizedSQL,
+		SQLDigest:             cached.Stmt.SQLDigest,
+		ForUpdateRead:         cached.Stmt.ForUpdateRead,
+		SnapshotTSEvaluator:   cached.Stmt.SnapshotTSEvaluator,
+		StmtCacheable:         cached.Stmt.StmtCacheable,
+		UncacheableReason:     cached.Stmt.UncacheableReason,
+		SchemaVersion:         cached.Stmt.SchemaVersion,
 
 		// Mutable containers – clone so each stmt has independent state:
 		RelateVersion: maps.Clone(cached.Stmt.RelateVersion),
@@ -6062,17 +6067,7 @@ func (s *session) CheckCanMigrateStates() error {
 
 func (s *session) DecodeStates(ctx context.Context,
 	sessionStates *sessionstates.SessionStates) error {
-	// Decode prepared statements and sql bindings.
-	for _, handler := range s.sessionStatesHandlers {
-		if err := handler.DecodeSessionStates(ctx, s, sessionStates); err != nil {
-			return err
-		}
-	}
-
-	// Decode session variables.
-	names := variable.OrderByDependency(sessionStates.SystemVars)
-	// Some variables must be set before others, e.g. tidb_enable_noop_functions should be before noop variables.
-	for _, name := range names {
+	restoreVar := func(name string) {
 		val := sessionStates.SystemVars[name]
 		// Experimental system variables may change scope, data types, or even be removed.
 		// We just ignore the errors and continue.
@@ -6080,6 +6075,37 @@ func (s *session) DecodeStates(ctx context.Context,
 			logutil.Logger(ctx).Warn("set session variable during decoding session states error",
 				zap.String("name", name), zap.String("value", val), zap.Error(err))
 		}
+	}
+
+	// PREPARE validates shared locking syntax against the session's current mode.
+	// Preserve the existing restore order for other variables, including sql_mode.
+	names := variable.OrderByDependency(sessionStates.SystemVars)
+	remaining := names[:0]
+	for _, name := range names {
+		switch name {
+		case vardef.TiDBEnableSelectForShare, vardef.TiDBEnableSharedLockPromotion, vardef.TiDBEnableNoopFuncs:
+			restoreVar(name)
+		default:
+			remaining = append(remaining, name)
+		}
+	}
+
+	// Decode prepared statements and sql bindings. Statements prepared before
+	// FOR SHARE was later toggled off must still migrate; EXECUTE rechecks the
+	// restored session mode.
+	s.sessionVars.RestoringPreparedStmts = true
+	defer func() {
+		s.sessionVars.RestoringPreparedStmts = false
+	}()
+	for _, handler := range s.sessionStatesHandlers {
+		if err := handler.DecodeSessionStates(ctx, s, sessionStates); err != nil {
+			return err
+		}
+	}
+	s.sessionVars.RestoringPreparedStmts = false
+
+	for _, name := range remaining {
+		restoreVar(name)
 	}
 
 	// Put resource group privilege check from sessionVars to session to avoid circular dependency.

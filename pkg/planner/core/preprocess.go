@@ -574,8 +574,9 @@ func (p *preprocessor) extractSchema(in ast.Node) []ast.CIStr {
 		dbNames = append(dbNames, p.extractUpdateSchemas(node)...)
 	case *ast.SelectStmt:
 		if node.LockInfo != nil {
+			vars := p.sctx.GetSessionVars()
 			if logicalop.IsSelectForUpdateLockType(node.LockInfo.LockType) ||
-				(logicalop.IsSelectForShareLockType(node.LockInfo.LockType) && p.sctx.GetSessionVars().SharedLockPromotion) {
+				(node.LockInfo.IsForShare() && (vars.EnableSelectForShare || vars.SharedLockPromotion)) {
 				allTables := func(*ast.TableName, *resolve.TableNameW) bool { return true }
 				dbNames = append(dbNames, p.schemasForMatchingTables(node.LockInfo.Tables, allTables)...)
 				if len(dbNames) == 0 {
@@ -1490,6 +1491,9 @@ func (p *preprocessor) checkCreateViewWithSelect(stmt ast.Node) {
 			return
 		}
 		if s.LockInfo != nil && s.LockInfo.LockType != ast.SelectLockNone {
+			if p.rejectSkipLocked(s.LockInfo) {
+				return
+			}
 			s.LockInfo.LockType = ast.SelectLockNone
 			return
 		}
@@ -1765,33 +1769,41 @@ func (p *preprocessor) checkConstraintGrammar(stmt *ast.Constraint) {
 	p.err = checkIndexSpecs(stmt.Option, stmt.Keys)
 }
 
+func (p *preprocessor) rejectSkipLocked(lock *ast.SelectLockInfo) bool {
+	if lock != nil && (lock.LockType == ast.SelectLockForUpdateSkipLocked || lock.LockType == ast.SelectLockForShareSkipLocked) {
+		p.err = plannererrors.ErrNotSupportedYet.GenWithStackByArgs("SKIP LOCKED")
+		return true
+	}
+	return false
+}
+
 func (p *preprocessor) checkSelectNoopFuncs(stmt *ast.SelectStmt) {
-	noopFuncsMode := p.sctx.GetSessionVars().NoopFuncsMode
-	if noopFuncsMode == variable.OnInt {
-		// Set `ForShareLockEnabledByNoop` properly before returning.
-		// When `tidb_enable_shared_lock_promotion` is enabled, the `for share` statements would be
-		// executed as `for update` statements despite setting of noop functions.
-		if stmt.LockInfo != nil && (stmt.LockInfo.LockType == ast.SelectLockForShare ||
-			stmt.LockInfo.LockType == ast.SelectLockForShareNoWait) &&
-			!p.sctx.GetSessionVars().SharedLockPromotion {
-			p.sctx.GetSessionVars().StmtCtx.ForShareLockEnabledByNoop = true
-		}
+	if p.rejectSkipLocked(stmt.LockInfo) {
 		return
 	}
-	// When `tidb_enable_shared_lock_promotion` is enabled, the `for share` statements would be
-	// executed as `for update` statements.
-	if stmt.LockInfo != nil && (stmt.LockInfo.LockType == ast.SelectLockForShare ||
-		stmt.LockInfo.LockType == ast.SelectLockForShareNoWait) &&
-		!p.sctx.GetSessionVars().SharedLockPromotion {
-		err := expression.ErrFunctionsNoopImpl.GenWithStackByArgs("LOCK IN SHARE MODE")
-		if noopFuncsMode == variable.OffInt {
-			p.err = err
-			return
-		}
-		// NoopFuncsMode is Warn, append an error
-		p.sctx.GetSessionVars().StmtCtx.AppendWarning(err)
-		p.sctx.GetSessionVars().StmtCtx.ForShareLockEnabledByNoop = true
+	if stmt.LockInfo.IsForShare() {
+		p.err = checkForShareMode(p.sctx.GetSessionVars())
 	}
+}
+
+// Prepared statements must check the current mode again at EXECUTE.
+func checkForShareMode(vars *variable.SessionVars) error {
+	if vars.EnableSelectForShare {
+		vars.StmtCtx.HasNativeSelectForShare = true
+		return nil
+	}
+	if vars.SharedLockPromotion || vars.RestoringPreparedStmts {
+		return nil
+	}
+	if vars.NoopFuncsMode != variable.OnInt {
+		err := expression.ErrFunctionsNoopImpl.GenWithStackByArgs("LOCK IN SHARE MODE")
+		if vars.NoopFuncsMode == variable.OffInt {
+			return err
+		}
+		vars.StmtCtx.AppendWarning(err)
+	}
+	vars.StmtCtx.ForShareLockEnabledByNoop = true
+	return nil
 }
 
 func (p *preprocessor) checkGroupBy(stmt *ast.GroupByClause) {
@@ -2437,11 +2449,16 @@ func (p *preprocessor) checkLockClauseTables(stmt *ast.SelectStmt, lockCtx *lock
 			continue
 		}
 		hasResolvedLockTarget = true
+		targetName := matched.alias
+		if targetName.L == "" {
+			targetName = matched.table.Name
+		}
 
 		p.resolveCtx.AddTableName(&resolve.TableNameW{
-			TableName: ref,
-			DBInfo:    tNameW.DBInfo,
-			TableInfo: tNameW.TableInfo,
+			TableName:      ref,
+			LockTargetName: targetName,
+			DBInfo:         tNameW.DBInfo,
+			TableInfo:      tNameW.TableInfo,
 		})
 	}
 	if p.err != nil {
