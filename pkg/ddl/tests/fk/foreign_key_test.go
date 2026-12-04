@@ -917,6 +917,20 @@ func TestTruncateOrDropTableWithForeignKeyReferred(t *testing.T) {
 	tk.MustExec("drop table cycle_a, cycle_b")
 }
 
+func TestDropTableWithDuplicateForeignKeyParent(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("use test")
+	tk.MustExec("create table p (id int primary key)")
+	tk.MustExec("create table c (id int primary key, pid int, foreign key (pid) references p(id))")
+
+	tk.MustExec("drop table if exists P, p, c")
+	tk.MustGetErrCode("show create table p", errno.ErrNoSuchTable)
+	tk.MustGetErrCode("show create table c", errno.ErrNoSuchTable)
+}
+
 func TestDropIndexNeededInForeignKey(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
