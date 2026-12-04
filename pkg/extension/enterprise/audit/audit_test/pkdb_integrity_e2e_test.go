@@ -166,7 +166,8 @@ func TestAuditLogReaderFollowsTheManifest(t *testing.T) {
 	defer func() { executor.GetGlobalAuditLogPathAndType = nil }()
 
 	tk := testkit.NewTestKit(t, store)
-	require.NoError(t, privileges.InitializePrivilegeIntegrity(context.Background(), tk.Session().GetRestrictedSQLExecutor()))
+	_, err := privileges.InitializePrivilegeIntegrity(context.Background(), tk.Session().GetRestrictedSQLExecutor())
+	require.NoError(t, err)
 	tk.MustExec("flush privileges")
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
 

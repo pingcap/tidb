@@ -17,5 +17,6 @@ package smsoft
 // Build the static GmSSL library this package's cgo code links against:
 // run `go generate ./pkg/util/pkdb_smsoft/...` (or `make gmssl-build`)
 // after a fresh clone or a third_party/gmssl submodule bump. The script
-// skips the build when gmssl-libs/<goos>-<goarch>/libgmssl.a already exists.
+// reuses an existing archive only when its random-source marker matches the
+// local compiler's getentropy support. After a submodule bump, clean it first.
 //go:generate ./gmssl-build.sh
