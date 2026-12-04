@@ -148,6 +148,7 @@ func buildSimpleExpr(ctx expression.BuildContext, node ast.ExprNode, opts ...exp
 		schema:              options.InputSchema,
 		names:               options.InputNames,
 		sourceTable:         options.SourceTable,
+		validateDefaultExpr: options.DefaultExprValidation,
 		allowBuildCastArray: options.AllowCastArray,
 		deferredFunctions:   options.DeferredFunctions,
 		asScalar:            true,
@@ -394,6 +395,8 @@ type expressionRewriter struct {
 	allowBuildCastArray bool
 	// sourceTable is only used to build simple expression without all columns from a single table
 	sourceTable *model.TableInfo
+	// validateDefaultExpr avoids evaluating expression defaults during validation.
+	validateDefaultExpr bool
 
 	// preprocess is called for every ast.Node in Leave.
 	preprocess func(ast.Node) ast.Node
@@ -3717,6 +3720,13 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 	isCurrentTimestamp := hasCurrentDatetimeDefault(col)
 	var val *expression.Constant
 	switch {
+	case er.validateDefaultExpr && col.DefaultIsExpr:
+		// Only the type is needed for validation; executing NEXTVAL here
+		// would change sequence state even if the enclosing DDL rolls back.
+		val = &expression.Constant{
+			Value:   table.GetZeroValue(col),
+			RetType: col.FieldType.Clone(),
+		}
 	case isCurrentTimestamp && (col.GetType() == mysql.TypeDatetime || col.GetType() == mysql.TypeTimestamp):
 		t, err := expression.GetTimeValue(er.sctx, ast.CurrentTimestamp, col.GetType(), col.GetDecimal(), nil)
 		if err != nil {

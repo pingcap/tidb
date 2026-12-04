@@ -516,7 +516,7 @@ func validateMaskingPolicyExpression(ctx sessionctx.Context, tblInfo *model.Tabl
 			return err
 		}
 	}
-	expr, err := expression.ParseSimpleExpr(ctx.GetExprCtx(), exprStr, expression.WithTableInfo("", tblInfo), expression.WithDisableConstantFolding())
+	expr, err := expression.ParseSimpleExpr(ctx.GetExprCtx(), exprStr, expression.WithTableInfo("", tblInfo), expression.WithDefaultExprValidation())
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -839,6 +839,21 @@ func (w *worker) syncMaskingPolicyForModifiedColumn(
 			}
 			newPolicy.Expression = newExpr
 		}
+		// The reorg path has not published the new column yet. Validate its
+		// final name and public state without changing the in-progress table.
+		validationTbl := tblInfo.Clone()
+		for i, col := range validationTbl.Columns {
+			if col.ID == oldCol.ID || col.ID == newCol.ID {
+				validationCol := newCol.Clone()
+				validationCol.Offset = col.Offset
+				validationCol.State = model.StatePublic
+				validationTbl.Columns[i] = validationCol
+				break
+			}
+		}
+		if err := validateMaskingPolicyExpression(w.sess.Context, validationTbl, newCol, newPolicy.Expression); err != nil {
+			return errors.Trace(err)
+		}
 		newPolicy.UpdatedAt = time.Now().UTC()
 
 		if err := w.updateMaskingPolicyInSysTable(jobCtx, newPolicy); err != nil {
@@ -885,14 +900,17 @@ func normalizeMaskingPolicyExprColumnNames(expr string) (string, error) {
 }
 
 func (v *renameMaskingExprVisitor) Enter(in ast.Node) bool {
-	colExpr, ok := in.(*ast.ColumnNameExpr)
-	if !ok {
-		return false
+	var name *ast.ColumnName
+	switch expr := in.(type) {
+	case *ast.ColumnNameExpr:
+		name = expr.Name
+	case *ast.DefaultExpr:
+		// DefaultExpr does not visit its column name.
+		name = expr.Name
 	}
-	if colExpr.Name.Name.L != v.oldCol.L {
-		return false
+	if name != nil && name.Name.L == v.oldCol.L {
+		name.Name = v.newCol
 	}
-	colExpr.Name.Name = v.newCol
 	return false
 }
 
