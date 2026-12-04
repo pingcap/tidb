@@ -1447,11 +1447,14 @@ fn tidb_index_usage_records_a_partitioned_global_index_point_read() {
         session
             .run("EXPLAIN SELECT pk, id FROM usage_global_index USE INDEX (idx_id) WHERE id = 1"),
     );
+    // Go master (gorun-master): `Limit` over the PartitionUnion, the cap
+    // `TryAddExtraLimit` adds to EXPLAIN's statement.
     assert!(
-        select_limit_plan
-            .first()
-            .and_then(|row| row.first())
-            .is_some_and(|name| name.starts_with("PartitionUnion")),
+        select_limit_plan.first().and_then(|row| row.first()).is_some_and(|name| name.starts_with("Limit"))
+            && select_limit_plan
+                .get(1)
+                .and_then(|row| row.first())
+                .is_some_and(|name| name.contains("PartitionUnion")),
         "sql_select_limit suppresses Go's fast-plan path: {select_limit_plan:?}"
     );
     session.run("SET @@sql_select_limit = DEFAULT").unwrap();
