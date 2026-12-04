@@ -29,6 +29,7 @@ import (
 
 	"github.com/google/btree"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/metrics"
@@ -36,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -359,11 +361,8 @@ type MySQLPrivilege struct {
 	// Either portion of user or host can contain wildcards,
 	// requiring the privileges system to use a list-like
 	// structure instead of a hash.
-
 	// TiDB contains a sensible behavior difference from MySQL,
 	// which is that usernames can not contain wildcards.
-	// This means that DB-records are organized in both a
-	// slice (p.DB) and a Map (p.DBMap).
 
 	user           bTree[itemUser]
 	db             bTree[itemDB]
@@ -835,7 +834,7 @@ func (p *MySQLPrivilege) LoadGlobalPrivTable(exec sqlexec.SQLExecutor) error {
 	return nil
 }
 
-// LoadGlobalGrantsTable loads the mysql.global_priv table from database.
+// LoadGlobalGrantsTable loads the mysql.global_grants table from database.
 func (p *MySQLPrivilege) LoadGlobalGrantsTable(exec sqlexec.SQLExecutor) error {
 	if err := loadTable(exec, sqlLoadGlobalGrantsTable, p.decodeGlobalGrantsTableRow(nil)); err != nil {
 		return errors.Trace(err)
@@ -885,6 +884,10 @@ func (p *MySQLPrivilege) LoadTablesPrivTable(exec sqlexec.SQLExecutor) error {
 	if err != nil {
 		return err
 	}
+	p.tablesPriv.Ascend(func(itm itemTablesPriv) bool {
+		slices.SortFunc(itm.data, compareTablesPrivRecord)
+		return true
+	})
 	return nil
 }
 
@@ -903,6 +906,10 @@ func (p *MySQLPrivilege) LoadColumnsPrivTable(exec sqlexec.SQLExecutor) error {
 	if err := loadTable(exec, sqlLoadColumnsPrivTable, p.decodeColumnsPrivTableRow(nil)); err != nil {
 		return err
 	}
+	p.columnsPriv.Ascend(func(itm itemColumnsPriv) bool {
+		slices.SortFunc(itm.data, compareColumnsPrivRecord)
+		return true
+	})
 	p.buildColumnsPrivMap()
 	return nil
 }
@@ -946,6 +953,10 @@ func loadTable(exec sqlexec.SQLExecutor, sql string,
 	defer terror.Call(rs.Close)
 	fs := rs.Fields()
 	req := rs.NewChunk(nil)
+	forceReset := false
+	failpoint.Inject("forceResetChunkForLoadTable", func(_ failpoint.Value) {
+		forceReset = true
+	})
 	for {
 		err = rs.Next(ctx, req)
 		if err != nil {
@@ -961,7 +972,11 @@ func loadTable(exec sqlexec.SQLExecutor, sql string,
 				return errors.Trace(err)
 			}
 		}
-		req.GrowAndReset(1024)
+		if sql == sqlLoadColumnsPrivTable && forceReset {
+			req.Reset()
+		} else {
+			req.GrowAndReset(1024)
+		}
 	}
 }
 
@@ -1429,11 +1444,14 @@ func (record *tablesPrivRecord) match(user, host, db, table string) bool {
 
 func (record *columnsPrivRecord) match(user, host, db, table, col string) bool {
 	// `SELECT COUNT(*) ...` requires a column-level SELECT privilege of any column,
-	// so we add a special case "*" here
-	return record.baseRecord.match(user, host) &&
+	// which is requested with privilege.AnyColumn.
+	// user and host identify an account (or role), as matched at login, so
+	// only the column grants of exactly that account apply: e.g. 'u'@'127.0.0.1'
+	// does not get the column grants of 'u'@'%', as in MySQL.
+	return record.baseRecord.fullyMatch(user, host) &&
 		strings.EqualFold(record.DB, db) &&
 		strings.EqualFold(record.TableName, table) &&
-		(strings.EqualFold(record.ColumnName, col) || col == "*" && (record.ColumnPriv&mysql.SelectPriv > 0))
+		(strings.EqualFold(record.ColumnName, col) || col == privilege.AnyColumn && (record.ColumnPriv&mysql.SelectPriv > 0))
 }
 
 // patternMatch matches "%" the same way as ".*" in regular expression, for example,
@@ -1555,7 +1573,8 @@ func (p *MySQLPrivilege) matchTables(user, host, db, table string) *tablesPrivRe
 	return nil
 }
 
-// MatchColumns is exported only for test
+// MatchColumns returns the first columns_priv record that matches the given user, host, db, table and column.
+// `column == privilege.AnyColumn` matches any column that has SELECT privilege (see columnsPrivRecord.match).
 func (p *MySQLPrivilege) MatchColumns(user, host, db, table, column string) *columnsPrivRecord {
 	if p.ColumnsPrivMap != nil {
 		if records, exists := p.ColumnsPrivMap[user]; exists {
@@ -1633,7 +1652,7 @@ func (p *MySQLPrivilege) RequestDynamicVerification(activeRoles []*auth.RoleIden
 }
 
 // RequestVerification checks whether the user have sufficient privileges to do the operation.
-// `column == "*"` means it matches ANY column in the table.
+// `column == privilege.AnyColumn` means it matches ANY column in the table.
 func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
 	if priv == mysql.UsagePriv {
 		return true
@@ -1664,8 +1683,7 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 	}
 
 	for _, r := range roleList {
-		tableRecord := p.matchTables(r.Username, r.Hostname, db, table)
-		if tableRecord != nil {
+		if tableRecord := p.matchTables(r.Username, r.Hostname, db, table); tableRecord != nil {
 			tablePriv |= tableRecord.TablePriv
 			if column != "" {
 				columnPriv |= tableRecord.TablePriv
@@ -1716,7 +1734,9 @@ func (p *MySQLPrivilege) DBIsVisible(user, host, db string) bool {
 		for _, record := range item.data {
 			if record.baseRecord.match(user, host) &&
 				strings.EqualFold(record.DB, db) {
-				if record.TablePriv != 0 || record.ColumnPriv != 0 {
+				// ColumnPriv summarizes column grants, which apply to the
+				// exact account only.
+				if record.TablePriv != 0 || (record.ColumnPriv != 0 && record.baseRecord.fullyMatch(user, host)) {
 					return true
 				}
 			}
@@ -1725,7 +1745,10 @@ func (p *MySQLPrivilege) DBIsVisible(user, host, db string) bool {
 
 	if item, exists := p.columnsPriv.Get(itemColumnsPriv{username: user}); exists {
 		for _, record := range item.data {
-			if record.baseRecord.match(user, host) &&
+			// Column grants apply to the exact account only (see
+			// columnsPrivRecord.match), so they must not make the database
+			// visible to other accounts matching the host pattern.
+			if record.baseRecord.fullyMatch(user, host) &&
 				strings.EqualFold(record.DB, db) {
 				if record.ColumnPriv != 0 {
 					return true
@@ -1877,16 +1900,25 @@ func (p *MySQLPrivilege) showGrants(ctx sessionctx.Context, user, host string, r
 	columnPrivTable := make(map[string]privOnColumns)
 	p.columnsPriv.Ascend(func(itm itemColumnsPriv) bool {
 		for _, record := range itm.data {
-			if !collectColumnGrant(&record, user, host, columnPrivTable, sqlMode) {
-				for _, r := range allRoles {
-					collectColumnGrant(&record, r.Username, r.Hostname, columnPrivTable, sqlMode)
+			// Like table scope grants, only the grants of exactly this account
+			// are shown; matching by host pattern would also show the grants
+			// of e.g. 'u'@'%' for 'u'@'127.0.0.1'.
+			if record.User == user && record.Host == host {
+				collectColumnGrant(&record, columnPrivTable, sqlMode)
+				continue
+			}
+			// Column grants of a role are exact as well, as in
+			// RequestVerification.
+			for _, r := range allRoles {
+				if record.baseRecord.fullyMatch(r.Username, r.Hostname) {
+					collectColumnGrant(&record, columnPrivTable, sqlMode)
 				}
 			}
 		}
 		return true
 	})
 	for k, v := range columnPrivTable {
-		privCols := privOnColumnsToString(v)
+		privCols := privOnColumnsToString(v, sqlMode)
 		s := fmt.Sprintf(`GRANT %s ON %s TO %s`, privCols, k, account)
 		gs = append(gs, s)
 	}
@@ -1971,11 +2003,160 @@ func formatAccountName(user, host string, sqlMode mysql.SQLMode) string {
 	return stringutil.Escape(user, sqlMode) + "@" + stringutil.Escape(host, sqlMode)
 }
 
+func (p *MySQLPrivilege) fetchColumnPrivileges(users, hosts []string) (rows [][]types.Datum) {
+	rows = make([][]types.Datum, 0, len(users))
+	// GRANT OPTION of column privileges is recorded in mysql.tables_priv of
+	// the same table, so a column privilege is grantable only if its account
+	// has GRANT OPTION on that table.
+	type grantableTable struct {
+		user, host, db, table string
+	}
+	grantableTables := make(map[grantableTable]struct{}, 4)
+	loadedUsers := make(map[string]struct{}, 4)
+	isGrantable := func(user, host, db, table string) string {
+		key := grantableTable{user, host, strings.ToLower(db), strings.ToLower(table)}
+		if _, exists := grantableTables[key]; exists {
+			return "YES"
+		}
+		return "NO"
+	}
+
+	for i := range users {
+		userName, hostName := users[i], hosts[i]
+		columnsPrivItem, exists := p.columnsPriv.Get(itemColumnsPriv{username: userName})
+		if !exists {
+			continue
+		}
+		columnsPrivRecords := columnsPrivItem.data
+
+		if _, exists := loadedUsers[userName]; !exists {
+			loadedUsers[userName] = struct{}{}
+			if tablesPrivItem, exists := p.tablesPriv.Get(itemTablesPriv{username: userName}); exists {
+				for _, tablesPrivRecord := range tablesPrivItem.data {
+					if tablesPrivRecord.TablePriv&mysql.GrantPriv > 0 {
+						key := grantableTable{tablesPrivRecord.User, tablesPrivRecord.Host, strings.ToLower(tablesPrivRecord.DB), strings.ToLower(tablesPrivRecord.TableName)}
+						grantableTables[key] = struct{}{}
+					}
+				}
+			}
+		}
+
+		for _, columnsPrivRecord := range columnsPrivRecords {
+			if columnsPrivRecord.Host != hostName {
+				continue
+			}
+
+			for _, columnPriv := range mysql.AllColumnPrivs {
+				if columnsPrivRecord.ColumnPriv&columnPriv > 0 {
+					rows = append(rows, types.MakeDatums(
+						fmt.Sprintf("'%s'@'%s'", userName, hostName),
+						"def",
+						columnsPrivRecord.DB,
+						columnsPrivRecord.TableName,
+						columnsPrivRecord.ColumnName,
+						strings.ToUpper(columnPriv.String()),
+						isGrantable(userName, hostName, columnsPrivRecord.DB, columnsPrivRecord.TableName),
+					))
+				}
+			}
+		}
+	}
+
+	return rows
+}
+
+func (p *MySQLPrivilege) fetchTablePrivileges(users, hosts []string) (rows [][]types.Datum) {
+	rows = make([][]types.Datum, 0, len(users))
+	for i := range users {
+		userName, hostName := users[i], hosts[i]
+		tablesPrivItem, exists := p.tablesPriv.Get(itemTablesPriv{username: userName})
+		if !exists {
+			continue
+		}
+		tablesPrivRecords := tablesPrivItem.data
+
+		for _, tablesPrivRecord := range tablesPrivRecords {
+			// If a user only has column-level privilege but not table-level, there still exists a record
+			// in mysql.tables_priv, with an empty Table_priv field.
+			if tablesPrivRecord.Host != hostName || tablesPrivRecord.TablePriv == 0 {
+				continue
+			}
+			// GrantPriv only shows in IS_GRANTABLE, not in PRIVILEGE_TYPE,
+			// so we need to remove GrantPriv.
+			curTablePriv := tablesPrivRecord.TablePriv
+			isGrantable := "NO"
+			if curTablePriv&mysql.GrantPriv > 0 {
+				isGrantable = "YES"
+			}
+			curTablePriv &= ^mysql.GrantPriv
+			if curTablePriv == 0 {
+				continue
+			}
+			for _, tablePriv := range mysql.AllTablePrivs {
+				if curTablePriv&tablePriv > 0 {
+					rows = append(rows, types.MakeDatums(
+						fmt.Sprintf("'%s'@'%s'", userName, hostName),
+						"def",
+						tablesPrivRecord.DB,
+						tablesPrivRecord.TableName,
+						strings.ToUpper(tablePriv.String()),
+						isGrantable,
+					))
+				}
+			}
+		}
+	}
+
+	return rows
+}
+
+func (p *MySQLPrivilege) fetchSchemaPrivileges(users, hosts []string) (rows [][]types.Datum) {
+	rows = make([][]types.Datum, 0, len(users))
+	for i := range users {
+		userName, hostName := users[i], hosts[i]
+		dbItem, exists := p.db.Get(itemDB{username: userName})
+		if !exists {
+			continue
+		}
+		dbRecords := dbItem.data
+
+		for _, dbRecord := range dbRecords {
+			if dbRecord.Host != hostName || dbRecord.Privileges == 0 {
+				continue
+			}
+			// GrantPriv only shows in IS_GRANTABLE, not in PRIVILEGE_TYPE,
+			// so we need to remove GrantPriv.
+			curDBPriv := dbRecord.Privileges
+			isGrantable := "NO"
+			if curDBPriv&mysql.GrantPriv > 0 {
+				isGrantable = "YES"
+			}
+			curDBPriv &= ^mysql.GrantPriv
+			if curDBPriv == 0 {
+				continue
+			}
+			for _, dbPriv := range mysql.AllDBPrivs {
+				if curDBPriv&dbPriv > 0 {
+					rows = append(rows, types.MakeDatums(
+						fmt.Sprintf("'%s'@'%s'", userName, hostName),
+						"def",
+						dbRecord.DB,
+						strings.ToUpper(dbPriv.String()),
+						isGrantable,
+					))
+				}
+			}
+		}
+	}
+
+	return rows
+}
+
 type columnStr = string
-type columnStrs = []columnStr
+type columnStrs = map[columnStr]struct{}
 type privOnColumns = map[mysql.PrivilegeType]columnStrs
 
-func privOnColumnsToString(p privOnColumns) string {
+func privOnColumnsToString(p privOnColumns, sqlMode mysql.SQLMode) string {
 	var buf bytes.Buffer
 	idx := 0
 	for _, priv := range mysql.AllColumnPrivs {
@@ -1989,11 +2170,16 @@ func privOnColumnsToString(p privOnColumns) string {
 		}
 		privStr := PrivToString(priv, mysql.AllColumnPrivs, mysql.Priv2Str)
 		fmt.Fprintf(&buf, "%s(", privStr)
-		for i, col := range v {
+		columns := make([]columnStr, 0, len(v))
+		for col := range v {
+			columns = append(columns, col)
+		}
+		slices.Sort(columns)
+		for i, col := range columns {
 			if i > 0 {
 				fmt.Fprintf(&buf, ", ")
 			}
-			buf.WriteString(col)
+			buf.WriteString(stringutil.Escape(col, sqlMode))
 		}
 		buf.WriteString(")")
 		idx++
@@ -2001,25 +2187,23 @@ func privOnColumnsToString(p privOnColumns) string {
 	return buf.String()
 }
 
-func collectColumnGrant(record *columnsPrivRecord, user, host string, columnPrivTable map[string]privOnColumns, sqlMode mysql.SQLMode) bool {
-	if record.baseRecord.match(user, host) {
-		recordKey := stringutil.Escape(record.DB, sqlMode) + "." + stringutil.Escape(record.TableName, sqlMode)
+func collectColumnGrant(record *columnsPrivRecord, columnPrivTable map[string]privOnColumns, sqlMode mysql.SQLMode) {
+	recordKey := stringutil.Escape(record.DB, sqlMode) + "." + stringutil.Escape(record.TableName, sqlMode)
 
-		privColumns, ok := columnPrivTable[recordKey]
-		if !ok {
-			privColumns = make(map[mysql.PrivilegeType]columnStrs)
-		}
-
-		for _, priv := range mysql.AllColumnPrivs {
-			if priv&record.ColumnPriv > 0 {
-				old := privColumns[priv]
-				privColumns[priv] = append(old, record.ColumnName)
-				columnPrivTable[recordKey] = privColumns
-			}
-		}
-		return true
+	privColumns, ok := columnPrivTable[recordKey]
+	if !ok {
+		privColumns = make(map[mysql.PrivilegeType]columnStrs)
 	}
-	return false
+
+	for _, priv := range mysql.AllColumnPrivs {
+		if priv&record.ColumnPriv > 0 {
+			if privColumns[priv] == nil {
+				privColumns[priv] = make(map[columnStr]struct{})
+			}
+			privColumns[priv][record.ColumnName] = struct{}{}
+			columnPrivTable[recordKey] = privColumns
+		}
+	}
 }
 
 func userPrivToString(privs mysql.PrivilegeType) string {
@@ -2233,6 +2417,28 @@ func (h *Handle) UpdateAll() error {
 	h.priv.Store(priv)
 	h.fullData.Store(true)
 	return nil
+}
+
+// GetFull returns the privilege info of all users. When only the active users
+// are cached (tidb_accelerate_user_creation_update), it loads a complete
+// snapshot from kv storage without changing the cache, so that callers which
+// enumerate all accounts do not miss users that have not logged in to this
+// node.
+func (h *Handle) GetFull() (*MySQLPrivilege, error) {
+	if h.fullData.Load() {
+		return h.Get(), nil
+	}
+	priv := newMySQLPrivilege()
+	priv.globalVars = h.globalVars
+	res, err := h.sctx.Get()
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	defer h.sctx.Put(res)
+	if err = priv.LoadAll(res.(sqlexec.SQLExecutor)); err != nil {
+		return nil, errors.Trace(err)
+	}
+	return priv, nil
 }
 
 // UpdateAllActive loads all the active users' privilege info from kv storage.
