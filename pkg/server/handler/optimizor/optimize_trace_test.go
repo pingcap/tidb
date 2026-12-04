@@ -95,5 +95,7 @@ func prepareData4OptimizeTrace(t *testing.T, client *testserverclient.TestServer
 	var filename string
 	err = rows.Scan(&filename)
 	require.NoError(t, err)
+	require.NoError(t, rows.Close())
+	require.Zero(t, db.Stats().InUse, "trace query must release its SQL connection")
 	return filename
 }
