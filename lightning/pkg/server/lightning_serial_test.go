@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/lightning/pkg/checkpoints"
+	"github.com/pingcap/tidb/lightning/pkg/importinto"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
@@ -62,14 +63,18 @@ func TestRun(t *testing.T) {
 
 	path, _ := filepath.Abs(".")
 	ctx := context.Background()
-	db, mock, err := sqlmock.New()
 	logger, buffer := log.MakeTestLogger()
-	require.NoError(t, err)
 	o := &options{
 		promRegistry: lightning.promRegistry,
 		promFactory:  lightning.promFactory,
 		logger:       logger,
-		db:           db,
+	}
+	newMockDB := func() sqlmock.Sqlmock {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		o.db = db
+		return mock
 	}
 	cfgCheckpoint := config.Config{
 		Mydumper: config.MydumperRuntime{
@@ -82,9 +87,14 @@ func TestRun(t *testing.T) {
 			Driver: "invalid",
 		},
 	}
+	mock := newMockDB()
+	mock.ExpectClose()
 	err = lightning.run(ctx, &cfgCheckpoint, o)
 	require.EqualError(t, err, "unknown backend ")
+	require.NoError(t, mock.ExpectationsWereMet())
+	mock = newMockDB()
 	mock.ExpectQuery("show config").WillReturnError(errors.New("lack privilege"))
+	mock.ExpectClose()
 	cfgKeyspaceName := config.NewConfig()
 	cfgKeyspaceName.TikvImporter.Backend = config.BackendLocal
 	cfgKeyspaceName.TikvImporter.LocalWriterMemCacheSize = config.SplitRegionSize
@@ -93,13 +103,17 @@ func TestRun(t *testing.T) {
 	err = lightning.run(ctx, cfgKeyspaceName, o)
 	require.EqualError(t, err, "[Lightning:Checkpoint:ErrUnknownCheckpointDriver]unknown checkpoint driver 'invalid'")
 	require.Contains(t, buffer.String(), `"acquired keyspace name","keyspaceName":""`)
+	require.NoError(t, mock.ExpectationsWereMet())
 
 	cfgKeyspaceName.TikvImporter.KeyspaceName = "test"
+	mock = newMockDB()
+	mock.ExpectClose()
 	err = lightning.run(ctx, cfgKeyspaceName, o)
 	require.EqualError(t, err, "[Lightning:Checkpoint:ErrUnknownCheckpointDriver]unknown checkpoint driver 'invalid'")
 	require.Contains(t, buffer.String(), `"acquired keyspace name","keyspaceName":"test"`)
 	require.NoError(t, mock.ExpectationsWereMet())
 
+	newMockDB()
 	err = lightning.run(ctx, &config.Config{
 		Mydumper: config.MydumperRuntime{
 			SourceDir: ".",
@@ -112,6 +126,38 @@ func TestRun(t *testing.T) {
 		},
 	}, o)
 	require.Error(t, err)
+}
+
+func TestRunClosesDBOnCompletedCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	checkpointPath := filepath.Join(t.TempDir(), "completed.json")
+	mgr := importinto.NewFileCheckpointManager(checkpointPath)
+	require.NoError(t, mgr.Initialize(ctx))
+	require.NoError(t, mgr.MarkCompleted(ctx))
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	mock.ExpectClose()
+
+	lightning := New(config.NewGlobalConfig())
+	logger, _ := log.MakeTestLogger()
+	o := &options{
+		promRegistry: lightning.promRegistry,
+		promFactory:  lightning.promFactory,
+		logger:       logger,
+		db:           db,
+	}
+	cfg := config.NewConfig()
+	cfg.TikvImporter.Backend = config.BackendImportInto
+	cfg.Checkpoint.Enable = true
+	cfg.Checkpoint.Driver = config.CheckpointDriverFile
+	cfg.Checkpoint.DSN = checkpointPath
+
+	err = lightning.run(ctx, cfg, o)
+	require.ErrorContains(t, err, "checkpoint file belongs to a completed import")
+	require.NoError(t, mock.ExpectationsWereMet())
+	require.ErrorContains(t, db.Ping(), "database is closed")
 }
 
 func TestCheckSystemRequirement(t *testing.T) {
