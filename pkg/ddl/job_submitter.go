@@ -127,7 +127,16 @@ func mergeCreateTableJobs(jobWs []*JobWrapper) ([]*JobWrapper, error) {
 		return jobWs, nil
 	}
 	resJobWs := make([]*JobWrapper, 0, len(jobWs))
+<<<<<<< HEAD
 	mergeableJobWs := make(map[string][]*JobWrapper, len(jobWs))
+=======
+	type mergeKey struct {
+		schema              string
+		checkSchemaReadOnly bool
+		defaultWeekFormat   string
+	}
+	mergeableJobWs := make(map[mergeKey][]*JobWrapper, len(jobWs))
+>>>>>>> 3189a0ef128 (ddl: persist generated WEEK modes in metadata and job session vars (#74052))
 	for _, jobW := range jobWs {
 		// we don't merge jobs with ID pre-allocated.
 		if jobW.Type != model.ActionCreateTable || jobW.IDAllocated {
@@ -140,8 +149,19 @@ func mergeCreateTableJobs(jobWs []*JobWrapper) ([]*JobWrapper, error) {
 			resJobWs = append(resJobWs, jobW)
 			continue
 		}
+<<<<<<< HEAD
 		// CreateTables only support tables of same schema now.
 		mergeableJobWs[jobW.Job.SchemaName] = append(mergeableJobWs[jobW.Job.SchemaName], jobW)
+=======
+		// The merged job keeps the first job's SessionVars, so its captured week
+		// mode must describe every CREATE in the batch.
+		key := mergeKey{
+			schema:              jobW.SchemaName,
+			checkSchemaReadOnly: jobW.CheckSchemaReadOnly,
+			defaultWeekFormat:   jobW.SessionVars[vardef.DefaultWeekFormat],
+		}
+		mergeableJobWs[key] = append(mergeableJobWs[key], jobW)
+>>>>>>> 3189a0ef128 (ddl: persist generated WEEK modes in metadata and job session vars (#74052))
 	}
 
 	for schema, jobs := range mergeableJobWs {
