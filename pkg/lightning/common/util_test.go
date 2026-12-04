@@ -40,6 +40,18 @@ func TestDirNotExist(t *testing.T) {
 	require.False(t, common.IsDirExists("not-exists"))
 }
 
+func TestMySQLConnectParamCharset(t *testing.T) {
+	want, err := mysql.ParseDSN("/?charset=utf8mb4")
+	require.NoError(t, err)
+
+	// Drivers before v1.9 keep charset in Params; newer drivers store it
+	// separately and treat any charset entry in Params as a system variable.
+	param := common.MySQLConnectParam{Host: "127.0.0.1", Port: 4000}
+	cfg := param.ToDriverConfig()
+	require.Equal(t, want.Params["charset"], cfg.Params["charset"])
+	require.Contains(t, cfg.FormatDSN(), "charset=utf8mb4")
+}
+
 func TestConnect(t *testing.T) {
 	plainPsw := "dQAUoDiyb1ucWZk7"
 
