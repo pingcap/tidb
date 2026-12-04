@@ -1881,7 +1881,7 @@ func isAllowedPartitionColumnFlagChange(oldFlag, newFlag uint) bool {
 		return true
 	}
 	// Allow default-only change (NoDefaultValueFlag), and allow NOT NULL -> NULL.
-	allowedChangedFlags := mysql.NoDefaultValueFlag
+	allowedChangedFlags := mysql.NoDefaultValueFlag | mysql.ExplicitCollateFlag
 	if mysql.HasNotNullFlag(oldFlag) && !mysql.HasNotNullFlag(newFlag) {
 		allowedChangedFlags |= mysql.NotNullFlag
 	}
@@ -2533,9 +2533,13 @@ func ProcessColumnCharsetAndCollation(ctx *metabuild.Context, col *table.Column,
 		chs = col.FieldType.GetCharset()
 		coll = col.FieldType.GetCollate()
 	} else {
-		chs, coll, err = getCharsetAndCollateInColumnDef(specNewColumn, ctx.GetDefaultCollationForUTF8MB4())
+		var isExplicitCollate bool
+		chs, coll, isExplicitCollate, err = getCharsetAndCollateInColumnDef(specNewColumn, ctx.GetDefaultCollationForUTF8MB4())
 		if err != nil {
 			return errors.Trace(err)
+		}
+		if isExplicitCollate {
+			newCol.FieldType.AddFlag(mysql.ExplicitCollateFlag)
 		}
 		chs, coll, err = ResolveCharsetCollation([]ast.CharsetOpt{
 			{Chs: chs, Col: coll},

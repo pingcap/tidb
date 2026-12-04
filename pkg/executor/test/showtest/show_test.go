@@ -1149,3 +1149,49 @@ func TestShowLimitReturnRow(t *testing.T) {
 	rows = result.Rows()
 	require.Equal(t, rows[0][2], "idx_b")
 }
+
+func TestIssue9307(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	tk.MustExec("DROP TABLE IF EXISTS t, t1, t2")
+	tk.MustExec("create table t( a varchar(10) character set utf8 ) charset=utf8")
+	tk.MustExec("create table t1 ( a varchar(10) character set utf8 collate utf8_bin ) charset=utf8,collate=utf8_bin")
+	tk.MustExec("create table t2( a varchar(10) character set utf8 collate utf8_bin ) charset=utf8")
+	tk.MustQuery("show create table t").Check(testkit.Rows(
+		"t CREATE TABLE `t` (\n" +
+			"  `a` varchar(10) DEFAULT NULL\n" +
+			") ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_bin",
+	))
+	tk.MustQuery("show create table t1").Check(testkit.Rows(
+		"t1 CREATE TABLE `t1` (\n" +
+			"  `a` varchar(10) CHARACTER SET utf8 COLLATE utf8_bin DEFAULT NULL\n" +
+			") ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_bin",
+	))
+	tk.MustQuery("show create table t2").Check(testkit.Rows(
+		"t2 CREATE TABLE `t2` (\n" +
+			"  `a` varchar(10) CHARACTER SET utf8 COLLATE utf8_bin DEFAULT NULL\n" +
+			") ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_bin",
+	))
+
+	tk.MustExec("DROP TABLE IF EXISTS foo1, foo2")
+	tk.MustExec("CREATE TABLE foo1 (bar VARCHAR(250) COLLATE utf8mb4_bin) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
+	tk.MustQuery("show create table foo1").Check(testkit.Rows(
+		"foo1 CREATE TABLE `foo1` (\n" +
+			"  `bar` varchar(250) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL\n" +
+			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+	))
+	tk.MustExec("CREATE TABLE foo2 (bar VARCHAR(250)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
+	tk.MustQuery("show create table foo2").Check(testkit.Rows(
+		"foo2 CREATE TABLE `foo2` (\n" +
+			"  `bar` varchar(250) DEFAULT NULL\n" +
+			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+	))
+	tk.MustExec("ALTER TABLE foo2 MODIFY COLUMN bar VARCHAR(250) COLLATE utf8mb4_bin")
+	tk.MustQuery("show create table foo2").Check(testkit.Rows(
+		"foo2 CREATE TABLE `foo2` (\n" +
+			"  `bar` varchar(250) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL\n" +
+			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+	))
+}
