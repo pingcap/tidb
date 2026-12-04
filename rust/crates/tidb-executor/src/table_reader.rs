@@ -55,7 +55,26 @@ pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSqlContext {
     context.request.max_execution_time_ms = ctx.max_execution_time_ms();
     context.request.priority = crate::remote_scan::get_kv_priority(ctx.statement_priority());
     context.request.not_fill_cache = ctx.not_fill_cache();
+    // Go master 72f98c5258b: capture the latest global budget for this
+    // context; existing requests keep their budget.
+    context.request.paging.size_bytes =
+        u64::try_from(tidb_vardef::PAGING_SIZE_BYTES.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(0);
     context
+}
+
+#[cfg(test)]
+mod paging_size_bytes_tests {
+    /// Go `GetDistSQLCtx`: each DistSQL context captures the current global
+    /// `tidb_paging_size_bytes`, so a SET GLOBAL reaches existing sessions'
+    /// next statements.
+    #[test]
+    fn a_dist_sql_context_captures_the_global_paging_byte_budget() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let previous = tidb_vardef::PAGING_SIZE_BYTES.swap(4_194_304, SeqCst);
+        let context = super::dist_sql_context(&crate::StmtContext::default());
+        tidb_vardef::PAGING_SIZE_BYTES.store(previous, SeqCst);
+        assert_eq!(context.request.paging.size_bytes, 4_194_304);
+    }
 }
 
 /// The executor shapes `RequestBuilder.SetDAGRequest` reads off the DAG.

@@ -871,6 +871,20 @@ impl Session {
                 Err(_) if is_fix_control => {
                     unreachable!("the source-shaped fix-control pre-validation just succeeded");
                 }
+                // Go `optimize`: `SetSystemVarWithOldStateAsRet` refuses a
+                // GLOBAL-only variable's session overlay, and
+                // `StmtCtx.AppendWarning(err)` keeps the refusal; the hint is
+                // applied on both of the statement's passes, so the warning
+                // appears twice (Go master's sessionctx/setvar recording).
+                Err(error) if error.equal(&tidb_variable::variable_errors::ERR_GLOBAL_VARIABLE) => {
+                    for _ in 0..2 {
+                        self.append_warning(
+                            tidb_context::WarningLevel::Warning,
+                            error.code,
+                            error.message.clone(),
+                        );
+                    }
+                }
                 Err(_) => {}
             }
         }

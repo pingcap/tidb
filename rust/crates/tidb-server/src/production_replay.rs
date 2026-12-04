@@ -545,7 +545,9 @@ const TIMING_DEPENDENT_RECORDINGS: &[&str] = &[
 /// latin1 COLLATE latin1_bin`; Go master (d152e4b78d3) answers LEFT JOIN
 /// LATERAL where the recording has `Error 3809`; Go master (2bb0d68d5da)
 /// answers `SQL_CALC_FOUND_ROWS` natively where the recording has the noop
-/// refusal. An entry starting with
+/// refusal; Go master (72f98c5258b) makes `tidb_paging_size_bytes`
+/// GLOBAL-only, so neither a SET_VAR hint nor a session SET changes it. An
+/// entry starting with
 /// `[topic]` matches that topic's statement only. Exact: a statement that
 /// stops diverging leaves the list.
 const STALE_RECORDINGS: &[&str] = &[
@@ -559,6 +561,8 @@ const STALE_RECORDINGS: &[&str] = &[
     "[ddl/column_modify] show create table t;",
     "[planner/core/lateral_join] select * from t1 left join lateral (select b from t2 where t2.a = t1.a limit 1) as lat on true order by t1.a;",
     "[expression/noop_functions] SELECT SQL_CALC_FOUND_ROWS * FROM t1 LIMIT 1;",
+    "[sessionctx/setvar] select /*+ set_var(tidb_paging_size_bytes=1048576) */ @@tidb_paging_size_bytes;",
+    "[sessionctx/setvar] select @@tidb_paging_size_bytes;",
 ];
 
 /// Whether a divergence `headline` (`--- [topic] statement`) is the stale

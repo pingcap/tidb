@@ -21,7 +21,7 @@
 //! planner consumption, and session lifecycle remain external.
 
 /// Source-owned system-variable names verified as SET_VAR-hint updatable.
-pub const HINT_UPDATABLE_VARIABLES: [&str; 131] = [
+pub const HINT_UPDATABLE_VARIABLES: [&str; 130] = [
     "tidb_opt_agg_push_down",
     "tidb_opt_derive_topn",
     "tidb_opt_broadcast_cartesian_join",
@@ -97,7 +97,6 @@ pub const HINT_UPDATABLE_VARIABLES: [&str; 131] = [
     "tidb_max_chunk_size",
     "tidb_min_paging_size",
     "tidb_max_paging_size",
-    "tidb_paging_size_bytes",
     "tidb_enable_cascades_planner",
     "tidb_merge_join_concurrency",
     "tidb_index_merge_intersection_concurrency",

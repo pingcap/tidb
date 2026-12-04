@@ -660,3 +660,23 @@ fn prepare_builds_with_the_sessions_planner_variables() {
     tk.must_exec("set tidb_enable_full_outer_join=ON");
     tk.must_exec("prepare s2 from 'select * from a full outer join b on a.x=b.x'");
 }
+
+/// Go master 72f98c5258b (`sessionctx/setvar`): `tidb_paging_size_bytes` is
+/// a GLOBAL-only budget. A session SET is refused with 1229, a SET_VAR hint
+/// cannot overlay it (3637, then 1229 from each of the statement's passes),
+/// and every session reads the global value.
+#[test]
+fn tidb_paging_size_bytes_is_global_only() {
+    let mut tk = TestKit::new();
+    tk.must_exec("set global tidb_paging_size_bytes=4194304");
+    tk.must_query("select @@global.tidb_paging_size_bytes, @@tidb_paging_size_bytes")
+        .check(["4194304 4194304"]);
+    tk.must_get_err_code("set session tidb_paging_size_bytes=0", 1229);
+    tk.must_get_err_code("set @@tidb_paging_size_bytes=0", 1229);
+    tk.must_query("select /*+ set_var(tidb_paging_size_bytes=1048576) */ @@tidb_paging_size_bytes")
+        .check(["4194304"]);
+    let warnings: Vec<String> = tk.must_query("show warnings").rows().iter().map(|row| row[1].clone()).collect();
+    assert_eq!(warnings, ["3637", "1229", "1229"]);
+    tk.must_exec("set global tidb_paging_size_bytes=default");
+    tk.must_query("select @@tidb_paging_size_bytes").check(["0"]);
+}
