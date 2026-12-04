@@ -492,3 +492,36 @@ func TestSyncLoadOnObjectWhichCanNotFoundInStorage(t *testing.T) {
 	require.True(t, analyzed)
 	require.True(t, statsTbl.GetCol(tblInfo.Columns[2].ID).IsFullLoad())
 }
+
+func TestSyncLoadOnSkippedTypeColumnWithoutAnalyzedStats(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int, b longtext, primary key(a))")
+	h := dom.StatsHandle()
+	// Handle the create table event so that every column has a record in mysql.stats_histograms.
+	require.NoError(t, statstestutil.HandleNextDDLEventWithTxn(h))
+	tk.MustExec("insert into t values (1,'x'),(2,'y'),(3,'z')")
+	// longtext is in tidb_analyze_skip_column_types by default, so b is never analyzed.
+	tk.MustExec("analyze table t all columns")
+	require.NoError(t, h.InitStatsLite(context.TODO(), dom.InfoSchema()))
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	tblInfo := tbl.Meta()
+	colB := tblInfo.Columns[1].ID
+	statsTbl, ok := h.Cache().Get(tblInfo.ID)
+	require.True(t, ok)
+	require.True(t, statsTbl.ColAndIdxExistenceMap.Has(colB, false))
+	require.False(t, statsTbl.ColAndIdxExistenceMap.HasAnalyzed(colB, false))
+
+	tk.MustExec("select * from t where b = 'x'")
+	require.Eventually(t, func() bool {
+		statsTbl, ok = h.Cache().Get(tblInfo.ID)
+		require.True(t, ok)
+		return statsTbl.GetCol(colB) != nil
+	}, 5*time.Second, 100*time.Millisecond)
+	// The fake column stands for "nothing to load", so the next query must not ask for a sync load again.
+	_, loadNeeded, analyzed := statsTbl.ColumnIsLoadNeeded(colB, false)
+	require.False(t, loadNeeded)
+	require.False(t, analyzed)
+}
