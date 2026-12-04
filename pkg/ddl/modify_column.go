@@ -2265,6 +2265,12 @@ func GetModifiableColumnJob(
 	if err = processModifyColumnOptions(sctx, newCol, specNewColumn.Options, col.GeneratedExprString); err != nil {
 		return nil, errors.Trace(err)
 	}
+	if err = checkGeometryColumn(newCol.ColumnInfo); err != nil {
+		return nil, errors.Trace(err)
+	}
+	if err = checkGeometryModify(col.ColumnInfo, newCol.ColumnInfo); err != nil {
+		return nil, errors.Trace(err)
+	}
 	if is != nil {
 		_, masked, err := is.MaskingPolicyByTableColumn(context.Background(), t.Meta().ID, col.ID)
 		if err != nil {
@@ -2648,6 +2654,22 @@ func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.I
 	return nil
 }
 
+// checkGeometryModify allows MODIFY and CHANGE COLUMN on a geometry column, or to one,
+// only if the type, subtype and SRID attribute stay, so stored values are never rewritten.
+func checkGeometryModify(from, to *model.ColumnInfo) error {
+	if from.GetType() != mysql.TypeGeometry && to.GetType() != mysql.TypeGeometry {
+		return nil
+	}
+	if from.GetType() != to.GetType() {
+		return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("can't convert a column to or from a geometry type")
+	}
+	if from.FieldType.GetGeometryType() != to.FieldType.GetGeometryType() ||
+		from.HasSRID != to.HasSRID || from.SRID != to.SRID {
+		return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("a geometry column can only change its name, comment, position, nullability and default")
+	}
+	return nil
+}
+
 func isMaskedColumnTypeLengthOrPrecisionChanged(oldCol, newCol *model.ColumnInfo) bool {
 	if oldCol == nil || newCol == nil {
 		return false
@@ -2746,10 +2768,12 @@ func processModifyColumnOptions(ctx sessionctx.Context, col *table.Column, optio
 		case ast.ColumnOptionCheck:
 			return errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("can't modify with check"))
 		case ast.ColumnOptionSRID:
-			// A geometry column is rejected by checkColumnAttributes.
 			if col.GetType() != mysql.TypeGeometry {
 				return errors.Trace(dbterror.ErrWrongUsage.GenWithStackByArgs("SRID", "non-geometry column"))
 			}
+			// The last SRID wins, as in MySQL.
+			col.HasSRID = true
+			col.SRID = opt.SRID
 		// Ignore ColumnOptionAutoRandom. It will be handled later.
 		case ast.ColumnOptionAutoRandom:
 		default:
