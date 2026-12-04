@@ -1750,7 +1750,6 @@ func (p *LogicalJoin) SetPreferredJoinType() {
 func (p *LogicalJoin) updateEQCond() {
 	lChild, rChild := p.Children()[0], p.Children()[1]
 	var lKeys, rKeys []expression.Expression
-	var lNAKeys, rNAKeys []expression.Expression
 	// We need two steps here:
 	// step1: try best to extract normal EQ condition from OtherCondition to join EqualConditions.
 	for i := len(p.OtherConditions) - 1; i >= 0; i-- {
@@ -1872,6 +1871,8 @@ func (p *LogicalJoin) updateEQCond() {
 	if !canUseNAKeys || len(p.EqualConditions) != 0 || !p.SCtx().GetSessionVars().OptimizerEnableNAAJ {
 		return
 	}
+	lNAKeys := make([]expression.Expression, 0, len(p.OtherConditions))
+	rNAKeys := make([]expression.Expression, 0, len(p.OtherConditions))
 	var otherCond expression.CNFExprs
 	for _, cond := range p.OtherConditions {
 		if !expression.IsEQCondFromIn(cond) {
