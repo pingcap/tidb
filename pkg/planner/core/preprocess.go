@@ -2671,6 +2671,7 @@ func (p *preprocessor) hasAutoConvertWarning(colDef *ast.ColumnDef) bool {
 func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanContext, dbName ast.CIStr, tbl table.Table, is infoschema.InfoSchema) (retTbl table.Table, err error) {
 	skipLock := false
 	var lockedID int64
+	var provisionalIDs []int64
 
 	defer func() {
 		// if the table is not in public state, avoid running any queries on it. This verification is actually
@@ -2691,6 +2692,9 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 			sctx.GetSessionVars().StmtCtx.RelatedTableIDs[retTbl.Meta().ID] = struct{}{}
 		}
 
+		for _, id := range provisionalIDs {
+			sctx.GetSessionVars().GetRelatedTableForMDL().Delete(id)
+		}
 		if lockedID != 0 && err != nil {
 			// because `err != nil`, the `retTbl` is `nil` and the `tbl` can also be `nil` here. We use the `lockedID` instead.
 			sctx.GetSessionVars().GetRelatedTableForMDL().Delete(lockedID)
@@ -2781,12 +2785,17 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 	// Activation must recheck these accesses even with MDL: a database-level
 	// read-only job does not acquire the table's metadata lock.
 	sctx.GetSessionVars().GetRelatedTableForReadOnly().Store(tableInfo.ID, dbName)
-	if _, ok := sctx.GetSessionVars().GetRelatedTableForMDL().Load(tableInfo.ID); !ok {
-		if se, ok := is.(*infoschema.SessionExtendedInfoSchema); ok && skipLock && se.MdlTables != nil {
-			if _, ok := se.MdlTables.TableByID(tableInfo.ID); ok {
-				// Already attach.
-				return tbl, nil
-			}
+	// A physical ID can already be locked under a different name after RENAME
+	// TABLE swaps names. Only reuse a lock when this name has also been pinned.
+	attached := false
+	if se, ok := is.(*infoschema.SessionExtendedInfoSchema); ok && se.MdlTables != nil {
+		attachedTbl, ok := se.MdlTables.TableByName(ctx, dbName, tableInfo.Name)
+		attached = ok && attachedTbl.Meta().ID == tableInfo.ID
+	}
+	relatedTables := sctx.GetSessionVars().GetRelatedTableForMDL()
+	if _, locked := relatedTables.Load(tableInfo.ID); !locked || !attached {
+		if skipLock && attached {
+			return tbl, nil
 		}
 
 		// We need to write 0 to the map to block the txn.
@@ -2794,22 +2803,48 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 		// the background mdl check loop gets the mdl lock from this txn. But the domain infoSchema may be changed before writing the ver to the map.
 		// In this case, this TiDB wrongly gets the mdl lock.
 		if !skipLock {
-			sctx.GetSessionVars().GetRelatedTableForMDL().Store(tableInfo.ID, int64(0))
-			lockedID = tableInfo.ID
+			if _, loaded := relatedTables.LoadOrStore(tableInfo.ID, int64(0)); !loaded {
+				lockedID = tableInfo.ID
+			}
 		}
-		latestIS := sctx.GetLatestISWithoutSessExt().(infoschema.InfoSchema)
-		domainSchemaVer := latestIS.SchemaMetaVersion()
-		tbl, err = latestIS.TableByName(ctx, dbName, tableInfo.Name)
-		if err != nil {
-			return nil, err
+		var latestIS infoschema.InfoSchema
+		lookupID := tableInfo.ID
+		for {
+			if err = ctx.Err(); err != nil {
+				return nil, err
+			}
+			latestIS = sctx.GetLatestISWithoutSessExt().(infoschema.InfoSchema)
+			tbl, err = latestIS.TableByName(ctx, dbName, tableInfo.Name)
+			if err != nil {
+				return nil, err
+			}
+			if skipLock || tbl.Meta().ID == lookupID {
+				break
+			}
+			// Publishing the old ID does not block DDL on the newly resolved
+			// physical table. Publish its ID first, then re-read the schema.
+			// Keep existing locks intact; only our provisional IDs are retired.
+			if lockedID != 0 {
+				provisionalIDs = append(provisionalIDs, lockedID)
+				lockedID = 0
+			}
+			lookupID = tbl.Meta().ID
+			if _, loaded := relatedTables.LoadOrStore(lookupID, int64(0)); !loaded {
+				lockedID = lookupID
+			}
 		}
 		dbInfoLatest, _ := latestIS.SchemaByName(dbName)
 		if dbInfo.ReadOnly != dbInfoLatest.ReadOnly {
 			return nil, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbInfo.Name.L)
 		}
-		if !skipLock {
-			sctx.GetSessionVars().GetRelatedTableForMDL().Store(tbl.Meta().ID, domainSchemaVer)
+		// Another rename can resolve the name back to an ID we already
+		// published provisionally. Keep that lock instead of retiring it.
+		if i := slices.Index(provisionalIDs, tbl.Meta().ID); i >= 0 {
 			lockedID = tbl.Meta().ID
+			provisionalIDs = slices.Delete(provisionalIDs, i, i+1)
+		}
+		if lockedID != 0 {
+			relatedTables.Store(lockedID, latestIS.SchemaMetaVersion())
 		}
 		// Check the table change, if adding new public index or modify a column, we need to handle them.
 		if tbl.Meta().Revision != tableInfo.Revision && !sctx.GetSessionVars().IsPessimisticReadConsistency() {
