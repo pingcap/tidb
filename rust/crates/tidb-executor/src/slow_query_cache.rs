@@ -405,9 +405,9 @@ impl SlowQueryCacheState {
 const SLOW_QUERY_STRUCT_SIZE: i64 = 48;
 
 /// Go `getSlowQueryValueMemUsage`: one retained slow query -- the struct,
-/// the SQL bytes and the key's digest bytes.
+/// the SQL bytes and the key's digest and keyspace bytes.
 fn get_slow_query_value_mem_usage(key: &SlowQueryKey, sql: &str) -> i64 {
-    SLOW_QUERY_STRUCT_SIZE + sql.len() as i64 + key.digest.len() as i64
+    SLOW_QUERY_STRUCT_SIZE + sql.len() as i64 + key.digest.len() as i64 + key.keyspace.len() as i64
 }
 
 /// Go `slowQueryKeyOf`.

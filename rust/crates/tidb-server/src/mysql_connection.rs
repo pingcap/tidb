@@ -1204,6 +1204,19 @@ fn check_auth_plugin(
     // keys every tenant's accounts by its keyspace prefix the same way
     // (design §4.1), so a plain name routed to a keyspace logs in as that
     // keyspace's prefixed account there too.
+    if tidb_keyspace::is_multi_keyspace_mode() {
+        // A prefix names its keyspace, even if this one has an account whose
+        // own name starts like it (design §4).
+        if tidb_keyspace::keyspace_of_user(user).is_some_and(|named| named != keyspace.name()) {
+            return Err(AuthPluginRefusal::UserPrefixMismatch);
+        }
+        // A session token names an account and a host but no keyspace, so
+        // another keyspace's account of the same name could use it. Tokens
+        // stay off until they carry the keyspace (design phase 3g).
+        if client_plugin == tidb_mysql::consts::AuthTiDBSessionToken {
+            return Err(AuthPluginRefusal::AccessDenied);
+        }
+    }
     let variants = (tidb_config_deploymode::is_starter() || tidb_keyspace::is_multi_keyspace_mode())
         .then(|| keyspace.username_policy());
     check_auth_plugin_resolving(server_plugin, client_plugin, plugin_auth, variants.as_ref(), users, user, peer)
@@ -1912,16 +1925,34 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     let current_identity = std::cell::RefCell::new(session_context.identity.clone());
     let reset_session = |engine: &mut F::Session| -> Result<(), SqlQueryError> {
         let database = engine.current_database().to_owned();
-        engine.close_for_reset();
         let mut context = session_context.clone();
+        let user = current_identity.borrow().username().to_owned();
         context.identity = current_identity.borrow().clone();
-        let mut replacement = factory.open_session(context)?;
-        replacement.set_collation(handshake_collation)?;
-        replacement.auth_without_verification();
-        if !database.is_empty() {
-            replacement.select_database(&database)?;
+        // A multi-keyspace keyspace registers the session as the login did,
+        // under the identity the connection was greeted with (design §6.6).
+        let mut replacement = match &admission {
+            None => factory.open_session(context)?,
+            Some(ticket) => ticket.register(|| factory.open_session(context)).unwrap_or_else(|| {
+                let host = session_context.peer_addr.host();
+                Err(SqlQueryError::new(ER_ACCESS_DENIED_ERROR, *b"28000", access_denied_message(&user, &host, &[])))
+            })?,
+        };
+        let setup = replacement.set_collation(handshake_collation).and_then(|()| {
+            replacement.auth_without_verification();
+            if database.is_empty() {
+                Ok(())
+            } else {
+                replacement.select_database(&database)
+            }
+        });
+        if let Err(error) = setup {
+            replacement.close_for_reset();
+            return Err(error);
         }
         replacement.attach_client_conn_writer();
+        // The connection keeps its session until the new one is ready: after
+        // an error it goes on with the old one.
+        engine.close_for_reset();
         *engine = replacement;
         Ok(())
     };

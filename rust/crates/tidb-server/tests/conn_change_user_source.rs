@@ -248,12 +248,20 @@ fn a_change_of_user_stays_in_the_connections_keyspace() {
     tidb_keyspace::set_multi_keyspace_mode(true);
     let (mut wire, factory, worker) = serve_low_priv_in(
         Some(tidb_keyspace::KeyspaceContext::new("ks_a", Some(1))),
-        ["ks_a.low_priv", "ks_a.user1", "ks_b.user1"].map(|user| account(user, NATIVE, "")).to_vec(),
+        ["ks_a.low_priv", "ks_a.user1", "ks_b.user1", "ks_a.ks_b.user1"]
+            .map(|user| account(user, NATIVE, ""))
+            .to_vec(),
     );
-    write_packet(&mut wire.client, 0, &change_user_packet("ks_b.user1", &[], Some(NATIVE)));
-    let error = wire.read(1);
-    assert_eq!(error[0], 0xff, "an error packet");
-    assert_eq!(u16::from_le_bytes([error[1], error[2]]), tidb_errno::errcode::ErrUserPrefixMismatch);
+    // A session token names no keyspace, so it opens no session here.
+    for (user, plugin, code) in [
+        ("ks_b.user1", NATIVE, tidb_errno::errcode::ErrUserPrefixMismatch),
+        ("user1", "tidb_session_token", tidb_errno::errcode::ErrAccessDenied),
+    ] {
+        write_packet(&mut wire.client, 0, &change_user_packet(user, b"token", Some(plugin)));
+        let error = wire.read(1);
+        assert_eq!(error[0], 0xff, "an error packet");
+        assert_eq!(u16::from_le_bytes([error[1], error[2]]), code, "{user}");
+    }
     assert_eq!(factory.contexts.lock().unwrap().len(), 1, "the old session stays");
 
     write_packet(&mut wire.client, 0, &change_user_packet("user1", &[], Some(NATIVE)));
