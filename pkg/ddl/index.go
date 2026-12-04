@@ -4116,7 +4116,7 @@ func (w *cleanUpIndexWorker) BackfillData(_ context.Context, handleRange reorgBa
 			iter := index.GenIndexKVIter(ec, loc, idxRecord.vals, idxRecord.handle, idxRecord.rsData)
 			for iter.Valid() {
 				values := iter.PeekIndexedValues()
-				key, _, distinct, err := iter.Next(nil, nil)
+				key, distinct, err := iter.NextKey(nil)
 				if err != nil {
 					return errors.Trace(err)
 				}

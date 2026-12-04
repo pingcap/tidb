@@ -106,7 +106,7 @@ func (t *TableKVDecoder) IterRawIndexKeys(h kv.Handle, rawRow []byte, fn func([]
 		}
 		iter := index.GenIndexKVIter(ec, loc, indexValues, h, nil)
 		for iter.Valid() {
-			indexKey, _, _, err := iter.Next(indexBuffer, nil)
+			indexKey, _, err := iter.NextKey(indexBuffer)
 			if err != nil {
 				return err
 			}
