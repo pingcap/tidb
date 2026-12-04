@@ -1587,12 +1587,14 @@ func (rc *Controller) importTables(ctx context.Context) (finalErr error) {
 		m.BytesCounter.WithLabelValues(metric.StateTotalRestore).Add(float64(totalDataSizeToRestore))
 	}
 
+submitLoop:
 	for i := range allTasks {
 		wg.Add(1)
 		select {
 		case taskCh <- allTasks[i]:
 		case <-ctx.Done():
-			return ctx.Err()
+			wg.Done()
+			break submitLoop
 		}
 	}
 
