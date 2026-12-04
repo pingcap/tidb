@@ -21,6 +21,7 @@ Reports:
 
 Usage: go-port-census.py [--section N] [--limit K] [--check | --update]
 
+Section 6 counts the statement spine's copy layers, one ratcheted key each.
 --check fails when a section's count exceeds go-port-census.baseline (a
 ratchet: new duplicates fail the gate); --update records the current counts
 after duplicates are removed.
@@ -221,6 +222,51 @@ def main():
             if words[name] <= 1:
                 rows.append(f"- {crate} `{name}` (Go `{symbol}`) {rel}:{line}")
         report(4, "Claimed Go functions with no caller outside tests", rows)
+
+    # 6. The statement spine (ExecPlan E): the layers Go's one StmtCtx and one
+    # ExecuteStmt are copied through. Every E slice lowers one of these.
+    if section in (None, 6):
+        def read(rel):
+            return open(os.path.join(ROOT, rel), encoding="utf-8").read()
+
+        def block(text, header):
+            """The body of the first `header ... {` item, to its closing brace."""
+            start = text.index(header)
+            start = text.index("{", start) + 1
+            depth, i = 1, start
+            while depth:
+                depth += {"{": 1, "}": -1}.get(text[i], 0)
+                i += 1
+            return text[start:i - 1]
+
+        def fields(rel, header):
+            body = block(read(rel), header)
+            return len(re.findall(r"(?m)^    (?:pub(?:\([a-z]+\))? )?[a-z_][a-z0-9_]*: ", body))
+
+        stmt_context = "crates/tidb-sessionctx/src/stmt_context.rs"
+        stmt_ctx_build = "crates/tidb-executor/src/stmt_ctx_build.rs"
+        metrics = {
+            "stmt_context_fields": fields(stmt_context, "pub struct StmtContextData {"),
+            "stmt_context_with_setters": len(re.findall(r"\bfn with_", read(stmt_context))),
+            "statement_var_snapshot_fields": fields(stmt_ctx_build, "pub struct StatementVarSnapshot {"),
+            "stmt_ctx_session_methods": len(
+                re.findall(r"(?m)^    fn ", block(read(stmt_ctx_build), "pub trait StmtCtxSession"))
+            ),
+            "session_fields": fields("crates/tidb-session/src/lib.rs", "pub struct Session {"),
+            "statement_context_builders": len(
+                re.findall(r"\bfn statement_context\w*\(", read(stmt_ctx_build))
+            ),
+            "builder_field_copies": sum(
+                len(re.findall(r"\bbuilder\.[a-z_.]+ = ctx\.", body)) for _, _, body in all_prod
+            ),
+            "record_set_types": sum(
+                len(re.findall(r"\bpub struct \w*RecordSet\b", body)) for _, _, body in all_prod
+            ),
+        }
+        rows = [f"- {name}: {count}" for name, count in metrics.items()]
+        report(6, "Statement spine (ExecPlan E): copies of Go's StmtCtx and ExecuteStmt", rows)
+        for name, count in metrics.items():
+            counts[f"6.{name}"] = count
 
     baseline_path = os.path.join(ROOT, "scripts", "go-port-census.baseline")
     if "--update" in args:
