@@ -300,6 +300,77 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 			"  `d` datetime(3) DEFAULT NULL /* MASKING POLICY `p_guard_d` ENABLED */\n" +
 			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
 	))
+
+	for _, tc := range []struct {
+		name, alter, column, expr string
+		exhausted                 bool
+	}{
+		{"comment", "modify column c int default next value for test.s comment 'changed'", "c", "DEFAULT(`c`)", false},
+		{"rename", "rename column c to c_new", "c_new", "DEFAULT(`c_new`)", false},
+		{"change", "change column c c_new int default next value for test.s", "c_new", "DEFAULT(`c_new`)", false},
+		{"exhausted", "modify column c int default next value for test.s comment 'changed'", "c", "DEFAULT(`c`)", true},
+	} {
+		t.Run("sequence_default/"+tc.name, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create sequence s maxvalue 20 nocycle nocache")
+			tk.MustExec("create table t(c int default next value for test.s)")
+			tk.MustExec("create masking policy p on t(c) as default(c)")
+			if tc.exhausted {
+				tk.MustQuery("select setval(test.s, 20)").Check(testkit.Rows("20"))
+				require.EqualError(t, tk.QueryToErr("select nextval(test.s)"), "[table:4135]Sequence 'test.s' has run out")
+			} else {
+				tk.MustQuery("select setval(test.s, 10)").Check(testkit.Rows("10"))
+			}
+
+			tk.MustExec("alter table t " + tc.alter)
+			tk.MustQuery("select column_name, expression from mysql.tidb_masking_policy where policy_name = 'p'").
+				Check(testkit.Rows(tc.column + " " + tc.expr))
+			if tc.exhausted {
+				require.EqualError(t, tk.QueryToErr("select nextval(test.s)"), "[table:4135]Sequence 'test.s' has run out")
+			} else {
+				tk.MustQuery("select nextval(test.s)").Check(testkit.Rows("11"))
+				tk.MustExec("insert into t values (5)")
+				tk.MustQuery("select " + tc.column + " from t").Check(testkit.Rows("12"))
+			}
+		})
+	}
+
+	for _, path := range []string{"query", "prepared", "insert"} {
+		t.Run("default_runtime/"+path, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set tidb_enable_non_prepared_plan_cache = off")
+			tk.MustExec("create sequence s start with 11 nocache")
+			tk.MustExec("create table t(id int primary key, c int default next value for test.s)")
+			tk.MustExec("insert into t values (1, 5)")
+			// Trigger submitter and worker validation before reusing the
+			// submitting session for runtime expressions.
+			tk.MustExec("create masking policy p on t(c) as default(c)")
+			tk.MustExec("alter table t modify column c int default next value for test.s comment 'changed'")
+
+			switch path {
+			case "query":
+				tk.MustQuery("select default(c) from t where id = 1").Check(testkit.Rows("11"))
+			case "prepared":
+				tk.MustExec("set tidb_enable_prepared_plan_cache = on")
+				tk.MustExec("prepare defaults_stmt from 'select default(c) > 0 from t where id = ?'")
+				tk.MustExec("set @id = 1")
+				for range 2 {
+					tk.MustQuery("execute defaults_stmt using @id").Check(testkit.Rows("1"))
+				}
+				tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+				tk.MustExec("deallocate prepare defaults_stmt")
+			case "insert":
+				tk.MustExec("insert into t(id) values (2)")
+				// Read the stored value without applying the masking expression.
+				tk.MustExec("alter table t disable masking policy p")
+				tk.MustQuery("select c from t where id = 2").Check(testkit.Rows("11"))
+			}
+		})
+	}
 }
 
 func TestMaskingPolicyDatabaseScopedUniqueness(t *testing.T) {

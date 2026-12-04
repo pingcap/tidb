@@ -65,6 +65,8 @@ type BuildOptions struct {
 	AllowCastArray bool
 	// DisableFold preserves the expression tree while a caller classifies its dependencies.
 	DisableFold bool
+	// DefaultExprValidation uses typed placeholders for expression defaults.
+	DefaultExprValidation bool
 	// DeferredFunctions are evaluated in the execution context rather than at build time.
 	DeferredFunctions map[string]struct{}
 	// TargetFieldType indicates to cast the expression to the target field type if it is not nil
@@ -95,6 +97,16 @@ func WithInputSchemaAndNames(schema *Schema, names types.NameSlice, table *model
 // WithDisableConstantFolding preserves functions when building a simple expression.
 func WithDisableConstantFolding() BuildOption {
 	return func(options *BuildOptions) { options.DisableFold = true }
+}
+
+// WithDefaultExprValidation prevents DEFAULT(column) from evaluating expression
+// defaults, such as NEXTVAL, while checking column bindings and result types.
+// The resulting expression is only for validation and must not be evaluated.
+func WithDefaultExprValidation() BuildOption {
+	return func(options *BuildOptions) {
+		options.DefaultExprValidation = true
+		options.DisableFold = true
+	}
 }
 
 // WithDeferredFunctions keeps the specified functions as deferred constants.

@@ -516,7 +516,7 @@ func validateMaskingPolicyExpression(ctx sessionctx.Context, tblInfo *model.Tabl
 			return err
 		}
 	}
-	expr, err := expression.ParseSimpleExpr(ctx.GetExprCtx(), exprStr, expression.WithTableInfo("", tblInfo), expression.WithDisableConstantFolding())
+	expr, err := expression.ParseSimpleExpr(ctx.GetExprCtx(), exprStr, expression.WithTableInfo("", tblInfo), expression.WithDefaultExprValidation())
 	if err != nil {
 		return errors.Trace(err)
 	}

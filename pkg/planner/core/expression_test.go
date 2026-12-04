@@ -593,6 +593,23 @@ func TestBuildExpression(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, types.NewDatum(int64(123)), d)
 
+	// Validation must resolve DEFAULT() without evaluating expression defaults.
+	validationTbl := tbl.Clone()
+	validationTbl.Columns[0].FieldType = *types.NewFieldType(mysql.TypeLonglong)
+	validationTbl.Columns[0].DefaultValue = "nextval(`test`.`missing_sequence`)"
+	expr, err = buildExpr(t, ctx, "default(id)", expression.WithTableInfo("", validationTbl), expression.WithDefaultExprValidation())
+	require.NoError(t, err)
+	require.Equal(t, &validationTbl.Columns[0].FieldType, expr.GetType(evalCtx))
+	_, err = buildExpr(t, ctx, "default(id)", expression.WithTableInfo("", validationTbl))
+	require.Error(t, err)
+	_, err = buildExpr(t, ctx, "default(missing)", expression.WithTableInfo("", validationTbl), expression.WithDefaultExprValidation())
+	require.EqualError(t, err, "[planner:1054]Unknown column 'missing' in 'field list'")
+	expr, err = buildExpr(t, ctx, "default(b)", expression.WithTableInfo("", validationTbl), expression.WithDefaultExprValidation())
+	require.NoError(t, err)
+	defaultConst, ok := expr.(*expression.Constant)
+	require.True(t, ok)
+	require.Equal(t, types.NewDatum(int64(123)), defaultConst.Value)
+
 	// WithCastExprTo
 	expr, err = buildExpr(t, ctx, "1+2+3")
 	require.NoError(t, err)
