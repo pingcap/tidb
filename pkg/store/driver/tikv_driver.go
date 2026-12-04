@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/metaservice"
 	"github.com/pingcap/tidb/pkg/metrics"
 	metricscommon "github.com/pingcap/tidb/pkg/metrics/common"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/copr"
 	derr "github.com/pingcap/tidb/pkg/store/driver/error"
@@ -48,6 +49,7 @@ import (
 	pd "github.com/tikv/pd/client"
 	pdhttp "github.com/tikv/pd/client/http"
 	"github.com/tikv/pd/client/opt"
+	"github.com/tikv/pd/client/pkg/caller"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
@@ -126,7 +128,15 @@ func (d *TiKVDriver) setDefaultAndOptions(options ...Option) {
 
 // OpenWithOptions is used by other program that use tidb as a library, to avoid modifying GlobalConfig
 // unspecified options will be set to global config
-func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore kv.Storage, err error) {
+func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (kv.Storage, error) {
+	return d.openWithOptions(path, pd.NewClientWithAPIContext, options...)
+}
+
+func (d *TiKVDriver) openWithOptions(
+	path string,
+	newPDClient func(context.Context, pd.APIContext, caller.Component, []string, pd.SecurityOption, ...opt.ClientOption) (pd.Client, error),
+	options ...Option,
+) (resStore kv.Storage, err error) {
 	mc.Lock()
 	defer mc.Unlock()
 	d.setDefaultAndOptions(options...)
@@ -164,23 +174,11 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 		apiCtx = pd.NewAPIContextV2(keyspaceName)
 	}
 
-	var pdClientOptions []opt.ClientOption
+	pdClientOptions := d.pdClientOptions()
 	if diagnosticmode.Enabled() {
 		pdClientOptions = append(pdClientOptions, diagclient.PDClientOption())
 	}
-	pdClientOptions = append(pdClientOptions,
-		opt.WithGRPCDialOptions(
-			// keep the same with etcd, see
-			// https://github.com/etcd-io/etcd/blob/5704c6148d798ea444db26a966394406d8c10526/server/etcdserver/api/v3rpc/grpc.go#L34
-			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(math.MaxInt32)),
-			grpc.WithKeepaliveParams(keepalive.ClientParameters{
-				Time:    time.Duration(d.tikvConfig.GrpcKeepAliveTime) * time.Second,
-				Timeout: time.Duration(d.tikvConfig.GrpcKeepAliveTimeout) * time.Second,
-			}),
-		),
-		opt.WithCustomTimeoutOption(time.Duration(d.pdConfig.PDServerTimeout)*time.Second),
-		opt.WithForwardingOption(config.GetGlobalConfig().EnableForwarding))
-	pdCli, err = pd.NewClientWithAPIContext(context.Background(), apiCtx, "tidb-tikv-driver", pdAddrsInConfigPath,
+	pdCli, err = newPDClient(context.Background(), apiCtx, "tidb-tikv-driver", pdAddrsInConfigPath,
 		pd.SecurityOption{
 			CAPath:   d.security.ClusterSSLCA,
 			CertPath: d.security.ClusterSSLCert,
@@ -306,7 +304,35 @@ func newSafePointKV(
 }
 
 func (d *TiKVDriver) pdClientOptions() []opt.ClientOption {
-	opts := []opt.ClientOption{
+	tsoBatchWaitInterval := time.Duration(float64(time.Millisecond) * vardef.DefTiDBTSOClientBatchMaxWaitTime)
+	tsoRPCConcurrency := vardef.TSOClientRPCModeToConcurrency(vardef.DefTiDBTSOClientRPCMode)
+	if tsoRPCConcurrency == 0 {
+		logutil.BgLogger().Warn("invalid TiDB default for PD client TSO RPC mode; using PD client default",
+			zap.String("variable", vardef.TiDBTSOClientRPCMode),
+			zap.String("value", vardef.DefTiDBTSOClientRPCMode))
+	}
+	opts := make([]opt.ClientOption, 0, 9)
+	opts = append(opts,
+		opt.ClientOption(func(o *opt.Option) {
+			if err := o.SetMaxTSOBatchWaitInterval(tsoBatchWaitInterval); err != nil {
+				logutil.BgLogger().Warn("invalid TiDB default for PD client TSO batch wait interval; using PD client default",
+					zap.String("variable", vardef.TiDBTSOClientBatchMaxWaitTime),
+					zap.Float64("value_ms", vardef.DefTiDBTSOClientBatchMaxWaitTime),
+					zap.Error(err))
+			}
+		}),
+		opt.ClientOption(func(o *opt.Option) {
+			o.SetEnableTSOFollowerProxy(vardef.DefTiDBEnableTSOFollowerProxy)
+		}),
+		opt.WithEnableFollowerHandle(vardef.DefPDEnableFollowerHandleRegion),
+	)
+	if tsoRPCConcurrency != 0 {
+		opts = append(opts, opt.ClientOption(func(o *opt.Option) {
+			o.SetTSOClientRPCConcurrency(tsoRPCConcurrency)
+		}))
+	}
+	opts = append(opts,
+		opt.WithEnableRouterClient(vardef.DefTiDBEnableBatchQueryRegion),
 		opt.WithGRPCDialOptions(
 			// keep the same with etcd, see
 			// https://github.com/etcd-io/etcd/blob/5704c6148d798ea444db26a966394406d8c10526/server/etcdserver/api/v3rpc/grpc.go#L34
@@ -316,9 +342,9 @@ func (d *TiKVDriver) pdClientOptions() []opt.ClientOption {
 				Timeout: time.Duration(d.tikvConfig.GrpcKeepAliveTimeout) * time.Second,
 			}),
 		),
-		opt.WithCustomTimeoutOption(time.Duration(d.pdConfig.PDServerTimeout) * time.Second),
+		opt.WithCustomTimeoutOption(time.Duration(d.pdConfig.PDServerTimeout)*time.Second),
 		opt.WithForwardingOption(config.GetGlobalConfig().EnableForwarding),
-	}
+	)
 	if labels := metricscommon.GetConstLabels(); len(labels) > 0 {
 		opts = append(opts, opt.WithMetricsLabels(labels))
 	}
