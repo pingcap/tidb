@@ -1043,7 +1043,7 @@ func TestNullAwareLeftOuterSemiJoin(t *testing.T) {
 	tk.MustExec("set tidb_init_chunk_size=1, tidb_hash_join_concurrency=3")
 	tk.MustExec("create table l(id int primary key, a int, b varchar(10) collate utf8mb4_general_ci, c int)")
 	tk.MustExec("create table r(a int, b varchar(10) collate utf8mb4_general_ci, c int)")
-	tk.MustExec("insert into l values (1,1,'a',1),(2,1,'x',1),(3,2,'x',1),(4,null,'x',1),(5,2,null,1),(6,1,'a',null)")
+	tk.MustExec("insert into l values (1,1,'a',1),(2,1,'x',1),(3,2,'x',1),(4,null,'a',1),(5,2,null,1),(6,1,'a',null)")
 	single := "select a in (select a from r) from l order by id"
 	tuple := "select b, id, (a,b) in (select a,b from r where l.c < r.c) from l order by id"
 	plan := func(sql string) string {
@@ -1057,13 +1057,20 @@ func TestNullAwareLeftOuterSemiJoin(t *testing.T) {
 	tk.MustQuery(single).Check(testkit.Rows("0", "0", "0", "0", "0", "0"))
 	tk.MustExec("insert into r values (1,'A',2)")
 	tk.MustQuery(single).Check(testkit.Rows("1", "1", "0", "<nil>", "0", "1"))
+	// With only (1,'A') on the build side, (NULL,'a') is unknown and (2,NULL) is false.
+	tk.MustQuery(tuple).Check(testkit.Rows("a 1 1", "x 2 0", "x 3 0", "a 4 <nil>", "<nil> 5 0", "a 6 0"))
 	tk.MustExec("insert into r values (null,'z',3)")
 	tk.MustQuery(single).Check(testkit.Rows("1", "1", "<nil>", "<nil>", "<nil>", "1"))
 	tk.MustQuery("select a not in (select a from r) from l order by id").
 		Check(testkit.Rows("0", "0", "<nil>", "<nil>", "<nil>", "0"))
+	outerFilter := "select a in (select r.a from r where l.a > 1) from l order by id"
+	filterPlan := plan(outerFilter)
+	require.Contains(t, filterPlan, "Null-aware left outer semi join")
+	require.Contains(t, filterPlan, "left cond:")
+	tk.MustQuery(outerFilter).Check(testkit.Rows("0", "0", "<nil>", "0", "<nil>", "0"))
 	tk.MustExec("insert into r values (1,'A',2),(1,null,2),(2,'x',null)")
 	tk.MustQuery(single).Check(testkit.Rows("1", "1", "1", "<nil>", "1", "1"))
-	want := testkit.Rows("a 1 1", "x 2 <nil>", "x 3 0", "x 4 <nil>", "<nil> 5 <nil>", "a 6 0")
+	want := testkit.Rows("a 1 1", "x 2 <nil>", "x 3 0", "a 4 <nil>", "<nil> 5 <nil>", "a 6 0")
 	tk.MustQuery(tuple).Check(want)
 	ordinaryKey := "select l.b in (select r.b from r where r.a=l.a) from l order by id"
 	require.NotContains(t, plan(ordinaryKey), "Null-aware")
