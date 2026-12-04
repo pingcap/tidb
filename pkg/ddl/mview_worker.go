@@ -806,7 +806,6 @@ func (w *worker) upsertCreateMaterializedViewRefreshInfo(jobCtx *jobContext, mvi
 		return errors.Trace(err)
 	}
 	lastSuccess := time.Now().Unix()
-	jobCtx.mustRollbackTxnOnError = true
 	return errors.Trace(execCreateMaterializedViewRefreshInfoUpsert(ctx, w.sess, mviewTableInfo.ID, readTS, &lastSuccess, next, shouldUpdate))
 }
 
@@ -829,7 +828,6 @@ func (w *worker) upsertCreateMaterializedViewLogPurgeInfo(jobCtx *jobContext, ml
 	if err != nil {
 		return errors.Trace(err)
 	}
-	jobCtx.mustRollbackTxnOnError = true
 	return errors.Trace(execCreateMaterializedViewLogPurgeInfoUpsert(ctx, w.sess, mlogTableInfo.ID, next, shouldUpdate))
 }
 
@@ -874,7 +872,6 @@ func (w *worker) deleteMaterializedViewLogPurgeInfos(jobCtx *jobContext, mlogIDs
 		for i, id := range batch {
 			args[i] = id
 		}
-		jobCtx.mustRollbackTxnOnError = true
 		/* #nosec G202: only the placeholder count is dynamic; IDs are escaped by sqlescape. */
 		_, err := w.sess.Execute(ctx,
 			sqlescape.MustEscapeSQL("DELETE FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID IN ("+strings.Repeat("%?,", len(batch)-1)+"%?)", args...),
@@ -960,7 +957,6 @@ func (w *worker) deleteCreateMaterializedViewRefreshInfos(jobCtx *jobContext, mv
 		for i, id := range batch {
 			args[i] = id
 		}
-		jobCtx.mustRollbackTxnOnError = true
 		/* #nosec G202: only the placeholder count is dynamic; IDs are escaped by sqlescape. */
 		_, err := w.sess.Execute(ctx,
 			sqlescape.MustEscapeSQL("DELETE FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID IN ("+strings.Repeat("%?,", len(batch)-1)+"%?)", args...),
@@ -1007,7 +1003,6 @@ func (w *worker) deleteCreateMaterializedViewRefreshAlerts(jobCtx *jobContext, m
 			err = errors.New(val.(string))
 		})
 		if err == nil {
-			jobCtx.mustRollbackTxnOnError = true
 			/* #nosec G202: only the placeholder count is dynamic; IDs are escaped by sqlescape. */
 			_, err = w.sess.Execute(ctx,
 				sqlescape.MustEscapeSQL("DELETE FROM mysql.tidb_mview_refresh_alert WHERE MVIEW_ID IN ("+strings.Repeat("%?,", len(batch)-1)+"%?)", args...),
