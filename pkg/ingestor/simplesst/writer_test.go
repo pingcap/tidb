@@ -32,6 +32,7 @@ import (
 
 	"github.com/docker/go-units"
 	"github.com/jfcg/sorty/v2"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	tidbconfig "github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
 	dbkv "github.com/pingcap/tidb/pkg/kv"
@@ -45,6 +46,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
 	"go.uber.org/zap"
 )
 
@@ -962,6 +964,34 @@ func TestWriterMultiFileStat(t *testing.T) {
 	require.EqualValues(t, "key01", summary.Min)
 	require.EqualValues(t, "key24", summary.Max)
 
+	t.Run("async double buffer flush survives chunk ctx cancel", func(t *testing.T) {
+		oldMin := asyncFlushMinMemSizeLimit
+		t.Cleanup(func() { asyncFlushMinMemSizeLimit = oldMin })
+		asyncFlushMinMemSizeLimit = 104
+
+		asyncStore := objstore.NewMemStorage()
+		var asyncSummary *WriterSummary
+		asyncWriter := NewWriterBuilder().
+			SetPropKeysDistance(2).
+			SetMemorySizeLimit(104).
+			SetBlockSize(52). // halfLimit = 52 -> 2 KV pairs per async flush
+			SetOnCloseFunc(func(s *WriterSummary) { asyncSummary = s }).
+			Build(asyncStore, "/async", "0")
+		require.NotNil(t, asyncWriter.standby)
+
+		for _, pair := range kvs {
+			chunkCtx, cancel := context.WithCancel(ctx)
+			require.NoError(t, asyncWriter.WriteRow(chunkCtx, pair.Key, pair.Val, nil))
+			cancel()
+		}
+		require.NoError(t, asyncWriter.Close(ctx))
+		require.EqualValues(t, 9, asyncSummary.KVFileCount)
+		require.EqualValues(t, 18, asyncSummary.TotalCnt)
+		require.EqualValues(t, "key01", asyncSummary.Min)
+		require.EqualValues(t, "key24", asyncSummary.Max)
+		require.Len(t, asyncSummary.MultipleFilesStats, 3)
+	})
+
 	allDataFiles, _, err := getKVAndStatFilesByScan(ctx, memStore, "test")
 	require.NoError(t, err)
 
@@ -1076,6 +1106,14 @@ func (s *writerFirstCloseFailStorage) Create(
 	return w, nil
 }
 
+func (s *writerFirstCloseFailStorage) WriteFile(ctx context.Context, path string, data []byte) error {
+	if strings.Contains(path, statSuffix) && s.shouldFail {
+		s.shouldFail = false
+		return fmt.Errorf("first close fail")
+	}
+	return s.Storage.WriteFile(ctx, path, data)
+}
+
 type firstCloseFailWriter struct {
 	objectio.Writer
 	shouldFail *bool
@@ -1107,6 +1145,14 @@ func (s *writerFailNCloseStorage) Create(
 		return &failNCloseWriter{Writer: w, failRemaining: &s.failRemaining}, nil
 	}
 	return w, nil
+}
+
+func (s *writerFailNCloseStorage) WriteFile(ctx context.Context, path string, data []byte) error {
+	if strings.Contains(path, statSuffix) && s.failRemaining > 0 {
+		s.failRemaining--
+		return fmt.Errorf("injected close fail")
+	}
+	return s.Storage.WriteFile(ctx, path, data)
 }
 
 type failNCloseWriter struct {
@@ -1491,4 +1537,64 @@ func TestRandPartitionedPrefix(t *testing.T) {
 	require.False(t, IsValidPartition([]byte("pa111000")))
 	require.True(t, IsValidPartition([]byte("p00000000")))
 	require.True(t, IsValidPartition([]byte("p11110000")))
+}
+
+func TestWriterKeyspacePrefixEncode(t *testing.T) {
+	ctx := context.Background()
+
+	v1Codec := tikv.NewCodecV1(tikv.ModeTxn)
+	v1Writer := NewWriterBuilder().
+		SetTiKVCodec(v1Codec).
+		Build(objstore.NewMemStorage(), "/ks-v1", "0")
+	require.Nil(t, v1Writer.tikvCodec)
+	require.Empty(t, v1Writer.keyspacePrefix)
+	require.NoError(t, v1Writer.Close(ctx))
+
+	v2Codec, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 42},
+		Name:     "ks",
+	})
+	require.NoError(t, err)
+	store := objstore.NewMemStorage()
+	var summary *WriterSummary
+	w := NewWriterBuilder().
+		SetBlockSize(4096).
+		SetMemorySizeLimit(4096).
+		SetTiKVCodec(v2Codec).
+		SetOnCloseFunc(func(s *WriterSummary) { summary = s }).
+		Build(store, "/ks-v2", "0")
+	require.Nil(t, w.tikvCodec)
+	require.Equal(t, v2Codec.GetKeyspace(), w.keyspacePrefix)
+
+	rawKeys := [][]byte{[]byte("t_0003"), []byte("t_0001"), []byte("t_0002")}
+	for _, k := range rawKeys {
+		require.NoError(t, w.WriteRow(ctx, k, []byte("val"), nil))
+	}
+	require.True(t, bytes.HasPrefix(w.commonPrefix, v2Codec.GetKeyspace()))
+	require.NoError(t, w.Close(ctx))
+
+	got := readKVFile(t, store, summary.MultipleFilesStats[0].Filenames[0][0])
+	require.Equal(t, []KVPair{
+		{Key: v2Codec.EncodeKey([]byte("t_0001")), Value: []byte("val")},
+		{Key: v2Codec.EncodeKey([]byte("t_0002")), Value: []byte("val")},
+		{Key: v2Codec.EncodeKey([]byte("t_0003")), Value: []byte("val")},
+	}, got)
+
+	// Verify WriteRow does not allocate when copying API v2 keyspace prefix in place.
+	allocWriter := NewWriterBuilder().
+		SetBlockSize(64 * 1024).
+		SetMemorySizeLimit(64 * 1024).
+		SetTiKVCodec(v2Codec).
+		Build(objstore.NewMemStorage(), "/ks-alloc", "0")
+	defer allocWriter.kvBuffer.Destroy()
+	allocWriter.kvLocations = make([]condenseLocation, 0, 256)
+	key := []byte("t_00000001")
+	val := []byte("value-payload")
+	require.NoError(t, allocWriter.WriteRow(ctx, key, val, nil))
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := allocWriter.WriteRow(ctx, key, val, nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+	require.Equal(t, float64(0), allocs)
 }

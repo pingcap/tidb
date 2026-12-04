@@ -689,6 +689,25 @@ func ParseRangeInfo(info *string) (ri RangeInfo, err error) {
 	return
 }
 
+type concurrentWriterClient interface {
+	ConcurrentMultipartWriter(ctx context.Context, name string, partSize int64, concurrency int) (objectio.Writer, error)
+}
+
+type recordedWriter struct {
+	w         objectio.Writer
+	accessRec *recording.AccessStats
+}
+
+func (r *recordedWriter) Write(ctx context.Context, p []byte) (int, error) {
+	n, err := r.w.Write(ctx, p)
+	r.accessRec.RecWrite(n)
+	return n, err
+}
+
+func (r *recordedWriter) Close(ctx context.Context) error {
+	return r.w.Close(ctx)
+}
+
 // Create creates multi upload request.
 func (rs *Storage) Create(ctx context.Context, name string, option *storeapi.WriterOption) (objectio.Writer, error) {
 	var writer objectio.Writer
@@ -698,6 +717,15 @@ func (rs *Storage) Create(ctx context.Context, name string, option *storeapi.Wri
 		if err != nil {
 			return nil, err
 		}
+	} else if cwCli, ok := rs.s3Cli.(concurrentWriterClient); ok {
+		w, err := cwCli.ConcurrentMultipartWriter(ctx, name, option.PartSize, option.Concurrency)
+		if err != nil {
+			return nil, err
+		}
+		if rs.accessRec != nil {
+			return &recordedWriter{w: w, accessRec: rs.accessRec}, nil
+		}
+		return w, nil
 	} else {
 		up := rs.s3Cli.MultipartUploader(name, option.PartSize, option.Concurrency)
 		rd, wd := io.Pipe()

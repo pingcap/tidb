@@ -1525,32 +1525,35 @@ func (t *TableCommon) UseNewCollate() bool {
 	return t.encoder.UseNewCollate()
 }
 
-// canSkip reports whether a column can be omitted from the encoded row: it is
-// represented by the handle, has an absent NULL default, or is virtual generated.
-func (t *TableCommon) canSkip(col *table.Column, value *types.Datum) bool {
-	info := t.Meta()
+// RecordColumnOmission reports whether a column can always be omitted from the
+// encoded row value (e.g. represented by the handle or virtual generated), and
+// whether NULL values of that column can be omitted.
+func RecordColumnOmission(info *model.TableInfo, col *table.Column, useNewCollate bool) (alwaysOmit, omitNull bool) {
 	if col.IsPKHandleColumn(info) {
-		return true
+		return true, false
 	}
 	if col.IsCommonHandleColumn(info) {
-		useNewCollate := t.encoder.UseNewCollate()
 		pkIdx := FindPrimaryIndex(info)
 		for _, idxCol := range pkIdx.Columns {
 			if info.Columns[idxCol.Offset].ID != col.ID {
 				continue
 			}
-			canSkip := idxCol.Length == types.UnspecifiedLength
-			canSkip = canSkip && !types.NeedRestoredDataWithCollate(&col.FieldType, useNewCollate)
-			return canSkip
+			canSkip := idxCol.Length == types.UnspecifiedLength &&
+				!types.NeedRestoredDataWithCollate(&col.FieldType, useNewCollate)
+			return canSkip, false
 		}
 	}
-	if col.GetDefaultValue() == nil && value.IsNull() && col.GetOriginDefaultValue() == nil {
-		return true
-	}
 	if col.IsVirtualGenerated() {
-		return true
+		return true, false
 	}
-	return false
+	return false, col.GetDefaultValue() == nil && col.GetOriginDefaultValue() == nil
+}
+
+// canSkip reports whether a column can be omitted from the encoded row: it is
+// represented by the handle, has an absent NULL default, or is virtual generated.
+func (t *TableCommon) canSkip(col *table.Column, value *types.Datum) bool {
+	alwaysOmit, omitNull := RecordColumnOmission(t.Meta(), col, t.encoder.UseNewCollate())
+	return alwaysOmit || (omitNull && value.IsNull())
 }
 
 // FindIndexByColName returns a public table index containing only one column named `name`.
