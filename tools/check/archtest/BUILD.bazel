@@ -1,0 +1,8 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "archtest_test",
+    timeout = "short",
+    srcs = ["arch_test.go"],
+    deps = ["@com_github_stretchr_testify//require"],
+)

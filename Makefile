@@ -51,7 +51,7 @@ precheck: fmt bazel_prepare
 
 .PHONY: check
 check: ## Run comprehensive code quality checks
-check: check-bazel-prepare parser_yacc check-parallel lint tidy testSuite errdoc license bazel_check_abi
+check: check-bazel-prepare check-agent-docs parser_yacc check-parallel lint tidy testSuite errdoc license bazel_check_abi
 
 .PHONY: fmt
 fmt: ## Format Go code using gofmt
@@ -74,6 +74,12 @@ check-static: tools/bin/golangci-lint
 check-file-perm:
 	@echo "check file permission"
 	./tools/check/check-file-perm.sh
+
+.PHONY: check-agent-docs
+check-agent-docs:
+	@echo "check agent docs & architecture invariants"
+	./tools/check/check-agent-docs.sh
+	$(GO) test -count=1 ./tools/check/archtest
 
 .PHONY: gogenerate
 gogenerate:
