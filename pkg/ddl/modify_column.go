@@ -2594,7 +2594,7 @@ func checkColumnWithIndexConstraint(tbInfo *model.TableInfo, originalCol, newCol
 		if err != nil {
 			return
 		}
-		err = checkIndexPrefixLength(columns, indexInfo.Columns, indexInfo.GetColumnarIndexType())
+		err = checkIndexPrefixLength(columns, indexInfo)
 		return
 	}
 
@@ -2632,6 +2632,22 @@ func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.I
 		}
 
 		if indexType != model.ColumnarIndexTypeNA {
+			continue
+		}
+		if idxInfo.IsTiKVFullTextIndex() && ic == idxInfo.TiKVFullTextColumn() {
+			// The index tokenizes the column, so the column must stay text;
+			// the key-length rules do not apply to it. The key columns before
+			// it follow the ordinary rules below.
+			if err := checkTiKVFullTextColumn(col); err != nil {
+				return err
+			}
+			// The terms are sort keys under the collation the index was
+			// built with; under another one they would be looked up wrong.
+			if built := idxInfo.TiKVFullText.Collation; built != "" && built != col.GetCollate() {
+				return dbterror.ErrUnsupportedModifyColumn.GenWithStack(
+					"changing the collation of %s, which FULLTEXT index %s tokenizes, from %s to %s; drop the index first",
+					col.Name, idxInfo.Name, built, col.GetCollate())
+			}
 			continue
 		}
 
