@@ -447,8 +447,36 @@ fn recommend_index_restore_source_rows() {
             "recommend index set A = 1, B = 2, C = 3",
             "RECOMMEND INDEX SET A = 1, B = 2, C = 3",
         ),
+        // Go master ebf1b032a5e.
+        (
+            "recommend index return result for 'select * from t where a=1'",
+            "RECOMMEND INDEX RETURN RESULT FOR 'select * from t where a=1'",
+        ),
+        (
+            "recommend index return result for 'select * from t where a=1' with A = 1, B = 2",
+            "RECOMMEND INDEX RETURN RESULT FOR 'select * from t where a=1' WITH A = 1, B = 2",
+        ),
+        ("recommend index return result for ''", "RECOMMEND INDEX RETURN RESULT FOR ''"),
+        ("select return, result from result", "SELECT `return`,`result` FROM `result`"),
     ] {
         assert_eq!(r(sql), expected, "{sql}");
+    }
+    for sql in [
+        "recommend index return result",
+        "recommend index return result with A = 1",
+        "recommend index return for 'select * from t'",
+        "recommend index return results for 'select * from t'",
+        "recommend index `return` `result` for 'select * from t'",
+        "recommend index return result for select * from t",
+    ] {
+        assert!(parse(sql).is_err(), "{sql} must not parse");
+    }
+    // Go `IsReadOnly`: RUN and RETURN RESULT analyze without executing.
+    for sql in [
+        "recommend index run for 'select * from t where a=1'",
+        "recommend index return result for 'select * from t where a=1'",
+    ] {
+        assert!(parse(sql).unwrap().is_read_only(true), "{sql}");
     }
 }
 

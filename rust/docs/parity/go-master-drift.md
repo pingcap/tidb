@@ -24,8 +24,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-05; the 58 clean 
 - `executor/aggregate`: JSON_OBJECTAGG key length >= 65536 reports 1105 where Go reports 8129; `executor/issues`: a non-pushable expression reports 1105 where Go reports 1815.
 - `ddl/column` (DEFAULT(other column) error text), `ddl/db_partition` (LAST PARTITION on HASH: 8200), `ddl/primary_key_handle` (MODIFY to AUTO_RANDOM(4) shard-bit limit), `executor/update` (UPDATE of a sequence: 1054).
 - `planner/core/plan`: hypothetical expression indexes refused; `cast(... as varbinary(274) BINARY)` explain text.
-- `index_merge`: SHOW CREATE VIEW restores `USE_INDEX_MERGE(`t1` )` with Go's trailing space.
-- `planner/core/index_advisor`: `RECOMMEND INDEX ... RETURN RESULT` does not parse.
+- Keywords: the lexer's token maps and `INFORMATION_SCHEMA.KEYWORDS` are this branch's `misc.go` / `keywords.go` (pinned by `keyword_tables_are_this_branchs_misc_go_token_maps`). Go master adds 25 unreserved keywords (ALERT, ASYNC, AUTO, COMPARE, COMPLETE, DELTA, FAST, the seven geometry names, IMMEDIATE, MATERIALIZED, OPERATE, OUTPUT, PLACE, RESULT, RETURN, SRID, TRANSITIONS, VIEWS) that KEYWORDS does not list; the parser matches them as bare words (`is_word_at`, quoted spellings refused as Go's grammar refuses an identifier there).
 - `executor/set`: `tidb_redact_log` defaults ON (47dc1214658, below).
 
 - b82bed1eca2 / cfb54f9e87c remainder: Go's pre-Open `checkMaxExecutionTimeExceeded` (Rust's watchdog clock starts at executor build), `NormalizeStmtCancellationError` (finishStmt, recordSet.Next) and the non-batch cop request's deadline cause (Rust answers the transport's deadline text, Go `ErrMaxExecTimeExceeded`).
@@ -218,3 +217,5 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-05; the 58 clean 
 ## Held
 
 Ported or not applicable, though the audit still flags them (keep them out of the candidates on a rerun): 0386d784bc8 07b758bf938 143374f759f 1d19049f6e3 22fd1ac756e 3bd6b6d4d63 4c0e2c06244 56ee5bb2684 592082dee72 655769534b4 70970592ab0 7981253e7c3 87d45a1d703 8cde78af3c5 8d5a3a1908f a40e9d6e76f adee1920e10 ed2376acc6e 92fc143fe36 8bab3c26d76 ab4e1dcf964 59f6e85cd01 5ccce269d2b 57b5f226809 130cbb64478 66be7a615be 8c9b48508c8 b0f09ba1ea4 d3928d5c659 d880d7fabe5 032f17c27bc 1de639d2b41 c96e91d48a8 ae5be6915c7 095cb8b517b. fa2f007e452
+
+Not this port's: `index_merge`'s SHOW CREATE VIEW, where Go master restores `USE_INDEX_MERGE(`t1` )`. The hparser branch's own Go (`pkg/parser/ast/misc.go`, `TableOptimizerHint.Restore`) writes the table-to-index space only before an index list, and the Rust parser follows that Go (see `STALE_RECORDINGS`).

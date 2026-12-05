@@ -78,6 +78,10 @@ impl AdminStmt {
             | Self::ShowDdlJobQueries(_)
             | Self::ShowNextRowId(_)
             | Self::Show(_) => true,
+            Self::RecommendIndex(recommend) => matches!(
+                recommend.as_ref(),
+                crate::RecommendIndexStmt::Run { .. } | crate::RecommendIndexStmt::ReturnResult { .. }
+            ),
             _ => false,
         }
     }

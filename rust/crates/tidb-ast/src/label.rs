@@ -98,6 +98,10 @@ impl SessionStmt {
     }
 }
 
+/// Go `ast.RecommendIndexStmtLabel`: the statement label used while
+/// analyzing a RECOMMEND INDEX workload.
+pub const RECOMMEND_INDEX_STMT_LABEL: &str = "RecommendIndex";
+
 impl AdminStmt {
     fn label(&self) -> &'static str {
         match self {
@@ -117,6 +121,7 @@ impl AdminStmt {
             Self::CompareMaterializedView(_) => "CompareMaterializedView",
             Self::RefreshMaterializedView(_) => "RefreshMaterializedView",
             Self::CancelMaterializedViewJob(_) => "CancelMaterializedViewJob",
+            Self::RecommendIndex(_) => RECOMMEND_INDEX_STMT_LABEL,
             statement if statement.is_show() => "Show",
             _ => "other",
         }

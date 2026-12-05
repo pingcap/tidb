@@ -157,6 +157,21 @@ impl Parser {
                 Vec::new()
             };
             Ok(RecommendIndexStmt::Run { sql, options })
+        } else if self.is_word_at(0, "RETURN") {
+            // Go master's `"RECOMMEND" "INDEX" "RETURN" "RESULT" "FOR"
+            // stringLit RecommendIndexOptionListOpt`; RETURN and RESULT are
+            // Go master tokens.
+            self.bump();
+            self.expect_word("RESULT")?;
+            self.expect_kw("FOR")?;
+            let sql = self.parse_misc_string("recommendation SQL")?;
+            let options = if self.is_kw("WITH") {
+                self.bump();
+                self.parse_recommend_options()?
+            } else {
+                Vec::new()
+            };
+            Ok(RecommendIndexStmt::ReturnResult { sql, options })
         } else if self.is_kw("SHOW") {
             self.bump();
             if self.is_kw("OPTION") {

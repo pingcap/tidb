@@ -85,6 +85,12 @@ pub enum RecommendIndexStmt {
         sql: Option<String>,
         options: Vec<RecommendIndexOption>,
     },
+    /// Go `RecommendIndexActionReturn`: `RETURN RESULT FOR 'sql'`, whose
+    /// recommendations are answered without being persisted.
+    ReturnResult {
+        sql: String,
+        options: Vec<RecommendIndexOption>,
+    },
     ShowOption,
     Apply(i64),
     Ignore(i64),
@@ -240,6 +246,12 @@ impl RecommendIndexStmt {
                     out.push_str(&escape_string_literal(sql));
                     out.push('\'');
                 }
+                restore_recommend_options(out, " WITH ", options);
+            }
+            Self::ReturnResult { sql, options } => {
+                out.push_str(" RETURN RESULT FOR '");
+                out.push_str(&escape_string_literal(sql));
+                out.push('\'');
                 restore_recommend_options(out, " WITH ", options);
             }
             Self::ShowOption => out.push_str(" SHOW OPTION"),
@@ -510,6 +522,14 @@ impl crate::Visitable for RecommendIndexStmt {
                 }
                 let _ = sql;
                 let _ = options;
+            }
+            Self::ReturnResult { sql, options } => {
+                for value in options.iter_mut() {
+                    if !crate::Visitable::accept(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = sql;
             }
             Self::ShowOption => {}
             Self::Apply(field_0) => {

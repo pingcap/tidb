@@ -134,11 +134,32 @@ pub fn set_option(sctx: &mut impl AdvisorSession, name: &str, value: &tidb_ast::
     sctx.exec_write(&sql)
 }
 
-/// Go `AdviseIndexes` and `adviseIndexesWithOption`.
+/// Go `AdviseIndexes`: the entry point for the index advisor.
 pub fn advise_indexes<S: AdvisorSession + Optimizer>(
     sctx: &mut S,
     sqls: Vec<String>,
     user_options: &[tidb_ast::RecommendIndexOption],
+) -> Result<Vec<Recommendation>> {
+    advise_indexes_for_sqls(sctx, sqls, user_options, true)
+}
+
+/// Go `AdviseIndexesWithoutPersist`: analyzes the specified SQL statements
+/// and returns recommendations without persisting recommendations, options,
+/// or column usage.
+pub fn advise_indexes_without_persist<S: AdvisorSession + Optimizer>(
+    sctx: &mut S,
+    sqls: Vec<String>,
+    user_options: &[tidb_ast::RecommendIndexOption],
+) -> Result<Vec<Recommendation>> {
+    advise_indexes_for_sqls(sctx, sqls, user_options, false)
+}
+
+/// Go `adviseIndexesForSQLs` and `adviseIndexesWithOption`.
+fn advise_indexes_for_sqls<S: AdvisorSession + Optimizer>(
+    sctx: &mut S,
+    sqls: Vec<String>,
+    user_options: &[tidb_ast::RecommendIndexOption],
+    persist: bool,
 ) -> Result<Vec<Recommendation>> {
     let values = get_options(sctx)?;
     let option = options::fill_option(values, user_options, sqls)?;
@@ -154,7 +175,9 @@ pub fn advise_indexes<S: AdvisorSession + Optimizer>(
         algorithm::advise_indexes(&query_set, &indexable, sctx, &option)?;
 
     let results = prepare_recommendation(&indexes, &query_set, sctx)?;
-    save_recommendations(sctx, &results);
+    if persist {
+        save_recommendations(sctx, &results);
+    }
 
     if results.is_empty() {
         let describe = |keys: Vec<String>| {

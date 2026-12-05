@@ -64,6 +64,7 @@ mod expr;
 mod flush;
 mod format;
 mod label;
+pub use label::RECOMMEND_INDEX_STMT_LABEL;
 #[path = "stmt/load_data.rs"]
 mod load_data;
 #[path = "stmt/masking.rs"]
