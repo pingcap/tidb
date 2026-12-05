@@ -133,7 +133,7 @@ fn table_storage_class_follows_the_engine_attribute() {
         .unwrap();
     assert_eq!(
         table_class(&mut session),
-        r#"{"tier":"STANDARD","transitions":[{"tier":"IA","after_days":30}]}"#
+        r#"{"tier":"STANDARD","transitions":[{"tier":"IA","after_days":30,"after_seconds":0}]}"#
     );
     assert!(create_text(&mut session, "t").contains(
         r#"ENGINE=InnoDB ENGINE_ATTRIBUTE='{"storage_class": {"tier":"STANDARD", "transitions":[{"tier":"IA", "after_days":30}]}}' DEFAULT"#
