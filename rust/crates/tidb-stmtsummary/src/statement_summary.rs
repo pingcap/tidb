@@ -2347,3 +2347,88 @@ mod fast_update_tests {
         assert!(guard.cumulative.auth_users.contains("root"));
     }
 }
+
+#[cfg(test)]
+mod tls_map_id_tests {
+    use super::*;
+
+    fn make_full(schema: &str, digest: &str, start_time: DateTime<Utc>) -> StmtExecInfo {
+        let mut full = crate::statement_summary::tests::generate_any_exec_info();
+        full.schema_name = schema.to_owned();
+        full.digest = digest.to_owned();
+        full.prev_sql_digest.clear();
+        full.plan_digest = "p1".to_owned();
+        full.resource_group_name = "default".to_owned();
+        full.user = "root".to_owned();
+        full.is_internal = false;
+        full.succeed = true;
+        full.total_latency = Duration::from_micros(50);
+        full.result_rows = 1;
+        full.plan_in_cache = true;
+        full.start_time = start_time;
+        full
+    }
+
+    #[test]
+    fn tls_cache_isolates_distinct_maps() {
+        let start_time = Utc::now();
+        let exec_detail = ExecDetails::default();
+        let fast = StmtExecFastUpdate {
+            schema_name: "test",
+            digest: "d1",
+            prev_sql_digest: "",
+            plan_digest: "p1",
+            resource_group_name: "default",
+            user: "root",
+            is_internal: false,
+            succeed: true,
+            warning_count: 0,
+            affected_rows: 0,
+            total_latency: Duration::from_micros(50),
+            parse_latency: Duration::ZERO,
+            compile_latency: Duration::ZERO,
+            cop_tasks: None,
+            exec_detail: &exec_detail,
+            plan_in_cache: true,
+            plan_cache_unqualified: "",
+            plan_in_binding: false,
+            mem_max: 0,
+            mem_arbitration: 0.0,
+            disk_max: 0,
+            start_time,
+            exec_retry_count: 0,
+            exec_retry_time: Duration::ZERO,
+            result_rows: 1,
+            tikv_exec_details: None,
+            write_sql_resp_duration: Duration::ZERO,
+            cpu_usages: CpuUsages::default(),
+            ru_detail: None,
+            total_ru_v2: 0.0,
+            storage_kv: false,
+            storage_mpp: false,
+        };
+        let map1 = Box::new(StmtSummaryByDigestMap::new());
+        map1.clear();
+        map1.set_enabled(true);
+        map1.set_refresh_interval(1800);
+        map1.set_history_size(24);
+        map1.add_statement_lazy(&fast, || make_full("test", "d1", start_time));
+        map1.add_statement_lazy(&fast, || panic!("second call on map1 should hit TLS cache"));
+        assert_eq!(map1.inner.read().unwrap().summary_map.size(), 1);
+        drop(map1);
+
+        // Even if map2 reuses map1's heap address, monotonic map_id prevents a stale TLS hit.
+        let map2 = Box::new(StmtSummaryByDigestMap::new());
+        map2.clear();
+        map2.set_enabled(true);
+        map2.set_refresh_interval(1800);
+        map2.set_history_size(24);
+        let mut built = 0usize;
+        map2.add_statement_lazy(&fast, || {
+            built += 1;
+            make_full("test", "d1", start_time)
+        });
+        assert_eq!(built, 1, "new map must miss stale TLS entry from dropped map");
+        assert_eq!(map2.inner.read().unwrap().summary_map.size(), 1);
+    }
+}

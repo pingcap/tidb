@@ -2333,3 +2333,25 @@ pub fn global_priv_require_str(priv_json: &str) -> String {
         policy => policy.show_create_user_clause().into(),
     }
 }
+
+#[cfg(test)]
+mod users_version_tests {
+    use super::*;
+
+    #[test]
+    fn rename_user_bumps_users_version_and_invalidates_cached_priv_bits() {
+        let reg = PrivilegeRegistry::default();
+        assert!(reg.create_user("alice", "%", ""));
+        reg.grant("alice", "%", 0x10);
+        let (v1, bits1) = reg.account_global_priv_bits("alice", "%");
+        assert_eq!(bits1, 0x10);
+
+        assert!(reg.rename_user("alice", "%", "bob", "%"));
+        let (v2, bits_old) = reg.account_global_priv_bits("alice", "%");
+        let (v3, bits_new) = reg.account_global_priv_bits("bob", "%");
+        assert!(v2 > v1, "rename_user must bump users_version");
+        assert_eq!(v2, v3);
+        assert_eq!(bits_old, 0);
+        assert_eq!(bits_new, 0x10);
+    }
+}
