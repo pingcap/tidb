@@ -609,13 +609,12 @@ fn fetch_chunks_from_child<C: Columns + Send + Sync + 'static>(
             worker
         };
 
-        // When adding this chunk does not trigger an intermediate batch sort
-        // (and no failpoint can pause a worker), appending the chunk is O(1)
-        // bookkeeping; dispatching only batch sorts avoids waking a worker
-        // thread for small inputs while preserving full round-robin sharding
-        // across all `concurrency` workers for parallel final/spill sorts.
-        let offload = worker.batch.num_rows() + row_count >= worker.max_sorted_rows_limit
-            || cfg!(feature = "failpoints");
+        // When adding this chunk does not trigger an intermediate batch sort,
+        // appending the chunk is O(1) bookkeeping; dispatching only batch
+        // sorts avoids waking a worker thread for small inputs while
+        // preserving full round-robin sharding across all `concurrency`
+        // workers for parallel final/spill sorts.
+        let offload = worker.batch.num_rows() + row_count >= worker.max_sorted_rows_limit;
         if offload {
             let keys = Arc::clone(keys);
             let tx = completed_tx.clone();

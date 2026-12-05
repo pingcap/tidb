@@ -368,16 +368,8 @@ where
     result_rx
 }
 
-/// [`spawn_lane`] for a lane that reports through its own channel.
-static LANE_THREAD_WRAPPER: OnceLock<fn(Box<dyn FnOnce() + Send>)> = OnceLock::new();
-
-/// Registers a process-wide wrapper invoked around each persistent lane thread's
-/// lifetime (for example, `tikv_client::connection_thread::serve`).
-pub fn register_lane_thread_wrapper(wrapper: fn(Box<dyn FnOnce() + Send>)) {
-    let _ = LANE_THREAD_WRAPPER.set(wrapper);
-}
-
-/// Runs `task` on an idle lane thread named `name`, or starts a new lane thread.
+/// [`spawn_lane`] for a lane that reports through its own channel: runs
+/// `task` on an idle lane thread named `name`, or starts a new lane thread.
 pub fn spawn_lane_detached<F>(name: &'static str, task: F)
 where
     F: FnOnce() + Send + 'static,
@@ -451,14 +443,7 @@ fn try_spawn_lane_detached_with_keep_alive(
     std::thread::Builder::new()
         .name(name.to_owned())
         .stack_size(32 * 1024 * 1024)
-        .spawn(move || {
-            let body = move || run_lane_thread(name, id, keep_alive, task);
-            if let Some(wrapper) = LANE_THREAD_WRAPPER.get() {
-                wrapper(Box::new(body));
-            } else {
-                body();
-            }
-        })?;
+        .spawn(move || run_lane_thread(name, id, keep_alive, task))?;
     Ok(())
 }
 

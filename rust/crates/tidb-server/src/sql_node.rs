@@ -1240,12 +1240,6 @@ fn serve_connection_work<F: QuerySessionFactory>(
         .tls
         .as_ref()
         .and_then(|manager| manager.current());
-    static LANE_WRAPPER: std::sync::Once = std::sync::Once::new();
-    LANE_WRAPPER.call_once(|| {
-        tidb_goruntime::worker_pool::register_lane_thread_wrapper(|run| {
-            tikv_client::connection_thread::serve(run);
-        });
-    });
     if let Err(error) = serve_mysql_connection_with_runtime(
         stream,
         peer_addr,
