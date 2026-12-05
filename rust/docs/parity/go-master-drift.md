@@ -20,7 +20,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-05; the 58 clean 
 - `generated_columns`: Go keeps a Projection over Point_Get / Batch_Point_Get when the read names a virtual generated column (`SELECT a, c FROM tu WHERE c = 1`).
 - `planner/core/casetest/integration`: multi-table UPDATE over a UNION derived table keeps the union's identity Projections where Go eliminates them.
 - `planner/core/casetest/predicate_simplification`: `t1.col1 < c and t2.col1 in (...)` over a join, Rust propagates the eq to both sides where Go leaves t2's `lt` and OR list.
-- `executor/index_lookup_pushdown`: under `tidb_snapshot` the hint warning says "stale read" where Go says "historical read"; `@@last_plan_from_cache` differs there and in `planner/core/plan_cache`.
 - `collation_agg_func`, `expression/issues`: MIN/MAX over some column kinds is refused ("ordering over this datum kind").
 - `executor/aggregate`: JSON_OBJECTAGG key length >= 65536 reports 1105 where Go reports 8129; `executor/issues`: a non-pushable expression reports 1105 where Go reports 1815.
 - `ddl/column` (DEFAULT(other column) error text), `ddl/db_partition` (LAST PARTITION on HASH: 8200), `ddl/primary_key_handle` (MODIFY to AUTO_RANDOM(4) shard-bit limit), `executor/update` (UPDATE of a sequence: 1054).

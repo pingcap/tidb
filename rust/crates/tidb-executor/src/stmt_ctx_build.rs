@@ -1415,7 +1415,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // Transaction state is not part of the variable-table generation
         // that keys `StatementVarSnapshot`, so read it at every statement
         // boundary like Go reads `TxnCtx.IsStaleness`.
-        index_lookup_push_down_session.staleness |= self.txn_is_stale_read();
+        index_lookup_push_down_session.staleness |= self.txn_is_staleness();
         // Go attaches the domain to the session, not to selected AST kinds.
         // EXPLAIN and ordinary planning must see the same latest infoschema.
         let latest_index_schema = self.latest_index_schema_snapshot();
