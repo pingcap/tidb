@@ -632,9 +632,10 @@ fn disabling_the_cache_disables_retained_point_execution() {
     }
 }
 
-/// DDL between two executes is a MISS: the schema version is in Go's cache
-/// key (`NewPlanCacheKey`), which is what keeps a cached plan from reading a
-/// dropped column.
+/// DDL on the statement's table between two executes is a MISS: its
+/// revision is in Go's cache key (`NewPlanCacheKey`), which keeps a cached
+/// plan from reading a dropped column; at repeatable read an unrelated DDL
+/// is not (40c5806c3f6).
 #[test]
 fn ddl_between_executes_invalidates() {
     let mut session = Session::new();
@@ -646,11 +647,12 @@ fn ddl_between_executes_invalidates() {
     session.run("EXECUTE s USING @a").unwrap();
     session.run("CREATE TABLE other (x int)").unwrap();
     session.run("EXECUTE s USING @a").unwrap();
-    assert_eq!(
-        cache_flag(&mut session),
-        "0",
-        "any DDL moves the schema version"
-    );
+    // Go master 40c5806c3f6: at repeatable read a read-only statement keys
+    // its entry by its tables' revisions, so an unrelated DDL keeps it.
+    assert_eq!(cache_flag(&mut session), "1", "an unrelated DDL keeps the plan");
+    session.run("ALTER TABLE t ADD INDEX ia (a)").unwrap();
+    session.run("EXECUTE s USING @a").unwrap();
+    assert_eq!(cache_flag(&mut session), "0", "a DDL on the statement's table invalidates");
     session.run("EXECUTE s USING @a").unwrap();
     assert_eq!(
         cache_flag(&mut session),

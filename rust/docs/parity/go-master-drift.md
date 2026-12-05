@@ -13,14 +13,14 @@ Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `
 Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/integrationtest`, the two topics Go master dropped copied in; 2026-11-28 at 727915525b9): each row below is a statement that diverges from, or is refused against, Go master's recording.
 
 Unenrolled-topic replay against Go master 727915525b9 (2026-12-05; the 58 clean topics are enrolled, 217 in all). Each row is a verified divergence or refusal:
-- bf712cf67f6 (database-level read-only mode): ALTER DATABASE ... READ ONLY, the job's drain, the statement guard, SCHEMATA_EXTENSIONS and the FK-cascade check are ported (`ddl/db_read_only`: 4 divergences left, all `@@last_plan_from_cache` after a read-only flip, the plan-cache row below); still unported: the replica-writer bypass of IMPORT INTO and of MV refresh/compare/purge internal sessions, BR restore's bypass, `activateSchemaReadOnlyWrite` for batch (non-transactional) DML and LOAD DATA, `checkLatestSchemaReadOnly` for local temporary DDL, `tryLockMDLAndUpdateSchemaIfNecessary`'s non-MDL related tables, `ShowInternalTxnList` (internal sessions' transactions in TIDB_TRX), the TTL delete error, and `hasSequenceWrite` in the plan cache.
+- bf712cf67f6 (database-level read-only mode): ALTER DATABASE ... READ ONLY, the job's drain, the statement guard, SCHEMATA_EXTENSIONS and the FK-cascade check are ported (`ddl/db_read_only` replays clean); still unported: the replica-writer bypass of IMPORT INTO and of MV refresh/compare/purge internal sessions, BR restore's bypass, `activateSchemaReadOnlyWrite` for batch (non-transactional) DML and LOAD DATA, `checkLatestSchemaReadOnly` for local temporary DDL, `tryLockMDLAndUpdateSchemaIfNecessary`'s non-MDL related tables, `ShowInternalTxnList` (internal sessions' transactions in TIDB_TRX), the TTL delete error, and `hasSequenceWrite` in the plan cache.
 - Materialized views (Go master corpus; `executor/infoschema_mv` and `executor/mview_refresh_entry` replay clean): `executor/mview_refresh` accepts an expression index on an MV table (Go 8200 "Unsupported ADD INDEX on materialized view table that changes writable columns") and refuses REFRESH ... COMPLETE IN PLACE inside an explicit transaction where Go runs it; `executor/mview_log_dml` prepares a DELETE of an MV log or a view that Go refuses at PREPARE (1288).
 - `EXPLAIN ANALYZE FORMAT='RU'` (RUv2) is refused: `executor/ru_write_units`.
 - `explain_generate_column_substitute`: 16 refusals "an index reader output column is absent from its plans", and DELETE over an expression index misses Go's Projection.
 - `generated_columns`: Go keeps a Projection over Point_Get / Batch_Point_Get when the read names a virtual generated column (`SELECT a, c FROM tu WHERE c = 1`).
 - `planner/core/casetest/integration`: multi-table UPDATE over a UNION derived table keeps the union's identity Projections where Go eliminates them.
 - `planner/core/casetest/predicate_simplification`: `t1.col1 < c and t2.col1 in (...)` over a join, Rust propagates the eq to both sides where Go leaves t2's `lt` and OR list.
-- `executor/index_lookup_pushdown`: under `tidb_snapshot` the hint warning says "stale read" where Go says "historical read"; `@@last_plan_from_cache` differs there and in `executor/explainfor`, `planner/core/plan_cache`.
+- `executor/index_lookup_pushdown`: under `tidb_snapshot` the hint warning says "stale read" where Go says "historical read"; `@@last_plan_from_cache` differs there and in `planner/core/plan_cache`.
 - `collation_agg_func`, `expression/issues`: MIN/MAX over some column kinds is refused ("ordering over this datum kind").
 - `executor/aggregate`: JSON_OBJECTAGG key length >= 65536 reports 1105 where Go reports 8129; `executor/issues`: a non-pushable expression reports 1105 where Go reports 1815.
 - `ddl/column` (DEFAULT(other column) error text), `ddl/db_partition` (LAST PARTITION on HASH: 8200), `ddl/primary_key_handle` (MODIFY to AUTO_RANDOM(4) shard-bit limit), `executor/update` (UPDATE of a sequence: 1054).
@@ -121,7 +121,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-05; the 58 clean 
 - 93855ad9651 2026-11-10 1/1 expression: use a UniqueID set in GetUsedList for wide schemas (#72824)
 - ac53e23b5a2 2026-11-10 3/3 table: speed up MV index consistency check with per-row sorted elemen… (#72574)
 - 5cf03a50bc2 2026-11-10 2/2 session: allow `recommend index return result for` statement in diagnostic mode tidb (#727
-- 40c5806c3f6 2026-11-16 1/1 planner: reuse plan cache after unrelated schema changes under RR isolation (#72856)
 - 33bdc22d43d 2026-11-16 12/12 executor: adapt LIMIT for ordered IndexJoin outer inputs (#72863)
 - 8ee91eaa0f6 2026-11-18 8/8 session: preserve Classic bootstrap in Starter NextGen keyspaces (#72654)
 - cd9601b3f2f 2026-11-18 1/1 executor: grow adaptive lookup batches after zero-output windows (#73339)

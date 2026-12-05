@@ -771,7 +771,10 @@ impl SessionPlanCache {
             .lock()
             .expect("plan cache schema version poisoned")
         {
-            key.schema_version = version;
+            // A snapshot-versioned key (40c5806c3f6) carries no schema version.
+            if key.snapshot_version.is_none() {
+                key.schema_version = version;
+            }
         }
         key
     }
@@ -1013,6 +1016,33 @@ pub fn relate_versions(
     versions
 }
 
+/// Go `planCacheSnapshotVersions` (40c5806c3f6): each table's revision when
+/// every one of them is an ordinary stored table, else none.
+#[must_use]
+pub fn plan_cache_snapshot_versions(
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    keys: &[tidb_infoschema::CatalogTableKey],
+) -> Option<Vec<(i64, u64)>> {
+    if keys.is_empty() {
+        return None;
+    }
+    let mut versions = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.get_by_key(key) else {
+            return None;
+        };
+        let info = table.meta();
+        let info = info.read();
+        if info.is_view() || info.temp_table_type != tidb_model::TempTableType::NONE {
+            return None;
+        }
+        versions.push((info.id, info.revision));
+    }
+    versions.sort_unstable();
+    versions.dedup();
+    Some(versions)
+}
+
 /// Go `planCachePreprocess`'s temporary-table refusal: no table is temporary.
 #[must_use]
 pub fn tables_cacheable(
@@ -1052,6 +1082,8 @@ pub struct PlanCacheStmt {
     pub table_names: Vec<(String, String)>,
     /// Whether the statement calls a sequence builtin.
     pub contains_sequence_functions: bool,
+    /// Go `IsReadOnly(stmt.PreparedAst.Stmt, vars)`.
+    pub read_only: bool,
 }
 
 /// What [`PlanCacheStmt::get_plan_from_plan_cache`] hands an execution: the
@@ -1088,6 +1120,19 @@ impl PlanCacheStmt {
         environment.stats_version_hash(catalog, &self.stats_table_keys)
     }
 
+    /// Go `planCachePreprocess`'s `stmt.snapshotVersion` (40c5806c3f6):
+    /// set at repeatable read for a read-only statement.
+    fn snapshot_version(
+        &self,
+        catalog: &SessionExtendedInfoSchema,
+        environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
+    ) -> Option<Vec<(i64, u64)>> {
+        if !environment.repeatable_read() || !self.read_only {
+            return None;
+        }
+        plan_cache_snapshot_versions(catalog, &self.table_keys)
+    }
+
     /// Go `DEALLOCATE` / `COM_STMT_CLOSE`: the current environment's entry,
     /// every parameter-type variant of it, is deleted.
     pub fn discard_cached_plan(
@@ -1096,9 +1141,10 @@ impl PlanCacheStmt {
         catalog: &SessionExtendedInfoSchema,
         environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
     ) {
+        let snapshot_version = self.snapshot_version(catalog, environment);
         cache.delete(&PhysicalPlanCacheKey {
             statement: self.cache_key.clone(),
-            schema_version: catalog.schema_version(),
+            schema_version: if snapshot_version.is_some() { 0 } else { catalog.schema_version() },
             stats_version_hash: self.stats_version_hash(catalog, environment),
             environment: environment.clone(),
             limit_values: self
@@ -1108,6 +1154,7 @@ impl PlanCacheStmt {
                 .clone(),
             dirty_tables: Vec::new(),
             relate_version: relate_versions(catalog, &self.table_keys),
+            snapshot_version,
         });
     }
 
@@ -1159,15 +1206,21 @@ impl PlanCacheStmt {
         };
         last_limit_values.clone_from(&limit_values);
         drop(last_limit_values);
+        // Go `planCachePreprocess` (40c5806c3f6): a read-only statement at
+        // repeatable read keys its entry by its tables' revisions.
+        let snapshot_version = self.snapshot_version(catalog, environment);
+        // The execution checks the catalog it planned against; only the key
+        // drops the schema version.
         let schema_version = catalog.schema_version();
         let cache_key = PhysicalPlanCacheKey {
             statement: self.cache_key.clone(),
-            schema_version,
+            schema_version: if snapshot_version.is_some() { 0 } else { schema_version },
             stats_version_hash: self.stats_version_hash(catalog, environment),
             environment: environment.clone(),
             limit_values,
             dirty_tables: dirty_statement_tables(catalog, &self.table_keys, dirty_ids),
             relate_version: relate_versions(catalog, &self.table_keys),
+            snapshot_version,
         };
         // Go: with the schema unchanged, `revalidateSQLCalcFoundRows`
         // re-applies `tidb_enable_noop_functions`; a statement that falls
