@@ -219,9 +219,15 @@ func (m *Manager) handleExecutableTasks(taskInfos []*storage.TaskExecInfo) {
 	for _, task := range taskInfos {
 		canAlloc, tasksNeedFree := m.slotManager.canAlloc(task.TaskBase)
 		if len(tasksNeedFree) > 0 {
-			m.cancelTaskExecutors(tasksNeedFree)
-			m.logger.Info("need to preempt tasks of low ranking", zap.Stringer("task", task.TaskBase),
-				zap.Stringers("preemptedTasks", tasksNeedFree))
+			if m.drainNonPreemptible(tasksNeedFree) {
+				m.sampleLogger.Info("wait for non-preemptible tasks of low ranking to finish current subtask",
+					zap.Stringer("task", task.TaskBase),
+					zap.Stringers("tasksNeedFree", tasksNeedFree))
+			} else {
+				m.cancelTaskExecutors(tasksNeedFree)
+				m.logger.Info("need to preempt tasks of low ranking", zap.Stringer("task", task.TaskBase),
+					zap.Stringers("preemptedTasks", tasksNeedFree))
+			}
 			// do not handle the tasks with low ranking if current task is waiting
 			// other tasks to free slots to make sure the order of running.
 			break
@@ -304,6 +310,26 @@ func (m *Manager) cancelTaskExecutors(tasks []*proto.TaskBase) {
 			executor.Cancel()
 		}
 	}
+}
+
+// drainNonPreemptible asks any non-preemptible task executors in tasks to exit
+// after finishing their current subtask and reports whether tasks contains any
+// non-preemptible task. Preemptible tasks in tasks are left running while
+// waiting and will be preempted once only preemptible tasks remain.
+func (m *Manager) drainNonPreemptible(tasks []*proto.TaskBase) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	hasNonPreemptible := false
+	for _, task := range tasks {
+		if !task.ExtraParams.NonPreemptible {
+			continue
+		}
+		hasNonPreemptible = true
+		if executor, ok := m.mu.taskExecutors[task.ID]; ok {
+			executor.Drain()
+		}
+	}
+	return hasNonPreemptible
 }
 
 // startTaskExecutor handles a runnable task.
