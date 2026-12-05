@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/mppcoordmanager"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/extension/enterprise/audit"
+	"github.com/pingcap/tidb/pkg/extension/enterprise/ukeyauth"
 	"github.com/pingcap/tidb/pkg/extension/enterprise/whitelist"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -299,6 +300,7 @@ func runTiDBServer(shutdownCtx context.Context, args []string) {
 	}
 	memory.InitMemoryHook()
 	whitelist.Register()
+	ukeyauth.Register()
 	setupExtensions()
 	setupStmtSummary()
 

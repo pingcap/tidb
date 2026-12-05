@@ -22,7 +22,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	encryptionselfcheck "github.com/pingcap/tidb/pkg/util/encryption-self-check"
 	"github.com/pingcap/tidb/pkg/util/pkdb_smcrypto"
-	"github.com/pingcap/tidb/pkg/util/versioninfo"
+	"github.com/pingcap/tidb/pkg/util/printer"
 )
 
 // smCryptoSelfCheckTimeout bounds the whole startup self check, including
@@ -33,6 +33,11 @@ const smCryptoSelfCheckTimeout = 120 * time.Second
 // first-run baseline when an SM crypto backend is enabled. A mismatch or
 // infrastructure failure refuses startup; the check cannot be turned off
 // independently of the backend selection.
+//
+// The baseline is keyed by the release version of the build, the "Release
+// Version" line of tidb_version(). Every build of a new version records its
+// own baseline, so an upgrade is not compared with the previous version's
+// image, while a replaced image claiming a version that already ran is.
 func (s *Server) runSMCryptoSelfCheck(dom *domain.Domain) error {
 	if !encryptionselfcheck.SMCryptoEnabled() {
 		return nil
@@ -47,5 +52,5 @@ func (s *Server) runSMCryptoSelfCheck(dom *domain.Domain) error {
 
 	ctx, cancel := context.WithTimeout(dom.Context(), smCryptoSelfCheckTimeout)
 	defer cancel()
-	return dom.SMCryptoSelfCheck(ctx, versioninfo.TiDBCoreVersion, path)
+	return dom.SMCryptoSelfCheck(ctx, printer.GetTiDBReleaseVersion(), path)
 }

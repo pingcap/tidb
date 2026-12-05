@@ -58,6 +58,15 @@ func PrintTiDBInfo() {
 	logutil.BgLogger().Info("loaded config", zap.ByteString("config", configJSON))
 }
 
+// GetTiDBReleaseVersion returns the release version of the running
+// tidb-server binary, the value in the "Release Version" line of tidb_version().
+func GetTiDBReleaseVersion() string {
+	if versioninfo.TiDBXMode {
+		return versioninfo.ReleaseVersion
+	}
+	return mysql.TiDBReleaseVersion
+}
+
 // GetTiDBInfo returns the git hash and build time of this tidb-server binary.
 func GetTiDBInfo() string {
 	if versioninfo.TiDBXMode {
@@ -78,7 +87,7 @@ func GetTiDBInfo() string {
 		"Check Table Before Drop: %v\n"+
 		"Store: %s"+
 		"%s",
-		mysql.TiDBReleaseVersion,
+		GetTiDBReleaseVersion(),
 		versioninfo.TiDBEdition,
 		versioninfo.TiDBCoreVersion,
 		versioninfo.TiDBGitHash,
