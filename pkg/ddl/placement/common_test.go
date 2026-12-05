@@ -21,7 +21,7 @@ import (
 )
 
 func TestGroup(t *testing.T) {
-	require.Equal(t, "TiDB_DDL_1", GroupID(1))
-	require.Equal(t, "TiDB_DDL_90", GroupID(90))
-	require.Equal(t, "TiDB_DDL_-1", GroupID(-1))
+	require.Equal(t, "TiDB_DDL_1", GroupID(nil, 1))
+	require.Equal(t, "TiDB_DDL_90", GroupID(nil, 90))
+	require.Equal(t, "TiDB_DDL_-1", GroupID(nil, -1))
 }

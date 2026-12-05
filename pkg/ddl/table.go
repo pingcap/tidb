@@ -422,7 +422,7 @@ func (w *worker) recoverTable(
 		job.State = model.JobStateCancelled
 		return ver, errors.Wrapf(err, "failed to get old label rules from PD")
 	}
-	err = clearTablePlacementAndBundles(ctx, recoverInfo.TableInfo)
+	err = clearTablePlacementAndBundles(ctx, w.store.GetCodec(), recoverInfo.TableInfo)
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
@@ -453,14 +453,14 @@ func (w *worker) recoverTable(
 	return ver, nil
 }
 
-func clearTablePlacementAndBundles(ctx context.Context, tblInfo *model.TableInfo) error {
+func clearTablePlacementAndBundles(ctx context.Context, codec tikv.Codec, tblInfo *model.TableInfo) error {
 	failpoint.Inject("mockClearTablePlacementAndBundlesErr", func() {
 		failpoint.Return(errors.New("mock error for clearTablePlacementAndBundles"))
 	})
 	var bundles []*placement.Bundle
 	if tblInfo.PlacementPolicyRef != nil {
 		tblInfo.PlacementPolicyRef = nil
-		bundles = append(bundles, placement.NewBundle(tblInfo.ID))
+		bundles = append(bundles, placement.NewBundle(codec, tblInfo.ID))
 	}
 
 	if tblInfo.Partition != nil {
@@ -468,7 +468,7 @@ func clearTablePlacementAndBundles(ctx context.Context, tblInfo *model.TableInfo
 			par := &tblInfo.Partition.Definitions[i]
 			if par.PlacementPolicyRef != nil {
 				par.PlacementPolicyRef = nil
-				bundles = append(bundles, placement.NewBundle(par.ID))
+				bundles = append(bundles, placement.NewBundle(codec, par.ID))
 			}
 		}
 	}
@@ -882,7 +882,7 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 	}
 
 	// build table & partition bundles if any.
-	bundles, err := placement.NewFullTableBundles(metaMut, tblInfo)
+	bundles, err := placement.NewFullTableBundles(jobCtx.store.GetCodec(), metaMut, tblInfo)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
@@ -2029,14 +2029,14 @@ func onAlterTablePartitionPlacement(jobCtx *jobContext, job *model.Job) (ver int
 		return ver, errors.Trace(err)
 	}
 
-	bundle, err := placement.NewPartitionBundle(metaMut, *partitionDef)
+	bundle, err := placement.NewPartitionBundle(jobCtx.store.GetCodec(), metaMut, *partitionDef)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
 
 	if bundle == nil && oldPartitionEnablesPlacement {
-		bundle = placement.NewBundle(partitionDef.ID)
+		bundle = placement.NewBundle(jobCtx.store.GetCodec(), partitionDef.ID)
 	}
 
 	// Send the placement bundle to PD.
@@ -2077,14 +2077,14 @@ func onAlterTablePlacement(jobCtx *jobContext, job *model.Job) (ver int64, err e
 		return ver, errors.Trace(err)
 	}
 
-	bundle, err := placement.NewTableBundle(metaMut, tblInfo)
+	bundle, err := placement.NewTableBundle(jobCtx.store.GetCodec(), metaMut, tblInfo)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
 
 	if bundle == nil && oldTableEnablesPlacement {
-		bundle = placement.NewBundle(tblInfo.ID)
+		bundle = placement.NewBundle(jobCtx.store.GetCodec(), tblInfo.ID)
 	}
 
 	// Send the placement bundle to PD.
@@ -2571,7 +2571,7 @@ func (w *worker) onRefreshMaterializedViewCompleteOutOfPlaceCutover(jobCtx *jobC
 			}
 		}
 		// Publish the inherited placement policy for the replacement log's new key range.
-		bundles, err := placement.NewFullTableBundles(jobCtx.metaMut, newMLog)
+		bundles, err := placement.NewFullTableBundles(jobCtx.store.GetCodec(), jobCtx.metaMut, newMLog)
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)

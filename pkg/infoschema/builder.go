@@ -1146,6 +1146,9 @@ func (b *Builder) deleteReferredForeignKeys(dbInfo *model.DBInfo, tableID int64)
 
 // Build builds and returns the built infoschema.
 func (b *Builder) Build(schemaTS uint64) InfoSchema {
+	if b.store != nil {
+		b.bundleInfoBuilder.codec = b.store.GetCodec()
+	}
 	b.infoSchema.maskingPolicySnapshotTS = schemaTS
 	if b.enableV2 {
 		b.infoschemaV2.ts = schemaTS

@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/tikv/client-go/v2/tikv"
 )
 
 func onCreatePlacementPolicy(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
@@ -62,7 +63,7 @@ func onCreatePlacementPolicy(jobCtx *jobContext, job *model.Job) (ver int64, _ e
 
 		replacePolicy := existPolicy.Clone()
 		replacePolicy.PlacementSettings = policyInfo.PlacementSettings
-		if err = updateExistPlacementPolicy(metaMut, replacePolicy); err != nil {
+		if err = updateExistPlacementPolicy(jobCtx.store.GetCodec(), metaMut, replacePolicy); err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
@@ -194,7 +195,7 @@ func onDropPlacementPolicy(jobCtx *jobContext, job *model.Job) (ver int64, _ err
 		return ver, errors.Trace(err)
 	}
 
-	err = checkPlacementPolicyNotInUse(jobCtx.infoCache, metaMut, policyInfo)
+	err = checkPlacementPolicyNotInUse(jobCtx.store.GetCodec(), jobCtx.infoCache, metaMut, policyInfo)
 	if err != nil {
 		if dbterror.ErrPlacementPolicyInUse.Equal(err) {
 			job.State = model.JobStateCancelled
@@ -267,7 +268,7 @@ func onAlterPlacementPolicy(jobCtx *jobContext, job *model.Job) (ver int64, _ er
 		return ver, errors.Trace(err)
 	}
 
-	if err = updateExistPlacementPolicy(metaMut, &newPolicyInfo); err != nil {
+	if err = updateExistPlacementPolicy(jobCtx.store.GetCodec(), metaMut, &newPolicyInfo); err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
@@ -282,7 +283,7 @@ func onAlterPlacementPolicy(jobCtx *jobContext, job *model.Job) (ver int64, _ er
 	return ver, nil
 }
 
-func updateExistPlacementPolicy(t *meta.Mutator, policy *model.PolicyInfo) error {
+func updateExistPlacementPolicy(codec tikv.Codec, t *meta.Mutator, policy *model.PolicyInfo) error {
 	err := t.UpdatePolicy(policy)
 	if err != nil {
 		return errors.Trace(err)
@@ -309,12 +310,12 @@ func updateExistPlacementPolicy(t *meta.Mutator, policy *model.PolicyInfo) error
 				ids = append(ids, pDef.ID)
 			}
 		}
-		bundles = append(bundles, cp.Reset(placement.RuleIndexTable, ids))
+		bundles = append(bundles, cp.Reset(codec, placement.RuleIndexTable, ids))
 	}
 	// Reset bundle for partitions.
 	for _, id := range partIDs {
 		cp := bundle.Clone()
-		bundles = append(bundles, cp.Reset(placement.RuleIndexPartition, []int64{id}))
+		bundles = append(bundles, cp.Reset(codec, placement.RuleIndexPartition, []int64{id}))
 	}
 
 	resetRangeFn := func(ctx context.Context, rangeName string) error {
@@ -322,13 +323,13 @@ func updateExistPlacementPolicy(t *meta.Mutator, policy *model.PolicyInfo) error
 		if rangeName == placement.KeyRangeMeta {
 			rangeBundleID = placement.TiDBBundleRangePrefixForMeta
 		}
-		policyName, err := GetRangePlacementPolicyName(ctx, rangeBundleID)
+		policyName, err := GetRangePlacementPolicyName(ctx, codec, rangeBundleID)
 		if err != nil {
 			return err
 		}
 		if policyName == policy.Name.L {
 			cp := bundle.Clone()
-			bundles = append(bundles, cp.RebuildForRange(rangeName, policyName))
+			bundles = append(bundles, cp.RebuildForRange(codec, rangeName, policyName))
 		}
 		return nil
 	}
@@ -352,7 +353,7 @@ func updateExistPlacementPolicy(t *meta.Mutator, policy *model.PolicyInfo) error
 	return nil
 }
 
-func checkPlacementPolicyNotInUse(infoCache *infoschema.InfoCache, t *meta.Mutator, policy *model.PolicyInfo) error {
+func checkPlacementPolicyNotInUse(codec tikv.Codec, infoCache *infoschema.InfoCache, t *meta.Mutator, policy *model.PolicyInfo) error {
 	currVer, err := t.GetSchemaVersion()
 	if err != nil {
 		return err
@@ -366,7 +367,7 @@ func checkPlacementPolicyNotInUse(infoCache *infoschema.InfoCache, t *meta.Mutat
 	if err != nil {
 		return err
 	}
-	return checkPlacementPolicyNotInUseFromRange(policy)
+	return checkPlacementPolicyNotInUseFromRange(codec, policy)
 }
 
 // CheckPlacementPolicyNotInUseFromInfoSchema export for test.
@@ -390,9 +391,9 @@ func CheckPlacementPolicyNotInUseFromInfoSchema(is infoschema.InfoSchema, policy
 }
 
 // checkPlacementPolicyNotInUseFromRange checks whether the placement policy is used by the special range.
-func checkPlacementPolicyNotInUseFromRange(policy *model.PolicyInfo) error {
+func checkPlacementPolicyNotInUseFromRange(codec tikv.Codec, policy *model.PolicyInfo) error {
 	checkFn := func(rangeBundleID string) error {
-		policyName, err := GetRangePlacementPolicyName(context.TODO(), rangeBundleID)
+		policyName, err := GetRangePlacementPolicyName(context.TODO(), codec, rangeBundleID)
 		if err != nil {
 			return err
 		}
@@ -486,8 +487,8 @@ func checkPlacementPolicyNotUsedByTable(tblInfo *model.TableInfo, policy *model.
 
 // GetRangePlacementPolicyName get the placement policy name used by range.
 // rangeBundleID is limited to TiDBBundleRangePrefixForGlobal and TiDBBundleRangePrefixForMeta.
-func GetRangePlacementPolicyName(ctx context.Context, rangeBundleID string) (string, error) {
-	bundle, err := infosync.GetRuleBundle(ctx, rangeBundleID)
+func GetRangePlacementPolicyName(ctx context.Context, codec tikv.Codec, rangeBundleID string) (string, error) {
+	bundle, err := infosync.GetRuleBundle(ctx, placement.RangeBundleID(codec, rangeBundleID))
 	if err != nil {
 		return "", err
 	}
