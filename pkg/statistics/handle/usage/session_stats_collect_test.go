@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/statistics/handle/storage"
 	"github.com/pingcap/tidb/pkg/statistics/handle/usage"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -329,6 +330,9 @@ func TestDumpStatsDeltaMergeKeepsEarliestInitTime(t *testing.T) {
 	tk.MustExec("drop table if exists t_other")
 	tk.MustExec("create table t (a int)")
 	tk.MustExec("create table t_lock (a int)")
+	// Skip a bucket of table IDs, so that the dump of t_other does not wait for the bucket that the
+	// blocked first dump holds.
+	tk.MustExec("create table t_gap (a int) partition by hash(a) partitions 128")
 	tk.MustExec("create table t_other (a int)")
 	tk.MustExec("insert into t values (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)")
 	tk.MustExec("insert into t_lock values (1)")
@@ -467,6 +471,14 @@ func TestDumpStatsDeltaNextToBlockedDump(t *testing.T) {
 		return tbl.Meta().ID
 	}
 	t1ID, t2ID := tableID("t1"), tableID("t2")
+	if t1ID/storage.StatsMetaLockBucketWidth != t2ID/storage.StatsMetaLockBucketWidth {
+		// t1 has the last table ID of a bucket, so use t2 as t1 and the next table as t2.
+		tk.MustExec("drop table t1")
+		tk.MustExec("rename table t2 to t1")
+		tk.MustExec("create table t2 (a int)")
+		t1ID, t2ID = tableID("t1"), tableID("t2")
+	}
+	require.Equal(t, t1ID/storage.StatsMetaLockBucketWidth, t2ID/storage.StatsMetaLockBucketWidth)
 	h := dom.StatsHandle().Usage()
 
 	// The first dump waits for the stats_meta row of t1.
@@ -485,33 +497,40 @@ func TestDumpStatsDeltaNextToBlockedDump(t *testing.T) {
 	default:
 	}
 
-	// The second dump writes t2, the table created right after t1.
+	// The second dump writes t2, which is in the same table ID bucket as t1.
 	tk.MustExec("insert into t2 values (2)")
 	dump2Err := make(chan error, 1)
 	go func() {
 		dump2Err <- h.DumpStatsDeltaToKV(true, t2ID)
 	}()
-	// It does not wait for the first dump.
+	// It waits for the bucket that the first dump holds.
+	time.Sleep(100 * time.Millisecond)
 	select {
 	case err := <-dump2Err:
-		require.NoError(t, err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("dump of t2 waited for the dump of t1")
+		t.Fatalf("dump of t2 finished while the dump of t1 held their bucket: %v", err)
+	default:
 	}
-	// Neither does the version update that follows a slow dump of t2.
+	// So does the version update that follows a slow dump of t2.
 	verErr := make(chan error, 1)
 	go func() {
 		verErr <- h.UpdateStatsMetaVerForSlowDumpForTest([]int64{t2ID})
 	}()
+	time.Sleep(100 * time.Millisecond)
 	select {
 	case err := <-verErr:
-		require.NoError(t, err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("version update of t2 waited for the dump of t1")
+		t.Fatalf("version update of t2 finished while the dump of t1 held their bucket: %v", err)
+	default:
 	}
+	// Both wait for the bucket with no row lock held.
+	tkRow := testkit.NewTestKit(t, store)
+	tkRow.MustExec("begin pessimistic")
+	tkRow.MustQuery("select * from mysql.stats_meta where table_id = ? for update nowait", t2ID)
+	tkRow.MustExec("rollback")
 
 	tkLock.MustExec("rollback")
 	require.NoError(t, <-dump1Err)
+	require.NoError(t, <-dump2Err)
+	require.NoError(t, <-verErr)
 	tk.MustQuery("select table_id, modify_count from mysql.stats_meta where table_id in (?, ?) order by table_id", t1ID, t2ID).
 		Check(testkit.Rows(fmt.Sprintf("%d 1", t1ID), fmt.Sprintf("%d 1", t2ID)))
 }
