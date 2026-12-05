@@ -1785,3 +1785,45 @@ fn index_join_ignores_outer_rows_with_an_invalid_datetime_key_like_go() {
     );
     assert!(rows.is_empty(), "{rows:?}");
 }
+
+/// Go `explain_generate_column_substitute`: `GcSubstituter` replaces `a+1`
+/// with the virtual generated column `c`, and the read is an IndexReader on
+/// `idx_c` whose output is `c`.
+#[test]
+fn a_substituted_generated_column_reads_from_its_index_like_go() {
+    let mut session = Session::new();
+    for sql in [
+        "create table t(a int, b real, c bigint as ((a+1)) virtual, e real as ((b+a)))",
+        "insert into t values (1, 2.0, default, default), (2, 2.1, default, default), (5, 3.0, default, default), (5, -1.0, default, default), (0, 0.0, default, default), (-1, -2.0, default, default), (0, 0, default, default)",
+        "alter table t add index idx_c(c)",
+        "alter table t add index idx_e(e)",
+        "set @@sql_mode=''",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let (_, rows) = query_text(&mut session, "select a+1 from t where a+1=3");
+    assert_eq!(rows, [["3"]]);
+    let (_, rows) = query_text(&mut session, "select c from t where a+1=3");
+    assert_eq!(rows, [["3"]]);
+    let (_, rows) = query_text(&mut session, "select b+a from t where b+a=3");
+    assert_eq!(rows, [["3"]]);
+    let (_, rows) = query_text(&mut session, "select a+1 from t order by a+1");
+    assert_eq!(rows, [["0"], ["1"], ["1"], ["2"], ["3"], ["6"], ["6"]]);
+    // The same reads through expression indexes (hidden virtual columns).
+    for sql in [
+        "alter table t drop index idx_c",
+        "alter table t drop index idx_e",
+        "alter table t add index expr_idx_c((a+1))",
+        "alter table t add index expr_idx_e((b+a))",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let (_, rows) = query_text(&mut session, "select a+1 from t where a+1=3");
+    assert_eq!(rows, [["3"]]);
+    let (_, rows) = query_text(&mut session, "select c from t where a+1=3");
+    assert_eq!(rows, [["3"]]);
+    let (_, rows) = query_text(&mut session, "select b+a from t where b+a=3");
+    assert_eq!(rows, [["3"]]);
+    let (_, rows) = query_text(&mut session, "select a+1 from t order by a+1");
+    assert_eq!(rows, [["0"], ["1"], ["1"], ["2"], ["3"], ["6"], ["6"]]);
+}

@@ -214,17 +214,15 @@ impl IndexReaderExecutor {
                 table_ids = pids;
             }
         }
-        let schema = index_plan
-            .schema()
-            .ok_or_else(|| ExecError::Internal("the index plans have no schema".into()))?;
+        // Go `buildNoRangeIndexReader`: `dagReq.OutputOffsets` are the output
+        // columns' `Index`, which `PhysicalIndexReader.ResolveIndices` set --
+        // through `ResolveIndicesByVirtualExpr` for a generated column the
+        // index covers by its expression.
         let output_offsets = v
             .output_columns
             .iter()
             .map(|output| {
-                // Go `ResolveIndices` -> `Schema.ColumnIndex`, which passes over
-                // a prefix index column for the full one (a clustered table's
-                // common handle carries it).
-                u32::try_from(schema.column_index(output))
+                u32::try_from(output.index)
                     .map_err(|_| ExecError::Internal("an index reader output column is absent from its plans".into()))
             })
             .collect::<Result<Vec<_>, _>>()?;
