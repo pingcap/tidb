@@ -247,6 +247,7 @@ pub const TOPICS: &[&str] = &[
     "executor/index_lookup_pushdown",
     "executor/delete",
     "ddl/multi_schema_change",
+    "executor/set",
 ];
 
 #[cfg(test)]

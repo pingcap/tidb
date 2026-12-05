@@ -37,6 +37,7 @@ pub const ENABLE_MUTATION_CHECKER: &str = "tidb_enable_mutation_checker";
 pub const ENABLE_ADAPTIVE_LIMIT_SCAN: &str = "tidb_enable_adaptive_limit_scan";
 /// System variable controlling pessimistic fair locking.
 pub const PESSIMISTIC_TRANSACTION_FAIR_LOCKING: &str = "tidb_pessimistic_txn_fair_locking";
+pub const REDACT_LOG: &str = "tidb_redact_log";
 
 /// Source facts used to select a dynamic system-variable initial value.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -88,6 +89,13 @@ pub fn global_system_variable_initial_value(
             }
         }
         ENABLE_AUTO_ANALYZE => {
+            if environment.in_test {
+                value = OFF.to_owned();
+            }
+        }
+        // Go 47dc1214658: "Tests assert SQL and values in errors; redaction
+        // tests enable it explicitly."
+        REDACT_LOG => {
             if environment.in_test {
                 value = OFF.to_owned();
             }

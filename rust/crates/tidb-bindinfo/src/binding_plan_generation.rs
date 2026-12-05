@@ -39,7 +39,10 @@ fn plain_error(message: impl Into<String>) -> DriverError {
 }
 
 /// Go `planGenerator.Generate`: new plan candidates for a SELECT, made by
-/// adjusting optimizer variables and fixes.
+/// adjusting optimizer variables and fixes. `redact_log` is the caller's
+/// `tidb_redact_log`: "Plan text must follow it: pooled sessions otherwise
+/// keep the process default, which does not match the session that issued
+/// EXPLAIN EXPLORE."
 ///
 /// # Errors
 ///
@@ -50,6 +53,7 @@ pub fn generate(
     sql: &str,
     charset: &str,
     collation: &str,
+    redact_log: &str,
 ) -> Result<Vec<BindingPlanInfo>, DriverError> {
     // Only SQL starting with SELECT is supported for now.
     let sql = sql.trim();
@@ -59,8 +63,27 @@ pub fn generate(
     }
     let mut plans = Vec::new();
     pool.call_with_sctx(&mut |sctx| {
-        let gened_plans = generate_plan_with_sctx(sctx, default_schema, sql, charset, collation)?;
-        plans = Vec::with_capacity(gened_plans.len());
+        let orig_redact_log = sctx.enable_redact_log();
+        sctx.set_enable_redact_log(redact_log);
+        let generated = generate_plans_in(sctx, default_schema, sql, charset, collation, &mut plans);
+        sctx.set_enable_redact_log(&orig_redact_log);
+        generated
+    })?;
+    Ok(plans)
+}
+
+fn generate_plans_in(
+    sctx: &mut dyn PlanExploreSession,
+    default_schema: &str,
+    sql: &str,
+    charset: &str,
+    collation: &str,
+    plans: &mut Vec<BindingPlanInfo>,
+) -> Result<(), DriverError> {
+    const PREFIX: &str = "SELECT";
+    let gened_plans = generate_plan_with_sctx(sctx, default_schema, sql, charset, collation)?;
+    {
+        *plans = Vec::with_capacity(gened_plans.len());
         for gened_plan in gened_plans {
             let binding_sql = format!(
                 "{} /*+ {} */ {}",
@@ -83,9 +106,8 @@ pub fn generate(
                 ..BindingPlanInfo::default()
             });
         }
-        Ok(())
-    })?;
-    Ok(plans)
+    }
+    Ok(())
 }
 
 /// Go `prepareHints` (`binding.go`) for a binding built in code: its hints,

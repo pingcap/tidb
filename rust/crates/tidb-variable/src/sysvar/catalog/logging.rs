@@ -1284,7 +1284,7 @@ pub(super) static ENTRIES: [SysVarDef; 73] = [
         name: "tidb_redact_log",
         global_config_name: "",
         scope: 3,
-        value: "OFF",
+        value: tidb_vardef::defaults::DEF_TIDB_REDACT_LOG,
         var_type: TypeFlag::Enum,
         read_only: false,
         allow_auto_value: false,

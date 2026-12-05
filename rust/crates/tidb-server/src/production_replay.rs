@@ -397,6 +397,30 @@ impl ReplayBackend for UnistoreConnections {
             current: DEFAULT_CONNECTION.to_owned(),
             next_connection_id: 1,
         };
+        // Go `run-tests.sh` starts the server with `-initialize-sql-file
+        // init.sql` (47dc1214658: "Keep literal values visible in
+        // integration-test errors and EXPLAIN output"). A corpus recorded
+        // before that file existed was recorded under the then-default
+        // `tidb_redact_log = OFF`, which is what the file sets. It runs on a
+        // session of its own, before any connection the topic uses opens.
+        let init_sql = difftest_result_tests::replay::integrationtest_dir().join("init.sql");
+        let init_sql = std::fs::read_to_string(&init_sql)
+            .unwrap_or_else(|_| "SET GLOBAL tidb_redact_log = OFF;".to_owned());
+        {
+            let mut init = pool.open_root(None)?;
+            for statement in init_sql
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .split(';')
+                .map(str::trim)
+                .filter(|statement| !statement.is_empty())
+            {
+                init.run_with_columns(statement)
+                    .map_err(|error| format!("init.sql `{statement}`: {error:?}"))?;
+            }
+        }
         let database = topic_database(topic);
         let mut session = pool.open_root(None)?;
         session

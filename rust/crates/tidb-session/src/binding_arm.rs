@@ -202,7 +202,8 @@ impl Session {
         })?;
         let current_db = self.vars.current_db.clone();
         let (charset, collation) = (self.binding_charset(), self.binding_collation());
-        writer.explore_plans_for_sql(&current_db, &charset, &collation, sql_or_digest, analyze)
+        let redact_log = self.vars.enable_redact_log().to_owned();
+        writer.explore_plans_for_sql(&current_db, &charset, &collation, sql_or_digest, analyze, &redact_log)
     }
 
     /// Go stores `types.NewTime(FromGoTime(now.In(tz)), TypeTimestamp, 3)`,
@@ -324,6 +325,7 @@ pub trait GlobalBindingWriter: Send + Sync {
         collation: &str,
         sql_or_digest: &str,
         analyze: bool,
+        redact_log: &str,
     ) -> Result<Vec<tidb_bindinfo::binding_auto::BindingPlanInfo>, tidb_driver_error::DriverError>;
 }
 
