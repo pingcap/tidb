@@ -103,6 +103,21 @@ pub fn type_of(expr: &Expression) -> FieldType {
         .unwrap_or_else(|| FieldType::new(FieldTypeCode::Null))
 }
 
+/// Go `expr.GetType(ctx.GetEvalCtx())` as the `WrapWithCastAs*` helpers read
+/// it: a prepared parameter's type is its CURRENT value's
+/// (`InferParamTypeFromDatum`), not the type it was planned with, so a
+/// binary-literal argument compared as an INT gets its cast.
+pub(crate) fn type_in(ctx: &dyn BuildContext, expr: &Expression) -> FieldType {
+    if let (Expression::Constant(constant), Some(columns)) = (expr, ctx.columns()) {
+        if constant.param_marker.is_some() {
+            if let Ok(field_type) = constant.get_type(columns) {
+                return field_type.into_owned();
+            }
+        }
+    }
+    type_of(expr)
+}
+
 /// Replaces the expression's own result type in place, which is how Go
 /// mutates `expr.GetType(ctx).AddFlag(...)`.
 pub(crate) fn ret_type_mut(expr: &mut Expression) -> Option<&mut FieldType> {
@@ -131,7 +146,7 @@ pub fn wrap_with_cast_as_int(
             ft.add_flags(FieldTypeFlags::ENUM_SET_AS_INT);
         }
     }
-    let source = type_of(&expr);
+    let source = type_in(ctx, &expr);
     if source.eval_type() == EvalType::Int {
         return Ok(expr);
     }
@@ -152,7 +167,7 @@ pub fn wrap_with_cast_as_real(
     ctx: &dyn BuildContext,
     expr: Expression,
 ) -> Result<Expression, EvalError> {
-    let source = type_of(&expr);
+    let source = type_in(ctx, &expr);
     if source.eval_type() == EvalType::Real {
         return Ok(expr);
     }
@@ -184,7 +199,7 @@ pub fn wrap_with_cast_as_decimal(
     ctx: &dyn BuildContext,
     expr: Expression,
 ) -> Result<Expression, EvalError> {
-    let source = type_of(&expr);
+    let source = type_in(ctx, &expr);
     if source.eval_type() == EvalType::Decimal {
         return Ok(expr);
     }
@@ -218,7 +233,7 @@ pub fn wrap_with_cast_as_string(
     ctx: &dyn BuildContext,
     expr: Expression,
 ) -> Result<Expression, EvalError> {
-    let source = type_of(&expr);
+    let source = type_in(ctx, &expr);
     if source.eval_type() == EvalType::String {
         return Ok(expr);
     }
@@ -268,7 +283,7 @@ pub fn wrap_with_cast_as_time(
     expr: Expression,
     mut tp: FieldType,
 ) -> Result<Expression, EvalError> {
-    let source = type_of(&expr);
+    let source = type_in(ctx, &expr);
     let source_code = source.code();
     if tp.code() == source_code {
         return Ok(expr);
@@ -311,7 +326,7 @@ pub fn wrap_with_cast_as_duration(
     ctx: &dyn BuildContext,
     expr: Expression,
 ) -> Result<Expression, EvalError> {
-    let source = type_of(&expr);
+    let source = type_in(ctx, &expr);
     if source.code() == FieldTypeCode::Duration {
         return Ok(expr);
     }
@@ -334,7 +349,7 @@ pub fn wrap_with_cast_as_json(
     ctx: &dyn BuildContext,
     expr: Expression,
 ) -> Result<Expression, EvalError> {
-    let source = type_of(&expr);
+    let source = type_in(ctx, &expr);
     if source.code() == FieldTypeCode::Json && source.flags() & FieldTypeFlags::PARSE_TO_JSON == 0 {
         return Ok(expr);
     }
