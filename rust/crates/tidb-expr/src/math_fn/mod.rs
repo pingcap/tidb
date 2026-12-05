@@ -753,8 +753,10 @@ pub(crate) fn round_or_truncate_with_result_decimal(
     // narrowed to i64 (for example CAST(18446744073709551615 AS UNSIGNED));
     // Go returns the integer input unchanged in that case.  Keep this type
     // boundary explicit instead of letting the value-only scale cast invent
-    // a signed negative precision.
-    let unsigned_integer_scale = !round && matches!(vals.get(1), Some(Datum::UInt(_)));
+    // a signed negative precision.  `builtinRoundWithFracIntSig` does the
+    // same (Go 06441e2a681): "An unsigned frac never selects a digit left of
+    // the decimal point."
+    let unsigned_integer_scale = matches!(vals.get(1), Some(Datum::UInt(_)));
     // `builtinRoundIntSig.evalInt` is literally `return b.args[0].EvalInt(...)`:
     // the ONE-argument integer ROUND is the identity, not a round trip through
     // `f64`. The two-argument form is a different signature

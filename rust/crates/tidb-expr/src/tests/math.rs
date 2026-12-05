@@ -596,6 +596,13 @@ fn round_truncate() {
         e("round(cast(18446744073709551605 as unsigned), -1)"),
         "UINT:18446744073709551610"
     );
+    // An UNSIGNED frac never selects a digit left of the decimal point
+    // (`builtinRoundWithFracIntSig`, Go master `expression/builtin` result).
+    assert_eq!(e("round(42, 18446744073709551615)"), "INT:42");
+    assert_eq!(
+        e("round(9223372036854775807, cast(-1 as unsigned))"),
+        "INT:9223372036854775807"
+    );
     // Rounding up past `u64::MAX` is Go master's 1690, not a wrap to 0.
     assert!(e("round(cast(18446744073709551615 as unsigned), -1)")
         .contains("BIGINT UNSIGNED value is out of range in 'round(18446744073709551615, -1)'"));
