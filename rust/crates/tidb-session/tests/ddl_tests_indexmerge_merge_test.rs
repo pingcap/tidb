@@ -142,7 +142,7 @@ fn test_add_index_merge_process() {
 /// Go `TestAddPrimaryKeyMergeProcess`.
 #[test]
 fn test_add_primary_key_merge_process() {
-    let mut tk = TestKit::new();
+    let mut tk = TestKit::new_with_schema_lease(std::time::Duration::from_secs(1));
     tk.must_exec("use test");
     let mut tk2 = tk.new_tk();
     tk2.must_exec("use test");

@@ -116,7 +116,7 @@ fn test_fail_before_decode_args() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     const FP: &str = "github.com/pingcap/tidb/pkg/ddl/errorBeforeDecodeArgs";
-    let mut tk = TestKit::new();
+    let mut tk = TestKit::new_with_schema_lease(std::time::Duration::from_secs(5));
     tk.must_exec("use test");
     tk.must_exec("create table t1 (c1 int, c2 int);");
     tk.must_exec("insert t1 values (1, 2);");

@@ -113,6 +113,19 @@ impl MockStoreDomain {
         Self::boot(config, users, 0)
     }
 
+    /// Go `testkit.CreateMockStoreAndDomainWithSchemaLease(t, lease)`:
+    /// [`Self::create`] booted with `lease` as its schema lease.
+    pub fn create_with_schema_lease(lease: std::time::Duration) -> Result<Arc<Self>, String> {
+        let mut config = testkit_config()?;
+        config.global_config.lease = format!("{}ms", lease.as_millis());
+        config.schema_lease = lease;
+        let users = Arc::new(
+            ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
+                .map_err(|error| format!("configured user store: {error:?}"))?,
+        );
+        Self::boot(config, users, 0)
+    }
+
     /// Go `CreateMockStore(t, mockstore.WithMockTiFlash(nodes))`: [`Self::create`]
     /// over a store whose PD also lists `nodes` TiFlash stores.
     pub fn create_with_mock_tiflash(nodes: usize) -> Result<Arc<Self>, String> {

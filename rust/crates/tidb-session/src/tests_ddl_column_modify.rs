@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 /// Go `TestModifyColumnReorgCheckpoint`.
 #[test]
 fn test_modify_column_reorg_checkpoint() {
-    let mut tk = TestKit::new();
+    let mut tk = TestKit::new_with_schema_lease(std::time::Duration::from_millis(600));
     tk.must_exec("use test");
     let mut tk2 = tk.new_tk();
     tk2.must_exec("use test");

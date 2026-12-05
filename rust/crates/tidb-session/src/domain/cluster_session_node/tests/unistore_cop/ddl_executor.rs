@@ -9,7 +9,7 @@ use super::*;
 fn test_lock_table_read_only() {
     let previous = tidb_config::config_tree::config::get_global_config();
     tidb_config::config_tree::config::update_global(|config| config.enable_table_lock = true);
-    let (stack, _users) = cop_backed_stack();
+    let (stack, _users) = cop_backed_stack_with_config(|config| config.schema_lease = std::time::Duration::from_millis(600));
     let mut first = stack.factory.open_session(session_context(2150)).unwrap();
     let mut second = stack.factory.open_session(session_context(2151)).unwrap();
     rows(&mut first, "use test");

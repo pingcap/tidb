@@ -2185,6 +2185,18 @@ impl Session {
         session
     }
 
+    /// [`Self::new_on_mock_store`] over a store booted with `lease` as its
+    /// schema lease (Go `testkit.CreateMockStoreAndDomainWithSchemaLease`).
+    pub fn new_on_mock_store_with_schema_lease(lease: std::time::Duration) -> Self {
+        let domain = crate::domain::mock_store::MockStoreDomain::create_with_schema_lease(lease)
+            .unwrap_or_else(|error| panic!("boot the mock store: {error}"));
+        let mut session = domain
+            .new_session()
+            .unwrap_or_else(|error| panic!("open a mock store session: {error}"));
+        session.use_test_database();
+        session
+    }
+
     /// [`Self::new_on_mock_store`] over a store with `nodes` TiFlash stores
     /// (Go `mockstore.WithMockTiFlash`).
     ///
