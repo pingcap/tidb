@@ -286,6 +286,7 @@ pub fn set_data_from_index_usage(
 /// The tables [`table_rows`] answers, which a scan retrieves itself.
 pub const SERVED_TABLES: &[&str] = &[
     "SCHEMATA",
+    "SCHEMATA_EXTENSIONS",
     "TABLES",
     "PARTITIONS",
     "VIEWS",
@@ -336,6 +337,9 @@ pub fn table_rows(
 ) -> Option<Vec<Vec<Datum>>> {
     if name.go_lower_eq("SCHEMATA") {
         return Some(schemata_rows(catalog, visibility));
+    }
+    if name.go_lower_eq("SCHEMATA_EXTENSIONS") {
+        return Some(schemata_extensions_rows(catalog, visibility));
     }
     if name.go_lower_eq("TABLES") {
         return Some(tables_rows(catalog, visibility, ctx));
@@ -921,6 +925,36 @@ fn schemata_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibil
         })
         .chain(synthesized)
         .collect()
+}
+
+/// Go `setDataFromSchemataExtensions` (bf712cf67f6): each visible schema's
+/// options, `READ ONLY=1` for a read-only one.
+fn schemata_extensions_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility) -> Vec<Vec<Datum>> {
+    const READ_ONLY: &str = "READ ONLY=1";
+    let synthesized = ["METRICS_SCHEMA", "PERFORMANCE_SCHEMA", "sys"]
+        .into_iter()
+        .filter(|display| visibility.allows(display, "", ANY_PRIV))
+        .map(|display| vec![text(CATALOG), text(display), text("")]);
+    let mut rows: Vec<(String, Vec<Datum>)> = catalog
+        .database_names()
+        .into_iter()
+        .filter(|name| visibility.allows(name, "", ANY_PRIV))
+        .filter(|name| !matches!(name.go_to_lower().as_str(), "metrics_schema" | "performance_schema" | "sys"))
+        .map(|name| {
+            let read_only = catalog.schema_by_name(&name).is_some_and(|database| database.read().read_only);
+            (name.go_to_lower(), vec![text(CATALOG), text(&name), text(if read_only { READ_ONLY } else { "" })])
+        })
+        .chain(synthesized.map(|row| {
+            let key = match &row[1] {
+                Datum::Bytes(name) => String::from_utf8_lossy(name).go_to_lower(),
+                _ => String::new(),
+            };
+            (key, row)
+        }))
+        .collect();
+    // Go `InfoSchemaSchemataExtractor.ListSchemas`: schemas in name order.
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.into_iter().map(|(_, row)| row).collect()
 }
 
 /// One row per table, in schema then table order.

@@ -50,12 +50,21 @@ impl Session {
         }
     }
 
+    /// Installs the node's process registry for a session with no process
+    /// entry (see `Session::domain_process_registry`).
+    pub(crate) fn set_domain_process_registry(&mut self, registry: tidb_sessmgr::ProcessRegistry) {
+        self.domain_process_registry = Some(registry);
+    }
+
     /// What the instance-wide `information_schema` tables read of this
     /// session: see [`tidb_executor::memtable_reader::ViewerState`].
     pub(crate) fn viewer_state(&self) -> tidb_executor::memtable_reader::ViewerState {
         tidb_executor::memtable_reader::ViewerState {
             has_process: self.has_process_privilege(),
             registry: self.process.as_ref().map(|guard| guard.registry().clone()),
+            // Go's internal sessions have no session manager: the domain's
+            // stands in (bf712cf67f6).
+            domain_registry: self.vars.restricted_sql.then(|| self.domain_process_registry.clone()).flatten(),
             connection_id: self.vars.connection_id.unwrap_or(0),
             own_process_id: self.process.as_ref().map(|guard| guard.id()),
             process_user: self.process_list_user(),

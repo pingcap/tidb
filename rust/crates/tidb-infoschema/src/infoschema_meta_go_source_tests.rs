@@ -280,6 +280,7 @@ fn served_information_schema_columns_are_go_tables_go() {
         ("TableTiDBMViews", "TIDB_MVIEWS"),
         ("TableTiDBMLogs", "TIDB_MLOGS"),
         ("TableTiDBTableMViewDependencies", "TIDB_TABLE_MVIEW_DEPENDENCIES"),
+        ("TableSchemataExtensions", "SCHEMATA_EXTENSIONS"),
     ] {
         constants.insert(constant.to_owned(), name.to_owned());
     }

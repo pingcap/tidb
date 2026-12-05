@@ -51,6 +51,8 @@ pub struct DBInfo {
     pub placement_policy_ref: Option<GoShared<PolicyRefInfo>>,
     /// A table-name -> table-ID index (Go `json:"-"`).
     pub table_name2id: Option<GoShared<BTreeMap<String, i64>>>,
+    /// Go `ReadOnly`: the database is in read-only mode (bf712cf67f6).
+    pub read_only: bool,
 }
 
 impl_go_json_merge_object!(DBInfo, destination, map, key, {
@@ -69,6 +71,8 @@ impl_go_json_merge_object!(DBInfo, destination, map, key, {
         map.next_value_seed(NullNoopSeed(&mut destination.state))?;
     } else if go_json_field_matches(&key, "policy_ref_info") {
         map.next_value_seed(OptionSharedMergeSeed(&mut destination.placement_policy_ref))?;
+    } else if go_json_field_matches(&key, "read_only") {
+        map.next_value_seed(NullNoopSeed(&mut destination.read_only))?;
     } else {
         ignore_unknown(&mut map)?;
     }
@@ -131,7 +135,7 @@ impl DBInfo {
 impl Serialize for DBInfo {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // Field order is Go's declaration order, which `encoding/json` preserves.
-        let mut value = serializer.serialize_struct("DBInfo", 7)?;
+        let mut value = serializer.serialize_struct("DBInfo", 8)?;
         value.serialize_field("id", &self.id)?;
         value.serialize_field("db_name", &self.name)?;
         value.serialize_field("charset", &self.charset)?;
@@ -139,6 +143,7 @@ impl Serialize for DBInfo {
         value.serialize_field("Deprecated", &DeprecatedTables)?;
         value.serialize_field("state", &self.state)?;
         value.serialize_field("policy_ref_info", &self.placement_policy_ref)?;
+        value.serialize_field("read_only", &self.read_only)?;
         value.end()
     }
 }

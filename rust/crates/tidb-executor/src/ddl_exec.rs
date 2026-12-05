@@ -389,7 +389,7 @@ pub trait DdlExec {
                 if let Some(policy) = resolved.placement_policy {
                     parts.push(vec![tidb_ast::DatabaseOption::PlacementPolicy(policy)]);
                 }
-                if parts.is_empty() && resolved.tiflash_replica.is_none() {
+                if parts.is_empty() && resolved.tiflash_replica.is_none() && resolved.read_only.is_none() {
                     parts.push(Vec::new());
                 }
                 for options in parts {
@@ -404,6 +404,17 @@ pub trait DdlExec {
                         .clone()
                         .unwrap_or_else(|| self.current_database().to_owned());
                     self.modify_schema_set_tiflash_replica(sql, stmt, &name, count, &labels)?;
+                }
+                // Go `AlterSchema` (bf712cf67f6): the read-only change runs
+                // last, as `modifySchemaReadOnlyState`.
+                if let Some(read_only) = resolved.read_only {
+                    let part = Stmt::Ddl(tidb_ast::NodeBox::new(DdlStmt::AlterDatabase {
+                        name: name.clone(),
+                        options: vec![tidb_ast::DatabaseOption::ReadOnly(
+                            if read_only { "1" } else { "0" }.to_owned(),
+                        )],
+                    }));
+                    self.run_executor_statement(sql, &part).map_err(map_error)?;
                 }
                 return Ok(());
             }

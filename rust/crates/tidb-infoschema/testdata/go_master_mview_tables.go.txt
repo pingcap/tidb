@@ -1,4 +1,5 @@
-// Go master 2a6eb11aeb9 pkg/infoschema/tables.go: the materialized view tables (bb23c552354).
+// Go master 2a6eb11aeb9 pkg/infoschema/tables.go: the materialized view tables (bb23c552354),
+// and 727915525b9's SCHEMATA_EXTENSIONS (bf712cf67f6).
 
 
 var tableTiDBMViewsCols = []columnInfo{
@@ -42,9 +43,16 @@ var tableTiDBTableMViewDependenciesCols = []columnInfo{
 	{name: "MVIEW_NAME", tp: mysql.TypeVarchar, size: 64, flag: mysql.NotNullFlag},
 }
 
+var tableSchemataExtensions = []columnInfo{
+	{name: "CATALOG_NAME", tp: mysql.TypeVarchar, size: 64},
+	{name: "SCHEMA_NAME", tp: mysql.TypeVarchar, size: 64},
+	{name: "OPTIONS", tp: mysql.TypeVarchar, size: 256},
+}
+
 var tableNameToColumns = map[string][]columnInfo{
 	TableTiDBMViews:                         tableTiDBMViewsCols,
 	TableTiDBMLogs:                          tableTiDBMLogsCols,
 	TableTiDBTableMViewDependencies:         tableTiDBTableMViewDependenciesCols,
+	TableSchemataExtensions:                 tableSchemataExtensions,
 }
 

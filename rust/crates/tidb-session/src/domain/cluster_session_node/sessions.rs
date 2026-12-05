@@ -320,6 +320,10 @@ impl DomainSessions for Domain {
         });
         let mut session = Session::over_catalog(crate::SharedCatalog::new((*loaded).clone()), node);
         session.set_transaction_store(Box::new(storage.clone()));
+        // Go reads TIDB_TRX for internal work through the domain's session
+        // manager (`InfoSyncer().GetSessionManager()`; `CLUSTER_TIDB_TRX`
+        // through the server's): the database read-only drain needs it.
+        session.set_domain_process_registry(self.processes.clone());
         session.set_stats_handle(stats_handle);
         session.set_global_binding_slot(self.binding_handle_slot());
         session.set_global_id_generator(Arc::new(ClusterGlobalIds {

@@ -88,6 +88,10 @@ impl_go_json_merge_object!(ModifySchemaArgs, destination, map, key, {
         map.next_value_seed(NullNoopSeed(&mut *destination.to_collate.write()))?;
     } else if go_json_field_matches(&key, "policy_ref") {
         map.next_value_seed(OptionSharedMergeSeed(&mut *destination.policy_ref.write()))?;
+    } else if go_json_field_matches(&key, "read_only") {
+        map.next_value_seed(NullNoopSeed(&mut *destination.read_only.write()))?;
+    } else if go_json_field_matches(&key, "ddl_start_ts") {
+        map.next_value_seed(NullNoopSeed(&mut *destination.ddl_start_ts.write()))?;
     } else {
         ignore_unknown(&mut map)?;
     }

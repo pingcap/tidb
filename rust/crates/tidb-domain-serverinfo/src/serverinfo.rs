@@ -89,6 +89,11 @@ pub struct StaticInfo {
     /// Go `JSONServerID`: the marshal/unmarshal carrier for the id.
     #[serde(rename = "server_id", default)]
     pub json_server_id: u64,
+    /// Go `SchemaReadOnly`: this node preserves and enforces
+    /// `DBInfo.ReadOnly` (bf712cf67f6); older nodes omit it, which keeps a
+    /// rolling upgrade from activating read-only mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub schema_read_only: bool,
 }
 
 impl std::fmt::Debug for StaticInfo {
@@ -108,6 +113,7 @@ impl std::fmt::Debug for StaticInfo {
             // is an address, not content.
             .field("server_id_getter", &self.server_id_getter.is_some())
             .field("json_server_id", &self.json_server_id)
+            .field("schema_read_only", &self.schema_read_only)
             .finish()
     }
 }
@@ -251,6 +257,7 @@ mod tests {
                 assumed_keyspace: String::new(),
                 server_id_getter: Some(std::sync::Arc::new(|| 42)),
                 json_server_id: 0,
+                schema_read_only: false,
             },
             dynamic_info: DynamicInfo {
                 labels: [("foo".to_owned(), "bar".to_owned())].into_iter().collect(),

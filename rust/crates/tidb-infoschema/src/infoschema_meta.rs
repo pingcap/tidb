@@ -3660,6 +3660,37 @@ const TIDB_TABLE_MVIEW_DEPENDENCIES_COLUMNS: &[InfoColumn] = &[
     },
 ];
 
+/// Go `tableSchemataExtensions` (bf712cf67f6).
+const SCHEMATA_EXTENSIONS_COLUMNS: &[InfoColumn] = &[
+    InfoColumn {
+        name: "CATALOG_NAME",
+        tp: FieldTypeCode::Varchar,
+        size: 64,
+        decimal: 0,
+        flag: 0,
+        deflt: None,
+        comment: None,
+    },
+    InfoColumn {
+        name: "SCHEMA_NAME",
+        tp: FieldTypeCode::Varchar,
+        size: 64,
+        decimal: 0,
+        flag: 0,
+        deflt: None,
+        comment: None,
+    },
+    InfoColumn {
+        name: "OPTIONS",
+        tp: FieldTypeCode::Varchar,
+        size: 256,
+        decimal: 0,
+        flag: 0,
+        deflt: None,
+        comment: None,
+    },
+];
+
 /// Go `tableKeyspaceMetaCols`.
 const KEYSPACE_META_COLUMNS: &[InfoColumn] = &[
     InfoColumn {
@@ -8977,6 +9008,7 @@ const SERVED_TABLES: &[(&str, &[InfoColumn])] = &[
     ("DDL_JOBS", DDL_JOBS_COLUMNS),
     ("FILES", FILES_COLUMNS),
     ("KEYSPACE_META", KEYSPACE_META_COLUMNS),
+    ("SCHEMATA_EXTENSIONS", SCHEMATA_EXTENSIONS_COLUMNS),
     ("TIDB_MVIEWS", TIDB_MVIEWS_COLUMNS),
     ("TIDB_MLOGS", TIDB_MLOGS_COLUMNS),
     ("TIDB_TABLE_MVIEW_DEPENDENCIES", TIDB_TABLE_MVIEW_DEPENDENCIES_COLUMNS),

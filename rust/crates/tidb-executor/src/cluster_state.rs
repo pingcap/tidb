@@ -567,8 +567,13 @@ impl ViewerState {
         use tidb_datatype::{core_time_from_datetime, Datum, MysqlEnum, Time, TimeType};
 use tidb_charset::Collation;
 
-        let Some(registry) =
-            registry.or_else(|| self.registry.as_ref())
+        // Go (bf712cf67f6): an internal reader, which has no session manager
+        // of its own, reads the domain's (`InfoSyncer().GetSessionManager()`;
+        // `CLUSTER_TIDB_TRX` the server's): the database read-only drain
+        // scans it.
+        let Some(registry) = registry
+            .or(self.domain_registry.as_ref())
+            .or_else(|| self.registry.as_ref())
         else {
             return Ok(Vec::new());
         };

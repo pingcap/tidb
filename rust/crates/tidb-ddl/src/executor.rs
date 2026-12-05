@@ -709,6 +709,13 @@ pub fn create_schema_with_info<E: ExecutorStore>(
     on_exist: crate::OnExist,
     context: &dyn DdlSessionContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
+    // Go (bf712cf67f6): a read-only database (BR restore carries the flag)
+    // needs every node to enforce it.
+    if info.read_only {
+        crate::cluster_ddl::alter_schema::check_schema_read_only_compatibility()
+            .map_err(crate::real_tikv_ddl::ClusterDdlError::from)
+            .map_err(cluster_ddl_error)?;
+    }
     let result = executor.with_meta(context, |snapshot, start_ts, upgrading| {
         crate::cluster_ddl::create_schema::create_schema_with_info(
             snapshot, info, on_exist, context, start_ts, upgrading,
@@ -838,6 +845,8 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
                 // persistent job is submitted. Local temporary-table DDL
                 // submits no job and remains available.
                 check_user_ddl_job_allowed(context, spec.job.type_)?;
+                let mut spec = spec;
+                mark_check_schema_read_only(&mut spec, context);
                 let spec = match capture_job_for_test(spec) {
                     Ok(()) => {
                         return Ok(ClusterDdlReport::AlreadySatisfied {
@@ -1358,6 +1367,22 @@ pub fn alter_schema<E: ExecutorStore>(
                 snapshot,
                 &name,
                 &policy,
+                context.as_ref(),
+                start_ts,
+                upgrading,
+            )
+        })?;
+    }
+    if let Some(read_only) = options.read_only {
+        report = executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
+            crate::cluster_ddl::alter_schema::modify_schema_read_only_state(
+                snapshot,
+                &name,
+                read_only,
+                // Go `TxnCtx.StartTS`: a DDL statement here runs outside a
+                // session transaction, so no transaction of its own is
+                // excluded from the drain.
+                0,
                 context.as_ref(),
                 start_ts,
                 upgrading,
@@ -1916,4 +1941,36 @@ pub fn capture_ddl_job_for_test<R>(run: impl FnOnce() -> R) -> (R, Option<crate:
     let out = run();
     let job = CAPTURED_JOB.with(|slot| slot.borrow_mut().take().flatten());
     (out, job)
+}
+
+/// Go `DoDDLJobWrapper`'s `job.CheckSchemaReadOnly` (bf712cf67f6): a job can
+/// wait behind a read-only transition after its SQL passed preprocessing,
+/// so the submitter's bypass decision is persisted for the owner, which
+/// rechecks the job's exclusive databases before its first step.
+fn mark_check_schema_read_only(spec: &mut tidb_ddl_jobsubmit::JobSpec, context: &dyn DdlSessionContext) {
+    use tidb_model::ActionType;
+    let job = &mut spec.job;
+    job.check_schema_read_only = !matches!(
+        job.type_,
+        ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY
+            | ActionType::ACTION_CREATE_SCHEMA
+            | ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS
+            | ActionType::ACTION_UNLOCK_TABLE
+    ) && !context.has_explicit_replica_writer_admin();
+    if job.check_schema_read_only {
+        job.check_schema_read_only = job.get_involving_schema_info().snapshot().iter().any(|target| {
+            target.mode == tidb_model::InvolvingSchemaInfoMode::EXCLUSIVE
+                && target.database.to_string() != tidb_model::job::INVOLVING_NONE
+                && !context.can_write_read_only_schema(&target.database.to_string())
+        });
+    }
+    if job.type_ == ActionType::ACTION_ALTER_TABLE_MODE {
+        if let tidb_model::JobArgsValue::AlterTableMode(Some(args)) = &spec.args {
+            if args.read().table_mode.get() == tidb_model::TableMode::NORMAL {
+                // Completing an authorized import only publishes operational
+                // metadata.
+                spec.job.check_schema_read_only = false;
+            }
+        }
+    }
 }

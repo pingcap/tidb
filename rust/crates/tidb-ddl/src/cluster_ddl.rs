@@ -277,7 +277,9 @@ pub fn database_charset_collation(
             // Resolved when the statement is planned.
             DatabaseOption::PlacementPolicy(_) => {}
             // Go's loop has no case for them.
-            DatabaseOption::Encryption(_) | DatabaseOption::SetTiFlashReplica { .. } => {}
+            DatabaseOption::Encryption(_)
+            | DatabaseOption::SetTiFlashReplica { .. }
+            | DatabaseOption::ReadOnly(_) => {}
         }
     }
 
@@ -2673,6 +2675,7 @@ pub fn supports_persisted_ddl_job(action: ActionType) -> bool {
             | ActionType::ACTION_ALTER_SEQUENCE
             | ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE
             | ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT
+            | ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY
             | ActionType::ACTION_CREATE_PLACEMENT_POLICY
             | ActionType::ACTION_ALTER_PLACEMENT_POLICY
             | ActionType::ACTION_DROP_PLACEMENT_POLICY
@@ -2871,6 +2874,9 @@ fn dispatch_persisted_action(
         ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE
         | ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT => {
             alter_schema::on_modify_schema_charset_and_collate(txn, active)
+        }
+        ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY => {
+            alter_schema::on_modify_schema_read_only(txn, active, sessions)
         }
         ActionType::ACTION_CREATE_PLACEMENT_POLICY => {
             placement_policy::on_create_placement_policy(
@@ -3254,6 +3260,22 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         } else {
             if !active.job.is_rollingback() {
                 active.job.state = JobState::RUNNING;
+                // Go `runOneJobStep` (bf712cf67f6): the owner rechecks the
+                // job's writable databases before its first step.
+                if active.job.check_schema_read_only {
+                    let job = active.job.clone();
+                    let checked = run_in_job_txn(snapshot, start_ts, &schema_state.worker, |txn| {
+                        alter_schema::check_schema_read_only_before_job(txn, &catalog, &job)?;
+                        Ok(job_control_step(&job))
+                    });
+                    if let Err(error) = checked {
+                        if error.mysql_error_code() == Some(tidb_errno::errcode::ErrSchemaInReadOnlyMode) {
+                            active.job.state = JobState::CANCELLED;
+                        }
+                        return Err(error);
+                    }
+                    active.job.check_schema_read_only = false;
+                }
                 // Go `jobCtx.shouldPollDDLJob()` (the outermost step; sub-job
                 // steps run in `multi_schema`): Go starts the job-cancelled
                 // checker here; this port starts it around a reorganization
@@ -4133,6 +4155,13 @@ fn plan_persisted_create_schema_job_step(
         .read()
         .clone();
     let mut db_info = submitted;
+    // Go `onCreateSchema` (bf712cf67f6): a read-only database needs every
+    // node to enforce the flag.
+    if db_info.read_only {
+        if let Err(error) = alter_schema::check_schema_read_only_compatibility() {
+            return Err(cancel_ddl_job(active, error));
+        }
+    }
     // Go `onCreateSchema`: the owner re-stamps the ID from the job.
     db_info.id = active.job.schema_id;
 
@@ -5075,6 +5104,9 @@ fn plan_cancel_persisted_ddl_job(
         }
         ActionType::ACTION_CREATE_MATERIALIZED_VIEW => {
             return materialized_view::rollingback_create_materialized_view(active);
+        }
+        ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY => {
+            return alter_schema::rollback_modify_schema_read_only(txn, active);
         }
         // Go `cancelOnlyNotHandledJob(job, model.StateNone)`.
         ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW => active.job.schema_state == SchemaState::NONE,

@@ -947,6 +947,14 @@ pub struct Session {
     /// account/role storage, while authorization readers treat the session
     /// as unrestricted.
     privilege_bypassed: bool,
+    /// Go `ctx.Value(schemaReadOnlyBypassKey{})` (bf712cf67f6): the
+    /// databases a trusted internal operation may write while read-only
+    /// (`WithInternalSchemaReadOnlyBypass`).
+    pub(crate) schema_read_only_bypass: Vec<String>,
+    /// Go `InfoSyncer().GetSessionManager()` for a session with no process
+    /// entry of its own (internal work): the node's process registry, which
+    /// `TIDB_TRX` reads in its place.
+    pub(crate) domain_process_registry: Option<tidb_sessmgr::ProcessRegistry>,
     /// Go `SessionVars.Rng`: the generator unseeded `RAND()` advances, shared
     /// across every statement of this session (unlike constant `RAND(N)`,
     /// which owns a fresh per-statement generator -- see `StmtContext`).
@@ -1256,6 +1264,8 @@ impl Session {
             extension_statement: None,
             auth_plugin_verification: None,
             privilege_bypassed: false,
+            schema_read_only_bypass: Vec::new(),
+            domain_process_registry: None,
             prepared_statements: prepared_statements::PreparedStore::default(),
             protocol_session_states: Default::default(),
             prepared_params: None,

@@ -542,6 +542,14 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::session_privilege_check(self)
     }
 
+    fn schema_read_only_write_check(&self) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
+        Session::schema_read_only_write_check(self)
+    }
+
+    fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
+        Session::sequence_read_only_check(self)
+    }
+
     fn dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck> {
         Session::dynamic_privilege_check(self)
     }

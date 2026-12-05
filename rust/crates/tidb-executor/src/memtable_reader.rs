@@ -107,6 +107,11 @@ pub struct ViewerState {
     /// The instance's connection registry, absent for a session no server
     /// front end owns.
     pub registry: Option<process::ProcessRegistry>,
+    /// Go `domain.GetDomain(sctx).InfoSyncer().GetSessionManager()`: the
+    /// node's registry, set only for an internal session (which has no
+    /// session manager of its own); only `TIDB_TRX` reads it, for
+    /// bf712cf67f6's read-only drain.
+    pub domain_registry: Option<process::ProcessRegistry>,
     /// This connection's id, user name, current schema, status text and
     /// resource group, which stand for it when there is no registry.
     pub connection_id: u64,

@@ -131,6 +131,9 @@ pub enum DatabaseOption {
     Encryption(String),
     /// `PLACEMENT POLICY = name`.
     PlacementPolicy(String),
+    /// Go `DatabaseOptionReadOnly`: `READ ONLY [=] {DEFAULT | 0 | 1}`, the
+    /// value as Go keeps it (`"DEFAULT"`, `"0"` or `"1"`).
+    ReadOnly(String),
     /// `SET TIFLASH REPLICA count [LOCATION LABELS 'label', ...]`.
     SetTiFlashReplica {
         /// Replica count.
@@ -159,6 +162,10 @@ impl DatabaseOption {
             Self::PlacementPolicy(name) => {
                 out.push_str("PLACEMENT POLICY = ");
                 out.push_str(&back_quote(name));
+            }
+            Self::ReadOnly(value) => {
+                out.push_str("READ ONLY = ");
+                out.push_str(value);
             }
             Self::SetTiFlashReplica { count, labels } => {
                 out.push_str("SET TIFLASH REPLICA ");
@@ -692,6 +699,9 @@ impl crate::Visitable for DatabaseOption {
                 let _ = field_0;
             }
             Self::PlacementPolicy(field_0) => {
+                let _ = field_0;
+            }
+            Self::ReadOnly(field_0) => {
                 let _ = field_0;
             }
             Self::SetTiFlashReplica { count, labels } => {

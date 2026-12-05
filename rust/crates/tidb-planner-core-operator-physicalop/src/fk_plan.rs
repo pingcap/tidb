@@ -44,6 +44,12 @@ pub trait ForeignKeyCatalog {
     /// that reference `table`, as `(child schema, child table, constraint)`,
     /// in schema/table then declaration order.
     fn referring(&self, database: &str, table: &str) -> Vec<(String, String, GoShared<FKInfo>)>;
+    /// Go `buildOnDeleteOrUpdateFKTrigger`'s read-only check (bf712cf67f6):
+    /// the child database's stored name when it is read-only and the
+    /// session may not write it (`privilege.CanWriteReadOnlySchema`).
+    fn read_only_child_schema(&self, _database: &str) -> Option<String> {
+        None
+    }
 
     /// Go `FindIndexByColumnsForForeignKey` over the table's columns at
     /// `columns` (offsets). The outer `None` is a missing access path, the
@@ -85,6 +91,9 @@ pub enum FkPlanError {
     /// Go `ErrProtectedTableMode` from `buildOnDeleteOrUpdateFKTrigger`'s
     /// `dbutil.CheckTableModeIsNormal`: the child table's name and mode.
     ProtectedTableMode(String, tidb_model::TableMode),
+    /// Go `ErrSchemaInReadOnlyMode` from `buildOnDeleteOrUpdateFKTrigger`
+    /// (bf712cf67f6): a cascade would write a read-only child database.
+    SchemaInReadOnlyMode(String),
     /// A message-only refusal.
     Unsupported(String),
 }
@@ -142,15 +151,15 @@ pub fn build_fk_triggers(
                 },
                 _ => FkTriggerKind::ParentCheck,
             };
-            if let Some(node) = compile_trigger(
-                catalog,
-                &child_db,
-                &child_table,
-                &fk,
-                kind,
-                action,
-                plan_ids,
-            )? {
+            let cascade = matches!(kind, FkTriggerKind::Cascade { .. });
+            if let Some(node) = compile_trigger(catalog, &child_db, &child_table, &fk, kind, action, plan_ids)? {
+                // Go (bf712cf67f6): a built cascade or SET NULL writes the
+                // child, so its database must not be read-only.
+                if cascade {
+                    if let Some(name) = catalog.read_only_child_schema(&child_db) {
+                        return Err(FkPlanError::SchemaInReadOnlyMode(name));
+                    }
+                }
                 nodes.push(node);
             }
         }

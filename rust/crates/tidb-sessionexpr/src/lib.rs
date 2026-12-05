@@ -238,6 +238,16 @@ pub trait PropSessionContext: Send + Sync {
         let _ = key;
         true
     }
+    /// Go `sequenceOperator.checkReadOnly`'s flag check (bf712cf67f6): a
+    /// sequence in a read-only database refuses NEXTVAL and SETVAL.
+    ///
+    /// # Errors
+    ///
+    /// `ErrSchemaInReadOnlyMode`.
+    fn check_sequence_read_only(&self, db: &str) -> Result<(), tidb_terror::TerrorError> {
+        let _ = db;
+        Ok(())
+    }
 }
 
 /// boundary: Go `sessionctx.Context`, narrowed to the accessors this package
@@ -1037,11 +1047,23 @@ impl<C: PropSessionContext + ?Sized + 'static> SequenceOperator for SessionSeque
     }
 
     fn get_sequence_next_val(&self) -> Result<i64, ExprOptError> {
+        self.check_read_only()?;
         self.tbl.get_sequence_next_val(&self.sctx, &self.db, &self.name).map_err(sequence_error)
     }
 
     fn set_sequence_val(&self, new_val: i64) -> Result<(i64, bool), ExprOptError> {
+        self.check_read_only()?;
         self.tbl.set_sequence_val(&self.sctx, new_val, &self.db, &self.name).map_err(sequence_error)
+    }
+}
+
+impl<C: PropSessionContext + ?Sized + 'static> SessionSequenceOperator<C> {
+    /// Go `sequenceOperator.checkReadOnly` (bf712cf67f6): a sequence write
+    /// rechecks its database's latest read-only flag.
+    fn check_read_only(&self) -> Result<(), ExprOptError> {
+        self.sctx.check_sequence_read_only(&self.db).map_err(sequence_error)?;
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/expression/sessionexpr/afterSequenceReadOnlyCheck", &mut ());
+        Ok(())
     }
 }
 

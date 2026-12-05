@@ -95,6 +95,7 @@ mod predicate_pushdown;
 mod prepared_params;
 mod primary_keys;
 mod repair_table;
+mod schema_read_only;
 mod select_clauses;
 mod select_into;
 mod session_schema_changes;

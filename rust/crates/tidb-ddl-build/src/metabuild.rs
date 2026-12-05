@@ -133,6 +133,14 @@ impl crate::session_context::DdlSessionContext for StmtContext {
         self.current_user_name().map(str::to_owned)
     }
 
+    fn has_explicit_replica_writer_admin(&self) -> bool {
+        self.can_write_read_only_schema(None)
+    }
+
+    fn can_write_read_only_schema(&self, database: &str) -> bool {
+        StmtContext::can_write_read_only_schema(self, Some(database))
+    }
+
     fn ddl_login_user(&self) -> Option<(String, String)> {
         let (user, host) = self.login_user_name()?.split_once('@')?;
         Some((user.to_owned(), host.to_owned()))

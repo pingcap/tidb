@@ -224,6 +224,7 @@ fn modify_schema_v1_switches_only_on_charset_action() {
         to_charset: GoField::new(GoString::from("utf8mb4")),
         to_collate: GoField::new(GoString::from("utf8mb4_bin")),
         policy_ref: GoField::new(Some(policy)),
+        ..Default::default()
     });
     let mut charset = Job {
         version: JobVersion::V1,
@@ -973,6 +974,7 @@ pub(crate) fn first_source_getter_matrix_round_trips_values_in_both_versions() {
             to_charset: GoField::new(GoString::from("aa")),
             to_collate: GoField::new(GoString::from("bb")),
             policy_ref: GoField::default(),
+            ..Default::default()
         });
         let mut charset_job = encoded_job(
             version,
@@ -1010,6 +1012,18 @@ pub(crate) fn first_source_getter_matrix_round_trips_values_in_both_versions() {
                 expected_id
             );
         }
+
+        // Go (bf712cf67f6): `ActionModifySchemaReadOnly` carries the flag and
+        // the submitter's start TS.
+        let read_only_args = GoShared::new(ModifySchemaArgs {
+            read_only: GoField::new(true),
+            ddl_start_ts: GoField::new(123),
+            ..Default::default()
+        });
+        let mut read_only_job = encoded_job(version, ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY, read_only_args);
+        let decoded = get_modify_schema_args(&mut read_only_job).unwrap().unwrap();
+        assert!(decoded.read().read_only.get());
+        assert_eq!(decoded.read().ddl_start_ts.get(), 123);
 
         for (action, id, replace, old_id, fk_check) in [
             (ActionType::ACTION_CREATE_TABLE, 100, false, 0, true),
@@ -1740,7 +1754,8 @@ pub(crate) fn go_test_get_rename_index_args() {
 
 /// Go `RecoverArgs` through `FillArgs` / `Encode` / `Decode`, against the
 /// bytes Go's own `model` package writes (`testdata/recover_args_go.txt`:
-/// v1 table, v1 schema, v2 table, v2 schema), and back through
+/// v1 table, v1 schema, v2 table, v2 schema; the schema rows' `DBInfo`
+/// carries Go master's `read_only`, bf712cf67f6), and back through
 /// `GetRecoverArgs`.
 #[test]
 fn recover_args_encode_and_decode_as_go() {

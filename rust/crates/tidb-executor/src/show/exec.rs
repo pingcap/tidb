@@ -322,7 +322,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
         if contents.tp == tidb_ast::ShowStmtType::CreateDatabase {
             let database = &contents.db_name;
-            let (reported, charset, placement) = self.with_catalog_mut(|catalog| {
+            let (reported, charset, placement, read_only) = self.with_catalog_mut(|catalog| {
                 let (reported, charset) =
                     catalog.database_definition(database).ok_or_else(|| {
                         DriverError::from(
@@ -333,12 +333,14 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 let placement = catalog
                     .database_placement_policy(database)
                     .map(|reference| reference.name.original().to_owned());
-                Ok((reported, charset, placement))
+                let read_only = catalog.schema_by_name(database).is_some_and(|info| info.read().read_only);
+                Ok((reported, charset, placement, read_only))
             })?;
             return Ok(crate::show::create_database::rows(
                 reported,
                 charset,
                 placement.as_deref(),
+                read_only,
                 contents.if_not_exists,
                 self.session_vars().sql_mode().has_ansi_quotes_mode(),
             ));

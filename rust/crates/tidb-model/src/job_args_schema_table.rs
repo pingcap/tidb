@@ -620,6 +620,21 @@ pub struct ModifySchemaArgs {
         skip_serializing_if = "field_shared_pointer_is_none"
     )]
     pub policy_ref: GoField<Option<GoShared<PolicyRefInfo>>>,
+    /// Go `ReadOnly`: the requested read-only state (bf712cf67f6).
+    #[serde(
+        rename = "read_only",
+        default,
+        skip_serializing_if = "field_is_default"
+    )]
+    pub read_only: GoField<bool>,
+    /// Go `DDLStartTS`: the submitting transaction's start ts, which the
+    /// read-only drain excludes.
+    #[serde(
+        rename = "ddl_start_ts",
+        default,
+        skip_serializing_if = "field_is_default"
+    )]
+    pub ddl_start_ts: GoField<u64>,
 }
 
 impl JobArgs for ModifySchemaArgs {
@@ -641,6 +656,11 @@ impl JobArgs for ModifySchemaArgs {
                 ColumnDefaultValue::Str(value.to_charset.get()).into(),
                 ColumnDefaultValue::Str(value.to_collate.get()).into(),
             ]);
+        } else if job.type_ == ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY {
+            return GoSharedSlice::from_vec(vec![
+                ColumnDefaultValue::Bool(value.read_only.get()).into(),
+                ColumnDefaultValue::Uint(value.ddl_start_ts.get()).into(),
+            ]);
         }
         GoSharedSlice::from_vec(vec![typed_pointer_any(
             model_type("PolicyRefInfo", GoTypeKind::Struct),
@@ -659,6 +679,12 @@ impl JobArgs for ModifySchemaArgs {
             decoder.decode(
                 &value.read().to_collate,
                 builtin_type("string", GoTypeKind::String),
+            )?;
+        } else if job.type_ == ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY {
+            decoder.decode(&value.read().read_only, builtin_type("bool", GoTypeKind::Bool))?;
+            decoder.decode(
+                &value.read().ddl_start_ts,
+                builtin_type("uint64", GoTypeKind::Uint64),
             )?;
         } else {
             decoder.decode(

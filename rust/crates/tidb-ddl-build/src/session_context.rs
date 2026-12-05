@@ -77,6 +77,18 @@ pub trait DdlSessionContext: Send + Sync {
     fn ddl_current_user(&self) -> Option<String> {
         None
     }
+    /// Go `privilege.HasExplicitReplicaWriterAdmin` (bf712cf67f6): an
+    /// authenticated session explicitly granted
+    /// `RESTRICTED_REPLICA_WRITER_ADMIN`; SUPER and internal sessions do not
+    /// imply it.
+    fn has_explicit_replica_writer_admin(&self) -> bool {
+        false
+    }
+    /// Go `privilege.CanWriteReadOnlySchema` (bf712cf67f6): the explicit
+    /// grant, or a trusted internal operation's bypass scoped to `database`.
+    fn can_write_read_only_schema(&self, _database: &str) -> bool {
+        self.has_explicit_replica_writer_admin()
+    }
     /// The connection's `(charset, collation)`.
     fn connection_charset_info(&self) -> (&str, &str);
     /// The session time zone.
@@ -145,6 +157,14 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
 
     fn ddl_current_user(&self) -> Option<String> {
         (**self).ddl_current_user()
+    }
+
+    fn has_explicit_replica_writer_admin(&self) -> bool {
+        (**self).has_explicit_replica_writer_admin()
+    }
+
+    fn can_write_read_only_schema(&self, database: &str) -> bool {
+        (**self).can_write_read_only_schema(database)
     }
 
     fn enable_row_level_checksum(&self) -> bool {

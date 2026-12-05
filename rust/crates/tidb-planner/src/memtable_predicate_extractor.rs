@@ -2051,7 +2051,7 @@ impl MemTableExtractor {
             "TABLES" => info_schema(Kind::Tables),
             "PARTITIONS" => info_schema(Kind::Partitions),
             "STATISTICS" => info_schema(Kind::Statistics),
-            "SCHEMATA" => info_schema(Kind::Schemata),
+            "SCHEMATA" | "SCHEMATA_EXTENSIONS" => info_schema(Kind::Schemata),
             "SEQUENCES" => info_schema(Kind::Sequence),
             "TIDB_INDEX_USAGE" => info_schema(Kind::TiDBIndexUsage),
             "DDL_JOBS" => info_schema(Kind::Ddl),

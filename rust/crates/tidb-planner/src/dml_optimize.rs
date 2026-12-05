@@ -42,7 +42,7 @@ use tidb_planner_core_operator_physicalop::fk_plan::{FkPlanError, ForeignKeyCata
 
 pub use tidb_planner_core_operator_physicalop::fk_plan::FkPlanSpec;
 
-struct CatalogForeignKeys<'a>(&'a SessionExtendedInfoSchema);
+struct CatalogForeignKeys<'a>(&'a SessionExtendedInfoSchema, &'a StmtContext);
 
 impl ForeignKeyCatalog for CatalogForeignKeys<'_> {
     fn table(
@@ -66,6 +66,13 @@ impl ForeignKeyCatalog for CatalogForeignKeys<'_> {
         tidb_model::GoShared<tidb_model::table::FKInfo>,
     )> {
         referring(self.0, database, table)
+    }
+
+    fn read_only_child_schema(&self, database: &str) -> Option<String> {
+        let schema = self.0.schema_by_name(database)?;
+        let schema = schema.read();
+        (schema.read_only && !self.1.can_write_read_only_schema(Some(schema.name.lowercase())))
+            .then(|| schema.name.original().to_owned())
     }
 
     fn lookup_index(
@@ -123,7 +130,7 @@ pub fn build_fk_triggers(
         }
     }
     tidb_planner_core_operator_physicalop::fk_plan::build_fk_triggers(
-        &CatalogForeignKeys(catalog),
+        &CatalogForeignKeys(catalog, ctx),
         ctx.foreign_key_checks(),
         operator,
         &spec,
@@ -139,6 +146,9 @@ pub fn build_fk_triggers(
         FkPlanError::ProtectedTableMode(table, mode) => DriverError::from(
             tidb_infoschema::check_table_mode_is_normal(&table, mode)
                 .expect_err("the child table is not in TableModeNormal"),
+        ),
+        FkPlanError::SchemaInReadOnlyMode(name) => DriverError::from(
+            tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.into()]),
         ),
         FkPlanError::Unsupported(message) => DriverError::unsupported(message),
     })

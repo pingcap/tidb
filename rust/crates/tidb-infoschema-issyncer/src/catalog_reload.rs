@@ -487,6 +487,17 @@ fn apply_schema_diff<S: MetaSnapshot>(
                 loaded.placement_policy_ref = fresh.placement_policy_ref;
             },
         ),
+        // Go `applyModifySchemaReadOnly` (bf712cf67f6): the database read
+        // back from meta lends the cached one its flag.
+        ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY => modify_schema(
+            snapshot,
+            catalog,
+            version,
+            diff.schema_id,
+            |loaded, fresh| {
+                loaded.read_only = fresh.read_only;
+            },
+        ),
         // Go `applyCreateOrAlterResourceGroup` (`builder_misc.go:74-86`):
         // the group the diff names, read back from meta, replaces the one of
         // that name.
@@ -1027,6 +1038,10 @@ fn refresh_meta<S: MetaSnapshot>(
         let present = catalog.schema_by_id(schema_id).is_some();
         if present {
             catalog.edit_schema_by_id(schema_id, |loaded| {
+                // Go (bf712cf67f6): `needsReadOnlyUpdate`.
+                if loaded.read_only != fresh.read_only {
+                    loaded.read_only = fresh.read_only;
+                }
                 if loaded.charset != fresh.charset || loaded.collate != fresh.collate {
                     loaded.charset = fresh.charset;
                     loaded.collate = fresh.collate;

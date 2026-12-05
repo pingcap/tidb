@@ -79,6 +79,32 @@ use crate::status_endpoint_claim::{
 
 use tidb_ddl_util::DDL_OWNER_KEY;
 
+/// Go `infosync.globalInfoSyncer`'s server-info half: the syncer of the
+/// process's node domain, installed as Go's `GlobalInfoSyncerInit` does.
+static GLOBAL_SYNCER: std::sync::RwLock<Option<Arc<Syncer>>> = std::sync::RwLock::new(None);
+
+/// Installs (or, with `None`, clears) the process's global server-info
+/// syncer (Go `GlobalInfoSyncerInit` / `setGlobalInfoSyncer`).
+pub fn set_global_syncer(syncer: Option<Arc<Syncer>>) {
+    *GLOBAL_SYNCER.write().unwrap_or_else(std::sync::PoisonError::into_inner) = syncer;
+}
+
+/// Every server's info through the process's global syncer, the seam Go's
+/// `infosync.GetAllServerInfo` reads through `getGlobalInfoSyncer()`.
+///
+/// # Errors
+///
+/// Go `getGlobalInfoSyncer`'s "infoSyncer is not initialized" before a
+/// node installs one, or the syncer's own read error.
+pub fn get_all_server_info_global() -> Result<HashMap<String, ServerInfo>, String> {
+    let syncer = GLOBAL_SYNCER
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .ok_or_else(|| "infoSyncer is not initialized".to_owned())?;
+    syncer.get_all_server_info()
+}
+
 /// Go `owner.DeleteOwnerKeyByID`: deletes the campaign key under
 /// `owner_path` whose owner ID is `id`.
 fn delete_owner_key_by_id(etcd: &dyn EtcdOps, owner_path: &str, id: &str) {
@@ -722,6 +748,7 @@ pub fn server_info_from_config(
                 git_hash: git_hash.to_owned(),
             },
             server_id_getter,
+            schema_read_only: true,
             ..crate::serverinfo::StaticInfo::default()
         },
         dynamic_info: crate::serverinfo::DynamicInfo {

@@ -823,6 +823,15 @@ pub struct Job {
     /// Deprecated flag for execution on the client-connected TiDB.
     #[serde(rename = "local_mode", default)]
     pub local_mode: bool,
+    /// Go `CheckSchemaReadOnly`: the owner rechecks writable schemas before
+    /// the first step; the submitter's explicit replica-writer bypass clears
+    /// it, and a multi-schema parent consumes it before creating sub-jobs.
+    #[serde(
+        rename = "check_schema_read_only",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub check_schema_read_only: bool,
     /// SQL mode used to execute the DDL statement.
     #[serde(rename = "sql_mode", default)]
     pub sql_mode: i64,

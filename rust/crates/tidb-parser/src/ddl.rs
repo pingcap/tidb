@@ -260,6 +260,34 @@ impl Parser {
         } else {
             Some(self.parse_ident_like_name()?)
         };
+        // Go `AlterDatabaseOptionList`'s `"READ" "ONLY" EqOpt
+        // DatabaseReadOnlyOpt` arm (bf712cf67f6): the statement's only
+        // option, `DEFAULT` or the number 0 or 1.
+        if self.is_kw("READ") && self.is_kw_at(1, "ONLY") {
+            self.bump();
+            self.bump();
+            if self.is_op("=") {
+                self.bump();
+            }
+            let value = if self.is_kw("DEFAULT") {
+                self.bump();
+                "DEFAULT"
+            } else {
+                let token = self.peek().clone();
+                if token.kind != TokenKind::IntLit {
+                    return Err(self.err_here("expected DEFAULT, 0 or 1 after READ ONLY"));
+                }
+                match token.text.parse::<u64>() {
+                    Ok(0) => "0",
+                    Ok(1) => "1",
+                    _ => return Err(self.err_here("READ ONLY takes DEFAULT, 0 or 1")),
+                }
+            };
+            if value != "DEFAULT" {
+                self.bump();
+            }
+            return Ok((name, vec![DatabaseOption::ReadOnly(value.to_owned())]));
+        }
         let options = self.parse_database_options()?;
         if options.is_empty() {
             return Err(self.err_here("expected an ALTER DATABASE option"));
@@ -270,6 +298,7 @@ impl Parser {
     fn starts_alter_database_option(&self) -> bool {
         self.is_kw("CHARACTER")
             || self.is_kw("CHAR")
+            || (self.is_kw("READ") && self.is_kw_at(1, "ONLY"))
             || self.is_kw("COLLATE")
             || self.is_kw("DEFAULT")
             || self.is_kw("ENCRYPTION")

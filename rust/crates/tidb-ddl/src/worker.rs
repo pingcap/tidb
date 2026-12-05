@@ -4239,7 +4239,26 @@ where
 /// (`appendMultiChangeWarningsToOwnerCtx`). A job's own `Warning` never
 /// reaches the client.
 fn synced_job_warnings(job: &tidb_model::Job) -> Vec<tidb_context::SqlWarn> {
-    let mut warnings = reorg_meta_warnings(job);
+    let mut warnings = Vec::new();
+    // Go (bf712cf67f6): a read-only change that published no version left
+    // the database as it was.
+    if job.type_ == tidb_model::ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY {
+        if let Some(binlog) = &job.binlog_info {
+            let binlog = binlog.read();
+            if let (0, Some(database)) = (binlog.schema_version, &binlog.db_info) {
+                let database = database.read();
+                warnings.push(tidb_context::SqlWarn::new(
+                    tidb_context::WarningLevel::Note,
+                    tidb_context::WarnErr::Message(format!(
+                        "database {} is already in the {} state",
+                        database.name.original(),
+                        if database.read_only { "read-only" } else { "read-write" }
+                    )),
+                ));
+            }
+        }
+    }
+    warnings.extend(reorg_meta_warnings(job));
     if job.type_ == tidb_model::ActionType::ACTION_MULTI_SCHEMA_CHANGE {
         if let Some(info) = &job.multi_schema_info {
             for sub in info.read().sub_jobs.iter_deref() {

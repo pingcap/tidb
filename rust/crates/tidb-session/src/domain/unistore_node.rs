@@ -740,6 +740,8 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             config.report_status,
         ),
     );
+    // Go `GlobalInfoSyncerInit`: the process's global info syncer.
+    tidb_domain_serverinfo::serverinfo_syncer::set_global_syncer(Some(Arc::clone(&server_info)));
     let stats_owner: Arc<dyn tidb_owner::Manager> = Arc::new(tidb_owner::MockManager::new(
         tidb_owner::Context::background(),
         server_info.get_local_server_info().static_info.id.clone(),

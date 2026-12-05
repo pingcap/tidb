@@ -47,6 +47,11 @@ macro_rules! ddl_std_errors {
     };
 }
 
+/// Source `dbterror.ErrSchemaInReadOnlyMode` (bf712cf67f6): rejects writes
+/// to a read-only database.
+pub static ERR_SCHEMA_IN_READ_ONLY_MODE: LazyLock<TerrorError> =
+    LazyLock::new(|| super::CLASS_SCHEMA.new_std(errcode::ErrSchemaInReadOnlyMode));
+
 ddl_std_errors! {
     /// Source `dbterror.ErrInvalidWorker`.
     ERR_INVALID_WORKER => errcode::ErrInvalidDDLWorker,
@@ -58,6 +63,8 @@ ddl_std_errors! {
     ERR_INVALID_DDL_JOB => errcode::ErrInvalidDDLJob,
     /// Source `dbterror.ErrCancelledDDLJob`.
     ERR_CANCELLED_DDL_JOB => errcode::ErrCancelledDDLJob,
+    /// Source `dbterror.ErrAccessSystemDBRejected` (bf712cf67f6).
+    ERR_ACCESS_SYSTEM_DB_REJECTED => errcode::ErrAccessSysDBRejected,
     /// Source `dbterror.ErrPausedDDLJob`.
     ERR_PAUSED_DDL_JOB => errcode::ErrPausedDDLJob,
     /// Source `dbterror.ErrBDRRestrictedDDL`.
@@ -777,6 +784,8 @@ pub(crate) fn fixture_entries() -> Vec<(&'static str, &'static TerrorError)> {
         ("ErrCantDecodeRecord", &*ERR_CANT_DECODE_RECORD),
         ("ErrInvalidDDLJob", &*ERR_INVALID_DDL_JOB),
         ("ErrCancelledDDLJob", &*ERR_CANCELLED_DDL_JOB),
+        ("ErrAccessSystemDBRejected", &*ERR_ACCESS_SYSTEM_DB_REJECTED),
+        ("ErrSchemaInReadOnlyMode", &*ERR_SCHEMA_IN_READ_ONLY_MODE),
         ("ErrPausedDDLJob", &*ERR_PAUSED_DDL_JOB),
         ("ErrBDRRestrictedDDL", &*ERR_BDR_RESTRICTED_DDL),
         (

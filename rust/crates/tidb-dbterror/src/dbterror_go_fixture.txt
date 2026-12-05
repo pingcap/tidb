@@ -226,3 +226,5 @@ ErrStorageClassInvalidSpec8271ddl:8271Invalid storage class: %s
 ErrCannotSetAffinityOnTable8266ddl:8266Can not set %s on a %s.
 ErrInvalidTableAffinity8266ddl:8266Invalid AFFINITY %s
 ErrForbiddenDDL8267ddl:8267%s is forbidden
+ErrAccessSystemDBRejected3552ddl:3552Access to system schema '%s' is rejected.
+ErrSchemaInReadOnlyMode3989schema:3989Schema '%s' is in read only mode.

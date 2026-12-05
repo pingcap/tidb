@@ -130,6 +130,28 @@ pub trait PreprocessContext {
         &self,
         path: &[String],
     ) -> Result<Option<tidb_model::GoShared<tidb_model::TableInfo>>, PlanError>;
+    /// Go `p.ensureInfoSchema().SchemaByName(db)` (bf712cf67f6): the
+    /// database's stored name when it exists and is read-only in the
+    /// statement's schema.
+    fn read_only_schema(&self, _db: &str) -> Option<String> {
+        None
+    }
+    /// Go `GetLatestISWithoutSessExt().SchemaByName(db).ReadOnly`
+    /// (bf712cf67f6): local temporary tables are not protected by MDL or
+    /// transaction draining, so their writes read the latest flag.
+    fn latest_read_only_schema(&self, _db: &str) -> Option<String> {
+        None
+    }
+    /// Go `privilege.CanWriteReadOnlySchema(sctx, db)` (bf712cf67f6).
+    fn can_write_read_only_schema(&self, _db_lower: &str) -> bool {
+        false
+    }
+    /// Go `resolveCtx.GetTableName(tbl)`'s `DBInfo` and `TableInfo` for a
+    /// statement table (bf712cf67f6): the stored database name and table
+    /// metadata, `None` when it does not resolve to a table (a CTE).
+    fn resolved_table(&self, _path: &[String]) -> Option<(String, tidb_model::GoShared<tidb_model::TableInfo>)> {
+        None
+    }
 }
 
 /// Go `PreprocessorReturn` and what the walk learns for its callers.
@@ -541,8 +563,445 @@ impl Visitor for Preprocessor<'_> {
                 }
             }
         }
+        // Go `Leave`'s `p.checkSchemaReadOnlyInStmt(in)` (bf712cf67f6).
+        self.check_schema_read_only_in_stmt(node);
         self.err.is_none()
     }
+}
+
+/// The database a statement path names: its schema, or the session's
+/// current database for an unqualified name (Go `handleTableName` fills
+/// `TableName.Schema` before `Leave`).
+fn path_schema(path: &[String], current_db: &str) -> String {
+    match path {
+        [schema, _] => schema.clone(),
+        _ => current_db.to_owned(),
+    }
+}
+
+impl Preprocessor<'_> {
+    /// Go `checkLocalTemporaryTableReadOnly` (bf712cf67f6): a local
+    /// temporary table is not protected by MDL or transaction draining, so
+    /// its write reads the latest flag even inside an older transaction.
+    fn check_local_temporary_table_read_only(&mut self, path: &[String]) {
+        if self.err.is_some() || !self.ctx.is_local_temporary_table(path) {
+            return;
+        }
+        let db = path_schema(path, self.ctx.current_db());
+        if let Some(name) = self.ctx.latest_read_only_schema(&db) {
+            if !self.ctx.can_write_read_only_schema(&go_to_lower(name.clone())) {
+                self.err = Some(PlanError::from(
+                    tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.into()]),
+                ));
+            }
+        }
+    }
+
+    /// The stored database names of `tables` that resolve to a table and
+    /// that `matches` accepts (Go `schemasForMatchingTables`).
+    fn schemas_for_matching_tables(
+        &mut self,
+        tables: &[(Vec<String>, String)],
+        matches: impl Fn(&str, &tidb_model::TableInfo) -> bool,
+    ) -> Vec<String> {
+        let mut names = Vec::new();
+        for (path, visible) in tables {
+            let Some((db, info)) = self.ctx.resolved_table(path) else {
+                continue;
+            };
+            if !matches(visible, &info.read()) {
+                continue;
+            }
+            names.push(db);
+            self.check_local_temporary_table_read_only(path);
+        }
+        names
+    }
+
+    /// Go `extractUpdateSchemas` (bf712cf67f6): every schema a SET column
+    /// may name, so name-resolution ambiguity cannot bypass the guard.
+    fn extract_update_schemas(&mut self, update: &tidb_ast::UpdateStmt) -> Vec<String> {
+        let mut refs = Vec::new();
+        match &update.kind {
+            tidb_ast::UpdateKind::Single(table) => refs.push(table),
+            tidb_ast::UpdateKind::Multi { from, .. } => collect_join_tables(from, &mut refs),
+        }
+        let tables: Vec<(Vec<String>, String)> =
+            refs.iter().map(|table| (table.name.clone(), table_ref_visible_name(table))).collect();
+        let mut names = Vec::new();
+        for assignment in &update.assignments {
+            let (schema, table, column) = match assignment.col.as_slice() {
+                [schema, table, column] => (go_to_lower(schema.clone()), go_to_lower(table.clone()), go_to_lower(column.clone())),
+                [table, column] => (String::new(), go_to_lower(table.clone()), go_to_lower(column.clone())),
+                [column] => (String::new(), String::new(), go_to_lower(column.clone())),
+                _ => continue,
+            };
+            if !schema.is_empty() {
+                names.push(assignment.col[0].clone());
+                for (path, _) in &tables {
+                    let name = go_to_lower(path.last().cloned().unwrap_or_default());
+                    if self.ctx.resolved_table(path).is_some_and(|(db, _)| go_to_lower(db) == schema)
+                        && (table.is_empty() || table == name)
+                    {
+                        self.check_local_temporary_table_read_only(path);
+                    }
+                }
+                continue;
+            }
+            names.extend(self.schemas_for_matching_tables(&tables, |visible, info| {
+                if !update_assignment_targets_table(info, &column) {
+                    return false;
+                }
+                table.is_empty() || table == go_to_lower(visible.to_owned())
+            }));
+        }
+        names
+    }
+
+    /// Go `extractMultiDeleteSchemas` (bf712cf67f6): each target the FROM
+    /// provides as an updatable table, through `resolveMultiDeleteTarget`.
+    fn extract_multi_delete_schemas(
+        &mut self,
+        targets: &[Vec<String>],
+        from: &tidb_ast::Join,
+        ctes: &[String],
+    ) -> Vec<String> {
+        let current_db = go_to_lower(self.ctx.current_db().to_owned());
+        let mut updatable = std::collections::BTreeMap::new();
+        let mut by_key = std::collections::BTreeMap::new();
+        collect_delete_table_names(
+            &tidb_ast::JoinNode::Join(Box::new(from.clone())),
+            &current_db,
+            ctes,
+            &mut updatable,
+            &mut by_key,
+        );
+        let mut names = Vec::new();
+        for target in targets {
+            let (schema, name) = match target.as_slice() {
+                [schema, name] => (go_to_lower(schema.clone()), go_to_lower(name.clone())),
+                [name] => (String::new(), go_to_lower(name.clone())),
+                _ => continue,
+            };
+            let mut key = name.clone();
+            let mut found = if schema.is_empty() { updatable.get(&key).copied() } else { None };
+            if found.is_none() {
+                key = if schema.is_empty() { format!("{current_db}.{name}") } else { format!("{schema}.{name}") };
+                found = updatable.get(&key).copied();
+            }
+            // The planner reports an unknown or non-updatable target.
+            let (Some(true), Some(path)) = (found, by_key.get(&key)) else {
+                continue;
+            };
+            let path: &Vec<String> = path;
+            if let Some((db, _)) = self.ctx.resolved_table(path) {
+                names.push(db);
+                self.check_local_temporary_table_read_only(path);
+            }
+        }
+        names
+    }
+
+    /// Go `extractSchema` (bf712cf67f6): the databases `node` writes.
+    fn extract_schema(&mut self, node: &dyn Any) -> Vec<String> {
+        use tidb_ast::DdlStmt;
+        let current_db = self.ctx.current_db().to_owned();
+        let schema = |path: &[String]| path_schema(path, &current_db);
+        if let Some(ddl) = node.downcast_ref::<DdlStmt>() {
+            return match ddl {
+                DdlStmt::CreateTable(create) => vec![schema(&create.name)],
+                DdlStmt::CreateView(view) => vec![schema(&view.name)],
+                DdlStmt::AlterView(view) => vec![schema(&view.name)],
+                DdlStmt::CreateMaterializedView(view) => vec![schema(&view.view_name)],
+                DdlStmt::CreateMaterializedViewLog(log) => vec![schema(&log.table)],
+                DdlStmt::DropMaterializedView(view) => vec![schema(&view.view_name)],
+                DdlStmt::DropMaterializedViewLog(log) => vec![schema(&log.table)],
+                DdlStmt::AlterMaterializedViewLog(log) => vec![schema(&log.table)],
+                DdlStmt::AlterMaterializedView(view) => vec![schema(&view.view_name)],
+                DdlStmt::DropTable(drop) => drop.names.iter().map(|name| schema(name)).collect(),
+                DdlStmt::DropView { names, .. } => names.iter().map(|name| schema(name)).collect(),
+                DdlStmt::RenameTable(rename) => rename
+                    .pairs
+                    .iter()
+                    .flat_map(|(old, new)| [schema(old), schema(new)])
+                    .collect(),
+                DdlStmt::AlterDatabase { name, options } => {
+                    let db = name.clone().unwrap_or_else(|| current_db.clone());
+                    // Changing READ ONLY itself stays allowed, so a
+                    // read-only database can be switched back.
+                    options
+                        .iter()
+                        .filter(|option| !matches!(option, tidb_ast::DatabaseOption::ReadOnly(_)))
+                        .map(|_| db.clone())
+                        .collect()
+                }
+                DdlStmt::DropDatabase { name, .. } => vec![name.clone()],
+                DdlStmt::CreateIndex(create) => vec![schema(&create.table)],
+                DdlStmt::AlterTable(alter) => {
+                    let mut names = vec![schema(&alter.name)];
+                    // Go `spec.NewTable`: RENAME TO's target and EXCHANGE
+                    // PARTITION's table.
+                    for action in &alter.actions {
+                        match action {
+                            tidb_ast::AlterTableAction::RenameTable { new_name } => names.push(schema(new_name)),
+                            tidb_ast::AlterTableAction::Partition(tidb_ast::AlterPartitionAction::Exchange {
+                                table,
+                                ..
+                            }) => names.push(schema(table)),
+                            _ => {}
+                        }
+                    }
+                    names
+                }
+                DdlStmt::TruncateTable(table) => vec![schema(table)],
+                DdlStmt::DropIndex(drop) => vec![schema(&drop.table)],
+                DdlStmt::CreateSequence(create) => vec![schema(&create.name)],
+                DdlStmt::AlterSequence(alter) => vec![schema(&alter.name)],
+                DdlStmt::DropSequence(drop) => drop.names.iter().map(|name| schema(name)).collect(),
+                _ => Vec::new(),
+            };
+        }
+        if let Some(admin) = node.downcast_ref::<tidb_ast::AdminStmt>() {
+            return match admin {
+                tidb_ast::AdminStmt::AdminRecoverIndex(recover) | tidb_ast::AdminStmt::AdminCleanupIndex(recover) => {
+                    vec![schema(&recover.table)]
+                }
+                tidb_ast::AdminStmt::RefreshMaterializedView(refresh) => vec![schema(&refresh.view_name)],
+                tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) => vec![schema(&purge.table)],
+                _ => Vec::new(),
+            };
+        }
+        if let Some(import) = node.downcast_ref::<tidb_ast::ImportIntoStmt>() {
+            // An in-flight physical import may keep writing after a later
+            // read-only transition: read-only mode is checked only at
+            // statement entry.
+            return vec![schema(&import.table)];
+        }
+        if let Some(load) = node.downcast_ref::<tidb_ast::LoadDataStmt>() {
+            let table = load.table.clone();
+            self.check_local_temporary_table_read_only(&table);
+            return vec![schema(&load.table)];
+        }
+        if let Some(insert) = node.downcast_ref::<tidb_ast::InsertStmt>() {
+            let table = insert.table.clone();
+            self.check_local_temporary_table_read_only(&table);
+            return vec![schema(&insert.table)];
+        }
+        if let Some(delete) = node.downcast_ref::<tidb_ast::DeleteStmt>() {
+            return match &delete.kind {
+                tidb_ast::DeleteKind::Multi { targets, from, .. } => {
+                    let (targets, from) = (targets.clone(), (**from).clone());
+                    let ctes: Vec<String> = delete
+                        .with
+                        .as_ref()
+                        .map(|with| with.ctes.iter().map(|cte| go_to_lower(cte.name.clone())).collect())
+                        .unwrap_or_default();
+                    self.extract_multi_delete_schemas(&targets, &from, &ctes)
+                }
+                tidb_ast::DeleteKind::Single(table) => {
+                    let path = table.name.clone();
+                    self.check_local_temporary_table_read_only(&path);
+                    vec![schema(&path)]
+                }
+            };
+        }
+        if let Some(update) = node.downcast_ref::<tidb_ast::UpdateStmt>() {
+            let update = update.clone();
+            return self.extract_update_schemas(&update);
+        }
+        if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
+            let Some(lock) = select.lock.as_ref() else {
+                return Vec::new();
+            };
+            // Go `IsSelectForUpdateLockType(LockType) ||
+            // (IsSelectForShareLockType(LockType) && SharedLockPromotion)`:
+            // SKIP LOCKED is neither, nor is FOR SHARE WAIT N.
+            use tidb_planner_core_operator_logicalop::lock::{
+                is_select_for_share_lock_type, is_select_for_update_lock_type,
+            };
+            use tidb_planner_core_operator_logicalop::SelectLockType;
+            let lock_type = match (lock.kind, lock.wait) {
+                (_, tidb_ast::LockWait::SkipLocked) => None,
+                (tidb_ast::LockKind::Update, tidb_ast::LockWait::Default) => Some(SelectLockType::ForUpdate),
+                (tidb_ast::LockKind::Update, tidb_ast::LockWait::NoWait) => Some(SelectLockType::ForUpdateNoWait),
+                (tidb_ast::LockKind::Update, tidb_ast::LockWait::Wait(_)) => Some(SelectLockType::ForUpdateWaitN),
+                (tidb_ast::LockKind::Share, tidb_ast::LockWait::Default) => Some(SelectLockType::ForShare),
+                (tidb_ast::LockKind::Share, tidb_ast::LockWait::NoWait) => Some(SelectLockType::ForShareNoWait),
+                (tidb_ast::LockKind::Share, tidb_ast::LockWait::Wait(_)) => Some(SelectLockType::ForShareWaitN),
+            };
+            let writes = lock_type.is_some_and(|lock_type| {
+                is_select_for_update_lock_type(lock_type)
+                    || (is_select_for_share_lock_type(lock_type) && self.ctx.shared_lock_promotion())
+            });
+            if !writes {
+                return Vec::new();
+            }
+            let mut refs = Vec::new();
+            if let Some(from) = select.from.as_ref() {
+                collect_join_tables(from, &mut refs);
+            }
+            let tables: Vec<(Vec<String>, String)> =
+                refs.iter().map(|table| (table.name.clone(), table_ref_visible_name(table))).collect();
+            // Go resolves each OF name to the FROM source it names: an alias,
+            // or the table itself.
+            let of: Vec<(Vec<String>, String)> = lock
+                .of
+                .iter()
+                .map(|name| {
+                    let visible = name.last().cloned().unwrap_or_default();
+                    let source = match name.as_slice() {
+                        [single] => tables
+                            .iter()
+                            .find(|(_, alias)| go_to_lower(alias.clone()) == go_to_lower(single.clone()))
+                            .map(|(path, _)| path.clone()),
+                        _ => None,
+                    };
+                    (source.unwrap_or_else(|| name.clone()), visible)
+                })
+                .collect();
+            let mut names = self.schemas_for_matching_tables(&of, |_, _| true);
+            if names.is_empty() {
+                // No OF clause, or only CTE targets: the executor locks the
+                // direct tables of this query block.
+                names = self.schemas_for_matching_tables(&tables, |_, _| true);
+            }
+            return names;
+        }
+        Vec::new()
+    }
+
+    /// Go `checkSchemaReadOnlyInStmt` / `checkSchemaReadOnly` (bf712cf67f6).
+    fn check_schema_read_only_in_stmt(&mut self, node: &dyn Any) {
+        if self.err.is_some() {
+            return;
+        }
+        for db in self.extract_schema(node) {
+            self.check_schema_read_only(db);
+        }
+    }
+
+    /// Go `checkSchemaReadOnly` (bf712cf67f6): a read-only database refuses
+    /// the write unless the session may write it (an explicit replica-writer
+    /// grant or a trusted operation's scoped bypass).
+    fn check_schema_read_only(&mut self, db: String) {
+        if self.err.is_some() {
+            return;
+        }
+        if self.ctx.read_only_schema(&db).is_some() && !self.ctx.can_write_read_only_schema(&go_to_lower(db.clone())) {
+            self.err = Some(PlanError::from(
+                tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[db.into()]),
+            ));
+        }
+    }
+}
+
+/// Go `GetPlanFromPlanCache`'s `schemaReadOnlyChecker` (bf712cf67f6): a
+/// prepared statement's resolved targets are rechecked on every execution,
+/// since a privilege change or SET ROLE moves no schema version.
+///
+/// # Errors
+///
+/// `ErrSchemaInReadOnlyMode` for the first read-only database the statement
+/// writes.
+pub fn schema_read_only_checker(stmt: &mut tidb_ast::Stmt, ctx: &dyn PreprocessContext) -> Result<(), PlanError> {
+    struct Checker<'a>(Preprocessor<'a>);
+    impl Visitor for Checker<'_> {
+        fn enter(&mut self, _node: &mut dyn Any) -> bool {
+            false
+        }
+        fn leave(&mut self, node: &mut dyn Any) -> bool {
+            self.0.check_schema_read_only_in_stmt(node);
+            self.0.err.is_none()
+        }
+    }
+    let mut checker = Checker(Preprocessor {
+        ctx,
+        found_rows: crate::calc_found_rows::FoundRowsPlacement::new(stmt),
+        in_prepare: false,
+        stmt_tp: StmtType::Invalid,
+        vars_mutable: std::collections::HashSet::new(),
+        result: PreprocessorReturn::default(),
+        err: None,
+    });
+    stmt.accept(&mut checker);
+    match checker.0.err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// The base tables of a FROM, outer join sources only (Go
+/// `updatableTableListResolver`: a derived table is not a write target).
+fn collect_join_tables<'a>(join: &'a tidb_ast::Join, tables: &mut Vec<&'a tidb_ast::TableRef>) {
+    fn node<'a>(node: &'a tidb_ast::JoinNode, tables: &mut Vec<&'a tidb_ast::TableRef>) {
+        match node {
+            tidb_ast::JoinNode::Table(table) => tables.push(table),
+            tidb_ast::JoinNode::Join(join) => collect_join_tables(join, tables),
+            tidb_ast::JoinNode::Derived { .. } => {}
+        }
+    }
+    node(&join.left, tables);
+    if let Some(right) = &join.right {
+        node(right, tables);
+    }
+}
+
+/// Go `collectTableName` (`logical_plan_builder.go`): each source of a
+/// multi-table DELETE's FROM under its alias or `schema.table` (a CTE under
+/// its bare name), with whether a write may name it.
+fn collect_delete_table_names(
+    node: &tidb_ast::JoinNode,
+    current_db: &str,
+    ctes: &[String],
+    updatable: &mut std::collections::BTreeMap<String, bool>,
+    by_key: &mut std::collections::BTreeMap<String, Vec<String>>,
+) {
+    match node {
+        tidb_ast::JoinNode::Join(join) => {
+            collect_delete_table_names(&join.left, current_db, ctes, updatable, by_key);
+            if let Some(right) = &join.right {
+                collect_delete_table_names(right, current_db, ctes, updatable, by_key);
+            }
+        }
+        tidb_ast::JoinNode::Table(table) => {
+            // Go's preprocessor has filled every base table's schema; a CTE
+            // reference keeps its bare name and is not updatable
+            // (`canUpdate && s.Schema.L != ""`).
+            let cte = matches!(table.name.as_slice(), [name] if ctes.contains(&go_to_lower(name.clone())));
+            let name = match (&table.alias, table.name.as_slice()) {
+                (Some(alias), _) => go_to_lower(alias.clone()),
+                (None, [schema, name]) => format!("{}.{}", go_to_lower(schema.clone()), go_to_lower(name.clone())),
+                (None, [name]) if cte => go_to_lower(name.clone()),
+                (None, [name]) => format!("{current_db}.{}", go_to_lower(name.clone())),
+                (None, _) => return,
+            };
+            by_key.insert(name.clone(), table.name.clone());
+            updatable.insert(name, !cte);
+        }
+        tidb_ast::JoinNode::Derived { alias, .. } => {
+            if let Some(alias) = alias {
+                updatable.insert(go_to_lower(alias.clone()), false);
+            }
+        }
+    }
+}
+
+/// Go `updateAssignmentTargetsTable` (bf712cf67f6): whether a SET column
+/// names a public column of the table, `_tidb_rowid` only with an implicit
+/// row ID.
+fn update_assignment_targets_table(info: &tidb_model::TableInfo, column: &str) -> bool {
+    if column == "_tidb_rowid" {
+        return !info.pk_is_handle && !info.is_common_handle;
+    }
+    info.columns.iter_deref().any(|candidate| {
+        let candidate = candidate.read();
+        candidate.state == tidb_model::SchemaState::PUBLIC && candidate.name.lowercase() == column
+    })
+}
+
+/// The name a statement table is visible under: its alias, else its name.
+fn table_ref_visible_name(table: &tidb_ast::TableRef) -> String {
+    table.alias.clone().unwrap_or_else(|| table.name.last().cloned().unwrap_or_default())
 }
 
 /// The table names Go's preprocessor visits under `inCreateOrDropTable`: a
