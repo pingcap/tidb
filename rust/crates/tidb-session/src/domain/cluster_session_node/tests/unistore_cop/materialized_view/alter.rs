@@ -631,3 +631,34 @@ fn an_expression_index_on_a_materialized_view_is_unsupported_like_go() {
         );
     }
 }
+
+/// Go `buildDelete` runs `CheckMViewUpdatable` while PREPARE builds the plan
+/// (`executor/mview_log_dml`): preparing a DML of a materialized view log or
+/// of a materialized view is 1288, DELETE included.
+#[test]
+fn preparing_a_write_of_a_materialized_view_or_its_log_is_refused_like_go() {
+    let (_stack, _users, mut tk) = mview_test_kit();
+    let refused = |tk: &mut Session, sql: &str| {
+        let error = tk.node_conn().execute_write(sql).unwrap_err();
+        (error.code, error.message)
+    };
+    must_exec_all(&mut tk, &[
+        "create table t (a int primary key, b int not null)",
+        "create materialized view log on t (a, b)",
+    ]);
+    for (sql, op) in [
+        ("prepare stmt_ins from 'insert into `$mlog$t` values (?, ?, ?, ?)'", "INSERT"),
+        ("prepare stmt_upd from 'update `$mlog$t` set a=?'", "UPDATE"),
+        ("prepare stmt_del from 'delete from `$mlog$t` where a=?'", "DELETE"),
+    ] {
+        assert_eq!(refused(&mut tk, sql), (1288, format!("The target table $mlog$t of the {op} is not updatable")), "{sql}");
+    }
+    must_exec_all(&mut tk, &["create materialized view v (a, s, cnt) as select a, sum(b), count(1) from t group by a"]);
+    for (sql, op) in [
+        ("prepare stmt_ins from 'insert into v values (?, ?, ?)'", "INSERT"),
+        ("prepare stmt_upd from 'update v set s=? where a=?'", "UPDATE"),
+        ("prepare stmt_del from 'delete from v where a=?'", "DELETE"),
+    ] {
+        assert_eq!(refused(&mut tk, sql), (1288, format!("The target table v of the {op} is not updatable")), "{sql}");
+    }
+}
