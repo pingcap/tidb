@@ -302,6 +302,16 @@ pub(super) fn on_truncate_table(
     {
         return Err(DdlPlanError::Encode("mock update version error".to_owned()));
     }
+    // Go `preSplitAndScatterTable(w.sess.Context, jobCtx.store, tblInfo,
+    // job.GetSystemVars(TiDBScatterRegion))`.
+    if let Some(store) = txn.region_store() {
+        let scatter_scope = active
+            .job
+            .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
+            .map(|scope| scope.to_utf8_lossy_go())
+            .unwrap_or_default();
+        crate::pre_split::pre_split_and_scatter(store.as_ref(), &info, &scatter_scope);
+    }
     // Create the new affinity groups first (critical: a failure cancels).
     // A cancelled job's `deleteAffinityGroupsOfCancelledJob` deletes the
     // replacement groups, including groups PD created before it failed. The

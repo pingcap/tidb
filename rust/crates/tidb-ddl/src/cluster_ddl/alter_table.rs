@@ -2108,6 +2108,16 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 &index_name,
                 policy,
             );
+            // Go `preSplitAndScatterTable` with the job's scatter scope
+            // (`ScatterOff` when unset).
+            if let Some(store) = txn.region_store() {
+                let scatter_scope = active
+                    .job
+                    .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
+                    .map(|scope| scope.to_utf8_lossy_go())
+                    .unwrap_or_default();
+                crate::pre_split::pre_split_and_scatter(store.as_ref(), &info, &scatter_scope);
+            }
         }
         // Go `onSetTableFlashReplica`.
         ActionType::ACTION_SET_TI_FLASH_REPLICA => {

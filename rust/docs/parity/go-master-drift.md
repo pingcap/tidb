@@ -22,6 +22,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 66 clean 
 - `planner/core/plan`: hypothetical expression indexes refused; `cast(... as varbinary(274) BINARY)` explain text.
 - Keywords: the lexer's token maps and `INFORMATION_SCHEMA.KEYWORDS` are this branch's `misc.go` / `keywords.go` (pinned by `keyword_tables_are_this_branchs_misc_go_token_maps`). Go master adds 25 unreserved keywords (ALERT, ASYNC, AUTO, COMPARE, COMPLETE, DELTA, FAST, the seven geometry names, IMMEDIATE, MATERIALIZED, OPERATE, OUTPUT, PLACE, RESULT, RETURN, SRID, TRANSITIONS, VIEWS) that KEYWORDS does not list; the parser matches them as bare words (`is_word_at`, quoted spellings refused as Go's grammar refuses an identifier there).
 - `executor/set`: `tidb_redact_log` defaults ON (47dc1214658, below).
+- 10292a4f869 (and the check it replaced): Go `GetDistSQLCtx` sends `tidb_paging_size_bytes` only when `tidb_enable_resource_control` is on and the statement's resource group allows it (controller `HasLimitedBurst`, else the infoschema group's `GetBurstLimitAdjusted() >= 0`); Rust's `dist_sql_context` always sends the global value (default 0, so only a SET changes behavior).
 
 - b82bed1eca2 / cfb54f9e87c remainder: Go's pre-Open `checkMaxExecutionTimeExceeded` (Rust's watchdog clock starts at executor build), `NormalizeStmtCancellationError` (finishStmt, recordSet.Next) and the non-batch cop request's deadline cause (Rust answers the transport's deadline text, Go `ErrMaxExecTimeExceeded`).
 - 47dc1214658: `tidb_redact_log` defaults ON (OFF in test builds). The default alone makes Rust's internal sessions redact plan text (restricted EXPLAIN, EXPLAIN EXPLORE, MV refresh EXPLAIN print `?`). Go keeps them literal through `rebuildSysVarCache` running every `SetGlobal` hook on a borrowed pooled session, `planGenerator.Generate` taking the caller's mode, and tests setting `EnableRedactLog = Off`. Blocked on Rust having no `sysSessionPool` reuse (`open_system_session` builds a fresh session per internal statement).
@@ -35,7 +36,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 66 clean 
 - Placement bundles and label rules are sent to PD at commit time (`real_tikv_ddl` delivery), so a PD refusal retries the step where Go's `onCreateTable` / `onTruncateTable` cancel the job.
 - 7193401b674 (keyspace half; SHOW AFFINITY's lookup of only its groups is ported): NextGen affinity group ids (`_tidb_ks{id}_...`) and keyspace-encoded group key ranges. The DDL job steps have no keyspace codec: label rules use `CodecV1` too, so both are keyspace-unaware under NextGen.
 - fe1f4b41b44: the warning-only check that the advertised status endpoint (`advertise-address` + status port `/info`) answers this TiDB's `ddl_id` (`pkg/server/internal/advertisedstatus`) is unported.
-- TRUNCATE TABLE does no `preSplitAndScatterTable` (Rust pre-splits only at CREATE TABLE, in the executor).
 - c09f6278deb: needs hypothetical expression indexes, which Rust refuses.
 - c767f6fd8c0: the storage-class transition manager is unported, and with it 56ee5bb2684's transition-completion half and 64e8c4c05ec.
 - 03148cd4adf: the lightning config messages are unchecked (the objstore half is ported).
@@ -49,9 +49,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 66 clean 
 ## Candidates (unverified)
 
 - c50aae2b1b2 2026-07-13 5/5 pkg/objstore: suppress expected S3 region redirect warning (#69551)
-- 10292a4f869 2026-07-15 1/1 session: use resource group runtime state for paging (#69633)
 - a9e28f252ed 2026-07-20 8/8 session: reserve bootstrap versions for release-nextgen-202603 (#69886)
-- ed2376acc6e 2026-07-23 1/1 server: limit accumulated COM_STMT_SEND_LONG_DATA size (#69694)
 - 7f48017da68 2026-07-24 2/2 objstore: abort GCS multipart upload on error path (#69988)
 - 2ddad9e3a5c 2026-07-28 3/3 session: retry waiting for SYSTEM keyspace bootstrap (#70085)
 - 93f713cf551 2026-07-29 3/3 statistics: split OutOfRangeRowCount into count-independent shape and scaling (#70178)

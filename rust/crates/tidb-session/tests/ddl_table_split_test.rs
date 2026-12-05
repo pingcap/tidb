@@ -87,3 +87,32 @@ fn test_table_split() {
         }
     }
 }
+
+/// Go `onTruncateTable` and `onAddTablePartition` pre-split the new table /
+/// partitions (`preSplitAndScatterTable`, `preSplitAndScatter`): explicit
+/// split options give the truncated table and an added partition their
+/// regions again, captured from Go master as 4 each.
+#[test]
+fn truncate_and_add_partition_pre_split_like_go() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t_trunc (a bigint) shard_row_id_bits = 2 pre_split_regions = 2");
+    tk.must_exec("truncate table t_trunc");
+    let id = table_id(&mut tk, "test", "t_trunc");
+    let result = tk.must_query("show table t_trunc regions");
+    assert_eq!(result.rows().len(), 4, "{:?}", result.rows());
+    check_region_start_with_table_id(&mut tk, "show table t_trunc regions", &id);
+
+    // `split-table`: the truncated table's new id gets its own region.
+    tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
+    tk.must_exec("create table t_trunc_split (a int)");
+    tk.must_exec("truncate table t_trunc_split");
+    tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(0, std::sync::atomic::Ordering::Relaxed);
+    let id = table_id(&mut tk, "test", "t_trunc_split");
+    check_region_start_with_table_id(&mut tk, "show table t_trunc_split regions", &id);
+
+    tk.must_exec("create table t_add (a bigint) shard_row_id_bits = 2 pre_split_regions = 2 partition by range(a) (partition p0 values less than (10))");
+    tk.must_exec("alter table t_add add partition (partition p1 values less than (20))");
+    let result = tk.must_query("show table t_add partition (p1) regions");
+    assert_eq!(result.rows().len(), 4, "{:?}", result.rows());
+}

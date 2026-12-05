@@ -837,12 +837,26 @@ pub(super) fn on_add_table_partition(
                 }
             }
             // `updatePartitionInfo`: the adding definitions join the others.
-            {
+            let adding_ids = {
                 let mut partition = partition.write();
+                let adding = partition.adding_definitions.snapshot();
                 let mut definitions = partition.definitions.snapshot();
-                definitions.extend(partition.adding_definitions.snapshot());
+                definitions.extend(adding.iter().cloned());
                 partition.definitions = definitions.into();
                 partition.adding_definitions = Vec::new().into();
+                adding.iter().map(|definition| definition.id).collect::<Vec<_>>()
+            };
+            // Go `preSplitAndScatter(..., addingDefinitions, scatterScope)`.
+            if let Some(store) = txn.region_store() {
+                let scatter_scope = active
+                    .job
+                    .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
+                    .map(|scope| scope.to_utf8_lossy_go())
+                    .unwrap_or_default();
+                crate::pre_split::pre_split_and_scatter_parts(store.as_ref(), &info, &adding_ids, &scatter_scope);
+            }
+            {
+                let mut partition = partition.write();
                 partition.ddl_state = SchemaState::NONE;
                 partition.ddl_action = ActionType::ACTION_NONE;
             }

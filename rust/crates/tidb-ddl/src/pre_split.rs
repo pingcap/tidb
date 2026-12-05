@@ -68,19 +68,10 @@ fn zap_error(error: &str) -> Field {
     Field::new("error", Value::Str(error.to_owned()))
 }
 
-/// Go `preSplitAndScatter` for a table just created. `scatter_scope` is
-/// the session's `tidb_scatter_region`.
+/// Go `preSplitAndScatterTable`: [`pre_split_and_scatter_parts`] over every
+/// partition of the table. `scatter_scope` is the session's
+/// `tidb_scatter_region`.
 pub fn pre_split_and_scatter(store: &dyn RegionStore, table: &TableInfo, scatter_scope: &str) {
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/preSplitAndScatter", &mut scatter_scope.to_owned());
-    if table.temp_table_type != tidb_model::TempTableType::NONE {
-        return;
-    }
-    let has_region_split_config = has_explicit_region_split_config(table);
-    // split-table controls only implicit table-boundary splitting.
-    // PRE_SPLIT_REGIONS takes precedence.
-    if crate::ENABLE_SPLIT_TABLE_REGION.load(std::sync::atomic::Ordering::Relaxed) == 0 && !has_region_split_config {
-        return;
-    }
     let partitions: Vec<i64> = table
         .get_partition_info()
         .map(|info| {
@@ -92,12 +83,33 @@ pub fn pre_split_and_scatter(store: &dyn RegionStore, table: &TableInfo, scatter
                 .collect()
         })
         .unwrap_or_default();
+    pre_split_and_scatter_parts(store, table, &partitions, scatter_scope);
+}
+
+/// Go `preSplitAndScatter`: the table's regions, or only the given
+/// partitions' when there are any.
+pub fn pre_split_and_scatter_parts(
+    store: &dyn RegionStore,
+    table: &TableInfo,
+    partitions: &[i64],
+    scatter_scope: &str,
+) {
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/preSplitAndScatter", &mut scatter_scope.to_owned());
+    if table.temp_table_type != tidb_model::TempTableType::NONE {
+        return;
+    }
+    let has_region_split_config = has_explicit_region_split_config(table);
+    // split-table controls only implicit table-boundary splitting.
+    // PRE_SPLIT_REGIONS takes precedence.
+    if crate::ENABLE_SPLIT_TABLE_REGION.load(std::sync::atomic::Ordering::Relaxed) == 0 && !has_region_split_config {
+        return;
+    }
     // Go runs the split in the background when nothing is scattered; the
     // regions it leaves are the same.
     if partitions.is_empty() {
         split_table_region(store, table, scatter_scope);
     } else {
-        split_partition_table_region(store, table, &partitions, scatter_scope);
+        split_partition_table_region(store, table, partitions, scatter_scope);
     }
 }
 

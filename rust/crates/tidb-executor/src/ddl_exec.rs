@@ -228,8 +228,9 @@ pub trait DdlExec {
         {
             self.begin_routed_statement_warnings();
             let created = self.run_executor_statement(sql, stmt).map_err(map_error)?;
-            if matches!(stmt, Stmt::Ddl(ddl) if matches!(&**ddl, DdlStmt::CreateTable(_) | DdlStmt::TruncateTable(_)))
-            {
+            // Go `createTableWithInfoPost`; a TRUNCATE's new table is split
+            // by the owner's `onTruncateTable` step.
+            if matches!(stmt, Stmt::Ddl(ddl) if matches!(&**ddl, DdlStmt::CreateTable(_))) {
                 self.pre_split_created_tables(created.as_slice());
             }
             return Ok(());
