@@ -1708,6 +1708,91 @@ func TestTopNAssistedEstimationWithNewCollation(t *testing.T) {
 	testTopNAssistedEstimationInner(t, input, output, store, dom)
 }
 
+func TestLikeEstimationOnSortKeysForGeneralCI(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	collate.SetNewCollationEnabledForTest(true)
+	defer collate.SetNewCollationEnabledForTest(false)
+	tk := testkit.NewTestKit(t, store)
+	h := dom.StatsHandle()
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t")
+	tk.MustExec("create table t(a varchar(64) collate utf8mb4_general_ci, b varchar(64) collate utf8mb4_unicode_ci)")
+	for range 5 {
+		tk.MustExec(`insert into t values ("Needle Target", "Needle Target")`)
+	}
+	for range 95 {
+		tk.MustExec(`insert into t values ("other value", "other value")`)
+	}
+	tk.MustExec("flush stats_delta *.*")
+	tk.MustExec("analyze table t all columns with 2 topn")
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
+	tk.MustExec("set @@tidb_default_string_match_selectivity = 0")
+
+	// The stats of a general_ci column hold sort keys; LIKE is matched against them.
+	require.Equal(t, 5.0, getTableReaderEstRows(t, tk, "select * from t where a like '%needle%'"))
+	require.Equal(t, 95.0, getTableReaderEstRows(t, tk, "select * from t where a not like '%NEEDLE%'"))
+	require.Equal(t, 5.0, getTableReaderEstRows(t, tk, "select * from t where a like 'needle targe_'"))
+	require.Equal(t, 1.0, getTableReaderEstRows(t, tk, "select * from t where a like '%absent%'"))
+	// A comparison under another collation is not matched on the column's sort keys,
+	// and neither is a collation without one fixed-width weight per character.
+	// Both fall back to the guess from the pattern: 0.8 * 0.3^2 = 0.072.
+	require.Equal(t, 7.2, getTableReaderEstRows(t, tk, "select * from t where a like '%nee%' collate utf8mb4_bin"))
+	require.Equal(t, 7.2, getTableReaderEstRows(t, tk, "select * from t where b like '%nee%'"))
+}
+
+func TestLikeEstimationFromPatternLength(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	collate.SetNewCollationEnabledForTest(true)
+	defer collate.SetNewCollationEnabledForTest(false)
+	tk := testkit.NewTestKit(t, store)
+	h := dom.StatsHandle()
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t")
+	// The stats of a unicode_ci column cannot be used to evaluate a LIKE.
+	tk.MustExec("create table t(a varchar(64) collate utf8mb4_unicode_ci)")
+	for range 100 {
+		tk.MustExec(`insert into t values ("some value")`)
+	}
+	tk.MustExec("flush stats_delta *.*")
+	tk.MustExec("analyze table t all columns")
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
+
+	est := func(cond string) float64 {
+		return getTableReaderEstRows(t, tk, "select * from t where "+cond)
+	}
+	tk.MustExec("set @@tidb_default_string_match_selectivity = 0")
+	// A pattern without a literal character matches everything, apart from 0.9 for each '_'.
+	require.Equal(t, 100.0, est("a like '%'"))
+	require.Equal(t, 1.0, est("a not like '%'"))
+	require.Equal(t, 90.0, est("a like '%_%'"))
+	// One literal character gets the general default of 0.8, each further one multiplies
+	// by 0.3 and each '_' by 0.9. The '%' wildcards do not change the guess.
+	require.Equal(t, 80.0, est("a like '%e%'"))
+	require.Equal(t, 20.0, est("a not like '%e%'"))
+	require.Equal(t, 24.0, est("a like '%ab%'"))
+	require.Equal(t, 7.2, est("a like '%abc%'"))
+	require.Equal(t, 7.2, est("a ilike '%abc%'"))
+	require.Equal(t, 24.0, est("a like '%a%b%'"))
+	require.Equal(t, 21.6, est("a like '%a_b%'"))
+	require.Equal(t, 7.2, est("a like '%a|%b%' escape '|'"))
+	require.Equal(t, 92.8, est("a not like '%abc%'"))
+	// The estimate never goes below one row.
+	require.Equal(t, 1.0, est("a like '%abcdefgh%'"))
+	require.Equal(t, 99.98, est("a not like '%abcdefgh%'"))
+	// Several unestimated conditions still share one default: the smallest.
+	require.Equal(t, 7.2, est("a like '%abc%' and a like '%e%'"))
+	// Patterns that are not LIKE keep the flat default.
+	require.Equal(t, 10.0, est("a regexp 'abc'"))
+	require.Equal(t, 90.0, est("a not regexp 'abc'"))
+
+	// Any other value of the variable is still used as is.
+	tk.MustExec("set @@tidb_default_string_match_selectivity = 0.8")
+	require.Equal(t, 80.0, est("a like '%abc%'"))
+	tk.MustExec("set @@tidb_default_string_match_selectivity = 0.3")
+	require.Equal(t, 30.0, est("a like '%abc%'"))
+	require.Equal(t, 70.0, est("a not like '%abc%'"))
+}
+
 func TestDefaultStringMatchSelectivityZeroImprovesLikeEstimation(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
