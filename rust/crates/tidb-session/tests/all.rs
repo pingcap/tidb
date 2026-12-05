@@ -179,6 +179,8 @@ mod planner_core_select_limit_source;
 mod planner_core_integration_source;
 mod planner_core_casetest_predicate_simplification_source;
 mod planner_core_casetest_physical_plan_source;
+mod executor_delete_source;
+mod executor_charset_source;
 mod executor_test_infoschema_infoschema_test;
 mod executor_test_issuetest_executor_issue_test;
 mod executor_test_jointest_hashjoin_hash_join_test;

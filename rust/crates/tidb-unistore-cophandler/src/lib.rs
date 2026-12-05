@@ -1376,21 +1376,21 @@ fn field_type_from_pb_column(column: &tipb::ColumnInfo) -> tidb_datatype::FieldT
         // ENUM/SET decode their stored ordinal against this list.
         field_type = field_type.with_elems(column.elems.iter().map(String::as_str));
     }
-    // Go `RestoreCollationIDIfNeeded` then `GetCharsetInfoByID`. A zero id is
-    // the wire's "unset" and would resolve to a collation the column does not
-    // have, so it is left alone.
+    // Go `charset.GetCharsetInfoByID(int(collate.RestoreCollationIDIfNeeded(
+    // col.GetCollation())))`: the column's charset AND collation come from its
+    // collation id. A zero id is the wire's "unset" and would resolve to a
+    // collation the column does not have, so it is left alone.
     //
-    // Nothing in this handler's filter CONSULTS this: a pushed-down string
-    // comparison carries its collation on the expression (its argument's
-    // field type, as `tidb_expr::distsql_builtin::pb_to_expr` decodes it),
-    // which is where Go reads it from too. It is carried for fidelity with `fieldTypeFromPBColumn`, so a
-    // later reader that does consult the column's own collation finds the
-    // one the request named rather than a default.
+    // The charset matters to a pushed-down `to_binary` over a column
+    // reference, whose type is this one: a GBK/GB18030 column read as
+    // utf8mb4 encodes nothing, so `hex(a) = '<gb18030 hex>'` filters out
+    // every row.
     if column.collation() != 0 {
-        let name = tidb_datatype::proto_to_collation(column.collation());
-        if !name.is_empty() {
-            field_type.set_collation_name(name);
-        }
+        let (charset, collation, _) = tidb_charset::get_charset_info_by_id(
+            tidb_datatype::restore_collation_id_if_needed(column.collation()),
+        );
+        field_type.set_charset_name(&charset);
+        field_type.set_collation_name(&collation);
     }
     field_type
 }
