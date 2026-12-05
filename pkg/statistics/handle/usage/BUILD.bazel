@@ -48,6 +48,7 @@ go_test(
     deps = [
         "//pkg/meta/model",
         "//pkg/parser/ast",
+        "//pkg/statistics/handle/storage",
         "//pkg/statistics/handle/usage/indexusage",
         "//pkg/testkit",
         "//pkg/testkit/testfailpoint",
