@@ -48,6 +48,9 @@ const (
 	FeatureIDAffinityPolicy = "affinity_policy"
 	// FeatureIDSplitRegion is the `region split` feature.
 	FeatureIDSplitRegion = "region_split"
+	// FeatureIDFullTextKey is the `KEY_COLUMNS` option of a FULLTEXT index
+	// built in TiKV.
+	FeatureIDFullTextKey = "fts_key"
 )
 
 var featureIDs = map[string]struct{}{
@@ -64,6 +67,7 @@ var featureIDs = map[string]struct{}{
 	FeatureIDAffinity:       {},
 	FeatureIDAffinityPolicy: {},
 	FeatureIDSplitRegion:    {},
+	FeatureIDFullTextKey:    {},
 }
 
 // CanParseFeature is used to check if a feature can be parsed.
