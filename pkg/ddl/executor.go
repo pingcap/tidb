@@ -1116,6 +1116,16 @@ func checkGlobalIndexes(ec errctx.Context, tblInfo *model.TableInfo) error {
 
 func (e *executor) CreateTable(ctx sessionctx.Context, s *ast.CreateTableStmt) (err error) {
 	ident := ast.Ident{Schema: s.Table.Schema, Name: s.Table.Name}
+	if kerneltype.IsClassic() {
+		for _, constr := range s.Constraints {
+			if constr.Tp == ast.ConstraintFulltext {
+				if err := checkTiKVFullTextClusterSupport(); err != nil {
+					return errors.Trace(err)
+				}
+				break
+			}
+		}
+	}
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ident.Schema)
 	if !ok {
@@ -2319,6 +2329,9 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			case ast.ConstraintUniq, ast.ConstraintUniqIndex, ast.ConstraintUniqKey:
 				err = e.createIndex(sctx, ident, ast.IndexKeyTypeUnique, ast.NewCIStr(constr.Name),
 					spec.Constraint.Keys, constr.Option, false) // IfNotExists should be not applied
+			case ast.ConstraintFulltext:
+				err = e.createIndex(sctx, ident, ast.IndexKeyTypeFulltext, ast.NewCIStr(constr.Name),
+					spec.Constraint.Keys, constr.Option, constr.IfNotExists)
 			case ast.ConstraintForeignKey:
 				// NOTE: we do not handle `symbol` and `index_name` well in the parser and we do not check ForeignKey already exists,
 				// so we just also ignore the `if not exists` check.
@@ -3664,6 +3677,13 @@ func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) e
 				return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 			}
 		}
+		// FULLTEXT indexes built with different analyzers store different
+		// terms for the same text, so the entries of one would be read as
+		// the entries of the other.
+		if sourceIdx.IsTiKVFullTextIndex() != compatIdx.IsTiKVFullTextIndex() ||
+			(sourceIdx.IsTiKVFullTextIndex() && !sourceIdx.TiKVFullText.SameAnalyzer(compatIdx.TiKVFullText)) {
+			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
+		}
 		if sourceIdx.ID != compatIdx.ID {
 			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("index: %s", sourceIdx.Name))
 		}
@@ -4864,7 +4884,7 @@ func checkIndexLengthWithNewCharset(tblInfo *model.TableInfo, toCharset, toColla
 	}
 
 	for _, indexInfo := range tblInfo.Indices {
-		err := checkIndexPrefixLength(columns, indexInfo.Columns, indexInfo.GetColumnarIndexType())
+		err := checkIndexPrefixLength(columns, indexInfo)
 		if err != nil {
 			return err
 		}
@@ -5711,7 +5731,7 @@ func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexN
 	// After DDL job is put to the queue, and if the check fail, TiDB will run the DDL cancel logic.
 	// The recover step causes DDL wait a few seconds, makes the unit test painfully slow.
 	// For same reason, decide whether index is global here.
-	indexColumns, _, err := buildIndexColumns(NewMetaBuildContextWithSctx(ctx), tblInfo.Columns, indexPartSpecifications, model.ColumnarIndexTypeNA)
+	indexColumns, _, err := buildIndexColumns(NewMetaBuildContextWithSctx(ctx), tblInfo.Columns, indexPartSpecifications, model.ColumnarIndexTypeNA, false)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -5905,7 +5925,7 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 	// After DDL job is put to the queue, and if the check fail, TiDB will run the DDL cancel logic.
 	// The recover step causes DDL wait a few seconds, makes the unit test painfully slow.
 	// For same reason, decide whether index is global here.
-	_, _, err = buildIndexColumns(metaBuildCtx, tblInfo.Columns, indexPartSpecifications, columnarIndexType)
+	_, _, err = buildIndexColumns(metaBuildCtx, tblInfo.Columns, indexPartSpecifications, columnarIndexType, false)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -5995,12 +6015,29 @@ func (*executor) addHypoIndexIntoCtx(ctx sessionctx.Context, schemaName, tableNa
 
 func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast.IndexKeyType, indexName ast.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption, ifNotExists bool) error {
-	// not support Spatial and FullText index
+	// not support Spatial index
+	tikvFullText := false
 	switch keyType {
 	case ast.IndexKeyTypeSpatial:
 		return dbterror.ErrUnsupportedIndexType.GenWithStack("SPATIAL index is not supported")
 	case ast.IndexKeyTypeColumnar:
 		return e.createColumnarIndex(ctx, ti, indexName, indexPartSpecifications, indexOption, ifNotExists)
+	case ast.IndexKeyTypeFulltext:
+		// On the classic kernel a FULLTEXT index is an ordinary KV index whose
+		// entries are analyzed terms; it continues down this path with the
+		// option marked. The next-gen kernel rewrites FULLTEXT into a
+		// columnar index before reaching here.
+		if !kerneltype.IsClassic() {
+			return dbterror.ErrUnsupportedIndexType.GenWithStack("FULLTEXT index is not supported")
+		}
+		if err := checkTiKVFullTextClusterSupport(); err != nil {
+			return errors.Trace(err)
+		}
+		var err error
+		if indexOption, indexPartSpecifications, err = NormalizeTiKVFullTextIndex(indexOption, indexPartSpecifications); err != nil {
+			return errors.Trace(err)
+		}
+		tikvFullText = true
 	}
 	unique := keyType == ast.IndexKeyTypeUnique
 	schema, t, err := e.getSchemaAndTableByIdent(ti)
@@ -6045,9 +6082,15 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 	// After DDL job is put to the queue, and if the check fail, TiDB will run the DDL cancel logic.
 	// The recover step causes DDL wait a few seconds, makes the unit test painfully slow.
 	// For same reason, decide whether index is global here.
-	indexColumns, _, err := buildIndexColumns(metaBuildCtx, finalColumns, indexPartSpecifications, model.ColumnarIndexTypeNA)
+	indexColumns, _, err := buildIndexColumns(metaBuildCtx, finalColumns, indexPartSpecifications, model.ColumnarIndexTypeNA, tikvFullText)
 	if err != nil {
 		return errors.Trace(err)
+	}
+	var tikvFullTextInfo *model.TiKVFullTextIndexInfo
+	if tikvFullText {
+		if tikvFullTextInfo, err = buildTiKVFullTextInfoWithCheck(metaBuildCtx, finalColumns, indexPartSpecifications, indexOption, tblInfo, nil); err != nil {
+			return errors.Trace(err)
+		}
 	}
 
 	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), tblInfo, indexName.O, indexColumns, unique, indexOption != nil && indexOption.Global); err != nil {
@@ -6123,6 +6166,7 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 			AutoPreSplit:            autoPreSplit,
 			SplitOpt:                splitOpt,
 			ConditionString:         conditionString,
+			TiKVFullText:            tikvFullTextInfo,
 		}},
 		OpType: model.OpAddIndex,
 	}
