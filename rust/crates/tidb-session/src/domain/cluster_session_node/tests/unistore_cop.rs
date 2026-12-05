@@ -3098,7 +3098,7 @@ fn region_split_policies_persist_as_go_does() {
     assert!(
         created[0][1].ends_with(
             "/*T![region_split] SPLIT INDEX `idx_v` BETWEEN (0) AND (100) REGIONS 3 */\n\
-             /*T![region_split] SPLIT PRIMARY KEY `PRIMARY` BETWEEN (0) AND (10000) REGIONS 5 */"
+             /*T![region_split] SPLIT PRIMARY KEY BETWEEN (0) AND (10000) REGIONS 5 */"
         ),
         "{}",
         created[0][1]

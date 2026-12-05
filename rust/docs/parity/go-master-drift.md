@@ -12,7 +12,7 @@ Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `
 
 Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/integrationtest`, the two topics Go master dropped copied in; 2026-11-28 at 727915525b9): each row below is a statement that diverges from, or is refused against, Go master's recording.
 
-Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 66 clean topics are enrolled, 225 in all). Each row is a verified divergence or refusal:
+Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 72 clean topics are enrolled, 231 in all). Each row is a verified divergence or refusal:
 - bf712cf67f6 (database-level read-only mode): ALTER DATABASE ... READ ONLY, the job's drain, the statement guard, SCHEMATA_EXTENSIONS and the FK-cascade check are ported (`ddl/db_read_only` replays clean); still unported: the replica-writer bypass of IMPORT INTO and of MV refresh/compare/purge internal sessions, BR restore's bypass, `activateSchemaReadOnlyWrite` for batch (non-transactional) DML and LOAD DATA, `checkLatestSchemaReadOnly` for local temporary DDL, `tryLockMDLAndUpdateSchemaIfNecessary`'s non-MDL related tables, `ShowInternalTxnList` (internal sessions' transactions in TIDB_TRX), the TTL delete error, and `hasSequenceWrite` in the plan cache.
 - `EXPLAIN ANALYZE FORMAT='RU'` (RUv2) is refused: `executor/ru_write_units`.
 - `explain_generate_column_substitute`: DELETE over an expression index misses Go's Projection (4 plans).

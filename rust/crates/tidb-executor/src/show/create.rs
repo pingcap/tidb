@@ -627,7 +627,6 @@ for foreign_key in table.meta().read().foreign_keys.iter_deref() {
     if table.is_cached() {
         out.push_str(" /* CACHED ON */");
     }
-    out.push_str(&region_split_text(table, ansi_quotes));
     out.push_str(&ttl_clause_text(table));
     // Go prints the affinity level after the TTL block and before the
     // partition clause.
@@ -635,10 +634,13 @@ for foreign_key in table.meta().read().foreign_keys.iter_deref() {
         out.push_str(&format!(" /*T![affinity] AFFINITY='{}' */", affinity.level));
     }
     out.push_str(&partition_clause_text(table, ansi_quotes));
+    // Go `appendRegionSplitPolicies`: "Region split policies follow the
+    // partition clause in the CREATE TABLE grammar".
+    out.push_str(&region_split_text(table, ansi_quotes));
     Ok(out)
 }
 
-/// Go `ShowCreateTable`'s region split policies (`executor/show.go:1435`):
+/// Go `appendRegionSplitPolicies` (`executor/show.go`):
 /// the table's own, then each index's in index order, each on its own line
 /// behind the `region_split` feature comment.
 fn region_split_text(table: &crate::TableCommon, ansi_quotes: bool) -> String {
@@ -665,14 +667,15 @@ fn region_split_text(table: &crate::TableCommon, ansi_quotes: bool) -> String {
         let Some(policy) = table.index_split_policy(index.read().id) else {
             continue;
         };
+        // "the primary key branch of the region split policy grammar does
+        // not accept an index name".
         let target = if index.read().name.original() == "PRIMARY" {
-            "PRIMARY KEY"
+            "PRIMARY KEY".to_owned()
         } else {
-            "INDEX"
+            format!("INDEX {}", escape_name(index.read().name.original(), ansi_quotes))
         };
         text.push_str(&format!(
-            "\n/*T![region_split] SPLIT {target} {} {} */",
-            escape_name(index.read().name.original(), ansi_quotes),
+            "\n/*T![region_split] SPLIT {target} {} */",
             bounds(&policy),
         ));
     }

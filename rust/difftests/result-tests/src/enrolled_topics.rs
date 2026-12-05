@@ -241,6 +241,12 @@ pub const TOPICS: &[&str] = &[
     "collation_agg_func",
     "expression/issues",
     "executor/issues",
+    "planner/core/point_get_plan",
+    "expression/cast",
+    "executor/prepared",
+    "executor/index_lookup_pushdown",
+    "executor/delete",
+    "ddl/multi_schema_change",
 ];
 
 #[cfg(test)]
