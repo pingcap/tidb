@@ -302,6 +302,36 @@ impl_txn_v2_response!(
     }
 );
 
+/// Splits one region's sorted owned keys into batches of at most
+/// `SNAPSHOT_BATCH_GET_SIZE` without cloning inner key byte vectors
+/// (Go `client-go` `txnkv/txnsnapshot/snapshot.go` `batchGetKeysByRegions`
+/// slices per-region keys into `keys[start:end]` without copying key bytes).
+fn split_region_batch_get_keys(
+    keys: Vec<Vec<u8>>,
+    region: RegionWithLeader,
+) -> Vec<Result<(Vec<Vec<u8>>, RegionWithLeader)>> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    if keys.len() <= SNAPSHOT_BATCH_GET_SIZE {
+        return vec![Ok((keys, region))];
+    }
+    let batch_count = keys.len().div_ceil(SNAPSHOT_BATCH_GET_SIZE);
+    let mut batches = Vec::with_capacity(batch_count);
+    let mut iter = keys.into_iter();
+    let mut region = Some(region);
+    for idx in 0..batch_count {
+        let batch: Vec<Vec<u8>> = iter.by_ref().take(SNAPSHOT_BATCH_GET_SIZE).collect();
+        let batch_region = if idx + 1 == batch_count {
+            region.take().expect("last batch owns region")
+        } else {
+            region.as_ref().expect("region available").clone()
+        };
+        batches.push(Ok((batch, batch_region)));
+    }
+    batches
+}
+
 impl Shardable for kvrpcpb::BatchGetRequest {
     type Shard = Vec<Vec<u8>>;
 
@@ -313,12 +343,9 @@ impl Shardable for kvrpcpb::BatchGetRequest {
         keys.sort();
         region_stream_for_keys(keys.into_iter(), pd_client.clone())
             .flat_map(|result| match result {
-                Ok((keys, region)) => stream::iter(
-                    keys.chunks(SNAPSHOT_BATCH_GET_SIZE)
-                        .map(move |batch| Ok((batch.to_vec(), region.clone())))
-                        .collect::<Vec<_>>(),
-                )
-                .boxed(),
+                Ok((keys, region)) => {
+                    stream::iter(split_region_batch_get_keys(keys, region)).boxed()
+                }
                 Err(error) => stream::iter(Err(error)).boxed(),
             })
             .boxed()
@@ -2019,12 +2046,9 @@ impl Shardable for kvrpcpb::BufferBatchGetRequest {
         keys.sort();
         region_stream_for_keys(keys.into_iter(), pd_client.clone())
             .flat_map(|result| match result {
-                Ok((keys, region)) => stream::iter(
-                    keys.chunks(SNAPSHOT_BATCH_GET_SIZE)
-                        .map(move |batch| Ok((batch.to_vec(), region.clone())))
-                        .collect::<Vec<_>>(),
-                )
-                .boxed(),
+                Ok((keys, region)) => {
+                    stream::iter(split_region_batch_get_keys(keys, region)).boxed()
+                }
                 Err(error) => stream::iter(Err(error)).boxed(),
             })
             .boxed()
@@ -2558,6 +2582,113 @@ mod tests {
             error.to_string(),
             "[unsafe destroy range] destroy range finished with errors: [store 1 store 3]"
         );
+    }
+
+    #[test]
+    fn batch_get_shards_moves_owned_keys_without_inner_copies() {
+        let region = crate::RegionWithLeader::default();
+        for count in [0usize, 1, 5119, 5120, 5121] {
+            let keys: Vec<Vec<u8>> = (0..count)
+                .map(|i| {
+                    let mut buf = vec![0x74u8; 128];
+                    buf[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                    buf
+                })
+                .collect();
+            let before_outer_ptr = keys.as_ptr() as usize;
+            let before_ptrs: Vec<usize> = keys.iter().map(|k| k.as_ptr() as usize).collect();
+
+            let batches = super::split_region_batch_get_keys(keys, region.clone());
+            let expected_batches = if count == 0 {
+                0
+            } else {
+                count.div_ceil(super::SNAPSHOT_BATCH_GET_SIZE)
+            };
+            assert_eq!(batches.len(), expected_batches, "count={count}");
+            if (1..=super::SNAPSHOT_BATCH_GET_SIZE).contains(&count) {
+                let first = batches[0].as_ref().unwrap();
+                assert_eq!(
+                    first.0.as_ptr() as usize,
+                    before_outer_ptr,
+                    "single-batch region group should reuse outer Vec (count={count})"
+                );
+            }
+            let mut after_ptrs = Vec::with_capacity(count);
+            for batch in batches {
+                let (batch_keys, _) = batch.unwrap();
+                assert!(batch_keys.len() <= super::SNAPSHOT_BATCH_GET_SIZE);
+                for key in batch_keys {
+                    after_ptrs.push(key.as_ptr() as usize);
+                }
+            }
+            assert_eq!(
+                after_ptrs, before_ptrs,
+                "inner key Vec<u8> buffers must be moved without copying (count={count})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_get_shards_preserves_order_duplicates_context_and_multi_region(
+    ) -> crate::Result<()> {
+        let dispatched = Arc::new(Mutex::new(Vec::<(Vec<Vec<u8>>, bool)>::new()));
+        let captured = Arc::clone(&dispatched);
+        let client = Arc::new(crate::mock::MockPdClient::new(
+            crate::mock::MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+                let request = request.downcast_ref::<kvrpcpb::BatchGetRequest>().unwrap();
+                captured
+                    .lock()
+                    .unwrap()
+                    .push((request.keys.clone(), request.need_commit_ts));
+                Ok(Box::new(kvrpcpb::BatchGetResponse::default()) as Box<dyn Any>)
+            }),
+        ));
+
+        let mut request = super::new_batch_get_request(
+            vec![
+                vec![250, 251],
+                vec![5],
+                vec![15],
+                vec![5],
+                vec![1],
+                vec![250, 250],
+            ],
+            42,
+        );
+        request.need_commit_ts = true;
+        let plan =
+            crate::request::PlanBuilder::new(client, crate::request::Keyspace::Disable, request)
+                .retry_multi_region(crate::backoff::DEFAULT_REGION_BACKOFF)
+                .merge(crate::request::Collect)
+                .plan();
+        let _: Vec<KvPair> = crate::request::Plan::execute(&plan).await?;
+
+        let batches = dispatched.lock().unwrap();
+        assert_eq!(batches.len(), 3, "expected 3 regions dispatched");
+        assert!(batches.iter().all(|(_, need)| *need));
+        let mut all_keys: Vec<Vec<u8>> = batches
+            .iter()
+            .flat_map(|(ks, _)| {
+                assert!(
+                    ks.windows(2).all(|w| w[0] <= w[1]),
+                    "region batch must be sorted"
+                );
+                ks.iter().cloned()
+            })
+            .collect();
+        all_keys.sort();
+        assert_eq!(
+            all_keys,
+            vec![
+                vec![1],
+                vec![5],
+                vec![5],
+                vec![15],
+                vec![250, 250],
+                vec![250, 251],
+            ]
+        );
+        Ok(())
     }
 
     #[tokio::test]

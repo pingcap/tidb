@@ -69,8 +69,21 @@ impl RequestSource {
         } else {
             self.source_type.as_str()
         };
-        let mut value = format!("{origin}_{source}");
-        if !self.explicit_source_type.is_empty() && self.explicit_source_type != self.source_type {
+        let has_explicit =
+            !self.explicit_source_type.is_empty() && self.explicit_source_type != self.source_type;
+        let cap = origin.len()
+            + 1
+            + source.len()
+            + if has_explicit {
+                1 + self.explicit_source_type.len()
+            } else {
+                0
+            };
+        let mut value = String::with_capacity(cap);
+        value.push_str(origin);
+        value.push('_');
+        value.push_str(source);
+        if has_explicit {
             value.push('_');
             value.push_str(&self.explicit_source_type);
         }
@@ -81,8 +94,9 @@ impl RequestSource {
         self.get_request_source()
     }
 
+    #[inline]
     pub fn is_internal(&self) -> bool {
-        is_internal_request(&self.get_request_source())
+        self.internal && (!self.source_type.is_empty() || !self.explicit_source_type.is_empty())
     }
 }
 

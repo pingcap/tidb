@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Experimental point-Get transport owned by a synchronous SQL connection.
+//! Experimental read transport owned by a synchronous SQL connection.
 
 use std::any::Any;
 use std::cell::{OnceCell, RefCell};
@@ -26,7 +26,7 @@ struct Connection {
 
 tokio::task_local! {
     static CONNECTION: Connection;
-    static POINT_REACTOR: Handle;
+    static READ_REACTOR: Handle;
 }
 
 /// Own one socket's transport for its entire synchronous service loop. A pool
@@ -35,7 +35,7 @@ pub fn serve<T>(connection: impl FnOnce() -> T) -> T {
     CONNECTION.sync_scope(Connection::default(), connection)
 }
 
-/// Drive a point read from a synchronous connection worker. Background work
+/// Drive a read from a synchronous connection worker. Background work
 /// spawned by region discovery, PD and retries stays on the shared runtime.
 /// Return the unpolled future when the caller needs its usual blocking bridge.
 pub fn try_block_on<F: Future>(shared: &Handle, operation: F) -> std::result::Result<F::Output, F> {
@@ -58,11 +58,19 @@ pub fn try_block_on<F: Future>(shared: &Handle, operation: F) -> std::result::Re
         return Err(operation);
     };
     Ok(runtime
-        .block_on(POINT_REACTOR.scope(runtime.handle().clone(), on_runtime(shared, operation))))
+        .block_on(READ_REACTOR.scope(runtime.handle().clone(), on_runtime(shared, operation))))
 }
 
-fn point_reactor() -> Option<Handle> {
-    POINT_REACTOR.try_with(Clone::clone).ok()
+pub fn in_serve() -> bool {
+    CONNECTION.try_with(|_| ()).is_ok()
+}
+
+pub fn is_active() -> bool {
+    READ_REACTOR.try_with(|_| ()).is_ok()
+}
+
+fn read_reactor() -> Option<Handle> {
+    READ_REACTOR.try_with(Clone::clone).ok()
 }
 
 // Enter the owner only while polling. An enter guard across a suspension
@@ -78,27 +86,55 @@ async fn on_runtime<F: Future>(handle: &Handle, future: F) -> F::Output {
 
 // Keep the optional transport's dial and batch futures off the ordinary
 // dispatch future. Other statements and clients pay no extra heap allocation.
-pub(super) fn dispatch_point_get<'a>(
+pub(super) fn dispatch_connection_read<'a>(
     shared: &'a KvRpcClient,
     request: &'a dyn Request,
     timeout: Option<Duration>,
     forwarded_host: &'a str,
 ) -> Option<BoxFuture<'a, Result<Box<dyn Any>>>> {
-    let reactor = point_reactor()?;
-    if !request.as_any().is::<kvrpcpb::GetRequest>() {
+    let reactor = read_reactor()?;
+    let any = request.as_any();
+    if !any.is::<kvrpcpb::GetRequest>()
+        && !any.is::<kvrpcpb::BatchGetRequest>()
+        && !any.is::<kvrpcpb::ScanRequest>()
+        && !any.is::<kvrpcpb::PessimisticLockRequest>()
+        && !any.is::<kvrpcpb::PessimisticRollbackRequest>()
+        && !any.is::<kvrpcpb::PrewriteRequest>()
+        && !any.is::<kvrpcpb::CommitRequest>()
+        && !any.is::<kvrpcpb::BatchRollbackRequest>()
+        && !any.is::<crate::proto::coprocessor::Request>()
+    {
         return None;
     }
-    let connector = shared.point_connector.as_deref()?;
-    let identity = shared.connection.read().unwrap().clone()?;
+    let connector = shared.read_connector.as_deref()?;
+    let identity = shared.connection.load_full()?;
     let timeout = timeout.unwrap_or(shared.timeout);
-    Some(Box::pin(async move {
-        on_runtime(&reactor, async {
-            let (client, remaining) = transport(shared, connector, &identity, timeout).await?;
+    let cached = CONNECTION.with(|state| {
+        let pool = state.pool.borrow();
+        let (owner, client) = pool.as_ref()?;
+        (Arc::ptr_eq(&identity, owner) && !client.is_idle()).then(|| Arc::clone(client))
+    });
+    // `transport()` already spawned the connection-local tonic/h2 driver and
+    // batch worker onto `reactor`. Running `dispatch_uncollapsed()` outside
+    // `on_runtime(&reactor, ...)` keeps its per-RPC `timeout_at` timer on the
+    // shared runtime wheel instead of the idle-only local wheel, avoiding
+    // spurious same-thread `unpark()` (`write(eventfd)` + immediate
+    // `epoll_wait` wake) on every RPC.
+    if let Some(client) = cached {
+        return Some(Box::pin(async move {
             client
-                .dispatch_uncollapsed(request, Some(remaining), forwarded_host)
+                .dispatch_uncollapsed(request, Some(timeout), forwarded_host)
                 .await
+        }));
+    }
+    Some(Box::pin(async move {
+        let (client, remaining) = on_runtime(&reactor, async {
+            transport(shared, connector, &identity, timeout).await
         })
-        .await
+        .await?;
+        client
+            .dispatch_uncollapsed(request, Some(remaining), forwarded_host)
+            .await
     }))
 }
 
@@ -117,11 +153,14 @@ async fn transport(
         return Ok((client, timeout));
     }
     let started = Instant::now();
-    let mut client = tokio::time::timeout(timeout, connector.connect_channels(&identity.address))
-        .await
+    let mut client = tokio::time::timeout(
+        timeout,
+        connector.connect_channels_with_count(&identity.address, 1),
+    )
+    .await
         .map_err(|_| {
             shared.wrap_connection_error(Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                "point Get transport dial timed out",
+                "connection-local read transport dial timed out",
             )))
         })?
         .map_err(|error| shared.wrap_connection_error(error))?;
@@ -129,13 +168,19 @@ async fn transport(
     client.store_metrics = Arc::clone(&shared.store_metrics);
     // A shared pool's invalidation applies to its private transport too. An
     // idle private batch worker must only retire this connection's own pool.
-    *client.connection.write().unwrap() = Some(Arc::new(ConnectionInfo {
+    client.connection.store(Some(Arc::new(ConnectionInfo {
         address: identity.address.clone(),
         version: identity.version,
         closed: Arc::clone(&identity.closed),
         idle: AtomicBool::new(false),
-    }));
-    let client = Arc::new(client.with_batch_worker(&connector.batch_config));
+    })));
+    let mut local_batch_config = connector.batch_config.clone();
+    // A connection-local worker serves one SQL connection on its current-thread
+    // reactor. Immediate `drain_ready()` already batches simultaneous multi-shard
+    // RPCs; disabling timed extra-fetch avoids Tokio's 1ms timer-wheel stalls.
+    local_batch_config.batch_policy = crate::config::BATCH_POLICY_BASIC.to_owned();
+    local_batch_config.max_batch_wait_time = Duration::ZERO;
+    let client = Arc::new(client.with_batch_worker(&local_batch_config));
     CONNECTION.with(|state| {
         state
             .pool
@@ -165,7 +210,7 @@ mod tests {
                     let metadata = tokio::spawn(async { thread::current().id() })
                         .await
                         .unwrap();
-                    let reactor = point_reactor().unwrap();
+                    let reactor = read_reactor().unwrap();
                     let transport = on_runtime(&reactor, async {
                         tokio::spawn(async { thread::current().id() })
                             .await
@@ -180,11 +225,11 @@ mod tests {
                 assert_eq!(transport, caller);
             }
         });
-        assert!(point_reactor().is_none());
+        assert!(read_reactor().is_none());
         assert!(try_block_on(shared.handle(), async {}).is_err());
     }
     #[test]
-    fn point_get_receives_real_batch_responses_on_the_connection_thread() {
+    fn point_get_and_coprocessor_receive_batch_responses_on_the_connection_thread() {
         use crate::proto::{kvrpcpb, tikvpb};
         use crate::store::{ClientEventListener, KvConnect};
         use std::sync::Mutex;
@@ -211,13 +256,25 @@ mod tests {
                 responses: request
                     .requests
                     .iter()
-                    .map(|_| tikvpb::batch_commands_response::Response {
-                        cmd: Some(tikvpb::batch_commands_response::response::Cmd::Get(
-                            kvrpcpb::GetResponse {
+                    .map(|req| {
+                        use tikvpb::batch_commands_request::request::Cmd as In;
+                        use tikvpb::batch_commands_response::response::Cmd as Out;
+                        let response = match req.cmd.as_ref().unwrap() {
+                            In::Get(_) => Out::Get(kvrpcpb::GetResponse {
                                 value: b"point-row".to_vec(),
                                 ..Default::default()
-                            },
-                        )),
+                            }),
+                            In::Coprocessor(_) => {
+                                Out::Coprocessor(crate::proto::coprocessor::Response {
+                                    data: b"cop-rows".to_vec().into(),
+                                    ..Default::default()
+                                })
+                            }
+                            _ => panic!("unexpected request"),
+                        };
+                        tikvpb::batch_commands_response::Response {
+                            cmd: Some(response),
+                        }
                     })
                     .collect(),
                 health_feedback: Some(kvrpcpb::HealthFeedback::default()),
@@ -243,16 +300,27 @@ mod tests {
             assert_eq!(response.value, b"point-row");
         };
 
+        let cop = || async {
+            let response = client
+                .dispatch(&crate::proto::coprocessor::Request::default())
+                .await
+                .unwrap()
+                .downcast::<crate::proto::coprocessor::Response>()
+                .unwrap();
+            assert_eq!(&response.data[..], b"cop-rows");
+        };
         shared.block_on(get());
+        shared.block_on(cop());
         let caller = thread::current().id();
-        assert_ne!(threads.0.lock().unwrap()[0], caller);
+        assert!(threads.0.lock().unwrap().iter().all(|id| *id != caller));
         serve(|| {
             for _ in 0..2 {
                 try_block_on(shared.handle(), get()).ok().unwrap();
+                try_block_on(shared.handle(), cop()).ok().unwrap();
             }
             assert!(CONNECTION.with(|state| state.pool.borrow().is_some()));
         });
-        assert_eq!(threads.0.lock().unwrap()[1..], [caller, caller]);
+        assert_eq!(threads.0.lock().unwrap()[2..], [caller; 4]);
         serve(|| assert!(CONNECTION.with(|state| state.pool.borrow().is_none())));
         client.close();
         shared.block_on(server.stop()).unwrap();

@@ -16,18 +16,121 @@ use prometheus::{Counter, CounterVec};
 
 use crate::Result;
 
+struct ResolvedSeries<T> {
+    generation: u64,
+    by_hash: std::collections::HashMap<u64, Vec<(&'static str, Box<[String]>, T)>>,
+}
+
+impl<T> Default for ResolvedSeries<T> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            by_hash: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl<T> ResolvedSeries<T> {
+    fn hash_key(vector: &'static str, values: &[&str]) -> u64 {
+        // Fast FNV-1a 64-bit hash over static metric name and label values.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in vector.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+        for v in values {
+            for &b in v.as_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h ^= 0xfe;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    fn with_or_resolve<R>(
+        &mut self,
+        vector: &'static str,
+        values: &[&str],
+        resolve: impl FnOnce() -> T,
+        use_series: impl FnOnce(&T) -> R,
+    ) -> R {
+        let generation = crate::metrics::global_metrics_generation();
+        if self.generation != generation {
+            self.by_hash.clear();
+            self.generation = generation;
+        }
+        let hash = Self::hash_key(vector, values);
+        let bucket = self.by_hash.entry(hash).or_default();
+        if let Some((_, _, series)) = bucket.iter().find(|(name, labels, _)| {
+            *name == vector && labels.iter().map(String::as_str).eq(values.iter().copied())
+        }) {
+            return use_series(series);
+        }
+        let series = resolve();
+        let out = use_series(&series);
+        bucket.push((
+            vector,
+            values.iter().map(|value| (*value).to_owned()).collect(),
+            series,
+        ));
+        out
+    }
+}
+
+thread_local! {
+    static RESOLVED_COUNTERS: std::cell::RefCell<ResolvedSeries<Counter>> =
+        std::cell::RefCell::default();
+    static RESOLVED_GAUGES: std::cell::RefCell<ResolvedSeries<Gauge>> =
+        std::cell::RefCell::default();
+    static RESOLVED_HISTOGRAMS: std::cell::RefCell<ResolvedSeries<crate::metrics::ShardedHistogram>> =
+        std::cell::RefCell::default();
+    static RESOLVED_OBSERVERS: std::cell::RefCell<ResolvedSeries<crate::metrics::ClientGoObserver>> =
+        std::cell::RefCell::default();
+    static RESOLVED_STATIC_INT_COUNTERS: std::cell::RefCell<
+        std::collections::HashMap<(usize, &'static str), prometheus::IntCounter>,
+    > = std::cell::RefCell::default();
+    static RESOLVED_STATIC_HISTOGRAMS: std::cell::RefCell<
+        std::collections::HashMap<(usize, &'static str), Histogram>,
+    > = std::cell::RefCell::default();
+}
+
 struct ClientCounter(&'static str);
 
 impl ClientCounter {
     fn metric(&self) -> Counter {
-        crate::metrics::global_metrics()
-            .counter(self.0)
-            .unwrap_or_else(|| panic!("missing client-go counter {}", self.0))
-            .clone()
+        RESOLVED_COUNTERS.with(|series| {
+            series.borrow_mut().with_or_resolve(
+                self.0,
+                &[],
+                || {
+                    crate::metrics::global_metrics()
+                        .counter(self.0)
+                        .unwrap_or_else(|| panic!("missing client-go counter {}", self.0))
+                        .clone()
+                },
+                Counter::clone,
+            )
+        })
     }
 
     fn inc(&self) {
-        self.metric().inc();
+        RESOLVED_COUNTERS.with(|series| {
+            series.borrow_mut().with_or_resolve(
+                self.0,
+                &[],
+                || {
+                    crate::metrics::global_metrics()
+                        .counter(self.0)
+                        .unwrap_or_else(|| panic!("missing client-go counter {}", self.0))
+                        .clone()
+                },
+                Counter::inc,
+            )
+        });
     }
 
     #[cfg(test)]
@@ -47,22 +150,34 @@ impl ClientCounterVec {
     }
 
     fn with_label_values(&self, values: &[&str]) -> Counter {
-        self.metric().with_label_values(values)
+        RESOLVED_COUNTERS.with(|series| {
+            series.borrow_mut().with_or_resolve(
+                self.0,
+                values,
+                || self.metric().with_label_values(values),
+                Counter::clone,
+            )
+        })
     }
 }
 
 struct ClientGauge(&'static str);
 
 impl ClientGauge {
-    fn metric(&self) -> Gauge {
-        crate::metrics::global_metrics()
-            .gauge(self.0)
-            .unwrap_or_else(|| panic!("missing client-go gauge {}", self.0))
-            .clone()
-    }
-
     fn set(&self, value: f64) {
-        self.metric().set(value);
+        RESOLVED_GAUGES.with(|series| {
+            series.borrow_mut().with_or_resolve(
+                self.0,
+                &[],
+                || {
+                    crate::metrics::global_metrics()
+                        .gauge(self.0)
+                        .unwrap_or_else(|| panic!("missing client-go gauge {}", self.0))
+                        .clone()
+                },
+                |gauge| gauge.set(value),
+            )
+        });
     }
 }
 
@@ -77,22 +192,50 @@ impl ClientGaugeVec {
     }
 
     fn with_label_values(&self, values: &[&str]) -> Gauge {
-        self.metric().with_label_values(values)
+        RESOLVED_GAUGES.with(|series| {
+            series.borrow_mut().with_or_resolve(
+                self.0,
+                values,
+                || self.metric().with_label_values(values),
+                Gauge::clone,
+            )
+        })
     }
 }
 
 struct ClientHistogram(&'static str);
 
 impl ClientHistogram {
-    fn metric(&self) -> Histogram {
-        crate::metrics::global_metrics()
-            .histogram(self.0)
-            .unwrap_or_else(|| panic!("missing client-go histogram {}", self.0))
-            .clone()
+    fn metric(&self) -> crate::metrics::ShardedHistogram {
+        RESOLVED_HISTOGRAMS.with(|series| {
+            series.borrow_mut().with_or_resolve(
+                self.0,
+                &[],
+                || {
+                    crate::metrics::global_metrics()
+                        .histogram(self.0)
+                        .unwrap_or_else(|| panic!("missing client-go histogram {}", self.0))
+                        .clone()
+                },
+                crate::metrics::ShardedHistogram::clone,
+            )
+        })
     }
 
     fn observe(&self, value: f64) {
-        self.metric().observe(value);
+        RESOLVED_HISTOGRAMS.with(|series| {
+            series.borrow_mut().with_or_resolve(
+                self.0,
+                &[],
+                || {
+                    crate::metrics::global_metrics()
+                        .histogram(self.0)
+                        .unwrap_or_else(|| panic!("missing client-go histogram {}", self.0))
+                        .clone()
+                },
+                |h| h.observe(value),
+            )
+        });
     }
 
     #[cfg(test)]
@@ -105,18 +248,55 @@ struct ClientObserverVec(&'static str);
 
 impl ClientObserverVec {
     fn with_label_values(&self, values: &[&str]) -> crate::metrics::ClientGoObserver {
-        let metrics = crate::metrics::global_metrics();
-        if let Some(metric) = metrics.histogram_vec(self.0) {
-            return crate::metrics::ClientGoObserver::Histogram(metric.with_label_values(values));
-        }
-        if let Some(metric) = metrics.summary_vec(self.0) {
-            return crate::metrics::ClientGoObserver::Summary(
-                metric
-                    .with_label_values(values)
-                    .unwrap_or_else(|error| panic!("invalid labels for {}: {error}", self.0)),
-            );
-        }
-        panic!("missing client-go observer vector {}", self.0);
+        RESOLVED_OBSERVERS.with(|series| {
+            series.borrow_mut().with_or_resolve(
+                self.0,
+                values,
+                || {
+                    let metrics = crate::metrics::global_metrics();
+                    if let Some(metric) = metrics.histogram_vec(self.0) {
+                        return crate::metrics::ClientGoObserver::Histogram(
+                            metric.with_label_values(values),
+                        );
+                    }
+                    if let Some(metric) = metrics.summary_vec(self.0) {
+                        return crate::metrics::ClientGoObserver::Summary(
+                            metric.with_label_values(values).unwrap_or_else(|error| {
+                                panic!("invalid labels for {}: {error}", self.0)
+                            }),
+                        );
+                    }
+                    panic!("missing client-go observer vector {}", self.0);
+                },
+                Clone::clone,
+            )
+        })
+    }
+
+    fn observe_with_label_values(&self, values: &[&str], value: f64) {
+        RESOLVED_OBSERVERS.with(|series| {
+            series.borrow_mut().with_or_resolve(
+                self.0,
+                values,
+                || {
+                    let metrics = crate::metrics::global_metrics();
+                    if let Some(metric) = metrics.histogram_vec(self.0) {
+                        return crate::metrics::ClientGoObserver::Histogram(
+                            metric.with_label_values(values),
+                        );
+                    }
+                    if let Some(metric) = metrics.summary_vec(self.0) {
+                        return crate::metrics::ClientGoObserver::Summary(
+                            metric.with_label_values(values).unwrap_or_else(|error| {
+                                panic!("invalid labels for {}: {error}", self.0)
+                            }),
+                        );
+                    }
+                    panic!("missing client-go observer vector {}", self.0);
+                },
+                |observer| observer.observe(value),
+            )
+        });
     }
 }
 
@@ -220,9 +400,56 @@ static TIKV_MIN_SAFE_TS_GAP_SECONDS: ClientGaugeVec = ClientGaugeVec("TiKVMinSaf
 static TIKV_UNSAFE_DESTROY_RANGE_FAILURES: ClientCounterVec =
     ClientCounterVec("TiKVUnsafeDestroyRangeFailuresCounterVec");
 
+struct ResolvedTikvCmdMetrics {
+    counter: prometheus::IntCounter,
+    duration: Histogram,
+    failed_duration: Histogram,
+    failed_counter: prometheus::IntCounter,
+}
+
+impl ResolvedTikvCmdMetrics {
+    fn new(cmd: &'static str) -> Self {
+        Self {
+            counter: TIKV_REQUEST_COUNTER_VEC.with_label_values(&[cmd]),
+            duration: TIKV_REQUEST_DURATION_HISTOGRAM_VEC.with_label_values(&[cmd]),
+            failed_duration: TIKV_FAILED_REQUEST_DURATION_HISTOGRAM_VEC.with_label_values(&[cmd]),
+            failed_counter: TIKV_FAILED_REQUEST_COUNTER_VEC.with_label_values(&[cmd]),
+        }
+    }
+}
+
+fn hot_tikv_cmd_metrics(cmd: &'static str) -> Option<&'static ResolvedTikvCmdMetrics> {
+    macro_rules! static_cmd {
+        ($name:literal) => {{
+            static METRICS: std::sync::LazyLock<ResolvedTikvCmdMetrics> =
+                std::sync::LazyLock::new(|| ResolvedTikvCmdMetrics::new($name));
+            Some(&*METRICS)
+        }};
+    }
+    match cmd {
+        "kv_get" => static_cmd!("kv_get"),
+        "kv_batch_get" => static_cmd!("kv_batch_get"),
+        "kv_scan" => static_cmd!("kv_scan"),
+        "kv_prewrite" => static_cmd!("kv_prewrite"),
+        "kv_commit" => static_cmd!("kv_commit"),
+        "kv_pessimistic_lock" => static_cmd!("kv_pessimistic_lock"),
+        "kv_pessimistic_rollback" => static_cmd!("kv_pessimistic_rollback"),
+        "kv_batch_rollback" => static_cmd!("kv_batch_rollback"),
+        "kv_cleanup" => static_cmd!("kv_cleanup"),
+        "kv_check_txn_status" => static_cmd!("kv_check_txn_status"),
+        "kv_resolve_lock" => static_cmd!("kv_resolve_lock"),
+        "kv_coprocessor" => static_cmd!("kv_coprocessor"),
+        "kv_coprocessor_stream" => static_cmd!("kv_coprocessor_stream"),
+        "kv_txn_heart_beat" => static_cmd!("kv_txn_heart_beat"),
+        "kv_flush" => static_cmd!("kv_flush"),
+        _ => None,
+    }
+}
+
 pub struct RequestStats {
     start: Instant,
     cmd: &'static str,
+    resolved: Option<&'static ResolvedTikvCmdMetrics>,
     duration: &'static HistogramVec,
     failed_duration: &'static HistogramVec,
     failed_counter: &'static IntCounterVec,
@@ -236,10 +463,36 @@ impl RequestStats {
         failed_duration: &'static HistogramVec,
         failed_counter: &'static IntCounterVec,
     ) -> Self {
-        counter.with_label_values(&[cmd]).inc();
-        RequestStats {
-            start: Instant::now(),
+        Self::new_with_start(
             cmd,
+            Instant::now(),
+            duration,
+            counter,
+            failed_duration,
+            failed_counter,
+        )
+    }
+
+    pub fn new_with_start(
+        cmd: &'static str,
+        start: Instant,
+        duration: &'static HistogramVec,
+        counter: &'static IntCounterVec,
+        failed_duration: &'static HistogramVec,
+        failed_counter: &'static IntCounterVec,
+    ) -> Self {
+        let key = (counter as *const IntCounterVec as usize, cmd);
+        RESOLVED_STATIC_INT_COUNTERS.with(|cache| {
+            cache
+                .borrow_mut()
+                .entry(key)
+                .or_insert_with(|| counter.with_label_values(&[cmd]))
+                .inc();
+        });
+        RequestStats {
+            start,
+            cmd,
+            resolved: None,
             duration,
             failed_duration,
             failed_counter,
@@ -247,23 +500,76 @@ impl RequestStats {
     }
 
     pub fn done<R>(&self, r: Result<R>) -> Result<R> {
+        self.done_with_elapsed(r, self.start.elapsed())
+    }
+
+    pub fn done_with_elapsed<R>(&self, r: Result<R>, elapsed: Duration) -> Result<R> {
+        let elapsed = duration_to_sec(elapsed);
+        if let Some(resolved) = self.resolved {
+            if r.is_ok() {
+                resolved.duration.observe(elapsed);
+            } else {
+                resolved.failed_duration.observe(elapsed);
+                resolved.failed_counter.inc();
+            }
+            return r;
+        }
         if r.is_ok() {
-            self.duration
-                .with_label_values(&[self.cmd])
-                .observe(duration_to_sec(self.start.elapsed()));
+            let key = (self.duration as *const HistogramVec as usize, self.cmd);
+            RESOLVED_STATIC_HISTOGRAMS.with(|cache| {
+                cache
+                    .borrow_mut()
+                    .entry(key)
+                    .or_insert_with(|| self.duration.with_label_values(&[self.cmd]))
+                    .observe(elapsed);
+            });
         } else {
-            self.failed_duration
-                .with_label_values(&[self.cmd])
-                .observe(duration_to_sec(self.start.elapsed()));
-            self.failed_counter.with_label_values(&[self.cmd]).inc();
+            let dkey = (
+                self.failed_duration as *const HistogramVec as usize,
+                self.cmd,
+            );
+            RESOLVED_STATIC_HISTOGRAMS.with(|cache| {
+                cache
+                    .borrow_mut()
+                    .entry(dkey)
+                    .or_insert_with(|| self.failed_duration.with_label_values(&[self.cmd]))
+                    .observe(elapsed);
+            });
+            let ckey = (
+                self.failed_counter as *const IntCounterVec as usize,
+                self.cmd,
+            );
+            RESOLVED_STATIC_INT_COUNTERS.with(|cache| {
+                cache
+                    .borrow_mut()
+                    .entry(ckey)
+                    .or_insert_with(|| self.failed_counter.with_label_values(&[self.cmd]))
+                    .inc();
+            });
         }
         r
     }
 }
 
 pub fn tikv_stats(cmd: &'static str) -> RequestStats {
-    RequestStats::new(
+    tikv_stats_with_start(cmd, Instant::now())
+}
+
+pub fn tikv_stats_with_start(cmd: &'static str, start: Instant) -> RequestStats {
+    if let Some(resolved) = hot_tikv_cmd_metrics(cmd) {
+        resolved.counter.inc();
+        return RequestStats {
+            start,
+            cmd,
+            resolved: Some(resolved),
+            duration: &TIKV_REQUEST_DURATION_HISTOGRAM_VEC,
+            failed_duration: &TIKV_FAILED_REQUEST_DURATION_HISTOGRAM_VEC,
+            failed_counter: &TIKV_FAILED_REQUEST_COUNTER_VEC,
+        };
+    }
+    RequestStats::new_with_start(
         cmd,
+        start,
         &TIKV_REQUEST_DURATION_HISTOGRAM_VEC,
         &TIKV_REQUEST_COUNTER_VEC,
         &TIKV_FAILED_REQUEST_DURATION_HISTOGRAM_VEC,
@@ -492,6 +798,16 @@ pub(crate) fn snapshot_command_timer(
         command,
         scope: if internal { "internal" } else { "general" },
     }
+}
+
+pub(crate) fn observe_snapshot_command(
+    command: &'static str,
+    internal: bool,
+    elapsed: Duration,
+) {
+    TIKV_TXN_CMD_DURATION
+        .with_label_values(&[command, if internal { "internal" } else { "general" }])
+        .observe(duration_to_sec(elapsed));
 }
 
 pub(crate) fn observe_snapshot_regions(internal: bool, regions: usize) {
@@ -833,6 +1149,9 @@ struct RpcMetrics {
     get: crate::metrics::ClientGoObserver,
     cop: crate::metrics::ClientGoObserver,
     batch_get: crate::metrics::ClientGoObserver,
+    prewrite: crate::metrics::ClientGoObserver,
+    commit: crate::metrics::ClientGoObserver,
+    pessimistic_lock: crate::metrics::ClientGoObserver,
     other: arc_swap::ArcSwap<
         std::collections::HashMap<(&'static str, bool, bool), crate::metrics::ClientGoObserver>,
     >,
@@ -847,6 +1166,9 @@ impl RpcMetrics {
             get: common(crate::store::CommandType::Get),
             cop: common(crate::store::CommandType::Coprocessor),
             batch_get: common(crate::store::CommandType::BatchGet),
+            prewrite: common(crate::store::CommandType::Prewrite),
+            commit: common(crate::store::CommandType::Commit),
+            pessimistic_lock: common(crate::store::CommandType::PessimisticLock),
             other: arc_swap::ArcSwap::from_pointee(std::collections::HashMap::new()),
             vec,
             store,
@@ -883,6 +1205,9 @@ impl RpcMetrics {
                 Some(crate::store::CommandType::Get) => Some(&self.get),
                 Some(crate::store::CommandType::Coprocessor) => Some(&self.cop),
                 Some(crate::store::CommandType::BatchGet) => Some(&self.batch_get),
+                Some(crate::store::CommandType::Prewrite) => Some(&self.prewrite),
+                Some(crate::store::CommandType::Commit) => Some(&self.commit),
+                Some(crate::store::CommandType::PessimisticLock) => Some(&self.pessimistic_lock),
                 _ => None,
             };
             if let Some(observer) = common {
@@ -927,6 +1252,9 @@ pub(crate) struct StoreRpcMetrics {
     send_request: RpcMetrics,
     /// client-go `rpcSrcLatSum`, by request source.
     by_source: arc_swap::ArcSwap<std::collections::HashMap<String, Arc<RpcMetrics>>>,
+    /// Fast caches for the two hottest request sources to avoid ArcSwap+HashMap lookup.
+    source_empty: std::sync::OnceLock<Arc<RpcMetrics>>,
+    source_external_oltp: std::sync::OnceLock<Arc<RpcMetrics>>,
     /// client-go `rpcNetLatExternal` and `rpcNetLatInternal`.
     net_latency_external: crate::metrics::ClientGoObserver,
     net_latency_internal: crate::metrics::ClientGoObserver,
@@ -939,6 +1267,8 @@ impl StoreRpcMetrics {
             store_id,
             send_request: RpcMetrics::new(&TIKV_SEND_REQUEST_DURATION, store.clone(), None),
             by_source: arc_swap::ArcSwap::from_pointee(std::collections::HashMap::new()),
+            source_empty: std::sync::OnceLock::new(),
+            source_external_oltp: std::sync::OnceLock::new(),
             net_latency_external: TIKV_RPC_NET_LATENCY.with_label_values(&[&store, "false"]),
             net_latency_internal: TIKV_RPC_NET_LATENCY.with_label_values(&[&store, "true"]),
         }
@@ -966,8 +1296,20 @@ impl StoreRpcMetrics {
         let seconds = duration_to_sec(latency);
 
         self.send_request.observe(command, stale, internal, seconds);
-        self.source_metrics(source)
-            .observe(command, stale, internal, seconds);
+        if source.is_empty() {
+            let m = self
+                .source_empty
+                .get_or_init(|| self.source_metrics(""));
+            m.observe(command, stale, internal, seconds);
+        } else if source == "external_oltp" {
+            let m = self
+                .source_external_oltp
+                .get_or_init(|| self.source_metrics("external_oltp"));
+            m.observe(command, stale, internal, seconds);
+        } else {
+            self.source_metrics(source)
+                .observe(command, stale, internal, seconds);
+        }
 
         let Some(details) = response.and_then(crate::store::exec_details_v2) else {
             return;

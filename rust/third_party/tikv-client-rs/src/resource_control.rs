@@ -315,6 +315,16 @@ pub struct ResponseWaitResult {
 /// settled through [`ResourceGroupController::on_response_wait`].
 #[async_trait]
 pub trait ResourceGroupController: Send + Sync {
+    /// Optional synchronous fast path for non-blocking admission (e.g.
+    /// burstable groups) that avoids `async_trait`'s `BoxFuture` allocation.
+    fn try_on_request_wait_sync(
+        &self,
+        _resource_group_name: &str,
+        _request: RequestInfo,
+    ) -> Option<Result<RequestWaitResult>> {
+        None
+    }
+
     async fn on_request_wait(
         &self,
         resource_group_name: &str,
@@ -355,6 +365,9 @@ struct GlobalResourceControl {
     controller: Option<ResourceGroupControllerHandle>,
 }
 
+static GLOBAL_RESOURCE_CONTROL_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn global_resource_control() -> &'static RwLock<GlobalResourceControl> {
     static RESOURCE_CONTROL: OnceLock<RwLock<GlobalResourceControl>> = OnceLock::new();
     RESOURCE_CONTROL.get_or_init(|| RwLock::new(GlobalResourceControl::default()))
@@ -362,25 +375,39 @@ fn global_resource_control() -> &'static RwLock<GlobalResourceControl> {
 
 /// Enables the process-wide source-compatible resource-control dispatch path.
 pub fn enable_resource_control() {
-    global_resource_control().write().unwrap().enabled = true;
+    let mut guard = global_resource_control().write().unwrap();
+    guard.enabled = true;
+    GLOBAL_RESOURCE_CONTROL_ACTIVE.store(
+        guard.controller.is_some(),
+        std::sync::atomic::Ordering::Release,
+    );
 }
 
 /// Disables the process-wide source-compatible resource-control dispatch path.
 pub fn disable_resource_control() {
-    global_resource_control().write().unwrap().enabled = false;
+    let mut guard = global_resource_control().write().unwrap();
+    guard.enabled = false;
+    GLOBAL_RESOURCE_CONTROL_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
 }
 
 /// Installs the controller used by enabled process-wide resource control.
 pub fn set_resource_control_interceptor(controller: ResourceGroupControllerHandle) {
-    global_resource_control().write().unwrap().controller = Some(controller);
+    let mut guard = global_resource_control().write().unwrap();
+    guard.controller = Some(controller);
+    GLOBAL_RESOURCE_CONTROL_ACTIVE.store(guard.enabled, std::sync::atomic::Ordering::Release);
 }
 
 /// Removes the controller used by process-wide resource control.
 pub fn unset_resource_control_interceptor() {
-    global_resource_control().write().unwrap().controller = None;
+    let mut guard = global_resource_control().write().unwrap();
+    guard.controller = None;
+    GLOBAL_RESOURCE_CONTROL_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
 }
 
 pub(crate) fn global_controller() -> Option<ResourceGroupControllerHandle> {
+    if !GLOBAL_RESOURCE_CONTROL_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     let resource_control = global_resource_control().read().unwrap();
     resource_control
         .enabled

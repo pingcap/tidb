@@ -302,6 +302,7 @@ impl SecurityManager {
         initial_connection_window_size: Option<u32>,
     ) -> Result<Endpoint> {
         let endpoint = Channel::from_shared(addr)?
+            .tcp_nodelay(true)
             .http2_keep_alive_interval(keepalive_time)
             .keep_alive_timeout(keepalive_timeout)
             .initial_stream_window_size(initial_stream_window_size)

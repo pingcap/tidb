@@ -4,7 +4,6 @@
 
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::ops::{BitOr, BitOrAssign};
@@ -740,13 +739,37 @@ fn poll_until_dropped<F: Future>(
 /// `regionRequest.SendReqCtx` span that `bo.SetCtx`s itself. When `open` is
 /// false no span opens until a re-send (client-go's callback `SendReqAsync`
 /// opens none).
+#[pin_project::pin_project(project = SendReqCtxProj)]
+enum SendReqCtxFuture<F: Future, T: Future<Output = F::Output>> {
+    Direct(#[pin] F),
+    Traced(#[pin] std::pin::Pin<Box<T>>),
+}
+
+impl<F: Future, T: Future<Output = F::Output>> Future for SendReqCtxFuture<F, T> {
+    type Output = F::Output;
+
+    #[inline]
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match self.project() {
+            SendReqCtxProj::Direct(fut) => fut.poll(cx),
+            SendReqCtxProj::Traced(fut) => fut.poll(cx),
+        }
+    }
+}
+
 pub(crate) fn send_req_ctx<F: Future>(
     slot: BoSpanSlot,
     open: bool,
     future: F,
 ) -> impl Future<Output = F::Output> {
+    if !slot.is_traced() {
+        return SendReqCtxFuture::Direct(future);
+    }
     let request_slot = slot.clone();
-    Traced::new(
+    SendReqCtxFuture::Traced(Box::pin(Traced::new(
         &SEND_REQ_SPAN,
         move || {
             if !slot.is_traced() {
@@ -761,7 +784,7 @@ pub(crate) fn send_req_ctx<F: Future>(
             (Some(cell.clone()), Some(cell))
         },
         with_bo_span_slot(request_slot, future),
-    )
+    )))
 }
 
 /// The region request's `SendReqCtx` returned to its caller loop, which is
@@ -1051,10 +1074,29 @@ impl std::fmt::Debug for TraceField {
     }
 }
 
+/// Go's valueCtx. The erased value lives in the node's allocation, and each
+/// derived context keeps its parent's values alive.
+struct ContextValue<V: ?Sized = dyn Any + Send + Sync> {
+    key: TypeId,
+    parent: Option<Arc<ContextValue>>,
+    value: V,
+}
+
+impl<V: ?Sized> Drop for ContextValue<V> {
+    fn drop(&mut self) {
+        // Release a long, uniquely owned chain without recursing through
+        // Arc::drop. A shared parent still belongs to another context.
+        let mut parent = self.parent.take();
+        while let Some(mut node) = parent {
+            parent = Arc::get_mut(&mut node).and_then(|node| node.parent.take());
+        }
+    }
+}
+
 /// Immutable context supporting type-keyed values and trace-ID propagation.
 #[derive(Clone, Default)]
 pub struct TraceContext {
-    values: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+    values: Option<Arc<ContextValue>>,
     trace_id: Option<Arc<[u8]>>,
 }
 
@@ -1063,15 +1105,26 @@ impl TraceContext {
         Self::default()
     }
 
+    /// True when neither values nor a trace ID are attached.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_none() && self.trace_id.is_none()
+    }
+
     /// Return a derived context with a value keyed by the marker type `K`.
     pub fn with_value<K, V>(&self, value: V) -> Self
     where
         K: 'static,
         V: Any + Send + Sync,
     {
-        let mut derived = self.clone();
-        derived.values.insert(TypeId::of::<K>(), Arc::new(value));
-        derived
+        Self {
+            values: Some(Arc::new(ContextValue {
+                key: TypeId::of::<K>(),
+                parent: self.values.clone(),
+                value,
+            })),
+            trace_id: self.trace_id.clone(),
+        }
     }
 
     pub fn value<K, V>(&self) -> Option<&V>
@@ -1079,9 +1132,15 @@ impl TraceContext {
         K: 'static,
         V: Any + Send + Sync,
     {
-        self.values
-            .get(&TypeId::of::<K>())
-            .and_then(|value| value.downcast_ref())
+        let key = TypeId::of::<K>();
+        let mut node = self.values.as_deref();
+        while let Some(current) = node {
+            if current.key == key {
+                return current.value.downcast_ref();
+            }
+            node = current.parent.as_deref();
+        }
+        None
     }
 
     pub fn with_trace_id(&self, trace_id: impl Into<Vec<u8>>) -> Self {
@@ -1157,9 +1216,95 @@ where
     ACTIVE_TRACE_CONTEXT.scope(current_trace_context(), Box::pin(future))
 }
 
+#[pin_project::pin_project(project = InheritedShardProj)]
+pub(crate) enum InheritedShardFuture<F: Future> {
+    Direct(#[pin] F),
+    TraceOnly(#[pin] tokio::task::futures::TaskLocalFuture<TraceContext, F>),
+    Full(#[pin] std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>>),
+}
+
+impl<F: Future> Future for InheritedShardFuture<F> {
+    type Output = F::Output;
+
+    #[inline]
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match self.project() {
+            InheritedShardProj::Direct(fut) => fut.poll(cx),
+            InheritedShardProj::TraceOnly(fut) => fut.poll(cx),
+            InheritedShardProj::Full(fut) => fut.poll(cx),
+        }
+    }
+}
+
+/// Scope a spawned shard future to the caller's active trace context,
+/// background RPC cancellation, and client span scope without nested `Either`
+/// copies or an extra `Box::pin` heap allocation on the common path.
+pub(crate) fn inherit_shard_context<F>(future: F) -> InheritedShardFuture<F>
+where
+    F: Future + Send + 'static,
+{
+    let trace_ctx = current_active_trace_context();
+    let bg_cancel = crate::async_util::background_rpc_cancellation();
+    let client_span = CLIENT_SPAN_SCOPE
+        .try_with(|scope| match scope {
+            ClientSpanScope::Bo(slot) => ClientSpanScope::Bo(slot.copied()),
+            ClientSpanScope::Ctx(context) => ClientSpanScope::Ctx(context.clone()),
+        })
+        .ok();
+    match (trace_ctx, bg_cancel, client_span) {
+        (None, None, None) => InheritedShardFuture::Direct(future),
+        (Some(ctx), None, None) => {
+            InheritedShardFuture::TraceOnly(ACTIVE_TRACE_CONTEXT.scope(ctx, future))
+        }
+        (trace_ctx, bg_cancel, client_span) => {
+            let scoped: std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>> =
+                match (trace_ctx, bg_cancel, client_span) {
+                    (Some(ctx), Some(owner), Some(span)) => Box::pin(ACTIVE_TRACE_CONTEXT.scope(
+                        ctx,
+                        crate::async_util::with_background_rpc_context(
+                            owner,
+                            CLIENT_SPAN_SCOPE.scope(span, future),
+                        ),
+                    )),
+                    (Some(ctx), Some(owner), None) => Box::pin(ACTIVE_TRACE_CONTEXT.scope(
+                        ctx,
+                        crate::async_util::with_background_rpc_context(owner, future),
+                    )),
+                    (Some(ctx), None, Some(span)) => Box::pin(
+                        ACTIVE_TRACE_CONTEXT.scope(ctx, CLIENT_SPAN_SCOPE.scope(span, future)),
+                    ),
+                    (None, Some(owner), Some(span)) => Box::pin(
+                        crate::async_util::with_background_rpc_context(
+                            owner,
+                            CLIENT_SPAN_SCOPE.scope(span, future),
+                        ),
+                    ),
+                    (None, Some(owner), None) => {
+                        Box::pin(crate::async_util::with_background_rpc_context(owner, future))
+                    }
+                    (None, None, Some(span)) => Box::pin(CLIENT_SPAN_SCOPE.scope(span, future)),
+                    (None, None, None) | (Some(_), None, None) => unreachable!(),
+                };
+            InheritedShardFuture::Full(scoped)
+        }
+    }
+}
+
 /// Look at the active trace context without cloning it.
 pub(crate) fn with_active_trace_context<R>(read: impl FnOnce(&TraceContext) -> R) -> Option<R> {
     ACTIVE_TRACE_CONTEXT.try_with(read).ok()
+}
+
+/// The active non-empty trace context scoped to the running task, or `None`.
+#[inline]
+pub fn current_active_trace_context() -> Option<TraceContext> {
+    ACTIVE_TRACE_CONTEXT
+        .try_with(|ctx| (!ctx.is_empty()).then(|| ctx.clone()))
+        .ok()
+        .flatten()
 }
 
 /// The trace context the running task is scoped to (client-go's `ctx`), or an
@@ -1170,39 +1315,60 @@ pub fn current_trace_context() -> TraceContext {
         .unwrap_or_default()
 }
 
+static TRACE_EVENT_CUSTOM: AtomicBool = AtomicBool::new(false);
+static CATEGORY_ENABLED_CUSTOM: AtomicBool = AtomicBool::new(false);
+static TRACE_CONTROL_CUSTOM: AtomicBool = AtomicBool::new(false);
+static GRPC_TRACE_INJECTOR_CUSTOM: AtomicBool = AtomicBool::new(false);
+
 /// Replace the event handler; `None` restores the no-op implementation.
 pub fn set_trace_event_handler(handler: Option<TraceEventHandler>) {
+    let is_custom = handler.is_some();
     *TRACE_EVENT_HANDLER.write().unwrap() = handler.unwrap_or_else(|| Arc::new(no_op_event));
+    TRACE_EVENT_CUSTOM.store(is_custom, AtomicOrdering::Release);
 }
 
 /// Replace the category predicate; `None` restores the always-disabled implementation.
 pub fn set_category_enabled_handler(handler: Option<CategoryEnabledHandler>) {
+    let is_custom = handler.is_some();
     *CATEGORY_ENABLED_HANDLER.write().unwrap() = handler.unwrap_or_else(|| Arc::new(no_categories));
+    CATEGORY_ENABLED_CUSTOM.store(is_custom, AtomicOrdering::Release);
 }
 
 /// Emit an event through the currently registered handler.
+#[inline]
 pub fn trace_event(context: &TraceContext, category: Category, name: &str, fields: &[TraceField]) {
+    if !TRACE_EVENT_CUSTOM.load(AtomicOrdering::Acquire) {
+        return;
+    }
     let handler = TRACE_EVENT_HANDLER.read().unwrap().clone();
     handler(context, category, name, fields);
 }
 
+#[inline]
 pub fn is_category_enabled(category: Category) -> bool {
+    if !CATEGORY_ENABLED_CUSTOM.load(AtomicOrdering::Acquire) {
+        return false;
+    }
     let handler = CATEGORY_ENABLED_HANDLER.read().unwrap().clone();
     handler(category)
 }
 
 /// Replace the control extractor; `None` restores request-category tracing.
 pub fn set_trace_control_extractor(extractor: Option<TraceControlExtractor>) {
+    let is_custom = extractor.is_some();
     *TRACE_CONTROL_EXTRACTOR.write().unwrap() =
         extractor.unwrap_or_else(|| Arc::new(default_trace_control));
+    TRACE_CONTROL_CUSTOM.store(is_custom, AtomicOrdering::Release);
 }
 
 /// Installs the process-wide carrier injector used when
 /// [`crate::Config::open_tracing_enable`] is true. `None` restores the no-op
 /// global tracer behavior.
 pub fn set_grpc_trace_metadata_injector(injector: Option<GrpcTraceMetadataInjector>) {
+    let is_custom = injector.is_some();
     *GRPC_TRACE_METADATA_INJECTOR.write().unwrap() =
         injector.unwrap_or_else(|| Arc::new(no_op_grpc_trace_injector));
+    GRPC_TRACE_INJECTOR_CUSTOM.store(is_custom, AtomicOrdering::Release);
 }
 
 pub(crate) fn with_grpc_open_tracing<F>(enabled: bool, future: F) -> impl Future<Output = F::Output>
@@ -1212,7 +1378,11 @@ where
     GRPC_OPEN_TRACING_ENABLED.scope(enabled, future)
 }
 
+#[inline]
 pub(crate) fn inject_current_grpc_trace_metadata(metadata: &mut tonic::metadata::MetadataMap) {
+    if !GRPC_TRACE_INJECTOR_CUSTOM.load(AtomicOrdering::Acquire) {
+        return;
+    }
     if GRPC_OPEN_TRACING_ENABLED.try_with(|enabled| *enabled) != Ok(true) {
         return;
     }
@@ -1220,18 +1390,23 @@ pub(crate) fn inject_current_grpc_trace_metadata(metadata: &mut tonic::metadata:
     injector(metadata);
 }
 
+#[inline]
 pub(crate) fn inject_grpc_trace_metadata(
     metadata: &mut tonic::metadata::MetadataMap,
     enabled: bool,
 ) {
-    if !enabled {
+    if !enabled || !GRPC_TRACE_INJECTOR_CUSTOM.load(AtomicOrdering::Acquire) {
         return;
     }
     let injector = GRPC_TRACE_METADATA_INJECTOR.read().unwrap().clone();
     injector(metadata);
 }
 
+#[inline]
 pub fn trace_control_flags(context: &TraceContext) -> TraceControlFlags {
+    if !TRACE_CONTROL_CUSTOM.load(AtomicOrdering::Acquire) {
+        return default_trace_control(context);
+    }
     let extractor = TRACE_CONTROL_EXTRACTOR.read().unwrap().clone();
     extractor(context)
 }
@@ -1535,6 +1710,45 @@ mod tests {
         let second = first.with_trace_id(vec![6, 7, 8, 9, 10]);
         assert_eq!(second.trace_id(), Some(&[6, 7, 8, 9, 10][..]));
         assert_eq!(first.trace_id(), Some(&[1, 2, 3, 4, 5][..]));
+    }
+
+    #[test]
+    fn capturing_a_trace_context_shares_its_value_storage() {
+        struct Statement;
+        struct Request;
+        let caller = TraceContext::new()
+            .with_value::<Statement, _>(17_u64)
+            .with_trace_id(vec![1, 2]);
+        with_trace_context_sync(caller.clone(), || {
+            let captured = current_trace_context();
+            assert!(Arc::ptr_eq(
+                caller.values.as_ref().unwrap(),
+                captured.values.as_ref().unwrap(),
+            ));
+            let child = captured.with_value::<Request, _>(true);
+            let shadow = child
+                .with_value::<Statement, _>("new")
+                .with_trace_id(vec![3]);
+            assert_eq!(shadow.value::<Statement, u64>(), None);
+            assert_eq!(shadow.value::<Statement, &str>(), Some(&"new"));
+            assert_eq!(shadow.value::<Request, bool>(), Some(&true));
+            assert_eq!(child.value::<Statement, u64>(), Some(&17));
+            assert_eq!(caller.value::<Request, bool>(), None);
+            assert_eq!(current_trace_context().trace_id(), Some(&[1, 2][..]));
+        });
+    }
+
+    #[test]
+    fn dropping_deeply_derived_contexts_leaves_the_shared_parent_readable() {
+        struct Key;
+        let parent = TraceContext::new().with_value::<Key, _>(0);
+        let mut child = parent.clone();
+        for value in 1..100_000 {
+            child = child.with_value::<Key, _>(value);
+        }
+        assert_eq!(child.value::<Key, i32>(), Some(&99_999));
+        drop(child);
+        assert_eq!(parent.value::<Key, i32>(), Some(&0));
     }
 
     #[tokio::test]
