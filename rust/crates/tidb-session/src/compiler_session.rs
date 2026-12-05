@@ -190,6 +190,10 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
         &mut self.non_prepared_plan_cache
     }
 
+    fn point_plan_key_value(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        self.point_plan_val.clone()
+    }
+
     fn plan_cache_rebuild(&self) -> &tidb_planner::plan_cache::SessionPlanCache {
         &self.plan_cache_rebuild
     }

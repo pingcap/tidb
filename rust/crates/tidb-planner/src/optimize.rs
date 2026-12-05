@@ -1247,6 +1247,9 @@ impl NonPreparedPlanCache {
 pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     /// Go `SessionVars`' non-prepared plan cache.
     fn non_prepared_plan_cache_mut(&mut self) -> &mut NonPreparedPlanCache;
+    /// Go `sctx.Value(core.PointPlanKey)`: the point plan a multi-statement
+    /// query prebuilt for the running statement.
+    fn point_plan_key_value(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>;
     /// The session's physical plan cache (Go `GetSessionPlanCache`).
     fn plan_cache_rebuild(&self) -> &crate::plan_cache::SessionPlanCache;
     /// The statement's hints, parsed without catalog metadata.
@@ -1889,9 +1892,17 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
 
     /// Whether the statement may use the non-prepared cache now.
     fn non_prepared_plan_cache_allowed(&self, statement: &Stmt) -> bool {
-        // Go `getPlanFromNonPreparedPlanCache`: a statement of a
-        // multi-statement query never reaches the cache.
-        if self.get_session_vars().in_multi_stmts {
+        // Go `getPlanFromNonPreparedPlanCache`: inside a multi-statement
+        // query, prebuilt plans contain literal values and must not be
+        // cached under a parameterized SQL key. A nil plan leaves normal
+        // planning available.
+        if self.get_session_vars().in_multi_stmts
+            && self.point_plan_key_value().is_some_and(|value| {
+                value
+                    .downcast_ref::<crate::point_get_plan::PointPlanVal>()
+                    .is_some_and(|value| value.plan.is_some())
+            })
+        {
             return false;
         }
         let hints = self.parse_statement_hints_without_catalog(

@@ -847,10 +847,11 @@ fn zero_arg_format_functions_fail_normally_without_parameterizer_panics() {
 }
 
 /// Go clears `InMultiStmts` for each COM_QUERY and sets it for a text
-/// holding several statements; `getPlanFromNonPreparedPlanCache` then keeps
-/// every one of them out of the cache (TestNonPreparedPlanCacheMultiStmt).
+/// holding several statements; since Go 9abd970a126
+/// `getPlanFromNonPreparedPlanCache` admits them unless the statement
+/// carries a prebuilt point plan (TestNonPreparedPlanCacheMultiStmt).
 #[test]
-fn a_multi_statement_query_skips_the_non_prepared_cache() {
+fn a_multi_statement_query_hits_the_non_prepared_cache() {
     let mut session = cache_session();
     session.run("create table t2 (a int)").unwrap();
     session
@@ -870,7 +871,7 @@ fn a_multi_statement_query_skips_the_non_prepared_cache() {
             session.run(&statement).unwrap();
         }
     }
-    assert_eq!(hit(&mut session), "0");
+    assert_eq!(hit(&mut session), "1");
 }
 
 /// Go's non-prepared statement collects its statistics tables from the
