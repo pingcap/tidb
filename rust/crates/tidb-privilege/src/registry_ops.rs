@@ -153,36 +153,6 @@ impl PrivilegeRegistry {
     /// cannot swap any table while the view lives. Re-entrant per thread
     /// (a nested reader reuses the outer view), so std's `RwLock`, which may
     /// deadlock on a recursive read behind a queued writer, is entered once.
-    #[inline]
-    pub(crate) fn bump_users_version(&self) {
-        self.users_version
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Monotonic version of the `users` table for lock-free per-session caching.
-    #[inline]
-    pub fn users_version(&self) -> u64 {
-        self.users_version
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Identity pointer of this registry's shared `users` map.
-    #[inline]
-    pub fn users_ptr(&self) -> usize {
-        Arc::as_ptr(&self.users) as usize
-    }
-
-    /// Returns `(users_version, global_priv_bits)` for an exact `(user, host)` account.
-    pub fn account_global_priv_bits(&self, user: &str, host: &str) -> (u64, u64) {
-        let _view = self.read_view();
-        let guard = self.lock();
-        let ver = self.users_version();
-        let bits = guard
-            .get(&(user.to_owned(), host.to_owned()))
-            .map_or(0, |record| record.privs);
-        (ver, bits)
-    }
-
     pub(crate) fn read_view(&self) -> PrivilegeReadView<'_> {
         let outermost = READ_VIEW_DEPTH.with(|depth| {
             let current = depth.get();
@@ -449,7 +419,6 @@ impl PrivilegeRegistry {
                 auth_token_issuer: String::new(),
             },
         );
-        self.bump_users_version();
         true
     }
 
@@ -584,11 +553,7 @@ impl PrivilegeRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Publish connection policy before newly admitted user rows.
         *self.global_priv.lock().unwrap() = std::mem::take(&mut *fresh.global_priv.lock().unwrap());
-        {
-            let mut users_guard = self.lock();
-            *users_guard = std::mem::take(&mut *fresh.lock());
-            self.bump_users_version();
-        }
+        *self.lock() = std::mem::take(&mut *fresh.lock());
         *self.lock_db() = std::mem::take(&mut *fresh.lock_db());
         *self.lock_table() = std::mem::take(&mut *fresh.lock_table());
         *self.lock_column() = std::mem::take(&mut *fresh.lock_column());
@@ -626,7 +591,6 @@ impl PrivilegeRegistry {
                 }
             }
             guard.insert(new_key, record);
-            self.bump_users_version();
         }
         let mut db_guard = self.lock_db();
         *db_guard = db_guard
@@ -891,9 +855,6 @@ impl PrivilegeRegistry {
             let removed = accounts
                 .remove(&(user.to_owned(), host.to_owned()))
                 .is_some();
-            if removed {
-                self.bump_users_version();
-            }
             self.global_priv
                 .lock()
                 .unwrap()
@@ -1051,7 +1012,6 @@ impl PrivilegeRegistry {
     pub(crate) fn grant(&self, user: &str, host: &str, mask: u64) {
         if let Some(record) = self.lock().get_mut(&(user.to_owned(), host.to_owned())) {
             record.privs |= mask;
-            self.bump_users_version();
         }
     }
 
@@ -1061,7 +1021,6 @@ impl PrivilegeRegistry {
     pub(crate) fn revoke(&self, user: &str, host: &str, mask: u64) {
         if let Some(record) = self.lock().get_mut(&(user.to_owned(), host.to_owned())) {
             record.privs &= !mask;
-            self.bump_users_version();
         }
     }
 
@@ -2331,27 +2290,5 @@ pub fn global_priv_require_str(priv_json: &str) -> String {
             }
         }
         policy => policy.show_create_user_clause().into(),
-    }
-}
-
-#[cfg(test)]
-mod users_version_tests {
-    use super::*;
-
-    #[test]
-    fn rename_user_bumps_users_version_and_invalidates_cached_priv_bits() {
-        let reg = PrivilegeRegistry::default();
-        assert!(reg.create_user("alice", "%", ""));
-        reg.grant("alice", "%", 0x10);
-        let (v1, bits1) = reg.account_global_priv_bits("alice", "%");
-        assert_eq!(bits1, 0x10);
-
-        assert!(reg.rename_user("alice", "%", "bob", "%"));
-        let (v2, bits_old) = reg.account_global_priv_bits("alice", "%");
-        let (v3, bits_new) = reg.account_global_priv_bits("bob", "%");
-        assert!(v2 > v1, "rename_user must bump users_version");
-        assert_eq!(v2, v3);
-        assert_eq!(bits_old, 0);
-        assert_eq!(bits_new, 0x10);
     }
 }

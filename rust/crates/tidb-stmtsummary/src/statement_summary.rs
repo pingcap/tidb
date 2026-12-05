@@ -1527,11 +1527,6 @@ pub struct StmtSummaryByDigestMap {
     /// Go `currentWindowEvictedCount`: counts LRU evictions observed in the
     /// current interval.
     current_window_evicted_count: Arc<AtomicI64>,
-    /// Monotonic generation bumped on any clear, interval rollover, eviction,
-    /// or config mutation so per-thread lookup caches never observe stale
-    /// summaries without taking the global `inner` read lock.
-    map_id: u64,
-    map_gen: Arc<std::sync::atomic::AtomicU64>,
 
     metrics: Box<dyn WindowMetricsSink>,
 }
@@ -1573,18 +1568,13 @@ impl StmtSummaryByDigestMap {
         let max_stmt_count: usize = 3000;
         let other = Arc::new(Mutex::new(evicted));
         let evicted_count = Arc::new(AtomicI64::new(0));
-        static NEXT_MAP_ID: AtomicU64 = AtomicU64::new(1);
-        let map_id = NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed);
-        let map_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let history_size = Arc::new(AtomicI32::new(24));
 
         let mut summary_map: SummaryCache = SimpleLruCache::new(max_stmt_count);
         let callback_other = Arc::clone(&other);
         let callback_count = Arc::clone(&evicted_count);
-        let callback_gen = Arc::clone(&map_gen);
         let callback_history_size = Arc::clone(&history_size);
         summary_map.set_on_evict(move |key, value| {
-            callback_gen.fetch_add(1, Ordering::Release);
             callback_count.fetch_add(1, Ordering::SeqCst);
             let history_size = callback_history_size.load(Ordering::SeqCst).max(0) as usize;
             callback_other
@@ -1609,8 +1599,6 @@ impl StmtSummaryByDigestMap {
             other,
             other_evicted: None,
             current_window_evicted_count: evicted_count,
-            map_id,
-            map_gen,
             metrics,
         }
     }
@@ -1670,7 +1658,6 @@ impl StmtSummaryByDigestMap {
             // that when the interval is a multiple of 60 (or 600, 1800, 3600,
             // etc), begin time shows 'XX:XX:00', not 'XX:XX:01'~'XX:XX:59'.
             inner.begin_time_for_cur_interval = now / interval_seconds * interval_seconds;
-                self.map_gen.fetch_add(1, Ordering::Release);
             self.current_window_evicted_count.store(0, Ordering::SeqCst);
         }
 
@@ -1699,17 +1686,16 @@ impl StmtSummaryByDigestMap {
         self.update_metrics_locked(&inner);
     }
 
-    /// Fast-path `AddStatement` that updates an existing active bucket from
-    /// borrowed metrics and only invokes `build_full` when creating a new
-    /// digest bucket or rolling into a new summary interval.
+    /// [`Self::add_statement`] from a borrowed payload: an existing digest
+    /// bucket whose current element covers this interval is updated in place
+    /// (`StmtSummaryByDigest::try_add_fast`), under the same map lock and with
+    /// the same LRU promotion (Go's `summaryMap.Get`) as `AddStatement`;
+    /// `build_full` runs only when a bucket or an element must be created.
     pub fn add_statement_lazy(
         &self,
         fast: &StmtExecFastUpdate<'_>,
         build_full: impl FnOnce() -> StmtExecInfo,
     ) {
-        if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
-            return;
-        }
         let mut now = unix_now();
         if let Some(unix_time) = tidb_failpoint::eval(
             "github.com/pingcap/tidb/pkg/util/stmtsummary/mockTimeForStatementsSummary",
@@ -1727,92 +1713,18 @@ impl StmtSummaryByDigestMap {
         } else {
             0
         };
-
-        let group_by_user = self.opt_group_by_user.load(Ordering::Acquire);
-        let user_for_key = if group_by_user { fast.user } else { "" };
-        let map_id = self.map_id;
-        let cur_gen = self.map_gen.load(Ordering::Acquire);
-        #[inline]
-        fn mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
-            const K: u64 = 0x9e37_79b9_7f4a_7c15;
-            h = (h ^ (bytes.len() as u64)).wrapping_mul(K);
-            if bytes.len() >= 16 {
-                let head = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
-                let tail = u64::from_ne_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
-                h = (h ^ head).wrapping_mul(K);
-                h = (h ^ tail).wrapping_mul(K);
-            } else {
-                for &b in bytes {
-                    h = (h ^ u64::from(b)).wrapping_mul(K);
-                }
-            }
-            h
-        }
-        let key_hash = {
-            let mut h = map_id.wrapping_mul(0x517c_c1b7_2722_0a95);
-            h = mix_bytes(h, fast.digest.as_bytes());
-            h = mix_bytes(h, fast.plan_digest.as_bytes());
-            h = mix_bytes(h, fast.prev_sql_digest.as_bytes());
-            h = mix_bytes(h, fast.schema_name.as_bytes());
-            h = mix_bytes(h, fast.resource_group_name.as_bytes());
-            h = mix_bytes(h, user_for_key.as_bytes());
-            h ^ (h >> 32)
-        };
-        const TLS_SLOTS: usize = 128;
-        const TLS_MASK: usize = TLS_SLOTS - 1;
-        let slot0 = (key_hash as usize) & TLS_MASK;
-        let slot1 = slot0 ^ 1;
-        struct TlsSummaryEntry {
-            key_hash: u64,
-            map_id: u64,
-            gen: u64,
-            begin_time: i64,
-            schema: String,
-            digest: String,
-            prev_digest: String,
-            plan_digest: String,
-            rg: String,
-            user: String,
-            summary: Arc<Mutex<StmtSummaryByDigest>>,
-        }
         thread_local! {
-            static TLS_SUMMARY_CACHE: std::cell::RefCell<Box<[Option<TlsSummaryEntry>]>> =
-                std::cell::RefCell::new((0..TLS_SLOTS).map(|_| None).collect::<Vec<_>>().into_boxed_slice());
             static REUSABLE_DIGEST_KEY: std::cell::RefCell<StmtDigestKey> =
                 std::cell::RefCell::new(StmtDigestKey::new());
         }
-        let tls_hit = TLS_SUMMARY_CACHE.with(|cell| {
-            let cache = cell.borrow();
-            for idx in [slot0, slot1] {
-                if let Some(entry) = &cache[idx] {
-                    if entry.key_hash == key_hash
-                        && entry.map_id == map_id
-                        && entry.gen == cur_gen
-                        && entry.begin_time <= now
-                        && entry.begin_time + interval_seconds > now
-                        && entry.digest.as_str() == fast.digest
-                        && entry.plan_digest.as_str() == fast.plan_digest
-                        && entry.prev_digest.as_str() == fast.prev_sql_digest
-                        && entry.schema.as_str() == fast.schema_name
-                        && entry.rg.as_str() == fast.resource_group_name
-                        && entry.user.as_str() == user_for_key
-                    {
-                        let mut guard = entry.summary.lock().unwrap();
-                        if guard.try_add_fast(fast, entry.begin_time, interval_seconds, history_size) {
-                            return true;
-                        }
-                        break;
-                    }
-                }
-            }
-            false
-        });
-        if tls_hit {
-            return;
-        }
-        let mut cache_in_tls = false;
-        let lookup = REUSABLE_DIGEST_KEY.with(|cell| {
+        let updated = REUSABLE_DIGEST_KEY.with(|cell| {
             let mut key = cell.borrow_mut();
+            let mut inner = self.inner.write().unwrap();
+            let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
+                fast.user
+            } else {
+                ""
+            };
             key.init(
                 fast.schema_name,
                 fast.digest,
@@ -1821,115 +1733,30 @@ impl StmtSummaryByDigestMap {
                 fast.resource_group_name,
                 user_for_key,
             );
-            // Steady-state shared read fast path: avoids global write-lock
-            // contention when the interval has not rolled over, grouping mode
-            // has not flipped, and the LRU cache is below capacity (so peek
-            // cannot change eviction order).
-            {
-                let inner = self.inner.read().unwrap();
-                if !self.enabled() {
-                    return None;
-                }
-                if fast.is_internal && !self.enabled_internal() {
-                    return None;
-                }
-                let grouping_unchanged =
-                    self.opt_group_by_user.load(Ordering::Acquire) == group_by_user;
-                let rolled = inner.begin_time_for_cur_interval + interval_seconds <= now;
-                if grouping_unchanged
-                    && !rolled
-                    && inner.summary_map.size() < self.max_stmt_count()
-                {
-                    if let Some(summary) = inner.summary_map.peek(&*key) {
-                        cache_in_tls = true;
-                        return Some((
-                            Some(Arc::clone(summary)),
-                            inner.begin_time_for_cur_interval,
-                        ));
-                    }
-                }
+            if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
+                return true;
             }
-            let mut inner = self.inner.write().unwrap();
-            if !self.enabled() {
-                return None;
-            }
-            if fast.is_internal && !self.enabled_internal() {
-                return None;
-            }
-            let actual_group_by_user = self.opt_group_by_user.load(Ordering::SeqCst);
-            if actual_group_by_user != group_by_user {
-                let refreshed_user = if actual_group_by_user { fast.user } else { "" };
-                key.init(
-                    fast.schema_name,
-                    fast.digest,
-                    fast.prev_sql_digest,
-                    fast.plan_digest,
-                    fast.resource_group_name,
-                    refreshed_user,
-                );
-            }
-            let rolled = inner.begin_time_for_cur_interval + interval_seconds <= now;
-            if rolled {
+            if inner.begin_time_for_cur_interval + interval_seconds <= now {
                 inner.begin_time_for_cur_interval = now / interval_seconds * interval_seconds;
-                self.map_gen.fetch_add(1, Ordering::Release);
                 self.current_window_evicted_count.store(0, Ordering::SeqCst);
-                self.update_metrics_locked(&inner);
             }
             let begin_time = inner.begin_time_for_cur_interval;
-            let summary = inner.summary_map.get(&*key).map(Arc::clone);
-            Some((summary, begin_time))
-        });
-        let Some((existing_summary, begin_time)) = lookup else {
-            return;
-        };
-
-        if let Some(summary) = existing_summary {
-            let fast_ok = {
-                let mut guard = summary.lock().unwrap();
-                guard.try_add_fast(fast, begin_time, interval_seconds, history_size)
+            let Some(summary) = inner.summary_map.get(&*key).map(Arc::clone) else {
+                return false;
             };
-            if fast_ok {
-                if cache_in_tls {
-                    let post_gen = self.map_gen.load(Ordering::Acquire);
-                    if post_gen == cur_gen {
-                        TLS_SUMMARY_CACHE.with(|cell| {
-                            let mut cache = cell.borrow_mut();
-                            let target = if cache[slot0]
-                                .as_ref()
-                                .map_or(true, |e| {
-                                    (e.map_id == map_id && e.gen != post_gen)
-                                        || (e.key_hash == key_hash
-                                            && e.map_id == map_id
-                                            && e.digest.as_str() == fast.digest
-                                            && e.plan_digest.as_str() == fast.plan_digest
-                                            && e.prev_digest.as_str() == fast.prev_sql_digest)
-                                })
-                            {
-                                slot0
-                            } else {
-                                slot1
-                            };
-                            cache[target] = Some(TlsSummaryEntry {
-                                key_hash,
-                                map_id,
-                                gen: post_gen,
-                                begin_time,
-                                schema: fast.schema_name.to_owned(),
-                                digest: fast.digest.to_owned(),
-                                prev_digest: fast.prev_sql_digest.to_owned(),
-                                plan_digest: fast.plan_digest.to_owned(),
-                                rg: fast.resource_group_name.to_owned(),
-                                user: user_for_key.to_owned(),
-                                summary,
-                            });
-                        });
-                    }
-                }
-                return;
+            if !summary
+                .lock()
+                .unwrap()
+                .try_add_fast(fast, begin_time, interval_seconds, history_size)
+            {
+                return false;
             }
+            self.update_metrics_locked(&inner);
+            true
+        });
+        if !updated {
+            self.add_statement(&build_full());
         }
-        let full = build_full();
-        self.add_statement(&full);
     }
 
     /// Go `(*stmtSummaryByDigestMap).Clear`: removes all statement summaries.
@@ -1940,7 +1767,6 @@ impl StmtSummaryByDigestMap {
 
     /// Go `(*stmtSummaryByDigestMap).clearLocked`.
     fn clear_locked(&self, inner: &mut MapInner) {
-        self.map_gen.fetch_add(1, Ordering::Release);
         inner.summary_map.delete_all();
         self.other.lock().unwrap().clear();
         inner.begin_time_for_cur_interval = 0;
@@ -1969,7 +1795,6 @@ impl StmtSummaryByDigestMap {
             })
             .collect();
         for hash in hashes {
-            self.map_gen.fetch_add(1, Ordering::Release);
             inner.summary_map.delete(hash.as_slice());
         }
         self.update_metrics_locked(&inner);
@@ -1998,7 +1823,6 @@ impl StmtSummaryByDigestMap {
         // `optEnabled` and the map don't need to be strictly atomically
         // updated.
         self.opt_enabled.store(value, Ordering::SeqCst);
-        self.map_gen.fetch_add(1, Ordering::Release);
         if !value {
             self.clear();
         }
@@ -2040,7 +1864,6 @@ impl StmtSummaryByDigestMap {
     /// Go `(*stmtSummaryByDigestMap).SetRefreshInterval`.
     pub fn set_refresh_interval(&self, value: i64) {
         self.opt_refresh_interval.store(value, Ordering::SeqCst);
-        self.map_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Go `(*stmtSummaryByDigestMap).refreshInterval`.
@@ -2070,7 +1893,6 @@ impl StmtSummaryByDigestMap {
             return;
         }
         self.opt_group_by_user.store(value, Ordering::SeqCst);
-        self.map_gen.fetch_add(1, Ordering::Release);
         self.clear_locked(&mut inner);
     }
 
@@ -2082,7 +1904,6 @@ impl StmtSummaryByDigestMap {
     /// Go `(*stmtSummaryByDigestMap).SetMaxStmtCount`.
     pub fn set_max_stmt_count(&self, value: u32) -> Result<(), InvalidCapacity> {
         self.opt_max_stmt_count.store(value, Ordering::SeqCst);
-        self.map_gen.fetch_add(1, Ordering::Release);
 
         let mut inner = self.inner.write().unwrap();
         let result = inner.summary_map.set_capacity(value as usize);
@@ -2116,7 +1937,6 @@ impl StmtSummaryByDigestMap {
     /// Go's direct test writes to `ssMap.beginTimeForCurInterval`.
     pub fn set_begin_time_for_cur_interval(&self, value: i64) {
         self.inner.write().unwrap().begin_time_for_cur_interval = value;
-        self.map_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Go's direct test reads of `ssMap.beginTimeForCurInterval`.
@@ -2346,89 +2166,75 @@ mod fast_update_tests {
         assert_eq!(guard.cumulative.plan_cache_hits, 2);
         assert!(guard.cumulative.auth_users.contains("root"));
     }
-}
 
-#[cfg(test)]
-mod tls_map_id_tests {
-    use super::*;
-
-    fn make_full(schema: &str, digest: &str, start_time: DateTime<Utc>) -> StmtExecInfo {
-        let mut full = crate::statement_summary::tests::generate_any_exec_info();
-        full.schema_name = schema.to_owned();
-        full.digest = digest.to_owned();
-        full.prev_sql_digest.clear();
-        full.plan_digest = "p1".to_owned();
-        full.resource_group_name = "default".to_owned();
-        full.user = "root".to_owned();
-        full.is_internal = false;
-        full.succeed = true;
-        full.total_latency = Duration::from_micros(50);
-        full.result_rows = 1;
-        full.plan_in_cache = true;
-        full.start_time = start_time;
-        full
-    }
-
-    #[test]
-    fn tls_cache_isolates_distinct_maps() {
-        let start_time = Utc::now();
-        let exec_detail = ExecDetails::default();
-        let fast = StmtExecFastUpdate {
-            schema_name: "test",
-            digest: "d1",
-            prev_sql_digest: "",
-            plan_digest: "p1",
-            resource_group_name: "default",
-            user: "root",
-            is_internal: false,
-            succeed: true,
+    fn fast_of(info: &StmtExecInfo) -> StmtExecFastUpdate<'_> {
+        StmtExecFastUpdate {
+            schema_name: &info.schema_name,
+            digest: &info.digest,
+            prev_sql_digest: &info.prev_sql_digest,
+            plan_digest: &info.plan_digest,
+            resource_group_name: &info.resource_group_name,
+            user: &info.user,
+            is_internal: info.is_internal,
+            succeed: info.succeed,
             warning_count: 0,
             affected_rows: 0,
-            total_latency: Duration::from_micros(50),
-            parse_latency: Duration::ZERO,
-            compile_latency: Duration::ZERO,
+            total_latency: info.total_latency,
+            parse_latency: info.parse_latency,
+            compile_latency: info.compile_latency,
             cop_tasks: None,
-            exec_detail: &exec_detail,
-            plan_in_cache: true,
+            exec_detail: &info.exec_detail,
+            plan_in_cache: info.plan_in_cache,
             plan_cache_unqualified: "",
             plan_in_binding: false,
             mem_max: 0,
             mem_arbitration: 0.0,
             disk_max: 0,
-            start_time,
+            start_time: info.start_time,
             exec_retry_count: 0,
             exec_retry_time: Duration::ZERO,
-            result_rows: 1,
+            result_rows: info.result_rows,
             tikv_exec_details: None,
             write_sql_resp_duration: Duration::ZERO,
-            cpu_usages: CpuUsages::default(),
+            cpu_usages: info.cpu_usages,
             ru_detail: None,
             total_ru_v2: 0.0,
-            storage_kv: false,
+            storage_kv: true,
             storage_mpp: false,
-        };
-        let map1 = Box::new(StmtSummaryByDigestMap::new());
-        map1.clear();
-        map1.set_enabled(true);
-        map1.set_refresh_interval(1800);
-        map1.set_history_size(24);
-        map1.add_statement_lazy(&fast, || make_full("test", "d1", start_time));
-        map1.add_statement_lazy(&fast, || panic!("second call on map1 should hit TLS cache"));
-        assert_eq!(map1.inner.read().unwrap().summary_map.size(), 1);
-        drop(map1);
+        }
+    }
 
-        // Even if map2 reuses map1's heap address, monotonic map_id prevents a stale TLS hit.
-        let map2 = Box::new(StmtSummaryByDigestMap::new());
-        map2.clear();
-        map2.set_enabled(true);
-        map2.set_refresh_interval(1800);
-        map2.set_history_size(24);
-        let mut built = 0usize;
-        map2.add_statement_lazy(&fast, || {
-            built += 1;
-            make_full("test", "d1", start_time)
-        });
-        assert_eq!(built, 1, "new map must miss stale TLS entry from dropped map");
-        assert_eq!(map2.inner.read().unwrap().summary_map.size(), 1);
+    /// Go `AddStatement` reads the bucket with `summaryMap.Get`, which makes
+    /// it the most recently used: once the map is full, a digest that keeps
+    /// arriving through the borrowed path outlives an idle one.
+    #[test]
+    fn add_statement_lazy_promotes_the_bucket_like_add_statement() {
+        let map = StmtSummaryByDigestMap::new();
+        map.clear();
+        map.set_enabled(true);
+        map.set_refresh_interval(1800);
+        map.set_history_size(24);
+        map.set_max_stmt_count(2).unwrap();
+        let info = |digest: &str| {
+            let mut info = crate::statement_summary::tests::generate_any_exec_info();
+            info.digest = digest.to_owned();
+            info.start_time = Utc::now();
+            info
+        };
+        let (a, b, c) = (info("aaaa"), info("bbbb"), info("cccc"));
+        map.add_statement(&a);
+        map.add_statement(&b);
+        map.add_statement_lazy(&fast_of(&a), || panic!("the bucket of aaaa exists"));
+        map.add_statement(&c);
+
+        let inner = map.inner.read().unwrap();
+        let mut digests: Vec<String> = inner
+            .summary_map
+            .values()
+            .into_iter()
+            .map(|entry| entry.lock().unwrap().digest.clone())
+            .collect();
+        digests.sort();
+        assert_eq!(digests, ["aaaa", "cccc"]);
     }
 }
