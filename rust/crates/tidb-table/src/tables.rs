@@ -2765,6 +2765,21 @@ impl TableCommon {
         config: tidb_tblctx::RowEncodingConfig,
         handle: &TableHandle,
     ) -> Result<Vec<u8>, KvTableError> {
+        self.encode_row_value_omitting(row, &[], zone, config, handle)
+    }
+
+    /// [`Self::encode_row_value`] without the non-public columns `absent`
+    /// names: Go `updateColumnWorker.getRowRecord` re-encodes only the
+    /// columns its raw row has (`DecodeTheExistedColumnMap`), so a column the
+    /// row never stored keeps reading its origin default.
+    pub fn encode_row_value_omitting(
+        &self,
+        row: &[Datum],
+        absent: &[i64],
+        zone: &SessionTimeZone,
+        config: tidb_tblctx::RowEncodingConfig,
+        handle: &TableHandle,
+    ) -> Result<Vec<u8>, KvTableError> {
         let null = Datum::Null;
         let mut ids = SmallVec::<[_; 8]>::with_capacity(self.public_columns.len());
         let mut values = SmallVec::<[_; 8]>::with_capacity(self.public_columns.len());
@@ -2803,7 +2818,7 @@ impl TableCommon {
         if row.len() > self.public_columns.len() {
             for (offset, column) in self.writable_columns() {
                 let info = column.read();
-                if info.state == tidb_model::SchemaState::PUBLIC {
+                if info.state == tidb_model::SchemaState::PUBLIC || absent.contains(&info.id) {
                     continue;
                 }
                 let Some(value) = row.get(offset) else { continue };

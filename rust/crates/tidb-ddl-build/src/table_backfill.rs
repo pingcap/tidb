@@ -857,20 +857,23 @@ impl KvTableBackfill for TableCommon {
             }
             // The row as Go re-encodes it: every column it has, each at its
             // offset, with the changing column's value added.
+            // A non-public column the raw row lacks stays absent (Go's
+            // `rowMap` holds only the existing columns), so it keeps reading
+            // its origin default.
             let mut write_row = public_row;
             write_row.resize(self.deletable_columns().len(), tidb_datatype::Datum::Null);
+            let mut absent = Vec::new();
             for (offset, column) in self.deletable_columns().iter().enumerate() {
                 if column.read().state == tidb_model::SchemaState::PUBLIC {
                     continue;
                 }
-                write_row[offset] = if offset == changing {
-                    converted.clone()
+                if offset == changing {
+                    write_row[offset] = converted.clone();
+                } else if let Some(value) = stored.get(&column.read().id) {
+                    write_row[offset] = value.clone();
                 } else {
-                    stored
-                        .get(&column.read().id)
-                        .cloned()
-                        .unwrap_or(tidb_datatype::Datum::Null)
-                };
+                    absent.push(column.read().id);
+                }
             }
             // Go `updateColumnWorker`: the reorg context's row encoder, and
             // the checksum when `vardef.EnableRowLevelChecksum` was on as
@@ -879,7 +882,7 @@ impl KvTableBackfill for TableCommon {
                 is_row_level_checksum_enabled: checksum_needed,
                 row_format_v2: cast_context.row_encoding_config().row_format_v2,
             };
-            let encoded = self.encode_row_value(&write_row, &zone, row_encoding, &handle)?;
+            let encoded = self.encode_row_value_omitting(&write_row, &absent, &zone, row_encoding, &handle)?;
             store.set(Key::from_bytes(key), encoded)?;
             batch.added += 1;
         }
