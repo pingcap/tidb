@@ -174,6 +174,20 @@ fn propagate_constant_equalities(
                 continue;
             }
             visited[offset] = true;
+            // Go `tryToUpdateEQList`: `col = NULL` is never true, so the
+            // whole CNF is false (`setConds2ConstFalse`).
+            if constant.value.is_null()
+                && crate::expr_util::predicates::const_expr_consider_plan_cache(
+                    &Expression::Constant(constant.clone()),
+                    use_plan_cache,
+                )
+            {
+                if maybe_over_optimized_4_plan_cache(use_plan_cache, conditions) {
+                    skip_reason = Some("some parameters may be overwritten when constant propagation");
+                }
+                *conditions = vec![false_constant()];
+                return skip_reason;
+            }
             match known.get(&column.unique_id) {
                 Some(previous)
                     if !Expression::Constant(previous.clone())
