@@ -643,6 +643,18 @@ pub(crate) fn run_multi_delete(
     // whose key is the target position).
     let mut tbl_row_map: BTreeMap<(String, String), tidb_kv::MemAwareHandleMap<HandleInfoPair>> =
         BTreeMap::new();
+    // Go `composeTblRowMap`: "After EXCHANGE PARTITION, _tidb_rowid is only
+    // unique within a partition", so a nonclustered partitioned table's rows
+    // are keyed by their partition too (`kv.NewPartitionHandle`).
+    let partitioned: Vec<_> = tables
+        .iter()
+        .map(|table| match catalog.get_in(&table.database, &table.table) {
+            Some(TableEntry::Kv(kv)) if kv.partition().is_some() && !kv.meta().read().has_clustered_index() => {
+                Some(kv.clone())
+            }
+            _ => None,
+        })
+        .collect();
     {
         let plan = physical_plan
             .ok_or_else(|| DriverError::unsupported("a multi-table write has no read plan"))?;
@@ -650,12 +662,18 @@ pub(crate) fn run_multi_delete(
             visit_delete_source_rows(tables, plan, catalog, ctx, dml, |row, joined_row_mem| {
                 // Go `composeTblRowMap`.
                 let mut total_mem_delta = 0;
-                for (table, (id, stored)) in tables.iter().zip(row.ids.into_iter().zip(row.stored)) {
+                for ((table, partitioned), (id, stored)) in
+                    tables.iter().zip(&partitioned).zip(row.ids.into_iter().zip(row.stored))
+                {
                     // Go `unmatchedOuterRow`.
                     let Some(id) = id else {
                         continue;
                     };
-                    let handle = super::dml::kv_handle(&id)?;
+                    let mut handle = super::dml::kv_handle(&id)?;
+                    if let Some(kv) = partitioned {
+                        let physical_id = kv.locate_partition(&stored, ctx).map_err(kv_write_error)?;
+                        handle = tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(physical_id, Some(handle)));
+                    }
                     let rows = tbl_row_map
                         .entry((table.database.clone(), table.table.clone()))
                         .or_default();
