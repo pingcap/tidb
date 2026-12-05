@@ -1211,6 +1211,14 @@ impl Tracker {
         if self.await_alloc.lock().is_some() {
             return false;
         }
+        let prev_limit = self.bytes_limit.load(std::sync::atomic::Ordering::Relaxed);
+        if prev_limit > 0
+            && self.max_consumed.load(std::sync::atomic::Ordering::Relaxed) > prev_limit
+        {
+            // Default LogOnExceed holds a one-shot acted flag; avoid recycling once triggered.
+            return false;
+        }
+        self.session_id.store(0, std::sync::atomic::Ordering::Relaxed);
         self.label.store(label, std::sync::atomic::Ordering::Relaxed);
         self.bytes_limit.store(bytes_limit, std::sync::atomic::Ordering::Relaxed);
         self.bytes_consumed.store(0, std::sync::atomic::Ordering::Relaxed);
