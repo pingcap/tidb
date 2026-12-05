@@ -39,6 +39,9 @@ func (pw *Writer) appendRawColumnValue(colIdx int, rawValue sql.RawBytes) error 
 	column := &pw.columns[colIdx]
 	buffer := &pw.buffers[colIdx]
 	switch {
+	case rawValue != nil && column.Physical == parquet.Types.ByteArray:
+		buffer.byteArrayValues = append(buffer.byteArrayValues, pw.copyByteArray(rawValue))
+		pw.bufferedMemoryBytes += byteArraySliceHeaderBytes + int64(len(rawValue))
 	case rawValue != nil && column.Physical == parquet.Types.Int64 && column.Logical == nil:
 		value, err := strconv.ParseInt(string(rawValue), 10, 64)
 		if err != nil {
@@ -72,6 +75,26 @@ func (pw *Writer) appendRawColumnValue(colIdx int, rawValue sql.RawBytes) error 
 		pw.bufferedMemoryBytes += definitionLevelMemoryBytes
 	}
 	return nil
+}
+
+// copyByteArray gives borrowed SQL bytes row-group ownership. Small values share
+// allocation chunks; dropping them after flush avoids retaining historical data.
+func (pw *Writer) copyByteArray(rawValue []byte) parquet.ByteArray {
+	if len(rawValue) == 0 {
+		return parquet.ByteArray{}
+	}
+	if len(rawValue) > pw.byteArrayChunkSize/2 {
+		// A mostly empty shared chunk would waste memory for large fields.
+		value := make(parquet.ByteArray, len(rawValue))
+		copy(value, rawValue)
+		return value
+	}
+	if cap(pw.byteArrayChunk)-len(pw.byteArrayChunk) < len(rawValue) {
+		pw.byteArrayChunk = make([]byte, 0, pw.byteArrayChunkSize)
+	}
+	start := len(pw.byteArrayChunk)
+	pw.byteArrayChunk = append(pw.byteArrayChunk, rawValue...)
+	return parquet.ByteArray(pw.byteArrayChunk[start:len(pw.byteArrayChunk):len(pw.byteArrayChunk)])
 }
 
 func parseRawColumnValue(rawValue sql.RawBytes, column column) (any, bool, error) {
