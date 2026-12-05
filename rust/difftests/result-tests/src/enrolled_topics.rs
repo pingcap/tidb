@@ -238,6 +238,8 @@ pub const TOPICS: &[&str] = &[
     "ddl/db_partition",
     "executor/update",
     "ddl/primary_key_handle",
+    "collation_agg_func",
+    "expression/issues",
 ];
 
 #[cfg(test)]

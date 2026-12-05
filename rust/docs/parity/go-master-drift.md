@@ -12,7 +12,7 @@ Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `
 
 Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/integrationtest`, the two topics Go master dropped copied in; 2026-11-28 at 727915525b9): each row below is a statement that diverges from, or is refused against, Go master's recording.
 
-Unenrolled-topic replay against Go master 727915525b9 (2026-12-05; the 63 clean topics are enrolled, 222 in all). Each row is a verified divergence or refusal:
+Unenrolled-topic replay against Go master 727915525b9 (2026-12-05; the 65 clean topics are enrolled, 224 in all). Each row is a verified divergence or refusal:
 - bf712cf67f6 (database-level read-only mode): ALTER DATABASE ... READ ONLY, the job's drain, the statement guard, SCHEMATA_EXTENSIONS and the FK-cascade check are ported (`ddl/db_read_only` replays clean); still unported: the replica-writer bypass of IMPORT INTO and of MV refresh/compare/purge internal sessions, BR restore's bypass, `activateSchemaReadOnlyWrite` for batch (non-transactional) DML and LOAD DATA, `checkLatestSchemaReadOnly` for local temporary DDL, `tryLockMDLAndUpdateSchemaIfNecessary`'s non-MDL related tables, `ShowInternalTxnList` (internal sessions' transactions in TIDB_TRX), the TTL delete error, and `hasSequenceWrite` in the plan cache.
 - Materialized views (Go master corpus; `executor/infoschema_mv` and `executor/mview_refresh_entry` replay clean): `executor/mview_refresh` accepts an expression index on an MV table (Go 8200 "Unsupported ADD INDEX on materialized view table that changes writable columns") and refuses REFRESH ... COMPLETE IN PLACE inside an explicit transaction where Go runs it; `executor/mview_log_dml` prepares a DELETE of an MV log or a view that Go refuses at PREPARE (1288).
 - `EXPLAIN ANALYZE FORMAT='RU'` (RUv2) is refused: `executor/ru_write_units`.
@@ -21,7 +21,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-05; the 63 clean 
 - `generated_columns`: Go keeps a Projection over Point_Get / Batch_Point_Get when the read names a virtual generated column (`SELECT a, c FROM tu WHERE c = 1`).
 - `planner/core/casetest/integration`: multi-table UPDATE over a UNION derived table keeps the union's identity Projections where Go eliminates them.
 - `planner/core/casetest/predicate_simplification`: `t1.col1 < c and t2.col1 in (...)` over a join, Rust propagates the eq to both sides where Go leaves t2's `lt` and OR list.
-- `collation_agg_func`, `expression/issues`: MIN/MAX over some column kinds is refused ("ordering over this datum kind").
 - `planner/core/plan`: hypothetical expression indexes refused; `cast(... as varbinary(274) BINARY)` explain text.
 - Keywords: the lexer's token maps and `INFORMATION_SCHEMA.KEYWORDS` are this branch's `misc.go` / `keywords.go` (pinned by `keyword_tables_are_this_branchs_misc_go_token_maps`). Go master adds 25 unreserved keywords (ALERT, ASYNC, AUTO, COMPARE, COMPLETE, DELTA, FAST, the seven geometry names, IMMEDIATE, MATERIALIZED, OPERATE, OUTPUT, PLACE, RESULT, RETURN, SRID, TRANSITIONS, VIEWS) that KEYWORDS does not list; the parser matches them as bare words (`is_word_at`, quoted spellings refused as Go's grammar refuses an identifier there).
 - `executor/set`: `tidb_redact_log` defaults ON (47dc1214658, below).

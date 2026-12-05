@@ -1861,3 +1861,23 @@ fn an_expression_that_cannot_be_pushed_down_is_error_1815_like_go() {
         )
     );
 }
+
+/// Go `collation_agg_func`: MIN/MAX over a JSON column is a TopN whose
+/// coprocessor key order is `Datum.Compare` (`cophandler/topn.go`), which
+/// compares JSON documents (`CompareBinaryJSON`).
+#[test]
+fn min_and_max_over_json_order_documents_like_go() {
+    let mut session = Session::new();
+    session.run("create table tt(d json)").unwrap();
+    for key in ["a", "A", "b", "B", "c", "C"] {
+        session
+            .run(&format!("insert into tt values (JSON_OBJECT('{key}', '{key}'))"))
+            .unwrap();
+    }
+    let scalar = |session: &mut Session, sql: &str| {
+        let (_, rows) = query_text(session, sql);
+        rows[0][0].clone()
+    };
+    assert_eq!(scalar(&mut session, "select min(d) from tt"), r#"{"A": "A"}"#);
+    assert_eq!(scalar(&mut session, "select max(d) from tt"), r#"{"c": "c"}"#);
+}
