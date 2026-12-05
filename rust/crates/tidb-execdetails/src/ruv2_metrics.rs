@@ -297,12 +297,64 @@ impl Ruv2PrometheusMetrics {
     }
 
     fn executor_counter(&self, level: i64, label: &str) -> Option<Counter> {
-        match level {
-            1 => Some(self.executor_l1.with_label_values(&[label])),
-            2 => Some(self.executor_l2.with_label_values(&[label])),
-            3 => Some(self.executor_l3.with_label_values(&[label])),
-            _ => None,
+        if !(1..=3).contains(&level) {
+            return None;
         }
+        thread_local! {
+            static EXEC_COUNTER_CACHE: std::cell::RefCell<Vec<(i64, String, Counter)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        EXEC_COUNTER_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some((_, _, counter)) = cache
+                .iter()
+                .find(|(l, lbl, _)| *l == level && lbl.as_str() == label)
+            {
+                return Some(counter.clone());
+            }
+            let counter = match level {
+                1 => self.executor_l1.with_label_values(&[label]),
+                2 => self.executor_l2.with_label_values(&[label]),
+                3 => self.executor_l3.with_label_values(&[label]),
+                _ => return None,
+            };
+            if cache.len() < 64 {
+                cache.push((level, label.to_owned(), counter.clone()));
+            }
+            Some(counter)
+        })
+    }
+
+    fn inc_executor_counter(&self, level: i64, label: &str, delta: i64) -> bool {
+        if !(1..=3).contains(&level) {
+            return false;
+        }
+        assert!(delta >= 0, "counter cannot decrease");
+        thread_local! {
+            static EXEC_COUNTER_CACHE_INC: std::cell::RefCell<Vec<(i64, String, Counter)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        EXEC_COUNTER_CACHE_INC.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some((_, _, counter)) = cache
+                .iter()
+                .find(|(l, lbl, _)| *l == level && lbl.as_str() == label)
+            {
+                counter.inc_by(delta as f64);
+                return true;
+            }
+            let counter = match level {
+                1 => self.executor_l1.with_label_values(&[label]),
+                2 => self.executor_l2.with_label_values(&[label]),
+                3 => self.executor_l3.with_label_values(&[label]),
+                _ => return false,
+            };
+            counter.inc_by(delta as f64);
+            if cache.len() < 64 {
+                cache.push((level, label.to_owned(), counter));
+            }
+            true
+        })
     }
 }
 
@@ -562,6 +614,27 @@ impl RUV2Metrics {
         Self::default()
     }
 
+    /// Resets all counters and clears any lazily allocated `extra` state so a
+    /// uniquely owned `Arc<RUV2Metrics>` can be reused by the next statement.
+    pub fn reset(&mut self) {
+        *self.bypass.get_mut() = false;
+        *self.result_chunk_cells.get_mut() = 0;
+        *self.executor_l1.batch_point_get_exec.get_mut() = 0;
+        *self.executor_l1.point_get_executor.get_mut() = 0;
+        *self.executor_l1.limit_exec.get_mut() = 0;
+        if let Ok(map) = self.executor_l1.extra.values.get_mut() {
+            map.clear();
+        }
+        *self.plan_cnt.get_mut() = 0;
+        *self.session_parser_total.get_mut() = 0;
+        *self.txn_cnt.get_mut() = 0;
+        *self.resource_manager_read_cnt.get_mut() = 0;
+        *self.tikv_kv_engine_cache_miss.get_mut() = 0;
+        *self.tikv_storage_processed_keys_batch_get.get_mut() = 0;
+        *self.tikv_storage_processed_keys_get.get_mut() = 0;
+        let _ = self.extra.take();
+    }
+
     /// Go `loadExtra`.
     fn load_extra(&self) -> Option<&Ruv2MetricsExtra> {
         self.extra.get()
@@ -599,10 +672,9 @@ impl RUV2Metrics {
         if self.bypass() || delta == 0 || label.is_empty() {
             return;
         }
-        let Some(counter) = RUV2_PROMETHEUS.executor_counter(level, label) else {
+        if !RUV2_PROMETHEUS.inc_executor_counter(level, label, delta) {
             return;
-        };
-        add_prometheus_i64(&counter, delta);
+        }
         match level {
             1 => self.executor_l1.add(label, delta),
             2 => self.ensure_extra().executor_l2.add(label, delta),

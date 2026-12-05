@@ -648,3 +648,145 @@ fn text_rows_connect_every_supported_datum_family_to_the_wire_formatter() {
         assert_eq!(sink.payloads[sink.payloads.len() - 2], expected);
     }
 }
+
+#[test]
+fn metadata_headers_reuse_one_scratch_buffer_across_columns_in_text_and_binary() {
+    #[derive(Default)]
+    struct HeaderBufferSink {
+        ptrs: Vec<usize>,
+        payloads: Vec<Vec<u8>>,
+    }
+
+    impl ResultSetSink for HeaderBufferSink {
+        fn write_payload(&mut self, payload: &[u8]) -> Result<(), SinkWriteError> {
+            self.ptrs.push(payload.as_ptr() as usize);
+            self.payloads.push(payload.to_vec());
+            Ok(())
+        }
+
+        fn packets_written(&self) -> usize {
+            self.payloads.len()
+        }
+    }
+
+    let columns: Vec<ResultFieldMetadata> = (0..8)
+        .map(|index| {
+            let mut field = column();
+            field.name = format!("c{index:02}");
+            field
+        })
+        .collect();
+    let row: Vec<Datum> = (0..8).map(|index| Datum::Int(100 + index)).collect();
+
+    for deprecate_eof in [false, true] {
+        let mut options = ResultSetOptions::default();
+        options.deprecate_eof = deprecate_eof;
+        let expected_meta_packets = if deprecate_eof { 9 } else { 10 };
+
+        let converted = tidb_server::column_convert::convert_column_infos(&columns);
+        let mut text_ref =
+            tidb_server::resultset_stream::ResultSetStream::new(converted.clone(), options.clone());
+        let expected_text_meta = text_ref.metadata_packets().unwrap();
+        let mut binary_ref =
+            tidb_server::prepared_statement::BinaryResultSetStream::new(converted, options.clone())
+                .unwrap();
+        let expected_binary_meta = binary_ref.metadata_packets().unwrap();
+        assert_eq!(expected_text_meta.len(), expected_meta_packets);
+        assert_eq!(expected_binary_meta, expected_text_meta);
+
+        for (is_binary, native) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut source = Source {
+                columns: Some(columns.clone()),
+                events: [Ok(vec![row.clone()]), Ok(Vec::new())].into(),
+                ..Source::default()
+            };
+            if native {
+                source = source.native();
+            }
+            let mut sink = HeaderBufferSink::default();
+            let outcome = if is_binary {
+                tidb_server::connection_resultset::write_connection_binary_result_set_to_sink(
+                    &mut source,
+                    &mut sink,
+                    options.clone(),
+                    8,
+                )
+                .unwrap()
+            } else {
+                write_result_set(&mut source, &mut sink, options.clone(), 8).unwrap()
+            };
+            assert_eq!(outcome.rows_written, 1);
+            assert_eq!(
+                &sink.payloads[..expected_meta_packets],
+                expected_text_meta.as_slice(),
+                "wire parity mismatch for binary={is_binary} native={native} deprecate_eof={deprecate_eof}"
+            );
+            let meta_ptrs = &sink.ptrs[..expected_meta_packets];
+            assert!(
+                meta_ptrs.iter().all(|ptr| *ptr == meta_ptrs[0]),
+                "metadata header packets must reuse one scratch buffer (binary={is_binary} native={native} deprecate_eof={deprecate_eof}), got {meta_ptrs:x?}"
+            );
+            if is_binary || native {
+                assert!(
+                    sink.ptrs.iter().all(|ptr| *ptr == sink.ptrs[0]),
+                    "metadata, rows, and terminal EOF should reuse one scratch buffer (binary={is_binary} native={native}), got {:x?}",
+                    sink.ptrs
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn metadata_partial_write_failure_reports_bytes_escaped_after_first_header_frame() {
+    let columns: Vec<ResultFieldMetadata> = (0..4)
+        .map(|index| {
+            let mut field = column();
+            field.name = format!("c{index:02}");
+            field
+        })
+        .collect();
+    let row: Vec<Datum> = (0..4).map(|index| Datum::Int(index)).collect();
+
+    for deprecate_eof in [false, true] {
+        let mut options = ResultSetOptions::default();
+        options.deprecate_eof = deprecate_eof;
+        for fail_at in [1usize, 3usize] {
+            for (is_binary, native) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let mut source = Source {
+                    columns: Some(columns.clone()),
+                    events: [Ok(vec![row.clone()]), Ok(Vec::new())].into(),
+                    ..Source::default()
+                };
+                if native {
+                    source = source.native();
+                }
+                let mut sink = Sink {
+                    fail_at: Some(fail_at),
+                    ..Sink::default()
+                };
+                let error = if is_binary {
+                    tidb_server::connection_resultset::write_connection_binary_result_set_to_sink(
+                        &mut source,
+                        &mut sink,
+                        options.clone(),
+                        8,
+                    )
+                    .unwrap_err()
+                } else {
+                    write_result_set(&mut source, &mut sink, options.clone(), 8).unwrap_err()
+                };
+                assert!(
+                    !error.retryable,
+                    "failure after header frame escaped must not be retryable"
+                );
+                assert!(
+                    error.bytes_escaped,
+                    "failure after header frame escaped must report bytes_escaped"
+                );
+                assert_eq!(sink.payloads.len(), fail_at);
+            }
+        }
+    }
+}

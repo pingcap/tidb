@@ -180,11 +180,36 @@ pub struct TransactionRow {
     pub related_table_ids: Vec<i64>,
 }
 
+/// Derives a UTC wall-clock timestamp from an already-sampled `Instant` using
+/// a per-thread anchor refreshed every second, eliminating `CLOCK_REALTIME`
+/// syscalls on every statement start/finish.
+#[inline]
+fn fast_utc_now(now: Instant) -> DateTime<Utc> {
+    thread_local! {
+        static ANCHOR: std::cell::Cell<Option<(Instant, DateTime<Utc>)>> = const { std::cell::Cell::new(None) };
+    }
+    ANCHOR.with(|cell| {
+        if let Some((anchor_inst, anchor_utc)) = cell.get() {
+            if let Some(delta) = now.checked_duration_since(anchor_inst) {
+                if delta.as_secs() == 0 {
+                    if let Ok(cd) = chrono::Duration::from_std(delta) {
+                        return anchor_utc + cd;
+                    }
+                }
+            }
+        }
+        let utc = Utc::now();
+        cell.set(Some((now, utc)));
+        utc
+    })
+}
+
 struct TransactionEntry {
     start_ts: u64,
     /// Go `ProcessInfo.CurTxnCreateTime`.
     created: Instant,
-    current_sql_digest: Option<String>,
+    current_sql_digest: String,
+    current_sql_digest_active: bool,
     state: &'static str,
     waiting_start: Option<DateTime<Utc>>,
     mem_buffer_keys: u64,
@@ -216,7 +241,8 @@ struct ProcessEntry {
     host: String,
     db: String,
     state: String,
-    info: Option<String>,
+    info: String,
+    info_active: bool,
     digest: String,
     /// When the current command started, which `Time` counts from.
     since: Instant,
@@ -273,24 +299,40 @@ impl ProcessEntry {
         // Go SetProcessInfo reuses StatementContext.SQLDigest when planning
         // republishes the active command. LazyTxn.onStmtStart records that
         // execution once, independently of process-list publication.
-        let same_held_statement = self.statement_holds > 0 && self.info.as_deref() == Some(sql);
+        let same_held_statement = self.statement_holds > 0 && self.info_active && self.info == sql;
         if !same_held_statement {
-            self.info = Some(sql.to_owned());
+            self.info.clear();
+            self.info.push_str(sql);
+            self.info_active = true;
             match digest {
                 Some(digest) => {
                     self.digest.clear();
                     self.digest.push_str(digest);
                 }
-                None => self.digest = normalize_statement_digest(sql).1.to_string(),
+                None => {
+                    self.digest.clear();
+                    let d = normalize_statement_digest(sql).1.to_string();
+                    self.digest.push_str(&d);
+                }
             }
-            self.since = Instant::now();
-            self.started_at = Utc::now();
+            let now = Instant::now();
+            self.since = now;
+            self.started_at = fast_utc_now(now);
         }
-        self.state = state.to_owned();
+        if self.state != state {
+            self.state.clear();
+            self.state.push_str(state);
+        }
         self.affected_rows = 0;
         if let Some(transaction) = &mut self.transaction {
             transaction.state = "Running";
-            transaction.current_sql_digest = (!self.digest.is_empty()).then(|| self.digest.clone());
+            if self.digest.is_empty() {
+                transaction.current_sql_digest_active = false;
+            } else {
+                transaction.current_sql_digest.clear();
+                transaction.current_sql_digest.push_str(&self.digest);
+                transaction.current_sql_digest_active = true;
+            }
         }
     }
 
@@ -318,8 +360,9 @@ impl ProcessEntry {
         }
         let old = std::mem::replace(&mut self.digest, digest.to_owned());
         if let Some(transaction) = &mut self.transaction {
-            if transaction.current_sql_digest.as_deref() == Some(old.as_str()) {
-                transaction.current_sql_digest = Some(digest.to_owned());
+            if transaction.current_sql_digest_active && transaction.current_sql_digest == old {
+                transaction.current_sql_digest.clear();
+                transaction.current_sql_digest.push_str(digest);
             }
             if let Some(last) = transaction.all_sql_digests.last_mut().filter(|last| **last == old) {
                 *last = digest.to_owned();
@@ -328,8 +371,9 @@ impl ProcessEntry {
     }
 
     fn redact_statement_info(&mut self, text: &str) {
-        if self.info.is_some() {
-            self.info = Some(text.to_owned());
+        if self.info_active {
+            self.info.clear();
+            self.info.push_str(text);
         }
     }
 
@@ -337,16 +381,23 @@ impl ProcessEntry {
         if self.statement_holds > 0 {
             return;
         }
-        self.info = None;
+        self.info_active = false;
         self.digest.clear();
-        self.since = Instant::now();
-        self.started_at = Utc::now();
-        self.db = db.to_owned();
-        self.state = state.to_owned();
+        let now = Instant::now();
+        self.since = now;
+        self.started_at = fast_utc_now(now);
+        if self.db != db {
+            self.db.clear();
+            self.db.push_str(db);
+        }
+        if self.state != state {
+            self.state.clear();
+            self.state.push_str(state);
+        }
         match &mut self.transaction {
             Some(transaction) => {
                 transaction.state = "Idle";
-                transaction.current_sql_digest = None;
+                transaction.current_sql_digest_active = false;
                 transaction.waiting_start = None;
             }
             // The next statement's `PrepareTxnCtx` starts a new context.
@@ -358,18 +409,19 @@ impl ProcessEntry {
         if start_ts == 0 || start_ts == u64::MAX || self.transaction.is_some() {
             return;
         }
-        let digest = (!self.digest.is_empty()).then(|| self.digest.clone());
+        let has_digest = !self.digest.is_empty();
         // Go `LazyTxn.changeToValid`: `resetTxnInfo(startTS, TxnIdle, ...)`,
         // keeping the statement it recorded while pending.
         self.transaction = Some(TransactionEntry {
             start_ts,
             created: Instant::now(),
-            current_sql_digest: digest.clone(),
+            current_sql_digest: if has_digest { self.digest.clone() } else { String::new() },
+            current_sql_digest_active: has_digest,
             state: "Idle",
             waiting_start: None,
             mem_buffer_keys: 0,
             mem_buffer_bytes: 0,
-            all_sql_digests: digest.into_iter().collect(),
+            all_sql_digests: if has_digest { vec![self.digest.clone()] } else { Vec::new() },
             related_table_ids: std::mem::take(&mut self.pending_related_table_ids),
         });
         self.cur_txn_start_ts = start_ts;
@@ -588,7 +640,8 @@ impl ProcessRegistry {
             host,
             db,
             state: String::new(),
-            info: None,
+            info: String::new(),
+            info_active: false,
             digest: String::new(),
             since: Instant::now(),
             started_at: Utc::now(),
@@ -705,7 +758,10 @@ impl ProcessRegistry {
     /// which `ExecStmt.Exec` republishes once the executor is built.
     pub fn statement_state(&self, id: u64, state: &str) {
         self.with_entry(id, |entry| {
-            entry.state = state.to_owned();
+            if entry.state != state {
+                entry.state.clear();
+                entry.state.push_str(state);
+            }
         });
     }
 
@@ -797,7 +853,7 @@ impl ProcessRegistry {
                 let transaction = entry.transaction.as_ref()?;
                 Some(TransactionRow {
                     start_ts: transaction.start_ts,
-                    current_sql_digest: transaction.current_sql_digest.clone(),
+                    current_sql_digest: transaction.current_sql_digest_active.then(|| transaction.current_sql_digest.clone()),
                     state: transaction.state,
                     waiting_start: transaction.waiting_start,
                     mem_buffer_keys: transaction.mem_buffer_keys,
@@ -832,14 +888,14 @@ impl ProcessRegistry {
                     db: entry.db.clone(),
                     // Go reports `Query` while a statement runs and `Sleep` for a
                     // connection waiting on its next command.
-                    command: if entry.info.is_some() {
+                    command: if entry.info_active {
                         "Query".to_owned()
                     } else {
                         "Sleep".to_owned()
                     },
                     time: now.saturating_duration_since(entry.since).as_secs(),
                     state: entry.state.clone(),
-                    info: entry.info.clone(),
+                    info: entry.info_active.then(|| entry.info.clone()),
                     digest: entry.digest.clone(),
                     mem_bytes: entry
                         .mem_tracker
@@ -1071,7 +1127,7 @@ impl ProcessRegistry {
             // A running statement's `Time` is its execution start, which Go's
             // `ExecStmt.Exec` republishes after planning; the plan cell is
             // reset when the next statement starts.
-            let running = entry.info.is_some();
+            let running = entry.info_active;
             let (since, started_at) = plan_info
                 .execution_started
                 .filter(|_| running)
@@ -1082,7 +1138,7 @@ impl ProcessRegistry {
                 host: entry.host.clone(),
                 db: entry.db.clone(),
                 digest: entry.digest.clone(),
-                info: entry.info.clone().unwrap_or_default(),
+                info: if entry.info_active { entry.info.clone() } else { String::new() },
                 redact_sql: entry.redact_sql,
                 time: started_at,
                 started_instant: Some(since),
@@ -1260,7 +1316,7 @@ impl ProcessTransactionObserver {
 pub struct ProcessStatementGuard {
     entry: SharedProcessEntry,
     db: String,
-    state: String,
+    state: std::borrow::Cow<'static, str>,
     finished: bool,
 }
 
@@ -1324,7 +1380,211 @@ impl ProcessGuard {
 
     /// Go `ProcessInfo.StmtCtx.MemTracker`: the running statement's tracker.
     pub fn set_statement_tracker(&self, tracker: Arc<Tracker>) {
-        self.registry.set_statement_tracker(self.id, tracker);
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry.stmt_mem_tracker = Some(tracker);
+    }
+
+    /// Direct per-entry variant of [`ProcessRegistry::statement_started_with_digest`] + [`ProcessRegistry::statement_metadata`]
+    /// in one uncontended per-connection lock without touching the global registry map.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_statement_start_with_metadata(
+        &self,
+        publish_sql: bool,
+        sql: &str,
+        digest: Option<&str>,
+        state: &str,
+        cur_txn_start_ts: u64,
+        resource_group_name: &str,
+        session_alias: &str,
+        redact_sql: tidb_parser::RedactMode,
+        oom_alarm_variables_info: OOMAlarmVariablesInfo,
+    ) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if publish_sql {
+            entry.statement_started_with_digest(sql, digest, state);
+        }
+        entry.cur_txn_start_ts = cur_txn_start_ts;
+        if entry.resource_group_name != resource_group_name {
+            entry.resource_group_name.clear();
+            entry.resource_group_name.push_str(resource_group_name);
+        }
+        if entry.session_alias != session_alias {
+            entry.session_alias.clear();
+            entry.session_alias.push_str(session_alias);
+        }
+        entry.redact_sql = redact_sql;
+        entry.oom_alarm_variables_info = oom_alarm_variables_info;
+    }
+
+    /// Direct per-entry variant of [`ProcessRegistry::statement_started_with_digest`].
+    pub fn record_statement_started_with_digest(
+        &self,
+        sql: &str,
+        digest: Option<&str>,
+        state: &str,
+    ) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry.statement_started_with_digest(sql, digest, state);
+    }
+
+    /// Direct per-entry variant of [`ProcessRegistry::statement_finished`].
+    pub fn statement_finished(&self, db: &str, state: &str) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry.statement_finished(db, state);
+    }
+
+    /// Direct per-entry variant of [`ProcessRegistry::statement_affected_rows`].
+    pub fn statement_affected_rows(&self, affected_rows: u64) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry.affected_rows = affected_rows;
+    }
+
+    /// Direct per-entry variant of [`ProcessRegistry::statement_state`].
+    pub fn statement_state(&self, state: &str) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entry.state != state {
+            entry.state.clear();
+            entry.state.push_str(state);
+        }
+    }
+
+    /// Direct per-entry callback for statement-state updates without touching the global registry map.
+    pub fn statement_state_updater(&self) -> impl Fn(&str) + Send + Sync + 'static {
+        let entry = Arc::clone(&self.entry);
+        move |state: &str| {
+            let mut entry = entry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if entry.state != state {
+                entry.state.clear();
+                entry.state.push_str(state);
+            }
+        }
+    }
+
+    /// Direct per-entry variant of [`ProcessRegistry::statement_resource_group`].
+    pub fn statement_resource_group(&self, resource_group_name: &str) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entry.resource_group_name != resource_group_name {
+            entry.resource_group_name.clear();
+            entry.resource_group_name.push_str(resource_group_name);
+        }
+    }
+
+    /// Direct per-entry variant of [`ProcessRegistry::retarget_statement_digest`].
+    pub fn retarget_statement_digest(&self, digest: &str) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry.retarget_statement_digest(digest);
+    }
+
+    /// Direct per-entry variant of [`ProcessRegistry::redact_statement_info`].
+    pub fn redact_statement_info(&self, text: &str) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry.redact_statement_info(text);
+    }
+
+    /// Direct per-entry variant of [`ProcessRegistry::transaction_started`].
+    pub fn transaction_started(&self, start_ts: u64) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !entry.external_transaction_owner {
+            entry.finish_transaction();
+            entry.activate_transaction(start_ts);
+        }
+    }
+
+    /// Direct per-entry variant of [`ProcessRegistry::transaction_finished`].
+    pub fn transaction_finished(&self) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !entry.external_transaction_owner {
+            entry.finish_transaction();
+        }
+    }
+
+    /// Direct per-entry variant of [`ProcessRegistry::transaction_state`].
+    pub fn transaction_state(&self, state: &'static str) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(transaction) = &mut entry.transaction {
+            transaction.state = state;
+            transaction.waiting_start = (state == "LockWaiting").then(chrono::Utc::now);
+        }
+    }
+
+    /// Direct per-entry callback for lock-state updates without touching the global registry map.
+    pub fn transaction_state_updater(&self) -> impl Fn(&'static str) + Send + Sync + 'static {
+        let entry = Arc::clone(&self.entry);
+        move |state: &'static str| {
+            let mut entry = entry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(transaction) = &mut entry.transaction {
+                transaction.state = state;
+                transaction.waiting_start = (state == "LockWaiting").then(chrono::Utc::now);
+            }
+        }
+    }
+
+    /// Direct per-entry variant of [`ProcessRegistry::transaction_related_table`].
+    pub fn transaction_related_table(&self, table_id: i64) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut entry.transaction {
+            Some(transaction) => {
+                transaction.related_table_ids.insert(table_id);
+            }
+            None => {
+                entry.pending_related_table_ids.insert(table_id);
+            }
+        }
+    }
+
+    /// Direct per-entry variant of [`ProcessRegistry::transaction_buffer_metrics`].
+    pub fn transaction_buffer_metrics(&self, keys: u64, bytes: i64) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(transaction) = &mut entry.transaction {
+            transaction.mem_buffer_keys = keys;
+            transaction.mem_buffer_bytes = bytes;
+        }
     }
 
     /// Installs the session's live `BriefBinaryPlan` publication cell.
@@ -1349,7 +1609,7 @@ impl ProcessGuard {
         &self,
         sql: &str,
         db: impl Into<String>,
-        state: impl Into<String>,
+        state: impl Into<std::borrow::Cow<'static, str>>,
     ) -> ProcessStatementGuard {
         self.statement_started_with_digest(sql, None, db, state)
     }
@@ -1362,7 +1622,7 @@ impl ProcessGuard {
         sql: &str,
         digest: Option<&str>,
         db: impl Into<String>,
-        state: impl Into<String>,
+        state: impl Into<std::borrow::Cow<'static, str>>,
     ) -> ProcessStatementGuard {
         let state = state.into();
         let db = db.into();

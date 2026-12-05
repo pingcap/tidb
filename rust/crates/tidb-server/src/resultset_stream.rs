@@ -196,6 +196,42 @@ impl ResultSetStream {
         self.rows
     }
 
+    /// Streams column count, column definitions, and legacy metadata EOF
+    /// through one reusable scratch buffer, matching Go `writeColumnInfo`.
+    pub fn write_metadata_into<E>(
+        &mut self,
+        payload: &mut Vec<u8>,
+        mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<Result<(), E>, ResultSetStreamError> {
+        if self.state != ResultSetStreamState::Initial {
+            return Err(ResultSetStreamError::InvalidState {
+                state: self.state,
+                operation: "emit metadata for",
+            });
+        }
+        self.state = ResultSetStreamState::Rows;
+        payload.clear();
+        append_length_encoded_int(payload, self.columns.len() as u64);
+        if let Err(error) = emit(payload) {
+            return Ok(Err(error));
+        }
+        for column in &self.columns {
+            payload.clear();
+            column.dump(payload, &self.options.result_encoder);
+            if let Err(error) = emit(payload) {
+                return Ok(Err(error));
+            }
+        }
+        if !self.options.deprecate_eof {
+            payload.clear();
+            crate::resultset::append_eof_packet_from_options(payload, &self.options);
+            if let Err(error) = emit(payload) {
+                return Ok(Err(error));
+            }
+        }
+        Ok(Ok(()))
+    }
+
     /// Emits column count, column definitions, and legacy metadata EOF.
     pub fn metadata_packets(&mut self) -> Result<Vec<Vec<u8>>, ResultSetStreamError> {
         if self.state != ResultSetStreamState::Initial {
@@ -379,6 +415,23 @@ impl ResultSetStream {
             let value = encode_owned_cell(column, value, encoder);
             append_length_encoded_bytes(payload, Some(&value));
         }
+    }
+
+    /// Encodes the terminal EOF packet into the caller's reusable buffer.
+    pub fn finish_packet_into(
+        &mut self,
+        payload: &mut Vec<u8>,
+    ) -> Result<(), ResultSetStreamError> {
+        if self.state != ResultSetStreamState::Rows {
+            return Err(ResultSetStreamError::InvalidState {
+                state: self.state,
+                operation: "finish",
+            });
+        }
+        self.state = ResultSetStreamState::Finished;
+        payload.clear();
+        crate::resultset::append_eof_packet_from_options(payload, &self.options);
+        Ok(())
     }
 
     /// Emits the terminal EOF exactly once.

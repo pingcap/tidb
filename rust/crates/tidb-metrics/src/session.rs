@@ -111,21 +111,43 @@ pub static TXN_STATE_ENTERING_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
 /// `LblInternal` for internal sessions and `LblGeneral` otherwise. The
 /// session tier has no internal-session doors yet, so every current caller
 /// passes `false`.
+static SESSION_PARSE_GENERAL: LazyLock<prometheus::Histogram> =
+    LazyLock::new(|| SESSION_PARSE.with_label_values(&["general"]));
+static SESSION_PARSE_INTERNAL: LazyLock<prometheus::Histogram> =
+    LazyLock::new(|| SESSION_PARSE.with_label_values(&["internal"]));
+static SESSION_COMPILE_GENERAL: LazyLock<prometheus::Histogram> =
+    LazyLock::new(|| SESSION_COMPILE.with_label_values(&["general"]));
+static SESSION_COMPILE_INTERNAL: LazyLock<prometheus::Histogram> =
+    LazyLock::new(|| SESSION_COMPILE.with_label_values(&["internal"]));
+static SESSION_EXECUTE_GENERAL: LazyLock<prometheus::Histogram> =
+    LazyLock::new(|| SESSION_EXECUTE.with_label_values(&["general"]));
+static SESSION_EXECUTE_INTERNAL: LazyLock<prometheus::Histogram> =
+    LazyLock::new(|| SESSION_EXECUTE.with_label_values(&["internal"]));
+
 pub fn observe_parse_duration(seconds: f64, internal: bool) {
-    let label = if internal { "internal" } else { "general" };
-    SESSION_PARSE.with_label_values(&[label]).observe(seconds);
+    if internal {
+        SESSION_PARSE_INTERNAL.observe(seconds);
+    } else {
+        SESSION_PARSE_GENERAL.observe(seconds);
+    }
 }
 
 /// Go `session.ExecuteStmt`'s compile observation (`session.go:2624`).
 pub fn observe_compile_duration(seconds: f64, internal: bool) {
-    let label = if internal { "internal" } else { "general" };
-    SESSION_COMPILE.with_label_values(&[label]).observe(seconds);
+    if internal {
+        SESSION_COMPILE_INTERNAL.observe(seconds);
+    } else {
+        SESSION_COMPILE_GENERAL.observe(seconds);
+    }
 }
 
 /// Go `ExecStmt.finishExecutor`'s run observation (`adapter.go:1723`).
 pub fn observe_execute_duration(seconds: f64, internal: bool) {
-    let label = if internal { "internal" } else { "general" };
-    SESSION_EXECUTE.with_label_values(&[label]).observe(seconds);
+    if internal {
+        SESSION_EXECUTE_INTERNAL.observe(seconds);
+    } else {
+        SESSION_EXECUTE_GENERAL.observe(seconds);
+    }
 }
 
 /// Materializes the series Go's subsystem startup writes, mirroring the

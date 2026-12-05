@@ -199,7 +199,16 @@ pub(crate) fn split_binary_params<'a, B>(
 ) -> Result<Vec<BinaryParam<B>>, BinaryParamError> {
     let mut params = Vec::with_capacity(param_count);
     let mut pos = 0usize;
-    let encoding = find_encoding_take_utf8_as_noop(input_charset);
+    let encoding = if input_charset.is_empty()
+        || input_charset.eq_ignore_ascii_case("utf8mb4")
+        || input_charset.eq_ignore_ascii_case("utf8")
+        || input_charset.eq_ignore_ascii_case("utf8mb3")
+        || input_charset.eq_ignore_ascii_case("binary")
+    {
+        Encoding::Binary
+    } else {
+        find_encoding_take_utf8_as_noop(input_charset)
+    };
 
     for i in 0..param_count {
         // 1. A value already delivered via COM_STMT_SEND_LONG_DATA is used
@@ -318,7 +327,11 @@ pub(crate) fn split_binary_params<'a, B>(
 ///
 /// UTF-8 preserves the original buffer. Legacy charsets such as GBK may need
 /// to allocate converted bytes. Decode errors retain the source bytes.
+#[inline]
 fn decode_string_input(val: Cow<'_, [u8]>, encoding: Encoding) -> Cow<'_, [u8]> {
+    if matches!(encoding, Encoding::Binary) {
+        return val;
+    }
     match encoding.transform_cow(&val, TransformOp::DECODE) {
         (Cow::Owned(bytes), None) => Cow::Owned(bytes),
         _ => val,

@@ -340,16 +340,27 @@ impl<'a> PreparedStatementExecutePacket<'a> {
     where
         'a: 'b,
     {
-        let mut encoded_types = Vec::with_capacity(self.types.len() * 2);
-        for parameter_type in &self.types {
-            encoded_types.push(parameter_type.type_code());
-            encoded_types.push(parameter_type.wire_flags());
-        }
+        let mut encoded_stack = [0u8; 64];
+        let mut encoded_heap = Vec::new();
+        let encoded_types: &[u8] = if self.types.len() <= 32 {
+            for (idx, parameter_type) in self.types.iter().enumerate() {
+                encoded_stack[idx * 2] = parameter_type.type_code();
+                encoded_stack[idx * 2 + 1] = parameter_type.wire_flags();
+            }
+            &encoded_stack[..self.types.len() * 2]
+        } else {
+            encoded_heap.reserve_exact(self.types.len() * 2);
+            for parameter_type in &self.types {
+                encoded_heap.push(parameter_type.type_code());
+                encoded_heap.push(parameter_type.wire_flags());
+            }
+            &encoded_heap
+        };
         let values = crate::binary_params::split_binary_params(
             self.types.len(),
             bound_params,
             self.null_bitmap,
-            &encoded_types,
+            encoded_types,
             self.parameter_values,
             input_charset,
             std::convert::identity,
@@ -1152,6 +1163,48 @@ impl BinaryResultSetStream {
         })
     }
 
+    /// Returns the immutable result column descriptions owned by this stream.
+    #[must_use]
+    pub fn columns(&self) -> &[ColumnInfo] {
+        &self.columns
+    }
+
+    /// Streams column count, result definitions, and legacy metadata EOF
+    /// through one reusable scratch buffer, matching Go `writeColumnInfo`.
+    pub fn write_metadata_into<E>(
+        &mut self,
+        payload: &mut Vec<u8>,
+        mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<Result<(), E>, PreparedStatementError> {
+        if self.state != BinaryResultSetState::Initial {
+            return Err(PreparedStatementError::InvalidField {
+                field: "binary result-set state",
+                value: self.state as u8,
+            });
+        }
+        self.state = BinaryResultSetState::Rows;
+        payload.clear();
+        append_length_encoded_int(payload, self.columns.len() as u64);
+        if let Err(error) = emit(payload) {
+            return Ok(Err(error));
+        }
+        for column in &self.columns {
+            payload.clear();
+            column.dump(payload, &self.options.result_encoder);
+            if let Err(error) = emit(payload) {
+                return Ok(Err(error));
+            }
+        }
+        if !self.options.deprecate_eof {
+            payload.clear();
+            crate::resultset::append_eof_packet_from_options(payload, &self.options);
+            if let Err(error) = emit(payload) {
+                return Ok(Err(error));
+            }
+        }
+        Ok(Ok(()))
+    }
+
     /// Emits column count, result definitions, and legacy metadata EOF.
     pub fn metadata_packets(&mut self) -> Result<Vec<Vec<u8>>, PreparedStatementError> {
         if self.state != BinaryResultSetState::Initial {
@@ -1400,6 +1453,23 @@ impl BinaryResultSetStream {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Encodes the terminal EOF packet into the caller's reusable buffer.
+    pub fn finish_packet_into(
+        &mut self,
+        payload: &mut Vec<u8>,
+    ) -> Result<(), PreparedStatementError> {
+        if self.state != BinaryResultSetState::Rows {
+            return Err(PreparedStatementError::InvalidField {
+                field: "binary result-set state",
+                value: self.state as u8,
+            });
+        }
+        self.state = BinaryResultSetState::Finished;
+        payload.clear();
+        crate::resultset::append_eof_packet_from_options(payload, &self.options);
         Ok(())
     }
 

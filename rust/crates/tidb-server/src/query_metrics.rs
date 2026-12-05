@@ -44,8 +44,9 @@ static QUERIES: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 struct GroupMetrics {
     name: String,
+    fast_counters: RefCell<[Option<(prometheus::IntCounter, prometheus::IntCounter)>; 32]>,
     counters: RefCell<HashMap<u8, (prometheus::IntCounter, prometheus::IntCounter)>>,
-    durations: RefCell<HashMap<&'static str, prometheus::Histogram>>,
+    durations: RefCell<Vec<(&'static str, prometheus::Histogram)>>,
 }
 
 fn group_metrics(name: &str) -> Rc<GroupMetrics> {
@@ -60,8 +61,9 @@ fn group_metrics(name: &str) -> Rc<GroupMetrics> {
         }
         let group = Rc::new(GroupMetrics {
             name: name.to_owned(),
+            fast_counters: RefCell::new(std::array::from_fn(|_| None)),
             counters: RefCell::default(),
-            durations: RefCell::default(),
+            durations: RefCell::new(Vec::new()),
         });
         groups.insert(name.to_owned(), Rc::clone(&group));
         group
@@ -112,8 +114,12 @@ fn note_resource_group_move(previous: &str, current: &str) {
         tidb_metrics::server::CONN_GAUGE
             .with_label_values(&[current])
             .inc();
+        CONNECTION_RESOURCE_GROUP.with(|group| {
+            let mut g = group.borrow_mut();
+            g.clear();
+            g.push_str(current);
+        });
     }
-    CONNECTION_RESOURCE_GROUP.with(|group| *group.borrow_mut() = current.to_owned());
 }
 
 /// Each connection dispatch runs synchronously on one worker. A scope guard
@@ -138,34 +144,39 @@ impl CommandMetrics {
         let started = std::time::Instant::now();
         COMMAND_FAILED.set(false);
         let group = group_metrics(resource_group);
-        let (ok, error) = group
-            .counters
-            .borrow_mut()
-            .entry(code)
-            .or_insert_with(|| {
-                // Go pkg/server/metrics.CmdToString.
-                let label = match code {
-                    0 => "Sleep".to_owned(),
-                    1 => "Quit".to_owned(),
-                    2 => "InitDB".to_owned(),
-                    3 => "Query".to_owned(),
-                    4 => "FieldList".to_owned(),
-                    14 => "Ping".to_owned(),
-                    22 => "StmtPrepare".to_owned(),
-                    23 => "StmtExecute".to_owned(),
-                    24 => "StmtSendLongData".to_owned(),
-                    25 => "StmtClose".to_owned(),
-                    26 => "StmtReset".to_owned(),
-                    27 => "SetOption".to_owned(),
-                    28 => "StmtFetch".to_owned(),
-                    _ => code.to_string(),
-                };
-                (
-                    QUERIES.with_label_values(&[&label, "OK", resource_group]),
-                    QUERIES.with_label_values(&[&label, "Error", resource_group]),
-                )
-            })
-            .clone();
+        let build_pair = || {
+            let label = match code {
+                0 => "Sleep".to_owned(),
+                1 => "Quit".to_owned(),
+                2 => "InitDB".to_owned(),
+                3 => "Query".to_owned(),
+                4 => "FieldList".to_owned(),
+                14 => "Ping".to_owned(),
+                22 => "StmtPrepare".to_owned(),
+                23 => "StmtExecute".to_owned(),
+                24 => "StmtSendLongData".to_owned(),
+                25 => "StmtClose".to_owned(),
+                26 => "StmtReset".to_owned(),
+                27 => "SetOption".to_owned(),
+                28 => "StmtFetch".to_owned(),
+                _ => code.to_string(),
+            };
+            (
+                QUERIES.with_label_values(&[&label, "OK", resource_group]),
+                QUERIES.with_label_values(&[&label, "Error", resource_group]),
+            )
+        };
+        let (ok, error) = if (code as usize) < 32 {
+            let mut fast = group.fast_counters.borrow_mut();
+            fast[code as usize].get_or_insert_with(build_pair).clone()
+        } else {
+            group
+                .counters
+                .borrow_mut()
+                .entry(code)
+                .or_insert_with(build_pair)
+                .clone()
+        };
         Self {
             ok,
             error,
@@ -207,15 +218,19 @@ impl Drop for CommandMetrics {
             // returns the empty label by default: Status.RecordDBLabel is
             // disabled in the server configuration.
             let sql_type = if self.code == 3 && self.multi_statement { "MultiStmt" } else { self.sql_type };
-            self.duration_group
-                .durations
-                .borrow_mut()
-                .entry(sql_type)
-                .or_insert_with(|| {
-                    tidb_metrics::server::COMMAND_DURATION_HISTOGRAM
-                        .with_label_values(&[sql_type, "", &self.duration_group.name])
-                })
-                .observe(self.started.elapsed().as_secs_f64());
+            let elapsed = self.started.elapsed().as_secs_f64();
+            let mut durations = self.duration_group.durations.borrow_mut();
+            if let Some((_, hist)) = durations
+                .iter()
+                .find(|(ty, _)| std::ptr::eq(*ty, sql_type) || *ty == sql_type)
+            {
+                hist.observe(elapsed);
+            } else {
+                let hist = tidb_metrics::server::COMMAND_DURATION_HISTOGRAM
+                    .with_label_values(&[sql_type, "", &self.duration_group.name]);
+                hist.observe(elapsed);
+                durations.push((sql_type, hist));
+            }
             if COMMAND_FAILED.get() {
                 self.error.inc();
             } else {
@@ -242,11 +257,21 @@ mod tests {
             let mut ddl = CommandMetrics::start(3, "scope-test");
             ddl.skip = true;
         }
-        let counters = group.counters.borrow();
-        let (ok, error) = &counters[&3];
+        let fast = group.fast_counters.borrow();
+        let (ok, error) = fast[3].as_ref().unwrap();
         assert_eq!(ok.get(), 1);
         assert_eq!(error.get(), 1);
-        assert_eq!(group.durations.borrow()["general"].get_sample_count(), 2);
+        assert_eq!(
+            group
+                .durations
+                .borrow()
+                .iter()
+                .find(|(k, _)| *k == "general")
+                .unwrap()
+                .1
+                .get_sample_count(),
+            2
+        );
     }
 
     /// Go `TestStatementDurationMetrics`, "command label boundaries": a
@@ -284,13 +309,17 @@ mod tests {
             let mut guard = CommandMetrics::start(23, "cache-test");
             guard.sql_type = "Select";
         }
-        assert_eq!(first.counters.borrow().len(), 1);
+        assert_eq!(
+            first.fast_counters.borrow().iter().filter(|e| e.is_some()).count()
+                + first.counters.borrow().len(),
+            1
+        );
         assert_eq!(first.durations.borrow().len(), 1);
         for index in 0..128 {
             group_metrics(&format!("cache-{index}"));
         }
         GROUPS.with(|groups| assert!(groups.borrow().len() <= 64));
         // Cache eviction must not remove registered collectors or invalidate handles.
-        assert_eq!(first.counters.borrow()[&23].0.get(), 2);
+        assert_eq!(first.fast_counters.borrow()[23].as_ref().unwrap().0.get(), 2);
     }
 }

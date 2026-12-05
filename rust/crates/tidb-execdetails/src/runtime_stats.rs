@@ -1012,6 +1012,15 @@ impl RuntimeStatsColl {
         }
     }
 
+    /// Clears all collected stats in place so a uniquely owned `Arc<RuntimeStatsColl>`
+    /// can be reused by the next statement on the same session.
+    pub fn reset(&self) {
+        let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
+        inner.root_stats.clear();
+        inner.cop_stats.clear();
+        inner.stmt_cop_stats = StmtCopRuntimeStats::default();
+    }
+
     /// Go `RuntimeStatsColl.RegisterStats`: registers a group stat for an
     /// executor, merging into an existing group of the same tp.
     pub fn register_stats(&self, plan_id: i64, info: Box<dyn RuntimeStats>) {

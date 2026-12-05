@@ -260,26 +260,24 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
     if let Some(status) = source.statement_status() {
         crate::resultset_writer::apply_statement_status(&status, &mut options);
     }
-    let mut stream = BinaryResultSetStream::new(columns.clone(), options)
+    let mut stream = BinaryResultSetStream::new(columns, options)
         .map_err(|error| binary_failure(error.to_string(), sink, false))?;
     if chunk.is_some() {
         stream
             .validate_chunk_types(source.field_types())
             .map_err(|error| binary_failure(error.to_string(), sink, false))?;
     }
-    let metadata_packets = stream
-        .metadata_packets()
-        .map_err(|error| binary_failure(error.to_string(), sink, false))?;
-    let metadata_refs = metadata_packets
-        .iter()
-        .map(Vec::as_slice)
-        .collect::<Vec<_>>();
-    write_binary_payloads(sink, &metadata_refs, false)?;
+    // Go `writeColumnInfo` + `writeChunks`: reuse one scratch buffer across
+    // column headers, rows, and terminal EOF while the connection sink owns
+    // packet coalescing.
+    let mut payload = Vec::with_capacity(1024);
+    stream
+        .write_metadata_into(&mut payload, |frame| {
+            write_binary_payload(sink, frame, false)
+        })
+        .map_err(|error| binary_failure(error.to_string(), sink, false))??;
 
     let mut rows_written = 0;
-    // Go writeChunks reuses its row buffer; the connection's packet writer
-    // owns coalescing, so neither a row queue nor a lookahead batch is needed.
-    let mut payload = Vec::new();
     loop {
         if let Some(chunk) = &mut chunk {
             if chunk.num_rows() == 0 {
@@ -289,7 +287,7 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
                 stream
                     .row_packet_chunk_into(chunk.get_row(index), &mut payload)
                     .map_err(|error| binary_failure(error.to_string(), sink, false))?;
-                write_binary_payloads(sink, &[&payload], false)?;
+                write_binary_payload(sink, &payload, false)?;
                 rows_written += 1;
             }
             source
@@ -301,10 +299,11 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
             break;
         }
         for row in batch {
-            if row.len() != columns.len() {
+            let expected_cols = stream.columns().len();
+            if row.len() != expected_cols {
                 return Err(binary_failure(
                     crate::prepared_statement::PreparedStatementError::RowColumnCount {
-                        expected: columns.len(),
+                        expected: expected_cols,
                         actual: row.len(),
                     }
                     .to_string(),
@@ -318,7 +317,7 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
             // raw bytes.
             let cells = row
                 .into_iter()
-                .zip(&columns)
+                .zip(stream.columns())
                 .enumerate()
                 .map(|(column, (datum, metadata))| {
                     datum_to_binary_cell(datum, metadata.type_code).ok_or_else(|| {
@@ -333,7 +332,7 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
             stream
                 .row_packet_owned_into(cells, &mut payload)
                 .map_err(|error| binary_failure(error.to_string(), sink, false))?;
-            write_binary_payloads(sink, &[&payload], false)?;
+            write_binary_payload(sink, &payload, false)?;
             rows_written += 1;
         }
         batch = source
@@ -347,10 +346,10 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
     if let Some(status) = source.statement_status() {
         stream.update_statement_status(|options| crate::resultset_writer::apply_statement_status(&status, options));
     }
-    let terminal = stream
-        .finish_packet()
+    stream
+        .finish_packet_into(&mut payload)
         .map_err(|error| binary_failure(error.to_string(), sink, true))?;
-    write_binary_payloads(sink, &[&terminal], true)?;
+    write_binary_payload(sink, &payload, true)?;
     flush_binary_payload(sink, true)?;
     Ok(ResultSetWriteOutcome {
         rows_written,
@@ -373,12 +372,12 @@ fn binary_failure<W: ResultSetSink>(
     }
 }
 
-fn write_binary_payloads<W: ResultSetSink>(
+fn write_binary_payload<W: ResultSetSink>(
     sink: &mut W,
-    payloads: &[&[u8]],
+    payload: &[u8],
     finish_attempted: bool,
 ) -> Result<(), BinaryTrackedError> {
-    sink.write_payloads(payloads)
+    sink.write_payload(payload)
         .map_err(|error| BinaryTrackedError {
             error: ResultSetWriteError {
                 cause: error.message.into(),

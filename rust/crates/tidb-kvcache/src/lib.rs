@@ -100,10 +100,12 @@ struct Node<K, V> {
 struct MemoryGuard {
     guard: f64,
     quota: u64,
-    probe: Box<dyn FnMut() -> Result<u64, MemoryProbeError> + Send>,
+    // Wrapped in Mutex so SimpleLruCache<K, V> is Sync when shared behind an
+    // RwLock; only called via `&mut self` using `get_mut()` (zero lock cost).
+    probe: std::sync::Mutex<Box<dyn FnMut() -> Result<u64, MemoryProbeError> + Send>>,
 }
 
-type EvictionCallback<K, V> = Box<dyn FnMut(&K, &V) + Send>;
+type EvictionCallback<K, V> = std::sync::Mutex<Box<dyn FnMut(&K, &V) + Send>>;
 
 const SMALL_CACHE_SLOTS: usize = 8;
 const LONG_KEY_THRESHOLD: usize = 64;
@@ -193,7 +195,7 @@ impl<K: CacheKey, V> SimpleLruCache<K, V> {
             cache.memory_guard = Some(MemoryGuard {
                 guard,
                 quota,
-                probe: Box::new(probe),
+                probe: std::sync::Mutex::new(Box::new(probe)),
             });
         }
         cache
@@ -204,7 +206,7 @@ impl<K: CacheKey, V> SimpleLruCache<K, V> {
     where
         F: FnMut(&K, &V) + Send + 'static,
     {
-        self.on_evict = Some(Box::new(callback));
+        self.on_evict = Some(std::sync::Mutex::new(Box::new(callback)));
     }
 
     /// Looks up a value and promotes it to most recently used.
@@ -536,7 +538,10 @@ impl<K: CacheKey, V> SimpleLruCache<K, V> {
             let node = self.nodes[index]
                 .as_ref()
                 .expect("linked LRU index must contain a node");
-            callback(&node.key, &node.value);
+            (callback.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner))(
+                &node.key,
+                &node.value,
+            );
         }
         let _ = self.remove_index(index);
     }
@@ -546,7 +551,9 @@ impl<K: CacheKey, V> SimpleLruCache<K, V> {
             .memory_guard
             .as_mut()
             .expect("memory guard must exist")
-            .probe)();
+            .probe
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))();
         match result {
             Ok(used) => Some(used),
             Err(_) => {

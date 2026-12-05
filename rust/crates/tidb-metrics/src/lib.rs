@@ -24,6 +24,8 @@ pub mod bindinfo;
 pub mod client_go_metrics;
 pub mod ddl;
 pub mod distsql;
+#[doc(hidden)]
+pub use prometheus::{Counter, Histogram};
 pub mod domain;
 pub mod executor;
 pub mod external_workload;

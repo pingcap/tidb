@@ -297,7 +297,7 @@ struct SyncExecDetailsInner {
 /// Go `SyncExecDetails`: mutex-protected statement execution details.
 #[derive(Debug, Default)]
 pub struct SyncExecDetails {
-    inner: Mutex<SyncExecDetailsInner>,
+    inner: Mutex<Option<Box<SyncExecDetailsInner>>>,
 }
 
 impl SyncExecDetails {
@@ -306,7 +306,8 @@ impl SyncExecDetails {
         let Some(commit_details) = commit_details else {
             return;
         };
-        let mut inner = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
         match &mut inner.exec_details.commit_detail {
             Some(existing) => existing.merge(commit_details),
             None => inner.exec_details.commit_detail = Some(commit_details.clone()),
@@ -318,7 +319,8 @@ impl SyncExecDetails {
         let Some(details) = details else {
             return;
         };
-        let mut inner = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
         inner.exec_details.cop_time = inner.exec_details.cop_time.saturating_add(cop_time);
         inner.exec_details.cop_exec_details.backoff_time = inner
             .exec_details
@@ -355,7 +357,8 @@ impl SyncExecDetails {
         let Some(lock_keys) = lock_keys else {
             return;
         };
-        let mut inner = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
         match &mut inner.exec_details.lock_keys_detail {
             Some(existing) => existing.merge(lock_keys),
             None => inner.exec_details.lock_keys_detail = Some(lock_keys.clone()),
@@ -367,7 +370,8 @@ impl SyncExecDetails {
         let Some(lock_keys) = lock_keys else {
             return;
         };
-        let mut inner = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
         match &mut inner.exec_details.shared_lock_keys_detail {
             Some(existing) => existing.merge(lock_keys),
             None => inner.exec_details.shared_lock_keys_detail = Some(lock_keys.clone()),
@@ -376,8 +380,7 @@ impl SyncExecDetails {
 
     /// Go `Reset`.
     pub fn reset(&self) {
-        *self.inner.lock().expect("SyncExecDetails mutex poisoned") =
-            SyncExecDetailsInner::default();
+        *self.inner.lock().expect("SyncExecDetails mutex poisoned") = None;
     }
 
     /// Go `GetExecDetails` as an ownership-safe snapshot.
@@ -386,14 +389,49 @@ impl SyncExecDetails {
         self.inner
             .lock()
             .expect("SyncExecDetails mutex poisoned")
-            .exec_details
-            .clone()
+            .as_deref()
+            .map_or_else(ExecDetails::default, |inner| inner.exec_details.clone())
+    }
+
+    /// Borrows `ExecDetails` under the lock without cloning its maps.
+    pub fn with_exec_details<R>(&self, f: impl FnOnce(Option<&ExecDetails>) -> R) -> R {
+        let guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        f(guard.as_deref().map(|inner| &inner.exec_details))
+    }
+
+    /// Borrows `ExecDetails` and computes `CopTasksSummary` under one lock
+    /// without cloning `ExecDetails` or its backoff maps.
+    pub fn with_exec_details_and_cop_summary<R>(
+        &self,
+        f: impl FnOnce(Option<&ExecDetails>, Option<CopTasksSummary>) -> R,
+    ) -> R {
+        let guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let Some(inner) = guard.as_deref() else {
+            return f(None, None);
+        };
+        let summary = if inner.details_summary.num_cop_tasks == 0 {
+            None
+        } else {
+            let process_max = inner.details_summary.process_time_percentile.get_max();
+            let wait_max = inner.details_summary.wait_time_percentile.get_max();
+            Some(CopTasksSummary {
+                num_cop_tasks: inner.details_summary.num_cop_tasks,
+                max_process_address: process_max.addr,
+                max_process_time: duration_from_i64_nanos(process_max.d),
+                tot_process_time: inner.exec_details.cop_exec_details.time_detail.process_time,
+                max_wait_address: wait_max.addr,
+                max_wait_time: duration_from_i64_nanos(wait_max.d),
+                tot_wait_time: inner.exec_details.cop_exec_details.time_detail.wait_time,
+            })
+        };
+        f(Some(&inner.exec_details), summary)
     }
 
     /// Go `CopTasksDetails`.
     #[must_use]
     pub fn cop_tasks_details(&self) -> Option<CopTasksDetails> {
-        let mut inner = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let inner = guard.as_deref_mut()?;
         let n = inner.details_summary.num_cop_tasks;
         if n == 0 {
             return None;
@@ -459,7 +497,8 @@ impl SyncExecDetails {
     /// Go `CopTasksSummary`.
     #[must_use]
     pub fn cop_tasks_summary(&self) -> Option<CopTasksSummary> {
-        let inner = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let inner = guard.as_deref()?;
         if inner.details_summary.num_cop_tasks == 0 {
             return None;
         }

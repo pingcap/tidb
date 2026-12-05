@@ -577,7 +577,7 @@ impl StmtRecord {
     pub fn add(&mut self, info: &StmtExecInfo) {
         self.is_internal = self.is_internal && info.is_internal;
         // Add user to auth users set.
-        if !info.user.is_empty() {
+        if !info.user.is_empty() && !self.auth_users.contains(&info.user) {
             self.auth_users.insert(info.user.clone());
         }
         self.exec_count += 1;
