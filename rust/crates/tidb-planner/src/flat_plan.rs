@@ -1663,7 +1663,7 @@ fn physical_operator_own_info(
         PhysicalPlan::ExchangeReceiver(receiver) => receiver.explain_info(),
         PhysicalPlan::PointGet(point) => {
             let common_handle = catalog
-                .kv_table_by_id(point.table_id)
+                .physical_kv_table_by_id(point.table_id)
                 .is_some_and(|table| !table.common_handle_offsets().is_empty());
             let mut info = if point.index_id.is_some() || common_handle {
                 String::new()
@@ -1687,7 +1687,7 @@ fn physical_operator_own_info(
         }
         PhysicalPlan::BatchPointGet(batch) => {
             let common_handle = catalog
-                .kv_table_by_id(batch.table_id)
+                .physical_kv_table_by_id(batch.table_id)
                 .is_some_and(|table| !table.common_handle_offsets().is_empty());
             let prefix = if batch.index_id.is_none() && !common_handle {
                 let redact = eval_ctx.tidb_redact_log();
@@ -3306,7 +3306,7 @@ fn physical_normalized_info(
         }
         PhysicalPlan::PointGet(point) => {
             let common_handle = catalog
-                .kv_table_by_id(point.table_id)
+                .physical_kv_table_by_id(point.table_id)
                 .is_some_and(|table| !table.common_handle_offsets().is_empty());
             let handle = point.index_id.is_none() && !common_handle && !point.ranges.is_empty();
             let mut info = if handle {
@@ -3325,7 +3325,7 @@ fn physical_normalized_info(
         }
         PhysicalPlan::BatchPointGet(batch) => {
             let common_handle = catalog
-                .kv_table_by_id(batch.table_id)
+                .physical_kv_table_by_id(batch.table_id)
                 .is_some_and(|table| !table.common_handle_offsets().is_empty());
             let mut info = String::new();
             if batch.index_id.is_none() && !common_handle {
