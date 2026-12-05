@@ -491,16 +491,24 @@ thread_local! {
 pub fn with_global_config<R>(f: impl FnOnce(&Config) -> R) -> R {
     let current_gen = TIKV_CONFIG_GEN.load(std::sync::atomic::Ordering::Acquire);
     TLS_TIKV_CONFIG.with(|cell| {
-        let mut cached = cell.borrow_mut();
-        if cached.0 != current_gen {
+        if let Ok(borrow) = cell.try_borrow() {
+            if borrow.0 == current_gen {
+                return f(&borrow.1);
+            }
+        }
+        let (fresh_gen, fresh) = {
             let guard = global_config()
                 .read()
                 .expect("TiKV global config lock poisoned");
-            let fresh_gen = TIKV_CONFIG_GEN.load(std::sync::atomic::Ordering::Acquire);
-            cached.1 = std::sync::Arc::clone(&guard);
-            cached.0 = fresh_gen;
+            (
+                TIKV_CONFIG_GEN.load(std::sync::atomic::Ordering::Acquire),
+                std::sync::Arc::clone(&guard),
+            )
+        };
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            *borrow = (fresh_gen, std::sync::Arc::clone(&fresh));
         }
-        f(&cached.1)
+        f(&fresh)
     })
 }
 
@@ -680,5 +688,31 @@ cluster-verify-cn = ["tidb", "tikv"]
             ..Default::default()
         };
         assert!(bad.valid().unwrap_err().contains("should be none or gzip"));
+    }
+}
+
+#[cfg(test)]
+mod tls_tikv_config_tests {
+    use super::*;
+
+    #[test]
+    fn tls_tikv_config_reentrant_and_cross_thread() {
+        let orig = get_global_config();
+        let initial = with_global_config(|outer| {
+            let inner = with_global_config(|inner| inner.tikv_client.max_batch_size);
+            assert_eq!(outer.tikv_client.max_batch_size, inner);
+            inner
+        });
+        let mut updated = orig.clone();
+        updated.tikv_client.max_batch_size = initial.wrapping_add(13);
+        let expected = updated.tikv_client.max_batch_size;
+        std::thread::spawn(move || {
+            store_global_config(updated);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(with_global_config(|c| c.tikv_client.max_batch_size), expected);
+        assert_eq!(get_global_config().tikv_client.max_batch_size, expected);
+        store_global_config(orig);
     }
 }
