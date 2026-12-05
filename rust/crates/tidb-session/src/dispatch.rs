@@ -1702,7 +1702,7 @@ impl Session {
         } else {
             std::collections::HashSet::new()
         });
-        self.validate_statement_in_txn(&stmt, self.in_transaction())?;
+        self.validate_statement_in_txn(&stmt, self.server_status_in_trans())?;
         self.validate_statement_read_only_in_staleness(&stmt)?;
         self.check_explain_target_for_update_ts(&stmt)?;
         if self.vars.snapshot_ts() != 0

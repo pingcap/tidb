@@ -2817,7 +2817,10 @@ impl<'s> ClusterServerSession<'s> {
     /// (`session.go:2485`), and starts with `checkSEMStmt`, as Go's
     /// `PlanBuilder.Build` does for every statement.
     fn compile(&mut self, sql: &str, stmt: &Stmt) -> Result<CompiledStatement, SqlQueryError> {
-        let in_txn = self.node.txn.explicit().is_some() || self.session.in_transaction();
+        // Go `validateStatementInTxn` asks `vars.InTxn()`: a BEGIN, or an
+        // autocommit-off transaction once it activated -- not one a
+        // statement that read nothing left pending.
+        let in_txn = self.session.server_status_in_trans();
         self
             .session
             .validate_statement_in_txn(stmt, in_txn)

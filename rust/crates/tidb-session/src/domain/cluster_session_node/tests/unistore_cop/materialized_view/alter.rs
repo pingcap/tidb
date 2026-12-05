@@ -605,3 +605,29 @@ fn test_materialized_view_ddl_protects_group_key_index() {
         }
     }
 }
+
+/// Go `checkMaterializedViewIndexWritableColumnConstraints`
+/// (`executor/mview_refresh`): a column index on a materialized view table
+/// is fine, an expression index would add a hidden writable column (8200).
+#[test]
+fn an_expression_index_on_a_materialized_view_is_unsupported_like_go() {
+    let (_stack, _users, mut tk) = mview_test_kit();
+    must_exec_all(&mut tk, &[
+        "create table t_mv_ddl_70457 (a int not null, b int not null)",
+        "create materialized view log on t_mv_ddl_70457 (a, b) purge next date_add(now(), interval 1 hour)",
+        "create materialized view mv_ddl_70457 (a, s, cnt) refresh fast next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t_mv_ddl_70457 group by a",
+        "create index idx_a on mv_ddl_70457 (a)",
+        "drop index idx_a on mv_ddl_70457",
+    ]);
+    for sql in [
+        "create index idx_expr on mv_ddl_70457 ((a + 1))",
+        "alter table mv_ddl_70457 add index idx_expr2 ((a + 1))",
+    ] {
+        let error = tk.node_conn().execute_write(sql).unwrap_err();
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (8200, "Unsupported ADD INDEX on materialized view table that changes writable columns"),
+            "{sql}"
+        );
+    }
+}

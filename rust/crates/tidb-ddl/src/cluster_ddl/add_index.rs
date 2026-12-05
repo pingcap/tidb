@@ -641,6 +641,15 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
         &context.0,
     )
     .map_err(DdlPlanError::Admission)?;
+    // Go `checkMaterializedViewIndexWritableColumnConstraints`: an index that
+    // adds hidden (expression) columns to a materialized view table.
+    if !hypo && stored.materialized_view.is_some() && candidate.columns.len() > stored.columns.len() {
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
+                "ADD INDEX on materialized view table that changes writable columns".into(),
+            ]),
+        ));
+    }
     // Go `createIndex`'s hypo branch: `BuildIndexInfo` and
     // `addHypoIndexIntoCtx`, no job.
     if hypo {

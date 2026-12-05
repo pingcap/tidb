@@ -113,6 +113,11 @@ fn test_materialized_view_refresh_entry_validation() {
         "rollback",
         "deallocate prepare stmt",
         "set autocommit=0",
+    ]);
+    // Go `validateStatementInTxn` asks `InTxn()`: a statement that reads
+    // nothing (`select @@tidb_current_ts`) leaves the transaction lazy.
+    assert_eq!(answer(&mut tk, "select @@tidb_current_ts = 0"), r#"RS:[["1"]]"#);
+    must_exec_all(&mut tk, &[
         "refresh materialized view mv_entry complete in place",
         "insert into src_entry values (1,10)",
     ]);
