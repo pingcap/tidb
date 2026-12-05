@@ -454,3 +454,64 @@ func TestDumpStatsDeltaMergeKeepsEarliestInitTime(t *testing.T) {
 	tk.MustQuery("select count(*) > 0 from information_schema.statements_summary " +
 		"where digest_text like '%stats_meta%for update%' and max_latency >= 500000000").Check(testkit.Rows("1"))
 }
+
+func TestDumpStatsDeltaNextToBlockedDump(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t1 (a int)")
+	tk.MustExec("create table t2 (a int)")
+	tableID := func(name string) int64 {
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr(name))
+		require.NoError(t, err)
+		return tbl.Meta().ID
+	}
+	t1ID, t2ID := tableID("t1"), tableID("t2")
+	h := dom.StatsHandle().Usage()
+
+	// The first dump waits for the stats_meta row of t1.
+	tkLock := testkit.NewTestKit(t, store)
+	tkLock.MustExec("begin pessimistic")
+	tkLock.MustQuery("select * from mysql.stats_meta where table_id = ? for update", t1ID)
+	tk.MustExec("insert into t1 values (2)")
+	dump1Err := make(chan error, 1)
+	go func() {
+		dump1Err <- h.DumpStatsDeltaToKV(true, t1ID)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case err := <-dump1Err:
+		t.Fatalf("dump of t1 finished while its stats_meta row was locked: %v", err)
+	default:
+	}
+
+	// The second dump writes t2, the table created right after t1.
+	tk.MustExec("insert into t2 values (2)")
+	dump2Err := make(chan error, 1)
+	go func() {
+		dump2Err <- h.DumpStatsDeltaToKV(true, t2ID)
+	}()
+	// It does not wait for the first dump.
+	select {
+	case err := <-dump2Err:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("dump of t2 waited for the dump of t1")
+	}
+	// Neither does the version update that follows a slow dump of t2.
+	verErr := make(chan error, 1)
+	go func() {
+		verErr <- h.UpdateStatsMetaVerForSlowDumpForTest([]int64{t2ID})
+	}()
+	select {
+	case err := <-verErr:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("version update of t2 waited for the dump of t1")
+	}
+
+	tkLock.MustExec("rollback")
+	require.NoError(t, <-dump1Err)
+	tk.MustQuery("select table_id, modify_count from mysql.stats_meta where table_id in (?, ?) order by table_id", t1ID, t2ID).
+		Check(testkit.Rows(fmt.Sprintf("%d 1", t1ID), fmt.Sprintf("%d 1", t2ID)))
+}
