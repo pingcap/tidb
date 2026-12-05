@@ -69,8 +69,12 @@ impl NextGenBootTableVersion {
     pub const BASE: Self = Self(1);
     /// Adds `mysql.tidb_masking_policy`.
     pub const MASKING_POLICY: Self = Self(2);
+    /// Adds `mysql.tidb_storage_class_transition_history`.
+    pub const STORAGE_CLASS_TRANSITION: Self = Self(3);
     /// Adds materialized-view maintenance metadata tables.
-    pub const MATERIALIZED_VIEW: Self = Self(3);
+    pub const MATERIALIZED_VIEW: Self = Self(4);
+    /// Adds `mysql.tidb_mview_fast_refresh_source_info`.
+    pub const MATERIALIZED_VIEW_REFRESH_SOURCE: Self = Self(5);
 }
 
 /// Go `DDLTableVersion`.
@@ -792,6 +796,16 @@ impl<T: MetaTransaction> Mutator<T> {
             return Err(MetaError::DatabaseExists);
         }
         structure.h_set(key::DBS, &field, &value::serialize_db_info(database)?)
+    }
+
+    /// Go `Mutator.IsLegacyNextGen`: on the next-gen kernel, whether the
+    /// keyspace bootstrapped with the Classic layout (no `mysql` at its
+    /// reserved id); always false on the classic kernel.
+    pub fn is_legacy_next_gen(&self) -> Result<bool> {
+        if !tidb_config_kerneltype::is_next_gen() {
+            return Ok(false);
+        }
+        Ok(!self.is_database_exist(tidb_metadef::system::SYSTEM_DATABASE_ID)?)
     }
 
     /// Go `Mutator.IsDatabaseExist`.

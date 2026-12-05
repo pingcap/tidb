@@ -648,24 +648,26 @@ fn a_string_extremum_projection_peaks_like_gos_ping_pong() {
 /// A clustered or partitioned table's tasks push the aggregate too, each
 /// reading its handles' `TableHandlesToKVRanges` in its own partition.
 ///
-/// The figures are Go's under `tidb_executor_concurrency = 1`, where the
+/// The figures are Go's under `tidb_executor_concurrency = 1` with the table
+/// at id 129 (each id past 127 is one more varint byte in every task's
+/// `dagPB.Size()`), where the
 /// root `HashAgg` runs unparallel. Under the default its partial worker
 /// releases its chunk right after handing its groups to the final workers
 /// (`finalizeWorkerProcess`, then `memTracker.Consume(-w.chk.MemoryUsage())`)
 /// while a final worker charges a group's partial results, so the peak is
 /// one group higher whenever the final worker gets there first -- in Go as
-/// here (Go's usual schedule: 17916, 27298, 21026, 32709, 42091, 35819,
+/// here (Go's usual schedule at table id 117: 17916, 27298, 21026, 32709, 42091, 35819,
 /// 28230).
 #[test]
 fn an_index_lookups_partial_aggregate_request_peaks_like_go() {
     for (table, query, go_mem_max) in [
-        ("int", "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "6432"),
-        ("int", "SELECT c, count(c) FROM t USE INDEX(b) WHERE b > 1 GROUP BY c", "8888"),
-        ("int", "SELECT avg(c) FROM t USE INDEX(b) WHERE b > 1", "9442"),
-        ("clustered", "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "21225"),
-        ("clustered", "SELECT c, count(c) FROM t USE INDEX(b) WHERE b > 1 GROUP BY c", "23681"),
-        ("clustered", "SELECT avg(c) FROM t USE INDEX(b) WHERE b > 1", "24235"),
-        ("partitioned", "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "16754"),
+        ("int", "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "6433"),
+        ("int", "SELECT c, count(c) FROM t USE INDEX(b) WHERE b > 1 GROUP BY c", "8889"),
+        ("int", "SELECT avg(c) FROM t USE INDEX(b) WHERE b > 1", "9443"),
+        ("clustered", "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "21226"),
+        ("clustered", "SELECT c, count(c) FROM t USE INDEX(b) WHERE b > 1 GROUP BY c", "23682"),
+        ("clustered", "SELECT avg(c) FROM t USE INDEX(b) WHERE b > 1", "24236"),
+        ("partitioned", "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "16756"),
     ] {
         let dir = log_dir("partial-aggregate-mem-max");
         let (slow, _) = install_loggers(&dir);
@@ -701,8 +703,9 @@ fn an_index_lookups_partial_aggregate_request_peaks_like_go() {
 
 /// A global index lookup's statement peak, Go's to the byte (a Go testkit
 /// probe of `StmtCtx.MemTracker.MaxConsumed()`): `SELECT * FROM t USE
-/// INDEX(ub) WHERE b > 1` 18960 on every run; with `ORDER BY b`, 50206 or
-/// 57614, the two values Go's racing index and table workers give.
+/// INDEX(ub) WHERE b > 1` 18961 on every run; with `ORDER BY b`, 50207 or
+/// 57615, the two values Go's racing index and table workers give (the
+/// table at id 129, Go master's first user table).
 #[test]
 fn a_global_index_lookup_peaks_like_go() {
     let dir = log_dir("global-index-lookup-mem-max");
@@ -715,8 +718,8 @@ fn a_global_index_lookup_peaks_like_go() {
     session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
     session.run("SET GLOBAL tidb_slow_log_threshold = 0").unwrap();
     for (query, go_peaks) in [
-        ("SELECT * FROM t USE INDEX(ub) WHERE b > 1", &["18960"][..]),
-        ("SELECT * FROM t USE INDEX(ub) WHERE b > 1 ORDER BY b", &["50206", "57614"][..]),
+        ("SELECT * FROM t USE INDEX(ub) WHERE b > 1", &["18961"][..]),
+        ("SELECT * FROM t USE INDEX(ub) WHERE b > 1 ORDER BY b", &["50207", "57615"][..]),
     ] {
         assert_eq!(row_text(session.run(query)).len(), 99, "{query}");
         let log = read(&slow);

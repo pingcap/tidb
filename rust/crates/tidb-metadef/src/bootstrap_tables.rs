@@ -383,6 +383,14 @@ pub const BOOTSTRAP_TABLES: &[BootstrapTable] = &[
         name: "tidb_masking_policy",
         create_sql: CREATE_TI_DBMASKING_POLICY_TABLE,
     },
+    // Go `systemTablesOfStorageClassTransitionNextGenVersion`
+    // (meta.StorageClassTransitionNextGenBootTableVersion, `nextGenOnly`):
+    // the NextGen storage-class transition poller's operation table.
+    BootstrapTable {
+        id: TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE_ID,
+        name: TIDB_STORAGE_CLASS_TRANSITION_HISTORY_TABLE_NAME,
+        create_sql: CREATE_TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE,
+    },
     // Go `systemTablesOfMaterializedViewNextGenVersion`
     // (meta.MaterializedViewNextGenBootTableVersion): the materialized-view
     // maintenance metadata tables.
@@ -411,7 +419,19 @@ pub const BOOTSTRAP_TABLES: &[BootstrapTable] = &[
         name: "tidb_mlog_purge_hist",
         create_sql: CREATE_TI_DBMLOG_PURGE_HIST_TABLE,
     },
+    // Go `systemTablesOfMaterializedViewRefreshSourceNextGenVersion`
+    // (meta.MaterializedViewRefreshSourceNextGenBootTableVersion): the MV
+    // input-log baseline table.
+    BootstrapTable {
+        id: TI_DBMVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_ID,
+        name: TIDB_MVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_NAME,
+        create_sql: CREATE_TI_DBMVIEW_FAST_REFRESH_SOURCE_INFO_TABLE,
+    },
 ];
+
+/// Go `versionedBootstrapSchema.nextGenOnly`: the [`BOOTSTRAP_TABLES`] the
+/// classic `doDDLWorks` skips.
+pub const NEXT_GEN_ONLY_BOOTSTRAP_TABLES: &[&str] = &[TIDB_STORAGE_CLASS_TRANSITION_HISTORY_TABLE_NAME];
 
 #[cfg(test)]
 mod source_tests {

@@ -378,20 +378,30 @@ pub fn bootstrap_schemas<S: tidb_store_driver_txn::transaction::StoreClient>(
     timeout: std::time::Duration,
 ) -> Result<Vec<Vec<i64>>, String> {
     use tidb_meta::transaction::NextGenBootTableVersion;
-    // Go `meta.BaseNextGenBootTableVersion`, then
-    // `MaskingPolicyNextGenBootTableVersion`; this tree's Go has no
-    // materialized-view group.
-    let build = |filter: &dyn Fn(&BootstrapTable) -> bool| {
+    // Go `versionedBootstrapSchemas`: each group at its
+    // `NextGenBootTableVersion`, `sys` with the base group.
+    let build = |version: i64| {
         tidb_metadef::BOOTSTRAP_TABLES
             .iter()
-            .filter(|table| filter(table))
-            .filter(|table| !jobs::MATERIALIZED_VIEW_TABLES.contains(&table.name))
+            .filter(|table| next_gen_boot_table_version(table) == version)
             .map(|table| build_bootstrap_table(table, 0))
             .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     };
     let versions = [
-        (1, true, build(&|table| table.name != MASKING_POLICY_TABLE).map_err(|e| e.to_string())?),
-        (2, false, build(&|table| table.name == MASKING_POLICY_TABLE).map_err(|e| e.to_string())?),
+        (NextGenBootTableVersion::BASE.0, true, build(NextGenBootTableVersion::BASE.0)?),
+        (NextGenBootTableVersion::MASKING_POLICY.0, false, build(NextGenBootTableVersion::MASKING_POLICY.0)?),
+        (
+            NextGenBootTableVersion::STORAGE_CLASS_TRANSITION.0,
+            false,
+            build(NextGenBootTableVersion::STORAGE_CLASS_TRANSITION.0)?,
+        ),
+        (NextGenBootTableVersion::MATERIALIZED_VIEW.0, false, build(NextGenBootTableVersion::MATERIALIZED_VIEW.0)?),
+        (
+            NextGenBootTableVersion::MATERIALIZED_VIEW_REFRESH_SOURCE.0,
+            false,
+            build(NextGenBootTableVersion::MATERIALIZED_VIEW_REFRESH_SOURCE.0)?,
+        ),
     ];
     let mut batches = Vec::new();
     let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
@@ -514,8 +524,25 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
     Ok(batches)
 }
 
-/// Go `systemTablesOfMaskingPolicyNextGenVersion`'s one table.
-const MASKING_POLICY_TABLE: &str = "tidb_masking_policy";
+/// The Go `versionedBootstrapSchemas` group `table` belongs to, as its
+/// `NextGenBootTableVersion`: `systemTablesOfMaskingPolicyNextGenVersion`,
+/// `...StorageClassTransition...`, `...MaterializedView...`,
+/// `...MaterializedViewRefreshSource...`, else the base group.
+fn next_gen_boot_table_version(table: &BootstrapTable) -> i64 {
+    use tidb_meta::transaction::NextGenBootTableVersion as V;
+    use tidb_metadef::system::*;
+    match table.id {
+        TI_DBMASKING_POLICY_TABLE_ID => V::MASKING_POLICY.0,
+        TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE_ID => V::STORAGE_CLASS_TRANSITION.0,
+        TI_DBMVIEW_REFRESH_INFO_TABLE_ID
+        | TI_DBMLOG_PURGE_INFO_TABLE_ID
+        | TI_DBMVIEW_REFRESH_HIST_TABLE_ID
+        | TI_DBMVIEW_REFRESH_ALERT_TABLE_ID
+        | TI_DBMLOG_PURGE_HIST_TABLE_ID => V::MATERIALIZED_VIEW.0,
+        TI_DBMVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_ID => V::MATERIALIZED_VIEW_REFRESH_SOURCE.0,
+        _ => V::BASE.0,
+    }
+}
 
 /// One view Go's bootstrap session creates with `CREATE OR REPLACE VIEW`
 /// (`doDDLWorks`: `metadef.CreateTiDBMDLView`, then
@@ -705,6 +732,54 @@ mod source_tests {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect())
         }
+    }
+
+    /// Go `TestVersionedBootstrapSchemas` (`pkg/session/bootstrap_test.go`),
+    /// its kernel-independent half: each `versionedBootstrapSchemas` group
+    /// keeps its tables, the storage-class group is the NextGen-only one,
+    /// versions increase and table ids are unique reserved ids.
+    #[test]
+    fn test_versioned_bootstrap_schemas() {
+        use tidb_meta::transaction::NextGenBootTableVersion as V;
+        use tidb_metadef::{NEXT_GEN_ONLY_BOOTSTRAP_TABLES, RESERVED_GLOBAL_ID_LOWER_BOUND, RESERVED_GLOBAL_ID_UPPER_BOUND};
+        let group = |version: i64| {
+            tidb_metadef::BOOTSTRAP_TABLES
+                .iter()
+                .filter(|table| next_gen_boot_table_version(table) == version)
+                .map(|table| table.name)
+                .collect::<Vec<_>>()
+        };
+        // make sure that later change won't affect existing version schemas.
+        assert_eq!(group(V::BASE.0).len(), 52);
+        assert_eq!(group(V::MASKING_POLICY.0), ["tidb_masking_policy"]);
+        assert_eq!(group(V::STORAGE_CLASS_TRANSITION.0), ["tidb_storage_class_transition_history"]);
+        assert_eq!(NEXT_GEN_ONLY_BOOTSTRAP_TABLES, group(V::STORAGE_CLASS_TRANSITION.0).as_slice());
+        assert_eq!(
+            group(V::MATERIALIZED_VIEW.0),
+            [
+                "tidb_mview_refresh_info",
+                "tidb_mlog_purge_info",
+                "tidb_mview_refresh_hist",
+                "tidb_mview_refresh_alert",
+                "tidb_mlog_purge_hist",
+            ]
+        );
+        assert_eq!(group(V::MATERIALIZED_VIEW_REFRESH_SOURCE.0), ["tidb_mview_fast_refresh_source_info"]);
+
+        let versions = [
+            V::BASE.0,
+            V::MASKING_POLICY.0,
+            V::STORAGE_CLASS_TRANSITION.0,
+            V::MATERIALIZED_VIEW.0,
+            V::MATERIALIZED_VIEW_REFRESH_SOURCE.0,
+        ];
+        assert!(versions.windows(2).all(|pair| pair[0] < pair[1]), "{versions:?}");
+        let mut all_table_ids: Vec<i64> = tidb_metadef::BOOTSTRAP_TABLES.iter().map(|table| table.id).collect();
+        for id in &all_table_ids {
+            assert!(*id > RESERVED_GLOBAL_ID_LOWER_BOUND && *id <= RESERVED_GLOBAL_ID_UPPER_BOUND, "{id}");
+        }
+        all_table_ids.sort_unstable();
+        assert!(all_table_ids.windows(2).all(|pair| pair[0] < pair[1]), "duplicate table ids");
     }
 
     // Go pkg/session/tidb_test.go::TestSchemaCacheSizeVar.

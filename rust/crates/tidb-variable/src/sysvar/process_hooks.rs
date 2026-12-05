@@ -378,6 +378,12 @@ set_global! {
     set_tidb_analyze_default_num_top_n => |s| if let Ok(v) = s.parse::<u64>() {
         tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.store(v, SeqCst);
     };
+    // Go `TiDBAnalyzeSampledNDVThreshold`:
+    // `AnalyzeSampledNDVThreshold.Store(TidbOptInt64(val, def))`.
+    set_tidb_analyze_sampled_ndv_threshold => |s| tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.store(
+        crate::varsutil::tidb_opt_int64(s, tidb_vardef::defaults::DEF_TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD),
+        SeqCst,
+    );
     set_tidb_enable_auto_analyze_priority_queue => |s| {
         tidb_vardef::ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE.store(on(s), SeqCst);
     };
@@ -395,6 +401,7 @@ set_global! {
 get_global! {
     get_tidb_analyze_default_num_buckets => tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.load(SeqCst).to_string();
     get_tidb_analyze_default_num_top_n => tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(SeqCst).to_string();
+    get_tidb_analyze_sampled_ndv_threshold => tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.load(SeqCst).to_string();
     get_tidb_enable_auto_analyze_priority_queue => on_off(tidb_vardef::ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE.load(SeqCst));
     get_tidb_committer_concurrency => tidb_tikvutil::COMMITTER_CONCURRENCY.load(SeqCst).to_string();
     get_tidb_enable_metadata_lock => on_off(tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()));

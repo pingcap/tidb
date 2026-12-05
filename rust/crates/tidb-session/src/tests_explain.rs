@@ -7821,14 +7821,18 @@ fn an_index_join_charges_its_tasks_like_go() {
 /// ... ORDER BY b LIMIT 2              IndexLookUp_30 2.52 KB
 /// ... LIMIT 2                         IndexLookUp_14 2.42 KB
 /// u (no primary key) ... ORDER BY b   IndexLookUp_14 3.14 KB
-/// ch (clustered VARCHAR key) ...      IndexLookUp_7  3.18 KB, ORDER BY b 3.54 KB
+/// ch (clustered VARCHAR key) ...      IndexLookUp_7  3.19 KB, ORDER BY b 3.54 KB
 /// ci (clustered (a, b) key) ...       IndexLookUp_7  3.46 KB, ORDER BY c 3.85 KB
 /// p (HASH(a) PARTITIONS 2) ... b = 3  IndexLookUp_7  2.38 KB
 /// ```
 ///
+/// Each table is the first user table, id 129 under Go master's bootstrap;
+/// at the July branch's 117 every DAG is one varint byte shorter, which only
+/// `ch`'s rounding shows (3.18 KB).
+///
 /// An ordinary statement charges the same bytes, so `tidb_mem_quota_query`
-/// cancels it where Go's does (the same Go run: 2440 cancels both lookups,
-/// 2500 only the 2,600-byte one, 2601 neither).
+/// cancels it where Go's does (the same Go run at id 129: 2440 cancels both
+/// lookups, 2500 and 2601 only the 2,601-byte one, 2602 neither).
 #[test]
 fn an_index_lookup_charges_its_tasks_like_go() {
     // Each statement runs on a fresh session, as each Go value was captured
@@ -7868,7 +7872,7 @@ fn an_index_lookup_charges_its_tasks_like_go() {
         ("SELECT * FROM t USE INDEX(b) WHERE b > 1 ORDER BY b LIMIT 2", "IndexLookUp_30", "2.52 KB"),
         ("SELECT * FROM t USE INDEX(b) WHERE b > 1 LIMIT 2", "IndexLookUp_14", "2.42 KB"),
         ("SELECT * FROM u USE INDEX(b) WHERE b > 1 ORDER BY b", "IndexLookUp_14", "3.14 KB"),
-        ("SELECT * FROM ch USE INDEX(b) WHERE b > 1", "IndexLookUp_7", "3.18 KB"),
+        ("SELECT * FROM ch USE INDEX(b) WHERE b > 1", "IndexLookUp_7", "3.19 KB"),
         ("SELECT * FROM ch USE INDEX(b) WHERE b > 1 ORDER BY b", "IndexLookUp_14", "3.54 KB"),
         ("SELECT * FROM ci USE INDEX(c) WHERE c > 1", "IndexLookUp_7", "3.46 KB"),
         ("SELECT * FROM ci USE INDEX(c) WHERE c > 1 ORDER BY c", "IndexLookUp_14", "3.85 KB"),
@@ -7883,7 +7887,7 @@ fn an_index_lookup_charges_its_tasks_like_go() {
     let mut session = fresh("FROM t ");
     session.run("SET GLOBAL tidb_mem_oom_action = 'CANCEL'").unwrap();
     for (quota, point_cancelled, range_cancelled) in
-        [("2440", true, true), ("2500", false, true), ("2599", false, true), ("2601", false, false)]
+        [("2440", true, true), ("2500", false, true), ("2601", false, true), ("2602", false, false)]
     {
         session.run(&format!("SET tidb_mem_quota_query = {quota}")).unwrap();
         for (sql, cancelled) in [

@@ -36,14 +36,6 @@ use tidb_meta::key;
 use tidb_metadef::{BOOTSTRAP_TABLES, DDL_TABLE_VERSION_TABLES};
 use tidb_kv::transaction::BufferMutationOp;
 
-/// Go master's materialized-view tables, which this tree's Go does not create.
-const MATERIALIZED_VIEW_TABLES: [&str; 5] = [
-    "tidb_mview_refresh_info",
-    "tidb_mlog_purge_info",
-    "tidb_mview_refresh_hist",
-    "tidb_mview_refresh_alert",
-    "tidb_mlog_purge_hist",
-];
 
 /// The next-gen plan, which is the layout every test here is about.
 fn plan_mysql_bootstrap(
@@ -127,15 +119,12 @@ fn a_bootstrapped_keyspace_loads_back_as_a_catalog_with_every_mysql_table() {
     let database = catalog
         .schema_by_name("mysql")
         .expect("the bootstrap created the mysql database");
-    // The five materialized-view tables are Go master's, not this tree's.
+    // Go master's next-gen layout holds every `versionedBootstrapSchemas`
+    // table, the next-gen-only ones included.
     let all_tables = DDL_TABLE_VERSION_TABLES
         .iter()
         .flat_map(|version| version.tables)
-        .chain(
-            BOOTSTRAP_TABLES
-                .iter()
-                .filter(|table| !MATERIALIZED_VIEW_TABLES.contains(&table.name)),
-        );
+        .chain(BOOTSTRAP_TABLES.iter());
     // Go bootstrap also creates the MDL view, represented by the catalog owner.
     assert!(database
         .read().deprecated_tables
@@ -302,7 +291,7 @@ fn next_gen_table_infos_are_what_go_stores() {
         assert_eq!(info, expected, "{name}");
         seen += 1;
     }
-    assert_eq!(seen, 62);
+    assert_eq!(seen, 69);
     assert!(go.is_empty(), "never created: {:?}", go.keys());
 }
 

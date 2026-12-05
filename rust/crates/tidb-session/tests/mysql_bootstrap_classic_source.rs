@@ -18,14 +18,14 @@
 //! The fixtures under `tests/data` are read off that server:
 //! `mysql_bootstrap_classic_tableinfos.json` is the `TableInfo` of every
 //! `mysql.*` and `sys.*` table from its `/schema/<db>` status endpoint, and
-//! `mysql_bootstrap_classic_jobs.json` is the envelope of each of the 58 rows
-//! `mysql.tidb_ddl_history` holds after bootstrap. The ids are the ones
-//! `information_schema.tables` (`TIDB_TABLE_ID`) and `ADMIN SHOW DDL JOBS`
-//! report: `mysql` is database 1, `sys` is 2, the 53 `mysql.*` tables are the
-//! even ids 4..=108 and each table's job is the odd id after it, the two
-//! views are 110 and 112, `test` is 114, the resource group job is 116 and the
-//! first user object is 117; `ADMIN SHOW DDL` reports schema version 58, one
-//! per job.
+//! `mysql_bootstrap_classic_jobs.json` is the envelope of each of the 64 rows
+//! `mysql.tidb_ddl_history` holds after bootstrap. Go master 727915525b9
+//! (re-captured 2026-12-05 from a testkit mock store, `meta.ListTables` and
+//! `mysql.tidb_ddl_history`): `mysql` is database 1, `sys` is 2, the 59
+//! `mysql.*` tables are the even ids 4..=120 and each table's job is the odd
+//! id after it, the two views are 122 and 124, `test` is 126, the resource
+//! group job is 128 and the first user object is 129; `ADMIN SHOW DDL`
+//! reports schema version 64, one per job.
 
 use std::collections::BTreeMap;
 
@@ -46,15 +46,6 @@ use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 const GO_TABLE_INFOS: &str = include_str!("data/mysql_bootstrap_classic_tableinfos.json");
 const GO_JOBS: &str = include_str!("data/mysql_bootstrap_classic_jobs.json");
 
-/// The tables of Go master's materialized-view version, which this tree's Go
-/// does not create.
-const MATERIALIZED_VIEW_TABLES: [&str; 5] = [
-    "tidb_mview_refresh_info",
-    "tidb_mlog_purge_info",
-    "tidb_mview_refresh_hist",
-    "tidb_mview_refresh_alert",
-    "tidb_mlog_purge_hist",
-];
 
 fn environment() -> BootstrapEnvironment {
     BootstrapEnvironment {
@@ -149,12 +140,12 @@ fn ids_and_versions_are_the_classic_go_ones() {
     };
     assert_eq!(database("mysql").read().id, 1);
     assert_eq!(database("sys").read().id, 2);
-    assert_eq!(database("test").read().id, 114);
+    assert_eq!(database("test").read().id, 126);
 
     let mysql = database("mysql");
     let created = BOOTSTRAP_TABLES
         .iter()
-        .filter(|table| !MATERIALIZED_VIEW_TABLES.contains(&table.name));
+        .filter(|table| !tidb_metadef::NEXT_GEN_ONLY_BOOTSTRAP_TABLES.contains(&table.name));
     for (position, table) in created.enumerate() {
         let stored = mysql
             .read().deprecated_tables
@@ -172,20 +163,20 @@ fn ids_and_versions_are_the_classic_go_ones() {
             .unwrap_or_else(|| panic!("{db}.{name} was created"))
             .read().id
     };
-    assert_eq!(view("mysql", "tidb_mdl_view"), 110);
-    assert_eq!(view("sys", "schema_unused_indexes"), 112);
+    assert_eq!(view("mysql", "tidb_mdl_view"), 122);
+    assert_eq!(view("sys", "schema_unused_indexes"), 124);
     // The DDL-owned tables keep their reserved ids under both kernels.
     assert_eq!(view("mysql", "tidb_ddl_job"), 281_474_976_710_654);
     assert_eq!(view("mysql", "tidb_ddl_notifier"), 281_474_976_710_648);
 
-    assert_eq!(catalog.schema_meta_version(), 58);
-    assert_eq!(write.schema_version, 58);
-    assert_eq!(int_key(&mut store, key::next_global_id_kv_key()), 116);
-    // The five materialized-view tables are not Go's, in this layout.
+    assert_eq!(catalog.schema_meta_version(), 64);
+    assert_eq!(write.schema_version, 64);
+    assert_eq!(int_key(&mut store, key::next_global_id_kv_key()), 128);
+    // The next-gen-only storage-class table is not created on this kernel.
     assert!(mysql
         .read().deprecated_tables
         .iter_deref()
-        .all(|table| !MATERIALIZED_VIEW_TABLES.contains(&table.read().name.lowercase())));
+        .all(|table| !tidb_metadef::NEXT_GEN_ONLY_BOOTSTRAP_TABLES.contains(&table.read().name.lowercase().as_ref())));
     // `InitDDLTables` leaves no schema version of its own: version 1 is `sys`.
     let first_diff = store
         .get(&key::schema_diff_kv_key(1))
@@ -231,7 +222,7 @@ fn table_infos_are_what_the_classic_go_server_stores() {
         assert_eq!(info, expected, "{name}");
         seen += 1;
     }
-    assert_eq!(seen, 62);
+    assert_eq!(seen, 68);
     assert!(go.is_empty(), "never created: {:?}", go.keys());
 }
 
@@ -298,9 +289,9 @@ fn no_job_state_outlives_the_bootstrap() {
 }
 
 /// The first statement after the bootstrap draws the ids Go's does: a table
-/// 117 and its job 118.
+/// 129 and its job 130.
 #[test]
-fn the_first_user_table_is_117() {
+fn the_first_user_table_is_129() {
     let (mut store, _) = bootstrapped();
     let sql = "create table test.t1(a int primary key, b varchar(10))";
     let context = tidb_sessionctx::StmtContext::default().with_ddl_query(sql);
@@ -340,16 +331,16 @@ fn the_first_user_table_is_117() {
     sessions.append_mutations(&mut mutations).unwrap();
     drop(sessions);
     apply_mutations(&mut store, &mutations);
-    assert_eq!(spec.job.id, 118);
+    assert_eq!(spec.job.id, 130);
     let mut version = 0;
     for tick in 1..=2 {
         let sessions = tidb_session::ddl_session_pool::recorded::RecordedDdlSession::new(
             &mut store, row_ids.clone(),
         ).unwrap();
-        let state = sessions.schema_state(118, true).unwrap();
+        let state = sessions.schema_state(130, true).unwrap();
         let plan = plan_persisted_ddl_job_step(
             &mut store,
-            118,
+            130,
             467_996_279_696_262_000 + tick,
             state,
             &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
@@ -362,11 +353,11 @@ fn the_first_user_table_is_117() {
         apply_mutations(&mut store, &step.write.mutations);
         version = version.max(step.write.schema_version);
     }
-    assert_eq!(version, 59);
+    assert_eq!(version, 65);
     let catalog = load_info_schema(&mut store).unwrap();
     let (database, table) = catalog.table_info_by_name("test", "t1").expect("t1 was created");
     let table = table.read();
-    assert_eq!((database.read().id, table.id), (114, 117));
+    assert_eq!((database.read().id, table.id), (126, 129));
 }
 
 /// A node joining a bootstrapped cluster of either layout finds `mysql.*` by

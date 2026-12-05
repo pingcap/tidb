@@ -1295,6 +1295,11 @@ pub const TIDB_ANALYZE_COLUMN_OPTIONS: &str = "tidb_analyze_column_options";
 /// TiDBAnalyzeDefaultNumBuckets sets the default number of histogram buckets for analyze operations.
 /// Go `TiDBAnalyzeDefaultNumBuckets`.
 pub const TIDB_ANALYZE_DEFAULT_NUM_BUCKETS: &str = "tidb_analyze_default_num_buckets";
+/// Go `TiDBAnalyzeSampledNDVThreshold`: the row count above which ANALYZE
+/// estimates NDV from a sample (0 disables it).
+pub const TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD: &str = "tidb_analyze_sampled_ndv_threshold";
+/// Go `TiDBEnableTxnFile`: whether the file-based transaction feature is on.
+pub const TIDB_ENABLE_TXN_FILE: &str = "tidb_enable_txn_file";
 /// TiDBAnalyzeDefaultNumTopN sets the default number of TopN entries for analyze operations.
 /// Go `TiDBAnalyzeDefaultNumTopN`.
 pub const TIDB_ANALYZE_DEFAULT_NUM_TOP_N: &str = "tidb_analyze_default_num_topn";

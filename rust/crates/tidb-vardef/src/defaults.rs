@@ -541,6 +541,10 @@ pub const DEF_TIDB_ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE: bool = true;
 pub const DEF_TIDB_ANALYZE_COLUMN_OPTIONS: &str = "ALL";
 /// Go `DefTiDBAnalyzeDefaultNumBuckets` (= `256`).
 pub const DEF_TIDB_ANALYZE_DEFAULT_NUM_BUCKETS: i64 = 256;
+/// Go `DefTiDBAnalyzeSampledNDVThreshold`.
+pub const DEF_TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD: i64 = 0;
+/// Go `DefTiDBEnableTxnFile`.
+pub const DEF_TIDB_ENABLE_TXN_FILE: bool = false;
 /// Go `DefTiDBAnalyzeDefaultNumTopN` (= `100`).
 pub const DEF_TIDB_ANALYZE_DEFAULT_NUM_TOP_N: i64 = 100;
 /// Go `DefTiDBMemOOMAction` (= `"CANCEL"`).

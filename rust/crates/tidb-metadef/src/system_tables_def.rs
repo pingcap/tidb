@@ -364,6 +364,7 @@ pub const CREATE_ANALYZE_OPTIONS_TABLE: &str = r#"CREATE TABLE IF NOT EXISTS mys
 		topn BIGINT(64) NOT NULL DEFAULT -1,
 		column_choice enum('DEFAULT','ALL','PREDICATE','LIST') NOT NULL DEFAULT 'DEFAULT',
 		column_ids TEXT(19372),
+		ndv_rate DOUBLE NOT NULL DEFAULT -1,
 		PRIMARY KEY (table_id) CLUSTERED
 	);"#;
 
@@ -503,6 +504,7 @@ pub const CREATE_TI_DBTTLTASK_TABLE: &str = r#"CREATE TABLE IF NOT EXISTS mysql.
 		status_update_time timestamp NULL DEFAULT NULL,
 		state text,
 		created_time timestamp NOT NULL,
+		scan_index_id bigint DEFAULT NULL,
 		primary key(job_id, scan_id),
 		key(created_time));"#;
 
@@ -711,6 +713,9 @@ pub const CREATE_TI_DBRESTORE_REGISTRY_TABLE: &str = r#"CREATE TABLE IF NOT EXIS
 		id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
 		filter_strings TEXT NOT NULL,
 		filter_hash VARCHAR(64) NOT NULL,
+		source_filter_strings MEDIUMTEXT NOT NULL DEFAULT '',
+		route_strings MEDIUMTEXT NOT NULL DEFAULT '',
+		route_hash VARCHAR(64) NOT NULL DEFAULT '',
 		start_ts BIGINT UNSIGNED NOT NULL,
 		restored_ts BIGINT UNSIGNED NOT NULL,
 		upstream_cluster_id BIGINT UNSIGNED,
@@ -719,8 +724,9 @@ pub const CREATE_TI_DBRESTORE_REGISTRY_TABLE: &str = r#"CREATE TABLE IF NOT EXIS
 		cmd TEXT,
 		task_start_time TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP(6),
 		last_heartbeat_time TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP(6),
-		UNIQUE KEY unique_registration_params (
+		UNIQUE KEY unique_registration_params_v2 (
 			filter_hash,
+			route_hash,
 			start_ts,
 			restored_ts,
 			upstream_cluster_id,
@@ -862,6 +868,29 @@ pub const CREATE_TI_DBMVIEW_REFRESH_ALERT_TABLE: &str = r#"CREATE TABLE IF NOT E
 		UPDATE_TIME datetime(6) DEFAULT NULL,
 		PRIMARY KEY(MVIEW_ID))"#;
 
+/// Go `TiDBStorageClassTransitionHistoryTableName`.
+pub const TIDB_STORAGE_CLASS_TRANSITION_HISTORY_TABLE_NAME: &str = "tidb_storage_class_transition_history";
+/// Go `CreateTiDBStorageClassTransitionHistoryTable`: the durable operation
+/// table of the NextGen storage-class transition poller.
+pub const CREATE_TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE: &str = r#"CREATE TABLE IF NOT EXISTS mysql.tidb_storage_class_transition_history (
+		table_schema VARCHAR(64) NOT NULL,
+		table_name VARCHAR(64) NOT NULL,
+		table_id BIGINT NOT NULL,
+		partition_name VARCHAR(64) DEFAULT NULL,
+		partition_id BIGINT DEFAULT NULL,
+		direction VARCHAR(16) NOT NULL,
+		state VARCHAR(16) NOT NULL,
+		total_replicas BIGINT UNSIGNED DEFAULT NULL,
+		completed_replicas BIGINT UNSIGNED DEFAULT NULL,
+		schema_version BIGINT NOT NULL,
+		start_ts BIGINT UNSIGNED NOT NULL,
+		start_time DATETIME(6) NOT NULL,
+		finish_time DATETIME(6) DEFAULT NULL,
+		duration BIGINT UNSIGNED DEFAULT NULL COMMENT 'seconds',
+		physical_targets LONGBLOB NOT NULL COMMENT 'internal physical table and partition targets',
+		PRIMARY KEY (table_id, start_ts, direction),
+		KEY idx_state_table_id (state, table_id),
+		KEY idx_finish_time_table_id (finish_time, table_id))"#;
 /// Go master `TiDBMViewFastRefreshSourceInfoTableName`.
 pub const TIDB_MVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_NAME: &str = "tidb_mview_fast_refresh_source_info";
 

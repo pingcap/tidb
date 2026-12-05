@@ -149,6 +149,10 @@ pub static TABLE_CACHE_LEASE: AtomicI64 = AtomicI64::new(defaults::DEF_TIDB_TABL
 pub static ANALYZE_DEFAULT_NUM_BUCKETS: AtomicU64 =
     AtomicU64::new(defaults::DEF_TIDB_ANALYZE_DEFAULT_NUM_BUCKETS as u64);
 
+/// Go `vardef.AnalyzeSampledNDVThreshold`.
+pub static ANALYZE_SAMPLED_NDV_THRESHOLD: AtomicI64 =
+    AtomicI64::new(defaults::DEF_TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD);
+
 /// Go `vardef.AnalyzeDefaultNumTopN`.
 pub static ANALYZE_DEFAULT_NUM_TOP_N: AtomicU64 =
     AtomicU64::new(defaults::DEF_TIDB_ANALYZE_DEFAULT_NUM_TOP_N as u64);

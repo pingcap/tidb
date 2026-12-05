@@ -62,6 +62,8 @@ pub trait UpgradeStore {
     fn finish_bootstrap(&self, version: i64) -> Result<(), String>;
     /// Go `Storage.GetClusterID`.
     fn get_cluster_id(&self) -> u64;
+    /// Go `meta.NewReader(store.GetSnapshot(ver)).IsLegacyNextGen()`.
+    fn is_legacy_next_gen(&self) -> Result<bool, String>;
 }
 
 /// Go `kv.Storage` over this node's transaction opener.
@@ -151,6 +153,15 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
 
     fn get_cluster_id(&self) -> u64 {
         self.opener.cluster_id()
+    }
+
+    fn is_legacy_next_gen(&self) -> Result<bool, String> {
+        let mut legacy = false;
+        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
+            legacy = mutator.is_legacy_next_gen().map_err(MetaTxnError::from)?;
+            Ok(())
+        })?;
+        Ok(legacy)
     }
 }
 
@@ -538,15 +549,15 @@ mod tests {
         let mut session = Session::new();
         let text = crate::tests_support::row_text;
         let jobs = text(session.run("ADMIN SHOW DDL JOBS 100"));
-        assert_eq!(jobs.len(), 58);
+        assert_eq!(jobs.len(), 64);
         assert_eq!(
             (jobs[0][0].as_str(), jobs[0][3].as_str()),
-            ("116", "alter resource group")
+            ("128", "alter resource group")
         );
-        assert_eq!((jobs[57][0].as_str(), jobs[57][1].as_str()), ("3", "sys"));
+        assert_eq!((jobs[63][0].as_str(), jobs[63][1].as_str()), ("3", "sys"));
         session.run("CREATE TABLE test.layout_t (a INT)").unwrap();
         let newest = text(session.run("ADMIN SHOW DDL JOBS 1"));
-        assert_eq!(newest[0][0], "118");
-        assert_eq!(newest[0][6], "117");
+        assert_eq!(newest[0][0], "130");
+        assert_eq!(newest[0][6], "129");
     }
 }

@@ -8,13 +8,12 @@ A second, function-level list: `python3 -I rust/scripts/go-func-drift.py ../goma
 
 ## Verified gaps
 
-Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `tidb_vars.go` sysvar names `tidb-vardef` lacks (16 on 2026-12-05: `tidb_analyze_sampled_ndv_threshold`, `tidb_dml_max_execution_time` (defined outside vardef), `tidb_enable_shared_lock_upgrade`, `tidb_enable_tikv_short_circuit_expression`, `tidb_enable_txn_file`, `tidb_txn_file_min_mutation_size`, the seven `tidb_exp_embed_*` keys and base, `tidb_opt_enable_skip_scan`, `tidb_storage_class_transition_history_size`, `tidb_ttl_enable_index_scan`) and compares literal defaults (0 of 183 differ); its baseline ratchets both counts.
+Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `tidb_vars.go` sysvar names `tidb-vardef` lacks (14 on 2026-12-05: `tidb_dml_max_execution_time` (defined outside vardef), `tidb_enable_shared_lock_upgrade`, `tidb_enable_tikv_short_circuit_expression`, `tidb_txn_file_min_mutation_size`, the seven `tidb_exp_embed_*` keys and base, `tidb_opt_enable_skip_scan`, `tidb_storage_class_transition_history_size`, `tidb_ttl_enable_index_scan`) and compares literal defaults (0 of 183 differ); its baseline ratchets both counts.
 
 Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/integrationtest`, the two topics Go master dropped copied in; 2026-11-28 at 727915525b9): each row below is a statement that diverges from, or is refused against, Go master's recording.
 
 Unenrolled-topic replay against Go master 727915525b9 (2026-12-05; the 58 clean topics are enrolled, 217 in all). Each row is a verified divergence or refusal:
 - bf712cf67f6 (database-level read-only mode: `ALTER DATABASE ... READ ONLY`, `information_schema.schemata_extensions`, write guards): `ddl/db_read_only`, 151 divergences and 57 refusals.
-- Classic bootstrap omits Go master's materialized-view system tables (`mysql.tidb_mview_refresh_info`, `tidb_mlog_purge_info`, `tidb_mview_refresh_hist`, `tidb_mview_refresh_alert`, `tidb_mlog_purge_hist`, `tidb_mview_fast_refresh_source_info`; `mysql_bootstrap::jobs::MATERIALIZED_VIEW_TABLES` filters them): `executor/mview_refresh`, `executor/infoschema_mv`, `executor/mview_log_dml`, `executor/mview_refresh_entry` refuse ~260 statements.
 - `EXPLAIN ANALYZE FORMAT='RU'` (RUv2) is refused: `executor/ru_write_units`.
 - `explain_generate_column_substitute`: 16 refusals "an index reader output column is absent from its plans", and DELETE over an expression index misses Go's Projection.
 - `generated_columns`: Go keeps a Projection over Point_Get / Batch_Point_Get when the read names a virtual generated column (`SELECT a, c FROM tu WHERE c = 1`).

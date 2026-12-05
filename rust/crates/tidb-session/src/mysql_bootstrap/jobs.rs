@@ -51,18 +51,8 @@ use tidb_ddl::cluster_ddl::{
 };
 use tidb_ddl_jobsubmit::plan_assign_global_ids;
 use tidb_metadef::system::SYSTEM_DATABASE_ID;
-use tidb_metadef::{BOOTSTRAP_TABLES, DDL_TABLE_VERSION_TABLES};
+use tidb_metadef::{BOOTSTRAP_TABLES, DDL_TABLE_VERSION_TABLES, NEXT_GEN_ONLY_BOOTSTRAP_TABLES};
 
-/// The tables Go's `versionedBootstrapSchemas` of this tree does not create:
-/// Go master's materialized-view version, which `BOOTSTRAP_TABLES` also
-/// carries for the next-gen layout.
-pub(super) const MATERIALIZED_VIEW_TABLES: [&str; 5] = [
-    "tidb_mview_refresh_info",
-    "tidb_mlog_purge_info",
-    "tidb_mview_refresh_hist",
-    "tidb_mview_refresh_alert",
-    "tidb_mlog_purge_hist",
-];
 
 /// The writes a planner has made on top of a snapshot, readable through the
 /// snapshot interface, so one job's planners see the previous job's commit.
@@ -574,10 +564,7 @@ fn plan_with_executor<S: MetaSnapshot>(
         // `mysql.global_variables` and most others have a common handle).
         write_database(&mut overlay, tidb_metadef::system::SYS_DATABASE_ID, SYS_DB)?;
         let mut batch = Vec::new();
-        for table in BOOTSTRAP_TABLES
-            .iter()
-            .filter(|table| !MATERIALIZED_VIEW_TABLES.contains(&table.name))
-        {
+        for table in BOOTSTRAP_TABLES.iter() {
             let info = build_bootstrap_table(table, start_ts)?;
             write_table(&mut overlay, database_id, &info)?;
             batch.push(info.id);
@@ -633,9 +620,11 @@ fn plan_with_executor<S: MetaSnapshot>(
             &create_sys,
             None,
         )?;
+        // Go classic `doDDLWorks`: every `versionedBootstrapSchemas` group
+        // but the `nextGenOnly` ones.
         for table in BOOTSTRAP_TABLES
             .iter()
-            .filter(|table| !MATERIALIZED_VIEW_TABLES.contains(&table.name))
+            .filter(|table| !NEXT_GEN_ONLY_BOOTSTRAP_TABLES.contains(&table.name))
         {
             run(
                 &mut overlay,

@@ -301,6 +301,13 @@ fn add_vector_index_simple_like_go() {
 }
 
 /// Go `TestAddColumnarIndexSimple` (`pkg/ddl/index_modify_test.go`).
+///
+/// Go's own race, kept: `PollTiFlashRoutine` (2 s) submits `update tiflash
+/// replica status` once `t`'s mock replica turns available, so a run slow
+/// enough to pass a poll after `set tiflash replica` reads that job as the
+/// last one, or gets 8028 from `DDLExec.toErr` when it lands under a DDL
+/// statement. Under 64 parallel copies with 8 CPU burners most runs fail
+/// that way, before and after the Go-master bootstrap alike.
 #[test]
 fn add_columnar_index_simple_like_go() {
     let mut session = mock_tiflash_session();

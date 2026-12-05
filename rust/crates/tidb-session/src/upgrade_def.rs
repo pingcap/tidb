@@ -52,7 +52,7 @@ pub(crate) const VERSION174: i64 = 174;
 
 /// Go `currentBootstrapVersion`: the largest version in
 /// [`UPGRADE_TO_VER_FUNCTIONS`].
-pub const CURRENT_BOOTSTRAP_VERSION: i64 = 263;
+pub const CURRENT_BOOTSTRAP_VERSION: i64 = 322;
 
 /// Go `versionedUpgradeFunction`: the upgrade function runs when the
 /// bootstrapped version is less than `version`.
@@ -244,13 +244,22 @@ pub(crate) const UPGRADE_TO_VER_FUNCTIONS: &[VersionedUpgradeFunction] = version
     254 => upgrade_to_ver254,
     255 => upgrade_to_ver255,
     256 => upgrade_to_ver256,
-    257 => upgrade_to_ver257,
-    258 => upgrade_to_ver258,
-    259 => upgrade_to_ver259,
-    260 => upgrade_to_ver260,
-    261 => upgrade_to_ver261,
-    262 => upgrade_to_ver262,
-    263 => upgrade_to_ver263,
+    277 => upgrade_to_ver277,
+    278 => upgrade_to_ver278,
+    279 => upgrade_to_ver279,
+    280 => upgrade_to_ver280,
+    281 => upgrade_to_ver281,
+    282 => upgrade_to_ver282,
+    283 => upgrade_to_ver283,
+    284 => upgrade_to_ver284,
+    285 => upgrade_to_ver285,
+    316 => upgrade_to_ver316,
+    317 => upgrade_to_ver317,
+    318 => upgrade_to_ver318,
+    319 => upgrade_to_ver319,
+    320 => upgrade_to_ver320,
+    321 => upgrade_to_ver321,
+    322 => upgrade_to_ver322,
 ];
 
 /// Go `infoschema.ErrColumnExists`.
@@ -1795,23 +1804,19 @@ fn upgrade_to_ver254(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_runaway_watch_done ADD INDEX idx_done_time(done_time) COMMENT 'accelerate the speed when syncing done watch records'", &[err_dup_key_name()])
 }
 
-/// Go `sqlexec.ExecSQL` of `SELECT VARIABLE_VALUE FROM mysql.global_variables
-/// WHERE VARIABLE_NAME=%?;`.
-fn select_global_variable(s: &mut dyn UpgradeSession, name: &str) -> Result<Vec<Vec<Datum>>, String> {
-    crate::bootstrap::execute_internal(
-        s,
-        "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?;",
-        &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"global_variables"),
-            SqlArg::String(name.as_bytes()),
-        ],
-    )
-    .map_err(|error| error.error_string())
+/// The upgrade steps' `sqlexec.ExecSQL(ctx, s, sql, args...)`: the bootstrap
+/// session's `execute_internal` escapes `args` into `sql` and already hands
+/// back the drained rows, so no record set is left to drain here.
+fn exec_sql(s: &mut dyn UpgradeSession, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String> {
+    crate::bootstrap::execute_internal(s, sql, args).map_err(|error| error.error_string())
 }
 
 fn upgrade_to_ver255(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    let rows = select_global_variable(s, vardef::TIDB_ANALYZE_VERSION)?;
+    let rows = exec_sql(
+        s,
+        "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?;",
+        &[SqlArg::String(b"mysql"), SqlArg::String(b"global_variables"), SqlArg::String(vardef::TIDB_ANALYZE_VERSION.as_bytes())],
+    )?;
     // The value should normally never be null, but check defensively to avoid a potential panic.
     let Some(row) = rows.first() else {
         return Ok(());
@@ -1848,13 +1853,17 @@ fn upgrade_to_ver256(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     init_global_variable_if_not_exists(s, vardef::TIDB_PLAN_CACHE_SKIP_STATS_ON_BINDING, SqlArg::String(b"ON"))
 }
 
-fn upgrade_to_ver257(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+fn upgrade_to_ver277(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     // Keep old behavior for upgraded clusters.
     init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_NO_BACKSLASH_ESCAPES_IN_LIKE, SqlArg::String(b"OFF"))
 }
 
-fn upgrade_to_ver258(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    let rows = select_global_variable(s, vardef::TIDB_DIST_SQL_SCAN_CONCURRENCY)?;
+fn upgrade_to_ver278(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+    let rows = exec_sql(
+        s,
+        "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?;",
+        &[SqlArg::String(b"mysql"), SqlArg::String(b"global_variables"), SqlArg::String(vardef::TIDB_DIST_SQL_SCAN_CONCURRENCY.as_bytes())],
+    )?;
     let Some(row) = rows.first() else {
         return Ok(());
     };
@@ -1869,15 +1878,15 @@ fn upgrade_to_ver258(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     )
 }
 
-fn upgrade_to_ver259(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+fn upgrade_to_ver279(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     init_global_variable_if_not_exists(s, vardef::TIDB_IGNORE_INLIST_PLAN_DIGEST, SqlArg::String(b"OFF"))
 }
 
-fn upgrade_to_ver260(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+fn upgrade_to_ver280(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     must_execute(s, metadef::CREATE_TI_DBMASKING_POLICY_TABLE, &[])
 }
 
-fn upgrade_to_ver261(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+fn upgrade_to_ver281(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     // the prior default behavior is "0.8", keep it for compatibility for old clusters.
     init_global_variable_if_not_exists(s, vardef::TIDB_DEFAULT_STR_MATCH_SELECTIVITY, SqlArg::String(b"0.8"))
 }
@@ -1890,7 +1899,7 @@ struct BindingDigestUpdate {
     duplicate: bool,
 }
 
-fn upgrade_to_ver262(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+fn upgrade_to_ver282(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     use tidb_bindinfo::binding::STATUS_DELETED;
     // Refresh persisted binding digests after the #67363 normalization change.
     // Duplicate detection keeps the first row scanned for each target digest
@@ -1902,7 +1911,7 @@ fn upgrade_to_ver262(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 		WHERE source != 'builtin'
 		ORDER BY update_time DESC, create_time DESC, _tidb_rowid DESC",
         )
-        .map_err(|error| format!("upgradeToVer262 error: {}", error.error_string()))?;
+        .map_err(|error| format!("upgradeToVer282 error: {}", error.error_string()))?;
 
     let mut updates: Vec<BindingDigestUpdate> = Vec::new();
     let mut invalid_binding_row_ids: Vec<i64> = Vec::new();
@@ -1998,7 +2007,7 @@ fn upgrade_to_ver262(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     Ok(())
 }
 
-fn upgrade_to_ver263(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+fn upgrade_to_ver283(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     // Fresh clusters materialize these rows during bootstrap, but upgraded clusters can miss them.
     // Backfill only absent rows so @@global reads use defaults while preserving user-set values.
     init_global_variable_if_not_exists(
@@ -2011,4 +2020,134 @@ fn upgrade_to_ver263(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         vardef::TIDB_ANALYZE_DEFAULT_NUM_TOP_N,
         SqlArg::Signed(vardef_defaults::DEF_TIDB_ANALYZE_DEFAULT_NUM_TOP_N),
     )
+}
+
+/// Go `upgradeToVer284`: on the next-gen kernel, `tidb_enable_txn_file`
+/// takes the inverse of a persisted legacy `tidb_disable_txn_file`.
+fn upgrade_to_ver284(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+    if tidb_config_kerneltype::is_classic() {
+        return Ok(());
+    }
+
+    const LEGACY_VARIABLE: &str = "tidb_disable_txn_file";
+    // TODO (Go): delete the legacy variable after rolling upgrade and
+    // downgrade compatibility is no longer required.
+
+    must_execute(s, "BEGIN PESSIMISTIC", &[])?;
+    let result = (|| -> Result<(), String> {
+        let rows = exec_sql(
+            s,
+            "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%? FOR UPDATE;",
+            &[SqlArg::String(b"mysql"), SqlArg::String(b"global_variables"), SqlArg::String(LEGACY_VARIABLE.as_bytes())],
+        )?;
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Read", &mut ());
+        let Some(row) = rows.first() else {
+            return Ok(());
+        };
+
+        let enable = bool_to_on_off(!tidb_vardef::option_values::tidb_opt_on(&get_string(row, 0)));
+        exec_sql(
+            s,
+            "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);",
+            &[
+                SqlArg::String(b"mysql"),
+                SqlArg::String(b"global_variables"),
+                SqlArg::String(vardef::TIDB_ENABLE_TXN_FILE.as_bytes()),
+                SqlArg::String(enable.as_bytes()),
+            ],
+        )?;
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Replace", &mut ());
+        let mut result = Ok(());
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/mockUpgradeToVer284Error", |_| {
+            result = Err("context canceled".to_owned());
+        });
+        result
+    })();
+    match result {
+        Ok(()) => {
+            must_execute(s, "COMMIT", &[])?;
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Commit", &mut ());
+            Ok(())
+        }
+        Err(error) => {
+            must_execute(s, "ROLLBACK", &[])?;
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Rollback", &mut ());
+            Err(format!("upgradeToVer284 error: {error}"))
+        }
+    }
+}
+
+fn upgrade_to_ver285(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_ttl_task ADD COLUMN IF NOT EXISTS scan_index_id bigint DEFAULT NULL", &[])
+}
+
+/// Go `upgradeToVer316`: the `systemTablesOfMaterializedViewNextGenVersion`
+/// tables.
+fn upgrade_to_ver316(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+    for sql in [
+        metadef::CREATE_TI_DBMVIEW_REFRESH_INFO_TABLE,
+        metadef::CREATE_TI_DBMLOG_PURGE_INFO_TABLE,
+        metadef::CREATE_TI_DBMVIEW_REFRESH_HIST_TABLE,
+        metadef::CREATE_TI_DBMVIEW_REFRESH_ALERT_TABLE,
+        metadef::CREATE_TI_DBMLOG_PURGE_HIST_TABLE,
+    ] {
+        do_reentrant_ddl(s, sql, &[])?;
+    }
+    Ok(())
+}
+
+fn upgrade_to_ver317(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+    do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN `Operate_view_priv` ENUM('N','Y') NOT NULL DEFAULT 'N' AFTER `Show_view_priv`", &[err_column_exists()])?;
+    do_reentrant_ddl(s, "ALTER TABLE mysql.db ADD COLUMN `Operate_view_priv` ENUM('N','Y') NOT NULL DEFAULT 'N' AFTER `Show_view_priv`", &[err_column_exists()])?;
+    do_reentrant_ddl(s, "ALTER TABLE mysql.tables_priv MODIFY COLUMN Table_priv SET('Select','Insert','Update','Delete','Create','Drop','Grant','Index','Alter','Create View','Show View','Operate View','Trigger','References')", &[])?;
+    must_execute(s, "UPDATE HIGH_PRIORITY mysql.user SET Operate_view_priv='Y' WHERE Super_priv='Y'", &[])?;
+    // Preserve the old behavior for upgraded clusters that do not have a
+    // persisted value.
+    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN, SqlArg::String(b"OFF"))
+}
+
+fn upgrade_to_ver318(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+    init_global_variable_if_not_exists(
+        s,
+        vardef::TIDB_OPT_RANGE_MAX_COUNT,
+        SqlArg::Signed(vardef_defaults::DEF_TIDB_OPT_RANGE_MAX_COUNT),
+    )
+}
+
+fn upgrade_to_ver319(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+    do_reentrant_ddl(s, "ALTER TABLE mysql.analyze_options ADD COLUMN IF NOT EXISTS ndv_rate DOUBLE NOT NULL DEFAULT -1", &[])?;
+    // Keep sampled NDV off on upgraded clusters: old TiDB cannot read sampled
+    // sketches, so it is turned on only after every node is upgraded.
+    init_global_variable_if_not_exists(s, vardef::TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD, SqlArg::Signed(0))
+}
+
+fn upgrade_to_ver320(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN source_filter_strings MEDIUMTEXT NOT NULL DEFAULT '' AFTER filter_hash", &[err_column_exists()])?;
+    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN route_strings MEDIUMTEXT NOT NULL DEFAULT '' AFTER source_filter_strings", &[err_column_exists()])?;
+    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN route_hash VARCHAR(64) NOT NULL DEFAULT '' AFTER route_strings", &[err_column_exists()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_restore_registry
+		ADD UNIQUE INDEX unique_registration_params_v2 (
+			filter_hash, route_hash, start_ts, restored_ts, upstream_cluster_id, with_sys_table, cmd(256))",
+        &[err_dup_key_name()],
+    )?;
+    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_restore_registry DROP INDEX unique_registration_params", &[err_cant_drop_field_or_key()])
+}
+
+fn upgrade_to_ver321(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+    do_reentrant_ddl(s, metadef::CREATE_TI_DBMVIEW_FAST_REFRESH_SOURCE_INFO_TABLE, &[])
+}
+
+/// Go `upgradeToVer322`: a legacy next-gen keyspace (Classic layout) skips
+/// the reserved-id schema bootstrap, so it gets the storage-class transition
+/// table here.
+fn upgrade_to_ver322(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+    if tidb_config_kerneltype::is_classic() {
+        return Ok(());
+    }
+    if s.get_store().is_legacy_next_gen()? {
+        do_reentrant_ddl(s, metadef::CREATE_TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE, &[])?;
+    }
+    Ok(())
 }

@@ -151,16 +151,20 @@ pub const SYS_DATABASE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 60;
 pub const TI_DBSOFT_DELETE_TABLE_STATUS_TABLE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 61;
 /// Go `TiDBMaskingPolicyTableID`.
 pub const TI_DBMASKING_POLICY_TABLE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 62;
+/// Go `TiDBStorageClassTransitionHistoryTableID`.
+pub const TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 63;
 /// Go `TiDBMViewRefreshInfoTableID`.
-pub const TI_DBMVIEW_REFRESH_INFO_TABLE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 63;
+pub const TI_DBMVIEW_REFRESH_INFO_TABLE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 64;
 /// Go `TiDBMLogPurgeInfoTableID`.
-pub const TI_DBMLOG_PURGE_INFO_TABLE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 64;
+pub const TI_DBMLOG_PURGE_INFO_TABLE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 65;
 /// Go `TiDBMViewRefreshHistTableID`.
-pub const TI_DBMVIEW_REFRESH_HIST_TABLE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 65;
+pub const TI_DBMVIEW_REFRESH_HIST_TABLE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 66;
 /// Go `TiDBMViewRefreshAlertTableID`.
-pub const TI_DBMVIEW_REFRESH_ALERT_TABLE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 66;
+pub const TI_DBMVIEW_REFRESH_ALERT_TABLE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 67;
 /// Go `TiDBMLogPurgeHistTableID`.
-pub const TI_DBMLOG_PURGE_HIST_TABLE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 67;
+pub const TI_DBMLOG_PURGE_HIST_TABLE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 68;
+/// Go `TiDBMViewFastRefreshSourceInfoTableID`.
+pub const TI_DBMVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_ID: i64 = RESERVED_GLOBAL_ID_UPPER_BOUND - 69;
 
 /// Go `IsReservedID`: whether `id` is a reserved global ID.
 pub fn is_reserved_id(id: i64) -> bool {
@@ -180,13 +184,22 @@ mod tests {
         assert!(!is_reserved_id(123));
     }
 
-    /// Go `pkg/meta/metadef/system.go`'s materialized-view table IDs remain
-    /// contiguous and below the masking-policy table in reserved-ID order.
+    /// Go master `pkg/meta/metadef/system.go`'s materialized-view table IDs
+    /// remain contiguous below the storage-class transition table, which
+    /// follows the masking-policy table in reserved-ID order.
     #[test]
     fn materialized_view_ids_follow_masking_policy() {
         assert_eq!(
-            TI_DBMVIEW_REFRESH_INFO_TABLE_ID,
+            TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE_ID,
             TI_DBMASKING_POLICY_TABLE_ID - 1
+        );
+        assert_eq!(
+            TI_DBMVIEW_REFRESH_INFO_TABLE_ID,
+            TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE_ID - 1
+        );
+        assert_eq!(
+            TI_DBMVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_ID,
+            TI_DBMLOG_PURGE_HIST_TABLE_ID - 1
         );
         assert_eq!(
             TI_DBMLOG_PURGE_INFO_TABLE_ID,

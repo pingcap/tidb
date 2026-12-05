@@ -3527,7 +3527,10 @@ fn a_connections_statements_reuse_each_others_chunks_like_go() {
     let values = (1..=100).map(|x| format!("({x}, {x}, {})", x % 5)).collect::<Vec<_>>().join(", ");
     run_write(&mut client, &mut reader, &format!("INSERT INTO t VALUES {values}"));
     for (sql, operator, memory) in [
-        ("SELECT * FROM ch USE INDEX(b) WHERE b > 1", "IndexLookUp_7", "3.18 KB"),
+        // `ch` is the first user table, id 129 under Go master's bootstrap:
+        // its id is one varint byte longer in each `dagPB.Size()` than at
+        // the July branch's 117 (3.18 KB), as a Go run at 129 shows.
+        ("SELECT * FROM ch USE INDEX(b) WHERE b > 1", "IndexLookUp_7", "3.19 KB"),
         ("SELECT * FROM ch USE INDEX(b) WHERE b > 1 ORDER BY b", "IndexLookUp_14", "3.54 KB"),
         ("SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "HashAgg_13", "1012 Bytes"),
         ("SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "HashAgg_13", "1012 Bytes"),

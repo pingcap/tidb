@@ -335,7 +335,7 @@ mod tests {
     /// and cuts one batch per `versionedBootstrapSchemas` group.
     #[test]
     fn bootstrap_on_domain_after_bootstrap_schemas_matches_one_step_publish() {
-        bootstrap_on_domain_matches_one_step_publish(BootstrapLayout::NextGen, 2);
+        bootstrap_on_domain_matches_one_step_publish(BootstrapLayout::NextGen, 5);
     }
 
     fn bootstrap_on_domain_matches_one_step_publish(layout: BootstrapLayout, schema_batches: usize) {

@@ -36,6 +36,7 @@ mod gc;
 mod innodb;
 mod logging;
 mod master_dml;
+mod master_stats;
 mod master_join;
 mod master_optimizer;
 mod memory_limits;
@@ -65,6 +66,7 @@ const SLICES: &[&[SysVarDef]] = &[
     &memory_limits::ENTRIES,
     &mview::ENTRIES,
     &master_dml::ENTRIES,
+    &master_stats::ENTRIES,
     &master_join::ENTRIES,
     &master_optimizer::ENTRIES,
     &mysql_compat_inert::ENTRIES,
@@ -92,6 +94,7 @@ const TOTAL: usize = concurrency::ENTRIES.len()
     + memory_limits::ENTRIES.len()
     + mview::ENTRIES.len()
     + master_dml::ENTRIES.len()
+    + master_stats::ENTRIES.len()
     + master_join::ENTRIES.len()
     + master_optimizer::ENTRIES.len()
     + mysql_compat_inert::ENTRIES.len()
@@ -317,6 +320,7 @@ mod registry_tests {
                 .chain(master_join::ENTRIES.iter())
                 .chain(master_optimizer::ENTRIES.iter())
                 .chain(master_dml::ENTRIES.iter())
+                .chain(master_stats::ENTRIES.iter())
                 .map(|def| def.name.to_owned())
                 .collect();
         assert!(master_mview.is_disjoint(&go), "a materialized view variable reached this branch's Go");
