@@ -240,6 +240,7 @@ pub const TOPICS: &[&str] = &[
     "ddl/primary_key_handle",
     "collation_agg_func",
     "expression/issues",
+    "executor/issues",
 ];
 
 #[cfg(test)]

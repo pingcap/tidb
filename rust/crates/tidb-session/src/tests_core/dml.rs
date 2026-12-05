@@ -1765,3 +1765,23 @@ fn a_join_on_clause_evaluates_uncorrelated_subqueries_like_go() {
     session.run("delete t1 from t1 join t2 on t1.a = (select min(a) from t2)").unwrap();
     assert_eq!(rows(&mut session, "select * from t1 order by 1"), ["2 2"]);
 }
+
+/// Go `innerWorker.constructLookupContent` (`executor/issues`): an outer key
+/// whose conversion to the inner key's type is an invalid datetime
+/// (`ErrWrongValue`, here YEAR -> DATETIME '2000-00-00' -> TIMESTAMP) looks
+/// nothing up instead of failing the join.
+#[test]
+fn index_join_ignores_outer_rows_with_an_invalid_datetime_key_like_go() {
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE t1 (a timestamp NULL DEFAULT NULL, b year(4) DEFAULT NULL, KEY a (a), KEY b (b))")
+        .unwrap();
+    session
+        .run("insert into t1 values('2002-10-03 04:28:53',2000), ('2002-10-03 04:28:53',2002), (NULL, 2002)")
+        .unwrap();
+    let (_, rows) = query_text(
+        &mut session,
+        "select /*+ inl_join (x,y) */ * from t1 x cross join t1 y on x.a=y.b",
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+}

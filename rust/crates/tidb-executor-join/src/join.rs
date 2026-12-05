@@ -1150,7 +1150,7 @@ fn index_task_probes<C: Columns>(
                 continue;
             }
             let row = outer.rows.get_row(ptr);
-            let Some(hash_key) = construct_datum_hash_key(
+            let hash_key = match construct_datum_hash_key(
                 ctx,
                 keys,
                 plan,
@@ -1159,8 +1159,16 @@ fn index_task_probes<C: Columns>(
                 inner_types,
                 &outer_offset,
                 &inner_offset,
-            )?
-            else {
+            ) {
+                // Go: "We ignore rows with invalid datetime."
+                Err(ExecError::Eval(tidb_exprctx::EvalError::Conversion(error)))
+                    if tidb_datatype::types_errors::ERR_WRONG_VALUE.equal(Some(&error)) =>
+                {
+                    None
+                }
+                result => result?,
+            };
+            let Some(hash_key) = hash_key else {
                 encoded.append_null(0);
                 continue;
             };

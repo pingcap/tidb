@@ -926,3 +926,24 @@ fn test_analyze_builds_request() {
     assert_eq!(meta.len(), 1);
     assert_eq!(meta[0][5], "1");
 }
+
+/// Go `TestIssue54969` (`executor/issues`): ANALYZE ... ALL COLUMNS over a
+/// range-partitioned table whose rows span thirty split regions completes.
+#[test]
+fn analyze_all_columns_over_split_partitions_completes_like_go() {
+    let (_stack, _users, mut session) = stack_and_session(54969);
+    rows(&mut session, "create table t (id int auto_increment, c char(120), primary key(id))");
+    rows(&mut session, "insert into t (c) values ('abc'), ('def'), ('ghi'), ('jkl')");
+    for _ in 0..6 {
+        rows(&mut session, "insert into t (c) select (c) from t");
+    }
+    rows(&mut session, "split table t between (0) and (40960) regions 30");
+    rows(&mut session, "analyze table t");
+    rows(&mut session, "create table pt (id int primary key auto_increment, val int) partition by range (id) (PARTITION p1 VALUES LESS THAN (100), PARTITION p2 VALUES LESS THAN (200), PARTITION p3 VALUES LESS THAN (300), PARTITION p4 VALUES LESS THAN (400), PARTITION p5 VALUES LESS THAN (500), PARTITION p6 VALUES LESS THAN (600), PARTITION p7 VALUES LESS THAN (700))");
+    rows(&mut session, "insert into pt (val) values (123),(456),(789),(1112)");
+    for _ in 0..6 {
+        rows(&mut session, "insert into pt (val) select (val) from pt");
+    }
+    rows(&mut session, "split table pt between (0) and (40960) regions 30");
+    rows(&mut session, "analyze table pt all columns");
+}

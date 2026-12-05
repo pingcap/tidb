@@ -966,7 +966,7 @@ impl CopReadTaskRuntime {
         task.response_channel_capacity = logical.task.response_channel_capacity;
         logical
             .paging
-            .replace_ranges_for_region_retry(task.ranges.clone(), failed.paging_size);
+            .replace_ranges_for_region_retry(&task, failed.paging_size);
         logical.task = task;
         let attempt_id =
             self.prepare_attempt(failed.logical_task_index, failed.ranges, failed.paging_size)?;
@@ -1016,7 +1016,7 @@ impl CopReadTaskRuntime {
             let logical = &mut self.tasks[failed.logical_task_index];
             logical
                 .paging
-                .replace_ranges_for_region_retry(first.ranges.clone(), failed.paging_size);
+                .replace_ranges_for_region_retry(&first, failed.paging_size);
             logical.task = first;
         }
 
