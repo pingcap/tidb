@@ -1827,3 +1827,34 @@ fn a_substituted_generated_column_reads_from_its_index_like_go() {
     let (_, rows) = query_text(&mut session, "select a+1 from t order by a+1");
     assert_eq!(rows, [["0"], ["1"], ["1"], ["2"], ["3"], ["6"], ["6"]]);
 }
+
+/// Go e5c382810a7 (`executor/partition/dirty_point_get`): a single-point read
+/// of a dirty partitioned table plans a Point_Get, which reads the
+/// transaction's own writes and supplies the physical partition ID a lock or
+/// union scan needs.
+#[test]
+fn a_dirty_partitioned_point_read_plans_a_point_get_like_go() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_partition_prune_mode = 'dynamic'",
+        "create table p(a int primary key clustered, b int) partition by hash(a) partitions 4",
+        "create table t(a int primary key clustered)",
+        "insert into p values (1, 10), (2, 20)",
+        "insert into t values (2)",
+        "begin pessimistic",
+        "update p set b = 11 where a = 1",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let plan_ops = |session: &mut Session, sql: &str| {
+        let (_, rows) = query_text(session, &format!("explain format = 'brief' {sql}"));
+        rows.iter().map(|row| row[0].trim_start_matches(['└', '├', '─', '│', ' ']).to_owned()).collect::<Vec<_>>()
+    };
+    let sql = "select * from p where a = 1 order by b";
+    assert_eq!(plan_ops(&mut session, sql), ["Sort", "Projection", "Point_Get"]);
+    assert_eq!(query_text(&mut session, sql).1, [["1", "11"]]);
+    let sql = "select /*+ hash_join(p, t) */ p.* from p join t on p.a = t.a where p.a = 2 for update";
+    assert!(plan_ops(&mut session, sql).iter().any(|op| op == "Point_Get"), "{:?}", plan_ops(&mut session, sql));
+    assert_eq!(query_text(&mut session, sql).1, [["2", "20"]]);
+    session.run("rollback").unwrap();
+}

@@ -4085,13 +4085,16 @@ fn find_best_task_4_logical_data_source_paths(
                             .iter()
                             .all(|range| range.low_val.len() == index.read().columns.len())
                 });
-                // Go `isPointGetConvertableSchema`: every column must be public,
-                // and the extra partition-id column a lock or union scan adds
-                // carries no public state, so it forbids the conversion.
-                let convertable_schema = !ds
-                    .columns
-                    .iter()
-                    .any(|column| column.read().id == tidb_model::column::EXTRA_PHYS_TBL_ID);
+                // Go `isPointGetConvertableSchema(ds, len(path.Ranges) == 1)`:
+                // every column must be public. The extra partition-id column
+                // a lock or union scan adds carries no public state; a single
+                // point read supplies it from its key (e5c382810a7), a batch
+                // cannot.
+                let convertable_schema = ranges.len() == 1
+                    || !ds
+                        .columns
+                        .iter()
+                        .any(|column| column.read().id == tidb_model::column::EXTRA_PHYS_TBL_ID);
                 if prop.index_join_prop.is_none()
                     && ctx.enable_point_get_conversion
                     && convertable_schema

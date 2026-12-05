@@ -1050,9 +1050,16 @@ fn dml_explain_and_execution_share_partition_and_lock_plans() {
                 .collect();
             assert_eq!(plain_shape, analyzed_shape, "{mode}: {statement}");
             if !statement.starts_with("INSERT") {
+                // Go master e5c382810a7: the partitioned point read is a
+                // Point_Get, which takes the pessimistic lock itself
+                // (`handle:1, lock`) instead of a SelectLock above it.
+                assert!(!plain.iter().any(|row| row[0].contains("SelectLock")), "{mode}: {statement}: {plain:?}");
                 assert_eq!(
-                    plain.iter().any(|row| row[0].contains("SelectLock")),
-                    mode == "pessimistic"
+                    plain
+                        .iter()
+                        .any(|row| row[0].contains("Point_Get") && row.last().is_some_and(|info| info.ends_with(", lock"))),
+                    mode == "pessimistic",
+                    "{mode}: {statement}: {plain:?}"
                 );
             }
         }
