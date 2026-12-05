@@ -950,6 +950,69 @@ func TestVirtualColumnIndexEstimation(t *testing.T) {
 	require.InDelta(t, 50.0, estRows, 0.01)
 }
 
+func TestExpBackoffHistogramLowerBound(t *testing.T) {
+	// The exponential backoff estimation of an index range treats the index
+	// columns as partly independent. One value of b is concentrated in one value
+	// of a here, so the backoff estimates about half of the rows of the range,
+	// although the index histogram has whole buckets inside the range that
+	// already count more rows than that.
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@global.tidb_enable_auto_analyze='OFF'")
+	tk.MustExec("create table t(a int, b varchar(20), c int, d int as (mod(c, 2)) stored, primary key(a, c), index iabc(a, b, c), index iabd(a, b, d))")
+	// 300 small groups of 100 rows with 50 values of b each.
+	tk.MustExec(`insert into t(a, b, c) select x.a, concat('v', mod(y.a, 50)), y.a
+		from (with recursive x as (select 1 as a union all select a + 1 from x where a < 300) select a from x) as x,
+			(with recursive y as (select 1 as a union all select a + 1 from y where a < 100) select a from y) as y`)
+	// One group of 12000 rows: 4800 rows of 'big', 120 rows of 'mid' and unique values.
+	tk.MustExec(`insert into t(a, b, c) select 999,
+			case when mod(y.a, 5) < 2 then 'big' when mod(y.a, 100) = 2 then 'mid' else concat('u', y.a) end, y.a
+		from (select (x.a - 1) * 100 + y.a as a
+			from (with recursive x as (select 1 as a union all select a + 1 from x where a < 120) select a from x) as x,
+				(with recursive y as (select 1 as a union all select a + 1 from y where a < 100) select a from y) as y) as y`)
+	tk.MustExec("set @@session.tidb_analyze_version=2")
+	tk.MustExec("analyze table t")
+	require.NotEmpty(t, tk.MustQuery("show stats_histograms where db_name = 'test' and table_name = 't' and column_name = 'iabc' and is_index = 1").Rows())
+
+	getIndexScanEstRows := func(sql string) float64 {
+		// The first plan requests the statistics that the second one uses.
+		tk.MustQuery("explain format='brief' " + sql)
+		require.NoError(t, dom.StatsHandle().Storage().LoadNeededHistograms(dom.InfoSchema()))
+		for _, row := range tk.MustQuery("explain format='brief' " + sql).Rows() {
+			if strings.Contains(row[0].(string), "IndexRangeScan") {
+				estRows, err := strconv.ParseFloat(row[1].(string), 64)
+				require.NoError(t, err)
+				return estRows
+			}
+		}
+		t.Fatalf("no IndexRangeScan in plan for %q", sql)
+		return 0
+	}
+
+	// The range of 'big' spans many histogram buckets of the index.
+	tk.MustQuery("select count(*) from t where a = 999 and b = 'big'").Check(testkit.Rows("4800"))
+	estRows := getIndexScanEstRows("select c from t use index(iabc) where a = 999 and b = 'big'")
+	// The exponential backoff alone estimates about 2566 rows.
+	require.Greater(t, estRows, 4000.0)
+	require.LessOrEqual(t, estRows, 4800.0)
+	// In iabd the 4800 rows of 'big' are two values of the index, which its TopN
+	// counts exactly.
+	require.NotEmpty(t, tk.MustQuery("show stats_topn where db_name = 'test' and table_name = 't' and column_name = 'iabd' and is_index = 1").Rows())
+	estRows = getIndexScanEstRows("select d from t use index(iabd) where a = 999 and b = 'big'")
+	require.InDelta(t, 4800.0, estRows, 1)
+	// The range of 'mid' lies inside one bucket, so the histogram gives no lower
+	// bound and the estimate of the exponential backoff is kept.
+	tk.MustQuery("select count(*) from t where a = 999 and b = 'mid'").Check(testkit.Rows("120"))
+	estRows = getIndexScanEstRows("select c from t use index(iabc) where a = 999 and b = 'mid'")
+	require.Greater(t, estRows, 30.0)
+	require.Less(t, estRows, 120.0)
+	// Nor does a small group get more rows than the backoff estimates.
+	tk.MustQuery("select count(*) from t where a = 7 and b = 'v7'").Check(testkit.Rows("2"))
+	estRows = getIndexScanEstRows("select c from t use index(iabc) where a = 7 and b = 'v7'")
+	require.Less(t, estRows, 20.0)
+}
+
 func TestNewIndexWithColumnStats(t *testing.T) {
 	// Test two identical tables where one has no statistics at all, and the other only has column statistics but no index statistics
 	// Test that we supplement index estimation with column stats if there are no index stats available
