@@ -280,6 +280,24 @@ fn test_cluster() -> (String, Arc<MemoryStore>, MemoryPool) {
 /// allows a minute, because the worker retries on one-second ticks.
 const GO_EVENTUALLY: Duration = Duration::from_secs(60);
 
+/// Go `require.Eventually(t, condition, time.Minute, tick)`: the condition is
+/// first checked one tick after the call, then on every tick. The first tick
+/// is load-bearing here: a worker registers its snapshot-ID watch on its own
+/// goroutine, and checking at once can race a manual snapshot past it.
+fn eventually(tick: Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + GO_EVENTUALLY;
+    loop {
+        std::thread::sleep(tick);
+        if condition() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "condition did not become true within {GO_EVENTUALLY:?}"
+        );
+    }
+}
+
 fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -542,10 +560,10 @@ fn test_global_worker() {
     worker.change_sampling_interval("1").unwrap();
     worker.change_snapshot_interval("3600").unwrap();
     worker.set_repository_dest("table").unwrap();
-    wait_until(GO_EVENTUALLY, || {
+    eventually(Duration::from_secs(1), || {
         worker.check_tables_exist(Local::now())
     });
-    wait_until(GO_EVENTUALLY, || {
+    eventually(Duration::from_secs(1), || {
         pool.database
             .lock()
             .unwrap()
@@ -554,7 +572,7 @@ fn test_global_worker() {
             .any(|capture| capture.table == "HIST_MEMORY_USAGE")
     });
     worker.take_snapshot().unwrap();
-    wait_until(GO_EVENTUALLY, || {
+    eventually(Duration::from_secs(1), || {
         pool.database.lock().unwrap().max_snap_id > 0
     });
     worker.stop();
@@ -570,14 +588,15 @@ fn test_admin_workload_repo() {
     worker.change_sampling_interval("600").unwrap();
     worker.change_snapshot_interval("5000").unwrap();
     worker.start().unwrap();
-    wait_until(GO_EVENTUALLY, || {
+    eventually(Duration::from_secs(1), || {
         worker.check_tables_exist(Local::now())
     });
     worker.take_snapshot().unwrap();
-    wait_until(GO_EVENTUALLY, || {
-        let database = pool.database.lock().unwrap();
-        database.max_snap_id == 1 && !database.snapshot_updates.is_empty()
-    });
+    // Go: `select snap_id, count(*) from workload_schema.hist_snapshots group
+    // by snap_id` has a row -- the row `takeSnapshot` itself inserts. The
+    // snapshot goroutine's END_TIME update would also need its watch, which
+    // it registers asynchronously once the tables exist.
+    eventually(Duration::from_secs(1), || pool.database.lock().unwrap().max_snap_id >= 1);
     worker.stop();
     assert_eq!(
         worker.take_snapshot().unwrap_err(),
@@ -715,9 +734,9 @@ fn test_multiple_worker() {
         worker.change_snapshot_interval("3600").unwrap();
     }
     first.start().unwrap();
-    wait_until(GO_EVENTUALLY, || worker_is_owner(&first));
+    eventually(Duration::from_millis(100), || worker_is_owner(&first));
     second.start().unwrap();
-    wait_until(GO_EVENTUALLY, || {
+    eventually(Duration::from_millis(100), || {
         let database = pool.database.lock().unwrap();
         ["worker1", "worker2"].into_iter().all(|worker| {
             database.captures.iter().any(|capture| {
@@ -730,13 +749,13 @@ fn test_multiple_worker() {
     assert!(!worker_is_owner(&second));
 
     first.stop();
-    wait_until(GO_EVENTUALLY, || worker_is_owner(&second));
+    eventually(Duration::from_millis(100), || worker_is_owner(&second));
     first.start().unwrap();
-    wait_until(GO_EVENTUALLY, || {
+    eventually(Duration::from_millis(100), || {
         first.enabled() && !worker_is_owner(&first) && worker_is_owner(&second)
     });
     second.stop();
-    wait_until(GO_EVENTUALLY, || worker_is_owner(&first));
+    eventually(Duration::from_millis(100), || worker_is_owner(&first));
     first.stop();
 }
 
@@ -829,7 +848,7 @@ fn test_owner_random_down() {
             worker
         })
         .collect::<Vec<_>>();
-    wait_until(GO_EVENTUALLY, || {
+    eventually(Duration::from_millis(100), || {
         workers.iter().any(|worker| worker_is_owner(worker))
             && workers[0].check_tables_exist(Local::now())
             && pool.database.lock().unwrap().max_snap_id > 0
@@ -848,13 +867,13 @@ fn test_owner_random_down() {
             2 => old_owner.resign_owner(&Context::background()).unwrap(),
             _ => unreachable!(),
         }
-        wait_until(GO_EVENTUALLY, || {
+        eventually(Duration::from_millis(100), || {
             workers
                 .iter()
                 .enumerate()
                 .any(|(index, worker)| index != old_index && worker_is_owner(worker))
         });
-        wait_until(GO_EVENTUALLY, || {
+        eventually(Duration::from_millis(100), || {
             pool.database.lock().unwrap().max_snap_id > previous_snap_id
         });
         match mode {
@@ -877,7 +896,7 @@ fn test_stopping_and_restarting_worker() {
     worker.change_sampling_interval("1").unwrap();
     worker.change_snapshot_interval("1").unwrap();
     worker.set_repository_dest("table").unwrap();
-    wait_until(GO_EVENTUALLY, || {
+    eventually(Duration::from_secs(1), || {
         let database = pool.database.lock().unwrap();
         !database.captures.is_empty() && database.max_snap_id > 0
     });
@@ -892,7 +911,7 @@ fn test_stopping_and_restarting_worker() {
         assert_eq!((database.captures.len(), database.max_snap_id), stopped);
     }
     worker.start().unwrap();
-    wait_until(GO_EVENTUALLY, || {
+    eventually(Duration::from_secs(1), || {
         let database = pool.database.lock().unwrap();
         database.captures.len() > stopped.0 && database.max_snap_id > stopped.1
     });
