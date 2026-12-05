@@ -121,6 +121,100 @@ func TestParquetWriterFlushesRowGroupByMemoryLimit(t *testing.T) {
 		require.Equal(t, 2, reader.NumRowGroups())
 	})
 
+	t.Run("flush releases payloads across sparse row groups", func(t *testing.T) {
+		var buf bytes.Buffer
+		pw, err := NewWriter(&buf, []*ColumnInfo{
+			{Name: "left", DatabaseTypeName: "TEXT", Nullable: true},
+			{Name: "right", DatabaseTypeName: "TEXT", Nullable: true},
+			{Name: "decimal", DatabaseTypeName: "DECIMAL", Nullable: true, Precision: 38, Scale: 2},
+		})
+		require.NoError(t, err)
+
+		groups := [][][]sql.RawBytes{
+			{
+				{bytes.Repeat([]byte("a"), 64<<10), sql.RawBytes("first"), sql.RawBytes("1.23")},
+				{sql.RawBytes("second"), sql.RawBytes("second"), sql.RawBytes("4.56")},
+				{sql.RawBytes("third"), sql.RawBytes("third"), sql.RawBytes("7.89")},
+			},
+			{{nil, sql.RawBytes("next"), nil}},
+			{{sql.RawBytes("last"), nil, sql.RawBytes("-1.23")}, {nil, nil, nil}},
+		}
+		for _, rows := range groups {
+			for _, row := range rows {
+				require.NoError(t, pw.Write(row))
+			}
+			require.NoError(t, pw.flushRows())
+			require.Zero(t, pw.bufferedRows)
+			require.Zero(t, pw.bufferedMemoryBytes)
+			// Empty slices must not keep payloads alive through their backing
+			// arrays, including tails left by a row group with fewer values.
+			for _, buffer := range pw.buffers {
+				for _, value := range buffer.byteArrayValues[:cap(buffer.byteArrayValues)] {
+					require.True(t, value == nil, "flushed buffer retains %d payload bytes", len(value))
+				}
+				for _, value := range buffer.fixedLenByteArrayValues[:cap(buffer.fixedLenByteArrayValues)] {
+					require.True(t, value == nil, "flushed buffer retains %d payload bytes", len(value))
+				}
+			}
+		}
+		require.NoError(t, pw.Close())
+
+		reader, err := file.NewParquetReader(bytes.NewReader(buf.Bytes()))
+		require.NoError(t, err)
+		defer reader.Close()
+		require.EqualValues(t, 6, reader.NumRows())
+		require.Equal(t, len(groups), reader.NumRowGroups())
+		for groupIndex, rows := range groups {
+			rowGroup := reader.RowGroup(groupIndex)
+			for columnIndex := 0; columnIndex < 2; columnIndex++ {
+				expected := make([]string, 0)
+				levels := make([]int16, len(rows))
+				for rowIndex, row := range rows {
+					if row[columnIndex] != nil {
+						levels[rowIndex] = 1
+						expected = append(expected, string(row[columnIndex]))
+					}
+				}
+				readByteArrayColumn(t, rowGroup, columnIndex, len(rows), expected, levels, len(expected))
+			}
+			chunk, err := rowGroup.Column(2)
+			require.NoError(t, err)
+			values := make([]parquet.FixedLenByteArray, len(rows))
+			levels := make([]int16, len(rows))
+			total, valuesRead, err := chunk.(*file.FixedLenByteArrayColumnChunkReader).ReadBatch(
+				int64(len(rows)), values, levels, nil)
+			require.NoError(t, err)
+			require.EqualValues(t, len(rows), total)
+			expected := make([]parquet.FixedLenByteArray, 0)
+			expectedLevels := make([]int16, len(rows))
+			for rowIndex, row := range rows {
+				if row[2] == nil {
+					continue
+				}
+				expectedLevels[rowIndex] = 1
+				// Expected scaled integers are encoded as 16-byte two's complement.
+				encoded := make([]byte, 16)
+				switch string(row[2]) {
+				case "1.23":
+					encoded[15] = 123
+				case "4.56":
+					encoded[14], encoded[15] = 1, 200
+				case "7.89":
+					encoded[14], encoded[15] = 3, 21
+				case "-1.23":
+					for i := range encoded {
+						encoded[i] = 0xff
+					}
+					encoded[15] = 0x85
+				}
+				expected = append(expected, parquet.FixedLenByteArray(encoded))
+			}
+			require.Equal(t, expectedLevels, levels)
+			require.Equal(t, len(expected), valuesRead)
+			require.Equal(t, expected, values[:valuesRead])
+		}
+	})
+
 	t.Run("accounts byte-array slice header memory", func(t *testing.T) {
 		col := column{columnType: columnType{Physical: parquet.Types.ByteArray}}
 		require.EqualValues(
