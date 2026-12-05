@@ -156,9 +156,10 @@ static STREAM_ID_ALLOC: AtomicI32 = AtomicI32::new(0);
 
 /// Go `tsoStream`.
 pub(crate) struct TsoStream {
-    server_url: String,
+    server_url: Arc<str>,
     /// Go `streamID`: `<serverURL>-<n>`.
-    pub(crate) stream_id: String,
+    pub(crate) stream_id: Arc<str>,
+    ongoing_gauge: prometheus::Gauge,
     outbound: mpsc::UnboundedSender<WireRequest>,
     pending_requests: mpsc::Sender<BatchedRequests>,
     /// The stream's own ctx, distinct from its connection ctx (Go derives one
@@ -179,16 +180,22 @@ impl TsoStream {
         channel: Channel,
         forwarded_host: Option<String>,
     ) -> Arc<Self> {
-        let stream_id = format!(
+        let stream_id: Arc<str> = format!(
             "{}-{}",
             server_url,
             STREAM_ID_ALLOC.fetch_add(1, Ordering::Relaxed) + 1
-        );
+        )
+        .into();
+        let ongoing_gauge = crate::pd::metrics::global_metrics()
+            .ongoing_request_count_gauge
+            .with_label_values(&[stream_id.as_ref()]);
         let (outbound, outbound_rx) = mpsc::unbounded_channel();
         let (pending_requests, pending_rx) = mpsc::channel(MAX_PENDING_REQUESTS_IN_TSO_STREAM);
+        let server_url_arc: Arc<str> = Arc::from(server_url.as_str());
         let stream = Arc::new(Self {
-            server_url: server_url.clone(),
+            server_url: server_url_arc,
             stream_id,
+            ongoing_gauge,
             outbound,
             pending_requests,
             cancel: ctx.child(),
@@ -216,6 +223,10 @@ impl TsoStream {
         &self.server_url
     }
 
+    pub(crate) fn server_url_arc(&self) -> Arc<str> {
+        Arc::clone(&self.server_url)
+    }
+
     /// Go `processRequests`: put the batch in `pendingRequests` and send it,
     /// without waiting for the response. Not concurrency-safe, as in Go. When
     /// the batch cannot be scheduled the callback comes back with the error
@@ -238,7 +249,7 @@ impl TsoStream {
                 self.state.store(prev_state, Ordering::Release);
                 let err = self.get_recv_error();
                 log::info!(
-                    stream = self.stream_id.as_str(),
+                    stream = self.stream_id.as_ref(),
                     error:% = err.as_ref().map_or_else(|| "<nil>".to_owned(), ToString::to_string);
                     "sending to closed tsoStream"
                 );
@@ -251,11 +262,11 @@ impl TsoStream {
                 return Err((err, callback));
             }
             STREAM_STATE_SENDING => {
-                log::error!(stream = self.stream_id.as_str(); "unexpected concurrent sending on tsoStream");
+                log::error!(stream = self.stream_id.as_ref(); "unexpected concurrent sending on tsoStream");
                 panic!("unexpected concurrent sending on tsoStream");
             }
             state => {
-                log::error!(stream = self.stream_id.as_str(), state = state; "unknown tsoStream state");
+                log::error!(stream = self.stream_id.as_ref(), state = state; "unknown tsoStream state");
                 panic!("unknown tsoStream state");
             }
         }
@@ -285,7 +296,7 @@ impl TsoStream {
         }) {
             // The batch is already pending; the receive loop cancels it.
             log::warn!(
-                stream = self.stream_id.as_str(),
+                stream = self.stream_id.as_ref(),
                 error:% = error;
                 "failed to send RPC request through tsoStream"
             );
@@ -298,10 +309,7 @@ impl TsoStream {
                 .observe(batch_start_time.elapsed().as_secs_f64());
         }
         let ongoing = self.ongoing_requests.fetch_add(1, Ordering::AcqRel) + 1;
-        metrics
-            .ongoing_request_count_gauge
-            .with_label_values(&[&self.stream_id])
-            .set(f64::from(ongoing));
+        self.ongoing_gauge.set(f64::from(ongoing));
         Ok(())
     }
 
@@ -498,10 +506,7 @@ async fn recv_loop(
             }
             (request.callback)(result, request.req_keyspace_group_id, None);
             let ongoing = stream.ongoing_requests.fetch_sub(1, Ordering::AcqRel) - 1;
-            metrics
-                .ongoing_request_count_gauge
-                .with_label_values(&[&stream.stream_id])
-                .set(f64::from(ongoing));
+            stream.ongoing_gauge.set(f64::from(ongoing));
         }
     };
 
@@ -526,17 +531,17 @@ async fn recv_loop(
             Ok(_) => break,
             Err(STREAM_STATE_SENDING) => std::hint::spin_loop(),
             Err(STREAM_STATE_CLOSING) => {
-                log::warn!(stream = stream.stream_id.as_str(); "unexpected double closing of tsoStream");
+                log::warn!(stream = stream.stream_id.as_ref(); "unexpected double closing of tsoStream");
                 break;
             }
             Err(state) => {
-                log::error!(stream = stream.stream_id.as_str(), state = state; "unknown tsoStream state");
+                log::error!(stream = stream.stream_id.as_ref(), state = state; "unknown tsoStream state");
                 break;
             }
         }
     }
     log::info!(
-        stream = stream.stream_id.as_str(),
+        stream = stream.stream_id.as_ref(),
         error:% = message;
         "tsoStream.recvLoop ended"
     );
@@ -549,10 +554,7 @@ async fn recv_loop(
         );
     }
     stream.ongoing_requests.store(0, Ordering::Release);
-    metrics
-        .ongoing_request_count_gauge
-        .with_label_values(&[&stream.stream_id])
-        .set(0.0);
+    stream.ongoing_gauge.set(0.0);
 }
 
 const FILTER_CUTOFF_FREQ: f64 = 1.0;

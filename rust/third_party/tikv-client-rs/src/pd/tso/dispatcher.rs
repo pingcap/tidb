@@ -38,26 +38,26 @@ pub(crate) trait TsoServiceProvider: Send + Sync {
 /// Go `tsoInfo`.
 #[derive(Clone, Debug)]
 pub(crate) struct TsoInfo {
-    pub(crate) tso_server: String,
+    pub(crate) tso_server: Arc<str>,
     req_keyspace_group_id: u32,
     resp_keyspace_group_id: u32,
     resp_received_at: SystemTime,
     pub(crate) physical: i64,
     pub(crate) logical: i64,
-    source_stream_id: String,
+    source_stream_id: Arc<str>,
 }
 
 #[cfg(test)]
 impl TsoInfo {
     pub(crate) fn for_test(physical: i64, logical: i64, resp_keyspace_group_id: u32) -> Self {
         Self {
-            tso_server: "test".to_owned(),
+            tso_server: Arc::from("test"),
             req_keyspace_group_id: resp_keyspace_group_id,
             resp_keyspace_group_id,
             resp_received_at: SystemTime::now(),
             physical,
             logical,
-            source_stream_id: "test-1".to_owned(),
+            source_stream_id: Arc::from("test-1"),
         }
     }
 }
@@ -444,20 +444,19 @@ impl TsoDispatcher {
             move |result: TsoRequestResult, req_keyspace_group_id, error| {
                 done.complete();
                 let mut controller = controller;
-                let stream_id = callback_stream.stream_id.clone();
                 if let Some(error) = error {
                     dispatcher.cancel_collected_requests(&mut controller, permit, error);
                     dispatcher.put_batch_controller(controller);
                     return;
                 }
                 let cur_tso_info = TsoInfo {
-                    tso_server: callback_stream.server_url().to_owned(),
+                    tso_server: callback_stream.server_url_arc(),
                     req_keyspace_group_id,
                     resp_keyspace_group_id: result.resp_keyspace_group_id,
                     resp_received_at: SystemTime::now(),
                     physical: result.physical,
                     logical: result.logical,
-                    source_stream_id: stream_id,
+                    source_stream_id: Arc::clone(&callback_stream.stream_id),
                 };
                 // `logical` is the batch's largest; the first is count - 1 below.
                 let first_logical = result.logical - i64::from(result.count) + 1;
@@ -563,16 +562,16 @@ impl TsoDispatcher {
                     keyspace = keyspace_id,
                     "last-ts":% = format!("({}, {})", last.physical, last.logical),
                     "cur-ts":% = format!("({}, {})", cur_tso_info.physical, first_logical),
-                    "last-tso-server" = last.tso_server.as_str(),
-                    "cur-tso-server" = cur_tso_info.tso_server.as_str(),
+                    "last-tso-server" = last.tso_server.as_ref(),
+                    "cur-tso-server" = cur_tso_info.tso_server.as_ref(),
                     "last-keyspace-group-in-request" = last.req_keyspace_group_id,
                     "cur-keyspace-group-in-request" = cur_tso_info.req_keyspace_group_id,
                     "last-keyspace-group-in-response" = last.resp_keyspace_group_id,
                     "cur-keyspace-group-in-response" = cur_tso_info.resp_keyspace_group_id,
                     "last-response-received-at":% = crate::logutil::zap_time(last.resp_received_at),
                     "cur-response-received-at":% = crate::logutil::zap_time(cur_tso_info.resp_received_at),
-                    "last-stream-id" = last.source_stream_id.as_str(),
-                    "cur-stream-id" = cur_tso_info.source_stream_id.as_str();
+                    "last-stream-id" = last.source_stream_id.as_ref(),
+                    "cur-stream-id" = cur_tso_info.source_stream_id.as_ref();
                     "[tso] timestamp fallback"
                 );
                 return Err(Error::StringError(format!(
