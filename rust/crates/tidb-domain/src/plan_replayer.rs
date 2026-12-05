@@ -827,6 +827,7 @@ impl PlanReplayerDumpTaskStatus {
 pub struct PlanReplayerTaskCollectorHandle<E> {
     /// Go `taskMu.tasks`.
     tasks: RwLock<HashSet<PlanReplayerTaskKey>>,
+    has_tasks: std::sync::atomic::AtomicBool,
     /// Go's `sctx`, used only for the two queries. Go also carries a `ctx`,
     /// which is the request context and has no Rust counterpart here.
     pub sctx: E,
@@ -837,6 +838,7 @@ impl<E: SqlExecutor> PlanReplayerTaskCollectorHandle<E> {
     pub fn new(sctx: E) -> Self {
         Self {
             tasks: RwLock::new(HashSet::new()),
+            has_tasks: std::sync::atomic::AtomicBool::new(false),
             sctx,
         }
     }
@@ -867,6 +869,12 @@ impl<E: SqlExecutor> PlanReplayerTaskCollectorHandle<E> {
         Ok(())
     }
 
+    /// Fast atomic check whether any capture task is currently registered.
+    #[must_use]
+    pub fn has_tasks(&self) -> bool {
+        self.has_tasks.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Go `GetTasks` (`plan_replayer.go:277`). Go iterates a map, so the
     /// order is unspecified there; callers only ever count or scan.
     #[must_use]
@@ -883,18 +891,24 @@ impl<E: SqlExecutor> PlanReplayerTaskCollectorHandle<E> {
     /// the lock, then swap it in.
     pub fn setup_tasks(&self, tasks: Vec<PlanReplayerTaskKey>) {
         let new_set: HashSet<PlanReplayerTaskKey> = tasks.into_iter().collect();
+        let non_empty = !new_set.is_empty();
         *self
             .tasks
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = new_set;
+        self.has_tasks
+            .store(non_empty, std::sync::atomic::Ordering::Release);
     }
 
     /// Go `removeTask` (`plan_replayer.go:297`).
     pub fn remove_task(&self, task_key: &PlanReplayerTaskKey) {
-        self.tasks
+        let mut guard = self
+            .tasks
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(task_key);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(task_key);
+        self.has_tasks
+            .store(!guard.is_empty(), std::sync::atomic::Ordering::Release);
     }
 
     /// Go `collectAllPlanReplayerTask` (`plan_replayer.go:303`).

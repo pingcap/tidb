@@ -76,8 +76,10 @@ struct Cancellation {
 
 struct Inner {
     state: Mutex<Cancellation>,
+    canceled: std::sync::atomic::AtomicBool,
     parent: Option<Arc<Inner>>,
     deadline: Option<Instant>,
+    own_deadline: Option<Instant>,
 }
 
 impl Inner {
@@ -107,6 +109,7 @@ impl Inner {
                 return;
             }
             state.err = Some((reason, cause.clone()));
+            self.canceled.store(true, std::sync::atomic::Ordering::Release);
             if let Some(done) = &mut state.done {
                 done.tx.take();
             }
@@ -124,7 +127,48 @@ impl Inner {
         }
     }
 
-    fn done(&self) -> Receiver<()> {
+    fn check_deadline_expired(&self) {
+        if let Some(deadline) = self.deadline {
+            if Instant::now() >= deadline {
+                // Cancel the highest ancestor whose own deadline expired, or self.
+                let mut target: Option<&Inner> = None;
+                let mut cur = Some(self);
+                let now = Instant::now();
+                while let Some(node) = cur {
+                    if let Some(own) = node.own_deadline {
+                        if now >= own {
+                            target = Some(node);
+                        }
+                    }
+                    cur = node.parent.as_deref();
+                }
+                target.unwrap_or(self).cancel(CtxError::DeadlineExceeded, None);
+            }
+        }
+    }
+
+    fn arm_timers(self: &Arc<Self>) {
+        if let Some(parent) = &self.parent {
+            parent.arm_timers();
+        }
+        if let Some(deadline) = self.own_deadline {
+            if deadline <= Instant::now() {
+                self.cancel(CtxError::DeadlineExceeded, None);
+                return;
+            }
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.err.is_none() && state.timer.is_none() {
+                timer::insert(deadline, self);
+                state.timer = Some(deadline);
+            }
+        }
+    }
+
+    fn done(self: &Arc<Self>) -> Receiver<()> {
+        self.arm_timers();
         let mut state = self
             .state
             .lock()
@@ -193,6 +237,7 @@ impl std::future::Future for DoneFuture {
         let Some(inner) = &self.inner else {
             return std::task::Poll::Pending;
         };
+        inner.arm_timers();
         let mut state = inner
             .state
             .lock()
@@ -246,10 +291,13 @@ impl Context {
             requested_deadline.filter(|&deadline| inherited.is_none_or(|p| deadline < p));
         let inner = Arc::new(Inner {
             state: Mutex::new(Cancellation::default()),
+            canceled: std::sync::atomic::AtomicBool::new(false),
             parent: parent.inner.clone(),
             deadline: own_deadline.or(inherited),
+            own_deadline,
         });
         let cancellation = parent.inner.as_ref().and_then(|parent| {
+            parent.check_deadline_expired();
             let mut state = parent
                 .state
                 .lock()
@@ -266,15 +314,6 @@ impl Context {
         } else if let Some(deadline) = own_deadline {
             if deadline <= Instant::now() {
                 inner.cancel(CtxError::DeadlineExceeded, None);
-            } else {
-                let mut state = inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.err.is_none() {
-                    timer::insert(deadline, &inner);
-                    state.timer = Some(deadline);
-                }
             }
         }
         (
@@ -374,9 +413,25 @@ impl Context {
         DoneFuture { inner: self.inner.clone() }
     }
 
+    /// Lock-free check whether this context has already been canceled
+    /// (does not check wall-clock deadlines; use when the caller already knows
+    /// no deadline is attached).
+    #[inline]
+    pub fn is_canceled(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.canceled.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// Go `ctx.Err()`.
     pub fn err(&self) -> Option<CtxError> {
         self.inner.as_ref().and_then(|inner| {
+            if inner.deadline.is_none()
+                && !inner.canceled.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return None;
+            }
+            inner.check_deadline_expired();
             inner
                 .state
                 .lock()
@@ -391,6 +446,7 @@ impl Context {
     /// not.
     pub fn cause(&self) -> Option<Cause> {
         self.inner.as_ref().and_then(|inner| {
+            inner.check_deadline_expired();
             inner
                 .state
                 .lock()
@@ -555,6 +611,9 @@ mod tests {
             let inner = child.inner.as_ref().unwrap();
             let id = inner.id();
             let deadline = inner.deadline.unwrap();
+            // Deadlines are armed lazily only once a waiter observes done().
+            assert!(!timer::contains(deadline, id));
+            let _ = child.done();
             assert!(timer::contains(deadline, id));
             assert!(parent_inner
                 .state

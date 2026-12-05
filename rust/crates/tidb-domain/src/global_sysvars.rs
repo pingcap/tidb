@@ -60,6 +60,10 @@ pub struct GlobalSysvars {
     /// Go `SysVar.GetGlobal` hooks other packages registered, by lowercase
     /// variable name.
     get_global_hooks: GetGlobalHooks,
+    /// Lock-free bitmap of registry indices that have a registered get_global hook.
+    get_global_hook_bits: Arc<[std::sync::atomic::AtomicU64; 16]>,
+    /// Set if a get_global hook was registered for a name outside the static registry.
+    get_global_hook_unknown: Arc<std::sync::atomic::AtomicBool>,
     pd_region_policy: Arc<RwLock<Option<Arc<dyn PdRegionPolicy>>>>,
     /// Go `Domain.sysVarCache`: the global and session views every read and
     /// every new session is answered from. Shared by every clone.
@@ -109,8 +113,49 @@ pub struct GlobalSysvars {
     /// The read-mostly image described on [`ResolvedGlobals`]. Writers swap it
     /// wholesale; readers clone the `Arc` under a read lock.
     resolved: Arc<RwLock<Arc<ResolvedGlobals>>>,
+    /// Lock-free atomic mirror of the hot global flags published by
+    /// `refresh_resolved` so statement hot paths never contend on `resolved`
+    /// or `get_global_hooks`.
+    atomic_settings: Arc<AtomicGlobalSettings>,
     /// Serializes rebuilds of `resolved`; see `refresh_resolved`.
     refresh_lock: Arc<Mutex<()>>,
+}
+
+#[derive(Debug)]
+struct AtomicGlobalSettings {
+    oom_action_is_log: std::sync::atomic::AtomicBool,
+    tmp_storage_on_oom: std::sync::atomic::AtomicBool,
+    check_mb4_value_in_utf8: std::sync::atomic::AtomicBool,
+    enable_check_constraint: std::sync::atomic::AtomicBool,
+    resource_control_enabled: std::sync::atomic::AtomicBool,
+    resource_control_strict_mode: std::sync::atomic::AtomicBool,
+    enable_instance_plan_cache: std::sync::atomic::AtomicBool,
+    enable_noop_variables: std::sync::atomic::AtomicBool,
+    query_log_max_len: std::sync::atomic::AtomicI32,
+}
+
+impl Default for AtomicGlobalSettings {
+    fn default() -> Self {
+        Self {
+            oom_action_is_log: std::sync::atomic::AtomicBool::new(
+                matches!(tidb_vardef::OomAction::default(), tidb_vardef::OomAction::Log),
+            ),
+            tmp_storage_on_oom: std::sync::atomic::AtomicBool::new(true),
+            check_mb4_value_in_utf8: std::sync::atomic::AtomicBool::new(true),
+            enable_check_constraint: std::sync::atomic::AtomicBool::new(false),
+            resource_control_enabled: std::sync::atomic::AtomicBool::new(
+                tidb_vardef::defaults::DEF_TIDB_ENABLE_RESOURCE_CONTROL,
+            ),
+            resource_control_strict_mode: std::sync::atomic::AtomicBool::new(
+                tidb_vardef::defaults::DEF_TIDB_RESOURCE_CONTROL_STRICT_MODE,
+            ),
+            enable_instance_plan_cache: std::sync::atomic::AtomicBool::new(false),
+            enable_noop_variables: std::sync::atomic::AtomicBool::new(
+                tidb_vardef::defaults::DEF_TIDB_ENABLE_NOOP_VARIABLES,
+            ),
+            query_log_max_len: std::sync::atomic::AtomicI32::new(4096),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -254,6 +299,8 @@ impl Default for GlobalSysvars {
         Self {
             set_global_hooks: SetGlobalHooks::default(),
             get_global_hooks: GetGlobalHooks::default(),
+            get_global_hook_bits: Arc::new(std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0))),
+            get_global_hook_unknown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pd_region_policy: Arc::default(),
             cache: Arc::default(),
             restricted_executor: RestrictedExecutor::default(),
@@ -265,6 +312,7 @@ impl Default for GlobalSysvars {
             publishes_runtime_settings: true,
             domain_hooks: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             resolved: Arc::new(RwLock::new(EMPTY_RESOLVED.with(|it| it.clone()))),
+            atomic_settings: Arc::new(AtomicGlobalSettings::default()),
             refresh_lock: Arc::default(),
         }
     }
@@ -346,6 +394,45 @@ impl tidb_variable::GlobalVarAccessor for GlobalSysvars {
     fn resource_control_strict_mode(&self) -> bool {
         GlobalSysvars::resource_control_strict_mode(self)
     }
+
+    fn enable_instance_plan_cache(&self) -> bool {
+        self.atomic_settings
+            .enable_instance_plan_cache
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn enable_slow_log(&self) -> bool {
+        if self.publishes_runtime_settings {
+            return tidb_config::config_tree::config::with_global_config(|cfg| {
+                cfg.instance.enable_slow_log.load()
+            });
+        }
+        self.global_bool_value(tidb_vardef::tidb_vars::TIDB_ENABLE_SLOW_LOG, true)
+    }
+
+    fn slow_log_threshold(&self) -> i64 {
+        if self.publishes_runtime_settings {
+            return tidb_config::config_tree::config::with_global_config(|cfg| {
+                cfg.instance.slow_threshold as i64
+            });
+        }
+        self.get(tidb_vardef::tidb_vars::TIDB_SLOW_LOG_THRESHOLD)
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(300)
+    }
+
+    fn query_log_max_len(&self) -> i32 {
+        self.atomic_settings
+            .query_log_max_len
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn enable_noop_variables(&self) -> bool {
+        self.atomic_settings
+            .enable_noop_variables
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 impl tidb_variable::GlobalSysvarAccessor for GlobalSysvars {
@@ -402,16 +489,50 @@ impl GlobalSysvars {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(name.to_ascii_lowercase(), hook);
+        match tidb_variable::sysvar::sys_var_index_lookup(name) {
+            Some(index) if (index >> 6) < self.get_global_hook_bits.len() => {
+                self.get_global_hook_bits[index >> 6]
+                    .fetch_or(1u64 << (index & 63), std::sync::atomic::Ordering::Release);
+            }
+            _ => {
+                self.get_global_hook_unknown
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    fn run_get_global_hook_at(&self, index: usize, name: &str) -> Option<String> {
+        let word = index >> 6;
+        if word < self.get_global_hook_bits.len()
+            && (self.get_global_hook_bits[word].load(std::sync::atomic::Ordering::Acquire)
+                & (1u64 << (index & 63)))
+                == 0
+            && !self
+                .get_global_hook_unknown
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        self.run_get_global_hook(name)
     }
 
     fn run_get_global_hook(&self, name: &str) -> Option<String> {
-        let hook = self
+        let hooks = self
             .get_global_hooks
             .0
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&name.to_ascii_lowercase())
-            .cloned();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if hooks.is_empty() {
+            return None;
+        }
+        let hook = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = name.to_ascii_lowercase();
+            hooks.get(lower.as_str()).cloned()
+        } else {
+            hooks.get(name).cloned()
+        };
+        drop(hooks);
         hook.map(|hook| hook())
     }
 
@@ -733,6 +854,49 @@ impl GlobalSysvars {
         let check_constraint = effective(tidb_vardef::tidb_vars::TIDB_ENABLE_CHECK_CONSTRAINT);
         let enable_check_constraint =
             check_constraint.eq_ignore_ascii_case("on") || check_constraint == "1";
+        let rc_enabled = effective(tidb_vardef::tidb_vars::TIDB_ENABLE_RESOURCE_CONTROL);
+        let resource_control_enabled =
+            rc_enabled.eq_ignore_ascii_case("on") || rc_enabled == "1";
+        let rc_strict = effective(tidb_vardef::tidb_vars::TIDB_RESOURCE_CONTROL_STRICT_MODE);
+        let resource_control_strict_mode =
+            rc_strict.eq_ignore_ascii_case("on") || rc_strict == "1";
+        let inst_pc = effective("tidb_enable_instance_plan_cache");
+        let enable_instance_plan_cache =
+            inst_pc.eq_ignore_ascii_case("on") || inst_pc == "1";
+        let noop_vars = effective(tidb_vardef::tidb_vars::TIDB_ENABLE_NOOP_VARIABLES);
+        let enable_noop_variables =
+            noop_vars.eq_ignore_ascii_case("on") || noop_vars == "1";
+        let query_log_max_len = effective(tidb_vardef::tidb_vars::TIDB_QUERY_LOG_MAX_LEN)
+            .parse::<i64>()
+            .map_or(4096, |v| i32::try_from(v).unwrap_or(i32::MAX));
+        let ord = std::sync::atomic::Ordering::Release;
+        self.atomic_settings
+            .oom_action_is_log
+            .store(matches!(oom_action, tidb_vardef::OomAction::Log), ord);
+        self.atomic_settings
+            .tmp_storage_on_oom
+            .store(tmp_storage_on_oom, ord);
+        self.atomic_settings
+            .check_mb4_value_in_utf8
+            .store(check_mb4_value_in_utf8, ord);
+        self.atomic_settings
+            .enable_check_constraint
+            .store(enable_check_constraint, ord);
+        self.atomic_settings
+            .resource_control_enabled
+            .store(resource_control_enabled, ord);
+        self.atomic_settings
+            .resource_control_strict_mode
+            .store(resource_control_strict_mode, ord);
+        self.atomic_settings
+            .enable_instance_plan_cache
+            .store(enable_instance_plan_cache, ord);
+        self.atomic_settings
+            .enable_noop_variables
+            .store(enable_noop_variables, ord);
+        self.atomic_settings
+            .query_log_max_len
+            .store(query_log_max_len, ord);
         *self
             .resolved
             .write()
@@ -751,51 +915,45 @@ impl GlobalSysvars {
     /// It is parsed when a GLOBAL mutation publishes the resolved image, not
     /// when each statement starts.
     pub fn statement_memory_policy(&self) -> (tidb_vardef::OomAction, bool) {
-        let snapshot = Arc::clone(
-            &*self
-                .resolved
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        (snapshot.oom_action, snapshot.tmp_storage_on_oom)
+        let ord = std::sync::atomic::Ordering::Acquire;
+        let action = if self.atomic_settings.oom_action_is_log.load(ord) {
+            tidb_vardef::OomAction::Log
+        } else {
+            tidb_vardef::OomAction::Cancel
+        };
+        (action, self.atomic_settings.tmp_storage_on_oom.load(ord))
     }
 
     /// Go's process-wide typed `vardef.CheckMb4ValueInUTF8` atomic, parsed
     /// when a GLOBAL mutation publishes the resolved image rather than by
     /// every statement context.
     pub fn check_mb4_value_in_utf8(&self) -> bool {
-        self.resolved
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.atomic_settings
             .check_mb4_value_in_utf8
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Go's process-wide typed `vardef.EnableCheckConstraint` atomic, parsed
     /// once per GLOBAL publication.
     pub fn enable_check_constraint(&self) -> bool {
-        self.resolved
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.atomic_settings
             .enable_check_constraint
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Reads the current GLOBAL resource-control enable value for statement
-    /// admission. The table is authoritative for this registry (and for a
-    /// cluster scratch image); the process atomic is published alongside it
-    /// for Go-compatible callbacks.
+    /// admission.
     pub fn resource_control_enabled(&self) -> bool {
-        self.global_bool_value(
-            tidb_vardef::tidb_vars::TIDB_ENABLE_RESOURCE_CONTROL,
-            tidb_vardef::defaults::DEF_TIDB_ENABLE_RESOURCE_CONTROL,
-        )
+        self.atomic_settings
+            .resource_control_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Reads the current GLOBAL resource-control strict-mode value.
     pub fn resource_control_strict_mode(&self) -> bool {
-        self.global_bool_value(
-            tidb_vardef::tidb_vars::TIDB_RESOURCE_CONTROL_STRICT_MODE,
-            tidb_vardef::defaults::DEF_TIDB_RESOURCE_CONTROL_STRICT_MODE,
-        )
+        self.atomic_settings
+            .resource_control_strict_mode
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Reads one variable by its registry position, skipping the name probe
@@ -804,7 +962,7 @@ impl GlobalSysvars {
     /// [`Self::get`].
     pub fn get_by_registry_index(&self, index: usize) -> Result<String, VarError> {
         let def = tidb_variable::sysvar::sys_var_at(index);
-        if let Some(value) = self.run_get_global_hook(def.name) {
+        if let Some(value) = self.run_get_global_hook_at(index, def.name) {
             return Ok(value);
         }
         if let Some(value) = self.instance_plan_cache_limit_getter(def) {

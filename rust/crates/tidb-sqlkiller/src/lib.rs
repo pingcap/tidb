@@ -300,6 +300,14 @@ impl SqlKiller {
         &self,
         f: Box<dyn Fn() -> bool + Send + Sync>,
     ) -> ConnectionAliveRegistration {
+        self.set_is_connection_alive_arc(Arc::from(f))
+    }
+
+    /// Installs a pre-allocated shared liveness probe without per-statement boxing.
+    pub fn set_is_connection_alive_arc(
+        &self,
+        callback: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> ConnectionAliveRegistration {
         let registration = self
             .next_alive_registration
             .fetch_add(1, SeqCst)
@@ -307,7 +315,7 @@ impl SqlKiller {
         let mut probe = lock_unpoison(&self.is_connection_alive);
         *probe = Some(AliveProbe {
             registration,
-            callback: Arc::from(f),
+            callback,
         });
         self.has_alive_probe.store(true, SeqCst);
         ConnectionAliveRegistration(registration)

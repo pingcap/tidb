@@ -49,6 +49,7 @@ mod vars_typed;
 
 pub use error::VarError;
 pub use global_accessor::{GlobalVarAccessor, MockGlobalAccessor};
+pub use sysvar::StaticSysVarIndex;
 pub use vars::{MdlRelatedTableRecorder, SessionVars, TlsConnectionState};
 
 pub mod global_accessor;

@@ -457,10 +457,57 @@ fn initial_global_config() -> Config {
     config
 }
 
+static GLOBAL_CONFIG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    static TLS_GLOBAL_CONFIG: std::cell::RefCell<(u64, Option<Arc<Config>>)> =
+        const { std::cell::RefCell::new((0, None)) };
+}
+
+/// Borrow the thread-local published [`Config`] snapshot without cloning or
+/// dropping the shared global `Arc<Config>` refcount.
+pub fn with_global_config<R>(f: impl FnOnce(&Config) -> R) -> R {
+    let gen = GLOBAL_CONFIG_GEN.load(Ordering::Acquire);
+    TLS_GLOBAL_CONFIG.with(|cell| {
+        if let Ok(borrow) = cell.try_borrow() {
+            if borrow.0 == gen {
+                if let Some(cfg) = borrow.1.as_deref() {
+                    return f(cfg);
+                }
+            }
+        }
+        let (fresh_gen, fresh) = {
+            let guard = global_config().read().expect("global config lock poisoned");
+            (GLOBAL_CONFIG_GEN.load(Ordering::Acquire), Arc::clone(&guard))
+        };
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            *borrow = (fresh_gen, Some(Arc::clone(&fresh)));
+        }
+        f(fresh.as_ref())
+    })
+}
+
 /// Go `GetGlobalConfig`: retain the published configuration without copying
 /// its contents. Readers release the publication lock before using the snapshot.
 pub fn get_global_config() -> Arc<Config> {
-    Arc::clone(&global_config().read().expect("global config lock poisoned"))
+    let gen = GLOBAL_CONFIG_GEN.load(Ordering::Acquire);
+    TLS_GLOBAL_CONFIG.with(|cell| {
+        if let Ok(borrow) = cell.try_borrow() {
+            if borrow.0 == gen {
+                if let Some(cfg) = borrow.1.as_ref() {
+                    return Arc::clone(cfg);
+                }
+            }
+        }
+        let (fresh_gen, fresh) = {
+            let guard = global_config().read().expect("global config lock poisoned");
+            (GLOBAL_CONFIG_GEN.load(Ordering::Acquire), Arc::clone(&guard))
+        };
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            *borrow = (fresh_gen, Some(Arc::clone(&fresh)));
+        }
+        fresh
+    })
 }
 
 /// Go `GetErrorMessageExtensions`.
@@ -478,6 +525,7 @@ pub fn store_global_config(config: impl Into<Arc<Config>>) {
         .write()
         .expect("global config lock poisoned");
     *global = config;
+    GLOBAL_CONFIG_GEN.fetch_add(1, Ordering::Release);
     super::errmsg::replace_prepared_extensions(&extensions);
     tikvcfg::store_global_config(tikv_config);
 }
@@ -507,6 +555,7 @@ pub fn update_global(update: impl FnOnce(&mut Config)) {
         .expect("ignore-invalid preparation cannot fail");
     let tikv_config = config.get_tikv_config();
     *global = Arc::new(config);
+    GLOBAL_CONFIG_GEN.fetch_add(1, Ordering::Release);
     super::errmsg::replace_prepared_extensions(&extensions);
     tikvcfg::store_global_config(tikv_config);
 }
@@ -545,11 +594,7 @@ pub fn get_max_allowed_packet() -> u64 {
 
 /// Go `GetGlobalKeyspaceName`.
 pub fn get_global_keyspace_name() -> String {
-    global_config()
-        .read()
-        .expect("global config lock poisoned")
-        .keyspace_name
-        .clone()
+    get_global_config().keyspace_name.clone()
 }
 
 // Go `hasRootPrivilege`. The effective uid, not the real uid, is the
@@ -942,7 +987,7 @@ impl Config {
 mod tests {
     use super::*;
 
-    static GLOBAL_CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static GLOBAL_CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn skip_grant_table_validation_has_both_effective_uid_outcomes() {
@@ -1819,5 +1864,26 @@ mod update_concurrency_tests {
                 Some(&index.to_string())
             );
         }
+    }
+
+    #[test]
+    fn tls_cached_global_config_observes_cross_thread_store_and_update() {
+        let _guard = super::tests::GLOBAL_CONFIG_TEST_LOCK.lock().unwrap();
+        let restore = restore_func();
+        // Prime thread-local cache on current thread.
+        let initial = get_global_config();
+        let flipped_async = !initial.performance.enable_async_batch_get;
+        std::thread::spawn(move || {
+            update_global(|cfg| {
+                cfg.performance.enable_async_batch_get = flipped_async;
+                cfg.labels.insert("tls-vis-test".into(), "v1".into());
+            });
+        })
+        .join()
+        .unwrap();
+        assert_eq!(get_global_config().labels.get("tls-vis-test").map(String::as_str), Some("v1"));
+        assert_eq!(crate::tikvcfg::async_batch_get_enabled(), flipped_async);
+        restore();
+        assert_eq!(get_global_config().labels.get("tls-vis-test"), None);
     }
 }

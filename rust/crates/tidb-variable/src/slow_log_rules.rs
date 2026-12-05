@@ -566,18 +566,32 @@ fn match_condition(field: &str, threshold: &Threshold, values: &SlowLogRuleValue
 /// Go `vardef.GlobalSlowLogRules`: the global rules the last
 /// `tidb_slow_log_rules` `SetGlobal` stored, as their encoded `RawRules`.
 static GLOBAL_SLOW_LOG_RULES: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+static GLOBAL_SLOW_LOG_RULES_NONEMPTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Go `tidb_slow_log_rules`' `SetGlobal`: `ParseGlobalSlowLogRules` then
 /// `vardef.GlobalSlowLogRules.Store`.
 pub fn set_global_slow_log_rules(raw: &str) -> Result<(), String> {
     let encoded = global_rules(raw)?;
+    let nonempty = !encoded.is_empty();
     *GLOBAL_SLOW_LOG_RULES.write().unwrap_or_else(std::sync::PoisonError::into_inner) = encoded;
+    GLOBAL_SLOW_LOG_RULES_NONEMPTY.store(nonempty, std::sync::atomic::Ordering::Release);
     Ok(())
+}
+
+/// Fast lock-free check for whether any global slow-log rules are installed.
+#[inline]
+#[must_use]
+pub fn has_global_slow_log_rules() -> bool {
+    GLOBAL_SLOW_LOG_RULES_NONEMPTY.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Go `vardef.GlobalSlowLogRules.Load().RawRules`.
 #[must_use]
 pub fn global_slow_log_rules() -> String {
+    if !has_global_slow_log_rules() {
+        return String::new();
+    }
     GLOBAL_SLOW_LOG_RULES.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 

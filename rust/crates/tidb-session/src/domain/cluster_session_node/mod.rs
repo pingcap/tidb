@@ -1172,7 +1172,7 @@ impl<'s> ClusterServerSession<'s> {
                 let _commit_txn = CommitTxnRegions::begin(self.node.txn.explicit().is_some());
                 // Go `finishStmt`: a COMMIT's commit failure is annotated
                 // with the statement before it.
-                let previous = self.session.vars().prev_stmt_text.clone().unwrap_or_default();
+                let previous = self.session.vars().prev_stmt_text.as_deref().unwrap_or_default().to_owned();
                 self.commit_explicit()
                     .map_err(|error| error.annotate(&format!("previous statement: {previous}")))?;
             }

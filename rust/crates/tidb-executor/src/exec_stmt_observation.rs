@@ -691,7 +691,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     /// `COMMIT` prints as `Prev_stmt` (`FormatSQL(GetTextToLog(false))`).
     fn update_prev_stmt(&mut self, observation: &StatementObservation) {
         let text = self.text_to_log(observation, false);
-        self.session_vars_mut().prev_stmt_text = Some(text);
+        self.session_vars_mut().prev_stmt_text.set_ready(Some(text));
     }
 
     /// Go `ExecStmt.recordLastQueryInfo`: after a `SHOW` (but not `SHOW

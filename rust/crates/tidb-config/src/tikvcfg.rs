@@ -474,37 +474,63 @@ impl Default for Config {
     }
 }
 
-fn global_config() -> &'static RwLock<Config> {
-    static GLOBAL_CONFIG: OnceLock<RwLock<Config>> = OnceLock::new();
-    GLOBAL_CONFIG.get_or_init(|| RwLock::new(Config::default()))
+static TIKV_CONFIG_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn global_config() -> &'static RwLock<std::sync::Arc<Config>> {
+    static GLOBAL_CONFIG: OnceLock<RwLock<std::sync::Arc<Config>>> = OnceLock::new();
+    GLOBAL_CONFIG.get_or_init(|| RwLock::new(std::sync::Arc::new(Config::default())))
+}
+
+thread_local! {
+    static TLS_TIKV_CONFIG: std::cell::RefCell<(u64, std::sync::Arc<Config>)> =
+        std::cell::RefCell::new((0, std::sync::Arc::new(Config::default())));
+}
+
+/// Read the TiKV global config via a thread-local cached `Arc` without cloning `Config`.
+pub fn with_global_config<R>(f: impl FnOnce(&Config) -> R) -> R {
+    let current_gen = TIKV_CONFIG_GEN.load(std::sync::atomic::Ordering::Acquire);
+    TLS_TIKV_CONFIG.with(|cell| {
+        let mut cached = cell.borrow_mut();
+        if cached.0 != current_gen {
+            let guard = global_config()
+                .read()
+                .expect("TiKV global config lock poisoned");
+            let fresh_gen = TIKV_CONFIG_GEN.load(std::sync::atomic::Ordering::Acquire);
+            cached.1 = std::sync::Arc::clone(&guard);
+            cached.0 = fresh_gen;
+        }
+        f(&cached.1)
+    })
 }
 
 /// Go client config `GetGlobalConfig`.
 pub fn get_global_config() -> Config {
-    global_config()
-        .read()
-        .expect("TiKV global config lock poisoned")
-        .clone()
+    with_global_config(Config::clone)
 }
+
+static ENABLE_ASYNC_BATCH_GET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Read Go client config `EnableAsyncBatchGet` without copying the configuration.
 pub fn async_batch_get_enabled() -> bool {
-    global_config()
-        .read()
-        .expect("TiKV global config lock poisoned")
-        .enable_async_batch_get
+    ENABLE_ASYNC_BATCH_GET.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Go client config `StoreGlobalConfig`.
 pub fn store_global_config(config: Config) {
-    *global_config()
+    let async_batch_get = config.enable_async_batch_get;
+    let mut guard = global_config()
         .write()
-        .expect("TiKV global config lock poisoned") = config;
+        .expect("TiKV global config lock poisoned");
+    *guard = std::sync::Arc::new(config);
+    ENABLE_ASYNC_BATCH_GET.store(async_batch_get, std::sync::atomic::Ordering::Release);
+    TIKV_CONFIG_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// Go client config `GetTxnScopeFromConfig` (without its test failpoint).
 pub fn get_txn_scope_from_config() -> String {
-    txn_scope_or_global(&get_global_config().txn_scope)
+    with_global_config(|cfg| txn_scope_or_global(&cfg.txn_scope))
 }
 
 /// Extracts the effective txn scope (Go `GetTxnScopeFromConfig`, without the

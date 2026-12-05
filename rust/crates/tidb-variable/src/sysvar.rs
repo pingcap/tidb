@@ -992,15 +992,49 @@ impl StaticSysVarIndex {
 /// The registry's names are unique (the sortedness test rejects duplicates),
 /// so a hash table keyed by the entry's own name answers exactly what the old
 /// binary search answered -- just without the per-probe comparisons.
-fn sys_var_index() -> &'static std::collections::HashMap<&'static str, usize> {
-    static INDEX: std::sync::OnceLock<std::collections::HashMap<&'static str, usize>> =
-        std::sync::OnceLock::new();
+#[derive(Default)]
+struct SysVarFnvHasher(u64);
+
+impl std::hash::Hasher for SysVarFnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf29ce484222325 } else { self.0 };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+}
+
+#[derive(Default)]
+struct SysVarBuildHasher;
+
+impl std::hash::BuildHasher for SysVarBuildHasher {
+    type Hasher = SysVarFnvHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        SysVarFnvHasher(0xcbf29ce484222325)
+    }
+}
+
+fn sys_var_index() -> &'static std::collections::HashMap<&'static str, usize, SysVarBuildHasher> {
+    static INDEX: std::sync::OnceLock<
+        std::collections::HashMap<&'static str, usize, SysVarBuildHasher>,
+    > = std::sync::OnceLock::new();
     INDEX.get_or_init(|| {
-        SYS_VARS
-            .iter()
-            .enumerate()
-            .map(|(index, definition)| (definition.name, index))
-            .collect()
+        let mut map = std::collections::HashMap::with_capacity_and_hasher(
+            SYS_VARS.len() * 2,
+            SysVarBuildHasher,
+        );
+        for (index, definition) in SYS_VARS.iter().enumerate() {
+            map.insert(definition.name, index);
+        }
+        map
     })
 }
 

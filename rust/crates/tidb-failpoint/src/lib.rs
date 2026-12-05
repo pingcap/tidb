@@ -82,10 +82,28 @@ fn go_quoted_string(value: &str) -> Option<String> {
     String::from_utf8(tidb_go_strconv::unquote(value.as_bytes()).ok()?).ok()
 }
 
+static ACTIVE_FAILPOINTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn refresh_active_failpoints() {
+    ACTIVE_FAILPOINTS.store(fail::list().len(), std::sync::atomic::Ordering::Release);
+}
+
+/// Returns `true` when at least one failpoint is currently active.
+#[inline]
+#[must_use]
+pub fn has_active_failpoints() -> bool {
+    cfg!(feature = "failpoints")
+        && ACTIVE_FAILPOINTS.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
 /// Go `failpoint.Eval(name)`: the value when the failpoint fires.
 #[inline]
 pub fn eval(name: &str) -> Option<Value> {
-    if cfg!(feature = "failpoints") {
+    if cfg!(feature = "failpoints")
+        && ACTIVE_FAILPOINTS.load(std::sync::atomic::Ordering::Acquire) != 0
+    {
         fail::eval(name, Value)
     } else {
         None
@@ -109,7 +127,11 @@ pub fn enable(name: &str, terms: &str) -> Result<(), String> {
         cfg!(feature = "failpoints"),
         "failpoint {name} is enabled in a build without tidb-failpoint/failpoints"
     );
-    fail::cfg(name, &go_panic_terms(terms))
+    let res = fail::cfg(name, &go_panic_terms(terms));
+    if res.is_ok() {
+        refresh_active_failpoints();
+    }
+    res
 }
 
 /// Go failpoint `actPanic`: `panic(fmt.Sprintf("failpoint panic: %v", val))`
@@ -176,7 +198,11 @@ pub fn enable_call(
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(name.to_owned(), std::sync::Arc::new(f));
-    fail::cfg(name, "return")
+    let res = fail::cfg(name, "return");
+    if res.is_ok() {
+        refresh_active_failpoints();
+    }
+    res
 }
 
 /// Go `testfailpoint.EnableCall(t, name, fn)`: the failpoint is disabled
@@ -240,6 +266,7 @@ pub fn list() -> Vec<(String, String)> {
 pub fn disable(name: &str) {
     CALLS.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(name);
     fail::remove(name);
+    refresh_active_failpoints();
 }
 
 /// Go `testfailpoint.Enable(t, name, terms)`: the failpoint is disabled when

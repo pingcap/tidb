@@ -251,21 +251,239 @@ enum TxnIsolationLevelOneShotState {
     Use,
 }
 
+#[derive(Clone, Debug)]
+enum LastTxnInfoValue {
+    Ready(String),
+    Started(u64),
+    Committed {
+        txn_scope: std::borrow::Cow<'static, str>,
+        start_ts: u64,
+        commit_ts: u64,
+        txn_commit_mode: &'static str,
+        async_commit_fallback: bool,
+        one_pc_fallback: bool,
+        err_msg: Option<String>,
+        pipelined: bool,
+        flush_wait_ms: i64,
+    },
+}
+
+impl Default for LastTxnInfoValue {
+    fn default() -> Self {
+        Self::Ready(String::new())
+    }
+}
+
 /// Go `SessionVars.LastTxnInfo`: one string the session and its
 /// transaction's `kv.CommitHook` closure both reach.
 #[derive(Clone, Debug, Default)]
-pub struct LastTxnInfo(std::sync::Arc<std::sync::Mutex<String>>);
+pub struct LastTxnInfo(std::sync::Arc<std::sync::Mutex<LastTxnInfoValue>>);
 
 impl LastTxnInfo {
     /// The current value.
     #[must_use]
     pub fn get(&self) -> String {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        match &*self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            LastTxnInfoValue::Ready(s) => s.clone(),
+            LastTxnInfoValue::Started(start_ts) => format!(
+                r#"{{"txn_scope":"global","start_ts":{start_ts},"commit_ts":0,"txn_commit_mode":"","async_commit_fallback":false,"one_pc_fallback":false,"pipelined":false,"flush_wait_ms":0}}"#
+            ),
+            LastTxnInfoValue::Committed {
+                txn_scope,
+                start_ts,
+                commit_ts,
+                txn_commit_mode,
+                async_commit_fallback,
+                one_pc_fallback,
+                err_msg,
+                pipelined,
+                flush_wait_ms,
+            } => {
+                if err_msg.as_deref().is_none_or(str::is_empty)
+                    && !txn_scope.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\')
+                    && !txn_commit_mode.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\')
+                {
+                    use std::fmt::Write as _;
+                    let mut out = String::with_capacity(192);
+                    let _ = write!(
+                        out,
+                        r#"{{"txn_scope":"{}","start_ts":{},"commit_ts":{},"txn_commit_mode":"{}","async_commit_fallback":{},"one_pc_fallback":{},"pipelined":{},"flush_wait_ms":{}}}"#,
+                        txn_scope,
+                        start_ts,
+                        commit_ts,
+                        txn_commit_mode,
+                        async_commit_fallback,
+                        one_pc_fallback,
+                        pipelined,
+                        flush_wait_ms,
+                    );
+                    out
+                } else {
+                    use std::fmt::Write as _;
+                    let scope_json = serde_json::to_string(txn_scope.as_ref())
+                        .expect("LastTxnInfo txn_scope marshals");
+                    let mode_json = serde_json::to_string(*txn_commit_mode)
+                        .expect("LastTxnInfo txn_commit_mode marshals");
+                    let mut out = String::with_capacity(224);
+                    let _ = write!(
+                        out,
+                        r#"{{"txn_scope":{},"start_ts":{},"commit_ts":{},"txn_commit_mode":{},"async_commit_fallback":{},"one_pc_fallback":{}"#,
+                        scope_json,
+                        start_ts,
+                        commit_ts,
+                        mode_json,
+                        async_commit_fallback,
+                        one_pc_fallback,
+                    );
+                    if let Some(err) = err_msg.as_deref().filter(|s| !s.is_empty()) {
+                        let err_json =
+                            serde_json::to_string(err).expect("LastTxnInfo error marshals");
+                        let _ = write!(out, r#","error":{}"#, err_json);
+                    }
+                    let _ = write!(
+                        out,
+                        r#","pipelined":{},"flush_wait_ms":{}}}"#,
+                        pipelined, flush_wait_ms,
+                    );
+                    out
+                }
+            }
+        }
     }
 
     /// `sessVars.LastTxnInfo = info`.
     pub fn set(&self, info: String) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = info;
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            LastTxnInfoValue::Ready(info);
+    }
+
+    /// Lazily records `setLastTxnInfoBeforeTxnEnd` without eager JSON allocation.
+    pub fn set_started(&self, start_ts: u64) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            LastTxnInfoValue::Started(start_ts);
+    }
+
+    /// Lazily records a committed transaction's `TxnInfo` without eager JSON formatting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_committed(
+        &self,
+        txn_scope: std::borrow::Cow<'static, str>,
+        start_ts: u64,
+        commit_ts: u64,
+        txn_commit_mode: &'static str,
+        async_commit_fallback: bool,
+        one_pc_fallback: bool,
+        err_msg: Option<String>,
+        pipelined: bool,
+        flush_wait_ms: i64,
+    ) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            LastTxnInfoValue::Committed {
+                txn_scope,
+                start_ts,
+                commit_ts,
+                txn_commit_mode,
+                async_commit_fallback,
+                one_pc_fallback,
+                err_msg,
+                pipelined,
+                flush_wait_ms,
+            };
+    }
+}
+
+/// Lazy representation of Go `SessionVars.PrevStmt` (`fmt.Stringer`),
+/// avoiding per-statement SQL + parameter formatting unless actually read
+/// (by slow log or error reporting).
+#[derive(Debug, Default)]
+pub struct PrevStmtText {
+    present: bool,
+    text: String,
+    redact_mode: String,
+    params: Option<std::sync::Arc<[tidb_datatype::Datum]>>,
+    render: Option<fn(&str, &str, Option<&[tidb_datatype::Datum]>) -> String>,
+    rendered: std::sync::OnceLock<String>,
+}
+
+impl Clone for PrevStmtText {
+    fn clone(&self) -> Self {
+        let rendered = std::sync::OnceLock::new();
+        if let Some(val) = self.rendered.get() {
+            let _ = rendered.set(val.clone());
+        }
+        Self {
+            present: self.present,
+            text: self.text.clone(),
+            redact_mode: self.redact_mode.clone(),
+            params: self.params.clone(),
+            render: self.render,
+            rendered,
+        }
+    }
+}
+
+impl PrevStmtText {
+    /// Stores an already-formatted previous statement text (or clears it).
+    pub fn set_ready(&mut self, value: Option<String>) {
+        self.rendered = std::sync::OnceLock::new();
+        self.params = None;
+        self.render = None;
+        self.redact_mode.clear();
+        match value {
+            Some(s) => {
+                self.text = s;
+                self.present = true;
+            }
+            None => {
+                self.text.clear();
+                self.present = false;
+            }
+        }
+    }
+
+    /// Stores an already-formatted previous statement text, reusing the internal buffer in place.
+    pub fn set_ready_str(&mut self, text: &str) {
+        self.rendered = std::sync::OnceLock::new();
+        self.params = None;
+        self.render = None;
+        self.redact_mode.clear();
+        self.text.clear();
+        self.text.push_str(text);
+        self.present = true;
+    }
+
+    /// Stores raw inputs for lazy rendering, reusing internal `String` buffers in place.
+    pub fn set_lazy(
+        &mut self,
+        text: &str,
+        redact_mode: &str,
+        params: Option<std::sync::Arc<[tidb_datatype::Datum]>>,
+        render: fn(&str, &str, Option<&[tidb_datatype::Datum]>) -> String,
+    ) {
+        self.present = true;
+        self.text.clear();
+        self.text.push_str(text);
+        self.redact_mode.clear();
+        self.redact_mode.push_str(redact_mode);
+        self.params = params;
+        self.render = Some(render);
+        self.rendered = std::sync::OnceLock::new();
+    }
+
+    /// Returns the rendered previous statement text, formatting lazily on first read.
+    #[must_use]
+    pub fn as_deref(&self) -> Option<&str> {
+        if !self.present {
+            return None;
+        }
+        if let Some(render) = self.render {
+            let rendered = self
+                .rendered
+                .get_or_init(|| render(&self.text, &self.redact_mode, self.params.as_deref()));
+            Some(rendered.as_str())
+        } else {
+            Some(self.text.as_str())
+        }
     }
 }
 
@@ -518,7 +736,7 @@ pub struct SessionVars {
     /// Go `SessionVars.PrevStmt`: the previous statement's loggable text
     /// (`GetTextToLog(false)`), which a slow `COMMIT` prints as `Prev_stmt`.
     /// (Go `SessionVars.PrevStmt`.)
-    pub prev_stmt_text: Option<String>,
+    pub prev_stmt_text: PrevStmtText,
     /// Go `SessionVars.FoundInPlanCache`: whether the statement RUNNING now
     /// found its plan in the cache. Reset for every statement.
     /// (Go `SessionVars.FoundInPlanCache`.)
@@ -890,7 +1108,7 @@ impl Default for SessionVars {
             prev_row_count: 0,
             last_found_rows: 0,
             current_db_changed: false,
-            prev_stmt_text: None,
+            prev_stmt_text: PrevStmtText::default(),
             found_in_plan_cache: false,
             prev_found_in_plan_cache: false,
             pre_use_chunk_alloc: tidb_vardef::defaults::DEF_TIDB_USE_ALLOC,
@@ -1149,7 +1367,9 @@ impl SessionVars {
         if *state == pending && !value.is_empty() {
             return value.clone();
         }
-        self.get_system("transaction_isolation").unwrap_or_default()
+        static IDX: crate::sysvar::StaticSysVarIndex =
+            crate::sysvar::StaticSysVarIndex::new("transaction_isolation");
+        self.system_value_at(IDX.get()).map(Cow::into_owned).unwrap_or_default()
     }
 
     /// The `SET TRANSACTION ISOLATION LEVEL` level Go `IsIsolation` adopts
@@ -1545,8 +1765,11 @@ impl SessionVars {
         let charset_connection = self.system_value_at(CONNECTION.get()).unwrap_or_default();
         tidb_parser::ParserConfig {
             enable_window_function: self.enable_window_function,
-            enable_strict_double_type_check: self
-                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_STRICT_DOUBLE_TYPE_CHECK)
+            enable_strict_double_type_check: {
+                static IDX: crate::sysvar::StaticSysVarIndex =
+                    crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ENABLE_STRICT_DOUBLE_TYPE_CHECK);
+                self.system_value_at(IDX.get())
+            }
                 .map_or(
                     tidb_vardef::defaults::DEF_ENABLE_STRICT_DOUBLE_TYPE_CHECK,
                     |value| value.eq_ignore_ascii_case("ON") || value == "1",
@@ -1561,10 +1784,19 @@ impl SessionVars {
     /// what a parser the server makes for itself -- a stored view body's,
     /// `BuildDataSourceFromView` -- reads with.
     pub fn build_parser_switches(&self) -> tidb_parser::ParserConfig {
-        let config = self.build_parser_config();
+        static STRICT_DOUBLE: crate::sysvar::StaticSysVarIndex =
+            crate::sysvar::StaticSysVarIndex::new(
+                tidb_vardef::tidb_vars::TIDB_ENABLE_STRICT_DOUBLE_TYPE_CHECK,
+            );
+        let enable_strict_double_type_check = self
+            .system_value_at(STRICT_DOUBLE.get())
+            .map_or(
+                tidb_vardef::defaults::DEF_ENABLE_STRICT_DOUBLE_TYPE_CHECK,
+                |value| value.eq_ignore_ascii_case("ON") || value == "1",
+            );
         tidb_parser::ParserConfig {
-            enable_window_function: config.enable_window_function,
-            enable_strict_double_type_check: config.enable_strict_double_type_check,
+            enable_window_function: self.enable_window_function,
+            enable_strict_double_type_check,
             ..tidb_parser::ParserConfig::default()
         }
     }
@@ -1606,9 +1838,12 @@ impl SessionVars {
     pub fn use_low_resolution_tso(&self) -> bool {
         !self.restricted_sql
             && self.connection_id.is_some_and(|id| id > 0)
-            && self
-                .get_system(tidb_vardef::tidb_vars::TIDB_LOW_RESOLUTION_TSO)
-                .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
+            && {
+                static IDX: crate::sysvar::StaticSysVarIndex =
+                    crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_LOW_RESOLUTION_TSO);
+                self.system_value_at(IDX.get())
+                    .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
+            }
     }
 
     #[must_use]
@@ -1620,7 +1855,9 @@ impl SessionVars {
     /// the table rather than cached: only a failed autocommit commit asks.
     #[must_use]
     pub fn batch_insert(&self) -> bool {
-        self.get_system(tidb_vardef::tidb_vars::TIDB_BATCH_INSERT)
+        static IDX: crate::sysvar::StaticSysVarIndex =
+            crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_BATCH_INSERT);
+        self.system_value_at(IDX.get())
             .map(|value| value.eq_ignore_ascii_case("ON") || value == "1")
             .unwrap_or(tidb_vardef::defaults::DEF_BATCH_INSERT)
     }
@@ -1630,7 +1867,9 @@ impl SessionVars {
     /// rather than cached: only a cursor-mode `COM_STMT_EXECUTE` asks.
     #[must_use]
     pub fn enable_lazy_cursor_fetch(&self) -> bool {
-        self.get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_LAZY_CURSOR_FETCH)
+        static IDX: crate::sysvar::StaticSysVarIndex =
+            crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ENABLE_LAZY_CURSOR_FETCH);
+        self.system_value_at(IDX.get())
             .map(|value| value.eq_ignore_ascii_case("ON") || value == "1")
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_ENABLE_LAZY_CURSOR_FETCH)
     }
@@ -1737,6 +1976,16 @@ impl SessionVars {
         }
     }
 
+    /// Reads a boolean system variable by pre-resolved registry index without hashing its name.
+    pub fn system_bool_at(&self, index: usize, default: bool) -> bool {
+        match self.system_value_at(index) {
+            Ok(value) => ["ON", "1", "TRUE", "YES"]
+                .iter()
+                .any(|on| value.eq_ignore_ascii_case(on)),
+            Err(_) => default,
+        }
+    }
+
     /// [`Self::system_value`] for a caller that already holds the variable's
     /// registry index (see [`crate::sysvar::StaticSysVarIndex`]), which skips
     /// only the name-to-index hash probe. Every other step, and the error a
@@ -1817,11 +2066,31 @@ impl SessionVars {
     /// `tidb_enable_noop_variables` switch.
     #[must_use]
     pub fn enable_noop_variables(&self) -> bool {
-        self.get_global(tidb_vardef::tidb_vars::TIDB_ENABLE_NOOP_VARIABLES)
-            .map_or(
-                tidb_vardef::defaults::DEF_TIDB_ENABLE_NOOP_VARIABLES,
-                |value| value.eq_ignore_ascii_case("ON"),
-            )
+        self.globals().enable_noop_variables()
+    }
+
+    /// Go's typed `tidb_enable_instance_plan_cache` global switch.
+    #[must_use]
+    pub fn enable_instance_plan_cache(&self) -> bool {
+        self.globals().enable_instance_plan_cache()
+    }
+
+    /// Go's typed `tidb_enable_slow_log` instance switch.
+    #[must_use]
+    pub fn enable_slow_log(&self) -> bool {
+        self.globals().enable_slow_log()
+    }
+
+    /// Go's typed `tidb_slow_log_threshold` instance setting (milliseconds).
+    #[must_use]
+    pub fn slow_log_threshold(&self) -> i64 {
+        self.globals().slow_log_threshold()
+    }
+
+    /// Go's typed `vardef.QueryLogMaxLen` (`tidb_query_log_max_len`).
+    #[must_use]
+    pub fn query_log_max_len(&self) -> i32 {
+        self.globals().query_log_max_len()
     }
 
     pub fn get_system(&self, name: &str) -> Result<String, VarError> {
@@ -2006,6 +2275,14 @@ impl SessionVars {
     /// GLOBAL publication.
     pub fn check_mb4_value_in_utf8(&self) -> bool {
         self.globals().check_mb4_value_in_utf8()
+    }
+
+    /// Go `tidb_enable_collect_execution_info` instance switch.
+    #[must_use]
+    pub fn enable_collect_execution_info(&self) -> bool {
+        tidb_config::config_tree::config::with_global_config(|cfg| {
+            cfg.instance.enable_collect_execution_info.load()
+        })
     }
 
     /// Go's process-wide `vardef.EnableCheckConstraint` switch, typed once per
@@ -2947,5 +3224,47 @@ mod global_initial_value_tests {
             assert_eq!(initial("tidb_enable_1pc"), expected, "{store}");
         }
         restore();
+    }
+}
+
+#[cfg(test)]
+mod last_txn_info_lazy_tests {
+    use super::LastTxnInfo;
+    use std::borrow::Cow;
+
+    #[test]
+    fn test_last_txn_info_lazy_committed_json_parity() {
+        let info = LastTxnInfo::default();
+        info.set_committed(
+            Cow::Borrowed("global"),
+            100,
+            105,
+            "1pc",
+            false,
+            false,
+            None,
+            false,
+            0,
+        );
+        assert_eq!(
+            info.get(),
+            r#"{"txn_scope":"global","start_ts":100,"commit_ts":105,"txn_commit_mode":"1pc","async_commit_fallback":false,"one_pc_fallback":false,"pipelined":false,"flush_wait_ms":0}"#
+        );
+
+        info.set_committed(
+            Cow::Owned(r#"dc"1\a"#.to_owned()),
+            200,
+            0,
+            "async_commit",
+            true,
+            false,
+            Some(r#"write "conflict""#.to_owned()),
+            true,
+            12,
+        );
+        assert_eq!(
+            info.get(),
+            r#"{"txn_scope":"dc\"1\\a","start_ts":200,"commit_ts":0,"txn_commit_mode":"async_commit","async_commit_fallback":true,"one_pc_fallback":false,"error":"write \"conflict\"","pipelined":true,"flush_wait_ms":12}"#
+        );
     }
 }
