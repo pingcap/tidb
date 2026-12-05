@@ -868,15 +868,6 @@ func (e *basicCopRuntimeStats) mergeExecSummary(summary *tipb.ExecutorExecutionS
 			maxRemoteStreamMs:         tiflashScanContext.GetMaxRemoteStreamMs(),
 			regionsOfInstance:         regionsOfInstance,
 
-			ngramBloom: ngramBloomScanContext{
-				candidatePacks:    tiflashScanContext.GetNgramCandidatePacks(),
-				coveredPacks:      tiflashScanContext.GetNgramCoveredPacks(),
-				readBytes:         tiflashScanContext.GetNgramReadBytes(),
-				probes:            tiflashScanContext.GetNgramProbes(),
-				skippedPacks:      tiflashScanContext.GetNgramSkippedPacks(),
-				rangeSkips:        tiflashScanContext.GetNgramRangeSkips(),
-				disabledBySetting: tiflashScanContext.GetNgramDisabledBySetting() != 0,
-			},
 			totalVectorIdxLoadFromS3:           tiflashScanContext.GetTotalVectorIdxLoadFromS3(),
 			totalVectorIdxLoadFromDisk:         tiflashScanContext.GetTotalVectorIdxLoadFromDisk(),
 			totalVectorIdxLoadFromCache:        tiflashScanContext.GetTotalVectorIdxLoadFromCache(),
@@ -1060,11 +1051,6 @@ type RuntimeStats interface {
 	Tp() int
 }
 
-type ngramBloomScanContext struct {
-	candidatePacks, coveredPacks, readBytes, probes, skippedPacks, rangeSkips uint64
-	disabledBySetting                                                         bool
-}
-
 // TiFlashScanContext is used to express the table scan information in tiflash
 type TiFlashScanContext struct {
 	dmfileDataScannedRows     uint64
@@ -1097,7 +1083,6 @@ type TiFlashScanContext struct {
 	minRemoteStreamMs         uint64
 	maxRemoteStreamMs         uint64
 	regionsOfInstance         map[string]uint64
-	ngramBloom                ngramBloomScanContext
 
 	totalVectorIdxLoadFromS3           uint64
 	totalVectorIdxLoadFromDisk         uint64
@@ -1143,7 +1128,6 @@ func (context *TiFlashScanContext) Clone() TiFlashScanContext {
 		minRemoteStreamMs:         context.minRemoteStreamMs,
 		maxRemoteStreamMs:         context.maxRemoteStreamMs,
 		regionsOfInstance:         make(map[string]uint64),
-		ngramBloom:                context.ngramBloom,
 
 		totalVectorIdxLoadFromS3:           context.totalVectorIdxLoadFromS3,
 		totalVectorIdxLoadFromDisk:         context.totalVectorIdxLoadFromDisk,
@@ -1163,11 +1147,6 @@ func (context *TiFlashScanContext) Clone() TiFlashScanContext {
 
 func (context *TiFlashScanContext) String() string {
 	var output []string
-	if n := context.ngramBloom; n != (ngramBloomScanContext{}) {
-		output = append(output, fmt.Sprintf(
-			"ngram_bloom:{candidate_packs:%d, covered_packs:%d, read_bytes:%d, probes:%d, skipped_packs:%d, range_skips:%d, disabled_by_setting:%t}",
-			n.candidatePacks, n.coveredPacks, n.readBytes, n.probes, n.skippedPacks, n.rangeSkips, n.disabledBySetting))
-	}
 	if context.totalVectorIdxLoadFromS3+context.totalVectorIdxLoadFromDisk+context.totalVectorIdxLoadFromCache > 0 {
 		var items []string
 		items = append(items, fmt.Sprintf("load:{total:%dms,from_s3:%d,from_disk:%d,from_cache:%d}", context.totalVectorIdxLoadTimeMs, context.totalVectorIdxLoadFromS3, context.totalVectorIdxLoadFromDisk, context.totalVectorIdxLoadFromCache))
@@ -1296,14 +1275,6 @@ func (context *TiFlashScanContext) Merge(other TiFlashScanContext) {
 	context.totalBuildInputStreamMs += other.totalBuildInputStreamMs
 	context.staleReadRegions += other.staleReadRegions
 
-	context.ngramBloom.candidatePacks += other.ngramBloom.candidatePacks
-	context.ngramBloom.coveredPacks += other.ngramBloom.coveredPacks
-	context.ngramBloom.readBytes += other.ngramBloom.readBytes
-	context.ngramBloom.probes += other.ngramBloom.probes
-	context.ngramBloom.skippedPacks += other.ngramBloom.skippedPacks
-	context.ngramBloom.rangeSkips += other.ngramBloom.rangeSkips
-	context.ngramBloom.disabledBySetting = context.ngramBloom.disabledBySetting || other.ngramBloom.disabledBySetting
-
 	context.totalVectorIdxLoadFromS3 += other.totalVectorIdxLoadFromS3
 	context.totalVectorIdxLoadFromDisk += other.totalVectorIdxLoadFromDisk
 	context.totalVectorIdxLoadFromCache += other.totalVectorIdxLoadFromCache
@@ -1337,8 +1308,7 @@ func (context *TiFlashScanContext) Merge(other TiFlashScanContext) {
 
 // Empty check whether TiFlashScanContext is Empty, if scan no pack and skip no pack, we regard it as empty
 func (context *TiFlashScanContext) Empty() bool {
-	res := context.ngramBloom == (ngramBloomScanContext{}) &&
-		context.dmfileDataScannedRows == 0 &&
+	res := context.dmfileDataScannedRows == 0 &&
 		context.dmfileDataSkippedRows == 0 &&
 		context.dmfileMvccScannedRows == 0 &&
 		context.dmfileMvccSkippedRows == 0 &&

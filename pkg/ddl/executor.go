@@ -830,6 +830,27 @@ func (e *executor) DropSchema(ctx sessionctx.Context, stmt *ast.DropDatabaseStmt
 }
 
 func (e *executor) RecoverSchema(ctx sessionctx.Context, recoverSchemaInfo *model.RecoverSchemaInfo) error {
+	// The historical schema can carry a public index back into a mixed cluster.
+	// In a compatible cluster the owner alone needs to enumerate its tables.
+	if err := checkNgramBloomClusterSupport(e.ctx); err != nil {
+		if recoverSchemaInfo.LoadTablesOnExecute {
+			snap := e.store.GetSnapshot(kv.NewVersion(recoverSchemaInfo.SnapshotTS))
+			if readErr := meta.NewReader(snap).IterTables(recoverSchemaInfo.DBInfo.ID, func(tbl *model.TableInfo) error {
+				if hasNgramBloomIndex(tbl) {
+					return err
+				}
+				return nil
+			}); readErr != nil {
+				return readErr
+			}
+		} else {
+			for _, table := range recoverSchemaInfo.RecoverTableInfos {
+				if hasNgramBloomIndex(table.TableInfo) {
+					return err
+				}
+			}
+		}
+	}
 	involvedSchemas := []model.InvolvingSchemaInfo{{
 		Database: recoverSchemaInfo.DBInfo.Name.L,
 		Table:    model.InvolvingAll,
@@ -1115,6 +1136,10 @@ func (e *executor) createTableWithInfoJob(
 	}
 
 	if err := checkTableInfoValidExtra(ctx.GetSessionVars().StmtCtx.ErrCtx(), ctx.GetStore(), dbName, tbInfo); err != nil {
+		return nil, err
+	}
+
+	if err := checkTableNgramBloomClusterSupport(e.ctx, tbInfo); err != nil {
 		return nil, err
 	}
 
@@ -1452,6 +1477,10 @@ func (e *executor) RecoverTable(ctx sessionctx.Context, recoverTableInfo *model.
 	// Check not exist table with same name.
 	if ok := is.TableExists(schema.Name, tbInfo.Name); ok {
 		return infoschema.ErrTableExists.GenWithStackByArgs(tbInfo.Name)
+	}
+
+	if err := checkTableNgramBloomClusterSupport(e.ctx, tbInfo); err != nil {
+		return err
 	}
 
 	// for "flashback table xxx to yyy"
@@ -4923,7 +4952,7 @@ func (e *executor) createMetadataOnlyIndex(ctx sessionctx.Context, action model.
 	if err != nil || indexName.L == "" {
 		return errors.Trace(err)
 	}
-	if _, err = buildMetadataOnlyIndexInfo(action, t.Meta(), indexName, indexPartSpecifications, indexOption, model.StateNone); err != nil {
+	if _, err = buildMetadataOnlyIndexInfo(e.ctx, action, t.Meta(), indexName, indexPartSpecifications, indexOption, model.StateNone); err != nil {
 		return errors.Trace(err)
 	}
 	if indexOption != nil {

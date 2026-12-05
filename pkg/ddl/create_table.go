@@ -74,6 +74,11 @@ func createTable(jobCtx *jobContext, job *model.Job, r autoid.Requirement, args 
 		return tbInfo, err
 	}
 
+	if err = checkTableNgramBloomClusterSupport(jobCtx.stepCtx, tbInfo); err != nil {
+		job.State = model.JobStateCancelled
+		return tbInfo, err
+	}
+
 	metaMut := jobCtx.metaMut
 	err = checkConstraintNamesNotExists(metaMut, schemaID, tbInfo.Constraints)
 	if err != nil {
@@ -614,9 +619,6 @@ func checkNgramBloomIndexesOnCreateTable(tblInfo *model.TableInfo) error {
 		if err := checkNgramBloomGramSize(tblInfo.Indices[:i], col.Offset, index.NgramGramSize); err != nil {
 			return err
 		}
-		if err := checkNgramBloomReplica(tblInfo); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -690,7 +692,7 @@ func checkTableInfoValidExtra(ec errctx.Context, store kv.Storage, dbName pmodel
 	if err := checkVectorIndexIfNeedTiFlashReplica(store, dbName, tbInfo); err != nil {
 		return errors.Trace(err)
 	}
-	// Check the final replica configuration, including one inherited through CREATE TABLE LIKE.
+	// CREATE and restore can retain index definitions before TiFlash replicas are configured.
 	if err := checkNgramBloomIndexesOnCreateTable(tbInfo); err != nil {
 		return err
 	}

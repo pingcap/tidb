@@ -580,35 +580,3 @@ func TestCopRuntimeStats2(t *testing.T) {
 	require.Equal(t, expected, cop.String())
 	require.Equal(t, expected, cop.String())
 }
-
-func TestTiFlashNGramBloomExecutionSummary(t *testing.T) {
-	summary := mockExecutorExecutionSummary(1, 0, 1)
-	scan := &tipb.TiFlashScanContext{}
-	summary.DetailInfo = &tipb.ExecutorExecutionSummary_TiflashScanContext{TiflashScanContext: scan}
-	var stats basicCopRuntimeStats
-	stats.mergeExecSummary(summary)
-	require.True(t, stats.tiflashStats.scanContext.Empty())
-	require.NotContains(t, stats.String(), "ngram_bloom")
-
-	one, two, three, four, five, six := uint64(1), uint64(2), uint64(3), uint64(4), uint64(5), uint64(6)
-	scan.NgramCandidatePacks, scan.NgramCoveredPacks = &six, &five
-	scan.NgramReadBytes, scan.NgramProbes = &four, &three
-	scan.NgramSkippedPacks, scan.NgramRangeSkips = &two, &one
-	wire, err := summary.Marshal()
-	require.NoError(t, err)
-	var received tipb.ExecutorExecutionSummary
-	require.NoError(t, received.Unmarshal(wire))
-	stats.mergeExecSummary(&received)
-	require.Contains(t, stats.String(), "ngram_bloom:{candidate_packs:6, covered_packs:5, read_bytes:4, probes:3, skipped_packs:2, range_skips:1, disabled_by_setting:false}")
-
-	combined := stats.Clone().(*basicCopRuntimeStats)
-	combined.Merge(&stats)
-	var disabled basicCopRuntimeStats
-	summary.DetailInfo = &tipb.ExecutorExecutionSummary_TiflashScanContext{TiflashScanContext: &tipb.TiFlashScanContext{NgramDisabledBySetting: &one}}
-	disabled.mergeExecSummary(summary)
-	require.False(t, disabled.tiflashStats.scanContext.Empty())
-	require.Contains(t, disabled.String(), "disabled_by_setting:true")
-	combined.Merge(&disabled)
-	require.Contains(t, combined.String(), "ngram_bloom:{candidate_packs:12, covered_packs:10, read_bytes:8, probes:6, skipped_packs:4, range_skips:2, disabled_by_setting:true}")
-	require.False(t, stats.tiflashStats.scanContext.ngramBloom.disabledBySetting)
-}

@@ -86,13 +86,14 @@ func (m *MockGlobalServerInfoManager) getServerInfo(id string, serverIDGetter fu
 	// TODO: each mock server can have different config
 	info := &ServerInfo{
 		StaticServerInfo: StaticServerInfo{
-			ID:             id,
-			IP:             cfg.AdvertiseAddress,
-			Port:           m.mockServerPort,
-			StatusPort:     cfg.Status.StatusPort,
-			Lease:          cfg.Lease,
-			StartTimestamp: time.Now().Unix(),
-			ServerIDGetter: serverIDGetter,
+			ID:                 id,
+			IP:                 cfg.AdvertiseAddress,
+			Port:               m.mockServerPort,
+			StatusPort:         cfg.Status.StatusPort,
+			Lease:              cfg.Lease,
+			StartTimestamp:     time.Now().Unix(),
+			ServerIDGetter:     serverIDGetter,
+			SupportsNgramBloom: true,
 		},
 		DynamicServerInfo: DynamicServerInfo{
 			Labels: cfg.Labels,

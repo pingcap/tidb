@@ -453,6 +453,36 @@ func isNgramBloomOption(option *ast.IndexOption) bool {
 	return option != nil && option.Tp == pmodel.IndexTypeNgramBloom
 }
 
+// A legacy planner can read a public NGRAM_BLOOM definition as a TiKV index.
+func checkNgramBloomClusterSupport(ctx context.Context) error {
+	servers, err := infosync.GetAllServerInfo(ctx)
+	if err != nil {
+		return errors.Wrap(err, "checking TiDB support for NGRAM_BLOOM")
+	}
+	if len(servers) == 0 {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("cannot verify NGRAM_BLOOM support without registered TiDB servers")
+	}
+	for id, server := range servers {
+		if server == nil || !server.SupportsNgramBloom {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf("NGRAM_BLOOM requires support on every TiDB server; server %s has not advertised support", id))
+		}
+	}
+	return nil
+}
+
+func hasNgramBloomIndex(tbl *model.TableInfo) bool {
+	return slices.ContainsFunc(tbl.Indices, (*model.IndexInfo).IsNgramBloomIndex)
+}
+
+// Check before submitting a create job (which an old DDL owner could pick up)
+// and again on the owner before publishing the metadata.
+func checkTableNgramBloomClusterSupport(ctx context.Context, tbl *model.TableInfo) error {
+	if hasNgramBloomIndex(tbl) {
+		return checkNgramBloomClusterSupport(ctx)
+	}
+	return nil
+}
+
 func checkNgramBloomReplica(tbl *model.TableInfo) error {
 	if tbl.TiFlashReplica == nil || tbl.TiFlashReplica.Count == 0 {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires a configured TiFlash replica")
@@ -528,11 +558,14 @@ func buildNgramBloomIndexInfo(
 }
 
 func buildMetadataOnlyIndexInfo(
-	action model.ActionType, tbl *model.TableInfo, name pmodel.CIStr,
+	ctx context.Context, action model.ActionType, tbl *model.TableInfo, name pmodel.CIStr,
 	parts []*ast.IndexPartSpecification, option *ast.IndexOption, state model.SchemaState,
 ) (*model.IndexInfo, error) {
 	if action == model.ActionAddNgramBloomIndex {
 		if err := checkNgramBloomReplica(tbl); err != nil {
+			return nil, err
+		}
+		if err := checkNgramBloomClusterSupport(ctx); err != nil {
 			return nil, err
 		}
 		return buildNgramBloomIndexInfo(tbl, name, parts, option, state)
@@ -1108,7 +1141,7 @@ func (*worker) onCreateMetadataOnlyIndex(jobCtx *jobContext, job *model.Job) (ve
 	a := args.IndexArgs[0]
 	indexInfo := tblInfo.FindIndexByName(a.IndexName.L)
 	if indexInfo == nil {
-		indexInfo, err = buildMetadataOnlyIndexInfo(job.Type, tblInfo, a.IndexName, a.IndexPartSpecifications, a.IndexOption, model.StatePublic)
+		indexInfo, err = buildMetadataOnlyIndexInfo(jobCtx.stepCtx, job.Type, tblInfo, a.IndexName, a.IndexPartSpecifications, a.IndexOption, model.StatePublic)
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
