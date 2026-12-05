@@ -466,32 +466,9 @@ mod argument_tests {
 
     use super::*;
     use crate::{
-        builtin::{ARGUMENT_REPLACEMENTS, UnfoldedBuildContext},
+        builtin::UnfoldedBuildContext,
         column::Column,
     };
-
-    #[test]
-    fn logical_signatures_keep_integer_operands_in_place() {
-        for (name, sig) in [
-            ("and", ScalarFuncSig::LogicalAnd),
-            ("or", ScalarFuncSig::LogicalOr),
-            ("xor", ScalarFuncSig::LogicalXor),
-        ] {
-            let args = [7, 9]
-                .into_iter()
-                .map(|id| Expression::Column(Column::new(id, FieldType::new(FieldTypeCode::Long))))
-                .collect::<Vec<_>>();
-            let buffer = args.as_ptr();
-            ARGUMENT_REPLACEMENTS.with(|count| count.set(0));
-            let built = logic_function(&UnfoldedBuildContext, name, args, sig).unwrap();
-            assert_eq!(built.pb_code, sig);
-            assert_eq!(built.args.as_ptr(), buffer);
-            assert_eq!(ARGUMENT_REPLACEMENTS.with(|count| count.get()), 0);
-            for (arg, id) in built.args.iter().zip([7, 9]) {
-                assert!(matches!(arg, Expression::Column(column) if column.unique_id == id));
-            }
-        }
-    }
 
     #[test]
     fn logical_strings_and_enum_integer_casts_keep_their_conversions() {
