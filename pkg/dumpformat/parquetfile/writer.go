@@ -263,11 +263,7 @@ func (pw *Writer) parseAndAppendRow(rawRow []sql.RawBytes) error {
 	}
 
 	for i, rawValue := range rawRow {
-		parsedValue, err := pw.parseColumnValue(i, rawValue)
-		if err != nil {
-			return fmt.Errorf("convert parquet column %s: %w", pw.columns[i].Name, err)
-		}
-		if err := pw.appendParsedColumnValue(i, parsedValue); err != nil {
+		if err := pw.appendRawColumnValue(i, rawValue); err != nil {
 			return fmt.Errorf("convert parquet column %s: %w", pw.columns[i].Name, err)
 		}
 	}

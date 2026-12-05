@@ -33,6 +33,47 @@ const (
 	fixedLenByteArraySliceHeaderBytes = int64(unsafe.Sizeof(parquet.FixedLenByteArray(nil)))
 )
 
+// appendRawColumnValue stores common values without boxing them into any.
+// Logical numeric types retain their timestamp and decimal conversion policies.
+func (pw *Writer) appendRawColumnValue(colIdx int, rawValue sql.RawBytes) error {
+	column := &pw.columns[colIdx]
+	buffer := &pw.buffers[colIdx]
+	switch {
+	case rawValue != nil && column.Physical == parquet.Types.Int64 && column.Logical == nil:
+		value, err := strconv.ParseInt(string(rawValue), 10, 64)
+		if err != nil {
+			return err
+		}
+		buffer.int64Values = append(buffer.int64Values, value)
+		pw.bufferedMemoryBytes += 8
+	case rawValue != nil && column.Physical == parquet.Types.Int32 && column.Logical == nil:
+		value, err := strconv.ParseInt(string(rawValue), 10, 32)
+		if err != nil {
+			return err
+		}
+		buffer.int32Values = append(buffer.int32Values, int32(value))
+		pw.bufferedMemoryBytes += 4
+	case rawValue != nil && column.Physical == parquet.Types.Double && column.Logical == nil:
+		value, err := strconv.ParseFloat(string(rawValue), 64)
+		if err != nil {
+			return err
+		}
+		buffer.float64Values = append(buffer.float64Values, value)
+		pw.bufferedMemoryBytes += 8
+	default:
+		parsedValue, err := pw.parseColumnValue(colIdx, rawValue)
+		if err != nil {
+			return err
+		}
+		return pw.appendParsedColumnValue(colIdx, parsedValue)
+	}
+	if column.allowsNullEncoding {
+		buffer.defLevels = append(buffer.defLevels, 1)
+		pw.bufferedMemoryBytes += definitionLevelMemoryBytes
+	}
+	return nil
+}
+
 func parseRawColumnValue(rawValue sql.RawBytes, column column) (any, bool, error) {
 	switch column.Physical {
 	case parquet.Types.Boolean:

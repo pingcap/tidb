@@ -215,6 +215,38 @@ func TestParquetWriterFlushesRowGroupByMemoryLimit(t *testing.T) {
 		}
 	})
 
+	t.Run("common values avoid per cell allocations", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			typeName       string
+			value          sql.RawBytes
+			maxAllocations float64
+		}{
+			{name: "integer", typeName: "BIGINT", value: sql.RawBytes("1234567890")},
+			{name: "integer32", typeName: "INT", value: sql.RawBytes("1234567890")},
+			{name: "double", typeName: "DOUBLE", value: sql.RawBytes("12345.6789")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pw, err := NewWriter(io.Discard, []*ColumnInfo{{Name: "value", DatabaseTypeName: tc.typeName}})
+				require.NoError(t, err)
+				row := []sql.RawBytes{tc.value}
+				appendAndReset := func() {
+					if err := pw.parseAndAppendRow(row); err != nil {
+						panic(err)
+					}
+					pw.buffers[0].reset()
+					pw.bufferedRows = 0
+					pw.bufferedMemoryBytes = 0
+				}
+				// Grow the typed slices before measuring per-value work.
+				appendAndReset()
+				allocations := testing.AllocsPerRun(1000, appendAndReset)
+				require.LessOrEqual(t, allocations, tc.maxAllocations)
+				require.NoError(t, pw.Close())
+			})
+		}
+	})
+
 	t.Run("accounts byte-array slice header memory", func(t *testing.T) {
 		col := column{columnType: columnType{Physical: parquet.Types.ByteArray}}
 		require.EqualValues(
@@ -286,25 +318,82 @@ func TestParquetWriterFlushesRowGroupByMemoryLimit(t *testing.T) {
 }
 
 func BenchmarkParquetWriterParseAndAppendRow(b *testing.B) {
-	pw, err := NewWriter(io.Discard, []*ColumnInfo{
-		{Name: "id", DatabaseTypeName: "INT"},
-	})
-	if err != nil {
-		b.Fatal(err)
-	}
-
-	row := []sql.RawBytes{sql.RawBytes("123")}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := pw.parseAndAppendRow(row); err != nil {
-			b.Fatal(err)
-		}
-		// Reset row/accounting state to keep the benchmark focused on per-row
-		// parse+append work.
-		pw.buffers[0].reset()
-		pw.bufferedRows = 0
-		pw.bufferedMemoryBytes = 0
+	for _, tc := range []struct {
+		name    string
+		columns []*ColumnInfo
+		row     []sql.RawBytes
+	}{
+		{
+			name:    "Int64",
+			columns: []*ColumnInfo{{Name: "id", DatabaseTypeName: "BIGINT"}},
+			row:     []sql.RawBytes{sql.RawBytes("1234567890")},
+		},
+		{
+			name:    "Int32",
+			columns: []*ColumnInfo{{Name: "id", DatabaseTypeName: "INT"}},
+			row:     []sql.RawBytes{sql.RawBytes("1234567890")},
+		},
+		{
+			name:    "Double",
+			columns: []*ColumnInfo{{Name: "ratio", DatabaseTypeName: "DOUBLE"}},
+			row:     []sql.RawBytes{sql.RawBytes("12345.6789")},
+		},
+		{
+			name:    "ByteArray",
+			columns: []*ColumnInfo{{Name: "value", DatabaseTypeName: "VARCHAR"}},
+			row:     []sql.RawBytes{bytes.Repeat([]byte("x"), 128)},
+		},
+		{
+			name:    "Decimal",
+			columns: []*ColumnInfo{{Name: "price", DatabaseTypeName: "DECIMAL", Precision: 18, Scale: 2}},
+			row:     []sql.RawBytes{sql.RawBytes("123.45")},
+		},
+		{
+			name: "Mixed",
+			columns: []*ColumnInfo{
+				{Name: "id", DatabaseTypeName: "BIGINT"},
+				{Name: "name", DatabaseTypeName: "VARCHAR"},
+				{Name: "price", DatabaseTypeName: "DECIMAL", Precision: 18, Scale: 2},
+				{Name: "created", DatabaseTypeName: "DATETIME"},
+			},
+			row: []sql.RawBytes{
+				sql.RawBytes("1234567890"), sql.RawBytes("customer"), sql.RawBytes("123.45"),
+				sql.RawBytes("2026-12-04 12:34:56.123456"),
+			},
+		},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			pw, err := NewWriter(io.Discard, tc.columns)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var rowBytes int64
+			for _, value := range tc.row {
+				rowBytes += int64(len(value))
+			}
+			appendAndReset := func() {
+				if err := pw.parseAndAppendRow(tc.row); err != nil {
+					b.Fatal(err)
+				}
+				// Isolate conversion from row-group encoding and file I/O.
+				for i := range pw.buffers {
+					pw.buffers[i].reset()
+				}
+				pw.bufferedRows = 0
+				pw.bufferedMemoryBytes = 0
+			}
+			appendAndReset()
+			b.SetBytes(rowBytes)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				appendAndReset()
+			}
+			b.StopTimer()
+			if err := pw.Close(); err != nil {
+				b.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -348,6 +437,40 @@ func TestParquetWriterRecoversAfterRowConversionError(t *testing.T) {
 		require.ErrorContains(t, err, "required column receives NULL")
 
 		require.NoError(t, localPW.Close())
+	})
+
+	t.Run("plain numbers reject invalid and overflowing input", func(t *testing.T) {
+		for _, tc := range []struct {
+			typeName string
+			invalid  []sql.RawBytes
+		}{
+			{
+				typeName: "BIGINT",
+				invalid: []sql.RawBytes{
+					sql.RawBytes("9223372036854775808"), sql.RawBytes("-9223372036854775809"),
+					sql.RawBytes("not-integer"), nil,
+				},
+			},
+			{
+				typeName: "INT",
+				invalid: []sql.RawBytes{
+					sql.RawBytes("2147483648"), sql.RawBytes("-2147483649"), sql.RawBytes("not-integer"), nil,
+				},
+			},
+			{
+				typeName: "DOUBLE",
+				invalid: []sql.RawBytes{
+					sql.RawBytes("1e10000"), sql.RawBytes("-1e10000"), sql.RawBytes("not-number"), nil,
+				},
+			},
+		} {
+			for _, raw := range tc.invalid {
+				pw, err := NewWriter(io.Discard, []*ColumnInfo{{Name: "value", DatabaseTypeName: tc.typeName}})
+				require.NoError(t, err)
+				require.ErrorContains(t, pw.Write([]sql.RawBytes{raw}), "convert parquet column value")
+				require.NoError(t, pw.Close())
+			}
+		}
 	})
 
 	t.Run("newColumnBuffer and appendColumnValue validate unsupported cases", func(t *testing.T) {
