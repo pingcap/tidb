@@ -12,6 +12,23 @@ Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `
 
 Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/integrationtest`, the two topics Go master dropped copied in; 2026-11-28 at 727915525b9): each row below is a statement that diverges from, or is refused against, Go master's recording.
 
+Unenrolled-topic replay against Go master 727915525b9 (2026-12-05; the 58 clean topics are enrolled, 217 in all). Each row is a verified divergence or refusal:
+- bf712cf67f6 (database-level read-only mode: `ALTER DATABASE ... READ ONLY`, `information_schema.schemata_extensions`, write guards): `ddl/db_read_only`, 151 divergences and 57 refusals.
+- Classic bootstrap omits Go master's materialized-view system tables (`mysql.tidb_mview_refresh_info`, `tidb_mlog_purge_info`, `tidb_mview_refresh_hist`, `tidb_mview_refresh_alert`, `tidb_mlog_purge_hist`, `tidb_mview_fast_refresh_source_info`; `mysql_bootstrap::jobs::MATERIALIZED_VIEW_TABLES` filters them): `executor/mview_refresh`, `executor/infoschema_mv`, `executor/mview_log_dml`, `executor/mview_refresh_entry` refuse ~260 statements.
+- `EXPLAIN ANALYZE FORMAT='RU'` (RUv2) is refused: `executor/ru_write_units`.
+- `explain_generate_column_substitute`: 16 refusals "an index reader output column is absent from its plans", and DELETE over an expression index misses Go's Projection.
+- `generated_columns`: Go keeps a Projection over Point_Get / Batch_Point_Get when the read names a virtual generated column (`SELECT a, c FROM tu WHERE c = 1`).
+- `planner/core/casetest/integration`: multi-table UPDATE over a UNION derived table keeps the union's identity Projections where Go eliminates them.
+- `planner/core/casetest/predicate_simplification`: `t1.col1 < c and t2.col1 in (...)` over a join, Rust propagates the eq to both sides where Go leaves t2's `lt` and OR list.
+- `executor/index_lookup_pushdown`: under `tidb_snapshot` the hint warning says "stale read" where Go says "historical read"; `@@last_plan_from_cache` differs there and in `executor/explainfor`, `planner/core/plan_cache`.
+- `collation_agg_func`, `expression/issues`: MIN/MAX over some column kinds is refused ("ordering over this datum kind").
+- `executor/aggregate`: JSON_OBJECTAGG key length >= 65536 reports 1105 where Go reports 8129; `executor/issues`: a non-pushable expression reports 1105 where Go reports 1815.
+- `ddl/column` (DEFAULT(other column) error text), `ddl/db_partition` (LAST PARTITION on HASH: 8200), `ddl/primary_key_handle` (MODIFY to AUTO_RANDOM(4) shard-bit limit), `executor/update` (UPDATE of a sequence: 1054).
+- `planner/core/plan`: hypothetical expression indexes refused; `cast(... as varbinary(274) BINARY)` explain text.
+- `index_merge`: SHOW CREATE VIEW restores `USE_INDEX_MERGE(`t1` )` with Go's trailing space.
+- `planner/core/index_advisor`: `RECOMMEND INDEX ... RETURN RESULT` does not parse.
+- `executor/set`: `tidb_redact_log` defaults ON (47dc1214658, below).
+
 - b82bed1eca2 / cfb54f9e87c remainder: Go's pre-Open `checkMaxExecutionTimeExceeded` (Rust's watchdog clock starts at executor build), `NormalizeStmtCancellationError` (finishStmt, recordSet.Next) and the non-batch cop request's deadline cause (Rust answers the transport's deadline text, Go `ErrMaxExecTimeExceeded`).
 - 47dc1214658: `tidb_redact_log` defaults ON (OFF in test builds). The default alone makes Rust's internal sessions redact plan text (restricted EXPLAIN, EXPLAIN EXPLORE, MV refresh EXPLAIN print `?`). Go keeps them literal through `rebuildSysVarCache` running every `SetGlobal` hook on a borrowed pooled session, `planGenerator.Generate` taking the caller's mode, and tests setting `EnableRedactLog = Off`. Blocked on Rust having no `sysSessionPool` reuse (`open_system_session` builds a fresh session per internal statement).
 - 35232111b23, dc52119f4a5: NextGen starter privilege reset and the redacted global-variables API.
