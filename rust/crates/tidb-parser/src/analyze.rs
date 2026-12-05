@@ -25,12 +25,12 @@ mod incremental;
 
 use crate::{is_ident_like_name, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses Go's complete `AnalyzeTableStmt` grammar.
     pub(crate) fn parse_analyze_table(&mut self) -> PResult<AnalyzeTableStmt> {
         self.expect_kw("ANALYZE")?;
         let no_write_to_binlog = if self.is_kw("NO_WRITE_TO_BINLOG") || self.is_kw("LOCAL") {
-            self.bump();
+            self.advance();
             true
         } else {
             false
@@ -46,13 +46,13 @@ impl Parser {
     ) -> PResult<AnalyzeTableStmt> {
         let mut tables = vec![self.parse_table_name()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             tables.push(self.parse_table_name()?);
         }
 
         let mut partitions = Vec::new();
         if self.is_kw("PARTITION") {
-            self.bump();
+            self.advance();
             partitions = self.parse_ident_like_name_list()?;
         }
 
@@ -63,23 +63,23 @@ impl Parser {
                 } else {
                     HistogramOperation::Drop
                 };
-                self.bump();
-                self.bump();
+                self.advance();
+                self.advance();
                 self.expect_kw("ON")?;
                 let columns = self.parse_analyze_simple_column_names()?;
                 AnalyzeTarget::Histogram { operation, columns }
             } else if self.is_kw("INDEX") {
-                self.bump();
+                self.advance();
                 let mut indexes = Vec::new();
                 if self.is_kw("PRIMARY") {
-                    indexes.push(self.bump().text);
+                    indexes.push(self.bump().text.into_owned());
                 } else if is_ident_like_name(self.peek()) {
                     indexes.push(self.parse_ident_like_name()?);
                 }
                 while self.is_op(",") {
-                    self.bump();
+                    self.advance();
                     if self.is_kw("PRIMARY") {
-                        indexes.push(self.bump().text);
+                        indexes.push(self.bump().text.into_owned());
                     } else if is_ident_like_name(self.peek()) {
                         indexes.push(self.parse_ident_like_name()?);
                     } else {
@@ -88,15 +88,15 @@ impl Parser {
                 }
                 AnalyzeTarget::Index(indexes)
             } else if self.is_kw("ALL") {
-                self.bump();
+                self.advance();
                 self.expect_kw("COLUMNS")?;
                 AnalyzeTarget::AllColumns
             } else if self.is_kw("PREDICATE") {
-                self.bump();
+                self.advance();
                 self.expect_kw("COLUMNS")?;
                 AnalyzeTarget::PredicateColumns
             } else if self.is_kw("COLUMNS") {
-                self.bump();
+                self.advance();
                 let columns = self.parse_analyze_simple_column_names()?;
                 AnalyzeTarget::Columns(columns)
             } else {
@@ -116,7 +116,7 @@ impl Parser {
     pub(crate) fn parse_analyze_options(&mut self) -> PResult<Vec<AnalyzeOption>> {
         let mut options = Vec::new();
         if self.is_kw("WITH") {
-            self.bump();
+            self.advance();
             loop {
                 let token = self.peek().clone();
                 if !matches!(
@@ -125,42 +125,42 @@ impl Parser {
                 ) {
                     return Err(self.err_here("expected ANALYZE option number"));
                 }
-                self.bump();
+                self.advance();
                 let kind = if self.is_kw("TOPN") {
-                    self.bump();
+                    self.advance();
                     AnalyzeOptionKind::TopN
                 } else if self.is_kw("BUCKETS") {
-                    self.bump();
+                    self.advance();
                     AnalyzeOptionKind::Buckets
                 } else if self.is_kw("CMSKETCH") {
-                    self.bump();
+                    self.advance();
                     if self.is_kw("WIDTH") {
-                        self.bump();
+                        self.advance();
                         AnalyzeOptionKind::CmSketchWidth
                     } else if self.is_kw("DEPTH") {
-                        self.bump();
+                        self.advance();
                         AnalyzeOptionKind::CmSketchDepth
                     } else {
                         return Err(self.err_here("expected WIDTH or DEPTH after CMSKETCH"));
                     }
                 } else if self.is_kw("SAMPLES") {
-                    self.bump();
+                    self.advance();
                     AnalyzeOptionKind::Samples
                 } else if self.is_kw("SAMPLERATE") {
-                    self.bump();
+                    self.advance();
                     AnalyzeOptionKind::SampleRate
                 } else if self.is_kw("NDVRATE") {
-                    self.bump();
+                    self.advance();
                     AnalyzeOptionKind::NdvRate
                 } else {
                     return Err(self.err_here("expected ANALYZE option name after number"));
                 };
                 options.push(AnalyzeOption {
-                    value: token.text,
+                    value: token.text.into_owned(),
                     kind,
                 });
                 if self.is_op(",") {
-                    self.bump();
+                    self.advance();
                 } else if matches!(
                     self.peek().kind,
                     TokenKind::IntLit | TokenKind::DecLit | TokenKind::FloatLit
@@ -186,7 +186,7 @@ impl Parser {
             if !self.is_op(",") {
                 break;
             }
-            self.bump();
+            self.advance();
         }
         Ok(columns)
     }

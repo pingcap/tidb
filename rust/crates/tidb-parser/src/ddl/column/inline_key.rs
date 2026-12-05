@@ -23,12 +23,12 @@ use tidb_ast::{ColumnOption, InlineKeyOption, PrimaryKeyStorage};
 
 use crate::{PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses one Go inline key option after the shared column-option
     /// dispatcher has identified `PRIMARY`, `KEY`, or `UNIQUE`.
     pub(super) fn parse_inline_key_option(&mut self) -> PResult<ColumnOption> {
         if self.is_kw("PRIMARY") {
-            self.bump();
+            self.advance();
             self.expect_kw("KEY")?;
             return Ok(ColumnOption::InlineKey(InlineKeyOption::primary(
                 self.parse_inline_primary_key_storage(),
@@ -39,7 +39,7 @@ impl Parser {
         if self.is_kw("KEY") {
             // Go's `case primary, key` accepts bare KEY as a PRIMARY KEY
             // column option. It is not merely an alias in table constraints.
-            self.bump();
+            self.advance();
             return Ok(ColumnOption::InlineKey(InlineKeyOption::primary(
                 self.parse_inline_primary_key_storage(),
                 self.parse_inline_key_global_local(),
@@ -48,7 +48,7 @@ impl Parser {
 
         self.expect_kw("UNIQUE")?;
         if self.is_kw("KEY") {
-            self.bump();
+            self.advance();
         }
         Ok(ColumnOption::InlineKey(InlineKeyOption::unique(
             self.parse_inline_key_global_local(),
@@ -60,10 +60,10 @@ impl Parser {
     /// `parseGlobalLocalOption`.
     fn parse_inline_primary_key_storage(&mut self) -> Option<PrimaryKeyStorage> {
         if self.is_kw("CLUSTERED") {
-            self.bump();
+            self.advance();
             Some(PrimaryKeyStorage::Clustered)
         } else if self.is_kw("NONCLUSTERED") {
-            self.bump();
+            self.advance();
             Some(PrimaryKeyStorage::NonClustered)
         } else {
             None
@@ -73,11 +73,11 @@ impl Parser {
     /// Direct port of Go `HandParser.parseGlobalLocalOption`.
     fn parse_inline_key_global_local(&mut self) -> bool {
         if self.is_kw("GLOBAL") {
-            self.bump();
+            self.advance();
             true
         } else {
             if self.is_kw("LOCAL") {
-                self.bump();
+                self.advance();
             }
             false
         }

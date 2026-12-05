@@ -29,7 +29,7 @@ use super::field_type::{
     type_supports_string_options,
 };
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses Go's shared `HandParser.parseColumnDef` envelope:
     /// `name type [options...]`. CREATE TABLE and every column-bearing ALTER
     /// action use this exact routine, so neither statement family owns a
@@ -50,7 +50,7 @@ impl Parser {
         // definition macro, not a real type. Retain its three injected
         // options in source order, then parse any ordinary option tail.
         if self.is_kw("SERIAL") {
-            self.bump();
+            self.advance();
             let mut options = vec![
                 ColumnOption::NotNull,
                 ColumnOption::AutoIncrement,
@@ -85,24 +85,24 @@ impl Parser {
         // Keep that boundary explicit instead of letting the common modifier
         // tail accidentally accept combinations the Go parser rejects.
         let terminal_string_option = if supports_string_options && self.is_kw("BYTE") {
-            self.bump();
+            self.advance();
             ty.charset = Some("BINARY".to_owned());
             normalize_binary_charset(&mut ty);
             true
         } else if supports_string_options && self.is_kw("ASCII") {
             // Go's ASCII branch returns immediately from parseStringOptions:
             // it is latin1 and does not consume a following BINARY token.
-            self.bump();
+            self.advance();
             ty.charset = Some("LATIN1".to_owned());
             true
         } else if supports_string_options && self.is_kw("UNICODE") {
-            self.bump();
+            self.advance();
             return Err(self.err_coded(
                 &crate::parser_errors::ERR_UNKNOWN_CHARACTER_SET,
                 "Unknown character set: 'ucs2'",
             ));
         } else if supports_string_options && self.is_kw("BINARY") {
-            self.bump();
+            self.advance();
             ty.binary = true;
             false
         } else {
@@ -133,7 +133,7 @@ impl Parser {
                 }
             }
             if supports_string_options && self.is_kw("BINARY") {
-                self.bump();
+                self.advance();
                 if !type_rejects_charset(&ty.name) {
                     ty.binary = true;
                 }
@@ -151,12 +151,12 @@ impl Parser {
     /// Go's `CharsetKw`: `CHARACTER SET`, `CHARSET`, or `CHAR SET`.
     fn accept_column_charset_kw(&mut self) -> bool {
         if self.is_kw("CHARSET") {
-            self.bump();
+            self.advance();
             return true;
         }
         if (self.is_kw("CHARACTER") || self.is_kw("CHAR")) && self.is_kw_at(1, "SET") {
-            self.bump();
-            self.bump();
+            self.advance();
+            self.advance();
             return true;
         }
         false

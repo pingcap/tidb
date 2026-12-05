@@ -31,7 +31,7 @@ use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// The bare word `word` `n` tokens ahead: a keyword, or an unquoted
     /// identifier spelled `word` (Go master's unreserved keyword).
     pub(crate) fn is_word_at(&self, n: usize, word: &str) -> bool {

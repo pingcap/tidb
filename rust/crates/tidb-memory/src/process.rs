@@ -418,23 +418,52 @@ pub fn force_read_mem_stats() -> MemStats {
 }
 
 fn sample_mem_stats(force: bool) -> MemStats {
+    struct MemStatsCache {
+        updated_at: Option<Instant>,
+        stats: MemStats,
+    }
+    static STATS_CACHE: OnceLock<Mutex<MemStatsCache>> = OnceLock::new();
+    let cache = STATS_CACHE.get_or_init(|| {
+        Mutex::new(MemStatsCache {
+            updated_at: None,
+            stats: MemStats::default(),
+        })
+    });
+    if !force {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .updated_at
+            .is_some_and(|updated_at| updated_at.elapsed() < Duration::from_millis(300))
+        {
+            return guard.stats;
+        }
+    }
     let rss = cached_process_memory_usage(force)
         .and_then(|value| i64::try_from(value).ok())
         .unwrap_or(0);
-    if let Some((allocated, active, resident)) = allocator_live_heap_sample() {
-        return MemStats {
+    let stats = if let Some((allocated, active, resident)) = allocator_live_heap_sample() {
+        MemStats {
             heap_alloc: allocated,
             heap_inuse: active,
             total_free: (resident - active).max(0),
             mem_off_heap: (rss - resident).max(0),
             last_gc: 0,
-        };
-    }
-    MemStats {
-        heap_alloc: rss,
-        heap_inuse: rss,
-        ..MemStats::default()
-    }
+        }
+    } else {
+        MemStats {
+            heap_alloc: rss,
+            heap_inuse: rss,
+            ..MemStats::default()
+        }
+    };
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.stats = stats;
+    guard.updated_at = Some(Instant::now());
+    stats
 }
 
 /// A non-zero value answers [`mem_total`] in place of the host reading.

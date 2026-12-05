@@ -1465,6 +1465,8 @@ fn produce_string_reported(
                 complete_utf8_prefix(&value, flen)
             }
         })
+    } else if value.len() <= flen && value.is_ascii() {
+        None
     } else {
         utf8_split_at(&value, flen)?
     };

@@ -22,12 +22,12 @@ use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     pub(crate) fn parse_query_watch(&mut self) -> PResult<tidb_ast::AdminStmt> {
         self.expect_kw("QUERY")?;
         self.expect_kw("WATCH")?;
         if self.is_kw("ADD") {
-            self.bump();
+            self.advance();
             let mut options = Vec::new();
             while let Some(option) = self.parse_query_watch_option()? {
                 if options.iter().any(|existing| same_kind(existing, &option)) {
@@ -39,7 +39,7 @@ impl Parser {
                 AddQueryWatchStmt { options },
             )))
         } else if self.is_kw("REMOVE") {
-            self.bump();
+            self.advance();
             let target = if self.peek().kind == TokenKind::IntLit {
                 let token = self.bump();
                 QueryWatchRemoveTarget::Id(
@@ -66,7 +66,7 @@ impl Parser {
             // zero-valued ID in the AST.  In particular, bare
             // `QUERY WATCH DROP` restores as `QUERY WATCH REMOVE 0`, while
             // RESOURCE GROUP belongs exclusively to the REMOVE production.
-            self.bump();
+            self.advance();
             let id = if self.peek().kind == TokenKind::IntLit {
                 self.bump().text.parse::<i64>().unwrap_or_default()
             } else {
@@ -84,7 +84,7 @@ impl Parser {
 
     fn parse_query_watch_option(&mut self) -> PResult<Option<QueryWatchOption>> {
         if self.is_kw("RESOURCE") {
-            self.bump();
+            self.advance();
             self.expect_kw("GROUP")?;
             return if self.peek().kind == TokenKind::UserVar {
                 Ok(Some(QueryWatchOption::ResourceGroupExpr(
@@ -97,21 +97,21 @@ impl Parser {
             };
         }
         if self.is_kw("ACTION") {
-            self.bump();
+            self.advance();
             if self.is_op("=") {
-                self.bump();
+                self.advance();
             }
             let action = if self.is_kw("KILL") {
-                self.bump();
+                self.advance();
                 ResourceGroupRunawayAction::Kill
             } else if self.is_kw("COOLDOWN") {
-                self.bump();
+                self.advance();
                 ResourceGroupRunawayAction::Cooldown
             } else if self.is_kw("DRYRUN") {
-                self.bump();
+                self.advance();
                 ResourceGroupRunawayAction::DryRun
             } else if self.is_kw("SWITCH_GROUP") {
-                self.bump();
+                self.advance();
                 self.expect_op("(")?;
                 let name = self.parse_query_watch_name(true)?;
                 self.expect_op(")")?;
@@ -127,9 +127,9 @@ impl Parser {
         }
 
         let (watch_type, type_specified) = if self.is_kw("SQL") {
-            self.bump();
+            self.advance();
             if self.is_kw("DIGEST") {
-                self.bump();
+                self.advance();
                 (RunawayWatchType::Similar, false)
             } else {
                 self.expect_kw("TEXT")?;
@@ -138,7 +138,7 @@ impl Parser {
                 (watch_type, true)
             }
         } else if self.is_kw("PLAN") {
-            self.bump();
+            self.advance();
             self.expect_kw("DIGEST")?;
             (RunawayWatchType::Plan, false)
         } else {
@@ -158,7 +158,7 @@ impl Parser {
             ("PLAN", RunawayWatchType::Plan),
         ] {
             if self.is_kw(keyword) {
-                self.bump();
+                self.advance();
                 return value;
             }
         }
@@ -174,7 +174,7 @@ impl Parser {
             TokenKind::UserVar if user_var_as_name => {
                 let raw = self.bump().text;
                 if raw.starts_with("@@") {
-                    Ok(raw)
+                    Ok(raw.into_owned())
                 } else {
                     Ok(self.decode_at_name(&raw))
                 }

@@ -33,7 +33,7 @@ enum UserDdlKind {
     Drop,
 }
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Recognizes the complete account-owned DDL prefixes. Keeping the
     /// classifier here lets the statement root retain only dispatch while the
     /// Go-owned leaf controls every token after the statement leader.
@@ -70,7 +70,7 @@ impl Parser {
     fn parse_create_user_or_role(&mut self) -> PResult<AdminStmt> {
         self.expect_kw("CREATE")?;
         if self.is_kw("ROLE") {
-            self.bump();
+            self.advance();
             return Ok(AdminStmt::CreateRole {
                 if_not_exists: self.parse_if_not_exists()?,
                 roles: self.parse_create_role_list()?,
@@ -81,7 +81,7 @@ impl Parser {
         let if_not_exists = self.parse_if_not_exists()?;
         let mut users = vec![self.parse_create_user_spec()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             users.push(self.parse_create_user_spec()?);
         }
         // Go `parseCreateUserStmt` owns REQUIRE/WITH at statement scope,
@@ -89,13 +89,13 @@ impl Parser {
         // password/account policy options. Reuse the already source-shaped
         // shared parsers so ALTER USER retains exactly its current grammar.
         let tls_options = if self.is_kw("REQUIRE") {
-            self.bump();
+            self.advance();
             parse_tls_options(self)?
         } else {
             Vec::new()
         };
         let resource_options = if self.is_kw("WITH") {
-            self.bump();
+            self.advance();
             parse_resource_options(self)?
         } else {
             Vec::new()
@@ -107,7 +107,7 @@ impl Parser {
         // identifier/string-name grammar while keeping the typed payload on
         // CREATE USER itself.
         let resource_group = if self.is_kw("RESOURCE") {
-            self.bump();
+            self.advance();
             self.expect_kw("GROUP")?;
             Some(parse_resource_group_name(self)?)
         } else {
@@ -136,7 +136,7 @@ impl Parser {
             if !self.is_op(",") {
                 break;
             }
-            self.bump();
+            self.advance();
         }
         Ok(AdminStmt::RenameUser { pairs })
     }
@@ -144,7 +144,7 @@ impl Parser {
     fn parse_drop_user_or_role(&mut self) -> PResult<AdminStmt> {
         self.expect_kw("DROP")?;
         let is_role = if self.is_kw("ROLE") {
-            self.bump();
+            self.advance();
             true
         } else {
             self.expect_kw("USER")?;
@@ -153,7 +153,7 @@ impl Parser {
         let if_exists = self.parse_if_exists()?;
         let mut users = vec![self.parse_user_spec()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             users.push(self.parse_user_spec()?);
         }
         Ok(AdminStmt::DropUser {
@@ -167,9 +167,9 @@ impl Parser {
     /// hosts are decoded and lower-cased, and a missing host defaults to `%`.
     pub(crate) fn parse_user_spec(&mut self) -> PResult<UserSpec> {
         if self.is_kw("CURRENT_USER") || (self.is_kw("USER") && self.is_op_at(1, "(")) {
-            self.bump();
+            self.advance();
             if self.is_op("(") {
-                self.bump();
+                self.advance();
                 self.expect_op(")")?;
             }
             return Ok(UserSpec {
@@ -181,11 +181,11 @@ impl Parser {
         let token = self.peek().clone();
         let user = match token.kind {
             TokenKind::Str => {
-                self.bump();
+                self.advance();
                 self.decode_string(&token.text)
             }
-            TokenKind::Ident => self.bump().text,
-            TokenKind::Keyword if !is_reserved(&token.text) => self.bump().text,
+            TokenKind::Ident => self.bump().text.into_owned(),
+            TokenKind::Keyword if !is_reserved(&token.text) => self.bump().text.into_owned(),
             _ => return Err(self.err_here("expected a username")),
         };
         let host = if self.peek().kind == TokenKind::UserVar {
@@ -206,17 +206,17 @@ impl Parser {
     pub(crate) fn parse_create_user_spec(&mut self) -> PResult<CreateUserSpec> {
         let user = self.parse_user_spec()?;
         let auth = if self.is_kw("IDENTIFIED") {
-            self.bump();
+            self.advance();
             if self.is_kw("WITH") {
-                self.bump();
+                self.advance();
                 let plugin = self.parse_auth_plugin()?;
                 let credential = if self.is_kw("BY") {
-                    self.bump();
+                    self.advance();
                     Some(CreateUserCredential::By(self.parse_string_literal(
                         "expected a string after IDENTIFIED WITH ... BY",
                     )?))
                 } else if self.is_kw("AS") {
-                    self.bump();
+                    self.advance();
                     Some(CreateUserCredential::As(self.parse_auth_hash()?))
                 } else {
                     None
@@ -225,7 +225,7 @@ impl Parser {
             } else {
                 self.expect_kw("BY")?;
                 if self.is_kw("PASSWORD") {
-                    self.bump();
+                    self.advance();
                     Some(CreateUserAuth::With {
                         plugin: "mysql_native_password".to_string(),
                         credential: Some(CreateUserCredential::As(
@@ -254,17 +254,17 @@ impl Parser {
         let mut options = Vec::new();
         loop {
             let option = if self.is_kw("PASSWORD") {
-                self.bump();
+                self.advance();
                 if self.is_kw("EXPIRE") {
-                    self.bump();
+                    self.advance();
                     let expire = if self.is_kw("DEFAULT") {
-                        self.bump();
+                        self.advance();
                         tidb_ast::AlterUserPasswordExpire::Default
                     } else if self.is_kw("NEVER") {
-                        self.bump();
+                        self.advance();
                         tidb_ast::AlterUserPasswordExpire::Never
                     } else if self.is_kw("INTERVAL") {
-                        self.bump();
+                        self.advance();
                         let days = self.parse_user_policy_count(
                             "expected an integer after PASSWORD EXPIRE INTERVAL",
                         )?;
@@ -275,9 +275,9 @@ impl Parser {
                     };
                     tidb_ast::CreateUserPasswordOption::Expire(expire)
                 } else if self.is_kw("HISTORY") {
-                    self.bump();
+                    self.advance();
                     if self.is_kw("DEFAULT") {
-                        self.bump();
+                        self.advance();
                         tidb_ast::CreateUserPasswordOption::HistoryDefault
                     } else {
                         tidb_ast::CreateUserPasswordOption::History(self.parse_user_policy_count(
@@ -285,10 +285,10 @@ impl Parser {
                         )?)
                     }
                 } else if self.is_kw("REUSE") {
-                    self.bump();
+                    self.advance();
                     self.expect_kw("INTERVAL")?;
                     if self.is_kw("DEFAULT") {
-                        self.bump();
+                        self.advance();
                         tidb_ast::CreateUserPasswordOption::ReuseDefault
                     } else {
                         let days = self.parse_user_policy_count(
@@ -298,7 +298,7 @@ impl Parser {
                         tidb_ast::CreateUserPasswordOption::ReuseInterval(days)
                     }
                 } else if self.is_kw("REQUIRE") {
-                    self.bump();
+                    self.advance();
                     self.expect_kw("CURRENT")?;
                     self.expect_kw("DEFAULT")?;
                     tidb_ast::CreateUserPasswordOption::RequireCurrentDefault
@@ -306,27 +306,27 @@ impl Parser {
                     return Err(self.err_here("expected user password policy"));
                 }
             } else if self.is_kw("ACCOUNT") {
-                self.bump();
+                self.advance();
                 if self.is_kw("LOCK") {
-                    self.bump();
+                    self.advance();
                     tidb_ast::CreateUserPasswordOption::AccountLock
                 } else if self.is_kw("UNLOCK") {
-                    self.bump();
+                    self.advance();
                     tidb_ast::CreateUserPasswordOption::AccountUnlock
                 } else {
                     return Err(self.err_here("expected LOCK or UNLOCK after ACCOUNT"));
                 }
             } else if self.is_kw("FAILED_LOGIN_ATTEMPTS") {
-                self.bump();
+                self.advance();
                 tidb_ast::CreateUserPasswordOption::FailedLoginAttempts(
                     self.parse_user_policy_count(
                         "expected an integer after FAILED_LOGIN_ATTEMPTS",
                     )?,
                 )
             } else if self.is_kw("PASSWORD_LOCK_TIME") {
-                self.bump();
+                self.advance();
                 if self.is_kw("UNBOUNDED") {
-                    self.bump();
+                    self.advance();
                     tidb_ast::CreateUserPasswordOption::PasswordLockTimeUnbounded
                 } else {
                     tidb_ast::CreateUserPasswordOption::PasswordLockTime(
@@ -348,7 +348,7 @@ impl Parser {
         if token.kind != TokenKind::IntLit {
             return Err(self.err_here(message));
         }
-        self.bump();
+        self.advance();
         Ok(token.text.parse().unwrap_or(i64::MAX))
     }
 
@@ -356,10 +356,10 @@ impl Parser {
         &mut self,
     ) -> PResult<Option<tidb_ast::CreateUserCommentOrAttribute>> {
         let kind = if self.is_kw("COMMENT") {
-            self.bump();
+            self.advance();
             Some(true)
         } else if self.is_kw("ATTRIBUTE") {
-            self.bump();
+            self.advance();
             Some(false)
         } else {
             None
@@ -379,11 +379,11 @@ impl Parser {
         let token = self.peek().clone();
         match token.kind {
             TokenKind::Str => {
-                self.bump();
+                self.advance();
                 Ok(self.decode_string(&token.text))
             }
-            TokenKind::Ident => Ok(self.bump().text),
-            TokenKind::Keyword if !is_reserved(&token.text) => Ok(self.bump().text),
+            TokenKind::Ident => Ok(self.bump().text.into_owned()),
+            TokenKind::Keyword if !is_reserved(&token.text) => Ok(self.bump().text.into_owned()),
             _ => Err(self.err_here("expected an authentication plugin")),
         }
     }
@@ -392,11 +392,11 @@ impl Parser {
         let token = self.peek().clone();
         match token.kind {
             TokenKind::Str => {
-                self.bump();
+                self.advance();
                 Ok(self.decode_string(&token.text))
             }
             TokenKind::HexLit => {
-                self.bump();
+                self.advance();
                 decode_auth_hex(&token.text).ok_or_else(|| self.err_here("invalid UTF-8 auth hash"))
             }
             _ => Err(self.err_here("expected a string or hexadecimal auth hash after AS")),
@@ -409,12 +409,14 @@ impl Parser {
         let token = self.peek().clone();
         let composed = self.peek_n(1).kind == TokenKind::UserVar;
         let role = match token.kind {
-            TokenKind::Ident => self.bump().text,
+            TokenKind::Ident => self.bump().text.into_owned(),
             TokenKind::Str => {
-                self.bump();
+                self.advance();
                 self.decode_string(&token.text)
             }
-            TokenKind::Keyword if !is_reserved(&token.text) && composed => self.bump().text,
+            TokenKind::Keyword if !is_reserved(&token.text) && composed => {
+                self.bump().text.into_owned()
+            }
             _ => return Err(self.err_here("expected a role name")),
         };
         let host = if self.peek().kind == TokenKind::UserVar {
@@ -428,7 +430,7 @@ impl Parser {
     fn parse_create_role_list(&mut self) -> PResult<Vec<RoleIdentity>> {
         let mut roles = vec![self.parse_create_role_spec()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             roles.push(self.parse_create_role_spec()?);
         }
         Ok(roles)
@@ -563,8 +565,10 @@ fn parse_resource_group_name(parser: &mut Parser) -> PResult<String> {
             parser.bump();
             Ok(parser.decode_string(&token.text))
         }
-        TokenKind::Ident => Ok(parser.bump().text),
-        TokenKind::Keyword if !crate::is_reserved(&token.text) => Ok(parser.bump().text),
+        TokenKind::Ident => Ok(parser.bump().text.into_owned()),
+        TokenKind::Keyword if !crate::is_reserved(&token.text) => {
+            Ok(parser.bump().text.into_owned())
+        }
         _ => Err(parser.err_here("expected ALTER USER resource group name")),
     }
 }

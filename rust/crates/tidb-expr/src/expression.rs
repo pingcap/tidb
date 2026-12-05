@@ -646,6 +646,26 @@ impl Expression {
         }
     }
 
+    /// Appends the exact same bytes as [`Self::hash_code`] into `out` without
+    /// mutating or cloning `self`.
+    pub fn write_hash_code(&self, out: &mut Vec<u8>) {
+        match self {
+            Expression::Column(c) => c.write_hash_code(out),
+            Expression::Constant(c) => c.write_hash_code(out),
+            Expression::CorrelatedColumn(c) => c.column.write_hash_code(out),
+            Expression::ScalarFunction(c) => c.write_hash_code(out),
+            Expression::ScalarSubQuery(c) => c.write_hash_code(out),
+        }
+    }
+
+    /// Returns the exact same bytes as [`Self::hash_code`] without cloning `self`.
+    #[must_use]
+    pub fn hash_code_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24);
+        self.write_hash_code(&mut out);
+        out
+    }
+
     /// Go `Expression.CanonicalHashCode`: leaves retain their ordinary
     /// type-tagged bytes while scalar functions normalize commutative and
     /// directed-comparison forms recursively.

@@ -173,6 +173,26 @@ impl Column {
         &self.hashcode
     }
 
+    /// Writes the exact same bytes as [`Self::hash_code`] into `out` without
+    /// requiring `&mut self` or cloning the column.
+    pub fn write_hash_code(&self, out: &mut Vec<u8>) {
+        if !self.hashcode.is_empty() {
+            out.extend_from_slice(&self.hashcode);
+            return;
+        }
+        out.reserve(9);
+        out.push(COLUMN_FLAG);
+        encode_int(out, self.unique_id);
+    }
+
+    /// Returns the exact same bytes as [`Self::hash_code`] without cloning `self`.
+    #[must_use]
+    pub fn hash_code_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(9);
+        self.write_hash_code(&mut out);
+        out
+    }
+
     /// Go `Column.Hash64`: structural plan-key hash over every source field
     /// except the lazy `HashCode` cache.
     #[must_use]

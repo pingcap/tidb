@@ -748,7 +748,45 @@ fn solve(
     right: Option<&Schema>,
     valid: Option<&dyn Fn(&Expression) -> bool>,
 ) -> PropagationOutcome {
-    conditions = conditions.iter().flat_map(split_cnf_items).collect();
+    if conditions.iter().any(|c| {
+        matches!(
+            c,
+            Expression::ScalarFunction(f) if f.func_name.lowercase() == "and"
+        )
+    }) {
+        let mut flat = Vec::with_capacity(conditions.len() + 2);
+        for cond in conditions {
+            if matches!(
+                &cond,
+                Expression::ScalarFunction(f) if f.func_name.lowercase() == "and"
+            ) {
+                flat.extend(crate::expr_util::normal_form::into_cnf_items(cond));
+            } else {
+                flat.push(cond);
+            }
+        }
+        conditions = flat;
+    }
+    if !keep_join_keys {
+        let has_work = conditions.iter().any(|c| {
+            is_false_constant(c)
+                || equal_column_constant(c).is_some()
+                || column_equality(c).is_some()
+                || matches!(
+                    c,
+                    Expression::ScalarFunction(f) if f.func_name.lowercase() == "or"
+                )
+        });
+        if !has_work
+            && (conditions.len() <= 1
+                || (conditions.len() == 2 && !conditions[0].equal(&conditions[1])))
+        {
+            return PropagationOutcome {
+                conditions,
+                skip_plan_cache_reason: None,
+            };
+        }
+    }
     let mut columns = BTreeMap::new();
     for condition in &conditions {
         for column in extract_columns(condition) {

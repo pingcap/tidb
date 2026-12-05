@@ -25,7 +25,7 @@ use tidb_lexer::TokenKind;
 
 use crate::{PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Direct translation of Go's special `GRANT PROXY` branch.
     pub(crate) fn parse_grant_proxy_stmt(&mut self) -> PResult<GrantProxyStmt> {
         self.expect_kw("GRANT")?;
@@ -35,11 +35,11 @@ impl Parser {
         self.expect_kw("TO")?;
         let mut external_users = vec![self.parse_user_spec()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             external_users.push(self.parse_user_spec()?);
         }
         let with_grant = if self.is_kw("WITH") {
-            self.bump();
+            self.advance();
             self.expect_kw("GRANT")?;
             self.expect_kw("OPTION")?;
             true
@@ -59,7 +59,7 @@ impl Parser {
         self.expect_kw("SHOW")?;
         self.expect_token_literal("GRANTS")?;
         let user = if self.is_kw("FOR") {
-            self.bump();
+            self.advance();
             Some(self.parse_user_spec()?)
         } else {
             None
@@ -69,10 +69,10 @@ impl Parser {
             if user.is_none() {
                 return Err(self.err_here("SHOW GRANTS USING requires FOR user"));
             }
-            self.bump();
+            self.advance();
             roles.push(self.parse_user_spec()?);
             while self.is_op(",") {
-                self.bump();
+                self.advance();
                 roles.push(self.parse_user_spec()?);
             }
         }
@@ -90,7 +90,7 @@ impl Parser {
         self.expect_kw("GRANT")?;
         let mut privileges = vec![self.parse_grant_privilege()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             privileges.push(self.parse_grant_privilege()?);
         }
         self.expect_kw("ON")?;
@@ -99,17 +99,17 @@ impl Parser {
         self.expect_kw("TO")?;
         let mut users = vec![self.parse_create_user_spec()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             users.push(self.parse_create_user_spec()?);
         }
         let tls_options = if self.is_kw("REQUIRE") {
-            self.bump();
+            self.advance();
             self.parse_grant_tls_options()?
         } else {
             Vec::new()
         };
         let with_grant = if self.is_kw("WITH") {
-            self.bump();
+            self.advance();
             self.expect_kw("GRANT")?;
             self.expect_kw("OPTION")?;
             true
@@ -130,28 +130,28 @@ impl Parser {
         let mut options = Vec::new();
         loop {
             let option = if self.is_kw("NONE") {
-                self.bump();
+                self.advance();
                 tidb_ast::AlterUserTlsOption::None
             } else if self.is_kw("SSL") {
-                self.bump();
+                self.advance();
                 tidb_ast::AlterUserTlsOption::Ssl
             } else if self.is_kw("X509") {
-                self.bump();
+                self.advance();
                 tidb_ast::AlterUserTlsOption::X509
             } else if self.is_kw("CIPHER") {
-                self.bump();
+                self.advance();
                 tidb_ast::AlterUserTlsOption::Cipher(self.parse_grant_tls_value()?)
             } else if self.is_kw("ISSUER") {
-                self.bump();
+                self.advance();
                 tidb_ast::AlterUserTlsOption::Issuer(self.parse_grant_tls_value()?)
             } else if self.is_kw("SUBJECT") {
-                self.bump();
+                self.advance();
                 tidb_ast::AlterUserTlsOption::Subject(self.parse_grant_tls_value()?)
             } else if self.is_kw("SAN") {
-                self.bump();
+                self.advance();
                 tidb_ast::AlterUserTlsOption::San(self.parse_grant_tls_value()?)
             } else if self.is_kw("TOKEN_ISSUER") {
-                self.bump();
+                self.advance();
                 tidb_ast::AlterUserTlsOption::TokenIssuer(self.parse_grant_tls_value()?)
             } else {
                 break;
@@ -167,7 +167,7 @@ impl Parser {
             }
             options.push(option);
             if self.is_kw("AND") {
-                self.bump();
+                self.advance();
             }
         }
         if options.is_empty() {
@@ -181,7 +181,7 @@ impl Parser {
         if token.kind != TokenKind::Str {
             return Err(self.err_here("expected GRANT TLS option string"));
         }
-        self.bump();
+        self.advance();
         Ok(self.decode_string(&token.text))
     }
 
@@ -195,7 +195,7 @@ impl Parser {
         self.expect_kw("REVOKE")?;
         let mut privileges = vec![self.parse_revoke_privilege()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             privileges.push(self.parse_revoke_privilege()?);
         }
         if self.is_kw("FROM") {
@@ -209,10 +209,10 @@ impl Parser {
             if !is_all_grant_option {
                 return Err(self.err_here("expected ON in REVOKE privilege statement"));
             }
-            self.bump();
+            self.advance();
             let mut users = vec![self.parse_create_user_spec()?];
             while self.is_op(",") {
-                self.bump();
+                self.advance();
                 users.push(self.parse_create_user_spec()?);
             }
             return Ok(RevokeStmt {
@@ -228,7 +228,7 @@ impl Parser {
         self.expect_kw("FROM")?;
         let mut users = vec![self.parse_create_user_spec()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             users.push(self.parse_create_user_spec()?);
         }
         Ok(RevokeStmt {
@@ -250,13 +250,13 @@ impl Parser {
     /// Go's shared `parseObjectType` helper for privilege GRANT/REVOKE.
     fn parse_grant_object_type(&mut self) -> Option<ObjectTypeType> {
         if self.is_kw("TABLE") {
-            self.bump();
+            self.advance();
             Some(ObjectTypeType::Table)
         } else if self.is_kw("FUNCTION") {
-            self.bump();
+            self.advance();
             Some(ObjectTypeType::Function)
         } else if self.is_kw("PROCEDURE") {
-            self.bump();
+            self.advance();
             Some(ObjectTypeType::Procedure)
         } else {
             None
@@ -267,9 +267,9 @@ impl Parser {
     /// `db.table`, or a single table name.
     fn parse_grant_level(&mut self) -> PResult<GrantLevel> {
         if self.is_op("*") {
-            self.bump();
+            self.advance();
             if self.is_op(".") {
-                self.bump();
+                self.advance();
                 self.expect_op("*")?;
                 return Ok(GrantLevel::Global);
             }
@@ -282,9 +282,9 @@ impl Parser {
                 table: first,
             });
         }
-        self.bump();
+        self.advance();
         if self.is_op("*") {
-            self.bump();
+            self.advance();
             Ok(GrantLevel::Database(Some(first)))
         } else {
             Ok(GrantLevel::Table {
@@ -316,86 +316,86 @@ impl Parser {
             }
             (words.join(" "), true)
         } else if self.is_kw("ALL") {
-            self.bump();
+            self.advance();
             if self.is_kw("PRIVILEGES") {
-                self.bump();
+                self.advance();
             }
             ("ALL".to_string(), false)
         } else if self.is_kw("SELECT") {
-            self.bump();
+            self.advance();
             ("SELECT".to_string(), false)
         } else if self.is_kw("INSERT") {
-            self.bump();
+            self.advance();
             ("INSERT".to_string(), false)
         } else if self.is_kw("UPDATE") {
-            self.bump();
+            self.advance();
             ("UPDATE".to_string(), false)
         } else if self.is_kw("DELETE") {
-            self.bump();
+            self.advance();
             ("DELETE".to_string(), false)
         } else if self.is_kw("DROP") {
-            self.bump();
+            self.advance();
             if self.is_kw("ROLE") {
-                self.bump();
+                self.advance();
                 ("DROP ROLE".to_string(), false)
             } else {
                 ("DROP".to_string(), false)
             }
         } else if self.is_kw("GRANT") {
-            self.bump();
+            self.advance();
             self.expect_kw("OPTION")?;
             ("GRANT OPTION".to_string(), false)
         } else if self.is_kw("INDEX") {
-            self.bump();
+            self.advance();
             ("INDEX".to_string(), false)
         } else if self.is_kw("ALTER") {
-            self.bump();
+            self.advance();
             if self.is_kw("ROUTINE") {
-                self.bump();
+                self.advance();
                 ("ALTER ROUTINE".to_string(), false)
             } else {
                 ("ALTER".to_string(), false)
             }
         } else if self.is_kw("EXECUTE") {
-            self.bump();
+            self.advance();
             ("EXECUTE".to_string(), false)
         } else if self.is_kw("CONFIG") {
-            self.bump();
+            self.advance();
             ("CONFIG".to_string(), false)
         } else if self.is_kw("REFERENCES") {
-            self.bump();
+            self.advance();
             ("REFERENCES".to_string(), false)
         } else if self.is_kw("USAGE") {
-            self.bump();
+            self.advance();
             ("USAGE".to_string(), false)
         } else if self.is_kw("PROCESS") {
-            self.bump();
+            self.advance();
             ("PROCESS".to_string(), false)
         } else if self.is_kw("SUPER") {
-            self.bump();
+            self.advance();
             ("SUPER".to_string(), false)
         } else if self.is_kw("EVENT") {
-            self.bump();
+            self.advance();
             ("EVENT".to_string(), false)
         } else if self.is_kw("FILE") {
-            self.bump();
+            self.advance();
             ("FILE".to_string(), false)
         } else if self.is_kw("TRIGGER") {
-            self.bump();
+            self.advance();
             ("TRIGGER".to_string(), false)
         } else if self.is_kw("SHUTDOWN") {
-            self.bump();
+            self.advance();
             ("SHUTDOWN".to_string(), false)
         } else if self.is_kw("RELOAD") {
-            self.bump();
+            self.advance();
             ("RELOAD".to_string(), false)
         } else if self.is_kw("REPLICATION") {
-            self.bump();
+            self.advance();
             if self.is_kw("CLIENT") {
-                self.bump();
+                self.advance();
                 ("REPLICATION CLIENT".to_string(), false)
             } else if self.is_kw("SLAVE") {
-                self.bump();
+                self.advance();
                 ("REPLICATION SLAVE".to_string(), false)
             } else {
                 return Err(self.err_here("expected CLIENT or SLAVE after REPLICATION"));
@@ -409,40 +409,40 @@ impl Parser {
             if !self.enable_mariadb || !self.is_kw_at(1, "MONITOR") {
                 return Err(self.err_here("BINLOG MONITOR requires MariaDB compatibility mode"));
             }
-            self.bump();
-            self.bump();
+            self.advance();
+            self.advance();
             ("REPLICATION CLIENT".to_string(), false)
         } else if self.is_kw("CREATE") {
-            self.bump();
+            self.advance();
             if self.is_kw("VIEW") {
-                self.bump();
+                self.advance();
                 ("CREATE VIEW".to_string(), false)
             } else if self.is_kw("USER") {
-                self.bump();
+                self.advance();
                 ("CREATE USER".to_string(), false)
             } else if self.is_kw("ROLE") {
-                self.bump();
+                self.advance();
                 ("CREATE ROLE".to_string(), false)
             } else if self.is_kw("TEMPORARY") {
-                self.bump();
+                self.advance();
                 self.expect_kw("TABLES")?;
                 ("CREATE TEMPORARY TABLES".to_string(), false)
             } else if self.is_kw("TABLESPACE") {
-                self.bump();
+                self.advance();
                 ("CREATE TABLESPACE".to_string(), false)
             } else if self.is_kw("ROUTINE") {
-                self.bump();
+                self.advance();
                 ("CREATE ROUTINE".to_string(), false)
             } else {
                 ("CREATE".to_string(), false)
             }
         } else if self.is_kw("SHOW") {
-            self.bump();
+            self.advance();
             if self.is_kw("DATABASES") {
-                self.bump();
+                self.advance();
                 ("SHOW DATABASES".to_string(), false)
             } else if self.is_kw("VIEW") {
-                self.bump();
+                self.advance();
                 ("SHOW VIEW".to_string(), false)
             } else {
                 return Err(self.err_here("expected DATABASES or VIEW after SHOW"));
@@ -454,11 +454,11 @@ impl Parser {
             // Go's `identifier` arm: OPERATE is no keyword on this branch, so
             // the static `Operate View` privilege is an identifier followed by
             // VIEW (`IsKeyword` compares the literal).
-            self.bump();
-            self.bump();
+            self.advance();
+            self.advance();
             ("OPERATE VIEW".to_string(), false)
         } else if self.is_kw("LOCK") {
-            self.bump();
+            self.advance();
             self.expect_kw("TABLES")?;
             ("LOCK TABLES".to_string(), false)
         } else {
@@ -478,10 +478,10 @@ impl Parser {
         };
         let mut columns = Vec::new();
         if self.is_op("(") {
-            self.bump();
+            self.advance();
             columns.push(self.parse_name_or_keyword()?);
             while self.is_op(",") {
-                self.bump();
+                self.advance();
                 columns.push(self.parse_name_or_keyword()?);
             }
             self.expect_op(")")?;

@@ -24,7 +24,7 @@ use tidb_lexer::TokenKind;
 
 use crate::{PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     pub(crate) fn is_resource_group_source_statement(&self) -> bool {
         (self.is_kw("CREATE") || self.is_kw("ALTER") || self.is_kw("DROP"))
             && self.is_kw_at(1, "RESOURCE")
@@ -100,7 +100,7 @@ impl Parser {
             // the Go loop's acceptance of a leading/trailing comma without
             // accidentally accepting an arbitrary comma run.
             if self.is_op(",") {
-                self.bump();
+                self.advance();
             }
             let Some(option) = self.parse_resource_group_option()? else {
                 break;
@@ -118,10 +118,10 @@ impl Parser {
 
     fn parse_resource_group_option(&mut self) -> PResult<Option<ResourceGroupOption>> {
         if self.is_kw("RU_PER_SEC") {
-            self.bump();
+            self.advance();
             self.accept_eq();
             let rate = if self.is_kw("UNLIMITED") {
-                self.bump();
+                self.advance();
                 ResourceGroupRate::Unlimited
             } else if self.peek().kind == TokenKind::IntLit {
                 let token = self.bump();
@@ -137,33 +137,33 @@ impl Parser {
             };
             Ok(Some(ResourceGroupOption::RuPerSec(rate)))
         } else if self.is_kw("PRIORITY") {
-            self.bump();
+            self.advance();
             self.accept_eq();
             let priority = if self.is_kw("LOW") {
-                self.bump();
+                self.advance();
                 ResourceGroupPriority::Low
             } else if self.is_kw("MEDIUM") {
-                self.bump();
+                self.advance();
                 ResourceGroupPriority::Medium
             } else if self.is_kw("HIGH") {
-                self.bump();
+                self.advance();
                 ResourceGroupPriority::High
             } else {
                 return Err(self.err_here("expected LOW, MEDIUM, or HIGH resource group priority"));
             };
             Ok(Some(ResourceGroupOption::Priority(priority)))
         } else if self.is_kw("BURSTABLE") {
-            self.bump();
+            self.advance();
             let policy = if self.is_op("=") {
-                self.bump();
+                self.advance();
                 if self.is_kw("UNLIMITED") {
-                    self.bump();
+                    self.advance();
                     ResourceGroupBurstable::Unlimited
                 } else if self.is_kw("MODERATED") {
-                    self.bump();
+                    self.advance();
                     ResourceGroupBurstable::Moderated
                 } else if self.is_kw("OFF") {
-                    self.bump();
+                    self.advance();
                     ResourceGroupBurstable::Off
                 } else {
                     // Go leaves its zero-value enum here. An unexpected token
@@ -175,21 +175,21 @@ impl Parser {
             };
             Ok(Some(ResourceGroupOption::Burstable(policy)))
         } else if self.is_kw("QUERY_LIMIT") {
-            self.bump();
+            self.advance();
             self.accept_eq();
             if self.is_kw("NULL") {
-                self.bump();
+                self.advance();
                 return Ok(Some(ResourceGroupOption::QueryLimit(Vec::new())));
             }
             self.expect_op("(")?;
             let mut options = Vec::new();
             loop {
                 if self.is_op(")") {
-                    self.bump();
+                    self.advance();
                     break;
                 }
                 if self.is_op(",") {
-                    self.bump();
+                    self.advance();
                 }
                 if let Some(option) = self.parse_runaway_option()? {
                     if duplicate_runaway_option(&options, &option) {
@@ -199,34 +199,34 @@ impl Parser {
                 } else if self.at_eof() {
                     return Err(self.err_here("unclosed '(' in QUERY_LIMIT"));
                 } else if self.is_op(")") {
-                    self.bump();
+                    self.advance();
                     break;
                 } else {
                     // The Go source skips an unexpected token and keeps
                     // looking for a known sub-option or the closing paren.
-                    self.bump();
+                    self.advance();
                 }
             }
             Ok(Some(ResourceGroupOption::QueryLimit(options)))
         } else if self.is_kw("BACKGROUND") {
-            self.bump();
+            self.advance();
             self.accept_eq();
             if self.is_kw("NULL") {
-                self.bump();
+                self.advance();
                 return Ok(Some(ResourceGroupOption::Background(Vec::new())));
             }
             self.expect_op("(")?;
             let mut options = Vec::new();
             loop {
                 if self.is_op(")") {
-                    self.bump();
+                    self.advance();
                     break;
                 }
                 if self.is_op(",") {
-                    self.bump();
+                    self.advance();
                 }
                 if self.is_kw("TASK_TYPES") {
-                    self.bump();
+                    self.advance();
                     self.accept_eq();
                     let tasks = if self.peek().kind == TokenKind::Str {
                         let token = self.bump();
@@ -240,7 +240,7 @@ impl Parser {
                     }
                     options.push(option);
                 } else if self.is_kw("UTILIZATION_LIMIT") {
-                    self.bump();
+                    self.advance();
                     self.accept_eq();
                     if self.peek().kind != TokenKind::IntLit {
                         return Err(self.err_here("UTILIZATION_LIMIT requires an integer value"));
@@ -260,11 +260,11 @@ impl Parser {
                     // Unlike QUERY_LIMIT, the Go source accepts EOF here and
                     // restores the options accumulated so far.
                     if self.is_op(")") {
-                        self.bump();
+                        self.advance();
                     }
                     break;
                 } else {
-                    self.bump();
+                    self.advance();
                 }
             }
             Ok(Some(ResourceGroupOption::Background(options)))
@@ -275,7 +275,7 @@ impl Parser {
 
     fn parse_runaway_option(&mut self) -> PResult<Option<ResourceGroupRunawayOption>> {
         if self.is_kw("EXEC_ELAPSED") {
-            self.bump();
+            self.advance();
             self.accept_eq();
             let value = if self.peek().kind == TokenKind::Str {
                 let token = self.bump();
@@ -287,31 +287,31 @@ impl Parser {
                 ResourceGroupRunawayRule::ExecElapsed(value),
             )))
         } else if self.is_kw("PROCESSED_KEYS") {
-            self.bump();
+            self.advance();
             self.accept_eq();
             Ok(Some(ResourceGroupRunawayOption::Rule(
                 ResourceGroupRunawayRule::ProcessedKeys(self.parse_optional_int64_literal()),
             )))
         } else if self.is_kw("RU") {
-            self.bump();
+            self.advance();
             self.accept_eq();
             Ok(Some(ResourceGroupRunawayOption::Rule(
                 ResourceGroupRunawayRule::RequestUnit(self.parse_optional_int64_literal()),
             )))
         } else if self.is_kw("ACTION") {
-            self.bump();
+            self.advance();
             self.accept_eq();
             let action = if self.is_kw("COOLDOWN") {
-                self.bump();
+                self.advance();
                 ResourceGroupRunawayAction::Cooldown
             } else if self.is_kw("KILL") {
-                self.bump();
+                self.advance();
                 ResourceGroupRunawayAction::Kill
             } else if self.is_kw("DRYRUN") {
-                self.bump();
+                self.advance();
                 ResourceGroupRunawayAction::DryRun
             } else if self.is_kw("SWITCH_GROUP") {
-                self.bump();
+                self.advance();
                 self.expect_op("(")?;
                 let name = self.parse_resource_group_token_name();
                 self.expect_op(")")?;
@@ -321,25 +321,25 @@ impl Parser {
             };
             Ok(Some(ResourceGroupRunawayOption::Action(action)))
         } else if self.is_kw("WATCH") {
-            self.bump();
+            self.advance();
             self.accept_eq();
             let watch_type = if self.is_kw("SIMILAR") {
-                self.bump();
+                self.advance();
                 RunawayWatchType::Similar
             } else if self.is_kw("EXACT") {
-                self.bump();
+                self.advance();
                 RunawayWatchType::Exact
             } else if self.token_literal_is_at(0, "PLAN") {
-                self.bump();
+                self.advance();
                 RunawayWatchType::Plan
             } else {
                 return Err(self.err_here("expected SIMILAR, EXACT, or PLAN after WATCH"));
             };
             let duration = if self.is_kw("DURATION") {
-                self.bump();
+                self.advance();
                 self.accept_eq();
                 if self.is_kw("UNLIMITED") {
-                    self.bump();
+                    self.advance();
                     None
                 } else if self.peek().kind == TokenKind::Str {
                     let token = self.bump();
@@ -377,7 +377,7 @@ impl Parser {
 
     fn accept_eq(&mut self) {
         if self.is_op("=") {
-            self.bump();
+            self.advance();
         }
     }
 }

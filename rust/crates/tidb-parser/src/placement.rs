@@ -29,7 +29,7 @@ struct CountOptionSpec {
     must_be_positive: bool,
 }
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     pub(crate) fn is_placement_policy_source_statement(&self) -> bool {
         ((self.is_kw("CREATE") || self.is_kw("ALTER") || self.is_kw("DROP"))
             && self.is_kw_at(1, "PLACEMENT")
@@ -60,7 +60,7 @@ impl Parser {
     fn parse_create_placement_policy(&mut self) -> PResult<CreatePlacementPolicyStmt> {
         self.expect_kw("CREATE")?;
         let or_replace = if self.is_kw("OR") {
-            self.bump();
+            self.advance();
             self.expect_kw("REPLACE")?;
             true
         } else {
@@ -112,7 +112,7 @@ impl Parser {
         while let Some(option) = self.parse_placement_option()? {
             options.push(option);
             if self.is_op(",") {
-                self.bump();
+                self.advance();
             }
         }
         Ok(options)
@@ -136,15 +136,15 @@ impl Parser {
             _ => None,
         };
         if let Some(constructor) = string_constructor {
-            self.bump();
+            self.advance();
             if self.is_op("=") {
-                self.bump();
+                self.advance();
             }
             let token = self.peek().clone();
             if token.kind != TokenKind::Str {
                 return Err(self.err_here("expected a string placement option value"));
             }
-            self.bump();
+            self.advance();
             let value = self.decode_string(&token.text);
             return Ok(Some(constructor(value)));
         }
@@ -167,15 +167,15 @@ impl Parser {
         let Some(spec) = count_constructor else {
             return Ok(None);
         };
-        self.bump();
+        self.advance();
         if self.is_op("=") {
-            self.bump();
+            self.advance();
         }
         let token = self.peek().clone();
         if token.kind != TokenKind::IntLit {
             return Err(self.err_here("expected an unsigned placement replica count"));
         }
-        self.bump();
+        self.advance();
         let value = token
             .text
             .parse()

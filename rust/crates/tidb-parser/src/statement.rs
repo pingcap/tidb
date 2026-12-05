@@ -22,7 +22,7 @@ use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     // ---- statements ----
 
     pub(crate) fn is_query_start_at(&self, offset: usize) -> bool {

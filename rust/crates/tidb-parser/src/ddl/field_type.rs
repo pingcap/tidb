@@ -20,7 +20,7 @@ use tidb_lexer::TokenKind;
 
 use crate::{PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses a column type: `INT`/`INTEGER`/`BIGINT`/`VARCHAR`/`CHAR`/
     /// `DECIMAL`/`NUMERIC`/`TEXT`/the direct BLOB/TEXT families/`JSON`/`BIT`/`VECTOR`, optionally followed by
     /// `(args...)`. Numeric options use the same ordered state transition as
@@ -152,7 +152,7 @@ impl Parser {
             } else {
                 return Err(self.err_here("expected column type"));
             };
-        self.bump();
+        self.advance();
         // UUID has no parenthesized length in Go's MariaDB compatibility
         // branch; reject `UUID(...)` instead of accidentally treating it as
         // a user-supplied CHAR length after the alias normalization.
@@ -167,16 +167,16 @@ impl Parser {
             // optional length, and NATIONAL VARCHAR/VARCHARACTER with a
             // required length. NATIONAL CHAR VARYING promotes to VARCHAR.
             if self.is_kw("CHAR") || self.is_kw("CHARACTER") {
-                self.bump();
+                self.advance();
                 if self.is_kw("VARYING") || self.is_kw("VARCHAR") || self.is_kw("VARCHARACTER") {
-                    self.bump();
+                    self.advance();
                     name = "VARCHAR";
                     requires_type_arg = true;
                 } else {
                     name = "CHAR";
                 }
             } else if self.is_kw("VARCHAR") || self.is_kw("VARCHARACTER") {
-                self.bump();
+                self.advance();
                 name = "VARCHAR";
                 requires_type_arg = true;
             } else {
@@ -187,7 +187,7 @@ impl Parser {
         } else if char_type
             && (self.is_kw("VARYING") || self.is_kw("VARCHAR") || self.is_kw("VARCHARACTER"))
         {
-            self.bump();
+            self.advance();
             name = "VARCHAR";
             requires_type_arg = true;
         }
@@ -196,21 +196,21 @@ impl Parser {
         // is a LONG spelling, exactly like `parseFieldType`.
         if long_type {
             if self.is_kw("VARBINARY") || self.is_kw("BYTE") {
-                self.bump();
+                self.advance();
                 name = "MEDIUMBLOB";
             } else if self.is_kw("VARCHAR") || self.is_kw("VARCHARACTER") {
-                self.bump();
+                self.advance();
             } else if (self.is_kw("CHAR") || self.is_kw("CHARACTER")) && self.is_kw_at(1, "VARYING")
             {
-                self.bump();
-                self.bump();
+                self.advance();
+                self.advance();
             }
         }
         // The yacc production accepts PRECISION only after DOUBLE/FLOAT8;
         // `REAL PRECISION` remains invalid, exactly as Go's separate REAL
         // branch leaves PRECISION unconsumed.
         if accepts_double_precision && self.is_kw("PRECISION") {
-            self.bump();
+            self.advance();
         }
         let mut args: Vec<ColumnTypeArg> = Vec::new();
         // Go's VECTOR field-type production accepts an optional element-type
@@ -218,9 +218,9 @@ impl Parser {
         // canonical Float32 vector and restores as bare VECTOR; DOUBLE/FLOAT8
         // is deliberately a parse error rather than a second vector type.
         if name == "VECTOR" && self.is_op("<") {
-            self.bump();
+            self.advance();
             if self.is_kw("FLOAT") || self.is_kw("FLOAT4") {
-                self.bump();
+                self.advance();
             } else {
                 return Err(self.err_here("only VECTOR<FLOAT> is supported"));
             }
@@ -244,13 +244,13 @@ impl Parser {
                     let token = self.peek().clone();
                     let value = match token.kind {
                         TokenKind::Str => {
-                            self.bump();
+                            self.advance();
                             ColumnTypeArg::text(
                                 self.decode_string(&token.text).trim_end_matches(' '),
                             )
                         }
                         TokenKind::HexLit | TokenKind::BitLit => {
-                            self.bump();
+                            self.advance();
                             ColumnTypeArg::Bytes(
                                 decode_enum_set_binary_literal(&token.text, token.kind)
                                     .ok_or_else(|| {
@@ -264,7 +264,7 @@ impl Parser {
                     if !self.is_op(",") {
                         break;
                     }
-                    self.bump();
+                    self.advance();
                 }
             }
             self.expect_op(")")?;
@@ -373,13 +373,13 @@ impl Parser {
         let mut zerofill = false;
         loop {
             if self.is_kw("UNSIGNED") {
-                self.bump();
+                self.advance();
                 unsigned = true;
             } else if self.is_kw("SIGNED") {
-                self.bump();
+                self.advance();
                 unsigned = false;
             } else if self.is_kw("ZEROFILL") {
-                self.bump();
+                self.advance();
                 zerofill = true;
                 unsigned = true;
             } else {
@@ -391,7 +391,7 @@ impl Parser {
     /// Parses one type argument (a precision/scale/length): a plain integer.
     fn parse_type_arg(&mut self) -> PResult<String> {
         if self.peek().kind == TokenKind::IntLit {
-            Ok(self.bump().text)
+            Ok(self.bump().text.into_owned())
         } else {
             Err(self.err_here("expected integer type argument"))
         }
@@ -403,7 +403,7 @@ impl Parser {
         if !self.is_op("(") {
             return Ok(false);
         }
-        self.bump();
+        self.advance();
         args.push(ColumnTypeArg::text(self.parse_type_arg()?));
         self.expect_op(")")?;
         Ok(true)
@@ -414,10 +414,10 @@ impl Parser {
         if !self.is_op("(") {
             return Ok(());
         }
-        self.bump();
+        self.advance();
         args.push(ColumnTypeArg::text(self.parse_type_arg()?));
         if self.is_op(",") {
-            self.bump();
+            self.advance();
             args.push(ColumnTypeArg::text(self.parse_type_arg()?));
         }
         self.expect_op(")")
@@ -513,7 +513,7 @@ pub(super) fn canonical_field_charset(name: &str) -> Option<&'static str> {
 /// reserved `POINT`/`SPATIAL` spellings handled directly in the parser).  The
 /// hand parser's `geometryTypeNames` map recognizes these six names and
 /// restores every one as the single `GEOMETRY` FieldType spelling.
-fn geometry_type_name(token: &tidb_lexer::Token) -> Option<&'static str> {
+fn geometry_type_name(token: &tidb_lexer::BorrowedToken<'_>) -> Option<&'static str> {
     if !matches!(token.kind, TokenKind::Ident | TokenKind::Keyword) {
         return None;
     }

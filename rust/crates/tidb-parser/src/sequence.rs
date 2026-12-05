@@ -22,7 +22,7 @@ use tidb_lexer::TokenKind;
 
 use crate::{PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses `CREATE SEQUENCE [IF NOT EXISTS] name [options...]`.
     pub(crate) fn parse_create_sequence(&mut self) -> PResult<CreateSequenceStmt> {
         self.expect_kw("CREATE")?;
@@ -79,7 +79,7 @@ impl Parser {
             if !self.is_op(",") {
                 break;
             }
-            self.bump();
+            self.advance();
         }
         Ok(DropSequenceStmt { if_exists, names })
     }
@@ -93,7 +93,7 @@ impl Parser {
         self.expect_token_literal("RELOAD")?;
         self.expect_token_literal("TLS")?;
         let no_rollback_on_error = if self.is_kw("NO") {
-            self.bump();
+            self.advance();
             self.expect_kw("ROLLBACK")?;
             self.expect_kw("ON")?;
             self.expect_kw("ERROR")?;
@@ -113,13 +113,13 @@ impl Parser {
         let range_name = self.parse_non_string_ident_like_name()?;
 
         let placement = if self.is_kw("PLACEMENT") {
-            self.bump();
+            self.advance();
             self.expect_kw("POLICY")?;
             if self.is_op("=") {
-                self.bump();
+                self.advance();
             }
             let policy = if self.is_kw("DEFAULT") {
-                self.bump();
+                self.advance();
                 "default".to_owned()
             } else {
                 self.parse_non_string_ident_like_name()?
@@ -139,66 +139,66 @@ impl Parser {
     /// untouched when the next token belongs to another production.
     fn parse_sequence_option(&mut self) -> PResult<Option<SequenceOption>> {
         let option = if self.is_kw("INCREMENT") {
-            self.bump();
+            self.advance();
             if self.is_kw("BY") || self.is_op("=") {
-                self.bump();
+                self.advance();
             }
             SequenceOption::IncrementBy(self.parse_sequence_integer()?)
         } else if self.is_kw("START") {
-            self.bump();
+            self.advance();
             if self.is_kw("WITH") || self.is_op("=") {
-                self.bump();
+                self.advance();
             }
             SequenceOption::StartWith(self.parse_sequence_integer()?)
         } else if self.is_kw("MINVALUE") {
-            self.bump();
+            self.advance();
             if self.is_op("=") {
-                self.bump();
+                self.advance();
             }
             SequenceOption::MinValue(self.parse_sequence_integer()?)
         } else if self.is_kw("NOMINVALUE") {
-            self.bump();
+            self.advance();
             SequenceOption::NoMinValue
         } else if self.is_kw("NO") {
-            self.bump();
+            self.advance();
             if self.is_kw("MINVALUE") {
-                self.bump();
+                self.advance();
                 SequenceOption::NoMinValue
             } else if self.is_kw("MAXVALUE") {
-                self.bump();
+                self.advance();
                 SequenceOption::NoMaxValue
             } else if self.is_kw("CACHE") {
-                self.bump();
+                self.advance();
                 SequenceOption::NoCache
             } else if self.is_kw("CYCLE") {
-                self.bump();
+                self.advance();
                 SequenceOption::NoCycle
             } else {
                 return Err(self.err_here("expected MINVALUE, MAXVALUE, CACHE, or CYCLE after NO"));
             }
         } else if self.is_kw("MAXVALUE") {
-            self.bump();
+            self.advance();
             if self.is_op("=") {
-                self.bump();
+                self.advance();
             }
             SequenceOption::MaxValue(self.parse_sequence_integer()?)
         } else if self.is_kw("NOMAXVALUE") {
-            self.bump();
+            self.advance();
             SequenceOption::NoMaxValue
         } else if self.is_kw("CACHE") {
-            self.bump();
+            self.advance();
             if self.is_op("=") {
-                self.bump();
+                self.advance();
             }
             SequenceOption::Cache(self.parse_sequence_integer()?)
         } else if self.is_kw("NOCACHE") {
-            self.bump();
+            self.advance();
             SequenceOption::NoCache
         } else if self.is_kw("CYCLE") {
-            self.bump();
+            self.advance();
             SequenceOption::Cycle
         } else if self.is_kw("NOCYCLE") {
-            self.bump();
+            self.advance();
             SequenceOption::NoCycle
         } else {
             return Ok(None);
@@ -215,9 +215,9 @@ impl Parser {
         if !self.is_kw("RESTART") {
             return Ok(None);
         }
-        self.bump();
+        self.advance();
         if self.is_kw("WITH") || self.is_op("=") {
-            self.bump();
+            self.advance();
             Ok(Some(SequenceOption::RestartWith(
                 self.parse_sequence_integer()?,
             )))
@@ -230,11 +230,11 @@ impl Parser {
     /// narrower range at the translation boundary.
     fn parse_sequence_integer(&mut self) -> PResult<i64> {
         let negative = if self.is_op("-") {
-            self.bump();
+            self.advance();
             true
         } else {
             if self.is_op("+") {
-                self.bump();
+                self.advance();
             }
             false
         };
@@ -242,7 +242,7 @@ impl Parser {
         if token.kind != TokenKind::IntLit {
             return Err(self.err_here("expected an integer sequence-option value"));
         }
-        self.bump();
+        self.advance();
         let value: u64 = token
             .text
             .parse()

@@ -23,22 +23,22 @@ use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     pub(crate) fn parse_trace(&mut self) -> PResult<TraceStmt> {
         self.expect_kw("TRACE")?;
         let mut format = "row".to_string();
         let mut trace_plan = false;
         let mut trace_plan_target = String::new();
         if self.is_kw("PLAN") {
-            self.bump();
+            self.advance();
             trace_plan = true;
             if self.is_kw("TARGET") {
-                self.bump();
+                self.advance();
                 self.expect_op("=")?;
                 trace_plan_target = self.parse_misc_string("TRACE PLAN target")?;
             }
         } else if self.is_kw("FORMAT") {
-            self.bump();
+            self.advance();
             self.expect_op("=")?;
             format = self.parse_misc_string("TRACE format")?;
         }
@@ -74,17 +74,17 @@ impl Parser {
     pub(crate) fn parse_kill(&mut self) -> PResult<KillStmt> {
         self.expect_kw("KILL")?;
         let tidb_extension = if self.is_kw("TIDB") {
-            self.bump();
+            self.advance();
             true
         } else {
             false
         };
         let query = if self.is_kw("QUERY") {
-            self.bump();
+            self.advance();
             true
         } else {
             if self.is_kw("CONNECTION") {
-                self.bump();
+                self.advance();
             }
             false
         };
@@ -117,7 +117,7 @@ impl Parser {
         }
         // Go `p.expectAny(eq, assignmentEq)`.
         if self.is_op(":=") {
-            self.bump();
+            self.advance();
         } else {
             self.expect_op("=")?;
         }
@@ -136,12 +136,12 @@ impl Parser {
     pub(crate) fn parse_recommend_stmt(&mut self) -> PResult<RecommendIndexStmt> {
         self.expect_kw("RECOMMEND")?;
         if self.is_kw("INDEX") {
-            self.bump();
+            self.advance();
         }
         if self.is_kw("RUN") {
-            self.bump();
+            self.advance();
             let sql = if self.is_kw("FOR") {
-                self.bump();
+                self.advance();
                 if self.peek().kind == TokenKind::Str {
                     Some(self.parse_misc_string("recommendation SQL")?)
                 } else {
@@ -151,7 +151,7 @@ impl Parser {
                 None
             };
             let options = if self.is_kw("WITH") {
-                self.bump();
+                self.advance();
                 self.parse_recommend_options()?
             } else {
                 Vec::new()
@@ -173,14 +173,14 @@ impl Parser {
             };
             Ok(RecommendIndexStmt::ReturnResult { sql, options })
         } else if self.is_kw("SHOW") {
-            self.bump();
+            self.advance();
             if self.is_kw("OPTION") {
-                self.bump();
+                self.advance();
             }
             Ok(RecommendIndexStmt::ShowOption)
         } else if self.is_kw("APPLY") || self.is_kw("IGNORE") {
             let apply = self.is_kw("APPLY");
-            self.bump();
+            self.advance();
             let id = if self.peek().kind == TokenKind::IntLit {
                 self.parse_misc_i64("recommendation ID")?
             } else {
@@ -192,13 +192,13 @@ impl Parser {
                 RecommendIndexStmt::Ignore(id)
             })
         } else if self.is_kw("SET") {
-            self.bump();
+            self.advance();
             Ok(RecommendIndexStmt::Set(self.parse_recommend_options()?))
         } else if self.is_kw("STATUS") {
-            self.bump();
+            self.advance();
             Ok(RecommendIndexStmt::Status)
         } else if self.is_kw("CANCEL") {
-            self.bump();
+            self.advance();
             Ok(RecommendIndexStmt::Cancel)
         } else {
             let action = self.bump().text.to_lowercase();
@@ -227,7 +227,7 @@ impl Parser {
         self.expect_op("(")?;
         let mut columns = vec![self.parse_column_name_path()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             columns.push(self.parse_column_name_path()?);
         }
         self.expect_op(")")?;
@@ -242,10 +242,10 @@ impl Parser {
 
     pub(crate) fn parse_server_control(&mut self) -> PResult<ServerControlStmt> {
         if self.is_kw("SHUTDOWN") {
-            self.bump();
+            self.advance();
             Ok(ServerControlStmt::Shutdown)
         } else if self.is_kw("RESTART") {
-            self.bump();
+            self.advance();
             Ok(ServerControlStmt::Restart)
         } else {
             self.expect_kw("HELP")?;
@@ -259,7 +259,7 @@ impl Parser {
         self.expect_kw("CALIBRATE")?;
         self.expect_kw("RESOURCE")?;
         if self.is_kw("WORKLOAD") {
-            self.bump();
+            self.advance();
             let value = self.bump().text.to_ascii_uppercase();
             let workload = match value.as_str() {
                 "TPCC" => CalibrateWorkload::Tpcc,
@@ -278,15 +278,15 @@ impl Parser {
         let mut options = Vec::new();
         while !self.at_eof() && !self.is_op(";") {
             if self.is_op(",") {
-                self.bump();
+                self.advance();
             }
             let kind = self.peek().text.to_ascii_uppercase();
             if !matches!(kind.as_str(), "START_TIME" | "END_TIME" | "DURATION") {
                 break;
             }
-            self.bump();
+            self.advance();
             if self.is_op("=") {
-                self.bump();
+                self.advance();
             }
             let option = match kind.as_str() {
                 "START_TIME" => CalibrateResourceOption::StartTime(self.parse_expr(prec::NONE)?),
@@ -295,7 +295,7 @@ impl Parser {
                     CalibrateResourceOption::DurationString(self.bumped_string())
                 }
                 _ if self.is_kw("INTERVAL") => {
-                    self.bump();
+                    self.advance();
                     let value = self.parse_expr(prec::NONE)?;
                     let unit = self.parse_name_or_keyword()?;
                     CalibrateResourceOption::DurationInterval { value, unit }
@@ -346,7 +346,7 @@ impl Parser {
             if !self.is_op(",") {
                 break;
             }
-            self.bump();
+            self.advance();
         }
         Ok(options)
     }

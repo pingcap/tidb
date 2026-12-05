@@ -18,7 +18,7 @@ use tidb_ast::{CreateTableSplit, CreateTableSplitTarget};
 
 use crate::{PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Direct port of the final `[SPLIT ...]` loop in Go's
     /// `HandParser.parseCreateTableStmt`. It runs after the GLOBAL TEMPORARY
     /// `ON COMMIT` tail, while AST restore intentionally places the payload
@@ -26,20 +26,20 @@ impl Parser {
     pub(super) fn parse_create_table_splits(&mut self) -> PResult<Vec<CreateTableSplit>> {
         let mut splits = Vec::new();
         while self.is_kw("SPLIT") {
-            self.bump();
+            self.advance();
             // Go accepts but canonicalizes away the optional REGION word.
             if self.is_kw("REGION") {
-                self.bump();
+                self.advance();
             }
             let target = if self.is_kw("PRIMARY") {
-                self.bump();
+                self.advance();
                 self.expect_kw("KEY")?;
                 CreateTableSplitTarget::PrimaryKey
             } else if self.is_kw("INDEX") {
-                self.bump();
+                self.advance();
                 CreateTableSplitTarget::Index(self.parse_non_string_ident_like_name()?)
             } else if self.is_kw("TABLE") {
-                self.bump();
+                self.advance();
                 CreateTableSplitTarget::Table
             } else if self.is_kw("BY") || self.is_kw("BETWEEN") {
                 // Go's `parseSplitIndexOption` treats the value grammar as

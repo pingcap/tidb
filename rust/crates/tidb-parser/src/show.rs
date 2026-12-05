@@ -45,7 +45,7 @@ fn show_stmt(tp: ShowStmtType) -> ShowStmt {
     show
 }
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses the currently typed ordinary `SHOW` inspection forms after the
     /// top-level dispatcher has excluded bindings and security-owned forms.
     pub(crate) fn parse_show_inspection(&mut self) -> PResult<AdminStmt> {
@@ -69,16 +69,16 @@ impl Parser {
             return self.parse_show_masking_policies();
         }
         if self.is_kw("MASTER") {
-            self.bump();
+            self.advance();
             self.expect_keyword_or_ident("STATUS")?;
             return Ok(AdminStmt::Show(Box::new(show_stmt(ShowStmtType::MasterStatus))));
         }
         if self.is_kw("PRIVILEGES") {
-            self.bump();
+            self.advance();
             return Ok(AdminStmt::Show(Box::new(show_stmt(ShowStmtType::Privileges))));
         }
         if self.is_kw("BUILTINS") {
-            self.bump();
+            self.advance();
             return Ok(AdminStmt::Show(Box::new(show_stmt(ShowStmtType::Builtins))));
         }
         if let Some(show) = self.parse_common_show_inspection()? {
@@ -95,45 +95,45 @@ impl Parser {
             return self.parse_show_status();
         }
         if self.is_kw("WARNINGS") {
-            self.bump();
+            self.advance();
             return self.show_with_like_or_where(ShowStmtType::Warnings);
         }
         if self.is_kw("ERRORS") {
-            self.bump();
+            self.advance();
             return self.show_with_like_or_where(ShowStmtType::Errors);
         }
         if self.is_kw("COUNT") {
             return self.parse_show_count_warnings_or_errors();
         }
         if self.is_kw("COLLATION") {
-            self.bump();
+            self.advance();
             return self.show_with_like_or_where(ShowStmtType::Collation);
         }
         if let Some(show) = self.parse_show_charset()? {
             return Ok(show);
         }
         if self.is_kw("ENGINES") {
-            self.bump();
+            self.advance();
             return self.show_with_like_or_where(ShowStmtType::Engines);
         }
         if self.peek().text.eq_ignore_ascii_case("STATS_LOCKED") {
-            self.bump();
+            self.advance();
             return self.show_with_like_or_where(ShowStmtType::StatsLocked);
         }
         if self.peek().text.eq_ignore_ascii_case("STATS_BUCKETS") {
-            self.bump();
+            self.advance();
             return self.show_with_like_or_where(ShowStmtType::StatsBuckets);
         }
         if self.is_kw("STATS_HISTOGRAMS") {
-            self.bump();
+            self.advance();
             return self.show_with_like_or_where(ShowStmtType::StatsHistograms);
         }
         if self.is_kw("STATS_TOPN") {
-            self.bump();
+            self.advance();
             return self.show_with_like_or_where(ShowStmtType::StatsTopN);
         }
         if self.is_kw("DATABASES") {
-            self.bump();
+            self.advance();
             return self.show_with_like_or_where(ShowStmtType::Databases);
         }
         if self.is_kw("TABLES") || (self.is_kw("FULL") && self.is_kw_at(1, "TABLES")) {
@@ -193,7 +193,7 @@ impl Parser {
             _ => None,
         };
         if let Some((kind, with_database, with_filter)) = generic {
-            self.bump();
+            self.advance();
             let mut show = show_stmt(kind);
             if with_database {
                 show.db_name = self.parse_show_database_name_opt().unwrap_or_default();
@@ -206,68 +206,68 @@ impl Parser {
 
         match head.as_str() {
             "DATABASES" => {
-                self.bump();
+                self.advance();
                 self.show_with_like_or_where(ShowStmtType::Databases).map(Some)
             }
             "ENGINES" => {
-                self.bump();
+                self.advance();
                 self.show_with_like_or_where(ShowStmtType::Engines).map(Some)
             }
             "COLLATION" => {
-                self.bump();
+                self.advance();
                 self.show_with_like_or_where(ShowStmtType::Collation).map(Some)
             }
             "ERRORS" => {
-                self.bump();
+                self.advance();
                 self.show_with_like_or_where(ShowStmtType::Errors).map(Some)
             }
             "CHARSET" => {
-                self.bump();
+                self.advance();
                 self.show_with_like_or_where(ShowStmtType::Charset).map(Some)
             }
             "PRIVILEGES" => {
-                self.bump();
+                self.advance();
                 Ok(Some(AdminStmt::Show(Box::new(show_stmt(
                     ShowStmtType::Privileges,
                 )))))
             }
             "BUILTINS" => {
-                self.bump();
+                self.advance();
                 Ok(Some(AdminStmt::Show(Box::new(show_stmt(
                     ShowStmtType::Builtins,
                 )))))
             }
             "STATS_LOCKED" => {
-                self.bump();
+                self.advance();
                 self.show_with_like_or_where(ShowStmtType::StatsLocked).map(Some)
             }
             "STATS_BUCKETS" => {
-                self.bump();
+                self.advance();
                 self.show_with_like_or_where(ShowStmtType::StatsBuckets).map(Some)
             }
             "STATS_HISTOGRAMS" => {
-                self.bump();
+                self.advance();
                 self.show_with_like_or_where(ShowStmtType::StatsHistograms).map(Some)
             }
             "STATS_TOPN" => {
-                self.bump();
+                self.advance();
                 self.show_with_like_or_where(ShowStmtType::StatsTopN).map(Some)
             }
             "OPEN" => {
-                self.bump();
+                self.advance();
                 self.expect_kw("TABLES")?;
                 self.show_with_database_name_opt(ShowStmtType::OpenTables).map(Some)
             }
             "MATERIALIZED" if self.is_word_at(0, "MATERIALIZED") => self.parse_show_materialized_view().map(Some),
             "TABLE" if self.keyword_or_ident_is_at(1, "STATUS") => {
-                self.bump();
-                self.bump();
+                self.advance();
+                self.advance();
                 self.show_with_database_name_opt(ShowStmtType::TableStatus).map(Some)
             }
             "PLACEMENT" => {
-                self.bump();
+                self.advance();
                 let tp = if self.token_literal_is_at(0, "LABELS") {
-                    self.bump();
+                    self.advance();
                     ShowStmtType::PlacementLabels
                 } else {
                     ShowStmtType::Placement
@@ -275,20 +275,20 @@ impl Parser {
                 self.show_with_like_or_where(tp).map(Some)
             }
             "BINDING_CACHE" if self.keyword_or_ident_is_at(1, "STATUS") => {
-                self.bump();
-                self.bump();
+                self.advance();
+                self.advance();
                 Ok(Some(AdminStmt::Show(Box::new(show_stmt(
                     ShowStmtType::BindingCacheStatus,
                 )))))
             }
             "PROFILE" => {
-                self.bump();
+                self.advance();
                 Ok(Some(self.parse_show_profile_tail()?))
             }
             "EXTENDED" => {
-                self.bump();
+                self.advance();
                 let full = if self.keyword_or_ident_is_at(0, "FULL") {
-                    self.bump();
+                    self.advance();
                     true
                 } else {
                     false
@@ -300,12 +300,12 @@ impl Parser {
                 }
                 // The tail's ordinary keyword check is bypassed only for the
                 // source's literal-driven COLUMNS/FIELDS word.
-                self.bump();
+                self.advance();
                 self.parse_show_columns_after_head(full, true).map(Some)
             }
             "SLAVE" if self.keyword_or_ident_is_at(1, "STATUS") => {
-                self.bump();
-                self.bump();
+                self.advance();
+                self.advance();
                 Ok(Some(AdminStmt::Show(Box::new(show_stmt(
                     ShowStmtType::ReplicaStatus,
                 )))))
@@ -317,9 +317,9 @@ impl Parser {
     /// Go `"SHOW" CharsetKw ShowLikeOrWhereOpt`.
     fn parse_show_charset(&mut self) -> PResult<Option<AdminStmt>> {
         if self.is_kw("CHARSET") {
-            self.bump();
+            self.advance();
         } else if self.is_kw("CHARACTER") || self.is_kw("CHAR") {
-            self.bump();
+            self.advance();
             self.expect_kw("SET")?;
         } else {
             return Ok(None);
@@ -331,10 +331,10 @@ impl Parser {
     /// `PatternLikeOrIlikeExpr` with `Escape: '\\'`), `WHERE` sets `Where`.
     pub(crate) fn parse_show_like_or_where(&mut self, show: &mut ShowStmt) -> PResult<()> {
         if self.is_kw("LIKE") {
-            self.bump();
+            self.advance();
             show.pattern = Some(self.parse_expr(prec::UNARY)?);
         } else if self.is_kw("WHERE") {
-            self.bump();
+            self.advance();
             show.r#where = Some(self.parse_expr(prec::NONE)?);
         }
         Ok(())
@@ -353,19 +353,19 @@ impl Parser {
     /// MATERIALIZED VIEW TableName REMAIN_LOGS` and `SHOW MATERIALIZED VIEW
     /// LOG ON TableName WAIT_PURGE`.
     fn parse_show_materialized_view(&mut self) -> PResult<AdminStmt> {
-        self.bump(); // MATERIALIZED
+        self.advance(); // MATERIALIZED
         if self.is_word_at(0, "VIEWS") {
-            self.bump();
+            self.advance();
             return self.show_with_database_name_opt(ShowStmtType::MaterializedViews);
         }
         self.expect_kw("VIEW")?;
         if self.is_kw("LOGS") {
-            self.bump();
+            self.advance();
             return self.show_with_database_name_opt(ShowStmtType::MaterializedViewLogs);
         }
         let (tp, suffix) = if self.is_kw("LOG") && self.is_kw_at(1, "ON") {
-            self.bump();
-            self.bump();
+            self.advance();
+            self.advance();
             (ShowStmtType::MaterializedViewLogWaitPurge, "wait_purge")
         } else {
             (ShowStmtType::MaterializedViewRemainLogs, "remain_logs")
@@ -387,7 +387,7 @@ impl Parser {
         if !self.is_kw("OPEN") {
             return Ok(None);
         }
-        self.bump();
+        self.advance();
         self.expect_kw("TABLES")?;
         self.show_with_database_name_opt(ShowStmtType::OpenTables).map(Some)
     }
@@ -445,7 +445,7 @@ impl Parser {
             // `line 1 column 16 near "LOGS" ` (oracle m22), not the
             // BINARY-rooted error a miss here would otherwise raise.
             if !(self.token_literal_is_at(1, "LOG") && self.keyword_or_ident_is_at(2, "STATUS")) {
-                self.bump();
+                self.advance();
                 return Err(self.err_here("expected LOG STATUS after BINARY"));
             }
             (ShowStmtType::BinlogStatus, 3, false, false)
@@ -464,7 +464,7 @@ impl Parser {
             return Ok(None);
         };
         for _ in 0..words {
-            self.bump();
+            self.advance();
         }
         let mut show = show_stmt(kind);
         show.full = full;
@@ -479,7 +479,7 @@ impl Parser {
 
     fn parse_show_import(&mut self) -> PResult<AdminStmt> {
         let raw = if self.is_kw("RAW") {
-            self.bump();
+            self.advance();
             true
         } else {
             false
@@ -487,7 +487,7 @@ impl Parser {
         self.expect_kw("IMPORT")?;
         if self.is_kw("JOB") || self.is_kw("JOBS") {
             let singular = self.is_kw("JOB");
-            self.bump();
+            self.advance();
             let job_id = if singular {
                 let token = self.bump();
                 if token.kind != TokenKind::IntLit {
@@ -515,7 +515,7 @@ impl Parser {
         }
         if self.is_kw("GROUP") || self.is_kw("GROUPS") {
             let singular = self.is_kw("GROUP");
-            self.bump();
+            self.advance();
             let group_key = if singular {
                 let token = self.bump();
                 if token.kind != TokenKind::Str {
@@ -544,7 +544,7 @@ impl Parser {
         } else {
             return Err(self.err_here("expected DISTRIBUTION JOB or JOBS"));
         };
-        self.bump();
+        self.advance();
         let mut show = show_stmt(ShowStmtType::DistributionJobs);
         if singular {
             show.distribution_job_id = match self.parse_expr(prec::NONE)? {
@@ -568,20 +568,20 @@ impl Parser {
     fn parse_show_placement_tail(&mut self) -> PResult<AdminStmt> {
         let mut show = show_stmt(ShowStmtType::Placement);
         if self.token_literal_is_at(0, "LABELS") {
-            self.bump();
+            self.advance();
             show.tp = ShowStmtType::PlacementLabels;
             self.parse_show_like_or_where(&mut show)?;
         } else if self.is_kw("FOR") {
-            self.bump();
+            self.advance();
             if self.is_kw("DATABASE") || self.is_kw("SCHEMA") {
-                self.bump();
+                self.advance();
                 show.tp = ShowStmtType::PlacementForDatabase;
                 show.db_name = self.parse_non_string_ident_like_name()?;
             } else if self.is_kw("TABLE") {
-                self.bump();
+                self.advance();
                 show.table = Some(self.parse_table_name()?);
                 if self.is_kw("PARTITION") {
-                    self.bump();
+                    self.advance();
                     show.tp = ShowStmtType::PlacementForPartition;
                     show.partition = self.parse_non_string_ident_like_name()?;
                 } else {
@@ -633,18 +633,18 @@ impl Parser {
                 break;
             };
             for _ in 0..words {
-                self.bump();
+                self.advance();
             }
             types.push(kind);
             if self.is_op(",") {
-                self.bump();
+                self.advance();
                 type_required = true;
             } else {
                 break;
             }
         }
         let query_id = if self.is_kw("FOR") {
-            self.bump();
+            self.advance();
             self.expect_kw("QUERY")?;
             let token = self.bump();
             if token.kind != TokenKind::IntLit {
@@ -660,7 +660,7 @@ impl Parser {
             None
         };
         let limit = if self.is_kw("LIMIT") {
-            self.bump();
+            self.advance();
             Some(self.parse_limit()?)
         } else {
             None
@@ -679,7 +679,7 @@ impl Parser {
         let mut show = show_stmt(ShowStmtType::MaskingPolicies);
         show.table = Some(self.parse_table_name()?);
         if self.is_kw("WHERE") {
-            self.bump();
+            self.advance();
             show.r#where = Some(self.parse_expr(prec::NONE)?);
         }
         Ok(AdminStmt::Show(Box::new(show)))
@@ -699,7 +699,7 @@ impl Parser {
         } else {
             return Err(self.err_here("expected WARNINGS or ERRORS"));
         };
-        self.bump();
+        self.advance();
         let mut show = show_stmt(tp);
         show.count_warnings_or_errors = true;
         self.parse_show_like_or_where(&mut show)?;
@@ -712,24 +712,24 @@ impl Parser {
     fn parse_show_create(&mut self) -> PResult<AdminStmt> {
         self.expect_kw("CREATE")?;
         let show = if self.ident_like_literal_is_at(0, "PLACEMENT") {
-            self.bump();
+            self.advance();
             self.expect_token_literal("POLICY")?;
             let mut show = show_stmt(ShowStmtType::CreatePlacementPolicy);
             show.db_name = self.parse_any_token_name();
             show
         } else if self.ident_like_literal_is_at(0, "RESOURCE") {
-            self.bump();
+            self.advance();
             self.expect_token_literal("GROUP")?;
             let mut show = show_stmt(ShowStmtType::CreateResourceGroup);
             show.resource_group_name = self.parse_any_token_name();
             show
         } else if self.is_word_at(0, "MATERIALIZED") && self.is_kw_at(1, "VIEW") {
             // Go master `SHOW CREATE MATERIALIZED VIEW [LOG ON] TableName`.
-            self.bump();
-            self.bump();
+            self.advance();
+            self.advance();
             let tp = if self.is_kw("LOG") && self.is_kw_at(1, "ON") {
-                self.bump();
-                self.bump();
+                self.advance();
+                self.advance();
                 ShowStmtType::CreateMaterializedViewLog
             } else {
                 ShowStmtType::CreateMaterializedView
@@ -738,10 +738,10 @@ impl Parser {
             show.table = Some(self.parse_table_name()?);
             show
         } else if self.is_kw("DATABASE") || self.is_kw("SCHEMA") {
-            self.bump();
+            self.advance();
             let mut show = show_stmt(ShowStmtType::CreateDatabase);
             if self.is_kw("IF") {
-                self.bump();
+                self.advance();
                 self.expect_kw("NOT")?;
                 self.expect_kw("EXISTS")?;
                 show.if_not_exists = true;
@@ -760,7 +760,7 @@ impl Parser {
             } else {
                 return Err(self.err_here("unsupported SHOW CREATE object"));
             };
-            self.bump();
+            self.advance();
             let mut show = show_stmt(tp);
             let name = self.parse_table_name()?;
             if tp == ShowStmtType::CreateProcedure {
@@ -785,11 +785,11 @@ impl Parser {
     /// Go `GlobalScope`: `GLOBAL` is true; `SESSION` or nothing is false.
     fn parse_show_global_scope(&mut self) -> bool {
         if self.is_kw("GLOBAL") {
-            self.bump();
+            self.advance();
             return true;
         }
         if self.is_kw("SESSION") {
-            self.bump();
+            self.advance();
         }
         false
     }
@@ -810,9 +810,9 @@ impl Parser {
         if !(self.is_kw("INDEX") || self.is_kw("INDEXES") || self.is_kw("KEYS")) {
             return Err(self.err_here("expected INDEX, INDEXES, or KEYS"));
         }
-        self.bump();
+        self.advance();
         if self.is_kw("FROM") || self.is_kw("IN") {
-            self.bump();
+            self.advance();
         } else {
             return Err(self.err_here("expected FROM or IN"));
         }
@@ -833,7 +833,7 @@ impl Parser {
     fn parse_show_tables(&mut self) -> PResult<AdminStmt> {
         let mut show = show_stmt(ShowStmtType::Tables);
         if self.is_kw("FULL") {
-            self.bump();
+            self.advance();
             show.full = true;
         }
         self.expect_kw("TABLES")?;
@@ -856,16 +856,16 @@ impl Parser {
         let mut show = show_stmt(ShowStmtType::TableNextRowId);
         show.table = Some(self.parse_table_name()?);
         if self.is_kw("NEXT_ROW_ID") {
-            self.bump();
+            self.advance();
             return Ok(AdminStmt::Show(Box::new(show)));
         }
         if self.is_kw("PARTITION") {
-            self.bump();
+            self.advance();
             self.expect_op("(")?;
             loop {
                 show.table_partitions.push(self.parse_non_string_ident_like_name()?);
                 if self.is_op(",") {
-                    self.bump();
+                    self.advance();
                 } else {
                     break;
                 }
@@ -873,7 +873,7 @@ impl Parser {
             self.expect_op(")")?;
         }
         if self.is_kw("INDEX") {
-            self.bump();
+            self.advance();
             show.index_name = self.parse_non_string_ident_like_name()?;
         }
         show.tp = if self.is_kw("REGIONS") {
@@ -883,9 +883,9 @@ impl Parser {
         } else {
             return Err(self.err_here("expected NEXT_ROW_ID, REGIONS, or DISTRIBUTIONS"));
         };
-        self.bump();
+        self.advance();
         if self.is_kw("WHERE") {
-            self.bump();
+            self.advance();
             show.r#where = Some(self.parse_expr(prec::NONE)?);
         }
         Ok(AdminStmt::Show(Box::new(show)))
@@ -898,10 +898,10 @@ impl Parser {
         let mut extended = false;
         loop {
             if self.is_kw("EXTENDED") && !extended {
-                self.bump();
+                self.advance();
                 extended = true;
             } else if self.is_kw("FULL") && !full {
-                self.bump();
+                self.advance();
                 full = true;
             } else {
                 break;
@@ -914,7 +914,7 @@ impl Parser {
         if !(self.is_kw("COLUMNS") || self.is_kw("FIELDS")) {
             return Err(self.err_here("expected COLUMNS or FIELDS"));
         }
-        self.bump();
+        self.advance();
         self.parse_show_columns_after_head(full, extended)
     }
 
@@ -926,7 +926,7 @@ impl Parser {
         extended: bool,
     ) -> PResult<AdminStmt> {
         if self.is_kw("FROM") || self.is_kw("IN") {
-            self.bump();
+            self.advance();
         } else {
             return Err(self.err_here("expected FROM or IN"));
         }
@@ -945,7 +945,7 @@ impl Parser {
         if !(self.is_kw("FROM") || self.is_kw("IN")) {
             return None;
         }
-        self.bump();
+        self.advance();
         let database = self.parse_any_token_name();
         (!database.is_empty()).then_some(database)
     }

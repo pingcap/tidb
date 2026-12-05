@@ -17,7 +17,7 @@
 
 use super::*;
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses a plain table reference with an optional `PARTITION
     /// (...)` clause, alias, and any trailing `USE`/`FORCE`/`IGNORE
     /// INDEX` hints — in that exact order (confirmed via `godump

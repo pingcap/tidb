@@ -493,7 +493,7 @@ pub(super) fn in_list(
     let lhs = native_domain(domain).then(|| PackedValues::new(domain, &left_cells, unsigned));
     let collation = function.derived_collation();
     let collator = tidb_datatype::get_collator(collation.name());
-    let cache = function.in_cache.as_deref();
+    let cache = function.extra.get().and_then(|e| e.in_cache.as_deref());
     let mut has_null = vec![cache.is_some_and(|cache| cache.has_null); input.num_rows()];
     result.resize_int64(input.num_rows(), false);
     result.set_nulls(0, input.num_rows(), true);

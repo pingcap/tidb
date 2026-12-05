@@ -297,7 +297,7 @@ fn rand_const_row(function: &ScalarFunction, ctx: &dyn Columns, _: Row<'_>) -> R
 
 /// Go `builtinRandSig.evalReal` / `vecEvalReal`: the signature's generator.
 pub(super) fn rand_next(function: &ScalarFunction, ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    if let Some(generator) = &function.rand_rng { return Ok(Datum::Real(generator.0.gen())); }
+    if let Some(generator) = function.extra.get().and_then(|e| e.rand_rng.as_ref()) { return Ok(Datum::Real(generator.0.gen())); }
     ctx.rand_next().map(Datum::Real).ok_or(EvalError::Unsupported("RAND requires a session"))
 }
 
@@ -553,8 +553,7 @@ fn grouping_method(function: &ScalarFunction, values: &[Datum], _: &dyn Columns)
         return Ok(Datum::Null);
     };
     let metadata = function
-        .grouping_metadata
-        .as_ref()
+        .extra.get().and_then(|e| e.grouping_metadata.as_ref())
         .ok_or(EvalError::Unsupported("Meta data is not initialized"))?;
     Ok(Datum::UInt(metadata.eval(grouping_id as u64)))
 }
@@ -1592,7 +1591,7 @@ impl PbBuiltin {
                             crate::convert_charset::from_binary(
                                 value,
                                 charset,
-                                function.cannot_convert_string_as_warning,
+                                function.extra.get().is_some_and(|e| e.cannot_convert_string_as_warning),
                                 ctx,
                             )
                         } else {
@@ -1671,7 +1670,7 @@ impl PbBuiltin {
                             &values,
                             &types,
                             ctx,
-                            cache_paths.then_some(&function.json_path_cache),
+                            cache_paths.then(|| &function.extra.get_or_init().json_path_cache),
                         )
                     }
                     _ => unreachable!("lazy kernels were handled before evaluating arguments"),
@@ -2117,7 +2116,7 @@ impl PbBuiltin {
                 if left.is_null() {
                     return Ok(Datum::Null);
                 }
-                let cache = function.in_cache.as_deref();
+                let cache = function.extra.get().and_then(|e| e.in_cache.as_deref());
                 let mut has_null = cache.is_some_and(|cache| cache.has_null);
                 let candidates: Vec<_> = if let Some(cache) = cache.filter(|cache| !cache.is_empty()) {
                     let collator = tidb_datatype::get_collator(function.derived_collation().name());
@@ -2229,7 +2228,7 @@ impl PbBuiltin {
                 function.eval_regexp_family(name, values, ctx)
             }
             Kernel::Json if matches!(self.signature, ScalarFuncSig::JsonKeysSig | ScalarFuncSig::JsonKeys2ArgsSig) => {
-                crate::builtin_ext::json::json_keys_row(args, ctx, row, &function.json_path_cache)
+                crate::builtin_ext::json::json_keys_row(args, ctx, row, &function.extra.get_or_init().json_path_cache)
             }
             kernel => {
                 if let Some(result) = self.eval_borrowed_string(function, ctx, row)? {

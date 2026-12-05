@@ -259,8 +259,8 @@ pub fn remove_dup_exprs(exprs: Vec<Expression>) -> Vec<Expression> {
     }
     let mut exists: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut result = Vec::with_capacity(exprs.len());
-    for expr in exprs {
-        let key = expr.clone().hash_code().to_vec();
+    for mut expr in exprs {
+        let key = expr.hash_code().to_vec();
         // Go's condition is `!ok || IsMutableEffectsExpr(expr)`: unseen, or
         // never-deduplicable.
         if !exists.contains(&key) || is_mutable_effects_expr(&expr) {

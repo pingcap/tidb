@@ -280,6 +280,26 @@ impl<'a> Lexer<'a> {
         (out, self.warnings)
     }
 
+    /// Collects the entire borrowed token stream (including the terminal `Eof`).
+    pub fn tokenize_borrowed(self) -> Vec<BorrowedToken<'a>> {
+        self.tokenize_borrowed_with_warnings().0
+    }
+
+    /// Collects borrowed tokens and recoverable scanner warnings without
+    /// allocating for unchanged source spans.
+    pub fn tokenize_borrowed_with_warnings(mut self) -> (Vec<BorrowedToken<'a>>, Vec<String>) {
+        let mut out = Vec::with_capacity((self.r.src().len() / 4 + 2).min(4096));
+        loop {
+            let t = self.next_token_borrowed();
+            let is_eof = t.kind == TokenKind::Eof;
+            out.push(t);
+            if is_eof {
+                break;
+            }
+        }
+        (out, self.warnings)
+    }
+
     /// Returns the next token, applying keyword recognition and the scanner's
     /// two-word keyword merges (`AS OF`, `MEMBER OF`).
     pub fn next_token(&mut self) -> Token {

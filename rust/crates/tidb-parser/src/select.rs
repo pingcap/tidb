@@ -88,7 +88,7 @@ mod join;
 pub(crate) use hint::parse_hint_comment;
 pub use hint::*;
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses `WITH [RECURSIVE] name [(col, ...)] AS (query) [, ...]
     /// <select>`. Each CTE's own `query` may itself be a nested `WITH` or a
     /// `UNION`/`UNION ALL`-joined set operation (`parse_select_or_setopr`,
@@ -1181,7 +1181,7 @@ impl Parser {
         }
         let mut path = Vec::new();
         loop {
-            path.push(self.bump().text);
+            path.push(self.bump().text.into_owned());
             self.advance(); // '.'
             if self.is_op("*") {
                 self.advance();
@@ -1267,7 +1267,7 @@ impl Parser {
         }
         let token = self.peek_n(n);
         let text = match token.kind {
-            TokenKind::Ident => Cow::Borrowed(token.text.as_str()),
+            TokenKind::Ident => Cow::Borrowed(token.text.as_ref()),
             TokenKind::Str => Cow::Owned(self.decode_string(&token.text)),
             TokenKind::Keyword if !is_alias_excluded_keyword(&token.text) => {
                 return Some(Cow::Borrowed(&token.text));
@@ -1290,7 +1290,7 @@ impl Parser {
         } else {
             match self.implicit_alias_at(0)? {
                 Cow::Owned(decoded) => decoded,
-                Cow::Borrowed(name) => crate::normalize_identifier(name.to_owned()),
+                Cow::Borrowed(name) => crate::normalize_identifier(Cow::Borrowed(name)),
             }
         };
         self.advance();

@@ -493,6 +493,7 @@ pub struct Tracker {
     children: Mutex<Children>,
     action_for_hard_limit: ActionSlot,
     action_for_soft_limit: ActionSlot,
+    has_custom_action: AtomicBool,
     bytes_limit: AtomicI64,
     label: AtomicI64,
     bytes_consumed: AtomicI64,
@@ -549,6 +550,7 @@ impl Tracker {
                 action: Mutex::new(Some(Arc::new(super::LogOnExceed::default()))),
             },
             action_for_soft_limit: ActionSlot::default(),
+            has_custom_action: AtomicBool::new(false),
             // Go NewTracker retains the initial limit even when it is disabled.
             bytes_limit: AtomicI64::new(bytes_limit),
             label: AtomicI64::new(label),
@@ -713,18 +715,21 @@ impl Tracker {
 
     /// Sets the hard-limit action (Go `SetActionOnExceed`).
     pub fn set_action_on_exceed(&self, a: Option<ArcAction>) {
+        self.has_custom_action.store(true, SeqCst);
         *lock_unpoison(&self.action_for_hard_limit.action) = a;
     }
 
     /// Sets a new hard-limit action with the old one as fallback, merged by
     /// priority (Go `FallbackOldAndSetNewAction`).
     pub fn fallback_old_and_set_new_action(&self, a: ArcAction) {
+        self.has_custom_action.store(true, SeqCst);
         let mut slot = lock_unpoison(&self.action_for_hard_limit.action);
         *slot = rearrange_fallback(Some(a), slot.take());
     }
 
     /// The soft-limit variant (Go `FallbackOldAndSetNewActionForSoftLimit`).
     pub fn fallback_old_and_set_new_action_for_soft_limit(&self, a: ArcAction) {
+        self.has_custom_action.store(true, SeqCst);
         let mut slot = lock_unpoison(&self.action_for_soft_limit.action);
         *slot = rearrange_fallback(Some(a), slot.take());
     }
@@ -742,6 +747,7 @@ impl Tracker {
 
     /// Unbinds both actions (Go `UnbindActions`).
     pub fn unbind_actions(&self) {
+        self.has_custom_action.store(true, SeqCst);
         *lock_unpoison(&self.action_for_soft_limit.action) = None;
         *lock_unpoison(&self.action_for_hard_limit.action) = None;
     }
@@ -827,7 +833,7 @@ impl Tracker {
             if let Some(list) = children.get_mut(&label) {
                 if let Some(i) = list.iter().position(|c| Arc::ptr_eq(c, old_child)) {
                     list.remove(i);
-                    if list.is_empty() {
+                    if list.is_empty() && label != super::LABEL_FOR_SQL_TEXT {
                         children.remove(&label);
                     }
                     found = true;
@@ -1180,6 +1186,40 @@ impl Tracker {
     /// `replace_bytes_used`, concurrent replacements are not supported.
     pub fn replace_bytes_used_for_cleanup(self: &Arc<Self>, bytes: i64) {
         let _ = self.consume_inner(bytes - self.bytes_consumed(), false);
+    }
+
+    /// Resets a uniquely-owned, detached statement tracker for reuse on the
+    /// next statement without reallocating the `Tracker` or default action.
+    /// Returns `false` if any operator, parent, arbitrator, child, or custom
+    /// action still observes this tracker.
+    pub fn try_reset_for_recycle(self: &Arc<Self>, label: i64, bytes_limit: i64) -> bool {
+        if Arc::strong_count(self) != 1
+            || self.is_global
+            || self.is_root_tracker_of_sess.load(std::sync::atomic::Ordering::Acquire)
+            || self.has_parent.load(std::sync::atomic::Ordering::Acquire)
+            || self.has_arbitration.load(std::sync::atomic::Ordering::Acquire)
+            || self.has_custom_action.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        {
+            let children = self.children.lock();
+            if !children.values().all(Vec::is_empty) {
+                return false;
+            }
+        }
+        if self.await_alloc.lock().is_some() {
+            return false;
+        }
+        self.label.store(label, std::sync::atomic::Ordering::Relaxed);
+        self.bytes_limit.store(bytes_limit, std::sync::atomic::Ordering::Relaxed);
+        self.bytes_consumed.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.bytes_released.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.max_consumed.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.killer.reset();
+        self.kill_signal_transport
+            .store(KillSignalTransport::Panic as u8, std::sync::atomic::Ordering::Relaxed);
+        true
     }
 
     /// Go `Reset`: detach, zero consumption, drop children (label and limit

@@ -634,6 +634,19 @@ fn extract_columns_into(
     }
 }
 
+/// Returns `true` if `expr` references at least one [`Column`].
+///
+/// Equivalent to `!extract_columns(expr).is_empty()` without allocating a
+/// `BTreeMap` or cloning `Column`/`FieldType` values.
+#[must_use]
+pub fn has_any_column(expr: &Expression) -> bool {
+    match expr {
+        Expression::Column(_) => true,
+        Expression::ScalarFunction(function) => function.get_args().iter().any(has_any_column),
+        _ => false,
+    }
+}
+
 /// Go `ExtractColumns` (`util.go:127`): every distinct `*Column` under
 /// `expr`, deduplicated by `UniqueID` and sorted by it.
 ///

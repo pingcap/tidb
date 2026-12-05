@@ -34,7 +34,7 @@ mod ddl_job_control;
 #[path = "admin/flush_plan_cache.rs"]
 mod flush_plan_cache;
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Routes the complete `AdminStmtType` family with the `ADMIN` leader.
     pub(crate) fn parse_admin_statement(&mut self) -> PResult<AdminStmt> {
         if let Some(scope) = flush_plan_cache::parse(self)? {
@@ -50,10 +50,10 @@ impl Parser {
             return self.parse_admin_bdr_role();
         }
         if self.is_kw_at(1, "SHOW") && self.is_kw_at(2, "BDR") && self.is_kw_at(3, "ROLE") {
-            self.bump();
-            self.bump();
-            self.bump();
-            self.bump();
+            self.advance();
+            self.advance();
+            self.advance();
+            self.advance();
             return Ok(AdminStmt::ShowBdrRole);
         }
         if self.is_kw_at(1, "SHOW") && self.is_kw_at(2, "SLOW") {
@@ -89,7 +89,7 @@ impl Parser {
             self.expect_kw("CREATE")?;
             self.expect_kw("WORKLOAD")?;
             if self.is_kw("SNAPSHOT") {
-                self.bump();
+                self.advance();
             }
             return Ok(AdminStmt::CreateWorkloadSnapshot);
         }
@@ -97,21 +97,21 @@ impl Parser {
             return self.parse_admin_plugins();
         }
         if self.is_kw_at(1, "FLUSH") && self.is_kw_at(2, "BINDINGS") {
-            self.bump();
-            self.bump();
-            self.bump();
+            self.advance();
+            self.advance();
+            self.advance();
             return Ok(AdminStmt::BindingControl(AdminBindingControlKind::Flush));
         }
         if self.is_kw_at(1, "CAPTURE") && self.is_kw_at(2, "BINDINGS") {
-            self.bump();
-            self.bump();
-            self.bump();
+            self.advance();
+            self.advance();
+            self.advance();
             return Ok(AdminStmt::BindingControl(AdminBindingControlKind::Capture));
         }
         if self.is_kw_at(1, "EVOLVE") && self.is_kw_at(2, "BINDINGS") {
-            self.bump();
-            self.bump();
-            self.bump();
+            self.advance();
+            self.advance();
+            self.advance();
             return Ok(AdminStmt::BindingControl(AdminBindingControlKind::Evolve));
         }
         if self.is_kw_at(1, "CHECKSUM") {
@@ -142,13 +142,13 @@ impl Parser {
         // column 22; ADMIN FLUSH STATS_META at STATS_META, column 22;
         // ADMIN SHOW ALL JOBS at ALL, column 14).
         if self.is_kw_at(1, "CLEANUP") {
-            self.bump();
+            self.advance();
             self.expect_kw("CLEANUP")?;
             self.expect_kw("JOBS")?;
             return Err(self.err_here("expected a job id list"));
         }
         if self.is_kw_at(1, "FLUSH") {
-            self.bump();
+            self.advance();
             self.expect_kw("FLUSH")?;
             return Err(self.err_here("expected an ADMIN FLUSH target"));
         }
@@ -160,7 +160,7 @@ impl Parser {
             // statement's first token (column 5 near the whole text). A
             // keyword target (ALL of ALL JOBS) fails AT the keyword.
             let statement_start = self.peek().clone();
-            self.bump();
+            self.advance();
             self.expect_kw("SHOW")?;
             if self.is_kw("NEXT_ROW_ID") || self.peek().kind != TokenKind::Keyword {
                 return Err(ParseError {
@@ -179,7 +179,7 @@ impl Parser {
         // PLUG, column 10 — the col is the verb token's end and near is the
         // rest of the input from its start). Consuming ADMIN puts the verb
         // under err_here's anchor.
-        self.bump();
+        self.advance();
         Err(self.err_here("unsupported ADMIN command"))
     }
 
@@ -187,19 +187,19 @@ impl Parser {
         self.expect_kw("ADMIN")?;
         self.expect_kw("PLUGINS")?;
         let enable = if self.is_kw("ENABLE") {
-            self.bump();
+            self.advance();
             true
         } else {
             // Go selects DISABLE for every non-ENABLE token and consumes
             // that token without validating it, including EOF.
-            self.bump();
+            self.advance();
             false
         };
         let mut plugins = Vec::new();
         while !self.at_eof() && !self.is_op(";") {
             plugins.push(self.bumped_table_name());
             if self.is_op(",") {
-                self.bump();
+                self.advance();
             } else {
                 break;
             }
@@ -217,7 +217,7 @@ impl Parser {
         self.expect_kw("LOCK")?;
         let mut tables = vec![self.parse_table_name()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             tables.push(self.parse_table_name()?);
         }
         Ok(CleanupTableLockStmt { tables })
@@ -228,16 +228,16 @@ impl Parser {
         self.expect_kw("ADMIN")?;
         self.expect_kw("CHECK")?;
         if self.is_kw("TABLE") {
-            self.bump();
+            self.advance();
             let mut tables = vec![self.parse_table_name()?];
             while self.is_op(",") {
-                self.bump();
+                self.advance();
                 tables.push(self.parse_table_name()?);
             }
             return Ok(AdminCheckStmt::Table { tables });
         }
         if self.is_kw("INDEX") {
-            self.bump();
+            self.advance();
             let table = self.parse_table_name()?;
             // Go's `parseName` is deliberately narrower than table-name
             // parsing: an index name must be an identifier, not an arbitrary
@@ -253,7 +253,7 @@ impl Parser {
                     self.expect_op(")")?;
                     handle_ranges.push(AdminCheckHandleRange { begin, end });
                     if self.is_op(",") {
-                        self.bump();
+                        self.advance();
                     } else {
                         break;
                     }
@@ -276,7 +276,7 @@ impl Parser {
         self.expect_kw("TABLE")?;
         let mut tables = vec![self.parse_table_name()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             tables.push(self.parse_table_name()?);
         }
         Ok(AdminChecksumStmt { tables })
@@ -309,7 +309,7 @@ impl Parser {
     fn parse_admin_bdr_role(&mut self) -> PResult<AdminStmt> {
         self.expect_kw("ADMIN")?;
         let is_set = if self.is_kw("SET") {
-            self.bump();
+            self.advance();
             true
         } else {
             self.expect_kw("UNSET")?;
@@ -317,15 +317,15 @@ impl Parser {
         };
         self.expect_kw("BDR")?;
         // Go consumes the noun token without checking that it spells ROLE.
-        self.bump();
+        self.advance();
         if !is_set {
             return Ok(AdminStmt::UnsetBdrRole);
         }
         if self.is_kw("PRIMARY") {
-            self.bump();
+            self.advance();
             Ok(AdminStmt::SetBdrRole(BdrRole::Primary))
         } else if self.is_kw("SECONDARY") {
-            self.bump();
+            self.advance();
             Ok(AdminStmt::SetBdrRole(BdrRole::Secondary))
         } else {
             Err(self.err_here("expected PRIMARY or SECONDARY after ADMIN SET BDR ROLE"))
@@ -337,21 +337,21 @@ impl Parser {
         self.expect_kw("ADMIN")?;
         self.expect_kw("RELOAD")?;
         if self.is_kw("STATISTICS") || self.is_kw("STATS_EXTENDED") {
-            self.bump();
+            self.advance();
             Ok(AdminReloadKind::Statistics)
         } else if self.is_kw("OPT_RULE_BLACKLIST") {
-            self.bump();
+            self.advance();
             Ok(AdminReloadKind::OptRuleBlacklist)
         } else if self.is_kw("EXPR_PUSHDOWN_BLACKLIST") {
-            self.bump();
+            self.advance();
             Ok(AdminReloadKind::ExprPushdownBlacklist)
         } else if self.is_kw("BINDINGS") {
-            self.bump();
+            self.advance();
             Ok(AdminReloadKind::Bindings)
         } else if self.is_kw("CLUSTER") {
-            self.bump();
+            self.advance();
             if self.is_kw("BINDINGS") {
-                self.bump();
+                self.advance();
             }
             Ok(AdminReloadKind::ClusterBindings)
         } else {
@@ -366,7 +366,7 @@ impl Parser {
         if token.kind != TokenKind::IntLit {
             return Err(self.err_here("expected an ADMIN CHECK INDEX integer handle"));
         }
-        self.bump();
+        self.advance();
         let value: u64 = token.text.parse().map_err(|_| {
             self.err_here("ADMIN CHECK INDEX handle is out of range for signed 64-bit")
         })?;
@@ -387,15 +387,15 @@ impl Parser {
             });
         }
         let mode = if self.is_kw("RECENT") {
-            self.bump();
+            self.advance();
             AdminShowSlowMode::Recent
         } else if self.is_kw("TOP") {
-            self.bump();
+            self.advance();
             let scope = if self.is_kw("INTERNAL") {
-                self.bump();
+                self.advance();
                 AdminShowSlowTopScope::Internal
             } else if self.is_kw("ALL") {
-                self.bump();
+                self.advance();
                 AdminShowSlowTopScope::All
             } else {
                 AdminShowSlowTopScope::Default
@@ -408,7 +408,7 @@ impl Parser {
         if token.kind != TokenKind::IntLit {
             return Err(self.err_here("expected an integer count after ADMIN SHOW SLOW mode"));
         }
-        self.bump();
+        self.advance();
         let count = token
             .text
             .parse()
@@ -432,7 +432,7 @@ impl Parser {
             0
         };
         let where_clause = if self.is_kw("WHERE") {
-            self.bump();
+            self.advance();
             Some(self.parse_expr(crate::prec::NONE)?)
         } else {
             None
@@ -452,7 +452,7 @@ impl Parser {
         self.expect_kw("JOB")?;
         self.expect_kw("QUERIES")?;
         if self.is_kw("LIMIT") {
-            self.bump();
+            self.advance();
             let mut count = 0;
             let mut offset = 0;
             if self.peek().kind == TokenKind::IntLit {
@@ -461,7 +461,7 @@ impl Parser {
                         self.err_here("DDL job query LIMIT integer is out of range")
                     })?;
                 if self.is_op(",") {
-                    self.bump();
+                    self.advance();
                     offset = count;
                     if self.peek().kind == TokenKind::IntLit {
                         count = self.bump().text.parse().map_err(|_| {
@@ -469,7 +469,7 @@ impl Parser {
                         })?;
                     }
                 } else if self.is_kw("OFFSET") {
-                    self.bump();
+                    self.advance();
                     if self.peek().kind == TokenKind::IntLit {
                         offset = self.bump().text.parse().map_err(|_| {
                             self.err_here("DDL job query LIMIT integer is out of range")
@@ -491,7 +491,7 @@ impl Parser {
                 );
             }
             if self.is_op(",") {
-                self.bump();
+                self.advance();
             } else {
                 break;
             }

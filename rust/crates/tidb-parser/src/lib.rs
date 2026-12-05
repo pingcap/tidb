@@ -60,6 +60,7 @@ mod user;
 pub mod util_parser;
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 
@@ -99,7 +100,7 @@ use tidb_charset::{Encoding, TransformOp};
 use tidb_hack::raw_bytes;
 use tidb_lexer::SqlMode;
 use tidb_lexer::{
-    is_builtin_function_keyword, is_reserved, Lexer, Token, TokenKind,
+    is_builtin_function_keyword, is_reserved, BorrowedToken, Lexer, TokenKind,
 };
 
 /// A parse failure with a human-readable reason and the byte offset at which it
@@ -841,9 +842,9 @@ impl StatementSourceBoundary {
     }
 }
 
-struct Parser {
-    source: String,
-    toks: Vec<Token>,
+struct Parser<'sql> {
+    source: &'sql str,
+    toks: Vec<BorrowedToken<'sql>>,
     pos: usize,
     open_paren_run: Cell<(usize, usize)>,
     matching_parens: OnceCell<Vec<usize>>,
@@ -855,8 +856,8 @@ struct Parser {
     /// Decoded byte length of the first token in the most recently parsed
     /// adjacent bare-string literal.
     string_projection_offset: Option<usize>,
-    connection_charset: String,
-    connection_collation: String,
+    connection_charset: &'sql str,
+    connection_collation: &'sql str,
     real_as_float: bool,
     /// `NO_BACKSLASH_ESCAPES`: a backslash in a string literal is an
     /// ordinary character, so `Parser::decode_string` leaves it alone.
@@ -888,7 +889,7 @@ const MAX_PARENTHESES_DEPTH: usize = 10_000;
 const MAX_AST_DEPTH: usize = MAX_PARENTHESES_DEPTH + 64;
 const LARGE_AST_VISIT_TOKEN_THRESHOLD: usize = 4_096;
 
-fn parentheses_depth_error(toks: &[Token]) -> Option<ParseError> {
+fn parentheses_depth_error(toks: &[BorrowedToken<'_>]) -> Option<ParseError> {
     let mut depth = 0;
     for token in toks {
         if token.kind == TokenKind::Op && token.text == "(" {
@@ -911,12 +912,12 @@ fn parentheses_depth_error(toks: &[Token]) -> Option<ParseError> {
     None
 }
 
-fn recursive_ast_depth_error(toks: &[Token]) -> Option<ParseError> {
+fn recursive_ast_depth_error(toks: &[BorrowedToken<'_>]) -> Option<ParseError> {
     let mut unary_depth = 0;
     let mut case_depth = 0;
     for token in toks {
         let is_unary = (token.kind == TokenKind::Op
-            && matches!(token.text.as_str(), "!" | "+" | "-" | "~"))
+            && matches!(token.text.as_ref(), "!" | "+" | "-" | "~"))
             || (token.kind == TokenKind::Keyword && token.text.eq_ignore_ascii_case("NOT"));
         if is_unary {
             unary_depth += 1;
@@ -1012,13 +1013,13 @@ fn ast_depth_error(p: &Parser) -> ParseError {
     }
 }
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     #[cfg(test)]
-    fn new(sql: &str) -> Self {
+    fn new(sql: &'sql str) -> Self {
         Self::new_with_configuration(sql, false, SqlMode::default())
     }
 
-    fn new_with_configuration(sql: &str, enable_mariadb: bool, sql_mode: SqlMode) -> Self {
+    fn new_with_configuration(sql: &'sql str, enable_mariadb: bool, sql_mode: SqlMode) -> Self {
         Self::new_with_full_configuration(
             sql,
             enable_mariadb,
@@ -1029,11 +1030,11 @@ impl Parser {
     }
 
     fn new_with_full_configuration(
-        sql: &str,
+        sql: &'sql str,
         enable_mariadb: bool,
         sql_mode: SqlMode,
-        charset: &str,
-        collation: &str,
+        charset: &'sql str,
+        collation: &'sql str,
     ) -> Self {
         Self::new_with_all_configuration(
             sql,
@@ -1046,7 +1047,7 @@ impl Parser {
         )
     }
 
-    fn new_with_parser_config(sql: &str, sql_mode: SqlMode, config: ParserConfig) -> Self {
+    fn new_with_parser_config(sql: &'sql str, sql_mode: SqlMode, config: ParserConfig) -> Self {
         let mut parser = Self::new_with_all_configuration(
             sql,
             false,
@@ -1063,11 +1064,11 @@ impl Parser {
     /// `encodings` supplies the scanner's client and connection encodings
     /// (Go `CharsetClient` and the scanner half of `CharsetConnection`).
     fn new_with_all_configuration(
-        sql: &str,
+        sql: &'sql str,
         enable_mariadb: bool,
         sql_mode: SqlMode,
-        charset: &str,
-        collation: &str,
+        charset: &'sql str,
+        collation: &'sql str,
         support_window_functions: bool,
         encodings: ParserConfig,
     ) -> Self {
@@ -1075,11 +1076,11 @@ impl Parser {
             .with_sql_mode(sql_mode)
             .with_client(encodings.charset_client);
         lexer.set_support_window_func(support_window_functions);
-        let (toks, lexer_warnings) = lexer.tokenize_with_warnings();
+        let (toks, lexer_warnings) = lexer.tokenize_borrowed_with_warnings();
         let paren_depth_error = parentheses_depth_error(&toks);
         let recursive_ast_depth_error = recursive_ast_depth_error(&toks);
         let mut parser = Parser {
-            source: sql.to_owned(),
+            source: sql,
             toks,
             pos: 0,
             open_paren_run: Cell::new((0, 0)),
@@ -1088,8 +1089,8 @@ impl Parser {
             enable_mariadb,
             param_marker_position: 0,
             string_projection_offset: None,
-            connection_charset: charset.to_owned(),
-            connection_collation: collation.to_owned(),
+            connection_charset: charset,
+            connection_collation: collation,
             real_as_float: sql_mode.real_as_float,
             no_backslash_escapes: sql_mode.no_backslash_escapes,
             high_not_precedence: sql_mode.high_not_precedence,
@@ -1203,7 +1204,8 @@ impl Parser {
                             error.to_string(),
                         ));
                     }
-                    self.toks[index].text = raw_bytes::bytes_to_str(converted.bytes()).into_owned();
+                    self.toks[index].text =
+                        Cow::Owned(raw_bytes::bytes_to_str(converted.bytes()).into_owned());
                 }
                 // A utf8 client's literal is kept as written.
                 TokenKind::Str if !tidb_mysql::is_utf8_charset(client.name()) => {
@@ -1289,22 +1291,22 @@ impl Parser {
 
     /// A name slot's text. A name WRITTEN as a string literal is decoded like
     /// one, so it obeys the same `NO_BACKSLASH_ESCAPES` rule the literal does.
-    fn table_name_token_text(&self, token: Token) -> String {
+    fn table_name_token_text(&self, token: BorrowedToken<'_>) -> String {
         match token.kind {
             TokenKind::Str => self.decode_string(&token.text),
-            TokenKind::UserVar if token.text.starts_with("@@") => token.text,
+            TokenKind::UserVar if token.text.starts_with("@@") => token.text.into_owned(),
             TokenKind::UserVar => self.decode_at_name(&token.text),
             _ => normalize_identifier(token.text),
         }
     }
 
     /// [`Parser::table_name_token_text`] over a borrowed token.
-    fn token_literal_text(&self, token: &Token) -> String {
+    fn token_literal_text(&self, token: &BorrowedToken<'_>) -> String {
         match token.kind {
             TokenKind::Str => self.decode_string(&token.text),
-            TokenKind::UserVar if token.text.starts_with("@@") => token.text.clone(),
+            TokenKind::UserVar if token.text.starts_with("@@") => token.text.as_ref().to_owned(),
             TokenKind::UserVar => self.decode_at_name(&token.text),
-            _ => normalize_identifier(token.text.clone()),
+            _ => normalize_identifier(Cow::Borrowed(token.text.as_ref())),
         }
     }
 
@@ -1371,17 +1373,17 @@ impl Parser {
     /// Constructs the nested parser for an optimizer-hint comment. Real
     /// TiDB uses a dedicated hint lexer, including a narrower query-block
     /// token boundary around dots.
-    fn new_hint_with_ansi_quotes(sql: &str, ansi_quotes: bool) -> Self {
+    fn new_hint_with_ansi_quotes(sql: &'sql str, ansi_quotes: bool) -> Self {
         let toks = Lexer::new(sql)
             .with_sql_mode(SqlMode {
                 ansi_quotes,
                 ..SqlMode::default()
             })
             .with_hint_mode()
-            .tokenize();
+            .tokenize_borrowed();
         let paren_depth_error = parentheses_depth_error(&toks);
         Parser {
-            source: sql.to_owned(),
+            source: sql,
             toks,
             pos: 0,
             open_paren_run: Cell::new((0, 0)),
@@ -1390,8 +1392,8 @@ impl Parser {
             enable_mariadb: false,
             param_marker_position: 0,
             string_projection_offset: None,
-            connection_charset: tidb_mysql::DefaultCharset.to_owned(),
-            connection_collation: tidb_mysql::DefaultCollationName.to_owned(),
+            connection_charset: tidb_mysql::DefaultCharset,
+            connection_collation: tidb_mysql::DefaultCollationName,
             real_as_float: false,
             no_backslash_escapes: false,
             high_not_precedence: false,
@@ -1418,16 +1420,16 @@ impl Parser {
 
     // ---- token cursor ----
 
-    fn peek(&self) -> &Token {
+    fn peek(&self) -> &BorrowedToken<'sql> {
         &self.toks[self.pos]
     }
 
-    fn peek_n(&self, n: usize) -> &Token {
+    fn peek_n(&self, n: usize) -> &BorrowedToken<'sql> {
         let i = (self.pos + n).min(self.toks.len() - 1);
         &self.toks[i]
     }
 
-    fn bump(&mut self) -> Token {
+    fn bump(&mut self) -> BorrowedToken<'sql> {
         let t = self.toks[self.pos].clone();
         self.advance();
         t
@@ -1467,7 +1469,7 @@ impl Parser {
                 if token.kind == TokenKind::Eof {
                     break;
                 }
-                match token.text.as_str() {
+                match token.text.as_ref() {
                     "(" => opens.push(index),
                     ")" => {
                         if let Some(open) = opens.pop() {
@@ -1757,7 +1759,7 @@ impl Parser {
                 }
                 TokenKind::Ident | TokenKind::Keyword => {
                     self.advance();
-                    token.text
+                    token.text.into_owned()
                 }
                 _ => return Err(self.err_here("expected EXPLAIN format identifier or string")),
             };
@@ -2180,7 +2182,7 @@ impl Parser {
     /// are both charset names and lexer keywords).
     fn parse_charset_name(&mut self) -> PResult<String> {
         match self.peek().kind {
-            TokenKind::Ident | TokenKind::Keyword => Ok(self.bump().text),
+            TokenKind::Ident | TokenKind::Keyword => Ok(self.bump().text.into_owned()),
             _ => Err(self.err_here("expected a charset/collation name")),
         }
     }
@@ -2321,19 +2323,19 @@ impl Parser {
 
 /// Whether `t` is acceptable to [`Parser::parse_name_or_keyword`]: a plain
 /// identifier, or a non-reserved keyword.
-fn is_name_or_keyword(t: &Token) -> bool {
+fn is_name_or_keyword(t: &BorrowedToken<'_>) -> bool {
     t.kind == TokenKind::Ident || (t.kind == TokenKind::Keyword && !is_reserved(&t.text))
 }
 
-fn normalize_identifier(name: String) -> String {
+fn normalize_identifier(name: Cow<'_, str>) -> String {
     if name.contains('\u{fffd}') {
         name.replace('\u{fffd}', "?")
     } else {
-        name
+        name.into_owned()
     }
 }
 
-fn is_table_name_first_token(token: &Token) -> bool {
+fn is_table_name_first_token(token: &BorrowedToken<'_>) -> bool {
     match token.kind {
         TokenKind::Ident | TokenKind::Str | TokenKind::UserVar | TokenKind::CharsetIntroducer => {
             true
@@ -2344,7 +2346,7 @@ fn is_table_name_first_token(token: &Token) -> bool {
 }
 
 /// A Go `isIdentLike` slot accepts both identifier and keyword tokens.
-fn is_ident_like_name(t: &Token) -> bool {
+fn is_ident_like_name(t: &BorrowedToken<'_>) -> bool {
     match t.kind {
         TokenKind::Ident | TokenKind::Str | TokenKind::UserVar => true,
         TokenKind::Keyword => !is_reserved(&t.text) && !is_builtin_function_keyword(&t.text),

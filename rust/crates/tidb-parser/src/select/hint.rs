@@ -21,7 +21,7 @@
 
 use super::*;
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses one hint inside a `/*+ ... */` comment, dispatching on the
     /// hint's own name — see [`tidb_ast::Hint`]'s own doc for exactly
     /// which names/shapes are modelled. Called on the NESTED sub-`Parser`
@@ -37,7 +37,7 @@ impl Parser {
         // so `\u{17F}` and `\u{131}` reach the `S` and `I` hint keywords.
         let mut hint = self.parse_named_hint(tidb_mysql::to_uppercase(&written))?;
         if written != hint.name {
-            hint.written_name = Some(written);
+            hint.written_name = Some(written.into_owned());
         }
         Ok(hint)
     }
@@ -49,7 +49,7 @@ impl Parser {
     /// and answers the [`DROPPED_HINT`] marker.
     fn drop_hint_to_close_paren(&mut self) -> crate::ParseError {
         if !self.at_eof() {
-            self.bump();
+            self.advance();
         }
         let mut depth = 1;
         while depth > 0 && !self.at_eof() {
@@ -58,7 +58,7 @@ impl Parser {
             } else if self.is_op(")") {
                 depth -= 1;
             }
-            self.bump();
+            self.advance();
         }
         crate::ParseError {
             message: DROPPED_HINT.to_owned(),
@@ -122,7 +122,7 @@ impl Parser {
                 if !self.is_op(")") {
                     tables.push(self.parse_hint_table()?);
                     while self.is_op(",") {
-                        self.bump();
+                        self.advance();
                         tables.push(self.parse_hint_table()?);
                     }
                 }
@@ -148,7 +148,7 @@ impl Parser {
                 }
                 let mut tables = vec![self.parse_hint_table()?];
                 while self.is_op(",") {
-                    self.bump();
+                    self.advance();
                     tables.push(HintTable {
                         db_name: None,
                         name: self.parse_charset_name()?,
@@ -193,7 +193,7 @@ impl Parser {
                 if !self.is_op(")") {
                     tables.push(self.parse_hint_table()?);
                     while self.is_op(",") {
-                        self.bump();
+                        self.advance();
                         tables.push(self.parse_hint_table()?);
                     }
                 }
@@ -230,13 +230,13 @@ impl Parser {
                 // (confirmed via `godump restore`: both `USE_INDEX(t idx)`
                 // and `USE_INDEX(t, idx)` parse and restore identically).
                 if self.is_op(",") {
-                    self.bump();
+                    self.advance();
                 }
                 let mut indexes = Vec::new();
                 if !self.is_op(")") {
                     indexes.push(self.parse_charset_name()?);
                     while self.is_op(",") {
-                        self.bump();
+                        self.advance();
                         indexes.push(self.parse_charset_name()?);
                     }
                 }
@@ -268,7 +268,7 @@ impl Parser {
                 };
                 let mut elements = vec![self.parse_leading_element()?];
                 while self.is_op(",") {
-                    self.bump();
+                    self.advance();
                     elements.push(self.parse_leading_element()?);
                 }
                 self.expect_op(")")?;
@@ -301,10 +301,10 @@ impl Parser {
                     None
                 };
                 let value = if self.is_hint_kw("TRUE") {
-                    self.bump();
+                    self.advance();
                     true
                 } else if self.is_hint_kw("FALSE") {
-                    self.bump();
+                    self.advance();
                     false
                 } else {
                     return Err(self.drop_hint_to_close_paren());
@@ -324,7 +324,7 @@ impl Parser {
                         kind: HintKind::Nullary { qb_name: None },
                     });
                 }
-                self.bump();
+                self.advance();
                 // Go `parseBooleanHint`: an optional `@qb` before the value.
                 let qb_name = if self.peek().kind == TokenKind::UserVar {
                     Some(self.bumped_at_name())
@@ -332,10 +332,10 @@ impl Parser {
                     None
                 };
                 let value = if self.is_hint_kw("TRUE") {
-                    self.bump();
+                    self.advance();
                     true
                 } else if self.is_hint_kw("FALSE") {
-                    self.bump();
+                    self.advance();
                     false
                 } else {
                     return Err(self.drop_hint_to_close_paren());
@@ -388,7 +388,10 @@ impl Parser {
                 Ok(Hint {
                     name,
                     written_name: None,
-                    kind: HintKind::Keyword { qb_name, value },
+                    kind: HintKind::Keyword {
+                        qb_name,
+                        value: value.into_owned(),
+                    },
                 })
             }
             "MEMORY_QUOTA" => {
@@ -407,10 +410,10 @@ impl Parser {
                     .parse::<u64>()
                     .map_err(|_| self.err_here("invalid memory quota"))?;
                 let multiplier = if self.is_hint_kw("MB") {
-                    self.bump();
+                    self.advance();
                     1_048_576_u64
                 } else if self.is_hint_kw("GB") {
-                    self.bump();
+                    self.advance();
                     1_073_741_824_u64
                 } else {
                     return Err(self.drop_hint_to_close_paren());
@@ -484,7 +487,7 @@ impl Parser {
             "QB_NAME" => {
                 self.expect_op("(")?;
                 let qb_name = match self.peek().kind {
-                    TokenKind::Ident | TokenKind::Keyword => self.bump().text,
+                    TokenKind::Ident | TokenKind::Keyword => self.bump().text.into_owned(),
                     TokenKind::CharsetIntroducer => {
                         let token = self.bump();
                         self.source[token.offset..token.end_offset].to_owned()
@@ -492,7 +495,7 @@ impl Parser {
                     TokenKind::BitLit
                         if self.peek().text.to_ascii_lowercase().starts_with("0b") =>
                     {
-                        self.bump().text
+                        self.bump().text.into_owned()
                     }
                     TokenKind::BitLit => {
                         return Err(self.err_here("Cannot use bit-value literal"));
@@ -500,7 +503,7 @@ impl Parser {
                     TokenKind::HexLit
                         if self.peek().text.to_ascii_lowercase().starts_with("0x") =>
                     {
-                        self.bump().text
+                        self.bump().text.into_owned()
                     }
                     TokenKind::HexLit => {
                         return Err(self.err_here("Cannot use hexadecimal literal"));
@@ -512,13 +515,13 @@ impl Parser {
                 };
                 let mut views = Vec::new();
                 if self.is_op(",") {
-                    self.bump();
+                    self.advance();
                     loop {
                         views.push(self.parse_qb_name_view()?);
                         if !self.is_op(".") {
                             break;
                         }
-                        self.bump();
+                        self.advance();
                     }
                 }
                 self.expect_op(")")?;
@@ -550,10 +553,10 @@ impl Parser {
                     let token = tidb_mysql::to_uppercase(&store);
                     if token != "TIKV" && token != "TIFLASH" {
                         while !self.at_eof() && !self.is_op(")") {
-                            self.bump();
+                            self.advance();
                         }
                         if self.is_op(")") {
-                            self.bump();
+                            self.advance();
                         }
                         return Ok(Hint {
                             name,
@@ -569,19 +572,19 @@ impl Parser {
                     // straight out of the same `if`).
                     let mut tables = Vec::new();
                     if self.is_op("[") {
-                        self.bump();
+                        self.advance();
                         tables.push(self.parse_hint_table()?);
                         while self.is_op(",") {
-                            self.bump();
+                            self.advance();
                             tables.push(self.parse_hint_table()?);
                         }
                         self.expect_op("]")?;
                     }
-                    groups.push((store, tables));
+                    groups.push((store.into_owned(), tables));
                     if !self.is_op(",") {
                         break;
                     }
-                    self.bump();
+                    self.advance();
                 }
                 self.expect_op(")")?;
                 Ok(Hint {
@@ -604,7 +607,7 @@ impl Parser {
                 // one query-block name. Restore always shows the parens;
                 // see `tidb_ast::HintKind::Nullary`.
                 let qb_name = if self.is_op("(") {
-                    self.bump();
+                    self.advance();
                     let qb_name = if self.peek().kind == TokenKind::UserVar {
                         Some(self.bumped_at_name())
                     } else {
@@ -658,7 +661,7 @@ impl Parser {
         // exercised only via `HintKind::ReadFromStorage`'s own corpus
         // target (`` READ_FROM_STORAGE(TIKV[`s`.`t`]) ``).
         let db_name = if self.is_op(".") {
-            self.bump();
+            self.advance();
             let table = self.parse_charset_name()?;
             Some(std::mem::replace(&mut name, table))
         } else {
@@ -671,11 +674,11 @@ impl Parser {
         };
         let mut partitions = Vec::new();
         if self.is_kw("PARTITION") {
-            self.bump();
+            self.advance();
             self.expect_op("(")?;
             partitions.push(self.parse_charset_name()?);
             while self.is_op(",") {
-                self.bump();
+                self.advance();
                 partitions.push(self.parse_charset_name()?);
             }
             self.expect_op(")")?;
@@ -693,10 +696,10 @@ impl Parser {
     /// `LEADING((t1, t2), sub)` and restores with its parentheses intact.
     fn parse_leading_element(&mut self) -> PResult<LeadingElement> {
         if self.is_op("(") {
-            self.bump();
+            self.advance();
             let mut elements = vec![self.parse_leading_element()?];
             while self.is_op(",") {
-                self.bump();
+                self.advance();
                 elements.push(self.parse_leading_element()?);
             }
             self.expect_op(")")?;
@@ -744,7 +747,7 @@ impl Parser {
         if !self.is_op("(") {
             return;
         }
-        self.bump(); // (
+        self.advance(); // (
         let mut depth = 1i32;
         while depth > 0 && !self.at_eof() {
             if self.is_op("(") {
@@ -752,7 +755,7 @@ impl Parser {
             } else if self.is_op(")") {
                 depth -= 1;
             }
-            self.bump();
+            self.advance();
         }
     }
 
@@ -771,7 +774,7 @@ impl Parser {
                 let value = self.bump().text;
                 value
                     .parse::<u64>()
-                    .map(|_| value)
+                    .map(|_| value.into_owned())
                     .map_err(|_| self.err_here("integer value is out of range"))
             }
             TokenKind::DecLit => {
@@ -779,11 +782,11 @@ impl Parser {
                 if !value.contains(['.', 'e', 'E']) && value.parse::<u64>().is_err() {
                     Err(self.err_here("integer value is out of range"))
                 } else {
-                    Ok(value)
+                    Ok(value.into_owned())
                 }
             }
-            TokenKind::FloatLit => Ok(self.bump().text),
-            TokenKind::Ident | TokenKind::Keyword => Ok(self.bump().text),
+            TokenKind::FloatLit => Ok(self.bump().text.into_owned()),
+            TokenKind::Ident | TokenKind::Keyword => Ok(self.bump().text.into_owned()),
             TokenKind::Op if self.is_op("-") || self.is_op("+") => {
                 let sign = self.bump().text;
                 match self.peek().kind {
@@ -792,7 +795,7 @@ impl Parser {
                         Ok(if sign == "-" {
                             format!("-{digits}")
                         } else {
-                            digits
+                            digits.into_owned()
                         })
                     }
                     _ => Err(self.err_here("expected a number after +/- in hint value")),

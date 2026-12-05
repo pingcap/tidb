@@ -19,14 +19,14 @@ use tidb_ast::AnalyzeIncrementalStmt;
 
 use crate::{PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses only the `INCREMENTAL` branch of Go's common ANALYZE TABLE
     /// production. Ordinary ANALYZE and all other incremental payloads retain
     /// their existing, separate ownership boundaries.
     pub(crate) fn parse_analyze_incremental(&mut self) -> PResult<AnalyzeIncrementalStmt> {
         self.expect_kw("ANALYZE")?;
         let no_write_to_binlog = if self.is_kw("NO_WRITE_TO_BINLOG") || self.is_kw("LOCAL") {
-            self.bump();
+            self.advance();
             true
         } else {
             false

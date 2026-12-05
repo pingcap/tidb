@@ -22,7 +22,7 @@ use tidb_lexer::TokenKind;
 
 use crate::{is_ident_like_name, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     pub(crate) fn is_traffic_source_statement(&self) -> bool {
         self.is_kw("TRAFFIC")
             || ((self.is_kw("SHOW") || self.is_kw("CANCEL")) && self.is_kw_at(1, "TRAFFIC"))
@@ -33,10 +33,10 @@ impl Parser {
         if self.is_kw("TRAFFIC") {
             Ok(AdminStmt::Traffic(Box::new(self.parse_traffic()?)))
         } else if self.is_kw("SHOW") {
-            self.bump();
+            self.advance();
             self.parse_traffic_jobs(TrafficStmt::ShowJobs)
         } else if self.is_kw("CANCEL") {
-            self.bump();
+            self.advance();
             self.parse_traffic_jobs(TrafficStmt::CancelJobs)
         } else {
             Ok(AdminStmt::RefreshStats(Box::new(
@@ -48,14 +48,14 @@ impl Parser {
     fn parse_traffic(&mut self) -> PResult<TrafficStmt> {
         self.expect_kw("TRAFFIC")?;
         if self.is_kw("CAPTURE") {
-            self.bump();
+            self.advance();
             self.expect_kw("TO")?;
             let dir = self.parse_traffic_string("expected TRAFFIC CAPTURE path string")?;
             let mut options = Vec::new();
             while !self.at_eof() && !self.is_op(";") {
                 let option = self.bump();
                 if self.is_op("=") {
-                    self.bump();
+                    self.advance();
                 }
                 if option.text.eq_ignore_ascii_case("DURATION") {
                     let value = self.parse_traffic_string("expected DURATION string")?;
@@ -84,14 +84,14 @@ impl Parser {
             }
             Ok(TrafficStmt::Capture { dir, options })
         } else if self.is_kw("REPLAY") {
-            self.bump();
+            self.advance();
             self.expect_kw("FROM")?;
             let dir = self.parse_traffic_string("expected TRAFFIC REPLAY path string")?;
             let mut options = Vec::new();
             while !self.at_eof() && !self.is_op(";") {
                 let option = self.bump();
                 if self.is_op("=") {
-                    self.bump();
+                    self.advance();
                 }
                 if option.text.eq_ignore_ascii_case("USER") {
                     options.push(TrafficReplayOption::User(
@@ -134,16 +134,16 @@ impl Parser {
         self.expect_kw("STATS")?;
         let objects = self.parse_stats_object_list()?;
         let mode = if self.is_kw("FULL") {
-            self.bump();
+            self.advance();
             Some(RefreshStatsMode::Full)
         } else if self.is_kw("LITE") {
-            self.bump();
+            self.advance();
             Some(RefreshStatsMode::Lite)
         } else {
             None
         };
         let cluster_wide = if self.is_kw("CLUSTER") {
-            self.bump();
+            self.advance();
             true
         } else {
             false
@@ -162,21 +162,21 @@ impl Parser {
         let mut objects = Vec::new();
         loop {
             let object = if self.is_op("*") {
-                self.bump();
+                self.advance();
                 self.expect_op(".")?;
                 self.expect_op("*")?;
                 StatsObject::Global
             } else if is_ident_like_name(self.peek()) {
                 let first = self.bump().text;
                 if self.is_op(".") {
-                    self.bump();
+                    self.advance();
                     if self.is_op("*") {
-                        self.bump();
-                        StatsObject::Database(first)
+                        self.advance();
+                        StatsObject::Database(first.into_owned())
                     } else if is_ident_like_name(self.peek()) {
                         StatsObject::Table {
-                            database: Some(first),
-                            table: self.bump().text,
+                            database: Some(first.into_owned()),
+                            table: self.bump().text.into_owned(),
                         }
                     } else {
                         return Err(self.err_here("expected table name or '*'"));
@@ -184,7 +184,7 @@ impl Parser {
                 } else {
                     StatsObject::Table {
                         database: None,
-                        table: first,
+                        table: first.into_owned(),
                     }
                 }
             } else {
@@ -194,7 +194,7 @@ impl Parser {
             if !self.is_op(",") {
                 return Ok(objects);
             }
-            self.bump();
+            self.advance();
         }
     }
 
@@ -206,10 +206,10 @@ impl Parser {
     }
 }
 
-fn traffic_token_value(parser: &Parser, token: &tidb_lexer::Token) -> String {
+fn traffic_token_value(parser: &Parser<'_>, token: &tidb_lexer::BorrowedToken<'_>) -> String {
     if token.kind == TokenKind::Str {
         parser.decode_string(&token.text)
     } else {
-        token.text.clone()
+        token.text.as_ref().to_owned()
     }
 }

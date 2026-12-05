@@ -18,44 +18,44 @@ use tidb_ast::{FlushLogType, FlushStmt, FlushStmtType};
 
 use crate::{is_ident_like_name, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     pub(crate) fn parse_flush(&mut self) -> PResult<FlushStmt> {
         self.expect_kw("FLUSH")?;
         let no_write_to_binlog = if self.is_kw("NO_WRITE_TO_BINLOG") || self.is_kw("LOCAL") {
-            self.bump();
+            self.advance();
             true
         } else {
             false
         };
 
         let target = if self.is_kw("STATUS") {
-            self.bump();
+            self.advance();
             FlushStmtType::Status
         } else if self.is_kw("PRIVILEGES") {
-            self.bump();
+            self.advance();
             FlushStmtType::Privileges
         } else if self.is_kw("STATS_DELTA") {
-            self.bump();
+            self.advance();
             let objects = self.parse_stats_object_list()?;
             let cluster = if self.is_kw("CLUSTER") {
-                self.bump();
+                self.advance();
                 true
             } else {
                 false
             };
             FlushStmtType::StatsDelta { objects, cluster }
         } else if self.is_kw("TABLE") || self.is_kw("TABLES") {
-            self.bump();
+            self.advance();
             let mut tables = Vec::new();
             if !self.is_kw("WITH") && is_ident_like_name(self.peek()) {
                 tables.push(self.parse_ident_like_name_path()?);
                 while self.is_op(",") {
-                    self.bump();
+                    self.advance();
                     tables.push(self.parse_ident_like_name_path()?);
                 }
             }
             let read_lock = if self.is_kw("WITH") {
-                self.bump();
+                self.advance();
                 self.expect_kw("READ")?;
                 self.expect_kw("LOCK")?;
                 true
@@ -64,45 +64,45 @@ impl Parser {
             };
             FlushStmtType::Tables { tables, read_lock }
         } else if self.is_kw("TIDB") {
-            self.bump();
+            self.advance();
             self.expect_kw("PLUGINS")?;
             let mut plugins = Vec::new();
             if is_ident_like_name(self.peek()) {
                 plugins.push(self.parse_ident_like_name()?);
                 while self.is_op(",") {
-                    self.bump();
+                    self.advance();
                     plugins.push(self.parse_ident_like_name()?);
                 }
             }
             FlushStmtType::TiDbPlugins(plugins)
         } else if self.is_kw("HOSTS") {
-            self.bump();
+            self.advance();
             FlushStmtType::Hosts
         } else if self.is_kw("CLIENT_ERRORS_SUMMARY") {
-            self.bump();
+            self.advance();
             FlushStmtType::ClientErrorsSummary
         } else {
             let log_type = if self.is_kw("LOGS") {
-                self.bump();
+                self.advance();
                 Some(FlushLogType::Default)
             } else if self.is_kw("BINARY") {
-                self.bump();
+                self.advance();
                 self.expect_kw("LOGS")?;
                 Some(FlushLogType::Binary)
             } else if self.is_kw("ENGINE") {
-                self.bump();
+                self.advance();
                 self.expect_kw("LOGS")?;
                 Some(FlushLogType::Engine)
             } else if self.is_kw("ERROR") {
-                self.bump();
+                self.advance();
                 self.expect_kw("LOGS")?;
                 Some(FlushLogType::Error)
             } else if self.is_kw("GENERAL") {
-                self.bump();
+                self.advance();
                 self.expect_kw("LOGS")?;
                 Some(FlushLogType::General)
             } else if self.is_kw("SLOW") {
-                self.bump();
+                self.advance();
                 self.expect_kw("LOGS")?;
                 Some(FlushLogType::Slow)
             } else {

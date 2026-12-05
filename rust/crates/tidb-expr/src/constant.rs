@@ -412,6 +412,24 @@ impl Constant {
         &self.hashcode
     }
 
+    /// Writes the exact same bytes as [`Self::hash_code`] into `out` without
+    /// requiring `&mut self` or cloning the constant.
+    pub fn write_hash_code(&self, out: &mut Vec<u8>) {
+        if !self.hashcode.is_empty() {
+            out.extend_from_slice(&self.hashcode);
+            return;
+        }
+        if let Some(deferred) = &self.deferred_expr {
+            deferred.write_hash_code(out);
+        } else if let Some(param) = self.param_marker {
+            out.push(PARAMETER_FLAG);
+            encode_int(out, param.order);
+        } else {
+            out.push(CONSTANT_FLAG);
+            out.extend_from_slice(&hash_code(&self.value));
+        }
+    }
+
     /// Go `Constant.CanonicalHashCode`: use canonical child bytes for a
     /// deferred expression and the ordinary value hash for literals and
     /// parameters. Constants have no commutative rewrite of their own.

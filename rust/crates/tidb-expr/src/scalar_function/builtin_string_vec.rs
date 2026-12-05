@@ -1909,7 +1909,7 @@ fn find_in_set(
     let collation = function.derived_collation();
     if function.args[1].const_level() >= crate::expression::ConstLevel::ONLY_IN_CONTEXT {
         let lookup = function
-            .find_in_set_cache
+            .extra.get_or_init().find_in_set_cache
             .get_or_init_cache(ctx.context_id(), || {
                 let list = function.args[1].eval(ctx, tidb_chunk::row::Row::empty())?;
                 crate::builtin_ext::build_find_in_set_lookup(&list, collation)

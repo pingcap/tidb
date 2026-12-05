@@ -130,3 +130,59 @@ fn fallible_restore_checks_nested_nodes_without_changing_error_boundary() {
         "An error occurred while restore PrepareStmt"
     );
 }
+
+#[test]
+fn parser_borrows_source_and_unchanged_tokens_without_allocating() {
+    let cases = [
+        ("SELECT amount FROM sale WHERE id=41", 8usize),
+        ("SELECT ts FROM sale WHERE shop=3 ORDER BY ts LIMIT 3", 13usize),
+        (
+            "SELECT shop.grp, SUM(sale.amount) FROM sale JOIN shop ON sale.shop = shop.id WHERE sale.ts BETWEEN 100 AND 140 GROUP BY shop.grp ORDER BY shop.grp",
+            41usize,
+        ),
+    ];
+    for (sql, expected_non_eof) in cases {
+        let parser = Parser::new(sql);
+        assert!(
+            std::ptr::eq(parser.source.as_ptr(), sql.as_ptr()),
+            "Parser must borrow SQL source slice directly"
+        );
+        let non_eof: Vec<_> = parser
+            .toks
+            .iter()
+            .filter(|t| t.kind != TokenKind::Eof)
+            .collect();
+        assert_eq!(non_eof.len(), expected_non_eof, "token count for {sql}");
+        let borrowed = non_eof
+            .iter()
+            .filter(|t| matches!(t.text, Cow::Borrowed(_)))
+            .count();
+        assert_eq!(
+            borrowed, expected_non_eof,
+            "all unchanged tokens must stay Cow::Borrowed for {sql}"
+        );
+        // Ensure parsing still produces a valid owned AST that outlives the local SQL string.
+        let owned_sql = sql.to_owned();
+        let stmt = parse(&owned_sql).unwrap();
+        drop(owned_sql);
+        assert!(!stmt.restore().is_empty());
+    }
+
+    // Transformed tokens (keyword merge `AS OF`, escaped backtick) materialize Cow::Owned cleanly.
+    let merged = Parser::new("SELECT * FROM t AS OF TIMESTAMP '2026-01-01 00:00:00'");
+    assert!(
+        merged
+            .toks
+            .iter()
+            .any(|t| matches!(t.text, Cow::Owned(ref s) if s.eq_ignore_ascii_case("AS OF"))),
+        "AS OF merge should materialize owned token text"
+    );
+    let escaped = Parser::new("SELECT `a``b` FROM t");
+    assert!(
+        escaped
+            .toks
+            .iter()
+            .any(|t| matches!(t.text, Cow::Owned(ref s) if s == "a`b")),
+        "escaped backtick identifier should materialize owned token text"
+    );
+}

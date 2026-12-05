@@ -20,7 +20,7 @@ use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses one typed branch of Go's shared `parseTableOption`
     /// production. A `None` means this is not a table option and leaves the
     /// token untouched for the caller's next grammar production. Neither
@@ -34,7 +34,7 @@ impl Parser {
             ) {
                 return Ok(None);
             }
-            self.bump();
+            self.advance();
             true
         } else {
             false
@@ -43,7 +43,7 @@ impl Parser {
 
         macro_rules! integer_option {
             ($variant:path) => {{
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 let value = self.parse_table_option_integer(&keyword)?;
                 Some($variant(value))
@@ -51,7 +51,7 @@ impl Parser {
         }
         macro_rules! string_option {
             ($variant:path) => {{
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 let value = self.parse_table_option_string(&keyword)?;
                 Some($variant(value))
@@ -60,13 +60,13 @@ impl Parser {
 
         let option = match keyword.as_str() {
             "ENGINE" if !had_default => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 Some(TableOption::Engine(self.parse_table_option_word()?))
             }
             "AUTO_INCREMENT" if !had_default => integer_option!(TableOption::AutoIncrement),
             "CHARACTER" | "CHAR" => {
-                self.bump();
+                self.advance();
                 self.expect_kw("SET")?;
                 self.accept_optional_equals();
                 let raw = self.parse_table_option_word()?;
@@ -79,7 +79,7 @@ impl Parser {
                 Some(TableOption::CharacterSet(charset.to_owned()))
             }
             "CHARSET" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 let raw = self.parse_table_option_word()?;
                 let charset = known_charset_name(&raw).ok_or_else(|| {
@@ -91,7 +91,7 @@ impl Parser {
                 Some(TableOption::CharacterSet(charset.to_owned()))
             }
             "COLLATE" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 let raw = self.parse_table_option_word()?;
                 let collation = collation_name(&raw).ok_or_else(|| {
@@ -103,7 +103,7 @@ impl Parser {
                 Some(TableOption::Collate(collation.to_owned()))
             }
             "ENCRYPTION" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 let value = self.parse_table_option_string("ENCRYPTION")?;
                 if !matches!(value.as_str(), "Y" | "y" | "N" | "n") {
@@ -116,20 +116,20 @@ impl Parser {
                 Some(TableOption::Encryption(value))
             }
             "PLACEMENT" => {
-                self.bump();
+                self.advance();
                 if self.is_kw("POLICY") {
-                    self.bump();
+                    self.advance();
                 }
                 let value = if self.is_kw("SET") && self.is_kw_at(1, "DEFAULT") {
-                    self.bump();
-                    self.bump();
+                    self.advance();
+                    self.advance();
                     "DEFAULT".to_string()
                 } else if self.is_kw("SET") {
                     return Err(self.err_here("expected DEFAULT after PLACEMENT POLICY SET"));
                 } else {
                     self.accept_optional_equals();
                     if self.is_kw("DEFAULT") {
-                        self.bump();
+                        self.advance();
                         "DEFAULT".to_string()
                     } else {
                         self.parse_placement_policy_name()?
@@ -144,7 +144,7 @@ impl Parser {
             }
             "COMMENT" => string_option!(TableOption::Comment),
             "ROW_FORMAT" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 Some(TableOption::RowFormat(
                     self.parse_table_option_word()?.to_ascii_uppercase(),
@@ -153,9 +153,9 @@ impl Parser {
             "KEY_BLOCK_SIZE" => integer_option!(TableOption::KeyBlockSize),
             "COMPRESSION" => string_option!(TableOption::Compression),
             "STORAGE" => {
-                self.bump();
+                self.advance();
                 if self.is_kw("ENGINE") {
-                    self.bump();
+                    self.advance();
                     self.accept_optional_equals();
                     Some(TableOption::Engine(self.parse_table_option_word()?))
                 } else if self.is_kw("DISK") || self.is_kw("MEMORY") {
@@ -167,7 +167,7 @@ impl Parser {
                 }
             }
             "TABLESPACE" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 Some(TableOption::Tablespace(self.parse_table_option_word()?))
             }
@@ -180,10 +180,10 @@ impl Parser {
             "CHECKSUM" => integer_option!(TableOption::Checksum),
             "DELAY_KEY_WRITE" => integer_option!(TableOption::DelayKeyWrite),
             "STATS_PERSISTENT" | "PACK_KEYS" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 if self.is_kw("DEFAULT") || self.peek().kind == TokenKind::IntLit {
-                    self.bump();
+                    self.advance();
                 } else {
                     return Err(
                         self.err_here(&format!("expected DEFAULT or an integer after {keyword}"))
@@ -198,7 +198,7 @@ impl Parser {
             "AUTO_RANDOM_BASE" => integer_option!(TableOption::AutoRandomBase),
             "NODEGROUP" => integer_option!(TableOption::Nodegroup),
             "AUTOEXTEND_SIZE" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 // Go accepts the unit-bearing identifier forms used by
                 // MySQL/MariaDB (for example `4M`) in addition to plain
@@ -212,13 +212,13 @@ impl Parser {
             "PAGE_COMPRESSION_LEVEL" => integer_option!(TableOption::PageCompressionLevel),
             "TRANSACTIONAL" => integer_option!(TableOption::Transactional),
             "IETF_QUOTES" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 Some(TableOption::IetfQuotes(self.parse_table_option_word()?))
             }
             "SEQUENCE" => integer_option!(TableOption::Sequence),
             "UNION" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 self.expect_op("(")?;
                 let mut tables = Vec::new();
@@ -228,7 +228,7 @@ impl Parser {
                         if !self.is_op(",") {
                             break;
                         }
-                        self.bump();
+                        self.advance();
                     }
                 }
                 self.expect_op(")")?;
@@ -237,10 +237,10 @@ impl Parser {
             "CONNECTION" => string_option!(TableOption::Connection),
             "PASSWORD" => string_option!(TableOption::Password),
             "STATS_AUTO_RECALC" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 let value = if self.is_kw("DEFAULT") {
-                    self.bump();
+                    self.advance();
                     "DEFAULT".to_string()
                 } else {
                     self.parse_table_option_integer("STATS_AUTO_RECALC")?
@@ -251,10 +251,10 @@ impl Parser {
                 Some(TableOption::StatsAutoRecalc(value))
             }
             "STATS_SAMPLE_PAGES" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 let value = if self.is_kw("DEFAULT") {
-                    self.bump();
+                    self.advance();
                     "DEFAULT".to_string()
                 } else {
                     self.parse_table_option_integer("STATS_SAMPLE_PAGES")?
@@ -263,8 +263,8 @@ impl Parser {
             }
             "DATA" | "INDEX" if self.is_kw_at(1, "DIRECTORY") => {
                 let is_data = keyword == "DATA";
-                self.bump();
-                self.bump();
+                self.advance();
+                self.advance();
                 self.accept_optional_equals();
                 let value = self.parse_table_option_string("DATA/INDEX DIRECTORY")?;
                 Some(if is_data {
@@ -274,17 +274,17 @@ impl Parser {
                 })
             }
             "INSERT_METHOD" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 Some(TableOption::InsertMethod(
                     self.parse_table_option_word()?.to_ascii_uppercase(),
                 ))
             }
             "SECONDARY_ENGINE" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 if self.is_kw("NULL") {
-                    self.bump();
+                    self.advance();
                     Some(TableOption::SecondaryEngineNull)
                 } else {
                     Some(TableOption::SecondaryEngine(
@@ -298,14 +298,14 @@ impl Parser {
             // Go: `STORAGE_CLASS EqOpt StringName`, upper-cased as upstream's
             // `strings.ToUpper($3)`.
             "STORAGE_CLASS" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 Some(TableOption::StorageClass(tidb_hack::go_to_upper(
                     self.parse_table_option_word()?,
                 )))
             }
             "ENGINE_ATTRIBUTE" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 Some(TableOption::EngineAttribute(
                     self.parse_table_option_word()?,
@@ -315,7 +315,7 @@ impl Parser {
             "STATS_BUCKETS" => integer_option!(TableOption::StatsBuckets),
             "STATS_TOPN" => integer_option!(TableOption::StatsTopN),
             "STATS_SAMPLE_RATE" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 let token = self.peek().clone();
                 if !matches!(
@@ -324,13 +324,13 @@ impl Parser {
                 ) {
                     return Err(self.err_here("expected a number after STATS_SAMPLE_RATE"));
                 }
-                self.bump();
-                Some(TableOption::StatsSampleRate(token.text))
+                self.advance();
+                Some(TableOption::StatsSampleRate(token.text.into_owned()))
             }
             "STATS_COL_CHOICE" => string_option!(TableOption::StatsColChoice),
             "STATS_COL_LIST" => string_option!(TableOption::StatsColList),
             "TTL" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 let column = self.parse_name()?;
                 self.expect_op("+")?;
@@ -347,7 +347,7 @@ impl Parser {
                 })
             }
             "TTL_ENABLE" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 let value = self
                     .parse_table_option_string("TTL_ENABLE")?
@@ -360,7 +360,7 @@ impl Parser {
                 Some(TableOption::TtlEnable(enabled))
             }
             "TTL_JOB_INTERVAL" => {
-                self.bump();
+                self.advance();
                 self.accept_optional_equals();
                 let value = self.parse_table_option_string("TTL_JOB_INTERVAL")?;
                 crate::parse_config_duration(&value).map_err(|error| {
@@ -390,8 +390,8 @@ impl Parser {
         if token.kind != TokenKind::IntLit {
             return Err(self.err_here(&format!("expected an integer after {keyword}")));
         }
-        self.bump();
-        Ok(token.text)
+        self.advance();
+        Ok(token.text.into_owned())
     }
 
     /// Parses Go's `AUTOEXTEND_SIZE` value (`identifier | intLit | decLit`).
@@ -405,8 +405,8 @@ impl Parser {
         ) {
             return Err(self.err_here(&format!("expected a size after {keyword}")));
         }
-        self.bump();
-        Ok(token.text)
+        self.advance();
+        Ok(token.text.into_owned())
     }
 
     pub(super) fn parse_table_option_string(&mut self, keyword: &str) -> PResult<String> {
@@ -414,7 +414,7 @@ impl Parser {
         if token.kind != TokenKind::Str {
             return Err(self.err_here(&format!("expected a string literal after {keyword}")));
         }
-        self.bump();
+        self.advance();
         Ok(self.decode_string(&token.text))
     }
 
@@ -426,7 +426,7 @@ impl Parser {
     /// restoring identically (confirmed via `godump restore`, not assumed).
     pub(super) fn parse_table_option_word(&mut self) -> PResult<String> {
         match self.peek().kind {
-            TokenKind::Ident | TokenKind::Keyword => Ok(self.bump().text),
+            TokenKind::Ident | TokenKind::Keyword => Ok(self.bump().text.into_owned()),
             TokenKind::Str => Ok(self.bumped_string()),
             _ => Err(self.err_here("expected a table option value")),
         }
