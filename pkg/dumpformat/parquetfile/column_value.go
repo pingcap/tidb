@@ -295,6 +295,9 @@ func parseDecimalToScaledInteger(s string, scale int) (*big.Int, error) {
 	if scale < 0 {
 		return nil, fmt.Errorf("invalid decimal scale %d", scale)
 	}
+	if value, ok := parseFixedPointInt64(s, scale); ok {
+		return big.NewInt(value), nil
+	}
 	rat, ok := new(big.Rat).SetString(s)
 	if !ok {
 		return nil, fmt.Errorf("invalid decimal value %q", s)
@@ -302,6 +305,69 @@ func parseDecimalToScaledInteger(s string, scale int) (*big.Int, error) {
 	multiplier := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)
 	rat.Mul(rat, new(big.Rat).SetInt(multiplier))
 	return new(big.Int).Quo(rat.Num(), rat.Denom()), nil
+}
+
+// parseFixedPointInt64 parses ordinary decimal text scaled by 10^scale, with
+// fractional digits truncated toward zero. Other syntax, large scales and
+// overflow return false so the caller can preserve arbitrary-precision parsing.
+func parseFixedPointInt64(s string, scale int) (int64, bool) {
+	if scale > 18 || len(s) == 0 {
+		return 0, false
+	}
+	negative := false
+	if s[0] == '-' || s[0] == '+' {
+		negative = s[0] == '-'
+		s = s[1:]
+	}
+	limit := uint64(math.MaxInt64)
+	if negative {
+		limit++
+	}
+	var value uint64
+	fractionDigits, digits := -1, 0
+	for i := range len(s) {
+		c := s[i]
+		if c == '.' && fractionDigits < 0 {
+			fractionDigits = 0
+			continue
+		}
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		digits++
+		keep := fractionDigits < 0 || fractionDigits < scale
+		if fractionDigits >= 0 {
+			fractionDigits++
+		}
+		if !keep {
+			continue
+		}
+		digit := uint64(c - '0')
+		if value > limit/10 || (value == limit/10 && digit > limit%10) {
+			return 0, false
+		}
+		value = value*10 + digit
+	}
+	if digits == 0 {
+		return 0, false
+	}
+	if fractionDigits < 0 {
+		fractionDigits = 0
+	}
+	for fractionDigits < scale {
+		if value > limit/10 {
+			return 0, false
+		}
+		value *= 10
+		fractionDigits++
+	}
+	if negative {
+		if value == uint64(1)<<63 {
+			return math.MinInt64, true
+		}
+		return -int64(value), true
+	}
+	return int64(value), true
 }
 
 func toFixedLenTwoComplement(value *big.Int, byteWidth int) ([]byte, error) {
