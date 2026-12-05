@@ -483,7 +483,7 @@ impl Executor for IndexReaderExecutor {
             &plans,
             tidb_kv::store_type::StoreType::TiKv,
         )
-        .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+            .map_err(crate::builder_utils::plan_exec_error)?;
         dag.output_offsets.clone_from(&self.output_offsets);
         let row_count_upper_bound = self.row_count_upper_bound(&dag, open_ranges.as_deref());
         // Go `buildKVReq`: `SetDAGRequestWithRowCountUpperBound` when the

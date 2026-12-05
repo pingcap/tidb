@@ -348,6 +348,9 @@ pub enum JsonError {
     /// `ErrJSONDocumentTooDeep` (3157): a built document nests past Go's
     /// `maxJSONDepth` (100), which `CreateBinaryJSONWithCheck` refuses.
     DocumentTooDeep,
+    /// `ErrJSONObjectKeyTooLong` (8129): an object key longer than
+    /// `math.MaxUint16` bytes, which Go's binary encoders refuse.
+    ObjectKeyTooLong,
 }
 
 /// Go `errctx.Level`: what a statement does with an error group it can also

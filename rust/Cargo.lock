@@ -9454,6 +9454,7 @@ dependencies = [
  "tidb-planner-property",
  "tidb-planner-tablesampler",
  "tidb-planner-util",
+ "tidb-plannererrors",
  "tidb-proto",
  "tidb-ranger",
  "tidb-sessionctx",

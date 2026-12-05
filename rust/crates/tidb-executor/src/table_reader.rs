@@ -603,7 +603,7 @@ impl TableReaderExecutor {
             .with_estimated_net_bytes(self.net_data_size);
         let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.table_plan);
         let mut dag = crate::builder_utils::construct_dag_req(&self.ctx, &statement, &plans, self.store_type)
-            .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+            .map_err(crate::builder_utils::plan_exec_error)?;
         dag.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
         if let Some(tidb_store) = &self.tidb_store {
             dag.user = tidb_store.user.clone();
@@ -942,7 +942,7 @@ impl Executor for TableReaderExecutor {
             tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.table_plan)
         };
         let mut dag = crate::builder_utils::construct_dag_req(&self.ctx, &statement, &plans, self.store_type)
-            .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+            .map_err(crate::builder_utils::plan_exec_error)?;
         dag.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
         if let Some(tidb_store) = &self.tidb_store {
             dag.user = tidb_store.user.clone();

@@ -108,13 +108,20 @@ pub(crate) fn add_table_partitions_job<S: MetaSnapshot>(
         };
         let partitioning = partitioning.read().clone_like_go();
         // Go `AddTablePartitions` refuses a table with AFFINITY before
-        // it hands a HASH/KEY table to `hashPartitionManagement`.
+        // it hands a HASH/KEY table to `hashPartitionManagement`, which
+        // takes only ADD PARTITION.
         if stored.affinity.is_none()
             && matches!(
                 partitioning.partition_type,
                 tidb_ast::PartitionType::HASH | tidb_ast::PartitionType::KEY
             )
         {
+            if matches!(**action, tidb_ast::AlterPartitionAction::LastPartitionLessThan { .. }) {
+                return Err(admission(tidb_terror::MysqlError::from_terror(
+                    &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
+                        .gen_with_stack_by_args(&["LAST PARTITION of HASH/KEY partitioned table".into()]),
+                )));
+            }
             return Ok(None);
         }
         // `BuildAddedPartitionInfo` and `CheckAndUpdateAddedPartitionDefinitions`

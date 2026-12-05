@@ -1099,9 +1099,12 @@ fn check_and_apply_auto_random_bits<S: MetaSnapshot>(
     if new_shard_bits == 0 {
         return Ok(());
     }
-    // Go `autoid.NewShardIDFormat` over the table's (possibly unset) range
-    // bits, in unsigned arithmetic.
-    let range_bits = info.auto_random_range_bits;
+    // Go `autoid.NewShardIDFormat` over the table's range bits, an unset
+    // (zero) one meaning BIGINT's `RowIDBitLength`, in unsigned arithmetic.
+    let range_bits = match info.auto_random_range_bits {
+        0 => 64,
+        bits => bits,
+    };
     let incremental_bits = if new.field_type.is_unsigned() {
         range_bits.wrapping_sub(new_shard_bits)
     } else {

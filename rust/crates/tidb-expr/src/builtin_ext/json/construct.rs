@@ -109,16 +109,9 @@ pub(super) fn json_array(
         .collect::<Result<Vec<_>, _>>()?;
     tidb_datatype::BinaryJSON::from_typed_value(&tidb_datatype::BinaryJSONValue::Array(values))
         .map(Datum::Json)
-        .map_err(typed_json_error)
+        .map_err(super::binary_json_error)
 }
 
-/// Go `CreateBinaryJSONWithCheck`'s refusals for a constructed document.
-fn typed_json_error(error: tidb_datatype::BinaryJSONError) -> EvalError {
-    match error {
-        tidb_datatype::BinaryJSONError::TooDeep => EvalError::Json(JsonError::DocumentTooDeep),
-        _ => EvalError::Unsupported("datum JSON conversion"),
-    }
-}
 
 /// One `JSON_ARRAY`/`JSON_OBJECT` value as Go builds it: the argument's own
 /// `castXAsJSON` signature with ParseToJSON cleared (`DisableParseJSONFlag4Expr`),
@@ -167,7 +160,7 @@ pub(super) fn json_object(
     }
     tidb_datatype::BinaryJSON::from_typed_value(&tidb_datatype::BinaryJSONValue::Object(object))
         .map(Datum::Json)
-        .map_err(typed_json_error)
+        .map_err(super::binary_json_error)
 }
 
 #[cfg(test)]

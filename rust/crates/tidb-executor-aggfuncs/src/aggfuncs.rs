@@ -23,7 +23,7 @@ use tidb_driver_error::ExecError;
 use tidb_charset::Collation;
 use tidb_datatype::CollationCollator;
 use tidb_codec::encode_compact_bytes;
-use tidb_datatype::{BinaryJSON, BinaryJSONValue, Datum, FieldType, TimeType};
+use tidb_datatype::{Datum, FieldType, TimeType};
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
 
@@ -333,11 +333,4 @@ mod mysql_type {
     pub const TIMESTAMP: u8 = 7;
     pub const DATE: u8 = 10;
     pub const DATETIME: u8 = 12;
-}
-
-/// Encodes a finished JSON aggregate, Go's `CreateBinaryJSONWithCheck`.
-pub fn create_binary_json_with_check(value: BinaryJSONValue) -> Result<Datum, ExecError> {
-    BinaryJSON::from_typed_value(&value)
-        .map(Datum::Json)
-        .map_err(|_| ExecError::unsupported("this JSON document cannot be encoded"))
 }

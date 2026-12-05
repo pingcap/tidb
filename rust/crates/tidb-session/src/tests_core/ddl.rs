@@ -2308,3 +2308,51 @@ fn rename_owner_batch_target_identifier_limit() {
     }
     session.run("INSERT INTO original VALUES (1)").unwrap();
 }
+
+/// The `(code, message)` a failed statement reports on the wire.
+fn ddl_error_of(session: &mut Session, sql: &str) -> (u16, String) {
+    let error = session.run(sql).expect_err(sql).to_mysql_error();
+    (error.code, error.message)
+}
+
+/// Go `SetDefaultValue` (7237eb9cbb2, `ddl/column`): a temporal column's
+/// `DEFAULT(other_column)` passes `GetTimeValue` unevaluated and is refused
+/// by name, in CREATE TABLE, ADD COLUMN and MODIFY COLUMN alike.
+#[test]
+fn a_column_name_default_is_not_yet_supported_like_go() {
+    let mut session = Session::new();
+    let expected = (1105, "column name is not yet supported as a default value".to_owned());
+    assert_eq!(
+        ddl_error_of(
+            &mut session,
+            "CREATE TABLE d (id bigint primary key, src_col timestamp NULL DEFAULT NULL, new_col timestamp NULL DEFAULT(src_col))",
+        ),
+        expected
+    );
+    session
+        .run("create table d (id bigint primary key, src_col timestamp NULL DEFAULT NULL)")
+        .unwrap();
+    assert_eq!(
+        ddl_error_of(&mut session, "alter table d add column new_col timestamp default(src_col)"),
+        expected
+    );
+    session.run("alter table d add column new_col timestamp").unwrap();
+    assert_eq!(
+        ddl_error_of(&mut session, "alter table d modify column new_col timestamp default(src_col)"),
+        expected
+    );
+}
+
+/// Go `AddTablePartitions` (`ddl/db_partition`): a HASH/KEY table takes only
+/// ADD PARTITION; LAST PARTITION LESS THAN is 8200.
+#[test]
+fn last_partition_of_a_hash_table_is_unsupported_like_go() {
+    let mut session = Session::new();
+    session
+        .run("create table t (a int, b varchar(255)) partition by hash (a) partitions 4")
+        .unwrap();
+    assert_eq!(
+        ddl_error_of(&mut session, "ALTER TABLE t LAST PARTITION LESS THAN (10)"),
+        (8200, "Unsupported LAST PARTITION of HASH/KEY partitioned table".to_owned())
+    );
+}

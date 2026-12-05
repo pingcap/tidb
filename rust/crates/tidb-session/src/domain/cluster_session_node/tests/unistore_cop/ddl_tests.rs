@@ -6912,3 +6912,28 @@ fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
     }
     rows(&mut session, "SET GLOBAL tidb_stats_load_pseudo_timeout = DEFAULT");
 }
+
+/// Go `checkNewAutoRandomBits` (`tests/integrationtest/t/ddl/primary_key_handle.test`):
+/// an explicit AUTO_INCREMENT value rebases the row-ID counter, so converting
+/// to AUTO_RANDOM(4) leaves too few incremental bits for it.
+#[test]
+fn modify_to_auto_random_refuses_shard_bits_the_counter_overflows_like_go() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1957)).unwrap();
+    rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut session, "USE test");
+    rows(&mut session, "set @@tidb_allow_remove_auto_inc = 1");
+    rows(&mut session, "create table t (a bigint auto_increment primary key)");
+    rows(&mut session, "insert into t values (1<<(64-5))");
+    let error = session
+        .node_conn()
+        .execute_write("alter table t modify column a bigint auto_random(4)")
+        .unwrap_err();
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (
+            8216,
+            "Invalid auto random: max allowed auto_random shard bits is 3, but got 4 on column `a`"
+        )
+    );
+}

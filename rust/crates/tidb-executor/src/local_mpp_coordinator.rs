@@ -50,13 +50,7 @@ use crate::mppcoordmanager::{CoordinatorUniqueId, MppCoordinator, INSTANCE_MPP_C
 use crate::StatementMemory;
 use tidb_driver_error::ExecError;
 
-/// A task generation error as Go returns it: a terror keeps its code.
-fn exec_error(err: PlanError) -> ExecError {
-    match err.kind() {
-        tidb_planner_core_base::PlanErrorKind::Mysql(err) => ExecError::Mysql(err.clone()),
-        _ => ExecError::Internal(err.to_string().into()),
-    }
-}
+use crate::builder_utils::plan_exec_error as exec_error;
 
 /// Go `UpdateExecutorTableID`: points the table (or partition) scan of
 /// `exec`'s tree at `partition_ids`, following each executor's child when

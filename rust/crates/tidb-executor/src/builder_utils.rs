@@ -103,3 +103,15 @@ pub(crate) fn construct_dag_req(
     set_encode_type(ctx, &mut dag_req);
     Ok(dag_req)
 }
+
+/// A plan error as Go's `errors.Trace` hands it on: a terror keeps its code
+/// and an expression error its typed identity.
+pub(crate) fn plan_exec_error(error: tidb_planner_core_base::PlanError) -> tidb_driver_error::ExecError {
+    match error.kind() {
+        tidb_planner_core_base::PlanErrorKind::Mysql(error) => {
+            tidb_driver_error::ExecError::Mysql(error.clone())
+        }
+        tidb_planner_core_base::PlanErrorKind::Eval(error) => error.clone().into(),
+        _ => tidb_driver_error::ExecError::Internal(error.to_string().into()),
+    }
+}

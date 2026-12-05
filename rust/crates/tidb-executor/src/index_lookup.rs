@@ -798,7 +798,7 @@ impl IndexLookUpExecutor {
             &plans,
             tidb_kv::store_type::StoreType::TiKv,
         )
-        .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+            .map_err(crate::builder_utils::plan_exec_error)?;
         let mut by_items = self.by_items.clone();
         let mut index_types = self.index_types.clone();
         // Go `tblScanIdxForRewritePartitionID`.
@@ -868,7 +868,7 @@ impl IndexLookUpExecutor {
             &table_plans,
             tidb_kv::store_type::StoreType::TiKv,
         )
-        .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+            .map_err(crate::builder_utils::plan_exec_error)?;
         table_request.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
         let workers = LookupWorkerPool::new(self.index_lookup_concurrency, adaptive_limit_controller.is_some());
         let sender = LookupTaskSender {

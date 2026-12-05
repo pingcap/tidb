@@ -233,6 +233,11 @@ pub const TOPICS: &[&str] = &[
     "table/temptable",
     "types/time",
     "util/ranger",
+    "executor/aggregate",
+    "ddl/column",
+    "ddl/db_partition",
+    "executor/update",
+    "ddl/primary_key_handle",
 ];
 
 #[cfg(test)]

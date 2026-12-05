@@ -64,7 +64,10 @@ fn expr_to_pb(ctx: &BuildPbContext<'_>, expr: &Expression, _input: &Schema) -> O
 /// Go `plannererrors.ErrInternal.GenWithStack("expression %v cannot be
 /// pushed down", expr.StringWithCtx(ctx, errors.RedactLogDisable))`.
 fn cannot_be_pushed_down(ctx: &BuildPbContext<'_>, expr: &Expression) -> PlanError {
-    PlanError::internal(format!("expression {} cannot be pushed down", expression_string(ctx, expr)))
+    PlanError::from(tidb_plannererrors::ERR_INTERNAL.gen_with_stack(format!(
+        "expression {} cannot be pushed down",
+        expression_string(ctx, expr)
+    )))
 }
 
 /// Go `expr.StringWithCtx(evalCtx, errors.RedactLogDisable)`.

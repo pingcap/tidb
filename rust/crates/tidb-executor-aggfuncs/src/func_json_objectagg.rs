@@ -123,7 +123,7 @@ fn go_string_text(v: &GoString) -> Result<String, ExecError> {
 
 /// Go `types.CreateBinaryJSONWithCheck`.
 pub(crate) fn create_binary_json_with_check(value: &BinaryJSONValue) -> Result<BinaryJSON, ExecError> {
-    BinaryJSON::from_typed_value(value).map_err(|_| ExecError::unsupported("this JSON document cannot be encoded"))
+    BinaryJSON::from_typed_value(value).map_err(|error| tidb_expr::binary_json_error(error).into())
 }
 
 /// Go `partialResult4JsonObjectAgg`.

@@ -39,6 +39,7 @@ tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-hint = { path = "../tidb-hint" }
+tidb-plannererrors = { path = "../tidb-plannererrors" }
 tidb-model = { path = "../tidb-model" }
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-sessionctx = { path = "../tidb-sessionctx" }

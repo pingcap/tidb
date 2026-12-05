@@ -54,8 +54,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let (database, written) = self.update_table_path(table_ref)?;
         let visible = table_ref.alias.as_deref().unwrap_or(&written);
         // Go `buildUpdateLists`: each target is found among the read's output
-        // names first; one of a view's or a sequence's makes that source the
-        // target, which is not updatable.
+        // names first; one of a view's makes that source the target, which is
+        // not updatable.
         let not_updatable = || {
             PlanError::from(
                 tidb_plannererrors::ERR_NON_UPDATABLE_TABLE
@@ -77,11 +77,19 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 column: IdentifierMetadata::new(column),
             })
         };
-        let non_updatable_columns = match self.source.try_find_table(&database, &written)? {
+        // Go `buildDataSource`: a sequence reads as a TableDual, which has
+        // no columns, so every assignment names an unknown column.
+        let found = self.source.try_find_table(&database, &written)?;
+        if self.source.find_sequence(&database, &written).is_some()
+            || found.is_some_and(|table| {
+                table.table_info.as_ref().is_some_and(|info| info.read().is_sequence())
+            })
+        {
+            let assignment = update.assignments.first().ok_or_else(not_updatable)?;
+            return Err(unknown_column(assignment));
+        }
+        let non_updatable_columns = match found {
             None => self.source.try_find_view(&database, &written)?.map(|view| &view.columns),
-            Some(table) if table.table_info.as_ref().is_some_and(|info| info.read().is_sequence()) => {
-                Some(&*table.columns)
-            }
             Some(_) => None,
         };
         if let Some(columns) = non_updatable_columns {

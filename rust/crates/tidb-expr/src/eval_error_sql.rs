@@ -130,6 +130,9 @@ impl ToTerror for JsonError {
             JsonError::DocumentTooDeep => {
                 types::ERR_JSON_DOCUMENT_TOO_DEEP.gen_with_stack_by_args(&[])
             }
+            JsonError::ObjectKeyTooLong => {
+                types::ERR_JSON_OBJECT_KEY_TOO_LONG.gen_with_stack_by_args(&[])
+            }
         }
     }
 }

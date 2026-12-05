@@ -68,6 +68,7 @@ mod builtin_miscellaneous;
 pub mod builtin_op;
 pub mod builtin_registry;
 pub mod cast;
+pub use builtin_ext::json::binary_json_error;
 pub use cast::{convert_json_2_tp, err_invalid_json_for_func_index};
 mod coerce;
 pub mod collation_derive;

@@ -590,3 +590,16 @@ fn sequence_functions_check_the_sequence_privilege() {
     );
     user.run("insert into t values ()").unwrap();
 }
+
+/// Go `buildDataSource` reads a sequence as a TableDual, which has no
+/// columns, so an UPDATE of a sequence names an unknown column
+/// (`executor/update`).
+#[test]
+fn update_of_a_sequence_names_an_unknown_column() {
+    let mut session = Session::new();
+    session.run("create sequence seq").unwrap();
+    assert_eq!(
+        error_of(&mut session, "update seq set minvalue=1"),
+        (1054, "Unknown column 'minvalue' in 'field list'".to_owned())
+    );
+}
