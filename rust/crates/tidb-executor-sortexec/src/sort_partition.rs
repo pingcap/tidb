@@ -195,7 +195,22 @@ impl SortPartition {
     /// charged (Go's `parallelSortWorker` holds rows its fetcher accounted on
     /// the sort's tracker), so its own tracker hangs off nothing.
     pub(crate) fn new_detached(field_types: Vec<FieldType>, spill_storage: Arc<SpillStorage>) -> Self {
-        Self::new(field_types, &Tracker::new(LABEL_FOR_ROW_CONTAINER, -1), spill_storage)
+        SortPartition {
+            field_types,
+            chunks: Vec::new(),
+            rows: Vec::new(),
+            sorted: false,
+            in_disk: None,
+            mem_tracker: Tracker::new(LABEL_FOR_ROW_CONTAINER, -1),
+            disk_tracker: disk::new_tracker(LABEL_FOR_ROW_CONTAINER, -1),
+            spill_storage,
+            spill_chunk_size: SPILL_CHUNK_SIZE,
+            cursor: 0,
+            disk_chunk_idx: 0,
+            disk_chunk: None,
+            disk_row: 0,
+            head_key: None,
+        }
     }
 
     /// Go `multiWayMerger` over in-memory sorted runs (`memorySource`): one
@@ -212,6 +227,27 @@ impl SortPartition {
         ctx: &C,
         mut check: impl FnMut(u64) -> Result<(), ExecError>,
     ) -> Result<SortPartition, ExecError> {
+        let mut non_empty: Vec<SortPartition> = runs
+            .into_iter()
+            .filter(|run| {
+                debug_assert!(run.sorted && run.in_disk.is_none());
+                !run.rows.is_empty()
+            })
+            .collect();
+        if non_empty.is_empty() {
+            check(0)?;
+            let mut merged = Self::new_detached(field_types, spill_storage);
+            merged.sorted = true;
+            return Ok(merged);
+        }
+        if non_empty.len() == 1 {
+            let run = non_empty.pop().expect("checked len == 1");
+            for loop_count in 0..=(run.rows.len() as u64) {
+                check(loop_count)?;
+            }
+            return Ok(run);
+        }
+        let runs = non_empty;
         let mut merged = Self::new_detached(field_types, spill_storage);
         // (run, chunk offset of the run in `merged.chunks`, its rows, cursor)
         let mut sources: Vec<(usize, Vec<(usize, usize)>, usize)> = Vec::with_capacity(runs.len());

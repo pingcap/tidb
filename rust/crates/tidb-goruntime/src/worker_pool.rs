@@ -4,7 +4,9 @@
 //! Work that blocks runs as goroutines ([`crate::goroutine`]); a
 //! [`LanePool`] bounds an executor's to its worker count.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+
+type LaneTask = Box<dyn FnOnce() + Send + 'static>;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -342,12 +344,16 @@ where
         .unwrap_or_else(|_| panic!("exec pool worker dropped the task result"))
 }
 
-/// Runs a long-lived lane as a goroutine ([`crate::goroutine::go`]) and
-/// returns a receiver for its result: Go's goroutine for a worker that
-/// blocks on a channel or on TiKV for a query's lifetime. Such a lane must
-/// not occupy one of the pool's per-core workers, where it would starve the
-/// short compute tasks (and deadlock a core-sized pool when the tasks it
-/// waits for are queued behind it).
+/// Runs a long-lived lane on a lane thread and returns a receiver for its
+/// result: Go's goroutine for a worker that blocks on a channel or on TiKV
+/// for a query's lifetime. Such a lane must not occupy one of the pool's
+/// per-core workers, where it would starve the short compute tasks (and
+/// deadlock a core-sized pool when the tasks it waits for are queued behind
+/// it). The lane starts at once, as Go's goroutine does: on an idle lane
+/// thread of the same name, or on a new one when none is idle.
+///
+/// A lane that panics drops its result sender, so the receiver reports
+/// disconnection, as a joined panicked thread reports an error.
 pub fn spawn_lane<F, R>(name: &'static str, task: F) -> std::sync::mpsc::Receiver<R>
 where
     F: FnOnce() -> R + Send + 'static,
@@ -363,14 +369,143 @@ where
 }
 
 /// [`spawn_lane`] for a lane that reports through its own channel.
+static LANE_THREAD_WRAPPER: OnceLock<fn(Box<dyn FnOnce() + Send>)> = OnceLock::new();
+
+/// Registers a process-wide wrapper invoked around each persistent lane thread's
+/// lifetime (for example, `tikv_client::connection_thread::serve`).
+pub fn register_lane_thread_wrapper(wrapper: fn(Box<dyn FnOnce() + Send>)) {
+    let _ = LANE_THREAD_WRAPPER.set(wrapper);
+}
+
+/// Runs `task` on an idle lane thread named `name`, or starts a new lane thread.
 pub fn spawn_lane_detached<F>(name: &'static str, task: F)
 where
     F: FnOnce() + Send + 'static,
 {
+    try_spawn_lane_detached(name, task).expect("spawn exec lane thread");
+}
+
+/// Like [`spawn_lane_detached`], but returns an I/O error if a new OS thread
+/// could not be started when no idle lane thread was available.
+pub fn try_spawn_lane_detached<F>(name: &'static str, task: F) -> std::io::Result<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    try_spawn_lane_detached_with_keep_alive(name, IDLE_LANE_KEEP_ALIVE, Box::new(task))
+}
+
+/// How long a lane thread with no lane to run waits for one before it exits.
+/// Go multiplexes goroutines onto threads it keeps; creating and tearing down
+/// an OS thread (its stack mappings, first-touch faults and allocator cache)
+/// for every lane of every statement costs far more than the lane's work in
+/// short queries.
+const IDLE_LANE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// An idle lane thread: the hand-off slot it waits on for its next lane.
+struct IdleLane {
+    id: u64,
+    sender: std::sync::mpsc::SyncSender<LaneTask>,
+}
+
+/// Idle lane threads by name, the most recently idle last.
+fn idle_lanes() -> &'static Mutex<HashMap<&'static str, Vec<IdleLane>>> {
+    static IDLE: OnceLock<Mutex<HashMap<&'static str, Vec<IdleLane>>>> = OnceLock::new();
+    IDLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn spawn_lane_detached_with_keep_alive(
+    name: &'static str,
+    keep_alive: std::time::Duration,
+    task: LaneTask,
+) {
+    try_spawn_lane_detached_with_keep_alive(name, keep_alive, task).expect("spawn exec lane thread");
+}
+
+fn try_spawn_lane_detached_with_keep_alive(
+    name: &'static str,
+    keep_alive: std::time::Duration,
+    mut task: LaneTask,
+) -> std::io::Result<()> {
+    loop {
+        // The most recently idle thread is the warmest one; older ones are
+        // left to retire.
+        let idle = idle_lanes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(name)
+            .and_then(Vec::pop);
+        let Some(lane) = idle else { break };
+        // An idle thread's slot is empty, so this never blocks. A thread
+        // leaves the idle list before it exits, so a send fails only if
+        // it died some other way; the task then goes to the next one.
+        match lane.sender.send(task) {
+            Ok(()) => return Ok(()),
+            Err(std::sync::mpsc::SendError(returned)) => task = returned,
+        }
+    }
+    static NEXT_LANE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT_LANE_ID.fetch_add(1, Ordering::Relaxed);
     // Go's runtime aborts the process when it cannot create a thread
     // (`newosproc`); a lane that cannot start has no other home either.
-    let _ = name;
-    drop(crate::goroutine::go(task).expect("spawn exec lane goroutine"));
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let body = move || run_lane_thread(name, id, keep_alive, task);
+            if let Some(wrapper) = LANE_THREAD_WRAPPER.get() {
+                wrapper(Box::new(body));
+            } else {
+                body();
+            }
+        })?;
+    Ok(())
+}
+
+/// A lane thread's life: its first lane, then each lane handed to it while
+/// it is idle, until it stays idle for `keep_alive`.
+///
+/// Lanes share the thread one after another, so a lane must scope any
+/// thread-local state it sets (restore it when it ends), as
+/// `tidb_cpuprofile::labels::inherit` and the tracing span guards do.
+fn run_lane_thread(name: &'static str, id: u64, keep_alive: std::time::Duration, first: LaneTask) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<LaneTask>(1);
+    let mut task = first;
+    loop {
+        // A panicking lane is Go's crashed goroutine to its caller (the
+        // panic hook has reported it and its result sender is dropped); the
+        // thread stays usable for the next lane.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+        idle_lanes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(name)
+            .or_default()
+            .push(IdleLane {
+                id,
+                sender: sender.clone(),
+            });
+        task = match receiver.recv_timeout(keep_alive) {
+            Ok(task) => task,
+            Err(_) => {
+                let mut idle = idle_lanes()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let lanes = idle.entry(name).or_default();
+                if let Some(position) = lanes.iter().position(|lane| lane.id == id) {
+                    lanes.swap_remove(position);
+                    return;
+                }
+                drop(idle);
+                // A spawner took this thread off the idle list as it timed
+                // out; that lane is already sent or about to be.
+                match receiver.recv() {
+                    Ok(task) => task,
+                    Err(_) => return,
+                }
+            }
+        };
+    }
 }
 
 /// Submits `task` without blocking and returns a receiver for its result.
@@ -611,6 +746,94 @@ mod tests {
         pool.wait();
         assert_eq!(done.load(Ordering::SeqCst), 8);
         assert!(peak.load(Ordering::SeqCst) <= 2, "peak {}", peak.load(Ordering::SeqCst));
+    }
+
+    /// Waits until a thread of lane `name` has finished its lane and parked.
+    fn wait_until_lane_thread_is_idle(name: &'static str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while idle_lanes()
+            .lock()
+            .unwrap()
+            .get(name)
+            .is_none_or(Vec::is_empty)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lane thread never went idle"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_lane_runs_on_an_idle_lane_thread_of_its_name() {
+        let name = "tidb-lane-reuse-test";
+        let first = spawn_lane(name, || std::thread::current().id())
+            .recv()
+            .unwrap();
+        wait_until_lane_thread_is_idle(name);
+        let second = spawn_lane(name, || std::thread::current().id())
+            .recv()
+            .unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn a_lane_starts_while_another_lane_of_its_name_blocks() {
+        let name = "tidb-lane-concurrency-test";
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let blocked = spawn_lane(name, move || release_rx.recv().unwrap());
+        let started = spawn_lane(name, || 7).recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(started, Ok(7));
+        release_tx.send(()).unwrap();
+        blocked.recv().unwrap();
+    }
+
+    #[test]
+    fn a_panicking_lane_disconnects_its_result_and_keeps_its_thread() {
+        let name = "tidb-lane-panic-test";
+        let (thread_tx, thread_rx) = std::sync::mpsc::sync_channel(1);
+        let result = spawn_lane(name, move || {
+            thread_tx.send(std::thread::current().id()).unwrap();
+            panic!("lane panic");
+        });
+        assert!(result.recv().is_err());
+        let panicked_on = thread_rx.recv().unwrap();
+        wait_until_lane_thread_is_idle(name);
+        let next = spawn_lane(name, || std::thread::current().id())
+            .recv()
+            .unwrap();
+        assert_eq!(next, panicked_on);
+    }
+
+    #[test]
+    fn an_idle_lane_thread_exits_after_its_keep_alive() {
+        struct ExitSignal(std::sync::mpsc::SyncSender<()>);
+        impl Drop for ExitSignal {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        thread_local! {
+            static ON_EXIT: std::cell::RefCell<Option<ExitSignal>> = const { std::cell::RefCell::new(None) };
+        }
+        let name = "tidb-lane-retire-test";
+        let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel(1);
+        spawn_lane_detached_with_keep_alive(
+            name,
+            std::time::Duration::from_millis(10),
+            Box::new(move || {
+                ON_EXIT.with(|signal| *signal.borrow_mut() = Some(ExitSignal(exit_tx)))
+            }),
+        );
+        exit_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the idle lane thread exited");
+        assert!(idle_lanes()
+            .lock()
+            .unwrap()
+            .get(name)
+            .is_none_or(Vec::is_empty));
     }
 
     #[test]

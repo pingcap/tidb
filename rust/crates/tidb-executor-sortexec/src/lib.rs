@@ -212,13 +212,10 @@ pub fn compare_rows<C: Columns>(
 /// Go `SortExec`: one or more sorted runs, merged.
 pub struct SortExec<C: Columns> {
     meta: ExecutorMeta,
-    /// Go `ByItems`.
-    by_items: Vec<ByItems>,
-    /// Go `keyCmpFuncs`, compiled once instead of allocating a Datum key for
-    /// every retained row.
-    compare_funcs: Vec<Option<ColumnCompareFunc>>,
+    /// Shared immutable sort keys (by-items, compiled comparators, eval ctx,
+    /// statement memory, output field types, spill storage) for parallel workers.
+    keys: Arc<SortKeys<C>>,
     child: Box<dyn Executor>,
-    ctx: C,
     /// Go `fetched`: whether the child has been drained and sorted.
     fetched: bool,
     /// Go `Unparallel.sortPartitions`: the sorted runs, in creation order.
@@ -292,12 +289,18 @@ where
         let disk_tracker = memory.operator_disk_tracker(meta.id());
         let spill_limit = memory.quota() / 10;
         let enable_tmp_storage_on_oom = memory.tmp_storage_on_oom();
-        SortExec {
-            meta,
+        let keys = Arc::new(SortKeys {
             by_items,
             compare_funcs,
-            child,
             ctx,
+            memory: memory.clone(),
+            field_types: meta.ret_field_types().to_vec(),
+            spill_storage: memory.spill_storage(),
+        });
+        SortExec {
+            meta,
+            keys,
+            child,
             fetched: false,
             partitions: Vec::new(),
             merge_heads: Vec::new(),
@@ -399,7 +402,7 @@ where
     /// Go `fetchChunksUnparallel` + `storeChunk`: drain the child into sorted
     /// runs, spilling whenever the memory action says to.
     fn fetch_and_sort(&mut self) -> Result<(), ExecError> {
-        build_key_columns(&self.by_items)?;
+        build_key_columns(&self.keys.by_items)?;
 
         let fields: Vec<FieldType> = self.meta.ret_field_types().to_vec();
         let mut current = self.new_partition(&fields);
@@ -417,9 +420,9 @@ where
 
             if self.need_spill.swap(false, SeqCst) {
                 current.spill_to_disk_with_memory(
-                    &self.by_items,
-                    &self.compare_funcs,
-                    &self.ctx,
+                    &self.keys.by_items,
+                    &self.keys.compare_funcs,
+                    &self.keys.ctx,
                     &self.memory,
                 )?;
                 self.partitions.push(current);
@@ -469,7 +472,7 @@ where
                 }
             },
         );
-        current.sort_with_memory(&self.by_items, &self.compare_funcs, &self.ctx, &self.memory)?;
+        current.sort_with_memory(&self.keys.by_items, &self.keys.compare_funcs, &self.keys.ctx, &self.memory)?;
         self.partitions.push(current);
         Ok(())
     }
@@ -477,7 +480,7 @@ where
     /// Go `fetchChunksParallel` and `generateResult`'s choice of source: the
     /// workers' runs merged in memory, or the spilled runs.
     fn fetch_chunks_parallel(&mut self) -> Result<(), ExecError> {
-        build_key_columns(&self.by_items)?;
+        build_key_columns(&self.keys.by_items)?;
         let helper = ParallelSortSpillHelper::new(Arc::clone(&self.tracker));
         // Go `Open`: `FallbackOldAndSetNewAction(e.Parallel.spillAction)`.
         if self.enable_tmp_storage_on_oom {
@@ -487,16 +490,6 @@ where
                 .fallback_old_and_set_new_action(Arc::clone(&action));
             self.registered_action = Some(action);
         }
-        let fields: Vec<FieldType> = self.meta.ret_field_types().to_vec();
-        let spill_storage = self.memory.spill_storage();
-        let keys = SortKeys {
-            by_items: &self.by_items,
-            compare_funcs: &self.compare_funcs,
-            ctx: &self.ctx,
-            memory: &self.memory,
-            field_types: &fields,
-            spill_storage: &spill_storage,
-        };
         let sort = ParallelSortContext {
             helper: &helper,
             tracker: &self.tracker,
@@ -505,9 +498,9 @@ where
             max_chunk_size: self.meta.max_chunk_size(),
             spill_chunk_size: self.spill_chunk_size,
         };
-        let result = parallel_sort::fetch_chunks_parallel(&keys, self.child.as_mut(), &sort)?;
+        let result = parallel_sort::fetch_chunks_parallel(&self.keys, self.child.as_mut(), &sort)?;
         if result.sorted_rows_in_disk.is_empty() {
-            let merged = keys.merge(result.sorted_rows, |_| Ok(()))?;
+            let merged = self.keys.merge(result.sorted_rows, |_| Ok(()))?;
             self.partitions = vec![merged];
             self.parallel_in_memory = true;
             self.parallel_memory_usage = result.memory_usage;
@@ -584,7 +577,7 @@ where
             if !self.merge_initialized {
                 self.merge_heads.clear();
                 for (partition_id, partition) in partitions.iter_mut().enumerate() {
-                    partition.load_head(&self.by_items, &self.ctx)?;
+                    partition.load_head(&self.keys.by_items, &self.keys.ctx)?;
                     if let Some(key) = partition.head_key() {
                         self.merge_heads.push(MergeHead {
                             partition_id,
@@ -594,7 +587,7 @@ where
                 }
                 let mut compare_error = None;
                 tidb_goruntime::go_heap::init(&mut self.merge_heads, &mut |left, right| {
-                    match less_row(&self.by_items, &left.key, &right.key) {
+                    match less_row(&self.keys.by_items, &left.key, &right.key) {
                         Ok(ordering) => ordering == Ordering::Less,
                         Err(error) => {
                             if compare_error.is_none() {
@@ -615,7 +608,7 @@ where
                 };
                 let partition_id = head.partition_id;
                 partitions[partition_id].take_head_into(req);
-                partitions[partition_id].load_head(&self.by_items, &self.ctx)?;
+                partitions[partition_id].load_head(&self.keys.by_items, &self.keys.ctx)?;
                 if let Some(key) = partitions[partition_id].head_key() {
                     self.merge_heads[0].key = key.to_vec();
                     let mut compare_error = None;
@@ -623,7 +616,7 @@ where
                         &mut self.merge_heads,
                         0,
                         &mut |left, right| match less_row(
-                            &self.by_items,
+                            &self.keys.by_items,
                             &left.key,
                             &right.key,
                         ) {
@@ -645,7 +638,7 @@ where
                         &mut self.merge_heads,
                         0,
                         &mut |left, right| match less_row(
-                            &self.by_items,
+                            &self.keys.by_items,
                             &left.key,
                             &right.key,
                         ) {

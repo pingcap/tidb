@@ -67,7 +67,7 @@ impl LookupWorkerPool {
         }
         drop(state);
         let pool = Arc::clone(self);
-        if let Err(error) = tidb_goruntime::goroutine::go(move || pool.run()) {
+        if let Err(error) = tidb_goruntime::worker_pool::try_spawn_lane_detached("index-lookup", move || pool.run()) {
             // The runtime could not start this worker. Existing workers can drain
             // the FIFO. Failure to start the first worker must reach the caller.
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
