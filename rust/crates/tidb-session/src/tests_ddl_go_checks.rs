@@ -1066,3 +1066,49 @@ fn generated_week_captures_the_session_mode_like_go() {
     session.run("insert into t(d) values ('2023-01-01')").unwrap();
     assert_eq!(crate::tests_support::row_text(session.run("select w, w2, w3 from t")), [["1", "0", "2"]]);
 }
+
+/// Go 2cceb0728ea (`TestGeneratedColumnInvalidExpressions`): generated
+/// expressions are built against the table's column types before the DDL
+/// persists them, and MATCH ... AGAINST is refused (3763 for a column, the
+/// functional-index error for an index).
+#[test]
+fn generated_expressions_are_validated_like_go() {
+    let mut session = Session::new();
+    let code = |session: &mut Session, sql: &str| session.run(sql).unwrap_err().to_mysql_error().code;
+    assert_eq!(code(&mut session, "create table invalid_json_create (c0 int, c1 int as (json_contains(c0, '1')) virtual)"), 3146);
+    assert_eq!(code(&mut session, "create table invalid_json_stored (c0 int, c1 int as (json_extract(c0, '$.number')) stored)"), 3146);
+    session.run("create table valid_json_generated (c0 json, c1 int as (json_contains(c0, '1')) virtual)").unwrap();
+    session.run("insert into valid_json_generated (c0) values ('[1]')").unwrap();
+    session.run("create table invalid_json_alter (c0 int)").unwrap();
+    assert_eq!(code(&mut session, "alter table invalid_json_alter add column c1 int as (json_extract(c0, '$.number')) virtual"), 3146);
+    session.run("create table invalid_json_modify (c0 int, c1 int as (c0 + 1) virtual)").unwrap();
+    assert_eq!(code(&mut session, "alter table invalid_json_modify modify column c1 int as (json_contains(c0, '1')) virtual"), 3146);
+    let error = session
+        .run("create table match_generated (a varchar(20), b int as (match(a) against ('b')))")
+        .unwrap_err()
+        .to_mysql_error();
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (3763, "Expression of generated column 'b' contains a disallowed function: match.")
+    );
+    assert_eq!(code(&mut session, "create table match_index (a varchar(20), key idx ((match(a) against ('b'))))"), 3758);
+}
+
+/// Go master ff28966df44 (`createMaskingPolicyWithInfo`): a duplicate
+/// masking policy is 8268 `Masking policy '<name>' already exists`
+/// (gorun-master).
+#[test]
+fn masking_policy_exists_error_like_go() {
+    let mut session = Session::new();
+    session.run("create table t_src (c varchar(20), d varchar(20))").unwrap();
+    session
+        .run("CREATE MASKING POLICY p1 ON test.t_src(c) AS CASE WHEN current_user() = 'root@%' THEN c ELSE 'xxx' END ENABLE")
+        .unwrap();
+    for sql in [
+        "CREATE MASKING POLICY p1 ON test.t_src(d) AS CASE WHEN current_user() = 'root@%' THEN d ELSE 'xxx' END ENABLE",
+        "CREATE MASKING POLICY p1 ON test.t_src(c) AS CASE WHEN current_user() = 'root@%' THEN c ELSE 'yyy' END ENABLE",
+    ] {
+        let error = session.run(sql).unwrap_err().to_mysql_error();
+        assert_eq!((error.code, error.message.as_str()), (8268, "Masking policy 'p1' already exists"), "{sql}");
+    }
+}

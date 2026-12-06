@@ -147,6 +147,12 @@ ddl_std_errors! {
     ERR_GENERATED_COLUMN_FUNCTION_IS_NOT_ALLOWED => errcode::ErrGeneratedColumnFunctionIsNotAllowed,
     /// Source `dbterror.ErrGeneratedColumnRowValueIsNotAllowed`.
     ERR_GENERATED_COLUMN_ROW_VALUE_IS_NOT_ALLOWED => errcode::ErrGeneratedColumnRowValueIsNotAllowed,
+    /// Source `dbterror.ErrGeneratedColumnNamedFunctionIsNotAllowed` (2cceb0728ea).
+    ERR_GENERATED_COLUMN_NAMED_FUNCTION_IS_NOT_ALLOWED => errcode::ErrGeneratedColumnNamedFunctionIsNotAllowed,
+    /// Source `dbterror.ErrMaskingPolicyExists`.
+    ERR_MASKING_POLICY_EXISTS => errcode::ErrMaskingPolicyExists,
+    /// Source `dbterror.ErrMaskingPolicyNotExists`.
+    ERR_MASKING_POLICY_NOT_EXISTS => errcode::ErrMaskingPolicyNotExists,
     /// Source `dbterror.ErrFunctionalIndexFunctionIsNotAllowed`.
     ERR_FUNCTIONAL_INDEX_FUNCTION_IS_NOT_ALLOWED => errcode::ErrFunctionalIndexFunctionIsNotAllowed,
     /// Source `dbterror.ErrFunctionalIndexRowValueIsNotAllowed`.
@@ -881,6 +887,12 @@ pub(crate) fn fixture_entries() -> Vec<(&'static str, &'static TerrorError)> {
             "ErrGeneratedColumnRowValueIsNotAllowed",
             &*ERR_GENERATED_COLUMN_ROW_VALUE_IS_NOT_ALLOWED,
         ),
+        (
+            "ErrGeneratedColumnNamedFunctionIsNotAllowed",
+            &*ERR_GENERATED_COLUMN_NAMED_FUNCTION_IS_NOT_ALLOWED,
+        ),
+        ("ErrMaskingPolicyExists", &*ERR_MASKING_POLICY_EXISTS),
+        ("ErrMaskingPolicyNotExists", &*ERR_MASKING_POLICY_NOT_EXISTS),
         (
             "ErrFunctionalIndexFunctionIsNotAllowed",
             &*ERR_FUNCTIONAL_INDEX_FUNCTION_IS_NOT_ALLOWED,

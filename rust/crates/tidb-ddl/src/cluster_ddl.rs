@@ -1107,16 +1107,27 @@ fn check_modify_generated_column(
             )
         };
         if old.generated_expr_string == new.generated_expr_string {
-            if old.field_type.equal(&new.field_type) || !indexed {
-                return Ok(());
+            if !old.field_type.equal(&new.field_type) && indexed {
+                return Err(covered_by_index());
             }
-            return Err(covered_by_index());
-        }
-        if new.generated_stored {
+        } else if new.generated_stored {
             return Err(unsupported_on_generated("modifying a stored column"));
-        }
-        if indexed {
+        } else if indexed {
             return Err(covered_by_index());
+        }
+        // Go `checkGeneratedColumnExprs` (2cceb0728ea), after rule 5.
+        if let Some(tidb_ast::ColumnOption::Generated { expression, .. }) = new_def
+            .options
+            .iter()
+            .find(|option| matches!(option, tidb_ast::ColumnOption::Generated { .. }))
+        {
+            tidb_ddl_build::generated_column::check_generated_column_exprs(
+                stored,
+                &[expression],
+                &context.0.session_zone(),
+                context.0.like_default_escape(),
+            )
+            .map_err(|error| DdlPlanError::Admission(tidb_ddl_build::table_info_build::generated_column_admission_error(error)))?;
         }
     }
     Ok(())

@@ -24,11 +24,6 @@ use tidb_model::{
 use tidb_table::generated_column::TableColumnResolver;
 use tidb_terror::MysqlError;
 
-/// Go's `errors.Errorf` messages, which reach the client as 1105.
-fn plain_error(message: String) -> MysqlError {
-    MysqlError::unknown(message)
-}
-
 /// Go `maskingPolicyStatusFromState`.
 fn masking_policy_status_from_state(state: MaskingPolicyState) -> MaskingPolicyStatus {
     match state {
@@ -81,8 +76,16 @@ fn masking_policy_by_name_for_table<'a>(
     })
 }
 
+/// Go master `dbterror.ErrMaskingPolicyNotExists.GenWithStackByArgs(name)`
+/// (ff28966df44).
 fn masking_policy_not_exists(name: &str) -> MysqlError {
-    plain_error(format!("masking policy {name} doesn't exist"))
+    MysqlError::from_terror(&tidb_dbterror::ERR_MASKING_POLICY_NOT_EXISTS.gen_with_stack_by_args(&[name.into()]))
+}
+
+/// Go master `dbterror.ErrMaskingPolicyExists.GenWithStackByArgs(name)`
+/// (ff28966df44).
+fn masking_policy_exists(name: &str) -> MysqlError {
+    MysqlError::from_terror(&tidb_dbterror::ERR_MASKING_POLICY_EXISTS.gen_with_stack_by_args(&[name.into()]))
 }
 
 /// Go's masking-policy executor functions over the executor's latest
@@ -215,15 +218,9 @@ impl MaskingExec<'_> {
             masking_policy_by_name_for_table(&policies, table, policy.name.lowercase())
         {
             if exist.column_id != policy.column_id {
-                return Err(plain_error(format!(
-                    "masking policy {} already exists on another column",
-                    exist.name.original()
-                )));
+                return Err(masking_policy_exists(exist.name.original()));
             }
-            let error = plain_error(format!(
-                "masking policy {} already exists",
-                policy.name.original()
-            ));
+            let error = masking_policy_exists(policy.name.original());
             match on_exist {
                 OnExist::Ignore => {
                     self.context.append_note_parts(error.code, &error.message);
@@ -238,10 +235,7 @@ impl MaskingExec<'_> {
                 && exist.column_id == policy.column_id
                 && exist.name.lowercase() != policy.name.lowercase()
         }) {
-            return Err(plain_error(format!(
-                "masking policy already exists on column {}",
-                exist.column_name.original()
-            )));
+            return Err(masking_policy_exists(exist.name.original()));
         }
         Ok(Some(
             crate::cluster_ddl::masking_policy::create_masking_policy_with_info(

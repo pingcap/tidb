@@ -63,7 +63,7 @@ fn masking_policy_statements_check_and_store_like_go() {
         ),
         (
             "create masking policy p on t(c) as b enable",
-            "8275|masking policy expression can only reference the target column 'c'",
+            "8275|Masking policy expression must only reference column 'c'",
         ),
         (
             "create masking policy p on t(nosuch) as c enable",
@@ -96,27 +96,27 @@ fn masking_policy_statements_check_and_store_like_go() {
     for (sql, want) in [
         (
             "create masking policy p on t(c) as c enable",
-            "1105|masking policy p already exists",
+            "8268|Masking policy 'p' already exists",
         ),
         (
             "create masking policy if not exists p on t(b) as b enable",
-            "1105|masking policy p already exists on another column",
+            "8268|Masking policy 'p' already exists",
         ),
         (
             "create masking policy p2 on t(c) as c enable",
-            "1105|masking policy already exists on column c",
+            "8268|Masking policy 'p' already exists",
         ),
         (
             "create or replace masking policy p on t(b) as b",
-            "1105|masking policy p already exists on another column",
+            "8268|Masking policy 'p' already exists",
         ),
         (
             "alter table t enable masking policy nosuch",
-            "1105|masking policy nosuch doesn't exist",
+            "8269|Unknown masking policy 'nosuch'",
         ),
         (
             "alter table t drop masking policy nosuch",
-            "1105|masking policy nosuch doesn't exist",
+            "8269|Unknown masking policy 'nosuch'",
         ),
     ] {
         assert_eq!(refused(&mut session, sql), want, "{sql}");
@@ -125,7 +125,7 @@ fn masking_policy_statements_check_and_store_like_go() {
     run(&mut session, "create masking policy if not exists p on t(c) as c enable");
     assert_eq!(
         text(&mut session, "show warnings"),
-        ["Note|1105|masking policy p already exists"]
+        ["Note|8268|Masking policy 'p' already exists"]
     );
     run(&mut session, "alter table t add masking policy p3 on (b) as b disable");
     let policies = "select policy_id, policy_name, db_name, table_name, column_name, column_id, \
@@ -142,7 +142,7 @@ fn masking_policy_statements_check_and_store_like_go() {
     );
     assert_eq!(
         refused(&mut session, "alter table t modify masking policy p set expression = b"),
-        "8275|masking policy expression can only reference the target column 'c'"
+        "8275|Masking policy expression must only reference column 'c'"
     );
     run(&mut session, "alter table t modify masking policy p3 set restrict on none");
     run(
@@ -260,7 +260,7 @@ fn ddl_jobs_keep_masking_policies_in_step_like_go() {
     assert_eq!(text(&mut session, columns), ["p1|a3|UPPER(`a3`)"]);
     // The reorganization gave the column a new ID and the policy's row
     // follows it. Go's infoschema keeps the policy it cached under the old
-    // column ID past this job and answers "masking policy p1 doesn't exist"
+    // column ID past this job and answers "Unknown masking policy 'p1'"
     // here although its row is the one above (Go TestMaskingPolicyDDLHooksCache).
     assert_eq!(
         text(
@@ -278,17 +278,19 @@ fn ddl_jobs_keep_masking_policies_in_step_like_go() {
     );
     assert_eq!(
         refused(&mut session, "alter table d2.h3 enable masking policy p1"),
-        "1105|masking policy p1 doesn't exist"
+        "8269|Unknown masking policy 'p1'"
     );
     assert_eq!(
         refused(&mut session, "create masking policy p1 on d2.h3(a3) as a3"),
-        "8268|masking policy already exists"
+        // The job's bare `meta.ErrMaskingPolicyExists` (Go master
+        // `onCreateMaskingPolicy`) prints its raw template.
+        "8268|Masking policy '%-.192s' already exists"
     );
     let count = "select count(*) from mysql.tidb_masking_policy";
     assert_eq!(text(&mut session, count), ["1"]);
     assert_eq!(
         refused(&mut session, "alter table d2.h3 drop masking policy p1"),
-        "1105|masking policy p1 doesn't exist"
+        "8269|Unknown masking policy 'p1'"
     );
     assert_eq!(text(&mut session, count), ["1"]);
     run(&mut session, "drop table d2.h3");
@@ -326,7 +328,7 @@ fn test_masking_policy_reorganizing_column() {
         );
         assert_eq!(
             refused(&mut session, "alter table t disable masking policy p"),
-            "1105|masking policy p doesn't exist"
+            "8269|Unknown masking policy 'p'"
         );
     }
 }

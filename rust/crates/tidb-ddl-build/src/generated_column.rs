@@ -482,3 +482,38 @@ pub fn normalize_generated_column_week_mode(default_week_format: i64, expr: &tid
         std::borrow::Cow::Borrowed(expr)
     }
 }
+
+/// Go `checkGeneratedColumnExprs` (2cceb0728ea): builds new generated
+/// expressions against the table's public column types before the DDL
+/// persists them, over a flat schema so an older invalid virtual expression
+/// does not block replacing it. A form this port's builder does not build
+/// yet is left to the later build, as before.
+///
+/// # Errors
+/// Go `BuildSimpleExpr`'s error, such as 3146 for a non-JSON argument.
+pub fn check_generated_column_exprs(
+    table: &tidb_model::TableInfo,
+    exprs: &[&tidb_ast::Expr],
+    zone: &tidb_datatype::SessionTimeZone,
+    like_default_escape: u8,
+) -> Result<(), GeneratedDdlError> {
+    if exprs.is_empty() {
+        return Ok(());
+    }
+    let (names, types): (Vec<String>, Vec<FieldType>) = table
+        .columns
+        .iter_deref()
+        .filter(|column| column.read().state == tidb_model::SchemaState::PUBLIC)
+        .map(|column| {
+            let column = column.read();
+            (column.name.original().to_owned(), column.field_type.clone())
+        })
+        .unzip();
+    for expr in exprs {
+        match resolve_generated_expr(expr, false, &names, &types, zone, like_default_escape) {
+            Ok(_) | Err(GeneratedDdlError::Unbuildable(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}

@@ -908,7 +908,7 @@ pub fn check_table_info_valid_with_stmt(
     schema: &str,
     definitions: &[ColumnDef],
 ) -> Refusal<()> {
-    check_generated_columns(definitions, schema, tb_info.name.original(), ctx)?;
+    check_generated_columns(definitions, schema, tb_info, ctx)?;
     // Check if table has a primary key if required.
     if ctx.primary_key_required() && tb_info.get_pk_name().original().is_empty() {
         return Err(DdlAdmissionError::from_terror(
@@ -1201,9 +1201,10 @@ pub fn check_ttl_info_valid(
 fn check_generated_columns(
     definitions: &[ColumnDef],
     schema: &str,
-    table: &str,
+    tb_info: &TableInfo,
     context: &tidb_metabuild::Context,
 ) -> Refusal<()> {
+    let table = tb_info.name.original();
     if !definitions.iter().any(|column| {
         column
             .options
@@ -1268,7 +1269,21 @@ fn check_generated_columns(
             }
         }
     }
-    Ok(())
+    let generated_exprs: Vec<&Expr> = definitions
+        .iter()
+        .flat_map(|def| def.options.iter())
+        .filter_map(|option| match option {
+            ColumnOption::Generated { expression, .. } => Some(expression),
+            _ => None,
+        })
+        .collect();
+    crate::generated_column::check_generated_column_exprs(
+        tb_info,
+        &generated_exprs,
+        &context.get_expr_ctx().get_eval_ctx().time_zone(),
+        context.get_expr_ctx().get_eval_ctx().like_default_escape(),
+    )
+    .map_err(generated_column_admission_error)
 }
 
 /// Go `BuildIndexInfo`'s partial-index half for `index` on `table`:
@@ -3315,7 +3330,8 @@ fn build_column(
     Ok((info, constraints))
 }
 
-fn generated_column_admission_error(
+/// A generated-column DDL failure as the admission error Go reports.
+pub fn generated_column_admission_error(
     error: tidb_table::generated_column::GeneratedDdlError,
 ) -> DdlAdmissionError {
     use tidb_table::generated_column::GeneratedDdlError;
