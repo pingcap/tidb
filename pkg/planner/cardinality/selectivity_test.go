@@ -1738,6 +1738,33 @@ func TestLikeEstimationOnSortKeysForGeneralCI(t *testing.T) {
 	// Both fall back to the guess from the pattern: 0.8 * 0.3^2 = 0.072.
 	require.Equal(t, 7.2, getTableReaderEstRows(t, tk, "select * from t where a like '%nee%' collate utf8mb4_bin"))
 	require.Equal(t, 7.2, getTableReaderEstRows(t, tk, "select * from t where b like '%nee%'"))
+	// ILIKE compares lower-cased ASCII under the binary collation, which the sort keys
+	// cannot tell: 'é' has the weight of 'e'. It gets the guess from the pattern.
+	require.Equal(t, 7.2, getTableReaderEstRows(t, tk, "select * from t where a ilike '%nee%'"))
+
+	// With only the statistics of a single-column index, the histogram bounds are encoded
+	// index keys and are decoded before matching. Without TopN, every value is a bound.
+	tk.MustExec("create table t1(a varchar(64) collate utf8mb4_general_ci, index ia(a))")
+	tk.MustExec(`insert into t1 select if(x.n <= 30, concat('Needle ', x.n), concat('other ', x.n))
+		from (with recursive x as (select 1 as n union all select n + 1 from x where n < 100) select n from x) as x`)
+	tk.MustExec("flush stats_delta *.*")
+	tk.MustExec("analyze table t1 index ia with 100 buckets, 0 topn")
+	tbl1, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t1"))
+	require.NoError(t, err)
+	tid, cid := tbl1.Meta().ID, tbl1.Meta().Columns[0].ID
+	// ANALYZE also collects the column statistics of a; remove them.
+	for _, sysTbl := range []string{"stats_histograms", "stats_buckets", "stats_top_n"} {
+		tk.MustExec(fmt.Sprintf("delete from mysql.%s where table_id = %d and is_index = 0 and hist_id = %d", sysTbl, tid, cid))
+	}
+	h.ClearForTest()
+	require.NoError(t, h.InitStatsLite(context.Background(), dom.InfoSchema()))
+	// Load the index statistics.
+	tk.MustQuery("select * from t1 use index(ia) where a = 'Needle 1'")
+	statsTbl := h.GetPhysicalTableStats(tid, tbl1.Meta())
+	require.Nil(t, statsTbl.GetCol(cid))
+	require.True(t, statsTbl.GetIdx(tbl1.Meta().Indices[0].ID).IsFullLoad())
+	require.Equal(t, 30.0, getTableReaderEstRows(t, tk, "select * from t1 ignore index(ia) where a like '%needle%'"))
+	require.Equal(t, 70.0, getTableReaderEstRows(t, tk, "select * from t1 ignore index(ia) where a not like '%needle%'"))
 }
 
 func TestLikeEstimationFromPatternLength(t *testing.T) {

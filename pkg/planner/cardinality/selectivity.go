@@ -1041,7 +1041,16 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 		// its Sel state; then clear that Sel to sample all histogram bounds.
 		if keyMatcher != nil {
 			for i := range hist.Bounds.NumRows() {
-				selected = append(selected, keyMatcher.match(hist.Bounds.GetRow(i).GetBytes(0)))
+				key := hist.Bounds.GetRow(i).GetBytes(0)
+				if isIndex {
+					// The bounds of an index histogram are encoded index keys, like the TopN values.
+					_, val, err := codec.DecodeOne(key)
+					if err != nil {
+						return false, 0, err
+					}
+					key = val.GetBytes()
+				}
+				selected = append(selected, keyMatcher.match(key))
 			}
 		} else {
 			histBounds := hist.Bounds.Prune([]int{0})
@@ -1122,8 +1131,9 @@ func newSortKeyLikeMatcher(sctx planctx.PlanContext, filter expression.Expressio
 			return nil
 		}
 	}
-	// ILIKE compares lower-cased operands, which a case-insensitive collation already treats as equal.
-	if sf.FuncName.L != ast.Like && sf.FuncName.L != ast.Ilike {
+	// Not ILIKE: it lower-cases ASCII letters and then compares under the binary collation,
+	// so 'é' does not match '%e%' although both have the same general_ci weight.
+	if sf.FuncName.L != ast.Like {
 		return nil
 	}
 	args := sf.GetArgs()
