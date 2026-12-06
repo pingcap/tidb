@@ -58,6 +58,19 @@ func (eqh *Handle) Run() {
 	tickInterval := time.Millisecond * time.Duration(100)
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
+	type loggedTxnEntry struct {
+		startTS uint64
+		logTime time.Time
+	}
+	type loggedQueryEntry struct {
+		startTime time.Time
+		info      string
+		logTime   time.Time
+	}
+	// Track last expensive_txn / expensive_query log timestamps locally in this
+	// single goroutine so published *sessmgr.ProcessInfo snapshots remain immutable.
+	loggedTxns := make(map[uint64]loggedTxnEntry)
+	loggedQueries := make(map[uint64]loggedQueryEntry)
 	sm := eqh.sm.Load().(sessmgr.Manager)
 	for {
 		select {
@@ -69,6 +82,18 @@ func (eqh *Handle) Run() {
 				lastMetricTime = now
 			}
 			processInfo := sm.ShowProcessList()
+			if needMetrics {
+				for id := range loggedTxns {
+					if _, ok := processInfo[id]; !ok {
+						delete(loggedTxns, id)
+					}
+				}
+				for id := range loggedQueries {
+					if _, ok := processInfo[id]; !ok {
+						delete(loggedQueries, id)
+					}
+				}
+			}
 			for _, info := range processInfo {
 				if info.CurTxnStartTS != 0 {
 					txnCostTime := time.Since(info.CurTxnCreateTime)
@@ -80,19 +105,30 @@ func (eqh *Handle) Run() {
 								ongoingTxnDurationHistogramGeneral.Observe(txnCostTime.Seconds())
 							}
 						}
-						if time.Since(info.ExpensiveTxnLogTime) > 10*time.Minute && log.GetLevel() <= zapcore.WarnLevel {
+						lastExpensiveTxnLog := info.ExpensiveTxnLogTime
+						if entry, ok := loggedTxns[info.ID]; ok && entry.startTS == info.CurTxnStartTS && entry.logTime.After(lastExpensiveTxnLog) {
+							lastExpensiveTxnLog = entry.logTime
+						}
+						if time.Since(lastExpensiveTxnLog) > 10*time.Minute && log.GetLevel() <= zapcore.WarnLevel {
 							logExpensiveQuery(txnCostTime, info, "expensive_txn")
-							info.ExpensiveTxnLogTime = time.Now()
+							loggedTxns[info.ID] = loggedTxnEntry{startTS: info.CurTxnStartTS, logTime: time.Now()}
 						}
 					}
+				} else {
+					delete(loggedTxns, info.ID)
 				}
 				if len(info.Info) == 0 {
+					delete(loggedQueries, info.ID)
 					continue
 				}
 				costTime := time.Since(info.Time)
-				if time.Since(info.ExpensiveLogTime) > 60*time.Second && costTime >= time.Second*time.Duration(threshold) && log.GetLevel() <= zapcore.WarnLevel {
+				lastExpensiveLog := info.ExpensiveLogTime
+				if entry, ok := loggedQueries[info.ID]; ok && entry.startTime.Equal(info.Time) && entry.info == info.Info && entry.logTime.After(lastExpensiveLog) {
+					lastExpensiveLog = entry.logTime
+				}
+				if time.Since(lastExpensiveLog) > 60*time.Second && costTime >= time.Second*time.Duration(threshold) && log.GetLevel() <= zapcore.WarnLevel {
 					logExpensiveQuery(costTime, info, "expensive_query")
-					info.ExpensiveLogTime = time.Now()
+					loggedQueries[info.ID] = loggedQueryEntry{startTime: info.Time, info: info.Info, logTime: time.Now()}
 				}
 				if info.MaxExecutionTime > 0 && costTime > time.Duration(info.MaxExecutionTime)*time.Millisecond {
 					logutil.BgLogger().Warn("execution timeout, kill it", zap.Duration("costTime", costTime),

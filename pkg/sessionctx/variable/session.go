@@ -2319,22 +2319,25 @@ func (p *PlanCacheParamList) AllParamValues() []types.Datum {
 
 // LazyStmtText represents the sql text of a stmt that used in log. It's lazily evaluated to reduce the mem allocs.
 type LazyStmtText struct {
-	text   *string
-	SQL    string
-	Redact string
-	Params PlanCacheParamList
-	Format func(string) string
+	text    string
+	hasText bool
+	SQL     string
+	Redact  string
+	Params  PlanCacheParamList
+	Format  func(string) string
 }
 
 // SetText sets the text directly.
 func (s *LazyStmtText) SetText(text string) {
-	s.text = &text
+	s.text = text
+	s.hasText = true
 }
 
 // Update resets the lazy text and leads to re-eval for next `s.String()`. It copies params so it's safe to use
 // `SessionVars.PlanCacheParams` directly without worrying about the params get reset later.
 func (s *LazyStmtText) Update(redact string, sql string, params *PlanCacheParamList) {
-	s.text = nil
+	s.text = ""
+	s.hasText = false
 	s.SQL = sql
 	s.Redact = redact
 	s.Params.Reset()
@@ -2349,14 +2352,15 @@ func (s *LazyStmtText) String() string {
 	if s == nil {
 		return ""
 	}
-	if s.text == nil {
+	if !s.hasText {
 		text := redact.String(s.Redact, s.SQL+s.Params.String())
 		if s.Format != nil {
 			text = s.Format(text)
 		}
-		s.text = &text
+		s.text = text
+		s.hasText = true
 	}
-	return *s.text
+	return s.text
 }
 
 // ConnectionInfo presents the connection information, which is mainly used by audit logs.

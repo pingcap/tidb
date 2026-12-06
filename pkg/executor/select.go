@@ -310,6 +310,9 @@ func getMaxExecutionDeadline(sctx sessionctx.Context) (time.Time, bool) {
 	if sctx == nil {
 		return time.Time{}, false
 	}
+	if fast, ok := sctx.(interface{ MaxExecutionDeadline() (time.Time, bool) }); ok {
+		return fast.MaxExecutionDeadline()
+	}
 	processInfo := sctx.ShowProcess()
 	if processInfo == nil || processInfo.Time.IsZero() || processInfo.MaxExecutionTime == 0 {
 		return time.Time{}, false
