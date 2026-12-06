@@ -14,7 +14,7 @@ Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/i
 
 Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean topics are enrolled, 232 in all). Each row is a verified divergence or refusal:
 - bf712cf67f6 (database-level read-only mode): ALTER DATABASE ... READ ONLY, the job's drain, the statement guard, SCHEMATA_EXTENSIONS and the FK-cascade check are ported (`ddl/db_read_only` replays clean); still unported: the replica-writer bypass of IMPORT INTO and of MV refresh/compare/purge internal sessions, BR restore's bypass, `activateSchemaReadOnlyWrite` for batch (non-transactional) DML and LOAD DATA, `checkLatestSchemaReadOnly` for local temporary DDL, `tryLockMDLAndUpdateSchemaIfNecessary`'s non-MDL related tables, `ShowInternalTxnList` (internal sessions' transactions in TIDB_TRX), the TTL delete error, and `hasSequenceWrite` in the plan cache.
-- `EXPLAIN ANALYZE FORMAT='RU'` (RUv2) is refused: `executor/ru_write_units`.
+- Statement RU v3 (31c9768698c, 17daba3dfde, a85e0fd5dfa, 60755c4a3c7, dec6661486e, fe7ae3611c8, 2d74e8cae90, 470dbf70499, 0d9f21a0701, d2bab8dfce4, 02e5d7b3ecf, 8b5d44780e5, d85afde3fd9, 74dc8d6e872, a75d9afa40b, 664fc744de5): Go master replaced the legacy RU v2 model. `execdetails.RUV2Metrics` is now only a bypass flag and the TiKV coprocessor response bytes; `config.RUV2Config` is `report-mode`, `stmt-weights` (`ruv2.StmtWeights`) and `ddl-weights`; the statement's RU is computed from the flat plan (`pkg/executor/statement_ru_{plan_walk,mpp,reporting,result}.go`, about 2,400 lines) and rendered by `EXPLAIN ANALYZE FORMAT='RU'` (`executor/ru_write_units` is refused). Rust still carries the legacy RU v2 metrics (`tidb-execdetails` `ruv2_metrics`), its config keys (`RuV2Config`) and their slow-log, stmtsummary, topsql and session users. Port order: `pkg/resourcegroup/ruv2` (no caller of its own, so it lands with the config), the execdetails metrics and config, the executor statement-RU files, then the planner's RU explain rows.
 - `planner/core/casetest/predicate_simplification`: `t1.col1 < c and t2.col1 in (...)` over a join, Rust prunes the OR list propagated to t1 where Go keeps it. Go's `unsatisfiable` pairs columns by `Column.Equals`, which compares the lazily set `coerInit` bit; `Column.Coercibility()` sets it in place on a `*Column` the rewriter shares with the schema and every predicate naming that column, and only the propagated copy stays unset. Rust's columns are values: caching the derived coercibility per copy (a literal port) makes the common single-table `a < c and a in (...)` diverge instead, so `coercibility_of` stays uncached until expressions share Go's pointer identity.
 - `planner/core/plan`: hypothetical expression indexes refused.
 - Keywords: the lexer's token maps and `INFORMATION_SCHEMA.KEYWORDS` are this branch's `misc.go` / `keywords.go` (pinned by `keyword_tables_are_this_branchs_misc_go_token_maps`). Go master adds 25 unreserved keywords (ALERT, ASYNC, AUTO, COMPARE, COMPLETE, DELTA, FAST, the seven geometry names, IMMEDIATE, MATERIALIZED, OPERATE, OUTPUT, PLACE, RESULT, RETURN, SRID, TRANSITIONS, VIEWS) that KEYWORDS does not list; the parser matches them as bare words (`is_word_at`, quoted spellings refused as Go's grammar refuses an identifier there).
@@ -55,25 +55,13 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 807e18edaff 2026-08-04 2/2 importinto: log chunk count and size (#70271)
 - 70323e9d84c 2026-08-06 2/2 resource group: starter mode support degrade to default RU group (#68105)
 - bff12635288 2026-08-06 1/1 server: limit the size for COM_STMT_SEND_LONG_DATA in each connection (#70350)
-- 31c9768698c 2026-08-10 17/17 planner: add metrics for RU v3 (#70380)
 - 3f3660863c5 2026-08-13 3/3 ingestor: wait for region job workers to exit on cancellation (#70180)
 - bbd051d8a6b 2026-08-26 1/1 parser: add direct in-place AST visitor traversal (#70624)
-- 17daba3dfde 2026-09-02 12/12 executor: support CTE and scalar subquery statement RU (#70762)
-- a85e0fd5dfa 2026-09-02 6/6 executor: account statement RU for joins and aggregations (#70682)
-- 60755c4a3c7 2026-09-07 6/6 executor: optimize statement RU accounting for point gets (#70911)
 - f5cf8f63376 2026-09-08 6/6 executor: track window memory usage (#70630)
-- dec6661486e 2026-09-08 2/2 executor: support more operators in statement RU accounting (#70917)
-- fe7ae3611c8 2026-09-09 6/6 executor: account for write work in statement RU (#70948)
 - 198387411d2 2026-09-09 14/14 importsdk, mydump: support Aurora snapshot automatic mapping (#70585)
-- 2d74e8cae90 2026-09-09 3/3 planner: update the RU V3 frontend formula (#70934)
-- 470dbf70499 2026-09-10 4/4 executor, session: support MemTable/Lock RU and close results on commit failure (#71004)
-- 0d9f21a0701 2026-09-10 1/1 executor, distsql: account RU after normal early termination (#70936)
 - d5973687617 2026-09-11 1/1 ddl: allow explicit region split options when split-table is disabled (#70919)
 - 880120aa23f 2026-09-11 2/2 ingestor: wait for global-sort buffers before resizing (#70944)
-- d2bab8dfce4 2026-09-12 12/12 planner: make RU V3 weights configurable (#71020)
 - 22958d6535e 2026-09-14 4/4 importer: add disk quota support for IMPORT INTO SELECT FROM (#71048)
-- 02e5d7b3ecf 2026-09-17 6/6 ttl, executor: account for TTL scans and deletes in statement RU (#70975)
-- 8b5d44780e5 2026-09-19 1/1 executor: multiply TiFlash RU v2 by 10 for testing (#71372)
 - 773fbc3b160 2026-09-20 1/1 lightning: support OSS sources and preserve OSS URIs (#71316)
 - bb80c86a127 2026-09-22 4/4 sessionctx: add a switch for TiKV short-circuit expression evaluation (#70272)
 - 64e8c4c05ec 2026-09-22 1/1 ddl: preserve replica counts for superseded storage class transitions (#71366)
