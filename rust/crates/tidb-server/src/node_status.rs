@@ -240,6 +240,56 @@ mod tests {
         (stack, status)
     }
 
+    /// Go `TestGlobalVariables` (`handler/tests/global_variables_test.go`).
+    #[test]
+    fn test_global_variables_handler() {
+        let stack = stack();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let call = |method: &str| {
+            let request = format!("{method} /variables/global HTTP/1.1\r\n\r\n");
+            let response = crate::global_variables_handler::serve("/variables/global", &request, Some(&stack.factory))?;
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
+            Some((status, headers, String::from_utf8(body.to_vec()).unwrap()))
+        };
+        if !tidb_config_kerneltype::is_next_gen() {
+            // Go registers the route only for NextGen: the router answers 404.
+            assert!(call("GET").is_none());
+            return;
+        }
+        let fetch = || {
+            let (status, headers, body) = call("GET").unwrap();
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(headers["content-type"], "application/json");
+            assert_eq!(headers["cache-control"], "no-store");
+            serde_json::from_str::<std::collections::BTreeMap<String, String>>(&body).unwrap()
+        };
+        let values = fetch();
+        let rows = query(&stack.factory, "SHOW GLOBAL VARIABLES");
+        assert_eq!(values.len(), rows.len());
+        assert!(!values.contains_key("timestamp"));
+        assert_eq!(values["validate_password.enable"], "OFF");
+        assert_eq!(values["validate_password.policy"], "MEDIUM");
+        assert!(!values["version"].is_empty());
+
+        // "current values"
+        run(&stack.factory, "SET GLOBAL max_execution_time = 1234");
+        assert_eq!(fetch()["max_execution_time"], "1234");
+        run(&stack.factory, "SET GLOBAL max_execution_time = 4321");
+        assert_eq!(fetch()["max_execution_time"], "4321");
+
+        // "GET only"
+        assert_eq!(call("POST").unwrap().0, 405);
+
+        // Sensitive values are masked; an empty one stays unset.
+        run(&stack.factory, "SET GLOBAL init_connect = 'SELECT 1'");
+        let values = fetch();
+        assert_eq!(values["init_connect"], "******");
+        assert_eq!(values["tidb_config"], "******");
+        assert_eq!(values["validate_password.dictionary"], "");
+    }
+
     /// Go `TestDDLCheckHandler` (`handler/tests/http_handler_test.go`).
     #[test]
     fn test_ddl_check_handler() {
@@ -656,6 +706,17 @@ mod tests {
         assert!(index_loaded(&session), "a full refresh loads the index");
         session.run("FLUSH STATS_DELTA t CLUSTER").unwrap();
         session.run("ADMIN RELOAD CLUSTER BINDINGS").unwrap();
+    }
+
+    fn query(factory: &Arc<Domain>, sql: &str) -> Vec<Vec<tidb_datatype::Datum>> {
+        factory
+            .advanced_sys_session_pool()
+            .with_session(|session| {
+                session.with_session_context(|context| {
+                    tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, sql, &[]).map_err(tidb_syssession::SysSessionError::new)
+                })
+            })
+            .unwrap()
     }
 
     fn run(factory: &Arc<Domain>, sql: &str) {

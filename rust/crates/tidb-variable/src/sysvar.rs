@@ -95,6 +95,25 @@ const REMOVED_SYS_VARS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The built-in variables Go marks `IsSensitive` (`noop.go`'s `init_slave`,
+/// `newEmbeddingAPIKeySysVar` and `sysvar.go`). Sorted for the binary search
+/// in [`SysVarDef::is_sensitive`].
+const SENSITIVE_SYS_VARS: &[&str] = &[
+    "authentication_ldap_sasl_bind_root_pwd",
+    "authentication_ldap_simple_bind_root_pwd",
+    "init_connect",
+    "init_slave",
+    "tidb_config",
+    "tidb_exp_embed_cohere_api_key",
+    "tidb_exp_embed_gemini_api_key",
+    "tidb_exp_embed_huggingface_api_key",
+    "tidb_exp_embed_jina_ai_api_key",
+    "tidb_exp_embed_nvidia_nim_api_key",
+    "tidb_exp_embed_openai_api_key",
+    "tidb_trace_event",
+    "validate_password.dictionary",
+];
+
 /// Every name in Go's `noopSysVars` (`pkg/sessionctx/variable/noop.go`),
 /// which `init` registers with `IsNoop = true`. Sorted for the binary search
 /// in [`SysVarDef::is_noop`].
@@ -757,6 +776,13 @@ impl SysVarDef {
         .map(|(_, name)| *name)
         .collect::<Vec<_>>()
         .join(",")
+    }
+
+    /// Go `SysVar.IsSensitive` (dc52119f4a5): a non-empty value diagnostics
+    /// must mask; SQL getters are unchanged.
+    #[must_use]
+    pub fn is_sensitive(&self) -> bool {
+        SENSITIVE_SYS_VARS.binary_search(&self.name).is_ok()
     }
 
     /// Go `SysVar.IsNoop`: compatibility-only variables retain their value in
@@ -2849,6 +2875,9 @@ mod tests {
     /// ordinary optimizer/session variables remain active.
     #[test]
     fn noop_metadata_matches_go() {
+        assert!(SENSITIVE_SYS_VARS.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(get_sys_var("init_connect").unwrap().is_sensitive());
+        assert!(!get_sys_var("autocommit").unwrap().is_sensitive());
         assert!(get_sys_var("tx_read_only").unwrap().is_noop());
         assert!(get_sys_var("read_only").unwrap().is_noop());
         assert!(get_sys_var("innodb_fast_shutdown").unwrap().is_noop());

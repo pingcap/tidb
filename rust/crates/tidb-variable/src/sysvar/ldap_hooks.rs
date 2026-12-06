@@ -132,7 +132,7 @@ ldap_set_global! {
 }
 
 /// Go `vardef.MaskPwd`.
-const MASK_PWD: &str = "******";
+use tidb_vardef::MASK_PWD;
 
 
 macro_rules! ldap_get_global {

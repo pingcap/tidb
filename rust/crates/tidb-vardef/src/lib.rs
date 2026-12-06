@@ -585,6 +585,9 @@ pub static STATS_LOAD_PSEUDO_TIMEOUT: AtomicBool = AtomicBool::new(defaults::DEF
 /// Go `vardef.EnableBatchDML` (`tidb_enable_batch_dml`).
 pub static ENABLE_BATCH_DML: AtomicBool = AtomicBool::new(false);
 
+/// Go `vardef.MaskPwd`: the text a masked secret shows.
+pub const MASK_PWD: &str = "******";
+
 /// Go `vardef.EnableNoopVariables` (`tidb_enable_noop_variables`).
 pub static ENABLE_NOOP_VARIABLES: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_NOOP_VARIABLES);
 

@@ -1058,6 +1058,11 @@ fn route_response_with_context(
     if let Some(response) = crate::ddl_check_handler::serve(path, request, routes.keyspace_domain.as_ref()) {
         return response;
     }
+    if let Some(response) =
+        crate::global_variables_handler::serve(path, request, routes.keyspace_domain.as_ref())
+    {
+        return response;
+    }
     // Go `svr.StandbyController.Handler(svr)`, mounted in standby mode.
     let is_auto_id_owner = routes.auto_id.as_ref().is_some_and(|service| service.is_owner());
     if let Some(response) = crate::standby_node::serve(path, request, is_auto_id_owner) {
