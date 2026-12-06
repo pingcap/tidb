@@ -237,8 +237,8 @@ func (s *builtinArithmeticPlusIntSig) evalInt(ctx EvalContext, row chunk.Row) (v
 		return 0, isNull, err
 	}
 
-	isLHSUnsigned := mysql.HasUnsignedFlag(s.args[0].GetType(ctx).GetFlag())
-	isRHSUnsigned := mysql.HasUnsignedFlag(s.args[1].GetType(ctx).GetFlag())
+	isLHSUnsigned := exprHasUnsignedFlag(ctx, s.args[0])
+	isRHSUnsigned := exprHasUnsignedFlag(ctx, s.args[1])
 
 	switch {
 	case isLHSUnsigned && isRHSUnsigned:
@@ -471,8 +471,8 @@ func (s *builtinArithmeticMinusIntSig) evalInt(ctx EvalContext, row chunk.Row) (
 		return 0, isNull, err
 	}
 	forceToSigned := sqlMode(ctx).HasNoUnsignedSubtractionMode()
-	isLHSUnsigned := mysql.HasUnsignedFlag(s.args[0].GetType(ctx).GetFlag())
-	isRHSUnsigned := mysql.HasUnsignedFlag(s.args[1].GetType(ctx).GetFlag())
+	isLHSUnsigned := exprHasUnsignedFlag(ctx, s.args[0])
+	isRHSUnsigned := exprHasUnsignedFlag(ctx, s.args[1])
 
 	errType := "BIGINT UNSIGNED"
 	signed := forceToSigned || (!isLHSUnsigned && !isRHSUnsigned)
@@ -904,8 +904,8 @@ func (s *builtinArithmeticIntDivideIntSig) evalInt(ctx EvalContext, row chunk.Ro
 		ret int64
 		val uint64
 	)
-	isLHSUnsigned := mysql.HasUnsignedFlag(s.args[0].GetType(ctx).GetFlag())
-	isRHSUnsigned := mysql.HasUnsignedFlag(s.args[1].GetType(ctx).GetFlag())
+	isLHSUnsigned := exprHasUnsignedFlag(ctx, s.args[0])
+	isRHSUnsigned := exprHasUnsignedFlag(ctx, s.args[1])
 
 	switch {
 	case isLHSUnsigned && isRHSUnsigned:
@@ -949,8 +949,8 @@ func (s *builtinArithmeticIntDivideDecimalSig) evalInt(ctx EvalContext, row chun
 		return 0, true, err
 	}
 
-	isLHSUnsigned := mysql.HasUnsignedFlag(s.args[0].GetType(ctx).GetFlag())
-	isRHSUnsigned := mysql.HasUnsignedFlag(s.args[1].GetType(ctx).GetFlag())
+	isLHSUnsigned := exprHasUnsignedFlag(ctx, s.args[0])
+	isRHSUnsigned := exprHasUnsignedFlag(ctx, s.args[1])
 
 	if isLHSUnsigned || isRHSUnsigned {
 		val, err := c.ToUint()

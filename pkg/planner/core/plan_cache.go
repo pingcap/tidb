@@ -77,21 +77,26 @@ func containUsePlanCacheHintInPreparedSQLOrBinding(stmt *PlanCacheStmt, matchedB
 func SetParameterValuesIntoSCtx(sctx base.PlanContext, isNonPrep bool, markers []ast.ParamMarkerExpr, params []expression.Expression) error {
 	vars := sctx.GetSessionVars()
 	vars.PlanCacheParams.Reset()
+	evalCtx := sctx.GetExprCtx().GetEvalCtx()
 	for i, usingParam := range params {
 		var (
 			val types.Datum
 			err error
 		)
-		val, err = usingParam.Eval(sctx.GetExprCtx().GetEvalCtx(), chunk.Row{})
-		if err != nil {
-			return err
-		}
-		if isGetVarBinaryLiteral(sctx, usingParam) {
-			binVal, convErr := val.ToBytes()
-			if convErr != nil {
-				return convErr
+		if con, ok := usingParam.(*expression.Constant); ok && con.DeferredExpr == nil && con.ParamMarker == nil {
+			val = con.Value
+		} else {
+			val, err = usingParam.Eval(evalCtx, chunk.Row{})
+			if err != nil {
+				return err
 			}
-			val.SetBinaryLiteral(binVal)
+			if isGetVarBinaryLiteral(sctx, usingParam) {
+				binVal, convErr := val.ToBytes()
+				if convErr != nil {
+					return convErr
+				}
+				val.SetBinaryLiteral(binVal)
+			}
 		}
 		if markers != nil {
 			param := markers[i].(*driver.ParamMarkerExpr)
