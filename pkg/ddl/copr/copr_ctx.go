@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 )
 
 // CopContext contains the information that is needed when building a coprocessor request.
@@ -527,7 +528,7 @@ func buildJSONExtractProjection(
 	return projExprs, projExpCols
 }
 
-func matchPushableJSONExtract(expr expression.Expression, candidates map[int]*jsonExtractCandidate) (int, *expression.ScalarFunction, bool) {
+func matchPushableJSONExtract(evalCtx expression.EvalContext, expr expression.Expression, candidates map[int]*jsonExtractCandidate) (int, *expression.ScalarFunction, bool) {
 	sf, ok := expr.(*expression.ScalarFunction)
 	if !ok || sf.FuncName.L != ast.JSONExtract {
 		return 0, nil, false
@@ -545,12 +546,23 @@ func matchPushableJSONExtract(expr expression.Expression, candidates map[int]*js
 		if !ok || c.DeferredExpr != nil || c.ParamMarker != nil {
 			return 0, nil, false
 		}
+		// Pre-validate constant paths so an unselected conditional branch (e.g. CASE)
+		// cannot turn a skipped invalid path into an eager TiKV projection error.
+		pathStr, isNull, err := c.EvalString(evalCtx, chunk.Row{})
+		if err != nil {
+			return 0, nil, false
+		}
+		if !isNull {
+			if _, err := types.ParseJSONPathExpr(pathStr); err != nil {
+				return 0, nil, false
+			}
+		}
 	}
 	return col.Index, sf, true
 }
 
 func collectJSONExtractCandidates(evalCtx expression.EvalContext, expr expression.Expression, candidates map[int]*jsonExtractCandidate) {
-	if scanIdx, sf, ok := matchPushableJSONExtract(expr, candidates); ok {
+	if scanIdx, sf, ok := matchPushableJSONExtract(evalCtx, expr, candidates); ok {
 		cand := candidates[scanIdx]
 		if cand.ineligible {
 			return

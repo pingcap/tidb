@@ -201,7 +201,19 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, partialCopCtx.GetBase().ProjectionExprs)
 
-	tk.MustExec("alter table t drop index idx_mv, drop index idx_name, drop index idx_tags_len, drop index idx_len")
+	// Verify invalid JSON path inside an unselected CASE branch skips pushdown
+	// instead of raising a path-parse error during backfill.
+	tk.MustExec("alter table t add index idx_case_invalid ((cast(case when id < 0 then json_extract(j, '$[') else null end as char(32))))")
+	tk.MustExec("admin check table t")
+	tbl, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	invalidPathIdx := tbl.Meta().FindIndexByName("idx_case_invalid")
+	require.NotNil(t, invalidPathIdx)
+	invalidPathCopCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tbl.Meta(), []*model.IndexInfo{invalidPathIdx}, "")
+	require.NoError(t, err)
+	require.Nil(t, invalidPathCopCtx.GetBase().ProjectionExprs)
+
+	tk.MustExec("alter table t drop index idx_mv, drop index idx_name, drop index idx_tags_len, drop index idx_len, drop index idx_case_invalid")
 	tk.MustExec("alter table t add index idx_mv ((cast(j->'$.tags' as signed array))), add index idx_name ((cast(j->>'$.name' as char(32))))")
 	tk.MustExec("admin check table t")
 }
