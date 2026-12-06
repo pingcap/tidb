@@ -136,7 +136,7 @@ func extractSimpleHashColIdent(expr string) (string, bool) {
 		}
 		quoted = true
 	}
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		c := s[i]
 		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$') {
 			return "", false
