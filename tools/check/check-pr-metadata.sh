@@ -62,9 +62,40 @@ if [ -n "${body_file}" ]; then
 	fi
 	if ! grep -Fq 'Tests <!-- At least one of them must be included. -->' "${body_file}"; then
 		errors+=("PR body must preserve verbatim 'Tests <!-- At least one of them must be included. -->'")
-	fi
-	if ! grep -qE '^\s*-\s*\[[xX]\]\s+' "${body_file}"; then
-		errors+=("PR body must check at least one test checkbox (or 'No need to test' with reason)")
+	else
+		tests_section="$(awk '
+			index($0, "Tests <!-- At least one of them must be included. -->") { in_tests=1; next }
+			in_tests && /^(Side effects|Documentation|### )/ { exit }
+			in_tests { print }
+		' "${body_file}")"
+
+		has_test_choice=0
+		if printf '%s\n' "${tests_section}" | grep -qE '^[[:space:]]*-[[:space:]]*\[[xX]\][[:space:]]*(Unit test|Integration test|Manual test)'; then
+			has_test_choice=1
+		fi
+
+		has_no_need=0
+		if printf '%s\n' "${tests_section}" | grep -qE '^[[:space:]]*-[[:space:]]*\[[xX]\][[:space:]]*No need to test'; then
+			has_no_need=1
+		fi
+
+		if [ "${has_test_choice}" -eq 0 ] && [ "${has_no_need}" -eq 0 ]; then
+			errors+=("PR body must check at least one test option under Tests (Unit/Integration/Manual test or No need to test with reason)")
+		elif [ "${has_test_choice}" -eq 0 ] && [ "${has_no_need}" -eq 1 ]; then
+			no_need_block="$(printf '%s\n' "${tests_section}" | awk '
+				/^[[:space:]]*-[[:space:]]*\[[xX]\][[:space:]]*No need to test/ { in_block=1; next }
+				in_block { print }
+			')"
+			has_reason=0
+			if printf '%s\n' "${no_need_block}" | grep -qE '^[[:space:]]*>[[:space:]]*-[[:space:]]*\[[xX]\][[:space:]]*I checked and no code files have been changed\.'; then
+				has_reason=1
+			elif printf '%s\n' "${no_need_block}" | grep -vE '^[[:space:]]*>?[[:space:]]*(<!--.*-->)?[[:space:]]*$' | grep -vE '^[[:space:]]*>[[:space:]]*-[[:space:]]*\[[[:space:]]\]' | grep -q '[[:alnum:]]'; then
+				has_reason=1
+			fi
+			if [ "${has_reason}" -eq 0 ]; then
+				errors+=("PR body checked 'No need to test' without checking the no-code-change box or providing a custom reason")
+			fi
+		fi
 	fi
 fi
 

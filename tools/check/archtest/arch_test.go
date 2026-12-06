@@ -65,7 +65,7 @@ func TestHTTPAPIDocSync(t *testing.T) {
 				return true
 			}
 			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || (sel.Sel.Name != "Handle" && sel.Sel.Name != "HandleFunc") {
+			if !ok || (sel.Sel.Name != "Handle" && sel.Sel.Name != "HandleFunc" && sel.Sel.Name != "PathPrefix") {
 				return true
 			}
 			lit, ok := call.Args[0].(*ast.BasicLit)
@@ -84,19 +84,22 @@ func TestHTTPAPIDocSync(t *testing.T) {
 	// Frozen allowlist of legacy internal/debug/test routes predating doc enforcement.
 	// Do NOT add new routes here; document them in docs/tidb_http_api.md instead.
 	legacyUndocumented := map[string]struct{}{
-		"/config":                                    {},
-		"/covdata":                                   {},
-		"/debug/gogc":                                {},
-		"/debug/traceevent":                          {},
-		"/extract_task/dump":                         {},
-		"/labels":                                    {},
-		"/metrics/profile":                           {},
-		"/optimize_trace/dump/{filename}":            {},
-		"/owner_manager/auto_id_service":             {},
-		"/schema_storage":                            {},
-		"/schema_storage/{db}":                       {},
-		"/schema_storage/{db}/{table}":               {},
-		"/stats/priority-queue":                      {},
+		"/":                               {},
+		"/config":                         {},
+		"/covdata":                        {},
+		"/debug/gogc":                     {},
+		"/debug/traceevent":               {},
+		"/extract_task/dump":              {},
+		"/fail/":                          {},
+		"/labels":                         {},
+		"/metrics/profile":                {},
+		"/optimize_trace/dump/{filename}": {},
+		"/owner_manager/auto_id_service":  {},
+		"/schema_storage":                 {},
+		"/schema_storage/{db}":            {},
+		"/schema_storage/{db}/{table}":    {},
+		"/static/":                        {},
+		"/stats/priority-queue":           {},
 		"/tables/{colID}/{colTp}/{colFlag}/{colLen}": {},
 		"/tables/{db}/{table}/disk-usage":            {},
 		"/tables/{db}/{table}/ranges":                {},
@@ -105,15 +108,30 @@ func TestHTTPAPIDocSync(t *testing.T) {
 		"/test/ttl/trigger/{db}/{table}":             {},
 		"/tiflash/replica-deprecated":                {},
 		"/web/trace":                                 {},
+		"/web/trace/":                                {},
 	}
 
-	paramRe := regexp.MustCompile(`\{[^}]+\}`)
-	isDocumented := func(route string) bool {
-		if strings.Contains(doc, route) {
-			return true
+	paramRe := regexp.MustCompile(`\{[^}]+\}|<[^>]+>`)
+	normalizeRoute := func(r string) string {
+		r = strings.SplitN(r, "?", 2)[0]
+		r = strings.TrimRight(r, ".,;:\"'`)")
+		norm := paramRe.ReplaceAllString(r, "{}")
+		if len(norm) > 1 {
+			norm = strings.TrimRight(norm, "/")
 		}
-		base := paramRe.ReplaceAllString(route, "")
-		return len(base) > 3 && strings.Contains(doc, base)
+		return norm
+	}
+
+	// Extract all endpoint path tokens mentioned in docs/tidb_http_api.md (after HTTP verbs,
+	// host:port URLs, or inside backticks) and normalize parameter placeholders without dropping segments.
+	docPathRe := regexp.MustCompile(`(?:https?://[^\s` + "`" + `"'/]+|\b(?:GET|POST|PUT|DELETE|PATCH|HEAD)\s+|` + "`" + `)(/[A-Za-z0-9_./{}:<>-]*)`)
+	documentedPaths := make(map[string]struct{})
+	for _, m := range docPathRe.FindAllStringSubmatch(doc, -1) {
+		documentedPaths[normalizeRoute(m[1])] = struct{}{}
+	}
+	isDocumented := func(route string) bool {
+		_, ok := documentedPaths[normalizeRoute(route)]
+		return ok
 	}
 
 	var undocumented []string
@@ -250,7 +268,8 @@ func TestAgentDocsHygiene(t *testing.T) {
 	}
 
 	normativeRe := regexp.MustCompile("`(MUST(?: NOT)?|SHOULD|MAY)`")
-	pathRe := regexp.MustCompile("`((?:\\.agents|\\.claude|\\.github|docs|pkg|tools|tests|br|dumpling|lightning|cmd)/[A-Za-z0-9_./-]+)`")
+	backtickSpanRe := regexp.MustCompile("`([^`]+)`")
+	pathTokenRe := regexp.MustCompile(`(?:\./)?((?:\.agents|\.claude|\.github|docs|pkg|tools|tests|br|dumpling|lightning|cmd)/[A-Za-z0-9_./<>*{}$-]+)`)
 	makeBtRe := regexp.MustCompile("`make\\s+([a-zA-Z0-9_-]+)(?:\\s[^`]*)?`")
 	makeCmdRe := regexp.MustCompile(`^\s*make\s+([a-zA-Z0-9_-]+)\b`)
 
@@ -268,16 +287,26 @@ func TestAgentDocsHygiene(t *testing.T) {
 			if !inFence {
 				require.False(t, normativeRe.MatchString(line), "%s:%d: normative keyword wrapped in backticks", rel, lineno)
 			}
-			for _, m := range pathRe.FindAllStringSubmatch(line, -1) {
-				ref := strings.TrimRight(m[1], "/")
-				if strings.ContainsAny(ref, "*<>{}$") || strings.Contains(ref, "...") {
-					continue
+			var spans []string
+			if inFence {
+				spans = []string{line}
+			} else {
+				for _, sm := range backtickSpanRe.FindAllStringSubmatch(line, -1) {
+					spans = append(spans, sm[1])
 				}
-				if strings.HasPrefix(ref, "tools/bin/") || strings.HasPrefix(ref, "pkg/example/") {
-					continue
+			}
+			for _, span := range spans {
+				for _, m := range pathTokenRe.FindAllStringSubmatch(span, -1) {
+					ref := strings.TrimRight(m[1], "/.,;:")
+					if strings.ContainsAny(ref, "*<>{}$") || strings.Contains(ref, "...") {
+						continue
+					}
+					if strings.HasPrefix(ref, "tools/bin/") || strings.HasPrefix(ref, "pkg/example/") {
+						continue
+					}
+					_, statErr := os.Stat(filepath.Join(root, ref))
+					require.NoError(t, statErr, "%s:%d: missing path reference %q", rel, lineno, ref)
 				}
-				_, statErr := os.Stat(filepath.Join(root, ref))
-				require.NoError(t, statErr, "%s:%d: missing path reference %q", rel, lineno, ref)
 			}
 			var targets []string
 			for _, m := range makeBtRe.FindAllStringSubmatch(line, -1) {
