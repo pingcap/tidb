@@ -154,30 +154,6 @@ impl Session {
         }
     }
 
-    /// Go `Session.Parse`: a non-internal session's parse adds to
-    /// `RUV2PendingSessionParserTotal`, which the statement it parsed (or,
-    /// for a parse before its statement starts, the next one) takes over.
-    pub(crate) fn record_ruv2_session_parse(&mut self, sql: &str) {
-        if self.vars.restricted_sql {
-            return;
-        }
-        match self.statement_observation.as_ref().filter(|o| o.sql == sql) {
-            Some(observation) => observation.ruv2_metrics.add_session_parser_total(1),
-            None => self.ruv2_pending_session_parser_total += 1,
-        }
-    }
-
-    /// Go `clientConn.writeChunks`' deferred `AddResultChunkCells`: the
-    /// rows times columns the server wrote for the running statement.
-    pub fn add_result_chunk_cells(&mut self, cells: i64) {
-        if cells <= 0 {
-            return;
-        }
-        if let Some(observation) = &self.statement_observation {
-            observation.ruv2_metrics.add_result_chunk_cells(cells);
-        }
-    }
-
     pub(crate) fn start_observation_compile(&self) {
         if let Some(observation) = &self.statement_observation {
             let mut phases = observation
@@ -399,14 +375,9 @@ impl Session {
             .map_or(Duration::ZERO, |(_, duration)| duration);
         self.statement_txn_start_ts = 0;
         // Go `executeStmtImpl`: `sessVars.RUV2Metrics` is the statement ctx's,
-        // its bypass decided (`shouldBypass`: no internal source type here),
-        // and the parses counted since the last statement move into it.
+        // its bypass decided (`shouldBypass`: no internal source type here).
         let ruv2_metrics = Arc::new(tidb_execdetails::ruv2_metrics::RUV2Metrics::new());
         ruv2_metrics.set_bypass(false);
-        let pending_parses = std::mem::take(&mut self.ruv2_pending_session_parser_total);
-        if pending_parses > 0 {
-            ruv2_metrics.add_session_parser_total(pending_parses);
-        }
         // Go `ResetContextOfStmt`: `vars.DurationWaitTS = 0`.
         self.phase_durations.reset_context_of_stmt();
         // Go `clientConn.dispatch`: `SQLCPUUsages.ResetCPUTimes()`.
@@ -805,27 +776,6 @@ impl Session {
         }
     }
 
-    /// Go `SessionVars.RUV2Metrics`: the running statement's, else the last
-    /// one's.
-    pub(crate) fn session_ruv2_metrics(&self) -> Option<&Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
-        self.statement_observation
-            .as_ref()
-            .map(|observation| &observation.ruv2_metrics)
-            .or(self.last_ruv2_metrics.as_ref())
-    }
-
-    /// Go `SessionVars.RUV2Metrics` as `FormatRUV2Metrics` prints it (zero
-    /// weights).
-    pub fn ruv2_metrics_summary(&self) -> Option<String> {
-        let metrics = self.session_ruv2_metrics()?;
-        Some(tidb_execdetails::ruv2_metrics::format_ruv_2_metrics(
-            Some(metrics.as_ref()),
-            tidb_execdetails::ruv2_metrics::RUV2Weights::default(),
-            0.0,
-            0.0,
-        ))
-    }
-
     pub(crate) fn finish_statement_observation(
         &mut self,
         result: &Result<StatementCompletion, DriverError>,
@@ -945,12 +895,6 @@ impl Session {
             .take()
         {
             observation.cop_stats.merge_commit_details(&commit_details);
-            // Go `finalizeStatementRUV2Metrics`: the commit's write keys and
-            // size.
-            tidb_execdetails::ruv2_metrics::update_ruv_2_metrics_from_commit_details(
-                Some(&observation.ruv2_metrics),
-                Some(&commit_details),
-            );
         }
         tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(self, &observation.cop_stats.exec_details());
         // Go observes compiled statements, not a parser failure without an AST.

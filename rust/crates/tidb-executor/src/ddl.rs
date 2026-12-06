@@ -142,6 +142,8 @@ pub fn create_table_in_catalog(
         &create.columns,
     )
     .map_err(refused)?;
+    tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))
+        .map_err(DriverError::Mysql)?;
     tidb_ddl_build::table_info_build::set_create_table_split_policies(create, &mut info)
         .map_err(refused)?;
     tidb_ddl_build::table_info_build::check_table_info_valid_extra(

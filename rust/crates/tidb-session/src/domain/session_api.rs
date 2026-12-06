@@ -642,9 +642,6 @@ impl ResultSetSource for ProcessTrackedResultSet<'_> {
         self.inner.add_write_sql_resp_duration(duration);
     }
 
-    fn add_result_chunk_cells(&mut self, cells: i64) {
-        self.inner.add_result_chunk_cells(cells);
-    }
 
     fn try_detach(&mut self) -> crate::domain::resultset_source::TryDetach {
         let detached = self.inner.try_detach();
@@ -705,9 +702,6 @@ impl ResultSetSource for BoxedResultSetSource<'_> {
         self.inner.add_write_sql_resp_duration(duration);
     }
 
-    fn add_result_chunk_cells(&mut self, cells: i64) {
-        self.inner.add_result_chunk_cells(cells);
-    }
 
     fn try_detach(&mut self) -> crate::domain::resultset_source::TryDetach {
         self.inner.try_detach()

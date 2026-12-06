@@ -274,8 +274,6 @@ pub struct StmtExecInfo {
     pub resource_group_name: String,
     /// Go `StmtExecInfo.RUDetail`.
     pub ru_detail: Option<Arc<RuDetails>>,
-    /// Go `StmtExecInfo.TotalRUV2`.
-    pub total_ru_v2: f64,
     /// Go `StmtExecInfo.CPUUsages`.
     pub cpu_usages: CpuUsages,
     /// Go `StmtExecInfo.PlanCacheUnqualified`.
@@ -346,8 +344,6 @@ pub struct StmtExecFastUpdate<'a> {
     pub cpu_usages: CpuUsages,
     /// Request-unit details.
     pub ru_detail: Option<&'a RuDetails>,
-    /// Total RU v2.
-    pub total_ru_v2: f64,
     /// Whether statement accessed TiKV.
     pub storage_kv: bool,
     /// Whether statement accessed TiFlash/MPP.
@@ -369,16 +365,12 @@ pub struct StmtRuSummary {
     pub max_wru: f64,
     /// Go `StmtRUSummary.MaxRUWaitDuration`.
     pub max_ru_wait_duration: Duration,
-    /// Go `StmtRUSummary.SumRUV2`.
-    pub sum_ru_v2: f64,
-    /// Go `StmtRUSummary.MaxRUV2`.
-    pub max_ru_v2: f64,
 }
 
 impl StmtRuSummary {
     /// Go `(*StmtRUSummary).Add`: adds a new sample value to the ru summary
     /// record.
-    pub fn add(&mut self, info: Option<&RuDetails>, total_ru_v2: f64) {
+    pub fn add(&mut self, info: Option<&RuDetails>) {
         if let Some(info) = info {
             let rru = info.read_ru();
             self.sum_rru += rru;
@@ -396,10 +388,6 @@ impl StmtRuSummary {
                 self.max_ru_wait_duration = ru_wait_dur;
             }
         }
-        self.sum_ru_v2 += total_ru_v2;
-        if self.max_ru_v2 < total_ru_v2 {
-            self.max_ru_v2 = total_ru_v2;
-        }
     }
 
     /// Go `(*StmtRUSummary).Merge`: merges the value of 2 ru summary records.
@@ -415,10 +403,6 @@ impl StmtRuSummary {
         }
         if self.max_ru_wait_duration < other.max_ru_wait_duration {
             self.max_ru_wait_duration = other.max_ru_wait_duration;
-        }
-        self.sum_ru_v2 += other.sum_ru_v2;
-        if self.max_ru_v2 < other.max_ru_v2 {
-            self.max_ru_v2 = other.max_ru_v2;
         }
     }
 }
@@ -912,7 +896,6 @@ impl StmtSummaryStats {
             write_sql_resp_duration: sei.write_sql_resp_duration,
             cpu_usages: sei.cpu_usages,
             ru_detail: sei.ru_detail.as_deref(),
-            total_ru_v2: sei.total_ru_v2,
             storage_kv: sei.stmt_ctx.is_tikv.load(Ordering::SeqCst),
             storage_mpp: sei.stmt_ctx.is_tiflash.load(Ordering::SeqCst),
         });
@@ -1159,7 +1142,7 @@ impl StmtSummaryStats {
         self.network.add(sei.tikv_exec_details);
 
         // request-units
-        self.ru.add(sei.ru_detail, sei.total_ru_v2);
+        self.ru.add(sei.ru_detail);
 
         self.storage_kv = sei.storage_kv;
         self.storage_mpp = sei.storage_mpp;
@@ -2120,7 +2103,6 @@ mod fast_update_tests {
             write_sql_resp_duration: Duration::ZERO,
             cpu_usages: first.cpu_usages,
             ru_detail: None,
-            total_ru_v2: 0.0,
             storage_kv: true,
             storage_mpp: false,
         };
@@ -2198,7 +2180,6 @@ mod fast_update_tests {
             write_sql_resp_duration: Duration::ZERO,
             cpu_usages: info.cpu_usages,
             ru_detail: None,
-            total_ru_v2: 0.0,
             storage_kv: true,
             storage_mpp: false,
         }

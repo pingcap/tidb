@@ -2861,6 +2861,16 @@ fn stats_partition_names_and_the_nonpartitioned_refusal_follow_go() {
 /// branch).
 #[test]
 fn partition_changes_run_as_persisted_jobs_like_go() {
+    // Go 8936d7bdcb1: the storage-class steps below need `enable-storage-class`,
+    // which Go's integration config sets.
+    struct Restore(Box<dyn Fn()>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _restore = Restore(Box::new(tidb_config::config_tree::config::restore_func()));
+    tidb_config::config_tree::config::update_global(|conf| conf.enable_storage_class = true);
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1952)).unwrap();
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");

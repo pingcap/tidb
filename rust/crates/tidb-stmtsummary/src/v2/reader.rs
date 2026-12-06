@@ -508,8 +508,6 @@ fn apply_record_field(
         "max_ru_wait_duration" => {
             record.ru.max_ru_wait_duration = nanos_to_duration(as_i64(key, member)?);
         }
-        "sum_ruv2" => record.ru.sum_ru_v2 = as_f64(key, member)?,
-        "max_ruv2" => record.ru.max_ru_v2 = as_f64(key, member)?,
         "plan_cache_unqualified_count" => {
             record.plan_cache_unqualified_count = as_i64(key, member)?;
         }

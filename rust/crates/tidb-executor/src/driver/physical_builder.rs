@@ -92,9 +92,6 @@ struct BuildState {
     executor_runtime_stats_source: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
     /// Go `executorStats`' Top SQL registration of the statement being built.
     top_profiling: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Go `execdetails.RUV2MetricsFromContext`: the statement's RU v2
-    /// metrics its executors' `exec.Next` records into.
-    ruv2_metrics: Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
     /// Whether a `PhysicalProjection` may run Go's projection workers. Go
     /// keeps every projection serial inside INSERT/UPDATE/DELETE (its
     /// `inUpdateStmt`/`inDeleteStmt`/`inInsertStmt` builder flags, because
@@ -355,16 +352,6 @@ impl BuildState {
         memory: crate::StatementMemory,
         next_region: Option<&'static str>,
     ) -> Box<dyn Executor> {
-        // Go `exec.Next`'s RU v2 recording, for every executor Go builds.
-        let ruv2 = next_region
-            .or_else(|| go_executor_ruv2_type(plan))
-            .and_then(|region| {
-                tidb_executor_internal_exec::ruv2::Ruv2NextCache::new(
-                    region.trim_end_matches(".Next"),
-                    self.ruv2_metrics.as_ref(),
-                )
-            });
-        let child_count = Some(plan.children().len());
         let next_region = next_region.filter(|_| !self.untraced);
         let plan_id = i64::from(plan.base().base.id());
         let runtime_stats = (plan_id > 0 && !self.untraced)
@@ -382,8 +369,6 @@ impl BuildState {
             next_region,
             trace,
             top_profiling: self.top_profiling.clone(),
-            ruv2,
-            child_count,
         });
         executor
     }
@@ -403,12 +388,6 @@ struct SqlKillerCheckExec {
     trace: Option<Box<GoExecutorTrace>>,
     /// Go `exec.Next`'s `RegisterSQLAndPlanInExecForTopProfiling`.
     top_profiling: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Go `exec.Next`'s RU v2 recording (`ruv2NextCacheState`).
-    ruv2: Option<tidb_executor_internal_exec::ruv2::Ruv2NextCache>,
-    /// Go `len(e.AllChildren())`, deciding whether its children report into
-    /// a local accumulator; `None` for a node Go builds no executor for,
-    /// whose `Next` the accounting passes through.
-    child_count: Option<usize>,
 }
 
 /// The trace a node's Go executor adds to its own `Open`, `Next` and
@@ -524,17 +503,6 @@ fn go_executor_next_region(plan: &PhysicalPlan) -> Option<&'static str> {
     })
 }
 
-/// The Go executor type of a node [`go_executor_next_region`] leaves out,
-/// for its RU v2 recording.
-fn go_executor_ruv2_type(plan: &PhysicalPlan) -> Option<&'static str> {
-    Some(match plan {
-        PhysicalPlan::IndexJoin(_) => "*join.IndexLookUpJoin",
-        PhysicalPlan::IndexHashJoin(_) => "*join.IndexNestedLoopHashJoin",
-        PhysicalPlan::Window(_) => "*windows.WindowExec",
-        _ => return None,
-    })
-}
-
 fn checked_executor(child: Box<dyn Executor>, memory: crate::StatementMemory) -> Box<dyn Executor> {
     checked_executor_with_stats(child, memory, None)
 }
@@ -551,8 +519,6 @@ fn checked_executor_with_stats(
         next_region: None,
         trace: None,
         top_profiling: None,
-        ruv2: None,
-        child_count: None,
     })
 }
 
@@ -615,15 +581,7 @@ impl Executor for SqlKillerCheckExec {
         }
         let result = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
             self.memory.check().map_err(crate::ExecError::from)?;
-            match self.child_count {
-                Some(child_count) => tidb_executor_internal_exec::ruv2::next_with_ruv2(
-                    self.ruv2.as_ref(),
-                    child_count,
-                    req,
-                    |req| self.child.next(req),
-                )?,
-                None => self.child.next(req)?,
-            }
+            self.child.next(req)?;
             self.memory.check().map_err(crate::ExecError::from)
         });
         if let (Some(stats), Some(start)) = (&self.runtime_stats, start) {
@@ -2359,9 +2317,8 @@ struct DataReaderBuilder {
     logical_table_id: i64,
     usage_index_id: Option<i64>,
     stats: Option<tidb_stmtctx::used_stats::UsedStatsInfoForTable>,
-    /// Where each task's executors record their basic stats and RU v2.
+    /// Where each task's executors record their basic stats.
     runtime_stats: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
-    ruv2_metrics: Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
 }
 
 impl DataReaderBuilder {
@@ -2445,28 +2402,19 @@ impl DataReaderBuilder {
             usage_index_id,
             stats: crate::access_cost::load_table_stats(ctx, catalog, table.stats_physical_id()),
             runtime_stats: (!state.untraced).then(|| ctx.executor_runtime_stats_source().cloned()).flatten(),
-            ruv2_metrics: ctx.ruv2_metrics().cloned(),
         }))
     }
 
-    /// `executor` with Go's `exec.Next` / `exec.Close` stats and RU v2 of
-    /// `plan`: a task's executor is a new one, its own basic stats under the
+    /// `executor` with Go's `exec.Next` / `exec.Close` stats of `plan`: a task's executor is a new one, its own basic stats under the
     /// plan (`initNewExecutorStats`, so tasks after the first make them
     /// `total_`); Go opens it directly, so no open time.
-    fn metered(&self, plan: &PhysicalPlan, executor: Box<dyn Executor>, children: usize) -> Box<dyn Executor> {
+    fn metered(&self, plan: &PhysicalPlan, executor: Box<dyn Executor>) -> Box<dyn Executor> {
         Box::new(MeteredIndexJoinInner {
             inner: executor,
-            children,
             runtime_stats: self
                 .runtime_stats
                 .as_ref()
                 .map(|source| IndexJoinInnerStats::new(Arc::clone(source), i64::from(plan.id()))),
-            ruv2: go_executor_next_region(plan).and_then(|region| {
-                tidb_executor_internal_exec::ruv2::Ruv2NextCache::new(
-                    region.trim_end_matches(".Next"),
-                    self.ruv2_metrics.as_ref(),
-                )
-            }),
         })
     }
 
@@ -2490,7 +2438,7 @@ impl DataReaderBuilder {
                     self.ctx.statement_memory(),
                 );
                 e.open_self()?;
-                Ok(self.metered(plan, Box::new(e), 1))
+                Ok(self.metered(plan, Box::new(e)))
             }
             // Go `buildUnionScanForIndexJoin`: the union scan over the task's
             // reader (`buildUnionScanFromReader`, whose `handleCachedTable`
@@ -2511,7 +2459,7 @@ impl DataReaderBuilder {
                 let mut e = build_union_scan_from_reader(plan, union_scan, reader_plan, source, child, &self.is, &self.ctx)
                     .map_err(driver)?;
                 e.open_self()?;
-                Ok(self.metered(plan, Box::new(e), 1))
+                Ok(self.metered(plan, Box::new(e)))
             }
             // Go `buildHashAggFromChildExec` over the task's inner
             // executor, then `OpenSelf`.
@@ -2529,7 +2477,7 @@ impl DataReaderBuilder {
                 .ok_or_else(|| crate::ExecError::internal("an index join's inner aggregate has no Go aggfuncs"))?;
                 let mut e = build(child);
                 e.open_self()?;
-                Ok(self.metered(plan, Box::new(e), 1))
+                Ok(self.metered(plan, Box::new(e)))
             }
             // Go `buildStreamAggFromChildExec`, then `OpenSelf`.
             PhysicalPlan::StreamAgg(agg) => {
@@ -2539,7 +2487,7 @@ impl DataReaderBuilder {
                     .ok_or_else(|| crate::ExecError::internal("an index join's inner aggregate has no Go aggfuncs"))?;
                 let mut e = build(child);
                 e.open_self()?;
-                Ok(self.metered(plan, Box::new(e), 1))
+                Ok(self.metered(plan, Box::new(e)))
             }
             // Go `buildHashJoinForIndexJoin`: the lookup child built for the
             // task, the other child built and opened, then the hash join
@@ -2569,7 +2517,7 @@ impl DataReaderBuilder {
                     e.open_self();
                     Box::new(e)
                 };
-                Ok(self.metered(plan, executor, 2))
+                Ok(self.metered(plan, executor))
             }
             // Go `buildProjectionForIndexJoin`.
             PhysicalPlan::Projection(projection) => {
@@ -2590,11 +2538,11 @@ impl DataReaderBuilder {
                     });
                     e.open_self()
                 })?;
-                Ok(self.metered(plan, Box::new(e), 1))
+                Ok(self.metered(plan, Box::new(e)))
             }
             _ => {
                 let reader = self.build_reader(plan, probes)?;
-                Ok(self.metered(plan, reader, 0))
+                Ok(self.metered(plan, reader))
             }
         }
     }
@@ -2970,14 +2918,11 @@ fn set_reader_dummy(executor: &mut dyn Executor) {
 }
 
 /// A task's inner executor built by [`DataReaderBuilder`], with Go's
-/// `exec.Next` / `exec.Close` stats and RU v2 of the inner plan (Go opens it
-/// directly, so no open time).
+/// `exec.Next` / `exec.Close` stats of the inner plan (Go opens it directly,
+/// so no open time).
 struct MeteredIndexJoinInner {
     inner: Box<dyn Executor>,
-    /// The executor's child count (Go `needNextIOAcc`).
-    children: usize,
     runtime_stats: Option<IndexJoinInnerStats>,
-    ruv2: Option<tidb_executor_internal_exec::ruv2::Ruv2NextCache>,
 }
 
 impl Executor for MeteredIndexJoinInner {
@@ -2991,9 +2936,7 @@ impl Executor for MeteredIndexJoinInner {
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), crate::ExecError> {
         let start = Instant::now();
-        let inner = &mut self.inner;
-        let result =
-            tidb_executor_internal_exec::ruv2::next_with_ruv2(self.ruv2.as_ref(), self.children, req, |req| inner.next(req));
+        let result = self.inner.next(req);
         if let Some(stats) = self.runtime_stats.as_ref().and_then(IndexJoinInnerStats::get) {
             stats.record_next(start.elapsed(), i64::try_from(req.num_rows()).unwrap_or(i64::MAX));
         }
@@ -6354,9 +6297,6 @@ fn build_with_state(
     ctx: &crate::StmtContext,
     state: &mut BuildState,
 ) -> Result<Box<dyn Executor>, DriverError> {
-    if state.ruv2_metrics.is_none() {
-        state.ruv2_metrics = ctx.ruv2_metrics().cloned();
-    }
     if state.top_profiling.is_none() {
         state.top_profiling = ctx.top_profiling_registration();
     }
@@ -8226,8 +8166,6 @@ use super::*;
         let entered = tidb_tracing::with_thread_span(Some(root.clone()));
         for close_for in [Duration::from_millis(3), Duration::ZERO] {
             let mut limit = SqlKillerCheckExec {
-                ruv2: None,
-                child_count: None,
                 child: Box::new(SlowClose {
                     meta: tidb_executor_internal_exec::ExecutorMeta::new(Schema::new(Vec::new()), 1, 1, 1),
                     close_for,
@@ -8349,13 +8287,12 @@ use super::*;
         basic.record_next(Duration::ZERO, 0);
         coll.register_stats(
             1,
-            Box::new(tidb_execdetails::ruv2_metrics::RuRuntimeStats {
+            Box::new(tidb_execdetails::runtime_stats::RuRuntimeStats {
                 ru_details: Some(tikv_client::RuDetails::new_with(
                     1.5,
                     1.33,
                     std::time::Duration::ZERO,
                 )),
-                ..Default::default()
             }),
         );
         // An apply's group, registered from its `Close`.
@@ -8370,7 +8307,7 @@ use super::*;
             "time:0s, open:0s, close:0s, loops:2, RU:2.83, concurrency:OFF, cache:OFF"
         );
         // No RU details registers nothing visible.
-        coll.register_stats(2, Box::new(tidb_execdetails::ruv2_metrics::RuRuntimeStats::default()));
+        coll.register_stats(2, Box::new(tidb_execdetails::runtime_stats::RuRuntimeStats::default()));
         assert_eq!(coll.root_runtime_info(2).unwrap_or_default(), "");
     }
 

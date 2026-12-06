@@ -105,9 +105,8 @@ struct Shared {
     /// tracker hangs under.
     mem_tracker: Arc<tidb_memory::Tracker>,
     /// The table reader a task builds: its shape, which `TryNewCacheChunk`
-    /// allocates by, and `exec.Next`'s RU v2 recording of it.
+    /// allocates by.
     table_reader_meta: ExecutorMeta,
-    table_reader_ruv2: Option<tidb_executor_internal_exec::ruv2::Ruv2NextCache>,
     /// Go `e.stats` (`initRuntimeStats`), when the statement collects them.
     stats: Option<crate::index_lookup_stats::IndexLookUpStatsHandle>,
     /// Go `index`.
@@ -203,7 +202,7 @@ impl LookupTaskSender {
     fn submit_table(&self, task: LookupTask) {
         let shared = Arc::clone(&self.shared);
         let request = Arc::clone(&self.table_request);
-        let job = tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+        let job = move || {
             if shared.finished.load(Ordering::Acquire) {
                 return;
             }
@@ -216,7 +215,7 @@ impl LookupTaskSender {
                     .record_table_task(started, rows.order.len());
             }
             let _ = done.send(rows);
-        });
+        };
         self.workers.submit(job);
     }
 
@@ -524,10 +523,6 @@ impl IndexLookUpExecutor {
                 meta.max_chunk_size(),
             )
             .with_alloc_pool(meta.alloc_pool().cloned()),
-            table_reader_ruv2: tidb_executor_internal_exec::ruv2::Ruv2NextCache::new(
-                "*executor.TableReaderExecutor",
-                ctx.ruv2_metrics(),
-            ),
             // Go `initRuntimeStats` and `prepareHandleFetch`'s
             // `indexScanBasicStats` of the index plan root.
             stats: ctx.executor_runtime_stats_source().map(|source| {
@@ -910,9 +905,9 @@ impl IndexLookUpExecutor {
             pending_handles: Vec::new(),
             pending_handles_mem_usage: 0,
         };
-        let worker = tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+        let worker = move || {
             index_worker.run(&sender);
-        });
+        };
         workers.submit(worker);
         self.workers = Some(workers);
         Ok(())
@@ -1784,11 +1779,6 @@ fn execute_table_task(
         // Go `exec.TryNewCacheChunk(tableReader)` and `exec.Next`.
         let mut chk = shared.table_reader_meta.new_chunk();
         let next = reader.next(&mut chk);
-        tidb_executor_internal_exec::ruv2::record_leaf_next(
-            shared.table_reader_ruv2.as_ref(),
-            chk.num_rows(),
-            shared.table_reader_meta.schema().columns.len(),
-        );
         if let Err(error) = next {
             let _ = reader.close();
             return Err(error);

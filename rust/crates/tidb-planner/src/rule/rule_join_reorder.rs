@@ -230,7 +230,6 @@ fn without_projection_inline<'a>(context: &RuleContext<'a>) -> RuleContext<'a> {
         advanced_join_hint: context.advanced_join_hint,
         hint_warning_sink: context.hint_warning_sink,
         used_stats_recorder: context.used_stats_recorder,
-        ruv2_metrics: context.ruv2_metrics.clone(),
         derive_stats_sink: context.derive_stats_sink,
         mpp_enforced: context.mpp_enforced,
         cte_optimizer: context.cte_optimizer,

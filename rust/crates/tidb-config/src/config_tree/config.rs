@@ -205,10 +205,24 @@ pub struct Config {
     pub table_column_count_limit: u32,
     #[serde(rename = "graceful-wait-before-shutdown")]
     pub graceful_wait_before_shutdown: i64,
+    /// Go `GracefulCloseConnectionsTimeout`: seconds the server waits during
+    /// shutdown for running statements and open transactions to finish
+    /// before it kills the remaining connections.
+    #[serde(rename = "graceful-close-connections-timeout")]
+    pub graceful_close_connections_timeout: i64,
     #[serde(rename = "alter-primary-key")]
     pub alter_primary_key: bool,
     #[serde(rename = "treat-old-version-utf8-as-utf8mb4")]
     pub treat_old_version_utf8_as_utf8mb4: bool,
+    /// Go `DisableGC`: a startup-only override of `tidb_gc_enable` that
+    /// prevents GC safepoint advancement.
+    #[serde(rename = "disable-gc")]
+    pub disable_gc: bool,
+    /// Go `EnableStorageClass`: permits storage-class DDL and exposes the
+    /// transition status queries; existing data and transition policies are
+    /// unaffected when disabled.
+    #[serde(rename = "enable-storage-class")]
+    pub enable_storage_class: bool,
     #[serde(rename = "enable-table-lock")]
     pub enable_table_lock: bool,
     #[serde(rename = "delay-clean-table-lock")]
@@ -373,8 +387,11 @@ impl Default for Config {
             index_limit: 64,
             table_column_count_limit: 1017,
             graceful_wait_before_shutdown: 0,
+            graceful_close_connections_timeout: 15,
             alter_primary_key: false,
             treat_old_version_utf8_as_utf8mb4: true,
+            disable_gc: false,
+            enable_storage_class: false,
             enable_table_lock: false,
             delay_clean_table_lock: 0,
             split_region_max_num: 1000,
@@ -765,8 +782,19 @@ impl Config {
 
     /// Go `Config.Valid`.
     pub fn valid(&mut self) -> Result<(), String> {
+        match self.ru_v2.report_mode.as_str() {
+            super::sections::RU_REPORT_MODE_RESULT | super::sections::RU_REPORT_MODE_FULL => {}
+            mode => {
+                return Err(format!(
+                    "invalid ru-v2.report-mode {}, expected result or full",
+                    tidb_go_strconv::quote_bytes(mode.as_bytes())
+                ))
+            }
+        }
         tidb_naming::check_keyspace_name(&self.keyspace_name)
             .map_err(|error| format!("invalid keyspace name: {error}"))?;
+        self.ru_v2.stmt_weights.validate().map_err(|error| format!("ru-v2.stmt-weights.{error}"))?;
+        self.ru_v2.ddl_weights.validate().map_err(|error| format!("ru-v2.ddl-weights.{error}"))?;
         if self.log.enable_error_stack == self.log.disable_error_stack
             && self.log.enable_error_stack != crate::config_tree::NB_UNSET
         {
@@ -865,6 +893,9 @@ impl Config {
             return Err(format!(
                 "index-limit should be [{DEF_INDEX_LIMIT}, {DEF_MAX_OF_INDEX_LIMIT}]"
             ));
+        }
+        if self.graceful_close_connections_timeout < 0 {
+            return Err("graceful-close-connections-timeout should not be negative".into());
         }
         if self.log.file.max_size > MAX_LOG_FILE_SIZE {
             return Err(format!(
@@ -1441,17 +1472,6 @@ metric-label = "keyspace_meta_label_a"
             .valid()
             .unwrap_err()
             .contains("invalid keyspace name"));
-    }
-
-    // Go TestGetTiKVConfigKeepsZeroRUV2RUScale.
-    #[test]
-    fn test_get_tikv_config_keeps_zero_ru_v2_ru_scale() {
-        let mut config = new_config();
-        config.ru_v2.ru_scale = 123.0;
-        config.tikv_client.ru_v2.ru_scale = 0.0;
-
-        let tikv_config = config.get_tikv_config();
-        assert_eq!(tikv_config.tikv_client.ru_v2.ru_scale, 0.0);
     }
 
     #[test]

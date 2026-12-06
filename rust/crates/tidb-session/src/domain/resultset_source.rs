@@ -94,9 +94,6 @@ pub trait ResultSetSource {
     /// with no statement of their own ignore it.
     fn add_write_sql_resp_duration(&mut self, _duration: std::time::Duration) {}
 
-    /// Go `writeChunks`' deferred `RUV2Metrics.AddResultChunkCells`: hands
-    /// the statement the rows times columns written for it.
-    fn add_result_chunk_cells(&mut self, _cells: i64) {}
 
     /// Go `tidbResultSet.TryDetach`: a source whose record set is not a
     /// `sqlexec.DetachableRecordSet` answers `(nil, false, nil)`.
@@ -194,7 +191,4 @@ impl<S: ResultSetSource + ?Sized> ResultSetSource for PullTimedResultSetSource<'
         self.inner.add_write_sql_resp_duration(duration);
     }
 
-    fn add_result_chunk_cells(&mut self, cells: i64) {
-        self.inner.add_result_chunk_cells(cells);
-    }
 }

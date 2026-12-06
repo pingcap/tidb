@@ -179,6 +179,8 @@ impl CreateTableBuild {
             schema,
             &create.columns,
         )?;
+        tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(info))
+            .map_err(DdlAdmissionError::from_mysql_error)?;
         tidb_ddl_build::table_info_build::set_create_table_split_policies(create, info)
     }
 }
@@ -5569,6 +5571,26 @@ impl LabelRuleSteps {
 
 use tidb_ddl_build::session_pool::ForeignKeyCheck;
 
+
+/// Go `alterTable`'s `ast.AlterTableOption` prelude, before its option loop
+/// runs any option: the specification's ENGINE_ATTRIBUTE / STORAGE_CLASS
+/// options must parse and pass `checkStorageClassAdmission`, so no option of
+/// the statement takes effect when storage class is disabled.
+///
+/// # Errors
+/// The engine attribute's format error, or the admission refusal.
+pub fn check_table_option_alter_admission(alter: &tidb_ast::AlterTableStmt) -> Result<(), tidb_terror::MysqlError> {
+    for action in &alter.actions {
+        if let tidb_ast::AlterTableAction::SetTableOptions { options } = action {
+            if let Some(engine_attribute) =
+                tidb_ddl_build::storage_class::get_engine_attribute_from_storage_class_table_options(options)?
+            {
+                tidb_ddl_build::storage_class::check_storage_class_admission(&engine_attribute, None)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Whether a table option is one of Go's TTL family.
 /// Go `AlterTable`'s `ast.AlterTableOption` loop over one specification's

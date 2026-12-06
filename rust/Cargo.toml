@@ -292,6 +292,7 @@ members = [
     "crates/tidb-kv",
     "crates/tidb-tiflash",
     "crates/tidb-trxevents",
+    "crates/tidb-resourcegroup-ruv2",
     "crates/tidb-resourcegrouptag",
     "crates/tidb-tablecodec",
     "crates/tidb-expr",

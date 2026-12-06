@@ -46,8 +46,7 @@
 //! module and drive these production types.
 //!
 //! The detached execution-context wrapper is retired; Go `RURuntimeStats`
-//! lives in `crate::ruv2_metrics` and is registered here as a
-//! [`RuntimeStats`]. Percentile aggregation uses
+//! is [`RuRuntimeStats`]. Percentile aggregation uses
 //! the algorithm and defaults of the pinned `github.com/influxdata/tdigest`
 //! dependency. Shared runtime-statistics
 //! state retains Go's mutex/atomic synchronization.
@@ -2232,3 +2231,62 @@ impl ExecutorRuntimeStatsSource for RuntimeStatsColl {
     }
 }
 
+
+/// Go `RURuntimeStats`: wraps RU v1 details for EXPLAIN output.
+#[derive(Debug, Default)]
+pub struct RuRuntimeStats {
+    /// Go's embedded `*util.RUDetails`.
+    pub ru_details: Option<tikv_client::RuDetails>,
+}
+
+impl RuRuntimeStats {
+    /// Go `RURuntimeStats.String`.
+    #[must_use]
+    pub fn string(&self) -> String {
+        let Some(details) = &self.ru_details else {
+            return String::new();
+        };
+        format!(
+            "RU:{}",
+            tidb_goruntime::go_strconv::format_float(details.read_ru() + details.write_ru(), b'f', 2, 64)
+        )
+    }
+
+    /// Go `RURuntimeStats.Clone`.
+    #[must_use]
+    pub fn clone_stats(&self) -> Self {
+        Self { ru_details: self.ru_details.as_ref().map(tikv_client::RuDetails::cloned) }
+    }
+
+    /// Go `RURuntimeStats.Merge`.
+    pub fn merge(&mut self, other: &Self) {
+        match (&self.ru_details, &other.ru_details) {
+            (Some(details), Some(other)) => details.merge(other),
+            (None, Some(other)) => self.ru_details = Some(other.cloned()),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod ru_runtime_stats_tests {
+    use super::RuRuntimeStats;
+
+    // Go TestRURuntimeStatsStringV1.
+    #[test]
+    fn test_ru_runtime_stats_string_v1() {
+        let stats = RuRuntimeStats {
+            ru_details: Some(tikv_client::RuDetails::new_with(10.5, 20.3, std::time::Duration::ZERO)),
+        };
+        // v1: shows RRU + WRU
+        assert_eq!(stats.string(), "RU:30.80");
+    }
+
+    // Go TestRURuntimeStatsStringV1NilDetails.
+    #[test]
+    fn test_ru_runtime_stats_string_v1_nil_details() {
+        let stats = RuRuntimeStats::default();
+        // v1 with nil RUDetails returns empty
+        assert_eq!(stats.string(), "");
+    }
+}

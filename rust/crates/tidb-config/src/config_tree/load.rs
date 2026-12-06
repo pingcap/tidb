@@ -1009,7 +1009,7 @@ error-msg-extension = [
     // Go TestConfigExample.
     #[test]
     fn test_config_example() {
-        const SAMPLE: &str = include_str!("../../../../../pkg/config/config.toml.example");
+        const SAMPLE: &str = include_str!("../../testdata/config.toml.example");
 
         fn check_keys(value: &toml::Value) {
             match value {

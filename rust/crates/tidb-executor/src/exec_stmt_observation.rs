@@ -544,7 +544,6 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             rewrite_info: durations.rewrite_phase_info,
             kv_exec_detail: Some(kv_exec_detail),
             write_sql_resp_total: phases.write_sql_resp,
-            ruv2_metrics: Some((*observation.ruv2_metrics).clone()),
             exec_retry_count: phases.exec_retry_count,
             exec_retry_time: phases.exec_retry_time(elapsed),
             ..tidb_variable::slow_log::SlowQueryLogItems::default()
@@ -563,7 +562,6 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             duration_compile: phases.compile,
             duration_optimizer: durations.duration_optimizer,
             duration_wait_ts: durations.duration_wait_ts,
-            ruv2_weights: tidb_variable::slow_log::ruv2_weights(),
             current_db: self.session_vars().current_db.clone(),
             in_restricted_sql: self.session_vars().restricted_sql,
             current_db_changed: self.session_vars().current_db_changed,
@@ -735,7 +733,6 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         affected_rows: u64,
         result_rows: i64,
     ) {
-        let ruv2_weights = tidb_variable::slow_log::ruv2_weights();
         use crate::adapter::{
             decide_summary_stmt, SummaryAction, SummaryGate, SummaryStmtKind,
         };
@@ -859,13 +856,6 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             keyspace_id: self.observed_keyspace_id(),
             resource_group_name: self.observed_resource_group(),
             ru_detail: Some(Arc::clone(&observation.ru_details)),
-            // Go `calculateStatementTotalRUV2`.
-            total_ru_v2: tidb_execdetails::ruv2_metrics::total_ru(
-                Some(&observation.ruv2_metrics),
-                ruv2_weights,
-                observation.ru_details.tikv_ru_v2(),
-                observation.ru_details.tiflash_ru(),
-            ),
             // Go `SQLCPUUsages.GetCPUUsages()`, whose TiKV time this node
             // keeps as the coprocessor responses' plus the point readers'.
             cpu_usages: tidb_ppcpuusage::CpuUsages {
@@ -1135,9 +1125,8 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
         } else {
             self.statement_stats().clear_ru_exec_context();
         }
-        // Go `finalizeStatementRUV2Metrics`, before the slow log and the
-        // summary read the metrics: the raw TiKV RU v2 counters the
-        // statement's RPCs left in its `RUDetails`.
+        // Go `finalizeStatementRUV2Metrics`: the raw TiKV RU v2 counters
+        // the statement's RPCs left in its `RUDetails`.
         tidb_execdetails::ruv2_metrics::sync_ruv_2_metrics_from_ru_details(
             Some(&observation.ruv2_metrics),
             Some(&observation.ru_details),

@@ -741,7 +741,7 @@ impl ParallelNestedLoopApplyExec {
 }
 /// Go `ParallelNestedLoopApplyExec.Next`: launch workers with the parent's RU context.
 fn spawn_worker(work: impl FnOnce() + Send + 'static) -> Result<GoHandle<()>, ExecError> {
-    tidb_goruntime::goroutine::go(tidb_executor_internal_exec::ruv2::inherit_goroutine(work))
+    tidb_goruntime::goroutine::go(work)
         .map_err(|error| {
             ExecError::internal(format!("cannot start parallel Apply worker: {error}"))
         })

@@ -583,10 +583,6 @@ pub const MAX_REQUEST_UNIT_WRITE_STR: &str = "MAX_REQUEST_UNIT_WRITE";
 pub const AVG_QUEUED_RC_TIME_STR: &str = "AVG_QUEUED_RC_TIME";
 /// Go `MaxQueuedRcTimeStr`.
 pub const MAX_QUEUED_RC_TIME_STR: &str = "MAX_QUEUED_RC_TIME";
-/// Go `AvgRequestUnitV2Str`.
-pub const AVG_REQUEST_UNIT_V2_STR: &str = "AVG_REQUEST_UNIT_V2";
-/// Go `MaxRequestUnitV2Str`.
-pub const MAX_REQUEST_UNIT_V2_STR: &str = "MAX_REQUEST_UNIT_V2";
 /// Go `ResourceGroupName`.
 pub const RESOURCE_GROUP_NAME: &str = "RESOURCE_GROUP";
 /// Go `SumUnpackedBytesSentTiKVTotalStr`.
@@ -1167,10 +1163,6 @@ pub fn column_value_factory(name: &str) -> Option<ColumnValueFactory> {
         MAX_QUEUED_RC_TIME_STR => {
             |_, _, _, stats| Datum::new_int(nanos(stats.ru.max_ru_wait_duration))
         }
-        AVG_REQUEST_UNIT_V2_STR => {
-            |_, _, _, stats| Datum::new_real(avg_sum_float(stats.ru.sum_ru_v2, stats.exec_count))
-        }
-        MAX_REQUEST_UNIT_V2_STR => |_, _, _, stats| Datum::new_real(stats.ru.max_ru_v2),
         RESOURCE_GROUP_NAME => {
             |_, _, _, stats| Datum::new_string_datum(stats.resource_group_name.as_bytes())
         }
@@ -1363,8 +1355,6 @@ pub(crate) mod tests {
             MAX_REQUEST_UNIT_WRITE_STR,
             AVG_QUEUED_RC_TIME_STR,
             MAX_QUEUED_RC_TIME_STR,
-            AVG_REQUEST_UNIT_V2_STR,
-            MAX_REQUEST_UNIT_V2_STR,
             RESOURCE_GROUP_NAME,
             AVG_TIDB_CPU_TIME_STR,
             AVG_TIKV_CPU_TIME_STR,
@@ -1722,8 +1712,6 @@ pub(crate) mod tests {
             Datum::new_real(ru_detail.write_ru()),
             ns(ru_detail.ru_wait_duration()),
             ns(ru_detail.ru_wait_duration()),
-            Datum::new_real(stmt_exec_info1.total_ru_v2),
-            Datum::new_real(stmt_exec_info1.total_ru_v2),
             Datum::new_string_datum(stmt_exec_info1.resource_group_name.as_bytes()),
             Datum::new_int(stmt_exec_info1.cpu_usages.tidb_cpu_time),
             Datum::new_int(stmt_exec_info1.cpu_usages.tikv_cpu_time),
@@ -1851,8 +1839,6 @@ pub(crate) mod tests {
             expected_datum[101].clone(),
             expected_datum[102].clone(),
             expected_datum[103].clone(),
-            expected_datum[104].clone(),
-            expected_datum[105].clone(),
             Datum::new_int(0),
             Datum::new_int(0),
         ];

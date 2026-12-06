@@ -239,7 +239,6 @@ impl Session {
             }
         };
         self.record_observation_parse(sql, parse_started.elapsed());
-        self.record_ruv2_session_parse(sql);
         self.observe_statement_node(&stmt, false);
         self.reset_text_prepared_params(&stmt);
         self.install_statement_warning_state(&stmt, previous);

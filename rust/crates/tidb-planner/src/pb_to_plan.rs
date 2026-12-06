@@ -574,21 +574,21 @@ mod tests {
         // time > '2020-01-01 00:00:00' and time < '2020-01-02 00:00:00'
         assert_eq!(
             extracted(
-                &[scan(&[2, 99], false)],
+                &[scan(&[2, 97], false)],
                 &[key_range("0419a5420000000001", "0419a5440000000000")],
             ),
             (false, true, false, 0, vec![(1577836800000001000, Some(1577923200000000000))]),
         );
         // order by time desc limit 3
         assert_eq!(
-            extracted(&[scan(&[2, 99], true), limit(3)], &[key_range("01", "fb")]),
+            extracted(&[scan(&[2, 97], true), limit(3)], &[key_range("01", "fb")]),
             (false, false, true, 3, vec![]),
         );
         // time between '2020-01-01 00:00:00' and '2020-01-04 00:00:00' order
         // by time desc limit 2
         assert_eq!(
             extracted(
-                &[scan(&[2, 99], true), limit(2)],
+                &[scan(&[2, 97], true), limit(2)],
                 &[key_range("0419a5420000000000", "0419a5480000000001")],
             ),
             (false, true, true, 2, vec![(1577836800000000000, Some(1578096000000001000))]),

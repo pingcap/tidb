@@ -35,6 +35,26 @@ fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
     row_text(session.run(sql))
 }
 
+/// Go `config.UpdateGlobal(... EnableStorageClass ...)` under
+/// `defer config.RestoreFunc()()`: the guard restores the config.
+struct RestoreConfig(Box<dyn Fn()>);
+
+impl Drop for RestoreConfig {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+fn set_enable_storage_class(enabled: bool) {
+    tidb_config::config_tree::config::update_global(|conf| conf.enable_storage_class = enabled);
+}
+
+fn with_storage_class(enabled: bool) -> RestoreConfig {
+    let restore = RestoreConfig(Box::new(tidb_config::config_tree::config::restore_func()));
+    set_enable_storage_class(enabled);
+    restore
+}
+
 /// Go `handleTableOptions`, `validateTableAffinity` and the partition DDL
 /// refusals for a table with AFFINITY.
 #[test]
@@ -113,6 +133,7 @@ fn affinity_reads_back_and_refuses_what_go_refuses() {
 /// and `GetSimpleTableStorageClassForShowCreate`.
 #[test]
 fn table_storage_class_follows_the_engine_attribute() {
+    let _config = with_storage_class(true);
     let mut session = Session::new();
     session.run("create table t (a int)").unwrap();
     let table_class = |session: &mut Session| {
@@ -180,6 +201,7 @@ fn table_storage_class_follows_the_engine_attribute() {
 /// against the table's attribute.
 #[test]
 fn partition_storage_classes_follow_their_scope() {
+    let _config = with_storage_class(true);
     let mut session = Session::new();
     let classes = |session: &mut Session| {
         rows(
@@ -362,4 +384,89 @@ fn show_affinity_lists_only_visible_tables() {
     with_role.run("set role affinity_reader").unwrap();
     visible(&mut with_role);
     restore();
+}
+
+/// Go `TestStorageClassAdmission` (8936d7bdcb1): storage-class DDL needs
+/// `enable-storage-class`; existing storage-class tables keep working.
+#[test]
+fn storage_class_admission() {
+    let _config = with_storage_class(false);
+    let mut session = Session::new();
+    // Admission is controlled only by the server configuration.
+    assert_eq!(code(&mut session, "SET GLOBAL tidb_enable_storage_class = ON").0, 1193);
+
+    let options = [
+        "STORAGE_CLASS = 'IA'",
+        r#"ENGINE_ATTRIBUTE = '{"storage_class":"ia"}'"#,
+        r#"ENGINE_ATTRIBUTE = '{"storage_class":{"tier":"STANDARD","transitions":[{"tier":"IA","after_days":30}]}}'"#,
+        r#"ENGINE_ATTRIBUTE = '{"storage_class":[{"tier":"STANDARD"},{"tier":"IA","names_in":["p1"]}]}'"#,
+        // A policy targeting a future partition must also require admission.
+        r#"ENGINE_ATTRIBUTE = '{"storage_class":{"tier":"IA","names_in":["future"]}}'"#,
+        "STORAGE_CLASS = 'STANDARD'",
+        r#"ENGINE_ATTRIBUTE = '{"storage_class":"STANDARD"}'"#,
+        r#"ENGINE_ATTRIBUTE = '{"storage_class":{"tier":"STANDARD","names_in":["future"]}}'"#,
+    ];
+    let partition = " PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (20))";
+    let denied = |session: &mut Session, sql: &str| {
+        let (_, message) = code(session, sql);
+        assert!(message.contains("enable-storage-class"), "{sql}: {message}");
+    };
+    session.run(&format!("CREATE TABLE existing (id INT){partition}")).unwrap();
+    for option in options {
+        denied(&mut session, &format!("CREATE TABLE denied (id INT) {option}{partition}"));
+        denied(&mut session, &format!("ALTER TABLE existing {option}"));
+    }
+
+    // Reject before other options in the same ALTER statement can take effect.
+    denied(&mut session, "ALTER TABLE existing COMMENT='changed' STORAGE_CLASS='IA'");
+    assert_eq!(
+        rows(&mut session, "SELECT table_comment FROM information_schema.tables WHERE table_schema='test' AND table_name='existing'"),
+        vec![vec![""]]
+    );
+    denied(&mut session, "ALTER TABLE existing ADD COLUMN v INT, STORAGE_CLASS='IA'");
+    assert_eq!(
+        rows(&mut session, "SELECT column_name FROM information_schema.columns WHERE table_schema='test' AND table_name='existing'"),
+        vec![vec!["id"]]
+    );
+
+    set_enable_storage_class(true);
+    for option in options {
+        session.run(&format!("CREATE TABLE admitted (id INT) {option}{partition}")).unwrap();
+        session.run(&format!("ALTER TABLE existing {option}")).unwrap();
+        session.run("DROP TABLE admitted").unwrap();
+    }
+    session.run(&format!("CREATE TABLE ia (id INT) STORAGE_CLASS='IA'{partition}")).unwrap();
+    session.run(&format!("CREATE TABLE scheduled (id INT) {}", options[2])).unwrap();
+    session.run(&format!("CREATE TABLE future (id INT) {}{partition}", options[4])).unwrap();
+    session.run("CREATE TABLE standard (id INT) STORAGE_CLASS='STANDARD'").unwrap();
+    session.run("CREATE TABLE copied LIKE ia").unwrap();
+    session.run("DROP TABLE copied").unwrap();
+    set_enable_storage_class(false);
+    for table in ["ia", "scheduled", "future", "standard"] {
+        denied(&mut session, &format!("CREATE TABLE copied LIKE {table}"));
+        assert!(!rows(&mut session, &format!("SHOW CREATE TABLE {table}")).is_empty());
+    }
+    session.run("INSERT INTO ia VALUES (1)").unwrap();
+    assert_eq!(rows(&mut session, "SELECT * FROM ia"), vec![vec!["1"]]);
+    session.run("ALTER TABLE ia ADD COLUMN v INT DEFAULT 7").unwrap();
+    session.run("ALTER TABLE ia ADD PARTITION (PARTITION p2 VALUES LESS THAN (30))").unwrap();
+    assert_eq!(
+        rows(&mut session, "SELECT tidb_storage_class FROM information_schema.partitions WHERE table_schema='test' AND table_name='ia' AND partition_name='p2'"),
+        vec![vec!["IA"]]
+    );
+    session.run("ALTER TABLE future ADD PARTITION (PARTITION future VALUES LESS THAN (30))").unwrap();
+    assert_eq!(
+        rows(&mut session, "SELECT tidb_storage_class FROM information_schema.partitions WHERE table_schema='test' AND table_name='future' AND partition_name='future'"),
+        vec![vec!["IA"]]
+    );
+    // Returning to STANDARD also requires explicit storage-class admission.
+    denied(&mut session, "ALTER TABLE ia STORAGE_CLASS='STANDARD'");
+    denied(&mut session, r#"ALTER TABLE scheduled ENGINE_ATTRIBUTE = '{"storage_class":"STANDARD"}'"#);
+    session.run("CREATE TABLE plain (id INT)").unwrap();
+    session.run("CREATE TABLE plain_copy LIKE plain").unwrap();
+    set_enable_storage_class(true);
+    session.run("ALTER TABLE ia STORAGE_CLASS='STANDARD'").unwrap();
+    session.run(r#"ALTER TABLE scheduled ENGINE_ATTRIBUTE = '{"storage_class":"STANDARD"}'"#).unwrap();
+    session.run("CREATE TABLE standard_copy LIKE standard").unwrap();
+    assert_eq!(rows(&mut session, "SELECT * FROM ia"), vec![vec!["1", "7"]]);
 }

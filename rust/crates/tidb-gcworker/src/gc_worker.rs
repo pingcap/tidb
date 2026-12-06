@@ -271,6 +271,8 @@ pub(crate) struct GcJobContext {
     pub(crate) uuid: String,
     pub(crate) desc: String,
     pub(crate) keyspace_id: u32,
+    /// Go `GCWorker.disableGC`: snapshot of the disable-gc startup setting.
+    pub(crate) disable_gc: bool,
     pub(crate) deps: GcWorkerDeps,
 }
 
@@ -325,6 +327,7 @@ impl GcWorker {
                 uuid,
                 desc,
                 keyspace_id,
+                disable_gc: tidb_config::config_tree::config::get_global_config().disable_gc,
                 deps,
             }),
             gc_is_running: false,
@@ -759,7 +762,8 @@ impl GcJobContext {
     /// Go `checkPrepare`.
     fn check_prepare(&self) -> GcResult<(bool, u64)> {
         if !self.check_gc_enable()? {
-            logger().warn("gc status is disabled.", &[category()]);
+            let reason = if self.disable_gc { "disable-gc" } else { tidb_vardef::tidb_vars::TIDB_GC_ENABLE };
+            logger().warn("gc status is disabled.", &[category(), str_field("reason", reason)]);
             return Ok((false, 0));
         }
         let now = self.get_oracle_time()?;
@@ -782,6 +786,9 @@ impl GcJobContext {
 
     /// Go `checkGCEnable`.
     pub(crate) fn check_gc_enable(&self) -> GcResult<bool> {
+        if self.disable_gc {
+            return Ok(false);
+        }
         self.load_boolean_with_default(GC_ENABLE_KEY, GC_DEFAULT_ENABLE_VALUE)
     }
 

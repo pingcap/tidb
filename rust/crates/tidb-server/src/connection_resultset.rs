@@ -166,9 +166,6 @@ pub fn write_connection_result_set_to_sink<S: ResultSetSource, W: ResultSetSink>
     // Go `writeChunks` and `writeResultSet`'s flush, before `rs.Close()`
     // finishes the statement and writes its slow log.
     source.add_write_sql_resp_duration(started.elapsed().saturating_sub(pulled));
-    if let Ok(outcome) = &result {
-        source.add_result_chunk_cells(result_chunk_cells(outcome.rows_written, column_count));
-    }
     let finish_result = match &result {
         Err(error) if !error.finish_attempted => source.finish(),
         _ => Ok(()),
@@ -200,9 +197,6 @@ pub fn write_connection_binary_result_set_to_sink<S: ResultSetSource, W: ResultS
     let pulled = timed.pulled();
     let column_count = timed.column_count();
     source.add_write_sql_resp_duration(started.elapsed().saturating_sub(pulled));
-    if let Ok(outcome) = &result {
-        source.add_result_chunk_cells(result_chunk_cells(outcome.rows_written, column_count));
-    }
     let finish_result = match &result {
         Err(error) if !error.finish_attempted => source.finish(),
         _ => Ok(()),
@@ -218,13 +212,6 @@ pub fn write_connection_binary_result_set_to_sink<S: ResultSetSource, W: ResultS
         }),
         (Ok(outcome), Ok(()), Ok(())) => Ok(outcome),
     }
-}
-
-/// Go `writeChunks`: `int64(totalRows) * int64(columnCount)`.
-fn result_chunk_cells(rows: impl TryInto<i64>, columns: usize) -> i64 {
-    rows.try_into()
-        .unwrap_or(i64::MAX)
-        .saturating_mul(i64::try_from(columns).unwrap_or(i64::MAX))
 }
 
 struct BinaryTrackedError {
@@ -635,7 +622,6 @@ mod tests {
         inner: crate::pipeline_session::MaterializedResultSetSource,
         pull_delay: std::time::Duration,
         write_sql_resp: Option<std::time::Duration>,
-        result_chunk_cells: Option<i64>,
     }
 
     impl tidb_session::domain::resultset_source::ResultSetSource for ReportingSource {
@@ -658,16 +644,12 @@ mod tests {
         fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration) {
             assert!(self.write_sql_resp.replace(duration).is_none());
         }
-        fn add_result_chunk_cells(&mut self, cells: i64) {
-            assert!(self.result_chunk_cells.replace(cells).is_none());
-        }
     }
 
     /// Go `writeChunks`: `WriteSQLRespDuration` is the writer's own time
-    /// (column info, rows, the terminal packet), not `rs.Next`'s, and
-    /// `AddResultChunkCells` gets the written rows times the columns.
+    /// (column info, rows, the terminal packet), not `rs.Next`'s.
     #[test]
-    fn writer_reports_write_time_without_pulls_and_result_cells() {
+    fn writer_reports_write_time_without_pulls() {
         let columns = crate::pipeline_session::select_fields(&[
             (
                 "a".to_owned(),
@@ -686,7 +668,6 @@ mod tests {
             inner: crate::pipeline_session::MaterializedResultSetSource::new(columns, rows),
             pull_delay,
             write_sql_resp: None,
-            result_chunk_cells: None,
         };
         let started = std::time::Instant::now();
         let response = super::write_connection_result_set(
@@ -697,7 +678,6 @@ mod tests {
         .unwrap();
         let total = started.elapsed();
         assert_eq!(response.outcome.rows_written, 3);
-        assert_eq!(source.result_chunk_cells, Some(6));
         let write = source.write_sql_resp.expect("the writer reported its time");
         // Two pulls of 3 rows in batches of 2, plus the empty pull, slept.
         assert!(write > std::time::Duration::ZERO, "{write:?}");

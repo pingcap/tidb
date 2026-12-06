@@ -764,10 +764,6 @@ pub fn insert_plan(
         registry: &registry,
         session_ctx: None,
     };
-    crate::optimize::record_plan_builder_metric(ctx);
-    if insert.source.is_some() {
-        crate::optimize::record_plan_builder_metric(ctx);
-    }
     if insert.source.is_some() {
         ctx.phase_durations().reset_rewrite_phase_info();
     }

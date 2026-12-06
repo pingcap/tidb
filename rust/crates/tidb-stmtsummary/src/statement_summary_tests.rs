@@ -214,7 +214,6 @@ pub(crate) fn generate_any_exec_info() -> StmtExecInfo {
             2.5,
             Duration::from_millis(2),
         ))),
-        total_ru_v2: 23456.0,
         cpu_usages: CpuUsages {
             tidb_cpu_time: 20,
             tikv_cpu_time: 100,
@@ -454,8 +453,6 @@ fn test_add_statement() {
                 max_wru: ru1.write_ru(),
                 sum_ru_wait_duration: ru1.ru_wait_duration(),
                 max_ru_wait_duration: ru1.ru_wait_duration(),
-                sum_ru_v2: info1.total_ru_v2,
-                max_ru_v2: info1.total_ru_v2,
             },
             resource_group_name: info1.resource_group_name.clone(),
             network: StmtNetworkTrafficSummary {
@@ -574,7 +571,6 @@ fn test_add_statement() {
             45.6,
             Duration::from_secs(2),
         ))),
-        total_ru_v2: 34567.0,
         tikv_exec_details: Some(ExecDetailsSnapshot {
             traffic: TrafficDetailsSnapshot {
                 sent_kv_total: 100,
@@ -677,8 +673,6 @@ fn test_add_statement() {
         s.ru.max_wru = ru2.write_ru();
         s.ru.sum_ru_wait_duration += ru2.ru_wait_duration();
         s.ru.max_ru_wait_duration = ru2.ru_wait_duration();
-        s.ru.sum_ru_v2 += info2.total_ru_v2;
-        s.ru.max_ru_v2 = info2.total_ru_v2;
         s.network.add(info2.tikv_exec_details.as_ref());
         s.storage_kv = info2.stmt_ctx.is_tikv.load(Ordering::SeqCst);
         s.storage_mpp = info2.stmt_ctx.is_tiflash.load(Ordering::SeqCst);
@@ -760,7 +754,6 @@ fn test_add_statement() {
             0.34,
             Duration::from_micros(5),
         ))),
-        total_ru_v2: 123.0,
         tikv_exec_details: Some(ExecDetailsSnapshot {
             traffic: TrafficDetailsSnapshot {
                 sent_kv_total: 1,
@@ -821,7 +814,6 @@ fn test_add_statement() {
         s.ru.sum_rru += ru3.read_ru();
         s.ru.sum_wru += ru3.write_ru();
         s.ru.sum_ru_wait_duration += ru3.ru_wait_duration();
-        s.ru.sum_ru_v2 += info3.total_ru_v2;
         s.network.add(info3.tikv_exec_details.as_ref());
         s.storage_kv = info3.stmt_ctx.is_tikv.load(Ordering::SeqCst);
         s.storage_mpp = info3.stmt_ctx.is_tiflash.load(Ordering::SeqCst);

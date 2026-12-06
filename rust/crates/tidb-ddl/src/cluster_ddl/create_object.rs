@@ -521,6 +521,9 @@ fn build_create_table_like_info(
         &[],
     )
     .map_err(DdlPlanError::Admission)?;
+    // Go `checkStorageClassAdmission` on the built metadata covers LIKE.
+    tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))
+        .map_err(|error| DdlPlanError::Admission(tidb_ddl_build::table_info_build::DdlAdmissionError::from_mysql_error(error)))?;
     if let Some(existing) = find_table(&catalog, &database.read(), table) {
         let existing = existing.read();
         if if_not_exists {
@@ -610,6 +613,8 @@ pub fn build_session_temporary_table_info(
         &create.columns,
     )
     .map_err(DdlPlanError::Admission)?;
+    tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))
+        .map_err(|error| DdlPlanError::Admission(tidb_ddl_build::table_info_build::DdlAdmissionError::from_mysql_error(error)))?;
     // Go hands `e.store` over; `isTableTiFlashSupported` refuses a temporary
     // table before the store is read.
     check_table_info_valid_extra(&|| Ok(0), database.name.original(), &mut info, warnings)?;

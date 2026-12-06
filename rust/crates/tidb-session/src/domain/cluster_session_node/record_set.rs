@@ -283,9 +283,6 @@ impl ResultSetSource for ClusterRecordSet<'_> {
     fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration) {
         self.owner.session.add_write_sql_resp_duration(duration);
     }
-    fn add_result_chunk_cells(&mut self, cells: i64) {
-        self.owner.session.add_result_chunk_cells(cells);
-    }
 
     /// Go `execStmtResult.TryDetach` over `recordSet.TryDetach`.
     ///

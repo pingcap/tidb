@@ -652,6 +652,78 @@ fn mock_delete_range_history_jobs() -> [tidb_failpoint::Guard; 2] {
     ]
 }
 
+impl Suite {
+    /// Go `newTestGCWorker(t, s.store, s.pdClient)`.
+    fn new_test_gc_worker(&self) -> GcWorker {
+        GcWorker::new(GcWorkerDeps {
+            store: self.tikv.clone(),
+            pd: self.tikv.clone(),
+            kv: self.kv.clone(),
+            sessions: self.sessions.clone(),
+            rules: self.rules.clone(),
+            gcv2: None,
+        })
+        .unwrap()
+    }
+}
+
+/// Restores the global config when dropped (Go `t.Cleanup(config.RestoreFunc())`).
+struct RestoreConfig(Box<dyn Fn()>);
+
+impl Drop for RestoreConfig {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+fn restore_config() -> RestoreConfig {
+    RestoreConfig(Box::new(tidb_config::config_tree::config::restore_func()))
+}
+
+fn set_disable_gc(disable_gc: bool) {
+    tidb_config::config_tree::config::update_global(|conf| conf.disable_gc = disable_gc);
+}
+
+// Go TestCheckGCEnableWithDisableGC (3a30ff20633). The SQL setting is the
+// `tikv_gc_enable` row `SET GLOBAL tidb_gc_enable` writes.
+#[test]
+fn test_check_gc_enable_with_disable_gc() {
+    let _restore = restore_config();
+    set_disable_gc(true);
+    let s = create_gc_worker_suite();
+    for (name, disable_gc, sql_enable, want) in [
+        ("config overrides SQL on", true, BOOLEAN_TRUE, false),
+        ("config with SQL off", true, BOOLEAN_FALSE, false),
+        ("SQL on without config override", false, BOOLEAN_TRUE, true),
+        ("SQL off without config override", false, BOOLEAN_FALSE, false),
+    ] {
+        set_disable_gc(disable_gc);
+        let worker = s.new_test_gc_worker();
+        // A live worker retains the configuration it started with.
+        set_disable_gc(!disable_gc);
+        s.job().save_value_to_sys_table(GC_ENABLE_KEY, sql_enable).unwrap();
+        assert_eq!(worker.job.check_gc_enable().unwrap(), want, "{name}");
+        assert_eq!(s.job().load_value_from_sys_table(GC_ENABLE_KEY).unwrap(), sql_enable, "{name}");
+    }
+}
+
+// Go TestDisableGCDoesNotInitializeEnable (3a30ff20633).
+#[test]
+fn test_disable_gc_does_not_initialize_enable() {
+    let _restore = restore_config();
+    set_disable_gc(true);
+    let s = create_gc_worker_suite();
+    s.sessions.state.lock().unwrap().tidb.remove(GC_ENABLE_KEY);
+
+    assert!(!s.job().check_gc_enable().unwrap());
+    assert_eq!(s.job().load_value_from_sys_table(GC_ENABLE_KEY).unwrap(), "");
+
+    set_disable_gc(false);
+    let worker = s.new_test_gc_worker();
+    assert!(worker.job.check_gc_enable().unwrap());
+    assert_eq!(s.job().load_value_from_sys_table(GC_ENABLE_KEY).unwrap(), BOOLEAN_TRUE);
+}
+
 #[test]
 fn test_get_oracle_time() {
     let s = create_gc_worker_suite();

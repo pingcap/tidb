@@ -330,24 +330,21 @@ pub(crate) fn register_ru_runtime_stats(statement_context: &crate::StmtContext, 
         return;
     };
     let ru_details = statement_context.ru_details();
-    let metrics = statement_context.ruv2_metrics();
-    if let Some(metrics) = metrics {
+    // Go `execdetails.SyncRUV2MetricsFromContext(ctx)`.
+    if let Some(metrics) = statement_context.ruv2_metrics() {
         tidb_execdetails::ruv2_metrics::sync_ruv_2_metrics_from_ru_details(
             Some(metrics.as_ref()),
             ru_details.as_deref(),
         );
     }
-    if ru_details.is_some() || metrics.is_some() {
-        source.register_stats(
-            plan_id,
-            Box::new(tidb_execdetails::ruv2_metrics::RuRuntimeStats {
-                ru_details: ru_details.as_ref().map(|details| details.cloned()),
-                metrics: metrics.map(|metrics| (**metrics).clone()),
-                weights: tidb_variable::slow_log::ruv2_weights(),
-                // Go `do.GetRUVersion()`.
-                ru_version: tidb_topsql_stmtstats::bound_ru_version(),
-            }),
-        );
+    // Go `do.GetRUVersion()`: RU v2 statements show no RU v1 details.
+    if let Some(ru_details) = ru_details {
+        if tidb_topsql_stmtstats::bound_ru_version() != tidb_pd_client::rm_client::RuVersion::V2 {
+            source.register_stats(
+                plan_id,
+                Box::new(tidb_execdetails::runtime_stats::RuRuntimeStats { ru_details: Some(ru_details.cloned()) }),
+            );
+        }
     }
 }
 
@@ -746,8 +743,6 @@ pub fn explain_select_stmt(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<SelectMeta, DriverError> {
-    // Go `PlanBuilder.Build` for the EXPLAIN itself (`buildExplain`).
-    crate::driver::record_plan_builder_metric(ctx);
     render_physical_query(
         &tidb_ast::QueryStmt::Select(Box::new(select.clone())),
         catalog,
@@ -786,8 +781,6 @@ pub fn explain_set_opr_stmt(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<SelectMeta, DriverError> {
-    // Go `PlanBuilder.Build` for the EXPLAIN itself (`buildExplain`).
-    crate::driver::record_plan_builder_metric(ctx);
     render_physical_query(
         &tidb_ast::QueryStmt::SetOpr(Box::new(set_opr.clone())),
         catalog,
@@ -813,8 +806,6 @@ pub fn explain_analyze_select_stmt(
 ) -> Result<SelectMeta, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    // Go `PlanBuilder.Build` for the EXPLAIN itself (`buildExplain`).
-    crate::driver::record_plan_builder_metric(ctx);
     render_physical_query(
         &tidb_ast::QueryStmt::Select(Box::new(select.clone())),
         catalog,
@@ -835,8 +826,6 @@ pub fn explain_analyze_set_opr_stmt(
 ) -> Result<SelectMeta, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    // Go `PlanBuilder.Build` for the EXPLAIN itself (`buildExplain`).
-    crate::driver::record_plan_builder_metric(ctx);
     render_physical_query(
         &tidb_ast::QueryStmt::SetOpr(Box::new(set_opr.clone())),
         catalog,
@@ -860,8 +849,6 @@ pub fn explain_insert_stmt(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<SelectMeta, DriverError> {
-    // Go `PlanBuilder.Build` for the EXPLAIN itself (`buildExplain`).
-    crate::driver::record_plan_builder_metric(ctx);
     // Go `buildInsert` resolves the target columns and checks a VALUES list's
     // width before it builds an INSERT ... SELECT's source.
     crate::driver::validate_insert_for_explain(insert, catalog, current_db, ctx, None)?;
@@ -937,8 +924,6 @@ pub fn explain_analyze_insert_stmt(
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    // Go `PlanBuilder.Build` for the EXPLAIN itself (`buildExplain`).
-    crate::driver::record_plan_builder_metric(ctx);
     let (mut physical, planned) =
         crate::driver::build_insert_plan(insert, catalog, current_db, ctx, false)?;
     let scalar_subqueries = planned.scalar_subqueries.clone();
@@ -973,8 +958,6 @@ pub fn explain_update_stmt(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<SelectMeta, DriverError> {
-    // Go `PlanBuilder.Build` for the EXPLAIN itself (`buildExplain`).
-    crate::driver::record_plan_builder_metric(ctx);
     if let Some((physical, scalar_subqueries)) = crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Update(update),
         catalog,
         current_db,
@@ -1006,8 +989,6 @@ pub fn explain_delete_stmt(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<SelectMeta, DriverError> {
-    // Go `PlanBuilder.Build` for the EXPLAIN itself (`buildExplain`).
-    crate::driver::record_plan_builder_metric(ctx);
     if let Some((physical, scalar_subqueries)) = crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Delete(delete),
         catalog,
         current_db,
@@ -1047,8 +1028,6 @@ pub fn explain_analyze_update_stmt(
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    // Go `PlanBuilder.Build` for the EXPLAIN itself (`buildExplain`).
-    crate::driver::record_plan_builder_metric(ctx);
     let (mut physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Update(update),
         catalog,
         current_db,
@@ -1098,8 +1077,6 @@ pub fn explain_analyze_delete_stmt(
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    // Go `PlanBuilder.Build` for the EXPLAIN itself (`buildExplain`).
-    crate::driver::record_plan_builder_metric(ctx);
     let (mut physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Delete(delete),
         catalog,
         current_db,

@@ -107,7 +107,6 @@ fn add_statement_summary(digest: &str, normalized_sql: &str) {
         keyspace_id: 0,
         resource_group_name: "default".to_owned(),
         ru_detail: None,
-        total_ru_v2: 0.0,
         cpu_usages: tidb_ppcpuusage::CpuUsages::default(),
         plan_cache_unqualified: String::new(),
         lazy_info: Arc::new(LazyInfo),

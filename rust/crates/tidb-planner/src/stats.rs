@@ -348,14 +348,6 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                         }
                     }
                     let paths = op.possible_paths().unwrap_or_default();
-                    // Go `deriveStats4DataSource`: the access paths left
-                    // after the heuristics and the index merges, counted for
-                    // RU v2.
-                    if let Some(metrics) =
-                        env.rule_context.and_then(|context| context.ruv2_metrics.as_ref())
-                    {
-                        metrics.add_plan_derive_stats_paths(paths.len() as i64);
-                    }
                     let (min_selectivity, index_force) = get_general_attributes_from_paths(
                         &paths,
                         op.table_stats.as_ref().map_or(0.0, StatsInfo::row_count),

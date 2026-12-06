@@ -1002,8 +1002,6 @@ fn run_insert_rows(
     let mem_tracker = insert_mem_tracker(dml, ctx);
     // Go `e.rowCount`: the rows of the batches already executed.
     let mut row_base = 0usize;
-    // Go `InsertValues.ruv2RecordedRowsColMultiply`.
-    let mut ruv2_recorded_rows_col_multiply = 0i64;
     let mut records = 0u64;
     // Go `StatementContext.CopiedRows`/`UpdatedRows`/`TouchedRows`, which the
     // `Records: ...` message reads.
@@ -2019,21 +2017,6 @@ fn run_insert_rows(
             .map_err(DriverError::from)?;
         records += row_count as u64;
         row_base += new_rows.len();
-        // Go `recordRowsColMultiply2RUV2Metrics` after each `base.exec`: an
-        // INSERT or REPLACE (not LOAD DATA) adds the new rows times its
-        // insert columns.
-        if load_restrictive.is_none() {
-            let current = i64::try_from(row_base)
-                .unwrap_or(i64::MAX)
-                .saturating_mul(target_offsets.len() as i64);
-            let delta = current - ruv2_recorded_rows_col_multiply;
-            if delta > 0 {
-                if let Some(metrics) = ctx.ruv2_metrics() {
-                    metrics.add_executor_l_5_insert_rows(delta);
-                }
-                ruv2_recorded_rows_col_multiply = current;
-            }
-        }
         if source.is_none() {
             break;
         }
@@ -3166,8 +3149,6 @@ fn run_update_with_physical(
     // warning, and the source's `SelectLockExec` locks after the last chunk's
     // writes. Assignments that read the catalog (a correlated subquery)
     // instead see the whole statement snapshot first.
-    // Go `updateRows`' `rowsColMultiply`.
-    let mut rows_col_multiply = 0i64;
     if writes_stored_columns {
         let mut row_index = 0usize;
         stream_physical_write_rows(
@@ -3179,16 +3160,6 @@ fn run_update_with_physical(
             dml,
             None,
             |catalog, row, physical_field_types| {
-                // Go `rowsColMultiplyForPreparedRow`: the table's columns,
-                // unless this statement already changed the row.
-                let already_changed = kv_handle(&row.id)
-                    .ok()
-                    .and_then(|handle| updated_row_keys.get(&handle).copied())
-                    .unwrap_or(false);
-                if !already_changed {
-                    rows_col_multiply =
-                        add_rows_col_multiply(rows_col_multiply, row.stored.len() as i64);
-                }
                 let handle = extra_handle_value(&row.id);
                 let mut new_row = UpdateRowEvaluator {
                     field_types: &field_types,
@@ -3224,7 +3195,6 @@ fn run_update_with_physical(
             },
         )?;
         drop(records);
-        record_dml_rows_col_multiply(ctx, rows_col_multiply);
         return Ok(UpdateWritten {
             matched,
             fk: fk.into_inner(),
@@ -3640,26 +3610,6 @@ fn run_delete_with_physical(
         tidb_table::tables::mview_log::MLogSourceStmt::Delete,
     )?;
     let mut records = DeleteRecords::new(&fk).with_mlogs(&mlogs);
-    // Go's `columnCount` of each deleted row: the child row's cells but the
-    // partition id (`ExtraPhysTblID`), less the `_tidb_rowid` handle.
-    let row_cells = {
-        let schema = physical
-            .schema()
-            .ok_or_else(|| DriverError::unsupported("DELETE child has no schema"))?;
-        let cells = schema
-            .columns
-            .iter()
-            .filter(|column| column.id != tidb_model::column::EXTRA_PHYS_TBL_ID)
-            .count() as i64;
-        let has_extra_handle = match catalog.get_in(&database, &name) {
-            Some(TableEntry::Kv(table)) => {
-                table.pk_handle_offset().is_none() && table.common_handle_offsets().is_empty()
-            }
-            _ => false,
-        };
-        cells - i64::from(has_extra_handle)
-    };
-    let mut rows_col_multiply = 0i64;
     stream_physical_write_rows(
         physical,
         catalog,
@@ -3681,12 +3631,10 @@ fn run_delete_with_physical(
             )? {
                 ctx.add_affected_rows(1);
             }
-            rows_col_multiply = add_rows_col_multiply(rows_col_multiply, row_cells);
             Ok(())
         },
     )?;
     drop(records);
-    record_dml_rows_col_multiply(ctx, rows_col_multiply);
     Ok((ctx.affected_rows(), fk.into_inner()))
 }
 
@@ -3911,26 +3859,6 @@ fn stream_physical_write_rows(
         },
     )?;
     Ok(shape.field_types)
-}
-
-/// Go `recordDMLRowsColMultiply2Metrics(sessVars, rowsColMultiply, 1)`: a
-/// DML statement's rows times their columns, RU v2's
-/// `executor_l5_insert_rows`.
-pub(super) fn record_dml_rows_col_multiply(ctx: &crate::StmtContext, rows_col_multiply: i64) {
-    if rows_col_multiply <= 0 {
-        return;
-    }
-    if let Some(metrics) = ctx.ruv2_metrics() {
-        metrics.add_executor_l_5_insert_rows(rows_col_multiply);
-    }
-}
-
-/// Go `addDeleteRowsColMultiply`.
-pub(super) fn add_rows_col_multiply(total: i64, delta: i64) -> i64 {
-    if delta <= 0 {
-        return total;
-    }
-    total.saturating_add(delta)
 }
 
 /// A one-row chunk holding `row`, so an expression can be evaluated over it.

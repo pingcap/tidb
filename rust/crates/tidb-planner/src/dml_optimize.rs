@@ -568,8 +568,6 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                 Some(fast)
             } else {
                 optimize_warmup();
-                // Go `optimize` past `TryFastPlan`: `PlanBuilder.Build`.
-                crate::optimize::record_plan_builder_metric(ctx);
                 // Go `buildDelete` prunes the read to what removing a record
                 // needs (the planner's `pruneAndBuildColPositionInfoForDelete`);
                 // a point plan above keeps every column. Foreign keys other

@@ -357,10 +357,6 @@ impl<S: RecordSetSession> SessionRecordSet<'_, S> {
     pub fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration) {
         self.session.add_write_sql_resp_duration(duration);
     }
-    /// See `RecordSetSession::add_result_chunk_cells`.
-    pub fn add_result_chunk_cells(&mut self, cells: i64) {
-        self.session.add_result_chunk_cells(cells);
-    }
     /// Publishes completion once.
     pub fn close(&mut self) -> Result<(), DriverError> {
         self.state.close(self.session)
@@ -392,8 +388,6 @@ pub trait RecordSetSession: crate::stmt_ctx_build::ResetContextOfStmt {
     fn set_found_rows(&mut self, rows: u64);
     /// Go `StmtCtx`'s write-response phase duration.
     fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration);
-    /// The cells the result writer sent, for the statement's observation.
-    fn add_result_chunk_cells(&mut self, cells: i64);
     /// Go `ExecStmt.finishExecutor`'s run observation.
     fn observe_execute_duration(seconds: f64, internal: bool);
 }

@@ -107,7 +107,6 @@ pub(crate) fn test_context(allocator: &PlanIdAllocator) -> RuleContext<'_> {
         advanced_join_hint: true,
         hint_warning_sink: None,
         used_stats_recorder: None,
-        ruv2_metrics: None,
         derive_stats_sink: None,
         mpp_enforced: false,
         cte_optimizer: None,

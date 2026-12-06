@@ -428,6 +428,7 @@ pub trait DdlExec {
                 self.begin_routed_statement_warnings();
                 self.drain_context_warnings(&context);
                 let resolved = resolved.map_err(|e| SqlQueryError::from(e.to_mysql_error()))?;
+                tidb_ddl::cluster_ddl::check_table_option_alter_admission(&resolved).map_err(SqlQueryError::from)?;
                 let parts = tidb_ddl::cluster_ddl::split_table_option_alter(&resolved)
                     .unwrap_or_else(|| vec![resolved]);
                 for part in parts {

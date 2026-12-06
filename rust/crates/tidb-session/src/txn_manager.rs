@@ -947,7 +947,6 @@ impl TxnManager {
         &mut self,
         session: &mut Session,
         hooks: &dyn CommitHooks,
-        read_ts: Option<u64>,
     ) -> Result<(), SqlQueryError> {
         if self.explicit().is_some() || session.in_transaction() {
             return Ok(());
@@ -955,17 +954,6 @@ impl TxnManager {
         let transaction = self.take_implicit();
         // Go's autocommit `CommitTxn`, which a failed commit has run too.
         session.set_txn_isolation_level_one_shot_state_for_next_txn();
-        // Go `doCommitWithRetry` -> `recordOnTransactionExecution`: a
-        // transaction the statement activated (Go `txn.Valid()`) counts once,
-        // committed or not.
-        let activated = transaction
-            .as_ref()
-            .is_some_and(|transaction| transaction.start_ts_if_active().is_some());
-        if read_ts.is_some() || activated {
-            if let Some(metrics) = session.session_ruv2_metrics() {
-                metrics.add_txn_cnt(1);
-            }
-        }
         let write_details = self.buffer_write_details();
         self.autocommit_txn_bytes = self.buffer.staged_bytes();
         // Go `autoCommitAfterStmt` -> `LazyTxn.Commit`: the transaction is
@@ -1141,10 +1129,6 @@ impl TxnManager {
             tidb_metrics::session::STATEMENT_PER_TRANSACTION
                 .with_label_values(&[txn_mode, num_label, "general"])
                 .observe(txn_statement_count);
-            // Go `recordOnTransactionExecution` / `recordAbortTxnDuration`.
-            if let Some(metrics) = session.session_ruv2_metrics() {
-                metrics.add_txn_cnt(1);
-            }
         }
         match commit_result {
             Ok(committed) => match Self::record_commit_ts(session, committed) {
@@ -1210,10 +1194,6 @@ impl TxnManager {
                     tidb_metrics::session::STATEMENT_PER_TRANSACTION
                         .with_label_values(&[txn_mode, "error", "general"])
                         .observe(txn_statement_count);
-                    // Go `recordOnTransactionExecution` / `recordAbortTxnDuration`.
-                    if let Some(metrics) = session.session_ruv2_metrics() {
-                        metrics.add_txn_cnt(1);
-                    }
                 }
                 result.map_err(SqlQueryError::unknown)
             }

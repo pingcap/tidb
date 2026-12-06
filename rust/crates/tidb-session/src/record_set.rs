@@ -88,9 +88,6 @@ impl tidb_executor::record_set::RecordSetSession for Session {
         Session::add_write_sql_resp_duration(self, duration);
     }
 
-    fn add_result_chunk_cells(&mut self, cells: i64) {
-        Session::add_result_chunk_cells(self, cells);
-    }
 
     fn observe_execute_duration(seconds: f64, internal: bool) {
         tidb_metrics::session::observe_execute_duration(seconds, internal);

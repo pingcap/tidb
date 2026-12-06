@@ -412,12 +412,6 @@ fn slow_log_reports_planning_phases_and_used_stats() {
         ),
         "{entry}"
     );
-    // Go `Session.Parse` counts the statement's parse into its RU v2.
-    assert!(
-        field(&entry, "Request_unit_v2_detail").is_some()
-            && entry.contains("session_parser_total:1"),
-        "{entry}"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

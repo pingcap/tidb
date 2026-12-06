@@ -744,7 +744,7 @@ impl StatementLifecycle<'_> {
             finished
                 .and_then(|()| self.commit_if_session_left_transaction())
                 .and_then(|()| {
-                    self.flush_if_autocommit(statement.read_ts.get())
+                    self.flush_if_autocommit()
                 })
         } else {
             self.txn.buffer().restore(statement.savepoint);
@@ -793,8 +793,8 @@ impl StatementLifecycle<'_> {
 
     /// Commits the implicit transaction when the session is not inside
     /// `BEGIN`; see [`TxnManager::flush_if_autocommit`].
-    pub fn flush_if_autocommit(&mut self, read_ts: Option<u64>) -> Result<(), SqlQueryError> {
-        self.txn.flush_if_autocommit(self.session, self.hooks.as_ref(), read_ts)
+    pub fn flush_if_autocommit(&mut self) -> Result<(), SqlQueryError> {
+        self.txn.flush_if_autocommit(self.session, self.hooks.as_ref())
     }
 
     /// Ends the explicit transaction by publishing its buffer at its own start
@@ -1124,7 +1124,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
             .map(|error| SqlQueryError::from(tidb_terror::MysqlError::from_terror(&error)))
     }
 
-    fn finish_stmt(&mut self, read_ts: &Self::ReadTs) -> Result<(), SqlQueryError> {
+    fn finish_stmt(&mut self) -> Result<(), SqlQueryError> {
         if let Some(error) = finish_stmt_error(self.session) {
             return Err(error);
         }
@@ -1138,7 +1138,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
                     tidb_tracing::begin_thread_region_scope("session.doCommitWithRetry"),
                 )
             });
-            self.flush_if_autocommit(read_ts.get())
+            self.flush_if_autocommit()
         })
     }
 

@@ -1029,8 +1029,6 @@ pub struct Session {
     /// Go `StmtCtx.PlanCacheUnqualified()`: why the running statement's
     /// plan cache was refused, the first reason recorded.
     statement_plan_cache_unqualified: Arc<Mutex<String>>,
-    /// Go `SessionVars.RUV2PendingSessionParserTotal`.
-    ruv2_pending_session_parser_total: i64,
     /// Go `SessionVars.RUV2Metrics` once its statement ended: the last
     /// statement's metrics stay readable until the next one starts.
     last_ruv2_metrics: Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
@@ -1290,7 +1288,6 @@ impl Session {
             sql_cpu_usages: Arc::default(),
             cursor_tracker: tidb_session_cursor::CursorTracker::new(),
             statement_plan_cache_unqualified: Arc::default(),
-            ruv2_pending_session_parser_total: 0,
             last_ruv2_metrics: None,
             binary_prepared_execution: false,
             in_execute: false,

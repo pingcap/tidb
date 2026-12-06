@@ -120,19 +120,18 @@ pub trait RuntimeStats: Any + Send {
     fn as_any(&self) -> &dyn Any;
 }
 
-/// Go `RURuntimeStats`'s `RuntimeStats` methods; the type and its formatting
-/// live with the RU v2 metrics in [`crate::ruv2_metrics`].
-impl RuntimeStats for crate::ruv2_metrics::RuRuntimeStats {
+/// Go `RURuntimeStats`'s `RuntimeStats` methods.
+impl RuntimeStats for crate::runtime_stats::RuRuntimeStats {
     fn string(&self) -> String {
-        crate::ruv2_metrics::RuRuntimeStats::string(self)
+        crate::runtime_stats::RuRuntimeStats::string(self)
     }
 
     fn merge(&mut self, other: &dyn RuntimeStats) {
         if let Some(tmp) = other
             .as_any()
-            .downcast_ref::<crate::ruv2_metrics::RuRuntimeStats>()
+            .downcast_ref::<crate::runtime_stats::RuRuntimeStats>()
         {
-            crate::ruv2_metrics::RuRuntimeStats::merge(self, tmp);
+            crate::runtime_stats::RuRuntimeStats::merge(self, tmp);
         }
     }
 

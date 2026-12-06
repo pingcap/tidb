@@ -5360,10 +5360,12 @@ dependencies = [
  "tidb-config-configtypes",
  "tidb-config-deploymode",
  "tidb-config-kerneltype",
+ "tidb-go-strconv",
  "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-naming",
+ "tidb-resourcegroup-ruv2",
  "tidb-tikvutil",
  "toml",
 ]
@@ -6866,7 +6868,6 @@ dependencies = [
 name = "tidb-execdetails"
 version = "0.0.0"
 dependencies = [
- "prometheus 0.14.0",
  "prost 0.14.4",
  "tidb-config",
  "tidb-goruntime",
@@ -6874,7 +6875,6 @@ dependencies = [
  "tidb-kv",
  "tidb-log",
  "tidb-model",
- "tidb-pd-client",
  "tidb-proto",
  "tikv-client",
 ]
@@ -7806,6 +7806,7 @@ dependencies = [
  "tidb-terror",
  "tidb-unistore",
  "tidb-unistore-tikv",
+ "tidb-vardef",
  "tidb-variable",
  "tikv-client",
  "tokio",
@@ -9923,6 +9924,15 @@ dependencies = [
  "tidb-terror",
  "tidb-ttl",
  "tikv-client",
+]
+
+[[package]]
+name = "tidb-resourcegroup-ruv2"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "tidb-goruntime",
+ "tidb-jemalloc",
 ]
 
 [[package]]

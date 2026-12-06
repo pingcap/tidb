@@ -1005,7 +1005,6 @@ pub fn optimize_query_stmt(
     // Go `optimize` -> `buildLogicalPlan` -> `PlanBuilder.Build`, past
     // `TryFastPlan`: the statement's one build, whose visit infos
     // `CheckPrivilege` reads before the optimizer runs.
-    record_plan_builder_metric(ctx);
     let (_, physical) = optimize_query(parts, query, BuildVisits::Check, QueryBuild::Statement)
         .map_err(planner_error_to_driver)?;
     // Go `buildSelectInto` optimizes the target query (whose own
@@ -1019,13 +1018,6 @@ pub fn optimize_query_stmt(
         )?;
     }
     Ok(physical)
-}
-
-/// Go `PlanBuilder.Build`'s `planBuilderCnt` (RU v2's plan count).
-pub fn record_plan_builder_metric(ctx: &StmtContext) {
-    if let Some(metrics) = ctx.ruv2_metrics() {
-        metrics.add_plan_cnt(1);
-    }
 }
 
 /// The statement layer's error for a planner failure.

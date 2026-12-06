@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! The bounded sub-section structs of Go `pkg/config/config.go`'s `Config`:
-//! the RU-v2 weights, tracing, proxy-protocol, pessimistic-txn, plugin,
+//! the RU v2 report mode and weights, tracing, proxy-protocol, pessimistic-txn, plugin,
 //! top-sql, isolation-read, experimental, standby, and starter sections,
 //! with their `Default*` values.
 
@@ -22,68 +22,36 @@ use serde::{Deserialize, Serialize};
 use super::marshal::AtomicBool;
 use tidb_config_configtypes::ByteSize;
 
-/// RU v2 weight calculation config (Go `RUV2Config`).
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+/// Go `RUReportModeResult`: statement RU v2 metrics report total, SQL-type
+/// and per-engine RU consumption.
+pub const RU_REPORT_MODE_RESULT: &str = "result";
+/// Go `RUReportModeFull`: statement RU v2 metrics also report raw units and
+/// calculation outcomes.
+pub const RU_REPORT_MODE_FULL: &str = "full";
+
+/// Go `RUV2Config`: legacy, statement, and DDL RU v2 weights and reporting.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuV2Config {
-    /// Scale factor from RU v2 floats to scaled integer values.
-    #[serde(rename = "ru-scale")]
-    pub ru_scale: f64,
-    /// Weight for cells materialized into result chunks.
-    #[serde(rename = "result-chunk-cells")]
-    pub result_chunk_cells: f64,
-    /// Weight for fast-path cell-scaling executors.
-    #[serde(rename = "executor-l1")]
-    pub executor_l1: f64,
-    /// Weight for general executors.
-    #[serde(rename = "executor-l2")]
-    pub executor_l2: f64,
-    /// Weight for heavier operators (Sort, StreamAgg).
-    #[serde(rename = "executor-l3")]
-    pub executor_l3: f64,
-    /// Weight for insert rows × inserted column count.
-    #[serde(rename = "executor-l5-insert-rows")]
-    pub executor_l5_insert_rows: f64,
-    /// Plan count weight.
-    #[serde(rename = "plan-cnt")]
-    pub plan_cnt: f64,
-    /// Plan derive-stats paths weight.
-    #[serde(rename = "plan-derive-stats-paths")]
-    pub plan_derive_stats_paths: f64,
-    /// Resource-manager read-count weight.
-    #[serde(rename = "resource-manager-read-cnt")]
-    pub resource_manager_read_cnt: f64,
-    /// Resource-manager write-count weight.
-    #[serde(rename = "resource-manager-write-cnt")]
-    pub resource_manager_write_cnt: f64,
-    /// Write-keys weight.
-    #[serde(rename = "write-keys")]
-    pub write_keys: f64,
-    /// Session parser total weight.
-    #[serde(rename = "session-parser-total")]
-    pub session_parser_total: f64,
-    /// Transaction-count weight.
-    #[serde(rename = "txn-cnt")]
-    pub txn_cnt: f64,
+    /// Go `ReportMode`: [`RU_REPORT_MODE_RESULT`] or [`RU_REPORT_MODE_FULL`].
+    #[serde(rename = "report-mode")]
+    pub report_mode: String,
+    /// Go's embedded `ruv2.StmtWeights` (`stmt-weights`): convert RU v2 raw
+    /// work units to RU; finite and non-negative, zero disables a charge.
+    #[serde(rename = "stmt-weights")]
+    pub stmt_weights: tidb_resourcegroup_ruv2::StmtWeights,
+    /// Go `DDLWeights` (`ddl-weights`): convert DDL RU v2 byte units to RU.
+    #[serde(rename = "ddl-weights")]
+    pub ddl_weights: tidb_resourcegroup_ruv2::DdlWeights,
 }
 
 impl Default for RuV2Config {
-    // Go `DefaultRUV2Config`.
+    /// Go `DefaultRUV2Config`.
     fn default() -> Self {
         RuV2Config {
-            ru_scale: 2.01,
-            result_chunk_cells: 0.00010000,
-            executor_l1: 0.00013278,
-            executor_l2: 0.00000383,
-            executor_l3: 0.00141739,
-            executor_l5_insert_rows: 0.00472572,
-            plan_cnt: 0.15392217,
-            plan_derive_stats_paths: 0.24968182,
-            resource_manager_read_cnt: 0.02072003,
-            resource_manager_write_cnt: 0.07179779,
-            write_keys: 0.330760861554226,
-            session_parser_total: 0.19230499,
-            txn_cnt: 0.03013709,
+            report_mode: RU_REPORT_MODE_RESULT.to_owned(),
+            stmt_weights: tidb_resourcegroup_ruv2::default_weights(),
+            ddl_weights: tidb_resourcegroup_ruv2::default_ddl_weights(),
         }
     }
 }
@@ -425,9 +393,9 @@ mod tests {
     #[test]
     fn defaults() {
         let ru = RuV2Config::default();
-        assert_eq!(ru.ru_scale, 2.01);
-        assert_eq!(ru.write_keys, 0.330760861554226);
-        assert_eq!(ru.txn_cnt, 0.03013709);
+        assert_eq!(ru.report_mode, RU_REPORT_MODE_RESULT);
+        assert_eq!(ru.stmt_weights, tidb_resourcegroup_ruv2::default_weights());
+        assert_eq!(ru.ddl_weights, tidb_resourcegroup_ruv2::default_ddl_weights());
 
         let ppc = PreparedPlanCache::default();
         assert!(ppc.enabled);
@@ -463,13 +431,15 @@ mod tests {
     #[test]
     fn toml_field_names() {
         let toml = r#"
-ru-scale = 3.0
-write-keys = 1.5
+report-mode = "full"
+[stmt-weights]
+write-key = 1.5
 "#;
         let ru: RuV2Config = toml::from_str(toml).unwrap();
-        assert_eq!(ru.ru_scale, 3.0);
-        assert_eq!(ru.write_keys, 1.5);
+        assert_eq!(ru.report_mode, RU_REPORT_MODE_FULL);
+        assert_eq!(ru.stmt_weights.write_key, 1.5);
         // Unspecified fields keep defaults.
-        assert_eq!(ru.txn_cnt, RuV2Config::default().txn_cnt);
+        assert_eq!(ru.stmt_weights.cpu_work, 1.0);
+        assert_eq!(ru.ddl_weights, tidb_resourcegroup_ruv2::default_ddl_weights());
     }
 }

@@ -59,6 +59,45 @@ fn parse_engine_attribute(input: &str) -> Result<tidb_model::EngineAttribute, My
     })
 }
 
+/// Go `checkStorageClassAdmission`: gates new SQL requests, not metadata
+/// parsing or execution of already accepted jobs. CREATE checks built
+/// metadata to cover LIKE; ALTER checks only its requested attribute so
+/// unrelated changes remain available.
+///
+/// # Errors
+/// `ErrEngineAttributeInvalidFormat` for an unparsable attribute, else
+/// `ErrGeneralUnsupportedDDL` when storage class is disabled and requested.
+pub fn check_storage_class_admission(
+    engine_attribute: &str,
+    tb_info: Option<&tidb_model::TableInfo>,
+) -> Result<(), MysqlError> {
+    if tidb_config::config_tree::config::get_global_config().enable_storage_class {
+        return Ok(());
+    }
+    let mut has_storage_class = false;
+    if !engine_attribute.is_empty() {
+        has_storage_class = parse_engine_attribute(engine_attribute)?.storage_class.is_some();
+    }
+    if let Some(tb_info) = tb_info {
+        has_storage_class = has_storage_class
+            || !tb_info.storage_class_tier.is_empty()
+            || !tb_info.storage_class_transitions.is_empty();
+        if let Some(partition) = tb_info.partition.as_ref() {
+            for part in &partition.read().definitions.snapshot() {
+                has_storage_class = has_storage_class
+                    || !part.storage_class_tier.is_empty()
+                    || !part.storage_class_transitions.is_empty();
+            }
+        }
+    }
+    if has_storage_class {
+        return Err(MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(
+            "Storage class is disabled; set enable-storage-class = true in the TiDB configuration",
+        )));
+    }
+    Ok(())
+}
+
 /// Go `BuildStorageClassSettingsFromJSON`; `None` is a nil `json.RawMessage`.
 ///
 /// Go tries the value as a tier string, then as one definition object, then

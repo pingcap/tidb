@@ -1,0 +1,18 @@
+[package]
+name = "tidb-resourcegroup-ruv2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "TiDB pkg/resourcegroup/ruv2: the raw units and weighting model of statement RU v3 (Rust)."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+tidb-goruntime = { path = "../tidb-goruntime" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }

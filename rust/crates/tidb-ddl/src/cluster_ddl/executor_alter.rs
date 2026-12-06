@@ -210,6 +210,15 @@ fn build_alter_table_spec<S: MetaSnapshot>(
             )
         }
         tidb_ast::AlterTableAction::SetTableOptions { options } => {
+            // Go `alterTable`'s AlterTableOption: check before other options
+            // in this statement can submit a job.
+            if let Some(engine_attribute) =
+                tidb_ddl_build::storage_class::get_engine_attribute_from_storage_class_table_options(options)
+                    .map_err(DdlAdmissionError::from_mysql_error)?
+            {
+                tidb_ddl_build::storage_class::check_storage_class_admission(&engine_attribute, None)
+                    .map_err(DdlAdmissionError::from_mysql_error)?;
+            }
             // Go folds every ENGINE_ATTRIBUTE / STORAGE_CLASS written in one
             // specification into a single job, validating each (8270 / 8271).
             if options.len() > 1
