@@ -57,7 +57,7 @@ func (p LogicalProjection) Init(ctx base.PlanContext, qbOffset int) *LogicalProj
 // ExplainInfo implements Plan interface.
 func (p *LogicalProjection) ExplainInfo() string {
 	eCtx := p.SCtx().GetExprCtx().GetEvalCtx()
-	enableRedactLog := p.SCtx().GetSessionVars().EnableRedactLog
+	enableRedactLog := p.SCtx().GetSessionVars().PlanRedactLog()
 	return expression.ExplainExpressionList(eCtx, p.Exprs, p.Schema(), enableRedactLog)
 }
 
@@ -534,6 +534,23 @@ func (p *LogicalProjection) TryToGetChildProp(prop *property.PhysicalProperty) (
 		}
 	}
 
+	if skip := prop.SkipScanInfo; skip != nil {
+		// A computed expression may vary among rows of the same prefix.
+		for _, expr := range p.Exprs {
+			col, ok := expr.(*expression.Column)
+			if !ok || col.VirtualExpr != nil {
+				return nil, false
+			}
+		}
+		newProp.SkipScanInfo = skip
+		if skip.TargetCol != nil {
+			idx := p.Schema().ColumnIndex(skip.TargetCol)
+			if idx < 0 {
+				return nil, false
+			}
+			newProp.SkipScanInfo = &property.SkipScanInfo{TargetCol: p.Exprs[idx].(*expression.Column)}
+		}
+	}
 	return newProp, true
 }
 
@@ -544,6 +561,9 @@ func (p *LogicalProjection) tryTransformSortItems(items []property.SortItem) ([]
 	newItems := make([]property.SortItem, 0, len(items))
 	for _, item := range items {
 		idx := p.Schema().ColumnIndex(item.Col)
+		if idx < 0 {
+			return nil, false
+		}
 		switch expr := p.Exprs[idx].(type) {
 		case *expression.Column:
 			newItems = append(newItems, property.SortItem{Col: expr, Desc: item.Desc})

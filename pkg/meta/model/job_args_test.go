@@ -104,6 +104,42 @@ func TestDropSchemaArgs(t *testing.T) {
 		args, err := GetFinishedDropSchemaArgs(j2)
 		require.NoError(t, err)
 		require.Equal(t, []int64{1, 2}, args.AllDroppedTableIDs)
+		require.Nil(t, args.HasAffinityTables)
+		if v == JobVersion1 {
+			var rawSlots []json.RawMessage
+			require.NoError(t, json.Unmarshal(j2.RawArgs, &rawSlots))
+			require.Len(t, rawSlots, 1, "unknown-affinity V1 DropSchemaArgs must stay 1 slot")
+		} else {
+			require.NotContains(t, string(j2.RawArgs), "has_affinity_tables")
+		}
+	}
+
+	for _, hasAff := range []bool{false, true} {
+		vAff := hasAff
+		inArgsExplicit := &DropSchemaArgs{
+			AllDroppedTableIDs: []int64{10, 11, 12},
+			HasAffinityTables:  &vAff,
+		}
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getFinishedJobBytes(t, inArgsExplicit, v, ActionDropSchema)))
+			args, err := GetFinishedDropSchemaArgs(j2)
+			require.NoError(t, err)
+			require.Equal(t, []int64{10, 11, 12}, args.AllDroppedTableIDs)
+			require.NotNil(t, args.HasAffinityTables)
+			require.Equal(t, hasAff, *args.HasAffinityTables)
+
+			// Re-encoding after GetFinishedDropSchemaArgs (as finishDDLJob does) preserves HasAffinityTables.
+			reEncoded, err := j2.Encode(true)
+			require.NoError(t, err)
+			j3 := &Job{}
+			require.NoError(t, j3.Decode(reEncoded))
+			args2, err := GetFinishedDropSchemaArgs(j3)
+			require.NoError(t, err)
+			require.Equal(t, []int64{10, 11, 12}, args2.AllDroppedTableIDs)
+			require.NotNil(t, args2.HasAffinityTables)
+			require.Equal(t, hasAff, *args2.HasAffinityTables)
+		}
 	}
 }
 
@@ -524,6 +560,29 @@ func TestRenameTableArgs(t *testing.T) {
 		args, err := GetRenameTableArgs(j2)
 		require.NoError(t, err)
 		require.Equal(t, inArgs, args)
+
+		// Compacted history jobs can persist null raw_args; GetRenameTableArgs
+		// must not panic on null arguments.
+		nullJob := &Job{
+			Version:  jobver,
+			Type:     ActionRenameTable,
+			SchemaID: 42,
+			RawArgs:  []byte("null"),
+		}
+		gotArgs, err := GetRenameTableArgs(nullJob)
+		if jobver == JobVersion2 {
+			require.Error(t, err)
+			require.Nil(t, gotArgs)
+			// Cached nil args on subsequent lookups must still return an error.
+			gotArgs, err = GetRenameTableArgs(nullJob)
+			require.Error(t, err)
+			require.Nil(t, gotArgs)
+		} else {
+			require.NoError(t, err)
+			require.NotNil(t, gotArgs)
+			require.Empty(t, gotArgs.NewTableName.L)
+			require.Equal(t, int64(42), gotArgs.NewSchemaID)
+		}
 	}
 }
 
@@ -1082,6 +1141,7 @@ func TestMaskingPolicyArgs(t *testing.T) {
 		PolicyName:     ast.NewCIStr("policy_name"),
 		PolicyID:       123,
 		ReplaceOnExist: false,
+		AlterAction:    MaskingPolicyAlterRestrictOn,
 	}
 	for _, tp := range []ActionType{ActionCreateMaskingPolicy, ActionAlterMaskingPolicy, ActionDropMaskingPolicy} {
 		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
@@ -1096,10 +1156,54 @@ func TestMaskingPolicyArgs(t *testing.T) {
 			} else if tp == ActionAlterMaskingPolicy {
 				require.EqualValues(t, inArgs.Policy, args.Policy)
 				require.EqualValues(t, inArgs.PolicyID, args.PolicyID)
+				require.EqualValues(t, inArgs.AlterAction, args.AlterAction)
 			} else {
 				require.EqualValues(t, inArgs.PolicyName, args.PolicyName)
 				require.EqualValues(t, inArgs.PolicyID, args.PolicyID)
 			}
+		}
+	}
+
+	// Golden payloads use release-8.5's persisted values. Parser AST enums
+	// differ between branches and must not change the meaning of these jobs.
+	for _, tc := range []struct {
+		name, v1, v2 string
+		action       MaskingPolicyAlterAction
+	}{
+		{"enable", `[{"id":1},61]`, `{"policy":{"id":1},"policy_id":1,"alter_action":61}`, MaskingPolicyAlterEnable},
+		{"disable", `[{"id":1},62]`, `{"policy":{"id":1},"policy_id":1,"alter_action":62}`, MaskingPolicyAlterDisable},
+		{"expression", `[{"id":1},64]`, `{"policy":{"id":1},"policy_id":1,"alter_action":64}`, MaskingPolicyAlterExpression},
+		{"restrict_on", `[{"id":1},65]`, `{"policy":{"id":1},"policy_id":1,"alter_action":65}`, MaskingPolicyAlterRestrictOn},
+		// Jobs from before AlterAction carry a full replacement policy.
+		{"legacy", `[{"id":1}]`, `{"policy":{"id":1},"policy_id":1}`, 0},
+	} {
+		for _, ver := range []JobVersion{JobVersion1, JobVersion2} {
+			t.Run(tc.name+"/"+ver.String(), func(t *testing.T) {
+				raw := tc.v1
+				if ver == JobVersion2 {
+					raw = tc.v2
+				}
+				job := &Job{Version: ver, Type: ActionAlterMaskingPolicy, SchemaID: 1, RawArgs: json.RawMessage(raw)}
+				args, err := GetMaskingPolicyArgs(job)
+				require.NoError(t, err)
+				require.Equal(t, tc.action, args.AlterAction)
+				if tc.action != 0 {
+					encoded := &Job{}
+					require.NoError(t, encoded.Decode(getJobBytes(t, args, ver, ActionAlterMaskingPolicy)))
+					if ver == JobVersion1 {
+						var payload, want []json.RawMessage
+						require.NoError(t, json.Unmarshal(encoded.RawArgs, &payload))
+						require.NoError(t, json.Unmarshal([]byte(raw), &want))
+						require.Len(t, payload, 2)
+						require.JSONEq(t, string(want[1]), string(payload[1]))
+					} else {
+						var payload, want map[string]json.RawMessage
+						require.NoError(t, json.Unmarshal(encoded.RawArgs, &payload))
+						require.NoError(t, json.Unmarshal([]byte(raw), &want))
+						require.JSONEq(t, string(want["alter_action"]), string(payload["alter_action"]))
+					}
+				}
+			})
 		}
 	}
 }
@@ -1228,6 +1332,21 @@ func TestAlterTableAttributesArgs(t *testing.T) {
 		require.NoError(t, err)
 
 		require.Equal(t, *inArgs.LabelRule, *args.LabelRule)
+	}
+}
+
+func TestAlterTableAffinityPolicyArgs(t *testing.T) {
+	for _, inArgs := range []*AlterTableAffinityPolicyArgs{
+		{Policy: "fixed"},
+		{Policy: "auto", PartitionNames: []ast.CIStr{ast.NewCIStr("P0")}},
+	} {
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, ActionAlterTableAffinityPolicy)))
+			args, err := GetAlterTableAffinityPolicyArgs(j2)
+			require.NoError(t, err)
+			require.Equal(t, inArgs, args)
+		}
 	}
 }
 

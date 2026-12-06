@@ -58,7 +58,7 @@ func testInformationSchemaTiDBMViews(t *testing.T) {
 			Check(testkit.Rows(comment))
 		tk.MustQuery(`select column_type, character_maximum_length, character_octet_length
 			from information_schema.columns
-			where table_schema = 'information_schema'
+			where table_schema = 'INFORMATION_SCHEMA'
 			  and ((table_name = 'TABLES' and column_name = 'TABLE_COMMENT')
 			    or (table_name = 'TIDB_MVIEWS' and column_name = 'MVIEW_COMMENT'))
 			order by table_name`).
