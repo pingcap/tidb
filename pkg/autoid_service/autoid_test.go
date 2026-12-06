@@ -115,6 +115,34 @@ func TestConcurrent(t *testing.T) {
 	checkCurrValue(t, cli, to, 666+concurrency, 666+concurrency, keyspaceID)
 }
 
+func TestCurrValueAfterLeaderChange(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t2 (id int key auto_increment);")
+	is := dom.InfoSchema()
+	dbInfo, ok := is.SchemaByName(ast.NewCIStr("test"))
+	require.True(t, ok)
+	tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t2"))
+	require.NoError(t, err)
+	to := dest{dbID: dbInfo.ID, tblID: tbl.Meta().ID}
+
+	var keyspaceID uint32
+	if kerneltype.IsClassic() {
+		keyspaceID = uint32(tikv.NullspaceID)
+	} else {
+		// use keyspace ID of SYSTEM
+		keyspaceID = uint32(0xFFFFFF - 1)
+	}
+	oldLeader := &mockClient{Service{autoIDMap: make(map[autoIDKey]*autoIDValue), store: store}}
+	newLeader := &mockClient{Service{autoIDMap: make(map[autoIDKey]*autoIDValue), store: store}}
+
+	autoIDRequest(t, oldLeader, to, false, 2, keyspaceID).check(0, 2)
+	autoIDRequest(t, newLeader, to, false, 5, keyspaceID).check(4000, 4005)
+	// The old leader must not report a current value below IDs already handed out.
+	checkCurrValue(t, oldLeader, to, 8000, 8000, keyspaceID)
+}
+
 type dest struct {
 	dbID  int64
 	tblID int64

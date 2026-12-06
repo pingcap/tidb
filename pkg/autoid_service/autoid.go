@@ -530,32 +530,30 @@ func (s *Service) allocAutoID(ctx context.Context, req *autoid.AutoIDRequest) (*
 	defer val.Unlock()
 
 	if req.N == 0 {
-		if val.base != 0 {
-			return &autoid.AutoIDResponse{
-				Min: val.base,
-				Max: val.base,
-			}, nil
-		}
-		// This item is not initialized, get the data from remote.
+		// Always read the stored counter: a stale leader's cache may lag behind
+		// IDs already handed out by a newer leader.
 		var currentEnd int64
 		ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnMeta)
 		err := kv.RunInNewTxn(ctx, s.store, true, func(_ context.Context, txn kv.Transaction) error {
 			idAcc := meta.NewMutator(txn).GetAutoIDAccessors(req.DbID, req.TblID).IncrementID(model.TableInfoVersion5)
 			var err1 error
 			currentEnd, err1 = idAcc.Get()
-			if err1 != nil {
-				return err1
-			}
-			val.base = currentEnd
-			val.end = currentEnd
-			return nil
+			return err1
 		})
 		if err != nil {
 			return &autoid.AutoIDResponse{Errmsg: []byte(err.Error())}, nil
 		}
+		stale := currentEnd > val.end
+		if req.IsUnsigned {
+			stale = uint64(currentEnd) > uint64(val.end)
+		}
+		if val.base == 0 || stale {
+			val.base = currentEnd
+			val.end = currentEnd
+		}
 		return &autoid.AutoIDResponse{
-			Min: currentEnd,
-			Max: currentEnd,
+			Min: val.base,
+			Max: val.base,
 		}, nil
 	}
 
