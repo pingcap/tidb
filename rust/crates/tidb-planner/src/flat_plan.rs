@@ -28,6 +28,13 @@ use tidb_proto::tipb::{ExplainData, ExplainOperator as PbExplainOperator, Operat
 use tidb_sessionctx::StmtContext;
 use tidb_sessionctx::explain_format::ExplainFormat;
 
+// Go `FlatPhysicalPlan` / `FlattenPhysicalPlan`, part of `flat_plan.go`.
+#[path = "flat_plan_flatten.rs"]
+mod flatten;
+pub use flatten::{
+    flatten_physical_plan, FlatOperator, FlatOperatorLabel, FlatOrigin, FlatPhysicalPlan, FlatPlanTree,
+};
+
 /// The plan a finished trace recorded, or the refusal a build site left in it.
 pub fn planner_explain_format(format: ExplainFormat) -> PlannerExplainFormat {
     match format {
