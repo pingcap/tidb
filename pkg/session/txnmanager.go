@@ -17,6 +17,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -226,16 +227,29 @@ func (m *txnManager) OnTxnEnd() {
 	tracking := m.trackingEvents
 	m.trackingEvents = false
 
-	threshold := m.sctx.GetSessionVars().SlowTxnThreshold
+	sessVars := m.sctx.GetSessionVars()
+	threshold := sessVars.SlowTxnThreshold
 	traceEnabled := traceevent.IsEnabled(traceevent.TxnLifecycle)
-	if !tracking || m.enterTxnInstant.IsZero() || (threshold == 0 && !traceEnabled) {
+	if threshold == 0 && !traceEnabled {
 		m.enterTxnInstant = time.Time{}
 		m.lastInstant = time.Time{}
 		m.clearOrDropEvents()
 		return
 	}
+	enterInstant := m.enterTxnInstant
+	if !tracking || enterInstant.IsZero() {
+		// Handle SlowTxnThreshold / tracing enabled mid-transaction by falling back
+		// to TxnCtx.CreateTime when available.
+		if sessVars.TxnCtx == nil || sessVars.TxnCtx.CreateTime.IsZero() {
+			m.enterTxnInstant = time.Time{}
+			m.lastInstant = time.Time{}
+			m.clearOrDropEvents()
+			return
+		}
+		enterInstant = sessVars.TxnCtx.CreateTime
+	}
 
-	duration := time.Since(m.enterTxnInstant)
+	duration := time.Since(enterInstant)
 	slow := threshold > 0 && uint64(duration.Milliseconds()) >= threshold
 
 	// Emit txn.end trace event
@@ -250,7 +264,11 @@ func (m *txnManager) OnTxnEnd() {
 	}
 
 	if slow {
-		m.events = append(m.events, event{event: "txn end", duration: time.Since(m.lastInstant)})
+		gap := duration
+		if !m.lastInstant.IsZero() {
+			gap = time.Since(m.lastInstant)
+		}
+		m.events = append(m.events, event{event: "txn end", duration: gap})
 		for i := range m.events {
 			if m.events[i].needNormalize {
 				m.events[i].event = parser.Normalize(m.events[i].event, m.events[i].redact)
@@ -299,6 +317,9 @@ func (m *txnManager) OnStmtStart(ctx context.Context, node ast.StmtNode) error {
 				if len(sql) > maxLazyNormalizeSQLLen || redact == errors.RedactLogEnable {
 					sql = parser.Normalize(sql, redact)
 				} else {
+					// Clone so a short statement inside a large multi-statement input
+					// buffer does not retain the full parser input string in memory.
+					sql = strings.Clone(sql)
 					needNorm = true
 				}
 			}
