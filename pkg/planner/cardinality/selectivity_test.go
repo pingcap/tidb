@@ -1011,6 +1011,21 @@ func TestExpBackoffHistogramLowerBound(t *testing.T) {
 	tk.MustQuery("select count(*) from t where a = 7 and b = 'v7'").Check(testkit.Rows("2"))
 	estRows = getIndexScanEstRows("select c from t use index(iabc) where a = 7 and b = 'v7'")
 	require.Less(t, estRows, 20.0)
+
+	// All six values of this index are in its TopN, so its histogram is empty,
+	// and the TopN alone counts the 4800 rows of the range.
+	tk.MustExec("create table t2(a int, b int, c int, index iabc(a, b, c))")
+	tk.MustExec(`insert into t2 select case when y.a <= 4800 then 1 when y.a <= 8400 then 2 else 3 end,
+			case when y.a <= 4800 then 1 when y.a <= 8400 then 2 else 3 end, mod(y.a, 2)
+		from (select (x.a - 1) * 100 + y.a as a
+			from (with recursive x as (select 1 as a union all select a + 1 from x where a < 120) select a from x) as x,
+				(with recursive y as (select 1 as a union all select a + 1 from y where a < 100) select a from y) as y) as y`)
+	tk.MustExec("analyze table t2")
+	require.Empty(t, tk.MustQuery("show stats_buckets where db_name = 'test' and table_name = 't2' and column_name = 'iabc' and is_index = 1").Rows())
+	tk.MustQuery("select count(*) from t2 where a = 1 and b = 1").Check(testkit.Rows("4800"))
+	estRows = getIndexScanEstRows("select c from t2 use index(iabc) where a = 1 and b = 1")
+	// The exponential backoff alone estimates about 3036 rows.
+	require.InDelta(t, 4800.0, estRows, 1)
 }
 
 func TestNewIndexWithColumnStats(t *testing.T) {
