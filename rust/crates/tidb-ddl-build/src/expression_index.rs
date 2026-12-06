@@ -636,6 +636,7 @@ pub fn build_hidden_column_info(
         zone,
         b'\\',
         tidb_mysql::DefaultCharset,
+        0,
     )
 }
 
@@ -654,12 +655,16 @@ pub fn build_hidden_columns_with_like_default_escape(
     zone: &tidb_datatype::SessionTimeZone,
     like_default_escape: u8,
     connection_charset: &str,
+    default_week_format: i64,
 ) -> Result<Vec<(usize, HiddenIndexColumn)>, MysqlError> {
     let mut built = Vec::new();
     for (position, part) in parts.iter().enumerate() {
         let IndexPart::Expr { expr, .. } = part else {
             continue;
         };
+        // Go `BuildHiddenColumnInfo` (3189a0ef128): the session's WEEK mode
+        // is captured in the hidden column.
+        let expr = &*crate::generated_column::normalize_generated_column_week_mode(default_week_format, expr);
         let name = format!("{HIDDEN_COLUMN_PREFIX}_{index_name}_{position}");
         // Go `precheckBuildHiddenColumnInfo`: the generated name is subject
         // to the ordinary identifier length limit, reported against the

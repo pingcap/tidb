@@ -158,6 +158,10 @@ impl crate::session_context::DdlSessionContext for StmtContext {
         StmtContext::like_default_escape(self)
     }
 
+    fn default_week_format(&self) -> i64 {
+        tidb_exprctx::Columns::default_week_format(self)
+    }
+
     fn default_collation_for_utf8mb4(&self) -> &str {
         StmtContext::default_collation_for_utf8mb4(self)
     }

@@ -343,7 +343,12 @@ fn get_modifiable_column_job(
         new_col.field_type.add_flags(FieldTypeFlags::NOT_NULL);
     }
 
-    tidb_ddl_build::table_info_build::process_modify_column_options(&mut new_col, column, &metabuild)
+    tidb_ddl_build::table_info_build::process_modify_column_options_of(
+        &mut new_col,
+        column,
+        &metabuild,
+        &col.generated_expr_string,
+    )
         .map_err(DdlPlanError::Admission)?;
 
     let change = tidb_ddl_build::modify_column_change::analyze_modify_column(stored, &col, &new_col)

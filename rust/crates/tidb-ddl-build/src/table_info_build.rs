@@ -2170,6 +2170,7 @@ fn synthesize_expression_index_columns(
                 &context.get_expr_ctx().get_eval_ctx().time_zone(),
                 context.get_expr_ctx().get_eval_ctx().like_default_escape(),
                 context.get_expr_ctx().get_charset_info().0,
+                context.get_expr_ctx().get_eval_ctx().default_week_format(),
             )
             .map_err(default_admission_error)?;
         // Go `buildHiddenColumnInfoWithCheck` -> `checkExpressionIndexAutoIncrement`
@@ -2385,6 +2386,17 @@ pub fn process_modify_column_options(
     column: &ColumnDef,
     context: &tidb_metabuild::Context,
 ) -> Refusal<()> {
+    process_modify_column_options_of(info, column, context, "")
+}
+
+/// Go `processModifyColumnOptions`: `original_expr` is the modified column's
+/// stored generated expression (`GetModifiableColumnJob`), empty otherwise.
+pub fn process_modify_column_options_of(
+    info: &mut ColumnInfo,
+    column: &ColumnDef,
+    context: &tidb_metabuild::Context,
+    original_expr: &str,
+) -> Refusal<()> {
     let name = info.name.original().to_owned();
     let lower = tidb_hack::go_to_lower(&name);
     // Go `ErrUnsupportedModifyColumn.GenWithStackByArgs(reason)`.
@@ -2454,10 +2466,19 @@ pub fn process_modify_column_options(
             ColumnOption::Generated {
                 expression, stored, ..
             } => {
-                info.generated_expr_string = expression.restore_with_flags_and_string_charset(
-                    modify_generated_restore_flags(),
-                    context.get_expr_ctx().get_charset_info().0,
-                );
+                let charset = context.get_expr_ctx().get_charset_info().0;
+                info.generated_expr_string =
+                    expression.restore_with_flags_and_string_charset(modify_generated_restore_flags(), charset);
+                // Go `processModifyColumnOptions` (3189a0ef128): an unchanged
+                // legacy definition keeps its omitted WEEK modes; any other
+                // captures the session's.
+                if info.generated_expr_string != original_expr {
+                    info.generated_expr_string = crate::generated_column::normalize_generated_column_week_mode(
+                        context.get_expr_ctx().get_eval_ctx().default_week_format(),
+                        expression,
+                    )
+                    .restore_with_flags_and_string_charset(modify_generated_restore_flags(), charset);
+                }
                 info.generated_stored = *stored;
                 // Go `FindColumnNamesInExpr`, keyed by `Name.L`: no qualifier
                 // check here (`checkModifyGeneratedColumn`'s rule 4 makes it).
@@ -3147,6 +3168,12 @@ fn build_column(
             ColumnOption::Generated {
                 expression, stored, ..
             } => {
+                // Go `columnDefToCol` (3189a0ef128): the session's WEEK mode
+                // is captured in the stored definition.
+                let expression = &*crate::generated_column::normalize_generated_column_week_mode(
+                    context.get_expr_ctx().get_eval_ctx().default_week_format(),
+                    expression,
+                );
                 let preceding = match generated_columns {
                     GeneratedColumns::Deferred => {
                         info.generated_expr_string = expression

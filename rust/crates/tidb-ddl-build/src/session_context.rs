@@ -95,6 +95,10 @@ pub trait DdlSessionContext: Send + Sync {
     fn session_zone(&self) -> tidb_datatype::SessionTimeZone;
     /// The `LIKE` escape a pattern without `ESCAPE` uses.
     fn like_default_escape(&self) -> u8;
+    /// Go `EvalContext.GetDefaultWeekFormatMode`: `default_week_format`.
+    fn default_week_format(&self) -> i64 {
+        0
+    }
     /// `default_collation_for_utf8mb4`.
     fn default_collation_for_utf8mb4(&self) -> &str;
     /// Go `StatementContext.AppendWarning`.
@@ -249,6 +253,10 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
 
     fn like_default_escape(&self) -> u8 {
         (**self).like_default_escape()
+    }
+
+    fn default_week_format(&self) -> i64 {
+        (**self).default_week_format()
     }
 
     fn default_collation_for_utf8mb4(&self) -> &str {

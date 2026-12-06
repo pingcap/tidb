@@ -1041,3 +1041,28 @@ fn test_drop_tables_with_foreign_keys_drop_children_first() {
     tk.run("set @@foreign_key_checks=0").unwrap();
     tk.run("drop table cycle_a, cycle_b").unwrap();
 }
+
+/// Go 3189a0ef128 (`normalizeGeneratedColumnWeekMode`): a one-argument
+/// `WEEK` in a generated column captures the DDL session's
+/// `default_week_format`; MODIFY of a changed definition recaptures it.
+/// Texts from gorun-master.
+#[test]
+fn generated_week_captures_the_session_mode_like_go() {
+    let mut session = Session::new();
+    let create_text = |session: &mut Session| crate::tests_support::row_text(session.run("show create table t"))[0][1].clone();
+    session.run("set default_week_format=3").unwrap();
+    session.run("create table t(d date, w int as (week(d)), w2 int as (week(d, 1)) stored)").unwrap();
+    session.run("alter table t add column w3 int as (week(d) + 1)").unwrap();
+    let text = create_text(&mut session);
+    assert!(text.contains("`w` int GENERATED ALWAYS AS (week(`d`, 3)) VIRTUAL"), "{text}");
+    assert!(text.contains("`w2` int GENERATED ALWAYS AS (week(`d`, 1)) STORED"), "{text}");
+    assert!(text.contains("`w3` int GENERATED ALWAYS AS (week(`d`, 3) + 1) VIRTUAL"), "{text}");
+    session.run("set default_week_format=0").unwrap();
+    session.run("alter table t modify column w3 int as (week(d) + 1)").unwrap();
+    session.run("alter table t modify column w int as (week(d))").unwrap();
+    let text = create_text(&mut session);
+    assert!(text.contains("`w` int GENERATED ALWAYS AS (week(`d`, 0)) VIRTUAL"), "{text}");
+    assert!(text.contains("`w3` int GENERATED ALWAYS AS (week(`d`, 0) + 1) VIRTUAL"), "{text}");
+    session.run("insert into t(d) values ('2023-01-01')").unwrap();
+    assert_eq!(crate::tests_support::row_text(session.run("select w, w2, w3 from t")), [["1", "0", "2"]]);
+}

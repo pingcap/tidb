@@ -445,3 +445,40 @@ pub fn build_added_generated_column_with_like_default_escape(
     Ok(generated)
 }
 
+
+/// Go `normalizeGeneratedColumnWeekMode` (`generated_column.go`,
+/// 3189a0ef128): every one-argument `WEEK(...)` gets the DDL session's
+/// `default_week_format` as its explicit mode, so later evaluation and index
+/// maintenance do not depend on the executing session. The caller's tree is
+/// untouched; one without such a call comes back borrowed.
+#[must_use]
+pub fn normalize_generated_column_week_mode(default_week_format: i64, expr: &tidb_ast::Expr) -> std::borrow::Cow<'_, tidb_ast::Expr> {
+    struct WeekModeVisitor {
+        mode: i64,
+        found: bool,
+    }
+    impl tidb_ast::Visitor for WeekModeVisitor {
+        fn enter(&mut self, _node: &mut dyn std::any::Any) -> bool {
+            false
+        }
+
+        // Go appends after visiting the original arguments.
+        fn leave(&mut self, node: &mut dyn std::any::Any) -> bool {
+            if let Some(tidb_ast::Expr::Func { name, args, .. }) = node.downcast_mut::<tidb_ast::Expr>() {
+                if name.eq_ignore_ascii_case("week") && args.len() == 1 {
+                    args.push(tidb_ast::Expr::Int(self.mode.to_string()));
+                    self.found = true;
+                }
+            }
+            true
+        }
+    }
+    let mut normalized = expr.clone();
+    let mut visitor = WeekModeVisitor { mode: default_week_format, found: false };
+    tidb_ast::Visitable::accept(&mut normalized, &mut visitor);
+    if visitor.found {
+        std::borrow::Cow::Owned(normalized)
+    } else {
+        std::borrow::Cow::Borrowed(expr)
+    }
+}
