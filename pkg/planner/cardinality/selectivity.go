@@ -1038,10 +1038,13 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 		// VectorizedFilter reads the input chunk's existing Sel as a caller mask
 		// and also rewrites Sel while evaluating the filter. Use a shallow chunk
 		// header copy so the bound column data is reused, but the evaluation owns
-		// its Sel state; then clear that Sel to sample all histogram bounds.
+		// its Sel state; then clear that Sel to sample all histogram bounds. The
+		// sort-key match reads the same header: a Sel would hide bounds from it.
+		histBounds := hist.Bounds.Prune([]int{0})
+		histBounds.SetSel(nil)
 		if keyMatcher != nil {
-			for i := range hist.Bounds.NumRows() {
-				key := hist.Bounds.GetRow(i).GetBytes(0)
+			for i := range histBounds.NumRows() {
+				key := histBounds.GetRow(i).GetBytes(0)
 				if isIndex {
 					// The bounds of an index histogram are encoded index keys, like the TopN values.
 					_, val, err := codec.DecodeOne(key)
@@ -1053,8 +1056,6 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 				selected = append(selected, keyMatcher.match(key))
 			}
 		} else {
-			histBounds := hist.Bounds.Prune([]int{0})
-			histBounds.SetSel(nil)
 			selected, err = expression.VectorizedFilter(sctx.GetExprCtx().GetEvalCtx(), vecEnabled, []expression.Expression{filters}, chunk.NewIterator4Chunk(histBounds), selected)
 			if err != nil {
 				return false, 0, err

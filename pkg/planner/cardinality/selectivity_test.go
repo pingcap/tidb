@@ -1852,54 +1852,65 @@ func TestDefaultStringMatchSelectivityZeroImprovesLikeEstimation(t *testing.T) {
 }
 
 func TestStringMatchSelectivityDoesNotRestoreTransientHistogramBoundsSelection(t *testing.T) {
-	sctx := mock.NewContext()
-	sctx.GetSessionVars().EnableVectorizedExpression = true
+	collate.SetNewCollationEnabledForTest(true)
+	defer collate.SetNewCollationEnabledForTest(false)
+	// utf8mb4_bin evaluates the filter on the bounds; utf8mb4_general_ci matches
+	// the pattern on their sort keys. Both must sample every bound.
+	for _, collation := range []string{"utf8mb4_bin", "utf8mb4_general_ci"} {
+		sctx := mock.NewContext()
+		sctx.GetSessionVars().EnableVectorizedExpression = true
 
-	tp := types.NewFieldType(mysql.TypeVarchar)
-	hist := statistics.NewHistogram(1, 6, 0, 0, tp, 3, 0)
-	appendBucket := func(lower, upper string, count, repeat int64) {
-		lowerDatum := types.NewStringDatum(lower)
-		upperDatum := types.NewStringDatum(upper)
-		hist.AppendBucket(&lowerDatum, &upperDatum, count, repeat)
+		tp := types.NewFieldType(mysql.TypeVarchar)
+		tp.SetCharset("utf8mb4")
+		tp.SetCollate(collation)
+		hist := statistics.NewHistogram(1, 6, 0, 0, tp, 3, 0)
+		appendBucket := func(value string, count, repeat int64) {
+			// The statistics of a non-binary collation hold sort keys.
+			datum := types.NewBytesDatum(collate.GetCollator(collation).Key(value))
+			if collation == "utf8mb4_bin" {
+				datum = types.NewStringDatum(value)
+			}
+			hist.AppendBucket(&datum, &datum, count, repeat)
+		}
+		appendBucket("BRASS", 2, 1)
+		appendBucket("IRON", 4, 1)
+		appendBucket("STEEL", 6, 1)
+
+		colStats := &statistics.Column{
+			Info: &model.ColumnInfo{
+				ID:        1,
+				Name:      ast.NewCIStr("a"),
+				FieldType: *tp,
+			},
+			Histogram:         *hist,
+			TopN:              &statistics.TopN{},
+			StatsLoadedStatus: statistics.NewStatsFullLoadStatus(),
+			StatsVer:          statistics.Version2,
+		}
+		coll := statistics.NewHistColl(1, 6, 0, 1, 0)
+		coll.SetCol(1, colStats)
+
+		filter, err := expression.NewFunction(
+			sctx,
+			ast.Like,
+			types.NewFieldType(mysql.TypeLonglong),
+			&expression.Column{UniqueID: 1, RetType: tp},
+			&expression.Constant{Value: types.NewCollationStringDatum("%R%", collation), RetType: tp},
+			&expression.Constant{Value: types.NewIntDatum('\\'), RetType: types.NewFieldType(mysql.TypeLonglong)},
+		)
+		require.NoError(t, err)
+
+		// Simulate a concurrent VecEvalBool call that temporarily narrowed the
+		// shared cached histogram bounds chunk to unrelated rows.
+		transientSel := []int{4, 5}
+		colStats.Bounds.SetSel(transientSel)
+
+		ok, selectivity, err := cardinality.GetSelectivityByFilter(sctx, coll, filter)
+		require.NoError(t, err, collation)
+		require.True(t, ok, collation)
+		require.InEpsilon(t, 2.0/3.0, selectivity, 1e-12, collation)
+		require.Equal(t, transientSel, colStats.Bounds.Sel(), collation)
 	}
-	appendBucket("BRASS", "BRASS", 2, 1)
-	appendBucket("IRON", "IRON", 4, 1)
-	appendBucket("STEEL", "STEEL", 6, 1)
-
-	colStats := &statistics.Column{
-		Info: &model.ColumnInfo{
-			ID:        1,
-			Name:      ast.NewCIStr("a"),
-			FieldType: *tp,
-		},
-		Histogram:         *hist,
-		TopN:              &statistics.TopN{},
-		StatsLoadedStatus: statistics.NewStatsFullLoadStatus(),
-		StatsVer:          statistics.Version2,
-	}
-	coll := statistics.NewHistColl(1, 6, 0, 1, 0)
-	coll.SetCol(1, colStats)
-
-	filter, err := expression.NewFunction(
-		sctx,
-		ast.Like,
-		types.NewFieldType(mysql.TypeLonglong),
-		&expression.Column{UniqueID: 1, RetType: tp},
-		&expression.Constant{Value: types.NewStringDatum("%R%"), RetType: tp},
-		&expression.Constant{Value: types.NewIntDatum('\\'), RetType: types.NewFieldType(mysql.TypeLonglong)},
-	)
-	require.NoError(t, err)
-
-	// Simulate a concurrent VecEvalBool call that temporarily narrowed the
-	// shared cached histogram bounds chunk to unrelated rows.
-	transientSel := []int{4, 5}
-	colStats.Bounds.SetSel(transientSel)
-
-	ok, selectivity, err := cardinality.GetSelectivityByFilter(sctx, coll, filter)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.InEpsilon(t, 2.0/3.0, selectivity, 1e-12)
-	require.Equal(t, transientSel, colStats.Bounds.Sel())
 }
 
 func getTableReaderEstRows(t *testing.T, tk *testkit.TestKit, query string) float64 {
