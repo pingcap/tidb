@@ -300,14 +300,25 @@ fn add_vector_index_simple_like_go() {
     );
 }
 
+/// Waits (up to 30 s) until `PollTiFlashRoutine`'s `update tiflash replica
+/// status` job for the newly available mock replica has synced; the poll
+/// submits nothing more for that table afterwards.
+fn wait_tiflash_replica_status_updated(session: &mut Session) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !last_job(session).starts_with("update tiflash replica status|synced|") {
+        assert!(std::time::Instant::now() < deadline, "no TiFlash replica status update was synced");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// Go `TestAddColumnarIndexSimple` (`pkg/ddl/index_modify_test.go`).
 ///
-/// Go's own race, kept: `PollTiFlashRoutine` (2 s) submits `update tiflash
-/// replica status` once `t`'s mock replica turns available, so a run slow
+/// Go's test races `PollTiFlashRoutine` (2 s), which submits `update tiflash
+/// replica status` once `t`'s mock replica turns available: a run slow
 /// enough to pass a poll after `set tiflash replica` reads that job as the
 /// last one, or gets 8028 from `DDLExec.toErr` when it lands under a DDL
-/// statement. Under 64 parallel copies with 8 CPU burners most runs fail
-/// that way, before and after the Go-master bootstrap alike.
+/// statement (gate r632 hit both). The port waits for that job to sync
+/// first, after which the poll submits nothing more for `t`.
 #[test]
 fn add_columnar_index_simple_like_go() {
     let mut session = mock_tiflash_session();
@@ -368,6 +379,7 @@ fn add_columnar_index_simple_like_go() {
     exec(session, "drop table if exists t;");
     exec(session, "create table t (a int, b int);");
     exec(session, "alter table t set tiflash replica 2 location labels 'a','b';");
+    wait_tiflash_replica_status_updated(session);
     exec(session, "insert into t values (1, 2);");
     exec(session, "alter table t add columnar index idx(a) USING INVERTED COMMENT 'a comment';");
     assert_eq!(index_names(session, "t"), ["idx|INVERTED"]);
