@@ -28,6 +28,10 @@ const (
 	adaptiveLimitIndexJoin adaptiveLimitMode = iota
 	adaptiveLimitDirectIndexLookup
 	adaptiveLimitIndexJoinOuterOnly
+	// adaptiveLimitNestedIndexJoin is an IndexJoin whose output is the outer
+	// input of another adaptive IndexJoin. It admits only outer rows, and its
+	// output demand is the parent's current outer window instead of the LIMIT.
+	adaptiveLimitNestedIndexJoin
 )
 
 // adaptiveAdmissionStage identifies both the admitted unit and the accounting
@@ -178,6 +182,11 @@ type AdaptiveLimitController struct {
 	// lookupChanged wakes lookup reservers after capacity or lifecycle changes.
 	// Its single buffered signal coalesces duplicate notifications.
 	lookupChanged chan struct{}
+	// child is the controller of the nested IndexJoin that produces this
+	// controller's outer rows, or nil. It is set once before execution starts.
+	// A parent never calls into child while holding its own mu, and a child never
+	// calls into its parent, so the two locks are never held together.
+	child *AdaptiveLimitController
 	// lookupAdmissionBlocked tracks lookup admission waiters and union wait time.
 	lookupAdmissionBlocked admissionBlockStats
 	// outerAdmissionBlocked tracks outer admission waiters and union wait time.
@@ -245,6 +254,11 @@ type AdaptiveLimitController struct {
 	lookupNoOutputRows uint64
 	// outputRows is the cumulative number of final rows observed by the controller.
 	outputRows uint64
+	// parentWindow is the parent's outer window last reported to a nested
+	// controller: the number of this join's output rows the parent wants in flight.
+	parentWindow uint64
+	// initialParentWindow is the parentWindow restored by Reset.
+	initialParentWindow uint64
 	// mu protects lifecycle state, counters, feedback windows, and wait statistics.
 	mu sync.Mutex
 	// outerInNoOutputGrowth records that a zero-output window has triggered
@@ -275,9 +289,35 @@ func NewAdaptiveLimitOuterJoinController(config AdaptiveLimitConfig) *AdaptiveLi
 	return newAdaptiveLimitController(config, adaptiveLimitIndexJoinOuterOnly)
 }
 
+// NewAdaptiveLimitNestedJoinController creates the controller of an IndexJoin
+// whose output is the single-read outer input of parent's IndexJoin. The nested
+// join has no LIMIT of its own: it sizes its outer window to keep parent's
+// current outer window supplied, and it stops and resets together with parent.
+// It must be created before parent's executor tree starts running.
+func NewAdaptiveLimitNestedJoinController(
+	config AdaptiveLimitConfig, parent *AdaptiveLimitController,
+) *AdaptiveLimitController {
+	c := newAdaptiveLimitController(config, adaptiveLimitNestedIndexJoin)
+	parent.mu.Lock()
+	parent.child = c
+	c.initialParentWindow = parent.initialOuterWindow
+	parentStopped := parent.stopCh == nil
+	parent.mu.Unlock()
+	c.parentWindow = c.initialParentWindow
+	if parentStopped {
+		c.Stop()
+	}
+	return c
+}
+
 // HasLookupStage reports whether the controller admits outer lookup handles.
 func (c *AdaptiveLimitController) HasLookupStage() bool {
-	return c.mode != adaptiveLimitIndexJoinOuterOnly
+	return !c.outerOnly()
+}
+
+// outerOnly reports whether the join's outer input is admitted in outer rows only.
+func (c *AdaptiveLimitController) outerOnly() bool {
+	return c.mode == adaptiveLimitIndexJoinOuterOnly || c.mode == adaptiveLimitNestedIndexJoin
 }
 
 func newAdaptiveLimitController(config AdaptiveLimitConfig, mode adaptiveLimitMode) *AdaptiveLimitController {
@@ -365,10 +405,15 @@ func (c *AdaptiveLimitController) Reset() {
 	c.outerChanged = make(chan struct{}, 1)
 	c.lookupChanged = make(chan struct{}, 1)
 	c.stopCh = make(chan struct{})
+	c.parentWindow = c.initialParentWindow
 	if c.demandRows == 0 {
 		c.stopLocked()
 	}
+	child := c.child
 	c.mu.Unlock()
+	if child != nil {
+		child.Reset()
+	}
 }
 
 // ReserveOuter waits until up to maxRows can be admitted to the join outer
@@ -428,7 +473,7 @@ func (c *AdaptiveLimitController) reserve(
 			changed = c.outerChanged
 			// An in-flight task can free enough room for a full batch. With no
 			// task to consume, admit a partial batch to guarantee progress.
-			if c.mode == adaptiveLimitIndexJoinOuterOnly && c.outerInNoOutputGrowth && outstanding != 0 {
+			if c.outerOnly() && c.outerInNoOutputGrowth && outstanding != 0 {
 				minUnits = uint64(maxUnits)
 			}
 		} else {
@@ -546,9 +591,14 @@ func (c *AdaptiveLimitController) ObserveJoinProgress(consumedRows, outputRows i
 	if outputRows > 0 {
 		c.outputRows = saturatingAdd(c.outputRows, uint64(outputRows))
 	}
-	if c.outputRows >= c.demandRows {
+	// A nested join has no LIMIT of its own; only its parent stops it.
+	if c.mode != adaptiveLimitNestedIndexJoin && c.outputRows >= c.demandRows {
 		c.stopLocked()
+		child := c.child
 		c.mu.Unlock()
+		if child != nil {
+			child.Stop()
+		}
 		return
 	}
 	if outputRows > 0 && c.joinLookupBatchSize != 0 {
@@ -586,6 +636,24 @@ func (c *AdaptiveLimitController) ObserveJoinProgress(consumedRows, outputRows i
 		c.growOuterWindowOnNoOutputLocked()
 	}
 	c.notifyAllLocked()
+	child, outerWindow := c.child, c.outerWindow
+	c.mu.Unlock()
+	if child != nil {
+		child.observeParentWindow(outerWindow)
+	}
+}
+
+// observeParentWindow tells a nested controller how many of its output rows the
+// parent join now wants in flight.
+func (c *AdaptiveLimitController) observeParentWindow(parentWindow uint64) {
+	c.mu.Lock()
+	if c.stopCh != nil && parentWindow != 0 && parentWindow != c.parentWindow {
+		c.parentWindow = parentWindow
+		if c.outputRows > 0 {
+			c.recomputeOuterWindowLocked()
+		}
+		c.notifyLocked(c.outerChanged)
+	}
 	c.mu.Unlock()
 }
 
@@ -658,7 +726,11 @@ func (c *AdaptiveLimitController) SuggestedBatchSize(ceiling int) int {
 func (c *AdaptiveLimitController) Stop() {
 	c.mu.Lock()
 	c.stopLocked()
+	child := c.child
 	c.mu.Unlock()
+	if child != nil {
+		child.Stop()
+	}
 }
 
 // Snapshot returns the current controller counters for tests and diagnostics.
@@ -690,7 +762,14 @@ func (c *AdaptiveLimitController) recomputeOuterWindowLocked() {
 	// Estimate the input needed for the remaining LIMIT from cumulative yield.
 	// The recent estimate can detect a low-yield region hidden by earlier
 	// productive input; taking the larger estimate is conservative for progress.
-	remainingOutput := c.demandRows - c.outputRows
+	nested := c.mode == adaptiveLimitNestedIndexJoin
+	var remainingOutput uint64
+	if nested {
+		// The output demand is what the parent wants in flight, not a remaining total.
+		remainingOutput = c.parentWindow
+	} else {
+		remainingOutput = c.demandRows - c.outputRows
+	}
 	estimatedInput := divideAndRoundUp(saturatingMultiply(remainingOutput, c.outerConsumed), c.outputRows)
 	recentConsumed, recentOutput := c.recentOuterYield.totals()
 	if recentOutput > 0 {
@@ -700,7 +779,11 @@ func (c *AdaptiveLimitController) recomputeOuterWindowLocked() {
 		)
 		estimatedInput = max(estimatedInput, recentEstimate)
 	}
-	target := addAdaptiveWindowHeadroom(estimatedInput, remainingOutput, c.demandRows)
+	target := estimatedInput
+	if !nested {
+		// The parent's window already includes headroom.
+		target = addAdaptiveWindowHeadroom(estimatedInput, remainingOutput, c.demandRows)
+	}
 	var grew bool
 	c.outerWindow, grew = adjustAdaptiveWindow(
 		target, c.outerWindow, 1, c.maxOuterWindow, c.outerConsumed > c.outerGrowthBarrier,
@@ -762,7 +845,7 @@ func (c *AdaptiveLimitController) growOuterWindowOnNoOutputLocked() {
 	}
 	outstanding := c.outerBufferedRowsLocked() + c.outerReserved
 	switch c.mode {
-	case adaptiveLimitIndexJoinOuterOnly:
+	case adaptiveLimitIndexJoinOuterOnly, adaptiveLimitNestedIndexJoin:
 		// Retry the first empty window at its original size in case matches
 		// begin in the next batch. After that, use newly consumed input to
 		// grow even when the producer keeps the window partially occupied.
