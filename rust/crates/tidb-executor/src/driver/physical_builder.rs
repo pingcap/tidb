@@ -141,6 +141,10 @@ pub(crate) struct DmlExec {
     insert: Option<Arc<Mutex<super::dml::InsertRuntimeStat>>>,
     /// Go `UpdateExec.stats`, likewise.
     update: Option<Arc<super::dml::UpdateRuntimeStats>>,
+    /// Go `writeStats` (`InsertValues` / `UpdateExec` / `DeleteExec`):
+    /// the processed DML work of this `Open`, when runtime stats are
+    /// collected.
+    write: Option<Mutex<tidb_execdetails::runtime_stats::WriteRuntimeStats>>,
 }
 
 impl DmlExec {
@@ -160,6 +164,15 @@ impl DmlExec {
         // Go `Open`'s `memory.NewTracker(e.ID(), -1)` + `AttachTo`.
         let start = Instant::now();
         let mem_tracker = ctx.statement_memory().write_accountant(i64::from(plan.id()));
+        // Go `InsertExec` / `ReplaceExec` / `UpdateExec` / `DeleteExec.Open`:
+        // `if e.RuntimeStats() != nil { e.writeStats = ... }`; the MView
+        // delta executors keep none.
+        let writes_rows = matches!(
+            plan,
+            PhysicalPlan::Dml(root) if matches!(root.go_operator.as_str(), "Insert" | "Update" | "Delete")
+        );
+        let write = (writes_rows && runtime_stats.is_some())
+            .then(|| Mutex::new(tidb_execdetails::runtime_stats::WriteRuntimeStats::default()));
         if let Some(calls) = &calls {
             calls.lock().unwrap().open += start.elapsed();
         }
@@ -173,7 +186,30 @@ impl DmlExec {
             plan_id: i64::from(plan.id()),
             insert: None,
             update: None,
+            write,
         }
+    }
+
+    /// Go `recordWriteCPUWork`: counts each processed target row even when
+    /// no KV value changes. Clustered primary keys are part of the row key;
+    /// columnar indexes add no KV index work.
+    #[expect(clippy::cast_precision_loss, reason = "Go float64(rows) * float64(factor)")]
+    pub(crate) fn record_write_cpu_work(&self, table: &tidb_model::TableInfo, rows: usize) {
+        let Some(write) = &self.write else {
+            return;
+        };
+        if rows == 0 {
+            return;
+        }
+        let mut factor = 1_usize;
+        for index in table.indices.iter_deref() {
+            let index = index.read();
+            if index.is_columnar_index() || (table.is_common_handle && index.primary) {
+                continue;
+            }
+            factor += 1;
+        }
+        write.lock().unwrap().cpu_work += rows as f64 * factor as f64;
     }
 
     /// [`Self::new`] for an `InsertExec` / `ReplaceExec`, whose collected
@@ -271,6 +307,10 @@ impl DmlExec {
         }
         if let Some(update) = &self.update {
             source.register_stats(self.plan_id, Box::new(super::dml::RegisteredUpdateRuntimeStats(Arc::clone(update))));
+        }
+        // Go `Close`'s first deferred registration, `writeStats`, runs last.
+        if let Some(write) = &self.write {
+            source.register_stats(self.plan_id, Box::new(*write.lock().unwrap()));
         }
     }
 
@@ -8230,6 +8270,55 @@ use super::*;
         // fall a rounding step below zero.
         assert!(basic.time.saturating_sub(basic.open + basic.close) < pause, "{basic:?}");
         assert_eq!(basic.loops, 1);
+    }
+
+    /// Go `recordWriteCPUWork`: each processed row costs one unit for the
+    /// row and one per index, except a clustered primary key (part of the
+    /// row key) and a columnar index; the work is registered as the
+    /// executor's `WriteRuntimeStats` on Close, and only for
+    /// Insert/Update/Delete roots (Go's MView delta executors keep none).
+    #[test]
+    fn a_write_executor_registers_its_write_cpu_work() {
+        use tidb_model::{GoShared, GoSharedPointerSlice, IndexInfo, TableInfo};
+        let root = |id: i32, operator: &str| {
+            PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
+                base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::with_id(id, operator, 0),
+                go_operator: operator.to_owned(),
+                plan_id: id,
+                ..Default::default()
+            })
+        };
+        let table = |is_common_handle: bool| TableInfo {
+            is_common_handle,
+            indices: GoSharedPointerSlice::from_nullable(vec![
+                Some(IndexInfo { primary: true, ..IndexInfo::default() }),
+                Some(IndexInfo::default()),
+                Some(IndexInfo { vector_info: Some(GoShared::new(Default::default())), ..IndexInfo::default() }),
+            ]),
+            ..TableInfo::default()
+        };
+        let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+        let ctx = crate::StmtContext::default().with_executor_runtime_stats_source(Some(coll.clone()));
+        {
+            let dml = DmlExec::new(&root(9, "Delete"), &ctx);
+            // Clustered: the row and the plain index.
+            dml.record_write_cpu_work(&table(true), 3);
+            // Not clustered: the primary index too.
+            dml.record_write_cpu_work(&table(false), 2);
+            dml.record_write_cpu_work(&table(false), 0);
+        }
+        assert_eq!(coll.get_root_write_cpu_work(9), Some(12.0));
+        {
+            let dml = DmlExec::new(&root(10, "MViewDeltaMerge"), &ctx);
+            dml.record_write_cpu_work(&table(true), 3);
+        }
+        assert_eq!(coll.get_root_write_cpu_work(10), None);
+        // No runtime stats collected: Go's nil writeStats.
+        {
+            let dml = DmlExec::new(&root(11, "Insert"), &crate::StmtContext::default());
+            dml.record_write_cpu_work(&table(true), 3);
+        }
+        assert_eq!(coll.get_root_write_cpu_work(11), None);
     }
 
     /// `BasicRuntimeStats.String`'s fields, which Go exposes no getters for.

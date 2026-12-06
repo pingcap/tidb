@@ -2370,6 +2370,22 @@ mod tests {
             assert_eq!(zero_rows.rows, 0);
         }
 
+        // write CPU work snapshot
+        {
+            let coll = RuntimeStatsColl::new(None);
+            assert_eq!(coll.get_root_write_cpu_work(99), None);
+            let stats = WriteRuntimeStats::default();
+            coll.register_stats(99, Box::new(stats));
+            assert_eq!(coll.get_root_write_cpu_work(99), Some(0.0));
+            let mut cloned = stats;
+            cloned.cpu_work = 6.0;
+            assert_eq!(stats.cpu_work, 0.0);
+            coll.register_stats(99, Box::new(cloned));
+            coll.register_stats(99, Box::new(WriteRuntimeStats { cpu_work: 3.0 }));
+            assert_eq!(coll.get_root_write_cpu_work(99), Some(9.0));
+            assert!(stats.string().is_empty());
+        }
+
         // joined rows across workers and opens
         {
             let coll = RuntimeStatsColl::new(None);

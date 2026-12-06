@@ -1694,6 +1694,11 @@ fn run_insert_rows(
                         .iter()
                         .map(|candidate| split_candidate(candidate, extra_handle_offset, ctx))
                         .collect::<Vec<_>>();
+                    // Go `InsertExec.exec` / `ReplaceExec.exec`, after
+                    // `AddRecordRows`.
+                    if let Some(dml) = dml {
+                        record_write_cpu_work_in(dml, catalog, &database, &table_name, rows.len() as u64);
+                    }
                     // Go `batchCheckAndInsert`: `fkc.checkRows` over the
                     // batch, before its duplicate checks.
                     if fk_checks_batch && fk.borrow().has_triggers(&database, &table_name) {
@@ -3195,6 +3200,8 @@ fn run_update_with_physical(
             },
         )?;
         drop(records);
+        // Go `UpdateExec.Close`: the first matched rows of the target table.
+        record_write_cpu_work_in(dml, catalog, &database, &name, matched);
         return Ok(UpdateWritten {
             matched,
             fk: fk.into_inner(),
@@ -3254,6 +3261,8 @@ fn run_update_with_physical(
         record_updated_row_key(&mut updated_row_keys, &id, outcome, dml)?;
     }
     drop(records);
+    // Go `UpdateExec.Close`: the first matched rows of the target table.
+    record_write_cpu_work_in(dml, catalog, &database, &name, matched);
     Ok(UpdateWritten {
         matched,
         fk: fk.into_inner(),
@@ -3610,6 +3619,9 @@ fn run_delete_with_physical(
         tidb_table::tables::mview_log::MLogSourceStmt::Delete,
     )?;
     let mut records = DeleteRecords::new(&fk).with_mlogs(&mlogs);
+    // Go `deleteSingleTableByChunk`'s `recordWriteCPUWork` of each chunk's
+    // rows, summed: the work is linear in them.
+    let mut processed_rows = 0u64;
     stream_physical_write_rows(
         physical,
         catalog,
@@ -3619,6 +3631,7 @@ fn run_delete_with_physical(
         dml,
         delete_col_pos,
         |catalog, row, _| {
+            processed_rows += 1;
             // Go `DeleteExec.removeRow`'s `AddAffectedRows(1)`.
             if records.write(
                 catalog,
@@ -3635,6 +3648,7 @@ fn run_delete_with_physical(
         },
     )?;
     drop(records);
+    record_write_cpu_work_in(dml, catalog, &database, &name, processed_rows);
     Ok((ctx.affected_rows(), fk.into_inner()))
 }
 
@@ -3837,6 +3851,20 @@ fn execute_physical_write_rows(
 /// asked for the next chunk, so what the source does when it is drained (a
 /// `SelectLockExec`'s lock) comes after the last chunk's writes. Returns the
 /// source's column types. `dml` is the write executor the loop runs as.
+/// Go `recordWriteCPUWork(e.writeStats, tbl, rows)` for the table the
+/// catalog names `database`.`name`.
+pub(crate) fn record_write_cpu_work_in(
+    dml: &super::physical_builder::DmlExec,
+    catalog: &SessionExtendedInfoSchema,
+    database: &str,
+    name: &str,
+    rows: u64,
+) {
+    if let Some(TableEntry::Kv(table)) = catalog.get_in(database, name) {
+        dml.record_write_cpu_work(&table.meta().read(), usize::try_from(rows).unwrap_or(usize::MAX));
+    }
+}
+
 fn stream_physical_write_rows(
     physical: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &mut SessionExtendedInfoSchema,

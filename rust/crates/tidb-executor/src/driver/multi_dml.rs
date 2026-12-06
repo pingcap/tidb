@@ -319,6 +319,9 @@ pub(crate) fn run_multi_update(
     )?;
     let mut records = UpdateRecords::new(&fk).with_mlogs(&mlogs);
     let mut matched_rows = 0u64;
+    // Go `UpdateExec.writeRows`: first matched rows per target-table
+    // position, aggregated at Close.
+    let mut write_rows = vec![0u64; targets.len()];
     let split = delete_source_splitter(&delete_layout, catalog, ctx, true)?;
     let mut row_index = 0usize;
     // Go `UpdateExec.updateRows`: each row is composed and written before the
@@ -453,6 +456,7 @@ pub(crate) fn run_multi_update(
             }
             if updated_row_keys[slot].get(&handle).is_none() {
                 matched_rows += 1;
+                write_rows[slot] += 1;
             }
             on_update_now[slot].apply(old, new, ctx, chunk.get_row(0))?;
             collect_stats.before_write();
@@ -505,6 +509,12 @@ pub(crate) fn run_multi_update(
         },
     )?;
     drop(records);
+    // Go `UpdateExec.Close`'s `recordWriteCPUWork` per target position.
+    for (target, rows) in targets.iter().zip(write_rows) {
+        if let Some((database, name)) = target {
+            super::dml::record_write_cpu_work_in(dml, catalog, database, name, rows);
+        }
+    }
     Ok(super::dml::UpdateWritten {
         matched: matched_rows,
         fk: fk.into_inner(),
@@ -711,6 +721,7 @@ pub(crate) fn run_multi_delete(
                 true
             });
             doomed.sort_by(|left, right| left.0.cmp(&right.0));
+            let processed_rows = doomed.len() as u64;
             for (id, old) in doomed {
                 let removed = records.write(catalog, database, name, &id, &old, delete.ignore, ctx)?;
                 if removed {
@@ -718,6 +729,8 @@ pub(crate) fn run_multi_delete(
                     ctx.add_affected_rows(1);
                 }
             }
+            // Go `removeRowsInTblRowMap`'s `recordWriteCPUWork` per table.
+            super::dml::record_write_cpu_work_in(dml, catalog, database, name, processed_rows);
         }
         Ok(())
     })?;
