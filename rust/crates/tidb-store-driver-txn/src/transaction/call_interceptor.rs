@@ -25,6 +25,7 @@
 //! per-region fragments.
 
 use std::any::Any;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -48,6 +49,7 @@ pub(crate) struct ScanPage {
 pub(crate) struct CallSlot {
     call: Arc<Mutex<Option<tidb_gocontext::Context>>>,
     pages: Arc<Mutex<Option<Vec<ScanPage>>>>,
+    capturing_pages: Arc<AtomicBool>,
 }
 
 impl CallSlot {
@@ -63,6 +65,9 @@ impl CallSlot {
         let recorded = pages.take().unwrap_or_default();
         if capture {
             *pages = Some(Vec::new());
+            self.capturing_pages.store(true, Ordering::Release);
+        } else {
+            self.capturing_pages.store(false, Ordering::Release);
         }
         recorded
     }
@@ -81,6 +86,9 @@ fn deadline_exceeded() -> tikv_client::Error {
 
 impl CallInterceptor {
     fn record_page(&self, request: &dyn Request, result: &RpcDispatchResult) {
+        if !self.0.capturing_pages.load(Ordering::Acquire) {
+            return;
+        }
         let mut pages = self.0.pages.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(pages) = pages.as_mut() else {
             return;
@@ -144,6 +152,23 @@ impl RpcInterceptor for CallInterceptor {
         "tidb-call-context"
     }
 
+    fn is_passthrough(&self) -> bool {
+        if self.0.capturing_pages.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = self.0.call.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(call) = guard.as_ref() else {
+            return true;
+        };
+        if call.err().is_some() || tidb_kv::rpc::time_until_deadline(call) != Duration::MAX {
+            return false;
+        }
+        match tidb_kv::rpc::get_rpc_interceptor_from_ctx(call) {
+            None => true,
+            Some(interceptor) => interceptor.is_passthrough(),
+        }
+    }
+
     fn wrap<'a>(
         &'a self,
         target: &'a str,
@@ -167,8 +192,13 @@ impl RpcInterceptor for CallInterceptor {
                     if remaining.is_zero() {
                         return Err(deadline_exceeded());
                     }
-                    let timed = move |next: RpcNext<'a>| -> BoxFuture<'a, RpcDispatchResult> {
-                        Box::pin(async move {
+                    // Go `txn.SetOption(kv.RPCInterceptor, ...)`: the
+                    // statement's interceptor (TopSQL's KV execution
+                    // counter) runs around the send.
+                    match tidb_kv::rpc::get_rpc_interceptor_from_ctx(&call)
+                        .filter(|interceptor| !interceptor.is_passthrough())
+                    {
+                        None => {
                             if remaining == Duration::MAX {
                                 next().await
                             } else {
@@ -176,19 +206,20 @@ impl RpcInterceptor for CallInterceptor {
                                     .await
                                     .unwrap_or_else(|_| Err(deadline_exceeded()))
                             }
-                        })
-                    };
-                    // Go `txn.SetOption(kv.RPCInterceptor, ...)`: the
-                    // statement's interceptor (TopSQL's KV execution
-                    // counter) runs around the send.
-                    match tidb_kv::rpc::get_rpc_interceptor_from_ctx(&call) {
-                        None => timed(next).await,
+                        }
                         Some(interceptor) => {
-                            let send: RpcNext<'_> = Arc::new(move || {
-                                let future: BoxFuture<'_, RpcDispatchResult> =
-                                    timed(next.clone());
-                                future
-                            });
+                            let send: RpcNext<'_> = if remaining == Duration::MAX {
+                                Arc::new(move || next())
+                            } else {
+                                Arc::new(move || {
+                                    let next = next.clone();
+                                    Box::pin(async move {
+                                        tokio::time::timeout(remaining, next())
+                                            .await
+                                            .unwrap_or_else(|_| Err(deadline_exceeded()))
+                                    }) as BoxFuture<'_, RpcDispatchResult>
+                                })
+                            };
                             interceptor.wrap(target, request, send).await
                         }
                     }
@@ -197,5 +228,59 @@ impl RpcInterceptor for CallInterceptor {
             self.record_page(request, &result);
             result
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_interceptor_passthrough_reacts_to_cancel_deadline_interceptor_and_capture() {
+        let slot = CallSlot::default();
+        let interceptor = slot.interceptor();
+        assert!(interceptor.is_passthrough());
+
+        let plain = tidb_gocontext::Context::background();
+        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&plain);
+        slot.set(&ctx);
+        assert!(interceptor.is_passthrough());
+
+        cancel.cancel();
+        assert!(!interceptor.is_passthrough());
+
+        let (deadline_ctx, _cancel_deadline) =
+            tidb_gocontext::Context::with_timeout(&plain, Duration::from_secs(30));
+        slot.set(&deadline_ctx);
+        assert!(!interceptor.is_passthrough());
+
+        slot.set(&plain);
+        assert!(interceptor.is_passthrough());
+
+        let passthrough_inner = tidb_kv::RpcInterceptorOption::new(
+            tikv_client::new_rpc_interceptor_with_passthrough(
+                "noop",
+                || true,
+                |_, _, next| next(),
+            ),
+        );
+        let ctx_with_passthrough =
+            tidb_kv::rpc::with_rpc_interceptor(&plain, passthrough_inner);
+        slot.set(&ctx_with_passthrough);
+        assert!(interceptor.is_passthrough());
+
+        let active_inner = tidb_kv::RpcInterceptorOption::new(
+            tikv_client::new_rpc_interceptor("active", |_, _, next| next()),
+        );
+        let ctx_with_active = tidb_kv::rpc::with_rpc_interceptor(&plain, active_inner);
+        slot.set(&ctx_with_active);
+        assert!(!interceptor.is_passthrough());
+
+        slot.set(&plain);
+        assert!(interceptor.is_passthrough());
+        let _ = slot.capture_scan_pages(true);
+        assert!(!interceptor.is_passthrough());
+        let _ = slot.capture_scan_pages(false);
+        assert!(interceptor.is_passthrough());
     }
 }

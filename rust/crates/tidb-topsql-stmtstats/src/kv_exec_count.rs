@@ -50,10 +50,14 @@ impl KvExecCounterHandle {
     #[must_use]
     pub fn rpc_interceptor(&self) -> tikv_client::RpcInterceptorHandle {
         let counter = self.clone();
-        tikv_client::new_rpc_interceptor("kv-exec-counter", move |target, _request, next| {
-            counter.mark(target);
-            next()
-        })
+        tikv_client::new_rpc_interceptor_with_passthrough(
+            "kv-exec-counter",
+            || !top_sql_enabled(),
+            move |target, _request, next| {
+                counter.mark(target);
+                next()
+            },
+        )
     }
 
     /// Runs the source interceptor's current-enable check before marking a target.
@@ -148,6 +152,20 @@ mod tests {
         assert_eq!(counts.len(), 2);
         assert_eq!(counts["TIKV-1"], 1);
         assert_eq!(counts["TIKV-2"], 1);
+        reset_topsql_state();
+    }
+
+    #[test]
+    fn kv_exec_counter_interceptor_tracks_top_sql_passthrough() {
+        let _guard = global_test_guard();
+        reset_topsql_state();
+        let counter = super::KvExecCounterHandle::default();
+        let interceptor = counter.rpc_interceptor();
+        assert!(interceptor.is_passthrough());
+        enable_top_sql();
+        assert!(!interceptor.is_passthrough());
+        tidb_topsql_state::disable_top_sql();
+        assert!(interceptor.is_passthrough());
         reset_topsql_state();
     }
 }

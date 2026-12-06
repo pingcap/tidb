@@ -606,7 +606,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 );
             }
         };
-        let response = classify_tikv_unary_response(response);
+        let mut response = classify_tikv_unary_response(response);
         // Go `copStats.ScanDetail.ProcessedKeys` of this response.
         let processed_keys = response
             .response_ref()
@@ -618,7 +618,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         // children are served, or remain, whatever the parent's own outcome.
         let remains =
             self.runtime
-                .accept_batch_responses(attempt_id, response.response_ref(), &address)?;
+                .accept_batch_responses_owned(attempt_id, response.response_mut(), &address)?;
         self.handle_parent_response(
             logical_task_id,
             attempt_id,

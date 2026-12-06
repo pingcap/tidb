@@ -133,6 +133,40 @@ pub struct CopReadTaskResponse {
     error: Option<CopReadResponseError>,
 }
 
+fn collect_cop_runtime_stats_from_parts(
+    exec_details_v2: Option<&tidb_proto::kvrpcpb::ExecDetailsV2>,
+    exec_details: Option<&tidb_proto::kvrpcpb::ExecDetails>,
+    is_cache_hit: bool,
+    callee_address: &str,
+) -> tidb_kv::ResponseRuntimeStats {
+    let mut scan = tikv_client::util::ScanDetail::default();
+    let mut time = tikv_client::util::TimeDetail::default();
+    if let Some(details) = exec_details_v2 {
+        if details.time_detail.is_some() || details.time_detail_v2.is_some() {
+            time.merge_from_pb(
+                details.time_detail_v2.as_ref(),
+                details.time_detail.as_ref(),
+            );
+        }
+        scan.merge_from_pb(details.scan_detail_v2.as_ref());
+    } else if let Some(details) = exec_details {
+        time.merge_from_pb(None, details.time_detail.as_ref());
+        if let Some(write) = details.scan_detail.as_ref().and_then(|scan| scan.write) {
+            scan.processed_keys = write.processed;
+            scan.total_keys = write.total;
+        }
+    }
+    tidb_kv::ResponseRuntimeStats {
+        callee_address: callee_address.to_owned(),
+        scan_detail: Some(scan),
+        time_detail: time,
+        // Go `handleCopResponse`: `resp.detail.CoprCacheHit = true` for
+        // a hit the cache restores (an unrestorable one fails the task).
+        copr_cache_hit: is_cache_hit,
+        ..tidb_kv::ResponseRuntimeStats::default()
+    }
+}
+
 impl CopReadTaskResponse {
     /// Creates a successful response envelope.
     #[must_use]
@@ -174,6 +208,13 @@ impl CopReadTaskResponse {
     #[must_use]
     pub fn response_ref(&self) -> &CoprocessorResponse {
         &self.response
+    }
+
+    /// Mutable access to the decoded coprocessor response, allowing callers
+    /// such as store-batched response intake to take owned child payloads
+    /// without cloning them.
+    pub fn response_mut(&mut self) -> &mut CoprocessorResponse {
+        &mut self.response
     }
 
     /// Returns the exact decoded region error before coordinator mutation.
@@ -221,32 +262,12 @@ impl CopReadTaskResponse {
     /// column family's scan counts.
     #[must_use]
     pub fn collect_cop_runtime_stats(&self, callee_address: &str) -> tidb_kv::ResponseRuntimeStats {
-        let mut scan = tikv_client::util::ScanDetail::default();
-        let mut time = tikv_client::util::TimeDetail::default();
-        if let Some(details) = &self.response.exec_details_v2 {
-            if details.time_detail.is_some() || details.time_detail_v2.is_some() {
-                time.merge_from_pb(
-                    details.time_detail_v2.as_ref(),
-                    details.time_detail.as_ref(),
-                );
-            }
-            scan.merge_from_pb(details.scan_detail_v2.as_ref());
-        } else if let Some(details) = &self.response.exec_details {
-            time.merge_from_pb(None, details.time_detail.as_ref());
-            if let Some(write) = details.scan_detail.as_ref().and_then(|scan| scan.write) {
-                scan.processed_keys = write.processed;
-                scan.total_keys = write.total;
-            }
-        }
-        tidb_kv::ResponseRuntimeStats {
-            callee_address: callee_address.to_owned(),
-            scan_detail: Some(scan),
-            time_detail: time,
-            // Go `handleCopResponse`: `resp.detail.CoprCacheHit = true` for
-            // a hit the cache restores (an unrestorable one fails the task).
-            copr_cache_hit: self.response.is_cache_hit,
-            ..tidb_kv::ResponseRuntimeStats::default()
-        }
+        collect_cop_runtime_stats_from_parts(
+            self.response.exec_details_v2.as_deref(),
+            self.response.exec_details.as_ref(),
+            self.response.is_cache_hit,
+            callee_address,
+        )
     }
 }
 
@@ -1105,6 +1126,44 @@ impl CopReadTaskRuntime {
         response: &CoprocessorResponse,
         callee_address: &str,
     ) -> Result<Vec<BatchedRemain>, CopReadTaskError> {
+        let parent_answered = response.region_error.is_none()
+            && response.locked.is_none()
+            && response.other_error.is_empty();
+        self.accept_batch_response_entries(
+            attempt_id,
+            response.batch_responses.iter().cloned(),
+            parent_answered,
+            callee_address,
+        )
+    }
+
+    /// Consumes `response.batch_responses` by move so store-batched child
+    /// payloads and execution details are transferred without cloning.
+    pub fn accept_batch_responses_owned(
+        &mut self,
+        attempt_id: u64,
+        response: &mut CoprocessorResponse,
+        callee_address: &str,
+    ) -> Result<Vec<BatchedRemain>, CopReadTaskError> {
+        let parent_answered = response.region_error.is_none()
+            && response.locked.is_none()
+            && response.other_error.is_empty();
+        let batch_responses = std::mem::take(&mut response.batch_responses);
+        self.accept_batch_response_entries(
+            attempt_id,
+            batch_responses.into_iter(),
+            parent_answered,
+            callee_address,
+        )
+    }
+
+    fn accept_batch_response_entries(
+        &mut self,
+        attempt_id: u64,
+        batch_responses: impl IntoIterator<Item = tidb_proto::coprocessor::StoreBatchTaskResponse>,
+        parent_answered: bool,
+        callee_address: &str,
+    ) -> Result<Vec<BatchedRemain>, CopReadTaskError> {
         let (prepared, logical_task_index) = {
             let in_flight = self.require_in_flight(attempt_id)?;
             (in_flight.prepared.clone(), in_flight.logical_task_index)
@@ -1122,11 +1181,11 @@ impl CopReadTaskRuntime {
         let batched = pending.len();
         let mut remains = Vec::new();
         let mut answered = Vec::new();
-        for batch in &response.batch_responses {
+        for batch in batch_responses {
             let task = pending.remove(&batch.task_id).ok_or_else(|| {
                 CopReadTaskError::OtherError(format!("task id {} not found", batch.task_id))
             })?;
-            let region_error = batch.region_error.clone().or_else(|| {
+            let region_error = batch.region_error.or_else(|| {
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/batchCopRegionError")
                     .map(|_| Box::default())
             });
@@ -1137,24 +1196,19 @@ impl CopReadTaskRuntime {
                 });
                 continue;
             }
-            if let Some(lock) = &batch.locked {
+            if let Some(lock) = batch.locked {
                 remains.push(BatchedRemain {
                     task,
-                    cause: BatchedRemainCause::Locked(lock.clone()),
+                    cause: BatchedRemainCause::Locked(lock),
                 });
                 continue;
             }
             if !batch.other_error.is_empty() {
-                return Err(CopReadTaskError::OtherError(batch.other_error.clone()));
+                return Err(CopReadTaskError::OtherError(batch.other_error));
             }
-            let child = CoprocessorResponse {
-                data: batch.data.clone(),
-                exec_details_v2: batch.exec_details_v2.clone(),
-                ..CoprocessorResponse::default()
-            };
             // Go `copIterator.Next` counts every response's processed keys.
             if let Some(counter) = &self.metadata.max_keys_read_counter {
-                let processed = child
+                let processed = batch
                     .exec_details_v2
                     .as_ref()
                     .and_then(|details| details.scan_detail_v2.as_ref())
@@ -1166,8 +1220,13 @@ impl CopReadTaskRuntime {
                     return Err(CopReadTaskError::MaxKeysRead);
                 }
             }
-            let runtime = CopReadTaskResponse::success(child).collect_cop_runtime_stats(callee_address);
-            answered.push((batch.data.clone(), batch.exec_details_v2.clone(), runtime));
+            let runtime = collect_cop_runtime_stats_from_parts(
+                batch.exec_details_v2.as_deref(),
+                None,
+                false,
+                callee_address,
+            );
+            answered.push((batch.data, batch.exec_details_v2, runtime));
         }
         remains.extend(pending.into_values().map(|task| BatchedRemain {
             task,
@@ -1186,9 +1245,6 @@ impl CopReadTaskRuntime {
         // Go's worker sends `result.resp`, then `result.batchRespList`; a
         // parent answered with an error has no `resp`, so its children go
         // out alone (`handleBatchRemainsOnErr`).
-        let parent_answered = response.region_error.is_none()
-            && response.locked.is_none()
-            && response.other_error.is_empty();
         for (data, exec_details_v2, runtime) in answered {
             let paging = &mut self.tasks[logical_task_index].paging;
             if parent_answered {
