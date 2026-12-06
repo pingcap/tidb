@@ -1281,10 +1281,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             tidb_ast::AdminStmt::GrantProxy(_) => Err(unsupported_type("*ast.GrantProxyStmt")),
             tidb_ast::AdminStmt::ServerControl(control) => match &**control {
                 tidb_ast::ServerControlStmt::Shutdown => {
-                    std::thread::spawn(|| {
-                        std::thread::sleep(std::time::Duration::from_secs(1));
-                        signal_hook::low_level::raise(signal_hook::consts::SIGTERM);
-                    });
+                    execute_shutdown(self.session_vars().connection_id.unwrap_or(0));
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 // Go's executor builder names the AST node of the statements
@@ -1859,4 +1856,59 @@ pub fn kill_by_sql_stmt(
         tidb_sessmgr::NORMAL_CLOSE_MSG_KILL_STMT
     };
     registry.kill_with_normal_close_msg(connection_id, query, false, false, normal_close_msg);
+}
+
+/// Go `SimpleExec.executeShutdown`: the statement answers at once, and
+/// [`async_delay_shutdown`] stops this process after a second.
+fn execute_shutdown(connection_id: u64) {
+    tidb_logutil::bg_logger().info(
+        "execute shutdown statement",
+        &[tidb_log::Field::new("conn", tidb_log::Value::U64(connection_id))],
+    );
+    std::thread::spawn(|| async_delay_shutdown(std::time::Duration::from_secs(1)));
+}
+
+/// Go `asyncDelayShutdown`: SIGTERM after `delay`, which the installed
+/// handler turns into the graceful stop; SIGKILL once the stop overran its
+/// allowance ([`shutdown_kill_delay`]).
+fn async_delay_shutdown(delay: std::time::Duration) {
+    std::thread::sleep(delay);
+    // Send SIGTERM instead of SIGKILL to allow graceful shutdown and cleanups
+    // to work properly.
+    signal_hook::low_level::raise(signal_hook::consts::SIGTERM).expect("SIGTERM this process");
+    // Sending SIGKILL should not be needed, as SIGTERM causes a graceful
+    // shutdown after GracefulWaitBeforeShutdown; this is here in case that
+    // does not work for some reason.
+    let config = tidb_config::config_tree::config::get_global_config();
+    std::thread::sleep(shutdown_kill_delay(&config));
+    tidb_logutil::bg_logger().info(
+        "Killing process as grace period is over",
+        &[
+            tidb_log::Field::new("pid", tidb_log::Value::I64(i64::from(std::process::id()))),
+            tidb_log::Field::new("graceTime", tidb_log::Value::I64(config.graceful_wait_before_shutdown)),
+        ],
+    );
+    signal_hook::low_level::raise(signal_hook::consts::SIGKILL).expect("SIGKILL this process");
+}
+
+/// Go `asyncDelayShutdown`'s wait before SIGKILL: the shutdown starts at
+/// `GracefulWaitBeforeShutdown`, drains clients for up to
+/// `GracefulCloseConnectionsTimeout`, and may take 10s more for the rest of
+/// the cleanup.
+fn shutdown_kill_delay(config: &tidb_config::config_tree::config::Config) -> std::time::Duration {
+    let seconds = config.graceful_wait_before_shutdown + config.graceful_close_connections_timeout + 10;
+    std::time::Duration::from_secs(u64::try_from(seconds).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    // Go asyncDelayShutdown: graceTime + GracefulCloseConnectionsTimeout + 10.
+    #[test]
+    fn shutdown_kill_delay_covers_the_graceful_stop() {
+        let mut config = tidb_config::config_tree::config::Config::default();
+        assert_eq!(super::shutdown_kill_delay(&config), std::time::Duration::from_secs(25));
+        config.graceful_wait_before_shutdown = 30;
+        config.graceful_close_connections_timeout = 5;
+        assert_eq!(super::shutdown_kill_delay(&config), std::time::Duration::from_secs(45));
+    }
 }
