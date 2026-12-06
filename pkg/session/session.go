@@ -1004,6 +1004,7 @@ func (s *session) updateStatsDeltaToCollector() {
 func (s *session) CommitTxn(ctx context.Context) error {
 	r, ctx := tracing.StartRegionEx(ctx, "session.CommitTxn")
 	defer r.End()
+	defer s.ClearBinaryParamBuf()
 
 	s.setLastTxnInfoBeforeTxnEnd()
 	var commitDetail *tikvutil.CommitDetails
@@ -1044,6 +1045,7 @@ func (s *session) CommitTxn(ctx context.Context) error {
 func (s *session) RollbackTxn(ctx context.Context) {
 	r, ctx := tracing.StartRegionEx(ctx, "session.RollbackTxn")
 	defer r.End()
+	defer s.ClearBinaryParamBuf()
 
 	// Emit txn.rollback trace event
 	if traceevent.IsEnabled(traceevent.TxnLifecycle) {
@@ -2614,8 +2616,8 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 			}
 			if paramBuf != nil {
 				defer func() {
-					if recordSet == nil && !sessVars.TxnCtx.CouldRetry {
-						paramBuf.Clear()
+					if recordSet == nil {
+						s.ClearBinaryParamBuf()
 					}
 				}()
 			}
@@ -3319,6 +3321,9 @@ func (rs *execStmtResult) Close() error {
 	err1 := rs.Finish()
 	err2 := rs.RecordSet.Close()
 	rs.closed = true
+	if rs.se != nil {
+		rs.se.ClearBinaryParamBuf()
+	}
 	if err1 != nil {
 		return err1
 	}
@@ -3625,10 +3630,21 @@ type inCloseSession struct{}
 
 // Close function does some clean work when session end.
 // Close should release the table locks which hold by the session.
+func (s *session) binaryParamBufNeededForRetry() bool {
+	return s.sessionVars != nil &&
+		s.sessionVars.TxnCtx != nil &&
+		s.sessionVars.TxnCtx.CouldRetry &&
+		s.sessionVars.InTxn() &&
+		GetHistory(s).Count() > 0
+}
+
 // ClearBinaryParamBuf clears any retained parameter values from the session's
-// reusable binary protocol scratch buffer.
+// reusable binary protocol scratch buffer unless active transaction retry history
+// still references them.
 func (s *session) ClearBinaryParamBuf() {
-	s.binaryParamBuf.Clear()
+	if !s.binaryParamBufNeededForRetry() {
+		s.binaryParamBuf.Clear()
+	}
 }
 
 func (s *session) Close() {

@@ -246,11 +246,7 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 	expiredTaskID := sessVars.StmtCtx.TaskID
 	if !useCursor {
 		if clearer, ok := cc.ctx.Session.(interface{ ClearBinaryParamBuf() }); ok {
-			defer func() {
-				if !sessVars.TxnCtx.CouldRetry {
-					clearer.ClearBinaryParamBuf()
-				}
-			}()
+			defer clearer.ClearBinaryParamBuf()
 		}
 	}
 	err = cc.executePlanCacheStmt(ctx, stmt, args, useCursor)

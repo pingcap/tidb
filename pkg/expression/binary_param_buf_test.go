@@ -28,7 +28,7 @@ import (
 func TestExecBinaryParamWithBufParityAndClear(t *testing.T) {
 	var bInt, bUint, bDbl [8]byte
 	var bFlt [4]byte
-	binary.LittleEndian.PutUint64(bInt[:], uint64(^uint64(41))) // -42
+	binary.LittleEndian.PutUint64(bInt[:], ^uint64(41)) // -42
 	binary.LittleEndian.PutUint64(bUint[:], 123456789)
 	binary.LittleEndian.PutUint32(bFlt[:], math.Float32bits(3.5))
 	binary.LittleEndian.PutUint64(bDbl[:], math.Float64bits(6.25))
