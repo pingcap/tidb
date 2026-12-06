@@ -21,7 +21,33 @@
 //! oldest entries while instance memory usage stays above
 //! `quota * (1 - guard)`.
 
-use std::{borrow::Borrow, collections::HashMap, hash::Hash};
+use std::{
+    borrow::Borrow,
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hash, Hasher},
+};
+
+#[derive(Default)]
+struct PlanCacheFnvHasher(u64);
+
+impl Hasher for PlanCacheFnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf29ce484222325 } else { self.0 };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+}
+
+type PlanCacheBuckets<K> = HashMap<K, Vec<[u8; 8]>, BuildHasherDefault<PlanCacheFnvHasher>>;
 use tidb_kvcache::SimpleLruCache;
 
 /// Go `PlanCacheValue`: one cached plan plus the parameter-type signature the
@@ -73,7 +99,7 @@ pub struct LruPlanCache<V: PlanCacheValue, K: PlanCacheKey = String> {
     on_evict: Option<OnEvict<V, K>>,
     memory_used: Option<Box<dyn Fn() -> u64 + Send>>,
     entries: SimpleLruCache<[u8; 8], LruEntry<V, K>>,
-    buckets: HashMap<K, Vec<[u8; 8]>>,
+    buckets: PlanCacheBuckets<K>,
     next_id: u64,
     memory_usage_total: i64,
 }
@@ -88,7 +114,7 @@ impl<V: PlanCacheValue, K: PlanCacheKey> LruPlanCache<V, K> {
             on_evict: None,
             memory_used: None,
             entries: SimpleLruCache::new(usize::MAX),
-            buckets: HashMap::new(),
+            buckets: PlanCacheBuckets::default(),
             next_id: 0,
             memory_usage_total: 0,
         }
@@ -112,6 +138,24 @@ impl<V: PlanCacheValue, K: PlanCacheKey> LruPlanCache<V, K> {
         K: Borrow<Q>,
     {
         let id = self.compatible_entry(key, param_types)?;
+        Some(self.entries.get(&id)?.value.clone())
+    }
+
+    /// Allocation-free variant of [`Self::get`] that checks parameter-type
+    /// compatibility via a caller-supplied predicate over a borrowed key.
+    pub fn get_matching<Q: Eq + Hash + ?Sized>(
+        &mut self,
+        key: &Q,
+        mut matches: impl FnMut(&V::ParamTypes) -> bool,
+    ) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        let id = self.buckets.get(key)?.iter().copied().find(|id| {
+            self.entries
+                .peek(id)
+                .is_some_and(|entry| matches(entry.value.param_types()))
+        })?;
         Some(self.entries.get(&id)?.value.clone())
     }
 

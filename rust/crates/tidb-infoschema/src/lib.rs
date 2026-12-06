@@ -1838,10 +1838,40 @@ impl SessionExtendedInfoSchema {
         }
     }
 
-    pub fn get_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
-        self.get_by_key(&CatalogTableKey::new(database, name))
+    #[inline]
+    fn lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
+        if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            std::borrow::Cow::Borrowed(s)
+        } else {
+            std::borrow::Cow::Owned(s.go_to_lower())
+        }
     }
 
+    pub fn get_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
+        let db = Self::lower_cow(database);
+        let tbl = Self::lower_cow(name);
+        self.table_handle_ref_by_strs(&db, &tbl).map(|entry| &**entry)
+    }
+
+    fn table_handle_ref_by_strs(&self, database: &str, table: &str) -> Option<&Arc<TableEntry>> {
+        self.local_temporary
+            .iter()
+            .find(|(local, _)| local.database == database && local.table == table)
+            .map(|(_, entry)| entry)
+            .or_else(|| {
+                self.schema
+                    .databases
+                    .get(database)
+                    .and_then(|db| db.tables.get(table))
+                    .or_else(|| {
+                        self.v2()
+                            .and_then(|v2| self.v2_pins.get_by_strs(v2, database, table).ok().flatten())
+                            .map(|t| &t.table)
+                    })
+            })
+    }
+
+    /// Returns the table entry matching an already-folded [`CatalogTableKey`].
     #[inline]
     pub fn get_by_key(&self, key: &CatalogTableKey) -> Option<&TableEntry> {
         self.table_handle_ref(key).map(|entry| &**entry)
@@ -2212,17 +2242,22 @@ impl SessionExtendedInfoSchema {
                         })
                     });
                 };
-                let key = CatalogTableKey::new(item.db_name.lowercase(), item.table_name.lowercase());
-                if let Some((database_name, database)) = self.schema.databases.get_key_value(&key.database) {
-                    if let Some(entry) = database.tables.get(&key.table) {
+                let db_lower = item.db_name.lowercase();
+                let tbl_lower = item.table_name.lowercase();
+                if let Some((database_name, database)) = self.schema.databases.get_key_value(db_lower) {
+                    if let Some(entry) = database.tables.get(tbl_lower) {
                         if let TableEntry::Kv(table) = entry.as_ref() {
                             return Some((database_name.as_str(), table));
                         }
                     }
                 }
-                let (key, table) = self.v2_pins.get_entry(v2, &key, false).ok()??;
+                let (key, table) = self
+                    .v2_pins
+                    .get_entry_by_strs(v2, db_lower, tbl_lower, false)
+                    .ok()??;
                 return match table.table.as_ref() {
-                    TableEntry::Kv(table) => Some((key.database.as_str(), table)), _ => None,
+                    TableEntry::Kv(table) => Some((key.database.as_str(), table)),
+                    _ => None,
                 };
             }
             let (database, _, entry) = self.v1_table_entry_by_id(physical_id)?;
@@ -2363,6 +2398,15 @@ impl SessionExtendedInfoSchema {
     /// (`stats_meta.count`), which `I_S.TABLES`' TABLE_ROWS reads back.
     /// A DML that changed `delta` rows adjusts the stored estimate.
     pub fn adjust_table_row_count(&mut self, database: &str, name: &str, delta: i64) {
+        if self
+            .schema
+            .databases
+            .get(database)
+            .and_then(|db| db.tables.get(name))
+            .is_none()
+        {
+            return;
+        }
         let Some(database) = Arc::make_mut(&mut self.schema_mut().databases).get_mut(database) else {
             return;
         };
@@ -2478,5 +2522,25 @@ pub fn register_performance_schema(tables: fn() -> HashMap<String, Arc<TableEntr
 }
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
+#[cfg(test)]
+mod pr_t3_tests {
+    use super::SessionExtendedInfoSchema;
+    use tidb_hack::GoToLower;
+
+    #[test]
+    fn lower_cow_borrows_ascii_lowercase_and_matches_go_to_lower_for_non_ascii() {
+        for ascii_lower in ["", "sbtest", "sbtest1", "orders_01"] {
+            let cow = SessionExtendedInfoSchema::lower_cow(ascii_lower);
+            assert!(matches!(cow, std::borrow::Cow::Borrowed(_)), "{ascii_lower}");
+            assert_eq!(cow.as_ref(), ascii_lower.go_to_lower());
+        }
+        for mixed_or_unicode in ["SBTEST", "SbTest1", "ÄBC", "Σ", "İstanbul", "Über_Table"] {
+            let cow = SessionExtendedInfoSchema::lower_cow(mixed_or_unicode);
+            assert!(matches!(cow, std::borrow::Cow::Owned(_)), "{mixed_or_unicode}");
+            assert_eq!(cow.as_ref(), mixed_or_unicode.go_to_lower());
+        }
+    }
+}
+
 #[cfg(test)]
 tidb_planner_init::link!();

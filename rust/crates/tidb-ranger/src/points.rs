@@ -222,7 +222,7 @@ pub const OP_NULL_EQ: &str = "nulleq";
 /// constant. GT/GE/NE clamp to `>= 0`; every other operator has no valid
 /// range.
 #[must_use]
-pub fn handle_unsigned_col(ft: &FieldType, mut val: Datum, op: &str) -> (Datum, String, bool) {
+pub fn handle_unsigned_col<'a>(ft: &FieldType, mut val: Datum, op: &'a str) -> (Datum, &'a str, bool) {
     let is_unsigned = ft.flags() & tidb_datatype::FieldTypeFlags::UNSIGNED != 0;
     let is_negative = match &val {
         Datum::Int(v) => *v < 0,
@@ -231,7 +231,7 @@ pub fn handle_unsigned_col(ft: &FieldType, mut val: Datum, op: &str) -> (Datum, 
         _ => false,
     };
     if !is_unsigned || !is_negative {
-        return (val, op.to_owned(), true);
+        return (val, op, true);
     }
     if op == OP_GT || op == OP_GE || op == OP_NE {
         val = match &val {
@@ -241,21 +241,20 @@ pub fn handle_unsigned_col(ft: &FieldType, mut val: Datum, op: &str) -> (Datum, 
             Datum::Decimal(_) => Datum::Decimal(tidb_datatype::Decimal::from_int(0)),
             other => other.clone(),
         };
-        return (val, OP_GE.to_owned(), true);
+        return (val, OP_GE, true);
     }
-    (val, op.to_owned(), false)
+    (val, op, false)
 }
 
 /// Go `handleBoundCol`: a SIGNED int column against a beyond-`MaxInt64`
 /// unsigned constant clamps NE/LE/LT to `<= MaxInt64` and invalidates
 /// GT/GE; a `FLOAT` column clamps at the `f32` domain the same way.
 #[must_use]
-pub fn handle_bound_col(ft: &FieldType, mut val: Datum, op: &str) -> (Datum, String, bool) {
+pub fn handle_bound_col<'a>(ft: &FieldType, mut val: Datum, mut op: &'a str) -> (Datum, &'a str, bool) {
     let is_unsigned = ft.flags() & tidb_datatype::FieldTypeFlags::UNSIGNED != 0;
     if is_unsigned {
-        return (val, op.to_owned(), true);
+        return (val, op, true);
     }
-    let mut op = op.to_owned();
     match ft.code() {
         FieldTypeCode::Tiny
         | FieldTypeCode::Short
@@ -264,10 +263,10 @@ pub fn handle_bound_col(ft: &FieldType, mut val: Datum, op: &str) -> (Datum, Str
         | FieldTypeCode::LongLong => {
             if let Datum::UInt(v) = &val {
                 if *v > i64::MAX as u64 {
-                    match op.as_str() {
+                    match op {
                         OP_GT | OP_GE => return (val, op, false),
                         OP_NE | OP_LE | OP_LT => {
-                            op = OP_LE.to_owned();
+                            op = OP_LE;
                             val = Datum::Int(i64::MAX);
                         }
                         _ => {}
@@ -278,19 +277,19 @@ pub fn handle_bound_col(ft: &FieldType, mut val: Datum, op: &str) -> (Datum, Str
         FieldTypeCode::Float => {
             if let Datum::Real(v) = &val {
                 if *v > f64::from(f32::MAX) {
-                    match op.as_str() {
+                    match op {
                         OP_GT | OP_GE => return (val, op, false),
                         OP_NE | OP_LE | OP_LT => {
-                            op = OP_LE.to_owned();
+                            op = OP_LE;
                             val = Datum::Float32(f64::from(f32::MAX));
                         }
                         _ => {}
                     }
                 } else if *v < f64::from(-f32::MAX) {
-                    match op.as_str() {
+                    match op {
                         OP_LE | OP_LT => return (val, op, false),
                         OP_GT | OP_GE | OP_NE => {
-                            op = OP_GE.to_owned();
+                            op = OP_GE;
                             val = Datum::Float32(f64::from(-f32::MAX));
                         }
                         _ => {}
@@ -323,55 +322,47 @@ pub fn cut_prefix_for_points(points: &mut [Point], length: i64, tp: &FieldType) 
     }
 }
 
-/// Go `builder.mergeSorted`: one pass of merge-sort over two sorted point
-/// lists.
-fn merge_sorted(
-    a: &[Point],
-    b: &[Point],
-    collator: Collation,
-) -> Result<Vec<Point>, tidb_datatype::DatumValueError> {
-    let mut ret = Vec::with_capacity(a.len() + b.len());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        let less = range_point_cmp(&a[i], &b[j], collator)?;
-        if less == std::cmp::Ordering::Less {
-            ret.push(a[i].clone());
-            i += 1;
-        } else {
-            ret.push(b[j].clone());
-            j += 1;
-        }
-    }
-    ret.extend_from_slice(&a[i..]);
-    ret.extend_from_slice(&b[j..]);
-    Ok(ret)
-}
-
-/// Go `builder.merge`: sweep the merged points counting open intervals —
-/// a union keeps stretches covered by AT LEAST one input, an intersection
-/// stretches covered by BOTH.
+/// Go `builder.merge`: sweep two sorted point slices in one streaming pass
+/// without materializing an intermediate merged buffer. A union keeps stretches
+/// covered by AT LEAST one input, an intersection stretches covered by BOTH.
 fn merge_points(
     a: &[Point],
     b: &[Point],
     union: bool,
     collator: Collation,
 ) -> Result<Vec<Point>, tidb_datatype::DatumValueError> {
-    let merged = merge_sorted(a, b, collator)?;
     let required_in_range_count = if union { 1 } else { 2 };
-    let mut in_range_count = 0;
-    let mut result = Vec::new();
-    for val in merged {
+    let mut in_range_count = 0usize;
+    let mut result = Vec::with_capacity(if union { a.len() + b.len() } else { a.len().min(b.len()) });
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut step = |val: &Point| {
         if val.start {
             in_range_count += 1;
             if in_range_count == required_in_range_count {
-                result.push(val);
+                result.push(val.clone());
             }
         } else {
             if in_range_count == required_in_range_count {
-                result.push(val);
+                result.push(val.clone());
             }
             in_range_count -= 1;
         }
+    };
+    while i < a.len() && j < b.len() {
+        let less = range_point_cmp(&a[i], &b[j], collator)?;
+        if less == std::cmp::Ordering::Less {
+            step(&a[i]);
+            i += 1;
+        } else {
+            step(&b[j]);
+            j += 1;
+        }
+    }
+    for val in &a[i..] {
+        step(val);
+    }
+    for val in &b[j..] {
+        step(val);
     }
     Ok(result)
 }
@@ -662,10 +653,10 @@ impl<'a> Builder<'a> {
     /// Go `refineValueAndOp`: re-collate a string constant to the column's
     /// collation, and adjust 2-digit/overflowed YEAR constants together
     /// with the operator.
-    fn refine_value_and_op(
+    fn refine_value_and_op<'b>(
         col_type: &FieldType,
         value: &mut Datum,
-        op: &mut String,
+        op: &mut &'b str,
         evaluator: &ExpressionEvaluator<'_>,
     ) -> Result<(), ()> {
         if col_type.eval_type() == EvalType::String {
@@ -723,15 +714,15 @@ impl<'a> Builder<'a> {
                     if out_of_range {
                         // The adjusted constant may need the operator to
                         // move with it (`col < 2156` becomes `col <= 2155`).
-                        match op.as_str() {
+                        match *op {
                             OP_GT => {
                                 if new_int > pre_value {
-                                    *op = OP_GE.to_owned();
+                                    *op = OP_GE;
                                 }
                             }
                             OP_LT => {
                                 if new_int < pre_value {
-                                    *op = OP_LE.to_owned();
+                                    *op = OP_LE;
                                 }
                             }
                             OP_GE | OP_LE => {}
@@ -754,23 +745,24 @@ impl<'a> Builder<'a> {
         prefix_len: i64,
         convert_to_sort_key: bool,
     ) -> Vec<Point> {
-        let (column, constant, mut op) = if let Expression::Column(col) = &scalar.args[0] {
-            let constant = &scalar.args[1];
-            (col, constant, scalar.func_name.lowercase().to_owned())
-        } else if let Expression::Column(col) = &scalar.args[1] {
-            let constant = &scalar.args[0];
-            // The mirrored operand order flips the inequality.
-            let op = match scalar.func_name.lowercase() {
-                "ge" => OP_LE,
-                "gt" => OP_LT,
-                "lt" => OP_GT,
-                "le" => OP_GE,
-                other => other,
+        let (column, constant, mut op): (_, _, &str) =
+            if let Expression::Column(col) = &scalar.args[0] {
+                let constant = &scalar.args[1];
+                (col, constant, scalar.func_name.lowercase())
+            } else if let Expression::Column(col) = &scalar.args[1] {
+                let constant = &scalar.args[0];
+                // The mirrored operand order flips the inequality.
+                let op = match scalar.func_name.lowercase() {
+                    "ge" => OP_LE,
+                    "gt" => OP_LT,
+                    "lt" => OP_GT,
+                    "le" => OP_GE,
+                    other => other,
+                };
+                (col, constant, op)
+            } else {
+                return Vec::new();
             };
-            (col, &scalar.args[0], op.to_owned())
-        } else {
-            return Vec::new();
-        };
         let Some(ft) = column.ret_type.as_ref() else {
             return Vec::new();
         };
@@ -791,20 +783,20 @@ impl<'a> Builder<'a> {
             return Vec::new();
         }
 
-        let (value, op, valid) = handle_unsigned_col(ft, value, &op);
+        let (value, op, valid) = handle_unsigned_col(ft, value, op);
         if !valid {
             return Vec::new();
         }
-        let (value, op, valid) = handle_bound_col(ft, value, &op);
+        let (value, op, valid) = handle_bound_col(ft, value, op);
         if !valid {
             return Vec::new();
         }
 
         if ft.code() == FieldTypeCode::Enum && ft.eval_type() == EvalType::String {
-            return handle_enum_from_bin_op(ft, &value, &op);
+            return handle_enum_from_bin_op(ft, &value, op);
         }
 
-        let mut res = match op.as_str() {
+        let mut res = match op {
             OP_NULL_EQ if matches!(value, Datum::Null) => vec![
                 Point {
                     start: true,

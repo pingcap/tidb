@@ -507,7 +507,9 @@ impl InfoSchemaV2 {
     }
     /// Go `infoschemaV2.keepAlive`.
     pub fn keep_alive(&self) {
-        self.data.recent_min_ts.fetch_min(self.ts, Ordering::AcqRel);
+        if self.data.recent_min_ts.load(Ordering::Relaxed) > self.ts {
+            self.data.recent_min_ts.fetch_min(self.ts, Ordering::AcqRel);
+        }
     }
     /// Go `infoschemaV2.TableByName`'s resident identity lookup.
     pub fn table_item_by_name(&self, schema: &str, table: &str) -> Option<TableItem> {
@@ -854,7 +856,9 @@ pub(crate) struct ReaderPins {
 }
 impl Clone for ReaderPins {
     fn clone(&self) -> Self {
-        Self::default()
+        Self {
+            entries: self.entries.clone_empty(),
+        }
     }
 }
 impl ReaderPins {
@@ -869,14 +873,41 @@ impl ReaderPins {
     ) -> Result<Option<(&'a crate::CatalogTableKey, &'a Arc<CachedTable>)>, ClusterCatalogError>
     {
         is.keep_alive();
-        let Some(item) = is.table_item_by_name(&key.database, &key.table) else {
-            return Ok(None);
-        };
+        // A pinned table was visible at this reader's schema version, which
+        // never changes (a new image starts with new pins), so a repeated
+        // lookup is served from the pins without searching the name index.
         if let Some(entry) = self.entries.get(key) {
             return Ok(Some(entry));
         }
+        let Some(item) = is.table_item_by_name(&key.database, &key.table) else {
+            return Ok(None);
+        };
         let table = is.table_for_item(&item, refill)?;
         Ok(Some(self.entries.insert(key.clone(), table)))
+    }
+    pub fn get_entry_by_strs<'a>(
+        &'a self,
+        is: &InfoSchemaV2,
+        database: &str,
+        table: &str,
+        refill: bool,
+    ) -> Result<Option<(&'a crate::CatalogTableKey, &'a Arc<CachedTable>)>, ClusterCatalogError>
+    {
+        is.keep_alive();
+        if let Some(entry) = self.entries.get_by_strs(database, table) {
+            return Ok(Some(entry));
+        }
+        let Some(item) = is.table_item_by_name(database, table) else {
+            return Ok(None);
+        };
+        let loaded = is.table_for_item(&item, refill)?;
+        Ok(Some(self.entries.insert(
+            crate::CatalogTableKey {
+                database: database.to_owned(),
+                table: table.to_owned(),
+            },
+            loaded,
+        )))
     }
     pub fn get<'a>(
         &'a self,
@@ -884,6 +915,15 @@ impl ReaderPins {
         key: &crate::CatalogTableKey,
     ) -> Result<Option<&'a Arc<CachedTable>>, ClusterCatalogError> {
         self.get_entry(is, key, true)
+            .map(|entry| entry.map(|(_, table)| table))
+    }
+    pub fn get_by_strs<'a>(
+        &'a self,
+        is: &InfoSchemaV2,
+        database: &str,
+        table: &str,
+    ) -> Result<Option<&'a Arc<CachedTable>>, ClusterCatalogError> {
+        self.get_entry_by_strs(is, database, table, true)
             .map(|entry| entry.map(|(_, table)| table))
     }
 }
@@ -913,19 +953,37 @@ impl<T> Default for BorrowCache<T> {
     }
 }
 impl<T> BorrowCache<T> {
-    fn hash(&self, key: &crate::CatalogTableKey) -> u64 {
-        use std::hash::BuildHasher;
-        self.hash.hash_one(key)
+    pub(crate) fn clone_empty(&self) -> Self {
+        Self {
+            root: std::sync::OnceLock::new(),
+            hash: self.hash.clone(),
+        }
     }
+    #[inline]
+    fn hash_parts(&self, database: &str, table: &str) -> u64 {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut hasher = self.hash.build_hasher();
+        database.hash(&mut hasher);
+        table.hash(&mut hasher);
+        hasher.finish()
+    }
+    #[inline]
+    fn hash(&self, key: &crate::CatalogTableKey) -> u64 {
+        self.hash_parts(&key.database, &key.table)
+    }
+    #[inline]
     pub fn get(&self, key: &crate::CatalogTableKey) -> Option<(&crate::CatalogTableKey, &T)> {
-        let hash = self.hash(key);
+        self.get_by_strs(&key.database, &key.table)
+    }
+    pub fn get_by_strs(&self, database: &str, table: &str) -> Option<(&crate::CatalogTableKey, &T)> {
+        let hash = self.hash_parts(database, table);
         let mut cell = &self.root;
         loop {
             let node = cell.get()?;
-            match (hash, &key.database, &key.table).cmp(&(
+            match (hash, database, table).cmp(&(
                 node.hash,
-                &node.key.database,
-                &node.key.table,
+                node.key.database.as_str(),
+                node.key.table.as_str(),
             )) {
                 std::cmp::Ordering::Equal => return Some((&node.key, &node.value)),
                 std::cmp::Ordering::Less => cell = &node.left,

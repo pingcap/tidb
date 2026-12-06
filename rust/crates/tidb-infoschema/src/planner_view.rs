@@ -254,28 +254,69 @@ impl LazyPlannerSchema {
     fn new(source: infoschema_v2::InfoSchemaV2) -> Self {
         Self { source, entries: Default::default() }
     }
-    fn get(&self, key: &CatalogTableKey) -> Result<Option<&LazySource>, cluster_catalog::ClusterCatalogError> {
+    fn get_by_strs(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Option<&LazySource>, cluster_catalog::ClusterCatalogError> {
         self.source.keep_alive();
-        if self.source.table_item_by_name(&key.database, &key.table).is_none() { return Ok(None); }
-        if let Some((_, entry)) = self.entries.get(key) { return Ok(Some(entry)); }
-        {
-            let entry = self.source.table_by_name(&key.database, &key.table, None)?;
-            // Go `tryLockMDLAndUpdateSchemaIfNecessary`: a loaded table in
-            // an intermediate DDL state is not visible to SQL planning.
-            if entry.info.read().state != tidb_model::SchemaState::PUBLIC { return Ok(None); }
-            let db = self.source.schema_by_name(&key.database).expect("table identity owns its schema");
-            let value = match entry.table.as_ref() {
-                TableEntry::Kv(table) => LazySource::Table(kv_source_table(table, db.read().name.original(), db.clone())),
-                TableEntry::View(view) => LazySource::View(crate::table_source::SourceView {
-                    db_name: db.read().name.original().to_owned(), view_name: view.name.clone(), select_sql: view.select_sql.clone(),
-                    table_id: view.id, columns: view.columns.iter().enumerate().map(|(offset, (name, ret_type))| memory_column(offset, name, ret_type)).collect(),
-                    definer_user: view.definer_user.clone(), definer_host: view.definer_host.clone(), security_definer: view.security.eq_ignore_ascii_case("DEFINER"),
-                    ..Default::default()
-                }),
-                TableEntry::Sequence(sequence) => LazySource::Sequence(sequence.name.clone(), sequence.id),
-            };
-            Ok(Some(self.entries.insert(key.clone(), value).1))
+        if let Some((_, entry)) = self.entries.get_by_strs(database, table) {
+            return Ok(Some(entry));
         }
+        if self.source.table_item_by_name(database, table).is_none() {
+            return Ok(None);
+        }
+        let entry = self.source.table_by_name(database, table, None)?;
+        // Go `tryLockMDLAndUpdateSchemaIfNecessary`: a loaded table in
+        // an intermediate DDL state is not visible to SQL planning.
+        if entry.info.read().state != tidb_model::SchemaState::PUBLIC {
+            return Ok(None);
+        }
+        let db = self
+            .source
+            .schema_by_name(database)
+            .expect("table identity owns its schema");
+        let value = match entry.table.as_ref() {
+            TableEntry::Kv(table) => {
+                LazySource::Table(kv_source_table(table, db.read().name.original(), db.clone()))
+            }
+            TableEntry::View(view) => LazySource::View(crate::table_source::SourceView {
+                db_name: db.read().name.original().to_owned(),
+                view_name: view.name.clone(),
+                select_sql: view.select_sql.clone(),
+                table_id: view.id,
+                columns: view
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, (name, ret_type))| memory_column(offset, name, ret_type))
+                    .collect(),
+                definer_user: view.definer_user.clone(),
+                definer_host: view.definer_host.clone(),
+                security_definer: view.security.eq_ignore_ascii_case("DEFINER"),
+                ..Default::default()
+            }),
+            TableEntry::Sequence(sequence) => {
+                LazySource::Sequence(sequence.name.clone(), sequence.id)
+            }
+        };
+        Ok(Some(
+            self.entries
+                .insert(
+                    CatalogTableKey {
+                        database: database.to_owned(),
+                        table: table.to_owned(),
+                    },
+                    value,
+                )
+                .1,
+        ))
+    }
+    fn get(
+        &self,
+        key: &CatalogTableKey,
+    ) -> Result<Option<&LazySource>, cluster_catalog::ClusterCatalogError> {
+        self.get_by_strs(&key.database, &key.table)
     }
 }
 impl PlannerSchemaView {
@@ -304,6 +345,77 @@ impl PlannerSchemaView {
         if let Some(lazy) = &self.lazy { lazy.get(key).map_err(|e| e.to_mysql_error())?; }
         Ok(())
     }
+    #[inline]
+    fn lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
+        if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            std::borrow::Cow::Borrowed(s)
+        } else {
+            std::borrow::Cow::Owned(s.go_to_lower())
+        }
+    }
+
+    fn try_find_table_in<'a>(
+        &'a self,
+        image: &'a PlannerSchemaImage,
+        db: &str,
+        table: &str,
+    ) -> Result<Option<&'a crate::table_source::SourceTable>, tidb_terror::MysqlError> {
+        let db_l = Self::lower_cow(db);
+        let tbl_l = Self::lower_cow(table);
+        if !image.tables.is_empty() || !image.views.is_empty() || !image.sequences.is_empty() {
+            let key = CatalogTableKey {
+                database: db_l.as_ref().to_owned(),
+                table: tbl_l.as_ref().to_owned(),
+            };
+            if let Some(t) = image.tables.get(&key) {
+                return Ok(Some(t));
+            }
+            if image.views.contains_key(&key) || image.sequences.contains_key(&key) {
+                return Ok(None);
+            }
+        }
+        if let Some(lazy) = &self.lazy {
+            if let Some(LazySource::Table(t)) = lazy
+                .get_by_strs(&db_l, &tbl_l)
+                .map_err(|e| e.to_mysql_error())?
+            {
+                return Ok(Some(t));
+            }
+        }
+        Ok(None)
+    }
+
+    fn try_find_view_in<'a>(
+        &'a self,
+        image: &'a PlannerSchemaImage,
+        db: &str,
+        table: &str,
+    ) -> Result<Option<&'a crate::table_source::SourceView>, tidb_terror::MysqlError> {
+        let db_l = Self::lower_cow(db);
+        let tbl_l = Self::lower_cow(table);
+        if !image.tables.is_empty() || !image.views.is_empty() || !image.sequences.is_empty() {
+            let key = CatalogTableKey {
+                database: db_l.as_ref().to_owned(),
+                table: tbl_l.as_ref().to_owned(),
+            };
+            if let Some(v) = image.views.get(&key) {
+                return Ok(Some(v));
+            }
+            if image.tables.contains_key(&key) || image.sequences.contains_key(&key) {
+                return Ok(None);
+            }
+        }
+        if let Some(lazy) = &self.lazy {
+            if let Some(LazySource::View(v)) = lazy
+                .get_by_strs(&db_l, &tbl_l)
+                .map_err(|e| e.to_mysql_error())?
+            {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+
     fn find_table<'a>(&'a self, image: &'a PlannerSchemaImage, key: &CatalogTableKey) -> Option<&'a crate::table_source::SourceTable> {
         image.tables.get(key).or_else(|| match self.lazy_source(image, key)? { LazySource::Table(table) => Some(table), _ => None })
     }
@@ -317,16 +429,13 @@ impl PlannerSchemaView {
 
 impl crate::table_source::TableSource for PlannerCatalog {
     fn try_find_table(&self, db: &str, table: &str) -> Result<Option<&crate::table_source::SourceTable>, tidb_terror::MysqlError> {
-        self.view.ensure_loaded(&self.view.image, &CatalogTableKey::new(db, table))?;
-        Ok(self.find_table(db, table))
+        self.view.try_find_table_in(&self.view.image, db, table)
     }
     fn try_find_view(&self, db: &str, table: &str) -> Result<Option<&crate::table_source::SourceView>, tidb_terror::MysqlError> {
-        self.view.ensure_loaded(&self.view.image, &CatalogTableKey::new(db, table))?;
-        Ok(self.find_view(db, table))
+        self.view.try_find_view_in(&self.view.image, db, table)
     }
     fn try_find_table_ignoring_local_temporary(&self, db: &str, table: &str) -> Result<Option<&crate::table_source::SourceTable>, tidb_terror::MysqlError> {
-        self.view.ensure_loaded(self.view.detached(), &CatalogTableKey::new(db, table))?;
-        Ok(self.find_table_ignoring_local_temporary(db, table))
+        self.view.try_find_table_in(self.view.detached(), db, table)
     }
 
     fn current_database(&self) -> &str {

@@ -300,7 +300,7 @@ impl IndexJoinRuntimeProp {
     pub fn hash_code(&self) -> Vec<u8> {
         let mut code = Vec::new();
         for expression in &self.other_conditions {
-            code.extend_from_slice(expression.clone().hash_code());
+            expression.write_hash_code(&mut code);
         }
         for column in self.outer_join_keys.iter().chain(&self.inner_join_keys) {
             encode_column_id(&mut code, column.unique_id);
