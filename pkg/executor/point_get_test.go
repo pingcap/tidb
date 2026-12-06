@@ -377,3 +377,19 @@ func TestWithTiDBSnapshot(t *testing.T) {
 
 	tk.MustQuery("select * from xx").Check(testkit.Rows("1", "7"))
 }
+
+func TestPointGetReopenInCorrelatedApply(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t1, t2")
+	tk.MustExec("create table t1 (a int primary key)")
+	tk.MustExec("create table t2 (id int primary key, b int)")
+	tk.MustExec("insert into t1 values (1), (2), (3)")
+	tk.MustExec("insert into t2 values (1, 10), (2, 20), (3, 30)")
+	tk.MustQuery("select a, (select b from t2 where t2.id = t1.a) from t1 order by a").Check(testkit.Rows(
+		"1 10",
+		"2 20",
+		"3 30",
+	))
+}
