@@ -153,6 +153,7 @@ const BDR_ACTION_ENTRIES: &[(DDLBDRType, &[ActionType])] = &[
             ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
             ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW,
             ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE,
+            ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL,
             ActionType::ACTION_ALTER_TABLE_MODE,
             ActionType::ACTION_REFRESH_META,
             ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY,

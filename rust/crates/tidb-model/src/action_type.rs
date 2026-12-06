@@ -227,6 +227,9 @@ impl ActionType {
     pub const ACTION_CREATE_MATERIALIZED_VIEW_SHADOW: ActionType = ActionType(93);
     /// Go master `ActionDropMaterializedViewShadow`.
     pub const ACTION_DROP_MATERIALIZED_VIEW_SHADOW: ActionType = ActionType(94);
+    /// Go master `ActionRecalculateStorageClassInterval` (4c09a9cb69e),
+    /// reserved for storage class interval recalculation.
+    pub const ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL: ActionType = ActionType(96);
 }
 
 /// Go `ActionMap`: the display name of each DDL action.
@@ -443,6 +446,7 @@ pub const ACTION_MAP: &[(ActionType, &str)] = &[
     ),
     (ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW, "create materialized view shadow table"),
     (ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW, "drop materialized view shadow table"),
+    (ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL, "recalculate storage class interval"),
     (
         ActionType::DEPRECATEDACTION_ALTER_TABLE_ALTER_PARTITION,
         "alter partition",
@@ -562,8 +566,9 @@ mod tests {
             ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
             ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW,
             ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW,
+            ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL,
         ];
-        assert_eq!(declared.len(), 94);
+        assert_eq!(declared.len(), 95);
         assert!(declared
             .iter()
             .all(|action| !(200..256).contains(&u16::from(action.0))));
