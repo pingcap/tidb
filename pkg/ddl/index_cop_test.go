@@ -114,3 +114,94 @@ func TestAddIndexFetchRowsFromCoprocessor(t *testing.T) {
 		require.Equal(t, vals[i][0].GetInt64(), int64(i))
 	}
 }
+
+func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	tk.MustExec("create table t (id bigint primary key, j json)")
+	tk.MustExec(`insert into t values
+		(1, '{"tags": [10, 20, 20], "name": "alice", "payload": "very-large-unused-payload-1"}'),
+		(2, '{"tags": [], "name": "bob", "payload": "very-large-unused-payload-2"}'),
+		(3, '{"name": "carol", "payload": "very-large-unused-payload-3"}'),
+		(4, null)`)
+
+	// Add an MV index and a JSON expression index, then verify ADMIN CHECK TABLE.
+	tk.MustExec("alter table t add index idx_mv ((cast(j->'$.tags' as signed array)))")
+	tk.MustExec("alter table t add index idx_name ((cast(j->>'$.name' as char(32))))")
+	tk.MustExec("admin check table t")
+
+	// Verify the coprocessor scan actually pushed JSON_EXTRACT in Projection so
+	// the returned JSON column contains only the extracted sub-document.
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	tblInfo := tbl.Meta()
+	mvIdx := tblInfo.FindIndexByName("idx_mv")
+	require.NotNil(t, mvIdx)
+
+	copCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tblInfo, []*model.IndexInfo{mvIdx}, "")
+	require.NoError(t, err)
+	require.NotEmpty(t, copCtx.GetBase().ProjectionExprs)
+
+	startKey := tbl.RecordPrefix()
+	endKey := startKey.PrefixNext()
+	copChunk, err := FetchChunk4Test(copCtx, tbl.(table.PhysicalTable), startKey, endKey, store, 10)
+	require.NoError(t, err)
+	require.Equal(t, 4, copChunk.NumRows())
+
+	// Column 1 is the in-place projected JSON_EXTRACT(j, '$.tags'), NOT the full doc.
+	require.Equal(t, "[10, 20, 20]", copChunk.GetRow(0).GetJSON(1).String())
+	require.Equal(t, "[]", copChunk.GetRow(1).GetJSON(1).String())
+	require.True(t, copChunk.GetRow(2).IsNull(1))
+	require.True(t, copChunk.GetRow(3).IsNull(1))
+
+	// Column 2 is the virtual generated column filled by FillVirtualColumnValue.
+	require.Equal(t, "[10, 20, 20]", copChunk.GetRow(0).GetJSON(2).String())
+	require.Equal(t, "[]", copChunk.GetRow(1).GetJSON(2).String())
+	require.True(t, copChunk.GetRow(2).IsNull(2))
+	require.True(t, copChunk.GetRow(3).IsNull(2))
+
+	// Verify multi-index sharing the same JSON_EXTRACT path still pushes down.
+	tk.MustExec("alter table t add index idx_tags_len ((json_length(j->'$.tags')))")
+	tbl, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	tblInfo = tbl.Meta()
+	mvIdx = tblInfo.FindIndexByName("idx_mv")
+	tagsLenIdx := tblInfo.FindIndexByName("idx_tags_len")
+	require.NotNil(t, tagsLenIdx)
+	sharedPathCopCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tblInfo, []*model.IndexInfo{mvIdx, tagsLenIdx}, "")
+	require.NoError(t, err)
+	require.NotEmpty(t, sharedPathCopCtx.GetBase().ProjectionExprs)
+
+	// Verify multi-index with different paths skips pushdown and passes ADMIN CHECK TABLE.
+	nameIdx := tblInfo.FindIndexByName("idx_name")
+	require.NotNil(t, nameIdx)
+	multiCopCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tblInfo, []*model.IndexInfo{mvIdx, nameIdx}, "")
+	require.NoError(t, err)
+	require.Nil(t, multiCopCtx.GetBase().ProjectionExprs)
+
+	// Verify index referencing raw JSON outside JSON_EXTRACT skips pushdown.
+	tk.MustExec("alter table t add index idx_len ((json_length(j)))")
+	tbl, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	lenIdx := tbl.Meta().FindIndexByName("idx_len")
+	require.NotNil(t, lenIdx)
+	lenCopCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tbl.Meta(), []*model.IndexInfo{lenIdx}, "")
+	require.NoError(t, err)
+	require.Nil(t, lenCopCtx.GetBase().ProjectionExprs)
+
+	// Verify partial index condition referencing raw JSON skips pushdown.
+	tk.MustExec("create table t_partial (id bigint primary key, j json, index idx_partial ((cast(j->'$.tags' as signed array))) where j is not null)")
+	tblPartial, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_partial"))
+	require.NoError(t, err)
+	partialIdx := tblPartial.Meta().FindIndexByName("idx_partial")
+	require.NotNil(t, partialIdx)
+	partialCopCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tblPartial.Meta(), []*model.IndexInfo{partialIdx}, "")
+	require.NoError(t, err)
+	require.Nil(t, partialCopCtx.GetBase().ProjectionExprs)
+
+	tk.MustExec("alter table t drop index idx_mv, drop index idx_name, drop index idx_tags_len, drop index idx_len")
+	tk.MustExec("alter table t add index idx_mv ((cast(j->'$.tags' as signed array))), add index idx_name ((cast(j->>'$.name' as char(32))))")
+	tk.MustExec("admin check table t")
+}

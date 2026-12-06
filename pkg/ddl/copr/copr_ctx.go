@@ -22,6 +22,7 @@ import (
 	_ "github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
 )
@@ -54,6 +55,14 @@ type CopContextBase struct {
 	HandleOutputOffsets         []int
 	VirtualColumnsOutputOffsets []int
 	VirtualColumnsFieldTypes    []*types.FieldType
+
+	// ProjectionExprs holds TiKV projection expressions when a JSON base column
+	// can be replaced in-place by a single JSON_EXTRACT sub-expression used by
+	// virtual generated columns. Nil when no projection pushdown applies.
+	ProjectionExprs []expression.Expression
+	// ProjectedExprColumnInfos mirrors ExprColumnInfos with pushed-down
+	// JSON_EXTRACT sub-expressions rewritten to reference the projected column.
+	ProjectedExprColumnInfos []*expression.Column
 }
 
 // CopContextSingleIndex is the coprocessor context for single index.
@@ -139,6 +148,18 @@ func NewCopContextBase(
 	hdColOffsets := resolveIndicesForHandle(expColInfos, handleIDs)
 	vColOffsets, vColFts := collectVirtualColumnOffsetsAndTypes(exprCtx.GetEvalCtx(), expColInfos)
 
+	directNeededIDs := make(map[int64]struct{}, len(handleIDs)+len(idxCols))
+	for _, id := range handleIDs {
+		directNeededIDs[id] = struct{}{}
+	}
+	for _, idxCol := range idxCols {
+		col := tblInfo.Columns[idxCol.Offset]
+		if !col.IsVirtualGenerated() {
+			directNeededIDs[col.ID] = struct{}{}
+		}
+	}
+	projExprs, projExpCols := buildJSONExtractProjection(exprCtx, colInfos, expColInfos, vColOffsets, directNeededIDs)
+
 	return &CopContextBase{
 		TableInfo:                   tblInfo,
 		PrimaryKeyInfo:              primaryIdx,
@@ -151,6 +172,8 @@ func NewCopContextBase(
 		HandleOutputOffsets:         hdColOffsets,
 		VirtualColumnsOutputOffsets: vColOffsets,
 		VirtualColumnsFieldTypes:    vColFts,
+		ProjectionExprs:             projExprs,
+		ProjectedExprColumnInfos:    projExpCols,
 	}, nil
 }
 
@@ -432,4 +455,145 @@ func (c *CopContextBase) GetSchemaAndNames() (*expression.Schema, types.NameSlic
 	schema := expression.NewSchema(exprColumns...)
 
 	return schema, names
+}
+
+type jsonExtractCandidate struct {
+	expr       *expression.ScalarFunction
+	ineligible bool
+}
+
+// buildJSONExtractProjection replaces a JSON base column in-place with a single
+// constant-path JSON_EXTRACT expression in TiKV's projection when every
+// reference to that column comes from the same JSON_EXTRACT call in virtual
+// generated columns. Keeping the column count and FieldTypes unchanged allows
+// buildDAGPB to fall back cleanly to TableScan if projection pushdown is skipped.
+func buildJSONExtractProjection(
+	exprCtx exprctx.BuildContext,
+	colInfos []*model.ColumnInfo,
+	expColInfos []*expression.Column,
+	vColOffsets []int,
+	directNeededIDs map[int64]struct{},
+) ([]expression.Expression, []*expression.Column) {
+	if len(vColOffsets) == 0 {
+		return nil, nil
+	}
+	candidates := make(map[int]*jsonExtractCandidate)
+	for i, col := range colInfos {
+		if col.IsVirtualGenerated() || col.GetType() != mysql.TypeJSON {
+			continue
+		}
+		if _, needed := directNeededIDs[col.ID]; needed {
+			continue
+		}
+		candidates[i] = &jsonExtractCandidate{}
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	evalCtx := exprCtx.GetEvalCtx()
+	for _, vOff := range vColOffsets {
+		collectJSONExtractCandidates(evalCtx, expColInfos[vOff].VirtualExpr, candidates)
+	}
+
+	pushed := make(map[int]*expression.ScalarFunction, len(candidates))
+	for scanIdx, cand := range candidates {
+		if !cand.ineligible && cand.expr != nil {
+			pushed[scanIdx] = cand.expr
+		}
+	}
+	if len(pushed) == 0 {
+		return nil, nil
+	}
+
+	projExprs := make([]expression.Expression, len(colInfos))
+	for i, col := range expColInfos {
+		if extractExpr, ok := pushed[i]; ok {
+			projExprs[i] = extractExpr.Clone()
+			continue
+		}
+		projCol := col.Clone().(*expression.Column)
+		projCol.Index = i
+		projExprs[i] = projCol
+	}
+
+	projExpCols := make([]*expression.Column, len(expColInfos))
+	copy(projExpCols, expColInfos)
+	for _, vOff := range vColOffsets {
+		col := expColInfos[vOff].Clone().(*expression.Column)
+		col.VirtualExpr = rewritePushedJSONExtract(evalCtx, col.VirtualExpr, pushed)
+		projExpCols[vOff] = col
+	}
+	return projExprs, projExpCols
+}
+
+func matchPushableJSONExtract(expr expression.Expression, candidates map[int]*jsonExtractCandidate) (int, *expression.ScalarFunction, bool) {
+	sf, ok := expr.(*expression.ScalarFunction)
+	if !ok || sf.FuncName.L != ast.JSONExtract {
+		return 0, nil, false
+	}
+	args := sf.GetArgs()
+	col, ok := args[0].(*expression.Column)
+	if !ok {
+		return 0, nil, false
+	}
+	if _, ok := candidates[col.Index]; !ok {
+		return 0, nil, false
+	}
+	for _, arg := range args[1:] {
+		c, ok := arg.(*expression.Constant)
+		if !ok || c.DeferredExpr != nil || c.ParamMarker != nil {
+			return 0, nil, false
+		}
+	}
+	return col.Index, sf, true
+}
+
+func collectJSONExtractCandidates(evalCtx expression.EvalContext, expr expression.Expression, candidates map[int]*jsonExtractCandidate) {
+	if scanIdx, sf, ok := matchPushableJSONExtract(expr, candidates); ok {
+		cand := candidates[scanIdx]
+		if cand.ineligible {
+			return
+		}
+		if cand.expr == nil {
+			cand.expr = sf
+		} else if !cand.expr.Equal(evalCtx, sf) {
+			cand.ineligible = true
+		}
+		return
+	}
+	switch x := expr.(type) {
+	case *expression.Column:
+		if cand, ok := candidates[x.Index]; ok {
+			cand.ineligible = true
+		}
+	case *expression.ScalarFunction:
+		for _, arg := range x.GetArgs() {
+			collectJSONExtractCandidates(evalCtx, arg, candidates)
+		}
+	}
+}
+
+func rewritePushedJSONExtract(evalCtx expression.EvalContext, expr expression.Expression, pushed map[int]*expression.ScalarFunction) expression.Expression {
+	sf, ok := expr.(*expression.ScalarFunction)
+	if !ok {
+		return expr
+	}
+	if sf.FuncName.L == ast.JSONExtract {
+		if col, ok := sf.GetArgs()[0].(*expression.Column); ok {
+			if extractExpr, ok := pushed[col.Index]; ok && extractExpr.Equal(evalCtx, sf) {
+				return &expression.Column{
+					ID:      col.ID,
+					Index:   col.Index,
+					RetType: sf.GetType(evalCtx).Clone(),
+				}
+			}
+		}
+	}
+	cloned := sf.Clone().(*expression.ScalarFunction)
+	args := cloned.GetArgs()
+	for i, arg := range args {
+		args[i] = rewritePushedJSONExtract(evalCtx, arg, pushed)
+	}
+	return cloned
 }
