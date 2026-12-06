@@ -3058,7 +3058,7 @@ func (s stmtLabelAlias) stmtLabelDumpTriggerCheck(config *traceevent.DumpTrigger
 // resetStmtTraceID generates a new trace ID for the current statement,
 // injects it into the session context for cross-statement correlation, and returns the previous trace ID.
 func resetStmtTraceID(ctx context.Context, se *session) (context.Context, []byte) {
-	if tracing.GetEnabledCategories() == 0 && !traceevent.IsFlightRecorderEnabled() {
+	if tracing.GetEnabledCategories() == 0 && !traceevent.IsFlightRecorderEnabled() && !tracing.HasRegionTracing(ctx) {
 		se.currentCtx = ctx
 		se.sessionVars.PrevTraceID = nil
 		return ctx, nil
