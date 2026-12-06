@@ -797,3 +797,29 @@ func TestRedactMaskingDiagnostics(t *testing.T) {
 	require.Same(t, cases[0].err, sc.GetWarnings()[0].Err)
 	require.Same(t, plain, sc.GetWarnings()[1].Err)
 }
+
+type panickingWarnHandler struct {
+	*contextutil.StaticWarnHandler
+	shouldPanic bool
+}
+
+func (h *panickingWarnHandler) Reset() {
+	if h.shouldPanic {
+		panic("boom")
+	}
+	h.StaticWarnHandler.Reset()
+}
+
+func TestStmtCtxResetUnlocksBeforeWarnHandlerReset(t *testing.T) {
+	sc := stmtctx.NewStmtCtx()
+	wh := &panickingWarnHandler{
+		StaticWarnHandler: contextutil.NewStaticWarnHandler(0),
+		shouldPanic:       true,
+	}
+	sc.WarnHandler = wh
+	require.Panics(t, func() {
+		sc.Reset()
+	})
+	wh.shouldPanic = false
+	require.True(t, sc.Reset())
+}

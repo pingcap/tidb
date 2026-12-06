@@ -87,6 +87,16 @@ func (s *tikvSnapshot) IterReverse(k kv.Key, lowerBound kv.Key) (kv.Iterator, er
 	return &tikvScanner{scanner.(*txnsnapshot.Scanner)}, err
 }
 
+// InitWithSessOpts applies common per-statement snapshot options without
+// boxing values through SetOption(int, any).
+func (s *tikvSnapshot) InitWithSessOpts(readReplicaScope string, taskID uint64, readTimeoutMs uint64, resourceGroupName string, explicitRequestSourceType string) {
+	s.KVSnapshot.SetReadReplicaScope(readReplicaScope)
+	s.KVSnapshot.SetTaskID(taskID)
+	s.KVSnapshot.SetKVReadTimeout(time.Duration(readTimeoutMs * uint64(time.Millisecond)))
+	s.KVSnapshot.SetResourceGroupName(resourceGroupName)
+	s.KVSnapshot.SetExplicitRequestSourceType(explicitRequestSourceType)
+}
+
 func (s *tikvSnapshot) SetOption(opt int, val any) {
 	switch opt {
 	case kv.IsolationLevel:
