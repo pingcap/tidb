@@ -402,13 +402,17 @@ func updateNewIdxColsNameOffset(changingIdxs []*model.IndexInfo,
 }
 
 func updateModifyingCols(oldCol, changingCol *model.ColumnInfo) {
+	var loc *model.TimeZoneLocation
+	if changingCol.ChangeStateInfo != nil {
+		loc = changingCol.ChangeStateInfo.Location
+	}
 	changingCol.ChangeStateInfo = nil
 	// After changing the column, the column's type is change, so it needs to set OriginDefaultValue back
 	// so that there is no error in getting the default value from OriginDefaultValue.
 	// Besides, nil data that was not backfilled in the "add column" is backfilled after the column is changed.
 	// So it can set OriginDefaultValue to nil.
 	changingCol.OriginDefaultValue = nil
-	oldCol.ChangeStateInfo = &model.ChangeStateInfo{DependencyColumnOffset: changingCol.Offset}
+	oldCol.ChangeStateInfo = &model.ChangeStateInfo{DependencyColumnOffset: changingCol.Offset, Location: loc}
 }
 
 func moveChangingColumnToDest(tblInfo *model.TableInfo, oldCol, changingCol *model.ColumnInfo, pos *ast.ColumnPosition) {

@@ -343,6 +343,10 @@ func CastColumnValueWithStrictMode(val types.Datum, tp *types.FieldType) (casted
 
 // CastColumnValue casts a value based on column type with expression BuildContext
 func CastColumnValue(ctx expression.BuildContext, val types.Datum, col *model.ColumnInfo, returnErr, forceIgnoreTruncate bool) (casted types.Datum, err error) {
+	return castColumnValueWithTypeCtx(ctx, ctx.GetEvalCtx().TypeCtx(), val, col, returnErr, forceIgnoreTruncate)
+}
+
+func castColumnValueWithTypeCtx(ctx expression.BuildContext, tc types.Context, val types.Datum, col *model.ColumnInfo, returnErr, forceIgnoreTruncate bool) (casted types.Datum, err error) {
 	evalCtx := ctx.GetEvalCtx()
 	ft := &col.FieldType
 	needsLegacyEnumSetCollationOverride := (ft.GetType() == mysql.TypeEnum || ft.GetType() == mysql.TypeSet) &&
@@ -354,13 +358,59 @@ func CastColumnValue(ctx expression.BuildContext, val types.Datum, col *model.Co
 		ft.SetCollate(charset.CollationBin)
 	}
 	casted, err = castColumnValue(
-		evalCtx.TypeCtx(), evalCtx.ErrCtx(), evalCtx.SQLMode(), val, ft,
+		tc, evalCtx.ErrCtx(), evalCtx.SQLMode(), val, ft,
 		col.Name.O, ctx.ConnectionID(), returnErr, forceIgnoreTruncate,
 	)
 	if needsLegacyEnumSetCollationOverride {
 		casted.SetCollation(col.GetCollate())
 	}
 	return casted, err
+}
+
+// CastChangingColumnValue casts the value of the column being modified into its
+// changing column on the DML path. The reorg backfill converts values in the
+// time zone of the DDL job (ChangeStateInfo.Location), so a writer in another
+// time_zone has to do the same, otherwise the column mixes zones (#74205).
+func CastChangingColumnValue(ctx expression.BuildContext, val types.Datum, col *Column) (types.Datum, error) {
+	if col.ChangeStateInfo == nil || col.ChangeStateInfo.Location == nil {
+		return CastColumnValue(ctx, val, col.ColumnInfo, false, false)
+	}
+	jobLoc, err := col.ChangeStateInfo.Location.GetLocation()
+	if err != nil {
+		return val, errors.Trace(err)
+	}
+	evalCtx := ctx.GetEvalCtx()
+	writerLoc := evalCtx.Location()
+	srcIsTS := val.Kind() == types.KindMysqlTime && val.GetMysqlTime().Type() == mysql.TypeTimestamp
+	dstIsTS := col.GetType() == mysql.TypeTimestamp
+	if srcIsTS {
+		// The datum holds the writer's wall clock, the backfill sees the job's.
+		// This applies to every destination type, as in the backfill.
+		t := val.GetMysqlTime()
+		if err = t.ConvertTimeZone(writerLoc, jobLoc); err != nil {
+			return val, errors.Trace(err)
+		}
+		val.SetMysqlTime(t)
+	}
+	if !dstIsTS || srcIsTS {
+		casted, err := CastColumnValue(ctx, val, col.ColumnInfo, false, false)
+		return casted, errors.Trace(err)
+	}
+	// Non-TIMESTAMP to TIMESTAMP: the backfill reads the wall clock in the job's zone.
+	tc := evalCtx.TypeCtx()
+	res, err := castColumnValueWithTypeCtx(ctx, tc.WithLocation(jobLoc), val, col.ColumnInfo, false, false)
+	if err != nil {
+		return res, errors.Trace(err)
+	}
+	if res.Kind() == types.KindMysqlTime {
+		// The row encoder converts a TIMESTAMP to UTC with the writer's zone.
+		t := res.GetMysqlTime()
+		if err = t.ConvertTimeZone(jobLoc, writerLoc); err != nil {
+			return res, errors.Trace(err)
+		}
+		res.SetMysqlTime(t)
+	}
+	return res, nil
 }
 
 // castColumnValue casts a value based on column type.

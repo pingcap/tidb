@@ -324,6 +324,7 @@ go_test(
         "metabuild_test.go",
         "modify_column_test.go",
         "multi_schema_change_planner_test.go",
+        "modify_column_tz_test.go",
         "multi_schema_change_test.go",
         "mv_index_test.go",
         "mview_worker_test.go",
