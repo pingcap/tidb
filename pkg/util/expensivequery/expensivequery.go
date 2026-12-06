@@ -59,13 +59,13 @@ func (eqh *Handle) Run() {
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 	type loggedTxnEntry struct {
-		startTS uint64
 		logTime time.Time
+		startTS uint64
 	}
 	type loggedQueryEntry struct {
 		startTime time.Time
-		info      string
 		logTime   time.Time
+		info      string
 	}
 	// Track last expensive_txn / expensive_query log timestamps locally in this
 	// single goroutine so published *sessmgr.ProcessInfo snapshots remain immutable.
