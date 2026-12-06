@@ -474,18 +474,81 @@ func (tikvPushDownClient) IsRequestTypeSupported(reqType, subType int64) bool {
 // expression.ProjectionBenefitsFromPushedDown) into a TiKV Projection when doing
 // so prunes at least one unneeded base column from the transferred chunk.
 func (c *CopContextBase) initProjectionPlan(idxCols []*model.IndexColumn) {
+	pushedExprs, virtualToPushed := c.collectPushdownExprs()
+	if len(pushedExprs) == 0 {
+		return
+	}
+	keepScanCol := c.markKeptScanCols(idxCols, virtualToPushed)
+	if !slices.Contains(keepScanCol, false) {
+		return
+	}
+
+	evalCtx := c.ExprCtx.GetEvalCtx()
+	outCap := len(c.ScanColumnInfos) + len(pushedExprs)
+	projExprs := make([]expression.Expression, 0, outCap)
+	outColInfos := make([]*model.ColumnInfo, 0, outCap)
+	outFieldTps := make([]*types.FieldType, 0, outCap)
+	outExpCols := make([]*expression.Column, 0, outCap)
+
+	scanToOut := make([]int, len(c.ScanColumnInfos))
+	for scanOff, col := range c.scanExpColInfos {
+		if !keepScanCol[scanOff] {
+			scanToOut[scanOff] = -1
+			continue
+		}
+		scanToOut[scanOff] = len(outColInfos)
+		projCol := col.Clone().(*expression.Column)
+		projCol.Index = scanOff
+		projExprs = append(projExprs, projCol)
+		outColInfos = append(outColInfos, c.ScanColumnInfos[scanOff])
+		outFieldTps = append(outFieldTps, c.FieldTypes[scanOff])
+		outExpCols = append(outExpCols, col)
+	}
+
+	pushedBase := len(outColInfos)
+	for i, expr := range pushedExprs {
+		outOff := pushedBase + i
+		ft := expr.GetType(evalCtx).Clone()
+		projExprs = append(projExprs, expr.Clone())
+		outColInfos = append(outColInfos, nil)
+		outFieldTps = append(outFieldTps, ft)
+		outExpCols = append(outExpCols, &expression.Column{Index: outOff, RetType: ft})
+	}
+
+	for _, scanOff := range c.VirtualColumnsOutputOffsets {
+		vCol := c.scanExpColInfos[scanOff].Clone().(*expression.Column)
+		if pushedIdx, ok := virtualToPushed[scanOff]; ok {
+			outOff := pushedBase + pushedIdx
+			vCol.VirtualExpr = replaceThroughCast(vCol.VirtualExpr, pushedExprs[pushedIdx], evalCtx, &expression.Column{
+				Index:   outOff,
+				RetType: outFieldTps[outOff].Clone(),
+			})
+		} else {
+			vCol.VirtualExpr = remapColumnOffsets(vCol.VirtualExpr, scanToOut)
+		}
+		outExpCols[scanToOut[scanOff]] = vCol
+	}
+
+	c.ProjectionExprs = projExprs
+	c.ColumnInfos = outColInfos
+	c.FieldTypes = outFieldTps
+	c.ExprColumnInfos = outExpCols
+	for i, scanOff := range c.HandleOutputOffsets {
+		c.HandleOutputOffsets[i] = scanToOut[scanOff]
+	}
+	for i, scanOff := range c.VirtualColumnsOutputOffsets {
+		c.VirtualColumnsOutputOffsets[i] = scanToOut[scanOff]
+	}
+}
+
+func (c *CopContextBase) collectPushdownExprs() ([]expression.Expression, map[int]int) {
 	evalCtx := c.ExprCtx.GetEvalCtx()
 	pc := expression.NewPushDownContext(evalCtx, tikvPushDownClient{}, false, nil, nil, vardef.DefGroupConcatMaxLen)
 
-	// Collect beneficial pushdown expressions for each virtual column (peeling
-	// only unconditional CAST wrappers such as MV index's CAST(... AS ARRAY)).
-	vPushedIdx := make([]int, len(c.ScanColumnInfos))
-	for i := range vPushedIdx {
-		vPushedIdx[i] = -1
-	}
 	var pushedExprs []expression.Expression
-	for _, vOff := range c.VirtualColumnsOutputOffsets {
-		sub := extractBeneficialPushdownExpr(pc, c.ScanColumnInfos, c.scanExpColInfos[vOff].VirtualExpr)
+	virtualToPushed := make(map[int]int)
+	for _, scanOff := range c.VirtualColumnsOutputOffsets {
+		sub := extractBeneficialPushdownExpr(pc, c.ScanColumnInfos, c.scanExpColInfos[scanOff].VirtualExpr)
 		if sub == nil {
 			continue
 		}
@@ -496,21 +559,20 @@ func (c *CopContextBase) initProjectionPlan(idxCols []*model.IndexColumn) {
 			idx = len(pushedExprs)
 			pushedExprs = append(pushedExprs, sub)
 		}
-		vPushedIdx[vOff] = idx
+		virtualToPushed[scanOff] = idx
 	}
-	if len(pushedExprs) == 0 {
-		return
-	}
+	return pushedExprs, virtualToPushed
+}
 
-	// Determine which TableScan columns must still be emitted by Projection.
+func (c *CopContextBase) markKeptScanCols(idxCols []*model.IndexColumn, virtualToPushed map[int]int) []bool {
 	keep := make([]bool, len(c.ScanColumnInfos))
-	for _, off := range c.HandleOutputOffsets {
-		keep[off] = true
+	for _, scanOff := range c.HandleOutputOffsets {
+		keep[scanOff] = true
 	}
-	for _, off := range c.VirtualColumnsOutputOffsets {
-		keep[off] = true
-		if vPushedIdx[off] < 0 {
-			for _, col := range expression.ExtractColumns(c.scanExpColInfos[off].VirtualExpr) {
+	for _, scanOff := range c.VirtualColumnsOutputOffsets {
+		keep[scanOff] = true
+		if _, pushed := virtualToPushed[scanOff]; !pushed {
+			for _, col := range expression.ExtractColumns(c.scanExpColInfos[scanOff].VirtualExpr) {
 				keep[col.Index] = true
 			}
 		}
@@ -526,68 +588,7 @@ func (c *CopContextBase) initProjectionPlan(idxCols []*model.IndexColumn) {
 			keep[i] = true
 		}
 	}
-
-	if !slices.Contains(keep, false) {
-		return
-	}
-
-	scanToOut := make([]int, len(c.ScanColumnInfos))
-	outCap := len(c.ScanColumnInfos) + len(pushedExprs)
-	projExprs := make([]expression.Expression, 0, outCap)
-	outColInfos := make([]*model.ColumnInfo, 0, outCap)
-	outFieldTps := make([]*types.FieldType, 0, outCap)
-	outExpCols := make([]*expression.Column, 0, outCap)
-
-	for i, col := range c.scanExpColInfos {
-		if !keep[i] {
-			scanToOut[i] = -1
-			continue
-		}
-		scanToOut[i] = len(outColInfos)
-		projCol := col.Clone().(*expression.Column)
-		projCol.Index = i
-		projExprs = append(projExprs, projCol)
-		outColInfos = append(outColInfos, c.ScanColumnInfos[i])
-		outFieldTps = append(outFieldTps, c.FieldTypes[i])
-		outExpCols = append(outExpCols, col)
-	}
-
-	pushedOutOffsets := make([]int, len(pushedExprs))
-	for i, expr := range pushedExprs {
-		outIdx := len(outColInfos)
-		pushedOutOffsets[i] = outIdx
-		ft := expr.GetType(evalCtx).Clone()
-		projExprs = append(projExprs, expr.Clone())
-		outColInfos = append(outColInfos, nil)
-		outFieldTps = append(outFieldTps, ft)
-		outExpCols = append(outExpCols, &expression.Column{Index: outIdx, RetType: ft})
-	}
-
-	for _, vOff := range c.VirtualColumnsOutputOffsets {
-		outOff := scanToOut[vOff]
-		vCol := c.scanExpColInfos[vOff].Clone().(*expression.Column)
-		if pIdx := vPushedIdx[vOff]; pIdx >= 0 {
-			outIdx := pushedOutOffsets[pIdx]
-			vCol.VirtualExpr = replaceThroughCast(vCol.VirtualExpr, pushedExprs[pIdx], evalCtx, &expression.Column{
-				Index:   outIdx,
-				RetType: outFieldTps[outIdx].Clone(),
-			})
-		} else {
-			vCol.VirtualExpr = remapColumnOffsets(vCol.VirtualExpr, scanToOut)
-		}
-		outExpCols[outOff] = vCol
-	}
-
-	c.ProjectionExprs = projExprs
-	c.ColumnInfos = outColInfos
-	c.FieldTypes = outFieldTps
-	c.ExprColumnInfos = outExpCols
-	for i, off := range c.HandleOutputOffsets {
-		c.HandleOutputOffsets[i] = scanToOut[off]
-	}
-	for i, off := range c.VirtualColumnsOutputOffsets {
-		c.VirtualColumnsOutputOffsets[i] = scanToOut[off]
-	}
+	return keep
 }
 
 // extractBeneficialPushdownExpr peels only unconditional CAST wrappers to find
