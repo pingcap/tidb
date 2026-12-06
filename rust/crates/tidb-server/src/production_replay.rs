@@ -593,6 +593,10 @@ const STALE_RECORDINGS: &[&str] = &[
     "[sessionctx/setvar] set @@tidb_paging_size_bytes=default;",
     "[sessionctx/setvar] set @@tidb_paging_size_bytes=0;",
     "[sessionctx/setvar] set @@tidb_paging_size_bytes=4194304;",
+    // Go master b7007a1a7ef re-recorded this plan (the inner side reads the
+    // index alone after IsSingleScan's refresh); Rust matches master's
+    // recording of the whole topic.
+    "[planner/core/indexjoin] explain format='plan_tree' select /*+ inl_join(st_45) */ td89f296a.col_64 as r0 , substr( st_45.r0 , 2 ) as r1 , ord( st_45.r0 ) as r2 , mid( st_45.r1 , 0 , 6 ) as r3 from td89f296a inner join (select  tac9d3b07.col_61 as r0 , bit_and( tac9d3b07.col_61 ) as r1 from tac9d3b07  group by tac9d3b07.col_61,tac9d3b07.col_60) st_45 on td89f296a.col_64 = st_45.r0 order by r0,r1,r2,r3 ;",
 ];
 
 /// Whether a divergence `headline` (`--- [topic] statement`) is the stale
