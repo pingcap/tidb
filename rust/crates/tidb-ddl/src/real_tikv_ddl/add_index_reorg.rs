@@ -1058,6 +1058,16 @@ where
                 range_end_key: &range_end_key,
                 update_reorg_meta: &update_reorg_meta,
             };
+            // Go `writePhysicalTableRecord`'s `beforeWritePhysicalTableRecord`
+            // call with `(reorgInfo.Job, startKey)` (40314ab235e).
+            if tidb_failpoint::has_active_failpoints() {
+                if let Some(job) = latest_job(sess_pool, reorg.job_id)? {
+                    tidb_failpoint::inject_call(
+                        "github.com/pingcap/tidb/pkg/ddl/beforeWritePhysicalTableRecord",
+                        &mut (job, current.start_key.clone()),
+                    );
+                }
+            }
             let written = write_physical_table_record(&exec, &current.start_key, &current.end_key, total, warnings);
             flush_warnings(warnings);
             let (outcome, next_key) = written?;

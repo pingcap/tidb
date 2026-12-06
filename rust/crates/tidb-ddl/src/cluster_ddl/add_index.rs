@@ -2418,6 +2418,17 @@ pub(super) fn get_ddl_reorg_handle(
     txn: &mut JobTxn<'_>,
     active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<ReorgHandle, DdlPlanError> {
+    find_ddl_reorg_handle(txn, active)?.ok_or_else(|| {
+        // Go `meta.ErrDDLReorgElementNotExist`.
+        DdlPlanError::Encode(format!("DDL job {} has no reorg handle", active.job.id))
+    })
+}
+
+/// Go `GetDDLReorgHandle` with `meta.ErrDDLReorgElementNotExist` as `None`.
+pub(super) fn find_ddl_reorg_handle(
+    txn: &mut JobTxn<'_>,
+    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+) -> Result<Option<ReorgHandle>, DdlPlanError> {
     let sql = format!(
         "select ele_id, ele_type, start_key, end_key, physical_id, reorg_meta from mysql.tidb_ddl_reorg where job_id = {}",
         active.job.id
@@ -2433,11 +2444,7 @@ pub(super) fn get_ddl_reorg_handle(
             end_key: row[3].go_bytes().to_vec(),
             physical_id: row[4].get_int64(),
         });
-    handle
-        .ok_or_else(|| {
-            // Go `meta.ErrDDLReorgElementNotExist`.
-            DdlPlanError::Encode(format!("DDL job {} has no reorg handle", active.job.id))
-        })
+    Ok(handle)
 }
 
 #[cfg(test)]

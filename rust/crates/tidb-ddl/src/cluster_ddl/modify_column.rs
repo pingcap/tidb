@@ -3213,6 +3213,26 @@ fn do_modify_column_type_with_data(
         }
         SchemaState::WRITE_REORGANIZATION => {
             if analyze_state(&active.job) == tidb_model::reorg::analyze_state::NONE {
+                if reorg_stage(&active.job) == tidb_model::reorg::ReorgStage::NONE {
+                    // Jobs created before staged reorg can reach this state without a stage.
+                    let mut stage = tidb_model::reorg::ReorgStage::MODIFY_COLUMN_UPDATE_COLUMN;
+                    if active.job.snapshot_version != 0 && changing_indexes.len() == 1 {
+                        // The current index worker builds all changing indexes together, so
+                        // only a single index can resume from a legacy index checkpoint.
+                        if add_index::find_ddl_reorg_handle(txn, active)?.is_some_and(|element| {
+                            element.element_type == tidb_meta::element::INDEX_ELEMENT_KEY
+                                && element.element_id == changing_indexes[0].read().id
+                        }) {
+                            stage = tidb_model::reorg::ReorgStage::MODIFY_COLUMN_RECREATE_INDEX;
+                        }
+                    }
+                    // Legacy indexes require transactional backfill, even when a
+                    // multi-schema parent enabled fast reorg before backfill started.
+                    if let Some(meta) = &active.job.reorg_meta {
+                        meta.write().reorg_type = tidb_model::ReorgType::TXN;
+                    }
+                    set_reorg_stage(&active.job, stage);
+                }
                 let stage = reorg_stage(&active.job);
                 if stage == tidb_model::reorg::ReorgStage::MODIFY_COLUMN_UPDATE_COLUMN {
                     match do_reorg_work_for_modify_column(
