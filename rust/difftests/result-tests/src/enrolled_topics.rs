@@ -250,6 +250,7 @@ pub const TOPICS: &[&str] = &[
     "executor/set",
     "generated_columns",
     "explain_generate_column_substitute",
+    "cte",
 ];
 
 #[cfg(test)]

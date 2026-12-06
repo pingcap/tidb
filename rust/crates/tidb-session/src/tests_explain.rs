@@ -11498,3 +11498,28 @@ fn union_column_takes_the_binary_flag_of_a_binary_flagged_branch() {
         "  ├─Projection cast(Column, varbinary(274) BINARY)->Column, test.t1.c3->Column"
     );
 }
+
+/// Go numbers query blocks once, in AST order, so rebuilding a recursive
+/// CTE's seed and recursive part keeps each block's offset. The recursive
+/// part's `NO_DECORRELATE()` EXISTS stays an Apply, and no block wrongly
+/// receives the hint (Go master `tests/integrationtest/t/cte.test`
+/// sub case-3).
+#[test]
+fn recursive_cte_rebuild_keeps_the_query_block_hints() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("use test");
+    for t in ["tt", "tt1", "tt2"] {
+        tk.must_exec(&format!("create table {t}(c1 int, c2 int)"));
+    }
+    let plan: Vec<String> = tk
+        .must_query("explain format='plan_tree' with recursive cte2 as (select c1 from tt union all select c1 from cte2 where exists(select /*+ no_decorrelate() */ c1 from tt1 where tt1.c1 = cte2.c1) limit 300) select c1 from tt2 where exists (select /*+ no_decorrelate() */ * from cte2 where cte2.c1 = tt2.c1)")
+        .rows()
+        .iter()
+        .map(|row| format!("{} {}", row[0], row[3]))
+        .collect();
+    assert!(
+        plan.iter().any(|row| row.contains("Apply(Recursive Part) CARTESIAN semi join")),
+        "{plan:#?}"
+    );
+    tk.must_query("show warnings").check(Vec::<&str>::new());
+}
