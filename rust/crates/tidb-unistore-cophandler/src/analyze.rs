@@ -374,6 +374,7 @@ fn execute(
                     tipb::FmSketch {
                         mask: Some(f.mask),
                         hashset: f.hashset,
+                        multi_hashset: Vec::new(),
                     }
                 })
                 .collect(),
@@ -469,7 +470,7 @@ fn execute_index(
         hist: Some(histogram_to_proto(builder.histogram())),
         cms,
         collector: Some(tipb::SampleCollector {
-            fm_sketch: Some(tipb::FmSketch { mask: Some(fm_sketch.mask()), hashset: fm_sketch.sorted_hashes() }),
+            fm_sketch: Some(tipb::FmSketch { mask: Some(fm_sketch.mask()), hashset: fm_sketch.sorted_hashes(), multi_hashset: Vec::new() }),
             ..Default::default()
         }),
     }
@@ -665,6 +666,7 @@ fn execute_index_ndv(
             fm_sketch: Some(tipb::FmSketch {
                 mask: Some(sketch.mask()),
                 hashset: sketch.sorted_hashes(),
+                multi_hashset: Vec::new(),
             }),
             ..Default::default()
         }),
