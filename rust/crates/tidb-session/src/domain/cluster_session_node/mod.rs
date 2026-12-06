@@ -3078,6 +3078,20 @@ impl NodeRestrictedSql {
             tidb_domain_core::sys_session::stats_session_error("cluster session factory is stopped")
         })?;
         let mut session = factory.open_system_session().map_err(boxed_sql_query_error)?;
+        // Go's internal session is a `sysSessionPool` session that
+        // `rebuildSysVarCache` ran every GLOBAL `SetGlobal` hook on, so it
+        // carries the value `tidb_redact_log`'s hook last stored
+        // (`s.EnableRedactLog = val; errors.RedactLogEnabled.Store(val)`).
+        // Reading the GLOBAL tier here instead can load it through restricted
+        // SQL, which re-enters this function.
+        session.vars.set_enable_redact_log(
+            match tidb_mysql::errors::redaction_mode() {
+                tidb_mysql::errors::RedactionMode::Enabled => tidb_vardef::tidb_vars::ON,
+                tidb_mysql::errors::RedactionMode::Marker => tidb_vardef::tidb_vars::MARKER,
+                tidb_mysql::errors::RedactionMode::Disabled => tidb_vardef::tidb_vars::OFF,
+            }
+            .to_owned(),
+        );
         self.issuer
             .inherit(&mut session)
             .map_err(|error| -> tidb_sqlexec::SqlExecError { error.to_mysql_error().message.into() })?;

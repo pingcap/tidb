@@ -47,6 +47,7 @@ mod tests_compare_refinement;
 mod tests_compile_path;
 mod tests_compiler_plan_cacheable_checker;
 mod tests_core;
+mod tests_cop_statement_clock;
 mod tests_datetime_year_compare;
 mod tests_ddl_go_checks;
 mod tests_ddl_column_modify;

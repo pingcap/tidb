@@ -976,7 +976,11 @@ mod session_vars {
         assert!(tidb_redact::need_redact());
         assert_eq!(tidb_redact::value("secret"), "?");
 
+        // The default is ON (Go master 47dc1214658).
         globals.reset("tidb_redact_log").unwrap();
+        assert!(tidb_redact::need_redact());
+        vars.set_global("tidb_redact_log", "OFF".to_owned())
+            .unwrap();
         assert!(!tidb_redact::need_redact());
 
         let scratch =

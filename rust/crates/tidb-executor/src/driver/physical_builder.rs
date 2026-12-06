@@ -4441,7 +4441,7 @@ fn select_lock_executor(
     // The statement's snapshot, reached through any non-temporary table.
     let mut lock_store = None;
     for (table_id, handle_cols) in &lock.tbl_id2_handle {
-        let table = catalog.kv_table_by_id(*table_id).ok_or_else(|| {
+        let (table, single_partition) = locked_table(catalog, *table_id).ok_or_else(|| {
             DriverError::unsupported("SelectLock table ID is absent from the catalog")
         })?;
         if table.is_temporary() {
@@ -4458,7 +4458,7 @@ fn select_lock_executor(
                 })
             })
             .transpose()?;
-        if table.partition().is_some() && partition_offset.is_none() {
+        if table.partition().is_some() && !single_partition && partition_offset.is_none() {
             return Err(DriverError::unsupported(
                 "SelectLock requires its physical partition ID",
             ));
@@ -4508,6 +4508,21 @@ fn select_lock_executor(
     Ok(Box::new(executor) as Box<dyn Executor>)
 }
 
+/// The table a lock's `TblID2Handle` key names (Go `is.TableByID`), and
+/// whether the key is one partition's physical ID: a static-pruned read
+/// names its partition, whose row keys are that partition's and whose rows
+/// carry no partition-ID column.
+fn locked_table(catalog: &SessionExtendedInfoSchema, table_id: i64) -> Option<(&tidb_table::tables::TableCommon, bool)> {
+    if let Some(table) = catalog.kv_table_by_id(table_id) {
+        return Some((table, false));
+    }
+    let (database, name) = catalog.find_table_by_partition_id(table_id)?;
+    match catalog.get_in(&database, &name) {
+        Some(super::TableEntry::Kv(table)) => Some((&**table, true)),
+        _ => None,
+    }
+}
+
 /// Go's `PointGetExecutor` / `BatchPointGetExec` with `lock` set: a locking
 /// SELECT inside a transaction locks the row each point read returns. The
 /// read is built over a schema that also carries the record handle (and the
@@ -4528,7 +4543,7 @@ fn with_select_lock(
     if ctx.selected_lock_keys().is_none() {
         return build(plan);
     }
-    let table = catalog.kv_table_by_id(table_id).ok_or_else(|| {
+    let (table, single_partition) = locked_table(catalog, table_id).ok_or_else(|| {
         DriverError::unsupported("a locking point read's table ID is absent from the catalog")
     })?;
     let schema = plan_schema(plan)?;
@@ -4554,7 +4569,7 @@ fn with_select_lock(
             handle_columns.push(synthetic(stored.read().id, stored.read().field_type.clone()));
         }
     }
-    let phys_column = table.partition().is_some().then(|| {
+    let phys_column = (table.partition().is_some() && !single_partition).then(|| {
         synthetic(
             tidb_model::column::EXTRA_PHYS_TBL_ID,
             FieldType::new(FieldTypeCode::LongLong),

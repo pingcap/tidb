@@ -248,6 +248,8 @@ pub const TOPICS: &[&str] = &[
     "executor/delete",
     "ddl/multi_schema_change",
     "executor/set",
+    "generated_columns",
+    "explain_generate_column_substitute",
 ];
 
 #[cfg(test)]

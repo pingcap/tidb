@@ -727,3 +727,64 @@ fn generated_modify_checks_prospective_dependency_order() {
         .unwrap();
     assert_eq!(rows(&mut session, "SELECT * FROM gp"), [["14", "4", "5"]]);
 }
+
+/// Go `PointGetPlan.Init` / `BatchPointGetPlan.Init` run
+/// `ExpandVirtualColumn`: a point read of a virtual column also reads its
+/// dependencies, so a narrower select list keeps its Projection (Go master
+/// `tests/integrationtest/t/generated_columns.test`).
+#[test]
+fn point_reads_of_a_virtual_column_read_its_dependencies() {
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE tu (a INT, b INT, c INT GENERATED ALWAYS AS (a + b) VIRTUAL, primary key (a), unique key uk(c))")
+        .unwrap();
+    session.run("INSERT INTO tu(a, b) VALUES(1, 2)").unwrap();
+    let plan = |session: &mut Session, sql: &str| -> Vec<String> {
+        rows(session, &format!("EXPLAIN format = 'plan_tree' {sql}"))
+            .into_iter()
+            .map(|row| row[..2].join(" "))
+            .collect()
+    };
+    assert_eq!(plan(&mut session, "SELECT * FROM tu WHERE c = 1"), ["Point_Get root"]);
+    assert_eq!(plan(&mut session, "SELECT a, c FROM tu WHERE c = 1"), ["Projection root", "└─Point_Get root"]);
+    assert_eq!(plan(&mut session, "SELECT * FROM tu WHERE c in(1, 2, 3)"), ["Batch_Point_Get root"]);
+    assert_eq!(
+        plan(&mut session, "SELECT c, a FROM tu WHERE c in(1, 2, 3)"),
+        ["Projection root", "└─Batch_Point_Get root"]
+    );
+    assert_eq!(rows(&mut session, "SELECT a, c FROM tu WHERE c = 3"), [["1", "3"]]);
+    assert_eq!(rows(&mut session, "SELECT c, a FROM tu WHERE c in(1, 2, 3)"), [["3", "1"]]);
+    assert_eq!(rows(&mut session, "SELECT c FROM tu WHERE a = 1"), [["3"]]);
+}
+
+/// Go `CopTask.convertToRootTaskImpl`: the IndexLookUp's table scan expands
+/// the virtual columns' dependencies and a Projection restores the pruned
+/// DELETE schema (Go master
+/// `tests/integrationtest/t/explain_generate_column_substitute.test`).
+#[test]
+fn delete_over_a_virtual_column_index_projects_the_expanded_lookup() {
+    let mut session = Session::new();
+    session
+        .run("create table t(a int, b real, c bigint as ((a+1)) virtual, e real as ((b+a)))")
+        .unwrap();
+    session.run("alter table t add index idx_c(c)").unwrap();
+    session.run("alter table t add index idx_e(e)").unwrap();
+    session.run("insert into t(a, b) values (1, 2.0), (2, 2.1), (0, 0.0)").unwrap();
+    let plan: Vec<String> = rows(&mut session, "desc delete from t where a+1 = 3")
+        .into_iter()
+        .map(|row| format!("{} {}", row[0], row[4]))
+        .collect();
+    assert_eq!(
+        plan,
+        [
+            "Delete_3 N/A",
+            "└─Projection_9 test.t.c, test.t.e, test.t._tidb_rowid",
+            "  └─IndexLookUp_8 ",
+            "    ├─IndexRangeScan_6(Build) range:[3,3], keep order:false, stats:pseudo",
+            "    └─TableRowIDScan_7(Probe) keep order:false, stats:pseudo",
+        ]
+    );
+    session.run("delete from t where a+1 = 3").unwrap();
+    assert_eq!(rows(&mut session, "select a, c, e from t order by a"), [["0", "1", "0"], ["1", "2", "3"]]);
+    session.run("admin check table t").unwrap();
+}

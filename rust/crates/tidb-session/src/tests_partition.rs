@@ -5019,3 +5019,25 @@ fn a_reader_pruned_to_no_partition_does_not_detach_as_go() {
         result.close(&mut session).unwrap();
     }
 }
+
+/// Go `TestIssue25528` (`tests/integrationtest/t/executor/partition/issues.test`):
+/// a generated column keeps the statement off the fast plan, so under
+/// static pruning the locking point read names the partition's physical ID;
+/// it locks that partition's row.
+#[test]
+fn static_pruned_locking_point_read_locks_the_partition_row() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("set @@tidb_partition_prune_mode = 'static'");
+    tk.must_exec("create table issue25528 (id int primary key, balance DECIMAL(10, 2), balance2 DECIMAL(10, 2) GENERATED ALWAYS AS (-balance) VIRTUAL, created_at TIMESTAMP) PARTITION BY HASH(id) PARTITIONS 8");
+    tk.must_exec("insert into issue25528 (id, balance, created_at) values(1, 100, '2021-06-17 22:35:20')");
+    tk.must_exec("begin pessimistic");
+    tk.must_query("select * from issue25528 where id = 1 for update")
+        .check(["1 100.00 -100.00 2021-06-17 22:35:20"]);
+    let mut other = tk.new_tk();
+    other.must_exec("use test");
+    other.must_exec("begin pessimistic");
+    other.must_get_err_code("select * from issue25528 where id = 1 for update nowait", 3572);
+    other.must_exec("rollback");
+    tk.must_exec("rollback");
+}

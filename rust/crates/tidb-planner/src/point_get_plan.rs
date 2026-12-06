@@ -377,6 +377,17 @@ fn build_fast_point_physical_plan(
             return Ok(None);
         }
     }
+    // Go `tryPointGetPlan` ("Do not handle generated columns. Only handle
+    // tables that all columns are public.") and `tryWhereIn2BatchPointGet`
+    // decline a table with any generated or non-public column -- an
+    // expression index's hidden column included; the ordinary planner builds
+    // its point read.
+    if table.meta().read().columns.iter_deref().any(|column| {
+        let column = column.read();
+        column.is_generated() || column.state != tidb_model::SchemaState::PUBLIC
+    }) {
+        return Ok(None);
+    }
     let mut scope = single_table_scope(
         visible,
         table_ref.alias.is_none().then(|| database.to_owned()),

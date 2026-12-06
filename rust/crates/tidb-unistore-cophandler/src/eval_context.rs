@@ -29,6 +29,10 @@ pub(super) struct RequestEvalContext {
     /// Go `sc.GetWarnings()`: one statement context per request, shared by
     /// every executor's expressions whatever input schema they decode over.
     warnings: Arc<Mutex<Vec<(u16, String)>>>,
+    /// Go `StmtCtx.GetOrStoreStmtCache(StmtNowTsCacheKey, time.Now())`: the
+    /// request's statement clock, read from the wall clock on first use and
+    /// shared like the warnings.
+    now: Arc<std::sync::OnceLock<(i64, u32)>>,
 }
 
 impl RequestEvalContext {
@@ -39,6 +43,7 @@ impl RequestEvalContext {
             flags,
             column_types: Vec::new(),
             warnings: Arc::new(Mutex::new(Vec::new())),
+            now: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -53,6 +58,7 @@ impl RequestEvalContext {
             flags: self.flags,
             column_types,
             warnings: Arc::clone(&self.warnings),
+            now: Arc::clone(&self.now),
         })
     }
 
@@ -78,6 +84,19 @@ impl RequestEvalContext {
 }
 
 impl Columns for RequestEvalContext {
+    fn now(&self) -> Option<(i64, u32, i32)> {
+        use chrono::{Offset, TimeZone};
+        let (secs, nanos) = *self.now.get_or_init(|| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            (i64::try_from(now.as_secs()).unwrap_or(i64::MAX), now.subsec_nanos())
+        });
+        let at = chrono::DateTime::from_timestamp(secs, nanos)?.naive_utc();
+        let offset = self.zone.offset_from_utc_datetime(&at).fix().local_minus_utc();
+        Some((secs, nanos, offset))
+    }
+
     fn get(&self, _: &[String]) -> Option<Datum> {
         None
     }

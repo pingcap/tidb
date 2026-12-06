@@ -1536,13 +1536,21 @@ mod tests {
     // Go `TestEvalCtxLoadSystemVars`.
     #[test]
     fn eval_ctx_load_system_vars() {
+        // Go `t.Cleanup(func() { errors.RedactLogEnabled.Store(originalRedactLog) })`.
+        struct RestoreRedaction(tidb_mysql::errors::RedactionMode);
+        impl Drop for RestoreRedaction {
+            fn drop(&mut self) {
+                tidb_mysql::errors::set_redaction_mode(self.0);
+            }
+        }
+        let _restore = RestoreRedaction(tidb_mysql::errors::redaction_mode());
         let vars: Vec<(&str, &str)> = vec![
             ("time_zone", "Europe/Berlin"),
             ("sql_mode", "ALLOW_INVALID_DATES,ONLY_FULL_GROUP_BY"),
             ("timestamp", "1234567890.123456"),
             // Upper case on purpose: the name is folded.
             ("MAX_ALLOWED_PACKET", "524288"),
-            ("TIDB_REDACT_LOG", "ON"),
+            ("TIDB_REDACT_LOG", "MARKER"),
             ("default_week_format", "5"),
             ("div_precision_increment", "12"),
         ];
@@ -1620,7 +1628,7 @@ mod tests {
             session_vars.max_allowed_packet()
         );
 
-        assert_eq!(ctx.get_tidb_redact_log(), "ON");
+        assert_eq!(ctx.get_tidb_redact_log(), "MARKER");
         assert_eq!(ctx.get_tidb_redact_log(), session_vars.enable_redact_log());
 
         assert_eq!(ctx.get_default_week_format_mode(), "5");

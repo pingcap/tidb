@@ -12257,6 +12257,7 @@ dependencies = [
 name = "tidb-unistore-cophandler"
 version = "0.0.0"
 dependencies = [
+ "chrono",
  "chrono-tz",
  "crossbeam-channel",
  "flate2",

@@ -36,7 +36,7 @@ use tidb_terror::MysqlError;
 use tidb_executor::StmtOutput;
 
 use crate::domain_test_support::{
-    scramble, session_context, session_context_with_identity, ABC_HASH, SALT,
+    scramble, session_context_with_identity, ABC_HASH, SALT,
 };
 use tidb_session::domain::configured_user_store::ConfiguredUserStore;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
@@ -274,10 +274,13 @@ struct UnistoreConnections {
 
 impl UnistoreConnections {
     /// Opens a root connection with mysql-tester's per-connection setup, on
-    /// `database` when one is named.
+    /// `database` when one is named. Root logs in through the node's own
+    /// account store, as every mysql-tester connection does: a throwaway
+    /// store's sysvar table is not this domain's, and its first read would
+    /// rerun the process-wide `SetGlobal` hooks with registry defaults
+    /// (resetting `tidb_redact_log` to ON over init.sql's OFF).
     fn open_root(&mut self, database: Option<&str>) -> Result<UnistoreSession, String> {
-        let connection_id = self.next_connection_id;
-        self.open_with(session_context(connection_id), database)
+        self.open_account("root", "127.0.0.1", "", database)
     }
 
     /// Logs `user` in from `host` the way mysql-tester does -- its password

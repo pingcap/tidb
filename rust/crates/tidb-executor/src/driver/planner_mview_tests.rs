@@ -67,7 +67,11 @@ pub(super) fn optimize_for_test(is: &SessionExtendedInfoSchema, sel: &SelectStmt
 
 /// Go `mviewTestContext`: materialized views on.
 pub(super) fn mview_test_context() -> crate::StmtContext {
-    crate::StmtContext::for_query().with_enable_mview(true)
+    // Go `mviewRefreshTestContext`: "Mock contexts take DefTiDBRedactLog.
+    // These tests assert literal plan text."
+    crate::StmtContext::for_query()
+        .with_enable_mview(true)
+        .with_enable_redact_log(tidb_vardef::tidb_vars::OFF.to_owned())
 }
 
 /// [`optimize_for_test`] under `ctx` (a test that sets session variables).

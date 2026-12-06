@@ -49,7 +49,7 @@ use tidb_expr::expression::Expression;
 use tidb_planner_cardinality::derive_stats::StatsInfoScale;
 
 mod virtual_columns;
-pub use virtual_columns::expand as expand_virtual_column;
+pub use virtual_columns::{expand as expand_virtual_column, expand_schema as expand_virtual_column_schema};
 
 /// Go `utilfuncp.Attach2Task4X`: core's `attach2Task` bodies (`core/task.go`),
 /// which the operators reach through these variables -- here, the physical

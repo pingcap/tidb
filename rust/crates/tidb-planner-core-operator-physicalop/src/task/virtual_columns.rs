@@ -28,33 +28,11 @@ pub fn expand(plan: &mut PhysicalPlan) -> Result<(), PlanError> {
             return Ok(());
         };
         let original_len = schema.len();
-        let dependencies = schema
-            .columns
-            .iter()
-            .filter_map(|column| column.virtual_expr.as_deref())
-            .flat_map(tidb_expr::expr_util::extract_dependent_columns)
-            .collect::<Vec<_>>();
-        // Go keeps the synthetic handle/physical-table columns at the end.
-        let mut insert_at = schema
-            .columns
-            .iter()
-            .rposition(|column| {
-                column.id != tidb_model::column::EXTRA_HANDLE_ID
-                    && column.id != tidb_model::column::EXTRA_PHYS_TBL_ID
-            })
-            .map_or(0, |position| position + 1);
         // Go `ts.Columns` follows the schema: each dependency also takes its
         // column info (`FindColumnInfoByID(ts.Table.Columns, baseCol.ID)`).
         let columns_follow_schema = scan.columns.len() == original_len;
         let table_columns = scan.table.as_ref().map(|table| table.read().columns.clone());
-        for column in dependencies {
-            if schema
-                .columns
-                .iter()
-                .any(|existing| existing.unique_id == column.unique_id)
-            {
-                continue;
-            }
+        for (insert_at, column) in expand_schema(&mut schema) {
             if columns_follow_schema {
                 if let Some(info) = table_columns
                     .as_ref()
@@ -63,8 +41,6 @@ pub fn expand(plan: &mut PhysicalPlan) -> Result<(), PlanError> {
                     scan.columns.insert(insert_at, info);
                 }
             }
-            schema.columns.insert(insert_at, column);
-            insert_at += 1;
         }
         if schema.len() == original_len {
             return Ok(());
@@ -102,6 +78,41 @@ pub fn expand(plan: &mut PhysicalPlan) -> Result<(), PlanError> {
         }
     }
     Ok(())
+}
+
+/// Go `expandVirtualColumn` on a schema: each virtual column's dependent
+/// columns not already present join the schema ahead of the trailing
+/// synthetic handle / physical-table columns. Returns each inserted column
+/// with its position, in insertion order.
+pub fn expand_schema(schema: &mut tidb_expr::schema::Schema) -> Vec<(usize, tidb_expr::column::Column)> {
+    let dependencies = schema
+        .columns
+        .iter()
+        .filter_map(|column| column.virtual_expr.as_deref())
+        .flat_map(tidb_expr::expr_util::extract_dependent_columns)
+        .collect::<Vec<_>>();
+    // Go keeps the synthetic handle/physical-table columns at the end.
+    let mut insert_at = schema
+        .columns
+        .iter()
+        .rposition(|column| {
+            column.id != tidb_model::column::EXTRA_HANDLE_ID && column.id != tidb_model::column::EXTRA_PHYS_TBL_ID
+        })
+        .map_or(0, |position| position + 1);
+    let mut inserted = Vec::new();
+    for column in dependencies {
+        if schema
+            .columns
+            .iter()
+            .any(|existing| existing.unique_id == column.unique_id)
+        {
+            continue;
+        }
+        schema.columns.insert(insert_at, column.clone());
+        inserted.push((insert_at, column));
+        insert_at += 1;
+    }
+    inserted
 }
 
 #[cfg(test)]

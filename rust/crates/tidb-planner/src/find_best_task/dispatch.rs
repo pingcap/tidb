@@ -4125,7 +4125,12 @@ fn find_best_task_4_logical_data_source_paths(
                         },
                         ds.base.base.query_block_offset(),
                     );
-                    point_base.base.set_schema(ds.base.base.schema().cloned());
+                    // Go `PointGetPlan.Init` / `BatchPointGetPlan.Init`:
+                    // `ExpandVirtualColumn` adds a virtual column's dependencies.
+                    point_base.base.set_schema(ds.base.base.schema().cloned().map(|mut schema| {
+                        tidb_planner_core_operator_physicalop::task::expand_virtual_column_schema(&mut schema);
+                        schema
+                    }));
                     // Go caps PointGet at one row and BatchPointGet at the
                     // number of point ranges (convertToBatchPointGet).
                     point_base.base.set_stats(
@@ -4196,9 +4201,8 @@ fn find_best_task_4_logical_data_source_paths(
                             "Selection",
                             ds.base.base.query_block_offset(),
                         );
-                        selection_base
-                            .base
-                            .set_schema(ds.base.base.schema().cloned());
+                        // Go's Selection reports its child's (expanded) schema.
+                        selection_base.base.set_schema(point.schema().cloned());
                         // Go reuses the datasource's final filtered profile;
                         // residual conditions have already contributed to it.
                         selection_base.base.set_stats(
@@ -5011,7 +5015,12 @@ fn find_best_task_4_logical_data_source_paths(
                     if let Some(reason) = &noncacheable_reason {
                         point_base.base.set_noncacheable_reason(reason.clone());
                     }
-                    point_base.base.set_schema(ds.base.base.schema().cloned());
+                    // Go `PointGetPlan.Init` / `BatchPointGetPlan.Init`:
+                    // `ExpandVirtualColumn` adds a virtual column's dependencies.
+                    point_base.base.set_schema(ds.base.base.schema().cloned().map(|mut schema| {
+                        tidb_planner_core_operator_physicalop::task::expand_virtual_column_schema(&mut schema);
+                        schema
+                    }));
                     let access_rows = own_path
                         .and_then(|path| path.count_after_access())
                         .unwrap_or(ranges.len() as f64)
@@ -5085,9 +5094,8 @@ fn find_best_task_4_logical_data_source_paths(
                             "Selection",
                             ds.base.base.query_block_offset(),
                         );
-                        selection_base
-                            .base
-                            .set_schema(ds.base.base.schema().cloned());
+                        // Go's Selection reports its child's (expanded) schema.
+                        selection_base.base.set_schema(point.schema().cloned());
                         selection_base
                             .base
                             .set_stats(ds.base.base.stats_info().cloned().map(|stats| {
