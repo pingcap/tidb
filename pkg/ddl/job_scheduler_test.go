@@ -21,7 +21,10 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/ddl/mock"
+	"github.com/pingcap/tidb/pkg/ddl/serverstate"
+	"github.com/pingcap/tidb/pkg/owner"
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/mock/gomock"
 )
 
@@ -81,6 +84,51 @@ func TestMustReloadSchemas(t *testing.T) {
 		sch.mustReloadSchemas()
 		assertReady(t, sch.storageClassTransitionReadyCh, false)
 	})
+}
+
+type flakyStateSyncer struct {
+	serverstate.Syncer
+	ch        chan clientv3.WatchResponse
+	upgrading bool
+	failGet   bool
+}
+
+func (s *flakyStateSyncer) WatchChan() clientv3.WatchChan {
+	return s.ch
+}
+
+func (s *flakyStateSyncer) IsUpgradingState() bool {
+	return s.upgrading
+}
+
+func (s *flakyStateSyncer) GetGlobalState(context.Context) (*serverstate.StateInfo, error) {
+	if s.failGet {
+		return nil, errors.New("mock get global state err")
+	}
+	s.upgrading = false
+	return serverstate.NewStateInfo(serverstate.StateNormalRunning), nil
+}
+
+func TestCheckAndUpdateClusterStateRetryAfterFailedRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ownerMgr := owner.NewMockManager(ctx, "1", nil, "/owner/key")
+	defer ownerMgr.Close()
+	syncer := &flakyStateSyncer{ch: make(chan clientv3.WatchResponse, 1), upgrading: true, failGet: true}
+	sch := &jobScheduler{
+		schCtx: ctx,
+		ddlCtx: &ddlCtx{ctx: ctx, ownerManager: ownerMgr, serverStateSyncer: syncer},
+	}
+
+	// the state changes to normal running, but the read after the watch event fails.
+	syncer.ch <- clientv3.WatchResponse{}
+	require.Error(t, sch.checkAndUpdateClusterState(false))
+	require.True(t, syncer.IsUpgradingState())
+
+	// no new watch event, the next check must still refresh the state.
+	syncer.failGet = false
+	require.NoError(t, sch.checkAndUpdateClusterState(false))
+	require.False(t, syncer.IsUpgradingState())
 }
 
 func TestUnSyncedJobTracker(t *testing.T) {

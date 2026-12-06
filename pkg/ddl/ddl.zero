@@ -1,0 +1,26 @@
+pkg/ddl in pingcap/tidb
+
+What must hold:
+
+1. Once the cluster is marked as upgrading, no step of a user DDL job is committed until the upgrade is
+   finished. Jobs on system schemas keep running, and every user job finishes after the upgrade's system DDL
+   jobs.
+2. When an upgrade finishes, every job the system paused for the upgrade is resumed and eventually completes.
+   A job the user paused stays paused until the user resumes it, after which it completes.
+3. A node waiting for the upgrade sync goes on only after the current owner has stored the upgrading value. A
+   value written by an earlier owner, or written before the cluster state became upgrading, never releases the
+   wait.
+4. After an upgrade, the jobs that were paused for it resume and finish. A new user DDL submitted after the
+   upgrade finishes after the upgrade's own DDL jobs, and the bootstrap version moves forward exactly once.
+5. The DDL owner eventually stores the upgrading value in its key after the cluster state is set to upgrading,
+   as long as a live owner exists.
+
+What we assume:
+
+6. etcd (embedded in PD) is linearizable for single-key reads, writes, transactions and compare-on-revision,
+   and a watch started from a revision delivers every later change to that key in order or reports that it was
+   cancelled.
+7. The network between tidb-server and PD can drop, delay or partition requests. A request that times out may
+   still have been applied.
+8. The upgrade operator or tool sets and clears the cluster's upgrading state once per upgrade and does not
+   start two upgrades at once.
