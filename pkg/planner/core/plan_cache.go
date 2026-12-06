@@ -328,6 +328,16 @@ func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, st
 	if is == nil || len(stmt.tbls) == 0 || len(stmt.tbls) != len(stmt.RelateVersion) {
 		return nil
 	}
+	// Policy DDL changes the global schema version without changing the table
+	// revision. Keep that version in the key when policies exist. Deriving a
+	// cache key must not load policy metadata, so cold policy state also falls
+	// back to the global version.
+	if !infoschema.MaskingPoliciesLoaded(is) {
+		return nil
+	}
+	if hasPolicies, err := is.HasMaskingPolicies(ctx); err != nil || hasPolicies {
+		return nil
+	}
 	if !hasMdlOverride {
 		for _, tbl := range stmt.tbls {
 			if tbl.Meta().IsView() || !tbl.Type().IsNormalTable() {
@@ -338,16 +348,6 @@ func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, st
 			}
 		}
 		return stmt.RelateVersion
-	}
-	// Policy DDL changes the global schema version without changing the table
-	// revision. Keep that version in the key when policies exist. Deriving a
-	// cache key must not load policy metadata, so cold policy state also falls
-	// back to the global version.
-	if !infoschema.MaskingPoliciesLoaded(is) {
-		return nil
-	}
-	if hasPolicies, err := is.HasMaskingPolicies(ctx); err != nil || hasPolicies {
-		return nil
 	}
 
 	versions := make(map[int64]uint64, len(stmt.tbls))
@@ -479,29 +479,29 @@ func lookupPlanCache(ctx context.Context, sctx sessionctx.Context, stmt *PlanCac
 	if !useInstanceCache && stmt != nil {
 		if lru, ok := sctx.GetSessionPlanCache().(*LRUPlanCache); ok {
 			epoch := lru.MutationEpoch()
-			if stmt.lastCache == lru && stmt.lastCacheEpoch == epoch && stmt.lastCacheVal != nil &&
-				stmt.lastCacheKey == cacheKey && stmt.lastCacheVal.matchesParamTypes(paramTypes) {
-				stmt.lastCacheHits++
-				if (stmt.lastCacheHits & 63) != 0 {
-					pcv := stmt.lastCacheVal
-					sctx.GetSessionVars().PlanCacheValue = pcv
-					return pcv.Plan, pcv.OutputColumns, pcv.StmtHints, pcv.lockTableIDs, true
+			if stmt.lastCache == lru && stmt.lastCacheEpoch == epoch && stmt.lastCacheEntry != nil && stmt.lastCacheKey == cacheKey {
+				if pcv, ok := stmt.lastCacheEntry.PlanValue.(*PlanCacheValue); ok && pcv != nil && pcv.matchesParamTypes(paramTypes) {
+					stmt.lastCacheHits++
+					if (stmt.lastCacheHits & 63) != 0 {
+						sctx.GetSessionVars().PlanCacheValue = pcv
+						return pcv.Plan, pcv.OutputColumns, pcv.StmtHints, pcv.lockTableIDs, true
+					}
 				}
 			}
 			begin := time.Now()
-			v, ok := lru.Get(cacheKey, paramTypes)
+			entry, ok := lru.GetEntry(cacheKey, paramTypes)
 			if !ok {
 				stmt.lastCache = nil
-				stmt.lastCacheVal = nil
+				stmt.lastCacheEntry = nil
 				stmt.lastCacheKey = ""
 				return nil, nil, nil, nil, false
 			}
 			core_metrics.GetPlanCacheLookupDuration(false).Observe(time.Since(begin).Seconds())
-			pcv := v.(*PlanCacheValue)
+			pcv := entry.PlanValue.(*PlanCacheValue)
 			stmt.lastCache = lru
 			stmt.lastCacheEpoch = epoch
 			stmt.lastCacheKey = strings.Clone(cacheKey)
-			stmt.lastCacheVal = pcv
+			stmt.lastCacheEntry = entry
 			sctx.GetSessionVars().PlanCacheValue = pcv
 			return pcv.Plan, pcv.OutputColumns, pcv.StmtHints, pcv.lockTableIDs, true
 		}

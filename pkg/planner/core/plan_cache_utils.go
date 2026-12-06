@@ -878,10 +878,12 @@ type PlanCacheStmt struct {
 	privUserValid bool
 
 	// 1-entry fast-hit cache for session LRUPlanCache lookups.
+	// Holding *planCacheEntry (whose PlanValue is cleared on eviction/flush)
+	// ensures idle prepared statements never pin evicted plans.
 	lastCache      *LRUPlanCache
 	lastCacheEpoch uint64
 	lastCacheKey   string
-	lastCacheVal   *PlanCacheValue
+	lastCacheEntry *planCacheEntry
 	lastCacheHits  uint32
 
 	// the different between NormalizedSQL, NormalizedSQL4PC and StmtText:

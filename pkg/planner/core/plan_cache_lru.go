@@ -89,6 +89,17 @@ func NewLRUPlanCache(capacity uint, guard float64, quota uint64, sctx sessionctx
 
 // Get tries to find the corresponding value according to the given key.
 func (l *LRUPlanCache) Get(key string, paramTypes any) (value any, ok bool) {
+	entry, ok := l.GetEntry(key, paramTypes)
+	if !ok {
+		return nil, false
+	}
+	return entry.PlanValue, true
+}
+
+// GetEntry returns the backing planCacheEntry for (key, paramTypes) so callers
+// holding a fast-hit reference stop retaining the PlanCacheValue immediately
+// when the entry is evicted, deleted, or flushed.
+func (l *LRUPlanCache) GetEntry(key string, paramTypes any) (*planCacheEntry, bool) {
 	l.lock.RLock()
 	defer l.lock.RUnlock()
 
@@ -96,7 +107,7 @@ func (l *LRUPlanCache) Get(key string, paramTypes any) (value any, ok bool) {
 	if bucketExist {
 		if element, exist := l.pickFromBucket(bucket, paramTypes); exist {
 			l.lruList.MoveToFront(element)
-			return element.Value.(*planCacheEntry).PlanValue, true
+			return element.Value.(*planCacheEntry), true
 		}
 	}
 	return nil, false
@@ -147,7 +158,9 @@ func (l *LRUPlanCache) Delete(key string) {
 	bucket, bucketExist := l.buckets[key]
 	if bucketExist {
 		for _, element := range bucket {
-			l.updateInstanceMetric(nil, element.Value.(*planCacheEntry))
+			entry := element.Value.(*planCacheEntry)
+			l.updateInstanceMetric(nil, entry)
+			entry.PlanValue = nil
 			l.lruList.Remove(element)
 			l.size--
 		}
@@ -169,8 +182,12 @@ func (l *LRUPlanCache) DeleteAll() {
 	}
 	core_metrics.GetPlanCacheInstanceNumCounter(false).Sub(float64(l.size))
 
-	// reset all fields
+	// reset all fields and detach PlanValue references immediately so idle
+	// statements holding entry handles do not pin evicted plans.
 	l.mutationEpoch.Add(1)
+	for e := l.lruList.Front(); e != nil; e = e.Next() {
+		e.Value.(*planCacheEntry).PlanValue = nil
+	}
 	l.size = 0
 	l.buckets = make(map[string][]*list.Element, 1)
 	l.lruList = list.New()
@@ -224,11 +241,13 @@ func (l *LRUPlanCache) removeOldest() {
 	if lru == nil {
 		return
 	}
+	entry := lru.Value.(*planCacheEntry)
 	if l.onEvict != nil {
-		l.onEvict(lru.Value.(*planCacheEntry).PlanKey, lru.Value.(*planCacheEntry).PlanValue)
+		l.onEvict(entry.PlanKey, entry.PlanValue)
 	}
 
-	l.updateInstanceMetric(nil, lru.Value.(*planCacheEntry))
+	l.updateInstanceMetric(nil, entry)
+	entry.PlanValue = nil
 	l.lruList.Remove(lru)
 	l.removeFromBucket(lru)
 	l.size--

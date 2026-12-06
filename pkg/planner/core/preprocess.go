@@ -2690,9 +2690,8 @@ func (p *preprocessor) hasAutoConvertWarning(colDef *ast.ColumnDef) bool {
 func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanContext, dbName ast.CIStr, tbl table.Table, is infoschema.InfoSchema) (retTbl table.Table, err error) {
 	vars := sctx.GetSessionVars()
 	tableInfo := tbl.Meta()
-	if tableInfo.State == model.StatePublic && tableInfo.MaterializedViewBase == nil {
-		noLockNeeded := !vars.TxnCtx.EnableMDL ||
-			is.SchemaMetaVersion() == 0 ||
+	if tableInfo.State == model.StatePublic && tableInfo.MaterializedViewBase == nil && vars.TxnCtx.EnableMDL {
+		noLockNeeded := is.SchemaMetaVersion() == 0 ||
 			vars.SnapshotInfoschema != nil ||
 			vars.TxnCtx.IsStaleness ||
 			tableInfo.TempTableType == model.TempTableLocal ||
