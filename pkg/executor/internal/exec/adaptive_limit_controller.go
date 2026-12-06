@@ -259,6 +259,12 @@ type AdaptiveLimitController struct {
 	parentWindow uint64
 	// initialParentWindow is the parentWindow restored by Reset.
 	initialParentWindow uint64
+	// childWindowSeq numbers the outer-window reports sent to child, and
+	// parentWindowSeq is the newest report a nested controller has applied.
+	// Reports are sent after mu is released, so they can arrive out of order;
+	// a nested controller ignores a report older than the one it holds.
+	childWindowSeq  uint64
+	parentWindowSeq uint64
 	// mu protects lifecycle state, counters, feedback windows, and wait statistics.
 	mu sync.Mutex
 	// outerInNoOutputGrowth records that a zero-output window has triggered
@@ -406,6 +412,7 @@ func (c *AdaptiveLimitController) Reset() {
 	c.lookupChanged = make(chan struct{}, 1)
 	c.stopCh = make(chan struct{})
 	c.parentWindow = c.initialParentWindow
+	c.childWindowSeq, c.parentWindowSeq = 0, 0
 	if c.demandRows == 0 {
 		c.stopLocked()
 	}
@@ -636,25 +643,55 @@ func (c *AdaptiveLimitController) ObserveJoinProgress(consumedRows, outputRows i
 		c.growOuterWindowOnNoOutputLocked()
 	}
 	c.notifyAllLocked()
-	child, outerWindow := c.child, c.outerWindow
+	child, outerWindow, seq := c.nextChildWindowReportLocked()
 	c.mu.Unlock()
 	if child != nil {
-		child.observeParentWindow(outerWindow)
+		child.observeParentWindow(outerWindow, seq)
 	}
 }
 
+// nextChildWindowReportLocked returns the outer window to report to child and
+// the report's sequence number. The caller sends it after releasing mu.
+func (c *AdaptiveLimitController) nextChildWindowReportLocked() (child *AdaptiveLimitController, window, seq uint64) {
+	if c.child == nil {
+		return nil, 0, 0
+	}
+	c.childWindowSeq++
+	return c.child, c.outerWindow, c.childWindowSeq
+}
+
 // observeParentWindow tells a nested controller how many of its output rows the
-// parent join now wants in flight.
-func (c *AdaptiveLimitController) observeParentWindow(parentWindow uint64) {
+// parent join now wants in flight. A resulting change of this controller's own
+// window is passed on to its child, so that it reaches every join in the chain.
+func (c *AdaptiveLimitController) observeParentWindow(parentWindow, seq uint64) {
 	c.mu.Lock()
-	if c.stopCh != nil && parentWindow != 0 && parentWindow != c.parentWindow {
-		c.parentWindow = parentWindow
-		if c.outputRows > 0 {
-			c.recomputeOuterWindowLocked()
-		}
-		c.notifyLocked(c.outerChanged)
+	if c.stopCh == nil || seq <= c.parentWindowSeq {
+		c.mu.Unlock()
+		return
+	}
+	c.parentWindowSeq = seq
+	if parentWindow == 0 || parentWindow == c.parentWindow {
+		c.mu.Unlock()
+		return
+	}
+	c.parentWindow = parentWindow
+	previousWindow := c.outerWindow
+	if c.outputRows > 0 {
+		c.recomputeOuterWindowLocked()
+	}
+	c.notifyLocked(c.outerChanged)
+	var (
+		child       *AdaptiveLimitController
+		childWindow uint64
+		childSeq    uint64
+	)
+	if c.outerWindow != previousWindow {
+		child, childWindow, childSeq = c.nextChildWindowReportLocked()
 	}
 	c.mu.Unlock()
+	if child != nil {
+		child.observeParentWindow(childWindow, childSeq)
+	}
 }
 
 // CompleteLookup releases a fully consumed lookup task and learns its

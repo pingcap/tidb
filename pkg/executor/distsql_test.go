@@ -554,6 +554,18 @@ func TestAdaptiveLimitSingleReadIndexJoin(t *testing.T) {
 			require.Less(t, fetched, 64, analyze)
 		}
 
+		// Every join of a deeper chain is admitted.
+		threeJoins := `select /*+ leading(o, a, b, c) inl_join(a, b, c) */ o.id from adaptive_single_outer o use index(primary)
+			join adaptive_nested_a a on a.id = o.join_key join adaptive_nested_b b on b.id = o.join_key
+			join adaptive_single_inner c on c.id = o.join_key
+			where o.id between 1 and 128 and a.keep = 0 and b.keep = 0 order by o.id limit 2`
+		tk.MustExec("set tidb_enable_adaptive_limit_scan = off")
+		expected := tk.MustQuery(threeJoins).Rows()
+		require.Len(t, expected, 2)
+		tk.MustExec("set tidb_enable_adaptive_limit_scan = on")
+		tk.MustQuery(threeJoins).Check(expected)
+		require.Len(t, adaptiveStats.FindAllString(fmt.Sprint(tk.MustQuery("explain analyze "+threeJoins).Rows()), -1), 3)
+
 		// A nested join that does not keep its outer order leaves the whole chain unchanged.
 		hashNested := strings.Replace(sql, "inl_join(a, b)", "inl_hash_join(a) inl_join(b)", 1)
 		tk.MustQuery(hashNested).Check(testkit.Rows("2", "8", "14"))
