@@ -1239,6 +1239,30 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 	// A pattern ending in % that has no space or _ is still estimated from c.
 	require.InDelta(t, 1000.0, getTableReaderEstRows(t, tk, "select * from t18 where g like 'a%'"), 1)
 
+	// 'A' and 'A ' are the same point of c under a PAD SPACE collation, so its
+	// 300 rows count once: of the 400 rows of 'A' and 'B', the 100 of 'B'
+	// satisfy lc = 'b'.
+	tk.MustExec(`create table t21(id int primary key, c varchar(8) collate utf8mb4_bin,
+		lc varchar(8) collate utf8mb4_bin as (lower(c)) virtual)`)
+	tk.MustExec(`insert into t21(id, c)
+		select x.a, case when x.a <= 300 then 'A' when x.a <= 400 then 'B' else concat('I', x.a) end
+		from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t21 all columns with 64 buckets, 100 topn")
+	tbl21, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t21"))
+	require.NoError(t, err)
+	stats21 := h.GetPhysicalTableStats(tbl21.Meta().ID, tbl21.Meta())
+	require.InDelta(t, 0.1, selectivityOfWhere(t, tk, stats21,
+		"select * from t21 where c in ('A', 'B') and c in ('A ', 'B') and lc = 'b'"), 0.005)
+
+	// Converting a point to c's type can warn, here for the space that
+	// VARCHAR(1) can't hold: the warning is not about the statement.
+	tk.MustExec(`create table t22(id int primary key, c varchar(1) collate utf8mb4_bin,
+		lc varchar(1) collate utf8mb4_bin as (lower(c)) virtual)`)
+	tk.MustExec("insert into t22(id, c) select id, left(c, 1) from t21")
+	tk.MustExec("analyze table t22 all columns with 64 buckets, 100 topn")
+	tk.MustQuery("select count(*) from t22 where c = 'A ' and lc = 'a'").Check(testkit.Rows("300"))
+	require.Empty(t, tk.MustQuery("show warnings").Rows())
+
 	// The statistics of c are loaded for lc without the indexes on c or on the
 	// other virtual columns over c, which the estimate doesn't use.
 	tk.MustExec(`create table t14(id int primary key, c varchar(32) collate utf8mb4_bin,
