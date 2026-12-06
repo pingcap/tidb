@@ -188,15 +188,13 @@ func getRestoreData(useNewCollate bool, tblInfo *model.TableInfo, targetIdx, pkI
 	return dtToRestored
 }
 
-func buildDAGPB(ctx context.Context, c *copr.CopContextBase, distSQLCtx *distsqlctx.DistSQLContext, selectExpr expression.Expression) (*tipb.DAGRequest, bool, bool, error) {
-	conditionPushed := false
-	projectionPushed := false
+func buildDAGPB(ctx context.Context, c *copr.CopContextBase, distSQLCtx *distsqlctx.DistSQLContext, selectExpr expression.Expression) (dagReq *tipb.DAGRequest, conditionPushed, projectionPushed bool, err error) {
 	exprCtx := c.ExprCtx
 	tblInfo := c.TableInfo
 	colInfos := c.ColumnInfos
 	useNewCollate := exprCtx.NewCollationEnabled()
 
-	dagReq := &tipb.DAGRequest{}
+	dagReq = &tipb.DAGRequest{}
 	dagReq.TimeZoneName, dagReq.TimeZoneOffset = timeutil.Zone(exprCtx.GetEvalCtx().Location())
 	dagReq.Flags = c.PushDownFlags
 	for i := range colInfos {
