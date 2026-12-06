@@ -464,6 +464,10 @@ impl Backend {
     pub fn cleanup_engine(&self, id: [u8; 16]) -> Result<()> {
         self.engine_mgr.cleanup_engine(id)
     }
+    /// Go `Backend.CleanupAllLocalEngines`.
+    pub fn cleanup_all_local_engines(&self) {
+        self.engine_mgr.cleanup_all_local_engines();
+    }
     /// Go `Backend.Close`.
     pub fn close(&self) -> Result<()> {
         self.engine_mgr.close()

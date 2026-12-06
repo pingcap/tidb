@@ -148,9 +148,13 @@ impl<S: StoreClient> tidb_dxf_scheduler::Extension for BackfillScheduler<S> {
         ctx: &Context,
         task_handle: &dyn tidb_dxf_storage::TaskHandle,
         task: &mut Task,
-        exec_ids: &[String],
+        node_cnt: usize,
         next_step: Step,
     ) -> Result<Vec<Vec<u8>>, Error> {
+        // Go: in nextgen, node resource are scaled out automatically, we only
+        // consider the max allowed node for the task, and ignore how many node
+        // currently available; max(1, ...) avoids a node count of 0.
+        let node_cnt = if tidb_config_kerneltype::is_next_gen() { (task.base.max_node_count as usize).max(1) } else { node_cnt };
         if next_step == STEP_DONE {
             return Ok(Vec::new());
         }
@@ -160,10 +164,10 @@ impl<S: StoreClient> tidb_dxf_scheduler::Extension for BackfillScheduler<S> {
         let reorg = reorg_for_task(&meta, table);
         match next_step {
             BACKFILL_STEP_READ_INDEX => {
-                generate_read_index_plan(ctx, &self.ddl, &meta, &reorg, exec_ids.len())
+                generate_read_index_plan(ctx, &self.ddl, &meta, &reorg, node_cnt)
             }
             BACKFILL_STEP_MERGE_SORT => {
-                let metas = generate_merge_sort_plan(ctx, task_handle, task, exec_ids.len(), &meta.cloud_storage_uri)?;
+                let metas = generate_merge_sort_plan(ctx, task_handle, task, node_cnt, &meta.cloud_storage_uri)?;
                 Ok(metas)
             }
             BACKFILL_STEP_WRITE_AND_INGEST if !meta.cloud_storage_uri.is_empty() => {
@@ -179,7 +183,7 @@ impl<S: StoreClient> tidb_dxf_scheduler::Extension for BackfillScheduler<S> {
             }
             BACKFILL_STEP_WRITE_AND_INGEST => Ok(Vec::new()),
             BACKFILL_STEP_MERGE_TEMP_INDEX => {
-                generate_merge_temp_index_plan(ctx, &self.ddl, &reorg, exec_ids.len())
+                generate_merge_temp_index_plan(ctx, &self.ddl, &reorg, node_cnt)
             }
             _ => Ok(Vec::new()),
         }
@@ -1393,6 +1397,9 @@ impl<S: StoreClient> TaskExecutor for BackfillDistExecutor<S> {
     fn cancel(&self) {
         self.base.cancel();
     }
+    fn drain(&self) {
+        self.base.drain();
+    }
     fn close(&self) {
         self.base.close();
     }
@@ -1793,21 +1800,29 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
             );
             self.curr_pipe.lock().unwrap().take();
             wctx.cancel();
-            match result {
-                Ok(()) => {
-                    bc.finish_and_unregister_engines(
-                        ctx,
-                        UnregisterOpt(UnregisterOpt::CLEAN_DATA.0 | UnregisterOpt::CHECK_DUP.0),
-                    )
-                    .map_err(|e| Box::new(e) as tidb_dxf_execute::Error)?;
-                    self.on_finished(ctx, subtask, &mut sm, None)
-                }
-                Err(error) => {
-                    let _ = bc.finish_and_unregister_engines(ctx, UnregisterOpt::CLEAN_DATA);
-                    Err(pipeline_error(error))
-                }
-            }
+            result.map_err(pipeline_error)?;
+            bc.finish_and_unregister_engines(
+                ctx,
+                UnregisterOpt(UnregisterOpt::CLEAN_DATA.0 | UnregisterOpt::CHECK_DUP.0),
+            )
+            .map_err(|e| Box::new(e) as tidb_dxf_execute::Error)?;
+            self.on_finished(ctx, subtask, &mut sm, None)
         })();
+        if result.is_err() {
+            // DistTask local ingest resumes from the imported checkpoint (GlobalSyncKey)
+            // rather than reusing local engine files, so clean up local engines and release
+            // Pebble directory locks on error before retrying.
+            if let Err(err1) = bc.finish_and_unregister_engines(ctx, UnregisterOpt::CLEAN_DATA) {
+                tidb_ddl_logutil::ddl_logger().warn(
+                    "read index executor unregister engine failed",
+                    &[tidb_log::Field::new("error", tidb_log::Value::Str(err1.to_string()))],
+                );
+            }
+            // Go `Backend.CleanupAllLocalEngines` is a no-op on a nil backend.
+            if let Some(backend) = bc.get_local_backend() {
+                backend.cleanup_all_local_engines();
+            }
+        }
         bc.close();
         result
     }
