@@ -579,7 +579,7 @@ func (w *tableScanWorker) scanRecords(task TableScanTask, sender func(IndexRecor
 		if err != nil {
 			return err
 		}
-		scan, err := buildTableScan(scanCtx, w.copCtx.GetBase(), distsqlCtx, startTS, task.Start, task.End, selExpr)
+		rs, conditionPushed, err := buildTableScan(scanCtx, w.copCtx.GetBase(), distsqlCtx, startTS, task.Start, task.End, selExpr)
 		if err != nil {
 			return err
 		}
@@ -591,7 +591,7 @@ func (w *tableScanWorker) scanRecords(task TableScanTask, sender func(IndexRecor
 		for !done {
 			failpoint.InjectCall("beforeGetChunk")
 			srcChk := w.getChunk()
-			done, err = scan.fetch(scanCtx, srcChk)
+			done, err = fetchTableScanResult(scanCtx, w.copCtx.GetBase(), rs, srcChk)
 			failpoint.Inject("mockScanRecordPartialError", func(val failpoint.Value) {
 				if shouldFail, _ := val.(bool); shouldFail {
 					err = errors.New("mock partial scan error")
@@ -599,14 +599,14 @@ func (w *tableScanWorker) scanRecords(task TableScanTask, sender func(IndexRecor
 			})
 			if err != nil || scanCtx.Err() != nil {
 				w.recycleChunk(srcChk)
-				terror.Call(scan.close)
+				terror.Call(rs.Close)
 				return err
 			}
 			w.collector.Accepted(execdetails.LoadTiKVExecDetails(&execDetails).UnpackedBytesReceivedKVTotal)
 			execDetails = kvutil.ExecDetails{}
 
 			_, tableScanRowCount := distsqlCtx.RuntimeStatsColl.GetCopCountAndRows(tableScanCopID)
-			idxResult := IndexRecordChunk{ID: task.ID, Chunk: srcChk, Done: done, ctx: w.ctx, tableScanRowCount: tableScanRowCount - lastTableScanRowCount, conditionPushed: scan.conditionPushed}
+			idxResult := IndexRecordChunk{ID: task.ID, Chunk: srcChk, Done: done, ctx: w.ctx, tableScanRowCount: tableScanRowCount - lastTableScanRowCount, conditionPushed: conditionPushed}
 			lastTableScanRowCount = tableScanRowCount
 			if enableStreaming {
 				sendResult(idxResult)
@@ -614,7 +614,7 @@ func (w *tableScanWorker) scanRecords(task TableScanTask, sender func(IndexRecor
 				idxResults = append(idxResults, idxResult)
 			}
 		}
-		return scan.close()
+		return rs.Close()
 	})
 
 	if !enableStreaming {

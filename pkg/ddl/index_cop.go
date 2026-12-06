@@ -64,39 +64,10 @@ func wrapInBeginRollback(se *sess.Session, f func(startTS uint64) error) error {
 	return err
 }
 
-type tableScan struct {
-	copCtx           *copr.CopContextBase
-	result           distsql.SelectResult
-	conditionPushed  bool
-	projectionPushed bool
-}
-
-func (s *tableScan) fetch(ctx context.Context, chk *chunk.Chunk) (bool, error) {
-	err := s.result.Next(ctx, chk)
+func buildTableScan(ctx context.Context, c *copr.CopContextBase, distSQLCtx *distsqlctx.DistSQLContext, startTS uint64, start, end kv.Key, selectExpr expression.Expression) (distsql.SelectResult, bool, error) {
+	dagPB, conditionPushed, err := buildDAGPB(ctx, c, distSQLCtx, selectExpr)
 	if err != nil {
-		return false, errors.Trace(err)
-	}
-	if chk.NumRows() == 0 {
-		return true, nil
-	}
-	expCols := s.copCtx.ExprColumnInfos
-	if s.projectionPushed {
-		expCols = s.copCtx.ProjectedExprColumnInfos
-	}
-	err = table.FillVirtualColumnValue(
-		s.copCtx.VirtualColumnsFieldTypes, s.copCtx.VirtualColumnsOutputOffsets,
-		expCols, s.copCtx.ColumnInfos, s.copCtx.ExprCtx, chk)
-	return false, err
-}
-
-func (s *tableScan) close() error {
-	return s.result.Close()
-}
-
-func buildTableScan(ctx context.Context, c *copr.CopContextBase, distSQLCtx *distsqlctx.DistSQLContext, startTS uint64, start, end kv.Key, selectExpr expression.Expression) (*tableScan, error) {
-	dagPB, conditionPushed, projectionPushed, err := buildDAGPB(ctx, c, distSQLCtx, selectExpr)
-	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	var builder distsql.RequestBuilder
@@ -107,7 +78,7 @@ func buildTableScan(ctx context.Context, c *copr.CopContextBase, distSQLCtx *dis
 		SetKeepOrder(true).
 		SetFromSessionVars(distSQLCtx).
 		SetConcurrency(1)
-	if selectExpr != nil || projectionPushed {
+	if selectExpr != nil || len(c.ProjectionExprs) > 0 {
 		// DDL will not push down to TiFlash currently, so we can just specify `kv.TiKV` here to make it clearer.
 		builder.SetStoreType(kv.TiKV)
 	}
@@ -117,17 +88,12 @@ func buildTableScan(ctx context.Context, c *copr.CopContextBase, distSQLCtx *dis
 	kvReq.RequestSource.RequestSourceType = getDDLRequestSource(model.ActionAddIndex)
 	kvReq.RequestSource.ExplicitRequestSourceType = kvutil.ExplicitTypeDDL
 	if err != nil {
-		return nil, err
+		return nil, conditionPushed, err
 	}
 
-	scan := &tableScan{
-		copCtx:           c,
-		conditionPushed:  conditionPushed,
-		projectionPushed: projectionPushed,
-	}
 	if distSQLCtx.RuntimeStatsColl == nil {
-		scan.result, err = distsql.Select(ctx, distSQLCtx, kvReq, c.FieldTypes)
-		return scan, err
+		result, err := distsql.Select(ctx, distSQLCtx, kvReq, c.FieldTypes)
+		return result, conditionPushed, err
 	}
 	// The plan ID of the table scan is always `tableScanCopID`, so we can read the stats of `tableScanCopID` executor to know
 	// how many rows have been scanned.
@@ -150,8 +116,27 @@ func buildTableScan(ctx context.Context, c *copr.CopContextBase, distSQLCtx *dis
 		copPlanIDs = append(copPlanIDs, tableScanCopID+i)
 		rootPlanID = tableScanCopID + i
 	}
-	scan.result, err = distsql.SelectWithRuntimeStats(ctx, distSQLCtx, kvReq, c.FieldTypes, copPlanIDs, rootPlanID)
-	return scan, err
+	result, err := distsql.SelectWithRuntimeStats(ctx, distSQLCtx, kvReq, c.FieldTypes, copPlanIDs, rootPlanID)
+	return result, conditionPushed, err
+}
+
+func fetchTableScanResult(
+	ctx context.Context,
+	copCtx *copr.CopContextBase,
+	result distsql.SelectResult,
+	chk *chunk.Chunk,
+) (bool, error) {
+	err := result.Next(ctx, chk)
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	if chk.NumRows() == 0 {
+		return true, nil
+	}
+	err = table.FillVirtualColumnValue(
+		copCtx.VirtualColumnsFieldTypes, copCtx.VirtualColumnsOutputOffsets,
+		copCtx.ExprColumnInfos, copCtx.ColumnInfos, copCtx.ExprCtx, chk)
+	return false, err
 }
 
 func completeErr(err error, idxInfo *model.IndexInfo) error {
@@ -188,21 +173,21 @@ func getRestoreData(useNewCollate bool, tblInfo *model.TableInfo, targetIdx, pkI
 	return dtToRestored
 }
 
-func buildDAGPB(ctx context.Context, c *copr.CopContextBase, distSQLCtx *distsqlctx.DistSQLContext, selectExpr expression.Expression) (dagReq *tipb.DAGRequest, conditionPushed, projectionPushed bool, err error) {
+func buildDAGPB(ctx context.Context, c *copr.CopContextBase, distSQLCtx *distsqlctx.DistSQLContext, selectExpr expression.Expression) (*tipb.DAGRequest, bool, error) {
+	conditionPushed := false
 	exprCtx := c.ExprCtx
 	tblInfo := c.TableInfo
-	colInfos := c.ColumnInfos
 	useNewCollate := exprCtx.NewCollationEnabled()
 
-	dagReq = &tipb.DAGRequest{}
+	dagReq := &tipb.DAGRequest{}
 	dagReq.TimeZoneName, dagReq.TimeZoneOffset = timeutil.Zone(exprCtx.GetEvalCtx().Location())
 	dagReq.Flags = c.PushDownFlags
-	for i := range colInfos {
+	for i := range c.FieldTypes {
 		dagReq.OutputOffsets = append(dagReq.OutputOffsets, uint32(i))
 	}
-	tblScanPB, err := constructTableScanPB(exprCtx, tblInfo, colInfos)
+	tblScanPB, err := constructTableScanPB(exprCtx, tblInfo, c.ScanColumnInfos)
 	if err != nil {
-		return nil, false, false, err
+		return nil, false, err
 	}
 
 	var selectionPB *tipb.Executor
@@ -240,22 +225,18 @@ func buildDAGPB(ctx context.Context, c *copr.CopContextBase, distSQLCtx *distsql
 		dagReq.Executors = append(dagReq.Executors, tblScanPB)
 	}
 
-	if len(c.ProjectionExprs) > 0 && useNewCollate == collate.NewCollationEnabled() {
-		projPB, projErr := constructProjectionPB(exprCtx, c.ProjectionExprs, distSQLCtx, lastExec)
-		if projErr == nil {
-			projectionPushed = true
-			dagReq.Executors = append(dagReq.Executors, projPB)
-		} else {
-			logutil.Logger(ctx).Info("fail to push down projection expressions for index backfill",
-				zap.String("table", tblInfo.Name.O),
-				zap.Error(projErr))
+	if len(c.ProjectionExprs) > 0 {
+		projPB, err := constructProjectionPB(exprCtx, c.ProjectionExprs, distSQLCtx, lastExec)
+		if err != nil {
+			return nil, false, err
 		}
+		dagReq.Executors = append(dagReq.Executors, projPB)
 	}
 
 	distsql.SetEncodeType(distSQLCtx, dagReq)
 	collExec := true
 	dagReq.CollectExecutionSummaries = &collExec
-	return dagReq, conditionPushed, projectionPushed, nil
+	return dagReq, conditionPushed, nil
 }
 
 func constructTableScanPB(ctx exprctx.BuildContext, tblInfo *model.TableInfo, colInfos []*model.ColumnInfo) (*tipb.Executor, error) {
@@ -292,15 +273,6 @@ func constructSelectionPB(ctx exprctx.BuildContext, expr expression.Expression, 
 }
 
 func constructProjectionPB(ctx exprctx.BuildContext, exprs []expression.Expression, distSQLCtx *distsqlctx.DistSQLContext, child *tipb.Executor) (*tipb.Executor, error) {
-	pc := expression.NewPushDownContext(ctx.GetEvalCtx(), distSQLCtx.Client, false, nil, nil, vardef.DefGroupConcatMaxLen)
-	for _, expr := range exprs {
-		if _, isCol := expr.(*expression.Column); isCol {
-			continue
-		}
-		if !expression.CanExprsPushDown(pc, []expression.Expression{expr}, kv.TiKV) {
-			return nil, errors.New("cannot push down the projection expressions")
-		}
-	}
 	pbExprs, err := expression.ProjectionExpressionsToPBList(ctx.GetEvalCtx(), exprs, distSQLCtx.Client)
 	if err != nil {
 		return nil, err

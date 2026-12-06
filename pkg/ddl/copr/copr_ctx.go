@@ -20,12 +20,13 @@ import (
 	"github.com/pingcap/tidb/pkg/expression/exprctx"
 	// make sure mock.MockInfoschema is initialized to make sure the test pass
 	_ "github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/collate"
 )
 
 // CopContext contains the information that is needed when building a coprocessor request.
@@ -49,6 +50,15 @@ type CopContextBase struct {
 	PushDownFlags  uint64
 	RequestSource  string
 
+	// ScanColumnInfos are the columns read by TiKV TableScan (and visible to
+	// pushed-down Selection). Equal to ColumnInfos when ProjectionExprs is nil.
+	ScanColumnInfos []*model.ColumnInfo
+	scanExpColInfos []*expression.Column
+	// ProjectionExprs are optional TiKV Projection expressions evaluated over
+	// ScanColumnInfos. When non-nil, ColumnInfos, FieldTypes, ExprColumnInfos,
+	// and all output offsets describe the Projection output schema.
+	ProjectionExprs []expression.Expression
+
 	ColumnInfos []*model.ColumnInfo
 	FieldTypes  []*types.FieldType
 
@@ -56,14 +66,6 @@ type CopContextBase struct {
 	HandleOutputOffsets         []int
 	VirtualColumnsOutputOffsets []int
 	VirtualColumnsFieldTypes    []*types.FieldType
-
-	// ProjectionExprs holds TiKV projection expressions when a JSON base column
-	// can be replaced in-place by a single JSON_EXTRACT sub-expression used by
-	// virtual generated columns. Nil when no projection pushdown applies.
-	ProjectionExprs []expression.Expression
-	// ProjectedExprColumnInfos mirrors ExprColumnInfos with pushed-down
-	// JSON_EXTRACT sub-expressions rewritten to reference the projected column.
-	ProjectedExprColumnInfos []*expression.Column
 }
 
 // CopContextSingleIndex is the coprocessor context for single index.
@@ -146,9 +148,24 @@ func NewCopContextBase(
 	if err != nil {
 		return nil, err
 	}
+	scanColInfos := colInfos
+	scanExpColInfos := expColInfos
 	hdColOffsets := resolveIndicesForHandle(expColInfos, handleIDs)
 	vColOffsets, vColFts := collectVirtualColumnOffsetsAndTypes(exprCtx.GetEvalCtx(), expColInfos)
-	projExprs, projExpCols := buildJSONExtractProjection(exprCtx, tblInfo, idxCols, colInfos, expColInfos, hdColOffsets, vColOffsets)
+
+	var projExprs []expression.Expression
+	if len(vColOffsets) > 0 && exprCtx.NewCollationEnabled() == collate.NewCollationEnabled() {
+		if pExprs, outCols, outFTs, outExpCols := buildProjectionPlan(
+			exprCtx, tblInfo, idxCols, scanColInfos, fieldTps, scanExpColInfos, hdColOffsets, vColOffsets,
+		); len(pExprs) > 0 {
+			projExprs = pExprs
+			colInfos = outCols
+			fieldTps = outFTs
+			expColInfos = outExpCols
+			hdColOffsets = resolveIndicesForHandle(expColInfos, handleIDs)
+			vColOffsets, vColFts = collectVirtualColumnOffsetsAndTypes(exprCtx.GetEvalCtx(), expColInfos)
+		}
+	}
 
 	return &CopContextBase{
 		TableInfo:                   tblInfo,
@@ -156,14 +173,15 @@ func NewCopContextBase(
 		ExprCtx:                     exprCtx,
 		PushDownFlags:               pushDownFlags,
 		RequestSource:               requestSource,
+		ScanColumnInfos:             scanColInfos,
+		scanExpColInfos:             scanExpColInfos,
+		ProjectionExprs:             projExprs,
 		ColumnInfos:                 colInfos,
 		FieldTypes:                  fieldTps,
 		ExprColumnInfos:             expColInfos,
 		HandleOutputOffsets:         hdColOffsets,
 		VirtualColumnsOutputOffsets: vColOffsets,
 		VirtualColumnsFieldTypes:    vColFts,
-		ProjectionExprs:             projExprs,
-		ProjectedExprColumnInfos:    projExpCols,
 	}, nil
 }
 
@@ -236,7 +254,7 @@ func (c *CopContextSingleIndex) GetCondition() (expression.Expression, error) {
 		return nil, nil
 	}
 
-	schema, names := c.GetBase().GetSchemaAndNames()
+	schema, names := c.GetBase().scanSchemaAndNames()
 
 	expr, err := expression.ParseSimpleExpr(c.GetBase().ExprCtx,
 		c.idxInfo.ConditionExprString,
@@ -326,7 +344,7 @@ func (c *CopContextMultiIndex) GetCondition() (expression.Expression, error) {
 			return nil, nil
 		}
 
-		schema, names := c.GetBase().GetSchemaAndNames()
+		schema, names := c.GetBase().scanSchemaAndNames()
 		expr, err := expression.ParseSimpleExpr(c.GetBase().ExprCtx,
 			idxInfo.ConditionExprString,
 			expression.WithInputSchemaAndNames(schema, names, c.GetBase().TableInfo))
@@ -421,186 +439,232 @@ func collectVirtualColumnOffsetsAndTypes(ctx expression.EvalContext, cols []*exp
 
 // GetSchemaAndNames returns the schema and nameslice returned from the internal cop request.
 func (c *CopContextBase) GetSchemaAndNames() (*expression.Schema, types.NameSlice) {
-	exprColumns := make([]*expression.Column, 0, len(c.ExprColumnInfos))
-	names := types.NameSlice{}
-	for i, col := range c.ExprColumnInfos {
+	return buildSchemaAndNames(c.TableInfo, c.ExprColumnInfos)
+}
+
+func (c *CopContextBase) scanSchemaAndNames() (*expression.Schema, types.NameSlice) {
+	return buildSchemaAndNames(c.TableInfo, c.scanExpColInfos)
+}
+
+func buildSchemaAndNames(tblInfo *model.TableInfo, cols []*expression.Column) (*expression.Schema, types.NameSlice) {
+	exprColumns := make([]*expression.Column, 0, len(cols))
+	names := make(types.NameSlice, 0, len(cols))
+	for i, col := range cols {
 		newCol := col.Clone().(*expression.Column)
 		newCol.Index = i
 		exprColumns = append(exprColumns, newCol)
 
-		// Specially handle the extra handle column.
-		// We cannot get the name of extra handle column from tableInfo.
+		// Specially handle the extra handle column and synthetic projection columns.
 		var colName ast.CIStr
-		if col.ID == model.ExtraHandleID {
+		switch col.ID {
+		case model.ExtraHandleID:
 			colName = model.ExtraHandleName
-		} else {
-			colName = c.TableInfo.Columns[col.Index].Name
+		case 0:
+			// Synthetic projected sub-expression; not addressable by table column name.
+		default:
+			colName = tblInfo.Columns[col.Index].Name
 		}
 
 		names = append(names, &types.FieldName{
-			TblName: c.TableInfo.Name,
+			TblName: tblInfo.Name,
 			ColName: colName,
 		})
 	}
-	schema := expression.NewSchema(exprColumns...)
-
-	return schema, names
+	return expression.NewSchema(exprColumns...), names
 }
 
-// buildJSONExtractProjection replaces a JSON base column in-place with a single
-// constant-path JSON_EXTRACT expression in TiKV's projection when every
-// reference to that column comes from the same JSON_EXTRACT call in virtual
-// generated columns. Keeping the column count and FieldTypes unchanged lets
-// buildDAGPB fall back cleanly to TableScan if projection pushdown is skipped.
-func buildJSONExtractProjection(
+type tikvPushDownClient struct {
+	kv.Client
+}
+
+func (tikvPushDownClient) IsRequestTypeSupported(reqType, subType int64) bool {
+	return kv.RequestTypeSupportedChecker{}.IsRequestTypeSupported(reqType, subType)
+}
+
+// buildProjectionPlan pushes beneficial virtual-column expressions (per
+// expression.ProjectionBenefitsFromPushedDown) into a TiKV Projection when doing
+// so prunes at least one unneeded base column from the transferred chunk.
+func buildProjectionPlan(
 	exprCtx exprctx.BuildContext,
 	tblInfo *model.TableInfo,
 	idxCols []*model.IndexColumn,
-	colInfos []*model.ColumnInfo,
-	expColInfos []*expression.Column,
+	scanColInfos []*model.ColumnInfo,
+	scanFieldTps []*types.FieldType,
+	scanExpCols []*expression.Column,
 	hdColOffsets []int,
 	vColOffsets []int,
-) ([]expression.Expression, []*expression.Column) {
-	if len(vColOffsets) == 0 {
-		return nil, nil
+) ([]expression.Expression, []*model.ColumnInfo, []*types.FieldType, []*expression.Column) {
+	evalCtx := exprCtx.GetEvalCtx()
+	pc := expression.NewPushDownContext(evalCtx, tikvPushDownClient{}, false, nil, nil, vardef.DefGroupConcatMaxLen)
+
+	// Collect beneficial pushdown expressions for each virtual column (peeling
+	// only unconditional CAST wrappers such as MV index's CAST(... AS ARRAY)).
+	vPushedIdx := make([]int, len(scanColInfos))
+	for i := range vPushedIdx {
+		vPushedIdx[i] = -1
 	}
-	blocked := make([]bool, len(colInfos))
-	hasCandidate := false
-	for i, col := range colInfos {
-		if col.IsVirtualGenerated() || col.GetType() != mysql.TypeJSON {
-			blocked[i] = true
-		} else {
-			hasCandidate = true
+	var pushedExprs []expression.Expression
+	for _, vOff := range vColOffsets {
+		sub := extractBeneficialPushdownExpr(pc, scanColInfos, scanExpCols[vOff].VirtualExpr)
+		if sub == nil {
+			continue
 		}
+		idx := -1
+		for i, existing := range pushedExprs {
+			if existing.Equal(evalCtx, sub) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			idx = len(pushedExprs)
+			pushedExprs = append(pushedExprs, sub)
+		}
+		vPushedIdx[vOff] = idx
 	}
-	if !hasCandidate {
-		return nil, nil
+	if len(pushedExprs) == 0 {
+		return nil, nil, nil, nil
 	}
+
+	// Determine which TableScan columns must still be emitted by Projection.
+	keep := make([]bool, len(scanColInfos))
 	for _, off := range hdColOffsets {
-		blocked[off] = true
+		keep[off] = true
+	}
+	for _, off := range vColOffsets {
+		keep[off] = true
+		if vPushedIdx[off] < 0 {
+			for _, col := range expression.ExtractColumns(scanExpCols[off].VirtualExpr) {
+				keep[col.Index] = true
+			}
+		}
 	}
 	for _, idxCol := range idxCols {
 		col := tblInfo.Columns[idxCol.Offset]
 		if col.IsVirtualGenerated() {
 			continue
 		}
-		for i, info := range colInfos {
+		for i, info := range scanColInfos {
 			if info.ID == col.ID {
-				blocked[i] = true
+				keep[i] = true
 				break
 			}
 		}
 	}
 
-	evalCtx := exprCtx.GetEvalCtx()
-	extracted := make([]*expression.ScalarFunction, len(colInfos))
-	for _, vOff := range vColOffsets {
-		collectJSONExtract(evalCtx, expColInfos[vOff].VirtualExpr, blocked, extracted)
-	}
-
-	pushedCount := 0
-	for i := range extracted {
-		if blocked[i] {
-			extracted[i] = nil
-		} else if extracted[i] != nil {
-			pushedCount++
+	pruned := false
+	for _, k := range keep {
+		if !k {
+			pruned = true
+			break
 		}
 	}
-	if pushedCount == 0 {
-		return nil, nil
+	if !pruned {
+		return nil, nil, nil, nil
 	}
 
-	projExprs := make([]expression.Expression, len(colInfos))
-	for i, col := range expColInfos {
-		if extracted[i] != nil {
-			projExprs[i] = extracted[i].Clone()
+	scanToOut := make([]int, len(scanColInfos))
+	outCap := len(scanColInfos) + len(pushedExprs)
+	projExprs := make([]expression.Expression, 0, outCap)
+	outColInfos := make([]*model.ColumnInfo, 0, outCap)
+	outFieldTps := make([]*types.FieldType, 0, outCap)
+	outExpCols := make([]*expression.Column, 0, outCap)
+
+	for i, col := range scanExpCols {
+		if !keep[i] {
+			scanToOut[i] = -1
 			continue
 		}
+		scanToOut[i] = len(outColInfos)
 		projCol := col.Clone().(*expression.Column)
 		projCol.Index = i
-		projExprs[i] = projCol
+		projExprs = append(projExprs, projCol)
+		outColInfos = append(outColInfos, scanColInfos[i])
+		outFieldTps = append(outFieldTps, scanFieldTps[i])
+		outExpCols = append(outExpCols, col)
 	}
 
-	projExpCols := make([]*expression.Column, len(expColInfos))
-	copy(projExpCols, expColInfos)
+	pushedOutOffsets := make([]int, len(pushedExprs))
+	for i, expr := range pushedExprs {
+		outIdx := len(outColInfos)
+		pushedOutOffsets[i] = outIdx
+		ft := expr.GetType(evalCtx).Clone()
+		projExprs = append(projExprs, expr.Clone())
+		outColInfos = append(outColInfos, nil)
+		outFieldTps = append(outFieldTps, ft)
+		outExpCols = append(outExpCols, &expression.Column{Index: outIdx, RetType: ft})
+	}
+
 	for _, vOff := range vColOffsets {
-		col := expColInfos[vOff].Clone().(*expression.Column)
-		col.VirtualExpr = rewriteJSONExtract(evalCtx, col.VirtualExpr, extracted)
-		projExpCols[vOff] = col
+		outOff := scanToOut[vOff]
+		vCol := scanExpCols[vOff].Clone().(*expression.Column)
+		if pIdx := vPushedIdx[vOff]; pIdx >= 0 {
+			outIdx := pushedOutOffsets[pIdx]
+			vCol.VirtualExpr = replaceThroughCast(vCol.VirtualExpr, pushedExprs[pIdx], evalCtx, &expression.Column{
+				Index:   outIdx,
+				RetType: outFieldTps[outIdx].Clone(),
+			})
+		} else {
+			vCol.VirtualExpr = remapColumnOffsets(vCol.VirtualExpr, scanToOut)
+		}
+		outExpCols[outOff] = vCol
 	}
-	return projExprs, projExpCols
+
+	return projExprs, outColInfos, outFieldTps, outExpCols
 }
 
-func collectJSONExtract(evalCtx expression.EvalContext, expr expression.Expression, blocked []bool, extracted []*expression.ScalarFunction) {
-	switch x := expr.(type) {
-	case *expression.Column:
-		if x.Index >= 0 && x.Index < len(blocked) {
-			blocked[x.Index] = true
+// extractBeneficialPushdownExpr peels only unconditional CAST wrappers to find
+// the outermost sub-expression that benefits from TiKV Projection pushdown and
+// references only non-virtual scanned columns.
+func extractBeneficialPushdownExpr(pc expression.PushDownContext, scanColInfos []*model.ColumnInfo, expr expression.Expression) expression.Expression {
+	for cur := expr; cur != nil; {
+		sf, ok := cur.(*expression.ScalarFunction)
+		if !ok {
+			return nil
 		}
-	case *expression.ScalarFunction:
-		if scanIdx, ok := matchPushableJSONExtract(evalCtx, x, blocked); ok {
-			if extracted[scanIdx] == nil {
-				extracted[scanIdx] = x
-			} else if !extracted[scanIdx].Equal(evalCtx, x) {
-				blocked[scanIdx] = true
-			}
-			return
-		}
-		for _, arg := range x.GetArgs() {
-			collectJSONExtract(evalCtx, arg, blocked, extracted)
-		}
-	}
-}
-
-func matchPushableJSONExtract(evalCtx expression.EvalContext, sf *expression.ScalarFunction, blocked []bool) (int, bool) {
-	if sf.FuncName.L != ast.JSONExtract {
-		return 0, false
-	}
-	args := sf.GetArgs()
-	col, ok := args[0].(*expression.Column)
-	if !ok || col.Index < 0 || col.Index >= len(blocked) || blocked[col.Index] {
-		return 0, false
-	}
-	for _, arg := range args[1:] {
-		c, ok := arg.(*expression.Constant)
-		if !ok || c.DeferredExpr != nil || c.ParamMarker != nil {
-			return 0, false
-		}
-		// Pre-validate constant paths so an unselected conditional branch (e.g. CASE)
-		// cannot turn a skipped invalid path into an eager TiKV projection error.
-		pathStr, isNull, err := c.EvalString(evalCtx, chunk.Row{})
-		if err != nil {
-			return 0, false
-		}
-		if !isNull {
-			if _, err := types.ParseJSONPathExpr(pathStr); err != nil {
-				return 0, false
-			}
-		}
-	}
-	return col.Index, true
-}
-
-func rewriteJSONExtract(evalCtx expression.EvalContext, expr expression.Expression, extracted []*expression.ScalarFunction) expression.Expression {
-	sf, ok := expr.(*expression.ScalarFunction)
-	if !ok {
-		return expr
-	}
-	if sf.FuncName.L == ast.JSONExtract {
-		if col, ok := sf.GetArgs()[0].(*expression.Column); ok && col.Index >= 0 && col.Index < len(extracted) {
-			if extracted[col.Index] != nil && extracted[col.Index].Equal(evalCtx, sf) {
-				return &expression.Column{
-					ID:      col.ID,
-					Index:   col.Index,
-					RetType: sf.GetType(evalCtx).Clone(),
+		if expression.ProjectionBenefitsFromPushedDown([]expression.Expression{sf}, len(scanColInfos)) {
+			for _, col := range expression.ExtractColumns(sf) {
+				if scanColInfos[col.Index].IsVirtualGenerated() {
+					return nil
 				}
 			}
+			if expression.CanExprsPushDown(pc, []expression.Expression{sf}, kv.TiKV) {
+				return sf
+			}
+			return nil
 		}
+		if sf.FuncName.L == ast.Cast {
+			cur = sf.GetArgs()[0]
+			continue
+		}
+		return nil
 	}
-	cloned := sf.Clone().(*expression.ScalarFunction)
-	args := cloned.GetArgs()
-	for i, arg := range args {
-		args[i] = rewriteJSONExtract(evalCtx, arg, extracted)
+	return nil
+}
+
+func replaceThroughCast(expr, target expression.Expression, evalCtx expression.EvalContext, replacement *expression.Column) expression.Expression {
+	if expr.Equal(evalCtx, target) {
+		return replacement
 	}
-	return cloned
+	sf := expr.(*expression.ScalarFunction).Clone().(*expression.ScalarFunction)
+	sf.GetArgs()[0] = replaceThroughCast(sf.GetArgs()[0], target, evalCtx, replacement)
+	return sf
+}
+
+func remapColumnOffsets(expr expression.Expression, scanToOut []int) expression.Expression {
+	switch x := expr.(type) {
+	case *expression.Column:
+		cloned := x.Clone().(*expression.Column)
+		cloned.Index = scanToOut[x.Index]
+		return cloned
+	case *expression.ScalarFunction:
+		cloned := x.Clone().(*expression.ScalarFunction)
+		args := cloned.GetArgs()
+		for i, arg := range args {
+			args[i] = remapColumnOffsets(arg, scanToOut)
+		}
+		return cloned
+	default:
+		return expr
+	}
 }
