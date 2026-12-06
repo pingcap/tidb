@@ -29,10 +29,11 @@ fn hint_updatable_registry_preserves_source_membership() {
     // (TestTiDBMaxKeysRead checks the registry-backed marker).
     // 128 from this branch's Go, plus Go master's
     // `tidb_enable_full_outer_join` (ported with FULL OUTER JOIN),
-    // `tidb_opt_range_max_count` (#70768) and `tidb_dml_max_execution_time`
-    // (b82bed1eca2), less `tidb_paging_size_bytes`, which Go master made
-    // GLOBAL-only (72f98c5258b).
-    assert_eq!(HINT_UPDATABLE_VARIABLES.len(), 130);
+    // `tidb_opt_range_max_count` (#70768), `tidb_dml_max_execution_time`
+    // (b82bed1eca2) and `tidb_opt_enable_skip_scan` (f840673761d), less
+    // `tidb_paging_size_bytes`, which Go master made GLOBAL-only
+    // (72f98c5258b).
+    assert_eq!(HINT_UPDATABLE_VARIABLES.len(), 131);
     for name in HINT_UPDATABLE_VARIABLES {
         assert!(is_hint_updatable_verified(name), "{name}");
     }

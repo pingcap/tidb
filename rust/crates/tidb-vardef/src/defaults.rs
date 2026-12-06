@@ -87,6 +87,8 @@ pub const DEF_OPT_WRITE_ROW_ID: bool = false;
 pub const DEF_OPT_ENABLE_CORRELATION_ADJUSTMENT: bool = true;
 /// Go `DefOptLimitPushDownThreshold` (= `5000`).
 pub const DEF_OPT_LIMIT_PUSH_DOWN_THRESHOLD: i64 = 5000;
+/// Go `DefOptEnableSkipScan`.
+pub const DEF_OPT_ENABLE_SKIP_SCAN: bool = false;
 /// Go `DefOptCorrelationThreshold` (= `0.9`).
 pub const DEF_OPT_CORRELATION_THRESHOLD: f64 = 0.9;
 /// Go `DefOptCorrelationExpFactor` (= `1`).

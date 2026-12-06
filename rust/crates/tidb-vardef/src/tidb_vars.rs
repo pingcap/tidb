@@ -376,6 +376,9 @@ pub const TIDB_OPT_ENABLE_SEMI_JOIN_REWRITE: &str = "tidb_opt_enable_semi_join_r
 pub const TIDB_OPT_ENABLE_CORRELATION_ADJUSTMENT: &str = "tidb_opt_enable_correlation_adjustment";
 /// TiDBOptLimitPushDownThreshold determines if push Limit or TopN down to TiKV forcibly.
 /// Go `TiDBOptLimitPushDownThreshold`.
+/// Go `TiDBOptEnableSkipScan` (f840673761d): controls whether the optimizer
+/// can use skip index scan.
+pub const TIDB_OPT_ENABLE_SKIP_SCAN: &str = "tidb_opt_enable_skip_scan";
 pub const TIDB_OPT_LIMIT_PUSH_DOWN_THRESHOLD: &str = "tidb_opt_limit_push_down_threshold";
 /// TiDBOptCorrelationThreshold is a guard to enable row count estimation using column order correlation.
 /// Go `TiDBOptCorrelationThreshold`.

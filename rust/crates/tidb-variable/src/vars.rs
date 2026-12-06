@@ -901,6 +901,8 @@ pub struct SessionVars {
     pub(crate) set_allow_in_subq_to_join_and_agg: bool,
     /// Go `SessionVars.EnableNoDecorrelateInSelect`, maintained by `tidb_opt_enable_no_decorrelate_in_select`'s `SetSession`.
     pub(crate) enable_no_decorrelate_in_select: bool,
+    /// Go `SessionVars.enableSkipScan`, maintained by `tidb_opt_enable_skip_scan`'s `SetSession`.
+    pub(crate) enable_skip_scan: bool,
     /// Go `SessionVars.EnableSkewDistinctAgg`, maintained by `tidb_opt_skew_distinct_agg`'s `SetSession`.
     pub(crate) enable_skew_distinct_agg: bool,
     /// Go `SessionVars.EnableAdvancedJoinReorder`, maintained by `tidb_opt_enable_advanced_join_reorder`'s `SetSession`.
@@ -1166,6 +1168,7 @@ impl Default for SessionVars {
             explain_non_evaled_sub_query: crate::vars_typed::registry_explain_non_evaled_sub_query(),
             set_allow_in_subq_to_join_and_agg: crate::vars_typed::registry_set_allow_in_subq_to_join_and_agg(),
             enable_no_decorrelate_in_select: crate::vars_typed::registry_enable_no_decorrelate_in_select(),
+            enable_skip_scan: tidb_vardef::defaults::DEF_OPT_ENABLE_SKIP_SCAN,
             enable_skew_distinct_agg: crate::vars_typed::registry_enable_skew_distinct_agg(),
             enable_advanced_join_reorder: crate::vars_typed::registry_enable_advanced_join_reorder(),
             constraint_check_in_place: crate::vars_typed::registry_constraint_check_in_place(),

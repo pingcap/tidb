@@ -21,7 +21,7 @@
 //! planner consumption, and session lifecycle remain external.
 
 /// Source-owned system-variable names verified as SET_VAR-hint updatable.
-pub const HINT_UPDATABLE_VARIABLES: [&str; 130] = [
+pub const HINT_UPDATABLE_VARIABLES: [&str; 131] = [
     "tidb_opt_agg_push_down",
     "tidb_opt_derive_topn",
     "tidb_opt_broadcast_cartesian_join",
@@ -43,6 +43,7 @@ pub const HINT_UPDATABLE_VARIABLES: [&str; 130] = [
     "tidb_distsql_scan_concurrency",
     "tidb_opt_insubq_to_join_and_agg",
     "tidb_opt_prefer_range_scan",
+    "tidb_opt_enable_skip_scan",
     "tidb_opt_enable_correlation_adjustment",
     "tidb_opt_limit_push_down_threshold",
     "tidb_opt_correlation_threshold",
