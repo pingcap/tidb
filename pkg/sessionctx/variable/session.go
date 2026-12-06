@@ -2834,6 +2834,7 @@ func (s *SessionVars) setSystemVal(name, val string) {
 	}
 }
 
+// GetCharsetInfo returns the connection charset and collation.
 func (s *SessionVars) GetCharsetInfo() (charset, collation string) {
 	if s.cachedCharsetConn != "" || s.cachedCollationConn != "" {
 		return s.cachedCharsetConn, s.cachedCollationConn
