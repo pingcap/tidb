@@ -428,9 +428,14 @@ pub trait DdlExec {
                 self.begin_routed_statement_warnings();
                 self.drain_context_warnings(&context);
                 let resolved = resolved.map_err(|e| SqlQueryError::from(e.to_mysql_error()))?;
-                tidb_ddl::cluster_ddl::check_table_option_alter_admission(&resolved).map_err(SqlQueryError::from)?;
-                let parts = tidb_ddl::cluster_ddl::split_table_option_alter(&resolved)
-                    .unwrap_or_else(|| vec![resolved]);
+                let parts = match tidb_ddl::cluster_ddl::split_table_option_alter(&resolved) {
+                    Some(parts) => {
+                        tidb_ddl::cluster_ddl::check_table_option_alter_admission(&resolved)
+                            .map_err(SqlQueryError::from)?;
+                        parts
+                    }
+                    None => vec![resolved],
+                };
                 for part in parts {
                     let part =
                         Stmt::Ddl(tidb_ast::NodeBox::new(DdlStmt::AlterTable(Box::new(part))));

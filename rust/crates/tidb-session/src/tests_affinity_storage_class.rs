@@ -423,6 +423,16 @@ fn storage_class_admission() {
         rows(&mut session, "SELECT table_comment FROM information_schema.tables WHERE table_schema='test' AND table_name='existing'"),
         vec![vec![""]]
     );
+    // Go `alterTable` resolves the table and checks the cross-spec conflict
+    // before any specification's admission.
+    assert_eq!(
+        code(&mut session, "ALTER TABLE nonexist COMMENT='changed' STORAGE_CLASS='IA'"),
+        (1146, "Table 'test.nonexist' doesn't exist".to_owned())
+    );
+    assert_eq!(
+        code(&mut session, r#"ALTER TABLE existing ENGINE_ATTRIBUTE = '{"storage_class": "STANDARD"}', STORAGE_CLASS = 'IA'"#),
+        (8271, "Invalid storage class: can not specify 'ENGINE_ATTRIBUTE' and 'STORAGE_CLASS' together".to_owned())
+    );
     denied(&mut session, "ALTER TABLE existing ADD COLUMN v INT, STORAGE_CLASS='IA'");
     assert_eq!(
         rows(&mut session, "SELECT column_name FROM information_schema.columns WHERE table_schema='test' AND table_name='existing'"),
