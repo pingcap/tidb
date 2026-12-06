@@ -1905,6 +1905,17 @@ impl<'s> ClusterServerSession<'s> {
             self.session.in_prepare = previous;
             return result;
         }
+        // Go `ExplainExec.getAnalyzeExecToExecutedNoDelay`: `EXPLAIN ANALYZE
+        // ALTER TABLE ...`'s `DDLExec` has an empty schema, so it runs in
+        // `handleNoDelay` with the DDL's own semantics (the job's query is
+        // the whole statement), and the EXPLAIN then renders its plan.
+        if let Stmt::Admin(admin) = stmt {
+            if let tidb_ast::AdminStmt::Explain(explain) = admin.as_ref() {
+                if let Some(target @ Stmt::Ddl(_)) = explain.statement().filter(|_| explain.analyze) {
+                    self.run_statement(sql, target, record_failure)?;
+                }
+            }
+        }
         // Go `Compile`'s fresh `TelemetryInfo`, for every statement
         // `runStmt` executes -- transaction control included.
         self.session.reset_telemetry_info();

@@ -719,6 +719,34 @@ pub fn explain_connection_plan(
 ///
 /// Go `PhysicalExplain` schema's field types: one string per field name of
 /// the format.
+/// Go `Explain.RenderResult` over a DDL target (`EXPLAIN [ANALYZE] ALTER
+/// TABLE`): its plan flattens to no operator (`flattenSingle` skips the
+/// `_0` it has), so the row formats answer no row, while `hint`, `binary`
+/// and `tidb_json` append their one cell -- the statement's table hints, an
+/// empty binary plan, and `JSONToString(nil)`.
+///
+/// # Errors
+/// A format whose schema Go refuses.
+pub fn explain_ddl_plan(
+    statement_context: &crate::StmtContext,
+    format: ExplainFormat,
+    analyze: bool,
+) -> Result<SelectMeta, DriverError> {
+    let explain = PlannerExplain::new(planner_explain_format(format), analyze, ExplainOperator::new(String::new(), 0));
+    let schema = explain
+        .prepare_schema(&mut PlannerExplainContext::default())
+        .map_err(|error| DriverError::unsupported(error.to_string()))?;
+    let field_type = FieldType::new(FieldTypeCode::VarString);
+    let columns = schema.field_names.into_iter().map(|name| (name.to_owned(), field_type.clone())).collect();
+    let rows = match format {
+        ExplainFormat::Hint => vec![vec![text(&tidb_hint::restore_optimizer_hints(statement_context.explain_table_hints()))]],
+        ExplainFormat::Binary => vec![vec![text("")]],
+        ExplainFormat::TidbJson => vec![vec![text("null\n")]],
+        _ => Vec::new(),
+    };
+    Ok((columns, rows))
+}
+
 fn explain_field_types(format: ExplainFormat, analyze: bool) -> Result<Vec<FieldType>, DriverError> {
     let explain = PlannerExplain::new(
         planner_explain_format(format),

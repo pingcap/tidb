@@ -11293,3 +11293,22 @@ fn recursive_cte_rebuild_keeps_the_query_block_hints() {
     );
     tk.must_query("show warnings").check(Vec::<&str>::new());
 }
+
+/// Go `ExplainExec` over `ALTER TABLE`: plain EXPLAIN renders the DDL plan,
+/// which has no operator row (gorun-master: `RS:` for the row formats,
+/// `null\n` for tidb_json); EXPLAIN ANALYZE runs the DDL first, with its
+/// own errors.
+#[test]
+fn explain_of_alter_table_follows_go() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (a INT)").expect("create table");
+    let columns = |session: &mut Session| row_text(session.run("SHOW COLUMNS FROM t")).len();
+    assert!(row_text(session.run("EXPLAIN ALTER TABLE t ADD COLUMN c INT")).is_empty());
+    assert_eq!(row_text(session.run("EXPLAIN FORMAT = 'hint' ALTER TABLE t ADD COLUMN c INT")), vec![vec![""]]);
+    assert_eq!(row_text(session.run("EXPLAIN FORMAT = 'tidb_json' ALTER TABLE t ADD COLUMN c INT")), vec![vec!["null\n"]]);
+    assert_eq!(columns(&mut session), 1, "plain EXPLAIN runs nothing");
+    assert!(row_text(session.run("EXPLAIN ANALYZE ALTER TABLE t ADD COLUMN b INT")).is_empty());
+    assert_eq!(columns(&mut session), 2, "EXPLAIN ANALYZE runs the DDL");
+    let error = session.run("EXPLAIN ANALYZE ALTER TABLE t ADD COLUMN b INT").unwrap_err().to_mysql_error();
+    assert_eq!(error.code, 1060, "{}", error.message);
+}

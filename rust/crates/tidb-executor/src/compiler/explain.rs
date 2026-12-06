@@ -296,6 +296,9 @@ pub trait ExplainCompile: super::CompilerSession {
                         (Vec::new(), Vec::new())
                     }
                 }
+                // Go's `DDLExec` ran in `handleNoDelay` before the EXPLAIN
+                // renders (the server node runs the target first).
+                Stmt::Ddl(_) => crate::explain::explain_ddl_plan(&ctx, format, true)?,
                 other => {
                     return Err(DriverError::unsupported(format!(
                         "EXPLAIN ANALYZE of {} is not supported yet",
@@ -351,6 +354,7 @@ pub trait ExplainCompile: super::CompilerSession {
                     )));
                 }
             },
+            Stmt::Ddl(_) => crate::explain::explain_ddl_plan(&ctx, format, false)?,
             other => {
                 return Err(DriverError::unsupported(format!(
                     "EXPLAIN of {} is not supported yet",

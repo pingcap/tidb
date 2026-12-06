@@ -35,7 +35,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - c09f6278deb: needs hypothetical expression indexes, which Rust refuses.
 - c767f6fd8c0: the storage-class transition manager is unported, and with it 56ee5bb2684's transition-completion half and 64e8c4c05ec.
 - 03148cd4adf: the lightning config messages are unchecked (the objstore half is ported).
-- EXPLAIN ANALYZE of DDL is refused ("not supported yet"); Go runs the DDL.
+- `EXPLAIN ANALYZE ALTER TABLE` runs the DDL through the server node's own DDL route before the EXPLAIN renders, so the slow log, statement summary and executed-statement count see two statements where Go's `handleNoDelay` runs one.
 - Point get / batch point get have no `singlePartID`: a global-index point read under static pruning does not check the pruned partition.
 - `PointGetPlan.PrunePartitions`' `_tidb_rowid` + one PARTITION arm: Go plans a TableDual when that partition is DDL-ignored; Rust keeps a Point_Get.
 - Go `ddl/mockDMLExecution` in `addIndexTxnWorker` / `cleanUpIndexWorker` `BackfillData` has no Rust injection site, so Go tests driving DML mid-backfill (`TestGlobalUniqueIndexDeleteGuardAfterValidatedExchange`) cannot be ported.
