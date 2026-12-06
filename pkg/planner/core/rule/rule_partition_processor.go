@@ -123,14 +123,67 @@ func (s *PartitionProcessor) rewriteDataSource(lp base.LogicalPlan) (base.Logica
 	return lp, nil
 }
 
+func extractSimpleHashColIdent(expr string) (string, bool) {
+	s := strings.TrimSpace(expr)
+	if len(s) == 0 {
+		return "", false
+	}
+	quoted := false
+	if len(s) >= 2 && s[0] == '`' && s[len(s)-1] == '`' {
+		s = s[1 : len(s)-1]
+		if len(s) == 0 {
+			return "", false
+		}
+		quoted = true
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$') {
+			return "", false
+		}
+	}
+	if s[0] >= '0' && s[0] <= '9' {
+		return "", false
+	}
+	if !quoted && (strings.EqualFold(s, "true") || strings.EqualFold(s, "false") || strings.EqualFold(s, "null")) {
+		return "", false
+	}
+	return s, true
+}
+
 func generateHashPartitionExpr(ctx base.PlanContext, pi *model.PartitionInfo, columns []*expression.Column, names types.NameSlice) (expression.Expression, error) {
-	schema := expression.NewSchema(columns...)
 	// Increase the PlanID to make sure some tests will pass. The old implementation to rewrite AST builds a `TableDual`
 	// that causes the `PlanID` increases, and many test cases hardcoded the output plan ID in the expected result.
 	// Considering the new `ParseSimpleExpr` does not do the same thing and to make the test pass,
 	// we have to increase the `PlanID` here. But it is safe to remove this line without introducing any bug.
 	// TODO: remove this line after fixing the test cases.
 	ctx.GetSessionVars().PlanID.Add(1)
+	// Fast path for single-column HASH(col) expressions to avoid allocating a full SQL parser on every prune.
+	if len(columns) == len(names) {
+		if ident, ok := extractSimpleHashColIdent(pi.Expr); ok {
+			identLower := strings.ToLower(ident)
+			matchIdx := -1
+			ambiguous := false
+			for i, name := range names {
+				if name == nil || name.NotExplicitUsable {
+					continue
+				}
+				if name.ColName.L == identLower {
+					if matchIdx >= 0 {
+						ambiguous = true
+						break
+					}
+					matchIdx = i
+				}
+			}
+			if matchIdx >= 0 && !ambiguous && !columns[matchIdx].IsHidden {
+				col := columns[matchIdx].Clone()
+				col.HashCode()
+				return col, nil
+			}
+		}
+	}
+	schema := expression.NewSchema(columns...)
 	expr, err := expression.ParseSimpleExpr(ctx.GetExprCtx(), pi.Expr, expression.WithInputSchemaAndNames(schema, names, nil))
 	if err != nil {
 		return nil, err
