@@ -966,6 +966,7 @@ type ResourceGroupTagBuilder struct {
 	sqlDigest    *parser.Digest
 	planDigest   *parser.Digest
 	keyspaceName []byte
+	protoTagger  tikvrpc.ResourceGroupTagger
 }
 
 // NewResourceGroupTagBuilder creates a new ResourceGroupTagBuilder.
@@ -974,19 +975,56 @@ func NewResourceGroupTagBuilder(keyspaceName []byte) *ResourceGroupTagBuilder {
 }
 
 // SetSQLDigest sets the sql digest for the request.
+// If b has been frozen via FreezeProtoTagger, a copy is returned so frozen
+// builders remain immutable.
 func (b *ResourceGroupTagBuilder) SetSQLDigest(digest *parser.Digest) *ResourceGroupTagBuilder {
+	if b == nil {
+		return nil
+	}
+	if b.protoTagger != nil {
+		cp := *b
+		cp.protoTagger = nil
+		b = &cp
+	}
 	b.sqlDigest = digest
 	return b
 }
 
 // SetPlanDigest sets the plan digest for the request.
+// If b has been frozen via FreezeProtoTagger, a copy is returned so frozen
+// builders remain immutable.
 func (b *ResourceGroupTagBuilder) SetPlanDigest(digest *parser.Digest) *ResourceGroupTagBuilder {
+	if b == nil {
+		return nil
+	}
+	if b.protoTagger != nil {
+		cp := *b
+		cp.protoTagger = nil
+		b = &cp
+	}
 	b.planDigest = digest
+	return b
+}
+
+// FreezeProtoTagger pre-binds BuildProtoTagger once for immutable cached builders.
+func (b *ResourceGroupTagBuilder) FreezeProtoTagger() *ResourceGroupTagBuilder {
+	if b == nil {
+		return nil
+	}
+	if b.protoTagger == nil {
+		b.protoTagger = b.Build
+	}
 	return b
 }
 
 // BuildProtoTagger sets the access key for the request.
 func (b *ResourceGroupTagBuilder) BuildProtoTagger() tikvrpc.ResourceGroupTagger {
+	if b == nil {
+		return nil
+	}
+	if b.protoTagger != nil {
+		return b.protoTagger
+	}
 	return func(req *tikvrpc.Request) {
 		b.Build(req)
 	}

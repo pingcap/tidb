@@ -16,6 +16,7 @@ package driver
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -107,4 +108,44 @@ func TestInjectTracingClient(t *testing.T) {
 		require.Same(t, expectedErr, err)
 		require.Nil(t, resp)
 	}
+}
+
+func TestInjectTracingClientCachedSourceStmtAndCOW(t *testing.T) {
+	// ContextWithTraceInfo must NOT mutate caller-owned *TraceInfo in place, even under concurrency.
+	sharedInfo := &tracing.TraceInfo{ConnectionID: 123, SessionAlias: "oltp"}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				ctx := tracing.ContextWithTraceInfo(context.Background(), sharedInfo)
+				got := tracing.TraceInfoFromContext(ctx)
+				require.NotNil(t, got)
+				require.NotNil(t, got.CachedSourceStmt)
+				require.Equal(t, uint64(123), got.CachedSourceStmt.ConnectionId)
+				require.Equal(t, "oltp", got.CachedSourceStmt.SessionAlias)
+			}
+		}()
+	}
+	wg.Wait()
+	require.Nil(t, sharedInfo.CachedSourceStmt)
+
+	// Reuses CachedSourceStmt across requests and copy-on-writes when another context overrides it.
+	ctx1 := tracing.ContextWithTraceInfo(context.Background(), &tracing.TraceInfo{ConnectionID: 1, SessionAlias: "a1"})
+	ctx2 := tracing.ContextWithTraceInfo(context.Background(), &tracing.TraceInfo{ConnectionID: 2, SessionAlias: "a2"})
+	cached1 := tracing.TraceInfoFromContext(ctx1).CachedSourceStmt
+	require.NotNil(t, cached1)
+
+	req := &tikvrpc.Request{}
+	attachTraceSourceStmt(ctx1, req)
+	require.Same(t, cached1, req.Context.SourceStmt)
+
+	attachTraceSourceStmt(ctx2, req)
+	require.NotSame(t, cached1, req.Context.SourceStmt)
+	require.Equal(t, uint64(2), req.Context.SourceStmt.ConnectionId)
+	require.Equal(t, "a2", req.Context.SourceStmt.SessionAlias)
+	// Original cached1 must remain untouched.
+	require.Equal(t, uint64(1), cached1.ConnectionId)
+	require.Equal(t, "a1", cached1.SessionAlias)
 }

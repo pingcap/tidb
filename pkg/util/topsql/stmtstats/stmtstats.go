@@ -72,8 +72,9 @@ type StatementStats struct {
 	finishedRUBuffer RUIncrementMap // Completed SQL RU deltas drained by aggregator ticks.
 	// execCtx tracks the currently active SQL execution in this session.
 	// TiDB session execution is serialized, so at most one active context is kept.
-	execCtx *ExecutionContext
-	mu      sync.Mutex
+	execCtx    *ExecutionContext
+	hasExecCtx atomic.Bool
+	mu         sync.Mutex
 }
 
 // CreateStatementStats try to create and register an StatementStats.
@@ -122,6 +123,7 @@ func (s *StatementStats) addRUOnBeginLocked(info *ExecBeginInfo, sqlDigest, plan
 		RUVersion: NormalizeRUVersion(info.RUVersion),
 		Key:       key,
 	}
+	s.hasExecCtx.Store(true)
 	// ExecCount is begin-based, aligned with TopSQL semantics.
 	incr := s.getOrCreateRUIncrementLocked(key)
 	incr.ExecCount++
@@ -203,6 +205,7 @@ func (s *StatementStats) getOrCreateRUIncrementLocked(key RUKey) *RUIncrement {
 
 func (s *StatementStats) clearRUExecCtxLocked() {
 	s.execCtx = nil
+	s.hasExecCtx.Store(false)
 }
 
 // ResetRUStateOnVersionChange resets RU state for RU version handover without
@@ -215,13 +218,16 @@ func (s *StatementStats) ResetRUStateOnVersionChange(currentRUVersion rmclient.R
 		return
 	}
 	if NormalizeRUVersion(s.execCtx.RUVersion) != NormalizeRUVersion(currentRUVersion) {
-		s.execCtx = nil
+		s.clearRUExecCtxLocked()
 	}
 }
 
 // ClearRUExecContext discards the active RU execution context without touching
 // accumulated stmtstats or finished RU increments.
 func (s *StatementStats) ClearRUExecContext() {
+	if !s.hasExecCtx.Load() {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.clearRUExecCtxLocked()

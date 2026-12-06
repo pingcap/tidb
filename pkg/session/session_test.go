@@ -25,6 +25,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	perrors "github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
@@ -35,10 +36,13 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
+	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/sessiontxn"
 	kvstore "github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -622,4 +626,73 @@ func TestAdvisoryLockSetupFailureReleasesSession(t *testing.T) {
 	lock := &advisoryLock{session: se, ctx: context.Background(), clean: clean}
 	require.ErrorIs(t, lock.GetLock(t.Name(), 1), injectedErr)
 	require.True(t, cleaned, "failed lock setup must return the borrowed session")
+}
+
+type noopTxnCtxProviderForTest struct {
+	sessiontxn.TxnContextProvider
+}
+
+func (*noopTxnCtxProviderForTest) OnStmtStart(context.Context, ast.StmtNode) error { return nil }
+func (*noopTxnCtxProviderForTest) OnStmtCommit(context.Context) error              { return nil }
+
+func TestTxnManagerLazyNormalizeAndBounds(t *testing.T) {
+	sessVars := variable.NewSessionVars(nil)
+	s := &session{sessionVars: sessVars}
+	m := &txnManager{sctx: s}
+	p := parser.New()
+
+	smallStmt, err := p.ParseOneStmt("SELECT * FROM t WHERE id = 12345", "", "")
+	require.NoError(t, err)
+	bigSQL := "SELECT '" + strings.Repeat("a", maxLazyNormalizeSQLLen+128) + "'"
+	bigStmt, err := p.ParseOneStmt(bigSQL, "", "")
+	require.NoError(t, err)
+
+	// 1. SlowTxnThreshold == 0 skips event recording altogether.
+	sessVars.SlowTxnThreshold = 0
+	m.ctxProvider = &noopTxnCtxProviderForTest{}
+	m.trackingEvents = false
+	require.NoError(t, m.OnStmtStart(context.Background(), smallStmt))
+	require.NoError(t, m.OnStmtCommit(context.Background()))
+	m.OnStmtEnd()
+	require.Empty(t, m.events)
+	m.OnTxnEnd()
+	require.Empty(t, m.events)
+
+	// 2. SlowTxnThreshold > 0:
+	//    - RedactLogDisable: stores SQL without scheduling normalization.
+	//    - RedactLogMarker: lazily normalizes small SQL, eagerly normalizes SQL > maxLazyNormalizeSQLLen.
+	//    - RedactLogEnable: eagerly normalizes in OnStmtStart so raw PII is never retained in heap.
+	sessVars.SlowTxnThreshold = 10000
+	m.ctxProvider = &noopTxnCtxProviderForTest{}
+	m.trackingEvents = true
+	m.resetEvents()
+
+	sessVars.EnableRedactLog = perrors.RedactLogDisable
+	require.NoError(t, m.OnStmtStart(context.Background(), smallStmt))
+	require.Len(t, m.events, 1)
+	require.False(t, m.events[0].needNormalize)
+
+	sessVars.EnableRedactLog = perrors.RedactLogMarker
+	require.NoError(t, m.OnStmtStart(context.Background(), smallStmt))
+	require.Len(t, m.events, 2)
+	require.True(t, m.events[1].needNormalize)
+
+	require.NoError(t, m.OnStmtStart(context.Background(), bigStmt))
+	require.Len(t, m.events, 3)
+	require.False(t, m.events[2].needNormalize)
+	require.Contains(t, m.events[2].event, "‹")
+
+	sessVars.EnableRedactLog = perrors.RedactLogEnable
+	require.NoError(t, m.OnStmtStart(context.Background(), smallStmt))
+	require.Len(t, m.events, 4)
+	require.False(t, m.events[3].needNormalize)
+	require.NotContains(t, m.events[3].event, "12345")
+
+	// 3. Oversized event slices (> maxReusableTxnEventsCap) are dropped on OnTxnEnd.
+	for range maxReusableTxnEventsCap + 10 {
+		m.recordEvent("stmt")
+	}
+	require.Greater(t, cap(m.events), maxReusableTxnEventsCap)
+	m.OnTxnEnd()
+	require.Nil(t, m.events)
 }

@@ -140,12 +140,19 @@ func (m *aggregator) drainAndPushRU() {
 		return
 	}
 
-	total := make(RUIncrementMap, maxRUKeysPerAggregate)
+	var total RUIncrementMap
 	var droppedKeys int64
 	var droppedRU float64
 	m.statsSet.Range(func(statsAny, _ any) bool {
 		stats := statsAny.(*StatementStats)
 		sessionRU := stats.MergeRUInto()
+		if len(sessionRU) == 0 {
+			return true
+		}
+		if total == nil {
+			initCap := min(len(sessionRU)*4, maxRUKeysPerAggregate)
+			total = make(RUIncrementMap, initCap)
+		}
 		for key, incr := range sessionRU {
 			if existing, ok := total[key]; ok {
 				existing.Merge(incr)

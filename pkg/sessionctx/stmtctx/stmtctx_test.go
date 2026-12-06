@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
@@ -796,4 +797,33 @@ func TestRedactMaskingDiagnostics(t *testing.T) {
 	sc.EvalWarnAppender().AppendWarning(plain)
 	require.Same(t, cases[0].err, sc.GetWarnings()[0].Err)
 	require.Same(t, plain, sc.GetWarnings()[1].Err)
+}
+
+func TestGetResourceGroupTaggerCache(t *testing.T) {
+	sc := stmtctx.NewStmtCtx()
+	sqlNorm, sqlDigest := parser.NormalizeDigest("SELECT * FROM t WHERE id = 1")
+	planNorm, planDigest := parser.NormalizeDigest("Point_Get_1")
+	sc.InitSQLDigest(sqlNorm, sqlDigest)
+	sc.SetPlanDigest(planNorm, planDigest)
+
+	t1 := sc.GetResourceGroupTagger()
+	t2 := sc.GetResourceGroupTagger()
+	require.Same(t, t1, t2)
+	require.Equal(t, t1.EncodeTagWithKey(nil), t2.EncodeTagWithKey(nil))
+
+	// Cache survives StatementContext.Reset() and hits again for the same digest pair.
+	require.True(t, sc.Reset())
+	sc.InitSQLDigest(sqlNorm, sqlDigest)
+	sc.SetPlanDigest(planNorm, planDigest)
+	t3 := sc.GetResourceGroupTagger()
+	require.Same(t, t1, t3)
+
+	// Different digest pair creates a distinct builder after Reset().
+	require.True(t, sc.Reset())
+	sqlNorm2, sqlDigest2 := parser.NormalizeDigest("SELECT * FROM t2 WHERE id = 1")
+	sc.InitSQLDigest(sqlNorm2, sqlDigest2)
+	sc.SetPlanDigest(planNorm, planDigest)
+	t4 := sc.GetResourceGroupTagger()
+	require.NotSame(t, t1, t4)
+	require.NotEqual(t, t1.EncodeTagWithKey(nil), t4.EncodeTagWithKey(nil))
 }
