@@ -340,9 +340,9 @@ pub fn is_local(u: &URL) -> bool {
     matches!(u.scheme.as_slice(), b"local" | b"file" | b"")
 }
 
-/// Go `IsS3Like`: the `s3` or `oss` scheme.
+/// Go `IsS3Like`: the `s3`, `ks3`, `oss` or `tos` scheme.
 pub fn is_s3_like(u: &URL) -> bool {
-    matches!(u.scheme.as_slice(), b"s3" | b"oss")
+    matches!(u.scheme.as_slice(), b"s3" | b"ks3" | b"oss" | b"tos")
 }
 
 /// Go `filepath.Abs` on Unix: `Clean` of the path, joined to the working

@@ -1101,3 +1101,11 @@ fn test_malformed_s3_backend_does_not_leak_credentials() {
         }
     }
 }
+
+// Go 216168c78f8 (`TestIsS3Like`).
+#[test]
+fn is_s3_like_names_every_s3_like_scheme() {
+    for (raw, want) in [("s3://b/p", true), ("ks3://b/p", true), ("oss://b/p", true), ("tos://b/p", true), ("gcs://b/p", false), ("local:///p", false)] {
+        assert_eq!(crate::is_s3_like(&crate::parse_raw_url(raw).unwrap()), want, "{raw}");
+    }
+}
