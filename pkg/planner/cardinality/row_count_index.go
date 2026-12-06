@@ -263,7 +263,10 @@ func getIndexRowCountForStatsV2(sctx planctx.PlanContext, idx *statistics.Index,
 				expBackoffResult.MultiplyAll(idx.TotalRowCount())
 
 				upperLimit := expBackoffResult.Est
-				lowerLimit := float64(0)
+				// The TopN values inside [l, r) are counted exactly, so the range holds
+				// at least their rows, also when the histogram is empty.
+				topNCount := float64(idx.TopN.BetweenCount(sctx, lb, rb))
+				lowerLimit := topNCount
 				// Use the multi-column stats to calculate the max possible row count of [l, r)
 				if idx.Histogram.Len() > 0 {
 					_, lowerBkt, _, _ := idx.Histogram.LocateBucket(sctx, l)
@@ -276,13 +279,10 @@ func getIndexRowCountForStatsV2(sctx planctx.PlanContext, idx *statistics.Index,
 					// Use Count of the Bucket where r exists as the upper bound.
 					upperCnt := float64(idx.Histogram.Buckets[upperBkt].Count)
 					upperLimit = upperCnt - preCount
-					topNCount := float64(idx.TopN.BetweenCount(sctx, lb, rb))
 					upperLimit += topNCount
-					// The TopN values inside [l, r) are counted exactly, and the buckets
-					// after the one of l and before the one of r lie inside [l, r) as a
-					// whole, so the range holds at least their rows. The buckets of l
-					// and r themselves may lie partly outside it.
-					lowerLimit = topNCount
+					// The buckets after the one of l and before the one of r lie inside
+					// [l, r) as a whole, so the range holds their rows too. The buckets
+					// of l and r themselves may lie partly outside it.
 					if upperBkt-1 > lowerBkt {
 						lowerLimit += float64(idx.Histogram.Buckets[upperBkt-1].Count - idx.Histogram.Buckets[lowerBkt].Count)
 					}
