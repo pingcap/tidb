@@ -3322,3 +3322,15 @@ fn slow_log_rules_store_the_raw_text_and_read_back_encoded_like_go() {
     );
     session.run("SET GLOBAL tidb_slow_log_rules = ''").unwrap();
 }
+
+/// Go `fetchShowVariables`: `tidb_redact_log` (Go's one
+/// `InternalSessionVariable`) is hidden from the SESSION listing only
+/// (gorun-master: GLOBAL answers `tidb_redact_log|OFF`, SESSION nothing).
+#[test]
+fn internal_session_variable_is_listed_globally_only() {
+    let mut session = Session::new();
+    let rows = |session: &mut Session, sql: &str| crate::tests_support::row_text(session.run(sql));
+    assert_eq!(rows(&mut session, "SHOW GLOBAL VARIABLES LIKE 'tidb_redact_log'").len(), 1);
+    assert!(rows(&mut session, "SHOW VARIABLES LIKE 'tidb_redact_log'").is_empty());
+    assert!(rows(&mut session, "SHOW SESSION VARIABLES LIKE 'tidb_redact_log'").is_empty());
+}

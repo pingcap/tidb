@@ -69,7 +69,9 @@ pub fn fetch_show_variables(
         {
             continue;
         }
-        if sys_var_hidden_for_sem(ctx, definition.name) || definition.is_internal_session_variable()
+        // Go `fetchShowVariables`: an internal session variable is hidden
+        // from the SESSION listing only; SHOW GLOBAL VARIABLES lists it.
+        if sys_var_hidden_for_sem(ctx, definition.name) || (!global && definition.is_internal_session_variable())
         {
             continue;
         }
