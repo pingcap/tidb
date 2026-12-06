@@ -3364,8 +3364,13 @@ impl Session {
             return Ok(());
         }
         // Go `ResetContextOfStmt`'s new `StmtCtx`, once per statement (an
-        // EXECUTE's included) and before `Compile`.
-        self.stmt_ctx_shared = Arc::default();
+        // EXECUTE's included) and before `Compile`. Reuse in place when the
+        // preceding statement's `StmtContext` has already dropped.
+        if let Some(shared) = Arc::get_mut(&mut self.stmt_ctx_shared) {
+            shared.reset_in_place();
+        } else {
+            self.stmt_ctx_shared = Arc::default();
+        }
         self.begin_process_plan_info();
         // Go's fresh `StmtCtx.StaleTSOProvider` per statement.
         self.stale_tso_now = None;

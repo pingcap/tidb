@@ -993,6 +993,26 @@ pub struct SessionVars {
     pub(crate) mem_arbitrator_wait_averse: Option<bool>,
     /// Go `SessionVars.MemArbitrator.QueryReserved`, maintained by `tidb_mem_arbitrator_query_reserved`'s `SetSession`.
     pub(crate) mem_arbitrator_query_reserved: i64,
+    /// Go `SessionVars.cachedStmtCtx` (`pkg/sessionctx/variable/session.go:1548`):
+    /// per-session 2-slot `StmtContext` reuse cache owned by the session.
+    cached_stmt_ctx: CachedStmtCtxCell,
+}
+
+/// Type-erased holder for Go `SessionVars.cachedStmtCtx` so `tidb-variable`
+/// owns the per-session slot without depending on `tidb-sessionctx`.
+#[derive(Default)]
+struct CachedStmtCtxCell(std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>);
+
+impl Clone for CachedStmtCtxCell {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for CachedStmtCtxCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedStmtCtxCell").finish_non_exhaustive()
+    }
 }
 
 /// Go `GetSessionOrGlobalSystemVar`'s lazy population of `s.systems` for a
@@ -1262,6 +1282,7 @@ impl Default for SessionVars {
             common_global_loaded: false,
             first_read_globals: FirstReadGlobals::default(),
             prepared_stmt_entries: 0,
+            cached_stmt_ctx: CachedStmtCtxCell::default(),
         }
     }
 }
@@ -1271,6 +1292,17 @@ impl Default for SessionVars {
 pub static PREPARED_STMT_COUNT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 impl SessionVars {
+    /// Returns this session's cached statement-context pool (Go
+    /// `SessionVars.cachedStmtCtx`), initializing it once on first use.
+    pub fn get_or_init_cached_stmt_ctx<T: Send + Sync + 'static>(
+        &self,
+        init: impl FnOnce() -> T,
+    ) -> &T {
+        let cell = self.cached_stmt_ctx.0.get_or_init(|| Arc::new(init()));
+        cell.downcast_ref::<T>()
+            .expect("SessionVars cached_stmt_ctx initialized with mismatched type")
+    }
+
     /// Go `SessionVars.AddPreparedStmt`: one more prepared statement, refused
     /// with `ErrMaxPreparedStmtCountReached` when it would pass the GLOBAL
     /// `max_prepared_stmt_count` (-1: unbounded).

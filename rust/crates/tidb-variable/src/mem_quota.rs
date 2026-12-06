@@ -200,11 +200,18 @@ fn refresh_global_disk_attachment(
 /// kill signal for each execution. Keeping that split explicit prevents one
 /// cancelled cursor materialization from poisoning the next execution while
 /// still charging all open cursors to the same connection quota.
+#[derive(Default)]
+struct RecycledStatementTrackers {
+    stmt: Option<Arc<Tracker>>,
+    disk_stmt: Option<Arc<Tracker>>,
+}
+
 #[derive(Clone)]
 pub struct SessionMemory {
     session: Arc<Tracker>,
     disk_session: Arc<Tracker>,
     config: Arc<Mutex<SessionMemoryConfig>>,
+    recycled: Arc<Mutex<RecycledStatementTrackers>>,
     query_cancellation: tidb_sqlkiller::QueryCancellation,
 }
 
@@ -221,6 +228,7 @@ pub struct StatementLifetime {
     stmt: Arc<Tracker>,
     pub disk_stmt: Arc<Tracker>,
     finished: AtomicBool,
+    recycled: Arc<Mutex<RecycledStatementTrackers>>,
 }
 
 impl StatementLifetime {
@@ -237,6 +245,18 @@ impl StatementLifetime {
 impl Drop for StatementLifetime {
     fn drop(&mut self) {
         self.finish();
+        let recycle_stmt = self.stmt.try_reset_for_recycle(LABEL_FOR_SQL_TEXT, -1);
+        let recycle_disk = self.disk_stmt.try_reset_for_recycle(LABEL_FOR_SQL_TEXT, -1);
+        if recycle_stmt || recycle_disk {
+            if let Ok(mut pool) = self.recycled.lock() {
+                if recycle_stmt && pool.stmt.is_none() {
+                    pool.stmt = Some(Arc::clone(&self.stmt));
+                }
+                if recycle_disk && pool.disk_stmt.is_none() {
+                    pool.disk_stmt = Some(Arc::clone(&self.disk_stmt));
+                }
+            }
+        }
     }
 }
 
@@ -264,6 +284,7 @@ impl SessionMemory {
                 tmp_storage_on_oom: true,
                 oom_action,
             })),
+            recycled: Arc::new(Mutex::new(RecycledStatementTrackers::default())),
             query_cancellation: tidb_sqlkiller::QueryCancellation::default(),
         }
     }
@@ -411,11 +432,15 @@ impl SessionMemory {
             killer.send_kill_signal(KillSignal::QueryInterrupted);
         }
 
-        let stmt = Tracker::new(LABEL_FOR_SQL_TEXT, -1);
+        let (cached_stmt, cached_disk) = match self.recycled.lock() {
+            Ok(mut pool) => (pool.stmt.take(), pool.disk_stmt.take()),
+            Err(_) => (None, None),
+        };
+        let stmt = cached_stmt.unwrap_or_else(|| Tracker::new(LABEL_FOR_SQL_TEXT, -1));
         stmt.session_id.store(connection_id, SeqCst);
         stmt.attach_to(&self.session);
 
-        let disk_stmt = Tracker::new(LABEL_FOR_SQL_TEXT, -1);
+        let disk_stmt = cached_disk.unwrap_or_else(|| Tracker::new(LABEL_FOR_SQL_TEXT, -1));
         disk_stmt.session_id.store(connection_id, SeqCst);
         disk_stmt.attach_to(&self.disk_session);
 
@@ -437,6 +462,7 @@ impl SessionMemory {
                 stmt,
                 disk_stmt,
                 finished: AtomicBool::new(false),
+                recycled: Arc::clone(&self.recycled),
             }),
             session: Arc::clone(&self.session),
             disk_session: Arc::clone(&self.disk_session),
@@ -865,5 +891,29 @@ mod kill_stop_tests {
             memory.check(),
             Err(KillStop::MemoryExceedForQuery { conn_id: 9 })
         );
+    }
+
+    #[test]
+    fn sequential_statements_recycle_trackers_while_retained_clones_do_not_alias() {
+        let session = SessionMemory::new(1 << 20, OomAction::Cancel, 7);
+
+        let first = session.statement();
+        let first_stmt_ptr = Arc::as_ptr(first.stmt_tracker());
+        let first_disk_ptr = Arc::as_ptr(first.stmt_disk_tracker());
+        drop(first);
+
+        let second = session.statement();
+        assert_eq!(Arc::as_ptr(second.stmt_tracker()), first_stmt_ptr);
+        assert_eq!(Arc::as_ptr(second.stmt_disk_tracker()), first_disk_ptr);
+
+        // Retaining an operator clone prevents recycling on drop so the next
+        // statement allocates a fresh tracker instead of aliasing.
+        let retained = Arc::clone(second.stmt_tracker());
+        drop(second);
+
+        let third = session.statement();
+        assert_ne!(Arc::as_ptr(third.stmt_tracker()), first_stmt_ptr);
+        assert_eq!(Arc::as_ptr(third.stmt_disk_tracker()), first_disk_ptr);
+        drop(retained);
     }
 }

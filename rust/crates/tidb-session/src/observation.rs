@@ -611,6 +611,26 @@ impl Session {
     /// tagged as the statement's own. The statement's observation adopts
     /// these details when it starts.
     pub fn context_with_initialized_exec_details(&mut self, sql: &str) {
+        self.context_with_initialized_exec_details_inner(sql, None);
+    }
+
+    /// Like [`Self::context_with_initialized_exec_details`], reusing the
+    /// `PREPARE`-time `(NormalizedSQL, SQLDigest)` when client-charset text
+    /// matches `sql` verbatim (Go `PlanCacheStmt` / `InitSQLDigest`).
+    pub fn context_with_initialized_exec_details_with_digest(
+        &mut self,
+        sql: &str,
+        normalized: &str,
+        digest: &tidb_parser::Digest,
+    ) {
+        self.context_with_initialized_exec_details_inner(sql, Some((normalized, digest)));
+    }
+
+    fn context_with_initialized_exec_details_inner(
+        &mut self,
+        sql: &str,
+        prepared: Option<(&str, &tidb_parser::Digest)>,
+    ) {
         if self.routed_statement_observation_depth != 0 {
             return;
         }
@@ -619,7 +639,11 @@ impl Session {
         // on the test's ctx, past no server door: that ctx's
         // `util.ExecDetailsKey` value is the statement's.
         let exec_details = self.ctx_exec_details.take().unwrap_or_default();
-        let (normalized, digest) = normalize_statement_digest(&self.statement_text(sql));
+        let text = self.statement_text(sql);
+        let (normalized, digest) = match prepared {
+            Some((norm, dig)) if text.as_ref() == sql => (norm.to_owned(), dig.clone()),
+            _ => normalize_statement_digest(&text),
+        };
         self.publish_kv_context(&ru_details, &exec_details, &normalized, &digest, None);
         self.pending_statement_exec_details = Some(PendingStatementExecDetails {
             sql: sql.to_owned(),
@@ -661,7 +685,12 @@ impl Session {
 
     // SQL-level EXECUTE and the retained body share a result lifecycle. Replace
     // attribution with the retained SQL while keeping the command's clock.
-    pub(crate) fn retarget_prepared_statement_observation(&mut self, sql: &str) {
+    pub(crate) fn retarget_prepared_statement_observation_with_digest(
+        &mut self,
+        sql: &str,
+        prepared_normalized: &str,
+        prepared_digest: &tidb_parser::Digest,
+    ) {
         if self.routed_statement_observation_depth != 0
             && self
                 .statement_observation
@@ -675,7 +704,11 @@ impl Session {
         let text = statement_text_in(sql, tidb_parser::ParserConfig::default().charset_client)
             .into_owned();
         if let Some(observation) = &mut self.statement_observation {
-            let (normalized, digest) = normalize_statement_digest(&text);
+            let (normalized, digest) = if text == sql {
+                (prepared_normalized.to_owned(), prepared_digest.clone())
+            } else {
+                normalize_statement_digest(&text)
+            };
             if self.statement_normalized_sql.is_some() {
                 self.statement_normalized_sql = Some(normalized.clone());
             }
@@ -833,6 +866,19 @@ impl Session {
         if let Some(observation) = &mut self.statement_observation {
             observation.prepared = true;
         }
+    }
+
+    /// Starts the outer durable scope for a binary prepared write, reusing the
+    /// `PREPARE`-time `(NormalizedSQL, SQLDigest)` without re-normalizing.
+    pub fn begin_prepared_routed_statement_observation_with_digest(
+        &mut self,
+        sql: &str,
+        stmt: &Stmt,
+        normalized: &str,
+        digest: &tidb_parser::Digest,
+    ) {
+        self.context_with_initialized_exec_details_with_digest(sql, normalized, digest);
+        self.begin_prepared_routed_statement_observation(sql, stmt);
     }
 
     /// Publishes one routed completion through the same summary/counter owner.

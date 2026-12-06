@@ -304,10 +304,11 @@ enum PreparedDefinition {
 #[derive(Clone, Debug)]
 pub struct PreparedGeneral {
     sql: String,
-    /// The statement's SQL digest, computed once at PREPARE. Go keeps
-    /// `NormalizedSQL`/`SQLDigest` on the `PlanCacheStmt` and every EXECUTE
-    /// installs them with `InitSQLDigest` (`pkg/executor/select.go:1058`)
-    /// instead of normalizing the text again.
+    /// Go `PlanCacheStmt.NormalizedSQL`, computed once at PREPARE.
+    normalized_sql: String,
+    /// Go `PlanCacheStmt.SQLDigest`, computed once at PREPARE.
+    sql_digest: tidb_parser::Digest,
+    /// Hex digest string cached alongside [`Self::sql_digest`].
     digest: String,
     parameter_count: usize,
     result_fields: Vec<ResultFieldMetadata>,
@@ -318,9 +319,12 @@ impl PreparedGeneral {
     /// Creates one from its statement text and the metadata a PREPARE reports.
     #[must_use]
     pub fn new(sql: String, parameter_count: usize, result_fields: Vec<ResultFieldMetadata>) -> Self {
-        let digest = tidb_parser::normalize_digest(&sql).1.to_string();
+        let (normalized_sql, sql_digest) = tidb_parser::normalize_digest(&sql);
+        let digest = sql_digest.to_string();
         Self {
             sql,
+            normalized_sql,
+            sql_digest,
             digest,
             parameter_count,
             result_fields,
@@ -349,11 +353,13 @@ impl PreparedGeneral {
         prepared_ast: crate::PreparedAst,
         result_fields: Vec<ResultFieldMetadata>,
     ) -> Self {
+        let (normalized_sql, sql_digest) = tidb_parser::normalize_digest(prepared_ast.sql());
+        let digest = sql_digest.to_string();
         Self {
             sql: prepared_ast.sql().to_owned(),
-            digest: tidb_parser::normalize_digest(prepared_ast.sql())
-                .1
-                .to_string(),
+            normalized_sql,
+            sql_digest,
+            digest,
             parameter_count: prepared_ast.parameter_count(),
             result_fields,
             definition: PreparedDefinition::Planned(prepared_ast),
@@ -378,6 +384,18 @@ impl PreparedGeneral {
     #[must_use]
     pub fn digest(&self) -> &str {
         &self.digest
+    }
+
+    /// Go `PlanCacheStmt.NormalizedSQL`, fixed at PREPARE.
+    #[must_use]
+    pub fn normalized_sql(&self) -> &str {
+        &self.normalized_sql
+    }
+
+    /// Go `PlanCacheStmt.SQLDigest`, fixed at PREPARE.
+    #[must_use]
+    pub fn sql_digest(&self) -> &tidb_parser::Digest {
+        &self.sql_digest
     }
 
     /// Positional markers the execute packet must supply.

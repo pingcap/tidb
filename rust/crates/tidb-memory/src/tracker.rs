@@ -493,6 +493,7 @@ pub struct Tracker {
     children: Mutex<Children>,
     action_for_hard_limit: ActionSlot,
     action_for_soft_limit: ActionSlot,
+    has_custom_action: AtomicBool,
     bytes_limit: AtomicI64,
     label: AtomicI64,
     bytes_consumed: AtomicI64,
@@ -549,6 +550,7 @@ impl Tracker {
                 action: Mutex::new(Some(Arc::new(super::LogOnExceed::default()))),
             },
             action_for_soft_limit: ActionSlot::default(),
+            has_custom_action: AtomicBool::new(false),
             // Go NewTracker retains the initial limit even when it is disabled.
             bytes_limit: AtomicI64::new(bytes_limit),
             label: AtomicI64::new(label),
@@ -713,18 +715,21 @@ impl Tracker {
 
     /// Sets the hard-limit action (Go `SetActionOnExceed`).
     pub fn set_action_on_exceed(&self, a: Option<ArcAction>) {
+        self.has_custom_action.store(true, SeqCst);
         *lock_unpoison(&self.action_for_hard_limit.action) = a;
     }
 
     /// Sets a new hard-limit action with the old one as fallback, merged by
     /// priority (Go `FallbackOldAndSetNewAction`).
     pub fn fallback_old_and_set_new_action(&self, a: ArcAction) {
+        self.has_custom_action.store(true, SeqCst);
         let mut slot = lock_unpoison(&self.action_for_hard_limit.action);
         *slot = rearrange_fallback(Some(a), slot.take());
     }
 
     /// The soft-limit variant (Go `FallbackOldAndSetNewActionForSoftLimit`).
     pub fn fallback_old_and_set_new_action_for_soft_limit(&self, a: ArcAction) {
+        self.has_custom_action.store(true, SeqCst);
         let mut slot = lock_unpoison(&self.action_for_soft_limit.action);
         *slot = rearrange_fallback(Some(a), slot.take());
     }
@@ -742,6 +747,7 @@ impl Tracker {
 
     /// Unbinds both actions (Go `UnbindActions`).
     pub fn unbind_actions(&self) {
+        self.has_custom_action.store(true, SeqCst);
         *lock_unpoison(&self.action_for_soft_limit.action) = None;
         *lock_unpoison(&self.action_for_hard_limit.action) = None;
     }
@@ -999,9 +1005,13 @@ impl Tracker {
                 }
             }
             if let Some(root) = root_exceed {
+                // Default LogOnExceed is one-shot; mark dirty so lowering
+                // bytes_limit <= 0 before drop still refuses recycling.
+                root.has_custom_action.store(true, SeqCst);
                 root.action_for_hard_limit.try_action(&root);
             }
             if let Some(root) = root_exceed_soft {
+                root.has_custom_action.store(true, SeqCst);
                 root.action_for_soft_limit.try_action(&root);
             }
         }
@@ -1180,6 +1190,56 @@ impl Tracker {
     /// `replace_bytes_used`, concurrent replacements are not supported.
     pub fn replace_bytes_used_for_cleanup(self: &Arc<Self>, bytes: i64) {
         let _ = self.consume_inner(bytes - self.bytes_consumed(), false);
+    }
+
+    /// Resets a uniquely-owned, detached statement tracker for reuse on the
+    /// next statement without reallocating the `Tracker` or default action.
+    /// Returns `false` if any operator, parent, arbitrator, child, or custom
+    /// action still observes this tracker.
+    pub fn try_reset_for_recycle(self: &Arc<Self>, label: i64, bytes_limit: i64) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if Arc::strong_count(self) != 1
+            || Arc::weak_count(self) != 0
+            || self.is_global
+            || self.is_root_tracker_of_sess.load(Acquire)
+            || self.has_parent.load(Acquire)
+            || self.has_arbitration.load(Acquire)
+            || self.has_custom_action.load(Acquire)
+        {
+            return false;
+        }
+        {
+            let mut children = self.children.lock();
+            if !children.values().all(Vec::is_empty) {
+                return false;
+            }
+            if !children.is_empty() {
+                children.clear();
+            }
+        }
+        if self.await_alloc.lock().is_some() {
+            return false;
+        }
+        if let Some(killer) = self.killer.0.get() {
+            if Arc::strong_count(killer) != 1 {
+                return false;
+            }
+            killer.reset();
+        }
+        let prev_limit = self.bytes_limit.load(Relaxed);
+        if prev_limit > 0 && self.max_consumed.load(Relaxed) >= prev_limit {
+            // Default LogOnExceed holds a one-shot acted flag; avoid recycling once triggered.
+            return false;
+        }
+        self.session_id.store(0, Relaxed);
+        self.label.store(label, Relaxed);
+        self.bytes_limit.store(bytes_limit, Relaxed);
+        self.bytes_consumed.store(0, Relaxed);
+        self.bytes_released.store(0, Relaxed);
+        self.max_consumed.store(0, Relaxed);
+        self.kill_signal_transport
+            .store(KillSignalTransport::Panic as u8, Relaxed);
+        true
     }
 
     /// Go `Reset`: detach, zero consumption, drop children (label and limit
@@ -2153,5 +2213,83 @@ mod tests {
         tracker.consume(1).unwrap();
         tracker.unbind_actions();
         assert!(tracker.get_fallback_for_test(false).is_none());
+    }
+
+    #[test]
+    fn try_reset_for_recycle_reuses_clean_tracker_without_allocating_killer() {
+        let tracker = Tracker::new(LABEL_FOR_SQL_TEXT, -1);
+        tracker.session_id.store(42, SeqCst);
+        tracker.set_kill_signal_transport(KillSignalTransport::Deferred);
+        tracker.consume(128).unwrap();
+        assert!(tracker.killer.0.get().is_none());
+
+        assert!(tracker.try_reset_for_recycle(99, 4096));
+        assert_eq!(tracker.session_id.load(SeqCst), 0);
+        assert_eq!(tracker.label(), 99);
+        assert_eq!(tracker.get_bytes_limit(), 4096);
+        assert_eq!(tracker.bytes_consumed(), 0);
+        assert_eq!(tracker.max_consumed(), 0);
+        assert_eq!(tracker.kill_signal_transport(), KillSignalTransport::Panic);
+        // Recycling must not eagerly allocate the lazy SqlKiller.
+        assert!(tracker.killer.0.get().is_none());
+    }
+
+    #[test]
+    fn try_reset_for_recycle_refuses_shared_custom_or_exceeded_trackers() {
+        // Shared strong clone
+        let shared = Tracker::new(1, -1);
+        let clone = Arc::clone(&shared);
+        assert!(!shared.try_reset_for_recycle(1, -1));
+        drop(clone);
+        assert!(shared.try_reset_for_recycle(1, -1));
+
+        // Weak observer
+        let weak_held = Tracker::new(1, -1);
+        let weak = Arc::downgrade(&weak_held);
+        assert!(!weak_held.try_reset_for_recycle(1, -1));
+        drop(weak);
+        assert!(weak_held.try_reset_for_recycle(1, -1));
+
+        // Attached to parent
+        let parent = Tracker::new(LABEL_FOR_SESSION, -1);
+        let child = Tracker::new(LABEL_FOR_SQL_TEXT, -1);
+        child.attach_to(&parent);
+        assert!(!child.try_reset_for_recycle(LABEL_FOR_SQL_TEXT, -1));
+        child.detach();
+        assert!(child.try_reset_for_recycle(LABEL_FOR_SQL_TEXT, -1));
+
+        // Custom action installed
+        let custom = Tracker::new(1, -1);
+        custom.set_action_on_exceed(None);
+        assert!(!custom.try_reset_for_recycle(1, -1));
+
+        // Silence the default LogOnExceed without marking has_custom_action so
+        // parallel global-logger tests (log_action_logs_through_the_global_logger)
+        // never observe extra warning entries.
+        let silence_default_log = |t: &Tracker| {
+            let silent = Arc::new(LogOnExceed::default());
+            silent.set_log_hook(Box::new(|_| {}));
+            *lock_unpoison(&t.action_for_hard_limit.action) = Some(silent);
+        };
+
+        // Quota exceeded (default LogOnExceed has one-shot acted flag)
+        let exceeded = Tracker::new(1, 64);
+        silence_default_log(&exceeded);
+        exceeded.consume(64).unwrap();
+        assert!(!exceeded.try_reset_for_recycle(1, -1));
+
+        // Quota exceeded followed by lowering bytes_limit <= 0 must still refuse recycling.
+        let exceeded_then_unlimited = Tracker::new(1, 64);
+        silence_default_log(&exceeded_then_unlimited);
+        exceeded_then_unlimited.consume(64).unwrap();
+        exceeded_then_unlimited.set_bytes_limit(-1);
+        assert!(!exceeded_then_unlimited.try_reset_for_recycle(1, -1));
+
+        // External clone of SqlKiller held
+        let killer_held = Tracker::new(1, -1);
+        let external_killer = Arc::clone(&*killer_held.killer);
+        assert!(!killer_held.try_reset_for_recycle(1, -1));
+        drop(external_killer);
+        assert!(killer_held.try_reset_for_recycle(1, -1));
     }
 }

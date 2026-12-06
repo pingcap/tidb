@@ -47,4 +47,12 @@ impl ShowRetrieval {
             .get(&plan_id)
             .cloned()
     }
+
+    /// Clears all supplied `SHOW` rows in place for statement-context reuse.
+    pub fn clear(&mut self) {
+        self.rows
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
 }

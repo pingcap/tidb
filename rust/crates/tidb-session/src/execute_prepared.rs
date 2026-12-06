@@ -119,7 +119,7 @@ impl Session {
         self.in_execute = true;
         // Go summarizes an EXECUTE under the digest of the statement text as
         // PREPAREd, not under the marker-aliased text the port runs.
-        self.retarget_prepared_statement_observation(&prepared.original_sql);
+        self.retarget_prepared_statement_observation_with_digest(&prepared.original_sql, &prepared.normalized_sql, &prepared.sql_digest);
         let (effective_statement, binding_sql) =
             self.prepared_statement_with_binding(&prepared.statement);
         let mut effective_statement = effective_statement.into_owned();
