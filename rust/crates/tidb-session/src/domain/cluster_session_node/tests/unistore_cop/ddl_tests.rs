@@ -6545,6 +6545,59 @@ fn a_ttl_session_reports_its_last_statements_affected_rows() {
     assert_eq!(affected, [2, 1, 0]);
 }
 
+/// Go `TestTTLDeleteRejectsReusedKeyName` (ff2ac1b5f4e): a DELETE built
+/// from a scanned key whose column name was since reused for another
+/// column fails validation with "key column" and is rolled back; a
+/// refreshed binding deletes the originally scanned row.
+#[test]
+fn test_ttl_delete_rejects_reused_key_name() {
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    rows(&mut session, "use test");
+    rows(&mut session, "create table ttl_key_reuse (id int primary key clustered, other int, ts datetime) TTL=ts + interval 1 day");
+    rows(&mut session, "insert into ttl_key_reuse values (1,100,'2000-01-01')");
+    let physical_table = |stack: &UnistoreClusterStack| {
+        let info = stack.factory.catalog.get_latest().table_info_by_name("test", "ttl_key_reuse").expect("table").1;
+        tidb_ttl::cache::table::new_physical_table("test".into(), &info, "".into()).expect("physical table")
+    };
+    let tbl = physical_table(&stack);
+    let expire = tidb_timer::go_time::GoTime::from_unix(1_577_836_800, 0);
+    // Retain the scanned key and metadata, then reuse its SQL name for another column.
+    let key_rows = vec![vec![tidb_datatype::Datum::new_int(1)]];
+    rows(&mut session, "insert into ttl_key_reuse values (2,1,'2000-01-01')");
+    rows(&mut session, "alter table ttl_key_reuse rename column id to old_id");
+    rows(&mut session, "alter table ttl_key_reuse rename column other to id");
+    let execute = |tbl: &tidb_ttl::cache::table::PhysicalTable| {
+        let sql = tidb_ttl::sql_builder::build_delete_sql(tbl, &key_rows, expire.unix()).expect("delete sql");
+        stack
+            .factory
+            .advanced_sys_session_pool()
+            .with_session(|pooled| {
+                pooled.with_session_context(|context| {
+                    let se = tidb_ttl::session::TtlSession::new(
+                        tidb_ttl_ttlworker::SctxRef(tidb_ttl_ttlworker::SysSessionContext::ttl_session_context(context)),
+                        Box::new(|| {}),
+                    );
+                    let tbl_se = tidb_ttl_ttlworker::session::new_table_session(&se, tbl, &expire);
+                    let (_, retry, err) = tbl_se.execute_sql_with_check(&tidb_gocontext::Context::background(), None, &sql);
+                    Ok::<_, tidb_syssession::SysSessionError>((retry, err))
+                })
+            })
+            .unwrap()
+    };
+    let (retry, err) = execute(&tbl);
+    assert!(err.as_deref().is_some_and(|err| err.contains("key column")), "{err:?}");
+    assert!(!retry);
+    // The DELETE may run before metadata validation, but it must be rolled back.
+    assert_eq!(displayed(rows(&mut session, "select old_id,id from ttl_key_reuse order by old_id")), [["1", "100"], ["2", "1"]]);
+    // A refreshed binding still deletes the originally scanned row, not the later row.
+    let tbl = physical_table(&stack);
+    assert_eq!(execute(&tbl), (false, None));
+    assert_eq!(displayed(rows(&mut session, "select old_id,id from ttl_key_reuse order by old_id")), [["2", "1"]]);
+    rows(&mut session, "admin check table ttl_key_reuse");
+}
+
 /// Go `ttlworker`'s scan and delete statements carry the expired rows' keys
 /// as literals (`sqlbuilder.BuildDeleteSQL`) and run through
 /// `ExecuteSQLWithCheck(ctx, sql)` with no arguments, which Go's

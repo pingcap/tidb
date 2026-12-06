@@ -354,6 +354,17 @@ pub fn validate_ttl_work(ctx: &tidb_gocontext::Context, s: &Session, tbl: &Physi
         return Err("table TTL disabled".to_owned());
     }
 
+    // Scanned keys must still bind to the same columns in the DELETE predicate.
+    // Checking inside the transaction also rolls back a DELETE built with stale names.
+    if new_ttl_tbl.key_columns.len() != tbl.key_columns.len() {
+        return Err("key column count changed".to_owned());
+    }
+    for (col, new_col) in tbl.key_columns.iter().zip(&new_ttl_tbl.key_columns) {
+        if col.id != new_col.id || col.name.lowercase() != new_col.name.lowercase() || !col.field_type.equal(&new_col.field_type) {
+            return Err("key column changed".to_owned());
+        }
+    }
+
     let column_name = |tbl: &PhysicalTable| {
         tbl.time_column
             .as_ref()
