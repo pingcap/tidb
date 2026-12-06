@@ -9372,6 +9372,7 @@ dependencies = [
  "tidb-planner-util",
  "tidb-sessionctx",
  "tidb-vardef",
+ "tidb-variable",
 ]
 
 [[package]]

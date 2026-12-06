@@ -23,11 +23,12 @@ tidb-expr = { path = "../tidb-expr" }
 tidb-hint = { path = "../tidb-hint" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-mysql = { path = "../tidb-mysql" }
+tidb-exprctx = { path = "../tidb-exprctx" }
+tidb-vardef = { path = "../tidb-vardef" }
+tidb-variable = { path = "../tidb-variable" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-sessionctx = { path = "../tidb-sessionctx" }
-tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-planner-cardinality = { path = "../tidb-planner-cardinality" }
 tidb-planner-core-cost = { path = "../tidb-planner-core-cost" }
-tidb-vardef = { path = "../tidb-vardef" }

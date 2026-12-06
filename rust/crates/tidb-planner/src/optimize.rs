@@ -98,7 +98,7 @@ pub fn should_try_engine_restricted_rounds(ctx: &StmtContext) -> bool {
 }
 
 /// Go `alternativeRounds`, in the order `optimize` runs them.
-pub const ALTERNATIVE_ROUNDS: [AlternativeRound; 7] = [
+pub const ALTERNATIVE_ROUNDS: [AlternativeRound; 8] = [
     AlternativeRound {
         name: "non-decorrelate",
         adjust_flag: |flag| flag & !tidb_planner_core_rule::flags::DECORRELATE,
@@ -120,6 +120,34 @@ pub const ALTERNATIVE_ROUNDS: [AlternativeRound; 7] = [
             )
         },
         setup: |ctx| (ctx.clone(), None),
+    },
+    AlternativeRound {
+        // greedy-output-rows (62c036ff635): rebuild with greedy join reorder
+        // costing each join group input by its estimated output rows. By
+        // default an input also counts the rows below it, so a small
+        // aggregation over a large join is joined last even when it could
+        // drive index lookups into the other inputs. Round 1 arms this round
+        // when a greedy group of at least three inputs has an input costed
+        // above its output rows.
+        name: "greedy-output-rows",
+        adjust_flag: |flag| flag,
+        // Go `shouldTryGreedyOutputRowsRound`.
+        enabled: |ctx| {
+            ctx.enable_alternative_logical_plans()
+                && ctx.alternative_logical_plan_signals().greedy_output_rows.load(Ordering::Acquire)
+                    == tidb_exprctx::context::AlternativeRoundState::ELIGIBLE
+        },
+        setup: |ctx| {
+            let state = &ctx.alternative_logical_plan_signals().greedy_output_rows;
+            state.store(tidb_exprctx::context::AlternativeRoundState::ACTIVE, Ordering::Release);
+            // This round is enabled only when round 1 made it eligible.
+            (
+                ctx.clone(),
+                Some(Box::new(move || {
+                    state.store(tidb_exprctx::context::AlternativeRoundState::ELIGIBLE, Ordering::Release)
+                })),
+            )
+        },
     },
     AlternativeRound {
         name: "correlate",

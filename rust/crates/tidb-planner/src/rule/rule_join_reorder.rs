@@ -795,7 +795,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
                     self.context,
                 );
                 result?;
-                let cumulative_cost = tidb_planner_core_joinorder::cumulative_cost_by_children(&plan)?;
+                let cumulative_cost = tidb_planner_core_joinorder::legacy_leaf_cost(&plan)?;
                 Ok(JoinReorderNode {
                     plan,
                     cumulative_cost,

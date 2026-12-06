@@ -5313,6 +5313,9 @@ impl StmtContext {
         ] {
             signal.store(false, Ordering::Release);
         }
+        signals
+            .greedy_output_rows
+            .store(tidb_exprctx::context::AlternativeRoundState::NONE, Ordering::Release);
         self.reset_alternative_logical_plan_marks();
     }
 

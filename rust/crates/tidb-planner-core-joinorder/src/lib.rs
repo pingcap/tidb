@@ -422,6 +422,7 @@ impl ConflictDetector {
         &mut self,
         group: &JoinGroup,
         context: &RuleContext<'_>,
+        cost_leaf: fn(&LogicalPlan) -> Result<f64, PlanError>,
     ) -> Result<Vec<Node>, PlanError> {
         self.all_inner_join = group.all_inner_join;
         self.group_vertexes.clear();
@@ -440,7 +441,7 @@ impl ConflictDetector {
             );
             result?;
             let vertex = Rc::new(vertex);
-            let cumulative_cost = cumulative_cost_by_children(&vertex)?;
+            let cumulative_cost = cost_leaf(&vertex)?;
             validate_cumulative_cost(cumulative_cost)?;
             vertex_map.insert(
                 vertex.id(),
@@ -1387,10 +1388,19 @@ fn validate_cumulative_cost(cost: f64) -> Result<(), PlanError> {
     Ok(())
 }
 
-/// Go `cumulativeCostByChildren`: the plan's row count plus its children's
-/// cumulative costs.
-pub fn cumulative_cost_by_children(plan: &LogicalPlan) -> Result<f64, PlanError> {
-    let mut cost = plan
+/// Go `LegacyLeafCost`: sums the estimated row counts of a leaf's whole
+/// subtree.
+pub fn legacy_leaf_cost(plan: &LogicalPlan) -> Result<f64, PlanError> {
+    let mut cost = output_rows_leaf_cost(plan)?;
+    for child in plan.children() {
+        cost += legacy_leaf_cost(child)?;
+    }
+    Ok(cost)
+}
+
+/// Go `outputRowsLeafCost`: a leaf's estimated output rows alone.
+fn output_rows_leaf_cost(plan: &LogicalPlan) -> Result<f64, PlanError> {
+    Ok(plan
         .stats_info()
         .ok_or_else(|| {
             PlanError::internal(format!(
@@ -1398,11 +1408,43 @@ pub fn cumulative_cost_by_children(plan: &LogicalPlan) -> Result<f64, PlanError>
                 plan.id()
             ))
         })?
-        .row_count();
-    for child in plan.children() {
-        cost += cumulative_cost_by_children(child)?;
+        .row_count())
+}
+
+/// Go `armGreedyOutputRowsRound` (62c036ff635): makes the greedy-output-rows
+/// alternative round eligible when a group of at least three inputs has an
+/// input costed above its output rows, as `LegacyLeafCost` also counts the
+/// rows below it. Otherwise both costings rank the inputs the same way and
+/// build the same order, and with only two inputs the physical optimizer
+/// already tries both sides of the join.
+fn arm_greedy_output_rows_round(context: &RuleContext<'_>, nodes: &[Node]) -> Result<(), PlanError> {
+    if nodes.len() < 3 {
+        return Ok(());
     }
-    Ok(cost)
+    for node in nodes {
+        let plan = node.plan.as_deref().expect("a join group input has its plan");
+        if node.cumulative_cost > output_rows_leaf_cost(plan)? {
+            tidb_variable::relevant_opt::record_relevant_opt_var(
+                tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS,
+            );
+            if context.eval_context.enable_alternative_logical_plans() {
+                if let Some(signals) = context.eval_context.alternative_logical_plan_signals() {
+                    signals.mark_greedy_output_rows();
+                }
+            }
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Whether this build is the greedy-output-rows round's (Go
+/// `StmtCtx.AlternativeLogicalPlanGreedyOutputRows == AlternativeRoundActive`).
+fn greedy_output_rows_active(context: &RuleContext<'_>) -> bool {
+    context.eval_context.alternative_logical_plan_signals().is_some_and(|signals| {
+        signals.greedy_output_rows.load(std::sync::atomic::Ordering::Acquire)
+            == tidb_exprctx::context::AlternativeRoundState::ACTIVE
+    })
 }
 
 fn apply_cartesian_factor(cost: f64, cartesian_factor: f64) -> Result<f64, PlanError> {
@@ -1701,6 +1743,10 @@ fn optimize_greedy(
     group: &JoinGroup,
 ) -> Result<Option<Node>, PlanError> {
     let (hinted, remaining) = build_join_by_leading_hint(context, detector, &nodes, group)?;
+    // A LEADING hint that leaves at most one other input fixes the order.
+    if !greedy_output_rows_active(context) && (hinted.is_none() || remaining.len() >= 2) {
+        arm_greedy_output_rows_round(context, &nodes)?;
+    }
     if remaining.is_empty() {
         return Ok(hinted);
     }
@@ -1921,10 +1967,17 @@ fn optimize_join_group(
         .ok_or_else(|| PlanError::internal("join group root has no schema"))?;
     let original_names = group.root.output_names().to_vec();
     let mut detector = ConflictDetector::default();
-    let nodes = detector.build(group, context)?;
-    let reordered_node = if i32::try_from(group.vertexes.len()).unwrap_or(i32::MAX)
-        > context.join_reorder_threshold
-    {
+    let greedy = i32::try_from(group.vertexes.len()).unwrap_or(i32::MAX) > context.join_reorder_threshold;
+    // Go `joinOrderGreedy.optimize` costs its inputs by output rows alone in
+    // the greedy-output-rows round; `joinOrderDP.optimize` always by
+    // `LegacyLeafCost`.
+    let cost_leaf = if greedy && greedy_output_rows_active(context) {
+        output_rows_leaf_cost
+    } else {
+        legacy_leaf_cost
+    };
+    let nodes = detector.build(group, context, cost_leaf)?;
+    let reordered_node = if greedy {
         optimize_greedy(context, &mut detector, nodes, group)?
     } else {
         optimize_dp(context, &mut detector, nodes, group)?
@@ -2982,7 +3035,7 @@ mod tests {
         let allocator = tidb_planner_core_base::PlanIdAllocator::new();
         let context = test_context(&allocator);
         let mut detector = ConflictDetector::default();
-        let nodes = detector.build(&group, &context).unwrap();
+        let nodes = detector.build(&group, &context, legacy_leaf_cost).unwrap();
         assert_eq!(nodes.len(), 4);
         let dp = optimize_dp(&context, &mut detector, nodes, &group)
             .unwrap()
@@ -3052,7 +3105,7 @@ mod tests {
         let allocator = tidb_planner_core_base::PlanIdAllocator::new();
         let context = test_context(&allocator);
         let mut detector = ConflictDetector::default();
-        let nodes = detector.build(&group, &context).unwrap();
+        let nodes = detector.build(&group, &context, legacy_leaf_cost).unwrap();
         assert_eq!(nodes.len(), 2);
         assert_eq!(detector.inner_edges.len(), 1);
         assert_eq!(detector.non_inner_edges.len(), 0);
@@ -3065,7 +3118,7 @@ mod tests {
         let allocator = tidb_planner_core_base::PlanIdAllocator::new();
         let context = test_context(&allocator);
         let mut greedy_detector = ConflictDetector::default();
-        let greedy_nodes = greedy_detector.build(&group, &context).unwrap();
+        let greedy_nodes = greedy_detector.build(&group, &context, legacy_leaf_cost).unwrap();
         let greedy = optimize_greedy(&context, &mut greedy_detector, greedy_nodes, &group)
             .unwrap()
             .unwrap();
@@ -3073,7 +3126,7 @@ mod tests {
         assert_eq!(greedy.used_edges.len(), 1);
 
         let mut dp_detector = ConflictDetector::default();
-        let dp_nodes = dp_detector.build(&group, &context).unwrap();
+        let dp_nodes = dp_detector.build(&group, &context, legacy_leaf_cost).unwrap();
         let dp = optimize_dp(&context, &mut dp_detector, dp_nodes, &group)
             .unwrap()
             .unwrap();
@@ -3211,7 +3264,7 @@ mod tests {
             let allocator = PlanIdAllocator::new();
             let context = test_context(&allocator);
             let mut detector = ConflictDetector::default();
-            let nodes = detector.build(&group, &context).unwrap();
+            let nodes = detector.build(&group, &context, legacy_leaf_cost).unwrap();
             let res = if use_dp {
                 optimize_dp(&context, &mut detector, nodes, &group)
                     .unwrap()
@@ -3254,7 +3307,7 @@ mod tests {
                 let allocator = PlanIdAllocator::new();
                 let context = test_context(&allocator);
                 let mut detector = ConflictDetector::default();
-                let nodes = detector.build(&group, &context).unwrap();
+                let nodes = detector.build(&group, &context, legacy_leaf_cost).unwrap();
                 let res = if use_dp {
                     optimize_dp(&context, &mut detector, nodes, &group)
                         .unwrap()

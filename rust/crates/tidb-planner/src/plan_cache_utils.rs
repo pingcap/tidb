@@ -136,6 +136,9 @@ pub struct PreparedPlanCacheEnvironment {
     /// values must never share a cache entry.
     enable_no_backslash_escapes_in_like: bool,
     foreign_key_checks: bool,
+    /// Go `NewPlanCacheKey`'s `EnableAlternativeLogicalPlans` bit
+    /// (62c036ff635): alternative logical plan rounds can replace the plan.
+    enable_alternative_logical_plans: bool,
     time_zone: String,
     pushdown_blacklist_generation: u64,
     connection_charset: String,
@@ -233,6 +236,7 @@ impl PreparedPlanCacheEnvironment {
             stats_handle: StatsHandleRef::default(),
             enable_no_backslash_escapes_in_like: true,
             foreign_key_checks: true,
+            enable_alternative_logical_plans: tidb_vardef::defaults::DEF_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS,
             time_zone,
             pushdown_blacklist_generation,
             connection_charset: String::new(),
@@ -262,6 +266,14 @@ impl PreparedPlanCacheEnvironment {
     #[must_use]
     pub const fn with_foreign_key_checks(mut self, enabled: bool) -> Self {
         self.foreign_key_checks = enabled;
+        self
+    }
+
+    /// Go NewPlanCacheKey includes EnableAlternativeLogicalPlans because
+    /// alternative logical plan rounds can replace the plan.
+    #[must_use]
+    pub const fn with_enable_alternative_logical_plans(mut self, enabled: bool) -> Self {
+        self.enable_alternative_logical_plans = enabled;
         self
     }
 
@@ -941,6 +953,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
             )
             .with_shared_lock_promotion(session.get_session_vars().shared_lock_promotion())
             .with_foreign_key_checks(session.fk_checks_enabled())
+            .with_enable_alternative_logical_plans(session.get_session_vars().enable_alternative_logical_plans())
             .with_session_state(
                 session
                     .get_session_vars()

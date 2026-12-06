@@ -11366,3 +11366,140 @@ fn in_list_predicates_propagate_like_go() {
     let outer = plan(&mut session, "select * from t left join (select * from s where s.id in (1, 2)) tmp on t.id=tmp.id");
     assert!(!outer.iter().any(|line| line.contains("in(test.t.id")), "{outer:#?}");
 }
+
+/// Go `TestGreedyOutputRowsAlternativeRound` (62c036ff635), over Go's
+/// statistics fixtures (`casetest/rule/testdata/stats.zip`, loaded by LOAD
+/// STATS). Go also asserts with its `failIfAlternativeLogicalPlanRoundTriggered`
+/// failpoint which statements attempt the round; that failpoint matches the
+/// statement's original text, which the Rust rounds do not see, so those
+/// checks are left to the plans.
+#[test]
+fn test_greedy_output_rows_alternative_round() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/greedy_output_rows");
+    let mut session = Session::new_on_mock_store();
+    session.set_client_local_file_reader(std::sync::Arc::new(move |path: &str| std::fs::read(dir.join(path))));
+    let run = |session: &mut Session, sql: &str| {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    };
+    for sql in [
+        "set tidb_opt_enable_advanced_join_reorder = on",
+        "set tidb_opt_join_reorder_threshold = 0",
+        "set tidb_enable_cascades_planner = off",
+    ] {
+        run(&mut session, sql);
+    }
+    // Go's `Column#\d+` -> `Column#`.
+    let explain = |session: &mut Session, query: &str| -> String {
+        let rows = row_text(session.run(&format!("explain format='plan_tree' {query}")));
+        let text = rows.iter().map(|row| row.join(" ")).collect::<Vec<_>>().join("\n");
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("Column#") {
+            out.push_str(&rest[..at + "Column#".len()]);
+            rest = rest[at + "Column#".len()..].trim_start_matches(|c: char| c.is_ascii_digit());
+        }
+        out.push_str(rest);
+        out
+    };
+    let plan = |session: &mut Session, alternative: &str, query: &str| -> String {
+        session
+            .run(&format!("set tidb_opt_enable_alternative_logical_plans = {alternative}"))
+            .unwrap();
+        explain(session, query)
+    };
+
+    // aggregation over a large join drives index lookups
+    for sql in [
+        "create database jr_inflate",
+        "use jr_inflate",
+        "create table members (id bigint primary key, v int not null)",
+        "create table memberships (id bigint primary key, group_id bigint not null, member_id bigint not null, \
+         member_type varchar(32) not null, key idx_group(group_id, member_id, member_type))",
+        "create table principals (id bigint primary key, owner_type varchar(32) not null, owner_id bigint not null, \
+         key idx_owner(owner_type, owner_id))",
+        "create table roles (id bigint primary key, principal_type varchar(32) not null, principal_id bigint not null, \
+         key idx_principal(principal_id, principal_type))",
+        "load stats 'inflate_members.json'",
+        "load stats 'inflate_memberships.json'",
+        "load stats 'inflate_principals.json'",
+        "load stats 'inflate_roles.json'",
+    ] {
+        run(&mut session, sql);
+    }
+    let query = |group: i32| {
+        format!(
+            "select r.id from roles r join principals p on r.principal_id = p.id \
+             join (select distinct m.id from members m join memberships g on m.id = g.member_id \
+             where g.group_id = {group} and g.member_type = 'M') x on p.owner_id = x.id \
+             where r.principal_type = 'P' and p.owner_type = 'M'"
+        )
+    };
+    // Group 12345 has 10 members, but by default its aggregation is costed with
+    // the 1,000,000 member rows below it, so it is joined last and roles is scanned.
+    let small = query(12345);
+    let original = plan(&mut session, "off", &small);
+    assert!(original.contains("TableFullScan"), "{original}");
+    let alternative = plan(&mut session, "on", &small);
+    assert!(!alternative.contains("TableFullScan"), "{alternative}");
+    assert!(alternative.contains("table:r, index:idx_principal(principal_id, principal_type)"), "{alternative}");
+    // A SET_VAR hint, which a binding can carry, enables the round for one statement.
+    let hinted = small.replacen("select ", "select /*+ SET_VAR(tidb_opt_enable_alternative_logical_plans=ON) */ ", 1);
+    assert_eq!(plan(&mut session, "off", &hinted), alternative);
+    // Group 0 has 50,000 members, so members is read in full in either order.
+    let big = query(0);
+    for alternative in ["off", "on"] {
+        let got = plan(&mut session, alternative, &big);
+        assert!(got.contains("TableFullScan cop[tikv] table:m keep order:true"), "{alternative}: {got}");
+    }
+    // Only greedy join reorder of the advanced implementation arms the round.
+    run(&mut session, "set tidb_opt_join_reorder_threshold = 10");
+    let dp = plan(&mut session, "off", &small);
+    assert_eq!(plan(&mut session, "on", &small), dp);
+    run(&mut session, "set tidb_opt_join_reorder_threshold = 0");
+
+    // aggregation over a large table drives index probes
+    for sql in [
+        "create database jr_repro",
+        "use jr_repro",
+        "create table anchors (k int primary key, v int not null)",
+        "create table fanout (id int primary key, k int not null, v int not null, index ix_k(k))",
+        "create table agg_input (id int primary key, k int not null, v int not null)",
+        "load stats 'greedy_anchors.json'",
+        "load stats 'greedy_fanout.json'",
+        "load stats 'greedy_agg_input.json'",
+    ] {
+        run(&mut session, sql);
+    }
+    let query = "select sum(a.v + b.v + x.mx) from anchors a join fanout b on a.k = b.k \
+                 join (select k, max(v) as mx from agg_input group by k) x on x.k = a.k";
+    let original = plan(&mut session, "off", query);
+    let alternative = plan(&mut session, "on", query);
+    assert_ne!(original, alternative);
+    assert!(alternative.contains("table:b, index:ix_k(k)"), "{alternative}");
+    // These aggregations rank the same way under both costings, so the round
+    // builds the same plan, and the plan of round 1 is kept.
+    let aggs = "select count(*) from (select k, max(v) as mx from agg_input group by k) x \
+                join (select k, max(v) as mx from agg_input group by k) y on x.k = y.k \
+                join (select k, max(v) as mx from agg_input group by k) z on y.k = z.k";
+    assert_eq!(plan(&mut session, "off", aggs), plan(&mut session, "on", aggs));
+    // The round raises the same join hint conflicts, and only the warnings of
+    // the chosen plan are kept.
+    let hinted = "select /*+ hash_join(x) merge_join(y) */ count(*) from (select k, max(v) as mx from agg_input group by k) x \
+                  join (select k, max(v) as mx from agg_input group by k) y on x.k = y.k \
+                  join (select k, max(v) as mx from agg_input group by k) z on y.k = z.k";
+    let off_plan = plan(&mut session, "off", hinted);
+    let off_warnings = row_text(session.run("show warnings"));
+    assert!(!off_warnings.is_empty());
+    assert_eq!(plan(&mut session, "on", hinted), off_plan);
+    assert_eq!(row_text(session.run("show warnings")), off_warnings);
+    // A cached plan is only reused under the setting it was built with.
+    run(&mut session, &format!("prepare st from '{query}'"));
+    for (alternative, first_from_cache) in [("off", "0"), ("on", "0"), ("off", "1")] {
+        run(&mut session, &format!("set tidb_opt_enable_alternative_logical_plans = {alternative}"));
+        run(&mut session, "execute st");
+        // The setting is in the cache key (Go `NewPlanCacheKey`).
+        assert_eq!(row_text(session.run("select @@last_plan_from_cache")), [[first_from_cache]], "{alternative}");
+        run(&mut session, "execute st");
+        assert_eq!(row_text(session.run("select @@last_plan_from_cache")), [["1"]], "{alternative}");
+    }
+}
