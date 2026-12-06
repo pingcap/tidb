@@ -449,18 +449,29 @@ fn serial_apply_fallback_keeps_the_live_parent_context() {
     }
 }
 #[test]
-fn native_parallel_apply_charges_the_outer_list_until_close() {
-    // Go Open attaches outerList's tracker under the executor's, and every
-    // outer chunk the outer worker keeps is charged there (List.Add).
-    let (mut executor, _, _) = fixture(true, false, 2, 0, None);
-    executor.open().unwrap();
-    drain(&mut executor).unwrap();
-    let outer_list = executor
-        .tracker
-        .search_tracker_without_lock(tidb_memory::LABEL_FOR_OUTER_LIST)
-        .expect("outer list tracker attached under the executor's");
-    assert!(outer_list.bytes_consumed() > 0);
-    executor.close().unwrap();
-    assert_eq!(outer_list.bytes_consumed(), 0);
-    assert_eq!(executor.memory.bytes_consumed(), 0);
+fn native_parallel_apply_releases_outer_input_at_eof() {
+    // Go `TestParallelApplyOuterMemory` (40345ccbea7): Open attaches the
+    // outer tracker under the executor's; an unfinished outer row stays
+    // charged, and EOF has released every outer chunk.
+    for ordered in [false, true] {
+        let (mut executor, _, _) = fixture(ordered, false, 2, 0, None);
+        executor.open().unwrap();
+        let outer = executor
+            .tracker
+            .search_tracker_without_lock(tidb_memory::LABEL_FOR_OUTER_LIST)
+            .expect("outer tracker attached under the executor's");
+        let mut output = executor.new_chunk();
+        executor.next(&mut output).unwrap();
+        assert_eq!(output.num_rows(), 1);
+        if !ordered {
+            assert!(outer.bytes_consumed() > 0, "unfinished outer row must remain accounted");
+        }
+        let rest = drain(&mut executor).unwrap();
+        assert_eq!(rest.len(), 7);
+        assert_eq!(outer.bytes_consumed(), 0, "EOF must release outer input");
+        assert!(outer.max_consumed() > 0);
+        executor.close().unwrap();
+        assert_eq!(outer.bytes_consumed(), 0, "Close must release outer input");
+        assert_eq!(executor.memory.bytes_consumed(), 0);
+    }
 }
