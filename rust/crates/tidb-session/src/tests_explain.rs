@@ -7408,7 +7408,7 @@ fn explain_cost_trace_point_get_formula_is_na_like_go() {
 }
 
 /// Go's preprocessor admits every name in `types.ExplainFormats`; captured
-/// from the oracle: `traditional` is `row`, `ru` fails in `prepareSchema`,
+/// from the oracle: `traditional` is `row`, `ru` needs ANALYZE (Go master),
 /// `tidb_json` is one indented JSON array cell, `binary` one encoded cell.
 #[test]
 fn explain_formats_follow_go_format_list() {
@@ -7434,16 +7434,18 @@ fn explain_formats_follow_go_format_list() {
             .to_mysql_error()
             .message
     };
+    // Go master `buildExplainPlan`: RU output needs ANALYZE, which renders
+    // it (gorun-master: `TableReader_5|root|0|18.00|19.00|100.00%|`).
     assert_eq!(
         error(&mut session, "EXPLAIN FORMAT = 'ru' SELECT * FROM t"),
-        "explain format 'ru' is not supported now"
+        "'explain format=ru' cannot work without 'analyze', please use 'explain analyze format=ru'"
     );
     assert_eq!(
-        error(
-            &mut session,
-            "EXPLAIN ANALYZE FORMAT = 'ru' SELECT * FROM t"
-        ),
-        "explain format 'ru' with analyze is not supported now"
+        rows(&mut session, "EXPLAIN ANALYZE FORMAT = 'ru' SELECT * FROM t"),
+        vec![
+            vec!["TableReader_5", "root", "0", "18.00", "19.00", "100.00%", ""],
+            vec!["\u{2514}\u{2500}TableFullScan_4", "cop[tikv]", "0", "1.00", "1.00", "5.26%", ""],
+        ],
     );
     assert_eq!(
         rows(
