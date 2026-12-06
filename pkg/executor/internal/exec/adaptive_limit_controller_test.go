@@ -183,6 +183,57 @@ func TestAdaptiveLimitControllerNestedJoin(t *testing.T) {
 	parent.Stop()
 	require.True(t, nested.Snapshot().Stopped)
 
+	t.Run("three joins", func(t *testing.T) {
+		config := AdaptiveLimitConfig{DemandRows: 10, InitialOuterWindow: 10, MaxOuterWindow: 1000}
+		top := NewAdaptiveLimitOuterJoinController(config)
+		middle := NewAdaptiveLimitNestedJoinController(config, top)
+		bottom := NewAdaptiveLimitNestedJoinController(config, middle)
+		admit := func(controller *AdaptiveLimitController, rows int) {
+			t.Helper()
+			reserved, ok := reserveOuterForTest(t, controller, 1000)
+			require.True(t, ok)
+			require.Equal(t, rows, reserved)
+			controller.CommitOuter(reserved, reserved)
+		}
+		// Both nested joins keep half of their input. A window grows at most
+		// once per round of newly consumed input, so each join consumes more
+		// input after its first growth.
+		admit(bottom, 10)
+		bottom.ObserveJoinProgress(10, 5)
+		admit(bottom, 20)
+		bottom.ObserveJoinProgress(20, 10)
+		require.Equal(t, uint64(20), bottom.Snapshot().OuterWindow)
+		admit(middle, 10)
+		middle.ObserveJoinProgress(10, 5)
+		require.Equal(t, uint64(20), middle.Snapshot().OuterWindow)
+		require.Equal(t, uint64(40), bottom.Snapshot().OuterWindow)
+		admit(bottom, 40)
+		bottom.ObserveJoinProgress(40, 20)
+		admit(middle, 20)
+		middle.ObserveJoinProgress(20, 10)
+		require.Equal(t, uint64(20), middle.Snapshot().OuterWindow)
+		require.Equal(t, uint64(40), bottom.Snapshot().OuterWindow)
+
+		// Growth at the top reaches the bottom join with no further progress
+		// in the middle join.
+		admit(top, 10)
+		top.ObserveJoinProgress(10, 1)
+		require.Equal(t, uint64(20), top.Snapshot().OuterWindow)
+		require.Equal(t, uint64(40), middle.Snapshot().OuterWindow)
+		require.Equal(t, uint64(80), bottom.Snapshot().OuterWindow)
+
+		// A report that arrives after a newer one is ignored.
+		bottom.observeParentWindow(1, 1)
+		require.Equal(t, uint64(80), bottom.Snapshot().OuterWindow)
+
+		top.Stop()
+		require.True(t, middle.Snapshot().Stopped)
+		require.True(t, bottom.Snapshot().Stopped)
+		top.Reset()
+		require.False(t, bottom.Snapshot().Stopped)
+		require.Equal(t, uint64(10), bottom.Snapshot().OuterWindow)
+	})
+
 	// A parent that is already stopped starts its nested controller stopped.
 	stopped := NewAdaptiveLimitOuterJoinController(AdaptiveLimitConfig{DemandRows: 0, InitialOuterWindow: 1, MaxOuterWindow: 1})
 	require.True(t, NewAdaptiveLimitNestedJoinController(AdaptiveLimitConfig{InitialOuterWindow: 1, MaxOuterWindow: 1}, stopped).Snapshot().Stopped)
