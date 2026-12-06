@@ -228,6 +228,7 @@ impl StatementRecordSet {
             // returned.
             Ok(()) if req.num_rows() == 0 => {
                 self.exhausted = true;
+                self.query.context.record_statement_ru_root_eof();
                 if let Some(total) = self
                     .query
                     .record_set
@@ -255,6 +256,9 @@ impl StatementRecordSet {
             loop {
                 self.query.record_set.next(&mut req)?;
                 if req.num_rows() == 0 {
+                    // Go `runPessimisticSelectForUpdate`: the returned record
+                    // set only drains buffered rows; execution ends here.
+                    self.query.context.record_statement_ru_root_eof();
                     break;
                 }
                 let next = req.renew(req.required_rows());

@@ -81,6 +81,22 @@ pub(crate) struct StatementRuFinalizedSnapshot {
     pub(crate) ttl_job: bool,
 }
 
+/// Go `statementRUFrontendCompileBytes`: the trimmed normalized SQL's
+/// length (the text's when the statement has none), zero for a plan-cache
+/// hit, which compiles nothing.
+#[allow(clippy::cast_precision_loss, reason = "Go float64(len)")]
+pub(crate) fn statement_ru_frontend_compile_bytes(found_in_plan_cache: bool, normalized_sql: &str, sql: &str) -> f64 {
+    if found_in_plan_cache {
+        return 0.0;
+    }
+    let normalized = trim_statement_ru_explain_prefix(normalized_sql);
+    if normalized.is_empty() {
+        sql.len() as f64
+    } else {
+        normalized.len() as f64
+    }
+}
+
 /// Go `trimStatementRUExplainPrefix`.
 pub(crate) fn trim_statement_ru_explain_prefix(normalized_sql: &str) -> &str {
     for prefix in ["explain analyze format = ? ", "explain analyze format = ru "] {

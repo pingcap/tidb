@@ -96,17 +96,12 @@ pub trait ExplainCompile: super::CompilerSession {
                  'explain analyze format=true_card_cost'"
             )));
         }
-        // Go's preprocessor admits `ru` (reserved for RU output), and
-        // `Explain.prepareSchema` has no arm for it, so it fails there.
-        if explain.format.eq_ignore_ascii_case("ru") {
-            return Err(DriverError::unsupported(if explain.analyze {
-                format!(
-                    "explain format '{}' with analyze is not supported now",
-                    explain.format
-                )
-            } else {
-                format!("explain format '{}' is not supported now", explain.format)
-            }));
+        // Go `buildExplainPlan`: RU output needs the execution only ANALYZE
+        // produces.
+        if !explain.analyze && explain.format.eq_ignore_ascii_case("ru") {
+            return Err(DriverError::unsupported(
+                "'explain format=ru' cannot work without 'analyze', please use 'explain analyze format=ru'".to_owned(),
+            ));
         }
         let Some(format) = crate::ExplainFormat::parse(&explain.format) else {
             // go `plannererrors.ErrUnknownExplainFormat` (1791) names the
@@ -294,7 +289,8 @@ pub trait ExplainCompile: super::CompilerSession {
                     // statement before its record set renders, so the RU
                     // stats and the rows wait for the statement's commit.
                     if self.in_txn() {
-                        analyzed.render()?
+                        // Nothing commits inside the transaction.
+                        analyzed.render(None)?
                     } else {
                         self.defer_explain_analyze_render(analyzed);
                         (Vec::new(), Vec::new())

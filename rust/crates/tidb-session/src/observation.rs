@@ -399,6 +399,7 @@ impl Session {
         // Go `ExecStmt.Exec`'s `rm.DeriveChecker(...)` inputs, bound now; the
         // statement's group and plan digest complete them once it is planned.
         self.statement_runaway = Arc::new(tidb_sessionctx::StatementRunaway::new(
+            normalized.clone(),
             digest.as_str().to_owned(),
             self.runaway_deriver(&text, &digest),
         ));
@@ -1422,5 +1423,19 @@ impl tidb_executor::exec_stmt_observation::FinishExecuteStmt for Session {
 
     fn top_ru_user(&self) -> String {
         Session::top_ru_user(self)
+    }
+
+    fn statement_ru_session_facts(&self) -> tidb_executor::exec_stmt_observation::StatementRuSessionFacts {
+        tidb_executor::exec_stmt_observation::StatementRuSessionFacts {
+            root_eof: self.stmt_ctx_shared.statement_ru_root_eof(),
+            found_in_plan_cache: self.vars.found_in_plan_cache,
+            restricted_sql: self.vars.restricted_sql,
+            // Go's `ServerStatusCursorExists`: the server's cursor fetches
+            // carry it on the connection, which this session does not see;
+            // a cursor statement here is never a finished one.
+            cursor_exists: false,
+            read_only_or_select: self.statement_read_only || self.statement_in_select,
+            connection_id: self.connection_id(),
+        }
     }
 }

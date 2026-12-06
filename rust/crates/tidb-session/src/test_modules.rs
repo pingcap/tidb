@@ -147,6 +147,7 @@ mod tests_read_cast;
 mod tests_recursive_cte;
 mod tests_region_split;
 mod tests_resource_group;
+mod tests_statement_ru;
 mod tests_savepoint;
 mod tests_sem_v2;
 mod tests_sequence;

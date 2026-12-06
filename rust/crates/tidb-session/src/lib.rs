@@ -3110,6 +3110,13 @@ impl Session {
         self.node().set_store_send_hook(hook);
     }
 
+    /// Go `UnistoreRPCClientResponseHook` on this session's store (`None`
+    /// removes it).
+    #[cfg(test)]
+    pub(crate) fn set_store_response_hook(&self, hook: Option<tidb_unistore::rpc::UnistoreRPCClientResponseHook>) {
+        self.node().set_store_response_hook(hook);
+    }
+
     /// Go `mockstore.WithClientHijacker` on this session's store (`None`
     /// removes it).
     #[cfg(test)]

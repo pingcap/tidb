@@ -41,9 +41,19 @@ use crate::statement_ru_result::{
 
 /// Go `statementRUWriteSnapshot`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StatementRuWriteSnapshot {
+pub struct StatementRuWriteSnapshot {
     pub(crate) keys: i64,
     pub(crate) bytes: i64,
+}
+
+/// Go `snapshotStatementRUWrites`: the committed transaction's write keys
+/// and bytes.
+#[must_use]
+pub fn snapshot_statement_ru_writes(details: Option<&tidb_execdetails::exec_details::CommitDetails>) -> StatementRuWriteSnapshot {
+    details.map_or_else(StatementRuWriteSnapshot::default, |details| StatementRuWriteSnapshot {
+        keys: i64::try_from(details.write_keys).unwrap_or(i64::MAX),
+        bytes: i64::try_from(details.write_size).unwrap_or(i64::MAX),
+    })
 }
 
 /// Go `statementRUPlanKind`.
@@ -398,6 +408,20 @@ fn calculate_statement_ru_plan_child_first(
     let child_rows = |ordinal: usize| children.get(ordinal).map_or(0.0, |child: &StatementRuOperatorResult| child.output_rows as f64);
 
     match operator.origin {
+        FlatOrigin::Analyze(_) => {
+            // ANALYZE can issue independent requests for indexes, partitions
+            // and split ranges. Its scan-byte estimate is accumulated once per
+            // logical request before their nonlinear scan-detail fields are
+            // flattened.
+            if !operator.is_root || !operator.children_idx.is_empty() {
+                return operator_state(Unsupported);
+            }
+            if let Some(scan_bytes) = runtime_stats_coll.and_then(|coll| coll.get_analyze_scan_bytes(plan_id)) {
+                if !add_statement_ru_scan_bytes(calculator, scan_bytes) {
+                    return operator_state(Invalid);
+                }
+            }
+        }
         FlatOrigin::Plan(PhysicalPlan::Dml(root)) if matches!(root.go_operator.as_str(), "Insert" | "Update" | "Delete") => {
             let Some(coll) = runtime_stats_coll.filter(|_| operator.is_root) else {
                 return operator_state(Unsupported);
@@ -1218,3 +1242,153 @@ pub(crate) fn merge_statement_ru_unit_delta(calculator: &mut StatementRuCalculat
 #[cfg(test)]
 #[path = "statement_ru_plan_walk_test.rs"]
 mod tests;
+
+/// What the statement's terminal knows when Go `ExecStmt.finishStatementRU`
+/// runs: its executed plan and classification, its evidence, and the
+/// owner's install-time facts.
+pub struct StatementRuFinish<'a> {
+    /// Go `a.Plan` unwrapped to the executed physical plan.
+    pub plan: Option<&'a PhysicalPlan>,
+    /// Go `a.Plan` when it is an `Analyze`.
+    pub analyze_plan: Option<&'a tidb_planner::plan_builder::analyze::Analyze>,
+    /// The statement's label (Go `GetStmtLabel`): it classifies REPLACE,
+    /// COMMIT and ANALYZE, which the physical plan does not record.
+    pub label: &'a str,
+    /// Go `StmtCtx.RuntimeStatsColl`.
+    pub runtime_stats_coll: Option<&'a RuntimeStatsColl>,
+    /// Go `SessionVars.RUV2Metrics`.
+    pub metrics: Option<&'a RUV2Metrics>,
+    /// Go `snapshotStatementRUWrites(StmtCtx.GetExecDetails().CommitDetail)`.
+    pub writes: StatementRuWriteSnapshot,
+    /// Go `SessionVars.FoundInPlanCache`.
+    pub found_in_plan_cache: bool,
+    /// The statement's normalized text (Go `StmtCtx.SQLDigest()`), and its
+    /// text when that is empty.
+    pub normalized_sql: &'a str,
+    pub sql: &'a str,
+    /// Go `owner.rootEOF`.
+    pub root_eof: bool,
+    /// Go's recorded final outcome is success and no terminal error.
+    pub succeeded: bool,
+    /// Go `SessionVars.InRestrictedSQL` (not a TTL job) or the cursor status
+    /// flag, at install or now: the statement is ineligible.
+    pub ineligible: bool,
+    /// Go `StmtCtx.IsReadOnly || StmtCtx.InSelectStmt`: a read is eligible
+    /// whatever its plan.
+    pub read_only_or_select: bool,
+    /// Go `SessionVars.ConnectionID`.
+    pub connection_id: u64,
+}
+
+/// Go `classifyStatementRUPlan` over the executed plan and the statement's
+/// label.
+pub(crate) fn classify_statement_ru_plan(plan: &PhysicalPlan, label: &str) -> StatementRuPlanInfo {
+    let info = |kind, sql_type| StatementRuPlanInfo { kind, sql_type };
+    match (plan, label) {
+        (_, "Commit") => info(StatementRuPlanKind::Commit, "commit"),
+        (PhysicalPlan::Dml(_), "Replace") => info(StatementRuPlanKind::Write, "replace"),
+        (PhysicalPlan::Dml(root), _) => match root.go_operator.as_str() {
+            "Insert" => info(StatementRuPlanKind::Write, "insert"),
+            "Update" => info(StatementRuPlanKind::Write, "update"),
+            "Delete" => info(StatementRuPlanKind::Write, "delete"),
+            _ => StatementRuPlanInfo::default(),
+        },
+        (PhysicalPlan::PointGet(_) | PhysicalPlan::BatchPointGet(_), _) => info(StatementRuPlanKind::PointLookup, "select"),
+        _ => StatementRuPlanInfo::default(),
+    }
+}
+
+/// Go `ExecStmt.finishStatementRU`: the statement's RU, published and
+/// answered as the total the slow log, statement summary, Top SQL and last
+/// query info carry; zero when it is not calculated. Go's owner makes it
+/// first-call-wins; one statement observation reaches it once.
+pub fn finish_statement_ru(finish: &StatementRuFinish<'_>) -> f64 {
+    let full_report = tidb_config::config_tree::config::get_global_config().ru_v2.report_mode
+        == tidb_config::config_tree::sections::RU_REPORT_MODE_FULL;
+    // Go `newStatementRUCalculationSetup`: a plan-cache hit skips compiling.
+    let frontend_compile_bytes = crate::statement_ru_result::statement_ru_frontend_compile_bytes(
+        finish.found_in_plan_cache,
+        finish.normalized_sql,
+        finish.sql,
+    );
+    let setup = StatementRuCalculationSetup { frontend_compile_bytes, full_report };
+    let mut publish = false;
+    let mut finalized = StatementRuFinalizedSnapshot {
+        failure: crate::statement_ru_reporting::StatementRuFailureReason::NotFinished,
+        ..StatementRuFinalizedSnapshot::default()
+    };
+    // The whole hook is fail-closed: a panic in classification, flattening
+    // or calculation neither retries nor interrupts the terminal.
+    let calculated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // COMMIT and the other `Simple` statements run no physical plan here.
+        let plan_info = match (finish.plan, finish.analyze_plan) {
+            (Some(plan), _) => classify_statement_ru_plan(plan, finish.label),
+            (None, Some(_)) => StatementRuPlanInfo { kind: StatementRuPlanKind::Analyze, sql_type: "analyze" },
+            (None, None) if finish.label == "Commit" => StatementRuPlanInfo { kind: StatementRuPlanKind::Commit, sql_type: "commit" },
+            (None, None) => StatementRuPlanInfo::default(),
+        };
+        // Go `newStatementRUCalculationSetup`: an ineligible statement gets
+        // no owner, so nothing else about it is reported.
+        let eligible = finish.read_only_or_select
+            || matches!(plan_info.kind, StatementRuPlanKind::Analyze | StatementRuPlanKind::Write | StatementRuPlanKind::Commit);
+        if !eligible || finish.ineligible {
+            finalized.failure = crate::statement_ru_reporting::StatementRuFailureReason::Ineligible;
+            return;
+        }
+        if !finish.succeeded {
+            finalized.failure = crate::statement_ru_reporting::StatementRuFailureReason::StatementError;
+            return;
+        }
+        let writes = finish.writes;
+        if plan_info.kind == StatementRuPlanKind::Commit {
+            if !finish.root_eof {
+                return;
+            }
+            // COMMIT has no flattened physical operator: its transaction
+            // payload belongs here, after the session committed.
+            let mut calculator = new_statement_ru_calculator(setup);
+            #[allow(clippy::cast_precision_loss, reason = "Go float64(int64)")]
+            {
+                calculator.units.write_keys = writes.keys as f64;
+                calculator.units.write_bytes = writes.bytes as f64;
+            }
+            let (mut result, ok) = calculator.finalize();
+            // An empty COMMIT still has its own statement type.
+            result.sql_type = "commit";
+            (finalized, publish) = (result, ok);
+            return;
+        }
+        if let Some(analyze) = finish.analyze_plan {
+            let flat = tidb_planner::flat_plan::flatten_analyze_plan(analyze);
+            (finalized, publish) =
+                calculate_statement_ru(&flat, plan_info, finish.runtime_stats_coll, finish.metrics, writes, setup, finish.root_eof);
+            return;
+        }
+        // A read-only `Simple` or `Show` plan has no operator the walk
+        // supports (Go `statementRUOperatorUnsupported`).
+        let Some(plan) = finish.plan else {
+            finalized.failure = crate::statement_ru_reporting::StatementRuFailureReason::Unsupported;
+            return;
+        };
+        if plan_info.kind == StatementRuPlanKind::PointLookup {
+            (finalized, publish) =
+                calculate_statement_ru_point_lookup(plan.id(), finish.runtime_stats_coll, finish.metrics, setup, finish.root_eof);
+            return;
+        }
+        let flat = tidb_planner::flat_plan::flatten_physical_plan(plan, false, &[]);
+        (finalized, publish) =
+            calculate_statement_ru(&flat, plan_info, finish.runtime_stats_coll, finish.metrics, writes, setup, finish.root_eof);
+    }));
+    if calculated.is_err() {
+        publish = false;
+        finalized.failure = crate::statement_ru_reporting::StatementRuFailureReason::Panic;
+    }
+    if !publish {
+        if full_report {
+            crate::statement_ru_reporting::publish_statement_ru_failure_safely(finalized.failure);
+        }
+        return 0.0;
+    }
+    crate::statement_ru_result::publish_statement_ru_finalized_snapshot(None, finish.connection_id, &finalized);
+    finalized.result.total_ru
+}

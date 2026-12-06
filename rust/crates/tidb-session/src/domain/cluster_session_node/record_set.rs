@@ -157,7 +157,15 @@ impl<'s> ClusterServerSession<'s> {
                     Some(write) => {
                         let rendered = committed
                             .map_err(sql_query_error_to_driver)
-                            .and_then(|()| write.render())
+                            .and_then(|()| {
+                                let commit_details = self
+                                    .session
+                                    .statement_commit_details
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .clone();
+                                write.render(commit_details.as_ref())
+                            })
                             .map(|(columns, rows)| StmtOutput::Rows { columns, rows });
                         self.session
                             .finish_statement_execution(rendered)

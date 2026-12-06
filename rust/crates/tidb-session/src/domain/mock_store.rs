@@ -425,6 +425,13 @@ impl NodeConn {
         self.mock_store().stack.rpc.set_send_hook(hook);
     }
 
+    /// Go `UnistoreRPCClientResponseHook` with its failpoint on the node's
+    /// embedded store (`None` removes the hook).
+    #[cfg(test)]
+    pub(crate) fn set_store_response_hook(&self, hook: Option<tidb_unistore::rpc::UnistoreRPCClientResponseHook>) {
+        self.mock_store().stack.rpc.set_response_hook(hook);
+    }
+
     /// An adapter over `set_client_hijacker`: Go `mockstore.WithClientHijacker` on the node's embedded store
     /// (`None` removes it).
     #[cfg(test)]

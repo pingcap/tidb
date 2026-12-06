@@ -68,7 +68,7 @@ pub mod staticrecordset;
 pub mod stmt_ctx_build;
 pub mod statement_cop_stats;
 mod statement_ru_mpp;
-mod statement_ru_plan_walk;
+pub mod statement_ru_plan_walk;
 mod statement_ru_reporting;
 mod statement_ru_result;
 mod runtime_stats_groups;

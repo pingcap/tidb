@@ -213,6 +213,11 @@ fn make_join_row_to_chunk(
     chk.append_partial_row_by_col_idxs(l_wide, rhs, r_used);
 }
 
+/// Go's `int64(initialRemainCap - numToAppend)`: a batch's consumed capacity.
+fn joined_rows_of(rows: usize) -> i64 {
+    i64::try_from(rows).unwrap_or(i64::MAX)
+}
+
 /// Go `joinRowCounter`: candidate pairs one worker processed before its
 /// residual conditions, owned by that worker and published only after it
 /// stops (Go's `joinedRowsCollector`).
@@ -655,15 +660,16 @@ impl<C: Columns + Clone + Send + 'static> Joiner for SemiJoiner<C> {
         outer_row_status.clear();
         let mut budget = num_to_append(chk);
         if self.base.conditions.is_empty() {
+            let initial_remain_cap = budget;
             while budget > 0 {
                 let Some(outer) = outers.current() else { break };
-                // Go's deferred `addJoinedRows(initialRemainCap - numToAppend)`.
-                self.base.counter.add_joined_row();
                 chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
                 outer_row_status.push(OuterRowStatusFlag::Matched);
                 outers.next_row();
                 budget -= 1;
             }
+            // Go's deferred `addJoinedRows(initialRemainCap - numToAppend)`.
+            self.base.counter.add_joined_rows(joined_rows_of(initial_remain_cap - budget));
             return Ok(());
         }
         while budget > 0 {
@@ -852,11 +858,14 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiSemiJoiner<C> {
         if self.base.conditions.is_empty() {
             // Go walks the WHOLE iterator here, ignoring `numToAppend`,
             // because no row is appended to `chk` on this path.
+            let mut joined_rows = 0_i64;
             while outers.current().is_some() {
-                self.base.counter.add_joined_row();
+                joined_rows += 1;
                 outer_row_status.push(OuterRowStatusFlag::Matched);
                 outers.next_row();
             }
+            // Go's deferred `addJoinedRows(joinedRows)`.
+            self.base.counter.add_joined_rows(joined_rows);
             return Ok(());
         }
         while budget > 0 {
@@ -972,14 +981,16 @@ impl<C: Columns + Clone + Send + 'static> Joiner for LeftOuterSemiJoiner<C> {
         outer_row_status.clear();
         let mut budget = num_to_append(chk);
         if self.base.conditions.is_empty() {
+            let initial_remain_cap = budget;
             while budget > 0 {
                 let Some(outer) = outers.current() else { break };
-                self.base.counter.add_joined_row();
                 self.on_match(outer, chk);
                 outer_row_status.push(OuterRowStatusFlag::Matched);
                 outers.next_row();
                 budget -= 1;
             }
+            // Go's deferred `addJoinedRows(initialRemainCap - numToAppend)`.
+            self.base.counter.add_joined_rows(joined_rows_of(initial_remain_cap - budget));
             return Ok(());
         }
         while budget > 0 {
@@ -1205,14 +1216,16 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiLeftOuterSemiJoiner<C> 
         outer_row_status.clear();
         let mut budget = num_to_append(chk);
         if self.base.conditions.is_empty() {
+            let initial_remain_cap = budget;
             while budget > 0 {
                 let Some(outer) = outers.current() else { break };
-                self.base.counter.add_joined_row();
                 self.on_match(outer, chk);
                 outer_row_status.push(OuterRowStatusFlag::Matched);
                 outers.next_row();
                 budget -= 1;
             }
+            // Go's deferred `addJoinedRows(initialRemainCap - numToAppend)`.
+            self.base.counter.add_joined_rows(joined_rows_of(initial_remain_cap - budget));
             return Ok(());
         }
         while budget > 0 {

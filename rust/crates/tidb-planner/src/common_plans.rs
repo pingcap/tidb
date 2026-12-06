@@ -520,3 +520,211 @@ impl ExplainRuResult {
         }
     }
 }
+
+/// Go `ExplainFormatRU`'s columns (`Explain.prepareSchema`).
+pub const EXPLAIN_RU_FIELD_NAMES: [&str; 7] = ["id", "task", "actRows", "selfRU", "cumRU", "cumRU%", "detail"];
+
+/// Go `explainRUFields`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ExplainRuFields {
+    self_ru: String,
+    cum_ru: String,
+    cum_ru_pct: String,
+}
+
+/// Go `strconv.FormatFloat(v, 'f', 2, 64)` (both round the exact binary
+/// value correctly).
+fn format_ru(value: f64) -> String {
+    format!("{value:.2}")
+}
+
+/// Go `fmt.Sprintf("%.2f%%", cum/total*100)`, or `0.00%` without a total.
+fn format_ru_pct(cum_ru: f64, total_ru: f64) -> String {
+    if total_ru > 0.0 {
+        format!("{}%", format_ru(cum_ru / total_ru * 100.0))
+    } else {
+        "0.00%".to_owned()
+    }
+}
+
+/// Go `Explain.RenderResult`'s `ExplainFormatRU` arm: the calculator's
+/// occurrence-aligned result when one was set, the unavailable rendering
+/// when that result does not fit the plan, and the legacy
+/// `ExplainRURuntimeStats` rendering when none was set.
+#[must_use]
+pub fn explain_ru_format_rows(
+    ctx: &tidb_sessionctx::StmtContext,
+    flat: &crate::flat_plan::FlatPhysicalPlan<'_>,
+    ru_result: Option<Option<&ExplainRuResult>>,
+) -> Vec<Vec<String>> {
+    match ru_result {
+        Some(result) => explain_ru_result_in_ru_format(ctx, flat, result)
+            .unwrap_or_else(|| explain_flat_plan_in_ru_format_unavailable(ctx, flat)),
+        None => explain_flat_plan_in_ru_format_legacy(ctx, flat),
+    }
+}
+
+/// Go `explainRUResultInRUFormat`: `None` when the result does not align
+/// with `flat` (Go's nil result or an operator without an origin).
+fn explain_ru_result_in_ru_format(
+    ctx: &tidb_sessionctx::StmtContext,
+    flat: &crate::flat_plan::FlatPhysicalPlan<'_>,
+    result: Option<&ExplainRuResult>,
+) -> Option<Vec<Vec<String>>> {
+    let result = result?;
+    if result.main.is_empty() {
+        return Some(Vec::new());
+    }
+    // Go `validTree`: every result occurrence names a flat operator.
+    let aligned = result.main.len() == flat.main.len()
+        && result.ctes.len() == flat.ctes.len()
+        && result.ctes.iter().zip(&flat.ctes).all(|(result, tree)| result.len() == tree.len())
+        && result.scalar_sub_queries.len() == flat.scalar_sub_queries.len()
+        && result
+            .scalar_sub_queries
+            .iter()
+            .zip(&flat.scalar_sub_queries)
+            .all(|(result, tree)| result.len() == tree.len());
+    if !aligned {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let mut visit_tree = |results: &[ExplainRuOperatorResult], tree: &crate::flat_plan::FlatPlanTree<'_>| {
+        for (operator_result, flat_op) in results.iter().zip(tree) {
+            let fields = ExplainRuFields {
+                self_ru: format_ru(operator_result.self_ru),
+                cum_ru: format_ru(operator_result.cum_ru),
+                cum_ru_pct: format_ru_pct(operator_result.cum_ru, result.total_ru),
+            };
+            prepare_ru_operator_info_with_fields(ctx, flat_op, fields, &mut rows);
+        }
+    };
+    visit_tree(&result.main, &flat.main);
+    for (results, tree) in result.ctes.iter().zip(&flat.ctes) {
+        visit_tree(results, tree);
+    }
+    for (results, tree) in result.scalar_sub_queries.iter().zip(&flat.scalar_sub_queries) {
+        visit_tree(results, tree);
+    }
+    Some(rows)
+}
+
+/// Go `explainFlatPlanInRUFormatUnavailable`.
+fn explain_flat_plan_in_ru_format_unavailable(
+    ctx: &tidb_sessionctx::StmtContext,
+    flat: &crate::flat_plan::FlatPhysicalPlan<'_>,
+) -> Vec<Vec<String>> {
+    explain_flat_plan_in_ru_format_with_provider(ctx, flat, |_| ExplainRuFields::default())
+}
+
+/// Go `explainFlatPlanInRUFormatLegacy`.
+fn explain_flat_plan_in_ru_format_legacy(
+    ctx: &tidb_sessionctx::StmtContext,
+    flat: &crate::flat_plan::FlatPhysicalPlan<'_>,
+) -> Vec<Vec<String>> {
+    let total_ru = get_explain_ru_total(ctx, &flat.main);
+    explain_flat_plan_in_ru_format_with_provider(ctx, flat, |flat_op| {
+        let Some(ru_stats) = get_explain_ru_runtime_stats(ctx, flat_op.origin.id()) else {
+            return ExplainRuFields::default();
+        };
+        ExplainRuFields {
+            self_ru: format_ru(ru_stats.self_ru),
+            cum_ru: format_ru(ru_stats.cum_ru),
+            cum_ru_pct: format_ru_pct(ru_stats.cum_ru, total_ru),
+        }
+    })
+}
+
+/// Go `explainFlatPlanInRUFormatWithProvider`.
+fn explain_flat_plan_in_ru_format_with_provider(
+    ctx: &tidb_sessionctx::StmtContext,
+    flat: &crate::flat_plan::FlatPhysicalPlan<'_>,
+    provider: impl Fn(&crate::flat_plan::FlatOperator<'_>) -> ExplainRuFields,
+) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    if flat.main.is_empty() {
+        return rows;
+    }
+    let trees = std::iter::once(&flat.main).chain(&flat.ctes).chain(&flat.scalar_sub_queries);
+    for tree in trees {
+        for flat_op in tree {
+            prepare_ru_operator_info_with_fields(ctx, flat_op, provider(flat_op), &mut rows);
+        }
+    }
+    rows
+}
+
+/// Go `prepareRUOperatorInfoWithFields`.
+fn prepare_ru_operator_info_with_fields(
+    ctx: &tidb_sessionctx::StmtContext,
+    flat_op: &crate::flat_plan::FlatOperator<'_>,
+    fields: ExplainRuFields,
+    rows: &mut Vec<Vec<String>>,
+) {
+    if flat_op.origin.explain_id() == "_0" {
+        return;
+    }
+    let (task_type, id) = get_explain_id_and_task_tp(flat_op);
+    let act_rows = runtime_act_rows(ctx, i64::from(flat_op.origin.id()));
+    rows.push(vec![id, task_type, act_rows, fields.self_ru, fields.cum_ru, fields.cum_ru_pct, String::new()]);
+}
+
+/// Go `getExplainIDAndTaskTp`.
+#[must_use]
+pub fn get_explain_id_and_task_tp(flat_op: &crate::flat_plan::FlatOperator<'_>) -> (String, String) {
+    let task_tp = if flat_op.is_root {
+        "root".to_owned()
+    } else {
+        format!("{}[{}]", flat_op.req_type.name(), flat_op.store_type.name())
+    };
+    let id = tidb_texttree::pretty_identifier(
+        &format!("{}{}", flat_op.origin.explain_id(), flat_op.label.as_str()),
+        flat_op.text_tree_indent.as_str(),
+        flat_op.is_last_child,
+    )
+    .as_utf8()
+    .expect("EXPLAIN identifiers are valid UTF-8")
+    .to_owned();
+    (task_tp, id)
+}
+
+/// Go `getRuntimeInfoStr`'s `actRows`: the root stats' rows, then the cop
+/// stats' when the operator has them; empty without a collector.
+fn runtime_act_rows(ctx: &tidb_sessionctx::StmtContext, plan_id: i64) -> String {
+    let Some(source) = ctx.executor_runtime_stats_source() else {
+        return String::new();
+    };
+    let mut act_rows = "0".to_owned();
+    if let Some(root) = source.root_runtime_stats_parts(plan_id) {
+        act_rows = root.act_rows.to_string();
+    }
+    if let Some(cop) = source.cop_runtime_info(plan_id) {
+        act_rows = cop.act_rows.to_string();
+    }
+    act_rows
+}
+
+/// Go `getExplainRUTotal`.
+fn get_explain_ru_total(ctx: &tidb_sessionctx::StmtContext, tree: &crate::flat_plan::FlatPlanTree<'_>) -> f64 {
+    tree.first()
+        .and_then(|root| get_explain_ru_runtime_stats(ctx, root.origin.id()))
+        .map_or(0.0, |stats| stats.cum_ru)
+}
+
+/// Go `getExplainRURuntimeStats`: the operator's registered
+/// `ExplainRURuntimeStats` group.
+fn get_explain_ru_runtime_stats(
+    ctx: &tidb_sessionctx::StmtContext,
+    plan_id: i32,
+) -> Option<tidb_execdetails::runtime_stats::ExplainRuRuntimeStats> {
+    let coll = ctx.executor_runtime_stats_source()?.runtime_stats_coll()?;
+    let root_stats = coll.get_root_stats_if_exists(i64::from(plan_id))?;
+    let root_stats = root_stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_, groups) = root_stats.merge_stats();
+    groups.iter().find_map(|group| {
+        group
+            .as_any()
+            .downcast_ref::<tidb_execdetails::runtime_stats::ExplainRuRuntimeStats>()
+            .copied()
+    })
+}

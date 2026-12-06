@@ -189,19 +189,6 @@ fn record_copr_cache_hit_telemetry(stats: &tidb_distsql::select_result_stats::Se
     }
 }
 
-/// Go `kv.StoreType` of the select result, as the runtime-stats kind.
-fn runtime_store_type(store_type: tidb_kv::StoreType) -> tidb_kv::store_type::StoreType {
-    if store_type == tidb_kv::StoreType::TiFlash {
-        tidb_kv::store_type::StoreType::TiFlash
-    } else if store_type == tidb_kv::StoreType::TiDb {
-        tidb_kv::store_type::StoreType::TiDb
-    } else if store_type == tidb_kv::StoreType::TiKv {
-        tidb_kv::store_type::StoreType::TiKv
-    } else {
-        tidb_kv::store_type::StoreType::Unspecified
-    }
-}
-
 impl CopResponseSink for RuntimeStatsCollSink {
     fn record_cop_response(
         &self,
@@ -260,7 +247,7 @@ impl CopResponseSink for RuntimeStatsCollSink {
                 record_copr_cache_hit_telemetry(stats);
             }
         }
-        let store_type = runtime_store_type(metadata.store_type);
+        let store_type = metadata.store_type.runtime_store_type();
         let plan_ids = &metadata.cop_plan_ids;
         let record_root = |summary| {
             if let Some(&root_plan_id) = plan_ids.last().filter(|plan_id| **plan_id > 0) {

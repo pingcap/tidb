@@ -81,7 +81,22 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         if let Some(build_ctx) = build_ctx {
             self.drain_context_warnings(build_ctx);
         }
-        let vars = self.analyze_statement_with_session_options(&AnalyzeStatement::session_vars());
+        let mut vars = self.analyze_statement_with_session_options(&AnalyzeStatement::session_vars());
+        // Go `buildAnalyze`'s executors pass `e.ctx.GetDistSQLCtx()` and the
+        // plan's ID to `distsql.Analyze`; the statement's RU reads the scan
+        // bytes they record under it.
+        let statement_context = self.analyze_statement_context();
+        vars.runtime_stats = crate::analyze::AnalyzeRuntimeStats {
+            source: statement_context.executor_runtime_stats_source().cloned(),
+            plan_id: i64::from(plan.id),
+        };
+        statement_context.record_statement_ru_plan(
+            crate::StoredPlan::new(Arc::new(plan.clone())),
+            vars.runtime_stats
+                .source
+                .clone()
+                .map(|source| crate::StoredPlan::new(Arc::new(source))),
+        );
         // Go's session `InfoSchema` holds the LOCAL temporary tables beside
         // the stored ones, so the cache update reloads them too.
         let mut local_temporary_tables = Vec::new();

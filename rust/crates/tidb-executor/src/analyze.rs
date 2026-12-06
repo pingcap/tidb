@@ -219,6 +219,29 @@ pub struct AnalyzeStatement {
     pub eval_context: AnalyzeEvalContext,
     /// The effective knobs.
     pub options: AnalyzeOptions,
+    /// Go `e.ctx.GetDistSQLCtx()`'s `RuntimeStatsColl` and `e.planID`.
+    pub runtime_stats: AnalyzeRuntimeStats,
+}
+
+/// Go `distsql.Analyze`'s `dctx` collector and `planID`: where the
+/// statement's analyze requests record their statistics and scan bytes.
+#[derive(Clone, Default)]
+pub struct AnalyzeRuntimeStats {
+    /// Go `DistSQLContext.RuntimeStatsColl`, `None` when the statement
+    /// collects no execution info.
+    pub source: Option<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+    /// Go `Analyze.ID()`.
+    pub plan_id: i64,
+}
+
+impl std::fmt::Debug for AnalyzeRuntimeStats {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AnalyzeRuntimeStats")
+            .field("collects", &self.source.is_some())
+            .field("plan_id", &self.plan_id)
+            .finish()
+    }
 }
 
 impl AnalyzeStatement {
@@ -244,6 +267,7 @@ impl AnalyzeStatement {
             sampling_stats_concurrency: tidb_vardef::defaults::DEF_BUILD_SAMPLING_STATS_CONCURRENCY as usize,
             eval_context: crate::StmtContext::for_query().into(),
             options: AnalyzeOptions::default(),
+            runtime_stats: AnalyzeRuntimeStats::default(),
         }
     }
 }

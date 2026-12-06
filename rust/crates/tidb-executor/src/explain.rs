@@ -305,6 +305,9 @@ pub fn process_plan_info_with_brief(
             .executor_runtime_stats_source()
             .filter(|_| with_brief)
             .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source)))),
+        stmt_runtime_stats_coll: statement_context
+            .executor_runtime_stats_source()
+            .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source)))),
         statement_memory: Some(crate::StoredPlan::new(std::sync::Arc::new(statement_context.statement_memory()))),
         plan_source: Some(plan_source),
         in_execute: statement_context.in_execute(),
@@ -348,6 +351,68 @@ pub(crate) fn register_ru_runtime_stats(statement_context: &crate::StmtContext, 
     }
 }
 
+/// Go `ExplainExec.registerExplainRUOperatorStats` and `RenderResult`'s
+/// `ExplainFormatRU` arm over the executed target plan: the statement's RU
+/// projected onto each flat-plan occurrence, or blank RU fields when the
+/// calculation fails closed. `writes` is the committed payload an
+/// autocommit write left before rendering.
+fn explain_ru_rows(
+    statement_context: &crate::StmtContext,
+    physical: &PhysicalPlan,
+    scalar_subqueries: &[std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryEvalCtx>],
+    writes: crate::statement_ru_plan_walk::StatementRuWriteSnapshot,
+) -> SelectMeta {
+    let flat = tidb_planner::flat_plan::flatten_physical_plan(physical, true, scalar_subqueries);
+    let source = statement_context.executor_runtime_stats_source();
+    // Go: without a collector nothing is registered, and RenderResult falls
+    // back to the legacy rendering.
+    let ru_result = source.and_then(|source| source.runtime_stats_coll()).map(|coll| {
+        let setup = crate::statement_ru_result::StatementRuCalculationSetup {
+            // Go `statementRUFrontendCompileBytes` of the EXPLAIN statement:
+            // its normalized SQL without the `explain analyze format = ?`
+            // prefix. RU EXPLAIN never runs a cached plan.
+            frontend_compile_bytes: crate::statement_ru_result::statement_ru_frontend_compile_bytes(
+                false,
+                statement_context.normalized_sql(),
+                "",
+            ),
+            full_report: false,
+        };
+        let metrics = statement_context.ruv2_metrics();
+        // Go `SyncRUV2MetricsFromContext(ctx)`.
+        if let Some(metrics) = metrics {
+            tidb_execdetails::ruv2_metrics::sync_ruv_2_metrics_from_ru_details(
+                Some(metrics.as_ref()),
+                statement_context.ru_details().as_deref(),
+            );
+        }
+        let (_, result, _) = crate::statement_ru_plan_walk::calculate_statement_ru_with_operators(
+            &flat,
+            crate::statement_ru_plan_walk::classify_statement_ru_plan(physical, ""),
+            Some(coll),
+            metrics.map(std::convert::AsRef::as_ref),
+            writes,
+            setup,
+            // Go `err == nil`: the analyzed statement ran to completion.
+            true,
+        );
+        result
+    });
+    let rows = tidb_planner::common_plans::explain_ru_format_rows(
+        statement_context,
+        &flat,
+        ru_result.as_ref().map(Option::as_ref),
+    );
+    let field_type = FieldType::new(FieldTypeCode::VarString);
+    (
+        tidb_planner::common_plans::EXPLAIN_RU_FIELD_NAMES
+            .iter()
+            .map(|name| ((*name).to_owned(), field_type.clone()))
+            .collect(),
+        rows.iter().map(|row| row.iter().map(|value| text(value)).collect()).collect(),
+    )
+}
+
 fn render_physical_plan(
     eval_ctx: &dyn tidb_exprctx::Columns,
     statement_context: &crate::StmtContext,
@@ -360,6 +425,14 @@ fn render_physical_plan(
 ) -> Result<SelectMeta, DriverError> {
     if matches!(format, ExplainFormat::Dot) {
         return Ok(explain_dot_rows(physical));
+    }
+    if matches!(format, ExplainFormat::Ru) {
+        return Ok(explain_ru_rows(
+            statement_context,
+            physical,
+            scalar_subqueries,
+            crate::statement_ru_plan_walk::StatementRuWriteSnapshot::default(),
+        ));
     }
     if matches!(format, ExplainFormat::TidbJson | ExplainFormat::Binary) {
         // Go's binary operator carries `getPlanCost` (cost model ver2).
@@ -889,8 +962,18 @@ impl AnalyzedWrite {
     ///
     /// # Errors
     /// A plan that does not render.
-    pub fn render(self) -> Result<SelectMeta, DriverError> {
+    pub fn render(self, commit_details: Option<&tidb_execdetails::exec_details::CommitDetails>) -> Result<SelectMeta, DriverError> {
         register_ru_runtime_stats(&self.ctx, i64::from(self.physical.id()));
+        if matches!(self.format, ExplainFormat::Ru) {
+            // Go `snapshotStatementRUWrites(StmtCtx...CommitDetail)`: the
+            // autocommit write committed before its EXPLAIN rendered.
+            return Ok(explain_ru_rows(
+                &self.ctx,
+                &self.physical,
+                &self.scalar_subqueries,
+                crate::statement_ru_plan_walk::snapshot_statement_ru_writes(commit_details),
+            ));
+        }
         render_physical_plan(
             &self.ctx,
             &self.ctx,

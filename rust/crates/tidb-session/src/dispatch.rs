@@ -1949,6 +1949,10 @@ impl Session {
             }
             _ => unreachable!("a compiled DML statement and its plan agree"),
         };
+        // Go `handleNoDelayExecutor`: a write completes in its only Next.
+        if output.is_ok() {
+            ctx.record_statement_ru_root_eof();
+        }
         if CompileDepth::depth() <= 1 {
             self.exec_stmt = Some(Box::new(ExecStmt::Dml(compiled)));
         }

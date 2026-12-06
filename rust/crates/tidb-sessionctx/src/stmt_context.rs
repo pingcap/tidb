@@ -545,6 +545,8 @@ pub type RunawayDeriver =
 pub struct StatementRunaway {
     /// Go `StatementContext.SQLDigest`'s digest.
     sql_digest: String,
+    /// Go `StatementContext.SQLDigest`'s normalized SQL.
+    normalized_sql: String,
     /// Go `StmtCtx.planDigest` as `ExecStmt.Exec` sets it: `GetPlanDigest`
     /// runs there only for the checker.
     plan_digest: std::sync::OnceLock<String>,
@@ -556,10 +558,11 @@ pub struct StatementRunaway {
 }
 
 impl StatementRunaway {
-    /// The statement of `sql_digest`, whose checker `deriver` derives.
+    /// The statement of `normalized_sql` and its `sql_digest` (Go
+    /// `StatementContext.SQLDigest`), whose checker `deriver` derives.
     #[must_use]
-    pub fn new(sql_digest: String, deriver: Option<RunawayDeriver>) -> Self {
-        Self { sql_digest, deriver, ..Self::default() }
+    pub fn new(normalized_sql: String, sql_digest: String, deriver: Option<RunawayDeriver>) -> Self {
+        Self { sql_digest, normalized_sql, deriver, ..Self::default() }
     }
 
     /// The derived checker, if any.
@@ -587,6 +590,11 @@ pub struct StmtCtxShared {
     /// Go `StmtCtx.PreserveFoundRows`: result consumption does not replace
     /// the preceding `FOUND_ROWS()` value.
     preserve_found_rows: AtomicBool,
+    /// Go `statementRUOwner.rootEOF`: the statement's no-delay executor
+    /// completed, or its result set returned the empty chunk ending it. A
+    /// successful statement does not imply this (a client can close a
+    /// result set early).
+    statement_ru_root_eof: AtomicBool,
 }
 
 impl StmtCtxShared {
@@ -644,6 +652,17 @@ impl StmtCtxShared {
     /// Go `StmtCtx.PreserveFoundRows = value`.
     pub fn set_preserve_found_rows(&self, value: bool) {
         self.preserve_found_rows.store(value, Ordering::Release);
+    }
+
+    /// Go `ExecStmt.recordStatementRURootEOF`.
+    pub fn record_statement_ru_root_eof(&self) {
+        self.statement_ru_root_eof.store(true, Ordering::Release);
+    }
+
+    /// Go `statementRUOwner.rootEOF.Load()`.
+    #[must_use]
+    pub fn statement_ru_root_eof(&self) -> bool {
+        self.statement_ru_root_eof.load(Ordering::Acquire)
     }
 }
 
@@ -5933,6 +5952,11 @@ impl StmtContext {
         self.0.shared.found_rows()
     }
 
+    /// Go `ExecStmt.recordStatementRURootEOF`.
+    pub fn record_statement_ru_root_eof(&self) {
+        self.0.shared.record_statement_ru_root_eof();
+    }
+
     /// Go `StmtCtx.IgnoreCalcFoundRows = true`.
     pub fn set_ignore_calc_found_rows(&self) {
         self.0.shared.set_ignore_calc_found_rows(true);
@@ -5992,6 +6016,17 @@ impl StmtContext {
 
     /// Publishes the fields derived from the retained physical tree before
     /// executor construction.
+    /// The plan and collector statement RU reads at the finish (Go's
+    /// `a.Plan` and `StmtCtx.RuntimeStatsColl`) of a statement that publishes
+    /// no physical plan, such as ANALYZE.
+    pub fn record_statement_ru_plan(&self, plan: tidb_stmtctx::StoredPlan, runtime_stats_coll: Option<tidb_stmtctx::StoredPlan>) {
+        if let Some(sink) = &self.process_plan_info {
+            let mut cell = sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cell.stmt_plan = Some(plan);
+            cell.stmt_runtime_stats_coll = runtime_stats_coll;
+        }
+    }
+
     pub fn publish_process_plan_info(&self, mut plan: ProcessPlanInfo) {
         if let Some(sink) = &self.process_plan_info {
             let mut cell = sink
@@ -6697,6 +6732,12 @@ impl StmtContext {
     #[must_use]
     pub fn sql_digest(&self) -> &str {
         &self.runaway.sql_digest
+    }
+
+    /// Go `StatementContext.SQLDigest`'s normalized SQL.
+    #[must_use]
+    pub fn normalized_sql(&self) -> &str {
+        &self.runaway.normalized_sql
     }
 
     /// Go `StatementContext.GetPlanDigest`'s digest, in hex: empty until something
@@ -8471,7 +8512,7 @@ mod tests {
                 StatementMemory::default(),
                 StmtContextSessionState {
                     resource_group_name: "rg1".to_owned(),
-                    runaway: Arc::new(StatementRunaway::new("sd".to_owned(), Some(deriver))),
+                    runaway: Arc::new(StatementRunaway::new(String::new(), "sd".to_owned(), Some(deriver))),
                     ..StmtContextSessionState::default()
                 },
             )
@@ -8495,7 +8536,7 @@ mod tests {
             StmtContext::for_query_with_session(
                 StatementMemory::default(),
                 StmtContextSessionState {
-                    runaway: Arc::new(StatementRunaway::new("sd".to_owned(), None)),
+                    runaway: Arc::new(StatementRunaway::new(String::new(), "sd".to_owned(), None)),
                     ..StmtContextSessionState::default()
                 },
             )

@@ -55,6 +55,9 @@ pub enum ExplainFormat {
     /// Go `ExplainFormatBinary`: the compressed `tipb.ExplainData` of the
     /// plan in plan order (`BinaryPlanStrFromFlatPlan(flat, false)`).
     Binary,
+    /// Go `ExplainFormatRU`: `EXPLAIN ANALYZE` with each operator's RU
+    /// (`explainRUResultInRUFormat`); it cannot work without `ANALYZE`.
+    Ru,
 }
 
 impl ExplainFormat {
@@ -86,6 +89,8 @@ impl ExplainFormat {
             Some(Self::TidbJson)
         } else if format.eq_ignore_ascii_case("binary") {
             Some(Self::Binary)
+        } else if format.eq_ignore_ascii_case("ru") {
+            Some(Self::Ru)
         } else {
             None
         }

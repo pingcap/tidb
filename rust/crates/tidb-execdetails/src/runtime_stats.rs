@@ -2585,6 +2585,12 @@ pub trait ExecutorRuntimeStatsSource: Send + Sync {
     /// MPP response's or one task report's raw statement-RU evidence.
     fn record_tiflash_execution_summaries(&self, _plan_ids: &[i64], _summaries: &[ExecutorExecutionSummary]) {}
 
+    /// The statement's `*RuntimeStatsColl` itself, which statement RU reads
+    /// its evidence from; `None` for other sources.
+    fn runtime_stats_coll(&self) -> Option<&RuntimeStatsColl> {
+        None
+    }
+
     /// Go `RuntimeStatsColl.GetPlanActRows`: the rows the root executors of
     /// `plan_id` returned, `None` when the source keeps no root stats.
     fn plan_act_rows(&self, _plan_id: i64) -> Option<i64> {
@@ -2631,6 +2637,10 @@ impl ExecutorRuntimeStatsSource for RuntimeStatsColl {
 
     fn record_tiflash_execution_summaries(&self, plan_ids: &[i64], summaries: &[ExecutorExecutionSummary]) {
         RuntimeStatsColl::record_tiflash_execution_summaries(self, plan_ids, summaries);
+    }
+
+    fn runtime_stats_coll(&self) -> Option<&RuntimeStatsColl> {
+        Some(self)
     }
 
     fn for_executor(&self, plan_id: i64) -> Option<Arc<dyn ExecutorRuntimeStats>> {

@@ -194,6 +194,9 @@ pub struct AnalyzeIndexTask {
 /// Go `Analyze`.
 #[derive(Clone, Debug, Default)]
 pub struct Analyze {
+    /// Go `Plan.ID()`, from `Analyze{}.Init`'s `NewBasePlan`: the root the
+    /// statement's analyze requests record their statistics under.
+    pub id: i32,
     /// Go `ColTasks`.
     pub col_tasks: Vec<AnalyzeColumnsTask>,
     /// Go `IdxTasks`.
@@ -561,7 +564,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         version: i64,
         vars: &AnalyzePlanVars,
     ) -> Result<Analyze, PlanError> {
-        let mut p = Analyze { opts, ..Analyze::default() };
+        // Go `Analyze{Opts: opts}.Init(b.ctx, b.getSelectOffset())`.
+        let mut p = Analyze { id: self.plan_ids.alloc(), opts, ..Analyze::default() };
         let use_persisted_options = vars.persist_analyze_options;
         // Construct tasks for each table.
         for tbl in tables {

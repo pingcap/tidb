@@ -172,13 +172,22 @@ impl<T: QueryTransport> InjectedQueryRuntime<T> {
     }
 
     /// Executes Go's `Analyze` path with the internal statistics source
-    /// override visible to the transport owner.
+    /// override visible to the transport owner. With execution info collected
+    /// (Go `collectExecDetailsForRaw`), the raw responses' statistics and the
+    /// request's scan-byte estimate are recorded on `dctx`'s collector for
+    /// `plan_id`.
     pub fn analyze(
         &mut self,
         request: &TransportRequest,
         in_restricted_sql: bool,
+        dctx: Option<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+        plan_id: i64,
     ) -> Result<QuerySelectResult<T::Response>, QueryRuntimeError> {
-        self.execute(
+        let collect_execution_info = tidb_config::config_tree::config::get_global_config()
+            .instance
+            .enable_collect_execution_info
+            .load();
+        let result = self.execute(
             request,
             QueryDispatch {
                 operation: QueryOperation::Analyze,
@@ -187,7 +196,8 @@ impl<T: QueryTransport> InjectedQueryRuntime<T> {
             },
             QueryResultContext::new(Vec::new(), WarningCollector::new()),
             None,
-        )
+        )?;
+        Ok(result.with_raw_runtime_stats(dctx.filter(|_| collect_execution_info), plan_id))
     }
 
     /// Executes Go's `Checksum` path.

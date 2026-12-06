@@ -32,7 +32,7 @@ use tidb_sessionctx::explain_format::ExplainFormat;
 #[path = "flat_plan_flatten.rs"]
 mod flatten;
 pub use flatten::{
-    flatten_physical_plan, FlatOperator, FlatOperatorLabel, FlatOrigin, FlatPhysicalPlan, FlatPlanTree,
+    flatten_analyze_plan, flatten_physical_plan, FlatOperator, FlatOperatorLabel, FlatOrigin, FlatPhysicalPlan, FlatPlanTree,
 };
 
 /// The plan a finished trace recorded, or the refusal a build site left in it.
@@ -51,6 +51,9 @@ pub fn planner_explain_format(format: ExplainFormat) -> PlannerExplainFormat {
         ExplainFormat::PlanCache => PlannerExplainFormat::Row,
         // Both render through their own encoders in `render_physical_plan`.
         ExplainFormat::TidbJson | ExplainFormat::Binary => PlannerExplainFormat::Row,
+        // The schema only: RU rows render from the flat plan
+        // (`explain_ru_format_rows`).
+        ExplainFormat::Ru => PlannerExplainFormat::Ru,
     }
 }
 

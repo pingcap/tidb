@@ -158,6 +158,10 @@ pub struct ProcessPlanInfo {
     /// [`Self::runtime_stats_coll`] of the previous statement, kept with
     /// [`Self::previous_plan`].
     pub previous_runtime_stats_coll: Option<StoredPlan>,
+    /// Go `StmtCtx.RuntimeStatsColl` of the statement running
+    /// [`Self::stmt_plan`], whichever protocol it arrived by: the evidence
+    /// statement RU reads when the statement finishes.
+    pub stmt_runtime_stats_coll: Option<StoredPlan>,
     /// The statement's memory, whose trackers Go's plan reads through its
     /// `SCtx()` (`getRuntimeInfo`'s `StmtCtx.MemTracker` / `DiskTracker`).
     pub statement_memory: Option<StoredPlan>,
