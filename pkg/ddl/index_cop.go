@@ -199,13 +199,11 @@ func buildDAGPB(ctx context.Context, c *copr.CopContextBase, distSQLCtx *distsql
 		selectionPB, err = constructSelectionPB(exprCtx, selectExpr, distSQLCtx, tblScanPB)
 	}
 
-	lastExec := tblScanPB
 	// Now, the partial index doesn't support pushing down part of the condition.
 	// So if we cannot push down the whole condition, we just ignore it.
 	if err == nil && selectionPB != nil {
 		conditionPushed = true
 		dagReq.Executors = append(dagReq.Executors, tblScanPB, selectionPB)
-		lastExec = selectionPB
 	} else {
 		if selectExpr != nil {
 			selectExprStr := selectExpr.StringWithCtx(exprCtx.GetEvalCtx(), errors.RedactLogDisable)
@@ -226,11 +224,17 @@ func buildDAGPB(ctx context.Context, c *copr.CopContextBase, distSQLCtx *distsql
 	}
 
 	if len(c.ProjectionExprs) > 0 {
-		projPB, err := constructProjectionPB(exprCtx, c.ProjectionExprs, distSQLCtx, lastExec)
+		pbExprs, err := expression.ProjectionExpressionsToPBList(exprCtx.GetEvalCtx(), c.ProjectionExprs, distSQLCtx.Client)
 		if err != nil {
 			return nil, false, err
 		}
-		dagReq.Executors = append(dagReq.Executors, projPB)
+		dagReq.Executors = append(dagReq.Executors, &tipb.Executor{
+			Tp: tipb.ExecType_TypeProjection,
+			Projection: &tipb.Projection{
+				Exprs: pbExprs,
+				Child: dagReq.Executors[len(dagReq.Executors)-1],
+			},
+		})
 	}
 
 	distsql.SetEncodeType(distSQLCtx, dagReq)
@@ -268,20 +272,6 @@ func constructSelectionPB(ctx exprctx.BuildContext, expr expression.Expression, 
 		Selection: &tipb.Selection{
 			Conditions: pbExpr,
 			Child:      child,
-		},
-	}, nil
-}
-
-func constructProjectionPB(ctx exprctx.BuildContext, exprs []expression.Expression, distSQLCtx *distsqlctx.DistSQLContext, child *tipb.Executor) (*tipb.Executor, error) {
-	pbExprs, err := expression.ProjectionExpressionsToPBList(ctx.GetEvalCtx(), exprs, distSQLCtx.Client)
-	if err != nil {
-		return nil, err
-	}
-	return &tipb.Executor{
-		Tp: tipb.ExecType_TypeProjection,
-		Projection: &tipb.Projection{
-			Exprs: pbExprs,
-			Child: child,
 		},
 	}, nil
 }
