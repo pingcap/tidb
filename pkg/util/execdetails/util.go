@@ -23,22 +23,62 @@ import (
 	"time"
 
 	"github.com/influxdata/tdigest"
+	"github.com/opentracing/opentracing-go"
 	"github.com/tikv/client-go/v2/util"
 )
 
+// execDetailsBundle groups ExecDetails and StmtExecDetails in a single allocation
+// decoupled from execDetailsCtx so retaining *StmtExecDetails / *RUV2Metrics never
+// pins the parent context.Context chain.
+type execDetailsBundle struct {
+	execDetails util.ExecDetails
+	stmtDetails StmtExecDetails
+}
+
+type execDetailsCtx struct {
+	context.Context
+	bundle    *execDetailsBundle
+	ruDetails *util.RUDetails
+	noSpan    bool
+}
+
+// HasNoTracingSpan reports that this context and its parent chain carry no
+// opentracing span. Callers must only rely on this when ctx itself is this
+// exact *execDetailsCtx (i.e. not wrapped by an outer ContextWithSpan).
+func (c *execDetailsCtx) HasNoTracingSpan() bool {
+	return c.noSpan
+}
+
+func (c *execDetailsCtx) Value(key any) any {
+	switch key {
+	case util.ExecDetailsKey:
+		return &c.bundle.execDetails
+	case util.RUDetailsCtxKey:
+		return c.ruDetails
+	case StmtExecDetailKey:
+		return &c.bundle.stmtDetails
+	}
+	return c.Context.Value(key)
+}
+
 // ContextWithInitializedExecDetails returns a context with initialized stmt execution, execution and resource usage details.
 func ContextWithInitializedExecDetails(ctx context.Context) context.Context {
-	stmtDetails := &StmtExecDetails{}
-	stmtDetails.ensureRUV2Metrics()
-	ctx = context.WithValue(ctx, util.ExecDetailsKey, &util.ExecDetails{})
-	ctx = context.WithValue(ctx, util.RUDetailsCtxKey, util.NewRUDetails())
-	ctx = context.WithValue(ctx, StmtExecDetailKey, stmtDetails)
-	return ctx
+	b := &execDetailsBundle{}
+	b.stmtDetails.ensureRUV2Metrics()
+	return &execDetailsCtx{
+		Context:   ctx,
+		bundle:    b,
+		ruDetails: util.NewRUDetails(),
+		noSpan:    opentracing.SpanFromContext(ctx) == nil,
+	}
 }
 
 // ContextWithMissingExecDetailsInitialized initializes any missing statement execution, execution,
 // and resource usage details in the context while preserving existing objects.
 func ContextWithMissingExecDetailsInitialized(ctx context.Context) context.Context {
+	if _, ok := ctx.(*execDetailsCtx); ok {
+		return ctx
+	}
 	stmtDetails, _ := ctx.Value(StmtExecDetailKey).(*StmtExecDetails)
 	if ctx.Value(util.ExecDetailsKey) == nil {
 		ctx = context.WithValue(ctx, util.ExecDetailsKey, &util.ExecDetails{})
@@ -101,6 +141,13 @@ func contextWithRUV2Metrics(ctx context.Context, metrics *RUV2Metrics) context.C
 // SyncRUV2MetricsFromContext drains any raw RUv2 counters in ctx's RUDetails into
 // the statement-level RUv2 metrics and returns the metrics object.
 func SyncRUV2MetricsFromContext(ctx context.Context) *RUV2Metrics {
+	if c, ok := ctx.(*execDetailsCtx); ok {
+		metrics := c.bundle.stmtDetails.getRUV2Metrics()
+		if metrics != nil {
+			SyncRUV2MetricsFromRUDetails(metrics, c.ruDetails)
+			return metrics
+		}
+	}
 	metrics := RUV2MetricsFromContext(ctx)
 	if metrics == nil {
 		return nil
@@ -112,6 +159,9 @@ func SyncRUV2MetricsFromContext(ctx context.Context) *RUV2Metrics {
 
 // GetExecDetailsFromContext gets stmt response duration, execution and resource usage details from context.
 func GetExecDetailsFromContext(ctx context.Context) (writeSQLRespDuration time.Duration, tikvExecDetail util.ExecDetails, ruDetails *util.RUDetails) {
+	if c, ok := ctx.(*execDetailsCtx); ok {
+		return c.bundle.stmtDetails.WriteSQLRespDuration, LoadTiKVExecDetails(&c.bundle.execDetails), c.ruDetails
+	}
 	stmtDetailRaw := ctx.Value(StmtExecDetailKey)
 	if stmtDetailRaw != nil {
 		writeSQLRespDuration = stmtDetailRaw.(*StmtExecDetails).WriteSQLRespDuration
