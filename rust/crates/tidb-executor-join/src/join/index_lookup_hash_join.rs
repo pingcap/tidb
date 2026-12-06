@@ -68,7 +68,9 @@ pub struct IndexNestedLoopHashJoin<C: Columns + Clone + Send + Sync + 'static> {
     meta: ExecutorMeta,
     outer_child: Option<Box<dyn Executor>>,
     outer_worker: Option<GoHandle<Box<dyn Executor>>>,
-    inner_workers: Vec<GoHandle<()>>,
+    /// Each inner worker hands back its joiner's `joinRowCounter` (Go's
+    /// `e.Joiners`) when it stops.
+    inner_workers: Vec<GoHandle<crate::joiner::JoinRowCounter>>,
     source: Arc<IndexLookupSource>,
     shared: Arc<IndexTaskShared<C>>,
     outer_filter: Vec<Expression>,
@@ -230,7 +232,13 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
                 source: Arc::clone(&self.source),
                 finished: Arc::clone(&self.finished),
                 ctx: worker_ctx.clone(),
-                joiner: self.joiner.clone_joiner(),
+                joiner: {
+                    // Go `Open`: `w.resetJoinedRows(e.RuntimeStats() != nil)`
+                    // for each worker joiner.
+                    let mut joiner = self.joiner.clone_joiner();
+                    joiner.reset_joined_rows(self.runtime_stats.is_some());
+                    joiner
+                },
                 outer_hash: self.outer_hash.clone(),
                 inner_hash: self.inner_hash.clone(),
                 null_eq: self.null_eq.clone(),
@@ -244,7 +252,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
             self.inner_workers.push(
                 tidb_goruntime::goroutine::go(move || {
                         let _span = tidb_tracing::with_thread_span(span);
-                        worker.run(&inner_rx);
+                        worker.run(&inner_rx)
                     })
                     .map_err(|error| ExecError::internal(format!("index hash join inner worker: {error}")))?,
             );
@@ -399,8 +407,14 @@ struct HashJoinInnerWorker<C: Columns> {
 type OuterLookupMap = FastBytesMap<Vec<RowPtr>>;
 
 impl<C: Columns> HashJoinInnerWorker<C> {
-    /// Go `indexHashJoinInnerWorker.run`.
-    fn run(mut self, task_ch: &crossbeam_channel::Receiver<IndexHashJoinTask>) {
+    /// Go `indexHashJoinInnerWorker.run`; the worker's joined-rows counter
+    /// is published by the executor's Close once the worker stopped.
+    fn run(mut self, task_ch: &crossbeam_channel::Receiver<IndexHashJoinTask>) -> crate::joiner::JoinRowCounter {
+        self.run_tasks(task_ch);
+        std::mem::take(self.joiner.join_row_counter())
+    }
+
+    fn run_tasks(&mut self, task_ch: &crossbeam_channel::Receiver<IndexHashJoinTask>) {
         let Ok(mut join_chk) = self.resource_rx.recv() else {
             return;
         };
@@ -789,8 +803,15 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexNestedLoopHas
                 Err(_) => return Err(ExecError::internal("the index hash join outer worker panicked")),
             }
         }
+        // Go `Close`'s deferred `w.registerJoinedRows` for each joiner.
+        let (stats_source, plan_id) = self
+            .runtime_stats
+            .as_ref()
+            .map_or((None, 0), |(source, plan_id)| (Some(Arc::clone(source)), *plan_id));
         for worker in self.inner_workers.drain(..) {
-            let _ = worker.join();
+            if let Ok(mut counter) = worker.join() {
+                counter.register_joined_rows(stats_source.as_deref(), plan_id);
+            }
         }
         self.prepared = false;
         let closed = if self.shared.inner_opened.swap(false, Ordering::SeqCst) {

@@ -656,6 +656,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
         self.shared.inner_opened.store(false, Ordering::SeqCst);
         self.finished.store(false, Ordering::SeqCst);
         self.prepared = false;
+        // Go `Open`: `e.Joiner.resetJoinedRows(e.RuntimeStats() != nil)`.
+        self.joiner.reset_joined_rows(self.runtime_stats.is_some());
         Ok(())
     }
 
@@ -701,9 +703,17 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
         } else {
             Ok(())
         };
-        if let Some(child) = self.outer_child.as_mut() {
-            child.close()?;
-        }
+        let child_closed = match self.outer_child.as_mut() {
+            Some(child) => child.close(),
+            None => Ok(()),
+        };
+        // Go `Close`'s first deferred call, which runs last.
+        let (source, plan_id) = self
+            .runtime_stats
+            .as_ref()
+            .map_or((None, 0), |(source, plan_id)| (Some(source.as_ref()), *plan_id));
+        self.joiner.register_joined_rows(source, plan_id);
+        child_closed?;
         closed
     }
 

@@ -169,6 +169,9 @@ impl HashJoinV2Exec {
             };
             memory.check().map_err(ExecError::from)?;
             self.link_build_tasks(count, memory)?;
+            if let Some(stats) = &self.ctx.hash_state_stats {
+                stats.add_rows(self.hash_table_context.hash_state_rows());
+            }
             Ok(count)
         });
         // Go `fetchAndBuildHashTableImpl`'s deferred

@@ -179,7 +179,9 @@ impl ProbeStage {
                 close.clone(),
                 scan.clone(),
             );
-            let worker = worker.with_stats(stage.stats.clone());
+            let worker = worker
+                .with_stats(stage.stats.clone())
+                .with_joined_rows(build.ctx.joined_rows.clone().map(|slots| (slots, id)));
             stage.inputs.push(ports.input);
             stage.recycles.push(ports.recycle);
             if !restored && !skip_probe {

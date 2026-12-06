@@ -42,6 +42,8 @@ pub(crate) struct HashAggFinalWorker<C: Columns + Send + Sync + 'static> {
     /// Go `restoredAggResultMapperMem`: the restored partition's bytes,
     /// released before the next partition is restored.
     pub(crate) restored_agg_result_mapper_mem: i64,
+    /// Go `hashStateStats`, the executor's, shared by every final worker.
+    pub(crate) hash_state_stats: Option<Arc<tidb_execdetails::runtime_stats::HashStateRuntimeStats>>,
 }
 
 impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
@@ -57,7 +59,19 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
     }
 
     /// Go `mergeInputIntoResultMap`.
-    fn merge_input_into_result_map(&mut self, mut input: AggPartialResultMapper) -> Result<(), ExecError> {
+    fn merge_input_into_result_map(&mut self, input: AggPartialResultMapper) -> Result<(), ExecError> {
+        // Publishing output may be skipped after LIMIT; construction is
+        // chargeable as soon as the groups are admitted to this worker's
+        // result map (Go's deferred AddRows).
+        let before = self.partial_result_map.len();
+        let result = self.merge_input_into_result_map_rows(input);
+        if let Some(stats) = &self.hash_state_stats {
+            stats.add_rows((self.partial_result_map.len() - before) as u64);
+        }
+        result
+    }
+
+    fn merge_input_into_result_map_rows(&mut self, mut input: AggPartialResultMapper) -> Result<(), ExecError> {
         // The first input becomes the result map.
         if self.partial_result_map.is_empty() {
             self.partial_result_map = input;
@@ -176,6 +190,9 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
         let _ = self.spill_helper.mem_tracker.consume(-self.restored_agg_result_mapper_mem);
         // Go `getInputFromDisk`.
         let mut restored = self.spill_helper.restore_one_partition(&*self.ctx);
+        if let (Some(stats), Ok((Some(map), _))) = (&self.hash_state_stats, &restored) {
+            stats.add_rows(map.len() as u64);
+        }
         self.intest_during_final_worker_run(&mut restored);
         match restored {
             Err(error) => {

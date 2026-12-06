@@ -151,6 +151,9 @@ pub struct HashAggExec<C: Columns + Send + Sync + 'static> {
     /// Go `e.diskTracker`: nil until the executor may spill.
     disk_tracker: Option<Arc<tidb_disk::Tracker>>,
     stats: Option<Arc<HashAggRuntimeStats>>,
+    /// Go `hashStateStats`: the groups this `Open` admitted to its hash
+    /// structures, when runtime stats are collected.
+    hash_state_stats: Option<Arc<tidb_execdetails::runtime_stats::HashStateRuntimeStats>>,
     runtime_stats: Option<(Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, i64)>,
 }
 
@@ -206,6 +209,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             mem_tracker,
             disk_tracker: None,
             stats: None,
+            hash_state_stats: None,
             runtime_stats: None,
         }
     }
@@ -227,6 +231,9 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
     /// As Go's.
     pub fn open_self(&mut self) -> Result<(), ExecError> {
         self.prepared = false;
+        if self.runtime_stats.is_some() {
+            self.hash_state_stats = Some(Arc::new(tidb_execdetails::runtime_stats::HashStateRuntimeStats::new()));
+        }
         self.mem_tracker.reset();
         if self.track_aggregate_memory_usage {
             self.mem_tracker.attach_to(self.memory.stmt_tracker());
@@ -401,6 +408,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 final_result_holder_sender: holder_sender,
                 spill_helper: Arc::clone(&spill_helper),
                 restored_agg_result_mapper_mem: 0,
+                hash_state_stats: self.hash_state_stats.clone(),
             });
         }
         self.parallel = Some(ParallelExec {
@@ -685,6 +693,9 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 // No group by and no data: one empty group (`select
                 // count(c) from t` answers [0]).
                 self.mem_tracker.consume(self.group_set.insert(GoString::default()))?;
+                if let Some(stats) = &self.hash_state_stats {
+                    stats.add_rows(1);
+                }
                 self.group_keys.push(GoString::default());
             }
             self.prepared = true;
@@ -710,7 +721,13 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
     /// Go `execute`: fetches the child's chunks and updates each group's
     /// partial results.
     fn execute(&mut self) -> Result<(), ExecError> {
+        // Go's deferred AddRows: construction is accounted even when a
+        // parent stops consuming the output.
+        let before = self.group_set.len();
         let result = self.execute_rounds();
+        if let Some(stats) = &self.hash_state_stats {
+            stats.add_rows((self.group_set.len() - before) as u64);
+        }
         if result.is_ok() && self.tmp_chk_for_spill.num_rows() > 0 {
             if let Some(data_in_disk) = self.data_in_disk.as_mut() {
                 data_in_disk.add(&self.tmp_chk_for_spill).map_err(|error| ExecError::internal(error.to_string()))?;
@@ -850,6 +867,8 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
                 injected = Err(ExecError::internal("mock HashAggExec.baseExecutor.Open returned error"));
             }
         });
+        // Go `Open`: `e.hashStateStats = nil` before the child opens.
+        self.hash_state_stats = None;
         injected?;
         self.stmt_child().open()?;
         self.open_self()
@@ -910,6 +929,10 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
                 }
             },
         );
+        // Go `Close`'s deferred `RegisterStats(e.ID(), e.hashStateStats)`.
+        if let (Some((source, plan_id)), Some(stats)) = (&self.runtime_stats, &self.hash_state_stats) {
+            source.register_stats(*plan_id, tidb_execdetails::RuntimeStats::clone_box(stats.as_ref()));
+        }
         result
     }
 
@@ -937,6 +960,7 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
 #[cfg(test)]
 mod finalization_error_tests {
     use super::{HashAggExec, HashAggExecBuild};
+    use std::sync::Arc;
     use tidb_chunk::chunk::Chunk;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_driver_error::ExecError;
@@ -1066,6 +1090,70 @@ mod finalization_error_tests {
         let error = exec.next(&mut chunk).expect_err("the kill reaches Next");
         assert!(matches!(error, ExecError::MemoryExceedForQuery { conn_id: 7 }), "{error:?}");
         exec.close().unwrap();
+    }
+
+    /// Go `HashAggExec.hashStateStats` (db35d470666): every group the
+    /// executor admits to its hash structures is hash-state work, counted
+    /// once per execution and merged across executions of one plan
+    /// (`TestParallelHashAggSpillWithMemoryPressure`'s `len(result)*2`); a
+    /// scalar aggregation over no rows admits its one empty group.
+    #[test]
+    fn hash_agg_records_its_hash_state_rows() {
+        let key_type = FieldType::new(FieldTypeCode::LongLong);
+        let key = Expression::Column(tidb_expr::column::Column::new(0, key_type.clone()));
+        let run = |unparallel: bool, rows: Vec<i64>, group_by: bool, coll: &Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl>| {
+            let mut partial_agg_funcs = Vec::new();
+            let mut final_agg_funcs: Vec<Box<dyn AggFunc>> = Vec::new();
+            let desc = tidb_expression_aggregation::AggFuncDesc::new(&NoColumns, "count", vec![key.clone()], false).unwrap();
+            if unparallel {
+                partial_agg_funcs.push(tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &desc, 0).unwrap());
+            } else {
+                let (partial_desc, final_desc) = desc.split(&[0]);
+                partial_agg_funcs.push(tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &partial_desc, 0).unwrap());
+                final_agg_funcs.push(tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &final_desc, 0).unwrap());
+            }
+            let child = Rows { meta: meta(&[key_type.clone()]), rows: Some(rows) };
+            let mut exec = HashAggExec::new(
+                meta(&[FieldType::new(FieldTypeCode::LongLong)]),
+                Box::new(child),
+                NoColumns,
+                tidb_variable::mem_quota::StatementMemory::default(),
+                HashAggExecBuild {
+                    partial_agg_funcs,
+                    final_agg_funcs,
+                    group_by_items: if group_by { vec![key.clone()] } else { Vec::new() },
+                    default_val: None,
+                    is_unparallel_exec: unparallel,
+                    has_distinct: false,
+                    partial_concurrency: 2,
+                    final_concurrency: 2,
+                    track_aggregate_memory_usage: true,
+                    enable_parallel_hashagg_spill: false,
+                },
+            );
+            exec.set_runtime_stats(Some(Arc::clone(coll) as _), 5);
+            exec.open().unwrap();
+            let mut chunk = exec.new_chunk();
+            loop {
+                exec.next(&mut chunk).unwrap();
+                if chunk.num_rows() == 0 {
+                    break;
+                }
+            }
+            exec.close().unwrap();
+        };
+        for unparallel in [true, false] {
+            let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+            let rows: Vec<i64> = (0..100).map(|row| row % 10).collect();
+            run(unparallel, rows.clone(), true, &coll);
+            assert_eq!(coll.get_root_hash_state_rows_snapshot(5).map(|s| s.rows), Some(10), "unparallel={unparallel}");
+            run(unparallel, rows, true, &coll);
+            assert_eq!(coll.get_root_hash_state_rows_snapshot(5).map(|s| s.rows), Some(20), "unparallel={unparallel}");
+        }
+        // Go `unparallelExec`: no group by and no data adds the empty group.
+        let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+        run(true, Vec::new(), false, &coll);
+        assert_eq!(coll.get_root_hash_state_rows_snapshot(5).map(|s| s.rows), Some(1));
     }
 
     /// Go master `TestHashAggFinalizationErrorPropagation` (65cf2f0a62d,

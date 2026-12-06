@@ -213,8 +213,51 @@ fn make_join_row_to_chunk(
     chk.append_partial_row_by_col_idxs(l_wide, rhs, r_used);
 }
 
+/// Go `joinRowCounter`: candidate pairs one worker processed before its
+/// residual conditions, owned by that worker and published only after it
+/// stops (Go's `joinedRowsCollector`).
+#[derive(Debug, Default)]
+pub struct JoinRowCounter {
+    joined_rows: Option<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>,
+}
+
+impl JoinRowCounter {
+    /// Go `joinRowCounter.resetJoinedRows`.
+    pub fn reset_joined_rows(&mut self, enabled: bool) {
+        self.joined_rows = enabled.then(tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats::default);
+    }
+
+    /// Go `joinRowCounter.addJoinedRow`.
+    pub fn add_joined_row(&mut self) {
+        if let Some(joined_rows) = &mut self.joined_rows {
+            joined_rows.add_rows(1);
+        }
+    }
+
+    /// Go `joinRowCounter.addJoinedRows`.
+    pub fn add_joined_rows(&mut self, rows: i64) {
+        if let Some(joined_rows) = &mut self.joined_rows {
+            joined_rows.add_rows(rows);
+        }
+    }
+
+    /// Go `joinRowCounter.registerJoinedRows`.
+    pub fn register_joined_rows(
+        &mut self,
+        stats: Option<&dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
+        plan_id: i64,
+    ) {
+        if let (Some(stats), Some(joined_rows)) = (stats, self.joined_rows) {
+            stats.register_stats(plan_id, Box::new(joined_rows));
+            self.joined_rows = None;
+        }
+    }
+}
+
 /// Go `baseJoiner`: the state every join type shares.
 pub struct BaseJoiner<C: Columns> {
+    /// Go's embedded `joinRowCounter`.
+    counter: JoinRowCounter,
     ctx: C,
     vectorized: bool,
     /// Go `conditions`: the non-equality `ON` predicates ("other conditions").
@@ -257,6 +300,7 @@ impl<C: Columns + Clone> BaseJoiner<C> {
     /// It deliberately ignores `l_used`/`r_used`: a column the output prunes
     /// may still be read by a condition.
     fn make_shallow_join_row(&mut self, is_right_join: bool, inner: Row<'_>, outer: Row<'_>) {
+        self.counter.add_joined_row();
         let (first, second) = if is_right_join {
             (inner, outer)
         } else {
@@ -435,6 +479,8 @@ impl<C: Columns + Clone> BaseJoiner<C> {
     /// Go `baseJoiner.Clone`.
     fn clone_base(&self) -> BaseJoiner<C> {
         BaseJoiner {
+            // Go `Clone` builds a new `baseJoiner`: no counter.
+            counter: JoinRowCounter::default(),
             ctx: self.ctx.clone(),
             vectorized: self.vectorized,
             conditions: self.conditions.clone(),
@@ -516,6 +562,23 @@ pub trait Joiner: Send {
     /// Go `Clone`: deep copy.
     fn clone_joiner(&self) -> Box<dyn Joiner>;
 
+    /// Go's `joinedRowsCollector`, the `joinRowCounter` the joiner embeds.
+    fn join_row_counter(&mut self) -> &mut JoinRowCounter;
+
+    /// Go `resetJoinedRows`.
+    fn reset_joined_rows(&mut self, enabled: bool) {
+        self.join_row_counter().reset_joined_rows(enabled);
+    }
+
+    /// Go `registerJoinedRows`.
+    fn register_joined_rows(
+        &mut self,
+        stats: Option<&dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
+        plan_id: i64,
+    ) {
+        self.join_row_counter().register_joined_rows(stats, plan_id);
+    }
+
     /// The capacity of Go `baseJoiner.chk`, the scratch chunk the filtering
     /// inner/outer joiners build candidate rows in; `None` when this joiner
     /// has no such chunk (every semi-family type, and an inner/outer joiner
@@ -557,6 +620,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for SemiJoiner<C> {
             return Ok((false, false));
         }
         if self.base.conditions.is_empty() {
+            self.base.counter.add_joined_row();
             chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
             inners.reach_end();
             return Ok((true, false));
@@ -593,6 +657,8 @@ impl<C: Columns + Clone + Send + 'static> Joiner for SemiJoiner<C> {
         if self.base.conditions.is_empty() {
             while budget > 0 {
                 let Some(outer) = outers.current() else { break };
+                // Go's deferred `addJoinedRows(initialRemainCap - numToAppend)`.
+                self.base.counter.add_joined_row();
                 chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
                 outer_row_status.push(OuterRowStatusFlag::Matched);
                 outers.next_row();
@@ -632,6 +698,10 @@ impl<C: Columns + Clone + Send + 'static> Joiner for SemiJoiner<C> {
         JoinType::SemiJoin
     }
 
+    fn join_row_counter(&mut self) -> &mut JoinRowCounter {
+        &mut self.base.counter
+    }
+
     fn clone_joiner(&self) -> Box<dyn Joiner> {
         Box::new(SemiJoiner {
             base: self.base.clone_base(),
@@ -667,6 +737,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareAntiSemiJoiner<C> 
         // Step 2: with no other condition every inner row is valid, so the
         // right side is non-empty and the probe row is refused.
         if self.base.conditions.is_empty() {
+            self.base.counter.add_joined_row();
             inners.reach_end();
             return Ok((true, false));
         }
@@ -713,6 +784,10 @@ impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareAntiSemiJoiner<C> 
         JoinType::AntiSemiJoin
     }
 
+    fn join_row_counter(&mut self) -> &mut JoinRowCounter {
+        &mut self.base.counter
+    }
+
     fn clone_joiner(&self) -> Box<dyn Joiner> {
         Box::new(NullAwareAntiSemiJoiner {
             base: self.base.clone_base(),
@@ -742,6 +817,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiSemiJoiner<C> {
             return Ok((false, false));
         }
         if self.base.conditions.is_empty() {
+            self.base.counter.add_joined_row();
             inners.reach_end();
             return Ok((true, false));
         }
@@ -777,6 +853,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiSemiJoiner<C> {
             // Go walks the WHOLE iterator here, ignoring `numToAppend`,
             // because no row is appended to `chk` on this path.
             while outers.current().is_some() {
+                self.base.counter.add_joined_row();
                 outer_row_status.push(OuterRowStatusFlag::Matched);
                 outers.next_row();
             }
@@ -818,6 +895,10 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiSemiJoiner<C> {
         JoinType::AntiSemiJoin
     }
 
+    fn join_row_counter(&mut self) -> &mut JoinRowCounter {
+        &mut self.base.counter
+    }
+
     fn clone_joiner(&self) -> Box<dyn Joiner> {
         Box::new(AntiSemiJoiner {
             base: self.base.clone_base(),
@@ -855,6 +936,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for LeftOuterSemiJoiner<C> {
             return Ok((false, false));
         }
         if self.base.conditions.is_empty() {
+            self.base.counter.add_joined_row();
             self.on_match(outer, chk);
             inners.reach_end();
             return Ok((true, false));
@@ -892,6 +974,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for LeftOuterSemiJoiner<C> {
         if self.base.conditions.is_empty() {
             while budget > 0 {
                 let Some(outer) = outers.current() else { break };
+                self.base.counter.add_joined_row();
                 self.on_match(outer, chk);
                 outer_row_status.push(OuterRowStatusFlag::Matched);
                 outers.next_row();
@@ -937,6 +1020,10 @@ impl<C: Columns + Clone + Send + 'static> Joiner for LeftOuterSemiJoiner<C> {
 
     fn join_type(&self) -> JoinType {
         JoinType::LeftOuterSemiJoin
+    }
+
+    fn join_row_counter(&mut self) -> &mut JoinRowCounter {
+        &mut self.base.counter
     }
 
     fn clone_joiner(&self) -> Box<dyn Joiner> {
@@ -992,6 +1079,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareAntiLeftOuterSemiJ
             return Ok((false, false));
         }
         if self.base.conditions.is_empty() {
+            self.base.counter.add_joined_row();
             // No inner filter means every inner row is a valid source.
             self.on_match(outer, chk, opt);
             inners.reach_end();
@@ -1041,6 +1129,10 @@ impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareAntiLeftOuterSemiJ
         JoinType::AntiLeftOuterSemiJoin
     }
 
+    fn join_row_counter(&mut self) -> &mut JoinRowCounter {
+        &mut self.base.counter
+    }
+
     fn clone_joiner(&self) -> Box<dyn Joiner> {
         Box::new(NullAwareAntiLeftOuterSemiJoiner {
             base: self.base.clone_base(),
@@ -1079,6 +1171,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiLeftOuterSemiJoiner<C> 
             return Ok((false, false));
         }
         if self.base.conditions.is_empty() {
+            self.base.counter.add_joined_row();
             self.on_match(outer, chk);
             inners.reach_end();
             return Ok((true, false));
@@ -1114,6 +1207,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiLeftOuterSemiJoiner<C> 
         if self.base.conditions.is_empty() {
             while budget > 0 {
                 let Some(outer) = outers.current() else { break };
+                self.base.counter.add_joined_row();
                 self.on_match(outer, chk);
                 outer_row_status.push(OuterRowStatusFlag::Matched);
                 outers.next_row();
@@ -1159,6 +1253,10 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiLeftOuterSemiJoiner<C> 
 
     fn join_type(&self) -> JoinType {
         JoinType::AntiLeftOuterSemiJoin
+    }
+
+    fn join_row_counter(&mut self) -> &mut JoinRowCounter {
+        &mut self.base.counter
     }
 
     fn clone_joiner(&self) -> Box<dyn Joiner> {
@@ -1248,6 +1346,8 @@ impl<C: Columns + Clone> RowJoiner<C> {
                     break;
                 }
                 let Some(inner) = inners.current() else { break };
+                // Go `baseJoiner.makeJoinRowToChunk`'s `addJoinedRow`.
+                self.base.counter.add_joined_row();
                 if outer_first {
                     make_join_row_to_chunk(
                         target,
@@ -1314,6 +1414,8 @@ impl<C: Columns + Clone> RowJoiner<C> {
             let target: &mut Chunk = scratch.as_mut().unwrap_or(chk);
             while cursor < budget {
                 let Some(outer) = outers.current() else { break };
+                // Go `baseJoiner.makeJoinRowToChunk`'s `addJoinedRow`.
+                self.base.counter.add_joined_row();
                 if outer_first {
                     make_join_row_to_chunk(
                         target,
@@ -1393,6 +1495,10 @@ impl<C: Columns + Clone + Send + 'static> Joiner for LeftOuterJoiner<C> {
         JoinType::LeftOuter
     }
 
+    fn join_row_counter(&mut self) -> &mut JoinRowCounter {
+        &mut self.inner.base.counter
+    }
+
     fn clone_joiner(&self) -> Box<dyn Joiner> {
         Box::new(LeftOuterJoiner {
             inner: RowJoiner {
@@ -1452,6 +1558,10 @@ impl<C: Columns + Clone + Send + 'static> Joiner for RightOuterJoiner<C> {
         JoinType::RightOuter
     }
 
+    fn join_row_counter(&mut self) -> &mut JoinRowCounter {
+        &mut self.inner.base.counter
+    }
+
     fn clone_joiner(&self) -> Box<dyn Joiner> {
         Box::new(RightOuterJoiner {
             inner: RowJoiner {
@@ -1501,6 +1611,10 @@ impl<C: Columns + Clone + Send + 'static> Joiner for InnerJoiner<C> {
 
     fn join_type(&self) -> JoinType {
         JoinType::Inner
+    }
+
+    fn join_row_counter(&mut self) -> &mut JoinRowCounter {
+        &mut self.inner.base.counter
     }
 
     fn clone_joiner(&self) -> Box<dyn Joiner> {
@@ -1559,6 +1673,7 @@ pub fn new_joiner<C: Columns + Clone + Send + 'static>(
         None => (None, None),
     };
     let mut base = BaseJoiner {
+        counter: JoinRowCounter::default(),
         ctx,
         vectorized: sizes.vectorized,
         conditions: filter,
