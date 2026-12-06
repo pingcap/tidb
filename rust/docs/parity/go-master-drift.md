@@ -32,6 +32,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 7193401b674 (keyspace half; SHOW AFFINITY's lookup of only its groups is ported): NextGen affinity group ids (`_tidb_ks{id}_...`) and keyspace-encoded group key ranges. The DDL job steps have no keyspace codec: label rules use `CodecV1` too, so both are keyspace-unaware under NextGen.
 - c09f6278deb: needs hypothetical expression indexes, which Rust refuses.
 - c767f6fd8c0: the storage-class transition manager is unported, and with it 56ee5bb2684's transition-completion half and 64e8c4c05ec.
+- `DO` warns on truncation (`do cast('1a' as signed)` leaves 1292) where Go's `ResetContextOfStmt` puts it in the `default` branch (`WithIgnoreTruncateErr`, gorun-master: no warning): Rust runs `DO` as an internal SELECT projection, so its context takes the SELECT policy. SET follows Go.
 - `EXPLAIN ANALYZE ALTER TABLE` runs the DDL through the server node's own DDL route before the EXPLAIN renders, so the slow log, statement summary and executed-statement count see two statements where Go's `handleNoDelay` runs one.
 - Point get / batch point get have no `singlePartID`: a global-index point read under static pruning does not check the pruned partition.
 - `PointGetPlan.PrunePartitions`' `_tidb_rowid` + one PARTITION arm: Go plans a TableDual when that partition is DDL-ignored; Rust keeps a Point_Get.
