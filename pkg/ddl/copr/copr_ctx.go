@@ -148,18 +148,7 @@ func NewCopContextBase(
 	}
 	hdColOffsets := resolveIndicesForHandle(expColInfos, handleIDs)
 	vColOffsets, vColFts := collectVirtualColumnOffsetsAndTypes(exprCtx.GetEvalCtx(), expColInfos)
-
-	directNeededIDs := make(map[int64]struct{}, len(handleIDs)+len(idxCols))
-	for _, id := range handleIDs {
-		directNeededIDs[id] = struct{}{}
-	}
-	for _, idxCol := range idxCols {
-		col := tblInfo.Columns[idxCol.Offset]
-		if !col.IsVirtualGenerated() {
-			directNeededIDs[col.ID] = struct{}{}
-		}
-	}
-	projExprs, projExpCols := buildJSONExtractProjection(exprCtx, colInfos, expColInfos, vColOffsets, directNeededIDs)
+	projExprs, projExpCols := buildJSONExtractProjection(exprCtx, tblInfo, idxCols, colInfos, expColInfos, hdColOffsets, vColOffsets)
 
 	return &CopContextBase{
 		TableInfo:                   tblInfo,
@@ -458,59 +447,73 @@ func (c *CopContextBase) GetSchemaAndNames() (*expression.Schema, types.NameSlic
 	return schema, names
 }
 
-type jsonExtractCandidate struct {
-	expr       *expression.ScalarFunction
-	ineligible bool
-}
-
 // buildJSONExtractProjection replaces a JSON base column in-place with a single
 // constant-path JSON_EXTRACT expression in TiKV's projection when every
 // reference to that column comes from the same JSON_EXTRACT call in virtual
-// generated columns. Keeping the column count and FieldTypes unchanged allows
-// buildDAGPB to fall back cleanly to TableScan if projection pushdown is skipped.
+// generated columns. Keeping the column count and FieldTypes unchanged lets
+// buildDAGPB fall back cleanly to TableScan if projection pushdown is skipped.
 func buildJSONExtractProjection(
 	exprCtx exprctx.BuildContext,
+	tblInfo *model.TableInfo,
+	idxCols []*model.IndexColumn,
 	colInfos []*model.ColumnInfo,
 	expColInfos []*expression.Column,
+	hdColOffsets []int,
 	vColOffsets []int,
-	directNeededIDs map[int64]struct{},
 ) ([]expression.Expression, []*expression.Column) {
 	if len(vColOffsets) == 0 {
 		return nil, nil
 	}
-	candidates := make(map[int]*jsonExtractCandidate)
+	blocked := make([]bool, len(colInfos))
+	hasCandidate := false
 	for i, col := range colInfos {
 		if col.IsVirtualGenerated() || col.GetType() != mysql.TypeJSON {
-			continue
+			blocked[i] = true
+		} else {
+			hasCandidate = true
 		}
-		if _, needed := directNeededIDs[col.ID]; needed {
-			continue
-		}
-		candidates[i] = &jsonExtractCandidate{}
 	}
-	if len(candidates) == 0 {
+	if !hasCandidate {
 		return nil, nil
+	}
+	for _, off := range hdColOffsets {
+		blocked[off] = true
+	}
+	for _, idxCol := range idxCols {
+		col := tblInfo.Columns[idxCol.Offset]
+		if col.IsVirtualGenerated() {
+			continue
+		}
+		for i, info := range colInfos {
+			if info.ID == col.ID {
+				blocked[i] = true
+				break
+			}
+		}
 	}
 
 	evalCtx := exprCtx.GetEvalCtx()
+	extracted := make([]*expression.ScalarFunction, len(colInfos))
 	for _, vOff := range vColOffsets {
-		collectJSONExtractCandidates(evalCtx, expColInfos[vOff].VirtualExpr, candidates)
+		collectJSONExtract(evalCtx, expColInfos[vOff].VirtualExpr, blocked, extracted)
 	}
 
-	pushed := make(map[int]*expression.ScalarFunction, len(candidates))
-	for scanIdx, cand := range candidates {
-		if !cand.ineligible && cand.expr != nil {
-			pushed[scanIdx] = cand.expr
+	pushedCount := 0
+	for i := range extracted {
+		if blocked[i] {
+			extracted[i] = nil
+		} else if extracted[i] != nil {
+			pushedCount++
 		}
 	}
-	if len(pushed) == 0 {
+	if pushedCount == 0 {
 		return nil, nil
 	}
 
 	projExprs := make([]expression.Expression, len(colInfos))
 	for i, col := range expColInfos {
-		if extractExpr, ok := pushed[i]; ok {
-			projExprs[i] = extractExpr.Clone()
+		if extracted[i] != nil {
+			projExprs[i] = extracted[i].Clone()
 			continue
 		}
 		projCol := col.Clone().(*expression.Column)
@@ -522,78 +525,70 @@ func buildJSONExtractProjection(
 	copy(projExpCols, expColInfos)
 	for _, vOff := range vColOffsets {
 		col := expColInfos[vOff].Clone().(*expression.Column)
-		col.VirtualExpr = rewritePushedJSONExtract(evalCtx, col.VirtualExpr, pushed)
+		col.VirtualExpr = rewriteJSONExtract(evalCtx, col.VirtualExpr, extracted)
 		projExpCols[vOff] = col
 	}
 	return projExprs, projExpCols
 }
 
-func matchPushableJSONExtract(evalCtx expression.EvalContext, expr expression.Expression, candidates map[int]*jsonExtractCandidate) (int, *expression.ScalarFunction, bool) {
-	sf, ok := expr.(*expression.ScalarFunction)
-	if !ok || sf.FuncName.L != ast.JSONExtract {
-		return 0, nil, false
+func collectJSONExtract(evalCtx expression.EvalContext, expr expression.Expression, blocked []bool, extracted []*expression.ScalarFunction) {
+	switch x := expr.(type) {
+	case *expression.Column:
+		if x.Index >= 0 && x.Index < len(blocked) {
+			blocked[x.Index] = true
+		}
+	case *expression.ScalarFunction:
+		if scanIdx, ok := matchPushableJSONExtract(evalCtx, x, blocked); ok {
+			if extracted[scanIdx] == nil {
+				extracted[scanIdx] = x
+			} else if !extracted[scanIdx].Equal(evalCtx, x) {
+				blocked[scanIdx] = true
+			}
+			return
+		}
+		for _, arg := range x.GetArgs() {
+			collectJSONExtract(evalCtx, arg, blocked, extracted)
+		}
+	}
+}
+
+func matchPushableJSONExtract(evalCtx expression.EvalContext, sf *expression.ScalarFunction, blocked []bool) (int, bool) {
+	if sf.FuncName.L != ast.JSONExtract {
+		return 0, false
 	}
 	args := sf.GetArgs()
 	col, ok := args[0].(*expression.Column)
-	if !ok {
-		return 0, nil, false
-	}
-	if _, ok := candidates[col.Index]; !ok {
-		return 0, nil, false
+	if !ok || col.Index < 0 || col.Index >= len(blocked) || blocked[col.Index] {
+		return 0, false
 	}
 	for _, arg := range args[1:] {
 		c, ok := arg.(*expression.Constant)
 		if !ok || c.DeferredExpr != nil || c.ParamMarker != nil {
-			return 0, nil, false
+			return 0, false
 		}
 		// Pre-validate constant paths so an unselected conditional branch (e.g. CASE)
 		// cannot turn a skipped invalid path into an eager TiKV projection error.
 		pathStr, isNull, err := c.EvalString(evalCtx, chunk.Row{})
 		if err != nil {
-			return 0, nil, false
+			return 0, false
 		}
 		if !isNull {
 			if _, err := types.ParseJSONPathExpr(pathStr); err != nil {
-				return 0, nil, false
+				return 0, false
 			}
 		}
 	}
-	return col.Index, sf, true
+	return col.Index, true
 }
 
-func collectJSONExtractCandidates(evalCtx expression.EvalContext, expr expression.Expression, candidates map[int]*jsonExtractCandidate) {
-	if scanIdx, sf, ok := matchPushableJSONExtract(evalCtx, expr, candidates); ok {
-		cand := candidates[scanIdx]
-		if cand.ineligible {
-			return
-		}
-		if cand.expr == nil {
-			cand.expr = sf
-		} else if !cand.expr.Equal(evalCtx, sf) {
-			cand.ineligible = true
-		}
-		return
-	}
-	switch x := expr.(type) {
-	case *expression.Column:
-		if cand, ok := candidates[x.Index]; ok {
-			cand.ineligible = true
-		}
-	case *expression.ScalarFunction:
-		for _, arg := range x.GetArgs() {
-			collectJSONExtractCandidates(evalCtx, arg, candidates)
-		}
-	}
-}
-
-func rewritePushedJSONExtract(evalCtx expression.EvalContext, expr expression.Expression, pushed map[int]*expression.ScalarFunction) expression.Expression {
+func rewriteJSONExtract(evalCtx expression.EvalContext, expr expression.Expression, extracted []*expression.ScalarFunction) expression.Expression {
 	sf, ok := expr.(*expression.ScalarFunction)
 	if !ok {
 		return expr
 	}
 	if sf.FuncName.L == ast.JSONExtract {
-		if col, ok := sf.GetArgs()[0].(*expression.Column); ok {
-			if extractExpr, ok := pushed[col.Index]; ok && extractExpr.Equal(evalCtx, sf) {
+		if col, ok := sf.GetArgs()[0].(*expression.Column); ok && col.Index >= 0 && col.Index < len(extracted) {
+			if extracted[col.Index] != nil && extracted[col.Index].Equal(evalCtx, sf) {
 				return &expression.Column{
 					ID:      col.ID,
 					Index:   col.Index,
@@ -605,7 +600,7 @@ func rewritePushedJSONExtract(evalCtx expression.EvalContext, expr expression.Ex
 	cloned := sf.Clone().(*expression.ScalarFunction)
 	args := cloned.GetArgs()
 	for i, arg := range args {
-		args[i] = rewritePushedJSONExtract(evalCtx, arg, pushed)
+		args[i] = rewriteJSONExtract(evalCtx, arg, extracted)
 	}
 	return cloned
 }

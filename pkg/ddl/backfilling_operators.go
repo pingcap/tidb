@@ -591,7 +591,7 @@ func (w *tableScanWorker) scanRecords(task TableScanTask, sender func(IndexRecor
 		for !done {
 			failpoint.InjectCall("beforeGetChunk")
 			srcChk := w.getChunk()
-			done, err = fetchTableScanResult(scanCtx, w.copCtx.GetBase(), scan.result, srcChk, scan.projectionPushed)
+			done, err = scan.fetch(scanCtx, srcChk)
 			failpoint.Inject("mockScanRecordPartialError", func(val failpoint.Value) {
 				if shouldFail, _ := val.(bool); shouldFail {
 					err = errors.New("mock partial scan error")
@@ -599,7 +599,7 @@ func (w *tableScanWorker) scanRecords(task TableScanTask, sender func(IndexRecor
 			})
 			if err != nil || scanCtx.Err() != nil {
 				w.recycleChunk(srcChk)
-				terror.Call(scan.result.Close)
+				terror.Call(scan.close)
 				return err
 			}
 			w.collector.Accepted(execdetails.LoadTiKVExecDetails(&execDetails).UnpackedBytesReceivedKVTotal)
@@ -614,7 +614,7 @@ func (w *tableScanWorker) scanRecords(task TableScanTask, sender func(IndexRecor
 				idxResults = append(idxResults, idxResult)
 			}
 		}
-		return scan.result.Close()
+		return scan.close()
 	})
 
 	if !enableStreaming {
