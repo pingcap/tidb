@@ -179,7 +179,27 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 	)
 	cc.initInputEncoder(ctx)
 	numParams := stmt.NumParams()
-	args := make([]param.BinaryParam, numParams)
+	var args []param.BinaryParam
+	if numParams > 0 {
+		const maxReusableBinaryArgsCap = 64
+		sessVars := cc.ctx.GetSessionVars()
+		canReuseArgs := numParams <= maxReusableBinaryArgsCap && !useCursor && !sessVars.InRestrictedSQL && !sessVars.TxnCtx.CouldRetry && (sessVars.TxnCtx.IsPessimistic || sessVars.DisableTxnAutoRetry)
+		if canReuseArgs {
+			if cap(cc.binaryArgsBuf) < numParams || cap(cc.binaryArgsBuf) > maxReusableBinaryArgsCap {
+				cc.binaryArgsBuf = make([]param.BinaryParam, numParams)
+			} else {
+				clear(cc.binaryArgsBuf[:cap(cc.binaryArgsBuf)])
+				cc.binaryArgsBuf = cc.binaryArgsBuf[:numParams]
+			}
+			args = cc.binaryArgsBuf
+			defer func() {
+				clear(cc.binaryArgsBuf[:cap(cc.binaryArgsBuf)])
+				cc.binaryArgsBuf = cc.binaryArgsBuf[:0]
+			}()
+		} else {
+			args = make([]param.BinaryParam, numParams)
+		}
+	}
 	if numParams > 0 {
 		nullBitmapLen := (numParams + 7) >> 3
 		if len(data) < (pos + nullBitmapLen + 1) {
@@ -224,6 +244,15 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 	// the StmtCtx will be reinit and the TaskID will change. We can compare the StmtCtx.TaskID
 	// with the previous one to determine whether StmtCtx has been inited for the current stmt.
 	expiredTaskID := sessVars.StmtCtx.TaskID
+	if !useCursor {
+		if clearer, ok := cc.ctx.Session.(interface{ ClearBinaryParamBuf() }); ok {
+			defer func() {
+				if !sessVars.TxnCtx.CouldRetry {
+					clearer.ClearBinaryParamBuf()
+				}
+			}()
+		}
+	}
 	err = cc.executePlanCacheStmt(ctx, stmt, args, useCursor)
 	cc.onExtensionBinaryExecuteEnd(stmt, args, sessVars.StmtCtx.TaskID != expiredTaskID, err)
 	return err

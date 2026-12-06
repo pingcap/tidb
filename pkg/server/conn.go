@@ -71,6 +71,7 @@ import (
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/param"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
@@ -169,19 +170,20 @@ func newClientConn(s *Server) *clientConn {
 // clientConn represents a connection between server and client, it maintains connection specific state,
 // handles client query.
 type clientConn struct {
-	pkt          *packetio.PacketIO      // a helper to read and write data in packet format.
-	bufReadConn  *util2.BufferedReadConn // a buffered-read net.Conn or buffered-read tls.Conn.
-	tlsConn      *tls.Conn               // TLS connection, nil if not TLS.
-	tlsConnState *tls.ConnectionState    // forwarded TLS state from gateway when starter mode is enabled.
-	server       *Server                 // a reference of server instance.
-	capability   uint32                  // client capability affects the way server handles client request.
-	connectionID uint64                  // atomically allocated by a global variable, unique in process scope.
-	user         string                  // user of the client.
-	dbname       string                  // default database name.
-	salt         []byte                  // random bytes used for authentication.
-	alloc        arena.Allocator         // an memory allocator for reducing memory allocation.
-	chunkAlloc   chunk.Allocator
-	lastCommand  packetio.Command // latest command, currently used for logging errors.
+	pkt           *packetio.PacketIO      // a helper to read and write data in packet format.
+	bufReadConn   *util2.BufferedReadConn // a buffered-read net.Conn or buffered-read tls.Conn.
+	tlsConn       *tls.Conn               // TLS connection, nil if not TLS.
+	tlsConnState  *tls.ConnectionState    // forwarded TLS state from gateway when starter mode is enabled.
+	binaryArgsBuf []param.BinaryParam     // reusable buffer for COM_STMT_EXECUTE parameters.
+	server        *Server                 // a reference of server instance.
+	capability    uint32                  // client capability affects the way server handles client request.
+	connectionID  uint64                  // atomically allocated by a global variable, unique in process scope.
+	user          string                  // user of the client.
+	dbname        string                  // default database name.
+	salt          []byte                  // random bytes used for authentication.
+	alloc         arena.Allocator         // an memory allocator for reducing memory allocation.
+	chunkAlloc    chunk.Allocator
+	lastCommand   packetio.Command // latest command, currently used for logging errors.
 	// ShowProcess() and mysql.ComChangeUser both visit this field, ShowProcess() read information through
 	// the TiDBContext and mysql.ComChangeUser re-create it, so a lock is required here.
 	ctx struct {

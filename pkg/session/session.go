@@ -271,6 +271,9 @@ type session struct {
 
 	// Used to wait for all async commit background jobs to finish.
 	commitWaitGroup sync.WaitGroup
+
+	// Reusable scratch buffer for binary protocol parameter parsing.
+	binaryParamBuf expression.BinaryParamBuf
 }
 
 // GetTraceCtx returns the trace context of the session.
@@ -2586,9 +2589,35 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 	if execStmt, ok := stmtNode.(*ast.ExecuteStmt); ok {
 		if binParam, ok := execStmt.BinaryArgs.([]param.BinaryParam); ok {
-			args, err := expression.ExecBinaryParam(s.GetSessionVars().StmtCtx.TypeCtx(), binParam)
+			var paramBuf *expression.BinaryParamBuf
+			if !sessVars.InRestrictedSQL &&
+				!sessVars.HasStatusFlag(mysql.ServerStatusCursorExists) &&
+				!sessVars.TxnCtx.CouldRetry &&
+				(sessVars.TxnCtx.IsPessimistic || sessVars.DisableTxnAutoRetry) {
+				hasOpenCursor := false
+				if s.cursorTracker != nil {
+					s.cursorTracker.RangeCursor(func(cursor.Handle) bool {
+						hasOpenCursor = true
+						return false
+					})
+				}
+				if !hasOpenCursor {
+					paramBuf = &s.binaryParamBuf
+				}
+			}
+			args, err := expression.ExecBinaryParamWithBuf(s.GetSessionVars().StmtCtx.TypeCtx(), binParam, paramBuf)
 			if err != nil {
+				if paramBuf != nil {
+					paramBuf.Clear()
+				}
 				return nil, err
+			}
+			if paramBuf != nil {
+				defer func() {
+					if recordSet == nil && !sessVars.TxnCtx.CouldRetry {
+						paramBuf.Clear()
+					}
+				}()
 			}
 			execStmt.BinaryArgs = args
 		}
@@ -3596,7 +3625,14 @@ type inCloseSession struct{}
 
 // Close function does some clean work when session end.
 // Close should release the table locks which hold by the session.
+// ClearBinaryParamBuf clears any retained parameter values from the session's
+// reusable binary protocol scratch buffer.
+func (s *session) ClearBinaryParamBuf() {
+	s.binaryParamBuf.Clear()
+}
+
 func (s *session) Close() {
+	s.binaryParamBuf.Clear()
 	// TODO: do clean table locks when session exited without execute Close.
 	// TODO: do clean table locks when tidb-server was `kill -9`.
 	if s.HasLockedTables() && config.TableLockEnabled() {
