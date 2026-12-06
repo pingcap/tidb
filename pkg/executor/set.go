@@ -289,26 +289,17 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 }
 
 func redactSysVarValue(name, value string) string {
-	switch strings.ToLower(name) {
-	case vardef.TiDBCloudStorageURI:
+	lower := strings.ToLower(name)
+	if lower == vardef.TiDBCloudStorageURI {
 		return ast.RedactURL(value)
-	case vardef.TiDBExpEmbedJinaAIAPIKey,
-		vardef.TiDBExpEmbedOpenAIAPIKey,
-		vardef.TiDBExpEmbedCohereAPIKey,
-		vardef.TiDBExpEmbedHuggingFaceAPIKey,
-		vardef.TiDBExpEmbedNvidiaNIMAPIKey,
-		vardef.TiDBExpEmbedGeminiAPIKey:
-		return redactAPIKey(value)
-	default:
-		return value
 	}
-}
-
-func redactAPIKey(value string) string {
-	if value == "" {
-		return ""
+	if sv := variable.GetSysVar(lower); sv != nil && sv.IsSensitive {
+		if value == "" {
+			return ""
+		}
+		return vardef.MaskPwd
 	}
-	return "******"
+	return value
 }
 
 func notifyExternalWorkloadGCLifeTime(ctx context.Context, sctx sessionctx.Context, setValue string) {
