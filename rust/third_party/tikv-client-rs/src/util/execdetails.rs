@@ -887,6 +887,10 @@ fn write_time_stats(
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ScanDetail {
     pub total_keys: i64,
+    /// Go `TotalKeysSize`: the reported MVCC key-value size, skipped
+    /// versions included. Zero may mean the backend does not support the
+    /// counter; it does not prove that no bytes were scanned.
+    pub total_keys_size: i64,
     pub processed_keys: i64,
     pub processed_keys_size: i64,
     pub rocksdb_delete_skipped_count: u64,
@@ -905,6 +909,7 @@ pub struct ScanDetail {
 impl ScanDetail {
     pub fn merge(&mut self, other: &Self) {
         self.total_keys = self.total_keys.wrapping_add(other.total_keys);
+        self.total_keys_size = self.total_keys_size.wrapping_add(other.total_keys_size);
         self.processed_keys = self.processed_keys.wrapping_add(other.processed_keys);
         self.processed_keys_size = self
             .processed_keys_size
@@ -943,6 +948,9 @@ impl ScanDetail {
             return;
         };
         self.total_keys = self.total_keys.wrapping_add(detail.total_versions as i64);
+        self.total_keys_size = self
+            .total_keys_size
+            .wrapping_add(detail.total_versions_size as i64);
         self.processed_keys = self
             .processed_keys
             .wrapping_add(detail.processed_versions as i64);
@@ -1300,6 +1308,46 @@ mod tests {
     use crate::proto::kvrpcpb::{ExecutorInputs, PoolTaskDetails as PbPoolTaskDetails, Ruv2};
     use crate::proto::resource_manager::Consumption;
     use crate::util::RuDetails;
+
+    // Go `TestTotalKeysSize` (util/total_keys_size_test.go).
+    #[test]
+    fn test_total_keys_size() {
+        for size in [0_u64, 80] {
+            let pb = kvrpcpb::ScanDetailV2 {
+                total_versions: 5,
+                processed_versions: 2,
+                processed_versions_size: 20,
+                total_versions_size: size,
+                ..Default::default()
+            };
+            let want = size as i64;
+            let mut scan = ScanDetail::default();
+            scan.merge_from_pb(None);
+            scan.merge_from_pb(Some(&pb));
+            assert_eq!(scan.total_keys_size, want);
+            assert_eq!(scan.processed_keys_size, 20);
+            scan.merge_from_pb(Some(&pb));
+            assert_eq!(scan.total_keys_size, 2 * want);
+            let mut merged = ScanDetail::default();
+            merged.merge(&scan);
+            merged.merge(&scan);
+            assert_eq!(merged.total_keys_size, 4 * want);
+
+            let mut point = crate::PointResponseStats::default();
+            point.record_response(Some(&pb), 3);
+            assert_eq!(point.scan_detail.total_keys_size, want);
+            point.record_response(Some(&pb), 3);
+            assert_eq!(point.scan_detail.total_keys_size, 2 * want);
+            let mut combined = crate::PointResponseStats::default();
+            combined.merge(point);
+            combined.merge(point);
+            assert_eq!(combined.scan_detail.total_keys_size, 4 * want);
+            assert!(combined.scan_detail_complete());
+            combined.record_response(None, 0);
+            assert_eq!(combined.scan_detail.total_keys_size, 4 * want);
+            assert!(!combined.scan_detail_complete());
+        }
+    }
 
     fn millis(value: u64) -> Duration {
         Duration::from_millis(value)

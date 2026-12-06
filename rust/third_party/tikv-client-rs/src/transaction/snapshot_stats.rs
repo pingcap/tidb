@@ -88,6 +88,8 @@ impl PointResponseCoverage {
 pub struct PointReadScanDetail {
     /// Total number of MVCC versions encountered by storage.
     pub total_keys: i64,
+    /// Same semantics as `ScanDetail::total_keys_size`.
+    pub total_keys_size: i64,
     /// Number of user keys processed by storage.
     pub processed_keys: i64,
     /// Total size of processed user keys and values.
@@ -150,6 +152,10 @@ impl PointResponseStats {
                 .scan_detail
                 .total_keys
                 .wrapping_add(detail.total_versions as i64);
+            self.scan_detail.total_keys_size = self
+                .scan_detail
+                .total_keys_size
+                .wrapping_add(detail.total_versions_size as i64);
             self.scan_detail.processed_keys = self
                 .scan_detail
                 .processed_keys
@@ -171,6 +177,10 @@ impl PointResponseStats {
             .scan_detail
             .total_keys
             .wrapping_add(other.scan_detail.total_keys);
+        self.scan_detail.total_keys_size = self
+            .scan_detail
+            .total_keys_size
+            .wrapping_add(other.scan_detail.total_keys_size);
         self.scan_detail.processed_keys = self
             .scan_detail
             .processed_keys
@@ -192,6 +202,7 @@ impl PointResponseStats {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SnapshotScanDetail {
     pub total_keys: u64,
+    pub total_keys_size: u64,
     pub processed_keys: u64,
     pub processed_keys_size: u64,
     pub rocksdb_delete_skipped_count: u64,
@@ -213,6 +224,7 @@ pub struct SnapshotScanDetail {
 impl SnapshotScanDetail {
     fn merge_from_pb(&mut self, detail: &kvrpcpb::ScanDetailV2) {
         self.total_keys += detail.total_versions;
+        self.total_keys_size += detail.total_versions_size;
         self.processed_keys += detail.processed_versions;
         self.processed_keys_size += detail.processed_versions_size;
         self.rocksdb_delete_skipped_count += detail.rocksdb_delete_skipped_count;
@@ -237,6 +249,7 @@ impl SnapshotScanDetail {
 
     fn merge(&mut self, other: &Self) {
         self.total_keys += other.total_keys;
+        self.total_keys_size += other.total_keys_size;
         self.processed_keys += other.processed_keys;
         self.processed_keys_size += other.processed_keys_size;
         self.rocksdb_delete_skipped_count += other.rocksdb_delete_skipped_count;
@@ -715,6 +728,7 @@ impl SnapshotRuntimeStats {
         PointResponseStats {
             scan_detail: PointReadScanDetail {
                 total_keys: inner.scan_detail.total_keys as i64,
+                total_keys_size: inner.scan_detail.total_keys_size as i64,
                 processed_keys: inner.scan_detail.processed_keys as i64,
                 processed_keys_size: inner.scan_detail.processed_keys_size as i64,
             },
@@ -1327,6 +1341,7 @@ mod tests {
             stats.scan_detail,
             PointReadScanDetail {
                 total_keys: 5,
+                total_keys_size: 0,
                 processed_keys: 3,
                 processed_keys_size: 30,
             }
