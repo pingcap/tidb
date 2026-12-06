@@ -87,10 +87,13 @@ pub fn plan_statement(sql: &str) -> Option<PlanStatement> {
     let rest = sql[keyword.len()..].trim_start();
     let lower = rest.to_ascii_lowercase();
 
+    // mysql-tester RAN the statement, and an analyzed DML wrote what the
+    // statements after it read: run it as written, discard its counters.
     if lower.starts_with("analyze") {
-        return Some(PlanStatement::NotComparable(
-            "EXPLAIN ANALYZE records execution counters, not a plan alone",
-        ));
+        return Some(PlanStatement::RunAndDiscard {
+            sql: sql.to_owned(),
+            reason: "EXPLAIN ANALYZE records execution counters, not a plan alone",
+        });
     }
     let after_format = lower.strip_prefix("format")?;
     let Some(value) = after_format.trim_start().strip_prefix('=') else {
@@ -155,10 +158,13 @@ mod tests {
             plan_statement("explain format = 'json' t;"),
             Some(PlanStatement::NotComparable(_))
         ));
-        assert!(matches!(
-            plan_statement("explain analyze select 1;"),
-            Some(PlanStatement::NotComparable(_))
-        ));
+        assert_eq!(
+            plan_statement("explain analyze insert into t values (1);"),
+            Some(PlanStatement::RunAndDiscard {
+                sql: "explain analyze insert into t values (1)".to_owned(),
+                reason: "EXPLAIN ANALYZE records execution counters, not a plan alone",
+            })
+        );
     }
 
     /// The keyword must stand alone: a name that merely starts with one of
