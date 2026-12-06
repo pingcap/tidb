@@ -678,6 +678,13 @@ impl SessionExtendedInfoSchema {
                 table_indexes,
                 lazy: self.v2().cloned(),
                 codec: Arc::new(self.tidb_decode_key_snapshot()),
+                resource_group_burst_limits: self
+                    .resource_groups()
+                    .filter_map(|group| {
+                        let settings = group.settings.as_ref()?;
+                        Some((group.name.lowercase().to_owned(), settings.get_burst_limit_adjusted()))
+                    })
+                    .collect(),
             })
         }))
     }

@@ -1452,6 +1452,10 @@ pub struct StmtContextData {
     /// Go `StmtCtx.ResourceGroupName`: the statement hint's group when one
     /// is present, otherwise the connection's selected resource group.
     resource_group_name: String,
+    /// Go `StatementContext.distSQLCtxCache`, for the part of the cached
+    /// DistSQL context this port derives per statement: `PagingSizeBytes`,
+    /// captured once per statement.
+    paging_size_bytes: Arc<OnceLock<u64>>,
     /// Go `DistSQLContext`'s `InRestrictedSQL` / `RequestSourceType` /
     /// `ExplicitRequestSourceType`, from the session vars.
     request_source: tidb_kv::RequestSource,
@@ -3879,6 +3883,7 @@ impl StmtContext {
             sysdate_is_now: false,
             time_zone: None,
             resource_group_name: session.resource_group_name,
+            paging_size_bytes: Arc::default(),
             request_source: tidb_kv::RequestSource::default(),
             replica_read: ReplicaReadType::Leader,
             read_replica_scope: None,
@@ -6661,6 +6666,13 @@ impl StmtContext {
     #[must_use]
     pub fn resource_group_name(&self) -> &str {
         self.runaway.switch_group.get().map_or(&self.resource_group_name, String::as_str)
+    }
+
+    /// Go `GetDistSQLCtx`'s `PagingSizeBytes`, computed by `compute` the
+    /// first time the statement asks and kept for the statement (Go caches
+    /// the statement's DistSQL context on its `StmtCtx`).
+    pub fn paging_size_bytes_or_init(&self, compute: impl FnOnce() -> u64) -> u64 {
+        *self.paging_size_bytes.get_or_init(compute)
     }
 
     /// Go `SetProcessInfo`'s `RunawayChecker: StmtCtx.RunawayChecker`, as

@@ -802,6 +802,10 @@ pub struct LatestIndexSchema {
     /// Go `InfoSchema.TableByName` / `FindTableByTblOrPartID` as the codec
     /// helpers call them.
     pub codec: std::sync::Arc<crate::TidbDecodeKeySnapshot>,
+    /// Go `InfoSchema.ResourceGroupByName(name).GetBurstLimitAdjusted()`,
+    /// by lower-cased group name, as `resourceGroupAllowsPagingSizeBytes`
+    /// reads it.
+    pub resource_group_burst_limits: BTreeMap<String, i64>,
 }
 impl LatestIndexSchema {
     /// Go `GetLatestIndexInfo`: retrieve only this logical table's indexes.

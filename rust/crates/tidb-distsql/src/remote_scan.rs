@@ -482,6 +482,9 @@ pub struct PushdownStatementContext {
     /// (`tidb_enable_paging`); an index lookup task's `TableReaderExecutor`
     /// never does (`IndexLookUpExecutor.buildTableReader` leaves `paging`
     /// unset).
+    /// Go `DistSQLContext.PagingSizeBytes`: the statement's byte budget for
+    /// one paging response (`StmtContext::paging_size_bytes`).
+    pub paging_size_bytes: u64,
     pub paging: bool,
     /// Go `IndexLookUpExecutor.needPartitionHandle(getHandleFromIndex)`: a
     /// global index's request reads each entry's `ExtraPhysTblID`, and its
@@ -553,6 +556,7 @@ impl Default for PushdownStatementContext {
             lookup_table_topn: None,
             tiflash_fine_grained_shuffle_batch_size: tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64,
             deferred_open: false,
+            paging_size_bytes: 0,
             paging: true,
             cop_projection_exprs: None,
             need_partition_handle: false,
