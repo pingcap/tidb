@@ -223,7 +223,9 @@ tidb-ingestor-simplesst = { path = "../tidb-ingestor-simplesst" }
 tidb-objstore = { path = "../tidb-objstore" }
 tidb-ingestor-globalsort = { path = "../tidb-ingestor-globalsort" }
 tidb-ddl-ingest = { path = "../tidb-ddl-ingest" }
-tidb-build-tags = { path = "../tidb-build-tags", features = ["failpoints"] }
+# Go tests always build with the `intest` tag; without it a lone `-p tidb-server`
+# run defaults tidb_redact_log to ON (Go 47dc1214658) and differs from the gate.
+tidb-build-tags = { path = "../tidb-build-tags", features = ["failpoints", "intest"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 prost.workspace = true
 # The TLS tests act as a real client against this node's own material.
