@@ -202,6 +202,8 @@ type session struct {
 	// processInfo is used by ShowProcess(), and should be modified atomically.
 	processInfo atomic.Pointer[sessmgr.ProcessInfo]
 	txn         LazyTxn
+	// sessionBindHandle mirrors mu.values[bindinfo.SessionBindInfoKeyType] for lock-free hot-path reads.
+	sessionBindHandle atomic.Pointer[any]
 
 	mu struct {
 		sync.RWMutex
@@ -3576,6 +3578,14 @@ func (s *session) Txn(active bool) (kv.Transaction, error) {
 func (s *session) SetValue(key fmt.Stringer, value any) {
 	s.mu.Lock()
 	s.mu.values[key] = value
+	if key == bindinfo.SessionBindInfoKeyType {
+		if value == nil {
+			s.sessionBindHandle.Store(nil)
+		} else {
+			v := value
+			s.sessionBindHandle.Store(&v)
+		}
+	}
 	s.mu.Unlock()
 }
 
@@ -3589,7 +3599,18 @@ func (s *session) Value(key fmt.Stringer) any {
 func (s *session) ClearValue(key fmt.Stringer) {
 	s.mu.Lock()
 	delete(s.mu.values, key)
+	if key == bindinfo.SessionBindInfoKeyType {
+		s.sessionBindHandle.Store(nil)
+	}
 	s.mu.Unlock()
+}
+
+// GetSessionBindingHandle returns the session binding handle without locking s.mu.
+func (s *session) GetSessionBindingHandle() any {
+	if p := s.sessionBindHandle.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 type inCloseSession struct{}
