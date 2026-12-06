@@ -748,7 +748,7 @@ func TestBackendOptionsRedacted(t *testing.T) {
 	for _, formatted := range []string{
 		fmt.Sprintf("%v", opts),
 		fmt.Sprintf("%+v", opts),
-		fmt.Sprintf("%s", opts),
+		opts.String(),
 		fmt.Sprintf("%#v", opts),
 	} {
 		for _, secret := range []string{"AKID", "SKEY", "TOKEN", "context-value", "AZKEY", "sig=SAS", "ENC"} {

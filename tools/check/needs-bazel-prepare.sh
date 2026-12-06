@@ -41,24 +41,25 @@ collect_go_diff() {
 }
 
 status_lines="$(collect_status)"
+changed_paths="$(printf '%s\n' "${status_lines}" | awk -F'\t' 'NF>=2 { for (i=2; i<=NF; i++) print $i }')"
 
-if printf '%s\n' "${status_lines}" | grep -qE '(^|/)(WORKSPACE|DEPS\.bzl|BUILD\.bazel|MODULE\.bazel(\.lock)?|go\.mod|go\.sum)$|\.bzl$'; then
+if printf '%s\n' "${changed_paths}" | grep -qE '(^|/)(WORKSPACE|DEPS\.bzl|BUILD\.bazel|MODULE\.bazel(\.lock)?|go\.mod|go\.sum)$|\.bzl$'; then
 	reasons+=("Bazel or Go module metadata files changed")
 fi
 
-if printf '%s\n' "${status_lines}" | grep -qE '^(A|D|R[0-9]*)\s+.*\.go$'; then
+if printf '%s\n' "${status_lines}" | grep -qE '^(A|D|R[0-9]*)[[:space:]]+.*\.go$'; then
 	reasons+=("Go source file added, removed, or renamed")
 fi
 
 go_diff="$(collect_go_diff)"
-if printf '%s\n' "${go_diff}" | grep -qE '^\+func Test[A-Z0-9_][A-Za-z0-9_]*\(t \*testing\.T\)'; then
-	reasons+=("New top-level TestXxx(t *testing.T) function added")
+if printf '%s\n' "${go_diff}" | grep -qE '^\+func[[:space:]]+Test[A-Z0-9_][A-Za-z0-9_]*\([[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]+\*testing\.T[[:space:]]*\)'; then
+	reasons+=("New top-level TestXxx(*testing.T) function added")
 fi
 
 if printf '%s\n' "${go_diff}" | awk '
-	/^\+\+\+ / { file=$2; next }
+	/^\+\+\+ / { next }
 	/^[+-]import[[:space:]]*(\(|")/ { found=1; exit }
-	/^[+-][[:space:]]*([A-Za-z0-9_.]*[[:space:]]+)?"[A-Za-z0-9._\/-]+\/[A-Za-z0-9._\/-]+"[[:space:]]*$/ { found=1; exit }
+	/^[+-][[:space:]]*([A-Za-z0-9_.]*[[:space:]]+)?"[A-Za-z0-9._\/-]+\/[A-Za-z0-9._\/-]+"[[:space:]]*((\/\/.*)|(\/\*.*\*\/[[:space:]]*))?$/ { found=1; exit }
 	END { exit(found ? 0 : 1) }
 '; then
 	reasons+=("Go import section changed")
