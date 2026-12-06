@@ -1758,7 +1758,8 @@ func TestLikeEstimationOnSortKeysForGeneralCI(t *testing.T) {
 	}
 	h.ClearForTest()
 	require.NoError(t, h.InitStatsLite(context.Background(), dom.InfoSchema()))
-	// Load the index statistics.
+	// Load the index statistics, waiting long enough for the load to finish.
+	tk.MustExec("set @@tidb_stats_load_sync_wait = 60000")
 	tk.MustQuery("select * from t1 use index(ia) where a = 'Needle 1'")
 	statsTbl := h.GetPhysicalTableStats(tid, tbl1.Meta())
 	require.Nil(t, statsTbl.GetCol(cid))
