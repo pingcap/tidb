@@ -176,39 +176,40 @@ func (a *globalStatsMerger) prepare(sctx sessionctx.Context, isIndex bool) (err 
 		}
 		tableInfo := partitionTable.Meta()
 		a.tableInfo[partitionID] = tableInfo
-		realtimeCount, modifyCount, isNull, err := storage.StatsMetaCountAndModifyCount(
-			util.StatsCtx,
-			sctx,
-			partitionID,
-		)
-		if err != nil {
-			return err
-		}
-		if !isNull {
-			// In a partition, we will only update globalStats.Count once.
-			a.globalStats.Count += realtimeCount
-			a.globalStats.ModifyCount += modifyCount
-		}
-		err1 := skipPartition(sctx, partitionID, isIndex)
-		if err1 != nil {
+	}
+	totalCount, totalModifyCount, err := storage.StatsMetaCountAndModifyCountBatch(
+		util.StatsCtx,
+		sctx,
+		a.partitionIDs,
+	)
+	if err != nil {
+		return err
+	}
+	a.globalStats.Count = totalCount
+	a.globalStats.ModifyCount = totalModifyCount
+
+	presence, err := storage.PartitionHistPresenceBatch(
+		util.StatsCtx,
+		sctx,
+		a.partitionIDs,
+		toSQLIndex(isIndex),
+	)
+	if err != nil {
+		return err
+	}
+
+	for _, partitionID := range a.partitionIDs {
+		if _, ok := presence.HasAny[partitionID]; !ok {
 			// no idx so idx = 0
-			err := a.dealWithSkipPartition(partitionID, isIndex, 0, err1)
-			if err != nil {
+			if err := a.dealWithSkipPartition(partitionID, isIndex, 0, types.ErrPartitionStatsMissing); err != nil {
 				return err
 			}
-			if types.ErrPartitionStatsMissing.Equal(err1) {
-				continue
-			}
+			continue
 		}
 		for idx, hist := range a.histIDs {
-			err1 := skipColumnPartition(sctx, partitionID, isIndex, hist)
-			if err1 != nil {
-				err := a.dealWithSkipPartition(partitionID, isIndex, idx, err1)
-				if err != nil {
+			if _, ok := presence.Existing[[2]int64{partitionID, hist}]; !ok {
+				if err := a.dealWithSkipPartition(partitionID, isIndex, idx, types.ErrPartitionColumnStatsMissing); err != nil {
 					return err
-				}
-				if types.ErrPartitionStatsMissing.Equal(err1) {
-					break
 				}
 			}
 		}
@@ -368,6 +369,8 @@ func (a *globalStatsMerger) MergePartitionStats2GlobalStats(
 	)
 }
 
+var errCPUWorkerExited = stderrors.New("cpuWorker exited")
+
 func (a *globalStatsMerger) loadFmsketch(sctx sessionctx.Context, isIndex bool) error {
 	statslogutil.StatsLogger().Info("global stats load: fmsketch",
 		zap.String("table", a.globalTableInfo.Name.L),
@@ -379,36 +382,57 @@ func (a *globalStatsMerger) loadFmsketch(sctx sessionctx.Context, isIndex bool) 
 	// Only the limit of a sampled NDV reads NotNullRows. notNull holds the values of
 	// one histID, so that a merge of full-input sketches keeps none of them.
 	notNull := make(map[int64]int64, len(a.partitionIDs))
+	activePartIDs := make([]int64, 0, len(a.partitionIDs))
 	for i := range a.globalStats.Num {
 		clear(notNull)
 		sampled := false
-		// load fmsketch from tikv
+		histID := a.histIDs[i]
+		activePartIDs = activePartIDs[:0]
 		for _, partitionID := range a.partitionIDs {
-			_, ok := a.skipPartition[partitionItemID{
-				histID:      a.histIDs[i],
+			if _, ok := a.skipPartition[partitionItemID{
+				histID:      histID,
 				partitionID: partitionID,
-			}]
-			if ok {
+			}]; ok {
 				continue
 			}
-			fmsketch, err := storage.FMSketchFromStorage(sctx, partitionID, int64(toSQLIndex(isIndex)), a.histIDs[i])
-			if err != nil {
-				return err
-			}
-			notNull[partitionID] = fmsketch.NotNullRows()
-			sampled = sampled || fmsketch.Sampled()
-			select {
-			case a.fmsketch <- mergeItem[*statistics.FMSketch]{
-				fmsketch, i,
-			}:
-			case <-a.cpuWorkerExitChan:
-				statslogutil.StatsLogger().Warn("ioWorker detects CPUWorker has exited")
+			activePartIDs = append(activePartIDs, partitionID)
+		}
+		if len(activePartIDs) == 0 {
+			continue
+		}
+		select {
+		case <-a.cpuWorkerExitChan:
+			statslogutil.StatsLogger().Warn("ioWorker detects CPUWorker has exited")
+			return nil
+		default:
+		}
+		// Stream fmsketch from TiKV in bounded chunks to cap peak memory.
+		err := storage.FMSketchBatchFromStorage(sctx, activePartIDs, int64(toSQLIndex(isIndex)), histID,
+			func(chunkPartIDs []int64, fmByPart map[int64]*statistics.FMSketch) error {
+				for _, partitionID := range chunkPartIDs {
+					fmsketch := fmByPart[partitionID]
+					notNull[partitionID] = fmsketch.NotNullRows()
+					sampled = sampled || fmsketch.Sampled()
+					select {
+					case a.fmsketch <- mergeItem[*statistics.FMSketch]{
+						fmsketch, i,
+					}:
+					case <-a.cpuWorkerExitChan:
+						statslogutil.StatsLogger().Warn("ioWorker detects CPUWorker has exited")
+						return errCPUWorkerExited
+					}
+				}
 				return nil
-			}
+			})
+		if stderrors.Is(err, errCPUWorkerExited) {
+			return nil
+		}
+		if err != nil {
+			return err
 		}
 		if sampled {
 			for partitionID, rows := range notNull {
-				a.sketchNotNull[partitionItemID{histID: a.histIDs[i], partitionID: partitionID}] = rows
+				a.sketchNotNull[partitionItemID{histID: histID, partitionID: partitionID}] = rows
 			}
 		}
 	}
@@ -430,36 +454,56 @@ func (a *globalStatsMerger) loadHistogramAndTopN(sctx sessionctx.Context, tableI
 		zap.Int("histIDs", a.globalStats.Num),
 		zap.Int("partitions", len(a.partitionIDs)),
 		zap.String("reads", "mysql.stats_histograms, mysql.stats_buckets, mysql.stats_top_n"))
+	activePartIDs := make([]int64, 0, len(a.partitionIDs))
+	sqlIsIndex := toSQLIndex(isIndex)
 	for i := range a.globalStats.Num {
-		hists := make([]*statistics.Histogram, 0, a.partitionNum)
-		topn := make([]*statistics.TopN, 0, a.partitionNum)
-		var missedNotNull int64
+		histID := a.histIDs[i]
+		activePartIDs = activePartIDs[:0]
 		for _, partitionID := range a.partitionIDs {
-			_, ok := a.skipPartition[partitionItemID{
-				histID:      a.histIDs[i],
+			if _, ok := a.skipPartition[partitionItemID{
+				histID:      histID,
 				partitionID: partitionID,
-			}]
-			if ok {
+			}]; ok {
 				continue
 			}
-			h, err := storage.LoadHistogram(sctx, partitionID, toSQLIndex(isIndex), a.histIDs[i], tableInfo)
-			if err != nil {
-				return err
-			}
-			t, err := storage.TopNFromStorage(sctx, partitionID, toSQLIndex(isIndex), a.histIDs[i])
-			if err != nil {
-				return err
-			}
-			hists = append(hists, h)
-			topn = append(topn, t)
-			if topNHistNotNull(h, t) == 0 {
-				missedNotNull += a.sketchNotNull[partitionItemID{histID: a.histIDs[i], partitionID: partitionID}]
-			}
+			activePartIDs = append(activePartIDs, partitionID)
 		}
 		// This only happens when there are no records for the histogram and TopN in the system tables.
 		// It may be due to the DDL event not having been processed yet (resulting in no histogram), and the table being empty (resulting in no TopNs).
-		if len(hists) == 0 && len(topn) == 0 {
+		if len(activePartIDs) == 0 {
 			continue
+		}
+		select {
+		case <-a.cpuWorkerExitChan:
+			statslogutil.StatsLogger().Warn("ioWorker detects CPUWorker has exited")
+			return nil
+		default:
+		}
+		histsByPart, err := storage.LoadHistogramsBatch(sctx, activePartIDs, sqlIsIndex, histID, tableInfo)
+		if err != nil {
+			return err
+		}
+		select {
+		case <-a.cpuWorkerExitChan:
+			statslogutil.StatsLogger().Warn("ioWorker detects CPUWorker has exited")
+			return nil
+		default:
+		}
+		topNByPart, err := storage.TopNBatchFromStorage(sctx, activePartIDs, sqlIsIndex, histID)
+		if err != nil {
+			return err
+		}
+		hists := make([]*statistics.Histogram, 0, len(activePartIDs))
+		topn := make([]*statistics.TopN, 0, len(activePartIDs))
+		var missedNotNull int64
+		for _, partitionID := range activePartIDs {
+			h := histsByPart[partitionID]
+			t := topNByPart[partitionID]
+			hists = append(hists, h)
+			topn = append(topn, t)
+			if topNHistNotNull(h, t) == 0 {
+				missedNotNull += a.sketchNotNull[partitionItemID{histID: histID, partitionID: partitionID}]
+			}
 		}
 		wrapper := newStatsWrapper(hists, topn)
 		wrapper.missedNotNull = missedNotNull
@@ -545,12 +589,4 @@ func (a *globalStatsMerger) dealHistogramAndTopN(stmtCtx *stmtctx.StatementConte
 			return nil
 		}
 	}
-}
-
-func skipPartition(sctx sessionctx.Context, partitionID int64, isIndex bool) error {
-	return storage.CheckSkipPartition(sctx, partitionID, toSQLIndex(isIndex))
-}
-
-func skipColumnPartition(sctx sessionctx.Context, partitionID int64, isIndex bool, histsID int64) error {
-	return storage.CheckSkipColumnPartiion(sctx, partitionID, toSQLIndex(isIndex), histsID)
 }
