@@ -11342,3 +11342,27 @@ fn single_scan_under_join_like_go() {
         assert_eq!(row_text(session.run(sql)), result, "{sql}");
     }
 }
+
+/// Go 86e528b330b (`rule_constant_propagation.result`): an inner join
+/// propagates `col IN (constants)` to the other child; an IN on the inner
+/// child of an outer join does not reach the outer one.
+#[test]
+fn in_list_predicates_propagate_like_go() {
+    let mut session = Session::new();
+    for sql in [
+        "create table t (id int, name varchar(10))",
+        "create table s (id int, name varchar(10))",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let plan = |session: &mut Session, sql: &str| {
+        row_text(session.run(&format!("explain format='plan_tree' {sql}")))
+            .into_iter()
+            .map(|row| row.join("\t"))
+            .collect::<Vec<_>>()
+    };
+    let inner = plan(&mut session, "select * from t, (select * from s where s.id in (1, 2)) tmp where t.id=tmp.id");
+    assert!(inner.iter().any(|line| line.contains("in(test.t.id, 1, 2), not(isnull(test.t.id))")), "{inner:#?}");
+    let outer = plan(&mut session, "select * from t left join (select * from s where s.id in (1, 2)) tmp on t.id=tmp.id");
+    assert!(!outer.iter().any(|line| line.contains("in(test.t.id")), "{outer:#?}");
+}
