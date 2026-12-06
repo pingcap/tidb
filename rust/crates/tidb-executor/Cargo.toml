@@ -231,6 +231,7 @@ tidb-mviewutil = { path = "../tidb-mviewutil" }
 tidb-planner-util = { path = "../tidb-planner-util" }
 tidb-telemetry = { path = "../tidb-telemetry" }
 tidb-metrics = { path = "../tidb-metrics" }
+tidb-resourcegroup-ruv2 = { path = "../tidb-resourcegroup-ruv2" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-resolve = { path = "../tidb-resolve" }
 tidb-stats = { path = "../tidb-stats" }

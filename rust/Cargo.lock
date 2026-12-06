@@ -7043,6 +7043,7 @@ dependencies = [
  "tidb-redact",
  "tidb-replayer",
  "tidb-resolve",
+ "tidb-resourcegroup-ruv2",
  "tidb-resourcegrouptag",
  "tidb-rowcodec",
  "tidb-selection",

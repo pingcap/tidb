@@ -43,6 +43,7 @@ pub mod stats;
 pub mod stmtsummary;
 pub mod telemetry;
 pub mod topsql;
+pub mod ru_v2;
 
 /// client_golang's `MetricVec.DeletePartialMatch(labels)`: removes every
 /// series of the vector whose labels include all of `labels`, and returns

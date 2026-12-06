@@ -59,6 +59,14 @@ impl RuntimeStats for RuntimeStatsWithSnapshot {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    /// Go's promoted `SnapshotRuntimeStats.GetPointResponseStats`, which
+    /// handles a nil embedded snapshot.
+    fn point_response_stats(&self) -> Option<tikv_client::PointResponseStats> {
+        Some(self.snapshot.as_ref().map_or_else(tikv_client::PointResponseStats::default, |snapshot| {
+            snapshot.point_response_stats()
+        }))
+    }
 }
 
 /// Go `join.joinRuntimeStats` as an apply's `Close` registers it: its

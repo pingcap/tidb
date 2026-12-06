@@ -127,6 +127,13 @@ pub trait RuntimeStats: Any + Send {
     fn tp(&self) -> i32;
     /// The Go type switch's `rs.(*ConcreteType)` seam.
     fn as_any(&self) -> &dyn Any;
+
+    /// Go's `GetPointResponseStats() util.PointResponseStats` interface
+    /// (statement RU's `statementRUPointResponseStatsProvider`): `None` for
+    /// stats that do not provide it.
+    fn point_response_stats(&self) -> Option<tikv_client::PointResponseStats> {
+        None
+    }
 }
 
 /// Go `RURuntimeStats`'s `RuntimeStats` methods.

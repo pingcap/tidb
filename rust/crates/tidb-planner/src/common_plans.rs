@@ -479,3 +479,44 @@ pub fn is_point_get_with_pk_or_unique_key_by_auto_commit(auto_commit_txn: bool, 
         _ => false,
     }
 }
+
+/// Go `ExplainRUOperatorResult`: the finalized RU projection for one
+/// flat-plan occurrence, aligned with the forest the statement-RU calculator
+/// walked (Go keeps the `*FlatOperator`; here the result sits at the
+/// operator's index in its tree).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExplainRuOperatorResult {
+    /// Go `SelfRU`.
+    pub self_ru: f64,
+    /// Go `CumRU`.
+    pub cum_ru: f64,
+}
+
+/// Go `ExplainRUResult`: the occurrence-preserving RU EXPLAIN result the
+/// statement-RU calculator produces. `total_ru` is the whole-statement
+/// denominator, not reconstructed from the operators' cumulative values.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExplainRuResult {
+    /// Go `TotalRU`.
+    pub total_ru: f64,
+    /// Go `Main`.
+    pub main: Vec<ExplainRuOperatorResult>,
+    /// Go `CTEs`.
+    pub ctes: Vec<Vec<ExplainRuOperatorResult>>,
+    /// Go `ScalarSubQueries`.
+    pub scalar_sub_queries: Vec<Vec<ExplainRuOperatorResult>>,
+}
+
+impl ExplainRuResult {
+    /// Go `NewExplainRUResult`: an occurrence-aligned result for `flat`.
+    #[must_use]
+    pub fn new(flat: &crate::flat_plan::FlatPhysicalPlan<'_>) -> Self {
+        let new_tree = |tree: &crate::flat_plan::FlatPlanTree<'_>| vec![ExplainRuOperatorResult::default(); tree.len()];
+        Self {
+            total_ru: 0.0,
+            main: new_tree(&flat.main),
+            ctes: flat.ctes.iter().map(new_tree).collect(),
+            scalar_sub_queries: flat.scalar_sub_queries.iter().map(new_tree).collect(),
+        }
+    }
+}
