@@ -79,7 +79,6 @@ check-file-perm:
 check-agent-docs:
 	@echo "check agent docs & architecture invariants"
 	./tools/check/check-agent-docs.sh
-	$(GO) test -count=1 ./tools/check/archtest
 
 .PHONY: gogenerate
 gogenerate:

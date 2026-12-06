@@ -177,3 +177,124 @@ func TestExecutorImportBoundaries(t *testing.T) {
 			strings.HasPrefix(p, "github.com/pingcap/tidb/pkg/planner/core/")
 	})
 }
+
+// TestAgentDocsHygiene mechanically verifies all agent-facing markdown docs:
+//   - repo-relative path references exist,
+//   - referenced `make <target>` targets exist in Makefile,
+//   - normative keywords (MUST/SHOULD/MAY/MUST NOT) are not wrapped in backticks,
+//   - symlinks under .claude/skills (if present) are not broken.
+func TestAgentDocsHygiene(t *testing.T) {
+	root := repoRoot(t)
+
+	var docFiles []string
+	seen := make(map[string]struct{})
+	addDoc := func(rel string) {
+		rel = filepath.Clean(rel)
+		if _, ok := seen[rel]; !ok {
+			seen[rel] = struct{}{}
+			docFiles = append(docFiles, rel)
+		}
+	}
+
+	for _, name := range []string{"AGENTS.md", "CLAUDE.md", "PLANS.md"} {
+		if info, err := os.Stat(filepath.Join(root, name)); err == nil && !info.IsDir() {
+			addDoc(name)
+		}
+	}
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			base := d.Name()
+			if base == ".git" || base == "vendor" || base == "node_modules" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		name := d.Name()
+		if name == "AGENTS.md" || name == "SKILL.md" ||
+			(strings.HasPrefix(relSlash, "docs/agents/") && strings.HasSuffix(name, ".md")) ||
+			(strings.HasPrefix(relSlash, ".agents/skills/") && strings.HasSuffix(name, ".md")) {
+			addDoc(relSlash)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	sort.Strings(docFiles)
+
+	// Verify .claude/skills symlinks if directory exists.
+	claudeSkills := filepath.Join(root, ".claude", "skills")
+	if entries, err := os.ReadDir(claudeSkills); err == nil {
+		for _, entry := range entries {
+			p := filepath.Join(claudeSkills, entry.Name())
+			_, statErr := os.Stat(p)
+			require.NoError(t, statErr, "broken symlink in .claude/skills: %s", entry.Name())
+		}
+	}
+
+	// Collect valid Makefile targets.
+	makeTargets := make(map[string]struct{})
+	if mkBytes, err := os.ReadFile(filepath.Join(root, "Makefile")); err == nil {
+		targetRe := regexp.MustCompile(`^([A-Za-z0-9_.-]+)\s*:`)
+		for _, line := range strings.Split(string(mkBytes), "\n") {
+			if m := targetRe.FindStringSubmatch(line); len(m) == 2 {
+				makeTargets[m[1]] = struct{}{}
+			}
+		}
+	}
+
+	normativeRe := regexp.MustCompile("`(MUST(?: NOT)?|SHOULD|MAY)`")
+	pathRe := regexp.MustCompile("`((?:\\.agents|\\.claude|\\.github|docs|pkg|tools|tests|br|dumpling|lightning|cmd)/[A-Za-z0-9_./-]+)`")
+	makeBtRe := regexp.MustCompile("`make\\s+([a-zA-Z0-9_-]+)(?:\\s[^`]*)?`")
+	makeCmdRe := regexp.MustCompile(`^\s*make\s+([a-zA-Z0-9_-]+)\b`)
+
+	for _, rel := range docFiles {
+		data, err := os.ReadFile(filepath.Join(root, rel))
+		require.NoError(t, err)
+		inFence := false
+		for idx, line := range strings.Split(string(data), "\n") {
+			lineno := idx + 1
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "```") {
+				inFence = !inFence
+				continue
+			}
+			if !inFence {
+				require.False(t, normativeRe.MatchString(line), "%s:%d: normative keyword wrapped in backticks", rel, lineno)
+			}
+			for _, m := range pathRe.FindAllStringSubmatch(line, -1) {
+				ref := strings.TrimRight(m[1], "/")
+				if strings.ContainsAny(ref, "*<>{}$") || strings.Contains(ref, "...") {
+					continue
+				}
+				if strings.HasPrefix(ref, "tools/bin/") || strings.HasPrefix(ref, "pkg/example/") {
+					continue
+				}
+				_, statErr := os.Stat(filepath.Join(root, ref))
+				require.NoError(t, statErr, "%s:%d: missing path reference %q", rel, lineno, ref)
+			}
+			var targets []string
+			for _, m := range makeBtRe.FindAllStringSubmatch(line, -1) {
+				targets = append(targets, m[1])
+			}
+			if inFence {
+				if m := makeCmdRe.FindStringSubmatch(line); len(m) == 2 {
+					targets = append(targets, m[1])
+				}
+			}
+			for _, target := range targets {
+				if strings.HasPrefix(target, "<") || len(makeTargets) == 0 {
+					continue
+				}
+				_, ok := makeTargets[target]
+				require.True(t, ok, "%s:%d: unknown Makefile target 'make %s'", rel, lineno, target)
+			}
+		}
+	}
+}
