@@ -362,6 +362,11 @@ func fractionOfBasePoints(
 ) float64 {
 	exprCtx := ctx.GetExprCtx()
 	evalCtx := exprCtx.GetEvalCtx()
+	// Warnings raised here are dropped, as in selectivityOverBaseColumn,
+	// including those of converting a point to base's type.
+	warnHandler := ctx.GetSessionVars().StmtCtx.WarnHandler
+	warnCount := warnHandler.WarningCount()
+	defer warnHandler.TruncateWarnings(warnCount)
 	points := chunk.NewChunkWithCapacity([]*types.FieldType{base.RetType}, len(baseConds))
 	for _, cond := range baseConds {
 		f := cond.(*expression.ScalarFunction)
@@ -401,9 +406,6 @@ func fractionOfBasePoints(
 	if err != nil {
 		return -1
 	}
-	warnHandler := ctx.GetSessionVars().StmtCtx.WarnHandler
-	warnCount := warnHandler.WarningCount()
-	defer warnHandler.TruncateWarnings(warnCount)
 	vecEnabled := ctx.GetSessionVars().EnableVectorizedExpression
 	isPoint, err := expression.VectorizedFilter(evalCtx, vecEnabled, []expression.Expression{pointFilter}, chunk.NewIterator4Chunk(points), nil)
 	if err != nil {
@@ -417,7 +419,9 @@ func fractionOfBasePoints(
 	// the point conditions: a call estimates at least one row, so estimating
 	// each point on its own would count a row for every point that doesn't
 	// occur.
-	// A value in several point conditions is a single point.
+	// A value in several point conditions is a single point, and so are the
+	// strings that base's collation doesn't tell apart, such as 'A' and 'A '
+	// with a PAD SPACE collation.
 	collator := collate.GetCollator(base.RetType.GetCollate())
 	pointRanges := make([]*ranger.Range, 0, points.NumRows())
 	matchedRanges := make([]*ranger.Range, 0, points.NumRows())
@@ -430,6 +434,9 @@ func fractionOfBasePoints(
 		key, err := value.ToString()
 		if err != nil {
 			return -1
+		}
+		if base.RetType.EvalType() == types.ETString && !value.IsNull() {
+			key = string(collator.Key(key))
 		}
 		key = string(rune(value.Kind())) + key
 		if _, dup := seen[key]; dup {
