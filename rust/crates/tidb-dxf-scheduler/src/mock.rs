@@ -416,7 +416,7 @@ impl crate::Extension for MockExtension {
         _: &tidb_gocontext::Context,
         _: &dyn tidb_dxf_storage::TaskHandle,
         _: &mut Task,
-        _: &[String],
+        _: usize,
         _: Step,
     ) -> std::result::Result<Vec<Vec<u8>>, crate::Error> {
         if self.test_defaults && !self.has_answer("OnNextSubtasksBatch") {
@@ -576,10 +576,10 @@ impl crate::Extension for MockScheduler {
         ctx: &tidb_gocontext::Context,
         h: &dyn tidb_dxf_storage::TaskHandle,
         task: &mut Task,
-        exec_ids: &[String],
+        node_cnt: usize,
         next_step: Step,
     ) -> std::result::Result<Vec<Vec<u8>>, crate::Error> {
-        self.ext.on_next_subtasks_batch(ctx, h, task, exec_ids, next_step)
+        self.ext.on_next_subtasks_batch(ctx, h, task, node_cnt, next_step)
     }
     fn on_done(&self, ctx: &tidb_gocontext::Context, h: &dyn tidb_dxf_storage::TaskHandle, task: &mut Task) -> std::result::Result<(), crate::Error> {
         self.ext.on_done(ctx, h, task)

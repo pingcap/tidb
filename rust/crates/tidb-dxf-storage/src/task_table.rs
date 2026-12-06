@@ -657,9 +657,20 @@ impl TaskManager {
         next_step: Step,
         subtasks: &[Subtask],
     ) -> Result<()> {
+        self.insert_remaining_subtasks_in_batch(ctx, task.base.id, next_step, subtasks)?;
+        self.reconcile_and_switch_task_step(ctx, task, next_state, next_step, subtasks)
+    }
+
+    /// Go `insertRemainingSubtasksInBatch` (e04f0af14ed).
+    fn insert_remaining_subtasks_in_batch(
+        &self, ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        next_step: Step,
+        subtasks: &[Subtask],
+    ) -> Result<()> {
         self.with_new_session(&mut |se| {
             // some subtasks may be inserted by other schedulers, we can skip them.
-            let args = [Arg::Str(task_id_to_key(task.base.id)), Arg::Int(next_step.0)];
+            let args = [Arg::Str(task_id_to_key(task_id)), Arg::Int(next_step.0)];
             let rs = exec_sql(ctx,
                 se,
                 "
@@ -677,8 +688,107 @@ impl TaskManager {
             for batch in Self::split_subtasks(&subtasks[existing_task_cnt..]) {
                 Self::insert_subtasks(ctx, se, batch)?;
             }
-            Self::update_task_state_step(ctx, se, task, next_state, next_step)
+            Ok(())
         })
+    }
+
+    /// Go `reconcileAndSwitchTaskStep` (e04f0af14ed).
+    fn reconcile_and_switch_task_step(
+        &self, ctx: &tidb_gocontext::Context,
+        task: &Task,
+        next_state: &TaskState,
+        next_step: Step,
+        subtasks: &[Subtask],
+    ) -> Result<()> {
+        // Serialize finalization on the task row and bound per-transaction rewrite
+        // size so large subtask metadata cannot hit TxnTotalSizeLimit during recovery.
+        let max_size = ((((tidb_kv::txn_total_size_limit() as f64) * 0.8) as u64).min(max_subtask_batch_size() as u64) as usize).max(1);
+        loop {
+            let mut done = false;
+            self.with_new_txn(ctx, &mut |se| {
+                #[cfg(feature = "failpoints")]
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/storage/beforeLockTaskForSwitchStep", &mut ());
+                // 1. Lock the task row to serialize concurrent schedulers.
+                let args = [Arg::Int(task.base.id), Arg::Str(task.base.state.to_string()), Arg::Int(task.base.step.0)];
+                let rs = exec_sql(ctx,
+                    se,
+                    "
+				select 1 from mysql.tidb_global_task
+				where id = %? and state = %? and step = %? for update",
+                    &sql_args(&args),
+                )?;
+                if rs.is_empty() {
+                    done = true;
+                    return Ok(());
+                }
+                #[cfg(feature = "failpoints")]
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/storage/beforeReconcilePendingSubtasks", &mut ());
+
+                // 2. Find pending subtasks whose persisted exec_id differs from the plan.
+                let mismatched = Self::find_mismatched_pending_subtasks(ctx, se, task.base.id, next_step, subtasks)?;
+
+                // 3. Reconcile at most one size-bounded batch in this txn.
+                let (batch, batch_size) = take_subtask_batch(&mismatched, max_size);
+                for st in batch {
+                    let args = [
+                        Arg::Str(st.base.exec_id.clone()),
+                        Arg::Str(task_id_to_key(task.base.id)),
+                        Arg::Int(next_step.0),
+                        Arg::Int(st.base.ordinal as i64),
+                        Arg::Str(SUBTASK_STATE_PENDING.to_string()),
+                    ];
+                    exec_sql(ctx,
+                        se,
+                        "
+					update mysql.tidb_background_subtask
+					set exec_id = %?
+					where task_key = %? and step = %? and ordinal = %? and state = %?",
+                        &sql_args(&args),
+                    )?;
+                }
+
+                // 4. Advance the step only when all mismatches are resolved and fit in this txn.
+                if batch.len() == mismatched.len() && (batch.is_empty() || batch_size + task.meta.len() <= max_size) {
+                    Self::update_task_state_step(ctx, se, task, next_state, next_step)?;
+                    done = true;
+                }
+                Ok(())
+            })?;
+            if done {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Go `findMismatchedPendingSubtasks` (e04f0af14ed).
+    fn find_mismatched_pending_subtasks<'a>(
+        ctx: &tidb_gocontext::Context,
+        se: &dyn SessionContext,
+        task_id: i64,
+        step: Step,
+        subtasks: &'a [Subtask],
+    ) -> Result<Vec<&'a Subtask>> {
+        let args = [Arg::Str(task_id_to_key(task_id)), Arg::Int(step.0), Arg::Str(SUBTASK_STATE_PENDING.to_string())];
+        let rs = exec_sql(ctx,
+            se,
+            "
+		select ordinal, exec_id from mysql.tidb_background_subtask
+		where task_key = %? and step = %? and state = %? for update",
+            &sql_args(&args),
+        )?;
+        let mut mismatched = Vec::with_capacity(rs.len());
+        for row in &rs {
+            let ordinal = get_int64(row, 0);
+            if ordinal < 1
+                || ordinal > subtasks.len() as i64
+                || subtasks[(ordinal - 1) as usize].base.ordinal as i64 != ordinal
+                || get_string(row, 1) == subtasks[(ordinal - 1) as usize].base.exec_id
+            {
+                continue;
+            }
+            mismatched.push(&subtasks[(ordinal - 1) as usize]);
+        }
+        Ok(mismatched)
     }
 
     /// Go `splitSubtasks`: batches whose metas fit the smaller of the
@@ -845,6 +955,19 @@ pub static TEST_CHANNEL: std::sync::LazyLock<(crossbeam_channel::Sender<()>, cro
     std::sync::LazyLock::new(|| crossbeam_channel::bounded(0));
 
 /// Go's package variable `maxSubtaskBatchSize`, which tests lower.
+/// Go `takeSubtaskBatch` (e04f0af14ed): the leading subtasks whose metas
+/// fit `max_size` (at least one), and their size.
+fn take_subtask_batch<'a, 'b>(subtasks: &'b [&'a Subtask], max_size: usize) -> (&'b [&'a Subtask], usize) {
+    let mut batch_size = 0;
+    for (i, st) in subtasks.iter().enumerate() {
+        if i > 0 && batch_size + st.meta.len() > max_size {
+            return (&subtasks[..i], batch_size);
+        }
+        batch_size += st.meta.len();
+    }
+    (subtasks, batch_size)
+}
+
 static MAX_SUBTASK_BATCH_SIZE_VAR: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(MAX_SUBTASK_BATCH_SIZE);
 

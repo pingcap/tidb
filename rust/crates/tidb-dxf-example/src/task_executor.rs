@@ -69,6 +69,9 @@ impl TaskExecutor for TaskExecutorImpl {
     fn cancel(&self) {
         TaskExecutor::cancel(&self.base);
     }
+    fn drain(&self) {
+        TaskExecutor::drain(&self.base);
+    }
     fn close(&self) {
         TaskExecutor::close(&self.base);
     }

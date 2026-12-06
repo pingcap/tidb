@@ -1403,7 +1403,7 @@ fn test_max_runtime_slots() {
         }
         scheduler_ext.expect("OnNextSubtasksBatch", Times::N(1), |input| {
             let (task, _, next_step) =
-                input.downcast_ref::<(std::sync::Mutex<Task>, Vec<String>, Step)>().expect("(task, exec IDs, step)");
+                input.downcast_ref::<(std::sync::Mutex<Task>, usize, Step)>().expect("(task, node count, step)");
             let task = task.lock().unwrap();
             assert_eq!(*next_step, STEP_ONE);
             assert_eq!(task.base.step, STEP_PREPARED);
@@ -1470,7 +1470,7 @@ fn test_max_runtime_slots() {
         // OnPrepare: Times(0), so a call is unexpected.
         scheduler_ext.expect("OnNextSubtasksBatch", Times::N(1), |input| {
             let (task, _, next_step) =
-                input.downcast_ref::<(std::sync::Mutex<Task>, Vec<String>, Step)>().expect("(task, exec IDs, step)");
+                input.downcast_ref::<(std::sync::Mutex<Task>, usize, Step)>().expect("(task, node count, step)");
             let task = task.lock().unwrap();
             assert_eq!(*next_step, STEP_ONE);
             assert_eq!(task.base.step, STEP_INIT);
@@ -1541,7 +1541,7 @@ fn new_resource_ctrl_case_context(
     });
     scheduler_ext.expect("OnNextSubtasksBatch", Times::Any, move |input| {
         let (task, _, next_step) =
-            input.downcast_ref::<(std::sync::Mutex<Task>, Vec<String>, Step)>().expect("(task, exec IDs, step)");
+            input.downcast_ref::<(std::sync::Mutex<Task>, usize, Step)>().expect("(task, node count, step)");
         let task_id = task.lock().unwrap().base.id;
         let cnt = subtask_cnt_map.get(&task_id).and_then(|steps| steps.get(next_step)).copied().unwrap_or(0);
         Ok::<Vec<Vec<u8>>, tidb_dxf_scheduler::Error>((0..cnt).map(|i| format!("subtask-{i}").into_bytes()).collect())

@@ -50,6 +50,7 @@ struct BalanceTestCase {
     subtasks: Vec<SubtaskBase>,
     eligible_nodes: Vec<String>,
     max_node_count: isize,
+    non_preemptible: bool,
     init_used_slots: HashMap<String, isize>,
     expected_subtasks: Vec<SubtaskBase>,
     expected_used_slots: HashMap<String, isize>,
@@ -158,6 +159,157 @@ fn test_balance_one_task() {
 				st(2, "tidb2", &SUBTASK_STATE_PENDING),
 			],
 			expected_used_slots: slots(&[("tidb1", 8), ("tidb2", 16)]),
+			..BalanceTestCase::default()
+		},
+		// for a non-preemptible task, running subtasks stay on eligible live tidb1
+		// (lacking slots), while its pending subtask, dead tidb3's running subtask,
+		// and ineligible tidb4's subtasks (e.g. after a background node joins) move to tidb2.
+		BalanceTestCase {
+			subtasks: vec![
+				st(1, "tidb1", &SUBTASK_STATE_RUNNING),
+				st(2, "tidb1", &SUBTASK_STATE_PENDING),
+				st(3, "tidb3", &SUBTASK_STATE_RUNNING),
+				st(4, "tidb4", &SUBTASK_STATE_RUNNING),
+				st(5, "tidb4", &SUBTASK_STATE_PENDING),
+			],
+			eligible_nodes: strs(&["tidb1", "tidb2"]),
+			non_preemptible: true,
+			init_used_slots: slots(&[("tidb1", 8), ("tidb2", 0), ("tidb4", 0)]),
+			expected_subtasks: vec![
+				st(1, "tidb1", &SUBTASK_STATE_RUNNING),
+				st(2, "tidb2", &SUBTASK_STATE_PENDING),
+				st(3, "tidb2", &SUBTASK_STATE_RUNNING),
+				st(4, "tidb2", &SUBTASK_STATE_RUNNING),
+				st(5, "tidb2", &SUBTASK_STATE_PENDING),
+			],
+			expected_used_slots: slots(&[("tidb1", 24), ("tidb2", 16), ("tidb4", 0)]),
+			..BalanceTestCase::default()
+		},
+		// retained running subtasks on eligible nodes lacking slots are excluded from
+		// averageSubtaskCnt, so the 3 remaining pending subtasks balance 2:1 across tidb2 and tidb5.
+		BalanceTestCase {
+			subtasks: vec![
+				st(1, "tidb1", &SUBTASK_STATE_RUNNING),
+				st(2, "tidb4", &SUBTASK_STATE_RUNNING),
+				st(3, "tidb2", &SUBTASK_STATE_PENDING),
+				st(4, "tidb2", &SUBTASK_STATE_PENDING),
+				st(5, "tidb2", &SUBTASK_STATE_PENDING),
+			],
+			eligible_nodes: strs(&["tidb1", "tidb4", "tidb2", "tidb5"]),
+			non_preemptible: true,
+			init_used_slots: slots(&[("tidb1", 8), ("tidb2", 0), ("tidb4", 8), ("tidb5", 0)]),
+			expected_subtasks: vec![
+				st(1, "tidb1", &SUBTASK_STATE_RUNNING),
+				st(2, "tidb4", &SUBTASK_STATE_RUNNING),
+				st(3, "tidb2", &SUBTASK_STATE_PENDING),
+				st(4, "tidb2", &SUBTASK_STATE_PENDING),
+				st(5, "tidb5", &SUBTASK_STATE_PENDING),
+			],
+			expected_used_slots: slots(&[("tidb1", 24), ("tidb2", 16), ("tidb4", 24), ("tidb5", 16)]),
+			..BalanceTestCase::default()
+		},
+		// After maxNodeCount is capped at 2, eligible tidb1 (lacking slots) and tidb2
+		// both run protected subtasks, so only tidb2 can accept pending subtasks from tidb3.
+		BalanceTestCase {
+			subtasks: vec![
+				st(1, "tidb1", &SUBTASK_STATE_RUNNING),
+				st(2, "tidb2", &SUBTASK_STATE_RUNNING),
+				st(3, "tidb3", &SUBTASK_STATE_PENDING),
+				st(4, "tidb3", &SUBTASK_STATE_PENDING),
+			],
+			eligible_nodes: strs(&["tidb1", "tidb3", "tidb2"]),
+			max_node_count: 2,
+			non_preemptible: true,
+			init_used_slots: slots(&[("tidb1", 8), ("tidb2", 0), ("tidb3", 0)]),
+			expected_subtasks: vec![
+				st(1, "tidb1", &SUBTASK_STATE_RUNNING),
+				st(2, "tidb2", &SUBTASK_STATE_RUNNING),
+				st(3, "tidb2", &SUBTASK_STATE_PENDING),
+				st(4, "tidb2", &SUBTASK_STATE_PENDING),
+			],
+			expected_used_slots: slots(&[("tidb1", 24), ("tidb2", 16), ("tidb3", 0)]),
+			..BalanceTestCase::default()
+		},
+		// When maxNodeCount shrinks from 3 to 1 while 3 eligible nodes run protected subtasks,
+		// limit stays 1 (tidb1): running subtasks on tidb2/tidb3 stay, while their pending
+		// subtasks consolidate onto tidb1.
+		BalanceTestCase {
+			subtasks: vec![
+				st(1, "tidb1", &SUBTASK_STATE_RUNNING),
+				st(2, "tidb1", &SUBTASK_STATE_PENDING),
+				st(3, "tidb2", &SUBTASK_STATE_RUNNING),
+				st(4, "tidb2", &SUBTASK_STATE_PENDING),
+				st(5, "tidb3", &SUBTASK_STATE_RUNNING),
+				st(6, "tidb3", &SUBTASK_STATE_PENDING),
+			],
+			eligible_nodes: strs(&["tidb1", "tidb2", "tidb3"]),
+			max_node_count: 1,
+			non_preemptible: true,
+			init_used_slots: slots(&[("tidb1", 0), ("tidb2", 0), ("tidb3", 0)]),
+			expected_subtasks: vec![
+				st(1, "tidb1", &SUBTASK_STATE_RUNNING),
+				st(2, "tidb1", &SUBTASK_STATE_PENDING),
+				st(3, "tidb2", &SUBTASK_STATE_RUNNING),
+				st(4, "tidb1", &SUBTASK_STATE_PENDING),
+				st(5, "tidb3", &SUBTASK_STATE_RUNNING),
+				st(6, "tidb1", &SUBTASK_STATE_PENDING),
+			],
+			expected_used_slots: slots(&[("tidb1", 16), ("tidb2", 16), ("tidb3", 16)]),
+			..BalanceTestCase::default()
+		},
+		// Scale out for a non-preemptible task with maxNodeCount=2 across 3 eligible nodes:
+		// tidb1 is inside eligibleNodes (runningOutside=0), so limit stays 2 (tidb1 + tidb2).
+		BalanceTestCase {
+			subtasks: vec![
+				st(1, "tidb1", &SUBTASK_STATE_RUNNING),
+				st(2, "tidb1", &SUBTASK_STATE_PENDING),
+				st(3, "tidb1", &SUBTASK_STATE_PENDING),
+				st(4, "tidb1", &SUBTASK_STATE_PENDING),
+			],
+			eligible_nodes: strs(&["tidb1", "tidb2", "tidb3"]),
+			max_node_count: 2,
+			non_preemptible: true,
+			init_used_slots: slots(&[("tidb1", 0), ("tidb2", 0), ("tidb3", 0)]),
+			expected_subtasks: vec![
+				st(1, "tidb1", &SUBTASK_STATE_RUNNING),
+				st(2, "tidb1", &SUBTASK_STATE_PENDING),
+				st(3, "tidb2", &SUBTASK_STATE_PENDING),
+				st(4, "tidb2", &SUBTASK_STATE_PENDING),
+			],
+			expected_used_slots: slots(&[("tidb1", 16), ("tidb2", 16), ("tidb3", 0)]),
+			..BalanceTestCase::default()
+		},
+		// no node has enough slots, skip balance, but still charge the live node running
+		// a protected subtask so lower-ranking tasks are not balanced onto it.
+		BalanceTestCase {
+			subtasks: vec![
+				st(1, "tidb1", &SUBTASK_STATE_RUNNING),
+			],
+			eligible_nodes: strs(&["tidb1", "tidb2"]),
+			non_preemptible: true,
+			init_used_slots: slots(&[("tidb1", 8), ("tidb2", 8)]),
+			expected_subtasks: vec![
+				st(1, "tidb1", &SUBTASK_STATE_RUNNING),
+			],
+			expected_used_slots: slots(&[("tidb1", 24), ("tidb2", 8)]),
+			..BalanceTestCase::default()
+		},
+		// maxNodeCount is exhausted by eligible tidb1 (lacking slots) running a protected
+		// subtask, so leave assignments alone and charge tidb1.
+		BalanceTestCase {
+			subtasks: vec![
+				st(1, "tidb1", &SUBTASK_STATE_RUNNING),
+				st(2, "tidb1", &SUBTASK_STATE_PENDING),
+			],
+			eligible_nodes: strs(&["tidb1", "tidb2"]),
+			max_node_count: 1,
+			non_preemptible: true,
+			init_used_slots: slots(&[("tidb1", 8), ("tidb2", 0)]),
+			expected_subtasks: vec![
+				st(1, "tidb1", &SUBTASK_STATE_RUNNING),
+				st(2, "tidb1", &SUBTASK_STATE_PENDING),
+			],
+			expected_used_slots: slots(&[("tidb1", 24), ("tidb2", 0)]),
 			..BalanceTestCase::default()
 		},
 		// running subtasks are not re-scheduled if the node is eligible, we leave it un-balanced.
@@ -324,6 +476,7 @@ fn test_balance_one_task() {
     for (i, mut c) in test_cases.into_iter().enumerate() {
         let mock_task_mgr = Arc::new(MockTaskManager::default());
         mock_task_mgr.expect::<tidb_dxf_storage::Result<Vec<SubtaskBase>>>("GetActiveSubtasks", Ok(c.subtasks.clone()));
+        *mock_task_mgr.used_slots_any_times.lock().unwrap() = true;
         let needs_update = view(&c.subtasks) != view(&c.expected_subtasks);
         if needs_update {
             mock_task_mgr.expect::<tidb_dxf_storage::Result<()>>("UpdateSubtasksExecIDs", Ok(()));
@@ -332,6 +485,7 @@ fn test_balance_one_task() {
             id: 1,
             required_slots: 16,
             max_node_count: c.max_node_count,
+            extra_params: tidb_dxf::ExtraParams { non_preemptible: c.non_preemptible, ..Default::default() },
             ..TaskBase::default()
         }));
         mock_scheduler.ext.expect::<Result<Vec<String>, Error>>("GetEligibleInstances", Ok(Vec::new()));
@@ -378,6 +532,7 @@ fn test_balance_one_task() {
         "GetActiveSubtasks",
         Ok(vec![st(1, "tidb1", &SUBTASK_STATE_RUNNING), st(2, "tidb1", &SUBTASK_STATE_PENDING)]),
     );
+    mock_task_mgr.expect::<tidb_dxf_storage::Result<HashMap<String, isize>>>("GetUsedSlotsOnNodes", Ok(HashMap::new()));
     mock_task_mgr.expect::<tidb_dxf_storage::Result<()>>("UpdateSubtasksExecIDs", Err(StorageError::Other("mock error2".to_owned())));
     mock_scheduler.ext.expect::<Result<Vec<String>, Error>>("GetEligibleInstances", Ok(Vec::new()));
     let error = b.balance_subtasks(&ctx, &mock_scheduler, strs(&["tidb1", "tidb2"])).unwrap_err();
@@ -499,7 +654,22 @@ fn test_balance_multiple_tasks() {
     }
     mock_task_mgr.assert_satisfied();
 
-    // balance multiple tasks
+    // A failed slot query stops this round without updating assignments.
+    schedulers[0].ext.expect::<Result<Vec<String>, Error>>("GetEligibleInstances", Ok(Vec::new()));
+    mock_task_mgr.expect::<tidb_dxf_storage::Result<Vec<SubtaskBase>>>("GetActiveSubtasks", Ok(task_cases[0].subtasks.clone()));
+    mock_task_mgr.expect::<tidb_dxf_storage::Result<HashMap<String, isize>>>(
+        "GetUsedSlotsOnNodes",
+        Err(StorageError::Other("mock slot query error".to_owned())),
+    );
+    b.balance(&ctx, &manager);
+    mock_task_mgr.assert_satisfied();
+    for sch in &schedulers {
+        sch.ext.assert_satisfied();
+    }
+    assert_eq!(b.curr_used_slots(), slots(&[("tidb1", 0), ("tidb2", 0), ("tidb3", 0)]));
+
+    // The next round reloads slots and balances all tasks.
+    mock_task_mgr.expect::<tidb_dxf_storage::Result<HashMap<String, isize>>>("GetUsedSlotsOnNodes", Ok(HashMap::new()));
     for (i, c) in task_cases.iter().enumerate() {
         schedulers[i].ext.expect::<Result<Vec<String>, Error>>("GetEligibleInstances", Ok(Vec::new()));
         mock_task_mgr.expect::<tidb_dxf_storage::Result<Vec<SubtaskBase>>>("GetActiveSubtasks", Ok(c.subtasks.clone()));
@@ -533,4 +703,154 @@ fn test_balancer_update_used_nodes() {
         &[st(3, "tidb1", &SUBTASK_STATE_RUNNING), st(4, "tidb2", &SUBTASK_STATE_PENDING), st(5, "tidb3", &SUBTASK_STATE_PENDING)],
     );
     assert_eq!(b.curr_used_slots(), slots(&[("tidb1", 28), ("tidb2", 12), ("tidb3", 12)]));
+}
+
+/// Go `TestBalanceAvoidPreemptingRunningSubtasks`'s `balanceTask`.
+struct BalanceTask {
+    required_slots: isize,
+    max_node_count: isize,
+    subtasks: Vec<SubtaskBase>,
+}
+
+/// Go `TestBalanceAvoidPreemptingRunningSubtasks`'s `runBalanceWithTasks`:
+/// balances the tasks once and applies the exec IDs it moved to them.
+fn run_balance_with_tasks(
+    capacity: isize,
+    node_ids: &[&str],
+    actual_used_slots: HashMap<String, isize>,
+    tasks: &mut [BalanceTask],
+) -> Balancer {
+    let ctx = Context::background();
+    let mock_task_mgr = Arc::new(MockTaskManager::default());
+    let manager = crate::Manager::new(
+        &ctx,
+        Arc::clone(&mock_task_mgr) as Arc<dyn TaskManager>,
+        "1",
+        tidb_dxf::NODE_RESOURCE_FOR_TEST.clone(),
+        Arc::new(crate::mock::MockServerInfo::new(&[])),
+    );
+    manager.slot_mgr().update_capacity(capacity);
+    manager
+        .node_mgr()
+        .store_nodes(node_ids.iter().map(|id| ManagedNode { id: (*id).to_owned(), ..ManagedNode::default() }).collect());
+    let b = Balancer::new(Param {
+        task_mgr: Arc::clone(&mock_task_mgr) as Arc<dyn TaskManager>,
+        node_mgr: Arc::clone(manager.node_mgr()),
+        slot_mgr: Arc::clone(manager.slot_mgr()),
+        server_id: String::new(),
+        allocated_slots: false,
+        node_res: None,
+        task_runtime: None,
+    });
+    let mut schedulers = Vec::new();
+    for (i, task) in tasks.iter().enumerate() {
+        let task_id = i as i64 + 1;
+        let sch = Arc::new(MockScheduler::new(task_of(TaskBase {
+            id: task_id,
+            required_slots: task.required_slots,
+            max_node_count: task.max_node_count,
+            ..TaskBase::default()
+        })));
+        sch.ext.expect::<Result<Vec<String>, Error>>("GetEligibleInstances", Ok(Vec::new()));
+        manager.add_scheduler_for_test(task_id, Arc::clone(&sch) as Arc<dyn Scheduler>);
+        mock_task_mgr.expect::<tidb_dxf_storage::Result<Vec<SubtaskBase>>>("GetActiveSubtasks", Ok(task.subtasks.clone()));
+        schedulers.push(sch);
+    }
+    mock_task_mgr.expect::<tidb_dxf_storage::Result<HashMap<String, isize>>>("GetUsedSlotsOnNodes", Ok(actual_used_slots));
+    for _ in 0..tasks.len() {
+        mock_task_mgr.expect::<tidb_dxf_storage::Result<()>>("UpdateSubtasksExecIDs", Ok(()));
+    }
+    b.balance(&ctx, &manager);
+    for sch in &schedulers {
+        sch.ext.assert_satisfied();
+    }
+    for task in tasks.iter_mut() {
+        mock_task_mgr.apply_updated_exec_ids(&mut task.subtasks);
+    }
+    b
+}
+
+/// Go `runBalance`: tasks of 3 slots and max node count 1 on nodes of 3
+/// slots.
+fn run_balance(node_ids: &[&str], actual_used_slots: HashMap<String, isize>, task_subtasks: Vec<Vec<SubtaskBase>>) -> (Balancer, Vec<BalanceTask>) {
+    let mut tasks: Vec<BalanceTask> =
+        task_subtasks.into_iter().map(|subtasks| BalanceTask { required_slots: 3, max_node_count: 1, subtasks }).collect();
+    let b = run_balance_with_tasks(3, node_ids, actual_used_slots, &mut tasks);
+    (b, tasks)
+}
+
+fn exec_ids(tasks: &[BalanceTask]) -> Vec<Vec<String>> {
+    tasks.iter().map(|task| task.subtasks.iter().map(|st| st.exec_id.clone()).collect()).collect()
+}
+
+/// Go `TestBalanceAvoidPreemptingRunningSubtasks` (e04f0af14ed).
+#[test]
+fn test_balance_avoid_preempting_running_subtasks() {
+    let r = &SUBTASK_STATE_RUNNING;
+    let p = &SUBTASK_STATE_PENDING;
+
+    // move to idle node: n1 is full, n2 and n3 are running subtasks of lower
+    // ranking tasks, n4 and n5 are idle.
+    let (b, tasks) = run_balance(
+        &["n1", "n2", "n3", "n4", "n5"],
+        slots(&[("n1", 6), ("n2", 3), ("n3", 3)]),
+        vec![vec![st(1, "n1", r)], vec![st(2, "n1", p)], vec![st(3, "n2", r)], vec![st(4, "n3", r)]],
+    );
+    assert_eq!(exec_ids(&tasks), vec![strs(&["n1"]), strs(&["n4"]), strs(&["n2"]), strs(&["n3"])]);
+    assert_eq!(b.actual_used_slots(), Some(slots(&[("n1", 3), ("n2", 3), ("n3", 3), ("n4", 3)])));
+
+    // retain existing pending subtask
+    let (b, tasks) = run_balance(&["n1", "n2"], slots(&[("n1", 6)]), vec![vec![st(1, "n1", p)], vec![st(2, "n1", r)]]);
+    assert_eq!(exec_ids(&tasks), vec![strs(&["n1"]), strs(&["n2"])]);
+    assert_eq!(b.actual_used_slots(), Some(slots(&[("n1", 3), ("n2", 3)])));
+
+    // preempt lower ranking task if no idle node
+    let (b, tasks) = run_balance(
+        &["n1", "n2"],
+        slots(&[("n1", 6), ("n2", 3)]),
+        vec![vec![st(1, "n1", r)], vec![st(2, "n1", p)], vec![st(3, "n2", r)]],
+    );
+    // no node has enough slots for task 3, it's not balanced.
+    assert_eq!(exec_ids(&tasks), vec![strs(&["n1"]), strs(&["n2"]), strs(&["n2"])]);
+    assert_eq!(b.actual_used_slots(), Some(slots(&[("n1", 3), ("n2", 6)])));
+
+    // partial slots update actualUsedSlots across relocations: capacity 8,
+    // task 1 (8 slots) fills n1, task 4 (4 slots) runs on n2. Task 2 (4
+    // slots) packs onto n2 without preempting task 4, raising
+    // actualUsedSlots[n2] to 8. Task 3 (4 slots) still sees
+    // currUsedSlots[n2]=4, so updated actualUsedSlots[n2]=8 steers task 3
+    // onto idle n3 instead.
+    let mut tasks = vec![
+        BalanceTask { required_slots: 8, max_node_count: 1, subtasks: vec![st(1, "n1", r)] },
+        BalanceTask { required_slots: 4, max_node_count: 1, subtasks: vec![st(2, "n1", p)] },
+        BalanceTask { required_slots: 4, max_node_count: 1, subtasks: vec![st(3, "n1", p)] },
+        BalanceTask { required_slots: 4, max_node_count: 1, subtasks: vec![st(4, "n2", r)] },
+    ];
+    let b = run_balance_with_tasks(8, &["n1", "n2", "n3", "n4"], slots(&[("n1", 16), ("n2", 4)]), &mut tasks);
+    assert_eq!(exec_ids(&tasks), vec![strs(&["n1"]), strs(&["n2"]), strs(&["n3"]), strs(&["n2"])]);
+    assert_eq!(b.actual_used_slots(), Some(slots(&[("n1", 8), ("n2", 8), ("n3", 4)])));
+
+    // clamp stale actualUsedSlots on relocation: a stale snapshot that missed
+    // task 2's newly inserted subtask on n1.
+    let (b, tasks) = run_balance(&["n1", "n2"], HashMap::new(), vec![vec![st(1, "n1", r)], vec![st(2, "n1", p)]]);
+    assert_eq!(exec_ids(&tasks), vec![strs(&["n1"]), strs(&["n2"])]);
+    assert_eq!(b.actual_used_slots(), Some(slots(&[("n1", 0), ("n2", 3)])));
+
+    // unbounded max node count avoids busy node
+    let mut tasks = vec![
+        BalanceTask { required_slots: 3, max_node_count: 0, subtasks: vec![st(1, "n1", r), st(2, "n1", p)] },
+        BalanceTask { required_slots: 3, max_node_count: 1, subtasks: vec![st(3, "n2", r)] },
+    ];
+    let b = run_balance_with_tasks(3, &["n1", "n2", "n3"], slots(&[("n1", 3), ("n2", 3)]), &mut tasks);
+    assert_eq!(exec_ids(&tasks), vec![strs(&["n1", "n3"]), strs(&["n2"])]);
+    assert_eq!(b.actual_used_slots(), Some(slots(&[("n1", 3), ("n2", 3), ("n3", 3)])));
+
+    // max node count 2 keeps existing node and picks idle node
+    let mut tasks = vec![
+        BalanceTask { required_slots: 3, max_node_count: 2, subtasks: vec![st(1, "n1", r), st(2, "n1", p)] },
+        BalanceTask { required_slots: 3, max_node_count: 1, subtasks: vec![st(3, "n2", r)] },
+    ];
+    let b = run_balance_with_tasks(3, &["n1", "n2", "n3", "n4"], slots(&[("n1", 3), ("n2", 3)]), &mut tasks);
+    assert_eq!(exec_ids(&tasks), vec![strs(&["n1", "n3"]), strs(&["n2"])]);
+    assert_eq!(b.actual_used_slots(), Some(slots(&[("n1", 3), ("n2", 3), ("n3", 3)])));
 }

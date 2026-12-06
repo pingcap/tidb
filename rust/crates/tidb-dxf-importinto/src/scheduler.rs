@@ -558,10 +558,10 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
         ctx: &Context,
         h: &dyn TaskHandle,
         task: &mut Task,
-        exec_ids: &[String],
+        node_cnt: usize,
         next_step: Step,
     ) -> Result<Vec<Vec<u8>>, Error> {
-        let node_cnt = if tidb_config_kerneltype::is_next_gen() { task.base.max_node_count } else { exec_ids.len() as isize };
+        let node_cnt = if tidb_config_kerneltype::is_next_gen() { task.base.max_node_count } else { node_cnt as isize };
         let mut meta = TaskMeta::from_json(&task.meta)?;
         if !tidb_config_kerneltype::is_next_gen() && task.base.step == STEP_INIT {
             self.check_import_table_empty(ctx, &meta)?;

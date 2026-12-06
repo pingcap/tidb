@@ -454,6 +454,56 @@ fn test_switch_task_step_in_batch() {
     let error = tm.switch_task_step_in_batch(&tidb_gocontext::Context::background(), &task3, &TASK_STATE_RUNNING, STEP_ONE, &subtasks3[..1]).unwrap_err();
     assert!(error.is(&tidb_dxf_storage::StorageError::UnstableSubtasks));
     assert!(error.to_string().contains("expected 1, got 2"), "{error}");
+
+    // Go master e04f0af14ed: reconcile conflicting pending exec_id from a
+    // concurrent/previous scheduler before making the step runnable, and
+    // ignore stale schedulers after switch.
+    let ctx = tidb_gocontext::Context::background();
+    let (task4, subtasks4) = prepare("key4");
+    let mut conflicting = subtasks4[0].clone();
+    conflicting.base.exec_id = ":4001".to_owned();
+    insert_raw_subtask(&mut tk, &conflicting);
+    tm.switch_task_step_in_batch(&ctx, &task4, &TASK_STATE_RUNNING, STEP_ONE, &subtasks4).unwrap();
+    let task4_after = tm.get_task_by_id(&ctx, task4.base.id).unwrap();
+    check_after_switch_step(start_time, &task4_after, &subtasks4, STEP_ONE);
+
+    // A stale scheduler retrying SwitchTaskStepInBatch with old task state/step
+    // must not overwrite the winning scheduler's subtask assignments.
+    let stale_subtasks: Vec<Subtask> = subtasks4
+        .iter()
+        .map(|st| {
+            let mut cp = st.clone();
+            cp.base.exec_id = ":4001".to_owned();
+            cp
+        })
+        .collect();
+    tm.switch_task_step_in_batch(&ctx, &task4, &TASK_STATE_RUNNING, STEP_ONE, &stale_subtasks).unwrap();
+    check_after_switch_step(start_time, &task4_after, &subtasks4, STEP_ONE);
+
+    // Reconciling large-metadata pending subtasks across transactions must stay
+    // within TxnTotalSizeLimit when all individually valid rows move to a new node.
+    let (task6, _) = prepare("key6");
+    let large_subtasks: Vec<Subtask> = (0..3u8)
+        .map(|i| Subtask::new(STEP_ONE, task6.base.id, TASK_TYPE_EXAMPLE, ":4000", 11, vec![b'a' + i; 70 * 1024], i as isize + 1))
+        .collect();
+    for st in &large_subtasks {
+        let mut on_other = st.clone();
+        on_other.base.exec_id = ":4001".to_owned();
+        insert_raw_subtask(&mut tk, &on_other);
+    }
+    let old_txn_limit = tidb_kv::txn_total_size_limit();
+    tidb_kv::set_txn_total_size_limit(128 * 1024);
+    let result = tm.switch_task_step_in_batch(&ctx, &task6, &TASK_STATE_RUNNING, STEP_ONE, &large_subtasks);
+    tidb_kv::set_txn_total_size_limit(old_txn_limit);
+    result.unwrap();
+    let task6_after = tm.get_task_by_id(&ctx, task6.base.id).unwrap();
+    check_task_state_step(&task6_after, &TASK_STATE_RUNNING, STEP_ONE);
+    let got_large = tm.get_all_subtasks_by_step_and_state(&ctx, task6.base.id, STEP_ONE, &SUBTASK_STATE_PENDING).unwrap();
+    assert_eq!(got_large.len(), large_subtasks.len());
+    for st in &got_large {
+        assert_eq!(st.base.exec_id, ":4000");
+        assert_eq!(st.meta.len(), 70 * 1024);
+    }
 }
 
 /// Go `TestGetTopUnfinishedTasks`.

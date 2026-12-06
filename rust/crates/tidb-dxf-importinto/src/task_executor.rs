@@ -86,6 +86,9 @@ impl TaskExecutor for ImportExecutor {
     fn cancel(&self) {
         self.base.cancel();
     }
+    fn drain(&self) {
+        self.base.drain();
+    }
     fn close(&self) {
         self.base.close();
     }

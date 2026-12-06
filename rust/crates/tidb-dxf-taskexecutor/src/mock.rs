@@ -213,6 +213,9 @@ impl TaskExecutor for MockTaskExecutor {
     fn cancel(&self) {
         self.ctrl.call::<()>(&self.key("Cancel"), &());
     }
+    fn drain(&self) {
+        self.ctrl.call::<()>(&self.key("Drain"), &());
+    }
     fn close(&self) {
         self.ctrl.call::<()>(&self.key("Close"), &());
     }

@@ -1392,3 +1392,96 @@ fn test_inject() {
     assert!(Arc::ptr_eq(&r, &got));
     ctrl.finish();
 }
+
+/// Go `disableCheckBalanceSubtask`.
+fn disable_check_balance_subtask() {
+    set(&CHECK_BALANCE_SUBTASK_INTERVAL, Duration::from_secs(3600));
+}
+
+/// Go `TestTaskExecutorRun`'s Drain cases (9439cca2440).
+#[test]
+fn test_task_executor_run_drain() {
+    // drain finishes current subtask and exits before next pending subtask
+    {
+        let e = new_task_executor_run_env();
+        disable_check_balance_subtask();
+        e.expect_get_task(&e.task1);
+        e.expect_first_subtask(Some(&e.pending_subtask1));
+        e.expect_get_step_executor();
+        e.expect_init();
+        e.expect_start_subtask(e.pending_subtask1.base.id);
+        let task_executor = Arc::clone(&e.task_executor);
+        e.ctrl.expect(format!("step.RunSubtask|{}", e.pending_subtask1.base.id), ONCE, move |ctx| {
+            TaskExecutor::drain(task_executor.as_ref());
+            // Drain must not cancel the running subtask's context.
+            assert!(ctx.downcast_ref::<Context>().expect("the subtask's context").err().is_none());
+            Ok::<(), Error>(())
+        });
+        e.expect_finish_subtask(e.pending_subtask1.base.id);
+        e.ctrl.expect(
+            key::get_subtasks_by_exec_id_and_step_and_states("id", e.task1.base.id, STEP_ONE, &[SUBTASK_STATE_RUNNING]),
+            ONCE,
+            |_| StorageResult::Ok(Vec::<Subtask>::new()),
+        );
+        e.expect_cleanup(Ok(()));
+        // Run returns immediately on the next loop iteration without querying GetTaskByID again.
+        e.run();
+        e.finish();
+    }
+
+    // drain before runSubtask skips starting pending subtask
+    {
+        let e = new_task_executor_run_env();
+        e.expect_get_task(&e.task1);
+        e.expect_first_subtask(Some(&e.pending_subtask1));
+        e.expect_get_step_executor();
+        let task_executor = Arc::clone(&e.task_executor);
+        e.ctrl.expect("step.Init", ONCE, move |_| {
+            TaskExecutor::drain(task_executor.as_ref());
+            Ok::<(), String>(())
+        });
+        e.ctrl.expect(
+            key::get_subtasks_by_exec_id_and_step_and_states("id", e.task1.base.id, STEP_ONE, &[SUBTASK_STATE_RUNNING]),
+            ONCE,
+            |_| StorageResult::Ok(Vec::<Subtask>::new()),
+        );
+        e.expect_cleanup(Ok(()));
+        e.run();
+        e.finish();
+    }
+
+    // drain wakes up idle backoff immediately
+    {
+        let e = new_task_executor_run_env();
+        set(&SUBTASK_CHECK_INTERVAL, Duration::from_secs(10));
+        set(&MAX_SUBTASK_CHECK_INTERVAL, Duration::from_secs(10));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let _backoff = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/beforeRunBackoff",
+            move |_| {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            },
+        );
+        e.ctrl.expect(
+            key::get_subtasks_by_exec_id_and_step_and_states("id", e.task1.base.id, STEP_ONE, &[SUBTASK_STATE_RUNNING]),
+            ONCE,
+            |_| StorageResult::Ok(Vec::<Subtask>::new()),
+        );
+        let task_executor = Arc::clone(&e.task_executor);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let runner = std::thread::spawn(move || {
+            task_executor.run();
+            let _ = done_tx.send(());
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("Run reaches idle backoff");
+        TaskExecutor::drain(e.task_executor.as_ref());
+        done_rx.recv_timeout(Duration::from_secs(5)).expect("Drain wakes up idle backoff");
+        runner.join().unwrap();
+        TaskExecutor::cancel(e.task_executor.as_ref());
+        reduce_check_interval();
+        e.finish();
+    }
+}

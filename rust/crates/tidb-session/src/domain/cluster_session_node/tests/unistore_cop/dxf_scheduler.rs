@@ -84,7 +84,7 @@ fn get_number_example_scheduler_ext(ctrl: &Arc<Controller>) -> Arc<MockScheduler
     });
     mock_scheduler.expect("OnNextSubtasksBatch", Times::Any, |input| {
         let (task, _, _) =
-            input.downcast_ref::<(Mutex<Task>, Vec<String>, Step)>().expect("OnNextSubtasksBatch gets (task, exec IDs, step)");
+            input.downcast_ref::<(Mutex<Task>, usize, Step)>().expect("OnNextSubtasksBatch gets (task, node count, step)");
         let step = task.lock().unwrap().base.step;
         if step == STEP_INIT {
             let metas = vec![vec![b'1']; SUBTASK_CNT];

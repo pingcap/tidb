@@ -98,7 +98,7 @@ impl Extension for SchedulerImpl {
         _: &Context,
         _: &dyn TaskHandle,
         task: &mut Task,
-        _: &[String],
+        _: usize,
         next_step: Step,
     ) -> Result<Vec<Vec<u8>>, Error> {
         if next_step != STEP_ONE && next_step != STEP_TWO {

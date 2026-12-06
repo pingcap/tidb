@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use tidb_dxf::{
-    step_2_str, NodeResource, Subtask, SubtaskState, Task, TaskBase, SUBTASK_STATE_CANCELED, SUBTASK_STATE_FAILED,
+    step_2_str, NodeResource, Subtask, SubtaskBase, SubtaskState, Task, TaskBase, SUBTASK_STATE_CANCELED, SUBTASK_STATE_FAILED,
     SUBTASK_STATE_PENDING, SUBTASK_STATE_RUNNING, TASK_STATE_MODIFYING, TASK_STATE_RUNNING,
 };
 use tidb_dxf_execute::StepExecutor;
@@ -183,6 +183,12 @@ pub struct BaseTaskExecutor {
     /// Go's embedded `Extension`, which the factory MUST set.
     extension: RwLock<Option<Weak<dyn Extension>>>,
     pub(crate) curr_subtask_id: AtomicI64,
+    /// Go `draining` (9439cca2440).
+    draining: std::sync::atomic::AtomicBool,
+    /// Go `drainCh`, closed by `Drain`: a child of the executor's context
+    /// that `Drain` cancels, so the run loop's backoff wakes on either.
+    drain_ctx: Context,
+    drain_cancel: CancelFunc,
     /// Go `mu.runtimeCancel`: cancels the running step when an error
     /// occurs.
     runtime_cancel: Mutex<Option<CancelCauseFunc>>,
@@ -202,6 +208,7 @@ impl BaseTaskExecutor {
         let logger = tidb_logutil::err_verbose_logger().with_fields(&fields);
         let sample_logger = tidb_dxf_handle::new_sample_err_verbose_logger(&fields);
         let (ctx, cancel) = Context::with_cancel(ctx);
+        let (drain_ctx, drain_cancel) = Context::with_cancel(&ctx);
         Self {
             param,
             task: RwLock::new(Arc::new(task)),
@@ -211,6 +218,9 @@ impl BaseTaskExecutor {
             cancel,
             extension: RwLock::new(None),
             curr_subtask_id: AtomicI64::new(0),
+            draining: std::sync::atomic::AtomicBool::new(false),
+            drain_ctx,
+            drain_cancel,
             runtime_cancel: Mutex::new(None),
             step: Mutex::new(None),
         }
@@ -401,6 +411,9 @@ impl BaseTaskExecutor {
             let task_id = self.get_task().base.id;
             self.fail_one_subtask(&self.ctx, task_id, &plain(recovered));
         }
+        if self.draining.load(Ordering::SeqCst) && self.ctx.err().is_none() {
+            self.reset_running_subtasks();
+        }
         if self.step_exec().is_some() {
             self.clean_step_executor();
         }
@@ -416,11 +429,15 @@ impl BaseTaskExecutor {
         let (mut check_interval, mut no_subtask_check_cnt) = (subtask_check_interval(), 0);
         let mut skip_backoff = false;
         loop {
-            if self.ctx.err().is_some() {
+            if self.ctx.err().is_some() || self.draining.load(Ordering::SeqCst) {
                 return;
             }
-            if !skip_backoff && self.ctx.sleep(check_interval) {
-                return;
+            if !skip_backoff {
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/beforeRunBackoff", &mut ());
+                // Go `select` over `e.ctx.Done()`, `e.drainCh` and the interval.
+                if self.drain_ctx.sleep(check_interval) {
+                    return;
+                }
             }
             skip_backoff = false;
             let old_task = self.get_task();
@@ -536,6 +553,9 @@ impl BaseTaskExecutor {
                     &[str_field("step", step_2_str(&task.base.tp, task.base.step)), error_field(&err)],
                 );
                 continue;
+            }
+            if self.draining.load(Ordering::SeqCst) {
+                return;
             }
             match self.run_subtask(subtask) {
                 Err(err) => {
@@ -916,6 +936,40 @@ impl BaseTaskExecutor {
         })
     }
 
+    /// Go `resetRunningSubtasks` (9439cca2440): converts any remaining
+    /// idempotent running subtasks on this node back to pending when exiting
+    /// due to Drain (for example after a retryable error or dead-node
+    /// failover), so the balancer does not treat them as actively running on
+    /// a live node after slots have been released.
+    fn reset_running_subtasks(&self) {
+        let task = self.get_task();
+        let mut backoffer = tidb_dxf_scheduler::new_retry_backoffer();
+        let result = tidb_dxf_handle::run_with_retry(&self.ctx, tidb_dxf_scheduler::retry_sql_times(), &mut backoffer, &self.logger, |ctx| {
+            let subtasks = match self.param.task_table.get_subtasks_by_exec_id_and_step_and_states(
+                ctx,
+                &self.param.exec_id,
+                task.base.id,
+                task.base.step,
+                &[SUBTASK_STATE_RUNNING],
+            ) {
+                Ok(subtasks) => subtasks,
+                Err(err) => return (true, Err(err)),
+            };
+            let to_pending: Vec<SubtaskBase> = subtasks
+                .iter()
+                .filter(|st| self.ext().is_idempotent(st))
+                .map(|st| st.base.clone())
+                .collect();
+            if to_pending.is_empty() {
+                return (false, Ok(()));
+            }
+            (true, self.param.task_table.running_subtasks_back2_pending(ctx, &to_pending))
+        });
+        if let Err(err) = result {
+            self.logger.warn("reset running subtasks to pending on drain failed", &[error_field(&err)]);
+        }
+    }
+
     /// Go `startSubtask`: the subtask runs on the node only if the node
     /// owns it.
     fn start_subtask(&self, ctx: &Context, subtask_id: i64) -> std::result::Result<(), Error> {
@@ -1056,6 +1110,17 @@ impl TaskExecutor for BaseTaskExecutor {
     /// Go `Cancel`.
     fn cancel(&self) {
         self.cancel.cancel();
+    }
+    /// Go `Drain`.
+    fn drain(&self) {
+        if self.draining.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            self.logger.info("drain task executor after current subtask", &[]);
+            self.drain_cancel.cancel();
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/afterDrainTaskExecutor",
+                &mut self.get_task_base().id,
+            );
+        }
     }
     /// Go `Close`: closes the executor when all the subtasks are complete.
     fn close(&self) {

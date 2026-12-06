@@ -119,6 +119,7 @@ fn test_scheduler_on_next_stage() {
     sch_ext.expect::<Result<Vec<String>, Error>>("GetEligibleInstances", Ok(server_nodes.clone()));
     sch_ext.expect::<Result<Vec<Vec<u8>>, Error>>("OnNextSubtasksBatch", Ok(subtask_metas.clone()));
     task_mgr.expect_get_used_slots_on_nodes(Ok(HashMap::new()));
+    task_mgr.expect::<tidb_dxf_storage::Result<Vec<tidb_dxf::SubtaskBase>>>("GetActiveSubtasks", Ok(Vec::new()));
     task_mgr.expect::<tidb_dxf_storage::Result<()>>("SwitchTaskStepInBatch", Ok(()));
     tidb_kv::set_txn_total_size_limit(1);
     sch.switch2_next_step().unwrap();
@@ -129,6 +130,7 @@ fn test_scheduler_on_next_stage() {
     sch_ext.expect::<Result<Vec<String>, Error>>("GetEligibleInstances", Ok(server_nodes.clone()));
     sch_ext.expect::<Result<Vec<Vec<u8>>, Error>>("OnNextSubtasksBatch", Ok(subtask_metas.clone()));
     task_mgr.expect_get_used_slots_on_nodes(Ok(HashMap::new()));
+    task_mgr.expect::<tidb_dxf_storage::Result<Vec<tidb_dxf::SubtaskBase>>>("GetActiveSubtasks", Ok(Vec::new()));
     task_mgr.expect::<tidb_dxf_storage::Result<()>>(
         "SwitchTaskStepInBatch",
         Err(StorageError::annotate(StorageError::UnstableSubtasks, "expected 2, got 100")),

@@ -354,8 +354,9 @@ pub trait Extension: Send + Sync {
     /// Go `OnNextSubtasksBatch`: the subtask metas of the next step, when the
     /// task enters its first step from pending, or all scheduled subtasks
     /// finished without error. It returns nothing for `StepDone`, and must
-    /// not change the task's state. `exec_ids` are the eligible execution
-    /// nodes, within the task's limits such as its max node count.
+    /// not change the task's state. `node_cnt` is a planning hint bounded by
+    /// the eligible node count and `MaxNodeCount`; the framework chooses
+    /// execution nodes after planning (e04f0af14ed).
     ///
     /// # Errors
     /// The subtasks cannot be generated.
@@ -364,7 +365,7 @@ pub trait Extension: Send + Sync {
         ctx: &tidb_gocontext::Context,
         h: &dyn tidb_dxf_storage::TaskHandle,
         task: &mut Task,
-        exec_ids: &[String],
+        node_cnt: usize,
         next_step: Step,
     ) -> std::result::Result<Vec<Vec<u8>>, Error>;
 

@@ -93,27 +93,39 @@ impl SlotManager {
         self.can_alloc0(&inner, task)
     }
 
-    /// Go `canAlloc0`: whether the node can run the task, and the tasks to
-    /// preempt before it does.
+    /// Go `canAlloc0`: whether the node can run the task, and the
+    /// lower-ranking tasks that must free their slots before it does.
     fn can_alloc0(&self, inner: &SlotInner, task: &TaskBase) -> (bool, Vec<TaskBase>) {
-        if self.available_slots() >= task.required_slots {
+        let avail = self.available_slots();
+        if avail >= task.required_slots {
             return (true, Vec::new());
         }
 
-        let mut tasks_need_free = Vec::new();
-        let mut used_slots = 0;
-        for slot_info in &inner.executor_tasks {
-            if slot_info.compare(task) == std::cmp::Ordering::Less {
-                break;
+        let collect = |skip_non_preemptible: bool| -> Option<Vec<TaskBase>> {
+            let mut tasks_need_free = Vec::new();
+            let mut used_slots = 0;
+            for slot_info in &inner.executor_tasks {
+                if slot_info.compare(task) == std::cmp::Ordering::Less {
+                    break;
+                }
+                if skip_non_preemptible && slot_info.extra_params.non_preemptible {
+                    continue;
+                }
+                tasks_need_free.push(slot_info.clone());
+                used_slots += slot_info.required_slots;
+                if avail + used_slots >= task.required_slots {
+                    return Some(tasks_need_free);
+                }
             }
-            tasks_need_free.push(slot_info.clone());
-            used_slots += slot_info.required_slots;
-            if self.available_slots() + used_slots >= task.required_slots {
-                return (true, tasks_need_free);
-            }
-        }
+            None
+        };
 
-        (false, Vec::new())
+        // Prefer freeing only preemptible lower-ranking tasks so task does not wait
+        // unnecessarily when preemptible slots alone are sufficient.
+        match collect(true).or_else(|| collect(false)) {
+            Some(tasks) => (true, tasks),
+            None => (false, Vec::new()),
+        }
     }
 
     /// Go `exchange`: the old task's slots for the new one's; false when
@@ -274,6 +286,31 @@ mod tests {
         assert!(sm.executor_tasks().is_empty());
         assert_eq!(sm.task_id2_index_len(), 0);
         assert_eq!(sm.available_slots(), 10);
+    }
+
+    /// Go `TestSlotManager`'s "prefer preemptible tasks before
+    /// non-preemptible ones" (9439cca2440).
+    #[test]
+    fn test_slot_manager_prefers_preemptible_tasks() {
+        let sm = SlotManager::new(10);
+        let mut low_non_preempt = task(10, 2, 4);
+        low_non_preempt.extra_params.non_preemptible = true;
+        let mid_preempt = task(11, 1, 4);
+        assert!(sm.alloc(&low_non_preempt));
+        assert!(sm.alloc(&mid_preempt));
+        assert_eq!(sm.available_slots(), 2);
+
+        // 2 free + 4 from midPreempt is enough: skip lowNonPreempt so highTask need not wait.
+        let mut high_task = task(12, 0, 6);
+        let (can_alloc, need_free) = sm.can_alloc(&high_task);
+        assert!(can_alloc);
+        assert_eq!(need_free, vec![mid_preempt.clone()]);
+
+        // Requiring all 10 slots needs both lower-ranking tasks.
+        high_task.required_slots = 10;
+        let (can_alloc, need_free) = sm.can_alloc(&high_task);
+        assert!(can_alloc);
+        assert_eq!(need_free, vec![low_non_preempt, mid_preempt]);
     }
 
     /// Go `TestSlotManagerExchangeSlots`.

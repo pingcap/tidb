@@ -276,6 +276,11 @@ pub trait TaskExecutor: Send + Sync {
     /// Go `Cancel`: cancels the executor and leaves the running subtask's
     /// state; unlike `Close` it does not wait for the resources.
     fn cancel(&self);
+    /// Go `Drain` (9439cca2440): asks the executor to exit and release its
+    /// slots once the current running subtask finishes, without canceling
+    /// the running subtask. It returns immediately without waiting for the
+    /// executor to exit.
+    fn drain(&self);
     /// Go `Close`.
     fn close(&self);
     /// Go `IsRetryableError`.

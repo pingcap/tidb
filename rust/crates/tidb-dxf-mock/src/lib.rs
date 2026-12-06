@@ -191,17 +191,17 @@ impl tidb_dxf_scheduler::Extension for MockSchedulerExtension {
     fn on_tick(&self, _: &Context, task: &Task) {
         self.ctrl.call::<()>("OnTick", &task.clone());
     }
-    /// `OnNextSubtasksBatch`, answered with `(task, exec_ids, next_step)`;
+    /// `OnNextSubtasksBatch`, answered with `(task, node_cnt, next_step)`;
     /// the answer may change the task, as Go's pointer lets it.
     fn on_next_subtasks_batch(
         &self,
         _: &Context,
         _: &dyn TaskHandle,
         task: &mut Task,
-        exec_ids: &[String],
+        node_cnt: usize,
         next_step: Step,
     ) -> Result<Vec<Vec<u8>>, tidb_dxf_scheduler::Error> {
-        let input = (Mutex::new(task.clone()), exec_ids.to_vec(), next_step);
+        let input = (Mutex::new(task.clone()), node_cnt, next_step);
         let result = self.ctrl.call("OnNextSubtasksBatch", &input);
         *task = input.0.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         result
@@ -255,10 +255,10 @@ impl tidb_dxf_scheduler::Extension for MockScheduler {
         ctx: &Context,
         task_handle: &dyn TaskHandle,
         task: &mut Task,
-        exec_ids: &[String],
+        node_cnt: usize,
         next_step: Step,
     ) -> Result<Vec<Vec<u8>>, tidb_dxf_scheduler::Error> {
-        self.ext.on_next_subtasks_batch(ctx, task_handle, task, exec_ids, next_step)
+        self.ext.on_next_subtasks_batch(ctx, task_handle, task, node_cnt, next_step)
     }
     fn on_done(&self, ctx: &Context, task_handle: &dyn TaskHandle, task: &mut Task) -> Result<(), tidb_dxf_scheduler::Error> {
         self.ext.on_done(ctx, task_handle, task)
