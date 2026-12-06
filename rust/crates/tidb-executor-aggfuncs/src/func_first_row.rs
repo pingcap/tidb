@@ -266,6 +266,18 @@ impl AggFunc for FirstRow {
             let Some(&row) = rows_in_group.first() else {
                 return Ok(0);
             };
+            if let Some(col_idx) = self.base.string_column_index().filter(|&idx| idx < row.len()) {
+                if row.is_null(col_idx) {
+                    p.val = PartialResultString::default();
+                    p.is_null = true;
+                    p.got_first_row = true;
+                    return Ok(0);
+                }
+                p.val = PartialResultString::from_slice(&row.get_bytes(col_idx));
+                p.is_null = false;
+                p.got_first_row = true;
+                return Ok(p.val.len() as i64);
+            }
             let input = self.base.args[0].eval(sctx, row).map_err(ExecError::Eval)?;
             p.val = PartialResultString::from_slice(input.go_bytes());
             p.is_null = input.is_null();

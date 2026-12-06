@@ -23,8 +23,8 @@
 //! (`reallocBytes`).
 
 use tidb_chunk::chunk::Chunk;
-use tidb_codec::NIL_FLAG;
-use tidb_datatype::EvalType;
+use tidb_codec::{COMPACT_BYTES_FLAG, NIL_FLAG, VARINT_FLAG};
+use tidb_datatype::{EvalType, FieldTypeCode, RuntimeCollator};
 use tidb_driver_error::ExecError;
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
@@ -106,6 +106,22 @@ pub(crate) fn get_group_key_mem_usage(group_key: &GroupKeys) -> i64 {
     keys as i64 + DEF_SLICE_SIZE * group_key.cap as i64
 }
 
+#[inline]
+fn encode_varint_stack(buf: &mut [u8; 10], value: i64) -> usize {
+    let mut ux = (value as u64) << 1;
+    if value < 0 {
+        ux = !ux;
+    }
+    let mut i = 0;
+    while ux >= 0x80 {
+        buf[i] = (ux as u8) | 0x80;
+        ux >>= 7;
+        i += 1;
+    }
+    buf[i] = ux as u8;
+    i + 1
+}
+
 /// Go `append(b, bytes...)`.
 fn go_append(key: &mut Vec<u8>, cap: &mut usize, bytes: &[u8]) {
     let new_len = key.len() + bytes.len();
@@ -162,6 +178,11 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
     for i in 0..avl_group_key_len {
         group_key.keys[i].clear();
     }
+    if num_rows > group_key.keys.len() {
+        let add = num_rows - group_key.keys.len();
+        group_key.keys.reserve(add);
+        group_key.key_caps.reserve(add);
+    }
     for i in avl_group_key_len..num_rows {
         // Go `append(groupKey, make([]byte, 0, 10*len(groupByItems)))`.
         if group_key.len + 1 > group_key.cap {
@@ -169,10 +190,10 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
         }
         let key_cap = 10 * group_by_items.len();
         if i < group_key.keys.len() {
-            group_key.keys[i] = Vec::with_capacity(key_cap);
+            group_key.keys[i].clear();
             group_key.key_caps[i] = key_cap;
         } else {
-            group_key.keys.push(Vec::with_capacity(key_cap));
+            group_key.keys.push(Vec::new());
             group_key.key_caps.push(key_cap);
         }
         group_key.len += 1;
@@ -185,6 +206,101 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
         let field_type = item.static_type().ok_or_else(|| ExecError::internal("HashAgg group expression has no field type"))?;
         let key_type = crate::group_key::group_key_type(field_type);
         let eval_type = key_type.eval_type();
+
+        // Direct column encoding for variable-width string and integer group
+        // columns avoids per-row `Datum` allocation and intermediate `encoded`
+        // buffers while honoring virtual `Chunk::sel()` and exact Go `key_caps`.
+        if let Expression::Column(col) = item {
+            if let Ok(col_idx) = usize::try_from(col.index) {
+                if col_idx < input.num_cols() {
+                    let col_code = field_type.code();
+                    if eval_type == EvalType::String
+                        && matches!(
+                            col_code,
+                            FieldTypeCode::String
+                                | FieldTypeCode::VarString
+                                | FieldTypeCode::Varchar
+                                | FieldTypeCode::Blob
+                                | FieldTypeCode::TinyBlob
+                                | FieldTypeCode::MediumBlob
+                                | FieldTypeCode::LongBlob
+                        )
+                    {
+                        let col_read = input.column(col_idx);
+                        let collator = key_type.runtime_collator();
+                        let has_nulls = col_read.null_count() > 0;
+                        let borrowed_data = col_read.borrow_var_data();
+                        let sel = input.sel();
+                        for row in 0..num_rows {
+                            let phys = sel.map_or(row, |s| s[row]);
+                            let (key, cap) = (&mut group_key.keys[row], &mut group_key.key_caps[row]);
+                            if has_nulls && col_read.is_null(phys) {
+                                go_append(key, cap, &[NIL_FLAG]);
+                                continue;
+                            }
+                            let cell_guard;
+                            let cell_bytes: &[u8] = if let Some(data) = borrowed_data {
+                                col_read.slice_var_cell(data, phys)
+                            } else {
+                                cell_guard = col_read.get_bytes(phys);
+                                &cell_guard
+                            };
+                            let sort_key = collator.immutable_key(cell_bytes);
+                            let mut varint_buf = [0u8; 10];
+                            let varint_len = encode_varint_stack(&mut varint_buf, sort_key.len() as i64);
+                            let needed = 1 + varint_len + sort_key.len();
+                            if key.capacity() - key.len() < needed {
+                                key.reserve_exact(needed);
+                            }
+                            go_append(key, cap, &[COMPACT_BYTES_FLAG]);
+                            go_realloc(key, cap, 10 + sort_key.len());
+                            go_append(key, cap, &varint_buf[..varint_len]);
+                            go_append(key, cap, &sort_key);
+                        }
+                        continue;
+                    }
+                    if eval_type == EvalType::Int
+                        && matches!(
+                            col_code,
+                            FieldTypeCode::Tiny
+                                | FieldTypeCode::Short
+                                | FieldTypeCode::Int24
+                                | FieldTypeCode::Long
+                                | FieldTypeCode::LongLong
+                                | FieldTypeCode::Year
+                        )
+                    {
+                        let col_read = input.column(col_idx);
+                        let has_nulls = col_read.null_count() > 0;
+                        let is_unsigned = field_type.is_unsigned() && col_code != FieldTypeCode::Year;
+                        let sel = input.sel();
+                        for row in 0..num_rows {
+                            let phys = sel.map_or(row, |s| s[row]);
+                            let (key, cap) = (&mut group_key.keys[row], &mut group_key.key_caps[row]);
+                            if has_nulls && col_read.is_null(phys) {
+                                go_append(key, cap, &[NIL_FLAG]);
+                                continue;
+                            }
+                            let int_val = if is_unsigned {
+                                col_read.get_uint64(phys) as i64
+                            } else {
+                                col_read.get_int64(phys)
+                            };
+                            let mut varint_buf = [0u8; 10];
+                            let varint_len = encode_varint_stack(&mut varint_buf, int_val);
+                            let needed = 1 + varint_len;
+                            if key.capacity() - key.len() < needed {
+                                key.reserve_exact(needed);
+                            }
+                            go_append(key, cap, &[VARINT_FLAG]);
+                            go_append(key, cap, &varint_buf[..varint_len]);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
         for row in 0..num_rows {
             let value = item.eval(ctx, input.get_row(row)).map_err(ExecError::Eval)?;
             encoded.clear();
@@ -229,6 +345,48 @@ impl WaitGroup {
         let mut count = self.count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while *count > 0 {
             count = self.done.wait(count).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+#[cfg(test)]
+mod sel_fast_path_tests {
+    use super::*;
+    use tidb_datatype::{FieldType, FieldTypeCode};
+    use tidb_expr::column::Column;
+    use tidb_exprctx::NoColumns;
+
+    #[test]
+    fn get_group_key_honors_virtual_sel_vector() {
+        let int_ft = FieldType::new(FieldTypeCode::LongLong);
+        let str_ft = FieldType::new(FieldTypeCode::Varchar);
+        let mut chk = Chunk::new(&[int_ft.clone(), str_ft.clone()], 4, 4);
+        chk.append_int64(0, 10);
+        chk.append_bytes(1, b"alpha");
+        chk.append_null(0);
+        chk.append_null(1);
+        chk.append_int64(0, -30);
+        chk.append_bytes(1, b"gamma");
+        chk.set_sel(Some(vec![2, 0, 1]));
+
+        let mut c0 = Column::new(1, int_ft.clone());
+        c0.index = 0;
+        let mut c1 = Column::new(2, str_ft.clone());
+        c1.index = 1;
+        let items = vec![Expression::Column(c0), Expression::Column(c1)];
+        let mut fast_keys = GroupKeys::new();
+        get_group_key(&NoColumns, &chk, &mut fast_keys, &items).unwrap();
+
+        let tz = NoColumns.time_zone();
+        let int_kt = crate::group_key::group_key_type(&int_ft);
+        let str_kt = crate::group_key::group_key_type(&str_ft);
+        for logical in 0..chk.num_rows() {
+            let mut expected = Vec::new();
+            let v0 = items[0].eval(&NoColumns, chk.get_row(logical)).unwrap();
+            let v1 = items[1].eval(&NoColumns, chk.get_row(logical)).unwrap();
+            tidb_codec::append_hash_group_key_in_timezone(&tz, &v0, &int_kt, &mut expected).unwrap();
+            tidb_codec::append_hash_group_key_in_timezone(&tz, &v1, &str_kt, &mut expected).unwrap();
+            assert_eq!(fast_keys.key(logical), expected.as_slice(), "mismatch at logical row {logical}");
         }
     }
 }

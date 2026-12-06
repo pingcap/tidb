@@ -71,7 +71,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
         result
     }
 
-    fn merge_input_into_result_map_rows(&mut self, mut input: AggPartialResultMapper) -> Result<(), ExecError> {
+    fn merge_input_into_result_map_rows(&mut self, input: AggPartialResultMapper) -> Result<(), ExecError> {
         // The first input becomes the result map.
         if self.partial_result_map.is_empty() {
             self.partial_result_map = input;
@@ -79,9 +79,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
         }
         let exec_start = Instant::now();
         let mut all_mem_delta = 0;
-        let keys: Vec<_> = input.iter().map(|(key, _)| key.clone()).collect();
-        for key in keys {
-            let mut value = input.remove(&key).expect("the key is in the input");
+        for (key, mut value) in input {
             match self.partial_result_map.get_mut(&key) {
                 None => {
                     let delta_bytes = self.partial_result_map.set(key, value);

@@ -1033,6 +1033,21 @@ impl Column {
         self.data.try_borrow()?.get(self.var_byte_range(row))
     }
 
+    /// Zero-copy borrow of the full backing byte slice when unshared.
+    #[inline]
+    pub fn borrow_var_data(&self) -> Option<&[u8]> {
+        if self.is_fixed() {
+            return None;
+        }
+        self.data.try_borrow()
+    }
+
+    /// Slices `data` (obtained from [`Self::borrow_var_data`]) to `row_id`'s cell.
+    #[inline]
+    pub fn slice_var_cell<'a>(&self, data: &'a [u8], row_id: usize) -> &'a [u8] {
+        &data[self.var_byte_range(row_id)]
+    }
+
     #[inline]
     fn present_var_cell_range(&self, row: usize) -> Option<std::ops::Range<usize>> {
         if self.is_fixed() || row >= self.length || self.is_null(row) {
@@ -3042,5 +3057,24 @@ impl RawCells<'_> {
         } else {
             self.column.data.cached_json_layout(range)
         }
+    }
+}
+
+#[cfg(test)]
+mod borrow_var_data_tests {
+    use super::*;
+
+    #[test]
+    fn borrow_var_data_returns_none_for_fixed_column_and_slices_var_column() {
+        let mut fixed = Column::new_fixed_len_column(8, 2);
+        fixed.append_int64(42);
+        assert!(fixed.borrow_var_data().is_none());
+
+        let mut var = Column::new_var_len_column(2);
+        var.append_string("alpha");
+        var.append_string("beta");
+        let data = var.borrow_var_data().expect("var column must borrow data");
+        assert_eq!(var.slice_var_cell(data, 0), b"alpha");
+        assert_eq!(var.slice_var_cell(data, 1), b"beta");
     }
 }

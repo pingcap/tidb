@@ -669,14 +669,24 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             if self.prepared {
                 // Return the groups in first-seen order, not the set's.
                 while self.cursor_4_group_key < self.group_keys.len() {
-                    let group_key = self.group_keys[self.cursor_4_group_key].clone();
-                    self.get_partial_results(&group_key)?;
+                    if !self.partial_result_map.contains_key(&self.group_keys[self.cursor_4_group_key]) {
+                        let key_ref = &self.group_keys[self.cursor_4_group_key];
+                        Self::get_partial_results(
+                            &mut self.partial_result_map,
+                            &self.partial_agg_funcs,
+                            &self.mem_tracker,
+                            key_ref.as_bytes(),
+                            Some(key_ref.clone()),
+                        )?;
+                    }
                     if self.partial_agg_funcs.is_empty() {
                         chk.set_num_virtual_rows(chk.num_rows() + 1);
-                    }
-                    let partial_results = self.partial_result_map.get_mut(&group_key).expect("the group's results exist");
-                    for (af, partial_result) in self.partial_agg_funcs.iter().zip(partial_results.iter_mut()) {
-                        af.append_final_result_2_chunk(&*self.ctx, partial_result, chk)?;
+                    } else {
+                        let group_key = &self.group_keys[self.cursor_4_group_key];
+                        let partial_results = self.partial_result_map.get_mut(group_key).expect("the group's results exist");
+                        for (af, partial_result) in self.partial_agg_funcs.iter().zip(partial_results.iter_mut()) {
+                            af.append_final_result_2_chunk(&*self.ctx, partial_result, chk)?;
+                        }
                     }
                     self.cursor_4_group_key += 1;
                     if chk.is_full() {
@@ -763,21 +773,28 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
 
             let mut all_mem_delta = 0;
             let num_rows = self.child_result.num_rows();
-            let mut sel = Vec::with_capacity(num_rows);
+            let mut sel = Vec::new();
             for j in 0..num_rows {
-                // A copy: the key buffer is reused.
-                let group_key = GoString::from(self.group_key_buffer.key(j).to_vec());
-                if !self.group_set.contains(&group_key) {
+                let key_bytes = self.group_key_buffer.key(j);
+                let mut owned_key: Option<GoString> = None;
+                if !self.group_set.contains_bytes(key_bytes) {
                     if self.in_spill_mode.load(SeqCst) && !self.group_set.is_empty() {
                         sel.push(j);
                         continue;
                     }
-                    all_mem_delta += self.group_set.insert(group_key.clone());
-                    self.group_keys.push(group_key.clone());
+                    let key = GoString::from(key_bytes.to_vec());
+                    all_mem_delta += self.group_set.insert(key.clone());
+                    self.group_keys.push(key.clone());
+                    owned_key = Some(key);
                 }
-                self.get_partial_results(&group_key)?;
+                let partial_results = Self::get_partial_results(
+                    &mut self.partial_result_map,
+                    &self.partial_agg_funcs,
+                    &self.mem_tracker,
+                    key_bytes,
+                    owned_key,
+                )?;
                 let rows = [self.child_result.get_row(j)];
-                let partial_results = self.partial_result_map.get_mut(&group_key).expect("the group's results exist");
                 for (af, partial_result) in self.partial_agg_funcs.iter().zip(partial_results.iter_mut()) {
                     all_mem_delta += af.update_partial_result(&*self.ctx, &rows, partial_result)?;
                 }
@@ -832,26 +849,41 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
     }
 
     /// Go `getPartialResults`: the group's partial results, allocated the
-    /// first time the group appears.
-    fn get_partial_results(&mut self, group_key: &GoString) -> Result<(), ExecError> {
-        if self.partial_result_map.contains_key(group_key) {
-            return Ok(());
+    /// first time the group appears. Takes split fields so callers can hold
+    /// `&mut Vec<PartialResult>` alongside `&self.partial_agg_funcs` and
+    /// `&self.child_result` without a second map lookup.
+    fn get_partial_results<'a>(
+        partial_result_map: &'a mut AggPartialResultMapper,
+        partial_agg_funcs: &[Box<dyn AggFunc>],
+        mem_tracker: &Arc<Tracker>,
+        key_bytes: &[u8],
+        mut owned_key: Option<GoString>,
+    ) -> Result<&'a mut Vec<PartialResult>, ExecError> {
+        let mut alloc_delta = 0i64;
+        let (partial_results, delta_bytes, inserted) =
+            partial_result_map.get_or_insert_with_borrowed(
+                key_bytes,
+                || owned_key.take().unwrap_or_else(|| GoString::from(key_bytes.to_vec())),
+                || {
+                    let mut partial_results: Vec<PartialResult> =
+                        Vec::with_capacity(partial_agg_funcs.len());
+                    for af in partial_agg_funcs.iter() {
+                        let (partial_result, mem_delta) = af.alloc_partial_result();
+                        partial_results.push(partial_result);
+                        alloc_delta += mem_delta;
+                    }
+                    partial_results
+                },
+            );
+        if inserted {
+            let insert_mem = alloc_delta + key_bytes.len() as i64;
+            if delta_bytes > 0 {
+                mem_tracker.consume(delta_bytes)?;
+            }
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
+            mem_tracker.consume(insert_mem)?;
         }
-        let mut all_mem_delta = 0;
-        let mut partial_results: Vec<PartialResult> = Vec::with_capacity(self.partial_agg_funcs.len());
-        for af in self.partial_agg_funcs.iter() {
-            let (partial_result, mem_delta) = af.alloc_partial_result();
-            partial_results.push(partial_result);
-            all_mem_delta += mem_delta;
-        }
-        let delta_bytes = self.partial_result_map.set(group_key.clone(), partial_results);
-        all_mem_delta += group_key.len() as i64;
-        if delta_bytes > 0 {
-            self.mem_tracker.consume(delta_bytes)?;
-        }
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
-        self.mem_tracker.consume(all_mem_delta)?;
-        Ok(())
+        Ok(partial_results)
     }
 }
 
