@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/infoschema/issyncer/mdldef"
@@ -30,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 )
@@ -947,4 +949,55 @@ func TestSchemaDeltaCheckTableIDs(t *testing.T) {
 	sv.TxnCtxMu.Unlock()
 	require.False(t, sv.TxnCtx.mdlRequestSource.RequestSourceInternal)
 	require.Empty(t, sv.TxnCtx.mdlRequestSource.RequestSourceType)
+}
+
+func TestLazyStmtText(t *testing.T) {
+	var nilLazy *LazyStmtText
+	require.Equal(t, "", nilLazy.String())
+
+	formatCalled := 0
+	lazy := LazyStmtText{
+		Format: func(in string) string {
+			formatCalled++
+			return "[fmt]" + in
+		},
+	}
+
+	lazy.SetText("select `c` from `sbtest17` where `id` = ?")
+	require.Equal(t, "select `c` from `sbtest17` where `id` = ?", lazy.String())
+	require.Zero(t, formatCalled)
+
+	// Empty string via SetText must still count as set and must not trigger lazy eval.
+	lazy.SetText("")
+	require.Equal(t, "", lazy.String())
+	require.Zero(t, formatCalled)
+
+	var params PlanCacheParamList
+	params.Append(types.NewIntDatum(42))
+	lazy.Update(errors.RedactLogDisable, "select * from t where id = ?", &params)
+	require.Equal(t, "[fmt]select * from t where id = ? [arguments: 42]", lazy.String())
+	require.Equal(t, 1, formatCalled)
+	// Cached on second call
+	require.Equal(t, "[fmt]select * from t where id = ? [arguments: 42]", lazy.String())
+	require.Equal(t, 1, formatCalled)
+
+	lazy.Update(errors.RedactLogMarker, "select * from t where id = ?", &params)
+	require.Equal(t, "[fmt]‹select * from t where id = ? [arguments: 42]›", lazy.String())
+	require.Equal(t, 2, formatCalled)
+
+	sql := "select `c` from `sbtest17` where `id` = ?"
+	allocs := testing.AllocsPerRun(1000, func() {
+		lazy.SetText(sql)
+	})
+	require.Zero(t, allocs)
+}
+
+func BenchmarkLazyStmtTextSetText(b *testing.B) {
+	var lazy LazyStmtText
+	sql := "select `c` from `sbtest17` where `id` = ?"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		lazy.SetText(sql)
+	}
 }

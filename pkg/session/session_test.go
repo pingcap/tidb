@@ -35,10 +35,12 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/sessiontxn"
 	kvstore "github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -622,4 +624,163 @@ func TestAdvisoryLockSetupFailureReleasesSession(t *testing.T) {
 	lock := &advisoryLock{session: se, ctx: context.Background(), clean: clean}
 	require.ErrorIs(t, lock.GetLock(t.Name(), 1), injectedErr)
 	require.True(t, cleaned, "failed lock setup must return the borrowed session")
+}
+
+func TestSlowTxnLogRedactionAndZeroHotPathAllocs(t *testing.T) {
+	store, dom := CreateStoreAndBootstrap(t)
+	defer func() { require.NoError(t, store.Close()) }()
+	defer dom.Close()
+
+	se, err := createSession(store)
+	require.NoError(t, err)
+	defer se.Close()
+
+	ctx := context.Background()
+	execSQL := func(sql string) {
+		t.Helper()
+		rss, err := se.Execute(ctx, sql)
+		require.NoError(t, err)
+		for _, rs := range rss {
+			_, err = drainRecordSet(ctx, se, rs, nil)
+			require.NoError(t, err)
+			require.NoError(t, rs.Close())
+		}
+	}
+
+	execSQL("use test")
+	execSQL("create table t (id bigint primary key, v varchar(32))")
+	execSQL("insert into t values (987654321, 'secret_val')")
+
+	encodeSlowTxnEntry := func(entry observer.LoggedEntry) string {
+		enc := zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig())
+		buf, err := enc.EncodeEntry(entry.Entry, entry.Context)
+		require.NoError(t, err)
+		return buf.String()
+	}
+
+	execSQL("set @@session.tidb_slow_txn_log_threshold = 1")
+	defer func() {
+		se.GetSessionVars().EnableRedactLog = vardef.Off
+	}()
+
+	t.Run("redact ON", func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		restore := log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.InfoLevel)})
+		defer restore()
+
+		se.GetSessionVars().EnableRedactLog = vardef.On
+		execSQL("begin")
+		execSQL("select 'top_secret', v from t where id = 987654321")
+		time.Sleep(3 * time.Millisecond)
+		execSQL("commit")
+
+		entries := logs.FilterMessage("slow transaction").All()
+		require.Len(t, entries, 1)
+		encoded := encodeSlowTxnEntry(entries[0])
+		require.NotContains(t, encoded, "top_secret")
+		require.NotContains(t, encoded, "987654321")
+		require.Contains(t, encoded, "select ? , `v` from `t` where `id` = ?")
+	})
+
+	t.Run("redact MARKER", func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		restore := log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.InfoLevel)})
+		defer restore()
+
+		se.GetSessionVars().EnableRedactLog = vardef.Marker
+		execSQL("begin")
+		execSQL("select 'top_secret', v from t where id = 987654321")
+		time.Sleep(3 * time.Millisecond)
+		execSQL("commit")
+
+		entries := logs.FilterMessage("slow transaction").All()
+		require.Len(t, entries, 1)
+		encoded := encodeSlowTxnEntry(entries[0])
+		require.Contains(t, encoded, "‹top_secret›")
+		require.Contains(t, encoded, "‹987654321›")
+	})
+
+	t.Run("redact OFF", func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		restore := log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.InfoLevel)})
+		defer restore()
+
+		se.GetSessionVars().EnableRedactLog = vardef.Off
+		execSQL("begin")
+		execSQL("select 'top_secret', v from t where id = 987654321")
+		time.Sleep(3 * time.Millisecond)
+		execSQL("commit")
+
+		entries := logs.FilterMessage("slow transaction").All()
+		require.Len(t, entries, 1)
+		encoded := encodeSlowTxnEntry(entries[0])
+		require.Contains(t, encoded, "select 'top_secret', v from t where id = 987654321")
+	})
+
+	t.Run("mid-txn redact mode change preserves per-statement mode", func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		restore := log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.InfoLevel)})
+		defer restore()
+
+		se.GetSessionVars().EnableRedactLog = vardef.On
+		execSQL("begin")
+		execSQL("select 'secret_under_on' from t where id = 987654321")
+		se.GetSessionVars().EnableRedactLog = vardef.Off
+		execSQL("select 'visible_under_off' from t where id = 987654321")
+		time.Sleep(3 * time.Millisecond)
+		execSQL("commit")
+
+		entries := logs.FilterMessage("slow transaction").All()
+		require.Len(t, entries, 1)
+		encoded := encodeSlowTxnEntry(entries[0])
+		require.NotContains(t, encoded, "secret_under_on")
+		require.Contains(t, encoded, "visible_under_off")
+	})
+
+	t.Run("sensitive statement never retains plaintext password in events", func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		restore := log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.InfoLevel)})
+		defer restore()
+
+		se.GetSessionVars().EnableRedactLog = vardef.Off
+		p := parser.New()
+		sensitiveNode, err := p.ParseOneStmt("create user 'u_redact_test'@'%' identified by 'PlaintextPwd123!'", "", "")
+		require.NoError(t, err)
+
+		mgr := getTxnManager(se).(*txnManager)
+		require.NoError(t, mgr.EnterNewTxn(ctx, &sessiontxn.EnterNewTxnRequest{Type: sessiontxn.EnterNewTxnDefault}))
+		require.NoError(t, mgr.OnStmtStart(ctx, sensitiveNode))
+		for _, ev := range mgr.events {
+			require.NotContains(t, ev.event, "PlaintextPwd123!")
+		}
+		time.Sleep(3 * time.Millisecond)
+		se.RollbackTxn(ctx)
+
+		entries := logs.FilterMessage("slow transaction").All()
+		require.Len(t, entries, 1)
+		encoded := encodeSlowTxnEntry(entries[0])
+		require.NotContains(t, encoded, "PlaintextPwd123!")
+	})
+
+	t.Run("zero allocations in OnStmtStart on hot path with redact ON", func(t *testing.T) {
+		execSQL("set @@session.tidb_slow_txn_log_threshold = 0")
+		se.GetSessionVars().EnableRedactLog = vardef.On
+
+		p := parser.New()
+		stmtNode, err := p.ParseOneStmt("SELECT c FROM sbtest17 WHERE id=?", "", "")
+		require.NoError(t, err)
+
+		mgr := getTxnManager(se).(*txnManager)
+		require.NoError(t, mgr.EnterNewTxn(ctx, &sessiontxn.EnterNewTxnRequest{Type: sessiontxn.EnterNewTxnDefault}))
+		require.NoError(t, mgr.OnStmtStart(ctx, stmtNode))
+
+		allocs := testing.AllocsPerRun(1000, func() {
+			mgr.resetEvents()
+			if err := mgr.OnStmtStart(ctx, stmtNode); err != nil {
+				t.Fatal(err)
+			}
+		})
+		mgr.OnTxnEnd()
+		require.Zero(t, allocs)
+	})
 }

@@ -31,8 +31,13 @@ import (
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/util/benchdaily"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -2140,4 +2145,95 @@ func BenchmarkPipelinedUpdate(b *testing.B) {
 		b.StopTimer()
 	}
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds()/int64(b.N*batchSize*batchNum)), "ns/row")
+}
+
+func BenchmarkTxnManagerOnStmtStartRedactLog(b *testing.B) {
+	ctx := context.Background()
+	se, do, st := prepareBenchSession()
+	defer func() {
+		se.Close()
+		do.Close()
+		st.Close()
+	}()
+	p := parser.New()
+	stmtNode, err := p.ParseOneStmt("SELECT c FROM sbtest17 WHERE id=?", "", "")
+	require.NoError(b, err)
+
+	mgr := sessiontxn.GetTxnManager(se)
+	for _, mode := range []string{vardef.Off, vardef.On} {
+		b.Run(mode, func(b *testing.B) {
+			se.GetSessionVars().EnableRedactLog = mode
+			require.NoError(b, mgr.EnterNewTxn(ctx, &sessiontxn.EnterNewTxnRequest{Type: sessiontxn.EnterNewTxnDefault}))
+			require.NoError(b, mgr.OnStmtStart(ctx, stmtNode))
+			mgr.OnTxnEnd()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := mgr.EnterNewTxn(ctx, &sessiontxn.EnterNewTxnRequest{Type: sessiontxn.EnterNewTxnDefault}); err != nil {
+					b.Fatal(err)
+				}
+				if err := mgr.OnStmtStart(ctx, stmtNode); err != nil {
+					b.Fatal(err)
+				}
+				mgr.OnTxnEnd()
+			}
+		})
+	}
+}
+
+func BenchmarkPreparedPointSelectRedactLog(b *testing.B) {
+	ctx := context.Background()
+	se, do, st := prepareBenchSession()
+	defer func() {
+		se.Close()
+		do.Close()
+		st.Close()
+	}()
+	mustExecute(se, "CREATE TABLE sbtest17 (id INT NOT NULL AUTO_INCREMENT, k INT NOT NULL DEFAULT '0', c CHAR(120) NOT NULL DEFAULT '', pad CHAR(60) NOT NULL DEFAULT '', PRIMARY KEY (id))")
+	mustExecute(se, "INSERT INTO sbtest17 (id, k, c, pad) VALUES (64, 100, 'abc', 'def')")
+
+	stmtID, _, _, err := se.PrepareStmt("SELECT c FROM sbtest17 WHERE id=?")
+	require.NoError(b, err)
+	prepObj, err := se.GetSessionVars().GetPreparedStmtByID(stmtID)
+	require.NoError(b, err)
+	prepStmt := prepObj.(*plannercore.PlanCacheStmt)
+	params := expression.Args2Expressions4Test(64)
+	alloc := chunk.NewAllocator()
+
+	execOnce := func() error {
+		se.GetSessionVars().DurationParse = 0
+		execStmt := &ast.ExecuteStmt{
+			BinaryArgs: params,
+			PrepStmt:   prepStmt,
+			PrepStmtId: stmtID,
+		}
+		execStmt.SetText(charset.EncodingUTF8Impl, prepStmt.StmtText)
+		rs, err := se.ExecuteStmt(ctx, execStmt)
+		if err != nil {
+			return err
+		}
+		_, err = drainRecordSet(ctx, se.(*session), rs, alloc)
+		closeErr := rs.Close()
+		alloc.Reset()
+		if err != nil {
+			return err
+		}
+		return closeErr
+	}
+
+	for _, mode := range []string{vardef.Off, vardef.On} {
+		b.Run(mode, func(b *testing.B) {
+			se.GetSessionVars().EnableRedactLog = mode
+			for range 5 {
+				require.NoError(b, execOnce())
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := execOnce(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

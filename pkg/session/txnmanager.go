@@ -66,12 +66,13 @@ type txnManager struct {
 }
 
 type event struct {
-	event    string
-	duration time.Duration
+	event      string
+	redactMode string
+	duration   time.Duration
 }
 
 func (s event) MarshalLogObject(enc zapcore.ObjectEncoder) error {
-	enc.AddString("event", s.event)
+	enc.AddString("event", parser.Normalize(s.event, s.redactMode))
 	enc.AddDuration("gap", s.duration)
 	return nil
 }
@@ -217,6 +218,10 @@ func (m *txnManager) OnTxnEnd() {
 			zap.Uint64("txnStartTS", m.sctx.GetSessionVars().TxnCtx.StartTS),
 			zap.Objects("events", m.events),
 		)
+		m.events = nil
+	} else {
+		clear(m.events)
+		m.events = m.events[:0]
 	}
 
 	m.lastInstant = time.Now()
@@ -234,12 +239,16 @@ func (m *txnManager) OnStmtStart(ctx context.Context, node ast.StmtNode) error {
 		return errors.New("context provider not set")
 	}
 
-	var sql string
+	var sql, redactMode string
 	if node != nil {
-		sql = node.OriginalText()
-		sql = parser.Normalize(sql, m.sctx.GetSessionVars().EnableRedactLog)
+		if ss, ok := node.(ast.SensitiveStmtNode); ok {
+			sql = ss.SecureText()
+		} else {
+			sql = node.OriginalText()
+		}
+		redactMode = m.sctx.GetSessionVars().EnableRedactLog
 	}
-	m.recordEvent(sql)
+	m.recordStmtEvent(sql, redactMode)
 	return m.ctxProvider.OnStmtStart(ctx, m.stmtNode)
 }
 
@@ -300,10 +309,18 @@ func (m *txnManager) OnStmtCommit(ctx context.Context) error {
 }
 
 func (m *txnManager) recordEvent(eventName string) {
+	m.recordStmtEvent(eventName, "")
+}
+
+func (m *txnManager) recordStmtEvent(eventName, redactMode string) {
 	if m.events == nil {
 		m.resetEvents()
 	}
-	m.events = append(m.events, event{event: eventName, duration: time.Since(m.lastInstant)})
+	m.events = append(m.events, event{
+		event:      eventName,
+		redactMode: redactMode,
+		duration:   time.Since(m.lastInstant),
+	})
 	m.lastInstant = time.Now()
 }
 
