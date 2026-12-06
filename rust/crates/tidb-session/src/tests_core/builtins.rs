@@ -2303,8 +2303,13 @@ fn inet_aton_of_a_bad_address_is_null_in_a_projection_and_an_error_in_a_row_eval
         row_text(session.run("select inet6_aton(a) from t")),
         [["NULL"], ["NULL"], ["NULL"]]
     );
+    // Go 786bc8f76fd (gorun-master): each bad address warns 1411.
+    assert_eq!(row_text(session.run("show warnings")).len(), 3);
     assert_eq!(row_text(session.run("select inet6_aton('1')")), [["NULL"]]);
-    assert_eq!(row_text(session.run("show warnings")), [[""; 3]; 0]);
+    assert_eq!(
+        row_text(session.run("show warnings")),
+        [["Warning", "1411", "Incorrect string value: '1' for function inet6_aton"]]
+    );
     assert_eq!(
         row_text(session.run("select inet_aton(a), inet_aton('1.') from t")),
         [["NULL", "NULL"], ["NULL", "NULL"], ["NULL", "NULL"]]
@@ -2318,7 +2323,6 @@ fn inet_aton_of_a_bad_address_is_null_in_a_projection_and_an_error_in_a_row_eval
     );
     for sql in [
         "insert into t values (inet6_aton('1'))",
-        "set @a = inet6_aton('')",
         "insert into t values (inet_aton('1.'))",
         "set @a = inet_aton('x')",
     ] {
@@ -2331,8 +2335,12 @@ fn inet_aton_of_a_bad_address_is_null_in_a_projection_and_an_error_in_a_row_eval
             .unwrap_err()
             .to_mysql_error()
             .message,
-        "Incorrect string value: '1' for function inet_aton6"
+        "Incorrect string value: '1' for function inet6_aton"
     );
+    // A SET evaluates with truncation ignored: NULL, no warning.
+    session.run("set @a = inet6_aton('')").unwrap();
+    assert!(row_text(session.run("show warnings")).is_empty());
+    assert_eq!(row_text(session.run("select @a")), [["NULL"]]);
 }
 
 /// Go's preprocessor refuses a CAST target out of range and a NAME_CONST

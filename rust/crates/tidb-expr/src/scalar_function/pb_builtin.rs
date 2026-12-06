@@ -1410,7 +1410,7 @@ impl PbBuiltin {
             // builtin_miscellaneous.go
             InetAton => Kernel::Values(|values, _| crate::builtin_ext::compare2::inet_aton(&values[0])),
             InetNtoa => Kernel::Values(|values, ctx| crate::builtin_ext::compare2::inet_ntoa(&values[0], ctx)),
-            Inet6Aton => Kernel::Values(|values, _| crate::builtin_ext::compare2::inet6_aton(&values[0])),
+            Inet6Aton => Kernel::Values(|values, ctx| crate::builtin_ext::compare2::inet6_aton(&values[0], ctx)),
             Inet6Ntoa => Kernel::Values(|values, _| crate::builtin_ext::compare2::inet6_ntoa(&values[0])),
             IsIPv4 => Kernel::Method(|_, values, _| crate::builtin_ext::compare2::is_ipv4_value(&values[0])),
             IsIPv4Compat => {

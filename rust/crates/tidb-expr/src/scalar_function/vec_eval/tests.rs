@@ -3443,10 +3443,10 @@ fn inet_aton_vector_kernel_nulls_what_the_row_form_refuses() {
     ));
 }
 
-/// Go `builtinInet6AtonSig.vecEvalString`: an empty or unparseable address is
-/// NULL; `evalString` answers `errWrongValueForType`.
+/// Go `builtinInet6AtonSig` (786bc8f76fd): an empty or unparseable address
+/// is NULL through `errCtx.HandleError` in both forms.
 #[test]
-fn inet6_aton_vector_kernel_nulls_what_the_row_form_refuses() {
+fn inet6_aton_vector_and_row_forms_null_a_bad_address() {
     let rows: Vec<Vec<Datum>> = ["", "zzz", "::1"]
         .iter()
         .map(|s| vec![Datum::new_string_datum(*s)])
@@ -3458,10 +3458,7 @@ fn inet6_aton_vector_kernel_nulls_what_the_row_form_refuses() {
     loopback[15] = 1;
     assert_eq!(cells[2], Datum::Bytes(loopback.to_vec()));
     let row = row_of(&[Datum::new_string_datum("zzz")]);
-    assert!(matches!(
-        expression.eval(&NoColumns, row.get_row(0)),
-        Err(EvalError::WrongValueForType { .. })
-    ));
+    assert_eq!(expression.eval(&NoColumns, row.get_row(0)).unwrap(), Datum::Null);
 }
 
 /// Go `builtinPasswordSig.vecEvalString` hashes a NULL to "" where

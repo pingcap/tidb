@@ -809,7 +809,7 @@ pub(crate) fn inet_ntoa(value: &Datum, ctx: &dyn crate::Columns) -> Result<Datum
 /// then keeps the four-byte representation only for a plain dotted IPv4
 /// input.  Port of `builtinInet6AtonSig.evalString` in
 /// `pkg/expression/builtin_miscellaneous.go`.
-pub(crate) fn inet6_aton(value: &Datum) -> Result<Datum, EvalError> {
+pub(crate) fn inet6_aton(value: &Datum, ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
     let text = match value {
         Datum::Null => return Ok(Datum::Null),
         // `EvalString` in the Go signature preserves raw bytes.  IP syntax is
@@ -824,13 +824,13 @@ pub(crate) fn inet6_aton(value: &Datum) -> Result<Datum, EvalError> {
     };
     match inet6_aton_text(&text) {
         Some(bytes) => Ok(bytes),
-        // Go `evalString`: `errWrongValueForType("string", val, "inet_aton6")`
-        // (1411); its `vecEvalString` is `builtin_miscellaneous_vec.rs`'s.
-        None => Err(EvalError::WrongValueForType {
-            value_class: "string",
-            value: text,
-            function: "inet_aton6",
-        }),
+        // Go `evalString` (786bc8f76fd): an address `net.ParseIP` rejects,
+        // the empty string included, is NULL with 1411 through
+        // `errCtx.HandleError`.
+        None => {
+            crate::expression_errors::handle_wrong_value_for_type(ctx, &text, "inet6_aton")?;
+            Ok(Datum::Null)
+        }
     }
 }
 
@@ -1186,16 +1186,12 @@ mod tests {
         ];
         for (text, want) in cases {
             match want {
-                // Go `vecEvalString` answers NULL where `net.ParseIP` fails,
-                // `evalString` answers `errWrongValueForType`.
+                // Go 786bc8f76fd: NULL where `net.ParseIP` fails, with 1411
+                // through `errCtx.HandleError`.
                 Datum::Null => {
                     assert_eq!(
                         eval_builtin_func("INET6_ATON", &[s(text)], &crate::NoColumns).unwrap(),
-                        Err(crate::EvalError::WrongValueForType {
-                            value_class: "string",
-                            value: text.to_owned(),
-                            function: "inet_aton6",
-                        })
+                        Ok(Datum::Null)
                     );
                 }
                 want => assert_eq!(call("INET6_ATON", &[s(text)]), want),

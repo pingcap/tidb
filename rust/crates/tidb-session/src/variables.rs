@@ -355,7 +355,10 @@ impl Session {
                 variable.value = self.bind_variables_in(&variable.value)?;
             }
         }
-        let ctx = self.statement_context(false);
+        // Go `ResetContextOfStmt`'s `default` branch (SET is none of its
+        // cases): `WithIgnoreTruncateErr(true)`, so a truncation in a value
+        // is neither an error nor a warning.
+        let ctx = self.statement_context(false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
         let database = self.current_database().to_owned();
         let (plan, visits) = self.with_catalog_retrieving(&ctx, |catalog| {
             tidb_executor::driver::plan_set_stmt(&set, catalog, &database, &ctx)
