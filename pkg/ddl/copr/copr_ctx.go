@@ -15,6 +15,8 @@
 package copr
 
 import (
+	"slices"
+
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/exprctx"
@@ -487,13 +489,9 @@ func (c *CopContextBase) initProjectionPlan(idxCols []*model.IndexColumn) {
 		if sub == nil {
 			continue
 		}
-		idx := -1
-		for i, existing := range pushedExprs {
-			if existing.Equal(evalCtx, sub) {
-				idx = i
-				break
-			}
-		}
+		idx := slices.IndexFunc(pushedExprs, func(existing expression.Expression) bool {
+			return existing.Equal(evalCtx, sub)
+		})
 		if idx < 0 {
 			idx = len(pushedExprs)
 			pushedExprs = append(pushedExprs, sub)
@@ -522,22 +520,14 @@ func (c *CopContextBase) initProjectionPlan(idxCols []*model.IndexColumn) {
 		if col.IsVirtualGenerated() {
 			continue
 		}
-		for i, info := range c.ScanColumnInfos {
-			if info.ID == col.ID {
-				keep[i] = true
-				break
-			}
+		if i := slices.IndexFunc(c.ScanColumnInfos, func(info *model.ColumnInfo) bool {
+			return info.ID == col.ID
+		}); i >= 0 {
+			keep[i] = true
 		}
 	}
 
-	pruned := false
-	for _, k := range keep {
-		if !k {
-			pruned = true
-			break
-		}
-	}
-	if !pruned {
+	if !slices.Contains(keep, false) {
 		return
 	}
 
@@ -610,10 +600,10 @@ func extractBeneficialPushdownExpr(pc expression.PushDownContext, scanColInfos [
 			return nil
 		}
 		if expression.ProjectionBenefitsFromPushedDown([]expression.Expression{sf}, len(scanColInfos)) {
-			for _, col := range expression.ExtractColumns(sf) {
-				if scanColInfos[col.Index].IsVirtualGenerated() {
-					return nil
-				}
+			if slices.ContainsFunc(expression.ExtractColumns(sf), func(col *expression.Column) bool {
+				return scanColInfos[col.Index].IsVirtualGenerated()
+			}) {
+				return nil
 			}
 			if expression.CanExprsPushDown(pc, []expression.Expression{sf}, kv.TiKV) {
 				return sf
