@@ -75,6 +75,7 @@ tonic-prost = "0.14"
 url = "2"
 
 [dev-dependencies]
+tikv-jemallocator = "0.7"
 clap = "2"
 env_logger = "0.10"
 fail = { version = "0.4", features = ["failpoints"] }

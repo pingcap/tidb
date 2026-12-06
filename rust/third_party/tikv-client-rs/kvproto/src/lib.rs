@@ -12,6 +12,11 @@
 #![allow(dead_code)]
 #![allow(rustdoc::bare_urls)]
 
+// Tests run on jemalloc, as TiDB's binaries do.
+#[cfg(test)]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 include!("generated/mod.rs");
 
 mod key_range;

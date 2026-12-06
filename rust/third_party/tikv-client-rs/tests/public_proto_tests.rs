@@ -2,6 +2,10 @@
 
 //! Downstream-crate checks for the public generated protocol boundary.
 
+// Runs on jemalloc, as TiDB's binaries do.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use prost::Message;
 use tikv_client::proto::coprocessor;
 use tikv_client::proto::{kvrpcpb, metapb};

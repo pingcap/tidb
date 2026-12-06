@@ -3,6 +3,10 @@
 #![type_length_limit = "8165158"]
 #![allow(clippy::result_large_err)]
 
+// Runs on jemalloc, as TiDB's binaries do.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 mod common;
 
 use tikv_client::Config;

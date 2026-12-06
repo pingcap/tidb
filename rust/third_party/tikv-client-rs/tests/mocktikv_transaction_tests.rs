@@ -2,6 +2,10 @@
 
 //! Downstream-crate behavioral checks for the public mock TiKV test facade.
 
+// Runs on jemalloc, as TiDB's binaries do.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use std::sync::Arc;
 
 use tikv_client::testutils::{bootstrap_with_single_store, new_mock_tikv, Keyspace, MockPdClient};

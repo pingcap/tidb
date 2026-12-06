@@ -2,6 +2,10 @@
 
 //! Ordinary downstream-crate gate for client-go's injected client path.
 
+// Runs on jemalloc, as TiDB's binaries do.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use std::any::Any;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;

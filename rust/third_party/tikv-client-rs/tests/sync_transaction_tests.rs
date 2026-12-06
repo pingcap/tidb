@@ -5,6 +5,10 @@
 //!
 //! These tests mirror the async TransactionClient tests but use the synchronous API.
 
+// Runs on jemalloc, as TiDB's binaries do.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 mod common;
 use common::*;
 use serial_test::serial;

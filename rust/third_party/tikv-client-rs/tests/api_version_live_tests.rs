@@ -3,6 +3,10 @@
 #![cfg(feature = "integration-tests")]
 #![allow(clippy::result_large_err)]
 
+// Runs on jemalloc, as TiDB's binaries do.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use std::env;
 use tikv_client::{Config, Key, RawClient, Result, TransactionClient};
 
