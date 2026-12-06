@@ -11312,3 +11312,33 @@ fn explain_of_alter_table_follows_go() {
     let error = session.run("EXPLAIN ANALYZE ALTER TABLE t ADD COLUMN b INT").unwrap_err().to_mysql_error();
     assert_eq!(error.code, 1060, "{}", error.message);
 }
+
+/// Go `TestSingleScanUnderJoin` (b7007a1a7ef): join reorder derives stats,
+/// and with them `IsSingleScan`, before the last column pruning, so an
+/// index covering the query once its conditions are pushed down was read
+/// with a needless table lookup under a join.
+#[test]
+fn single_scan_under_join_like_go() {
+    let mut session = Session::new();
+    for sql in [
+        "create table t (id int primary key, b int, c varchar(20), d int, key ibc(b, c(5)))",
+        "create table k (id int primary key)",
+        "insert into t values (1, 1, null, 1), (2, 1, 'abcdefg', 2), (3, 1, null, 3), (4, 2, null, 4)",
+        "insert into k values (1), (2), (3), (4)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (sql, single_scan, result) in [
+        ("select /*+ use_index(t, ibc) hash_join(t) */ count(*) from k join t on t.id = k.id where t.b = 1 and t.c is null", true, vec![vec!["2"]]),
+        ("select /*+ use_index(t, ibc) merge_join(t) */ k.id from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", true, vec![vec!["1"], vec!["3"]]),
+        ("select /*+ inl_join(t) use_index(t, ibc) */ k.id, t.id from k join t on t.b = k.id where t.c is null order by k.id, t.id", true, vec![vec!["1", "1"], vec!["1", "3"], vec!["2", "4"]]),
+        ("select /*+ use_index(t, ibc) hash_join(t) */ k.id, t.d from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", false, vec![vec!["1", "1"], vec!["3", "3"]]),
+        ("select /*+ use_index(t, ibc) hash_join(t) */ k.id, t.c from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", false, vec![vec!["1", "NULL"], vec!["3", "NULL"]]),
+        ("select /*+ use_index(t, ibc) hash_join(t) */ k.id from k join t on t.id = k.id where t.b = 1 and t.c = 'abcdefg' order by k.id", false, vec![vec!["2"]]),
+    ] {
+        let plan = format!("{:?}", row_text(session.run(&format!("explain format = 'brief' {sql}"))));
+        assert!(plan.contains("index:ibc"), "{sql}: {plan}");
+        assert_eq!(!plan.contains("IndexLookUp"), single_scan, "{sql}: {plan}");
+        assert_eq!(row_text(session.run(sql)), result, "{sql}");
+    }
+}

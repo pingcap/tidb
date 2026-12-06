@@ -1481,6 +1481,33 @@ impl DataSource {
     }
 }
 
+impl crate::DataSource {
+    /// Go `refreshSingleScanOfIndexPaths` (b7007a1a7ef): recompute
+    /// `IsSingleScan` of the index paths after column pruning changed
+    /// `ColsRequiringFullLen`. Stats -- and with them `IsSingleScan` -- can
+    /// be derived before the last column pruning (join reorder), while a
+    /// column only a pushed-down condition reads still required full length.
+    /// A shared derived path is an entry of `AllPossibleAccessPaths`; an
+    /// index-merge one has partial paths, which Go skips.
+    pub fn refresh_single_scan_of_index_paths(&mut self, opt_prefix_index_single_scan: bool) {
+        if self.base.base.stats_info().is_none() {
+            // Stats are derived later, after the last column pruning.
+            return;
+        }
+        for position in 0..self.all_possible_access_paths.len() {
+            let path = &self.all_possible_access_paths[position];
+            let Some(index) = path.index_info().filter(|index| !index.read().mv_index).cloned() else {
+                continue;
+            };
+            if !path.partial_index_paths.is_empty() || !path.partial_alternative_index_paths.is_empty() {
+                continue;
+            }
+            let single_scan = index_path_is_single_scan(self, &index, opt_prefix_index_single_scan);
+            self.all_possible_access_paths[position].is_single_scan = Some(single_scan);
+        }
+    }
+}
+
 /// Go `DataSource.IsSingleScan`: parent outputs require complete values;
 /// a direct IS NULL argument can use a prefix when the session allows it.
 pub fn index_path_is_single_scan(

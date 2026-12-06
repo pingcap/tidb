@@ -1242,6 +1242,9 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             LogicalPlan::DataSource(op) => {
                 op.prune_columns_local(&parent_used_cols, &mut own_schema);
                 set_own_schema(node, own_schema);
+                if let LogicalPlan::DataSource(op) = &mut *node {
+                    op.refresh_single_scan_of_index_paths(self.ctx.opt_prefix_index_single_scan);
+                }
                 Descend::Stop(())
             }
             // Go `LogicalCTE.PruneColumns` (`logical_cte.go:132`), whose whole
