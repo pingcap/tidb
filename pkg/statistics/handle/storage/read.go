@@ -17,6 +17,8 @@ package storage
 import (
 	"context"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -1068,4 +1070,309 @@ func convertBoundFromBlob(ctx types.Context, blob types.Datum, tp *types.FieldTy
 		return ret, errors.Trace(err)
 	}
 	return blob.ConvertTo(ctx, tp)
+}
+
+const defaultStatsBatchPartitionLimit = 256
+
+var statsBatchPartitionLimit atomic.Int64
+
+func getStatsBatchPartitionLimit() int {
+	if limit := int(statsBatchPartitionLimit.Load()); limit > 0 {
+		return limit
+	}
+	return defaultStatsBatchPartitionLimit
+}
+
+// SetStatsBatchPartitionLimitForTest overrides the per-query partition batch
+// size in tests and returns a function that restores the previous value.
+func SetStatsBatchPartitionLimitForTest(limit int) func() {
+	if limit <= 0 {
+		return func() {}
+	}
+	old := statsBatchPartitionLimit.Swap(int64(limit))
+	return func() {
+		statsBatchPartitionLimit.Store(old)
+	}
+}
+
+func formatInt64List(ids []int64) string {
+	var b strings.Builder
+	b.Grow(len(ids) * 8)
+	for i, id := range ids {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatInt(id, 10))
+	}
+	return b.String()
+}
+
+// PartitionHistMeta holds per-(partition, hist_id) metadata loaded from mysql.stats_histograms.
+type PartitionHistMeta struct {
+	DistinctCount int64
+	Version       uint64
+	NullCount     int64
+	TotColSize    int64
+	Correlation   float64
+}
+
+// PartitionHistPresence records which partitions and (partition, hist_id) pairs
+// exist in mysql.stats_histograms.
+type PartitionHistPresence struct {
+	HasAny   map[int64]struct{}
+	Existing map[[2]int64]struct{}
+}
+
+// StatsMetaCountAndModifyCountBatch sums count and modify_count across tableIDs from mysql.stats_meta.
+func StatsMetaCountAndModifyCountBatch(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	tableIDs []int64,
+) (totalCount, totalModifyCount int64, err error) {
+	batchLimit := getStatsBatchPartitionLimit()
+	for start := 0; start < len(tableIDs); start += batchLimit {
+		end := min(start+batchLimit, len(tableIDs))
+		sql := "select count, modify_count from mysql.stats_meta where table_id in (" + formatInt64List(tableIDs[start:end]) + ")"
+		rows, _, err := util.ExecRowsWithCtx(ctx, sctx, sql)
+		if err != nil {
+			return 0, 0, err
+		}
+		for _, row := range rows {
+			totalCount += int64(row.GetUint64(0))
+			totalModifyCount += row.GetInt64(1)
+		}
+	}
+	return totalCount, totalModifyCount, nil
+}
+
+// PartitionHistPresenceBatch loads the set of existing partitions and
+// (table_id, hist_id) pairs for tableIDs and isIndex from mysql.stats_histograms.
+func PartitionHistPresenceBatch(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	tableIDs []int64,
+	isIndex int,
+) (PartitionHistPresence, error) {
+	p := PartitionHistPresence{
+		HasAny:   make(map[int64]struct{}, len(tableIDs)),
+		Existing: make(map[[2]int64]struct{}, len(tableIDs)*4),
+	}
+	batchLimit := getStatsBatchPartitionLimit()
+	for start := 0; start < len(tableIDs); start += batchLimit {
+		end := min(start+batchLimit, len(tableIDs))
+		sql := "select table_id, hist_id from mysql.stats_histograms where table_id in (" +
+			formatInt64List(tableIDs[start:end]) + ") and is_index = %?"
+		rows, _, err := util.ExecRowsWithCtx(ctx, sctx, sql, isIndex)
+		if err != nil {
+			return PartitionHistPresence{}, err
+		}
+		for _, row := range rows {
+			tid := row.GetInt64(0)
+			hid := row.GetInt64(1)
+			p.HasAny[tid] = struct{}{}
+			p.Existing[[2]int64{tid, hid}] = struct{}{}
+		}
+	}
+	return p, nil
+}
+
+// FMSketchBatchFromStorage streams FMSketches for tableIDs for one
+// (isIndex, histID) in bounded chunks, invoking onChunk once per chunk so
+// callers do not retain all partitions' sketches simultaneously.
+func FMSketchBatchFromStorage(
+	sctx sessionctx.Context,
+	tableIDs []int64,
+	isIndex int64,
+	histID int64,
+	onChunk func(chunkPartIDs []int64, fmByPart map[int64]*statistics.FMSketch) error,
+) error {
+	batchLimit := getStatsBatchPartitionLimit()
+	for start := 0; start < len(tableIDs); start += batchLimit {
+		end := min(start+batchLimit, len(tableIDs))
+		chunkIDs := tableIDs[start:end]
+		sql := "select table_id, value from mysql.stats_fm_sketch where table_id in (" +
+			formatInt64List(chunkIDs) + ") and is_index = %? and hist_id = %?"
+		rows, _, err := util.ExecRows(sctx, sql, isIndex, histID)
+		if err != nil {
+			return err
+		}
+		fmByPart := make(map[int64]*statistics.FMSketch, len(rows))
+		for _, row := range rows {
+			fms, err := statistics.DecodeFMSketch(row.GetBytes(1))
+			if err != nil {
+				return err
+			}
+			fmByPart[row.GetInt64(0)] = fms
+		}
+		if err := onChunk(chunkIDs, fmByPart); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LoadHistogramsBatch loads Histograms from mysql.stats_histograms and
+// mysql.stats_buckets for all tableIDs for one (isIndex, histID). Histogram
+// metadata is queried per chunk immediately before buckets to keep the
+// meta-vs-buckets window narrow.
+func LoadHistogramsBatch(
+	sctx sessionctx.Context,
+	tableIDs []int64,
+	isIndex int,
+	histID int64,
+	tableInfo *model.TableInfo,
+) (map[int64]*statistics.Histogram, error) {
+	res := make(map[int64]*statistics.Histogram, len(tableIDs))
+	if len(tableIDs) == 0 {
+		return res, nil
+	}
+	var origTp *types.FieldType
+	if isIndex == 0 {
+		var tp types.FieldType
+		for _, colInfo := range tableInfo.Columns {
+			if histID == colInfo.ID {
+				tp = colInfo.FieldType
+				break
+			}
+		}
+		origTp = &tp
+	} else {
+		origTp = types.NewFieldType(mysql.TypeBlob)
+	}
+	boundTp := origTp
+	if isIndex == 0 && boundTp.EvalType() == types.ETString && boundTp.GetType() != mysql.TypeEnum && boundTp.GetType() != mysql.TypeSet {
+		boundTp = types.NewFieldType(mysql.TypeBlob)
+	}
+
+	batchLimit := getStatsBatchPartitionLimit()
+	for start := 0; start < len(tableIDs); start += batchLimit {
+		end := min(start+batchLimit, len(tableIDs))
+		chunkIDs := tableIDs[start:end]
+		idList := formatInt64List(chunkIDs)
+
+		metaSQL := "select table_id, distinct_count, version, null_count, tot_col_size, correlation from mysql.stats_histograms where table_id in (" +
+			idList + ") and is_index = %? and hist_id = %?"
+		metaRows, _, err := util.ExecRowsWithCtx(util.StatsCtx, sctx, metaSQL, isIndex, histID)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		metaByPart := make(map[int64]PartitionHistMeta, len(metaRows))
+		for _, row := range metaRows {
+			metaByPart[row.GetInt64(0)] = PartitionHistMeta{
+				DistinctCount: row.GetInt64(1),
+				Version:       row.GetUint64(2),
+				NullCount:     row.GetInt64(3),
+				TotColSize:    row.GetInt64(4),
+				Correlation:   row.GetFloat64(5),
+			}
+		}
+
+		bucketSQL := "select table_id, count, repeats, lower_bound, upper_bound, ndv from mysql.stats_buckets where table_id in (" +
+			idList + ") and is_index = %? and hist_id = %? order by table_id, bucket_id"
+		rows, fields, err := util.ExecRowsWithCtx(util.StatsCtx, sctx, bucketSQL, isIndex == 1, histID)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		totalCounts := make(map[int64]int64, len(chunkIDs))
+		for i := range rows {
+			tid := rows[i].GetInt64(0)
+			hg, exists := res[tid]
+			if !exists {
+				meta, ok := metaByPart[tid]
+				if !ok {
+					continue
+				}
+				var totColSize int64
+				var corr float64
+				if isIndex == 0 {
+					totColSize = meta.TotColSize
+					corr = meta.Correlation
+				}
+				tpCopy := *origTp
+				hg = statistics.NewHistogram(histID, meta.DistinctCount, meta.NullCount, meta.Version, &tpCopy, 0, totColSize)
+				hg.Correlation = corr
+				res[tid] = hg
+			}
+			count := rows[i].GetInt64(1)
+			repeats := rows[i].GetInt64(2)
+			var lowerBound, upperBound types.Datum
+			if isIndex != 0 {
+				lowerBound = rows[i].GetDatum(3, &fields[3].Column.FieldType)
+				upperBound = rows[i].GetDatum(4, &fields[4].Column.FieldType)
+			} else {
+				d := rows[i].GetDatum(3, &fields[3].Column.FieldType)
+				lowerBound, err = convertBoundFromBlob(statistics.UTCWithAllowInvalidDateCtx, d, boundTp)
+				if err != nil {
+					return nil, errors.Trace(err)
+				}
+				d = rows[i].GetDatum(4, &fields[4].Column.FieldType)
+				upperBound, err = convertBoundFromBlob(statistics.UTCWithAllowInvalidDateCtx, d, boundTp)
+				if err != nil {
+					return nil, errors.Trace(err)
+				}
+			}
+			totalCounts[tid] += count
+			hg.AppendBucketWithNDV(&lowerBound, &upperBound, totalCounts[tid], repeats, rows[i].GetInt64(5))
+		}
+		for _, tid := range chunkIDs {
+			hg, exists := res[tid]
+			if !exists {
+				meta, ok := metaByPart[tid]
+				if !ok {
+					continue
+				}
+				var totColSize int64
+				var corr float64
+				if isIndex == 0 {
+					totColSize = meta.TotColSize
+					corr = meta.Correlation
+				}
+				tpCopy := *origTp
+				hg = statistics.NewHistogram(histID, meta.DistinctCount, meta.NullCount, meta.Version, &tpCopy, 0, totColSize)
+				hg.Correlation = corr
+				res[tid] = hg
+			}
+			hg.PreCalculateScalar()
+		}
+	}
+	return res, nil
+}
+
+// TopNBatchFromStorage loads TopN entries from mysql.stats_top_n for all tableIDs for one (isIndex, histID).
+func TopNBatchFromStorage(
+	sctx sessionctx.Context,
+	tableIDs []int64,
+	isIndex int,
+	histID int64,
+) (map[int64]*statistics.TopN, error) {
+	res := make(map[int64]*statistics.TopN, len(tableIDs))
+	if len(tableIDs) == 0 {
+		return res, nil
+	}
+	batchLimit := getStatsBatchPartitionLimit()
+	for start := 0; start < len(tableIDs); start += batchLimit {
+		end := min(start+batchLimit, len(tableIDs))
+		query := statsSelectPrefix(kv.PriorityHigh) + "table_id, value, count from mysql.stats_top_n where table_id in (" +
+			formatInt64List(tableIDs[start:end]) + ") and is_index = %? and hist_id = %?"
+		rows, _, err := util.ExecRowsWithCtx(util.StatsCtx, sctx, query, isIndex == 1, histID)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			tid := row.GetInt64(0)
+			topN := res[tid]
+			if topN == nil {
+				topN = statistics.NewTopN(4)
+				res[tid] = topN
+			}
+			val := row.GetBytes(1)
+			data := make([]byte, len(val))
+			copy(data, val)
+			topN.AppendTopN(data, row.GetUint64(2))
+		}
+	}
+	for _, topN := range res {
+		topN.Sort()
+	}
+	return res, nil
 }
