@@ -342,6 +342,11 @@ func checkTruthTable(bits uint64, table []uint64) bool {
 	return false
 }
 
+// IsFlightRecorderEnabled reports whether the global HTTP flight recorder is active.
+func IsFlightRecorderEnabled() bool {
+	return globalHTTPFlightRecorder.Load() != nil
+}
+
 // CheckFlightRecorderDumpTrigger checks if the flight recorder should dump based on the trigger configuration.
 func CheckFlightRecorderDumpTrigger(ctx context.Context, triggerName string, check func(*DumpTriggerConfig) bool) {
 	flightRecorder := globalHTTPFlightRecorder.Load()
