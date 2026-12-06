@@ -223,9 +223,12 @@ tidb-ingestor-simplesst = { path = "../tidb-ingestor-simplesst" }
 tidb-objstore = { path = "../tidb-objstore" }
 tidb-ingestor-globalsort = { path = "../tidb-ingestor-globalsort" }
 tidb-ddl-ingest = { path = "../tidb-ddl-ingest" }
-# Go tests always build with the `intest` tag; without it a lone `-p tidb-server`
-# run defaults tidb_redact_log to ON (Go 47dc1214658) and differs from the gate.
-tidb-build-tags = { path = "../tidb-build-tags", features = ["failpoints", "intest"] }
+# No `intest` here: the integration-corpus replay in these tests stands in for
+# the `make server` binary Go's integration runner records with, which is not
+# built with the intest tag (it bootstraps tidb_enable_auto_analyze ON). The gate
+# unifies `intest` into the unit suites through other crates; a lone run of a
+# test that needs it passes `--features tidb-intest/intest`.
+tidb-build-tags = { path = "../tidb-build-tags", features = ["failpoints"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 prost.workspace = true
 # The TLS tests act as a real client against this node's own material.
