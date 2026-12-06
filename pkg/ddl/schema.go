@@ -220,9 +220,6 @@ func checkSchemaReadOnlyCompatibility(ctx context.Context) error {
 }
 
 func (w *worker) onModifySchemaReadOnly(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
-	// Publish the database flag and its schema diff atomically, including when
-	// a step panics after updating the database metadata.
-	jobCtx.mustRollbackTxnOnError = true
 	args, err := model.GetModifySchemaArgs(job)
 	if err != nil {
 		job.State = model.JobStateCancelled
@@ -497,18 +494,16 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 			mviewIDs           []int64
 			mlogIDs            []int64
 			allDroppedTableIDs []int64
-			affinityErr        error
+			hasAffinityTables  bool
 		)
-		affinityGroupIDs := make(map[string]struct{})
 		allDroppedTableIDs = make([]int64, 0)
-		codec := jobCtx.store.GetCodec()
 		err = metaMut.IterTables(job.SchemaID, func(tblInfo *model.TableInfo) error {
 			if err := jobCtx.stepCtx.Err(); err != nil {
 				return err
 			}
 			miniTables = append(miniTables, notifier.NewMiniTableInfoForSchemaEvent(tblInfo))
-			if tblInfo.Affinity != nil && affinityErr == nil {
-				affinityErr = collectTableAffinityGroupIDs(codec, tblInfo, affinityGroupIDs)
+			if tblInfo.Affinity != nil {
+				hasAffinityTables = true
 			}
 			if tblInfo.MaterializedView != nil {
 				mviewIDs = append(mviewIDs, tblInfo.ID)
@@ -523,26 +518,15 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 			return ver, errors.Trace(err)
 		}
 
-		// Best-effort cleanup - log errors but continue with DROP DATABASE
-		if affinityErr == nil {
-			affinityErr = batchDeleteTableAffinityGroups(jobCtx, affinityGroupIDs)
-		}
-		if affinityErr != nil {
-			logutil.DDLLogger().Warn("failed to delete affinity groups for batch tables, but operation will continue",
-				zap.Error(affinityErr),
-				zap.Int64("databaseID", dbInfo.ID))
-		}
-
-		// Clean up masking policies for all tables in the dropped database.
-		if err := w.dropMaskingPoliciesByDBName(jobCtx, job.SchemaName); err != nil {
-			logutil.DDLLogger().Warn("failed to delete masking policies for database, but operation will continue",
-				zap.Error(err),
-				zap.String("dbName", job.SchemaName))
-		}
+		// Keep affinity groups until delete-range GC so flashback/recover can retain
+		// the dropped database's affinity groups. doGCAffinityGroups removes them later.
 
 		err = metaMut.UpdateDatabase(dbInfo)
 		if err != nil {
 			return ver, errors.Trace(err)
+		}
+		if err := w.dropMaskingPoliciesByDBName(jobCtx, dbInfo.Name.L); err != nil {
+			return ver, err
 		}
 		// we only drop meta key of database, but not drop tables' meta keys.
 		if err = metaMut.DropDatabase(dbInfo.ID); err != nil {
@@ -583,6 +567,7 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 		// Finish this job.
 		job.FillFinishedArgs(&model.DropSchemaArgs{
 			AllDroppedTableIDs: allDroppedTableIDs,
+			HasAffinityTables:  &hasAffinityTables,
 		})
 		job.FinishDBJob(model.JobStateDone, model.StateNone, ver, dbInfo)
 	default:
@@ -632,6 +617,17 @@ func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64,
 				return ver, errors.Errorf("disable gc failed, try again later. err: %v", err)
 			}
 		}
+		if err = setRecoverGCBarrier(jobCtx.stepCtx, w, job.ID, recoverSchemaInfo.SnapshotTS); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+		renewCtx, stopBarrierRenew, barrierRenewErr := startRecoverGCBarrierRenewer(jobCtx.stepCtx, w, job.ID, recoverSchemaInfo.SnapshotTS)
+		defer stopBarrierRenew()
+		origStepCtx := jobCtx.stepCtx
+		jobCtx.stepCtx = renewCtx
+		defer func() {
+			jobCtx.stepCtx = origStepCtx
+		}()
 
 		recoverTbls := recoverSchemaInfo.RecoverTableInfos
 		if recoverSchemaInfo.LoadTablesOnExecute {
@@ -641,14 +637,20 @@ func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64,
 			tables, err2 := snapMeta.ListTables(jobCtx.stepCtx, sid)
 			if err2 != nil {
 				job.State = model.JobStateCancelled
-				return ver, errors.Trace(err2)
+				return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err2)
+			}
+			if err = cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, nil); err != nil {
+				return ver, err
 			}
 			recoverTbls = make([]*model.RecoverTableInfo, 0, len(tables))
 			for _, tblInfo := range tables {
+				if err = cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, nil); err != nil {
+					return ver, err
+				}
 				autoIDs, err3 := snapMeta.GetAutoIDAccessors(sid, tblInfo.ID).Get()
 				if err3 != nil {
 					job.State = model.JobStateCancelled
-					return ver, errors.Trace(err3)
+					return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err3)
 				}
 				recoverTbls = append(recoverTbls, &model.RecoverTableInfo{
 					SchemaID:      sid,
@@ -664,48 +666,64 @@ func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64,
 
 		if schemaInfo.Name.L != recoverSchemaInfo.OldSchemaName.L {
 			for _, recoverInfo := range recoverTbls {
+				if err = cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, nil); err != nil {
+					return ver, err
+				}
 				if err = rewriteRecoveredViewSchema(recoverInfo.TableInfo, recoverSchemaInfo.OldSchemaName, schemaInfo.Name); err != nil {
 					job.State = model.JobStateCancelled
-					return ver, errors.Trace(err)
+					return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 				}
 			}
 		}
 
+		if err = cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, nil); err != nil {
+			return ver, err
+		}
 		dbInfo := schemaInfo.Clone()
 		dbInfo.State = model.StatePublic
 		err = jobCtx.metaMut.CreateDatabase(dbInfo)
 		if err != nil {
-			return ver, errors.Trace(err)
+			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 		}
 		// check GC safe point
 		err = checkSafePoint(w, recoverSchemaInfo.SnapshotTS)
 		if err != nil {
 			job.State = model.JobStateCancelled
-			return ver, errors.Trace(err)
+			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
+		}
+
+		if err = w.removeRecoverSchemaGCDeleteRange(jobCtx, recoverSchemaInfo.DropJobID, recoverTbls); err != nil {
+			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 		}
 
 		for _, recoverInfo := range recoverTbls {
+			if err = cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, nil); err != nil {
+				return ver, err
+			}
 			if recoverInfo.TableInfo.TTLInfo != nil {
 				// force disable TTL job schedule for recovered table
 				recoverInfo.TableInfo.TTLInfo.Enable = false
 			}
-			ver, err = w.recoverTable(jobCtx.stepCtx, jobCtx.metaMut, job, recoverInfo)
+			ver, err = w.recoverTable(jobCtx, jobCtx.metaMut, job, recoverInfo)
 			if err != nil {
-				return ver, errors.Trace(err)
+				return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 			}
 		}
 		if err = w.recoverSchemaMaterializedViewInfos(jobCtx, recoverTbls, recoverSchemaInfo.SnapshotTS); err != nil {
 			if dbterror.ErrInvalidDDLJob.Equal(err) {
 				job.State = model.JobStateCancelled
 			}
-			return ver, errors.Trace(err)
+			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
+		}
+		if err = cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, nil); err != nil {
+			return ver, err
 		}
 		schemaInfo.State = model.StatePublic
 		// use to update InfoSchema
 		job.SchemaID = schemaInfo.ID
 		ver, err = updateSchemaVersion(jobCtx, job)
 		if err != nil {
-			return ver, errors.Trace(err)
+			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 		}
 		// Finish this job.
 		job.FinishDBJob(model.JobStateDone, model.StatePublic, ver, schemaInfo)
@@ -715,6 +733,35 @@ func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64,
 		return ver, errors.Errorf("invalid db state %v", schemaInfo.State)
 	}
 	return ver, errors.Trace(err)
+}
+
+// removeRecoverSchemaGCDeleteRange deletes gc_delete_range entries once per
+// shared DropJobID for the database recovery instead of repeating per table.
+func (w *worker) removeRecoverSchemaGCDeleteRange(
+	jobCtx *jobContext,
+	schemaDropJobID int64,
+	recoverTbls []*model.RecoverTableInfo,
+) error {
+	if schemaDropJobID != 0 {
+		return w.removeRecoverGCDeleteRange(jobCtx, schemaDropJobID)
+	}
+	if len(recoverTbls) == 0 {
+		return nil
+	}
+	seenDropJobIDs := make(map[int64]struct{}, 1)
+	for _, recoverInfo := range recoverTbls {
+		if recoverInfo.DropJobID == 0 {
+			continue
+		}
+		if _, ok := seenDropJobIDs[recoverInfo.DropJobID]; ok {
+			continue
+		}
+		seenDropJobIDs[recoverInfo.DropJobID] = struct{}{}
+		if err := w.removeRecoverGCDeleteRange(jobCtx, recoverInfo.DropJobID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (w *worker) dropSchemaTTLTablesFromExternalWorkload(

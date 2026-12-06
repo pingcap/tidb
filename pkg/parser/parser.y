@@ -480,6 +480,9 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	full                       "FULL"
 	function                   "FUNCTION"
 	general                    "GENERAL"
+	geomCollection             "GEOMCOLLECTION"
+	geometry                   "GEOMETRY"
+	geometryCollection         "GEOMETRYCOLLECTION"
 	global                     "GLOBAL"
 	grants                     "GRANTS"
 	handler                    "HANDLER"
@@ -516,6 +519,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	lastBackup                 "LAST_BACKUP"
 	less                       "LESS"
 	level                      "LEVEL"
+	lineString                 "LINESTRING"
 	list                       "LIST"
 	loadStats                  "LOAD_STATS"
 	local                      "LOCAL"
@@ -544,6 +548,9 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	modify                     "MODIFY"
 	monitor                    "MONITOR"
 	month                      "MONTH"
+	multiLineString            "MULTILINESTRING"
+	multiPoint                 "MULTIPOINT"
+	multiPolygon               "MULTIPOLYGON"
 	names                      "NAMES"
 	national                   "NATIONAL"
 	ncharType                  "NCHAR"
@@ -594,6 +601,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	plugins                    "PLUGINS"
 	point                      "POINT"
 	policy                     "POLICY"
+	polygon                    "POLYGON"
 	preceding                  "PRECEDING"
 	prepare                    "PREPARE"
 	preserve                   "PRESERVE"
@@ -684,6 +692,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	sqlTsiSecond               "SQL_TSI_SECOND"
 	sqlTsiWeek                 "SQL_TSI_WEEK"
 	sqlTsiYear                 "SQL_TSI_YEAR"
+	srid                       "SRID"
 	start                      "START"
 	statsAutoRecalc            "STATS_AUTO_RECALC"
 	statsColChoice             "STATS_COL_CHOICE"
@@ -1604,6 +1613,8 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	FloatingPointType                      "Approximate value types"
 	BitValueType                           "bit value types"
 	StringType                             "String types"
+	GeometryTypeName                       "Geometry type names"
+	GeometrySubtypeName                    "Geometry subtype names"
 	BlobType                               "Blob types"
 	TextType                               "Text types"
 	DateAndTimeType                        "Date and Time types"
@@ -1728,6 +1739,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	GlobalOrLocalOpt  "GLOBAL, LOCAL or empty"
 
 %type	<ident>
+	AffinityPolicyLiteral           "Affinity policy clause and value"
 	Identifier                      "identifier or unreserved keyword"
 	NotKeywordToken                 "Tokens not mysql keyword but treated specially"
 	UnReservedKeyword               "MySQL unreserved keywords"
@@ -1858,7 +1870,15 @@ AlterTableStmt:
 	{
 		specs := $5.([]*ast.AlterTableSpec)
 		if $6 != nil {
-			specs = append(specs, $6.(*ast.AlterTableSpec))
+			spec := $6.(*ast.AlterTableSpec)
+			if spec.Tp == ast.AlterTableAffinityPolicy || spec.Tp == ast.AlterTablePartitionAffinityPolicy {
+				if len(specs) > 1 || (len(specs) == 1 && specs[0].Tp != ast.AlterTableAlgorithm) {
+					yylex.AppendError(yylex.Errorf("AFFINITY_POLICY must be the only ALTER TABLE action"))
+					return 1
+				}
+				spec.SetNoBackslashEscapes(parser.lexer.sqlMode.HasNoBackslashEscapesMode())
+			}
+			specs = append(specs, spec)
 		}
 		$$ = &ast.AlterTableStmt{
 			Table: $4.(*ast.TableName),
@@ -2371,6 +2391,21 @@ AlterTableSpecSingleOpt:
 			AttributesSpec: $3.(*ast.AttributesSpec),
 		}
 	}
+|	AffinityPolicyLiteral
+	{
+		$$ = &ast.AlterTableSpec{
+			Tp:             ast.AlterTableAffinityPolicy,
+			AffinityPolicy: $1,
+		}
+	}
+|	"PARTITION" Identifier AffinityPolicyLiteral
+	{
+		$$ = &ast.AlterTableSpec{
+			Tp:             ast.AlterTablePartitionAffinityPolicy,
+			PartitionNames: []ast.CIStr{ast.NewCIStr($2)},
+			AffinityPolicy: $3,
+		}
+	}
 |	"PARTITION" Identifier PartDefOptionList
 	{
 		$$ = &ast.AlterTableSpec{
@@ -2392,6 +2427,18 @@ LocationLabelList:
 	}
 |	"LOCATION" "LABELS" StringList
 	{
+		$$ = $3
+	}
+
+AffinityPolicyLiteral:
+	identifier EqOpt stringLit
+	{
+		// Keep AFFINITY_POLICY an ordinary identifier outside this clause.
+		first := parser.src[parser.yyVAL.offset]
+		if !strings.EqualFold($1, "AFFINITY_POLICY") || first == '`' || first == '"' {
+			yylex.AppendError(yylex.Errorf("expected AFFINITY_POLICY"))
+			return 1
+		}
 		$$ = $3
 	}
 
@@ -4196,6 +4243,24 @@ ColumnOption:
 		}
 		$$ = &ast.ColumnOption{Tp: ast.ColumnOptionMariaDBRowEnd}
 	}
+|	"SRID" NUM
+	{
+		srid := getUint64FromNUM($2)
+		if srid > 0xffffffff { // math.MaxUint32
+			yylex.AppendError(ErrDataOutOfRange.GenWithStackByArgs("SRID", "SRID"))
+			return 1
+		}
+		$$ = &ast.ColumnOption{Tp: ast.ColumnOptionSRID, SRID: uint32(srid)}
+	}
+|	"SRID" hexLit
+	{
+		srid, ok := getUint64FromBinaryLiteral($2.(ast.BinaryLiteral))
+		if !ok || srid > 0xffffffff { // math.MaxUint32
+			yylex.AppendError(ErrDataOutOfRange.GenWithStackByArgs("SRID", "SRID"))
+			return 1
+		}
+		$$ = &ast.ColumnOption{Tp: ast.ColumnOptionSRID, SRID: uint32(srid)}
+	}
 
 AutoRandomOpt:
 	{
@@ -4311,6 +4376,21 @@ ConstraintElem:
 	{
 		c := &ast.Constraint{
 			Tp:           ast.ConstraintFulltext,
+			Keys:         $5.([]*ast.IndexPartSpecification),
+			Name:         $3.(*ast.NullString).String,
+			IsEmptyIndex: $3.(*ast.NullString).Empty,
+		}
+		if $7 != nil {
+			c.Option = $7.(*ast.IndexOption)
+		} else {
+			c.Option = &ast.IndexOption{}
+		}
+		$$ = c
+	}
+|	"SPATIAL" KeyOrIndexOpt IndexName '(' IndexPartSpecificationList ')' IndexOptionList
+	{
+		c := &ast.Constraint{
+			Tp:           ast.ConstraintSpatial,
 			Keys:         $5.([]*ast.IndexPartSpecification),
 			Name:         $3.(*ast.NullString).String,
 			IsEmptyIndex: $3.(*ast.NullString).Empty,
@@ -8287,6 +8367,15 @@ UnReservedKeyword:
 |	"PAGE_COMPRESSION_LEVEL"
 |	"TRANSACTIONAL"
 |	"IETF_QUOTES"
+|	"GEOMCOLLECTION"
+|	"GEOMETRY"
+|	"GEOMETRYCOLLECTION"
+|	"LINESTRING"
+|	"MULTILINESTRING"
+|	"MULTIPOINT"
+|	"MULTIPOLYGON"
+|	"POLYGON"
+|	"SRID"
 
 TiDBKeyword:
 	"ADMIN"
@@ -9327,16 +9416,23 @@ FunctionNameConflict:
 |	"DATE"
 |	"DATABASE"
 |	"DAY"
+|	"GEOMCOLLECTION"
+|	"GEOMETRYCOLLECTION"
 |	"HOUR"
 |	"IF"
 |	"LOG"
 |	"FORMAT"
 |	"LEFT"
+|	"LINESTRING"
 |	"MICROSECOND"
 |	"MINUTE"
 |	"MONTH"
+|	"MULTILINESTRING"
+|	"MULTIPOINT"
+|	"MULTIPOLYGON"
 |	builtinNow
 |	"POINT"
+|	"POLYGON"
 |	"QUARTER"
 |	"REPEAT"
 |	"REPLACE"
@@ -10306,6 +10402,15 @@ CastType:
 		tp := types.NewFieldType(mysql.TypeTiDBVectorFloat32)
 		tp.SetFlen($3.(int))
 		tp.SetDecimal(0)
+		tp.SetCharset(charset.CharsetBin)
+		tp.SetCollate(charset.CollationBin)
+		$$ = tp
+	}
+|	GeometrySubtypeName
+	{
+		tp := types.NewFieldType(mysql.TypeGeometry)
+		tp.SetGeometryType($1.(types.GeometryType))
+		tp.AddFlag(mysql.BinaryFlag)
 		tp.SetCharset(charset.CharsetBin)
 		tp.SetCollate(charset.CollationBin)
 		$$ = tp
@@ -13094,7 +13199,7 @@ ShowStmt:
 		$$ = &ast.ShowStmt{
 			Tp:           ast.ShowImportJobs,
 			ImportJobID:  &v,
-			ImportJobRaw: $2.(bool),
+			RawImportJob: $2.(bool),
 		}
 	}
 |	"SHOW" "DISTRIBUTION" "JOB" Int64Num
@@ -13466,7 +13571,7 @@ ShowTargetFilterable:
 	}
 |	ShowImportJobsTarget
 	{
-		$$ = &ast.ShowStmt{Tp: ast.ShowImportJobs, ImportJobRaw: $1.(bool)}
+		$$ = &ast.ShowStmt{Tp: ast.ShowImportJobs, RawImportJob: $1.(bool)}
 	}
 |	"DISTRIBUTION" "JOBS"
 	{
@@ -14841,6 +14946,56 @@ StringType:
 		tp.SetCharset(charset.CharsetBin)
 		tp.SetCollate(charset.CollationBin)
 		$$ = tp
+	}
+|	GeometryTypeName
+	{
+		tp := types.NewFieldType(mysql.TypeGeometry)
+		tp.SetGeometryType($1.(types.GeometryType))
+		tp.AddFlag(mysql.BinaryFlag)
+		tp.SetCharset(charset.CharsetBin)
+		tp.SetCollate(charset.CollationBin)
+		$$ = tp
+	}
+
+GeometryTypeName:
+	"GEOMETRY"
+	{
+		$$ = types.GeomGeometry
+	}
+|	GeometrySubtypeName
+
+GeometrySubtypeName:
+	"POINT"
+	{
+		$$ = types.GeomPoint
+	}
+|	"LINESTRING"
+	{
+		$$ = types.GeomLineString
+	}
+|	"POLYGON"
+	{
+		$$ = types.GeomPolygon
+	}
+|	"MULTIPOINT"
+	{
+		$$ = types.GeomMultiPoint
+	}
+|	"MULTILINESTRING"
+	{
+		$$ = types.GeomMultiLineString
+	}
+|	"MULTIPOLYGON"
+	{
+		$$ = types.GeomMultiPolygon
+	}
+|	"GEOMETRYCOLLECTION"
+	{
+		$$ = types.GeomGeometryCollection
+	}
+|	"GEOMCOLLECTION"
+	{
+		$$ = types.GeomGeometryCollection
 	}
 
 Char:
@@ -16220,7 +16375,25 @@ ExtendedPriv:
 	}
 
 RoleOrPrivElem:
-	PrivElem
+	"CREATE" "MASKING" "POLICY"
+	{
+		$$ = &ast.RoleOrPriv{
+			Symbols: "CREATE MASKING POLICY",
+		}
+	}
+|	"ALTER" "MASKING" "POLICY"
+	{
+		$$ = &ast.RoleOrPriv{
+			Symbols: "ALTER MASKING POLICY",
+		}
+	}
+|	"DROP" "MASKING" "POLICY"
+	{
+		$$ = &ast.RoleOrPriv{
+			Symbols: "DROP MASKING POLICY",
+		}
+	}
+|	PrivElem
 	{
 		$$ = &ast.RoleOrPriv{
 			Node: $1,

@@ -9,7 +9,6 @@ go_library(
     importpath = "github.com/pingcap/tidb/pkg/domain/affinity",
     visibility = ["//visibility:public"],
     deps = [
-        "//pkg/errno",
         "//pkg/util/logutil",
         "@com_github_pingcap_errors//:errors",
         "@com_github_tikv_pd_client//http",
@@ -20,15 +19,21 @@ go_library(
 go_test(
     name = "affinity_test",
     timeout = "short",
-    srcs = ["manager_test.go"],
+    srcs = [
+        "interface_test.go",
+        "manager_test.go",
+    ],
     embed = [":affinity"],
     flaky = True,
-    shard_count = 11,
+    shard_count = 23,
     deps = [
         "//pkg/errno",
         "//pkg/parser/terror",
+        "@com_github_pingcap_errors//:errors",
+        "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//mock",
         "@com_github_stretchr_testify//require",
         "@com_github_tikv_pd_client//http",
+        "@com_github_tikv_pd_client//servicediscovery",
     ],
 )

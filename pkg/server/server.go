@@ -150,6 +150,15 @@ type Server struct {
 	capability uint32
 	dom        *domain.Domain
 
+	statusInitOnce   sync.Once
+	statusInitCtx    context.Context
+	statusInitCancel context.CancelFunc
+
+	// statusMu serializes status service initialization and shutdown, including AutoID.
+	// Once statusClosed is set, no initializer may publish resources or add to statusWG.
+	statusMu       sync.Mutex
+	statusClosed   bool
+	statusWG       util.WaitGroupWrapper
 	statusAddr     string
 	statusListener net.Listener
 	statusServer   atomic.Pointer[http.Server]
@@ -670,9 +679,29 @@ func (*Server) checkAuditPlugin(clientConn *clientConn) error {
 	})
 }
 
+// Initialize independently of statusMu so shutdown can cancel an initializer
+// that is holding the lifecycle lock while waiting for its AutoID lease.
+func (s *Server) statusInitializationContext() context.Context {
+	s.statusInitOnce.Do(func() {
+		s.statusInitCtx, s.statusInitCancel = context.WithCancel(context.Background())
+	})
+	return s.statusInitCtx
+}
+
+func (s *Server) cancelStatusInitialization() {
+	s.statusInitializationContext()
+	s.statusInitCancel()
+}
+
 func (s *Server) startShutdown() {
 	logutil.BgLogger().Info("setting tidb-server to report unhealthy (shutting-down)")
 	s.health.Store(false)
+	s.cancelStatusInitialization()
+	// Finish any in-progress service initialization before Starter relinquishes
+	// AutoID ownership, and prevent pending initializers from starting it again.
+	s.statusMu.Lock()
+	s.statusClosed = true
+	s.statusMu.Unlock()
 	// give the load balancer a chance to receive a few unhealthy health reports
 	// before acquiring the s.rwlock and blocking connections.
 	waitTime := time.Duration(s.cfg.GracefulWaitBeforeShutdown) * time.Second
@@ -694,6 +723,7 @@ func (s *Server) enterShutdownMode() {
 }
 
 func (s *Server) closeListener() {
+	s.cancelStatusInitialization()
 	if s.listener != nil {
 		err := s.listener.Close()
 		terror.Log(errors.Trace(err))
@@ -704,6 +734,8 @@ func (s *Server) closeListener() {
 		terror.Log(errors.Trace(err))
 		s.socket = nil
 	}
+	s.statusMu.Lock()
+	s.statusClosed = true
 	if s.statusListener != nil {
 		if err := s.statusListener.Close(); err != nil && !stderrors.Is(err, net.ErrClosed) {
 			terror.Log(errors.Trace(err))
@@ -718,6 +750,7 @@ func (s *Server) closeListener() {
 		s.grpcServer.Stop()
 		s.grpcServer = nil
 	}
+	s.statusMu.Unlock()
 	if !deploymode.IsStarter() || s.StandbyController == nil {
 		s.AutoIDServiceClose()
 	}
@@ -751,10 +784,13 @@ func (s *Server) GetNeedRequestMgrFree() bool {
 // Close closes the server.
 func (s *Server) Close() {
 	s.startShutdown()
-	s.rwlock.Lock() // // prevent new connections
-	defer s.rwlock.Unlock()
+	s.rwlock.Lock() // prevent new connections
 	s.enterShutdownMode()
 	s.closeListener()
+	s.rwlock.Unlock()
+	// Startup callbacks may need rwlock. Join initialization and serving only
+	// after closing their resources and releasing the client-connection lock.
+	s.statusWG.Wait()
 }
 
 func (s *Server) registerConn(conn *clientConn) bool {
@@ -861,6 +897,9 @@ func (s *Server) onConn(conn *clientConn) {
 	}
 	defer releaseUserConnection()
 
+	// The handshake is complete. Start observing disconnects before publishing
+	// the connection, so KILL and shutdown cannot race with reader startup.
+	conn.pkt.StartReadLoop()
 	if !s.registerConn(conn) {
 		return
 	}
@@ -1117,9 +1156,7 @@ func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, ru
 			if err := conn.bufReadConn.SetWriteDeadline(time.Now()); err != nil {
 				logutil.BgLogger().Warn("error setting write deadline for kill.", zap.Error(err))
 			}
-			if err := conn.bufReadConn.SetReadDeadline(time.Now()); err != nil {
-				logutil.BgLogger().Warn("error setting read deadline for kill.", zap.Error(err))
-			}
+			conn.bufReadConn.AbortReads()
 		}
 		if normalCloseMsg != "" && s.StandbyController != nil {
 			tidbGatewayConnID := conn.attrs[tidbGatewayAttrsConnKey]
@@ -1174,11 +1211,6 @@ func (s *Server) KillAllConnections() {
 		conn.setStatus(connStatusShutdown)
 		if err := conn.closeWithoutLock(); err != nil {
 			terror.Log(err)
-		}
-		if conn.bufReadConn != nil {
-			if err := conn.bufReadConn.SetReadDeadline(time.Now()); err != nil {
-				logutil.BgLogger().Warn("error setting read deadline for kill.", zap.Error(err))
-			}
 		}
 		killQuery(conn, false, false)
 	}
@@ -1330,10 +1362,16 @@ func setSystemTimeZoneVariable() {
 
 // CheckOldRunningTxn implements SessionManager interface.
 func (s *Server) CheckOldRunningTxn(jobs map[int64]*mdldef.JobMDL) {
+	printLog := s.checkClientsOldRunningTxn(jobs)
+	s.checkInternalSessionsOldRunningTxn(jobs, printLog)
+}
+
+// checkClientsOldRunningTxn checks the transactions running on external connections and
+// reports whether the blocking log should be printed in this round.
+func (s *Server) checkClientsOldRunningTxn(jobs map[int64]*mdldef.JobMDL) (printLog bool) {
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 
-	printLog := false
 	if time.Since(s.printMDLLogTime) > 10*time.Second {
 		printLog = true
 		s.printMDLLogTime = time.Now()
@@ -1342,6 +1380,27 @@ func (s *Server) CheckOldRunningTxn(jobs map[int64]*mdldef.JobMDL) {
 		se := client.ctx.Session
 		if se != nil {
 			variable.RemoveLockDDLJobs(se.GetSessionVars(), jobs, printLog)
+		}
+	}
+	return printLog
+}
+
+// checkInternalSessionsOldRunningTxn checks the transactions running on registered internal
+// sessions (TTL, MV maintenance, stats, ...), which may access user tables too.
+//
+// Snapshot the list first and inspect sessions outside sessionMapMutex: inspecting one can
+// block on its TxnCtxMu, and holding sessionMapMutex during that would block the pool's
+// Store/DeleteInternalSession calls.
+func (s *Server) checkInternalSessionsOldRunningTxn(jobs map[int64]*mdldef.JobMDL, printLog bool) {
+	s.sessionMapMutex.Lock()
+	internalSessions := make([]any, 0, len(s.internalSessions))
+	for se := range s.internalSessions {
+		internalSessions = append(internalSessions, se)
+	}
+	s.sessionMapMutex.Unlock()
+	for _, se := range internalSessions {
+		if sv, ok := se.(interface{ GetSessionVars() *variable.SessionVars }); ok {
+			variable.RemoveLockDDLJobs(sv.GetSessionVars(), jobs, printLog)
 		}
 	}
 }
@@ -1396,13 +1455,18 @@ func (s *Server) Health() bool {
 
 // AutoIDServiceClose closes the auto ID service.
 func (s *Server) AutoIDServiceClose() {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
 	if s.autoIDService != nil {
 		s.autoIDService.Close()
+		s.autoIDService = nil
 	}
 }
 
 // IsAutoIDOwner checks if the auto ID service is the owner.
 func (s *Server) IsAutoIDOwner() bool {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
 	return s.autoIDService != nil && s.autoIDService.IsOwner()
 }
 

@@ -171,19 +171,23 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		// instead refreshes its session-dependent target even without a schema change.
 		ret := &PreprocessorReturn{InfoSchema: is}
 		nodeW := resolve.NewNodeW(stmtAst.Stmt)
-		err := Preprocess(ctx, sctx, nodeW, InPrepare, WithPreprocessorReturn(ret), func(p *preprocessor) {
-			// Multi-delete targets keep PREPARE's binding after USE, including
-			// the read-only check performed during schema-change preprocessing.
-			p.readOnlyDefaultDB = stmt.StmtDB
-		})
+		err := Preprocess(ctx, sctx, nodeW, InPrepare, WithPreprocessorReturn(ret))
 		if err != nil {
-			if !schemaChanged || infoschema.ErrSchemaInReadOnlyMode.Equal(err) {
+			if !schemaChanged || infoschema.ErrSchemaInReadOnlyMode.Equal(err) || plannererrors.ErrNotSupportedYet.Equal(err) {
 				return err
 			}
 			return plannererrors.ErrSchemaChanged.GenWithStack("Schema change caused error: %s", err.Error())
 		}
 		stmt.ResolveCtx = nodeW.GetResolveContext()
 		stmt.SchemaVersion = is.SchemaMetaVersion()
+	} else {
+		// Re-apply tidb_enable_noop_functions for prepared/cached statements when
+		// schema didn't change. For ordinary statements without SQL_CALC_FOUND_ROWS,
+		// this only does a few type switches on the root AST node and returns nil
+		// with zero allocations and no AST walk.
+		if err := revalidateSQLCalcFoundRows(sctx, stmtAst.Stmt); err != nil {
+			return err
+		}
 	}
 	// A privilege revocation or SET ROLE does not change the schema version.
 	// Recheck the resolved targets on every execution, including cache misses.
@@ -259,6 +263,16 @@ func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, st
 	if is == nil || len(stmt.tbls) == 0 || len(stmt.tbls) != len(stmt.RelateVersion) {
 		return nil
 	}
+	// Policy DDL changes the global schema version without changing the table
+	// revision. Keep that version in the key when policies exist. Deriving a
+	// cache key must not load policy metadata, so cold policy state also falls
+	// back to the global version.
+	if !infoschema.MaskingPoliciesLoaded(is) {
+		return nil
+	}
+	if hasPolicies, err := is.HasMaskingPolicies(ctx); err != nil || hasPolicies {
+		return nil
+	}
 
 	versions := make(map[int64]uint64, len(stmt.tbls))
 	for i, tbl := range stmt.tbls {
@@ -313,7 +327,7 @@ func GetPlanFromPlanCache(ctx context.Context, sctx sessionctx.Context,
 			stmtCtx.WarnSkipPlanCache(planCacheHintOnlyNoHintReason)
 		}
 	}
-	if stmt.StmtCacheable && cacheEnabled {
+	if stmt.StmtCacheable && cacheEnabled && !stmtCtx.IgnoreCalcFoundRows {
 		stmtCtx.EnablePlanCache()
 	}
 	if stmt.UncacheableReason != "" {
@@ -414,6 +428,11 @@ func adjustCachedPlan(ctx context.Context, sctx sessionctx.Context,
 	if err := checkPreparedPriv(ctx, sctx, stmt, is); err != nil {
 		return nil, false, err
 	}
+	if cached, ok := sessVars.PlanCacheValue.(*PlanCacheValue); ok {
+		if err := checkCachedMaskingPolicyAccess(ctx, sctx, is, cached.maskingPolicyChecks); err != nil {
+			return nil, false, err
+		}
+	}
 	if !RebuildPlan4CachedPlan(plan) {
 		return nil, false, nil
 	}
@@ -439,9 +458,6 @@ func adjustCachedPlan(ctx context.Context, sctx sessionctx.Context,
 	return plan, true, nil
 }
 
-// preparedMultiDeleteDBKey carries the statement's default database through planning.
-type preparedMultiDeleteDBKey struct{}
-
 // generateNewPlan call the optimizer to generate a new plan for current statement
 // and try to add it to cache
 func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared bool, is infoschema.InfoSchema,
@@ -452,13 +468,6 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 
 	core_metrics.GetPlanCacheMissCounter(isNonPrepared).Inc()
 	nodeW := resolve.NewNodeWWithCtx(stmtAst.Stmt, stmt.ResolveCtx)
-	stmtNode := stmtAst.Stmt
-	if explainStmt, ok := stmtNode.(*ast.ExplainStmt); ok {
-		stmtNode = explainStmt.Stmt
-	}
-	if deleteStmt, ok := stmtNode.(*ast.DeleteStmt); ok && deleteStmt.Tables != nil {
-		ctx = context.WithValue(ctx, preparedMultiDeleteDBKey{}, stmt.StmtDB)
-	}
 	p, names, err := OptimizeAstNodeNoCache(ctx, sctx, nodeW, is)
 	if err != nil {
 		return nil, nil, err
@@ -472,7 +481,9 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 	}
 
 	// put this plan into the plan cache.
-	if stmtCtx.UseCache() {
+	// Skip caching SQL_CALC_FOUND_ROWS noop fallbacks so mode changes
+	// (OFF/ON/WARN) and view-triggered fallbacks are always rechecked.
+	if stmtCtx.UseCache() && !stmtCtx.IgnoreCalcFoundRows {
 		stmt.NormalizedPlan, stmt.PlanDigest = NormalizePlan(p)
 		cached := NewPlanCacheValue(sctx, stmt, cacheKey, binding, p, names, paramTypes, &stmtCtx.StmtHints)
 		stmtCtx.SetPlan(p)
