@@ -951,6 +951,9 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 				DemandRows:         demandRows,
 				InitialOuterWindow: min(initialOuterWindow, uint64(vars.MaxChunkSize)),
 				MaxOuterWindow:     maxOuterWindow,
+				// A parent that wants a whole lookup batch in flight is in a
+				// long scan; small nested batches would only slow it down.
+				NestedReleaseWindow: uint64(vars.IndexJoinBatchSize),
 			}, parent)
 			nestedJoin.AdaptiveLimitController = parent
 		}

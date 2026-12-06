@@ -153,6 +153,10 @@ type AdaptiveLimitConfig struct {
 	// lookup growth once an admitted window returns no rows.
 	NoOutputLookupBatchSize uint64
 	NoOutputLookupWindow    uint64
+	// NestedReleaseWindow applies to a nested join controller only. Once the
+	// parent's outer window reaches it, the nested join stops following the
+	// parent's window and admits up to MaxOuterWindow. Zero disables it.
+	NestedReleaseWindow uint64
 }
 
 // AdaptiveLimitController bounds speculative work for an early-stop LIMIT.
@@ -257,6 +261,9 @@ type AdaptiveLimitController struct {
 	// parentWindow is the parent's outer window last reported to a nested
 	// controller: the number of this join's output rows the parent wants in flight.
 	parentWindow uint64
+	// nestedReleaseWindow is the parentWindow from which a nested controller
+	// opens its window to maxOuterWindow. Zero disables the release.
+	nestedReleaseWindow uint64
 	// initialParentWindow is the parentWindow restored by Reset.
 	initialParentWindow uint64
 	// childWindowSeq numbers the outer-window reports sent to child, and
@@ -309,7 +316,9 @@ func NewAdaptiveLimitNestedJoinController(
 	c.initialParentWindow = parent.initialOuterWindow
 	parentStopped := parent.stopCh == nil
 	parent.mu.Unlock()
+	c.nestedReleaseWindow = config.NestedReleaseWindow
 	c.parentWindow = c.initialParentWindow
+	c.releaseNestedWindowLocked()
 	if parentStopped {
 		c.Stop()
 	}
@@ -412,6 +421,7 @@ func (c *AdaptiveLimitController) Reset() {
 	c.lookupChanged = make(chan struct{}, 1)
 	c.stopCh = make(chan struct{})
 	c.parentWindow = c.initialParentWindow
+	c.releaseNestedWindowLocked()
 	c.childWindowSeq, c.parentWindowSeq = 0, 0
 	if c.demandRows == 0 {
 		c.stopLocked()
@@ -674,10 +684,15 @@ func (c *AdaptiveLimitController) observeParentWindow(parentWindow, seq uint64) 
 		c.mu.Unlock()
 		return
 	}
+	wasReleased := c.nestedReleasedLocked()
 	c.parentWindow = parentWindow
 	previousWindow := c.outerWindow
-	if c.outputRows > 0 {
+	switch {
+	case c.outputRows > 0 || c.nestedReleasedLocked():
 		c.recomputeOuterWindowLocked()
+	case wasReleased:
+		// No yield has been observed to size the window from.
+		c.outerWindow = c.initialOuterWindow
 	}
 	c.notifyLocked(c.outerChanged)
 	var (
@@ -800,6 +815,9 @@ func (c *AdaptiveLimitController) recomputeOuterWindowLocked() {
 	// The recent estimate can detect a low-yield region hidden by earlier
 	// productive input; taking the larger estimate is conservative for progress.
 	nested := c.mode == adaptiveLimitNestedIndexJoin
+	if c.releaseNestedWindowLocked() {
+		return
+	}
 	var remainingOutput uint64
 	if nested {
 		// The output demand is what the parent wants in flight, not a remaining total.
@@ -828,6 +846,27 @@ func (c *AdaptiveLimitController) recomputeOuterWindowLocked() {
 	if grew {
 		c.outerGrowthBarrier = c.outerFetched
 	}
+}
+
+// nestedReleasedLocked reports whether the parent's outer window has grown to a
+// size at which a nested join no longer follows it. A parent window that large
+// means the parent has consumed many rows for little output, so LIMIT is
+// unlikely to stop the statement soon, and keeping the nested join in small
+// batches would only slow down a long scan.
+func (c *AdaptiveLimitController) nestedReleasedLocked() bool {
+	return c.mode == adaptiveLimitNestedIndexJoin &&
+		c.nestedReleaseWindow != 0 && c.parentWindow >= c.nestedReleaseWindow
+}
+
+// releaseNestedWindowLocked opens the outer window of a released nested join
+// to its maximum and reports whether it did. The window follows the parent
+// again if the parent's window later shrinks below the release point.
+func (c *AdaptiveLimitController) releaseNestedWindowLocked() bool {
+	if !c.nestedReleasedLocked() {
+		return false
+	}
+	c.outerWindow = c.maxOuterWindow
+	return true
 }
 
 func (c *AdaptiveLimitController) recomputeLookupWindowLocked() {
