@@ -1639,6 +1639,12 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 		return true
 	}
 
+	// Fast path: user privileges are additive across roles, so if the user's own
+	// global privilege record already grants priv, avoid allocating roleList.
+	if userRecord := p.matchUser(user, host); userRecord != nil && userRecord.Privileges&priv > 0 {
+		return true
+	}
+
 	roleList := p.FindAllUserEffectiveRoles(user, host, activeRoles)
 	roleList = append(roleList, &auth.RoleIdentity{Username: user, Hostname: host})
 
@@ -2154,8 +2160,9 @@ func (p *MySQLPrivilege) SetGlobalVarsAccessor(globalVars variable.GlobalVarAcce
 
 // Handle wraps MySQLPrivilege providing thread safe access.
 type Handle struct {
-	sctx util.SessionPool
-	priv atomic.Pointer[MySQLPrivilege]
+	sctx  util.SessionPool
+	priv  atomic.Pointer[MySQLPrivilege]
+	epoch atomic.Uint64
 	// Only load the active user's data to save memory
 	// username => struct{}
 	activeUsers sync.Map
@@ -2170,6 +2177,7 @@ func NewHandle(sctx util.SessionPool, globalVars variable.GlobalVarAccessor) *Ha
 	ret.sctx = sctx
 	ret.globalVars = globalVars
 	ret.priv.Store(priv)
+	ret.epoch.Store(1)
 	return ret
 }
 
@@ -2196,6 +2204,7 @@ func (h *Handle) merge(data *MySQLPrivilege, userList map[string]struct{}) {
 		old := h.Get()
 		swapped := h.priv.CompareAndSwap(old, old.merge(data, userList))
 		if swapped {
+			h.epoch.Add(1)
 			break
 		}
 	}
@@ -2207,6 +2216,11 @@ func (h *Handle) merge(data *MySQLPrivilege, userList map[string]struct{}) {
 // Get the MySQLPrivilege for read.
 func (h *Handle) Get() *MySQLPrivilege {
 	return h.priv.Load()
+}
+
+// Epoch returns a monotonically increasing version bumped on every privilege snapshot update.
+func (h *Handle) Epoch() uint64 {
+	return h.epoch.Load()
 }
 
 // UpdateAll loads all the users' privilege info from kv storage.
@@ -2231,6 +2245,7 @@ func (h *Handle) UpdateAll() error {
 		return errors.Trace(err)
 	}
 	h.priv.Store(priv)
+	h.epoch.Add(1)
 	h.fullData.Store(true)
 	return nil
 }
