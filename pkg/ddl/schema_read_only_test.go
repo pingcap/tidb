@@ -1513,10 +1513,12 @@ func TestSchemaReadOnlyReviewFixes(t *testing.T) {
 	})
 	t.Run("MixedVersion", func(t *testing.T) {
 		enableReadOnlyDDLFp(t)
-		store := testkit.CreateMockStore(t)
+		store, dom := testkit.CreateMockStoreAndDomain(t)
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("create database ro")
 		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo", "return(`{\"new\":{\"schema_read_only\":true},\"old\":{}}`)")
+		err := dom.DDLExecutor().CreateSchemaWithInfo(tk.Session(), &model.DBInfo{Name: ast.NewCIStr("ro"), ReadOnly: true}, ddl.OnExistIgnore)
+		require.NoError(t, err)
 		require.ErrorContains(t, tk.ExecToErr("alter database ro read only = 1"), "do not support database read-only")
 		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo")
 		tk.MustExec("alter database ro read only = 1")
