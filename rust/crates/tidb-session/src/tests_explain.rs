@@ -11476,3 +11476,25 @@ fn update_over_a_union_drops_the_union_children_identity_projections() {
     tk.must_exec("update tt, (select 1 as c1 ,2 as c2 ,3 as c3, 4 as c4 union all select 2,3,4,5 union all select 3,4,5,6) tmp set tt.a=tmp.c1, tt.b=tmp.c2 where tt.c=tmp.c3 and tt.d=tmp.c4");
     tk.must_query("select a, b, c, d from tt order by c").check(["1 2 3 4", "2 3 4 5"]);
 }
+
+/// Go `unionJoinFieldType` ends with `expression.SetBinFlagOrBinStr(b,
+/// resultTp)`: a branch type carrying the binary flag (here `concat_ws`
+/// over a FLOAT) gives the union column `BINARY`, which its casts print
+/// (Go master `tests/integrationtest/t/planner/core/plan.test`).
+#[test]
+fn union_column_takes_the_binary_flag_of_a_binary_flagged_branch() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("CREATE TABLE `t1`(`c1` bigint(20) NOT NULL DEFAULT '-2312745469307452950', `c2` datetime DEFAULT '5316-02-03 06:54:49', `c3` tinyblob DEFAULT NULL, PRIMARY KEY (`c1`) /*T![clustered_index] CLUSTERED */) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_bin");
+    tk.must_exec("CREATE TABLE `t2`(`c1` set('kn8pu','7et','vekx6','v3','liwrh','q14','1met','nnd5i','5o0','8cz','l') DEFAULT '7et,vekx6,liwrh,q14,1met', `c2` float DEFAULT '1.683167', KEY `k1` (`c2`,`c1`), KEY `k2` (`c2`)) ENGINE=InnoDB DEFAULT CHARSET=gbk COLLATE=gbk_chinese_ci");
+    let plan: Vec<String> = tk
+        .must_query("explain format='plan_tree' (select /*+ agg_to_cop()*/ locate(t1.c3, t1.c3) as r0, t1.c3 as r1 from t1 where not( IsNull(t1.c1)) order by r0,r1) union all (select concat_ws(',', t2.c2, t2.c1) as r0, t2.c1 as r1 from t2 order by r0, r1) order by 1 limit 273")
+        .rows()
+        .iter()
+        .map(|row| format!("{} {}", row[0], row[3]))
+        .collect();
+    assert_eq!(
+        plan[2],
+        "  ├─Projection cast(Column, varbinary(274) BINARY)->Column, test.t1.c3->Column"
+    );
+}

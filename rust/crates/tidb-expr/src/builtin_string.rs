@@ -34,7 +34,7 @@ use tidb_datatype::{
 use tidb_proto::tipb::ScalarFuncSig;
 
 /// Go `SetBinFlagOrBinStr`.
-pub(crate) fn set_bin_flag_or_bin_str(arg_tp: &FieldType, res_tp: &mut FieldType) {
+pub fn set_bin_flag_or_bin_str(arg_tp: &FieldType, res_tp: &mut FieldType) {
     let non_enum_or_set = !matches!(arg_tp.code(), FieldTypeCode::Enum | FieldTypeCode::Set);
     if is_binary_str(arg_tp) {
         set_bin_chs_cln_flag(res_tp);
