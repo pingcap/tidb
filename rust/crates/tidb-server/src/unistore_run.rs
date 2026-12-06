@@ -193,6 +193,19 @@ pub fn run_unistore_cluster_session(
     } else {
         None
     };
+    // Go `Server.Run`: the warning-only advertised status endpoint check,
+    // cancelled when the run ends.
+    let local_id = factory
+        .server_info()
+        .map(|syncer| syncer.get_local_server_info().static_info.id.clone())
+        .unwrap_or_default();
+    let _endpoint_check = crate::advertised_status::start(&crate::advertised_status::Options {
+        status_port: _status_server.as_ref().map(|server| server.local_addr().port()),
+        advertise_address: &config.advertise_address,
+        local_id: &local_id,
+        report_status: config.report_status,
+        security: &config.cluster_security,
+    });
     let address = node.local_addr().map_err(|error| RunConfiguredNodeError::Node(Box::new(error)))?;
     let shutdown = node.shutdown_handle();
     let last_signal =

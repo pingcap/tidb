@@ -29,6 +29,7 @@
 use tidb_jemalloc as _;
 
 
+mod advertised_status;
 mod cluster_stack;
 mod brie_node;
 mod log_backup;
