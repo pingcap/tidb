@@ -114,6 +114,14 @@ impl SelectResponseSource {
         }
     }
 
+    /// Go `selectResult.mppReportsDirectly()`; `None` is Go's nil func.
+    fn reports_execution_summaries_directly(&self) -> Option<bool> {
+        match self {
+            Self::Channel(_) => None,
+            Self::Query(source) => source.reports_execution_summaries_directly(),
+        }
+    }
+
     fn next_event(
         &mut self,
         required_rows: usize,
@@ -252,6 +260,7 @@ impl SelectResult for ResponseChannel<prost::bytes::Bytes> {
             runtime_stats_binding: None,
             result_metadata: None,
             cop_response_sink: None,
+            runtime_stats_coll: None,
             last_fetch: Duration::ZERO,
             total_fetch: Duration::ZERO,
             stream_id: SELECT_RESULT_STREAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -285,6 +294,9 @@ pub struct SelectResponseIter {
     result_metadata: Option<SelectResultMetadata>,
     /// The statement's consumer of per-response execution details.
     cop_response_sink: Option<Arc<dyn CopResponseSink>>,
+    /// Go `selectResult.ctx.RuntimeStatsColl`, which an MPP result records
+    /// streamed TiFlash execution summaries into.
+    runtime_stats_coll: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
     /// How long the last `source.next_event` took, which Go adds to
     /// `ExecDetails.CopTime` for the response it produced.
     last_fetch: Duration,
@@ -597,6 +609,7 @@ impl SelectResponseIter {
             runtime_stats_binding,
             result_metadata: Some(result_metadata),
             cop_response_sink: None,
+            runtime_stats_coll: None,
             last_fetch: Duration::ZERO,
             total_fetch: Duration::ZERO,
             stream_id: SELECT_RESULT_STREAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1045,6 +1058,16 @@ impl SelectResponseIter {
         self
     }
 
+    /// Binds Go's `selectResult.ctx.RuntimeStatsColl`.
+    #[must_use]
+    pub fn with_runtime_stats_coll(
+        mut self,
+        coll: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+    ) -> Self {
+        self.runtime_stats_coll = coll;
+        self
+    }
+
     /// Appends a response to the still-open owned source.
     ///
     /// This is the synchronous producer seam until the concrete blocking TiKV
@@ -1117,6 +1140,16 @@ impl SelectResponseIter {
                 warning.code.unwrap_or_default(),
                 warning.msg.clone().unwrap_or_default(),
             );
+        }
+        // Go `selectResult.fetchResp`: an MPP gather whose coordinator does
+        // not report directly streams its TiFlash summaries here.
+        if let (Some(false), Some(coll), Some(metadata)) = (
+            self.source.reports_execution_summaries_directly(),
+            &self.runtime_stats_coll,
+            &self.result_metadata,
+        ) {
+            let plan_ids: Vec<i64> = metadata.cop_plan_ids.iter().map(|&plan_id| plan_id as i64).collect();
+            coll.record_tiflash_execution_summaries(&plan_ids, &response.execution_summaries);
         }
         if let (Some(binding), Some(sample), Some(sink)) = (
             &self.runtime_stats_binding,

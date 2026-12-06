@@ -95,6 +95,12 @@ pub trait MppGatherResponse: tidb_kv::Response + Send {
     fn close_without_report(&mut self) {
         let _ = self.close();
     }
+
+    /// Go `localMppCoordinator.reportExecutionInfo`; `false` for every other
+    /// coordinator (Go's failed `*localMppCoordinator` assertion).
+    fn report_execution_info(&self) -> bool {
+        false
+    }
 }
 
 impl MppGatherResponse for MppTaskResponses {
@@ -288,6 +294,12 @@ impl tidb_kv::Response for ExecutorWithRetry {
         let result = self.coord.close();
         self.open = None;
         result
+    }
+
+    /// Go `ExecutorWithRetry.ReportsExecutionSummariesDirectly`: follows
+    /// the current coordinator after recovery.
+    fn reports_execution_summaries_directly(&self) -> Option<bool> {
+        Some(self.coord.report_execution_info())
     }
 }
 

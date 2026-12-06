@@ -361,7 +361,8 @@ impl Executor for MppGather {
                 self.meta.id() as isize,
             ),
             None,
-        ));
+        )
+        .with_runtime_stats_coll(self.ctx.executor_runtime_stats_source().cloned()));
         self.exhausted = false;
         Ok(())
     }
