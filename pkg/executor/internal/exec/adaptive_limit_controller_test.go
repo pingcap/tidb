@@ -122,6 +122,72 @@ func TestAdaptiveLimitControllerOuterOnly(t *testing.T) {
 	require.Equal(t, uint64(3), snapshot.OuterWindow)
 }
 
+func TestAdaptiveLimitControllerNestedJoin(t *testing.T) {
+	parent := NewAdaptiveLimitOuterJoinController(AdaptiveLimitConfig{
+		DemandRows: 10, InitialOuterWindow: 10, MaxOuterWindow: 1000,
+	})
+	nested := NewAdaptiveLimitNestedJoinController(AdaptiveLimitConfig{
+		DemandRows: 10, InitialOuterWindow: 10, MaxOuterWindow: 1000,
+	}, parent)
+	require.False(t, nested.HasLookupStage())
+	require.Equal(t, uint64(10), nested.Snapshot().OuterWindow)
+
+	admit := func(controller *AdaptiveLimitController, rows int) {
+		t.Helper()
+		reserved, ok := reserveOuterForTest(t, controller, 1000)
+		require.True(t, ok)
+		require.Equal(t, rows, reserved)
+		controller.CommitOuter(reserved, reserved)
+	}
+
+	// The nested join outputs more rows than the LIMIT without stopping itself,
+	// and sizes its window from its own yield and the parent's window.
+	admit(nested, 10)
+	nested.ObserveJoinProgress(10, 5)
+	snapshot := nested.Snapshot()
+	require.False(t, snapshot.Stopped)
+	require.Equal(t, uint64(20), snapshot.OuterWindow)
+	admit(nested, 20)
+	nested.ObserveJoinProgress(20, 10)
+	require.False(t, nested.Snapshot().Stopped)
+	require.Equal(t, uint64(15), nested.Snapshot().OutputRows)
+
+	// A low yield in the parent grows its window, and the nested window follows.
+	admit(parent, 10)
+	parent.ObserveJoinProgress(10, 1)
+	parentWindow := parent.Snapshot().OuterWindow
+	require.Equal(t, uint64(20), parentWindow)
+	require.Equal(t, uint64(40), nested.Snapshot().OuterWindow)
+
+	// A blocked nested reserver is released when the parent reaches the LIMIT.
+	admit(nested, 40)
+	done := make(chan bool, 1)
+	go func() {
+		_, ok, err := nested.ReserveOuter(context.Background(), 1000)
+		done <- ok || err != nil
+	}()
+	admit(parent, 20)
+	parent.ObserveJoinProgress(20, 9)
+	require.True(t, parent.Snapshot().Stopped)
+	require.False(t, <-done)
+	require.True(t, nested.Snapshot().Stopped)
+
+	// Reset restores both controllers.
+	parent.Reset()
+	require.False(t, nested.Snapshot().Stopped)
+	require.Equal(t, uint64(10), nested.Snapshot().OuterWindow)
+	require.Zero(t, nested.Snapshot().OutputRows)
+	admit(nested, 10)
+
+	// Stop on the parent also stops the nested controller.
+	parent.Stop()
+	require.True(t, nested.Snapshot().Stopped)
+
+	// A parent that is already stopped starts its nested controller stopped.
+	stopped := NewAdaptiveLimitOuterJoinController(AdaptiveLimitConfig{DemandRows: 0, InitialOuterWindow: 1, MaxOuterWindow: 1})
+	require.True(t, NewAdaptiveLimitNestedJoinController(AdaptiveLimitConfig{InitialOuterWindow: 1, MaxOuterWindow: 1}, stopped).Snapshot().Stopped)
+}
+
 func TestAdaptiveLimitControllerUsesCurrentExecutionYield(t *testing.T) {
 	controller := newAdaptiveLimitControllerForTest(1000, 32, 100000, 32, 100000)
 
