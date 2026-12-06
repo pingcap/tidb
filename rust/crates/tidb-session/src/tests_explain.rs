@@ -11441,3 +11441,38 @@ fn a_prepared_partial_index_join_reuses_its_cached_plan() {
     }
     assert_eq!(row_text(session.run("select @@last_plan_from_cache")), vec![vec!["1"]]);
 }
+
+/// Go `doPhysicalProjectionElimination` hands a child Projection the
+/// eliminated projection's schema before its `ColRefFromUpdatePlan` rename
+/// check, so the union's per-child identity projections go even though the
+/// UPDATE assigns from the union's columns (Go master
+/// `tests/integrationtest/t/planner/core/casetest/integration.test`).
+#[test]
+fn update_over_a_union_drops_the_union_children_identity_projections() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table tt(a bigint, b bigint, c bigint, d bigint, e bigint, primary key(c,d))");
+    let plan: Vec<String> = tk
+        .must_query("explain format='plan_tree' update tt, (select 1 as c1 ,2 as c2 ,3 as c3, 4 as c4 union all select 2,3,4,5 union all select 3,4,5,6) tmp set tt.a=tmp.c1, tt.b=tmp.c2 where tt.c=tmp.c3 and tt.d=tmp.c4 and (tt.c,tt.d) in ((11,111),(22,222),(33,333),(44,444))")
+        .rows()
+        .iter()
+        .map(|row| format!("{} {}", row[0], row[3]))
+        .collect();
+    assert_eq!(
+        plan[..9],
+        [
+            "Update N/A",
+            "└─IndexJoin inner join, inner:TableReader, outer key:Column, Column, inner key:test.tt.c, test.tt.d, equal cond:eq(Column, test.tt.c), eq(Column, test.tt.d)",
+            "  ├─Union(Build) ",
+            "  │ ├─Projection 1->Column, 2->Column, 3->Column, 4->Column",
+            "  │ │ └─TableDual rows:1",
+            "  │ ├─Projection 2->Column, 3->Column, 4->Column, 5->Column",
+            "  │ │ └─TableDual rows:1",
+            "  │ └─Projection 3->Column, 4->Column, 5->Column, 6->Column",
+            "  │   └─TableDual rows:1",
+        ]
+    );
+    tk.must_exec("insert into tt values (0, 0, 3, 4, 0), (0, 0, 4, 5, 0)");
+    tk.must_exec("update tt, (select 1 as c1 ,2 as c2 ,3 as c3, 4 as c4 union all select 2,3,4,5 union all select 3,4,5,6) tmp set tt.a=tmp.c1, tt.b=tmp.c2 where tt.c=tmp.c3 and tt.d=tmp.c4");
+    tk.must_query("select a, b, c, d from tt order by c").check(["1 2 3 4", "2 3 4 5"]);
+}
