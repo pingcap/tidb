@@ -76,7 +76,7 @@ func ContextWithInitializedExecDetails(ctx context.Context) context.Context {
 // ContextWithMissingExecDetailsInitialized initializes any missing statement execution, execution,
 // and resource usage details in the context while preserving existing objects.
 func ContextWithMissingExecDetailsInitialized(ctx context.Context) context.Context {
-	if _, ok := ctx.(*execDetailsCtx); ok {
+	if c, ok := ctx.(*execDetailsCtx); ok && c.bundle.stmtDetails.getRUV2Metrics() != nil {
 		return ctx
 	}
 	stmtDetails, _ := ctx.Value(StmtExecDetailKey).(*StmtExecDetails)
