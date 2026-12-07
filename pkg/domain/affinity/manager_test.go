@@ -589,8 +589,6 @@ func TestStrictGetAffinityGroupsReportUnsupported(t *testing.T) {
 	require.Empty(t, got)
 	_, err = GetExistingGroups(ctx, []string{"g1"})
 	require.ErrorContains(t, err, "not initialized")
-	_, err = GetExistingGroupsByPrefix(ctx, "_tidb_")
-	require.ErrorContains(t, err, "not initialized")
 
 	// Strict reads route through manager even when pdClient is nil, fail fast on
 	// 404/405/501 without retrying, and distinguish PD group-not-found from an
@@ -607,12 +605,10 @@ func TestStrictGetAffinityGroupsReportUnsupported(t *testing.T) {
 		_, err = GetExistingGroups(ctx, []string{"g1"})
 		require.ErrorIs(t, err, ErrAPINotSupported)
 
-		client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(nil, pdStatusErr(code)).Twice()
+		client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(nil, pdStatusErr(code)).Once()
 		got, err = GetGroupsByPrefix(ctx, "g")
 		require.NoError(t, err)
 		require.Empty(t, got)
-		_, err = GetExistingGroupsByPrefix(ctx, "g")
-		require.ErrorIs(t, err, ErrAPINotSupported)
 	}
 
 	groupNotFoundErr := pdStatusErrWithBody(http.StatusNotFound, pdGroupNotFoundBody)
@@ -621,23 +617,13 @@ func TestStrictGetAffinityGroupsReportUnsupported(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrAPINotSupported)
 
-	client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(nil, groupNotFoundErr).Once()
-	_, err = GetExistingGroupsByPrefix(ctx, "g")
-	require.Error(t, err)
-	require.NotErrorIs(t, err, ErrAPINotSupported)
-
 	// Transient 5xx / network errors retry and recover.
 	expected := map[string]*pdhttp.AffinityGroupState{"g1": affinityGroupState("g1")}
 	InitManager(client)
 	client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(nil, pdStatusErr(http.StatusServiceUnavailable)).Once()
+	client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(nil, errors.New("connection reset")).Once()
 	client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(expected, nil).Once()
 	got, err = GetExistingGroups(ctx, []string{"g1"})
-	require.NoError(t, err)
-	require.Equal(t, expected, got)
-
-	client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(nil, errors.New("connection reset")).Once()
-	client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(expected, nil).Once()
-	got, err = GetExistingGroupsByPrefix(ctx, "g")
 	require.NoError(t, err)
 	require.Equal(t, expected, got)
 

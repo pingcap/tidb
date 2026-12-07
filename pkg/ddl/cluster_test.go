@@ -679,17 +679,98 @@ func TestFlashbackClusterWithAffinityChanges(t *testing.T) {
 	require.NoError(t, flashbackAfter("drop database db_plain"))
 	cli.failAffinityAPI.Store(false)
 
+	rewriteLatestDropSchemaAsLegacy := func(ver model.JobVersion) {
+		jobIDStr := tk.MustQuery("admin show ddl jobs 1 where job_type='drop schema'").Rows()[0][0].(string)
+		jobID, err := strconv.ParseInt(jobIDStr, 10, 64)
+		require.NoError(t, err)
+		err = kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), store, true, func(_ context.Context, txn kv.Transaction) error {
+			m := meta.NewMutator(txn)
+			job, err := m.GetHistoryDDLJob(jobID)
+			if err != nil {
+				return err
+			}
+			require.NotNil(t, job)
+			args, err := model.GetFinishedDropSchemaArgs(job)
+			if err != nil {
+				return err
+			}
+			job.Version = ver
+			job.FillFinishedArgs(&model.DropSchemaArgs{
+				AllDroppedTableIDs: args.AllDroppedTableIDs,
+				HasAffinityTables:  nil,
+			})
+			return m.AddHistoryDDLJob(job, true)
+		})
+		require.NoError(t, err)
+	}
+	for i, ver := range []model.JobVersion{model.JobVersion1, model.JobVersion2} {
+		dbName := fmt.Sprintf("db_legacy_plain_%d", i)
+		tk.MustExec("create database " + dbName)
+		tk.MustExec("create table " + dbName + ".y(a int)")
+		getBefore := cli.getCalls.Load()
+		prefixBefore := cli.getPrefixCalls.Load()
+		cli.unsupportedAffinityAPI.Store(true)
+		err := flashbackAfterFn(func() {
+			tk.MustExec("drop database " + dbName)
+			rewriteLatestDropSchemaAsLegacy(ver)
+		})
+		cli.unsupportedAffinityAPI.Store(false)
+		require.NoError(t, err)
+		require.Equal(t, getBefore, cli.getCalls.Load())
+		require.Equal(t, prefixBefore, cli.getPrefixCalls.Load())
+
+		affDB := fmt.Sprintf("db_legacy_aff_%d", i)
+		tk.MustExec("create database " + affDB)
+		err = flashbackAfterFn(func() {
+			tk.MustExec("create table " + affDB + ".x(a int) affinity = 'table'")
+			tk.MustExec("drop database " + affDB)
+			rewriteLatestDropSchemaAsLegacy(ver)
+		})
+		require.ErrorContains(t, err, "still waiting for cleanup")
+	}
+
+	// Missing pre-drop database metadata fails closed instead of treating the
+	// dropped database as having no affinity tables.
+	tk.MustExec("create database db_missing_meta")
+	tk.MustExec("create table db_missing_meta.x(a int) affinity = 'table'")
+	err := flashbackAfterFn(func() {
+		tk.MustExec("drop database db_missing_meta")
+		jobIDStr := tk.MustQuery("admin show ddl jobs 1 where job_type='drop schema'").Rows()[0][0].(string)
+		jobID, err := strconv.ParseInt(jobIDStr, 10, 64)
+		require.NoError(t, err)
+		err = kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), store, true, func(_ context.Context, txn kv.Transaction) error {
+			m := meta.NewMutator(txn)
+			job, err := m.GetHistoryDDLJob(jobID)
+			if err != nil {
+				return err
+			}
+			diff, err := m.GetSchemaDiff(job.BinlogInfo.SchemaVersion)
+			if err != nil {
+				return err
+			}
+			const missingSchemaID = int64(1 << 40)
+			job.SchemaID = missingSchemaID
+			diff.SchemaID = missingSchemaID
+			if err := m.SetSchemaDiff(diff); err != nil {
+				return err
+			}
+			return m.AddHistoryDDLJob(job, false)
+		})
+		require.NoError(t, err)
+	})
+	require.ErrorContains(t, err, "schema metadata missing before drop database job")
+
 	// An earlier TRUNCATE PARTITION keeps its cleanup entry for the old
-	// partition group; a later DROP DATABASE checks PD once by prefix without
-	// falsely claiming the pre-flashback partition group or re-querying by ID.
+	// partition group; a later DROP DATABASE resolves only the live partitions
+	// from pre-drop metadata and checks PD once by group IDs without prefix scans.
 	tk.MustExec("create database db_part")
 	tk.MustExec("create table db_part.p(a int) affinity = 'partition' partition by hash(a) partitions 2")
 	tk.MustExec("alter table db_part.p truncate partition p0")
 	getBefore := cli.getCalls.Load()
 	prefixBefore := cli.getPrefixCalls.Load()
 	require.NoError(t, flashbackAfter("drop database db_part"))
-	require.Equal(t, getBefore, cli.getCalls.Load())
-	require.Equal(t, prefixBefore+1, cli.getPrefixCalls.Load())
+	require.Equal(t, getBefore+1, cli.getCalls.Load())
+	require.Equal(t, prefixBefore, cli.getPrefixCalls.Load())
 
 	// Recycle-bin interactions across flashbackTS:
 	// 1. Recovering and re-dropping an affinity table whose PD group still exists

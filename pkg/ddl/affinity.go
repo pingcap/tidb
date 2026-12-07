@@ -459,14 +459,18 @@ func matchDropSchemaAffinityGroupID(codec tikv.Codec, groupID string, droppedIDs
 	return dropped
 }
 
-func filterDropSchemaAffinityGroups(
+func resolveDropSchemaAffinityGroupIDs(
+	ctx context.Context,
 	codec tikv.Codec,
-	pdGroups map[string]*pdhttp.AffinityGroupState,
 	allDroppedTableIDs []int64,
 	matchParentTable bool,
-) []string {
+) ([]string, error) {
+	pdGroups, err := affinity.GetGroupsByPrefix(ctx, affinityGroupIDPrefix(codec))
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
 	if len(pdGroups) == 0 || len(allDroppedTableIDs) == 0 {
-		return nil
+		return nil, nil
 	}
 	droppedIDs := make(map[int64]struct{}, len(allDroppedTableIDs))
 	for _, id := range allDroppedTableIDs {
@@ -479,20 +483,7 @@ func filterDropSchemaAffinityGroups(
 		}
 	}
 	slices.Sort(ids)
-	return ids
-}
-
-func resolveDropSchemaAffinityGroupIDs(
-	ctx context.Context,
-	codec tikv.Codec,
-	allDroppedTableIDs []int64,
-	matchParentTable bool,
-) ([]string, error) {
-	pdGroups, err := affinity.GetGroupsByPrefix(ctx, affinityGroupIDPrefix(codec))
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	return filterDropSchemaAffinityGroups(codec, pdGroups, allDroppedTableIDs, matchParentTable), nil
+	return ids, nil
 }
 
 // gcAffinityTopology classifies what the TiDB server topology indicates about
@@ -645,18 +636,50 @@ func gcDeleteRangeJobIDs(ctx context.Context, se sessionctx.Context, ts uint64) 
 	return ids, nil
 }
 
-func isGCDeleteRangeJobDone(ctx context.Context, se sessionctx.Context, jobID int64) (bool, error) {
-	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)
-	rows, _, err := se.GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil,
-		"select 1 from mysql.gc_delete_range_done where job_id = %? limit 1", jobID)
-	if err != nil {
-		return false, errors.Trace(err)
-	}
-	return len(rows) > 0, nil
-}
-
 func isRecoverableDDLJobType(tp model.ActionType) bool {
 	return tp == model.ActionDropTable || tp == model.ActionTruncateTable || tp == model.ActionDropSchema
+}
+
+// droppedSchemaAffinityGroups resolves the affinity group IDs and owning table
+// names that a finished DROP DATABASE job retired, by reading the metadata
+// snapshot immediately before its final schema diff committed.
+func droppedSchemaAffinityGroups(
+	store kv.Storage,
+	currentMeta meta.Reader,
+	codec tikv.Codec,
+	job *model.Job,
+) (map[string]string, error) {
+	if job.BinlogInfo == nil || job.BinlogInfo.SchemaVersion <= 0 {
+		return nil, errors.Errorf("dropped database job %d has no final schema version", job.ID)
+	}
+	ver := job.BinlogInfo.SchemaVersion
+	diff, err := currentMeta.GetSchemaDiff(ver)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	if diff == nil || diff.Version != ver || diff.Type != model.ActionDropSchema || diff.SchemaID != job.SchemaID {
+		return nil, errors.Errorf("final schema diff for dropped database job %d (version %d) is missing or inconsistent", job.ID, ver)
+	}
+	commitTS, err := meta.GetSchemaDiffCommitTS(currentMeta, store, ver, 0)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	if commitTS <= 1 || commitTS <= job.StartTS {
+		return nil, errors.Errorf("invalid commit timestamp %d for dropped database job %d", commitTS, job.ID)
+	}
+	snapMeta := meta.NewReader(store.GetSnapshot(kv.NewVersion(commitTS - 1)))
+	dbInfo, err := snapMeta.GetDatabase(job.SchemaID)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	if dbInfo == nil {
+		return nil, errors.Errorf("schema metadata missing before drop database job %d commit", job.ID)
+	}
+	groups := make(map[string]string)
+	if err := collectDatabaseAffinityGroups(codec, snapMeta, job.SchemaID, dbInfo.Name.O, groups); err != nil {
+		return nil, errors.Trace(err)
+	}
+	return groups, nil
 }
 
 // expectedRecoveredRecycleBinGroups returns the exact affinity group IDs and
@@ -667,7 +690,6 @@ func expectedRecoveredRecycleBinGroups(
 	flashbackMeta, currentMeta meta.Reader,
 	codec tikv.Codec,
 	job *model.Job,
-	flashbackTS uint64,
 	singleTableGroupIDs []string,
 ) (map[string]string, error) {
 	switch job.Type {
@@ -692,29 +714,7 @@ func expectedRecoveredRecycleBinGroups(
 		}
 		return groups, nil
 	case model.ActionDropSchema:
-		if job.BinlogInfo == nil || job.BinlogInfo.SchemaVersion <= 0 {
-			return nil, errors.Errorf("dropped database job %d has no final schema version", job.ID)
-		}
-		commitTS, err := meta.GetSchemaDiffCommitTS(currentMeta, store, job.BinlogInfo.SchemaVersion, flashbackTS)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		if commitTS <= 1 {
-			return nil, errors.Errorf("invalid commit timestamp %d for dropped database job %d", commitTS, job.ID)
-		}
-		snapMeta := meta.NewReader(store.GetSnapshot(kv.NewVersion(commitTS - 1)))
-		dbInfo, err := snapMeta.GetDatabase(job.SchemaID)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		if dbInfo == nil {
-			return nil, nil
-		}
-		groups := make(map[string]string)
-		if err := collectDatabaseAffinityGroups(codec, snapMeta, job.SchemaID, dbInfo.Name.O, groups); err != nil {
-			return nil, errors.Trace(err)
-		}
-		return groups, nil
+		return droppedSchemaAffinityGroups(store, currentMeta, codec, job)
 	default:
 		return nil, nil
 	}
@@ -728,10 +728,6 @@ func expectedRecoveredRecycleBinGroups(
 //   - extraRetired: groups of recycle-bin jobs in (jobsBefore \ jobsNow) that
 //     were recovered after flashbackTS and remain within the GC recovery window,
 //     so post-flashback RECOVER/FLASHBACK expects their PD groups to still exist.
-//
-// It lists PD groups by prefix at most once (only when a post-flashbackTS
-// DROP DATABASE job may have retired affinity tables) and returns that snapshot
-// when loaded so the caller need not query PD a second time.
 func reconcileFlashbackDeleteRangeAffinityGroups(
 	ctx context.Context,
 	se sessionctx.Context,
@@ -742,20 +738,18 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 ) (
 	extraRetired map[string]string,
 	orphaned []string,
-	pdPrefixGroups map[string]*pdhttp.AffinityGroupState,
-	loadedPDPrefix bool,
 	err error,
 ) {
 	jobsNow, err := gcDeleteRangeJobIDs(ctx, se, 0)
 	if err != nil {
-		return nil, nil, nil, false, err
+		return nil, nil, err
 	}
 	jobsBefore, err := gcDeleteRangeJobIDs(ctx, se, flashbackTS)
 	if err != nil {
-		return nil, nil, nil, false, err
+		return nil, nil, err
 	}
 	if len(jobsNow) == 0 && len(jobsBefore) == 0 {
-		return nil, nil, nil, false, nil
+		return nil, nil, nil
 	}
 
 	codec := store.GetCodec()
@@ -766,27 +760,22 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 		}
 		job, err := currentMeta.GetHistoryDDLJob(id)
 		if err != nil {
-			return nil, nil, nil, false, errors.Trace(err)
+			return nil, nil, errors.Trace(err)
 		}
 		// GC cannot clean up the groups of a job without history either.
 		ids, droppedSchemaIDs, err := inspectRetiredAffinityTargets(codec, job)
 		if err != nil {
-			return nil, nil, nil, false, errors.Trace(err)
+			return nil, nil, errors.Trace(err)
 		}
 		lost = append(lost, ids...)
 		if len(droppedSchemaIDs) > 0 {
-			if !loadedPDPrefix {
-				// Unlike GC, fail closed if PD cannot list its groups: DROP DATABASE
-				// may have retired groups, as HasAffinityTables is not explicitly false.
-				pdPrefixGroups, err = affinity.GetExistingGroupsByPrefix(ctx, affinityGroupIDPrefix(codec))
-				if err != nil {
-					return nil, nil, nil, false, errors.Annotate(err, "cannot verify affinity groups in PD, can't do flashback")
-				}
-				loadedPDPrefix = true
+			droppedGroups, err := droppedSchemaAffinityGroups(store, currentMeta, codec, job)
+			if err != nil {
+				return nil, nil, err
 			}
-			// Scope strictly to physical IDs live when DROP DATABASE ran so earlier
-			// truncated partitions retired before flashbackTS are not falsely claimed.
-			lost = append(lost, filterDropSchemaAffinityGroups(codec, pdPrefixGroups, droppedSchemaIDs, false)...)
+			for gid := range droppedGroups {
+				lost = append(lost, gid)
+			}
 		}
 	}
 
@@ -810,11 +799,11 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 		}
 		job, err := currentMeta.GetHistoryDDLJob(id)
 		if err != nil {
-			return nil, nil, nil, false, errors.Trace(err)
+			return nil, nil, errors.Trace(err)
 		}
 		ids, droppedSchemaIDs, err := inspectRetiredAffinityTargets(codec, job)
 		if err != nil {
-			return nil, nil, nil, false, errors.Trace(err)
+			return nil, nil, errors.Trace(err)
 		}
 		if len(ids) == 0 && len(droppedSchemaIDs) == 0 {
 			continue
@@ -823,33 +812,27 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 			if !loadedSafePoint {
 				gcSafePoint, err = gcutil.GetGCSafePoint(se)
 				if err != nil {
-					return nil, nil, nil, false, errors.Trace(err)
+					return nil, nil, errors.Trace(err)
 				}
 				loadedSafePoint = true
 			}
 			if gcutil.ValidateSnapshotWithGCSafePoint(GetRecoverSnapshotTS(job), gcSafePoint) == nil {
-				done, err := isGCDeleteRangeJobDone(ctx, se, id)
+				recGroups, err := expectedRecoveredRecycleBinGroups(store, flashbackMeta, currentMeta, codec, job, ids)
 				if err != nil {
-					return nil, nil, nil, false, errors.Trace(err)
+					return nil, nil, err
 				}
-				if !done {
-					recGroups, err := expectedRecoveredRecycleBinGroups(store, flashbackMeta, currentMeta, codec, job, flashbackTS, ids)
-					if err != nil {
-						return nil, nil, nil, false, err
-					}
-					for gid, owner := range recGroups {
-						covered[gid] = struct{}{}
-						if _, inBefore := before[gid]; !inBefore {
-							if _, inNow := now[gid]; !inNow {
-								if extraRetired == nil {
-									extraRetired = make(map[string]string, len(recGroups))
-								}
-								extraRetired[gid] = owner
+				for gid, owner := range recGroups {
+					covered[gid] = struct{}{}
+					if _, inBefore := before[gid]; !inBefore {
+						if _, inNow := now[gid]; !inNow {
+							if extraRetired == nil {
+								extraRetired = make(map[string]string, len(recGroups))
 							}
+							extraRetired[gid] = owner
 						}
 					}
-					continue
 				}
+				continue
 			}
 		}
 		for _, gid := range ids {
@@ -871,7 +854,7 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 	if len(covered) > 0 && len(orphaned) > 0 {
 		orphaned = slices.DeleteFunc(orphaned, func(id string) bool { _, ok := covered[id]; return ok })
 	}
-	return extraRetired, orphaned, pdPrefixGroups, loadedPDPrefix, nil
+	return extraRetired, orphaned, nil
 }
 
 // checkFlashbackAffinityGroups rejects FLASHBACK CLUSTER when the affinity
@@ -886,7 +869,7 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 //	Operations during [flashbackTS, now)                                   | Result  | PD I/O | Why
 //	-----------------------------------------------------------------------+---------+--------+------------------------------------------------------------
 //	DML only (no DDL; schema version unchanged)                            | Allow   | 0      | Fast path in checkAndSetFlashbackClusterInfo skips checks
-//	Non-affinity DDL, ADD COLUMN/INDEX, or ALTER ... AFFINITY_POLICY       | Allow   | 0      | Expected group IDs unchanged; policy lives in PD
+//	Non-affinity DDL (incl. legacy DROP DB), ADD COL/IDX, AFFINITY_POLICY  | Allow   | 0      | Expected group IDs unchanged; policy lives in PD
 //	Pre-existing affinity table dropped, group still in PD                 | Allow   | 1      | Table restored and gc_delete_range entry rolled back
 //	Pre-existing affinity table ALTER AFFINITY='', or dropped & GC'd in PD | Reject  | 1      | Group expected at flashbackTS is now missing in PD
 //	CREATE/ALTER enabling affinity, or TRUNCATE affinity table/partition   | Reject  | 0      | Active group now did not exist at flashbackTS (now \ before)
@@ -897,10 +880,9 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 //	PD returns transient 5xx / network blip vs 404/405/501 or timeout      | Retry / | 1..4   | Strict reads retry transient errors and fail closed otherwise
 //	                                                                       | Reject  |        |
 //
-// PD is asked at most once (excluding transient retries), only when the result
-// depends on it: by prefix when a post-flashbackTS DROP DATABASE job may have
-// retired affinity tables, or by IDs to check whether the groups found above
-// still exist. Pre-existing divergence for groups expected at both endpoints is
+// PD is asked at most once (excluding transient retries), by group IDs and only
+// when the result depends on whether retired or orphan candidate groups still
+// exist. Pre-existing divergence for groups expected at both endpoints is
 // neither checked nor repaired here.
 func checkFlashbackAffinityGroups(
 	ctx context.Context,
@@ -934,7 +916,7 @@ func checkFlashbackAffinityGroups(
 			retiredOwners[id] = tbl
 		}
 	}
-	extraRetired, orphaned, pdPrefixGroups, loadedPDPrefix, err := reconcileFlashbackDeleteRangeAffinityGroups(
+	extraRetired, orphaned, err := reconcileFlashbackDeleteRangeAffinityGroups(
 		ctx, se, store, flashbackMeta, currentMeta, flashbackTS, before, now,
 	)
 	if err != nil {
@@ -946,12 +928,9 @@ func checkFlashbackAffinityGroups(
 		return nil
 	}
 
-	existing := pdPrefixGroups
-	if !loadedPDPrefix {
-		existing, err = affinity.GetExistingGroups(ctx, slices.Concat(retired, orphaned))
-		if err != nil {
-			return errors.Annotate(err, "cannot verify affinity groups in PD, can't do flashback")
-		}
+	existing, err := affinity.GetExistingGroups(ctx, slices.Concat(retired, orphaned))
+	if err != nil {
+		return errors.Annotate(err, "cannot verify affinity groups in PD, can't do flashback")
 	}
 	for _, id := range retired {
 		if _, ok := existing[id]; !ok {

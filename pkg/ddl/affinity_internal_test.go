@@ -312,6 +312,7 @@ type stubFlashbackMetaReader struct {
 	iterErr     error
 	historyJobs map[int64]*model.Job
 	historyErrs map[int64]error
+	schemaDiffs map[int64]*model.SchemaDiff
 }
 
 func (r *stubFlashbackMetaReader) IterDatabases(_ func(*model.DBInfo) error) error {
@@ -323,6 +324,13 @@ func (r *stubFlashbackMetaReader) GetHistoryDDLJob(id int64) (*model.Job, error)
 		return nil, err
 	}
 	return r.historyJobs[id], nil
+}
+
+func (r *stubFlashbackMetaReader) GetSchemaDiff(ver int64) (*model.SchemaDiff, error) {
+	if r.schemaDiffs == nil {
+		return nil, nil
+	}
+	return r.schemaDiffs[ver], nil
 }
 
 type stubFlashbackDeleteRangeContext struct {
@@ -399,20 +407,80 @@ func TestCheckFlashbackAffinityGroupsErrorPropagationAndKeyspaceFilter(t *testin
 	require.ErrorIs(t, err, historyErr)
 	require.NotContains(t, err.Error(), "still waiting for cleanup")
 
+	// Post-flashback DROP DATABASE fails closed if its final schema version or
+	// schema diff is missing or inconsistent.
+	dropSchemaNoVer := &model.Job{
+		ID:       30,
+		Version:  model.JobVersion2,
+		Type:     model.ActionDropSchema,
+		SchemaID: 7,
+		State:    model.JobStateSynced,
+	}
+	dropSchemaNoVer.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: []int64{70}})
+	err = checkFlashbackAffinityGroups(
+		ctx,
+		&stubFlashbackDeleteRangeContext{Context: mock.NewContext(), jobsNow: []int64{30}},
+		store,
+		&stubFlashbackMetaReader{},
+		&stubFlashbackMetaReader{historyJobs: map[int64]*model.Job{30: dropSchemaNoVer}},
+		100,
+		"2026-12-07 00:00:00",
+	)
+	require.ErrorContains(t, err, "has no final schema version")
+
+	dropSchemaBadDiff := &model.Job{
+		ID:         31,
+		Version:    model.JobVersion2,
+		Type:       model.ActionDropSchema,
+		SchemaID:   7,
+		State:      model.JobStateSynced,
+		BinlogInfo: &model.HistoryInfo{SchemaVersion: 42},
+	}
+	dropSchemaBadDiff.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: []int64{70}})
+	for _, badDiff := range []*model.SchemaDiff{
+		nil,
+		{Version: 42, Type: model.ActionDropTable, SchemaID: 7},
+		{Version: 42, Type: model.ActionDropSchema, SchemaID: 8},
+	} {
+		err = checkFlashbackAffinityGroups(
+			ctx,
+			&stubFlashbackDeleteRangeContext{Context: mock.NewContext(), jobsNow: []int64{31}},
+			store,
+			&stubFlashbackMetaReader{},
+			&stubFlashbackMetaReader{
+				historyJobs: map[int64]*model.Job{31: dropSchemaBadDiff},
+				schemaDiffs: map[int64]*model.SchemaDiff{42: badDiff},
+			},
+			100,
+			"2026-12-07 00:00:00",
+		)
+		require.ErrorContains(t, err, "missing or inconsistent")
+	}
+
 	ks1Codec, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
 		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1},
 	})
 	require.NoError(t, err)
-	pdGroups := map[string]*pdhttp.AffinityGroupState{
-		"_tidb_t_10":         {},
-		"_tidb_pt_10_p9":     {},
-		"_tidb_ks1_t_10":     {},
-		"_tidb_ks1_pt_10_p9": {},
-		"_tidb_ks2_t_10":     {},
-		"_tidb_ks2_pt_10_p9": {},
-	}
+	droppedSet := map[int64]struct{}{10: {}}
 	wantTable := GetTableAffinityGroupID(ks1Codec, 10)
 	wantPart := GetPartitionAffinityGroupID(ks1Codec, 10, 9)
-	require.Equal(t, []string{wantTable}, filterDropSchemaAffinityGroups(ks1Codec, pdGroups, []int64{10}, false))
-	require.Equal(t, []string{wantPart, wantTable}, filterDropSchemaAffinityGroups(ks1Codec, pdGroups, []int64{10}, true))
+	candidates := []string{
+		"_tidb_t_10",
+		"_tidb_pt_10_p9",
+		"_tidb_ks1_t_10",
+		"_tidb_ks1_pt_10_p9",
+		"_tidb_ks2_t_10",
+		"_tidb_ks2_pt_10_p9",
+	}
+	var gotStrict, gotWithParent []string
+	for _, gid := range candidates {
+		if matchDropSchemaAffinityGroupID(ks1Codec, gid, droppedSet, false) {
+			gotStrict = append(gotStrict, gid)
+		}
+		if matchDropSchemaAffinityGroupID(ks1Codec, gid, droppedSet, true) {
+			gotWithParent = append(gotWithParent, gid)
+		}
+	}
+	require.Equal(t, []string{wantTable}, gotStrict)
+	require.Equal(t, []string{wantTable, wantPart}, gotWithParent)
 }

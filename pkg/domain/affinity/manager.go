@@ -198,17 +198,8 @@ func (m *pdManager) getAffinityGroups(ctx context.Context, ids []string, strict 
 
 // GetAffinityGroupsByPrefix gets the affinity groups whose IDs start with prefix from PD.
 func (m *pdManager) GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
-	return m.getAffinityGroupsByPrefix(ctx, prefix, false)
-}
-
-// getAffinityGroupsByPrefix is GetAffinityGroupsByPrefix. If strict, it returns
-// ErrAPINotSupported instead of an empty result when PD has no such API.
-func (m *pdManager) getAffinityGroupsByPrefix(ctx context.Context, prefix string, strict bool) (map[string]*pdhttp.AffinityGroupState, error) {
 	groups, err := m.Client.GetAffinityGroupsByPrefix(ctx, prefix)
 	if isUnsupportedError(err) {
-		if strict {
-			return nil, errors.Annotate(ErrAPINotSupported, err.Error())
-		}
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
 	return groups, err
