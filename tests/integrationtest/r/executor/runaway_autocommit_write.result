@@ -5,9 +5,13 @@ SET RESOURCE GROUP runaway_write_rg;
 INSERT INTO runaway_write VALUES (1, REPEAT('a', 60000));
 Error 8253 (HY000): Query execution was interrupted, identified as runaway query [Projected RU = <actual> actual + <estimated> estimated commit WRU (limit 10)]
 SET RESOURCE GROUP default;
-SELECT COUNT(*) FROM information_schema.runaway_watches WHERE resource_group_name='runaway_write_rg' AND watch='Exact';
-COUNT(*)
-0
+SELECT WATCH_TEXT FROM information_schema.runaway_watches WHERE resource_group_name='runaway_write_rg' AND watch='Exact';
+WATCH_TEXT
+INSERT INTO runaway_write VALUES (1, REPEAT('a', 60000))
+SET RESOURCE GROUP runaway_write_rg;
+INSERT INTO runaway_write VALUES (1, REPEAT('a', 60000));
+Error 8254 (HY000): Quarantined and interrupted because of being in runaway watch list
+SET RESOURCE GROUP default;
  QUERY WATCH ADD RESOURCE GROUP runaway_write_rg ACTION DRYRUN SQL TEXT SIMILAR TO 'INSERT INTO runaway_write VALUES (9, REPEAT(\'example\', 20))';
 WATCH_ID
 <watch_id>

@@ -39,7 +39,7 @@ type Checker struct {
 	manager           *Manager
 	resourceGroupName string
 	originalSQL       string
-	writeSQL          string
+	sampleSQL         string
 	sqlDigest         string
 	planDigest        string
 
@@ -73,6 +73,7 @@ func NewChecker(
 		manager:                           manager,
 		resourceGroupName:                 resourceGroupName,
 		originalSQL:                       originalSQL,
+		sampleSQL:                         originalSQL,
 		sqlDigest:                         sqlDigest,
 		planDigest:                        planDigest,
 		settings:                          settings,
@@ -96,11 +97,11 @@ func (rm *Manager) DeriveChecker(resourceGroupName, originalSQL, sqlDigest, plan
 	return rm.deriveChecker(resourceGroupName, originalSQL, sqlDigest, planDigest, startTime, false)
 }
 
-// DeriveWriteChecker keeps DML literals out of watch identities and records.
-func (rm *Manager) DeriveWriteChecker(resourceGroupName, normalizedSQL, sqlDigest, planDigest string, startTime time.Time, buffered bool) *Checker {
-	checker := rm.deriveChecker(resourceGroupName, "", sqlDigest, planDigest, startTime, buffered)
+// DeriveWriteChecker uses the original DML text for EXACT watches and normalized text for event samples.
+func (rm *Manager) DeriveWriteChecker(resourceGroupName, originalSQL, normalizedSQL, sqlDigest, planDigest string, startTime time.Time, buffered bool) *Checker {
+	checker := rm.deriveChecker(resourceGroupName, originalSQL, sqlDigest, planDigest, startTime, buffered)
 	if checker != nil {
-		checker.writeSQL = normalizedSQL
+		checker.sampleSQL = normalizedSQL
 	}
 	return checker
 }

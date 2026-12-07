@@ -349,10 +349,7 @@ func (rm *Manager) getWatchFromWatchList(key string) *QuarantineRecord {
 
 func (rm *Manager) markRunaway(checker *Checker, action, matchType string, now *time.Time, exceedCause string) {
 	source := rm.serverID
-	sample := checker.originalSQL
-	if checker.writeSQL != "" {
-		sample = checker.writeSQL
-	}
+	sample := checker.sampleSQL
 	if len(sample) > maxRunawayTextBytes {
 		end := maxRunawayTextBytes
 		for end > 0 && !utf8.RuneStart(sample[end]) {

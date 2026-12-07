@@ -463,11 +463,10 @@ func TestWriteRunawayCommitAdmission(t *testing.T) {
 	t.Run("normalized write sample with an exact rule", func(t *testing.T) {
 		w := makeChecker(rmpb.RunawayAction_DryRun)
 		w.settings.Watch = &rmpb.RunawayWatch{Type: rmpb.RunawayWatchType_Exact}
-		w.writeSQL, w.originalSQL = "insert into t values ( ? )", ""
-		w.RUDetails.Update(&rmpb.Consumption{WRU: 31}, 0)
-		w.Finish()
-		require.Equal(t, w.writeSQL, (<-w.manager.runawayQueriesChan).SampleText)
-		require.Empty(t, w.getSettingConvictIdentifier())
+		w.sampleSQL = "insert into t values ( ? )"
+		w.markRunawayByQueryWatchRule(rmpb.RunawayAction_DryRun, "", "")
+		require.Equal(t, w.sampleSQL, (<-w.manager.runawayQueriesChan).SampleText)
+		require.Equal(t, "insert into t values (1)", w.getSettingConvictIdentifier())
 	})
 	for _, action := range []rmpb.RunawayAction{rmpb.RunawayAction_SwitchGroup, rmpb.RunawayAction_CoolDown, rmpb.RunawayAction_DryRun} {
 		w := makeChecker(action)
@@ -529,6 +528,7 @@ func TestWriteRunawayCommitAdmission(t *testing.T) {
 		w.settings.Watch = &rmpb.RunawayWatch{Type: rmpb.RunawayWatchType_Exact}
 		prefix := strings.Repeat("a", maxRunawayTextBytes-1)
 		w.originalSQL = prefix + "界"
+		w.sampleSQL = w.originalSQL
 		w.RUDetails.Update(&rmpb.Consumption{WRU: 31}, 0)
 		w.Finish()
 		record := <-w.manager.runawayQueriesChan

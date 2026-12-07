@@ -226,8 +226,30 @@ func TestAutocommitWriteRunaway(t *testing.T) {
 	tk.MustExec("use test")
 	tk.MustExec("create table watched (id int)")
 	require.ErrorContains(t, tk.QueryToErr("query watch add action kill sql text plan to 'insert into test.watched values (1)'"), "no plan digest")
-	require.ErrorContains(t, tk.QueryToErr("query watch add action kill sql text exact to 'replace into watched values (6)'"), "EXACT query watches are not supported")
+	tk.MustExec("insert into watched values (10),(11),(20)")
+	exactStatements := []string{
+		"insert into watched values (6)",
+		"replace into watched values (6)",
+		"update watched set id = 12 where id = 11",
+		"delete from watched where id >= 10 order by id limit 1",
+	}
+	for _, sql := range exactStatements {
+		tk.MustQuery("query watch add action kill sql text exact to '" + sql + "'")
+	}
+	tk.EventuallyMustQueryAndCheck("select count(*) from information_schema.runaway_watches where watch = 'Exact'", nil, testkit.Rows("4"), 10*time.Second, 100*time.Millisecond)
+	for _, sql := range exactStatements {
+		tk.MustGetErrCode(sql, mysql.ErrResourceGroupQueryRunawayQuarantine)
+	}
+	tk.MustExec("delete from watched where id >= 20 order by id limit 1")
+	tk.MustQuery("select id from watched order by id").Check(testkit.Rows("10", "11"))
+	tk.MustExec("delete from watched where id >= 10 order by id limit 2")
+	tk.MustQuery("select count(*) from watched").Check(testkit.Rows("0"))
 	tk.MustExec("replace into watched values (7)")
+	tk.MustQuery("query watch add action kill sql text exact to 'delete from watched where id = ? limit 1'")
+	tk.EventuallyMustQueryAndCheck("select count(*) from information_schema.runaway_watches where watch = 'Exact'", nil, testkit.Rows("5"), 10*time.Second, 100*time.Millisecond)
+	tk.MustExec("prepare del from 'delete from watched where id = ? limit 1'")
+	tk.MustExec("set @id=7")
+	tk.MustGetErrCode("execute del using @id", mysql.ErrResourceGroupQueryRunawayQuarantine)
 	tk.MustQuery("query watch add action kill sql text similar to 'insert into watched values (1)'")
 	tk.EventuallyMustQueryAndCheck("select count(*) from information_schema.runaway_watches where watch = 'Similar'", nil, testkit.Rows("1"), 10*time.Second, 100*time.Millisecond)
 	tk.MustGetErrCode("insert into watched values (2)", mysql.ErrResourceGroupQueryRunawayQuarantine)

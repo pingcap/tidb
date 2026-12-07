@@ -2897,7 +2897,7 @@ func (a *ExecStmt) prepareRunaway(ctx context.Context, rm *runaway.Manager) (con
 		_, plan := GetPlanDigest(sc)
 		normalizedSQL, sql := sc.SQLDigest()
 		if sc.InInsertStmt || sc.InUpdateStmt || sc.InDeleteStmt {
-			checker = rm.DeriveWriteChecker(sc.ResourceGroupName, normalizedSQL, sql.String(), plan.String(), vars.StartTime, write)
+			checker = rm.DeriveWriteChecker(sc.ResourceGroupName, sc.OriginalSQL, normalizedSQL, sql.String(), plan.String(), vars.StartTime, write)
 		} else {
 			checker = rm.DeriveChecker(sc.ResourceGroupName, sc.OriginalSQL, sql.String(), plan.String(), vars.StartTime)
 		}

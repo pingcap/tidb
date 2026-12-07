@@ -92,14 +92,6 @@ func setWatchOption(ctx context.Context,
 			case ast.WatchNone:
 				return errors.Errorf("watch type must be specified")
 			case ast.WatchExact:
-				stmt := stmts[0]
-				if explain, ok := stmt.(*ast.ExplainStmt); ok {
-					stmt = explain.Stmt
-				}
-				switch stmt.(type) {
-				case *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt:
-					return errors.New("EXACT query watches are not supported for INSERT, REPLACE, UPDATE, or DELETE")
-				}
 				record.WatchText = sql
 			case ast.WatchSimilar:
 				_, digest := parser.NormalizeDigest(sql)
