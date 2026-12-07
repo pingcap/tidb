@@ -354,3 +354,229 @@ fn sorted_kv_meta_merge_keeps_go_nil_slices() {
     assert_eq!(kv_group_2_index_id("12").unwrap(), 12);
     assert!(kv_group_2_index_id("data").is_err());
 }
+
+type WalkFn = dyn Fn(&Context, &mut dyn FnMut(&str, i64) -> std::result::Result<(), tidb_objstore::Error>) -> std::result::Result<(), tidb_objstore::Error>
+    + Send
+    + Sync;
+type DeleteFn = dyn Fn(&Context, &[String]) -> std::result::Result<(), tidb_objstore::Error> + Send + Sync;
+
+/// Go `cleanupTestStorage`: only `WalkDir` and `DeleteFiles` are answered.
+struct CleanupTestStorage {
+    walk_dir: Box<WalkFn>,
+    delete_files: Box<DeleteFn>,
+}
+
+impl Storage for CleanupTestStorage {
+    fn write_file(&self, _: &Context, _: &str, _: &[u8]) -> std::result::Result<(), tidb_objstore::Error> {
+        unimplemented!()
+    }
+    fn read_file(&self, _: &Context, _: &str) -> std::result::Result<Vec<u8>, tidb_objstore::Error> {
+        unimplemented!()
+    }
+    fn file_exists(&self, _: &Context, _: &str) -> std::result::Result<bool, tidb_objstore::Error> {
+        unimplemented!()
+    }
+    fn delete_file(&self, _: &Context, _: &str) -> std::result::Result<(), tidb_objstore::Error> {
+        unimplemented!()
+    }
+    fn open(
+        &self,
+        _: &Context,
+        _: &str,
+        _: Option<&tidb_objstore::storeapi::ReaderOption>,
+    ) -> std::result::Result<Box<dyn tidb_objstore::objectio::Reader>, tidb_objstore::Error> {
+        unimplemented!()
+    }
+    fn delete_files(&self, ctx: &Context, names: &[String]) -> std::result::Result<(), tidb_objstore::Error> {
+        (self.delete_files)(ctx, names)
+    }
+    fn walk_dir(
+        &self,
+        ctx: &Context,
+        opt: Option<&tidb_objstore::storeapi::WalkOption>,
+        f: &mut dyn FnMut(&str, i64) -> std::result::Result<(), tidb_objstore::Error>,
+    ) -> std::result::Result<(), tidb_objstore::Error> {
+        assert_eq!(
+            opt.map(|o| format!("{o:?}")),
+            Some(format!("{:?}", tidb_objstore::storeapi::WalkOption::default()))
+        );
+        (self.walk_dir)(ctx, f)
+    }
+    fn uri(&self) -> String {
+        unimplemented!()
+    }
+    fn create(
+        &self,
+        _: &Context,
+        _: &str,
+        _: Option<&tidb_objstore::storeapi::WriterOption>,
+    ) -> std::result::Result<Box<dyn tidb_objstore::objectio::Writer>, tidb_objstore::Error> {
+        unimplemented!()
+    }
+    fn rename(&self, _: &Context, _: &str, _: &str) -> std::result::Result<(), tidb_objstore::Error> {
+        unimplemented!()
+    }
+    fn presign_file(&self, _: &Context, _: &str, _: std::time::Duration) -> std::result::Result<String, tidb_objstore::Error> {
+        unimplemented!()
+    }
+}
+
+fn ctx_error(ctx: &Context) -> std::result::Result<(), tidb_objstore::Error> {
+    ctx.err().map_or(Ok(()), |e| Err(tidb_objstore::Error::other(e.to_string())))
+}
+
+/// Go `TestCleanUpFilesBatched` (e722f8f1541).
+#[test]
+fn test_clean_up_files_batched() {
+    const BATCH_SIZE: usize = 1000;
+    let ctx = Context::background();
+    let file_name = |i: usize| {
+        if i % 2 == 0 {
+            format!("subtask/{i}/meta.json")
+        } else {
+            format!("p00000000/subtask2/{i}/0_stat/0")
+        }
+    };
+    for file_count in [0, 1, BATCH_SIZE, BATCH_SIZE + 1, 2 * BATCH_SIZE, 2 * BATCH_SIZE + 1] {
+        let batches = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let walks = Arc::new(Mutex::new(0));
+        let store = CleanupTestStorage {
+            walk_dir: {
+                let (batches, walks) = (Arc::clone(&batches), Arc::clone(&walks));
+                Box::new(move |_, f| {
+                    *walks.lock().unwrap() += 1;
+                    for i in 0..file_count {
+                        f(&file_name(i), 1)?;
+                        assert_eq!(
+                            batches.lock().unwrap().len(),
+                            (i + 1) / BATCH_SIZE,
+                            "full batches must be deleted during the walk"
+                        );
+                    }
+                    Ok(())
+                })
+            },
+            delete_files: {
+                let batches = Arc::clone(&batches);
+                Box::new(move |_, names| {
+                    assert!(!names.is_empty() && names.len() <= BATCH_SIZE);
+                    batches.lock().unwrap().push(names.to_vec());
+                    Ok(())
+                })
+            },
+        };
+        clean_up_files(&ctx, &store, &["subtask", "subtask2", "subtask"]).unwrap();
+        assert_eq!(*walks.lock().unwrap(), 1);
+        let batches = batches.lock().unwrap();
+        assert_eq!(batches.len(), file_count.div_ceil(BATCH_SIZE), "files={file_count}");
+        let deleted: Vec<String> = batches.iter().flatten().cloned().collect();
+        assert_eq!(deleted, (0..file_count).map(file_name).collect::<Vec<_>>());
+    }
+
+    // no directories: neither storage method is called.
+    let store = CleanupTestStorage {
+        walk_dir: Box::new(|_, _| unreachable!()),
+        delete_files: Box::new(|_, _| unreachable!()),
+    };
+    clean_up_files(&ctx, &store, &[]).unwrap();
+
+    // matching directories
+    let store = tidb_objstore::MemStorage::new();
+    let matched =
+        ["subtask/0/meta.json", "subtask2/plan/ingest/1/meta.json", "p00000000/subtask/0/0", "p11111111/subtask2/0_stat/0"];
+    let kept = ["subtask", "subtask-other/meta.json", "p00000000", "p00000002/subtask/0/0", "other/subtask/0/0"];
+    for name in matched.iter().chain(&kept) {
+        store.write_file(&ctx, name, b"data").unwrap();
+    }
+    clean_up_files(&ctx, &store, &["subtask", "subtask2"]).unwrap();
+    for name in matched {
+        assert!(!store.file_exists(&ctx, name).unwrap(), "{name}");
+    }
+    for name in kept {
+        assert!(store.file_exists(&ctx, name).unwrap(), "{name}");
+    }
+}
+
+/// Go `TestCleanUpFilesErrors` (e722f8f1541).
+#[test]
+fn test_clean_up_files_errors() {
+    struct Case {
+        name: &'static str,
+        walk_err: bool,
+        delete_err_call: usize,
+        cancel: bool,
+        want_walked: usize,
+        want_calls: usize,
+        want_err: &'static str,
+    }
+    let cases = [
+        Case { name: "walk", walk_err: true, delete_err_call: 0, cancel: false, want_walked: 1001, want_calls: 1, want_err: "cleanup failed" },
+        Case { name: "full batch", walk_err: false, delete_err_call: 1, cancel: false, want_walked: 1000, want_calls: 1, want_err: "cleanup failed" },
+        Case { name: "final batch", walk_err: false, delete_err_call: 2, cancel: false, want_walked: 1001, want_calls: 2, want_err: "cleanup failed" },
+        Case { name: "canceled", walk_err: false, delete_err_call: 0, cancel: true, want_walked: 1000, want_calls: 1, want_err: "context canceled" },
+    ];
+    for tc in cases {
+        let (ctx, cancel) = Context::with_cancel(&Context::background());
+        let cancel = Arc::new(cancel);
+        let walked = Arc::new(Mutex::new(0));
+        let calls = Arc::new(Mutex::new(0));
+        let store = CleanupTestStorage {
+            walk_dir: {
+                let walked = Arc::clone(&walked);
+                let walk_err = tc.walk_err;
+                Box::new(move |ctx, f| {
+                    for i in 0..1001 {
+                        ctx_error(ctx)?;
+                        *walked.lock().unwrap() += 1;
+                        f(&format!("subtask/{i}/meta.json"), 1)?;
+                    }
+                    if walk_err { Err(tidb_objstore::Error::other("cleanup failed")) } else { Ok(()) }
+                })
+            },
+            delete_files: {
+                let (calls, cancel) = (Arc::clone(&calls), Arc::clone(&cancel));
+                let (delete_err_call, do_cancel) = (tc.delete_err_call, tc.cancel);
+                Box::new(move |_, _| {
+                    let mut calls = calls.lock().unwrap();
+                    *calls += 1;
+                    if *calls == delete_err_call {
+                        return Err(tidb_objstore::Error::other("cleanup failed"));
+                    }
+                    if do_cancel {
+                        cancel.cancel();
+                    }
+                    Ok(())
+                })
+            },
+        };
+        let err = clean_up_files(&ctx, &store, &["subtask"]).unwrap_err();
+        assert!(err.to_string().contains(tc.want_err), "{}: {err}", tc.name);
+        assert_eq!(*walked.lock().unwrap(), tc.want_walked, "{}", tc.name);
+        assert_eq!(*calls.lock().unwrap(), tc.want_calls, "{}", tc.name);
+    }
+
+    // canceled before final batch
+    let (ctx, cancel) = Context::with_cancel(&Context::background());
+    let cancel = Arc::new(cancel);
+    let calls = Arc::new(Mutex::new(0));
+    let store = CleanupTestStorage {
+        walk_dir: {
+            let cancel = Arc::clone(&cancel);
+            Box::new(move |_, f| {
+                f("subtask/meta.json", 1)?;
+                cancel.cancel();
+                Ok(())
+            })
+        },
+        delete_files: {
+            let calls = Arc::clone(&calls);
+            Box::new(move |ctx, _| {
+                *calls.lock().unwrap() += 1;
+                ctx_error(ctx)
+            })
+        },
+    };
+    let err = clean_up_files(&ctx, &store, &["subtask"]).unwrap_err();
+    assert!(err.to_string().contains("context canceled"), "{err}");
+    assert_eq!(*calls.lock().unwrap(), 1);
+}

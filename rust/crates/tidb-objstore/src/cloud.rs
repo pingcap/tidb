@@ -144,8 +144,8 @@ impl Storage for CloudStorage {
     }
 
     fn delete_files(&self, ctx: &Context, names: &[String]) -> Result<()> {
-        // Go s3like batches 1000 keys per DeleteObjects call.
-        for batch in names.chunks(1000) {
+        // Go s3like batches `S3DeleteObjectsLimit` keys per DeleteObjects call.
+        for batch in names.chunks(storeapi::S3_DELETE_OBJECTS_LIMIT) {
             let keys: Vec<String> = batch.iter().map(|n| self.key(n)).collect();
             run(ctx, self.op.delete_iter(keys))?;
         }
@@ -250,7 +250,7 @@ impl Storage for CloudStorage {
         let key = self.key(path);
         let writer = run(ctx, self.op.writer_with(&key).chunk(chunk).concurrent(concurrency).into_future_writer())
             .map_err(|e| e.annotate(format!("failed to create file, {}", self.file_info(path))))?;
-        let inner = Box::new(CloudWriter { writer: Some(writer), ctx: ctx.clone() });
+        let inner = Box::new(CloudWriter { writer: Some(writer), err: None, ctx: ctx.clone() });
         if matches!(self.flavor, Flavor::S3 | Flavor::Ks3) {
             Ok(Box::new(BufferedWriter::new(
                 inner,
@@ -472,25 +472,45 @@ impl Reader for CloudReader {
     }
 }
 
-/// An `opendal` multipart writer as Go's `objectio.Writer`.
+/// An `opendal` multipart writer as Go's `objectio.Writer` (Go
+/// `GCSWriter` for GCS, the upload manager's writer for S3).
 struct CloudWriter {
     writer: Option<opendal::Writer>,
+    /// Go `GCSWriter.err`: the first failed write, returned again by later
+    /// writes and by `Close`.
+    err: Option<Error>,
     ctx: Context,
 }
 
 impl Writer for CloudWriter {
     fn write(&mut self, ctx: &Context, p: &[u8]) -> Result<usize> {
+        if let Some(err) = &self.err {
+            return Err(err.clone());
+        }
         let w = self.writer.as_mut().ok_or_else(|| Error::other("writer closed"))?;
-        run(ctx, w.write(p.to_vec()))?;
+        if let Err(err) = run(ctx, w.write(p.to_vec())) {
+            self.err = Some(err.clone());
+            return Err(err);
+        }
         Ok(p.len())
     }
 
+    /// Go `GCSWriter.Close` (7f48017da68): staged parts are billed until the
+    /// upload is aborted, so any error aborts it.
     fn close(&mut self, ctx: &Context) -> Result<()> {
-        if let Some(mut w) = self.writer.take() {
-            let _ = &self.ctx;
-            run(ctx, w.close())?;
-        }
-        Ok(())
+        let Some(mut w) = self.writer.take() else {
+            return Ok(());
+        };
+        let _ = &self.ctx;
+        let result = match self.err.take() {
+            Some(err) => Err(err),
+            None => run(ctx, w.close()).map(drop).map_err(|e| e.annotate("failed to finalize multipart upload")),
+        };
+        // Go's `cancel` sends its DELETE without the writer's context.
+        result.map_err(|err| match run(&Context::background(), w.abort()) {
+            Ok(()) => err,
+            Err(c) => err.annotate(format!("failed to cancel multipart upload: {}", c.message())),
+        })
     }
 
     fn into_unbuffered(self: Box<Self>) -> Box<dyn Writer> {

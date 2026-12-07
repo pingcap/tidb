@@ -140,6 +140,10 @@ pub trait Copier {
     fn copy_from(&self, ctx: &Context, e: &dyn Storage, spec: &CopySpec) -> Result<()>;
 }
 
+/// Go `S3DeleteObjectsLimit`: the maximum number of objects in an S3 delete
+/// request; OSS shares the same limit.
+pub const S3_DELETE_OBJECTS_LIMIT: usize = 1000;
+
 /// Go `Options`.
 #[derive(Clone, Debug, Default)]
 pub struct Options {

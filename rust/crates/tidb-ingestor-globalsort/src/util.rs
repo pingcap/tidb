@@ -15,7 +15,9 @@ use crate::Result;
 const META_NAME: &str = "meta.json";
 
 /// Go `CleanUpFiles`: deletes every file under the task directories
-/// `non_partitioned_dirs`, with or without a partition prefix.
+/// `non_partitioned_dirs`, with or without a partition prefix, in batches of
+/// `S3DeleteObjectsLimit` names as the walk finds them (e722f8f1541). An
+/// error can leave a partial cleanup, which is safe to retry.
 ///
 /// # Errors
 /// The files could not be listed or deleted.
@@ -26,7 +28,26 @@ pub fn clean_up_files(ctx: &Context, store: &dyn Storage, non_partitioned_dirs: 
     if non_partitioned_dirs.is_empty() {
         return Ok(());
     }
-    let names = tidb_ingestor_simplesst::get_all_file_names(ctx, store, non_partitioned_dirs).map_err(crate::sst)?;
+    let limit = tidb_objstore::storeapi::S3_DELETE_OBJECTS_LIMIT;
+    let mut names = Vec::with_capacity(limit);
+    tidb_ingestor_simplesst::walk_files(
+        ctx,
+        store,
+        &mut |path| {
+            names.push(path.to_owned());
+            if names.len() < limit {
+                return Ok(());
+            }
+            store.delete_files(ctx, &names)?;
+            names.clear();
+            Ok(())
+        },
+        non_partitioned_dirs,
+    )
+    .map_err(crate::sst)?;
+    if names.is_empty() {
+        return Ok(());
+    }
     store.delete_files(ctx, &names).map_err(|e| crate::sst(e.into()))
 }
 
