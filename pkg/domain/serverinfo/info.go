@@ -76,6 +76,10 @@ type StaticInfo struct {
 
 	// JSONServerID is `serverID` for json marshal/unmarshal ONLY.
 	JSONServerID uint64 `json:"server_id"`
+	// StorageClassInterval advertises that this node evaluates storage class
+	// 'less_than' interval selectors. Older nodes omit it, and new interval rules
+	// are rejected until every node advertises it.
+	StorageClassInterval bool `json:"storage_class_interval,omitempty"`
 }
 
 // IsAssumed checks if the StaticInfo is assumed to be in a keyspace other than its own.
