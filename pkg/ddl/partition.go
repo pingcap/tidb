@@ -2753,7 +2753,8 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 		// truncate, and passing postDefs also backfills missing groups for
 		// untouched partitions (e.g. tables created before PD supported affinity).
 		if tblInfo.Affinity != nil {
-			if err = createTableAffinityGroupsInPD(jobCtx, tblInfo, postDefs...); err != nil {
+			inheritPolicyFrom := affinityPolicySourcesOfTruncatePartition(jobCtx.store.GetCodec(), tblInfo, oldIDs, newIDs)
+			if err = createReplacementAffinityGroupsInPD(jobCtx, tblInfo, inheritPolicyFrom, postDefs...); err != nil {
 				return convertTruncateTablePartitionJob2RollbackJob(jobCtx, job, err, tblInfo)
 			}
 			args.AffinityGroupsPrepared = true
@@ -2775,7 +2776,8 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 		if tblInfo.Affinity != nil && !args.AffinityGroupsPrepared {
 			postDefs := slices.Clone(pi.Definitions)
 			replaceTruncatePartitions(postDefs, oldIDs, newIDs)
-			if err = createTableAffinityGroupsInPD(jobCtx, tblInfo, postDefs...); err != nil {
+			inheritPolicyFrom := affinityPolicySourcesOfTruncatePartition(jobCtx.store.GetCodec(), tblInfo, oldIDs, newIDs)
+			if err = createReplacementAffinityGroupsInPD(jobCtx, tblInfo, inheritPolicyFrom, postDefs...); err != nil {
 				return convertTruncateTablePartitionJob2RollbackJob(jobCtx, job, err, tblInfo)
 			}
 			args.AffinityGroupsPrepared = true
@@ -2862,17 +2864,14 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 		// published the replacement without preparing affinity groups.
 		// Retry on failure because the replacement is already visible.
 		if tblInfo.Affinity != nil && !args.AffinityGroupsPrepared {
-			if err = createTableAffinityGroupsInPD(jobCtx, tblInfo); err != nil {
+			inheritPolicyFrom := affinityPolicySourcesOfTruncatePartition(jobCtx.store.GetCodec(), tblInfo, oldIDs, newIDs)
+			if err = createReplacementAffinityGroupsInPD(jobCtx, tblInfo, inheritPolicyFrom); err != nil {
 				return ver, errors.Trace(err)
 			}
 		}
 
-		// Delete old affinity groups (best-effort cleanup - ignore errors)
-		if tblInfo.Affinity != nil && len(oldDefinitions) > 0 {
-			if err := deleteTableAffinityGroupsInPD(jobCtx, tblInfo, oldDefinitions); err != nil {
-				logutil.DDLLogger().Error("failed to delete old partition affinity groups from PD", zap.Error(err), zap.Int64("tableID", tblInfo.ID))
-			}
-		}
+		// Keep old partition affinity groups until delete-range GC removes them
+		// after the GC safe point, so flashback/recover can retain them.
 
 		failpoint.Inject("truncatePartFail3", func(val failpoint.Value) {
 			if val.(bool) {
@@ -3151,6 +3150,9 @@ func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (v
 	originalPartitionDef := partDef.Clone()
 	originalNt := nt.Clone()
 	partDef.ID, nt.ID = nt.ID, partDef.ID
+	if err := w.updateMaskingPolicyTableID(jobCtx, originalNt.ID, nt.ID); err != nil {
+		return ver, errors.Trace(err)
+	}
 	pt.Partition.DDLState = model.StateNone
 	pt.Partition.DDLAction = model.ActionNone
 
@@ -3542,6 +3544,16 @@ func applyReorganizePartitionExternalEffects(jobCtx *jobContext, job *model.Job,
 // validateReorganizePartition rechecks the current schema and normalizes the
 // requested definitions. The caller cancels validation failures.
 func (w *worker) validateReorganizePartition(job *model.Job, tblInfo *model.TableInfo, partNames []string, partInfo *model.PartitionInfo) error {
+	if job.Type == model.ActionAlterTablePartitioning {
+		for _, fk := range tblInfo.ForeignKeys {
+			if fk.Version >= model.FKVersion1 {
+				return infoschema.ErrForeignKeyOnPartitioned
+			}
+		}
+		if len(w.infoCache.GetLatest().GetTableReferredForeignKeys(job.SchemaName, tblInfo.Name.L)) > 0 {
+			return infoschema.ErrForeignKeyOnPartitioned
+		}
+	}
 	if tblInfo.Affinity != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("REORGANIZE PARTITION of a table with AFFINITY option")
 	}
@@ -3856,6 +3868,9 @@ func (w *worker) finishReorganizePartition(jobCtx *jobContext, job *model.Job, t
 		oldTblID = tblInfo.ID
 		physicalTableIDs, err = recreateTableForPartitioningChange(metaMut, job, tblInfo, partInfo.NewTableID, physicalTableIDs)
 		if err != nil {
+			return ver, err
+		}
+		if err := w.updateMaskingPolicyTableID(jobCtx, oldTblID, tblInfo.ID); err != nil {
 			return ver, err
 		}
 	}

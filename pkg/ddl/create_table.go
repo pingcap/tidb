@@ -640,25 +640,27 @@ func checkTableInfoValidWithStmt(ctx *metabuild.Context, tbInfo *model.TableInfo
 	return nil
 }
 
-func checkGeneratedColumn(ctx *metabuild.Context, schemaName ast.CIStr, tbInfo *model.TableInfo, colDefs []*ast.ColumnDef) error {
+func checkGeneratedColumn(ctx *metabuild.Context, schemaName ast.CIStr, tblInfo *model.TableInfo, colDefs []*ast.ColumnDef) error {
 	var colName2Generation = make(map[string]columnGenerationInDDL, len(colDefs))
+	var generatedExprs []ast.ExprNode
 	var exists bool
 	var autoIncrementColumn string
 	for i, colDef := range colDefs {
 		for _, option := range colDef.Options {
 			if option.Tp == ast.ColumnOptionGenerated {
-				if err := checkIllegalFn4Generated(ctx.GetExprCtx(), schemaName, tbInfo, colDef.Name.Name.L, typeColumn, option.Expr); err != nil {
+				if err := checkIllegalFn4Generated(ctx.GetExprCtx(), schemaName, tblInfo, colDef.Name.Name.L, typeColumn, option.Expr); err != nil {
 					return errors.Trace(err)
 				}
 				if err := checkEmbedTextGeneratedColumn(colDef.Name.Name.L, option.Expr, option.Stored); err != nil {
 					return errors.Trace(err)
 				}
+				generatedExprs = append(generatedExprs, option.Expr)
 			}
 		}
 		if containsColumnOption(colDef, ast.ColumnOptionAutoIncrement) {
 			exists, autoIncrementColumn = true, colDef.Name.Name.L
 		}
-		generated, depCols, err := findDependedColumnNames(schemaName, tbInfo.Name, colDef)
+		generated, depCols, err := findDependedColumnNames(schemaName, tblInfo.Name, colDef)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -712,7 +714,7 @@ func checkGeneratedColumn(ctx *metabuild.Context, schemaName ast.CIStr, tbInfo *
 			}
 		}
 	}
-	return nil
+	return checkGeneratedColumnExprs(ctx.GetExprCtx(), schemaName, tblInfo, generatedExprs...)
 }
 
 func checkColumnarIndexIfNeedTiFlashReplica(store kv.Storage, dbName ast.CIStr, tblInfo *model.TableInfo) error {
@@ -1745,18 +1747,22 @@ func BuildHiddenColumnInfo(ctx *metabuild.Context, indexPartSpecifications []*as
 		idxPart.Length = types.UnspecifiedLength
 		// The index part is an expression, prepare a hidden column for it.
 
+		normalizedExpr, err := normalizeGeneratedColumnWeekMode(ctx.GetExprCtx().GetEvalCtx(), idxPart.Expr)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
 		var sb strings.Builder
 		restoreFlags := format.RestoreStringSingleQuotes | format.RestoreKeyWordLowercase | format.RestoreNameBackQuotes |
 			format.RestoreSpacesAroundBinaryOperation | format.RestoreWithoutSchemaName | format.RestoreWithoutTableName
 		restoreCtx := format.NewRestoreCtx(restoreFlags, &sb)
 		sb.Reset()
-		err := idxPart.Expr.Restore(restoreCtx)
+		err = normalizedExpr.Restore(restoreCtx)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
 
 		exprCtx := ctx.GetExprCtx()
-		expr, err := expression.BuildSimpleExpr(exprCtx, idxPart.Expr,
+		expr, err := expression.BuildSimpleExpr(exprCtx, normalizedExpr,
 			expression.WithTableInfo(exprCtx.GetEvalCtx().CurrentDB(), tblInfo),
 			expression.WithAllowCastArray(true),
 		)
@@ -1792,7 +1798,7 @@ func BuildHiddenColumnInfo(ctx *metabuild.Context, indexPartSpecifications []*as
 			colInfo.SetCollate("binary")
 		}
 		checkDependencies := make(map[string]struct{})
-		for _, colName := range FindColumnNamesInExpr(idxPart.Expr) {
+		for _, colName := range FindColumnNamesInExpr(normalizedExpr) {
 			colInfo.Dependences[colName.Name.L] = struct{}{}
 			checkDependencies[colName.Name.L] = struct{}{}
 		}
