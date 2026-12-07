@@ -3478,4 +3478,15 @@ func TestClusteredPrimaryKeyStatsInTableEstimate(t *testing.T) {
 	require.InDelta(t, 20, estimate("select * from t where a = 1 and b = 3"), 100)
 	require.InDelta(t, 1000, estimate("select * from t where a = 2 and b = 3"), 200)
 	require.InDelta(t, 25, estimate("select * from t where a = 7 and b = 3"), 100)
+
+	// Without statistics, a prefix of the primary key is not unique and must not
+	// be estimated like the whole key: it gets the same estimate as the same
+	// prefix of a secondary index. Only the whole key is at most one row.
+	tk.MustExec("create table p (a int, b int, c int, d int, primary key (a, b, c) clustered, key k (a, b, c))")
+	prefixByPrimaryKey := estimate("select * from p use index (primary) where a = 1")
+	require.Greater(t, prefixByPrimaryKey, 1.0)
+	tk.MustQuery("explain format = 'brief' select * from p use index (k) where a = 1").CheckContain(
+		fmt.Sprintf("IndexRangeScan(Build) %.2f", prefixByPrimaryKey))
+	require.Greater(t, estimate("select * from p use index (primary) where a = 1 and b = 3"), 1.0)
+	tk.MustQuery("explain format = 'brief' select * from p where a = 1 and b = 3 and c = 5").CheckContain("Point_Get")
 }
