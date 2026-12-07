@@ -42,7 +42,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tidb/pkg/util/tracing"
-	"go.uber.org/zap"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -397,12 +396,14 @@ func gcCollectOldItems[T any](
 	version func(T) int64,
 	isTomb func(T) bool,
 ) []T {
-	var dels []T
-	var prev T
-	hasPrev := false
-	var tombPivot T
-	hasTombPivot := false
-	stoppedEarly := false
+	var (
+		dels         []T
+		prev         T
+		tombPivot    T
+		hasPrev      = false
+		hasTombPivot = false
+		stoppedEarly = false
+	)
 	flushTombPivot := func() bool {
 		if hasTombPivot {
 			dels = append(dels, tombPivot)
@@ -545,45 +546,33 @@ func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
 		return 0, 0
 	}
 
-	// collect and remove old tableItems
-	delsByName := gcCollectTableItem(byNameOld, schemaVersion, 1024)
-	delsByID := gcCollectTableItemByID(byIDOld, schemaVersion, 1024)
 	deleted := 0
-	if len(delsByName) > 0 || len(delsByID) > 0 {
+	if delsByName := gcCollectTableItem(byNameOld, schemaVersion, 1024); len(delsByName) > 0 {
 		byNameNew := byNameOld.Clone()
-		byIDNew := byIDOld.Clone()
 		for _, ti := range delsByName {
-			if _, ok := byNameNew.Delete(ti); ok {
-				deleted++
-			}
+			byNameNew.Delete(ti)
+		}
+		if isd.byName.CompareAndSwap(byNameOld, byNameNew) {
+			deleted += len(delsByName)
+		} else {
+			logutil.BgLogger().Info("infoschema v2 GCOldVersion() byName gc conflict")
+		}
+	}
+
+	if delsByID := gcCollectTableItemByID(byIDOld, schemaVersion, 1024); len(delsByID) > 0 {
+		byIDNew := byIDOld.Clone()
+		for _, ti := range delsByID {
 			byIDNew.Delete(ti)
 		}
-		// Do not delete delsByID from byNameNew; byName keys omit tableID and may hold a newer table at the same version.
-		for _, ti := range delsByID {
-			if _, ok := byIDNew.Delete(ti); ok {
-				deleted++
-			}
-		}
-		succ1 := isd.byID.CompareAndSwap(byIDOld, byIDNew)
-		var succ2 bool
-		if succ1 {
-			succ2 = isd.byName.CompareAndSwap(byNameOld, byNameNew)
-		}
-		if succ1 && succ2 {
-			for _, ti := range delsByName {
-				if !ti.tomb {
-					isd.tableCache.Remove(tableCacheKey{ti.tableID, ti.schemaVersion})
-				}
-			}
+		if isd.byID.CompareAndSwap(byIDOld, byIDNew) {
+			deleted += len(delsByID)
 			for _, ti := range delsByID {
 				if !ti.tomb {
 					isd.tableCache.Remove(tableCacheKey{ti.tableID, ti.schemaVersion})
 				}
 			}
 		} else {
-			logutil.BgLogger().Info("infoschema v2 GCOldVersion() writes conflict",
-				zap.Bool("byID", succ1), zap.Bool("byName", succ2))
-			deleted = 0
+			logutil.BgLogger().Info("infoschema v2 GCOldVersion() byID gc conflict")
 		}
 	}
 

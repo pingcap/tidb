@@ -1251,7 +1251,36 @@ func TestGCOldVersionTruncateAndResident(t *testing.T) {
 	require.Len(t, res[0].TableInfos, 1)
 	require.Equal(t, spInfo.ID, res[0].TableInfos[0].ID)
 
-	// 3. Respect maxItems boundary: do not drop a tombstone pivot while an older version remains.
+	// 3. Rename table: deleting old name's tombstone in byName must not delete the renamed table in byID.
+	renamedName := ast.NewCIStr("t1_renamed")
+	ver = cutVer + 1
+	renamedInfo := curInfo.Clone()
+	renamedInfo.Name = renamedName
+	txn, err = r.Store().Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	require.NoError(t, m.UpdateTable(dbInfo.ID, renamedInfo))
+	_, err = builder.ApplyDiff(m, &model.SchemaDiff{
+		Type:        model.ActionRenameTable,
+		Version:     ver,
+		SchemaID:    dbInfo.ID,
+		TableID:     curInfo.ID,
+		OldSchemaID: dbInfo.ID,
+	})
+	require.NoError(t, err)
+	cutVer = ver + 1
+	data.GCOldVersion(cutVer)
+	v2.base().schemaMetaVersion = cutVer
+	gotByID, ok := v2.TableByID(context.Background(), curInfo.ID)
+	require.True(t, ok)
+	require.Equal(t, renamedName, gotByID.Meta().Name)
+	gotByName, err := v2.TableByName(context.Background(), dbName, renamedName)
+	require.NoError(t, err)
+	require.Equal(t, curInfo.ID, gotByName.Meta().ID)
+	_, err = v2.TableByName(context.Background(), dbName, tblName)
+	require.Error(t, err)
+
+	// 4. Respect maxItems boundary: do not drop a tombstone pivot while an older version remains.
 	bt := btree.NewG[tableInfoItem](btreeDegree, compareTableInfoItem)
 	bt.ReplaceOrInsert(tableInfoItem{dbName: dbName, tableID: 999, schemaVersion: 1, tableInfo: spInfo, tomb: false})
 	bt.ReplaceOrInsert(tableInfoItem{dbName: dbName, tableID: 999, schemaVersion: 2, tomb: true})
