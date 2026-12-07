@@ -358,6 +358,7 @@ async fn http_response(
     }
     request.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
     let path = path.to_owned();
+    let peer = parts.extensions.get::<crate::user_admin_handler::StatusPeer>().cloned().unwrap_or_default();
     // Go `net/http.Request.Context`: cancel when the request future ends,
     // including a dropped connection while its synchronous handler is running.
     struct RequestContextGuard(tidb_gocontext::CancelFunc);
@@ -370,7 +371,7 @@ async fn http_response(
     // boundary as SQL connections and domain background sessions.
     let (send,receive)=tokio::sync::oneshot::channel();
     if let Err(error)=tidb_worker_stack::sql_worker_thread("status-handler").spawn(move || {
-        let response=route_response_with_context(&path, &request, &tracker, &version, &git_hash, &routes,&context);
+        let response=route_response_with_context(&path, &request, &tracker, &version, &git_hash, &routes,&context,&peer);
         let _=send.send(response);
     }) {
         return (axum::http::StatusCode::INTERNAL_SERVER_ERROR,error.to_string()).into_response();
@@ -1047,14 +1048,18 @@ fn route_response(
     git_hash: &str,
     routes: &StatusRoutes,
 ) -> axum::response::Response {
-    route_response_with_context(path,request,tracker,version,git_hash,routes,&tidb_gocontext::Context::background())
+    route_response_with_context(path,request,tracker,version,git_hash,routes,&tidb_gocontext::Context::background(),&crate::user_admin_handler::StatusPeer::default())
 }
 
 /// Go `Server.startStatusHTTP`: retain the request context through dispatch.
 fn route_response_with_context(
     path:&str,request:&str,tracker:&ConnectionTracker,version:&str,git_hash:&str,routes:&StatusRoutes,
-    context:&tidb_gocontext::Context,
+    context:&tidb_gocontext::Context,peer:&crate::user_admin_handler::StatusPeer,
 )->axum::response::Response {
+    // Go 2e822bc2d6f: the internal user admin APIs (mTLS only).
+    if let Some(response) = crate::user_admin_handler::serve(path, request, routes.keyspace_domain.as_ref(), peer) {
+        return response;
+    }
     if let Some(response) = crate::ddl_check_handler::serve(path, request, routes.keyspace_domain.as_ref()) {
         return response;
     }
