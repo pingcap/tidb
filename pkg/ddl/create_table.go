@@ -1230,13 +1230,16 @@ func setEmptyConstraintName(namesMap map[string]bool, constr *ast.Constraint) {
 			constrName = fmt.Sprintf("%s_%d", constrName, 2)
 			i = 3
 		}
-		for namesMap[constrName] {
+		// checkDuplicateConstraint stores lowercase keys, so probe and store
+		// lowercase here as well; otherwise an anonymous index can collide
+		// case-insensitively with an already named constraint.
+		for namesMap[strings.ToLower(constrName)] {
 			// We loop forever until we find constrName that haven't been used.
 			constrName = fmt.Sprintf("%s_%d", colName, i)
 			i++
 		}
 		constr.Name = constrName
-		namesMap[constrName] = true
+		namesMap[strings.ToLower(constrName)] = true
 	}
 }
 
@@ -1274,6 +1277,79 @@ func checkConstraintNames(tableName ast.CIStr, constraints []*ast.Constraint) er
 		setEmptyCheckConstraintName(tableName.L, constrNames, checkConstraints)
 	}
 	return nil
+}
+
+// AssignAnonymousConstraintNames assigns names to anonymous constraints in the
+// statement, using the same rules as CREATE TABLE execution. The schema tracker
+// calls it before replacing the constraints it does not maintain, so that the
+// remaining anonymous indexes keep the names they would get upstream.
+//
+// The builder appends the constraints expanded from column options after the
+// table-level ones, so names are allocated over that same complete list here.
+// Otherwise an anonymous table-level CHECK could take a name reserved by an
+// inline CHECK, or shift the generated name of an inline index.
+func AssignAnonymousConstraintNames(stmt *ast.CreateTableStmt) error {
+	constraints := make([]*ast.Constraint, 0, len(stmt.Constraints)+len(stmt.Cols))
+	constraints = append(constraints, stmt.Constraints...)
+	constraints = append(constraints, buildColumnConstraintsForNaming(stmt.Cols)...)
+	return checkConstraintNames(stmt.Table.Name, constraints)
+}
+
+// buildColumnConstraintsForNaming mirrors the constraints that
+// buildColumnsAndConstraints generates from column options, in the same order.
+// The generated constraints are used only for anonymous-name allocation and
+// are not added to the caller's AST.
+func buildColumnConstraintsForNaming(colDefs []*ast.ColumnDef) []*ast.Constraint {
+	constraints := make([]*ast.Constraint, 0, len(colDefs))
+	for _, colDef := range colDefs {
+		keys := []*ast.IndexPartSpecification{{
+			Column: colDef.Name,
+			Length: types.UnspecifiedLength,
+		}}
+		var hasPrimaryKey bool
+		for _, opt := range colDef.Options {
+			switch opt.Tp {
+			case ast.ColumnOptionPrimaryKey:
+				if hasPrimaryKey {
+					continue
+				}
+				constr := &ast.Constraint{
+					Tp:   ast.ConstraintPrimaryKey,
+					Keys: keys,
+					Option: &ast.IndexOption{
+						PrimaryKeyTp: opt.PrimaryKeyTp,
+					},
+				}
+				if opt.StrValue == "Global" {
+					constr.Option.Global = true
+				}
+				constraints = append(constraints, constr)
+				hasPrimaryKey = true
+			case ast.ColumnOptionUniqKey:
+				// columnDefToCol emits a constraint for every UNIQUE option: its
+				// duplicate guard checks mysql.UniqueFlag, which is never set, so
+				// repeated options are not collapsed. Mirror that here.
+				constr := &ast.Constraint{Tp: ast.ConstraintUniqKey, Keys: keys}
+				if opt.StrValue == "Global" {
+					constr.Option = &ast.IndexOption{Global: true}
+				}
+				constraints = append(constraints, constr)
+			case ast.ColumnOptionCheck:
+				if !vardef.EnableCheckConstraint.Load() {
+					continue
+				}
+				constraints = append(constraints, &ast.Constraint{
+					Tp:           ast.ConstraintCheck,
+					Expr:         opt.Expr,
+					Enforced:     opt.Enforced,
+					Name:         opt.ConstraintName,
+					InColumn:     true,
+					InColumnName: colDef.Name.Name.O,
+				})
+			}
+		}
+	}
+	return constraints
 }
 
 func checkDuplicateConstraint(namesMap map[string]bool, name string, constraintType ast.ConstraintType) error {
@@ -1658,6 +1734,7 @@ func BuildTableInfo(
 			unique,
 			columnarIndexType,
 			constr.Keys,
+			constr.FullTextIndexPartSpecifications,
 			constr.Option,
 			model.StatePublic,
 		)
@@ -1825,7 +1902,7 @@ func addIndexForForeignKey(ctx *metabuild.Context, tbInfo *model.TableInfo) erro
 				Length: types.UnspecifiedLength,
 			})
 		}
-		idxInfo, err := BuildIndexInfo(ctx, tbInfo, idxName, false, false, model.ColumnarIndexTypeNA, keys, nil, model.StatePublic)
+		idxInfo, err := BuildIndexInfo(ctx, tbInfo, idxName, false, false, model.ColumnarIndexTypeNA, keys, nil, nil, model.StatePublic)
 		if err != nil {
 			return errors.Trace(err)
 		}

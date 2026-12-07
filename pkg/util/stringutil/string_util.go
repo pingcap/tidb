@@ -300,6 +300,13 @@ func DoMatchCustomized(str string, patWeights []rune, patTypes []byte, matcher f
 	return doMatchInner(lenPatWeights, lenRunes, patTypes, func(a, b int) bool { return matcher(runes[a], patWeights[b]) })
 }
 
+// DoMatchByIndex matches a string of lenChars units against a compiled pattern when
+// the caller owns the unit representation. matcher reports whether the unit at
+// strIdx equals the pattern unit at patIdx; it is only called for PatMatch units.
+func DoMatchByIndex(lenPatWeights, lenChars int, patTypes []byte, matcher func(strIdx, patIdx int) bool) bool {
+	return doMatchInner(lenPatWeights, lenChars, patTypes, matcher)
+}
+
 // doMatchInner matches the string with patChars and patTypes.
 // The algorithm has linear time complexity.
 // https://research.swtch.com/glob

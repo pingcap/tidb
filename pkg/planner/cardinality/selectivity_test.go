@@ -1708,6 +1708,119 @@ func TestTopNAssistedEstimationWithNewCollation(t *testing.T) {
 	testTopNAssistedEstimationInner(t, input, output, store, dom)
 }
 
+func TestLikeEstimationOnSortKeysForGeneralCI(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	collate.SetNewCollationEnabledForTest(true)
+	defer collate.SetNewCollationEnabledForTest(false)
+	tk := testkit.NewTestKit(t, store)
+	h := dom.StatsHandle()
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t")
+	tk.MustExec("create table t(a varchar(64) collate utf8mb4_general_ci, b varchar(64) collate utf8mb4_unicode_ci)")
+	for range 5 {
+		tk.MustExec(`insert into t values ("Needle Target", "Needle Target")`)
+	}
+	for range 95 {
+		tk.MustExec(`insert into t values ("other value", "other value")`)
+	}
+	tk.MustExec("flush stats_delta *.*")
+	tk.MustExec("analyze table t all columns with 2 topn")
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
+	tk.MustExec("set @@tidb_default_string_match_selectivity = 0")
+
+	// The stats of a general_ci column hold sort keys; LIKE is matched against them.
+	require.Equal(t, 5.0, getTableReaderEstRows(t, tk, "select * from t where a like '%needle%'"))
+	require.Equal(t, 95.0, getTableReaderEstRows(t, tk, "select * from t where a not like '%NEEDLE%'"))
+	require.Equal(t, 5.0, getTableReaderEstRows(t, tk, "select * from t where a like 'needle targe_'"))
+	require.Equal(t, 1.0, getTableReaderEstRows(t, tk, "select * from t where a like '%absent%'"))
+	// A comparison under another collation is not matched on the column's sort keys,
+	// and neither is a collation without one fixed-width weight per character.
+	// Both fall back to the guess from the pattern: 0.8 * 0.3^2 = 0.072.
+	require.Equal(t, 7.2, getTableReaderEstRows(t, tk, "select * from t where a like '%nee%' collate utf8mb4_bin"))
+	require.Equal(t, 7.2, getTableReaderEstRows(t, tk, "select * from t where b like '%nee%'"))
+	// ILIKE compares lower-cased ASCII under the binary collation, which the sort keys
+	// cannot tell: 'é' has the weight of 'e'. It gets the guess from the pattern.
+	require.Equal(t, 7.2, getTableReaderEstRows(t, tk, "select * from t where a ilike '%nee%'"))
+
+	// With only the statistics of a single-column index, the histogram bounds are encoded
+	// index keys and are decoded before matching. Without TopN, every value is a bound.
+	tk.MustExec("create table t1(a varchar(64) collate utf8mb4_general_ci, index ia(a))")
+	tk.MustExec(`insert into t1 select if(x.n <= 30, concat('Needle ', x.n), concat('other ', x.n))
+		from (with recursive x as (select 1 as n union all select n + 1 from x where n < 100) select n from x) as x`)
+	tk.MustExec("flush stats_delta *.*")
+	tk.MustExec("analyze table t1 index ia with 100 buckets, 0 topn")
+	tbl1, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t1"))
+	require.NoError(t, err)
+	tid, cid := tbl1.Meta().ID, tbl1.Meta().Columns[0].ID
+	// ANALYZE also collects the column statistics of a; remove them.
+	for _, sysTbl := range []string{"stats_histograms", "stats_buckets", "stats_top_n"} {
+		tk.MustExec(fmt.Sprintf("delete from mysql.%s where table_id = %d and is_index = 0 and hist_id = %d", sysTbl, tid, cid))
+	}
+	h.ClearForTest()
+	require.NoError(t, h.InitStatsLite(context.Background(), dom.InfoSchema()))
+	// Load the index statistics, waiting long enough for the load to finish.
+	tk.MustExec("set @@tidb_stats_load_sync_wait = 60000")
+	tk.MustQuery("select * from t1 use index(ia) where a = 'Needle 1'")
+	statsTbl := h.GetPhysicalTableStats(tid, tbl1.Meta())
+	require.Nil(t, statsTbl.GetCol(cid))
+	require.True(t, statsTbl.GetIdx(tbl1.Meta().Indices[0].ID).IsFullLoad())
+	require.Equal(t, 30.0, getTableReaderEstRows(t, tk, "select * from t1 ignore index(ia) where a like '%needle%'"))
+	require.Equal(t, 70.0, getTableReaderEstRows(t, tk, "select * from t1 ignore index(ia) where a not like '%needle%'"))
+}
+
+func TestLikeEstimationFromPatternLength(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	collate.SetNewCollationEnabledForTest(true)
+	defer collate.SetNewCollationEnabledForTest(false)
+	tk := testkit.NewTestKit(t, store)
+	h := dom.StatsHandle()
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t")
+	// The stats of a unicode_ci column cannot be used to evaluate a LIKE.
+	tk.MustExec("create table t(a varchar(64) collate utf8mb4_unicode_ci)")
+	for range 100 {
+		tk.MustExec(`insert into t values ("some value")`)
+	}
+	tk.MustExec("flush stats_delta *.*")
+	tk.MustExec("analyze table t all columns")
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
+
+	est := func(cond string) float64 {
+		return getTableReaderEstRows(t, tk, "select * from t where "+cond)
+	}
+	tk.MustExec("set @@tidb_default_string_match_selectivity = 0")
+	// A pattern without a literal character matches everything, apart from 0.9 for each '_'.
+	require.Equal(t, 100.0, est("a like '%'"))
+	require.Equal(t, 1.0, est("a not like '%'"))
+	require.Equal(t, 90.0, est("a like '%_%'"))
+	// One literal character gets the general default of 0.8, each further one multiplies
+	// by 0.3 and each '_' by 0.9. The '%' wildcards do not change the guess.
+	require.Equal(t, 80.0, est("a like '%e%'"))
+	require.Equal(t, 20.0, est("a not like '%e%'"))
+	require.Equal(t, 24.0, est("a like '%ab%'"))
+	require.Equal(t, 7.2, est("a like '%abc%'"))
+	require.Equal(t, 7.2, est("a ilike '%abc%'"))
+	require.Equal(t, 24.0, est("a like '%a%b%'"))
+	require.Equal(t, 21.6, est("a like '%a_b%'"))
+	require.Equal(t, 7.2, est("a like '%a|%b%' escape '|'"))
+	require.Equal(t, 92.8, est("a not like '%abc%'"))
+	// The estimate never goes below one row.
+	require.Equal(t, 1.0, est("a like '%abcdefgh%'"))
+	require.Equal(t, 99.98, est("a not like '%abcdefgh%'"))
+	// Several unestimated conditions still share one default: the smallest.
+	require.Equal(t, 7.2, est("a like '%abc%' and a like '%e%'"))
+	// Patterns that are not LIKE keep the flat default.
+	require.Equal(t, 10.0, est("a regexp 'abc'"))
+	require.Equal(t, 90.0, est("a not regexp 'abc'"))
+
+	// Any other value of the variable is still used as is.
+	tk.MustExec("set @@tidb_default_string_match_selectivity = 0.8")
+	require.Equal(t, 80.0, est("a like '%abc%'"))
+	tk.MustExec("set @@tidb_default_string_match_selectivity = 0.3")
+	require.Equal(t, 30.0, est("a like '%abc%'"))
+	require.Equal(t, 70.0, est("a not like '%abc%'"))
+}
+
 func TestDefaultStringMatchSelectivityZeroImprovesLikeEstimation(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
@@ -1739,54 +1852,65 @@ func TestDefaultStringMatchSelectivityZeroImprovesLikeEstimation(t *testing.T) {
 }
 
 func TestStringMatchSelectivityDoesNotRestoreTransientHistogramBoundsSelection(t *testing.T) {
-	sctx := mock.NewContext()
-	sctx.GetSessionVars().EnableVectorizedExpression = true
+	collate.SetNewCollationEnabledForTest(true)
+	defer collate.SetNewCollationEnabledForTest(false)
+	// utf8mb4_bin evaluates the filter on the bounds; utf8mb4_general_ci matches
+	// the pattern on their sort keys. Both must sample every bound.
+	for _, collation := range []string{"utf8mb4_bin", "utf8mb4_general_ci"} {
+		sctx := mock.NewContext()
+		sctx.GetSessionVars().EnableVectorizedExpression = true
 
-	tp := types.NewFieldType(mysql.TypeVarchar)
-	hist := statistics.NewHistogram(1, 6, 0, 0, tp, 3, 0)
-	appendBucket := func(lower, upper string, count, repeat int64) {
-		lowerDatum := types.NewStringDatum(lower)
-		upperDatum := types.NewStringDatum(upper)
-		hist.AppendBucket(&lowerDatum, &upperDatum, count, repeat)
+		tp := types.NewFieldType(mysql.TypeVarchar)
+		tp.SetCharset("utf8mb4")
+		tp.SetCollate(collation)
+		hist := statistics.NewHistogram(1, 6, 0, 0, tp, 3, 0)
+		appendBucket := func(value string, count, repeat int64) {
+			// The statistics of a non-binary collation hold sort keys.
+			datum := types.NewBytesDatum(collate.GetCollator(collation).Key(value))
+			if collation == "utf8mb4_bin" {
+				datum = types.NewStringDatum(value)
+			}
+			hist.AppendBucket(&datum, &datum, count, repeat)
+		}
+		appendBucket("BRASS", 2, 1)
+		appendBucket("IRON", 4, 1)
+		appendBucket("STEEL", 6, 1)
+
+		colStats := &statistics.Column{
+			Info: &model.ColumnInfo{
+				ID:        1,
+				Name:      ast.NewCIStr("a"),
+				FieldType: *tp,
+			},
+			Histogram:         *hist,
+			TopN:              &statistics.TopN{},
+			StatsLoadedStatus: statistics.NewStatsFullLoadStatus(),
+			StatsVer:          statistics.Version2,
+		}
+		coll := statistics.NewHistColl(1, 6, 0, 1, 0)
+		coll.SetCol(1, colStats)
+
+		filter, err := expression.NewFunction(
+			sctx,
+			ast.Like,
+			types.NewFieldType(mysql.TypeLonglong),
+			&expression.Column{UniqueID: 1, RetType: tp},
+			&expression.Constant{Value: types.NewCollationStringDatum("%R%", collation), RetType: tp},
+			&expression.Constant{Value: types.NewIntDatum('\\'), RetType: types.NewFieldType(mysql.TypeLonglong)},
+		)
+		require.NoError(t, err)
+
+		// Simulate a concurrent VecEvalBool call that temporarily narrowed the
+		// shared cached histogram bounds chunk to unrelated rows.
+		transientSel := []int{4, 5}
+		colStats.Bounds.SetSel(transientSel)
+
+		ok, selectivity, err := cardinality.GetSelectivityByFilter(sctx, coll, filter)
+		require.NoError(t, err, collation)
+		require.True(t, ok, collation)
+		require.InEpsilon(t, 2.0/3.0, selectivity, 1e-12, collation)
+		require.Equal(t, transientSel, colStats.Bounds.Sel(), collation)
 	}
-	appendBucket("BRASS", "BRASS", 2, 1)
-	appendBucket("IRON", "IRON", 4, 1)
-	appendBucket("STEEL", "STEEL", 6, 1)
-
-	colStats := &statistics.Column{
-		Info: &model.ColumnInfo{
-			ID:        1,
-			Name:      ast.NewCIStr("a"),
-			FieldType: *tp,
-		},
-		Histogram:         *hist,
-		TopN:              &statistics.TopN{},
-		StatsLoadedStatus: statistics.NewStatsFullLoadStatus(),
-		StatsVer:          statistics.Version2,
-	}
-	coll := statistics.NewHistColl(1, 6, 0, 1, 0)
-	coll.SetCol(1, colStats)
-
-	filter, err := expression.NewFunction(
-		sctx,
-		ast.Like,
-		types.NewFieldType(mysql.TypeLonglong),
-		&expression.Column{UniqueID: 1, RetType: tp},
-		&expression.Constant{Value: types.NewStringDatum("%R%"), RetType: tp},
-		&expression.Constant{Value: types.NewIntDatum('\\'), RetType: types.NewFieldType(mysql.TypeLonglong)},
-	)
-	require.NoError(t, err)
-
-	// Simulate a concurrent VecEvalBool call that temporarily narrowed the
-	// shared cached histogram bounds chunk to unrelated rows.
-	transientSel := []int{4, 5}
-	colStats.Bounds.SetSel(transientSel)
-
-	ok, selectivity, err := cardinality.GetSelectivityByFilter(sctx, coll, filter)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.InEpsilon(t, 2.0/3.0, selectivity, 1e-12)
-	require.Equal(t, transientSel, colStats.Bounds.Sel())
 }
 
 func getTableReaderEstRows(t *testing.T, tk *testkit.TestKit, query string) float64 {
