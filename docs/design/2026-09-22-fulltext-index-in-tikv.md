@@ -217,14 +217,29 @@ So the term in each entry is the collation sort key of the token
   key starts with the prefix's. A prefix search reads the contiguous range
   `[Key(prefix), PrefixNext(Key(prefix)))`. The range can hold more than the
   pattern matches: under `utf8mb4_unicode_ci` and `utf8mb4_0900_ai_ci` an
-  expansion (`ß` weighs as `ss`) or an ignorable character lets a token's key
-  start with the prefix's key without the token starting with the prefix
-  character by character. Those extra rows are removed by the residual
-  `MATCH`, so the index never misses a row, and the extra reads are confined
-  to tokens that differ only in such characters. A randomized check over
-  the utf8mb4, GBK and GB18030 collations found no token that the pattern
-  matches outside the range, and no pair of tokens on which `Compare` and
-  sort-key equality disagree.
+  expansion (`ß` weighs as `ss`, the ligature `ﬁ` as `fi`) or an ignorable
+  character lets a token's key start with the prefix's key without the
+  token starting with the prefix character by character, and under
+  `gbk_bin` the characters outside GBK share one weight. A prefix's
+  postings are then a superset of its rows, like those of a phrase holding
+  a stopword (below):
+  - A required or optional prefix (`+ss*`, `ss*`) yields the extra rows as
+    candidates, and the residual `MATCH` removes them.
+  - An excluded prefix (`-ss*`) is not subtracted by the engine at all,
+    because subtracting a superset would remove rows the query matches and
+    no later step can bring a row back. The residual `MATCH` applies it.
+  - The collations under which the range is exact are listed in the code
+    (`prefixKeyRangeExact`): `binary`, the `_bin` collations of `ascii`,
+    `latin1`, `utf8` and `utf8mb4`, `utf8mb4_0900_bin`, and
+    `utf8_general_ci` and `utf8mb4_general_ci`. They weigh each character on
+    its own and give none an empty weight. Every other collation is taken
+    to be inexact, including one added later, so a prefix under it always
+    keeps the residual.
+  - A randomized check over the utf8mb4, GBK and GB18030 collations found no
+    token that the pattern matches outside the range, and no pair of tokens
+    on which `Compare` and sort-key equality disagree. A second one, over
+    the collations listed as exact, found no token inside the range that
+    the pattern does not match.
 - **Stopwords** are compared under `collation_server`, as MySQL does,
   independently of the column. Both collations change which entries a
   document writes, so both are frozen in the index metadata with the other
@@ -236,10 +251,28 @@ So the term in each entry is the collation sort key of the token
   the residual `MATCH` then checks the phrase against the row's text,
   including the stopwords and too-short words the index does not hold. This
   is InnoDB's order of work: a candidate lookup in the index, then a check
-  against the document. Such a phrase's postings are a superset of its rows,
-  which is sound where rows are added (`+`, optional) but not where they are
-  removed: an excluded one (`-"..."`) is not subtracted by the engine and is
-  left to the residual `MATCH`.
+  against the document. The index knows a dropped word only by the gap it
+  leaves in the positions, so `"cat in hat"` names `cat on hat` and
+  `cat foo hat` as candidates too. Such a phrase's postings are a superset
+  of its rows, which is sound where rows are added (`+`, optional) but not
+  where they are removed: an excluded one (`-"..."`) is not subtracted by
+  the engine and is left to the residual `MATCH`.
+- **Where the collation is not consulted.** The index and a scan agree in
+  these cases, since both run the same analyzer, but two spellings the
+  collation calls equal are not interchangeable in a search:
+  - The token-size bounds count characters. Under `utf8mb4_0900_ai_ci`,
+    `ßx` (two characters) is below a minimum of 3 while `ssx` is not,
+    although they compare equal.
+  - Stopwords are compared under `collation_server`, not the column's
+    collation (as in MySQL). With a `_bin` `collation_server` and a `_ci`
+    column, only the stopword list's own spelling (`the`) is dropped;
+    `The` is indexed.
+  - NGRAM grams are runs of characters. `straße` and `strasse` share no
+    gram past `ra`, so neither finds the other, although the words compare
+    equal.
+  - Word boundaries are fixed by the tokenizer's character classes. A
+    character the collation ignores, such as a soft hyphen, still ends a
+    word.
 - **Cost.** A sort key is usually longer than the text: 2 bytes per
   character under `utf8mb4_general_ci` and 2 or more per character under
   the UCA collations, against 1 byte for ASCII in UTF-8. Terms are short
@@ -422,7 +455,8 @@ table lookup, which handles partitions, batching, memory tracking and limits.
    reader is closed or its context cancelled. A prefix search charges the
    IndexMerge memory tracker for the handles it collects, so
    `tidb_mem_quota_query` can stop it. A union reader stops at a `LIMIT`
-   pushed into the IndexMerge.
+   pushed into the IndexMerge, which the planner does only when no residual
+   `MATCH` is kept above it (step 6).
 4. **Accounting.** client-go sends snapshot scans on a background context,
    so the posting snapshot carries the accounting the coprocessor path gets
    for free:
@@ -448,11 +482,26 @@ table lookup, which handles partitions, batching, memory tracking and limits.
      other predicate does.
    - Alternatives considered (see Investigation & Alternatives): not using
      the index in such a transaction, or refusing the search there.
-6. **Residual.** The original `MATCH` stays above as a `Selection`, so
-   correctness never depends on the engine being exact. Any other `MATCH`
-   that the data source took on but no storage engine can evaluate, such as
-   a second `MATCH` on the table or one under an IndexMerge over ordinary
-   indexes, is kept as a root condition of the IndexMerge too.
+6. **Residual.** When the postings of the search can be a superset of its
+   rows, the original `MATCH` stays above the IndexMerge as a `Selection`
+   and is evaluated on every row read. That is the case when the search
+   holds a phrase with a stopword or a too-short word, or a prefix under a
+   collation whose sort-key range is not exact (see Terms and collations);
+   `fulltext.Query.PostingsExact` decides it from the compiled search.
+   - Otherwise the index's rows are exactly the search's rows and the path
+     consumes the `MATCH`, so the common search pays no second analysis of
+     the rows it returns.
+   - With a residual, a `LIMIT` counts the rows the `MATCH` accepts: it stays
+     above the `Selection` and does not stop the posting scan.
+   - The residual's row estimate is that of the IndexMerge below it, whose
+     rows already carry the `MATCH`'s selectivity.
+   - The residual can only remove rows. Every step below it must therefore
+     yield a superset, which is why an inexact excluded clause is not
+     subtracted.
+   - Any other `MATCH` that the data source took on but no storage engine
+     can evaluate, such as a second `MATCH` on the table or one under an
+     IndexMerge over ordinary indexes, is kept as a root condition of the
+     IndexMerge too.
 
 Why TiDB-side scans rather than the coprocessor: TiKV's index scan cannot
 return the positions payload, and putting positions in the key would bloat
@@ -641,10 +690,13 @@ structure and is what MySQL's InnoDB FTS does too.
 | Both collations frozen; `MODIFY COLUMN` and `CONVERT TO` cannot change the tokenized column's collation; collations without a sort key refused | `TestFullTextIndexCollation` (`pkg/ddl`), `TestValidateTiKVFullTextIndex` (`pkg/expression/fulltext`) |
 | Prefix sort-key range contains every token the collation's pattern matches; `Compare` agrees with sort-key equality (randomized, nine collations) | `TestTermEncoderPrefixRange` (`pkg/expression/fulltext`) |
 | Index results equal scan results under `_bin`, `_general_ci` and `_0900_ai_ci`, including expansions under a prefix | `TestFullTextIndexMatchAgainstCollation` (`pkg/executor/test/indexmergereadtest`) |
+| Inexact postings: a prefix over `ß`/`ﬁ` rows under `_0900_ai_ci` and `_unicode_ci` (required, optional, excluded), a phrase holding a stopword over rows that differ only in the gap; residual planned only then, `LIMIT` above it, rows written by the transaction matched alike, estimate not applied twice | `TestFullTextIndexMatchAgainstInexactPostings` (`pkg/executor/test/indexmergereadtest`) |
+| Collations whose prefix sort-key range is exact (randomized), with a counterexample for each one left out | `TestPrefixKeyRangeExact` (`pkg/expression/fulltext`) |
+| A prefix under an expanding collation yields its candidates, and an excluded one is not subtracted | `TestOpenPostingsPrefixUnderCollation` (`pkg/expression/fulltext`) |
 | Planning probe counts sort keys | `TestFullTextIndexPostingsProbedWithoutStatistics` (`pkg/planner/core`) |
 | A required stopword matches nothing; a phrase holding one yields its candidates, and an excluded one is not subtracted | `TestOpenPostingsPhraseWithStopword` (`pkg/expression/fulltext`) |
 | Generator and mutation-checker membership | `TestFullTextIndexKVGeneration`, `TestFullTextIndexMutationCheck` (`pkg/table/tables`) |
-| Engine equals per-document matcher over random corpora and queries, with and without seekable cursors, or names a superset only where a phrase holds a stopword | `TestOpenPostingsAgreesWithScan` and siblings (`pkg/expression/fulltext`) |
+| Engine equals per-document matcher over random corpora and queries, with and without seekable cursors, or names a superset only where a phrase holds a stopword or a prefix's key range is inexact | `TestOpenPostingsAgreesWithScan` and siblings (`pkg/expression/fulltext`) |
 | Seeks bound the entries read; prefix memory charged and released | `TestOpenPostingsSeeksPastCommonTerms`, `TestOpenPostingsChargesPrefixMemory` (`pkg/expression/fulltext`) |
 | Posting cost and row estimates | `TestEstimatePostingCost`, `TestEstimatePostingCostBoundedByFullReads`, `TestEstimatePostingRows` (`pkg/expression/fulltext`) |
 | TiKV cursor: seek within a batch or reopen, handle ranges, kill/runaway/close interrupts, prefix memory quota, RU and runaway accounting, one scan request per batch | `TestTiKVPostingSeek`, `TestTiKVPostingInterrupted`, `TestTiKVPostingPrefixMemory`, `TestFullTextReadAccount` (`pkg/executor`) |
