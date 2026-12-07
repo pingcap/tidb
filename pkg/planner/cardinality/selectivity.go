@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/mathutil"
 	"github.com/pingcap/tidb/pkg/util/ranger"
+	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"go.uber.org/zap"
 )
 
@@ -443,11 +444,11 @@ OUTER:
 		if len(notCoveredConstants) > 0 || len(notCoveredDNF) > 0 || len(notCoveredOtherExpr) > 0 {
 			minSelectivity = math.Min(minSelectivity, ctx.GetSessionVars().SelectivityFactor)
 		}
-		if len(notCoveredStrMatch) > 0 {
-			minSelectivity = math.Min(minSelectivity, ctx.GetSessionVars().GetStrMatchDefaultSelectivity())
+		for _, scalarCond := range notCoveredStrMatch {
+			minSelectivity = math.Min(minSelectivity, strMatchDefaultSelectivity(ctx, scalarCond, false))
 		}
-		if len(notCoveredNegateStrMatch) > 0 {
-			minSelectivity = math.Min(minSelectivity, ctx.GetSessionVars().GetNegateStrMatchDefaultSelectivity())
+		for _, scalarCond := range notCoveredNegateStrMatch {
+			minSelectivity = math.Min(minSelectivity, strMatchDefaultSelectivity(ctx, scalarCond, true))
 		}
 		ret *= minSelectivity
 		ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptSelectivityFactor)
@@ -940,8 +941,14 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 		break
 	}
 	tp := col.RetType
+	// For a "new collation" string column the stats hold sort keys, so the expression
+	// cannot be evaluated on them. A LIKE can still be matched against the keys directly.
+	var keyMatcher *sortKeyLikeMatcher
 	if types.IsString(tp.GetType()) && collate.NewCollationEnabled() && !collate.IsBinCollation(tp.GetCollate()) {
-		return false, 0, nil
+		keyMatcher = newSortKeyLikeMatcher(sctx, filters, col)
+		if keyMatcher == nil {
+			return false, 0, nil
+		}
 	}
 
 	// 2. Get the available stats, make sure it's a ver2 stats and get the needed data structure from it.
@@ -999,7 +1006,17 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	// 3. Calculate the TopN part selectivity.
 	// This stage is considered as the core functionality of this method, errors in this stage would make this entire method fail.
 	var topNSelectedCnt uint64
-	if topn != nil {
+	if topn != nil && keyMatcher != nil {
+		for _, item := range topn.TopN {
+			_, val, err := codec.DecodeOne(item.Encoded)
+			if err != nil {
+				return false, 0, err
+			}
+			if keyMatcher.match(val.GetBytes()) {
+				topNSelectedCnt += item.Count
+			}
+		}
+	} else if topn != nil {
 		for _, item := range topn.TopN {
 			_, val, err := codec.DecodeOne(item.Encoded)
 			if err != nil {
@@ -1028,12 +1045,28 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 		// VectorizedFilter reads the input chunk's existing Sel as a caller mask
 		// and also rewrites Sel while evaluating the filter. Use a shallow chunk
 		// header copy so the bound column data is reused, but the evaluation owns
-		// its Sel state; then clear that Sel to sample all histogram bounds.
+		// its Sel state; then clear that Sel to sample all histogram bounds. The
+		// sort-key match reads the same header: a Sel would hide bounds from it.
 		histBounds := hist.Bounds.Prune([]int{0})
 		histBounds.SetSel(nil)
-		selected, err = expression.VectorizedFilter(sctx.GetExprCtx().GetEvalCtx(), vecEnabled, []expression.Expression{filters}, chunk.NewIterator4Chunk(histBounds), selected)
-		if err != nil {
-			return false, 0, err
+		if keyMatcher != nil {
+			for i := range histBounds.NumRows() {
+				key := histBounds.GetRow(i).GetBytes(0)
+				if isIndex {
+					// The bounds of an index histogram are encoded index keys, like the TopN values.
+					_, val, err := codec.DecodeOne(key)
+					if err != nil {
+						return false, 0, err
+					}
+					key = val.GetBytes()
+				}
+				selected = append(selected, keyMatcher.match(key))
+			}
+		} else {
+			selected, err = expression.VectorizedFilter(sctx.GetExprCtx().GetEvalCtx(), vecEnabled, []expression.Expression{filters}, chunk.NewIterator4Chunk(histBounds), selected)
+			if err != nil {
+				return false, 0, err
+			}
 		}
 		var bucketRepeatTotalCnt, bucketRepeatSelectedCnt, lowerBoundMatchCnt int64
 		for i := range hist.Buckets {
@@ -1062,6 +1095,10 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 
 	// 5. Calculate the NULL part selectivity.
 	// Errors in this staged would be returned, but would not make this entire method fail.
+	if keyMatcher != nil {
+		// Neither LIKE nor NOT LIKE is true for NULL.
+		return true, topNSel + histSel, nil
+	}
 	c.Reset()
 	c.AppendNull(0)
 	selected = selected[:0]
@@ -1075,6 +1112,151 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	// 6. Get the final result.
 	res := topNSel + histSel + nullSel
 	return true, res, err
+}
+
+// sortKeyLikeMatcher evaluates `col [NOT] LIKE 'pattern'` on the sort keys kept in the
+// stats of a string column with a non-binary collation.
+type sortKeyLikeMatcher struct {
+	pattern collate.SortKeyPattern
+	negate  bool
+}
+
+func (m *sortKeyLikeMatcher) match(key []byte) bool {
+	return m.pattern.DoMatch(key) != m.negate
+}
+
+// newSortKeyLikeMatcher returns nil unless filter is `col [NOT] LIKE const [ESCAPE const]`
+// compared under col's own collation, and that collation supports matching on sort keys.
+func newSortKeyLikeMatcher(sctx planctx.PlanContext, filter expression.Expression, col *expression.Column) *sortKeyLikeMatcher {
+	sf, ok := filter.(*expression.ScalarFunction)
+	if !ok {
+		return nil
+	}
+	negate := false
+	if sf.FuncName.L == ast.UnaryNot {
+		negate = true
+		if sf, ok = sf.GetArgs()[0].(*expression.ScalarFunction); !ok {
+			return nil
+		}
+	}
+	// Not ILIKE: it lower-cases ASCII letters and then compares under the binary collation,
+	// so 'é' does not match '%e%' although both have the same general_ci weight.
+	if sf.FuncName.L != ast.Like {
+		return nil
+	}
+	args := sf.GetArgs()
+	if len(args) != 3 {
+		return nil
+	}
+	if argCol, ok := args[0].(*expression.Column); !ok || argCol.UniqueID != col.UniqueID {
+		return nil
+	}
+	if _, funcCollation := sf.CharsetAndCollation(); funcCollation != col.RetType.GetCollate() {
+		return nil
+	}
+	patternStr, escape, ok := constLikePattern(sctx, sf)
+	if !ok {
+		return nil
+	}
+	pattern, ok := collate.NewSortKeyPattern(col.RetType.GetCollate())
+	if !ok {
+		return nil
+	}
+	pattern.Compile(patternStr, escape)
+	return &sortKeyLikeMatcher{pattern: pattern, negate: negate}
+}
+
+// constLikePattern returns the pattern and escape character of a LIKE or ILIKE whose
+// pattern and escape arguments are non-NULL constants.
+func constLikePattern(sctx planctx.PlanContext, like *expression.ScalarFunction) (pattern string, escape byte, ok bool) {
+	args := like.GetArgs()
+	if len(args) != 3 {
+		return "", 0, false
+	}
+	patternArg, ok1 := args[1].(*expression.Constant)
+	escapeArg, ok2 := args[2].(*expression.Constant)
+	if !ok1 || !ok2 {
+		return "", 0, false
+	}
+	evalCtx := sctx.GetExprCtx().GetEvalCtx()
+	pattern, isNull, err := patternArg.EvalString(evalCtx, chunk.Row{})
+	if isNull || err != nil {
+		return "", 0, false
+	}
+	escapeInt, isNull, err := escapeArg.EvalInt(evalCtx, chunk.Row{})
+	if isNull || err != nil {
+		return "", 0, false
+	}
+	return pattern, byte(escapeInt), true
+}
+
+// Factors of likePatternSelectivity.
+const (
+	// likeExtraCharSelectivity is applied for every literal character after the first.
+	likeExtraCharSelectivity = 0.3
+	// likeAnyCharSelectivity is applied for every '_'.
+	likeAnyCharSelectivity = 0.9
+)
+
+// likePatternSelectivity guesses the selectivity of a LIKE from its pattern alone.
+// It knows nothing about the data, so it is only for patterns that cannot be
+// checked against statistics.
+// An empty pattern uses the default string match selectivity. A non-empty pattern
+// without a literal character, such as '%', filters nothing by content.
+// A pattern with one literal character gets the general default selectivity, and
+// every further literal character makes a match less likely, so for a pattern that
+// names any character the guess only ever lowers that default. Where the '%'
+// wildcards are does not change the guess.
+func likePatternSelectivity(pattern string, escape byte) float64 {
+	if pattern == "" {
+		// Without statistics, retain the default selectivity for empty strings.
+		return 0.1
+	}
+	_, patTypes := stringutil.CompilePatternInner(pattern, escape)
+	selectivity := 1.0
+	seenLiteral := false
+	for _, patType := range patTypes {
+		switch patType {
+		case stringutil.PatMatch:
+			if seenLiteral {
+				selectivity *= likeExtraCharSelectivity
+			} else {
+				selectivity *= vardef.DefOptSelectivityFactor
+			}
+			seenLiteral = true
+		case stringutil.PatOne:
+			selectivity *= likeAnyCharSelectivity
+		}
+	}
+	return selectivity
+}
+
+// strMatchDefaultSelectivity returns the selectivity of a string matching condition
+// that could not be estimated from statistics. cond is the condition itself, or
+// NOT(condition) when negate is true. With TopN-assisted estimation enabled, a LIKE
+// with a constant pattern is guessed from the pattern; everything else gets the
+// default selectivity of the session.
+func strMatchDefaultSelectivity(sctx planctx.PlanContext, cond *expression.ScalarFunction, negate bool) float64 {
+	vars := sctx.GetSessionVars()
+	if vars.EnableEvalTopNEstimationForStrMatch() {
+		like := cond
+		if negate {
+			like, _ = expression.GetExprInsideIsTruth(cond.GetArgs()[0]).(*expression.ScalarFunction)
+		}
+		if like != nil && (like.FuncName.L == ast.Like || like.FuncName.L == ast.Ilike) {
+			if pattern, escape, ok := constLikePattern(sctx, like); ok {
+				selectivity := likePatternSelectivity(pattern, escape)
+				if negate {
+					return 1 - selectivity
+				}
+				return selectivity
+			}
+		}
+	}
+	if negate {
+		return vars.GetNegateStrMatchDefaultSelectivity()
+	}
+	return vars.GetStrMatchDefaultSelectivity()
 }
 
 // findAvailableStatsForCol finds the column or single-column index statistics

@@ -15,15 +15,73 @@
 package exprctx_test
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/expression/exprctx"
+	"github.com/pingcap/tidb/pkg/expression/expropt"
 	"github.com/pingcap/tidb/pkg/expression/exprstatic"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
+	contextutil "github.com/pingcap/tidb/pkg/util/context"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCtxWithWarnHandler(t *testing.T) {
+	isOwner := false
+	evalCtx := exprstatic.NewEvalContext(
+		exprstatic.WithSQLMode(mysql.ModeNoZeroDate),
+		exprstatic.WithTypeFlags(types.DefaultStmtFlags.WithTruncateAsWarning(true)),
+		exprstatic.WithErrLevelMap(errctx.LevelMap{errctx.ErrGroupTruncate: errctx.LevelWarn}),
+		exprstatic.WithLocation(time.FixedZone("tz1", 7200)),
+		exprstatic.WithCurrentDB("test"),
+		exprstatic.WithOptionalProperty(expropt.DDLOwnerInfoProvider(func() bool { return isOwner })),
+	)
+	ctx := exprstatic.NewExprContext(exprstatic.WithEvalCtx(evalCtx), exprstatic.WithConnectionID(1234))
+	warning, note := errors.New("existing warning"), errors.New("existing note")
+	evalCtx.AppendWarning(warning)
+	evalCtx.AppendNote(note)
+	originalWarnings := evalCtx.CopyWarnings(nil)
+	tc, ec := evalCtx.TypeCtx(), evalCtx.ErrCtx()
+
+	handler := contextutil.NewStaticWarnHandler(0)
+	newCtx := exprctx.CtxWithWarnHandler(ctx, handler)
+	newEvalCtx := newCtx.GetEvalCtx()
+	newTypeCtx, newErrCtx := newEvalCtx.TypeCtx(), newEvalCtx.ErrCtx()
+	require.Zero(t, newEvalCtx.WarningCount())
+	require.Equal(t, tc.Flags(), newTypeCtx.Flags())
+	require.Same(t, tc.Location(), newTypeCtx.Location())
+	require.Equal(t, ec.LevelMap(), newErrCtx.LevelMap())
+	require.Equal(t, evalCtx.SQLMode(), newEvalCtx.SQLMode())
+	require.Equal(t, evalCtx.CurrentDB(), newEvalCtx.CurrentDB())
+	require.Equal(t, ctx.ConnectionID(), newCtx.ConnectionID())
+	require.Equal(t, evalCtx.GetOptionalPropSet(), newEvalCtx.GetOptionalPropSet())
+	provider, ok := newEvalCtx.GetOptionalPropProvider(exprctx.OptPropDDLOwnerInfo)
+	require.True(t, ok)
+	isOwner = true
+	require.True(t, provider.(expropt.DDLOwnerInfoProvider)())
+
+	newEvalCtx.AppendWarning(warning)
+	newEvalCtx.AppendNote(note)
+	newTypeCtx.AppendWarning(warning)
+	require.NoError(t, newErrCtx.HandleError(types.ErrTruncatedWrongVal))
+	newErrCtx.AppendNote(note)
+	require.ErrorIs(t, newErrCtx.HandleError(types.ErrDivByZero), types.ErrDivByZero)
+	require.Equal(t, 5, newEvalCtx.WarningCount())
+	require.Equal(t, []contextutil.SQLWarn{
+		{Level: contextutil.WarnLevelWarning, Err: warning},
+		{Level: contextutil.WarnLevelNote, Err: note},
+		{Level: contextutil.WarnLevelWarning, Err: warning},
+		{Level: contextutil.WarnLevelWarning, Err: types.ErrTruncatedWrongVal},
+		{Level: contextutil.WarnLevelNote, Err: note},
+	}, newEvalCtx.CopyWarnings(nil))
+	require.Equal(t, newEvalCtx.CopyWarnings(nil), handler.CopyWarnings(nil))
+	require.Equal(t, originalWarnings, evalCtx.CopyWarnings(nil))
+	require.Equal(t, tc, evalCtx.TypeCtx())
+	require.Equal(t, ec, evalCtx.ErrCtx())
+}
 
 func TestCtxWithHandleTruncateErrLevel(t *testing.T) {
 	for _, level := range []errctx.Level{errctx.LevelWarn, errctx.LevelIgnore, errctx.LevelError} {
