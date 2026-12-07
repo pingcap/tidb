@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
@@ -25,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -177,4 +179,36 @@ func TestTiFlashNgramBloomPartitionKeys(t *testing.T) {
 		tk.MustExec("delete from " + name)
 		check(0)
 	}
+}
+
+func TestTiFlashNgramBloomConcurrentDML(t *testing.T) {
+	store, _ := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(1))
+	writer, ddl := testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
+	mdl := ddl.MustQuery("select @@global.tidb_enable_metadata_lock").Rows()[0][0].(string)
+	ddl.MustExec("set global tidb_enable_metadata_lock=0")
+	defer ddl.MustExec("set global tidb_enable_metadata_lock=" + mdl)
+
+	ddl.MustExec("create table test.t(id int primary key, s text)")
+	ddl.MustExec("alter table test.t set tiflash replica 1")
+	for id, tc := range []struct {
+		change string
+		want   [][]any
+	}{
+		{"set tiflash ngram_bloom on column s gram_size 3", testkit.Rows("t s 3")},
+		{"set tiflash ngram_bloom on column s gram_size 2", testkit.Rows("t s 2")},
+		{"unset tiflash ngram_bloom on column s", testkit.Rows()},
+	} {
+		writer.MustExec("begin")
+		writer.MustExec("insert into test.t values (?, 'hello')", id)
+		ddl.MustExec("alter table test.t " + tc.change)
+		assert.NoError(t, writer.ExecToErr("commit"), tc.change)
+		writer.MustQuery(bloomConfig).Check(tc.want)
+	}
+
+	// A change to the row layout must still invalidate the transaction.
+	writer.MustExec("begin")
+	writer.MustExec("insert into test.t values (3, 'discard')")
+	ddl.MustExec("alter table test.t drop column s")
+	writer.MustGetErrCode("commit", errno.ErrInfoSchemaChanged)
+	ddl.MustQuery("select id from test.t order by id").Check(testkit.Rows("0", "1", "2"))
 }

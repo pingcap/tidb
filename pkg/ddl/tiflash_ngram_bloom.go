@@ -19,6 +19,7 @@ import (
 	"slices"
 
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
@@ -27,7 +28,11 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 )
 
-func checkTiFlashNgramBloom(tbl *model.TableInfo, col *model.ColumnInfo, size uint64) error {
+// BR filters replica DDL and restores placement separately. Carry the trusted
+// request source to the DDL owner without changing the SET/UNSET job arguments.
+const ngramBloomRestore = "tiflash_ngram_bloom_restore"
+
+func checkTiFlashNgramBloom(tbl *model.TableInfo, col *model.ColumnInfo, size uint64, restoring bool) error {
 	if tbl.TempTableType != model.TempTableNone {
 		return dbterror.ErrOptOnTemporaryTable.GenWithStackByArgs("TIFLASH NGRAM_BLOOM")
 	}
@@ -42,7 +47,7 @@ func checkTiFlashNgramBloom(tbl *model.TableInfo, col *model.ColumnInfo, size ui
 		if size != 2 && size != 3 {
 			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM GRAM_SIZE must be 2 or 3")
 		}
-		if tbl.TiFlashReplica == nil || tbl.TiFlashReplica.Count == 0 {
+		if !restoring && (tbl.TiFlashReplica == nil || tbl.TiFlashReplica.Count == 0) {
 			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires a configured TiFlash replica")
 		}
 	}
@@ -62,15 +67,20 @@ func (e *executor) modifyTiFlashNgramBloom(ctx sessionctx.Context, ident ast.Ide
 	if (spec.Tp == ast.AlterTableUnsetTiFlashNgramBloom) != (spec.Num == 0) {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("only SET takes a GRAM_SIZE of 2 or 3")
 	}
-	if err := checkTiFlashNgramBloom(tbl, col, spec.Num); err != nil {
+	vars := ctx.GetSessionVars()
+	restoring := vars.InRestrictedSQL && vars.RequestSourceType == kv.InternalTxnBR
+	if err := checkTiFlashNgramBloom(tbl, col, spec.Num, restoring); err != nil {
 		return err
 	}
 	job := &model.Job{
 		Version: model.GetJobVerInUse(), Type: model.ActionModifyTiFlashNgramBloom,
 		SchemaID: schema.ID, SchemaName: schema.Name.L,
 		TableID: tbl.ID, TableName: tbl.Name.L,
-		BinlogInfo: &model.HistoryInfo{}, CDCWriteSource: ctx.GetSessionVars().CDCWriteSource,
-		SQLMode: ctx.GetSessionVars().SQLMode,
+		BinlogInfo: &model.HistoryInfo{}, CDCWriteSource: vars.CDCWriteSource,
+		SQLMode: vars.SQLMode,
+	}
+	if restoring {
+		job.SessionVars = map[string]string{ngramBloomRestore: "1"}
 	}
 	return e.doDDLJob2(ctx, job, &model.ModifyTiFlashNgramBloomArgs{ColumnID: col.ID, GramSize: spec.Num})
 }
@@ -86,7 +96,8 @@ func onModifyTiFlashNgramBloom(jobCtx *jobContext, job *model.Job) (ver int64, e
 		return 0, err
 	}
 	// Resolve by the original ID on the owner. A same-name replacement is a different column.
-	if err = checkTiFlashNgramBloom(tbl, tbl.FindColumnByID(args.ColumnID), args.GramSize); err != nil {
+	_, restoring := job.GetSessionVars(ngramBloomRestore)
+	if err = checkTiFlashNgramBloom(tbl, tbl.FindColumnByID(args.ColumnID), args.GramSize, restoring); err != nil {
 		job.State = model.JobStateCancelled
 		return 0, err
 	}
