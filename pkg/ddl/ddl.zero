@@ -3,9 +3,10 @@ pkg/ddl in pingcap/tidb
 What must hold:
 
 1. Once the DDL owner sees that the cluster is upgrading, it pauses each waiting user DDL job instead of
-   handing it to a worker. A job that involves any system schema keeps running, even if it also changes user
-   tables. Jobs already on a worker, jobs being paused and jobs that cannot be paused may still commit steps
-   during the upgrade.
+   handing it to a worker. A job that names a system schema among the schemas it involves keeps running, even
+   if it also changes user tables. A job that covers all schemas with a wildcard, such as FLASHBACK CLUSTER,
+   does not count as naming one. Jobs already on a worker, jobs being paused and jobs that cannot be paused may
+   still commit steps during the upgrade.
 2. When an upgrade finishes, every job the system paused for the upgrade is resumed and eventually completes.
    A job the user paused stays paused until the user resumes it, after which it completes.
 3. A node waiting for the upgrade sync goes on only after the current owner has stored the upgrading value. A
