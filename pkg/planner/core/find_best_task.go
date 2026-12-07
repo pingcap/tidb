@@ -194,7 +194,9 @@ func enumeratePhysicalPlans4TaskHelper(
 			curTask = curTask.ConvertToRootTask(baseLP.SCtx())
 		}
 
-		// Check hint applicability before property enforcement can wrap the task in a Sort or Exchange.
+		// we need to check the hint is applicable before enforcing the property. otherwise
+		// what we get is Sort ot Exchanger kind of operators.
+		// todo: extend applyLogicalJoinHint to be a normal logicalOperator's interface to handle the hint related stuff.
 		hintApplicable := applyLogicalHintVarEigen(baseLP.Self(), pp, childTasks, curTask)
 
 		// Enforce curTask property
@@ -2106,23 +2108,22 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 			// Keep property matching changes local to this Skip Scan request.
 			pathCopy := *path
 			path = &pathCopy
-		} else {
-			if len(path.PartialAlternativeIndexPaths) > 0 {
-				// OR normal index merge path, try to determine every index partial path for this property.
-				candidate := convergeIndexMergeCandidate(ds, path, prop)
-				if candidate != nil {
-					candidates = append(candidates, candidate)
-				}
-				continue
+		}
+		if len(path.PartialAlternativeIndexPaths) > 0 {
+			// OR normal index merge path, try to determine every index partial path for this property.
+			candidate := convergeIndexMergeCandidate(ds, path, prop)
+			if candidate != nil {
+				candidates = append(candidates, candidate)
 			}
-			if path.PartialIndexPaths != nil {
-				candidates = append(candidates, getIndexMergeCandidate(ds, path, prop))
-				continue
-			}
-			// if we already know the range of the scan is empty, just return a TableDual
-			if len(path.Ranges) == 0 {
-				return []*candidatePath{{path: path}}
-			}
+			continue
+		}
+		if path.PartialIndexPaths != nil {
+			candidates = append(candidates, getIndexMergeCandidate(ds, path, prop))
+			continue
+		}
+		// if we already know the range of the scan is empty, just return a TableDual
+		if len(path.Ranges) == 0 {
+			return []*candidatePath{{path: path}}
 		}
 
 		var currentCandidate *candidatePath
@@ -2504,8 +2505,8 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 
 	t = base.InvalidTask
 	candidates := skylinePruning(ds, prop)
-	accessesCommitTS := accessesExtraCommitTSColumn(ds)
 	pruningInfo := getPruningInfo(ds, candidates, prop)
+	accessesCommitTS := accessesExtraCommitTSColumn(ds)
 	candidates = appendPrunedRangeCandidates(ds, prop, candidates)
 	defer func() {
 		if err == nil && t != nil && !t.Invalid() && pruningInfo != "" {
