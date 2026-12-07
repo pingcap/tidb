@@ -302,7 +302,7 @@ pub fn storage_url_for_restore_hash(raw_url: &str) -> String {
     u.user = None;
     let scheme = String::from_utf8_lossy(&u.scheme).to_lowercase();
     let keys: &[&str] = match scheme.as_str() {
-        "s3" | "ks3" | "oss" => &[
+        "s3" | "ks3" | "oss" | "tos" => &[
             "access-key",
             "secret-access-key",
             "session-token",

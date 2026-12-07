@@ -295,6 +295,12 @@ pub(crate) fn check_next_gen_s3_path_with_sem(u: &tidb_go_url::URL) -> Result<()
             _ => {}
         }
     }
+    // Volcengine STS AssumeRole does not accept an ExternalId parameter, so
+    // tenant-isolated role-arn authentication is unsupported for TOS under SEM
+    // (51945ff0b92).
+    if String::from_utf8_lossy(&u.scheme).eq_ignore_ascii_case("tos") && has_role_arn {
+        return Err(not_supported("IMPORT INTO from TOS with role ARN"));
+    }
     if !has_role_arn && !(has_access_key && has_secret_access_key) {
         return Err(not_supported(
             "IMPORT INTO from S3-like storage without access key/secret access key or role ARN",
@@ -330,6 +336,7 @@ mod tests {
             "s3://bucket?external_id=abc&access-key=ak&secret-access-key=sk",
             "s3://bucket?external-id=aaa&external_id=abc&access-key=ak&secret-access-key=sk",
             "oss://bucket?External-id=abc&role-arn=arn",
+            "tos://bucket?External-id=abc&role-arn=arn",
             "oSS://bucket?External-id=abc&access-key=ak&secret-access-key=sk",
         ] {
             let err = sem_error(u).unwrap();
@@ -342,10 +349,22 @@ mod tests {
             "s3://bucket?external-id=aaa&external_id=aaa&access-key=ak&secret-access-key=sk",
             "s3://bucket?access-key=ak&secret-access-key=sk",
             "s3://bucket?access_key=ak&secret_access_key=sk",
+            "s3://bucket?provider=tos-sdk&role-arn=arn",
             "oss://bucket?role-arn=arn",
             "oss://bucket?role_arn=arn",
+            "tos://bucket?access-key=ak&secret-access-key=sk",
+            "tos://bucket?external-id=aaa&access-key=ak&secret-access-key=sk",
         ] {
             assert_eq!(sem_error(u), None, "{u}");
+        }
+        // Go 51945ff0b92: role-ARN authentication is unsupported for TOS.
+        for u in [
+            "tos://bucket?role-arn=arn",
+            "tos://bucket?role_arn=arn",
+            "TOS://bucket?role-arn=arn&access-key=ak&secret-access-key=sk",
+        ] {
+            let err = sem_error(u).unwrap();
+            assert!(err.contains("IMPORT INTO from TOS with role ARN"), "{u}: {err}");
         }
         for u in [
             "s3://bucket",
@@ -354,7 +373,9 @@ mod tests {
             "s3://bucket?secret-access-key=sk",
             "s3://bucket?profile=dev",
             "oss://bucket",
+            "tos://bucket",
             "oss://bucket?role-arn=",
+            "tos://bucket?role-arn=",
         ] {
             let err = sem_error(u).unwrap();
             assert!(

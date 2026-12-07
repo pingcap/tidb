@@ -135,7 +135,7 @@ pub fn redact_url(value: &str) -> String {
         scheme = "s3".to_owned();
     });
     let query_keys: &[(&str, bool)] = match identifier_to_lower(&scheme).as_str() {
-        "s3" | "ks3" | "oss" => &[
+        "s3" | "ks3" | "oss" | "tos" => &[
             // Endpoints can embed userinfo or signed query credentials.
             ("endpoint", true),
             ("region", false),
