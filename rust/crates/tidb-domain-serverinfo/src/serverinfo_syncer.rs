@@ -105,6 +105,22 @@ pub fn get_all_server_info_global() -> Result<HashMap<String, ServerInfo>, Strin
     syncer.get_all_server_info()
 }
 
+/// This node's server info through the process's global syncer, the seam Go's
+/// `infosync.GetServerInfo` reads.
+///
+/// # Errors
+///
+/// Go `getGlobalInfoSyncer`'s "infoSyncer is not initialized" before a node
+/// installs one.
+pub fn get_server_info_global() -> Result<ServerInfo, String> {
+    let syncer = GLOBAL_SYNCER
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .ok_or_else(|| "infoSyncer is not initialized".to_owned())?;
+    Ok(syncer.get_local_server_info())
+}
+
 /// Go `owner.DeleteOwnerKeyByID`: deletes the campaign key under
 /// `owner_path` whose owner ID is `id`.
 fn delete_owner_key_by_id(etcd: &dyn EtcdOps, owner_path: &str, id: &str) {

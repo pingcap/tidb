@@ -785,6 +785,10 @@ pub const TIDB_STMT_SUMMARY_REFRESH_INTERVAL: &str = "tidb_stmt_summary_refresh_
 /// Go `TiDBStmtSummaryHistorySize`.
 pub const TIDB_STMT_SUMMARY_HISTORY_SIZE: &str = "tidb_stmt_summary_history_size";
 
+/// Go master `TiDBTTLEnableIndexScan` (c5c97d97a64): index-ordered TTL scans
+/// over a suitable secondary or nonclustered primary index.
+pub const TIDB_TTL_ENABLE_INDEX_SCAN: &str = "tidb_ttl_enable_index_scan";
+
 /// Go master `TiDBEnableSharedLockUpgrade` (94eb995357f): whether shared
 /// locks may upgrade to exclusive locks during pessimistic locking.
 pub const TIDB_ENABLE_SHARED_LOCK_UPGRADE: &str = "tidb_enable_shared_lock_upgrade";

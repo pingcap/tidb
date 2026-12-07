@@ -35,6 +35,9 @@ tidb-mysql = { path = "../tidb-mysql" }
 tidb-kv = { path = "../tidb-kv" }
 
 [dev-dependencies]
+tidb-ddl-build = { path = "../tidb-ddl-build" }
+tidb-metabuild = { path = "../tidb-metabuild" }
+tidb-parser = { path = "../tidb-parser" }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 chrono-tz = { workspace = true }

@@ -48,6 +48,7 @@ pub mod config;
 pub mod del;
 pub mod job;
 pub mod job_manager;
+pub mod job_version_checker;
 pub mod scan;
 pub mod session;
 pub mod task_manager;

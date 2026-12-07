@@ -23,6 +23,7 @@ tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-model = { path = "../tidb-model" }
+tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-syssession = { path = "../tidb-syssession" }
 tidb-timer = { path = "../tidb-timer" }
@@ -37,6 +38,7 @@ tidb-codec = { path = "../tidb-codec" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-intest = { path = "../tidb-intest" }
+tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 tidb-extworkload = { path = "../tidb-extworkload" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-owner = { path = "../tidb-owner" }

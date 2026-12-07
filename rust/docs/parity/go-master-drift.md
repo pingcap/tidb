@@ -8,7 +8,7 @@ A second, function-level list: `python3 -I rust/scripts/go-func-drift.py ../goma
 
 ## Verified gaps
 
-Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `tidb_vars.go` sysvar names `tidb-vardef` lacks (10 on 2026-12-07: `tidb_dml_max_execution_time` (defined outside vardef), `tidb_txn_file_min_mutation_size`, the seven `tidb_exp_embed_*` keys and base, `tidb_ttl_enable_index_scan`) and compares literal defaults (0 of 183 differ); its baseline ratchets both counts.
+Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `tidb_vars.go` sysvar names `tidb-vardef` lacks (9 on 2026-12-07: `tidb_dml_max_execution_time` (defined outside vardef), `tidb_txn_file_min_mutation_size`, the seven `tidb_exp_embed_*` keys and base) and compares literal defaults (0 of 189 differ); its baseline ratchets both counts.
 
 Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/integrationtest`, the two topics Go master dropped copied in; 2026-11-28 at 727915525b9): each row below is a statement that diverges from, or is refused against, Go master's recording.
 
@@ -149,7 +149,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - aabfb399a8c 2026-09-24 12/15 ddl, expression, executor, meta: evaluate materialized schedules in UTC (#71616)
 - 3c54db9b782 2026-10-09 4/5 coprocessor: skip empty tidb nodes (#71404)
 - f40ad1d845c 2026-10-17 12/15 statistics: add sampling-based NDV analysis (#71520)
-- c5c97d97a64 2026-09-10 58/73 ttl: enhance TTL scan with secondary index (#68397)
 - f0a0a80a340 2026-10-30 22/28 server: RegionCache status/refresh HTTP APIs after TiKV leader eviction (#71179)
 - 304f32814d4 2026-09-16 14/18 executor, distsql: account for TiFlash MPP in statement RU (#71069)
 - 2f29996dd99 2026-11-09 7/9 ddl: clarify partition effects and replacement index cleanup (#72588)

@@ -72,6 +72,8 @@ set_global! {
     set_tidb_ttl_delete_worker_count => |s| if let Ok(v) = s.parse::<i64>() {
         tidb_vardef::TTL_DELETE_WORKER_COUNT.store(v as i32, SeqCst);
     };
+    // Go master c5c97d97a64.
+    set_tidb_ttl_enable_index_scan => |s| tidb_vardef::TTL_ENABLE_INDEX_SCAN.store(on(s), SeqCst);
     set_tidb_ttl_running_tasks => |s| if let Ok(v) = s.parse::<i64>() {
         tidb_vardef::TTL_RUNNING_TASKS.store(v as i32, SeqCst);
     };
@@ -172,6 +174,7 @@ get_global! {
     get_tidb_ttl_scan_worker_count => tidb_vardef::TTL_SCAN_WORKER_COUNT.load(SeqCst).to_string();
     get_tidb_ttl_delete_worker_count => tidb_vardef::TTL_DELETE_WORKER_COUNT.load(SeqCst).to_string();
     get_tidb_ttl_running_tasks => tidb_vardef::TTL_RUNNING_TASKS.load(SeqCst).to_string();
+    get_tidb_ttl_enable_index_scan => on_off(tidb_vardef::TTL_ENABLE_INDEX_SCAN.load(SeqCst));
     get_tidb_enable_foreign_key => on_off(tidb_vardef::ENABLE_FOREIGN_KEY.load(SeqCst));
     get_tidb_enable_row_level_checksum => on_off(tidb_vardef::ENABLE_ROW_LEVEL_CHECKSUM.load(SeqCst));
     get_tidb_enable_check_constraint => on_off(tidb_vardef::ENABLE_CHECK_CONSTRAINT.load(SeqCst));

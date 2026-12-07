@@ -6723,6 +6723,103 @@ fn ttl_job_manager_runs_scheduled_and_triggered_jobs_like_go() {
     );
 }
 
+/// Go `TestTriggerTTLJobWithIndexScan` (c5c97d97a64): a table whose TTL
+/// column has a usable secondary index persists that index as the task's
+/// `scan_index_id`, and the index-scan job deletes exactly the expired rows.
+#[test]
+fn ttl_job_with_index_scan_persists_the_scan_index_like_go() {
+    let _boost = boost_ttl_job_schedule_for_test();
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let _ttl_job_manager = stack.factory.start_ttl_job_manager().expect("the TTL job manager starts");
+    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    rows(&mut session, "use test");
+    rows(&mut session, "create table t(id int primary key, t timestamp, index idx_t(t)) TTL=`t` + INTERVAL 1 DAY");
+    let table_id: i64 = displayed(rows(
+        &mut session,
+        "select TIDB_TABLE_ID from information_schema.tables where table_schema='test' and table_name='t'",
+    ))[0][0]
+        .parse()
+        .unwrap();
+    let index_id = displayed(rows(
+        &mut session,
+        "select INDEX_ID from information_schema.tidb_indexes where table_schema='test' and table_name='t' and key_name='idx_t'",
+    ))[0][0]
+        .clone();
+
+    // make sure the table had run a job one time to make the test stable
+    wait_ttl_job_finished(&mut session, table_id);
+
+    rows(&mut session, "insert into t values(1, now() - interval 48 hour)");
+    rows(&mut session, "insert into t values(2, now())");
+    rows(&mut session, "insert into t values(3, now() - interval 48 hour)");
+    rows(&mut session, "insert into t values(4, now())");
+
+    assert_eq!(trigger_ttl_job_reading_scan_index(&stack, &mut session, table_id), index_id);
+    assert_eq!(displayed(rows(&mut session, "select id from t order by id asc")), [["2"], ["4"]]);
+
+    // Go `lockNewJob(.., allowIndexScan=false)`: with the index scan switched
+    // off the task keeps the PK scan format, a NULL scan_index_id.
+    rows(&mut session, "set @@global.tidb_ttl_enable_index_scan = OFF");
+    rows(&mut session, "insert into t values(5, now() - interval 48 hour)");
+    assert_eq!(trigger_ttl_job_reading_scan_index(&stack, &mut session, table_id), "NULL");
+    assert_eq!(displayed(rows(&mut session, "select id from t order by id asc")), [["2"], ["4"]]);
+    rows(&mut session, "set @@global.tidb_ttl_enable_index_scan = ON");
+}
+
+/// Triggers a TTL job on `test.t`, reads its task's `scan_index_id` while the
+/// job's finish transaction is held, then lets the job finish.
+fn trigger_ttl_job_reading_scan_index(stack: &UnistoreClusterStack, session: &mut crate::Session, table_id: i64) -> String {
+    // TriggerNewTTLJob does not keep the job's tasks alive until it returns.
+    // Hold the finish transaction before commit so this session can still
+    // read the persisted scan index before the task rows are removed.
+    let finish_gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> = Arc::default();
+    let held = Arc::clone(&finish_gate);
+    let _finish = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ttl/ttlworker/ttl-finish", move |_| {
+        let (allowed, changed) = &*held;
+        let mut allowed = allowed.lock().unwrap();
+        while !*allowed {
+            allowed = changed.wait(allowed).unwrap();
+        }
+    });
+    struct AllowFinish(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for AllowFinish {
+        fn drop(&mut self) {
+            *self.0 .0.lock().unwrap() = true;
+            self.0 .1.notify_all();
+        }
+    }
+    let allow_finish = AllowFinish(finish_gate);
+
+    let cli = stack.factory.ttl_job_manager().expect("started").get_command_cli();
+    let res = tidb_ttl_client::command::trigger_new_ttl_job(
+        &tidb_ttl_client::Context::background(),
+        cli.as_ref(),
+        "test",
+        "t",
+    )
+    .unwrap();
+    let table_results = res.table_result.unwrap();
+    assert_eq!(table_results.len(), 1);
+    let table_result = &table_results[0];
+    assert_eq!(table_result.table_id, table_id);
+    assert!(!table_result.job_id.is_empty());
+    assert_eq!(table_result.db_name, "test");
+    assert_eq!(table_result.table_name, "t");
+    assert_eq!(table_result.error_message, "");
+    assert_eq!(table_result.partition_name, "");
+
+    let scan_index_id = displayed(rows(
+        session,
+        &format!("select scan_index_id from mysql.tidb_ttl_task where job_id = '{}'", table_result.job_id),
+    ));
+    assert_eq!(scan_index_id.len(), 1, "{scan_index_id:?}");
+
+    drop(allow_finish);
+    wait_ttl_job_finished(session, table_id);
+    scan_index_id[0][0].clone()
+}
+
 /// Go `PrepareTxnCtx` creates the statement's `TxnCtx` before it plans, so
 /// the tables a statement plans before its reader activates the transaction
 /// are the transaction's `RELATED_TABLE_IDS` (Go tidb-server capture under

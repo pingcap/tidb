@@ -282,6 +282,8 @@ pub static TTL_DELETE_WORKER_COUNT: AtomicI32 =
     AtomicI32::new(defaults::DEF_TIDB_TTL_DELETE_WORKER_COUNT as i32);
 /// Go `vardef.TTLRunningTasks`.
 pub static TTL_RUNNING_TASKS: AtomicI32 = AtomicI32::new(defaults::DEF_TIDB_TTL_RUNNING_TASKS as i32);
+/// Go master `TTLEnableIndexScan` (c5c97d97a64).
+pub static TTL_ENABLE_INDEX_SCAN: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_TTL_ENABLE_INDEX_SCAN);
 
 /// The `time.Time` Go's `time.ParseInLocation(FullDayTimeFormat, s, time.UTC)`
 /// yields for a TTL schedule-window variable: a wall clock on Go's zero date

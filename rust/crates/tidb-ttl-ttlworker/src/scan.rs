@@ -211,9 +211,9 @@ impl TtlScanTask {
         }
     }
 
-    /// Go `getDatumRows`: each row's key columns as datums.
-    fn get_datum_rows(&self, rows: Vec<Row>) -> Vec<Vec<Datum>> {
-        let width = self.tbl.key_column_types.len();
+    /// Go `getDatumRows`: each row's scan columns (`column_types`) as datums.
+    fn get_datum_rows(&self, rows: Vec<Row>, column_types: &[tidb_datatype::FieldType]) -> Vec<Vec<Datum>> {
+        let width = column_types.len();
         rows.into_iter()
             .map(|row| {
                 let mut datums = row.0;
@@ -366,12 +366,41 @@ impl TtlScanTask {
         sess: &crate::session::TableSession<'_>,
     ) -> Result<()> {
         let empty = Vec::new();
-        let mut generator = ScanQueryGenerator::new(
-            &self.tbl,
-            self.task.expire_time.unix(),
-            self.task.task.scan_range_start.as_ref().unwrap_or(&empty),
-            self.task.task.scan_range_end.as_ref().unwrap_or(&empty),
-        )
+        let range_start = self.task.task.scan_range_start.as_ref().unwrap_or(&empty);
+        let range_end = self.task.task.scan_range_end.as_ref().unwrap_or(&empty);
+        let index = match self.task.task.scan_index_id {
+            Some(index_id) => Some(
+                self.tbl
+                    .table_info
+                    .read()
+                    .indices
+                    .iter_deref()
+                    .find(|index| index.read().id == index_id)
+                    .ok_or_else(|| format!("TTL index with id {index_id} not found"))?,
+            ),
+            None => None,
+        };
+        let mut generator = match &index {
+            None => ScanQueryGenerator::new(&self.tbl, self.task.expire_time.unix(), range_start, range_end),
+            Some(index) => {
+                // Persisting a scan range with the key codec flattens temporal
+                // datums, so they decode as packed uint64 values; convert them
+                // back to the TTL column type in UTC (the task-creation
+                // session's location), keeping TIMESTAMP instants exact.
+                let time_column = self.tbl.time_column.as_ref().ok_or("TTL time column is required")?;
+                let range_start = unflatten_index_scan_range(range_start, time_column)
+                    .map_err(|err| format!("decode TTL index scan range start: {err}"))?;
+                let range_end = unflatten_index_scan_range(range_end, time_column)
+                    .map_err(|err| format!("decode TTL index scan range end: {err}"))?;
+                ScanQueryGenerator::new_index_scan(
+                    &self.tbl,
+                    self.task.expire_time.unix(),
+                    &range_start,
+                    &range_end,
+                    Some(index),
+                )
+            }
+        }
         .map_err(|err| err.to_string())?;
 
         let mut retry_sql = String::new();
@@ -439,7 +468,8 @@ impl TtlScanTask {
             retry_sql.clear();
             retry_times = 0;
             let row_count = rows.len();
-            last_result = self.get_datum_rows(rows);
+            last_result = self.get_datum_rows(rows, generator.scan_column_types());
+            let key_rows = last_result.iter().map(|row| generator.table_key(row)).collect::<Vec<_>>();
             if row_count == 0 {
                 continue;
             }
@@ -449,7 +479,7 @@ impl TtlScanTask {
                 scan_id: self.task.scan_id(),
                 tbl: self.tbl.clone(),
                 expire: self.task.expire_time.clone(),
-                rows: last_result.clone(),
+                rows: key_rows,
                 statistics: Arc::clone(&self.statistics),
             };
             tracer.enter_phase(PHASE_DISPATCH);
@@ -627,5 +657,55 @@ impl ScanWorker for TtlScanWorker {
         let result = state.extra.cur_task_result.take()?;
         state.extra.cur_task = None;
         Some(result)
+    }
+}
+
+/// Go `unflattenIndexScanRange`: a persisted one-datum index scan bound,
+/// packed as a uint64 by the key codec, back as a TTL-column datum in UTC.
+fn unflatten_index_scan_range(
+    scan_range: &[Datum],
+    time_column: &tidb_model::ColumnInfo,
+) -> std::result::Result<Vec<Datum>, String> {
+    let [datum @ Datum::UInt(_)] = scan_range else {
+        return Ok(scan_range.to_vec());
+    };
+    let datum = tidb_tablecodec::unflatten_datum(
+        datum.clone(),
+        &time_column.field_type,
+        Some(&tidb_datatype::SessionTimeZone::utc()),
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(vec![datum])
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidb_datatype::{CoreTime, FieldType, FieldTypeCode, Time, TimeType};
+
+    /// Go `TestScanTaskDoScan`'s "index scan decodes persisted time range"
+    /// (c5c97d97a64): `mysql.tidb_ttl_task` persists a TIMESTAMP bound as the
+    /// packed uint64 key datum, and the scan unflattens it in UTC whatever
+    /// the session or global time zone is, so `time >= '2024-01-02 03:04:05'`
+    /// names the boundary itself.
+    #[test]
+    fn index_scan_unflattens_the_persisted_time_range_in_utc() {
+        let mut time_column = tidb_model::ColumnInfo::default();
+        time_column.field_type = FieldType::new(FieldTypeCode::Timestamp);
+        let boundary = Time::new(CoreTime::from_date(2024, 1, 2, 3, 4, 5, 0), TimeType::Timestamp, 0).unwrap();
+        let encoded = tidb_codec::encode_key_in_timezone(&chrono::Utc, &[Datum::Time(boundary)]).unwrap();
+        let scan_range = tidb_codec::decode(&encoded, encoded.len()).unwrap();
+        assert!(matches!(scan_range[..], [Datum::UInt(_)]), "{scan_range:?}");
+
+        let unflattened = unflatten_index_scan_range(&scan_range, &time_column).unwrap();
+        let [Datum::Time(time)] = &unflattened[..] else {
+            panic!("a temporal bound, got {unflattened:?}");
+        };
+        assert_eq!(time.to_string(), "2024-01-02 03:04:05");
+
+        // Bounds that are already datums (and full ranges) pass through.
+        assert!(unflatten_index_scan_range(&[], &time_column).unwrap().is_empty());
+        assert_eq!(unflatten_index_scan_range(&unflattened, &time_column).unwrap(), unflattened);
     }
 }

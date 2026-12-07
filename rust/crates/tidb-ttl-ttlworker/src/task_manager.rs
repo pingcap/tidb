@@ -181,6 +181,7 @@ pub(crate) fn cache_args(args: Vec<cache_task::SqlArg>) -> Vec<Datum> {
             cache_task::SqlArg::Int(value) => Datum::new_int(value),
             cache_task::SqlArg::Bytes(value) => Datum::new_bytes_datum(value),
             cache_task::SqlArg::Time(value) => Datum::new_time(value),
+            cache_task::SqlArg::Null => Datum::Null,
         })
         .collect()
 }

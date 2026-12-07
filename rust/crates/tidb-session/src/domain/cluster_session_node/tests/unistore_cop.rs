@@ -99,6 +99,7 @@ mod primary_keys;
 mod repair_table;
 mod schema_read_only;
 mod storage_class_interval;
+mod ttl_scan_planner_contracts;
 mod select_clauses;
 mod select_into;
 mod session_schema_changes;
