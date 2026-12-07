@@ -1559,12 +1559,13 @@ const (
 //	Rename index: IndexName
 type IndexArg struct {
 	// Global is never used, we only use Global in IndexOption. Can be deprecated later.
-	Global                  bool                          `json:"-"`
-	Unique                  bool                          `json:"unique,omitempty"`
-	IndexName               ast.CIStr                     `json:"index_name,omitempty"`
-	IndexPartSpecifications []*ast.IndexPartSpecification `json:"index_part_specifications"`
-	IndexOption             *ast.IndexOption              `json:"index_option,omitempty"`
-	HiddenCols              []*ColumnInfo                 `json:"hidden_cols,omitempty"`
+	Global                          bool                                  `json:"-"`
+	Unique                          bool                                  `json:"unique,omitempty"`
+	IndexName                       ast.CIStr                             `json:"index_name,omitempty"`
+	IndexPartSpecifications         []*ast.IndexPartSpecification         `json:"index_part_specifications"`
+	IndexOption                     *ast.IndexOption                      `json:"index_option,omitempty"`
+	HiddenCols                      []*ColumnInfo                         `json:"hidden_cols,omitempty"`
+	FullTextIndexPartSpecifications []*ast.FullTextIndexPartSpecification `json:"fulltext_index_part_specifications,omitempty"`
 
 	// For vector index
 	FuncExpr string `json:"func_expr,omitempty"`
@@ -1624,7 +1625,7 @@ type IndexArgSplitOpt struct {
 }
 
 // ModifyIndexArgs is the argument for add/drop/rename index jobs,
-// which includes PK and vector index.
+// which includes PK and columnar indexes.
 type ModifyIndexArgs struct {
 	IndexArgs []*IndexArg `json:"index_args,omitempty"`
 
@@ -1656,7 +1657,11 @@ func (a *ModifyIndexArgs) getArgsV1(job *Job) []any {
 		return []any{indexNames, ifExists}
 	}
 
-	// Add columnar index
+	// Add columnar index. JobVersion1 args carry only the first index part and drop
+	// FullTextIndexPartSpecifications, so a multi-column or column-level-parser
+	// FULLTEXT job would be silently truncated. FULLTEXT requires Starter/NextGen,
+	// where the job version is always JobVersion2, so this is not reachable today;
+	// reject such statements if FULLTEXT is ever enabled in classic mode.
 	if job.Type == ActionAddColumnarIndex {
 		arg := a.IndexArgs[0]
 		return []any{arg.IndexName, arg.IndexPartSpecifications[0], arg.IndexOption, arg.FuncExpr, arg.ColumnarIndexType}
