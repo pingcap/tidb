@@ -21,11 +21,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/errors"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/stretchr/testify/require"
 	tikv "github.com/tikv/client-go/v2/tikv"
 	pdhttp "github.com/tikv/pd/client/http"
@@ -296,4 +305,114 @@ func TestCheckGCAffinityTopology(t *testing.T) {
 	topo, err = checkGCAffinityTopology(ctx)
 	require.NoError(t, err)
 	require.Equal(t, gcAffinityTopologyAllSupported, topo)
+}
+
+type stubFlashbackMetaReader struct {
+	meta.Reader
+	iterErr     error
+	historyJobs map[int64]*model.Job
+	historyErrs map[int64]error
+}
+
+func (r *stubFlashbackMetaReader) IterDatabases(_ func(*model.DBInfo) error) error {
+	return r.iterErr
+}
+
+func (r *stubFlashbackMetaReader) GetHistoryDDLJob(id int64) (*model.Job, error) {
+	if err, ok := r.historyErrs[id]; ok {
+		return nil, err
+	}
+	return r.historyJobs[id], nil
+}
+
+type stubFlashbackDeleteRangeContext struct {
+	*mock.Context
+	jobsNow    []int64
+	jobsBefore []int64
+}
+
+func (c *stubFlashbackDeleteRangeContext) GetRestrictedSQLExecutor() sqlexec.RestrictedSQLExecutor {
+	return c
+}
+
+func (c *stubFlashbackDeleteRangeContext) ExecRestrictedSQL(_ context.Context, opts []sqlexec.OptionFuncAlias, _ string, _ ...any) ([]chunk.Row, []*resolve.ResultField, error) {
+	ids := c.jobsNow
+	if sqlexec.GetExecOption(opts).SnapshotTS != 0 {
+		ids = c.jobsBefore
+	}
+	chk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}, len(ids))
+	for _, id := range ids {
+		chk.AppendInt64(0, id)
+	}
+	rows := make([]chunk.Row, len(ids))
+	for i := range ids {
+		rows[i] = chk.GetRow(i)
+	}
+	return rows, nil, nil
+}
+
+func TestCheckFlashbackAffinityGroupsErrorPropagationAndKeyspaceFilter(t *testing.T) {
+	ctx := context.Background()
+	codec := tikv.NewCodecV1(tikv.ModeTxn)
+	store := &mockStoreWithCodec{codec: codec}
+
+	sentinel := errors.New("injected snapshot meta failure")
+	err := checkFlashbackAffinityGroups(
+		ctx,
+		mock.NewContext(),
+		store,
+		&stubFlashbackMetaReader{iterErr: sentinel},
+		&stubFlashbackMetaReader{},
+		100,
+		"2026-12-07 00:00:00",
+	)
+	require.ErrorIs(t, err, sentinel)
+	require.ErrorContains(t, err, "Get history affinity groups failed, can't do flashback")
+
+	dropJob := &model.Job{
+		ID:      20,
+		Version: model.JobVersion2,
+		Type:    model.ActionDropTable,
+		TableID: 55,
+		State:   model.JobStateSynced,
+		BinlogInfo: &model.HistoryInfo{
+			TableInfo: &model.TableInfo{
+				ID:       55,
+				Affinity: &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable},
+			},
+		},
+	}
+	dropJob.FillFinishedArgs(&model.DropTableArgs{})
+	historyErr := errors.New("injected history job read failure")
+	err = checkFlashbackAffinityGroups(
+		ctx,
+		&stubFlashbackDeleteRangeContext{Context: mock.NewContext(), jobsBefore: []int64{10}, jobsNow: []int64{10, 20}},
+		store,
+		&stubFlashbackMetaReader{},
+		&stubFlashbackMetaReader{
+			historyJobs: map[int64]*model.Job{20: dropJob},
+			historyErrs: map[int64]error{10: historyErr},
+		},
+		100,
+		"2026-12-07 00:00:00",
+	)
+	require.ErrorIs(t, err, historyErr)
+	require.NotContains(t, err.Error(), "still waiting for cleanup")
+
+	ks1Codec, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1},
+	})
+	require.NoError(t, err)
+	pdGroups := map[string]*pdhttp.AffinityGroupState{
+		"_tidb_t_10":         {},
+		"_tidb_pt_10_p9":     {},
+		"_tidb_ks1_t_10":     {},
+		"_tidb_ks1_pt_10_p9": {},
+		"_tidb_ks2_t_10":     {},
+		"_tidb_ks2_pt_10_p9": {},
+	}
+	wantTable := GetTableAffinityGroupID(ks1Codec, 10)
+	wantPart := GetPartitionAffinityGroupID(ks1Codec, 10, 9)
+	require.Equal(t, []string{wantTable}, filterDropSchemaAffinityGroups(ks1Codec, pdGroups, []int64{10}, false))
+	require.Equal(t, []string{wantPart, wantTable}, filterDropSchemaAffinityGroups(ks1Codec, pdGroups, []int64{10}, true))
 }

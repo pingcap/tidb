@@ -187,31 +187,70 @@ func DeleteGroupsWithRetry(ctx context.Context, ids []string) error {
 	return err
 }
 
+func isRetryableReadError(err error) bool {
+	if errors.Cause(err) == ErrAPINotSupported {
+		return false
+	}
+	return isRetryableError(err)
+}
+
 // GetGroups gets affinity groups by their IDs.
 func GetGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGroupState, error) {
-	if len(ids) == 0 {
+	if len(ids) == 0 || manager == nil {
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
 	return manager.GetAffinityGroups(ctx, ids)
 }
 
-// GetExistingGroups is GetGroups, except that it returns an error rather than an
-// empty result if PD does not support the affinity group API, so the caller can
-// tell an absent group from one that cannot be read.
+// GetExistingGroups is GetGroups, except that it retries transient PD errors,
+// fails if the affinity manager is uninitialized, and returns ErrAPINotSupported
+// rather than an empty result if PD does not support the affinity group API, so
+// the caller can tell an absent group from one that cannot be read.
 func GetExistingGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGroupState, error) {
-	if pdClient == nil || len(ids) == 0 {
-		return GetGroups(ctx, ids)
+	if len(ids) == 0 {
+		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
-	return NewPDManager(pdClient).(*pdManager).getAffinityGroups(ctx, ids, true)
+	if manager == nil {
+		return nil, errors.New("affinity manager is not initialized")
+	}
+	var groups map[string]*pdhttp.AffinityGroupState
+	err := retryTransientError(ctx, func(reqCtx context.Context) error {
+		var err error
+		if pm, ok := manager.(*pdManager); ok {
+			groups, err = pm.getAffinityGroups(reqCtx, ids, true)
+		} else {
+			groups, err = manager.GetAffinityGroups(reqCtx, ids)
+		}
+		return err
+	}, isRetryableReadError)
+	if err != nil {
+		return nil, err
+	}
+	return groups, nil
 }
 
-// GetExistingGroupsByPrefix is GetGroupsByPrefix, except that it returns an
-// error rather than an empty result if PD does not support the affinity group API.
+// GetExistingGroupsByPrefix is GetGroupsByPrefix, except that it retries
+// transient PD errors, fails if the affinity manager is uninitialized, and
+// returns ErrAPINotSupported rather than an empty result if PD does not support
+// the affinity group API.
 func GetExistingGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
-	if pdClient == nil {
-		return GetGroupsByPrefix(ctx, prefix)
+	if manager == nil {
+		return nil, errors.New("affinity manager is not initialized")
 	}
-	return NewPDManager(pdClient).(*pdManager).getAffinityGroupsByPrefix(ctx, prefix, true)
+	var groups map[string]*pdhttp.AffinityGroupState
+	err := retryTransientError(ctx, func(reqCtx context.Context) error {
+		var err error
+		if pm, ok := manager.(*pdManager); ok {
+			groups, err = pm.getAffinityGroupsByPrefix(reqCtx, prefix, true)
+		} else {
+			groups, err = manager.GetAffinityGroupsByPrefix(reqCtx, prefix)
+		}
+		return err
+	}, isRetryableReadError)
+	if err != nil {
+		return nil, err
+	}
+	return groups, nil
 }
 
 // GetGroupsByPrefix gets the affinity groups in PD whose IDs start with prefix.

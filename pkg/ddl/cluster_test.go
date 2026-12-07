@@ -613,6 +613,13 @@ func TestFlashbackClusterWithAffinityChanges(t *testing.T) {
 	}
 	const errMsg = "Detected affinity changes of table"
 
+	// When no DDL ran since the flashback point, skip affinity metadata and PD checks.
+	cli.failAffinityAPI.Store(true)
+	require.NoError(t, flashbackAfter("insert into t values (1)"))
+	cli.failAffinityAPI.Store(false)
+	require.Zero(t, cli.getCalls.Load())
+	require.Zero(t, cli.getPrefixCalls.Load())
+
 	// DDL that creates or replaces affinity groups.
 	require.ErrorContains(t, flashbackAfter("create table t1(a int) affinity = 'table'"), errMsg)
 	require.ErrorContains(t, flashbackAfter("alter table t_plain affinity = 'table'"), errMsg)
@@ -621,7 +628,21 @@ func TestFlashbackClusterWithAffinityChanges(t *testing.T) {
 
 	// A table that existed at the flashback point and was only dropped keeps its
 	// group in PD until GC, and the pending cleanup is rolled back with it.
+	// Transient PD 503 responses during verification are retried.
+	cli.fail503Reads.Store(2)
 	require.NoError(t, flashbackAfter("drop table t1"))
+	require.Zero(t, cli.fail503Reads.Load())
+
+	// ALTER TABLE ... AFFINITY = '' deletes groups from PD immediately without
+	// mysql.gc_delete_range: removing affinity that existed at the flashback
+	// point must reject, whereas enabling and clearing affinity after the
+	// flashback point leaves no PD group behind.
+	require.ErrorContains(t, flashbackAfter("alter table t_plain affinity = ''"), "Detected affinity changes of table test.t_plain")
+	require.NoError(t, flashbackAfter(
+		"create table t_toggle(a int) affinity = 'table'",
+		"alter table t_toggle affinity = ''",
+		"drop table t_toggle",
+	))
 
 	// A table created and dropped again leaves a group in PD, and flashback would
 	// roll back the only record that cleans it up.
@@ -634,10 +655,13 @@ func TestFlashbackClusterWithAffinityChanges(t *testing.T) {
 	cli.unsupportedAffinityAPI.Store(false)
 
 	// DROP DATABASE of a database with affinity tables enumerates the groups
-	// through PD, which must answer.
+	// through PD, rejecting both orphaned groups and unreadable PD states.
 	tk.MustExec("create database db_aff")
-	cli.unsupportedAffinityAPI.Store(true)
 	require.ErrorContains(t, flashbackAfter("create table db_aff.x(a int) affinity = 'table'", "drop database db_aff"),
+		"still waiting for cleanup")
+	tk.MustExec("create database db_aff_404")
+	cli.unsupportedAffinityAPI.Store(true)
+	require.ErrorContains(t, flashbackAfter("create table db_aff_404.x(a int) affinity = 'table'", "drop database db_aff_404"),
 		"cannot verify affinity groups in PD")
 	cli.unsupportedAffinityAPI.Store(false)
 
@@ -656,11 +680,54 @@ func TestFlashbackClusterWithAffinityChanges(t *testing.T) {
 	cli.failAffinityAPI.Store(false)
 
 	// An earlier TRUNCATE PARTITION keeps its cleanup entry for the old
-	// partition group, which a later DROP DATABASE lists again by parent table.
+	// partition group; a later DROP DATABASE checks PD once by prefix without
+	// falsely claiming the pre-flashback partition group or re-querying by ID.
 	tk.MustExec("create database db_part")
 	tk.MustExec("create table db_part.p(a int) affinity = 'partition' partition by hash(a) partitions 2")
 	tk.MustExec("alter table db_part.p truncate partition p0")
+	getBefore := cli.getCalls.Load()
+	prefixBefore := cli.getPrefixCalls.Load()
 	require.NoError(t, flashbackAfter("drop database db_part"))
+	require.Equal(t, getBefore, cli.getCalls.Load())
+	require.Equal(t, prefixBefore+1, cli.getPrefixCalls.Load())
+
+	// Recycle-bin interactions across flashbackTS:
+	// 1. Recovering and re-dropping an affinity table whose PD group still exists
+	//    restores the original cleanup entry and remains safe.
+	tk.MustExec("create table t_re_drop(a int) affinity = 'table'")
+	tk.MustExec("drop table t_re_drop")
+	require.NoError(t, flashbackAfter("flashback table t_re_drop", "drop table t_re_drop"))
+	// 2. Recovering a recycle-bin table or database and stripping its affinity
+	//    deletes the PD group that post-flashback recovery would expect.
+	tk.MustExec("create table t_rec_strip(a int) affinity = 'table'")
+	tk.MustExec("drop table t_rec_strip")
+	require.ErrorContains(t, flashbackAfter("flashback table t_rec_strip", "alter table t_rec_strip affinity = ''"),
+		"Detected affinity changes of table test.t_rec_strip")
+	tk.MustExec("create database db_rec_strip")
+	tk.MustExec("create table db_rec_strip.t_aff(a int) affinity = 'table'")
+	tk.MustExec("drop database db_rec_strip")
+	require.ErrorContains(t, flashbackAfter("flashback database db_rec_strip", "alter table db_rec_strip.t_aff affinity = ''"),
+		"Detected affinity changes of table db_rec_strip.t_aff")
+	tk.MustExec("create table t_trunc_rec(a int) affinity = 'table'")
+	tk.MustExec("truncate table t_trunc_rec")
+	truncJobID := tk.MustQuery("admin show ddl jobs 1 where table_name='t_trunc_rec' and job_type='truncate table'").Rows()[0][0].(string)
+	require.ErrorContains(t, flashbackAfter(
+		"rename table t_trunc_rec to t_trunc_rec_cur",
+		"recover table by job "+truncJobID,
+		"alter table t_trunc_rec affinity = ''",
+	), "Detected affinity changes of table test.t_trunc_rec")
+	// 3. Recovering a dropped database, enabling affinity on a previously plain
+	//    table, and dropping the database again must not treat the pre-flashback
+	//    DROP DATABASE as covering the newly created PD group.
+	tk.MustExec("create database db_rec_add")
+	tk.MustExec("create table db_rec_add.t_aff(a int) affinity = 'table'")
+	tk.MustExec("create table db_rec_add.t_plain(a int)")
+	tk.MustExec("drop database db_rec_add")
+	require.ErrorContains(t, flashbackAfter(
+		"flashback database db_rec_add",
+		"alter table db_rec_add.t_plain affinity = 'table'",
+		"drop database db_rec_add",
+	), "still waiting for cleanup")
 
 	// The group of a table at the flashback point is already gone from PD, as
 	// when GC ran or an older TiDB deleted it at DROP.
@@ -675,5 +742,4 @@ func TestFlashbackClusterWithAffinityChanges(t *testing.T) {
 	require.NoError(t, flashbackAfter("alter table tp add column b int"))
 	require.NoError(t, flashbackAfter("create table t2(a int)"))
 	require.NoError(t, flashbackAfter("alter table tp affinity_policy = 'fixed'"))
-	require.NoError(t, flashbackAfter("alter table t_plain affinity_policy = 'fixed'"))
 }

@@ -176,7 +176,7 @@ func (m *pdManager) getAffinityGroups(ctx context.Context, ids []string, strict 
 
 		batch := uniqueIDs[start:end]
 		groups, err := m.Client.GetAffinityGroups(ctx, batch)
-		if isPDHTTPStatusError(err, http.StatusNotFound) {
+		if isUnsupportedError(err) {
 			if strict {
 				return nil, errors.Annotate(ErrAPINotSupported, err.Error())
 			}

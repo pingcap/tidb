@@ -574,21 +574,72 @@ func TestGetAffinityGroupsByPrefixMockManager(t *testing.T) {
 
 func TestStrictGetAffinityGroupsReportUnsupported(t *testing.T) {
 	ctx := context.Background()
+	prevManager, prevClient := manager, pdClient
+	t.Cleanup(func() {
+		manager, pdClient = prevManager, prevClient
+	})
+
+	// Uninitialized package state fails closed for strict reads without panicking.
+	manager, pdClient = nil, nil
+	got, err := GetGroups(ctx, []string{"g1"})
+	require.NoError(t, err)
+	require.Empty(t, got)
+	got, err = GetExistingGroups(ctx, nil)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	_, err = GetExistingGroups(ctx, []string{"g1"})
+	require.ErrorContains(t, err, "not initialized")
+	_, err = GetExistingGroupsByPrefix(ctx, "_tidb_")
+	require.ErrorContains(t, err, "not initialized")
+
+	// Strict reads route through manager even when pdClient is nil, fail fast on
+	// 404/405/501 without retrying, and distinguish PD group-not-found from an
+	// unsupported endpoint.
 	client := &mockPDClient{}
-	mgr := &pdManager{Client: client}
+	manager = NewPDManager(client)
+	pdClient = nil
 
-	client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(nil, pdStatusErr(http.StatusNotFound)).Twice()
-	got, err := mgr.GetAffinityGroups(ctx, []string{"g1"})
-	require.NoError(t, err)
-	require.Empty(t, got)
-	_, err = mgr.getAffinityGroups(ctx, []string{"g1"}, true)
-	require.ErrorIs(t, err, ErrAPINotSupported)
+	for _, code := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented} {
+		client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(nil, pdStatusErr(code)).Twice()
+		got, err = GetGroups(ctx, []string{"g1"})
+		require.NoError(t, err)
+		require.Empty(t, got)
+		_, err = GetExistingGroups(ctx, []string{"g1"})
+		require.ErrorIs(t, err, ErrAPINotSupported)
 
-	client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(nil, pdStatusErr(http.StatusNotFound)).Twice()
-	got, err = mgr.GetAffinityGroupsByPrefix(ctx, "g")
+		client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(nil, pdStatusErr(code)).Twice()
+		got, err = GetGroupsByPrefix(ctx, "g")
+		require.NoError(t, err)
+		require.Empty(t, got)
+		_, err = GetExistingGroupsByPrefix(ctx, "g")
+		require.ErrorIs(t, err, ErrAPINotSupported)
+	}
+
+	groupNotFoundErr := pdStatusErrWithBody(http.StatusNotFound, pdGroupNotFoundBody)
+	client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(nil, groupNotFoundErr).Once()
+	_, err = GetExistingGroups(ctx, []string{"g1"})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrAPINotSupported)
+
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(nil, groupNotFoundErr).Once()
+	_, err = GetExistingGroupsByPrefix(ctx, "g")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrAPINotSupported)
+
+	// Transient 5xx / network errors retry and recover.
+	expected := map[string]*pdhttp.AffinityGroupState{"g1": affinityGroupState("g1")}
+	InitManager(client)
+	client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(nil, pdStatusErr(http.StatusServiceUnavailable)).Once()
+	client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(expected, nil).Once()
+	got, err = GetExistingGroups(ctx, []string{"g1"})
 	require.NoError(t, err)
-	require.Empty(t, got)
-	_, err = mgr.getAffinityGroupsByPrefix(ctx, "g", true)
-	require.ErrorIs(t, err, ErrAPINotSupported)
+	require.Equal(t, expected, got)
+
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(nil, errors.New("connection reset")).Once()
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(expected, nil).Once()
+	got, err = GetExistingGroupsByPrefix(ctx, "g")
+	require.NoError(t, err)
+	require.Equal(t, expected, got)
+
 	client.AssertExpectations(t)
 }

@@ -340,10 +340,6 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 		}
 	}
 
-	if err = checkFlashbackAffinityGroups(ctx, se, store.GetCodec(), flashbackSnapshotMeta, t, flashbackTS, flashbackTSString); err != nil {
-		return err
-	}
-
 	jobs, err := GetAllDDLJobs(ctx, se)
 	if err != nil {
 		return errors.Trace(err)
@@ -358,6 +354,11 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 			}
 		}
 		return errors.Errorf("have other ddl jobs(jobID: %d) in queue, can't do flashback", otherJob.ID)
+	}
+	if flashbackSchemaVersion != nowSchemaVersion {
+		if err = checkFlashbackAffinityGroups(ctx, se, store, flashbackSnapshotMeta, t, flashbackTS, flashbackTSString); err != nil {
+			return err
+		}
 	}
 	// MV maintenance tables are not flashed back. Check both endpoints because
 	// objects dropped after flashbackTS can reappear without their maintenance state.
