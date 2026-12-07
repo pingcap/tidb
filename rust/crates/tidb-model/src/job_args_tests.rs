@@ -2062,6 +2062,7 @@ fn materialized_view_job_args_are_go_masters_bytes() {
             expected_last_success_read_tso_null: false,
             next_refresh_unix_seconds: Some(1_700_000_000),
             should_update_next_refresh_unix_seconds: true,
+            old_mview_has_affinity: true,
         };
         let null = RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
             old_mview_id: 88,
@@ -2090,6 +2091,7 @@ fn materialized_view_job_args_are_go_masters_bytes() {
                     decoded.expected_last_success_read_tso_null,
                     decoded.next_refresh_unix_seconds,
                     decoded.should_update_next_refresh_unix_seconds,
+                    decoded.old_mview_has_affinity,
                 ),
                 (
                     (args.old_mlog_id, args.new_mlog_id),
@@ -2102,6 +2104,7 @@ fn materialized_view_job_args_are_go_masters_bytes() {
                     args.expected_last_success_read_tso_null,
                     args.next_refresh_unix_seconds,
                     args.should_update_next_refresh_unix_seconds,
+                    args.old_mview_has_affinity,
                 ),
                 "{name}"
             );

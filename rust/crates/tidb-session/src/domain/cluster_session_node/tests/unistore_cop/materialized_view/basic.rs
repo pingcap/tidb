@@ -549,6 +549,7 @@ fn cutover(
         expected_last_success_read_tso_null: last_success_read_tso_null,
         next_refresh_unix_seconds: None,
         should_update_next_refresh_unix_seconds: false,
+        old_mview_has_affinity: false,
     };
     let context = tk.ddl_statement_context().with_ddl_query(format!("REFRESH MATERIALIZED VIEW {view} COMPLETE OUT OF PLACE"));
     ddl.refresh_materialized_view_complete_out_of_place_cutover(schema_id, "test", view, args, &context)

@@ -3497,6 +3497,10 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
                 old_mlog.as_ref().map(TableInfo::clone_like_go),
             ),
         )])?;
+    // Go master 5b1bb528c61: recorded for the post-commit affinity cleanup.
+    let mut args = args;
+    args.old_mview_has_affinity = old.affinity.is_some();
+    active.job.fill_args(Some(GoShared::new(args)));
     active.job.finish_table_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(GoShared::new(new_mview.clone_like_go())));
     let mut write = job_only_write(active.job.id, mutations);
     write.schema_version = schema_version;
@@ -3640,15 +3644,18 @@ pub(super) fn cleanup_mview_out_of_place_cutover_after_commit(
             ],
         );
     }
-    let group = crate::ddl_affinity::get_table_affinity_group_id(old);
-    if let Err(error) = tidb_domain_affinity::delete_groups_with_retry(&[group]) {
-        warn(
-            "failed to delete old materialized view affinity group after cutover",
-            vec![
-                tidb_log::Field::new("tableID", tidb_log::Value::I64(old)),
-                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-            ],
-        );
+    // Go master 5b1bb528c61: only an old view that had affinity owns a group.
+    if args.old_mview_has_affinity {
+        let group = crate::ddl_affinity::get_table_affinity_group_id(old);
+        if let Err(error) = tidb_domain_affinity::delete_groups_with_retry(&[group]) {
+            warn(
+                "failed to delete old materialized view affinity group after cutover",
+                vec![
+                    tidb_log::Field::new("tableID", tidb_log::Value::I64(old)),
+                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                ],
+            );
+        }
     }
     // "Stage-1 MVs and MLogs are non-partitioned. Retain their progress
     // until cutover commits, then remove the entries for both retired

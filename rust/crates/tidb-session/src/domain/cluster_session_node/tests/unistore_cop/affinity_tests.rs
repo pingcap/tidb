@@ -48,6 +48,7 @@ struct TruncateAffinityPdClient {
     last_created_groups: Mutex<AffinityGroups>,
     create_calls: AtomicI64,
     create_failures: AtomicI64,
+    delete_calls: AtomicI64,
     /// When positive, a creation request commits at most this many of its
     /// groups and then fails, after `partial_create_skip` requests succeed.
     partial_create_limit: AtomicI64,
@@ -145,6 +146,7 @@ impl PdAffinityClient for TruncateAffinityPdClient {
     }
 
     fn batch_delete_affinity_groups(&self, ids: &[String], _: bool) -> Result<(), PdHttpError> {
+        self.delete_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_delete.load(Ordering::SeqCst) {
             return Err(PdHttpError::Message("injected affinity deletion failure".to_owned()));
         }
@@ -649,6 +651,117 @@ fn with_affinity(info: &TableInfo, level: &str) -> TableInfo {
     let mut info = info.clone_like_go();
     info.affinity = tidb_model::new_table_affinity_info_with_level(level).unwrap().map(GoShared::new);
     info
+}
+
+/// Go `TestAffinityMViewOutOfPlaceCutoverCleanup` (5b1bb528c61): the
+/// post-commit cleanup deletes the retired view's group only when the
+/// retired view had affinity, whatever the shadow carries, and a failed
+/// deletion does not undo the cutover.
+#[test]
+fn test_affinity_mview_out_of_place_cutover_cleanup() {
+    for (name, old_affinity, shadow_affinity, fail_delete) in [
+        ("without_affinity", false, false, false),
+        ("with_affinity", true, true, false),
+        ("shadow_only", false, true, false),
+        ("old_only", true, false, false),
+        ("cleanup_failure", true, true, true),
+    ] {
+        let mut s = new_affinity_ddl_test();
+        s.tk.must_exec("set tidb_mview_enable = on");
+        s.tk.must_exec("create table source (a int not null)");
+        s.tk.must_exec("create materialized view log on source (a)");
+        s.tk.must_exec("create materialized view mv (a, cnt) as select a, count(*) from source group by a");
+        let mut old_mv = s.table_info("mv");
+        if old_affinity {
+            old_mv = with_affinity(&old_mv, "table");
+            let schema_id = s.schema_id;
+            s.stack
+                .factory
+                .meta_store
+                .get()
+                .unwrap()
+                .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
+                    tidb_meta::transaction::Mutator::new(txn).update_table(schema_id, &mut old_mv.clone_like_go())?;
+                    Ok(())
+                })
+                .unwrap();
+            tidb_domain_affinity::create_groups_if_not_exists(&s.groups_of(&old_mv)).unwrap();
+        }
+        let shadow_name = "__mv_shadow_affinity_cleanup";
+        let mut shadow = tidb_ddl_build::table_info_build::build_table_info_with_like(
+            "test",
+            shadow_name,
+            &old_mv,
+            tidb_ast::CreateTableTemporary::None,
+            false,
+        )
+        .unwrap();
+        shadow.materialized_view_shadow = Some(GoShared::new(tidb_model::table::MaterializedViewShadowInfo {
+            source_mview_id: old_mv.id,
+            ..Default::default()
+        }));
+        // The cleanup decision must describe the retired table, even when the
+        // internal DDL API is given a shadow with different affinity metadata.
+        shadow.affinity = None;
+        if shadow_affinity {
+            shadow = with_affinity(&shadow, "table");
+        }
+        let ddl = Arc::clone(&s.tk.session().domain_services().unwrap().ddl);
+        let context = s.tk.session().ddl_statement_context();
+        ddl.create_materialized_view_shadow_table(s.schema_id, "test", shadow, &context).expect("the shadow is created");
+        let shadow = s.table_info(shadow_name);
+        let source = s.table_info("source");
+        let sources = vec![tidb_model::MViewRefreshSource {
+            table_id: source.id,
+            mlog_id: source.materialized_view_base.as_ref().unwrap().read().mlog_id,
+        }];
+        s.tk.must_exec(&format!(
+            "update mysql.tidb_mview_refresh_info set last_success_read_tso = null where mview_id = {}",
+            old_mv.id
+        ));
+        s.cli.delete_calls.store(0, Ordering::SeqCst);
+        s.cli.fail_delete.store(fail_delete, Ordering::SeqCst);
+        let args = tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+            old_mview_id: old_mv.id,
+            shadow_table_id: shadow.id,
+            build_read_tso: 123456789,
+            build_sources: Some(sources),
+            expected_last_success_read_tso_null: true,
+            ..Default::default()
+        };
+        let context = s
+            .tk
+            .session()
+            .ddl_statement_context()
+            .with_ddl_query("REFRESH MATERIALIZED VIEW mv COMPLETE OUT OF PLACE".to_owned());
+        ddl.refresh_materialized_view_complete_out_of_place_cutover(s.schema_id, "test", "mv", args, &context)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        s.cli.fail_delete.store(false, Ordering::SeqCst);
+        assert_eq!(s.table_info("mv").id, shadow.id, "{name}: cleanup failure must not undo cutover");
+        if old_affinity {
+            assert!(s.cli.delete_calls.load(Ordering::SeqCst) > 0, "{name}");
+            require_affinity_groups_with_label_rules(
+                &s.cli,
+                &s.groups_of(&old_mv),
+                fail_delete,
+                "only the retired MV's group is eligible for cleanup",
+            );
+        } else {
+            assert_eq!(
+                s.cli.delete_calls.load(Ordering::SeqCst),
+                0,
+                "{name}: an MV without affinity must not issue deletion RPCs"
+            );
+        }
+        if shadow_affinity {
+            require_affinity_groups_with_label_rules(
+                &s.cli,
+                &s.groups_of(&shadow),
+                true,
+                "cutover must preserve the replacement MV's group",
+            );
+        }
+    }
 }
 
 /// Go `TestAffinityCancelledDDLGroupCleanup`: partial PD creation, and a
