@@ -88,6 +88,7 @@ const (
 	DatabaseOptionCollate
 	DatabaseOptionEncryption
 	DatabaseSetTiFlashReplica
+	DatabaseOptionReadOnly
 	DatabaseOptionPlacementPolicy = DatabaseOptionType(PlacementOptionPolicy)
 )
 
@@ -134,6 +135,10 @@ func (n *DatabaseOption) Restore(ctx *format.RestoreCtx) error {
 			}
 			ctx.WriteString(v)
 		}
+	case DatabaseOptionReadOnly:
+		ctx.WriteKeyWord("READ ONLY")
+		ctx.WritePlain(" = ")
+		ctx.WritePlain(n.Value)
 	default:
 		return errors.Errorf("invalid DatabaseOptionType: %d", n.Tp)
 	}
@@ -536,6 +541,8 @@ const (
 	// MariaDB period markers for restore only; no engine semantics.
 	ColumnOptionMariaDBRowStart
 	ColumnOptionMariaDBRowEnd
+	// ColumnOptionSRID is the SRID attribute of a geometry column.
+	ColumnOptionSRID
 )
 
 var (
@@ -573,6 +580,8 @@ type ColumnOption struct {
 	ConstraintName      string
 	PrimaryKeyTp        PrimaryKeyType
 	SecondaryEngineAttr string
+	// SRID is only for ColumnOptionSRID.
+	SRID uint32
 }
 
 // Restore implements Node interface.
@@ -699,6 +708,9 @@ func (n *ColumnOption) Restore(ctx *format.RestoreCtx) error {
 		ctx.WriteKeyWord("GENERATED ALWAYS AS ROW START")
 	case ColumnOptionMariaDBRowEnd:
 		ctx.WriteKeyWord("GENERATED ALWAYS AS ROW END")
+	case ColumnOptionSRID:
+		ctx.WriteKeyWord("SRID ")
+		ctx.WritePlainf("%d", n.SRID)
 	default:
 		return errors.New("An error occurred while splicing ColumnOption")
 	}
@@ -761,6 +773,40 @@ type FullTextParserSpec struct {
 	ParserType    FullTextParserType                 `json:"parser_type"`
 	Ngram         *FullTextNgramParserParams         `json:"ngram,omitempty"`
 	PathHierarchy *FullTextPathHierarchyParserParams `json:"path_hierarchy,omitempty"`
+
+	// noBackslashEscapes records whether NO_BACKSLASH_ESCAPES was active when
+	// this specification was parsed, so Restore escapes literals consistently.
+	noBackslashEscapes bool
+}
+
+// SetNoBackslashEscapes records the SQL mode used when parsing this
+// specification.
+func (n *FullTextParserSpec) SetNoBackslashEscapes(val bool) {
+	n.noBackslashEscapes = val
+}
+
+// ValidateParams returns the first parser-parameter conflict, or an empty string
+// when the parameters are supported by the selected parser. Parser-name
+// validity and numeric parameter validation are left to the callers.
+func (n *FullTextParserSpec) ValidateParams() string {
+	switch n.ParserType {
+	case FullTextParserTypeInvalid:
+		// Unsupported parser names are rejected by the parser preprocessor.
+		return ""
+	case FullTextParserTypeNgramV1:
+		if n.PathHierarchy != nil {
+			return "fulltext parser NGRAM does not support PATH_HIERARCHY parameters"
+		}
+	case FullTextParserTypePathHierarchyV1:
+		if n.Ngram != nil {
+			return "fulltext parser PATH_HIERARCHY does not support NGRAM parameters"
+		}
+	case FullTextParserTypeStandardV1, FullTextParserTypeMultilingualV1, FullTextParserTypeExactV1:
+		if n.Ngram != nil || n.PathHierarchy != nil {
+			return "fulltext parser " + n.ParserType.SQLName() + " does not support parameters"
+		}
+	}
+	return ""
 }
 
 // Restore restores a FULLTEXT parser specification.
@@ -830,7 +876,14 @@ func (n *FullTextParserSpec) restorePathHierarchyParams(ctx *format.RestoreCtx) 
 	ctx.WritePlain("(")
 	ctx.WriteKeyWord("DELIMITER")
 	ctx.WritePlain(" = ")
-	ctx.WriteString(*n.PathHierarchy.Delimiter)
+	// Round-trip the delimiter in the source SQL mode. DefaultRestoreFlags does
+	// not escape backslashes, so a delimiter of `\` would otherwise restore to
+	// an invalid literal.
+	valueCtx := *ctx
+	if !n.noBackslashEscapes {
+		valueCtx.Flags |= format.RestoreStringEscapeBackslash
+	}
+	valueCtx.WriteString(*n.PathHierarchy.Delimiter)
 	ctx.WritePlain(")")
 	return nil
 }
@@ -931,6 +984,12 @@ type IndexOption struct {
 // FillLegacyFullTextParserName fills the legacy IndexOption representation
 // so an older TiDB binary can execute a legacy shared-parser FULLTEXT DDL job.
 // The old implementation only supports STANDARD and MULTILINGUAL.
+//
+// For NGRAM/PATH_HIERARCHY/EXACT or for column-level parsers the legacy field
+// is cleared, so an older owner that ignores FullTextParser and the typed parts
+// would build the index with STANDARD silently during a rolling upgrade. Such
+// jobs are only safe once every TiDB server understands the typed form, so
+// submission should be gated on the minimum cluster version before that.
 func (n *IndexOption) FillLegacyFullTextParserName() {
 	if n == nil || n.FullTextParser == nil {
 		return
@@ -1160,6 +1219,8 @@ const (
 	// It will be rewritten into ConstraintColumnar after preprocessor phase.
 	ConstraintVector
 	ConstraintColumnar
+	// ConstraintSpatial is only used in AST. The preprocessor rejects it.
+	ConstraintSpatial
 )
 
 // Constraint is constraint for table definition.
@@ -1173,7 +1234,10 @@ type Constraint struct {
 	Tp   ConstraintType
 	Name string
 
-	Keys                            []*IndexPartSpecification         // Used for PRIMARY KEY, UNIQUE, ......
+	// Keys is used for PRIMARY KEY, UNIQUE, etc. For FULLTEXT constraints it is a
+	// derived column-only projection of FullTextIndexPartSpecifications (filled by
+	// the parser and refreshed by preprocess); do not edit one without the other.
+	Keys                            []*IndexPartSpecification
 	FullTextIndexPartSpecifications []*FullTextIndexPartSpecification // Used only for FULLTEXT indexes.
 
 	Refer *ReferenceDef // Used for foreign key.
@@ -1215,6 +1279,8 @@ func (n *Constraint) Restore(ctx *format.RestoreCtx) error {
 		ctx.WriteKeyWord("UNIQUE INDEX")
 	case ConstraintFulltext:
 		ctx.WriteKeyWord("FULLTEXT")
+	case ConstraintSpatial:
+		ctx.WriteKeyWord("SPATIAL")
 	case ConstraintCheck:
 		if n.Name != "" {
 			ctx.WriteKeyWord("CONSTRAINT ")
@@ -1306,19 +1372,27 @@ func (n *Constraint) Accept(v Visitor) (Node, bool) {
 		return v.Leave(newNode)
 	}
 	n = newNode.(*Constraint)
-	for i, val := range n.Keys {
-		node, ok := val.Accept(v)
-		if !ok {
-			return n, false
+	if len(n.FullTextIndexPartSpecifications) > 0 {
+		// FULLTEXT columns are exposed through both the typed parts and the generic
+		// Keys projection, sharing the same ColumnName pointers. Visit the typed
+		// parts only and refresh the projection afterwards; visiting both views
+		// would hand the same column to the visitor twice.
+		for i, val := range n.FullTextIndexPartSpecifications {
+			node, ok := val.Accept(v)
+			if !ok {
+				return n, false
+			}
+			n.FullTextIndexPartSpecifications[i] = node.(*FullTextIndexPartSpecification)
 		}
-		n.Keys[i] = node.(*IndexPartSpecification)
-	}
-	for i, val := range n.FullTextIndexPartSpecifications {
-		node, ok := val.Accept(v)
-		if !ok {
-			return n, false
+		n.refreshFullTextKeys()
+	} else {
+		for i, val := range n.Keys {
+			node, ok := val.Accept(v)
+			if !ok {
+				return n, false
+			}
+			n.Keys[i] = node.(*IndexPartSpecification)
 		}
-		n.FullTextIndexPartSpecifications[i] = node.(*FullTextIndexPartSpecification)
 	}
 	if n.Refer != nil {
 		node, ok := n.Refer.Accept(v)
@@ -1342,6 +1416,15 @@ func (n *Constraint) Accept(v Visitor) (Node, bool) {
 		n.Expr = node.(ExprNode)
 	}
 	return v.Leave(n)
+}
+
+// refreshFullTextKeys rebuilds the generic Keys projection from the typed
+// fulltext parts. Keeping it in a helper lets the generated in-place traversal
+// call it without containing a child writeback.
+func (n *Constraint) refreshFullTextKeys() {
+	if n.Keys != nil {
+		n.Keys = FullTextIndexPartsToIndexParts(n.FullTextIndexPartSpecifications)
+	}
 }
 
 // ColumnDef is used for parsing column definition from SQL.
@@ -2019,18 +2102,22 @@ func (n *MViewRefreshClause) Restore(ctx *format.RestoreCtx) error {
 type CreateMaterializedViewStmt struct {
 	ddlNode
 
-	ViewName   *TableName
-	Cols       []CIStr
-	Comment    string
-	Refresh    *MViewRefreshClause
-	Attributes string
-	Options    []*TableOption
-	Select     ResultSetNode
+	IfNotExists bool
+	ViewName    *TableName
+	Cols        []CIStr
+	Comment     string
+	Refresh     *MViewRefreshClause
+	Attributes  string
+	Options     []*TableOption
+	Select      ResultSetNode
 }
 
 // Restore implements Node interface.
 func (n *CreateMaterializedViewStmt) Restore(ctx *format.RestoreCtx) error {
 	ctx.WriteKeyWord("CREATE MATERIALIZED VIEW ")
+	if n.IfNotExists {
+		ctx.WriteKeyWord("IF NOT EXISTS ")
+	}
 	if err := n.ViewName.Restore(ctx); err != nil {
 		return errors.Annotate(err, "An error occurred while restore CreateMaterializedViewStmt.ViewName")
 	}
@@ -2163,6 +2250,7 @@ func (n *MLogAccumulationAlertClause) Restore(ctx *format.RestoreCtx) error {
 type CreateMaterializedViewLogStmt struct {
 	ddlNode
 
+	IfNotExists       bool
 	Table             *TableName
 	Cols              []CIStr
 	Options           []*TableOption
@@ -2172,7 +2260,11 @@ type CreateMaterializedViewLogStmt struct {
 
 // Restore implements Node interface.
 func (n *CreateMaterializedViewLogStmt) Restore(ctx *format.RestoreCtx) error {
-	ctx.WriteKeyWord("CREATE MATERIALIZED VIEW LOG ON ")
+	ctx.WriteKeyWord("CREATE MATERIALIZED VIEW LOG ")
+	if n.IfNotExists {
+		ctx.WriteKeyWord("IF NOT EXISTS ")
+	}
+	ctx.WriteKeyWord("ON ")
 	if err := n.Table.Restore(ctx); err != nil {
 		return errors.Annotate(err, "An error occurred while restore CreateMaterializedViewLogStmt.Table")
 	}
@@ -2902,8 +2994,11 @@ type CreateIndexStmt struct {
 	// see https://mariadb.com/kb/en/library/create-index/
 	IfNotExists bool
 
-	IndexName                       string
-	Table                           *TableName
+	IndexName string
+	Table     *TableName
+	// IndexPartSpecifications is the generic column list. For FULLTEXT indexes it is
+	// a derived projection of FullTextIndexPartSpecifications (filled by the parser
+	// and refreshed by preprocess); do not edit one without the other.
 	IndexPartSpecifications         []*IndexPartSpecification
 	FullTextIndexPartSpecifications []*FullTextIndexPartSpecification
 	IndexOption                     *IndexOption
@@ -2987,19 +3082,25 @@ func (n *CreateIndexStmt) Accept(v Visitor) (Node, bool) {
 		return n, false
 	}
 	n.Table = node.(*TableName)
-	for i, val := range n.IndexPartSpecifications {
-		node, ok = val.Accept(v)
-		if !ok {
-			return n, false
+	if len(n.FullTextIndexPartSpecifications) > 0 {
+		// Same dual-view invariant as Constraint.Accept: visit the typed parts
+		// only, then refresh the generic projection.
+		for i, val := range n.FullTextIndexPartSpecifications {
+			node, ok = val.Accept(v)
+			if !ok {
+				return n, false
+			}
+			n.FullTextIndexPartSpecifications[i] = node.(*FullTextIndexPartSpecification)
 		}
-		n.IndexPartSpecifications[i] = node.(*IndexPartSpecification)
-	}
-	for i, val := range n.FullTextIndexPartSpecifications {
-		node, ok = val.Accept(v)
-		if !ok {
-			return n, false
+		n.refreshFullTextIndexParts()
+	} else {
+		for i, val := range n.IndexPartSpecifications {
+			node, ok = val.Accept(v)
+			if !ok {
+				return n, false
+			}
+			n.IndexPartSpecifications[i] = node.(*IndexPartSpecification)
 		}
-		n.FullTextIndexPartSpecifications[i] = node.(*FullTextIndexPartSpecification)
 	}
 	if n.IndexOption != nil {
 		node, ok := n.IndexOption.Accept(v)
@@ -3016,6 +3117,15 @@ func (n *CreateIndexStmt) Accept(v Visitor) (Node, bool) {
 		n.LockAlg = node.(*IndexLockAndAlgorithm)
 	}
 	return v.Leave(n)
+}
+
+// refreshFullTextIndexParts rebuilds the generic IndexPartSpecifications
+// projection from the typed fulltext parts. Keeping it in a helper lets the
+// generated in-place traversal call it without containing a child writeback.
+func (n *CreateIndexStmt) refreshFullTextIndexParts() {
+	if n.IndexPartSpecifications != nil {
+		n.IndexPartSpecifications = FullTextIndexPartsToIndexParts(n.FullTextIndexPartSpecifications)
+	}
 }
 
 // DropIndexStmt is a statement to drop the index.
@@ -3703,6 +3813,26 @@ func NormalizeTableAffinityLevel(s string) (string, bool) {
 	}
 }
 
+// The values of AFFINITY_POLICY, which PD stores as the balance policy of an affinity group.
+const (
+	// TableAffinityPolicyAuto lets PD balance the affinity groups of the partitions of a table.
+	TableAffinityPolicyAuto = "auto"
+	// TableAffinityPolicyFixed keeps the targets of the affinity groups.
+	TableAffinityPolicyFixed = "fixed"
+)
+
+// NormalizeTableAffinityPolicy lowers the case of an AFFINITY_POLICY value and
+// reports whether it is valid. Unlike AFFINITY, an empty value is invalid.
+func NormalizeTableAffinityPolicy(s string) (string, bool) {
+	lower := strings.ToLower(s)
+	switch lower {
+	case TableAffinityPolicyAuto, TableAffinityPolicyFixed:
+		return lower, true
+	default:
+		return s, false
+	}
+}
+
 // TableOption is used for parsing table option from SQL.
 type TableOption struct {
 	node
@@ -4299,6 +4429,10 @@ const (
 	AlterTableDropMaskingPolicy
 	AlterTableModifyMaskingPolicyExpression
 	AlterTableModifyMaskingPolicyRestrictOn
+	// AlterTableAffinityPolicy sets the balance policy of the affinity groups of a table.
+	AlterTableAffinityPolicy
+	// AlterTablePartitionAffinityPolicy sets the balance policy of the affinity group of a partition.
+	AlterTablePartitionAffinityPolicy
 )
 
 // LockType is the type for AlterTableSpec.
@@ -4405,6 +4539,8 @@ type AlterTableSpec struct {
 	MaskingPolicyState       MaskingPolicyState
 	AttributesSpec           *AttributesSpec
 	StatsOptionsSpec         *StatsOptionsSpec
+	// AffinityPolicy is the value of AFFINITY_POLICY as written in the statement.
+	AffinityPolicy string
 }
 
 type TiFlashReplicaSpec struct {
@@ -5023,6 +5159,20 @@ func (n *AlterTableSpec) Restore(ctx *format.RestoreCtx) error {
 		if err := spec.Restore(ctx); err != nil {
 			return errors.Annotatef(err, "An error occurred while restore AlterTableSpec.AttributesSpec")
 		}
+	case AlterTableAffinityPolicy, AlterTablePartitionAffinityPolicy:
+		if n.Tp == AlterTablePartitionAffinityPolicy {
+			ctx.WriteKeyWord("PARTITION ")
+			ctx.WriteName(n.PartitionNames[0].O)
+			ctx.WritePlain(" ")
+		}
+		ctx.WriteKeyWord("AFFINITY_POLICY ")
+		ctx.WritePlain("= ")
+		// Round-trip the policy in the source SQL mode unless escaping was requested.
+		valueCtx := *ctx
+		if !n.noBackslashEscapes {
+			valueCtx.Flags |= format.RestoreStringEscapeBackslash
+		}
+		valueCtx.WriteString(n.AffinityPolicy)
 	case AlterTableCache:
 		ctx.WriteKeyWord("CACHE")
 	case AlterTableNoCache:
@@ -5161,6 +5311,29 @@ func (n *AlterTableStmt) HaveOnlyPlacementOptions() bool {
 
 // Restore implements Node interface.
 func (n *AlterTableStmt) Restore(ctx *format.RestoreCtx) error {
+	if ctx.Flags.HasTiDBSpecialCommentFlag() && len(n.Specs) > 0 {
+		switch n.Specs[len(n.Specs)-1].Tp {
+		case AlterTableAffinityPolicy, AlterTablePartitionAffinityPolicy:
+			var body strings.Builder
+			bodyCtx := *ctx
+			bodyCtx.In = &body
+			if err := n.restore(&bodyCtx); err != nil {
+				return err
+			}
+			// A server skipping the comment stops at the first closing delimiter.
+			if strings.Contains(body.String(), "*/") {
+				return errors.New("cannot restore ALTER TABLE AFFINITY_POLICY as a TiDB special comment: statement contains a comment terminator")
+			}
+			return ctx.WriteWithSpecialComments(tidb.FeatureIDAffinityPolicy, func() error {
+				ctx.WritePlain(body.String())
+				return nil
+			})
+		}
+	}
+	return n.restore(ctx)
+}
+
+func (n *AlterTableStmt) restore(ctx *format.RestoreCtx) error {
 	if ctx.Flags.HasSkipPlacementRuleForRestoreFlag() && n.HaveOnlyPlacementOptions() {
 		return nil
 	}
@@ -5185,7 +5358,8 @@ func (n *AlterTableStmt) Restore(ctx *format.RestoreCtx) error {
 		specs = append(specs, spec)
 	}
 	for i, spec := range specs {
-		if i == 0 || spec.Tp == AlterTablePartition || spec.Tp == AlterTableRemovePartitioning || spec.Tp == AlterTableImportTablespace || spec.Tp == AlterTableDiscardTablespace {
+		if i == 0 || spec.Tp == AlterTablePartition || spec.Tp == AlterTableRemovePartitioning || spec.Tp == AlterTableImportTablespace || spec.Tp == AlterTableDiscardTablespace ||
+			spec.Tp == AlterTableAffinityPolicy || spec.Tp == AlterTablePartitionAffinityPolicy {
 			ctx.WritePlain(" ")
 		} else {
 			ctx.WritePlain(", ")

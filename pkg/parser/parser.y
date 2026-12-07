@@ -98,35 +98,11 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 			return duplicate
 		}
 	}
-	if src.PathHierarchy != nil && src.PathHierarchy.Delimiter != nil {
-		if dst.PathHierarchy != nil && dst.PathHierarchy.Delimiter != nil {
+	if src.PathHierarchy != nil {
+		if dst.PathHierarchy != nil {
 			return "DELIMITER"
 		}
-		if dst.PathHierarchy == nil {
-			dst.PathHierarchy = &ast.FullTextPathHierarchyParserParams{}
-		}
-		dst.PathHierarchy.Delimiter = src.PathHierarchy.Delimiter
-	}
-	return ""
-}
-
-func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
-	switch spec.ParserType {
-	case ast.FullTextParserTypeInvalid:
-		// Unsupported parser names are rejected by the preprocessor.
-		return ""
-	case ast.FullTextParserTypeNgramV1:
-		if spec.PathHierarchy != nil {
-			return "fulltext parser NGRAM does not support DELIMITER"
-		}
-	case ast.FullTextParserTypePathHierarchyV1:
-		if spec.Ngram != nil {
-			return "fulltext parser PATH_HIERARCHY does not support NGRAM parameters"
-		}
-	case ast.FullTextParserTypeStandardV1, ast.FullTextParserTypeMultilingualV1, ast.FullTextParserTypeExactV1:
-		if spec.Ngram != nil || spec.PathHierarchy != nil {
-			return "fulltext parser " + spec.ParserType.SQLName() + " does not support parameters"
-		}
+		dst.PathHierarchy = src.PathHierarchy
 	}
 	return ""
 }
@@ -553,6 +529,9 @@ func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
 	full                       "FULL"
 	function                   "FUNCTION"
 	general                    "GENERAL"
+	geomCollection             "GEOMCOLLECTION"
+	geometry                   "GEOMETRY"
+	geometryCollection         "GEOMETRYCOLLECTION"
 	global                     "GLOBAL"
 	grants                     "GRANTS"
 	granularity                "GRANULARITY"
@@ -590,6 +569,7 @@ func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
 	lastBackup                 "LAST_BACKUP"
 	less                       "LESS"
 	level                      "LEVEL"
+	lineString                 "LINESTRING"
 	list                       "LIST"
 	loadStats                  "LOAD_STATS"
 	local                      "LOCAL"
@@ -621,7 +601,10 @@ func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
 	modify                     "MODIFY"
 	monitor                    "MONITOR"
 	month                      "MONTH"
+	multiLineString            "MULTILINESTRING"
 	multilingual               "MULTILINGUAL"
+	multiPoint                 "MULTIPOINT"
+	multiPolygon               "MULTIPOLYGON"
 	names                      "NAMES"
 	national                   "NATIONAL"
 	ncharType                  "NCHAR"
@@ -674,6 +657,7 @@ func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
 	plugins                    "PLUGINS"
 	point                      "POINT"
 	policy                     "POLICY"
+	polygon                    "POLYGON"
 	preceding                  "PRECEDING"
 	prepare                    "PREPARE"
 	preserve                   "PRESERVE"
@@ -764,6 +748,7 @@ func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
 	sqlTsiSecond               "SQL_TSI_SECOND"
 	sqlTsiWeek                 "SQL_TSI_WEEK"
 	sqlTsiYear                 "SQL_TSI_YEAR"
+	srid                       "SRID"
 	standard                   "STANDARD"
 	start                      "START"
 	statsAutoRecalc            "STATS_AUTO_RECALC"
@@ -1271,6 +1256,7 @@ func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
 	LikeOrIlikeEscapeOpt                   "like or ilike escape option"
 	AllOrPartitionNameList                 "All or partition name list"
 	AlgorithmClause                        "Alter table algorithm"
+	AlterDatabaseOptionList                "Alter database option list"
 	AlterJobOptionList                     "Alter job option list"
 	AlterJobOption                         "Alter job option"
 	AlterTableSpecSingleOpt                "Alter table single option"
@@ -1334,6 +1320,7 @@ func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
 	DatabaseOption                         "CREATE Database specification"
 	DatabaseOptionList                     "CREATE Database specification list"
 	DatabaseOptionListOpt                  "CREATE Database specification list opt"
+	DatabaseReadOnlyOpt                    "Database read only option"
 	DistinctOpt                            "Explicit distinct option"
 	DefaultFalseDistinctOpt                "Distinct option which defaults to false"
 	DefaultTrueDistinctOpt                 "Distinct option which defaults to true"
@@ -1692,6 +1679,8 @@ func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
 	FloatingPointType                      "Approximate value types"
 	BitValueType                           "bit value types"
 	StringType                             "String types"
+	GeometryTypeName                       "Geometry type names"
+	GeometrySubtypeName                    "Geometry subtype names"
 	BlobType                               "Blob types"
 	TextType                               "Text types"
 	DateAndTimeType                        "Date and Time types"
@@ -1774,53 +1763,57 @@ func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
 	SplitIndexListOpt                      "Optional split index option list"
 
 %type	<ident>
-	AsOpt             "AS or EmptyString"
-	KeyOrIndex        "{KEY|INDEX}"
-	ColumnKeywordOpt  "Column keyword or empty"
-	PrimaryOpt        "Optional primary keyword"
-	NowSym            "CURRENT_TIMESTAMP/LOCALTIME/LOCALTIMESTAMP"
-	NowSymFunc        "CURRENT_TIMESTAMP/LOCALTIME/LOCALTIMESTAMP/NOW"
-	CurdateSym        "CURDATE or CURRENT_DATE"
-	DefaultKwdOpt     "optional DEFAULT keyword"
-	DatabaseSym       "DATABASE or SCHEMA"
-	ExplainSym        "EXPLAIN or DESCRIBE or DESC"
-	RegexpSym         "REGEXP or RLIKE"
-	IntoOpt           "INTO or EmptyString"
-	ValueSym          "Value or Values"
-	NotSym            "Not token"
-	Char              "{CHAR|CHARACTER}"
-	NChar             "{NCHAR|NATIONAL CHARACTER|NATIONAL CHAR}"
-	Varchar           "{VARCHAR|VARCHARACTER|CHARACTER VARYING|CHAR VARYING}"
-	NVarchar          "{NATIONAL VARCHAR|NATIONAL VARCHARACTER|NVARCHAR|NCHAR VARCHAR|NATIONAL CHARACTER VARYING|NATIONAL CHAR VARYING|NCHAR VARYING}"
-	Year              "{YEAR|SQL_TSI_YEAR}"
-	DeallocateSym     "Deallocate or drop"
-	OuterOpt          "optional OUTER clause"
-	CrossOpt          "Cross join option"
-	TablesTerminalSym "{TABLE|TABLES}"
-	IsolationLevel    "Isolation level"
-	ShowIndexKwd      "Show index/indexs/key keyword"
-	DistinctKwd       "DISTINCT/DISTINCTROW keyword"
-	FromOrIn          "From or In"
-	OptTable          "Optional table keyword"
-	OptInteger        "Optional Integer keyword"
-	CharsetKw         "charset or charater set"
-	logAnd            "logical and operator"
-	logOr             "logical or operator"
-	LinearOpt         "linear or empty"
-	FieldsOrColumns   "Fields or columns"
-	StorageMedia      "{DISK|MEMORY|DEFAULT}"
-	EncryptionOpt     "Encryption option 'Y' or 'N'"
-	FirstOrNext       "FIRST or NEXT"
-	RowOrRows         "ROW or ROWS"
-	Replica           "{REPLICA | SLAVE}"
-	GlobalOrLocalOpt  "GLOBAL, LOCAL or empty"
+	AsOpt               "AS or EmptyString"
+	KeyOrIndex          "{KEY|INDEX}"
+	ColumnKeywordOpt    "Column keyword or empty"
+	PrimaryOpt          "Optional primary keyword"
+	NowSym              "CURRENT_TIMESTAMP/LOCALTIME/LOCALTIMESTAMP"
+	NowSymFunc          "CURRENT_TIMESTAMP/LOCALTIME/LOCALTIMESTAMP/NOW"
+	CurdateSym          "CURDATE or CURRENT_DATE"
+	DefaultKwdOpt       "optional DEFAULT keyword"
+	DatabaseSym         "DATABASE or SCHEMA"
+	ProcedureIdentifier "Procedure identifier"
+	ExtendedPrivName    "Privilege or role name"
+	ExplainSym          "EXPLAIN or DESCRIBE or DESC"
+	RegexpSym           "REGEXP or RLIKE"
+	IntoOpt             "INTO or EmptyString"
+	ValueSym            "Value or Values"
+	NotSym              "Not token"
+	Char                "{CHAR|CHARACTER}"
+	NChar               "{NCHAR|NATIONAL CHARACTER|NATIONAL CHAR}"
+	Varchar             "{VARCHAR|VARCHARACTER|CHARACTER VARYING|CHAR VARYING}"
+	NVarchar            "{NATIONAL VARCHAR|NATIONAL VARCHARACTER|NVARCHAR|NCHAR VARCHAR|NATIONAL CHARACTER VARYING|NATIONAL CHAR VARYING|NCHAR VARYING}"
+	Year                "{YEAR|SQL_TSI_YEAR}"
+	DeallocateSym       "Deallocate or drop"
+	OuterOpt            "optional OUTER clause"
+	CrossOpt            "Cross join option"
+	TablesTerminalSym   "{TABLE|TABLES}"
+	IsolationLevel      "Isolation level"
+	ShowIndexKwd        "Show index/indexs/key keyword"
+	DistinctKwd         "DISTINCT/DISTINCTROW keyword"
+	FromOrIn            "From or In"
+	OptTable            "Optional table keyword"
+	OptInteger          "Optional Integer keyword"
+	CharsetKw           "charset or charater set"
+	logAnd              "logical and operator"
+	logOr               "logical or operator"
+	LinearOpt           "linear or empty"
+	FieldsOrColumns     "Fields or columns"
+	StorageMedia        "{DISK|MEMORY|DEFAULT}"
+	EncryptionOpt       "Encryption option 'Y' or 'N'"
+	FirstOrNext         "FIRST or NEXT"
+	RowOrRows           "ROW or ROWS"
+	Replica             "{REPLICA | SLAVE}"
+	GlobalOrLocalOpt    "GLOBAL, LOCAL or empty"
 
 %type	<ident>
+	AffinityPolicyLiteral           "Affinity policy clause and value"
 	Identifier                      "identifier or unreserved keyword"
 	NotKeywordToken                 "Tokens not mysql keyword but treated specially"
 	UnReservedKeyword               "MySQL unreserved keywords"
 	TiDBKeyword                     "TiDB added keywords"
 	FunctionNameConflict            "Built-in function call names which are conflict with keywords"
+	BuiltinFunctionNameKeyword      "Built-in function call names which are the new FTS keywords"
 	FunctionNameOptionalBraces      "Function with optional braces, all of them are reserved keywords."
 	FunctionNameDatetimePrecision   "Function with optional datetime precision, all of them are reserved keywords."
 	FunctionNameDateArith           "Date arith function call names (date_add or date_sub)"
@@ -1947,7 +1940,15 @@ AlterTableStmt:
 	{
 		specs := $5.([]*ast.AlterTableSpec)
 		if $6 != nil {
-			specs = append(specs, $6.(*ast.AlterTableSpec))
+			spec := $6.(*ast.AlterTableSpec)
+			if spec.Tp == ast.AlterTableAffinityPolicy || spec.Tp == ast.AlterTablePartitionAffinityPolicy {
+				if len(specs) > 1 || (len(specs) == 1 && specs[0].Tp != ast.AlterTableAlgorithm) {
+					yylex.AppendError(yylex.Errorf("AFFINITY_POLICY must be the only ALTER TABLE action"))
+					return 1
+				}
+				spec.SetNoBackslashEscapes(parser.lexer.sqlMode.HasNoBackslashEscapesMode())
+			}
+			specs = append(specs, spec)
 		}
 		$$ = &ast.AlterTableStmt{
 			Table: $4.(*ast.TableName),
@@ -2460,6 +2461,21 @@ AlterTableSpecSingleOpt:
 			AttributesSpec: $3.(*ast.AttributesSpec),
 		}
 	}
+|	AffinityPolicyLiteral
+	{
+		$$ = &ast.AlterTableSpec{
+			Tp:             ast.AlterTableAffinityPolicy,
+			AffinityPolicy: $1,
+		}
+	}
+|	"PARTITION" Identifier AffinityPolicyLiteral
+	{
+		$$ = &ast.AlterTableSpec{
+			Tp:             ast.AlterTablePartitionAffinityPolicy,
+			PartitionNames: []ast.CIStr{ast.NewCIStr($2)},
+			AffinityPolicy: $3,
+		}
+	}
 |	"PARTITION" Identifier PartDefOptionList
 	{
 		$$ = &ast.AlterTableSpec{
@@ -2481,6 +2497,18 @@ LocationLabelList:
 	}
 |	"LOCATION" "LABELS" StringList
 	{
+		$$ = $3
+	}
+
+AffinityPolicyLiteral:
+	identifier EqOpt stringLit
+	{
+		// Keep AFFINITY_POLICY an ordinary identifier outside this clause.
+		first := parser.src[parser.yyVAL.offset]
+		if !strings.EqualFold($1, "AFFINITY_POLICY") || first == '`' || first == '"' {
+			yylex.AppendError(yylex.Errorf("expected AFFINITY_POLICY"))
+			return 1
+		}
 		$$ = $3
 	}
 
@@ -4285,6 +4313,24 @@ ColumnOption:
 		}
 		$$ = &ast.ColumnOption{Tp: ast.ColumnOptionMariaDBRowEnd}
 	}
+|	"SRID" NUM
+	{
+		srid := getUint64FromNUM($2)
+		if srid > 0xffffffff { // math.MaxUint32
+			yylex.AppendError(ErrDataOutOfRange.GenWithStackByArgs("SRID", "SRID"))
+			return 1
+		}
+		$$ = &ast.ColumnOption{Tp: ast.ColumnOptionSRID, SRID: uint32(srid)}
+	}
+|	"SRID" hexLit
+	{
+		srid, ok := getUint64FromBinaryLiteral($2.(ast.BinaryLiteral))
+		if !ok || srid > 0xffffffff { // math.MaxUint32
+			yylex.AppendError(ErrDataOutOfRange.GenWithStackByArgs("SRID", "SRID"))
+			return 1
+		}
+		$$ = &ast.ColumnOption{Tp: ast.ColumnOptionSRID, SRID: uint32(srid)}
+	}
 
 AutoRandomOpt:
 	{
@@ -4403,6 +4449,22 @@ ConstraintElem:
 			FullTextIndexPartSpecifications: $5.([]*ast.FullTextIndexPartSpecification),
 			Name:                            $3.(*ast.NullString).String,
 			IsEmptyIndex:                    $3.(*ast.NullString).Empty,
+		}
+		c.Keys = ast.FullTextIndexPartsToIndexParts(c.FullTextIndexPartSpecifications)
+		if $7 != nil {
+			c.Option = $7.(*ast.IndexOption)
+		} else {
+			c.Option = &ast.IndexOption{}
+		}
+		$$ = c
+	}
+|	"SPATIAL" KeyOrIndexOpt IndexName '(' IndexPartSpecificationList ')' IndexOptionList
+	{
+		c := &ast.Constraint{
+			Tp:           ast.ConstraintSpatial,
+			Keys:         $5.([]*ast.IndexPartSpecification),
+			Name:         $3.(*ast.NullString).String,
+			IsEmptyIndex: $3.(*ast.NullString).Empty,
 		}
 		if $7 != nil {
 			c.Option = $7.(*ast.IndexOption)
@@ -4625,6 +4687,31 @@ BuiltinFunction:
 			Args:   $3.([]ast.ExprNode),
 		}
 	}
+|	BuiltinFunctionNameKeyword '(' ')'
+	{
+		$$ = &ast.FuncCallExpr{
+			FnName: ast.NewCIStr($1),
+		}
+	}
+|	BuiltinFunctionNameKeyword '(' ExpressionList ')'
+	{
+		$$ = &ast.FuncCallExpr{
+			FnName: ast.NewCIStr($1),
+			Args:   $3.([]ast.ExprNode),
+		}
+	}
+
+BuiltinFunctionNameKeyword:
+	"STANDARD"
+|	"MULTILINGUAL"
+|	"NGRAM"
+|	"EXACT"
+|	"PATH_HIERARCHY"
+|	"MIN_GRAM"
+|	"MAX_GRAM"
+|	"LOWER_CASE"
+|	"GRANULARITY"
+|	"DELIMITER"
 
 NowSymOptionFractionParentheses:
 	'(' NowSymOptionFractionParentheses ')'
@@ -4855,6 +4942,7 @@ CreateIndexStmt:
 			IndexName:                       $5,
 			Table:                           $8.(*ast.TableName),
 			FullTextIndexPartSpecifications: $10.([]*ast.FullTextIndexPartSpecification),
+			IndexPartSpecifications:         ast.FullTextIndexPartsToIndexParts($10.([]*ast.FullTextIndexPartSpecification)),
 			IndexOption:                     indexOption,
 			KeyType:                         ast.IndexKeyTypeFulltext,
 			LockAlg:                         indexLockAndAlgorithm,
@@ -4995,7 +5083,7 @@ IndexKeyTypeOpt:
  * | [DEFAULT] ENCRYPTION [=] {'Y' | 'N'}
  *******************************************************************************************/
 AlterDatabaseStmt:
-	"ALTER" DatabaseSym DBName DatabaseOptionList
+	"ALTER" DatabaseSym DBName AlterDatabaseOptionList
 	{
 		$$ = &ast.AlterDatabaseStmt{
 			Name:                 ast.NewCIStr($3),
@@ -5003,12 +5091,40 @@ AlterDatabaseStmt:
 			Options:              $4.([]*ast.DatabaseOption),
 		}
 	}
-|	"ALTER" DatabaseSym DatabaseOptionList
+|	"ALTER" DatabaseSym AlterDatabaseOptionList
 	{
 		$$ = &ast.AlterDatabaseStmt{
 			Name:                 ast.NewCIStr(""),
 			AlterDefaultDatabase: true,
 			Options:              $3.([]*ast.DatabaseOption),
+		}
+	}
+
+AlterDatabaseOptionList:
+	DatabaseOptionList
+|	"READ" "ONLY" EqOpt DatabaseReadOnlyOpt
+	{
+		$$ = []*ast.DatabaseOption{{
+			Tp:    ast.DatabaseOptionReadOnly,
+			Value: $4.(string),
+		}}
+	}
+
+DatabaseReadOnlyOpt:
+	"DEFAULT"
+	{
+		$$ = "DEFAULT"
+	}
+|	NUM
+	{
+		switch getUint64FromNUM($1) {
+		case 0:
+			$$ = "0"
+		case 1:
+			$$ = "1"
+		default:
+			yylex.AppendError(ErrSyntax)
+			return 1
 		}
 	}
 
@@ -5847,6 +5963,20 @@ CreateMaterializedViewStmt:
 			Select:     $12.(ast.StmtNode).(ast.ResultSetNode),
 		}
 	}
+|	"CREATE" "MATERIALIZED" "VIEW" "IF" NotSym "EXISTS" TableName '(' ColumnList ')' MViewTableOptionListOpt MViewRefreshClauseOpt MViewAttributesOpt "AS" CreateViewSelectOpt
+	{
+		opts := $11.(*mviewCreateOptions)
+		$$ = &ast.CreateMaterializedViewStmt{
+			IfNotExists: true,
+			ViewName:    $7.(*ast.TableName),
+			Cols:        $9.([]ast.CIStr),
+			Comment:     opts.comment,
+			Refresh:     $12.(*ast.MViewRefreshClause),
+			Attributes:  $13.(string),
+			Options:     opts.options,
+			Select:      $15.(ast.StmtNode).(ast.ResultSetNode),
+		}
+	}
 
 MViewTableOptionListOpt:
 	/* EMPTY */
@@ -5962,15 +6092,16 @@ MViewStartWithOrNext:
 	}
 
 CreateMaterializedViewLogStmt:
-	"CREATE" "MATERIALIZED" "VIEW" "LOG" "ON" TableName '(' ColumnList ')' MLogCreateOptionListOpt MLogPurgeClauseOpt MLogAccumulationAlertClauseOpt
+	"CREATE" "MATERIALIZED" "VIEW" "LOG" IfNotExists "ON" TableName '(' ColumnList ')' MLogCreateOptionListOpt MLogPurgeClauseOpt MLogAccumulationAlertClauseOpt
 	{
-		opts := $10.(*mlogCreateOptions)
+		opts := $11.(*mlogCreateOptions)
 		$$ = &ast.CreateMaterializedViewLogStmt{
-			Table:             $6.(*ast.TableName),
-			Cols:              $8.([]ast.CIStr),
+			IfNotExists:       $5.(bool),
+			Table:             $7.(*ast.TableName),
+			Cols:              $9.([]ast.CIStr),
 			Options:           opts.options,
-			Purge:             $11.(*ast.MLogPurgeClause),
-			AccumulationAlert: $12.(*ast.MLogAccumulationAlertClause),
+			Purge:             $12.(*ast.MLogPurgeClause),
+			AccumulationAlert: $13.(*ast.MLogAccumulationAlertClause),
 		}
 	}
 
@@ -7190,7 +7321,12 @@ NUM:
 Boolean:
 	NUM
 	{
-		$$ = $1.(int64) != 0
+		v, rangeErrMsg := getInt64FromNUM($1)
+		if len(rangeErrMsg) != 0 {
+			yylex.AppendError(yylex.Errorf("%s", rangeErrMsg))
+			return 1
+		}
+		$$ = v != 0
 	}
 |	"FALSE"
 	{
@@ -7896,10 +8032,11 @@ FullTextParserSpec:
 		if spec.ParserType == ast.FullTextParserTypeInvalid {
 			spec.ParserName = ast.NewCIStr(parserName)
 		}
-		if errMsg := validateFullTextParserParams(spec); errMsg != "" {
+		if errMsg := spec.ValidateParams(); errMsg != "" {
 			yylex.AppendError(yylex.Errorf("%s", errMsg))
 			return 1
 		}
+		spec.SetNoBackslashEscapes(parser.lexer.sqlMode.HasNoBackslashEscapesMode())
 		$$ = spec
 	}
 
@@ -8477,6 +8614,15 @@ UnReservedKeyword:
 |	"PAGE_COMPRESSION_LEVEL"
 |	"TRANSACTIONAL"
 |	"IETF_QUOTES"
+|	"GEOMCOLLECTION"
+|	"GEOMETRY"
+|	"GEOMETRYCOLLECTION"
+|	"LINESTRING"
+|	"MULTILINESTRING"
+|	"MULTIPOINT"
+|	"MULTIPOLYGON"
+|	"POLYGON"
+|	"SRID"
 
 TiDBKeyword:
 	"ADMIN"
@@ -8674,7 +8820,7 @@ CallStmt:
 	}
 
 ProcedureCall:
-	identifier
+	ProcedureIdentifier
 	{
 		$$ = &ast.FuncCallExpr{
 			Tp:     ast.FuncCallExprTypeGeneric,
@@ -8691,7 +8837,7 @@ ProcedureCall:
 			Args:   []ast.ExprNode{},
 		}
 	}
-|	identifier '(' ExpressionListOpt ')'
+|	ProcedureIdentifier '(' ExpressionListOpt ')'
 	{
 		$$ = &ast.FuncCallExpr{
 			Tp:     ast.FuncCallExprTypeGeneric,
@@ -8708,6 +8854,19 @@ ProcedureCall:
 			Args:   $5.([]ast.ExprNode),
 		}
 	}
+
+ProcedureIdentifier:
+	identifier
+|	"STANDARD"
+|	"MULTILINGUAL"
+|	"NGRAM"
+|	"EXACT"
+|	"PATH_HIERARCHY"
+|	"MIN_GRAM"
+|	"MAX_GRAM"
+|	"LOWER_CASE"
+|	"GRANULARITY"
+|	"DELIMITER"
 
 /************************************************************************************
  *
@@ -9516,16 +9675,23 @@ FunctionNameConflict:
 |	"DATE"
 |	"DATABASE"
 |	"DAY"
+|	"GEOMCOLLECTION"
+|	"GEOMETRYCOLLECTION"
 |	"HOUR"
 |	"IF"
 |	"LOG"
 |	"FORMAT"
 |	"LEFT"
+|	"LINESTRING"
 |	"MICROSECOND"
 |	"MINUTE"
 |	"MONTH"
+|	"MULTILINESTRING"
+|	"MULTIPOINT"
+|	"MULTIPOLYGON"
 |	builtinNow
 |	"POINT"
+|	"POLYGON"
 |	"QUARTER"
 |	"REPEAT"
 |	"REPLACE"
@@ -9540,6 +9706,16 @@ FunctionNameConflict:
 |	"UUID"
 |	"WEEK"
 |	"YEAR"
+|	"STANDARD"
+|	"MULTILINGUAL"
+|	"NGRAM"
+|	"EXACT"
+|	"PATH_HIERARCHY"
+|	"MIN_GRAM"
+|	"MAX_GRAM"
+|	"LOWER_CASE"
+|	"GRANULARITY"
+|	"DELIMITER"
 
 OptionalBraces:
 	{}
@@ -10545,6 +10721,15 @@ CastType:
 		tp := types.NewFieldType(mysql.TypeTiDBVectorFloat32)
 		tp.SetFlen($3.(int))
 		tp.SetDecimal(0)
+		tp.SetCharset(charset.CharsetBin)
+		tp.SetCollate(charset.CollationBin)
+		$$ = tp
+	}
+|	GeometrySubtypeName
+	{
+		tp := types.NewFieldType(mysql.TypeGeometry)
+		tp.SetGeometryType($1.(types.GeometryType))
+		tp.AddFlag(mysql.BinaryFlag)
 		tp.SetCharset(charset.CharsetBin)
 		tp.SetCollate(charset.CollationBin)
 		$$ = tp
@@ -12682,6 +12867,16 @@ AuthString:
 RoleNameString:
 	stringLit
 |	identifier
+|	"STANDARD"
+|	"MULTILINGUAL"
+|	"NGRAM"
+|	"EXACT"
+|	"PATH_HIERARCHY"
+|	"MIN_GRAM"
+|	"MAX_GRAM"
+|	"LOWER_CASE"
+|	"GRANULARITY"
+|	"DELIMITER"
 
 RolenameComposed:
 	StringName '@' StringName
@@ -13333,7 +13528,7 @@ ShowStmt:
 		$$ = &ast.ShowStmt{
 			Tp:           ast.ShowImportJobs,
 			ImportJobID:  &v,
-			ImportJobRaw: $2.(bool),
+			RawImportJob: $2.(bool),
 		}
 	}
 |	"SHOW" "DISTRIBUTION" "JOB" Int64Num
@@ -13705,7 +13900,7 @@ ShowTargetFilterable:
 	}
 |	ShowImportJobsTarget
 	{
-		$$ = &ast.ShowStmt{Tp: ast.ShowImportJobs, ImportJobRaw: $1.(bool)}
+		$$ = &ast.ShowStmt{Tp: ast.ShowImportJobs, RawImportJob: $1.(bool)}
 	}
 |	"DISTRIBUTION" "JOBS"
 	{
@@ -15081,6 +15276,56 @@ StringType:
 		tp.SetCollate(charset.CollationBin)
 		$$ = tp
 	}
+|	GeometryTypeName
+	{
+		tp := types.NewFieldType(mysql.TypeGeometry)
+		tp.SetGeometryType($1.(types.GeometryType))
+		tp.AddFlag(mysql.BinaryFlag)
+		tp.SetCharset(charset.CharsetBin)
+		tp.SetCollate(charset.CollationBin)
+		$$ = tp
+	}
+
+GeometryTypeName:
+	"GEOMETRY"
+	{
+		$$ = types.GeomGeometry
+	}
+|	GeometrySubtypeName
+
+GeometrySubtypeName:
+	"POINT"
+	{
+		$$ = types.GeomPoint
+	}
+|	"LINESTRING"
+	{
+		$$ = types.GeomLineString
+	}
+|	"POLYGON"
+	{
+		$$ = types.GeomPolygon
+	}
+|	"MULTIPOINT"
+	{
+		$$ = types.GeomMultiPoint
+	}
+|	"MULTILINESTRING"
+	{
+		$$ = types.GeomMultiLineString
+	}
+|	"MULTIPOLYGON"
+	{
+		$$ = types.GeomMultiPolygon
+	}
+|	"GEOMETRYCOLLECTION"
+	{
+		$$ = types.GeomGeometryCollection
+	}
+|	"GEOMCOLLECTION"
+	{
+		$$ = types.GeomGeometryCollection
+	}
 
 Char:
 	"CHARACTER"
@@ -16449,17 +16694,48 @@ WithGrantOptionOpt:
 	}
 
 ExtendedPriv:
-	identifier
+	ExtendedPrivName
 	{
 		$$ = []string{$1}
 	}
-|	ExtendedPriv identifier
+|	ExtendedPriv ExtendedPrivName
 	{
 		$$ = append($1.([]string), $2)
 	}
 
+ExtendedPrivName:
+	identifier
+|	"STANDARD"
+|	"MULTILINGUAL"
+|	"NGRAM"
+|	"EXACT"
+|	"PATH_HIERARCHY"
+|	"MIN_GRAM"
+|	"MAX_GRAM"
+|	"LOWER_CASE"
+|	"GRANULARITY"
+|	"DELIMITER"
+
 RoleOrPrivElem:
-	PrivElem
+	"CREATE" "MASKING" "POLICY"
+	{
+		$$ = &ast.RoleOrPriv{
+			Symbols: "CREATE MASKING POLICY",
+		}
+	}
+|	"ALTER" "MASKING" "POLICY"
+	{
+		$$ = &ast.RoleOrPriv{
+			Symbols: "ALTER MASKING POLICY",
+		}
+	}
+|	"DROP" "MASKING" "POLICY"
+	{
+		$$ = &ast.RoleOrPriv{
+			Symbols: "DROP MASKING POLICY",
+		}
+	}
+|	PrivElem
 	{
 		$$ = &ast.RoleOrPriv{
 			Node: $1,
@@ -18237,7 +18513,7 @@ ProcedureDecl:
 		}
 		$$ = x
 	}
-|	"DECLARE" identifier "CURSOR" "FOR" ProcedureCursorSelectStmt
+|	"DECLARE" ProcedureIdentifier "CURSOR" "FOR" ProcedureCursorSelectStmt
 	{
 		name := strings.ToLower($2)
 		$$ = &ast.ProcedureCursor{
@@ -18322,7 +18598,7 @@ optValue:
 |	"VALUE"
 
 ProcedureOpenCur:
-	"OPEN" identifier
+	"OPEN" ProcedureIdentifier
 	{
 		name := strings.ToLower($2)
 		$$ = &ast.ProcedureOpenCur{
@@ -18331,7 +18607,7 @@ ProcedureOpenCur:
 	}
 
 ProcedureFetchInto:
-	"FETCH" ProcedureOptFetchNo identifier "INTO" ProcedureFetchList
+	"FETCH" ProcedureOptFetchNo ProcedureIdentifier "INTO" ProcedureFetchList
 	{
 		name := strings.ToLower($3)
 		$$ = &ast.ProcedureFetchInto{
@@ -18341,7 +18617,7 @@ ProcedureFetchInto:
 	}
 
 ProcedureCloseCur:
-	"CLOSE" identifier
+	"CLOSE" ProcedureIdentifier
 	{
 		name := strings.ToLower($2)
 		$$ = &ast.ProcedureCloseCur{
@@ -18356,11 +18632,11 @@ ProcedureOptFetchNo:
 |	"FROM"
 
 ProcedureFetchList:
-	identifier
+	ProcedureIdentifier
 	{
 		$$ = []string{strings.ToLower($1)}
 	}
-|	ProcedureFetchList ',' identifier
+|	ProcedureFetchList ',' ProcedureIdentifier
 	{
 		l := $1.([]string)
 		l = append(l, strings.ToLower($3))
@@ -18570,7 +18846,7 @@ ProcedureUnlabelLoopStmt:
 	}
 
 ProcedureLabeledBlock:
-	identifier ':' ProcedureBlockContent ProcedurceLabelOpt
+	ProcedureIdentifier ':' ProcedureBlockContent ProcedurceLabelOpt
 	{
 		labelBlock := &ast.ProcedureLabelBlock{
 			LabelName: $1,
@@ -18588,13 +18864,13 @@ ProcedurceLabelOpt:
 	{
 		$$ = ""
 	}
-|	identifier
+|	ProcedureIdentifier
 	{
 		$$ = $1
 	}
 
 ProcedurelabeledLoopStmt:
-	identifier ':' ProcedureUnlabelLoopStmt ProcedurceLabelOpt
+	ProcedureIdentifier ':' ProcedureUnlabelLoopStmt ProcedurceLabelOpt
 	{
 		labelLoop := &ast.ProcedureLabelLoop{
 			LabelName: $1,
@@ -18608,7 +18884,7 @@ ProcedurelabeledLoopStmt:
 	}
 
 ProcedureIterate:
-	"ITERATE" identifier
+	"ITERATE" ProcedureIdentifier
 	{
 		$$ = &ast.ProcedureJump{
 			Name:    $2,
@@ -18617,7 +18893,7 @@ ProcedureIterate:
 	}
 
 ProcedureLeave:
-	"LEAVE" identifier
+	"LEAVE" ProcedureIdentifier
 	{
 		$$ = &ast.ProcedureJump{
 			Name:    $2,

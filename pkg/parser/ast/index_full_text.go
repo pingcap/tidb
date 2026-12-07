@@ -36,10 +36,10 @@ const (
 
 	// FullTextParserTypeInvalid is the invalid tokenizer
 	FullTextParserTypeInvalid FullTextParserType = "INVALID"
-	// FullTextParserTypeStandard is the standard parser, for English texts
+	// FullTextParserTypeStandardV1 is the standard parser, for English texts
 	// The value matches with the supported tokenizer in Libclara.
 	FullTextParserTypeStandardV1 FullTextParserType = "STANDARD_V1"
-	// FullTextParserTypeMultilingual is a parser for multilingual texts
+	// FullTextParserTypeMultilingualV1 is a parser for multilingual texts
 	// The value matches with the supported tokenizer in Libclara.
 	FullTextParserTypeMultilingualV1 FullTextParserType = "MULTILINGUAL_V1"
 	// FullTextParserTypeNgramV1 is an Ngram parser.

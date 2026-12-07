@@ -69,9 +69,19 @@ func AllocateTaskID() uint64 {
 // SQLWarn relates a sql warning and it's level.
 type SQLWarn = contextutil.SQLWarn
 
+// MaskingPolicyCheck records a source column whose restricted operation must be
+// authorized again when a physical plan is reused. A check without an
+// operation records a column that the statement reads: reusing the plan only
+// decides again whether the diagnostics of the statement are redacted.
+type MaskingPolicyCheck struct {
+	PolicyID, TableID, ColumnID int64
+	Operation                   ast.MaskingPolicyRestrictOps
+}
+
 // LogicalPlanBuildState stores the statement-scoped planner state that is mutated while
 // building a logical plan from AST.
 type LogicalPlanBuildState struct {
+	maskingPolicyChecks  []MaskingPolicyCheck
 	warnings             []SQLWarn
 	extraWarnings        []SQLWarn
 	tables               []TableEntry
@@ -80,6 +90,7 @@ type LogicalPlanBuildState struct {
 	tblInfo2UnionScan    map[*model.TableInfo]bool
 	useDynamicPruneMode  bool
 	viewDepth            int32
+	ignoreCalcFoundRows  bool
 	colRefFromUpdatePlan intset.FastIntSet
 	// plan cache related stuff
 	planCacheUseCache    bool
@@ -275,6 +286,7 @@ type StatementContext struct {
 	// the min start TS to PD.
 	IsDDLJobInQueue        atomic.Bool
 	DDLJobID               int64
+	MaskingPolicyChecks    []MaskingPolicyCheck
 	InInsertStmt           bool
 	InUpdateStmt           bool
 	InDeleteStmt           bool
@@ -286,6 +298,10 @@ type StatementContext struct {
 	InCreateOrAlterStmt    bool
 	InSetSessionStatesStmt bool
 	InShowWarning          bool
+	// PreserveFoundRows prevents result consumption from replacing the preceding FOUND_ROWS() value.
+	PreserveFoundRows bool
+	RedactDiagnostics bool
+	ReadsMaskedColumn bool
 
 	contextutil.PlanCacheTracker
 	contextutil.RangeFallbackHandler
@@ -496,6 +512,13 @@ type StatementContext struct {
 	// AlternativeLogicalPlanSemiJoinRewrite indicates whether the current logical
 	// build found a semi join that can try an additional SEMI_JOIN_REWRITE round.
 	AlternativeLogicalPlanSemiJoinRewrite bool
+	// AlternativeLogicalPlanGreedyOutputRows is the state of the
+	// "greedy-output-rows" alternative round. The first round makes it eligible
+	// when it finds a greedy join group of at least three inputs with an input
+	// costed above its output rows. The round makes it active while it builds
+	// its plan, and greedy join reorder then costs each join group input by its
+	// estimated output rows only.
+	AlternativeLogicalPlanGreedyOutputRows AlternativeRoundState
 	// AlternativeLogicalPlanFTSLikeFallback is a mode flag controlling how the
 	// expression rewriter handles MATCH...AGAINST in predicate contexts. When
 	// false (the default, matching Alt-disabled behavior) the rewriter emits
@@ -577,6 +600,11 @@ type StatementContext struct {
 	// acquired in this case.
 	ForShareLockEnabledByNoop bool
 
+	// IgnoreCalcFoundRows indicates that SQL_CALC_FOUND_ROWS is ignored for this
+	// statement because its shape has no native count plan and
+	// tidb_enable_noop_functions is ON or WARN.
+	IgnoreCalcFoundRows bool
+
 	// OperatorNum is used to record the number of operators in the current logical plan.
 	OperatorNum uint64
 }
@@ -602,8 +630,8 @@ func NewStmtCtxWithTimeZone(tz *time.Location) *StatementContext {
 		StaleTSOProvider:     &staleTSOProvider{},
 		MatchSQLBindingCache: nil,
 	}
-	sc.typeCtx = types.NewContext(types.DefaultStmtFlags, tz, sc)
-	sc.errCtx = newErrCtx(sc.typeCtx, DefaultStmtErrLevels, sc)
+	sc.typeCtx = types.NewContext(types.DefaultStmtFlags, tz, sc.EvalWarnAppender())
+	sc.errCtx = newErrCtx(sc.typeCtx, DefaultStmtErrLevels, sc.EvalWarnAppender())
 	sc.PlanCacheTracker = contextutil.NewPlanCacheTracker(sc)
 	sc.RangeFallbackHandler = contextutil.NewRangeFallbackHandler(&sc.PlanCacheTracker, sc)
 	sc.WarnHandler = contextutil.NewStaticWarnHandler(0)
@@ -650,8 +678,8 @@ func (sc *StatementContext) Reset() bool {
 	sc.affectedRows.Store(0)
 	sc.stmtCache = sc.stmtCache.reset()
 	sc.StaleTSOProvider = sc.StaleTSOProvider.reset()
-	sc.typeCtx = types.NewContext(types.DefaultStmtFlags, time.UTC, sc)
-	sc.errCtx = newErrCtx(sc.typeCtx, DefaultStmtErrLevels, sc)
+	sc.typeCtx = types.NewContext(types.DefaultStmtFlags, time.UTC, sc.EvalWarnAppender())
+	sc.errCtx = newErrCtx(sc.typeCtx, DefaultStmtErrLevels, sc.EvalWarnAppender())
 	sc.PlanCacheTracker = contextutil.NewPlanCacheTracker(sc)
 	sc.RangeFallbackHandler = contextutil.NewRangeFallbackHandler(&sc.PlanCacheTracker, sc)
 	if h, ok := sc.WarnHandler.(interface{ Reset() }); ok && sc.WarnHandler != nil {
@@ -672,6 +700,7 @@ func (sc *StatementContext) Reset() bool {
 func (sc *StatementContext) SaveLogicalPlanBuildState() LogicalPlanBuildState {
 	planCacheUseCache, planCacheType, planCacheUnqualified, planCacheForce, planCacheAlwaysWarn := sc.PlanCacheTracker.Save()
 	return LogicalPlanBuildState{
+		maskingPolicyChecks:  slices.Clone(sc.MaskingPolicyChecks),
 		warnings:             slices.Clone(sc.GetWarnings()),
 		extraWarnings:        slices.Clone(sc.GetExtraWarnings()),
 		tables:               slices.Clone(sc.Tables),
@@ -680,6 +709,7 @@ func (sc *StatementContext) SaveLogicalPlanBuildState() LogicalPlanBuildState {
 		tblInfo2UnionScan:    maps.Clone(sc.TblInfo2UnionScan),
 		useDynamicPruneMode:  sc.UseDynamicPruneMode,
 		viewDepth:            sc.ViewDepth,
+		ignoreCalcFoundRows:  sc.IgnoreCalcFoundRows,
 		colRefFromUpdatePlan: sc.ColRefFromUpdatePlan.Copy(),
 		planCacheUseCache:    planCacheUseCache,
 		planCacheType:        planCacheType,
@@ -692,6 +722,7 @@ func (sc *StatementContext) SaveLogicalPlanBuildState() LogicalPlanBuildState {
 // RestoreLogicalPlanBuildState restores the statement-scoped planner state after a
 // discarded logical plan build attempt.
 func (sc *StatementContext) RestoreLogicalPlanBuildState(state LogicalPlanBuildState) {
+	sc.MaskingPolicyChecks = slices.Clone(state.maskingPolicyChecks)
 	sc.SetWarnings(slices.Clone(state.warnings))
 	sc.SetExtraWarnings(slices.Clone(state.extraWarnings))
 	sc.Tables = slices.Clone(state.tables)
@@ -700,10 +731,25 @@ func (sc *StatementContext) RestoreLogicalPlanBuildState(state LogicalPlanBuildS
 	sc.TblInfo2UnionScan = maps.Clone(state.tblInfo2UnionScan)
 	sc.UseDynamicPruneMode = state.useDynamicPruneMode
 	sc.ViewDepth = state.viewDepth
+	sc.IgnoreCalcFoundRows = state.ignoreCalcFoundRows
 	sc.ColRefFromUpdatePlan.CopyFrom(state.colRefFromUpdatePlan)
 	sc.PlanCacheTracker.Restore(state.planCacheUseCache, state.planCacheType, state.planCacheUnqualified, state.planCacheForce, state.planCacheAlwaysWarn)
 	sc.RangeFallbackHandler = contextutil.NewRangeFallbackHandler(&sc.PlanCacheTracker, sc)
 }
+
+// AlternativeRoundState is the state of an alternative logical plan round that
+// the first round arms and that changes how the plan is built while it runs.
+type AlternativeRoundState uint8
+
+const (
+	// AlternativeRoundNone means the first round did not arm the round.
+	AlternativeRoundNone AlternativeRoundState = iota
+	// AlternativeRoundEligible means the first round armed the round, so it runs
+	// after the first round.
+	AlternativeRoundEligible
+	// AlternativeRoundActive means the round is building its plan.
+	AlternativeRoundActive
+)
 
 // ResetAlternativeLogicalPlanSignals clears the statement-local signals used by the
 // alternative logical plan feature.
@@ -715,6 +761,7 @@ func (sc *StatementContext) ResetAlternativeLogicalPlanSignals() {
 	sc.AlternativeLogicalPlanHasPredicateContextMatch = false
 	sc.AlternativeLogicalPlanPreferCorrelate = false
 	sc.AlternativeLogicalPlanSemiJoinRewrite = false
+	sc.AlternativeLogicalPlanGreedyOutputRows = AlternativeRoundNone
 	sc.AlternativeLogicalPlanMixedStorageEngines = false
 	sc.AlternativeLogicalPlanMissingTiFlashPath = false
 	sc.AlternativeLogicalPlanHasStoreTypeHint = false
@@ -750,6 +797,15 @@ func (sc *StatementContext) MarkAlternativeLogicalPlanPreferCorrelate() {
 // found a semi join that can try an extra SEMI_JOIN_REWRITE-based logical round.
 func (sc *StatementContext) MarkAlternativeLogicalPlanSemiJoinRewrite() {
 	sc.AlternativeLogicalPlanSemiJoinRewrite = true
+}
+
+// MarkAlternativeLogicalPlanGreedyOutputRows records that the current build
+// found a greedy join group for the greedy-output-rows round. An active round
+// stays active.
+func (sc *StatementContext) MarkAlternativeLogicalPlanGreedyOutputRows() {
+	if sc.AlternativeLogicalPlanGreedyOutputRows == AlternativeRoundNone {
+		sc.AlternativeLogicalPlanGreedyOutputRows = AlternativeRoundEligible
+	}
 }
 
 // MarkAlternativeLogicalPlanMixedStorageEngines records that round 1's chosen
@@ -805,7 +861,7 @@ func (sc *StatementContext) ErrCtx() errctx.Context {
 // SetErrLevels sets the error levels for statement
 // The argument otherLevels is used to set the error levels except truncate
 func (sc *StatementContext) SetErrLevels(otherLevels errctx.LevelMap) {
-	sc.errCtx = newErrCtx(sc.typeCtx, otherLevels, sc)
+	sc.errCtx = newErrCtx(sc.typeCtx, otherLevels, sc.EvalWarnAppender())
 }
 
 // ErrLevels returns the current `errctx.LevelMap`
@@ -826,7 +882,7 @@ func (sc *StatementContext) TypeFlags() types.Flags {
 // SetTypeFlags sets the type flags
 func (sc *StatementContext) SetTypeFlags(flags types.Flags) {
 	sc.typeCtx = sc.typeCtx.WithFlags(flags)
-	sc.errCtx = newErrCtx(sc.typeCtx, sc.errCtx.LevelMap(), sc)
+	sc.errCtx = newErrCtx(sc.typeCtx, sc.errCtx.LevelMap(), sc.EvalWarnAppender())
 }
 
 // HandleTruncate ignores or returns the error based on the TypeContext inside.
@@ -1088,11 +1144,11 @@ func (sc *StatementContext) FoundRows() uint64 {
 	return sc.mu.foundRows
 }
 
-// AddFoundRows adds found rows.
-func (sc *StatementContext) AddFoundRows(rows uint64) {
+// SetFoundRows sets the final row count after successful result consumption.
+func (sc *StatementContext) SetFoundRows(rows uint64) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	sc.mu.foundRows += rows
+	sc.mu.foundRows = rows
 }
 
 // RecordRows is used to generate info message

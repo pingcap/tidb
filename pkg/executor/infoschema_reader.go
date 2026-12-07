@@ -104,10 +104,24 @@ type memtableRetriever struct {
 	initialized bool
 	extractor   base.MemTablePredicateExtractor
 	is          infoschema.InfoSchema
+	// historicalIS is the schema an explicit historical read selected for its
+	// read time when the executor was built.
+	historicalIS infoschema.InfoSchema
 
 	memTracker      *memory.Tracker
 	accMemPerBatch  int64
 	accMemRecordCnt int
+}
+
+// historicalStmtInfoSchema returns is, the schema the statement was planned
+// with, if the statement is an explicit historical read under tidb_snapshot or
+// a stale read, and nil otherwise.
+func historicalStmtInfoSchema(sctx sessionctx.Context, is infoschema.InfoSchema) infoschema.InfoSchema {
+	vars := sctx.GetSessionVars()
+	if vars.SnapshotTS != 0 || vars.StmtCtx.IsStaleness || vars.TxnCtx.IsStaleness {
+		return is
+	}
+	return nil
 }
 
 // retrieve implements the infoschemaRetriever interface
@@ -126,12 +140,14 @@ func (e *memtableRetriever) retrieve(ctx context.Context, sctx sessionctx.Contex
 		// Because the transaction should have been activated in MemTableReaderExec Open().
 		// Why not just activate the txn here (sctx.Txn(true)) and do it in Open() instead?
 		// Because it could DATA RACE here and in Open() it's safe.
-		if sctx.GetSessionVars().InTxn() {
-			ts := sctx.GetSessionVars().TxnCtx.StartTS
-			if sctx.GetSessionVars().SnapshotTS != 0 {
-				ts = sctx.GetSessionVars().SnapshotTS
-			}
-			e.is, err = domain.GetDomain(sctx).GetSnapshotInfoSchema(ts)
+		vars := sctx.GetSessionVars()
+		if e.historicalIS != nil {
+			// An explicit historical read uses the schema the statement selected
+			// for its read time. Looking it up again by time would get the newest
+			// cached schema, which may be older than the one at that time.
+			e.is = e.historicalIS
+		} else if vars.InTxn() {
+			e.is, err = domain.GetDomain(sctx).GetSnapshotInfoSchema(vars.TxnCtx.StartTS)
 			if err != nil {
 				return nil, errors.Trace(err)
 			}
@@ -253,6 +269,8 @@ func (e *memtableRetriever) retrieve(ctx context.Context, sctx sessionctx.Contex
 			err = e.setDataFromPlanCache(ctx, sctx, true)
 		case infoschema.TableKeyspaceMeta:
 			err = e.setDataForKeyspaceMeta(sctx)
+		case infoschema.TableSchemataExtensions:
+			err = e.setDataFromSchemataExtensions(sctx)
 		}
 		if err != nil {
 			return nil, err
@@ -979,7 +997,7 @@ func (e *memtableRetriever) setDataFromCheckConstraints(ctx context.Context, sct
 		}
 		for _, table := range tables {
 			if len(table.Constraints) > 0 {
-				if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L, "", mysql.SelectPriv) {
+				if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L, "", mysql.AllTablePrivMask) {
 					continue
 				}
 				for _, constraint := range table.Constraints {
@@ -1024,7 +1042,7 @@ func (e *memtableRetriever) setDataFromTiDBCheckConstraints(ctx context.Context,
 	for i, table := range tables {
 		schema := schemas[i]
 		if len(table.Constraints) > 0 {
-			if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L, "", mysql.SelectPriv) {
+			if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L, "", mysql.AllTablePrivMask) {
 				continue
 			}
 			for _, constraint := range table.Constraints {
@@ -2164,7 +2182,8 @@ func (e *memtableRetriever) setDataForTiKVRegionStatus(ctx context.Context, sctx
 	tableInfos := tikvHelper.GetRegionsTableInfo(allRegionsInfo, is, nil)
 	for i := range allRegionsInfo.Regions {
 		regionTableList := tableInfos[allRegionsInfo.Regions[i].ID]
-		if len(regionTableList) == 0 {
+		// Unmapped regions have NULL TABLE_ID and cannot match an extracted table-ID predicate.
+		if len(regionTableList) == 0 && len(extractorTableIDs) == 0 {
 			e.setNewTiKVRegionStatusCol(&allRegionsInfo.Regions[i], nil)
 		}
 		for j, regionTable := range regionTableList {
@@ -2344,7 +2363,7 @@ func (e *memtableRetriever) setDataFromTableConstraints(ctx context.Context, sct
 		if !ex.HasConstraintSchema(schema.L) {
 			continue
 		}
-		if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, tbl.Name.L, "", mysql.AllPrivMask) {
+		if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, tbl.Name.L, "", mysql.AllTablePrivMask) {
 			continue
 		}
 
@@ -2404,6 +2423,25 @@ func (e *memtableRetriever) setDataFromTableConstraints(ctx context.Context, sct
 				schema.O,                  // TABLE_SCHEMA
 				tbl.Name.O,                // TABLE_NAME
 				infoschema.ForeignKeyType, // CONSTRAINT_TYPE
+			)
+			rows = append(rows, record)
+			e.recordMemoryConsume(record)
+		}
+		for _, constraint := range tbl.Constraints {
+			// information_schema.CHECK_CONSTRAINTS reports only public constraints.
+			if constraint.State != model.StatePublic {
+				continue
+			}
+			if !ex.HasConstraint(constraint.Name.L) {
+				continue
+			}
+			record := types.MakeDatums(
+				infoschema.CatalogVal, // CONSTRAINT_CATALOG
+				schema.O,              // CONSTRAINT_SCHEMA
+				constraint.Name.O,     // CONSTRAINT_NAME
+				schema.O,              // TABLE_SCHEMA
+				tbl.Name.O,            // TABLE_NAME
+				infoschema.CheckType,  // CONSTRAINT_TYPE
 			)
 			rows = append(rows, record)
 			e.recordMemoryConsume(record)
@@ -3115,6 +3153,11 @@ func (e *tidbTrxTableRetriever) retrieve(ctx context.Context, sctx sessionctx.Co
 		e.initialized = true
 
 		sm := sctx.GetSessionManager()
+		failpoint.Inject("mockModifySchemaReadOnlyDDL", func() {
+			if sm == nil {
+				sm = domain.GetDomain(sctx).InfoSyncer().GetSessionManager()
+			}
+		})
 		if sm == nil {
 			e.retrieved = true
 			return nil, nil
@@ -3123,6 +3166,14 @@ func (e *tidbTrxTableRetriever) retrieve(ctx context.Context, sctx sessionctx.Co
 		loginUser := sctx.GetSessionVars().User
 		hasProcessPriv := hasPriv(sctx, mysql.ProcessPriv)
 		infoList := sm.ShowTxnList()
+		// Internal SQL requests have no authenticated user, including on remote
+		// TiDB coprocessors. Only these requests need internal write transactions
+		// for database read-only draining; preserve client-visible TIDB_TRX rows.
+		if loginUser == nil {
+			if provider, ok := sm.(interface{ ShowInternalTxnList() []*txninfo.TxnInfo }); ok {
+				infoList = append(infoList, provider.ShowInternalTxnList()...)
+			}
+		}
 		e.txnInfo = make([]*txninfo.TxnInfo, 0, len(infoList))
 		for _, info := range infoList {
 			// If you have the PROCESS privilege, you can see all running transactions.
@@ -4118,10 +4169,14 @@ func (e *memtableRetriever) setDataFromIndexUsage(ctx context.Context, sctx sess
 		idxs := ex.ListIndexes(tbl)
 		for _, idx := range idxs {
 			row := make([]types.Datum, 0, 14)
-			usage := dom.StatsHandle().GetIndexUsage(tbl.ID, idx.ID)
+			usage := dom.StatsHandle().Usage().GetIndexUsage(tbl.ID, idx.ID)
 			row = append(row, types.NewStringDatum(schema.O))
 			row = append(row, types.NewStringDatum(tbl.Name.O))
-			row = append(row, types.NewStringDatum(idx.Name))
+			indexName := idx.Name
+			if indexName == lowerPrimaryKeyName {
+				indexName = mysql.PrimaryKeyName
+			}
+			row = append(row, types.NewStringDatum(indexName))
 			row = append(row, types.NewIntDatum(int64(usage.QueryTotal)))
 			row = append(row, types.NewIntDatum(int64(usage.KvReqTotal)))
 			row = append(row, types.NewIntDatum(int64(usage.RowAccessTotal)))
@@ -4232,6 +4287,39 @@ func (e *memtableRetriever) setDataForKeyspaceMeta(sctx sessionctx.Context) (err
 	}
 	row[2] = types.NewJSONDatum(bj)
 	e.rows = [][]types.Datum{row}
+	return
+}
+
+func (e *memtableRetriever) setDataFromSchemataExtensions(ctx sessionctx.Context) (err error) {
+	const readOnly = "READ ONLY=1"
+	checker := privilege.GetPrivilegeManager(ctx)
+	ex, ok := e.extractor.(*plannercore.InfoSchemaSchemataExtractor)
+	if !ok {
+		return errors.Errorf("wrong extractor type: %T, expected InfoSchemaSchemataExtractor", e.extractor)
+	}
+	if ex.SkipRequest {
+		return nil
+	}
+	schemas := ex.ListSchemas(e.is)
+	rows := make([][]types.Datum, 0, len(schemas))
+
+	for _, schemaName := range schemas {
+		schema, _ := e.is.SchemaByName(schemaName)
+		if checker != nil && !checker.RequestVerification(ctx.GetSessionVars().ActiveRoles, schema.Name.L, "", "", mysql.AllPrivMask) {
+			continue
+		}
+		record := types.MakeDatums(
+			infoschema.CatalogVal, // CATALOG_NAME
+			schema.Name.O,         // SCHEMA_NAME
+		)
+		if schema.ReadOnly {
+			record = append(record, types.NewStringDatum(readOnly))
+		} else {
+			record = append(record, types.NewStringDatum(""))
+		}
+		rows = append(rows, record)
+	}
+	e.rows = rows
 	return
 }
 
@@ -4366,6 +4454,7 @@ func (e *memtableRetriever) setDataFromTiDBMViews(ctx context.Context, sctx sess
 			tbl.MaterializedView.RefreshNext,      // REFRESH_NEXT
 		)
 		rows = append(rows, record)
+		e.recordMemoryConsume(record)
 	}
 	e.rows = rows
 	return nil
@@ -4568,6 +4657,7 @@ func (e *memtableRetriever) setDataFromTiDBMLogs(ctx context.Context, sctx sessi
 			purgeNext,                      // PURGE_NEXT
 		)
 		rows = append(rows, record)
+		e.recordMemoryConsume(record)
 	}
 	e.rows = rows
 	return nil
@@ -4762,6 +4852,7 @@ func (e *memtableRetriever) setDataFromTiDBTableMViewDependencies(ctx context.Co
 				dep.name,              // MVIEW_NAME
 			)
 			rows = append(rows, record)
+			e.recordMemoryConsume(record)
 		}
 	}
 	e.rows = rows

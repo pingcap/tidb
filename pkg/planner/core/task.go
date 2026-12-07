@@ -1527,6 +1527,9 @@ func attach2Task4PhysicalProjection(pp base.PhysicalPlan, tasks ...base.Task) ba
 					cop.FinishIndexPlan()
 				}
 			}
+			if cop.SkipScan {
+				setSkipScanRows(p, cop.Plan().StatsCount())
+			}
 			copTask := attachPlan2Task(p, cop)
 			return copTask
 		}
@@ -1538,6 +1541,9 @@ func attach2Task4PhysicalProjection(pp base.PhysicalPlan, tasks ...base.Task) ba
 		}
 	}
 	t = t.ConvertToRootTask(p.SCtx())
+	if p.RequiresSkipScan() {
+		setSkipScanRows(p, t.Plan().StatsCount())
+	}
 	t = attachPlan2Task(p, t)
 	return t
 }
@@ -1611,7 +1617,53 @@ func attach2Task4PhysicalSelection(pp base.PhysicalPlan, tasks ...base.Task) bas
 		}
 	}
 	t := tasks[0].ConvertToRootTask(sel.SCtx())
+	conds := removeMVIndexCoveredConds(sel.Conditions, t)
+	if len(conds) == 0 {
+		return t
+	}
+	if len(conds) < len(sel.Conditions) {
+		// Build a new Selection rather than modifying sel, which may also be attached to other child tasks.
+		sel = physicalop.PhysicalSelection{
+			Conditions:     conds,
+			FromDataSource: sel.FromDataSource,
+		}.Init(sel.SCtx(), sel.StatsInfo(), sel.QueryBlockOffset())
+	}
 	return attachPlan2Task(sel, t)
+}
+
+// removeMVIndexCoveredConds removes from conds the conditions that the IndexMergeReader under t already enforces
+// exactly through MVIndex ranges. These are conditions that can't be pushed down to TiKV, such as
+// `JSON_OVERLAPS(j->'$.a', '[1, 2]')`, so they stay in a Selection above the DataSource even when the MVIndex
+// consumes them. Conditions are only removed when the reader is reached through Projections and Selections, which
+// don't add rows. A UnionScan, for example, adds uncommitted rows that didn't come through the index.
+func removeMVIndexCoveredConds(conds []expression.Expression, t base.Task) []expression.Expression {
+	rt, ok := t.(*physicalop.RootTask)
+	if !ok || len(rt.IdxMergeMVCoveredConds) == 0 {
+		return conds
+	}
+	p := rt.GetPlan()
+	for {
+		if _, isReader := p.(*physicalop.PhysicalIndexMergeReader); isReader {
+			break
+		}
+		switch p.(type) {
+		case *physicalop.PhysicalProjection, *physicalop.PhysicalSelection:
+			p = p.Children()[0]
+			continue
+		}
+		return conds
+	}
+	covered := make(map[string]struct{}, len(rt.IdxMergeMVCoveredConds))
+	for _, c := range rt.IdxMergeMVCoveredConds {
+		covered[string(c.HashCode())] = struct{}{}
+	}
+	remaining := make([]expression.Expression, 0, len(conds))
+	for _, c := range conds {
+		if _, ok := covered[string(c.HashCode())]; !ok {
+			remaining = append(remaining, c)
+		}
+	}
+	return remaining
 }
 
 func inheritStatsFromBottomElemForIndexJoinInner(p base.PhysicalPlan, indexJoinInfo *physicalop.IndexJoinInfo, stats *property.StatsInfo) {
@@ -1662,6 +1714,7 @@ func attach2Task4PhysicalStreamAgg(pp base.PhysicalPlan, tasks ...base.Task) bas
 	p := pp.(*physicalop.PhysicalStreamAgg)
 	t := tasks[0].Copy()
 	if cop, ok := t.(*physicalop.CopTask); ok {
+		skip := cop.SkipScan
 		// We should not push agg down across
 		//  1. double read, since the data of second read is ordered by handle instead of index. The `extraHandleCol` is added
 		//     if the double read needs to keep order. So we just use it to decided
@@ -1669,6 +1722,9 @@ func attach2Task4PhysicalStreamAgg(pp base.PhysicalPlan, tasks ...base.Task) bas
 		//  2. the case that there's filters should be calculated on TiDB side.
 		//  3. the case of index merge
 		if (cop.IndexPlan != nil && cop.TablePlan != nil && cop.KeepOrder) || len(cop.RootTaskConds) > 0 || len(cop.IdxMergePartPlans) > 0 {
+			if skip {
+				return base.InvalidTask
+			}
 			t = cop.ConvertToRootTask(p.SCtx())
 			attachPlan2Task(p, t)
 		} else {
@@ -1678,7 +1734,13 @@ func attach2Task4PhysicalStreamAgg(pp base.PhysicalPlan, tasks ...base.Task) bas
 				return base.InvalidTask
 			}
 			partialAgg, finalAgg := p.NewPartialAggregate(storeType, false)
+			if skip && partialAgg == nil {
+				return base.InvalidTask
+			}
 			if partialAgg != nil {
+				if skip && partialAgg.StatsCount() > cop.Plan().StatsCount() {
+					setSkipScanRows(partialAgg, cop.Plan().StatsCount())
+				}
 				if cop.TablePlan != nil {
 					cop.FinishIndexPlan()
 					// the partialAgg attachment didn't follow the attachPlan2Task function, so here we actively call
@@ -1714,6 +1776,23 @@ func attach2Task4PhysicalStreamAgg(pp base.PhysicalPlan, tasks ...base.Task) bas
 		attachPlan2Task(p, t)
 	}
 	return t
+}
+
+// setSkipScanRows updates the row estimate and caps existing NDVs at the new row count.
+// DataSource and partial aggregation can both emit more rows than estimated when
+// the same grouping prefix appears in multiple Regions.
+func setSkipScanRows(plan base.PhysicalPlan, rows float64) {
+	stats := *plan.StatsInfo()
+	stats.RowCount = rows
+	stats.ColNDVs = make(map[int64]float64, len(stats.ColNDVs))
+	for id, ndv := range plan.StatsInfo().ColNDVs {
+		stats.ColNDVs[id] = min(ndv, rows)
+	}
+	stats.GroupNDVs = append([]property.GroupNDV(nil), stats.GroupNDVs...)
+	for i := range stats.GroupNDVs {
+		stats.GroupNDVs[i].NDV = min(stats.GroupNDVs[i].NDV, rows)
+	}
+	plan.SetStats(&stats)
 }
 
 func attach2TaskForMpp1Phase(p *physicalop.PhysicalHashAgg, mpp *physicalop.MppTask) base.Task {

@@ -56,6 +56,7 @@ import (
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
+	"github.com/pingcap/tidb/pkg/lightning/common"
 	litconfig "github.com/pingcap/tidb/pkg/lightning/config"
 	lightningmetric "github.com/pingcap/tidb/pkg/lightning/metric"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -88,10 +89,12 @@ import (
 	tidblogutil "github.com/pingcap/tidb/pkg/util/logutil"
 	decoder "github.com/pingcap/tidb/pkg/util/rowDecoder"
 	"github.com/pingcap/tidb/pkg/util/size"
+	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
 	kvutil "github.com/tikv/client-go/v2/util"
+	pderr "github.com/tikv/pd/client/errs"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -303,8 +306,18 @@ func checkIndexColumn(col *model.ColumnInfo, indexColumnLen int, suppressTooLong
 	return nil
 }
 
+// isFullTextStringColumnType reports whether the column has a string type,
+// including binary strings. Legacy FULLTEXT indexes were created without a
+// column-level parser and accepted binary string columns, so their persisted
+// definitions must remain replayable.
 func isFullTextStringColumnType(fieldType *types.FieldType) bool {
-	return fieldType != nil && types.IsNonBinaryStr(fieldType)
+	return types.IsString(fieldType.GetType())
+}
+
+// isFullTextTextColumnType reports whether the column holds non-binary text,
+// which the parsers introduced with column-level definitions rely on.
+func isFullTextTextColumnType(fieldType *types.FieldType) bool {
+	return types.IsNonBinaryStr(fieldType)
 }
 
 func isFullTextExactNativeColumnType(tp byte) bool {
@@ -320,26 +333,31 @@ func isFullTextExactNativeColumnType(tp byte) bool {
 }
 
 func isSupportedFullTextColumnType(fieldType *types.FieldType) bool {
-	return isFullTextStringColumnType(fieldType) ||
-		(fieldType != nil && isFullTextExactNativeColumnType(fieldType.GetType()))
+	return isFullTextStringColumnType(fieldType) || isFullTextExactNativeColumnType(fieldType.GetType())
 }
 
 func checkFullTextParserColumnType(col *model.ColumnInfo, parserType ast.FullTextParserType) error {
-	if col == nil {
-		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index column does not exist")
-	}
 	fieldType := &col.FieldType
 	switch parserType {
 	case ast.FullTextParserTypeExactV1:
-		if isFullTextStringColumnType(fieldType) || isFullTextExactNativeColumnType(fieldType.GetType()) {
+		if isFullTextTextColumnType(fieldType) || isFullTextExactNativeColumnType(fieldType.GetType()) {
 			return nil
 		}
 		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(fmt.Sprintf(
 			"fulltext parser %s does not support column %s of type %s",
 			parserType.SQLName(), col.Name, fieldType.String()))
-	case ast.FullTextParserTypeStandardV1, ast.FullTextParserTypeMultilingualV1,
-		ast.FullTextParserTypeNgramV1, ast.FullTextParserTypePathHierarchyV1:
+	case ast.FullTextParserTypeStandardV1, ast.FullTextParserTypeMultilingualV1:
+		// These parsers predate column-level parser definitions and were also
+		// accepted on binary string columns. Keep that behavior so SHOW CREATE
+		// output of existing tables can be replayed.
 		if isFullTextStringColumnType(fieldType) {
+			return nil
+		}
+		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(fmt.Sprintf(
+			"fulltext parser %s can only be used on a string-like column, but column %s has type %s",
+			parserType.SQLName(), col.Name, fieldType.String()))
+	case ast.FullTextParserTypeNgramV1, ast.FullTextParserTypePathHierarchyV1:
+		if isFullTextTextColumnType(fieldType) {
 			return nil
 		}
 		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(fmt.Sprintf(
@@ -616,21 +634,30 @@ func buildFullTextInfoWithCheck(
 	indexOption *ast.IndexOption,
 	tblInfo *model.TableInfo,
 ) (*ast.FullTextIndexInfo, error) {
-	if indexOption != nil {
-		indexOption.NormalizeLegacyFullTextParserName()
-	}
+	indexOption.NormalizeLegacyFullTextParserName()
 	if len(fullTextIndexPartSpecifications) == 0 {
 		// Accept callers that only provide the generic, column-only projection.
 		fullTextIndexPartSpecifications = make([]*ast.FullTextIndexPartSpecification, 0, len(indexPartSpecifications))
 		for _, part := range indexPartSpecifications {
 			if part.Column == nil {
-				return nil, fmt.Errorf("fulltext index must specify column names")
+				return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index must specify column names")
+			}
+			if part.Length != types.UnspecifiedLength {
+				return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index does not support prefix length")
+			}
+			if part.Desc {
+				return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index does not support DESC order")
 			}
 			fullTextIndexPartSpecifications = append(fullTextIndexPartSpecifications, &ast.FullTextIndexPartSpecification{Column: part.Column})
 		}
 	}
 	if len(fullTextIndexPartSpecifications) == 0 {
-		return nil, fmt.Errorf("fulltext index must specify at least one column")
+		return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index must specify at least one column")
+	}
+	for _, part := range fullTextIndexPartSpecifications {
+		if part == nil || part.Column == nil {
+			return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index must specify column names")
+		}
 	}
 
 	hasColumnParserSpecs := false
@@ -641,15 +668,18 @@ func buildFullTextInfoWithCheck(
 		}
 	}
 	if hasColumnParserSpecs && indexOption != nil && indexOption.FullTextParser != nil {
-		return nil, fmt.Errorf("fulltext index cannot mix index-level and column-level parser definitions")
+		return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index cannot mix index-level and column-level parser definitions")
 	}
 
 	sharedParser := &ast.FullTextParserSpec{ParserType: ast.FullTextParserTypeStandardV1}
 	if indexOption != nil && indexOption.FullTextParser != nil {
 		sharedParser = indexOption.FullTextParser
 	}
+	var sharedFieldOption ast.FullTextIndexFieldOption
 	if !hasColumnParserSpecs {
-		if _, err := buildFullTextIndexFieldOption(sharedParser); err != nil {
+		var err error
+		sharedFieldOption, err = buildFullTextIndexFieldOption(sharedParser)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -657,12 +687,9 @@ func buildFullTextInfoWithCheck(
 	seenColumns := make(map[string]struct{}, len(fullTextIndexPartSpecifications))
 	indexFields := make([]ast.FullTextIndexFieldInfo, 0, len(fullTextIndexPartSpecifications))
 	for _, part := range fullTextIndexPartSpecifications {
-		if part == nil || part.Column == nil {
-			return nil, fmt.Errorf("fulltext index must specify column names")
-		}
 		columnName := part.Column.Name.L
 		if _, ok := seenColumns[columnName]; ok {
-			return nil, fmt.Errorf("duplicate fulltext index column %s", part.Column.Name.O)
+			return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(fmt.Sprintf("duplicate fulltext index column %s", part.Column.Name.O))
 		}
 		seenColumns[columnName] = struct{}{}
 
@@ -674,25 +701,29 @@ func buildFullTextInfoWithCheck(
 		if !hasColumnParserSpecs {
 			parserSpecs = []*ast.FullTextParserSpec{sharedParser}
 		} else if len(parserSpecs) == 0 {
-			return nil, fmt.Errorf("every fulltext index column must specify at least one parser")
+			return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("every fulltext index column must specify at least one parser")
 		}
 
 		seenParsers := make(map[ast.FullTextParserType]struct{}, len(parserSpecs))
 		for _, parserSpec := range parserSpecs {
 			if parserSpec == nil || parserSpec.ParserType == ast.FullTextParserTypeInvalid {
-				return nil, fmt.Errorf("fulltext index must specify a valid parser")
+				return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index must specify a valid parser")
 			}
 			if err := checkFullTextParserColumnType(colInfo, parserSpec.ParserType); err != nil {
 				return nil, err
 			}
 			if _, ok := seenParsers[parserSpec.ParserType]; ok {
-				return nil, fmt.Errorf("duplicate fulltext parser %s for column %s", parserSpec.ParserType.SQLName(), colInfo.Name)
+				return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(fmt.Sprintf("duplicate fulltext parser %s for column %s", parserSpec.ParserType.SQLName(), colInfo.Name))
 			}
 			seenParsers[parserSpec.ParserType] = struct{}{}
 
-			fieldOption, err := buildFullTextIndexFieldOption(parserSpec)
-			if err != nil {
-				return nil, err
+			fieldOption := sharedFieldOption
+			if hasColumnParserSpecs {
+				var err error
+				fieldOption, err = buildFullTextIndexFieldOption(parserSpec)
+				if err != nil {
+					return nil, err
+				}
 			}
 			indexFields = append(indexFields, ast.FullTextIndexFieldInfo{
 				ColumnID:         colInfo.ID,
@@ -716,31 +747,26 @@ func buildFullTextIndexFieldOption(parserSpec *ast.FullTextParserSpec) (ast.Full
 		AnalyzerType: parser,
 		EnableBM25:   true,
 	}
+	if errMsg := parserSpec.ValidateParams(); errMsg != "" {
+		return ast.FullTextIndexFieldOption{}, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(errMsg)
+	}
 	switch parser {
 	case ast.FullTextParserTypeNgramV1:
-		if parserSpec.PathHierarchy != nil {
-			return ast.FullTextIndexFieldOption{}, fmt.Errorf("fulltext parser NGRAM does not support PATH_HIERARCHY parameters")
-		}
 		ngram, err := buildFullTextNgramOption(parserSpec.Ngram)
 		if err != nil {
 			return ast.FullTextIndexFieldOption{}, err
 		}
 		fieldOption.Ngram = ngram
 	case ast.FullTextParserTypePathHierarchyV1:
-		if parserSpec.Ngram != nil {
-			return ast.FullTextIndexFieldOption{}, fmt.Errorf("fulltext parser PATH_HIERARCHY does not support NGRAM parameters")
-		}
 		pathHierarchy, err := buildFullTextPathHierarchyOption(parserSpec.PathHierarchy)
 		if err != nil {
 			return ast.FullTextIndexFieldOption{}, err
 		}
 		fieldOption.PathHierarchy = pathHierarchy
 	case ast.FullTextParserTypeStandardV1, ast.FullTextParserTypeMultilingualV1, ast.FullTextParserTypeExactV1:
-		if parserSpec.Ngram != nil || parserSpec.PathHierarchy != nil {
-			return ast.FullTextIndexFieldOption{}, fmt.Errorf("fulltext parser %s does not support parameters", parser.SQLName())
-		}
+		// These parsers accept no parameters; ValidateParams rejected any above.
 	default:
-		return ast.FullTextIndexFieldOption{}, fmt.Errorf("fulltext index must specify a valid parser")
+		return ast.FullTextIndexFieldOption{}, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index must specify a valid parser")
 	}
 	return fieldOption, nil
 }
@@ -764,7 +790,7 @@ func buildFullTextNgramOption(params *ast.FullTextNgramParserParams) (*ast.FullT
 	if params.Granularity != nil {
 		granularity, ok := ast.GetFullTextNgramGranularityBySQLName(*params.Granularity)
 		if !ok {
-			return nil, fmt.Errorf("GRANULARITY must be 'word' or 'char'")
+			return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("GRANULARITY must be 'word' or 'char'")
 		}
 		option.Granularity = granularity
 	}
@@ -783,20 +809,20 @@ func buildFullTextPathHierarchyOption(params *ast.FullTextPathHierarchyParserPar
 		delimiter = *params.Delimiter
 	}
 	if delimiter == "" {
-		return nil, fmt.Errorf("DELIMITER must not be empty")
+		return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("DELIMITER must not be empty")
 	}
 	return &ast.FullTextPathHierarchyOption{Delimiter: delimiter}, nil
 }
 
 func validateFullTextNgramOption(option *ast.FullTextNgramOption) error {
 	if option.MinGram < 2 {
-		return fmt.Errorf("MIN_GRAM must be greater than or equal to 2")
+		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("MIN_GRAM must be greater than or equal to 2")
 	}
 	if option.MaxGram < option.MinGram {
-		return fmt.Errorf("MAX_GRAM must be greater than or equal to MIN_GRAM")
+		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("MAX_GRAM must be greater than or equal to MIN_GRAM")
 	}
 	if option.MaxGram > maxFullTextNgramGram {
-		return fmt.Errorf("MAX_GRAM must be less than or equal to %d", maxFullTextNgramGram)
+		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(fmt.Sprintf("MAX_GRAM must be less than or equal to %d", maxFullTextNgramGram))
 	}
 	return nil
 }
@@ -848,6 +874,9 @@ func DropIndexColumnFlag(tblInfo *model.TableInfo, indexInfo *model.IndexInfo) {
 
 // ValidateRenameIndex checks if index name is ok to be renamed.
 func ValidateRenameIndex(from, to ast.CIStr, tbl *model.TableInfo) (ignore bool, err error) {
+	if err := checkMaterializedViewGroupKeyIndexConstraints(tbl, from, "RENAME INDEX"); err != nil {
+		return false, errors.Trace(err)
+	}
 	if fromIdx := tbl.FindIndexByName(from.L); fromIdx == nil {
 		return false, errors.Trace(infoschema.ErrKeyNotExists.GenWithStackByArgs(from.O, tbl.Name))
 	}
@@ -891,6 +920,11 @@ func onRenameIndex(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 }
 
 func validateAlterIndexVisibility(ctx sessionctx.Context, indexName ast.CIStr, invisible bool, tbl *model.TableInfo) (bool, error) {
+	if invisible {
+		if err := checkMaterializedViewGroupKeyIndexConstraints(tbl, indexName, "ALTER INDEX INVISIBLE"); err != nil {
+			return false, errors.Trace(err)
+		}
+	}
 	var idx *model.IndexInfo
 	if idx = tbl.FindIndexByName(indexName.L); idx == nil || idx.State != model.StatePublic {
 		return false, errors.Trace(infoschema.ErrKeyNotExists.GenWithStackByArgs(indexName.O, tbl.Name))
@@ -1429,6 +1463,9 @@ SwitchIndexState:
 	case model.StateNone:
 		// none -> delete only
 		err = initForReorgIndexes(w, job, allIndexInfos)
+		if err == nil && job.ReorgMeta.ReorgTp == model.ReorgTypeTxnMerge {
+			err = checkPartialIndexOnTxnMerge(tblInfo, allIndexInfos)
+		}
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return ver, err
@@ -1584,9 +1621,36 @@ SwitchIndexState:
 	return ver, errors.Trace(err)
 }
 
+func checkPartialIndexOnTxnMerge(tblInfo *model.TableInfo, idxInfos []*model.IndexInfo) error {
+	for _, idxInfo := range idxInfos {
+		if !idxInfo.HasCondition() {
+			continue
+		}
+		for _, col := range idxInfo.AffectColumn {
+			if tblInfo.Columns[col.Offset].GetType() != mysql.TypeTimestamp {
+				continue
+			}
+			condition, err := generatedexpr.ParseExpression(idxInfo.ConditionExprString)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			if _, ok := condition.(*ast.IsNullExpr); !ok {
+				// TIMESTAMP comparisons can disagree between backfill and DML sessions
+				// in different time zones. NULL predicates are independent of time zones.
+				return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+					"TIMESTAMP comparisons with transactional backfill are not supported")
+			}
+		}
+	}
+	return nil
+}
+
 func initForReorgIndexes(w *worker, job *model.Job, idxInfos []*model.IndexInfo) error {
 	if len(idxInfos) == 0 {
 		return nil
+	}
+	if job.ReorgMeta.IsDistReorg && !job.ReorgMeta.IsFastReorg {
+		return dbterror.ErrUnsupportedDistTask
 	}
 	loadCloudStorageURI(w, job)
 	// On a NextGen cluster, global sort is the product design for add index /
@@ -1612,10 +1676,12 @@ func initForReorgIndexes(w *worker, job *model.Job, idxInfos []*model.IndexInfo)
 	if err != nil {
 		return err
 	}
-	// Partial Index is not supported without fast reorg.
-	for _, indexInfo := range idxInfos {
-		if (reorgTp == model.ReorgTypeTxn || reorgTp == model.ReorgTypeTxnMerge) && indexInfo.HasCondition() {
-			return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs("add partial index without fast reorg is not supported")
+	standaloneTxnMerge := kv.StandAloneTiDB && job.Type == model.ActionAddIndex && reorgTp == model.ReorgTypeTxnMerge
+	if reorgTp != model.ReorgTypeIngest && !standaloneTxnMerge {
+		for _, indexInfo := range idxInfos {
+			if indexInfo.HasCondition() {
+				return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs("add partial index without fast reorg is not supported")
+			}
 		}
 	}
 	if reorgTp.NeedMergeProcess() {
@@ -1828,7 +1894,7 @@ func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbN
 				w.sessPool.Put(sessCtx)
 				close(doneCh)
 			}()
-			dbTable := fmt.Sprintf("`%s`.`%s`", dbName, tblName)
+			dbTable := sqlescape.MustEscapeSQL("%n.%n", dbName, tblName)
 
 			exec, ok := sessCtx.(sqlexec.RestrictedSQLExecutor)
 			if !ok {
@@ -2256,7 +2322,13 @@ func isRetryableError(err error, retryUnknown bool) bool {
 			return true
 		}
 	}
+	if common.IsRetryableError(err) {
+		return true
+	}
 	originErr := errors.Cause(err)
+	if pderr.ErrClientCreateTSOStream.Equal(originErr) || pderr.ErrClientTSOStreamClosed.Equal(originErr) {
+		return true
+	}
 	if tErr, ok := originErr.(*terror.Error); ok {
 		sqlErr := terror.ToSQLError(tErr)
 		_, ok := dbterror.ReorgRetryableErrCodes[sqlErr.Code]
@@ -2533,6 +2605,14 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 	indexInfos := make([]*model.IndexInfo, 0, len(args.IndexArgs))
 	for _, idxArg := range args.IndexArgs {
 		indexInfo := tblInfo.FindIndexByName(idxArg.IndexName.L)
+		// Reject before the first transition; later drop states cannot be safely
+		// cancelled. Rollback of an add-index job must still be able to remove it.
+		if !job.IsRollingback() && (indexInfo == nil || indexInfo.State == model.StatePublic) {
+			if err := checkMaterializedViewGroupKeyIndexConstraints(tblInfo, idxArg.IndexName, "DROP INDEX"); err != nil {
+				job.State = model.JobStateCancelled
+				return nil, nil, false, errors.Trace(err)
+			}
+		}
 		if indexInfo == nil {
 			job.State = model.JobStateCancelled
 			return nil, nil, idxArg.IfExist, dbterror.ErrCantDropFieldOrKey.GenWithStack("index %s doesn't exist", idxArg.IndexName)
@@ -2728,7 +2808,7 @@ type indexRecord struct {
 	key    []byte        // It's used to lock a record. Record it to reduce the encoding time.
 	vals   []types.Datum // It's the index values.
 	rsData []types.Datum // It's the restored data for handle.
-	skip   bool          // skip indicates that the index key is already exists, we should not add it.
+	skip   bool          // skip indicates the row fails the predicate or the index entry already exists.
 }
 
 type baseIndexWorker struct {
@@ -2910,19 +2990,28 @@ func (w *baseIndexWorker) fetchRowColVals(txn kv.Transaction, taskRange reorgBac
 			}
 
 			for _, index := range w.indexes {
-				if index.Meta().HasCondition() {
-					return false, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs("add partial index without fast reorg")
-				}
+				idxInfo := index.Meta()
 				actualHandle := handle
 				// For global indexes V1+ on partitioned tables, we need to wrap the handle
 				// with the partition ID to create a PartitionHandle.
 				// This is critical for non-clustered tables after EXCHANGE PARTITION,
 				// where duplicate _tidb_rowid values exist across partitions.
 				// Legacy indexes (version 0) don't use PartitionHandle in the key.
-				if index.Meta().Global && index.Meta().GlobalIndexVersion >= model.GlobalIndexVersionV1 {
+				if idxInfo.Global && idxInfo.GlobalIndexVersion >= model.GlobalIndexVersionV1 {
 					actualHandle = kv.NewPartitionHandle(taskRange.physicalTable.GetPhysicalID(), handle)
 				}
-				idxRecord, err1 := w.getIndexRecord(index.Meta(), actualHandle, recordKey)
+				if idxInfo.HasCondition() {
+					matches, err := index.MeetPartialConditionWithChunk(w.rowDecoder.CurrentRowWithDefaultVal())
+					if err != nil {
+						return false, err
+					}
+					if !matches {
+						// Keep one record per index so positional lookup and scan progress include skipped rows.
+						w.idxRecords = append(w.idxRecords, &indexRecord{handle: actualHandle, skip: true})
+						continue
+					}
+				}
+				idxRecord, err1 := w.getIndexRecord(idxInfo, actualHandle, recordKey)
 				if err1 != nil {
 					return false, errors.Trace(err1)
 				}
@@ -2990,13 +3079,7 @@ func (w *addIndexTxnWorker) batchCheckUniqueKey(txn kv.Transaction, idxRecords [
 	cnt := 0
 	for i, record := range idxRecords {
 		idx := w.indexes[i%len(w.indexes)]
-		if !idx.Meta().Unique {
-			// non-unique key need not to check, use `nil` as a placeholder to keep
-			// `idxRecords[i]` belonging to `indexes[i%len(indexes)]`.
-			w.batchCheckKeys = append(w.batchCheckKeys, nil)
-			w.batchCheckValues = append(w.batchCheckValues, nil)
-			w.distinctCheckFlags = append(w.distinctCheckFlags, false)
-			w.recordIdx = append(w.recordIdx, 0)
+		if record.skip || !idx.Meta().Unique {
 			continue
 		}
 		// skip by default.
@@ -3038,14 +3121,13 @@ func (w *addIndexTxnWorker) batchCheckUniqueKey(txn kv.Transaction, idxRecords [
 	// 2. unique-key/primary-key is duplicate and the handle is not equal, return duplicate error.
 	// 3. non-unique-key is duplicate, skip it.
 	for i, key := range w.batchCheckKeys {
-		if len(key) == 0 {
-			continue
-		}
-		idx := w.indexes[i%len(w.indexes)]
+		recordIdx := w.recordIdx[i]
+		record := idxRecords[recordIdx]
 		val, found := batchVals[string(key)]
 		if found {
 			if w.distinctCheckFlags[i] {
-				if err := w.checkHandleExists(idx.Meta(), key, val, idxRecords[w.recordIdx[i]].handle); err != nil {
+				idx := w.indexes[recordIdx%len(w.indexes)]
+				if err := w.checkHandleExists(idx.Meta(), key, val, record.handle); err != nil {
 					return errors.Trace(err)
 				}
 			}
@@ -3054,7 +3136,7 @@ func (w *addIndexTxnWorker) batchCheckUniqueKey(txn kv.Transaction, idxRecords [
 			// so we need to backfill the not found key into `batchVals` map.
 			batchVals[string(key)] = w.batchCheckValues[i]
 		}
-		idxRecords[w.recordIdx[i]].skip = found && idxRecords[w.recordIdx[i]].skip
+		record.skip = found && record.skip
 	}
 	return nil
 }
@@ -3254,8 +3336,6 @@ func (w *addIndexTxnWorker) BackfillData(_ context.Context, handleRange reorgBac
 
 		for i, idxRecord := range idxRecords {
 			taskCtx.scanCount++
-			// The index is already exists, we skip it, no needs to backfill it.
-			// The following update, delete, insert on these rows, TiDB can handle it correctly.
 			if idxRecord.skip {
 				continue
 			}
@@ -4253,6 +4333,9 @@ func (w *cleanUpIndexWorker) BackfillData(_ context.Context, handleRange reorgBa
 		recordValues := make([][][]types.Datum, len(idxRecords))
 		recordKeys := make([][]kv.Key, len(idxRecords))
 		for i, idxRecord := range idxRecords {
+			if idxRecord.skip {
+				continue
+			}
 			index := w.indexes[i%n]
 			iter := index.GenIndexKVIter(ec, loc, idxRecord.vals, idxRecord.handle, idxRecord.rsData)
 			for iter.Valid() {
@@ -4277,6 +4360,9 @@ func (w *cleanUpIndexWorker) BackfillData(_ context.Context, handleRange reorgBa
 
 		for i, idxRecord := range idxRecords {
 			taskCtx.scanCount++
+			if idxRecord.skip {
+				continue
+			}
 			// Count records with empty arrays as processed even though they have no index keys to delete.
 			cleaned := len(recordKeys[i]) == 0
 			for j, key := range recordKeys[i] {

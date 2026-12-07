@@ -163,7 +163,6 @@ func enumeratePhysicalPlans4TaskHelper(
 	initState := &enumerateState{}
 	_, baseLP, childLen, iteration, iterObj := prepareIterationDownElems(super)
 	childTasks := make([]base.Task, 0, childLen)
-
 	var fd *funcdep.FDSet
 	if addEnforcer && len(physicalPlans) != 0 {
 		switch logicalPlan := baseLP.Self().(type) {
@@ -206,7 +205,10 @@ func enumeratePhysicalPlans4TaskHelper(
 		}
 
 		// Optimize by shuffle executor to running in parallel manner.
-		if _, isMpp := curTask.(*physicalop.MppTask); !isMpp && prop.IsSortItemEmpty() {
+		// A removed nominal sort still requires its child's order, even when its
+		// own parent has no ordering requirement. Do not shuffle that child again.
+		_, isNominalSort := pp.(*physicalop.NominalSort)
+		if _, isMpp := curTask.(*physicalop.MppTask); !isMpp && !isNominalSort && prop.IsSortItemEmpty() {
 			// Currently, we do not regard shuffled plan as a new plan.
 			curTask = optimizeByShuffle(curTask, baseLP.Plan.SCtx())
 		}
@@ -635,7 +637,7 @@ func findBestTask(super base.LogicalPlan, prop *property.PhysicalProperty) (best
 
 	canAddEnforcer := prop.CanAddEnforcer
 
-	if prop.TaskTp != property.RootTaskType && !prop.IsFlashProp() {
+	if prop.TaskTp != property.RootTaskType && !prop.IsFlashProp() && prop.SkipScanInfo == nil {
 		// Currently all plan cannot totally push down to TiKV.
 		// only save the physical to logicalOp under volcano mode.
 		if ge == nil {
@@ -647,10 +649,9 @@ func findBestTask(super base.LogicalPlan, prop *property.PhysicalProperty) (best
 	// prop should be read only because its cached hashcode might be not consistent
 	// when it is changed. So we clone a new one for the temporary changes.
 	newProp := prop.CloneEssentialFields()
-	// here newProp is used as another complete copy for enforcer, fill indexJoinProp manually.
-	// for childProp := prop.CloneEssentialFields(), we do not clone indexJoinProp childProp for by default.
-	// and only call admitIndexJoinProp to inherit the indexJoinProp for special pattern operators.
+	// Enumeration still uses the same request and needs its scan constraints.
 	newProp.IndexJoinProp = prop.IndexJoinProp
+	newProp.SkipScanInfo = prop.SkipScanInfo
 	var plansFitsProp, plansNeedEnforce [][]base.PhysicalPlan
 	var hintWorksWithProp bool
 	// Maybe the plan can satisfy the required property,
@@ -664,7 +665,7 @@ func findBestTask(super base.LogicalPlan, prop *property.PhysicalProperty) (best
 	if err != nil {
 		return nil, err
 	}
-	if !hintWorksWithProp && !newProp.IsSortItemEmpty() && newProp.IndexJoinProp == nil {
+	if !hintWorksWithProp && !newProp.IsSortItemEmpty() && newProp.IndexJoinProp == nil && newProp.SkipScanInfo == nil {
 		// If there is a hint in the plan and the hint cannot satisfy the property,
 		// we enforce this property and try to generate the PhysicalPlan again to
 		// make sure the hint can work.
@@ -764,12 +765,25 @@ func tryToGetDualTask(ds *logicalop.DataSource) (base.Task, error) {
 	return nil, nil
 }
 
+// indexMergePathMatch keeps a partial path's ordering decision and columns together
+// as alternative paths are selected and copied into the IndexMerge candidate.
+type indexMergePathMatch struct {
+	result          property.PhysicalPropMatchResult
+	matchedSortCols []*expression.Column
+}
+
 // candidatePath is used to maintain required info for skyline pruning.
 type candidatePath struct {
-	path              *util.AccessPath
-	accessCondsColMap util.Col2Len // accessCondsColMap maps Column.UniqueID to column length for the columns in AccessConds.
-	indexCondsColMap  util.Col2Len // indexCondsColMap maps Column.UniqueID to column length for the columns in AccessConds and indexFilters.
-	matchPropResult   property.PhysicalPropMatchResult
+	// TODO: This field is temporary for IS NOT NULL partial indexes. Remove it
+	// once partial index planning derives residual filters and reader output columns together.
+	notNullIndexReaderSchema *expression.Schema
+	path                     *util.AccessPath
+	accessCondsColMap        util.Col2Len // accessCondsColMap maps Column.UniqueID to column length for the columns in AccessConds.
+	indexCondsColMap         util.Col2Len // indexCondsColMap maps Column.UniqueID to column length for the columns in AccessConds and indexFilters.
+	matchPropResult          property.PhysicalPropMatchResult
+	// matchedSortCols records the index columns satisfying SortItems for this candidate.
+	// Keep this property-specific mapping off the shared AccessPath.
+	matchedSortCols []*expression.Column
 	// partialOrderMatch records the partial order match result for TopN optimization.
 	// When the matched is true, it means this path can provide partial order using prefix index.
 	partialOrderMatchResult property.PartialOrderMatchResult // Result of matching partial order property
@@ -778,12 +792,15 @@ type candidatePath struct {
 	matchWithAdvisorySortItems bool
 	// partialPathMatchResults stores each partial path's matchProperty result.
 	// Length equals len(path.PartialIndexPaths). Only set for IndexMerge paths.
-	partialPathMatchResults      []property.PhysicalPropMatchResult
+	partialPathMatchResults      []indexMergePathMatch
 	indexJoinCols                int     // how many index columns are used in access conditions in this IndexJoin.
 	countAfterAccess4IndexJoin   float64 // adjusted CountAfterAccess used only by index join candidate comparison.
 	countAfterAccess4IndexJoinOK bool    // whether countAfterAccess4IndexJoin is stable enough for skyline pruning.
 	isFullRange                  bool    // cached result of whether this path covers the full scan range.
 	eqOrInCount                  int     // cached result of equalPredicateCount().
+	// A positive prefix count marks a Skip Scan candidate. The NDV estimates the number of representatives to scan.
+	skipScanPrefixColumnCount int
+	skipScanNDV               float64
 }
 
 func compareBool(l, r bool) int {
@@ -851,6 +868,9 @@ func compareRiskRatio(lhs, rhs *candidatePath) (int, float64) {
 }
 
 func (c *candidatePath) getCountAfterAccess4SkylinePruning() (float64, bool) {
+	if c.skipScanPrefixColumnCount > 0 {
+		return c.skipScanNDV, true
+	}
 	if c.indexJoinCols > 0 {
 		if !c.countAfterAccess4IndexJoinOK {
 			return 0, false
@@ -917,6 +937,12 @@ func compareCandidates(sctx base.PlanContext, statsTbl *statistics.Table, prop *
 		lhsFullMatch := isFullIndexMatch(lhs)
 		rhsFullMatch := isFullIndexMatch(rhs)
 		pseudoResult = comparePseudo(lhsPseudo, rhsPseudo, lhsFullMatch, rhsFullMatch, eqOrInResult, lhs.eqOrInCount, rhs.eqOrInCount)
+		// A broad index lookup must not prune a table path on predicate counts alone.
+		rangeMaxCount := sctx.GetSessionVars().RangeMaxCount
+		if (pseudoResult > 0 && !canPseudoWinnerPrune(lhs, rhs, rangeMaxCount)) ||
+			(pseudoResult < 0 && !canPseudoWinnerPrune(rhs, lhs, rangeMaxCount)) {
+			pseudoResult = 0
+		}
 		// Predicate counts alone cannot justify pruning an index on different columns.
 		// The winner must also strictly dominate the other path's access conditions.
 		if pseudoResult > 0 && comparable1 && accessResult > 0 && totalSum >= 0 {
@@ -1020,6 +1046,30 @@ func hasStatsForEstimation(c *candidatePath, statsTbl *statistics.Table) bool {
 	return found == len(c.accessCondsColMap)
 }
 
+// isBroadIndexLookup returns true if c is a non-covering index that may read so much of the table that a
+// table lookup per row can cost more than scanning the table. That is the case if either:
+//   - its own estimate reads at least cost.SelectionFactor (the default selectivity) of tableRows. The estimate
+//     of an index without statistics is unreliable, but it still scales with the number of ranges. For example,
+//     a single column IN list with 900 values is estimated to read 90% of the table.
+//   - it has more ranges than rangeMaxCount (tidb_opt_range_max_count). Zero disables this check.
+//
+// See https://github.com/pingcap/tidb/issues/72561.
+func isBroadIndexLookup(c *candidatePath, tableRows float64, rangeMaxCount int64) bool {
+	if c.path.IsTablePath() || c.path.IsSingleScan {
+		return false
+	}
+	if rangeMaxCount > 0 && int64(len(c.path.Ranges)) > rangeMaxCount {
+		return true
+	}
+	return c.path.CountAfterAccess > 0 && c.path.CountAfterAccess >= tableRows*cost.SelectionFactor
+}
+
+// canPseudoWinnerPrune returns false if winner is a broad index lookup relative to the table path loser,
+// so that both paths are left for cost comparison.
+func canPseudoWinnerPrune(winner, loser *candidatePath, rangeMaxCount int64) bool {
+	return !loser.path.IsTablePath() || !isBroadIndexLookup(winner, loser.path.CountAfterAccess, rangeMaxCount)
+}
+
 func comparePseudo(lhsPseudo, rhsPseudo, lhsFullMatch, rhsFullMatch bool, eqOrInResult, lhsEqOrInCount, rhsEqOrInCount int) int {
 	// TO-DO: Consider a separate set of rules for global indexes.
 	// If one index has statistics and the other does not, choose the index with statistics if it
@@ -1083,7 +1133,9 @@ func isFullIndexMatch(candidate *candidatePath) bool {
 	return candidate.path.EqOrInCondCount > 0 && len(candidate.indexCondsColMap) >= len(candidate.path.Index.Columns)
 }
 
-func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) property.PhysicalPropMatchResult {
+// matchProperty also returns the index columns satisfying SortItems, in sort-item order.
+// Failed matches and the special vector/int-handle paths return no column mapping.
+func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) (property.PhysicalPropMatchResult, []*expression.Column) {
 	// This function may set the two fields below for the PropMatchedNeedMergeSort case, so we reset them here to
 	// avoid leaving the AccessPath with an inconsistent state when there are multiple calls to matchProperty with
 	// different properties.
@@ -1091,33 +1143,33 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 	path.GroupByColIdxs = nil
 
 	if path.FTSQueryInfo != nil {
-		return property.PropNotMatched
+		return property.PropNotMatched, nil
 	}
 	if ds.Table.Type().IsClusterTable() && !prop.IsSortItemEmpty() {
 		// TableScan with cluster table can't keep order.
-		return property.PropNotMatched
+		return property.PropNotMatched, nil
 	}
 	if prop.VectorProp.VSInfo != nil && path.Index != nil && path.Index.VectorInfo != nil {
 		if ds.TableInfo.Columns[path.Index.Columns[0].Offset].ID != prop.VectorProp.Column.ID {
-			return property.PropNotMatched
+			return property.PropNotMatched, nil
 		}
 
 		if model.IndexableFnNameToDistanceMetric[prop.VectorProp.DistanceFnName.L] != path.Index.VectorInfo.DistanceMetric {
-			return property.PropNotMatched
+			return property.PropNotMatched, nil
 		}
-		return property.PropMatched
+		return property.PropMatched, nil
 	}
 	if path.IsIntHandlePath {
 		pkCol := ds.GetPKIsHandleCol()
 		if len(prop.SortItems) != 1 || pkCol == nil {
-			return property.PropNotMatched
+			return property.PropNotMatched, nil
 		}
 		item := prop.SortItems[0]
 		if !item.Col.EqualColumn(pkCol) ||
 			path.StoreType == kv.TiFlash && item.Desc {
-			return property.PropNotMatched
+			return property.PropNotMatched, nil
 		}
-		return property.PropMatched
+		return property.PropMatched, nil
 	}
 
 	// Match SortItems physical property.
@@ -1125,7 +1177,7 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 	// When the prop is empty or `all` is false, `matchProperty` is better to be `PropNotMatched` because
 	// it needs not to keep order for index scan.
 	if prop.IsSortItemEmpty() || !all {
-		return property.PropNotMatched
+		return property.PropNotMatched, nil
 	}
 
 	// For non-unique secondary indexes on CommonHandle tables, the index physically
@@ -1172,7 +1224,7 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 	}
 
 	if len(idxCols) < len(prop.SortItems) {
-		return property.PropNotMatched
+		return property.PropNotMatched, nil
 	}
 
 	// Basically, if `prop.SortItems` is the prefix of `idxCols`, then the property is matched.
@@ -1192,15 +1244,27 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 	// Moreover, we also need to consider the situation when some columns of `path.IdxCols` are a list of constant
 	// values. For example, for query `SELECT * FROM t WHERE a IN (1,2,3) ORDER BY b, c`, we can use `idx_a_b_c` to
 	// access 3 ranges and use a merge sort to satisfy `ORDER BY b, c`. This corresponds to Case 3 in the code below.
-	matchResult := property.PropMatched
+	matchedCols := make([]*expression.Column, 0, len(prop.SortItems))
 	groupByColIdxs := make([]int, 0)
 	colIdx := 0
+	evalCtx := ds.SCtx().GetExprCtx().GetEvalCtx()
 	for _, sortItem := range prop.SortItems {
 		found := false
 		for ; colIdx < len(idxCols); colIdx++ {
 			// Case 1: this sort item is satisfied by the index column, go to match the next sort item.
-			if idxColLens[colIdx] == types.UnspecifiedLength && sortItem.Col.EqualColumn(idxCols[colIdx]) {
+			// EqualByExprAndID, not EqualColumn: when several expression indexes repeat the same
+			// expression, each one owns a distinct hidden generated column, and the sort item was
+			// substituted with only one of them. Those columns compute the same value, so an index
+			// carrying any of them still delivers the requested order.
+			idxCol := idxCols[colIdx]
+			// INSERT IGNORE can coerce NULL to a zero value in a NOT NULL generated
+			// column, so equal expressions alone do not guarantee equal ordering.
+			if idxColLens[colIdx] == types.UnspecifiedLength &&
+				(sortItem.Col.EqualColumn(idxCol) ||
+					mysql.HasNotNullFlag(sortItem.Col.RetType.GetFlag()) == mysql.HasNotNullFlag(idxCol.RetType.GetFlag()) &&
+						sortItem.Col.EqualByExprAndID(evalCtx, idxCol)) {
 				found = true
+				matchedCols = append(matchedCols, idxCols[colIdx])
 				colIdx++
 				break
 			}
@@ -1242,14 +1306,13 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 			break
 		}
 		if !found {
-			matchResult = property.PropNotMatched
-			break
+			return property.PropNotMatched, nil
 		}
 	}
-	if len(groupByColIdxs) > 0 && matchResult == property.PropMatched {
+	if len(groupByColIdxs) > 0 {
 		groups, err := GroupRangesByCols(path.Ranges, groupByColIdxs)
 		if err != nil {
-			return property.PropNotMatched
+			return property.PropNotMatched, nil
 		}
 		// Multiple ranges can be put into one cop task. But when we group them, they are forced to be split into
 		// multiple cop tasks. This can cause large overhead besides the merge sort operation itself.
@@ -1257,15 +1320,15 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 		// overhead becomes too large unexpectedly.
 		const maxGroupCount = 2048
 		if len(groups) > maxGroupCount {
-			return property.PropNotMatched
+			return property.PropNotMatched, nil
 		}
 		if len(groups) > 0 {
 			path.GroupedRanges = groups
 			path.GroupByColIdxs = groupByColIdxs
-			return property.PropMatchedNeedMergeSort
+			return property.PropMatchedNeedMergeSort, matchedCols
 		}
 	}
-	return matchResult
+	return property.PropMatched, matchedCols
 }
 
 // matchPartialOrderProperty checks if the index can provide partial order for TopN optimization.
@@ -1446,7 +1509,7 @@ func GroupRangesByCols(ranges []*ranger.Range, groupByColIdxs []int) ([][]*range
 //
 // at last, according to determinedIndexPartialPaths to rewrite their real countAfterAccess, this part is move from deriveStats to
 // here.
-func matchPropForIndexMergeAlternatives(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) (*util.AccessPath, []property.PhysicalPropMatchResult, bool, property.PhysicalPropMatchResult) {
+func matchPropForIndexMergeAlternatives(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) (*util.AccessPath, []indexMergePathMatch, bool, property.PhysicalPropMatchResult) {
 	// target:
 	//	1: index merge case, try to match the every alternative partial path to the order property as long as
 	//	possible, and generate that property-matched index merge path out if any.
@@ -1477,24 +1540,24 @@ func matchPropForIndexMergeAlternatives(ds *logicalop.DataSource, path *util.Acc
 
 	// step1: match the property from all the index partial alternative paths.
 	determinedIndexPartialPaths := make([]*util.AccessPath, 0, len(path.PartialAlternativeIndexPaths))
-	partialPathMatchResults := make([]property.PhysicalPropMatchResult, 0, len(path.PartialAlternativeIndexPaths))
+	partialPathMatchResults := make([]indexMergePathMatch, 0, len(path.PartialAlternativeIndexPaths))
 	usedIndexMap := make(map[int64]struct{}, 1)
 	useMVIndex := false
 	for _, oneORBranch := range path.PartialAlternativeIndexPaths {
 		matchIdxes := make([]int, 0, 1)
 		// altMatchResults[i] stores matchProperty results for each access path
 		// in oneORBranch[i]. Populated during hints or fallback matching.
-		var altMatchResults [][]property.PhysicalPropMatchResult
+		var altMatchResults [][]indexMergePathMatch
 
 		if useAdvisorySortItems {
 			// First pass: prefer alternatives that satisfy SortItemsHints.
-			altMatchResults = make([][]property.PhysicalPropMatchResult, len(oneORBranch))
+			altMatchResults = make([][]indexMergePathMatch, len(oneORBranch))
 			for i, oneAlternative := range oneORBranch {
 				match := true
-				results := make([]property.PhysicalPropMatchResult, 0, len(oneAlternative))
+				results := make([]indexMergePathMatch, 0, len(oneAlternative))
 				for _, oneAccessPath := range oneAlternative {
-					result := matchProperty(ds, oneAccessPath, hintsProp)
-					results = append(results, result)
+					result, cols := matchProperty(ds, oneAccessPath, hintsProp)
+					results = append(results, indexMergePathMatch{result: result, matchedSortCols: cols})
 					if !result.Matched() {
 						match = false
 					}
@@ -1508,17 +1571,18 @@ func matchPropForIndexMergeAlternatives(ds *logicalop.DataSource, path *util.Acc
 
 		// If no matches found with hints, fall back to default matching logic.
 		if len(matchIdxes) == 0 {
-			altMatchResults = make([][]property.PhysicalPropMatchResult, len(oneORBranch))
+			altMatchResults = make([][]indexMergePathMatch, len(oneORBranch))
 			for i, oneAlternative := range oneORBranch {
 				// if there is some sort items and this path doesn't match this prop, continue.
 				match := true
-				results := make([]property.PhysicalPropMatchResult, 0, len(oneAlternative))
+				results := make([]indexMergePathMatch, 0, len(oneAlternative))
 				for _, oneAccessPath := range oneAlternative {
 					var result property.PhysicalPropMatchResult
+					var cols []*expression.Column
 					if !noSortItem {
-						result = matchProperty(ds, oneAccessPath, prop)
+						result, cols = matchProperty(ds, oneAccessPath, prop)
 					}
-					results = append(results, result)
+					results = append(results, indexMergePathMatch{result: result, matchedSortCols: cols})
 					if !noSortItem && !result.Matched() {
 						match = false
 					}
@@ -1692,7 +1756,7 @@ func expressionContainsHash(exprs []expression.Expression, hash []byte) bool {
 	return false
 }
 
-func isMatchPropForIndexMerge(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) ([]property.PhysicalPropMatchResult, property.PhysicalPropMatchResult) {
+func isMatchPropForIndexMerge(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) ([]indexMergePathMatch, property.PhysicalPropMatchResult) {
 	// Execution part doesn't support the merge operation for intersection case yet.
 	if path.IndexMergeIsIntersection {
 		return nil, property.PropNotMatched
@@ -1701,10 +1765,10 @@ func isMatchPropForIndexMerge(ds *logicalop.DataSource, path *util.AccessPath, p
 	if !allSame {
 		return nil, property.PropNotMatched
 	}
-	results := make([]property.PhysicalPropMatchResult, 0, len(path.PartialIndexPaths))
+	results := make([]indexMergePathMatch, 0, len(path.PartialIndexPaths))
 	for _, partialPath := range path.PartialIndexPaths {
-		result := matchProperty(ds, partialPath, prop)
-		results = append(results, result)
+		result, cols := matchProperty(ds, partialPath, prop)
+		results = append(results, indexMergePathMatch{result: result, matchedSortCols: cols})
 		if !result.Matched() {
 			return nil, property.PropNotMatched
 		}
@@ -1714,16 +1778,23 @@ func isMatchPropForIndexMerge(ds *logicalop.DataSource, path *util.AccessPath, p
 
 func getTableCandidate(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) *candidatePath {
 	candidate := &candidatePath{path: path}
-	candidate.matchPropResult = matchProperty(ds, path, prop)
+	candidate.matchPropResult, _ = matchProperty(ds, path, prop)
 	candidate.accessCondsColMap = util.ExtractCol2Len(ds.SCtx().GetExprCtx().GetEvalCtx(), path.AccessConds, nil, nil)
 	candidate.isFullRange = path.IsFullScanRange(ds.TableInfo)
 	candidate.eqOrInCount = candidate.equalPredicateCount()
 	return candidate
 }
 
-func getIndexCandidate(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) *candidatePath {
-	candidate := &candidatePath{path: path}
-	candidate.matchPropResult = matchProperty(ds, path, prop)
+func getIndexCandidate(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty, readerSchema *expression.Schema) *candidatePath {
+	if readerSchema != nil {
+		// IndexJoin and IndexMerge keep the shared path and its residual filter.
+		covered := *path
+		covered.IsSingleScan = true
+		covered.TableFilters = nil
+		path = &covered
+	}
+	candidate := &candidatePath{path: path, notNullIndexReaderSchema: readerSchema}
+	candidate.matchPropResult, candidate.matchedSortCols = matchProperty(ds, path, prop)
 	// Because the skyline pruning already prune the indexes that cannot provide partial order
 	// when prop has PartialOrderInfo physical property,
 	// So here we just need to record the partial order match result(prefixCol, prefixLen).
@@ -1782,6 +1853,7 @@ func buildPrunedRangeAccessPath(ds *logicalop.DataSource, originalPath *util.Acc
 		IsUkShardIndexPath:    originalPath.IsUkShardIndexPath,
 		IndexLookUpPushDownBy: originalPath.IndexLookUpPushDownBy,
 		NoncacheableReason:    originalPath.NoncacheableReason,
+		NotNullPredicate:      originalPath.NotNullPredicate,
 	}
 	prunedPath.ConstCols = make([]bool, len(originalPath.IdxCols))
 	if res.ColumnValues != nil {
@@ -1850,8 +1922,8 @@ const prunedRangeMaxRowsPerSavedSeek = 100
 // conversion and cost comparison as every other candidate.
 // Eligibility: need a strong equality prefix (EqCondCount > 1) or at least 2 IN-list columns.
 func appendPrunedRangeCandidates(ds *logicalop.DataSource, prop *property.PhysicalProperty, candidates []*candidatePath) []*candidatePath {
-	// Pruned candidates are index scans, which TiFlash and TableSample don't support.
-	if ds.PreferStoreType&h.PreferTiFlash != 0 || ds.SampleInfo != nil {
+	// Range pruning applies to ordinary index scans.
+	if prop.SkipScanInfo != nil || ds.PreferStoreType&h.PreferTiFlash != 0 || ds.SampleInfo != nil {
 		return candidates
 	}
 	for _, candidate := range candidates[:len(candidates):len(candidates)] {
@@ -1896,7 +1968,11 @@ func appendPrunedRangeCandidates(ds *logicalop.DataSource, prop *property.Physic
 			if prunedPath.MaxCountAfterAccess > savedSeeks*prunedRangeMaxRowsPerSavedSeek {
 				continue
 			}
-			prunedCandidate := getIndexCandidate(ds, prunedPath, prop)
+			if candidate.notNullIndexReaderSchema != nil {
+				// The shorter range has a new set of residual filters.
+				prunedPath.IsSingleScan = false
+			}
+			prunedCandidate := getIndexCandidate(ds, prunedPath, prop, ds.NotNullIndexSchema(prunedPath))
 			// Skyline pruning guarantees the original path matches a required partial order,
 			// but derived candidates skip skyline pruning, and dropping range columns can break
 			// that match.
@@ -1999,6 +2075,21 @@ func getIndexMergeCandidate(ds *logicalop.DataSource, path *util.AccessPath, pro
 // skylinePruning prunes access paths according to different factors. An access path can be pruned only if
 // there exists a path that is not worse than it at all factors and there is at least one better factor.
 func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) []*candidatePath {
+	skip := prop.SkipScanInfo
+	var skipNDV float64
+	if skip != nil {
+		if prop.IsFlashProp() || ds.IsForUpdateRead || ds.SampleInfo != nil || ds.PreferStoreType&h.PreferTiFlash != 0 ||
+			len(ds.AllConds)+len(ds.PushedDownConds) != 0 {
+			return nil
+		}
+		if _, ok := ds.SCtx().GetSessionVars().GetIsolationReadEngines()[kv.TiKV]; !ok {
+			return nil
+		}
+		skipNDV = estimateSkipScanNDV(ds, prop.SortItems)
+		if !(skipNDV > 0) {
+			return nil
+		}
+	}
 	candidates := make([]*candidatePath, 0, 4)
 	idxMissingStats := false
 	// tidb_opt_prefer_range_scan is the master switch to control index preferencing
@@ -2007,6 +2098,14 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 		// We should check whether the possible access path is valid first.
 		if path.StoreType != kv.TiFlash && prop.IsFlashProp() {
 			continue
+		}
+		if skip != nil {
+			if !matchesSkipScanPath(ds, path, prop) {
+				continue
+			}
+			// Keep matchProperty's range grouping changes local to this Skip Scan request.
+			pathCopy := *path
+			path = &pathCopy
 		}
 		if len(path.PartialAlternativeIndexPaths) > 0 {
 			// OR normal index merge path, try to determine every index partial path for this property.
@@ -2058,14 +2157,20 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 			// 3. This index is forced to choose.
 			// 4. The needed columns are all covered by index columns(and handleCol).
 			// 5. Match PartialOrderInfo physical property to be considered for partial order optimization (new condition).
-			keepIndex := len(path.AccessConds) > 0 || !prop.IsSortItemEmpty() || path.Forced || path.IsSingleScan || matchPartialOrderIndex
+			readerSchema := ds.NotNullIndexSchema(path)
+			keepIndex := len(path.AccessConds) > 0 || !prop.IsSortItemEmpty() || path.Forced || path.IsSingleScan || readerSchema != nil || matchPartialOrderIndex
 			if !keepIndex {
 				// If none of the above conditions are met, this index will be directly pruned here.
 				continue
 			}
-
-			// After passing the check, generate the candidate
-			currentCandidate = getIndexCandidate(ds, path, prop)
+			currentCandidate = getIndexCandidate(ds, path, prop, readerSchema)
+		}
+		if skip != nil {
+			if currentCandidate.matchPropResult != property.PropMatched {
+				continue
+			}
+			currentCandidate.skipScanPrefixColumnCount = len(prop.SortItems)
+			currentCandidate.skipScanNDV = skipNDV
 		}
 		pruned := false
 		for i := len(candidates) - 1; i >= 0; i-- {
@@ -2073,7 +2178,13 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 				continue
 			}
 			result, missingStats := compareCandidates(ds.SCtx(), ds.StatisticTable, prop, candidates[i], currentCandidate)
-			if missingStats {
+			winner := currentCandidate
+			if result == 1 {
+				winner = candidates[i]
+			}
+			// idxMissingStats removes full scan paths below, so a broad index lookup must not set it,
+			// even if it won against another index.
+			if missingStats && !isBroadIndexLookup(winner, ds.TableStats.RowCount, ds.SCtx().GetSessionVars().RangeMaxCount) {
 				idxMissingStats = true // Ensure that we track idxMissingStats across all iterations
 			}
 			if result == 1 {
@@ -2253,6 +2364,15 @@ func isPointGetConvertableSchema(ds *logicalop.DataSource, singlePoint bool) boo
 	return true
 }
 
+func accessesExtraCommitTSColumn(ds *logicalop.DataSource) bool {
+	for _, col := range ds.Schema().Columns {
+		if col.ID == model.ExtraCommitTSID {
+			return true
+		}
+	}
+	return false
+}
+
 // exploreEnforcedPlan determines whether to explore enforced plans for this DataSource if it has already found an unenforced plan.
 // See #46177 for more information.
 func exploreEnforcedPlan(ds *logicalop.DataSource) bool {
@@ -2268,9 +2388,10 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 	if prop == nil {
 		return nil, nil
 	}
+	skipScanRequired := prop.SkipScanInfo != nil
 	sessionVars := ds.SCtx().GetSessionVars()
 	_, isolationReadEnginesHasTiKV := sessionVars.GetIsolationReadEngines()[kv.TiKV]
-	if ds.IsForUpdateRead && sessionVars.TxnCtx.IsExplicit && isolationReadEnginesHasTiKV {
+	if !skipScanRequired && ds.IsForUpdateRead && sessionVars.TxnCtx.IsExplicit && isolationReadEnginesHasTiKV {
 		hasPointGetPath := false
 		for _, path := range ds.PossibleAccessPaths {
 			if isPointGetPath(ds, path) {
@@ -2378,6 +2499,7 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 	t = base.InvalidTask
 	candidates := skylinePruning(ds, prop)
 	pruningInfo := getPruningInfo(ds, candidates, prop)
+	accessesCommitTS := accessesExtraCommitTSColumn(ds)
 	candidates = appendPrunedRangeCandidates(ds, prop, candidates)
 	defer func() {
 		if err == nil && t != nil && !t.Invalid() && pruningInfo != "" {
@@ -2401,7 +2523,7 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 			if ds.PreferStoreType&h.PreferTiKV != 0 && path.StoreType == kv.TiFlash {
 				continue
 			}
-			idxMergeTask, err := convertToIndexMergeScan(ds, prop, candidate)
+			idxMergeTask, err := convertToIndexMergeScan(ds, prop, candidate, accessesCommitTS)
 			if err != nil {
 				return nil, err
 			}
@@ -2427,7 +2549,8 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 			return t, nil
 		}
 
-		canConvertPointGet := len(path.Ranges) > 0 && path.StoreType == kv.TiKV && isPointGetConvertableSchema(ds, len(path.Ranges) == 1)
+		canConvertPointGet := !skipScanRequired && !accessesCommitTS && len(path.Ranges) > 0 && path.StoreType == kv.TiKV &&
+			isPointGetConvertableSchema(ds, len(path.Ranges) == 1)
 		if fixcontrol.GetBoolWithDefault(ds.SCtx().GetSessionVars().OptimizerFixControl, fixcontrol.Fix52592, false) {
 			canConvertPointGet = false
 		}
@@ -2551,7 +2674,7 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 		if ds.SampleInfo != nil {
 			continue
 		}
-		idxTask, err := convertToIndexScan(ds, prop, candidate)
+		idxTask, err := convertToIndexScan(ds, prop, candidate, accessesCommitTS)
 		if err != nil {
 			return nil, err
 		}
@@ -2567,8 +2690,127 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 	return
 }
 
+// estimateSkipScanNDV estimates the number of distinct grouping prefixes across the table.
+// A prefix can span multiple Regions and produce a representative row in each one.
+// The global estimate can therefore undercount rows at both the DataSource scan
+// and partial aggregation stages.
+func estimateSkipScanNDV(ds *logicalop.DataSource, sortItems []property.SortItem) float64 {
+	stats := ds.TableStats
+	if len(sortItems) == 0 || stats == nil || ds.StatisticTable == nil || stats.StatsVersion == statistics.PseudoVersion {
+		return 0
+	}
+	cols := make([]*expression.Column, len(sortItems))
+	for i, item := range sortItems {
+		cols[i] = item.Col
+	}
+	prefixStats := *stats
+	if stats.GetGroupNDV4Cols(cols) == nil {
+		if len(stats.ColNDVs) == 0 {
+			return 0
+		}
+		prefixStats.ColNDVs = maps.Clone(stats.ColNDVs)
+		for _, col := range cols {
+			hist := ds.StatisticTable.GetCol(col.ID)
+			if hist == nil || !hist.IsStatsInitialized() {
+				return 0
+			}
+			// Column histograms account for NULL separately, while GROUP
+			// BY needs one representative for the NULL group too.
+			if hist.NullCount > 0 {
+				prefixStats.ColNDVs[col.UniqueID]++
+			}
+			if prefixStats.ColNDVs[col.UniqueID] <= 0 {
+				return 0
+			}
+		}
+	}
+	ndv, _ := cardinality.EstimateColsNDVWithMatchedLen(ds.SCtx(), cols, ds.Schema(), &prefixStats)
+	return ndv
+}
+
+func matchesSkipScanPath(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) bool {
+	skip := prop.SkipScanInfo
+	if skip == nil || path.StoreType != kv.TiKV || path.ForceNoKeepOrder ||
+		path.PartialIndexPaths != nil || path.PartialAlternativeIndexPaths != nil ||
+		len(path.AccessConds)+len(path.IndexFilters)+len(path.TableFilters) != 0 ||
+		!path.IsFullScanRange(ds.TableInfo) {
+		return false
+	}
+	idx := path.Index
+	if idx == nil || idx.Global || idx.MVIndex || idx.ConditionExprString != "" ||
+		idx.Tp != ast.IndexTypeBtree || idx.HasPrefixIndex() {
+		return false
+	}
+	keyCols, keyLengths := path.IdxCols, path.IdxColLens
+	if path.IsTablePath() {
+		if !path.IsCommonHandlePath {
+			// An integer handle is a complete unique key.
+			return false
+		}
+		keyCols, keyLengths = ds.CommonHandleCols, ds.CommonHandleLens
+	} else if !path.IsSingleScan {
+		return false
+	}
+	n := len(prop.SortItems)
+	requiredCols := n
+	if skip.TargetCol != nil {
+		requiredCols++
+	}
+	if n == 0 || requiredCols > len(idx.Columns) || requiredCols > len(keyCols) || requiredCols > len(keyLengths) {
+		return false
+	}
+	for i, item := range prop.SortItems {
+		col := item.Col
+		if keyCols[i] == nil || keyLengths[i] != types.UnspecifiedLength ||
+			col.VirtualExpr != nil || !col.EqualColumn(keyCols[i]) {
+			return false
+		}
+	}
+	if target := skip.TargetCol; target != nil &&
+		(keyCols[n] == nil || keyLengths[n] != types.UnspecifiedLength ||
+			target.VirtualExpr != nil || !target.EqualColumn(keyCols[n])) {
+		return false
+	}
+	if n == len(idx.Columns) && idx.Unique {
+		// A secondary unique key can still have repeated NULL prefixes.
+		return slices.ContainsFunc(idx.Columns, func(col *model.IndexColumn) bool {
+			return !mysql.HasNotNullFlag(ds.TableInfo.Columns[col.Offset].GetFlag())
+		})
+	}
+	return true
+}
+
+// applySkipScanToCopTask applies Skip Scan metadata before the reader inherits scan statistics.
+func applySkipScanToCopTask(candidate *candidatePath, cop *physicalop.CopTask) bool {
+	prefixCount := candidate.skipScanPrefixColumnCount
+	if prefixCount <= 0 {
+		return true
+	}
+	if cop.Invalid() || !cop.KeepOrder || len(cop.RootTaskConds) != 0 {
+		return false
+	}
+	scan := cop.Plan()
+	originalRows := scan.StatsCount()
+	rows := min(candidate.skipScanNDV, originalRows)
+	switch scan := scan.(type) {
+	case *physicalop.PhysicalIndexScan:
+		scan.SkipScan, scan.SkipScanPrefixColumnCount = true, prefixCount
+	case *physicalop.PhysicalTableScan:
+		scan.SkipScan, scan.SkipScanPrefixColumnCount = true, prefixCount
+	default:
+		return false
+	}
+	setSkipScanRows(scan, rows)
+	cop.SkipScan = true
+	return true
+}
+
 // convertToIndexMergeScan builds the index merge scan for intersection or union cases.
-func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalProperty, candidate *candidatePath) (task base.Task, err error) {
+func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalProperty, candidate *candidatePath,
+	accessesCommitTS bool) (task base.Task, err error) {
+	if accessesCommitTS {
+		return base.InvalidTask, nil
+	}
 	if prop.IsFlashProp() || prop.TaskTp == property.CopSingleReadTaskType {
 		return base.InvalidTask, nil
 	}
@@ -2606,26 +2848,33 @@ func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalPr
 		advisoryProp.SortItems = advisoryProp.AdvisorySortItems
 	}
 
-	// Add sort items for index scan for merge-sort operation between partitions.
-	byItems := make([]*util.ByItems, 0, len(prop.SortItems))
-	for _, si := range prop.SortItems {
-		byItems = append(byItems, &util.ByItems{
-			Expr: si.Col,
-			Desc: si.Desc,
-		})
-	}
 	globalRemainingFilters := make([]expression.Expression, 0, 3)
 	for i, partPath := range path.PartialIndexPaths {
 		var scan base.PhysicalPlan
 		partMatchPropResult := property.PropNotMatched
 		if len(candidate.partialPathMatchResults) > 0 {
-			partMatchPropResult = candidate.partialPathMatchResults[i]
+			partMatchPropResult = candidate.partialPathMatchResults[i].result
 		}
 		effectiveProp := prop
 		// If matchWithAdvisorySortItems is true and this partial path can match the property,
 		// it means it actually matches the advisory property.
 		if candidate.matchWithAdvisorySortItems && partMatchPropResult.Matched() {
 			effectiveProp = advisoryProp
+		}
+		// Each partial index has its own generated-column IDs. Use the columns
+		// that satisfied its effective ordering, including advisory ordering.
+		var byItems []*util.ByItems
+		if partMatchPropResult.Matched() {
+			byItems = make([]*util.ByItems, 0, len(effectiveProp.SortItems))
+			for j, si := range effectiveProp.SortItems {
+				col := si.Col
+				if !partPath.IsTablePath() {
+					cols := candidate.partialPathMatchResults[i].matchedSortCols
+					intest.Assert(len(cols) == len(effectiveProp.SortItems))
+					col = cols[j]
+				}
+				byItems = append(byItems, &util.ByItems{Expr: col, Desc: si.Desc})
+			}
 		}
 		if partPath.IsTablePath() {
 			scan, err = convertToPartialTableScan(ds, effectiveProp, partPath, partMatchPropResult, byItems)
@@ -2676,7 +2925,11 @@ func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalPr
 	cop.IdxMergePartPlans = scans
 	cop.IdxMergeIsIntersection = path.IndexMergeIsIntersection
 	cop.IdxMergeAccessMVIndex = path.IndexMergeAccessMVIndex
-	cop.IdxMergePartPlansMatchResults = candidate.partialPathMatchResults
+	cop.IdxMergeMVCoveredConds = path.IndexMergeMVCoveredConds
+	cop.IdxMergePartPlansMatchResults = make([]property.PhysicalPropMatchResult, len(candidate.partialPathMatchResults))
+	for i, match := range candidate.partialPathMatchResults {
+		cop.IdxMergePartPlansMatchResults[i] = match.result
+	}
 	cop.IdxMergeMatchWithAdvisorySortItems = candidate.matchWithAdvisorySortItems
 	if len(globalRemainingFilters) != 0 {
 		cop.RootTaskConds = globalRemainingFilters
@@ -2812,7 +3065,10 @@ func overwritePartialTableScanSchema(ds *logicalop.DataSource, ts *physicalop.Ph
 
 // convertToIndexScan converts the DataSource to index scan with idx.
 func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalProperty,
-	candidate *candidatePath) (task base.Task, err error) {
+	candidate *candidatePath, accessesCommitTS bool) (task base.Task, err error) {
+	if candidate.path.IsSingleScan && accessesCommitTS {
+		return base.InvalidTask, nil
+	}
 	if candidate.path.Index.MVIndex {
 		// MVIndex is special since different index rows may return the same _row_id and this can break some assumptions of IndexReader.
 		// Currently only support using IndexMerge to access MVIndex instead of IndexReader.
@@ -2853,6 +3109,9 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 
 	path := candidate.path
 	is := physicalop.GetOriginalPhysicalIndexScan(ds, prop, path, candidate.matchPropResult.Matched(), candidate.path.IsSingleScan)
+	if candidate.notNullIndexReaderSchema != nil {
+		is.DataSourceSchema = candidate.notNullIndexReaderSchema
+	}
 	cop := &physicalop.CopTask{
 		IndexPlan:   is,
 		TblColHists: ds.TblColHists,
@@ -2921,9 +3180,17 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 			candidate.matchPropResult == property.PropMatchedNeedMergeSort {
 			sortItems := prop.GetSortItemsForKeepOrder()
 			byItems := make([]*util.ByItems, 0, len(sortItems))
-			for _, si := range sortItems {
+			for i, si := range sortItems {
+				col := si.Col
+				if cop.TablePlan != nil && prop.PartialOrderInfo == nil {
+					// IndexLookUp merges index-side rows, so use the actual full-length
+					// columns selected by matchProperty. IndexReader merges output rows;
+					// partial-order plans use the original keys, which may be prefixes.
+					intest.Assert(len(candidate.matchedSortCols) == len(sortItems))
+					col = candidate.matchedSortCols[i]
+				}
 				byItems = append(byItems, &util.ByItems{
-					Expr: si.Col,
+					Expr: col,
 					Desc: si.Desc,
 				})
 			}
@@ -2957,6 +3224,9 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 	finalStats := ds.StatsInfo().ScaleByExpectCnt(ds.SCtx().GetSessionVars(), prop.ExpectedCnt)
 	if err = addPushedDownSelection4PhysicalIndexScan(is, cop, ds, path, finalStats); err != nil {
 		return base.InvalidTask, err
+	}
+	if !applySkipScanToCopTask(candidate, cop) {
+		return base.InvalidTask, nil
 	}
 	if prop.TaskTp == property.RootTaskType {
 		task = task.ConvertToRootTask(ds.SCtx())
@@ -3222,6 +3492,9 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 	}
 	addPushedDownSelection4PhysicalTableScan(ts, copTask, ds.StatsInfo().ScaleByExpectCnt(ds.SCtx().GetSessionVars(), prop.ExpectedCnt), ds.AstIndexHints)
 	if prop.IsFlashProp() && len(copTask.RootTaskConds) != 0 {
+		return base.InvalidTask, nil
+	}
+	if !applySkipScanToCopTask(candidate, copTask) {
 		return base.InvalidTask, nil
 	}
 	if prop.TaskTp == property.RootTaskType {

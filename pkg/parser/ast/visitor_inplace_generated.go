@@ -135,14 +135,18 @@ func (n *Constraint) AcceptInPlace(v InPlaceVisitor) bool {
 	if skipChildren := v.Enter(n); skipChildren {
 		return v.Leave(n)
 	}
-	for _, val := range n.Keys {
-		if !val.AcceptInPlace(v) {
-			return false
+	if len(n.FullTextIndexPartSpecifications) > 0 {
+		for _, val := range n.FullTextIndexPartSpecifications {
+			if !val.AcceptInPlace(v) {
+				return false
+			}
 		}
-	}
-	for _, val := range n.FullTextIndexPartSpecifications {
-		if !val.AcceptInPlace(v) {
-			return false
+		n.refreshFullTextKeys()
+	} else {
+		for _, val := range n.Keys {
+			if !val.AcceptInPlace(v) {
+				return false
+			}
 		}
 	}
 	if n.Refer != nil {
@@ -525,14 +529,18 @@ func (n *CreateIndexStmt) AcceptInPlace(v InPlaceVisitor) bool {
 	if !n.Table.AcceptInPlace(v) {
 		return false
 	}
-	for _, val := range n.IndexPartSpecifications {
-		if !val.AcceptInPlace(v) {
-			return false
+	if len(n.FullTextIndexPartSpecifications) > 0 {
+		for _, val := range n.FullTextIndexPartSpecifications {
+			if !val.AcceptInPlace(v) {
+				return false
+			}
 		}
-	}
-	for _, val := range n.FullTextIndexPartSpecifications {
-		if !val.AcceptInPlace(v) {
-			return false
+		n.refreshFullTextIndexParts()
+	} else {
+		for _, val := range n.IndexPartSpecifications {
+			if !val.AcceptInPlace(v) {
+				return false
+			}
 		}
 	}
 	if n.IndexOption != nil {

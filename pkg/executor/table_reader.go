@@ -404,6 +404,13 @@ func (e *TableReaderExecutor) Close() error {
 		err = e.resultHandler.Close()
 	}
 	e.kvRanges = e.kvRanges[:0]
+	if e.corColInAccess {
+		// ResolveCorrelatedColumns stores rebuilt bounds in the scan as well
+		// as the reader. Drop all aliases after the results have closed.
+		e.ranges = nil
+		e.groupedRanges = nil
+		e.plans[0].(*physicalop.PhysicalTableScan).Ranges = nil
+	}
 	if e.dummy {
 		return nil
 	}
