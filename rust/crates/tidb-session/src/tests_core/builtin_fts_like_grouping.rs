@@ -180,12 +180,15 @@ fn like_and_ilike_cast_their_arguments_to_strings() {
          push down to tikv now."
             .to_owned(),
     )];
+    // Estimates: Go master (d7b9722adca) guesses a constant LIKE / ILIKE
+    // pattern from its shape (one literal: 0.8, NOT: 0.2); a column pattern
+    // keeps the 0.1 default (gorun-master).
     for (sql, plan, warnings) in [
         (
             "select * from ft where b like 1",
             [
-                "TableReader 1000.00 root  data:Selection",
-                "└─Selection 1000.00 cop[tikv]  like(cast(test.ft.b, var_string(20)), \"1\", 92)",
+                "TableReader 8000.00 root  data:Selection",
+                "└─Selection 8000.00 cop[tikv]  like(cast(test.ft.b, var_string(20)), \"1\", 92)",
                 "  └─TableFullScan 10000.00 cop[tikv] table:ft keep order:false, stats:pseudo",
             ],
             vec![],
@@ -193,7 +196,7 @@ fn like_and_ilike_cast_their_arguments_to_strings() {
         (
             "select * from ft where b ilike '1'",
             [
-                "Selection 1000.00 root  ilike(cast(test.ft.b, var_string(20)), \"1\", 92)",
+                "Selection 8000.00 root  ilike(cast(test.ft.b, var_string(20)), \"1\", 92)",
                 "└─TableReader 10000.00 root  data:TableFullScan",
                 "  └─TableFullScan 10000.00 cop[tikv] table:ft keep order:false, stats:pseudo",
             ],
@@ -202,8 +205,8 @@ fn like_and_ilike_cast_their_arguments_to_strings() {
         (
             "select * from ft where a not like 'x%'",
             [
-                "TableReader 9000.00 root  data:Selection",
-                "└─Selection 9000.00 cop[tikv]  not(like(test.ft.a, \"x%\", 92))",
+                "TableReader 2000.00 root  data:Selection",
+                "└─Selection 2000.00 cop[tikv]  not(like(test.ft.a, \"x%\", 92))",
                 "  └─TableFullScan 10000.00 cop[tikv] table:ft keep order:false, stats:pseudo",
             ],
             vec![],

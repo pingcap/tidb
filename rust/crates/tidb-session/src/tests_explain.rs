@@ -4939,14 +4939,14 @@ fn explain_est_rows_on_an_unanalyzed_table() {
         // between-rate node rather than a leftover default.
         ("c like 'a%'", "250.00"),
         ("a = 1 and c like 'a%'", "1.00"),
-        // A non-prefix `LIKE` builds no range and takes
-        // `GetStrMatchDefaultSelectivity()` = 0.1, not the general 0.8 factor
-        // (which would print 8000.00 here).
-        ("c like '%a%'", "1000.00"),
-        ("c not like '%a%'", "9000.00"),
+        // A non-prefix `LIKE` builds no range. With TopN-assisted estimation
+        // on (the variable is 0), Go master (d7b9722adca) guesses it from
+        // the pattern: one literal is 0.8, NOT LIKE 1 - 0.8 (gorun-master).
+        ("c like '%a%'", "8000.00"),
+        ("c not like '%a%'", "2000.00"),
         // The leftover block charges its minimum ONCE for the whole remaining
-        // mask, not once per condition: two of them still print 1000.00.
-        ("c like '%a%' and c like '%b%'", "1000.00"),
+        // mask, not once per condition: two of them still print 8000.00.
+        ("c like '%a%' and c like '%b%'", "8000.00"),
         // No range for either column: one leftover `Other` at 0.8.
         ("a + b > 1", "8000.00"),
     ];
