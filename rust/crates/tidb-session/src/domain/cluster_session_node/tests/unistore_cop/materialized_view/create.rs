@@ -355,6 +355,24 @@ fn test_create_materialized_view_retry_with_residual_build_rows_rollback() {
         "github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewPostBuildRetryableErr",
         "1*return(true)",
     );
+    // Go master (5c04db44fbc): a retry reuses a persisted build result, so
+    // drop it once the build is recorded; an imported table without a
+    // durable success result is still unsafe to reuse.
+    let check = std::sync::Mutex::new(new_mview_test_kit(&stack, 2609));
+    let removed = std::sync::atomic::AtomicBool::new(false);
+    let _remove = tidb_failpoint::enable_call_ref_for_test::<tidb_ddl::cluster_ddl::AfterUpdateJobToTable>(
+        "github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable",
+        std::sync::Arc::new(move |job: &tidb_model::Job, _: &mut Option<tidb_ddl_build::plan_error::DdlPlanError>| {
+            if job.type_ == tidb_model::ActionType::ACTION_CREATE_MATERIALIZED_VIEW
+                && job.schema_state == tidb_model::SchemaState::WRITE_REORGANIZATION
+                && job.snapshot_version != 0
+                && !removed.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let sql = format!("delete from mysql.tidb_ddl_reorg where job_id = {}", job.id);
+                assert_eq!(answer(&mut check.lock().unwrap(), &sql), "OK");
+            }
+        }),
+    );
     let error = answer(&mut tk, &format!("create materialized view mv_retry_residual (a, s, cnt) {CREATE_MV_FAST}"));
     assert!(error.starts_with("ERR") && error.contains("detected residual build rows on retry"), "{error}");
     assert!(!error.contains("Duplicate entry"), "{error}");
@@ -505,13 +523,18 @@ fn test_create_materialized_view_success_refresh_info_visibility_before_commit()
     // watermark."
     assert_eq!(answer(&mut tk, "select count(*) from mysql.tidb_mview_fast_refresh_source_info"), r#"RS:[["0"]]"#);
     drop(release);
-    let error = ddl.join().unwrap();
-    assert!(error.starts_with("ERR") && error.contains("detected residual build rows on retry"), "{error}");
-    assert!(!error.contains("Duplicate entry"), "{error}");
-    assert_eq!(answer(&mut tk, "show tables like 'mv_upsert_visibility'"), "RS:[]");
-    assert_eq!(answer(&mut tk, "select count(*) from mysql.tidb_mview_refresh_info"), r#"RS:[["0"]]"#);
-    assert_eq!(answer(&mut tk, "select count(*) from mysql.tidb_mview_fast_refresh_source_info"), r#"RS:[["0"]]"#);
-    assert_base_without_mviews(&stack, "t");
+    // Go master (5c04db44fbc): the retry reuses the persisted build result.
+    assert_eq!(ddl.join().unwrap(), "OK");
+    assert_eq!(
+        answer(&mut tk, "select a, s, cnt from mv_upsert_visibility order by a"),
+        r#"RS:[["1","15","2"],["2","7","1"]]"#
+    );
+    assert_eq!(answer(&mut tk, "select count(*) from mysql.tidb_mview_refresh_info"), r#"RS:[["1"]]"#);
+    assert_eq!(answer(&mut tk, "select count(*) from mysql.tidb_mview_fast_refresh_source_info"), r#"RS:[["1"]]"#);
+    let base = latest_table(&stack, "t");
+    assert!(base.materialized_view_base.is_some());
+    assert_ne!(mlog_id(&base), 0);
+    assert_eq!(mview_ids(&base).len(), 1);
 }
 
 #[test]

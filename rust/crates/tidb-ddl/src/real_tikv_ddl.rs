@@ -879,7 +879,7 @@ pub(crate) fn is_retryable_job_error(error: &DdlPlanError, error_count: i64, lim
 // Go worker.loadGlobalVars uses an independent session: a SET GLOBAL committed
 // after the action snapshot must affect this error. Failed refresh retains the
 // process value published by the previous refresh or local SET GLOBAL.
-fn refresh_ddl_error_count_limit(
+pub(crate) fn refresh_ddl_error_count_limit(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     ddl_job_id: i64,
 ) -> i64 {

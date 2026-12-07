@@ -428,7 +428,7 @@ const SCHEDULE_INFO_UPDATE_LOCK_WAIT_TIMEOUT_SEC: i64 = 10;
 
 /// Go's `error` value as `ErrX.Equal(err)` reads it: the cause's class and
 /// code when it has them, else a plain error with its message.
-fn cause_mysql_error(error: &(dyn std::error::Error + 'static)) -> MysqlError {
+pub(crate) fn cause_mysql_error(error: &(dyn std::error::Error + 'static)) -> MysqlError {
     let mut cause = error;
     while let Some(source) = cause.source() {
         cause = source;

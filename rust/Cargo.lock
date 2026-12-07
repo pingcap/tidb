@@ -5586,6 +5586,7 @@ dependencies = [
  "serde_json",
  "tidb-ast",
  "tidb-autoid",
+ "tidb-backoff",
  "tidb-build-tags",
  "tidb-charset",
  "tidb-chunk",

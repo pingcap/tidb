@@ -145,7 +145,31 @@ where
         ReorgStageRequest::BuildMaterializedView(build) => {
             // Go `runReorgJob(..., buildCreateMaterializedViewData)`: an error
             // rolls the job back.
-            match crate::cluster_ddl::materialized_view::build_create_materialized_view_data(sess_pool.as_ref(), build) {
+            // Go `w.isReorgRunnable(ctx, false)`, whose context the job's
+            // cancellation (or pause) ends.
+            let is_reorg_runnable = || -> Result<(), tidb_terror::MysqlError> {
+                check_owner().map_err(|_| tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_NOT_OWNER))?;
+                match latest_job(sess_pool.as_ref(), build.job_id) {
+                    Ok(Some(job)) if matches!(job.state, JobState::CANCELLING | JobState::CANCELLED) => {
+                        Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_CANCELLED_DDL_JOB))
+                    }
+                    Ok(Some(job)) if matches!(job.state, JobState::PAUSING | JobState::PAUSED) => {
+                        Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_PAUSED_DDL_JOB))
+                    }
+                    _ => Ok(()),
+                }
+            };
+            match crate::cluster_ddl::materialized_view::build_create_materialized_view_data(sess_pool.as_ref(), build)
+                .and_then(|read_ts| {
+                    // Go master `finishCreateMaterializedViewBuild` (5c04db44fbc).
+                    crate::cluster_ddl::materialized_view::finish_create_materialized_view_build(
+                        sess_pool.as_ref(),
+                        build,
+                        read_ts,
+                        &is_reorg_runnable,
+                    )
+                    .map(|()| read_ts)
+                }) {
                 Ok(read_ts) => ReorgResult::Built(read_ts),
                 Err(error) => ReorgResult::Failed {
                     code: error.code,

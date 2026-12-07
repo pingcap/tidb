@@ -17,6 +17,7 @@
 
 use super::*;
 use tidb_ast::AlterTableAction;
+use tidb_sqlescape::SqlArg;
 
 /// Go `isValidMaterializedViewLogBaseTable`.
 pub(crate) fn is_valid_materialized_view_log_base_table(schema_lower_name: &str, table: &TableInfo) -> bool {
@@ -1642,6 +1643,249 @@ pub struct MViewBuild {
     pub job_session_vars: Vec<(String, String)>,
     /// The job's resource group (Go `job.ReorgMeta.ResourceGroupName`).
     pub resource_group: String,
+    /// The job's error count when the build started (Go `job.ErrorCount`,
+    /// the base of `finishCreateMaterializedViewBuild`'s retry budget).
+    pub error_count: i64,
+}
+
+/// Go `mviewBuildElementType`: the `mysql.tidb_ddl_reorg` element type of a
+/// materialized view's persisted build result.
+const MVIEW_BUILD_ELEMENT_TYPE: &str = "_mvb_";
+
+/// Go `readCreateMaterializedViewBuildResult`: the read TSO a completed
+/// build persisted, or 0 when none is.
+fn read_create_materialized_view_build_result(
+    se: &tidb_ddl_session::DdlSession,
+    job_id: i64,
+    table_id: i64,
+) -> Result<u64, tidb_terror::MysqlError> {
+    let rows = tidb_ddl_build::session_pool::execute(
+        se,
+        "SELECT reorg_meta FROM mysql.tidb_ddl_reorg WHERE job_id = %? AND ele_id = %? AND ele_type = %? AND physical_id = %?",
+        "get-mview-build-result",
+        &[
+            SqlArg::Signed(job_id),
+            SqlArg::Signed(table_id),
+            SqlArg::from(MVIEW_BUILD_ELEMENT_TYPE),
+            SqlArg::Signed(table_id),
+        ],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(0);
+    };
+    // Go `mviewBuildResult{ReadTS uint64 `json:"mview_build_read_tso"`}`.
+    let result: serde_json::Value = serde_json::from_slice(row[0].go_bytes()).map_err(|error| {
+        invalid_ddl_job(&format!("create materialized view: decode persisted build result: {error}"))
+    })?;
+    let read_ts = match result.get("mview_build_read_tso") {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            invalid_ddl_job(&format!(
+                "create materialized view: decode persisted build result: json: cannot unmarshal {value} into Go struct field mviewBuildResult.mview_build_read_tso of type uint64"
+            ))
+        })?,
+    };
+    if read_ts == 0 {
+        return Err(invalid_ddl_job("create materialized view: invalid persisted build read tso"));
+    }
+    Ok(read_ts)
+}
+
+/// Go `loadCreateMaterializedViewBuildResult`: read through a session of the
+/// pool, since the step's transaction can predate the completed build's
+/// checkpoint.
+pub(crate) fn load_create_materialized_view_build_result(
+    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    job_id: i64,
+    table_id: i64,
+) -> Result<u64, tidb_terror::MysqlError> {
+    let mut call = (job_id, None::<tidb_terror::MysqlError>);
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/ddl/beforeLoadCreateMaterializedViewBuildResult",
+        &mut call,
+    );
+    if let Some(error) = call.1 {
+        return Err(error);
+    }
+    let pool = sess_pool
+        .sess_pool()
+        .ok_or_else(|| tidb_terror::MysqlError::unknown("the DDL session pool has no sessions"))?;
+    let se = pool.get().map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
+    let result = read_create_materialized_view_build_result(
+        &tidb_ddl_session::DdlSession::new(std::sync::Arc::clone(&se)),
+        job_id,
+        table_id,
+    );
+    pool.put(se);
+    result
+}
+
+/// Go `finishCreateMaterializedViewBuild`: persist the successful build's
+/// read TSO before the step consumes it, so a retry of the metadata step
+/// reuses the build. `is_reorg_runnable` is Go `w.isReorgRunnable(ctx,
+/// false)`.
+pub(crate) fn finish_create_materialized_view_build(
+    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    build: &MViewBuild,
+    read_ts: u64,
+    is_reorg_runnable: &dyn Fn() -> Result<(), tidb_terror::MysqlError>,
+) -> Result<(), tidb_terror::MysqlError> {
+    if read_ts == 0 {
+        return Err(invalid_ddl_job("create materialized view: invalid build read tso"));
+    }
+    let (job_id, table_id) = (build.job_id, build.mview.id);
+    let result = format!(r#"{{"mview_build_read_tso":{read_ts}}}"#);
+    let pool = sess_pool
+        .sess_pool()
+        .ok_or_else(|| tidb_terror::MysqlError::unknown("the DDL session pool has no sessions"))?;
+    let se_ctx = pool.get().map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
+    let se = tidb_ddl_session::DdlSession::new(std::sync::Arc::clone(&se_ctx));
+    let outcome = (|| {
+        let mut retry_times = tidb_dxf_scheduler::retry_sql_times();
+        let mut backoffer = tidb_dxf_scheduler::new_retry_backoffer();
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/fastCreateMaterializedViewBuildResultRetry").is_some() {
+            retry_times = 2;
+            let interval = std::time::Duration::from_millis(10).as_nanos() as i64;
+            backoffer = tidb_backoff::new_exponential(interval, 2.0, interval);
+        }
+        let logger = tidb_ddl_logutil::ddl_logger()
+            .with_fields(&[tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id))]);
+        let mut retry_error_count = build.error_count;
+        let mut commit_undetermined = false;
+        let ctx = tidb_gocontext::Context::background();
+        let background = tidb_sqlexec::BackgroundContext;
+        loop {
+            let attempt = tidb_dxf_handle::run_with_retry(&ctx, retry_times, &mut backoffer, &logger, |_| {
+                if let Err(error) = is_reorg_runnable() {
+                    return (false, Err(error));
+                }
+                let result = (|| -> Result<(), tidb_terror::MysqlError> {
+                    se.begin_pessimistic(&background).map_err(sql_exec_error)?;
+                    let mut txn_finished = false;
+                    let result = (|| {
+                        // Serialize with terminal job removal, so an old
+                        // worker cannot recreate a checkpoint after the
+                        // job's cleanup has completed.
+                        let rows = tidb_ddl_build::session_pool::execute(
+                            &se,
+                            "SELECT job_id FROM mysql.tidb_ddl_job WHERE job_id = %? FOR UPDATE",
+                            "lock-mview-build-job",
+                            &[SqlArg::Signed(job_id)],
+                        )?;
+                        if rows.is_empty() {
+                            return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_CANCELLED_DDL_JOB));
+                        }
+                        // Keep a previously committed result immutable.
+                        tidb_ddl_build::session_pool::execute(
+                            &se,
+                            "INSERT INTO mysql.tidb_ddl_reorg (job_id, ele_id, ele_type, physical_id, reorg_meta) VALUES (%?, %?, %?, %?, %?) ON DUPLICATE KEY UPDATE reorg_meta = reorg_meta",
+                            "save-mview-build-result",
+                            &[
+                                SqlArg::Signed(job_id),
+                                SqlArg::Signed(table_id),
+                                SqlArg::from(MVIEW_BUILD_ELEMENT_TYPE),
+                                SqlArg::Signed(table_id),
+                                SqlArg::from(result.as_str()),
+                            ],
+                        )?;
+                        let persisted = read_create_materialized_view_build_result(&se, job_id, table_id)?;
+                        if persisted != read_ts {
+                            return Err(invalid_ddl_job(
+                                "create materialized view: conflicting persisted build read tso",
+                            ));
+                        }
+                        let mut call = (job_id, read_ts, None::<tidb_terror::MysqlError>);
+                        tidb_failpoint::inject_call(
+                            "github.com/pingcap/tidb/pkg/ddl/beforeCreateMaterializedViewBuildResultCommit",
+                            &mut call,
+                        );
+                        if let Some(error) = call.2 {
+                            return Err(error);
+                        }
+                        let committed = se.commit(&background).map_err(sql_exec_error);
+                        // CommitTxn ends the session transaction even on an
+                        // uncertain result.
+                        txn_finished = true;
+                        let mut call = (job_id, read_ts, committed.err());
+                        tidb_failpoint::inject_call(
+                            "github.com/pingcap/tidb/pkg/ddl/afterCreateMaterializedViewBuildResultCommit",
+                            &mut call,
+                        );
+                        // Later aborted attempts must not erase an unresolved
+                        // commit.
+                        if call.2.as_ref().is_some_and(|error| {
+                            error.identity == Some(tidb_terror::ERR_RESULT_UNDETERMINED.identity())
+                        }) {
+                            commit_undetermined = true;
+                        }
+                        call.2.map_or(Ok(()), Err)
+                    })();
+                    if !txn_finished {
+                        se.rollback();
+                    }
+                    result
+                })();
+                let retryable = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| crate::index::is_retryable_error(error, true));
+                (retryable, result)
+            });
+            let error = match attempt {
+                Ok(()) => return Ok(()),
+                Err(tidb_dxf_handle::RetryError::Func(error)) => error,
+                Err(tidb_dxf_handle::RetryError::Context(error)) => tidb_terror::MysqlError::unknown(error.to_string()),
+            };
+            is_reorg_runnable()?;
+            if !crate::index::is_retryable_error(&error, true) {
+                return Err(error);
+            }
+            // A failed commit response can hide a durable result. Keep the
+            // completed import and its original TSO until saving or a fresh
+            // read confirms success.
+            let persisted = match load_create_materialized_view_build_result(sess_pool, job_id, table_id) {
+                Ok(persisted) => persisted,
+                Err(load_error) => {
+                    if !crate::index::is_retryable_error(&load_error, true) {
+                        return Err(load_error);
+                    }
+                    continue;
+                }
+            };
+            if persisted == 0 {
+                if !commit_undetermined {
+                    // Go `w.loadGlobalVars(vardef.TiDBDDLErrorCountLimit)`.
+                    let limit = crate::real_tikv_ddl::refresh_ddl_error_count_limit(sess_pool, job_id);
+                    if !crate::real_tikv_ddl::is_retryable_job_error(
+                        &DdlPlanError::from_mysql_error(error.clone()),
+                        retry_error_count,
+                        limit,
+                    ) {
+                        return Err(tidb_terror::MysqlError::from_parts(
+                            error.code,
+                            error.state,
+                            format!("create materialized view: build result persistence retries exhausted: {}", error.message),
+                        )
+                        .with_identity_opt(error.identity));
+                    }
+                    retry_error_count += 1;
+                }
+                continue;
+            }
+            if persisted != read_ts {
+                return Err(invalid_ddl_job("create materialized view: conflicting persisted build read tso"));
+            }
+            return Ok(());
+        }
+    })();
+    pool.put(se_ctx);
+    outcome?;
+    is_reorg_runnable()
+}
+
+/// A DDL session error as the MySQL error it carries.
+fn sql_exec_error(error: tidb_ddl_session::Error) -> tidb_terror::MysqlError {
+    crate::worker::executor_mview::cause_mysql_error(error.source_error())
 }
 
 fn ddl_session_sql<C: tidb_ddl_session::SessionContext + ?Sized>(
@@ -2525,7 +2769,16 @@ fn upsert_create_materialized_view_refresh_info(
     let last_success = chrono::Utc::now().timestamp();
     let sql = create_materialized_view_refresh_info_upsert_sql(mview.id, read_ts, Some(last_success), next, should_update);
     txn.set_must_rollback_txn_on_error();
-    refresh_info_upsert_result(execute_job_sql(txn, &sql, "mview-refresh-info-upsert"))
+    let mut result = refresh_info_upsert_result(execute_job_sql(txn, &sql, "mview-refresh-info-upsert"));
+    let mut call = result.as_ref().err().cloned();
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/ddl/afterCreateMaterializedViewRefreshInfoWrite",
+        &mut call,
+    );
+    if let Some(error) = call {
+        result = Err(error);
+    }
+    result
 }
 
 /// Go master `(*worker).onCreateMaterializedView`.
@@ -2632,7 +2885,21 @@ pub(super) fn on_create_materialized_view(
             Ok(PersistedDdlActionStep { write, update_raw_args: true, run_error: None, reorg: None })
         }
         SchemaState::WRITE_REORGANIZATION => {
-            let Some(outcome) = reorg_outcome else {
+            // Go master (5c04db44fbc): a build whose result was persisted is
+            // not run again by a retry of the metadata step.
+            let mut build_read_ts = 0;
+            if reorg_outcome.is_none() {
+                build_read_ts = load_create_materialized_view_build_result(
+                    sessions.sess_pool.as_ref(),
+                    active.job.id,
+                    active.job.table_id,
+                )
+                .map_err(DdlPlanError::from_mysql_error)?;
+            }
+            let outcome = match reorg_outcome {
+                Some(outcome) => Some(outcome),
+                None if build_read_ts != 0 => None,
+                None => {
                 // Go: rows left by a build that did not finish fail the retry.
                 let check_args = [
                     tidb_sqlescape::SqlArg::String(schema_name.as_bytes()),
@@ -2672,6 +2939,7 @@ pub(super) fn on_create_materialized_view(
                         .as_ref()
                         .map(|meta| meta.read().resource_group_name.to_string())
                         .unwrap_or_default(),
+                    error_count: active.job.error_count,
                 };
                 return Ok(PersistedDdlActionStep {
                     write: job_only_write(active.job.id, Vec::new()),
@@ -2696,10 +2964,12 @@ pub(super) fn on_create_materialized_view(
                         schema_id,
                     }),
                 });
+                }
             };
-            let read_ts = match &outcome.result {
-                super::add_index::ReorgResult::Built(read_ts) => *read_ts,
-                super::add_index::ReorgResult::Failed { code, message, identity, .. } => {
+            let read_ts = match outcome.map(|outcome| &outcome.result) {
+                None => build_read_ts,
+                Some(super::add_index::ReorgResult::Built(read_ts)) => *read_ts,
+                Some(super::add_index::ReorgResult::Failed { code, message, identity, .. }) => {
                     active.job.state = JobState::ROLLINGBACK;
                     return Err(DdlPlanError::from_mysql_error(
                         tidb_terror::MysqlError::sql_error(*code, message.clone()).with_identity_opt(*identity),
@@ -2736,11 +3006,15 @@ pub(super) fn on_create_materialized_view(
                 finished.push(base);
             }
             if let Err(error) = upsert_create_materialized_view_refresh_info(txn, &mview, read_ts) {
-                active.job.state = JobState::ROLLINGBACK;
+                if !crate::real_tikv_ddl::is_retryable_job_error(&error, active.job.error_count, tidb_vardef::ddl_error_count_limit()) {
+                    active.job.state = JobState::ROLLINGBACK;
+                }
                 return Err(error);
             }
             if let Err(error) = insert_mview_refresh_source_info(txn, mview.id, &source_mlogs) {
-                active.job.state = JobState::ROLLINGBACK;
+                if !crate::real_tikv_ddl::is_retryable_job_error(&error, active.job.error_count, tidb_vardef::ddl_error_count_limit()) {
+                    active.job.state = JobState::ROLLINGBACK;
+                }
                 return Err(error);
             }
             tidb_failpoint::inject_call(
@@ -2758,7 +3032,9 @@ pub(super) fn on_create_materialized_view(
                 info.write().init_build_state = tidb_model::table::MViewInitBuildState::READY;
             }
             if let Err(error) = update_table(txn, schema_id, &mut mview, start_ts) {
-                active.job.state = JobState::ROLLINGBACK;
+                if !crate::real_tikv_ddl::is_retryable_job_error(&error, active.job.error_count, tidb_vardef::ddl_error_count_limit()) {
+                    active.job.state = JobState::ROLLINGBACK;
+                }
                 return Err(error);
             }
             let diff = SchemaDiff {
@@ -2770,7 +3046,9 @@ pub(super) fn on_create_materialized_view(
             let (schema_version, diff) = match update_schema_version(&txn.meta(), active, diff) {
                 Ok(updated) => updated,
                 Err(error) => {
-                    active.job.state = JobState::ROLLINGBACK;
+                    if !crate::real_tikv_ddl::is_retryable_job_error(&error, active.job.error_count, tidb_vardef::ddl_error_count_limit()) {
+                        active.job.state = JobState::ROLLINGBACK;
+                    }
                     return Err(error);
                 }
             };
@@ -3800,6 +4078,7 @@ mod mview_worker_tests {
             mview: Box::new(mview),
             job_session_vars,
             resource_group: "rg1".to_owned(),
+            error_count: 0,
         };
         let names = ["div_precision_increment", "sql_mode", "time_zone"];
         let before: Vec<String> = names.iter().map(|name| sess_vars.get_system(name).unwrap()).collect();
