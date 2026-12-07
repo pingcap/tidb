@@ -914,6 +914,16 @@ grpc-keepalive-timeout = 0.01
 	require.NotNil(t, conf.Valid())
 	require.Equal(t, "grpc-keepalive-timeout should be at least 0.05, but got 0.010000", conf.Valid().Error())
 
+	t.Run("max-concurrency-request-limit", func(t *testing.T) {
+		conf := NewConfig()
+		conf.TiKVClient.MaxConcurrencyRequestLimit = 0
+		require.NoError(t, conf.Valid())
+		conf.TiKVClient.MaxConcurrencyRequestLimit = 1
+		require.NoError(t, conf.Valid())
+		conf.TiKVClient.MaxConcurrencyRequestLimit = -1
+		require.ErrorContains(t, conf.Valid(), "tikv-client.max-concurrency-request-limit")
+	})
+
 	configFile = "config.toml.example"
 	require.NoError(t, conf.Load(configFile))
 
