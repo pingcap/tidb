@@ -3230,6 +3230,9 @@ mod schema_sync_tests {
         // Without a racing control command, the very same error checkpoint
         // drives ordinary rollback and history, even with the retry limit 0.
         set_limit(0);
+        // Go master 2098c6222d2: a rolling-back job's error sleeps before the
+        // next step, as a non-rollbackable roll-forward does.
+        let waits = std::sync::atomic::AtomicUsize::new(0);
         let result = run_persisted_ddl_job(
             opener.clone(),
             700,
@@ -3239,8 +3242,12 @@ mod schema_sync_tests {
             &test_backfiller(&opener),
             &barrier,
             &|| Ok(()),
-            &|_| panic!("this job must not wait after an action error"),
+            &|_| {
+                waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
         );
+        assert_eq!(waits.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(result.unwrap(), PersistedDdlJobOutcome::Finished);
         let history = load_history_persisted_ddl_job(opener.clone(), 700, timeout)
             .unwrap()
@@ -3284,7 +3291,9 @@ mod schema_sync_tests {
             &test_backfiller(&opener),
             &barrier,
             &|| Ok(()),
-            &|_| panic!("CHECK failure is not retryable"),
+            // Go master 2098c6222d2: the rolling-back job's error sleeps
+            // after the commit, before the schema sync.
+            &|_| Ok(()),
         );
         assert!(matches!(result, Err(ClusterDdlError::SchemaSync(_))));
         assert!(load_history_persisted_ddl_job(opener.clone(), 704, timeout)

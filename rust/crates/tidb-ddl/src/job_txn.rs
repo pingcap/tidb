@@ -230,6 +230,9 @@ pub struct JobStepContext {
     /// ID)`) sub-jobs update while they cross the non-revertible boundary in
     /// the same transaction; `None` outside such a batch.
     pub multi_schema_diff: std::sync::Mutex<Option<Vec<(i64, i64)>>>,
+    /// Go `jobCtx.stepOutcome` (2098c6222d2): the outcome a handler chose
+    /// for the step; `None` lets the transit resolve it from the result.
+    pub(crate) step_outcome: std::sync::Mutex<Option<crate::cluster_ddl::step_savepoint::StepOutcome>>,
 }
 
 /// A shared [`JobStepContext`].

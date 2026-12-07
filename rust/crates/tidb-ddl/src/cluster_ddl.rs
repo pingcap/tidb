@@ -2629,6 +2629,7 @@ pub mod masking_policy;
 pub mod materialized_view;
 pub mod placement_policy;
 pub mod rename_table;
+pub(crate) mod step_savepoint;
 pub mod repair_table;
 pub mod reorganize_partition;
 pub mod resource_group;
@@ -3259,6 +3260,17 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
     let was_rollingback = active.job.is_rollingback();
     let previous_schema_version = active.job.last_schema_version;
     let step_state = snapshot_job_step_state(&active.job);
+    // Go `captureStepSavepoint` (2098c6222d2): the immutable entry job
+    // bytes, the durable ones when the job came from storage.
+    let entry_job_bytes = {
+        let bytes = schema_state.delivered_job.bytes.snapshot();
+        if bytes.is_empty() {
+            active.job.clone().encode(false).map_err(|error| DdlPlanError::Encode(error.to_string()))?
+        } else {
+            bytes
+        }
+    };
+    *schema_state.worker.step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     let outcome = recover_ddl_action(|| {
         // Go `runOneJobStep`: mock for run ddl job panic, under its recover.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob");
@@ -3336,10 +3348,58 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
     }
     // Go `transitOneJobStep`, after `runOneJobStep`.
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", &mut active.job);
+    // Go `resolveStepOutcome` / `applyStepOutcome` (2098c6222d2): a panic,
+    // a handler's explicit outcome, or a migrated action's result decides
+    // whether the step's writes go, whether the job returns to its entry
+    // baseline (keeping the step's diagnostics), and how the job concludes.
+    let explicit_outcome =
+        schema_state.worker.step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let resolved = step_savepoint::resolve_step_outcome(
+        &active.job,
+        explicit_outcome,
+        step_savepoint::RunStepResult {
+            ver: step.write.schema_version,
+            update_raw_args: step.update_raw_args,
+            panicked,
+            // Go `convertJob2RollbackJob`: "If job is cancelled, we
+            // shouldn't return an error" -- a cancellation that rolled the
+            // job back or cancelled it returns nil.
+            err: if cancelling && matches!(active.job.state, JobState::ROLLINGBACK | JobState::CANCELLED) {
+                None
+            } else {
+                step.run_error.clone()
+            },
+        },
+    );
+    let outcome_finish = match resolved {
+        Some(outcome) => {
+            if outcome.discard_writes {
+                step.write = job_only_write(ddl_job_id, Vec::new());
+                schema_state.worker.step_buffer.restore(schema_state.worker.step_start);
+            }
+            step.update_raw_args = outcome.update_raw_args;
+            if outcome.restore_entry_job {
+                active.job = step_savepoint::restore_job(&entry_job_bytes, &active.job, outcome.apply_job_delta)?;
+                // Restored baseline jobs only carry RawArgs, so updating or
+                // recovering must not serialize nil args over RawArgs.
+                step.update_raw_args = false;
+            }
+            if outcome.discard_writes {
+                tidb_failpoint::inject_call(
+                    "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint",
+                    &mut active.job,
+                );
+            }
+            step.run_error = outcome.err;
+            Some(outcome.finish)
+        }
+        None => None,
+    };
     // Go `transitOneJobStep`: an errored or cancelled step whose handler set
     // `mustRollbackTxnOnError` discards all its mutations, its session's
     // statements and a rollback's included.
-    if (step.run_error.is_some() || active.job.state == JobState::CANCELLED)
+    if outcome_finish.is_none()
+        && (step.run_error.is_some() || active.job.state == JobState::CANCELLED)
         && schema_state.worker.step_ctx.must_rollback_txn_on_error.load(std::sync::atomic::Ordering::Acquire)
     {
         step.write = job_only_write(ddl_job_id, Vec::new());
@@ -3362,7 +3422,12 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
     }
     // Go resets the action's transaction before handleJobDone on cancellation.
     // This also covers rollback handlers that cancel without a fresh error.
-    if active.job.state == JobState::CANCELLED {
+    // An outcome finalizes the job only when it says so.
+    let finalize = match outcome_finish {
+        Some(finish) => finish == step_savepoint::StepFinishAction::FinalizeJob,
+        None => active.job.state == JobState::CANCELLED,
+    };
+    if finalize && active.job.state == JobState::CANCELLED {
         // Go: the PD groups go before the cancellation commits; if the commit
         // fails, the job runs again and repeats this idempotent cleanup. The
         // step's own writes are discarded, so this reads the metadata the
@@ -3382,9 +3447,18 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         )
         .map(PersistedDdlJobPlan::Step);
     }
+    if finalize {
+        // Go `handleJobDone` for a finalized outcome of a job that is not
+        // cancelled.
+        return finish_persisted_ddl_job(&mut active, start_ts, &session).map(PersistedDdlJobPlan::Step);
+    }
     // Go transitOneJobStep discards failed forward metadata, but keeps a
     // handled rollback's mutations. The job/error checkpoint survives both.
-    if step.run_error.is_some() && !active.job.is_rollingback() && !active.job.is_rollback_done() {
+    if outcome_finish.is_none()
+        && step.run_error.is_some()
+        && !active.job.is_rollingback()
+        && !active.job.is_rollback_done()
+    {
         step.write = job_only_write(ddl_job_id, Vec::new());
         // The statements the failed handler ran on `w.sess` go too.
         schema_state.worker.step_buffer.restore(schema_state.worker.step_start);

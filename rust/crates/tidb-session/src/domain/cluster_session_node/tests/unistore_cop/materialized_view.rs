@@ -3900,7 +3900,7 @@ fn test_materialized_view_output_log_modify_column() {
 /// Go master `TestMaterializedViewOutputLogModifyColumnBatchRollback`
 /// (`mview_output_column_test.go`): a batched MODIFY COLUMN sub-job failing
 /// after an earlier one staged the base, view and log changes discards the
-/// whole step (`mustRollbackTxnOnError`), and the job rolls back with its
+/// whole step (the step savepoint), and the job rolls back with its
 /// restored sub-jobs.
 #[test]
 fn test_materialized_view_output_log_modify_column_batch_rollback() {
@@ -3937,7 +3937,8 @@ fn test_materialized_view_output_log_modify_column_batch_rollback() {
             }
         }
     });
-    let _after = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError", {
+    // Go master 2098c6222d2: the outer step savepoint discards the batch.
+    let _after = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", {
         let (observed, failed_job_id) = (Arc::clone(&observed), Arc::clone(&failed_job_id));
         move |job| {
             let job = job.downcast_mut::<tidb_model::Job>().unwrap();

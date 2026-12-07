@@ -1270,12 +1270,12 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                 *job_w.job.as_ref().unwrap().write() = *job;
                 step_committed = true;
                 if let Some((error, error_count)) = committed.run_error {
-                    // Go master 727915525b9: a non-retryable error skips the
-                    // sleep unless the job is in a non-rollbackable state and
-                    // must keep retrying to roll forward.
+                    // Go master 2098c6222d2: a non-retryable error skips the
+                    // sleep unless the job is rolling back or in a
+                    // non-rollbackable state and must keep retrying.
                     let roll_forward = {
                         let job = job_w.job.as_ref().unwrap().read();
-                        job.state == tidb_model::JobState::RUNNING && !job.is_rollbackable()
+                        job.is_rollingback() || (job.state == tidb_model::JobState::RUNNING && !job.is_rollbackable())
                     };
                     if is_retryable_job_error(
                         &error,

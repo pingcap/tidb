@@ -953,7 +953,10 @@ fn persisted_action_panic_preserves_checkpoint_and_discards_unfinished_metadata(
             assert_eq!(active.job.state, JobState::CANCELLING);
             assert_eq!(active.job.error_count, 1);
             assert!(active.job.error.is_none());
-            assert_eq!(active.job.last_schema_version, 55);
+            // Go master 2098c6222d2 (`TestStepSavepointPanicAndErrEntryTooLarge`):
+            // a panicked step returns the job to its entry baseline with
+            // LastSchemaVersion reset.
+            assert_eq!(active.job.last_schema_version, 0);
             assert_eq!(active.job.raw_args, raw);
             let done = plan_worker_step(&mut store, job.id, 20_000).unwrap();
             assert!(done.terminal);

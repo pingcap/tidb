@@ -1,0 +1,396 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Go `pkg/ddl/job_worker_test.go`'s step savepoint tests (2098c6222d2): a
+//! panicking sub-job step discards its writes and returns the job to its
+//! entry baseline, so rollbacks and roll-forwards still finish.
+
+use super::*;
+use std::sync::atomic::{AtomicBool, AtomicI64};
+use tidb_model::{ActionType, Job, JobState, TableInfo};
+
+const MOCK_PANIC: &str = "github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob";
+const BEFORE_STEP: &str = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep";
+
+fn job_arg(arg: &mut dyn std::any::Any) -> &mut Job {
+    arg.downcast_mut::<Job>().expect("the failpoint passes the job")
+}
+
+/// Go `armDDLStepPanic`: once armed, the next `onRunOneJobStep` makes the
+/// following `runOneJobStep` -- a sub-job's in a multi-schema step --
+/// panic once.
+fn arm_ddl_step_panic(msg: &str) -> (Arc<AtomicBool>, Arc<AtomicI64>, tidb_failpoint::Guard) {
+    let armed = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicI64::new(0));
+    let expr = format!("1*panic({msg:?})");
+    let guard = {
+        let (armed, hits) = (Arc::clone(&armed), Arc::clone(&hits));
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", move |_| {
+            if armed.swap(false, Ordering::SeqCst) {
+                hits.fetch_add(1, Ordering::SeqCst);
+                tidb_failpoint::enable(MOCK_PANIC, &expr).unwrap();
+            }
+        })
+    };
+    (armed, hits, guard)
+}
+
+/// Go `withDDLErrorCountLimit`: restores the limit on drop.
+struct ErrorCountLimit(String, Arc<std::sync::Mutex<crate::testkit::TestKit>>);
+
+fn with_ddl_error_count_limit(tk: &Arc<std::sync::Mutex<crate::testkit::TestKit>>, limit: i64) -> ErrorCountLimit {
+    let mut kit = tk.lock().unwrap();
+    let original = kit.must_query("select @@global.tidb_ddl_error_count_limit").rows()[0][0].clone();
+    kit.must_exec(&format!("set global tidb_ddl_error_count_limit = {limit}"));
+    ErrorCountLimit(original, Arc::clone(tk))
+}
+
+impl Drop for ErrorCountLimit {
+    fn drop(&mut self) {
+        self.1.lock().unwrap().must_exec(&format!("set global tidb_ddl_error_count_limit = {}", self.0));
+        tidb_failpoint::disable(MOCK_PANIC);
+    }
+}
+
+/// Go `ddl.GetHistoryJobByID`.
+fn history_job(tk: &mut crate::testkit::TestKit, job_id: i64) -> Job {
+    let hex = tk
+        .must_query(&format!("select hex(job_meta) from mysql.tidb_ddl_history where job_id = {job_id}"))
+        .rows()[0][0]
+        .clone();
+    let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    let mut job = Job::default();
+    job.decode(&bytes).unwrap();
+    job
+}
+
+/// Go `meta.NewMutator(txn).GetTable`: the durable table, non-public
+/// columns and indexes included.
+fn durable_table(stack: &UnistoreClusterStack, tk: &mut crate::testkit::TestKit, name: &str) -> TableInfo {
+    let catalog = stack.factory.catalog.get_latest();
+    let schema_id = catalog.schema_by_name("test").unwrap().read().id;
+    let table_id = catalog.table_info_by_name("test", name).expect(name).1.read().id;
+    let session = tk.session();
+    let domain = session.domain_services().unwrap().domain.upgrade().unwrap();
+    let ts = domain.transactions.fresh_timestamp().unwrap();
+    let mut meta = domain.get_snapshot_meta(ts).unwrap();
+    tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.table(schema_id, table_id))
+        .unwrap()
+        .expect("the table exists")
+}
+
+fn sub_states(job: &Job) -> Vec<JobState> {
+    job.multi_schema_info
+        .as_ref()
+        .map(|info| info.read().sub_jobs.handles().into_iter().flatten().map(|sub| sub.read().state).collect())
+        .unwrap_or_default()
+}
+
+fn column_names(info: &TableInfo) -> Vec<String> {
+    info.columns.handles().into_iter().flatten().map(|column| column.read().name.lowercase().to_owned()).collect()
+}
+
+/// Go `TestMultiSchemaRollbackSubJobPanicAdvancesAndFinishes`: a transient
+/// panic leaves both an active rollback and a pending rollback conversion
+/// eligible to finish cleanup.
+#[test]
+fn test_multi_schema_rollback_sub_job_panic_advances_and_finishes() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = testkit(&stack, 9401);
+    tk.must_exec("use test");
+    tk.must_exec("CREATE TABLE t (id INT, c1 INT)");
+    tk.must_exec("INSERT INTO t VALUES (1, 1), (2, 1)");
+
+    let (arm, _hits, _panic) = arm_ddl_step_panic("injected rollback panic");
+    let state = Arc::new(std::sync::Mutex::new((0_i64, 0_u8)));
+    let saw_sub0_panic = Arc::new(AtomicBool::new(false));
+    let saw_sub0_cancelled = Arc::new(AtomicBool::new(false));
+    let _hook = {
+        let (state, saw_sub0_panic, saw_sub0_cancelled, arm) =
+            (Arc::clone(&state), Arc::clone(&saw_sub0_panic), Arc::clone(&saw_sub0_cancelled), Arc::clone(&arm));
+        tidb_failpoint::enable_call_for_test(BEFORE_STEP, move |arg| {
+            let job = job_arg(arg);
+            if job.type_ != ActionType::ACTION_MULTI_SCHEMA_CHANGE {
+                return;
+            }
+            let mut state = state.lock().unwrap();
+            state.0 = job.id;
+            let subs = sub_states(job);
+            if !job.is_rollingback() || subs.len() != 2 {
+                return;
+            }
+            if subs[0] == JobState::CANCELLED {
+                saw_sub0_cancelled.store(true, Ordering::SeqCst);
+            }
+            let sub1_finished = job.multi_schema_info.as_ref().unwrap().read().sub_jobs.handles()[1]
+                .as_ref()
+                .unwrap()
+                .read()
+                .is_finished();
+            match state.1 {
+                0 if subs[1] == JobState::ROLLINGBACK => {
+                    state.1 = 1;
+                    arm.store(true, Ordering::SeqCst);
+                }
+                1 if sub1_finished && subs[0] == JobState::CANCELLING => {
+                    state.1 = 2;
+                    saw_sub0_panic.store(true, Ordering::SeqCst);
+                    arm.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        })
+    };
+
+    assert!(tk.exec_to_err("ALTER TABLE t ADD COLUMN c2 INT, ADD UNIQUE INDEX idx(c1)").is_some());
+    let (job_id, panic_stage) = *state.lock().unwrap();
+    assert_eq!(panic_stage, 2);
+    assert!(saw_sub0_panic.load(Ordering::SeqCst));
+    assert!(!saw_sub0_cancelled.load(Ordering::SeqCst), "transient panic in Cancelling must not skip rollback");
+
+    // The durable table has no residual c2 column, non-public ones included.
+    let durable = durable_table(&stack, &mut tk, "t");
+    assert_eq!(column_names(&durable), ["id", "c1"]);
+    assert!(durable.indices.is_empty(), "rollback must remove the non-public unique index");
+
+    let history = history_job(&mut tk, job_id);
+    assert_eq!(history.state, JobState::ROLLBACK_DONE);
+    assert!(history.error.is_some());
+    assert_eq!(sub_states(&history), [JobState::ROLLBACK_DONE, JobState::ROLLBACK_DONE]);
+    tk.must_exec("ADMIN CHECK TABLE t");
+    // A subsequent ADD INDEX builds its own definition with the reused name.
+    tk.must_exec("ALTER TABLE t ADD INDEX idx(id)");
+    tk.must_query(
+        "SELECT column_name, non_unique FROM information_schema.statistics \
+         WHERE table_schema = 'test' AND table_name = 't' AND index_name = 'idx'",
+    )
+    .check(["id 1"]);
+}
+
+/// Go `TestMultiSchemaPanicRecoveryAndCancellation`'s "cancelling rollback
+/// sub-job panics past error count limit still completes cleanup".
+#[test]
+fn test_multi_schema_cancelling_sub_job_panics_past_limit() {
+    let (stack, _users) = cop_backed_stack();
+    let tk = Arc::new(std::sync::Mutex::new(testkit(&stack, 9402)));
+    tk.lock().unwrap().must_exec("use test");
+    tk.lock().unwrap().must_exec("CREATE TABLE t2 (id INT, c1 INT)");
+    tk.lock().unwrap().must_exec("INSERT INTO t2 VALUES (1, 1), (2, 1)");
+    let _limit = with_ddl_error_count_limit(&tk, 2);
+
+    let (arm, cancelling_panics, _panic) = arm_ddl_step_panic("injected cancelling panic past limit");
+    let job_id = Arc::new(AtomicI64::new(0));
+    let armed_panics = Arc::new(AtomicI64::new(0));
+    let saw_over_limit = Arc::new(AtomicBool::new(false));
+    let _hook = {
+        let (job_id, armed_panics, saw_over_limit, arm) =
+            (Arc::clone(&job_id), Arc::clone(&armed_panics), Arc::clone(&saw_over_limit), Arc::clone(&arm));
+        tidb_failpoint::enable_call_for_test(BEFORE_STEP, move |arg| {
+            let job = job_arg(arg);
+            if job.type_ != ActionType::ACTION_MULTI_SCHEMA_CHANGE {
+                return;
+            }
+            job_id.store(job.id, Ordering::SeqCst);
+            let subs = sub_states(job);
+            if job.is_rollingback() && subs.len() == 2 {
+                let sub1_finished = job.multi_schema_info.as_ref().unwrap().read().sub_jobs.handles()[1]
+                    .as_ref()
+                    .unwrap()
+                    .read()
+                    .is_finished();
+                if sub1_finished && subs[0] == JobState::CANCELLING {
+                    if job.error_count > 2 {
+                        saw_over_limit.store(true, Ordering::SeqCst);
+                    }
+                    if armed_panics.fetch_add(1, Ordering::SeqCst) + 1 <= 3 {
+                        arm.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        })
+    };
+
+    let mut kit = tk.lock().unwrap();
+    assert!(kit.exec_to_err("ALTER TABLE t2 ADD COLUMN c2 INT, ADD UNIQUE INDEX idx(c1)").is_some());
+    assert_eq!(cancelling_panics.load(Ordering::SeqCst), 3);
+    assert!(saw_over_limit.load(Ordering::SeqCst), "pending Cancelling sub-job must stay retryable past error count limit");
+
+    let durable = durable_table(&stack, &mut kit, "t2");
+    assert_eq!(column_names(&durable), ["id", "c1"]);
+    assert!(durable.indices.is_empty());
+
+    let history = history_job(&mut kit, job_id.load(Ordering::SeqCst));
+    assert_eq!(history.state, JobState::ROLLBACK_DONE);
+    assert!(history.error.is_some());
+    assert!(history.error_count > 2);
+    assert_eq!(sub_states(&history), [JobState::ROLLBACK_DONE, JobState::ROLLBACK_DONE]);
+    kit.must_exec("ADMIN CHECK TABLE t2");
+}
+
+/// Go `TestMultiSchemaPanicRecoveryAndCancellation`'s "non-revertible
+/// sub-job panics past error count limit still rolls forward".
+#[test]
+fn test_multi_schema_non_revertible_sub_job_panics_past_limit() {
+    let (stack, _users) = cop_backed_stack();
+    let tk = Arc::new(std::sync::Mutex::new(testkit(&stack, 9403)));
+    tk.lock().unwrap().must_exec("use test");
+    tk.lock().unwrap().must_exec("CREATE TABLE t4 (id INT PRIMARY KEY, c1 INT, INDEX idx_c1(c1))");
+    tk.lock().unwrap().must_exec("INSERT INTO t4 VALUES (1, 10), (2, 20)");
+    let _limit = with_ddl_error_count_limit(&tk, 2);
+
+    let (arm, panic_hits, _panic) = arm_ddl_step_panic("injected non-revertible panic past limit");
+    let job_id = Arc::new(AtomicI64::new(0));
+    let armed_panics = Arc::new(AtomicI64::new(0));
+    let saw_over_limit = Arc::new(AtomicBool::new(false));
+    let _hook = {
+        let (job_id, armed_panics, saw_over_limit, arm) =
+            (Arc::clone(&job_id), Arc::clone(&armed_panics), Arc::clone(&saw_over_limit), Arc::clone(&arm));
+        tidb_failpoint::enable_call_for_test(BEFORE_STEP, move |arg| {
+            let job = job_arg(arg);
+            if job.type_ != ActionType::ACTION_MULTI_SCHEMA_CHANGE {
+                return;
+            }
+            job_id.store(job.id, Ordering::SeqCst);
+            if job.multi_schema_info.as_ref().is_some_and(|info| !info.read().revertible) {
+                if job.error_count > 2 {
+                    saw_over_limit.store(true, Ordering::SeqCst);
+                }
+                if armed_panics.fetch_add(1, Ordering::SeqCst) + 1 <= 3 {
+                    arm.store(true, Ordering::SeqCst);
+                }
+            }
+        })
+    };
+
+    let mut kit = tk.lock().unwrap();
+    kit.must_exec("ALTER TABLE t4 DROP COLUMN c1, COMMENT = 'done'");
+    assert_eq!(panic_hits.load(Ordering::SeqCst), 3);
+    assert!(saw_over_limit.load(Ordering::SeqCst), "non-revertible job must stay retryable past error count limit");
+
+    let durable = durable_table(&stack, &mut kit, "t4");
+    assert_eq!(column_names(&durable), ["id"]);
+    assert!(durable.indices.is_empty());
+    assert_eq!(durable.comment, "done");
+
+    let history = history_job(&mut kit, job_id.load(Ordering::SeqCst));
+    assert_eq!(history.state, JobState::SYNCED);
+    assert_eq!(history.error_count, 3);
+    kit.must_exec("ADMIN CHECK TABLE t4");
+}
+
+/// Go `TestStepSavepointPanicAndErrEntryTooLarge`'s "panic resets
+/// LastSchemaVersion and preserves error count on retry" and "panic
+/// exceeding error count limit finalizes directly".
+#[test]
+fn test_step_savepoint_panic() {
+    let (stack, _users) = cop_backed_stack();
+    let tk = Arc::new(std::sync::Mutex::new(testkit(&stack, 9404)));
+    tk.lock().unwrap().must_exec("use test");
+
+    // panic resets LastSchemaVersion and preserves error count on retry
+    tk.lock().unwrap().must_exec("CREATE TABLE t (a INT)");
+    {
+        let _limit = with_ddl_error_count_limit(&tk, 2);
+        let retry = Arc::new(std::sync::Mutex::new(None::<(JobState, i64, i64)>));
+        let job_id = Arc::new(AtomicI64::new(0));
+        let _hook = {
+            let (retry, job_id) = (Arc::clone(&retry), Arc::clone(&job_id));
+            tidb_failpoint::enable_call_for_test(BEFORE_STEP, move |arg| {
+                let job = job_arg(arg);
+                if job.type_ != ActionType::ACTION_ADD_COLUMN {
+                    return;
+                }
+                job_id.store(job.id, Ordering::SeqCst);
+                let mut retry = retry.lock().unwrap();
+                if job.error_count == 1 && retry.is_none() {
+                    *retry = Some((job.state, job.last_schema_version, job.error_count));
+                }
+            })
+        };
+        let _panic = tidb_failpoint::enable_for_test(MOCK_PANIC, r#"1*panic("injected step panic")"#);
+        let mut kit = tk.lock().unwrap();
+        let error = kit.exec_to_err("ALTER TABLE t ADD COLUMN b INT").expect("the job is cancelled");
+        assert!(error.to_string().contains("Cancelled DDL job"), "{error}");
+        assert_eq!(*retry.lock().unwrap(), Some((JobState::CANCELLING, 0, 1)));
+        let history = history_job(&mut kit, job_id.load(Ordering::SeqCst));
+        assert_eq!(history.state, JobState::CANCELLED);
+        assert!(history.error.is_some());
+        assert_eq!(column_names(&durable_table(&stack, &mut kit, "t")), ["a"]);
+        kit.must_exec("CREATE TABLE t_after (id INT)");
+    }
+
+    // panic exceeding error count limit finalizes directly
+    tk.lock().unwrap().must_exec("CREATE TABLE t2 (a INT)");
+    let _limit = with_ddl_error_count_limit(&tk, 0);
+    let job_id = Arc::new(AtomicI64::new(0));
+    let _hook = {
+        let job_id = Arc::clone(&job_id);
+        tidb_failpoint::enable_call_for_test(BEFORE_STEP, move |arg| {
+            let job = job_arg(arg);
+            if job.type_ == ActionType::ACTION_ADD_COLUMN {
+                job_id.store(job.id, Ordering::SeqCst);
+            }
+        })
+    };
+    let _panic = tidb_failpoint::enable_for_test(MOCK_PANIC, r#"1*panic("injected fatal panic")"#);
+    let mut kit = tk.lock().unwrap();
+    let error = kit.exec_to_err("ALTER TABLE t2 ADD COLUMN b INT").expect("the job is cancelled");
+    assert!(
+        error.to_string().contains("panic in handling DDL logic and error count beyond the limitation 0, cancelled"),
+        "{error}"
+    );
+    let history = history_job(&mut kit, job_id.load(Ordering::SeqCst));
+    assert_eq!(history.state, JobState::CANCELLED);
+}
+
+/// Go `discardRevertibleSubJobFailure` with a panicked sub-job: a panic in a
+/// revertible sub-job moving forward turns it cancelling, which rolls the
+/// whole job back, while the step's writes are discarded.
+#[test]
+fn test_multi_schema_revertible_sub_job_panic_rolls_back() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = testkit(&stack, 9405);
+    tk.must_exec("use test");
+    tk.must_exec("CREATE TABLE t (id INT, c1 INT)");
+    tk.must_exec("INSERT INTO t VALUES (1, 1), (2, 1)");
+
+    let (arm, hits, _panic) = arm_ddl_step_panic("injected forward panic");
+    let job_id = Arc::new(AtomicI64::new(0));
+    let armed = Arc::new(AtomicBool::new(false));
+    let _hook = {
+        let (job_id, armed, arm) = (Arc::clone(&job_id), Arc::clone(&armed), Arc::clone(&arm));
+        tidb_failpoint::enable_call_for_test(BEFORE_STEP, move |arg| {
+            let job = job_arg(arg);
+            if job.type_ != ActionType::ACTION_MULTI_SCHEMA_CHANGE {
+                return;
+            }
+            job_id.store(job.id, Ordering::SeqCst);
+            let revertible = job.multi_schema_info.as_ref().is_some_and(|info| info.read().revertible);
+            if revertible && !job.is_rollingback() && !armed.swap(true, Ordering::SeqCst) {
+                arm.store(true, Ordering::SeqCst);
+            }
+        })
+    };
+
+    let error = tk.exec_to_err("ALTER TABLE t ADD COLUMN c2 INT, ADD INDEX idx(c1)").expect("the job rolls back");
+    assert!(error.to_string().contains("Cancelled DDL job"), "{error}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let history = history_job(&mut tk, job_id.load(Ordering::SeqCst));
+    assert_eq!(history.state, JobState::ROLLBACK_DONE);
+    assert!(history.error.is_some());
+    let durable = durable_table(&stack, &mut tk, "t");
+    assert_eq!(column_names(&durable), ["id", "c1"]);
+    assert!(durable.indices.is_empty());
+    tk.must_exec("ADMIN CHECK TABLE t");
+}

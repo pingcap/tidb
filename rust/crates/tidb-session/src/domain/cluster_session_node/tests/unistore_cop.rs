@@ -77,6 +77,7 @@ mod index_ranges;
 mod index_tests;
 mod indexes;
 mod infoschema_v2;
+mod job_worker_tests;
 mod joins;
 mod lockstats;
 mod masking_policy;
