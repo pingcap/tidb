@@ -435,6 +435,20 @@ pub fn do_match_customized(
     do_match_units(go_chars(input.as_ref()), weights, types, matcher)
 }
 
+/// Go `DoMatchByIndex`: matches a string of `len_chars` units against a
+/// compiled pattern when the caller owns the unit representation. `matcher`
+/// reports whether the unit at `str_idx` equals the pattern unit at
+/// `pat_idx`; it is only called for literal units.
+pub fn do_match_by_index(
+    len_pat_weights: usize,
+    len_chars: usize,
+    pat_types: &[PatternType],
+    matcher: impl Fn(usize, usize) -> bool,
+) -> bool {
+    let pattern_indexes: Vec<usize> = (0..len_pat_weights).collect();
+    do_match_units(0..len_chars, &pattern_indexes, pat_types, matcher)
+}
+
 fn do_match_units<T: Copy, I: Iterator<Item = T> + Clone>(
     mut input: I,
     weights: &[T],

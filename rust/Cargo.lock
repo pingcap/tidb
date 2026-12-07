@@ -9327,6 +9327,7 @@ dependencies = [
  "tidb-planner-property",
  "tidb-ranger",
  "tidb-stats",
+ "tidb-stringutil",
  "tidb-tablecodec",
  "tidb-vardef",
  "tidb-variable",

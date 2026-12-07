@@ -33,6 +33,7 @@ pub mod collate_errors;
 pub mod current_time;
 pub mod char_length;
 mod collation;
+pub mod sort_key_pattern;
 mod compare;
 pub mod conversion_context;
 pub mod datum_text;
