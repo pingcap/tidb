@@ -35,17 +35,46 @@ use tidb_table::partition_routing::StorageClass;
 /// Go `model.StorageClassDef`, decoded from the written JSON.
 #[derive(Clone, Debug, Default)]
 pub struct StorageClassDef {
-    tier: String,
-    names_in: Vec<String>,
-    less_than: Option<String>,
-    values_in: Vec<String>,
-    transitions: Vec<StorageClassTransitRule>,
+    pub(crate) tier: String,
+    pub(crate) names_in: Vec<String>,
+    pub(crate) less_than: Option<String>,
+    pub(crate) values_in: Vec<String>,
+    pub(crate) transitions: Vec<StorageClassTransitRule>,
 }
 
 impl StorageClassDef {
     fn has_no_scope_def(&self) -> bool {
         self.names_in.is_empty() && self.less_than.is_none() && self.values_in.is_empty()
     }
+
+    /// Go `Tier`.
+    #[must_use]
+    pub fn tier(&self) -> &str {
+        &self.tier
+    }
+
+    /// Go `LessThan`.
+    #[must_use]
+    pub fn less_than(&self) -> Option<&str> {
+        self.less_than.as_deref()
+    }
+
+    /// Go `Transitions`.
+    #[must_use]
+    pub fn transitions(&self) -> &[StorageClassTransitRule] {
+        &self.transitions
+    }
+}
+
+/// What Go's storage class code reads from `tbInfo.Partition`: the method
+/// with its bound types (`kind`, from `Type`, `Columns` and the columns'
+/// types) and the expression text (`Expr`).
+#[derive(Clone, Copy)]
+pub struct StorageClassPartitionKey<'a> {
+    /// The method and the bound types.
+    pub kind: &'a PartitionKind,
+    /// Go `PartitionInfo.Expr`.
+    pub expr: &'a str,
 }
 
 /// Go `model.ParseEngineAttributeFromString` wrapped in
@@ -484,10 +513,11 @@ pub fn build_storage_class_for_table(defs: &[StorageClassDef]) -> StorageClass {
 pub fn rebuild_storage_class_for_partitions(
     engine_attribute: &str,
     spec: &PartitionExpr,
+    expr: &str,
     definitions: &mut [PartitionDefinition],
     ctx: &tidb_metabuild::Context,
 ) -> Result<(), MysqlError> {
-    if let Some(classes) = partition_storage_classes(engine_attribute, spec, definitions, ctx)? {
+    if let Some(classes) = partition_storage_classes(engine_attribute, spec, expr, definitions, ctx)? {
         for (definition, (tier, transitions)) in definitions.iter_mut().zip(classes) {
             definition.storage_class_tier = tier;
             definition.storage_class_transitions = transitions.into();
@@ -497,10 +527,12 @@ pub fn rebuild_storage_class_for_partitions(
 }
 
 /// The classes [`rebuild_storage_class_for_partitions`] assigns, one per
-/// definition, or `None` when the attribute names no storage class.
+/// definition, or `None` when the attribute names no storage class. `expr`
+/// is Go `PartitionInfo.Expr` of the key `spec` was built from.
 pub fn partition_storage_classes(
     engine_attribute: &str,
     spec: &PartitionExpr,
+    expr: &str,
     definitions: &[PartitionDefinition],
     ctx: &tidb_metabuild::Context,
 ) -> Result<Option<Vec<StorageClass>>, MysqlError> {
@@ -508,7 +540,13 @@ pub fn partition_storage_classes(
         return Ok(None);
     };
     let definitions = definitions.iter().collect::<Vec<_>>();
-    build_storage_class_for_partitions(&settings, &spec.kind, &definitions, ctx).map(Some)
+    build_storage_class_for_partitions(
+        &settings,
+        StorageClassPartitionKey { kind: &spec.kind, expr },
+        &definitions,
+        ctx,
+    )
+    .map(Some)
 }
 
 /// The partition method as `checkStorageClassPartitionScope` reads it from
@@ -531,44 +569,144 @@ fn partition_method(kind: &PartitionKind) -> PartitionMethod {
 }
 
 /// Go `BuildStorageClassForPartitions`: the class of every definition in
-/// `partitions`, in order. `kind` supplies the method and, for `less_than`,
+/// `partitions`, in order. `key` supplies the method and, for `less_than`,
 /// the RANGE expression's signedness or the RANGE COLUMNS column type.
 pub fn build_storage_class_for_partitions(
     defs: &[StorageClassDef],
-    kind: &PartitionKind,
+    key: StorageClassPartitionKey<'_>,
     partitions: &[&PartitionDefinition],
     ctx: &tidb_metabuild::Context,
 ) -> Result<Vec<StorageClass>, MysqlError> {
-    for def in defs {
-        check_storage_class_partition_scope(kind, partitions, def)?;
-    }
-    let default_def = defs.iter().find(|def| def.has_no_scope_def());
+    let evaluator = StorageClassPartitionEvaluator::new(
+        key,
+        partitions,
+        defs,
+        crate::storage_class_interval::storage_class_interval_now(),
+        ctx,
+    )?;
     let mut classes = Vec::with_capacity(partitions.len());
-    'partitions: for partition in partitions {
-        for def in defs.iter().filter(|def| !def.has_no_scope_def()) {
-            let matched = (!def.names_in.is_empty()
-                && def
-                    .names_in
-                    .contains(&tidb_hack::go_to_lower(partition.name.original())))
-                || match &def.less_than {
-                    Some(less_than) => {
-                        is_partition_match_less_than(kind, partition, less_than, ctx)?
-                    }
-                    None => false,
-                }
-                || (!def.values_in.is_empty()
-                    && is_partition_match_values_in(partition, &def.values_in));
-            if matched {
-                classes.push((def.tier.clone(), def.transitions.clone()));
-                continue 'partitions;
-            }
-        }
-        classes.push(default_def.map_or_else(
+    for partition in partitions {
+        classes.push(evaluator.matching_def(partition)?.map_or_else(
             || (STORAGE_CLASS_TIER_DEFAULT.to_owned(), Vec::new()),
             |def| (def.tier.clone(), def.transitions.clone()),
         ));
     }
     Ok(classes)
+}
+
+/// Go `storageClassPartitionEvaluator`: decides partition storage classes
+/// without modifying table metadata. Interval `less_than` times are computed
+/// once per table.
+pub struct StorageClassPartitionEvaluator<'a> {
+    kind: &'a PartitionKind,
+    defs: &'a [StorageClassDef],
+    default_def: Option<&'a StorageClassDef>,
+    /// `less_than_literals[i]` is the `less_than` literal of `defs[i]`; an
+    /// interval is converted to the literal it stands for at the evaluation
+    /// time.
+    less_than_literals: Vec<String>,
+    /// `less_than_errs[i]` is the error of an interval in `defs[i]` that
+    /// cannot be converted. Like a literal that does not parse, it is
+    /// reported only when a partition reaches the rule, as older versions do.
+    less_than_errs: Vec<Option<MysqlError>>,
+    has_interval: bool,
+    ctx: &'a tidb_metabuild::Context,
+}
+
+impl<'a> StorageClassPartitionEvaluator<'a> {
+    /// Go `newStorageClassPartitionEvaluator`.
+    ///
+    /// # Errors
+    /// A definition whose scope does not fit the partition method.
+    pub fn new(
+        key: StorageClassPartitionKey<'a>,
+        partitions: &[&PartitionDefinition],
+        defs: &'a [StorageClassDef],
+        now: chrono::DateTime<chrono::Utc>,
+        ctx: &'a tidb_metabuild::Context,
+    ) -> Result<Self, MysqlError> {
+        let mut evaluator = Self {
+            kind: key.kind,
+            defs,
+            default_def: defs.iter().find(|def| def.has_no_scope_def()),
+            less_than_literals: vec![String::new(); defs.len()],
+            less_than_errs: vec![None; defs.len()],
+            has_interval: false,
+            ctx,
+        };
+        for (i, def) in defs.iter().enumerate() {
+            check_storage_class_partition_scope(key.kind, partitions, def)?;
+            let Some(less_than) = &def.less_than else {
+                continue;
+            };
+            evaluator.less_than_literals[i].clone_from(less_than);
+            let parsed = crate::storage_class_interval::parse_storage_class_interval(less_than);
+            // On a string key a value starting with INTERVAL is a boundary
+            // literal, as in older versions. New rules are checked on admission
+            // by checkStorageClassLessThanPartitionKey, and so is a key change by
+            // ALTER TABLE ... PARTITION BY.
+            if !matches!(parsed, Ok(None))
+                && crate::storage_class_interval::is_storage_class_string_range_key_for(key)
+            {
+                continue;
+            }
+            let interval = match parsed {
+                Err(error) => {
+                    evaluator.less_than_errs[i] = Some(error);
+                    continue;
+                }
+                Ok(None) => continue,
+                Ok(Some(interval)) => interval,
+            };
+            match crate::storage_class_interval::convert_storage_class_interval_to_less_than(key, interval, now) {
+                Ok(literal) => {
+                    evaluator.less_than_literals[i] = literal;
+                    evaluator.has_interval = true;
+                }
+                Err(error) => evaluator.less_than_errs[i] = Some(error),
+            }
+        }
+        Ok(evaluator)
+    }
+
+    /// Go `hasInterval`: some definition is an interval the key evaluates.
+    #[must_use]
+    pub fn has_interval(&self) -> bool {
+        self.has_interval
+    }
+
+    /// Go `matchingDef`: the first `names_in` definition naming the
+    /// partition, else the first `less_than` or `values_in` definition
+    /// matching it, else the table-level default definition, or `None` for
+    /// the default tier.
+    ///
+    /// # Errors
+    /// The reached rule's unconvertible interval or unparsable literal.
+    pub fn matching_def(&self, partition: &PartitionDefinition) -> Result<Option<&'a StorageClassDef>, MysqlError> {
+        let name = tidb_hack::go_to_lower(partition.name.original());
+        // Naming a partition explicitly wins over a range match regardless of
+        // rule order.
+        if let Some(def) = self.defs.iter().find(|def| def.names_in.contains(&name)) {
+            return Ok(Some(def));
+        }
+        for (i, def) in self.defs.iter().enumerate() {
+            if def.has_no_scope_def() {
+                continue;
+            }
+            if def.less_than.is_some() {
+                if let Some(error) = &self.less_than_errs[i] {
+                    return Err(error.clone());
+                }
+                if is_partition_match_less_than(self.kind, partition, &self.less_than_literals[i], self.ctx)? {
+                    return Ok(Some(def));
+                }
+            }
+            if !def.values_in.is_empty() && is_partition_match_values_in(partition, &def.values_in) {
+                return Ok(Some(def));
+            }
+        }
+        Ok(self.default_def)
+    }
 }
 
 /// Go `checkStorageClassPartitionScope`.
@@ -630,6 +768,37 @@ fn check_storage_class_partition_scope(
         }
     }
     Ok(())
+}
+
+/// Go `checkStorageClassLessThanValue`: `less_than` can be compared with
+/// the RANGE partition key. It compares `less_than` with 0 on an integer key,
+/// or with itself on a RANGE COLUMNS key quoted the way matching quotes it,
+/// so that a parse error can only come from `less_than`.
+pub(crate) fn check_storage_class_less_than_value(
+    kind: &PartitionKind,
+    less_than: &str,
+    ctx: &tidb_metabuild::Context,
+) -> Result<(), MysqlError> {
+    let mut left = "0".to_owned();
+    if matches!(kind, PartitionKind::RangeColumns { .. }) {
+        left = less_than.to_owned();
+        if !is_single_quoted_partition_value(&left)
+            && !left.eq_ignore_ascii_case(tidb_table::partition_metadata::PARTITION_MAX_VALUE)
+        {
+            left = wrap_in_single_quotes(&left);
+        }
+    }
+    compare_range_partition_values(kind, &left, less_than, ctx).map(|_| ())
+}
+
+/// Go `isSingleQuotedPartitionValue`.
+fn is_single_quoted_partition_value(value: &str) -> bool {
+    value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'')
+}
+
+/// Go `driver.WrapInSingleQuotes`.
+fn wrap_in_single_quotes(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
 /// Go `isPartitionMatchLessThan`: the partition's upper bound is at most the
@@ -735,11 +904,10 @@ fn compare_range_columns_partition_values(
     right: &str,
     ctx: &tidb_metabuild::Context,
 ) -> Result<i32, MysqlError> {
-    let right = if right.len() >= 2 && right.starts_with('\'') && right.ends_with('\'') {
+    let right = if is_single_quoted_partition_value(right) {
         right.to_owned()
     } else {
-        // Go `driver.WrapInSingleQuotes`.
-        format!("'{}'", right.replace('\\', "\\\\").replace('\'', "''"))
+        wrap_in_single_quotes(right)
     };
     let invalid = || {
         MysqlError::from_terror(

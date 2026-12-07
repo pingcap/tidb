@@ -600,6 +600,11 @@ set_global! {
     set_tidb_advancer_check_point_lag_limit => |s| if let Ok(d) = tidb_config_configtypes::parse_duration(s) {
         tidb_vardef::ADVANCER_CHECK_POINT_LAG_LIMIT.store(d, SeqCst);
     };
+    // Go master (74567244061) returns the parse error; the value is already
+    // validated as a duration.
+    set_tidb_storage_class_interval_recalc_period => |s| if let Ok(d) = tidb_config_configtypes::parse_duration(s) {
+        tidb_vardef::STORAGE_CLASS_INTERVAL_RECALC_PERIOD.store(d, SeqCst);
+    };
     // Go also resets the session's `TxnScope` to global on ON -> OFF; this
     // port has no local transaction scope.
     set_tidb_enable_local_txn => |s| tidb_vardef::ENABLE_LOCAL_TXN.store(on(s), SeqCst);

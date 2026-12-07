@@ -459,6 +459,11 @@ pub const DEF_TIDB_STMT_SUMMARY_INTERNAL_QUERY: bool = false;
 pub const DEF_TIDB_STMT_SUMMARY_REFRESH_INTERVAL: i64 = 1800;
 /// Go `DefTiDBStmtSummaryHistorySize` (= `24`).
 pub const DEF_TIDB_STMT_SUMMARY_HISTORY_SIZE: i64 = 24;
+/// Go `DefTiDBStorageClassTransitionHistorySize`.
+pub const DEF_TIDB_STORAGE_CLASS_TRANSITION_HISTORY_SIZE: i64 = 1000;
+/// Go master `DefTiDBStorageClassIntervalRecalcPeriod` (`24 * time.Hour`),
+/// in nanoseconds.
+pub const DEF_TIDB_STORAGE_CLASS_INTERVAL_RECALC_PERIOD: i64 = 24 * 60 * 60 * 1_000_000_000;
 /// Go `DefTiDBStmtSummaryMaxStmtCount` (= `3000`).
 pub const DEF_TIDB_STMT_SUMMARY_MAX_STMT_COUNT: i64 = 3000;
 /// Go `DefTiDBStmtSummaryMaxSQLLength` (= `32768`).

@@ -160,6 +160,7 @@ pub(crate) fn apply_aborted_step_diagnostics(restored: &mut Job, post_step: &Job
 /// the step's result.
 pub(crate) fn uses_step_outcome_contract(job: &Job) -> bool {
     job.type_ == tidb_model::ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE
+        || job.type_ == tidb_model::ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL
         || job.type_ == tidb_model::ActionType::ACTION_MULTI_SCHEMA_CHANGE
 }
 

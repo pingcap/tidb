@@ -47,7 +47,10 @@ pub const TOPOLOGY_SESSION_TTL: u64 = 45;
 pub const TOPOLOGY_TIME_TO_REFRESH: Duration = Duration::from_secs(30);
 
 /// Go `VersionInfo`.
+/// Go `json.Unmarshal` leaves a missing field at its zero value, hence
+/// `serde(default)`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
 pub struct VersionInfo {
     /// The server version.
     pub version: String,
@@ -59,6 +62,7 @@ pub struct VersionInfo {
 /// `ServerIDGetter` is carried as an optional closure exactly as Go's
 /// `json:"-"` function field: absent from the wire, rebound on decode.
 #[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct StaticInfo {
     /// Go's embedded `VersionInfo`.
     #[serde(flatten)]
@@ -103,6 +107,11 @@ pub struct StaticInfo {
     /// nodes omit it, and DDL then deletes retired groups post-commit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gc_affinity_groups: bool,
+    /// Go master `StorageClassInterval` (74567244061): this node evaluates
+    /// storage class `less_than` interval selectors. Older nodes omit it,
+    /// and new interval rules are rejected until every node advertises it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub storage_class_interval: bool,
 }
 
 impl std::fmt::Debug for StaticInfo {
@@ -125,6 +134,7 @@ impl std::fmt::Debug for StaticInfo {
             .field("schema_read_only", &self.schema_read_only)
             .field("disable_rpc", &self.disable_rpc)
             .field("gc_affinity_groups", &self.gc_affinity_groups)
+            .field("storage_class_interval", &self.storage_class_interval)
             .finish()
     }
 }
@@ -277,6 +287,7 @@ mod tests {
                 schema_read_only: false,
                 disable_rpc: false,
                 gc_affinity_groups: false,
+                storage_class_interval: false,
             },
             dynamic_info: DynamicInfo {
                 labels: [("foo".to_owned(), "bar".to_owned())].into_iter().collect(),
@@ -352,4 +363,18 @@ mod tests {
         assert!(!info.dynamic_info.labels.contains_key("only"));
         assert!(info.static_info.is_assumed() == false);
     }
+
+    /// Go `json.Unmarshal` of a partial server info, as the
+    /// `mockGetAllServerInfo` failpoint writes one: missing fields are zero.
+    #[test]
+    fn unmarshal_leaves_missing_fields_zero() {
+        let mut info = ServerInfo::default();
+        info.unmarshal(br#"{"storage_class_interval":true}"#).unwrap();
+        assert!(info.static_info.storage_class_interval);
+        assert!(info.static_info.id.is_empty());
+        let mut info = ServerInfo::default();
+        info.unmarshal(b"{}").unwrap();
+        assert!(!info.static_info.storage_class_interval);
+    }
 }
+

@@ -1294,13 +1294,14 @@ pub fn filter_ddl_jobs(all_ddl_jobs: &mut [Job], tables: &[metautil::Table]) -> 
     ddl_jobs
 }
 
-/// Go `DDLJobBlockListRule`: TiFlash replica and table lock jobs are not
-/// replayed.
+/// Go `DDLJobBlockListRule`: TiFlash replica, storage class interval
+/// recalculation and table lock jobs are not replayed.
 #[must_use]
 pub fn ddl_job_block_list_rule(job: &Job) -> bool {
     [
         ActionType::ACTION_SET_TI_FLASH_REPLICA,
         ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS,
+        ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL,
         ActionType::ACTION_LOCK_TABLE,
         ActionType::ACTION_UNLOCK_TABLE,
     ]

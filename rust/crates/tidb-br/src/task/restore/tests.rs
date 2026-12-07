@@ -443,3 +443,12 @@ fn check_table_existence_names_existing() {
         "{err}"
     );
 }
+
+/// Go master 74567244061 adds `ActionRecalculateStorageClassInterval` to
+/// `incrementalRestoreActionBlockList`: an owner-local recalculation is not
+/// replayed.
+#[test]
+fn block_list_skips_storage_class_interval_recalculation() {
+    assert!(ddl_job_block_list_rule(&job(ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL)));
+    assert!(!ddl_job_block_list_rule(&job(ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE)));
+}

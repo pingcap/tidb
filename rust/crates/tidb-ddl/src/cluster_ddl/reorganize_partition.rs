@@ -569,6 +569,16 @@ pub(super) fn on_reorganize_partition(
     let schema = active.job.schema_name.to_string();
     match active.job.schema_state {
         SchemaState::NONE => {
+            // Go master (74567244061): the rules can change after the SQL
+            // node checked them for the new key.
+            if active.job.type_ == ActionType::ACTION_ALTER_TABLE_PARTITIONING {
+                let mut new_info = info.clone_like_go();
+                new_info.partition = Some(GoShared::new(part_info.clone_like_go()));
+                tidb_ddl_build::storage_class_interval::check_storage_class_rules_for_new_partition_key(
+                    &info, &new_info,
+                )
+                .map_err(|error| cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)))?;
+            }
             if info.affinity.is_some() {
                 return Err(cancel_ddl_job(
                     active,

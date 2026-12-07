@@ -750,6 +750,7 @@ pub fn server_info_from_config(
             server_id_getter,
             schema_read_only: true,
             gc_affinity_groups: true,
+            storage_class_interval: true,
             ..crate::serverinfo::StaticInfo::default()
         },
         dynamic_info: crate::serverinfo::DynamicInfo {
@@ -1565,6 +1566,7 @@ mod tests {
         assert!(info.static_info.schema_read_only);
         // Go master 6cc48a0c639: the GC worker deletes retired affinity groups.
         assert!(info.static_info.gc_affinity_groups);
+        assert!(info.static_info.storage_class_interval);
     }
 
     /// Go `TestAssumedServerInfoSyncer`.

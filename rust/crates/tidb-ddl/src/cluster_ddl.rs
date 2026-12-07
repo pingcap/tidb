@@ -181,6 +181,15 @@ impl CreateTableBuild {
         )?;
         tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(info))
             .map_err(DdlAdmissionError::from_mysql_error)?;
+        // Go master (74567244061): CREATE TABLE ... LIKE copies a rule that
+        // was validated when it was set; this is the statement form.
+        tidb_ddl_build::storage_class_interval::check_storage_class_less_than_partition_key(
+            &info.engine_attribute,
+            info,
+        )
+        .map_err(DdlAdmissionError::from_mysql_error)?;
+        tidb_ddl_build::storage_class_interval::check_storage_class_interval_compatibility(&info.engine_attribute)
+            .map_err(DdlAdmissionError::from_mysql_error)?;
         tidb_ddl_build::table_info_build::set_create_table_split_policies(create, info)
     }
 }

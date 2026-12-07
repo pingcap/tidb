@@ -784,6 +784,15 @@ pub const TIDB_STMT_SUMMARY_REFRESH_INTERVAL: &str = "tidb_stmt_summary_refresh_
 /// TiDBStmtSummaryHistorySize indicates the history size of each statement summary.
 /// Go `TiDBStmtSummaryHistorySize`.
 pub const TIDB_STMT_SUMMARY_HISTORY_SIZE: &str = "tidb_stmt_summary_history_size";
+
+/// Go `TiDBStorageClassTransitionHistorySize`: the number of ended
+/// storage-class transitions retained in the system history table.
+pub const TIDB_STORAGE_CLASS_TRANSITION_HISTORY_SIZE: &str = "tidb_storage_class_transition_history_size";
+
+/// Go master `TiDBStorageClassIntervalRecalcPeriod` (74567244061): how often
+/// the DDL owner re-evaluates storage class `less_than` interval selectors.
+/// 0 disables the recalculation.
+pub const TIDB_STORAGE_CLASS_INTERVAL_RECALC_PERIOD: &str = "tidb_storage_class_interval_recalc_period";
 /// TiDBStmtSummaryMaxStmtCount indicates the max number of statements kept in memory.
 /// Go `TiDBStmtSummaryMaxStmtCount`.
 pub const TIDB_STMT_SUMMARY_MAX_STMT_COUNT: &str = "tidb_stmt_summary_max_stmt_count";

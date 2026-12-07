@@ -2149,3 +2149,24 @@ pub(super) fn tidb_gogc_tuner_min_value(
     }
     Ok(Validated { value: original.to_owned(), truncated: validated.truncated })
 }
+
+/// Go master's `tidb_storage_class_interval_recalc_period` Validation
+/// (74567244061): 0 disables the recalculation; other values are at least
+/// 10m. A negative value is rejected instead of silently disabling it.
+pub(super) fn tidb_storage_class_interval_recalc_period(
+    def: &SysVarDef,
+    validated: Validated,
+    original: &str,
+    scope: u8,
+    lookup: Lookup<'_>,
+) -> Result<Validated, ValidationError> {
+    if tidb_config_configtypes::parse_duration(original).is_ok_and(|original| original < 0) {
+        return Err(ValidationError::WrongValueWith(original.to_owned()));
+    }
+    const MIN_PERIOD: i64 = 10 * 60 * 1_000_000_000;
+    let period = tidb_config_configtypes::parse_duration(&validated.value).map_err(|_| ValidationError::WrongType)?;
+    if period > 0 && period < MIN_PERIOD {
+        return Ok(Validated { value: tidb_model::go_duration::format_go_duration(MIN_PERIOD), truncated: true });
+    }
+    Ok(validated)
+}

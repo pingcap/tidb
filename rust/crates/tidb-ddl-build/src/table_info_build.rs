@@ -749,6 +749,7 @@ fn build_table_info_with_column_types(
             crate::storage_class::rebuild_storage_class_for_partitions(
                 &table.engine_attribute,
                 &spec,
+                &metadata.expr,
                 &mut definitions,
                 context,
             )

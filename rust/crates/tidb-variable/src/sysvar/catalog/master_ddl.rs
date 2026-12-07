@@ -1,0 +1,59 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Go master's storage class DDL variables (74567244061): the interval
+//! recalculation period and the transition history size.
+
+use super::super::{SysVarDef, TypeFlag};
+
+pub(super) static ENTRIES: [SysVarDef; 2] = [
+    SysVarDef {
+        name: "tidb_storage_class_interval_recalc_period",
+        global_config_name: "",
+        scope: 1,
+        value: "24h0m0s",
+        var_type: TypeFlag::Duration,
+        read_only: false,
+        allow_auto_value: false,
+        min_value: 0,
+        max_value: 31536000000000000,
+        possible_values: &[],
+        auto_convert_negative_bool: false,
+        validation: Some(super::super::validation::tidb_storage_class_interval_recalc_period),
+        set_session: None,
+        set_global: Some(super::super::process_hooks::set_tidb_storage_class_interval_recalc_period),
+        get_session: None,
+        get_global: None,
+        get_state_value: None,
+    },
+    SysVarDef {
+        name: "tidb_storage_class_transition_history_size",
+        global_config_name: "",
+        scope: 1,
+        value: "1000",
+        var_type: TypeFlag::Int,
+        read_only: false,
+        allow_auto_value: false,
+        min_value: 100,
+        max_value: 100000,
+        possible_values: &[],
+        auto_convert_negative_bool: false,
+        validation: None,
+        set_session: None,
+        set_global: None,
+        get_session: None,
+        get_global: None,
+        get_state_value: None,
+    },
+];

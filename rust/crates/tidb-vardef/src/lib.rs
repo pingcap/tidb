@@ -142,6 +142,16 @@ pub static ENABLE_FAST_CREATE_TABLE: std::sync::atomic::AtomicBool =
 /// `!security.disconnect-on-expired-password` at startup.
 pub static IS_SAND_BOX_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Go master `StorageClassIntervalRecalcPeriod` (74567244061): the value of
+/// `tidb_storage_class_interval_recalc_period` in nanoseconds.
+pub static STORAGE_CLASS_INTERVAL_RECALC_PERIOD: AtomicI64 =
+    AtomicI64::new(defaults::DEF_TIDB_STORAGE_CLASS_INTERVAL_RECALC_PERIOD);
+
+/// Go master `SysVarCacheLoaded` (74567244061): this node has loaded the
+/// global system variable cache once. Before that, atomics kept by SetGlobal
+/// hooks hold their defaults instead of the values saved for the cluster.
+pub static SYS_VAR_CACHE_LOADED: AtomicBool = AtomicBool::new(false);
+
 /// Go `vardef.TableCacheLease`: the read lease of a cached table, in seconds.
 pub static TABLE_CACHE_LEASE: AtomicI64 = AtomicI64::new(defaults::DEF_TIDB_TABLE_CACHE_LEASE);
 

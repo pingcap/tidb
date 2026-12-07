@@ -1113,6 +1113,10 @@ where
     start_mode: crate::StartMode,
     /// Go `ddlCtx.schemaVersionManager`.
     schema_ver: Arc<crate::SchemaVersionManager>,
+    /// Go `ownerListener.ddlExecutor`'s job submitter, which the owner's
+    /// storage class interval recalculator submits through; bound before the
+    /// node campaigns.
+    submitter: std::sync::OnceLock<crate::job_submitter::JobSubmitter>,
 }
 
 impl<S> PersistedDdlScheduler<S>
@@ -1192,11 +1196,33 @@ where
         auto_ids: Arc<std::sync::OnceLock<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>>,
         start_mode: crate::StartMode,
         schema_ver: Arc<crate::SchemaVersionManager>,
+        submitter: Option<crate::job_submitter::JobSubmitter>,
     ) {
         must_reload_schemas(schema_sync.as_ref(), &stopped, DDL_SCHEDULER_INTERVAL);
         if stop.load(Ordering::Acquire) {
             return;
         }
+        // Go `jobScheduler.start`: the storage class interval recalculator
+        // runs once this owner has loaded the current schema snapshot
+        // (`markStorageClassTransitionReady`). Unlike the transition poller,
+        // recalculation only submits DDL jobs, so it runs in both kernels.
+        let (recalc_ctx, recalc_cancel) = GoContext::with_cancel(&server_state_context);
+        let recalculator = submitter.zip(schema_sync.info_cache()).map(|(submitter, info_cache)| {
+            let mut recalculator = crate::storage_class_interval_recalc::StorageClassIntervalRecalculator::new(
+                info_cache,
+                submitter,
+                Arc::clone(&ddl_job_done_ch_map),
+                Arc::clone(&opener),
+                timeout,
+                server_state_context.clone(),
+            );
+            let recalc_ctx = recalc_ctx.clone();
+            std::thread::Builder::new()
+                .name("ddl-storage-class-interval-recalc".to_owned())
+                .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
+                .spawn(move || recalculator.run(&recalc_ctx))
+                .expect("spawning the storage class interval recalculator")
+        });
         Self::refresh_server_state(server_state.as_ref(), &server_state_context, owner.as_ref());
         // Go `jobScheduler.runningJobs` and its worker pools: each job runs
         // on a worker of its own, beside jobs on other schema objects.
@@ -1449,9 +1475,14 @@ where
         if let Some((pool, sess_ctx)) = se {
             pool.put(sess_ctx);
         }
-        // Go `jobScheduler.close`: `s.wg.Wait()` for the job workers.
+        // Go `jobScheduler.close`: `s.cancel(...)` and `s.wg.Wait()` for the
+        // job workers and the recalculator.
+        recalc_cancel.cancel();
         for worker in job_workers {
             let _ = worker.join();
+        }
+        if let Some(recalculator) = recalculator {
+            let _ = recalculator.join();
         }
     }
 }
@@ -1522,6 +1553,7 @@ where
                 let auto_ids = Arc::clone(&self.auto_ids);
                 let start_mode = self.start_mode;
                 let schema_ver = Arc::clone(&self.schema_ver);
+                let submitter = self.submitter.get().cloned();
                 let owner = self
                     .owner
                     .lock()
@@ -1550,6 +1582,7 @@ where
                         auto_ids,
                         start_mode,
                         schema_ver,
+                        submitter,
                     )
                 }
             })
@@ -1806,7 +1839,15 @@ where
             schema_ver: Arc::new(crate::SchemaVersionManager::new(Arc::new(
                 tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&opener), timeout),
             ))),
+            submitter: std::sync::OnceLock::new(),
         });
+        let submitter = crate::job_submitter::JobSubmitter::start(
+            Arc::clone(&scheduler.opener),
+            Arc::clone(&scheduler.session_pool),
+            scheduler.timeout,
+            Arc::clone(&scheduler.ddl_job_done_ch_map),
+        );
+        let _ = scheduler.submitter.set(submitter.clone());
         let owner: Arc<dyn tidb_owner::Manager> = match (global_owner.as_ref(), notifier.as_ref()) {
             (Some(manager), _) => manager.owner_manager(),
             (None, Some(etcd)) => Arc::new(tidb_owner::OwnerManager::new(
@@ -1843,12 +1884,7 @@ where
             timeout,
             notifier,
             schema_sync,
-            submitter: crate::job_submitter::JobSubmitter::start(
-                Arc::clone(&scheduler.opener),
-                Arc::clone(&scheduler.session_pool),
-                scheduler.timeout,
-                Arc::clone(&scheduler.ddl_job_done_ch_map),
-            ),
+            submitter,
             scheduler,
             owner,
             owner_is_global: global_owner.is_some(),

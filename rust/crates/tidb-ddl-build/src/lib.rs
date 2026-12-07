@@ -32,6 +32,7 @@ pub mod check_constraint;
 pub mod constraint_names;
 pub mod split_region;
 pub mod storage_class;
+pub mod storage_class_interval;
 pub mod modify_column_change;
 pub mod modify_column_type;
 pub mod partition_interval;

@@ -177,7 +177,11 @@ fn test_resolve_step_outcome_contracts() {
     assert!(matches!(&outcome.err, Some(DdlPlanError::Source(error)) if tidb_dbterror::ERR_PAUSED_DDL_JOB.equal(Some(error as &(dyn std::error::Error + 'static)))));
 
     // migrated actions default by result
-    for type_ in [ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE, ActionType::ACTION_MULTI_SCHEMA_CHANGE] {
+    for type_ in [
+        ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE,
+        ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL,
+        ActionType::ACTION_MULTI_SCHEMA_CHANGE,
+    ] {
         let mut migrated = job(type_, JobState::RUNNING);
         let out = resolve_step_outcome(&migrated, None, result(8, true, false, None)).unwrap();
         assert!(!out.discard_writes);
