@@ -640,6 +640,11 @@ fn parse_begin_ts_and_reseek(file: &mut std::fs::File) -> Result<i64, String> {
 /// Go `parseEndTs`: the rotated filename's timestamp suffix, or zero for the
 /// active file.
 fn parse_end_ts(path: &Path) -> Result<i64, String> {
+    parse_end_ts_in(path, &chrono::Local)
+}
+
+/// [`parse_end_ts`] with Go's `time.Local` as `local`.
+fn parse_end_ts_in<Tz: TimeZone>(path: &Path, local: &Tz) -> Result<i64, String> {
     // tidb-statements.log
     let filename = stmt_summary_filename();
     // .log
@@ -663,13 +668,19 @@ fn parse_end_ts(path: &Path) -> Result<i64, String> {
     // chrono's `%.3f` formats three digits but only `%.f` parses them back.
     let naive = NaiveDateTime::parse_from_str(time_str, "%Y-%m-%dT%H-%M-%S%.f")
         .map_err(|error| error.to_string())?;
-    let local = chrono::Local;
+    // Rotation names contain local wall time without an offset. A repeated
+    // time can denote a later instant, so it is not a safe pruning bound;
+    // neither is a nonexistent one (Go's ParseInLocation normalizes it, so it
+    // fails the round trip) or one that does not round-trip
+    // (8d826c0273a: `timeutil.IsUniqueLocalTime`).
     match local.from_local_datetime(&naive) {
-        chrono::LocalResult::Single(value) => Ok(value.timestamp()),
-        // Go's ParseInLocation resolves an ambiguous wall clock to the
-        // earlier offset.
-        chrono::LocalResult::Ambiguous(earliest, _) => Ok(earliest.timestamp()),
-        chrono::LocalResult::None => Err(format!("cannot represent {time_str} in the local zone")),
+        chrono::LocalResult::Single(end) => {
+            if end.naive_local().format("%Y-%m-%dT%H-%M-%S%.3f").to_string() != time_str {
+                return Ok(0);
+            }
+            Ok(end.timestamp())
+        }
+        chrono::LocalResult::Ambiguous(..) | chrono::LocalResult::None => Ok(0),
     }
 }
 
@@ -2254,5 +2265,39 @@ pub(crate) mod tests {
             [1_u8; PAYLOAD_SIZE]
         );
         handle.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod rotation_time_zone_tests {
+    use super::*;
+
+    /// Go `TestStmtFileRotationTimeZone` (8d826c0273a): an ambiguous or
+    /// nonexistent rotation wall time is no pruning bound (zero); others
+    /// parse in the local zone.
+    #[test]
+    fn stmt_file_rotation_time_zone() {
+        let prefix = {
+            let filename = stmt_summary_filename();
+            let ext = filepath_ext(&filename);
+            filename[..filename.len() - ext.len()].to_owned()
+        };
+        for (name, zone, stamp, unbounded) in [
+            ("NewYorkFold", chrono_tz::America::New_York, "2024-11-03T01-45-00.000", true),
+            ("NewYorkGap", chrono_tz::America::New_York, "2024-03-10T02-30-00.000", true),
+            ("LordHoweFold", chrono_tz::Australia::Lord_Howe, "2024-04-07T01-45-00.000", true),
+            ("LordHoweGap", chrono_tz::Australia::Lord_Howe, "2024-10-06T02-15-00.000", true),
+            ("NewYorkAfterFold", chrono_tz::America::New_York, "2024-11-03T03-45-00.000", false),
+            ("UTC", chrono_tz::UTC, "2024-11-03T01-45-00.000", false),
+        ] {
+            let path = std::path::PathBuf::from(format!("/tmp/{prefix}-{stamp}.log"));
+            let end = parse_end_ts_in(&path, &zone).unwrap();
+            if unbounded {
+                assert_eq!(end, 0, "{name}: ambiguous or nonexistent wall time must not prune");
+            } else {
+                let naive = NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S%.f").unwrap();
+                assert_eq!(end, zone.from_local_datetime(&naive).unwrap().timestamp(), "{name}");
+            }
+        }
     }
 }

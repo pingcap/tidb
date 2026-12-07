@@ -48,6 +48,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - `PointGetPlan.PrunePartitions`' `_tidb_rowid` + one PARTITION arm: Go plans a TableDual when that partition is DDL-ignored; Rust keeps a Point_Get.
 - Go `ddl/mockDMLExecution` in `addIndexTxnWorker` / `cleanUpIndexWorker` `BackfillData` has no Rust injection site, so Go tests driving DML mid-backfill (`TestGlobalUniqueIndexDeleteGuardAfterValidatedExchange`) cannot be ported.
 - Go `db_partition_test.go`'s global-index-during-DDL tests `TestGlobalIndexLookUpInDropPartition`, `TestGlobalIndexUpdateInTruncatePartition` and the rest are unported; `checkGlobalIndexCleanUpDone` (a raw index KV scan) has no test-side counterpart.
+- ab7d93b603b / b8214940378: the coprocessor iterator has no resource-control paging pre-charge EMA (`store/copr/ema.go`, the `PredictedReadBytes` request hint), so b8214940378's zero start has nothing to change.
 - Deliberate divergence: GRANT ... REQUIRE TOKEN_ISSUER alone stores `{}` where Go stores `''` (Go then fails SHOW CREATE USER and panics in SHOW GRANTS); both load as REQUIRE NONE.
 
 ## Candidates (unverified)
@@ -68,13 +69,11 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 773fbc3b160 2026-09-20 1/1 lightning: support OSS sources and preserve OSS URIs (#71316)
 - 64e8c4c05ec 2026-09-22 1/1 ddl: preserve replica counts for superseded storage class transitions (#71366)
 - 13103a00793 2026-09-23 3/3 lightning: check downstream table after create failure (#71497)
-- bc2f3a5f675 2026-09-23 1/1 ddl: propagate table range scan error in distributed add index (#71522)
 - bfcc826f420 2026-09-23 1/1 executor: make PLAN REPLAYER LOAD work with read-timestamp overrides in the dump (#71125)
 - e953a09d9d5 2026-09-30 2/2 planner: cache numeric COALESCE updates with matching column types (#71710)
 - 518bfd82dcf 2026-10-08 2/2 statistics: refactor FM sketch merging in ANALYZE (#71784)
 - c765e5bb969 2026-10-12 3/3 statistics: estimate NDV from FM sketches of sampled rows (#71806)
 - 9763d73e48b 2026-10-13 2/2 config: support log timeout action (#68964)
-- b8214940378 2026-10-13 1/1 store/copr: start the paging pre-charge EMA at zero (#71834)
 - 523e0f0d2eb 2026-10-19 5/5 BR&PiTR: support restore to a different schema or table. (#70590)
 - d886456a5e4 2026-10-19 2/2 SQL: Diagnostic mode SQL whitelist (#72101)
 - 1b411ad3e11 2026-10-20 1/1 Startup, Diagnostic: enable diagnostic startup and integration coverage (diagnostic-split-
@@ -82,7 +81,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - f137844d4ff 2026-10-23 4/4 sessionctx: preserve variables and read timestamps during session migration (#72050)
 - 9f32fa65d03 2026-10-29 1/1 crossks, executor: give runtime sessions an auto-ID client and an MPP server ID (#72507)
 - 79dd4407009 2026-10-29 2/2 server, config: allow non-root diagnostic mode with skip-grant-table (#72431)
-- 8d826c0273a 2026-11-03 2/2 stmtsummary: preserve history across ambiguous rotation times (#72596)
 - 4fb7a0cda19 2026-11-05 1/1 ddl: preserve in-flight backfill errors on worker downscale (#71073)
 - b98174386ec 2026-11-07 2/2 statistics: defer auto analyze until materialized views are ready (#72678)
 - 93855ad9651 2026-11-10 1/1 expression: use a UniqueID set in GetUsedList for wide schemas (#72824)
@@ -131,7 +129,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 168ddea3785 2026-10-20 2/3 executor: make DISTRIBUTE TABLE keyspace-aware (#71970)
 - d0665b07134 2026-10-22 8/12 ddl, infoschema: stream table metadata for DROP DATABASE (#72141)
 - 44538075bdf 2026-10-26 4/6 stmtsummary: prefilter history digests before full record decoding (#71601)
-- 63cd22c529a 2026-11-02 4/6 planner: prune statement summary history for prepared time parameters (#71707)
+- 63cd22c529a 2026-11-02 4/6 planner: prune statement summary history for prepared time parameters (#71707) (with 8d826c0273a's extractor half: `timeutil.IsUniqueLocalTime` on the conservative time range)
 - fc5b8af42e4 2026-08-12 20/31 domain: warn when multiple TiDB instances advertise the same status endpoint (#69899)
 - 6386e98af5d 2026-10-19 9/14 session: add diagnostic bootstrap and metadata readers (#71981)
 - c3321d346d1 2026-08-11 25/40 ttl: introduce starter ttl external worker (#69672)
