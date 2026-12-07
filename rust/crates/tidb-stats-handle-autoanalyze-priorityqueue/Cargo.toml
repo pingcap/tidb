@@ -23,6 +23,7 @@ tidb-model = { path = "../tidb-model" }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-stats = { path = "../tidb-stats" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
+tidb-intest = { path = "../tidb-intest" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }

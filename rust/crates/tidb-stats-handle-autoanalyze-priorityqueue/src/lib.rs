@@ -1881,14 +1881,17 @@ impl AnalysisJobFactory {
         global_stats: &Table,
         partition_stats: &HashMap<PartitionIdAndName, Table>,
     ) -> (Indicators, HashSet<i64>) {
-        let columns = global_stats
-            .existence_map
-            .as_ref()
-            .expect("eligible global statistics must have an existence map")
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .column_count();
-        assert_ne!(columns, 0, "Column count should not be 0");
+        tidb_intest::assert_with_message(
+            global_stats.existence_map.is_some(),
+            "ColAndIdxExistenceMap should not be nil",
+        );
+        // Go 128073829d4: the map is empty if the stats were loaded before
+        // the DDL event wrote the column records; fall back to the row count
+        // only, so that the size does not need table info.
+        let columns = match existence_column_count(global_stats) {
+            0 => 1,
+            columns => columns,
+        };
 
         let mut total_change = 0.0;
         let mut total_size = 0.0;
@@ -1972,15 +1975,27 @@ impl PartitionIdAndName {
 }
 
 fn table_size(stats: &Table) -> f64 {
-    let columns = stats
-        .existence_map
-        .as_ref()
-        .expect("eligible statistics must have an existence map")
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .column_count();
-    assert_ne!(columns, 0, "Column count should not be 0");
-    stats.hist_coll.realtime_count as f64 * columns as f64
+    let count = stats.hist_coll.realtime_count as f64;
+    tidb_intest::assert_with_message(count >= 0.0, "Table count should not be negative");
+    tidb_intest::assert_with_message(
+        stats.existence_map.is_some(),
+        "ColAndIdxExistenceMap should not be nil",
+    );
+    // Go 128073829d4: an empty map (stats loaded before the DDL event wrote
+    // the column records) falls back to the row count only.
+    match existence_column_count(stats) {
+        0 => count,
+        columns => count * columns as f64,
+    }
+}
+
+/// `ColAndIdxExistenceMap.ColNum()`, 0 for a nil map.
+fn existence_column_count(stats: &Table) -> usize {
+    stats.existence_map.as_ref().map_or(0, |map| {
+        map.read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .column_count()
+    })
 }
 
 fn analyze_version_matches(stats: &Table, requested_version: i32) -> bool {

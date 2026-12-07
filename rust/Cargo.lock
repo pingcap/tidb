@@ -11073,6 +11073,7 @@ dependencies = [
  "tidb-ast",
  "tidb-failpoint",
  "tidb-goruntime",
+ "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
  "tidb-metadef",

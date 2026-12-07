@@ -856,6 +856,44 @@ fn test_auto_analyze_aware_global_variable_change() {
     rows(&mut tk, &format!("set global tidb_auto_analyze_ratio = {original_ratio}"));
 }
 
+/// Go `TestAutoAnalyzeHandlesEmptyExistenceMapInCache` (128073829d4): stats
+/// loaded before the DDL event wrote the column records carry an empty
+/// existence map; the auto-analyze table size falls back to the row count
+/// (for a table and a partitioned one) instead of asserting a column count.
+#[test]
+fn test_auto_analyze_handles_empty_existence_map_in_cache() {
+    let (stack, _users, mut tk) = stack_and_session(2994);
+    rows(&mut tk, "create table t(a int, b int)");
+    rows(&mut tk, "create table tp(a int, b int) partition by hash(a) partitions 2");
+    rows(&mut tk, "insert into t values (1,1),(2,2)");
+    rows(&mut tk, "insert into tp values (1,1),(2,2)");
+    // Make sure the count and modify count are updated.
+    rows(&mut tk, "flush stats_delta *.*");
+
+    // The stats objects exist in memory with an initialized but empty
+    // existence map: no DDL event was handled, so mysql.histograms is empty.
+    tk.update_stats_cache().expect("statsHandle.Update");
+    for name in ["t", "tp"] {
+        let id = table_id_of(&mut tk, name);
+        let stats = tk.stats_table_for_test(id).expect("the table is in the stats cache");
+        let existence = stats.existence_map.as_ref().expect("an existence map").read().unwrap();
+        assert!(existence.is_empty(), "{name}");
+    }
+    let original_min_cnt = tidb_stats::AUTO_ANALYZE_MIN_CNT.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let refresher = stack.factory.auto_analyze_refresher(Duration::ZERO);
+    stack.factory.handle_auto_analyze_tick(true, Duration::ZERO);
+    refresher
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .wait_auto_analyze_finished_for_test();
+    tidb_stats::AUTO_ANALYZE_MIN_CNT.store(original_min_cnt, std::sync::atomic::Ordering::SeqCst);
+    // Go `require.True(t, h.AutoAnalyze().HandleAutoAnalyze())`: one table ran.
+    assert_eq!(
+        displayed(rows(&mut tk, "select count(*) > 0 from mysql.analyze_jobs where state = 'finished'")),
+        [["1"]]
+    );
+}
+
 /// Go `pkg/executor/analyze_test.go` `TestAnalyzeBuildsRequest`: the
 /// full-sampling request (`analyzeColumnsRequestBuilt`) is one unordered
 /// request at `tidb_analyze_distsql_scan_concurrency`, batched by
