@@ -1028,3 +1028,140 @@ fn test_cleanup_predicate_columns() {
         [["2"]]
     );
 }
+
+/// Go `TestAnalyzeNDVRate` (f40ad1d845c). This parser has no `WITH DEFAULT
+/// <option>` (e73d535e340), so the two resets clear the saved option row
+/// directly.
+#[test]
+fn test_analyze_ndv_rate() {
+    let (_stack, _users, mut tk) = stack_and_session(7302);
+    rows(&mut tk, "create table ndv (a int primary key, b int, key idx(b)) partition by range(a) (partition p0 values less than(10), partition p1 values less than(20))");
+    rows(&mut tk, "insert into ndv values (1,1),(2,2),(11,1),(12,2)");
+    let last_rate = |tk: &mut Session, partition: &str| {
+        joined(displayed(rows(
+            tk,
+            &format!("select job_info from mysql.analyze_jobs where table_name='ndv' and partition_name='{partition}' order by id desc limit 1"),
+        )))
+        .join("")
+    };
+    // NDVRATE must be in (0, 1] and cover SAMPLERATE (Go TestAnalyzeTableWithOptions).
+    for rate in ["0", "1.01"] {
+        tk_err(&mut tk, &format!("analyze table ndv with {rate} NDVRATE"), "Value of analyze option NDVRATE should not larger than 1.000000, and should be greater than 0");
+    }
+    tk_err(&mut tk, "analyze table ndv with 0.1 NDVRATE, 0.2 SAMPLERATE", "0.1 NDVRATE must not be smaller than 0.2 SAMPLERATE, because TopN and histograms sample only the rows selected for NDV");
+    rows(&mut tk, "set global tidb_analyze_sampled_ndv_threshold = 0");
+    tk_err(&mut tk, "analyze table ndv with 0.1 NDVRATE", "sampled NDV is disabled because tidb_analyze_sampled_ndv_threshold is 0");
+
+    rows(&mut tk, "set global tidb_analyze_sampled_ndv_threshold = 1");
+    // The mock server is a legacy peer: a sampled request gets full-input
+    // results. The SAMPLERATE keeps the tiny partitions from raising the rate.
+    rows(&mut tk, "analyze table ndv with 0.1 NDVRATE, 0.1 SAMPLERATE");
+    assert_eq!(
+        displayed(rows(&mut tk, "select count(*) from mysql.analyze_jobs where table_name='ndv' and job_info like '%0.1 ndvrate%'")),
+        [["2"]]
+    );
+    assert_eq!(displayed(rows(&mut tk, "select count(*) from mysql.stats_fm_sketch where left(value,1)=x'00'")), [["0"]]);
+    // Go: `analyze table ndv with default NDVRATE`.
+    rows(&mut tk, "update mysql.analyze_options set ndv_rate=-1 where table_id=(select tidb_table_id from information_schema.tables where table_name='ndv')");
+    // Partitions choose their rates independently, and a statement that
+    // names partitions ignores NDVRATE in dynamic mode.
+    rows(&mut tk, "insert into ndv values (3,3),(4,4)");
+    rows(&mut tk, "analyze table ndv partition p0, p1 with 0.2 NDVRATE");
+    assert!(last_rate(&mut tk, "p0").contains("0.25 ndvrate"), "{}", last_rate(&mut tk, "p0"));
+    assert!(last_rate(&mut tk, "p1").contains("0.5 ndvrate"), "{}", last_rate(&mut tk, "p1"));
+
+    // The rate falls with the row count until it reaches 0.05 at 20 times
+    // the threshold.
+    rows(&mut tk, "create table ndv_large (a int)");
+    rows(&mut tk, "insert into ndv_large values (1)");
+    rows(&mut tk, "analyze table ndv_large with 0.01 samplerate");
+    rows(&mut tk, "set global tidb_analyze_sampled_ndv_threshold = 500000000");
+    let last_job = |tk: &mut Session| {
+        joined(displayed(rows(tk, "select job_info from mysql.analyze_jobs where table_name='ndv_large' order by id desc limit 1"))).join("")
+    };
+    for (count, rate) in [("500000000", ""), ("2000000000", "0.25 ndvrate"), ("40000000000", "0.05 ndvrate")] {
+        let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/injectBaseCount", &format!("return({count})"));
+        rows(&mut tk, "analyze table ndv_large");
+        let job = last_job(&mut tk);
+        if rate.is_empty() {
+            assert!(!job.contains("ndvrate"), "{job}");
+        } else {
+            assert!(job.contains(rate), "{count}: {job}");
+        }
+    }
+    // The NDV rate covers the rows that TopN and histograms sample.
+    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/injectBaseCount", "return(40000000000)");
+    rows(&mut tk, "analyze table ndv_large with 0.001 NDVRATE");
+    let warnings = joined(displayed(rows(&mut tk, "show warnings"))).join("\n");
+    assert!(warnings.contains("Analyze raised the NDV rate from 0.001 to 0.01 for table test.ndv_large"), "{warnings}");
+    assert!(last_job(&mut tk).contains("0.01 samplerate, 0.01 ndvrate"), "{}", last_job(&mut tk));
+    // Go: `analyze table ndv_large with default SAMPLERATE`.
+    rows(&mut tk, "update mysql.analyze_options set sample_rate=-1 where table_id=(select tidb_table_id from information_schema.tables where table_name='ndv_large')");
+    rows(&mut tk, "analyze table ndv_large");
+    let warnings = joined(displayed(rows(&mut tk, "show warnings"))).join("\n");
+    assert!(warnings.contains("Analyze raised the NDV rate from 0.001 to 1 for table test.ndv_large"), "{warnings}");
+    assert!(!warnings.contains("NDVRATE is not used"), "{warnings}");
+    assert!(last_job(&mut tk).contains(", 1 ndvrate"), "{}", last_job(&mut tk));
+    rows(&mut tk, "analyze table ndv_large with 0.0001 NDVRATE, 5000000 SAMPLES");
+    let warnings = joined(displayed(rows(&mut tk, "show warnings"))).join("\n");
+    assert!(warnings.contains("Analyze raised the NDV rate from 0.0001 to 0.000125 for table test.ndv_large"), "{warnings}");
+    assert!(last_job(&mut tk).contains("0.000125 ndvrate"), "{}", last_job(&mut tk));
+    drop(_guard);
+    // A rate of 1 already covers 5000000 samples of 2e6 rows.
+    rows(&mut tk, "set global tidb_analyze_sampled_ndv_threshold = 1000000");
+    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/injectBaseCount", "return(2000000)");
+    rows(&mut tk, "analyze table ndv_large with 1 NDVRATE, 5000000 SAMPLES");
+    assert!(!joined(displayed(rows(&mut tk, "show warnings"))).join("\n").contains("raised the NDV rate"));
+    assert!(!last_job(&mut tk).contains("ndvrate"), "{}", last_job(&mut tk));
+
+    // Go TestAnalyzeTableWithOptions: the warning when no table passes the
+    // threshold, and locked partitions are left out first.
+    rows(&mut tk, "set global tidb_analyze_sampled_ndv_threshold = 2");
+    drop(_guard);
+    rows(&mut tk, "create table ndv_locked (a int) partition by range(a) (partition p0 values less than(10), partition p1 values less than(20))");
+    rows(&mut tk, "insert into ndv_locked values (1),(2),(3),(11)");
+    rows(&mut tk, "analyze table ndv_locked");
+    rows(&mut tk, "lock stats ndv_locked partition p0");
+    rows(&mut tk, "analyze table ndv_locked with 0.1 NDVRATE");
+    let warnings = joined(displayed(rows(&mut tk, "show warnings"))).join("\n");
+    assert!(warnings.contains("NDVRATE is not used because no table or partition has more rows than tidb_analyze_sampled_ndv_threshold(2)"), "{warnings}");
+}
+
+fn tk_err(tk: &mut Session, sql: &str, want: &str) {
+    let (_, message) = query_error(tk, sql);
+    assert!(message.contains(want), "{sql}: {message}");
+}
+
+/// Go `analyze_saved_options_test.go`'s NDVRATE case (f40ad1d845c): NDVRATE
+/// persists like SAMPLERATE, and an option the statement does not set saves
+/// the column DEFAULT (gorun-master: `0|-1|0|-1|DEFAULT||-1`).
+#[test]
+fn test_analyze_saved_ndv_rate() {
+    let (_stack, _users, mut tk) = stack_and_session(7303);
+    rows(&mut tk, "set global tidb_persist_analyze_options = 1");
+    rows(&mut tk, "create table t (a int)");
+    rows(&mut tk, "insert into t values (1),(2)");
+    let saved = |tk: &mut Session| {
+        joined(displayed(rows(
+            tk,
+            "select sample_num,sample_rate,buckets,topn,column_choice,column_ids,ndv_rate from mysql.analyze_options \
+             where table_id=(select tidb_table_id from information_schema.tables where table_name='t')",
+        )))
+    };
+    rows(&mut tk, "analyze table t");
+    assert_eq!(saved(&mut tk), ["0 -1 0 -1 DEFAULT  -1"]);
+    rows(&mut tk, "set global tidb_analyze_sampled_ndv_threshold = 1");
+    let last_run_sampled =
+        "select job_info like '%0.5 ndvrate%' from mysql.analyze_jobs where table_name = 't' order by id desc limit 1";
+    rows(&mut tk, "analyze table t with 0.5 NDVRATE, 0.5 SAMPLERATE");
+    assert_eq!(saved(&mut tk), ["0 0.5 0 -1 DEFAULT  0.5"]);
+    rows(&mut tk, "analyze table t");
+    assert_eq!(displayed(rows(&mut tk, last_run_sampled)), [["1"]]);
+    rows(&mut tk, "set global tidb_analyze_sampled_ndv_threshold = 0");
+    rows(&mut tk, "analyze table t");
+    assert_eq!(displayed(rows(&mut tk, last_run_sampled)), [["0"]]);
+    assert_eq!(saved(&mut tk), ["0 0.5 0 -1 DEFAULT  0.5"]);
+    rows(&mut tk, "set global tidb_analyze_sampled_ndv_threshold = 1");
+    rows(&mut tk, "analyze table t with 1 NDVRATE");
+    assert_eq!(saved(&mut tk), ["0 0.5 0 -1 DEFAULT  1"]);
+}

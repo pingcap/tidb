@@ -192,6 +192,8 @@ fn analyze_options_of(opts: &AnalyzeOpts) -> crate::analyze::AnalyzeOptions {
         num_topn: get(AnalyzeOptionType::NumTopN) as isize,
         num_samples: num_samples as usize,
         sample_rate: (num_samples == 0 && sample_rate >= 0.0).then_some(sample_rate),
+        requested_ndv_rate: f64::from_bits(get(AnalyzeOptionType::NdvRate)),
+        ndv_rate: None,
     }
 }
 
@@ -254,6 +256,29 @@ fn build_analyze_sampling_pushdown<'a>(
         };
         notes.push((true, 1105, message));
     }
+    // A rate raised to 1 is still sent, so the job shows it and NDVRATE does
+    // not look unused. TiKV reads every row at 1.
+    let (rate, raised) = choose_ndv_rate(
+        task,
+        opts,
+        count,
+        options.sample_rate.unwrap_or(0.0),
+        || {
+            approximate_counts
+                .approximate_table_count(
+                    resource_group,
+                    info.table_id.get_statistics_id(),
+                    &info.db_name,
+                    &info.table_name,
+                    &info.partition_name,
+                )
+                .0
+        },
+        notes,
+    );
+    if rate < 1.0 || raised {
+        options.ndv_rate = Some(rate);
+    }
     let mut statement = vars.clone();
     statement.schema = info.db_name.clone();
     statement.table = info.table_name.clone();
@@ -277,6 +302,108 @@ fn build_analyze_sampling_pushdown<'a>(
         realtime_count,
         snapshot,
     })
+}
+
+/// Go `minNDVRate`: the lowest rate the row-count rule picks. Below it,
+/// scanning every row dominates ANALYZE, so a lower rate saves little time
+/// while the NDV error keeps growing.
+const MIN_NDV_RATE: f64 = 0.05;
+
+/// Go `statsCountFarBehindPD`: like `getAdjustedSampleRate`, trust PD when
+/// stats_meta is far behind (physical import, #29216).
+fn stats_count_far_behind_pd(stats_count: f64, pd_count: f64) -> bool {
+    stats_count * 5.0 < pd_count
+}
+
+/// Go `chooseNDVRate` (f40ad1d845c): the fraction of rows TiKV processes for
+/// NDV, and whether it was raised to cover the TopN and histogram sample.
+fn choose_ndv_rate(
+    task: &AnalyzeColumnsTask,
+    opts: &AnalyzeOpts,
+    count: i64,
+    sample_rate: f64,
+    approximate_count: impl FnOnce() -> f64,
+    notes: &mut Vec<(bool, u16, String)>,
+) -> (f64, bool) {
+    let threshold = tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.load(std::sync::atomic::Ordering::SeqCst);
+    let mut rate = f64::from_bits(opts.get(&AnalyzeOptionType::NdvRate).copied().unwrap_or_default());
+    // 1 NDVRATE reads every row whatever the row count, so skip the PD lookup.
+    if threshold == 0 || rate >= 1.0 {
+        return (1.0, false);
+    }
+    let mut rows = count as f64;
+    let approx = approximate_count();
+    if stats_count_far_behind_pd(rows, approx) {
+        rows = approx;
+    }
+    if rows <= threshold as f64 {
+        return (1.0, false);
+    }
+    if rate <= 0.0 {
+        rate = MIN_NDV_RATE.max(threshold as f64 / rows);
+    }
+    let mut needed = sample_rate;
+    let samples = opts.get(&AnalyzeOptionType::NumSamples).copied().unwrap_or_default();
+    if samples > 0 {
+        needed = (samples as f64 / rows).min(1.0);
+    }
+    if rate >= needed {
+        return (rate, false);
+    }
+    // Raise instead of failing: the low rate can come from saved options or
+    // an adjusted SAMPLERATE, and Auto Analyze has no user to fix it.
+    let info = &task.analyze_info;
+    let mut table = format!("{}.{}", info.db_name, info.table_name);
+    if !info.partition_name.is_empty() {
+        table.push_str("'s partition ");
+        table.push_str(&info.partition_name);
+    }
+    let g = |value: f64| tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64);
+    notes.push((
+        true,
+        1105,
+        format!(
+            "Analyze raised the NDV rate from {} to {} for table {table}, because TopN and histograms sample only the rows selected for NDV",
+            g(rate),
+            g(needed)
+        ),
+    ));
+    (needed, true)
+}
+
+/// Go `warnUnusedNDVRate`: warns when the tables and partitions to analyze
+/// ask for an NDVRATE below 1 but none samples rows, because none has more
+/// than `tidb_analyze_sampled_ndv_threshold` rows.
+fn warn_unused_ndv_rate(warnings: &mut Vec<(u16, String)>, tasks: &[AnalyzeTask<'_>]) {
+    // Zero turns sampled NDV off, so skip the warning.
+    let threshold = tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.load(std::sync::atomic::Ordering::SeqCst);
+    if threshold == 0 {
+        return;
+    }
+    let (mut requested, mut used) = (false, false);
+    for task in tasks {
+        // Multi-valued and special global index tasks never sample.
+        if !matches!(task.kind, AnalyzeTaskKind::Col(_)) {
+            continue;
+        }
+        // The builder sends NdvRate only above the threshold.
+        if task.statement.options.ndv_rate.is_some() {
+            used = true;
+        }
+        let rate = task.statement.options.requested_ndv_rate;
+        if rate > 0.0 && rate < 1.0 {
+            requested = true;
+        }
+    }
+    if requested && !used {
+        warnings.push((
+            1105,
+            format!(
+                "NDVRATE is not used because no table or partition has more rows than {}({threshold})",
+                tidb_vardef::tidb_vars::TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD
+            ),
+        ));
+    }
 }
 
 /// Go `buildAnalyzeIndexPushdown`.
@@ -375,6 +502,9 @@ fn prepare_analyze_columns_job_info(
     } else {
         b.push_str(&format!("{} samplerate", options.sample_rate.unwrap_or(1.0)));
     }
+    if let Some(rate) = options.ndv_rate {
+        b.push_str(&format!(", {} ndvrate", tidb_goruntime::go_strconv::format_float(rate, b'g', -1, 64)));
+    }
     b
 }
 
@@ -421,7 +551,7 @@ pub fn save_analyze_options(
         .filter(|opts| !opts.is_partition || !dynamic_prune)
         .collect::<Vec<_>>();
     let mut sql = String::from(
-        "REPLACE INTO mysql.analyze_options (table_id,sample_num,sample_rate,buckets,topn,column_choice,column_ids) VALUES ",
+        "REPLACE INTO mysql.analyze_options (table_id,sample_num,sample_rate,buckets,topn,column_choice,column_ids,ndv_rate) VALUES ",
     );
     let col_ids = to_save
         .iter()
@@ -433,24 +563,39 @@ pub fn save_analyze_options(
                 .join(",")
         })
         .collect::<Vec<_>>();
-    let mut args = Vec::with_capacity(to_save.len() * 7);
+    let mut args = Vec::with_capacity(to_save.len() * 8);
+    // Go `writeSavedAnalyzeOption`: an option the statement did not set
+    // writes the column DEFAULT, which the reader treats as unset.
+    let mut write_option = |sql: &mut String, args: &mut Vec<SqlArg>, raw: &AnalyzeOpts, opt_type: AnalyzeOptionType| {
+        let Some(value) = raw.get(&opt_type) else {
+            sql.push_str("DEFAULT");
+            return;
+        };
+        sql.push_str("%?");
+        args.push(match opt_type {
+            AnalyzeOptionType::SampleRate | AnalyzeOptionType::NdvRate => SqlArg::Float64(f64::from_bits(*value)),
+            _ => SqlArg::Unsigned(*value),
+        });
+    };
     for (idx, opts) in to_save.iter().enumerate() {
         let raw = &opts.raw_opts;
-        let sample_num = raw.get(&AnalyzeOptionType::NumSamples).copied().unwrap_or_default();
-        let sample_rate = raw.get(&AnalyzeOptionType::SampleRate).map_or(0.0, |value| f64::from_bits(*value));
-        let buckets = raw.get(&AnalyzeOptionType::NumBuckets).copied().unwrap_or_default();
-        let topn = raw.get(&AnalyzeOptionType::NumTopN).map_or(-1, |value| *value as i64);
-        sql.push_str("(%?,%?,%?,%?,%?,%?,%?)");
+        sql.push_str("(%?,");
+        args.push(SqlArg::Signed(opts.phy_table_id));
+        write_option(&mut sql, &mut args, raw, AnalyzeOptionType::NumSamples);
+        sql.push(',');
+        write_option(&mut sql, &mut args, raw, AnalyzeOptionType::SampleRate);
+        sql.push(',');
+        write_option(&mut sql, &mut args, raw, AnalyzeOptionType::NumBuckets);
+        sql.push(',');
+        write_option(&mut sql, &mut args, raw, AnalyzeOptionType::NumTopN);
+        sql.push_str(",%?,%?,");
+        args.push(SqlArg::from(opts.col_choice.as_str()));
+        args.push(SqlArg::from(col_ids[idx].as_str()));
+        write_option(&mut sql, &mut args, raw, AnalyzeOptionType::NdvRate);
+        sql.push(')');
         if idx < to_save.len() - 1 {
             sql.push(',');
         }
-        args.push(SqlArg::Signed(opts.phy_table_id));
-        args.push(SqlArg::Unsigned(sample_num));
-        args.push(SqlArg::Float64(sample_rate));
-        args.push(SqlArg::Unsigned(buckets));
-        args.push(SqlArg::Signed(topn));
-        args.push(SqlArg::from(opts.col_choice.as_str()));
-        args.push(SqlArg::from(col_ids[idx].as_str()));
     }
     stats_pool.call_with_sctx(
         &mut |sctx| tidb_stats_handle_util::exec_rows(sctx, &sql, &args).map(|_| ()),
@@ -715,6 +860,7 @@ pub fn analyze_exec_next<S: StoreClient>(
     // Filter the locked tables.
     let (tasks, need_analyze_table_cnt, skipped_tables) = filter_and_collect_tasks(tasks, stats_pool)?;
     warn_locked_table_msg(&mut report.exec_warnings, need_analyze_table_cnt, &skipped_tables);
+    warn_unused_ndv_rate(&mut report.exec_warnings, &tasks);
     if tasks.is_empty() {
         return Ok(report);
     }

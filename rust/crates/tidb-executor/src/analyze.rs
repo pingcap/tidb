@@ -129,6 +129,11 @@ pub struct AnalyzeOptions {
     pub num_samples: usize,
     /// `WITH r SAMPLERATE`; `None` derives it from the table's row count.
     pub sample_rate: Option<f64>,
+    /// Go `opts[ast.AnalyzeOptNDVRate]`: the NDVRATE the statement or the
+    /// saved options ask for, or a non-positive value for none.
+    pub requested_ndv_rate: f64,
+    /// Go `AnalyzeColumnsReq.NdvRate`: the rate `chooseNDVRate` sends.
+    pub ndv_rate: Option<f64>,
 }
 
 impl Default for AnalyzeOptions {
@@ -140,6 +145,8 @@ impl Default for AnalyzeOptions {
                 .load(std::sync::atomic::Ordering::SeqCst) as isize,
             num_samples: 0,
             sample_rate: None,
+            requested_ndv_rate: -1.0,
+            ndv_rate: None,
         }
     }
 }
@@ -1179,6 +1186,8 @@ mod tests {
             &plan,
             &AnalyzeOptions {
                 sample_rate: Some(1.0),
+                requested_ndv_rate: -1.0,
+                ndv_rate: None,
                 ..AnalyzeOptions::default()
             },
             None,
@@ -1249,6 +1258,8 @@ mod tests {
         let plan = one_int_column_plan();
         let full_options = AnalyzeOptions {
             sample_rate: Some(1.0),
+            requested_ndv_rate: -1.0,
+            ndv_rate: None,
             ..AnalyzeOptions::default()
         };
         let mut region = AnalyzeRun::start(&plan, &full_options, None).unwrap();
@@ -1272,6 +1283,8 @@ mod tests {
         );
         let options = AnalyzeOptions {
             sample_rate: Some(0.1),
+            requested_ndv_rate: -1.0,
+            ndv_rate: None,
             ..full_options
         };
         let run = AnalyzeRun::start(&plan, &options, Some(100)).unwrap();

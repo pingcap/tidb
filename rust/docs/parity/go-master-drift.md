@@ -53,6 +53,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 880120aa23f: global sort's `Engine.handleConcurrencyChange` (resizing the ingest-data batch when the task's concurrency changes, waiting on `activeIngestDataFlags`) and `MemoryIngestData`'s ref-counted `membuf` release are unported; Rust's in-memory ingest data is an `Arc`'d pair vector freed on drop, so a running import keeps its batch size.
 - 22958d6535e remainder (IMPORT INTO ... FROM SELECT accepts `disk_quota`): `TableImporter.CheckDiskQuota` / `StartDiskQuotaCheck`, the loop that flushes and `UnsafeImportAndReset`s the largest engines once the local sort directory passes the quota, is unported for every IMPORT INTO source, so `disk_quota` only sizes `adjustDiskQuota`.
 - 34195a95cf0: `storeapi.WriterOption.DirectIO` and local storage's `localDirectWriter` (aligned buffer, padded final block truncated back, buffered fallback when the direct open fails) are unported; their only caller is dumpling's writer, which Rust does not have.
+- e73d535e340 (`ANALYZE ... WITH DEFAULT <option>`): the grammar must come from the hparser branch, which lacks it; saving an unset option as the column DEFAULT is ported, the statement's resets (`ResetOpts`, `mergeAnalyzeOptions`' reset map, `resetAnalyzeOptionsForPartitions`) are not.
 - Deliberate divergence: GRANT ... REQUIRE TOKEN_ISSUER alone stores `{}` where Go stores `''` (Go then fails SHOW CREATE USER and panics in SHOW GRANTS); both load as REQUIRE NONE.
 
 ## Candidates (unverified)
@@ -99,7 +100,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 9fed09dc9d5 2026-07-17 49/60 session: support starter bootstrap file (#69525)
 - aabfb399a8c 2026-09-24 12/15 ddl, expression, executor, meta: evaluate materialized schedules in UTC (#71616)
 - 3c54db9b782 2026-10-09 4/5 coprocessor: skip empty tidb nodes (#71404)
-- f40ad1d845c 2026-10-17 12/15 statistics: add sampling-based NDV analysis (#71520) (the sysvar, `ndv_rate` column and sampled sketches are ported; left: the planner's NDVRATE option and saved `ndv_rate`, the builder's `chooseNDVRate`, `warnUnusedNDVRate`)
 - f0a0a80a340 2026-10-30 22/28 server: RegionCache status/refresh HTTP APIs after TiKV leader eviction (#71179)
 - 2f29996dd99 2026-11-09 7/9 ddl: clarify partition effects and replacement index cleanup (#72588)
 - f8848b3cf13 2026-08-03 87/112 inference: add runtime and EMBED_TEXT support (#70139)

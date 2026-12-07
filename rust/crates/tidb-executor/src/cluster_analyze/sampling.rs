@@ -628,6 +628,7 @@ impl SamplingSchema {
                 sample_size: Some(options.num_samples as i64),
                 sketch_size: Some(tidb_stats::MAX_SKETCH_SIZE as i64),
                 sample_rate: Some(sample_rate),
+                ndv_rate: options.ndv_rate,
                 columns_info,
                 primary_column_ids: if self.common_handle {
                     self.primary_ids.clone()
