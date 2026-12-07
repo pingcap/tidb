@@ -1184,12 +1184,17 @@ const (
 // likePatternSelectivity guesses the selectivity of a LIKE from its pattern alone.
 // It knows nothing about the data, so it is only for patterns that cannot be
 // checked against statistics.
-// A pattern without a literal character, such as '%', filters nothing by content.
+// An empty pattern uses the default string match selectivity. A non-empty pattern
+// without a literal character, such as '%', filters nothing by content.
 // A pattern with one literal character gets the general default selectivity, and
 // every further literal character makes a match less likely, so for a pattern that
 // names any character the guess only ever lowers that default. Where the '%'
 // wildcards are does not change the guess.
 func likePatternSelectivity(pattern string, escape byte) float64 {
+	if pattern == "" {
+		// Without statistics, retain the default selectivity for empty strings.
+		return 0.1
+	}
 	_, patTypes := stringutil.CompilePatternInner(pattern, escape)
 	selectivity := 1.0
 	seenLiteral := false
