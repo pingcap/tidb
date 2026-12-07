@@ -387,6 +387,11 @@ pub fn funcs(name: &str) -> Option<&'static dyn FunctionClass> {
         "weight_string" => &s::WeightStringFunctionClass { func_name: "weight_string" },
         "translate" => &s::TranslateFunctionClass { func_name: "translate" },
         "upper" => &s::UpperFunctionClass { func_name: "upper" },
+        // Go `builtin_masking.go` (83866d9bd59).
+        "mask_full" => &crate::builtin_masking::MaskFullFunctionClass { func_name: "mask_full" },
+        "mask_partial" => &crate::builtin_masking::MaskPartialFunctionClass { func_name: "mask_partial" },
+        "mask_null" => &crate::builtin_masking::MaskNullFunctionClass { func_name: "mask_null" },
+        "mask_date" => &crate::builtin_masking::MaskDateFunctionClass { func_name: "mask_date" },
         "ucase" => &s::UpperFunctionClass { func_name: "ucase" },
         "unhex" => &s::UnhexFunctionClass { func_name: "unhex" },
         "adddate" => &t::AddSubDateFunctionClass { func_name: "adddate", set_pb_code_op: t::set_add },

@@ -53,6 +53,7 @@ pub use builtin_ext::misc::{
     EncodeKeyFromRowFn,
 };
 pub mod builtin_json;
+mod builtin_masking;
 pub mod builtin_other;
 mod builtin_regexp;
 pub mod builtin_string;

@@ -87,7 +87,9 @@ fn masking_policy_statements_check_and_store_like_go() {
         ),
         (
             "alter table t add masking policy p3 on (b) as mask_full(b) restrict on (insert_into_select, ctas) disable",
-            "1305|FUNCTION test.mask_full does not exist",
+            // Go master 83866d9bd59: MASK_FULL exists and refuses an INT
+            // that is not a YEAR.
+            "1210|Incorrect arguments to mask_full",
         ),
     ] {
         assert_eq!(refused(&mut session, sql), want, "{sql}");
