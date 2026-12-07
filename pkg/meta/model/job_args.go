@@ -2057,7 +2057,8 @@ func (a *ModifyTableEngineAttributeArgs) decodeV1(job *Job) error {
 	return errors.Trace(job.decodeArgs(&a.EngineAttribute))
 }
 
-// GetModifyTableEngineAttributeArgs gets the args for ActionModifyTableEngineAttribute.
+// GetModifyTableEngineAttributeArgs gets the args for ActionModifyTableEngineAttribute
+// and ActionRecalculateStorageClassInterval.
 func GetModifyTableEngineAttributeArgs(job *Job) (*ModifyTableEngineAttributeArgs, error) {
 	return getOrDecodeArgs[*ModifyTableEngineAttributeArgs](&ModifyTableEngineAttributeArgs{}, job)
 }
