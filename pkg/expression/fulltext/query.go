@@ -253,14 +253,18 @@ func (n termNode) match(doc *Document, collator collate.Collator) bool {
 type prefixNode struct {
 	prefix  string
 	pattern collate.WildcardPattern
+	// keyRangeExact is set when the terms an index reads for the prefix,
+	// those whose sort key starts with the prefix's, are exactly the tokens
+	// pattern matches. See prefixKeyRangeExact.
+	keyRangeExact bool
 }
 
 func (n prefixNode) match(doc *Document, _ collate.Collator) bool {
 	return doc.hasTokenPrefix(n.prefix, n.pattern)
 }
 
-func newPrefixNode(prefix string, collator collate.Collator) prefixNode {
-	node := prefixNode{prefix: prefix}
+func newPrefixNode(prefix string, collator collate.Collator, collation string) prefixNode {
+	node := prefixNode{prefix: prefix, keyRangeExact: prefixKeyRangeExact(collation)}
 	if collator == nil {
 		return node
 	}
@@ -278,6 +282,34 @@ func newPrefixNode(prefix string, collator collate.Collator) prefixNode {
 	escaped = append(escaped, '%')
 	node.pattern.Compile(string(escaped), '\\')
 	return node
+}
+
+// prefixKeyRangeExact reports whether, under collation, a token's sort key
+// starts with a prefix's sort key only when the collation's LIKE 'prefix%'
+// matches the token. An index that stores terms as sort keys reads a prefix
+// as that range of keys. Every collation puts the tokens the pattern matches
+// inside the range, but only the collations listed here keep every other
+// token out: they weigh each character on its own and give none an empty
+// weight. Elsewhere a character can weigh like several (under the UCA
+// collations 'ß' weighs as "ss"), weigh nothing, or share its weight with
+// characters the pattern tells apart (gbk_bin, for characters outside GBK),
+// and the range then holds tokens the pattern does not match. A collation
+// not listed is taken to be inexact. Without a collation the terms are the
+// tokens' bytes, and a byte prefix is exact.
+func prefixKeyRangeExact(collation string) bool {
+	switch collation {
+	case "",
+		"binary",
+		"ascii_bin",
+		"latin1_bin",
+		"utf8_bin",
+		"utf8mb4_bin",
+		"utf8mb4_0900_bin",
+		"utf8_general_ci",
+		"utf8mb4_general_ci":
+		return true
+	}
+	return false
 }
 
 type phraseNode struct {
@@ -690,7 +722,7 @@ func normalizePrefixTerm(
 			if parserInfo.collator == nil {
 				prefix = strings.ToLower(prefix)
 			}
-			children = append(children, newPrefixNode(prefix, parserInfo.collator))
+			children = append(children, newPrefixNode(prefix, parserInfo.collator, config.Collation))
 		}
 		return combineBooleanTermNodes(children, modifier), nil
 	case model.FullTextParserTypeNgramV1:
@@ -702,7 +734,7 @@ func normalizePrefixTerm(
 			if parserInfo.collator == nil {
 				prefix = strings.ToLower(prefix)
 			}
-			return newPrefixNode(prefix, parserInfo.collator), nil
+			return newPrefixNode(prefix, parserInfo.collator, config.Collation), nil
 		}
 		tokens, err := analyzer.Analyze(text)
 		if err != nil {

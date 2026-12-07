@@ -24,11 +24,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/codec"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,6 +38,9 @@ import (
 // analyzer a query is compiled with, keyed by int handle.
 type memIndex struct {
 	analyzer Analyzer
+	// collator, when the analyzer has a collation, makes the terms sort keys,
+	// as an index built in TiKV stores them.
+	collator collate.Collator
 	postings map[string][]Posting // term -> postings in handle order
 	docs     map[int64]string
 	opened   int
@@ -49,7 +54,19 @@ type memIndex struct {
 func newMemIndex(t *testing.T, config AnalyzerConfig) *memIndex {
 	analyzer, err := GetAnalyzer(config)
 	require.NoError(t, err)
-	return &memIndex{analyzer: analyzer, postings: make(map[string][]Posting), docs: make(map[int64]string)}
+	index := &memIndex{analyzer: analyzer, postings: make(map[string][]Posting), docs: make(map[int64]string)}
+	if config.Collation != "" {
+		index.collator = collate.GetCollator(config.Collation)
+	}
+	return index
+}
+
+// term returns the term a token is stored under.
+func (m *memIndex) term(token string) string {
+	if m.collator == nil {
+		return token
+	}
+	return string(m.collator.Key(token))
 }
 
 func (m *memIndex) add(t *testing.T, handle int64, doc string) {
@@ -58,7 +75,8 @@ func (m *memIndex) add(t *testing.T, handle int64, doc string) {
 	require.NoError(t, err)
 	positions := make(map[string][]int)
 	for _, token := range tokens {
-		positions[token.Text] = append(positions[token.Text], token.Position)
+		term := m.term(token.Text)
+		positions[term] = append(positions[term], token.Position)
 	}
 	for term, pos := range positions {
 		m.postings[term] = append(m.postings[term], Posting{Handle: kv.IntHandle(handle), Positions: pos})
@@ -100,7 +118,7 @@ func (c *memCursor) Close() error {
 
 func (m *memIndex) Term(term string) (PostingCursor, error) {
 	m.opened++
-	cursor := &memCursor{index: m, postings: m.postings[term]}
+	cursor := &memCursor{index: m, postings: m.postings[m.term(term)]}
 	if m.seekable {
 		return seekingMemCursor{cursor}, nil
 	}
@@ -110,6 +128,7 @@ func (m *memIndex) Term(term string) (PostingCursor, error) {
 func (m *memIndex) Prefix(prefix string) (PostingCursor, error) {
 	m.opened++
 	terms := make([]string, 0)
+	prefix = m.term(prefix)
 	for term := range m.postings {
 		if strings.HasPrefix(term, prefix) {
 			terms = append(terms, term)
@@ -252,6 +271,152 @@ func TestOpenPostingsPhraseWithStopword(t *testing.T) {
 		})
 	}
 	require.Equal(t, index.opened, index.closed)
+}
+
+// TestOpenPostingsPrefixUnderCollation covers a prefix under collations whose
+// sort keys do not follow the characters one by one: 'ß' weighs as "ss" and
+// the ligature 'ﬁ' as "fi", so the keys of "ßar" and "ﬁxed" start with the
+// keys of the prefixes "ss" and "fi", which LIKE 'ss%' and LIKE 'fi%' do not
+// match. Such a row is a candidate when the prefix is required or optional,
+// and must not be removed when the prefix is excluded: the MATCH above the
+// index read decides it. Under a collation that weighs each character on its
+// own the postings are exact.
+func TestOpenPostingsPrefixUnderCollation(t *testing.T) {
+	previous := collate.NewCollationEnabled()
+	collate.SetNewCollationEnabledForTest(true)
+	defer collate.SetNewCollationEnabledForTest(previous)
+	type testCase struct {
+		search     string
+		matches    []int64
+		candidates []int64
+	}
+	for _, c := range []struct {
+		collation string
+		exact     bool
+		cases     []testCase
+	}{
+		{"utf8mb4_0900_ai_ci", false, []testCase{
+			{"+foo +ss*", []int64{2}, []int64{1, 2}},
+			{"ss*", []int64{2}, []int64{1, 2}},
+			{"ss* bar", []int64{2, 4}, []int64{1, 2, 4}},
+			{"+foo -ss*", []int64{1, 3, 4}, []int64{1, 2, 3, 4}},
+			{"foo -ss*", []int64{1, 3, 4}, []int64{1, 2, 3, 4}},
+			{"+foo +fi*", nil, []int64{3}},
+			{"+foo -fi*", []int64{1, 2, 3, 4}, []int64{1, 2, 3, 4}},
+		}},
+		{"utf8mb4_unicode_ci", false, []testCase{
+			{"+foo +ss*", []int64{2}, []int64{1, 2}},
+			{"+foo -ss*", []int64{1, 3, 4}, []int64{1, 2, 3, 4}},
+			{"+foo -fi*", []int64{1, 2, 3, 4}, []int64{1, 2, 3, 4}},
+		}},
+		{"utf8mb4_general_ci", true, []testCase{
+			{"+foo +ss*", []int64{2}, []int64{2}},
+			{"+foo +SS*", []int64{2}, []int64{2}},
+			{"+foo -ss*", []int64{1, 3, 4}, []int64{1, 3, 4}},
+			{"+foo -fi*", []int64{1, 2, 3, 4}, []int64{1, 2, 3, 4}},
+		}},
+		{"utf8mb4_bin", true, []testCase{
+			{"+foo +ss*", []int64{2}, []int64{2}},
+			{"+foo -ss*", []int64{1, 3, 4}, []int64{1, 3, 4}},
+		}},
+	} {
+		t.Run(c.collation, func(t *testing.T) {
+			config := standardConfig()
+			config.Collation, config.StopwordCollation = c.collation, c.collation
+			index := newMemIndex(t, config)
+			index.add(t, 1, "foo ßar")
+			index.add(t, 2, "foo ssar")
+			index.add(t, 3, "foo ﬁxed")
+			index.add(t, 4, "foo bar")
+			for _, tc := range c.cases {
+				query, err := CompileBooleanQuery(tc.search, config)
+				require.NoError(t, err)
+				require.Equal(t, c.exact, query.PostingsExact(), tc.search)
+				require.Equal(t, tc.matches, nilIfEmpty(index.scan(t, query)), tc.search)
+				iter, err := query.OpenPostings(index)
+				require.NoError(t, err)
+				got := drain(t, iter)
+				require.Equal(t, tc.candidates, nilIfEmpty(got), tc.search)
+				requirePostingsMatch(t, index, query, got, tc.search)
+			}
+			require.Equal(t, index.opened, index.closed)
+		})
+	}
+}
+
+// TestPrefixKeyRangeExact checks the collations prefixKeyRangeExact names:
+// over random words and prefixes, a word's sort key starts with the prefix's
+// exactly when the collation's LIKE 'prefix%' matches the word. The words
+// are made of the characters the tokenizer keeps, weighted towards those
+// that expand, fold or fall outside a character set.
+func TestPrefixKeyRangeExact(t *testing.T) {
+	previous := collate.NewCollationEnabled()
+	collate.SetNewCollationEnabledForTest(true)
+	defer collate.SetNewCollationEnabledForTest(previous)
+
+	var wordChars []rune
+	for r := rune(0x21); r < 0x10000; r++ {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			continue
+		}
+		if tokens := PreserveUnderscoreTokenize(string(r)); len(tokens) == 1 && tokens[0].Text == string(r) {
+			wordChars = append(wordChars, r)
+		}
+	}
+	special := []rune("ßẞæÆœŒﬁﬂǆǅǉĳŉſéèêÀåøđłþðıİσςΣ１２ａｂｓ中文ｶかカ가힣")
+	plain := []rune("abcdefghijklmnopqrstuvwxyzABCDEFS0123456789_")
+	rng := rand.New(rand.NewSource(20261206))
+	word := func(n int) string {
+		runes := make([]rune, n)
+		for i := range runes {
+			switch rng.Intn(10) {
+			case 0, 1, 2, 3:
+				runes[i] = plain[rng.Intn(len(plain))]
+			case 4, 5, 6, 7:
+				runes[i] = special[rng.Intn(len(special))]
+			default:
+				runes[i] = wordChars[rng.Intn(len(wordChars))]
+			}
+		}
+		return string(runes)
+	}
+	inKeyRange := func(collator collate.Collator, prefix, token string) bool {
+		return strings.HasPrefix(string(collator.Key(token)), string(collator.Key(prefix)))
+	}
+
+	for _, name := range []string{"binary", "ascii_bin", "latin1_bin", "utf8_bin", "utf8mb4_bin", "utf8mb4_0900_bin", "utf8_general_ci", "utf8mb4_general_ci"} {
+		require.True(t, prefixKeyRangeExact(name), name)
+		collator := collate.GetCollator(name)
+		for range 100000 {
+			prefix := word(1 + rng.Intn(3))
+			token := word(1 + rng.Intn(4))
+			if rng.Intn(2) == 0 {
+				token = prefix + word(rng.Intn(3))
+			}
+			node := newPrefixNode(prefix, collator, name)
+			require.Equal(t, node.pattern.DoMatch(token), inKeyRange(collator, prefix, token), "%s: %q against %q", name, prefix, token)
+		}
+	}
+	require.True(t, prefixKeyRangeExact(""))
+
+	// The collations left out, each with a token inside the prefix's key
+	// range that the pattern does not match.
+	for _, c := range []struct{ collation, prefix, token string }{
+		{"utf8mb4_0900_ai_ci", "ss", "ßa"},
+		{"utf8mb4_0900_ai_ci", "fi", "ﬁx"},
+		{"utf8mb4_unicode_ci", "ss", "ßa"},
+		{"utf8_unicode_ci", "ss", "ßa"},
+		{"gbk_bin", "ß", "æ"},
+	} {
+		require.False(t, prefixKeyRangeExact(c.collation), c.collation)
+		collator := collate.GetCollator(c.collation)
+		node := newPrefixNode(c.prefix, collator, c.collation)
+		require.False(t, node.pattern.DoMatch(c.token), "%s: %q against %q", c.collation, c.prefix, c.token)
+		require.True(t, inKeyRange(collator, c.prefix, c.token), "%s: %q against %q", c.collation, c.prefix, c.token)
+	}
+	for _, name := range []string{"gbk_chinese_ci", "gb18030_bin", "gb18030_chinese_ci", "utf8mb4_zh_pinyin_tidb_as_cs", "no_such_collation"} {
+		require.False(t, prefixKeyRangeExact(name), name)
+	}
 }
 
 func nilIfEmpty(handles []int64) []int64 {
@@ -917,11 +1082,23 @@ func requirePostingsMatch(t *testing.T, index *memIndex, query *Query, got []int
 }
 
 // candidateMatch is the match the posting engine computes: a verified phrase
-// is its indexed words, and a group subtracts only exact children.
+// is its indexed words, a prefix whose key range is not exact is every token
+// in that range, and a group subtracts only exact children.
 func candidateMatch(node queryNode, doc *Document, query *Query) bool {
 	switch n := node.(type) {
 	case verifiedPhraseNode:
 		return candidateMatch(n.anchor, doc, query)
+	case prefixNode:
+		if n.keyRangeExact {
+			break
+		}
+		prefix := string(query.collator.Key(n.prefix))
+		for token := range doc.TokenSet {
+			if strings.HasPrefix(string(query.collator.Key(token)), prefix) {
+				return true
+			}
+		}
+		return false
 	case groupNode:
 		for _, child := range n.must {
 			if !candidateMatch(child, doc, query) {

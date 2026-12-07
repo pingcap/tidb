@@ -180,13 +180,28 @@ func openPostingStream(node queryNode, src PostingSource) (postingStream, error)
 	}
 }
 
+// PostingsExact reports whether the rows OpenPostings yields are exactly the
+// rows the query matches. When they are not, they are a superset: every row
+// the query matches and some it does not, and whoever reads them must
+// evaluate the MATCH on each row to drop the others.
+func (q *Query) PostingsExact() bool {
+	if q == nil || q.root == nil || q.matchesNothing {
+		return true
+	}
+	return postingsExact(q.root)
+}
+
 // postingsExact reports whether the postings of node are exactly the rows it
-// matches. A phrase checked against the text yields a superset, which is
-// sound wherever rows are added but not where they are removed.
+// matches. A phrase checked against the text yields a superset, and so does
+// a prefix under a collation whose sort keys do not follow the characters one
+// by one. A superset is sound wherever rows are added but not where they are
+// removed.
 func postingsExact(node queryNode) bool {
 	switch n := node.(type) {
 	case verifiedPhraseNode:
 		return false
+	case prefixNode:
+		return n.keyRangeExact
 	case groupNode:
 		for _, children := range [][]queryNode{n.must, n.should, n.mustNot} {
 			for _, child := range children {

@@ -299,7 +299,7 @@ func TestLocalMatchPreparesPatternsAndPhraseFailureOnce(t *testing.T) {
 	defer collate.SetNewCollationEnabledForTest(previous)
 	for _, name := range []string{"utf8mb4_bin", "utf8mb4_0900_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_ai_ci"} {
 		c := &preparationCountingCollator{Collator: collate.GetCollator(name)}
-		prefix := newPrefixNode("a_%\\", c)
+		prefix := newPrefixNode("a_%\\", c, name)
 		require.Equal(t, 1, c.compiles)
 		doc := &Document{TokenSet: map[string]struct{}{"a_%\\tail": {}, "another": {}}}
 		for range 10 {
