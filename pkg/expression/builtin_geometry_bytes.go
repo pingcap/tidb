@@ -54,8 +54,9 @@ func WrapGeometryArgs(ctx BuildContext, funcName string, args []Expression) bool
 	return wrapped
 }
 
-// GeometryAsBytes wraps expr in geometry_to_bare if it is typed GEOMETRY.
-func GeometryAsBytes(ctx BuildContext, expr Expression) Expression {
+// ToBareIfGeometry wraps expr in geometry_to_bare if it is typed GEOMETRY, and returns any
+// other expr unchanged.
+func ToBareIfGeometry(ctx BuildContext, expr Expression) Expression {
 	if isGeometryExpr(ctx, expr) {
 		return BuildGeometryToBareFunction(ctx, expr)
 	}
