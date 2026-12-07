@@ -141,6 +141,12 @@ func (c *fullTextPostingCounts) probeSnapshot(pctx base.PlanContext) (kv.Snapsho
 	snapshot.SetOption(kv.TiKVClientReadTimeout, sessVars.GetTiKVClientReadTimeout())
 	snapshot.SetOption(kv.ResourceGroupName, sessVars.StmtCtx.ResourceGroupName)
 	snapshot.SetOption(kv.ExplicitRequestSourceType, sessVars.ExplicitRequestSourceType)
+	// The probes are the statement's reads as much as its executors' are,
+	// and are tagged for Top SQL and counted the same way.
+	snapshot.SetOption(kv.ResourceGroupTagger, sessVars.StmtCtx.GetResourceGroupTagger())
+	if sessVars.StmtCtx.KvExecCounter != nil {
+		snapshot.SetOption(kv.RPCInterceptor, sessVars.StmtCtx.KvExecCounter.RPCInterceptor())
+	}
 	c.snapshot = snapshot
 	return snapshot, true
 }
