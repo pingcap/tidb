@@ -111,7 +111,12 @@ impl TruncateAffinityPdClient {
 }
 
 impl PdAffinityClient for TruncateAffinityPdClient {
-    fn create_affinity_groups(&self, groups: &AffinityGroups, _: bool) -> Result<AffinityGroupStates, PdHttpError> {
+    fn create_affinity_groups(
+        &self,
+        groups: &AffinityGroups,
+        _: bool,
+        _: &BTreeMap<String, String>,
+    ) -> Result<AffinityGroupStates, PdHttpError> {
         self.create_calls.fetch_add(1, Ordering::SeqCst);
         if self.retry_failures.load(Ordering::SeqCst) > 0 {
             self.retry_failures.fetch_sub(1, Ordering::SeqCst);
@@ -179,9 +184,13 @@ impl PdAffinityClient for TruncateAffinityPdClient {
             .collect())
     }
 
-    fn get_all_affinity_groups(&self) -> Result<AffinityGroupStates, PdHttpError> {
-        let ids: Vec<String> = self.label_rules.lock().unwrap().keys().cloned().collect();
+    fn get_affinity_groups_by_prefix(&self, prefix: &str) -> Result<AffinityGroupStates, PdHttpError> {
+        let ids: Vec<String> = self.label_rules.lock().unwrap().keys().filter(|id| id.starts_with(prefix)).cloned().collect();
         self.get_affinity_groups(&ids)
+    }
+
+    fn update_affinity_group_policies(&self, ids: &[String], _: &str) -> Result<AffinityGroupStates, PdHttpError> {
+        self.get_affinity_groups(ids)
     }
 
     fn batch_delete_affinity_groups(&self, ids: &[String], _: bool) -> Result<(), PdHttpError> {
@@ -1032,7 +1041,9 @@ fn test_affinity_truncate_partition_preparation() {
             let rollback_args = Arc::new(Mutex::new(None::<(Vec<i64>, Vec<i64>, bool)>));
             let original_args = Arc::new(Mutex::new(None::<(Vec<i64>, Vec<i64>, bool)>));
             let job_id = Arc::new(AtomicI64::new(0));
+            let prepared_at_write_only = Arc::new(AtomicBool::new(false));
             let hook = {
+                let prepared_at_write_only = Arc::clone(&prepared_at_write_only);
                 let (cli, final_attempts, injected, rollback_args, original_args, job_id, untouched_id) = (
                     Arc::clone(&s.cli),
                     Arc::clone(&final_attempts),
@@ -1060,6 +1071,11 @@ fn test_affinity_truncate_partition_preparation() {
                     if job.is_rollingback() {
                         *rollback_args.lock().unwrap() = Some(ids(job));
                         return;
+                    }
+                    // The first step records the prepared groups, so a
+                    // write-only step of a current owner prepares nothing.
+                    if scenario == "prepared" && job.schema_state == SchemaState::WRITE_ONLY {
+                        prepared_at_write_only.store(ids(job).2, Ordering::SeqCst);
                     }
                     let state =
                         if scenario == "legacy write only" { SchemaState::WRITE_ONLY } else { SchemaState::DELETE_REORGANIZATION };
@@ -1130,6 +1146,7 @@ fn test_affinity_truncate_partition_preparation() {
                 assert_eq!(before_definitions[1].id, after_definitions[1].id, "{name}");
                 if scenario == "prepared" {
                     assert_eq!(s.cli.not_found_creates.load(Ordering::SeqCst), 1, "{name}: finalization must not send a create request");
+                    assert!(prepared_at_write_only.load(Ordering::SeqCst), "{name}: the public step records the prepared groups");
                 } else {
                     assert_eq!(s.cli.not_found_creates.load(Ordering::SeqCst), 0, "{name}: legacy finalization must retry a failed create");
                     let times = final_attempts.lock().unwrap().clone();

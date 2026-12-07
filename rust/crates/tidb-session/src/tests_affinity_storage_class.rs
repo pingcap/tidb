@@ -297,6 +297,7 @@ impl tidb_domain_affinity::PdAffinityClient for RecordingAffinityClient {
         &self,
         _: &tidb_domain_affinity::AffinityGroups,
         _: bool,
+        _: &std::collections::BTreeMap<String, String>,
     ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
         Ok(Default::default())
     }
@@ -307,10 +308,18 @@ impl tidb_domain_affinity::PdAffinityClient for RecordingAffinityClient {
         self.gets.lock().unwrap().push(ids.to_vec());
         Ok(Default::default())
     }
-    fn get_all_affinity_groups(
+    fn get_affinity_groups_by_prefix(
         &self,
+        _: &str,
     ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
         self.get_alls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Default::default())
+    }
+    fn update_affinity_group_policies(
+        &self,
+        _: &[String],
+        _: &str,
+    ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
         Ok(Default::default())
     }
     fn batch_delete_affinity_groups(&self, _: &[String], _: bool) -> Result<(), tidb_domain_affinity::PdHttpError> {

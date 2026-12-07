@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! The PD HTTP calls behind [`tidb_domain_affinity::PdAffinityClient`]:
-//! `CreateAffinityGroups`, `GetAffinityGroups`, `GetAllAffinityGroups` and
-//! `BatchDeleteAffinityGroups` on the info syncer's derivation of the store's
+//! `CreateAffinityGroups`, `GetAffinityGroups`, `GetAffinityGroupsByPrefix`,
+//! `UpdateAffinityGroupPolicies` and `BatchDeleteAffinityGroups` on the info syncer's derivation of the store's
 //! PD HTTP client, which Go hands to `affinity.InitManager(is.pdHTTPCli)`.
 
 use std::collections::HashMap;
@@ -82,6 +82,7 @@ fn affinity_group_states(
                     create_timestamp: group.create_timestamp,
                     leader_store_id: group.leader_store_id,
                     voter_store_ids: group.voter_store_ids,
+                    balance_policy: group.balance_policy,
                 },
                 phase: state.phase,
                 range_count: state.range_count,
@@ -98,6 +99,7 @@ impl PdAffinityClient for PdHttpAffinityClient {
         &self,
         groups: &AffinityGroups,
         skip_exist_check: bool,
+        inherit_policy_from: &std::collections::BTreeMap<String, String>,
     ) -> Result<AffinityGroupStates, PdHttpError> {
         let affinity_groups = groups
             .iter()
@@ -112,11 +114,15 @@ impl PdAffinityClient for PdHttpAffinityClient {
                 (id.clone(), ranges)
             })
             .collect::<HashMap<_, Vec<_>>>();
-        let opts = if skip_exist_check {
-            vec![pd_http::with_skip_exist_check()]
-        } else {
-            Vec::new()
-        };
+        let mut opts = Vec::new();
+        if skip_exist_check {
+            opts.push(pd_http::with_skip_exist_check());
+        }
+        if !inherit_policy_from.is_empty() {
+            opts.push(pd_http::with_inherit_policy_from(
+                inherit_policy_from.iter().map(|(id, source)| (id.clone(), source.clone())).collect(),
+            ));
+        }
         Self::request(
             self.pd_http_client
                 .create_affinity_groups(&affinity_groups, &opts),
@@ -129,8 +135,12 @@ impl PdAffinityClient for PdHttpAffinityClient {
         Self::request(self.pd_http_client.get_affinity_groups(ids)).map(affinity_group_states)
     }
 
-    fn get_all_affinity_groups(&self) -> Result<AffinityGroupStates, PdHttpError> {
-        Self::request(self.pd_http_client.get_all_affinity_groups()).map(affinity_group_states)
+    fn get_affinity_groups_by_prefix(&self, prefix: &str) -> Result<AffinityGroupStates, PdHttpError> {
+        Self::request(self.pd_http_client.get_affinity_groups_by_prefix(prefix)).map(affinity_group_states)
+    }
+
+    fn update_affinity_group_policies(&self, ids: &[String], policy: &str) -> Result<AffinityGroupStates, PdHttpError> {
+        Self::request(self.pd_http_client.update_affinity_group_policies(ids, policy)).map(affinity_group_states)
     }
 
     fn batch_delete_affinity_groups(&self, ids: &[String], force: bool) -> Result<(), PdHttpError> {
