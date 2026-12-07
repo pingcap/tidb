@@ -2232,6 +2232,10 @@ pub(super) struct OrderMatch {
     pub result: tidb_planner_property::PhysicalPropMatchResult,
     pub group_by_col_idxs: Vec<usize>,
     pub grouped_ranges: Vec<tidb_ranger::types::Ranges>,
+    /// Go `matchProperty`'s second answer (dbbbaf900ca): the index columns
+    /// satisfying the sort items, in sort-item order; empty for a failed
+    /// match and for the integer-handle path.
+    pub matched_cols: Vec<tidb_expr::column::Column>,
 }
 
 impl OrderMatch {
@@ -2239,6 +2243,7 @@ impl OrderMatch {
         result: tidb_planner_property::PhysicalPropMatchResult::NotMatched,
         group_by_col_idxs: Vec::new(),
         grouped_ranges: Vec::new(),
+        matched_cols: Vec::new(),
     };
 
     pub(super) fn matched(&self) -> bool {
@@ -2259,16 +2264,16 @@ fn match_sort_items(
     if columns.len() < prop.sort_items.len() {
         return OrderMatch::NOT_MATCHED;
     }
+    let mut matched_cols = Vec::with_capacity(prop.sort_items.len());
     let mut group_by_col_idxs = Vec::new();
     let mut col_idx = 0;
     for item in &prop.sort_items {
         let mut found = false;
         while let Some((column, length)) = columns.get(col_idx) {
             // Case 1: the index column satisfies this sort item.
-            if *length == tidb_datatype::UNSPECIFIED_LENGTH
-                && column.unique_id == item.col.unique_id
-            {
+            if *length == tidb_datatype::UNSPECIFIED_LENGTH && sort_item_matches_index_column(&item.col, column) {
                 found = true;
+                matched_cols.push(column.clone());
                 col_idx += 1;
                 break;
             }
@@ -2300,23 +2305,50 @@ fn match_sort_items(
             return OrderMatch::NOT_MATCHED;
         }
     }
-    let matched = || OrderMatch {
-        result: tidb_planner_property::PhysicalPropMatchResult::Matched,
-        group_by_col_idxs: Vec::new(),
-        grouped_ranges: Vec::new(),
-    };
     if group_by_col_idxs.is_empty() {
-        return matched();
+        return OrderMatch {
+            result: tidb_planner_property::PhysicalPropMatchResult::Matched,
+            group_by_col_idxs: Vec::new(),
+            grouped_ranges: Vec::new(),
+            matched_cols,
+        };
     }
     match property_range_groups(ranges.map_or(&[][..], |ranges| &ranges[..]), &group_by_col_idxs) {
         None => OrderMatch::NOT_MATCHED,
-        Some(groups) if groups.is_empty() => matched(),
+        Some(groups) if groups.is_empty() => OrderMatch {
+            result: tidb_planner_property::PhysicalPropMatchResult::Matched,
+            group_by_col_idxs: Vec::new(),
+            grouped_ranges: Vec::new(),
+            matched_cols,
+        },
         Some(grouped_ranges) => OrderMatch {
             result: tidb_planner_property::PhysicalPropMatchResult::MatchedNeedMergeSort,
             group_by_col_idxs,
             grouped_ranges,
+            matched_cols,
         },
     }
+}
+
+/// Go `matchProperty`'s Case 1 test (dbbbaf900ca): the index column is the
+/// sort column, or -- `EqualByExprAndID`, since several expression indexes
+/// repeating one expression each own a hidden generated column and the sort
+/// item was substituted with only one of them -- a generated column of the
+/// same expression with the same nullability (INSERT IGNORE can coerce NULL
+/// to a zero value in a NOT NULL generated column, so equal expressions
+/// alone do not guarantee equal ordering).
+pub(super) fn sort_item_matches_index_column(
+    sort_col: &tidb_expr::column::Column,
+    index_col: &tidb_expr::column::Column,
+) -> bool {
+    let not_null = |column: &tidb_expr::column::Column| {
+        column
+            .ret_type
+            .as_ref()
+            .is_some_and(|field_type| field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL))
+    };
+    sort_col.unique_id == index_col.unique_id
+        || (not_null(sort_col) == not_null(index_col) && sort_col.equal_by_expr_and_id_column(index_col))
 }
 
 /// Go `GroupRangesByCols` plus `matchProperty`'s `maxGroupCount`: the range
@@ -2402,10 +2434,12 @@ pub(super) fn table_path_matches_order(
         if item.col.unique_id != pk_col.unique_id {
             return OrderMatch::NOT_MATCHED;
         }
+        // Go: the integer-handle path returns no column mapping.
         return OrderMatch {
             result: tidb_planner_property::PhysicalPropMatchResult::Matched,
             group_by_col_idxs: Vec::new(),
             grouped_ranges: Vec::new(),
+            matched_cols: Vec::new(),
         };
     }
     let (all_same, _) = prop.all_same_order();
@@ -5441,7 +5475,20 @@ fn find_best_task_4_logical_data_source_paths(
                             || order_match.result
                                 == tidb_planner_property::PhysicalPropMatchResult::MatchedNeedMergeSort)
                     {
-                        sort_items_to_by_items(&prop.get_sort_items_for_keep_order())
+                        let sort_items = prop.get_sort_items_for_keep_order();
+                        let mut by_items = sort_items_to_by_items(&sort_items);
+                        if !single_scan && prop.partial_order_info.is_none() {
+                            // IndexLookUp merges index-side rows, so use the
+                            // actual full-length columns `matchProperty`
+                            // selected. IndexReader merges output rows;
+                            // partial-order plans use the original keys,
+                            // which may be prefixes.
+                            debug_assert_eq!(order_match.matched_cols.len(), by_items.len());
+                            for (by_item, column) in by_items.iter_mut().zip(&order_match.matched_cols) {
+                                by_item.expr = tidb_expr::expression::Expression::Column(column.clone());
+                            }
+                        }
+                        by_items
                     } else {
                         Vec::new()
                     },

@@ -141,6 +141,18 @@ fn key_columns_match_order(
     items: &[tidb_planner_property::SortItem],
     allow_groups: bool,
 ) -> Option<Vec<usize>> {
+    key_columns_match_order_with_cols(columns, ranges, items, allow_groups).map(|(groups, _)| groups)
+}
+
+/// [`key_columns_match_order`] with Go `matchProperty`'s second answer: the
+/// key columns that satisfied the sort items, in sort-item order.
+fn key_columns_match_order_with_cols(
+    columns: &[(tidb_expr::column::Column, i64)],
+    ranges: &[tidb_ranger::types::Range],
+    items: &[tidb_planner_property::SortItem],
+    allow_groups: bool,
+) -> Option<(Vec<usize>, Vec<tidb_expr::column::Column>)> {
+    let mut matched_cols = Vec::with_capacity(items.len());
     let mut offset = 0;
     let mut group_by_col_idxs = Vec::new();
     for item in items {
@@ -153,8 +165,9 @@ fn key_columns_match_order(
                     .ret_type
                     .as_ref()
                     .is_some_and(|ty| ty.flen() == *length);
-            if full_length && column.unique_id == item.col.unique_id {
+            if full_length && super::dispatch::sort_item_matches_index_column(&item.col, column) {
                 found = true;
+                matched_cols.push(column.clone());
                 break;
             }
             let fixed = ranges.first().and_then(|range| range.low_val.get(position));
@@ -188,7 +201,34 @@ fn key_columns_match_order(
     {
         group_by_col_idxs.clear();
     }
-    Some(group_by_col_idxs)
+    Some((group_by_col_idxs, matched_cols))
+}
+
+/// Go `convertToIndexMergeScan` (dbbbaf900ca): each partial index has its
+/// own generated-column IDs, so an ordered partial index scan sorts by the
+/// key columns that satisfied its ordering (`matchedSortCols`).
+fn partial_index_by_items(
+    path: &AccessPath,
+    by_items: &[tidb_expression_aggregation::ByItems],
+) -> Vec<tidb_expression_aggregation::ByItems> {
+    let items: Option<Vec<tidb_planner_property::SortItem>> = by_items
+        .iter()
+        .map(|item| {
+            item.expr.as_column().map(|col| tidb_planner_property::SortItem { col: col.clone(), desc: item.desc })
+        })
+        .collect();
+    let matched = items.and_then(|items| key_columns_match_order_with_cols(&path.idx_cols, &path.ranges, &items, true));
+    match matched {
+        Some((_, cols)) if cols.len() == by_items.len() => by_items
+            .iter()
+            .zip(cols)
+            .map(|(item, col)| tidb_expression_aggregation::ByItems {
+                expr: tidb_expr::expression::Expression::Column(col),
+                desc: item.desc,
+            })
+            .collect(),
+        _ => by_items.to_vec(),
+    }
 }
 
 #[cfg(test)]
@@ -1105,7 +1145,7 @@ fn push_index_partial(
         need_common_handle: ds.is_common_handle(),
         // Go `ConvertToPartialIndexScan`: "Add sort items for index scan for
         // merge-sort operation between partitions or range groups."
-        by_items: if matched { by_items.to_vec() } else { Vec::new() },
+        by_items: if matched { partial_index_by_items(path, by_items) } else { Vec::new() },
         group_by_col_idxs: group_by_col_idxs.to_vec(),
         grouped_ranges: super::dispatch::grouped_ranges(ranges, group_by_col_idxs)
             .map_err(PlanError::internal)?,

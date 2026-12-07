@@ -148,7 +148,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - da76b94491e 2026-10-26 1/2 statistics: build auto-analyze jobs during the table scan (#72229)
 - 23184f3f3f6 2026-11-02 1/2 server: share statement retry and TiFlash fallback execution (#72589)
 - 8c05d01e496 2026-11-17 1/2 bindinfo: preserve binding snapshots and optimize cache updates (#73245)
-- dbbbaf900ca 2026-11-17 2/4 planner: bind duplicate expression indexes to one hidden generated column (#70715)
 
 ## Held
 
