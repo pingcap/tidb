@@ -1825,7 +1825,6 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	CharsetName                     "Character set name"
 	CollationName                   "Collation name"
 	ColumnFormat                    "Column format"
-	FTSQueryParserType              "full-text query parser type"
 	DBName                          "Database Name"
 	PolicyName                      "Placement Policy Name"
 	ResourceGroupName               "Resource Group Name"
@@ -8857,6 +8856,7 @@ ProcedureCall:
 
 ProcedureIdentifier:
 	identifier
+|	"FTS_MATCH_WORD"
 |	"STANDARD"
 |	"MULTILINGUAL"
 |	"NGRAM"
@@ -10336,31 +10336,14 @@ FTSQueryField:
 	{
 		$$ = $1
 	}
-|	ColumnName "WITH" "PARSER" FTSQueryParserType
+|	ColumnName "WITH" "PARSER" Identifier
 	{
-		$$ = &ast.FTSQueryFieldExpr{Column: &ast.ColumnNameExpr{Name: $1.(*ast.ColumnName)}, ParserName: $4}
-	}
-
-FTSQueryParserType:
-	"STANDARD"
-	{
-		$$ = "STANDARD"
-	}
-|	"MULTILINGUAL"
-	{
-		$$ = "MULTILINGUAL"
-	}
-|	"NGRAM"
-	{
-		$$ = "NGRAM"
-	}
-|	"EXACT"
-	{
-		$$ = "EXACT"
-	}
-|	"PATH_HIERARCHY"
-	{
-		$$ = "PATH_HIERARCHY"
+		parserType := ast.GetFullTextParserTypeBySQLName($4)
+		if parserType == ast.FullTextParserTypeInvalid {
+			yylex.AppendError(yylex.Errorf("unknown full-text parser %s", $4))
+			return 1
+		}
+		$$ = &ast.FTSQueryFieldExpr{Column: &ast.ColumnNameExpr{Name: $1.(*ast.ColumnName)}, ParserName: parserType.SQLName()}
 	}
 
 FunctionCallGeneric:
@@ -12867,6 +12850,7 @@ AuthString:
 RoleNameString:
 	stringLit
 |	identifier
+|	"FTS_MATCH_WORD"
 |	"STANDARD"
 |	"MULTILINGUAL"
 |	"NGRAM"

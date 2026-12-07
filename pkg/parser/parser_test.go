@@ -7778,9 +7778,21 @@ func TestUnderscoreCharset(t *testing.T) {
 
 func TestFulltextSearch(t *testing.T) {
 	p := parser.New()
+	for _, sql := range []string{
+		"CREATE PROCEDURE fts_match_word() SELECT 1",
+		"CALL fts_match_word()",
+		"CREATE ROLE fts_match_word",
+		"SET ROLE fts_match_word",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := p.ParseOneStmt(sql, "", "")
+			require.NoError(t, err)
+		})
+	}
+
 	RunTest(t, []testCase{
 		{
-			src:     "SELECT fts_match_word('hello', col1, col2 WITH PARSER STANDARD, t.col3 WITH PARSER NGRAM) FROM t",
+			src:     "SELECT fts_match_word('hello', col1, col2 WITH PARSER STANDARD, t.col3 WITH PARSER nGram) FROM t",
 			ok:      true,
 			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'hello', `col1`, `col2` WITH PARSER STANDARD, `t`.`col3` WITH PARSER NGRAM) FROM `t`",
 		},
