@@ -351,17 +351,13 @@ impl Session {
             }
         }
         {
-            let mut vars: Vec<_> = states.system_vars.iter().collect();
-            // Go OrderByDependency partitions depended variables before their consumers.
-            vars.sort_by_key(|(name, _)| {
-                !matches!(
-                    name.as_str(),
-                    "tidb_allow_mpp" | "tidb_enable_noop_functions" | "tidb_enable_local_txn"
-                )
-            });
-            for (name, value) in vars {
+            let names: Vec<&String> = states.system_vars.keys().collect();
+            // Some variables must be set before others, e.g.
+            // tidb_enable_noop_functions should be before noop variables.
+            for name in tidb_variable::sysvar::order_by_dependency(&names) {
+                let value = &states.system_vars[&name];
                 // Go logs and continues when versions differ in variable availability or validation.
-                if let Err(error) = self.vars.set_system(name, value.to_owned()) {
+                if let Err(error) = self.vars.set_system(&name, value.to_owned()) {
                     tidb_logutil::bg_logger().warn(
                         "restoring session variable failed",
                         &[

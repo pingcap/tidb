@@ -1738,9 +1738,15 @@ impl SysVarDef {
 /// to load correctly until these are set, so session-state decode orders them
 /// first. The generated catalog does not carry the flag, so the source's three
 /// carriers are pinned here.
-pub const DEPENDED_SYSVARS: [&str; 3] = [
+pub const DEPENDED_SYSVARS: [&str; 8] = [
     tidb_vardef::tidb_vars::TIDB_ENABLE_LOCAL_TXN,
+    // tx_read_ts is restored as a datetime in this timezone.
+    "time_zone",
+    "character_set_database",
+    "character_set_connection",
+    "character_set_server",
     tidb_vardef::tidb_vars::TIDB_ALLOW_MPP_EXECUTION,
+    "tidb_skip_isolation_level_check",
     tidb_vardef::tidb_vars::TIDB_ENABLE_NOOP_FUNCS,
 ];
 
@@ -1900,6 +1906,34 @@ mod variable_core_tests {
         assert!(index("tidb_enforce_mpp") > index("tidb_allow_mpp"));
         assert!(ordered.contains(&"unknown".to_owned()));
         assert_eq!(ordered.len(), names.len());
+
+        // f137844d4ff: the time zone before tx_read_ts, the isolation check
+        // before the isolation levels, each charset before its collation.
+        let names = [
+            "tx_read_ts",
+            "transaction_isolation",
+            "tx_isolation",
+            "collation_connection",
+            "collation_database",
+            "collation_server",
+            "time_zone",
+            "tidb_skip_isolation_level_check",
+            "character_set_connection",
+            "character_set_database",
+            "character_set_server",
+        ];
+        let ordered = order_by_dependency(&names);
+        let index = |name: &str| ordered.iter().position(|n| n == name).unwrap_or_else(|| panic!("{name}"));
+        assert!(index("time_zone") < index("tx_read_ts"));
+        assert!(index("tidb_skip_isolation_level_check") < index("tx_isolation"));
+        assert!(index("tidb_skip_isolation_level_check") < index("transaction_isolation"));
+        for (charset, collation) in [
+            ("character_set_connection", "collation_connection"),
+            ("character_set_database", "collation_database"),
+            ("character_set_server", "collation_server"),
+        ] {
+            assert!(index(charset) < index(collation), "{charset}");
+        }
     }
 }
 

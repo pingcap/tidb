@@ -2187,6 +2187,49 @@ impl SessionVars {
         })
     }
 
+    /// Go `getSnapshotTSState` (f137844d4ff): the effective snapshot, which
+    /// can differ from the cached string after a `time_zone` change or a
+    /// `tx_read_ts`; the client's spelling is kept while it still denotes it.
+    pub(crate) fn get_snapshot_ts_state(&self) -> Result<(String, bool), VarError> {
+        if self.snapshot_ts == 0 {
+            return Ok((String::new(), false));
+        }
+        if let Some(value) = self.systems.get("tidb_snapshot") {
+            if parse_read_timestamp(value, &self.time_zone, true).is_ok_and(|ts| ts == self.snapshot_ts) {
+                return Ok((value.clone(), true));
+            }
+        }
+        Ok((self.snapshot_ts.to_string(), true))
+    }
+
+    /// Go `getTxnReadTSState`: a pending read timestamp as a datetime in the
+    /// session zone (a consumed or snapshot-cleared one is not replayed); one
+    /// the zone cannot represent exactly (a DST rollback) refuses migration.
+    pub(crate) fn get_txn_read_ts_state(&self) -> Result<(String, bool), VarError> {
+        let ts = self.txn_read_ts;
+        if ts == 0 {
+            return Ok((String::new(), false));
+        }
+        let physical_ms = tikv_client::oracle::extract_physical(ts);
+        let utc = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(physical_ms).unwrap_or_default();
+        let local = match &self.time_zone {
+            tidb_datatype::SessionTimeZone::Local => utc.with_timezone(&chrono::Local).naive_local(),
+            tidb_datatype::SessionTimeZone::Fixed { offset_secs, .. } => {
+                (utc + chrono::Duration::seconds(i64::from(*offset_secs))).naive_utc()
+            }
+            tidb_datatype::SessionTimeZone::Named(zone) => utc.with_timezone(zone).naive_local(),
+        };
+        let value = local.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+        let restored = parse_read_timestamp(&value, &self.time_zone, true)?;
+        if restored != ts {
+            return Err(tidb_terror::MysqlError::from_terror(
+                &tidb_sessionstates::sessionstates_errors::ERR_CANNOT_MIGRATE_SESSION
+                    .gen_with_stack_by_args(&["tx_read_ts cannot be represented in the session time zone".into()]),
+            ));
+        }
+        Ok((value, true))
+    }
+
     /// Go `last_insert_id` / `identity`'s `GetStateValue`: never migrated.
     pub(crate) fn get_state_never(&self) -> Result<(String, bool), VarError> {
         Ok((String::new(), false))

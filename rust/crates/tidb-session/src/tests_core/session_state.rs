@@ -1301,6 +1301,88 @@ fn session_migration_restores_dependency_order_rng_warnings_and_bindings() {
     );
 }
 
+/// Go `testSystemVars`' dependency cases (f137844d4ff): a charset restores
+/// before the non-default collation it would reset, and
+/// `tidb_skip_isolation_level_check` before the isolation level it admits.
+#[test]
+fn session_migration_restores_depended_charsets_and_isolation() {
+    for (stmts, name, expected) in [
+        (["set character_set_connection=utf8mb4", "set collation_connection=utf8mb4_general_ci"], "collation_connection", "utf8mb4_general_ci"),
+        (["set character_set_database=utf8mb4", "set collation_database=utf8mb4_general_ci"], "collation_database", "utf8mb4_general_ci"),
+        (["set character_set_server=utf8mb4", "set collation_server=utf8mb4_general_ci"], "collation_server", "utf8mb4_general_ci"),
+        (["set tidb_skip_isolation_level_check=1", "set transaction_isolation='SERIALIZABLE'"], "transaction_isolation", "SERIALIZABLE"),
+    ] {
+        let mut source = Session::new();
+        for stmt in stmts {
+            source.run(stmt).unwrap();
+        }
+        let state = serde_json::to_value(source.encode_session_states().unwrap()).unwrap();
+        assert_eq!(state["sys-vars"][name], serde_json::json!(expected), "{name}");
+        let mut target = Session::with_catalog(source.catalog.clone());
+        target.decode_session_states(&state.to_string()).unwrap();
+        assert_eq!(target.vars().get_system(name).unwrap(), expected, "{name}");
+    }
+}
+
+/// Go `TestSessionStatesReadTimestamps` (f137844d4ff): the restored
+/// timestamp, and whether it applies to one read or stays for every read.
+#[test]
+fn session_states_read_timestamps() {
+    // destination DST gap: 02:30 is valid in the source zone but falls in
+    // the destination's DST gap; SET SESSION_STATES starts in that zone.
+    let mut src = Session::new();
+    src.run("set time_zone='+08:00'").unwrap();
+    src.run("set tx_read_ts='2024-03-10 02:30:00'").unwrap();
+    let state = serde_json::to_value(src.encode_session_states().unwrap()).unwrap().to_string();
+    let want_ts = src.vars().txn_read_ts();
+    assert_ne!(want_ts, 0);
+    let mut dst = Session::with_catalog(src.catalog.clone());
+    dst.run("set time_zone='America/New_York'").unwrap();
+    dst.decode_session_states(&state).unwrap();
+    assert_eq!(dst.vars().txn_read_ts(), want_ts);
+
+    let mut writer = Session::new();
+    writer.run("insert into mysql.tidb values ('tikv_gc_safe_point', '20160102-15:04:05 -0700', '') on duplicate key update variable_value='20160102-15:04:05 -0700'").unwrap();
+    writer.run("create table test.migration_snapshot (a int)").unwrap();
+    writer.run("insert into test.migration_snapshot values (1)").unwrap();
+    let read = |session: &mut Session| scalar_text(session, "select a from test.migration_snapshot").unwrap_or_default();
+    for (name, stmts, first_read, second_read) in [
+        ("snapshot", &["set tidb_snapshot=@snap"][..], "1", "1"),
+        ("snapshot after timezone change", &["set tidb_snapshot=@snap", "set time_zone='+00:00'"][..], "1", "1"),
+        ("pending read timestamp", &["set tx_read_ts=@snap", "set time_zone='+00:00'"][..], "1", "2"),
+        ("snapshot replaces read timestamp", &["set tx_read_ts=@snap", "set tidb_snapshot=@snap"][..], "1", "1"),
+        ("read timestamp replaces snapshot", &["set tidb_snapshot=@snap", "set tx_read_ts=@snap"][..], "1", "2"),
+        ("consumed read timestamp", &["set tx_read_ts=@snap", "select a from test.migration_snapshot"][..], "2", "2"),
+        ("cleared snapshot", &["set tidb_snapshot=@snap", "set tidb_snapshot=''"][..], "2", "2"),
+    ] {
+        writer.run("update test.migration_snapshot set a=1").unwrap();
+        // A datetime snapshot has millisecond precision. Let the write's
+        // physical millisecond pass before capturing it without logical bits.
+        writer.run("select sleep(0.01)").unwrap();
+        let mut src = Session::with_catalog(writer.catalog.clone());
+        src.run("set time_zone='+08:00'").unwrap();
+        src.run("set @snap=now(6)").unwrap();
+        for stmt in stmts {
+            if stmt.starts_with("select") {
+                assert_eq!(read(&mut src), "1", "{name}");
+            } else {
+                src.run(stmt).unwrap();
+            }
+        }
+        writer.run("update test.migration_snapshot set a=2").unwrap();
+        let state = serde_json::to_value(src.encode_session_states().unwrap()).unwrap().to_string();
+        for _ in 0..20 {
+            let mut dst = Session::with_catalog(writer.catalog.clone());
+            dst.run("set time_zone='-07:00'").unwrap();
+            dst.decode_session_states(&state).unwrap();
+            assert_eq!(dst.vars().snapshot_ts(), src.vars().snapshot_ts(), "{name}");
+            assert_eq!(dst.vars().txn_read_ts(), src.vars().txn_read_ts(), "{name}");
+            assert_eq!(read(&mut dst), first_read, "{name}");
+            assert_eq!(read(&mut dst), second_read, "{name}");
+        }
+    }
+}
+
 /// Go `executeSetSessionStates` decodes what Go's `SHOW SESSION_STATES`
 /// encoded (captured with gorun after `set @a = 1; set @b = 'x'; prepare s
 /// from 'select ?'; select 1/0`, its system variables trimmed): user
