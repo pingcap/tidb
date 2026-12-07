@@ -17,6 +17,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -60,10 +61,14 @@ type txnManager struct {
 	reservedOptimisticProviders [2]isolation.OptimisticTxnContextProvider
 
 	// used for slow transaction logs
-	events          []event
-	lastInstant     time.Time
-	enterTxnInstant time.Time
+	events           []event
+	deferredSQLBytes int
+	lastInstant      time.Time
+	enterTxnInstant  time.Time
 }
+
+// maxDeferredSQLBytes limits the raw SQL retained for deferred redaction per transaction.
+const maxDeferredSQLBytes = 64 * 1024
 
 type event struct {
 	event      string
@@ -226,6 +231,7 @@ func (m *txnManager) OnTxnEnd() {
 	// Release raw SQL retained for lazy redaction, including in the slice's backing array.
 	clear(m.events)
 	m.events = m.events[:0]
+	m.deferredSQLBytes = 0
 
 	m.lastInstant = time.Now()
 }
@@ -248,7 +254,19 @@ func (m *txnManager) OnStmtStart(ctx context.Context, node ast.StmtNode) error {
 	}
 	stmtEvent := m.recordEvent(sql)
 	if node != nil {
-		stmtEvent.redactMode = m.sctx.GetSessionVars().EnableRedactLog
+		mode := m.sctx.GetSessionVars().EnableRedactLog
+		if mode != "" && mode != errors.RedactLogDisable {
+			if len(sql) > maxDeferredSQLBytes-m.deferredSQLBytes {
+				// Normalize eagerly once the budget cannot fit this statement. Leave
+				// redactMode empty so MARKER output is not normalized again at logging.
+				stmtEvent.event = parser.Normalize(sql, mode)
+			} else {
+				// AST text can share storage with a much larger multi-statement input.
+				stmtEvent.event = strings.Clone(sql)
+				stmtEvent.redactMode = mode
+				m.deferredSQLBytes += len(sql)
+			}
+		}
 	}
 	return m.ctxProvider.OnStmtStart(ctx, m.stmtNode)
 }
@@ -322,8 +340,10 @@ func (m *txnManager) resetEvents() {
 	if m.events == nil {
 		m.events = make([]event, 0, 10)
 	} else {
+		clear(m.events)
 		m.events = m.events[:0]
 	}
+	m.deferredSQLBytes = 0
 	m.enterTxnInstant = time.Now()
 }
 
