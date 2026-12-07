@@ -57,6 +57,14 @@ func (m *mockPDClient) GetAffinityGroups(ctx context.Context, ids []string) (map
 	return args.Get(0).(map[string]*pdhttp.AffinityGroupState), args.Error(1)
 }
 
+func (m *mockPDClient) GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
+	args := m.Called(ctx, prefix)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(map[string]*pdhttp.AffinityGroupState), args.Error(1)
+}
+
 func (m *mockPDClient) BatchDeleteAffinityGroups(ctx context.Context, ids []string, force bool) error {
 	return m.Called(ctx, ids, force).Error(0)
 }
@@ -68,7 +76,10 @@ func TestDeleteAffinityGroups(t *testing.T) {
 		wantErr bool
 	}{
 		{"already absent", nil, false},
-		{"unsupported endpoint", pdStatusErr(http.StatusNotFound), false},
+		{"group not found", pdStatusErrWithBody(http.StatusNotFound, pdGroupNotFoundBody), false},
+		{"unsupported 404", pdStatusErr(http.StatusNotFound), false},
+		{"unsupported 405", pdStatusErr(http.StatusMethodNotAllowed), false},
+		{"unsupported 501", pdStatusErr(http.StatusNotImplemented), false},
 		{"service unavailable", pdStatusErr(http.StatusServiceUnavailable), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -86,6 +97,21 @@ func TestDeleteAffinityGroups(t *testing.T) {
 			client.AssertExpectations(t)
 		})
 	}
+
+	t.Run("batches over 100 groups and continues past group not found", func(t *testing.T) {
+		client := &mockPDClient{}
+		manager := NewPDManager(client)
+		ctx := context.Background()
+		ids := make([]string, 125)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("g%03d", i)
+		}
+		client.On("BatchDeleteAffinityGroups", ctx, ids[:100], true).
+			Return(pdStatusErrWithBody(http.StatusNotFound, pdGroupNotFoundBody)).Once()
+		client.On("BatchDeleteAffinityGroups", ctx, ids[100:], true).Return(nil).Once()
+		require.NoError(t, manager.DeleteAffinityGroups(ctx, ids))
+		client.AssertExpectations(t)
+	})
 }
 
 func TestCreateAffinityGroupsIfNotExistsUseSkipExistCheck(t *testing.T) {
@@ -243,6 +269,20 @@ func TestGetAffinityGroupsBatches(t *testing.T) {
 			client.AssertNumberOfCalls(t, "GetAffinityGroups", len(test.batchSizes))
 		})
 	}
+
+	t.Run("unsupported endpoint stops after first batch", func(t *testing.T) {
+		client := &mockPDClient{}
+		manager := &pdManager{Client: client}
+		manyIDs := make([]string, maxAffinityGroupIDsCount+1)
+		for i := range manyIDs {
+			manyIDs[i] = fmt.Sprintf("g%03d", i)
+		}
+		client.On("GetAffinityGroups", mock.Anything, manyIDs[:maxAffinityGroupIDsCount]).Return(nil, pdStatusErr(http.StatusNotFound)).Once()
+		got, err := manager.GetAffinityGroups(context.Background(), manyIDs)
+		require.NoError(t, err)
+		require.Empty(t, got)
+		client.AssertExpectations(t)
+	})
 }
 
 func TestAffinityGroupIDsEscapedQueryLenBoundary(t *testing.T) {
@@ -474,4 +514,60 @@ func TestCreateReplacementAffinityGroups(t *testing.T) {
 	require.Equal(t, "fixed", states["g2"].BalancePolicy)
 	require.Empty(t, states["g3"].BalancePolicy)
 	require.ErrorIs(t, mockManager.UpdateAffinityGroupPolicies(ctx, []string{"g1", "missing"}, "auto"), ErrGroupNotFound)
+}
+
+func TestGetAffinityGroupsByPrefixPDManager(t *testing.T) {
+	ctx := context.Background()
+	client := &mockPDClient{}
+	mgr := &pdManager{Client: client}
+
+	expected := map[string]*pdhttp.AffinityGroupState{
+		"g1": affinityGroupState("g1"),
+		"g2": affinityGroupState("g2"),
+	}
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "_tidb_").Return(expected, nil).Once()
+
+	got, err := mgr.GetAffinityGroupsByPrefix(ctx, "_tidb_")
+	require.NoError(t, err)
+	require.Equal(t, expected, got)
+
+	for _, code := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented} {
+		client.On("GetAffinityGroupsByPrefix", mock.Anything, "_tidb_").Return(nil, pdStatusErr(code)).Once()
+		got, err = mgr.GetAffinityGroupsByPrefix(ctx, "_tidb_")
+		require.NoError(t, err)
+		require.Empty(t, got)
+	}
+
+	transientErr := pdStatusErr(http.StatusServiceUnavailable)
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "_tidb_").Return(nil, transientErr).Once()
+	_, err = mgr.GetAffinityGroupsByPrefix(ctx, "_tidb_")
+	require.ErrorIs(t, err, transientErr)
+
+	client.AssertExpectations(t)
+}
+
+func TestGetAffinityGroupsByPrefixMockManager(t *testing.T) {
+	ctx := context.Background()
+	mgr := NewMockManager()
+
+	require.NoError(t, mgr.CreateAffinityGroupsIfNotExists(ctx, map[string][]pdhttp.AffinityGroupKeyRange{
+		"g1":    {{StartKey: []byte("a"), EndKey: []byte("b")}},
+		"g2":    {{StartKey: []byte("c"), EndKey: []byte("d")}},
+		"other": {{StartKey: []byte("e"), EndKey: []byte("f")}},
+	}))
+
+	got, err := mgr.GetAffinityGroupsByPrefix(ctx, "g")
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.Equal(t, 1, got["g1"].RangeCount)
+
+	// Mutating the returned map or struct copy must not mutate internal mock state.
+	got["g1"].RangeCount = 99
+	delete(got, "g2")
+
+	gotAgain, err := mgr.GetAffinityGroupsByPrefix(ctx, "g")
+	require.NoError(t, err)
+	require.Len(t, gotAgain, 2)
+	require.Equal(t, 1, gotAgain["g1"].RangeCount)
+	require.Contains(t, gotAgain, "g2")
 }

@@ -43,14 +43,62 @@ const (
 	DefNumGetDDLHistoryJobs = 2048
 )
 
-// AddHistoryDDLJob record the history job.
-func AddHistoryDDLJob(ctx context.Context, sess *sess.Session, t *meta.Mutator, job *model.Job, updateRawArgs bool) error {
-	err := addHistoryDDLJob2Table(ctx, sess, job, updateRawArgs)
-	if err != nil {
+func compactCancelledJobArgsForHistory(job *model.Job) bool {
+	if job.Type == model.ActionMViewRefreshOutOfPlaceCutover {
+		if job.Version != model.JobVersion1 && job.Version != model.JobVersion2 {
+			return false
+		}
+		args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
+		if err != nil || args == nil {
+			return false
+		}
+		// Deferred placement GC and DDL sanity checks still read NewMLogID from
+		// cancelled cutover history jobs; retain compact args rather than null.
+		job.ClearDecodedArgs()
+		job.RawArgs = nil
+		job.FillArgs(&model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
+			NewMLogID: args.NewMLogID,
+		})
+		return true
+	}
+	job.ClearDecodedArgs()
+	job.RawArgs = nil
+	if job.MultiSchemaInfo != nil {
+		for i, sub := range job.MultiSchemaInfo.SubJobs {
+			cloned := sub.Clone()
+			cloned.RawArgs = nil
+			job.MultiSchemaInfo.SubJobs[i] = cloned
+		}
+	}
+	return true
+}
+
+func addHistoryDDLJobOnce(ctx context.Context, sess *sess.Session, t *meta.Mutator, job *model.Job, updateRawArgs bool) error {
+	if err := addHistoryDDLJob2Table(ctx, sess, job, updateRawArgs); err != nil {
 		logutil.DDLLogger().Info("failed to add DDL job to history table", zap.Error(err))
 	}
 	// we always add history DDL job to job list at this moment.
 	return t.AddHistoryDDLJob(job, updateRawArgs)
+}
+
+// AddHistoryDDLJob record the history job.
+func AddHistoryDDLJob(ctx context.Context, sess *sess.Session, t *meta.Mutator, job *model.Job, updateRawArgs bool) error {
+	tableErr := addHistoryDDLJob2Table(ctx, sess, job, updateRawArgs)
+	if tableErr != nil {
+		if job.IsCancelled() && kv.ErrEntryTooLarge.Equal(tableErr) && compactCancelledJobArgsForHistory(job) {
+			return addHistoryDDLJobOnce(ctx, sess, t, job, true)
+		}
+		logutil.DDLLogger().Info("failed to add DDL job to history table", zap.Error(tableErr))
+	}
+	// we always add history DDL job to job list at this moment.
+	metaErr := t.AddHistoryDDLJob(job, updateRawArgs)
+	if job.IsCancelled() && kv.ErrEntryTooLarge.Equal(metaErr) && compactCancelledJobArgsForHistory(job) {
+		if tableErr != nil {
+			return addHistoryDDLJobOnce(ctx, sess, t, job, true)
+		}
+		return t.AddHistoryDDLJob(job, true)
+	}
+	return metaErr
 }
 
 // addHistoryDDLJob2Table adds DDL job to history table.

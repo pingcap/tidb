@@ -1311,6 +1311,11 @@ error = '''
 Expression index on a column is not supported. Consider using a regular index instead
 '''
 
+["ddl:3763"]
+error = '''
+Expression of generated column '%s' contains a disallowed function: %s.
+'''
+
 ["ddl:3764"]
 error = '''
 Expression of generated column '%s' cannot refer to a row value

@@ -2870,12 +2870,8 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 			}
 		}
 
-		// Delete old affinity groups (best-effort cleanup - ignore errors)
-		if tblInfo.Affinity != nil && len(oldDefinitions) > 0 {
-			if err := deleteTableAffinityGroupsInPD(jobCtx, tblInfo, oldDefinitions); err != nil {
-				logutil.DDLLogger().Error("failed to delete old partition affinity groups from PD", zap.Error(err), zap.Int64("tableID", tblInfo.ID))
-			}
-		}
+		// Keep old partition affinity groups until delete-range GC removes them
+		// after the GC safe point, so flashback/recover can retain them.
 
 		failpoint.Inject("truncatePartFail3", func(val failpoint.Value) {
 			if val.(bool) {

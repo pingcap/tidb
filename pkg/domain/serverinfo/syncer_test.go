@@ -94,6 +94,7 @@ func TestTopology(t *testing.T) {
 	selfInfo := info.GetLocalServerInfo()
 	require.True(t, selfInfo.SchemaReadOnly)
 	require.True(t, selfInfo.StorageClassInterval)
+	require.True(t, selfInfo.GCAffinityGroups)
 	require.Equal(t, selfInfo.ToTopologyInfo(), *topology)
 
 	nonTTLKey := fmt.Sprintf("%s/%s:%v/info", TopologyInformationPath, selfInfo.IP, selfInfo.Port)
