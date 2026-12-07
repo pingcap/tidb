@@ -535,7 +535,19 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
             }
             let outcome = self.execute_nested(&sql_text);
             if i == 0 {
-                // create database if not exists
+                // Go bfcc826f420: do not swallow the error; the following `use`
+                // statement would otherwise fail with an "Unknown database"
+                // that hides the real cause.
+                if let Err(mut error) = outcome {
+                    if error.code != tidb_errno::errcode::ErrDBCreateExists {
+                        error.message = format!(
+                            "plan replayer: failed to create database with {}: {}",
+                            tidb_mysql::errors::go_quote_string(&sql_text),
+                            error.message
+                        );
+                        return Err(error);
+                    }
+                }
                 continue;
             }
             if let Err(error) = outcome {

@@ -360,7 +360,11 @@ fn plan_replayer_load_restores_a_dump_like_go() {
         bindings.iter().any(|binding| binding[1].contains("USE INDEX (`ia`)") && binding[2] == "test"),
         "{bindings:?}"
     );
+    // Go `TestPlanReplayerLoadIgnoresLowResolutionTSO` (bfcc826f420): the dump
+    // carries tidb_low_resolution_tso = "ON", which the load must ignore.
+    rows(&mut session, "SET @@tidb_low_resolution_tso = 1");
     let answer = displayed(rows(&mut session, "PLAN REPLAYER DUMP EXPLAIN SELECT * FROM replayed_load WHERE a = 1"));
+    rows(&mut session, "SET @@tidb_low_resolution_tso = 0");
     let archive = std::fs::read(base.join("replayer").join(&answer[0][1])).expect("the archive is written");
     rows(&mut session, "DROP GLOBAL BINDING FOR SELECT * FROM replayed_load WHERE a = 1");
     rows(&mut session, "DROP TABLE replayed_load");
@@ -387,6 +391,7 @@ fn plan_replayer_load_restores_a_dump_like_go() {
     assert_eq!(displayed(rows(&mut session, "select @@global.tidb_enable_auto_analyze")), [["0"]]);
     // The schema file's `use` moved the session to the dump's database.
     assert_eq!(displayed(rows(&mut session, "select database()")), [["test"]]);
+    assert_eq!(displayed(rows(&mut session, "select @@tidb_low_resolution_tso")), [["0"]]);
     assert_eq!(displayed(rows(&mut session, "select count(*) from replayed_load")), [["0"]]);
     assert_eq!(
         displayed(rows(
@@ -409,6 +414,21 @@ fn plan_replayer_load_restores_a_dump_like_go() {
     assert_eq!(error.to_mysql_error().message, "plan replayer: file path is empty");
     let error = run_with_file(&mut session, "plan replayer load 'r.zip'", b"not a zip").unwrap_err();
     assert_eq!(error.message, "zip: not a valid zip file");
+
+    // Go `TestPlanReplayerLoadReportsCreateDatabaseError` (bfcc826f420): the
+    // create-database failure itself is reported, not the follow-on
+    // "Unknown database" from the `use` statement.
+    let mut zip = tidb_replayer::zip::ZipWriter::new(Vec::new());
+    zip.create_file("schema/bad_db.t.schema.txt", b"create database if not exists bad_db; use bad_db; create table t(a int);")
+        .unwrap();
+    zip.close().unwrap();
+    let bad = zip.into_inner();
+    rows(&mut session, "SET @@tidb_low_resolution_tso = 1");
+    let error = run_with_file(&mut session, "plan replayer load 'r.zip'", &bad).unwrap_err();
+    rows(&mut session, "SET @@tidb_low_resolution_tso = 0");
+    assert!(error.message.contains("plan replayer: failed to create database"), "{}", error.message);
+    assert!(error.message.contains("tidb_low_resolution_tso"), "{}", error.message);
+    assert!(!error.message.contains("Unknown database"), "{}", error.message);
 
     tidb_planner_extstore::set_global_ext_storage_for_test(None);
     std::fs::remove_dir_all(&base).unwrap();

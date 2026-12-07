@@ -24,7 +24,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - Skip index scan: f840673761d's `tidb_opt_enable_skip_scan` is ported, its `SKIP_SCAN` / `NO_SKIP_SCAN` table hints wait on the hparser branch's grammar (with the hint plumbing in `util/hint`), and 5d9691285f3's planner half (`SkipScanInfo` on the physical property, stream-aggregate skip-scan requests, `matchesSkipScanPath` / `estimateSkipScanNDV` in skyline pruning, `applySkipScanToCopTask`, the scans' `skip scan:true` explain text) is unported, so turning the variable on changes no plan.
 - 51945ff0b92 remainder: `tos://` parses to an S3 backend with the `tos-sdk` provider, redacts, formats and passes the SEM checks as Go's does, but Go's native client (`objstore/tosstore`: `client.go`, `credential.go`, `store.go`) is unported, so creating the storage is refused.
 - f611a281c40 (detect TLS client disconnects with a single packet reader): the connection still checks liveness with the previous non-consuming peek of the raw socket (`ConnectionAliveProbe`, Go's removed `conn_alive_unix.go`), which a TLS close_notify can leave looking alive; Go's `packetio` reader goroutine, `BufferedReadConn` rewrite and the dispatch loop's use of them are unported.
-- 30455d447d6 (POST /keyspaces/jobs/active, NextGen keyspace active DDL/IMPORT job counts) and c6fe1f54aa5 (cancelable cross-keyspace acquisition, stable metrics): not ported; both build on 3dcda00bafb's cross-keyspace runtime lifecycle (Candidates). f40c81944cc's keyspace_jobs half (4x CPU worker cap, `Release(true)`) lands with 30455d447d6.
+- 30455d447d6 (POST /keyspaces/jobs/active, NextGen keyspace active DDL/IMPORT job counts) and c6fe1f54aa5 (cancelable cross-keyspace acquisition, stable metrics): not ported; both build on 3dcda00bafb's cross-keyspace runtime lifecycle (Candidates). f40c81944cc's keyspace_jobs half (4x CPU worker cap, `Release(true)`) lands with 30455d447d6. 9f32fa65d03 (auto-ID client and MPP server ID for runtime sessions) waits on the same runtime.
 - dae13f380e6 (ALTER TABLE ... AFFINITY_POLICY): only the statement surface is left -- the grammar (`AlterTableAffinityPolicy` / `AlterTablePartitionAffinityPolicy` specs), `ast.NormalizeTableAffinityPolicy`, `executor.AlterTableAffinityPolicy` (its `ErrRunMultiSchemaChanges` refusal and the AFFINITY='table' note) and the schema tracker case must come from the hparser branch. The job (`onAlterTableAffinityPolicy`), TRUNCATE's policy inheritance, enabling AFFINITY setting `auto`, SHOW AFFINITY's `Balance_policy` and BR's skip are ported; the session tests submit the job the executor builds.
 - Column masking (ff28966df44 on master, 83866d9bd59 its release-8.5 twin, and 0f46bfd13f8): ported are the `MASK_*` builtins, `meta/masking`'s codec (`tidb-meta-masking`), the infoschema policy cache (`infoschema/masking_policy*.go`), and ff28966df44's DDL half (job rescheduling/rebinding, alter actions, `getMaskingPolicyByNameForDDL`, the dynamic privileges and their checks, recover-table restore, exchange/repartition rebinding, flashback checks, the MODIFY COLUMN shape guard, `maskingPolicyTxn`). Unported: (1) the `GRANT`/`REVOKE {CREATE|ALTER|DROP} MASKING POLICY` grammar (Go master parser.y; must come from the hparser branch), so the privileges can be checked but not granted; (2) `issyncer/masking_policy.go` (preload before publish, `LoadHistoricalWithTS`), the domain's snapshot-TS updates and `SessionExtendedInfoSchema`'s MDL policy schemas; the cache's internal SQL cannot be cancelled mid-query (the session seam has no context); (3) the planner's masking projection and restrictions (`masking_policy_projection.go`, `masking_policy_restrict.go`, `masking_policy_expr_cache.go`, expression_rewriter/logical_plan_builder/point_get changes) and the executor/point-get/SHOW halves, so stored policies are not applied to query results.
 - 2098c6222d2 remainder (the step outcome contract, entry-baseline restore with step diagnostics, inner sub-job panic recovery, the multi-schema keep/discard outcomes, `handleUpdateJobError`'s cancel and `compactCancelledJobArgsForHistory` are ported): `handleUpdateJobError`'s reopen-and-`checkJobMetaUnchanged` (Rust's step writes are buffered, so the cancel continues in the step's own snapshot); Go's `TestStorageClassMultiSchemaBatchFailureRollbackAndRetry` / `KVDiskFullPausePrefix` and the ErrEntryTooLarge subtests of `TestStepSavepointPanicAndErrEntryTooLarge` are unported.
@@ -58,27 +58,24 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - e35ad93664b / 8a37ef2b44f (global memory arbitration on by default): `tidb_mem_arbitrator_mode` still defaults to `disable` (Go master `priority`, gorun-master `select @@global.tidb_mem_arbitrator_mode` -> priority). Flipping it needs the rest of the commit first: `InitMemArbitrator` after compile with `buildMemArbitratorDigestID` (normalized SQL plus `StmtCtx.Tables`, else the current DB; Rust initializes arbitration when the statement tracker is created, before planning, keyed by `hash_str` of the normalized SQL), `InvalidDigestID` / `DigestIDBuilder`, the intest guard in `SetGlobalMemArbitratorWorkMode`, the gctuner coupling (`percentage = min(1, ...)` instead of the arbitrator callback), the log-dir state directory, and the dropped wait-averse/standard compile-time cancels; then 8a37ef2b44f's overhead reductions.
 - 70323e9d84c (Starter resource-group fallback): `StarterParams.EnableRGFallback` and `newResourceGroupsControllerOptions`' degraded RU settings (`WithDegradedRUSettings`, `WithDegradedModeWaitDuration`, wait retry interval/times) are unported; the Rust resource-group controller has no degraded mode.
 - 23184f3f3f6 (`runStmtWithRetry`): the connection's text and binary retry loops (`mysql_connection.rs`) skip the transaction's `OnStmtErrorForNextAction` once the failed attempt has written output, where Go master classifies every failure and returns the classification's own error first; and they reset `RetryInfo.Retrying` to false instead of restoring its prior value.
+- 168ddea3785 (keyspace-aware DISTRIBUTE TABLE): the executor has no store codec, so DISTRIBUTE TABLE and SHOW TABLE DISTRIBUTIONS send unprefixed `codec.EncodeBytes` ranges where Go master uses `EncodeRegionKey` / `EncodeRegionRange`, the job alias lacks the `{keyspace_id}:` prefix, and SHOW DISTRIBUTION JOBS does not filter other keyspaces' jobs (`trimDistributionAliasKeyspace`).
+- 8947a33f183 (compressed protocol): Go master compresses zlib envelopes at level 1 with klauspost's encoder and pools compressors (`ZlibCompressDefaultLevel = 1`, the packetio rewrite); `tidb-protocol/src/compression.rs` still encodes level 6 with heuristics tuned to the stdlib `compress/zlib` output sizes.
 - Deliberate divergence: GRANT ... REQUIRE TOKEN_ISSUER alone stores `{}` where Go stores `''` (Go then fails SHOW CREATE USER and panics in SHOW GRANTS); both load as REQUIRE NONE.
 
 ## Candidates (unverified)
 
 - 198387411d2 2026-09-09 14/14 importsdk, mydump: support Aurora snapshot automatic mapping (#70585)
 - 773fbc3b160 2026-09-20 1/1 lightning: support OSS sources and preserve OSS URIs (#71316)
-- 64e8c4c05ec 2026-09-22 1/1 ddl: preserve replica counts for superseded storage class transitions (#71366)
 - 13103a00793 2026-09-23 3/3 lightning: check downstream table after create failure (#71497)
-- bfcc826f420 2026-09-23 1/1 executor: make PLAN REPLAYER LOAD work with read-timestamp overrides in the dump (#71125)
 - e953a09d9d5 2026-09-30 2/2 planner: cache numeric COALESCE updates with matching column types (#71710)
 - 523e0f0d2eb 2026-10-19 5/5 BR&PiTR: support restore to a different schema or table. (#70590)
 - f137844d4ff 2026-10-23 4/4 sessionctx: preserve variables and read timestamps during session migration (#72050)
-- 9f32fa65d03 2026-10-29 1/1 crossks, executor: give runtime sessions an auto-ID client and an MPP server ID (#72507)
 - 8ee91eaa0f6 2026-11-18 8/8 session: preserve Classic bootstrap in Starter NextGen keyspaces (#72654)
 - 455bee4611b 2026-11-24 2/2 ddl: support partial indexes with fast reorg on unistore (#73649)
 - fa3d56e6c65 2026-09-28 20/21 ddl: convert persisted region split policy bounds to column types (#71515)
 - 9453792437d 2026-10-26 14/15 ddl: improve readability of partition reorganization (#72213)
 - d2d8d42b916 2026-11-23 11/12 ddl: set PD GC barrier and delete gc_delete_range inside txn during RECOVER (#73526)
-- 35599163cae 2026-11-12 8/9 session: initialize MDL before starting the DDL scheduler during upgrade (#70464)
 - bd9159edd1e 2026-08-07 30/34 executor: support auto-embedding generated columns (#70344)
-- 8947a33f183 2026-11-11 15/17 server: skip small packets and pool zlib and zstd compressors in the compressed protocol (
 - ea373a0d839 2026-08-05 48/55 executor: Support disk spilling for parallel Distinct Aggregate (#69591)
 - c11efc57f0e 2026-07-27 121/143 inference: add embedding provider adapters (#69981)
 - e2f259adf7d 2026-10-26 11/13 planner: support TiFlash LM filter hint (#72191)
@@ -88,7 +85,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 788ad51619d 2026-10-10 5/6 objstore: retry transient OSS credential fetch failures and make them retryable in IMPORT 
 - cbfe9c66f17 2026-08-19 9/11 ‎pkg/objstore: Support tencentcloud COS for metering-storage-uri and CLOUD_STORAGE_URI (#7
 - 9fed09dc9d5 2026-07-17 49/60 session: support starter bootstrap file (#69525)
-- aabfb399a8c 2026-09-24 12/15 ddl, expression, executor, meta: evaluate materialized schedules in UTC (#71616)
 - f0a0a80a340 2026-10-30 22/28 server: RegionCache status/refresh HTTP APIs after TiKV leader eviction (#71179)
 - f8848b3cf13 2026-08-03 87/112 inference: add runtime and EMBED_TEXT support (#70139)
 - b36863fbed7 2026-07-22 52/69 inference: add embedding provider foundation (#69903)
@@ -100,18 +96,15 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - a17d9ca1220 2026-08-07 49/69 statistics: replace separate TopN merge with combined TopN+histogram merge for global stat
 - 0b84b155df1 2026-07-24 2/3 objstore: add concurrent Azure block upload (#69887)
 - 4fc95de7828 2026-07-24 12/18 dumpformat: extract CSV framing from dumpling (#69187)
-- 168ddea3785 2026-10-20 2/3 executor: make DISTRIBUTE TABLE keyspace-aware (#71970)
 - 63cd22c529a 2026-11-02 4/6 planner: prune statement summary history for prepared time parameters (#71707) (with 8d826c0273a's extractor half: `timeutil.IsUniqueLocalTime` on the conservative time range)
 - fc5b8af42e4 2026-08-12 20/31 domain: warn when multiple TiDB instances advertise the same status endpoint (#69899)
 - c3321d346d1 2026-08-11 25/40 ttl: introduce starter ttl external worker (#69672)
 - c6054025ed4 2026-09-01 43/70 ddl: add auto split hot region for add index (#69425)
-- b1daa76b65a 2026-08-28 4/7 *: batching analyze requests (#69686)
 - d1f1bd2b2a1 2026-10-27 17/31 ddl: refactor partition metadata helpers with explicit ownership (#72422)
 - 11a74344310 2026-11-10 68/133 ddl: protect NextGen built-in tables by canonical names (#72781)
-- 8c05d01e496 2026-11-17 1/2 bindinfo: preserve binding snapshots and optimize cache updates (#73245)
 
 ## Held
 
-Ported or not applicable, though the audit still flags them (keep them out of the candidates on a rerun): d0665b07134 ac53e23b5a2 44538075bdf c50aae2b1b2 807e18edaff 7fa5afdeb84 bbd051d8a6b f31b27fd750 2f29996dd99 93f713cf551 193e3a5a1fc da76b94491e 3f3660863c5 0386d784bc8 07b758bf938 143374f759f 1d19049f6e3 22fd1ac756e 3bd6b6d4d63 4c0e2c06244 56ee5bb2684 592082dee72 655769534b4 70970592ab0 7981253e7c3 87d45a1d703 8cde78af3c5 8d5a3a1908f a40e9d6e76f adee1920e10 ed2376acc6e 92fc143fe36 8bab3c26d76 ab4e1dcf964 59f6e85cd01 5ccce269d2b 57b5f226809 130cbb64478 66be7a615be 8c9b48508c8 b0f09ba1ea4 d3928d5c659 d880d7fabe5 032f17c27bc 1de639d2b41 c96e91d48a8 ae5be6915c7 095cb8b517b. fa2f007e452 128073829d4 5b1bb528c61 f964de317be 714f6ac2deb 75aa4a15261 727915525b9 6cc48a0c639
+Ported or not applicable, though the audit still flags them (keep them out of the candidates on a rerun): aabfb399a8c b1daa76b65a d0665b07134 ac53e23b5a2 44538075bdf c50aae2b1b2 807e18edaff 7fa5afdeb84 bbd051d8a6b f31b27fd750 2f29996dd99 93f713cf551 193e3a5a1fc da76b94491e 3f3660863c5 0386d784bc8 07b758bf938 143374f759f 1d19049f6e3 22fd1ac756e 3bd6b6d4d63 4c0e2c06244 56ee5bb2684 592082dee72 655769534b4 70970592ab0 7981253e7c3 87d45a1d703 8cde78af3c5 8d5a3a1908f a40e9d6e76f adee1920e10 ed2376acc6e 92fc143fe36 8bab3c26d76 ab4e1dcf964 59f6e85cd01 5ccce269d2b 57b5f226809 130cbb64478 66be7a615be 8c9b48508c8 b0f09ba1ea4 d3928d5c659 d880d7fabe5 032f17c27bc 1de639d2b41 c96e91d48a8 ae5be6915c7 095cb8b517b. fa2f007e452 128073829d4 5b1bb528c61 f964de317be 714f6ac2deb 75aa4a15261 727915525b9 6cc48a0c639
 
 Not this port's: `index_merge`'s SHOW CREATE VIEW, where Go master restores `USE_INDEX_MERGE(`t1` )`. The hparser branch's own Go (`pkg/parser/ast/misc.go`, `TableOptimizerHint.Restore`) writes the table-to-index space only before an index list, and the Rust parser follows that Go (see `STALE_RECORDINGS`).
