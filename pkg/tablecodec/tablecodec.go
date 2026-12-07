@@ -1399,7 +1399,7 @@ type TempIndexValueElem struct {
 const (
 	// TempIndexKeyTypeNone means the key is not a temporary index key.
 	TempIndexKeyTypeNone byte = 0
-	// TempIndexKeyTypeDelete indicates this value is written in the delete-only stage.
+	// TempIndexKeyTypeDelete indicates this value is written before reorg (delete-only or write-only) and can be dropped on merge.
 	TempIndexKeyTypeDelete byte = 'd'
 	// TempIndexKeyTypeBackfill indicates this value is written in the backfill stage.
 	TempIndexKeyTypeBackfill byte = 'b'
