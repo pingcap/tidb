@@ -2259,16 +2259,17 @@ func (er *expressionRewriter) useCache() bool {
 	return er.sctx.IsUseCache()
 }
 
-// maskingStateWriteFuncArgs maps the functions that keep arguments in session
+// maskingStateWriteFuncArgs maps the functions that keep arguments in observable
 // state to the number of those leading arguments. SETVAR is what a user
 // variable assignment is rewritten to, and can also be called by name: it
 // keeps its value under its name, which is evaluated for every row as well.
 // GET_LOCK keeps the lock name in the session and in the lock it holds.
-var maskingStateWriteFuncArgs = map[string]int{ast.SetVar: 2, ast.LastInsertId: 1, ast.GetLock: 1}
+var maskingStateWriteFuncArgs = map[string]int{ast.SetVar: 2, ast.LastInsertId: 1, ast.GetLock: 1, ast.SetVal: 2}
 
 // enterMaskingStateWrite enters (delta 1) or leaves (delta -1) an expression
-// that keeps its argument in session state. A scalar subquery in the argument
-// is a stored value and masks its own result, as in SET and DO.
+// that keeps its argument in observable state, including session state and shared
+// sequence state. A scalar subquery in the argument is a stored value and masks
+// its own result, as in SET and DO.
 func (er *expressionRewriter) enterMaskingStateWrite(node ast.Node, delta int) {
 	if er.planCtx == nil || er.planCtx.builder == nil {
 		return
@@ -2286,8 +2287,9 @@ func (er *expressionRewriter) enterMaskingStateWrite(node ast.Node, delta int) {
 	er.planCtx.builder.maskScalarSubqueryValue += delta
 }
 
-// checkMaskingStateWrite rejects keeping stored in session state when it reads
-// a column that is masked for the current session.
+// checkMaskingStateWrite rejects keeping stored in observable state, including
+// session state and shared sequence state, when it reads a column that is masked
+// for the current session.
 func (er *expressionRewriter) checkMaskingStateWrite(stored expression.Expression, shape string) {
 	if er.planCtx == nil || er.planCtx.builder == nil {
 		return
@@ -3366,6 +3368,13 @@ func (er *expressionRewriter) funcCallToExpressionWithPlanCtx(planCtx *exprRewri
 }
 
 func (er *expressionRewriter) funcCallToExpression(v *ast.FuncCallExpr) {
+	if v.FnName.L == ast.SetVal && er.planCtx != nil && er.planCtx.builder != nil {
+		// View bodies are expanded after the AST cache check. SETVAL must be
+		// replanned to recheck masking access, even when plan caching is forced.
+		stmtCtx := er.planCtx.builder.ctx.GetSessionVars().StmtCtx
+		stmtCtx.SetForcePlanCache(false)
+		stmtCtx.SetSkipPlanCache("query has 'setval' is un-cacheable")
+	}
 	stackLen := len(er.ctxStack)
 	args := er.ctxStack[stackLen-len(v.Args):]
 	er.err = expression.CheckArgsNotMultiColumnRow(args...)

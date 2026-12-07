@@ -77,21 +77,6 @@ func (w *worker) cleanupMViewOutOfPlaceCutoverAfterCommit(jobCtx *jobContext, jo
 		)
 	}
 
-	if args.OldMViewHasAffinity {
-		// Stage-1 MVs are non-partitioned. Post-commit cleanup must not use
-		// the step context, which may already be canceled.
-		ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
-		defer cancel()
-		groupID := GetTableAffinityGroupID(jobCtx.store.GetCodec(), args.OldMViewID)
-		if err := affinity.DeleteGroupsWithRetry(ctx, []string{groupID}); err != nil {
-			logutil.DDLLogger().Warn(
-				"failed to delete old materialized view affinity group after cutover",
-				zap.Int64("tableID", args.OldMViewID),
-				zap.Error(err),
-			)
-		}
-	}
-
 	// Stage-1 MVs and MLogs are non-partitioned. Retain their progress until
 	// cutover commits, then remove the entries for both retired physical IDs.
 	for _, id := range []int64{args.OldMViewID, args.OldMLogID} {
@@ -246,9 +231,8 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 			}
 		}
 
-		if err := deleteTableAffinityGroupsInPD(jobCtx, tblInfo, nil); err != nil {
-			logutil.DDLLogger().Error("failed to delete affinity groups from PD", zap.Error(err), zap.Int64("tableID", tblInfo.ID))
-		}
+		// Keep affinity groups until delete-range GC so flashback/recover can retain
+		// the dropped table's affinity groups. doGCAffinityGroups removes them later.
 
 		// Finish this job.
 		job.FinishTableJob(model.JobStateDone, model.StateNone, ver, tblInfo)
@@ -929,17 +913,18 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 	preSplitAndScatterTable(w.sess.Context, jobCtx.store, tblInfo, scatterScope)
 
 	// Create new affinity groups first (critical operation - must succeed).
+	// They keep the balance policies of the groups they replace.
 	// If the job is cancelled, deleteAffinityGroupsOfCancelledJob deletes the
 	// replacement groups, including groups PD created before it failed.
 	if tblInfo.Affinity != nil {
-		if err = createTableAffinityGroupsInPD(jobCtx, tblInfo); err != nil {
+		inheritPolicyFrom := affinityPolicySourcesOfTruncateTable(jobCtx.store.GetCodec(), oldTblInfo, tblInfo)
+		if err = createReplacementAffinityGroupsInPD(jobCtx, tblInfo, inheritPolicyFrom); err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
 	}
-	// Keep the old table's affinity groups until this step commits. A later
-	// failure can still cancel the job and restore the old table metadata.
-	// cleanupTruncateTableAffinityGroupsAfterCommit deletes them afterwards.
+	// Keep the old table's affinity groups until delete-range GC removes them
+	// after the GC safe point, so flashback/recover can retain them.
 
 	ver, err = updateSchemaVersion(jobCtx, job)
 	if err != nil {
@@ -957,28 +942,6 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 	args.NewPartitionIDs = newPartitionIDs
 	job.FillFinishedArgs(args)
 	return ver, nil
-}
-
-// cleanupTruncateTableAffinityGroupsAfterCommit deletes the affinity groups of
-// the table replaced by a TRUNCATE TABLE job that has committed as done. It is
-// best effort: a failure leaves an unused group on the old table ID.
-func cleanupTruncateTableAffinityGroupsAfterCommit(jobCtx *jobContext, job *model.Job) {
-	newTblInfo := job.BinlogInfo.TableInfo
-	if newTblInfo == nil || newTblInfo.Affinity == nil {
-		return
-	}
-	args, err := model.GetFinishedTruncateTableArgs(job)
-	if err != nil {
-		logutil.DDLLogger().Warn("failed to decode truncate table args for post-commit affinity cleanup",
-			zap.Int64("jobID", job.ID), zap.Error(err))
-		return
-	}
-	// TRUNCATE TABLE keeps the affinity level, and job.TableID is the old table ID.
-	oldTblInfo := &model.TableInfo{ID: job.TableID, Name: newTblInfo.Name, Affinity: newTblInfo.Affinity}
-	oldDefs := partitionDefinitionsFromIDs(args.OldPartitionIDs)
-	if err := deleteTableAffinityGroupsWithTimeout(jobCtx, oldTblInfo, oldDefs); err != nil {
-		logutil.DDLLogger().Warn("failed to delete old affinity groups from PD", zap.Error(err), zap.Int64("tableID", oldTblInfo.ID))
-	}
 }
 
 func (w *worker) truncateTTLTableInExternalWorkload(
@@ -2300,6 +2263,21 @@ func onAlterTableAffinity(jobCtx *jobContext, job *model.Job) (ver int64, err er
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
+		if oldAffinity == nil {
+			// Creation can reuse groups whose deletion failed when affinity was disabled.
+			groupIDs, err := affinityPolicyGroupIDs(jobCtx.store.GetCodec(), tblInfo, nil)
+			if err != nil {
+				job.State = model.JobStateCancelled
+				return ver, errors.Trace(err)
+			}
+			// Older PD versions without the policy API only support the default behavior.
+			if err = setAffinityPolicyInPD(jobCtx, tblInfo, groupIDs, ast.TableAffinityPolicyAuto); err != nil && errors.Cause(err) != affinity.ErrPolicyNotSupported {
+				if !affinity.IsRetryablePolicyError(err) {
+					job.State = model.JobStateCancelled
+				}
+				return ver, errors.Trace(err)
+			}
+		}
 	}
 
 	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
@@ -2337,6 +2315,44 @@ func cleanupAlterTableAffinityGroupsAfterCommit(jobCtx *jobContext, job *model.J
 	if err := deleteTableAffinityGroupsWithTimeout(jobCtx, oldTblInfo, nil); err != nil {
 		logutil.DDLLogger().Warn("failed to delete old affinity groups from PD", zap.Error(err), zap.Int64("tableID", oldTblInfo.ID))
 	}
+}
+
+// onAlterTableAffinityPolicy sets the balance policy of the affinity groups of a
+// table, or of some of its partitions, in PD. Setting the policy is idempotent,
+// so a retry after an owner change gives the same result.
+func onAlterTableAffinityPolicy(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
+	args, err := model.GetAlterTableAffinityPolicyArgs(job)
+	if err != nil {
+		job.State = model.JobStateCancelled
+		return 0, errors.Trace(err)
+	}
+
+	tblInfo, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, job.SchemaID)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	// Resolve the groups from the current metadata, which jobs queued before
+	// this one, such as TRUNCATE or ALTER TABLE ... AFFINITY, may have changed.
+	groupIDs, err := affinityPolicyGroupIDs(jobCtx.store.GetCodec(), tblInfo, args.PartitionNames)
+	if err != nil {
+		job.State = model.JobStateCancelled
+		return 0, errors.Trace(err)
+	}
+	if err = setAffinityPolicyInPD(jobCtx, tblInfo, groupIDs, args.Policy); err != nil {
+		if !affinity.IsRetryablePolicyError(err) {
+			job.State = model.JobStateCancelled
+		}
+		return ver, errors.Trace(err)
+	}
+
+	// Bump the schema version and table UpdateTS to complete the DDL job,
+	// while keeping the affinity table options unchanged.
+	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
+	if err != nil {
+		return ver, errors.Trace(err)
+	}
+	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
+	return ver, nil
 }
 
 func (w *worker) onAlterTableSetRegionSplitPolicy(jobCtx *jobContext, job *model.Job) (ver int64, err error) {

@@ -9000,6 +9000,99 @@ func TestTableAffinityOption(t *testing.T) {
 	RunTest(t, table, false, false)
 }
 
+func TestTableAffinityPolicy(t *testing.T) {
+	table := []testCase{
+		{"alter table t AFFINITY_POLICY = 'fixed'", true, "ALTER TABLE `t` AFFINITY_POLICY = 'fixed'"},
+		{"alter table t affinity_policy 'AUTO'", true, "ALTER TABLE `t` AFFINITY_POLICY = 'AUTO'"},
+		{"alter table t affinity_policy = \"fixed\"", true, "ALTER TABLE `t` AFFINITY_POLICY = 'fixed'"},
+		{"alter table t AFFINITY_POLICY = ''", true, "ALTER TABLE `t` AFFINITY_POLICY = ''"},
+		{"alter table t partition p0 AFFINITY_POLICY = 'auto'", true, "ALTER TABLE `t` PARTITION `p0` AFFINITY_POLICY = 'auto'"},
+		{"alter table t partition `p 1` affinity_policy 'Fixed'", true, "ALTER TABLE `t` PARTITION `p 1` AFFINITY_POLICY = 'Fixed'"},
+		{"alter table t algorithm=default affinity_policy='fixed'", true, "ALTER TABLE `t` ALGORITHM = DEFAULT AFFINITY_POLICY = 'fixed'"},
+		{"alter table t algorithm=default partition p0 affinity_policy='auto'", true, "ALTER TABLE `t` ALGORITHM = DEFAULT PARTITION `p0` AFFINITY_POLICY = 'auto'"},
+		// AFFINITY_POLICY remains an ordinary identifier outside the policy clause.
+		{"create table affinity_policy (affinity_policy int)", true, "CREATE TABLE `affinity_policy` (`affinity_policy` INT)"},
+		{"call affinity_policy()", true, "CALL `affinity_policy`()"},
+		{"call affinity_policy", true, "CALL `affinity_policy`()"},
+		{"select affinity_policy()", true, "SELECT AFFINITY_POLICY()"},
+
+		// The value is a string.
+		{"alter table t AFFINITY_POLICY = DEFAULT", false, ""},
+		{"alter table t AFFINITY_POLICY = fixed", false, ""},
+		{"alter table t AFFINITY_POLICY = 1", false, ""},
+		{"alter table t AFFINITY_POLICY", false, ""},
+		// A policy is the only action, with an optional leading ALGORITHM.
+		{"create table t (a int) AFFINITY_POLICY = 'fixed'", false, ""},
+		{"create table t (a int) partition by hash(a) (partition p0 AFFINITY_POLICY = 'fixed')", false, ""},
+		{"alter table t `affinity_policy` = 'fixed'", false, ""},
+		{"alter table t partition p0 unknown_option = 'fixed'", false, ""},
+		{"alter table t partition p0, p1 AFFINITY_POLICY = 'fixed'", false, ""},
+		{"alter table t AFFINITY_POLICY = 'fixed', AFFINITY_POLICY = 'auto'", false, ""},
+		{"alter table t AFFINITY_POLICY = 'fixed', add column c int", false, ""},
+		{"alter table t add column c int AFFINITY_POLICY = 'fixed'", false, ""},
+		{"alter table t lock=none partition p0 AFFINITY_POLICY = 'auto'", false, ""},
+		{"alter table t read write AFFINITY_POLICY = 'fixed'", false, ""},
+		{"alter table t algorithm=default, read write partition p0 AFFINITY_POLICY = 'auto'", false, ""},
+	}
+
+	for _, tc := range table {
+		t.Run(tc.src, func(t *testing.T) {
+			RunTest(t, []testCase{tc}, false, false)
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		tableName string
+		policy    string
+		plainSQL  string
+	}{
+		{"special comment identifier", "*/", "fixed", "ALTER TABLE `*/` AFFINITY_POLICY = 'fixed'"},
+		{"special comment value", "t", "*/", "ALTER TABLE `t` AFFINITY_POLICY = '*/'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt := &ast.AlterTableStmt{
+				Table: &ast.TableName{Name: ast.NewCIStr(tc.tableName)},
+				Specs: []*ast.AlterTableSpec{{Tp: ast.AlterTableAffinityPolicy, AffinityPolicy: tc.policy}},
+			}
+			var sql strings.Builder
+			require.ErrorContains(t, stmt.Restore(NewRestoreCtx(DefaultRestoreFlags|RestoreTiDBSpecialComment, &sql)), "comment terminator")
+			require.Empty(t, sql.String())
+
+			require.NoError(t, stmt.Restore(NewRestoreCtx(DefaultRestoreFlags, &sql)))
+			require.Equal(t, tc.plainSQL, sql.String())
+		})
+	}
+
+	for _, tc := range []struct {
+		name        string
+		mode        mysql.SQLMode
+		escapeFlag  RestoreFlags
+		literal     string
+		restoredLit string
+	}{
+		{"default mode", mysql.ModeNone, 0, `'fi\\xed'`, `'fi\\xed'`},
+		{"explicit escaping", mysql.ModeNone, RestoreStringEscapeBackslash, `'fi\\xed'`, `'fi\\xed'`},
+		{"no backslash escapes", mysql.ModeNoBackslashEscapes, 0, `'fi\xed'`, `'fi\xed'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := parser.New()
+			p.SetSQLMode(tc.mode)
+			stmt, err := p.ParseOneStmt("alter table t affinity_policy="+tc.literal, "", "")
+			require.NoError(t, err)
+			spec := stmt.(*ast.AlterTableStmt).Specs[0]
+			require.Equal(t, `fi\xed`, spec.AffinityPolicy)
+
+			var sql strings.Builder
+			require.NoError(t, stmt.Restore(NewRestoreCtx(DefaultRestoreFlags|tc.escapeFlag, &sql)))
+			reparsed, err := p.ParseOneStmt(sql.String(), "", "")
+			require.NoError(t, err)
+			require.Equal(t, spec.AffinityPolicy, reparsed.(*ast.AlterTableStmt).Specs[0].AffinityPolicy)
+			require.Equal(t, "ALTER TABLE `t` AFFINITY_POLICY = "+tc.restoredLit, sql.String())
+		})
+	}
+}
+
 func TestSplitPartition(t *testing.T) {
 	cases := []testCase{
 		{`create table t (id BIGINT, user_id BIGINT, action_type VARCHAR(20), PRIMARY KEY (id), INDEX idx_user_id (user_id)) SPLIT PRIMARY KEY BETWEEN (0) AND (1000000) REGIONS 4 SPLIT INDEX idx_user_id BETWEEN (1000) AND (100000) REGIONS 3`, true, "CREATE TABLE `t` (`id` BIGINT,`user_id` BIGINT,`action_type` VARCHAR(20),PRIMARY KEY(`id`),INDEX `idx_user_id`(`user_id`)) SPLIT PRIMARY KEY BETWEEN (0) AND (1000000) REGIONS 4 SPLIT INDEX `idx_user_id` BETWEEN (1000) AND (100000) REGIONS 3"},

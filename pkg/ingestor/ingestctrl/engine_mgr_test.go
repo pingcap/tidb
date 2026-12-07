@@ -151,6 +151,8 @@ func TestOpenDuplicateDBCleansUpAfterFailure(t *testing.T) {
 	require.Nil(t, db)
 }
 func TestCleanupAllLocalEnginesLogsErrorOnly(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 	storeHelper := mocklocal.NewMockStoreHelper(ctrl)
@@ -161,6 +163,7 @@ func TestCleanupAllLocalEnginesLogsErrorOnly(t *testing.T) {
 	t.Cleanup(pool.Destroy)
 	em, err := newEngineManager(backendConfig, storeHelper, log.Wrap(zap.New(observedCore)), pool)
 	require.NoError(t, err)
+	defer em.close()
 
 	ctx := context.Background()
 	engineID := uuid.New()
@@ -178,5 +181,56 @@ func TestCleanupAllLocalEnginesLogsErrorOnly(t *testing.T) {
 	require.Len(t, logEntries, 1)
 	require.Contains(t, logEntries[0].ContextMap()["error"], "injected finishWrite error")
 
-	em.close()
+	// Partial open failure (e.g. PD GetTS error) closes Pebble without publishing a
+	// half-initialized engine, preserves KeepSortDir files, and lets retries reopen cleanly.
+	partialID := uuid.New()
+	sstDir := engineSSTDir(backendConfig.LocalStoreDir, partialID)
+	require.NoError(t, os.MkdirAll(sstDir, 0o750))
+	sentinelSST := path.Join(sstDir, "existing.sst")
+	require.NoError(t, os.WriteFile(sentinelSST, []byte("sst"), 0o600))
+
+	healthyID := uuid.New()
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), nil)
+	require.NoError(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, healthyID))
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), errors.New("pd get ts failed"))
+	require.ErrorContains(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, partialID), "pd get ts failed")
+	_, ok = em.engines.Load(partialID)
+	require.False(t, ok)
+	require.FileExists(t, sentinelSST)
+
+	em.cleanupAllLocalEngines(ctx)
+	require.Empty(t, em.engineFileSizes())
+
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), nil)
+	require.NoError(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, partialID))
+	em.cleanupAllLocalEngines(ctx)
+	require.Empty(t, em.engineFileSizes())
+
+	// If an engine entry already exists in em.engines (loaded == true) and reopen fails,
+	// openEngine clears engine.db before unlocking so db is closed once, flush/cleanup
+	// return errorEngineClosed instead of dereferencing nil db, and retry succeeds.
+	loadedID := uuid.New()
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), nil)
+	require.NoError(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, loadedID))
+	existingVal, ok := em.engines.Load(loadedID)
+	require.True(t, ok)
+	existing := existingVal.(*Engine)
+	require.NoError(t, existing.Close())
+
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), errors.New("pd get ts failed"))
+	require.ErrorContains(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, loadedID), "pd get ts failed")
+	require.Nil(t, existing.getDB())
+	require.ErrorIs(t, em.flushAllEngines(ctx), errorEngineClosed)
+
+	em.cleanupAllLocalEngines(ctx)
+	require.Empty(t, em.engineFileSizes())
+
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(2), int64(0), nil)
+	require.NoError(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, loadedID))
+	em.cleanupAllLocalEngines(ctx)
+	require.Empty(t, em.engineFileSizes())
+
+	var nilBackend *Backend
+	nilBackend.CleanupAllLocalEngines(ctx)
+	(&Backend{}).CleanupAllLocalEngines(ctx)
 }

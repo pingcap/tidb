@@ -952,6 +952,9 @@ func (local *Backend) FlushAllEngines(parentCtx context.Context) (err error) {
 // CleanupAllLocalEngines performs best-effort cleanup for all local engines.
 // Failures are logged internally and not returned to the caller.
 func (local *Backend) CleanupAllLocalEngines(ctx context.Context) {
+	if local == nil || local.engineMgr == nil {
+		return
+	}
 	local.engineMgr.cleanupAllLocalEngines(ctx)
 }
 

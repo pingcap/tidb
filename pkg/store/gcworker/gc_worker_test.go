@@ -40,13 +40,16 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/placement"
+	ddlsess "github.com/pingcap/tidb/pkg/ddl/session"
 	"github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -2900,6 +2903,100 @@ func TestGCPlacementRulesForMaterializedViewOutOfPlaceCutover(t *testing.T) {
 				require.False(t, ok)
 			}
 			for _, id := range preservedIDs {
+				_, ok := gcPlacementRuleCache.Load(id)
+				require.False(t, ok)
+				_, ok = tiflash.GetPlacementRule(infosync.MakeRuleID(id))
+				require.True(t, ok)
+				got, err := infosync.GetRuleBundle(context.Background(), fmt.Sprintf("TiDB_DDL_%d", id))
+				require.NoError(t, err)
+				require.False(t, got.IsEmpty())
+			}
+		})
+	}
+
+	for _, metaOnly := range []bool{false, true} {
+		name := "cancelled after history entry-size fallback"
+		if metaOnly {
+			name = "cancelled after meta-only history entry-size fallback"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := createGCWorkerSuite(t)
+			tiflash := infosync.NewMockTiFlash()
+			infosync.SetMockTiFlash(tiflash)
+			defer func() {
+				infosync.SetMockTiFlash(nil)
+				tiflash.StatusServer.Close()
+			}()
+
+			largeSources := make([]model.MViewRefreshSource, 200)
+			for i := range largeSources {
+				largeSources[i] = model.MViewRefreshSource{TableID: int64(1000 + i), MLogID: int64(2000 + i)}
+			}
+			cutoverJob := &model.Job{
+				ID:      9001,
+				Version: model.GetJobVerInUse(),
+				Type:    model.ActionMViewRefreshOutOfPlaceCutover,
+				TableID: 20,
+				State:   model.JobStateCancelled,
+			}
+			cutoverJob.FillArgs(&model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
+				OldMViewID:    20,
+				ShadowTableID: 30,
+				OldMLogID:     40,
+				NewMLogID:     50,
+				BuildReadTSO:  1,
+				BuildSources:  largeSources,
+			})
+			_, err := cutoverJob.Encode(true)
+			require.NoError(t, err)
+			cutoverJob.ClearDecodedArgs()
+
+			origLimit := kv.TxnEntrySizeLimit.Load()
+			t.Cleanup(func() { kv.TxnEntrySizeLimit.Store(origLimit) })
+			if !metaOnly {
+				kv.TxnEntrySizeLimit.Store(4096)
+			}
+
+			se := createSession(s.store)
+			defer se.Close()
+			ddlSe := ddlsess.NewSession(se)
+			ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+			err = kv.RunInNewTxn(ctx, s.store, false, func(ctx context.Context, txn kv.Transaction) error {
+				if metaOnly {
+					txn.SetOption(kv.SizeLimits, kv.TxnSizeLimits{Entry: 4096, Total: kv.TxnTotalSizeLimit.Load()})
+				}
+				return ddl.AddHistoryDDLJob(ctx, ddlSe, meta.NewMutator(txn), cutoverJob, false)
+			})
+			require.NoError(t, err)
+			kv.TxnEntrySizeLimit.Store(origLimit)
+
+			bundle, err := placement.NewBundleFromOptions(&model.PlacementSettings{
+				PrimaryRegion: "r1",
+				Regions:       "r1, r2",
+			})
+			require.NoError(t, err)
+			for _, id := range []int64{20, 30, 40, 50} {
+				current := bundle.Clone()
+				current.ID = fmt.Sprintf("TiDB_DDL_%d", id)
+				require.NoError(t, infosync.PutRuleBundles(context.Background(), []*placement.Bundle{current}))
+				require.NoError(t, infosync.ConfigureTiFlashPDForTable(id, 1, &[]string{}))
+			}
+
+			var gcPlacementRuleCache sync.Map
+			dr := util.DelRangeTask{JobID: cutoverJob.ID, ElementID: 50}
+			gcSe := createSession(s.store)
+			defer gcSe.Close()
+			require.NoError(t, doGCPlacementRules(gcSe, 1, dr, &gcPlacementRuleCache))
+
+			_, ok := gcPlacementRuleCache.Load(int64(50))
+			require.True(t, ok)
+			got, err := infosync.GetRuleBundle(context.Background(), fmt.Sprintf("TiDB_DDL_%d", 50))
+			require.NoError(t, err)
+			require.True(t, got.IsEmpty())
+			_, ok = tiflash.GetPlacementRule(infosync.MakeRuleID(50))
+			require.False(t, ok)
+
+			for _, id := range []int64{20, 30, 40} {
 				_, ok := gcPlacementRuleCache.Load(id)
 				require.False(t, ok)
 				_, ok = tiflash.GetPlacementRule(infosync.MakeRuleID(id))

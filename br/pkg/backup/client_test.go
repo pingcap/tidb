@@ -407,6 +407,8 @@ func TestSkipUnsupportedDDLJob(t *testing.T) {
 		"PARTITION BY RANGE (stu_id) (PARTITION p0 VALUES LESS THAN (6),PARTITION p1 VALUES LESS THAN (11))")
 	tk.MustExec("ALTER TABLE tb attributes \"merge_option=allow\"")
 	tk.MustExec("ALTER TABLE tb PARTITION p0 attributes \"merge_option=deny\"")
+	tk.MustExec("CREATE TABLE ta (a int) AFFINITY = 'partition' PARTITION BY HASH(a) PARTITIONS 2")
+	tk.MustExec("ALTER TABLE ta AFFINITY_POLICY = 'fixed'")
 
 	ts, err := s.cluster.GetOracle().GetTimestamp(context.Background(), &oracle.Option{TxnScope: oracle.GlobalTxnScope})
 	require.NoErrorf(t, err, "Error get ts: %s", err)
@@ -436,7 +438,11 @@ func TestSkipUnsupportedDDLJob(t *testing.T) {
 	var allDDLJobs []*model.Job
 	err = json.Unmarshal(allDDLJobsBytes, &allDDLJobs)
 	require.NoError(t, err)
-	require.Len(t, allDDLJobs, 8)
+	// The ATTRIBUTES and AFFINITY_POLICY jobs are skipped.
+	require.Len(t, allDDLJobs, 9)
+	for _, job := range allDDLJobs {
+		require.NotEqual(t, model.ActionAlterTableAffinityPolicy, job.Type)
+	}
 }
 
 func TestCheckBackupIsLocked(t *testing.T) {

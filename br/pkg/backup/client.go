@@ -1063,7 +1063,9 @@ func skipUnsupportedDDLJob(job *model.Job) bool {
 		model.ActionModifySchemaDefaultPlacement,
 		model.ActionAlterTablePlacement,
 		model.ActionAlterTableAttributes,
-		model.ActionAlterTablePartitionAttributes:
+		model.ActionAlterTablePartitionAttributes,
+		// The balance policy of affinity groups is stored only in PD.
+		model.ActionAlterTableAffinityPolicy:
 		return true
 	default:
 		return false

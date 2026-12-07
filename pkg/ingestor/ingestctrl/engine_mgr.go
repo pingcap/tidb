@@ -227,11 +227,16 @@ func openPebbleDB(dbPath string, opts *pebble.Options) (*pebble.DB, error) {
 }
 
 // openEngine must be called with holding mutex of Engine.
-func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConfig, engineUUID uuid.UUID) error {
+func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConfig, engineUUID uuid.UUID) (retErr error) {
 	db, err := em.openEngineDB(engineUUID, false)
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if retErr != nil {
+			_ = db.Close()
+		}
+	}()
 
 	sstDir := engineSSTDir(em.LocalStoreDir, engineUUID)
 	if !cfg.KeepSortDir {
@@ -244,25 +249,43 @@ func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConf
 			return errors.Trace(err)
 		}
 	}
-	engineCtx, cancel := context.WithCancel(ctx)
 
-	e, _ := em.engines.LoadOrStore(engineUUID, &Engine{
-		UUID:               engineUUID,
-		sstDir:             sstDir,
-		sstMetasChan:       make(chan metaOrFlush, 64),
-		ctx:                engineCtx,
-		cancel:             cancel,
-		config:             cfg.Local,
-		tableInfo:          cfg.TableInfo,
-		duplicateDetection: em.DupeDetectEnabled,
-		dupDetectOpt:       em.DuplicateDetectOpt,
-		duplicateDB:        em.duplicateDB,
-		keyAdapter:         em.keyAdapter,
-		logger:             log.Wrap(logutil.Logger(ctx)),
-	})
-	engine := e.(*Engine)
-	engine.lock(importMutexStateOpen)
-	defer engine.unlock()
+	var engine *Engine
+	e, loaded := em.engines.Load(engineUUID)
+	if loaded {
+		engine = e.(*Engine)
+		engine.lock(importMutexStateOpen)
+		defer func() {
+			if retErr != nil {
+				engine.db.Store(nil)
+			}
+			engine.unlock()
+		}()
+	} else {
+		engineCtx, cancel := context.WithCancel(ctx)
+		defer func() {
+			if retErr != nil {
+				cancel()
+			}
+		}()
+		engine = &Engine{
+			UUID:               engineUUID,
+			sstDir:             sstDir,
+			sstMetasChan:       make(chan metaOrFlush, 64),
+			ctx:                engineCtx,
+			cancel:             cancel,
+			config:             cfg.Local,
+			tableInfo:          cfg.TableInfo,
+			duplicateDetection: em.DupeDetectEnabled,
+			dupDetectOpt:       em.DuplicateDetectOpt,
+			duplicateDB:        em.duplicateDB,
+			keyAdapter:         em.keyAdapter,
+			logger:             log.Wrap(logutil.Logger(ctx)),
+		}
+		engine.lock(importMutexStateOpen)
+		defer engine.unlock()
+	}
+
 	engine.db.Store(db)
 	engine.sstIngester = dbSSTIngester{e: engine}
 	if err = engine.loadEngineMeta(); err != nil {
@@ -278,6 +301,9 @@ func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConf
 	}
 	engine.wg.Add(1)
 	go engine.ingestSSTLoop()
+	if !loaded {
+		em.engines.Store(engineUUID, engine)
+	}
 	return nil
 }
 

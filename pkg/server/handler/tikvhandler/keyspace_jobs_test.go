@@ -368,10 +368,10 @@ func TestKeyspaceActiveJobsConcurrency(t *testing.T) {
 		want int
 	}{
 		{"", 1}, {`,"concurrency":0`, 1}, {`,"concurrency":-2`, 1},
-		{`,"concurrency":2`, 2}, {`,"concurrency":100`, 3},
+		{`,"concurrency":2`, 2}, {`,"concurrency":100`, 12},
 	} {
 		t.Run(tc.raw, func(t *testing.T) {
-			started := make(chan struct{}, 5)
+			started := make(chan struct{}, 13)
 			unblock := make(chan struct{})
 			defer func() {
 				if unblock != nil {
@@ -400,7 +400,7 @@ func TestKeyspaceActiveJobsConcurrency(t *testing.T) {
 			go func() {
 				defer close(done)
 				h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/keyspaces/jobs/active", strings.NewReader(
-					`{"keyspaces":["ks1","ks2","ks3","ks4","ks5"]`+tc.raw+`}`)))
+					`{"keyspaces":["ks1","ks2","ks3","ks4","ks5","ks6","ks7","ks8","ks9","ks10","ks11","ks12","ks13"]`+tc.raw+`}`)))
 			}()
 			for range tc.want {
 				select {
@@ -531,19 +531,97 @@ func (p *jobCountTestPool) Destroy(pools.Resource)       { *p.events = append(*p
 
 type jobCountTestRuntime struct {
 	sqlsvrapi.KSRuntimeHandle
-	pool   *jobCountTestPool
-	events *[]string
+	pool      *jobCountTestPool
+	events    *[]string
+	onRelease func(bool)
 }
 
 func (r *jobCountTestRuntime) SysSessionPool() util.DestroyableSessionPool { return r.pool }
 func (r *jobCountTestRuntime) Release(closeIfIdle bool) {
 	*r.events = append(*r.events, "release("+strconv.FormatBool(closeIfIdle)+")")
+	if r.onRelease != nil {
+		r.onRelease(closeIfIdle)
+	}
 }
 
 func TestKeyspaceActiveJobsRuntimeCleanup(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	dom.DDL().OwnerManager().CampaignCancel()
 	tk := testkit.NewTestKit(t, store)
+	t.Run("response and admission wait for teardown", func(t *testing.T) {
+		var events []string
+		releaseStarted := make(chan bool, 1)
+		releaseDone := make(chan struct{})
+		unblockTeardown := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(unblockTeardown) })
+		runtime := &jobCountTestRuntime{
+			pool:   &jobCountTestPool{resource: tk.Session(), events: &events},
+			events: &events,
+			onRelease: func(closeIfIdle bool) {
+				defer close(releaseDone)
+				releaseStarted <- closeIfIdle
+				if closeIfIdle {
+					<-unblockTeardown
+				}
+			},
+		}
+		h := &KeyspaceActiveJobsHandler{acquireRuntime: func(context.Context, string, string) (sqlsvrapi.KSRuntimeHandle, error) {
+			return runtime, nil
+		}}
+		response := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/keyspaces/jobs/active",
+				strings.NewReader(`{"keyspaces":["user_ks"]}`)))
+		}()
+		t.Cleanup(func() {
+			unblock()
+			for _, ch := range []<-chan struct{}{done, releaseDone} {
+				select {
+				case <-ch:
+				case <-time.After(5 * time.Second):
+					t.Error("polling did not finish after teardown was unblocked")
+				}
+			}
+		})
+		select {
+		case closeIfIdle := <-releaseStarted:
+			require.True(t, closeIfIdle, "polling must start teardown instead of retaining an idle runtime")
+		case <-time.After(5 * time.Second):
+			t.Fatal("polling did not release its runtime")
+		}
+		select {
+		case <-done:
+			t.Fatal("polling responded before runtime teardown finished")
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		var acquired bool
+		next := &KeyspaceActiveJobsHandler{acquireRuntime: func(context.Context, string, string) (sqlsvrapi.KSRuntimeHandle, error) {
+			acquired = true
+			return nil, errors.New("keyspace unavailable")
+		}}
+		nextResponse := httptest.NewRecorder()
+		next.ServeHTTP(nextResponse, httptest.NewRequest(http.MethodPost, "/keyspaces/jobs/active",
+			strings.NewReader(`{"keyspaces":["another_ks"]}`)))
+		require.Equal(t, http.StatusTooManyRequests, nextResponse.Code, nextResponse.Body.String())
+		require.False(t, acquired, "admission must remain held until teardown finishes")
+
+		unblock()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("polling did not finish after runtime teardown")
+		}
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		require.Equal(t, []string{"put", "release(true)"}, events)
+		nextResponse = httptest.NewRecorder()
+		next.ServeHTTP(nextResponse, httptest.NewRequest(http.MethodPost, "/keyspaces/jobs/active",
+			strings.NewReader(`{"keyspaces":["another_ks"]}`)))
+		require.Equal(t, http.StatusOK, nextResponse.Code, nextResponse.Body.String())
+		require.True(t, acquired, "the next poll must be admitted after teardown finishes")
+	})
 	t.Run("missing keyspace", func(t *testing.T) {
 		if !kv.IsSystemKS(store) {
 			t.Skip("requires a SYSTEM keyspace")
@@ -588,22 +666,22 @@ func TestKeyspaceActiveJobsRuntimeCleanup(t *testing.T) {
 			switch tc {
 			case "success":
 				require.NoError(t, err)
-				require.Equal(t, []string{"put", "release(false)"}, events)
+				require.Equal(t, []string{"put", "release(true)"}, events)
 			case "acquire error":
 				require.Error(t, err)
 				require.Empty(t, events)
 			case "session error":
 				require.Error(t, err)
-				require.Equal(t, []string{"release(false)"}, events)
+				require.Equal(t, []string{"release(true)"}, events)
 			case "cancellation":
 				require.ErrorIs(t, err, context.Canceled)
-				require.Equal(t, []string{"release(false)"}, events)
+				require.Equal(t, []string{"release(true)"}, events)
 			case "query error":
 				require.ErrorIs(t, err, queryErr)
-				require.Equal(t, []string{"destroy", "release(false)"}, events)
+				require.Equal(t, []string{"destroy", "release(true)"}, events)
 			case "import result close error":
 				require.ErrorIs(t, err, closeErr)
-				require.Equal(t, []string{"destroy", "release(false)"}, events)
+				require.Equal(t, []string{"destroy", "release(true)"}, events)
 			}
 		})
 	}
