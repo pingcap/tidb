@@ -93,6 +93,59 @@ impl tidb_metaservice::etcd::PdClient for MetaServicePd<'_> {
 static STORE_CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String, TikvStore>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
 
+/// Go `storeCache.keyspaceLocks` (f40c81944cc): each keyspace name's
+/// lifecycle lock and its holders and waiters.
+static KEYSPACE_LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (Arc<KeyspaceLock>, usize)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Go `keyspaceLock`.
+#[derive(Default)]
+struct KeyspaceLock {
+    held: std::sync::Mutex<bool>,
+    released: std::sync::Condvar,
+}
+
+/// A held [`lock_keyspace`]; dropping it unlocks.
+pub(crate) struct KeyspaceLockGuard {
+    name: String,
+    lock: Arc<KeyspaceLock>,
+}
+
+/// Go `storeCache.lockKeyspace`: serializes initialization and teardown for
+/// a keyspace name. Cache UUIDs include the name, so endpoint aliases also
+/// share this lifecycle lock. Equal names in different clusters are
+/// conservatively serialized.
+pub(crate) fn lock_keyspace(name: &str) -> KeyspaceLockGuard {
+    let lock = {
+        let mut locks = KEYSPACE_LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = locks.entry(name.to_owned()).or_insert_with(|| (Arc::default(), 0));
+        entry.1 += 1;
+        Arc::clone(&entry.0)
+    };
+    // Never wait for a keyspace while holding the cache mutex.
+    let mut held = lock.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *held {
+        held = lock.released.wait(held).unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    *held = true;
+    drop(held);
+    KeyspaceLockGuard { name: name.to_owned(), lock }
+}
+
+impl Drop for KeyspaceLockGuard {
+    fn drop(&mut self) {
+        *self.lock.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        self.lock.released.notify_one();
+        let mut locks = KEYSPACE_LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = locks.get_mut(&self.name) {
+            entry.1 -= 1;
+            if entry.1 == 0 {
+                locks.remove(&self.name);
+            }
+        }
+    }
+}
+
 static NEXT_AUTHORITY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn next_authority_id() -> u64 {
@@ -156,8 +209,10 @@ impl TikvStore {
     /// `prometheus` major version than client-rust's, so the client records
     /// no PD API metrics.
     pub fn connect(pd_endpoints: Vec<String>, config: tikv_client::Config) -> Result<Self, String> {
-        // Go `TiKVDriver.OpenWithOptions` serializes cache lookup and store creation.
-        let mut cache = STORE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Go `TiKVDriver.OpenWithOptions` (f40c81944cc) serializes cache
+        // lookup and store creation per keyspace; error cleanup completes
+        // before another open can acquire the lock.
+        let _keyspace = lock_keyspace(config.keyspace.as_deref().unwrap_or(""));
         let runtime = store_runtime()?;
         let tls_config = config.security.to_tls_config().map_err(|error| error.to_string())?;
         let pd = runtime.block_on(async {
@@ -167,11 +222,11 @@ impl TikvStore {
             }
         }).map_err(|error| error.to_string())?;
         let uuid = format!("tikv-{}/{}", runtime.block_on(pd.cluster_id()), config.keyspace.as_deref().unwrap_or(""));
-        if let Some(cached) = cache.get(&uuid).filter(|cached| !cached.store.is_closed()) {
+        let cached = STORE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&uuid).cloned();
+        if let Some(cached) = cached {
             runtime.block_on(pd.close());
-            return Ok(cached.clone());
+            return Ok(cached);
         }
-        cache.remove(&uuid);
         // Go `newSafePointKV`: the safe point KV dials the keyspace's meta
         // service group (`tikv.NewEtcdSafePointKV(groupAddrs, tlsConfig)`),
         // which is PD's own members unless the keyspace has a dedicated one.
@@ -195,7 +250,7 @@ impl TikvStore {
         let mut store = Self::new(runtime, store);
         store.pd_http_client = Some(pd_http_client);
         let _ = store.meta_service_info.set(meta_service_info);
-        cache.insert(uuid, store.clone());
+        STORE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(uuid, store.clone());
         Ok(store)
     }
 
@@ -289,10 +344,19 @@ impl<PdC: PdClient> TikvStore<PdC> {
         }
     }
 
-    /// Go `tikvStore.Close`: retire the cached authority before closing its clients.
+    /// Go `tikvStore.Close` (f40c81944cc): under the keyspace's lifecycle
+    /// lock, retire the cached authority -- a stale store never unregisters
+    /// its replacement -- then close its clients. Cached stores can have
+    /// multiple owners, so Close is idempotent.
     pub fn close(&self) -> Result<(), String> {
-        let mut cache = STORE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.retain(|_, store| store.authority_id != self.authority_id);
+        let _keyspace = lock_keyspace(self.get_keyspace());
+        if self.store.is_closed() {
+            return Ok(());
+        }
+        STORE_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, store| store.authority_id != self.authority_id);
         self.block_on(self.store.clone().close()).map_err(|error| error.to_string())
     }
 
@@ -674,5 +738,40 @@ mod gc_state_tests {
         assert_eq!(pb_to_gc_state(&pb).keyspace_id, 3);
         pb.keyspace_scope = Some(pdpb::KeyspaceScope { keyspace: None });
         assert_eq!(pb_to_gc_state(&pb).keyspace_id, 0);
+    }
+}
+
+#[cfg(test)]
+mod keyspace_lock_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// Go `TestOpenWithOptionsConcurrentKeyspaces`' lifecycle lock
+    /// (f40c81944cc): one keyspace's open or close does not wait for
+    /// another's, while two of the same keyspace serialize, and the lock
+    /// leaves no entry behind.
+    #[test]
+    fn keyspace_lifecycle_lock_serializes_only_the_same_name() {
+        let held = lock_keyspace("ks_a");
+        // Another keyspace acquires at once.
+        let other = std::thread::spawn(|| drop(lock_keyspace("ks_b")));
+        other.join().unwrap();
+        // The same keyspace waits for the holder.
+        let acquired = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let acquired = Arc::clone(&acquired);
+            std::thread::spawn(move || {
+                let _guard = lock_keyspace("ks_a");
+                acquired.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!acquired.load(Ordering::SeqCst), "the same keyspace must wait");
+        drop(held);
+        waiter.join().unwrap();
+        assert!(acquired.load(Ordering::SeqCst));
+        let locks = KEYSPACE_LOCKS.lock().unwrap();
+        assert!(!locks.contains_key("ks_a") && !locks.contains_key("ks_b"));
     }
 }
