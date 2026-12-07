@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
@@ -28,6 +29,29 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAddCheckConstraintWithQuotedNames(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_check_constraint = 1")
+	tk.MustExec("drop database if exists `d``1`")
+	tk.MustExec("create database `d``1`")
+	tk.MustExec("use `d``1`")
+	tk.MustExec("create table `t``1` (a int)")
+	tk.MustExec("insert into `t``1` values (2)")
+
+	// An enforced constraint scans the existing rows with an internally built
+	// statement, so the schema and table names have to survive quoting.
+	tk.MustExec("alter table `t``1` add constraint c1 check (a > 1)")
+	tk.MustQuery("select a from `t``1`").Check(testkit.Rows("2"))
+
+	tk.MustGetErrCode("alter table `t``1` add constraint c2 check (a > 100)", errno.ErrCheckConstraintViolated)
+
+	// A restored constraint expression can contain %, which must not be
+	// read as a format specifier while quoting the table name.
+	tk.MustExec("alter table `t``1` add constraint c3 check (a % 2 = 0)")
+	tk.MustGetErrCode("insert into `t``1` values (3)", errno.ErrCheckConstraintViolated)
+}
 
 func TestAlterConstraintAddDrop(t *testing.T) {
 	store := testkit.CreateMockStore(t)

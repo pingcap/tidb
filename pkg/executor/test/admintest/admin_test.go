@@ -2406,6 +2406,45 @@ func TestFastAdminCheckQuickPassSkipBucketed(t *testing.T) {
 	require.EqualError(t, err, "mock fast check table bucketed called")
 }
 
+func TestFastAdminCheckIndexNameWithBacktick(t *testing.T) {
+	store, domain := testkit.CreateMockStoreAndDomain(t)
+
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_enable_fast_table_check = 1")
+
+	tk.MustExec("drop table if exists t")
+	tk.MustExec("create table t (id int primary key, k int, key ```idx`(k))")
+	tk.MustExec("insert into t values (1, 1), (2, 2), (3, 3)")
+
+	// Consistent table: only the global checksum queries run.
+	tk.MustExec("admin check table t")
+	tk.MustExec("admin check index t ```idx`")
+
+	// Delete one index record so the check falls back to the bucketed
+	// comparison and then to the query that locates the broken row.
+	sctx := mock.NewContext()
+	sctx.Store = store
+	ctx := sctx.GetTableCtx()
+	is := domain.InfoSchema()
+	tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	tblInfo := tbl.Meta()
+	idxInfo := tblInfo.FindIndexByName("`idx")
+	require.NotNil(t, idxInfo)
+	indexOpr, err := tables.NewIndex(tblInfo.ID, tblInfo, idxInfo)
+	require.NoError(t, err)
+
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	err = indexOpr.Delete(ctx, txn, types.MakeDatums(1), kv.IntHandle(1))
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(context.Background()))
+
+	err = tk.ExecToErr("admin check table t")
+	require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err), "got %v", err)
+}
+
 func TestAdminCheckTableWithEnumAndPointGet(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
