@@ -320,6 +320,7 @@ func (s *Server) startHTTPServer() {
 	router.Handle("/ddl/owner/resign", tikvhandler.NewDDLResignOwnerHandler(tikvHandlerTool.Store.(kv.Storage))).Name("DDL_Owner_Resign")
 
 	if kv.IsSystemKS(tikvHandlerTool.Store) {
+		router.Handle("/keyspaces/jobs/active", tikvhandler.NewKeyspaceActiveJobsHandler(tikvHandlerTool)).Methods(http.MethodPost).Name("Keyspace_Active_Jobs")
 		router.Handle("/dxf/schedule/status", tikvhandler.NewDXFScheduleStatusHandler()).Name("DXF_Schedule_Status")
 		router.Handle("/dxf/schedule", tikvhandler.NewDXFScheduleHandler()).Name("DXF_Schedule")
 		router.Handle("/dxf/schedule/tune", tikvhandler.NewDXFScheduleTuneHandler(tikvHandlerTool.Store.(kv.Storage))).Name("DXF_Schedule_Tune")
@@ -351,6 +352,11 @@ func (s *Server) startHTTPServer() {
 	// HTTP path for get server info.
 	router.Handle("/info", tikvhandler.NewServerInfoHandler(tikvHandlerTool)).Name("Info")
 	router.Handle("/info/all", tikvhandler.NewAllServerInfoHandler(tikvHandlerTool)).Name("InfoALL")
+	// Internal admin APIs (mTLS only).
+	router.Handle("/internal/v1/users/{username}/reset-password", handler.NewUserResetPasswordHandler(tikvHandlerTool.Store.(kv.Storage), s.cfg)).Name("InternalUserResetPassword")
+	router.Handle("/internal/v1/users/{username}/roles", handler.NewUserRolesHandler(tikvHandlerTool.Store.(kv.Storage), s.cfg)).Name("InternalUserBindRoles")
+	router.Handle("/internal/v1/users/{username}", handler.NewUserDeleteHandler(tikvHandlerTool.Store.(kv.Storage), s.cfg)).Name("InternalUserDelete")
+	router.Handle("/internal/v1/users", handler.NewUserCreateHandler(tikvHandlerTool.Store.(kv.Storage), s.cfg)).Name("InternalUserCreate")
 	// HTTP path for get db and table info that is related to the tableID.
 	router.Handle("/db-table/{tableID}", tikvhandler.NewDBTableHandler(tikvHandlerTool))
 	// HTTP path for live TiFlash replica count (cluster operators). GET only.
@@ -712,7 +718,7 @@ func (s *Server) startStatusServerAndRPCServer(serverMux *http.ServeMux) {
 	httpL := m.Match(cmux.HTTP1Fast(http.MethodPatch))
 	grpcL := m.Match(cmux.Any())
 
-	statusServer := &http.Server{Addr: s.statusAddr, Handler: util2.NewCorsHandler(serverMux, s.cfg)}
+	statusServer := &http.Server{Addr: s.statusAddr, Handler: util2.NewCorsHandler(serverMux, s.cfg), ConnContext: handler.StatusConnContext}
 	grpcServer := NewRPCServer(s.cfg, s.dom, s)
 	service.RegisterChannelzServiceToServer(grpcServer)
 	var autoIDService *autoid.Service
