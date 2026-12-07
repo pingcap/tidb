@@ -1207,6 +1207,9 @@ pub struct PlanCacheStmt {
     pub contains_sequence_functions: bool,
     /// Go `IsReadOnly(stmt.PreparedAst.Stmt, vars)`.
     pub read_only: bool,
+    /// Go `PlanCacheStmt.exactDecimalParamOffsets`: the parameters whose
+    /// DECIMAL precision and scale a cached plan requires exactly.
+    pub exact_decimal_param_offsets: Vec<usize>,
 }
 
 /// What [`PlanCacheStmt::get_plan_from_plan_cache`] hands an execution: the
@@ -1429,16 +1432,26 @@ impl PlanCacheStmt {
 
         // Stack-backed parameter type slice on the common <=16 parameter path
         // avoids allocating `Arc<[PreparedParameterType]>` on plan-cache hits.
+        // Go `matchesParamTypes`: an exact-decimal offset compares by its
+        // exact type on both lookup and insertion.
+        let type_of = |(order, value): (usize, &Datum)| {
+            let parameter_type = PreparedParameterType::of(value);
+            if self.exact_decimal_param_offsets.contains(&order) {
+                parameter_type.exact()
+            } else {
+                parameter_type
+            }
+        };
         let mut param_types_stack = [PreparedParameterType::of(&Datum::Null); 16];
         let mut param_types_heap: Vec<PreparedParameterType> = Vec::new();
         let parameter_types_slice: &[PreparedParameterType] =
             if values.len() <= param_types_stack.len() {
-                for (slot, val) in param_types_stack.iter_mut().zip(values.iter()) {
-                    *slot = PreparedParameterType::of(val);
+                for (slot, typed) in param_types_stack.iter_mut().zip(values.iter().enumerate()) {
+                    *slot = type_of(typed);
                 }
                 &param_types_stack[..values.len()]
             } else {
-                param_types_heap.extend(values.iter().map(PreparedParameterType::of));
+                param_types_heap.extend(values.iter().enumerate().map(type_of));
                 &param_types_heap
             };
 
@@ -1696,6 +1709,14 @@ pub struct PlanCacheExecution {
 }
 
 impl PlanCacheStmt {
+    /// Go `GeneratePlanCacheStmtWithAST`'s `exactDecimalParamOffsets` of a
+    /// non-prepared statement.
+    #[must_use]
+    pub fn with_exact_decimal_param_offsets(mut self, offsets: &[usize]) -> Self {
+        self.exact_decimal_param_offsets = offsets.to_vec();
+        self
+    }
+
     /// Go's non-prepared plan cache collects its statistics tables from the
     /// parameterized statement, where an unqualified table name has no
     /// schema and resolves to no table (`planCacheStmtProcessor`): only a

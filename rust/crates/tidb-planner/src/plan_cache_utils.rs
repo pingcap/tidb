@@ -859,6 +859,13 @@ pub enum PreparedParameterType {
         precision: i32,
         scale: i32,
     },
+    /// Go `exactDecimalParamOffsets` (e953a09d9d5): a decimal COALESCE
+    /// argument of a non-prepared UPDATE, which only an entry of the same
+    /// precision and scale serves.
+    ExactDecimal {
+        precision: i32,
+        scale: i32,
+    },
     Real,
     Float32,
     String {
@@ -915,6 +922,16 @@ impl PreparedParameterType {
             tidb_datatype::Datum::VectorFloat32(_) => Self::VectorFloat32,
             tidb_datatype::Datum::MinNotNull => Self::MinNotNull,
             tidb_datatype::Datum::MaxValue => Self::MaxValue,
+        }
+    }
+
+    /// Go `PlanCacheValue.matchesParamTypes`' type at an exact-decimal
+    /// offset: a decimal is served only by an equal precision and scale.
+    #[must_use]
+    pub fn exact(self) -> Self {
+        match self {
+            Self::Decimal { precision, scale } => Self::ExactDecimal { precision, scale },
+            other => other,
         }
     }
 
@@ -1193,6 +1210,7 @@ pub fn generate_plan_cache_stmt_with_ast(
         table_names,
         contains_sequence_functions: statement_contains_sequence_functions(stmt),
         read_only: stmt.is_read_only(true),
+        exact_decimal_param_offsets: Vec::new(),
     }
 }
 

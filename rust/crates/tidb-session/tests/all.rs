@@ -179,6 +179,7 @@ mod expression_issues_source;
 mod planner_core_select_limit_source;
 mod planner_core_integration_source;
 mod planner_core_casetest_predicate_simplification_source;
+mod planner_core_casetest_plancache_coalesce_source;
 mod planner_core_casetest_physical_plan_source;
 mod executor_delete_source;
 mod executor_charset_source;

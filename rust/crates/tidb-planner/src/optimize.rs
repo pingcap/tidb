@@ -1651,7 +1651,8 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
                 };
                 let plan = std::sync::Arc::new(
                     plan.with_sql(&parameterized.key)
-                        .with_non_prepared_stats_tables(),
+                        .with_non_prepared_stats_tables()
+                        .with_exact_decimal_param_offsets(&parameterized.exact_decimal_param_offsets),
                 );
                 let capacity = self.session_plan_cache_capacity();
                 self.non_prepared_plan_cache_mut().put(
@@ -1796,7 +1797,8 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
                 };
                 let plan = std::sync::Arc::new(
                     plan.with_sql(&parameterized.key)
-                        .with_non_prepared_stats_tables(),
+                        .with_non_prepared_stats_tables()
+                        .with_exact_decimal_param_offsets(&parameterized.exact_decimal_param_offsets),
                 );
                 let capacity = self.session_plan_cache_capacity();
                 self.non_prepared_plan_cache_mut().put(
