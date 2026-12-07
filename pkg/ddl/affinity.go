@@ -878,27 +878,30 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 // groups in PD would no longer match the table metadata or recycle-bin state
 // restored by it. Flashback restores the metadata and mysql.gc_delete_range,
 // which holds the delayed cleanup of the groups retired by DROP/TRUNCATE, but
-// not PD. It rejects when:
-//   - a table has a group now that it had not at flashbackTS: it was created,
-//     replaced, or recovered in between;
-//   - a group expected at flashbackTS (either by a live table or by a
-//     recycle-bin entry that was recovered after flashbackTS and remains within
-//     the GC recovery window) is no longer expected now and is missing in PD,
-//     e.g. GC, clearing AFFINITY on the table, or an older TiDB already deleted
-//     it. Such a group that still exists is safe and does not block. Flashback
-//     does not change whether a group expected at both points exists in PD, so
-//     it is not checked;
-//   - a group not expected at flashbackTS still exists in PD and its cleanup
-//     entry in mysql.gc_delete_range would be removed: it was created after
-//     flashbackTS and dropped again, unless a cleanup entry restored at
-//     flashbackTS covers that exact group too.
+// not PD.
 //
-// PD is asked at most once, only when the result depends on it: by prefix when
-// a post-flashbackTS DROP DATABASE job may have retired affinity tables, or by
-// IDs to check whether the groups found above still exist. If PD cannot tell,
-// including a PD without the affinity API, the flashback is rejected, because a
-// group that cannot be read must not count as absent.
-// Changing only the balance policy of a group is not detected, as it is safe.
+// End-to-end decision matrix across [flashbackTS, now) (including the caller's
+// flashbackSchemaVersion == nowSchemaVersion fast path):
+//
+//	Operations during [flashbackTS, now)                                   | Result  | PD I/O | Why
+//	-----------------------------------------------------------------------+---------+--------+------------------------------------------------------------
+//	DML only (no DDL; schema version unchanged)                            | Allow   | 0      | Fast path in checkAndSetFlashbackClusterInfo skips checks
+//	Non-affinity DDL, ADD COLUMN/INDEX, or ALTER ... AFFINITY_POLICY       | Allow   | 0      | Expected group IDs unchanged; policy lives in PD
+//	Pre-existing affinity table dropped, group still in PD                 | Allow   | 1      | Table restored and gc_delete_range entry rolled back
+//	Pre-existing affinity table ALTER AFFINITY='', or dropped & GC'd in PD | Reject  | 1      | Group expected at flashbackTS is now missing in PD
+//	CREATE/ALTER enabling affinity, or TRUNCATE affinity table/partition   | Reject  | 0      | Active group now did not exist at flashbackTS (now \ before)
+//	Affinity table created after flashbackTS and dropped (group in PD)     | Reject  | 1      | Rollback of gc_delete_range would orphan the group in PD
+//	Affinity table created, ALTER AFFINITY='' (deletes PD group), dropped  | Allow   | 1      | Group is already absent from PD; nothing left to orphan
+//	Pre-flashbackTS dropped object recovered and re-dropped (group in PD)  | Allow   | 1      | Pre-flashbackTS gc_delete_range entry is restored & covers it
+//	Pre-flashbackTS dropped object recovered and its affinity mutated      | Reject  | 0..1   | Missing group for recycle bin, or new group not covered
+//	PD returns transient 5xx / network blip vs 404/405/501 or timeout      | Retry / | 1..4   | Strict reads retry transient errors and fail closed otherwise
+//	                                                                       | Reject  |        |
+//
+// PD is asked at most once (excluding transient retries), only when the result
+// depends on it: by prefix when a post-flashbackTS DROP DATABASE job may have
+// retired affinity tables, or by IDs to check whether the groups found above
+// still exist. Pre-existing divergence for groups expected at both endpoints is
+// neither checked nor repaired here.
 func checkFlashbackAffinityGroups(
 	ctx context.Context,
 	se sessionctx.Context,
