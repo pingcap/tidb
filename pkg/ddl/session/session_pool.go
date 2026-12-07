@@ -74,7 +74,7 @@ func (sg *Pool) Get() (sessionctx.Context, error) {
 	return ctx, nil
 }
 
-// Put returns sessionCtx to context resource pool.
+// Put releases advisory locks and returns sessionCtx to the resource pool.
 func (sg *Pool) Put(ctx sessionctx.Context) {
 	// no need to protect sg.resPool, even the sg.resPool is closed, the ctx still need to
 	// Put into resPool, because when resPool is closing, it will wait all the ctx returns, then resPool finish closing.
@@ -83,6 +83,8 @@ func (sg *Pool) Put(ctx sessionctx.Context) {
 		return txn == nil || !txn.Valid()
 	})
 	ctx.RollbackTxn(context.Background())
+	// Advisory locks outlive transactions and must not leak into the next user of this session.
+	ctx.ReleaseAllAdvisoryLocks()
 	ctx.GetSessionVars().ClearDiskFullOpt()
 	sg.resPool.Put(ctx.(pools.Resource))
 	infosync.DeleteInternalSession(ctx)

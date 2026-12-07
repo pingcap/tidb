@@ -69,6 +69,38 @@ func TestSessionPool(t *testing.T) {
 	require.Equal(t, uint64(0), targetTS)
 }
 
+func TestSessionPoolPutReleasesAdvisoryLocks(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	resourcePool := pools.NewResourcePool(func() (pools.Resource, error) {
+		return testkit.NewTestKit(t, store).Session(), nil
+	}, 1, 1, 0)
+	pool := session.NewSessionPool(resourcePool)
+	sessCtx, err := pool.Get()
+	require.NoError(t, err)
+	returned := false
+	defer func() {
+		if !returned {
+			sessCtx.ReleaseAllAdvisoryLocks()
+			pool.Put(sessCtx)
+		}
+		pool.Close()
+	}()
+
+	lockNames := []string{t.Name(), t.Name() + "_other"}
+	for _, lockName := range lockNames {
+		require.NoError(t, sessCtx.GetAdvisoryLock(lockName, 1))
+		require.NoError(t, sessCtx.GetAdvisoryLock(lockName, 1))
+	}
+	pool.Put(sessCtx)
+	returned = true
+
+	tk := testkit.NewTestKit(t, store)
+	defer tk.Session().ReleaseAllAdvisoryLocks()
+	for _, lockName := range lockNames {
+		require.NoError(t, tk.Session().GetAdvisoryLock(lockName, 1))
+	}
+}
+
 func TestPessimisticTxn(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
