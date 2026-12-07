@@ -2,7 +2,10 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "copr",
-    srcs = ["copr_ctx.go"],
+    srcs = [
+        "copr_ctx.go",
+        "projection.go",
+    ],
     importpath = "github.com/pingcap/tidb/pkg/ddl/copr",
     visibility = ["//visibility:public"],
     deps = [
