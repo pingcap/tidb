@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -616,7 +615,7 @@ func (w *encodeWorker) parserData2TableData(
 		// Errors whatever the SQL mode and IGNORE, as in MySQL, since geometry has no zero
 		// value. With LOAD DATA's non-restrictive flags, ErrWarnNullToNotnull and
 		// ErrNoDefaultValue come back as errors only for a geometry column.
-		if table.IsGeometryValueError(err) || table.ErrWarnNullToNotnull.Equal(err) || w.isGeometryNoDefault(err) {
+		if table.IsGeometryValueError(err) || table.ErrWarnNullToNotnull.Equal(err) || table.ErrNoDefaultValue.Equal(err) {
 			return nil, err
 		}
 		w.handleWarning(err)
@@ -626,21 +625,6 @@ func (w *encodeWorker) parserData2TableData(
 	}
 
 	return newRow, nil
-}
-
-// isGeometryNoDefault reports whether err is error 1364 for a NOT NULL geometry column
-// without a default that the statement leaves out.
-func (w *encodeWorker) isGeometryNoDefault(err error) bool {
-	if !table.ErrNoDefaultValue.Equal(err) {
-		return false
-	}
-	for _, col := range w.Table.Cols() {
-		if col.GetType() == mysql.TypeGeometry && mysql.HasNotNullFlag(col.GetFlag()) && !col.DefaultIsExpr &&
-			!slices.ContainsFunc(w.insertColumns, func(c *table.Column) bool { return c.ID == col.ID }) {
-			return true
-		}
-	}
-	return false
 }
 
 // commitWorker is a sub-worker of LoadDataWorker that dedicated to commit data.
