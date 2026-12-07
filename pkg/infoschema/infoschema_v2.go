@@ -142,6 +142,10 @@ type Data struct {
 
 	// the minimum ts of the recent used infoschema
 	recentMinTS atomic.Uint64
+
+	// writeMu serializes B-tree Clone/update operations across DDL apply and background GC.
+	// Readers remain lock-free via atomic.Pointer.Load.
+	writeMu sync.Mutex
 }
 
 type tableInfoItem struct {
@@ -193,9 +197,9 @@ func (isd *Data) SetCacheCapacity(capacity uint64) {
 }
 
 func (isd *Data) add(item tableItem, tbl table.Table) {
+	isd.writeMu.Lock()
 	btreeSet(&isd.byID, &item)
 	btreeSet(&isd.byName, &item)
-	isd.tableCache.Set(tableCacheKey{item.tableID, item.schemaVersion}, tbl)
 	ti := tbl.Meta()
 	if pi := ti.GetPartitionInfo(); pi != nil {
 		for _, def := range pi.Definitions {
@@ -210,6 +214,8 @@ func (isd *Data) add(item tableItem, tbl table.Table) {
 			tableInfo:     ti,
 			tomb:          false})
 	}
+	isd.writeMu.Unlock()
+	isd.tableCache.Set(tableCacheKey{item.tableID, item.schemaVersion}, tbl)
 }
 
 func (isd *Data) addSpecialDB(di *model.DBInfo, tables *schemaTables) {
@@ -239,6 +245,7 @@ func hasTableInfoResident(bt *btree.BTreeG[tableInfoItem], dbName ast.CIStr, tab
 
 func (isd *Data) remove(item tableItem) {
 	item.tomb = true
+	isd.writeMu.Lock()
 	btreeSet(&isd.byID, &item)
 	btreeSet(&isd.byName, &item)
 	if hasTableInfoResident(isd.tableInfoResident.Load(), item.dbName, item.tableID, item.schemaVersion) {
@@ -249,6 +256,7 @@ func (isd *Data) remove(item tableItem) {
 			tableInfo:     nil,
 			tomb:          true})
 	}
+	isd.writeMu.Unlock()
 	isd.tableCache.Remove(tableCacheKey{item.tableID, item.schemaVersion})
 }
 
@@ -301,6 +309,8 @@ func (isd *Data) hasForeignKeyReference(refs []*model.ReferredFKInfo, schema, ta
 }
 
 func (isd *Data) addReferredForeignKeys(schema ast.CIStr, tbInfo *model.TableInfo, schemaMetaVersion int64) {
+	isd.writeMu.Lock()
+	defer isd.writeMu.Unlock()
 	for _, fk := range tbInfo.ForeignKeys {
 		if fk.Version < model.FKVersion1 {
 			continue
@@ -343,6 +353,8 @@ func (isd *Data) addReferredForeignKeys(schema ast.CIStr, tbInfo *model.TableInf
 }
 
 func (isd *Data) deleteReferredForeignKeys(schema ast.CIStr, tbInfo *model.TableInfo, schemaMetaVersion int64) {
+	isd.writeMu.Lock()
+	defer isd.writeMu.Unlock()
 	for _, fk := range tbInfo.ForeignKeys {
 		if fk.Version < model.FKVersion1 {
 			continue
@@ -486,6 +498,8 @@ func gcCollectTableInfoResident(bt *btree.BTreeG[tableInfoItem], cutVer int64, m
 }
 
 func (isd *Data) gcOldTableInfoResidentVersion(schemaVersion int64) int {
+	isd.writeMu.Lock()
+	defer isd.writeMu.Unlock()
 	oldTree := isd.tableInfoResident.Load()
 	dels := gcCollectTableInfoResident(oldTree, schemaVersion, 1024)
 	if len(dels) == 0 {
@@ -495,10 +509,7 @@ func (isd *Data) gcOldTableInfoResidentVersion(schemaVersion int64) int {
 	for _, item := range dels {
 		newTree.Delete(item)
 	}
-	if !isd.tableInfoResident.CompareAndSwap(oldTree, newTree) {
-		logutil.BgLogger().Info("infoschema v2 GCOldVersion() tableInfoResident gc conflict")
-		return 0
-	}
+	isd.tableInfoResident.Store(newTree)
 	return len(dels)
 }
 
@@ -525,15 +536,18 @@ func gcCollectReferredForeignKeyItem(bt *btree.BTreeG[*referredForeignKeyItem], 
 
 // gcOldFKVersion performs GC of old referredForeignKeyItem entries up to maxItems.
 func (isd *Data) gcOldFKVersion(schemaVersion int64) int {
+	isd.writeMu.Lock()
+	defer isd.writeMu.Unlock()
 	rfOld := isd.referredForeignKeys.Load()
-	rfNew := rfOld.Clone()
 	rfDels := gcCollectReferredForeignKeyItem(rfOld, schemaVersion, 1024)
+	if len(rfDels) == 0 {
+		return 0
+	}
+	rfNew := rfOld.Clone()
 	for _, fk := range rfDels {
 		rfNew.Delete(fk)
 	}
-	if !isd.referredForeignKeys.CompareAndSwap(rfOld, rfNew) {
-		logutil.BgLogger().Info("infoschema v2 GCOldVersion() referredForeignKeys gc conflict")
-	}
+	isd.referredForeignKeys.Store(rfNew)
 	return len(rfDels)
 }
 
@@ -541,34 +555,34 @@ func (isd *Data) gcOldFKVersion(schemaVersion int64) int {
 // exported for testing
 func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
 	deleted := 0
+
+	isd.writeMu.Lock()
 	byNameOld := isd.byName.Load()
 	if delsByName := gcCollectTableItem(byNameOld, schemaVersion, 1024); len(delsByName) > 0 {
 		byNameNew := byNameOld.Clone()
 		for _, ti := range delsByName {
 			byNameNew.Delete(ti)
 		}
-		if isd.byName.CompareAndSwap(byNameOld, byNameNew) {
-			deleted += len(delsByName)
-		} else {
-			logutil.BgLogger().Info("infoschema v2 GCOldVersion() byName gc conflict")
-		}
+		isd.byName.Store(byNameNew)
+		deleted += len(delsByName)
 	}
+	isd.writeMu.Unlock()
 
+	var delsByID []*tableItem
+	isd.writeMu.Lock()
 	byIDOld := isd.byID.Load()
-	if delsByID := gcCollectTableItemByID(byIDOld, schemaVersion, 1024); len(delsByID) > 0 {
+	if delsByID = gcCollectTableItemByID(byIDOld, schemaVersion, 1024); len(delsByID) > 0 {
 		byIDNew := byIDOld.Clone()
 		for _, ti := range delsByID {
 			byIDNew.Delete(ti)
 		}
-		if isd.byID.CompareAndSwap(byIDOld, byIDNew) {
-			deleted += len(delsByID)
-			for _, ti := range delsByID {
-				if !ti.tomb {
-					isd.tableCache.Remove(tableCacheKey{ti.tableID, ti.schemaVersion})
-				}
-			}
-		} else {
-			logutil.BgLogger().Info("infoschema v2 GCOldVersion() byID gc conflict")
+		isd.byID.Store(byIDNew)
+		deleted += len(delsByID)
+	}
+	isd.writeMu.Unlock()
+	for _, ti := range delsByID {
+		if !ti.tomb {
+			isd.tableCache.Remove(tableCacheKey{ti.tableID, ti.schemaVersion})
 		}
 	}
 
@@ -583,6 +597,8 @@ func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
 // resetBeforeFullLoad is called before a full recreate operation within builder.InitWithDBInfos().
 // TODO: write a generics version to avoid repeated code.
 func (isd *Data) resetBeforeFullLoad(schemaVersion int64) {
+	isd.writeMu.Lock()
+	defer isd.writeMu.Unlock()
 	resetTableInfoResidentBeforeFullLoad(&isd.tableInfoResident, schemaVersion)
 
 	resetByIDBeforeFullLoad(&isd.byID, schemaVersion)

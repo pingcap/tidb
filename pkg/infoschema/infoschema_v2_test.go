@@ -17,6 +17,8 @@ package infoschema
 import (
 	"context"
 	"math"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/btree"
@@ -1293,4 +1295,48 @@ func TestGCOldVersionTruncateAndResident(t *testing.T) {
 	require.Len(t, dels, 1)
 	require.Equal(t, int64(2), dels[0].schemaVersion)
 	require.True(t, dels[0].tomb)
+
+	// 5. Concurrent DDL writes (add/remove on special-attribute table) and GCOldVersion must be race-free.
+	var curVer atomic.Int64
+	curVer.Store(ver)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				data.GCOldVersion(curVer.Load())
+			}
+		}
+	}()
+	for i := 0; i < 30; i++ {
+		oldID := spInfo.ID
+		ver++
+		newSpInfo := internal.MockTableInfo(t, r.Store(), specialName.O)
+		newSpInfo.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
+		internal.AddTable(t, r.Store(), dbInfo.ID, newSpInfo)
+		txn, err = r.Store().Begin()
+		require.NoError(t, err)
+		m := meta.NewMutator(txn)
+		require.NoError(t, m.DropTableOrView(dbInfo.ID, oldID))
+		_, err = builder.ApplyDiff(m, &model.SchemaDiff{
+			Type:        model.ActionTruncateTable,
+			Version:     ver,
+			SchemaID:    dbInfo.ID,
+			TableID:     newSpInfo.ID,
+			OldSchemaID: dbInfo.ID,
+			OldTableID:  oldID,
+		})
+		require.NoError(t, err)
+		spInfo = newSpInfo
+		curVer.Store(ver)
+	}
+	close(done)
+	wg.Wait()
+	data.GCOldVersion(ver + 1)
+	require.Equal(t, 1, data.tableInfoResident.Load().Len())
 }
