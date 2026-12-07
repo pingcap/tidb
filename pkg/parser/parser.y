@@ -525,7 +525,6 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	following                  "FOLLOWING"
 	format                     "FORMAT"
 	found                      "FOUND"
-	ftsMatchWord               "FTS_MATCH_WORD"
 	full                       "FULL"
 	function                   "FUNCTION"
 	general                    "GENERAL"
@@ -969,6 +968,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	builtinDateAdd
 	builtinDateSub
 	builtinExtract
+	builtinFTSMatchWord
 	builtinGroupConcat
 	builtinMax
 	builtinMaxCount
@@ -8264,7 +8264,6 @@ UnReservedKeyword:
 |	"FLUSH"
 |	"FOLLOWING"
 |	"FORMAT"
-|	"FTS_MATCH_WORD"
 |	"FULL"
 |	"GENERAL"
 |	"GLOBAL"
@@ -8675,7 +8674,8 @@ TiDBKeyword:
 |	"RUN"
 
 NotKeywordToken:
-	"ADDDATE"
+	builtinFTSMatchWord
+|	"ADDDATE"
 |	"APPROX_COUNT_DISTINCT"
 |	"APPROX_PERCENTILE"
 |	"BIT_AND"
@@ -8856,7 +8856,7 @@ ProcedureCall:
 
 ProcedureIdentifier:
 	identifier
-|	"FTS_MATCH_WORD"
+|	builtinFTSMatchWord
 |	"STANDARD"
 |	"MULTILINGUAL"
 |	"NGRAM"
@@ -9817,11 +9817,11 @@ FunctionCallKeyword:
 	}
 
 FunctionCallNonKeyword:
-	"FTS_MATCH_WORD" '(' ')'
+	builtinFTSMatchWord '(' ')'
 	{
 		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.FTSMatchWord)}
 	}
-|	"FTS_MATCH_WORD" '(' FTSMatchWordArgs ')'
+|	builtinFTSMatchWord '(' FTSMatchWordArgs ')'
 	{
 		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.FTSMatchWord), Args: $3.([]ast.ExprNode)}
 	}
@@ -12850,7 +12850,6 @@ AuthString:
 RoleNameString:
 	stringLit
 |	identifier
-|	"FTS_MATCH_WORD"
 |	"STANDARD"
 |	"MULTILINGUAL"
 |	"NGRAM"

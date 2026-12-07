@@ -7779,6 +7779,7 @@ func TestUnderscoreCharset(t *testing.T) {
 func TestFulltextSearch(t *testing.T) {
 	p := parser.New()
 	for _, sql := range []string{
+		"CREATE TABLE fts_match_word(a INT)",
 		"CREATE PROCEDURE fts_match_word() SELECT 1",
 		"CALL fts_match_word()",
 		"CREATE ROLE fts_match_word",
@@ -7789,6 +7790,22 @@ func TestFulltextSearch(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+
+	t.Run("function name followed by whitespace", func(t *testing.T) {
+		p := parser.New()
+		_, err := p.ParseOneStmt("SELECT fts_match_word ('hello', col) FROM t", "", "")
+		require.NoError(t, err)
+
+		const annotated = "SELECT fts_match_word ('hello', col WITH PARSER NGRAM) FROM t"
+		_, err = p.ParseOneStmt(annotated, "", "")
+		require.Error(t, err)
+
+		p.SetSQLMode(mysql.ModeIgnoreSpace)
+		stmt, err := p.ParseOneStmt(annotated, "", "")
+		require.NoError(t, err)
+		args := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr.(*ast.FuncCallExpr).Args
+		require.Equal(t, "NGRAM", args[1].(*ast.FTSQueryFieldExpr).ParserName)
+	})
 
 	RunTest(t, []testCase{
 		{
