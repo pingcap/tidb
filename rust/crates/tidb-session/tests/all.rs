@@ -42,6 +42,7 @@ mod alter_check_enforced_rollback_source;
 mod alter_sequence_increment_source;
 mod alter_ttl_source;
 mod analyze_histogram_option_source;
+mod partial_index_standalone_source;
 mod anti_join_cross_join_source;
 mod any_all_distinct_nulls_source;
 mod assign_operator_source;

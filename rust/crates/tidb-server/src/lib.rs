@@ -302,6 +302,8 @@ fn run_node_with_log(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
     let _statement_observation_cleanup = start_statement_observation();
     tidb_metrics::client_go_metrics::init_dashboard_series();
     if config.store_kind == node_config::StoreKind::Unistore {
+        // Go `createStoreDDLOwnerMgrAndDomain`: `kv.StandAloneTiDB = true`.
+        tidb_kv::set_standalone_tidb(true);
         // Go: `session.RegisterStore("unistore", mockstore.EmbedUnistoreDriver{})`
         // -- the same node code over the embedded store, no PD dialed.
         return unistore_run::run_unistore_cluster_session(

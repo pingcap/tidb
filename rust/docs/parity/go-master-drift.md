@@ -71,7 +71,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 523e0f0d2eb 2026-10-19 5/5 BR&PiTR: support restore to a different schema or table. (#70590)
 - f137844d4ff 2026-10-23 4/4 sessionctx: preserve variables and read timestamps during session migration (#72050)
 - 8ee91eaa0f6 2026-11-18 8/8 session: preserve Classic bootstrap in Starter NextGen keyspaces (#72654)
-- 455bee4611b 2026-11-24 2/2 ddl: support partial indexes with fast reorg on unistore (#73649)
 - fa3d56e6c65 2026-09-28 20/21 ddl: convert persisted region split policy bounds to column types (#71515)
 - 9453792437d 2026-10-26 14/15 ddl: improve readability of partition reorganization (#72213)
 - d2d8d42b916 2026-11-23 11/12 ddl: set PD GC barrier and delete gc_delete_range inside txn during RECOVER (#73526)
@@ -97,7 +96,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 0b84b155df1 2026-07-24 2/3 objstore: add concurrent Azure block upload (#69887)
 - 4fc95de7828 2026-07-24 12/18 dumpformat: extract CSV framing from dumpling (#69187)
 - 63cd22c529a 2026-11-02 4/6 planner: prune statement summary history for prepared time parameters (#71707) (with 8d826c0273a's extractor half: `timeutil.IsUniqueLocalTime` on the conservative time range)
-- fc5b8af42e4 2026-08-12 20/31 domain: warn when multiple TiDB instances advertise the same status endpoint (#69899)
 - c3321d346d1 2026-08-11 25/40 ttl: introduce starter ttl external worker (#69672)
 - c6054025ed4 2026-09-01 43/70 ddl: add auto split hot region for add index (#69425)
 - d1f1bd2b2a1 2026-10-27 17/31 ddl: refactor partition metadata helpers with explicit ownership (#72422)
@@ -105,6 +103,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 
 ## Held
 
-Ported or not applicable, though the audit still flags them (keep them out of the candidates on a rerun): aabfb399a8c b1daa76b65a d0665b07134 ac53e23b5a2 44538075bdf c50aae2b1b2 807e18edaff 7fa5afdeb84 bbd051d8a6b f31b27fd750 2f29996dd99 93f713cf551 193e3a5a1fc da76b94491e 3f3660863c5 0386d784bc8 07b758bf938 143374f759f 1d19049f6e3 22fd1ac756e 3bd6b6d4d63 4c0e2c06244 56ee5bb2684 592082dee72 655769534b4 70970592ab0 7981253e7c3 87d45a1d703 8cde78af3c5 8d5a3a1908f a40e9d6e76f adee1920e10 ed2376acc6e 92fc143fe36 8bab3c26d76 ab4e1dcf964 59f6e85cd01 5ccce269d2b 57b5f226809 130cbb64478 66be7a615be 8c9b48508c8 b0f09ba1ea4 d3928d5c659 d880d7fabe5 032f17c27bc 1de639d2b41 c96e91d48a8 ae5be6915c7 095cb8b517b. fa2f007e452 128073829d4 5b1bb528c61 f964de317be 714f6ac2deb 75aa4a15261 727915525b9 6cc48a0c639
+Ported or not applicable, though the audit still flags them (keep them out of the candidates on a rerun): fc5b8af42e4 aabfb399a8c b1daa76b65a d0665b07134 ac53e23b5a2 44538075bdf c50aae2b1b2 807e18edaff 7fa5afdeb84 bbd051d8a6b f31b27fd750 2f29996dd99 93f713cf551 193e3a5a1fc da76b94491e 3f3660863c5 0386d784bc8 07b758bf938 143374f759f 1d19049f6e3 22fd1ac756e 3bd6b6d4d63 4c0e2c06244 56ee5bb2684 592082dee72 655769534b4 70970592ab0 7981253e7c3 87d45a1d703 8cde78af3c5 8d5a3a1908f a40e9d6e76f adee1920e10 ed2376acc6e 92fc143fe36 8bab3c26d76 ab4e1dcf964 59f6e85cd01 5ccce269d2b 57b5f226809 130cbb64478 66be7a615be 8c9b48508c8 b0f09ba1ea4 d3928d5c659 d880d7fabe5 032f17c27bc 1de639d2b41 c96e91d48a8 ae5be6915c7 095cb8b517b. fa2f007e452 128073829d4 5b1bb528c61 f964de317be 714f6ac2deb 75aa4a15261 727915525b9 6cc48a0c639
 
 Not this port's: `index_merge`'s SHOW CREATE VIEW, where Go master restores `USE_INDEX_MERGE(`t1` )`. The hparser branch's own Go (`pkg/parser/ast/misc.go`, `TableOptimizerHint.Restore`) writes the table-to-index space only before an index list, and the Rust parser follows that Go (see `STALE_RECORDINGS`).

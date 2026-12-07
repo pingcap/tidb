@@ -782,6 +782,43 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
     )))
 }
 
+/// Go `checkPartialIndexOnTxnMerge` (455bee4611b): TIMESTAMP comparisons can
+/// disagree between backfill and DML sessions in different time zones; NULL
+/// predicates are independent of time zones.
+fn check_partial_index_on_txn_merge(
+    info: &tidb_model::TableInfo,
+    indexes: &[GoShared<tidb_model::IndexInfo>],
+) -> Result<(), DdlPlanError> {
+    for index in indexes {
+        let index = index.read();
+        if !index.has_condition() {
+            continue;
+        }
+        for column in index.affect_column.iter_deref() {
+            let offset = column.read().offset;
+            let is_timestamp = info
+                .columns
+                .iter_deref()
+                .nth(usize::try_from(offset).unwrap_or(usize::MAX))
+                .is_some_and(|column| column.read().field_type.code() == tidb_datatype::FieldTypeCode::Timestamp);
+            if !is_timestamp {
+                continue;
+            }
+            let condition = index.condition_expr().map_err(|error| DdlPlanError::Encode(error.message))?;
+            if !matches!(
+                condition,
+                tidb_ast::Expr::Is { target: tidb_ast::IsTarget::Null | tidb_ast::IsTarget::Unknown, .. }
+            ) {
+                return Err(coded_refusal(
+                    &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX,
+                    "Unsupported add partial index: TIMESTAMP comparisons with transactional backfill are not supported",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn unsupported_partial_index() -> DdlPlanError {
     coded_refusal(
         &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX,
@@ -1412,13 +1449,16 @@ pub(super) fn plan_persisted_add_index_job_step(
                 Ok(reorg_type) => reorg_type,
                 Err(error) => return Err(cancel_ddl_job(active, error)),
             };
-            for index in &indexes {
-                if matches!(
-                    reorg_type,
-                    tidb_model::ReorgType::TXN | tidb_model::ReorgType::TXN_MERGE
-                ) && index.read().has_condition()
-                {
-                    return Err(cancel_ddl_job(active, unsupported_partial_index()));
+            // Go 455bee4611b: standalone TiDB backfills a partial index
+            // transactionally and merges its temporary index.
+            let standalone_txn_merge = tidb_kv::standalone_tidb()
+                && active.job.type_ == ActionType::ACTION_ADD_INDEX
+                && reorg_type == tidb_model::ReorgType::TXN_MERGE;
+            if reorg_type != tidb_model::ReorgType::INGEST && !standalone_txn_merge {
+                for index in &indexes {
+                    if index.read().has_condition() {
+                        return Err(cancel_ddl_job(active, unsupported_partial_index()));
+                    }
                 }
             }
             if let Err(error) = crate::index_presplit::pre_split_index_regions(
@@ -1437,6 +1477,11 @@ pub(super) fn plan_persisted_add_index_job_step(
                     return Err(cancel_ddl_job(active, error));
                 }
                 return Err(error);
+            }
+            if reorg_type == tidb_model::ReorgType::TXN_MERGE {
+                if let Err(error) = check_partial_index_on_txn_merge(&info, &indexes) {
+                    return Err(cancel_ddl_job(active, error));
+                }
             }
             for index in &indexes {
                 let mut index = index.write();

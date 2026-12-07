@@ -4849,14 +4849,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                     combined = Some(match combined {
                         None => batch,
                         Some(mut combined) => {
-                            // Every index walks the same rows. A partition
-                            // reorganization counts each index's entries, as
-                            // Go builds its indexes one element at a time.
-                            combined.added = if reorg.partition_phase.is_some() {
-                                combined.added + batch.added
-                            } else {
-                                combined.added.max(batch.added)
-                            };
+                            // Every index walks the same rows.
                             combined.locks.extend(batch.locks);
                             combined
                         }
@@ -4865,6 +4858,15 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                 let mut batch = combined.unwrap_or_default();
                 batch.locks.sort();
                 batch.locks.dedup();
+                // Go 455bee4611b: the job's progress counts the rows scanned
+                // (`scanCount / len(indexes)`), so a partial index whose
+                // predicate excludes rows still reports them; a partition
+                // reorganization builds one element at a time.
+                batch.added = if reorg.partition_phase.is_some() {
+                    batch.scanned * reorg.index_ids.len() as u64
+                } else {
+                    batch.scanned
+                };
                 Ok(AddIndexReorgAnswer::Batch(batch))
             }
             AddIndexReorgWork::CleanUpGlobalIndex {

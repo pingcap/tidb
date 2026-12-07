@@ -399,6 +399,13 @@ impl KvTableBackfill for TableCommon {
         let mut idx_record_num = 0usize;
         for (row_key, handle, row) in &rows {
             batch.scanned += 1;
+            // Go `fetchRowColVals`: a row outside the partial index's
+            // predicate keeps one skipped record, so it is never unique-checked
+            // nor written but still counts toward the scan.
+            if !self.index_condition_holds(&index, row, &zone)? {
+                idx_record_num += 1;
+                continue;
+            }
             if let Some(error) = mock_get_index_record_err(&index, handle) {
                 return Err(error);
             }
