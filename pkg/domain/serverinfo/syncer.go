@@ -601,15 +601,16 @@ func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string) *S
 	cfg := config.GetGlobalConfig()
 	info := &ServerInfo{
 		StaticInfo: StaticInfo{
-			ID:              id,
-			IP:              cfg.AdvertiseAddress,
-			Port:            cfg.Port,
-			StatusPort:      cfg.Status.StatusPort,
-			Lease:           cfg.Lease,
-			StartTimestamp:  time.Now().Unix(),
-			Keyspace:        config.GetGlobalKeyspaceName(),
-			AssumedKeyspace: assumedKS,
-			ServerIDGetter:  serverIDGetter,
+			ID:                   id,
+			IP:                   cfg.AdvertiseAddress,
+			Port:                 cfg.Port,
+			StatusPort:           cfg.Status.StatusPort,
+			Lease:                cfg.Lease,
+			StartTimestamp:       time.Now().Unix(),
+			Keyspace:             config.GetGlobalKeyspaceName(),
+			AssumedKeyspace:      assumedKS,
+			ServerIDGetter:       serverIDGetter,
+			StorageClassInterval: true,
 		},
 		DynamicInfo: DynamicInfo{
 			Labels: maps.Clone(cfg.Labels),
