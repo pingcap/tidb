@@ -110,6 +110,7 @@ impl JobSubmitter {
         sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
         timeout: Duration,
         ddl_job_done_ch_map: Arc<DdlJobDoneChMap>,
+        server_state: Arc<dyn tidb_ddl_serverstate::Syncer>,
     ) -> Self
     where
         S: StoreClient + Send + Sync + 'static,
@@ -124,6 +125,7 @@ impl JobSubmitter {
                     sess_pool.as_ref(),
                     timeout,
                     &ddl_job_done_ch_map,
+                    server_state.as_ref(),
                 )
             })
             .expect("the DDL job submitter thread starts");
@@ -208,6 +210,7 @@ fn submit_loop<S: StoreClient>(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     timeout: Duration,
     ddl_job_done_ch_map: &DdlJobDoneChMap,
+    server_state: &dyn tidb_ddl_serverstate::Syncer,
 ) {
     let mut ch = LimitJobCh(receiver);
     while let Ok(job_w) = ch.0.recv() {
@@ -221,7 +224,7 @@ fn submit_loop<S: StoreClient>(
                 Err(_) => break,
             }
         }
-        add_batch_ddl_jobs(job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map);
+        add_batch_ddl_jobs(job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
     }
 }
 
@@ -232,17 +235,32 @@ fn add_batch_ddl_jobs<S: StoreClient>(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     timeout: Duration,
     ddl_job_done_ch_map: &DdlJobDoneChMap,
+    server_state: &dyn tidb_ddl_serverstate::Syncer,
 ) {
     // BDR denies storage class interval recalculation, and a denied job fails
     // its whole batch, so these background jobs are submitted apart from user
     // DDL.
     let (recalc_job_ws, other_job_ws) = split_storage_class_interval_recalc_jobs(job_ws);
     if !recalc_job_ws.is_empty() && !other_job_ws.is_empty() {
-        add_batch_ddl_jobs(other_job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map);
-        add_batch_ddl_jobs(recalc_job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map);
+        add_batch_ddl_jobs(other_job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
+        add_batch_ddl_jobs(recalc_job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
         return;
     }
-    job_ws = if recalc_job_ws.is_empty() { other_job_ws } else { recalc_job_ws };
+    if !recalc_job_ws.is_empty() {
+        // Go `SubmitBatch` admits every job the submitter writes. Rust's DDL
+        // builders admit theirs before delivering them; the recalculator's
+        // jobs, built on the owner, are admitted here.
+        let mut job_ws = recalc_job_ws;
+        if let Err(error) = admit_recalc_jobs(opener, timeout, server_state, &mut job_ws) {
+            for job_w in &job_ws {
+                job_w.notify_result(&Err(error.clone()));
+            }
+            return;
+        }
+        insert_ddl_jobs(job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map);
+        return;
+    }
+    job_ws = other_job_ws;
     let fast_create = tidb_vardef::ENABLE_FAST_CREATE_TABLE.load(std::sync::atomic::Ordering::SeqCst);
     if fast_create {
         match merge_create_table_jobs(job_ws) {
@@ -256,6 +274,17 @@ fn add_batch_ddl_jobs<S: StoreClient>(
             }
         }
     }
+    insert_ddl_jobs(job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map);
+}
+
+/// Go `addBatchDDLJobs2Table`'s write of an admitted batch.
+fn insert_ddl_jobs<S: StoreClient>(
+    mut job_ws: Vec<JobWrapper>,
+    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    timeout: Duration,
+    ddl_job_done_ch_map: &DdlJobDoneChMap,
+) {
     let mut specs: Vec<JobSpec> = job_ws
         .iter_mut()
         .map(|job_w| job_w.spec.clone())
@@ -271,6 +300,39 @@ fn add_batch_ddl_jobs<S: StoreClient>(
         job_w.spec = spec;
         job_w.notify_result(&result);
     }
+}
+
+/// Go `SubmitBatch`'s per-job admission (`prepare_submit_batch`) for the
+/// storage class interval recalculation jobs, over a snapshot of the current
+/// metadata: a BDR primary denies them with ErrBDRRestrictedDDL.
+fn admit_recalc_jobs<S: StoreClient>(
+    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    timeout: Duration,
+    server_state: &dyn tidb_ddl_serverstate::Syncer,
+    job_ws: &mut [JobWrapper],
+) -> Result<(), ClusterDdlError> {
+    use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
+    use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
+    let preparation =
+        SessionTransaction::begin(Arc::clone(opener), timeout, crate::real_tikv_ddl::ddl_transaction_options())?;
+    let admitted = (|| {
+        let mut snapshot = SnapshotMetaSnapshot::new(
+            preparation.snapshot().map_err(|error| ClusterDdlError::NotCommitted(error.to_string()))?,
+        );
+        let mut specs: Vec<JobSpec> = job_ws.iter().map(|job_w| job_w.spec.clone()).collect();
+        tidb_ddl_jobsubmit::prepare_submit_batch(
+            &mut snapshot,
+            &mut specs,
+            preparation.start_ts(),
+            server_state.is_upgrading_state(),
+        )?;
+        for (job_w, spec) in job_ws.iter_mut().zip(specs) {
+            job_w.spec = spec;
+        }
+        Ok(())
+    })();
+    let _ = preparation.rollback();
+    admitted
 }
 
 /// Go `splitStorageClassIntervalRecalcJobs`.

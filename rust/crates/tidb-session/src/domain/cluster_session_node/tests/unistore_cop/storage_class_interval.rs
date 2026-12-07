@@ -759,6 +759,14 @@ fn test_storage_class_interval_recalc_denied_by_bdr_does_not_fail_other_ddl() {
     tk2.must_exec("CREATE TABLE test.t2 (id INT)");
     assert!(batched.load(Ordering::SeqCst));
     assert_eq!(tier(&mut tk, "t", "p202311"), "STANDARD");
+    // The batch was admitted once CREATE TABLE returned, so a recalculation
+    // job that passed the BDR admission would already be listed (the tier
+    // read above can precede the job running).
+    let jobs = tk.must_query("ADMIN SHOW DDL JOBS").rows().to_vec();
+    assert!(
+        !jobs.iter().any(|row| row.iter().any(|cell| cell == "recalculate storage class interval")),
+        "{jobs:?}"
+    );
 }
 
 /// Go `TestStorageClassIntervalRecalcSkipsTablesNotInNormalMode`, the job

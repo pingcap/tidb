@@ -1846,6 +1846,7 @@ where
             Arc::clone(&scheduler.session_pool),
             scheduler.timeout,
             Arc::clone(&scheduler.ddl_job_done_ch_map),
+            Arc::clone(&scheduler.server_state),
         );
         let _ = scheduler.submitter.set(submitter.clone());
         let owner: Arc<dyn tidb_owner::Manager> = match (global_owner.as_ref(), notifier.as_ref()) {
