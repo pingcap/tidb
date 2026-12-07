@@ -165,6 +165,6 @@ impl RequestInfo {
 
     /// Go `getURL`.
     pub(super) fn get_url(&self, addr: &str) -> String {
-        format!("{addr}{}", self.uri)
+        format!("{}{}", addr.trim_end_matches('/'), self.uri)
     }
 }

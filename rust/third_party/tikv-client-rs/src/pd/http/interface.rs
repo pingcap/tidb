@@ -31,6 +31,7 @@ fn sorted<V>(map: &HashMap<String, V>) -> BTreeMap<&String, &V> {
 #[derive(Default)]
 struct CreateAffinityGroupsOptions {
     skip_exist_check: bool,
+    inherit_policy_from: HashMap<String, String>,
 }
 
 /// Go `CreateAffinityGroupsOption`: customizes `create_affinity_groups` behavior.
@@ -41,6 +42,35 @@ pub fn with_skip_exist_check() -> CreateAffinityGroupsOption {
     CreateAffinityGroupsOption(Box::new(|opts: &mut CreateAffinityGroupsOptions| {
         opts.skip_exist_check = true
     }))
+}
+
+/// Go `WithInheritPolicyFrom`: maps the ID of a group to create to the ID of
+/// the group whose balance policy it takes, such as the group that a TRUNCATE
+/// replaces. PD ignores a source group that does not exist and a group that
+/// already exists.
+pub fn with_inherit_policy_from(sources: HashMap<String, String>) -> CreateAffinityGroupsOption {
+    CreateAffinityGroupsOption(Box::new(move |opts: &mut CreateAffinityGroupsOptions| {
+        opts.inherit_policy_from = sources.clone()
+    }))
+}
+
+/// Go `validateAffinityGroupID`: 1 to 64 ASCII letters, digits, underscores
+/// or hyphens (`^[-A-Za-z0-9_]{1,64}$`).
+fn validate_affinity_group_id(group_id: &str) -> Result<()> {
+    if group_id.is_empty() {
+        return Err(Error::StringError("group ID must not be empty".to_owned()));
+    }
+    let valid = group_id.len() <= 64
+        && group_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+    if !valid {
+        return Err(Error::StringError(format!(
+            "invalid group ID {}: expected 1 to 64 ASCII letters, digits, underscores, or hyphens",
+            super::codec::go_quote(group_id.as_bytes())
+        )));
+    }
+    Ok(())
 }
 
 impl Client {
@@ -1196,6 +1226,10 @@ impl Client {
         keyspace_name: &str,
         keyspace_gc_management_type: &KeyspaceGCManagementTypeConfig,
     ) -> Result<()> {
+        // PD client b76d9768bf02: an empty mode is rejected before sending.
+        if keyspace_gc_management_type.config.gc_management_type.is_empty() {
+            return Err(Error::StringError("gc_management_type must not be empty".to_owned()));
+        }
         self.patch_keyspace_config(
             UPDATE_KEYSPACE_GC_MANAGEMENT_TYPE_NAME,
             keyspace_name,
@@ -1262,6 +1296,11 @@ impl Client {
                     group_id.clone(),
                     CreateAffinityGroupInput {
                         ranges: ranges.clone(),
+                        inherit_policy_from: options
+                            .inherit_policy_from
+                            .get(group_id)
+                            .cloned()
+                            .unwrap_or_default(),
                     },
                 )
             })
@@ -1290,10 +1329,11 @@ impl Client {
 
     /// Go `GetAffinityGroup`: an affinity group by group ID.
     pub async fn get_affinity_group(&self, group_id: &str) -> Result<AffinityGroupState> {
+        validate_affinity_group_id(group_id)?;
         self.request_resp(
             new_request_info()
                 .with_name("GetAffinityGroup")
-                .with_uri(affinity_group_by_id(group_id))
+                .with_uri(affinity_group_by_id_path(group_id))
                 .with_method(Method::GET),
             &[],
         )
@@ -1327,6 +1367,29 @@ impl Client {
         Ok(resp.affinity_groups)
     }
 
+    /// Go `GetAffinityGroupsByPrefix`: the affinity groups whose IDs start
+    /// with `prefix`. A PD that does not support the filter returns all
+    /// groups, so callers that depend on the filter should check the IDs
+    /// again.
+    pub async fn get_affinity_groups_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<HashMap<String, AffinityGroupState>> {
+        let resp: AffinityGroupsResponse = self
+            .request_resp(
+                new_request_info()
+                    .with_name("GetAffinityGroupsByPrefix")
+                    .with_uri(format!(
+                        "{AFFINITY_GROUPS}?prefix={}",
+                        super::codec::query_escape(prefix.as_bytes())
+                    ))
+                    .with_method(Method::GET),
+                &[],
+            )
+            .await?;
+        Ok(resp.affinity_groups)
+    }
+
     /// Go `GetAllAffinityGroups`: all affinity groups.
     pub async fn get_all_affinity_groups(&self) -> Result<HashMap<String, AffinityGroupState>> {
         let resp: AffinityGroupsResponse = self
@@ -1349,6 +1412,7 @@ impl Client {
         leader_store_id: u64,
         voter_store_ids: &[u64],
     ) -> Result<AffinityGroupState> {
+        validate_affinity_group_id(group_id)?;
         let req = UpdateAffinityGroupPeersRequest {
             leader_store_id,
             voter_store_ids: voter_store_ids.to_vec(),
@@ -1357,7 +1421,7 @@ impl Client {
         self.request_resp(
             new_request_info()
                 .with_name("UpdateAffinityGroupPeers")
-                .with_uri(affinity_group_by_id(group_id))
+                .with_uri(affinity_group_by_id_path(group_id))
                 .with_method(Method::PUT)
                 .with_body(req_json),
             &[],
@@ -1365,9 +1429,58 @@ impl Client {
         .await
     }
 
+    /// Go `UpdateAffinityGroupPolicy`: updates the balance policy of an
+    /// affinity group.
+    pub async fn update_affinity_group_policy(
+        &self,
+        group_id: &str,
+        balance_policy: &str,
+    ) -> Result<AffinityGroupState> {
+        validate_affinity_group_id(group_id)?;
+        let req = UpdateAffinityGroupPolicyRequest {
+            balance_policy: balance_policy.to_owned(),
+        };
+        let req_json = marshal(&req)?;
+        self.request_resp(
+            new_request_info()
+                .with_name("UpdateAffinityGroupPolicy")
+                .with_uri(affinity_group_policy_by_id_path(group_id))
+                .with_method(Method::PATCH)
+                .with_body(req_json),
+            &[],
+        )
+        .await
+    }
+
+    /// Go `UpdateAffinityGroupPolicies`: updates the balance policy of
+    /// several affinity groups.
+    pub async fn update_affinity_group_policies(
+        &self,
+        group_ids: &[String],
+        balance_policy: &str,
+    ) -> Result<HashMap<String, AffinityGroupState>> {
+        let req = UpdateAffinityGroupPoliciesRequest {
+            ids: group_ids.to_vec(),
+            balance_policy: balance_policy.to_owned(),
+        };
+        let req_json = marshal(&req)?;
+        let resp: AffinityGroupsResponse = self
+            .request_resp(
+                new_request_info()
+                    .with_name("UpdateAffinityGroupPolicies")
+                    .with_uri(AFFINITY_GROUP_POLICIES)
+                    .with_method(Method::PATCH)
+                    .with_body(req_json),
+                &[],
+            )
+            .await?;
+        Ok(resp.affinity_groups)
+    }
+
     /// Go `DeleteAffinityGroup`: deletes an affinity group by group ID.
     pub async fn delete_affinity_group(&self, group_id: &str, force: bool) -> Result<()> {
-        let mut uri = affinity_group_by_id(group_id);
+        validate_affinity_group_id(group_id)?;
+        let mut uri = affinity_group_by_id_path(group_id);
         if force {
             uri = format!("{uri}?force=true");
         }

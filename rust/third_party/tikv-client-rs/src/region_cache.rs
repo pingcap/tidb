@@ -3477,7 +3477,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     /// Returns whether a cached region captured an older failure epoch for a
     /// peer store. Missing snapshots retain compatibility with callers that
     /// supplied an uncached region directly.
-    pub(crate) async fn store_epoch_is_stale(
+    pub(crate) fn store_epoch_is_stale(
         &self,
         ver_id: &RegionVerId,
         store_id: StoreId,
@@ -6961,7 +6961,6 @@ mod test {
         assert!(
             cache
                 .store_epoch_is_stale(&region.ver_id(), leader.store_id)
-                .await
         );
         assert!(cache.read_regions()
             .ver_id_to_region
@@ -7382,13 +7381,13 @@ mod test {
         region.leader = Some(peer);
         assert!(cache.add_region(region.clone()).await);
 
-        assert!(!cache.store_epoch_is_stale(&region.ver_id(), 1).await);
+        assert!(!cache.store_epoch_is_stale(&region.ver_id(), 1));
         assert!(
             cache
                 .invalidate_store_epoch_for_region(&region.ver_id(), 1)
                 .await
         );
-        assert!(cache.store_epoch_is_stale(&region.ver_id(), 1).await);
+        assert!(cache.store_epoch_is_stale(&region.ver_id(), 1));
         assert!(
             !cache
                 .invalidate_store_epoch_for_region(&region.ver_id(), 1)
@@ -8355,7 +8354,7 @@ mod test {
                 .await
         );
         let second = cache.get_region_by_id(2).await.unwrap();
-        assert!(cache.store_epoch_is_stale(&second.ver_id(), 1).await);
+        assert!(cache.store_epoch_is_stale(&second.ver_id(), 1));
     }
 
     #[tokio::test]
@@ -8393,7 +8392,7 @@ mod test {
                 .invalidate_store_epoch_for_region(&cached.ver_id(), 1)
                 .await
         );
-        assert!(!cache.store_epoch_is_stale(&cached.ver_id(), 2).await);
+        assert!(!cache.store_epoch_is_stale(&cached.ver_id(), 2));
     }
 
     #[tokio::test]

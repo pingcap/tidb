@@ -1193,32 +1193,22 @@ where
             u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         );
     }
-    let address = std::sync::Arc::new(Mutex::new(None::<String>));
     // client-go runs the ctx's interceptors around every RPC the sender
     // issues (`interceptor.GetRPCInterceptorFromCtx`).
-    let mut interceptors = caller_interceptor.unwrap_or_default();
-    let recorded = std::sync::Arc::clone(&address);
-    interceptors.link(crate::interceptor::new_rpc_interceptor(
-        "send-req-ctx-address",
-        move |target, _request, next| {
-            *recorded
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target.to_owned());
-            Box::pin(next())
-                as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
-        },
-    ));
-    let plan = crate::request::PlanBuilder::new(pd_client, keyspace, request)
-        .rpc_interceptor(interceptors)
+    let mut builder = crate::request::PlanBuilder::new(pd_client, keyspace, request)
         .request_timeout(timeout)
-        .region_request_runtime_stats(stats)
+        .region_request_runtime_stats(stats);
+    if let Some(interceptors) = caller_interceptor {
+        builder = builder.rpc_interceptor(interceptors);
+    }
+    let plan = builder
         .retry_region_request(crate::request::plan::SenderBackoffer::new(
             backoffer,
             cancellation,
         ))
         .plan();
     // This sender owns the plan and backoffer for the lifetime of the call.
-    let mut responses = Box::pin(plan.execute_once()).await?;
+    let (mut responses, address) = Box::pin(plan.execute_once_with_target()).await?;
     let response = match (responses.pop(), responses.is_empty()) {
         (Some(response), true) => response?,
         _ => {
@@ -1227,10 +1217,6 @@ where
             ))
         }
     };
-    let address = address
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
     Ok((response, address))
 }
 
@@ -1672,5 +1658,101 @@ mod send_req_tests {
         assert_eq!(installed.len(), 1);
         assert_eq!(installed[0].region.start_key, b"t2896");
         assert_eq!(installed[0].region.end_key, b"tBC");
+    }
+
+    #[tokio::test]
+    async fn send_req_ctx_records_target_across_interceptor_modes() {
+        let (pd, _) = client(move |_| coprocessor::Response::default());
+        let bo = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000),
+        ));
+        let (_, target) = super::send_req_ctx(
+            pd,
+            Keyspace::Disable,
+            request_to_region1(0),
+            bo,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(target.is_some(), "expected target without interceptor");
+
+        let invoked = Arc::new(AtomicUsize::new(0));
+        let invoked_c = Arc::clone(&invoked);
+        let passthrough = crate::interceptor::new_rpc_interceptor_with_passthrough(
+            "noop-passthrough",
+            || true,
+            move |_target, _req, next| {
+                invoked_c.fetch_add(1, AtomicOrdering::SeqCst);
+                Box::pin(next())
+            },
+        );
+        let mut chain = crate::interceptor::RpcInterceptorChain::new();
+        chain.link(passthrough);
+        let (pd, _) = client(move |_| coprocessor::Response::default());
+        let backoffer =
+            crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000)
+                .with_rpc_interceptor(chain);
+        let (_, target) = super::send_req_ctx(
+            pd,
+            Keyspace::Disable,
+            request_to_region1(0),
+            Arc::new(tokio::sync::Mutex::new(backoffer)),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(target.is_some(), "expected target with passthrough interceptor");
+        assert_eq!(invoked.load(AtomicOrdering::SeqCst), 0);
+
+        let (pd, _) = client(move |_| coprocessor::Response::default());
+        let invoked_c = Arc::clone(&invoked);
+        let mut chain = crate::interceptor::RpcInterceptorChain::new();
+        chain.link(crate::interceptor::new_rpc_interceptor(
+            "active-forward",
+            move |_target, _req, next| {
+                invoked_c.fetch_add(1, AtomicOrdering::SeqCst);
+                Box::pin(next())
+            },
+        ));
+        let backoffer =
+            crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000)
+                .with_rpc_interceptor(chain);
+        let (_, target) = super::send_req_ctx(
+            pd,
+            Keyspace::Disable,
+            request_to_region1(0),
+            Arc::new(tokio::sync::Mutex::new(backoffer)),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(target.is_some(), "expected target with forwarding interceptor");
+        assert_eq!(invoked.load(AtomicOrdering::SeqCst), 1);
+
+        let (pd, sent) = client(move |_| coprocessor::Response::default());
+        let mut chain = crate::interceptor::RpcInterceptorChain::new();
+        chain.link(crate::interceptor::new_rpc_interceptor(
+            "active-short-circuit",
+            move |_target, _req, _next| {
+                Box::pin(async {
+                    Ok(Box::new(coprocessor::Response::default()) as Box<dyn Any>)
+                })
+            },
+        ));
+        let backoffer =
+            crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000)
+                .with_rpc_interceptor(chain);
+        let (_, target) = super::send_req_ctx(
+            pd,
+            Keyspace::Disable,
+            request_to_region1(0),
+            Arc::new(tokio::sync::Mutex::new(backoffer)),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(target, None, "short-circuiting interceptor did not reach transport");
+        assert_eq!(sent.load(AtomicOrdering::SeqCst), 0);
     }
 }

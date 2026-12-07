@@ -1255,6 +1255,10 @@ pub struct AffinityGroupKeyRange {
 pub struct CreateAffinityGroupInput {
     #[serde(rename = "ranges")]
     pub ranges: Vec<AffinityGroupKeyRange>,
+    /// Go `InheritPolicyFrom`: a group whose balance policy the new group
+    /// takes.
+    #[serde(rename = "inherit_policy_from", skip_serializing_if = "String::is_empty")]
+    pub inherit_policy_from: String,
 }
 
 /// Go `CreateAffinityGroupsRequest`: the body for the POST request to create
@@ -1278,6 +1282,8 @@ pub struct AffinityGroup {
     pub leader_store_id: u64,
     #[serde(rename = "voter_store_ids", skip_serializing_if = "Vec::is_empty")]
     pub voter_store_ids: Vec<u64>,
+    #[serde(rename = "balance_policy", skip_serializing_if = "String::is_empty")]
+    pub balance_policy: String,
 }
 
 /// Go `AffinityGroupState`: the runtime state of an affinity group. Go embeds
@@ -1361,6 +1367,26 @@ pub struct BatchModifyAffinityGroupsRequest {
     pub add: Vec<GroupRangesModification>,
     #[serde(rename = "remove", skip_serializing_if = "Vec::is_empty")]
     pub remove: Vec<GroupRangesModification>,
+}
+
+/// Go `UpdateAffinityGroupPolicyRequest`: the body for updating an affinity
+/// group's balance policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateAffinityGroupPolicyRequest {
+    #[serde(rename = "balance_policy")]
+    pub balance_policy: String,
+}
+
+/// Go `UpdateAffinityGroupPoliciesRequest`: the body for updating the balance
+/// policy of several affinity groups.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateAffinityGroupPoliciesRequest {
+    #[serde(rename = "ids")]
+    pub ids: Vec<String>,
+    #[serde(rename = "balance_policy")]
+    pub balance_policy: String,
 }
 
 /// Go `UpdateAffinityGroupPeersRequest`: the body for updating peer

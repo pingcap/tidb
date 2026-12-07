@@ -79,6 +79,8 @@ pub const GET_KEYSPACE_META_BY_ID: &str = "/pd/api/v2/keyspaces/id/%d";
 // Affinity
 pub const AFFINITY_GROUPS: &str = "/pd/api/v2/affinity-groups";
 pub const AFFINITY_GROUP_BY_ID: &str = "/pd/api/v2/affinity-groups/%s";
+pub const AFFINITY_GROUP_POLICY: &str = "/pd/api/v2/affinity-groups/%s/policy";
+pub const AFFINITY_GROUP_POLICIES: &str = "/pd/api/v2/affinity-groups/policies";
 
 /// Go `RegionByID`: the path of PD HTTP API to get region by ID.
 pub fn region_by_id(region_id: u64) -> String {
@@ -258,8 +260,15 @@ pub fn get_delete_safe_point_uri(service_id: &str) -> String {
 }
 
 /// `fmt.Sprintf(AffinityGroupByID, groupID)`, written inline in Go's client.
-pub(super) fn affinity_group_by_id(group_id: &str) -> String {
-    AFFINITY_GROUP_BY_ID.replacen("%s", group_id, 1)
+/// Go `AffinityGroupByIDPath`: the endpoint for one escaped group ID.
+pub fn affinity_group_by_id_path(group_id: &str) -> String {
+    AFFINITY_GROUP_BY_ID.replacen("%s", &super::codec::path_escape(group_id), 1)
+}
+
+/// Go `AffinityGroupPolicyByIDPath`: the policy endpoint for one escaped
+/// group ID.
+pub fn affinity_group_policy_by_id_path(group_id: &str) -> String {
+    AFFINITY_GROUP_POLICY.replacen("%s", &super::codec::path_escape(group_id), 1)
 }
 
 // Go `path.Join`: join the non-empty elements with '/', then `path.Clean`.

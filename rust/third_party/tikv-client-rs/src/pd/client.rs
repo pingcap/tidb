@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::prelude::*;
 use futures::stream::BoxStream;
-use tokio::sync::{watch, Mutex, RwLock};
+use tokio::sync::{watch, Mutex};
 
 use crate::compat::stream_fn;
 use crate::kv::{ReplicaReadConfig, ReplicaReadType};
@@ -679,13 +679,14 @@ pub trait PdClient: Send + Sync + 'static {
 
 struct CachedKvClient<C> {
     client: C,
+    shared: Arc<dyn KvClient + Send + Sync>,
     version: u64,
 }
 
 struct StoreHealthFeedbackRequester<KvC: KvConnect + Clone + Send + Sync + 'static> {
     kv_connect: KvC,
-    kv_client_cache: Arc<RwLock<HashMap<String, CachedKvClient<KvC::KvClient>>>>,
-    kv_client_versions: Arc<RwLock<HashMap<String, u64>>>,
+    kv_client_cache: Arc<std::sync::RwLock<HashMap<String, CachedKvClient<KvC::KvClient>>>>,
+    kv_client_versions: Arc<std::sync::RwLock<HashMap<String, u64>>>,
     kv_client_lifecycle: Arc<Mutex<()>>,
     kv_client_closed: Arc<AtomicBool>,
     event_listener: Arc<dyn crate::store::ClientEventListener>,
@@ -693,12 +694,12 @@ struct StoreHealthFeedbackRequester<KvC: KvConnect + Clone + Send + Sync + 'stat
 
 /// client-go `RPCClient.recycleIdleConnArray` for one address: removes the
 /// cached pool when its batch loop retired it as idle, and closes it.
-async fn recycle_idle_kv_client<C: KvClient>(
-    cache: &RwLock<HashMap<String, CachedKvClient<C>>>,
+fn recycle_idle_kv_client<C: KvClient>(
+    cache: &std::sync::RwLock<HashMap<String, CachedKvClient<C>>>,
     address: &str,
 ) {
     let retired = {
-        let mut cache = cache.write().await;
+        let mut cache = cache.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         match cache.get(address) {
             Some(cached) if cached.client.is_idle() => cache.remove(address),
             _ => None,
@@ -714,7 +715,12 @@ impl<KvC: KvConnect + Clone + Send + Sync + 'static> StoreHealthFeedbackRequeste
         if self.kv_client_closed.load(Ordering::Acquire) {
             return Err(crate::Error::StringError("rpc client is closed".to_owned()));
         }
-        if let Some(cached) = self.kv_client_cache.read().await.get(address) {
+        if let Some(cached) = self
+            .kv_client_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(address)
+        {
             if !cached.client.is_idle() {
                 return Ok(cached.client.clone());
             }
@@ -723,35 +729,48 @@ impl<KvC: KvConnect + Clone + Send + Sync + 'static> StoreHealthFeedbackRequeste
         if self.kv_client_closed.load(Ordering::Acquire) {
             return Err(crate::Error::StringError("rpc client is closed".to_owned()));
         }
-        if let Some(cached) = self.kv_client_cache.read().await.get(address) {
+        if let Some(cached) = self
+            .kv_client_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(address)
+        {
             if !cached.client.is_idle() {
                 return Ok(cached.client.clone());
             }
         }
         // client-go `recycleIdleConnArray`: an idle pool is closed by its
         // version (`CloseAddrVer`) and the request gets a new one.
-        recycle_idle_kv_client(&self.kv_client_cache, address).await;
+        recycle_idle_kv_client(&self.kv_client_cache, address);
         let client = self.kv_connect.connect(address).await?;
         let version = {
-            let mut versions = self.kv_client_versions.write().await;
+            let mut versions = self
+                .kv_client_versions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let version = versions.get(address).copied().unwrap_or(0).wrapping_add(1);
             versions.insert(address.to_owned(), version);
             version
         };
         let client = client.with_connection_info(address.to_owned(), version);
-        self.kv_client_cache.write().await.insert(
-            address.to_owned(),
-            CachedKvClient {
-                client: client.clone(),
-                version,
-            },
-        );
+        client.set_event_listener(self.event_listener.clone());
+        let shared: Arc<dyn KvClient + Send + Sync> = Arc::new(client.clone());
+        self.kv_client_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                address.to_owned(),
+                CachedKvClient {
+                    client: client.clone(),
+                    shared,
+                    version,
+                },
+            );
         Ok(client)
     }
 
     async fn request(&self, address: &str) -> Result<()> {
         let client = self.kv_client(address).await?;
-        client.set_event_listener(self.event_listener.clone());
         let response = client
             .dispatch_with_timeout(
                 &kvrpcpb::GetHealthFeedbackRequest::default(),
@@ -780,7 +799,7 @@ pub trait ReplicaRouting: PdClient {
     fn forwarding_enabled(&self) -> bool;
     async fn get_store_by_id(&self, id: StoreId) -> Result<()>;
     fn store_liveness(&self, id: StoreId) -> Option<StoreLiveness>;
-    async fn store_epoch_is_stale(&self, region: &RegionVerId, id: StoreId) -> bool;
+    fn store_epoch_is_stale(&self, region: &RegionVerId, id: StoreId) -> bool;
     fn estimated_store_wait(&self, id: StoreId) -> Option<Duration>;
     async fn select_mixed_replica(
         &self,
@@ -826,19 +845,13 @@ pub trait ReplicaRouting: PdClient {
     ) -> Result<RegionStore>;
     fn record_store_replica_flow(&self, id: StoreId, destination: ReplicaFlowsType);
 
-    async fn route_leader(
+    async fn route_leader_resolved(
         self: Arc<Self>,
         region: RegionWithLeader,
+        leader: metapb::Peer,
+        leader_liveness: Option<StoreLiveness>,
         selector_state: &ReplicaSelectorState,
     ) -> Result<RegionStore> {
-        let leader = region
-            .leader
-            .clone()
-            .ok_or_else(|| crate::Error::LeaderNotFound {
-                region: region.ver_id(),
-            })?;
-        self.get_store_by_id(leader.store_id).await?;
-        let leader_liveness = self.store_liveness(leader.store_id);
         let proxy = if self.forwarding_enabled() {
             self.proxy_for_unavailable_leader(&region, selector_state)
                 .await?
@@ -857,6 +870,23 @@ pub trait ReplicaRouting: PdClient {
         self.map_region_to_route(region, leader, proxy)
             .await
             .map(RegionStore::with_source_leader_read)
+    }
+
+    async fn route_leader(
+        self: Arc<Self>,
+        region: RegionWithLeader,
+        selector_state: &ReplicaSelectorState,
+    ) -> Result<RegionStore> {
+        let leader = region
+            .leader
+            .clone()
+            .ok_or_else(|| crate::Error::LeaderNotFound {
+                region: region.ver_id(),
+            })?;
+        self.get_store_by_id(leader.store_id).await?;
+        let leader_liveness = self.store_liveness(leader.store_id);
+        self.route_leader_resolved(region, leader, leader_liveness, selector_state)
+            .await
     }
 
     async fn route_replica(
@@ -879,21 +909,18 @@ pub trait ReplicaRouting: PdClient {
             None
         };
         let leader_epoch_stale = match region.leader.as_ref() {
-            Some(leader) => {
-                self.store_epoch_is_stale(&region.ver_id(), leader.store_id)
-                    .await
-            }
+            Some(leader) => self.store_epoch_is_stale(&region.ver_id(), leader.store_id),
             None => false,
         };
         if let Some(leader) = region.leader.clone() {
-            if !leader_epoch_stale && selector_state.should_force_leader(leader.id) {
-                self.get_store_by_id(leader.store_id).await?;
-                if self.store_liveness(leader.store_id) == Some(StoreLiveness::Reachable) {
-                    return self
-                        .route_leader(region, &selector_state)
-                        .await
-                        .map(|route| route.with_busy_threshold(busy_threshold_ms));
-                }
+            if !leader_epoch_stale
+                && selector_state.should_force_leader(leader.id)
+                && leader_liveness == Some(StoreLiveness::Reachable)
+            {
+                return self
+                    .route_leader_resolved(region, leader, leader_liveness, &selector_state)
+                    .await
+                    .map(|route| route.with_busy_threshold(busy_threshold_ms));
             }
         }
         if matches!(config.read_type, ReplicaReadType::Leader) && !config.stale_read {
@@ -1045,10 +1072,15 @@ pub trait ReplicaRouting: PdClient {
                     }
                 }
             }
-            return self
-                .route_leader(region, &selector_state)
-                .await
-                .map(|route| route.with_busy_threshold(busy_threshold_ms));
+            return match region.leader.clone() {
+                Some(leader) => self
+                    .route_leader_resolved(region, leader, leader_liveness, &selector_state)
+                    .await
+                    .map(|route| route.with_busy_threshold(busy_threshold_ms)),
+                None => Err(crate::Error::LeaderNotFound {
+                    region: region.ver_id(),
+                }),
+            };
         }
         let read_type = if config.stale_read {
             ReplicaReadType::Mixed
@@ -1133,13 +1165,13 @@ where
         self.enable_forwarding
     }
     async fn get_store_by_id(&self, id: StoreId) -> Result<()> {
-        self.region_cache.get_store_by_id(id).await.map(|_| ())
+        self.region_cache.shared_store_by_id(id).await.map(|_| ())
     }
     fn store_liveness(&self, id: StoreId) -> Option<StoreLiveness> {
         self.region_cache.store_liveness(id)
     }
-    async fn store_epoch_is_stale(&self, region: &RegionVerId, id: StoreId) -> bool {
-        self.region_cache.store_epoch_is_stale(region, id).await
+    fn store_epoch_is_stale(&self, region: &RegionVerId, id: StoreId) -> bool {
+        self.region_cache.store_epoch_is_stale(region, id)
     }
     fn estimated_store_wait(&self, id: StoreId) -> Option<Duration> {
         self.region_cache.estimated_store_wait(id)
@@ -1186,12 +1218,12 @@ pub struct PdRpcClient<
 > {
     pd: Arc<P>,
     kv_connect: KvC,
-    kv_client_cache: Arc<RwLock<HashMap<String, CachedKvClient<KvC::KvClient>>>>,
-    kv_client_versions: Arc<RwLock<HashMap<String, u64>>>,
+    kv_client_cache: Arc<std::sync::RwLock<HashMap<String, CachedKvClient<KvC::KvClient>>>>,
+    kv_client_versions: Arc<std::sync::RwLock<HashMap<String, u64>>>,
     kv_client_lifecycle: Arc<Mutex<()>>,
     kv_client_closed: Arc<AtomicBool>,
     close_complete: tokio::sync::OnceCell<()>,
-    store_token_counts: Arc<std::sync::Mutex<HashMap<StoreId, Arc<AtomicI64>>>>,
+    store_token_counts: Arc<std::sync::RwLock<HashMap<StoreId, Arc<AtomicI64>>>>,
     keyspace_meta: Option<keyspacepb::KeyspaceMeta>,
     enable_forwarding: bool,
     zone_label: String,
@@ -1366,12 +1398,45 @@ where
     }
 
     fn store_token_count(&self, store_id: StoreId) -> Arc<AtomicI64> {
+        if let Some(counter) = self
+            .store_token_counts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&store_id)
+        {
+            return Arc::clone(counter);
+        }
         self.store_token_counts
-            .lock()
-            .unwrap()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(store_id)
             .or_insert_with(|| Arc::new(AtomicI64::new(0)))
             .clone()
+    }
+
+    /// Returns the cached shared trait-object client for `address`.
+    /// Every cached `PdRpcClient` connection attaches the region-cache event
+    /// listener once on dial (mirroring client-go `NewKVStore`).
+    async fn shared_kv_client_with_listener(
+        &self,
+        address: &str,
+    ) -> Result<Arc<dyn KvClient + Send + Sync>> {
+        if self.kv_client_closed.load(Ordering::Acquire) {
+            return Err(crate::Error::StringError("rpc client is closed".to_owned()));
+        }
+        if let Some(cached) = self
+            .kv_client_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(address)
+        {
+            if !cached.client.is_idle() {
+                return Ok(Arc::clone(&cached.shared));
+            }
+        }
+        self.kv_client_with_store_type_entry(address, crate::store::EndpointType::TiKv)
+            .await
+            .map(|(_, shared)| shared)
     }
 
     /// Builds the physical route selected by `internal/locate` state.
@@ -1388,7 +1453,7 @@ where
     ) -> Result<RegionStore> {
         let target_store = self
             .region_cache
-            .get_store_by_id(target_peer.store_id)
+            .shared_store_by_id(target_peer.store_id)
             .await?;
         self.map_region_to_route_with_target_store(region, target_peer, target_store, proxy_peer)
             .await
@@ -1398,20 +1463,21 @@ where
         self: Arc<Self>,
         region: RegionWithLeader,
         target_peer: metapb::Peer,
-        target_store: metapb::Store,
+        target_store: Arc<metapb::Store>,
         proxy_peer: Option<metapb::Peer>,
     ) -> Result<RegionStore> {
         let forwarded = proxy_peer.is_some();
         let physical_store = match proxy_peer {
             Some(proxy_peer) => {
                 self.region_cache
-                    .get_store_by_id(proxy_peer.store_id)
+                    .shared_store_by_id(proxy_peer.store_id)
                     .await?
             }
-            None => target_store.clone(),
+            None => Arc::clone(&target_store),
         };
-        let kv_client = self.kv_client(&physical_store.address).await?;
-        kv_client.set_event_listener(self.region_cache.client_event_listener());
+        let kv_client = self
+            .shared_kv_client_with_listener(&physical_store.address)
+            .await?;
 
         let health_status = self.region_cache.store_health_status(target_peer.store_id);
         let store_token_count = self.store_token_count(target_peer.store_id);
@@ -1421,8 +1487,8 @@ where
         let access_index =
             self.region_cache
                 .access_index(&region, &target_peer, logical_endpoint_type);
-        let mut route = RegionStore::new(region, Arc::new(kv_client))
-            .with_target(physical_store.address)
+        let mut route = RegionStore::new(region, kv_client)
+            .with_target(physical_store.address.clone())
             .with_physical_store(physical_store_id, physical_endpoint_type)
             .with_target_peer(target_peer)
             .with_access_index(access_index)
@@ -1432,7 +1498,7 @@ where
             route = route.with_health_status(health_status);
         }
         if forwarded {
-            route = route.with_forwarded_host(target_store.address);
+            route = route.with_forwarded_host(target_store.address.clone());
         }
         Ok(route)
     }
@@ -1630,7 +1696,7 @@ where
                     ))
                 })
             })?;
-        self.map_region_to_route_with_target_store(region, peer, selected_store, None)
+        self.map_region_to_route_with_target_store(region, peer, Arc::new(selected_store), None)
             .await
     }
 
@@ -2401,7 +2467,10 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
     async fn close_cached_kv_client_addr_ver(&self, address: &str, version: u64) {
         let _lifecycle = self.kv_client_lifecycle.lock().await;
         let retired = {
-            let mut cache = self.kv_client_cache.write().await;
+            let mut cache = self
+                .kv_client_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match cache.get(address) {
                 Some(cached) if cached.version <= version => cache.remove(address),
                 _ => None,
@@ -2620,7 +2689,10 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
         self.keyspace_meta.as_ref()
     }
 
-    pub(crate) async fn kv_client(&self, address: &str) -> Result<KvC::KvClient> {
+    pub(crate) async fn kv_client(&self, address: &str) -> Result<KvC::KvClient>
+    where
+        P: RetryClientTrait + Send + Sync + 'static,
+    {
         self.kv_client_with_store_type(address, crate::store::EndpointType::TiKv)
             .await
     }
@@ -2630,47 +2702,85 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
         &self,
         address: &str,
         store_type: crate::store::EndpointType,
-    ) -> Result<KvC::KvClient> {
+    ) -> Result<KvC::KvClient>
+    where
+        P: RetryClientTrait + Send + Sync + 'static,
+    {
+        self.kv_client_with_store_type_entry(address, store_type)
+            .await
+            .map(|(client, _)| client)
+    }
+
+    async fn kv_client_with_store_type_entry(
+        &self,
+        address: &str,
+        store_type: crate::store::EndpointType,
+    ) -> Result<(KvC::KvClient, Arc<dyn KvClient + Send + Sync>)>
+    where
+        P: RetryClientTrait + Send + Sync + 'static,
+    {
         if self.kv_client_closed.load(Ordering::Acquire) {
             return Err(crate::Error::StringError("rpc client is closed".to_owned()));
         }
-        if let Some(cached) = self.kv_client_cache.read().await.get(address) {
+        if let Some(cached) = self
+            .kv_client_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(address)
+        {
             if !cached.client.is_idle() {
-                return Ok(cached.client.clone());
+                return Ok((cached.client.clone(), Arc::clone(&cached.shared)));
             }
         }
         let _lifecycle = self.kv_client_lifecycle.lock().await;
         if self.kv_client_closed.load(Ordering::Acquire) {
             return Err(crate::Error::StringError("rpc client is closed".to_owned()));
         }
-        if let Some(cached) = self.kv_client_cache.read().await.get(address) {
+        if let Some(cached) = self
+            .kv_client_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(address)
+        {
             if !cached.client.is_idle() {
-                return Ok(cached.client.clone());
+                return Ok((cached.client.clone(), Arc::clone(&cached.shared)));
             }
         }
         // client-go `recycleIdleConnArray`: an idle pool is closed by its
         // version (`CloseAddrVer`) and the request gets a new one.
-        recycle_idle_kv_client(&self.kv_client_cache, address).await;
+        recycle_idle_kv_client(&self.kv_client_cache, address);
         let client = self
             .kv_connect
             .connect_with_store_type(address, store_type)
             .await?;
-        let mut cache = self.kv_client_cache.write().await;
         let version = {
-            let mut versions = self.kv_client_versions.write().await;
+            let mut versions = self
+                .kv_client_versions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let version = versions.get(address).copied().unwrap_or(0).wrapping_add(1);
             versions.insert(address.to_owned(), version);
             version
         };
         let client = client.with_connection_info(address.to_owned(), version);
-        cache.insert(
-            address.to_owned(),
-            CachedKvClient {
-                client: client.clone(),
-                version,
-            },
-        );
-        Ok(client)
+        // Mirror client-go `NewKVStore`: every connection dialed by the store
+        // attaches the region-cache event listener once on dial so a caller
+        // dialing via `kv_client()` before routed requests never leaves the
+        // cached entry without health-feedback callbacks.
+        client.set_event_listener(self.region_cache.client_event_listener());
+        let shared: Arc<dyn KvClient + Send + Sync> = Arc::new(client.clone());
+        self.kv_client_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                address.to_owned(),
+                CachedKvClient {
+                    client: client.clone(),
+                    shared: Arc::clone(&shared),
+                    version,
+                },
+            );
+        Ok((client, shared))
     }
 
     async fn invalidate_kv_client_cache(&self, address: &str) {
@@ -2694,7 +2804,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
                     let retired = self
                         .kv_client_cache
                         .write()
-                        .await
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .drain()
                         .map(|(_, cached)| cached.client)
                         .collect::<Vec<_>>();
@@ -3148,6 +3258,86 @@ pub mod test {
     }
 
     #[tokio::test]
+    async fn test_kv_client_attaches_event_listener_even_when_dialed_before_routed_lookup() {
+        #[derive(Clone)]
+        struct ListenerTrackingKvClient {
+            inner: MockKvClient,
+            listener_sets: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl KvClient for ListenerTrackingKvClient {
+            async fn dispatch(&self, req: &dyn Request) -> Result<Box<dyn std::any::Any>> {
+                self.inner.dispatch(req).await
+            }
+
+            async fn dispatch_with_timeout(
+                &self,
+                req: &dyn Request,
+                timeout: Option<Duration>,
+            ) -> Result<Box<dyn std::any::Any>> {
+                self.inner.dispatch_with_timeout(req, timeout).await
+            }
+
+            fn set_event_listener(&self, _listener: Arc<dyn crate::store::ClientEventListener>) {
+                self.listener_sets.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Clone)]
+        struct ListenerTrackingConnect {
+            listener_sets: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl KvConnect for ListenerTrackingConnect {
+            type KvClient = ListenerTrackingKvClient;
+
+            async fn connect(&self, address: &str) -> Result<Self::KvClient> {
+                let mut inner = MockKvClient::default();
+                inner.addr = address.to_owned();
+                Ok(ListenerTrackingKvClient {
+                    inner,
+                    listener_sets: Arc::clone(&self.listener_sets),
+                })
+            }
+        }
+
+        let listener_sets = Arc::new(AtomicUsize::new(0));
+        let listener_sets_clone = Arc::clone(&listener_sets);
+        let client = PdRpcClient::new(
+            Config::default(),
+            move |_| ListenerTrackingConnect {
+                listener_sets: Arc::clone(&listener_sets_clone),
+            },
+            |sm| async move {
+                Ok(RetryClient::new_with_cluster(
+                    sm,
+                    Config::default().timeout,
+                    MockCluster,
+                ))
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Dial first via `kv_client`, then hit the cache via `shared_kv_client_with_listener`.
+        let _direct = client.kv_client("store-1").await.unwrap();
+        assert_eq!(listener_sets.load(Ordering::SeqCst), 1);
+
+        let _shared = client
+            .shared_kv_client_with_listener("store-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            listener_sets.load(Ordering::SeqCst),
+            1,
+            "listener must be attached once on dial and reused on cache hit"
+        );
+    }
+
+    #[tokio::test]
     async fn test_kv_client_cache_hits_lazily() {
         #[derive(Clone)]
         struct CountingConnect {
@@ -3343,19 +3533,19 @@ pub mod test {
         .unwrap();
 
         client.kv_client("foo").await.unwrap();
-        let first_version = client.kv_client_cache.read().await["foo"].version;
+        let first_version = client.kv_client_cache.read().unwrap()["foo"].version;
         client
             .close_cached_kv_client_addr_ver("foo", first_version)
             .await;
         client.kv_client("foo").await.unwrap();
-        let second_version = client.kv_client_cache.read().await["foo"].version;
+        let second_version = client.kv_client_cache.read().unwrap()["foo"].version;
 
         assert_eq!(second_version, first_version.wrapping_add(1));
         client
             .close_cached_kv_client_addr_ver("foo", first_version)
             .await;
         assert_eq!(
-            client.kv_client_cache.read().await["foo"].version,
+            client.kv_client_cache.read().unwrap()["foo"].version,
             second_version
         );
         assert_eq!(connects.load(Ordering::SeqCst), 2);
@@ -3428,7 +3618,7 @@ pub mod test {
         client.kv_client("foo").await.unwrap();
         client.kv_client("foo").await.unwrap();
         assert_eq!(dialed.lock().unwrap().len(), 1, "an active pool is reused");
-        let first_version = client.kv_client_cache.read().await["foo"].version;
+        let first_version = client.kv_client_cache.read().unwrap()["foo"].version;
 
         let first = dialed.lock().unwrap()[0].clone();
         first.idle.store(true, Ordering::SeqCst);
@@ -3440,7 +3630,7 @@ pub mod test {
         );
         assert!(!second.is_idle());
         assert_eq!(
-            client.kv_client_cache.read().await["foo"].version,
+            client.kv_client_cache.read().unwrap()["foo"].version,
             first_version.wrapping_add(1)
         );
     }
@@ -3552,7 +3742,7 @@ pub mod test {
 
         client.kv_client("store-a").await.unwrap();
         client.kv_client("store-b").await.unwrap();
-        let store_a_version = client.kv_client_cache.read().await["store-a"].version;
+        let store_a_version = client.kv_client_cache.read().unwrap()["store-a"].version;
         tokio::join!(
             client.close(),
             client.close_cached_kv_client_addr_ver("store-a", store_a_version)
@@ -3621,7 +3811,7 @@ pub mod test {
         .unwrap();
 
         client.kv_client("127.0.0.1:6379").await.unwrap();
-        let version = client.kv_client_cache.read().await["127.0.0.1:6379"].version;
+        let version = client.kv_client_cache.read().unwrap()["127.0.0.1:6379"].version;
         client
             .close_cached_kv_client_addr_ver("127.0.0.1:6379", version)
             .await;
@@ -3630,7 +3820,7 @@ pub mod test {
         assert!(!client
             .kv_client_cache
             .read()
-            .await
+            .unwrap()
             .contains_key("127.0.0.1:6379"));
         client.close().await;
     }

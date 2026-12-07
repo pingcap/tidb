@@ -39,7 +39,9 @@ pub fn serve<T>(connection: impl FnOnce() -> T) -> T {
 /// spawned by region discovery, PD and retries stays on the shared runtime.
 /// Return the unpolled future when the caller needs its usual blocking bridge.
 pub fn try_block_on<F: Future>(shared: &Handle, operation: F) -> std::result::Result<F::Output, F> {
-    if Handle::try_current().is_ok() {
+    if Handle::try_current().is_ok()
+        || shared.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread
+    {
         return Err(operation);
     }
     let runtime = CONNECTION.try_with(|connection| {
@@ -324,5 +326,34 @@ mod tests {
         serve(|| assert!(CONNECTION.with(|state| state.pool.borrow().is_none())));
         client.close();
         shared.block_on(server.stop()).unwrap();
+    }
+
+    #[test]
+    fn try_block_on_rejects_current_thread_shared_runtime() {
+        let current = Builder::new_current_thread().enable_all().build().unwrap();
+        let multi = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        serve(|| {
+            // Current-thread shared runtimes cannot drive timers/spawns entered
+            // from `on_runtime`, so try_block_on must fall back cleanly.
+            let returned = try_block_on(current.handle(), async {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                7u32
+            });
+            let fut = match returned {
+                Ok(_) => panic!("try_block_on must not accept a CurrentThread handle"),
+                Err(fut) => fut,
+            };
+            assert_eq!(current.block_on(fut), 7);
+
+            // Multi-thread shared runtimes run in-place on the connection thread.
+            let active = try_block_on(multi.handle(), async { is_active() })
+                .ok()
+                .unwrap();
+            assert!(active);
+        });
     }
 }

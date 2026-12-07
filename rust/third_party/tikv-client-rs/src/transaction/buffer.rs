@@ -64,44 +64,82 @@ pub(crate) fn proto_mutations_from_memdb(
         .expect("building mutations without a filter cannot fail")
 }
 
-fn proto_mutations_from_memdb_with_filter(
+pub(crate) const COMMIT_MUTATION_FLAG_LOCKED: u8 = 1 << 0;
+pub(crate) const COMMIT_MUTATION_FLAG_CONSTRAINT_CHECK: u8 = 1 << 1;
+pub(crate) const COMMIT_MUTATION_FLAG_PRESUME_KEY_NOT_EXISTS: u8 = 1 << 2;
+pub(crate) const COMMIT_MUTATION_FLAG_LOCKED_VALUE_EXISTS: u8 = 1 << 3;
+
+pub(crate) struct CommitMutations {
+    pub(crate) mutations: Vec<kvrpcpb::Mutation>,
+    pub(crate) flags: Vec<u8>,
+    pub(crate) has_any_constraint_check: bool,
+    pub(crate) extra_presume_key_not_exists_keys: BTreeSet<Vec<u8>>,
+}
+
+fn commit_flag_bits(flags: KeyFlags) -> u8 {
+    let mut bits = 0_u8;
+    if flags.has_locked() {
+        bits |= COMMIT_MUTATION_FLAG_LOCKED;
+    }
+    if flags.has_need_constraint_check_in_prewrite() {
+        bits |= COMMIT_MUTATION_FLAG_CONSTRAINT_CHECK;
+    }
+    if flags.has_presume_key_not_exists() {
+        bits |= COMMIT_MUTATION_FLAG_PRESUME_KEY_NOT_EXISTS;
+    }
+    if flags.has_locked_value_exists() {
+        bits |= COMMIT_MUTATION_FLAG_LOCKED_VALUE_EXISTS;
+    }
+    bits
+}
+
+fn encode_physical_key_bytes(logical_key: &[u8], keyspace: Keyspace) -> Vec<u8> {
+    match keyspace {
+        Keyspace::Enable { .. } => Key::from(logical_key.to_vec())
+            .encode_keyspace(keyspace, KeyMode::Txn)
+            .into(),
+        _ => logical_key.to_vec(),
+    }
+}
+
+fn commit_mutations_from_memdb_with_filter(
     memdb: &MemDb,
     keyspace: Keyspace,
     is_pessimistic: bool,
     filter: Option<&dyn KvFilter>,
-) -> std::result::Result<Vec<kvrpcpb::Mutation>, (Vec<kvrpcpb::Mutation>, crate::Error)> {
-    let physical_key = |key: &[u8]| {
-        Key::from(key.to_vec())
-            .encode_keyspace(keyspace, KeyMode::Txn)
-            .into()
-    };
-    let mut mutations = Vec::with_capacity(memdb.len());
+) -> std::result::Result<CommitMutations, (Vec<kvrpcpb::Mutation>, crate::Error)> {
+    let capacity = memdb.len();
+    let mut mutations = Vec::with_capacity(capacity);
+    let mut mutation_flags = Vec::with_capacity(capacity);
+    let mut has_any_constraint_check = false;
+    let mut extra_presume_key_not_exists_keys = BTreeSet::new();
     let mut iterator = memdb.iter_with_flags(None, None);
     while iterator.valid() {
         let flags = iterator.flags();
-        let key = iterator.key().to_vec();
-        let mut mutation = kvrpcpb::Mutation {
-            key: physical_key(&key),
-            assertion: MutationFlags::from(flags).assertion().to_proto() as i32,
-            ..Default::default()
-        };
-        let operation = if !iterator.has_value() {
-            flags.has_locked().then(|| lock_operation(flags))
+        if flags.has_need_constraint_check_in_prewrite() {
+            has_any_constraint_check = true;
+        }
+        let (operation, value) = if !iterator.has_value() {
+            (flags.has_locked().then(|| lock_operation(flags)), Vec::new())
         } else {
-            let value = iterator.value().to_vec();
+            let filter_key = filter.map(|_| iterator.key().to_vec());
+            let raw_value = iterator.value();
             let unnecessary = if let Some(filter) = filter {
-                match filter.is_unnecessary_key_value(&key, &value, flags.into()) {
+                match filter.is_unnecessary_key_value(
+                    filter_key.as_deref().expect("filter key captured"),
+                    raw_value,
+                    flags.into(),
+                ) {
                     Ok(unnecessary) => unnecessary,
                     Err(error) => return Err((mutations, error)),
                 }
             } else {
                 false
             };
-            if !value.is_empty() {
+            if !raw_value.is_empty() {
                 // client-go's MemDB-backed mutation retains the original value
                 // even when a filtered, already-locked write lowers to Op_Lock.
-                mutation.value = value;
-                if unnecessary {
+                let op = if unnecessary {
                     flags.has_locked().then(|| lock_operation(flags))
                 } else {
                     Some(if flags.has_presume_key_not_exists() {
@@ -109,26 +147,55 @@ fn proto_mutations_from_memdb_with_filter(
                     } else {
                         kvrpcpb::Op::Put
                     })
-                }
+                };
+                let value = if op.is_some() {
+                    raw_value.to_vec()
+                } else {
+                    Vec::new()
+                };
+                (op, value)
             } else if unnecessary {
-                None
+                (None, Vec::new())
             } else if !is_pessimistic && flags.has_presume_key_not_exists() {
-                Some(kvrpcpb::Op::CheckNotExists)
+                (Some(kvrpcpb::Op::CheckNotExists), Vec::new())
             } else if flags.has_newly_inserted() {
-                flags.has_locked().then(|| lock_operation(flags))
+                (flags.has_locked().then(|| lock_operation(flags)), Vec::new())
             } else {
-                Some(kvrpcpb::Op::Del)
+                (Some(kvrpcpb::Op::Del), Vec::new())
             }
         };
         if let Some(operation) = operation {
-            mutation.op = operation as i32;
-            mutations.push(mutation);
+            mutations.push(kvrpcpb::Mutation {
+                op: operation as i32,
+                key: encode_physical_key_bytes(iterator.key(), keyspace),
+                value,
+                assertion: MutationFlags::from(flags).assertion().to_proto() as i32,
+            });
+            mutation_flags.push(commit_flag_bits(flags));
+        } else if flags.has_presume_key_not_exists() {
+            extra_presume_key_not_exists_keys
+                .insert(encode_physical_key_bytes(iterator.key(), keyspace));
         }
         iterator
             .next()
             .expect("owned MemDB iterator advances deterministically");
     }
-    Ok(mutations)
+    Ok(CommitMutations {
+        mutations,
+        flags: mutation_flags,
+        has_any_constraint_check,
+        extra_presume_key_not_exists_keys,
+    })
+}
+
+fn proto_mutations_from_memdb_with_filter(
+    memdb: &MemDb,
+    keyspace: Keyspace,
+    is_pessimistic: bool,
+    filter: Option<&dyn KvFilter>,
+) -> std::result::Result<Vec<kvrpcpb::Mutation>, (Vec<kvrpcpb::Mutation>, crate::Error)> {
+    commit_mutations_from_memdb_with_filter(memdb, keyspace, is_pessimistic, filter)
+        .map(|built| built.mutations)
 }
 
 /// Returns the first and last logical keys in a flushed MemDB generation.
@@ -665,11 +732,40 @@ impl Buffer {
     /// Builds mutations while invoking `KvFilter` in the authoritative MemDB's
     /// iteration order. On callback failure, the returned prefix is the same
     /// key set client-go passes to its asynchronous pessimistic rollback.
+    /// Builds mutations while invoking `KvFilter` in the authoritative MemDB's
+    /// iteration order. On callback failure, the returned prefix is the same
+    /// key set client-go passes to its asynchronous pessimistic rollback.
+    #[cfg(test)]
     pub(crate) fn to_proto_mutations_with_filter(
         &self,
         filter: &dyn KvFilter,
     ) -> std::result::Result<Vec<kvrpcpb::Mutation>, (Vec<kvrpcpb::Mutation>, crate::Error)> {
         proto_mutations_from_memdb_with_filter(
+            &self.memdb,
+            self.keyspace,
+            self.is_pessimistic,
+            Some(filter),
+        )
+    }
+
+    pub(crate) fn to_commit_mutations(&self) -> CommitMutations {
+        commit_mutations_from_memdb_with_filter(
+            &self.memdb,
+            self.keyspace,
+            self.is_pessimistic,
+            None,
+        )
+        .expect("unfiltered MemDB mutation conversion cannot fail")
+    }
+
+    /// Builds mutations and parallel commit flags in a single MemDB pass while
+    /// invoking `KvFilter` in MemDB iteration order. On callback failure, the
+    /// returned prefix matches client-go's `initKeysAndMutations`.
+    pub(crate) fn to_commit_mutations_with_filter(
+        &self,
+        filter: &dyn KvFilter,
+    ) -> std::result::Result<CommitMutations, (Vec<kvrpcpb::Mutation>, crate::Error)> {
+        commit_mutations_from_memdb_with_filter(
             &self.memdb,
             self.keyspace,
             self.is_pessimistic,
@@ -1282,5 +1378,48 @@ mod tests {
             .contains(b"shared".as_slice()));
     }
 
+    #[test]
+    fn commit_mutations_single_pass_matches_buffer_key_sets() {
+        let mut buffer = Buffer::new(true);
+        buffer
+            .insert(Key::from(b"k_ins".to_vec()), b"v1".to_vec())
+            .unwrap();
+        buffer
+            .put(Key::from(b"k_lock".to_vec()), b"v2".to_vec())
+            .unwrap();
+        buffer.lock(Key::from(b"k_lock".to_vec()));
+        buffer.mem_buffer().update_flags(
+            b"k_constraint_only",
+            &[FlagsOp::SetNeedConstraintCheckInPrewrite],
+        );
+        buffer
+            .insert(Key::from(b"k_ins_del".to_vec()), b"v3".to_vec())
+            .unwrap();
+        buffer.delete(Key::from(b"k_ins_del".to_vec())).unwrap();
+
+        let built = buffer.to_commit_mutations();
+        assert_eq!(built.mutations, buffer.to_proto_mutations());
+        assert_eq!(built.flags.len(), built.mutations.len());
+        assert!(built.has_any_constraint_check);
+
+        let locked_from_flags: BTreeSet<Vec<u8>> = built
+            .mutations
+            .iter()
+            .zip(built.flags.iter())
+            .filter(|(_, &bits)| (bits & COMMIT_MUTATION_FLAG_LOCKED) != 0)
+            .map(|(m, _)| m.key.clone())
+            .collect();
+        assert_eq!(locked_from_flags, buffer.pessimistic_lock_keys());
+
+        let mut presume_from_flags: BTreeSet<Vec<u8>> = built
+            .mutations
+            .iter()
+            .zip(built.flags.iter())
+            .filter(|(_, &bits)| (bits & COMMIT_MUTATION_FLAG_PRESUME_KEY_NOT_EXISTS) != 0)
+            .map(|(m, _)| m.key.clone())
+            .collect();
+        presume_from_flags.extend(built.extra_presume_key_not_exists_keys.iter().cloned());
+        assert_eq!(presume_from_flags, buffer.presume_key_not_exists_keys());
+    }
 }
 
