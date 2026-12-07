@@ -540,13 +540,8 @@ func (isd *Data) gcOldFKVersion(schemaVersion int64) int {
 // GCOldVersion compacts btree nodes by removing items older than schema version.
 // exported for testing
 func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
-	byNameOld := isd.byName.Load()
-	byIDOld := isd.byID.Load()
-	if byNameOld.Len() == 0 && byIDOld.Len() == 0 {
-		return 0, 0
-	}
-
 	deleted := 0
+	byNameOld := isd.byName.Load()
 	if delsByName := gcCollectTableItem(byNameOld, schemaVersion, 1024); len(delsByName) > 0 {
 		byNameNew := byNameOld.Clone()
 		for _, ti := range delsByName {
@@ -559,6 +554,7 @@ func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
 		}
 	}
 
+	byIDOld := isd.byID.Load()
 	if delsByID := gcCollectTableItemByID(byIDOld, schemaVersion, 1024); len(delsByID) > 0 {
 		byIDNew := byIDOld.Clone()
 		for _, ti := range delsByID {
