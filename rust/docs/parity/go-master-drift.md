@@ -82,7 +82,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 9f32fa65d03 2026-10-29 1/1 crossks, executor: give runtime sessions an auto-ID client and an MPP server ID (#72507)
 - 79dd4407009 2026-10-29 2/2 server, config: allow non-root diagnostic mode with skip-grant-table (#72431)
 - 4fb7a0cda19 2026-11-05 1/1 ddl: preserve in-flight backfill errors on worker downscale (#71073)
-- b98174386ec 2026-11-07 2/2 statistics: defer auto analyze until materialized views are ready (#72678)
 - ac53e23b5a2 2026-11-10 3/3 table: speed up MV index consistency check with per-row sorted elemen… (#72574)
 - 5cf03a50bc2 2026-11-10 2/2 session: allow `recommend index return result for` statement in diagnostic mode tidb (#727
 - 8ee91eaa0f6 2026-11-18 8/8 session: preserve Classic bootstrap in Starter NextGen keyspaces (#72654)

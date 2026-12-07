@@ -2109,6 +2109,17 @@ pub fn valid_to_analyze(last_failed: i64, average: i64) -> (bool, String) {
     (true, String::new())
 }
 
+/// Go `checkTableReadyForAnalyze` (b98174386ec): a materialized view whose
+/// initial build is not ready is not analyzed yet; the job is retried.
+fn check_table_ready_for_analyze(table: &TableInfo) -> Option<ValidationResult> {
+    let view = table.materialized_view.as_ref()?;
+    let state = tidb_model::table::MaterializedViewInfo::get_init_build_state(Some(&view.read()));
+    if state.is_ready() {
+        return None;
+    }
+    Some(ValidationResult::invalid(state.access_error_message(table.name.original()), true))
+}
+
 impl NonPartitionedTableAnalysisJob {
     fn validate_and_prepare<C: AnalysisJobContext + ?Sized>(
         &mut self,
@@ -2123,6 +2134,9 @@ impl NonPartitionedTableAnalysisJob {
             }
             TableLookup::Found { schema_name, table } => (schema_name, table),
         };
+        if let Some(result) = check_table_ready_for_analyze(&table) {
+            return result;
+        }
         self.schema_name = schema_name;
         self.table_name = table.name.original().to_owned();
         self.index_names = current_index_names(&table, &self.index_ids);
@@ -2186,6 +2200,9 @@ impl StaticPartitionedTableAnalysisJob {
             }
             TableLookup::Found { schema_name, table } => (schema_name, table),
         };
+        if let Some(result) = check_table_ready_for_analyze(&table) {
+            return result;
+        }
         let Some(partition) = table.get_partition_info() else {
             return ValidationResult::invalid("table is not a partitioned table", false);
         };
@@ -2275,6 +2292,9 @@ impl DynamicPartitionedTableAnalysisJob {
             }
             TableLookup::Found { schema_name, table } => (schema_name, table),
         };
+        if let Some(result) = check_table_ready_for_analyze(&table) {
+            return result;
+        }
         let Some(partition) = table.get_partition_info() else {
             return ValidationResult::invalid("table is not a partitioned table", false);
         };
@@ -3065,6 +3085,43 @@ mod tests {
         queue.initialize().unwrap();
         assert_eq!(queue.len().unwrap(), 1);
         assert_eq!(queue.peek().unwrap().table_id(), 11);
+    }
+
+    /// Go `TestNonPartitionedTableValidateAndPrepareRetriesNotReadyMV`
+    /// (b98174386ec): a materialized view whose initial build is not ready
+    /// is not analyzed, and the job is retried; a ready one is analyzed.
+    #[test]
+    fn not_ready_materialized_view_is_retried_not_analyzed() {
+        let mut table = (*table_info(20, "mv_not_ready", &[])).clone();
+        table.partition = None;
+        table.materialized_view = Some(GoShared::new(tidb_model::table::MaterializedViewInfo {
+            init_build_state: tidb_model::table::MViewInitBuildState::BUILDING,
+            ..tidb_model::table::MaterializedViewInfo::default()
+        }));
+        let context = MockJobContext {
+            lookup: Mutex::new(Some(TableLookup::Found {
+                schema_name: "test".to_owned(),
+                table: Arc::new(table.clone()),
+            })),
+            last_failed: Mutex::new(Ok(NO_RECORD)),
+            average: Mutex::new(Ok(NO_RECORD)),
+            ..MockJobContext::default()
+        };
+        let mut job = AnalysisJob::NonPartitioned(NonPartitionedTableAnalysisJob {
+            table_id: 20,
+            ..NonPartitionedTableAnalysisJob::default()
+        });
+        let result = job.validate_and_prepare(&context);
+        assert!(!result.valid);
+        assert!(result.must_retry);
+        assert!(result.reason.contains("initial build is in progress"), "{}", result.reason);
+
+        table.materialized_view = Some(GoShared::new(tidb_model::table::MaterializedViewInfo::default()));
+        *context.lookup.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(TableLookup::Found {
+            schema_name: "test".to_owned(),
+            table: Arc::new(table),
+        });
+        assert_eq!(job.validate_and_prepare(&context), ValidationResult::valid());
     }
 
     #[test]
