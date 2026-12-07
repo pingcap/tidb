@@ -369,11 +369,15 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         backoff_lock_fast: i32,
         backoff_weight: i32,
+        disable_txn_file: bool,
+        txn_file_min_mutation_size: u64,
         kill_signal: Option<&crate::session_commit_protocol::KvKillSignal>,
     ) {
         let mut variables = tikv_client::kv::Variables {
             backoff_lock_fast,
             backoff_weight,
+            disable_txn_file,
+            txn_file_min_mutation_size,
             ..tikv_client::kv::Variables::default()
         };
         if let Some(kill_signal) = kill_signal {

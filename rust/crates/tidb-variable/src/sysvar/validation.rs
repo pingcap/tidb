@@ -2185,3 +2185,19 @@ pub(super) fn tidb_enable_shared_lock_upgrade(
     }
     Ok(validated)
 }
+
+/// Go `TiDBTxnFileMinMutationSize`'s `Validation` (1f946991340): a nonzero
+/// threshold below `MinTiDBTxnFileMinMutationSize` is refused.
+pub(super) fn tidb_txn_file_min_mutation_size(
+    _def: &SysVarDef,
+    validated: Validated,
+    original: &str,
+    _scope: u8,
+    _lookup: Lookup<'_>,
+) -> Result<Validated, ValidationError> {
+    let val = crate::varsutil::tidb_opt_uint64(original, tidb_vardef::defaults::DEF_TIDB_TXN_FILE_MIN_MUTATION_SIZE);
+    if val > 0 && val < tidb_vardef::defaults::MIN_TIDB_TXN_FILE_MIN_MUTATION_SIZE {
+        return Err(ValidationError::WrongValueWith(original.to_owned()));
+    }
+    Ok(validated)
+}

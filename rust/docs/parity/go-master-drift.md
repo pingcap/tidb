@@ -8,7 +8,7 @@ A second, function-level list: `python3 -I rust/scripts/go-func-drift.py ../goma
 
 ## Verified gaps
 
-Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `tidb_vars.go` sysvar names `tidb-vardef` lacks (9 on 2026-12-07: `tidb_dml_max_execution_time` (defined outside vardef), `tidb_txn_file_min_mutation_size`, the seven `tidb_exp_embed_*` keys and base) and compares literal defaults (0 of 189 differ); its baseline ratchets both counts.
+Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `tidb_vars.go` sysvar names `tidb-vardef` lacks (8 on 2026-12-07: `tidb_dml_max_execution_time` (defined outside vardef), the seven `tidb_exp_embed_*` keys and base) and compares literal defaults (0 of 189 differ); its baseline ratchets both counts.
 
 Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/integrationtest`, the two topics Go master dropped copied in; 2026-11-28 at 727915525b9): each row below is a statement that diverges from, or is refused against, Go master's recording.
 
@@ -136,7 +136,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 3dcda00bafb 2026-11-25 22/26 domain: coordinate cross-keyspace runtime lifecycle and release (#73595)
 - 05b396fb663 2026-07-25 5/6 executor: expose read pool task details in diagnostics (#69971)
 - ab79433f43c 2026-07-29 5/6 importer, mydump: preload small parquet files in a single read (#68250)
-- 1f946991340 2026-08-26 15/18 session,txn: support file-based transaction (txn file) for large transactions (#70468)
 - db35d470666 2026-08-31 15/18 executor, distsql: collect runtime evidence for joins and aggregations (#70638)
 - 788ad51619d 2026-10-10 5/6 objstore: retry transient OSS credential fetch failures and make them retryable in IMPORT 
 - 9abd970a126 2026-10-13 15/18 planner: enable non-prepared plan cache for eligible multi-statements (#71831)

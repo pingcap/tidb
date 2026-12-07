@@ -558,6 +558,12 @@ pub const DEF_TIDB_ANALYZE_DEFAULT_NUM_BUCKETS: i64 = 256;
 pub const DEF_TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD: i64 = 0;
 /// Go `DefTiDBEnableTxnFile`.
 pub const DEF_TIDB_ENABLE_TXN_FILE: bool = false;
+/// Go `DefTiDBTxnFileMinMutationSize`: 0, so the threshold defaults to
+/// `tikv-client.txn-file-min-mutation-size`.
+pub const DEF_TIDB_TXN_FILE_MIN_MUTATION_SIZE: u64 = 0;
+/// Go `MinTiDBTxnFileMinMutationSize`: the minimum valid nonzero value of
+/// `tidb_txn_file_min_mutation_size` (1 MiB).
+pub const MIN_TIDB_TXN_FILE_MIN_MUTATION_SIZE: u64 = 1 << 20;
 /// Go `DefTiDBAnalyzeDefaultNumTopN` (= `100`).
 pub const DEF_TIDB_ANALYZE_DEFAULT_NUM_TOP_N: i64 = 100;
 /// Go `DefTiDBMemOOMAction` (= `"CANCEL"`).

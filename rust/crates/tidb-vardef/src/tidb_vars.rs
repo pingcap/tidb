@@ -1324,6 +1324,9 @@ pub const TIDB_ANALYZE_DEFAULT_NUM_BUCKETS: &str = "tidb_analyze_default_num_buc
 pub const TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD: &str = "tidb_analyze_sampled_ndv_threshold";
 /// Go `TiDBEnableTxnFile`: whether the file-based transaction feature is on.
 pub const TIDB_ENABLE_TXN_FILE: &str = "tidb_enable_txn_file";
+/// Go `TiDBTxnFileMinMutationSize`: the minimum mutation size for using
+/// file-based transactions.
+pub const TIDB_TXN_FILE_MIN_MUTATION_SIZE: &str = "tidb_txn_file_min_mutation_size";
 /// TiDBAnalyzeDefaultNumTopN sets the default number of TopN entries for analyze operations.
 /// Go `TiDBAnalyzeDefaultNumTopN`.
 pub const TIDB_ANALYZE_DEFAULT_NUM_TOP_N: &str = "tidb_analyze_default_num_topn";

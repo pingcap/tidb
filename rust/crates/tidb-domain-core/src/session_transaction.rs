@@ -87,6 +87,10 @@ pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTr
     static IDX_BACKOFF_WEIGHT: StaticSysVarIndex = StaticSysVarIndex::new(TIDB_BACK_OFF_WEIGHT);
     static IDX_ENTRY_SIZE_LIMIT: StaticSysVarIndex =
         StaticSysVarIndex::new(TIDB_TXN_ENTRY_SIZE_LIMIT);
+    static IDX_ENABLE_TXN_FILE: StaticSysVarIndex =
+        StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ENABLE_TXN_FILE);
+    static IDX_TXN_FILE_MIN_MUTATION_SIZE: StaticSysVarIndex =
+        StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_TXN_FILE_MIN_MUTATION_SIZE);
 
     let get_at = |idx: &StaticSysVarIndex| {
         vars.system_value_at(idx.get())
@@ -113,6 +117,14 @@ pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTr
         tikv_client::kv::DEF_BACKOFF_LOCK_FAST,
     );
     options.backoff_weight = positive(&IDX_BACKOFF_WEIGHT, tikv_client::kv::DEF_BACKOFF_WEIGHT);
+    // Go `tidb_enable_txn_file` / `tidb_txn_file_min_mutation_size`'s
+    // `SetSession` (1f946991340): `KVVars.DisableTxnFile` is the variable's
+    // inverse, the threshold `TidbOptUint64` (0 defers to the client config).
+    options.disable_txn_file = !tidb_vardef::option_values::tidb_opt_on(get_at(&IDX_ENABLE_TXN_FILE).as_ref());
+    options.txn_file_min_mutation_size = tidb_variable::varsutil::tidb_opt_uint64(
+        get_at(&IDX_TXN_FILE_MIN_MUTATION_SIZE).as_ref(),
+        tidb_vardef::defaults::DEF_TIDB_TXN_FILE_MIN_MUTATION_SIZE,
+    );
     // Go `SetTxnOption`: `kv.RequestSourceInternal` for restricted SQL, the
     // session's `RequestSourceType`, and `kv.ExplicitRequestSourceType`.
     options.request_source = Some(tidb_kv::RequestSource {
@@ -148,6 +160,8 @@ pub fn options_from_values(
         low_resolution_tso: false,
         backoff_lock_fast: tikv_client::kv::DEF_BACKOFF_LOCK_FAST,
         backoff_weight: tikv_client::kv::DEF_BACKOFF_WEIGHT,
+        disable_txn_file: false,
+        txn_file_min_mutation_size: 0,
         kill_signal: None,
         commit_ts_upper_bound_check: None,
         request_source: None,
