@@ -7200,6 +7200,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tidb-ast",
+ "tidb-autoid",
  "tidb-br",
  "tidb-cdcutil",
  "tidb-chunk",

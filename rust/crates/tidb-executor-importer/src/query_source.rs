@@ -188,29 +188,35 @@ pub fn has_sequence_func<N: tidb_ast::Visitable + Clone>(node: &N) -> bool {
     v.found
 }
 
-/// What [`check_query_source_table`] reads of a source table: Go
-/// `tbl.Meta()` and `tbl.Type().IsVirtualTable()`.
-pub struct QuerySourceTableKind {
-    pub temporary: bool,
-    pub virtual_table: bool,
-    pub sequence: bool,
-}
-
-/// Go `checkQuerySourceTable`: rejects a source table that a worker cannot
-/// read the same way as the submitter, including temporary tables,
-/// sequences, and virtual tables.
-pub fn check_query_source_table(tbl: &QuerySourceTableKind) -> Result<(), tidb_terror::TerrorError> {
-    let kind = if tbl.temporary {
+/// Go `checkSourceTable` (17fb68617f7): rejects a source table that a
+/// worker cannot read the same way as the submitter: temporary tables and
+/// sequences. Virtual tables are refused by their memory schema id before
+/// their metadata is read.
+pub fn check_source_table(tbl_info: &tidb_model::TableInfo) -> Result<(), tidb_terror::TerrorError> {
+    let kind = if tbl_info.temp_table_type != tidb_model::TempTableType::NONE {
         "temporary source tables"
-    } else if tbl.virtual_table {
-        "virtual source tables"
-    } else if tbl.sequence {
+    } else if tbl_info.is_sequence() {
         "sequences"
     } else {
         return Ok(());
     };
-    Err(tidb_plannererrors::ERR_NOT_SUPPORTED_YET
-        .gen_with_stack_by_args(&[format!("{kind} in IMPORT INTO FROM SELECT").into()]))
+    Err(not_supported(kind))
+}
+
+/// Go `plannererrors.ErrNotSupportedYet` for `<what> in IMPORT INTO FROM SELECT`.
+pub fn not_supported(what: &str) -> tidb_terror::TerrorError {
+    tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[format!("{what} in IMPORT INTO FROM SELECT").into()])
+}
+
+/// Go `autoid.IsMemSchemaID` over a source table id (17fb68617f7).
+///
+/// # Errors
+/// `ErrNotSupportedYet` for a virtual (memory schema) source table.
+pub fn check_not_virtual_source_table(id: i64) -> Result<(), tidb_terror::TerrorError> {
+    if tidb_autoid::is_mem_schema_id(id) {
+        return Err(not_supported("virtual source tables"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

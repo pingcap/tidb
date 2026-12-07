@@ -7,7 +7,7 @@
 
 use tidb_driver_error::DriverError;
 use tidb_executor_importer::chunk_process::QueryChunk;
-use tidb_executor_importer::query_source::{self, QuerySource, QuerySourceTableKind, SourceTable};
+use tidb_executor_importer::query_source::{self, QuerySource, SourceTable};
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
 use tidb_gocontext::Context;
 use tidb_terror::MysqlError;
@@ -29,9 +29,9 @@ impl tidb_executor_importer::query_source::QueryStatesSession for Session {
 }
 
 impl Session {
-    /// Go `importer.ParseImportQuery`: parses an IMPORT INTO ... FROM SELECT
-    /// statement with the session's parser config and SQL mode, and returns
-    /// the statement and its SELECT.
+    /// Go `importer.ParseImportQuery`: parses and checks an IMPORT INTO ...
+    /// FROM SELECT statement with the session's parser config and SQL mode,
+    /// and returns the statement and its SELECT.
     pub(crate) fn parse_import_query(
         &self,
         sql: &str,
@@ -56,6 +56,10 @@ impl Session {
             return Err(unknown("import query requires a SELECT"));
         };
         let query = (**query).clone();
+        // Sequence functions are not captured as source tables by the planner.
+        if query_source::has_sequence_func(&query) {
+            return Err(DriverError::from(query_source::not_supported("sequences")));
+        }
         Ok((*stmt, query))
     }
 
@@ -69,30 +73,10 @@ impl Session {
         sql: &str,
         stmt_ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<QuerySource, DriverError> {
-        let (_, node) = self.parse_import_query(sql)?;
+        self.parse_import_query(sql)?;
         if stmt_ctx.is_staleness() || self.txn_is_stale_read() {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_NOT_SUPPORTED_YET
-                    .gen_with_stack_by_args(&["stale reads in IMPORT INTO FROM SELECT".into()]),
-            ));
+            return Err(DriverError::from(query_source::not_supported("stale reads")));
         }
-        // The planner does not resolve the sequences of sequence functions.
-        if query_source::has_sequence_func(&node) {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_NOT_SUPPORTED_YET
-                    .gen_with_stack_by_args(&["sequences in IMPORT INTO FROM SELECT".into()]),
-            ));
-        }
-        let session_states = self.store_query_states(stmt_ctx)?;
-        let mut q = QuerySource {
-            encode_timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64),
-            session_states: Some(session_states),
-            schema_version: self.txn_info_schema_version()?,
-            in_mview_maintenance: self.vars.in_mview_maintenance,
-            ..QuerySource::default()
-        };
         // Like the plan cache, take the tables that the planner resolved for
         // the statement, including those in the views it expands.
         let ids: Vec<i64> = self
@@ -104,12 +88,37 @@ impl Session {
             .collect();
         // Go `TxnManager.GetTxnInfoSchema()`: the transaction's schema with
         // the session's local temporary tables.
-        q.tables = self.with_planning_catalog(|is| ids.iter().map(|&id| query_source_table(is, id)).collect())?;
-        q.read_ts = stmt_ctx
+        let tables = self.with_planning_catalog(|is| ids.iter().map(|&id| query_source_table(is, id)).collect())?;
+        let read_ts = stmt_ctx
             .txn_store()
             .map(|store| store.start_ts())
             .ok_or_else(|| unknown("the import statement has no transaction to read"))?;
+        let mut q = self.new_query_source(read_ts, self.txn_info_schema_version()?, tables)?;
+        // The planned statement may select another group through a hint.
+        if let Some(states) = q.session_states.as_mut() {
+            states.resource_group_name = stmt_ctx.resource_group_name().to_owned();
+        }
         Ok(q)
+    }
+
+    /// Go `newQuerySource`.
+    pub(crate) fn new_query_source(
+        &self,
+        read_ts: u64,
+        schema_version: i64,
+        tables: Vec<SourceTable>,
+    ) -> Result<QuerySource, DriverError> {
+        let session_states = self.store_query_states()?;
+        Ok(QuerySource {
+            read_ts,
+            schema_version,
+            encode_timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64),
+            tables,
+            session_states: Some(session_states),
+            in_mview_maintenance: self.vars.in_mview_maintenance,
+        })
     }
 
     /// Go `executor.PlanImportQueryForTest`: plans the SELECT of the IMPORT
@@ -135,14 +144,10 @@ impl Session {
 
     /// Go `storeQueryStates`: the states of the submitting session for the
     /// worker.
-    fn store_query_states(
-        &self,
-        stmt_ctx: &tidb_sessionctx::StmtContext,
-    ) -> Result<tidb_sessionstates::SessionStates, DriverError> {
+    fn store_query_states(&self) -> Result<tidb_sessionstates::SessionStates, DriverError> {
         let mut states = self.encode_session_states()?;
         let timestamp = self.vars.get_system("timestamp").map_err(crate::variables::var_error)?;
         states.system_vars.insert("timestamp".to_owned(), timestamp);
-        states.resource_group_name = stmt_ctx.resource_group_name().to_owned();
         Ok(states)
     }
 
@@ -155,11 +160,12 @@ impl Session {
         ctx: &Context,
         q: &QuerySource,
         import_sql: &str,
+        column_cnt: usize,
         mem_quota: i64,
         output: &crossbeam_channel::Sender<QueryChunk>,
     ) -> Result<(), DriverError> {
         let (import_stmt, node) = self.prepare_import_query(q, import_sql)?;
-        let result = self.run_prepared_import_query(ctx, &import_stmt, &node, mem_quota, output);
+        let result = self.run_prepared_import_query(ctx, &import_stmt, &node, column_cnt, mem_quota, output);
         // The stale transaction ends with the query, so the session is no
         // longer in a transaction.
         self.discard_stale_statement_transaction();
@@ -212,6 +218,7 @@ impl Session {
         ctx: &Context,
         import_stmt: &tidb_ast::Stmt,
         node: &tidb_ast::QueryStmt,
+        column_cnt: usize,
         mem_quota: i64,
         output: &crossbeam_channel::Sender<QueryChunk>,
     ) -> Result<(), DriverError> {
@@ -228,6 +235,12 @@ impl Session {
         let mut physical = self.with_planning_catalog(|catalog| {
             tidb_executor::driver::plan_import_query(node, catalog, &current_db, &stmt_ctx, self)
         })?;
+        let returned = physical.schema().map_or(0, |schema| schema.len());
+        if returned != column_cnt {
+            return Err(unknown(format!(
+                "import query returns {returned} columns, but the target expects {column_cnt}"
+            )));
+        }
         // Apply the quota after compilation, which may apply a
         // SET_VAR(tidb_mem_quota_query) hint.
         self.vars.mem_quota_query = mem_quota;
@@ -266,21 +279,18 @@ fn has_stale_read(node: &tidb_ast::QueryStmt) -> bool {
     finder.found
 }
 
-/// Go `is.TableByID` and `checkQuerySourceTable` for a related table.
+/// Go `CaptureQuerySource`'s loop body for a related table: memory schema
+/// ids, `is.TableByID` and `checkSourceTable`.
 fn query_source_table(is: &tidb_infoschema::SessionExtendedInfoSchema, id: i64) -> Result<SourceTable, DriverError> {
-    let (db_name, info) = if let Some((db, table)) = is.table_by_id(id) {
-        (Some(db.to_owned()), table.meta().read().clone())
+    query_source::check_not_virtual_source_table(id).map_err(DriverError::from)?;
+    let info = if let Some((_, table)) = is.table_by_id(id) {
+        table.meta().read().clone()
     } else if let Some(info) = is.table_info_by_id(id) {
-        (is.schema_name_by_table_id(id), info.read().clone())
+        info.read().clone()
     } else {
         return Err(unknown(format!("source table {id} not found in the info schema")));
     };
-    let kind = QuerySourceTableKind {
-        temporary: info.temp_table_type != tidb_model::TempTableType::NONE,
-        virtual_table: db_name.is_some_and(|db| tidb_metadef::is_mem_db(&tidb_hack::go_to_lower(&db))),
-        sequence: info.is_sequence(),
-    };
-    query_source::check_query_source_table(&kind).map_err(DriverError::from)?;
+    query_source::check_source_table(&info).map_err(DriverError::from)?;
     Ok(SourceTable { db_id: info.db_id, id: info.id, revision: info.revision })
 }
 

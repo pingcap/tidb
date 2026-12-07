@@ -376,14 +376,8 @@ pub trait ImportIntoExec: ImportIntoSession {
             ])));
         }
         let stmt_ctx = self.import_statement_context();
-        controller.plan.query_source = Some(self.capture_query_source(&plan.stmt, &stmt_ctx)?);
-        // TODO: split I/O-bound single-table queries into range subtasks,
-        // and remove this cap, which also keeps the later steps on one node.
-        controller.plan.max_node_cnt = 1;
-        // The query takes all slots of a DXF node.
-        let cpu_cnt = tidb_dxf_handle::get_cpu_count_of_node(ctx).map_err(other)?;
-        controller.plan.thread_cnt = usize::try_from(cpu_cnt).unwrap_or_default();
-        Ok(())
+        let query = self.capture_query_source(&plan.stmt, &stmt_ctx)?;
+        controller.init_query_source(ctx, query)
     }
 
     /// Go `ImportIntoExec.fillQueryInfo`: the affected-row response of

@@ -475,6 +475,7 @@ impl ImportStepExecutor {
         let runtime = self.query_runtime.as_ref().ok_or_else(|| plain("the import query step has no task runtime"))?;
         let session = runtime.sys_session_pool().get().map_err(|e| plain(e.to_string()))?;
         let mem_quota = (self.get_resource().mem.capacity() as f64 * QUERY_MEM_BUDGET_RATIO) as i64;
+        let column_cnt = self.importer()?.controller.get_field_count();
         let result = session
             .with_session_context(|se: &dyn SessionContext| {
                 Ok::<_, tidb_syssession::SysSessionError>(crate::run_import_query(
@@ -482,6 +483,7 @@ impl ImportStepExecutor {
                     se,
                     q,
                     &self.meta.stmt,
+                    column_cnt,
                     mem_quota,
                     selected,
                 ))

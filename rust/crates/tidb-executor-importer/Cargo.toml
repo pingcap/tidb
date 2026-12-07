@@ -44,6 +44,7 @@ tidb-lightning-verification = { path = "../tidb-lightning-verification" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-meta = { path = "../tidb-meta" }
+tidb-autoid = { path = "../tidb-autoid" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-objstore = { path = "../tidb-objstore" }
