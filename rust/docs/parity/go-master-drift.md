@@ -83,7 +83,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 79dd4407009 2026-10-29 2/2 server, config: allow non-root diagnostic mode with skip-grant-table (#72431)
 - 4fb7a0cda19 2026-11-05 1/1 ddl: preserve in-flight backfill errors on worker downscale (#71073)
 - b98174386ec 2026-11-07 2/2 statistics: defer auto analyze until materialized views are ready (#72678)
-- 93855ad9651 2026-11-10 1/1 expression: use a UniqueID set in GetUsedList for wide schemas (#72824)
 - ac53e23b5a2 2026-11-10 3/3 table: speed up MV index consistency check with per-row sorted elemen… (#72574)
 - 5cf03a50bc2 2026-11-10 2/2 session: allow `recommend index return result for` statement in diagnostic mode tidb (#727
 - 8ee91eaa0f6 2026-11-18 8/8 session: preserve Classic bootstrap in Starter NextGen keyspaces (#72654)
@@ -125,7 +124,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 6e7213df1bb 2026-10-14 12/17 statistics: save sampled FM sketches and merge them across partitions (#71882)
 - 0b84b155df1 2026-07-24 2/3 objstore: add concurrent Azure block upload (#69887)
 - 4fc95de7828 2026-07-24 12/18 dumpformat: extract CSV framing from dumpling (#69187)
-- 4b2a5bb6c33 2026-08-10 2/3 sessionctx, config: gate FK shared-lock sysvar on next-gen (#70328)
 - 168ddea3785 2026-10-20 2/3 executor: make DISTRIBUTE TABLE keyspace-aware (#71970)
 - d0665b07134 2026-10-22 8/12 ddl, infoschema: stream table metadata for DROP DATABASE (#72141)
 - 44538075bdf 2026-10-26 4/6 stmtsummary: prefilter history digests before full record decoding (#71601)
@@ -138,7 +136,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - d1f1bd2b2a1 2026-10-27 17/31 ddl: refactor partition metadata helpers with explicit ownership (#72422)
 - e35ad93664b 2026-07-22 6/11 *: enable global memory arbitration in priority mode by default (#69638)
 - 11a74344310 2026-11-10 68/133 ddl: protect NextGen built-in tables by canonical names (#72781)
-- 454d7010a45 2026-08-18 1/2 executor: allow uncompress in import into assignments (#70513)
 - 524b942f909 2026-09-21 1/2 ddl: preserve scatter scope for region pre-split (#71311)
 - 3425d786055 2026-09-29 5/10 config: add diagnostic mode state (diagnostic-split-01) (#71654)
 - e2162cacbec 2026-10-19 4/8 HTTP: expose diagnostic HTTP endpoints (#72112)
