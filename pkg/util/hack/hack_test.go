@@ -63,3 +63,12 @@ func TestMutable(t *testing.T) {
 		t.Fatal("test mutable string fail")
 	}
 }
+
+func TestGrowStack16K(t *testing.T) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		GrowStack16K()
+	}()
+	<-done
+}

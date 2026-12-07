@@ -80,6 +80,7 @@ import (
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/fastrand"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/kvcache"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -822,16 +823,20 @@ func (s *Server) onConn(conn *clientConn) {
 	// init the connInfo
 	_, _, err := conn.PeerHost("", false)
 	if err != nil {
-		logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-			Error("get peer host failed", zap.Error(err))
+		hack.Cold(func() {
+			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
+				Error("get peer host failed", zap.Error(err))
+		})
 		terror.Log(conn.Close())
 		return
 	}
 
 	extensions, err := extension.GetExtensions()
 	if err != nil {
-		logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-			Error("error in get extensions", zap.Error(err))
+		hack.Cold(func() {
+			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
+				Error("error in get extensions", zap.Error(err))
+		})
 		terror.Log(conn.Close())
 		return
 	}
@@ -863,19 +868,25 @@ func (s *Server) onConn(conn *clientConn) {
 		switch errors.Cause(err) {
 		case io.EOF:
 			// `EOF` means the connection is closed normally, we do not treat it as a noticeable error and log it in 'DEBUG' level.
-			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-				Debug("EOF", zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
+			hack.Cold(func() {
+				logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
+					Debug("EOF", zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
+			})
 		case servererr.ErrConCount:
 			if err := conn.writeError(ctx, err); err != nil {
-				logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-					Warn("error in writing errConCount", zap.Error(err),
-						zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
+				hack.Cold(func() {
+					logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
+						Warn("error in writing errConCount", zap.Error(err),
+							zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
+				})
 			}
 		default:
 			metrics.HandShakeErrorCounter.Inc()
-			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-				Warn("Server.onConn handshake", zap.Error(err),
-					zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
+			hack.Cold(func() {
+				logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
+					Warn("Server.onConn handshake", zap.Error(err),
+						zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
+			})
 		}
 		terror.Log(conn.Close())
 		return
@@ -890,9 +901,11 @@ func (s *Server) onConn(conn *clientConn) {
 
 	releaseUserConnection, err := conn.increaseUserConnectionsCount()
 	if err != nil {
-		logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-			Warn("failed to increase the count of connections", zap.Error(err),
-				zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
+		hack.Cold(func() {
+			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
+				Warn("failed to increase the count of connections", zap.Error(err),
+					zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
+		})
 		return
 	}
 	defer releaseUserConnection()
@@ -927,7 +940,9 @@ func (s *Server) onConn(conn *clientConn) {
 			sessionVars.ConnectionInfo.Duration = float64(time.Since(connectedTime)) / float64(time.Millisecond)
 			err := authPlugin.OnConnectionEvent(context.Background(), plugin.Disconnect, sessionVars.ConnectionInfo)
 			if err != nil {
-				logutil.BgLogger().Warn("do connection event failed", zap.String("plugin", authPlugin.Name), zap.Error(err))
+				hack.Cold(func() {
+					logutil.BgLogger().Warn("do connection event failed", zap.String("plugin", authPlugin.Name), zap.Error(err))
+				})
 			}
 		}
 		return nil
