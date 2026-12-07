@@ -3334,3 +3334,21 @@ fn internal_session_variable_is_listed_globally_only() {
     assert!(rows(&mut session, "SHOW VARIABLES LIKE 'tidb_redact_log'").is_empty());
     assert!(rows(&mut session, "SHOW SESSION VARIABLES LIKE 'tidb_redact_log'").is_empty());
 }
+
+/// Go master `TestResetContextOfStmtTiKVShortCircuitExpression` (bb80c86a127):
+/// each statement copies the session's `tidb_enable_tikv_short_circuit_expression`
+/// into its context, and so into the pushed-down flags.
+#[test]
+fn reset_context_of_stmt_copies_tikv_short_circuit_expression() {
+    let mut session = Session::new();
+    let flag = tidb_sessionctx::statement_pushdown::FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION;
+    let context = session.statement_context(false);
+    assert!(!context.enable_tikv_short_circuit_expression());
+    assert_eq!(context.push_down_flags() & flag, 0);
+    session.run("SET tidb_enable_tikv_short_circuit_expression = ON").unwrap();
+    let context = session.statement_context(false);
+    assert!(context.enable_tikv_short_circuit_expression());
+    assert_eq!(context.push_down_flags() & flag, flag);
+    session.run("SET tidb_enable_tikv_short_circuit_expression = OFF").unwrap();
+    assert!(!session.statement_context(false).enable_tikv_short_circuit_expression());
+}

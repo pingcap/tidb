@@ -785,6 +785,10 @@ pub const TIDB_STMT_SUMMARY_REFRESH_INTERVAL: &str = "tidb_stmt_summary_refresh_
 /// Go `TiDBStmtSummaryHistorySize`.
 pub const TIDB_STMT_SUMMARY_HISTORY_SIZE: &str = "tidb_stmt_summary_history_size";
 
+/// Go master `TiDBEnableTiKVShortCircuitExpression` (bb80c86a127): whether
+/// TiKV evaluates pushed-down expressions with short circuits.
+pub const TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION: &str = "tidb_enable_tikv_short_circuit_expression";
+
 /// Go `TiDBStorageClassTransitionHistorySize`: the number of ended
 /// storage-class transitions retained in the system history table.
 pub const TIDB_STORAGE_CLASS_TRANSITION_HISTORY_SIZE: &str = "tidb_storage_class_transition_history_size";

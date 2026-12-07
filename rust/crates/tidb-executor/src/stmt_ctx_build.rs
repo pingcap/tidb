@@ -60,6 +60,8 @@ pub struct StatementVarSnapshot {
     stable_result_mode: bool,
     /// `tidb_ignore_inlist_plan_digest`.
     ignore_inlist_plan_digest: bool,
+    /// Go master `SessionVars.EnableTiKVShortCircuitExpression`.
+    enable_tikv_short_circuit_expression: bool,
     sysdate_is_now: bool,
     timestamp: Option<f64>,
     sql_mode: tidb_mysql::SqlMode,
@@ -1153,6 +1155,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .session_vars()
                 .get_system(tidb_vardef::tidb_vars::TIDB_IGNORE_INLIST_PLAN_DIGEST)
                 .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1"),
+            enable_tikv_short_circuit_expression: self
+                .session_vars()
+                .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION)
+                .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1"),
             sysdate_is_now: self.session_vars().sysdate_is_now(),
             // Only an explicit override: this snapshot outlives the statement,
             // and the hook's live answer would pin `NOW()` to its first read.
@@ -1960,6 +1966,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     ))
                     .with_enable_stable_result_mode(snapshot.stable_result_mode)
                     .with_ignore_inlist_plan_digest(snapshot.ignore_inlist_plan_digest)
+                    .with_enable_tikv_short_circuit_expression(snapshot.enable_tikv_short_circuit_expression)
                     .with_brief_binary_plan(!self.binary_prepared_execution_ref())
                     .with_in_execute(*self.in_execute_ref())
                     .with_allow_write_row_id(allow_write_row_id)
@@ -2142,6 +2149,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 ))
                 .with_enable_stable_result_mode(snapshot.stable_result_mode)
                 .with_ignore_inlist_plan_digest(snapshot.ignore_inlist_plan_digest)
+                .with_enable_tikv_short_circuit_expression(snapshot.enable_tikv_short_circuit_expression)
                 .with_brief_binary_plan(!self.binary_prepared_execution_ref())
                 .with_in_execute(*self.in_execute_ref())
                 .with_allow_write_row_id(allow_write_row_id)

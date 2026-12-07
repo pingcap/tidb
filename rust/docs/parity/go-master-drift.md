@@ -8,7 +8,7 @@ A second, function-level list: `python3 -I rust/scripts/go-func-drift.py ../goma
 
 ## Verified gaps
 
-Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `tidb_vars.go` sysvar names `tidb-vardef` lacks (12 on 2026-12-07: `tidb_dml_max_execution_time` (defined outside vardef), `tidb_enable_shared_lock_upgrade`, `tidb_enable_tikv_short_circuit_expression`, `tidb_txn_file_min_mutation_size`, the seven `tidb_exp_embed_*` keys and base, `tidb_ttl_enable_index_scan`) and compares literal defaults (0 of 183 differ); its baseline ratchets both counts.
+Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `tidb_vars.go` sysvar names `tidb-vardef` lacks (11 on 2026-12-07: `tidb_dml_max_execution_time` (defined outside vardef), `tidb_enable_shared_lock_upgrade`, `tidb_txn_file_min_mutation_size`, the seven `tidb_exp_embed_*` keys and base, `tidb_ttl_enable_index_scan`) and compares literal defaults (0 of 183 differ); its baseline ratchets both counts.
 
 Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/integrationtest`, the two topics Go master dropped copied in; 2026-11-28 at 727915525b9): each row below is a statement that diverges from, or is refused against, Go master's recording.
 
@@ -73,7 +73,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 880120aa23f 2026-09-11 2/2 ingestor: wait for global-sort buffers before resizing (#70944)
 - 22958d6535e 2026-09-14 4/4 importer: add disk quota support for IMPORT INTO SELECT FROM (#71048)
 - 773fbc3b160 2026-09-20 1/1 lightning: support OSS sources and preserve OSS URIs (#71316)
-- bb80c86a127 2026-09-22 4/4 sessionctx: add a switch for TiKV short-circuit expression evaluation (#70272)
 - 64e8c4c05ec 2026-09-22 1/1 ddl: preserve replica counts for superseded storage class transitions (#71366)
 - 13103a00793 2026-09-23 3/3 lightning: check downstream table after create failure (#71497)
 - bc2f3a5f675 2026-09-23 1/1 ddl: propagate table range scan error in distributed add index (#71522)

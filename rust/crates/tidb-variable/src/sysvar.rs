@@ -2000,6 +2000,17 @@ mod tests {
         assert_eq!(sv.validate("99999").unwrap().value, "99999");
     }
 
+    /// Go master `TestVarsutil`'s bb80c86a127 case: a GLOBAL | SESSION
+    /// boolean, OFF by default, SET_VAR-hint updatable.
+    #[test]
+    fn tikv_short_circuit_expression() {
+        let sv = get_sys_var("tidb_enable_tikv_short_circuit_expression").unwrap();
+        assert_eq!(sv.scope, SCOPE_GLOBAL | SCOPE_SESSION);
+        assert_eq!(sv.var_type, TypeFlag::Bool);
+        assert_eq!(sv.value, "OFF");
+        assert!(crate::hint_updatable_vars::is_hint_updatable_verified("tidb_enable_tikv_short_circuit_expression"));
+    }
+
     /// Go `TestDMLMaxExecutionTime` (b82bed1eca2).
     #[test]
     fn dml_max_execution_time() {

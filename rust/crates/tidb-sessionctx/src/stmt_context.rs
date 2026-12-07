@@ -2760,6 +2760,11 @@ pub struct StmtContextData {
     /// their IN lists in the normalized plan text (Go
     /// `vardef.IgnoreInlistPlanDigest`).
     ignore_inlist_plan_digest: bool,
+    /// Go master `EnableTiKVShortCircuitExpression` (bb80c86a127): the
+    /// session's `tidb_enable_tikv_short_circuit_expression` at
+    /// `ResetContextOfStmt`, pushed down as
+    /// `FlagEnableTiKVShortCircuitExpression`.
+    enable_tikv_short_circuit_expression: bool,
     /// Whether executor construction installed a physical table reader for
     /// this statement. Go records the corresponding table IDs while building
     /// those readers; `SLEEP` needs only the empty/non-empty distinction when
@@ -3884,6 +3889,14 @@ context_configuration! {
         self
     }
 
+    /// Go master `ResetContextOfStmt`'s
+    /// `sc.EnableTiKVShortCircuitExpression = vars.EnableTiKVShortCircuitExpression`.
+    #[must_use]
+    pub fn with_enable_tikv_short_circuit_expression(mut self, enabled: bool) -> Self {
+        self.enable_tikv_short_circuit_expression = enabled;
+        self
+    }
+
     /// Installs the existing statement phase notification.
     pub fn with_statement_phase_observer(
         mut self,
@@ -4916,6 +4929,7 @@ impl StmtContext {
             statement_class: StatementClass::Other,
             enable_stable_result_mode: false,
             ignore_inlist_plan_digest: tidb_vardef::defaults::DEF_TIDB_IGNORE_INLIST_PLAN_DIGEST,
+            enable_tikv_short_circuit_expression: tidb_vardef::defaults::DEF_TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION,
             has_physical_table_reader: cells.has_physical_table_reader,
             chunk_alloc_valid: cells.chunk_alloc_valid,
             chunk_allocator: None,
@@ -5041,6 +5055,12 @@ impl StmtContext {
     #[must_use]
     pub fn statement_class(&self) -> StatementClass {
         self.statement_class
+    }
+
+    /// Go master `sc.EnableTiKVShortCircuitExpression`.
+    #[must_use]
+    pub fn enable_tikv_short_circuit_expression(&self) -> bool {
+        self.enable_tikv_short_circuit_expression
     }
 
     /// Go `vardef.IgnoreInlistPlanDigest`.
@@ -5261,6 +5281,7 @@ impl StmtContext {
             },
             in_load_data_stmt: self.statement_class == StatementClass::LoadData,
             in_restricted_sql: false,
+            enable_tikv_short_circuit_expression: self.enable_tikv_short_circuit_expression,
         })
     }
 
