@@ -4458,13 +4458,21 @@ func (b *PlanBuilder) bindSkipScanHints(ds *logicalop.DataSource, tblName ast.CI
 		}
 		forced = hint
 	}
-	if forced != nil {
-		ds.SkipScanHint = forced.IndexHint.IndexNames[0].L
-		if !ds.MarkSkipScanHintPath(ds.AllPossibleAccessPaths) && (ds.TableInfo.GetPartitionInfo() == nil ||
-			ds.TableInfo.FindIndexByName(ds.SkipScanHint) == nil) {
-			warn(fmt.Sprintf("skip_scan(%s) is inapplicable because the named index is unavailable", forced.IndexString()))
-			ds.SkipScanHint = ""
-		}
+	if forced == nil {
+		return
+	}
+	ds.SkipScanHint = forced.IndexHint.IndexNames[0].L
+	if ds.MarkSkipScanHintPath(ds.AllPossibleAccessPaths) {
+		return
+	}
+
+	// Static pruning can rebuild the paths with different index hints per partition.
+	// An index excluded by visibility or schema state cannot appear in those paths.
+	rebuildPartitionPaths := ds.TableInfo.GetPartitionInfo() != nil && b.optFlag&rule.FlagPartitionProcessor != 0
+	idx := ds.TableInfo.FindIndexByName(ds.SkipScanHint)
+	if !rebuildPartitionPaths || idx == nil || idx.State != model.StatePublic ||
+		(idx.Invisible && !b.ctx.GetSessionVars().OptimizerUseInvisibleIndexes) {
+		ds.WarnUnavailableSkipScanHint()
 	}
 }
 

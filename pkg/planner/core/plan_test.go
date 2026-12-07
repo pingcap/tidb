@@ -228,6 +228,45 @@ func TestSkipScanHints(t *testing.T) {
 	tk.MustExec("insert into skip_hints values " + strings.Join(values, ","))
 	tk.MustExec("analyze table skip_hints")
 
+	t.Run("partitioned index availability", func(t *testing.T) {
+		defaultPruneMode := tk.MustQuery("select @@tidb_partition_prune_mode").Rows()[0][0].(string)
+		t.Cleanup(func() {
+			tk.MustExec("set tidb_partition_prune_mode = '" + defaultPruneMode + "', tidb_opt_use_invisible_indexes = default")
+		})
+		tk.MustExec("create table skip_partitioned (g int, n int, key idx(g, n) invisible, unique key global_idx(n) global) partition by hash(g) partitions 2")
+		tk.MustExec("insert into skip_partitioned select g, n from skip_hints")
+		tk.MustExec("analyze table skip_partitioned")
+		explain := func(index string) string {
+			t.Helper()
+			return tk.MustQuery("explain format='brief' select /*+ skip_scan(s, " + index + ") */ g, n from skip_partitioned s").String()
+		}
+		warnings := func() string {
+			t.Helper()
+			return tk.MustQuery("show warnings").String()
+		}
+		const unavailable = "is inapplicable because the named index is unavailable"
+		for _, tc := range []struct{ mode, operator string }{
+			{"static", "PartitionUnion"},
+			{"dynamic", "partition:all"},
+		} {
+			t.Run(tc.mode, func(t *testing.T) {
+				tk.MustExec("set tidb_partition_prune_mode = '" + tc.mode + "', tidb_opt_use_invisible_indexes = OFF")
+				plan := explain("idx")
+				require.Contains(t, plan, tc.operator)
+				require.Equal(t, 1, strings.Count(warnings(), "skip_scan(test.s, idx) "+unavailable))
+
+				tk.MustExec("set tidb_opt_use_invisible_indexes = ON")
+				explain("idx")
+				require.NotContains(t, warnings(), "skip_scan")
+			})
+		}
+		t.Run("unavailable in both static partitions", func(t *testing.T) {
+			tk.MustExec("set tidb_partition_prune_mode = 'static'")
+			require.Contains(t, explain("global_idx"), "PartitionUnion")
+			require.Equal(t, 1, strings.Count(warnings(), "skip_scan(test.s, global_idx) "+unavailable))
+		})
+	})
+
 	const query = " g, min(n) from skip_hints group by g"
 	explain := func(hints string) string {
 		t.Helper()
@@ -420,6 +459,12 @@ func TestSkipScanHints(t *testing.T) {
 		require.Contains(t, baseline, "skip scan:true")
 		sawPruning, keptNamedIndex = false, false
 		const hint = "skip_scan(skip_prune, idx2)"
+		tk.MustExec("set tidb_opt_enable_skip_scan=OFF")
+		planWithoutSkipScan := pruneExplain(hint)
+		require.NotContains(t, planWithoutSkipScan, "skip scan:true")
+		require.NotContains(t, warnings(), "skip_scan")
+		tk.MustExec("set tidb_opt_enable_skip_scan=ON")
+		sawPruning, keptNamedIndex = false, false
 		plan := pruneExplain(hint)
 		require.True(t, sawPruning)
 		require.False(t, keptNamedIndex)

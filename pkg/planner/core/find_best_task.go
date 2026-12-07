@@ -2174,10 +2174,6 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 			currentCandidate.skipScanPrefixColumnCount = len(prop.SortItems)
 			currentCandidate.skipScanNDV = skipNDV
 			if path.ForceSkipScan {
-				if skipNDV >= path.CountAfterAccess {
-					ds.SCtx().GetSessionVars().StmtCtx.SetHintWarning("skip_scan is inapplicable because Skip Scan would scan as many rows as a full scan")
-					continue
-				}
 				currentCandidate.skipScanHinted = true
 				return []*candidatePath{currentCandidate}
 			}

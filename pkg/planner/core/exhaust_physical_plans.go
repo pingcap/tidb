@@ -1514,10 +1514,10 @@ func recordIndexJoinHintWarnings(p *logicalop.LogicalJoin, prop *property.Physic
 }
 
 func applyLogicalHintVarEigen(lp base.LogicalPlan, pp base.PhysicalPlan, childTasks []base.Task, task base.Task) (preferred bool) {
-	return applySkipScanHint(task) ||
-		applyLogicalJoinHint(lp, pp) ||
+	return applyLogicalJoinHint(lp, pp) ||
 		applyLogicalTopNAndLimitHint(lp, pp, childTasks) ||
-		applyLogicalAggregationHint(lp, pp, childTasks)
+		applyLogicalAggregationHint(lp, pp, childTasks) ||
+		applySkipScanHint(task)
 }
 
 func applySkipScanHint(task base.Task) bool {

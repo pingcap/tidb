@@ -426,6 +426,17 @@ func (ds *DataSource) MarkSkipScanHintPath(paths []*util.AccessPath) bool {
 	return false
 }
 
+// WarnUnavailableSkipScanHint reports and clears an unavailable SKIP_SCAN target.
+func (ds *DataSource) WarnUnavailableSkipScanHint() {
+	tableName := ds.TableInfo.Name
+	if ds.TableAsName != nil && ds.TableAsName.L != "" {
+		tableName = *ds.TableAsName
+	}
+	ds.SCtx().GetSessionVars().StmtCtx.SetHintWarning(fmt.Sprintf(
+		"skip_scan(%s.%s, %s) is inapplicable because the named index is unavailable", ds.DBName, tableName, ds.SkipScanHint))
+	ds.SkipScanHint = ""
+}
+
 // MatchesSkipScanPrefix checks the declared index prefix against the strict scan order.
 func (ds *DataSource) MatchesSkipScanPrefix(path *util.AccessPath, prop *property.PhysicalProperty) bool {
 	skip := prop.SkipScanInfo

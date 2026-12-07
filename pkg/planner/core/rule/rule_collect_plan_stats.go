@@ -230,7 +230,8 @@ func (c *CollectPredicateColumnsPoint) collectAndPruneDataSources(plan base.Logi
 
 // pruneIndexesForDataSource prunes indexes for a single DataSource if needed.
 func pruneIndexesForDataSource(ds *logicalop.DataSource, keptIndexIDs map[int64]map[int64]struct{}) {
-	threshold := ds.SCtx().GetSessionVars().OptIndexPruneThreshold
+	vars := ds.SCtx().GetSessionVars()
+	threshold := vars.OptIndexPruneThreshold
 	// Early return if pruning is disabled (threshold < 0)
 	if threshold < 0 {
 		return
@@ -271,6 +272,18 @@ func pruneIndexesForDataSource(ds *logicalop.DataSource, keptIndexIDs map[int64]
 
 	// Only update if pruning actually occurred (paths changed)
 	if len(prunedPaths) < len(ds.AllPossibleAccessPaths) {
+		// Warn before replacing the paths, while the bound hint is still visible.
+		if ds.SkipScanHint != "" && !vars.StmtCtx.DisableSkipScan {
+			for _, path := range ds.AllPossibleAccessPaths {
+				if !path.ForceSkipScan {
+					continue
+				}
+				if _, kept := tableKeptIndexes[path.Index.ID]; !kept && vars.GetEnableSkipScan() {
+					vars.StmtCtx.SetHintWarning("skip_scan is inapplicable because the named index is missing from the remaining access paths")
+				}
+				break
+			}
+		}
 		// Union kept indexes instead of overwriting, to handle cases where the same physical table
 		// appears multiple times (e.g., self-joins, repeated subqueries). Each alias may keep different
 		// indexes, and we need to load stats for all indexes kept by any alias.
