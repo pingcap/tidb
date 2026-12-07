@@ -1696,27 +1696,20 @@ impl SessionExtendedInfoSchema {
         self.schema_mut().masking_policies = Arc::new(cache);
     }
 
-    /// Go `infoSchema.CloneMaskingPoliciesByTableColumn`.
-    pub fn clone_masking_policies_by_table_column(
-        &self,
-    ) -> std::collections::BTreeMap<
-        i64,
-        std::collections::BTreeMap<i64, tidb_model::MaskingPolicyInfo>,
-    > {
-        self.schema
-            .masking_policies
-            .clone_masking_policies_by_table_column()
-    }
-
     /// Go `infoSchema.MaskingPolicyByTableColumn`.
+    ///
+    /// # Errors
+    ///
+    /// The policies could not be loaded.
     pub fn masking_policy_by_table_column(
         &self,
+        ctx: &tidb_gocontext::Context,
         table_id: i64,
         column_id: i64,
-    ) -> Option<tidb_model::MaskingPolicyInfo> {
+    ) -> Result<Option<tidb_model::MaskingPolicyInfo>, tidb_terror::MysqlError> {
         self.schema
             .masking_policies
-            .masking_policy_by_table_column(table_id, column_id)
+            .masking_policy_by_table_column(ctx, table_id, column_id)
     }
 
     /// Go `infoSchema.MaskingPolicyByID`.
@@ -1725,16 +1718,69 @@ impl SessionExtendedInfoSchema {
     }
 
     /// Go `infoSchema.MaskingPolicyByName`.
+    ///
+    /// # Errors
+    ///
+    /// The policies could not be loaded.
     pub fn masking_policy_by_name(
         &self,
+        ctx: &tidb_gocontext::Context,
         name: &tidb_ast::CiString,
-    ) -> Option<tidb_model::MaskingPolicyInfo> {
-        self.schema.masking_policies.masking_policy_by_name(name)
+    ) -> Result<Option<tidb_model::MaskingPolicyInfo>, tidb_terror::MysqlError> {
+        self.schema.masking_policies.masking_policy_by_name(ctx, name)
     }
 
     /// Go `infoSchema.AllMaskingPolicies`.
-    pub fn all_masking_policies(&self) -> Vec<tidb_model::MaskingPolicyInfo> {
-        self.schema.masking_policies.all_masking_policies()
+    ///
+    /// # Errors
+    ///
+    /// The policies could not be loaded.
+    pub fn all_masking_policies(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<Vec<tidb_model::MaskingPolicyInfo>, tidb_terror::MysqlError> {
+        self.schema.masking_policies.all_masking_policies(ctx)
+    }
+
+    /// Go `infoSchema.HasMaskingPolicies`.
+    ///
+    /// # Errors
+    ///
+    /// The policies could not be loaded.
+    pub fn has_masking_policies(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<bool, tidb_terror::MysqlError> {
+        self.schema.masking_policies.has_masking_policies(ctx)
+    }
+
+    /// Go `MaskingPoliciesLoaded`: whether lookups can avoid internal SQL.
+    pub fn masking_policies_loaded(&self) -> bool {
+        self.schema.masking_policies.masking_policies_loaded()
+    }
+
+    /// Go `PreloadMaskingPolicies`.
+    ///
+    /// # Errors
+    ///
+    /// The load failed or `ctx` ended.
+    pub fn preload_masking_policies(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<(), tidb_terror::MysqlError> {
+        self.schema.masking_policies.preload_masking_policies(ctx)
+    }
+
+    /// Go `UpdateMaskingPolicySnapshotTS`.
+    pub fn update_masking_policy_snapshot_ts(&self, ts: u64) {
+        self.schema
+            .masking_policies
+            .update_masking_policy_snapshot_ts(ts);
+    }
+
+    /// Go `MaskingPolicySnapshotTS`.
+    pub fn masking_policy_snapshot_ts(&self) -> u64 {
+        self.schema.masking_policies.masking_policy_snapshot_ts()
     }
 
     /// Go `InfoSchema.SchemaByID`: the schema with `id`, stored or memory.

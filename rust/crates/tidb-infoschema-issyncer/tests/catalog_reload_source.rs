@@ -1584,8 +1584,8 @@ fn test_repair_table_worker_and_reload_share_one_loader() {
     assert_eq!(count, 1, "the shared Loader applies the version once");
 }
 
-/// Go `TestMaskingPolicyReorganizingColumn` / its V1 probe: V1's
-/// applyTableUpdate resets; applyTableUpdateV2 does not. Policy jobs reset both.
+/// Go `TestMaskingPolicyReorganizingColumn` / its V1 probe: Go master's
+/// applyTableUpdate and applyTableUpdateV2 both reset, as policy jobs do.
 #[test]
 fn test_masking_policy_reorganizing_column_cache() {
     use std::sync::{
@@ -1604,6 +1604,7 @@ fn test_masking_policy_reorganizing_column_cache() {
             Ok(Vec::new())
         }
     }
+    let ctx = tidb_gocontext::Context::background();
     for use_v2 in [false, true] {
         let (mut snapshot, mut catalog) = started_cluster();
         catalog.set_uses_infoschema_v2(use_v2);
@@ -1614,24 +1615,24 @@ fn test_masking_policy_reorganizing_column_cache() {
             Ok(Box::new(EmptySession))
         });
         catalog.set_masking_policy_factory(factory);
-        assert!(catalog.all_masking_policies().is_empty());
+        assert!(catalog.all_masking_policies(&ctx).unwrap().is_empty());
         snapshot.commit_diff(
             101,
             &diff_json(101, ActionType::ACTION_MODIFY_COLUMN, 3, 77),
         );
         let next = reload_cluster_catalog(&mut snapshot, &catalog, None).unwrap();
         let next = next.catalog().unwrap();
-        assert!(next.all_masking_policies().is_empty());
-        let expected = if use_v2 { 1 } else { 2 };
+        assert!(next.all_masking_policies(&ctx).unwrap().is_empty());
+        let expected = 2;
         assert_eq!(calls.load(Ordering::SeqCst), expected);
         snapshot.commit_diff(
             102,
             &diff_json(102, ActionType::ACTION_ALTER_MASKING_POLICY, 3, 77),
         );
         let changed = reload_cluster_catalog(&mut snapshot, next, None).unwrap();
-        assert!(changed.catalog().unwrap().all_masking_policies().is_empty());
+        assert!(changed.catalog().unwrap().all_masking_policies(&ctx).unwrap().is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), expected + 1);
-        assert!(catalog.all_masking_policies().is_empty());
+        assert!(catalog.all_masking_policies(&ctx).unwrap().is_empty());
         assert_eq!(
             calls.load(Ordering::SeqCst),
             expected + 1,

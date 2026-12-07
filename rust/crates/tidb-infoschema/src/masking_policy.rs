@@ -1,12 +1,15 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 
-//! Go `pkg/infoschema/infoschema.go`: snapshot-aware lazy masking policies.
+//! Go `pkg/infoschema/masking_policy.go` and `masking_policy_loader.go`:
+//! snapshot-aware lazy masking policies.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, Mutex};
-use tidb_ast::{CiString, MaskingPolicyRestrictOps};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tidb_ast::CiString;
+use tidb_gocontext::{Context, CtxError};
 use tidb_datatype::Datum;
-use tidb_model::{MaskingPolicyInfo, MaskingPolicyStatus, MaskingPolicyType, SchemaState};
+use tidb_model::MaskingPolicyInfo;
 use tidb_terror::MysqlError;
 
 /// Go `factory`'s session resource. Dropping it closes the acquired resource.
@@ -24,49 +27,93 @@ pub trait MaskingPolicySession: Send {
 pub type MaskingPolicySessionFactory =
     Arc<dyn Fn() -> Result<Box<dyn MaskingPolicySession>, MysqlError> + Send + Sync>;
 
-#[derive(Clone, Debug, Default)]
-struct State {
-    loaded: bool,
-    loading: bool,
-    policies: BTreeMap<i64, BTreeMap<i64, MaskingPolicyInfo>>,
+/// Go `maskingPolicyLoadTimeout`: bounds one policy lookup, including the
+/// time spent waiting for a load owned by another caller.
+pub const MASKING_POLICY_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Go `ctx.Err()` as the error a lookup returns.
+fn ctx_error(err: CtxError) -> MysqlError {
+    MysqlError::unknown(err.to_string())
 }
 
-/// Go `infoSchema`'s masking-policy mutex, map and loading channel.
+/// Go `maskingPolicyLoad`: one load attempt. `err` is set before `done` is
+/// closed.
+#[derive(Debug)]
+struct MaskingPolicyLoad {
+    done_tx: Mutex<Option<crossbeam_channel::Sender<()>>>,
+    done: crossbeam_channel::Receiver<()>,
+    err: Mutex<Option<MysqlError>>,
+}
+
+impl MaskingPolicyLoad {
+    fn new() -> Self {
+        let (done_tx, done) = crossbeam_channel::bounded(0);
+        Self {
+            done_tx: Mutex::new(Some(done_tx)),
+            done,
+            err: Mutex::new(None),
+        }
+    }
+
+    /// Go `load.err = err; close(load.done)`.
+    fn finish(&self, err: Option<MysqlError>) {
+        *self
+            .err
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = err;
+        self.done_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct State {
+    /// Go `maskingPoliciesLoaded`.
+    loaded: bool,
+    /// Go `maskingPoliciesLoad`: non-nil while a load is in progress.
+    load: Option<Arc<MaskingPolicyLoad>>,
+    /// Go `maskingPolicyTableColumnMap`.
+    policies: BTreeMap<i64, BTreeMap<i64, MaskingPolicyInfo>>,
+    /// Go `maskingPolicySnapshotTS`.
+    snapshot_ts: u64,
+}
+
+/// Go `infoSchema`'s masking-policy mutex, map and load state.
 #[derive(Default)]
 pub struct MaskingPolicyCache {
     state: Mutex<State>,
-    loaded: Condvar,
     factory: Option<MaskingPolicySessionFactory>,
-    snapshot_ts: u64,
 }
 
 impl std::fmt::Debug for MaskingPolicyCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MaskingPolicyCache")
-            .field("snapshot_ts", &self.snapshot_ts)
+            .field("snapshot_ts", &self.lock().snapshot_ts)
             .finish_non_exhaustive()
     }
 }
 
 impl MaskingPolicyCache {
-    /// Go `Builder.InitWithOldInfoSchema`: copy maps and loaded state, never
-    /// the in-flight loading channel. Session snapshots share this cache;
-    /// only a builder creates an independent copy.
-    pub fn clone_for_builder(&self) -> Self {
-        let mut state = self
-            .state
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if state.loading {
+    }
+
+    /// Go `Builder.InitWithOldInfoSchema`: copy maps, loaded state and
+    /// snapshot TS, never the in-flight load. Session snapshots share this
+    /// cache; only a builder creates an independent copy.
+    pub fn clone_for_builder(&self) -> Self {
+        let mut state = self.lock().clone();
+        if state.load.is_some() {
             state.loaded = false;
         }
-        state.loading = false;
+        state.load = None;
         Self {
             state: Mutex::new(state),
-            loaded: Condvar::new(),
             factory: self.factory.clone(),
-            snapshot_ts: self.snapshot_ts,
         }
     }
 
@@ -77,113 +124,174 @@ impl MaskingPolicyCache {
         ts: u64,
     ) -> Self {
         self.factory = factory;
-        self.snapshot_ts = ts;
+        self.set_snapshot_ts(ts);
         self
     }
 
-    /// Go `Builder.Build`: snapshot used by a later lazy load.
+    /// Go `Builder.Build`: `maskingPolicySnapshotTS = schemaTS`.
     pub fn set_snapshot_ts(&mut self, ts: u64) {
-        self.snapshot_ts = ts;
-    }
-
-    /// Go `infoSchema.resetMaskingPolicyCache` on the builder's new image.
-    pub fn reset_masking_policy_cache(&mut self) {
-        *self
-            .state
+        self.state
             .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = State::default();
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot_ts = ts;
     }
 
-    /// Go `infoSchema.loadMaskingPoliciesIfNeeded`: one reader loads, others
-    /// wait. A generic failure is retried on the next access, a missing table
-    /// is an empty loaded cache until the next schema reset.
-    fn load_masking_policies_if_needed(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if state.loaded {
-                return;
-            }
-            let Some(factory) = &self.factory else {
-                state.loaded = true;
-                return;
-            };
-            if state.loading {
-                state = self
-                    .loaded
-                    .wait(state)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                continue;
-            }
-            state.loading = true;
-            drop(state);
-            let result = load_masking_policies(factory, self.snapshot_ts);
-            state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match result {
-                Ok(policies) if !state.loaded => {
-                    let mut map = BTreeMap::<_, BTreeMap<_, _>>::new();
-                    for policy in policies {
-                        map.entry(policy.table_id)
-                            .or_default()
-                            .insert(policy.column_id, policy);
-                    }
-                    state.policies = map;
-                    state.loaded = true;
-                }
-                Err(error)
-                    if error.identity
-                        == Some(crate::infoschema_errors::ERR_TABLE_NOT_EXISTS.identity()) =>
-                {
-                    state.loaded = true
-                }
-                // Do not log arbitrary storage error text (it may contain credentials).
-                Err(_) | Ok(_) => {}
-            }
-            state.loading = false;
-            self.loaded.notify_all();
-            return;
+    /// Go `UpdateMaskingPolicySnapshotTS`: advance the policy read time after
+    /// the caller has verified that this schema version is valid at `ts`.
+    pub fn update_masking_policy_snapshot_ts(&self, ts: u64) {
+        let mut state = self.lock();
+        if ts > state.snapshot_ts {
+            state.snapshot_ts = ts;
         }
     }
 
-    /// Go `infoSchema.CloneMaskingPoliciesByTableColumn`.
-    pub fn clone_masking_policies_by_table_column(
-        &self,
-    ) -> BTreeMap<i64, BTreeMap<i64, MaskingPolicyInfo>> {
-        self.load_masking_policies_if_needed();
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .policies
-            .clone()
+    /// Go `MaskingPolicySnapshotTS`.
+    pub fn masking_policy_snapshot_ts(&self) -> u64 {
+        self.lock().snapshot_ts
+    }
+
+    /// Go `applyMaskingPolicyChange` / `refreshMaskingPoliciesForTableIDs` on
+    /// the builder's new image.
+    pub fn reset_masking_policy_cache(&mut self) {
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.loaded = false;
+        state.policies = BTreeMap::new();
+        state.load = None;
+    }
+
+    /// Go `MaskingPoliciesLoaded`: whether lookups can avoid internal SQL.
+    pub fn masking_policies_loaded(&self) -> bool {
+        self.lock().loaded || self.factory.is_none()
+    }
+
+    /// Go `PreloadMaskingPolicies`: load before the schema is published.
+    ///
+    /// # Errors
+    ///
+    /// The load failed or `ctx` ended.
+    pub fn preload_masking_policies(&self, ctx: &Context) -> Result<(), MysqlError> {
+        self.load_masking_policies(ctx)
+    }
+
+    /// Go `infoSchema.loadMaskingPoliciesIfNeeded`.
+    fn load_masking_policies_if_needed(&self, ctx: &Context) -> Result<(), MysqlError> {
+        self.load_masking_policies(ctx)
+    }
+
+    /// Go `infoSchema.loadMaskingPolicies`: only one caller loads, others
+    /// wait for it.
+    fn load_masking_policies(&self, ctx: &Context) -> Result<(), MysqlError> {
+        let mut deadline: Option<Instant> = None;
+        loop {
+            let mut state = self.lock();
+            if state.loaded {
+                return Ok(());
+            }
+            if let Some(err) = ctx.err() {
+                return Err(ctx_error(err));
+            }
+            let Some(factory) = &self.factory else {
+                state.loaded = true;
+                return Ok(());
+            };
+            let deadline =
+                *deadline.get_or_insert_with(|| Instant::now() + MASKING_POLICY_LOAD_TIMEOUT);
+            if let Some(load) = state.load.clone() {
+                drop(state);
+                let timer = crossbeam_channel::at(deadline);
+                let ctx_done = ctx.done();
+                crossbeam_channel::select! {
+                    recv(load.done) -> _ => {}
+                    recv(ctx_done) -> _ => {
+                        return Err(ctx_error(ctx.err().unwrap_or(CtxError::Canceled)));
+                    }
+                    recv(timer) -> _ => return Err(ctx_error(CtxError::DeadlineExceeded)),
+                }
+                // A failed attempt fails everyone who waited for it. Only
+                // requests arriving after it has finished start a new one.
+                let err = load
+                    .err
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(err) = err {
+                    return Err(err);
+                }
+                continue;
+            }
+            let load = Arc::new(MaskingPolicyLoad::new());
+            state.load = Some(Arc::clone(&load));
+            let snapshot_ts = state.snapshot_ts;
+            drop(state);
+
+            let mut result = load_masking_policies_with_table_ids(factory, &[], snapshot_ts);
+            let caller_err = ctx.err();
+            if let Some(err) = caller_err {
+                result = Err(ctx_error(err));
+            }
+
+            let mut state = self.lock();
+            let err = match result {
+                Err(err) if is_masking_policy_table_not_ready(&err) => {
+                    // The table may not be available during bootstrap or
+                    // upgrade. Stop retrying on this image; the next schema
+                    // reload re-evaluates.
+                    state.loaded = true;
+                    None
+                }
+                // Keep loaded=false so future requests can retry. Do not log
+                // arbitrary storage error text (it may contain credentials).
+                Err(err) => Some(err),
+                Ok(policies) => {
+                    if !state.loaded {
+                        let mut map = BTreeMap::<_, BTreeMap<_, _>>::new();
+                        for policy in policies {
+                            map.entry(policy.table_id)
+                                .or_default()
+                                .insert(policy.column_id, policy);
+                        }
+                        state.policies = map;
+                        state.loaded = true;
+                    }
+                    None
+                }
+            };
+            // The loader's own cancellation is not a result of the load, so
+            // its waiters retry within their remaining budget.
+            load.finish(if caller_err.is_none() { err.clone() } else { None });
+            state.load = None;
+            drop(state);
+            return err.map_or(Ok(()), Err);
+        }
     }
 
     /// Go `infoSchema.MaskingPolicyByTableColumn`.
+    ///
+    /// # Errors
+    ///
+    /// The policies could not be loaded.
     pub fn masking_policy_by_table_column(
         &self,
+        ctx: &Context,
         table_id: i64,
         column_id: i64,
-    ) -> Option<MaskingPolicyInfo> {
-        self.load_masking_policies_if_needed();
-        self.state
+    ) -> Result<Option<MaskingPolicyInfo>, MysqlError> {
+        self.load_masking_policies_if_needed(ctx)?;
+        Ok(self
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .policies
-            .get(&table_id)?
-            .get(&column_id)
-            .cloned()
+            .get(&table_id)
+            .and_then(|columns| columns.get(&column_id))
+            .cloned())
     }
 
-    /// Go `infoSchema.MaskingPolicyByID`.
+    /// Go `infoSchema.MaskingPolicyByID`: a load failure reads as no policy.
     pub fn masking_policy_by_id(&self, id: i64) -> Option<MaskingPolicyInfo> {
-        self.load_masking_policies_if_needed();
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let _ = self.load_masking_policies_if_needed(&Context::background());
+        self.lock()
             .policies
             .values()
             .flat_map(|columns| columns.values())
@@ -191,49 +299,89 @@ impl MaskingPolicyCache {
             .cloned()
     }
 
-    /// Go `infoSchema.MaskingPolicyByName`: ambiguous names return no policy.
-    pub fn masking_policy_by_name(&self, name: &CiString) -> Option<MaskingPolicyInfo> {
-        self.load_masking_policies_if_needed();
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// Go `infoSchema.MaskingPolicyByName`: policy names are unique only per
+    /// table, so ambiguous names return no policy.
+    ///
+    /// # Errors
+    ///
+    /// The policies could not be loaded.
+    pub fn masking_policy_by_name(
+        &self,
+        ctx: &Context,
+        name: &CiString,
+    ) -> Result<Option<MaskingPolicyInfo>, MysqlError> {
+        self.load_masking_policies_if_needed(ctx)?;
+        let state = self.lock();
         let mut found = state
             .policies
             .values()
             .flat_map(|columns| columns.values())
             .filter(|p| p.name.lowercase() == name.lowercase());
-        let policy = found.next()?.clone();
-        if found.next().is_some() {
+        let Some(policy) = found.next() else {
+            return Ok(None);
+        };
+        Ok(if found.next().is_some() {
             None
         } else {
-            Some(policy)
-        }
+            Some(policy.clone())
+        })
     }
 
-    /// Go `infoSchema.AllMaskingPolicies`: stable lowercase-name / ID order.
-    pub fn all_masking_policies(&self) -> Vec<MaskingPolicyInfo> {
-        self.load_masking_policies_if_needed();
+    /// Go `infoSchema.AllMaskingPolicies`: name, then ID order.
+    ///
+    /// # Errors
+    ///
+    /// The policies could not be loaded.
+    pub fn all_masking_policies(&self, ctx: &Context) -> Result<Vec<MaskingPolicyInfo>, MysqlError> {
+        self.load_masking_policies_if_needed(ctx)?;
         let mut policies: Vec<_> = self
-            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .policies
             .values()
             .flat_map(|columns| columns.values().cloned())
             .collect();
-        policies.sort_by(|a, b| {
-            a.name
-                .lowercase()
-                .cmp(b.name.lowercase())
-                .then(a.id.cmp(&b.id))
-        });
-        policies
+        sort_masking_policies(&mut policies);
+        Ok(policies)
+    }
+
+    /// Go `infoSchema.HasMaskingPolicies`.
+    ///
+    /// # Errors
+    ///
+    /// The policies could not be loaded.
+    pub fn has_masking_policies(&self, ctx: &Context) -> Result<bool, MysqlError> {
+        self.load_masking_policies_if_needed(ctx)?;
+        Ok(!self.lock().policies.is_empty())
     }
 }
 
-/// Go `needRefreshMaskingPoliciesForTableDiff`.
-pub fn need_refresh_masking_policies_for_table_diff(tp: tidb_model::ActionType) -> bool {
+/// Go `sortMaskingPolicies`: by name, then by ID.
+pub fn sort_masking_policies(policies: &mut [MaskingPolicyInfo]) {
+    policies.sort_by(|a, b| {
+        a.name
+            .lowercase()
+            .cmp(b.name.lowercase())
+            .then(a.id.cmp(&b.id))
+    });
+}
+
+/// Go `isMaskingPolicyTableNotReady`.
+fn is_masking_policy_table_not_ready(err: &MysqlError) -> bool {
+    err.identity == Some(crate::infoschema_errors::ERR_TABLE_NOT_EXISTS.identity())
+}
+
+/// Go `needRefreshMaskingPoliciesForTableDiff`: the diff's action or one
+/// of its sub-actions moves or drops a table's policies.
+pub fn need_refresh_masking_policies_for_table_diff(diff: &tidb_model::SchemaDiff) -> bool {
+    masking_policy_table_action(diff.action_type)
+        || diff
+            .sub_action_types
+            .iter()
+            .any(|tp| masking_policy_table_action(*tp))
+}
+
+/// Go `maskingPolicyTableAction`.
+pub fn masking_policy_table_action(tp: tidb_model::ActionType) -> bool {
     use tidb_model::ActionType as A;
     matches!(
         tp,
@@ -241,16 +389,25 @@ pub fn need_refresh_masking_policies_for_table_diff(tp: tidb_model::ActionType) 
             | A::ACTION_ALTER_MASKING_POLICY
             | A::ACTION_DROP_MASKING_POLICY
             | A::ACTION_DROP_TABLE
+            | A::ACTION_DROP_MATERIALIZED_VIEW
+            | A::ACTION_DROP_MATERIALIZED_VIEW_LOG
+            | A::ACTION_RECOVER_TABLE
+            | A::ACTION_TRUNCATE_TABLE
+            | A::ACTION_EXCHANGE_TABLE_PARTITION
             | A::ACTION_DROP_COLUMN
             | A::ACTION_MODIFY_COLUMN
             | A::ACTION_RENAME_TABLE
             | A::ACTION_RENAME_TABLES
-            | A::ACTION_TRUNCATE_TABLE
-            | A::ACTION_DROP_SCHEMA
+            | A::ACTION_ALTER_TABLE_PARTITIONING
+            | A::ACTION_REMOVE_PARTITIONING
     )
 }
 
-/// Go `LoadMaskingPolicies`.
+/// Go `LoadMaskingPolicies`: all policies at the current snapshot.
+///
+/// # Errors
+///
+/// The resource or the query failed.
 pub fn load_masking_policies(
     factory: &MaskingPolicySessionFactory,
     snapshot_ts: u64,
@@ -268,7 +425,7 @@ pub fn normalize_masking_policy_table_ids(table_ids: &[i64]) -> (Vec<i64>, bool)
 
 /// Go `buildLoadMaskingPoliciesQuery`.
 pub fn build_load_masking_policies_query(table_ids: &[i64]) -> String {
-    let mut query = "SELECT policy_id, policy_name, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by\nFROM mysql.tidb_masking_policy".to_owned();
+    let mut query = tidb_meta_masking::select_sql();
     if !table_ids.is_empty() {
         query.push_str(" WHERE table_id IN (");
         query.push_str(&vec!["%?"; table_ids.len()].join(", "));
@@ -278,96 +435,61 @@ pub fn build_load_masking_policies_query(table_ids: &[i64]) -> String {
     query
 }
 
-/// Go `loadMaskingPoliciesWithTableIDs`: acquire/close one resource, query
-/// in batches of 1024 at the schema's snapshot, then order by IDs.
+/// Go `loadMaskingPoliciesWithTableIDs`: acquire and close one resource,
+/// query in batches of 1024 at the schema's snapshot, then order by IDs.
+///
+/// # Errors
+///
+/// The resource, the query or a row's decoding failed.
 pub fn load_masking_policies_with_table_ids(
     factory: &MaskingPolicySessionFactory,
     table_ids: &[i64],
     snapshot_ts: u64,
 ) -> Result<Vec<MaskingPolicyInfo>, MysqlError> {
+    const MAX_BATCH_SIZE: usize = 1024;
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/infoschema/beforeLoadMaskingPolicies",
+        &mut (),
+    );
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/mockLoadMaskingPoliciesError")
+        .is_some()
+    {
+        return Err(MysqlError::unknown("mock masking policy load error"));
+    }
     let session = factory()?;
-    let (ids, filtered) = normalize_masking_policy_table_ids(table_ids);
+    let (ids, has_filter) = normalize_masking_policy_table_ids(table_ids);
+    if has_filter && ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut policies = Vec::new();
-    let mut load = |ids: &[i64]| -> Result<(), MysqlError> {
+    let mut load_batch = |batch: &[i64]| -> Result<(), MysqlError> {
         for row in session.exec_restricted_sql(
             snapshot_ts,
-            &build_load_masking_policies_query(ids),
-            ids,
+            &build_load_masking_policies_query(batch),
+            batch,
         )? {
             policies.push(masking_policy_info_from_chunk_row(&row).map_err(MysqlError::unknown)?);
         }
         Ok(())
     };
-    if filtered {
-        for batch in ids.chunks(1024) {
-            load(batch)?;
+    if has_filter {
+        for batch in ids.chunks(MAX_BATCH_SIZE) {
+            load_batch(batch)?;
         }
     } else {
-        load(&[])?;
+        load_batch(&[])?;
     }
     policies.sort_by_key(|p| (p.table_id, p.column_id, p.id));
     Ok(policies)
 }
 
 /// Go `maskingPolicyInfoFromChunkRow`.
+///
+/// # Errors
+///
+/// The row does not decode (see `tidb_meta_masking`).
 pub fn masking_policy_info_from_chunk_row(row: &[Datum]) -> Result<MaskingPolicyInfo, String> {
-    let text = |index: usize| match &row[index] {
-        Datum::String(s) => String::from_utf8_lossy(s.bytes()).into_owned(),
-        Datum::Bytes(s) => String::from_utf8_lossy(s).into_owned(),
-        _ => String::new(),
-    };
-    let int = |index: usize| match row[index] {
-        Datum::Int(n) => n,
-        Datum::UInt(n) => n as i64,
-        _ => 0,
-    };
-    let mut policy = MaskingPolicyInfo::default();
-    policy.id = int(0);
-    policy.name = CiString::new(text(1));
-    policy.db_name = CiString::new(text(2));
-    policy.table_name = CiString::new(text(3));
-    policy.table_id = int(4);
-    policy.column_name = CiString::new(text(5));
-    policy.column_id = int(6);
-    policy.expression = text(7);
-    policy.status = match text(8).trim().to_uppercase().as_str() {
-        "ENABLE" | "ENABLED" => MaskingPolicyStatus::ENABLE,
-        "DISABLE" | "DISABLED" => MaskingPolicyStatus::DISABLE,
-        _ => return Err(format!("unknown masking policy status: {}", text(8))),
-    };
-    let mut ops = MaskingPolicyRestrictOps::default();
-    for token in text(10).trim().to_uppercase().split(',') {
-        let trimmed = token.trim();
-        if trimmed != "NONE" && !trimmed.is_empty() && !ops.insert_name(trimmed) {
-            return Err(format!("unknown masking policy restrict option: {token}"));
-        }
-    }
-    policy.restrict_ops = ops;
-    for (index, target) in [(11, &mut policy.created_at), (12, &mut policy.updated_at)] {
-        if let Datum::Time(time) = &row[index] {
-            *target = time
-                .clone()
-                .go_time(&chrono::Local)
-                .map_err(|err| err.to_string())?
-                .fixed_offset();
-        }
-    }
-    let tp = MaskingPolicyType::new(&text(9).trim().to_uppercase());
-    if ![
-        MaskingPolicyType::FULL,
-        MaskingPolicyType::PARTIAL,
-        MaskingPolicyType::NULL,
-        MaskingPolicyType::DATE,
-        MaskingPolicyType::CUSTOM,
-    ]
-    .contains(&tp)
-    {
-        return Err(format!("unknown masking policy type: {}", text(9)));
-    }
-    policy.masking_type = tp;
-    policy.created_by = text(13);
-    policy.state = SchemaState::PUBLIC;
-    Ok(policy)
+    tidb_meta_masking::decode_masking_policy_row(row)
 }
 
 #[cfg(test)]
@@ -385,21 +507,26 @@ mod tests {
         }
     }
 
+    fn cache_with(factory: impl Fn() -> Result<Box<dyn MaskingPolicySession>, MysqlError> + Send + Sync + 'static) -> MaskingPolicyCache {
+        MaskingPolicyCache::default().with_factory_and_ts(Some(Arc::new(factory)), 0)
+    }
+
+    fn bg() -> Context {
+        Context::background()
+    }
+
     /// Go `TestLoadMaskingPoliciesRetryOnGenericError`.
     #[test]
     fn test_load_masking_policies_retry_on_generic_error() {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&calls);
-        let cache = MaskingPolicyCache::default().with_factory_and_ts(
-            Some(Arc::new(move || {
-                count.fetch_add(1, Ordering::SeqCst);
-                Err(MysqlError::unknown("temporary load failure"))
-            })),
-            0,
-        );
+        let cache = cache_with(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Err(MysqlError::unknown("temporary load failure"))
+        });
         for n in 1..=2 {
-            cache.load_masking_policies_if_needed();
-            assert!(!cache.state.lock().unwrap().loaded);
+            assert!(cache.load_masking_policies_if_needed(&bg()).is_err());
+            assert!(!cache.lock().loaded);
             assert_eq!(calls.load(Ordering::SeqCst), n);
         }
     }
@@ -409,19 +536,17 @@ mod tests {
     fn test_load_masking_policies_no_retry_when_table_not_ready() {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&calls);
-        let cache = MaskingPolicyCache::default().with_factory_and_ts(
-            Some(Arc::new(move || {
-                count.fetch_add(1, Ordering::SeqCst);
-                Err(MysqlError::from_terror(
-                    &crate::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&["mysql".into(), "tidb_masking_policy".into()]),
-                ))
-            })),
-            0,
-        );
-        cache.load_masking_policies_if_needed();
-        assert!(cache.state.lock().unwrap().loaded);
-        cache.load_masking_policies_if_needed();
+        let cache = cache_with(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Err(MysqlError::from_terror(
+                &crate::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                    .gen_with_stack_by_args(&["mysql".into(), "tidb_masking_policy".into()]),
+            ))
+        });
+        cache.load_masking_policies_if_needed(&bg()).unwrap();
+        assert!(cache.lock().loaded);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        cache.load_masking_policies_if_needed(&bg()).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -430,7 +555,7 @@ mod tests {
     fn test_init_with_old_info_schema_copies_masking_loaded_state() {
         let old = MaskingPolicyCache::default();
         {
-            let mut state = old.state.lock().unwrap();
+            let mut state = old.lock();
             state.loaded = true;
             state
                 .policies
@@ -438,12 +563,9 @@ mod tests {
                 .or_default()
                 .insert(7, policy(1, 42, 7, "p"));
         }
-        let mut new = old.clone_for_builder();
-        assert!(new.state.lock().unwrap().loaded);
-        assert_eq!(new.masking_policy_by_table_column(42, 7).unwrap().id, 1);
-        new.reset_masking_policy_cache();
-        assert!(new.all_masking_policies().is_empty());
-        assert_eq!(old.all_masking_policies().len(), 1);
+        let new = old.clone_for_builder();
+        assert!(new.lock().loaded);
+        assert_eq!(new.lock().policies[&42][&7].id, 1);
     }
 
     /// Go `TestInitWithOldInfoSchemaDoesNotInheritMaskingLoadChannel`.
@@ -451,8 +573,8 @@ mod tests {
     fn test_init_with_old_info_schema_does_not_inherit_masking_load_channel() {
         let old = MaskingPolicyCache::default();
         {
-            let mut state = old.state.lock().unwrap();
-            state.loading = true;
+            let mut state = old.lock();
+            state.load = Some(Arc::new(MaskingPolicyLoad::new()));
             state
                 .policies
                 .entry(42)
@@ -460,8 +582,8 @@ mod tests {
                 .insert(7, policy(1, 42, 7, "p"));
         }
         let new = old.clone_for_builder();
-        let state = new.state.lock().unwrap();
-        assert!(!state.loading);
+        let state = new.lock();
+        assert!(state.load.is_none());
         assert!(!state.loaded);
         assert_eq!(state.policies[&42][&7].id, 1);
     }
@@ -471,7 +593,7 @@ mod tests {
     fn test_masking_policy_by_name_ambiguous() {
         let cache = MaskingPolicyCache::default();
         {
-            let mut state = cache.state.lock().unwrap();
+            let mut state = cache.lock();
             state.loaded = true;
             state
                 .policies
@@ -485,7 +607,8 @@ mod tests {
                 .insert(22, policy(2, 202, 22, "dup"));
         }
         assert!(cache
-            .masking_policy_by_name(&CiString::new("dup"))
+            .masking_policy_by_name(&bg(), &CiString::new("dup"))
+            .unwrap()
             .is_none());
     }
 
@@ -498,6 +621,213 @@ mod tests {
             (vec![7, 42], true)
         );
         assert_eq!(normalize_masking_policy_table_ids(&[0, -1]), (vec![], true));
+    }
+
+    /// Go `TestMaskingPolicyLoadErrorsAreReturned`.
+    #[test]
+    fn test_masking_policy_load_errors_are_returned() {
+        for load_err in [
+            MysqlError::unknown("temporary load failure"),
+            MysqlError::unknown("key not exist"),
+            MysqlError::from_terror(
+                &crate::infoschema_errors::ERR_DATABASE_NOT_EXISTS
+                    .gen_with_stack_by_args(&["missing".into()]),
+            ),
+        ] {
+            let err = load_err.clone();
+            let cache = cache_with(move || Err(err.clone()));
+            assert_eq!(
+                cache.masking_policy_by_name(&bg(), &CiString::new("p")).unwrap_err(),
+                load_err
+            );
+            assert_eq!(
+                cache.masking_policy_by_table_column(&bg(), 1, 1).unwrap_err(),
+                load_err
+            );
+            assert_eq!(cache.all_masking_policies(&bg()).unwrap_err(), load_err);
+            assert_eq!(cache.has_masking_policies(&bg()).unwrap_err(), load_err);
+            assert!(!cache.lock().loaded);
+        }
+    }
+
+    /// Wait until `n` callers wait on the in-flight load: each holds a clone
+    /// of it besides the cache's and the loader's (Go's
+    /// `maskingPolicyWaitContext`, whose `Done` reports the wait).
+    fn wait_for_waiters(cache: &MaskingPolicyCache, holders: usize) {
+        while cache
+            .lock()
+            .load
+            .as_ref()
+            .is_none_or(|load| Arc::strong_count(load) < holders)
+        {
+            std::thread::yield_now();
+        }
+    }
+
+    /// Go `TestMaskingPolicyLoadWaitCancellation`.
+    #[test]
+    fn test_masking_policy_load_wait_cancellation() {
+        let cache = Arc::new(cache_with(|| panic!("waiter must not start another load")));
+        cache.lock().load = Some(Arc::new(MaskingPolicyLoad::new()));
+        let (ctx, cancel) = Context::with_cancel(&bg());
+        let waiter = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || cache.has_masking_policies(&ctx))
+        };
+        // The cache's reference and the waiter's.
+        wait_for_waiters(&cache, 2);
+        cancel.cancel();
+        assert_eq!(
+            waiter.join().unwrap().unwrap_err(),
+            MysqlError::unknown("context canceled")
+        );
+        assert!(!cache.lock().loaded);
+    }
+
+    /// Go `TestMaskingPolicyLoadCancellation`.
+    #[test]
+    fn test_masking_policy_load_cancellation() {
+        let (ctx, cancel) = Context::with_cancel(&bg());
+        let cancel = Mutex::new(Some(cancel));
+        let cache = cache_with(move || {
+            if let Some(cancel) = cancel.lock().unwrap().take() {
+                cancel.cancel();
+            }
+            Err(MysqlError::unknown("context canceled"))
+        });
+        assert_eq!(
+            cache.has_masking_policies(&ctx).unwrap_err(),
+            MysqlError::unknown("context canceled")
+        );
+        assert!(!cache.lock().loaded);
+        assert!(cache.lock().load.is_none());
+    }
+
+    /// Go `TestMaskingPolicyLoadFailureSharedWithWaiters`.
+    #[test]
+    fn test_masking_policy_load_failure_shared_with_waiters() {
+        const CALLERS: usize = 8;
+        let first_err = MysqlError::unknown("first load failure");
+        let second_err = MysqlError::unknown("second load failure");
+        let (started_tx, started) = crossbeam_channel::bounded::<()>(1);
+        let (release_tx, release) = crossbeam_channel::bounded::<()>(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = Arc::new({
+            let calls = Arc::clone(&calls);
+            let (first_err, second_err) = (first_err.clone(), second_err.clone());
+            cache_with(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Err(second_err.clone());
+                }
+                started_tx.send(()).unwrap();
+                let _ = release.recv();
+                Err(first_err.clone())
+            })
+        });
+        let spawn = |cache: &Arc<MaskingPolicyCache>| {
+            let cache = Arc::clone(cache);
+            std::thread::spawn(move || cache.load_masking_policies_if_needed(&Context::background()))
+        };
+        let mut finished = vec![spawn(&cache)];
+        started.recv().unwrap();
+        for n in 1..CALLERS {
+            finished.push(spawn(&cache));
+            // The cache's and the loader's references, and n waiters'.
+            wait_for_waiters(&cache, 2 + n);
+        }
+        drop(release_tx);
+        for caller in finished {
+            assert_eq!(caller.join().unwrap().unwrap_err(), first_err);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The failure is not cached: a request arriving afterwards loads again.
+        assert_eq!(cache.load_masking_policies_if_needed(&bg()).unwrap_err(), second_err);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Go `TestMaskingPolicyLoaderCancellationNotSharedWithWaiters`.
+    #[test]
+    fn test_masking_policy_loader_cancellation_not_shared_with_waiters() {
+        let retry_err = MysqlError::unknown("retry load failure");
+        let (started_tx, started) = crossbeam_channel::bounded::<()>(1);
+        let (release_tx, release) = crossbeam_channel::bounded::<()>(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = Arc::new({
+            let calls = Arc::clone(&calls);
+            let retry_err = retry_err.clone();
+            cache_with(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Err(retry_err.clone());
+                }
+                started_tx.send(()).unwrap();
+                let _ = release.recv();
+                Err(MysqlError::unknown("context canceled"))
+            })
+        });
+        let (loader_ctx, cancel) = Context::with_cancel(&bg());
+        let loader = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || cache.load_masking_policies_if_needed(&loader_ctx))
+        };
+        started.recv().unwrap();
+        let waiter = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || cache.load_masking_policies_if_needed(&Context::background()))
+        };
+        wait_for_waiters(&cache, 3);
+        cancel.cancel();
+        drop(release_tx);
+        assert_eq!(
+            loader.join().unwrap().unwrap_err(),
+            MysqlError::unknown("context canceled")
+        );
+        assert_eq!(waiter.join().unwrap().unwrap_err(), retry_err);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Go `TestMaskingPolicyCachedReadWithCanceledContext`.
+    #[test]
+    fn test_masking_policy_cached_read_with_canceled_context() {
+        let (ctx, cancel) = Context::with_cancel(&bg());
+        cancel.cancel();
+        let cache = cache_with(|| panic!("cached read must not load policies"));
+        cache.lock().loaded = true;
+        assert!(!cache.has_masking_policies(&ctx).unwrap());
+    }
+
+    /// Go `TestMaskingPolicyCacheInvalidatedByMaterializedViewDrop`'s rule
+    /// (`needRefreshMaskingPoliciesForTableDiff`): MV drops and sub-actions
+    /// refresh, as V1 and V2 both apply it.
+    #[test]
+    fn test_need_refresh_masking_policies_for_table_diff() {
+        use tidb_model::{ActionType as A, SchemaDiff};
+        let diff = |tp, subs: Vec<A>| SchemaDiff {
+            action_type: tp,
+            sub_action_types: tidb_model::serde_helpers::GoValueSlice::allocated(subs),
+            ..SchemaDiff::default()
+        };
+        for tp in [A::ACTION_DROP_MATERIALIZED_VIEW, A::ACTION_DROP_MATERIALIZED_VIEW_LOG, A::ACTION_EXCHANGE_TABLE_PARTITION, A::ACTION_RECOVER_TABLE] {
+            assert!(need_refresh_masking_policies_for_table_diff(&diff(tp, vec![])));
+        }
+        assert!(!need_refresh_masking_policies_for_table_diff(&diff(A::ACTION_DROP_SCHEMA, vec![])));
+        assert!(!need_refresh_masking_policies_for_table_diff(&diff(A::ACTION_ADD_COLUMN, vec![])));
+        assert!(need_refresh_masking_policies_for_table_diff(&diff(
+            A::ACTION_MULTI_SCHEMA_CHANGE,
+            vec![A::ACTION_ADD_COLUMN, A::ACTION_DROP_COLUMN]
+        )));
+    }
+
+    /// Go `UpdateMaskingPolicySnapshotTS` only advances; `MaskingPoliciesLoaded`
+    /// is true without a factory.
+    #[test]
+    fn test_masking_policy_snapshot_ts_and_loaded() {
+        let cache = MaskingPolicyCache::default();
+        assert!(cache.masking_policies_loaded());
+        cache.update_masking_policy_snapshot_ts(10);
+        cache.update_masking_policy_snapshot_ts(5);
+        assert_eq!(cache.masking_policy_snapshot_ts(), 10);
+        let cache = cache_with(|| Err(MysqlError::unknown("x")));
+        assert!(!cache.masking_policies_loaded());
     }
 }
 
@@ -630,7 +960,7 @@ mod snapshot_tests {
         let readers: Vec<_> = (0..4)
             .map(|_| {
                 let cache = Arc::clone(&cache);
-                std::thread::spawn(move || assert_eq!(cache.all_masking_policies().len(), 2))
+                std::thread::spawn(move || assert_eq!(cache.all_masking_policies(&Context::background()).unwrap().len(), 2))
             })
             .collect();
         entered_rx.recv().unwrap();
@@ -652,17 +982,18 @@ mod snapshot_tests {
         });
         assert_eq!(
             load_masking_policies(&factory, 10).unwrap()[0].status,
-            MaskingPolicyStatus::ENABLE
+            tidb_model::MaskingPolicyStatus::ENABLE
         );
         assert_eq!(
             load_masking_policies(&factory, 0).unwrap()[0].status,
-            MaskingPolicyStatus::DISABLE
+            tidb_model::MaskingPolicyStatus::DISABLE
         );
         assert_eq!(closed.load(Ordering::SeqCst), 2);
         let cache = MaskingPolicyCache::default().with_factory_and_ts(Some(factory), 10);
         assert_eq!(
             cache
-                .all_masking_policies()
+                .all_masking_policies(&Context::background())
+                .unwrap()
                 .iter()
                 .map(|p| p.name.original())
                 .collect::<Vec<_>>(),
@@ -670,7 +1001,8 @@ mod snapshot_tests {
         );
         assert_eq!(
             cache
-                .masking_policy_by_table_column(1, 1)
+                .masking_policy_by_table_column(&Context::background(), 1, 1)
+                .unwrap()
                 .unwrap()
                 .name
                 .original(),
@@ -678,7 +1010,8 @@ mod snapshot_tests {
         );
         assert_eq!(
             cache
-                .masking_policy_by_name(&CiString::new("z"))
+                .masking_policy_by_name(&Context::background(), &CiString::new("z"))
+                .unwrap()
                 .unwrap()
                 .name
                 .original(),
@@ -691,11 +1024,12 @@ mod snapshot_tests {
             3,
             "all lookups share one load and close its resource"
         );
-        let mut invalid = row(1, "Z", "DISABLED");
-        invalid[9] = Datum::Bytes(b"bad".to_vec());
+        // Go master `parseMaskingPolicyType`: unknown types read as custom.
+        let mut unknown = row(1, "Z", "DISABLED");
+        unknown[9] = Datum::Bytes(b"bad".to_vec());
         assert_eq!(
-            masking_policy_info_from_chunk_row(&invalid).unwrap_err(),
-            "unknown masking policy type: bad"
+            masking_policy_info_from_chunk_row(&unknown).unwrap().masking_type,
+            tidb_model::MaskingPolicyType::CUSTOM
         );
     }
 }

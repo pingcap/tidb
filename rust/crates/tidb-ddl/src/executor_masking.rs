@@ -124,7 +124,8 @@ impl MaskingExec<'_> {
 
     /// Go `InfoSchema.AllMaskingPolicies`: load once at the schema snapshot.
     fn masking_policies(&self) -> Result<Vec<MaskingPolicyInfo>, MysqlError> {
-        Ok(self.catalog.all_masking_policies())
+        self.catalog
+            .all_masking_policies(&tidb_gocontext::Context::background())
     }
 
     /// Go `validateMaskingPolicyExpression`: the expression builds against
@@ -183,7 +184,8 @@ impl MaskingExec<'_> {
         };
         check_masking_policy_column(&column).map_err(|error| MysqlError::from_terror(&error))?;
         self.validate_masking_policy_expression(table, &column, expr)?;
-        let now = chrono::Local::now().fixed_offset();
+        // Go `buildMaskingPolicyInfo`: `time.Now().UTC()`.
+        let now = chrono::Utc::now().fixed_offset();
         Ok(MaskingPolicyInfo {
             id: 0,
             name: CiString::new(policy_name),

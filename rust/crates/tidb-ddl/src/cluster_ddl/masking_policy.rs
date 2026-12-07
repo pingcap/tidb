@@ -28,10 +28,6 @@ use tidb_terror::MysqlError;
 use super::add_index::action_step;
 use super::*;
 
-/// Go `maskingPolicySelectSQL`... the columns `maskingPolicyFromSysTableRow`
-/// reads, in its order.
-pub const SELECT_MASKING_POLICY_SQL: &str = "SELECT policy_id, policy_name, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by FROM mysql.tidb_masking_policy";
-
 /// Go `executor.createMaskingPolicyWithInfo`: the job before `doDDLJob2`.
 pub fn create_masking_policy_with_info(
     policy: &MaskingPolicyInfo,
@@ -148,7 +144,12 @@ fn query_masking_policies_from_sys_table(
                 .gen_with_stack_by_args(&["mysql".into(), "tidb_masking_policy".into()]),
         ));
     }
-    let rows = execute(txn, &format!("{SELECT_MASKING_POLICY_SQL}{condition}"), "query-masking-policy", args)?;
+    let rows = execute(
+        txn,
+        &format!("{}{condition}", tidb_meta_masking::select_sql()),
+        "query-masking-policy",
+        args,
+    )?;
     rows.iter()
         .map(|row| masking_policy_from_sys_table_row(row).map_err(MysqlError::unknown))
         .collect()
@@ -177,6 +178,17 @@ fn get_masking_policies_by_table_id_from_sys_table(
         " WHERE table_id = %? ORDER BY policy_id",
         &[SqlArg::Signed(table_id)],
     )
+}
+
+/// Go `getMaskingPolicyByTableColumnFromSysTable`: the first policy.
+pub(super) fn get_masking_policy_by_table_column_from_sys_table(
+    txn: &JobTxn<'_>,
+    table_id: i64,
+    column_id: i64,
+) -> Result<Option<MaskingPolicyInfo>, MysqlError> {
+    Ok(get_masking_policies_by_table_column_from_sys_table(txn, table_id, column_id)?
+        .into_iter()
+        .next())
 }
 
 /// Go `getMaskingPoliciesByTableColumnFromSysTable`.
@@ -299,7 +311,7 @@ fn insert_masking_policy_into_sys_table(
         (policy_name, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by) \
         VALUES (%?, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?)";
     let status = policy.status.to_string();
-    let restrict_on = masking_policy_restrict_ops_to_string(policy.restrict_ops);
+    let restrict_on = tidb_meta_masking::restrict_ops_to_string(policy.restrict_ops);
     execute(
         txn,
         INSERT_SQL,
@@ -344,7 +356,7 @@ fn update_masking_policy_in_sys_table(
         expression = %?, status = %?, masking_type = %?, restrict_on = %?, updated_at = %? \
         WHERE policy_id = %?";
     let status = policy.status.to_string();
-    let restrict_on = masking_policy_restrict_ops_to_string(policy.restrict_ops);
+    let restrict_on = tidb_meta_masking::restrict_ops_to_string(policy.restrict_ops);
     execute(
         txn,
         UPDATE_SQL,
@@ -365,15 +377,6 @@ fn update_masking_policy_in_sys_table(
         ],
     )?;
     Ok(())
-}
-
-/// Go `maskingPolicyRestrictOpsToString`.
-#[must_use]
-pub fn masking_policy_restrict_ops_to_string(ops: MaskingPolicyRestrictOps) -> String {
-    if ops.is_empty() {
-        return "NONE".to_owned();
-    }
-    ops.names().collect::<Vec<_>>().join(",")
 }
 
 /// Go `deleteMaskingPolicyFromSysTable`.
@@ -469,7 +472,7 @@ pub(super) fn update_masking_policy_table_id_after_truncate(
     const UPDATE_SQL: &str = "UPDATE mysql.tidb_masking_policy \
         SET table_id = %?, updated_at = %? \
         WHERE policy_id = %?";
-    let now = chrono::Local::now().naive_local();
+    let now = chrono::Utc::now().naive_utc();
     for policy in policies {
         execute(
             txn,
@@ -537,7 +540,7 @@ pub(super) fn update_masking_policy_names_after_rename(
             &[
                 SqlArg::from(new_db_name.original()),
                 SqlArg::from(new_table_name.original()),
-                SqlArg::Time(Some(chrono::Local::now().naive_local())),
+                SqlArg::Time(Some(chrono::Utc::now().naive_utc())),
                 SqlArg::Signed(policy.id),
             ],
         )
@@ -586,7 +589,7 @@ pub(super) fn sync_masking_policy_for_modified_column(
             )
             .map_err(DdlPlanError::plain_refusal)?;
         }
-        new_policy.updated_at = chrono::Local::now().fixed_offset();
+        new_policy.updated_at = chrono::Utc::now().fixed_offset();
         update_masking_policy_in_sys_table(txn, &new_policy)
             .map_err(DdlPlanError::from_mysql_error)?;
     }
@@ -656,103 +659,13 @@ fn datum_int(datum: &Datum) -> i64 {
     }
 }
 
-fn datum_string(datum: &Datum) -> String {
-    match datum {
-        Datum::String(text) => String::from_utf8_lossy(text.bytes()).into_owned(),
-        Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        _ => String::new(),
-    }
-}
-
-fn datum_go_time(datum: &Datum) -> Result<chrono::DateTime<chrono::FixedOffset>, String> {
-    match datum {
-        Datum::Time(time) => time
-            .clone()
-            .go_time(&chrono::Local)
-            .map(|time| time.fixed_offset())
-            .map_err(|error| error.to_string()),
-        _ => Err("masking policy time is not a DATETIME".to_owned()),
-    }
-}
-
-/// Go `maskingPolicyFromSysTableRow`: one row of
-/// [`SELECT_MASKING_POLICY_SQL`].
+/// Go `maskingPolicyFromSysTableRow`.
 ///
 /// # Errors
 ///
 /// A status, restrict option or time the row cannot hold.
 pub fn masking_policy_from_sys_table_row(row: &[Datum]) -> Result<MaskingPolicyInfo, String> {
-    let status = masking_policy_status_from_string(&datum_string(&row[8]))?;
-    let restrict_ops = masking_policy_restrict_ops_from_string(&datum_string(&row[10]))?;
-    let created_at = datum_go_time(&row[11])?;
-    let updated_at = datum_go_time(&row[12])?;
-    Ok(MaskingPolicyInfo {
-        id: datum_int(&row[0]),
-        name: CiString::new(datum_string(&row[1])),
-        db_name: CiString::new(datum_string(&row[2])),
-        table_name: CiString::new(datum_string(&row[3])),
-        table_id: datum_int(&row[4]),
-        column_name: CiString::new(datum_string(&row[5])),
-        column_id: datum_int(&row[6]),
-        expression: datum_string(&row[7]),
-        status,
-        masking_type: masking_policy_type_from_string(&datum_string(&row[9])),
-        restrict_ops,
-        created_at,
-        updated_at,
-        created_by: datum_string(&row[13]),
-        state: SchemaState::PUBLIC,
-        ..MaskingPolicyInfo::default()
-    })
-}
-
-/// Go `maskingPolicyStatusFromString`.
-fn masking_policy_status_from_string(status: &str) -> Result<MaskingPolicyStatus, String> {
-    match status.trim().to_uppercase().as_str() {
-        "ENABLE" | "ENABLED" => Ok(MaskingPolicyStatus::ENABLE),
-        "DISABLE" | "DISABLED" => Ok(MaskingPolicyStatus::DISABLE),
-        _ => Err(format!("unknown masking policy status: {status}")),
-    }
-}
-
-/// Go `maskingPolicyTypeFromString`.
-fn masking_policy_type_from_string(tp: &str) -> MaskingPolicyType {
-    let tp = MaskingPolicyType::new(&tp.trim().to_uppercase());
-    if [
-        MaskingPolicyType::FULL,
-        MaskingPolicyType::PARTIAL,
-        MaskingPolicyType::NULL,
-        MaskingPolicyType::DATE,
-        MaskingPolicyType::CUSTOM,
-    ]
-    .contains(&tp)
-    {
-        tp
-    } else {
-        MaskingPolicyType::CUSTOM
-    }
-}
-
-/// Go `maskingPolicyRestrictOpsFromString`.
-fn masking_policy_restrict_ops_from_string(
-    restrict_on: &str,
-) -> Result<MaskingPolicyRestrictOps, String> {
-    let restrict_on = restrict_on.to_uppercase();
-    let restrict_on = restrict_on.trim();
-    let mut ops = MaskingPolicyRestrictOps::default();
-    if restrict_on.is_empty() || restrict_on == "NONE" {
-        return Ok(ops);
-    }
-    for token in restrict_on.split(',') {
-        let token = token.trim();
-        if matches!(token, "NONE" | "") {
-            continue;
-        }
-        if !ops.insert_name(token) {
-            return Err(format!("unknown masking policy restrict option: {token}"));
-        }
-    }
-    Ok(ops)
+    tidb_meta_masking::decode_masking_policy_row(row)
 }
 
 /// The job's args, as each handler's `model.GetMaskingPolicyArgs` reads

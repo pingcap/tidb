@@ -467,7 +467,11 @@ fn apply_schema_diff<S: MetaSnapshot>(
             }
             Ok(Ok(ids))
         }
-        ActionType::ACTION_RECOVER_SCHEMA => recover_schema(snapshot, catalog, diff),
+        // Go `ApplyDiff`: `refreshMaskingPoliciesForTableIDs` first.
+        ActionType::ACTION_RECOVER_SCHEMA => {
+            catalog.reset_masking_policy_cache();
+            recover_schema(snapshot, catalog, diff)
+        }
         ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE => modify_schema(
             snapshot,
             catalog,
@@ -831,12 +835,8 @@ fn apply_table_update<S: MetaSnapshot>(
             Err(reason) => return Ok(Err(reason)),
         }
     }
-    // Go applyTableUpdateV2 intentionally has no masking-policy reset.
-    if !catalog.uses_infoschema_v2()
-        && tidb_infoschema::masking_policy::need_refresh_masking_policies_for_table_diff(
-            diff.action_type,
-        )
-    {
+    // Go `applyTableUpdate` and `applyTableUpdateV2`.
+    if tidb_infoschema::masking_policy::need_refresh_masking_policies_for_table_diff(diff) {
         catalog.reset_masking_policy_cache();
     }
     Ok(Ok(ids))

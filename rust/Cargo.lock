@@ -5650,6 +5650,7 @@ dependencies = [
  "tidb-log",
  "tidb-logutil",
  "tidb-meta",
+ "tidb-meta-masking",
  "tidb-metabuild",
  "tidb-metadef",
  "tidb-metrics",
@@ -7982,12 +7983,14 @@ dependencies = [
  "tidb-expr",
  "tidb-failpoint",
  "tidb-filter",
+ "tidb-gocontext",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema-context",
  "tidb-jemalloc",
  "tidb-kv",
  "tidb-meta",
+ "tidb-meta-masking",
  "tidb-metadef",
  "tidb-metrics",
  "tidb-model",
@@ -8709,6 +8712,17 @@ dependencies = [
  "tidb-tablecodec",
  "tidb-terror",
  "tikv-client",
+]
+
+[[package]]
+name = "tidb-meta-masking"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "tidb-ast",
+ "tidb-datatype",
+ "tidb-jemalloc",
+ "tidb-model",
 ]
 
 [[package]]

@@ -154,6 +154,8 @@ pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
         true,
         false,
     )?));
+    // Go `ModifyColumn` / `ChangeColumn`, right before `DoDDLJobWrapper`.
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", &mut ());
     Ok(Some(AddIndexSubmission::Job(
         Box::new(tidb_ddl_jobsubmit::JobSpec {
             job,
@@ -350,6 +352,15 @@ fn get_modifiable_column_job(
         &col.generated_expr_string,
     )
         .map_err(DdlPlanError::Admission)?;
+    let masked = catalog
+        .masking_policy_by_table_column(&tidb_gocontext::Context::background(), stored.id, col.id)
+        .map_err(DdlPlanError::from_mysql_error)?
+        .is_some();
+    if masked && is_masked_column_type_length_or_precision_changed(&col, &new_col) {
+        return Err(unsupported_modify_column(
+            "masked column type/length/precision change is forbidden",
+        ));
+    }
 
     let change = tidb_ddl_build::modify_column_change::analyze_modify_column(stored, &col, &new_col)
         .map_err(driver_refusal)?;
@@ -1172,6 +1183,13 @@ fn column_not_exists(column: &str, table: &str) -> DdlPlanError {
 }
 
 /// Go `ErrUnsupportedModifyColumn` with its reason.
+/// Go `isMaskedColumnTypeLengthOrPrecisionChanged`.
+fn is_masked_column_type_length_or_precision_changed(old_col: &tidb_model::ColumnInfo, new_col: &tidb_model::ColumnInfo) -> bool {
+    old_col.field_type.code() != new_col.field_type.code()
+        || old_col.field_type.flen() != new_col.field_type.flen()
+        || old_col.field_type.decimal() != new_col.field_type.decimal()
+}
+
 fn unsupported_modify_column(reason: &str) -> DdlPlanError {
     coded_refusal(
         &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN,
@@ -1458,6 +1476,27 @@ fn plan_modify_column_step_with_args(
     if active.job.schema_state == SchemaState::NONE {
         check_indexes_in_modifiable_columns(&target.info, &old, &new)
             .map_err(|error| cancel_ddl_job(active, error))?;
+    }
+    // A masking policy may have been created on the column after this job
+    // was submitted, so the submission-time check alone cannot protect its
+    // shape. Jobs on the same table run serially: checking once before the
+    // first step is enough.
+    if active.job.schema_state == SchemaState::NONE
+        && !active.job.is_rollingback()
+        && is_masked_column_type_length_or_precision_changed(&old, &new)
+    {
+        let policy = super::masking_policy::get_masking_policy_by_table_column_from_sys_table(
+            txn,
+            target.info.id,
+            old.id,
+        )
+        .map_err(DdlPlanError::from_mysql_error)?;
+        if policy.is_some() {
+            return Err(cancel_ddl_job(
+                active,
+                unsupported_modify_column("masked column type/length/precision change is forbidden"),
+            ));
+        }
     }
     // For first time running this job, or the job from older version,
     // validate and resolve ModifyColumnType from current metadata.

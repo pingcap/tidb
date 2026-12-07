@@ -101,6 +101,7 @@ tidb-hack = { path = "../tidb-hack" }
 tidb-log = { path = "../tidb-log" }
 tidb-meta = { path = "../tidb-meta" }
 tidb-structure = { path = "../tidb-structure" }
+tidb-meta-masking = { path = "../tidb-meta-masking" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-go-time-layout = { path = "../tidb-go-time-layout" }
