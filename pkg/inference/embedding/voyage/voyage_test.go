@@ -26,6 +26,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/inference/embedding/base"
 	"github.com/pingcap/tidb/pkg/inference/embedding/internal/testutil"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,7 +39,7 @@ func newTestEmbedder(baseURL string) *Embedder {
 
 // newEchoServer answers every request with one embedding per input, whose
 // first component is the decimal value of the input, and records each request body.
-func newEchoServer(t *testing.T, requests *[]map[string]any) string {
+func newEchoServer(t *testing.T, requests *[]map[string]any, headers ...*[]http.Header) string {
 	t.Helper()
 	var mu sync.Mutex
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +51,9 @@ func newEchoServer(t *testing.T, requests *[]map[string]any) string {
 		request["path"] = r.URL.Path
 		mu.Lock()
 		*requests = append(*requests, request)
+		for _, recorded := range headers {
+			*recorded = append(*recorded, r.Header.Clone())
+		}
 		mu.Unlock()
 
 		// Text models send "input"; contextualized models send "inputs", where a
@@ -445,4 +449,40 @@ func TestVoyageContextualizedSplitsLargeInputAcrossRequests(t *testing.T) {
 	require.Len(t, requests[0]["inputs"], 2)
 	require.Len(t, requests[1]["inputs"], 1)
 	require.Equal(t, []float32{50_000, 50_001, 50_002}, []float32{embeddings[0][0], embeddings[1][0], embeddings[2][0]})
+}
+
+func TestVoyageRequestHeaders(t *testing.T) {
+	originalVersion := mysql.TiDBReleaseVersion
+	mysql.TiDBReleaseVersion = "v9.9.9-test"
+	t.Cleanup(func() { mysql.TiDBReleaseVersion = originalVersion })
+
+	var requests []map[string]any
+	var headers []http.Header
+	embedder := newTestEmbedder(newEchoServer(t, &requests, &headers))
+	// A text model, a contextualized model, and a call split into two requests.
+	large := []string{strings.Repeat("a", 70_000), strings.Repeat("b", 70_000)}
+	for _, call := range []struct {
+		model string
+		texts []string
+		opts  map[string]any
+		want  int // number of requests
+	}{
+		{model: "voyage-4-lite", texts: []string{"a"}, want: 1},
+		{model: "voyage-context-3", texts: []string{"a"}, opts: map[string]any{"input_type": "query"}, want: 1},
+		{model: "voyage-code-3", texts: large, want: 2},
+	} {
+		requests, headers = nil, nil
+		_, err := embedder.CreateEmbeddings(context.Background(), call.model, call.texts, call.opts)
+		require.NoError(t, err, call.model)
+		require.Len(t, requests, call.want)
+		require.Len(t, headers, len(requests))
+		for i, request := range requests {
+			// X-Voyage-Model must equal the body model on every request.
+			require.Equal(t, call.model, request["model"])
+			require.Equal(t, call.model, headers[i].Get("X-Voyage-Model"))
+			require.Equal(t, "tidb/v9.9.9-test", headers[i].Get("X-Voyage-Wrapper"))
+			// The voyageai-* identities belong to the official SDKs.
+			require.NotContains(t, headers[i].Get("User-Agent"), "voyageai")
+		}
+	}
 }

@@ -26,6 +26,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/pingcap/tidb/pkg/inference/embedding/base"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 )
 
 // DefaultAPIBaseURL is the default base URL of the Voyage AI API. The adapter
@@ -314,6 +315,18 @@ func decodeContextualizedEmbeddings(body []byte, expectedCount int) ([][]float32
 	return embeddings, nil
 }
 
+// requestHeaders returns the headers of a Voyage request. X-Voyage-Model must
+// always equal the model in the request body, and X-Voyage-Wrapper identifies
+// TiDB as the integration, as "<name>/<version>". The User-Agent is left to the
+// HTTP client: the voyageai-* identities belong to the official Voyage SDKs.
+func requestHeaders(apiKey, model string) http.Header {
+	return http.Header{
+		"Authorization":    {"Bearer " + apiKey},
+		"X-Voyage-Model":   {model},
+		"X-Voyage-Wrapper": {"tidb/" + mysql.TiDBReleaseVersion},
+	}
+}
+
 // requestPayload builds the JSON body for one request. Text models take a flat
 // "input" list. Contextualized models take "inputs": in document mode each text
 // is one document that Voyage chunks itself (enable_auto_chunking, which Voyage
@@ -391,7 +404,7 @@ func (e *Embedder) CreateEmbeddings(ctx context.Context, model string, texts []s
 			Client:               &e.client,
 			Endpoint:             endpoint,
 			Payload:              requestPayload(model, spec, input, parsed),
-			Headers:              http.Header{"Authorization": {"Bearer " + apiKey}},
+			Headers:              requestHeaders(apiKey, model),
 			MaxResponseBodyBytes: e.cfg.MaxResponseBodyBytes,
 			Secrets:              []string{apiKey},
 			DecodeErrorMessage:   decodeErrorMessage,
