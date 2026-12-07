@@ -265,10 +265,10 @@ pub(super) fn on_truncate_table(
         replica.available = false;
     }
     info.id = new_table_id;
-    // Go `updateMaskingPolicyTableIDAfterTruncate`: the policies follow the
-    // table to its new id. Column ids stay the same.
-    super::masking_policy::update_masking_policy_table_id_after_truncate(txn, old_table_id, info.id)
-        .map_err(|error| cancel_ddl_job(active, error))?;
+    // Go master `updateMaskingPolicyTableID`: rebind policies before
+    // publishing replacement placement rules to PD. Column ids stay the
+    // same.
+    super::masking_policy::update_masking_policy_table_id(txn, old_table_id, info.id)?;
     // Go `placement.NewFullTableBundles`: the bundles for the new identity,
     // sent before the version is published; a failure cancels.
     let mut placement_bundles = Vec::new();

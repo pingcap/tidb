@@ -2241,3 +2241,79 @@ fn test_alter_table_affinity_args() {
         }
     }
 }
+
+/// Go `TestMaskingPolicyArgs`: round trips by action and version, and
+/// release-8.5's persisted alter actions (the parser's AST enums must not
+/// change what a job means).
+#[test]
+fn test_masking_policy_args() {
+    let policy = crate::MaskingPolicyInfo {
+        id: 1,
+        name: CiString::new("policy"),
+        state: crate::SchemaState::DELETE_ONLY,
+        ..Default::default()
+    };
+    for action in [
+        ActionType::ACTION_CREATE_MASKING_POLICY,
+        ActionType::ACTION_ALTER_MASKING_POLICY,
+        ActionType::ACTION_DROP_MASKING_POLICY,
+    ] {
+        for version in [JobVersion::V1, JobVersion::V2] {
+            let args = GoShared::new(MaskingPolicyArgs {
+                policy: Some(GoShared::new(policy.clone())),
+                policy_name: CiString::new("policy_name"),
+                policy_id: 123,
+                replace_on_exist: false,
+                alter_action: crate::MaskingPolicyAlterAction::RESTRICT_ON,
+            });
+            let mut job = encoded_job(version, action, args);
+            job.schema_id = 123;
+            let decoded = get_masking_policy_args(&mut job).unwrap().unwrap();
+            let decoded = decoded.read();
+            if action == ActionType::ACTION_DROP_MASKING_POLICY {
+                assert_eq!(decoded.policy_name.original(), "policy_name");
+                assert_eq!(decoded.policy_id, 123);
+                continue;
+            }
+            let got = decoded.policy.as_ref().unwrap().read().clone();
+            assert_eq!((got.id, got.name.original(), got.state), (1, "policy", crate::SchemaState::DELETE_ONLY));
+            if action == ActionType::ACTION_ALTER_MASKING_POLICY {
+                assert_eq!(decoded.policy_id, 123);
+                assert_eq!(decoded.alter_action, crate::MaskingPolicyAlterAction::RESTRICT_ON);
+            }
+        }
+    }
+    for (name, v1, v2, action) in [
+        ("enable", r#"[{"id":1},61]"#, r#"{"policy":{"id":1},"policy_id":1,"alter_action":61}"#, 61),
+        ("disable", r#"[{"id":1},62]"#, r#"{"policy":{"id":1},"policy_id":1,"alter_action":62}"#, 62),
+        ("expression", r#"[{"id":1},64]"#, r#"{"policy":{"id":1},"policy_id":1,"alter_action":64}"#, 64),
+        ("restrict_on", r#"[{"id":1},65]"#, r#"{"policy":{"id":1},"policy_id":1,"alter_action":65}"#, 65),
+        // Jobs from before AlterAction carry a full replacement policy.
+        ("legacy", r#"[{"id":1}]"#, r#"{"policy":{"id":1},"policy_id":1}"#, 0),
+    ] {
+        for version in [JobVersion::V1, JobVersion::V2] {
+            let raw = if version == JobVersion::V1 { v1 } else { v2 };
+            let mut job = Job {
+                version,
+                type_: ActionType::ACTION_ALTER_MASKING_POLICY,
+                schema_id: 1,
+                raw_args: Some(crate::PersistedRawJson::from_bytes(raw.as_bytes().to_vec())),
+                ..Default::default()
+            };
+            let args = get_masking_policy_args(&mut job).unwrap().unwrap();
+            assert_eq!(args.read().alter_action, crate::MaskingPolicyAlterAction(action), "{name}/{version:?}");
+            if action == 0 {
+                continue;
+            }
+            let encoded = encoded_job(version, ActionType::ACTION_ALTER_MASKING_POLICY, args);
+            let payload: serde_json::Value =
+                serde_json::from_slice(&encoded.raw_args.as_ref().unwrap().bytes()).unwrap();
+            if version == JobVersion::V1 {
+                assert_eq!(payload.as_array().unwrap().len(), 2, "{name}");
+                assert_eq!(payload[1], serde_json::json!(action), "{name}");
+            } else {
+                assert_eq!(payload["alter_action"], serde_json::json!(action), "{name}");
+            }
+        }
+    }
+}

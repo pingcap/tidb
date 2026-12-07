@@ -1037,7 +1037,12 @@ pub(super) fn on_multi_schema_change(
                 .session()
                 .step_ctx
                 .must_rollback_txn_on_error
-                .load(std::sync::atomic::Ordering::Acquire);
+                .load(std::sync::atomic::Ordering::Acquire)
+                || txn
+                    .session()
+                    .step_ctx
+                    .masking_policy_txn
+                    .load(std::sync::atomic::Ordering::Acquire);
             let sub_normal = sub.read().is_normal();
             let sub_cancelled = sub.read().state == JobState::CANCELLED;
             let sub_rollingback = sub.read().state == JobState::ROLLINGBACK;

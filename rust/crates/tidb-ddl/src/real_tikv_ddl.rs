@@ -930,6 +930,10 @@ pub enum PersistedDdlJobOutcome {
     Finished,
     /// The active job remains paused; SQL waiters must keep waiting for history.
     Paused,
+    /// The job now involves other schema objects (Go master `deliveryJob`,
+    /// ff28966df44: a masking policy job whose table was renamed); it goes
+    /// back to the scheduler to check its dependencies on them.
+    Rescheduled,
 }
 
 /// Go `systable.Manager.GetJobByID`: delivery reads on a pooled session.
@@ -1024,6 +1028,11 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
     );
     schema_state.info_cache = schema_sync.info_cache();
     let reorg_slot = add_index_reorg::ReorgSlot::default();
+    let involved_schema_infos = job_w
+        .job
+        .as_ref()
+        .map(|job| job.read().get_involving_schema_info().snapshot())
+        .unwrap_or_default();
     let outcome = (|| loop {
         let result = transit_one_job_step_and_wait_sync(
             &opener, &mut job_w, &mut schema_state, timeout, job_done, notifier,
@@ -1048,6 +1057,19 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
         }
         if !refresh_delivered_job(backfiller, &mut job_w, check_owner, wait_retry)? {
             return Ok(PersistedDdlJobOutcome::Finished);
+        }
+        if job_w
+            .job
+            .as_ref()
+            .map(|job| job.read().get_involving_schema_info().snapshot())
+            .unwrap_or_default()
+            != involved_schema_infos
+        {
+            tidb_ddl_logutil::ddl_logger().info(
+                "job involves other schema objects now, reschedule it",
+                &[tidb_log::Field::new("job_id", tidb_log::Value::I64(job_w.job.as_ref().map_or(0, |job| job.read().id)))],
+            );
+            return Ok(PersistedDdlJobOutcome::Rescheduled);
         }
     })();
     // Go `deliveryJob`'s deferred `afterDeliveryJob` and

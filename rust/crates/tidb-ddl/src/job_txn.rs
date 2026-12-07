@@ -116,6 +116,11 @@ impl<'a> JobTxn<'a> {
         self.session.step_ctx.must_rollback_txn_on_error.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Go `w.maskingPolicyTxn = true`.
+    pub fn set_masking_policy_txn(&self) {
+        self.session.step_ctx.masking_policy_txn.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Go `updateVersionAndTableInfo`'s `if jobCtx.multiSchemaDiff != nil {
     /// SetSchemaDiffForMultiInfos(jobCtx.multiSchemaDiff, multiInfos...) }`.
     pub fn record_multi_schema_infos(&self, infos: &[(i64, i64)]) {
@@ -226,6 +231,11 @@ pub struct JobStepContext {
     /// Internal SQL can flush statement buffers, and multi-schema batches can
     /// update multiple tables.
     pub must_rollback_txn_on_error: std::sync::atomic::AtomicBool,
+    /// Go `worker.maskingPolicyTxn` (ff28966df44): policy SQL ran in this
+    /// step and can have flushed earlier metadata writes into the
+    /// transaction, so a failed step rolls the transaction back rather than
+    /// only its last statement.
+    pub masking_policy_txn: std::sync::atomic::AtomicBool,
     /// Go `jobCtx.multiSchemaDiff`: the related tables (`(schema ID, table
     /// ID)`) sub-jobs update while they cross the non-revertible boundary in
     /// the same transaction; `None` outside such a batch.

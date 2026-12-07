@@ -130,7 +130,7 @@ pub use job_enums::{
     JobVersion,
 };
 pub use masking_policy::{
-    clone_masking_policy_info, MaskingPolicyInfo, MaskingPolicyStatus, MaskingPolicyType,
+    clone_masking_policy_info, MaskingPolicyAlterAction, MaskingPolicyInfo, MaskingPolicyStatus, MaskingPolicyType,
 };
 pub use partition::{PartitionDefinition, PartitionInfo, PartitionState, UpdateIndexInfo};
 pub use placement::{PlacementSettings, PolicyInfo, PolicyRefInfo};

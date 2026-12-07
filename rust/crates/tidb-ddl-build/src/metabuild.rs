@@ -141,6 +141,20 @@ impl crate::session_context::DdlSessionContext for StmtContext {
         StmtContext::can_write_read_only_schema(self, Some(database))
     }
 
+    fn request_dynamic_verification(&self, privilege: &str) -> Option<bool> {
+        self.dynamic_privilege().map(|check| check(privilege, false))
+    }
+
+    fn request_verification(
+        &self,
+        database: &str,
+        table: &str,
+        privilege: tidb_mysql::PrivilegeType,
+    ) -> Option<bool> {
+        self.session_privilege()
+            .map(|check| check(database, table, "", privilege))
+    }
+
     fn ddl_login_user(&self) -> Option<(String, String)> {
         let (user, host) = self.login_user_name()?.split_once('@')?;
         Some((user.to_owned(), host.to_owned()))

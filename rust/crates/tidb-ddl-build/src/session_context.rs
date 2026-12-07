@@ -89,6 +89,23 @@ pub trait DdlSessionContext: Send + Sync {
     fn can_write_read_only_schema(&self, _database: &str) -> bool {
         self.has_explicit_replica_writer_admin()
     }
+    /// Go `privilege.GetPrivilegeManager(ctx).RequestDynamicVerification(
+    /// activeRoles, privilege, false)`; `None` where the session has no
+    /// privilege manager (internal and bootstrap sessions).
+    fn request_dynamic_verification(&self, _privilege: &str) -> Option<bool> {
+        None
+    }
+    /// Go `privilege.GetPrivilegeManager(ctx).RequestVerification(
+    /// activeRoles, database, table, "", privilege)`; `None` where the
+    /// session has no privilege manager.
+    fn request_verification(
+        &self,
+        _database: &str,
+        _table: &str,
+        _privilege: tidb_mysql::PrivilegeType,
+    ) -> Option<bool> {
+        None
+    }
     /// The connection's `(charset, collation)`.
     fn connection_charset_info(&self) -> (&str, &str);
     /// The session time zone.
@@ -169,6 +186,19 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
 
     fn can_write_read_only_schema(&self, database: &str) -> bool {
         (**self).can_write_read_only_schema(database)
+    }
+
+    fn request_dynamic_verification(&self, privilege: &str) -> Option<bool> {
+        (**self).request_dynamic_verification(privilege)
+    }
+
+    fn request_verification(
+        &self,
+        database: &str,
+        table: &str,
+        privilege: tidb_mysql::PrivilegeType,
+    ) -> Option<bool> {
+        (**self).request_verification(database, table, privilege)
     }
 
     fn enable_row_level_checksum(&self) -> bool {

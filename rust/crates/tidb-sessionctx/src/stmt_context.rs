@@ -6223,6 +6223,12 @@ impl StmtContext {
         self.session_privilege.as_ref()
     }
 
+    /// Go `RequestDynamicVerification` for this session (see the field);
+    /// `None` without a privilege manager.
+    pub fn dynamic_privilege(&self) -> Option<&DynamicPrivilegeCheck> {
+        self.dynamic_privilege.as_ref()
+    }
+
     /// The statement's plan privilege check (see the field).
     pub fn plan_privilege_check_any(&self) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
         self.plan_privilege_check.as_ref()

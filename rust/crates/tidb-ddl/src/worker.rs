@@ -22,7 +22,7 @@
 #[path = "executor.rs"]
 pub mod executor;
 #[path = "executor_masking.rs"]
-mod executor_masking;
+pub(crate) mod executor_masking;
 #[path = "executor_mview.rs"]
 pub(crate) mod executor_mview;
 pub use executor::ExecutorStore;
@@ -1367,7 +1367,7 @@ where
                                         }
                                         true
                                     }
-                                    Ok(PersistedDdlJobOutcome::Paused) => false,
+                                    Ok(PersistedDdlJobOutcome::Paused | PersistedDdlJobOutcome::Rescheduled) => false,
                                     Err(error) => {
                                         tidb_ddl_logutil::ddl_logger().info(
                                             "transit one job step and wait sync failed",

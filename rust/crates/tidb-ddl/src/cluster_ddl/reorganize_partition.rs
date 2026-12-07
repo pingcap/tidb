@@ -949,6 +949,9 @@ pub(super) fn on_reorganize_partition(
                 }
                 meta.auto_ids(database_id, info.id).put(auto_ids).map_err(meta_error)?;
                 meta.create_table_or_view(database_id, &info).map_err(meta_error)?;
+                drop(meta);
+                // Go master `updateMaskingPolicyTableID` (ff28966df44).
+                super::masking_policy::update_masking_policy_table_id(txn, old_table_id, info.id)?;
             }
             // The bundles of the final partitions.
             let bundles =

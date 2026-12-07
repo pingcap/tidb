@@ -793,10 +793,20 @@ pub trait ExecutorStore {
 
     /// Go `e.uuid`, the DDL's owner-manager id.
     fn uuid(&self) -> &str;
+
+    /// The internal sessions the executor's own restricted SQL runs on (Go
+    /// `ctx.GetRestrictedSQLExecutor()`); `None` where no node is bound.
+    fn sess_pool(&self) -> Option<Arc<tidb_ddl_session::DynPool>> {
+        None
+    }
 }
 
 impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
     type Snapshot = SnapshotMetaSnapshot;
+
+    fn sess_pool(&self) -> Option<Arc<tidb_ddl_session::DynPool>> {
+        self.scheduler.session_pool.sess_pool()
+    }
 
     fn with_meta(
         &self,
@@ -1571,6 +1581,7 @@ fn alter_table_allowing<E: ExecutorStore>(
     if let [tidb_ast::AlterTableAction::MaskingPolicy(action)] = statement.actions.as_slice() {
         let job = super::executor_masking::alter_table_masking_policy_job(
             &catalog,
+            executor.sess_pool(),
             &statement,
             action,
             current_db,
@@ -1892,7 +1903,13 @@ pub fn create_masking_policy<E: ExecutorStore>(
 ) -> Result<ClusterDdlReport, SqlQueryError> {
     let catalog = executor.latest_schema();
     let Some(job) =
-        super::executor_masking::create_masking_policy_job(&catalog, stmt, current_db, context)
+        super::executor_masking::create_masking_policy_job(
+            &catalog,
+            executor.sess_pool(),
+            stmt,
+            current_db,
+            context,
+        )
             .map_err(mysql_query_error)?
     else {
         return Ok(ClusterDdlReport::AlreadySatisfied {

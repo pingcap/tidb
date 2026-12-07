@@ -480,6 +480,9 @@ pub(super) fn on_exchange_table_partition(
         exchanged
     };
     standalone.id = original_partition_id;
+    // Go master `updateMaskingPolicyTableID` (ff28966df44): the standalone
+    // table's policies follow it to its new id.
+    super::masking_policy::update_masking_policy_table_id(txn, original_standalone_id, standalone.id)?;
     standalone.exchange_partition_info = None;
     {
         // Go: `DropTableOrView` of the standalone table under its old id,

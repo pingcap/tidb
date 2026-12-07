@@ -112,6 +112,15 @@ fn specific_privileges_are_refused_by_name() {
             "FILE",
         ),
         ("select * from information_schema.cluster_info", "PROCESS"),
+        // Go master (ff28966df44) `buildDDL`'s masking-policy visits.
+        (
+            "create masking policy p on test.t(c) as c",
+            "SUPER or CREATE MASKING POLICY",
+        ),
+        (
+            "create or replace masking policy p on test.t(c) as c",
+            "SUPER or CREATE MASKING POLICY",
+        ),
     ] {
         assert_eq!(
             error_of(&mut plain, sql),

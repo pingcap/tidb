@@ -367,6 +367,10 @@ pub struct MaskingPolicyArgs {
     /// empty, which `omitempty` never does for a struct; it is always written.
     #[serde(rename = "policy_name", default)]
     pub policy_name: CiString,
+    /// ALTER's changed attribute; zero for jobs written before Go
+    /// introduced it (a full replacement).
+    #[serde(rename = "alter_action", default, skip_serializing_if = "masking_policy_alter_action_is_zero")]
+    pub alter_action: crate::MaskingPolicyAlterAction,
     /// ALTER's and DROP's policy id.
     #[serde(rename = "policy_id", default)]
     pub policy_id: i64,
@@ -388,7 +392,13 @@ impl JobArgs for MaskingPolicyArgs {
                 policy(),
                 ColumnDefaultValue::Bool(value.replace_on_exist).into(),
             ],
-            ActionType::ACTION_ALTER_MASKING_POLICY => vec![policy()],
+            ActionType::ACTION_ALTER_MASKING_POLICY => vec![
+                policy(),
+                typed_value_any(
+                    model_type("MaskingPolicyAlterAction", GoTypeKind::Byte),
+                    value.alter_action,
+                ),
+            ],
             _ => vec![typed_value_any(
                 ast_type("CIStr", GoTypeKind::Struct),
                 value.policy_name.clone(),
@@ -415,6 +425,13 @@ impl JobArgs for MaskingPolicyArgs {
                     let replace = GoField::<bool>::default();
                     decoder.decode(&replace, builtin_type("bool", GoTypeKind::Bool))?;
                     args.replace_on_exist = replace.get();
+                } else {
+                    let action = GoField::<crate::MaskingPolicyAlterAction>::default();
+                    decoder.decode(
+                        &action,
+                        model_type("MaskingPolicyAlterAction", GoTypeKind::Byte),
+                    )?;
+                    args.alter_action = action.get();
                 }
             }
             _ => {
@@ -426,6 +443,10 @@ impl JobArgs for MaskingPolicyArgs {
         decoder.finish(job);
         Ok(Some(GoShared::new(args)))
     }
+}
+
+fn masking_policy_alter_action_is_zero(value: &crate::MaskingPolicyAlterAction) -> bool {
+    value.0 == 0
 }
 
 /// Go `GetMaskingPolicyArgs`.

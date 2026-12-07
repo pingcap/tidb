@@ -3398,8 +3398,23 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
     // Go `transitOneJobStep`: an errored or cancelled step whose handler set
     // `mustRollbackTxnOnError` discards all its mutations, its session's
     // statements and a rollback's included.
+    // Go master (ff28966df44): a failed step that ran policy SQL must roll
+    // back its whole transaction, since that SQL can flush earlier writes.
+    let policy_step_failed = outcome_finish.is_none()
+        && schema_state.worker.step_ctx.masking_policy_txn.load(std::sync::atomic::Ordering::Acquire)
+        && (step.run_error.is_some()
+            || active.job.is_cancelled()
+            || active.job.is_cancelling()
+            || active.job.is_rollingback() && !was_rollingback);
+    if policy_step_failed {
+        schema_state
+            .worker
+            .step_ctx
+            .must_rollback_txn_on_error
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     if outcome_finish.is_none()
-        && (step.run_error.is_some() || active.job.state == JobState::CANCELLED)
+        && (step.run_error.is_some() || active.job.state == JobState::CANCELLED || policy_step_failed)
         && schema_state.worker.step_ctx.must_rollback_txn_on_error.load(std::sync::atomic::Ordering::Acquire)
     {
         step.write = job_only_write(ddl_job_id, Vec::new());
@@ -4566,18 +4581,10 @@ fn plan_persisted_drop_schema_job_step(
         // (`doGCAffinityGroups` removes them later); the job records whether
         // any table had affinity.
         let has_affinity_tables = tables.iter().any(|table| table.affinity.is_some());
-        // Go `onDropSchema`'s `dropMaskingPoliciesByDBName`: a failure is
-        // logged and the drop continues.
-        let schema_name = active.job.schema_name.to_string();
-        if let Err(error) = masking_policy::drop_masking_policies_by_db_name(txn, &schema_name) {
-            tidb_ddl_logutil::ddl_logger().warn(
-                "failed to delete masking policies for database, but operation will continue",
-                &[
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                    tidb_log::Field::new("dbName", tidb_log::Value::Str(schema_name)),
-                ],
-            );
-        }
+        // Go master `onDropSchema`'s `dropMaskingPoliciesByDBName` (by the
+        // database's own name); a failure fails the step.
+        masking_policy::drop_masking_policies_by_db_name(txn, db_info.name.lowercase())
+            .map_err(DdlPlanError::from_mysql_error)?;
         // Go master `onDropSchema`: "Refresh and purge records drive MView
         // and MLog maintenance, so their cleanup must roll back DROP DATABASE
         // on failure. Refresh alerts are advisory state, so retaining stale

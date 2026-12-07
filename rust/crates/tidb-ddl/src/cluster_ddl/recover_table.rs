@@ -781,6 +781,29 @@ fn recover_table(
     label_rules: &mut LabelRuleSteps,
     start_ts: u64,
 ) -> Result<(), DdlPlanError> {
+    // Go master `restoreMaskingPoliciesForRecoveredTable` (ff28966df44):
+    // read on a separate session at the snapshot, leaving the step's
+    // transaction for the policy writes.
+    {
+        let info = recover_info.read();
+        let snapshot_ts = info.snapshot_ts;
+        let read_ctx = sessions.sess_pool.restricted_sql_executor();
+        let ctx = tikv_client::util::with_internal_source_type(
+            &tikv_client::trace::TraceContext::new(),
+            tidb_kv::INTERNAL_TXN_DDL,
+        );
+        let read_opts = [tidb_sqlexec::exec_option_with_snapshot(snapshot_ts)];
+        super::masking_policy::restore_masking_policies_for_recovered_table(
+            txn,
+            &info,
+            &|query, args| {
+                read_ctx
+                    .exec_restricted_sql(&ctx, &read_opts, query, args)
+                    .map(|(rows, _)| rows)
+                    .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
+            },
+        )?;
+    }
     let (schema_id, table, auto_ids, old_schema_name, old_table_name) = {
         let info = recover_info.read();
         (

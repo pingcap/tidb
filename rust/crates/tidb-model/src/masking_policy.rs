@@ -20,6 +20,24 @@ use tidb_ast::{CiString, MaskingPolicyRestrictOps};
 use crate::schema_state::SchemaState;
 use crate::serde_helpers::go_json_field_matches;
 
+/// Go `MaskingPolicyAlterAction`: the attribute a policy DDL job changes.
+/// Its persisted values match release-8.5 and stay independent of parser
+/// AST enums.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct MaskingPolicyAlterAction(pub u8);
+
+impl MaskingPolicyAlterAction {
+    /// Go `MaskingPolicyAlterEnable`.
+    pub const ENABLE: Self = Self(61);
+    /// Go `MaskingPolicyAlterDisable`.
+    pub const DISABLE: Self = Self(62);
+    /// Go `MaskingPolicyAlterExpression`.
+    pub const EXPRESSION: Self = Self(64);
+    /// Go `MaskingPolicyAlterRestrictOn`.
+    pub const RESTRICT_ON: Self = Self(65);
+}
+
 /// Go `MaskingPolicyStatus` (a `byte`): whether a masking policy is active.
 /// A newtype over `u8` so unknown stored values round-trip and `Display`
 /// yields `""` for them, matching Go's `switch` default.
