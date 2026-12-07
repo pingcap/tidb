@@ -147,6 +147,70 @@ fn index_join_inner_row_count_upper_bound_matches_go() {
     check_cardinality_query_fixture(&mut session, "TestIndexJoinInnerRowCountUpperBound");
 }
 
+/// Go `TestIndexJoinInnerRowCountUsesUsableJoinKeys` (19a41f0d4a3, issue
+/// 69974): the clustered PK can only use the `k1` join key, so each probe
+/// scans ~1000 rows, while `idx_k1_k2` covers both join keys and reads one
+/// row per probe. Costed with the post-join cardinality the PK path won;
+/// `44855:OFF` restores that estimation.
+#[test]
+fn index_join_inner_row_count_uses_usable_join_keys() {
+    let mut session = Session::new();
+    session.run("create table t1 (k1 int not null, k2 int not null)").unwrap();
+    session
+        .run(
+            "create table t2 (k1 int not null, id int not null, k2 int not null, pad varchar(100), \
+             primary key (k1, id) clustered, key idx_k1_k2 (k1, k2))",
+        )
+        .unwrap();
+    session.run("insert into t1 values (1, 1), (2, 1)").unwrap();
+    // For each k1 value, 1000 rows share the same primary-key prefix; only
+    // one row matches each k2.
+    for k1 in [1, 2] {
+        let values: Vec<String> = (1..=1000).map(|n| format!("({k1}, {n}, {n}, repeat('x', 50))")).collect();
+        session.run(&format!("insert into t2 values {}", values.join(","))).unwrap();
+    }
+    session.run("analyze table t1, t2").unwrap();
+    let query = "select /*+ inl_hash_join(i) */ o.k1, i.pad from t1 o join t2 i on i.k1 = o.k1 and i.k2 = o.k2";
+    let plan = |session: &mut Session| format!("{:?}", row_text(session.run(&format!("explain format='plan_tree' {query}"))));
+    let with_fix = plan(&mut session);
+    assert!(with_fix.contains("idx_k1_k2"), "{with_fix}");
+    session.run("set tidb_opt_fix_control = '44855:OFF'").unwrap();
+    let without_fix = plan(&mut session);
+    assert!(!without_fix.contains("idx_k1_k2"), "{without_fix}");
+    session.run("set tidb_opt_fix_control = ''").unwrap();
+
+    // The same floor on a secondary index that uses only `k1`: each probe
+    // reads the ~1000 rows of its k1 prefix (gorun-master estRows: 2000 over
+    // two outer rows; 4 with 44855:OFF).
+    session.run("create table t3 (k1 int not null, id int not null, k2 int not null, pad varchar(100), primary key (id) nonclustered, key idx_k1 (k1))").unwrap();
+    for k1 in [1, 2] {
+        let values: Vec<String> =
+            (1..=1000).map(|n| format!("({k1}, {}, {n}, repeat('x', 50))", k1 * 1000 + n)).collect();
+        session.run(&format!("insert into t3 values {}", values.join(","))).unwrap();
+    }
+    session.run("analyze table t3").unwrap();
+    let probe_rows = |session: &mut Session| -> Vec<(String, String)> {
+        row_text(session.run(
+            "explain format='brief' select /*+ inl_join(i) */ o.k1, i.pad from t1 o join t3 i on i.k1 = o.k1 and i.k2 = o.k2",
+        ))
+        .into_iter()
+        .filter(|row| row[0].contains("IndexLookUp") || row[0].contains("IndexRangeScan") || row[0].contains("TableRowIDScan"))
+        .map(|row| (row[0].trim_start_matches(['│', '├', '└', '─', ' ']).to_owned(), row[1].clone()))
+        .collect()
+    };
+    let expected = |rows: &str| {
+        vec![
+            ("IndexLookUp(Probe)".to_owned(), rows.to_owned()),
+            ("IndexRangeScan(Build)".to_owned(), rows.to_owned()),
+            ("TableRowIDScan(Probe)".to_owned(), rows.to_owned()),
+        ]
+    };
+    assert_eq!(probe_rows(&mut session), expected("2000.00"));
+    session.run("set tidb_opt_fix_control = '44855:OFF'").unwrap();
+    assert_eq!(probe_rows(&mut session), expected("4.00"));
+    session.run("set tidb_opt_fix_control = ''").unwrap();
+}
+
 #[test]
 fn ordering_index_selectivity_threshold_matches_go_fixture() {
     let mut session = Session::new();

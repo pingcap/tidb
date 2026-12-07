@@ -122,6 +122,9 @@ pub(crate) struct IndexJoinPathCore {
     pub idx_off2_key_off: Vec<i64>,
     /// Go `lastColManager`.
     pub last_col_manager: Option<ColWithCmpFuncManager>,
+    /// Go `lastColIsRange` (19a41f0d4a3): the last used column is accessed
+    /// by a range (non-EQ) condition, which `eqUsedColsNDV` excludes.
+    pub last_col_is_range: bool,
 }
 
 fn range_info_column_text(ectx: &dyn tidb_exprctx::Columns, column: &Column) -> String {
@@ -821,6 +824,7 @@ fn index_join_path_construct_result(
         eq_used_cols_len: used_cols_len - usize::from(last_col_is_range),
         idx_off2_key_off: tmp.cur_idx_off2_key_off.clone(),
         last_col_manager,
+        last_col_is_range,
     }
 }
 

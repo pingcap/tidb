@@ -174,6 +174,10 @@ pub struct DispatchContext<'a> {
     pub apply_cache_capacity: i64,
     /// Go Fix44855's separate NDV upper bound, disabled by default.
     pub index_join_row_count_upper_bound: bool,
+    /// Go Fix44855's rows-after-access floor for a probe whose ranges use
+    /// only some of the join keys (19a41f0d4a3), enabled unless the fix is
+    /// explicitly OFF.
+    pub index_join_access_rows_floor: bool,
     /// Whether normal optimization may convert scans to PointGet/BatchPointGet.
     /// Go fix 52592 disables both conversions when enabled by the session.
     pub enable_point_get_conversion: bool,
@@ -303,6 +307,7 @@ impl<'a> DispatchContext<'a> {
             disable_hash_join: false,
             apply_cache_capacity: 0,
             index_join_row_count_upper_bound: false,
+            index_join_access_rows_floor: true,
             enable_point_get_conversion: true,
             index_join_skyline_threshold: 1_000.0,
             range_max_count: tidb_vardef::defaults::DEF_TIDB_OPT_RANGE_MAX_COUNT,
@@ -590,6 +595,14 @@ impl<'a> DispatchContext<'a> {
     #[must_use]
     pub const fn with_apply_cache_capacity(mut self, capacity: i64) -> Self {
         self.apply_cache_capacity = capacity;
+        self
+    }
+
+    /// Uses the session's Fix44855 value with the access-rows floor's
+    /// default (true).
+    #[must_use]
+    pub const fn with_index_join_access_rows_floor(mut self, enabled: bool) -> Self {
+        self.index_join_access_rows_floor = enabled;
         self
     }
 
@@ -2688,6 +2701,56 @@ pub(super) fn match_partial_order_property(
     })
 }
 
+/// Go `indexJoinProbeAccessRowsFloor` (19a41f0d4a3): a lower bound on the
+/// rows-after-access of an index join probe-side scan, or 0 when no
+/// adjustment applies. The row count passed to the inner scan tasks is
+/// derived from the join output cardinality, which accounts for ALL
+/// equality join conditions. When the chosen path builds ranges from only a
+/// subset of the join keys, the remaining equality conditions are evaluated
+/// at the join rather than at the scan, so each probe still reads every row
+/// matching the used key prefix: approximately (total row count / NDV of
+/// the used EQ columns).
+fn index_join_probe_access_rows_floor(
+    ds: &tidb_planner_core_operator_logicalop::DataSource,
+    runtime: &tidb_planner_property::IndexJoinRuntimeProp,
+    result: Option<&IndexJoinPathResult>,
+    ctx: &DispatchContext<'_>,
+) -> f64 {
+    let Some(result) = result else {
+        return 0.0;
+    };
+    let Some(table_stats) = ds.table_stats.as_ref() else {
+        return 0.0;
+    };
+    if result.eq_used_cols_ndv <= 0.0 {
+        return 0.0;
+    }
+    // A range on the last used column narrows the scan beyond the EQ prefix,
+    // so the EQ-prefix NDV would overestimate the scanned rows.
+    if result.core.last_col_is_range || result.core.last_col_manager.is_some() {
+        return 0.0;
+    }
+    let mut used_keys = std::collections::BTreeSet::new();
+    for (idx_off, key_off) in result.core.idx_off2_key_off.iter().enumerate() {
+        if idx_off >= result.core.used_cols_len {
+            break;
+        }
+        if *key_off >= 0 {
+            used_keys.insert(*key_off);
+        }
+    }
+    if used_keys.len() >= runtime.inner_join_keys.len() {
+        return 0.0;
+    }
+    // This adjustment shares the Fix44855 switch with the NDV-based upper
+    // bound, but defaults to ON: setting 44855:OFF disables both.
+    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44855);
+    if !ctx.index_join_access_rows_floor {
+        return 0.0;
+    }
+    table_stats.row_count() / result.eq_used_cols_ndv
+}
+
 /// Go `indexJoinPathResult`: one inner path's index-join build together with
 /// what `indexJoinPathCompare` and the inner task read from the DataSource.
 pub(super) struct IndexJoinPathResult {
@@ -4037,6 +4100,17 @@ fn find_best_task_4_logical_data_source_paths(
                         1.0
                     };
                     let mut runtime_rows = output_rows / probe_selectivity;
+                    // The ranges only encode the join keys this path can use;
+                    // equality conditions on the remaining join keys are
+                    // evaluated at the join, so the scan reads at least the
+                    // rows matching the used prefix. The int handle is a
+                    // single-column unique key, so no floor applies to it.
+                    runtime_rows = runtime_rows.max(index_join_probe_access_rows_floor(
+                        ds,
+                        runtime,
+                        index_join_result.as_ref(),
+                        ctx,
+                    ));
                     // "For IntHandle (integer primary key), it's always a
                     // unique match."
                     if index_join_result.as_ref().is_none_or(|result| result.max_one_row) {
@@ -5283,8 +5357,18 @@ fn find_best_task_4_logical_data_source_paths(
                             .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR)
                     };
                     let final_rows = cap(runtime.avg_inner_row_count);
-                    let index_rows = cap(final_rows / selectivity(&table_filters));
-                    let access_rows = cap(index_rows / selectivity(&index_filters));
+                    let mut index_rows = cap(final_rows / selectivity(&table_filters));
+                    let mut access_rows = cap(index_rows / selectivity(&index_filters));
+                    // The ranges only encode the join keys this path can use;
+                    // equality conditions on the remaining join keys are
+                    // evaluated at the join, so the scan reads at least the
+                    // rows matching the used prefix.
+                    let access_rows_floor = index_join_probe_access_rows_floor(ds, runtime, Some(probe), ctx);
+                    if !max_one_row && access_rows_floor > access_rows {
+                        let scale = if access_rows > 0.0 { index_rows / access_rows } else { 1.0 };
+                        access_rows = access_rows_floor;
+                        index_rows = access_rows_floor * scale;
+                    }
                     let scale = |rows| table_stats.as_ref()
                         .map(|stats| stats.scale_by_expect_cnt(rows, ctx.skew_ratio))
                         .unwrap_or_else(|| tidb_planner_property::stats_info::StatsInfo::new(rows, []));

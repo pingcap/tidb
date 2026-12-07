@@ -59,7 +59,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 2ddad9e3a5c 2026-07-28 3/3 session: retry waiting for SYSTEM keyspace bootstrap (#70085)
 - 93f713cf551 2026-07-29 3/3 statistics: split OutOfRangeRowCount into count-independent shape and scaling (#70178)
 - 2f3246dadb6 2026-07-29 1/1 memory: mark approximate pool allocation reads as norace (#70205)
-- 19a41f0d4a3 2026-07-31 1/1 planner: estimate index join probe-side row count from the join keys the access path can u
 - c25caa6b2d2 2026-08-02 1/1 executor: remove unnecessary ordering from full-sampling Analyze requests (#70275)
 - fac4601cc60 2026-08-02 1/1 planner: propagate recursive index estimates in exponential backoff (#69949)
 - 807e18edaff 2026-08-04 2/2 importinto: log chunk count and size (#70271)

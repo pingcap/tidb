@@ -617,6 +617,10 @@ pub fn physical_optimize<C: OptimizeContext>(
         ctx.optimizer_fix_control()
             .get_bool_with_default(tidb_fixcontrol::FIX_44855, false),
     )
+    .with_index_join_access_rows_floor(
+        ctx.optimizer_fix_control()
+            .get_bool_with_default(tidb_fixcontrol::FIX_44855, true),
+    )
     .with_column_ids(column_ids);
     dispatch.expr_pushdown_blacklist = ctx.expr_pushdown_blacklist().clone();
     dispatch.shuffle_options = optimizer_cost_env.session.shuffle_options;
