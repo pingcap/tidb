@@ -60,7 +60,7 @@ const CSV_ONLY_OPTIONS: &[&str] = &[
 ];
 
 /// Go `allowedOptionsOfImportFromQuery`.
-const QUERY_ALLOWED_OPTIONS: &[&str] = &["thread", "disable_precheck"];
+const QUERY_ALLOWED_OPTIONS: &[&str] = &["disk_quota", "thread", "disable_precheck"];
 
 /// What the constant an option's literal folds to is, in the terms Go's
 /// `optAsString` / `optAsInt64` test.
