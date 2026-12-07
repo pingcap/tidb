@@ -66,12 +66,17 @@ type txnManager struct {
 }
 
 type event struct {
-	event    string
-	duration time.Duration
+	event      string
+	duration   time.Duration
+	redactMode string
 }
 
 func (s event) MarshalLogObject(enc zapcore.ObjectEncoder) error {
-	enc.AddString("event", s.event)
+	eventText := s.event
+	if s.redactMode != "" {
+		eventText = parser.Normalize(eventText, s.redactMode)
+	}
+	enc.AddString("event", eventText)
 	enc.AddDuration("gap", s.duration)
 	return nil
 }
@@ -218,6 +223,9 @@ func (m *txnManager) OnTxnEnd() {
 			zap.Objects("events", m.events),
 		)
 	}
+	// Release raw SQL retained for lazy redaction, including in the slice's backing array.
+	clear(m.events)
+	m.events = m.events[:0]
 
 	m.lastInstant = time.Now()
 }
@@ -237,9 +245,11 @@ func (m *txnManager) OnStmtStart(ctx context.Context, node ast.StmtNode) error {
 	var sql string
 	if node != nil {
 		sql = node.OriginalText()
-		sql = parser.Normalize(sql, m.sctx.GetSessionVars().EnableRedactLog)
 	}
-	m.recordEvent(sql)
+	stmtEvent := m.recordEvent(sql)
+	if node != nil {
+		stmtEvent.redactMode = m.sctx.GetSessionVars().EnableRedactLog
+	}
 	return m.ctxProvider.OnStmtStart(ctx, m.stmtNode)
 }
 
@@ -299,12 +309,13 @@ func (m *txnManager) OnStmtCommit(ctx context.Context) error {
 	return m.ctxProvider.OnStmtCommit(ctx)
 }
 
-func (m *txnManager) recordEvent(eventName string) {
+func (m *txnManager) recordEvent(eventName string) *event {
 	if m.events == nil {
 		m.resetEvents()
 	}
 	m.events = append(m.events, event{event: eventName, duration: time.Since(m.lastInstant)})
 	m.lastInstant = time.Now()
+	return &m.events[len(m.events)-1]
 }
 
 func (m *txnManager) resetEvents() {
