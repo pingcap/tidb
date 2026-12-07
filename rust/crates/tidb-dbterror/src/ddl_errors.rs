@@ -426,6 +426,14 @@ pub static ERR_INVALID_AFFINITY_POLICY: LazyLock<TerrorError> = LazyLock::new(||
         "AFFINITY_POLICY must be 'auto' or 'fixed', got %s",
     )
 });
+/// Source `dbterror.ErrUnsupportedTTLJobIntervalInStarter` (Go master
+/// 5da082e132b): a Starter TTL job interval other than the Starter default.
+pub static ERR_UNSUPPORTED_TTL_JOB_INTERVAL_IN_STARTER: LazyLock<TerrorError> = LazyLock::new(|| {
+    CLASS_DDL.new_plain_err(
+        errcode::ErrUnsupportedDDLOperation,
+        "TTL_JOB_INTERVAL other than '%s' is not supported in starter deployment mode",
+    )
+});
 /// Source `dbterror.ErrRunMultiSchemaChanges`.
 pub static ERR_RUN_MULTI_SCHEMA_CHANGES: LazyLock<TerrorError> = LazyLock::new(|| {
     CLASS_DDL.new_plain_err(

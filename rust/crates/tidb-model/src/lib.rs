@@ -150,7 +150,7 @@ pub use table::{
     time_unit_type_from_keyword, time_unit_type_keyword, SessionInfo, StatsLoadItem, TTLInfo,
     TableAffinityInfo, TableCacheStatusType, TableItemID, TableLockInfo, TableLockState,
     TableLockTpInfo, TableNameInfo, TempTableType, TiFlashReplicaInfo, ViewInfo,
-    DEFAULT_TTL_JOB_INTERVAL, OLD_DEFAULT_TTL_JOB_INTERVAL,
+    DEFAULT_TTL_JOB_INTERVAL, OLD_DEFAULT_TTL_JOB_INTERVAL, STARTER_DEFAULT_TTL_JOB_INTERVAL,
 };
 pub use table_info::{TableInfo, TABLE_INFO_VERSION5};
 pub use table_mode::{AlterTableModeTarget, TableMode};

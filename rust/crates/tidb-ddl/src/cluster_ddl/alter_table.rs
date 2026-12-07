@@ -696,6 +696,11 @@ pub(crate) fn alter_table_ttl_info<S: MetaSnapshot>(
             }
             None => {}
         }
+        if ttl_info.is_none() {
+            if let Some(job_interval) = job_interval {
+                tidb_ddl_build::check_ttl_job_interval(job_interval).map_err(DdlPlanError::from_mysql_error)?;
+            }
+        }
         (
             ActionType::ACTION_ALTER_TTLINFO,
             schema,

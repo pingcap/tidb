@@ -1153,6 +1153,7 @@ pub fn check_ttl_info_valid(
         tidb_ttl::TimeUnitType::from_i64(ttl.interval_time_unit),
     )
     .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
+    crate::check_ttl_job_interval(&ttl.job_interval)?;
     if table.is_common_handle {
         if let Some(primary) = table
             .indices

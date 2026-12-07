@@ -5724,6 +5724,7 @@ dependencies = [
  "tidb-codec",
  "tidb-config",
  "tidb-config-deploymode",
+ "tidb-config-kerneltype",
  "tidb-context",
  "tidb-datatype",
  "tidb-dbterror",
