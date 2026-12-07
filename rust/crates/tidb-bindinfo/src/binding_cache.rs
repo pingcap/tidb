@@ -106,14 +106,14 @@ impl DigestBiMapImpl {
 
 impl DigestBiMap for DigestBiMapImpl {
     fn add(&mut self, no_db_digest: &str, sql_digest: &str) {
-        let list = self
-            .no_db_digest_to_sql_digest
-            .entry(no_db_digest.to_owned())
-            .or_default();
-        // Go's explicit scan: avoid adding duplicated binding digests.
-        if !list.iter().any(|d| d == sql_digest) {
-            list.push(sql_digest.to_owned());
+        // Go 8c05d01e496: a known sqlDigest keeps its place.
+        if self.sql_digest_to_no_db_digest.contains_key(sql_digest) {
+            return;
         }
+        self.no_db_digest_to_sql_digest
+            .entry(no_db_digest.to_owned())
+            .or_default()
+            .push(sql_digest.to_owned());
         self.sql_digest_to_no_db_digest
             .insert(sql_digest.to_owned(), no_db_digest.to_owned());
     }
@@ -275,6 +275,7 @@ impl BindingCache {
                 row.get(4).and_then(tidb_datatype::datum_text::sysvar_datum_text),
             )
         });
+        let mut bindings = Vec::with_capacity(rows.len());
         for row in rows {
             let updated = row.get(5).and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default();
             if boundary.is_some_and(|boundary| {
@@ -294,20 +295,9 @@ impl BindingCache {
             if binding_time(&updated) > binding_time(&last) {
                 *last = updated;
             }
-            let old = self.get_binding(&binding.sql_digest);
-            let keep_old = old.as_ref().is_some_and(|old| {
-                binding_time(&old.update_time) >= binding_time(&binding.update_time)
-            });
-            if keep_old {
-                self.insert_prepared(old.unwrap());
-                continue;
-            }
-            if binding.status == crate::binding::STATUS_DELETED {
-                self.remove_binding(&binding.sql_digest);
-            } else {
-                self.insert_prepared(Arc::new(binding));
-            }
+            bindings.push(Arc::new(binding));
         }
+        self.apply_bindings(bindings);
         tidb_metrics::bindinfo::BINDING_CACHE_MEM_USAGE.set(self.mem_usage() as f64);
         tidb_metrics::bindinfo::BINDING_CACHE_MEM_LIMIT.set(self.mem_capacity() as f64);
         tidb_metrics::bindinfo::BINDING_CACHE_NUM_BINDINGS.set(self.get_all_bindings().len() as f64);
@@ -390,6 +380,57 @@ impl BindingCache {
         self.store.set(digest.as_str(), binding, 0);
         self.store.wait();
     }
+    /// Go `applyBindings` (8c05d01e496): resolves each digest's ordered
+    /// history before publishing changes, so a historical deletion cannot
+    /// remove a later recreation, and frees obsolete entries before admitting
+    /// replacements under a tight quota.
+    fn apply_bindings(&self, bindings: Vec<Arc<Binding>>) {
+        struct Update {
+            binding: Option<Arc<Binding>>,
+            insertion: usize,
+            needs_removal: bool,
+        }
+        let mut selected: std::collections::HashMap<String, Update> = std::collections::HashMap::with_capacity(bindings.len());
+        let mut digests: Vec<String> = Vec::with_capacity(bindings.len());
+        let mut removed: Vec<String> = Vec::new();
+        for binding in bindings {
+            let digest = binding.sql_digest.clone();
+            let seen = selected.contains_key(&digest);
+            let mut current = selected.remove(&digest).unwrap_or_else(|| Update {
+                binding: self.get_binding(&digest),
+                insertion: 0,
+                needs_removal: false,
+            });
+            let next = pick_cached_binding(current.binding.clone(), binding);
+            if next.is_none() {
+                // A recreation must reinsert the digest after candidates
+                // inserted in the meantime, preserving equal-specificity
+                // fuzzy binding order.
+                if !current.needs_removal {
+                    removed.push(digest.clone());
+                    current.needs_removal = true;
+                }
+            } else if !seen || current.binding.is_none() {
+                current.insertion = digests.len();
+                digests.push(digest.clone());
+            }
+            current.binding = next;
+            selected.insert(digest, current);
+        }
+        // Free obsolete entries before admitting replacements under a tight quota.
+        for digest in &removed {
+            self.remove_binding(digest);
+        }
+        for (i, digest) in digests.iter().enumerate() {
+            let current = &selected[digest];
+            if let Some(binding) = &current.binding {
+                if current.insertion == i {
+                    self.insert_prepared(Arc::clone(binding));
+                }
+            }
+        }
+    }
+
     /// Go RemoveBinding. Ordered deletion retires pending writes too.
     pub fn remove_binding(&self, digest: &str) {
         self.digest_bi_map.write().unwrap().del(digest);
@@ -445,6 +486,70 @@ mod tests {
     fn binding_no_db_digest(bind_sql: &str) -> String {
         let stmt = tidb_parser::parse(bind_sql).expect("binding SQL parses");
         crate::binding::no_db_digest(&stmt)
+    }
+
+    /// Go `TestBindingCacheBatchLoad` (8c05d01e496): each digest's batch
+    /// history resolves before anything is published, and a recreation
+    /// reinserts the digest after candidates inserted in the meantime.
+    #[test]
+    fn batch_load_resolves_each_digest_history() {
+        let versioned = |second: u32, status: &'static str| {
+            let mut binding = binding("SELECT * FROM db.t", "digest");
+            binding.status = status;
+            binding.update_time = format!("2026-11-17 00:00:{second:02}.000000");
+            binding.no_db_digest = binding_no_db_digest(&binding.bind_sql);
+            binding
+        };
+        use crate::binding::{STATUS_DELETED, STATUS_DISABLED, STATUS_ENABLED};
+        let (old, deleted, recreated) = (versioned(1, STATUS_ENABLED), versioned(2, STATUS_DELETED), versioned(3, STATUS_ENABLED));
+        let (equal_time_recreated, disabled) = (versioned(2, STATUS_ENABLED), versioned(3, STATUS_DISABLED));
+        let key = |binding: &Binding| (binding.update_time.clone(), binding.status);
+        for (name, cached, loaded, expected) in [
+            ("cold recreation", None, vec![&deleted, &recreated], Some(&recreated)),
+            ("cached recreation", Some(&old), vec![&deleted, &recreated], Some(&recreated)),
+            ("equal time recreation", Some(&old), vec![&deleted, &equal_time_recreated], Some(&equal_time_recreated)),
+            ("cached newer than storage", Some(&recreated), vec![&old, &deleted], Some(&recreated)),
+            ("equal time cached wins", Some(&equal_time_recreated), vec![&deleted], Some(&equal_time_recreated)),
+            ("disabled retained", Some(&old), vec![&deleted, &disabled], Some(&disabled)),
+            ("final deletion", Some(&old), vec![&old, &deleted, &deleted], None),
+        ] {
+            let cache = BindingCache::new(1_000_000_000);
+            if let Some(cached) = cached {
+                cache.set_binding("digest", cached.clone()).unwrap();
+            }
+            cache.apply_bindings(loaded.into_iter().map(|binding| Arc::new(binding.clone())).collect());
+            cache.store.wait();
+            assert_eq!(cache.get_binding("digest").map(|binding| key(&binding)), expected.map(key), "{name}");
+        }
+
+        // candidate order
+        for cached in [false, true] {
+            for deletion in [false, true] {
+                let cache = BindingCache::new(1_000_000_000);
+                let (mut a, mut b) = (versioned(1, STATUS_ENABLED), versioned(2, STATUS_ENABLED));
+                (a.sql_digest, b.sql_digest) = ("a".to_owned(), "b".to_owned());
+                b.bind_sql = "SELECT * FROM other.t".to_owned();
+                b.no_db_digest = binding_no_db_digest(&b.bind_sql);
+                if cached {
+                    cache.set_binding("a", a.clone()).unwrap();
+                    cache.set_binding("b", b.clone()).unwrap();
+                }
+                let (mut first, mut latest) = (versioned(1, STATUS_ENABLED), versioned(3, STATUS_ENABLED));
+                (first.sql_digest, latest.sql_digest) = ("a".to_owned(), "a".to_owned());
+                let mut expected = ["a", "b"];
+                if deletion {
+                    first.status = STATUS_DELETED;
+                    first.update_time = b.update_time.clone();
+                    expected = ["b", "a"];
+                }
+                cache.apply_bindings(vec![Arc::new(first), Arc::new(b), Arc::new(latest)]);
+                assert_eq!(
+                    cache.digest_bi_map().no_db_digest_to_sql_digest(&a.no_db_digest),
+                    expected,
+                    "cached={cached} deletion={deletion}"
+                );
+            }
+        }
     }
 
     fn binding(bind_sql: &str, sql_digest: &str) -> Binding {
@@ -873,4 +978,15 @@ mod tests {
         assert_eq!(cache.mem_usage(), binding_size(&one));
         assert_eq!(cache.get_all_bindings().len(), 1);
     }
+}
+
+/// Go `pickCachedBinding`: of the cached binding and the one from storage,
+/// the latest non-deleted one, the cached one first on a tie.
+fn pick_cached_binding(cached: Option<Arc<Binding>>, from_storage: Arc<Binding>) -> Option<Arc<Binding>> {
+    let bindings: Vec<Arc<Binding>> = cached.into_iter().chain(std::iter::once(from_storage)).collect();
+    let max_update_time = bindings.iter().map(|binding| binding_time(&binding.update_time)).max()?;
+    bindings
+        .into_iter()
+        .filter(|binding| binding_time(&binding.update_time) == max_update_time)
+        .find(|binding| binding.status != crate::binding::STATUS_DELETED)
 }
