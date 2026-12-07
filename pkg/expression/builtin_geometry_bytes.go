@@ -35,9 +35,13 @@ func isGeometryExpr(ctx BuildContext, e Expression) bool {
 }
 
 // WrapGeometryArgs wraps each GEOMETRY argument in geometry_to_bare, unless funcName is
-// in geometryFuncs, and reports whether it wrapped any.
+// in geometryFuncs or is IS NULL, and reports whether it wrapped any.
 func WrapGeometryArgs(ctx BuildContext, funcName string, args []Expression) bool {
 	if _, ok := geometryFuncs[funcName]; ok {
+		return false
+	}
+	// IS NULL reads no byte, so it takes the geometry as it is.
+	if funcName == ast.IsNull {
 		return false
 	}
 	wrapped := false

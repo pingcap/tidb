@@ -68,6 +68,9 @@ func TestGeometryBytes(t *testing.T) {
 	tk.MustQuery("select id from g where id <= 2 order by g").Check(testkit.Rows("1", "2"))
 	tk.MustQuery("select count(distinct g) from g where id <= 2").Check(testkit.Rows("2"))
 	tk.MustQuery("select hex(g), count(*) from g where id <= 2 group by g order by g").Check(testkit.Rows(p+" 1", z+" 1"))
+
+	tk.MustQuery("select id from g where g is null order by id").Check(testkit.Rows("11", "12"))
+	tk.MustQuery("explain format = 'brief' select id from g where g is null").CheckNotContain("geometry_to_bare")
 }
 
 func TestGeometryUnionSubtypes(t *testing.T) {
