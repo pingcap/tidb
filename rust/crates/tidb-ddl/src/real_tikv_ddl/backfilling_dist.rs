@@ -1479,10 +1479,31 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
         }
     }
     fn is_retryable_error(&self, e: &(dyn std::error::Error + 'static)) -> bool {
-        if e.downcast_ref::<IndexInfoNotFound>().is_some() {
-            return false;
-        }
-        tidb_lightning_common::is_retryable_error(e) || crate::index::is_retryable_error(e, true)
+        is_backfill_retryable_error(e)
+    }
+}
+
+/// Go `backfillDistExecutor.IsRetryableError`.
+fn is_backfill_retryable_error(e: &(dyn std::error::Error + 'static)) -> bool {
+    if e.downcast_ref::<IndexInfoNotFound>().is_some() {
+        return false;
+    }
+    // Go 0766a90d525: retry in DXF so NextGen can continue after storage
+    // capacity is expanded.
+    if tidb_config_kerneltype::is_next_gen() && tidb_ingestor_errdef::is_kv_disk_full_error(e) {
+        return true;
+    }
+    tidb_lightning_common::is_retryable_error(e) || crate::index::is_retryable_error(e, true)
+}
+
+#[cfg(test)]
+mod retryable_error_tests {
+    /// Go 0766a90d525: a TiKV disk-full ingest error is retried in DXF only
+    /// on NextGen, where storage capacity can be expanded.
+    #[test]
+    fn kv_disk_full_is_retryable_on_next_gen() {
+        let error = tidb_ingestor_errdef::ERR_KV_DISK_FULL.gen_with_stack("the remaining storage capacity of TiKV is less than 10%");
+        assert_eq!(super::is_backfill_retryable_error(&error), tidb_config_kerneltype::is_next_gen());
     }
 }
 #[derive(Debug)]
