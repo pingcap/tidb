@@ -4,8 +4,9 @@ What must hold:
 
 1. Moving the allocator to another table waits for in-flight allocations and rebases to finish. It then sets
    the destination to at least the larger of the source's current value and the highest value seen locally.
-   The current value is the last ID the leader handed out, or the stored counter if that has moved past the
-   leader's cached range. If the move fails, the allocator keeps its original table and releases its locks.
+   The current value is the leader's cached base, which allocations and rebases update. If nothing is cached or
+   the stored counter has moved past the cached range, the leader first sets the base to the stored counter.
+   If the move fails, the allocator keeps its original table and releases its locks.
 
 What we assume:
 
