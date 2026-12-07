@@ -15,7 +15,8 @@
 //! Go `pkg/executor/windows/window.go`: `WindowExec` and its processors.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
@@ -44,7 +45,9 @@ pub struct WindowMemoryTracker {
     tracker: Option<Arc<tidb_memory::Tracker>>,
     stmt_tracker: Option<Arc<tidb_memory::Tracker>>,
     initial_partial_result_mem_usage: i64,
-    partial_result_mem_usage: Mutex<Vec<i64>>,
+    /// Go `partialResultMemUsage`: one executor goroutine updates it; the
+    /// slots are atomics only because the processor shares the tracker.
+    partial_result_mem_usage: Vec<AtomicI64>,
 }
 
 impl WindowMemoryTracker {
@@ -60,7 +63,7 @@ impl WindowMemoryTracker {
             tracker,
             stmt_tracker,
             initial_partial_result_mem_usage,
-            partial_result_mem_usage: Mutex::new(vec![0; num_window_funcs]),
+            partial_result_mem_usage: (0..num_window_funcs).map(|_| AtomicI64::new(0)).collect(),
         })
     }
 
@@ -70,7 +73,7 @@ impl WindowMemoryTracker {
             return Ok(());
         };
         tracker.reset();
-        self.partial_result_mem_usage.lock().unwrap().iter_mut().for_each(|usage| *usage = 0);
+        self.partial_result_mem_usage.iter().for_each(|usage| usage.store(0, Relaxed));
         if let Some(stmt_tracker) = &self.stmt_tracker {
             tracker.attach_to(stmt_tracker);
         }
@@ -95,13 +98,13 @@ impl WindowMemoryTracker {
 
     /// Go `consumePartialResultMemDelta`.
     fn consume_partial_result_mem_delta(&self, idx: usize, mem_delta: i64) -> Result<(), ExecError> {
-        self.partial_result_mem_usage.lock().unwrap()[idx] += mem_delta;
+        self.partial_result_mem_usage[idx].fetch_add(mem_delta, Relaxed);
         self.consume(mem_delta)
     }
 
     /// Go `releasePartialResultMemUsage`.
     fn release_partial_result_mem_usage(&self, idx: usize) {
-        let used = std::mem::take(&mut self.partial_result_mem_usage.lock().unwrap()[idx]);
+        let used = self.partial_result_mem_usage[idx].swap(0, Relaxed);
         let _ = self.consume(-used);
     }
 }
