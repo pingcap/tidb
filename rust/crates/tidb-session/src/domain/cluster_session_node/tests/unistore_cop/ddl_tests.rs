@@ -7085,3 +7085,61 @@ fn test_mdl_internal_session_ddl_system_table_write_validated_at_commit() {
     let error = refused(&mut internal, "commit").expect("the write commits over a changed schema");
     assert!(error.contains("Information schema is changed"), "{error}");
 }
+
+/// Go `TestDDLHistoryBasic`'s ErrEntryTooLarge half (`compactCancelledJobArgsForHistory`):
+/// a cancelled job whose history entry is larger than `txn-entry-size-limit`
+/// moves to history with its arguments dropped instead of failing the step.
+#[test]
+fn cancelled_job_history_entry_too_large_drops_its_args() {
+    struct RestoreLimit(u64);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            tidb_kv::set_txn_entry_size_limit(self.0);
+        }
+    }
+    let _restore = RestoreLimit(tidb_kv::txn_entry_size_limit());
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = testkit(&stack, 4100);
+    tk.must_exec("create database if not exists test");
+    tk.must_exec("use test");
+    // CREATE TABLE ... LIKE a wide table: arguments well above 4 KiB under
+    // a short query (a long query would keep the entry too large).
+    let columns = (0..120)
+        .map(|i| format!("column_with_a_rather_long_name_{i:03} int"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    tk.must_exec(&format!("create table wide ({columns})"));
+    let fired = std::sync::atomic::AtomicBool::new(false);
+    let _cancel = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
+        let job = job.downcast_mut::<tidb_model::Job>().unwrap();
+        if job.type_ == tidb_model::ActionType::ACTION_CREATE_TABLE
+            && job.table_name.to_string() == "big"
+            && !fired.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            tidb_kv::set_txn_entry_size_limit(4096);
+            job.state = tidb_model::JobState::CANCELLING;
+        }
+    });
+    let error = tk.must_exec_to_err("create table big like wide");
+    assert!(error.error_string().contains("Cancelled DDL job"), "{}", error.error_string());
+    tidb_kv::set_txn_entry_size_limit(_restore.0);
+    // Go `GetHistoryJobByID` reads the meta entry, which the step wrote
+    // after the limit was lowered (the history table row went in first).
+    let job_id: i64 = tk.must_query("admin show ddl jobs 1").rows()[0][0].parse().unwrap();
+    let mut history = None;
+    stack
+        .factory
+        .meta_store
+        .get()
+        .unwrap()
+        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
+            history = tidb_meta::transaction::Mutator::new(txn).get_history_ddl_job::<tidb_model::Job>(job_id)?;
+            Ok(())
+        })
+        .unwrap();
+    let mut history = history.expect("the cancelled job is in history");
+    assert_eq!(history.state, tidb_model::JobState::CANCELLED);
+    let encoded = String::from_utf8(history.encode(false).unwrap()).unwrap();
+    assert!(encoded.contains(r#""raw_args":null"#), "{encoded}");
+    tk.must_query("admin show ddl jobs 1").check_contain("cancelled");
+}

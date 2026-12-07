@@ -100,6 +100,42 @@ pub fn scan_history_ddl_jobs<T: tidb_meta::transaction::MetaTransaction>(
     Ok(jobs)
 }
 
+/// Go `compactCancelledJobArgsForHistory`: drops the arguments of a
+/// cancelled job whose history entry is too large (keeping a refresh
+/// cutover's `NewMLogID`, which deferred placement GC and the DDL sanity
+/// checks still read); false when the job's arguments cannot be compacted.
+pub fn compact_cancelled_job_args_for_history(job: &mut tidb_model::Job) -> bool {
+    if job.type_ == tidb_model::ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER {
+        if job.version != tidb_model::JobVersion::V1 && job.version != tidb_model::JobVersion::V2 {
+            return false;
+        }
+        let new_mlog_id = match tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(job) {
+            Ok(Some(args)) => args.read().new_mlog_id,
+            _ => return false,
+        };
+        job.clear_decoded_args();
+        job.raw_args = None;
+        job.fill_args(Some(tidb_model::GoShared::new(tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+            new_mlog_id,
+            ..Default::default()
+        })));
+        return true;
+    }
+    job.clear_decoded_args();
+    job.raw_args = None;
+    if let Some(info) = job.multi_schema_info.as_ref() {
+        let sub_jobs = &info.read().sub_jobs;
+        for (i, sub) in sub_jobs.handles().into_iter().enumerate() {
+            if let Some(sub) = sub {
+                let mut cloned = sub.read().clone();
+                cloned.raw_args = None;
+                sub_jobs.set(i, Some(tidb_model::GoShared::new(cloned)));
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,4 +189,68 @@ mod tests {
         assert_eq!(ids(scan_history_ddl_jobs(&meta, 0, 0).unwrap()), [5, 4, 3]);
         assert_eq!(ids(scan_history_ddl_jobs(&meta, 0, 2).unwrap()), [5, 4]);
     }
+
+    /// Go `TestDDLHistoryBasic`'s compaction cases: a cancelled multi-schema
+    /// change loses its and its sub-jobs' raw arguments; a cancelled refresh
+    /// cutover keeps only `NewMLogID`, for job versions 1 and 2 alone.
+    #[test]
+    fn compact_cancelled_job_args_follows_go() {
+        use tidb_model::{ActionType, GoShared, Job, JobState, JobVersion};
+        let large = tidb_model::PersistedRawJson::from_string(format!(r#"{{"pad":"{}"}}"#, "a".repeat(5000))).unwrap();
+        let mut multi = Job::default();
+        multi.id = 3;
+        multi.version = JobVersion::V2;
+        multi.type_ = ActionType::ACTION_MULTI_SCHEMA_CHANGE;
+        multi.state = JobState::CANCELLED;
+        multi.raw_args = Some(large.clone());
+        let mut sub = tidb_model::SubJob::default();
+        sub.type_ = ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE;
+        sub.raw_args = Some(large);
+        let info = tidb_model::MultiSchemaInfo {
+            sub_jobs: tidb_model::GoSharedPointerSlice::from_handles(vec![Some(GoShared::new(sub))]),
+            ..Default::default()
+        };
+        multi.multi_schema_info = Some(GoShared::new(info));
+        assert!(compact_cancelled_job_args_for_history(&mut multi));
+        let encoded = String::from_utf8(multi.encode(true).unwrap()).unwrap();
+        assert!(!encoded.contains("pad"), "{encoded}");
+        assert!(encoded.contains(r#""raw_args":null"#), "{encoded}");
+
+        for (version, compacted) in [(JobVersion::V2, true), (JobVersion::V1, true), (JobVersion(3), false)] {
+            let mut cutover = Job::default();
+            cutover.version = version;
+            cutover.type_ = ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER;
+            cutover.state = JobState::CANCELLED;
+            if version == JobVersion(3) {
+                cutover.raw_args = Some(tidb_model::PersistedRawJson::from_string(r#"{"new_mlog_id":50}"#.to_owned()).unwrap());
+                assert_eq!(compact_cancelled_job_args_for_history(&mut cutover), compacted);
+                continue;
+            }
+            cutover.fill_args(Some(GoShared::new(tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+                old_mview_id: 20,
+                shadow_table_id: 30,
+                old_mlog_id: 40,
+                new_mlog_id: 50,
+                build_sources: Some(
+                    (0..200)
+                        .map(|i| tidb_model::MViewRefreshSource { table_id: 1000 + i, mlog_id: 2000 + i })
+                        .collect(),
+                ),
+                ..Default::default()
+            })));
+            cutover.encode(true).unwrap();
+            cutover.clear_decoded_args();
+            assert_eq!(compact_cancelled_job_args_for_history(&mut cutover), compacted, "{version:?}");
+            let encoded = cutover.encode(true).unwrap();
+            let mut decoded = Job::default();
+            decoded.decode(&encoded).unwrap();
+            let args = tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut decoded)
+                .unwrap()
+                .unwrap();
+            assert_eq!(args.read().new_mlog_id, 50);
+            assert!(args.read().build_sources.as_ref().is_none_or(Vec::is_empty));
+            assert_eq!(args.read().old_mview_id, 0);
+        }
+    }
 }
+
