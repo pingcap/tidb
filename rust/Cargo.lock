@@ -7455,6 +7455,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-expression-aggregation",
  "tidb-jemalloc",
+ "tidb-memory",
  "tidb-planner",
  "tidb-planner-core-operator-logicalop",
 ]

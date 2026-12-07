@@ -32,7 +32,13 @@ use tidb_exprctx::Columns;
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound};
 
 use crate::range_compare::RangeComparison;
-use crate::window::{copy_chk, go_runtime_error};
+use crate::window::{
+    copy_chk, go_runtime_error, reset_partial_result_and_release_memory, reset_partial_results_and_release_memory,
+    update_partial_result_and_track_memory, WindowMemoryTracker,
+};
+
+/// Go `dataInfoSize`: a chunk pointer and two counters.
+const DATA_INFO_SIZE: i64 = 24;
 
 /// Live row positions and the child chunks that own them. Chunk indexes are
 /// assigned in input order so dropping a prefix never renumbers the live rows.
@@ -129,6 +135,11 @@ pub struct PipelinedWindowExec<C: Columns> {
     pub(crate) reuse_peer_bounds: bool,
     pub(crate) empty_frame: bool,
     pub(crate) initialized_sliding_window: bool,
+    /// Go `dataMemUsage`.
+    pub(crate) data_mem_usage: i64,
+    /// Go `rowsMemUsage`.
+    pub(crate) rows_mem_usage: i64,
+    pub(crate) mem_tracker: Arc<WindowMemoryTracker>,
 }
 
 impl<C: Columns + 'static> PipelinedWindowExec<C> {
@@ -143,12 +154,12 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
         (self.row_start, self.row_cnt) = (0, 0);
         self.rows = RetainedRows::default();
         self.data = VecDeque::new();
+        (self.rows_mem_usage, self.data_mem_usage) = (0, 0);
+        self.child_result = Arc::new(Chunk::new(&[], 0, 0));
         // A reopened executor starts from a fresh partition.
         self.empty_frame = false;
         self.group_checker.reset();
-        for (i, window_func) in self.window_funcs.iter().enumerate() {
-            window_func.reset_partial_result(&mut self.partial_results[i]);
-        }
+        reset_partial_results_and_release_memory(&self.mem_tracker, &self.window_funcs, &mut self.partial_results);
     }
 
     fn first_result_chunk_not_ready(&self) -> bool {
@@ -185,7 +196,13 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
         }
         let (begin, end) = self.group_checker.get_next_group();
         self.row_to_consume += (end - begin) as u64;
+        let old_rows_cap = self.rows.positions.capacity();
         self.rows.push(&self.child_result, begin..end);
+        if self.rows.positions.capacity() != old_rows_cap {
+            let new_mem_usage = self.rows.positions.capacity() as i64 * tidb_executor_aggfuncs::agg_func::DEF_ROW_SIZE;
+            self.mem_tracker.consume(new_mem_usage - self.rows_mem_usage)?;
+            self.rows_mem_usage = new_mem_usage;
+        }
         Ok(())
     }
 
@@ -202,7 +219,18 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
         let mut result_chk = self.meta.new_chunk_with_capacity(self.meta.ret_field_types(), 0, num_rows);
         copy_chk(&self.meta, self.num_window_funcs, &mut child_result, &mut result_chk)?;
         self.accumulated += num_rows as u64;
+        // result_chk references the input columns in child_result. Charge
+        // only the retained result chunk so shared column buffers are not
+        // counted twice.
+        let result_chk_mem_usage = result_chk.memory_usage();
+        let old_data_cap = self.data.capacity();
         self.data.push_back(DataInfo { chk: result_chk, remaining: num_rows as u64, accumulated: self.accumulated });
+        self.mem_tracker.consume(result_chk_mem_usage)?;
+        if self.data.capacity() != old_data_cap {
+            let new_mem_usage = self.data.capacity() as i64 * DATA_INFO_SIZE;
+            self.mem_tracker.consume(new_mem_usage - self.data_mem_usage)?;
+            self.data_mem_usage = new_mem_usage;
+        }
 
         self.child_result = Arc::new(child_result);
         Ok(false)
@@ -354,7 +382,7 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
             if start >= end {
                 for (i, wf) in self.window_funcs.iter().enumerate() {
                     if !self.empty_frame {
-                        wf.reset_partial_result(&mut self.partial_results[i]);
+                        reset_partial_result_and_release_memory(&self.mem_tracker, i, wf.as_ref(), &mut self.partial_results[i]);
                     }
                     wf.append_final_result_2_chunk(&self.ctx, &mut self.partial_results[i], chk)?;
                 }
@@ -387,7 +415,7 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
                                     // Store start inside MaxMinSlidingWindowAggFunc.windowInfo.
                                     min_max.set_window_start(start);
                                 }
-                                wf.reset_partial_result(&mut self.partial_results[i]);
+                                reset_partial_result_and_release_memory(&self.mem_tracker, i, wf.as_ref(), &mut self.partial_results[i]);
                                 let range = frame_range(rows.positions.len(), row_start, start, end)?;
                                 let singleton;
                                 let frame = if range.len() == 1 {
@@ -399,7 +427,14 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
                                     });
                                     &cursors[range]
                                 };
-                                wf.update_partial_result(&self.ctx, frame, &mut self.partial_results[i])?;
+                                update_partial_result_and_track_memory(
+                                    &self.mem_tracker,
+                                    i,
+                                    wf.as_ref(),
+                                    &self.ctx,
+                                    frame,
+                                    &mut self.partial_results[i],
+                                )?;
                             }
                         }
                     }
@@ -450,9 +485,7 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
         self.row_start = 0;
         self.row_cnt = 0;
         self.initialized_sliding_window = false;
-        for (i, window_func) in self.window_funcs.iter().enumerate() {
-            window_func.reset_partial_result(&mut self.partial_results[i]);
-        }
+        reset_partial_results_and_release_memory(&self.mem_tracker, &self.window_funcs, &mut self.partial_results);
     }
 }
 
@@ -460,7 +493,7 @@ impl<C: Columns + Send + 'static> Executor for PipelinedWindowExec<C> {
     fn open(&mut self) -> Result<(), ExecError> {
         self.child.open()?;
         self.open_self();
-        Ok(())
+        self.mem_tracker.open()
     }
 
     fn next(&mut self, chk: &mut Chunk) -> Result<(), ExecError> {
@@ -502,8 +535,11 @@ impl<C: Columns + Send + 'static> Executor for PipelinedWindowExec<C> {
             if self.data.len() > self.data_idx && self.data[self.data_idx].remaining != 0 {
                 let remaining = self.data[self.data_idx].remaining;
                 let mut out = std::mem::take(&mut self.data[self.data_idx].chk);
+                let old_mem_usage = out.memory_usage();
                 let produced = self.produce(&mut out, remaining);
+                let grown = self.mem_tracker.consume(out.memory_usage() - old_mem_usage);
                 self.data[self.data_idx].chk = out;
+                grown?;
                 let produced = produced?;
                 self.data[self.data_idx].remaining -= produced;
                 if self.data[self.data_idx].remaining == 0 {
@@ -512,13 +548,27 @@ impl<C: Columns + Send + 'static> Executor for PipelinedWindowExec<C> {
             }
         }
         if let Some(mut data) = self.data.pop_front() {
+            // The output chunk takes ownership of the referenced input
+            // columns here. Stop charging them to Window before swapping.
+            let _ = self.mem_tracker.consume(-data.chk.memory_usage());
             chk.swap_columns(&mut data.chk);
             self.data_idx -= 1;
+            if self.data.is_empty() {
+                self.data = VecDeque::new();
+                let _ = self.mem_tracker.consume(-self.data_mem_usage);
+                self.data_mem_usage = 0;
+            }
         }
         Ok(())
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
+        self.child_result = Arc::new(Chunk::new(&[], 0, 0));
+        self.data = VecDeque::new();
+        self.rows = RetainedRows::default();
+        (self.data_mem_usage, self.rows_mem_usage) = (0, 0);
+        self.group_checker.reset();
+        self.mem_tracker.close();
         self.child.close()
     }
 

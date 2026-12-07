@@ -1781,6 +1781,13 @@ fn build_window(
             Ok::<_, DriverError>(frame)
         })
         .transpose()?;
+    // Go f5cf8f63376: the window executor's tracker, labelled with its plan
+    // ID, attaches to the statement's on Open.
+    let memory = ctx.statement_memory();
+    let trackers = tidb_executor_windows::WindowTrackers {
+        tracker: Some(memory.operator_tracker(i64::from(plan.id()))),
+        stmt_tracker: Some(std::sync::Arc::clone(memory.stmt_tracker())),
+    };
     tidb_executor_windows::build(
         meta(ctx, plan, output_schema),
         ctx.clone(),
@@ -1788,6 +1795,7 @@ fn build_window(
         child,
         false,
         ctx.enable_pipelined_window_exec(),
+        trackers,
     )
     .map_err(DriverError::from)
 }

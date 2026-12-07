@@ -26,6 +26,6 @@ mod pipelined_window;
 mod range_compare;
 mod window;
 
-pub use builder::{build, build_ordered, WindowPlan};
+pub use builder::{build, build_ordered, WindowPlan, WindowTrackers};
 pub use pipelined_window::{OrderedWindowExec, PipelinedWindowExec};
 pub use window::WindowExec;

@@ -19,6 +19,7 @@ tidb-executor-internal-vecgroupchecker = { path = "../tidb-executor-internal-vec
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-chunk = { path = "../tidb-chunk" }
+tidb-memory = { path = "../tidb-memory" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-planner = { path = "../tidb-planner" }

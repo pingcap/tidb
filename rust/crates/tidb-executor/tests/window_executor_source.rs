@@ -121,6 +121,7 @@ fn window<C: Columns + Send + 'static>(
         child,
         pipelined,
         false,
+        tidb_executor_windows::WindowTrackers::default(),
     )
     .unwrap()
 }
@@ -614,7 +615,7 @@ fn pipelined_ready_chunk_precedes_later_same_partition_error() {
         let mut executor: Box<dyn Executor> = if ordered {
             Box::new(tidb_executor_windows::build_ordered(meta, ctx, plan, Box::new(child)).unwrap())
         } else {
-            tidb_executor_windows::build(meta, ctx, plan, Box::new(child), true, false).unwrap()
+            tidb_executor_windows::build(meta, ctx, plan, Box::new(child), true, false, Default::default()).unwrap()
         };
         executor.open().unwrap();
         let mut output = executor.new_chunk();
@@ -1018,5 +1019,52 @@ fn go_window_leaf_vectors_use_the_live_chunk_executor() {
             false,
             &vec![expected.map_or(Datum::Null, Datum::Int); input.len()],
         );
+    }
+}
+
+/// Go `TestExplainAnalyzeExecutionInfo`'s window cases (f5cf8f63376): both
+/// window executors charge their own tracker, which reaches the statement's,
+/// and release everything by Close.
+#[test]
+fn window_tracks_memory_usage() {
+    for pipelined in [false, true] {
+        let stmt = tidb_memory::Tracker::new(-1, -1);
+        let tracker = tidb_memory::Tracker::new(5, -1);
+        let child = MemTableSourceExec::new(
+            ExecutorMeta::new(schema(1), 1, 1, 1),
+            (1..=64).map(|i| vec![Datum::Int(i % 7)]).collect(),
+        );
+        let meta = ExecutorMeta::new(schema(2), 2, 1, 1);
+        let ctx = tidb_sessionctx::StmtContext::for_query();
+        let plan = WindowPlan {
+            partition_by: vec![],
+            order_by: vec![(col(0), false)],
+            window_func_descs: vec![desc("rank", vec![])],
+            frame: None,
+        };
+        let trackers = tidb_executor_windows::WindowTrackers {
+            tracker: Some(std::sync::Arc::clone(&tracker)),
+            stmt_tracker: Some(std::sync::Arc::clone(&stmt)),
+        };
+        let mut executor = tidb_executor_windows::build(meta, ctx, plan, Box::new(child), pipelined, false, trackers).unwrap();
+        executor.open().unwrap();
+        // Open charges the window functions' initial partial results.
+        assert!(tracker.bytes_consumed() > 0, "pipelined={pipelined}");
+        let mut output = executor.new_chunk();
+        let mut rows = 0;
+        loop {
+            executor.next(&mut output).unwrap();
+            if output.num_rows() == 0 {
+                break;
+            }
+            rows += output.num_rows();
+        }
+        assert_eq!(rows, 64);
+        executor.close().unwrap();
+        // The retained result chunks and row slices reach the peak; the exact
+        // bytes depend on this port's container growth, unlike Go's.
+        assert_eq!(tracker.max_consumed(), if pipelined { 3464 } else { 3432 }, "pipelined={pipelined}");
+        assert!(stmt.max_consumed() > 0, "pipelined={pipelined}");
+        assert_eq!(stmt.bytes_consumed(), 0, "pipelined={pipelined}");
     }
 }
