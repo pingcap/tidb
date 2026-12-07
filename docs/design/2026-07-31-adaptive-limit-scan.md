@@ -458,7 +458,7 @@ Additional limitations are:
 
 **Planner and plan cache:** The controller is attached while executors are built. It does not select a plan or change plan-cache keys. Cached plans are eligible or ineligible at execution time according to the same executor properties and session switch.
 
-**Mixed versions:** The design changes only TiDB-side execution and does not require a TiKV, PD, TiFlash, or protocol change. On an upgraded cluster the GLOBAL switch is OFF before the adaptive path can run, either through the system-variable default or through the row written by the version 233 upgrade, so a rolling upgrade preserves the existing executor behavior unless an operator explicitly enables the feature.
+**Mixed versions:** The design changes only TiDB-side execution and does not require a TiKV, PD, TiFlash, or protocol change. On a cluster upgraded from a version without this feature, no row is persisted, so the GLOBAL switch is OFF before the adaptive path can run, either through the system-variable default or through the row written by the version 233 upgrade. A rolling upgrade from such a version preserves the existing executor behavior unless an operator explicitly enables the feature. The version 233 upgrade writes OFF only when the row is absent and preserves an existing value, so a cluster freshly bootstrapped on the v8.5.8 hotfix keeps its persisted ON value after a later upgrade.
 
 **Partitioned tables and unsupported readers:** Unsupported paths skip the feature and preserve current behavior.
 
