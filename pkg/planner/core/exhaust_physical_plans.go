@@ -241,6 +241,7 @@ func getHashJoin(ge base.GroupExpression, p *logicalop.LogicalJoin, prop *proper
 		for childIdx := range []int{0, 1} {
 			chReqProps := newTwoBaseProps()
 			ijp := prop.IndexJoinProp.CloneEssentialFields()
+			ijp.BelowHashJoin = useIndexJoinProbeEstimates(p.SCtx())
 			chReqProps[childIdx].IndexJoinProp = ijp
 			res = append(res, adjustStatsAndGetJoin(chReqProps))
 		}
@@ -468,6 +469,50 @@ func completePhysicalIndexJoin(physic *physicalop.PhysicalIndexJoin, rt *physica
 	return physic
 }
 
+func useIndexJoinProbeEstimates(ctx base.PlanContext) bool {
+	vars := ctx.GetSessionVars()
+	vars.RecordRelevantOptFix(fixcontrol.Fix74300)
+	return vars.CostModelVersion == modelVer2 && fixcontrol.GetBoolWithDefault(vars.GetOptimizerFixControlMap(), fixcontrol.Fix74300, false)
+}
+
+// singleKeyAccessRows estimates the raw matches of an ordinary equality before
+// inner-table filters. The NDV fallback assumes uniformity and containment.
+func singleKeyAccessRows(p *logicalop.LogicalJoin, outerIdx int, outerStats *property.StatsInfo, outerKeys, innerKeys []*expression.Column) *float64 {
+	if len(p.Children()) != 2 || len(innerKeys) != 1 || len(outerKeys) != 1 || len(p.EqualConditions) != 1 || p.EqualConditions[0].FuncName.L != ast.EQ || outerStats == nil {
+		return nil
+	}
+	ds, ok := p.Children()[1-outerIdx].(*logicalop.DataSource)
+	if !ok || ds.TableStats == nil || ds.TableStats.HistColl == nil || ds.TableStats.StatsVersion == statistics.PseudoVersion {
+		return nil
+	}
+	in := ds.TableStats.HistColl.GetCol(innerKeys[0].UniqueID)
+	if in == nil || !in.IsFullLoad() || in.NDV <= 0 || in.TotalRowCount() == 0 {
+		return nil
+	}
+	scale := ds.TableStats.RowCount / in.TotalRowCount()
+	ndv := math.Max(float64(in.NDV), outerStats.ColNDVs[outerKeys[0].UniqueID])
+	rows := in.NotNullCount() * scale / ndv
+
+	// When both frequency tables cover their whole non-NULL domains, use
+	// their actual key overlap and skew. A filtered outer relation can have
+	// a different key distribution from its base table.
+	outer, ok := p.Children()[outerIdx].(*logicalop.DataSource)
+	if ok && len(outer.PushedDownConds) == 0 && outerStats.HistColl != nil && outerKeys[0].RetType.Equal(innerKeys[0].RetType) {
+		out := outerStats.HistColl.GetCol(outerKeys[0].UniqueID)
+		if out != nil && out.IsFullLoad() && out.TopN.Num() > 0 && out.TotalRowCount() > 0 &&
+			in.TopN.Num() == int(in.NDV) && out.TopN.Num() == int(out.NDV) &&
+			float64(in.TopN.TotalCount()) == in.NotNullCount() && float64(out.TopN.TotalCount()) == out.NotNullCount() {
+			var pairs float64
+			for _, value := range out.TopN.TopN {
+				n, _ := in.TopN.QueryTopN(p.SCtx(), value.Encoded)
+				pairs += float64(value.Count) * float64(n)
+			}
+			rows = pairs * scale / out.TotalRowCount()
+		}
+	}
+	return &rows
+}
+
 // enumerateIndexJoinByOuterIdx will enumerate temporary index joins by index join prop required for its inner child.
 func enumerateIndexJoinByOuterIdx(super base.LogicalPlan, prop *property.PhysicalProperty, outerIdx int, enableRatioPrune bool) (joins []base.PhysicalPlan) {
 	ge, p := base.GetGEAndLogicalOp[*logicalop.LogicalJoin](super)
@@ -530,6 +575,9 @@ func enumerateIndexJoinByOuterIdx(super base.LogicalPlan, prop *property.Physica
 		OuterJoinKeys:   outerJoinKeys,
 		AvgInnerRowCnt:  avgInnerRowCnt,
 		TableRangeScan:  false,
+	}
+	if useIndexJoinProbeEstimates(p.SCtx()) {
+		indexJoinPropIS.SingleKeyAccessRows = singleKeyAccessRows(p, outerIdx, outerStats, outerJoinKeys, innerJoinKeys)
 	}
 	indexJoins := constructIndexJoinStatic(p, prop, outerIdx, indexJoinPropTS, outerStats)
 	indexJoins = append(indexJoins, constructIndexJoinStatic(p, prop, outerIdx, indexJoinPropIS, outerStats)...)
@@ -721,15 +769,41 @@ func buildDataSource2IndexScanByIndexJoinProp(
 	}
 	rangeInfo, maxOneRow := indexJoinPathGetRangeInfoAndMaxOneRow(ds.SCtx(), prop.IndexJoinProp.OuterJoinKeys, indexJoinResult)
 	accessRowsFloor := indexJoinProbeAccessRowsFloor(ds, prop.IndexJoinProp, indexJoinResult)
+	// The candidate already carries an estimate based only on index access
+	// predicates for a single full-length equality lookup. A dynamic range
+	// or an additional join key needs a separate estimate.
+	var probeAccessRows *float64
+	if useIndexJoinProbeEstimates(ds.SCtx()) && len(prop.IndexJoinProp.InnerJoinKeys) == 1 && (prop.IndexJoinProp.BelowHashJoin || len(indexJoinResult.chosenRemained) > 0) &&
+		!indexJoinResult.lastColIsRange && indexJoinResult.lastColManager == nil &&
+		indexJoinResult.candidate.countAfterAccess4IndexJoinOK {
+		probeAccessRows = &indexJoinResult.candidate.countAfterAccess4IndexJoin
+		if indexJoinResult.usedColsLen == 1 && len(indexJoinResult.chosenPath.AccessConds) == 0 && prop.IndexJoinProp.SingleKeyAccessRows != nil {
+			probeAccessRows = prop.IndexJoinProp.SingleKeyAccessRows
+		}
+	}
+	// A parent hash join can reject every tuple even though this reader
+	// returns many rows. Estimate its local output from only the predicates
+	// evaluated by this table, keeping the parent's cardinality independent.
+	innerRows := prop.IndexJoinProp.AvgInnerRowCnt
+	if prop.IndexJoinProp.BelowHashJoin && probeAccessRows != nil {
+		innerRows = *probeAccessRows
+		if len(indexJoinResult.chosenRemained) > 0 {
+			sel, err := cardinality.Selectivity(ds.SCtx(), ds.TableStats.HistColl, indexJoinResult.chosenRemained, ds.PossibleAccessPaths)
+			if err != nil {
+				sel = cost.SelectionFactor
+			}
+			innerRows *= math.Min(1, math.Max(0, sel))
+		}
+	}
 	var innerTask base.Task
 	var matchResult property.PhysicalPropMatchResult
 	if !prop.IsSortItemEmpty() {
 		matchResult, _ = matchProperty(ds, indexJoinResult.chosenPath, prop)
 	}
 	if matchResult == property.PropMatched {
-		innerTask = constructDS2IndexScanTask(ds, indexJoinResult.chosenPath, indexJoinResult.chosenRanges.Range(), indexJoinResult.chosenRemained, indexJoinResult.idxOff2KeyOff, rangeInfo, true, prop.SortItems[0].Desc, prop.IndexJoinProp.AvgInnerRowCnt, accessRowsFloor, maxOneRow)
+		innerTask = constructDS2IndexScanTask(ds, indexJoinResult.chosenPath, indexJoinResult.chosenRanges.Range(), indexJoinResult.chosenRemained, indexJoinResult.idxOff2KeyOff, rangeInfo, true, prop.SortItems[0].Desc, innerRows, accessRowsFloor, probeAccessRows, maxOneRow)
 	} else {
-		innerTask = constructDS2IndexScanTask(ds, indexJoinResult.chosenPath, indexJoinResult.chosenRanges.Range(), indexJoinResult.chosenRemained, indexJoinResult.idxOff2KeyOff, rangeInfo, false, false, prop.IndexJoinProp.AvgInnerRowCnt, accessRowsFloor, maxOneRow)
+		innerTask = constructDS2IndexScanTask(ds, indexJoinResult.chosenPath, indexJoinResult.chosenRanges.Range(), indexJoinResult.chosenRemained, indexJoinResult.idxOff2KeyOff, rangeInfo, false, false, innerRows, accessRowsFloor, probeAccessRows, maxOneRow)
 	}
 	// since there is a possibility that inner task can't be built and the returned value is nil, we just return base.InvalidTask.
 	if innerTask == nil {
@@ -1104,6 +1178,7 @@ func constructDS2IndexScanTask(
 	desc bool,
 	rowCount float64,
 	accessRowsFloor float64,
+	probeAccessRows *float64,
 	maxOneRow bool,
 ) base.Task {
 	// If `ds.TableInfo.GetPartitionInfo() != nil`,
@@ -1236,39 +1311,55 @@ func constructDS2IndexScanTask(
 		MinCountAfterAccess: 0,
 		MaxCountAfterAccess: 0,
 	}
-	// Assume equal conditions used by index join and other conditions are independent.
-	if len(tblConds) > 0 {
-		selectivity, err := cardinality.Selectivity(ds.SCtx(), ds.TableStats.HistColl, tblConds, ds.PossibleAccessPaths)
-		if err != nil || selectivity <= 0 {
-			logutil.BgLogger().Debug("unexpected selectivity, use selection factor", zap.Float64("selectivity", selectivity), zap.String("table", ds.TableAsName.L))
-			selectivity = cost.SelectionFactor
-		}
-		// rowCount is computed from result row count of join, which has already accounted the filters on DataSource,
-		// i.e, rowCount equals to `countAfterIndex * selectivity`.
-		cnt := rowCount / selectivity
-		if rowCountUpperBound > 0 {
-			cnt = math.Min(cnt, rowCountUpperBound)
-		}
+	if probeAccessRows != nil {
+		access := math.Max(rowCount, *probeAccessRows)
 		if maxOneRow {
-			cnt = math.Min(cnt, 1.0)
+			access = math.Min(1, access)
 		}
-		tmpPath.CountAfterIndex = cnt
-		tmpPath.CountAfterAccess = cnt
-	}
-	if len(indexConds) > 0 {
-		selectivity, err := cardinality.Selectivity(ds.SCtx(), ds.TableStats.HistColl, indexConds, ds.PossibleAccessPaths)
-		if err != nil || selectivity <= 0 {
-			logutil.BgLogger().Debug("unexpected selectivity, use selection factor", zap.Float64("selectivity", selectivity), zap.String("table", ds.TableAsName.L))
-			selectivity = cost.SelectionFactor
+		tmpPath.CountAfterAccess = access
+		tmpPath.CountAfterIndex = access
+		if len(pushDownIndexConds) > 0 {
+			sel, err := cardinality.Selectivity(ds.SCtx(), ds.TableStats.HistColl, pushDownIndexConds, ds.PossibleAccessPaths)
+			if err != nil {
+				sel = cost.SelectionFactor
+			}
+			tmpPath.CountAfterIndex = math.Max(rowCount, access*math.Min(1, math.Max(0, sel)))
 		}
-		cnt := tmpPath.CountAfterIndex / selectivity
-		if rowCountUpperBound > 0 {
-			cnt = math.Min(cnt, rowCountUpperBound)
+	} else {
+		// Assume equal conditions used by index join and other conditions are independent.
+		if len(tblConds) > 0 {
+			selectivity, err := cardinality.Selectivity(ds.SCtx(), ds.TableStats.HistColl, tblConds, ds.PossibleAccessPaths)
+			if err != nil || selectivity <= 0 {
+				logutil.BgLogger().Debug("unexpected selectivity, use selection factor", zap.Float64("selectivity", selectivity), zap.String("table", ds.TableAsName.L))
+				selectivity = cost.SelectionFactor
+			}
+			// rowCount is computed from result row count of join, which has already accounted the filters on DataSource,
+			// i.e, rowCount equals to `countAfterIndex * selectivity`.
+			cnt := rowCount / selectivity
+			if rowCountUpperBound > 0 {
+				cnt = math.Min(cnt, rowCountUpperBound)
+			}
+			if maxOneRow {
+				cnt = math.Min(cnt, 1.0)
+			}
+			tmpPath.CountAfterIndex = cnt
+			tmpPath.CountAfterAccess = cnt
 		}
-		if maxOneRow {
-			cnt = math.Min(cnt, 1.0)
+		if len(indexConds) > 0 {
+			selectivity, err := cardinality.Selectivity(ds.SCtx(), ds.TableStats.HistColl, indexConds, ds.PossibleAccessPaths)
+			if err != nil || selectivity <= 0 {
+				logutil.BgLogger().Debug("unexpected selectivity, use selection factor", zap.Float64("selectivity", selectivity), zap.String("table", ds.TableAsName.L))
+				selectivity = cost.SelectionFactor
+			}
+			cnt := tmpPath.CountAfterIndex / selectivity
+			if rowCountUpperBound > 0 {
+				cnt = math.Min(cnt, rowCountUpperBound)
+			}
+			if maxOneRow {
+				cnt = math.Min(cnt, 1.0)
+			}
+			tmpPath.CountAfterAccess = cnt
 		}
-		tmpPath.CountAfterAccess = cnt
 	}
 	// The ranges only encode the join keys this path can use; equality conditions on the remaining
 	// join keys are evaluated at the join, so the scan reads at least the rows matching the used prefix.

@@ -80,6 +80,8 @@ const (
 	// Fix56318 controls whether to do HeavyFunctionOptimize. The HeavyFunctionOptimize eliminate the usage of
 	// the function in TopN operators
 	Fix56318 uint64 = 56318
+	// Fix74300 enables access-path row estimates and a minimum first-probe cost for IndexJoin in cost model v2.
+	Fix74300 uint64 = 74300
 )
 
 // GetStr fetches the given key from the fix control map as a string type.
