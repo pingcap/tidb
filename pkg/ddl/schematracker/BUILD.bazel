@@ -50,7 +50,7 @@ go_test(
     ],
     embed = [":schematracker"],
     flaky = True,
-    shard_count = 17,
+    shard_count = 19,
     deps = [
         "//pkg/executor",
         "//pkg/infoschema",
@@ -60,6 +60,8 @@ go_test(
         "//pkg/parser/ast",
         "//pkg/planner/core/resolve",
         "//pkg/sessionctx",
+        "//pkg/sessionctx/vardef",
+        "//pkg/ddl",
         "//pkg/util/chunk",
         "//pkg/util/mock",
         "//pkg/util/sqlexec",
