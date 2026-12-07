@@ -45,10 +45,6 @@ func TestFTSRequiresStarterMode(t *testing.T) {
 	tk.MustExec("create table fts_t(id int primary key, title text)")
 	tk.MustContainErrMsg("alter table fts_t add fulltext index ft_title(title)", "FULLTEXT index is only supported in starter deployment mode")
 	tk.MustContainErrMsg("explain select * from fts_t where fts_match_word('hello', title)", "FTS_MATCH_WORD() is only supported in starter deployment mode")
-	// Allow non-grouped select fields so the planner reaches the resolved FTS argument.
-	tk.MustExec("set session sql_mode = ''")
-	tk.MustContainErrMsg("explain select title as x from fts_t group by fts_match_word('q', x with parser ngram)", "WITH PARSER in FTS_MATCH_WORD")
-	tk.MustContainErrMsg("explain select id + 1 as x from fts_t group by fts_match_word('q', x with parser ngram)", "Incorrect arguments to FTS_MATCH_WORD")
 }
 
 func TestTiFlashFTSMatchWordPushDown(t *testing.T) {

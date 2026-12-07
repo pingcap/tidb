@@ -431,6 +431,25 @@ func TestWalk(t *testing.T) {
 		require.Same(t, replacement, root.Expr)
 	})
 
+	t.Run("fts_field_preserves_analyzer_on_expression_replacement", func(t *testing.T) {
+		column := &parserast.ColumnNameExpr{Name: &parserast.ColumnName{}}
+		field := &parserast.FTSQueryFieldExpr{Expr: column, ParserName: "NGRAM"}
+		replacement := &parserast.BinaryOperationExpr{}
+		node, ok := field.Accept(&testVisitor{
+			enter: func(n parserast.Node) (parserast.Node, bool) { return n, false },
+			leave: func(n parserast.Node) (parserast.Node, bool) {
+				if n == column {
+					return replacement, true
+				}
+				return n, true
+			},
+		})
+		require.True(t, ok)
+		require.Same(t, field, node)
+		require.Same(t, replacement, field.Expr)
+		require.Equal(t, "NGRAM", field.ParserName)
+	})
+
 	t.Run("existing_visitor_replaces_table_hints", func(t *testing.T) {
 		original := &parserast.TableOptimizerHint{}
 		replacement := &parserast.TableOptimizerHint{}
