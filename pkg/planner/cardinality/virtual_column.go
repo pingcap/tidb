@@ -106,7 +106,8 @@ func ignoresTrailingSpaces(expr expression.Expression) bool {
 	case ast.LogicAnd, ast.LogicOr, ast.UnaryNot:
 		return !slices.ContainsFunc(args, func(arg expression.Expression) bool { return !ignoresTrailingSpaces(arg) })
 	case ast.Like, ast.Ilike:
-		return likeIgnoresTrailingSpaces(args)
+		_, collation := f.CharsetAndCollation()
+		return likeIgnoresTrailingSpaces(args, collation)
 	case ast.EQ, ast.NullEQ, ast.NE, ast.LT, ast.LE, ast.GT, ast.GE, ast.In, ast.IsNull:
 		for _, arg := range args {
 			switch arg.(type) {
@@ -126,10 +127,11 @@ func ignoresTrailingSpaces(expr expression.Expression) bool {
 
 // likeIgnoresTrailingSpaces reports whether args, those of `column LIKE
 // pattern`, match a value with or without trailing spaces alike: the pattern
-// is a constant that ends with an unescaped % and has no space, _ or escape
-// character, so the trailing % matches any trailing spaces and nothing else
-// in the pattern can match a space.
-func likeIgnoresTrailingSpaces(args []expression.Expression) bool {
+// is a constant that ends with an unescaped % and has no _, escape character
+// or character that matches a space in collation, the one the LIKE compares
+// in: U+00A0 does under utf8mb4_unicode_ci. So the trailing % matches any
+// trailing spaces and nothing else in the pattern can match a space.
+func likeIgnoresTrailingSpaces(args []expression.Expression, collation string) bool {
 	if len(args) < 2 {
 		return false
 	}
@@ -149,7 +151,18 @@ func likeIgnoresTrailingSpaces(args []expression.Expression) bool {
 		escape = byte(e.Value.GetInt64())
 	}
 	p := pattern.Value.GetString()
-	return strings.HasSuffix(p, "%") && !strings.ContainsAny(p, " _") && strings.IndexByte(p, escape) < 0
+	if !strings.HasSuffix(p, "%") || strings.ContainsAny(p, " _") || strings.IndexByte(p, escape) >= 0 {
+		return false
+	}
+	// Followed by another character, so that a PAD SPACE collation doesn't
+	// drop the space compared with.
+	collator := collate.GetCollator(collation)
+	for _, r := range p {
+		if collator.Compare(string(r)+"a", " a") == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // castMatchesColumnValue reports whether CAST(generation expression AS col's
