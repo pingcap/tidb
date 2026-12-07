@@ -57,12 +57,12 @@ pub struct DomainServices {
 
 /// The statistics handle as Go's `buildAnalyze` reads it.
 pub trait AnalyzePlanService {
-    /// Go `statsHandle.GetPredicateColumns(tableID)`.
+    /// Go `statsHandle.GetPredicateColumns(tblInfo)`.
     ///
     /// # Errors
     ///
     /// The statistics read's failure.
-    fn get_predicate_columns(&self, table_id: i64) -> Result<Vec<i64>, crate::DriverError>;
+    fn get_predicate_columns(&self, table: &tidb_model::TableInfo) -> Result<Vec<i64>, crate::DriverError>;
     /// Go `statistics.AnalyzeVersionMatchesForTableStats(
     /// statsHandle.GetPhysicalTableStats(physicalID, tblInfo), version)`.
     fn analyze_version_matches(&self, physical_id: i64, table: &tidb_model::TableInfo, version: i64) -> bool;

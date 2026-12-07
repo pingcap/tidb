@@ -985,3 +985,46 @@ fn analyze_all_columns_over_split_partitions_completes_like_go() {
     rows(&mut session, "split table pt between (0) and (40960) regions 30");
     rows(&mut session, "analyze table pt all columns");
 }
+
+/// Go `TestCleanupPredicateColumns` (`statistics/handle/usage`), with Go
+/// master's stale-table-info half (48db2c32147): the cleanup keeps the
+/// usage of a column added after the table info was read, and that table
+/// info does not return the column.
+#[test]
+fn test_cleanup_predicate_columns() {
+    let (stack, _users, mut session) = stack_and_session(7301);
+    rows(&mut session, "create table t (a int, b int)");
+    rows(&mut session, "insert into t values (1, 1), (2, 2), (3, 3)");
+    rows(&mut session, "select * from t where a > 1");
+    rows(&mut session, "select * from t where b > 1");
+    stack.factory.dump_col_stats_usage_to_kv().expect("predicate-column usage dump");
+    assert_eq!(rows(&mut session, "select * from mysql.column_stats_usage").len(), 2);
+    rows(&mut session, "alter table t drop column b");
+    let table_info = || {
+        stack
+            .factory
+            .catalog
+            .get_latest()
+            .table_info_by_name("test", "t")
+            .expect("t")
+            .1
+            .read()
+            .clone_like_go()
+    };
+    let service = crate::domain::cluster_session_node::statistics::analyze_plan_service(session.node().domain());
+    let stale = table_info();
+    let columns = service.get_predicate_columns(&stale).expect("predicate columns");
+    assert_eq!(columns.len(), 1);
+    rows(&mut session, "alter table t add column c int");
+    rows(&mut session, "select * from t where c > 1");
+    stack.factory.dump_col_stats_usage_to_kv().expect("predicate-column usage dump");
+    let first = stale.columns.iter_deref().next().expect("column a").read().id;
+    assert_eq!(service.get_predicate_columns(&stale).expect("predicate columns"), [first]);
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            &format!("select count(*) from mysql.column_stats_usage where table_id = {}", stale.id),
+        )),
+        [["2"]]
+    );
+}

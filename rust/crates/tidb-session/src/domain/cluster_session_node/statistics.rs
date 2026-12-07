@@ -165,14 +165,14 @@ pub(super) fn analyze_plan_service(domain: &super::Domain) -> Arc<dyn crate::dom
 }
 
 impl crate::domain_services::AnalyzePlanService for ClusterAnalyzePlanService {
-    fn get_predicate_columns(&self, table_id: i64) -> Result<Vec<i64>, tidb_driver_error::DriverError> {
+    fn get_predicate_columns(&self, table: &tidb_model::TableInfo) -> Result<Vec<i64>, tidb_driver_error::DriverError> {
         let mut columns = Vec::new();
         tidb_stats_handle_storage::stats_read_writer::StatsSessionPool::call_with_sctx(
             &tidb_domain_core::sys_session::StatsPool {
                 session_pool: self.session_pool.as_ref(),
             },
             &mut |sctx| {
-                columns = tidb_stats_handle_usage_predicatecolumn::predicate_column::get_predicate_columns(sctx, table_id)?;
+                columns = tidb_stats_handle_usage_predicatecolumn::predicate_column::get_predicate_columns(sctx, table)?;
                 Ok(())
             },
             &[tidb_stats_handle_util::FLAG_WRAP_TXN],
@@ -186,9 +186,10 @@ impl crate::domain_services::AnalyzePlanService for ClusterAnalyzePlanService {
     }
 
     fn analyze_version_matches(&self, physical_id: i64, table: &tidb_model::TableInfo, version: i64) -> bool {
-        // Go `GetPhysicalTableStats` caches a pseudo table on a miss.
-        let cacheable = table.temp_table_type == tidb_model::TempTableType::NONE;
-        let stats = self.stats.get_physical_table_stats(physical_id, table.partition.is_some(), cacheable, || {
+        // Go master `tableStatsVersionChecker` (48db2c32147) reads the cache
+        // with `GetNonPseudoPhysicalTableStats`: a miss creates no pseudo
+        // table, and missing stats match any version, as pseudo ones do.
+        let stats = self.stats.get_physical_table_stats(physical_id, table.partition.is_some(), false, || {
             tidb_stats::pseudo_table(table, false, true)
         });
         tidb_stats::analyze_version_policy::analyze_version_matches(

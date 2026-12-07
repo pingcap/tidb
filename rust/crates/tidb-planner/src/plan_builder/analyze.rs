@@ -950,7 +950,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let table = tbl.table_info.read().clone();
         cols.data = BTreeSet::new();
         let col_list = match self.session_ctx {
-            Some(session) => session.get_predicate_columns(table.id)?,
+            Some(session) => session.get_predicate_columns(&table)?,
             None => Vec::new(),
         };
         if col_list.is_empty() {

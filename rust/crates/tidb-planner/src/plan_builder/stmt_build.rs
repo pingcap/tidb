@@ -94,12 +94,12 @@ pub trait SessionPlanContext {
         Ok(Vec::new())
     }
 
-    /// Go `statsHandle.GetPredicateColumns(tableID)`.
+    /// Go `statsHandle.GetPredicateColumns(tblInfo)`.
     ///
     /// # Errors
     ///
     /// The statistics read's failure.
-    fn get_predicate_columns(&self, _table_id: i64) -> Result<Vec<i64>, PlanError> {
+    fn get_predicate_columns(&self, _table: &tidb_model::TableInfo) -> Result<Vec<i64>, PlanError> {
         Ok(Vec::new())
     }
 

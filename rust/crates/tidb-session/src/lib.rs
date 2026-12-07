@@ -4143,13 +4143,13 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
         .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
     }
 
-    fn get_predicate_columns(&self, table_id: i64) -> Result<Vec<i64>, tidb_planner_core_base::PlanError> {
+    fn get_predicate_columns(&self, table: &tidb_model::TableInfo) -> Result<Vec<i64>, tidb_planner_core_base::PlanError> {
         let Some(services) = self.domain_services() else {
             return Ok(Vec::new());
         };
         services
             .analyze_plan
-            .get_predicate_columns(table_id)
+            .get_predicate_columns(table)
             .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
     }
 
