@@ -561,8 +561,11 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
             "cluster already bootstrapped",
             &[tidb_log::Field::new("version", tidb_log::Value::I64(ver))],
         );
-        tidb_session::domain::real_tikv_node::init_mdl_variable(&opener, CONTROL_PLANE_TIMEOUT)?;
     }
+    // The temporary upgrade domain can enable persisted MDL during the legacy
+    // migration. Reload it after that domain closes and before the final
+    // domain starts (Go 35599163cae).
+    tidb_session::domain::real_tikv_node::init_mdl_variable(&opener, CONTROL_PLANE_TIMEOUT)?;
     tidb_session::domain::real_tikv_node::init_global_var_from_system_db(&opener)
 }
 
@@ -598,8 +601,20 @@ fn run_in_bootstrap_session(process: &NodeProcess<'_>, ver: i64) -> Result<(), R
             start_mode = tidb_ddl::StartMode::Normal;
         }
     }
+    // The scheduler can run as soon as the domain starts. Initialize runtime
+    // MDL first and remember whether the upgrade needs the legacy migration.
+    let mdl_migration = tidb_session::upgrade_run::init_mdl_for_bootstrap(
+        &tidb_session::bootstrap::TxnUpgradeStore::new(&opener, CONTROL_PLANE_TIMEOUT),
+        start_mode,
+    )
+    .map_err(|error| {
+        engine_error(format!(
+            "init metadata lock before starting domain failed, startMode {}: {error}",
+            start_mode.as_str()
+        ))
+    })?;
     let domain = new_cluster_domain(process, start_mode)?;
-    let result = run_bootstrap_mode(process, &domain, start_mode);
+    let result = run_bootstrap_mode(process, &domain, start_mode, mdl_migration);
     domain.close(process.authority.tikv_store());
     if let Some(release) = release_lock {
         release();
@@ -624,6 +639,7 @@ fn run_bootstrap_mode(
     process: &NodeProcess<'_>,
     domain: &ClusterDomain,
     start_mode: tidb_ddl::StartMode,
+    mdl_migration: tidb_session::upgrade_run::LegacyMdlMigration,
 ) -> Result<(), RunConfiguredNodeError> {
     let opener = process.authority.transaction_opener();
     let upgrade_store = tidb_session::bootstrap::TxnUpgradeStore::new(&opener, CONTROL_PLANE_TIMEOUT);
@@ -637,16 +653,9 @@ fn run_bootstrap_mode(
                     .load(std::sync::atomic::Ordering::Acquire)
                     .max(0) as u64,
             ));
-            upgrade(domain, &upgrade_store)?;
+            upgrade(domain, &upgrade_store, mdl_migration)?;
         }
-        tidb_ddl::StartMode::Normal | tidb_ddl::StartMode::Br => {
-            // We need to init MDL variable before start the domain to prevent potential stuck issue
-            // when upgrade is skipped. See https://github.com/pingcap/tidb/issues/64539.
-            tidb_session::domain::real_tikv_node::init_mdl_variable(&opener, CONTROL_PLANE_TIMEOUT)
-                .map_err(|error| {
-                    engine_error(format!("init metadata lock failed during normal startup: {error}"))
-                })?;
-        }
+        tidb_ddl::StartMode::Normal | tidb_ddl::StartMode::Br => {}
     }
     tidb_session::upgrade_run::finish_bootstrap(&upgrade_store).map_err(engine_error)
 }
@@ -671,6 +680,7 @@ fn check_bootstrapped(
 fn upgrade(
     domain: &ClusterDomain,
     store: &dyn tidb_session::bootstrap::UpgradeStore,
+    mdl_migration: tidb_session::upgrade_run::LegacyMdlMigration,
 ) -> Result<(), RunConfiguredNodeError> {
     // Go `domain.GetDomain(s).DDL().StateSyncer()`.
     let state_syncer = domain
@@ -678,7 +688,7 @@ fn upgrade(
         .ddl
         .state_syncer()
         .expect("a started DDL has its state syncer");
-    tidb_session::domain::cluster_session_node::run_upgrade(&domain.factory, store, state_syncer.as_ref())
+    tidb_session::domain::cluster_session_node::run_upgrade(&domain.factory, store, state_syncer.as_ref(), mdl_migration)
         .map_err(engine_error)
 }
 
@@ -691,8 +701,6 @@ fn bootstrap(
     upgrade_store: &dyn tidb_session::bootstrap::UpgradeStore,
 ) -> Result<(), RunConfiguredNodeError> {
     let start_time = std::time::Instant::now();
-    tidb_session::upgrade_run::init_mdl_variable_for_bootstrap(upgrade_store)
-        .map_err(|error| engine_error(format!("init metadata lock failed during bootstrap: {error}")))?;
     let opener = process.authority.transaction_opener();
     let owner = domain.factory.ddl.owner_manager();
     let boot_logger =
@@ -701,7 +709,9 @@ fn bootstrap(
         let b = check_bootstrapped(domain, upgrade_store)?;
         // For rolling upgrade, we can't do upgrade only in the owner.
         if b {
-            upgrade(domain, upgrade_store)?;
+            // Bootstrap initialization has already persisted and enabled MDL
+            // before the domain started, so no legacy MDL migration is needed.
+            upgrade(domain, upgrade_store, tidb_session::upgrade_run::LegacyMdlMigration::Skip)?;
             tidb_logutil::bg_logger().info(
                 "upgrade successful in bootstrap",
                 &[tidb_log::Field::new(

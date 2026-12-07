@@ -54,6 +54,20 @@ pub trait UpgradeStore {
     fn get_metadata_lock(&self) -> Result<Option<bool>, String>;
     /// Go `Mutator.SetMetadataLock`.
     fn set_metadata_lock(&self, enable: bool) -> Result<(), String>;
+    /// Go `initMDLVariable`'s transaction (35599163cae): applies `policy` to
+    /// the metadata-lock key and answers `(enable, isNull)`.
+    fn init_metadata_lock(&self, policy: crate::upgrade_run::MdlInitPolicy) -> Result<(bool, bool), String> {
+        let stored = if policy == crate::upgrade_run::MdlInitPolicy::ForceEnable {
+            None
+        } else {
+            self.get_metadata_lock()?
+        };
+        let (enable, is_null, write) = crate::upgrade_run::apply_mdl_init_policy(stored, policy);
+        if let Some(value) = write {
+            self.set_metadata_lock(value)?;
+        }
+        Ok((enable, is_null))
+    }
     /// Go `Mutator.GetDDLTableVersion`.
     fn get_ddl_table_version(&self) -> Result<i64, String>;
     /// Go `Reader.GetBootstrapVersion`.
@@ -116,6 +130,25 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
             mutator.set_metadata_lock(enable).map_err(MetaTxnError::from)
         })
+    }
+
+    fn init_metadata_lock(&self, policy: crate::upgrade_run::MdlInitPolicy) -> Result<(bool, bool), String> {
+        // Go applies the policy in one transaction.
+        let (mut enable, mut is_null) = (false, false);
+        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
+            let stored = if policy == crate::upgrade_run::MdlInitPolicy::ForceEnable {
+                None
+            } else {
+                mutator.get_metadata_lock().map_err(MetaTxnError::from)?
+            };
+            let write;
+            (enable, is_null, write) = crate::upgrade_run::apply_mdl_init_policy(stored, policy);
+            match write {
+                Some(value) => mutator.set_metadata_lock(value).map_err(MetaTxnError::from),
+                None => Ok(()),
+            }
+        })?;
+        Ok((enable, is_null))
     }
 
     fn get_ddl_table_version(&self) -> Result<i64, String> {

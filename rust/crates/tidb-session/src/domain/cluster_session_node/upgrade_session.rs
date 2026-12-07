@@ -66,14 +66,15 @@ impl UpgradeSession for BootstrapSession<'_> {
     }
 }
 
-/// Go `runInBootstrapSession`'s `upgrade(s)` over a new internal session of
-/// the domain.
+/// Go `runInBootstrapSession`'s `upgradeWithMDLMigration(s, migration)` over
+/// a new internal session of the domain.
 pub fn run_upgrade(
     domain: &Arc<Domain>,
     store: &dyn UpgradeStore,
     state_syncer: &dyn tidb_ddl_serverstate::Syncer,
+    migration: crate::upgrade_run::LegacyMdlMigration,
 ) -> Result<(), String> {
-    crate::upgrade_run::upgrade(&mut bootstrap_session(domain, store, state_syncer)?)
+    crate::upgrade_run::upgrade_with_mdl_migration(&mut bootstrap_session(domain, store, state_syncer)?, migration)
 }
 
 /// Go `bootstrap(s)`'s `checkBootstrapped(s)` over a new internal session of

@@ -163,20 +163,19 @@ pub fn init_startup_variables_from_cluster<S>(
 where
     S: StoreClient,
 {
-    match start_mode {
-        tidb_ddl::StartMode::Bootstrap => crate::upgrade_run::init_mdl_variable_for_bootstrap(
-            &crate::bootstrap::TxnUpgradeStore::new(opener, PRODUCTION_CONTROL_PLANE_TIMEOUT),
-        )
-        .map_err(|error| {
-            RunConfiguredNodeError::Engine(SqlQueryError::unknown(format!(
-                "init metadata lock failed during bootstrap: {error}"
-            )))
-        })?,
-        tidb_ddl::StartMode::Upgrade => {}
-        tidb_ddl::StartMode::Normal | tidb_ddl::StartMode::Br => {
-            init_mdl_variable(opener, PRODUCTION_CONTROL_PLANE_TIMEOUT)?;
-        }
-    }
+    // Go `initMDLForBootstrap` (35599163cae) before the domain starts.
+    let store = crate::bootstrap::TxnUpgradeStore::new(opener, PRODUCTION_CONTROL_PLANE_TIMEOUT);
+    let initialized = if start_mode == tidb_ddl::StartMode::Br {
+        // Go `InitMDLVariableForBR`: BR must not enable MDL on its behalf.
+        crate::upgrade_run::init_mdl_variable(&store, crate::upgrade_run::MdlInitPolicy::KeepDisabledOnNull).map(drop)
+    } else {
+        crate::upgrade_run::init_mdl_for_bootstrap(&store, start_mode).map(drop)
+    };
+    initialized.map_err(|error| {
+        RunConfiguredNodeError::Engine(SqlQueryError::unknown(format!(
+            "init metadata lock before starting domain failed: {error}"
+        )))
+    })?;
     let mut skip_init_global_var_from_system_db = false;
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/skipInitGlobalVarFromSystemDB", |val| {
         skip_init_global_var_from_system_db = val.bool();
@@ -221,9 +220,10 @@ where
     Ok(())
 }
 
-/// Go `session.InitMDLVariable`: the metadata-lock switch is its meta key
-/// (`Mutator.GetMetadataLock`), not the `mysql.global_variables` row; a
-/// missing key is turned on and stored. The process flag follows.
+/// Go `initMDLVariable(store, mdlInitEnableOnNull)`: the metadata-lock
+/// switch is its meta key (`Mutator.GetMetadataLock`), not the
+/// `mysql.global_variables` row; a missing key is turned on and stored. The
+/// process flag follows.
 pub fn init_mdl_variable<S>(
     opener: &RealOptimisticTransactionOpener<S>,
     timeout: Duration,
@@ -231,35 +231,12 @@ pub fn init_mdl_variable<S>(
 where
     S: StoreClient,
 {
-    let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
-    let context = tidb_kv::RunInNewTxnContext {
-        request_source: Some(tidb_kv::RequestSource {
-            internal: true,
-            source_type: tidb_kv::INTERNAL_TXN_DDL.to_owned(),
-            explicit_source_type: String::new(),
-        }),
-    };
-    let mut enable = false;
-    let result = tidb_kv::run_in_new_txn(&context, &mut storage, true, |transaction| {
-        let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
-        match mutator
-            .get_metadata_lock()
-            .map_err(tidb_store_driver_txn::meta_txn::MetaTxnError::from)?
-        {
-            Some(stored) => enable = stored,
-            None => {
-                // Workaround for version: nightly-2022-11-07 to nightly-2022-11-17.
-                enable = true;
-                tidb_logutil::bg_logger().warn("metadata lock is null", &[]);
-                mutator
-                    .set_metadata_lock(true)
-                    .map_err(tidb_store_driver_txn::meta_txn::MetaTxnError::from)?;
-            }
-        }
-        Ok(())
-    });
-    tidb_vardef::set_enable_mdl(enable);
-    result.map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))
+    crate::upgrade_run::init_mdl_variable(
+        &crate::bootstrap::TxnUpgradeStore::new(opener, timeout),
+        crate::upgrade_run::MdlInitPolicy::EnableOnNull,
+    )
+    .map(drop)
+    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))
 }
 
 fn initialize_cluster_system_tz_with_read(

@@ -57,6 +57,7 @@ fn bootstrap_session(stack: &UnistoreClusterStack) {
         &stack.factory,
         &store,
         &tidb_ddl_serverstate::MemSyncer::new(),
+        crate::upgrade_run::init_mdl_for_bootstrap(&store, tidb_ddl::StartMode::Upgrade).unwrap(),
     )
     .expect("the upgrade runs");
     finish_bootstrap(&store).unwrap();
@@ -139,6 +140,7 @@ fn upgrade_from_version_zero_runs_every_upgrade_function_like_go() {
         &stack.factory,
         &store(&stack),
         &tidb_ddl_serverstate::MemSyncer::new(),
+        crate::upgrade_run::init_mdl_for_bootstrap(&store(&stack), tidb_ddl::StartMode::Upgrade).unwrap(),
     )
     .expect("the no-op upgrade runs");
     assert_eq!(displayed(rows(&mut se2, "admin show ddl jobs 1000")).len(), jobs_after_first);
@@ -478,6 +480,7 @@ fn test_upgrade_version284_enable_txn_file() {
                 &stack.factory,
                 &store,
                 &tidb_ddl_serverstate::MemSyncer::new(),
+                crate::upgrade_run::init_mdl_for_bootstrap(&store, tidb_ddl::StartMode::Upgrade).unwrap(),
             )
             .expect_err("the failed ver284 step stops the upgrade");
             assert!(format!("{error:?}").contains("upgradeToVer284 error"), "{}: {error:?}", tt.name);
