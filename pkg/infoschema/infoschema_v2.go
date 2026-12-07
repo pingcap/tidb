@@ -389,10 +389,6 @@ func (isd *Data) deleteReferredForeignKeys(schema ast.CIStr, tbInfo *model.Table
 	}
 }
 
-// gcCollectOldItems collects up to maxItems entries older than cutVer from a versioned B-tree.
-// For each group it keeps the pivot (latest version < cutVer) so readers at [cutVer, nextChange)
-// still see the right state; if that pivot is a tombstone with no remaining older entries in the
-// group, the tombstone is also collected.
 func gcCollectOldItems[T any](
 	bt *btree.BTreeG[T],
 	cutVer int64,
@@ -418,6 +414,19 @@ func gcCollectOldItems[T any](
 		}
 		return true
 	}
+	// Example:
+	// gcOldVersion to v4
+	//	db3 tbl1 v5
+	//	db3 tbl1 v4
+	//	db3 tbl1 v3    <- keep as pivot for [v4, v4) / delete only when a newer < v4 version exists
+	//	db2 tbl2 v1    <- keep, need to keep the latest version if all versions are less than v4
+	//	db2 tbl2 v0    <- delete, because v0 < v4
+	//	db1 tbl3 v4
+	//	...
+	// So the rule can be simplify to "remove all items whose (version < cutVer && previous item is same group && previous
+	// item is also < cutVer)". This keeps the pivot record (latest version < cutVer) for every group, which is still
+	// needed to serve requests whose schemaVersion is in [cutVer, next_change_of_the_table).
+	// If that pivot is itself a tombstone and no older entries remain in the group, the tombstone is also removed.
 	bt.Descend(func(item T) bool {
 		inSameGroup := hasPrev && sameGroup(prev, item)
 		if !inSameGroup {
@@ -457,9 +466,6 @@ func gcCollectTableItem(bt *btree.BTreeG[*tableItem], cutVer int64, maxItems int
 	)
 }
 
-// gcCollectTableItemByID returns up to maxItems old tableItem versions in byID for GC.
-// TRUNCATE TABLE overwrites the old table's tombstone in byName at diff.Version with the new table,
-// so byID must be GC'd independently to reclaim orphaned tombstones for truncated table IDs.
 func gcCollectTableItemByID(bt *btree.BTreeG[*tableItem], cutVer int64, maxItems int) []*tableItem {
 	return gcCollectOldItems(
 		bt, cutVer, maxItems,
@@ -469,7 +475,6 @@ func gcCollectTableItemByID(bt *btree.BTreeG[*tableItem], cutVer int64, maxItems
 	)
 }
 
-// gcCollectTableInfoResident returns up to maxItems old tableInfoItem versions for GC.
 func gcCollectTableInfoResident(bt *btree.BTreeG[tableInfoItem], cutVer int64, maxItems int) []tableInfoItem {
 	return gcCollectOldItems(
 		bt, cutVer, maxItems,
@@ -553,8 +558,7 @@ func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
 			}
 			byIDNew.Delete(ti)
 		}
-		// Never delete delsByID from byNameNew: orphaned byID tombstones from TRUNCATE TABLE
-		// share (dbName, tableName, schemaVersion) with the replacement table in byNameNew.
+		// Do not delete delsByID from byNameNew; byName keys omit tableID and may hold a newer table at the same version.
 		for _, ti := range delsByID {
 			if _, ok := byIDNew.Delete(ti); ok {
 				deleted++
@@ -583,7 +587,6 @@ func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
 		}
 	}
 
-	// collect and remove old tableInfoResident entries
 	deleted += isd.gcOldTableInfoResidentVersion(schemaVersion)
 
 	// collect and remove old referredForeignKeyItems
