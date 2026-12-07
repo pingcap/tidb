@@ -154,6 +154,8 @@ const (
 	TableClusterSystemInfo = "CLUSTER_SYSTEMINFO"
 	// TableTiFlashReplica is the string constant of tiflash replica table.
 	TableTiFlashReplica = "TIFLASH_REPLICA"
+	// TableTiFlashNgramBloom exposes the requested per-column TiFlash pruning settings.
+	TableTiFlashNgramBloom = "TIFLASH_NGRAM_BLOOM"
 	// TableInspectionResult is the string constant of inspection result table.
 	TableInspectionResult = "INSPECTION_RESULT"
 	// TableMetricTables is a table that contains all metrics table definition.
@@ -344,6 +346,7 @@ var tableIDMap = map[string]int64{
 	TableTiDBIndexUsage:                  autoid.InformationSchemaDBID + 93,
 	ClusterTableTiDBIndexUsage:           autoid.InformationSchemaDBID + 94,
 	TableTiFlashIndexes:                  autoid.InformationSchemaDBID + 95,
+	TableTiFlashNgramBloom:               autoid.InformationSchemaDBID + 96,
 }
 
 // columnInfo represents the basic column information of all kinds of INFORMATION_SCHEMA tables
@@ -1204,6 +1207,13 @@ var tableClusterInfoCols = []columnInfo{
 	{name: "START_TIME", tp: mysql.TypeDatetime, size: 19},
 	{name: "UPTIME", tp: mysql.TypeVarchar, size: 32},
 	{name: "SERVER_ID", tp: mysql.TypeLonglong, size: 21, comment: "invalid if the configuration item `enable-global-kill` is set to FALSE"},
+}
+
+var tableTiFlashNgramBloomCols = []columnInfo{
+	{name: "TABLE_SCHEMA", tp: mysql.TypeVarchar, size: 64},
+	{name: "TABLE_NAME", tp: mysql.TypeVarchar, size: 64},
+	{name: "COLUMN_NAME", tp: mysql.TypeVarchar, size: 64},
+	{name: "GRAM_SIZE", tp: mysql.TypeTiny, size: 1, flag: mysql.UnsignedFlag},
 }
 
 var tableTableTiFlashReplicaCols = []columnInfo{
@@ -2363,6 +2373,7 @@ var tableNameToColumns = map[string][]columnInfo{
 	TableClusterLog:                         tableClusterLogCols,
 	TableClusterLoad:                        tableClusterLoadCols,
 	TableTiFlashReplica:                     tableTableTiFlashReplicaCols,
+	TableTiFlashNgramBloom:                  tableTiFlashNgramBloomCols,
 	TableClusterHardware:                    tableClusterHardwareCols,
 	TableClusterSystemInfo:                  tableClusterSystemInfoCols,
 	TableInspectionResult:                   tableInspectionResultCols,

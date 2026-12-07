@@ -243,10 +243,6 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		columns := getReplacedColumns(tblInfo, oldCol, args.Column)
 		allIdxs := buildRelatedIndexInfos(tblInfo, oldCol.ID)
 		for _, idx := range allIdxs {
-			if idx.IsNgramBloomIndex() {
-				job.State = model.JobStateCancelled
-				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("column is covered by a NGRAM_BLOOM index")
-			}
 			if idx.FullTextInfo != nil {
 				job.State = model.JobStateCancelled
 				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("column is covered by a FULLTEXT index")
@@ -301,6 +297,17 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		case model.ModifyTypeIndexReorg:
 			// For those column-type-change jobs which reorg the index only.
 			return rollbackModifyColumnJobWithIndexReorg(jobCtx, tblInfo, job, oldCol, args)
+		}
+	}
+
+	// A row reorganization replaces the column ID. Never transfer the configuration by name.
+	if job.SchemaState == model.StateNone && (args.ModifyColumnType == model.ModifyTypeReorg ||
+		args.ModifyColumnType == model.ModifyTypePrecheck || !types.IsString(args.Column.GetType()) || args.Column.IsGenerated()) {
+		for _, cfg := range tblInfo.TiFlashNgramBloom {
+			if cfg.ColumnID == oldCol.ID {
+				job.State = model.JobStateCancelled
+				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("UNSET TIFLASH NGRAM_BLOOM before rebuilding the column")
+			}
 		}
 	}
 
@@ -1906,9 +1913,6 @@ func checkColumnWithIndexConstraint(tbInfo *model.TableInfo, originalCol, newCol
 		}
 		if !modified {
 			return
-		}
-		if indexInfo.IsNgramBloomIndex() {
-			return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("column is covered by a NGRAM_BLOOM index")
 		}
 		if indexInfo.FullTextInfo != nil {
 			return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("column is covered by a FULLTEXT index")

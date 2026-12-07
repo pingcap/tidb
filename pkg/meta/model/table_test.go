@@ -15,6 +15,7 @@
 package model
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -45,6 +46,22 @@ func checkOffsets(t *testing.T, tbl *TableInfo, ids ...int) {
 			}
 		}
 	}
+}
+
+func TestTiFlashNgramBloomTableInfo(t *testing.T) {
+	const payload = `[{"column_id":2,"gram_size":3},{"column_id":7,"gram_size":2}]`
+	var table TableInfo
+	require.NoError(t, json.Unmarshal([]byte(`{"tiflash_ngram_bloom":`+payload+`}`), &table))
+	require.Equal(t, []TiFlashNgramBloomColumn{{ColumnID: 2, GramSize: 3}, {ColumnID: 7, GramSize: 2}}, table.TiFlashNgramBloom)
+	clone := table.Clone()
+	clone.TiFlashNgramBloom[0].GramSize = 2
+	data, err := json.Marshal(&table)
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"tiflash_ngram_bloom":`+payload)
+	clone.TiFlashNgramBloom = clone.TiFlashNgramBloom[:0]
+	data, err = json.Marshal(clone)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "tiflash_ngram_bloom")
 }
 
 func TestMoveColumnInfo(t *testing.T) {

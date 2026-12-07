@@ -731,6 +731,17 @@ func TestIsTableInfoMustLoad(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, meta.IsTableInfoMustLoad(b))
 
+	// Replica removal must not evict the independent pruning settings on full reload.
+	tableInfo.TiFlashReplica = nil
+	tableInfo.TiFlashNgramBloom = []model.TiFlashNgramBloomColumn{{ColumnID: 2, GramSize: 3}}
+	b, err = json.Marshal(tableInfo)
+	require.NoError(t, err)
+	require.True(t, meta.IsTableInfoMustLoad(b))
+	tableInfo.TiFlashNgramBloom = nil
+	b, err = json.Marshal(tableInfo)
+	require.NoError(t, err)
+	require.False(t, meta.IsTableInfoMustLoad(b))
+
 	tableInfo = &model.TableInfo{
 		PlacementPolicyRef: &model.PolicyRefInfo{ID: 1},
 		State:              model.StatePublic,

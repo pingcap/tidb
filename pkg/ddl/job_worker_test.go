@@ -24,8 +24,13 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util"
@@ -252,4 +257,89 @@ func TestJobNeedGC(t *testing.T) {
 			{Type: model.ActionRebaseAutoID, State: model.JobStateCancelled},
 		}}}
 	require.True(t, ddl.JobNeedGC(job))
+}
+
+func TestTiFlashNgramBloomOwner(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(1))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create table test.t (a text, b text)")
+	tk.MustExec("alter table test.t set tiflash replica 1")
+	old := getClonedTableInfoFromDomain(t, "test", "t", dom)
+	db, ok := dom.InfoSchema().SchemaByName(pmodel.NewCIStr("test"))
+	require.True(t, ok)
+
+	// Both requests target the same table. Each owner step must merge into the latest metadata.
+	const set = "alter table test.t set tiflash ngram_bloom on column "
+	other := testkit.NewTestKit(t, store)
+	done := make(chan error, 1)
+	go func() { done <- other.ExecToErr(set + "b gram_size 2") }()
+	err := tk.ExecToErr(set + "a gram_size 3")
+	require.NoError(t, <-done)
+	require.NoError(t, err)
+	tk.MustQuery(bloomConfig).Check(testkit.Rows("t a 3", "t b 2"))
+
+	// Deliver a request captured before a DROP and same-name ADD. The old ID must not touch the replacement.
+	tk.MustExec("alter table test.t drop column a")
+	tk.MustExec("alter table test.t add column a text")
+	tk.MustExec(set + "a gram_size 2")
+	ver := dom.InfoSchema().SchemaMetaVersion()
+	ctx := testkit.NewSession(t, store)
+	ctx.SetValue(sessionctx.QueryString, set+"a gram_size 3")
+	job := &model.Job{
+		Version: model.GetJobVerInUse(), Type: model.ActionModifyTiFlashNgramBloom,
+		SchemaID: db.ID, SchemaName: db.Name.L, TableID: old.ID, TableName: old.Name.L,
+		BinlogInfo: &model.HistoryInfo{},
+	}
+	args := &model.ModifyTiFlashNgramBloomArgs{ColumnID: old.Columns[0].ID, GramSize: 3}
+	err = dom.DDLExecutor().(ddl.ExecutorForTest).DoDDLJobWrapper(ctx, ddl.NewJobWrapperWithArgs(job, args, true))
+	require.ErrorContains(t, err, "public, non-generated string column")
+	require.Equal(t, ver, dom.InfoSchema().SchemaMetaVersion())
+	tk.MustQuery(bloomConfig).Check(testkit.Rows("t a 2", "t b 2"))
+}
+
+func TestOwnerNgramBloomFailpoints(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(1))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create table test.t (a text)")
+	tk.MustExec("alter table test.t set tiflash replica 1")
+	const set = "alter table test.t set tiflash ngram_bloom on column a gram_size 3"
+	v := dom.InfoSchema().SchemaMetaVersion()
+	cancel := testkit.NewTestKit(t, store)
+	var once sync.Once
+	const hook = "github.com/pingcap/tidb/pkg/ddl/onJobRunBefore"
+	testfailpoint.EnableCall(t, hook, func(job *model.Job) {
+		if job.Type == model.ActionModifyTiFlashNgramBloom {
+			once.Do(func() { cancel.MustQuery("admin cancel ddl jobs " + strconv.FormatInt(job.ID, 10)) })
+		}
+	})
+	tk.MustGetErrCode(set, errno.ErrCancelledDDLJob)
+	testfailpoint.Disable(t, hook)
+	require.Equal(t, v, dom.InfoSchema().SchemaMetaVersion())
+	tk.MustQuery(bloomConfig).Check(testkit.Rows())
+
+	var attempts atomic.Int32
+	testfailpoint.EnableCall(t, hook, func(job *model.Job) {
+		if job.Type == model.ActionModifyTiFlashNgramBloom {
+			attempts.Add(1)
+		}
+	})
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr", "1*return(1)")
+	tk.MustExec(set)
+	require.GreaterOrEqual(t, attempts.Load(), int32(2))
+	// Cancellation can leave a gap because the schema version is allocated in a separate transaction.
+	// Only the successful retry may publish a diff.
+	reader := meta.NewReader(store.GetSnapshot(kv.MaxVersion))
+	end := dom.InfoSchema().SchemaMetaVersion()
+	for ver := v + 1; ver <= end; ver++ {
+		diff, err := reader.GetSchemaDiff(ver)
+		require.NoError(t, err)
+		if ver < end {
+			require.Nil(t, diff)
+		} else {
+			require.NotNil(t, diff)
+			require.Equal(t, model.ActionModifyTiFlashNgramBloom, diff.Type)
+		}
+	}
+	require.Greater(t, end, v)
+	tk.MustQuery(bloomConfig).Check(testkit.Rows("t a 3"))
 }

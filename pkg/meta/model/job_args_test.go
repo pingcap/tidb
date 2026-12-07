@@ -25,6 +25,23 @@ import (
 	pdhttp "github.com/tikv/pd/client/http"
 )
 
+func TestModifyTiFlashNgramBloomArgs(t *testing.T) {
+	for _, version := range []JobVersion{JobVersion1, JobVersion2} {
+		for _, size := range []uint64{0, 2, 3, 258} {
+			input := &ModifyTiFlashNgramBloomArgs{ColumnID: 1<<40 + 7, GramSize: size}
+			job := &Job{}
+			require.NoError(t, job.Decode(getJobBytes(t, input, version, ActionModifyTiFlashNgramBloom)))
+			require.Equal(t, ActionType(201), job.Type)
+			args, err := GetModifyTiFlashNgramBloomArgs(job)
+			require.NoError(t, err)
+			require.Equal(t, input, args)
+			require.True(t, job.IsRollbackable())
+			job.SchemaState = StatePublic
+			require.False(t, job.IsRollbackable())
+		}
+	}
+}
+
 func TestGetOrDecodeArgsV2(t *testing.T) {
 	j := &Job{
 		Version: JobVersion2,
@@ -1048,22 +1065,15 @@ func TestAddIndexArgs(t *testing.T) {
 	for _, v := range []JobVersion{JobVersion1, JobVersion2} {
 		inArgs.IndexArgs[0].IsVector = false
 		inArgs.IndexArgs[0].IsPK = false
-		for _, action := range []ActionType{ActionAddFullTextIndex, ActionAddNgramBloomIndex} {
-			inArgs.IndexArgs[0].IndexOption.NgramGramSize = nil
-			if action == ActionAddNgramBloomIndex {
-				size := uint64(2)
-				inArgs.IndexArgs[0].IndexOption.NgramGramSize = &size
-			}
-			j2 := &Job{}
-			require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, action)))
+		j2 := &Job{}
+		require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, ActionAddFullTextIndex)))
 
-			args, err := GetModifyIndexArgs(j2)
-			require.NoError(t, err)
-			a := args.IndexArgs[0]
-			require.Equal(t, inArgs.IndexArgs[0].IndexName, a.IndexName)
-			require.Equal(t, inArgs.IndexArgs[0].IndexPartSpecifications, a.IndexPartSpecifications)
-			require.Equal(t, inArgs.IndexArgs[0].IndexOption, a.IndexOption)
-		}
+		args, err := GetModifyIndexArgs(j2)
+		require.NoError(t, err)
+		a := args.IndexArgs[0]
+		require.Equal(t, inArgs.IndexArgs[0].IndexName, a.IndexName)
+		require.Equal(t, inArgs.IndexArgs[0].IndexPartSpecifications, a.IndexPartSpecifications)
+		require.Equal(t, inArgs.IndexArgs[0].IndexOption, a.IndexOption)
 	}
 
 	for _, v := range []JobVersion{JobVersion1, JobVersion2} {

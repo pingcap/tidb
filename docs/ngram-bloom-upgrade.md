@@ -1,19 +1,42 @@
-# Upgrading and rolling back NGRAM_BLOOM
+# TiFlash N-gram Bloom column configuration
 
-Upgrade all TiDB servers serving the keyspace before creating or restoring an NGRAM_BLOOM definition. This includes standby servers and servers that can rejoin the cluster. Each upgraded server advertises support in its leased server registration. The DDL submitter and owner check registered servers when creating a table or adding the index. A missing capability or a failed lookup blocks publication. On an upgraded TiDB status port, inspect `GET /info/all` and check that every entry in `all_servers_info` has `supports_ngram_bloom: true`. Keep old binaries out of the cluster once definitions exist. An older server that starts later cannot enforce the capability check.
+Upgrade TiFlash first. Without configuration the new reader scans existing data normally.
+Before enabling writes, upgrade every TiDB instance, including the DDL owner, standby
+servers and any instance that can rejoin. An old owner can cancel the unknown DDL
+action. An old server rewriting table metadata can silently discard the configuration.
+Do not use this feature during a mixed TiDB rollout.
 
-`CREATE TABLE`, including SQL from `SHOW CREATE TABLE`, and BR restore can retain these definitions while the TiFlash replica count is zero. Set the desired replica count after restoring. A separate `CREATE INDEX` on an existing table requires a configured TiFlash replica.
+## Configure and inspect
 
-## Before rolling back TiDB
+Grant ALTER on the table. SET requires a positive TiFlash replica count. It can run
+before the replica is available. Each statement configures one ordinary string column.
+A second SET replaces the size atomically. Both SET and UNSET are idempotent.
 
-1. Pause jobs and clients that can create or restore these definitions, including BR, flashback and table cloning. Wait for in-flight DDL to finish.
-2. Using a user with visibility into all schemas, list the indexes and drop each one on an upgraded TiDB server.
+```sql
+ALTER TABLE articles SET TIFLASH REPLICA 1;
+ALTER TABLE articles SET TIFLASH NGRAM_BLOOM ON COLUMN content GRAM_SIZE 3;
+ALTER TABLE articles SET TIFLASH NGRAM_BLOOM ON COLUMN content GRAM_SIZE 2;
+SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, GRAM_SIZE
+FROM INFORMATION_SCHEMA.TIFLASH_NGRAM_BLOOM;
+ALTER TABLE articles UNSET TIFLASH NGRAM_BLOOM ON COLUMN content;
+```
 
-   ```sql
-   SELECT DISTINCT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME
-   FROM information_schema.statistics
-   WHERE INDEX_TYPE = 'NGRAM_BLOOM';
-   ```
+The view reports the desired configuration on tables visible to the current user.
+Actual summary coverage depends on Stable writes and compaction. The query switch
+`tidb_enable_tiflash_ngram_bloom` only controls reads. Setting the replica count to
+zero retains the configuration and still permits UNSET. Column renames preserve
+the configuration. UNSET before a type change that rebuilds the column.
 
-3. Wait for the DROP jobs to finish and confirm the query returns zero rows on every TiDB server. End transactions and historical reads that can reference the old schema. Wait until the GC safe point passes the last drop so an older binary cannot read or flash back to the indexed schema.
-4. Start the older TiDB servers. Restore backups containing these indexes only to clusters that support them. The session read switch `tidb_enable_tiflash_ngram_bloom` controls pruning and leaves index metadata in place.
+## Logical backup and rollback
+
+SHOW CREATE TABLE, SHOW INDEX and STATISTICS contain no synthetic index.
+Save the four columns from the view alongside logical exports using an account
+with access to all relevant tables. After restoring the tables and configuring
+replicas, replay SET for each saved row using the restored names, quoting each
+identifier and doubling embedded backticks. A CREATE TABLE dump alone loses these settings.
+
+Before downgrading TiDB, stop clients and restore jobs that could introduce
+configurations, drain DDL, and run UNSET for every row in the view. Verify the
+view is empty on all servers. Let historical transactions finish and the GC safe
+point pass the last change. Restore older backups containing configured tables
+only on versions that understand the metadata.

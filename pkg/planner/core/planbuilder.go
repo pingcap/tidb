@@ -1300,8 +1300,8 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 
 	for _, index := range tblInfo.Indices {
 		if index.State == model.StatePublic {
-			if index.FullTextInfo != nil || index.IsNgramBloomIndex() {
-				// FULLTEXT and NGRAM_BLOOM have no TiKV access path.
+			if index.FullTextInfo != nil {
+				// Local FULLTEXT indexes are schema metadata, not TiKV access paths.
 				continue
 			}
 			// Filter out invisible index, because they are not visible for optimizer
@@ -1928,8 +1928,8 @@ func (b *PlanBuilder) buildPhysicalIndexLookUpReaders(ctx context.Context, dbNam
 
 	for _, idx := range indices {
 		idxInfo := idx.Meta()
-		if idxInfo.IsNgramBloomIndex() || (tblInfo.IsCommonHandle && idxInfo.Primary) {
-			// Neither has a separate TiKV index to scan.
+		if tblInfo.IsCommonHandle && idxInfo.Primary {
+			// Skip checking clustered index.
 			continue
 		}
 		if idxInfo.State != model.StatePublic {
@@ -2013,9 +2013,6 @@ func (b *PlanBuilder) buildAdminCheckTable(ctx context.Context, as *ast.AdminStm
 		if idx == nil {
 			return nil, errors.Errorf("secondary index %s does not exist", as.Index)
 		}
-		if idx.Meta().IsNgramBloomIndex() {
-			return nil, errors.Errorf("ADMIN CHECK INDEX is not supported for %s", idx.Meta().Tp)
-		}
 		if idx.Meta().State != model.StatePublic {
 			return nil, errors.Errorf("index %s state %s isn't public", as.Index, idx.Meta().State)
 		}
@@ -2046,9 +2043,6 @@ func (b *PlanBuilder) buildCheckIndexSchema(tn *ast.TableName, indexName string)
 	for _, idxInfo := range indicesInfo {
 		if idxInfo.Name.L != indexName {
 			continue
-		}
-		if idxInfo.IsNgramBloomIndex() {
-			return nil, nil, errors.Errorf("ADMIN CHECK INDEX is not supported for %s", idxInfo.Tp)
 		}
 		for _, idxCol := range idxInfo.Columns {
 			col := cols[idxCol.Offset]
@@ -2501,22 +2495,6 @@ func getColOffsetForAnalyze(colsInfo []*model.ColumnInfo, colID int64) int {
 	return -1
 }
 
-func skipNonKVIndexForAnalyze(ctx base.PlanContext, idx *model.IndexInfo) bool {
-	var kind string
-	switch {
-	case idx.VectorInfo != nil:
-		kind = "vector"
-	case idx.FullTextInfo != nil:
-		kind = "fulltext"
-	case idx.IsNgramBloomIndex():
-		kind = "ngram_bloom"
-	default:
-		return false
-	}
-	ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing %s index is not supported, skip %s", kind, idx.Name.L))
-	return true
-}
-
 // getModifiedIndexesInfoForAnalyze returns indexesInfo for ANALYZE.
 // 1. If allColumns is true, we just return public indexes in tblInfo.Indices.
 // 2. If allColumns is false, colsInfo indicate the columns whose stats need to be collected. colsInfo is a subset of tbl.Columns. For each public index
@@ -2551,7 +2529,12 @@ func getModifiedIndexesInfoForAnalyze(
 			independentIdxsInfo = append(independentIdxsInfo, originIdx)
 			continue
 		}
-		if skipNonKVIndexForAnalyze(sCtx, originIdx) {
+		if originIdx.VectorInfo != nil {
+			sCtx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing vector index is not supported, skip %s", originIdx.Name.L))
+			continue
+		}
+		if originIdx.FullTextInfo != nil {
+			sCtx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing fulltext index is not supported, skip %s", originIdx.Name.L))
 			continue
 		}
 		if allColumns {
@@ -3046,7 +3029,12 @@ func (b *PlanBuilder) buildAnalyzeTable(as *ast.AnalyzeTableStmt, opts map[ast.A
 				b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing multi-valued indexes is not supported, skip %s", idx.Name.L))
 				continue
 			}
-			if skipNonKVIndexForAnalyze(b.ctx, idx) {
+			if idx.VectorInfo != nil {
+				b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing vector index is not supported, skip %s", idx.Name.L))
+				continue
+			}
+			if idx.FullTextInfo != nil {
+				b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing fulltext index is not supported, skip %s", idx.Name.L))
 				continue
 			}
 			p.IdxTasks = append(p.IdxTasks, generateIndexTasks(idx, as, tnW.TableInfo, partitionNames, physicalIDs, version)...)
@@ -3126,7 +3114,12 @@ func (b *PlanBuilder) buildAnalyzeIndex(as *ast.AnalyzeTableStmt, opts map[ast.A
 			b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing multi-valued indexes is not supported, skip %s", idx.Name.L))
 			continue
 		}
-		if skipNonKVIndexForAnalyze(b.ctx, idx) {
+		if idx.VectorInfo != nil {
+			b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing vector index is not supported, skip %s", idx.Name.L))
+			continue
+		}
+		if idx.FullTextInfo != nil {
+			b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing fulltext index is not supported, skip %s", idx.Name.L))
 			continue
 		}
 		p.IdxTasks = append(p.IdxTasks, generateIndexTasks(idx, as, tblInfo, names, physicalIDs, version)...)
@@ -3160,7 +3153,12 @@ func (b *PlanBuilder) buildAnalyzeAllIndex(as *ast.AnalyzeTableStmt, opts map[as
 				b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing multi-valued indexes is not supported, skip %s", idx.Name.L))
 				continue
 			}
-			if skipNonKVIndexForAnalyze(b.ctx, idx) {
+			if idx.VectorInfo != nil {
+				b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing vector index is not supported, skip %s", idx.Name.L))
+				continue
+			}
+			if idx.FullTextInfo != nil {
+				b.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("analyzing fulltext index is not supported, skip %s", idx.Name.L))
 				continue
 			}
 
@@ -5207,7 +5205,7 @@ func (b *PlanBuilder) buildSplitIndexRegion(node *ast.SplitRegionStmt) (base.Pla
 	}
 
 	indexInfo := tblInfo.FindIndexByName(node.IndexName.L)
-	if indexInfo == nil || indexInfo.IsNgramBloomIndex() {
+	if indexInfo == nil {
 		return nil, plannererrors.ErrKeyDoesNotExist.GenWithStackByArgs(node.IndexName, tblInfo.Name)
 	}
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())

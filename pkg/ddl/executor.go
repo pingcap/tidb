@@ -830,27 +830,6 @@ func (e *executor) DropSchema(ctx sessionctx.Context, stmt *ast.DropDatabaseStmt
 }
 
 func (e *executor) RecoverSchema(ctx sessionctx.Context, recoverSchemaInfo *model.RecoverSchemaInfo) error {
-	// The historical schema can carry a public index back into a mixed cluster.
-	// In a compatible cluster the owner alone needs to enumerate its tables.
-	if err := checkNgramBloomClusterSupport(e.ctx); err != nil {
-		if recoverSchemaInfo.LoadTablesOnExecute {
-			snap := e.store.GetSnapshot(kv.NewVersion(recoverSchemaInfo.SnapshotTS))
-			if readErr := meta.NewReader(snap).IterTables(recoverSchemaInfo.DBInfo.ID, func(tbl *model.TableInfo) error {
-				if hasNgramBloomIndex(tbl) {
-					return err
-				}
-				return nil
-			}); readErr != nil {
-				return readErr
-			}
-		} else {
-			for _, table := range recoverSchemaInfo.RecoverTableInfos {
-				if hasNgramBloomIndex(table.TableInfo) {
-					return err
-				}
-			}
-		}
-	}
 	involvedSchemas := []model.InvolvingSchemaInfo{{
 		Database: recoverSchemaInfo.DBInfo.Name.L,
 		Table:    model.InvolvingAll,
@@ -1136,10 +1115,6 @@ func (e *executor) createTableWithInfoJob(
 	}
 
 	if err := checkTableInfoValidExtra(ctx.GetSessionVars().StmtCtx.ErrCtx(), ctx.GetStore(), dbName, tbInfo); err != nil {
-		return nil, err
-	}
-
-	if err := checkTableNgramBloomClusterSupport(e.ctx, tbInfo); err != nil {
 		return nil, err
 	}
 
@@ -1479,10 +1454,6 @@ func (e *executor) RecoverTable(ctx sessionctx.Context, recoverTableInfo *model.
 		return infoschema.ErrTableExists.GenWithStackByArgs(tbInfo.Name)
 	}
 
-	if err := checkTableNgramBloomClusterSupport(e.ctx, tbInfo); err != nil {
-		return err
-	}
-
 	// for "flashback table xxx to yyy"
 	// Note: this case only allow change table name, schema remains the same.
 	var involvedSchemas []model.InvolvingSchemaInfo
@@ -1672,6 +1643,9 @@ func ResolveAlterTableSpec(ctx sessionctx.Context, specs []*ast.AlterTableSpec) 
 	validSpecs := make([]*ast.AlterTableSpec, 0, len(specs))
 	algorithm := ast.AlgorithmTypeDefault
 	for _, spec := range specs {
+		if len(specs) != 1 && (spec.Tp == ast.AlterTableSetTiFlashNgramBloom || spec.Tp == ast.AlterTableUnsetTiFlashNgramBloom) {
+			return nil, dbterror.ErrRunMultiSchemaChanges.GenWithStackByArgs("TIFLASH NGRAM_BLOOM")
+		}
 		if spec.Tp == ast.AlterTableAlgorithm {
 			// Find the last AlterTableAlgorithm.
 			algorithm = spec.Algorithm
@@ -1817,9 +1791,6 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			err = e.ExchangeTablePartition(sctx, ident, spec)
 		case ast.AlterTableAddConstraint:
 			constr := spec.Constraint
-			if isNgramBloomOption(constr.Option) && constr.Tp != ast.ConstraintIndex && constr.Tp != ast.ConstraintKey {
-				return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires an ordinary non-unique index")
-			}
 			switch spec.Constraint.Tp {
 			case ast.ConstraintKey, ast.ConstraintIndex:
 				err = e.createIndex(sctx, ident, ast.IndexKeyTypeNone, pmodel.NewCIStr(constr.Name),
@@ -1834,7 +1805,7 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			case ast.ConstraintPrimaryKey:
 				err = e.CreatePrimaryKey(sctx, ident, pmodel.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option)
 			case ast.ConstraintFulltext:
-				err = e.createMetadataOnlyIndex(sctx, model.ActionAddFullTextIndex, ident, pmodel.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option, constr.IfNotExists)
+				err = e.createFullTextIndex(sctx, ident, pmodel.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option, constr.IfNotExists)
 			case ast.ConstraintCheck:
 				if !variable.EnableCheckConstraint.Load() {
 					sctx.GetSessionVars().StmtCtx.AppendWarning(errCheckConstraintIsOff)
@@ -1934,6 +1905,8 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			if placementPolicyRef != nil {
 				err = e.AlterTablePlacement(sctx, ident, placementPolicyRef)
 			}
+		case ast.AlterTableSetTiFlashNgramBloom, ast.AlterTableUnsetTiFlashNgramBloom:
+			err = e.modifyTiFlashNgramBloom(sctx, ident, spec)
 		case ast.AlterTableSetTiFlashReplica:
 			err = e.AlterTableSetTiFlashReplica(sctx, ident, spec.TiFlashReplica)
 		case ast.AlterTableOrderByColumns:
@@ -4699,9 +4672,6 @@ func checkCreateGlobalIndex(ec errctx.Context, tblInfo *model.TableInfo, indexNa
 
 func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexName pmodel.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption) error {
-	if isNgramBloomOption(indexOption) {
-		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM cannot be used for a primary key")
-	}
 	if indexOption != nil && indexOption.PrimaryKeyTp == pmodel.PrimaryKeyTypeClustered {
 		return dbterror.ErrUnsupportedModifyPrimaryKey.GenWithStack("Adding clustered primary key is not supported. " +
 			"Please consider adding NONCLUSTERED primary key instead")
@@ -4936,23 +4906,21 @@ func checkTableTypeForFullTextIndex(tblInfo *model.TableInfo) error {
 	return nil
 }
 
-func (e *executor) createMetadataOnlyIndex(ctx sessionctx.Context, action model.ActionType, ti ast.Ident, indexName pmodel.CIStr,
+func (e *executor) createFullTextIndex(ctx sessionctx.Context, ti ast.Ident, indexName pmodel.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption, ifNotExists bool) error {
 	schema, t, err := e.getSchemaAndTableByIdent(ti)
 	if err != nil {
 		return errors.Trace(err)
 	}
-	if action == model.ActionAddFullTextIndex {
-		if err := checkTableTypeForFullTextIndex(t.Meta()); err != nil {
-			return errors.Trace(err)
-		}
+	if err := checkTableTypeForFullTextIndex(t.Meta()); err != nil {
+		return errors.Trace(err)
 	}
 	metaBuildCtx := NewMetaBuildContextWithSctx(ctx)
 	indexName, _, err = checkIndexNameAndColumns(metaBuildCtx, t, indexName, indexPartSpecifications, false, ifNotExists)
 	if err != nil || indexName.L == "" {
 		return errors.Trace(err)
 	}
-	if _, err = buildMetadataOnlyIndexInfo(e.ctx, action, t.Meta(), indexName, indexPartSpecifications, indexOption, model.StateNone); err != nil {
+	if _, err = buildFullTextIndexInfo(t.Meta(), indexName, indexPartSpecifications, indexOption, model.StateNone); err != nil {
 		return errors.Trace(err)
 	}
 	if indexOption != nil {
@@ -4964,7 +4932,7 @@ func (e *executor) createMetadataOnlyIndex(ctx sessionctx.Context, action model.
 
 	job := buildAddIndexJobWithoutTypeAndArgs(ctx, schema, t)
 	job.Version = model.GetJobVerInUse()
-	job.Type = action
+	job.Type = model.ActionAddFullTextIndex
 	for _, spec := range indexPartSpecifications {
 		spec.Expr = nil
 	}
@@ -5031,17 +4999,12 @@ func (*executor) addHypoIndexIntoCtx(ctx sessionctx.Context, schemaName, tableNa
 
 func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast.IndexKeyType, indexName pmodel.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption, ifNotExists bool) error {
-	if isNgramBloomOption(indexOption) {
-		if keyType != ast.IndexKeyTypeNone {
-			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires an ordinary non-unique index")
-		}
-		return e.createMetadataOnlyIndex(ctx, model.ActionAddNgramBloomIndex, ti, indexName, indexPartSpecifications, indexOption, ifNotExists)
-	}
+	// not support Spatial and FullText index
 	if keyType == ast.IndexKeyTypeSpatial {
 		return dbterror.ErrUnsupportedIndexType.GenWithStack("SPATIAL index is not supported")
 	}
 	if keyType == ast.IndexKeyTypeFullText {
-		return e.createMetadataOnlyIndex(ctx, model.ActionAddFullTextIndex, ti, indexName, indexPartSpecifications, indexOption, ifNotExists)
+		return e.createFullTextIndex(ctx, ti, indexName, indexPartSpecifications, indexOption, ifNotExists)
 	}
 	if keyType == ast.IndexKeyTypeVector {
 		return e.createVectorIndex(ctx, ti, indexName, indexPartSpecifications, indexOption, ifNotExists)

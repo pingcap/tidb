@@ -327,16 +327,6 @@ func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64,
 			}
 		}
 
-		for _, table := range recoverTbls {
-			if hasNgramBloomIndex(table.TableInfo) {
-				if err := checkNgramBloomClusterSupport(jobCtx.stepCtx); err != nil {
-					job.State = model.JobStateCancelled
-					return ver, err
-				}
-				break
-			}
-		}
-
 		dbInfo := schemaInfo.Clone()
 		dbInfo.State = model.StatePublic
 		err = jobCtx.metaMut.CreateDatabase(dbInfo)

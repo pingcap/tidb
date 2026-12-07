@@ -208,8 +208,6 @@ func (t IndexType) String() string {
 		return "HNSW"
 	case IndexTypeFulltext:
 		return "FULLTEXT"
-	case IndexTypeNgramBloom:
-		return "NGRAM_BLOOM"
 	default:
 		return ""
 	}
@@ -224,7 +222,6 @@ const (
 	IndexTypeHypo
 	IndexTypeHNSW
 	IndexTypeFulltext
-	IndexTypeNgramBloom
 )
 
 // ReferOptionType is the type for refer options.

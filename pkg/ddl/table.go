@@ -161,10 +161,6 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 
 	schemaID := recoverInfo.SchemaID
 	tblInfo := recoverInfo.TableInfo
-	if err := checkTableNgramBloomClusterSupport(jobCtx.stepCtx, tblInfo); err != nil {
-		job.State = model.JobStateCancelled
-		return ver, err
-	}
 	if tblInfo.TTLInfo != nil {
 		// force disable TTL job schedule for recovered table
 		tblInfo.TTLInfo.Enable = false

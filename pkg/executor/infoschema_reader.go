@@ -192,6 +192,8 @@ func (e *memtableRetriever) retrieve(ctx context.Context, sctx sessionctx.Contex
 			e.rows, err = infoschema.GetDataFromSessionVariables(ctx, sctx)
 		case infoschema.TableTiDBServersInfo:
 			err = e.setDataForServersInfo(sctx)
+		case infoschema.TableTiFlashNgramBloom:
+			e.setDataForTiFlashNgramBloom(sctx)
 		case infoschema.TableTiFlashReplica:
 			err = e.dataForTableTiFlashReplica(ctx, sctx)
 		case infoschema.TableTiKVStoreStatus:
@@ -531,10 +533,6 @@ func (e *memtableRetriever) setDataForStatisticsInTable(
 		if index.Unique {
 			nonUnique = "0"
 		}
-		indexType := "BTREE"
-		if index.IsNgramBloomIndex() {
-			indexType = index.Tp.String()
-		}
 		for i, key := range index.Columns {
 			col := nameToCol[key.Name.L]
 			nullable := "YES"
@@ -575,7 +573,7 @@ func (e *memtableRetriever) setDataForStatisticsInTable(
 				subPart,               // SUB_PART
 				nil,                   // PACKED
 				nullable,              // NULLABLE
-				indexType,             // INDEX_TYPE
+				"BTREE",               // INDEX_TYPE
 				"",                    // COMMENT
 				index.Comment,         // INDEX_COMMENT
 				visible,               // IS_VISIBLE
@@ -2786,6 +2784,26 @@ func (e *memtableRetriever) setDataFromSequences(ctx context.Context, sctx sessi
 	}
 	e.rows = rows
 	return nil
+}
+
+func (e *memtableRetriever) setDataForTiFlashNgramBloom(sctx sessionctx.Context) {
+	checker := privilege.GetPrivilegeManager(sctx)
+	for _, schema := range e.is.ListTablesWithSpecialAttribute(infoschemacontext.TiFlashNgramBloomAttribute) {
+		for _, tbl := range schema.TableInfos {
+			if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.DBName.L, tbl.Name.L, "", mysql.AllPrivMask) {
+				continue
+			}
+			for _, cfg := range tbl.TiFlashNgramBloom {
+				col := tbl.FindColumnByID(cfg.ColumnID)
+				if col == nil || col.State != model.StatePublic || col.Hidden {
+					continue
+				}
+				row := types.MakeDatums(schema.DBName.O, tbl.Name.O, col.Name.O, cfg.GramSize)
+				e.rows = append(e.rows, row)
+				e.recordMemoryConsume(row)
+			}
+		}
+	}
 }
 
 // dataForTableTiFlashReplica constructs data for table tiflash replica info.

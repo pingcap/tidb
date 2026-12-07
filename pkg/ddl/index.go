@@ -380,15 +380,6 @@ func BuildIndexInfo(
 	indexOption *ast.IndexOption,
 	state model.SchemaState,
 ) (*model.IndexInfo, error) {
-	if isNgramBloomOption(indexOption) {
-		if isPrimary || isUnique || isVector {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires an ordinary non-unique index")
-		}
-		return buildNgramBloomIndexInfo(tblInfo, indexName, indexPartSpecifications, indexOption, state)
-	}
-	if indexOption != nil && indexOption.NgramGramSize != nil {
-		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("GRAM_SIZE requires a NGRAM_BLOOM index")
-	}
 	if err := checkTooLongIndex(indexName); err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -449,130 +440,6 @@ func BuildIndexInfo(
 	return idxInfo, nil
 }
 
-func isNgramBloomOption(option *ast.IndexOption) bool {
-	return option != nil && option.Tp == pmodel.IndexTypeNgramBloom
-}
-
-// A legacy planner can read a public NGRAM_BLOOM definition as a TiKV index.
-func checkNgramBloomClusterSupport(ctx context.Context) error {
-	servers, err := infosync.GetAllServerInfo(ctx)
-	if err != nil {
-		return errors.Wrap(err, "checking TiDB support for NGRAM_BLOOM")
-	}
-	if len(servers) == 0 {
-		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("cannot verify NGRAM_BLOOM support without registered TiDB servers")
-	}
-	for id, server := range servers {
-		if server == nil || !server.SupportsNgramBloom {
-			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf("NGRAM_BLOOM requires support on every TiDB server; server %s has not advertised support", id))
-		}
-	}
-	return nil
-}
-
-func hasNgramBloomIndex(tbl *model.TableInfo) bool {
-	return slices.ContainsFunc(tbl.Indices, (*model.IndexInfo).IsNgramBloomIndex)
-}
-
-// Check before submitting a create job (which an old DDL owner could pick up)
-// and again on the owner before publishing the metadata.
-func checkTableNgramBloomClusterSupport(ctx context.Context, tbl *model.TableInfo) error {
-	if hasNgramBloomIndex(tbl) {
-		return checkNgramBloomClusterSupport(ctx)
-	}
-	return nil
-}
-
-func checkNgramBloomReplica(tbl *model.TableInfo) error {
-	if tbl.TiFlashReplica == nil || tbl.TiFlashReplica.Count == 0 {
-		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires a configured TiFlash replica")
-	}
-	return nil
-}
-
-func checkNgramBloomGramSize(existingIndexes []*model.IndexInfo, columnOffset int, gramSize uint64) error {
-	if gramSize != 2 && gramSize != 3 {
-		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM GRAM_SIZE must be 2 or 3")
-	}
-	// TiFlash stores one Bloom filter per column in a DMFile pack.
-	for _, idx := range existingIndexes {
-		if idx.IsNgramBloomIndex() && len(idx.Columns) == 1 && idx.Columns[0] != nil &&
-			idx.Columns[0].Offset == columnOffset && idx.NgramGramSize != gramSize {
-			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM indexes on the same column must use the same GRAM_SIZE")
-		}
-	}
-	return nil
-}
-
-func checkNgramBloomTable(tbl *model.TableInfo) error {
-	if tbl.TempTableType != model.TempTableNone {
-		return dbterror.ErrOptOnTemporaryTable.FastGenByArgs("NGRAM_BLOOM index")
-	}
-	if tbl.TableCacheStatusType != model.TableCacheStatusDisable {
-		return dbterror.ErrOptOnCacheTable.GenWithStackByArgs("create NGRAM_BLOOM index")
-	}
-	return nil
-}
-
-func buildNgramBloomIndexInfo(
-	tbl *model.TableInfo, name pmodel.CIStr, parts []*ast.IndexPartSpecification,
-	option *ast.IndexOption, state model.SchemaState,
-) (*model.IndexInfo, error) {
-	if err := checkTooLongIndex(name); err != nil {
-		return nil, err
-	}
-	if err := checkNgramBloomTable(tbl); err != nil {
-		return nil, err
-	}
-	if !isNgramBloomOption(option) || option.Global || option.Condition != nil ||
-		option.Visibility == ast.IndexVisibilityInvisible || option.ParserName.L != "" ||
-		option.KeyBlockSize != 0 || option.PrimaryKeyTp != pmodel.PrimaryKeyTypeDefault {
-		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("unsupported NGRAM_BLOOM index options")
-	}
-	if len(parts) != 1 || parts[0] == nil || parts[0].Column == nil || parts[0].Expr != nil ||
-		parts[0].Desc || parts[0].Length != types.UnspecifiedLength {
-		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires one complete, ascending text column")
-	}
-	col := findColumnByName(parts[0].Column.Name.L, tbl)
-	if col == nil {
-		return nil, infoschema.ErrColumnNotExists.GenWithStackByArgs(parts[0].Column.Name.L, tbl.Name)
-	}
-	if !types.IsString(col.GetType()) || col.IsGenerated() || col.Hidden {
-		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires a non-generated text column")
-	}
-	gramSize := uint64(3)
-	if option.NgramGramSize != nil {
-		gramSize = *option.NgramGramSize
-	}
-	if err := checkNgramBloomGramSize(tbl.Indices, col.Offset, gramSize); err != nil {
-		return nil, err
-	}
-	return &model.IndexInfo{
-		Name:          name,
-		Tp:            pmodel.IndexTypeNgramBloom,
-		NgramGramSize: gramSize,
-		State:         state,
-		Comment:       option.Comment,
-		Columns:       []*model.IndexColumn{{Name: col.Name, Offset: col.Offset, Length: types.UnspecifiedLength}},
-	}, nil
-}
-
-func buildMetadataOnlyIndexInfo(
-	ctx context.Context, action model.ActionType, tbl *model.TableInfo, name pmodel.CIStr,
-	parts []*ast.IndexPartSpecification, option *ast.IndexOption, state model.SchemaState,
-) (*model.IndexInfo, error) {
-	if action == model.ActionAddNgramBloomIndex {
-		if err := checkNgramBloomReplica(tbl); err != nil {
-			return nil, err
-		}
-		if err := checkNgramBloomClusterSupport(ctx); err != nil {
-			return nil, err
-		}
-		return buildNgramBloomIndexInfo(tbl, name, parts, option, state)
-	}
-	return buildFullTextIndexInfo(tbl, name, parts, option, state)
-}
-
 func buildFullTextIndexInfo(
 	tblInfo *model.TableInfo,
 	indexName pmodel.CIStr,
@@ -585,9 +452,6 @@ func buildFullTextIndexInfo(
 	}
 	if len(indexPartSpecifications) == 0 {
 		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("FULLTEXT index must specify at least one column")
-	}
-	if indexOption != nil && indexOption.NgramGramSize != nil {
-		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("FULLTEXT index does not support GRAM_SIZE")
 	}
 	indexColumns := make([]*model.IndexColumn, 0, len(indexPartSpecifications))
 	seenColumns := make(map[string]struct{}, len(indexPartSpecifications))
@@ -708,9 +572,6 @@ func buildVectorInfoWithCheck(indexPartSpecifications []*ast.IndexPartSpecificat
 
 // AddIndexColumnFlag aligns the column flags of columns in TableInfo to IndexInfo.
 func AddIndexColumnFlag(tblInfo *model.TableInfo, indexInfo *model.IndexInfo) {
-	if indexInfo.IsNgramBloomIndex() {
-		return
-	}
 	if indexInfo.Primary {
 		for _, col := range indexInfo.Columns {
 			tblInfo.Columns[col.Offset].AddFlag(mysql.PriKeyFlag)
@@ -728,9 +589,6 @@ func AddIndexColumnFlag(tblInfo *model.TableInfo, indexInfo *model.IndexInfo) {
 
 // DropIndexColumnFlag drops the column flag of columns in TableInfo according to the IndexInfo.
 func DropIndexColumnFlag(tblInfo *model.TableInfo, indexInfo *model.IndexInfo) {
-	if indexInfo.IsNgramBloomIndex() {
-		return
-	}
 	if indexInfo.Primary {
 		for _, col := range indexInfo.Columns {
 			tblInfo.Columns[col.Offset].DelFlag(mysql.PriKeyFlag)
@@ -813,9 +671,6 @@ func validateAlterIndexVisibility(ctx sessionctx.Context, indexName pmodel.CIStr
 	}
 	if idx.VectorInfo != nil {
 		return false, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("set vector index invisible")
-	}
-	if idx.IsNgramBloomIndex() {
-		return false, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("set NGRAM_BLOOM index invisible")
 	}
 	if idx.FullTextInfo != nil {
 		return false, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("set fulltext index invisible")
@@ -1117,7 +972,7 @@ func (w *worker) onCreateVectorIndex(jobCtx *jobContext, job *model.Job) (ver in
 	return ver, errors.Trace(err)
 }
 
-func (*worker) onCreateMetadataOnlyIndex(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
+func (*worker) onCreateFullTextIndex(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	if job.IsRollingback() {
 		return onDropIndex(jobCtx, job)
 	}
@@ -1136,19 +991,15 @@ func (*worker) onCreateMetadataOnlyIndex(jobCtx *jobContext, job *model.Job) (ve
 	}
 	if len(args.IndexArgs) != 1 {
 		job.State = model.JobStateCancelled
-		return ver, errors.Errorf("%s expects one index argument, got %d", job.Type, len(args.IndexArgs))
+		return ver, errors.Errorf("add fulltext index expects one index argument, got %d", len(args.IndexArgs))
 	}
 	a := args.IndexArgs[0]
 	indexInfo := tblInfo.FindIndexByName(a.IndexName.L)
 	if indexInfo == nil {
-		indexInfo, err = buildMetadataOnlyIndexInfo(jobCtx.stepCtx, job.Type, tblInfo, a.IndexName, a.IndexPartSpecifications, a.IndexOption, model.StatePublic)
+		indexInfo, err = buildFullTextIndexInfo(tblInfo, a.IndexName, a.IndexPartSpecifications, a.IndexOption, model.StatePublic)
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
-		}
-		if job.Type == model.ActionAddNgramBloomIndex && job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-			job.MarkNonRevertible()
-			return ver, nil
 		}
 		indexInfo.ID = AllocateIndexID(tblInfo)
 		tblInfo.Indices = append(tblInfo.Indices, indexInfo)
@@ -1160,9 +1011,6 @@ func (*worker) onCreateMetadataOnlyIndex(jobCtx *jobContext, job *model.Job) (ve
 		if err != nil {
 			return ver, errors.Trace(err)
 		}
-	} else if job.Type == model.ActionAddNgramBloomIndex {
-		job.State = model.JobStateCancelled
-		return ver, dbterror.ErrDupKeyName.GenWithStackByArgs(a.IndexName.O)
 	} else if indexInfo.FullTextInfo == nil || indexInfo.State != model.StatePublic {
 		job.State = model.JobStateCancelled
 		return ver, dbterror.ErrInvalidDDLState.GenWithStackByArgs("fulltext index", indexInfo.State)

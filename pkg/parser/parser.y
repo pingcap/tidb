@@ -1219,8 +1219,6 @@ import (
 	IndexName                              "index name"
 	IndexTypeName                          "index type name"
 	IndexTypeOpt                           "optional index type"
-	IndexTypeNameWithOptions               "index type and optional gram size before key parts"
-	GramSizeOption                         "NGRAM_BLOOM gram size"
 	IndexPartSpecification                 "Index column name or expression"
 	IndexPartSpecificationList             "List of index column name or expression"
 	IndexPartSpecificationListOpt          "Optional list of index column name or expression"
@@ -2197,6 +2195,26 @@ AlterTableSpec:
 		$$ = &ast.AlterTableSpec{
 			Tp:      ast.AlterTableOption,
 			Options: $1.([]*ast.TableOption),
+		}
+	}
+|	"SET" "TIFLASH" "NGRAM_BLOOM" "ON" "COLUMN" Identifier "GRAM_SIZE" LengthNum
+	{
+		size := $8.(uint64)
+		if size != 2 && size != 3 {
+			yylex.AppendError(yylex.Errorf("GRAM_SIZE must be 2 or 3"))
+			return 1
+		}
+		$$ = &ast.AlterTableSpec{
+			Tp:   ast.AlterTableSetTiFlashNgramBloom,
+			Name: $6,
+			Num:  size,
+		}
+	}
+|	"UNSET" "TIFLASH" "NGRAM_BLOOM" "ON" "COLUMN" Identifier
+	{
+		$$ = &ast.AlterTableSpec{
+			Tp:   ast.AlterTableUnsetTiFlashNgramBloom,
+			Name: $6,
 		}
 	}
 |	"SET" "TIFLASH" "REPLICA" LengthNum LocationLabelList
@@ -3867,13 +3885,15 @@ ConstraintElem:
 			Name:         $3.([]interface{})[0].(*ast.NullString).String,
 			IsEmptyIndex: $3.([]interface{})[0].(*ast.NullString).Empty,
 		}
-		var ok bool
-		c.Option, ok = parser.mergeIndexOptions($3.([]interface{})[1], $7, true)
-		if !ok {
-			return 1
-		}
-		if c.Option != nil {
+		if $7 != nil {
+			c.Option = $7.(*ast.IndexOption)
 			parser.warnIgnoredIndexParser(c.Option)
+		}
+		if indexType := $3.([]interface{})[1]; indexType != nil {
+			if c.Option == nil {
+				c.Option = &ast.IndexOption{}
+			}
+			c.Option.Tp = indexType.(model.IndexType)
 		}
 		$$ = c
 	}
@@ -3885,10 +3905,8 @@ ConstraintElem:
 			Name:         $3.(*ast.NullString).String,
 			IsEmptyIndex: $3.(*ast.NullString).Empty,
 		}
-		var ok bool
-		c.Option, ok = parser.mergeIndexOptions(nil, $7, true)
-		if !ok {
-			return 1
+		if $7 != nil {
+			c.Option = $7.(*ast.IndexOption)
 		}
 		$$ = c
 	}
@@ -3901,13 +3919,15 @@ ConstraintElem:
 			Name:         $3.([]interface{})[0].(*ast.NullString).String,
 			IsEmptyIndex: $3.([]interface{})[0].(*ast.NullString).Empty,
 		}
-		var ok bool
-		c.Option, ok = parser.mergeIndexOptions($3.([]interface{})[1], $7, true)
-		if !ok {
-			return 1
-		}
-		if c.Option != nil {
+		if $7 != nil {
+			c.Option = $7.(*ast.IndexOption)
 			parser.warnIgnoredIndexParser(c.Option)
+		}
+		if indexType := $3.([]interface{})[1]; indexType != nil {
+			if c.Option == nil {
+				c.Option = &ast.IndexOption{}
+			}
+			c.Option.Tp = indexType.(model.IndexType)
 		}
 		$$ = c
 	}
@@ -3919,13 +3939,15 @@ ConstraintElem:
 			Name:         $3.([]interface{})[0].(*ast.NullString).String,
 			IsEmptyIndex: $3.([]interface{})[0].(*ast.NullString).Empty,
 		}
-		var ok bool
-		c.Option, ok = parser.mergeIndexOptions($3.([]interface{})[1], $7, true)
-		if !ok {
-			return 1
-		}
-		if c.Option != nil {
+		if $7 != nil {
+			c.Option = $7.(*ast.IndexOption)
 			parser.warnIgnoredIndexParser(c.Option)
+		}
+		if indexType := $3.([]interface{})[1]; indexType != nil {
+			if c.Option == nil {
+				c.Option = &ast.IndexOption{}
+			}
+			c.Option.Tp = indexType.(model.IndexType)
 		}
 		$$ = c
 	}
@@ -4259,12 +4281,19 @@ DropStatisticsStmt:
 CreateIndexStmt:
 	"CREATE" IndexKeyTypeOpt "INDEX" IfNotExists Identifier IndexTypeOpt "ON" TableName '(' IndexPartSpecificationList ')' IndexOptionList IndexLockAndAlgorithmOpt
 	{
-		indexOption, ok := parser.mergeIndexOptions($6, $12, false)
-		if !ok {
-			return 1
-		}
-		if indexOption == nil {
+		var indexOption *ast.IndexOption
+		if $12 != nil {
+			indexOption = $12.(*ast.IndexOption)
+			if indexOption.Tp == model.IndexTypeInvalid {
+				if $6 != nil {
+					indexOption.Tp = $6.(model.IndexType)
+				}
+			}
+		} else {
 			indexOption = &ast.IndexOption{}
+			if $6 != nil {
+				indexOption.Tp = $6.(model.IndexType)
+			}
 		}
 		var indexLockAndAlgorithm *ast.IndexLockAndAlgorithm
 		if $13 != nil {
@@ -6625,12 +6654,6 @@ IndexOptionList:
 				opt1.Comment = opt2.Comment
 			} else if opt2.Tp != 0 {
 				opt1.Tp = opt2.Tp
-			} else if opt2.NgramGramSize != nil {
-				if opt1.NgramGramSize != nil {
-					yylex.AppendError(yylex.Errorf("GRAM_SIZE specified more than once"))
-					return 1
-				}
-				opt1.NgramGramSize = opt2.NgramGramSize
 			} else if opt2.KeyBlockSize > 0 {
 				opt1.KeyBlockSize = opt2.KeyBlockSize
 			} else if len(opt2.ParserName.O) > 0 {
@@ -6648,20 +6671,8 @@ IndexOptionList:
 		}
 	}
 
-GramSizeOption:
-	"GRAM_SIZE" EqOpt LengthNum
-	{
-		size := $3.(uint64)
-		if size != 2 && size != 3 {
-			yylex.AppendError(yylex.Errorf("GRAM_SIZE must be 2 or 3"))
-			return 1
-		}
-		$$ = &ast.IndexOption{NgramGramSize: &size}
-	}
-
 IndexOption:
-	GramSizeOption
-|	"KEY_BLOCK_SIZE" EqOpt LengthNum
+	"KEY_BLOCK_SIZE" EqOpt LengthNum
 	{
 		$$ = &ast.IndexOption{
 			KeyBlockSize: $3.(uint64),
@@ -6740,11 +6751,11 @@ IndexNameAndTypeOpt:
 	{
 		$$ = []interface{}{$1, nil}
 	}
-|	IndexName "USING" IndexTypeNameWithOptions
+|	IndexName "USING" IndexTypeName
 	{
 		$$ = []interface{}{$1, $3}
 	}
-|	Identifier "TYPE" IndexTypeNameWithOptions
+|	Identifier "TYPE" IndexTypeName
 	{
 		$$ = []interface{}{&ast.NullString{String: $1, Empty: len($1) == 0}, $3}
 	}
@@ -6753,26 +6764,7 @@ IndexTypeOpt:
 	{
 		$$ = nil
 	}
-|	"USING" IndexTypeNameWithOptions
-	{
-		$$ = $2
-	}
-|	"TYPE" IndexTypeNameWithOptions
-	{
-		$$ = $2
-	}
-
-IndexTypeNameWithOptions:
-	IndexTypeName
-	{
-		$$ = &ast.IndexOption{Tp: $1.(model.IndexType)}
-	}
-|	IndexTypeName GramSizeOption
-	{
-		opt := $2.(*ast.IndexOption)
-		opt.Tp = $1.(model.IndexType)
-		$$ = opt
-	}
+|	IndexType
 
 IndexType:
 	"USING" IndexTypeName
@@ -6804,10 +6796,6 @@ IndexTypeName:
 |	"HNSW"
 	{
 		$$ = model.IndexTypeHNSW
-	}
-|	"NGRAM_BLOOM"
-	{
-		$$ = model.IndexTypeNgramBloom
 	}
 
 IndexInvisible:
@@ -12557,13 +12545,15 @@ ConstraintVectorIndex:
 			IsEmptyIndex: $4.([]interface{})[0].(*ast.NullString).Empty,
 		}
 
-		var ok bool
-		c.Option, ok = parser.mergeIndexOptions($4.([]interface{})[1], $8, true)
-		if !ok {
-			return 1
-		}
-		if c.Option != nil {
+		if $8 != nil {
+			c.Option = $8.(*ast.IndexOption)
 			parser.warnIgnoredIndexParser(c.Option)
+		}
+		if indexType := $4.([]interface{})[1]; indexType != nil {
+			if c.Option == nil {
+				c.Option = &ast.IndexOption{}
+			}
+			c.Option.Tp = indexType.(model.IndexType)
 		}
 		if c.Option == nil {
 			c.Option = &ast.IndexOption{Tp: model.IndexTypeHNSW}

@@ -1132,6 +1132,7 @@ var checkAttributesInOrder = []MustLoadFilterAttr{
 	{Attr: `"partition":null`, LoadIfMissing: true},
 	{Attr: `"Lock":null`, LoadIfMissing: true},
 	{Attr: `"tiflash_replica":null`, LoadIfMissing: true},
+	{Attr: `"tiflash_ngram_bloom":[`, LoadIfMissing: false},
 	{Attr: `"temp_table_type":0`, LoadIfMissing: true},
 	{Attr: `"policy_ref_info":null`, LoadIfMissing: true},
 	{Attr: `"ttl_info":null`, LoadIfMissing: true},

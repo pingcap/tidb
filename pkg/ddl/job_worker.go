@@ -968,8 +968,8 @@ func (w *worker) runOneJobStep(
 		ver, err = w.onCreateIndex(jobCtx, job, true)
 	case model.ActionAddVectorIndex:
 		ver, err = w.onCreateVectorIndex(jobCtx, job)
-	case model.ActionAddFullTextIndex, model.ActionAddNgramBloomIndex:
-		ver, err = w.onCreateMetadataOnlyIndex(jobCtx, job)
+	case model.ActionAddFullTextIndex:
+		ver, err = w.onCreateFullTextIndex(jobCtx, job)
 	case model.ActionDropIndex, model.ActionDropPrimaryKey:
 		ver, err = onDropIndex(jobCtx, job)
 	case model.ActionRenameIndex:
@@ -1004,6 +1004,8 @@ func (w *worker) runOneJobStep(
 		ver, err = onUnlockTables(jobCtx, job)
 	case model.ActionAlterTableMode:
 		ver, err = onAlterTableMode(jobCtx, job)
+	case model.ActionModifyTiFlashNgramBloom:
+		ver, err = onModifyTiFlashNgramBloom(jobCtx, job)
 	case model.ActionSetTiFlashReplica:
 		ver, err = w.onSetTableFlashReplica(jobCtx, job)
 	case model.ActionUpdateTiFlashReplicaStatus:

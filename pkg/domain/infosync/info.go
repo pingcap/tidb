@@ -181,8 +181,6 @@ type StaticServerInfo struct {
 	StatusPort     uint   `json:"status_port"`
 	Lease          string `json:"lease"`
 	StartTimestamp int64  `json:"start_timestamp"`
-	// Older binaries omit this capability, including backports with the same release version.
-	SupportsNgramBloom bool `json:"supports_ngram_bloom,omitempty"`
 	// ServerID is a function, to always retrieve latest serverID from `Domain`,
 	// which will be changed on occasions such as connection to PD is restored after broken.
 	ServerIDGetter func() uint64 `json:"-"`
@@ -1098,14 +1096,13 @@ func getServerInfo(id string, serverIDGetter func() uint64) *ServerInfo {
 	cfg := config.GetGlobalConfig()
 	info := &ServerInfo{
 		StaticServerInfo: StaticServerInfo{
-			ID:                 id,
-			IP:                 cfg.AdvertiseAddress,
-			Port:               cfg.Port,
-			StatusPort:         cfg.Status.StatusPort,
-			Lease:              cfg.Lease,
-			StartTimestamp:     time.Now().Unix(),
-			ServerIDGetter:     serverIDGetter,
-			SupportsNgramBloom: true,
+			ID:             id,
+			IP:             cfg.AdvertiseAddress,
+			Port:           cfg.Port,
+			StatusPort:     cfg.Status.StatusPort,
+			Lease:          cfg.Lease,
+			StartTimestamp: time.Now().Unix(),
+			ServerIDGetter: serverIDGetter,
 		},
 		DynamicServerInfo: DynamicServerInfo{
 			Labels: maps.Clone(cfg.Labels),

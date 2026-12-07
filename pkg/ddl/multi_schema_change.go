@@ -229,7 +229,7 @@ func fillMultiSchemaInfo(info *model.MultiSchemaInfo, job *JobWrapper) error {
 	case model.ActionDropIndex, model.ActionDropPrimaryKey:
 		args := job.JobArgs.(*model.ModifyIndexArgs)
 		info.DropIndexes = append(info.DropIndexes, args.IndexArgs[0].IndexName)
-	case model.ActionAddIndex, model.ActionAddPrimaryKey, model.ActionAddNgramBloomIndex:
+	case model.ActionAddIndex, model.ActionAddPrimaryKey:
 		args := job.JobArgs.(*model.ModifyIndexArgs)
 		// This job has not been merged, len(args) should be one.
 		intest.Assert(len(args.IndexArgs) == 1, "len(args.IndexArgs) != 1")
@@ -437,21 +437,6 @@ func checkMultiSchemaInfo(info *model.MultiSchemaInfo, t table.Table) error {
 	err := checkOperateSameColAndIdx(info)
 	if err != nil {
 		return err
-	}
-
-	// Individual ADD INDEX subjobs were checked against the original schema. Check
-	// new NGRAM_BLOOM indexes together before any subjob becomes non-revertible.
-	added := model.TableInfo{Name: t.Meta().Name, Columns: t.Meta().Columns}
-	for _, sub := range info.SubJobs {
-		if sub.Type != model.ActionAddNgramBloomIndex {
-			continue
-		}
-		arg := sub.JobArgs.(*model.ModifyIndexArgs).IndexArgs[0]
-		idx, err := buildNgramBloomIndexInfo(&added, arg.IndexName, arg.IndexPartSpecifications, arg.IndexOption, model.StatePublic)
-		if err != nil {
-			return err
-		}
-		added.Indices = append(added.Indices, idx)
 	}
 
 	err = checkVisibleColumnCnt(t, len(info.AddColumns), len(info.DropColumns))

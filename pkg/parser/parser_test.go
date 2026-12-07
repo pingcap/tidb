@@ -2592,6 +2592,23 @@ func TestBuiltinFuncAsIdentifier(t *testing.T) {
 	runTests(true)
 }
 
+func TestTiFlashNgramBloom(t *testing.T) {
+	RunTest(t, []testCase{
+		{"alter table t set tiflash ngram_bloom on column `a``b` gram_size 3", true, "ALTER TABLE `t` SET TIFLASH NGRAM_BLOOM ON COLUMN `a``b` GRAM_SIZE 3"},
+		{"ALTER TABLE ngram_bloom SET TIFLASH NGRAM_BLOOM ON COLUMN gram_size GRAM_SIZE 2", true, "ALTER TABLE `ngram_bloom` SET TIFLASH NGRAM_BLOOM ON COLUMN `gram_size` GRAM_SIZE 2"},
+		{"ALTER TABLE t UNSET TIFLASH NGRAM_BLOOM ON COLUMN unset", true, "ALTER TABLE `t` UNSET TIFLASH NGRAM_BLOOM ON COLUMN `unset`"},
+		{"ALTER TABLE t SET TIFLASH NGRAM_BLOOM ON COLUMN c", false, ""},
+		{"ALTER TABLE t SET TIFLASH NGRAM_BLOOM ON COLUMN c GRAM_SIZE 0", false, ""},
+		{"ALTER TABLE t SET TIFLASH NGRAM_BLOOM ON COLUMN c GRAM_SIZE 258", false, ""},
+		{"ALTER TABLE t SET TIFLASH NGRAM_BLOOM ON COLUMN c GRAM_SIZE -2", false, ""},
+		{"ALTER TABLE t UNSET TIFLASH NGRAM_BLOOM ON COLUMN c GRAM_SIZE 3", false, ""},
+		{"CREATE INDEX idx ON t(c) USING NGRAM_BLOOM", false, ""},
+		{"CREATE INDEX idx USING NGRAM_BLOOM GRAM_SIZE 3 ON t(c)", false, ""},
+		{"ALTER TABLE t ADD INDEX idx(c) USING NGRAM_BLOOM GLOBAL", false, ""},
+		{"CREATE TABLE t (c TEXT, INDEX idx(c) USING NGRAM_BLOOM)", false, ""},
+	}, false)
+}
+
 func TestDDL(t *testing.T) {
 	table := []testCase{
 		{"CREATE", false, ""},
@@ -3282,10 +3299,6 @@ func TestDDL(t *testing.T) {
 		{"ALTER TABLE t ADD COLUMN a SMALLINT UNSIGNED, LOCK=EXCLUSIVE", true, "ALTER TABLE `t` ADD COLUMN `a` SMALLINT UNSIGNED, LOCK = EXCLUSIVE"},
 		{"ALTER TABLE t ADD FULLTEXT KEY `FullText` (`name` ASC)", true, "ALTER TABLE `t` ADD FULLTEXT `FullText`(`name`)"},
 		{"ALTER TABLE t ADD FULLTEXT `FullText` (`name` ASC)", true, "ALTER TABLE `t` ADD FULLTEXT `FullText`(`name`)"},
-		{"ALTER TABLE t ADD INDEX idx(label) USING NGRAM_BLOOM", true, "ALTER TABLE `t` ADD INDEX `idx`(`label`) USING NGRAM_BLOOM"},
-		{"ALTER TABLE t ADD INDEX idx(label) USING NGRAM_BLOOM GRAM_SIZE=2 COMMENT 'search' VISIBLE", true, "ALTER TABLE `t` ADD INDEX `idx`(`label`) USING NGRAM_BLOOM GRAM_SIZE 2 COMMENT 'search' VISIBLE"},
-		{"ALTER TABLE t ADD INDEX idx USING NGRAM_BLOOM GRAM_SIZE 3 (label)", true, "ALTER TABLE `t` ADD INDEX `idx`(`label`) USING NGRAM_BLOOM GRAM_SIZE 3"},
-		{"ALTER TABLE t ADD INDEX idx(label) USING BTREE GRAM_SIZE 2", false, ""},
 		{"ALTER TABLE t ADD FULLTEXT INDEX `FullText` (`name` ASC)", true, "ALTER TABLE `t` ADD FULLTEXT `FullText`(`name`)"},
 		{"ALTER TABLE t ADD INDEX (a) USING BTREE COMMENT 'a'", true, "ALTER TABLE `t` ADD INDEX(`a`) USING BTREE COMMENT 'a'"},
 		{"ALTER TABLE t ADD INDEX IF NOT EXISTS (a) USING BTREE COMMENT 'a'", true, "ALTER TABLE `t` ADD INDEX IF NOT EXISTS(`a`) USING BTREE COMMENT 'a'"},
@@ -3478,18 +3491,6 @@ func TestDDL(t *testing.T) {
 		{"CREATE INDEX idx ON t (a) USING HASH COMMENT 'foo'", true, "CREATE INDEX `idx` ON `t` (`a`) USING HASH COMMENT 'foo'"},
 		{"CREATE INDEX idx ON t (a) LOCK=NONE", true, "CREATE INDEX `idx` ON `t` (`a`) LOCK = NONE"},
 		{"CREATE INDEX idx USING BTREE ON t (a) USING HASH COMMENT 'foo'", true, "CREATE INDEX `idx` ON `t` (`a`) USING HASH COMMENT 'foo'"},
-		{"CREATE INDEX idx ON t(label) USING ngram_bloom", true, "CREATE INDEX `idx` ON `t` (`label`) USING NGRAM_BLOOM"},
-		{"CREATE INDEX idx ON t(label) USING ngram_bloom gram_size 2", true, "CREATE INDEX `idx` ON `t` (`label`) USING NGRAM_BLOOM GRAM_SIZE 2"},
-		{"CREATE INDEX idx USING NGRAM_BLOOM GRAM_SIZE=3 ON t(label)", true, "CREATE INDEX `idx` ON `t` (`label`) USING NGRAM_BLOOM GRAM_SIZE 3"},
-		{"CREATE INDEX idx USING NGRAM_BLOOM ON t(label) GRAM_SIZE 2", true, "CREATE INDEX `idx` ON `t` (`label`) USING NGRAM_BLOOM GRAM_SIZE 2"},
-		{"CREATE INDEX idx ON t(label) USING NGRAM_BLOOM GRAM_SIZE 0", false, ""},
-		{"CREATE INDEX idx ON t(label) USING NGRAM_BLOOM GRAM_SIZE 1", false, ""},
-		{"CREATE INDEX idx ON t(label) USING NGRAM_BLOOM GRAM_SIZE 4", false, ""},
-		{"CREATE INDEX idx ON t(label) USING NGRAM_BLOOM GRAM_SIZE -2", false, ""},
-		{"CREATE INDEX idx ON t(label) USING NGRAM_BLOOM GRAM_SIZE 2 GRAM_SIZE 3", false, ""},
-		{"CREATE INDEX idx USING NGRAM_BLOOM GRAM_SIZE 2 ON t(label) GRAM_SIZE 2", false, ""},
-		{"CREATE INDEX idx ON t(label) GRAM_SIZE 2", false, ""},
-		{"CREATE INDEX idx USING NGRAM_BLOOM GRAM_SIZE 2 ON t(label) USING HASH", false, ""},
 		{"CREATE INDEX idx USING BTREE ON t (a)", true, "CREATE INDEX `idx` ON `t` (`a`) USING BTREE"},
 		{"CREATE INDEX idx ON t ( a ) VISIBLE", true, "CREATE INDEX `idx` ON `t` (`a`) VISIBLE"},
 		{"CREATE INDEX idx ON t ( a ) INVISIBLE", true, "CREATE INDEX `idx` ON `t` (`a`) INVISIBLE"},
@@ -3759,11 +3760,6 @@ func TestDDL(t *testing.T) {
 		{"create table t (a int, unique index using btree (a));", true, "CREATE TABLE `t` (`a` INT,UNIQUE(`a`) USING BTREE)"},
 		{"create table t (a int, unique index (a) using btree);", true, "CREATE TABLE `t` (`a` INT,UNIQUE(`a`) USING BTREE)"},
 		{"create table t (a int, unique key (a) using btree);", true, "CREATE TABLE `t` (`a` INT,UNIQUE(`a`) USING BTREE)"},
-		{"CREATE TABLE t (ngram_bloom TEXT, INDEX idx (ngram_bloom) USING NGRAM_BLOOM)", true, "CREATE TABLE `t` (`ngram_bloom` TEXT,INDEX `idx`(`ngram_bloom`) USING NGRAM_BLOOM)"},
-		{"CREATE TABLE t (gram_size TEXT, INDEX gram_size (gram_size) USING NGRAM_BLOOM GRAM_SIZE 2)", true, "CREATE TABLE `t` (`gram_size` TEXT,INDEX `gram_size`(`gram_size`) USING NGRAM_BLOOM GRAM_SIZE 2)"},
-		{"CREATE TABLE t (c TEXT, INDEX idx USING NGRAM_BLOOM GRAM_SIZE 2 (c))", true, "CREATE TABLE `t` (`c` TEXT,INDEX `idx`(`c`) USING NGRAM_BLOOM GRAM_SIZE 2)"},
-		{"CREATE TABLE t (c TEXT, INDEX idx USING BTREE (c) GRAM_SIZE 2)", false, ""},
-		{"CREATE TABLE t (c TEXT, FULLTEXT INDEX idx(c) GRAM_SIZE 2)", false, ""},
 		{"create table t (a int, index type type btree (a));", true, "CREATE TABLE `t` (`a` INT,INDEX `type`(`a`) USING BTREE)"},
 		{"create table t (a int, index type btree (a));", false, ""},
 		{"create table t (a int, index type using btree (a));", true, "CREATE TABLE `t` (`a` INT,INDEX `type`(`a`) USING BTREE)"},

@@ -225,7 +225,8 @@ func (*AnalysisJobFactory) CheckIndexesNeedAnalyze(tblInfo *model.TableInfo, tbl
 	// Check if missing index stats.
 	for _, idx := range tblInfo.Indices {
 		if idxStats := tblStats.GetIdx(idx.ID); idxStats == nil && !tblStats.ColAndIdxExistenceMap.HasAnalyzed(idx.ID, true) && idx.State == model.StatePublic {
-			if idx.VectorInfo != nil || idx.IsNgramBloomIndex() {
+			// Vector index doesn't have stats currently.
+			if idx.VectorInfo != nil {
 				continue
 			}
 			indexIDs[idx.ID] = struct{}{}
@@ -299,7 +300,8 @@ func (*AnalysisJobFactory) CheckNewlyAddedIndexesNeedAnalyzeForPartitionedTable(
 		if idx.State != model.StatePublic || util.IsSpecialGlobalIndex(idx, tblInfo) {
 			continue
 		}
-		if idx.VectorInfo != nil || idx.IsNgramBloomIndex() {
+		// Index on vector type doesn't have stats currently.
+		if idx.VectorInfo != nil {
 			continue
 		}
 

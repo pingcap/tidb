@@ -221,7 +221,7 @@ func tableHasIndexMatchingOrdering(
 	// can still use index(category, id) to preserve the order of t.id.
 	equalityColIDs := collectEqualityPredicateColumnIDs(ds, groupSelectionConds, parentFilters)
 	for _, idx := range ds.TableInfo.Indices {
-		if idx.State != model.StatePublic || idx.Invisible || idx.IsNgramBloomIndex() {
+		if idx.State != model.StatePublic || idx.Invisible {
 			continue
 		}
 		if indexMatchesOrdering(idx, ds, orderingColIDs, equalityColIDs) {

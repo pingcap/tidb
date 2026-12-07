@@ -575,7 +575,8 @@ func tryAutoAnalyzeTable(
 	// Whether the table needs to analyze or not, we need to check the indices of the table.
 	for _, idx := range tblInfo.Indices {
 		if idxStats := statsTbl.GetIdx(idx.ID); idxStats == nil && !statsTbl.ColAndIdxExistenceMap.HasAnalyzed(idx.ID, true) && idx.State == model.StatePublic {
-			if idx.VectorInfo != nil || idx.IsNgramBloomIndex() {
+			// Vector index doesn't need stats yet.
+			if idx.VectorInfo != nil {
 				continue
 			}
 			sqlWithIdx := sql + " index %n"
@@ -715,7 +716,8 @@ func tryAutoAnalyzePartitionTableInDynamicMode(
 		if idx.State != model.StatePublic || statsutil.IsSpecialGlobalIndex(idx, tblInfo) {
 			continue
 		}
-		if idx.VectorInfo != nil || idx.IsNgramBloomIndex() {
+		// Vector index doesn't need stats yet.
+		if idx.VectorInfo != nil {
 			continue
 		}
 		// Collect all the partition names that need to analyze.

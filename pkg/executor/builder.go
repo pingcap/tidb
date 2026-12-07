@@ -696,10 +696,6 @@ func (b *executorBuilder) buildCleanupIndex(v *plannercore.CleanupIndex) exec.Ex
 		b.err = errors.Errorf("fulltext index `%v` is not supported for cleanup index", v.IndexName)
 		return nil
 	}
-	if index.Meta().IsNgramBloomIndex() {
-		b.err = errors.Errorf("ngram_bloom index `%v` is not supported for cleanup index", v.IndexName)
-		return nil
-	}
 	e := &CleanupIndexExec{
 		BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()),
 		columns:      buildIdxColsConcatHandleCols(tblInfo, index.Meta(), false),
@@ -2427,6 +2423,7 @@ func (b *executorBuilder) buildMemTable(v *plannercore.PhysicalMemTable) exec.Ex
 			strings.ToLower(infoschema.TableSessionVar),
 			strings.ToLower(infoschema.TableConstraints),
 			strings.ToLower(infoschema.TableTiFlashReplica),
+			strings.ToLower(infoschema.TableTiFlashNgramBloom),
 			strings.ToLower(infoschema.TableTiDBServersInfo),
 			strings.ToLower(infoschema.TableTiKVStoreStatus),
 			strings.ToLower(infoschema.TableClientErrorsSummaryGlobal),
