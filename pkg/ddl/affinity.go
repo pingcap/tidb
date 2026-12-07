@@ -27,12 +27,15 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	tikv "github.com/tikv/client-go/v2/tikv"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
@@ -434,7 +437,7 @@ func ResolveRetiredAffinityGroupIDs(ctx context.Context, codec tikv.Codec, job *
 	}
 	// After the GC safe point, any earlier truncated partition of a dropped table
 	// has also passed the GC window and is safe to sweep by parent table ID.
-	return resolveDropSchemaAffinityGroupIDs(ctx, codec, droppedSchemaIDs, true)
+	return resolveDropSchemaAffinityGroupIDs(ctx, codec, droppedSchemaIDs, true, false)
 }
 
 func resolveDropSchemaAffinityGroupIDs(
@@ -442,8 +445,13 @@ func resolveDropSchemaAffinityGroupIDs(
 	codec tikv.Codec,
 	allDroppedTableIDs []int64,
 	matchParentTable bool,
+	strict bool,
 ) ([]string, error) {
-	pdGroups, err := affinity.GetGroupsByPrefix(ctx, affinityGroupIDPrefix(codec))
+	listGroups := affinity.GetGroupsByPrefix
+	if strict {
+		listGroups = affinity.GetExistingGroupsByPrefix
+	}
+	pdGroups, err := listGroups(ctx, affinityGroupIDPrefix(codec))
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -561,7 +569,7 @@ func cleanupRetiredAffinityGroupsWithCheck(
 		// Scope post-commit DROP DATABASE cleanup strictly to physical IDs retired
 		// by this drop so earlier truncated partitions still inside the GC window
 		// retain their groups for FLASHBACK/RECOVER.
-		groupIDs, err = resolveDropSchemaAffinityGroupIDs(ctx, codec, droppedSchemaIDs, false)
+		groupIDs, err = resolveDropSchemaAffinityGroupIDs(ctx, codec, droppedSchemaIDs, false, false)
 		if err != nil {
 			logutil.DDLLogger().Warn("failed to resolve retired affinity groups during rolling upgrade",
 				zap.Int64("jobID", job.ID), zap.Error(err))
@@ -605,13 +613,115 @@ func expectedAffinityGroups(codec tikv.Codec, m meta.Reader) (map[string]string,
 	return groups, errors.Trace(err)
 }
 
+// gcDeleteRangeJobIDs returns the IDs of the DDL jobs that still have a cleanup
+// entry in mysql.gc_delete_range at the snapshot of ts, or now if ts is 0.
+func gcDeleteRangeJobIDs(ctx context.Context, se sessionctx.Context, ts uint64) (map[int64]struct{}, error) {
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)
+	rows, _, err := se.GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx,
+		[]sqlexec.OptionFuncAlias{sqlexec.ExecOptionWithSnapshot(ts)},
+		"select distinct job_id from mysql.gc_delete_range")
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	ids := make(map[int64]struct{}, len(rows))
+	for _, row := range rows {
+		ids[row.GetInt64(0)] = struct{}{}
+	}
+	return ids, nil
+}
+
+// lostAffinityGroups returns the groups retired by the DDL jobs that have a
+// cleanup entry in mysql.gc_delete_range now but not at flashbackTS. Flashback
+// removes those entries. Jobs with an entry at both points keep it, so they
+// need no PD request. It also returns the jobs that have an entry at flashbackTS.
+func lostAffinityGroups(ctx context.Context, se sessionctx.Context, codec tikv.Codec, currentMeta meta.Reader, flashbackTS uint64) (groups []string, jobsBefore map[int64]struct{}, _ error) {
+	jobsNow, err := gcDeleteRangeJobIDs(ctx, se, 0)
+	if err != nil || len(jobsNow) == 0 {
+		return nil, nil, err
+	}
+	jobsBefore, err = gcDeleteRangeJobIDs(ctx, se, flashbackTS)
+	if err != nil {
+		return nil, nil, err
+	}
+	for id := range jobsNow {
+		if _, ok := jobsBefore[id]; ok {
+			continue
+		}
+		job, err := currentMeta.GetHistoryDDLJob(id)
+		if err != nil {
+			return nil, nil, errors.Trace(err)
+		}
+		// GC cannot clean up the groups of a job without history either.
+		ids, droppedSchemaIDs, err := inspectRetiredAffinityTargets(codec, job)
+		if err != nil {
+			return nil, nil, errors.Trace(err)
+		}
+		groups = append(groups, ids...)
+		if len(droppedSchemaIDs) > 0 {
+			// Unlike GC, fail closed if PD cannot list its groups: DROP DATABASE
+			// may have retired groups, as HasAffinityTables is not explicitly false.
+			ids, err = resolveDropSchemaAffinityGroupIDs(ctx, codec, droppedSchemaIDs, true, true)
+			if err != nil {
+				return nil, nil, errors.Annotate(err, "cannot verify affinity groups in PD")
+			}
+			groups = append(groups, ids...)
+		}
+	}
+	return groups, jobsBefore, nil
+}
+
+// coveredAffinityGroups returns the groups whose cleanup entry in
+// mysql.gc_delete_range at flashbackTS stays after the flashback. A job after
+// flashbackTS may list a group again that an earlier job, such as TRUNCATE
+// PARTITION, retired, e.g. DROP DATABASE resolves partitions by parent table.
+// A job that cannot be resolved without PD, and fails, covers nothing.
+func coveredAffinityGroups(ctx context.Context, codec tikv.Codec, flashbackMeta meta.Reader, jobsBefore map[int64]struct{}) map[string]struct{} {
+	covered := make(map[string]struct{})
+	for id := range jobsBefore {
+		job, err := flashbackMeta.GetHistoryDDLJob(id)
+		if err != nil {
+			continue
+		}
+		ids, droppedSchemaIDs, err := inspectRetiredAffinityTargets(codec, job)
+		if err != nil {
+			continue
+		}
+		if len(droppedSchemaIDs) > 0 {
+			if ids, err = resolveDropSchemaAffinityGroupIDs(ctx, codec, droppedSchemaIDs, true, true); err != nil {
+				continue
+			}
+		}
+		for _, gid := range ids {
+			covered[gid] = struct{}{}
+		}
+	}
+	return covered
+}
+
 // checkFlashbackAffinityGroups rejects FLASHBACK CLUSTER when the affinity
-// groups expected by the table metadata at the flashback point differ from the
-// ones expected now. Flashback restores the metadata but not the groups in PD,
-// so the two would no longer match. Only the net difference between the two
-// points is checked: a group created and deleted again in between does not
-// block the flashback, and groups that already drifted in PD are not detected.
-func checkFlashbackAffinityGroups(codec tikv.Codec, flashbackMeta, currentMeta meta.Reader, flashbackTS string) error {
+// groups in PD would no longer match the table metadata restored by it.
+// Flashback restores the metadata and mysql.gc_delete_range, which holds the
+// delayed cleanup of the groups retired by DROP, but not PD. It rejects when:
+//   - a table has a group now that it had not at flashbackTS: it was created
+//     or replaced in between;
+//   - a group expected at flashbackTS is no longer expected now and is
+//     missing in PD, e.g. GC already deleted it or an older TiDB deleted it
+//     right at DROP. Such a group that still exists is safe and does not
+//     block. Flashback does not change whether a group expected at both
+//     points exists in PD, so it is not checked;
+//   - a group not expected at flashbackTS still exists in PD and its cleanup
+//     entry in mysql.gc_delete_range would be removed: it was created after
+//     flashbackTS and dropped again, unless a cleanup entry that stays
+//     covers it too, such as that of an earlier TRUNCATE PARTITION.
+//
+// PD is asked only when the result depends on it: to resolve the groups of a
+// DROP DATABASE job that would lose its cleanup entry, to resolve those of a
+// DROP DATABASE job that keeps its entry when a group may lose its cleanup, and
+// to check whether the groups found above still exist. If PD cannot tell,
+// including a PD without the affinity API, the flashback is rejected, because a
+// group that cannot be read must not count as absent.
+// Changing only the balance policy of a group is not detected, as it is safe.
+func checkFlashbackAffinityGroups(ctx context.Context, se sessionctx.Context, codec tikv.Codec, flashbackMeta, currentMeta meta.Reader, flashbackTS uint64, flashbackTSString string) error {
 	before, err := expectedAffinityGroups(codec, flashbackMeta)
 	if err != nil {
 		return errors.Errorf("Get history affinity groups failed, can't do flashback: %v", err)
@@ -620,14 +730,53 @@ func checkFlashbackAffinityGroups(codec tikv.Codec, flashbackMeta, currentMeta m
 	if err != nil {
 		return errors.Trace(err)
 	}
-	for id, tbl := range before {
-		if _, ok := now[id]; !ok {
-			return errors.Errorf("Detected affinity changes of table %s during [%s, now), can't do flashback", tbl, flashbackTS)
-		}
+	changedErr := func(tbl string) error {
+		return errors.Errorf("Detected affinity changes of table %s during [%s, now), can't do flashback", tbl, flashbackTSString)
 	}
 	for id, tbl := range now {
 		if _, ok := before[id]; !ok {
-			return errors.Errorf("Detected affinity changes of table %s during [%s, now), can't do flashback", tbl, flashbackTS)
+			return changedErr(tbl)
+		}
+	}
+	// The groups of tables at flashbackTS that were dropped since.
+	var retired []string
+	for id := range before {
+		if _, ok := now[id]; !ok {
+			retired = append(retired, id)
+		}
+	}
+	slices.Sort(retired)
+	lost, jobsBefore, err := lostAffinityGroups(ctx, se, codec, currentMeta, flashbackTS)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	var orphaned []string
+	for _, id := range lost {
+		if _, ok := before[id]; !ok {
+			orphaned = append(orphaned, id)
+		}
+	}
+	slices.Sort(orphaned)
+	orphaned = slices.Compact(orphaned)
+	if len(orphaned) > 0 {
+		covered := coveredAffinityGroups(ctx, codec, flashbackMeta, jobsBefore)
+		orphaned = slices.DeleteFunc(orphaned, func(id string) bool { _, ok := covered[id]; return ok })
+	}
+	if len(retired) == 0 && len(orphaned) == 0 {
+		return nil
+	}
+	existing, err := affinity.GetExistingGroups(ctx, slices.Concat(retired, orphaned))
+	if err != nil {
+		return errors.Annotate(err, "cannot verify affinity groups in PD, can't do flashback")
+	}
+	for _, id := range retired {
+		if _, ok := existing[id]; !ok {
+			return changedErr(before[id])
+		}
+	}
+	for _, id := range orphaned {
+		if _, ok := existing[id]; ok {
+			return errors.Errorf("Detected affinity group %s dropped during [%s, now) and still waiting for cleanup, can't do flashback", id, flashbackTSString)
 		}
 	}
 	return nil

@@ -571,3 +571,24 @@ func TestGetAffinityGroupsByPrefixMockManager(t *testing.T) {
 	require.Equal(t, 1, gotAgain["g1"].RangeCount)
 	require.Contains(t, gotAgain, "g2")
 }
+
+func TestStrictGetAffinityGroupsReportUnsupported(t *testing.T) {
+	ctx := context.Background()
+	client := &mockPDClient{}
+	mgr := &pdManager{Client: client}
+
+	client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(nil, pdStatusErr(http.StatusNotFound)).Twice()
+	got, err := mgr.GetAffinityGroups(ctx, []string{"g1"})
+	require.NoError(t, err)
+	require.Empty(t, got)
+	_, err = mgr.getAffinityGroups(ctx, []string{"g1"}, true)
+	require.ErrorIs(t, err, ErrAPINotSupported)
+
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(nil, pdStatusErr(http.StatusNotFound)).Twice()
+	got, err = mgr.GetAffinityGroupsByPrefix(ctx, "g")
+	require.NoError(t, err)
+	require.Empty(t, got)
+	_, err = mgr.getAffinityGroupsByPrefix(ctx, "g", true)
+	require.ErrorIs(t, err, ErrAPINotSupported)
+	client.AssertExpectations(t)
+}

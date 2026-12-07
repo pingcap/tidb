@@ -340,7 +340,7 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 		}
 	}
 
-	if err = checkFlashbackAffinityGroups(store.GetCodec(), flashbackSnapshotMeta, t, flashbackTSString); err != nil {
+	if err = checkFlashbackAffinityGroups(ctx, se, store.GetCodec(), flashbackSnapshotMeta, t, flashbackTS, flashbackTSString); err != nil {
 		return err
 	}
 

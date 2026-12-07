@@ -40,6 +40,8 @@ var (
 var (
 	// ErrGroupNotFound means that PD has no affinity group with a requested ID.
 	ErrGroupNotFound = errors.New("affinity group not found in PD")
+	// ErrAPINotSupported means that PD has no API to read affinity groups.
+	ErrAPINotSupported = errors.New("PD does not support the affinity group API")
 	// ErrPolicyNotSupported means that PD has no API to set the balance policy of affinity groups.
 	ErrPolicyNotSupported = errors.New("PD does not support the balance policy of affinity groups")
 )
@@ -191,6 +193,25 @@ func GetGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGr
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
 	return manager.GetAffinityGroups(ctx, ids)
+}
+
+// GetExistingGroups is GetGroups, except that it returns an error rather than an
+// empty result if PD does not support the affinity group API, so the caller can
+// tell an absent group from one that cannot be read.
+func GetExistingGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGroupState, error) {
+	if pdClient == nil || len(ids) == 0 {
+		return GetGroups(ctx, ids)
+	}
+	return NewPDManager(pdClient).(*pdManager).getAffinityGroups(ctx, ids, true)
+}
+
+// GetExistingGroupsByPrefix is GetGroupsByPrefix, except that it returns an
+// error rather than an empty result if PD does not support the affinity group API.
+func GetExistingGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
+	if pdClient == nil {
+		return GetGroupsByPrefix(ctx, prefix)
+	}
+	return NewPDManager(pdClient).(*pdManager).getAffinityGroupsByPrefix(ctx, prefix, true)
 }
 
 // GetGroupsByPrefix gets the affinity groups in PD whose IDs start with prefix.

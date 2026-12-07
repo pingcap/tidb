@@ -136,6 +136,12 @@ func (m *pdManager) DeleteAffinityGroups(ctx context.Context, ids []string) erro
 
 // GetAffinityGroups gets affinity groups from PD.
 func (m *pdManager) GetAffinityGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGroupState, error) {
+	return m.getAffinityGroups(ctx, ids, false)
+}
+
+// getAffinityGroups is GetAffinityGroups. If strict, it returns
+// ErrAPINotSupported instead of an empty result when PD has no such API.
+func (m *pdManager) getAffinityGroups(ctx context.Context, ids []string, strict bool) (map[string]*pdhttp.AffinityGroupState, error) {
 	if len(ids) == 0 {
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
@@ -171,6 +177,9 @@ func (m *pdManager) GetAffinityGroups(ctx context.Context, ids []string) (map[st
 		batch := uniqueIDs[start:end]
 		groups, err := m.Client.GetAffinityGroups(ctx, batch)
 		if isPDHTTPStatusError(err, http.StatusNotFound) {
+			if strict {
+				return nil, errors.Annotate(ErrAPINotSupported, err.Error())
+			}
 			// A PD without the affinity endpoint has no more states to return.
 			return result, nil
 		}
@@ -189,8 +198,17 @@ func (m *pdManager) GetAffinityGroups(ctx context.Context, ids []string) (map[st
 
 // GetAffinityGroupsByPrefix gets the affinity groups whose IDs start with prefix from PD.
 func (m *pdManager) GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
+	return m.getAffinityGroupsByPrefix(ctx, prefix, false)
+}
+
+// getAffinityGroupsByPrefix is GetAffinityGroupsByPrefix. If strict, it returns
+// ErrAPINotSupported instead of an empty result when PD has no such API.
+func (m *pdManager) getAffinityGroupsByPrefix(ctx context.Context, prefix string, strict bool) (map[string]*pdhttp.AffinityGroupState, error) {
 	groups, err := m.Client.GetAffinityGroupsByPrefix(ctx, prefix)
 	if isUnsupportedError(err) {
+		if strict {
+			return nil, errors.Annotate(ErrAPINotSupported, err.Error())
+		}
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
 	return groups, err
