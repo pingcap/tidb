@@ -382,7 +382,7 @@ The feature is controlled by:
 SET SESSION tidb_enable_adaptive_limit_scan = ON;
 ```
 
-The variable has GLOBAL and SESSION scope and uses Boolean values. Freshly bootstrapped clusters persist ON. Clusters upgraded from a bootstrap version before this feature persist OFF when the variable is absent, while an existing explicit value is preserved. It can be disabled to restore the existing executor behavior for subsequent statements. It does not affect plan selection and does not introduce persistent profile state.
+The variable has GLOBAL and SESSION scope and uses Boolean values. Freshly bootstrapped clusters persist ON. On a cluster upgraded from a bootstrap version before this feature, an absent variable is OFF, and an existing explicit value is preserved. The v8.5.8 hotfix build stays at bootstrap version 232, so an absent variable resolves to OFF through the system-variable default and no row is written. The release-8.5 upgrade to bootstrap version 233 writes OFF when the row is absent. It can be disabled to restore the existing executor behavior for subsequent statements. It does not affect plan selection and does not introduce persistent profile state.
 
 Existing batch and concurrency variables are unchanged and remain upper bounds. In particular, enabling this feature does not override or reduce the existing DistSQL request concurrency.
 
@@ -458,7 +458,7 @@ Additional limitations are:
 
 **Planner and plan cache:** The controller is attached while executors are built. It does not select a plan or change plan-cache keys. Cached plans are eligible or ineligible at execution time according to the same executor properties and session switch.
 
-**Mixed versions:** The design changes only TiDB-side execution and does not require a TiKV, PD, TiFlash, or protocol change. An upgraded cluster materializes the GLOBAL switch as OFF before the adaptive path can run, so a rolling upgrade preserves the existing executor behavior unless an operator explicitly enables the feature.
+**Mixed versions:** The design changes only TiDB-side execution and does not require a TiKV, PD, TiFlash, or protocol change. On an upgraded cluster the GLOBAL switch is OFF before the adaptive path can run, either through the system-variable default or through the row written by the version 233 upgrade, so a rolling upgrade preserves the existing executor behavior unless an operator explicitly enables the feature.
 
 **Partitioned tables and unsupported readers:** Unsupported paths skip the feature and preserve current behavior.
 
@@ -517,7 +517,7 @@ The complete SQL scenario matrix should include:
 
 Tests verify:
 
-- the switch is GLOBAL/SESSION and Boolean, fresh clusters bootstrap with ON, upgraded clusters materialize OFF when the variable is absent, and existing values are preserved;
+- the switch is GLOBAL/SESSION and Boolean, fresh clusters bootstrap with ON, an absent variable on an upgraded cluster resolves to OFF, and existing values are preserved;
 - OFF uses the existing executor behavior and omits adaptive runtime stats;
 - unsupported plans remain unchanged;
 - user batch and concurrency settings remain hard upper bounds;
@@ -609,7 +609,7 @@ Risks include:
 
 Long unmatched intervals can still trade lower RU for higher latency. In the three-store double-read comparison in [PR #72863](https://github.com/pingcap/tidb/pull/72863), the updated controller reduced latency relative to the previous ON behavior for an unmatched prefix, an unmatched interval mid-scan, and repeated sparse matches. Compared with OFF, p50 remained 31–42% higher and median RU was 17–19% lower in those three workloads.
 
-Fresh clusters start with the feature ON. During upgrade from a version before this feature, TiDB sets the variable to OFF if no value exists and preserves any existing value. Operators can turn it OFF globally for new sessions or in the current session for subsequent statements.
+Fresh clusters start with the feature ON. After an upgrade from a version before this feature, the variable is OFF if no value exists, and any existing value is preserved. Operators can turn it OFF globally for new sessions or in the current session for subsequent statements.
 
 ## Investigation and Alternatives
 
