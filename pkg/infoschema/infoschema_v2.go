@@ -223,16 +223,33 @@ func (isd *Data) addDB(schemaVersion int64, dbInfo *model.DBInfo) {
 	btreeSet(&isd.schemaMap, schemaItem{schemaVersion: schemaVersion, dbInfo: dbInfo})
 }
 
+func hasTableInfoResident(bt *btree.BTreeG[tableInfoItem], dbName ast.CIStr, tableID, schemaVersion int64) bool {
+	found := false
+	bt.DescendLessOrEqual(tableInfoItem{
+		dbName:        dbName,
+		tableID:       tableID,
+		schemaVersion: schemaVersion,
+	}, func(item tableInfoItem) bool {
+		if item.dbName.L == dbName.L && item.tableID == tableID {
+			found = !item.tomb
+		}
+		return false
+	})
+	return found
+}
+
 func (isd *Data) remove(item tableItem) {
 	item.tomb = true
 	btreeSet(&isd.byID, &item)
 	btreeSet(&isd.byName, &item)
-	btreeSet(&isd.tableInfoResident, tableInfoItem{
-		dbName:        item.dbName,
-		tableID:       item.tableID,
-		schemaVersion: item.schemaVersion,
-		tableInfo:     nil,
-		tomb:          true})
+	if hasTableInfoResident(isd.tableInfoResident.Load(), item.dbName, item.tableID, item.schemaVersion) {
+		btreeSet(&isd.tableInfoResident, tableInfoItem{
+			dbName:        item.dbName,
+			tableID:       item.tableID,
+			schemaVersion: item.schemaVersion,
+			tableInfo:     nil,
+			tomb:          true})
+	}
 	isd.tableCache.Remove(tableCacheKey{item.tableID, item.schemaVersion})
 }
 
@@ -372,37 +389,111 @@ func (isd *Data) deleteReferredForeignKeys(schema ast.CIStr, tbInfo *model.Table
 	}
 }
 
-// gcCollectTableItem returns up to maxItems old tableItem versions for GC.
-func gcCollectTableItem(bt *btree.BTreeG[*tableItem], cutVer int64, maxItems int) []*tableItem {
-	var dels []*tableItem
-	var prev *tableItem
-	// Example:
-	// gcOldVersion to v4
-	//	db3 tbl1 v5
-	//	db3 tbl1 v4
-	//	db3 tbl1 v3    <- delete, because v3 < v4
-	//	db2 tbl2 v1    <- keep, need to keep the latest version if all versions are less than v4
-	//	db2 tbl2 v0    <- delete, because v0 < v4
-	//	db1 tbl3 v4
-	//	...
-	// So the rule can be simplify to "remove all items whose (version < cutVer && previous item is same table && previous
-	// item is also < cutVer)". This keeps the pivot record (latest version < cutVer) for every table name, which is still
-	// needed to serve requests whose schemaVersion is in [cutVer, next_change_of_the_table).
-	bt.Descend(func(item *tableItem) bool {
-		if item.schemaVersion < cutVer &&
-			prev != nil &&
-			prev.dbName.L == item.dbName.L &&
-			prev.tableName.L == item.tableName.L &&
-			prev.schemaVersion < cutVer {
-			dels = append(dels, item)
+// gcCollectOldItems collects up to maxItems entries older than cutVer from a versioned B-tree.
+// For each group it keeps the pivot (latest version < cutVer) so readers at [cutVer, nextChange)
+// still see the right state; if that pivot is a tombstone with no remaining older entries in the
+// group, the tombstone is also collected.
+func gcCollectOldItems[T any](
+	bt *btree.BTreeG[T],
+	cutVer int64,
+	maxItems int,
+	sameGroup func(prev, cur T) bool,
+	version func(T) int64,
+	isTomb func(T) bool,
+) []T {
+	var dels []T
+	var prev T
+	hasPrev := false
+	var tombPivot T
+	hasTombPivot := false
+	stoppedEarly := false
+	flushTombPivot := func() bool {
+		if hasTombPivot {
+			dels = append(dels, tombPivot)
+			hasTombPivot = false
 			if len(dels) >= maxItems {
+				stoppedEarly = true
 				return false
 			}
 		}
+		return true
+	}
+	bt.Descend(func(item T) bool {
+		inSameGroup := hasPrev && sameGroup(prev, item)
+		if !inSameGroup {
+			if !flushTombPivot() {
+				return false
+			}
+		}
+		if version(item) < cutVer {
+			if inSameGroup && version(prev) < cutVer {
+				dels = append(dels, item)
+				if len(dels) >= maxItems {
+					stoppedEarly = true
+					return false
+				}
+			} else if isTomb(item) {
+				tombPivot = item
+				hasTombPivot = true
+			}
+		}
 		prev = item
+		hasPrev = true
 		return true
 	})
+	if !stoppedEarly {
+		flushTombPivot()
+	}
 	return dels
+}
+
+// gcCollectTableItem returns up to maxItems old tableItem versions for GC.
+func gcCollectTableItem(bt *btree.BTreeG[*tableItem], cutVer int64, maxItems int) []*tableItem {
+	return gcCollectOldItems(
+		bt, cutVer, maxItems,
+		func(a, b *tableItem) bool { return a.dbName.L == b.dbName.L && a.tableName.L == b.tableName.L },
+		func(item *tableItem) int64 { return item.schemaVersion },
+		func(item *tableItem) bool { return item.tomb },
+	)
+}
+
+// gcCollectTableItemByID returns up to maxItems old tableItem versions in byID for GC.
+// TRUNCATE TABLE overwrites the old table's tombstone in byName at diff.Version with the new table,
+// so byID must be GC'd independently to reclaim orphaned tombstones for truncated table IDs.
+func gcCollectTableItemByID(bt *btree.BTreeG[*tableItem], cutVer int64, maxItems int) []*tableItem {
+	return gcCollectOldItems(
+		bt, cutVer, maxItems,
+		func(a, b *tableItem) bool { return a.tableID == b.tableID },
+		func(item *tableItem) int64 { return item.schemaVersion },
+		func(item *tableItem) bool { return item.tomb },
+	)
+}
+
+// gcCollectTableInfoResident returns up to maxItems old tableInfoItem versions for GC.
+func gcCollectTableInfoResident(bt *btree.BTreeG[tableInfoItem], cutVer int64, maxItems int) []tableInfoItem {
+	return gcCollectOldItems(
+		bt, cutVer, maxItems,
+		func(a, b tableInfoItem) bool { return a.dbName.L == b.dbName.L && a.tableID == b.tableID },
+		func(item tableInfoItem) int64 { return item.schemaVersion },
+		func(item tableInfoItem) bool { return item.tomb },
+	)
+}
+
+func (isd *Data) gcOldTableInfoResidentVersion(schemaVersion int64) int {
+	oldTree := isd.tableInfoResident.Load()
+	dels := gcCollectTableInfoResident(oldTree, schemaVersion, 1024)
+	if len(dels) == 0 {
+		return 0
+	}
+	newTree := oldTree.Clone()
+	for _, item := range dels {
+		newTree.Delete(item)
+	}
+	if !isd.tableInfoResident.CompareAndSwap(oldTree, newTree) {
+		logutil.BgLogger().Info("infoschema v2 GCOldVersion() tableInfoResident gc conflict")
+		return 0
+	}
+	return len(dels)
 }
 
 // gcCollectReferredForeignKeyItem returns up to maxItems old referredForeignKeyItem versions for GC.
@@ -443,34 +534,62 @@ func (isd *Data) gcOldFKVersion(schemaVersion int64) int {
 // GCOldVersion compacts btree nodes by removing items older than schema version.
 // exported for testing
 func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
-	if isd.byName.Load().Len() == 0 {
+	byNameOld := isd.byName.Load()
+	byIDOld := isd.byID.Load()
+	if byNameOld.Len() == 0 && byIDOld.Len() == 0 {
 		return 0, 0
 	}
 
 	// collect and remove old tableItems
-	dels := gcCollectTableItem(isd.byName.Load(), schemaVersion, 1024)
-	byNameOld := isd.byName.Load()
-	byNameNew := byNameOld.Clone()
-	byIDOld := isd.byID.Load()
-	byIDNew := byIDOld.Clone()
-	for _, ti := range dels {
-		byNameNew.Delete(ti)
-		byIDNew.Delete(ti)
+	delsByName := gcCollectTableItem(byNameOld, schemaVersion, 1024)
+	delsByID := gcCollectTableItemByID(byIDOld, schemaVersion, 1024)
+	deleted := 0
+	if len(delsByName) > 0 || len(delsByID) > 0 {
+		byNameNew := byNameOld.Clone()
+		byIDNew := byIDOld.Clone()
+		for _, ti := range delsByName {
+			if _, ok := byNameNew.Delete(ti); ok {
+				deleted++
+			}
+			byIDNew.Delete(ti)
+		}
+		// Never delete delsByID from byNameNew: orphaned byID tombstones from TRUNCATE TABLE
+		// share (dbName, tableName, schemaVersion) with the replacement table in byNameNew.
+		for _, ti := range delsByID {
+			if _, ok := byIDNew.Delete(ti); ok {
+				deleted++
+			}
+		}
+		succ1 := isd.byID.CompareAndSwap(byIDOld, byIDNew)
+		var succ2 bool
+		if succ1 {
+			succ2 = isd.byName.CompareAndSwap(byNameOld, byNameNew)
+		}
+		if succ1 && succ2 {
+			for _, ti := range delsByName {
+				if !ti.tomb {
+					isd.tableCache.Remove(tableCacheKey{ti.tableID, ti.schemaVersion})
+				}
+			}
+			for _, ti := range delsByID {
+				if !ti.tomb {
+					isd.tableCache.Remove(tableCacheKey{ti.tableID, ti.schemaVersion})
+				}
+			}
+		} else {
+			logutil.BgLogger().Info("infoschema v2 GCOldVersion() writes conflict",
+				zap.Bool("byID", succ1), zap.Bool("byName", succ2))
+			deleted = 0
+		}
 	}
-	succ1 := isd.byID.CompareAndSwap(byIDOld, byIDNew)
-	var succ2 bool
-	if succ1 {
-		succ2 = isd.byName.CompareAndSwap(byNameOld, byNameNew)
-	}
-	if !succ1 || !succ2 {
-		logutil.BgLogger().Info("infoschema v2 GCOldVersion() writes conflict",
-			zap.Bool("byID", succ1), zap.Bool("byName", succ2))
-	}
+
+	// collect and remove old tableInfoResident entries
+	deleted += isd.gcOldTableInfoResidentVersion(schemaVersion)
 
 	// collect and remove old referredForeignKeyItems
 	_ = isd.gcOldFKVersion(schemaVersion)
 
-	return len(dels), int64(isd.byName.Load().Len())
+	return deleted, int64(isd.byName.Load().Len())
 }
 
 // resetBeforeFullLoad is called before a full recreate operation within builder.InitWithDBInfos().

@@ -19,6 +19,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/google/btree"
 	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/infoschema/internal"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -1105,4 +1106,162 @@ func TestSpecialAttributeCrossDatabaseRename(t *testing.T) {
 			require.Equal(t, []*model.TableInfo{info}, after[0].TableInfos)
 		})
 	}
+}
+
+func TestGCOldVersionTruncateAndResident(t *testing.T) {
+	r := internal.CreateAutoIDRequirement(t)
+	defer func() {
+		r.Store().Close()
+	}()
+
+	dbName := ast.NewCIStr("testdb")
+	tblName := ast.NewCIStr("t1")
+	data := NewData()
+	schemaCacheSize := vardef.SchemaCacheSize.Load()
+	builder := NewBuilder(r, schemaCacheSize, nil, data, schemaCacheSize > 0)
+	require.NoError(t, builder.InitWithDBInfos(nil, nil, nil, nil, 1))
+	baseByNameLen := data.byName.Load().Len()
+	baseByIDLen := data.byID.Load().Len()
+	is := builder.Build(math.MaxUint64)
+	v2, ok := is.(*infoschemaV2)
+	require.True(t, ok)
+
+	dbInfo := internal.MockDBInfo(t, r.Store(), dbName.O)
+	internal.AddDB(t, r.Store(), dbInfo)
+	txn, err := r.Store().Begin()
+	require.NoError(t, err)
+	_, err = builder.ApplyDiff(meta.NewMutator(txn), &model.SchemaDiff{
+		Type:     model.ActionCreateSchema,
+		Version:  1,
+		SchemaID: dbInfo.ID,
+	})
+	require.NoError(t, err)
+
+	// 1. Create a normal table (no special attributes) and truncate it multiple times.
+	curInfo := internal.MockTableInfo(t, r.Store(), tblName.O)
+	internal.AddTable(t, r.Store(), dbInfo.ID, curInfo)
+	txn, err = r.Store().Begin()
+	require.NoError(t, err)
+	_, err = builder.ApplyDiff(meta.NewMutator(txn), &model.SchemaDiff{
+		Type:     model.ActionCreateTable,
+		Version:  2,
+		SchemaID: dbInfo.ID,
+		TableID:  curInfo.ID,
+	})
+	require.NoError(t, err)
+
+	var truncatedIDs []int64
+	var truncatedVers []int64
+	ver := int64(2)
+	for i := 0; i < 5; i++ {
+		oldID := curInfo.ID
+		oldVer := ver
+		truncatedIDs = append(truncatedIDs, oldID)
+		truncatedVers = append(truncatedVers, oldVer)
+
+		ver++
+		newInfo := internal.MockTableInfo(t, r.Store(), tblName.O)
+		internal.AddTable(t, r.Store(), dbInfo.ID, newInfo)
+		txn, err = r.Store().Begin()
+		require.NoError(t, err)
+		m := meta.NewMutator(txn)
+		require.NoError(t, m.DropTableOrView(dbInfo.ID, oldID))
+		_, err = builder.ApplyDiff(m, &model.SchemaDiff{
+			Type:        model.ActionTruncateTable,
+			Version:     ver,
+			SchemaID:    dbInfo.ID,
+			TableID:     newInfo.ID,
+			OldSchemaID: dbInfo.ID,
+			OldTableID:  oldID,
+		})
+		require.NoError(t, err)
+		curInfo = newInfo
+	}
+
+	// Normal table without special attributes must not pollute tableInfoResident with tombstones.
+	require.Equal(t, 0, data.tableInfoResident.Load().Len())
+
+	// GC with cutVer after all truncates: byName, byID, and tableCache should only retain the latest table.
+	cutVer := ver + 1
+	deleted, total := data.GCOldVersion(cutVer)
+	require.Greater(t, deleted, 0)
+	require.Equal(t, int64(baseByNameLen+1), total)
+	require.Equal(t, baseByNameLen+1, data.byName.Load().Len())
+	require.Equal(t, baseByIDLen+1, data.byID.Load().Len())
+	for i, oldID := range truncatedIDs {
+		_, found := data.tableCache.Get(tableCacheKey{tableID: oldID, schemaVersion: truncatedVers[i]})
+		require.False(t, found)
+	}
+	_, found := data.tableCache.Get(tableCacheKey{tableID: curInfo.ID, schemaVersion: ver})
+	require.True(t, found)
+	v2.base().schemaMetaVersion = cutVer
+	gotTbl, err := v2.TableByName(context.Background(), dbName, tblName)
+	require.NoError(t, err)
+	require.Equal(t, curInfo.ID, gotTbl.Meta().ID)
+
+	// 2. Table with special attributes: tombstones are written on truncate/drop and reclaimed by GCOldVersion.
+	specialName := ast.NewCIStr("t_special")
+	spInfo := internal.MockTableInfo(t, r.Store(), specialName.O)
+	spInfo.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
+	internal.AddTable(t, r.Store(), dbInfo.ID, spInfo)
+	ver = cutVer + 1
+	txn, err = r.Store().Begin()
+	require.NoError(t, err)
+	_, err = builder.ApplyDiff(meta.NewMutator(txn), &model.SchemaDiff{
+		Type:     model.ActionCreateTable,
+		Version:  ver,
+		SchemaID: dbInfo.ID,
+		TableID:  spInfo.ID,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, data.tableInfoResident.Load().Len())
+
+	// Truncate the special-attribute table twice.
+	for i := 0; i < 2; i++ {
+		oldID := spInfo.ID
+		ver++
+		newSpInfo := internal.MockTableInfo(t, r.Store(), specialName.O)
+		newSpInfo.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
+		internal.AddTable(t, r.Store(), dbInfo.ID, newSpInfo)
+		txn, err = r.Store().Begin()
+		require.NoError(t, err)
+		m := meta.NewMutator(txn)
+		require.NoError(t, m.DropTableOrView(dbInfo.ID, oldID))
+		_, err = builder.ApplyDiff(m, &model.SchemaDiff{
+			Type:        model.ActionTruncateTable,
+			Version:     ver,
+			SchemaID:    dbInfo.ID,
+			TableID:     newSpInfo.ID,
+			OldSchemaID: dbInfo.ID,
+			OldTableID:  oldID,
+		})
+		require.NoError(t, err)
+		spInfo = newSpInfo
+	}
+	// Before GC: 2 old (add + tomb) + 1 current (add) = 5 entries in tableInfoResident.
+	require.Equal(t, 5, data.tableInfoResident.Load().Len())
+
+	// GC with cutVer after all truncates reclaims all old entries and tombstones, keeping only the current table.
+	cutVer = ver + 1
+	data.GCOldVersion(cutVer)
+	require.Equal(t, 1, data.tableInfoResident.Load().Len())
+	v2.base().schemaMetaVersion = cutVer
+	res := v2.ListTablesWithSpecialAttribute(infoschemacontext.AffinityAttribute)
+	require.Len(t, res, 1)
+	require.Len(t, res[0].TableInfos, 1)
+	require.Equal(t, spInfo.ID, res[0].TableInfos[0].ID)
+
+	// 3. Respect maxItems boundary: do not drop a tombstone pivot while an older version remains.
+	bt := btree.NewG[tableInfoItem](btreeDegree, compareTableInfoItem)
+	bt.ReplaceOrInsert(tableInfoItem{dbName: dbName, tableID: 999, schemaVersion: 1, tableInfo: spInfo, tomb: false})
+	bt.ReplaceOrInsert(tableInfoItem{dbName: dbName, tableID: 999, schemaVersion: 2, tomb: true})
+	dels := gcCollectTableInfoResident(bt, 10, 1)
+	require.Len(t, dels, 1)
+	require.Equal(t, int64(1), dels[0].schemaVersion)
+	require.False(t, dels[0].tomb)
+	bt.Delete(dels[0])
+	dels = gcCollectTableInfoResident(bt, 10, 1)
+	require.Len(t, dels, 1)
+	require.Equal(t, int64(2), dels[0].schemaVersion)
+	require.True(t, dels[0].tomb)
 }
