@@ -51,15 +51,33 @@ func (c *likeFunctionClass) getFunction(ctx BuildContext, args []Expression) (bu
 
 type builtinLikeSig struct {
 	baseBuiltinFunc
+	nonPrefixLikeLiteral bool
 	// pattern is not serialized with builtinLikeSig, treat them as a cache to accelerate
 	// the evaluation of builtinLikeSig.
 	patternCache builtinFuncCache[collate.WildcardPattern]
 }
 
 func (b *builtinLikeSig) Clone() builtinFunc {
-	newSig := &builtinLikeSig{}
+	newSig := &builtinLikeSig{nonPrefixLikeLiteral: b.nonPrefixLikeLiteral}
 	newSig.cloneFrom(&b.baseBuiltinFunc)
 	return newSig
+}
+
+// MarkNonPrefixLikeLiteral records a positive LIKE whose pattern operand was
+// a string literal in the original AST. Call while constructing the expression.
+func (sf *ScalarFunction) MarkNonPrefixLikeLiteral(ctx EvalContext, pattern string, escape byte) {
+	b, ok := sf.Function.(*builtinLikeSig)
+	if ok && len(pattern) > 0 && pattern[0] == '%' && escape != '%' &&
+		!types.IsBinaryStr(b.args[0].GetType(ctx)) && !types.IsBinaryStr(b.args[1].GetType(ctx)) {
+		b.nonPrefixLikeLiteral = collate.PatternHasLiteral(b.collator(), pattern, escape)
+	}
+}
+
+// IsNonPrefixLikeLiteral reports whether this LIKE has a leading wildcard
+// and a literal character in an AST string literal pattern.
+func (sf *ScalarFunction) IsNonPrefixLikeLiteral() bool {
+	b, ok := sf.Function.(*builtinLikeSig)
+	return ok && b.nonPrefixLikeLiteral
 }
 
 // evalInt evals a builtinLikeSig.

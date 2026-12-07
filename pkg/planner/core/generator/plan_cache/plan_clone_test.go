@@ -20,7 +20,7 @@ import (
 	"testing"
 )
 
-func TestPlanClone(t *testing.T) {
+func TestGenPlanCloneForPlanCacheCode(t *testing.T) {
 	updatedCode, err := GenPlanCloneForPlanCacheCode()
 	if err != nil {
 		t.Errorf("Generate CloneForPlanCache code error: %v", err)

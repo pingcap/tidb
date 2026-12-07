@@ -2228,10 +2228,43 @@ func (er *expressionRewriter) patternLikeOrIlikeToExpression(v *ast.PatternLikeO
 		types.DefaultTypeForValue(int(v.Escape), fieldType, char, col)
 		function = er.notToExpression(v.Not, funcName, &v.Type,
 			er.ctxStack[l-2], er.ctxStack[l-1], &expression.Constant{Value: types.NewIntDatum(int64(v.Escape)), RetType: fieldType})
+		if v.IsLike && !v.Not && er.inPositiveLikeConjunct() {
+			var pattern ast.ExprNode = v.Pattern
+			for parens, ok := pattern.(*ast.ParenthesesExpr); ok; parens, ok = pattern.(*ast.ParenthesesExpr) {
+				pattern = parens.Expr
+			}
+			// A parameter marker also implements ValueExpr. Check its AST origin
+			// before a non-cached execution can turn it into a plain Constant.
+			literal, isLiteral := pattern.(ast.ValueExpr)
+			_, isParam := pattern.(ast.ParamMarkerExpr)
+			if sf, ok := function.(*expression.ScalarFunction); ok && isLiteral && !isParam {
+				value, ok := literal.GetValue().(string)
+				if ok && !types.IsBinaryStr(literal.GetType()) {
+					sf.MarkNonPrefixLikeLiteral(er.sctx.GetEvalCtx(), value, v.Escape)
+				}
+			}
+		}
 	}
 
 	er.ctxStackPop(2)
 	er.ctxStackAppend(function, types.EmptyName)
+}
+
+// inPositiveLikeConjunct keeps LIKEs originating below OR or NOT out of
+// the risk classifier even if predicate rewrites later expose them.
+func (er *expressionRewriter) inPositiveLikeConjunct() bool {
+	for i := len(er.astNodeStack) - 2; i >= 0; i-- {
+		switch n := er.astNodeStack[i].(type) {
+		case *ast.ParenthesesExpr:
+		case *ast.BinaryOperationExpr:
+			if n.Op != opcode.LogicAnd {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // inDirectMatchBooleanContext reports whether MATCH ... AGAINST is directly

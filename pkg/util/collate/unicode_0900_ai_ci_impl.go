@@ -54,7 +54,7 @@ func convertRuneUnicodeCI0900(r rune) (first, second uint64) {
 
 type unicode0900AICIPattern struct {
 	patChars []rune
-	patTypes []byte
+	patternTokens
 }
 
 // Compile implements WildcardPattern interface.

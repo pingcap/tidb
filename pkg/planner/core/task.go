@@ -660,7 +660,7 @@ func (p *PhysicalLimit) Attach2Task(tasks ...base.Task) base.Task {
 				// Strictly speaking, for the row count of stats, we should multiply newCount with "regionNum",
 				// but "regionNum" is unknown since the copTask can be a double read, so we ignore it now.
 				stats := util.DeriveLimitStats(childProfile, float64(newCount))
-				pushedDownLimit := PhysicalLimit{PartitionBy: newPartitionBy, Count: newCount}.Init(p.SCtx(), stats, p.QueryBlockOffset())
+				pushedDownLimit := PhysicalLimit{PartitionBy: newPartitionBy, Count: newCount, copLimitConsumerID: p.ID()}.Init(p.SCtx(), stats, p.QueryBlockOffset())
 				cop = attachPlan2Task(pushedDownLimit, cop).(*CopTask)
 				// Don't use clone() so that Limit and its children share the same schema. Otherwise the virtual generated column may not be resolved right.
 				pushedDownLimit.SetSchema(pushedDownLimit.Children()[0].Schema())
@@ -778,8 +778,9 @@ func (p *PhysicalLimit) sinkIntoIndexLookUp(t base.Task) bool {
 	}
 
 	reader.PushedLimit = &PushedDownLimit{
-		Offset: p.Offset,
-		Count:  p.Count,
+		consumerID: p.ID(),
+		Offset:     p.Offset,
+		Count:      p.Count,
 	}
 	if originStats := ts.StatsInfo(); originStats.RowCount >= p.StatsInfo().RowCount {
 		// Only reset the table scan stats when its row estimation is larger than the limit count.

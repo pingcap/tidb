@@ -452,8 +452,9 @@ func (p *PhysicalIndexReader) LoadTableStats(ctx sessionctx.Context) {
 
 // PushedDownLimit is the limit operator pushed down into PhysicalIndexLookUpReader.
 type PushedDownLimit struct {
-	Offset uint64
-	Count  uint64
+	consumerID int
+	Offset     uint64
+	Count      uint64
 }
 
 // Clone clones this pushed-down list.
@@ -466,7 +467,7 @@ func (p *PushedDownLimit) Clone() *PushedDownLimit {
 	return cloned
 }
 
-const pushedDownLimitSize = size.SizeOfUint64 * 2
+const pushedDownLimitSize = size.SizeOfUint64*2 + size.SizeOfInt
 
 // MemoryUsage return the memory usage of PushedDownLimit
 func (p *PushedDownLimit) MemoryUsage() (sum int64) {
@@ -786,6 +787,11 @@ func (p *PhysicalIndexMergeReader) LoadTableStats(ctx sessionctx.Context) {
 type PhysicalIndexScan struct {
 	physicalSchemaProducer
 
+	// Compile-time access path estimates, before LIMIT costing or cache rebuilds.
+	accessRangeCount          float64
+	hasAccessRangeCount       bool
+	limitAdjustedForRiskTrace bool
+
 	// AccessCondition is used to calculate range.
 	AccessCondition []expression.Expression
 
@@ -843,6 +849,16 @@ type PhysicalIndexScan struct {
 	GroupByColIdxs []int             `plan-cache-clone:"shallow"`
 
 	NotAlwaysValid bool
+}
+
+// AccessRangeCountForRisk returns the compile-time estimate before LIMIT costing.
+func (p *PhysicalIndexScan) AccessRangeCountForRisk() (float64, bool) {
+	return p.accessRangeCount, p.hasAccessRangeCount
+}
+
+// LimitAdjustedForRiskTrace reports whether LIMIT costing ran for this scan.
+func (p *PhysicalIndexScan) LimitAdjustedForRiskTrace() bool {
+	return p.limitAdjustedForRiskTrace
 }
 
 // Clone implements op.PhysicalPlan interface.
@@ -2085,6 +2101,9 @@ func (pl *PhysicalLock) MemoryUsage() (sum int64) {
 // PhysicalLimit is the physical operator of Limit.
 type PhysicalLimit struct {
 	physicalSchemaProducer
+
+	// copLimitConsumerID identifies the coprocessor cap added for a parent LIMIT.
+	copLimitConsumerID int
 
 	PartitionBy []property.SortItem
 	Offset      uint64

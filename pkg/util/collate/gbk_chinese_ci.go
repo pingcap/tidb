@@ -70,7 +70,7 @@ func (*gbkChineseCICollator) Clone() Collator {
 
 type gbkChineseCIPattern struct {
 	patChars []rune
-	patTypes []byte
+	patternTokens
 }
 
 // Compile implements WildcardPattern interface.

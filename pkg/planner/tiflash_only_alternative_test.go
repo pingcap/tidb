@@ -16,7 +16,9 @@ package planner_test
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,6 +28,8 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/pingcap/tidb/pkg/util/tracing"
 	"github.com/stretchr/testify/require"
 )
@@ -54,6 +58,9 @@ func TestTiFlashOnlyRoundIntegration(t *testing.T) {
 		decision := trace(joinSQL)
 		require.Equal(t, 1, strings.Count(decision, `"Alternative round":"tiflash-only"`))
 		require.Contains(t, decision, `"cbo_risk":false`)
+		apply := trace("select a, (select /*+ no_decorrelate() */ n.b from replica_t n where n.a=t.b order by n.b limit 1) from t")
+		require.Contains(t, apply, "Apply")
+		require.Equal(t, 1, strings.Count(apply, `"Alternative round":"tiflash-only"`))
 	}
 	tk.MustExec("set tidb_opt_enable_risk_based_plan_selection=off")
 	require.Contains(t, profile, `"Physical plan risk":{"risk":false,"signals":[]}`)
@@ -219,4 +226,195 @@ func TestMPPVirtualIntegerFilter(t *testing.T) {
 	require.NotRegexp(t, `Selection[^]]*mpp\[tiflash\][^]]*abs\(`, narrow)
 	projected := fmt.Sprint(tk.MustQuery("explain format='brief' select b from t where b = 2").Rows())
 	require.NotRegexp(t, `Selection[^]]*mpp\[tiflash\][^]]*abs\(`, projected)
+}
+
+func TestOrderedScanRiskIntegration(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(2))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table q03 (id int primary key, tenant int not null, label varchar(24),
+		payload varchar(24), key page_idx (tenant, label, id)) collate utf8mb4_bin`)
+	tk.MustExec(`insert into q03
+		with digits as (select 0 n union all select 1 union all select 2 union all select 3
+			union all select 4 union all select 5 union all select 6 union all select 7
+			union all select 8 union all select 9)
+		select a.n+10*b.n+100*c.n+1000*d.n+10000*e.n, 1, 'common', 'common'
+		from digits a, digits b, digits c, digits d, digits e where e.n < 7`)
+	tk.MustExec("analyze table q03")
+	tk.MustExec("set tidb_enable_non_prepared_plan_cache=off, tidb_allow_mpp=on, tidb_enforce_mpp=off")
+	tk.MustExec("set tidb_isolation_read_engines='tikv,tiflash,tidb', tidb_opt_enable_alternative_logical_plans=on")
+	tk.MustExec("set tidb_opt_enable_risk_based_plan_selection=on, tidb_opt_table_tiflash_scan_cost_factor=100")
+	// Use label order so the clustered primary key cannot satisfy ORDER BY.
+	const query = "select label, id from q03 where tenant=1 and label like '%rare%' order by label, id limit 3 offset 2"
+	trace := func(sql string) string {
+		t.Helper()
+		return tk.MustQuery("trace plan target='debug' " + sql).Rows()[0][0].(string)
+	}
+	const round = `"Alternative round":"tiflash-only"`
+	const signal = `"kind":"ordered_index_limit_like"`
+	noReplica := trace(query)
+	require.Contains(t, noReplica, signal)
+	require.NotContains(t, noReplica, round)
+	testkit.SetTiFlashReplica(t, dom, "test", "q03")
+	requireTrace := func(sql, reader, side string) {
+		t.Helper()
+		result := trace(sql)
+		require.Contains(t, result, signal, result)
+		require.Equal(t, 1, strings.Count(result, round), result)
+		for _, expected := range []string{
+			`"reader_type":"` + reader + `"`, `"filter_side":"` + side + `"`,
+			`"limit_offset":2`, `"limit_count":3`, `"limit_demand":5`,
+			`"ordered_scan_matched":true`, `"search_requested":true`, `"mpp_found":true`,
+			`"ordinary_cbo_switched":false`, `"reason":"ordered_scan_trace_only"`,
+		} {
+			require.Contains(t, result, expected)
+		}
+		require.Regexp(t, `"tikv_pressure_cost":[0-9]`, result)
+		tk.MustQuery(sql).Check(testkit.Rows())
+	}
+	requireTrace(query, "IndexReader", "index_side")
+	requireTrace(strings.Replace(query, "select label, id", "select label, id, payload", 1), "IndexLookUp", "index_side")
+	requireTrace(strings.Replace(query, "label like", "payload like", 1), "IndexLookUp", "table_side")
+	tk.MustExec("insert into mysql.expr_pushdown_blacklist values ('like','tikv','')")
+	tk.MustExec("admin reload expr_pushdown_blacklist")
+	t.Cleanup(func() {
+		tk.MustExec("delete from mysql.expr_pushdown_blacklist where name='like'")
+		tk.MustExec("admin reload expr_pushdown_blacklist")
+	})
+	requireTrace(query, "IndexReader", "root_side")
+	requireTrace(strings.Replace(query, "label like", "payload like", 1), "IndexLookUp", "root_side")
+	tk.MustExec("delete from mysql.expr_pushdown_blacklist where name='like'")
+	tk.MustExec("admin reload expr_pushdown_blacklist")
+	clamped := trace(strings.Replace(query, "limit 3 offset 2", "limit 18446744073709551615 offset 2", 1))
+	require.Contains(t, clamped, `"limit_count":18446744073709551613`)
+	require.Contains(t, clamped, `"limit_demand":18446744073709551615`)
+	tk.MustQuery("select @@tidb_isolation_read_engines").Check(testkit.Rows("tikv,tiflash,tidb"))
+
+	for _, pred := range []string{
+		"label like 'com%'", "label like ''", "label like '%'", "label like '%%'", "label like '%_%'",
+		"label like '\\\\%rare'", "label like '%rare' escape '%'", "label like null",
+		"label like _binary'%rare%'", "binary label like '%rare%'", "label not like '%rare%'",
+		"(label like '%rare%' or id=4)", "label ilike '%rare%'", "label like concat('%','rare','%')",
+	} {
+		t.Run(pred, func(t *testing.T) {
+			result := trace(strings.Replace(query, "label like '%rare%'", pred, 1))
+			require.NotContains(t, result, signal)
+			require.NotContains(t, result, round)
+		})
+	}
+	for _, pred := range []string{"label like '%_rare%'", "label like '%__rare'", "lower(label) like ('%rare%')"} {
+		t.Run(pred, func(t *testing.T) {
+			result := trace(strings.Replace(query, "label like '%rare%'", pred, 1))
+			require.Contains(t, result, signal)
+		})
+	}
+	require.NotContains(t, trace(query+" for update"), round)
+	require.NotContains(t, trace(strings.Replace(query, "from q03", "from q03 use index(page_idx)", 1)), round)
+	binding := strings.Replace(query, "select ", "select /*+ set_var(tidb_allow_mpp=ON) */ ", 1)
+	tk.MustExec("create session binding for " + query + " using " + binding)
+	require.NotContains(t, trace(query), round)
+	tk.MustExec("drop session binding for " + query)
+	for _, setting := range []string{"tidb_opt_enable_risk_based_plan_selection", "tidb_opt_enable_alternative_logical_plans"} {
+		tk.MustExec("set " + setting + "=off")
+		require.NotContains(t, trace(query), round)
+		tk.MustExec("set " + setting + "=on")
+	}
+	tk.MustExec("set tidb_cost_model_version=1")
+	result := trace(query)
+	require.Contains(t, result, signal)
+	require.Contains(t, result, `"tikv_pressure_cost":null`)
+	tk.MustExec("set tidb_cost_model_version=2")
+	for _, tc := range []struct{ mode, reason string }{
+		{"fail", "tiflash_search_failed"},
+		{"cheaper", "ordinary_cbo_switched"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/planner/afterOrderedScanTiFlashRound", func(cost *float64, err *error) {
+				if tc.mode == "fail" {
+					*err = errors.New("mock TiFlash-only round failure")
+				} else {
+					*cost = 1
+				}
+			})
+			result := trace(query)
+			require.Equal(t, 1, strings.Count(result, round))
+			require.Contains(t, result, signal)
+			require.Contains(t, result, `"reason":"`+tc.reason+`"`)
+			require.Contains(t, result, fmt.Sprintf(`"ordinary_cbo_switched":%t`, tc.mode == "cheaper"))
+			tk.MustQuery("select @@tidb_isolation_read_engines").Check(testkit.Rows("tikv,tiflash,tidb"))
+		})
+	}
+
+	t.Run("cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/planner/afterOrderedScanTiFlashRound", func(*float64, *error) {
+			cancel()
+		})
+		_, err := tk.ExecWithContext(ctx, query)
+		require.ErrorIs(t, err, context.Canceled)
+		tk.MustQuery("select @@tidb_isolation_read_engines").Check(testkit.Rows("tikv,tiflash,tidb"))
+	})
+	t.Run("kill", func(t *testing.T) {
+		killer := &tk.Session().GetSessionVars().SQLKiller
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/planner/afterOrderedScanTiFlashRound", func(*float64, *error) {
+			killer.SendKillSignal(sqlkiller.QueryInterrupted)
+		})
+		_, err := tk.Exec(query)
+		killer.Reset()
+		require.ErrorContains(t, err, "Query execution was interrupted")
+		tk.MustQuery("select @@tidb_isolation_read_engines").Check(testkit.Rows("tikv,tiflash,tidb"))
+	})
+	tk.MustExec("set tidb_isolation_read_engines='tiflash,tidb'")
+	mpp := trace(query)
+	require.Contains(t, mpp, `"mpp_cost":`)
+	require.NotContains(t, mpp, signal)
+	require.NotContains(t, mpp, round)
+	tk.MustExec("set tidb_isolation_read_engines='tikv,tiflash,tidb'")
+	common := strings.Replace(query, "%rare%", "%common%", 1)
+	require.Contains(t, trace(common), `"reason":"ordered_scan_trace_only"`)
+	tk.MustQuery(common).Check(testkit.Rows("common 2", "common 3", "common 4"))
+
+	// Parameterized pattern values remain ineligible regardless of how the
+	// prepared plan was built. A different parameter can reuse the same plan.
+	tk.MustExec("prepare parameter_pattern from " + fmt.Sprintf("%q", strings.Replace(query, "'%rare%'", "?", 1)))
+	for _, cache := range []string{"on", "off"} {
+		tk.MustExec("set tidb_enable_prepared_plan_cache=" + cache)
+		tk.MustExec("set @p='%%'")
+		tk.MustQuery("execute parameter_pattern using @p").Check(testkit.Rows("common 2", "common 3", "common 4"))
+		tk.MustExec("set @p='%rare%'")
+		tk.MustQuery("execute parameter_pattern using @p").Check(testkit.Rows())
+		if cache == "on" {
+			tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+		}
+		tk.Session().GetSessionVars().InPlanReplayer = true
+		tk.MustQuery("execute parameter_pattern using @p").Check(testkit.Rows())
+		tk.Session().GetSessionVars().InPlanReplayer = false
+		debug, err := json.Marshal(tk.Session().GetSessionVars().StmtCtx.OptimizerDebugTrace)
+		require.NoError(t, err)
+		prepared := string(debug)
+		if cache == "off" {
+			require.Contains(t, prepared, `"Physical plan risk"`)
+		}
+		require.NotContains(t, prepared, signal)
+		require.NotContains(t, prepared, round)
+	}
+	tk.MustExec("set tidb_enable_prepared_plan_cache=on")
+	tk.MustExec("prepare literal_pattern from " + fmt.Sprintf("%q", strings.Replace(query, "tenant=1", "tenant=?", 1)))
+	tk.MustExec("set @tenant=1")
+	for _, risk := range []string{"off", "on"} {
+		tk.MustExec("set tidb_opt_enable_risk_based_plan_selection=" + risk)
+		tk.MustQuery("execute literal_pattern using @tenant").Check(testkit.Rows())
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+		tk.MustQuery("execute literal_pattern using @tenant").Check(testkit.Rows())
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+	}
+	tk.MustExec("set tidb_enable_prepared_plan_cache=off")
+	tk.Session().GetSessionVars().InPlanReplayer = true
+	tk.MustQuery("execute literal_pattern using @tenant").Check(testkit.Rows())
+	tk.Session().GetSessionVars().InPlanReplayer = false
+	debug, err := json.Marshal(tk.Session().GetSessionVars().StmtCtx.OptimizerDebugTrace)
+	require.NoError(t, err)
+	require.Contains(t, string(debug), signal)
+	require.Contains(t, string(debug), round)
 }

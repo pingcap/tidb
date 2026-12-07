@@ -36,6 +36,7 @@ type PlanRiskRows struct {
 // PlanRiskSignal records a matched structure and whether it triggers the
 // experimental risk policy. A match alone does not imply slow execution.
 type PlanRiskSignal struct {
+	*OrderedIndexLimitRisk
 	ProbeShape          string        `json:"probe_shape,omitempty"`
 	RemoteOperators     []string      `json:"remote_operators,omitempty"`
 	InnerReadRows       PlanRiskRows  `json:"inner_read_rows"`
@@ -184,6 +185,10 @@ func AssessPhysicalPlanRisk(plan base.PhysicalPlan) PhysicalPlanRisk {
 		signal.Risk, signal.Reason = riskSignalDecision(*signal)
 		profile.Risk = profile.Risk || signal.Risk
 	}
+	if signal := AssessOrderedIndexLimitRisk(plan); signal != nil {
+		profile.Signals = append(profile.Signals, *signal)
+		profile.Risk = profile.Risk || signal.Risk
+	}
 	return profile
 }
 
@@ -195,6 +200,21 @@ const (
 )
 
 func riskSignalDecision(s PlanRiskSignal) (bool, string) {
+	switch s.Kind {
+	case RiskOrderedIndexLimitLike:
+		if s.OrderedIndexLimitRisk == nil || s.statsUnusable || s.FullRangeRows == nil || s.ReducedScanRows == nil ||
+			!s.LimitAdjusted || *s.ReducedScanRows <= 0 {
+			return false, "pseudo_or_unusable_stats"
+		}
+		if s.ThresholdMatched {
+			return true, "ordered_scan_limit_reduction"
+		}
+		return false, "ordered_scan_below_threshold"
+	case "cross_engine_index_probe", "serial_correlated_apply_probe":
+	default:
+		return false, "unsupported_pattern"
+	}
+
 	calls := s.EffectiveOuterCalls
 	if calls == nil {
 		calls = s.OuterRows.AllProbes

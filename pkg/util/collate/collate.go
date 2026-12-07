@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"go.uber.org/zap"
 )
 
@@ -75,6 +76,23 @@ type WildcardPattern interface {
 	Compile(patternStr string, escape byte)
 	// DoMatch tries to match the str with compiled pattern, `Compile()` must be called before calling it.
 	DoMatch(str string) bool
+}
+
+type patternTokens struct {
+	patTypes []byte
+}
+
+func (p patternTokens) hasLiteral() bool {
+	return slices.Contains(p.patTypes, stringutil.PatMatch)
+}
+
+// PatternHasLiteral reports whether the collation's compiled LIKE pattern
+// contains a literal character.
+func PatternHasLiteral(c Collator, pattern string, escape byte) bool {
+	p := c.Pattern()
+	p.Compile(pattern, escape)
+	tokens, ok := p.(interface{ hasLiteral() bool })
+	return ok && tokens.hasLiteral()
 }
 
 // SetNewCollationEnabledForTest sets if the new collation are enabled in test.

@@ -62,6 +62,8 @@ go_test(
         "//pkg/sessionctx/variable",
         "//pkg/store/mockstore",
         "//pkg/testkit",
+        "//pkg/testkit/testfailpoint",
+        "//pkg/util/sqlkiller",
         "//pkg/util/tracing",
         "@com_github_stretchr_testify//require",
     ],
