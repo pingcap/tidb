@@ -1298,21 +1298,34 @@ func TestGCOldVersionTruncateAndResident(t *testing.T) {
 
 	// 5. Concurrent DDL writes (add/remove on special-attribute table) and GCOldVersion must be race-free.
 	var curVer atomic.Int64
+	var gcRuns atomic.Int64
 	curVer.Store(ver)
+	started := make(chan struct{})
 	done := make(chan struct{})
 	var wg sync.WaitGroup
+	var stopOnce sync.Once
+	stopWorker := func() {
+		stopOnce.Do(func() {
+			close(done)
+			wg.Wait()
+		})
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		close(started)
 		for {
 			select {
 			case <-done:
 				return
 			default:
 				data.GCOldVersion(curVer.Load())
+				gcRuns.Add(1)
 			}
 		}
 	}()
+	defer stopWorker()
+	<-started
 	for i := 0; i < 30; i++ {
 		oldID := spInfo.ID
 		ver++
@@ -1335,8 +1348,8 @@ func TestGCOldVersionTruncateAndResident(t *testing.T) {
 		spInfo = newSpInfo
 		curVer.Store(ver)
 	}
-	close(done)
-	wg.Wait()
+	stopWorker()
+	require.Greater(t, gcRuns.Load(), int64(0))
 	data.GCOldVersion(ver + 1)
 	require.Equal(t, 1, data.tableInfoResident.Load().Len())
 }

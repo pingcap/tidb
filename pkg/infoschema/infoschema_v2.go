@@ -431,7 +431,7 @@ func gcCollectOldItems[T any](
 	// gcOldVersion to v4
 	//	db3 tbl1 v5
 	//	db3 tbl1 v4
-	//	db3 tbl1 v3    <- keep as pivot for [v4, v4) / delete only when a newer < v4 version exists
+	//	db3 tbl1 v3    <- keep, conservative pivot (previous v4 is not < v4)
 	//	db2 tbl2 v1    <- keep, need to keep the latest version if all versions are less than v4
 	//	db2 tbl2 v0    <- delete, because v0 < v4
 	//	db1 tbl3 v4
@@ -498,19 +498,21 @@ func gcCollectTableInfoResident(bt *btree.BTreeG[tableInfoItem], cutVer int64, m
 }
 
 func (isd *Data) gcOldTableInfoResidentVersion(schemaVersion int64) int {
-	isd.writeMu.Lock()
-	defer isd.writeMu.Unlock()
-	oldTree := isd.tableInfoResident.Load()
-	dels := gcCollectTableInfoResident(oldTree, schemaVersion, 1024)
+	dels := gcCollectTableInfoResident(isd.tableInfoResident.Load(), schemaVersion, 1024)
 	if len(dels) == 0 {
 		return 0
 	}
-	newTree := oldTree.Clone()
+	isd.writeMu.Lock()
+	newTree := isd.tableInfoResident.Load().Clone()
+	deleted := 0
 	for _, item := range dels {
-		newTree.Delete(item)
+		if _, ok := newTree.Delete(item); ok {
+			deleted++
+		}
 	}
 	isd.tableInfoResident.Store(newTree)
-	return len(dels)
+	isd.writeMu.Unlock()
+	return deleted
 }
 
 // gcCollectReferredForeignKeyItem returns up to maxItems old referredForeignKeyItem versions for GC.
@@ -536,19 +538,21 @@ func gcCollectReferredForeignKeyItem(bt *btree.BTreeG[*referredForeignKeyItem], 
 
 // gcOldFKVersion performs GC of old referredForeignKeyItem entries up to maxItems.
 func (isd *Data) gcOldFKVersion(schemaVersion int64) int {
-	isd.writeMu.Lock()
-	defer isd.writeMu.Unlock()
-	rfOld := isd.referredForeignKeys.Load()
-	rfDels := gcCollectReferredForeignKeyItem(rfOld, schemaVersion, 1024)
+	rfDels := gcCollectReferredForeignKeyItem(isd.referredForeignKeys.Load(), schemaVersion, 1024)
 	if len(rfDels) == 0 {
 		return 0
 	}
-	rfNew := rfOld.Clone()
+	isd.writeMu.Lock()
+	rfNew := isd.referredForeignKeys.Load().Clone()
+	deleted := 0
 	for _, fk := range rfDels {
-		rfNew.Delete(fk)
+		if _, ok := rfNew.Delete(fk); ok {
+			deleted++
+		}
 	}
 	isd.referredForeignKeys.Store(rfNew)
-	return len(rfDels)
+	isd.writeMu.Unlock()
+	return deleted
 }
 
 // GCOldVersion compacts btree nodes by removing items older than schema version.
@@ -556,33 +560,32 @@ func (isd *Data) gcOldFKVersion(schemaVersion int64) int {
 func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
 	deleted := 0
 
-	isd.writeMu.Lock()
-	byNameOld := isd.byName.Load()
-	if delsByName := gcCollectTableItem(byNameOld, schemaVersion, 1024); len(delsByName) > 0 {
-		byNameNew := byNameOld.Clone()
+	if delsByName := gcCollectTableItem(isd.byName.Load(), schemaVersion, 1024); len(delsByName) > 0 {
+		isd.writeMu.Lock()
+		byNameNew := isd.byName.Load().Clone()
 		for _, ti := range delsByName {
-			byNameNew.Delete(ti)
+			if _, ok := byNameNew.Delete(ti); ok {
+				deleted++
+			}
 		}
 		isd.byName.Store(byNameNew)
-		deleted += len(delsByName)
+		isd.writeMu.Unlock()
 	}
-	isd.writeMu.Unlock()
 
-	var delsByID []*tableItem
-	isd.writeMu.Lock()
-	byIDOld := isd.byID.Load()
-	if delsByID = gcCollectTableItemByID(byIDOld, schemaVersion, 1024); len(delsByID) > 0 {
-		byIDNew := byIDOld.Clone()
+	if delsByID := gcCollectTableItemByID(isd.byID.Load(), schemaVersion, 1024); len(delsByID) > 0 {
+		isd.writeMu.Lock()
+		byIDNew := isd.byID.Load().Clone()
 		for _, ti := range delsByID {
-			byIDNew.Delete(ti)
+			if _, ok := byIDNew.Delete(ti); ok {
+				deleted++
+			}
 		}
 		isd.byID.Store(byIDNew)
-		deleted += len(delsByID)
-	}
-	isd.writeMu.Unlock()
-	for _, ti := range delsByID {
-		if !ti.tomb {
-			isd.tableCache.Remove(tableCacheKey{ti.tableID, ti.schemaVersion})
+		isd.writeMu.Unlock()
+		for _, ti := range delsByID {
+			if !ti.tomb {
+				isd.tableCache.Remove(tableCacheKey{ti.tableID, ti.schemaVersion})
+			}
 		}
 	}
 
