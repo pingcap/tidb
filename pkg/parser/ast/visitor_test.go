@@ -699,11 +699,19 @@ func (n *fixtureNode) AcceptInPlace(v InPlaceVisitor) bool {
 		}, fastPaths)
 	})
 
+<<<<<<< HEAD
 	require.Equal(t, 213, acceptCount)
 	require.Equal(t, 213, acceptInPlaceCount)
 	require.Equal(t, 6, legacyHelperCount)
 	require.Equal(t, 219, acceptCount+legacyHelperCount)
 	require.Equal(t, 140, functionsWithWritebacks)
+=======
+	require.Equal(t, 227, acceptCount)
+	require.Equal(t, 227, acceptInPlaceCount)
+	require.Equal(t, 6, legacyHelperCount)
+	require.Equal(t, 233, acceptCount+legacyHelperCount)
+	require.Equal(t, 153, functionsWithWritebacks)
+>>>>>>> dcce6845eaa (ddl: support multi-column fulltext indexes with column-level parsers (#73861))
 	require.Empty(t, cacheIssues, "replacement-mode cache issues: %s", formatCacheIssues(cacheIssues))
 	require.Empty(t, forbiddenSymbols, "removed in-place replacement symbols remain: %s", strings.Join(forbiddenSymbols, ", "))
 	require.Empty(t, acceptInPlaceContractViolations,
@@ -713,7 +721,11 @@ func (n *fixtureNode) AcceptInPlace(v InPlaceVisitor) bool {
 	require.Empty(t, inPlaceStopContractViolations,
 		"in-place child traversal results must stop the current traversal when false: %s",
 		strings.Join(inPlaceStopContractViolations, ", "))
+<<<<<<< HEAD
 	require.Len(t, candidates, 271, "writeback candidates: %s", formatWritebackCandidates(candidates))
+=======
+	require.Len(t, candidates, 300, "writeback candidates: %s", formatWritebackCandidates(candidates))
+>>>>>>> dcce6845eaa (ddl: support multi-column fulltext indexes with column-level parsers (#73861))
 
 	var guarded []writebackCandidate
 	for _, candidate := range candidates {
@@ -722,7 +734,11 @@ func (n *fixtureNode) AcceptInPlace(v InPlaceVisitor) bool {
 		}
 	}
 	require.Empty(t, guarded, "guarded writebacks: %s", formatWritebackCandidates(guarded))
+<<<<<<< HEAD
 	require.Equal(t, 271, len(candidates)-len(guarded), "unguarded writebacks: %s", formatWritebackCandidates(candidates))
+=======
+	require.Equal(t, 300, len(candidates)-len(guarded), "unguarded writebacks: %s", formatWritebackCandidates(candidates))
+>>>>>>> dcce6845eaa (ddl: support multi-column fulltext indexes with column-level parsers (#73861))
 }
 
 func unpropagatedInPlaceTraversalCalls(function *goast.FuncDecl) (int, []*goast.CallExpr) {

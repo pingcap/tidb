@@ -50,7 +50,11 @@ go_test(
     ],
     embed = [":schematracker"],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 17,
+=======
+    shard_count = 27,
+>>>>>>> dcce6845eaa (ddl: support multi-column fulltext indexes with column-level parsers (#73861))
     deps = [
         "//pkg/executor",
         "//pkg/infoschema",
@@ -60,6 +64,11 @@ go_test(
         "//pkg/parser/ast",
         "//pkg/planner/core/resolve",
         "//pkg/sessionctx",
+<<<<<<< HEAD
+=======
+        "//pkg/sessionctx/vardef",
+        "//pkg/testkit",
+>>>>>>> dcce6845eaa (ddl: support multi-column fulltext indexes with column-level parsers (#73861))
         "//pkg/util/chunk",
         "//pkg/util/mock",
         "//pkg/util/sqlexec",

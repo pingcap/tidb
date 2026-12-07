@@ -42,7 +42,11 @@ func TestKeywords(t *testing.T) {
 }
 
 func TestKeywordsLength(t *testing.T) {
+<<<<<<< HEAD
 	require.Equal(t, 688, len(parser.Keywords))
+=======
+	require.Equal(t, 719, len(parser.Keywords))
+>>>>>>> dcce6845eaa (ddl: support multi-column fulltext indexes with column-level parsers (#73861))
 
 	reservedNr := 0
 	for _, kw := range parser.Keywords {

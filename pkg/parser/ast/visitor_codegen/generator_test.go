@@ -433,7 +433,11 @@ func TestGenerateCurrentASTReceiverInventory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+<<<<<<< HEAD
 	const expectedReceiverCount = 213
+=======
+	const expectedReceiverCount = 227
+>>>>>>> dcce6845eaa (ddl: support multi-column fulltext indexes with column-level parsers (#73861))
 	if len(result.Receivers) != expectedReceiverCount {
 		t.Fatalf("got %d Accept receivers, want %d", len(result.Receivers), expectedReceiverCount)
 	}
