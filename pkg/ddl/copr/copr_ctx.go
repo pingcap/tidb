@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/collate"
+	"github.com/pingcap/tipb/go-tipb"
 )
 
 // CopContext contains the information that is needed when building a coprocessor request.
@@ -49,13 +50,13 @@ type CopContextBase struct {
 	RequestSource  string
 
 	// ScanColumnInfos are the columns read by TiKV TableScan (and visible to
-	// pushed-down Selection). Equal to ColumnInfos when ProjectionExprs is nil.
+	// pushed-down Selection). Equal to ColumnInfos when ProjectionPBExprs is nil.
 	ScanColumnInfos []*model.ColumnInfo
 	scanExpColInfos []*expression.Column
-	// ProjectionExprs are optional TiKV Projection expressions evaluated over
+	// ProjectionPBExprs are pre-encoded TiKV Projection expressions evaluated over
 	// ScanColumnInfos. When non-nil, ColumnInfos, FieldTypes, ExprColumnInfos,
 	// and all output offsets describe the Projection output schema.
-	ProjectionExprs []expression.Expression
+	ProjectionPBExprs []*tipb.Expr
 
 	ColumnInfos []*model.ColumnInfo
 	FieldTypes  []*types.FieldType

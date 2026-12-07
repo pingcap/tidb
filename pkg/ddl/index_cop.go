@@ -78,7 +78,7 @@ func buildTableScan(ctx context.Context, c *copr.CopContextBase, distSQLCtx *dis
 		SetKeepOrder(true).
 		SetFromSessionVars(distSQLCtx).
 		SetConcurrency(1)
-	if selectExpr != nil || len(c.ProjectionExprs) > 0 {
+	if selectExpr != nil || len(c.ProjectionPBExprs) > 0 {
 		// DDL will not push down to TiFlash currently, so we can just specify `kv.TiKV` here to make it clearer.
 		builder.SetStoreType(kv.TiKV)
 	}
@@ -223,15 +223,11 @@ func buildDAGPB(ctx context.Context, c *copr.CopContextBase, distSQLCtx *distsql
 		dagReq.Executors = append(dagReq.Executors, tblScanPB)
 	}
 
-	if len(c.ProjectionExprs) > 0 {
-		pbExprs, err := expression.ProjectionExpressionsToPBList(exprCtx.GetEvalCtx(), c.ProjectionExprs, distSQLCtx.Client)
-		if err != nil {
-			return nil, false, err
-		}
+	if len(c.ProjectionPBExprs) > 0 {
 		dagReq.Executors = append(dagReq.Executors, &tipb.Executor{
 			Tp: tipb.ExecType_TypeProjection,
 			Projection: &tipb.Projection{
-				Exprs: pbExprs,
+				Exprs: c.ProjectionPBExprs,
 				Child: dagReq.Executors[len(dagReq.Executors)-1],
 			},
 		})

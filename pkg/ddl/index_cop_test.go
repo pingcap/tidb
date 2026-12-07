@@ -143,7 +143,7 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	copCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tblInfo, []*model.IndexInfo{mvIdx}, "")
 	require.NoError(t, err)
 	require.Len(t, copCtx.GetBase().ScanColumnInfos, 3)
-	require.Len(t, copCtx.GetBase().ProjectionExprs, 3)
+	require.Len(t, copCtx.GetBase().ProjectionPBExprs, 3)
 
 	startKey := tbl.RecordPrefix()
 	endKey := startKey.PrefixNext()
@@ -170,7 +170,7 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	multiCopCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tblInfo, []*model.IndexInfo{mvIdx, nameIdx}, "")
 	require.NoError(t, err)
 	require.Len(t, multiCopCtx.GetBase().ScanColumnInfos, 4) // id, j, _v_mv, _v_name
-	require.Len(t, multiCopCtx.GetBase().ProjectionExprs, 5) // id, _v_mv, _v_name, tags, name
+	require.Len(t, multiCopCtx.GetBase().ProjectionPBExprs, 5) // id, _v_mv, _v_name, tags, name
 
 	// Verify JSON_LENGTH(j) also pushes down via ProjectionBenefitsFromPushedDown.
 	tk.MustExec("alter table t add index idx_len ((json_length(j)))")
@@ -181,7 +181,7 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	require.NotNil(t, lenIdx)
 	lenCopCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tbl.Meta(), []*model.IndexInfo{lenIdx}, "")
 	require.NoError(t, err)
-	require.NotEmpty(t, lenCopCtx.GetBase().ProjectionExprs)
+	require.NotEmpty(t, lenCopCtx.GetBase().ProjectionPBExprs)
 
 	// Verify partial index condition referencing raw JSON cannot prune `j` and skips pushdown.
 	tk.MustExec("create table t_partial (id bigint primary key, j json, index idx_partial ((cast(j->'$.tags' as signed array))) where j is not null)")
@@ -191,7 +191,7 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	require.NotNil(t, partialIdx)
 	partialCopCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tblPartial.Meta(), []*model.IndexInfo{partialIdx}, "")
 	require.NoError(t, err)
-	require.Nil(t, partialCopCtx.GetBase().ProjectionExprs)
+	require.Nil(t, partialCopCtx.GetBase().ProjectionPBExprs)
 
 	// Verify invalid JSON path inside an unselected CASE branch skips pushdown
 	// instead of raising a path-parse error during backfill.
@@ -203,7 +203,7 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	require.NotNil(t, invalidPathIdx)
 	invalidPathCopCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tbl.Meta(), []*model.IndexInfo{invalidPathIdx}, "")
 	require.NoError(t, err)
-	require.Nil(t, invalidPathCopCtx.GetBase().ProjectionExprs)
+	require.Nil(t, invalidPathCopCtx.GetBase().ProjectionPBExprs)
 
 	tk.MustExec("alter table t drop index idx_mv, drop index idx_name, drop index idx_len, drop index idx_case_invalid")
 	tk.MustExec("alter table t add index idx_mv ((cast(j->'$.tags' as signed array))), add index idx_name ((cast(j->>'$.name' as char(32))))")

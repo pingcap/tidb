@@ -20,6 +20,7 @@ go_library(
         "//pkg/types",
         "//pkg/util/collate",
         "@com_github_pingcap_errors//:errors",
+        "@com_github_pingcap_tipb//go-tipb",
     ],
 )
 

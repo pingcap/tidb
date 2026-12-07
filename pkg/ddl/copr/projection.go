@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tipb/go-tipb"
 )
 
 type tikvPushDownClient struct {
@@ -56,8 +57,12 @@ func (c *CopContextBase) initProjectionPlan(idxCols []*model.IndexColumn) {
 	for _, expr := range pushedExprs {
 		b.addComputed(expr)
 	}
+	pbExprs, err := expression.ProjectionExpressionsToPBList(b.evalCtx, b.projExprs, tikvPushDownClient{})
+	if err != nil {
+		return
+	}
 	b.rewriteVirtualCols(pushedExprs, virtualToPushed, pushedBase)
-	b.applyTo(c)
+	b.applyTo(c, pbExprs)
 }
 
 func (c *CopContextBase) collectPushdownExprs() ([]expression.Expression, map[int]int) {
@@ -177,8 +182,8 @@ func (b *projectionBuilder) rewriteVirtualCols(
 	}
 }
 
-func (b *projectionBuilder) applyTo(c *CopContextBase) {
-	c.ProjectionExprs = b.projExprs
+func (b *projectionBuilder) applyTo(c *CopContextBase, pbExprs []*tipb.Expr) {
+	c.ProjectionPBExprs = pbExprs
 	c.ColumnInfos = b.colInfos
 	c.FieldTypes = b.fieldTps
 	c.ExprColumnInfos = b.expCols
