@@ -1175,9 +1175,10 @@ fn complete_physical_index_join(
     Ok(())
 }
 
-/// Go `containVirtualColumn` (`core/task.go:1125-1142`): a pushdown
-/// expression may refer to a generated column only when the MPP child schema
-/// does not identify that column as virtual.
+/// Go `containVirtualColumn` (`core/task.go:1125-1142`): whether the
+/// TopN's by-items name a virtual generated column of `plan`'s schema. A
+/// column with ID > 0 can be resolved by the data source, so the match is by
+/// table column ID.
 fn contains_virtual_column_in_plan(
     expressions: &[tidb_expr::expression::Expression],
     plan: &PhysicalPlan,
@@ -1188,12 +1189,25 @@ fn contains_virtual_column_in_plan(
     let virtual_ids: std::collections::HashSet<i64> = schema
         .columns
         .iter()
-        .filter(|column| column.unique_id > 0 && column.virtual_expr.is_some())
-        .map(|column| column.unique_id)
+        .filter(|column| column.id > 0 && column.virtual_expr.is_some())
+        .map(|column| column.id)
         .collect();
     tidb_expr::simple_expr::extract_columns_from_expressions(expressions, None)
         .iter()
-        .any(|column| virtual_ids.contains(&column.unique_id))
+        .any(|column| virtual_ids.contains(&column.id))
+}
+
+/// Go `canPushDownToTiKV`'s virtual-column half: an IndexMerge still
+/// building its partial plans checks each of them, any other cop task its
+/// current plan.
+fn cop_task_contains_virtual_column(expressions: &[tidb_expr::expression::Expression], cop: &CopTask) -> bool {
+    if !cop.index_plan_finished && !cop.idx_merge_part_plans.is_empty() {
+        return cop
+            .idx_merge_part_plans
+            .iter()
+            .any(|partial| contains_virtual_column_in_plan(expressions, partial));
+    }
+    cop.plan().is_some_and(|plan| contains_virtual_column_in_plan(expressions, plan))
 }
 
 /// Go `HeavyFunctionNameMap` (`core/task.go:46-57`). These expressions are
@@ -2036,6 +2050,7 @@ pub(crate) fn attach2_task_in(
                     }
                     let pushable = need_push_down
                         && tidb_expr::infer_pushdown::can_exprs_push_down_reporting(&by_exprs, tidb_kv::store_type::StoreType::TiKv, blacklist, &tidb_planner_core_operator_physicalop::enforce::push_down_reporter(session))
+                        && !cop_task_contains_virtual_column(&by_exprs, &cop)
                         && cop.root_task_conds.is_empty();
                     if pushable {
                         if !cop.index_plan_finished && !cop.idx_merge_is_intersection {
@@ -2052,6 +2067,21 @@ pub(crate) fn attach2_task_in(
                             cop.finish_index_plan();
                         }
                         if cop.plan().is_none() {
+                            let converted = Task::Cop(cop).convert_to_root_task_in(allocator, evaluate)?;
+                            if !topn.partition_by.is_empty() {
+                                return Ok(converted);
+                            }
+                            return Ok(attach_plan_2_task(plan, converted));
+                        }
+                        if cop.index_plan_finished
+                            && cop.table_plan.as_deref().is_some_and(|table| contains_virtual_column_in_plan(&by_exprs, table))
+                        {
+                            // Keep TopN at root when it would be pushed to the
+                            // table/probe side of an IndexLookUp on a virtual
+                            // generated column. The build/index side may not
+                            // preserve the global order in this case, so a
+                            // probe-side partial TopN can stop too early and
+                            // return wrong rows.
                             let converted = Task::Cop(cop).convert_to_root_task_in(allocator, evaluate)?;
                             if !topn.partition_by.is_empty() {
                                 return Ok(converted);

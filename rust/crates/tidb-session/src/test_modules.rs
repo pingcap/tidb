@@ -74,6 +74,7 @@ mod tests_table_tables;
 mod tests_sessiontxn_txn_rc_tso_optimize;
 mod tests_expensivequery;
 mod tests_explain;
+mod tests_expression_index_order;
 mod tests_explain_derived;
 mod tests_explain_merge_join;
 mod tests_explain_redact;
