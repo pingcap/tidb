@@ -272,6 +272,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
     }
 
     /// Sets Go `AdaptiveLimitController`.
+    /// Go `IndexLookUpJoin.AdaptiveLimitController != nil`.
+    pub fn has_adaptive_limit_controller(&self) -> bool {
+        self.adaptive_limit_controller.is_some()
+    }
+
     pub fn set_adaptive_limit_controller(&mut self, controller: Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>) {
         self.adaptive_limit_controller = Some(controller);
     }

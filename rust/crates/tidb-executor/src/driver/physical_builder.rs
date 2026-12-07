@@ -1852,15 +1852,41 @@ fn attach_adaptive_limit_controller(
             let controller = Arc::new(AdaptiveLimitController::new(config));
             index_lookup.set_adaptive_limit_controller(Arc::clone(&controller), false);
             controller
-        } else if adaptive_limit_single_read_eligible(outer) {
-            Arc::new(AdaptiveLimitController::new_outer_join(AdaptiveLimitConfig {
+        } else {
+            let nested_joins = adaptive_limit_nested_index_joins(outer);
+            if nested_joins == 0 && !adaptive_limit_single_read_eligible(outer) {
+                return None;
+            }
+            let outer_window = initial_outer_window.min(max_chunk_size as u64);
+            let controller = Arc::new(AdaptiveLimitController::new_outer_join(AdaptiveLimitConfig {
                 demand_rows,
-                initial_outer_window: initial_outer_window.min(max_chunk_size as u64),
+                initial_outer_window: outer_window,
                 max_outer_window,
                 ..AdaptiveLimitConfig::default()
-            }))
-        } else {
-            return None;
+            }));
+            // Each nested join keeps its parent's window supplied, so
+            // admission at the top join also bounds the lookups queued by the
+            // joins below it.
+            let mut parent = Arc::clone(&controller);
+            let mut next: &mut dyn std::any::Any = outer;
+            for _ in 0..nested_joins {
+                let nested_join = next
+                    .downcast_mut::<tidb_executor_join::join::IndexLookUpJoin<crate::StmtContext>>()
+                    .expect("checked by adaptive_limit_nested_index_joins");
+                let nested = AdaptiveLimitController::new_nested_join(
+                    AdaptiveLimitConfig {
+                        demand_rows,
+                        initial_outer_window: outer_window,
+                        max_outer_window,
+                        ..AdaptiveLimitConfig::default()
+                    },
+                    &parent,
+                );
+                nested_join.set_adaptive_limit_controller(Arc::clone(&nested));
+                parent = nested;
+                next = nested_join.outer_child_mut()?.adaptive_limit_node()?;
+            }
+            controller
         };
         index_join.set_adaptive_limit_controller(Arc::clone(&controller));
         return Some(controller);
@@ -1915,6 +1941,33 @@ fn test_adaptive_limit_eligibility_windows() {
     assert_eq!(adaptive_limit_initial_lookup_batch_size(1, false, 32, 20000), 32);
     assert_eq!(adaptive_limit_initial_lookup_batch_size(1000, false, 32, 20000), 1000);
     assert_eq!(adaptive_limit_initial_lookup_batch_size(1000, false, 32, 128), 128);
+}
+
+/// Go `adaptiveLimitNestedIndexJoins`: the length of the chain of ordered
+/// IndexJoins feeding the outer side of an adaptive IndexJoin, from the one
+/// nearest the Limit down to the one that reads a single-read outer input; 0
+/// unless every join in the chain keeps its outer order and the chain ends in
+/// such a reader.
+fn adaptive_limit_nested_index_joins(outer: &mut dyn std::any::Any) -> usize {
+    let mut count = 0;
+    let mut outer = outer;
+    while outer.is::<tidb_executor_join::join::IndexLookUpJoin<crate::StmtContext>>() {
+        let nested_join = outer
+            .downcast_mut::<tidb_executor_join::join::IndexLookUpJoin<crate::StmtContext>>()
+            .expect("checked by is");
+        if !nested_join.adaptive_limit_eligible() || nested_join.has_adaptive_limit_controller() {
+            return 0;
+        }
+        count += 1;
+        let Some(next) = nested_join.outer_child_mut().and_then(|child| child.adaptive_limit_node()) else {
+            return 0;
+        };
+        outer = next;
+    }
+    if count == 0 || !adaptive_limit_single_read_eligible(outer) {
+        return 0;
+    }
+    count
 }
 
 /// Go `adaptiveLimitSingleReadEligible`.

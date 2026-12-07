@@ -13,10 +13,10 @@
 // limitations under the License.
 
 //! Go `pkg/executor/internal/exec/adaptive_limit_controller.go` (0b505ecc58b,
-//! 33bdc22d43d, cd9601b3f2f): statement-local admission control for an
-//! early-stop ordered LIMIT scan.
+//! 33bdc22d43d, cd9601b3f2f, d64475d5ae7): statement-local admission control
+//! for an early-stop ordered LIMIT scan.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -31,6 +31,10 @@ enum AdaptiveLimitMode {
     IndexJoin,
     DirectIndexLookup,
     IndexJoinOuterOnly,
+    /// An IndexJoin whose output is the outer input of another adaptive
+    /// IndexJoin. It admits only outer rows, and its output demand is the
+    /// parent's current outer window instead of the LIMIT.
+    NestedIndexJoin,
 }
 
 /// Go `adaptiveAdmissionStage`: both the admitted unit and the accounting
@@ -191,6 +195,16 @@ struct State {
     /// Suppresses productive lookup-yield adjustment until a subsequent lookup
     /// task returns rows.
     lookup_in_no_output_phase: bool,
+    /// The parent's outer window last reported to a nested controller: the
+    /// number of this join's output rows the parent wants in flight.
+    parent_window: u64,
+    /// The `parent_window` restored by `reset`.
+    initial_parent_window: u64,
+    /// Numbers the outer-window reports sent to the child; reports are sent
+    /// after the lock is released, so they can arrive out of order.
+    child_window_seq: u64,
+    /// The newest report a nested controller has applied.
+    parent_window_seq: u64,
     mode: AdaptiveLimitMode,
 }
 
@@ -213,6 +227,11 @@ struct State {
 pub struct AdaptiveLimitController {
     mode: AdaptiveLimitMode,
     mu: Mutex<State>,
+    /// Go `child`: the controller of the nested IndexJoin that produces this
+    /// controller's outer rows, set once before execution starts. A parent
+    /// never calls into its child while holding its own lock, and a child
+    /// never calls into its parent.
+    child: OnceLock<Arc<AdaptiveLimitController>>,
 }
 
 impl std::fmt::Debug for AdaptiveLimitController {
@@ -252,9 +271,37 @@ impl AdaptiveLimitController {
         Self::with_mode(config, AdaptiveLimitMode::IndexJoinOuterOnly)
     }
 
+    /// Go `NewAdaptiveLimitNestedJoinController`: the controller of an
+    /// IndexJoin whose output is the single-read outer input of `parent`'s
+    /// IndexJoin. The nested join has no LIMIT of its own: it sizes its outer
+    /// window to keep the parent's current outer window supplied, and it stops
+    /// and resets together with the parent. It must be created before the
+    /// parent's executor tree starts running.
+    pub fn new_nested_join(config: AdaptiveLimitConfig, parent: &AdaptiveLimitController) -> Arc<Self> {
+        let c = Arc::new(Self::with_mode(config, AdaptiveLimitMode::NestedIndexJoin));
+        let parent_stopped = {
+            let parent_state = parent.lock();
+            let _ = parent.child.set(Arc::clone(&c));
+            let mut state = c.lock();
+            state.initial_parent_window = parent_state.initial_outer_window;
+            state.parent_window = state.initial_parent_window;
+            parent_state.stop_tx.is_none()
+        };
+        if parent_stopped {
+            c.stop();
+        }
+        c
+    }
+
     /// Go `HasLookupStage`.
     pub fn has_lookup_stage(&self) -> bool {
-        self.mode != AdaptiveLimitMode::IndexJoinOuterOnly
+        !self.outer_only()
+    }
+
+    /// Go `outerOnly`: whether the join's outer input is admitted in outer
+    /// rows only.
+    fn outer_only(&self) -> bool {
+        matches!(self.mode, AdaptiveLimitMode::IndexJoinOuterOnly | AdaptiveLimitMode::NestedIndexJoin)
     }
 
     /// Go `newAdaptiveLimitController`.
@@ -314,6 +361,10 @@ impl AdaptiveLimitController {
             output_rows: 0,
             outer_in_no_output_growth: false,
             lookup_in_no_output_phase: false,
+            parent_window: 0,
+            initial_parent_window: 0,
+            child_window_seq: 0,
+            parent_window_seq: 0,
             mode,
         };
         if mode == AdaptiveLimitMode::DirectIndexLookup {
@@ -321,7 +372,7 @@ impl AdaptiveLimitController {
             state.max_outer_window = 0;
             state.outer_window = 0;
         }
-        if mode == AdaptiveLimitMode::IndexJoinOuterOnly {
+        if matches!(mode, AdaptiveLimitMode::IndexJoinOuterOnly | AdaptiveLimitMode::NestedIndexJoin) {
             state.initial_lookup_window = 0;
             state.max_lookup_window = 0;
             state.lookup_window = 0;
@@ -332,7 +383,11 @@ impl AdaptiveLimitController {
         if demand_rows == 0 {
             state.stop();
         }
-        Self { mode, mu: Mutex::new(state) }
+        Self {
+            mode,
+            mu: Mutex::new(state),
+            child: OnceLock::new(),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -371,8 +426,15 @@ impl AdaptiveLimitController {
         c.outer_changed = signal_channel();
         c.lookup_changed = signal_channel();
         (c.stop_tx, c.stop_rx) = stop_channel();
+        c.parent_window = c.initial_parent_window;
+        c.child_window_seq = 0;
+        c.parent_window_seq = 0;
         if c.demand_rows == 0 {
             c.stop();
+        }
+        drop(c);
+        if let Some(child) = self.child.get() {
+            child.reset();
         }
     }
 
@@ -433,7 +495,10 @@ impl AdaptiveLimitController {
                 // An in-flight task can free enough room for a full batch.
                 // With no task to consume, admit a partial batch to guarantee
                 // progress.
-                if c.mode == AdaptiveLimitMode::IndexJoinOuterOnly && c.outer_in_no_output_growth && outstanding != 0 {
+                if matches!(c.mode, AdaptiveLimitMode::IndexJoinOuterOnly | AdaptiveLimitMode::NestedIndexJoin)
+                    && c.outer_in_no_output_growth
+                    && outstanding != 0
+                {
                     min_units = max_units as u64;
                 }
             } else {
@@ -506,8 +571,13 @@ impl AdaptiveLimitController {
         if output_rows > 0 {
             c.output_rows = saturating_add(c.output_rows, output_rows as u64);
         }
-        if c.output_rows >= c.demand_rows {
+        // A nested join has no LIMIT of its own; only its parent stops it.
+        if self.mode != AdaptiveLimitMode::NestedIndexJoin && c.output_rows >= c.demand_rows {
             c.stop();
+            drop(c);
+            if let Some(child) = self.child.get() {
+                child.stop();
+            }
             return;
         }
         if output_rows > 0 && c.join_lookup_batch_size != 0 {
@@ -546,6 +616,50 @@ impl AdaptiveLimitController {
         }
         notify(&c.outer_changed);
         notify(&c.lookup_changed);
+        let report = self.next_child_window_report(&mut c);
+        drop(c);
+        if let Some((child, window, seq)) = report {
+            child.observe_parent_window(window, seq);
+        }
+    }
+
+    /// Go `nextChildWindowReportLocked`: the outer window to report to the
+    /// child and the report's sequence number, sent after the lock is
+    /// released.
+    fn next_child_window_report(&self, c: &mut State) -> Option<(&Arc<AdaptiveLimitController>, u64, u64)> {
+        let child = self.child.get()?;
+        c.child_window_seq += 1;
+        Some((child, c.outer_window, c.child_window_seq))
+    }
+
+    /// Go `observeParentWindow`: how many of this nested controller's output
+    /// rows the parent join now wants in flight. A resulting change of this
+    /// controller's own window passes on to its child, so it reaches every
+    /// join in the chain.
+    fn observe_parent_window(&self, parent_window: u64, seq: u64) {
+        let mut c = self.lock();
+        if c.stop_tx.is_none() || seq <= c.parent_window_seq {
+            return;
+        }
+        c.parent_window_seq = seq;
+        if parent_window == 0 || parent_window == c.parent_window {
+            return;
+        }
+        c.parent_window = parent_window;
+        let previous_window = c.outer_window;
+        if c.output_rows > 0 {
+            c.recompute_outer_window();
+        }
+        notify(&c.outer_changed);
+        let report = if c.outer_window != previous_window {
+            self.next_child_window_report(&mut c)
+        } else {
+            None
+        };
+        drop(c);
+        if let Some((child, window, seq)) = report {
+            child.observe_parent_window(window, seq);
+        }
     }
 
     /// Go `CompleteLookup`: releases a fully consumed lookup task and learns
@@ -611,6 +725,9 @@ impl AdaptiveLimitController {
     /// Go `Stop`: prevents future admission and wakes all blocked producers.
     pub fn stop(&self) {
         self.lock().stop();
+        if let Some(child) = self.child.get() {
+            child.stop();
+        }
     }
 
     /// Go `Snapshot`: the current counters for tests and diagnostics.
@@ -683,7 +800,14 @@ impl State {
         // yield. The recent estimate can detect a low-yield region hidden by
         // earlier productive input; taking the larger estimate is
         // conservative for progress.
-        let remaining_output = self.demand_rows - self.output_rows;
+        let nested = self.mode == AdaptiveLimitMode::NestedIndexJoin;
+        let remaining_output = if nested {
+            // The output demand is what the parent wants in flight, not a
+            // remaining total.
+            self.parent_window
+        } else {
+            self.demand_rows - self.output_rows
+        };
         let mut estimated_input =
             divide_and_round_up(saturating_multiply(remaining_output, self.outer_consumed), self.output_rows);
         let (recent_consumed, recent_output) = self.recent_outer_yield.totals();
@@ -692,7 +816,12 @@ impl State {
                 divide_and_round_up(saturating_multiply(remaining_output, recent_consumed), recent_output);
             estimated_input = estimated_input.max(recent_estimate);
         }
-        let target = add_adaptive_window_headroom(estimated_input, remaining_output, self.demand_rows);
+        let target = if nested {
+            // The parent's window already includes headroom.
+            estimated_input
+        } else {
+            add_adaptive_window_headroom(estimated_input, remaining_output, self.demand_rows)
+        };
         let grew;
         (self.outer_window, grew) = adjust_adaptive_window(
             target,
@@ -758,7 +887,7 @@ impl State {
             return;
         }
         let outstanding = self.outer_buffered_rows() + self.outer_reserved;
-        if self.mode == AdaptiveLimitMode::IndexJoinOuterOnly {
+        if matches!(self.mode, AdaptiveLimitMode::IndexJoinOuterOnly | AdaptiveLimitMode::NestedIndexJoin) {
             // Retry the first empty window at its original size in case
             // matches begin in the next batch. After that, use newly consumed
             // input to grow even when the producer keeps the window partially
