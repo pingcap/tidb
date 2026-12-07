@@ -381,7 +381,7 @@ fn in_subquery_builds_a_semi_apply_when_the_join_rewrite_is_off() {
     });
     let lexpr = Expression::Column(col(1));
     let plan = er
-        .handle_in_subquery(f.outer(), &lexpr, f.inner(), false, false, 0, true, true)
+        .handle_in_subquery(f.outer(), &lexpr, f.inner(), false, false, 0, true)
         .expect("in rewrite");
     assert_eq!(join_type_of(&plan), LogicalJoinType::Semi);
     let LogicalPlan::Apply(apply) = &plan else {
@@ -400,7 +400,7 @@ fn not_in_subquery_builds_an_anti_semi_apply_and_marks_the_in_operand() {
     });
     let lexpr = Expression::Column(col(1));
     let plan = er
-        .handle_in_subquery(f.outer(), &lexpr, f.inner(), true, false, 0, true, true)
+        .handle_in_subquery(f.outer(), &lexpr, f.inner(), true, false, 0, true)
         .expect("not in rewrite");
     // `NOT IN` can never take the inner-join rewrite.
     assert_eq!(join_type_of(&plan), LogicalJoinType::AntiSemi);
@@ -429,7 +429,7 @@ fn in_subquery_becomes_an_inner_join_over_a_distinct_when_allowed() {
     });
     let lexpr = Expression::Column(col(1));
     let plan = er
-        .handle_in_subquery(f.outer(), &lexpr, f.inner(), false, false, 0, true, true)
+        .handle_in_subquery(f.outer(), &lexpr, f.inner(), false, false, 0, true)
         .expect("in rewrite");
     assert_eq!(join_type_of(&plan), LogicalJoinType::Inner);
     assert!(matches!(plan, LogicalPlan::Join(_)));
@@ -449,9 +449,13 @@ fn incompatible_collations_forbid_the_inner_join_rewrite() {
         allow_in_subq_to_join_and_agg: true,
         ..RewriterSessionFlags::default()
     });
-    let lexpr = Expression::Column(col(1));
+    // A utf8mb4_general_ci operand against the inner BIGINT's binary
+    // collation: Go's `collate.CompatibleCollate` refuses the pair.
+    let mut outer_col = col(1);
+    outer_col.ret_type = Some(FieldType::new(tidb_datatype::FieldTypeCode::VarString).with_collation_name("utf8mb4_general_ci"));
+    let lexpr = Expression::Column(outer_col);
     let plan = er
-        .handle_in_subquery(f.outer(), &lexpr, f.inner(), false, false, 0, false, true)
+        .handle_in_subquery(f.outer(), &lexpr, f.inner(), false, false, 0, true)
         .expect("in rewrite");
     assert_eq!(join_type_of(&plan), LogicalJoinType::Semi);
 }
@@ -473,7 +477,6 @@ fn a_correlated_in_subquery_forbids_the_inner_join_rewrite() {
             false,
             0,
             true,
-            true,
         )
         .expect("in rewrite");
     assert_eq!(join_type_of(&plan), LogicalJoinType::Semi);
@@ -486,7 +489,7 @@ fn in_subquery_arity_mismatch_is_refused() {
     let lexpr = Expression::Column(col(1));
     let wide = f.source(vec![col(2), col(3)], vec![name("s", "b"), name("s", "c")]);
     let err = er
-        .handle_in_subquery(f.outer(), &lexpr, wide, false, false, 0, true, true)
+        .handle_in_subquery(f.outer(), &lexpr, wide, false, false, 0, true)
         .expect_err("arity mismatch");
     assert_eq!(
         err,

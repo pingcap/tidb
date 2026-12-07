@@ -99,7 +99,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - ac53e23b5a2 2026-11-10 3/3 table: speed up MV index consistency check with per-row sorted elemen… (#72574)
 - 5cf03a50bc2 2026-11-10 2/2 session: allow `recommend index return result for` statement in diagnostic mode tidb (#727
 - 8ee91eaa0f6 2026-11-18 8/8 session: preserve Classic bootstrap in Starter NextGen keyspaces (#72654)
-- dfb1cb4001a 2026-11-19 1/1 planner: build IN subquery join conditions column by column (#73470)
 - 455bee4611b 2026-11-24 2/2 ddl: support partial indexes with fast reorg on unistore (#73649)
 - e722f8f1541 2026-11-25 2/2 globalsort: stream cleanup in bounded batches (#73658)
 - 28be764dba4 2026-11-25 3/3 store: initialize PD client options from TiDB defaults (#72439)

@@ -95,11 +95,8 @@
 //!   `PreferJoinType`'s rewrite bit) so the semantics survive.
 //! * `expression.CheckAndDeriveCollationFromExprs` and
 //!   `collate.CompatibleCollate` (`expression/collation.go`). The compare-subquery
-//!   collation check and the IN-to-join collation guard are inputs to this
-//!   module's decisions rather than its work: the IN-to-join guard is the
-//!   `collations_compatible` argument of
-//!   [`ExpressionRewriter::handle_in_subquery`], and the compare-subquery
-//!   refusal is a marked `// boundary:` in
+//!   collation check is an input to this module's decisions rather than its
+//!   work: the compare-subquery refusal is a marked `// boundary:` in
 //!   [`ExpressionRewriter::handle_compare_subquery`]'s body.
 //!
 //! # Narrowings, by name
@@ -1753,10 +1750,6 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
     ///   value is needed, with the `InOperand` marking that keeps `=`
     ///   NULL-aware.
     ///
-    /// `collations_compatible` is Go's
-    /// `collate.CompatibleCollate(lt.GetCollate(), rt.GetCollate())` — see the
-    /// module header.
-    ///
     /// `treat_in_subquery_as_exists_for_filter` is Go
     /// `er.canTreatInSubqueryAsExistsForFilter(planCtx)`
     /// (`expression_rewriter.go:691`), which reads `er.astNodeStack` to decide
@@ -1777,7 +1770,6 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         not: bool,
         as_scalar: bool,
         hint_flags: u64,
-        collations_compatible: bool,
         treat_in_subquery_as_exists_for_filter: bool,
     ) -> Result<LogicalPlan, RewriteError> {
         let outer_schema = outer.schema().ok_or(RewriteError::MissingSchema)?.clone();
@@ -1788,44 +1780,25 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 l_len,
             )));
         }
-        let mut lexpr = lexpr.clone();
-        // Go: an anti/left-outer-semi join cannot treat `in` as a plain column
-        // equality, so the inner operand is marked. A filter-context `in` that
-        // stays a plain semi join does not need the marking.
+        let lexpr = lexpr.clone();
+        // AntiSemiJoin, LeftOuterSemiJoin and AntiLeftOuterSemiJoin need to
+        // distinguish UNKNOWN from FALSE when comparing nullable IN operands.
         let mark_in_operand = not || (as_scalar && !treat_in_subquery_as_exists_for_filter);
-        let rexpr = if np_schema.len() == 1 {
-            let col = Expression::Column(np_schema.columns[0].clone());
-            if mark_in_operand && (!expr_not_null(&lexpr) || !expr_not_null(&col)) {
-                lexpr = set_expr_column_in_operand(lexpr);
-                mark_in_operand_expr(col)
-            } else {
-                col
-            }
-        } else {
-            let mut args = Vec::with_capacity(np_schema.len());
-            let mut l_args: Vec<Expression> = (0..l_len)
-                .map(|i| {
-                    get_func_arg(&lexpr, i)
-                        .cloned()
-                        .unwrap_or_else(|| lexpr.clone())
-                })
-                .collect();
-            for (i, col) in np_schema.columns.iter().enumerate() {
-                let col = Expression::Column(col.clone());
-                if mark_in_operand && (!expr_not_null(&l_args[i]) || !expr_not_null(&col)) {
-                    l_args[i] = set_expr_column_in_operand(l_args[i].clone());
-                    args.push(mark_in_operand_expr(col));
-                } else {
-                    args.push(col);
-                }
-            }
-            if let Expression::ScalarFunction(row_func) = &mut lexpr {
-                row_func.args = l_args;
-            }
-            let ret_type = args[0].static_type().cloned().unwrap_or_else(tiny);
-            self.new_function("row", ret_type, args)?
-        };
-        let check_condition = self.construct_binary_op_function(&lexpr, &rexpr, "eq")?;
+        let on_conds = self.build_in_subquery_conditions(&lexpr, &np_schema.columns, mark_in_operand)?;
+
+        // The inner join rewrite adds a DISTINCT that groups by the inner key's
+        // collation. If that groups values differently from the join comparison,
+        // the rewrite can change the result. See TestCollateSubQuery.
+        let mut rhs_collation = np_schema.columns[0]
+            .ret_type
+            .as_ref()
+            .map_or_else(String::new, |ty| ty.collation_name().to_owned());
+        if l_len > 1 {
+            // Preserve the row-level check: the former RHS ROW used the connection collation.
+            rhs_collation = self.env.ctx.connection_charset_info().1.to_owned();
+        }
+        let lhs_collation = lexpr.static_type().map_or("", |ty| ty.collation_name());
+        let collations_compatible = tidb_datatype::compatible_collate(lhs_collation, &rhs_collation);
 
         let cor_cols = extract_cor_columns_by_schema_4_logical_plan(&mut np, &outer_schema);
         let mut no_decorrelate = is_no_decorrelate(
@@ -1863,13 +1836,13 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         }
 
         let mut plan = if can_rewrite_to_join_agg && !self.env.flags.enable_correlate_subquery {
-            self.build_in_subquery_join_agg(outer, np, &lexpr, check_condition, l_len)?
+            self.build_in_subquery_join_agg(outer, np, &lexpr, on_conds, l_len)?
         } else {
             let semi_rewrite = hint_flags & HINT_FLAG_SEMI_JOIN_REWRITE > 0;
             let mut plan = self.build_semi_apply(
                 outer,
                 np,
-                &into_cnf_items(check_condition),
+                &on_conds,
                 as_scalar,
                 not,
                 semi_rewrite,
@@ -1895,13 +1868,40 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         Ok(plan)
     }
 
+    /// Go `buildInSubqueryConditions` (dfb1cb4001a): one `EQ` per IN
+    /// column. When both operands are non-null, an ordinary equality
+    /// suffices; otherwise both sides are marked, so a projection
+    /// elimination that replaces the inner column with a constant keeps the
+    /// outer column's mark and the `EQ` NULL-aware.
+    fn build_in_subquery_conditions(
+        &mut self,
+        left: &Expression,
+        inner_cols: &[Column],
+        mark_in_operand: bool,
+    ) -> Result<Vec<Expression>, RewriteError> {
+        let mut on_conds = Vec::with_capacity(inner_cols.len());
+        for (i, col) in inner_cols.iter().enumerate() {
+            let mut lhs = left.clone();
+            if inner_cols.len() > 1 {
+                lhs = get_func_arg(left, i).cloned().unwrap_or_else(|| left.clone());
+            }
+            let mut rhs = Expression::Column(col.clone());
+            if mark_in_operand && (!expr_not_null(&lhs) || !expr_not_null(&rhs)) {
+                lhs = set_expr_column_in_operand(lhs);
+                rhs = mark_in_operand_expr(rhs);
+            }
+            on_conds.push(self.construct_binary_op_function(&lhs, &rhs, "eq")?);
+        }
+        Ok(on_conds)
+    }
+
     /// The `outer JOIN DISTINCT(inner)` half of [`Self::handle_in_subquery`].
     fn build_in_subquery_join_agg(
         &mut self,
         outer: LogicalPlan,
         np: LogicalPlan,
         lexpr: &Expression,
-        check_condition: Expression,
+        mut on_conds: Vec<Expression>,
         l_len: usize,
     ) -> Result<LogicalPlan, RewriteError> {
         let np_schema = np.schema().ok_or(RewriteError::MissingSchema)?.clone();
@@ -1930,13 +1930,12 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         // planner_bridge::physical_dml_source_plan_with_allocators).
         let mut distinct_child = np;
         let mut distinct_len = np_schema.len();
-        let mut join_condition = check_condition.clone();
 
         // Go: when `=` injected a cast on the right, DISTINCT must run on the
         // CAST value, not the raw one, or two raw values that become equal
         // after the cast would multiply the outer rows.
         if l_len == 1 {
-            if let Expression::ScalarFunction(eq_cond) = &check_condition {
+            if let Expression::ScalarFunction(eq_cond) = &on_conds[0] {
                 if eq_cond.func_name.lowercase() == "eq" && eq_cond.args.len() == 2 {
                     let rhs = &eq_cond.args[1];
                     if !matches!(rhs, Expression::Column(_)) && expr_from_schema(rhs, &np_schema) {
@@ -1955,7 +1954,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                         );
                         distinct_child = proj;
                         distinct_len = 1;
-                        join_condition = self.construct_binary_op_function(
+                        on_conds[0] = self.construct_binary_op_function(
                             lexpr,
                             &Expression::Column(proj_col),
                             "eq",
@@ -1980,7 +1979,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             let builder = self.env.builder();
             let opts = SubstituteOptions::new(&builder);
             join.attach_on_conds(
-                &into_cnf_items(join_condition),
+                &on_conds,
                 &outer_schema,
                 &agg_schema,
                 &opts,

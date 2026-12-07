@@ -2982,7 +2982,6 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                             not,
                             true,
                             hint_flags,
-                            true,
                             treat_as_exists,
                         ) {
                             Ok(plan) => Lowered::Applied(plan),
@@ -3306,7 +3305,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 let mut rewriter = self.expression_rewriter();
                 rewriter.ctx_stack_append(left.clone(), FieldName::default());
                 let plan = rewriter
-                    .handle_in_subquery(outer, &left, inner, *not, false, hint_flags, true, true)?;
+                    .handle_in_subquery(outer, &left, inner, *not, false, hint_flags, true)?;
                 Ok((plan, true))
             }
             Expr::Exists { subquery, not } => {

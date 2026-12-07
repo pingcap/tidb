@@ -1651,3 +1651,31 @@ fn a_correlated_row_subquery_compares_as_a_row() {
         [["1", "1"], ["1", "3"], ["2", "1"], ["2", "3"]]
     );
 }
+
+/// Go `handleInSubquery`'s collation guard (`collate.CompatibleCollate`, see
+/// `TestCollateSubQuery`; dfb1cb4001a's form): the IN-to-join rewrite adds a
+/// DISTINCT that groups by the inner key's collation, so incompatible
+/// operand collations keep the semi join (gorun-master captures). A row IN
+/// compares against the connection collation, which `utf8mb4_bin` matches.
+#[test]
+fn in_subquery_with_incompatible_collations_stays_a_semi_join() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (a varchar(10) COLLATE utf8mb4_bin)").unwrap();
+    session.run("CREATE TABLE s (b varchar(10) COLLATE utf8mb4_general_ci)").unwrap();
+    session.run("CREATE TABLE s2 (b varchar(10) COLLATE utf8mb4_bin)").unwrap();
+    let joins = |session: &mut Session, sql: &str| -> Vec<String> {
+        row_text(session.run(&format!("EXPLAIN FORMAT='brief' {sql}")))
+            .into_iter()
+            .filter(|row| row[0].contains("Join"))
+            .map(|row| row[4].clone())
+            .collect()
+    };
+    let plan = joins(&mut session, "SELECT * FROM t WHERE a IN (SELECT b FROM s)");
+    assert_eq!(plan, ["semi join, left side:TableReader, equal:[eq(test.t.a, test.s.b)]"], "{plan:?}");
+    let plan = joins(&mut session, "SELECT * FROM t WHERE (a, a) IN (SELECT b, b FROM s2)");
+    assert_eq!(plan, ["inner join, equal:[eq(test.t.a, test.s2.b)]"], "{plan:?}");
+    // The row form checks against the connection collation, not the inner
+    // column's: a general_ci inner column still takes the inner join.
+    let plan = joins(&mut session, "SELECT * FROM t WHERE (a, a) IN (SELECT b, b FROM s)");
+    assert_eq!(plan, ["inner join, equal:[eq(test.t.a, test.s.b)]"], "{plan:?}");
+}
