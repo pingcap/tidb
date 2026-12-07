@@ -665,6 +665,61 @@ func TestFlashbackClusterWithAffinityChanges(t *testing.T) {
 		"cannot verify affinity groups in PD")
 	cli.unsupportedAffinityAPI.Store(false)
 
+	// If ALTER TABLE ... AFFINITY = '' failed its best-effort PD delete and a
+	// subsequent DROP DATABASE still records HasAffinityTables = true because of
+	// another affinity table, delete-range GC would clean up the leftover group
+	// via AllDroppedTableIDs (including partitions dropped after clearing
+	// affinity). Flashback must reject while rolling back gc_delete_range would
+	// lose that cleanup entry.
+	tk.MustExec("create database db_leftover")
+	tk.MustExec("create table db_leftover.t1(a int) affinity = 'table'")
+	time.Sleep(10 * time.Millisecond)
+	leftoverTS, err := store.GetOracle().GetTimestamp(context.Background(), &oracle.Option{})
+	require.NoError(t, err)
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/injectSafeTS",
+		fmt.Sprintf("return(%v)", oracle.GoTimeToTS(oracle.GetTimeFromTS(leftoverTS).Add(10*time.Second))))
+	tk.MustExec("create table db_leftover.t2(a int) affinity = 'table'")
+	t2IDStr := tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema='db_leftover' and table_name='t2'").Rows()[0][0].(string)
+	t2ID, err := strconv.ParseInt(t2IDStr, 10, 64)
+	require.NoError(t, err)
+	t2Group := ddl.GetTableAffinityGroupID(store.GetCodec(), t2ID)
+	cli.failDelete.Store(true)
+	tk.MustExec("alter table db_leftover.t2 affinity = ''")
+	cli.failDelete.Store(false)
+	tk.MustExec("drop database db_leftover")
+	leftoverFlashbackSQL := fmt.Sprintf("flashback cluster to timestamp '%s'", oracle.GetTimeFromTS(leftoverTS).Format(types.TimeFSPFormat))
+	leftoverErr := tk.ExecToErr(leftoverFlashbackSQL)
+	require.ErrorContains(t, leftoverErr, fmt.Sprintf("Detected affinity group %s dropped during", t2Group))
+	require.ErrorContains(t, leftoverErr, "still waiting for cleanup")
+	require.NoError(t, affinity.DeleteGroups(context.Background(), []string{t2Group}))
+	require.NoError(t, tk.ExecToErr(leftoverFlashbackSQL))
+
+	tk.MustExec("create database db_leftover_part")
+	tk.MustExec("create table db_leftover_part.t1(a int) affinity = 'table'")
+	time.Sleep(10 * time.Millisecond)
+	leftoverPartTS, err := store.GetOracle().GetTimestamp(context.Background(), &oracle.Option{})
+	require.NoError(t, err)
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/injectSafeTS",
+		fmt.Sprintf("return(%v)", oracle.GoTimeToTS(oracle.GetTimeFromTS(leftoverPartTS).Add(10*time.Second))))
+	tk.MustExec("create table db_leftover_part.tp(a int) affinity = 'partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
+	tpTbl, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr("db_leftover_part"), ast.NewCIStr("tp"))
+	require.NoError(t, err)
+	tpMeta := tpTbl.Meta()
+	p0Group := ddl.GetPartitionAffinityGroupID(store.GetCodec(), tpMeta.ID, tpMeta.Partition.Definitions[0].ID)
+	p1Group := ddl.GetPartitionAffinityGroupID(store.GetCodec(), tpMeta.ID, tpMeta.Partition.Definitions[1].ID)
+	cli.failDelete.Store(true)
+	tk.MustExec("alter table db_leftover_part.tp affinity = ''")
+	cli.failDelete.Store(false)
+	require.NoError(t, affinity.DeleteGroups(context.Background(), []string{p1Group}))
+	tk.MustExec("alter table db_leftover_part.tp drop partition p0")
+	tk.MustExec("drop database db_leftover_part")
+	leftoverPartFlashbackSQL := fmt.Sprintf("flashback cluster to timestamp '%s'", oracle.GetTimeFromTS(leftoverPartTS).Format(types.TimeFSPFormat))
+	leftoverPartErr := tk.ExecToErr(leftoverPartFlashbackSQL)
+	require.ErrorContains(t, leftoverPartErr, fmt.Sprintf("Detected affinity group %s dropped during", p0Group))
+	require.ErrorContains(t, leftoverPartErr, "still waiting for cleanup")
+	require.NoError(t, affinity.DeleteGroups(context.Background(), []string{p0Group}))
+	require.NoError(t, tk.ExecToErr(leftoverPartFlashbackSQL))
+
 	// The cleanup entry of a table dropped before the flashback point stays, so
 	// the flashback does not need PD, and neither does DROP DATABASE of a
 	// database without affinity tables.
@@ -729,11 +784,11 @@ func TestFlashbackClusterWithAffinityChanges(t *testing.T) {
 		require.ErrorContains(t, err, "still waiting for cleanup")
 	}
 
-	// Missing pre-drop database metadata fails closed instead of treating the
-	// dropped database as having no affinity tables.
+	// Missing pre-drop database metadata fails closed instead of treating a
+	// legacy dropped database as having no affinity tables.
 	tk.MustExec("create database db_missing_meta")
 	tk.MustExec("create table db_missing_meta.x(a int) affinity = 'table'")
-	err := flashbackAfterFn(func() {
+	err = flashbackAfterFn(func() {
 		tk.MustExec("drop database db_missing_meta")
 		jobIDStr := tk.MustQuery("admin show ddl jobs 1 where job_type='drop schema'").Rows()[0][0].(string)
 		jobID, err := strconv.ParseInt(jobIDStr, 10, 64)
@@ -744,33 +799,42 @@ func TestFlashbackClusterWithAffinityChanges(t *testing.T) {
 			if err != nil {
 				return err
 			}
+			args, err := model.GetFinishedDropSchemaArgs(job)
+			if err != nil {
+				return err
+			}
 			diff, err := m.GetSchemaDiff(job.BinlogInfo.SchemaVersion)
 			if err != nil {
 				return err
 			}
 			const missingSchemaID = int64(1 << 40)
 			job.SchemaID = missingSchemaID
+			job.FillFinishedArgs(&model.DropSchemaArgs{
+				AllDroppedTableIDs: args.AllDroppedTableIDs,
+				HasAffinityTables:  nil,
+			})
 			diff.SchemaID = missingSchemaID
 			if err := m.SetSchemaDiff(diff); err != nil {
 				return err
 			}
-			return m.AddHistoryDDLJob(job, false)
+			return m.AddHistoryDDLJob(job, true)
 		})
 		require.NoError(t, err)
 	})
 	require.ErrorContains(t, err, "schema metadata missing before drop database job")
 
 	// An earlier TRUNCATE PARTITION keeps its cleanup entry for the old
-	// partition group; a later DROP DATABASE resolves only the live partitions
-	// from pre-drop metadata and checks PD once by group IDs without prefix scans.
+	// partition group in jobsBefore (marking it covered), while a later DROP
+	// DATABASE queries PD once by prefix and reuses that snapshot for retired
+	// checks without a second ID-based request.
 	tk.MustExec("create database db_part")
 	tk.MustExec("create table db_part.p(a int) affinity = 'partition' partition by hash(a) partitions 2")
 	tk.MustExec("alter table db_part.p truncate partition p0")
 	getBefore := cli.getCalls.Load()
 	prefixBefore := cli.getPrefixCalls.Load()
 	require.NoError(t, flashbackAfter("drop database db_part"))
-	require.Equal(t, getBefore+1, cli.getCalls.Load())
-	require.Equal(t, prefixBefore, cli.getPrefixCalls.Load())
+	require.Equal(t, getBefore, cli.getCalls.Load())
+	require.Equal(t, prefixBefore+1, cli.getPrefixCalls.Load())
 
 	// Recycle-bin interactions across flashbackTS:
 	// 1. Recovering and re-dropping an affinity table whose PD group still exists
