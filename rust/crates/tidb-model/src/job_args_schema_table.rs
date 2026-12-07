@@ -530,6 +530,11 @@ pub struct DropSchemaArgs {
         skip_serializing_if = "field_shared_slice_is_empty"
     )]
     pub all_dropped_table_ids: GoField<GoSharedSlice<i64>>,
+    /// Go master `HasAffinityTables` (6cc48a0c639): whether the dropped schema
+    /// had any affinity table; `None` is unknown, such as a job finalized or
+    /// re-encoded by an older TiDB.
+    #[serde(rename = "has_affinity_tables", default, skip_serializing_if = "field_is_default")]
+    pub has_affinity_tables: GoField<Option<bool>>,
 }
 
 impl JobArgs for DropSchemaArgs {
@@ -564,10 +569,14 @@ impl JobArgs for DropSchemaArgs {
 impl FinishedJobArgs for DropSchemaArgs {
     fn get_finished_args_v1(value: Option<&GoShared<Self>>, _job: &Job) -> GoSharedSlice<GoAny> {
         let value = value.expect("nil *DropSchemaArgs receiver").read();
-        GoSharedSlice::from_vec(vec![typed_value_any(
+        let mut args = vec![typed_value_any(
             builtin_type("[]int64", GoTypeKind::Slice),
             value.all_dropped_table_ids.get(),
-        )])
+        )];
+        if let Some(has_affinity_tables) = value.has_affinity_tables.get() {
+            args.push(ColumnDefaultValue::Bool(has_affinity_tables).into());
+        }
+        GoSharedSlice::from_vec(args)
     }
 }
 
@@ -588,6 +597,10 @@ pub fn get_finished_drop_schema_args(
         decoder.decode(
             &value.read().all_dropped_table_ids,
             builtin_type("[]int64", GoTypeKind::Slice),
+        )?;
+        decoder.decode(
+            &value.read().has_affinity_tables,
+            builtin_type("bool", GoTypeKind::Bool).pointer_to(),
         )?;
         decoder.finish(job);
         Ok(Some(value))

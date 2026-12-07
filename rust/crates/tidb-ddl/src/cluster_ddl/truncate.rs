@@ -315,9 +315,9 @@ pub(super) fn on_truncate_table(
     // Create the new affinity groups first (critical: a failure cancels).
     // A cancelled job's `deleteAffinityGroupsOfCancelledJob` deletes the
     // replacement groups, including groups PD created before it failed. The
-    // old table's groups stay until this step commits, since a later failure
-    // can still cancel the job and restore the old table;
-    // `cleanup_truncate_table_affinity_groups_after_commit` deletes them.
+    // old table's groups stay until delete-range GC removes them after the
+    // GC safe point, so flashback/recover can retain them (Go master
+    // 6cc48a0c639).
     if info.affinity.is_some() {
         crate::ddl_affinity::create_table_affinity_groups_in_pd(&info, &[])
             .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
@@ -404,54 +404,3 @@ fn truncate_table_by_reassign_partition_ids(
     Ok(pids)
 }
 
-/// Go `cleanupTruncateTableAffinityGroupsAfterCommit`: once a TRUNCATE TABLE
-/// job has committed as done, the replaced table's groups go. Best effort:
-/// a failure leaves an unused group on the old table id.
-pub(super) fn cleanup_truncate_table_affinity_groups_after_commit(job: &mut tidb_model::Job) {
-    let Some(new_info) = job
-        .binlog_info
-        .as_ref()
-        .and_then(|binlog| binlog.read().table_info.clone())
-        .map(|info| info.read().clone_like_go())
-    else {
-        return;
-    };
-    if new_info.affinity.is_none() {
-        return;
-    }
-    let args = match tidb_model::get_finished_truncate_table_args(job) {
-        Ok(Some(args)) => args,
-        Ok(None) => return,
-        Err(error) => {
-            tidb_ddl_logutil::ddl_logger().warn(
-                "failed to decode truncate table args for post-commit affinity cleanup",
-                &[
-                    tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                ],
-            );
-            return;
-        }
-    };
-    // TRUNCATE TABLE keeps the affinity level, and the job's table id is the
-    // old table's.
-    let old_info = TableInfo {
-        id: job.table_id,
-        name: new_info.name.clone(),
-        affinity: new_info.affinity.clone(),
-        ..TableInfo::default()
-    };
-    let old_definitions =
-        crate::ddl_affinity::partition_definitions_from_ids(&args.read().old_partition_ids.get().snapshot());
-    if let Err(error) =
-        crate::ddl_affinity::delete_table_affinity_groups_with_timeout(&old_info, Some(&old_definitions))
-    {
-        tidb_ddl_logutil::ddl_logger().warn(
-            "failed to delete old affinity groups from PD",
-            &[
-                tidb_log::Field::new("error", tidb_log::Value::Str(error)),
-                tidb_log::Field::new("tableID", tidb_log::Value::I64(old_info.id)),
-            ],
-        );
-    }
-}

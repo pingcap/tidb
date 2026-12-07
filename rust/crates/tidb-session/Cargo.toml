@@ -227,6 +227,7 @@ tidb-syssession = { path = "../tidb-syssession" }
 tidb-resolve = { path = "../tidb-resolve" }
 
 [dev-dependencies]
+tidb-ddl-label = { path = "../tidb-ddl-label" }
 tidb-planner-util = { path = "../tidb-planner-util" }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-session = { path = ".", features = ["testkit"] }

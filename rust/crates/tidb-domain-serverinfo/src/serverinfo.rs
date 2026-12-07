@@ -94,6 +94,15 @@ pub struct StaticInfo {
     /// rolling upgrade from activating read-only mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub schema_read_only: bool,
+    /// Go `DisableRPC` (3c54db9b782): this process must not be selected as a
+    /// TiDB RPC target. Only read here (the GC affinity topology check).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_rpc: bool,
+    /// Go master `GCAffinityGroups` (6cc48a0c639): this node's GC worker
+    /// deletes retired PD affinity groups during delete-range GC; older
+    /// nodes omit it, and DDL then deletes retired groups post-commit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gc_affinity_groups: bool,
 }
 
 impl std::fmt::Debug for StaticInfo {
@@ -114,6 +123,8 @@ impl std::fmt::Debug for StaticInfo {
             .field("server_id_getter", &self.server_id_getter.is_some())
             .field("json_server_id", &self.json_server_id)
             .field("schema_read_only", &self.schema_read_only)
+            .field("disable_rpc", &self.disable_rpc)
+            .field("gc_affinity_groups", &self.gc_affinity_groups)
             .finish()
     }
 }
@@ -123,6 +134,12 @@ impl StaticInfo {
     #[must_use]
     pub fn is_assumed(&self) -> bool {
         !self.assumed_keyspace.is_empty()
+    }
+
+    /// Go `IsDisableRPC`.
+    #[must_use]
+    pub fn is_disable_rpc(&self) -> bool {
+        self.disable_rpc
     }
 }
 
@@ -258,6 +275,8 @@ mod tests {
                 server_id_getter: Some(std::sync::Arc::new(|| 42)),
                 json_server_id: 0,
                 schema_read_only: false,
+                disable_rpc: false,
+                gc_affinity_groups: false,
             },
             dynamic_info: DynamicInfo {
                 labels: [("foo".to_owned(), "bar".to_owned())].into_iter().collect(),

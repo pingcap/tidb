@@ -38,6 +38,7 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-session = { path = "../tidb-session" }
 tidb-ddl = { path = "../tidb-ddl" }
 tidb-ddl-label = { path = "../tidb-ddl-label" }
+tidb-domain-affinity = { path = "../tidb-domain-affinity" }
 chrono.workspace = true
 serde_json = { workspace = true }
 tikv-client.workspace = true

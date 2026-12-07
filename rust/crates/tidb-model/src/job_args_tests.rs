@@ -188,6 +188,7 @@ fn drop_schema_submission_and_finished_shapes_are_independent() {
     let args = GoShared::new(DropSchemaArgs {
         fk_check: GoField::new(true),
         all_dropped_table_ids: GoField::new(GoSharedSlice::from_vec_with_capacity(vec![3, 5], 4)),
+        ..Default::default()
     });
     let mut submission = Job {
         version: JobVersion::V1,
@@ -948,6 +949,7 @@ pub(crate) fn first_source_getter_matrix_round_trips_values_in_both_versions() {
         let drop_args = GoShared::new(DropSchemaArgs {
             fk_check: GoField::new(true),
             all_dropped_table_ids: GoField::new(GoSharedSlice::from_vec(vec![1, 2])),
+            ..Default::default()
         });
         let mut drop_job = encoded_job(version, ActionType::ACTION_DROP_SCHEMA, drop_args.clone());
         assert!(get_drop_schema_args(&mut drop_job)
@@ -1380,6 +1382,36 @@ pub(crate) fn go_test_drop_schema_args() {
             decoded.read().all_dropped_table_ids.get().snapshot(),
             [1, 2]
         );
+        // Go master 6cc48a0c639: an unknown HasAffinityTables adds nothing.
+        assert_eq!(decoded.read().has_affinity_tables.get(), None);
+        let raw = job.raw_args.as_ref().map(crate::PersistedRawJson::get).unwrap_or_default();
+        if version == JobVersion::V1 {
+            let slots: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+            assert_eq!(slots.len(), 1, "unknown-affinity V1 DropSchemaArgs must stay 1 slot");
+        } else {
+            assert!(!raw.contains("has_affinity_tables"), "{raw}");
+        }
+    }
+    for has_affinity in [false, true] {
+        for version in [JobVersion::V1, JobVersion::V2] {
+            let args = GoShared::new(DropSchemaArgs {
+                all_dropped_table_ids: GoField::new(GoSharedSlice::from_vec(vec![10, 11, 12])),
+                has_affinity_tables: GoField::new(Some(has_affinity)),
+                ..Default::default()
+            });
+            let mut job = encoded_finished_job(version, ActionType::ACTION_DROP_SCHEMA, args);
+            let decoded = get_finished_drop_schema_args(&mut job).unwrap().unwrap();
+            assert_eq!(decoded.read().all_dropped_table_ids.get().snapshot(), [10, 11, 12]);
+            assert_eq!(decoded.read().has_affinity_tables.get(), Some(has_affinity));
+            // Re-encoding after GetFinishedDropSchemaArgs (as finishDDLJob
+            // does) preserves HasAffinityTables.
+            let bytes = job.encode(true).unwrap();
+            let mut again = Job::default();
+            again.decode(&bytes).unwrap();
+            let decoded = get_finished_drop_schema_args(&mut again).unwrap().unwrap();
+            assert_eq!(decoded.read().all_dropped_table_ids.get().snapshot(), [10, 11, 12]);
+            assert_eq!(decoded.read().has_affinity_tables.get(), Some(has_affinity));
+        }
     }
 }
 

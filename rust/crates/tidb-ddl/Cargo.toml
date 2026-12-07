@@ -72,6 +72,7 @@ tidb-filter = { path = "../tidb-filter" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-worker-stack = { path = "../tidb-worker-stack" }
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-sessionctx = { path = "../tidb-sessionctx" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }

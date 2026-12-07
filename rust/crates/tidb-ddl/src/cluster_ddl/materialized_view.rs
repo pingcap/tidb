@@ -3607,8 +3607,8 @@ const MVIEW_CUTOVER_PURGE_LOCK_TIMEOUT: std::time::Duration = std::time::Duratio
 
 /// Go master `(*worker).cleanupMViewOutOfPlaceCutoverAfterCommit`, as a
 /// done cutover job finishes: best effort, each failure only logged -- the
-/// old view's refresh alert row, its affinity group and its TiFlash sync
-/// progress.
+/// old view's refresh alert row and its TiFlash sync progress (its affinity
+/// group waits for delete-range GC, Go master 6cc48a0c639).
 pub(super) fn cleanup_mview_out_of_place_cutover_after_commit(
     job: &tidb_model::Job,
     session: &crate::job_txn::StepSession,
@@ -3643,19 +3643,6 @@ pub(super) fn cleanup_mview_out_of_place_cutover_after_commit(
                 tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
             ],
         );
-    }
-    // Go master 5b1bb528c61: only an old view that had affinity owns a group.
-    if args.old_mview_has_affinity {
-        let group = crate::ddl_affinity::get_table_affinity_group_id(old);
-        if let Err(error) = tidb_domain_affinity::delete_groups_with_retry(&[group]) {
-            warn(
-                "failed to delete old materialized view affinity group after cutover",
-                vec![
-                    tidb_log::Field::new("tableID", tidb_log::Value::I64(old)),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                ],
-            );
-        }
     }
     // "Stage-1 MVs and MLogs are non-partitioned. Retain their progress
     // until cutover commits, then remove the entries for both retired

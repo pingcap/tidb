@@ -75,6 +75,8 @@ impl_go_json_merge_object!(DropSchemaArgs, destination, map, key, {
             8,
             GoSliceElementLayout::NoPointers,
         ))?;
+    } else if go_json_field_matches(&key, "has_affinity_tables") {
+        *destination.has_affinity_tables.write() = map.next_value::<Option<bool>>()?;
     } else {
         ignore_unknown(&mut map)?;
     }

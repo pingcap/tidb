@@ -262,6 +262,21 @@ fn newly_requested_groups(requested: &AffinityGroups, original: &AffinityGroups)
         .collect()
 }
 
+/// Go `latestHistoryJobByType`: the newest of the last 20 history jobs of
+/// `action`.
+fn latest_history_job_by_type(tk: &mut crate::testkit::TestKit, action: ActionType) -> Job {
+    for row in tk.must_query("select hex(job_meta) from mysql.tidb_ddl_history order by job_id desc limit 20").rows().to_vec() {
+        let hex = &row[0];
+        let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        let mut job = Job::default();
+        job.decode(&bytes).unwrap();
+        if job.type_ == action {
+            return job;
+        }
+    }
+    panic!("history job not found: action={action:?}");
+}
+
 fn json(info: &Option<TableInfo>) -> String {
     serde_json::to_string(info).unwrap()
 }
@@ -427,7 +442,12 @@ fn test_affinity_truncate_partition_failure() {
     s.tk.must_exec("admin check table p");
     require_affinity_groups_with_label_rules(&s.cli, &s.groups_of(&after), true, "the new groups must exist");
     let old_id = tidb_ddl::ddl_affinity::get_partition_affinity_group_id(before.id, definitions(&before)[0].id);
-    assert!(tidb_domain_affinity::get_groups(&[old_id]).unwrap().is_empty());
+    // Go master 6cc48a0c639: the old partition's group stays until
+    // delete-range GC.
+    assert!(
+        tidb_domain_affinity::get_groups(&[old_id.clone()]).unwrap().contains_key(&old_id),
+        "old partition affinity group must stay until delete-range GC"
+    );
     let end_key = tidb_tablecodec::table_key::encode_table_prefix(definitions(&before)[0].id + 1)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -553,7 +573,7 @@ fn test_affinity_truncate_table_cancel_keeps_original_groups() {
             s.tk.must_query("select * from t").check(Vec::<String>::new());
             let truncated = s.table_info("t");
             require_affinity_groups_with_label_rules(&s.cli, &s.groups_of(&truncated), true, "committed truncate must create the new groups");
-            require_affinity_groups_with_label_rules(&s.cli, &original_groups, false, "committed truncate must delete the original groups");
+            require_affinity_groups_with_label_rules(&s.cli, &original_groups, true, "committed truncate must keep the original groups until delete-range GC");
         }
     }
 }
@@ -667,18 +687,17 @@ fn with_affinity(info: &TableInfo, level: &str) -> TableInfo {
     info
 }
 
-/// Go `TestAffinityMViewOutOfPlaceCutoverCleanup` (5b1bb528c61): the
-/// post-commit cleanup deletes the retired view's group only when the
-/// retired view had affinity, whatever the shadow carries, and a failed
-/// deletion does not undo the cutover.
+/// Go master `TestAffinityMViewOutOfPlaceCutoverCleanup` (5b1bb528c61,
+/// 6cc48a0c639): the cutover records whether the retired view had affinity
+/// (whatever the shadow carries) and defers deleting its group to
+/// delete-range GC, which resolves exactly that group from the job.
 #[test]
 fn test_affinity_mview_out_of_place_cutover_cleanup() {
-    for (name, old_affinity, shadow_affinity, fail_delete) in [
-        ("without_affinity", false, false, false),
-        ("with_affinity", true, true, false),
-        ("shadow_only", false, true, false),
-        ("old_only", true, false, false),
-        ("cleanup_failure", true, true, true),
+    for (name, old_affinity, shadow_affinity) in [
+        ("without_affinity", false, false),
+        ("with_affinity", true, true),
+        ("shadow_only", false, true),
+        ("old_only", true, false),
     ] {
         let mut s = new_affinity_ddl_test();
         s.tk.must_exec("set tidb_mview_enable = on");
@@ -734,7 +753,6 @@ fn test_affinity_mview_out_of_place_cutover_cleanup() {
             old_mv.id
         ));
         s.cli.delete_calls.store(0, Ordering::SeqCst);
-        s.cli.fail_delete.store(fail_delete, Ordering::SeqCst);
         let args = tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
             old_mview_id: old_mv.id,
             shadow_table_id: shadow.id,
@@ -750,22 +768,28 @@ fn test_affinity_mview_out_of_place_cutover_cleanup() {
             .with_ddl_query("REFRESH MATERIALIZED VIEW mv COMPLETE OUT OF PLACE".to_owned());
         ddl.refresh_materialized_view_complete_out_of_place_cutover(s.schema_id, "test", "mv", args, &context)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
-        s.cli.fail_delete.store(false, Ordering::SeqCst);
-        assert_eq!(s.table_info("mv").id, shadow.id, "{name}: cleanup failure must not undo cutover");
+        assert_eq!(s.table_info("mv").id, shadow.id, "{name}: cutover must promote shadow table");
+        assert_eq!(
+            s.cli.delete_calls.load(Ordering::SeqCst),
+            0,
+            "{name}: cutover must defer affinity group deletion to delete-range GC"
+        );
+        let mut cutover_job = latest_history_job_by_type(&mut s.tk, ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER);
+        let cutover_args = tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut cutover_job)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cutover_args.read().old_mview_has_affinity, old_affinity, "{name}");
+        let resolved = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(&tidb_ddl_label::CodecV1, &cutover_job).unwrap();
         if old_affinity {
-            assert!(s.cli.delete_calls.load(Ordering::SeqCst) > 0, "{name}");
+            assert_eq!(resolved, [tidb_ddl::ddl_affinity::get_table_affinity_group_id(old_mv.id)], "{name}");
             require_affinity_groups_with_label_rules(
                 &s.cli,
                 &s.groups_of(&old_mv),
-                fail_delete,
-                "only the retired MV's group is eligible for cleanup",
+                true,
+                "retired MV's group must stay until delete-range GC",
             );
         } else {
-            assert_eq!(
-                s.cli.delete_calls.load(Ordering::SeqCst),
-                0,
-                "{name}: an MV without affinity must not issue deletion RPCs"
-            );
+            assert!(resolved.is_empty(), "{name}: {resolved:?}");
         }
         if shadow_affinity {
             require_affinity_groups_with_label_rules(

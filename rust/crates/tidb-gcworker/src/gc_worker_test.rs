@@ -2488,3 +2488,199 @@ fn test_gc_placement_rules_for_create_materialized_view_rollback() {
         }
     }
 }
+
+/// Go master `gcAffinityMockPDClient` (6cc48a0c639).
+#[derive(Default)]
+struct GcAffinityMockPdClient {
+    groups: Mutex<BTreeMap<String, usize>>,
+    delete_err: Mutex<Option<tidb_domain_affinity::PdHttpError>>,
+    prefix_err: Mutex<Option<tidb_domain_affinity::PdHttpError>>,
+    delete_calls: AtomicUsize,
+}
+
+impl GcAffinityMockPdClient {
+    fn seed(&self, ids: &[&str]) {
+        let mut groups = self.groups.lock().unwrap();
+        for id in ids {
+            groups.insert((*id).to_owned(), 1);
+        }
+    }
+    fn has(&self, id: &str) -> bool {
+        self.groups.lock().unwrap().contains_key(id)
+    }
+    fn states(&self, ids: impl Iterator<Item = String>) -> tidb_domain_affinity::AffinityGroupStates {
+        let groups = self.groups.lock().unwrap();
+        ids.filter_map(|id| {
+            groups.get(&id).map(|count| {
+                let mut state = tidb_domain_affinity::AffinityGroupState::default();
+                state.group.id = id.clone();
+                state.range_count = *count as i64;
+                (id, state)
+            })
+        })
+        .collect()
+    }
+}
+
+impl tidb_domain_affinity::PdAffinityClient for GcAffinityMockPdClient {
+    fn create_affinity_groups(
+        &self,
+        groups: &tidb_domain_affinity::AffinityGroups,
+        _: bool,
+        _: &BTreeMap<String, String>,
+    ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        {
+            let mut held = self.groups.lock().unwrap();
+            for (id, ranges) in groups {
+                held.insert(id.clone(), ranges.len());
+            }
+        }
+        Ok(self.states(groups.keys().cloned()))
+    }
+    fn get_affinity_groups(&self, ids: &[String]) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        Ok(self.states(ids.iter().cloned()))
+    }
+    fn get_affinity_groups_by_prefix(&self, prefix: &str) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        if let Some(error) = self.prefix_err.lock().unwrap().clone() {
+            return Err(error);
+        }
+        let ids: Vec<String> = self.groups.lock().unwrap().keys().filter(|id| id.starts_with(prefix)).cloned().collect();
+        Ok(self.states(ids.into_iter()))
+    }
+    fn update_affinity_group_policies(&self, ids: &[String], _: &str) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        Ok(self.states(ids.iter().cloned()))
+    }
+    fn batch_delete_affinity_groups(&self, ids: &[String], _: bool) -> Result<(), tidb_domain_affinity::PdHttpError> {
+        self.delete_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = self.delete_err.lock().unwrap().clone() {
+            return Err(error);
+        }
+        let mut groups = self.groups.lock().unwrap();
+        for id in ids {
+            groups.remove(id);
+        }
+        Ok(())
+    }
+}
+
+/// A finished DROP TABLE history job of `table_id` with `affinity`.
+fn drop_table_history_job(job_id: i64, table_id: i64, affinity: Option<&str>, old_partition_ids: Vec<i64>) -> tidb_model::Job {
+    let mut job = tidb_model::Job::default();
+    job.version = tidb_model::JobVersion::V2;
+    job.id = job_id;
+    job.type_ = tidb_model::ActionType::ACTION_DROP_TABLE;
+    job.table_id = table_id;
+    job.binlog_info = Some(tidb_model::GoShared::new(tidb_model::HistoryInfo::default()));
+    let info = tidb_model::TableInfo {
+        id: table_id,
+        affinity: affinity.and_then(|level| tidb_model::new_table_affinity_info_with_level(level).unwrap()).map(tidb_model::GoShared::new),
+        ..Default::default()
+    };
+    job.finish_table_job(tidb_model::JobState::DONE, tidb_model::SchemaState::NONE, 1, Some(tidb_model::GoShared::new(info)));
+    job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropTableArgs {
+        old_partition_ids,
+        ..Default::default()
+    })));
+    let bytes = job.encode(true).unwrap();
+    let mut decoded = tidb_model::Job::default();
+    decoded.decode(&bytes).unwrap();
+    decoded
+}
+
+/// Go master `TestDoGCAffinityGroups` (6cc48a0c639): a retired job's groups
+/// go once per job and GC round; a non-affinity job asks PD nothing; a
+/// transient failure is cached for the round and retried by the next one;
+/// an older PD without the API does not block GC.
+#[test]
+fn test_do_gc_affinity_groups() {
+    let s = create_gc_worker_suite();
+    let cli = Arc::new(GcAffinityMockPdClient::default());
+    tidb_domain_affinity::init_manager(Some(Arc::clone(&cli) as Arc<dyn tidb_domain_affinity::PdAffinityClient>));
+    let current_job = Arc::new(Mutex::new(None::<tidb_model::Job>));
+    let _history = {
+        let current_job = Arc::clone(&current_job);
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob", move |arg| {
+            let (_, dst) = arg.downcast_mut::<(i64, Option<tidb_model::Job>)>().expect("(job id, job)");
+            *dst = current_job.lock().unwrap().clone();
+        })
+    };
+    let mut session = s.sessions.create_session();
+    let range = |job_id: i64, element_id: i64| DelRangeTask { job_id, element_id, start_key: Vec::new(), end_key: Vec::new() };
+    let table_group = tidb_ddl::ddl_affinity::get_table_affinity_group_id;
+    let partition_group = tidb_ddl::ddl_affinity::get_partition_affinity_group_id;
+
+    // A non-affinity table makes zero PD calls.
+    *current_job.lock().unwrap() = Some(drop_table_history_job(101, 10, None, vec![11]));
+    let cache = Mutex::new(HashMap::new());
+    do_gc_affinity_groups(session.as_mut(), &range(101, 1), &cache).unwrap();
+    assert_eq!(cli.delete_calls.load(Ordering::SeqCst), 0);
+    assert!(cache.lock().unwrap().contains_key(&101));
+
+    // A dropped partitioned table, deduplicated by job across its ranges.
+    let (g1, g2) = (partition_group(20, 21), partition_group(20, 22));
+    cli.seed(&[&g1, &g2]);
+    *current_job.lock().unwrap() = Some(drop_table_history_job(102, 20, Some("partition"), vec![21, 22]));
+    let cache = Mutex::new(HashMap::new());
+    let before = cli.delete_calls.load(Ordering::SeqCst);
+    for element_id in 1..=8 {
+        do_gc_affinity_groups(session.as_mut(), &range(102, element_id), &cache).unwrap();
+    }
+    assert_eq!(cli.delete_calls.load(Ordering::SeqCst), before + 1);
+    assert!(!cli.has(&g1) && !cli.has(&g2));
+
+    // A transient PD error is cached within the round, retried by the next.
+    let g40 = table_group(40);
+    cli.seed(&[&g40]);
+    *current_job.lock().unwrap() = Some(drop_table_history_job(107, 40, Some("table"), Vec::new()));
+    *cli.delete_err.lock().unwrap() = Some(tidb_domain_affinity::PdHttpError::Message(
+        "request pd http api failed with status: '503 Service Unavailable', body: 'busy'".to_owned(),
+    ));
+    let before = cli.delete_calls.load(Ordering::SeqCst);
+    let same_round = Mutex::new(HashMap::new());
+    do_gc_affinity_groups(session.as_mut(), &range(107, 1), &same_round).unwrap_err();
+    assert!(same_round.lock().unwrap()[&107].is_err());
+    assert!(cli.has(&g40));
+    do_gc_affinity_groups(session.as_mut(), &range(107, 2), &same_round).unwrap_err();
+    assert_eq!(cli.delete_calls.load(Ordering::SeqCst), before + 1, "the cached failure issues no other PD call");
+    *cli.delete_err.lock().unwrap() = None;
+    let next_round = Mutex::new(HashMap::new());
+    do_gc_affinity_groups(session.as_mut(), &range(107, 1), &next_round).unwrap();
+    assert!(next_round.lock().unwrap()[&107].is_ok());
+    assert!(!cli.has(&g40));
+
+    // An older PD without the affinity API (404) does not block GC.
+    let not_found = tidb_domain_affinity::PdHttpError::Message(
+        "request pd http api failed with status: '404 Not Found', body: '404 page not found'".to_owned(),
+    );
+    let g41 = table_group(41);
+    cli.seed(&[&g41]);
+    *current_job.lock().unwrap() = Some(drop_table_history_job(108, 41, Some("table"), Vec::new()));
+    *cli.delete_err.lock().unwrap() = Some(not_found.clone());
+    let cache = Mutex::new(HashMap::new());
+    do_gc_affinity_groups(session.as_mut(), &range(108, 1), &cache).unwrap();
+    *cli.delete_err.lock().unwrap() = None;
+    assert!(cache.lock().unwrap()[&108].is_ok());
+
+    // DROP DATABASE lists the namespace's groups; an older PD's 404 there too.
+    let mut drop_db = tidb_model::Job::default();
+    drop_db.version = tidb_model::JobVersion::V2;
+    drop_db.id = 1080;
+    drop_db.type_ = tidb_model::ActionType::ACTION_DROP_SCHEMA;
+    drop_db.state = tidb_model::JobState::DONE;
+    drop_db.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropSchemaArgs {
+        all_dropped_table_ids: tidb_model::GoField::new(vec![41_i64].into()),
+        has_affinity_tables: tidb_model::GoField::new(Some(true)),
+        ..Default::default()
+    })));
+    let bytes = drop_db.encode(true).unwrap();
+    let mut decoded = tidb_model::Job::default();
+    decoded.decode(&bytes).unwrap();
+    *current_job.lock().unwrap() = Some(decoded.clone());
+    *cli.prefix_err.lock().unwrap() = Some(not_found);
+    do_gc_affinity_groups(session.as_mut(), &range(1080, 1), &Mutex::new(HashMap::new())).unwrap();
+    *cli.prefix_err.lock().unwrap() = None;
+    // With PD answering, the dropped table's group goes.
+    do_gc_affinity_groups(session.as_mut(), &range(1080, 1), &Mutex::new(HashMap::new())).unwrap();
+    assert!(!cli.has(&g41));
+    tidb_domain_affinity::init_manager(None);
+}

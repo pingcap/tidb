@@ -3210,14 +3210,14 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
                 ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => {
                     materialized_view::cleanup_mview_out_of_place_cutover_after_commit(&active.job, &session, start_ts);
                 }
-                ActionType::ACTION_TRUNCATE_TABLE => {
-                    truncate::cleanup_truncate_table_affinity_groups_after_commit(&mut active.job);
-                }
                 ActionType::ACTION_ALTER_TABLE_AFFINITY => {
                     alter_table::cleanup_alter_table_affinity_groups_after_commit(&mut active.job);
                 }
                 _ => {}
             }
+            // Go master 6cc48a0c639: retired groups wait for delete-range GC,
+            // unless a serving TiDB cannot GC them.
+            crate::ddl_affinity::cleanup_retired_affinity_groups_for_mixed_cluster(&active.job);
         }
         // Go `finishDDLJob`'s `finishRecoverTable` / `finishRecoverSchema` /
         // `finishFlashbackCluster`.
@@ -4487,28 +4487,11 @@ fn plan_persisted_drop_schema_job_step(
         // Go `metaMut.ListTables(job.SchemaID)`.
         let tables = meta.tables(db_info.id).map_err(meta_error)?;
         meta.drop_database(db_info.id).map_err(meta_error)?;
-        // Go `onDropSchema`'s `collectTableAffinityGroupIDs` and
-        // `batchDeleteTableAffinityGroups`: best effort, logged.
-        let mut affinity_group_ids = std::collections::BTreeSet::new();
-        let mut affinity_err = None;
-        for table in &tables {
-            if table.affinity.is_some() && affinity_err.is_none() {
-                affinity_err = crate::ddl_affinity::collect_table_affinity_group_ids(table, &mut affinity_group_ids).err();
-            }
-        }
-        let affinity_err = match affinity_err {
-            None => crate::ddl_affinity::batch_delete_table_affinity_groups(&affinity_group_ids).err(),
-            error => error,
-        };
-        if let Some(error) = affinity_err {
-            tidb_ddl_logutil::ddl_logger().warn(
-                "failed to delete affinity groups for batch tables, but operation will continue",
-                &[
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error)),
-                    tidb_log::Field::new("databaseID", tidb_log::Value::I64(db_info.id)),
-                ],
-            );
-        }
+        // Go master 6cc48a0c639: keep the affinity groups until delete-range
+        // GC so flashback/recover can retain the dropped database's groups
+        // (`doGCAffinityGroups` removes them later); the job records whether
+        // any table had affinity.
+        let has_affinity_tables = tables.iter().any(|table| table.affinity.is_some());
         // Go `onDropSchema`'s `dropMaskingPoliciesByDBName`: a failure is
         // logged and the drop continues.
         let schema_name = active.job.schema_name.to_string();
@@ -4567,6 +4550,7 @@ fn plan_persisted_drop_schema_job_step(
             .job
             .fill_finished_args(Some(GoShared::new(tidb_model::DropSchemaArgs {
                 all_dropped_table_ids: GoField::new(GoSharedSlice::from_vec(dropped_ids)),
+                has_affinity_tables: GoField::new(Some(has_affinity_tables)),
                 ..tidb_model::DropSchemaArgs::default()
             })));
         active.job.finish_db_job(
@@ -4724,17 +4708,8 @@ fn plan_persisted_drop_table_job_step(
         {
             append_schema_change_mutations(txn, ddl_job_id, &[(-1, SchemaChangeEvent::drop_table(table.clone_like_go()))])?;
         }
-        // Go `onDropTableOrView`'s `deleteTableAffinityGroupsInPD`: best
-        // effort, logged.
-        if let Err(error) = crate::ddl_affinity::delete_table_affinity_groups_in_pd(&table, None) {
-            tidb_ddl_logutil::ddl_logger().error(
-                "failed to delete affinity groups from PD",
-                &[
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error)),
-                    tidb_log::Field::new("tableID", tidb_log::Value::I64(table.id)),
-                ],
-            );
-        }
+        // Go master 6cc48a0c639: keep the affinity groups until delete-range
+        // GC so flashback/recover can retain the dropped table's groups.
         // Go master: a dropped log's purge schedule row goes with it.
         if table.materialized_view_log.is_some() {
             materialized_view::delete_materialized_view_log_purge_info(txn, table.id)?;

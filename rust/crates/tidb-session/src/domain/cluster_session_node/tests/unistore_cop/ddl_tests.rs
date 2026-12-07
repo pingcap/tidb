@@ -3016,7 +3016,8 @@ fn ignored_table_options_warn_through_the_parser_as_go_does() {
 
 /// Go `handleTableOptions` / `AlterTableAffinity` record a table's AFFINITY,
 /// the DDL job creates its PD affinity groups through `pkg/domain/affinity`
-/// (the mock manager on unistore) and deletes them when the affinity goes,
+/// (the mock manager on unistore) and deletes them when the affinity goes
+/// (a dropped table's wait for delete-range GC),
 /// partition management on such a table is refused, and a view is not a
 /// BASE TABLE. This node refused the option outright.
 #[test]
@@ -3067,7 +3068,9 @@ fn table_affinity_and_its_groups_as_go_does() {
     );
     assert!(held(&t2_group));
     rows(&mut session, "DROP TABLE test.t2");
-    assert!(!held(&t2_group));
+    // Go master 6cc48a0c639: the dropped table's group stays until
+    // delete-range GC, so FLASHBACK / RECOVER keep it.
+    assert!(held(&t2_group));
 
     rows(
         &mut session,

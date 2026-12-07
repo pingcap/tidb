@@ -1402,20 +1402,9 @@ pub(super) fn on_truncate_table_partition(
                 crate::ddl_affinity::create_table_affinity_groups_in_pd(&info, &[])
                     .map_err(|error| pd_step_error(None, error))?;
             }
-            // The old groups, best effort.
-            if info.affinity.is_some() && !old_definitions.is_empty() {
-                if let Err(error) =
-                    crate::ddl_affinity::delete_table_affinity_groups_in_pd(&info, Some(&old_definitions))
-                {
-                    tidb_ddl_logutil::ddl_logger().error(
-                        "failed to delete old partition affinity groups from PD",
-                        &[
-                            tidb_log::Field::new("error", tidb_log::Value::Str(error)),
-                            tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
-                        ],
-                    );
-                }
-            }
+            // Keep old partition affinity groups until delete-range GC removes
+            // them after the GC safe point, so flashback/recover can retain
+            // them (Go master 6cc48a0c639).
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartFail3").is_some_and(|val| val.bool()) {
                 active.job.error_count += tidb_vardef::ddl_error_count_limit() / 2;
                 return Err(DdlPlanError::Encode("Injected error by truncatePartFail3".to_owned()));

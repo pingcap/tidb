@@ -700,7 +700,8 @@ fn test_materialized_view_out_of_place_cutover_failure_keeps_old_affinity_group(
     assert!(tidb_domain_affinity::get_groups(&[old_group.clone()]).unwrap().contains_key(&old_group));
     cutover(&stack, &mut tk, "mv_cutover_affinity", old_id, shadow_id, 123456790, sources, None, expected).unwrap();
     assert_eq!(id_of(&stack, "mv_cutover_affinity"), shadow_id);
-    assert!(!tidb_domain_affinity::get_groups(&[old_group.clone()]).unwrap().contains_key(&old_group));
+    // Go master 6cc48a0c639: the old view's group stays until delete-range GC.
+    assert!(tidb_domain_affinity::get_groups(&[old_group.clone()]).unwrap().contains_key(&old_group));
 }
 
 #[test]
