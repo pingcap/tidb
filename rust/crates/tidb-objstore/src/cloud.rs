@@ -235,6 +235,10 @@ impl Storage for CloudStorage {
 
     fn uri(&self) -> String {
         match self.flavor {
+            // Go `OSSStore.URI` (773fbc3b160): oss://<bucket>/<prefix>.
+            Flavor::S3 if matches!(self.client, CloudClient::Oss(_)) => {
+                format!("oss://{}/{}", self.bucket, self.bucket_prefix.prefix_str())
+            }
             Flavor::S3 => format!("s3://{}/{}", self.bucket, self.bucket_prefix.prefix_str()),
             // Go `KS3Storage.URI`.
             Flavor::Ks3 => format!("ks3://{}/{}", self.bucket, self.bucket_prefix.prefix_str()),

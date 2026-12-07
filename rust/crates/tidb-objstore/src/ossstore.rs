@@ -415,6 +415,54 @@ mod tests {
         assert!(super::can_use_internal_endpoint("cn-hangzhou", "cn-hangzhou"));
     }
 
+    /// Go `newOSSStorageForTest`: an OSS storage that sends no request.
+    fn new_oss_storage_for_test(s3: &tidb_proto::backup::S3) -> super::CloudStorage {
+        let op = {
+            let _guard = super::RUNTIME.enter();
+            opendal::Operator::new(
+                opendal::services::Oss::default().allow_anonymous().bucket(&s3.bucket).endpoint("http://127.0.0.1:1"),
+            )
+            .unwrap()
+            .finish()
+        };
+        let prefix = crate::storeapi::Prefix::new(&s3.prefix).as_str().to_owned();
+        super::CloudStorage {
+            op,
+            flavor: super::Flavor::S3,
+            bucket: s3.bucket.clone(),
+            raw_prefix: prefix.clone(),
+            bucket_prefix: super::BucketPrefix::new(&s3.bucket, &prefix),
+            access_rec: None,
+            client: super::CloudClient::Oss(super::OssClient {
+                http: crate::s3client::http_client().unwrap(),
+                credentials: std::sync::Arc::new(tidb_oss_sdk::credentials::Credentials::new("", "", "", "", "")),
+                region: super::DEFAULT_REGION.to_owned(),
+                endpoint: String::new(),
+                data_endpoint: String::new(),
+                path_style: false,
+            }),
+        }
+    }
+
+    /// Go `ossstore.TestURI` (773fbc3b160).
+    #[test]
+    fn test_uri() {
+        use crate::storeapi::Storage;
+        for (prefix, uri) in [
+            ("", "oss://bucket/"),
+            ("data", "oss://bucket/data/"),
+            ("data/", "oss://bucket/data/"),
+            ("data/nested%2E", "oss://bucket/data/nested%2E/"),
+        ] {
+            let store = new_oss_storage_for_test(&tidb_proto::backup::S3 {
+                bucket: "bucket".to_owned(),
+                prefix: prefix.to_owned(),
+                ..Default::default()
+            });
+            assert_eq!(store.uri(), uri, "{prefix}");
+        }
+    }
+
     /// Go `trimOSSRegionID`.
     #[test]
     fn test_trim_oss_region_id() {
