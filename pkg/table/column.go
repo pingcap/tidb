@@ -383,9 +383,16 @@ func CastChangingColumnValue(ctx expression.BuildContext, val types.Datum, col *
 	writerLoc := evalCtx.Location()
 	srcIsTS := val.Kind() == types.KindMysqlTime && val.GetMysqlTime().Type() == mysql.TypeTimestamp
 	dstIsTS := col.GetType() == mysql.TypeTimestamp
+	if srcIsTS && dstIsTS {
+		// Both sides are stored in UTC, so the instant is the same in any zone.
+		// Only the precision cast is needed, and it must stay in the writer's
+		// zone because the row encoder converts to UTC with that zone.
+		casted, err := CastColumnValue(ctx, val, col.ColumnInfo, false, false)
+		return casted, errors.Trace(err)
+	}
 	if srcIsTS {
 		// The datum holds the writer's wall clock, the backfill sees the job's.
-		// This applies to every destination type, as in the backfill.
+		// This applies to every non-TIMESTAMP destination, as in the backfill.
 		t := val.GetMysqlTime()
 		if err = t.ConvertTimeZone(writerLoc, jobLoc); err != nil {
 			return val, errors.Trace(err)

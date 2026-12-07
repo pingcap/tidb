@@ -143,3 +143,30 @@ func TestModifyColumnTimestampWriterTimeZoneUniqueCheck(t *testing.T) {
 	tk.MustQuery("select id, ts, hits from ev order by id").Check(testkit.Rows(
 		"1 2023-11-14 22:13:20 0", "2 2023-11-14 22:13:21 7"))
 }
+
+// TIMESTAMP to TIMESTAMP is stored in UTC on both sides, so the writer's and
+// the ALTER session's time zones must not shift the value.
+func TestModifyColumnTimestampToTimestampWriterTimeZone(t *testing.T) {
+	for _, afterBackfill := range []bool{false, true} {
+		name := "before-backfill"
+		if afterBackfill {
+			name = "after-backfill"
+		}
+		t.Run(name, func(t *testing.T) {
+			tk := runModifyColumnWithWriter(t, afterBackfill,
+				[]string{
+					"create table ev (id int primary key, ts timestamp(6), hits int)",
+					"insert into ev values (1, '2024-01-01 00:00:00.123456', 0), (2, '2024-01-01 00:00:01.4', 0)",
+				},
+				[]string{
+					"update ev set hits = hits + 1 where id = 1",
+					"insert into ev values (3, '2024-01-01 08:00:02.123456', 1)",
+					"update ev set ts = '2024-01-01 08:00:03.6' where id = 2",
+				},
+				"alter table ev modify column ts timestamp(0)")
+			tk.MustQuery("select id, ts, hits from ev order by id").Check(testkit.Rows(
+				"1 2024-01-01 00:00:00 1", "2 2024-01-01 00:00:04 0", "3 2024-01-01 00:00:02 1"))
+			tk.MustExec("admin check table ev")
+		})
+	}
+}
