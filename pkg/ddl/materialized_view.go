@@ -2180,6 +2180,7 @@ func (e *executor) RefreshMaterializedViewCompleteOutOfPlaceCutover(
 	expectedLastSuccessReadTSONull bool,
 	nextRefreshUnixSeconds *int64,
 	shouldUpdateNextRefreshUnixSeconds bool,
+	acquireRefreshLock bool,
 ) error {
 	is := e.infoCache.GetLatest()
 	involvingSchemas, err := buildMViewRefreshOutOfPlaceCutoverInvolvingSchemaInfo(context.Background(), is, schemaName, oldMViewID, shadowTableID)
@@ -2204,6 +2205,7 @@ func (e *executor) RefreshMaterializedViewCompleteOutOfPlaceCutover(
 		ExpectedOldMViewRevision: expectedOldMViewRevision, ExpectedLastSuccessReadTSO: expectedLastSuccessReadTSO,
 		ExpectedLastSuccessReadTSONull: expectedLastSuccessReadTSONull, NextRefreshUnixSeconds: nextRefreshUnixSeconds,
 		ShouldUpdateNextRefreshUnixSeconds: shouldUpdateNextRefreshUnixSeconds,
+		AcquireRefreshLock:                 acquireRefreshLock,
 	}
 	return errors.Trace(e.doDDLJob2(ctx, job, args))
 }

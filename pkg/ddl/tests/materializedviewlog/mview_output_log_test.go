@@ -798,6 +798,7 @@ func TestDropMaterializedViewRechecksOwnedLog(t *testing.T) {
 }
 
 func TestMaterializedViewRefreshOutOfPlacePausedDDLQueue(t *testing.T) {
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockMVRefreshOutOfPlaceLockHandoff", "return(true)")
 	t.Run("busy_workers", func(t *testing.T) {
 		store, dom := testkit.CreateMockStoreAndDomain(t)
 		tk := newMViewTestKit(t, store)

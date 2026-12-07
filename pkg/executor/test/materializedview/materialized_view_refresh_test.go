@@ -2880,8 +2880,10 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceUpdatesMLogDependencies(t *tes
 }
 
 func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverFailure(t *testing.T) {
-	for _, stage := range []string{"lock_phases", "refresh_before_submit", "refresh_before_lock", "lock_conflict", "cleanup"} {
+	for _, stage := range []string{"lock_phases", "legacy_lock", "legacy_cutover_failure", "refresh_before_submit", "refresh_before_lock", "lock_conflict", "cleanup"} {
 		t.Run(stage, func(t *testing.T) {
+			legacy := stage == "legacy_lock" || stage == "legacy_cutover_failure"
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockMVRefreshOutOfPlaceLockHandoff", fmt.Sprintf("return(%t)", !legacy))
 			store, dom := testkit.CreateMockStoreAndDomain(t)
 			tk := newMViewTestKit(t, store)
 			tk.MustExec("use test")
@@ -2900,7 +2902,7 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverFailure(t *testing.T) {
 			tkConcurrent.MustExec("use test")
 			defer tkConcurrent.Session().ReleaseAllAdvisoryLocks()
 
-			var shadowUnlocked, buildLocked, queueUnlocked, cutoverLocked, syncLocked, cleanupUnlocked atomic.Bool
+			var shadowUnlocked, buildLocked, queueUnlocked, cutoverLocked, syncLocked, cleanupUnlocked, submitterLockedAtCutover atomic.Bool
 			var attempts atomic.Int32
 			var cutoverID atomic.Int64
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterCreateShadow", func() {
@@ -2939,18 +2941,29 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverFailure(t *testing.T) {
 				}
 			})
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeDeliveryJob", func(job *model.Job) {
+				if job.Type == model.ActionMViewRefreshOutOfPlaceCutover {
+					cutoverID.Store(job.ID)
+					submitterLockedAtCutover.Store(tkConcurrent.Session().IsUsedAdvisoryLock(lockName) != 0)
+				}
 				if job.Type == model.ActionDropMaterializedViewShadow {
 					cleanupUnlocked.Store(tkConcurrent.Session().IsUsedAdvisoryLock(lockName) == 0)
 				}
 			})
 			if stage == "cleanup" {
 				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewOutOfPlaceBuildErrorAfterLoadShadow", `return("mock shadow build failure")`)
+			} else if stage == "legacy_cutover_failure" {
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMViewRefreshOutOfPlaceCutoverBeforeCommitError", "return")
 			}
 
 			err = tk.ExecToErr("refresh materialized view mv complete out of place")
 			require.True(t, shadowUnlocked.Load(), "shadow creation must not hold the refresh lock")
 			require.True(t, buildLocked.Load(), "shadow loading must hold the refresh lock")
-			if stage == "lock_phases" {
+			if stage == "legacy_lock" {
+				require.NoError(t, err)
+				require.True(t, submitterLockedAtCutover.Load(), "legacy submitter must hold the lock through cutover")
+				require.Zero(t, attempts.Load(), "legacy cutover must not acquire the submitter's lock again")
+				require.True(t, syncLocked.Load())
+			} else if stage == "lock_phases" {
 				require.NoError(t, err)
 				require.True(t, queueUnlocked.Load())
 				require.True(t, cutoverLocked.Load())
@@ -2964,6 +2977,11 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverFailure(t *testing.T) {
 				case "cleanup":
 					require.ErrorContains(t, err, "mock shadow build failure")
 					require.True(t, cleanupUnlocked.Load(), "release the build lock before cleanup DDL")
+				case "legacy_cutover_failure":
+					require.ErrorContains(t, err, "error before commit")
+					require.True(t, submitterLockedAtCutover.Load())
+					require.Zero(t, attempts.Load())
+					require.True(t, cleanupUnlocked.Load(), "release the submitter lock before cleanup DDL")
 				default:
 					require.ErrorContains(t, err, "stale LAST_SUCCESS_READ_TSO")
 					if stage == "refresh_before_lock" {

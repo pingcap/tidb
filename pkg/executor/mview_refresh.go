@@ -27,6 +27,8 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -1183,8 +1185,8 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 
 	failpoint.InjectCall("refreshMaterializedViewOutOfPlaceAfterCreateShadow")
 	failpoint.Inject("pauseRefreshMaterializedViewOutOfPlaceAfterCreateShadow", func() {})
-	// DDL queue waits must not prevent other refreshes. Serialize only the
-	// shadow build here; the cutover worker acquires its own refresh lock.
+	// Serialize the shadow build here. Matching builds can hand the lock to
+	// the cutover worker; mixed builds retain it in this session until cutover.
 	releaseLock, err := acquireMVRefreshAdvisoryLock(refreshSctx, schemaName, tblInfo)
 	if err != nil {
 		return 0, err
@@ -1259,10 +1261,15 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 	}
 	failpoint.InjectCall("refreshMaterializedViewOutOfPlaceAfterBuildDataLoad", buildReadTSO)
 	failpoint.Inject("pauseRefreshMaterializedViewOutOfPlaceAfterBuildDataLoad", func() {})
-	if err := releaseLock(); err != nil {
-		return 0, err
+	// An older owner does not acquire the refresh lock. Keep the submitter's
+	// lock through cutover until every registered node has the same build.
+	acquireRefreshLock := canHandoffMVRefreshLock(kctx)
+	if acquireRefreshLock {
+		if err := releaseLock(); err != nil {
+			return 0, err
+		}
+		failpoint.InjectCall("refreshMaterializedViewOutOfPlaceAfterReleaseBuildLock")
 	}
-	failpoint.InjectCall("refreshMaterializedViewOutOfPlaceAfterReleaseBuildLock")
 	var shadowTableID int64
 	expectedOldMViewRevision := tblInfo.Revision
 	if err := observeMVRefreshStep(e.stepObserver, stepSet.dataChangeOutOfPlaceCutover, func() error {
@@ -1299,7 +1306,7 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 			return err
 		}
 		ddlExecutor, ok := domain.GetDomain(e.Ctx()).DDLExecutor().(interface {
-			RefreshMaterializedViewCompleteOutOfPlaceCutover(sessionctx.Context, int64, ast.CIStr, ast.CIStr, int64, int64, uint64, []model.MViewRefreshSource, *uint64, uint64, bool, *int64, bool) error
+			RefreshMaterializedViewCompleteOutOfPlaceCutover(sessionctx.Context, int64, ast.CIStr, ast.CIStr, int64, int64, uint64, []model.MViewRefreshSource, *uint64, uint64, bool, *int64, bool, bool) error
 		})
 		if !ok {
 			return errors.New("materialized view complete out-of-place refresh is not supported")
@@ -1318,6 +1325,7 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 			lockedRefreshInfo.lastSuccessReadTSONull,
 			nextRefreshUnixSeconds,
 			shouldUpdateNextRefreshUnixSeconds,
+			acquireRefreshLock,
 		); err != nil {
 			return err
 		}
@@ -1329,6 +1337,40 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 	}
 	applyMVRefreshStmtResult(refreshSctx.GetSessionVars().StmtCtx, shadowLoadStmtResult)
 	return buildReadTSO, nil
+}
+
+func canHandoffMVRefreshLock(ctx context.Context) bool {
+	failpoint.Inject("mockMVRefreshOutOfPlaceLockHandoff", func(val failpoint.Value) {
+		failpoint.Return(val.(bool))
+	})
+	localInfo, err := infosync.GetServerInfo()
+	if err != nil {
+		logutil.Logger(ctx).Warn("failed to get local build for materialized view lock handoff; retain submitter lock", zap.Error(err))
+		return false
+	}
+	if localInfo == nil {
+		return false
+	}
+	serverInfos, err := infosync.GetAllServerInfo(ctx)
+	if err != nil {
+		logutil.Logger(ctx).Warn("failed to get server builds for materialized view lock handoff; retain submitter lock", zap.Error(err))
+		return false
+	}
+	return mvRefreshOutOfPlaceBuildsMatch(localInfo.VersionInfo, serverInfos)
+}
+
+func mvRefreshOutOfPlaceBuildsMatch(local serverinfo.VersionInfo, servers map[string]*serverinfo.ServerInfo) bool {
+	if local.Version == "" || local.GitHash == "" || local.GitHash == "None" || len(servers) == 0 {
+		return false
+	}
+	// Include every registered participant, conservatively retaining the lock
+	// when a different build could take over the queued cutover job.
+	for _, info := range servers {
+		if info == nil || info.VersionInfo != local {
+			return false
+		}
+	}
+	return true
 }
 
 func applyMVMaintenanceMemQuota(sessVars *variable.SessionVars, targetMemQuota int64, bestEffort bool) (func(), error) {
