@@ -205,6 +205,12 @@ impl ClusterTopology {
             .is_empty();
         for info in self.syncer.get_all_server_info()?.into_values() {
             let info = info.static_info;
+            // Go `GetTiDBServerInfo` (3c54db9b782): skip processes that
+            // register server info but cannot receive TiDB RPC, such as
+            // standalone BR. Their address is not a cluster endpoint.
+            if info.is_disable_rpc() {
+                continue;
+            }
             let version = if custom_version {
                 info.version_info.version.clone()
             } else {

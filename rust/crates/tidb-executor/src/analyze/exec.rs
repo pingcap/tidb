@@ -231,8 +231,9 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         };
         let rpc_addrs: Vec<String> = servers
             .values()
-            // Go `config.UnavailableIP`, which `buildTiDBMemCopTasks` skips too.
-            .filter(|server| server.static_info.ip != "<nil>")
+            // Go 3c54db9b782: skip processes that register server info but
+            // cannot receive TiDB RPC, such as standalone BR.
+            .filter(|server| !server.static_info.is_disable_rpc())
             .map(|server| {
                 // In-process test domains can register server info without
                 // starting a TiDB RPC listener.

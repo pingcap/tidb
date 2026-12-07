@@ -1090,7 +1090,7 @@ impl tidb_kv::Client for LocalTiDbCopClient {
             if syncer
                 .get_all_server_info()?
                 .into_values()
-                .any(|server| server.static_info.id != local_id && server.static_info.ip != "<nil>")
+                .any(|server| server.static_info.id != local_id && !server.static_info.is_disable_rpc())
             {
                 return Err("TiDB peer RPC client is not installed".into());
             }

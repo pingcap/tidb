@@ -1472,6 +1472,25 @@ fn tidb_servers_info_reports_this_node() {
 /// `GetStoreServerInfo` reads the store's own PD client (a Go mock store
 /// answers `tikv|store1|`); the PD and microservice retrievers find no etcd
 /// members.
+/// Go `TestSkipNonServingTiDBRPCNodesForTiDBTypeCoprocessor` (3c54db9b782):
+/// a process that registers server info with `disable_rpc` (standalone BR)
+/// is neither a TiDB coprocessor target nor a CLUSTER_INFO row.
+#[test]
+fn non_serving_tidb_rpc_nodes_are_skipped() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(7304)).expect("session opens");
+    rows(&mut session, "use test");
+    let _br = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+        r#"return(`{"br":{"ddl_id":"br","ip":"","listening_port":4000,"status_port":10080,"version":"8.0.11-TiDB-v8.5.0","disable_rpc":true}}`)"#,
+    );
+    let slow = rows(&mut session, "select * from information_schema.cluster_slow_query");
+    assert!(displayed(rows(&mut session, "show warnings")).is_empty());
+    assert!(slow.is_empty());
+    // cluster_info is the address source for config/log/metrics fanout.
+    assert!(displayed(rows(&mut session, "select instance from information_schema.cluster_info where type = 'tidb'")).is_empty());
+}
+
 #[test]
 fn cluster_info_reports_this_node() {
     let (stack, _users) = cop_backed_stack();

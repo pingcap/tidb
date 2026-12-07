@@ -987,13 +987,13 @@ pub fn peer_cluster_table_rows(
     let discovered = syncer.get_all_server_info().map_err(DriverError::unsupported)?;
     if !discovered
         .values()
-        .any(|server| server.static_info.id == local_id && server.static_info.ip != "<nil>")
+        .any(|server| server.static_info.id == local_id && !server.static_info.is_disable_rpc())
     {
         rows.clear();
     }
     let servers: Vec<_> = discovered
         .into_values()
-        .filter(|server| server.static_info.id != local_id && server.static_info.ip != "<nil>")
+        .filter(|server| server.static_info.id != local_id && !server.static_info.is_disable_rpc())
         .collect();
     if servers.is_empty() {
         return Ok((rows, Vec::new()));
