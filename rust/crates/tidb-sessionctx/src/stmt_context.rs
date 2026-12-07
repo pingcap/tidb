@@ -578,17 +578,23 @@ impl Drop for FreezeGuard<'_> {
 
 struct CachedStmtCtxSlots {
     entries: [Option<Arc<StmtContextData>>; 2],
+    /// Go `StatementContext.cache.{MemTracker, DiskTracker}` for each of the
+    /// two `cachedStmtCtx[2]` slots (`pkg/sessionctx/stmtctx/stmtctx.go:428-434, 1078-1088`).
+    trackers: [Option<(Arc<tidb_memory::Tracker>, Arc<tidb_memory::Tracker>)>; 2],
     created: [bool; 2],
     last_slot: usize,
+    last_tracker_slot: usize,
 }
 
 impl Default for CachedStmtCtxSlots {
     fn default() -> Self {
         Self {
             entries: [None, None],
+            trackers: [None, None],
             created: [false, false],
             // Start at 1 so the first statement acquires slot 0, then 1, then 0...
             last_slot: 1,
+            last_tracker_slot: 1,
         }
     }
 }
@@ -640,6 +646,56 @@ impl CachedStmtCtx {
     #[must_use]
     pub fn ref_count(&self) -> &ReferenceCount {
         &self.pool.ref_count
+    }
+
+    /// Initializes the statement memory and disk trackers backed by the two
+    /// `cachedStmtCtx[2]` slots (Go `StatementContext.InitMemTracker` and
+    /// `InitDiskTracker`, `pkg/sessionctx/stmtctx/stmtctx.go:428-434, 1078-1088`).
+    ///
+    /// Alternates across the two session slots so `ProcessInfo` can keep
+    /// observing the preceding statement's tracker while the next statement
+    /// re-initializes the other slot in place via [`tidb_memory::Tracker::init_in_place`].
+    /// Falls back to fresh [`tidb_memory::Tracker::new`] allocations whenever
+    /// `RefCountOfStmtCtx.TryFreeze()` fails or any observer/cursor/child still
+    /// holds a reference to that slot's tracker.
+    #[must_use]
+    pub fn init_statement_trackers(
+        &self,
+        label: i64,
+        bytes_limit: i64,
+    ) -> (Arc<tidb_memory::Tracker>, Arc<tidb_memory::Tracker>) {
+        if !self.pool.ref_count.try_freeze() {
+            return (
+                tidb_memory::Tracker::new(label, bytes_limit),
+                tidb_memory::Tracker::new(label, bytes_limit),
+            );
+        }
+        let _freeze = FreezeGuard(&self.pool.ref_count);
+
+        let mut slots = self
+            .pool
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next_idx = 1 - slots.last_tracker_slot;
+        slots.last_tracker_slot = next_idx;
+        match &mut slots.trackers[next_idx] {
+            Some((mem, disk)) => {
+                if !tidb_memory::Tracker::init_in_place(mem, label, bytes_limit) {
+                    *mem = tidb_memory::Tracker::new(label, bytes_limit);
+                }
+                if !tidb_memory::Tracker::init_in_place(disk, label, bytes_limit) {
+                    *disk = tidb_memory::Tracker::new(label, bytes_limit);
+                }
+                (Arc::clone(mem), Arc::clone(disk))
+            }
+            slot @ None => {
+                let mem = tidb_memory::Tracker::new(label, bytes_limit);
+                let disk = tidb_memory::Tracker::new(label, bytes_limit);
+                *slot = Some((Arc::clone(&mem), Arc::clone(&disk)));
+                (mem, disk)
+            }
+        }
     }
 
     /// Acquires a query `StmtContext` from the session's 2-slot cache
@@ -9876,6 +9932,62 @@ mod tests {
         assert!(!shared.read_from_table_cache());
         assert!(!shared.short_point_get());
         assert!(!shared.preserve_found_rows());
+    }
+
+    #[test]
+    fn cached_stmt_ctx_init_statement_trackers_alternates_two_slots_and_guards_observers() {
+        let cache = CachedStmtCtx::new();
+        let (mem0, disk0) = cache.init_statement_trackers(tidb_memory::LABEL_FOR_SQL_TEXT, -1);
+        let ptr_mem0 = Arc::as_ptr(&mem0);
+        let ptr_disk0 = Arc::as_ptr(&disk0);
+        let _ = mem0.consume(128);
+        // Simulate ProcessInfo holding slot 0 while statement 2 starts.
+        let process_info_held = Arc::clone(&mem0);
+        drop(mem0);
+        drop(disk0);
+
+        let (mem1, disk1) = cache.init_statement_trackers(tidb_memory::LABEL_FOR_SQL_TEXT, -1);
+        let ptr_mem1 = Arc::as_ptr(&mem1);
+        let ptr_disk1 = Arc::as_ptr(&disk1);
+        assert_ne!(ptr_mem1, ptr_mem0);
+        assert_ne!(ptr_disk1, ptr_disk0);
+        // Statement 2 publishes mem1 into ProcessInfo, releasing mem0.
+        let process_info_held = {
+            drop(process_info_held);
+            Arc::clone(&mem1)
+        };
+        drop(mem1);
+        drop(disk1);
+
+        // Statement 3 reuses slot 0 in place with zeroed state.
+        let (mem2, disk2) = cache.init_statement_trackers(tidb_memory::LABEL_FOR_SQL_TEXT, -1);
+        assert_eq!(Arc::as_ptr(&mem2), ptr_mem0);
+        assert_eq!(Arc::as_ptr(&disk2), ptr_disk0);
+        assert_eq!(mem2.bytes_consumed(), 0);
+        drop(process_info_held);
+
+        // While slot 0 is still held (e.g. open cursor), wrap-around allocates fresh
+        // trackers without mutating the retained ones.
+        let (mem3, disk3) = cache.init_statement_trackers(tidb_memory::LABEL_FOR_SQL_TEXT, -1);
+        assert_eq!(Arc::as_ptr(&mem3), ptr_mem1);
+        assert_eq!(Arc::as_ptr(&disk3), ptr_disk1);
+        drop(mem3);
+        drop(disk3);
+
+        let (mem4, disk4) = cache.init_statement_trackers(tidb_memory::LABEL_FOR_SQL_TEXT, -1);
+        assert_ne!(Arc::as_ptr(&mem4), ptr_mem0);
+        assert_ne!(Arc::as_ptr(&disk4), ptr_disk0);
+        drop(mem2);
+        drop(disk2);
+        drop(mem4);
+        drop(disk4);
+
+        // Frozen ref_count falls back to fresh allocations without mutating slots.
+        assert!(cache.ref_count().try_increase());
+        let (mem_obs, disk_obs) = cache.init_statement_trackers(tidb_memory::LABEL_FOR_SQL_TEXT, -1);
+        assert_ne!(Arc::as_ptr(&mem_obs), ptr_mem1);
+        assert_ne!(Arc::as_ptr(&disk_obs), ptr_disk1);
+        cache.ref_count().decrease();
     }
 }
 

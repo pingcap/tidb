@@ -169,15 +169,57 @@ const BYTE_SIZE_MB: i64 = 1 << 20;
 const BYTE_SIZE_KB: i64 = 1 << 10;
 const BYTE_SIZE: i64 = 1;
 
-#[derive(Default)]
+enum SlotAction {
+    /// Default hard-limit `LogOnExceed`, materialized lazily only on first
+    /// trigger or inspection (mirroring Go `StatementContext.cache.LogOnExceed`,
+    /// which avoids heap-allocating a `LogOnExceed` when a tracker never exceeds
+    /// its quota).
+    DefaultLog,
+    Explicit(Option<ArcAction>),
+}
+
+impl SlotAction {
+    fn materialize(&mut self) -> &mut Option<ArcAction> {
+        if matches!(self, Self::DefaultLog) {
+            *self = Self::Explicit(Some(Arc::new(super::LogOnExceed::default())));
+        }
+        match self {
+            Self::Explicit(action) => action,
+            Self::DefaultLog => unreachable!(),
+        }
+    }
+}
+
 struct ActionSlot {
-    action: Mutex<Option<ArcAction>>,
+    action: Mutex<SlotAction>,
+}
+
+impl Default for ActionSlot {
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl ActionSlot {
+    const fn default_log() -> Self {
+        Self {
+            action: Mutex::new(SlotAction::DefaultLog),
+        }
+    }
+
+    const fn empty() -> Self {
+        Self {
+            action: Mutex::new(SlotAction::Explicit(None)),
+        }
+    }
+
     /// Go's `tryAction`: drop finished links, then fire.
     fn try_action(&self, tracker: &Arc<Tracker>) {
-        let mut slot = lock_unpoison(&self.action);
+        let mut guard = lock_unpoison(&self.action);
+        if matches!(&*guard, SlotAction::Explicit(None)) {
+            return;
+        }
+        let slot = guard.materialize();
         while let Some(action) = slot.clone() {
             if !action.is_finished() {
                 break;
@@ -540,15 +582,13 @@ impl Tracker {
         Self::new_inner(label, bytes_limit, true)
     }
 
-    fn new_inner(label: i64, bytes_limit: i64, is_global: bool) -> Arc<Tracker> {
-        Arc::new(Tracker {
+    fn build(label: i64, bytes_limit: i64, is_global: bool) -> Tracker {
+        Tracker {
             parent: Mutex::new(Weak::new()),
             has_parent: AtomicBool::new(false),
             children: Mutex::new(Children::default()),
-            action_for_hard_limit: ActionSlot {
-                action: Mutex::new(Some(Arc::new(super::LogOnExceed::default()))),
-            },
-            action_for_soft_limit: ActionSlot::default(),
+            action_for_hard_limit: ActionSlot::default_log(),
+            action_for_soft_limit: ActionSlot::empty(),
             // Go NewTracker retains the initial limit even when it is disabled.
             bytes_limit: AtomicI64::new(bytes_limit),
             label: AtomicI64::new(label),
@@ -563,7 +603,109 @@ impl Tracker {
             has_arbitration: AtomicBool::new(false),
             arbitration: Mutex::new(None),
             await_alloc: Mutex::new(None),
-        })
+        }
+    }
+
+    fn new_inner(label: i64, bytes_limit: i64, is_global: bool) -> Arc<Tracker> {
+        Arc::new(Self::build(label, bytes_limit, is_global))
+    }
+
+    fn can_clear_orphan_subtree(self: &Arc<Self>) -> bool {
+        let children = self.children.lock();
+        let mut child_weak_refs = 0usize;
+        for list in children.values() {
+            for child in list {
+                if Arc::strong_count(child) != 1 {
+                    return false;
+                }
+                if child.has_parent.load(SeqCst)
+                    && std::ptr::eq(child.parent.lock().as_ptr(), Arc::as_ptr(self))
+                {
+                    child_weak_refs += 1;
+                }
+                if !child.can_clear_orphan_subtree() {
+                    return false;
+                }
+                if child.has_arbitration.load(SeqCst) {
+                    return false;
+                }
+            }
+        }
+        Arc::weak_count(self) == child_weak_refs && Arc::strong_count(self) == 1
+    }
+
+    fn try_clear_orphan_children(self: &Arc<Self>) -> bool {
+        let dropped = {
+            let mut children = self.children.lock();
+            let mut child_weak_refs = 0usize;
+            for list in children.values() {
+                for child in list {
+                    if Arc::strong_count(child) != 1 {
+                        return false;
+                    }
+                    if child.has_parent.load(SeqCst)
+                        && std::ptr::eq(child.parent.lock().as_ptr(), Arc::as_ptr(self))
+                    {
+                        child_weak_refs += 1;
+                    }
+                    if !child.can_clear_orphan_subtree() {
+                        return false;
+                    }
+                    if child.has_arbitration.load(SeqCst) {
+                        return false;
+                    }
+                }
+            }
+            if Arc::weak_count(self) != child_weak_refs
+                || Arc::strong_count(self) != 1
+                || self.has_parent.load(SeqCst)
+                || self.has_arbitration.load(SeqCst)
+            {
+                return false;
+            }
+            std::mem::take(&mut *children)
+        };
+        drop(dropped);
+        true
+    }
+
+    /// Re-initializes a cached `Arc<Tracker>` in place (Go `memory.InitTracker`
+    /// on a `StatementContext.cache.{MemTracker, DiskTracker}` already zeroed by
+    /// `StatementContext.Reset`; `pkg/sessionctx/stmtctx/stmtctx.go:428-434, 663, 1078-1088`
+    /// and `pkg/util/memory/tracker.go:147-166`).
+    ///
+    /// Succeeds only when `slot` has no parent attachment, no active arbitrator
+    /// registration, and no other strong or weak handles. Overwriting
+    /// `*tracker = Self::build(...)` guarantees at compile time that every field
+    /// of `Tracker` — including `action_for_hard_limit`, `killer`, `arbitration`,
+    /// and `await_alloc` — is exhaustively reset to the exact initial state of
+    /// [`Tracker::new`]. Returns `false` without mutating `slot` or its children
+    /// if `slot` is a global tracker or any live observer, parent, arbitrator,
+    /// or child handle remains.
+    pub fn init_in_place(slot: &mut Arc<Self>, label: i64, bytes_limit: i64) -> bool {
+        if slot.is_global || Arc::strong_count(slot) != 1 {
+            return false;
+        }
+        if slot.has_parent.load(SeqCst) || slot.has_arbitration.load(SeqCst) {
+            return false;
+        }
+        if Arc::weak_count(slot) > 0 && !slot.try_clear_orphan_children() {
+            return false;
+        }
+        let Some(tracker) = Arc::get_mut(slot) else {
+            return false;
+        };
+        // Re-check under exclusive ownership (`strong == 1 && weak == 0`) so a
+        // concurrent `Weak::upgrade` that attached a global parent or arbitrator
+        // before dropping its handle cannot be silently overwritten.
+        if tracker.is_global
+            || tracker.has_parent.load(SeqCst)
+            || tracker.has_arbitration.load(SeqCst)
+        {
+            return false;
+        }
+        *tracker = Self::build(label, bytes_limit, false);
+        true
     }
 
     /// Selects the owner-level transport for SQL-killer failures discovered
@@ -713,25 +855,28 @@ impl Tracker {
 
     /// Sets the hard-limit action (Go `SetActionOnExceed`).
     pub fn set_action_on_exceed(&self, a: Option<ArcAction>) {
-        *lock_unpoison(&self.action_for_hard_limit.action) = a;
+        *lock_unpoison(&self.action_for_hard_limit.action) = SlotAction::Explicit(a);
     }
 
     /// Sets a new hard-limit action with the old one as fallback, merged by
     /// priority (Go `FallbackOldAndSetNewAction`).
     pub fn fallback_old_and_set_new_action(&self, a: ArcAction) {
-        let mut slot = lock_unpoison(&self.action_for_hard_limit.action);
+        let mut guard = lock_unpoison(&self.action_for_hard_limit.action);
+        let slot = guard.materialize();
         *slot = rearrange_fallback(Some(a), slot.take());
     }
 
     /// The soft-limit variant (Go `FallbackOldAndSetNewActionForSoftLimit`).
     pub fn fallback_old_and_set_new_action_for_soft_limit(&self, a: ArcAction) {
-        let mut slot = lock_unpoison(&self.action_for_soft_limit.action);
+        let mut guard = lock_unpoison(&self.action_for_soft_limit.action);
+        let slot = guard.materialize();
         *slot = rearrange_fallback(Some(a), slot.take());
     }
 
     /// Go `GetFallbackForTest`.
     pub fn get_fallback_for_test(&self, ignore_finished: bool) -> Option<ArcAction> {
-        let mut slot = lock_unpoison(&self.action_for_hard_limit.action);
+        let mut guard = lock_unpoison(&self.action_for_hard_limit.action);
+        let slot = guard.materialize();
         if let Some(a) = slot.clone() {
             if a.is_finished() && ignore_finished {
                 *slot = a.get_fallback();
@@ -742,14 +887,17 @@ impl Tracker {
 
     /// Unbinds both actions (Go `UnbindActions`).
     pub fn unbind_actions(&self) {
-        *lock_unpoison(&self.action_for_soft_limit.action) = None;
-        *lock_unpoison(&self.action_for_hard_limit.action) = None;
+        *lock_unpoison(&self.action_for_soft_limit.action) = SlotAction::Explicit(None);
+        *lock_unpoison(&self.action_for_hard_limit.action) = SlotAction::Explicit(None);
     }
 
     /// Removes one action from the hard-limit chain by identity (Go
     /// `UnbindActionFromHardLimit`).
     pub fn unbind_action_from_hard_limit(&self, to_unbind: &ArcAction) {
-        let mut slot = lock_unpoison(&self.action_for_hard_limit.action);
+        let mut guard = lock_unpoison(&self.action_for_hard_limit.action);
+        let SlotAction::Explicit(slot) = &mut *guard else {
+            return;
+        };
         let mut prev: Option<ArcAction> = None;
         let mut current = slot.clone();
         while let Some(a) = current {
@@ -2153,5 +2301,177 @@ mod tests {
         tracker.consume(1).unwrap();
         tracker.unbind_actions();
         assert!(tracker.get_fallback_for_test(false).is_none());
+    }
+
+    #[test]
+    fn init_in_place_exhaustively_resets_and_guards_live_handles() {
+        let mut slot = Tracker::new(10, 100);
+        let ptr = Arc::as_ptr(&slot);
+
+        // Mutate every observable tracker dimension, including firing a custom action,
+        // lowering the bytes_limit, setting session_id/root flags, killer state, and
+        // attaching both a dead child and a live child.
+        slot.session_id.store(77, SeqCst);
+        slot.is_root_tracker_of_sess.store(true, SeqCst);
+        slot.set_kill_signal_transport(KillSignalTransport::Deferred);
+        let fired = Arc::new(AtomicU64::new(0));
+        let fired_clone = Arc::clone(&fired);
+        let custom = Arc::new(LogOnExceed::default());
+        custom.set_log_hook(Box::new(move |_| {
+            fired_clone.fetch_add(1, SeqCst);
+        }));
+        slot.set_action_on_exceed(Some(custom));
+        let _ = slot.consume(150);
+        assert_eq!(fired.load(SeqCst), 1);
+        slot.killer.send_kill_signal(KillSignal::QueryInterrupted);
+        slot.set_bytes_limit(-1);
+
+        // Live grandchild blocks init_in_place without mutating the tracker.
+        let live_child = Tracker::new(20, -1);
+        live_child.attach_to(&slot);
+        let live_grandchild = Tracker::new(21, -1);
+        live_grandchild.attach_to(&live_child);
+        drop(live_child);
+        assert!(!Tracker::init_in_place(&mut slot, LABEL_FOR_SQL_TEXT, -1));
+        assert_eq!(slot.session_id(), 77);
+        assert!(slot.search_tracker_without_lock(20).and_then(|c| c.search_tracker_without_lock(21)).is_some());
+
+        // Dropping the last external grandchild handle lets orphan pruning clear
+        // the unreachable subtree and re-initialize the slot in place.
+        drop(live_grandchild);
+        assert!(Tracker::init_in_place(&mut slot, LABEL_FOR_SQL_TEXT, 50));
+        assert_eq!(Arc::as_ptr(&slot), ptr);
+        assert_eq!(slot.label(), LABEL_FOR_SQL_TEXT);
+        assert_eq!(slot.get_bytes_limit(), 50);
+        assert_eq!(slot.bytes_consumed(), 0);
+        assert_eq!(slot.max_consumed(), 0);
+        assert_eq!(slot.session_id(), 0);
+        assert!(!slot.is_root_tracker_of_sess.load(SeqCst));
+        assert_eq!(slot.kill_signal_transport(), KillSignalTransport::Panic);
+        assert!(slot.killer.handle_signal().is_none());
+        assert!(slot.search_tracker_without_lock(20).is_none());
+        // Fresh default hard-limit LogOnExceed is restored and un-fired.
+        let default_action = slot
+            .get_fallback_for_test(false)
+            .expect("fresh default LogOnExceed after init_in_place");
+        assert!(!default_action.is_finished());
+
+        // An extra strong clone or parent attachment refuses init_in_place.
+        let extra = Arc::clone(&slot);
+        assert!(!Tracker::init_in_place(&mut slot, 1, -1));
+        drop(extra);
+
+        let global = Tracker::new_global(99, -1);
+        slot.attach_to_global_tracker(&global);
+        assert!(!Tracker::init_in_place(&mut slot, 1, -1));
+        slot.detach_from_global_tracker();
+        assert!(Tracker::init_in_place(&mut slot, 1, -1));
+        assert_eq!(Arc::as_ptr(&slot), ptr);
+    }
+
+    #[test]
+    fn init_in_place_preserves_children_on_failure_and_guards_weak_and_arbitration() {
+        // 1. An external Weak to `slot` must refuse init_in_place without
+        // pruning orphan children or desynchronizing `bytes_consumed`.
+        let mut slot = Tracker::new(10, -1);
+        let orphan = Tracker::new(20, -1);
+        orphan.attach_to(&slot);
+        orphan.consume(64).unwrap();
+        drop(orphan);
+        let weak_slot = Arc::downgrade(&slot);
+        assert!(!Tracker::init_in_place(&mut slot, 11, -1));
+        assert_eq!(slot.bytes_consumed(), 64);
+        assert!(
+            slot.search_tracker_without_lock(20).is_some(),
+            "orphan child must remain intact when init_in_place returns false"
+        );
+        drop(weak_slot);
+
+        // 2. An orphan sibling alongside a live sibling must not be pruned when
+        // init_in_place fails.
+        let live_sibling = Tracker::new(21, -1);
+        live_sibling.attach_to(&slot);
+        live_sibling.consume(32).unwrap();
+        assert!(!Tracker::init_in_place(&mut slot, 11, -1));
+        assert_eq!(slot.bytes_consumed(), 96);
+        assert!(slot.search_tracker_without_lock(20).is_some());
+        assert!(slot.search_tracker_without_lock(21).is_some());
+
+        // 3. An external Weak to a child must also block init_in_place without
+        // dropping any sibling children.
+        let weak_sibling = Arc::downgrade(&live_sibling);
+        drop(live_sibling);
+        assert!(!Tracker::init_in_place(&mut slot, 11, -1));
+        assert_eq!(slot.bytes_consumed(), 96);
+        assert!(slot.search_tracker_without_lock(20).is_some());
+        assert!(slot.search_tracker_without_lock(21).is_some());
+        drop(weak_sibling);
+
+        // Once all external strong/weak handles are gone, init_in_place succeeds.
+        let ptr = Arc::as_ptr(&slot);
+        assert!(Tracker::init_in_place(&mut slot, 11, 128));
+        assert_eq!(Arc::as_ptr(&slot), ptr);
+        assert_eq!(slot.bytes_consumed(), 0);
+        assert!(slot.get_children_for_test().is_empty());
+
+        // 4. Active arbitrator registration blocks init_in_place until detached.
+        struct NoopRecorder;
+        impl crate::RecordMemState for NoopRecorder {
+            fn load(&self) -> Result<Option<crate::RuntimeMemStateV1>, String> {
+                Ok(None)
+            }
+            fn store(&self, _: &crate::RuntimeMemStateV1) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let arb = MemArbitrator::new(10 << 30, 4, 3, 0, Box::new(NoopRecorder));
+        assert!(arb.auto_run(
+            crate::MemArbitratorActions::default(),
+            crate::DEF_AWAIT_FREE_POOL_ALLOC_ALIGN_SIZE,
+            4,
+            crate::DEF_TASK_TICK_DUR,
+        ));
+        arb.set_work_mode(crate::ArbitratorWorkMode::Standard);
+        slot.session_id.store(42, SeqCst);
+        assert!(slot.init_mem_arbitrator(
+            Arc::clone(&arb),
+            Arc::clone(&slot.killer),
+            crate::ArbitrationPriority::Medium,
+            false,
+            0,
+            "",
+        ));
+        assert!(!Tracker::init_in_place(&mut slot, 12, -1));
+        assert!(slot.has_arbitration.load(SeqCst));
+        assert!(slot.detach_mem_arbitrator(false));
+        assert!(Tracker::init_in_place(&mut slot, 12, -1));
+        assert_eq!(Arc::as_ptr(&slot), ptr);
+        arb.set_work_mode(crate::ArbitratorWorkMode::Disable);
+        assert!(arb.stop());
+    }
+
+    #[test]
+    fn lazy_default_log_action_preserves_fallback_and_unbind_semantics() {
+        let tracker = Tracker::new(1, 10);
+        // Unbinding an unrelated action from an unmaterialized default slot is a no-op.
+        let other: ArcAction = Arc::new(LogOnExceed::default());
+        tracker.unbind_action_from_hard_limit(&other);
+        assert!(tracker.get_fallback_for_test(false).is_some());
+
+        // Fallback merges above the default LogOnExceed.
+        let tracker2 = Tracker::new(2, 10);
+        let custom = Arc::new(LogOnExceed::default());
+        custom.set_log_hook(Box::new(|_| {}));
+        tracker2.fallback_old_and_set_new_action(Arc::clone(&custom) as ArcAction);
+        let head = tracker2.get_fallback_for_test(false).unwrap();
+        assert!(Arc::ptr_eq(&head, &(custom.clone() as ArcAction)));
+        assert!(head.get_fallback().is_some());
+
+        // Explicit replace followed by unbind never resurrects DefaultLog.
+        let tracker3 = Tracker::new(3, 10);
+        tracker3.set_action_on_exceed(None);
+        assert!(tracker3.get_fallback_for_test(false).is_none());
+        tracker3.unbind_actions();
+        assert!(tracker3.get_fallback_for_test(false).is_none());
     }
 }

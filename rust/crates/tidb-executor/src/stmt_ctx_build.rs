@@ -651,7 +651,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_chunk_sizes(snapshot.init_chunk_size, snapshot.max_chunk_size);
             }
         }
-        let memory = self.session_memory_ref().statement_with_arbitration(
+        let (stmt_tracker, disk_tracker) = self
+            .session_vars()
+            .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new)
+            .init_statement_trackers(tidb_memory::LABEL_FOR_SQL_TEXT, -1);
+        let memory = self.session_memory_ref().statement_with_arbitration_trackers(
+            stmt_tracker,
+            disk_tracker,
             snapshot.arbitrator_wait_averse,
             snapshot.arbitrator_reserved,
             &self.current_sql_digest_key_ref(),
