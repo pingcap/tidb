@@ -955,7 +955,7 @@ impl Session {
             self.statement_kind = StatementKind::Select;
             // Go `GetPlanFromPlanCache` step 3: a table changed since the
             // transaction began makes the cached plan stale, which replans.
-            if self.in_transaction() && self.record_mdl_related_table_names(&table_names)? {
+            if self.in_transaction() && self.record_mdl_related_table_names(&table_names, statement.is_read_only(true))? {
                 return Ok(None);
             }
             let current_db = self.vars.current_db.clone();
@@ -1200,8 +1200,18 @@ impl Session {
         // apply to locking reads. `SELECT ... FOR UPDATE/FOR SHARE` enters
         // the transaction's related-table map even when autocommit is on.
         let read_only = matches!(stmt, Stmt::Query(_)) && !query_has_lock(stmt);
-        self.mdl_statement_locks = !(read_only && !self.in_transaction() && self.is_autocommit());
-        if self.mdl_statement_locks {
+        self.mdl_statement_locks = if read_only && !self.in_transaction() && self.is_autocommit() {
+            crate::MdlStatementLocks::Off
+        } else {
+            // Go `StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`).
+            crate::MdlStatementLocks::locking(
+                self.vars.restricted_sql,
+                stmt.is_read_only(true),
+                self.statement_is_pessimistic(),
+                self.vars.bulk_dml_enabled(),
+            )
+        };
+        if self.mdl_statement_locks != crate::MdlStatementLocks::Off {
             // Go `handleTableName` binds PURGE MATERIALIZED VIEW LOG's
             // target like any table name the statement writes.
             let mut names = names.to_vec();
@@ -1256,12 +1266,21 @@ impl Session {
     /// Returns whether a table changed since the transaction began was
     /// swapped in: Go's `GetPlanFromPlanCache` step 3 then finds the cached
     /// plan's `RelateVersion` stale (`schemaNotMatch`) and replans.
-    fn record_mdl_related_table_names(&mut self, names: &[(String, String)]) -> Result<bool, DriverError> {
+    fn record_mdl_related_table_names(&mut self, names: &[(String, String)], read_only: bool) -> Result<bool, DriverError> {
         if let Ok(mut locked) = self.mdl_statement_tables.lock() {
             locked.clear();
         }
-        self.mdl_statement_locks = self.in_transaction();
-        if self.mdl_statement_locks {
+        self.mdl_statement_locks = if self.in_transaction() {
+            crate::MdlStatementLocks::locking(
+                self.vars.restricted_sql,
+                read_only,
+                self.statement_is_pessimistic(),
+                self.vars.bulk_dml_enabled(),
+            )
+        } else {
+            crate::MdlStatementLocks::Off
+        };
+        if self.mdl_statement_locks != crate::MdlStatementLocks::Off {
             return self.record_mdl_named_tables(names);
         }
         Ok(false)
@@ -1291,10 +1310,20 @@ impl Session {
             }
         };
         let mut updated = false;
+        let mode = self.mdl_statement_locks;
         for (db, table) in names {
             let db = if db.is_empty() { &current_db } else { db };
             match catalog.related_table_id_for_mdl(db, table) {
                 Some(Some(table_id)) => {
+                    // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s
+                    // internal-session skips (fd418040e3b).
+                    if mode.skips_lock(
+                        crate::is_ddl_system_table(&tidb_hack::go_to_lower(db), &tidb_hack::go_to_lower(table)),
+                        sink.related_table(table_id).is_some(),
+                        |read_only| sink.record_skipped(table_id, read_only),
+                    ) {
+                        continue;
+                    }
                     if !self
                         .mdl_statement_tables
                         .lock()
@@ -1658,7 +1687,7 @@ impl Session {
     ) -> Result<PendingExecution, DriverError> {
         // A statement locks nothing until its preprocessing decides it does
         // (`record_mdl_related_tables`).
-        self.mdl_statement_locks = false;
+        self.mdl_statement_locks = crate::MdlStatementLocks::Off;
         if let Ok(mut locked) = self.mdl_statement_tables.lock() {
             locked.clear();
         }

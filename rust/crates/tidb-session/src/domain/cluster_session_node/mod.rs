@@ -633,6 +633,10 @@ struct NodeCommitHooks {
     schema_validator: Option<Arc<SchemaValidator>>,
     schema_version: i64,
     catalog: crate::SharedCatalog,
+    /// The node's MDL record and this connection's key in it, where the
+    /// tables the transaction skipped MDL on are kept (fd418040e3b).
+    schema_pins: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
+    connection_id: u64,
 }
 
 impl CommitHooks for NodeCommitHooks {
@@ -641,13 +645,47 @@ impl CommitHooks for NodeCommitHooks {
     /// transaction was planned against (`GetTxnInfoSchema().SchemaMetaVersion()`:
     /// the version pinned at `BEGIN`, or the autocommit statement's own).
     /// The physical tables it wrote and the MDL switch are read at commit.
-    fn schema_lease_checker(&self) -> Option<Arc<dyn SchemaLeaseChecker>> {
+    ///
+    /// Go `RecordSkippedMDL` records each skipped table with its physical
+    /// partition IDs, and `SetOptionsBeforeCommit` leaves temporary tables
+    /// out of the skipped IDs it validates (fd418040e3b); both are read here
+    /// off the transaction's infoschema.
+    fn schema_lease_checker(&self, skipped_mdl_table_ids: &[i64]) -> Option<Arc<dyn SchemaLeaseChecker>> {
+        let mut skipped = Vec::new();
+        if !skipped_mdl_table_ids.is_empty() {
+            let catalog = self
+                .catalog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &table_id in skipped_mdl_table_ids {
+                let info = catalog.table_info_by_id(table_id);
+                if info
+                    .as_ref()
+                    .is_some_and(|info| info.read().temp_table_type != tidb_model::TempTableType::NONE)
+                {
+                    continue;
+                }
+                skipped.push(table_id);
+                if let Some(partition) = info.and_then(|info| info.read().get_partition_info()) {
+                    skipped.extend(partition.read().definitions.snapshot().iter().map(|def| def.id));
+                }
+            }
+            skipped.sort_unstable();
+            skipped.dedup();
+        }
         self.schema_validator.as_ref().map(|validator| {
-            Arc::new(tidb_domain_core::domain::schema_lease::SessionSchemaLeaseChecker::new(
-                Arc::clone(validator),
-                self.schema_version,
-            )) as Arc<dyn SchemaLeaseChecker>
+            Arc::new(
+                tidb_domain_core::domain::schema_lease::SessionSchemaLeaseChecker::new(
+                    Arc::clone(validator),
+                    self.schema_version,
+                )
+                .with_skipped_mdl_table_ids(skipped),
+            ) as Arc<dyn SchemaLeaseChecker>
         })
+    }
+
+    fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
+        self.schema_pins.skipped_mdl_tables(self.connection_id)
     }
 
     fn binding_records_changed(&self, buffer: &MutationBuffer) -> bool {
@@ -1572,7 +1610,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
                 return error;
             }
         };
-        let Some(checker) = self.commit_hooks().schema_lease_checker() else {
+        let Some(checker) = self.commit_hooks().schema_lease_checker(&[]) else {
             return error;
         };
         match checker.check_schema_ver(check_ts, stmt_schema_ver) {

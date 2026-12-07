@@ -386,6 +386,78 @@ impl DomainMap {
 /// tier (documented deferral).
 use tidb_domain_core::schema_sync::MdlRelatedTableSink;
 
+/// The running statement's metadata-lock mode: Go
+/// `tryLockMDLAndUpdateSchemaIfNecessary`'s early return for an autocommit
+/// read, its lock, and its internal-session skips (fd418040e3b).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MdlStatementLocks {
+    /// The statement records nothing (`IsAutoCommitTxn && IsReadOnly`).
+    #[default]
+    Off,
+    /// The statement locks the tables it binds; an internal session
+    /// (`internal`) skips the DDL framework tables.
+    Lock { internal: bool, read_only: bool },
+    /// A non-pessimistic read-only statement in an internal explicit
+    /// transaction skips MDL so long scans (such as TTL scans) do not stall
+    /// DDL; the skipped tables are validated by schema delta at commit.
+    InternalReadOnlySkip,
+}
+
+impl MdlStatementLocks {
+    /// Go `tryLockMDLAndUpdateSchemaIfNecessary`'s mode for a statement
+    /// that locks: an internal session's read-only statement in a
+    /// non-pessimistic, non-bulk transaction skips MDL.
+    pub(crate) fn locking(internal: bool, read_only: bool, pessimistic: bool, bulk_dml: bool) -> Self {
+        if internal && read_only && !pessimistic && !bulk_dml {
+            Self::InternalReadOnlySkip
+        } else {
+            Self::Lock { internal, read_only }
+        }
+    }
+
+    /// Whether the table is not locked, recording (`record_skipped`, with its
+    /// read-only marker) a skip the commit must validate: internal sessions
+    /// do not take MDL on the DDL framework tables (recording a write's
+    /// skip), and an internal read-only statement skips the tables it has
+    /// not locked already.
+    pub(crate) fn skips_lock(self, ddl_system_table: bool, already_locked: bool, record_skipped: impl FnOnce(bool)) -> bool {
+        match self {
+            Self::Off => true,
+            Self::Lock { internal: true, read_only } if ddl_system_table => {
+                if !read_only {
+                    record_skipped(false);
+                }
+                true
+            }
+            Self::Lock { .. } => false,
+            Self::InternalReadOnlySkip => {
+                if !ddl_system_table && !already_locked {
+                    record_skipped(true);
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Go `isDDLSystemTable` (fd418040e3b): the DDL framework tables
+/// (`mysql.tidb_ddl_job`, `tidb_ddl_reorg`, `tidb_ddl_history`,
+/// `tidb_mdl_info`, `tidb_ddl_notifier`), which the DDL framework and MDL
+/// syncer read and write on internal sessions.
+pub(crate) fn is_ddl_system_table(db_lower_name: &str, tbl_lower_name: &str) -> bool {
+    tidb_metadef::db::is_system_db(db_lower_name)
+        && matches!(tbl_lower_name, "tidb_ddl_job" | "tidb_ddl_reorg" | "tidb_ddl_history" | "tidb_mdl_info" | "tidb_ddl_notifier")
+}
+
+/// [`is_ddl_system_table`] by the tables' reserved IDs.
+pub(crate) fn is_ddl_system_table_id(table_id: i64) -> bool {
+    use tidb_metadef::system::*;
+    matches!(
+        table_id,
+        TI_DBDDLJOB_TABLE_ID | TI_DBDDLREORG_TABLE_ID | TI_DBDDLHISTORY_TABLE_ID | TI_DBMDLINFO_TABLE_ID | TI_DBDDLNOTIFIER_TABLE_ID
+    )
+}
+
 pub struct Session {
     /// Go `clientConn.chunkAlloc`: the reusable chunk allocator the session's
     /// statements draw from under `tidb_enable_reuse_chunk`, reset after
@@ -806,8 +878,9 @@ pub struct Session {
     mdl_related_tables: Option<std::sync::Arc<dyn MdlRelatedTableSink>>,
     /// Whether the running statement locks the tables it binds (Go's
     /// `IsAutoCommitTxn && StmtCtx.IsReadOnly` exemption does not apply), so
-    /// the planner records them on [`Self::mdl_related_tables`].
-    mdl_statement_locks: bool,
+    /// the planner records them on [`Self::mdl_related_tables`], and how an
+    /// internal session skips some of them (fd418040e3b).
+    mdl_statement_locks: MdlStatementLocks,
     /// The tables the running statement has already locked: Go's
     /// `GetRelatedTableForMDL().Load(id)` check, so each is recorded once.
     mdl_statement_tables: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<i64>>>,
@@ -1221,7 +1294,7 @@ impl Session {
                 tidb_variable::table_delta::TableDeltaMap::new(),
             ),
             mdl_related_tables: None,
-            mdl_statement_locks: false,
+            mdl_statement_locks: MdlStatementLocks::Off,
             mdl_statement_tables: std::sync::Arc::default(),
             stmt_related_table_ids: std::sync::Arc::default(),
             exec_ctx: tidb_gocontext::Context::background(),
@@ -1777,7 +1850,8 @@ impl Session {
     /// view's body included -- joins the transaction's map at the node's
     /// schema version then. `None` when this statement locks nothing.
     pub(crate) fn mdl_related_table_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
-        if !self.mdl_statement_locks {
+        let mode = self.mdl_statement_locks;
+        if mode == MdlStatementLocks::Off {
             return None;
         }
         let sink = self.mdl_related_tables.clone()?;
@@ -1788,6 +1862,13 @@ impl Session {
             .as_ref()
             .map(|process| (process.registry().clone(), process.id()));
         Some(std::sync::Arc::new(move |table_id: i64| {
+            // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session
+            // skips (fd418040e3b); the DDL framework tables have reserved IDs.
+            if mode.skips_lock(is_ddl_system_table_id(table_id), sink.related_table(table_id).is_some(), |read_only| {
+                sink.record_skipped(table_id, read_only);
+            }) {
+                return;
+            }
             if !locked.lock().is_ok_and(|mut locked| locked.insert(table_id)) {
                 return;
             }

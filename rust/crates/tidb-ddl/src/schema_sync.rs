@@ -76,6 +76,10 @@ struct ConnPins {
     version: i64,
     /// Go `GetRelatedTableForMDL`: table id -> version at first use.
     tables: HashMap<i64, i64>,
+    /// Go `TransactionContext.skippedMDLTables` (fd418040e3b): table IDs
+    /// whose MDL lock the transaction skipped -> whether a read-only access
+    /// skipped it.
+    skipped: HashMap<i64, bool>,
 }
 
 impl SchemaPinRegistry {
@@ -118,6 +122,30 @@ impl SchemaPinRegistry {
         if let Some(entry) = pins.get_mut(&connection_id) {
             entry.tables.entry(table_id).or_insert(version);
         }
+    }
+
+    /// Go `SessionVars.RecordSkippedMDL` (fd418040e3b): the connection's live
+    /// transaction skipped MDL on `table_id`; a read-only skip is sticky.
+    pub fn record_skipped_mdl(&self, connection_id: u64, table_id: i64, read_only: bool) {
+        let mut pins = self.pins.lock().expect("schema pin registry poisoned");
+        if let Some(entry) = pins.get_mut(&connection_id) {
+            let skipped = entry.skipped.entry(table_id).or_insert(false);
+            *skipped = *skipped || read_only;
+        }
+    }
+
+    /// Go `GetSkippedMDLTableIDs` with each ID's read-only marker
+    /// (`HasReadOnlySkippedMDL`): the tables the connection's live
+    /// transaction skipped MDL on.
+    #[must_use]
+    pub fn skipped_mdl_tables(&self, connection_id: u64) -> Vec<(i64, bool)> {
+        let pins = self.pins.lock().expect("schema pin registry poisoned");
+        let mut skipped: Vec<(i64, bool)> = pins
+            .get(&connection_id)
+            .map(|entry| entry.skipped.iter().map(|(id, read_only)| (*id, *read_only)).collect())
+            .unwrap_or_default();
+        skipped.sort_unstable();
+        skipped
     }
 
     /// Go `RemoveLockDDLJobs`'s per-session test, over every live

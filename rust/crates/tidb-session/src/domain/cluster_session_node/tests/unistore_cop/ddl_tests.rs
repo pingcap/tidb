@@ -6990,3 +6990,95 @@ fn modify_to_auto_random_refuses_shard_bits_the_counter_overflows_like_go() {
         )
     );
 }
+
+/// Go `TestMDLInternalSessionReadOnlyDoesNotBlockDDLAndValidatesWrite`
+/// (fd418040e3b): an optimistic internal transaction's read-only statements
+/// skip MDL, so DDL on the tables they read does not wait for it, and a later
+/// write of the same transaction fails at commit, its retry turned off; a
+/// table it locked by writing stays out of the commit's delta check.
+#[test]
+fn test_mdl_internal_session_read_only_does_not_block_ddl_and_validates_write() {
+    let (stack, _users) = cop_backed_stack();
+    let mut ddl = stack.factory.open_session(session_context(82)).expect("session opens");
+    for sql in [
+        "use test",
+        "create table t_ro(a int)",
+        "insert into t_ro values (1)",
+        "create table t_w(a int)",
+        "create table t_rw(a int)",
+        "create table mysql.mdl_sys_ro(a int)",
+        "insert into mysql.mdl_sys_ro values (1)",
+    ] {
+        rows(&mut ddl, sql);
+    }
+    let mut internal = stack.factory.open_system_session().expect("system session opens");
+    let refused = |session: &mut Session, sql: &str| super::table_mode::refusal(session, sql);
+    for sql in ["set @@tidb_retry_limit=2", "begin optimistic", "select * from test.t_ro", "select * from mysql.mdl_sys_ro"] {
+        assert_eq!(refused(&mut internal, sql), None, "{sql}");
+    }
+    for alter in ["alter table mysql.mdl_sys_ro add column b int", "alter table test.t_ro add column b int"] {
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let ddl_thread = std::thread::spawn(move || {
+            let result = super::table_mode::refusal(&mut ddl, alter);
+            let _ = done_tx.send(result);
+            ddl
+        });
+        let result = done
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{alter} should not be blocked by a non-pessimistic internal read-only select"));
+        assert_eq!(result, None, "{alter}");
+        ddl = ddl_thread.join().unwrap();
+    }
+    assert_eq!(refused(&mut internal, "insert into test.t_w values (1)"), None);
+    let error = refused(&mut internal, "commit").expect("the write commits over a changed schema");
+    assert!(error.contains("Information schema is changed"), "{error}");
+    assert_eq!(displayed(rows(&mut ddl, "select count(*) from test.t_w")), [["0"]]);
+    let _ = refused(&mut internal, "rollback");
+
+    // Writing an MDL-locked user table t_rw (after an earlier DDL) and then
+    // reading t_rw in the same optimistic internal transaction must not
+    // re-add t_rw to delta checks.
+    for sql in ["set @@tidb_retry_limit=0", "begin optimistic"] {
+        assert_eq!(refused(&mut internal, sql), None, "{sql}");
+    }
+    rows(&mut ddl, "alter table test.t_rw add column b int");
+    for sql in ["insert into test.t_rw(a) values (1)", "select * from test.t_rw", "commit"] {
+        assert_eq!(refused(&mut internal, sql), None, "{sql}");
+    }
+    assert_eq!(displayed(rows(&mut ddl, "select a, b from test.t_rw")), [["1", "NULL"]]);
+}
+
+/// Go `TestMDLInternalSessionDDLSystemTableWriteValidatedAtCommit`
+/// (fd418040e3b): an internal session takes no MDL on the DDL framework
+/// tables, so a DDL on one is not blocked by its open write, which is then
+/// validated by schema delta at commit -- by standard 2PC, even with async
+/// commit and 1PC on.
+#[test]
+fn test_mdl_internal_session_ddl_system_table_write_validated_at_commit() {
+    let (stack, _users) = cop_backed_stack();
+    let mut ddl = stack.factory.open_session(session_context(83)).expect("session opens");
+    let mut internal = stack.factory.open_system_session().expect("system session opens");
+    let refused = |session: &mut Session, sql: &str| super::table_mode::refusal(session, sql);
+    for sql in [
+        "set @@tidb_retry_limit=0",
+        "set @@tidb_enable_1pc=1",
+        "set @@tidb_enable_async_commit=1",
+        "begin optimistic",
+        "insert into mysql.tidb_ddl_history(job_id, db_name, table_name) values (999992, 'test', 't')",
+    ] {
+        assert_eq!(refused(&mut internal, sql), None, "{sql}");
+    }
+    // No MDL is taken on DDL framework tables, so this DDL is not blocked by
+    // the internal session.
+    let (done_tx, done) = std::sync::mpsc::channel();
+    let ddl_thread = std::thread::spawn(move || {
+        let _ = done_tx.send(super::table_mode::refusal(&mut ddl, "alter table mysql.tidb_ddl_history add column mdl_commit_col int"));
+    });
+    let result = done
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the DDL is not blocked by the internal session");
+    assert_eq!(result, None);
+    ddl_thread.join().unwrap();
+    let error = refused(&mut internal, "commit").expect("the write commits over a changed schema");
+    assert!(error.contains("Information schema is changed"), "{error}");
+}

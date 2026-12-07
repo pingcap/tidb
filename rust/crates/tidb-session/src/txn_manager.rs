@@ -65,8 +65,15 @@ pub trait SchemaPins: Send + Sync {
 /// `session.go:862`).
 pub trait CommitHooks {
     /// The schema lease checker this transaction commits under, if the server
-    /// has a validator.
-    fn schema_lease_checker(&self) -> Option<Arc<dyn SchemaLeaseChecker>>;
+    /// has a validator; `skipped_mdl_table_ids` are the tables the
+    /// transaction skipped MDL on (Go `GetSkippedMDLTableIDs`).
+    fn schema_lease_checker(&self, skipped_mdl_table_ids: &[i64]) -> Option<Arc<dyn SchemaLeaseChecker>>;
+    /// Go `GetSkippedMDLTableIDs` with `HasReadOnlySkippedMDL`'s markers
+    /// (fd418040e3b): the tables this connection's live transaction skipped
+    /// MDL on, each with whether a read-only access skipped it.
+    fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
+        Vec::new()
+    }
     /// Whether the staged writes change binding records.
     fn binding_records_changed(&self, buffer: &MutationBuffer) -> bool;
     /// Reloads the binding cache after a commit that changed it.
@@ -337,6 +344,18 @@ impl TxnManager {
     #[must_use]
     pub fn implicit_txn_pipelined(&self) -> bool {
         self.implicit_txn_pipelined
+    }
+
+    /// Go `GetSkippedMDLTableIDs` for the committing transaction; a
+    /// read-only skip turns off transparent retry (Go `RecordSkippedMDL`'s
+    /// `CouldRetry = false` and `isOptimisticTxnRetryable`'s
+    /// `HasReadOnlySkippedMDL`, fd418040e3b).
+    fn note_skipped_mdl_tables(&mut self, hooks: &dyn CommitHooks) -> Vec<i64> {
+        let skipped = hooks.skipped_mdl_tables();
+        if skipped.iter().any(|(_, read_only)| *read_only) {
+            self.could_retry = false;
+        }
+        skipped.into_iter().map(|(table_id, _)| table_id).collect()
     }
 
     /// Go `TxnCtx.CouldRetry` of the transaction last entered.
@@ -970,7 +989,8 @@ impl TxnManager {
         };
         let pipelined = self.buffer.is_pipelined();
         if !pipelined {
-            if let Some(checker) = hooks.schema_lease_checker() {
+            let skipped_mdl_table_ids = self.note_skipped_mdl_tables(hooks);
+            if let Some(checker) = hooks.schema_lease_checker(&skipped_mdl_table_ids) {
                 transaction.set_schema_lease_checker(checker);
             }
         }
@@ -1061,6 +1081,9 @@ impl TxnManager {
         hooks: &dyn CommitHooks,
     ) -> Result<(), SqlQueryError> {
         session.current_tso().clear();
+        // Read before the transaction's pin releases the connection's
+        // related-table record, where the skipped tables live.
+        let skipped_mdl_table_ids = self.note_skipped_mdl_tables(hooks);
         self.pin = None;
         let Some(mut transaction) = self.take_explicit() else {
             self.end_stale();
@@ -1072,7 +1095,7 @@ impl TxnManager {
             debug_assert!(self.buffer.is_empty(), "writes staged outside a transaction");
             return Ok(());
         };
-        if let Some(checker) = hooks.schema_lease_checker() {
+        if let Some(checker) = hooks.schema_lease_checker(&skipped_mdl_table_ids) {
             transaction.set_schema_lease_checker(checker);
         }
         let bindings_changed = hooks.binding_records_changed(&self.buffer);

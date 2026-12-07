@@ -1348,6 +1348,11 @@ impl<S: StoreClient> SessionTransaction<S> {
                 mut transaction, ..
             } => {
                 if let Some(lease) = schema_lease {
+                    // Go `SetOptionsBeforeCommit`: a transaction that skipped
+                    // MDL commits by standard 2PC.
+                    if lease.checker.forces_two_phase_commit() {
+                        transaction.set_commit_protocol(crate::transaction::CommitProtocol::two_phase_only());
+                    }
                     transaction.set_schema_lease(lease);
                 }
                 if let Some(check) = self.commit_ts_upper_bound_check.clone() {

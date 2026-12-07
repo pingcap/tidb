@@ -303,12 +303,15 @@ impl DomainSessions for Domain {
             commit_hooks: Box::new({
                 let bindings = self.binding_handle_slot();
                 let schema_validator = self.schema_validator.clone();
+                let schema_pins = Arc::clone(&self.schema_pins);
                 move |session, schema_version| {
                     Box::new(NodeCommitHooks {
                         bindings: bindings.clone(),
                         schema_validator: schema_validator.clone(),
                         schema_version,
                         catalog: session.shared_catalog(),
+                        schema_pins: Arc::clone(&schema_pins),
+                        connection_id,
                     })
                 }
             }),
