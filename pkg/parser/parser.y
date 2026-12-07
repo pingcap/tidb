@@ -525,6 +525,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	following                  "FOLLOWING"
 	format                     "FORMAT"
 	found                      "FOUND"
+	ftsMatchWord               "FTS_MATCH_WORD"
 	full                       "FULL"
 	function                   "FUNCTION"
 	general                    "GENERAL"
@@ -1079,6 +1080,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	FunctionCallGeneric             "Function call with Identifier"
 	FunctionCallKeyword             "Function call with keyword as function name"
 	FunctionCallNonKeyword          "Function call with nonkeyword as function name"
+	FTSQueryField                   "full-text query field"
 	Literal                         "literal value"
 	Variable                        "User or system variable"
 	SystemVariable                  "System defined variable name"
@@ -1351,6 +1353,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	FullTextParserParamListOpt             "optional fulltext parser parameter list"
 	FullTextParserParamList                "fulltext parser parameter list"
 	FullTextParserParam                    "fulltext parser parameter"
+	FTSMatchWordArgs                       "full-text match word argument list"
 	PluginNameList                         "Plugin Name List"
 	ShowImportJobTarget                    "IMPORT JOB target with optional RAW keyword"
 	ShowImportJobsTarget                   "IMPORT JOBS target with optional RAW keyword"
@@ -1760,48 +1763,48 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	SplitIndexListOpt                      "Optional split index option list"
 
 %type	<ident>
-	AsOpt             "AS or EmptyString"
-	KeyOrIndex        "{KEY|INDEX}"
-	ColumnKeywordOpt  "Column keyword or empty"
-	PrimaryOpt        "Optional primary keyword"
-	NowSym            "CURRENT_TIMESTAMP/LOCALTIME/LOCALTIMESTAMP"
-	NowSymFunc        "CURRENT_TIMESTAMP/LOCALTIME/LOCALTIMESTAMP/NOW"
-	CurdateSym        "CURDATE or CURRENT_DATE"
-	DefaultKwdOpt     "optional DEFAULT keyword"
-	DatabaseSym       "DATABASE or SCHEMA"
+	AsOpt               "AS or EmptyString"
+	KeyOrIndex          "{KEY|INDEX}"
+	ColumnKeywordOpt    "Column keyword or empty"
+	PrimaryOpt          "Optional primary keyword"
+	NowSym              "CURRENT_TIMESTAMP/LOCALTIME/LOCALTIMESTAMP"
+	NowSymFunc          "CURRENT_TIMESTAMP/LOCALTIME/LOCALTIMESTAMP/NOW"
+	CurdateSym          "CURDATE or CURRENT_DATE"
+	DefaultKwdOpt       "optional DEFAULT keyword"
+	DatabaseSym         "DATABASE or SCHEMA"
 	ProcedureIdentifier "Procedure identifier"
-	ExtendedPrivName  "Privilege or role name"
-	ExplainSym        "EXPLAIN or DESCRIBE or DESC"
-	RegexpSym         "REGEXP or RLIKE"
-	IntoOpt           "INTO or EmptyString"
-	ValueSym          "Value or Values"
-	NotSym            "Not token"
-	Char              "{CHAR|CHARACTER}"
-	NChar             "{NCHAR|NATIONAL CHARACTER|NATIONAL CHAR}"
-	Varchar           "{VARCHAR|VARCHARACTER|CHARACTER VARYING|CHAR VARYING}"
-	NVarchar          "{NATIONAL VARCHAR|NATIONAL VARCHARACTER|NVARCHAR|NCHAR VARCHAR|NATIONAL CHARACTER VARYING|NATIONAL CHAR VARYING|NCHAR VARYING}"
-	Year              "{YEAR|SQL_TSI_YEAR}"
-	DeallocateSym     "Deallocate or drop"
-	OuterOpt          "optional OUTER clause"
-	CrossOpt          "Cross join option"
-	TablesTerminalSym "{TABLE|TABLES}"
-	IsolationLevel    "Isolation level"
-	ShowIndexKwd      "Show index/indexs/key keyword"
-	DistinctKwd       "DISTINCT/DISTINCTROW keyword"
-	FromOrIn          "From or In"
-	OptTable          "Optional table keyword"
-	OptInteger        "Optional Integer keyword"
-	CharsetKw         "charset or charater set"
-	logAnd            "logical and operator"
-	logOr             "logical or operator"
-	LinearOpt         "linear or empty"
-	FieldsOrColumns   "Fields or columns"
-	StorageMedia      "{DISK|MEMORY|DEFAULT}"
-	EncryptionOpt     "Encryption option 'Y' or 'N'"
-	FirstOrNext       "FIRST or NEXT"
-	RowOrRows         "ROW or ROWS"
-	Replica           "{REPLICA | SLAVE}"
-	GlobalOrLocalOpt  "GLOBAL, LOCAL or empty"
+	ExtendedPrivName    "Privilege or role name"
+	ExplainSym          "EXPLAIN or DESCRIBE or DESC"
+	RegexpSym           "REGEXP or RLIKE"
+	IntoOpt             "INTO or EmptyString"
+	ValueSym            "Value or Values"
+	NotSym              "Not token"
+	Char                "{CHAR|CHARACTER}"
+	NChar               "{NCHAR|NATIONAL CHARACTER|NATIONAL CHAR}"
+	Varchar             "{VARCHAR|VARCHARACTER|CHARACTER VARYING|CHAR VARYING}"
+	NVarchar            "{NATIONAL VARCHAR|NATIONAL VARCHARACTER|NVARCHAR|NCHAR VARCHAR|NATIONAL CHARACTER VARYING|NATIONAL CHAR VARYING|NCHAR VARYING}"
+	Year                "{YEAR|SQL_TSI_YEAR}"
+	DeallocateSym       "Deallocate or drop"
+	OuterOpt            "optional OUTER clause"
+	CrossOpt            "Cross join option"
+	TablesTerminalSym   "{TABLE|TABLES}"
+	IsolationLevel      "Isolation level"
+	ShowIndexKwd        "Show index/indexs/key keyword"
+	DistinctKwd         "DISTINCT/DISTINCTROW keyword"
+	FromOrIn            "From or In"
+	OptTable            "Optional table keyword"
+	OptInteger          "Optional Integer keyword"
+	CharsetKw           "charset or charater set"
+	logAnd              "logical and operator"
+	logOr               "logical or operator"
+	LinearOpt           "linear or empty"
+	FieldsOrColumns     "Fields or columns"
+	StorageMedia        "{DISK|MEMORY|DEFAULT}"
+	EncryptionOpt       "Encryption option 'Y' or 'N'"
+	FirstOrNext         "FIRST or NEXT"
+	RowOrRows           "ROW or ROWS"
+	Replica             "{REPLICA | SLAVE}"
+	GlobalOrLocalOpt    "GLOBAL, LOCAL or empty"
 
 %type	<ident>
 	AffinityPolicyLiteral           "Affinity policy clause and value"
@@ -1822,6 +1825,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	CharsetName                     "Character set name"
 	CollationName                   "Collation name"
 	ColumnFormat                    "Column format"
+	FTSQueryParserType              "full-text query parser type"
 	DBName                          "Database Name"
 	PolicyName                      "Placement Policy Name"
 	ResourceGroupName               "Resource Group Name"
@@ -8261,6 +8265,7 @@ UnReservedKeyword:
 |	"FLUSH"
 |	"FOLLOWING"
 |	"FORMAT"
+|	"FTS_MATCH_WORD"
 |	"FULL"
 |	"GENERAL"
 |	"GLOBAL"
@@ -9812,7 +9817,15 @@ FunctionCallKeyword:
 	}
 
 FunctionCallNonKeyword:
-	builtinCurTime '(' FuncDatetimePrecListOpt ')'
+	"FTS_MATCH_WORD" '(' ')'
+	{
+		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.FTSMatchWord)}
+	}
+|	"FTS_MATCH_WORD" '(' FTSMatchWordArgs ')'
+	{
+		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.FTSMatchWord), Args: $3.([]ast.ExprNode)}
+	}
+|	builtinCurTime '(' FuncDatetimePrecListOpt ')'
 	{
 		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr($1), Args: $3.([]ast.ExprNode)}
 	}
@@ -10306,6 +10319,48 @@ OptGConcatSeparator:
 |	"SEPARATOR" stringLit
 	{
 		$$ = ast.NewValueExpr($2, parser.charset, parser.collation)
+	}
+
+FTSMatchWordArgs:
+	Expression
+	{
+		$$ = []ast.ExprNode{$1.(ast.ExprNode)}
+	}
+|	FTSMatchWordArgs ',' FTSQueryField
+	{
+		$$ = append($1.([]ast.ExprNode), $3.(ast.ExprNode))
+	}
+
+FTSQueryField:
+	Expression
+	{
+		$$ = $1
+	}
+|	ColumnName "WITH" "PARSER" FTSQueryParserType
+	{
+		$$ = &ast.FTSQueryFieldExpr{Column: &ast.ColumnNameExpr{Name: $1.(*ast.ColumnName)}, ParserName: $4}
+	}
+
+FTSQueryParserType:
+	"STANDARD"
+	{
+		$$ = "STANDARD"
+	}
+|	"MULTILINGUAL"
+	{
+		$$ = "MULTILINGUAL"
+	}
+|	"NGRAM"
+	{
+		$$ = "NGRAM"
+	}
+|	"EXACT"
+	{
+		$$ = "EXACT"
+	}
+|	"PATH_HIERARCHY"
+	{
+		$$ = "PATH_HIERARCHY"
 	}
 
 FunctionCallGeneric:

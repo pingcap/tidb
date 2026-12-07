@@ -7778,6 +7778,35 @@ func TestUnderscoreCharset(t *testing.T) {
 
 func TestFulltextSearch(t *testing.T) {
 	p := parser.New()
+	RunTest(t, []testCase{
+		{
+			src:     "SELECT fts_match_word('hello', col1, col2 WITH PARSER STANDARD, t.col3 WITH PARSER NGRAM) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'hello', `col1`, `col2` WITH PARSER STANDARD, `t`.`col3` WITH PARSER NGRAM) FROM `t`",
+		},
+		{
+			src:     "SELECT fts_match_word('hello', col1 WITH PARSER EXACT, col2 WITH PARSER PATH_HIERARCHY, col3 WITH PARSER MULTILINGUAL) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'hello', `col1` WITH PARSER EXACT, `col2` WITH PARSER PATH_HIERARCHY, `col3` WITH PARSER MULTILINGUAL) FROM `t`",
+		},
+		{
+			src: "SELECT fts_match_word('hello', col1@'STANDARD_V1') FROM t",
+			ok:  false,
+		},
+		{
+			src: "SELECT fts_match_word('hello', col1 WITH PARSER custom) FROM t",
+			ok:  false,
+		},
+	}, false, false)
+
+	stmt, err := p.ParseOneStmt("SELECT fts_match_word('hello', col1, (col2), t.col3 WITH PARSER NGRAM) FROM t", "", "")
+	require.NoError(t, err)
+	args := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr.(*ast.FuncCallExpr).Args
+	require.IsType(t, &ast.ColumnNameExpr{}, args[1])
+	require.IsType(t, &ast.ParenthesesExpr{}, args[2])
+	field := args[3].(*ast.FTSQueryFieldExpr)
+	require.Equal(t, "NGRAM", field.ParserName)
+	require.Equal(t, "t.col3", field.Column.Name.String())
 
 	st, err := p.ParseOneStmt("SELECT * FROM fulltext_test WHERE MATCH(content) AGAINST('search')", "", "")
 	require.NoError(t, err)

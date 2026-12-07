@@ -427,6 +427,7 @@ var tokenMap = map[string]int{
 	"FORMAT":                         format,
 	"FOUND":                          found,
 	"FROM":                           from,
+	"FTS_MATCH_WORD":                 ftsMatchWord,
 	"FULL":                           full,
 	"FULL_BACKUP_STORAGE":            fullBackupStorage,
 	"FULLTEXT":                       fulltext,

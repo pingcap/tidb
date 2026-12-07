@@ -402,6 +402,7 @@ var Keywords = []KeywordsType{
 	{"FOLLOWING", false, "unreserved"},
 	{"FORMAT", false, "unreserved"},
 	{"FOUND", false, "unreserved"},
+	{"FTS_MATCH_WORD", false, "unreserved"},
 	{"FULL", false, "unreserved"},
 	{"FUNCTION", false, "unreserved"},
 	{"GENERAL", false, "unreserved"},
