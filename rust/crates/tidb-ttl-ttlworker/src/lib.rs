@@ -156,6 +156,8 @@ pub trait SessionVars: Send + Sync {
     fn distsql_scan_concurrency(&self) -> i64;
     /// Go `EnablePaging`.
     fn enable_paging(&self) -> bool;
+    /// Go `InternalSQLScanUserTable`.
+    fn internal_sql_scan_user_table(&self) -> bool;
     /// Go `InternalSQLScanUserTable = value`.
     fn set_internal_sql_scan_user_table(&self, value: bool);
 }

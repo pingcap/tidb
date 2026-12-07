@@ -11,6 +11,8 @@ description = "Go pkg/resourcegroup/runaway: runaway query checker, watch list a
 workspace = true
 
 [dependencies]
+tidb-timer = { path = "../tidb-timer" }
+tidb-timeutil = { path = "../tidb-timeutil" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 chrono.workspace = true
 tikv-client.workspace = true

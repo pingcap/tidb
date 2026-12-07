@@ -9963,6 +9963,8 @@ dependencies = [
  "tidb-sqlescape",
  "tidb-sqlexec",
  "tidb-terror",
+ "tidb-timer",
+ "tidb-timeutil",
  "tidb-ttl",
  "tikv-client",
 ]
@@ -12202,6 +12204,7 @@ dependencies = [
  "tidb-sqlexec",
  "tidb-sqlkiller",
  "tidb-tablecodec",
+ "tidb-timer",
  "tidb-timeutil",
  "tidb-ttl-metrics",
  "tikv-client",

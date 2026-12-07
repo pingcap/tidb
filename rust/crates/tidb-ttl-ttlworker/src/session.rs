@@ -54,7 +54,10 @@ impl<C: SysSessionContext + ?Sized + 'static> SessionPool for SysSessionPool<C> 
                     Err(err) => return Ok(Err(err)),
                 };
                 let result = f(se);
-                restore(se);
+                // Go `defer terror.Call(restore)`.
+                if let Err(err) = restore(se) {
+                    terror_log(&err);
+                }
                 Ok(result)
             });
             match result {
@@ -88,81 +91,156 @@ fn terror_log(err: &str) {
     bg_logger().warn("encountered error", &[Field::new("error", Value::Str(err.to_owned()))]);
 }
 
-type Restore = Box<dyn FnOnce(&Session)>;
+type Restore = Box<dyn FnOnce(&Session) -> Result<()>>;
+
+/// What Go's `prepareSession` restore closure captures. Each flag is set
+/// right before its SET runs: a SET may take effect even when it returns an
+/// error, so a failed setup still restores it.
+#[derive(Default)]
+struct PreparedSession {
+    original_retry_limit: i64,
+    original_enable_1pc: bool,
+    original_enable_async_commit: bool,
+    original_time_zone: String,
+    original_isolation_read_engines: String,
+    restore_retry_limit: bool,
+    restore_enable_1pc: bool,
+    restore_enable_async_commit: bool,
+    restore_time_zone: bool,
+    restore_isolation_read_engines: bool,
+}
+
+impl PreparedSession {
+    /// Go `prepareSession`'s `restore`.
+    fn restore(&self, se: &Session) -> Result<()> {
+        let mut restore_err: Option<String> = None;
+        let mut restore_var = |name: &str, sql: &str, args: &[Datum]| {
+            let Err(err) = exec(&tidb_gocontext::Context::background(), se, sql, args) else {
+                return;
+            };
+            bg_logger().warn(
+                "fail to restore TTL session variable",
+                &[Field::new("variable", Value::Str(name.to_owned())), Field::new("error", Value::Str(err.clone()))],
+            );
+            restore_err = Some(multierr_append(restore_err.take(), format!("restore {name}: {err}")));
+        };
+        if self.restore_retry_limit {
+            restore_var("tidb_retry_limit", &format!("set tidb_retry_limit={}", self.original_retry_limit), &[]);
+        }
+        if self.restore_enable_1pc && !self.original_enable_1pc {
+            restore_var("tidb_enable_1pc", "set tidb_enable_1pc=OFF", &[]);
+        }
+        if self.restore_enable_async_commit && !self.original_enable_async_commit {
+            restore_var("tidb_enable_async_commit", "set tidb_enable_async_commit=OFF", &[]);
+        }
+        if self.restore_time_zone {
+            restore_var("time_zone", "set @@time_zone=%?", &[str_arg(&self.original_time_zone)]);
+        }
+        if self.restore_isolation_read_engines {
+            restore_var(
+                "tidb_isolation_read_engines",
+                "set tidb_isolation_read_engines=%?",
+                &[str_arg(&self.original_isolation_read_engines)],
+            );
+        }
+        match restore_err {
+            Some(err) => {
+                se.avoid_reuse();
+                Err(err)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Go `prepareSession`'s `cleanupOnError`.
+    fn cleanup_on_error(&self, se: &Session, setup_err: String) -> Result<Restore> {
+        let restore_err = self.restore(se).err();
+        // A SET statement may have taken effect even when its execution returned
+        // an error. Never put a partially prepared session back into the pool.
+        se.avoid_reuse();
+        Err(match restore_err {
+            Some(restore_err) => multierr_append(Some(setup_err), restore_err),
+            None => setup_err,
+        })
+    }
+}
+
+/// Go `multierr.Append(err, next)` as its `Error()` text.
+fn multierr_append(err: Option<String>, next: String) -> String {
+    match err {
+        Some(err) => format!("{err}; {next}"),
+        None => next,
+    }
+}
 
 /// Go `prepareSession`: retry limit 0, 1PC and async commit on, no explicit
 /// transaction, UTC, every read engine; the returned restore undoes it.
 pub fn prepare_session(se: &Session) -> Result<Restore> {
     let vars = se.get_session_vars();
-    let original_retry_limit = vars.retry_limit();
-    let original_enable_1pc = vars.enable_1pc();
-    let original_enable_async_commit = vars.enable_async_commit();
+    let mut prepared = PreparedSession {
+        original_retry_limit: vars.retry_limit(),
+        original_enable_1pc: vars.enable_1pc(),
+        original_enable_async_commit: vars.enable_async_commit(),
+        ..PreparedSession::default()
+    };
+    let background = tidb_gocontext::Context::background();
 
     // store and set the retry limit to 0
-    exec(&tidb_gocontext::Context::background(), se, "set tidb_retry_limit=0", &[])?;
+    prepared.restore_retry_limit = true;
+    if let Err(err) = exec(&background, se, "set tidb_retry_limit=0", &[]) {
+        return prepared.cleanup_on_error(se, err);
+    }
+
     // set enable 1pc to ON
-    exec(&tidb_gocontext::Context::background(), se, "set tidb_enable_1pc=ON", &[])?;
+    prepared.restore_enable_1pc = true;
+    if let Err(err) = exec(&background, se, "set tidb_enable_1pc=ON", &[]) {
+        return prepared.cleanup_on_error(se, err);
+    }
+
     // set enable async commit to ON
-    exec(&tidb_gocontext::Context::background(), se, "set tidb_enable_async_commit=ON", &[])?;
+    prepared.restore_enable_async_commit = true;
+    if let Err(err) = exec(&background, se, "set tidb_enable_async_commit=ON", &[]) {
+        return prepared.cleanup_on_error(se, err);
+    }
+
     // Force rollback the session to guarantee the session is not in any explicit transaction
-    exec(&tidb_gocontext::Context::background(), se, "ROLLBACK", &[])?;
+    if let Err(err) = exec(&background, se, "ROLLBACK", &[]) {
+        return prepared.cleanup_on_error(se, err);
+    }
 
     // set the time zone to UTC
-    let rows = exec(&tidb_gocontext::Context::background(), se, "select @@time_zone", &[])?;
+    let rows = match exec(&background, se, "select @@time_zone", &[]) {
+        Ok(rows) => rows,
+        Err(err) => return prepared.cleanup_on_error(se, err),
+    };
     if rows.is_empty() || rows[0].is_empty() {
-        return Err("failed to get time_zone variable".to_owned());
+        return prepared.cleanup_on_error(se, "failed to get time_zone variable".to_owned());
     }
-    let original_time_zone = rows[0].get_string(0);
-    exec(&tidb_gocontext::Context::background(), se, "set @@time_zone='UTC'", &[])?;
-    // Go's `restoreTimeZone = true`: every restore that can run restores it.
-    let restore_time_zone = true;
+    prepared.original_time_zone = rows[0].get_string(0);
+
+    prepared.restore_time_zone = true;
+    if let Err(err) = exec(&background, se, "set @@time_zone='UTC'", &[]) {
+        return prepared.cleanup_on_error(se, err);
+    }
 
     // allow the session in TTL to use all read engines.
-    let mut original_isolation_read_engines = String::new();
-    let mut restore_isolation_read_engines = false;
     if !se.get_session_vars().isolation_read_engines_are_all() {
-        let rows = exec(&tidb_gocontext::Context::background(), se, "select @@tidb_isolation_read_engines", &[])?;
+        let rows = match exec(&background, se, "select @@tidb_isolation_read_engines", &[]) {
+            Ok(rows) => rows,
+            Err(err) => return prepared.cleanup_on_error(se, err),
+        };
         if rows.is_empty() || rows[0].is_empty() {
-            return Err("failed to get tidb_isolation_read_engines variable".to_owned());
+            return prepared.cleanup_on_error(se, "failed to get tidb_isolation_read_engines variable".to_owned());
         }
-        original_isolation_read_engines = rows[0].get_string(0);
-        exec(&tidb_gocontext::Context::background(), se, "set tidb_isolation_read_engines='tikv,tiflash,tidb'", &[])?;
-        restore_isolation_read_engines = true;
+        prepared.original_isolation_read_engines = rows[0].get_string(0);
+
+        prepared.restore_isolation_read_engines = true;
+        if let Err(err) = exec(&background, se, "set tidb_isolation_read_engines='tikv,tiflash,tidb'", &[]) {
+            return prepared.cleanup_on_error(se, err);
+        }
     }
 
-    Ok(Box::new(move |se: &Session| {
-        if let Err(err) = exec(&tidb_gocontext::Context::background(), se, &format!("set tidb_retry_limit={original_retry_limit}"), &[]) {
-            bg_logger().warn(
-                "fail to reset tidb_retry_limit",
-                &[
-                    Field::new("originalRetryLimit", Value::I64(original_retry_limit)),
-                    Field::new("error", Value::Str(err)),
-                ],
-            );
-            se.avoid_reuse();
-            return;
-        }
-        let steps: [(bool, &str, Vec<Datum>); 4] = [
-            (!original_enable_1pc, "set tidb_enable_1pc=OFF", Vec::new()),
-            (!original_enable_async_commit, "set tidb_enable_async_commit=OFF", Vec::new()),
-            (restore_time_zone, "set @@time_zone=%?", vec![str_arg(&original_time_zone)]),
-            (
-                restore_isolation_read_engines,
-                "set tidb_isolation_read_engines=%?",
-                vec![str_arg(&original_isolation_read_engines)],
-            ),
-        ];
-        for (needed, sql, args) in steps {
-            if !needed {
-                continue;
-            }
-            if let Err(err) = exec(&tidb_gocontext::Context::background(), se, sql, &args) {
-                terror_log(&err);
-                se.avoid_reuse();
-                return;
-            }
-        }
-    }))
+    Ok(Box::new(move |se: &Session| prepared.restore(se)))
 }
 
 /// Go `ttlTableSession`: a session bound to one table and expire time.
@@ -194,9 +272,10 @@ pub fn new_scan_session<'a>(
 ) -> Result<(TableSession<'a>, ScanRestore)> {
     let orig_concurrency = se.get_session_vars().distsql_scan_concurrency();
     let orig_paging = se.get_session_vars().enable_paging();
+    let orig_internal_sql_scan_user_table = se.get_session_vars().internal_sql_scan_user_table();
     se.get_session_vars().set_internal_sql_scan_user_table(true);
     let restore = move |se: &Session| -> Result<()> {
-        se.get_session_vars().set_internal_sql_scan_user_table(false);
+        se.get_session_vars().set_internal_sql_scan_user_table(orig_internal_sql_scan_user_table);
         let mut err = exec(
             &tidb_gocontext::Context::background(),
             se,
@@ -223,6 +302,9 @@ pub fn new_scan_session<'a>(
         if let Err(restore_err) = restore(se) {
             terror_log(&restore_err);
         }
+        // The SET may have taken effect before returning an error. Even if the
+        // best-effort restore succeeds, do not return this session to the pool.
+        se.avoid_reuse();
         return Err(err);
     }
 
@@ -234,6 +316,7 @@ pub fn new_scan_session<'a>(
         if let Err(restore_err) = restore(se) {
             terror_log(&restore_err);
         }
+        se.avoid_reuse();
         return Err(err);
     }
 
@@ -264,10 +347,6 @@ impl TableSession<'_> {
         tracer.enter_phase(PHASE_OTHER);
         if !tidb_vardef::ENABLE_TTL_JOB.load(std::sync::atomic::Ordering::SeqCst) {
             return (Vec::new(), false, Some("global TTL job is disabled".to_owned()));
-        }
-
-        if let Err(err) = self.session.reset_with_global_time_zone(ctx) {
-            return (Vec::new(), false, Some(err.to_string()));
         }
 
         let mut result = Vec::new();
@@ -384,4 +463,303 @@ pub fn validate_ttl_work(ctx: &tidb_gocontext::Context, s: &Session, tbl: &Physi
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SessionVars;
+    use std::sync::Mutex;
+    use tidb_timeutil::TimeZone;
+
+    /// Go `prepareSessionMock` with `failAfterExecuteSession` folded in: the
+    /// session variables the TTL session setup reads and writes, and an
+    /// injected failure after the `fail_at`-th execution of `fail_sql`
+    /// (applied first, as Go's wrapper runs the inner session before failing).
+    #[derive(Default)]
+    struct MockState {
+        time_zone: String,
+        isolation_read_engines: String,
+        retry_limit: i64,
+        enable_1pc: bool,
+        enable_async_commit: bool,
+        internal_sql_scan_user_table: bool,
+        fail_sql: String,
+        fail_at: usize,
+        seen: usize,
+        avoided: bool,
+        executed: Vec<String>,
+    }
+
+    #[derive(Default)]
+    struct MockSession(Mutex<MockState>);
+
+    impl MockSession {
+        /// Go `newPrepareSessionMock(t, timeZone)`.
+        fn new_prepare(time_zone: &str) -> Self {
+            Self(Mutex::new(MockState {
+                time_zone: time_zone.to_owned(),
+                isolation_read_engines: "tikv".to_owned(),
+                retry_limit: 7,
+                ..MockState::default()
+            }))
+        }
+
+        fn state(&self) -> std::sync::MutexGuard<'_, MockState> {
+            self.0.lock().unwrap()
+        }
+
+        fn fail_after(&self, sql: &str, at: usize) {
+            let mut state = self.state();
+            state.fail_sql = sql.to_owned();
+            state.fail_at = at;
+            state.seen = 0;
+        }
+
+        fn apply(state: &mut MockState, sql: &str, args: &[Datum]) -> Result<Vec<Row>> {
+            let arg = || Row(args.to_vec()).get_string(0);
+            let lower = sql.to_lowercase();
+            match lower.as_str() {
+                "select @@time_zone" => return Ok(vec![Row(vec![str_arg(&state.time_zone)])]),
+                "select @@tidb_isolation_read_engines" => {
+                    return Ok(vec![Row(vec![str_arg(&state.isolation_read_engines)])]);
+                }
+                "set tidb_enable_1pc=on" => state.enable_1pc = true,
+                "set tidb_enable_1pc=off" => state.enable_1pc = false,
+                "set tidb_enable_async_commit=on" => state.enable_async_commit = true,
+                "set tidb_enable_async_commit=off" => state.enable_async_commit = false,
+                "set @@time_zone='utc'" => state.time_zone = "UTC".to_owned(),
+                "set @@time_zone=%?" => state.time_zone = arg(),
+                "set tidb_isolation_read_engines='tikv,tiflash,tidb'" => {
+                    state.isolation_read_engines = "tikv,tiflash,tidb".to_owned();
+                }
+                "set tidb_isolation_read_engines=%?" => state.isolation_read_engines = arg(),
+                "rollback"
+                | "set @@tidb_distsql_scan_concurrency=1"
+                | "set @@tidb_enable_paging=off"
+                | "set @@tidb_distsql_scan_concurrency=%?"
+                | "set @@tidb_enable_paging=%?" => {}
+                _ => {
+                    let value = lower
+                        .strip_prefix("set tidb_retry_limit=")
+                        .ok_or_else(|| format!("unexpected SQL: {sql}"))?;
+                    state.retry_limit = value.parse().map_err(|err: std::num::ParseIntError| err.to_string())?;
+                }
+            }
+            Ok(Vec::new())
+        }
+
+        fn engines(&self) -> String {
+            self.state().isolation_read_engines.clone()
+        }
+    }
+
+    impl SessionVars for MockSession {
+        fn affected_rows(&self) -> u64 {
+            0
+        }
+        fn location(&self) -> TimeZone {
+            TimeZone::Local
+        }
+        fn retry_limit(&self) -> i64 {
+            self.state().retry_limit
+        }
+        fn enable_1pc(&self) -> bool {
+            self.state().enable_1pc
+        }
+        fn enable_async_commit(&self) -> bool {
+            self.state().enable_async_commit
+        }
+        fn isolation_read_engines_are_all(&self) -> bool {
+            let engines = self.engines();
+            ["tidb", "tikv", "tiflash"].iter().all(|engine| engines.split(',').any(|e| e.trim() == *engine))
+        }
+        fn distsql_scan_concurrency(&self) -> i64 {
+            15
+        }
+        fn enable_paging(&self) -> bool {
+            true
+        }
+        fn internal_sql_scan_user_table(&self) -> bool {
+            self.state().internal_sql_scan_user_table
+        }
+        fn set_internal_sql_scan_user_table(&self, value: bool) {
+            self.state().internal_sql_scan_user_table = value;
+        }
+    }
+
+    impl tidb_ttl::session::Session for MockSession {
+        type Row = Row;
+        type Store = crate::Store;
+        type InfoSchema = crate::InfoSchemaRef;
+        type SessionVars = dyn SessionVars;
+
+        fn get_store(&self) -> crate::Store {
+            None
+        }
+        fn get_session_vars(&self) -> &(dyn SessionVars + 'static) {
+            self
+        }
+        fn get_latest_info_schema(&self) -> crate::InfoSchemaRef {
+            unimplemented!()
+        }
+        fn session_info_schema(&self) -> crate::InfoSchemaRef {
+            unimplemented!()
+        }
+        fn get_sql_executor(&self) -> &dyn tidb_sqlexec::SqlExecutor {
+            unimplemented!()
+        }
+        fn execute_sql(&self, _ctx: &tidb_gocontext::Context, sql: &str, args: &[Datum]) -> tidb_ttl::session::Result<Vec<Row>> {
+            let mut state = self.state();
+            let rows = Self::apply(&mut state, sql, args).map_err(tidb_ttl::session::SessionError);
+            state.executed.push(sql.to_owned());
+            if rows.is_err() || !sql.eq_ignore_ascii_case(&state.fail_sql) {
+                return rows;
+            }
+            state.seen += 1;
+            if state.seen == state.fail_at {
+                return Err(tidb_ttl::session::SessionError("injected session error".to_owned()));
+            }
+            rows
+        }
+        fn run_in_txn(
+            &self,
+            _ctx: &tidb_gocontext::Context,
+            _body: &mut dyn FnMut() -> tidb_ttl::session::Result<()>,
+            _txn_mode: tidb_ttl::session::TxnMode,
+            _tracer: Option<&PhaseTracer>,
+        ) -> tidb_ttl::session::Result<()> {
+            unimplemented!()
+        }
+        fn global_time_zone(&self, _ctx: &tidb_gocontext::Context) -> tidb_ttl::session::Result<TimeZone> {
+            unimplemented!()
+        }
+        fn kill_stmt(&self) {}
+        fn now(&self) -> tidb_ttl::session::SessionNow {
+            unimplemented!()
+        }
+        fn avoid_reuse(&self) {
+            self.state().avoided = true;
+        }
+        fn location(&self) -> TimeZone {
+            TimeZone::Local
+        }
+    }
+
+    fn assert_restored(se: &MockSession, case: &str) {
+        let state = se.state();
+        assert_eq!(state.time_zone, "Asia/Shanghai", "{case}");
+        assert_eq!(state.retry_limit, 7, "{case}");
+        assert!(!state.enable_1pc, "{case}");
+        assert!(!state.enable_async_commit, "{case}");
+        assert_eq!(state.isolation_read_engines, "tikv", "{case}");
+    }
+
+    /// Go `TestPrepareSessionUsesUTCAndRestoresState` (43b113e85ce).
+    #[test]
+    fn prepare_session_uses_utc_and_restores_state() {
+        for time_zone in ["SYSTEM", "+08:00", "Asia/Shanghai"] {
+            let se = MockSession::new_prepare(time_zone);
+            let restore = prepare_session(&se).unwrap();
+            {
+                let state = se.state();
+                assert_eq!(state.time_zone, "UTC");
+                assert_eq!(state.retry_limit, 0);
+                assert!(state.enable_1pc);
+                assert!(state.enable_async_commit);
+            }
+            assert!(se.isolation_read_engines_are_all());
+
+            restore(&se).unwrap();
+            let state = se.state();
+            assert_eq!(state.time_zone, time_zone);
+            assert_eq!(state.retry_limit, 7);
+            assert!(!state.enable_1pc);
+            assert!(!state.enable_async_commit);
+            assert_eq!(state.isolation_read_engines, "tikv");
+            assert!(!state.avoided);
+        }
+    }
+
+    /// Go `TestPrepareSessionFailureCannotPollutePool`.
+    #[test]
+    fn prepare_session_failure_cannot_pollute_pool() {
+        for fail_sql in [
+            "set tidb_retry_limit=0",
+            "set tidb_enable_1pc=ON",
+            "set tidb_enable_async_commit=ON",
+            "ROLLBACK",
+            "select @@time_zone",
+            "set @@time_zone='UTC'",
+            "select @@tidb_isolation_read_engines",
+            "set tidb_isolation_read_engines='tikv,tiflash,tidb'",
+        ] {
+            let se = MockSession::new_prepare("Asia/Shanghai");
+            se.fail_after(fail_sql, 1);
+            let err = prepare_session(&se).err().unwrap_or_else(|| panic!("{fail_sql}: setup succeeded"));
+            assert!(err.contains("injected session error"), "{fail_sql}: {err}");
+            assert!(se.state().avoided, "{fail_sql}");
+            // The failing statement is applied before its injected error.
+            // Cleanup still restores every variable whose setup may have
+            // taken effect.
+            assert_restored(&se, fail_sql);
+        }
+    }
+
+    /// Go `TestPrepareSessionRestoreFailureContinuesCleanup`.
+    #[test]
+    fn prepare_session_restore_failure_continues_cleanup() {
+        let restore_sqls = [
+            "set tidb_retry_limit=7",
+            "set tidb_enable_1pc=OFF",
+            "set tidb_enable_async_commit=OFF",
+            "set @@time_zone=%?",
+            "set tidb_isolation_read_engines=%?",
+        ];
+        for fail_sql in restore_sqls {
+            let se = MockSession::new_prepare("Asia/Shanghai");
+            let restore = prepare_session(&se).unwrap();
+            se.fail_after(fail_sql, 1);
+            assert!(restore(&se).is_err(), "{fail_sql}");
+            assert!(se.state().avoided, "{fail_sql}");
+            // Restoration never returns early: all five restore statements run.
+            let executed = se.state().executed.clone();
+            for sql in restore_sqls {
+                assert!(executed.iter().any(|executed| executed == sql), "{fail_sql}: {sql} not run");
+            }
+            assert_restored(&se, fail_sql);
+        }
+    }
+
+    /// Go `TestNewScanSessionRestoresStateAndDiscardsPartialSetup`.
+    #[test]
+    fn new_scan_session_restores_state_and_discards_partial_setup() {
+        let tbl = PhysicalTable::default();
+        let expire = GoTime::zero();
+        let ctx = tidb_gocontext::Context::background();
+        for original in [false, true] {
+            let se = MockSession::default();
+            se.state().internal_sql_scan_user_table = original;
+            let (_, restore) = new_scan_session(&ctx, &se, &tbl, &expire).unwrap();
+            assert!(se.state().internal_sql_scan_user_table);
+            restore(&se).unwrap();
+            assert_eq!(se.state().internal_sql_scan_user_table, original);
+        }
+
+        for fail_sql in ["set @@tidb_distsql_scan_concurrency=1", "set @@tidb_enable_paging=OFF"] {
+            let se = MockSession::default();
+            se.fail_after(fail_sql, 1);
+            let err = new_scan_session(&ctx, &se, &tbl, &expire).err().unwrap_or_else(|| panic!("{fail_sql}"));
+            assert!(err.contains("injected session error"), "{fail_sql}: {err}");
+            assert!(se.state().avoided, "{fail_sql}");
+        }
+
+        // restore failure continues cleanup
+        let se = MockSession::default();
+        se.fail_after("set @@tidb_distsql_scan_concurrency=%?", 1);
+        let (_, restore) = new_scan_session(&ctx, &se, &tbl, &expire).unwrap();
+        assert!(restore(&se).unwrap_err().contains("injected session error"));
+        assert!(se.state().avoided);
+        assert!(se.state().executed.iter().any(|sql| sql == "set @@tidb_enable_paging=%?"));
+    }
 }

@@ -222,8 +222,6 @@ pub trait Session {
         txn_mode: TxnMode,
         tracer: Option<&PhaseTracer>,
     ) -> Result<()>;
-    /// Go `Session.ResetWithGlobalTimeZone`.
-    fn reset_with_global_time_zone(&self, ctx: &tidb_gocontext::Context) -> Result<()>;
     /// Go `Session.GlobalTimeZone`.
     fn global_time_zone(&self, ctx: &tidb_gocontext::Context) -> Result<TimeZone>;
     /// Go `Session.KillStmt`.
@@ -362,19 +360,6 @@ impl<C: SessionContext> Session for TtlSession<C> {
             cancel.cancel();
         }
         result
-    }
-
-    fn reset_with_global_time_zone(&self, ctx: &tidb_gocontext::Context) -> Result<()> {
-        if self.sctx.time_zone().is_some() {
-            let global_tz = self.sctx.get_global_system_var(VAR_TIME_ZONE)?;
-            let tz = self.sctx.get_session_or_global_system_var(VAR_TIME_ZONE)?;
-            if global_tz == tz {
-                return Ok(());
-            }
-        }
-
-        self.execute_sql(ctx, "SET @@time_zone=@@global.time_zone", &[])
-            .map(|_| ())
     }
 
     fn global_time_zone(&self, _ctx: &tidb_gocontext::Context) -> Result<TimeZone> {

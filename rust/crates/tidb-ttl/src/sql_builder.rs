@@ -18,7 +18,8 @@
 use std::fmt::Write as _;
 
 use tidb_parser_format::{RestoreCtx, RestoreFlags, RestoreWriter};
-use tidb_datatype::{Datum, FieldType};
+use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_timer::go_time::GoTime;
 use tidb_model::ColumnInfo;
 use tidb_sqlescape::escape_string;
 
@@ -360,17 +361,27 @@ impl SqlBuilder {
         self.write_data_point(cols, dp)
     }
 
-    /// Go `WriteExpireCondition`; `expire` is the Unix second the time column
-    /// is compared against.
-    pub fn write_expire_condition(&mut self, expire_unix: i64) -> Result<()> {
+    /// Go `WriteExpireCondition`.
+    pub fn write_expire_condition(&mut self, expire: &GoTime) -> Result<()> {
         self.open_condition()?;
 
         let time_column = self.tbl.time_column_ref()?.clone();
         self.write_col_names(std::slice::from_ref(&time_column), false);
         self.restore_ctx.write_plain(" < ");
-        self.restore_ctx.write_plain("FROM_UNIXTIME(");
-        self.restore_ctx.write_plain(&expire_unix.to_string());
-        self.restore_ctx.write_plain(")");
+        if time_column.field_type.code() == FieldTypeCode::Timestamp {
+            // TTL worker sessions execute in UTC. For TIMESTAMP, the expiration
+            // frontier is an instant, so FROM_UNIXTIME preserves that exact instant.
+            self.restore_ctx.write_plain("FROM_UNIXTIME(");
+            self.restore_ctx.write_plain(&expire.unix().to_string());
+            self.restore_ctx.write_plain(")");
+        } else {
+            // DATE and DATETIME have wall-clock semantics. expire is normalized to
+            // the global time zone by the scan worker; write that wall-clock value as
+            // a DATETIME constant so executing this SQL in UTC does not shift it.
+            self.restore_ctx.write_keyword("CAST(");
+            self.restore_ctx.write_string(&expire.format_date_time());
+            self.restore_ctx.write_keyword(" AS DATETIME)");
+        }
         self.has_write_expire_cond = true;
         Ok(())
     }
@@ -502,7 +513,7 @@ impl SqlBuilder {
 /// Go `ScanQueryGenerator`: generates SQLs for a scan task.
 pub struct ScanQueryGenerator {
     tbl: PhysicalTable,
-    expire_unix: i64,
+    expire: GoTime,
     key_range_start: Vec<Datum>,
     key_range_end: Vec<Datum>,
     stack: Vec<Vec<Datum>>,
@@ -514,25 +525,23 @@ pub struct ScanQueryGenerator {
 }
 
 impl ScanQueryGenerator {
-    /// Go `NewScanQueryGenerator`: a primary-key scan; `expire_unix` is the
-    /// Unix second of Go's `expire time.Time`, the only thing the generator
-    /// reads from it.
+    /// Go `NewScanQueryGenerator`: a primary-key scan.
     pub fn new(
         tbl: &PhysicalTable,
-        expire_unix: i64,
+        expire: &GoTime,
         range_start: &[Datum],
         range_end: &[Datum],
     ) -> Result<Self> {
         tbl.validate_key_prefix(range_start)?;
         tbl.validate_key_prefix(range_end)?;
-        Self::new_scan_query_generator(tbl, expire_unix, range_start, range_end, None)
+        Self::new_scan_query_generator(tbl, expire, range_start, range_end, None)
     }
 
     /// Go `NewIndexScanQueryGenerator` (c5c97d97a64): an index scan over
     /// `[range_start, range_end)` of the TTL column.
     pub fn new_index_scan(
         tbl: &PhysicalTable,
-        expire_unix: i64,
+        expire: &GoTime,
         range_start: &[Datum],
         range_end: &[Datum],
         index: Option<&tidb_model::GoShared<tidb_model::IndexInfo>>,
@@ -552,13 +561,13 @@ impl ScanQueryGenerator {
                 range_end.len()
             )));
         }
-        Self::new_scan_query_generator(tbl, expire_unix, range_start, range_end, Some(index))
+        Self::new_scan_query_generator(tbl, expire, range_start, range_end, Some(index))
     }
 
     /// Go `newScanQueryGenerator`.
     fn new_scan_query_generator(
         tbl: &PhysicalTable,
-        expire_unix: i64,
+        expire: &GoTime,
         range_start: &[Datum],
         range_end: &[Datum],
         index: Option<&tidb_model::GoShared<tidb_model::IndexInfo>>,
@@ -566,7 +575,7 @@ impl ScanQueryGenerator {
         let index_plan = index.map(|index| tbl.build_ttl_index_scan_plan(index)).transpose()?;
         Ok(Self {
             tbl: tbl.clone(),
-            expire_unix,
+            expire: expire.clone(),
             key_range_start: range_start.to_vec(),
             key_range_end: range_end.to_vec(),
             stack: Vec::new(),
@@ -708,7 +717,7 @@ impl ScanQueryGenerator {
             builder.write_common_condition(&cols, "<", &self.key_range_end)?;
         }
 
-        builder.write_expire_condition(self.expire_unix)?;
+        builder.write_expire_condition(&self.expire)?;
         builder.write_order_by(&self.tbl.key_columns, false)?;
         builder.write_limit(self.limit as i64)?;
         builder.build()
@@ -726,7 +735,7 @@ impl ScanQueryGenerator {
             builder.write_common_condition(&[time_column], "<", &self.key_range_end)?;
         }
 
-        builder.write_expire_condition(self.expire_unix)?;
+        builder.write_expire_condition(&self.expire)?;
         builder.write_order_by(&plan.order_columns, false)?;
         builder.write_limit(self.limit as i64)?;
         builder.build()
@@ -751,11 +760,11 @@ impl ScanQueryGenerator {
     }
 }
 
-/// Go `BuildDeleteSQL`; `expire_unix` is the Unix second of Go's `expire`.
+/// Go `BuildDeleteSQL`.
 pub fn build_delete_sql(
     tbl: &PhysicalTable,
     rows: &[Vec<Datum>],
-    expire_unix: i64,
+    expire: &GoTime,
 ) -> Result<String> {
     if rows.is_empty() {
         return Err(error("Cannot build delete SQL with empty rows"));
@@ -764,7 +773,7 @@ pub fn build_delete_sql(
     let mut builder = SqlBuilder::new(tbl);
     builder.write_delete()?;
     builder.write_in_condition(&tbl.key_columns, rows)?;
-    builder.write_expire_condition(expire_unix)?;
+    builder.write_expire_condition(expire)?;
     builder.write_limit(rows.len() as i64)?;
     builder.build()
 }

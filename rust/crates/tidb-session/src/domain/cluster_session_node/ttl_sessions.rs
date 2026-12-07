@@ -263,6 +263,10 @@ impl SessionVars for TtlClusterSessionContext {
             .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
     }
 
+    fn internal_sql_scan_user_table(&self) -> bool {
+        self.internal_sql_scan_user_table.load(Ordering::SeqCst)
+    }
+
     fn set_internal_sql_scan_user_table(&self, value: bool) {
         self.internal_sql_scan_user_table.store(value, Ordering::SeqCst);
     }

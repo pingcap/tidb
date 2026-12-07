@@ -33,6 +33,7 @@ use tidb_jemalloc as _;
 use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType, FieldTypeBuilder, FieldTypeCode, FieldTypeFlags};
 use tidb_model::{ColumnInfo, GoShared, PartitionDefinition, TableInfo};
+use tidb_timer::go_time::GoTime;
 use tidb_ttl::sql_builder::{
     build_delete_sql, format_sql_datum, PhysicalTable, ScanQueryGenerator, SqlBuilder,
 };
@@ -90,6 +91,11 @@ fn table(name: &str) -> GoShared<TableInfo> {
     })
 }
 
+/// Go `time.UnixMilli(0).In(time.UTC)`.
+fn epoch_utc() -> GoTime {
+    GoTime::from_unix_milli(0).in_location(&tidb_timeutil::load_location("UTC").unwrap())
+}
+
 fn datetime() -> FieldType {
     FieldType::new(FieldTypeCode::Datetime)
 }
@@ -124,7 +130,7 @@ fn test_escape() {
         b.write_select().unwrap();
         b.write_common_condition(&tb.key_columns, ">", datums)
             .unwrap();
-        b.write_expire_condition(0).unwrap();
+        b.write_expire_condition(&epoch_utc()).unwrap();
         b.build().unwrap()
     };
 
@@ -132,23 +138,23 @@ fn test_escape() {
         let mut b = SqlBuilder::new(&tb);
         b.write_delete().unwrap();
         b.write_in_condition(&tb.key_columns, rows).unwrap();
-        b.write_expire_condition(0).unwrap();
+        b.write_expire_condition(&epoch_utc()).unwrap();
         b.build().unwrap()
     };
 
     assert_eq!(
         build_select(&d!["key1'\";123`456\t\n\r"]),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `col1\"';123``456` FROM `testp;\"';123``456`.`tp\"';123``456` PARTITION(`p1\"';123``456`) WHERE `col1\"';123``456` > 'key1\\'\\\";123`456\t\\n\\r' AND `time\"';123``456` < FROM_UNIXTIME(0)"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `col1\"';123``456` FROM `testp;\"';123``456`.`tp\"';123``456` PARTITION(`p1\"';123``456`) WHERE `col1\"';123``456` > 'key1\\'\\\";123`456\t\\n\\r' AND `time\"';123``456` < CAST('1970-01-01 00:00:00' AS DATETIME)"
     );
 
     assert_eq!(
         build_delete(&[d!["key2'\";123`456\t\n\r"]]),
-        "DELETE LOW_PRIORITY FROM `testp;\"';123``456`.`tp\"';123``456` PARTITION(`p1\"';123``456`) WHERE `col1\"';123``456` IN ('key2\\'\\\";123`456\t\\n\\r') AND `time\"';123``456` < FROM_UNIXTIME(0)"
+        "DELETE LOW_PRIORITY FROM `testp;\"';123``456`.`tp\"';123``456` PARTITION(`p1\"';123``456`) WHERE `col1\"';123``456` IN ('key2\\'\\\";123`456\t\\n\\r') AND `time\"';123``456` < CAST('1970-01-01 00:00:00' AS DATETIME)"
     );
 
     assert_eq!(
         build_delete(&[d!["key3'\";123`456\t\n\r"], d!["key4'`\""]]),
-        "DELETE LOW_PRIORITY FROM `testp;\"';123``456`.`tp\"';123``456` PARTITION(`p1\"';123``456`) WHERE `col1\"';123``456` IN ('key3\\'\\\";123`456\t\\n\\r', 'key4\\'`\\\"') AND `time\"';123``456` < FROM_UNIXTIME(0)"
+        "DELETE LOW_PRIORITY FROM `testp;\"';123``456`.`tp\"';123``456` PARTITION(`p1\"';123``456`) WHERE `col1\"';123``456` IN ('key3\\'\\\";123`456\t\\n\\r', 'key4\\'`\\\"') AND `time\"';123``456` < CAST('1970-01-01 00:00:00' AS DATETIME)"
     );
 }
 
@@ -214,14 +220,13 @@ fn test_sql_builder() {
         "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` WHERE `id` > 'a1' AND `id` <= 'c3'"
     );
 
-    // Go passes `time.UnixMilli(0).In(shLoc)`; only the Unix second is read,
-    // so the zone drops out here as it does there.
+    let sh_loc = tidb_timeutil::load_location("Asia/Shanghai").unwrap();
     let mut b = SqlBuilder::new(&t1);
     b.write_select().unwrap();
-    b.write_expire_condition(0).unwrap();
+    b.write_expire_condition(&GoTime::from_unix_milli(0).in_location(&sh_loc)).unwrap();
     assert_eq!(
         b.build().unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` WHERE `time` < FROM_UNIXTIME(0)"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` WHERE `time` < CAST('1970-01-01 08:00:00' AS DATETIME)"
     );
 
     let mut b = SqlBuilder::new(&t1);
@@ -230,10 +235,10 @@ fn test_sql_builder() {
         .unwrap();
     b.write_common_condition(&t1.key_columns, "<=", &d!["c3"])
         .unwrap();
-    b.write_expire_condition(0).unwrap();
+    b.write_expire_condition(&epoch_utc()).unwrap();
     assert_eq!(
         b.build().unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` WHERE `id` > 'a1' AND `id` <= 'c3' AND `time` < FROM_UNIXTIME(0)"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` WHERE `id` > 'a1' AND `id` <= 'c3' AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME)"
     );
 
     let mut b = SqlBuilder::new(&t1);
@@ -276,12 +281,12 @@ fn test_sql_builder() {
         .unwrap();
     b.write_common_condition(&t1.key_columns, "<=", &d!["a2\""])
         .unwrap();
-    b.write_expire_condition(0).unwrap();
+    b.write_expire_condition(&epoch_utc()).unwrap();
     b.write_order_by(&t1.key_columns, false).unwrap();
     b.write_limit(128).unwrap();
     assert_eq!(
         b.build().unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` WHERE `id` > 'a1\\';\\'' AND `id` <= 'a2\\\"' AND `time` < FROM_UNIXTIME(0) ORDER BY `id` ASC LIMIT 128"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` WHERE `id` > 'a1\\';\\'' AND `id` <= 'a2\\\"' AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `id` ASC LIMIT 128"
     );
 
     let mut b = SqlBuilder::new(&t2);
@@ -297,12 +302,12 @@ fn test_sql_builder() {
     b.write_select().unwrap();
     b.write_common_condition(&t2.key_columns, "<=", &d!["x2", 21])
         .unwrap();
-    b.write_expire_condition(0).unwrap();
+    b.write_expire_condition(&epoch_utc()).unwrap();
     b.write_order_by(&t2.key_columns, false).unwrap();
     b.write_limit(100).unwrap();
     assert_eq!(
         b.build().unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b` FROM `test2`.`t2` WHERE (`a`, `b`) <= ('x2', 21) AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b` ASC LIMIT 100"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b` FROM `test2`.`t2` WHERE (`a`, `b`) <= ('x2', 21) AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b` ASC LIMIT 100"
     );
 
     let mut b = SqlBuilder::new(&t2);
@@ -311,12 +316,12 @@ fn test_sql_builder() {
         .unwrap();
     b.write_common_condition(&t2.key_columns[1..2], ">", &d![31])
         .unwrap();
-    b.write_expire_condition(0).unwrap();
+    b.write_expire_condition(&epoch_utc()).unwrap();
     b.write_order_by(&t2.key_columns, false).unwrap();
     b.write_limit(100).unwrap();
     assert_eq!(
         b.build().unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b` FROM `test2`.`t2` WHERE `a` = 'x3' AND `b` > 31 AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b` ASC LIMIT 100"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b` FROM `test2`.`t2` WHERE `a` = 'x3' AND `b` > 31 AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b` ASC LIMIT 100"
     );
 
     // test build delete queries
@@ -330,52 +335,52 @@ fn test_sql_builder() {
     let mut b = SqlBuilder::new(&t1);
     b.write_delete().unwrap();
     b.write_in_condition(&t1.key_columns, &[d!["a"]]).unwrap();
-    b.write_expire_condition(0).unwrap();
+    b.write_expire_condition(&epoch_utc()).unwrap();
     assert_eq!(
         b.build().unwrap(),
-        "DELETE LOW_PRIORITY FROM `test`.`t1` WHERE `id` IN ('a') AND `time` < FROM_UNIXTIME(0)"
+        "DELETE LOW_PRIORITY FROM `test`.`t1` WHERE `id` IN ('a') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME)"
     );
 
     let mut b = SqlBuilder::new(&t1);
     b.write_delete().unwrap();
     b.write_in_condition(&t1.key_columns, &[d!["a"], d!["b"]])
         .unwrap();
-    b.write_expire_condition(0).unwrap();
+    b.write_expire_condition(&epoch_utc()).unwrap();
     assert_eq!(
         b.build().unwrap(),
-        "DELETE LOW_PRIORITY FROM `test`.`t1` WHERE `id` IN ('a', 'b') AND `time` < FROM_UNIXTIME(0)"
+        "DELETE LOW_PRIORITY FROM `test`.`t1` WHERE `id` IN ('a', 'b') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME)"
     );
 
     let mut b = SqlBuilder::new(&t1);
     b.write_delete().unwrap();
     b.write_in_condition(&t2.key_columns, &[d!["a", 1]])
         .unwrap();
-    b.write_expire_condition(0).unwrap();
+    b.write_expire_condition(&epoch_utc()).unwrap();
     b.write_limit(100).unwrap();
     assert_eq!(
         b.build().unwrap(),
-        "DELETE LOW_PRIORITY FROM `test`.`t1` WHERE (`a`, `b`) IN (('a', 1)) AND `time` < FROM_UNIXTIME(0) LIMIT 100"
+        "DELETE LOW_PRIORITY FROM `test`.`t1` WHERE (`a`, `b`) IN (('a', 1)) AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) LIMIT 100"
     );
 
     let mut b = SqlBuilder::new(&t1);
     b.write_delete().unwrap();
     b.write_in_condition(&t2.key_columns, &[d!["a", 1], d!["b", 2]])
         .unwrap();
-    b.write_expire_condition(0).unwrap();
+    b.write_expire_condition(&epoch_utc()).unwrap();
     b.write_limit(100).unwrap();
     assert_eq!(
         b.build().unwrap(),
-        "DELETE LOW_PRIORITY FROM `test`.`t1` WHERE (`a`, `b`) IN (('a', 1), ('b', 2)) AND `time` < FROM_UNIXTIME(0) LIMIT 100"
+        "DELETE LOW_PRIORITY FROM `test`.`t1` WHERE (`a`, `b`) IN (('a', 1), ('b', 2)) AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) LIMIT 100"
     );
 
     let mut b = SqlBuilder::new(&t1);
     b.write_delete().unwrap();
     b.write_in_condition(&t2.key_columns, &[d!["a", 1], d!["b", 2]])
         .unwrap();
-    b.write_expire_condition(0).unwrap();
+    b.write_expire_condition(&epoch_utc()).unwrap();
     assert_eq!(
         b.build().unwrap(),
-        "DELETE LOW_PRIORITY FROM `test`.`t1` WHERE (`a`, `b`) IN (('a', 1), ('b', 2)) AND `time` < FROM_UNIXTIME(0)"
+        "DELETE LOW_PRIORITY FROM `test`.`t1` WHERE (`a`, `b`) IN (('a', 1), ('b', 2)) AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME)"
     );
 
     // test select partition table
@@ -383,21 +388,52 @@ fn test_sql_builder() {
     b.write_select().unwrap();
     b.write_common_condition(&tp.key_columns, ">", &d!["a1"])
         .unwrap();
-    b.write_expire_condition(0).unwrap();
+    b.write_expire_condition(&epoch_utc()).unwrap();
     assert_eq!(
         b.build().unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `testp`.`tp` PARTITION(`p1`) WHERE `id` > 'a1' AND `time` < FROM_UNIXTIME(0)"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `testp`.`tp` PARTITION(`p1`) WHERE `id` > 'a1' AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME)"
     );
 
     let mut b = SqlBuilder::new(&tp);
     b.write_delete().unwrap();
     b.write_in_condition(&tp.key_columns, &[d!["a"], d!["b"]])
         .unwrap();
-    b.write_expire_condition(0).unwrap();
+    b.write_expire_condition(&epoch_utc()).unwrap();
     assert_eq!(
         b.build().unwrap(),
-        "DELETE LOW_PRIORITY FROM `testp`.`tp` PARTITION(`p1`) WHERE `id` IN ('a', 'b') AND `time` < FROM_UNIXTIME(0)"
+        "DELETE LOW_PRIORITY FROM `testp`.`tp` PARTITION(`p1`) WHERE `id` IN ('a', 'b') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME)"
     );
+}
+
+/// Go `TestExpireConditionPreservesTemporalSemanticsInUTCSession`
+/// (43b113e85ce): TIMESTAMP compares against the instant, DATE and DATETIME
+/// against the global-zone wall clock, both spelled so a UTC session keeps
+/// them.
+#[test]
+fn test_expire_condition_preserves_temporal_semantics_in_utc_session() {
+    let ny = tidb_timeutil::load_location("America/New_York").unwrap();
+    let utc = tidb_timeutil::load_location("UTC").unwrap();
+    // This instant is the second 01:15 during the New York DST fold.
+    let expire = GoTime::date(2024, 11, 3, 6, 15, 0, 0, &utc).in_location(&ny);
+    for (name, code, expect) in [
+        ("timestamp", FieldTypeCode::Timestamp, format!("FROM_UNIXTIME({})", expire.unix())),
+        ("datetime", FieldTypeCode::Datetime, "CAST('2024-11-03 01:15:00' AS DATETIME)".to_owned()),
+        ("date", FieldTypeCode::Date, "CAST('2024-11-03 01:15:00' AS DATETIME)".to_owned()),
+    ] {
+        let tbl = PhysicalTable {
+            schema: CiString::new("test"),
+            table_info: table("t"),
+            key_columns: vec![col("id", FieldType::new(FieldTypeCode::Long))],
+            time_column: Some(col("expired_at", FieldType::new(code))),
+            ..Default::default()
+        };
+        let mut b = SqlBuilder::new(&tbl);
+        b.write_select().unwrap();
+        b.write_expire_condition(&expire).unwrap();
+        let sql = b.build().unwrap();
+        assert!(sql.contains(&format!("`expired_at` < {expect}")), "{name}: {sql}");
+        tidb_parser::parse(&sql).unwrap_or_else(|err| panic!("{name}: {sql}: {err:?}"));
+    }
 }
 
 /// Go `TestScanQueryGenerator`.
@@ -448,7 +484,7 @@ fn test_scan_query_generator() {
             range_start: Vec::new(),
             range_end: Vec::new(),
             path: vec![
-                Step { result: None, limit: 3, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `time` < FROM_UNIXTIME(0) ORDER BY `id` ASC LIMIT 3" },
+                Step { result: None, limit: 3, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `id` ASC LIMIT 3" },
                 Step { result: None, limit: 5, sql: "" },
             ],
         },
@@ -457,7 +493,7 @@ fn test_scan_query_generator() {
             range_start: Vec::new(),
             range_end: Vec::new(),
             path: vec![
-                Step { result: None, limit: 3, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `time` < FROM_UNIXTIME(0) ORDER BY `id` ASC LIMIT 3" },
+                Step { result: None, limit: 3, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `id` ASC LIMIT 3" },
                 Step { result: Some(Vec::new()), limit: 5, sql: "" },
             ],
         },
@@ -466,8 +502,8 @@ fn test_scan_query_generator() {
             range_start: d![1],
             range_end: d![100],
             path: vec![
-                Step { result: None, limit: 3, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `id` >= 1 AND `id` < 100 AND `time` < FROM_UNIXTIME(0) ORDER BY `id` ASC LIMIT 3" },
-                Step { result: Some(result(d![10], 3)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `id` > 10 AND `id` < 100 AND `time` < FROM_UNIXTIME(0) ORDER BY `id` ASC LIMIT 5" },
+                Step { result: None, limit: 3, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `id` >= 1 AND `id` < 100 AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `id` ASC LIMIT 3" },
+                Step { result: Some(result(d![10], 3)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `id` > 10 AND `id` < 100 AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `id` ASC LIMIT 5" },
                 Step { result: Some(result(d![15], 4)), limit: 5, sql: "" },
             ],
         },
@@ -476,9 +512,9 @@ fn test_scan_query_generator() {
             range_start: Vec::new(),
             range_end: Vec::new(),
             path: vec![
-                Step { result: None, limit: 3, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `time` < FROM_UNIXTIME(0) ORDER BY `id` ASC LIMIT 3" },
-                Step { result: Some(result(d![2], 3)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `id` > 2 AND `time` < FROM_UNIXTIME(0) ORDER BY `id` ASC LIMIT 5" },
-                Step { result: Some(result(d![4], 5)), limit: 6, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `id` > 4 AND `time` < FROM_UNIXTIME(0) ORDER BY `id` ASC LIMIT 6" },
+                Step { result: None, limit: 3, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `id` ASC LIMIT 3" },
+                Step { result: Some(result(d![2], 3)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `id` > 2 AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `id` ASC LIMIT 5" },
+                Step { result: Some(result(d![4], 5)), limit: 6, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `id` > 4 AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `id` ASC LIMIT 6" },
                 Step { result: Some(result(d![7], 5)), limit: 5, sql: "" },
             ],
         },
@@ -487,7 +523,7 @@ fn test_scan_query_generator() {
             range_start: Vec::new(),
             range_end: Vec::new(),
             path: vec![
-                Step { result: None, limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: None, limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
                 Step { result: None, limit: 5, sql: "" },
             ],
         },
@@ -496,7 +532,7 @@ fn test_scan_query_generator() {
             range_start: Vec::new(),
             range_end: Vec::new(),
             path: vec![
-                Step { result: None, limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: None, limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
                 Step { result: None, limit: 5, sql: "" },
             ],
         },
@@ -505,7 +541,7 @@ fn test_scan_query_generator() {
             range_start: Vec::new(),
             range_end: Vec::new(),
             path: vec![
-                Step { result: None, limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: None, limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
                 Step { result: Some(Vec::new()), limit: 5, sql: "" },
             ],
         },
@@ -514,7 +550,7 @@ fn test_scan_query_generator() {
             range_start: Vec::new(),
             range_end: Vec::new(),
             path: vec![
-                Step { result: None, limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: None, limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
                 Step { result: Some(result(d![1, "x", vec![0xf0]], 4)), limit: 5, sql: "" },
             ],
         },
@@ -523,15 +559,15 @@ fn test_scan_query_generator() {
             range_start: d![1, "x", vec![0x0e]],
             range_end: d![100, "z", vec![0xff]],
             path: vec![
-                Step { result: None, limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` = 'x' AND `c` >= x'0e' AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
-                Step { result: Some(result(d![1, "x", vec![0x1a]], 5)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` = 'x' AND `c` > x'1a' AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
-                Step { result: Some(result(d![1, "x", vec![0x20]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` > 'x' AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
-                Step { result: Some(result(d![1, "y", vec![0x0a]], 5)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` = 'y' AND `c` > x'0a' AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
-                Step { result: Some(result(d![1, "y", vec![0x11]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` > 'y' AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
-                Step { result: Some(result(d![1, "z", vec![0x02]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` > 1 AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
-                Step { result: Some(result(d![3, "a", vec![0x01]], 5)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 3 AND `b` = 'a' AND `c` > x'01' AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
-                Step { result: Some(result(d![3, "a", vec![0x11]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 3 AND `b` > 'a' AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
-                Step { result: Some(result(d![3, "c", vec![0x12]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` > 3 AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: None, limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` = 'x' AND `c` >= x'0e' AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: Some(result(d![1, "x", vec![0x1a]], 5)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` = 'x' AND `c` > x'1a' AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: Some(result(d![1, "x", vec![0x20]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` > 'x' AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: Some(result(d![1, "y", vec![0x0a]], 5)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` = 'y' AND `c` > x'0a' AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: Some(result(d![1, "y", vec![0x11]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` > 'y' AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: Some(result(d![1, "z", vec![0x02]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` > 1 AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: Some(result(d![3, "a", vec![0x01]], 5)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 3 AND `b` = 'a' AND `c` > x'01' AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: Some(result(d![3, "a", vec![0x11]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 3 AND `b` > 'a' AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: Some(result(d![3, "c", vec![0x12]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` > 3 AND (`a`, `b`, `c`) < (100, 'z', x'ff') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
                 Step { result: Some(result(d![5, "e", vec![0xa1]], 4)), limit: 5, sql: "" },
             ],
         },
@@ -540,10 +576,10 @@ fn test_scan_query_generator() {
             range_start: d![1],
             range_end: d![100],
             path: vec![
-                Step { result: None, limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` >= 1 AND `a` < 100 AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
-                Step { result: Some(result(d![1, "x", vec![0x1a]], 5)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` = 'x' AND `c` > x'1a' AND `a` < 100 AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
-                Step { result: Some(result(d![1, "x", vec![0x20]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` > 'x' AND `a` < 100 AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
-                Step { result: Some(result(d![1, "y", vec![0x0a]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` > 1 AND `a` < 100 AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: None, limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` >= 1 AND `a` < 100 AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: Some(result(d![1, "x", vec![0x1a]], 5)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` = 'x' AND `c` > x'1a' AND `a` < 100 AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: Some(result(d![1, "x", vec![0x20]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` > 'x' AND `a` < 100 AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: Some(result(d![1, "y", vec![0x0a]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` > 1 AND `a` < 100 AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
             ],
         },
         Case {
@@ -551,17 +587,17 @@ fn test_scan_query_generator() {
             range_start: d![1, "x"],
             range_end: d![100, "z"],
             path: vec![
-                Step { result: None, limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` >= 'x' AND (`a`, `b`) < (100, 'z') AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
-                Step { result: Some(result(d![1, "x", vec![0x1a]], 5)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` = 'x' AND `c` > x'1a' AND (`a`, `b`) < (100, 'z') AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
-                Step { result: Some(result(d![1, "x", vec![0x20]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` > 'x' AND (`a`, `b`) < (100, 'z') AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
-                Step { result: Some(result(d![1, "y", vec![0x0a]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` > 1 AND (`a`, `b`) < (100, 'z') AND `time` < FROM_UNIXTIME(0) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: None, limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` >= 'x' AND (`a`, `b`) < (100, 'z') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: Some(result(d![1, "x", vec![0x1a]], 5)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` = 'x' AND `c` > x'1a' AND (`a`, `b`) < (100, 'z') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: Some(result(d![1, "x", vec![0x20]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` = 1 AND `b` > 'x' AND (`a`, `b`) < (100, 'z') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
+                Step { result: Some(result(d![1, "y", vec![0x0a]], 4)), limit: 5, sql: "SELECT LOW_PRIORITY SQL_NO_CACHE `a`, `b`, `c` FROM `test2`.`t2` USE INDEX () WHERE `a` > 1 AND (`a`, `b`) < (100, 'z') AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `a`, `b`, `c` ASC LIMIT 5" },
             ],
         },
     ];
 
     for (i, case) in cases.iter().enumerate() {
         let mut generator =
-            ScanQueryGenerator::new(&case.tbl, 0, &case.range_start, &case.range_end).unwrap();
+            ScanQueryGenerator::new(&case.tbl, &epoch_utc(), &case.range_start, &case.range_end).unwrap();
         for (j, step) in case.path.iter().enumerate() {
             let message = format!("{i}-{j}");
             let rows = step.result.clone().unwrap_or_default();
@@ -584,16 +620,16 @@ fn test_scan_query_generator_preserves_empty_continuation_key() {
         time_column: Some(col("time", datetime())),
         ..Default::default()
     };
-    let mut generator = ScanQueryGenerator::new(&table, 0, &d![1], &d![100]).unwrap();
+    let mut generator = ScanQueryGenerator::new(&table, &epoch_utc(), &d![1], &d![100]).unwrap();
 
     assert_eq!(
         generator.next_sql(&[], 3).unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `id` >= 1 AND `id` < 100 AND `time` < FROM_UNIXTIME(0) ORDER BY `id` ASC LIMIT 3"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `id` >= 1 AND `id` < 100 AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `id` ASC LIMIT 3"
     );
     let empty_key_results = vec![Vec::<Datum>::new(); 3];
     assert_eq!(
         generator.next_sql(&empty_key_results, 3).unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `id` < 100 AND `time` < FROM_UNIXTIME(0) ORDER BY `id` ASC LIMIT 3"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` USE INDEX () WHERE `id` < 100 AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `id` ASC LIMIT 3"
     );
 }
 
@@ -623,27 +659,27 @@ fn test_build_delete_sql() {
         (
             &t1,
             vec![d![1]],
-            "DELETE LOW_PRIORITY FROM `test`.`t1` WHERE `id` IN (1) AND `time` < FROM_UNIXTIME(0) LIMIT 1",
+            "DELETE LOW_PRIORITY FROM `test`.`t1` WHERE `id` IN (1) AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) LIMIT 1",
         ),
         (
             &t1,
             vec![d![2], d![3], d![4]],
-            "DELETE LOW_PRIORITY FROM `test`.`t1` WHERE `id` IN (2, 3, 4) AND `time` < FROM_UNIXTIME(0) LIMIT 3",
+            "DELETE LOW_PRIORITY FROM `test`.`t1` WHERE `id` IN (2, 3, 4) AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) LIMIT 3",
         ),
         (
             &t2,
             vec![d![1, "a"]],
-            "DELETE LOW_PRIORITY FROM `test2`.`t2` WHERE (`a`, `b`) IN ((1, 'a')) AND `time` < FROM_UNIXTIME(0) LIMIT 1",
+            "DELETE LOW_PRIORITY FROM `test2`.`t2` WHERE (`a`, `b`) IN ((1, 'a')) AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) LIMIT 1",
         ),
         (
             &t2,
             vec![d![1, "a"], d![2, "b"]],
-            "DELETE LOW_PRIORITY FROM `test2`.`t2` WHERE (`a`, `b`) IN ((1, 'a'), (2, 'b')) AND `time` < FROM_UNIXTIME(0) LIMIT 2",
+            "DELETE LOW_PRIORITY FROM `test2`.`t2` WHERE (`a`, `b`) IN ((1, 'a'), (2, 'b')) AND `time` < CAST('1970-01-01 00:00:00' AS DATETIME) LIMIT 2",
         ),
     ];
 
     for (tbl, rows, expected) in cases {
-        assert_eq!(build_delete_sql(tbl, &rows, 0).unwrap(), expected);
+        assert_eq!(build_delete_sql(tbl, &rows, &epoch_utc()).unwrap(), expected);
     }
 }
 
@@ -814,7 +850,7 @@ fn test_index_scan_query_generator() {
     };
     let t1 = table_with(vec![id_col.clone(), time_col.clone()]);
     let index = index_info("idx_created", false, &[("created_time", 1)]);
-    let expire = 0;
+    let expire = &epoch_utc();
 
     let invalid_range = d![1, 2];
     assert_eq!(
@@ -829,7 +865,7 @@ fn test_index_scan_query_generator() {
     let mut g = ScanQueryGenerator::new_index_scan(&t1, expire, &[], &[], Some(&index)).unwrap();
     assert_eq!(
         g.next_sql(&[], 3).unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created`) WHERE `created_time` < FROM_UNIXTIME(0) ORDER BY `created_time`, `id` ASC LIMIT 3"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created`) WHERE `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time`, `id` ASC LIMIT 3"
     );
     let continue_result = vec![
         vec![time_datum(0), Datum::new_int(5)],
@@ -838,12 +874,12 @@ fn test_index_scan_query_generator() {
     ];
     assert_eq!(
         g.next_sql(&continue_result, 5).unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created`) WHERE `created_time` = '1970-01-01 00:00:00' AND `id` > 15 AND `created_time` < FROM_UNIXTIME(0) ORDER BY `created_time`, `id` ASC LIMIT 5"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created`) WHERE `created_time` = '1970-01-01 00:00:00' AND `id` > 15 AND `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time`, `id` ASC LIMIT 5"
     );
     // A short page exhausts the current prefix and pops to the preceding column.
     assert_eq!(
         g.next_sql(&continue_result[0..1], 5).unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created`) WHERE `created_time` > '1970-01-01 00:00:00' AND `created_time` < FROM_UNIXTIME(0) ORDER BY `created_time`, `id` ASC LIMIT 5"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created`) WHERE `created_time` > '1970-01-01 00:00:00' AND `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time`, `id` ASC LIMIT 5"
     );
     // A short page at the first column exhausts the scan.
     assert_eq!(g.next_sql(&continue_result[0..1], 5).unwrap(), "");
@@ -853,18 +889,18 @@ fn test_index_scan_query_generator() {
         ScanQueryGenerator::new_index_scan(&t1, expire, &[time_datum(0)], &[time_datum(100)], Some(&index)).unwrap();
     assert_eq!(
         g.next_sql(&[], 5).unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created`) WHERE `created_time` >= '1970-01-01 00:00:00' AND `created_time` < '1970-01-01 00:01:40' AND `created_time` < FROM_UNIXTIME(0) ORDER BY `created_time`, `id` ASC LIMIT 5"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created`) WHERE `created_time` >= '1970-01-01 00:00:00' AND `created_time` < '1970-01-01 00:01:40' AND `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time`, `id` ASC LIMIT 5"
     );
 
     let unique_index = index_info("uidx_created", true, &[("created_time", 1)]);
     let mut g = ScanQueryGenerator::new_index_scan(&t1, expire, &[], &[], Some(&unique_index)).unwrap();
     assert_eq!(
         g.next_sql(&[], 1).unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`uidx_created`) WHERE `created_time` < FROM_UNIXTIME(0) ORDER BY `created_time` ASC LIMIT 1"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`uidx_created`) WHERE `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time` ASC LIMIT 1"
     );
     assert_eq!(
         g.next_sql(&continue_result[..1], 1).unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`uidx_created`) WHERE `created_time` > '1970-01-01 00:00:00' AND `created_time` < FROM_UNIXTIME(0) ORDER BY `created_time` ASC LIMIT 1"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`uidx_created`) WHERE `created_time` > '1970-01-01 00:00:00' AND `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time` ASC LIMIT 1"
     );
 
     let unique_composite = index_info("uidx_created_status", true, &[("created_time", 1), ("status", 2)]);
@@ -877,12 +913,12 @@ fn test_index_scan_query_generator() {
     let mut g = ScanQueryGenerator::new_index_scan(&t1_not_null, expire, &[], &[], Some(&unique_composite)).unwrap();
     assert_eq!(
         g.next_sql(&[], 1).unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `status`, `id` FROM `test`.`t1` FORCE INDEX(`uidx_created_status`) WHERE `created_time` < FROM_UNIXTIME(0) ORDER BY `created_time`, `status` ASC LIMIT 1"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `status`, `id` FROM `test`.`t1` FORCE INDEX(`uidx_created_status`) WHERE `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time`, `status` ASC LIMIT 1"
     );
     let unique_boundary_rows = vec![vec![time_datum(0), Datum::new_string_datum(b"ready".to_vec()), Datum::new_int(1)]];
     assert_eq!(
         g.next_sql(&unique_boundary_rows, 3).unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `status`, `id` FROM `test`.`t1` FORCE INDEX(`uidx_created_status`) WHERE `created_time` = '1970-01-01 00:00:00' AND `status` > 'ready' AND `created_time` < FROM_UNIXTIME(0) ORDER BY `created_time`, `status` ASC LIMIT 3"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `status`, `id` FROM `test`.`t1` FORCE INDEX(`uidx_created_status`) WHERE `created_time` = '1970-01-01 00:00:00' AND `status` > 'ready' AND `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time`, `status` ASC LIMIT 3"
     );
 
     let boundary_rows = vec![
@@ -895,17 +931,17 @@ fn test_index_scan_query_generator() {
     g.next_sql(&[], 1).unwrap();
     assert_eq!(
         g.next_sql(&boundary_rows[..1], 1).unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `status`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created_status`) WHERE `created_time` = '1970-01-01 00:00:00' AND `status` IS NULL AND `id` > 1 AND `created_time` < FROM_UNIXTIME(0) ORDER BY `created_time`, `status`, `id` ASC LIMIT 1"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `status`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created_status`) WHERE `created_time` = '1970-01-01 00:00:00' AND `status` IS NULL AND `id` > 1 AND `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time`, `status`, `id` ASC LIMIT 1"
     );
     // Exhaust the NULL status prefix and advance to the first non-NULL status.
     assert_eq!(
         g.next_sql(&[], 1).unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `status`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created_status`) WHERE `created_time` = '1970-01-01 00:00:00' AND `status` IS NOT NULL AND `created_time` < FROM_UNIXTIME(0) ORDER BY `created_time`, `status`, `id` ASC LIMIT 1"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `status`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created_status`) WHERE `created_time` = '1970-01-01 00:00:00' AND `status` IS NOT NULL AND `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time`, `status`, `id` ASC LIMIT 1"
     );
     // Exhaust the timestamp prefix and advance to the next timestamp.
     assert_eq!(
         g.next_sql(&[], 1).unwrap(),
-        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `status`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created_status`) WHERE `created_time` > '1970-01-01 00:00:00' AND `created_time` < FROM_UNIXTIME(0) ORDER BY `created_time`, `status`, `id` ASC LIMIT 1"
+        "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `status`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created_status`) WHERE `created_time` > '1970-01-01 00:00:00' AND `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time`, `status`, `id` ASC LIMIT 1"
     );
     assert_eq!(g.next_sql(&[], 1).unwrap(), "");
     assert!(g.is_exhausted());

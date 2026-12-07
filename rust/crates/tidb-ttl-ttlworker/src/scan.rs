@@ -313,6 +313,16 @@ impl TtlScanTask {
         del_ch: &Sender<TtlDeleteTask>,
         raw_sess: &Session,
     ) -> Result<()> {
+        // TTL data SQL is executed in UTC so that every TIMESTAMP literal denotes
+        // one unambiguous instant, including during a DST fold. Expiration itself is
+        // still defined by the global time zone. Keep that location on expireTime so
+        // DATE/DATETIME predicates retain their wall-clock semantics, and pass the
+        // same value to both scan and delete workers.
+        let global_time_zone = raw_sess
+            .global_time_zone(scan_ctx)
+            .map_err(|err| format!("get global time zone for TTL expiration condition: {err}"))?;
+        let expire_time = self.task.expire_time.in_location(&global_time_zone);
+
         let now = session_now(raw_sess);
         let safe_expire = eval_expire_time(task_ctx, &self.tbl, raw_sess, &now)?.add(MINUTE);
 
@@ -348,8 +358,8 @@ impl TtlScanTask {
             ));
         }
 
-        let (sess, restore_session) = new_scan_session(scan_ctx, raw_sess, &self.tbl, &self.task.expire_time)?;
-        let result = self.scan_with_generator(task_ctx, ctx, scan_ctx, tracer, del_ch, &sess);
+        let (sess, restore_session) = new_scan_session(scan_ctx, raw_sess, &self.tbl, &expire_time)?;
+        let result = self.scan_with_generator(task_ctx, ctx, scan_ctx, tracer, del_ch, &sess, &expire_time);
         if let Err(err) = restore_session(raw_sess) {
             bg_logger().warn("encountered error", &[field("error", err)]);
         }
@@ -364,6 +374,7 @@ impl TtlScanTask {
         tracer: Option<&PhaseTracer>,
         del_ch: &Sender<TtlDeleteTask>,
         sess: &crate::session::TableSession<'_>,
+        expire_time: &GoTime,
     ) -> Result<()> {
         let empty = Vec::new();
         let range_start = self.task.task.scan_range_start.as_ref().unwrap_or(&empty);
@@ -381,7 +392,7 @@ impl TtlScanTask {
             None => None,
         };
         let mut generator = match &index {
-            None => ScanQueryGenerator::new(&self.tbl, self.task.expire_time.unix(), range_start, range_end),
+            None => ScanQueryGenerator::new(&self.tbl, expire_time, range_start, range_end),
             Some(index) => {
                 // Persisting a scan range with the key codec flattens temporal
                 // datums, so they decode as packed uint64 values; convert them
@@ -394,7 +405,7 @@ impl TtlScanTask {
                     .map_err(|err| format!("decode TTL index scan range end: {err}"))?;
                 ScanQueryGenerator::new_index_scan(
                     &self.tbl,
-                    self.task.expire_time.unix(),
+                    expire_time,
                     &range_start,
                     &range_end,
                     Some(index),
@@ -478,7 +489,7 @@ impl TtlScanTask {
                 job_id: self.task.job_id().to_owned(),
                 scan_id: self.task.scan_id(),
                 tbl: self.tbl.clone(),
-                expire: self.task.expire_time.clone(),
+                expire: expire_time.clone(),
                 rows: key_rows,
                 statistics: Arc::clone(&self.statistics),
             };

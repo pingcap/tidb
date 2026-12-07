@@ -6572,7 +6572,7 @@ fn test_ttl_delete_rejects_reused_key_name() {
     rows(&mut session, "alter table ttl_key_reuse rename column id to old_id");
     rows(&mut session, "alter table ttl_key_reuse rename column other to id");
     let execute = |tbl: &tidb_ttl::cache::table::PhysicalTable| {
-        let sql = tidb_ttl::sql_builder::build_delete_sql(tbl, &key_rows, expire.unix()).expect("delete sql");
+        let sql = tidb_ttl::sql_builder::build_delete_sql(tbl, &key_rows, &expire).expect("delete sql");
         stack
             .factory
             .advanced_sys_session_pool()
@@ -6721,6 +6721,38 @@ fn ttl_job_manager_runs_scheduled_and_triggered_jobs_like_go() {
         )),
         [["finished", "2", "2", "0"]]
     );
+}
+
+/// Go 43b113e85ce: the scan worker runs its SQL in UTC but keeps the job's
+/// expire time in the global time zone, so a DATETIME table's cutoff is the
+/// global-zone wall clock: under a +08:00 global zone, a row 25 hours old
+/// expires and one 23 hours old stays.
+#[test]
+fn ttl_job_compares_datetime_against_the_global_zone_wall_clock() {
+    let _boost = boost_ttl_job_schedule_for_test();
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let _ttl_job_manager = stack.factory.start_ttl_job_manager().expect("the TTL job manager starts");
+    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    rows(&mut session, "set @@global.time_zone='+08:00'");
+    rows(&mut session, "set @@time_zone='+08:00'");
+    rows(&mut session, "use test");
+    rows(&mut session, "create table t(id int primary key, t datetime) TTL=`t` + INTERVAL 1 DAY");
+    let table_id: i64 = displayed(rows(
+        &mut session,
+        "select TIDB_TABLE_ID from information_schema.tables where table_schema='test' and table_name='t'",
+    ))[0][0]
+        .parse()
+        .unwrap();
+    wait_ttl_job_finished(&mut session, table_id);
+
+    rows(&mut session, "insert into t values(1, now() - interval 25 hour)");
+    rows(&mut session, "insert into t values(2, now() - interval 23 hour)");
+    let cli = stack.factory.ttl_job_manager().expect("started").get_command_cli();
+    tidb_ttl_client::command::trigger_new_ttl_job(&tidb_ttl_client::Context::background(), cli.as_ref(), "test", "t")
+        .unwrap();
+    wait_ttl_job_finished(&mut session, table_id);
+    assert_eq!(displayed(rows(&mut session, "select id from t order by id")), [["2"]]);
 }
 
 /// Go `TestTriggerTTLJobWithIndexScan` (c5c97d97a64): a table whose TTL

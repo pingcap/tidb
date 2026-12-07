@@ -13,9 +13,10 @@
 // limitations under the License.
 
 //! Go master `pkg/ttl/ttlworker/job_manager_integration_test.go`'s TTL scan
-//! planner contracts (c5c97d97a64): every page a scan generator emits plans
-//! as an ordered range scan (no Sort/TopN), and the pages cover each row
-//! exactly once.
+//! SQL tests: the planner contracts (c5c97d97a64) -- every page a scan
+//! generator emits plans as an ordered range scan (no Sort/TopN), and the
+//! pages cover each row exactly once -- and the UTC-session expiration
+//! predicates (43b113e85ce).
 
 use super::*;
 use std::collections::HashSet;
@@ -23,8 +24,11 @@ use tidb_ast::CiString;
 use tidb_ttl::cache::table::{new_physical_table, PhysicalTable};
 use tidb_ttl::sql_builder::ScanQueryGenerator;
 
-/// `time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).Unix()`.
-const EXPIRE_UNIX: i64 = 1_735_689_600;
+/// Go `time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)`.
+fn expire() -> tidb_timer::go_time::GoTime {
+    let utc = tidb_timeutil::load_location("UTC").unwrap();
+    tidb_timer::go_time::GoTime::date(2025, 1, 1, 0, 0, 0, 0, &utc)
+}
 
 fn ttl_table(stack: &UnistoreClusterStack, name: &str) -> PhysicalTable {
     let info = stack.factory.catalog.get_latest().v2().unwrap().table_by_name("test", name, None).unwrap().info.clone();
@@ -213,7 +217,7 @@ fn test_ttl_index_scan_planner_contracts() {
         let tbl = ttl_table(&stack, &name);
         let idx = tbl.find_ttl_index().unwrap_or_else(|| panic!("{case}: no TTL index"));
         assert_eq!(idx.read().name.original(), expected_index, "{case}");
-        let mut generator = ScanQueryGenerator::new_index_scan(&tbl, EXPIRE_UNIX, &[], &[], Some(&idx)).unwrap();
+        let mut generator = ScanQueryGenerator::new_index_scan(&tbl, &expire(), &[], &[], Some(&idx)).unwrap();
         run_ttl_scan_planner_contract(&mut session, &mut generator, 3, expected_index, case);
     }
 }
@@ -275,7 +279,7 @@ fn test_ttl_clustered_pk_scan_planner_contracts() {
         create_table(&mut session, &name, definition, values);
         let tbl = ttl_table(&stack, &name);
         assert!(tbl.table_info.read().has_clustered_index(), "{case}");
-        let mut generator = ScanQueryGenerator::new(&tbl, EXPIRE_UNIX, &[], &[]).unwrap();
+        let mut generator = ScanQueryGenerator::new(&tbl, &expire(), &[], &[]).unwrap();
         run_ttl_scan_planner_contract(&mut session, &mut generator, 3, "", case);
     }
 }
@@ -335,7 +339,145 @@ fn test_ttl_pk_fallback_planner_contracts() {
         create_table(&mut session, &name, definition, values);
         let tbl = ttl_table(&stack, &name);
         assert_eq!(tbl.find_ttl_index().is_some(), index_eligible, "{case}");
-        let mut generator = ScanQueryGenerator::new(&tbl, EXPIRE_UNIX, &[], &[]).unwrap();
+        let mut generator = ScanQueryGenerator::new(&tbl, &expire(), &[], &[]).unwrap();
         run_ttl_scan_planner_contract(&mut session, &mut generator, 3, "", case);
     }
+}
+
+fn location(name: &str) -> tidb_timeutil::TimeZone {
+    tidb_timeutil::load_location(name).unwrap()
+}
+
+/// Go `TestTimestampPaginationAcrossTimeZones` (43b113e85ce): a TIMESTAMP
+/// cursor keeps its instant in a UTC session whatever the global zone, so a
+/// DST fold's two equal wall clocks page as two rows.
+#[test]
+fn test_timestamp_pagination_across_time_zones() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1)).unwrap();
+    rows(&mut session, "use test");
+    rows(&mut session, "set @@time_zone='UTC'");
+    let utc = location("UTC");
+    let cases = [
+        // 05:30 and 06:30 UTC both display as 01:30 locally, but they are
+        // different TIMESTAMP values and must produce different cursors.
+        ("dst_fold", "America/New_York", ["2024-11-03 05:30:00.123456", "2024-11-03 06:30:00.123456", "2024-11-03 07:30:00.123456"]),
+        ("dst_gap", "America/New_York", ["2024-03-10 06:30:00.123456", "2024-03-10 07:30:00.123456", "2024-03-10 08:30:00.123456"]),
+        ("fixed_offset", "+05:30", ["2024-01-01 00:00:00.123456", "2024-01-01 01:00:00.123456", "2024-01-01 02:00:00.123456"]),
+        ("shanghai", "Asia/Shanghai", ["2024-01-01 00:00:00.123456", "2024-01-01 01:00:00.123456", "2024-01-01 02:00:00.123456"]),
+    ];
+    for (name, zone, instants) in cases {
+        rows(&mut session, &format!("set @@global.time_zone='{zone}'"));
+        let table_name = format!("ttl_timestamp_{name}");
+        rows(
+            &mut session,
+            &format!(
+                "create table {table_name}(expired_at timestamp(6) not null, id bigint not null, primary key(expired_at, id) clustered) TTL=expired_at + interval 1 hour"
+            ),
+        );
+        for (i, instant) in instants.iter().enumerate() {
+            rows(&mut session, &format!("insert into {table_name} values ('{instant}', {})", i + 1));
+        }
+
+        let tbl = ttl_table(&stack, &table_name);
+        let zone_location = tidb_timeutil::parse_time_zone(zone).unwrap();
+        let expire = tidb_timer::go_time::GoTime::date(2025, 1, 1, 0, 0, 0, 0, &utc).in_location(&zone_location);
+        let mut generator = ScanQueryGenerator::new(&tbl, &expire, &[], &[]).unwrap();
+        let mut previous: Vec<Vec<Datum>> = Vec::new();
+        let mut ids = Vec::new();
+        for _ in 0..16 {
+            let sql = generator.next_sql(&previous, 1).unwrap();
+            if sql.is_empty() {
+                break;
+            }
+            let plan_text = format!("{:?}", displayed(rows(&mut session, &format!("explain format='brief' {sql}"))));
+            assert!(plan_text.contains("TableRangeScan"), "{name}: {sql}\n{plan_text}");
+            assert!(!plan_text.contains("TopN"), "{name}: {sql}\n{plan_text}");
+            assert!(!plan_text.contains("Sort"), "{name}: {sql}\n{plan_text}");
+            previous = rows(&mut session, &sql);
+            for row in &previous {
+                let Datum::Int(id) = row[1] else {
+                    panic!("{name}: an int id, got {row:?}");
+                };
+                ids.push(id);
+            }
+        }
+        assert!(generator.is_exhausted(), "{name}");
+        assert_eq!(ids, [1, 2, 3], "{name}");
+    }
+}
+
+/// Go `TestTTLExpirationPredicatesInUTCSession` (43b113e85ce): the DELETE
+/// rechecks expiration in the TTL session's UTC; TIMESTAMP keeps the captured
+/// instant, DATE/DATETIME the captured global-zone wall clock, even after the
+/// global zone changes (pingcap/tidb#70032).
+#[test]
+fn test_ttl_expiration_predicates_in_utc_session() {
+    use tidb_ttl::sql_builder::build_delete_sql;
+    use tidb_timer::go_time::GoTime;
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1)).unwrap();
+    rows(&mut session, "use test");
+    rows(&mut session, "set @@global.time_zone='America/New_York'");
+    // This is the protocol used by TTL's shared session pool. The expiration
+    // time below is still expressed in the captured global location.
+    rows(&mut session, "set @@time_zone='UTC'");
+
+    let delete_keys: Vec<Vec<Datum>> = (1..=4).map(|id| vec![Datum::Int(id)]).collect();
+    let ny = location("America/New_York");
+    // 06:30 UTC is the second occurrence of 01:30 in the New York DST fold.
+    let fold_cutoff = GoTime::date(2024, 11, 3, 6, 30, 0, 0, &location("UTC")).in_location(&ny);
+
+    rows(
+        &mut session,
+        "create table ttl_timestamp_delete(id bigint primary key clustered, expired_at timestamp(6) not null) TTL=expired_at + interval 1 hour",
+    );
+    rows(
+        &mut session,
+        "insert into ttl_timestamp_delete values (1, '2024-11-03 05:30:00'), (2, '2024-11-03 06:30:00'), (3, '2024-11-03 07:30:00'), (4, '2024-11-03 05:45:00')",
+    );
+    // Simulate a TTL value updated after scan but before delete. The DELETE
+    // must recheck expiration and preserve this row.
+    rows(&mut session, "update ttl_timestamp_delete set expired_at='2024-11-03 07:45:00' where id=4");
+    let delete_sql = build_delete_sql(&ttl_table(&stack, "ttl_timestamp_delete"), &delete_keys, &fold_cutoff).unwrap();
+    rows(&mut session, &delete_sql);
+    assert_eq!(displayed(rows(&mut session, "select id from ttl_timestamp_delete order by id")), [["2"], ["3"], ["4"]]);
+
+    // DATETIME retains the global-zone wall clock even though the statement
+    // is executed in UTC. Equality is not expired because TTL uses a strict
+    // bound.
+    rows(
+        &mut session,
+        "create table ttl_datetime_delete(id bigint primary key clustered, expired_at datetime(6) not null) TTL=expired_at + interval 1 hour",
+    );
+    rows(
+        &mut session,
+        "insert into ttl_datetime_delete values (1, '2024-11-03 01:29:59'), (2, '2024-11-03 01:30:00'), (3, '2024-11-03 01:30:01'), (4, '2024-11-03 01:00:00')",
+    );
+    rows(&mut session, "update ttl_datetime_delete set expired_at='2024-11-03 02:00:00' where id=4");
+    let delete_sql = build_delete_sql(&ttl_table(&stack, "ttl_datetime_delete"), &delete_keys, &fold_cutoff).unwrap();
+    // Reproduce #70032: the global time zone changes after scan has captured
+    // its cutoff but before delete. The pooled TTL session remains in UTC,
+    // and the DATETIME predicate carries the captured New York wall-clock
+    // value.
+    rows(&mut session, "set @@global.time_zone='+08:00'");
+    rows(&mut session, &delete_sql);
+    assert_eq!(displayed(rows(&mut session, "select id from ttl_datetime_delete order by id")), [["2"], ["3"], ["4"]]);
+    rows(&mut session, "set @@global.time_zone='America/New_York'");
+
+    // DATE uses the same wall-clock rule. A midnight cutoff gives an exact
+    // DATE equality case without involving a time-of-day conversion.
+    rows(
+        &mut session,
+        "create table ttl_date_delete(id bigint primary key clustered, expired_at date not null) TTL=expired_at + interval 1 day",
+    );
+    rows(
+        &mut session,
+        "insert into ttl_date_delete values (1, '2024-11-02'), (2, '2024-11-03'), (3, '2024-11-04'), (4, '2024-11-01')",
+    );
+    rows(&mut session, "update ttl_date_delete set expired_at='2024-11-05' where id=4");
+    let date_cutoff = GoTime::date(2024, 11, 3, 0, 0, 0, 0, &ny);
+    let delete_sql = build_delete_sql(&ttl_table(&stack, "ttl_date_delete"), &delete_keys, &date_cutoff).unwrap();
+    rows(&mut session, &delete_sql);
+    assert_eq!(displayed(rows(&mut session, "select id from ttl_date_delete order by id")), [["2"], ["3"], ["4"]]);
 }

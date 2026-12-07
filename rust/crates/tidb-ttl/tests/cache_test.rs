@@ -2366,7 +2366,7 @@ fn test_index_scan_range_sql() {
         for range in &ranges {
             let mut generator = tidb_ttl::sql_builder::ScanQueryGenerator::new_index_scan(
                 &tbl,
-                expire_time.timestamp(),
+                &tidb_timer::go_time::GoTime::from_instant(expire_time, &tidb_timeutil::load_location("UTC").unwrap()),
                 &round_trip(&range.start),
                 &round_trip(&range.end),
                 Some(&idx_handle),
