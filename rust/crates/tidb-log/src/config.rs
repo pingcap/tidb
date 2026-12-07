@@ -84,10 +84,21 @@ pub struct Config {
     /// Path for internal logger errors (`stderr` supported).
     #[serde(rename = "error-output-path")]
     pub error_output_path: String,
-    /// Panic when a log write hangs this many seconds (0 = no timeout).
+    /// Timeout is the maximum seconds allowed for a log write/sync operation
+    /// (0 = no timeout).
     #[serde(rename = "timeout")]
     pub timeout: i64,
+    /// What a log write/sync that times out does: `panic` or `discard`
+    /// (pingcap/log `TimeoutAction`).
+    #[serde(rename = "timeout-action")]
+    pub timeout_action: String,
 }
+
+/// pingcap/log `LogTimeoutActionPanic`: panic when a log write/sync is stuck.
+pub const LOG_TIMEOUT_ACTION_PANIC: &str = "panic";
+/// pingcap/log `LogTimeoutActionDiscard`: discard subsequent log writes/syncs
+/// while a log write/sync is stuck.
+pub const LOG_TIMEOUT_ACTION_DISCARD: &str = "discard";
 
 /// Sampling strategy (the fields of `zap.SamplingConfig` the config uses).
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

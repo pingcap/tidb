@@ -72,7 +72,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - e953a09d9d5 2026-09-30 2/2 planner: cache numeric COALESCE updates with matching column types (#71710)
 - 518bfd82dcf 2026-10-08 2/2 statistics: refactor FM sketch merging in ANALYZE (#71784)
 - c765e5bb969 2026-10-12 3/3 statistics: estimate NDV from FM sketches of sampled rows (#71806)
-- 9763d73e48b 2026-10-13 2/2 config: support log timeout action (#68964)
 - 523e0f0d2eb 2026-10-19 5/5 BR&PiTR: support restore to a different schema or table. (#70590)
 - d886456a5e4 2026-10-19 2/2 SQL: Diagnostic mode SQL whitelist (#72101)
 - 1b411ad3e11 2026-10-20 1/1 Startup, Diagnostic: enable diagnostic startup and integration coverage (diagnostic-split-

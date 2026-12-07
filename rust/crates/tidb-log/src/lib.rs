@@ -41,7 +41,7 @@ pub use global::{
 };
 pub use log::{
     buffered_write_syncer, init_logger, init_logger_with_write_syncer, init_test_logger,
-    lock_with_timeout, Logger, LoggerOptions, MemorySink, SugaredLogger, ZapProperties,
+    lock_with_timeout, lock_with_timeout_action, Logger, LoggerOptions, MemorySink, SugaredLogger, ZapProperties,
     ZAP_ENCODING_NAME,
 };
 pub use text_encoder::{

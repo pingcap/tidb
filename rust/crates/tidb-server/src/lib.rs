@@ -227,6 +227,7 @@ fn setup_log() -> Result<(), RunConfiguredNodeError> {
     );
     log_config.config.disable_error_verbose = log.disable_error_verbose;
     log_config.config.timeout = log.timeout;
+    log_config.config.timeout_action = log.timeout_action.clone();
     // `keyspace.WrapZapcoreWithKeyspace`: entries carry `keyspaceName` only
     // when a keyspace is configured.
     let keyspace_name = tidb_keyspace::get_keyspace_name_by_settings();

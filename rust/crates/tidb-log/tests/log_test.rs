@@ -15,7 +15,7 @@ use std::io;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use tidb_log::{
-    debug, error, info, init_test_logger, l, lock_with_timeout, replace_globals, s, warn, with,
+    debug, error, info, init_test_logger, l, lock_with_timeout, lock_with_timeout_action, replace_globals, s, warn, with,
     Config, Field, LoggerOptions, MemorySink, Value, WriteSyncer, ZAP_ENCODING_NAME,
 };
 
@@ -151,4 +151,72 @@ fn test_timeout() {
         let _ = wrapped.write(b"abc");
     }));
     assert!(panic.is_err());
+}
+
+/// pingcap/log `blockingOnceWriteSyncer`: the first write blocks until
+/// released; every write is recorded.
+#[derive(Default)]
+struct BlockingOnceSink {
+    started: (Mutex<bool>, Condvar),
+    release: (Mutex<bool>, Condvar),
+    written: Mutex<String>,
+}
+
+impl WriteSyncer for BlockingOnceSink {
+    fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        let first = {
+            let (lock, ready) = &self.started;
+            let mut started = lock.lock().unwrap();
+            let first = !*started;
+            *started = true;
+            ready.notify_all();
+            first
+        };
+        if first {
+            let (lock, ready) = &self.release;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = ready.wait(released).unwrap();
+            }
+        }
+        self.written.lock().unwrap().push_str(&String::from_utf8_lossy(bytes));
+        Ok(bytes.len())
+    }
+}
+
+/// pingcap/log `TestTimeoutActionDiscard` (TiDB 9763d73e48b): a stuck write
+/// makes later writes return without blocking (discarded) until the lock is
+/// free again.
+#[test]
+fn test_timeout_action_discard() {
+    let blocking = Arc::new(BlockingOnceSink::default());
+    let ws = lock_with_timeout_action(blocking.clone(), 1, "discard");
+    let first = ws.clone();
+    let done = std::thread::spawn(move || {
+        let _ = first.write(b"first");
+    });
+    {
+        let (lock, ready) = &blocking.started;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            started = ready.wait(started).unwrap();
+        }
+    }
+
+    ws.write(b"discarded").unwrap();
+    let start = std::time::Instant::now();
+    ws.write(b"discarded-fast").unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_millis(500));
+
+    {
+        let (lock, ready) = &blocking.release;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+    }
+    done.join().unwrap();
+
+    ws.write(b"written").unwrap();
+    let written = blocking.written.lock().unwrap().clone();
+    assert!(written.contains("written"), "{written}");
+    assert!(!written.contains("discarded"), "{written}");
 }

@@ -903,6 +903,21 @@ impl Config {
                 self.log.file.max_size
             ));
         }
+        match self.log.timeout_action.to_lowercase().as_str() {
+            "" | crate::config_tree::LOG_TIMEOUT_ACTION_PANIC => {
+                self.log.timeout_action = crate::config_tree::LOG_TIMEOUT_ACTION_PANIC.to_owned();
+            }
+            crate::config_tree::LOG_TIMEOUT_ACTION_DISCARD => {
+                self.log.timeout_action = crate::config_tree::LOG_TIMEOUT_ACTION_DISCARD.to_owned();
+            }
+            _ => {
+                return Err(format!(
+                    "log.timeout-action should be one of [{}, {}]",
+                    crate::config_tree::LOG_TIMEOUT_ACTION_PANIC,
+                    crate::config_tree::LOG_TIMEOUT_ACTION_DISCARD
+                ))
+            }
+        }
         if self.table_column_count_limit < DEF_TABLE_COLUMN_COUNT_LIMIT
             || self.table_column_count_limit > DEF_MAX_OF_TABLE_COLUMN_COUNT_LIMIT
         {
