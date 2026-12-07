@@ -631,13 +631,14 @@ type ColumnNameExpr struct {
 type FTSQueryFieldExpr struct {
 	exprNode
 
-	Column     *ColumnNameExpr
+	// Expr starts as a column reference. Name resolution may replace it with the expression behind a SELECT alias.
+	Expr       ExprNode
 	ParserName string
 }
 
 // Restore implements Node interface.
 func (n *FTSQueryFieldExpr) Restore(ctx *format.RestoreCtx) error {
-	if err := n.Column.Restore(ctx); err != nil {
+	if err := n.Expr.Restore(ctx); err != nil {
 		return errors.Trace(err)
 	}
 	if n.ParserName != "" {
@@ -649,7 +650,7 @@ func (n *FTSQueryFieldExpr) Restore(ctx *format.RestoreCtx) error {
 
 // Format formats the expression into a writer.
 func (n *FTSQueryFieldExpr) Format(w io.Writer) {
-	n.Column.Format(w)
+	n.Expr.Format(w)
 	if n.ParserName != "" {
 		fmt.Fprintf(w, " WITH PARSER %s", n.ParserName)
 	}
@@ -665,11 +666,11 @@ func (n *FTSQueryFieldExpr) Accept(v Visitor) (Node, bool) {
 	// Visit through ColumnNameExpr so ORDER BY/HAVING resolvers can append the
 	// referenced column as an auxiliary select field, matching unqualified
 	// column resolution for FTS_MATCH_WORD arguments.
-	node, ok := n.Column.Accept(v)
+	node, ok := n.Expr.Accept(v)
 	if !ok {
 		return n, false
 	}
-	n.Column = node.(*ColumnNameExpr)
+	n.Expr = node.(ExprNode)
 	return v.Leave(n)
 }
 

@@ -10343,7 +10343,7 @@ FTSQueryField:
 			yylex.AppendError(yylex.Errorf("unknown full-text parser %s", $4))
 			return 1
 		}
-		$$ = &ast.FTSQueryFieldExpr{Column: &ast.ColumnNameExpr{Name: $1.(*ast.ColumnName)}, ParserName: parserType.SQLName()}
+		$$ = &ast.FTSQueryFieldExpr{Expr: &ast.ColumnNameExpr{Name: $1.(*ast.ColumnName)}, ParserName: parserType.SQLName()}
 	}
 
 FunctionCallGeneric:

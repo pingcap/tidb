@@ -2052,6 +2052,12 @@ func (er *expressionRewriter) Leave(originInNode ast.Node) bool {
 		}
 		er.ctxStack[len(er.ctxStack)-1].SetCoercibility(expression.CoercibilityExplicit)
 		er.ctxStack[len(er.ctxStack)-1].SetCharsetAndCollation(arg.GetType(er.sctx.GetEvalCtx()).GetCharset(), arg.GetType(er.sctx.GetEvalCtx()).GetCollate())
+	case *ast.FTSQueryFieldExpr:
+		if _, ok := v.Expr.(*ast.ColumnNameExpr); !ok {
+			er.err = plannererrors.ErrWrongArguments.GenWithStackByArgs("FTS_MATCH_WORD")
+		} else {
+			er.err = expression.ErrNotSupportedYet.GenWithStackByArgs("WITH PARSER in FTS_MATCH_WORD")
+		}
 	case *ast.MatchAgainst:
 		er.matchAgainstToExpression(v)
 	default:

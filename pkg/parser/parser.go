@@ -21990,7 +21990,7 @@ yynewstate:
 				yylex.AppendError(yylex.Errorf("unknown full-text parser %s", yyS[yypt-0].ident))
 				return 1
 			}
-			parser.yyVAL.expr = &ast.FTSQueryFieldExpr{Column: &ast.ColumnNameExpr{Name: yyS[yypt-3].item.(*ast.ColumnName)}, ParserName: parserType.SQLName()}
+			parser.yyVAL.expr = &ast.FTSQueryFieldExpr{Expr: &ast.ColumnNameExpr{Name: yyS[yypt-3].item.(*ast.ColumnName)}, ParserName: parserType.SQLName()}
 		}
 	case 1879:
 		{

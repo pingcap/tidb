@@ -7835,7 +7835,7 @@ func TestFulltextSearch(t *testing.T) {
 	require.IsType(t, &ast.ParenthesesExpr{}, args[2])
 	field := args[3].(*ast.FTSQueryFieldExpr)
 	require.Equal(t, "NGRAM", field.ParserName)
-	require.Equal(t, "t.col3", field.Column.Name.String())
+	require.Equal(t, "t.col3", field.Expr.(*ast.ColumnNameExpr).Name.String())
 
 	st, err := p.ParseOneStmt("SELECT * FROM fulltext_test WHERE MATCH(content) AGAINST('search')", "", "")
 	require.NoError(t, err)

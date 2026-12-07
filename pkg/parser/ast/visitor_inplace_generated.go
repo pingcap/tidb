@@ -1689,7 +1689,7 @@ func (n *FTSQueryFieldExpr) AcceptInPlace(v InPlaceVisitor) bool {
 	if skipChildren := v.Enter(n); skipChildren {
 		return v.Leave(n)
 	}
-	if !n.Column.AcceptInPlace(v) {
+	if !n.Expr.AcceptInPlace(v) {
 		return false
 	}
 	return v.Leave(n)
