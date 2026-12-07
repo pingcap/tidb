@@ -1981,6 +1981,7 @@ func (b *bundleInfoBuilder) completeUpdateTablesV2(is *infoschemaV2) {
 }
 
 func (is *infoschemaV2) ListTablesWithSpecialAttribute(filter infoschemacontext.SpecialAttributeFilter) []infoschemacontext.TableInfoResult {
+	is.keepAlive()
 	ret := make([]infoschemacontext.TableInfoResult, 0, 10)
 	var lastDB string
 	var lastTableID int64
