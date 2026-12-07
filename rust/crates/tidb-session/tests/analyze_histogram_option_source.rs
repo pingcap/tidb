@@ -42,8 +42,11 @@ fn histogram_operations_run_as_an_ordinary_analyze() {
         "analyze table t update histogram on zz",
         "[planner:8137]Column 'zz' in ANALYZE column option does not exist in table 't'",
     );
-    tk.must_contain_err_msg(
-        "analyze table t with 0.5 ndvrate",
-        "Value of analyze option NDVRATE should be positive and not larger than 0",
-    );
+    // Go f40ad1d845c: NDVRATE is accepted; a new cluster's threshold is
+    // 100000000 rows (gorun-master).
+    tk.must_exec("analyze table t with 0.5 ndvrate");
+    tk.must_query("show warnings").check([
+        "Note 1105 Analyze use auto adjusted sample rate 1.000000 for table test.t, reason to use this rate is \"use min(1, 110000/2) as the sample-rate=1\"",
+        "Warning 1105 NDVRATE is not used because no table or partition has more rows than tidb_analyze_sampled_ndv_threshold(100000000)",
+    ]);
 }
