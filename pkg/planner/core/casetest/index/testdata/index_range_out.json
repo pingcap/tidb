@@ -52,9 +52,9 @@
       {
         "SQL": "select /*+ USE_INDEX(t1,PKX) */ count(*) from t1 where ((a1>1) or (a1=1 and b1 > 10)) and ((a1<10) or (a1=10 and b1 < 20)) -- upper and lower bound on (a1,b1)",
         "Plan": [
-          "HashAgg root  funcs:count(Column)->Column",
-          "└─TableReader root  data:HashAgg",
-          "  └─HashAgg cop[tikv]  funcs:count(1)->Column",
+          "StreamAgg root  funcs:count(Column)->Column",
+          "└─TableReader root  data:StreamAgg",
+          "  └─StreamAgg cop[tikv]  funcs:count(1)->Column",
           "    └─TableRangeScan cop[tikv] table:t1 range:(1 10,1 +inf], (1,10), [10 -inf,10 20), keep order:false, stats:pseudo"
         ]
       },
@@ -131,9 +131,9 @@
       {
         "SQL": "select /*+ USE_INDEX(t1char,PKX) */ count(*) from t1char where ((a1>'1') or (a1='1' and b1 > '10')) and ((a1<'10') or (a1='10' and b1 < '20')) -- upper and lower bound on (a1,b1)",
         "Plan": [
-          "HashAgg root  funcs:count(Column)->Column",
-          "└─TableReader root  data:HashAgg",
-          "  └─HashAgg cop[tikv]  funcs:count(1)->Column",
+          "StreamAgg root  funcs:count(Column)->Column",
+          "└─TableReader root  data:StreamAgg",
+          "  └─StreamAgg cop[tikv]  funcs:count(1)->Column",
           "    └─TableRangeScan cop[tikv] table:t1char range:(\"1\" \"10\",\"1\" +inf], (\"1\",\"10\"), [\"10\" -inf,\"10\" \"20\"), keep order:false, stats:pseudo"
         ]
       }
@@ -345,9 +345,9 @@
       {
         "SQL": "select /*+ USE_INDEX(tablename,PKK) */ count(*) from tablename where (primary_key > '1primary_key_start' or (primary_key = '1primary_key_start' and secondary_key > '3secondary_key_start') or (primary_key = '1primary_key_start' and secondary_key = '3secondary_key_start' and timestamp >= '1707885658544000000')) and (primary_key < '2primary_key_end' or (primary_key = '2primary_key_end' and secondary_key < '4secondary_key_end') or (primary_key = '2primary_key_end' and secondary_key = '4secondary_key_end' and timestamp <= '2707885658544000000'));",
         "Plan": [
-          "HashAgg root  funcs:count(Column)->Column",
-          "└─TableReader root  data:HashAgg",
-          "  └─HashAgg cop[tikv]  funcs:count(1)->Column",
+          "StreamAgg root  funcs:count(Column)->Column",
+          "└─TableReader root  data:StreamAgg",
+          "  └─StreamAgg cop[tikv]  funcs:count(1)->Column",
           "    └─TableRangeScan cop[tikv] table:tablename range:[\"1primary_key_start\" \"3secondary_key_start\" 1707885658544000000,\"1primary_key_start\" \"3secondary_key_start\" +inf], (\"1primary_key_start\" \"3secondary_key_start\",\"1primary_key_start\" +inf], (\"1primary_key_start\",\"2primary_key_end\"), [\"2primary_key_end\" -inf,\"2primary_key_end\" \"4secondary_key_end\"), [\"2primary_key_end\" \"4secondary_key_end\" -inf,\"2primary_key_end\" \"4secondary_key_end\" 2707885658544000000], keep order:false, stats:pseudo"
         ],
         "Result": [
@@ -357,9 +357,9 @@
       {
         "SQL": "select /*+ USE_INDEX(tablename,PKK) */ count(*) from tablename where (primary_key,secondary_key,timestamp) >= ('1primary_key_start','3secondary_key_start','1707885658544000000') and (primary_key,secondary_key,timestamp) <= ('2primary_key_end','4secondary_key_end','2707885658544000000');",
         "Plan": [
-          "HashAgg root  funcs:count(Column)->Column",
-          "└─TableReader root  data:HashAgg",
-          "  └─HashAgg cop[tikv]  funcs:count(1)->Column",
+          "StreamAgg root  funcs:count(Column)->Column",
+          "└─TableReader root  data:StreamAgg",
+          "  └─StreamAgg cop[tikv]  funcs:count(1)->Column",
           "    └─TableRangeScan cop[tikv] table:tablename range:[\"1primary_key_start\" \"3secondary_key_start\" 1707885658544000000,\"1primary_key_start\" \"3secondary_key_start\" +inf], (\"1primary_key_start\" \"3secondary_key_start\",\"1primary_key_start\" +inf], (\"1primary_key_start\",\"2primary_key_end\"), [\"2primary_key_end\" -inf,\"2primary_key_end\" \"4secondary_key_end\"), [\"2primary_key_end\" \"4secondary_key_end\" -inf,\"2primary_key_end\" \"4secondary_key_end\" 2707885658544000000], keep order:false, stats:pseudo"
         ],
         "Result": [

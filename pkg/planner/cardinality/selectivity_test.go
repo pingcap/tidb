@@ -3432,3 +3432,50 @@ func TestOrderingIdxSelectivityRatioForSemiMergeJoin(t *testing.T) {
 	tk.MustExec("set @@session.tidb_opt_ordering_index_selectivity_ratio = 0.1")
 	tk.MustHavePlan("select 1 from t where t.state = 'pending' and not exists (select 1 from s where s.t_id = t.id) limit 1", "IndexJoin")
 }
+
+// TestClusteredPrimaryKeyStatsInTableEstimate checks that the row estimate of a
+// table uses the statistics of its clustered primary key. The columns a and b
+// are correlated, so their column statistics alone overestimate a prefix range
+// of the primary key many times over.
+func TestClusteredPrimaryKeyStatsInTableEstimate(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, b int, c int, primary key (a, b, c) clustered)")
+	insert := func(a, rows, bValues int) {
+		var sb strings.Builder
+		sb.WriteString("insert into t values ")
+		for r := range rows {
+			if r > 0 {
+				sb.WriteString(",")
+			}
+			fmt.Fprintf(&sb, "(%d,%d,%d)", a, r%bValues, r)
+		}
+		tk.MustExec(sb.String())
+	}
+	// b = 3 covers 20 of the 4000 rows with a = 1, and a quarter of every other a.
+	insert(1, 4000, 200)
+	insert(2, 4000, 4)
+	for a := 3; a <= 22; a++ {
+		insert(a, 100, 4)
+	}
+	tk.MustExec("analyze table t")
+
+	estimate := func(sql string) float64 {
+		// The first run asks for the statistics; the second one has them.
+		tk.MustQuery("explain format = 'brief' " + sql)
+		for _, row := range tk.MustQuery("explain format = 'brief' " + sql).Rows() {
+			if strings.Contains(row[0].(string), "TableRangeScan") {
+				est, err := strconv.ParseFloat(row[1].(string), 64)
+				require.NoError(t, err)
+				return est
+			}
+		}
+		require.Fail(t, "no TableRangeScan", sql)
+		return 0
+	}
+	// Column statistics alone give 4000 * 1520 / 10000 = 608 rows.
+	require.InDelta(t, 20, estimate("select * from t where a = 1 and b = 3"), 100)
+	require.InDelta(t, 1000, estimate("select * from t where a = 2 and b = 3"), 200)
+	require.InDelta(t, 25, estimate("select * from t where a = 7 and b = 3"), 100)
+}

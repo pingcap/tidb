@@ -154,6 +154,13 @@ func Selectivity(
 		if path.Index == nil {
 			continue
 		}
+		// The table path of a clustered index names the primary key, but its
+		// columns and ranges are filled only after this estimate. Skip it while
+		// it is unfilled, so that the ranges are built here instead; otherwise
+		// the empty path would hide the statistics of the primary key.
+		if path.IsCommonHandlePath && len(path.IdxCols) == 0 {
+			continue
+		}
 		id2Paths[path.Index.ID] = path
 	}
 	idxIDs := make([]int64, 0, coll.IdxNum())

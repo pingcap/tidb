@@ -162,14 +162,14 @@ insert into t(name, b) values('aaa', 3);
 Error 1062 (23000): Duplicate entry 'aa' for key 't.PRIMARY'
 explain format='brief' select * from t use index(primary) where name = 'aaaaa';
 id	estRows	task	access object	operator info
-TableReader	10.00	root		data:Selection
-└─Selection	10.00	cop[tikv]		eq(session__clustered_index.t.name, "aaaaa")
-  └─TableRangeScan	12.50	cop[tikv]	table:t	range:["aa","aa"], keep order:false, stats:pseudo
+TableReader	1.00	root		data:Selection
+└─Selection	1.00	cop[tikv]		eq(session__clustered_index.t.name, "aaaaa")
+  └─TableRangeScan	1.00	cop[tikv]	table:t	range:["aa","aa"], keep order:false, stats:pseudo
 explain format='brief' select * from t use index(primary) where name = 'aaaaa';
 id	estRows	task	access object	operator info
-TableReader	10.00	root		data:Selection
-└─Selection	10.00	cop[tikv]		eq(session__clustered_index.t.name, "aaaaa")
-  └─TableRangeScan	12.50	cop[tikv]	table:t	range:["aa","aa"], keep order:false, stats:pseudo
+TableReader	1.00	root		data:Selection
+└─Selection	1.00	cop[tikv]		eq(session__clustered_index.t.name, "aaaaa")
+  └─TableRangeScan	1.00	cop[tikv]	table:t	range:["aa","aa"], keep order:false, stats:pseudo
 select * from t use index(primary) where name = 'aaaaa';
 name	b	c
 aaaaa	1	NULL

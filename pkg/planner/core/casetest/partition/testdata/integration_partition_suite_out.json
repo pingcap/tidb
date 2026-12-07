@@ -2189,9 +2189,8 @@
       {
         "SQL": "select * from thash2 where a in (1,2) and b = 1 order by a desc",
         "DynamicPlan": [
-          "Sort root  test.thash2.a:desc",
-          "└─TableReader root partition:p1 data:TableRangeScan",
-          "  └─TableRangeScan cop[tikv] table:thash2 range:[1 1,1 1], [2 1,2 1], keep order:false, stats:pseudo"
+          "TableReader root partition:p1 data:TableRangeScan",
+          "└─TableRangeScan cop[tikv] table:thash2 range:[1 1,1 1], [2 1,2 1], keep order:true, desc, stats:pseudo"
         ],
         "StaticPlan": [
           "Batch_Point_Get root table:thash2, partition:p1, clustered index:PRIMARY(a, b) keep order:true, desc:true"
@@ -2237,9 +2236,8 @@
       {
         "SQL": "select * from thash2 where a = 1 and b in (1,2) order by b desc",
         "DynamicPlan": [
-          "Sort root  test.thash2.b:desc",
-          "└─TableReader root partition:p0,p1 data:TableRangeScan",
-          "  └─TableRangeScan cop[tikv] table:thash2 range:[1 1,1 1], [1 2,1 2], keep order:false, stats:pseudo"
+          "TableReader root partition:p0,p1 data:TableRangeScan",
+          "└─TableRangeScan cop[tikv] table:thash2 range:[1 1,1 1], [1 2,1 2], keep order:true, desc, stats:pseudo"
         ],
         "StaticPlan": [
           "Sort root  test.thash2.b:desc",
@@ -2285,14 +2283,12 @@
       {
         "SQL": "select * from trange2 where a in (1,2) and b = 1 order by a desc",
         "DynamicPlan": [
-          "Sort root  test.trange2.a:desc",
-          "└─TableReader root partition:p0 data:TableRangeScan",
-          "  └─TableRangeScan cop[tikv] table:trange2 range:[1 1,1 1], [2 1,2 1], keep order:false, stats:pseudo"
+          "TableReader root partition:p0 data:TableRangeScan",
+          "└─TableRangeScan cop[tikv] table:trange2 range:[1 1,1 1], [2 1,2 1], keep order:true, desc, stats:pseudo"
         ],
         "StaticPlan": [
-          "Sort root  test.trange2.a:desc",
-          "└─TableReader root  data:TableRangeScan",
-          "  └─TableRangeScan cop[tikv] table:trange2, partition:p0 range:[1 1,1 1], [2 1,2 1], keep order:false, stats:pseudo"
+          "TableReader root  data:TableRangeScan",
+          "└─TableRangeScan cop[tikv] table:trange2, partition:p0 range:[1 1,1 1], [2 1,2 1], keep order:true, desc, stats:pseudo"
         ],
         "Result": [
           "2 1",
@@ -2339,9 +2335,8 @@
       {
         "SQL": "select * from trange2 where a = 1 and b in (1,2) order by b desc",
         "DynamicPlan": [
-          "Sort root  test.trange2.b:desc",
-          "└─TableReader root partition:all data:TableRangeScan",
-          "  └─TableRangeScan cop[tikv] table:trange2 range:[1 1,1 1], [1 2,1 2], keep order:false, stats:pseudo"
+          "TableReader root partition:all data:TableRangeScan",
+          "└─TableRangeScan cop[tikv] table:trange2 range:[1 1,1 1], [1 2,1 2], keep order:true, desc, stats:pseudo"
         ],
         "StaticPlan": [
           "Sort root  test.trange2.b:desc",
@@ -2389,14 +2384,12 @@
       {
         "SQL": "select * from tlist2 where a in (1,2) and b = 1 order by a desc",
         "DynamicPlan": [
-          "Sort root  test.tlist2.a:desc",
-          "└─TableReader root partition:p0 data:TableRangeScan",
-          "  └─TableRangeScan cop[tikv] table:tlist2 range:[1 1,1 1], [2 1,2 1], keep order:false, stats:pseudo"
+          "TableReader root partition:p0 data:TableRangeScan",
+          "└─TableRangeScan cop[tikv] table:tlist2 range:[1 1,1 1], [2 1,2 1], keep order:true, desc, stats:pseudo"
         ],
         "StaticPlan": [
-          "Sort root  test.tlist2.a:desc",
-          "└─TableReader root  data:TableRangeScan",
-          "  └─TableRangeScan cop[tikv] table:tlist2, partition:p0 range:[1 1,1 1], [2 1,2 1], keep order:false, stats:pseudo"
+          "TableReader root  data:TableRangeScan",
+          "└─TableRangeScan cop[tikv] table:tlist2, partition:p0 range:[1 1,1 1], [2 1,2 1], keep order:true, desc, stats:pseudo"
         ],
         "Result": [
           "2 1",
@@ -2443,9 +2436,8 @@
       {
         "SQL": "select * from tlist2 where a = 1 and b in (1,2) order by b desc",
         "DynamicPlan": [
-          "Sort root  test.tlist2.b:desc",
-          "└─TableReader root partition:all data:TableRangeScan",
-          "  └─TableRangeScan cop[tikv] table:tlist2 range:[1 1,1 1], [1 2,1 2], keep order:false, stats:pseudo"
+          "TableReader root partition:all data:TableRangeScan",
+          "└─TableRangeScan cop[tikv] table:tlist2 range:[1 1,1 1], [1 2,1 2], keep order:true, desc, stats:pseudo"
         ],
         "StaticPlan": [
           "Sort root  test.tlist2.b:desc",
