@@ -915,11 +915,13 @@ func (c *AdaptiveLimitController) growOuterWindowOnNoOutputLocked() {
 }
 
 func (c *AdaptiveLimitController) growLookupWindowOnNoOutputLocked() {
-	// Drain the initial probe before opening the fast-growth window. Once
-	// fast growth is active, each window of completed zero-output work is
-	// enough evidence to grow even if the producer keeps tasks in flight.
+	// Complete the initial probe before opening the fast-growth window. After
+	// that, each window of completed zero-output work is enough evidence to
+	// grow even if the producer keeps tasks in flight. Requiring a drain would
+	// stall growth after productive feedback opens a multi-task window,
+	// because the index worker refills each slot as soon as a task completes.
 	canGrowWithInFlight := c.noOutputLookupBatchSize > c.initialLookupBatchSize &&
-		c.lookupBatchSize >= c.noOutputLookupBatchSize
+		c.lookupHandles >= c.initialLookupWindow
 	if c.lookupNoOutputRows < c.lookupWindow || (c.lookupReserved != 0 && !canGrowWithInFlight) {
 		return
 	}

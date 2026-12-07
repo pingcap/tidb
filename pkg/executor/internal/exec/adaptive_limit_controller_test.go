@@ -744,11 +744,13 @@ func TestAdaptiveLimitControllerDirectLookupGrowsOnNoOutput(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		demand, firstRows int
+		refill            bool
 	}{
-		{"limit_one_empty", 1, 0},
-		{"limit_two_empty", 2, 0},
-		{"limit_two_partial", 2, 1},
-		{"limit_two_full", 2, 2},
+		{"limit_one_empty", 1, 0, false},
+		{"limit_two_empty", 2, 0, false},
+		{"limit_two_partial", 2, 1, false},
+		{"limit_two_partial_refill", 2, 1, true},
+		{"limit_two_full", 2, 2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			controller := NewAdaptiveLimitLookupController(AdaptiveLimitConfig{
@@ -785,7 +787,32 @@ func TestAdaptiveLimitControllerDirectLookupGrowsOnNoOutput(t *testing.T) {
 					pending = append(pending, reserved)
 				}
 			}
-			if tc.firstRows > 0 {
+			if tc.refill {
+				// The index worker refills each completed slot before the next
+				// empty task completes, so lookup reservations never drain. A full
+				// logical window of misses must still open the fast-growth window.
+				for range 4 {
+					reserved := pending[0]
+					pending = pending[1:]
+					controller.CompleteLookup(reserved, reserved, 0)
+					if controller.Snapshot().LookupBatchSize > uint64(tc.demand) {
+						break
+					}
+					reserved, ok = reserveLookupForTest(t, controller, 1000)
+					require.True(t, ok)
+					require.Equal(t, tc.demand, reserved)
+					pending = append(pending, reserved)
+				}
+				snapshot := controller.Snapshot()
+				require.Equal(t, uint64(32), snapshot.LookupBatchSize)
+				require.NotZero(t, snapshot.LookupReserved)
+				for _, reserved := range pending {
+					controller.CompleteLookup(reserved, reserved, 0)
+				}
+				reserved, ok = reserveLookupForTest(t, controller, 1000)
+				require.True(t, ok)
+				require.Equal(t, 32, reserved)
+			} else if tc.firstRows > 0 {
 				// Refilling an intermediate slot is valid. Drain the window before
 				// testing the next reservation so this case does not race a refill.
 				for i, reserved := range pending {
