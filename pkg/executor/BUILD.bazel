@@ -404,7 +404,6 @@ go_test(
         "explain_test.go",
         "explain_unit_test.go",
         "explainfor_test.go",
-        "geometry_bytes_test.go",
         "grant_test.go",
         "hot_regions_history_table_test.go",
         "import_into_query_test.go",
