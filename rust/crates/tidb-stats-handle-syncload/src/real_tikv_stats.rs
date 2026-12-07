@@ -293,7 +293,7 @@ impl StatsRefreshSource for SessionStatsRefreshSource<'_> {
         after_version: u64,
         physical_ids: &[i64],
     ) -> Result<Vec<StatsMetaRow>, Self::Error> {
-        let mut query = "SELECT version, table_id, modify_count, count, snapshot, last_stats_histograms_version from mysql.stats_meta where version > %? ".to_owned();
+        let mut query = stats_meta_query_head(!physical_ids.is_empty());
         // Go converts the table IDs to strings: the SQL executor only accepts
         // string arrays for IN clauses.
         let ids: Vec<String> = physical_ids.iter().map(i64::to_string).collect();
@@ -408,8 +408,35 @@ pub fn update_stats_cache(
         })
 }
 
+/// Go `StatsCacheImpl.Update`'s query head (cd642588cdc): a reload of
+/// specific tables reads `stats_meta` through `tbl`, a full one through
+/// `idx_ver`. (Go's schema has no `tbl` index, so that hint only warns on the
+/// internal session; it is kept as Go writes it.)
+fn stats_meta_query_head(only_for_analyzed_tables: bool) -> String {
+    let mut query = "SELECT".to_owned();
+    if only_for_analyzed_tables {
+        query.push_str(" /*+ use_index(mysql.stats_meta, tbl) */");
+    } else {
+        query.push_str(" /*+ use_index(mysql.stats_meta, idx_ver) */");
+    }
+    query.push_str(" version, table_id, modify_count, count, snapshot, last_stats_histograms_version from mysql.stats_meta where version > %? ");
+    query
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stats_meta_query_hints_its_index_like_go() {
+        assert_eq!(
+            stats_meta_query_head(false),
+            "SELECT /*+ use_index(mysql.stats_meta, idx_ver) */ version, table_id, modify_count, count, snapshot, last_stats_histograms_version from mysql.stats_meta where version > %? "
+        );
+        assert_eq!(
+            stats_meta_query_head(true),
+            "SELECT /*+ use_index(mysql.stats_meta, tbl) */ version, table_id, modify_count, count, snapshot, last_stats_histograms_version from mysql.stats_meta where version > %? "
+        );
+    }
+
     use tidb_model::go_runtime::GoShared;
     use tidb_model::partition::{PartitionDefinition, PartitionInfo};
 

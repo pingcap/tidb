@@ -14,7 +14,7 @@ Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/i
 
 Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean topics are enrolled, 232 in all). Each row is a verified divergence or refusal:
 - bf712cf67f6 (database-level read-only mode): ALTER DATABASE ... READ ONLY, the job's drain, the statement guard, SCHEMATA_EXTENSIONS and the FK-cascade check are ported (`ddl/db_read_only` replays clean); still unported: the replica-writer bypass of IMPORT INTO, of MV refresh/compare/purge internal sessions and of the CREATE MATERIALIZED VIEW build (5d20b5fc6c4: the job-carried `__tidb_mview_build_read_only_schema` authorization and its schema-mismatch check), BR restore's bypass, `activateSchemaReadOnlyWrite` for batch (non-transactional) DML and LOAD DATA, `checkLatestSchemaReadOnly` for local temporary DDL, `tryLockMDLAndUpdateSchemaIfNecessary`'s non-MDL related tables, `ShowInternalTxnList` (internal sessions' transactions in TIDB_TRX), the TTL delete error, and `hasSequenceWrite` in the plan cache.
-- Statement RU v3 (31c9768698c, 17daba3dfde, a85e0fd5dfa, 60755c4a3c7, dec6661486e, fe7ae3611c8, 2d74e8cae90, 470dbf70499, 0d9f21a0701, d2bab8dfce4, 02e5d7b3ecf, 8b5d44780e5, d85afde3fd9, 74dc8d6e872, a75d9afa40b, 664fc744de5): ported -- the evidence layer, the flat-plan walk (`statement_ru_{plan_walk,mpp,reporting,result}.rs`), `metrics/ru_v2.go`, the terminal (eligibility, root EOF, slow log / summary / Top SQL / `LastQueryInfo`), `EXPLAIN ANALYZE FORMAT='RU'` (pinned to `executor/ru_write_units.result`) and ANALYZE scan bytes (`Analyze.ID()`, the raw select result's `RecordAnalyzeScanBytes`). Unported: joined-rows evidence from Rust's `JoinExec` (it merges Go's `MergeJoinExec`, `HashJoinV1Exec` and nested-loop paths into one non-Go-shaped executor), the scalar-subquery trees of the statement (the walk gets none), the cursor status flag and `resultset.CursorRUV2Tracker`, `RUConsumptionReporter`, DDL RU (`ddl/job_worker.go` `currentDDLRUWeights`), the raw analyze result's root `selectResultRuntimeStats` / `ExecDetails` merge and unconsumed-stats collection (the Rust `kv.Response` has no `CollectUnconsumedCopRuntimeStats`).
+- Statement RU v3 (31c9768698c, 17daba3dfde, a85e0fd5dfa, 60755c4a3c7, dec6661486e, fe7ae3611c8, 2d74e8cae90, 470dbf70499, 0d9f21a0701, d2bab8dfce4, 02e5d7b3ecf, 8b5d44780e5, d85afde3fd9, 74dc8d6e872, a75d9afa40b, 664fc744de5, 92b9c752bca, 2e2d28848a0, a7c3c9bab33, f7676f04786, 57fb61f655e, f6c6d1adba7, 38c41935a58, 46e92282380, 0419c93284f, 304f32814d4, 0b1a05761ed, b76bfbc56bc, 8bccb81a1c0, 2ecc7c3422a, 415c3464629, cce8ac7d6fe, 29ddfb9e404): ported -- the evidence layer, the flat-plan walk (`statement_ru_{plan_walk,mpp,reporting,result}.rs`), `metrics/ru_v2.go`, the terminal (eligibility, root EOF, slow log / summary / Top SQL / `LastQueryInfo`), `EXPLAIN ANALYZE FORMAT='RU'` (pinned to `executor/ru_write_units.result`) and ANALYZE scan bytes (`Analyze.ID()`, the raw select result's `RecordAnalyzeScanBytes`). Unported: joined-rows evidence from Rust's `JoinExec` (it merges Go's `MergeJoinExec`, `HashJoinV1Exec` and nested-loop paths into one non-Go-shaped executor), the scalar-subquery trees of the statement (the walk gets none), the cursor status flag and `resultset.CursorRUV2Tracker`, `RUConsumptionReporter`, DDL RU (`ddl/job_worker.go` `currentDDLRUWeights`), the raw analyze result's root `selectResultRuntimeStats` / `ExecDetails` merge and unconsumed-stats collection (the Rust `kv.Response` has no `CollectUnconsumedCopRuntimeStats`).
 - 8936d7bdcb1 remainder: the `TIKV_STORAGE_CLASS_TRANSITIONS` table and `SHOW STORAGE_CLASS TRANSITIONS` it hides are unported (with c767f6fd8c0's transition manager), so only the DDL admission half applies.
 - `planner/core/casetest/predicate_simplification`: `t1.col1 < c and t2.col1 in (...)` over a join, Rust prunes the OR list propagated to t1 where Go keeps it. Go's `unsatisfiable` pairs columns by `Column.Equals`, which compares the lazily set `coerInit` bit; `Column.Coercibility()` sets it in place on a `*Column` the rewriter shares with the schema and every predicate naming that column, and only the propagated copy stays unset. Rust's columns are values: caching the derived coercibility per copy (a literal port) makes the common single-table `a < c and a in (...)` diverge instead, so `coercibility_of` stays uncached until expressions share Go's pointer identity.
 - `planner/core/plan`: hypothetical expression indexes refused.
@@ -31,7 +31,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 5c31cfcf50a remainder (DXF owner daemons, import GC-barrier keeper, orphan data cleaner ported): the GC-barrier daemon's PD calls (`LoadKeyspace`, `SetGCBarrier`) run on the store runtime without the call context, so `gcBarrierTaskTimeout` bounds only the task-table lookups.
 - 17fb68617f7 remainder (the parse-time sequence check, memory-schema-id virtual tables, the captured resource group, the worker's column-count check and `InitQuerySource` are ported): `BuildQueryImportPlan` with `newQuerySourceAtSnapshot` and `resolveStmtOptions` (a plan built without planning the SELECT) is not; Go has no production caller of it yet, and its test needs a fake S3 sort store.
 - 35232111b23: NextGen starter privilege reset after branch or restore.
-- Bootstrap upgrade steps stop at version 263; every later master upgrade step (`upgradeToVer318` of 93a01d31f6d among them) is unported.
 - 09d214004a2 / 6eff5759c9b: DXF backfill honors the job's `ReorgMeta.UseNewCollate` (`getUserTableFromTaskStore`'s `TableFromMetaWithCollate`, `NewReorgContext`'s `WithNewCollationEnabled`), with failpoints `beforeGetUserTableForBackfillStep`, `overrideDefaultUseNewCollateForBackfillStep`, `afterResolveUserTableNewCollateForBackfillStep` (Go `TestBackfillingSchedulerLocalMode`). Rust records the flag in the reorg meta but every DDL path reads the process-wide `new_collation_enabled()`: equal within one keyspace, different only for a cross-keyspace task.
 - 3305e7995d3 (`br/pkg/task/restore.go`, `br/pkg/restore/indexrepair`): after restoring partition IDs, snapshot restore rebuilds the affected global indexes (`indexrepair.RepairIndexes`, with its checkpoint manager) before `run-snapshot-restore-about-to-finish`; Rust has no index-repair step.
 - 25050b53f84: needs storage constructors that may fill or clear the backend's credentials (`SendCredentials`).
@@ -54,13 +53,10 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 ## Candidates (unverified)
 
 - c50aae2b1b2 2026-07-13 5/5 pkg/objstore: suppress expected S3 region redirect warning (#69551)
-- a9e28f252ed 2026-07-20 8/8 session: reserve bootstrap versions for release-nextgen-202603 (#69886)
 - 7f48017da68 2026-07-24 2/2 objstore: abort GCS multipart upload on error path (#69988)
 - 2ddad9e3a5c 2026-07-28 3/3 session: retry waiting for SYSTEM keyspace bootstrap (#70085)
 - 93f713cf551 2026-07-29 3/3 statistics: split OutOfRangeRowCount into count-independent shape and scaling (#70178)
 - 2f3246dadb6 2026-07-29 1/1 memory: mark approximate pool allocation reads as norace (#70205)
-- c25caa6b2d2 2026-08-02 1/1 executor: remove unnecessary ordering from full-sampling Analyze requests (#70275)
-- fac4601cc60 2026-08-02 1/1 planner: propagate recursive index estimates in exponential backoff (#69949)
 - 807e18edaff 2026-08-04 2/2 importinto: log chunk count and size (#70271)
 - 70323e9d84c 2026-08-06 2/2 resource group: starter mode support degrade to default RU group (#68105)
 - 3f3660863c5 2026-08-13 3/3 ingestor: wait for region job workers to exit on cancellation (#70180)
@@ -74,7 +70,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 13103a00793 2026-09-23 3/3 lightning: check downstream table after create failure (#71497)
 - bc2f3a5f675 2026-09-23 1/1 ddl: propagate table range scan error in distributed add index (#71522)
 - bfcc826f420 2026-09-23 1/1 executor: make PLAN REPLAYER LOAD work with read-timestamp overrides in the dump (#71125)
-- 29ddfb9e404 2026-09-24 4/4 ddl: account RU for partition and modify column reorg jobs (#71516)
 - e953a09d9d5 2026-09-30 2/2 planner: cache numeric COALESCE updates with matching column types (#71710)
 - 518bfd82dcf 2026-10-08 2/2 statistics: refactor FM sketch merging in ANALYZE (#71784)
 - c765e5bb969 2026-10-12 3/3 statistics: estimate NDV from FM sketches of sampled rows (#71806)
@@ -89,7 +84,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 79dd4407009 2026-10-29 2/2 server, config: allow non-root diagnostic mode with skip-grant-table (#72431)
 - 8d826c0273a 2026-11-03 2/2 stmtsummary: preserve history across ambiguous rotation times (#72596)
 - 4fb7a0cda19 2026-11-05 1/1 ddl: preserve in-flight backfill errors on worker downscale (#71073)
-- 72c1e55f5d8 2026-11-05 1/1 test: stabilize flaky TestDumpStatsDeltaMergeKeepsEarliestInitTime (#68710)
 - b98174386ec 2026-11-07 2/2 statistics: defer auto analyze until materialized views are ready (#72678)
 - 93855ad9651 2026-11-10 1/1 expression: use a UniqueID set in GetUsedList for wide schemas (#72824)
 - ac53e23b5a2 2026-11-10 3/3 table: speed up MV index consistency check with per-row sorted elemen… (#72574)
@@ -99,23 +93,15 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - e722f8f1541 2026-11-25 2/2 globalsort: stream cleanup in bounded batches (#73658)
 - 28be764dba4 2026-11-25 3/3 store: initialize PD client options from TiDB defaults (#72439)
 - fa3d56e6c65 2026-09-28 20/21 ddl: convert persisted region split policy bounds to column types (#71515)
-- 46e92282380 2026-08-14 18/19 executor: report provisional statement RU v3 metrics for simple SELECT (#70422)
 - 9453792437d 2026-10-26 14/15 ddl: improve readability of partition reorganization (#72213)
 - 51a1a4abfc1 2026-09-30 41/44 client: guard PD and TiKV RPCs in diagnostic mode (#71676)
-- 415c3464629 2026-09-15 11/12 ddl: account RU for add index jobs (#71029)
 - d2d8d42b916 2026-11-23 11/12 ddl: set PD GC barrier and delete gc_delete_range inside txn during RECOVER (#73526)
-- 0b1a05761ed 2026-08-14 17/19 executor, session: add dark statement RU terminal plan walk (#70421)
-- 0419c93284f 2026-08-25 8/9 planner: fill "explain format='ru'" results (#70631)
 - 35599163cae 2026-11-12 8/9 session: initialize MDL before starting the DDL scheduler during upgrade (#70464)
 - bd9159edd1e 2026-08-07 30/34 executor: support auto-embedding generated columns (#70344)
 - 8947a33f183 2026-11-11 15/17 server: skip small packets and pool zlib and zstd compressors in the compressed protocol (
 - ea373a0d839 2026-08-05 48/55 executor: Support disk spilling for parallel Distinct Aggregate (#69591)
-- 2ecc7c3422a 2026-09-11 6/7 ddl, executor: account and show RU for general DDL jobs (#70997)
-- a7c3c9bab33 2026-09-14 12/14 resourcegroup, config, executor: unify statement weights under ruv2 (#71047)
-- f7676f04786 2026-09-15 30/35 *: rename RUV3 to RUV2 (#71102)
 - 193e3a5a1fc 2026-11-10 6/7 infoschema: batch metadata reads for table-name predicates (#72631)
 - c11efc57f0e 2026-07-27 121/143 inference: add embedding provider adapters (#69981)
-- 38c41935a58 2026-08-16 11/13 executor: report statement RU for unary operators (#70482)
 - e2f259adf7d 2026-10-26 11/13 planner: support TiFlash LM filter hint (#72191)
 - 3dcda00bafb 2026-11-25 22/26 domain: coordinate cross-keyspace runtime lifecycle and release (#73595)
 - 05b396fb663 2026-07-25 5/6 executor: expose read pool task details in diagnostics (#69971)
@@ -124,13 +110,10 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 34195a95cf0 2026-11-18 5/6 dumpling, objstore: prefer direct I/O for local data output (#73226)
 - cbfe9c66f17 2026-08-19 9/11 ‎pkg/objstore: Support tencentcloud COS for metering-storage-uri and CLOUD_STORAGE_URI (#7
 - 9fed09dc9d5 2026-07-17 49/60 session: support starter bootstrap file (#69525)
-- f6c6d1adba7 2026-09-08 16/20 planner: add more metrics for RU V3 (#70926)
-- 8bccb81a1c0 2026-09-15 4/5 *: remove deprecated RU v2 code (#71056)
 - aabfb399a8c 2026-09-24 12/15 ddl, expression, executor, meta: evaluate materialized schedules in UTC (#71616)
 - 3c54db9b782 2026-10-09 4/5 coprocessor: skip empty tidb nodes (#71404)
 - f40ad1d845c 2026-10-17 12/15 statistics: add sampling-based NDV analysis (#71520)
 - f0a0a80a340 2026-10-30 22/28 server: RegionCache status/refresh HTTP APIs after TiKV leader eviction (#71179)
-- 304f32814d4 2026-09-16 14/18 executor, distsql: account for TiFlash MPP in statement RU (#71069)
 - 2f29996dd99 2026-11-09 7/9 ddl: clarify partition effects and replacement index cleanup (#72588)
 - f8848b3cf13 2026-08-03 87/112 inference: add runtime and EMBED_TEXT support (#70139)
 - f31b27fd750 2026-08-07 16/21 autoid: fail fast after repeated RPC errors (#69961)
@@ -140,30 +123,24 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 88d75cb0335 2026-10-20 17/23 executor: add complete delta apply executor builder (#72127)
 - bc048138870 2026-08-28 5/7 distsql, executor, planner: collect ANALYZE execution details (#70659)
 - e63714fd000 2026-09-07 5/7 dxf, server: add DXF nodes HTTP API (#70704)
-- cce8ac7d6fe 2026-09-29 5/7 ddl: account RU for add-index temp-index merge (#71650)
 - a17d9ca1220 2026-08-07 49/69 statistics: replace separate TopN merge with combined TopN+histogram merge for global stat
 - 6e7213df1bb 2026-10-14 12/17 statistics: save sampled FM sketches and merge them across partitions (#71882)
 - 0b84b155df1 2026-07-24 2/3 objstore: add concurrent Azure block upload (#69887)
 - 4fc95de7828 2026-07-24 12/18 dumpformat: extract CSV framing from dumpling (#69187)
 - 4b2a5bb6c33 2026-08-10 2/3 sessionctx, config: gate FK shared-lock sysvar on next-gen (#70328)
-- cd642588cdc 2026-09-11 2/3 statistics: use an index hint when querying mysql.stats_meta for updating stats cache (#64
 - 168ddea3785 2026-10-20 2/3 executor: make DISTRIBUTE TABLE keyspace-aware (#71970)
 - d0665b07134 2026-10-22 8/12 ddl, infoschema: stream table metadata for DROP DATABASE (#72141)
 - 44538075bdf 2026-10-26 4/6 stmtsummary: prefilter history digests before full record decoding (#71601)
 - 63cd22c529a 2026-11-02 4/6 planner: prune statement summary history for prepared time parameters (#71707)
 - fc5b8af42e4 2026-08-12 20/31 domain: warn when multiple TiDB instances advertise the same status endpoint (#69899)
 - 6386e98af5d 2026-10-19 9/14 session: add diagnostic bootstrap and metadata readers (#71981)
-- 57fb61f655e 2026-09-13 26/41 executor, metrics: separate RUv3 result and full reporting (#71007)
 - c3321d346d1 2026-08-11 25/40 ttl: introduce starter ttl external worker (#69672)
 - c6054025ed4 2026-09-01 43/70 ddl: add auto split hot region for add index (#69425)
 - b1daa76b65a 2026-08-28 4/7 *: batching analyze requests (#69686)
-- 2e2d28848a0 2026-09-11 4/7 executor: extract RU v3 model (#71022)
 - d1f1bd2b2a1 2026-10-27 17/31 ddl: refactor partition metadata helpers with explicit ownership (#72422)
 - e35ad93664b 2026-07-22 6/11 *: enable global memory arbitration in priority mode by default (#69638)
 - 11a74344310 2026-11-10 68/133 ddl: protect NextGen built-in tables by canonical names (#72781)
-- b76bfbc56bc 2026-08-06 2/4 planner: support EXPLAIN ANALYZE FORMAT='ru' (#70371)
 - 454d7010a45 2026-08-18 1/2 executor: allow uncompress in import into assignments (#70513)
-- 92b9c752bca 2026-09-20 1/2 executor: unify RU v1 and v2 fields in slow logs and statement summaries (#71389)
 - 524b942f909 2026-09-21 1/2 ddl: preserve scatter scope for region pre-split (#71311)
 - 3425d786055 2026-09-29 5/10 config: add diagnostic mode state (diagnostic-split-01) (#71654)
 - e2162cacbec 2026-10-19 4/8 HTTP: expose diagnostic HTTP endpoints (#72112)
