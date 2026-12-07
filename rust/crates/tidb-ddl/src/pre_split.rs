@@ -142,9 +142,9 @@ pub(crate) fn split_partition_table_region(
 ) {
     let mut region_ids = Vec::new();
     if sharding_bits(table) > 0 && table.pre_split_regions > 0 {
-        let (scatter, table_id) = scatter_config(scope, table.id);
+        let (scatter, scatter_group_id) = scatter_config(scope, table.id);
         // The global indexes' regions first.
-        region_ids.extend(split_index_region(store, table, scatter, table_id));
+        region_ids.extend(split_index_region(store, table, scatter, table.id, scatter_group_id));
         for &partition in partitions {
             region_ids.extend(pre_split_physical_table_by_shard_row_id(
                 store, table, partition, scope,
@@ -193,8 +193,8 @@ fn pre_split_physical_table_by_shard_row_id(
         ));
         shard += step;
     }
-    let (scatter, table_id) = scatter_config(scope, table.id);
-    let (mut region_ids, error) = store.split_regions(keys, scatter, Some(table_id));
+    let (scatter, scatter_group_id) = scatter_config(scope, table.id);
+    let (mut region_ids, error) = store.split_regions(keys, scatter, Some(scatter_group_id));
     if let Some(error) = error {
         log_pre_split_failure(
             "pre split some table regions failed",
@@ -203,7 +203,7 @@ fn pre_split_physical_table_by_shard_row_id(
             &error,
         );
     }
-    region_ids.extend(split_index_region(store, table, scatter, physical_id));
+    region_ids.extend(split_index_region(store, table, scatter, physical_id, scatter_group_id));
     region_ids
 }
 
@@ -229,12 +229,14 @@ fn split_record_region(
 }
 
 /// Go `splitIndexRegion`: one split past each index's range (at a global
-/// index's own prefix), for the indexes stored under `physical_id`.
+/// index's own prefix), for the indexes stored under `physical_id`, in the
+/// scope's scatter group (524b942f909).
 fn split_index_region(
     store: &dyn RegionStore,
     table: &TableInfo,
     scatter: bool,
     physical_id: i64,
+    scatter_group_id: i64,
 ) -> Vec<u64> {
     let partitioned = table.get_partition_info().is_some();
     let mut keys = Vec::new();
@@ -249,7 +251,7 @@ fn split_index_region(
         let id = if index.global { index.id } else { index.id + 1 };
         keys.push(encode_table_index_prefix(physical_id, id));
     }
-    let (region_ids, error) = store.split_regions(keys, scatter, Some(physical_id));
+    let (region_ids, error) = store.split_regions(keys, scatter, Some(scatter_group_id));
     if let Some(error) = error {
         log_pre_split_failure(
             "pre split some table index regions failed",
@@ -319,4 +321,78 @@ pub struct BootstrapSplits {
     /// The tables a `CREATE TABLE` job created, in creation order; each cuts
     /// its own record range (`preSplitAndScatterTable`).
     pub table_ids: Vec<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use tidb_tablecodec::table_key::{decode_key_head, decode_table_id, KeyHead};
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct FakeSplitStore {
+        calls: Mutex<Vec<(Vec<Vec<u8>>, bool, Option<i64>)>>,
+    }
+
+    impl RegionStore for FakeSplitStore {
+        fn split_regions(&self, keys: Vec<Vec<u8>>, scatter: bool, table_id: Option<i64>) -> (Vec<u64>, Option<String>) {
+            self.calls.lock().unwrap().push((keys, scatter, table_id));
+            (Vec::new(), None)
+        }
+        fn wait_scatter_region_finish(&self, _: u64, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        fn check_region_in_scattering(&self, _: u64) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn load_regions_in_key_range(&self, _: &[u8], _: &[u8]) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Go `TestSplitRegionScatterConfig`'s "partitioned table keeps physical
+    /// IDs and scatter group IDs separate" (524b942f909). Its split-policy
+    /// subtest needs region split policies, which are unported.
+    #[test]
+    fn split_region_scatter_config() {
+        let (table_id, p0, p1, local_index, global_index) = (100, 101, 102, 11, 22);
+        let table: TableInfo = serde_json::from_str(&serde_json::json!({
+            "id": table_id,
+            "name": {"O": "t", "L": "t"},
+            "ShardRowIDBits": 2,
+            "pre_split_regions": 1,
+            "partition": {"enable": true, "definitions": [
+                {"id": p0, "name": {"O": "p0", "L": "p0"}},
+                {"id": p1, "name": {"O": "p1", "L": "p1"}},
+            ]},
+            "index_info": [
+                {"id": local_index, "idx_name": {"O": "idx_local", "L": "idx_local"}},
+                {"id": global_index, "idx_name": {"O": "idx_global", "L": "idx_global"}, "is_global": true},
+            ],
+        })
+        .to_string())
+        .unwrap();
+        for (scope, expected_group_id) in [("table", table_id), ("global", GLOBAL_SCATTER_GROUP_ID)] {
+            let store = FakeSplitStore::default();
+            split_partition_table_region(&store, &table, &[p0, p1], scope);
+            let mut key_table_ids = Vec::new();
+            let mut index_keys = Vec::new();
+            for (i, (keys, scatter, group_id)) in store.calls.lock().unwrap().iter().enumerate() {
+                assert!(scatter, "{scope}: split call {i} did not enable scatter");
+                assert_eq!(*group_id, Some(expected_group_id), "{scope}: split call {i} used the wrong scatter group ID");
+                for key in keys {
+                    key_table_ids.push(decode_table_id(key));
+                    if let Ok(KeyHead::Index { table_id, index_id }) = decode_key_head(key) {
+                        index_keys.push((table_id, index_id));
+                    }
+                }
+            }
+            key_table_ids.sort_unstable();
+            assert_eq!(key_table_ids, [table_id, p0, p0, p0, p1, p1, p1], "{scope}");
+            index_keys.sort_unstable();
+            assert_eq!(index_keys, [(table_id, global_index), (p0, local_index + 1), (p1, local_index + 1)], "{scope}");
+        }
+    }
 }
