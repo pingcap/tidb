@@ -3461,19 +3461,20 @@ func TestClusteredPrimaryKeyStatsInTableEstimate(t *testing.T) {
 	}
 	tk.MustExec("analyze table t")
 
-	estimate := func(sql string) float64 {
+	estimateOf := func(scan, sql string) float64 {
 		// The first run asks for the statistics; the second one has them.
 		tk.MustQuery("explain format = 'brief' " + sql)
 		for _, row := range tk.MustQuery("explain format = 'brief' " + sql).Rows() {
-			if strings.Contains(row[0].(string), "TableRangeScan") {
+			if strings.Contains(row[0].(string), scan) {
 				est, err := strconv.ParseFloat(row[1].(string), 64)
 				require.NoError(t, err)
 				return est
 			}
 		}
-		require.Fail(t, "no TableRangeScan", sql)
+		require.Fail(t, "no "+scan, sql)
 		return 0
 	}
+	estimate := func(sql string) float64 { return estimateOf("TableRangeScan", sql) }
 	// Column statistics alone give 4000 * 1520 / 10000 = 608 rows.
 	require.InDelta(t, 20, estimate("select * from t where a = 1 and b = 3"), 100)
 	require.InDelta(t, 1000, estimate("select * from t where a = 2 and b = 3"), 200)
@@ -3485,8 +3486,7 @@ func TestClusteredPrimaryKeyStatsInTableEstimate(t *testing.T) {
 	tk.MustExec("create table p (a int, b int, c int, d int, primary key (a, b, c) clustered, key k (a, b, c))")
 	prefixByPrimaryKey := estimate("select * from p use index (primary) where a = 1")
 	require.Greater(t, prefixByPrimaryKey, 1.0)
-	tk.MustQuery("explain format = 'brief' select * from p use index (k) where a = 1").CheckContain(
-		fmt.Sprintf("IndexRangeScan(Build) %.2f", prefixByPrimaryKey))
+	require.Equal(t, estimateOf("IndexRangeScan", "select * from p use index (k) where a = 1"), prefixByPrimaryKey)
 	require.Greater(t, estimate("select * from p use index (primary) where a = 1 and b = 3"), 1.0)
 	tk.MustQuery("explain format = 'brief' select * from p where a = 1 and b = 3 and c = 5").CheckContain("Point_Get")
 }
