@@ -15,10 +15,15 @@
 package session
 
 import (
+	"fmt"
+	"strings"
 	"testing"
+	"unsafe"
 
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
 )
@@ -51,6 +56,10 @@ func TestSlowTxnEventRedactionIsLazy(t *testing.T) {
 		require.Greater(t, len(manager.events), before)
 		stmtEvent := manager.events[before]
 		require.Equal(t, "select 42", stmtEvent.event)
+		if tc.mode != vardef.Off {
+			// AST text may share storage with a much larger multi-statement input.
+			require.NotSame(t, unsafe.StringData(manager.stmtNode.OriginalText()), unsafe.StringData(stmtEvent.event))
+		}
 		events = append(events, stmtEvent)
 	}
 
@@ -64,5 +73,115 @@ func TestSlowTxnEventRedactionIsLazy(t *testing.T) {
 	MustExec(t, se, "commit")
 	for _, txnEvent := range manager.events[:cap(manager.events)] {
 		require.NotContains(t, txnEvent.event, "select 42")
+	}
+}
+
+func TestSlowTxnEventRedactionBudget(t *testing.T) {
+	store, dom := CreateStoreAndBootstrap(t)
+	t.Cleanup(func() {
+		dom.Close()
+		require.NoError(t, store.Close())
+	})
+	for _, mode := range []string{vardef.On, vardef.Marker, vardef.Off} {
+		t.Run(mode, func(t *testing.T) {
+			se, err := createSession(store)
+			require.NoError(t, err)
+			t.Cleanup(func() { se.Close() })
+			MustExec(t, se, "begin")
+			se.GetSessionVars().EnableRedactLog = mode
+			manager := sessiontxn.GetTxnManager(se).(*txnManager)
+			const budget = 64 * 1024
+			remaining := budget
+			for i := range 40 {
+				// Include an oversized statement, two statements that exactly fill
+				// the budget, and many smaller statements after it is exhausted.
+				size := budget / 4
+				if i == 0 {
+					size = budget + 1
+				} else if i <= 2 {
+					size = budget / 2
+				}
+				sql := fmt.Sprintf("select '%02d%s'", i, strings.Repeat("x", size-11))
+				require.Len(t, sql, size)
+				before := len(manager.events)
+				MustExec(t, se, sql)
+				stmtEvent := manager.events[before]
+				if mode != vardef.Off {
+					lazy := len(sql) <= remaining
+					require.Equal(t, lazy, stmtEvent.redactMode != "", "statement %d", i)
+					if lazy {
+						remaining -= len(sql)
+						require.Equal(t, sql, stmtEvent.event)
+					}
+				}
+				// Eager and deferred events must both use the statement's mode,
+				// and MARKER output must not be normalized a second time.
+				se.GetSessionVars().EnableRedactLog = vardef.Off
+				encoder := zapcore.NewMapObjectEncoder()
+				require.NoError(t, stmtEvent.MarshalLogObject(encoder))
+				expected := parser.Normalize(sql, mode)
+				actual := encoder.Fields["event"].(string)
+				require.True(t, expected == actual, "statement %d: expected length %d, prefix %.80q; got length %d, prefix %.80q", i, len(expected), expected, len(actual), actual)
+				se.GetSessionVars().EnableRedactLog = mode
+			}
+			require.Zero(t, GetHistory(se).Count())
+			MustExec(t, se, "commit")
+
+			// A new transaction gets a fresh budget.
+			MustExec(t, se, "begin")
+			before := len(manager.events)
+			MustExec(t, se, "select 42")
+			require.Equal(t, "select 42", manager.events[before].event)
+			MustExec(t, se, "rollback")
+		})
+	}
+}
+
+func TestSlowTxnEventsResetReleasesSQL(t *testing.T) {
+	store, dom := CreateStoreAndBootstrap(t)
+	t.Cleanup(func() {
+		dom.Close()
+		require.NoError(t, store.Close())
+	})
+	for _, resetType := range []string{"begin", "retry", "reset"} {
+		t.Run(resetType, func(t *testing.T) {
+			retry := resetType == "retry"
+			se, err := createSession(store)
+			require.NoError(t, err)
+			t.Cleanup(func() { se.Close() })
+			if retry {
+				MustExec(t, se, "create table test.slow_txn_retry (id int)")
+				MustExec(t, se, "set tidb_disable_txn_auto_retry = off")
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectOptimisticTxnRetryable", "return(true)")
+			}
+			MustExec(t, se, "begin optimistic")
+			se.GetSessionVars().EnableRedactLog = vardef.On
+			manager := sessiontxn.GetTxnManager(se).(*txnManager)
+			historyCount := GetHistory(se).Count()
+			for i := range 80 {
+				MustExec(t, se, fmt.Sprintf("select 'retained-slow-txn-%d%s'", i, strings.Repeat("x", 1024)))
+			}
+			require.Equal(t, historyCount, GetHistory(se).Count())
+			if retry {
+				MustExec(t, se, "insert into test.slow_txn_retry values (1)")
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/session/mockCommitError8942", "1*return(true)->return(false)")
+			} else {
+				if resetType == "reset" {
+					manager.resetEvents()
+				} else {
+					MustExec(t, se, "begin")
+				}
+				before := len(manager.events)
+				MustExec(t, se, "select 42")
+				require.Equal(t, "select 42", manager.events[before].event)
+			}
+			MustExec(t, se, "commit")
+			if retry {
+				require.Equal(t, uint64(1), se.GetSessionVars().StmtCtx.ExecRetryCount)
+			}
+			for i, txnEvent := range manager.events[:cap(manager.events)] {
+				require.False(t, strings.Contains(txnEvent.event, "retained-slow-txn-"), "retained SQL event at index %d", i)
+			}
+		})
 	}
 }
