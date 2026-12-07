@@ -11,6 +11,8 @@ description = "Go pkg/dxf/framework/scheduler: the owner's schedulers of DXF tas
 workspace = true
 
 [features]
+# Go `pkg/dxf/framework/mock`'s `MockTaskManager` for other packages' tests.
+mock = ["dep:tidb-syssession", "dep:tidb-sqlexec", "dep:tidb-domain-sqlsvrapi"]
 # Test-only fault injection: Go's `failpoint.Inject`s.
 failpoints = ["tidb-failpoint/failpoints"]
 
@@ -27,6 +29,8 @@ tidb-dxf-dxfmetric = { path = "../tidb-dxf-dxfmetric" }
 tidb-dxf-execute = { path = "../tidb-dxf-execute" }
 tidb-dxf-handle = { path = "../tidb-dxf-handle" }
 tidb-dxf-storage = { path = "../tidb-dxf-storage" }
+tidb-dxf-importinto-conflictpath = { path = "../tidb-dxf-importinto-conflictpath" }
+tidb-ingestor-globalsort-orphandata = { path = "../tidb-ingestor-globalsort-orphandata" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-backoff = { path = "../tidb-backoff" }
 tidb-ingestor-errdef = { path = "../tidb-ingestor-errdef" }
@@ -40,6 +44,10 @@ tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-util-disttask = { path = "../tidb-util-disttask" }
 tidb-vardef = { path = "../tidb-vardef" }
+
+tidb-syssession = { path = "../tidb-syssession", optional = true }
+tidb-sqlexec = { path = "../tidb-sqlexec", optional = true }
+tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi", optional = true }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }

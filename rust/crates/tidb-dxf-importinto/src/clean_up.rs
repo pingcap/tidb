@@ -19,7 +19,7 @@ use crate::{plain, Error};
 const CLEAN_METERING_CONCURRENCY: usize = 4;
 
 /// Go `ImportCleaner`.
-struct ImportCleaner;
+pub(crate) struct ImportCleaner;
 
 /// Go `init`'s `RegisterCleanerFactory`.
 pub(crate) fn register() {
@@ -38,15 +38,12 @@ impl Cleaner for ImportCleaner {
     fn as_batch_cleaner(&self) -> Option<&dyn BatchCleaner> {
         Some(self)
     }
-
-    fn as_expired_file_cleaner(&self) -> Option<&dyn tidb_dxf_scheduler::ExpiredFileCleaner> {
-        Some(self)
-    }
 }
 
-impl tidb_dxf_scheduler::ExpiredFileCleaner for ImportCleaner {
-    /// Go `CleanExpiredFiles`: the conflict row files past their retention.
-    fn clean_expired_files(
+impl ImportCleaner {
+    /// Go `CleanExpiredFiles`: removes the conflict-row files past their
+    /// retention.
+    pub(crate) fn clean_expired_files(
         &self,
         ctx: &Context,
         task_info_getter: &dyn tidb_dxf_storage::TaskCleanupInfoGetter,

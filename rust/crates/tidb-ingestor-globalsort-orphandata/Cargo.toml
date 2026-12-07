@@ -1,0 +1,20 @@
+[package]
+name = "tidb-ingestor-globalsort-orphandata"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-log = { path = "../tidb-log" }
+tidb-metrics = { path = "../tidb-metrics" }
+tidb-objstore = { path = "../tidb-objstore" }
+
+[dev-dependencies]
+prometheus = { version = "0.14", default-features = false }
+tidb-jemalloc = { path = "../tidb-jemalloc" }

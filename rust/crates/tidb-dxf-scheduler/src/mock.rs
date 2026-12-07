@@ -31,7 +31,7 @@ use crate::TaskManager;
 
 /// Go `mock.MockTaskManager`.
 #[derive(Default)]
-pub(crate) struct MockTaskManager {
+pub struct MockTaskManager {
     expected: Mutex<HashMap<String, VecDeque<Box<dyn Any + Send>>>>,
     /// Go's `WithNewSession` answered with `fn(session)`, any times.
     session: Mutex<Option<std::sync::Arc<dyn SessionContext>>>,
@@ -49,7 +49,9 @@ pub(crate) struct MockTaskManager {
 pub(crate) type TaskAnswer<T> = Box<dyn FnOnce(&Task) -> T + Send>;
 
 impl MockTaskManager {
-    pub(crate) fn expect<T: Send + 'static>(&self, method: impl Into<String>, answer: T) {
+    /// Queues `answer` for the next call of `method` (`Method:id` for one
+    /// task).
+    pub fn expect<T: Send + 'static>(&self, method: impl Into<String>, answer: T) {
         self.expected.lock().unwrap().entry(method.into()).or_default().push_back(Box::new(answer));
     }
 
@@ -102,7 +104,7 @@ impl MockTaskManager {
     }
 
     /// Go `ctrl.Satisfied()`.
-    pub(crate) fn assert_satisfied(&self) {
+    pub fn assert_satisfied(&self) {
         for (method, answers) in self.expected.lock().unwrap().iter() {
             assert!(answers.is_empty(), "{} expected call(s) of {method} missing", answers.len());
         }
@@ -174,6 +176,9 @@ impl TaskManager for MockTaskManager {
     }
     fn get_all_tasks(&self, _ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>> {
         self.answer("GetAllTasks")
+    }
+    fn get_active_task_counts_by_keyspace(&self, _ctx: &tidb_gocontext::Context) -> Result<tidb_dxf_storage::ActiveTaskSummary> {
+        self.answer("GetActiveTaskCountsByKeyspace")
     }
     fn get_all_subtasks(&self, _ctx: &tidb_gocontext::Context) -> Result<Vec<SubtaskBase>> {
         self.answer("GetAllSubtasks")
@@ -400,7 +405,7 @@ impl MockExtension {
     }
 
     /// Go `ctrl.Satisfied()`.
-    pub(crate) fn assert_satisfied(&self) {
+    pub fn assert_satisfied(&self) {
         for (method, answers) in self.expected.lock().unwrap().iter() {
             assert!(answers.is_empty(), "{} expected call(s) of {method} missing", answers.len());
         }

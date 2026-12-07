@@ -26,6 +26,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - f611a281c40 (detect TLS client disconnects with a single packet reader): the connection still checks liveness with the previous non-consuming peek of the raw socket (`ConnectionAliveProbe`, Go's removed `conn_alive_unix.go`), which a TLS close_notify can leave looking alive; Go's `packetio` reader goroutine, `BufferedReadConn` rewrite and the dispatch loop's use of them are unported.
 - 30455d447d6 (POST /keyspaces/jobs/active, NextGen keyspace active DDL/IMPORT job counts) and c6fe1f54aa5 (cancelable cross-keyspace acquisition, stable metrics): not ported; both build on 3dcda00bafb's cross-keyspace runtime lifecycle (Candidates). f40c81944cc's keyspace_jobs half (4x CPU worker cap, `Release(true)`) lands with 30455d447d6.
 - dae13f380e6 (ALTER TABLE ... AFFINITY_POLICY): only the statement surface is left -- the grammar (`AlterTableAffinityPolicy` / `AlterTablePartitionAffinityPolicy` specs), `ast.NormalizeTableAffinityPolicy`, `executor.AlterTableAffinityPolicy` (its `ErrRunMultiSchemaChanges` refusal and the AFFINITY='table' note) and the schema tracker case must come from the hparser branch. The job (`onAlterTableAffinityPolicy`), TRUNCATE's policy inheritance, enabling AFFINITY setting `auto`, SHOW AFFINITY's `Balance_policy` and BR's skip are ported; the session tests submit the job the executor builds.
+- 5c31cfcf50a remainder (DXF owner daemons, import GC-barrier keeper, orphan data cleaner ported): the GC-barrier daemon's PD calls (`LoadKeyspace`, `SetGCBarrier`) run on the store runtime without the call context, so `gcBarrierTaskTimeout` bounds only the task-table lookups.
 - 17fb68617f7 (IMPORT INTO ... FROM SELECT plan built without planning the SELECT: `BuildQueryImportPlan`, the worker's column-count check against the target): not ported; Go has no production caller of `BuildQueryImportPlan` yet.
 - 35232111b23: NextGen starter privilege reset after branch or restore.
 - Bootstrap upgrade steps stop at version 263; every later master upgrade step (`upgradeToVer318` of 93a01d31f6d among them) is unported.
@@ -89,7 +90,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 0766a90d525 2026-10-22 1/1 ddl: retry NextGen add-index on TiKV disk full (#72154)
 - f137844d4ff 2026-10-23 4/4 sessionctx: preserve variables and read timestamps during session migration (#72050)
 - 74dc8d6e872 2026-10-26 2/2 executor: use backend scan bytes for NextGen statement RU (#71976)
-- a35c499c9b8 2026-10-27 10/10 dxf: clean orphan global-sort data (#72420)
 - 9f32fa65d03 2026-10-29 1/1 crossks, executor: give runtime sessions an auto-ID client and an MPP server ID (#72507)
 - 79dd4407009 2026-10-29 2/2 server, config: allow non-root diagnostic mode with skip-grant-table (#72431)
 - 8d826c0273a 2026-11-03 2/2 stmtsummary: preserve history across ambiguous rotation times (#72596)
@@ -149,7 +149,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 3c54db9b782 2026-10-09 4/5 coprocessor: skip empty tidb nodes (#71404)
 - f40ad1d845c 2026-10-17 12/15 statistics: add sampling-based NDV analysis (#71520)
 - c5c97d97a64 2026-09-10 58/73 ttl: enhance TTL scan with secondary index (#68397)
-- f0d8dc13c5d 2026-10-09 19/24 dxf, metrics: monitor orphan global sort data (#71309)
 - f0a0a80a340 2026-10-30 22/28 server: RegionCache status/refresh HTTP APIs after TiKV leader eviction (#71179)
 - 304f32814d4 2026-09-16 14/18 executor, distsql: account for TiFlash MPP in statement RU (#71069)
 - 2f29996dd99 2026-11-09 7/9 ddl: clarify partition effects and replacement index cleanup (#72588)

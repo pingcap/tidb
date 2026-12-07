@@ -217,6 +217,13 @@ pub trait ClusterTransactions: Send + Sync {
     /// Go `StorageWithPD.GetPDClient().LoadKeyspace`: stores without PD skip this lookup.
     fn load_keyspace(&self, _keyspace: &str) -> Result<(), String> { Ok(()) }
 
+    /// Go `NewManager(ctx, store, ...)`'s `store` as the DXF owner's daemons
+    /// read it, for the domain's keyspace `keyspace`; `None` for a store
+    /// without PD.
+    fn dxf_daemon_store(&self, _keyspace: &str) -> Option<Arc<dyn tidb_dxf_scheduler::DaemonStore>> {
+        None
+    }
+
     /// Go `TiFlashSystemTableRetriever`'s `CmdGetTiFlashSystemTable`
     /// request to the TiFlash store at `address`; a store that is not
     /// TiKV-compatible refuses it with Go's error.
@@ -1020,6 +1027,10 @@ where
         self.opener.store().get_gc_state()
     }
 
+    fn dxf_daemon_store(&self, keyspace: &str) -> Option<Arc<dyn tidb_dxf_scheduler::DaemonStore>> {
+        Some(Arc::new(RealDaemonStore { opener: Arc::clone(&self.opener), keyspace: keyspace.to_owned() }))
+    }
+
     fn load_keyspace(&self, keyspace: &str) -> Result<(), String> {
         let store = self.opener.store();
         let pd = store.store().pd_client();
@@ -1804,5 +1815,67 @@ mod cluster_new_txn_tests {
         assert!(error(tidb_errno::errcode::ErrWriteConflictInTiDB).is_retryable());
         assert!(!error(tidb_errno::errcode::ErrLockExpire).is_retryable());
         assert!(!error(tidb_errno::errcode::ErrUnknown).is_retryable());
+    }
+}
+
+/// Go `kv.Storage` (a `tikv.KVStore` with PD) as the DXF owner's daemons
+/// read it.
+struct RealDaemonStore<S: StoreClient> {
+    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    keyspace: String,
+}
+
+impl<S: StoreClient> tidb_dxf_scheduler::DaemonStore for RealDaemonStore<S> {
+    fn get_keyspace(&self) -> String {
+        self.keyspace.clone()
+    }
+
+    fn keyspace_id(&self) -> u32 {
+        self.opener.store().store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
+    }
+
+    fn pd_client(&self) -> Option<Arc<dyn tidb_dxf_scheduler::DaemonPdClient>> {
+        Some(Arc::new(RealDaemonPdClient { opener: Arc::clone(&self.opener) }))
+    }
+}
+
+/// Go `StorageWithPD.GetPDClient()` as the DXF owner's daemons call it.
+struct RealDaemonPdClient<S: StoreClient> {
+    opener: Arc<RealOptimisticTransactionOpener<S>>,
+}
+
+impl<S: StoreClient> tidb_dxf_scheduler::DaemonPdClient for RealDaemonPdClient<S> {
+    fn load_keyspace_id(&self, _ctx: &tidb_gocontext::Context, name: &str) -> Result<u32, String> {
+        let store = self.opener.store();
+        let pd = store.store().pd_client();
+        let name = name.to_owned();
+        store
+            .block_on(async move { tikv_client::PdClient::load_keyspace(pd.as_ref(), &name).await })
+            // Go `meta.GetId()`: 0 for a meta without an ID.
+            .map(|meta| match meta.keyspace {
+                Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(id)) => id,
+                _ => 0,
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_gc_barrier(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        keyspace_id: u32,
+        barrier_id: &str,
+        barrier_ts: u64,
+        ttl: Duration,
+    ) -> Result<(), String> {
+        let store = self.opener.store();
+        let pd = store.store().pd_client();
+        let barrier_id = barrier_id.to_owned();
+        let ttl_seconds = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
+        store
+            .block_on(async move {
+                tikv_client::PdClient::set_keyspace_gc_barrier(pd, keyspace_id, &barrier_id, barrier_ts, ttl_seconds).await
+            })
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 }

@@ -198,6 +198,7 @@ impl TestDxfContext {
     fn new_scheduler_manager(&self, id: &str) -> Arc<tidb_dxf_scheduler::Manager> {
         let sch_mgr = tidb_dxf_scheduler::Manager::new(
             &self.ctx,
+            None,
             Arc::clone(&self.task_mgr) as Arc<dyn tidb_dxf_scheduler::TaskManager>,
             id,
             node_resource(self.mock_cpu_num),

@@ -6498,6 +6498,7 @@ dependencies = [
  "tidb-domain-serverinfo",
  "tidb-driver-error",
  "tidb-dxf",
+ "tidb-dxf-dxfmetric",
  "tidb-dxf-dxfutil",
  "tidb-dxf-execute",
  "tidb-dxf-handle",
@@ -6526,6 +6527,7 @@ dependencies = [
  "tidb-lightning-backend-kv",
  "tidb-lightning-common",
  "tidb-lightning-log",
+ "tidb-lightning-mydump",
  "tidb-lightning-verification",
  "tidb-log",
  "tidb-logutil",
@@ -6713,10 +6715,12 @@ dependencies = [
  "tidb-dxf-dxfutil",
  "tidb-dxf-execute",
  "tidb-dxf-handle",
+ "tidb-dxf-importinto-conflictpath",
  "tidb-dxf-storage",
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-ingestor-errdef",
+ "tidb-ingestor-globalsort-orphandata",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -8127,6 +8131,18 @@ dependencies = [
  "tidb-resourcemanager-pool-workerpool",
  "tidb-resourcemanager-util",
  "uuid",
+]
+
+[[package]]
+name = "tidb-ingestor-globalsort-orphandata"
+version = "0.0.0"
+dependencies = [
+ "prometheus 0.14.0",
+ "tidb-gocontext",
+ "tidb-jemalloc",
+ "tidb-log",
+ "tidb-metrics",
+ "tidb-objstore",
 ]
 
 [[package]]

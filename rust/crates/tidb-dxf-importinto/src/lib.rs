@@ -12,6 +12,8 @@ use tidb_jemalloc as _;
 mod clean_up;
 mod collect_conflicts;
 mod conflict_resolution;
+pub mod expired_file_daemon;
+mod gc_barrier_daemon;
 pub mod job;
 pub mod planner;
 pub mod proto;
@@ -171,6 +173,8 @@ pub fn register() {
     scheduler::register();
     task_executor::register();
     clean_up::register();
+    expired_file_daemon::register();
+    gc_barrier_daemon::register();
 }
 
 #[cfg(test)]

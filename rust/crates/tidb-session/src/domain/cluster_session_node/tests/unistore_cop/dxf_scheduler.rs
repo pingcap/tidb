@@ -113,6 +113,7 @@ fn mock_scheduler_manager(
     set_task_manager(Some(Arc::clone(&mgr)));
     let sch = Manager::new(
         &Context::background(),
+        None,
         Arc::clone(&mgr) as Arc<dyn tidb_dxf_scheduler::TaskManager>,
         "host:port",
         *NODE_RESOURCE_FOR_TEST,

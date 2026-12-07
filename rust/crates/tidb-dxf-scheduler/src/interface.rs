@@ -43,6 +43,12 @@ pub trait TaskManager: SessionExecutor + tidb_dxf_storage::TaskCleanupInfoGetter
     /// # Errors
     /// The query failed.
     fn get_all_tasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>>;
+    /// Go `GetActiveTaskCountsByKeyspace`: the number of active tasks (rows
+    /// in the task table), in total and per keyspace.
+    ///
+    /// # Errors
+    /// The query failed.
+    fn get_active_task_counts_by_keyspace(&self, ctx: &tidb_gocontext::Context) -> Result<tidb_dxf_storage::ActiveTaskSummary>;
     /// Go `GetAllSubtasks`.
     ///
     /// # Errors
@@ -232,6 +238,9 @@ impl TaskManager for tidb_dxf_storage::TaskManager {
     }
     fn get_all_tasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>> {
         Self::get_all_tasks(self, ctx)
+    }
+    fn get_active_task_counts_by_keyspace(&self, ctx: &tidb_gocontext::Context) -> Result<tidb_dxf_storage::ActiveTaskSummary> {
+        Self::get_active_task_counts_by_keyspace(self, ctx)
     }
     fn get_all_subtasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<SubtaskBase>> {
         Self::get_all_subtasks(self, ctx)
@@ -504,27 +513,6 @@ pub trait Cleaner: Send + Sync {
     fn as_batch_cleaner(&self) -> Option<&dyn BatchCleaner> {
         None
     }
-
-    /// Go's `cleaner.(ExpiredFileCleaner)` assertion.
-    fn as_expired_file_cleaner(&self) -> Option<&dyn ExpiredFileCleaner> {
-        None
-    }
-}
-
-/// Go `ExpiredFileCleaner`: an owner-side cleanup of expired files, on top
-/// of a [`Cleaner`]. It must honor `ctx` promptly: `Manager::stop` waits for
-/// a running call once ownership is lost.
-pub trait ExpiredFileCleaner: Cleaner {
-    /// Go `CleanExpiredFiles`.
-    ///
-    /// # Errors
-    /// The cleanup failed.
-    fn clean_expired_files(
-        &self,
-        ctx: &tidb_gocontext::Context,
-        task_info_getter: &dyn tidb_dxf_storage::TaskCleanupInfoGetter,
-        cloud_storage_uri: &str,
-    ) -> std::result::Result<(), Error>;
 }
 
 /// Go `BatchCleaner`: a cleaner the scheduler calls once per pass with a
@@ -616,15 +604,6 @@ pub fn register_cleaner_factory(task_type: tidb_dxf::TaskType, ctor: CleanerFact
 /// Go `getCleanerFactory`.
 pub(crate) fn get_cleaner_factory(task_type: &tidb_dxf::TaskType) -> Option<CleanerFactoryFn> {
     CLEANER_FACTORY_MAP.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(task_type).cloned()
-}
-
-/// Go `getCleanerFactories`: every registered factory with its task type,
-/// in task type order.
-pub(crate) fn get_cleaner_factories() -> Vec<(tidb_dxf::TaskType, CleanerFactoryFn)> {
-    let map = CLEANER_FACTORY_MAP.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut factories: Vec<_> = map.iter().map(|(tp, f)| (tp.clone(), std::sync::Arc::clone(f))).collect();
-    factories.sort_by_key(|f| f.0.to_string());
-    factories
 }
 
 /// Go `ClearCleanerFactory`: only used in test.

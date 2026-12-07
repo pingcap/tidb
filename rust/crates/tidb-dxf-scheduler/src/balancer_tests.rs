@@ -620,6 +620,7 @@ fn test_balance_multiple_tasks() {
 
     let manager = crate::Manager::new(
         &ctx,
+        None,
         Arc::clone(&mock_task_mgr) as Arc<dyn TaskManager>,
         "1",
         tidb_dxf::NODE_RESOURCE_FOR_TEST.clone(),
@@ -724,6 +725,7 @@ fn run_balance_with_tasks(
     let mock_task_mgr = Arc::new(MockTaskManager::default());
     let manager = crate::Manager::new(
         &ctx,
+        None,
         Arc::clone(&mock_task_mgr) as Arc<dyn TaskManager>,
         "1",
         tidb_dxf::NODE_RESOURCE_FOR_TEST.clone(),

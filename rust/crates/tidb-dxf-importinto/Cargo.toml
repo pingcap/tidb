@@ -34,6 +34,8 @@ tidb-dxf-importinto-conflictrows = { path = "../tidb-dxf-importinto-conflictrows
 tidb-dxf-importinto-taskkey = { path = "../tidb-dxf-importinto-taskkey" }
 tidb-dxf-planner = { path = "../tidb-dxf-planner" }
 tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler" }
+tidb-dxf-dxfmetric = { path = "../tidb-dxf-dxfmetric" }
+tidb-lightning-mydump = { path = "../tidb-lightning-mydump" }
 tidb-dxf-storage = { path = "../tidb-dxf-storage" }
 tidb-br = { path = "../tidb-br" }
 tidb-dxf-taskexecutor = { path = "../tidb-dxf-taskexecutor" }
@@ -72,6 +74,7 @@ tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 chrono.workspace = true
 
 [dev-dependencies]
+tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler", features = ["mock"] }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tempfile.workspace = true

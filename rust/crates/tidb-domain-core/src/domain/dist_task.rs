@@ -243,6 +243,7 @@ impl Domain {
             };
             let manager = tidb_dxf_scheduler::Manager::new(
                 &Context::background(),
+                self.transactions.dxf_daemon_store(self.store_keyspace()),
                 Arc::clone(&task_manager) as Arc<dyn tidb_dxf_scheduler::TaskManager>,
                 server_id,
                 node_res,
