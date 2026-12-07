@@ -604,8 +604,9 @@ func (s *tableRestoreSuite) TestImportTablesCanceledWhileSubmitting() {
 	}
 
 	progress.BroadcastInitProgress(dbMetas)
+	ctxAwareCPDB := &contextAwareCheckpointsDB{DB: cpDB}
 	rc := &Controller{
-		taskCtx:        context.Background(),
+		taskCtx:        ctx,
 		cfg:            cfg,
 		dbMetas:        dbMetas,
 		dbInfos:        map[string]*importdef.DBInfo{"db": dbInfo},
@@ -618,7 +619,7 @@ func (s *tableRestoreSuite) TestImportTablesCanceledWhileSubmitting() {
 		engineMgr:      backend.MakeEngineManager(backendObj),
 		backend:        backendObj,
 		errorSummaries: makeErrorSummaries(log.L()),
-		checkpointsDB:  cpDB,
+		checkpointsDB:  ctxAwareCPDB,
 		saveCpCh:       make(chan saveCp),
 		metaMgrBuilder: noopMetaMgrBuilder{},
 		errorMgr:       errormanager.New(nil, cfg, log.L()),
@@ -631,6 +632,7 @@ func (s *tableRestoreSuite) TestImportTablesCanceledWhileSubmitting() {
 	require.ErrorIs(t, err, context.Canceled)
 	rc.waitCheckpointFinish()
 	close(waitFinishedCh)
+	require.Greater(t, ctxAwareCPDB.updates.Load(), int32(0))
 
 	savedTableCp, err := cpDB.Get(context.Background(), common.UniqueTable("db", "table"))
 	require.NoError(t, err)
@@ -641,6 +643,118 @@ func (s *tableRestoreSuite) TestImportTablesCanceledWhileSubmitting() {
 	for i := range 32 {
 		require.Equal(t, int64(37), savedPaths[fmt.Sprintf("submit-cancel-%02d.sql", i)])
 	}
+}
+
+type contextAwareCheckpointsDB struct {
+	checkpoints.DB
+	updates atomic.Int32
+}
+
+func (c *contextAwareCheckpointsDB) Update(ctx context.Context, checkpointDiffs map[string]*checkpoints.TableCheckpointDiff) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.updates.Add(1)
+	return c.DB.Update(ctx, checkpointDiffs)
+}
+
+func (s *tableRestoreSuite) TestCheckpointUpdateAfterCancelWithMySQLBackend() {
+	t := s.T()
+
+	// 1. Verify MySQLCheckpointsDB.Update succeeds when taskCtx is canceled before draining.
+	db, mockDB, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	mockDB.ExpectExec("CREATE DATABASE IF NOT EXISTS `cp_schema`").WillReturnResult(sqlmock.NewResult(0, 0))
+	mockDB.ExpectExec("CREATE TABLE IF NOT EXISTS `cp_schema`\\.`" + checkpoints.CheckpointTableNameTask + "`").WillReturnResult(sqlmock.NewResult(0, 0))
+	mockDB.ExpectExec("CREATE TABLE IF NOT EXISTS `cp_schema`\\.`" + checkpoints.CheckpointTableNameTable + "`").WillReturnResult(sqlmock.NewResult(0, 0))
+	mockDB.ExpectExec("CREATE TABLE IF NOT EXISTS `cp_schema`\\.`" + checkpoints.CheckpointTableNameEngine + "`").WillReturnResult(sqlmock.NewResult(0, 0))
+	mockDB.ExpectExec("CREATE TABLE IF NOT EXISTS `cp_schema`\\.`" + checkpoints.CheckpointTableNameChunk + "`").WillReturnResult(sqlmock.NewResult(0, 0))
+
+	cpDB, err := checkpoints.NewMySQLCheckpointsDB(context.Background(), db, "cp_schema")
+	require.NoError(t, err)
+
+	mockDB.ExpectBegin()
+	chunkStmt := mockDB.ExpectPrepare("UPDATE `cp_schema`\\.`" + checkpoints.CheckpointTableNameChunk + "`")
+	mockDB.ExpectPrepare("UPDATE `cp_schema`\\.`" + checkpoints.CheckpointTableNameTable + "`")
+	mockDB.ExpectPrepare("UPDATE `cp_schema`\\.`" + checkpoints.CheckpointTableNameTable + "`")
+	mockDB.ExpectPrepare("UPDATE `cp_schema`\\.`" + checkpoints.CheckpointTableNameTable + "`")
+	mockDB.ExpectPrepare("UPDATE `cp_schema`\\.`" + checkpoints.CheckpointTableNameEngine + "`")
+	chunkStmt.ExpectExec().
+		WithArgs(int64(37), int64(37), int64(1), uint64(0), uint64(0), uint64(0), []byte("null"), "`db`.`table`", int32(0), "chunk-1.sql", int64(0)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mockDB.ExpectCommit()
+
+	taskCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	tableName := common.UniqueTable("db", "table")
+	progress.BroadcastInitProgress([]*mydump.MDDatabaseMeta{{
+		Name:   "db",
+		Tables: []*mydump.MDTableMeta{s.tableMeta},
+	}})
+	progress.BroadcastTableCheckpoint(tableName, &checkpoints.TableCheckpoint{
+		Engines: map[int32]*checkpoints.EngineCheckpoint{
+			0: {
+				Chunks: []*checkpoints.ChunkCheckpoint{{
+					Key: checkpoints.ChunkCheckpointKey{Path: "chunk-1.sql", Offset: 0},
+				}},
+			},
+		},
+	})
+	rc := &Controller{
+		taskCtx:       taskCtx,
+		checkpointsDB: cpDB,
+		saveCpCh:      make(chan saveCp, 4),
+	}
+	rc.checkpointsWg.Add(1)
+	go rc.listenCheckpointUpdates(log.L())
+
+	waitCh := make(chan error, 1)
+	rc.saveCpCh <- saveCp{
+		tableName: "`db`.`table`",
+		merger: &checkpoints.ChunkCheckpointMerger{
+			EngineID: 0,
+			Key:      checkpoints.ChunkCheckpointKey{Path: "chunk-1.sql", Offset: 0},
+			Pos:      37,
+			RealPos:  37,
+			RowID:    1,
+		},
+		waitCh: waitCh,
+	}
+	require.NoError(t, <-waitCh)
+	rc.waitCheckpointFinish()
+	require.NoError(t, mockDB.ExpectationsWereMet())
+
+	// 2. Verify newCheckpointUpdateContext preserves context values and enforces a bounded grace timeout.
+	type ctxKey struct{}
+	parentWithVal, cancelParent := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "keep"))
+	uCtx, cancelUpdate := newCheckpointUpdateContext(parentWithVal, 50*time.Millisecond)
+	defer cancelUpdate()
+	require.Equal(t, "keep", uCtx.Value(ctxKey{}))
+	require.NoError(t, uCtx.Err())
+
+	cancelParent()
+	// Still live immediately after parent cancellation, then bounded by grace timeout.
+	require.Eventually(t, func() bool {
+		return uCtx.Err() != nil
+	}, time.Second, 5*time.Millisecond)
+	require.ErrorIs(t, uCtx.Err(), context.Canceled)
+
+	// Already-canceled parent returns a bounded timeout context immediately.
+	preCanceled, cancelPre := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "keep2"))
+	cancelPre()
+	uCtx2, cancelUpdate2 := newCheckpointUpdateContext(preCanceled, 50*time.Millisecond)
+	defer cancelUpdate2()
+	require.Equal(t, "keep2", uCtx2.Value(ctxKey{}))
+	require.NoError(t, uCtx2.Err())
+	_, hasDeadline := uCtx2.Deadline()
+	require.True(t, hasDeadline)
+	require.Eventually(t, func() bool {
+		return uCtx2.Err() != nil
+	}, time.Second, 5*time.Millisecond)
+	require.ErrorIs(t, uCtx2.Err(), context.DeadlineExceeded)
 }
 
 func (s *tableRestoreSuite) TestPopulateChunksCSVHeader() {
