@@ -158,7 +158,11 @@ func Selectivity(
 		// columns and ranges are filled only after this estimate. Skip it while
 		// it is unfilled, so that the ranges are built here instead; otherwise
 		// the empty path would hide the statistics of the primary key.
-		if path.IsCommonHandlePath && len(path.IdxCols) == 0 {
+		//
+		// A primary key with a prefix column is left as it was: its ranges hold
+		// truncated values, which the statistics of the full column cannot
+		// estimate, so the column statistics remain the better source.
+		if path.IsCommonHandlePath && len(path.IdxCols) == 0 && !path.Index.HasPrefixIndex() {
 			continue
 		}
 		id2Paths[path.Index.ID] = path

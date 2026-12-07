@@ -3489,4 +3489,22 @@ func TestClusteredPrimaryKeyStatsInTableEstimate(t *testing.T) {
 	require.Equal(t, estimateOf("IndexRangeScan", "select * from p use index (k) where a = 1"), prefixByPrimaryKey)
 	require.Greater(t, estimate("select * from p use index (primary) where a = 1 and b = 3"), 1.0)
 	tk.MustQuery("explain format = 'brief' select * from p where a = 1 and b = 3 and c = 5").CheckContain("Point_Get")
+
+	// The range of a prefix column holds a truncated value, which is not the
+	// value the condition compares with. Such a primary key keeps the estimate
+	// from the statistics of the full column.
+	tk.MustExec("create table s (p varchar(20), id int, primary key (p(2), id) clustered)")
+	var sb strings.Builder
+	sb.WriteString("insert into s values ")
+	for i := range 2000 {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, "('%s',%d)", []string{"aaaaa", "aabbb", "aaaaa", "bbbbb"}[i%4], i)
+	}
+	tk.MustExec(sb.String())
+	tk.MustExec("analyze table s all columns")
+	estimateOfRows := func(sql string) float64 { return estimateOf("TableReader", sql) }
+	require.InDelta(t, 1000, estimateOfRows("select * from s where p = 'aaaaa'"), 100)
+	require.InDelta(t, 500, estimateOfRows("select * from s where p = 'bbbbb'"), 100)
 }
