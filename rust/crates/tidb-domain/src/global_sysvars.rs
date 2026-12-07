@@ -181,24 +181,6 @@ fn tso_batch_wait(value: &str) -> std::time::Duration {
     std::time::Duration::from_nanos((milliseconds * 1_000_000.0) as u64)
 }
 
-/// Go's `TiDBTSOClientRPCMode` choice-to-concurrency mapping
-/// (`pkg/domain/domain_sysvars.go:92-106`): `DEFAULT` sends one batch at a
-/// time, `PARALLEL` allows two and `PARALLEL-FAST` four.
-///
-/// Go reaches its `ErrWrongValueForVar` arm only for a value the enum
-/// validator already rejects, so an unknown spelling here means the catalog
-/// and this mapping disagree; it falls back to Go's own default of 1 rather
-/// than failing a publication that the validator already accepted.
-fn tso_rpc_concurrency(value: &str) -> isize {
-    if value.eq_ignore_ascii_case("PARALLEL") {
-        2
-    } else if value.eq_ignore_ascii_case("PARALLEL-FAST") {
-        4
-    } else {
-        1
-    }
-}
-
 /// Go `initDomainSysVars`'s `variable.SetPDClientDynamicOption` and
 /// `variable.SetLowResolutionTSOUpdateInterval`: the PD client options'
 /// `SetGlobal` reach this node's PD client through them (Go
@@ -240,17 +222,13 @@ fn install_pd_client_dynamic_option(policy: Arc<RwLock<Option<Arc<dyn PdRegionPo
                 tidb_vardef::ENABLE_PD_FOLLOWER_HANDLE_REGION.store(on, SeqCst);
             }
             TIDB_TSO_CLIENT_RPC_MODE => {
-                let concurrency = match value {
-                    "DEFAULT" => 1,
-                    "PARALLEL" => 2,
-                    "PARALLEL-FAST" => 4,
-                    _ => {
-                        return Err(tidb_terror::MysqlError::from_terror(
-                            &tidb_variable::variable_errors::ERR_WRONG_VALUE_FOR_VAR
-                                .gen_with_stack_by_args(&[name.into(), value.into()]),
-                        ))
-                    }
-                };
+                let concurrency = tidb_vardef::tidb_vars::tso_client_rpc_mode_to_concurrency(value);
+                if concurrency == 0 {
+                    return Err(tidb_terror::MysqlError::from_terror(
+                        &tidb_variable::variable_errors::ERR_WRONG_VALUE_FOR_VAR
+                            .gen_with_stack_by_args(&[name.into(), value.into()]),
+                    ));
+                }
                 pd.set_tso_rpc_concurrency(concurrency);
             }
             TIDB_ENABLE_BATCH_QUERY_REGION => {
@@ -690,9 +668,14 @@ impl GlobalSysvars {
             policy.set_low_resolution_tso_update_interval(low_resolution_tso_update_interval(
                 &value(tidb_vardef::tidb_vars::TIDB_LOW_RESOLUTION_TSO_UPDATE_INTERVAL),
             ));
-            policy.set_tso_rpc_concurrency(tso_rpc_concurrency(&value(
+            // Go 28be764dba4: an unsupported mode keeps the PD client's own
+            // default.
+            let concurrency = tidb_vardef::tidb_vars::tso_client_rpc_mode_to_concurrency(&value(
                 tidb_vardef::tidb_vars::TIDB_TSO_CLIENT_RPC_MODE,
-            )));
+            ));
+            if concurrency != 0 {
+                policy.set_tso_rpc_concurrency(concurrency);
+            }
             policy.set_enable_router_client(enabled(
                 tidb_vardef::tidb_vars::TIDB_ENABLE_BATCH_QUERY_REGION,
             ));

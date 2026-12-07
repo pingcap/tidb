@@ -1793,6 +1793,18 @@ pub const TSO_CLIENT_RPC_MODE_PARALLEL: &str = "PARALLEL";
 /// by 3/4, at the expense of about 4 times the amount of TSO RPC calls.
 /// Go `TSOClientRPCModeParallelFast`.
 pub const TSO_CLIENT_RPC_MODE_PARALLEL_FAST: &str = "PARALLEL-FAST";
+
+/// Go `TSOClientRPCModeToConcurrency` (28be764dba4): the PD client
+/// concurrency for a TSO RPC mode, zero for an unsupported mode.
+#[must_use]
+pub fn tso_client_rpc_mode_to_concurrency(mode: &str) -> isize {
+    match mode {
+        TSO_CLIENT_RPC_MODE_DEFAULT => 1,
+        TSO_CLIENT_RPC_MODE_PARALLEL => 2,
+        TSO_CLIENT_RPC_MODE_PARALLEL_FAST => 4,
+        _ => 0,
+    }
+}
 /// StrategyStandard is a choice of variable TiDBPipelinedDmlResourcePolicy,
 /// the best performance policy
 /// Go `StrategyStandard`.
@@ -1887,5 +1899,19 @@ mod tests {
         for (actual, expected) in names {
             assert_eq!(actual, expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod tso_client_rpc_mode_tests {
+    /// Go `TSOClientRPCModeToConcurrency` (28be764dba4).
+    #[test]
+    fn tso_client_rpc_mode_to_concurrency_like_go() {
+        use super::*;
+        assert_eq!(tso_client_rpc_mode_to_concurrency(TSO_CLIENT_RPC_MODE_DEFAULT), 1);
+        assert_eq!(tso_client_rpc_mode_to_concurrency(TSO_CLIENT_RPC_MODE_PARALLEL), 2);
+        assert_eq!(tso_client_rpc_mode_to_concurrency(TSO_CLIENT_RPC_MODE_PARALLEL_FAST), 4);
+        assert_eq!(tso_client_rpc_mode_to_concurrency("parallel"), 0);
+        assert_eq!(tso_client_rpc_mode_to_concurrency(""), 0);
     }
 }
