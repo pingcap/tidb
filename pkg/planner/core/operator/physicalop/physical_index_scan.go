@@ -136,6 +136,12 @@ type FullTextScanInfo struct {
 	PostingRows float64
 	// PostingScans is the number of posting scans the search opens.
 	PostingScans float64
+	// ResidualMatch is the MATCH ... AGAINST predicate the scan answers when
+	// the scan can yield rows the predicate does not accept; it is nil when
+	// the scan yields exactly the predicate's rows. The predicate is then a
+	// filter above the IndexMerge as well, and the scan's row count already
+	// carries its selectivity.
+	ResidualMatch expression.Expression
 }
 
 // FullRange represent used all partitions.
@@ -773,6 +779,9 @@ func ConvertToFullTextIndexScan(ds *logicalop.DataSource, prop *property.Physica
 	// every execution; a plan built for a parameter's value is kept out of
 	// the plan cache when the path is built.
 	is.FullText = &FullTextScanInfo{Search: path.FullText.Search, PostingRows: path.FullText.PostingRows, PostingScans: path.FullText.PostingScans}
+	if path.FullText.Residual {
+		is.FullText.ResidualMatch = path.FullText.Match
+	}
 	return is
 }
 

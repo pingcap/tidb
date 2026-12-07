@@ -322,14 +322,17 @@ func fullTextMatchOnColumn(ds *logicalop.DataSource, cond expression.Expression,
 func buildFullTextIndexPath(ds *logicalop.DataSource, idx *model.IndexInfo, match *expression.ScalarFunction, search string, query *fulltext.Query) (*util.AccessPath, error) {
 	partial := &util.AccessPath{
 		Index:     idx,
-		FullText:  &util.FullTextAccessInfo{Match: match, Search: search},
+		FullText:  &util.FullTextAccessInfo{Match: match, Residual: !query.PostingsExact(), Search: search},
 		StoreType: kv.TiKV,
 	}
 	partial.IdxCols, partial.IdxColLens, partial.FullIdxCols, partial.FullIdxColLens =
 		util.IndexInfo2Cols(ds.Columns, ds.Schema().Columns, idx)
+	// The index answers the MATCH, which then need not be evaluated on the
+	// rows, unless the postings of the search are a superset of its rows: the
+	// MATCH stays a filter on the rows read and drops the others.
 	tableFilters := make([]expression.Expression, 0, len(ds.AllConds))
 	for _, cond := range ds.AllConds {
-		if cond != expression.Expression(match) {
+		if partial.FullText.Residual || cond != expression.Expression(match) {
 			tableFilters = append(tableFilters, cond)
 		}
 	}

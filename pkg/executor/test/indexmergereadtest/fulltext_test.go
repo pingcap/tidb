@@ -59,6 +59,23 @@ func atoi(t *testing.T, v any) int {
 // mustUseFullTextIndex asserts that the plan reads the FULLTEXT index under an
 // IndexMerge and that the MATCH is consumed by it rather than re-evaluated.
 func mustUseFullTextIndex(t *testing.T, tk *testkit.TestKit, sql, index, search string) {
+	require.NotRegexp(t, `Selection.*match_against`, fullTextIndexPlan(t, tk, sql, index, search))
+}
+
+// mustRecheckFullTextIndex asserts that the plan reads the FULLTEXT index
+// under an IndexMerge and evaluates the MATCH on the rows read, as it must
+// when the index can name rows the MATCH does not accept.
+func mustRecheckFullTextIndex(t *testing.T, tk *testkit.TestKit, sql, index, search string) {
+	plan := fullTextIndexPlan(t, tk, sql, index, search)
+	require.Regexp(t, `Selection [0-9.]+ root  ?match_against`, plan)
+	// A limit counts the rows the MATCH accepts, so it is not the posting
+	// scan that stops at it.
+	require.NotContains(t, plan, "limit embedded", plan)
+}
+
+// fullTextIndexPlan returns the plan of sql after asserting that it reads the
+// FULLTEXT index under an IndexMerge.
+func fullTextIndexPlan(t *testing.T, tk *testkit.TestKit, sql, index, search string) string {
 	plan := tk.MustQuery("explain format = 'brief' " + sql).Rows()
 	var text strings.Builder
 	for _, row := range plan {
@@ -70,12 +87,11 @@ func mustUseFullTextIndex(t *testing.T, tk *testkit.TestKit, sql, index, search 
 	}
 	require.Contains(t, text.String(), "IndexMerge", text.String())
 	require.Contains(t, text.String(), "FullTextIndexScan(Build)", text.String())
-	require.Contains(t, text.String(), "FullTextIndexScan(Build)", text.String())
 	require.Regexp(t, `FullTextIndexScan\(Build\) [0-9.]+ root table:`, text.String())
 	require.Regexp(t, `TableRowIDScan(\(Probe\))? [0-9.]+ cop\[tikv\] table:`, text.String())
 	require.Contains(t, text.String(), "index:"+index, text.String())
 	require.Contains(t, text.String(), "fulltext:"+strconv.Quote(search), text.String())
-	require.NotRegexp(t, `Selection.*match_against`, text.String())
+	return text.String()
 }
 
 func mustScan(t *testing.T, tk *testkit.TestKit, sql string) {
@@ -293,7 +309,13 @@ func TestFullTextIndexMatchAgainstCollation(t *testing.T) {
 				`"mysql cafe"`, "+mysql -café", "+text -full",
 			} {
 				sql := fmt.Sprintf("select id from t use index (idx) where match(body) against('%s' in boolean mode) order by id", search)
-				mustUseFullTextIndex(t, tk, sql, "idx(body)", search)
+				if c.collation == "utf8mb4_0900_ai_ci" && strings.Contains(search, "*") {
+					// The collation's expansions leave a prefix's postings
+					// a superset of its rows.
+					mustRecheckFullTextIndex(t, tk, sql, "idx(body)", search)
+				} else {
+					mustUseFullTextIndex(t, tk, sql, "idx(body)", search)
+				}
 				tk.MustQuery(sql).Check(tk.MustQuery(fmt.Sprintf("select id from t ignore index (idx) where match(body) against('%s' in boolean mode) order by id", search)).Rows())
 			}
 			tk.MustQuery("select id from t use index (idx) where match(body) against('+mysql' in boolean mode) order by id").Check(testkit.Rows(c.mysql...))
@@ -769,4 +791,104 @@ func TestFullTextIndexMatchAgainstPointPlanCache(t *testing.T) {
 	tk.MustQuery("execute scan using @search").Check(testkit.Rows("1", "3"))
 	tk.MustQuery("execute scan using @search").Check(testkit.Rows("1", "3"))
 	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+}
+
+// TestFullTextIndexMatchAgainstInexactPostings covers the searches whose
+// postings are a superset of their rows, which the MATCH kept above the index
+// read narrows to the rows a scan returns: a prefix under a collation that
+// weighs one character as several ('ß' as "ss", the ligature 'ﬁ' as "fi"),
+// and a phrase holding a stopword, which the index knows only by the gap it
+// leaves. An excluded one is not subtracted by the index at all.
+func TestFullTextIndexMatchAgainstInexactPostings(t *testing.T) {
+	if !kerneltype.IsClassic() {
+		t.Skip("FULLTEXT indexes are held by the columnar engine on the next-gen kernel")
+	}
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	check := func(search string, rechecked bool, rows ...string) {
+		sql := fmt.Sprintf("select id from t use index (idx) where match(body) against('%s' in boolean mode) order by id", search)
+		if rechecked {
+			mustRecheckFullTextIndex(t, tk, sql, "idx(body)", search)
+		} else {
+			mustUseFullTextIndex(t, tk, sql, "idx(body)", search)
+		}
+		tk.MustQuery(sql).Check(testkit.Rows(rows...))
+		tk.MustQuery(fmt.Sprintf("select id from t ignore index (idx) where match(body) against('%s' in boolean mode) order by id", search)).Check(testkit.Rows(rows...))
+	}
+
+	for _, collation := range []string{"utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin"} {
+		t.Run(collation, func(t *testing.T) {
+			// Only the first two collations weigh 'ß' as "ss".
+			expands := collation == "utf8mb4_0900_ai_ci" || collation == "utf8mb4_unicode_ci"
+			tk.MustExec("drop table if exists t")
+			tk.MustExec(fmt.Sprintf("create table t (id int primary key, body text collate %s, fulltext index idx (body))", collation))
+			tk.MustExec("insert into t values (1, 'foo ßar'), (2, 'foo ssar'), (3, 'foo ﬁxed'), (4, 'foo bar'), (5, 'bar hat')")
+			check("+foo +ss*", expands, "2")
+			check("ss*", expands, "2")
+			check("ss* hat", expands, "2", "5")
+			check("+foo -ss*", expands, "1", "3", "4")
+			check("foo -ss*", expands, "1", "3", "4")
+			check("+foo +fi*", expands)
+			check("+foo -fi*", expands, "1", "2", "3", "4")
+			// An exact term is one sort key, whatever the collation, and
+			// the collations that weigh 'ß' as "ss" call the two words equal.
+			if expands {
+				check("+foo +ssar", false, "1", "2")
+			} else {
+				check("+foo +ssar", false, "2")
+			}
+
+			// A limit is applied to the rows the MATCH accepts.
+			limited := "select id from t use index (idx) where match(body) against('+foo +ss*' in boolean mode) limit 1"
+			if expands {
+				mustRecheckFullTextIndex(t, tk, limited, "idx(body)", "+foo +ss*")
+			} else {
+				mustUseFullTextIndex(t, tk, limited, "idx(body)", "+foo +ss*")
+			}
+			tk.MustQuery(limited).Check(testkit.Rows("2"))
+
+			// The rows a transaction wrote and the rows it did not are
+			// matched alike.
+			tk.MustExec("begin")
+			tk.MustExec("insert into t values (6, 'foo ßar'), (7, 'foo ssar')")
+			check("+foo +ss*", expands, "2", "7")
+			tk.MustExec("rollback")
+			tk.MustExec("admin check table t")
+		})
+	}
+
+	t.Run("phrase with a stopword", func(t *testing.T) {
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, body text, fulltext index idx (body))")
+		tk.MustExec("insert into t values (1, 'cat in hat'), (2, 'cat hat'), (3, 'cat on hat'), (4, 'cat'), (5, 'cat foo hat')")
+		check(`+"cat in hat"`, true, "1")
+		check(`"cat in hat"`, true, "1")
+		check(`+cat -"cat in hat"`, true, "2", "3", "4", "5")
+		// A phrase of indexed words is exact.
+		check(`+"cat hat"`, false, "2")
+		check(`+cat -"cat hat"`, false, "1", "3", "4", "5")
+		limited := `select id from t use index (idx) where match(body) against('"cat in hat"' in boolean mode) limit 1`
+		mustRecheckFullTextIndex(t, tk, limited, "idx(body)", `"cat in hat"`)
+		tk.MustQuery(limited).Check(testkit.Rows("1"))
+	})
+
+	t.Run("estimate", func(t *testing.T) {
+		// The MATCH's selectivity is in the rows of the index read, and is
+		// not applied a second time by the Selection that re-evaluates it.
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, body text collate utf8mb4_0900_ai_ci, fulltext index idx (body))")
+		rows := tk.MustQuery("explain format = 'brief' select id from t use index (idx) where match(body) against('+foo +ss*' in boolean mode)").Rows()
+		var selection, indexMerge string
+		for _, row := range rows {
+			switch id := fmt.Sprint(row[0]); {
+			case strings.Contains(id, "Selection"):
+				selection = fmt.Sprint(row[1])
+			case strings.Contains(id, "IndexMerge"):
+				indexMerge = fmt.Sprint(row[1])
+			}
+		}
+		require.NotEmpty(t, selection)
+		require.Equal(t, indexMerge, selection)
+	})
 }

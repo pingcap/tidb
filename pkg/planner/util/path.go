@@ -43,12 +43,16 @@ const (
 
 // FullTextAccessInfo describes how a FULLTEXT index built in TiKV answers a
 // MATCH ... AGAINST predicate: the boolean search string compiled with the
-// index's analyzer selects exactly the rows the predicate accepts, so the
-// predicate is consumed by the path rather than re-evaluated on the rows
-// returned.
+// index's analyzer selects the rows the predicate accepts. When it selects
+// exactly those rows the predicate is consumed by the path rather than
+// re-evaluated on the rows returned.
 type FullTextAccessInfo struct {
 	// Match is the MATCH ... AGAINST predicate the path serves.
 	Match *expression.ScalarFunction
+	// Residual is set when the search can select rows the predicate does not
+	// accept (see fulltext.Query.PostingsExact). Match is then also a table
+	// filter of the path, evaluated on every row read.
+	Residual bool
 	// Search is the constant boolean-mode search string.
 	Search string
 	// PostingRows estimates the posting entries the search reads, which
@@ -68,7 +72,7 @@ func (info *FullTextAccessInfo) Clone() *FullTextAccessInfo {
 	if info == nil {
 		return nil
 	}
-	return &FullTextAccessInfo{Match: info.Match.Clone().(*expression.ScalarFunction), Search: info.Search, PostingRows: info.PostingRows, PostingScans: info.PostingScans}
+	return &FullTextAccessInfo{Match: info.Match.Clone().(*expression.ScalarFunction), Residual: info.Residual, Search: info.Search, PostingRows: info.PostingRows, PostingScans: info.PostingScans}
 }
 
 // AccessPath indicates the way we access a table: by using single index, or by using multiple indexes,
