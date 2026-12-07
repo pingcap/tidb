@@ -106,7 +106,8 @@ fn source_memory_usage_composes_every_optional_payload() {
     assert_eq!(usage.histogram_mem_usage, histogram_memory);
     assert_eq!(usage.cmsketch_mem_usage, 32);
     assert_eq!(usage.topn_mem_usage, 65);
-    assert_eq!(usage.fmsketch_mem_usage, 16);
+    // Go c765e5bb969: 80 bytes for an empty sketch.
+    assert_eq!(usage.fmsketch_mem_usage, 80);
     assert_eq!(
         usage.total_mem_usage,
         histogram_memory

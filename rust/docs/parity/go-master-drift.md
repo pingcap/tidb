@@ -49,29 +49,26 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - Go `ddl/mockDMLExecution` in `addIndexTxnWorker` / `cleanUpIndexWorker` `BackfillData` has no Rust injection site, so Go tests driving DML mid-backfill (`TestGlobalUniqueIndexDeleteGuardAfterValidatedExchange`) cannot be ported.
 - Go `db_partition_test.go`'s global-index-during-DDL tests `TestGlobalIndexLookUpInDropPartition`, `TestGlobalIndexUpdateInTruncatePartition` and the rest are unported; `checkGlobalIndexCleanUpDone` (a raw index KV scan) has no test-side counterpart.
 - ab7d93b603b / b8214940378: the coprocessor iterator has no resource-control paging pre-charge EMA (`store/copr/ema.go`, the `PredictedReadBytes` request hint), so b8214940378's zero start has nothing to change.
+- 2ddad9e3a5c: a NextGen user keyspace's bootstrap does not read the SYSTEM keyspace's bootstrap version (`kv.IsUserKS` in `bootstrapSessionImpl`, `waitSystemBootVersion`'s backoff, the not-bootstrapped and newer-than-SYSTEM fatals): the node has no `kvstore.GetSystemStorage`. `mustGetStoreBootstrapVersion`'s retryable transaction is ported.
+- 880120aa23f: global sort's `Engine.handleConcurrencyChange` (resizing the ingest-data batch when the task's concurrency changes, waiting on `activeIngestDataFlags`) and `MemoryIngestData`'s ref-counted `membuf` release are unported; Rust's in-memory ingest data is an `Arc`'d pair vector freed on drop, so a running import keeps its batch size.
+- 22958d6535e remainder (IMPORT INTO ... FROM SELECT accepts `disk_quota`): `TableImporter.CheckDiskQuota` / `StartDiskQuotaCheck`, the loop that flushes and `UnsafeImportAndReset`s the largest engines once the local sort directory passes the quota, is unported for every IMPORT INTO source, so `disk_quota` only sizes `adjustDiskQuota`.
+- 34195a95cf0: `storeapi.WriterOption.DirectIO` and local storage's `localDirectWriter` (aligned buffer, padded final block truncated back, buffered fallback when the direct open fails) are unported; their only caller is dumpling's writer, which Rust does not have.
 - Deliberate divergence: GRANT ... REQUIRE TOKEN_ISSUER alone stores `{}` where Go stores `''` (Go then fails SHOW CREATE USER and panics in SHOW GRANTS); both load as REQUIRE NONE.
 
 ## Candidates (unverified)
 
 - c50aae2b1b2 2026-07-13 5/5 pkg/objstore: suppress expected S3 region redirect warning (#69551)
-- 7f48017da68 2026-07-24 2/2 objstore: abort GCS multipart upload on error path (#69988)
-- 2ddad9e3a5c 2026-07-28 3/3 session: retry waiting for SYSTEM keyspace bootstrap (#70085)
 - 93f713cf551 2026-07-29 3/3 statistics: split OutOfRangeRowCount into count-independent shape and scaling (#70178)
 - 807e18edaff 2026-08-04 2/2 importinto: log chunk count and size (#70271)
 - 70323e9d84c 2026-08-06 2/2 resource group: starter mode support degrade to default RU group (#68105)
-- 3f3660863c5 2026-08-13 3/3 ingestor: wait for region job workers to exit on cancellation (#70180)
 - bbd051d8a6b 2026-08-26 1/1 parser: add direct in-place AST visitor traversal (#70624)
 - f5cf8f63376 2026-09-08 6/6 executor: track window memory usage (#70630)
 - 198387411d2 2026-09-09 14/14 importsdk, mydump: support Aurora snapshot automatic mapping (#70585)
-- 880120aa23f 2026-09-11 2/2 ingestor: wait for global-sort buffers before resizing (#70944)
-- 22958d6535e 2026-09-14 4/4 importer: add disk quota support for IMPORT INTO SELECT FROM (#71048)
 - 773fbc3b160 2026-09-20 1/1 lightning: support OSS sources and preserve OSS URIs (#71316)
 - 64e8c4c05ec 2026-09-22 1/1 ddl: preserve replica counts for superseded storage class transitions (#71366)
 - 13103a00793 2026-09-23 3/3 lightning: check downstream table after create failure (#71497)
 - bfcc826f420 2026-09-23 1/1 executor: make PLAN REPLAYER LOAD work with read-timestamp overrides in the dump (#71125)
 - e953a09d9d5 2026-09-30 2/2 planner: cache numeric COALESCE updates with matching column types (#71710)
-- 518bfd82dcf 2026-10-08 2/2 statistics: refactor FM sketch merging in ANALYZE (#71784)
-- c765e5bb969 2026-10-12 3/3 statistics: estimate NDV from FM sketches of sampled rows (#71806)
 - 523e0f0d2eb 2026-10-19 5/5 BR&PiTR: support restore to a different schema or table. (#70590)
 - d886456a5e4 2026-10-19 2/2 SQL: Diagnostic mode SQL whitelist (#72101)
 - 1b411ad3e11 2026-10-20 1/1 Startup, Diagnostic: enable diagnostic startup and integration coverage (diagnostic-split-
@@ -83,7 +80,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 5cf03a50bc2 2026-11-10 2/2 session: allow `recommend index return result for` statement in diagnostic mode tidb (#727
 - 8ee91eaa0f6 2026-11-18 8/8 session: preserve Classic bootstrap in Starter NextGen keyspaces (#72654)
 - 455bee4611b 2026-11-24 2/2 ddl: support partial indexes with fast reorg on unistore (#73649)
-- e722f8f1541 2026-11-25 2/2 globalsort: stream cleanup in bounded batches (#73658)
 - fa3d56e6c65 2026-09-28 20/21 ddl: convert persisted region split policy bounds to column types (#71515)
 - 9453792437d 2026-10-26 14/15 ddl: improve readability of partition reorganization (#72213)
 - 51a1a4abfc1 2026-09-30 41/44 client: guard PD and TiKV RPCs in diagnostic mode (#71676)
@@ -99,12 +95,11 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 05b396fb663 2026-07-25 5/6 executor: expose read pool task details in diagnostics (#69971)
 - ab79433f43c 2026-07-29 5/6 importer, mydump: preload small parquet files in a single read (#68250)
 - 788ad51619d 2026-10-10 5/6 objstore: retry transient OSS credential fetch failures and make them retryable in IMPORT 
-- 34195a95cf0 2026-11-18 5/6 dumpling, objstore: prefer direct I/O for local data output (#73226)
 - cbfe9c66f17 2026-08-19 9/11 ‎pkg/objstore: Support tencentcloud COS for metering-storage-uri and CLOUD_STORAGE_URI (#7
 - 9fed09dc9d5 2026-07-17 49/60 session: support starter bootstrap file (#69525)
 - aabfb399a8c 2026-09-24 12/15 ddl, expression, executor, meta: evaluate materialized schedules in UTC (#71616)
 - 3c54db9b782 2026-10-09 4/5 coprocessor: skip empty tidb nodes (#71404)
-- f40ad1d845c 2026-10-17 12/15 statistics: add sampling-based NDV analysis (#71520)
+- f40ad1d845c 2026-10-17 12/15 statistics: add sampling-based NDV analysis (#71520) (the sysvar, `ndv_rate` column and sampled sketches are ported; left: the planner's NDVRATE option and saved `ndv_rate`, the builder's `chooseNDVRate`, `warnUnusedNDVRate`)
 - f0a0a80a340 2026-10-30 22/28 server: RegionCache status/refresh HTTP APIs after TiKV leader eviction (#71179)
 - 2f29996dd99 2026-11-09 7/9 ddl: clarify partition effects and replacement index cleanup (#72588)
 - f8848b3cf13 2026-08-03 87/112 inference: add runtime and EMBED_TEXT support (#70139)
@@ -116,7 +111,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - bc048138870 2026-08-28 5/7 distsql, executor, planner: collect ANALYZE execution details (#70659)
 - e63714fd000 2026-09-07 5/7 dxf, server: add DXF nodes HTTP API (#70704)
 - a17d9ca1220 2026-08-07 49/69 statistics: replace separate TopN merge with combined TopN+histogram merge for global stat
-- 6e7213df1bb 2026-10-14 12/17 statistics: save sampled FM sketches and merge them across partitions (#71882)
 - 0b84b155df1 2026-07-24 2/3 objstore: add concurrent Azure block upload (#69887)
 - 4fc95de7828 2026-07-24 12/18 dumpformat: extract CSV framing from dumpling (#69187)
 - 168ddea3785 2026-10-20 2/3 executor: make DISTRIBUTE TABLE keyspace-aware (#71970)
@@ -141,6 +135,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 
 ## Held
 
-Ported or not applicable, though the audit still flags them (keep them out of the candidates on a rerun): 0386d784bc8 07b758bf938 143374f759f 1d19049f6e3 22fd1ac756e 3bd6b6d4d63 4c0e2c06244 56ee5bb2684 592082dee72 655769534b4 70970592ab0 7981253e7c3 87d45a1d703 8cde78af3c5 8d5a3a1908f a40e9d6e76f adee1920e10 ed2376acc6e 92fc143fe36 8bab3c26d76 ab4e1dcf964 59f6e85cd01 5ccce269d2b 57b5f226809 130cbb64478 66be7a615be 8c9b48508c8 b0f09ba1ea4 d3928d5c659 d880d7fabe5 032f17c27bc 1de639d2b41 c96e91d48a8 ae5be6915c7 095cb8b517b. fa2f007e452 128073829d4 5b1bb528c61 f964de317be 714f6ac2deb 75aa4a15261 727915525b9 6cc48a0c639
+Ported or not applicable, though the audit still flags them (keep them out of the candidates on a rerun): 3f3660863c5 0386d784bc8 07b758bf938 143374f759f 1d19049f6e3 22fd1ac756e 3bd6b6d4d63 4c0e2c06244 56ee5bb2684 592082dee72 655769534b4 70970592ab0 7981253e7c3 87d45a1d703 8cde78af3c5 8d5a3a1908f a40e9d6e76f adee1920e10 ed2376acc6e 92fc143fe36 8bab3c26d76 ab4e1dcf964 59f6e85cd01 5ccce269d2b 57b5f226809 130cbb64478 66be7a615be 8c9b48508c8 b0f09ba1ea4 d3928d5c659 d880d7fabe5 032f17c27bc 1de639d2b41 c96e91d48a8 ae5be6915c7 095cb8b517b. fa2f007e452 128073829d4 5b1bb528c61 f964de317be 714f6ac2deb 75aa4a15261 727915525b9 6cc48a0c639
 
 Not this port's: `index_merge`'s SHOW CREATE VIEW, where Go master restores `USE_INDEX_MERGE(`t1` )`. The hparser branch's own Go (`pkg/parser/ast/misc.go`, `TableOptimizerHint.Restore`) writes the table-to-index space only before an index list, and the Rust parser follows that Go (see `STALE_RECORDINGS`).

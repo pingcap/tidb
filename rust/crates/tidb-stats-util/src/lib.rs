@@ -76,7 +76,8 @@ impl JsonTable {
 }
 
 /// Go `statsutil.JSONColumn`, used for both columns and indexes.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(try_from = "JsonColumnWire")]
 pub struct JsonColumn {
     /// Protobuf histogram represented through Go's JSON encoder.
     #[serde(default)]
@@ -102,6 +103,142 @@ pub struct JsonColumn {
     /// Column correlation.
     #[serde(default, serialize_with = "serialize_go_float")]
     pub correlation: f64,
+    /// Go `SampledFMSketch` (6e7213df1bb): the binary sampled sketch
+    /// envelope, written as a base64 string under `fm_sketch` so older
+    /// readers reject it instead of treating it as an ordinary sketch.
+    #[serde(skip)]
+    pub sampled_fm_sketch: Option<Vec<u8>>,
+}
+
+/// Go `(*JSONColumn).UnmarshalJSON`'s view: `fm_sketch` is an object (or
+/// null) for a legacy sketch, a base64 string for a sampled one.
+#[derive(Deserialize)]
+struct JsonColumnWire {
+    #[serde(default)]
+    histogram: Option<JsonHistogram>,
+    #[serde(default)]
+    cm_sketch: Option<JsonCmSketch>,
+    #[serde(default)]
+    fm_sketch: Option<JsonFmSketchWire>,
+    #[serde(default)]
+    stats_ver: Option<i64>,
+    #[serde(default)]
+    null_count: i64,
+    #[serde(default)]
+    tot_col_size: i64,
+    #[serde(default)]
+    last_update_version: u64,
+    #[serde(default)]
+    correlation: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JsonFmSketchWire {
+    Sampled(String),
+    Plain(JsonFmSketch),
+}
+
+impl TryFrom<JsonColumnWire> for JsonColumn {
+    type Error = String;
+
+    fn try_from(wire: JsonColumnWire) -> Result<Self, Self::Error> {
+        let (fm_sketch, sampled_fm_sketch) = match wire.fm_sketch {
+            None => (None, None),
+            Some(JsonFmSketchWire::Plain(sketch)) => (Some(sketch), None),
+            Some(JsonFmSketchWire::Sampled(text)) => (None, Some(base64_decode(&text)?)),
+        };
+        Ok(Self {
+            histogram: wire.histogram,
+            cm_sketch: wire.cm_sketch,
+            fm_sketch,
+            stats_ver: wire.stats_ver,
+            null_count: wire.null_count,
+            tot_col_size: wire.tot_col_size,
+            last_update_version: wire.last_update_version,
+            correlation: wire.correlation,
+            sampled_fm_sketch,
+        })
+    }
+}
+
+/// Go `(*JSONColumn).MarshalJSON`: the legacy object unless a sampled
+/// sketch is present, whose base64 `fm_sketch` then comes last (Go's outer
+/// field after the embedded struct's).
+impl Serialize for JsonColumn {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        struct GoFloat(f64);
+        impl Serialize for GoFloat {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serialize_go_float(&self.0, serializer)
+            }
+        }
+        let mut state = serializer.serialize_struct("JSONColumn", 8)?;
+        state.serialize_field("histogram", &self.histogram)?;
+        state.serialize_field("cm_sketch", &self.cm_sketch)?;
+        if self.sampled_fm_sketch.is_none() {
+            state.serialize_field("fm_sketch", &self.fm_sketch)?;
+        }
+        state.serialize_field("stats_ver", &self.stats_ver)?;
+        state.serialize_field("null_count", &self.null_count)?;
+        state.serialize_field("tot_col_size", &self.tot_col_size)?;
+        state.serialize_field("last_update_version", &self.last_update_version)?;
+        state.serialize_field("correlation", &GoFloat(self.correlation))?;
+        if let Some(sampled) = &self.sampled_fm_sketch {
+            state.serialize_field("fm_sketch", &base64_encode(sampled))?;
+        }
+        state.end()
+    }
+}
+
+const BASE64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Go `encoding/json`'s `[]byte` form: standard padded base64.
+fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(BASE64_ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Go `encoding/json`'s `[]byte` decoding (standard padded base64).
+fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    let bytes = text.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return Err(format!("illegal base64 data at input byte {}", bytes.len()));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let mut n = 0_u32;
+        let mut padding = 0;
+        for (offset, &c) in chunk.iter().enumerate() {
+            let value = match c {
+                b'=' if index * 4 + offset >= bytes.len() - 2 => {
+                    padding += 1;
+                    0
+                }
+                _ if padding > 0 => return Err(format!("illegal base64 data at input byte {}", index * 4 + offset)),
+                _ => BASE64_ALPHABET
+                    .iter()
+                    .position(|&a| a == c)
+                    .ok_or_else(|| format!("illegal base64 data at input byte {}", index * 4 + offset))?
+                    as u32,
+            };
+            n = (n << 6) | value;
+        }
+        out.extend_from_slice(&n.to_be_bytes()[1..4 - padding]);
+    }
+    Ok(out)
 }
 
 impl JsonColumn {
@@ -113,7 +250,8 @@ impl JsonColumn {
             .as_ref()
             .map_or(0, JsonHistogram::encoded_len)
             + self.cm_sketch.as_ref().map_or(0, JsonCmSketch::encoded_len)
-            + self.fm_sketch.as_ref().map_or(0, JsonFmSketch::encoded_len);
+            + self.fm_sketch.as_ref().map_or(0, JsonFmSketch::encoded_len)
+            + self.sampled_fm_sketch.as_ref().map_or(0, Vec::len);
         i64::try_from(size).unwrap_or(i64::MAX)
     }
 }

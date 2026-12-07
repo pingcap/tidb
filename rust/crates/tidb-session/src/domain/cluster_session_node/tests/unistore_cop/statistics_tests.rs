@@ -3272,3 +3272,51 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
         [["1", "0"]]
     );
 }
+
+/// Go `TestGlobalStatsSampledNDV` (6e7213df1bb): the global merge scales each
+/// sampled partition's singletons by its own GEE ratio, counts full-input
+/// values once, and bounds the estimate by the non-NULL rows the merged TopN
+/// and histogram hold. Values pinned with `./gorun-master` (9, 6, 11).
+#[test]
+fn global_stats_merge_sampled_partition_ndv() {
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut tk = stack.factory.open_session(session_context(7301)).expect("session opens");
+    rows(&mut tk, "use test");
+    rows(&mut tk, "set tidb_partition_prune_mode='dynamic'");
+    rows(
+        &mut tk,
+        "create table ndv (a int, b int, primary key (a) nonclustered, key idx(b)) partition by range(a) \
+         (partition p0 values less than(10), partition p1 values less than(20))",
+    );
+    rows(&mut tk, "insert into ndv values (1,1),(2,2),(11,1),(12,2),(13,3),(14,4),(15,5),(16,6),(17,7),(18,8),(19,9)");
+    rows(&mut tk, "analyze table ndv");
+    let global_ndv = |tk: &mut Session| {
+        displayed(rows(
+            tk,
+            "select distinct_count from mysql.stats_histograms where table_id=(select tidb_table_id from \
+             information_schema.tables where table_name='ndv') and is_index=0 and hist_id=2",
+        ))
+    };
+    assert_eq!(global_ndv(&mut tk), [["9"]]);
+    rows(&mut tk, "set @p1 = (select tidb_partition_id from information_schema.partitions where table_name='ndv' and partition_name='p1')");
+    // p1 sampled 2 of its 10 rows, 1 of them NULL, with the given singleton hashes.
+    let set_p1_sketch = |tk: &mut Session, hashes: &[u64]| {
+        let sketch =
+            tidb_stats::FmSketch::new_sampled(0, hashes, &[], tidb_stats::NdvCounts { rows: 10, samples: 2, nulls: 1 });
+        let data = tidb_stats::encode_fm_sketch(Some(&sketch)).unwrap();
+        let hex: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
+        rows(tk, "update mysql.stats_meta set count=10 where table_id=@p1");
+        rows(tk, &format!("update mysql.stats_fm_sketch set value=x'{hex}' where table_id=@p1 and is_index=0 and hist_id=2"));
+    };
+    // Full-input p0 counts 1 and 2 once; p1's singletons 1 and 2 count
+    // sqrt(10/2) each: 2 + 2*sqrt(5) rounds to 6.
+    set_p1_sketch(&mut tk, &[1, 2]);
+    rows(&mut tk, "analyze table ndv partition p0");
+    assert_eq!(global_ndv(&mut tk), [["6"]]);
+    // 2 + 8*sqrt(5) is 20, cut to the 11 non-NULL rows of the merged TopN
+    // and histogram.
+    set_p1_sketch(&mut tk, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    rows(&mut tk, "analyze table ndv partition p0");
+    assert_eq!(global_ndv(&mut tk), [["11"]]);
+}

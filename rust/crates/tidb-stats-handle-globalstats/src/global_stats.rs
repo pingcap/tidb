@@ -29,7 +29,7 @@ use tidb_model::TableInfo;
 use tidb_sqlexec::SqlExecError;
 use tidb_sqlkiller::SqlKiller;
 use tidb_stats::histogram::Histogram;
-use tidb_stats::{fm_sketch_ndv, merge_fm_sketch, CmsSketch, FmSketch, StatsLoadedStatus, TopN};
+use tidb_stats::{CmsSketch, FmSketch, PartitionNdvMerger, StatsLoadedStatus, TopN};
 use tidb_stats_handle_storage::cluster_stats_load::ClusterStatsItem;
 use tidb_stats_handle_storage::read;
 use tidb_stats_handle_storage::stats_read_writer::{self, StatsSessionPool};
@@ -275,6 +275,9 @@ type MergeItem<T> = (usize, T);
 struct StatsWrapper {
     all_hg: Vec<Histogram>,
     all_topn: Vec<Option<TopN>>,
+    /// Go `missedNotNull`: the non-NULL rows of the partitions whose TopN and
+    /// histogram are empty. Only their sketches count these rows.
+    missed_not_null: i64,
 }
 
 /// Go `globalStatsMerger`: an IO worker loads each partition's FM sketches,
@@ -290,6 +293,12 @@ struct GlobalStatsMerger<'a> {
     global_stats_ndv: Vec<i64>,
     partition_ids: Vec<i64>,
     skip_missing_partition_stats: bool,
+    /// Go `sketchNotNull`, keyed by `(histID, partitionID)`: each partition
+    /// sketch's `NotNullRows`, for the histIDs that have a sampled sketch.
+    sketch_not_null: HashMap<(i64, i64), i64>,
+    /// Go `sampledNDV`: for each histID, whether a partition sketch was
+    /// sampled.
+    sampled_ndv: Vec<bool>,
 }
 
 impl<'a> GlobalStatsMerger<'a> {
@@ -304,6 +313,8 @@ impl<'a> GlobalStatsMerger<'a> {
             global_stats_ndv: Vec::new(),
             partition_ids: Vec::new(),
             skip_missing_partition_stats: false,
+            sketch_not_null: HashMap::new(),
+            sampled_ndv: Vec::new(),
         }
     }
 
@@ -407,7 +418,7 @@ impl<'a> GlobalStatsMerger<'a> {
     /// Go `ioWorker`. A closed receiver is Go's `cpuWorkerExitChan`: the IO
     /// worker stops without an error of its own.
     fn io_worker(
-        &self,
+        &mut self,
         sctx: &dyn StatsSessionContext,
         is_index: bool,
         fmsketch: SyncSender<MergeItem<Option<FmSketch>>>,
@@ -435,21 +446,34 @@ impl<'a> GlobalStatsMerger<'a> {
 
     /// Go `loadFmsketch`.
     fn load_fmsketch(
-        &self,
+        &mut self,
         sctx: &dyn StatsSessionContext,
         is_index: bool,
         fmsketch: SyncSender<MergeItem<Option<FmSketch>>>,
     ) -> Result<(), GlobalStatsError> {
+        // Only the limit of a sampled NDV reads NotNullRows. not_null holds
+        // the values of one histID, so a merge of full-input sketches keeps
+        // none of them.
+        let mut not_null = HashMap::with_capacity(self.partition_ids.len());
         for i in 0..self.global_stats.num {
+            not_null.clear();
+            let mut sampled = false;
             for partition_id in &self.partition_ids {
                 if self.skipped(i, *partition_id) {
                     continue;
                 }
                 let sketch = read::fm_sketch_from_storage(sctx, *partition_id, is_index, self.hist_ids[i])
                     .map_err(GlobalStatsError::Exec)?;
+                not_null.insert(*partition_id, sketch.as_ref().map_or(0, FmSketch::not_null_rows));
+                sampled = sampled || sketch.as_ref().is_some_and(FmSketch::sampled);
                 if fmsketch.send((i, sketch)).is_err() {
                     tidb_stats_handle_logutil::stats_logger().warn("ioWorker detects CPUWorker has exited", &[]);
                     return Ok(());
+                }
+            }
+            if sampled {
+                for (partition_id, rows) in &not_null {
+                    self.sketch_not_null.insert((self.hist_ids[i], *partition_id), *rows);
                 }
             }
         }
@@ -500,6 +524,7 @@ impl<'a> GlobalStatsMerger<'a> {
         for i in 0..self.global_stats.num {
             let mut hists = Vec::with_capacity(self.partition_ids.len());
             let mut topn = Vec::with_capacity(self.partition_ids.len());
+            let mut missed_not_null = 0_i64;
             for partition_id in &self.partition_ids {
                 if self.skipped(i, *partition_id) {
                     continue;
@@ -514,6 +539,9 @@ impl<'a> GlobalStatsMerger<'a> {
                     })?;
                 let t = read::top_n_from_storage(sctx, *partition_id, is_index, self.hist_ids[i])
                     .map_err(GlobalStatsError::Exec)?;
+                if top_n_hist_not_null(Some(&hist), t.as_ref()) == 0 {
+                    missed_not_null += self.sketch_not_null.get(&(self.hist_ids[i], *partition_id)).copied().unwrap_or(0);
+                }
                 hists.push(hist);
                 topn.push(t);
             }
@@ -523,7 +551,7 @@ impl<'a> GlobalStatsMerger<'a> {
                 continue;
             }
             if histogram_and_topn
-                .send((i, StatsWrapper { all_hg: hists, all_topn: topn }))
+                .send((i, StatsWrapper { all_hg: hists, all_topn: topn, missed_not_null }))
                 .is_err()
             {
                 tidb_stats_handle_logutil::stats_logger().warn("ioWorker detects CPUWorker has exited", &[]);
@@ -545,16 +573,16 @@ impl<'a> GlobalStatsMerger<'a> {
         io_worker_exit_when_err: &AtomicBool,
     ) -> Result<(), GlobalStatsError> {
         catch_unwind(AssertUnwindSafe(|| -> Result<(), GlobalStatsError> {
-            let fms = self.deal_fm_sketch(&fmsketch);
+            let ndv_mergers = self.deal_fm_sketch(&fmsketch);
             if io_worker_exit_when_err.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            for sketch in &fms {
+            for merger in &ndv_mergers {
                 // Update the global NDV.
-                self.global_stats_ndv
-                    .push(fm_sketch_ndv(sketch.as_ref()).min(self.global_stats.count));
+                self.global_stats_ndv.push(merger.ndv().min(self.global_stats.count));
+                self.sampled_ndv.push(merger.sampled());
             }
-            drop(fms);
+            drop(ndv_mergers);
             self.deal_cm_sketch(&cmsketch)?;
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicSameTime", |value| {
                 if value.as_bool() == Some(true) {
@@ -568,17 +596,14 @@ impl<'a> GlobalStatsMerger<'a> {
     }
 
     /// Go `dealFMSketch`.
-    fn deal_fm_sketch(&self, fmsketch: &Receiver<MergeItem<Option<FmSketch>>>) -> Vec<Option<FmSketch>> {
+    fn deal_fm_sketch(&self, fmsketch: &Receiver<MergeItem<Option<FmSketch>>>) -> Vec<PartitionNdvMerger> {
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicInCPUWorker");
-        let mut fms: Vec<Option<FmSketch>> = vec![None; self.global_stats.num];
+        let mut ndv_mergers: Vec<PartitionNdvMerger> =
+            std::iter::repeat_with(PartitionNdvMerger::default).take(self.global_stats.num).collect();
         while let Ok((idx, item)) = fmsketch.recv() {
-            let Some(item) = item else { continue };
-            match &mut fms[idx] {
-                Some(destination) => merge_fm_sketch(Some(destination), Some(&item)),
-                slot @ None => *slot = Some(item),
-            }
+            ndv_mergers[idx].merge(item);
         }
-        fms
+        ndv_mergers
     }
 
     /// Go `dealCMSketch`.
@@ -630,11 +655,13 @@ impl<'a> GlobalStatsMerger<'a> {
         }
         while let Ok((idx, wrapper)) = histogram_and_topn.recv() {
             let hist_id = self.hist_ids[idx];
-            let ndv = if tidb_stats::index::unique_by_local_index(self.global_table_info, is_index, hist_id) {
+            let unique = tidb_stats::index::unique_by_local_index(self.global_table_info, is_index, hist_id);
+            let ndv = if unique {
                 unique_global_ndv(&wrapper.all_hg, self.global_stats.count)
             } else {
                 self.global_stats_ndv[idx]
             };
+            let missed_not_null = wrapper.missed_not_null;
             let field_type = if is_index {
                 FieldType::new(FieldTypeCode::Blob)
             } else {
@@ -662,8 +689,20 @@ impl<'a> GlobalStatsMerger<'a> {
                 session.killer,
             )
             .map_err(GlobalStatsError::Merge)?;
+            let mut histogram = merged.histogram;
+            if let Some(hist) = &mut histogram {
+                if !unique && self.sampled_ndv[idx] {
+                    hist.ndv = sampled_global_ndv(
+                        ndv,
+                        Some(hist),
+                        merged.topn.as_ref(),
+                        missed_not_null,
+                        self.global_stats.count,
+                    );
+                }
+            }
             self.global_stats.topn[idx] = merged.topn;
-            self.global_stats.hg[idx] = merged.histogram;
+            self.global_stats.hg[idx] = histogram;
         }
         Ok(())
     }
@@ -721,10 +760,12 @@ impl<'a> GlobalStatsMerger<'a> {
             global_stats_ndv: Vec::new(),
             partition_ids: Vec::new(),
             skip_missing_partition_stats: self.skip_missing_partition_stats,
+            sketch_not_null: HashMap::new(),
+            sampled_ndv: Vec::new(),
         };
         // The IO worker reads the skip set and counts; the CPU worker owns
         // the result it builds.
-        let io_view = GlobalStatsMerger {
+        let mut io_view = GlobalStatsMerger {
             global_table_info: self.global_table_info,
             global_stats: GlobalStats {
                 num: cpu_merger.global_stats.num,
@@ -736,6 +777,8 @@ impl<'a> GlobalStatsMerger<'a> {
             global_stats_ndv: Vec::new(),
             partition_ids: self.partition_ids.clone(),
             skip_missing_partition_stats: self.skip_missing_partition_stats,
+            sketch_not_null: HashMap::new(),
+            sampled_ndv: Vec::new(),
         };
         let (io_result, cpu_result) = std::thread::scope(|scope| {
             let flag = &io_worker_exit_when_err;
@@ -759,6 +802,24 @@ impl<'a> GlobalStatsMerger<'a> {
             (Err(io), Err(cpu)) => Err(GlobalStatsError::Other(format!("{io}\n{cpu}"))),
         }
     }
+}
+
+/// Go `sampledGlobalNDV` (6e7213df1bb): limits a sampled NDV, which GEE can
+/// scale too high, to the current row count and to the non-NULL rows that
+/// ANALYZE saw: the merged TopN and histogram's rows, plus `missed_not_null`
+/// for the partitions where both are empty.
+fn sampled_global_ndv(ndv: i64, hist: Option<&Histogram>, topn: Option<&TopN>, missed_not_null: i64, count: i64) -> i64 {
+    let not_null = top_n_hist_not_null(hist, topn) + missed_not_null;
+    ndv.min(not_null).min(count)
+}
+
+/// Go `topNHistNotNull`: the non-NULL rows that a TopN and histogram hold.
+fn top_n_hist_not_null(hist: Option<&Histogram>, topn: Option<&TopN>) -> i64 {
+    let mut not_null = topn.map_or(0, TopN::total_count) as i64;
+    if let Some(hist) = hist {
+        not_null += hist.not_null_count() as i64;
+    }
+    not_null
 }
 
 /// Go `skipPartition`: whether the partition has statistics of the kind

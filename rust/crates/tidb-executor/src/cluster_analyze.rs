@@ -464,6 +464,7 @@ mod tests {
             statement.table = "t".to_owned();
             statement.options.sample_rate = Some(1.0);
             let proto = RowSampleCollectorProto {
+                ndv_sample_count: None,
                 count: 4,
                 null_counts: vec![if all_null { 4 } else { 0 }, 4],
                 total_sizes: vec![if all_null { 0 } else { 4 }, 0],
@@ -471,6 +472,7 @@ mod tests {
                     Some(tidb_stats::FmSketchProto {
                         mask: 0,
                         hashset: if all_null { vec![] } else { vec![1, 2, 3] },
+                        multi_hashset: vec![],
                     }),
                     None,
                 ],

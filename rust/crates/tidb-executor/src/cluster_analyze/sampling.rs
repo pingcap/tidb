@@ -585,6 +585,7 @@ impl SamplingSchema {
         }
         let slots = self.statistics_slots(plan);
         Ok(tidb_stats::row_sample_collector::RowSampleCollectorProto {
+            ndv_sample_count: collector.ndv_sample_count,
             count: collector.count.unwrap_or_default(),
             null_counts: slots.iter().map(|i| collector.null_counts[*i]).collect(),
             total_sizes: slots.iter().map(|i| collector.total_size[*i]).collect(),
@@ -594,6 +595,7 @@ impl SamplingSchema {
                     Some(tidb_stats::FmSketchProto {
                         mask: collector.fm_sketch[*i].mask.unwrap_or_default(),
                         hashset: collector.fm_sketch[*i].hashset.clone(),
+                        multi_hashset: collector.fm_sketch[*i].multi_hashset.clone(),
                     })
                 })
                 .collect(),

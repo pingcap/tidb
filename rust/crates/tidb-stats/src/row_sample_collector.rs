@@ -272,6 +272,8 @@ pub struct RowSampleCollectorProto<B = Vec<u8>> {
     /// can be nil even though generated wire decoding normally creates it.
     pub fm_sketches: Vec<Option<FmSketchProto>>,
     pub total_sizes: Vec<i64>,
+    /// tipb `ndv_sample_count`: set only when TiKV sampled rows for NDV.
+    pub ndv_sample_count: Option<i64>,
 }
 
 /// Go's `baseCollector` plus whichever of its two sampling policies is in
@@ -424,7 +426,7 @@ impl RowSampleCollector {
     /// Go `MergeCollector` for both reservoir and Bernoulli collectors.
     /// Whole-scan facts merge independently of which rows survive sampling.
     pub fn merge(&mut self, mut other: Self) {
-        self.merge_facts(
+        self.merge_base(
             other.count,
             &other.sketches,
             &other.null_counts,
@@ -463,7 +465,8 @@ impl RowSampleCollector {
         }
     }
 
-    fn merge_facts(
+    /// Go `baseCollector.mergeBase` (518bfd82dcf): the whole-scan facts.
+    fn merge_base(
         &mut self,
         count: i64,
         sketches: &[Option<FmSketch>],
@@ -542,6 +545,7 @@ impl RowSampleCollector {
             count: self.count,
             fm_sketches: encode_sketches(&self.sketches),
             total_sizes: self.total_sizes.clone(),
+            ndv_sample_count: None,
         }
     }
 
@@ -566,6 +570,7 @@ impl RowSampleCollector {
             count: self.count,
             fm_sketches: encode_sketches(&self.sketches),
             total_sizes: self.total_sizes,
+            ndv_sample_count: None,
         }
     }
 
@@ -621,7 +626,7 @@ impl RowSampleCollector {
             .map(|sample| (sample.weight, sample.row));
         if self.reservoir_is_full() {
             let old_count = self.samples.len() as i64;
-            self.merge_facts(
+            self.merge_base(
                 proto.count,
                 &sketches,
                 &proto.null_counts,
@@ -682,6 +687,12 @@ impl RowSampleCollector {
             samples,
             go_mem_size,
         }
+    }
+
+    /// Go `baseCollector.FMSketches`.
+    #[must_use]
+    pub fn fm_sketches(&self) -> &[Option<FmSketch>] {
+        &self.sketches
     }
 
     /// Go `baseCollector.MemSize` after protobuf restoration/merge.
@@ -868,7 +879,20 @@ fn restore_proto_facts<B: AsRef<[u8]>>(
     let sketches = proto
         .fm_sketches
         .iter()
-        .map(|sketch| fm_sketch_from_proto(sketch.as_ref()))
+        .enumerate()
+        .map(|(i, sketch)| match proto.ndv_sample_count {
+            // TiKV sends the sample count only when it sampled rows for NDV
+            // (Go c765e5bb969).
+            Some(samples) => sketch.as_ref().map(|pb| {
+                FmSketch::new_sampled(
+                    pb.mask,
+                    &pb.hashset,
+                    &pb.multi_hashset,
+                    crate::NdvCounts { rows: proto.count, samples, nulls: proto.null_counts[i] },
+                )
+            }),
+            None => fm_sketch_from_proto(sketch.as_ref()),
+        })
         .collect();
     let mut size = proto_mandatory_memory(proto);
     let mut buffered = 0;

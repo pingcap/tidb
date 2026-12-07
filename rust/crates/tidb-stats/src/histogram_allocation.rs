@@ -882,7 +882,7 @@ use tidb_charset::Collation;
         assert_eq!(CmsSketch::new(5, 2048).memory_usage(), 40960);
         let mut fm = FmSketch::new(1000);
         fm.insert_hash(0);
-        assert_eq!(fm.memory_usage(), 24);
+        assert_eq!(fm.memory_usage(), 80 + 30);
     }
 
     #[test]

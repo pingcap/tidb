@@ -81,16 +81,16 @@ fn source_threshold_advances_mask_and_retains_zero_suffixes() {
 }
 
 #[test]
-fn source_duplicate_insert_still_advances_when_threshold_is_zero() {
-    // The Go method inserts into the map and checks len on every admitted
-    // value; a duplicate therefore still advances a zero-sized sketch.
+fn source_duplicate_insert_does_not_advance_when_threshold_is_zero() {
+    // Go master's `mergeHashValue` (c765e5bb969) returns on a hash already in
+    // the set before the size check, so only a new hash advances the level.
     let mut sketch = FmSketch::new(0);
     sketch.insert_hash(0);
     assert_eq!(sketch.mask(), 1);
     sketch.insert_hash(0);
-    assert_eq!(sketch.mask(), 3);
+    assert_eq!(sketch.mask(), 1);
     assert_eq!(sketch.len(), 1);
-    assert_eq!(sketch.ndv(), 4);
+    assert_eq!(sketch.ndv(), 2);
 }
 
 #[test]
@@ -122,7 +122,7 @@ fn source_copy_and_memory_shape_are_independent() {
     assert_eq!(clone.mask(), sketch.mask());
     assert_eq!(clone.len(), sketch.len());
     assert_eq!(clone.ndv(), sketch.ndv());
-    assert_eq!(sketch.memory_usage(), 16 + 8 * sketch.len() as u64);
+    assert_eq!(sketch.memory_usage(), 80 + 30 * sketch.len() as u64);
 
     sketch.insert_hash(11);
     assert_eq!(clone.len(), 2);
@@ -156,6 +156,7 @@ fn source_proto_nil_empty_and_raw_state_boundaries_match() {
     assert_eq!(fm_sketch_to_proto(None), FmSketchProto::default());
     assert!(fm_sketch_from_proto(None).is_none());
     let proto = FmSketchProto {
+        multi_hashset: vec![],
         mask: 3,
         hashset: vec![8, 8, 12],
     };
@@ -210,10 +211,12 @@ fn source_wire_rejects_malformed_inputs() {
         .unwrap_err(),
         FmSketchCodecError::VarintOverflow
     );
+    // A leading zero byte is the sampled sketch marker (6e7213df1bb); version
+    // 0 is not one Go decodes.
+    assert_eq!(decode_fm_sketch(Some(&[0x00, 0x00])).unwrap_err(), FmSketchCodecError::UnsupportedSampledFormat);
     for wrong_known_wire in [
         &[0x0a, 0x00][..],
         &[0x15, 0x00, 0x00, 0x00, 0x00][..],
-        &[0x00, 0x00][..],
         &[0x1c][..],
     ] {
         assert_eq!(
@@ -327,4 +330,113 @@ fn source_original_statistics_fixture_pins_typed_ndv_merge_and_coding() {
         let decoded = decode_fm_sketch(Some(&wire)).unwrap().unwrap();
         assert_eq!(decoded.ndv(), expected.ndv());
     }
+}
+
+fn sampled(hashset: &[u64], multi: &[u64], rows: i64, samples: i64, nulls: i64) -> FmSketch {
+    FmSketch::new_sampled(0, hashset, multi, tidb_stats::NdvCounts { rows, samples, nulls })
+}
+
+/// Go `SubTestSampledNDV` (c765e5bb969, 6e7213df1bb).
+#[test]
+fn sampled_ndv_matches_source() {
+    let left = sampled(&[1, 3], &[2], 50, 5, 10);
+    let right = sampled(&[1, 4], &[], 30, 3, 10);
+    for (a, b) in [(&left, &right), (&right, &left)] {
+        let mut merged = a.clone();
+        merged.merge(b);
+        assert_eq!(merged.sorted_hashes(), [1, 2, 3, 4]);
+        assert!(merged.repeated(1) && merged.repeated(2) && !merged.repeated(3) && !merged.repeated(4));
+        assert_eq!(merged.ndv(), 8);
+        assert_eq!(merged.ndv_counts().unwrap().nulls, 20);
+        assert_eq!(merged.memory_usage(), 80 + 30 * 4 + 24);
+
+        let data = encode_fm_sketch(Some(&merged)).unwrap();
+        // The zero marker is an invalid protobuf tag.
+        assert_eq!(data[0], 0);
+        let restored = decode_fm_sketch(Some(&data)).unwrap().unwrap();
+        assert_eq!(restored, merged);
+        let mut unsupported = data.clone();
+        unsupported[1] = 2;
+        assert_eq!(decode_fm_sketch(Some(&unsupported)), Err(FmSketchCodecError::UnsupportedSampledFormat));
+    }
+
+    // decode invalid payload: header only, missing sketch, sample count or
+    // NULL count, extra sketches or NULL counts.
+    let empty_sketch = [0x22, 0x02, 0x08, 0x00];
+    for payload in [
+        vec![],
+        vec![0x10, 0x00, 0x40, 0x00],
+        [vec![0x10, 0x00], empty_sketch.to_vec()].concat(),
+        [empty_sketch.to_vec(), vec![0x40, 0x00]].concat(),
+        [vec![0x10, 0x00], empty_sketch.to_vec(), empty_sketch.to_vec(), vec![0x40, 0x00]].concat(),
+        [vec![0x10, 0x00, 0x10, 0x00], empty_sketch.to_vec(), vec![0x40, 0x00]].concat(),
+    ] {
+        let data = [vec![0, 1], payload].concat();
+        assert_eq!(decode_fm_sketch(Some(&data)), Err(FmSketchCodecError::InvalidSampledPayload), "{data:?}");
+    }
+
+    // ANALYZE merges the responses into sketches it allocated beforehand.
+    let mut root = FmSketch::new(MAX_SKETCH_SIZE);
+    for sketch in [&left, &FmSketch::new(MAX_SKETCH_SIZE), &right] {
+        root.merge(sketch);
+    }
+    assert_eq!(root.ndv_counts().unwrap().rows, 80);
+    assert_eq!(root.ndv(), 8);
+
+    let mut empty = sampled(&[], &[], 10, 0, 0);
+    assert_eq!(empty.ndv(), 0);
+    empty.merge(&left);
+    assert_eq!(empty.ndv_counts().unwrap().rows, 60);
+    assert_eq!(empty.ndv_counts().unwrap().samples, 5);
+    assert_eq!(empty.ndv(), 8);
+
+    // Without sampled rows or non-NULL rows, NDV is zero.
+    for (rows, samples, nulls) in [(0, 0, 0), (200, 0, 0), (10, 2, 10)] {
+        let sketch = sampled(&[], &[], rows, samples, nulls);
+        assert_eq!(sketch.ndv(), 0);
+        let data = encode_fm_sketch(Some(&sketch)).unwrap();
+        assert_eq!(decode_fm_sketch(Some(&data)).unwrap().unwrap(), sketch);
+    }
+
+    // The global merge keeps the scale of each partition's singletons,
+    // sqrt(400/100) = 2 and sqrt(900/100) = 3. A value seen in two
+    // partitions or in full input counts once.
+    let mut full = FmSketch::new(MAX_SKETCH_SIZE);
+    full.insert_hash(1);
+    full.insert_hash(5);
+    let partitions = [sampled(&[1, 2], &[3], 400, 100, 0), sampled(&[2, 4], &[], 900, 100, 0), full.clone()];
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let mut merged = tidb_stats::PartitionNdvMerger::default();
+        for i in order {
+            merged.merge(Some(partitions[i].clone()));
+        }
+        assert!(merged.sampled());
+        assert_eq!(merged.ndv(), 4 + 3, "{order:?}");
+    }
+    let mut plain = tidb_stats::PartitionNdvMerger::default();
+    plain.merge(Some(full.clone()));
+    plain.merge(Some(full.clone()));
+    assert!(!plain.sampled());
+    assert_eq!(plain.ndv(), 2);
+    // Leveling up drops hashes together with their scales.
+    let mut small = sampled(&[1, 2], &[], 400, 100, 0);
+    small.set_max_size(2);
+    let mut leveled = tidb_stats::PartitionNdvMerger::default();
+    leveled.merge(Some(small));
+    leveled.merge(Some(sampled(&[4], &[], 900, 100, 0)));
+    assert_eq!(leveled.ndv(), 2 * (2 + 3));
+    assert_eq!(leveled.mask(), Some(1));
+    let coarser = FmSketch::new_sampled(3, &[4, 8], &[], tidb_stats::NdvCounts { rows: 1600, samples: 100, nulls: 0 });
+    leveled.merge(Some(coarser));
+    assert_eq!(leveled.mask(), Some(3));
+    assert_eq!(leveled.ndv(), 4 * (1 + 4));
+    // Missing sketches do not change the sole partition's sampled bounds.
+    let mut single = tidb_stats::PartitionNdvMerger::default();
+    single.merge(None);
+    assert_eq!(single.ndv(), 0);
+    assert!(!single.sampled());
+    single.merge(Some(sampled(&[1], &[], 10, 1, 9)));
+    single.merge(None);
+    assert_eq!(single.ndv(), 1);
+    assert!(single.sampled());
 }
