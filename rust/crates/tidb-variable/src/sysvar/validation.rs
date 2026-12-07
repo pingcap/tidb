@@ -2170,3 +2170,18 @@ pub(super) fn tidb_storage_class_interval_recalc_period(
     }
     Ok(validated)
 }
+
+/// Go master's `tidb_enable_shared_lock_upgrade` Validation (94eb995357f):
+/// only the next-gen kernel can turn it on.
+pub(super) fn tidb_enable_shared_lock_upgrade(
+    def: &SysVarDef,
+    validated: Validated,
+    original: &str,
+    scope: u8,
+    lookup: Lookup<'_>,
+) -> Result<Validated, ValidationError> {
+    if tidb_vardef::option_values::tidb_opt_on(&validated.value) && !tidb_config_kerneltype::is_next_gen() {
+        return Err(ValidationError::WrongValueWith(original.to_owned()));
+    }
+    Ok(validated)
+}

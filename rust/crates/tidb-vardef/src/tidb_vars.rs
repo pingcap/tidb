@@ -785,6 +785,10 @@ pub const TIDB_STMT_SUMMARY_REFRESH_INTERVAL: &str = "tidb_stmt_summary_refresh_
 /// Go `TiDBStmtSummaryHistorySize`.
 pub const TIDB_STMT_SUMMARY_HISTORY_SIZE: &str = "tidb_stmt_summary_history_size";
 
+/// Go master `TiDBEnableSharedLockUpgrade` (94eb995357f): whether shared
+/// locks may upgrade to exclusive locks during pessimistic locking.
+pub const TIDB_ENABLE_SHARED_LOCK_UPGRADE: &str = "tidb_enable_shared_lock_upgrade";
+
 /// Go master `TiDBEnableTiKVShortCircuitExpression` (bb80c86a127): whether
 /// TiKV evaluates pushed-down expressions with short circuits.
 pub const TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION: &str = "tidb_enable_tikv_short_circuit_expression";

@@ -580,6 +580,10 @@ impl Session {
                 // The session sets its transaction's group per statement
                 // itself (`SessionTransaction::set_resource_group_name`).
                 resource_group_name: None,
+                allow_shared_lock_upgrade: self
+                    .vars
+                    .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE)
+                    .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value)),
             });
     }
 

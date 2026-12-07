@@ -8,7 +8,7 @@ A second, function-level list: `python3 -I rust/scripts/go-func-drift.py ../goma
 
 ## Verified gaps
 
-Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `tidb_vars.go` sysvar names `tidb-vardef` lacks (11 on 2026-12-07: `tidb_dml_max_execution_time` (defined outside vardef), `tidb_enable_shared_lock_upgrade`, `tidb_txn_file_min_mutation_size`, the seven `tidb_exp_embed_*` keys and base, `tidb_ttl_enable_index_scan`) and compares literal defaults (0 of 183 differ); its baseline ratchets both counts.
+Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `tidb_vars.go` sysvar names `tidb-vardef` lacks (10 on 2026-12-07: `tidb_dml_max_execution_time` (defined outside vardef), `tidb_txn_file_min_mutation_size`, the seven `tidb_exp_embed_*` keys and base, `tidb_ttl_enable_index_scan`) and compares literal defaults (0 of 183 differ); its baseline ratchets both counts.
 
 Replay audit against Go master's corpus (`INTEGRATIONTEST_DIR=<gomaster>/tests/integrationtest`, the two topics Go master dropped copied in; 2026-11-28 at 727915525b9): each row below is a statement that diverges from, or is refused against, Go master's recording.
 
@@ -180,7 +180,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - c6054025ed4 2026-09-01 43/70 ddl: add auto split hot region for add index (#69425)
 - b1daa76b65a 2026-08-28 4/7 *: batching analyze requests (#69686)
 - 2e2d28848a0 2026-09-11 4/7 executor: extract RU v3 model (#71022)
-- 94eb995357f 2026-09-02 5/9 *: support shared lock upgrade (#69559)
 - d1f1bd2b2a1 2026-10-27 17/31 ddl: refactor partition metadata helpers with explicit ownership (#72422)
 - e35ad93664b 2026-07-22 6/11 *: enable global memory arbitration in priority mode by default (#69638)
 - 11a74344310 2026-11-10 68/133 ddl: protect NextGen built-in tables by canonical names (#72781)

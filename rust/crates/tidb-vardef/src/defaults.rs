@@ -459,6 +459,8 @@ pub const DEF_TIDB_STMT_SUMMARY_INTERNAL_QUERY: bool = false;
 pub const DEF_TIDB_STMT_SUMMARY_REFRESH_INTERVAL: i64 = 1800;
 /// Go `DefTiDBStmtSummaryHistorySize` (= `24`).
 pub const DEF_TIDB_STMT_SUMMARY_HISTORY_SIZE: i64 = 24;
+/// Go master `DefTiDBEnableSharedLockUpgrade`.
+pub const DEF_TIDB_ENABLE_SHARED_LOCK_UPGRADE: bool = false;
 /// Go master `DefTiDBEnableTiKVShortCircuitExpression`.
 pub const DEF_TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION: bool = false;
 /// Go `DefTiDBStorageClassTransitionHistorySize`.

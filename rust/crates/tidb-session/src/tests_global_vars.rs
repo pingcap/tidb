@@ -3352,3 +3352,36 @@ fn reset_context_of_stmt_copies_tikv_short_circuit_expression() {
     session.run("SET tidb_enable_tikv_short_circuit_expression = OFF").unwrap();
     assert!(!session.statement_context(false).enable_tikv_short_circuit_expression());
 }
+
+/// Go master `TestTiDBEnableSharedLockUpgradeGate` (94eb995357f): only the
+/// next-gen kernel can turn shared lock upgrade on.
+#[test]
+fn shared_lock_upgrade_gate() {
+    let mut session = Session::new();
+    let read = |session: &mut Session, sql: &str| scalar_text(session, sql);
+    if !tidb_config_kerneltype::is_next_gen() {
+        for value in ["ON", "1"] {
+            for sql in [
+                format!("SET tidb_enable_shared_lock_upgrade = {value}"),
+                format!("SET GLOBAL tidb_enable_shared_lock_upgrade = {value}"),
+            ] {
+                let error = session.run(&sql).unwrap_err().to_mysql_error();
+                assert_eq!(error.code, 1231, "{sql}");
+                assert!(error.message.contains(&format!("value of '{value}'")), "{sql}: {error:?}");
+            }
+            assert_eq!(read(&mut session, "SELECT @@tidb_enable_shared_lock_upgrade"), Some("0".to_owned()));
+            assert_eq!(read(&mut session, "SELECT @@global.tidb_enable_shared_lock_upgrade"), Some("0".to_owned()));
+        }
+        session.run("SET tidb_enable_shared_lock_upgrade = OFF").unwrap();
+        session.run("SET GLOBAL tidb_enable_shared_lock_upgrade = OFF").unwrap();
+        return;
+    }
+    for value in ["ON", "1"] {
+        session.run(&format!("SET tidb_enable_shared_lock_upgrade = {value}")).unwrap();
+        assert_eq!(read(&mut session, "SELECT @@tidb_enable_shared_lock_upgrade"), Some("1".to_owned()));
+        session.run("SET tidb_enable_shared_lock_upgrade = OFF").unwrap();
+        session.run(&format!("SET GLOBAL tidb_enable_shared_lock_upgrade = {value}")).unwrap();
+        assert_eq!(read(&mut session, "SELECT @@global.tidb_enable_shared_lock_upgrade"), Some("1".to_owned()));
+        session.run("SET GLOBAL tidb_enable_shared_lock_upgrade = OFF").unwrap();
+    }
+}
