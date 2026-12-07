@@ -611,7 +611,7 @@ impl TimeoutSyncer {
         operation: impl FnOnce(&dyn WriteSyncer) -> io::Result<T>,
     ) -> Option<io::Result<T>> {
         use std::sync::atomic::Ordering::SeqCst;
-        let mut run = |guard| {
+        let run = |guard| {
             let _guard = guard;
             self.timed_out.store(false, SeqCst);
             Some(operation(self.inner.as_ref()))
