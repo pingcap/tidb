@@ -2668,3 +2668,40 @@ func testNonPreparedCoalesceNested(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanCacheKeyTimeZoneIdentity(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec(`use test`)
+	tk.MustExec(`create table t (id int, v datetime)`)
+
+	// Each case uses two zones that may have the same UTC offset when the key is built
+	// but fold FROM_UNIXTIME() differently for the timestamp.
+	cases := []struct {
+		name, zone1, zone2, ts, want1, want2 string
+	}{
+		// Asia/Shanghai had DST in summer 1990 (+09:00) and is +08:00 now, same as '+08:00',
+		// so this case does not depend on the date the test runs.
+		{"shanghai", "+08:00", "Asia/Shanghai", "648000000", "1990-07-15 08:00:00", "1990-07-15 09:00:00"},
+		// The original report: UTC and Europe/London share an offset only in winter.
+		{"london", "UTC", "Europe/London", "1594000000", "2020-07-06 01:46:40", "2020-07-06 02:46:40"},
+	}
+	for _, instanceCache := range []string{"0", "1"} {
+		tk.MustExec(`set global tidb_enable_instance_plan_cache=` + instanceCache)
+		for _, c := range cases {
+			tk.MustExec(`truncate table t`)
+			tk.MustExec(`set @@time_zone='` + c.zone1 + `'`)
+			tk.MustExec(`prepare stmt from 'insert into t values (?, from_unixtime(?))'`)
+			tk.MustExec(`set @id=1, @ts=` + c.ts)
+			tk.MustExec(`execute stmt using @id, @ts`)
+
+			tk.MustExec(`set @@time_zone='` + c.zone2 + `'`)
+			tk.MustExec(`set @id=2`)
+			tk.MustExec(`execute stmt using @id, @ts`)
+			tk.MustQuery(`select @@last_plan_from_cache`).Check(testkit.Rows("0"))
+			tk.MustQuery(`select id, v from t order by id`).Check(testkit.Rows("1 "+c.want1, "2 "+c.want2))
+		}
+	}
+	tk.MustExec(`set global tidb_enable_instance_plan_cache=0`)
+	tk.MustExec(`set @@time_zone=default`)
+}
