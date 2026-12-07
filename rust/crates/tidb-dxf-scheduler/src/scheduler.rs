@@ -479,11 +479,17 @@ impl BaseScheduler {
             "on reverting state",
             &[str_field("state", task.base.state.to_string()), str_field("step", step_2_str(&task.base.tp, task.base.step))],
         );
+        // Go master f964de317be: batched step publication can leave paused
+        // subtasks beyond task.Step. Drain the whole task before deciding
+        // whether reversion is complete.
+        self.task_mgr().cancel_paused_subtasks(&self.ctx, task.base.id).map_err(storage)?;
         let cnt_by_states = self.task_mgr().get_subtask_cnt_group_by_states(&self.ctx, task.base.id, task.base.step).map_err(|err| {
             self.logger.warn("check task failed", &[str_field("error", err.to_string())]);
             storage(err)
         })?;
-        let runnable_subtask_cnt = cnt(&cnt_by_states, &SUBTASK_STATE_PENDING) + cnt(&cnt_by_states, &SUBTASK_STATE_RUNNING);
+        let runnable_subtask_cnt = cnt(&cnt_by_states, &SUBTASK_STATE_PENDING)
+            + cnt(&cnt_by_states, &SUBTASK_STATE_RUNNING)
+            + cnt(&cnt_by_states, &SUBTASK_STATE_PAUSED);
         if runnable_subtask_cnt == 0 {
             self.ext().on_done(&self.ctx, self, &mut task)?;
             self.task_mgr().reverted_task(&self.ctx, task.base.id).map_err(storage)?;

@@ -280,6 +280,9 @@ impl TaskManager for MockTaskManager {
     fn resume_subtasks(&self, _ctx: &tidb_gocontext::Context, _: i64) -> Result<()> {
         self.answer("ResumeSubtasks")
     }
+    fn cancel_paused_subtasks(&self, _ctx: &tidb_gocontext::Context, _: i64) -> Result<()> {
+        self.answer("CancelPausedSubtasks")
+    }
     fn get_subtask_errors(&self, _ctx: &tidb_gocontext::Context, _: i64) -> Result<Vec<Option<SubtaskError>>> {
         self.answer("GetSubtaskErrors")
     }

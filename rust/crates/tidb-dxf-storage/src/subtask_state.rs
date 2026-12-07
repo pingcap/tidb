@@ -17,7 +17,7 @@
 use std::error::Error;
 
 use tidb_dxf::{
-    SubtaskBase, SubtaskState, SUBTASK_STATE_CANCELED, SUBTASK_STATE_FAILED, SUBTASK_STATE_PENDING,
+    SubtaskBase, SubtaskState, SUBTASK_STATE_CANCELED, SUBTASK_STATE_FAILED, SUBTASK_STATE_PAUSED, SUBTASK_STATE_PENDING,
     SUBTASK_STATE_RUNNING, SUBTASK_STATE_SUCCEED,
 };
 
@@ -36,11 +36,28 @@ impl TaskManager {
     /// or the statement failed.
     pub fn start_subtask(&self, ctx: &tidb_gocontext::Context, subtask_id: i64, exec_id: &str) -> Result<()> {
         self.with_new_txn(ctx, &mut |se| {
-            let args = [state(&SUBTASK_STATE_RUNNING), Arg::Int(subtask_id), Arg::Str(exec_id.to_owned())];
+            let args = [
+                state(&SUBTASK_STATE_RUNNING),
+                Arg::Int(subtask_id),
+                Arg::Str(exec_id.to_owned()),
+                state(&SUBTASK_STATE_PENDING),
+            ];
             exec_sql(ctx, se, "update mysql.tidb_background_subtask
 			 set state = %?, start_time = unix_timestamp(), state_update_time = unix_timestamp()
-			 where id = %? and exec_id = %?", &sql_args(&args))?;
+			 where id = %? and exec_id = %? and state = %?", &sql_args(&args))?;
             if se.affected_rows() == 0 {
+                // Go master f964de317be: only a pending subtask starts; one
+                // already running is started.
+                let args = [Arg::Int(subtask_id), Arg::Str(exec_id.to_owned())];
+                let rows = exec_sql(
+                    ctx,
+                    se,
+                    "select state from mysql.tidb_background_subtask where id = %? and exec_id = %?",
+                    &sql_args(&args),
+                )?;
+                if rows.first().is_some_and(|row| crate::converter::get_string(row, 0) == SUBTASK_STATE_RUNNING.to_string()) {
+                    return Ok(());
+                }
                 return Err(StorageError::SubtaskNotFound);
             }
             Ok(())
@@ -124,8 +141,35 @@ impl TaskManager {
     /// # Errors
     /// The session or the statement failed.
     pub fn pause_subtasks(&self, ctx: &tidb_gocontext::Context, exec_id: &str, task_id: i64) -> Result<()> {
-        let args = [Arg::Str(task_id_to_key(task_id)), Arg::Str(exec_id.to_owned())];
-        self.execute_sql_with_new_session(ctx, "update mysql.tidb_background_subtask set state = \"paused\" where task_key = %? and state in (\"running\", \"pending\") and exec_id = %?", &sql_args(&args))?;
+        let args = [
+            state(&SUBTASK_STATE_PAUSED),
+            Arg::Str(task_id_to_key(task_id)),
+            state(&SUBTASK_STATE_RUNNING),
+            state(&SUBTASK_STATE_PENDING),
+            Arg::Str(exec_id.to_owned()),
+        ];
+        self.execute_sql_with_new_session(ctx, "update mysql.tidb_background_subtask
+		 set state = %?, state_update_time = unix_timestamp()
+		 where task_key = %? and state in (%?, %?) and exec_id = %?", &sql_args(&args))?;
+        Ok(())
+    }
+
+    /// Go `CancelPausedSubtasks`: cancels all paused subtasks of the task
+    /// across all steps.
+    ///
+    /// # Errors
+    /// The session or the statement failed.
+    pub fn cancel_paused_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
+        let args = [
+            state(&SUBTASK_STATE_CANCELED),
+            Arg::Str(task_id_to_key(task_id)),
+            state(&SUBTASK_STATE_PAUSED),
+        ];
+        self.execute_sql_with_new_session(ctx, "update mysql.tidb_background_subtask
+		 set state = %?,
+			 state_update_time = unix_timestamp(),
+			 end_time = CURRENT_TIMESTAMP()
+		 where task_key = %? and state = %?", &sql_args(&args))?;
         Ok(())
     }
 

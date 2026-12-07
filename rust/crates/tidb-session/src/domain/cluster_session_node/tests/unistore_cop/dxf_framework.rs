@@ -1751,6 +1751,141 @@ fn test_task_state() {
     check_task_state_step(&task, &TASK_STATE_SUCCEED, STEP_DONE);
 }
 
+/// Sets the task's state directly (Go's
+/// `update mysql.tidb_global_task set state = %? where id = %?`).
+fn set_task_state(gm: &TaskManager, id: i64, state: &TaskState) {
+    let state = state.to_string();
+    gm.execute_sql_with_new_session(
+        &tidb_gocontext::Context::background(),
+        "update mysql.tidb_global_task set state = %? where id = %?",
+        &[tidb_sqlescape::SqlArg::String(state.as_bytes()), tidb_sqlescape::SqlArg::Signed(id)],
+    )
+    .unwrap();
+}
+
+/// Go master `TestCancelTaskNonTerminalStatesAndSubtasks` (f964de317be).
+#[test]
+fn test_cancel_task_non_terminal_states_and_subtasks() {
+    let (_stack, gm) = init_table_test();
+    let ctx = tidb_gocontext::Context::background();
+    gm.init_meta(&ctx, ":4000", "").unwrap();
+
+    for (key, state) in [
+        ("cancel-pending", TASK_STATE_PENDING),
+        ("cancel-running", TASK_STATE_RUNNING),
+        ("cancel-awaiting", TASK_STATE_AWAITING_RESOLUTION),
+        ("cancel-paused", TASK_STATE_PAUSED),
+    ] {
+        let id = gm.create_task(&ctx, key, &tp("test"), "", 4, "", 0, &ExtraParams::default(), b"test").unwrap();
+        set_task_state(&gm, id, &state);
+        gm.cancel_task(&ctx, id).unwrap();
+        assert_eq!(gm.get_task_by_id(&ctx, id).unwrap().base.state, TASK_STATE_CANCELLING, "{key}");
+    }
+
+    // Terminal or already-cancelling states remain idempotent no-ops.
+    for (key, state) in [
+        ("cancel-cancelling", TASK_STATE_CANCELLING),
+        ("cancel-reverting", TASK_STATE_REVERTING),
+        ("cancel-succeed", TASK_STATE_SUCCEED),
+        ("cancel-reverted", TASK_STATE_REVERTED),
+        ("cancel-failed", TASK_STATE_FAILED),
+    ] {
+        let id = gm.create_task(&ctx, key, &tp("test"), "", 4, "", 0, &ExtraParams::default(), b"test").unwrap();
+        set_task_state(&gm, id, &state);
+        gm.cancel_task(&ctx, id).unwrap();
+        assert_eq!(gm.get_task_by_id(&ctx, id).unwrap().base.state, state, "{key}");
+    }
+
+    // Verify CancelTaskByKeySession also cancels paused tasks cleanly.
+    let id = gm.create_task(&ctx, "cancel-key-paused", &tp("test"), "", 4, "", 0, &ExtraParams::default(), b"test").unwrap();
+    set_task_state(&gm, id, &TASK_STATE_PAUSED);
+    gm.with_new_txn(&ctx, &mut |se| TaskManager::cancel_task_by_key_session(&ctx, se, "cancel-key-paused")).unwrap();
+    assert_eq!(gm.get_task_by_id(&ctx, id).unwrap().base.state, TASK_STATE_CANCELLING);
+
+    // Verify StartSubtask is idempotent if already running for the same execID,
+    // and rejects subtasks that are no longer pending (e.g., canceled).
+    let running_subtask_id = testutil::insert_subtask(&gm, id, STEP_ONE, ":4000", Some(b""), &SUBTASK_STATE_PENDING, &tp("test"), 1);
+    gm.start_subtask(&ctx, running_subtask_id, ":4000").unwrap();
+    gm.start_subtask(&ctx, running_subtask_id, ":4000").unwrap();
+    let pending_subtask_id = testutil::insert_subtask(&gm, id, STEP_ONE, ":4000", Some(b""), &SUBTASK_STATE_PENDING, &tp("test"), 1);
+    gm.cancel_subtask(&ctx, ":4000", id).unwrap();
+    assert!(gm
+        .start_subtask(&ctx, pending_subtask_id, ":4000")
+        .unwrap_err()
+        .is(&tidb_dxf_storage::StorageError::SubtaskNotFound));
+}
+
+/// Go master `TestCancelTaskRejectsIntermediateStates` (f964de317be).
+#[test]
+fn test_cancel_task_rejects_intermediate_states() {
+    let (_stack, gm) = init_table_test();
+    let ctx = tidb_gocontext::Context::background();
+    gm.init_meta(&ctx, ":4000", "").unwrap();
+
+    for (key, state) in [
+        ("cancel-pausing", TASK_STATE_PAUSING),
+        ("cancel-resuming", TASK_STATE_RESUMING),
+        ("cancel-modifying", TASK_STATE_MODIFYING),
+    ] {
+        let id = gm.create_task(&ctx, key, &tp("test"), "", 4, "", 0, &ExtraParams::default(), b"test").unwrap();
+        set_task_state(&gm, id, &state);
+
+        let error = gm.cancel_task(&ctx, id).unwrap_err();
+        assert!(error.is(&tidb_dxf_storage::StorageError::TaskStateNotAllow), "{key}: {error}");
+        let error = gm
+            .with_new_txn(&ctx, &mut |se| TaskManager::cancel_task_by_key_session(&ctx, se, key))
+            .unwrap_err();
+        assert!(error.is(&tidb_dxf_storage::StorageError::TaskStateNotAllow), "{key}: {error}");
+
+        assert_eq!(gm.get_task_by_id(&ctx, id).unwrap().base.state, state, "{key}");
+    }
+}
+
+/// Go master `TestCancelPausedSubtasks` (f964de317be).
+#[test]
+fn test_cancel_paused_subtasks() {
+    let (_stack, gm) = init_table_test();
+    let ctx = tidb_gocontext::Context::background();
+    gm.init_meta(&ctx, ":4000", "").unwrap();
+
+    let id = gm.create_task(&ctx, "cancel-paused-subtasks", &tp("test"), "", 4, "", 0, &ExtraParams::default(), b"test").unwrap();
+    let insert = |step, state: &SubtaskState| testutil::insert_subtask(&gm, id, step, ":4000", Some(b""), state, &tp("test"), 1);
+    let pending_id = insert(STEP_ONE, &SUBTASK_STATE_PENDING);
+    let running_id = insert(STEP_ONE, &SUBTASK_STATE_RUNNING);
+    let paused_step1_id = insert(STEP_ONE, &SUBTASK_STATE_PAUSED);
+    let paused_step2_id = insert(STEP_TWO, &SUBTASK_STATE_PAUSED);
+
+    gm.cancel_paused_subtasks(&ctx, id).unwrap();
+
+    let states_step1: std::collections::HashMap<i64, SubtaskState> = gm
+        .get_subtasks_with_history(&ctx, id, STEP_ONE)
+        .unwrap()
+        .into_iter()
+        .map(|subtask| (subtask.base.id, subtask.base.state))
+        .collect();
+    assert_eq!(states_step1[&pending_id], SUBTASK_STATE_PENDING);
+    assert_eq!(states_step1[&running_id], SUBTASK_STATE_RUNNING);
+    assert_eq!(states_step1[&paused_step1_id], SUBTASK_STATE_CANCELED);
+
+    let subtasks_step2 = gm.get_subtasks_with_history(&ctx, id, STEP_TWO).unwrap();
+    assert_eq!(subtasks_step2.len(), 1);
+    assert_eq!(subtasks_step2[0].base.id, paused_step2_id);
+    assert_eq!(subtasks_step2[0].base.state, SUBTASK_STATE_CANCELED);
+
+    let rows = gm
+        .execute_sql_with_new_session(
+            &ctx,
+            "select id, state_update_time, end_time from mysql.tidb_background_subtask where id in (%?, %?)",
+            &[tidb_sqlescape::SqlArg::Signed(paused_step1_id), tidb_sqlescape::SqlArg::Signed(paused_step2_id)],
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(!row[1].is_null(), "{row:?}");
+        assert!(!row[2].is_null(), "{row:?}");
+    }
+}
+
 /// Go `TestWithNewTxnRollbackOnCanceledCtx`: a transaction whose caller is
 /// cancelled mid-statement rolls back on a background context, so the
 /// pooled session takes the next transaction.

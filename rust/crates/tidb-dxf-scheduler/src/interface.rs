@@ -196,6 +196,11 @@ pub trait TaskManager: SessionExecutor + tidb_dxf_storage::TaskCleanupInfoGetter
     /// # Errors
     /// The statement failed.
     fn resume_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()>;
+    /// Go master `CancelPausedSubtasks` (f964de317be).
+    ///
+    /// # Errors
+    /// The statement failed.
+    fn cancel_paused_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()>;
     /// Go `GetSubtaskErrors`.
     ///
     /// # Errors
@@ -324,6 +329,9 @@ impl TaskManager for tidb_dxf_storage::TaskManager {
     }
     fn resume_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
         Self::resume_subtasks(self, ctx, task_id)
+    }
+    fn cancel_paused_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
+        Self::cancel_paused_subtasks(self, ctx, task_id)
     }
     fn get_subtask_errors(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<Vec<Option<SubtaskError>>> {
         Self::get_subtask_errors(self, ctx, task_id)
