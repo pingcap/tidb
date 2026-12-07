@@ -1830,7 +1830,7 @@ func acquireMVRefreshAdvisoryLock(
 			"refresh materialized view: advisory lock cleanup invariant violated (lock=%s released=%d)",
 			lockName, releasedCnt,
 		)
-		logutil.BgLogger().Error(
+		logutil.BgLogger().Warn(
 			"refresh materialized view advisory lock cleanup invariant violated",
 			zap.String("schema", schemaName.O),
 			zap.String("mview", tblInfo.Name.O),
