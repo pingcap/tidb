@@ -1551,9 +1551,27 @@ pub(crate) fn go_test_truncate_table_args() {
                 assert!(decoded.fk_check.get());
             } else {
                 assert_eq!(decoded.old_partition_ids.get().snapshot(), [11, 2]);
+                assert!(!decoded.affinity_groups_prepared.get());
             }
             assert_eq!(decoded.new_partition_ids.get().snapshot(), [2, 3]);
         }
+    }
+
+    // Go master 727915525b9: AffinityGroupsPrepared round-trips for TRUNCATE
+    // PARTITION (a third V1 argument).
+    let prepared = GoShared::new(TruncateTableArgs {
+        old_partition_ids: GoField::new(GoSharedSlice::from_vec(vec![11, 2])),
+        new_partition_ids: GoField::new(GoSharedSlice::from_vec(vec![2, 3])),
+        affinity_groups_prepared: GoField::new(true),
+        ..Default::default()
+    });
+    for version in [JobVersion::V1, JobVersion::V2] {
+        let mut job = encoded_job(version, ActionType::ACTION_TRUNCATE_TABLE_PARTITION, prepared.clone());
+        let decoded = get_truncate_table_args(&mut job).unwrap().unwrap();
+        let decoded = decoded.read();
+        assert_eq!(decoded.old_partition_ids.get().snapshot(), [11, 2]);
+        assert_eq!(decoded.new_partition_ids.get().snapshot(), [2, 3]);
+        assert!(decoded.affinity_groups_prepared.get());
     }
 }
 

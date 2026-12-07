@@ -148,6 +148,8 @@ impl_go_json_merge_object!(TruncateTableArgs, destination, map, key, {
             8,
             GoSliceElementLayout::NoPointers,
         ))?;
+    } else if go_json_field_matches(&key, "affinity_groups_prepared") {
+        map.next_value_seed(NullNoopSeed(&mut *destination.affinity_groups_prepared.write()))?;
     } else {
         ignore_unknown(&mut map)?;
     }

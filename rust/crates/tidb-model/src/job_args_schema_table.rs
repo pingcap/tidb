@@ -978,6 +978,15 @@ pub struct TruncateTableArgs {
         skip_serializing_if = "field_shared_slice_is_empty"
     )]
     pub old_partition_ids: GoField<GoSharedSlice<i64>>,
+    /// Go master `AffinityGroupsPrepared` (727915525b9): TRUNCATE PARTITION
+    /// already created the replacement affinity groups in PD before
+    /// publishing their ids.
+    #[serde(
+        rename = "affinity_groups_prepared",
+        default,
+        skip_serializing_if = "field_is_default"
+    )]
+    pub affinity_groups_prepared: GoField<bool>,
     /// Runtime-only policy-bearing new partitions.
     #[serde(skip)]
     pub new_part_ids_with_policy: GoField<GoSharedSlice<i64>>,
@@ -1017,7 +1026,7 @@ impl JobArgs for TruncateTableArgs {
                 ),
             ]);
         }
-        GoSharedSlice::from_vec(vec![
+        let mut args = vec![
             typed_value_any(
                 builtin_type("[]int64", GoTypeKind::Slice),
                 value.old_partition_ids.get(),
@@ -1026,7 +1035,11 @@ impl JobArgs for TruncateTableArgs {
                 builtin_type("[]int64", GoTypeKind::Slice),
                 value.new_partition_ids.get(),
             ),
-        ])
+        ];
+        if value.affinity_groups_prepared.get() {
+            args.push(ColumnDefaultValue::Bool(true).into());
+        }
+        GoSharedSlice::from_vec(args)
     }
 
     fn decode_v1(job: &mut Job) -> Result<Option<GoShared<Self>>, serde_json::Error> {
@@ -1053,6 +1066,10 @@ impl JobArgs for TruncateTableArgs {
             decoder.decode(
                 &value.read().new_partition_ids,
                 builtin_type("[]int64", GoTypeKind::Slice),
+            )?;
+            decoder.decode(
+                &value.read().affinity_groups_prepared,
+                builtin_type("bool", GoTypeKind::Bool),
             )?;
         }
         decoder.finish(job);

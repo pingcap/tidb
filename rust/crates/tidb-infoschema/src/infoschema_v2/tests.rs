@@ -1341,3 +1341,57 @@ fn update_table_info_swaps_one_table_and_keeps_the_pinned_version() {
     assert_eq!(schema.schema_version(), metadata, "the plan cache's image identity stays");
     assert!(!schema.update_table_info("missing", "t", revised(3)), "no such database");
 }
+
+fn affinity_table(id: i64, name: &str) -> GoShared<TableInfo> {
+    GoShared::new(TableInfo {
+        id,
+        name: tidb_ast::CiString::new(name),
+        affinity: tidb_model::new_table_affinity_info_with_level("table").unwrap().map(GoShared::new),
+        ..TableInfo::default()
+    })
+}
+
+fn affinity_lists(data: &Arc<Data>, version: i64) -> Vec<(String, Vec<i64>)> {
+    InfoSchemaV2::new(Arc::clone(data), Arc::new(Store::default()), version, 42)
+        .list_tables_with_special_attribute(|table| table.affinity.is_some())
+        .into_iter()
+        .map(|(db, tables)| (db, tables.iter().map(|table| table.read().id).collect()))
+        .collect()
+}
+
+/// Go master `TestSpecialAttributeGroupsByDatabase` (727915525b9): one
+/// result per database, newest database name first.
+#[test]
+fn test_special_attribute_groups_by_database() {
+    let data = Arc::new(Data::new());
+    for (db_index, db) in ["a", "z"].into_iter().enumerate() {
+        for i in 0..3 {
+            let id = db_index as i64 * 10 + i + 1;
+            data.indexes.write().unwrap().table_info_resident.set((db.to_owned(), id), 1, Some(affinity_table(id, "t")));
+        }
+    }
+    let results = affinity_lists(&data, 1);
+    assert_eq!(results.len(), 2);
+    for (result, db) in results.iter().zip(["z", "a"]) {
+        assert_eq!(result.0, db);
+        assert_eq!(result.1.len(), 3);
+    }
+}
+
+/// Go master `TestSpecialAttributeCrossDatabaseRename` (727915525b9): the
+/// old database's tombstone after a cross-database rename only hides the
+/// earlier versions in that database.
+#[test]
+fn test_special_attribute_cross_database_rename() {
+    for (from, to) in [("z_db", "a_db"), ("a_db", "z_db")] {
+        let data = Arc::new(Data::new());
+        {
+            let mut indexes = data.indexes.write().unwrap();
+            indexes.table_info_resident.set((from.to_owned(), 100), 1, Some(affinity_table(100, "t1")));
+            indexes.table_info_resident.set((from.to_owned(), 100), 2, None);
+            indexes.table_info_resident.set((to.to_owned(), 100), 2, Some(affinity_table(100, "t1")));
+        }
+        assert_eq!(affinity_lists(&data, 1), [(from.to_owned(), vec![100])], "{from} to {to}");
+        assert_eq!(affinity_lists(&data, 2), [(to.to_owned(), vec![100])], "{from} to {to}");
+    }
+}

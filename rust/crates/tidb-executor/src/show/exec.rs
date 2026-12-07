@@ -202,9 +202,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             partition: Option<String>,
             group_id: String,
         }
-        let mut infos = Vec::new();
-        {
-            let catalog = self.lock_catalog()?;
+        // Go master 727915525b9: the statement's infoschema (`e.is`), so a
+        // `tidb_snapshot` read lists the tables as they were.
+        let mut infos = self.with_catalog_mut(|catalog| {
+            let mut infos = Vec::new();
             for database in catalog.database_names() {
                 for name in catalog.table_names(&database).unwrap_or_default() {
                     let Some(crate::TableEntry::Kv(table)) =
@@ -253,7 +254,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     }
                 }
             }
-        }
+            Ok(infos)
+        })?;
         // Go checks `mysql.AllPrivMask` on each table, as SHOW PLACEMENT does.
         infos.retain(|info| {
             self.has_any_scoped_privilege(&info.db, &info.table, tidb_privilege::all_priv_mask())
@@ -573,8 +575,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             T::Charset => crate::show::fetch_show_charset(self),
             T::Collation => crate::show::fetch_show_collation(self, extractor),
             T::Databases => {
-                let domain = self.domain_info_schema();
-                let catalog = domain.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Go `infoschema.AllSchemaNames(e.is)`: the statement's
+                // infoschema, a `tidb_snapshot` one included.
+                let catalog = self.with_catalog_mut(|catalog| Ok(catalog.clone()))?;
                 strings(crate::show::fetch_show_databases(self, &catalog, extractor))
             }
             T::Engines => crate::show::fetch_show_engines(),
@@ -606,8 +609,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 crate::brie::GLOBAL_BRIE_QUEUE.fetch_show_brie(tidb_ast::BrieKind::Restore)
             },
             T::Tables => {
-                let domain = self.domain_info_schema();
-                let catalog = domain.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Go `fetchShowTables` reads `e.is`, the statement's
+                // infoschema (a `tidb_snapshot` one included), and lists no
+                // LOCAL temporary table.
+                let catalog = self.with_catalog_scope(false, |catalog| Ok(catalog.clone()))?;
                 crate::show::fetch_show_tables(
                     self,
                     &catalog,

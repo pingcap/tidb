@@ -6111,6 +6111,7 @@ dependencies = [
  "base64 0.22.1",
  "serde",
  "tidb-errno",
+ "tidb-go-strconv",
  "tidb-go-url",
  "tidb-jemalloc",
  "tracing",

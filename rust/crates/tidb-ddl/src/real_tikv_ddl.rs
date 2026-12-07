@@ -1270,11 +1270,18 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                 *job_w.job.as_ref().unwrap().write() = *job;
                 step_committed = true;
                 if let Some((error, error_count)) = committed.run_error {
+                    // Go master 727915525b9: a non-retryable error skips the
+                    // sleep unless the job is in a non-rollbackable state and
+                    // must keep retrying to roll forward.
+                    let roll_forward = {
+                        let job = job_w.job.as_ref().unwrap().read();
+                        job.state == tidb_model::JobState::RUNNING && !job.is_rollbackable()
+                    };
                     if is_retryable_job_error(
                         &error,
                         error_count,
                         tidb_vardef::ddl_error_count_limit(),
-                    ) {
+                    ) || roll_forward {
                         check_owner().map_err(ClusterDdlError::SchemaSync)?;
                         // Go WaitTimeWhenErrorOccurred defaults to one second.
                         // This wait belongs to the committed job step, not the

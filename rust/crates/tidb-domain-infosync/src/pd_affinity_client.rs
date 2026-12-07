@@ -41,11 +41,12 @@ impl PdHttpAffinityClient {
     }
 
     // One request on the store runtime; the info syncer's `ErrHTTPServiceError`
-    // stays a coded error, as Go's `*errors.Error` does.
+    // stays a coded error, as Go's `*errors.Error` does, wrapped with the
+    // answer's HTTP status (Go `pdHTTPStatusError`).
     fn request<T: Send>(
         request: impl std::future::Future<Output = tikv_client::Result<T>> + Send,
     ) -> Result<T, PdHttpError> {
-        tidb_store_driver_txn::cluster_http::block_on_pd_http(request).map_err(|message| {
+        let coded = |message: String| {
             if crate::pd_http::is_http_service_error(&message) {
                 PdHttpError::Coded {
                     code: tidb_errno::errcode::ErrHTTPServiceError,
@@ -54,7 +55,17 @@ impl PdHttpAffinityClient {
             } else {
                 PdHttpError::Message(message)
             }
-        })
+        };
+        match tidb_kv::driver::tikv_store::block_on_store_runtime(request).map_err(PdHttpError::Message)? {
+            Ok(value) => Ok(value),
+            Err(error) => Err(match crate::pd_http::pd_http_status_error(&error) {
+                Some(status) => PdHttpError::Status {
+                    status_code: status.status_code,
+                    error: Box::new(coded(status.message.clone())),
+                },
+                None => coded(error.to_string()),
+            }),
+        }
     }
 }
 

@@ -1760,8 +1760,13 @@ impl Session {
         // against the store's history -- Go's stale statement
         // (`StalenessTxnContextProvider` for one statement). Intercepted at
         // this one funnel so text and prepared spellings share the rules.
+        // Go reads every statement under `tidb_snapshot` through the
+        // snapshot infoschema (`GetTxnInfoSchema`), SHOW included (its
+        // executor's `e.is`); `tidb_read_staleness` covers SELECT only.
+        let snapshot_show = self.vars.snapshot_ts() != 0
+            && matches!(&stmt, Stmt::Admin(admin) if matches!(admin.as_ref(), tidb_ast::AdminStmt::Show(_)));
         if !self.in_transaction()
-            && reads_as_select(&stmt)
+            && (reads_as_select(&stmt) || snapshot_show)
             && !scan.has_as_of
             && (!scan.table_names.is_empty() || prepared.is_some() || self.vars.snapshot_ts() != 0)
         {
