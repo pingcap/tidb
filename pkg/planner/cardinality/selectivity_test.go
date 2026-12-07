@@ -1238,6 +1238,12 @@ func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
 	}
 	// A pattern ending in % that has no space or _ is still estimated from c.
 	require.InDelta(t, 1000.0, getTableReaderEstRows(t, tk, "select * from t18 where g like 'a%'"), 1)
+	// Nor can a pattern with a character that the LIKE's collation doesn't tell
+	// apart from a space: U+00A0 under utf8mb4_unicode_ci matches the trailing
+	// space of every row, but no value of c's statistics.
+	nbspLike := "g like '%\u00a0%' collate utf8mb4_unicode_ci"
+	tk.MustQuery("select count(*) from t18 where " + nbspLike).Check(testkit.Rows("1000"))
+	require.Greater(t, getTableReaderEstRows(t, tk, "select * from t18 where "+nbspLike), 1.0)
 
 	// 'A' and 'A ' are the same point of c under a PAD SPACE collation, so its
 	// 300 rows count once: of the 400 rows of 'A' and 'B', the 100 of 'B'
