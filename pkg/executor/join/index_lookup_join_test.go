@@ -160,7 +160,7 @@ func TestIndexJoinInnerResultCleanup(t *testing.T) {
 			task := &lookUpJoinTask{memTracker: memory.NewTracker(-1, -1)}
 			worker := &innerWorker{
 				ctx:      sctx,
-				lookup:   &IndexLookUpJoin{},
+				lookup:   &IndexLookUpJoin{BaseExecutor: exec.NewBaseExecutor(sctx, expression.NewSchema(), 0)},
 				InnerCtx: InnerCtx{ReaderBuilder: &innerResultExecutorBuilder{executor: inner}},
 			}
 			nextCalls := 0
