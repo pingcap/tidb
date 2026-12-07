@@ -271,8 +271,10 @@ So the term in each entry is the collation sort key of the token
     gram past `ra`, so neither finds the other, although the words compare
     equal.
   - Word boundaries are fixed by the tokenizer's character classes. A
-    character the collation ignores, such as a soft hyphen, still ends a
-    word.
+    character the collation ignores, such as a soft hyphen or a combining
+    accent, still ends a word: `cafe` + U+0301 + `teria` is indexed as
+    `cafe` and `teria`, so a search for `cafeteria` does not find it,
+    while the precomposed `caféteria` is one word and is found.
 - **Cost.** A sort key is usually longer than the text: 2 bytes per
   character under `utf8mb4_general_ci` and 2 or more per character under
   the UCA collations, against 1 byte for ASCII in UTF-8. Terms are short
