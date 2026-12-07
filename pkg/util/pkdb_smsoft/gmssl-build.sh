@@ -16,7 +16,7 @@
 # Build the static GmSSL library consumed by the cgo code in this package.
 # Invoked by `go generate ./pkg/util/pkdb_smsoft/...` (see generate.go) and
 # wrapped by `make gmssl-build`; safe to re-run: it skips work when the
-# artifacts are already present for the selected random source.
+# artifacts are already present for the selected random source and symbol renames.
 # The outputs are gitignored:
 #
 #   gmssl-libs/include/            GmSSL headers (shared by all archs)
@@ -32,14 +32,14 @@
 # part of this set and must also stay in the #cgo CFLAGS lines of gmssl.go
 # and gmx509/gmx509_gmssl.go, whose ABI probe fails fast on drift.
 #
-# The archive is post-processed with objcopy to rename GmSSL's SHA-512/224
-# and SHA-512/256 entry points to a private prefix. The Ultra server links
+# Compiler definitions rename GmSSL's SHA-512/224, SHA-512/256 and bn_sub
+# entry points to a private prefix. The Ultra server links
 # both libgmssl.a and libtikv.a, and libtikv.a embeds an OpenSSL copy that
-# also defines sha512_224_init/sha512_256_init; without isolation the final
-# link fails with "multiple definition". We never call those two variants,
-# and renaming only the colliding symbols keeps GmSSL's own references
-# self-consistent while external callers still resolve to OpenSSL. objcopy
-# is idempotent, so re-running on an already-processed archive is a no-op.
+# also defines sha512_224_init/sha512_256_init/bn_sub; without isolation the
+# final link fails with "multiple definition". Renaming only the colliding
+# symbols keeps GmSSL's own references self-consistent while external callers
+# still resolve to OpenSSL. Doing this at compile time works with both ELF
+# and macOS Mach-O archives without requiring objcopy.
 
 set -e
 
@@ -55,21 +55,9 @@ fi
 arch="$(go env GOOS)-$(go env GOARCH)"
 lib="$GmSSL_LIBS/$arch/libgmssl.a"
 
-if ! command -v objcopy >/dev/null 2>&1; then
-	echo "ERROR: objcopy (binutils) is required to isolate GmSSL SHA-512 symbols from OpenSSL" >&2
-	exit 1
-fi
-
-# Keep GmSSL's SHA-512/224 and SHA-512/256 definitions out of the shared
-# symbol namespace (see the file header). Applied in place; repeated runs
-# leave an already-renamed archive unchanged.
-isolate_symbols() {
-	objcopy \
-		--redefine-sym sha512_224_init=gmssl_sha512_224_init \
-		--redefine-sym sha512_256_init=gmssl_sha512_256_init \
-		--redefine-sym bn_sub=gmssl_bn_sub \
-		"$1"
-}
+# Apply the same renames to every translation unit, including declarations
+# and references in GmSSL headers.
+symbol_defines="-Dsha512_224_init=gmssl_sha512_224_init -Dsha512_256_init=gmssl_sha512_256_init -Dbn_sub=gmssl_bn_sub"
 
 if ! command -v cc >/dev/null 2>&1; then
 	echo "ERROR: a C compiler (cc/gcc/clang) is required to build libgmssl.a (cgo needs one anyway)" >&2
@@ -104,12 +92,14 @@ rm -rf "$probe_dir"
 trap - 0 HUP INT TERM
 echo ">> GmSSL random source: $random_source.c (local compile/link check)"
 
-# Unmarked archives predate this check and may require getentropy on CentOS 7.
-# Rebuild those once, and rebuild again if the selected implementation changes.
+# Rebuild old archives once, and again if the random source or symbol renames
+# change. Unmarked archives may require getentropy on CentOS 7 or still export
+# symbols that collide with OpenSSL.
 random_stamp="$GmSSL_LIBS/$arch/.random-source"
+symbol_stamp="$GmSSL_LIBS/$arch/.symbol-renames"
 if [ -f "$lib" ] && [ -f "$GmSSL_LIBS/include/gmssl/sm2.h" ] &&
-	[ -f "$random_stamp" ] && [ "$(cat "$random_stamp")" = "$random_source" ]; then
-	isolate_symbols "$lib"
+	[ -f "$random_stamp" ] && [ "$(cat "$random_stamp")" = "$random_source" ] &&
+	[ -f "$symbol_stamp" ] && [ "$(cat "$symbol_stamp")" = "$symbol_defines" ]; then
 	echo ">> GmSSL $arch already built: $lib (run 'make gmssl-clean' to rebuild)"
 	exit 0
 fi
@@ -146,7 +136,7 @@ mkdir -p "$objdir"
 
 # shellcheck disable=SC2086
 printf '%s\n' $sources | xargs -P "$jobs" -I FILE \
-	cc $defines -O3 -DNDEBUG -fPIC -I"$src/include" -I"$src/src" \
+	cc $defines $symbol_defines -O3 -DNDEBUG -fPIC -I"$src/include" -I"$src/src" \
 	-c "$src/src/FILE.c" -o "$objdir/FILE.o"
 
 ar rcs "$objdir/libgmssl.a" $(printf '%s\n' $sources | sed "s|^|$objdir/|; s|\$|.o|")
@@ -156,9 +146,9 @@ ar rcs "$objdir/libgmssl.a" $(printf '%s\n' $sources | sed "s|^|$objdir/|; s|\$|
 rm -rf "$GmSSL_LIBS/$arch" "$GmSSL_LIBS/include"
 mkdir -p "$GmSSL_LIBS/$arch"
 cp "$objdir/libgmssl.a" "$lib"
-isolate_symbols "$lib"
 cp -r "$src/include" "$GmSSL_LIBS/include"
 printf '%s\n' "$random_source" > "$random_stamp"
+printf '%s\n' "$symbol_defines" > "$symbol_stamp"
 rm -rf "$objdir"
 
 echo ">> GmSSL ready: $GmSSL_LIBS/include + $lib"
