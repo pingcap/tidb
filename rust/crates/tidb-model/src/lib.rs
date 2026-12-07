@@ -89,7 +89,7 @@ pub use job::{
 pub use job_args::{
     fill_roll_back_args_for_add_column, fill_rollback_args_for_add_partition,
     get_add_check_constraint_args, get_add_foreign_key_args, get_alter_index_visibility_args,
-    get_alter_sequence_args, get_alter_table_affinity_args, get_alter_table_attributes_args,
+    get_alter_sequence_args, get_alter_table_affinity_args, get_alter_table_affinity_policy_args, get_alter_table_attributes_args,
     get_alter_table_mode_args, get_alter_table_partition_args, get_alter_table_placement_args,
     get_alter_table_set_region_split_policy_args, get_alter_ttl_info_args,
     get_batch_create_table_args, get_check_constraint_args, get_create_schema_args,
@@ -106,7 +106,7 @@ pub use job_args::{
     get_table_column_args, get_table_partition_args, get_truncate_table_args,
     get_update_tiflash_replica_status_args, index_arg_columnar_index_type,
     get_rename_tables_args_from_v_1, AddCheckConstraintArgs, AddForeignKeyArgs,
-    AlterIndexVisibilityArgs, AlterSequenceArgs, AlterTTLInfoArgs, AlterTableAffinityArgs,
+    AlterIndexVisibilityArgs, AlterSequenceArgs, AlterTTLInfoArgs, AlterTableAffinityArgs, AlterTableAffinityPolicyArgs,
     AlterTableAttributesArgs, AlterTableModeArgs, AlterTablePartitionArgs, AlterTablePlacementArgs,
     AlterTableSetRegionSplitPolicyArgs, BatchCreateTableArgs, CheckConstraintArgs,
     CreateSchemaArgs, CreateTableArgs, RepairTableArgs, DropForeignKeyArgs, DropSchemaArgs, DropTableArgs,

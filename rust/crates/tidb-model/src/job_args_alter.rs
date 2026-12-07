@@ -1219,6 +1219,48 @@ pub fn get_alter_table_affinity_args(
     get_or_decode_args(job)
 }
 
+/// Go master `AlterTableAffinityPolicyArgs` (dae13f380e6): the balance
+/// policy to set and the partitions whose groups take it.
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+pub struct AlterTableAffinityPolicyArgs {
+    /// Go `Policy`: `auto` or `fixed`.
+    #[serde(rename = "policy", default)]
+    pub policy: String,
+    /// Go `PartitionNames`: empty for all the groups of the table; resolved
+    /// to partition IDs when the job runs, after the jobs queued before it.
+    #[serde(rename = "partition_names", default, skip_serializing_if = "Vec::is_empty")]
+    pub partition_names: Vec<CiString>,
+}
+
+impl JobArgs for AlterTableAffinityPolicyArgs {
+    job_args_identity_methods!(AlterTableAffinityPolicy);
+
+    fn get_args_v1(value: Option<&GoShared<Self>>, _job: &Job) -> GoSharedSlice<GoAny> {
+        GoSharedSlice::from_vec(vec![typed_pointer_any(
+            model_type("AlterTableAffinityPolicyArgs", GoTypeKind::Struct),
+            value.cloned(),
+        )])
+    }
+
+    fn decode_v1(job: &mut Job) -> Result<Option<GoShared<Self>>, serde_json::Error> {
+        let value = GoShared::new(Self::default());
+        let mut decoder = V1Decoder::new(job)?;
+        decoder.decode_pointee(
+            &value,
+            model_type("AlterTableAffinityPolicyArgs", GoTypeKind::Struct),
+        )?;
+        decoder.finish(job);
+        Ok(Some(value))
+    }
+}
+
+/// Go master `GetAlterTableAffinityPolicyArgs`.
+pub fn get_alter_table_affinity_policy_args(
+    job: &mut Job,
+) -> Result<Option<GoShared<AlterTableAffinityPolicyArgs>>, serde_json::Error> {
+    get_or_decode_args(job)
+}
+
 /// Go `AlterTableSetRegionSplitPolicyArgs` (untagged fields, written by
 /// their Go names).
 #[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]

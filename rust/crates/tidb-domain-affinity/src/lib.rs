@@ -63,7 +63,8 @@ pub struct AffinityGroup {
     pub leader_store_id: u64,
     /// Go `VoterStoreIDs` (`omitempty`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub voter_store_ids: Vec<u64>,    /// Go `BalancePolicy` (`omitempty`, PD client b76d9768bf02).
+    pub voter_store_ids: Vec<u64>,
+    /// Go `BalancePolicy` (`omitempty`, PD client b76d9768bf02).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub balance_policy: String,
 }

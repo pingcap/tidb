@@ -727,6 +727,7 @@ pub fn build_show_schema(s: &ShowStmt, is_view: bool, is_sequence: bool) -> (Sch
             ("Status", Varchar),
             ("Region_count", LongLong),
             ("Affinity_region_count", LongLong),
+            ("Balance_policy", Varchar),
         ]),
         // Go's switch has no case for these; its `names` stay empty.
         T::None

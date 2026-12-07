@@ -1254,7 +1254,13 @@ pub(super) fn on_truncate_table_partition(
             // definitions also backfills missing groups for untouched
             // partitions (e.g. tables created before PD supported affinity).
             if info.affinity.is_some() {
-                if let Err(error) = crate::ddl_affinity::create_table_affinity_groups_in_pd(&info, &post_definitions) {
+                let inherit_policy_from =
+                    crate::ddl_affinity::affinity_policy_sources_of_truncate_partition(&info, &old_ids, &new_ids);
+                if let Err(error) = crate::ddl_affinity::create_replacement_affinity_groups_in_pd(
+                    &info,
+                    &inherit_policy_from,
+                    &post_definitions,
+                ) {
                     return convert_truncate_table_partition_job2_rollback_job(
                         txn,
                         active,
@@ -1287,7 +1293,13 @@ pub(super) fn on_truncate_table_partition(
             if info.affinity.is_some() && !args.read().affinity_groups_prepared.get() {
                 let mut post_definitions = partition.read().definitions.snapshot();
                 replace_truncate_partitions(&mut post_definitions, &old_ids, &new_ids);
-                if let Err(error) = crate::ddl_affinity::create_table_affinity_groups_in_pd(&info, &post_definitions) {
+                let inherit_policy_from =
+                    crate::ddl_affinity::affinity_policy_sources_of_truncate_partition(&info, &old_ids, &new_ids);
+                if let Err(error) = crate::ddl_affinity::create_replacement_affinity_groups_in_pd(
+                    &info,
+                    &inherit_policy_from,
+                    &post_definitions,
+                ) {
                     return convert_truncate_table_partition_job2_rollback_job(
                         txn,
                         active,
@@ -1399,7 +1411,9 @@ pub(super) fn on_truncate_table_partition(
             // groups. Retry on failure because the replacement is already
             // visible.
             if info.affinity.is_some() && !args.read().affinity_groups_prepared.get() {
-                crate::ddl_affinity::create_table_affinity_groups_in_pd(&info, &[])
+                let inherit_policy_from =
+                    crate::ddl_affinity::affinity_policy_sources_of_truncate_partition(&info, &old_ids, &new_ids);
+                crate::ddl_affinity::create_replacement_affinity_groups_in_pd(&info, &inherit_policy_from, &[])
                     .map_err(|error| pd_step_error(None, error))?;
             }
             // Keep old partition affinity groups until delete-range GC removes

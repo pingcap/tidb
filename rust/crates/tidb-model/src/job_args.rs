@@ -464,6 +464,8 @@ pub enum JobArgsValue {
     AlterTableAttributes(Option<GoShared<AlterTableAttributesArgs>>),
     /// `*model.AlterTableAffinityArgs`, including a typed nil pointer.
     AlterTableAffinity(Option<GoShared<AlterTableAffinityArgs>>),
+    /// `*model.AlterTableAffinityPolicyArgs`, including a typed nil pointer.
+    AlterTableAffinityPolicy(Option<GoShared<AlterTableAffinityPolicyArgs>>),
     /// `*model.AlterTableSetRegionSplitPolicyArgs`, including a typed nil pointer.
     AlterTableSetRegionSplitPolicy(Option<GoShared<AlterTableSetRegionSplitPolicyArgs>>),
     /// `*model.SetTiFlashReplicaArgs`, including a typed nil pointer.
@@ -535,6 +537,7 @@ impl JobArgsValue {
             Self::AlterTablePlacement(value) => job.fill_args(value.clone()),
             Self::AlterTableAttributes(value) => job.fill_args(value.clone()),
             Self::AlterTableAffinity(value) => job.fill_args(value.clone()),
+            Self::AlterTableAffinityPolicy(value) => job.fill_args(value.clone()),
             Self::AlterTableSetRegionSplitPolicy(value) => job.fill_args(value.clone()),
             Self::SetTiFlashReplica(value) => job.fill_args(value.clone()),
             Self::UpdateTiFlashReplicaStatus(value) => job.fill_args(value.clone()),
@@ -593,6 +596,7 @@ impl JobArgsValue {
             Self::AlterTablePlacement(_) => "AlterTablePlacementArgs",
             Self::AlterTableAttributes(_) => "AlterTableAttributesArgs",
             Self::AlterTableAffinity(_) => "AlterTableAffinityArgs",
+            Self::AlterTableAffinityPolicy(_) => "AlterTableAffinityPolicyArgs",
             Self::AlterTableSetRegionSplitPolicy(_) => "AlterTableSetRegionSplitPolicyArgs",
             Self::SetTiFlashReplica(_) => "SetTiFlashReplicaArgs",
             Self::UpdateTiFlashReplicaStatus(_) => "UpdateTiFlashReplicaStatusArgs",
@@ -654,6 +658,7 @@ impl JobArgsValue {
             Self::AlterTablePlacement(value) => value.as_ref().map(GoShared::identity_address),
             Self::AlterTableAttributes(value) => value.as_ref().map(GoShared::identity_address),
             Self::AlterTableAffinity(value) => value.as_ref().map(GoShared::identity_address),
+            Self::AlterTableAffinityPolicy(value) => value.as_ref().map(GoShared::identity_address),
             Self::AlterTableSetRegionSplitPolicy(value) => {
                 value.as_ref().map(GoShared::identity_address)
             }
@@ -860,6 +865,11 @@ impl JobArgsValue {
             .go_json_projection(),
             Self::AlterTableAffinity(value) => GoTypedPointer::new(
                 model_type("AlterTableAffinityArgs", GoTypeKind::Struct),
+                value.clone(),
+            )
+            .go_json_projection(),
+            Self::AlterTableAffinityPolicy(value) => GoTypedPointer::new(
+                model_type("AlterTableAffinityPolicyArgs", GoTypeKind::Struct),
                 value.clone(),
             )
             .go_json_projection(),

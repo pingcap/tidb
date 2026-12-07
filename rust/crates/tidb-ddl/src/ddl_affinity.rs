@@ -16,7 +16,11 @@
 //! option stands for, which the DDL job workers create and delete through
 //! [`tidb_domain_affinity`].
 
-use tidb_domain_affinity::{AffinityGroupKeyRange, AffinityGroups};
+use std::collections::BTreeMap;
+
+use tidb_ddl_build::plan_error::DdlPlanError;
+use tidb_domain_affinity::{AffinityGroupKeyRange, AffinityGroups, PdHttpError};
+use tidb_ast::CiString;
 use tidb_model::{PartitionDefinition, TableInfo};
 
 /// Go `GetTableAffinityGroupID`: `_tidb_t_{tableID}`.
@@ -109,10 +113,23 @@ fn collect_affinity_group_ids(groups: &AffinityGroups) -> Vec<String> {
 
 /// Go `createTableAffinityGroupsInPD`: creates the groups of `table` in PD,
 /// of the given partitions or, with none, of all its partitions. A critical
-/// operation: the caller fails the DDL when it fails. Used by CREATE TABLE,
-/// ALTER TABLE AFFINITY = 'xxx', TRUNCATE TABLE and TRUNCATE PARTITION.
+/// operation: the caller fails the DDL when it fails. Used by CREATE TABLE
+/// and ALTER TABLE AFFINITY = 'xxx'.
 pub fn create_table_affinity_groups_in_pd(
     table: &TableInfo,
+    partition_defs: &[PartitionDefinition],
+) -> Result<(), String> {
+    create_replacement_affinity_groups_in_pd(table, &BTreeMap::new(), partition_defs)
+}
+
+/// Go `createReplacementAffinityGroupsInPD`: creates the groups of `table`
+/// as [`create_table_affinity_groups_in_pd`] does; a new group takes the
+/// balance policy of the group `inherit_policy_from` maps its ID to, so the
+/// groups TRUNCATE creates keep the policies of the groups they replace.
+/// Used by TRUNCATE TABLE and TRUNCATE PARTITION.
+pub fn create_replacement_affinity_groups_in_pd(
+    table: &TableInfo,
+    inherit_policy_from: &BTreeMap<String, String>,
     partition_defs: &[PartitionDefinition],
 ) -> Result<(), String> {
     if table.affinity.is_none() {
@@ -131,9 +148,216 @@ pub fn create_table_affinity_groups_in_pd(
                 "groupIDs",
                 tidb_log::Value::Str(format!("{:?}", collect_affinity_group_ids(&groups))),
             ),
+            tidb_log::Field::new(
+                "inheritPolicyCount",
+                tidb_log::Value::I64(i64::try_from(inherit_policy_from.len()).unwrap_or(i64::MAX)),
+            ),
         ],
     );
-    tidb_domain_affinity::create_groups_if_not_exists(&groups).map_err(|error| error.to_string())
+    tidb_domain_affinity::create_replacement_groups_if_not_exists(&groups, inherit_policy_from)
+        .map_err(|error| error.to_string())
+}
+
+/// Go `affinityPolicySourcesOfTruncateTable`: maps the groups TRUNCATE TABLE
+/// creates for `new_table` to the groups of `old_table` they replace. The
+/// partitions keep their order and get new IDs.
+#[must_use]
+pub fn affinity_policy_sources_of_truncate_table(
+    old_table: &TableInfo,
+    new_table: &TableInfo,
+) -> BTreeMap<String, String> {
+    let (Some(old_affinity), Some(new_affinity)) = (old_table.affinity.as_ref(), new_table.affinity.as_ref()) else {
+        return BTreeMap::new();
+    };
+    let level = new_affinity.read().level.clone();
+    if old_affinity.read().level != level {
+        return BTreeMap::new();
+    }
+    match level.as_str() {
+        // Go `ast.TableAffinityLevelTable`.
+        "table" => BTreeMap::from([(
+            get_table_affinity_group_id(new_table.id),
+            get_table_affinity_group_id(old_table.id),
+        )]),
+        // Go `ast.TableAffinityLevelPartition`.
+        "partition" => {
+            let (Some(old_partition), Some(new_partition)) =
+                (old_table.get_partition_info(), new_table.get_partition_info())
+            else {
+                return BTreeMap::new();
+            };
+            let old_definitions = old_partition.read().definitions.snapshot();
+            let new_definitions = new_partition.read().definitions.snapshot();
+            if old_definitions.len() != new_definitions.len() {
+                return BTreeMap::new();
+            }
+            new_definitions
+                .iter()
+                .zip(old_definitions.iter())
+                .map(|(new_definition, old_definition)| {
+                    (
+                        get_partition_affinity_group_id(new_table.id, new_definition.id),
+                        get_partition_affinity_group_id(old_table.id, old_definition.id),
+                    )
+                })
+                .collect()
+        }
+        _ => BTreeMap::new(),
+    }
+}
+
+/// Go `affinityPolicySourcesOfTruncatePartition`: maps the groups of the
+/// partitions TRUNCATE PARTITION gives the IDs `new_ids` to the groups of the
+/// partitions with the IDs `old_ids`.
+#[must_use]
+pub fn affinity_policy_sources_of_truncate_partition(
+    table: &TableInfo,
+    old_ids: &[i64],
+    new_ids: &[i64],
+) -> BTreeMap<String, String> {
+    let partition_level = table
+        .affinity
+        .as_ref()
+        .is_some_and(|affinity| affinity.read().level == "partition");
+    if !partition_level {
+        return BTreeMap::new();
+    }
+    new_ids
+        .iter()
+        .enumerate()
+        .map(|(i, new_id)| {
+            (
+                get_partition_affinity_group_id(table.id, *new_id),
+                get_partition_affinity_group_id(table.id, old_ids[i]),
+            )
+        })
+        .collect()
+}
+
+/// Go `affinityPolicyGroupIDs`: the IDs of the groups whose balance policy
+/// ALTER TABLE ... AFFINITY_POLICY sets -- all the groups of the table, or
+/// the groups of the named partitions.
+pub fn affinity_policy_group_ids(
+    table: &TableInfo,
+    partition_names: &[CiString],
+) -> Result<Vec<String>, DdlPlanError> {
+    let Some(affinity) = table.affinity.as_ref() else {
+        return Err(DdlPlanError::Source(
+            tidb_dbterror::ERR_CANNOT_SET_AFFINITY_ON_TABLE
+                .fast_gen_by_args(&["AFFINITY_POLICY".into(), "table without AFFINITY".into()]),
+        ));
+    };
+    if partition_names.is_empty() {
+        let groups = build_affinity_group_definitions(table, None).map_err(DdlPlanError::plain_refusal)?;
+        let mut ids = collect_affinity_group_ids(&groups);
+        ids.sort();
+        return Ok(ids);
+    }
+    let level = affinity.read().level.clone();
+    if level != "partition" {
+        return Err(DdlPlanError::Source(tidb_dbterror::ERR_CANNOT_SET_AFFINITY_ON_TABLE.fast_gen_by_args(&[
+            "AFFINITY_POLICY".into(),
+            format!("partition of a table with AFFINITY='{level}'").into(),
+        ])));
+    }
+    partition_names
+        .iter()
+        .map(|name| {
+            tidb_table::partition_routing::find_partition_by_name(table, name.lowercase())
+                .map(|partition_id| get_partition_affinity_group_id(table.id, partition_id))
+                .map_err(DdlPlanError::Source)
+        })
+        .collect()
+}
+
+/// Go `errors.Annotate(err, ...)` over a PD balance-policy error: the
+/// message the job reports, with the cause `errors.Cause` reads.
+#[derive(Debug)]
+pub struct AffinityPolicyError {
+    /// The annotation, when Go annotates the error.
+    annotation: Option<String>,
+    /// Go `errors.Cause(err)`'s source.
+    pub cause: PdHttpError,
+}
+
+impl std::fmt::Display for AffinityPolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.annotation {
+            // Go `errors.Annotate(cause, message)`: "message: cause".
+            Some(annotation) => write!(f, "{annotation}: {}", self.cause),
+            None => self.cause.fmt(f),
+        }
+    }
+}
+
+impl AffinityPolicyError {
+    /// Go `errors.Cause(err) == affinity.ErrPolicyNotSupported`.
+    #[must_use]
+    pub fn is_policy_not_supported(&self) -> bool {
+        matches!(self.cause, PdHttpError::PolicyNotSupported(_))
+    }
+
+    /// Go `affinity.IsRetryablePolicyError(err)`.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        tidb_domain_affinity::is_retryable_policy_error(&self.cause)
+    }
+
+    /// Go `toTError(err)`: a coded cause stays coded (without the
+    /// annotation); any other error is a plain one with the whole text.
+    #[must_use]
+    pub fn into_step_error(self) -> DdlPlanError {
+        fn coded_cause(error: &PdHttpError) -> Option<&str> {
+            match error {
+                PdHttpError::Coded { message, .. } => Some(message),
+                PdHttpError::Status { error, .. } => coded_cause(error),
+                PdHttpError::Message(_) | PdHttpError::GroupNotFound(_) | PdHttpError::PolicyNotSupported(_) => None,
+            }
+        }
+        match coded_cause(&self.cause).and_then(tidb_domain_infosync::pd_http::http_service_error) {
+            Some(coded) => DdlPlanError::Source(coded),
+            None => DdlPlanError::plain_refusal(self.to_string()),
+        }
+    }
+}
+
+/// Go `setAffinityPolicyInPD`: sets the balance policy of the groups of a
+/// table in PD, which stores the policy only there.
+pub fn set_affinity_policy_in_pd(
+    table: &TableInfo,
+    group_ids: &[String],
+    policy: &str,
+) -> Result<(), AffinityPolicyError> {
+    tidb_ddl_logutil::ddl_logger().info(
+        "setting the balance policy of affinity groups in PD",
+        &[
+            tidb_log::Field::new("tableID", tidb_log::Value::I64(table.id)),
+            tidb_log::Field::new("policy", tidb_log::Value::Str(policy.to_owned())),
+            tidb_log::Field::new(
+                "groupCount",
+                tidb_log::Value::I64(i64::try_from(group_ids.len()).unwrap_or(i64::MAX)),
+            ),
+        ],
+    );
+    let Err(cause) = tidb_domain_affinity::update_group_policies_with_retry(group_ids, policy) else {
+        return Ok(());
+    };
+    let annotation = match &cause {
+        PdHttpError::GroupNotFound(_) => {
+            let level = table
+                .affinity
+                .as_ref()
+                .map(|affinity| affinity.read().level.clone())
+                .unwrap_or_default();
+            Some(format!(
+                "an affinity group of table {} does not exist in PD, and ALTER TABLE ... AFFINITY = '{level}' creates the missing groups",
+                table.name.original()
+            ))
+        }
+        PdHttpError::PolicyNotSupported(_) => None,
+        _ => Some("failed to set the balance policy of affinity groups in PD".to_owned()),
+    };
+    Err(AffinityPolicyError { annotation, cause })
 }
 
 /// Go `deleteTableAffinityGroupsWithTimeout`: the deletion rollback and

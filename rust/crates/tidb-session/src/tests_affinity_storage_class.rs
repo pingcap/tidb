@@ -370,7 +370,7 @@ fn show_affinity_lists_only_visible_tables() {
             got.sort();
             let row = |partition: &str| {
                 let mut row = vec!["pub_db".to_owned(), "part_t".to_owned(), partition.to_owned()];
-                row.extend(std::iter::repeat_n("NULL".to_owned(), 5));
+                row.extend(std::iter::repeat_n("NULL".to_owned(), 6));
                 row
             };
             assert_eq!(got, vec![row("p0"), row("p1")], "{sql}");
@@ -393,6 +393,170 @@ fn show_affinity_lists_only_visible_tables() {
     with_role.run("set role affinity_reader").unwrap();
     visible(&mut with_role);
     restore();
+}
+
+/// Go `mockPDCliForAffinity` as `TestShowAffinityColumns` and
+/// `TestShowAffinityNullStatus` script it: answers each lookup from `states`
+/// and records it.
+#[derive(Default)]
+struct ScriptedAffinityClient {
+    states: std::sync::Mutex<tidb_domain_affinity::AffinityGroupStates>,
+    gets: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl tidb_domain_affinity::PdAffinityClient for ScriptedAffinityClient {
+    fn create_affinity_groups(
+        &self,
+        _: &tidb_domain_affinity::AffinityGroups,
+        _: bool,
+        _: &std::collections::BTreeMap<String, String>,
+    ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        unreachable!("SHOW AFFINITY creates no group")
+    }
+    fn get_affinity_groups(
+        &self,
+        ids: &[String],
+    ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        self.gets.lock().unwrap().push(ids.to_vec());
+        let states = self.states.lock().unwrap();
+        Ok(ids.iter().filter_map(|id| states.get(id).map(|state| (id.clone(), state.clone()))).collect())
+    }
+    fn get_affinity_groups_by_prefix(
+        &self,
+        _: &str,
+    ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        unreachable!("SHOW AFFINITY asks for the groups it shows")
+    }
+    fn update_affinity_group_policies(
+        &self,
+        _: &[String],
+        _: &str,
+    ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        unreachable!("SHOW AFFINITY sets no policy")
+    }
+    fn batch_delete_affinity_groups(&self, _: &[String], _: bool) -> Result<(), tidb_domain_affinity::PdHttpError> {
+        unreachable!("SHOW AFFINITY deletes no group")
+    }
+}
+
+fn affinity_state(
+    leader: u64,
+    voters: &[u64],
+    policy: &str,
+    phase: &str,
+    regions: i64,
+    affinity_regions: i64,
+) -> tidb_domain_affinity::AffinityGroupState {
+    let mut state = tidb_domain_affinity::AffinityGroupState::default();
+    state.group.leader_store_id = leader;
+    state.group.voter_store_ids = voters.to_vec();
+    state.group.balance_policy = policy.to_owned();
+    state.phase = phase.to_owned();
+    state.region_count = regions;
+    state.affinity_region_count = affinity_regions;
+    state
+}
+
+fn table_id(session: &mut Session, table: &str) -> i64 {
+    rows(
+        session,
+        &format!("select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = '{table}'"),
+    )[0][0]
+        .parse()
+        .unwrap()
+}
+
+/// Go `TestShowAffinityColumns` (Go master dae13f380e6): the PD state of
+/// each group, `Balance_policy` included -- `auto` when PD reports none --
+/// and a lookup of exactly the shown groups.
+#[test]
+fn show_affinity_columns() {
+    let mut session = Session::new();
+    session.run("create table t1 (id int) affinity='table'").unwrap();
+    let group_id = tidb_ddl::ddl_affinity::get_table_affinity_group_id(table_id(&mut session, "t1"));
+    let client = std::sync::Arc::new(ScriptedAffinityClient::default());
+    client.states.lock().unwrap().insert(group_id.clone(), affinity_state(1, &[1, 2, 3], "", "stable", 10, 9));
+    let restore = tidb_domain_affinity::set_pd_client_for_test(Some(
+        std::sync::Arc::clone(&client) as std::sync::Arc<dyn tidb_domain_affinity::PdAffinityClient>,
+    ));
+    let shown = rows(&mut session, "show affinity");
+    assert_eq!(shown, vec![vec!["test", "t1", "NULL", "1", "1,2,3", "Stable", "10", "9", "auto"]]);
+
+    session
+        .run("create table t2 (id int) affinity='partition' partition by range (id) (partition p0 values less than (100), partition p1 values less than maxvalue)")
+        .unwrap();
+    assert_eq!(rows(&mut session, "show affinity like 't1'"), shown);
+    let partitioned = table_id(&mut session, "t2");
+    let partition_ids: Vec<String> = rows(
+        &mut session,
+        "select tidb_partition_id from information_schema.partitions where table_schema = 'test' and table_name = 't2' order by partition_ordinal_position",
+    )
+    .into_iter()
+    .map(|row| tidb_ddl::ddl_affinity::get_partition_affinity_group_id(partitioned, row[0].parse().unwrap()))
+    .collect();
+    {
+        let mut states = client.states.lock().unwrap();
+        states.insert(partition_ids[0].clone(), affinity_state(1, &[1, 2, 3], "auto", "stable", 10, 9));
+        states.insert(partition_ids[1].clone(), affinity_state(4, &[4, 5, 6], "fixed", "preparing", 20, 7));
+    }
+    let mut got = rows(&mut session, "show affinity like 't2'");
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            vec!["test", "t2", "p0", "1", "1,2,3", "Stable", "10", "9", "auto"],
+            vec!["test", "t2", "p1", "4", "4,5,6", "Preparing", "20", "7", "fixed"],
+        ]
+    );
+    // No matching tables must not issue a PD request (including a full scan).
+    assert!(rows(&mut session, "show affinity like 'missing'").is_empty());
+    assert_eq!(
+        *client.gets.lock().unwrap(),
+        vec![vec![group_id.clone()], vec![group_id], partition_ids]
+    );
+    restore();
+}
+
+/// Go `TestShowAffinityNullStatus` (Go master dae13f380e6): a group PD does
+/// not hold shows native NULL in every PD column, `Balance_policy` included.
+#[test]
+fn show_affinity_null_status() {
+    let mut session = Session::new();
+    session.run("create table t1 (id int) affinity='table'").unwrap();
+    let group_id = tidb_ddl::ddl_affinity::get_table_affinity_group_id(table_id(&mut session, "t1"));
+    let client = std::sync::Arc::new(ScriptedAffinityClient::default());
+    let restore = tidb_domain_affinity::set_pd_client_for_test(Some(
+        std::sync::Arc::clone(&client) as std::sync::Arc<dyn tidb_domain_affinity::PdAffinityClient>,
+    ));
+    let mut row = vec!["test".to_owned(), "t1".to_owned()];
+    row.extend(std::iter::repeat_n("NULL".to_owned(), 7));
+    assert_eq!(rows(&mut session, "show affinity where Balance_policy is null"), vec![row]);
+    assert_eq!(*client.gets.lock().unwrap(), vec![vec![group_id]]);
+    restore();
+}
+
+/// Go `TestShowAffinityCrossDatabaseRename` (Go master dae13f380e6): a
+/// table renamed into another database shows under its new database only.
+#[test]
+fn show_affinity_cross_database_rename() {
+    let mut session = Session::new();
+    for sql in [
+        "create database z_db",
+        "create database a_db",
+        "create table z_db.t1(a int) affinity='table'",
+        "insert into z_db.t1 values(1),(2)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let before = rows(&mut session, "show affinity where Db_name='z_db'");
+    assert_eq!(before.len(), 1);
+    session.run("rename table z_db.t1 to a_db.t1").unwrap();
+    let after = rows(&mut session, "show affinity where Db_name='a_db'");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0][0], "a_db");
+    assert_eq!(before[0][1..], after[0][1..]);
+    assert!(rows(&mut session, "show affinity where Db_name='z_db'").is_empty());
+    assert_eq!(rows(&mut session, "select * from a_db.t1 order by a"), vec![vec!["1"], vec!["2"]]);
 }
 
 /// Go `TestStorageClassAdmission` (8936d7bdcb1): storage-class DDL needs

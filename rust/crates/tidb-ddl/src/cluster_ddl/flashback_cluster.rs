@@ -774,3 +774,19 @@ pub fn flashback_cluster_job(
         id_allocated: true,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go `TestFlashbackSupportedAffinityActions` (Go master dae13f380e6).
+    #[test]
+    fn flashback_supported_affinity_actions() {
+        for action in [
+            ActionType::ACTION_ALTER_TABLE_AFFINITY,
+            ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY,
+        ] {
+            assert!(is_flashback_supported_ddl_action(action), "{action}");
+        }
+    }
+}

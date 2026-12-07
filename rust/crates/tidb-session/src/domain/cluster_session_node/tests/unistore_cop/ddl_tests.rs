@@ -3136,7 +3136,7 @@ fn show_affinity_lists_affinity_tables_as_go_does() {
     let null = "NULL".to_owned();
     let row = |table: &str, partition: &str| {
         let mut row = vec!["test".to_owned(), table.to_owned(), partition.to_owned()];
-        row.extend(std::iter::repeat_n(null.clone(), 5));
+        row.extend(std::iter::repeat_n(null.clone(), 6));
         row
     };
     assert_eq!(

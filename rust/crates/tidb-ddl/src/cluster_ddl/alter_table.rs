@@ -24,7 +24,7 @@ use super::*;
 use tidb_model::JobArgs;
 
 /// The actions [`plan_persisted_alter_table_job_step`] runs.
-pub(crate) const ALTER_TABLE_ACTIONS: [ActionType; 23] = [
+pub(crate) const ALTER_TABLE_ACTIONS: [ActionType; 24] = [
     ActionType::ACTION_MODIFY_TABLE_COMMENT,
     ActionType::ACTION_ALTER_INDEX_VISIBILITY,
     ActionType::ACTION_RENAME_INDEX,
@@ -42,6 +42,7 @@ pub(crate) const ALTER_TABLE_ACTIONS: [ActionType; 23] = [
     ActionType::ACTION_ALTER_TABLE_ATTRIBUTES,
     ActionType::ACTION_ALTER_TABLE_PARTITION_ATTRIBUTES,
     ActionType::ACTION_ALTER_TABLE_AFFINITY,
+    ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY,
     ActionType::ACTION_ALTER_TABLE_SET_REGION_SPLIT_POLICY,
     ActionType::ACTION_SET_TI_FLASH_REPLICA,
     ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS,
@@ -2071,6 +2072,29 @@ pub(super) fn plan_persisted_alter_table_job_step(
             if info.affinity.is_some() {
                 crate::ddl_affinity::create_table_affinity_groups_in_pd(&info, &[])
                     .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
+                if old_affinity.is_none() {
+                    // Creation can reuse groups whose deletion failed when
+                    // affinity was disabled.
+                    let group_ids = crate::ddl_affinity::affinity_policy_group_ids(&info, &[])
+                        .map_err(|error| cancel_ddl_job(active, error))?;
+                    // Older PD versions without the policy API only support
+                    // the default behavior.
+                    match crate::ddl_affinity::set_affinity_policy_in_pd(
+                        &info,
+                        &group_ids,
+                        // Go `ast.TableAffinityPolicyAuto`.
+                        "auto",
+                    ) {
+                        Err(error) if !error.is_policy_not_supported() => {
+                            return Err(if error.is_retryable() {
+                                error.into_step_error()
+                            } else {
+                                cancel_ddl_job(active, error.into_step_error())
+                            });
+                        }
+                        _ => {}
+                    }
+                }
             }
             // The groups of the old level stay until the job commits, because
             // a later failure in this step can still cancel the job and keep
@@ -2078,6 +2102,31 @@ pub(super) fn plan_persisted_alter_table_job_step(
             // deletes them afterwards.
             args.write().old_affinity = old_affinity;
             old_affinity_args = Some(args);
+        }
+        // Go `onAlterTableAffinityPolicy`: sets the balance policy of the
+        // groups of the table, or of some of its partitions, in PD. Setting
+        // it is idempotent, so a retry after an owner change gives the same
+        // result; the table metadata stays as it is.
+        ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY => {
+            let args = tidb_model::get_alter_table_affinity_policy_args(&mut active.job)
+                .map_err(|error| args_error(active, error))?
+                .ok_or_else(|| nil_args(active))?;
+            let (policy, partition_names) = {
+                let args = args.read();
+                (args.policy.clone(), args.partition_names.clone())
+            };
+            // Resolve the groups from the current metadata, which jobs queued
+            // before this one, such as TRUNCATE or ALTER TABLE ... AFFINITY,
+            // may have changed.
+            let group_ids = crate::ddl_affinity::affinity_policy_group_ids(&info, &partition_names)
+                .map_err(|error| cancel_ddl_job(active, error))?;
+            if let Err(error) = crate::ddl_affinity::set_affinity_policy_in_pd(&info, &group_ids, &policy) {
+                return Err(if error.is_retryable() {
+                    error.into_step_error()
+                } else {
+                    cancel_ddl_job(active, error.into_step_error())
+                });
+            }
         }
         // Go `onAlterTableSetRegionSplitPolicy`.
         ActionType::ACTION_ALTER_TABLE_SET_REGION_SPLIT_POLICY => {

@@ -231,3 +231,4 @@ ErrSchemaInReadOnlyMode3989schema:3989Schema '%s' is in read only mode.
 ErrGeneratedColumnNamedFunctionIsNotAllowed3763ddl:3763Expression of generated column '%s' contains a disallowed function: %s.
 ErrMaskingPolicyExists8268ddl:8268Masking policy '%-.192s' already exists
 ErrMaskingPolicyNotExists8269ddl:8269Unknown masking policy '%-.192s'
+ErrInvalidAffinityPolicy8266ddl:8266AFFINITY_POLICY must be 'auto' or 'fixed', got %s

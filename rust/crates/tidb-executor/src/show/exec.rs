@@ -310,6 +310,14 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     }),
                     state.map_or(Datum::Null, |state| Datum::Int(state.region_count)),
                     state.map_or(Datum::Null, |state| Datum::Int(state.affinity_region_count)),
+                    // Go dae13f380e6: PD's policy, `auto` when PD reports none.
+                    state.map_or(Datum::Null, |state| {
+                        text(match state.group.balance_policy.as_str() {
+                            // Go `ast.TableAffinityPolicyAuto`.
+                            "" => "auto",
+                            policy => policy,
+                        })
+                    }),
                 ]
             })
             .collect();

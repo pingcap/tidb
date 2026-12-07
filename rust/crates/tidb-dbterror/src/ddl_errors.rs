@@ -419,6 +419,13 @@ ddl_std_errors! {
     ERR_FORBIDDEN_DDL => errcode::ErrForbiddenDDL,
 }
 
+/// Source `dbterror.ErrInvalidAffinityPolicy` (Go master dae13f380e6).
+pub static ERR_INVALID_AFFINITY_POLICY: LazyLock<TerrorError> = LazyLock::new(|| {
+    CLASS_DDL.new_plain_err(
+        errcode::ErrInvalidAffinityOption,
+        "AFFINITY_POLICY must be 'auto' or 'fixed', got %s",
+    )
+});
 /// Source `dbterror.ErrRunMultiSchemaChanges`.
 pub static ERR_RUN_MULTI_SCHEMA_CHANGES: LazyLock<TerrorError> = LazyLock::new(|| {
     CLASS_DDL.new_plain_err(
@@ -1195,6 +1202,7 @@ pub(crate) fn fixture_entries() -> Vec<(&'static str, &'static TerrorError)> {
             &*ERR_STORAGE_CLASS_INVALID_SPEC,
         ),
         ("ErrInvalidTableAffinity", &*ERR_INVALID_TABLE_AFFINITY),
+        ("ErrInvalidAffinityPolicy", &*ERR_INVALID_AFFINITY_POLICY),
         ("ErrForbiddenDDL", &*ERR_FORBIDDEN_DDL),
         ("ErrRunMultiSchemaChanges", &*ERR_RUN_MULTI_SCHEMA_CHANGES),
         ("ErrOperateSameColumn", &*ERR_OPERATE_SAME_COLUMN),

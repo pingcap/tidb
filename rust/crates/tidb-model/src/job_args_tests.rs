@@ -2193,6 +2193,27 @@ fn materialized_view_job_args_are_go_masters_bytes() {
     );
 }
 
+// Go `TestAlterTableAffinityPolicyArgs` (Go master dae13f380e6).
+#[test]
+fn test_alter_table_affinity_policy_args() {
+    for (policy, partition_names) in [("fixed", vec![]), ("auto", vec![tidb_ast::CiString::new("P0")])] {
+        for version in [JobVersion::V1, JobVersion::V2] {
+            let args = GoShared::new(crate::AlterTableAffinityPolicyArgs {
+                policy: policy.to_owned(),
+                partition_names: partition_names.clone(),
+            });
+            let mut job = encoded_job(version, ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY, args);
+            let decoded = crate::get_alter_table_affinity_policy_args(&mut job).unwrap().unwrap();
+            let decoded = decoded.read();
+            assert_eq!(decoded.policy, policy);
+            let names = |names: &[tidb_ast::CiString]| {
+                names.iter().map(|name| (name.original().to_owned(), name.lowercase().to_owned())).collect::<Vec<_>>()
+            };
+            assert_eq!(names(&decoded.partition_names), names(&partition_names));
+        }
+    }
+}
+
 // Go `TestAlterTableAffinityArgs`.
 #[test]
 fn test_alter_table_affinity_args() {
