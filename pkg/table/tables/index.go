@@ -697,7 +697,9 @@ func GenTempIdxKeyByState(indexInfo *model.IndexInfo, indexKey kv.Key) (key, tem
 		case model.BackfillStateRunning:
 			// Write to the temporary index.
 			tablecodec.IndexKey2TempIndexKey(indexKey)
-			if indexInfo.State == model.StateDeleteOnly {
+			// Transactions in DeleteOnly/WriteOnly commit before the backfill snapshot,
+			// so their temp index writes must not be replayed on merge.
+			if indexInfo.State == model.StateDeleteOnly || indexInfo.State == model.StateWriteOnly {
 				return nil, indexKey, tablecodec.TempIndexKeyTypeDelete
 			}
 			return nil, indexKey, tablecodec.TempIndexKeyTypeBackfill
