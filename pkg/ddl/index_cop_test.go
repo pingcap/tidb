@@ -169,7 +169,7 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	require.NotNil(t, nameIdx)
 	multiCopCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tblInfo, []*model.IndexInfo{mvIdx, nameIdx}, "")
 	require.NoError(t, err)
-	require.Len(t, multiCopCtx.GetBase().ScanColumnInfos, 4) // id, j, _v_mv, _v_name
+	require.Len(t, multiCopCtx.GetBase().ScanColumnInfos, 4)   // id, j, _v_mv, _v_name
 	require.Len(t, multiCopCtx.GetBase().ProjectionPBExprs, 5) // id, _v_mv, _v_name, tags, name
 
 	// Verify JSON_LENGTH(j) also pushes down via ProjectionBenefitsFromPushedDown.
