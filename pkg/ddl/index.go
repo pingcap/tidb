@@ -1982,6 +1982,7 @@ func checkIfTableReorgWorkCanSkip(
 	}
 	// Without MDL, an in-flight async-commit/1PC write-only transaction may commit
 	// after schema sync; re-probe after the safe window before skipping reorg.
+	failpoint.InjectCall("beforeDelayForAsyncCommitInSkipCheck")
 	delayForAsyncCommit()
 	return probeEmpty()
 }

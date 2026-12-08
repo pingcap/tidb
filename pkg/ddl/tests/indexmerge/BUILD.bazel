@@ -21,7 +21,6 @@ go_test(
         "//pkg/kv",
         "//pkg/meta/autoid",
         "//pkg/meta/model",
-        "//pkg/session/txninfo",
         "//pkg/tablecodec",
         "//pkg/testkit",
         "//pkg/testkit/testfailpoint",

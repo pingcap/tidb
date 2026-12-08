@@ -15,6 +15,8 @@
 package indexmergetest
 
 import (
+	"errors"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -30,7 +32,6 @@ import (
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/session/txninfo"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -1153,7 +1154,7 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 		restoreCfg := config.RestoreFunc()
 		defer restoreCfg()
 		config.UpdateGlobal(func(conf *config.Config) {
-			conf.TiKVClient.AsyncCommit.SafeWindow = 600 * time.Millisecond
+			conf.TiKVClient.AsyncCommit.SafeWindow = time.Second
 		})
 
 		tk := testkit.NewTestKit(t, store)
@@ -1167,16 +1168,22 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 
 		tk.MustExec("drop table if exists t")
 		tk.MustExec("create table t(a int primary key, b int)")
+		tblID, err := strconv.ParseInt(
+			tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 't'").Rows()[0][0].(string),
+			10, 64,
+		)
+		require.NoError(t, err)
 
 		var (
-			mu            sync.Mutex
-			callbackErr   error
-			started       atomic.Bool
-			commitStarted atomic.Bool
-			released      atomic.Bool
-			skipped       atomic.Bool
-			commitDone    = make(chan error, 1)
-			releaseDone   = make(chan struct{})
+			mu                sync.Mutex
+			callbackErr       error
+			started           atomic.Bool
+			commitStarted     atomic.Bool
+			released          atomic.Bool
+			skipped           atomic.Bool
+			schemaCheckedOnce sync.Once
+			schemaChecked     = make(chan struct{})
+			commitDone        = make(chan error, 1)
 		)
 		setErr := func(err error) {
 			if err == nil {
@@ -1190,9 +1197,22 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 		}
 		defer func() {
 			_ = failpoint.Disable("tikvclient/beforePrewrite")
+			if commitStarted.Load() && !released.Load() {
+				select {
+				case <-commitDone:
+				case <-time.After(10 * time.Second):
+				}
+			}
 		}()
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterCheckTableReorgCanSkip", func() {
 			skipped.Store(true)
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/domain/afterSchemaCheckSucc", func(tableIDs []int64) {
+			if commitStarted.Load() && slices.Contains(tableIDs, tblID) {
+				schemaCheckedOnce.Do(func() {
+					close(schemaChecked)
+				})
+			}
 		})
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, _ int64) {
 			if job.SchemaState != model.StateWriteOnly || started.Swap(true) {
@@ -1218,43 +1238,36 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 			go func() {
 				commitDone <- execSQL(tkX, "commit")
 			}()
-			deadline := time.Now().Add(5 * time.Second)
-			for time.Now().Before(deadline) {
-				if info := tkX.Session().TxnInfo(); info != nil && info.State == txninfo.TxnCommitting {
-					break
-				}
-				time.Sleep(5 * time.Millisecond)
+			select {
+			case <-schemaChecked:
+			case <-time.After(10 * time.Second):
+				setErr(errors.New("timed out waiting for WriteOnly commit schema check"))
 			}
-			// Let the 1PC/async-commit transaction finish schema validation and pause at beforePrewrite.
-			time.Sleep(50 * time.Millisecond)
 		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
-			if job.SchemaState != model.StateWriteReorganization || released.Swap(true) {
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeDelayForAsyncCommitInSkipCheck", func() {
+			if released.Swap(true) {
 				return
 			}
-			// Release the in-flight WriteOnly commit after the reorg step has started so that
-			// skipping delayForAsyncCommit() or reusing w.sess's StartTS misses the row.
-			go func() {
-				defer close(releaseDone)
-				time.Sleep(100 * time.Millisecond)
-				setErr(failpoint.Disable("tikvclient/beforePrewrite"))
-			}()
+			// Release and finish the in-flight WriteOnly commit only after the first
+			// empty-table probe has returned empty, so the second probe after
+			// delayForAsyncCommit() is required to observe the row.
+			if err := failpoint.Disable("tikvclient/beforePrewrite"); err != nil {
+				setErr(err)
+				return
+			}
+			select {
+			case err := <-commitDone:
+				setErr(err)
+			case <-time.After(10 * time.Second):
+				setErr(errors.New("timed out waiting for WriteOnly commit"))
+			}
 		})
 		tk.MustExec("alter table t add index idx(b)")
-		if released.Load() {
-			<-releaseDone
-		}
 		mu.Lock()
-		err := callbackErr
+		err = callbackErr
 		mu.Unlock()
 		require.NoError(t, err)
 		require.True(t, commitStarted.Load())
-		select {
-		case err := <-commitDone:
-			require.NoError(t, err)
-		case <-time.After(10 * time.Second):
-			require.FailNow(t, "timed out waiting for WriteOnly commit")
-		}
 		require.True(t, released.Load())
 		require.False(t, skipped.Load())
 		tk.MustQuery("select b from t use index (idx)").Check(testkit.Rows("1"))
