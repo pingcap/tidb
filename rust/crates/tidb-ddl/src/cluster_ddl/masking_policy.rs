@@ -140,7 +140,6 @@ fn query_masking_policies_from_sys_table(
     condition: &str,
     args: &[SqlArg<'_>],
 ) -> Result<Vec<MaskingPolicyInfo>, MysqlError> {
-    txn.set_masking_policy_txn();
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMissingMaskingPolicySysTable").is_some() {
         return Err(MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
@@ -309,7 +308,6 @@ fn insert_masking_policy_into_sys_table(
 ) -> Result<(), MysqlError> {
     // Go: the internal SQL can flush earlier step writes; any later error
     // discards the whole step.
-    txn.set_must_rollback_txn_on_error();
     const INSERT_SQL: &str = "INSERT INTO mysql.tidb_masking_policy \
         (policy_name, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by) \
         VALUES (%?, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?)";
@@ -353,7 +351,6 @@ fn update_masking_policy_in_sys_table(
 ) -> Result<(), MysqlError> {
     // Go: the internal SQL can flush earlier step writes; any later error
     // discards the whole step.
-    txn.set_must_rollback_txn_on_error();
     mock_masking_policy_update_error()?;
     const UPDATE_SQL: &str = "UPDATE mysql.tidb_masking_policy \
         SET policy_name = %?, db_name = %?, table_name = %?, table_id = %?, column_name = %?, column_id = %?, \
@@ -387,7 +384,6 @@ fn update_masking_policy_in_sys_table(
 fn delete_masking_policy_from_sys_table(txn: &JobTxn<'_>, policy_id: i64) -> Result<(), MysqlError> {
     // Go: the internal SQL can flush earlier step writes; any later error
     // discards the whole step.
-    txn.set_must_rollback_txn_on_error();
     execute(
         txn,
         "DELETE FROM mysql.tidb_masking_policy WHERE policy_id = %?",
@@ -479,7 +475,6 @@ pub(super) fn restore_masking_policies_for_recovered_table(
         policy.column_name = column.read().name.clone();
         policy.expression = normalize_masking_policy_expr_column_names(&policy.expression)
             .map_err(DdlPlanError::plain_refusal)?;
-        txn.set_masking_policy_txn();
         insert_masking_policy_into_sys_table(txn, &mut policy)
             .map_err(DdlPlanError::from_mysql_error)?;
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockRestoreMaskingPolicyError")
@@ -501,8 +496,6 @@ pub(super) fn drop_masking_policies_by_db_name(
 ) -> Result<(), MysqlError> {
     // Go: the internal SQL can flush earlier step writes; any later error
     // discards the whole step.
-    txn.set_must_rollback_txn_on_error();
-    txn.set_masking_policy_txn();
     match txn.execute(
         "DELETE FROM mysql.tidb_masking_policy WHERE LOWER(db_name) = %?",
         "drop-masking-policies-by-db",
@@ -534,7 +527,6 @@ pub(super) fn update_masking_policy_table_id(
         WHERE policy_id = %?";
     let now = chrono::Utc::now().naive_utc();
     for policy in policies {
-        txn.set_must_rollback_txn_on_error();
         mock_masking_policy_update_error().map_err(DdlPlanError::from_mysql_error)?;
         execute(
             txn,
@@ -600,7 +592,6 @@ fn update_masking_policy_names_in_sys_table(
     txn: &JobTxn<'_>,
     policy: &MaskingPolicyInfo,
 ) -> Result<(), MysqlError> {
-    txn.set_must_rollback_txn_on_error();
     mock_masking_policy_update_error()?;
     const UPDATE_SQL: &str = "UPDATE mysql.tidb_masking_policy \
         SET db_name = %?, table_name = %?, expression = %?, updated_at = %? \

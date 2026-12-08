@@ -567,6 +567,9 @@ struct SubJobStep {
     /// Go `runStepResult.panicked`: the proxy's step panicked, which the
     /// inner `runOneJobStep` recovers without counting it on the job.
     panicked: bool,
+    /// Go `runStepResult.outcome`: the outcome the proxy's step set, which
+    /// the inner `runOneJobStep` captures and clears for the parent.
+    outcome: Option<super::step_savepoint::StepOutcome>,
 }
 
 /// Go `runOneJobStep` on a sub-job's proxy job.
@@ -603,12 +606,26 @@ fn run_sub_job_step(
     let ddl_job_id = proxy.job.id;
     // Go `runOneJobStep` on the proxy job, under its own recover: an inner
     // step's panic is the step's result, not counted on the job.
+    // Go `runOneJobStep` (741a24acaf2): the step's outcome starts empty and
+    // is captured into its result; the parent's outcome is restored.
+    let prev_outcome =
+        txn.session().step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     let planned = super::recover_ddl_action(|| {
         run_sub_job_step_body(txn, catalog, &mut proxy, seq, start_ts, outcomes, worker)
     });
+    let outcome = std::mem::replace(
+        &mut *txn.session().step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        prev_outcome,
+    );
     match planned {
-        Ok((step, run_error)) => SubJobStep { proxy, step, run_error, panicked: false },
-        Err(()) => SubJobStep { proxy, step: job_control_step_for(ddl_job_id), run_error: None, panicked: true },
+        Ok((step, run_error)) => SubJobStep { proxy, step, run_error, panicked: false, outcome },
+        Err(()) => SubJobStep {
+            proxy,
+            step: job_control_step_for(ddl_job_id),
+            run_error: None,
+            panicked: true,
+            outcome,
+        },
     }
 }
 
@@ -792,17 +809,22 @@ fn resolve_panicked_sub_job_err(
 }
 
 /// Go `jobCtx.stepOutcome = outcome`.
-fn set_step_outcome(txn: &JobTxn<'_>, outcome: super::step_savepoint::StepOutcome) {
-    *txn.session().step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+use super::step_savepoint::set_step_outcome;
+
+/// Go `discardStepOutcome(err, nil)` with `outcome.panicked = true`.
+fn panicked_step_outcome(err: DdlPlanError) -> super::step_savepoint::StepOutcome {
+    let mut outcome = super::step_savepoint::discard_step_outcome(Some(err), None);
+    outcome.panicked = true;
+    outcome
 }
 
 /// Go `preserveRetryableSubJobProgress`.
 fn preserve_retryable_sub_job_progress(
     restored: &mut Job,
-    post_step: &Job,
     sub_idx: usize,
     prev_snapshot_ver: u64,
     post_sub: &SubJob,
+    run_job_err: Option<&DdlPlanError>,
 ) {
     let Some(dst_sub) = restored
         .multi_schema_info
@@ -811,27 +833,14 @@ fn preserve_retryable_sub_job_progress(
     else {
         return;
     };
-    if prev_snapshot_ver != 0 && post_sub.snapshot_version == 0 {
+    let reorg_element_not_exist = matches!(
+        run_job_err,
+        Some(DdlPlanError::Source(error))
+            if tidb_meta::meta_errors::ERR_DDL_REORG_ELEMENT_NOT_EXIST.equal(Some(error))
+    );
+    if reorg_element_not_exist && prev_snapshot_ver != 0 && post_sub.snapshot_version == 0 {
         // getReorgInfo clears SnapshotVer when the reorg handle must be rebuilt.
         dst_sub.write().snapshot_version = 0;
-    }
-    if !post_sub.is_normal() {
-        return;
-    }
-    // Preserve out-of-transaction reorg warnings across entry-baseline step
-    // rollbacks. Keep the entry RowCount instead of the post-step one:
-    // mysql.tidb_ddl_reorg checkpoints start_key only periodically, so
-    // persisting an uncheckpointed RowCount would double-count replayed
-    // ranges on retry.
-    if let (Some(restored_meta), Some(post_meta)) = (&restored.reorg_meta, &post_step.reorg_meta) {
-        let post_meta = post_meta.read();
-        let mut restored_meta = restored_meta.write();
-        if let Some(warnings) = &post_meta.warnings {
-            restored_meta.warnings = Some(GoShared::new(warnings.read().clone()));
-        }
-        if let Some(warnings_count) = &post_meta.warnings_count {
-            restored_meta.warnings_count = Some(GoShared::new(warnings_count.read().clone()));
-        }
     }
 }
 
@@ -859,6 +868,7 @@ fn discard_revertible_sub_job_failure(
     run_error: Option<DdlPlanError>,
     panicked: bool,
 ) -> DdlPlanError {
+    let run_error_for_delta = run_error.clone();
     let err = if panicked {
         // A panic in a revertible sub-job transitions the parent to rollback.
         sub.write().state = JobState::CANCELLING;
@@ -875,24 +885,41 @@ fn discard_revertible_sub_job_failure(
     let failed_sub_err = proxy_job.error.clone().unwrap_or_else(|| GoShared::new(err.to_job_error()));
     let post_sub = sub.read().clone();
     handle_revertible_exception(job, sub_jobs, sub, Some(failed_sub_err.clone()));
-    set_step_outcome(
-        txn,
-        super::step_savepoint::discard_step_outcome(
+    let res_err = run_error_for_delta;
+    let mut outcome = super::step_savepoint::discard_step_outcome(
             Some(err.clone()),
-            Some(Box::new(move |restored: &mut Job, post_step: &Job| {
+            Some(Box::new(move |restored: &mut Job, _post_step: &Job| {
                 if !panicked {
-                    preserve_retryable_sub_job_progress(restored, post_step, sub_idx, prev_snapshot_ver, &post_sub);
+                    preserve_retryable_sub_job_progress(restored, sub_idx, prev_snapshot_ver, &post_sub, res_err.as_ref());
                 }
                 if !post_sub.is_normal() && restored.multi_schema_info.is_some() {
                     let restored_subs = sub_jobs_of(restored);
+                    if let Some(dst_sub) = restored_subs.get(sub_idx) {
+                        let mut dst_sub = dst_sub.write();
+                        if post_sub.state == JobState::CANCELLED
+                            || (post_sub.state == JobState::ROLLINGBACK && dst_sub.schema_state != SchemaState::NONE)
+                        {
+                            // Keep Rollingback when the failed sub-job
+                            // already published non-public metadata in an
+                            // earlier step (e.g. ActionAddForeignKey in
+                            // StateWriteOnly, whose cancel handler rolls
+                            // forward instead of dropping the FK). Sub-jobs
+                            // still at StateNone fall through to Cancelling
+                            // so convertJob2RollbackJob can cancel them
+                            // directly without publishing a no-op rollback
+                            // schema version.
+                            dst_sub.state = post_sub.state;
+                        }
+                    }
                     let mut failed = SubJob::default();
                     failed.state = post_sub.state;
                     let failed = GoShared::new(failed);
                     handle_revertible_exception(restored, &restored_subs, &failed, Some(failed_sub_err));
                 }
             })),
-        ),
-    );
+        );
+    outcome.panicked = panicked;
+    set_step_outcome(txn, outcome);
     err
 }
 
@@ -930,6 +957,7 @@ pub(super) fn on_multi_schema_change(
                     mut step,
                     run_error,
                     panicked,
+                    ..
                 } = run_sub_job_step(
                     txn,
                     catalog,
@@ -951,7 +979,7 @@ pub(super) fn on_multi_schema_change(
                         DdlPlanError::Source(tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone()),
                         &[proxy.job.error.clone(), active.job.error.clone()],
                     );
-                    set_step_outcome(txn, super::step_savepoint::discard_step_outcome(Some(err.clone()), None));
+                    set_step_outcome(txn, panicked_step_outcome(err.clone()));
                     return Err(err);
                 }
                 if step.reorg.is_some() {
@@ -999,6 +1027,7 @@ pub(super) fn on_multi_schema_change(
                 mut step,
                 run_error,
                 panicked,
+                outcome: sub_outcome,
             } = run_sub_job_step(
                 txn,
                 catalog,
@@ -1010,6 +1039,7 @@ pub(super) fn on_multi_schema_change(
                 outcomes,
                 worker,
             );
+            let sub_kept_rollback = sub_outcome.as_ref().is_some_and(|outcome| !outcome.discard_writes);
             update_parent_job_from_proxy(&active.job, &proxy.job);
             if step.reorg.is_some() {
                 return Ok(step);
@@ -1033,31 +1063,20 @@ pub(super) fn on_multi_schema_change(
                 return Ok(step);
             }
             handle_revertible_exception(&mut active.job, &sub_jobs, sub, proxy.job.error.clone());
-            let must_discard = txn
-                .session()
-                .step_ctx
-                .must_rollback_txn_on_error
-                .load(std::sync::atomic::Ordering::Acquire)
-                || txn
-                    .session()
-                    .step_ctx
-                    .masking_policy_txn
-                    .load(std::sync::atomic::Ordering::Acquire);
             let sub_normal = sub.read().is_normal();
             let sub_cancelled = sub.read().state == JobState::CANCELLED;
             let sub_rollingback = sub.read().state == JobState::ROLLINGBACK;
             if run_error.is_none()
                 && !active.job.is_cancelled()
                 && !(proxy.job.error.is_some() && sub_cancelled)
-                && !(must_discard && (proxy.job.error.is_some() || !sub_normal))
             {
                 let update_raw_args = step.update_raw_args || !sub_normal;
                 set_step_outcome(txn, super::step_savepoint::keep_step_outcome(ver, update_raw_args, None));
                 step.update_raw_args = update_raw_args;
                 return Ok(step);
             }
-            if run_error.is_some() && sub_rollingback && !must_discard {
-                set_step_outcome(txn, super::step_savepoint::keep_step_outcome(ver, true, run_error.clone()));
+            if run_error.is_some() && sub_rollingback && sub_kept_rollback {
+                set_step_outcome(txn, super::step_savepoint::keep_step_outcome(ver, true, None));
                 step.update_raw_args = true;
                 step.run_error = run_error;
                 return Ok(step);
@@ -1107,6 +1126,7 @@ pub(super) fn on_multi_schema_change(
                 step,
                 run_error,
                 panicked,
+                ..
             } = run_sub_job_step(
                 &mut subs,
                 catalog,
@@ -1262,6 +1282,7 @@ pub(super) fn on_multi_schema_change(
             mut step,
             run_error,
             panicked,
+            ..
         } = run_sub_job_step(
             txn,
             catalog,
@@ -1289,7 +1310,7 @@ pub(super) fn on_multi_schema_change(
                 DdlPlanError::plain_refusal("panic in handling DDL logic"),
                 &[proxy.job.error.clone()],
             );
-            set_step_outcome(txn, super::step_savepoint::discard_step_outcome(Some(err.clone()), None));
+            set_step_outcome(txn, panicked_step_outcome(err.clone()));
             return Err(err);
         }
         if promote_proxy_kv_disk_full_pause(

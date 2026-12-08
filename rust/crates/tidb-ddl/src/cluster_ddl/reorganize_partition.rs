@@ -1379,6 +1379,7 @@ fn rollback_reorganize_partition_with_err(
     let database_id = active.job.schema_id;
     let write = reorg_table_step(txn, active, database_id, &info, start_ts)?;
     active.job.state = JobState::ROLLINGBACK;
+    super::step_savepoint::keep_rollback_transition(txn, write.schema_version);
     Ok(PersistedDdlActionStep {
         write,
         update_raw_args: true,

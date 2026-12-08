@@ -44,6 +44,7 @@ pub(crate) type ApplyJobDelta = Box<dyn FnOnce(&mut Job, &Job) + Send>;
 pub(crate) struct StepOutcome {
     pub(crate) discard_writes: bool,
     pub(crate) restore_entry_job: bool,
+    pub(crate) panicked: bool,
     pub(crate) finish: StepFinishAction,
     pub(crate) schema_ver: i64,
     pub(crate) update_raw_args: bool,
@@ -56,6 +57,7 @@ impl std::fmt::Debug for StepOutcome {
         f.debug_struct("StepOutcome")
             .field("discard_writes", &self.discard_writes)
             .field("restore_entry_job", &self.restore_entry_job)
+            .field("panicked", &self.panicked)
             .field("finish", &self.finish)
             .field("schema_ver", &self.schema_ver)
             .field("update_raw_args", &self.update_raw_args)
@@ -70,6 +72,7 @@ pub(crate) fn keep_step_outcome(schema_ver: i64, update_raw_args: bool, err: Opt
     StepOutcome {
         discard_writes: false,
         restore_entry_job: false,
+        panicked: false,
         finish: StepFinishAction::UpdateJob,
         schema_ver,
         update_raw_args,
@@ -78,11 +81,24 @@ pub(crate) fn keep_step_outcome(schema_ver: i64, update_raw_args: bool, err: Opt
     }
 }
 
+/// Go `keepRollbackTransition`: a step that has intentionally published
+/// rollback metadata and a schema version before returning its trigger
+/// error keeps those writes and syncs `schema_ver`.
+pub(crate) fn keep_rollback_transition(txn: &crate::job_txn::JobTxn<'_>, schema_ver: i64) {
+    set_step_outcome(txn, keep_step_outcome(schema_ver, true, None));
+}
+
+/// Go `jobCtx.stepOutcome = outcome`.
+pub(crate) fn set_step_outcome(txn: &crate::job_txn::JobTxn<'_>, outcome: StepOutcome) {
+    *txn.session().step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+}
+
 /// Go `discardStepOutcome`.
 pub(crate) fn discard_step_outcome(err: Option<DdlPlanError>, apply_delta: Option<ApplyJobDelta>) -> StepOutcome {
     StepOutcome {
         discard_writes: true,
         restore_entry_job: true,
+        panicked: false,
         finish: StepFinishAction::UpdateJob,
         schema_ver: 0,
         update_raw_args: false,
@@ -98,17 +114,26 @@ pub(crate) struct RunStepResult {
     pub(crate) update_raw_args: bool,
     pub(crate) panicked: bool,
     pub(crate) err: Option<DdlPlanError>,
+    /// The step's explicit outcome (Go `jobCtx.stepOutcome` as
+    /// `runOneJobStep` captured it).
+    pub(crate) outcome: Option<StepOutcome>,
 }
 
 /// Go `stepSavepoint.restoreJob`: the entry job decoded from its bytes, with
 /// the post-step diagnostics and the outcome's delta applied.
-pub(crate) fn restore_job(entry_job_bytes: &[u8], post_step: &Job, apply_delta: Option<ApplyJobDelta>) -> Result<Job, DdlPlanError> {
+pub(crate) fn restore_job(
+    entry_job_bytes: &[u8],
+    post_step: &Job,
+    run_job_err: Option<&DdlPlanError>,
+    panicked: bool,
+    apply_delta: Option<ApplyJobDelta>,
+) -> Result<Job, DdlPlanError> {
     if entry_job_bytes.is_empty() {
         return Ok(post_step.clone());
     }
     let mut restored = Job::default();
     restored.decode(entry_job_bytes).map_err(|error| DdlPlanError::Encode(error.to_string()))?;
-    apply_aborted_step_diagnostics(&mut restored, post_step);
+    apply_aborted_step_diagnostics(&mut restored, post_step, run_job_err, panicked);
     if let Some(apply_delta) = apply_delta {
         apply_delta(&mut restored, post_step);
     }
@@ -123,24 +148,78 @@ pub(crate) fn is_terminal_analyze_state(state: i8) -> bool {
 /// Go `applyAbortedStepDiagnostics`: transfers the post-step error
 /// accounting and durable runtime choices from `post_step` onto the decoded
 /// entry baseline.
-pub(crate) fn apply_aborted_step_diagnostics(restored: &mut Job, post_step: &Job) {
+pub(crate) fn apply_aborted_step_diagnostics(
+    restored: &mut Job,
+    post_step: &Job,
+    run_job_err: Option<&DdlPlanError>,
+    panicked: bool,
+) {
     restored.error = post_step.error.clone();
     restored.error_count = post_step.error_count;
     restored.real_start_ts = post_step.real_start_ts;
     restored.last_schema_version = 0;
-    if let (Some(restored_meta), Some(post_meta)) = (&restored.reorg_meta, &post_step.reorg_meta) {
+    fn ensure_reorg_meta(restored: &mut Job) -> GoShared<tidb_model::DDLReorgMeta> {
+        restored.reorg_meta.get_or_insert_with(|| GoShared::new(tidb_model::DDLReorgMeta::default())).clone()
+    }
+    if let Some(post_meta) = &post_step.reorg_meta {
         let post_meta = post_meta.read();
-        let mut restored_meta = restored_meta.write();
         if post_meta.use_cloud_storage {
-            restored_meta.use_cloud_storage = true;
+            ensure_reorg_meta(restored).write().use_cloud_storage = true;
         }
-        if !is_terminal_analyze_state(restored_meta.analyze_state) && is_terminal_analyze_state(post_meta.analyze_state) {
-            restored_meta.analyze_state = post_meta.analyze_state;
+        let restored_terminal =
+            restored.reorg_meta.as_ref().is_some_and(|meta| is_terminal_analyze_state(meta.read().analyze_state));
+        if !restored_terminal && is_terminal_analyze_state(post_meta.analyze_state) {
+            ensure_reorg_meta(restored).write().analyze_state = post_meta.analyze_state;
         }
+    }
+    if !panicked && !post_step.is_rollingback() && !post_step.is_cancelling() && !post_step.is_cancelled() {
+        if post_step.get_row_count() > restored.get_row_count() {
+            // Preserve standalone reorg row counts already recorded by
+            // runReorgJob after out-of-transaction checkpoints (such as
+            // completed partitions).
+            restored.set_row_count(post_step.get_row_count());
+        }
+        if let Some(post_meta) = &post_step.reorg_meta {
+            let post_meta = post_meta.read();
+            let has_warnings = post_meta.warnings.as_ref().is_some_and(|warnings| !warnings.read().is_empty());
+            let has_counts = post_meta.warnings_count.as_ref().is_some_and(|counts| !counts.read().is_empty());
+            if restored.reorg_meta.is_some() || has_warnings || has_counts {
+                let reorg_meta = ensure_reorg_meta(restored);
+                let mut reorg_meta = reorg_meta.write();
+                if let Some(warnings) = &post_meta.warnings {
+                    reorg_meta.warnings = Some(GoShared::new(warnings.read().clone()));
+                }
+                if let Some(counts) = &post_meta.warnings_count {
+                    reorg_meta.warnings_count = Some(GoShared::new(counts.read().clone()));
+                }
+            }
+        }
+    }
+    let reorg_element_not_exist = matches!(
+        run_job_err,
+        Some(DdlPlanError::Source(error))
+            if tidb_meta::meta_errors::ERR_DDL_REORG_ELEMENT_NOT_EXIST.equal(Some(error))
+    );
+    if !panicked && reorg_element_not_exist && restored.snapshot_version != 0 && post_step.snapshot_version == 0 {
+        // Keep the recovery reset from getReorgInfo so the next step
+        // recreates the missing reorg handle instead of looping on
+        // ErrDDLReorgElementNotExist.
+        restored.snapshot_version = 0;
+    }
+    if restored.type_ == tidb_model::ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY
+        && post_step.schema_state == tidb_model::SchemaState::PENDING_READ_ONLY
+        && !post_step.is_cancelled()
+    {
+        // ALTER SCHEMA READ ONLY records the attempted change in SchemaState
+        // so cancellation runs rollbackModifySchemaReadOnly even after a
+        // failed or panicked step.
+        restored.schema_state = tidb_model::SchemaState::PENDING_READ_ONLY;
     }
     if post_step.is_cancelling() || post_step.is_cancelled() {
         restored.state = post_step.state;
         restored.admin_operator = post_step.admin_operator;
+    } else if !panicked && post_step.is_rollingback() {
+        restored.state = JobState::ROLLINGBACK;
     } else if (restored.is_queueing() || restored.state == JobState::NONE)
         && !post_step.is_queueing()
         && post_step.state != JobState::NONE
@@ -156,42 +235,31 @@ pub(crate) fn apply_aborted_step_diagnostics(restored: &mut Job, post_step: &Job
     }
 }
 
-/// Go `usesStepOutcomeContract`: the actions whose default outcome follows
-/// the step's result.
-pub(crate) fn uses_step_outcome_contract(job: &Job) -> bool {
-    job.type_ == tidb_model::ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE
-        || job.type_ == tidb_model::ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL
-        || job.type_ == tidb_model::ActionType::ACTION_MULTI_SCHEMA_CHANGE
-}
-
-/// Go `resolveStepOutcome`: the outcome the step concludes with, `None` for
-/// the legacy path.
-pub(crate) fn resolve_step_outcome(job: &Job, explicit: Option<StepOutcome>, res: RunStepResult) -> Option<StepOutcome> {
+/// Go `resolveStepOutcome`: the outcome every step concludes with.
+pub(crate) fn resolve_step_outcome(job: &Job, res: RunStepResult) -> StepOutcome {
     if res.panicked {
         let mut outcome = discard_step_outcome(res.err, None);
+        outcome.panicked = true;
         if job.is_cancelled() {
             outcome.finish = StepFinishAction::FinalizeJob;
         }
-        return Some(outcome);
+        return outcome;
     }
-    if let Some(mut outcome) = explicit {
+    if let Some(mut outcome) = res.outcome {
         if job.is_cancelled() && outcome.finish == StepFinishAction::UpdateJob && outcome.discard_writes {
             outcome.finish = StepFinishAction::FinalizeJob;
         }
-        return Some(outcome);
-    }
-    if !uses_step_outcome_contract(job) {
-        return None;
+        return outcome;
     }
     if job.is_cancelled() {
         let mut outcome = discard_step_outcome(None, None);
         outcome.finish = StepFinishAction::FinalizeJob;
-        return Some(outcome);
+        return outcome;
     }
     if res.err.is_some() {
-        return Some(discard_step_outcome(res.err, None));
+        return discard_step_outcome(res.err, None);
     }
-    Some(keep_step_outcome(res.ver, res.update_raw_args, None))
+    keep_step_outcome(res.ver, res.update_raw_args, None)
 }
 
 #[cfg(test)]

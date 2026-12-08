@@ -1608,6 +1608,7 @@ fn convert_truncate_table_partition_job2_rollback_job(
         }
         let write = update_version_and_table_info(txn, active, active.job.schema_id, info, true, start_ts)?;
         active.job.state = JobState::ROLLINGBACK;
+        super::step_savepoint::keep_rollback_transition(txn, write.schema_version);
         return Ok(PersistedDdlActionStep { write, update_raw_args: true, run_error: Some(otherwise_err), reorg: None });
     }
     // No change yet: cancel the job.
@@ -1746,6 +1747,7 @@ fn convert_add_table_partition_job2_rollback_job(
     tidb_model::fill_rollback_args_for_add_partition(&mut active.job, Some(&args));
     let write = update_version_and_table_info(txn, active, database_id, tbl_info, true, start_ts)?;
     active.job.state = JobState::ROLLINGBACK;
+    super::step_savepoint::keep_rollback_transition(txn, write.schema_version);
     Ok(PersistedDdlActionStep {
         write,
         update_raw_args: true,

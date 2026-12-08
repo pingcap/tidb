@@ -1176,7 +1176,6 @@ fn upsert_create_materialized_view_log_purge_info(txn: &JobTxn<'_>, mlog: &Table
     )
     .map_err(DdlPlanError::from_mysql_error)?;
     let sql = create_materialized_view_log_purge_info_upsert_sql(mlog.id, next, should_update);
-    txn.set_must_rollback_txn_on_error();
     let mut result = execute_job_sql(txn, &sql, "mlog-purge-info-upsert");
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockInsertMLogPurgeTableNotExists").is_some_and(|value| value.bool()) {
         result = Err(system_table_not_exists("tidb_mlog_purge_info"));
@@ -1187,7 +1186,6 @@ fn upsert_create_materialized_view_log_purge_info(txn: &JobTxn<'_>, mlog: &Table
 /// Go `deleteMaterializedViewLogPurgeInfos`: a missing table deletes nothing.
 pub(crate) fn delete_materialized_view_log_purge_info(txn: &JobTxn<'_>, mlog_id: i64) -> Result<(), DdlPlanError> {
     let sql = format!("DELETE FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID IN ({mlog_id})");
-    txn.set_must_rollback_txn_on_error();
     let mut result = execute_job_sql(txn, &sql, "mlog-purge-info-delete");
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockDeleteMaterializedViewLogPurgeInfoTableNotExists")
         .is_some_and(|value| value.bool())
@@ -2656,7 +2654,6 @@ fn prewrite_create_materialized_view_refresh_info(
 /// Go master `mviewutil.InsertRefreshSourceIDs` on the step's session: the
 /// view's whole input log set.
 fn insert_mview_refresh_source_info(txn: &JobTxn<'_>, mview_id: i64, mlog_ids: &[i64]) -> Result<(), DdlPlanError> {
-    txn.set_must_rollback_txn_on_error();
     tidb_mviewutil::refresh_source::insert_refresh_source_ids(&mut job_sql_exec(txn), mview_id, mlog_ids)
         .map_err(DdlPlanError::from_mysql_error)
 }
@@ -2676,10 +2673,8 @@ fn job_sql_exec<'t, 's>(
 /// `deleteMViewRefreshSourceInfos` first): a missing info table deletes
 /// nothing.
 pub(crate) fn delete_create_materialized_view_refresh_info(txn: &JobTxn<'_>, mview_id: i64) -> Result<(), DdlPlanError> {
-    txn.set_must_rollback_txn_on_error();
     tidb_mviewutil::refresh_source::delete_refresh_source_info(&mut job_sql_exec(txn), &[mview_id])
         .map_err(DdlPlanError::from_mysql_error)?;
-    txn.set_must_rollback_txn_on_error();
     let mut result = execute_job_sql(
         txn,
         &format!("DELETE FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID IN ({mview_id})"),
@@ -2717,7 +2712,6 @@ pub(crate) fn delete_create_materialized_view_refresh_alert(txn: &JobTxn<'_>, mv
         result = Err(tidb_terror::MysqlError::unknown(value.string()));
     }
     if result.is_ok() {
-        txn.set_must_rollback_txn_on_error();
         result = execute_job_sql(
             txn,
             &format!("DELETE FROM mysql.tidb_mview_refresh_alert WHERE MVIEW_ID IN ({mview_id})"),
@@ -2768,7 +2762,6 @@ fn upsert_create_materialized_view_refresh_info(
     .map_err(DdlPlanError::from_mysql_error)?;
     let last_success = chrono::Utc::now().timestamp();
     let sql = create_materialized_view_refresh_info_upsert_sql(mview.id, read_ts, Some(last_success), next, should_update);
-    txn.set_must_rollback_txn_on_error();
     let mut result = refresh_info_upsert_result(execute_job_sql(txn, &sql, "mview-refresh-info-upsert"));
     let mut call = result.as_ref().err().cloned();
     tidb_failpoint::inject_call(
@@ -3358,7 +3351,6 @@ fn migrate_mview_refresh_info_for_out_of_place_cutover(
         )
         .into()]))
     };
-    txn.set_must_rollback_txn_on_error();
     let rows = job_sql_rows(
         txn,
         "SELECT MVIEW_ID, LAST_SUCCESS_READ_TSO, LAST_SUCCESS_REFRESH_END_UNIX_SECONDS, NEXT_REFRESH_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %?",
@@ -3422,7 +3414,6 @@ fn migrate_mview_refresh_source_info(
     let table = tidb_metadef::system_tables_def::TIDB_MVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_NAME;
     // "Keep this migration within the DDL step's full-transaction error
     // handling."
-    txn.set_must_rollback_txn_on_error();
     let read = |mview_id: i64| -> Result<Vec<i64>, DdlPlanError> {
         tidb_mviewutil::refresh_source::read_refresh_source_ids(&mut job_sql_exec(txn), mview_id)
             .map_err(DdlPlanError::from_mysql_error)

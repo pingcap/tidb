@@ -760,7 +760,6 @@ fn recover_schema_materialized_view_infos(
     if mview_ids.is_empty() && mlog_ids.is_empty() {
         return Ok(());
     }
-    txn.set_must_rollback_txn_on_error();
     let read_ctx = sessions.sess_pool.restricted_sql_executor();
     let ctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
@@ -1016,7 +1015,6 @@ fn remove_recover_gc_delete_range(txn: &mut JobTxn<'_>, drop_job_id: i64) -> Res
     if drop_job_id == 0 {
         return Ok(());
     }
-    txn.set_must_rollback_txn_on_error();
     // Go `util.RemoveMultiFromGCDeleteRange`.
     txn.execute(
         "DELETE FROM mysql.gc_delete_range WHERE job_id = %?",

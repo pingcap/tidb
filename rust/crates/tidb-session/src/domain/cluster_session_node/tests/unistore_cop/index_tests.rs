@@ -1516,9 +1516,12 @@ fn add_index_runs_as_a_persisted_job_like_go() {
             ),
             "{table}"
         );
+        // Go master 741a24acaf2: the cancelled step returns the job to its
+        // entry baseline, before the reorganization type was chosen
+        // (gorun-master).
         assert_eq!(
             last_job(&mut session),
-            "add index|none|0|cancelled|txn-merge, max_node_count=3",
+            "add index|none|0|cancelled|max_node_count=3",
             "{table}"
         );
     }

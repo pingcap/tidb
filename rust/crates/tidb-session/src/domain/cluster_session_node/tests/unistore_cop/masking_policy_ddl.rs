@@ -568,3 +568,49 @@ fn test_masking_policy_rename_rollback_is_atomic() {
     tk.must_query("select column_name,expression from mysql.tidb_masking_policy where table_name='t_multi_atomic' order by policy_name")
         .check(["a MASK_FULL(`a`)", "b MASK_FULL(`b`)"]);
 }
+
+/// Go `TestMaskingPolicySingleTableModifyColumnFailureIsAtomic`
+/// (741a24acaf2): a MODIFY COLUMN step that fails after renaming the policy
+/// column discards that statement-committed rename with its metadata, so the
+/// policy and the table column stay consistent. Go's masked read is left out.
+#[test]
+fn test_masking_policy_single_table_modify_column_failure_is_atomic() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = new_tk(&stack, 2290);
+    tk.must_exec("create table t_mod_atomic(a varchar(20))");
+    tk.must_exec("insert into t_mod_atomic values ('secret')");
+    tk.must_exec("create masking policy p_mod on t_mod_atomic(a) as mask_full(a)");
+    let injected = Arc::new(AtomicBool::new(false));
+    let rolled_back = Arc::new(AtomicBool::new(false));
+    let _version = {
+        let injected = Arc::clone(&injected);
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", move |arg| {
+            let (job, error) = arg.downcast_mut::<(tidb_model::Job, Option<String>)>().expect("Go's (job, &err)");
+            if job.type_ == tidb_model::ActionType::ACTION_MODIFY_COLUMN
+                && job.is_running()
+                && injected.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            {
+                *error = Some("mock modify column update version failure".to_owned());
+            }
+        })
+    };
+    let _restored = {
+        let rolled_back = Arc::clone(&rolled_back);
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", move |arg| {
+            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+            if job.type_ == tidb_model::ActionType::ACTION_MODIFY_COLUMN && job.is_rollingback() {
+                rolled_back.store(true, Ordering::SeqCst);
+            }
+        })
+    };
+    let error = tk.exec_to_err("alter table t_mod_atomic change column a aa varchar(20)").expect("the step fails");
+    assert!(error.to_string().contains("mock modify column update version failure"), "{error}");
+    assert!(injected.load(Ordering::SeqCst));
+    assert!(rolled_back.load(Ordering::SeqCst));
+    // The statement-committed masking policy rename must be discarded along
+    // with the failed MODIFY COLUMN step.
+    assert_eq!(
+        tk.must_query("select column_name,expression from mysql.tidb_masking_policy where table_name='t_mod_atomic'").rows(),
+        [["a", "MASK_FULL(`a`)"]]
+    );
+}

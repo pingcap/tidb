@@ -242,47 +242,6 @@ pub enum AddIndexSubmission {
     },
 }
 
-/// Go `checkPrimaryKeyNotNull` with the index's resolved definition.
-pub(crate) fn check_primary_key_null_values(
-    catalog: &SessionExtendedInfoSchema,
-    schema: &str,
-    table: &str,
-    index: &IndexInfo,
-    has_null: &mut dyn FnMut(&str, &TableInfo, i64) -> Result<bool, DdlPlanError>,
-) -> Result<(), DdlPlanError> {
-    if !index.primary {
-        return Ok(());
-    }
-    let (_, stored) = locate_table(catalog, schema, table)?;
-    let stored = stored.read();
-    for part in index.columns.iter_deref() {
-        let name = part.read().name.lowercase().to_owned();
-        let Some(column) = stored
-            .columns
-            .iter_deref()
-            .find(|column| column.read().name.lowercase() == name)
-        else {
-            continue;
-        };
-        let (id, nullable) = {
-            let column = column.read();
-            (
-                column.id,
-                !column
-                    .field_type
-                    .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL),
-            )
-        };
-        if nullable && has_null(schema, &stored, id)? {
-            return Err(coded_refusal(
-                &tidb_dbterror::ERR_INVALID_USE_OF_NULL,
-                "Invalid use of NULL value",
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Go `checkIndexNameAndColumns` for a columnar index: the name the job
 /// adds, and the note of an `IF NOT EXISTS` over an existing name -- after
 /// which Go goes on with the EMPTY name.
@@ -1398,6 +1357,7 @@ fn move_and_update_hidden_columns_to_public(info: &mut TableInfo, index: &GoShar
 pub(super) fn plan_persisted_add_index_job_step(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    sessions: &super::DdlStepWorker,
     start_ts: u64,
     outcome: Option<&ReorgOutcome>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
@@ -1504,8 +1464,9 @@ pub(super) fn plan_persisted_add_index_job_step(
                 index.write().state = next;
             }
             if is_pk {
-                let index = indexes[0].read().clone_like_go();
-                check_primary_key_not_null(&mut info, &index);
+                if let Some(rollback) = check_primary_key_not_null(txn, active, sessions, &mut info, &indexes, start_ts)? {
+                    return Ok(rollback);
+                }
             }
             if next == SchemaState::WRITE_REORGANIZATION {
                 active.job.snapshot_version = 0;
@@ -1795,23 +1756,77 @@ pub(crate) fn stuck_until_sig_file(val: &tidb_failpoint::Value) -> Result<(), Dd
     }
 }
 
+/// Go `getNullColInfos`: the key columns without NOT NULL, or still
+/// carrying `PreventNullInsertFlag`.
+pub(super) fn get_null_col_infos(info: &TableInfo, index: &IndexInfo) -> Vec<GoShared<tidb_model::ColumnInfo>> {
+    index
+        .columns
+        .iter_deref()
+        .filter_map(|part| {
+            let name = part.read().name.lowercase().to_owned();
+            info.columns.iter_handles().flatten().find(|column| column.read().name.lowercase() == name)
+        })
+        .filter(|column| {
+            let column = column.read();
+            !column.field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
+                || column.field_type.has_flag(tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT)
+        })
+        .collect()
+}
+
 /// Go `checkPrimaryKeyNotNull`: a nullable key column gets
-/// `PreventNullInsertFlag`; one holding a NULL refuses the key.
-fn check_primary_key_not_null(info: &mut TableInfo, index: &IndexInfo) {
-    for part in index.columns.iter_deref() {
-        let offset = part.read().offset as usize;
-        if let Some(column) = info.columns.get(offset) {
-            let mut column = column.write();
-            if !column
-                .field_type
-                .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
-            {
-                column
-                    .field_type
-                    .add_flags(tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT);
-            }
-        }
+/// `PreventNullInsertFlag` (Go `modifyColsFromNull2NotNull`); one holding a
+/// NULL converts the job to a rollback (`convertAddIdxJob2RollbackJob`),
+/// whose step this returns.
+fn check_primary_key_not_null(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    sessions: &super::DdlStepWorker,
+    info: &mut TableInfo,
+    indexes: &[GoShared<IndexInfo>],
+    start_ts: u64,
+) -> Result<Option<PersistedDdlActionStep>, DdlPlanError> {
+    let index = indexes[0].read().clone_like_go();
+    if !index.primary {
+        return Ok(None);
     }
+    // Go `checkSchemaExistAndCancelNotExistJob`.
+    let Some(db_info) = job_schema(txn, active.job.schema_id)? else {
+        return Err(cancel_ddl_job(
+            active,
+            DdlPlanError::from(
+                tidb_dbterror::CLASS_SCHEMA
+                    .new_std(tidb_errno::errcode::ErrBadDB)
+                    .generate(format!("Unknown database '(Schema ID {})'", active.job.schema_id)),
+            ),
+        ));
+    };
+    let db_name = db_info.read().name.lowercase().to_owned();
+    let null_cols = get_null_col_infos(info, &index);
+    if null_cols.is_empty() {
+        return Ok(None);
+    }
+    // Go `modifyColsFromNull2NotNull`'s `checkForNullValue`: if there is a
+    // null value inserted, it cannot be modified and needs to be rollback.
+    let names: Vec<String> = null_cols.iter().map(|column| column.read().name.lowercase().to_owned()).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let has_null = super::modify_column::has_null_value(
+        sessions.sess_pool.as_ref(),
+        &db_name,
+        info.name.lowercase(),
+        &names,
+    )
+    .map_err(DdlPlanError::from_mysql_error)?;
+    if !has_null {
+        // Prevent this field from inserting null values.
+        for column in &null_cols {
+            column.write().field_type.add_flags(tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT);
+        }
+        return Ok(None);
+    }
+    let error = coded_refusal(&tidb_dbterror::ERR_INVALID_USE_OF_NULL, "Invalid use of NULL value");
+    let (write, error) = convert_add_index_to_rollback(txn, active, info, &indexes[..1], error, start_ts)?;
+    Ok(Some(PersistedDdlActionStep { write, update_raw_args: true, run_error: Some(error), reorg: None }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1875,21 +1890,14 @@ fn plan_write_reorganization(
         return Ok(action_step(super::job_only_write(active.job.id, Vec::new())));
     }
     // Analyze done or skipped: public.
+    // Set column index flag.
     for index in &indexes {
         let mut index = index.write();
-        index.state = SchemaState::PUBLIC;
-    }
-    if is_pk {
-        let index = indexes[0].read().clone_like_go();
-        for part in index.columns.iter_deref() {
-            let offset = part.read().offset as usize;
-            if let Some(column) = info.columns.get(offset) {
-                let mut column = column.write();
-                column
-                    .field_type
-                    .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
-            }
+        super::add_index_column_flag(&info, &index);
+        if is_pk {
+            super::rollingback::update_cols_null_2_not_null(&info, &index);
         }
+        index.state = SchemaState::PUBLIC;
     }
     // Inject the failpoint to prevent the progress of index creation.
     let mut stuck = Ok(());
@@ -2193,6 +2201,7 @@ fn convert_add_index_to_rollback(
         start_ts,
     )?;
     active.job.state = JobState::ROLLINGBACK;
+    super::step_savepoint::keep_rollback_transition(txn, write.schema_version);
     // TODO(tangenta): get duplicate column and match index.
     Ok((write, complete_err(error, &indexes[0].read())))
 }

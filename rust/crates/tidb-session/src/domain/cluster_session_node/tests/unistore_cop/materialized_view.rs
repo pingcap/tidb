@@ -3761,7 +3761,7 @@ fn test_flashback_schema_materialized_view_atomicity() {
                     r#"1*return("injected recover schema maintenance error")"#,
                 ),
                 tidb_failpoint::enable_call_for_test(
-                    "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError",
+                    "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint",
                     move |job| {
                         let job = job.downcast_mut::<tidb_model::Job>().unwrap();
                         if job.type_ == tidb_model::ActionType::ACTION_RECOVER_SCHEMA {

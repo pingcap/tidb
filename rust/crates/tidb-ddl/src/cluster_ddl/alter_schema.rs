@@ -692,7 +692,6 @@ pub(super) fn rollback_modify_schema_read_only(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    txn.set_must_rollback_txn_on_error();
     // The execution path records progress before writing database metadata:
     // a cancelled queued job must not undo a preceding job's change.
     if active.job.schema_state == SchemaState::NONE {

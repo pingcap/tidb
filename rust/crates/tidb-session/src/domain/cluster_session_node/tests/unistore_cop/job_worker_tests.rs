@@ -394,3 +394,82 @@ fn test_multi_schema_revertible_sub_job_panic_rolls_back() {
     assert!(durable.indices.is_empty());
     tk.must_exec("ADMIN CHECK TABLE t");
 }
+
+/// Go `TestAddPrimaryKeyNullRollbackPreservesSchemaVersion` (741a24acaf2):
+/// a primary key over a column holding NULL converts the job to rollback
+/// and keeps that step's metadata, so the schema version it published is
+/// the one the job waits on, and NULL inserts work again afterwards.
+#[test]
+fn test_add_primary_key_null_rollback_preserves_schema_version() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = testkit(&stack, 9410);
+    tk.must_exec("use test");
+    tk.must_exec("create table t_pk_null_rb (a int)");
+    tk.must_exec("insert into t_pk_null_rb values (1), (null)");
+    let synced = Arc::new(std::sync::Mutex::new(None::<(i64, i64, tidb_model::SchemaState)>));
+    let _sync = {
+        let synced = Arc::clone(&synced);
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", move |arg| {
+            let (job, version) = arg.downcast_mut::<(Job, i64)>().expect("Go's (job, schemaVer)");
+            if job.type_ == ActionType::ACTION_ADD_PRIMARY_KEY && job.is_rollingback() && *version > 0 {
+                synced.lock().unwrap().get_or_insert((*version, job.last_schema_version, job.schema_state));
+            }
+        })
+    };
+    let error = tk.exec_to_err("alter table t_pk_null_rb add primary key (a)").expect("the NULL refuses the key");
+    assert!(error.to_string().contains("Invalid use of NULL value"), "{error}");
+    let (sync_version, job_version, schema_state) = synced.lock().unwrap().expect("the rollback step synced a version");
+    assert!(sync_version > 0);
+    assert_eq!(sync_version, job_version);
+    // The conversion step itself keeps and publishes its rollback metadata
+    // (Go `keepRollbackTransition`): the indexes back to delete-only.
+    assert_eq!(schema_state, tidb_model::SchemaState::DELETE_ONLY);
+    tk.must_exec("admin check table t_pk_null_rb");
+    // PreventNullInsertFlag must be cleared so NULL inserts work again.
+    tk.must_exec("insert into t_pk_null_rb values (null)");
+}
+
+/// Go `TestCheckConstraintMidRollbackErrorRetriesCleanly` (741a24acaf2): a
+/// failed rollback-done step returns the job to rolling back, and the
+/// retried step removes the constraint.
+#[test]
+fn test_check_constraint_mid_rollback_error_retries_cleanly() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = testkit(&stack, 9411);
+    tk.must_exec("use test");
+    tk.must_exec("set @@global.tidb_enable_check_constraint = 1");
+    tk.must_exec("create table t_chk_rb (a int)");
+    tk.must_exec("insert into t_chk_rb values (-1)");
+    let injected = Arc::new(AtomicBool::new(false));
+    let saw_restored_rollingback = Arc::new(AtomicBool::new(false));
+    let _version = {
+        let injected = Arc::clone(&injected);
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", move |arg| {
+            let (job, error) = arg.downcast_mut::<(Job, Option<String>)>().expect("Go's (job, &err)");
+            if job.type_ == ActionType::ACTION_ADD_CHECK_CONSTRAINT
+                && job.is_rollback_done()
+                && injected.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            {
+                *error = Some("mock mid-rollback update version failure".to_owned());
+            }
+        })
+    };
+    let _restored = {
+        let (injected, saw) = (Arc::clone(&injected), Arc::clone(&saw_restored_rollingback));
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", move |arg| {
+            let job = job_arg(arg);
+            if job.type_ == ActionType::ACTION_ADD_CHECK_CONSTRAINT && injected.load(Ordering::SeqCst) && job.is_rollingback() {
+                saw.store(true, Ordering::SeqCst);
+            }
+        })
+    };
+    let error = tk.exec_to_err("alter table t_chk_rb add constraint chk_pos check (a > 0)").expect("the row refuses the check");
+    assert!(error.to_string().contains("mock mid-rollback update version failure"), "{error}");
+    assert!(injected.load(Ordering::SeqCst));
+    assert!(saw_restored_rollingback.load(Ordering::SeqCst));
+    // The constraint must be fully removed by the retried rollback step.
+    tk.must_exec("insert into t_chk_rb values (-2)");
+    let show = tk.must_query("show create table t_chk_rb");
+    assert!(!format!("{show:?}").contains("chk_pos"), "{show:?}");
+    tk.must_exec("set @@global.tidb_enable_check_constraint = 0");
+}

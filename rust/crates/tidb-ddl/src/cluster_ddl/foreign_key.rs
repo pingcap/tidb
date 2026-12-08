@@ -79,8 +79,6 @@ pub(super) fn build_add_foreign_key_jobs<S: MetaSnapshot>(
             options: Default::default(),
             online: Default::default(),
         };
-        // A secondary index checks no column for NULLs.
-        let mut no_null_check = |_: &str, _: &TableInfo, _: i64| Ok(false);
         match crate::cluster_ddl::create_index_job(
             snapshot,
             catalog,
@@ -89,7 +87,6 @@ pub(super) fn build_add_foreign_key_jobs<S: MetaSnapshot>(
             false,
             &context.0,
             store_count,
-            &mut no_null_check,
         )? {
             Some(AddIndexSubmission::Job(spec, _)) => specs.push(*spec),
             _ => {

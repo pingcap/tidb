@@ -235,3 +235,12 @@ pub(crate) fn needs_schema_read_only_rollback(job: &tidb_model::Job) -> bool {
     job.type_ == tidb_model::ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY
         && job.schema_state == tidb_model::SchemaState::PENDING_READ_ONLY
 }
+
+/// Go `UpdateColsNull2NotNull`: the null option of an index's columns.
+pub(crate) fn update_cols_null_2_not_null(info: &tidb_model::TableInfo, index: &tidb_model::IndexInfo) {
+    for column in super::add_index::get_null_col_infos(info, index) {
+        let mut column = column.write();
+        column.field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+        column.field_type.del_flag(tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT);
+    }
+}

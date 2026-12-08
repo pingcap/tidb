@@ -1436,9 +1436,6 @@ pub fn create_index<E: ExecutorStore>(
     let store_count = executor.store_count();
     executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
         let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-        let mut has_null = |schema: &str, table: &tidb_model::TableInfo, column_id: i64| {
-            executor.has_null_value(schema, table, column_id)
-        };
         let built = crate::cluster_ddl::create_index_job(
             snapshot,
             &catalog,
@@ -1447,7 +1444,6 @@ pub fn create_index<E: ExecutorStore>(
             false,
             context,
             store_count,
-            &mut has_null,
         )?;
         crate::cluster_ddl::submit_built_job(snapshot, built, start_ts, upgrading)
     })

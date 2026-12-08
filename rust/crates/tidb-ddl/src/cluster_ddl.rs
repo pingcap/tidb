@@ -2224,7 +2224,6 @@ pub(crate) fn create_index_job<S: MetaSnapshot>(
     primary: bool,
     context: &DdlContext,
     store_count: usize,
-    has_null: &mut dyn FnMut(&str, &TableInfo, i64) -> Result<bool, DdlPlanError>,
 ) -> Result<Option<add_index::AddIndexSubmission>, DdlPlanError> {
     let (schema, table) = split_name(&create.table, default_schema, "table")?;
     let mut build = |index: Box<IndexInfo>,
@@ -2246,9 +2245,6 @@ pub(crate) fn create_index_job<S: MetaSnapshot>(
             store_count,
             context.as_ref(),
         )?;
-        if matches!(built, Some(add_index::AddIndexSubmission::Job(..))) {
-            add_index::check_primary_key_null_values(catalog, &schema, &table, &index, has_null)?;
-        }
         Ok(built)
     };
 
@@ -3006,6 +3002,7 @@ fn dispatch_persisted_action(
             add_index::plan_persisted_add_index_job_step(
                 txn,
                 active,
+                sessions,
                 start_ts,
                 reorg_outcome,
             )
@@ -3268,12 +3265,15 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
     let cancelling = active.job.is_cancelling();
     let was_rollingback = active.job.is_rollingback();
     let previous_schema_version = active.job.last_schema_version;
-    let step_state = snapshot_job_step_state(&active.job);
     // Go `captureStepSavepoint` (2098c6222d2): the immutable entry job
     // bytes, the durable ones when the job came from storage.
     let entry_job_bytes = {
         let bytes = schema_state.delivered_job.bytes.snapshot();
-        if bytes.is_empty() {
+        // In tests, failpoint hooks such as beforeRunOneJobStep may mutate
+        // the job in place (for example rewriting RawArgs to simulate an
+        // older DDL owner) without rewriting its bytes. Re-encoding captures
+        // that effective entry baseline (741a24acaf2).
+        if bytes.is_empty() || tidb_intest::IN_TEST {
             active.job.clone().encode(false).map_err(|error| DdlPlanError::Encode(error.to_string()))?
         } else {
             bytes
@@ -3363,9 +3363,8 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
     // baseline (keeping the step's diagnostics), and how the job concludes.
     let explicit_outcome =
         schema_state.worker.step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    let resolved = step_savepoint::resolve_step_outcome(
+    let outcome = step_savepoint::resolve_step_outcome(
         &active.job,
-        explicit_outcome,
         step_savepoint::RunStepResult {
             ver: step.write.schema_version,
             update_raw_args: step.update_raw_args,
@@ -3378,79 +3377,37 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
             } else {
                 step.run_error.clone()
             },
+            outcome: explicit_outcome,
         },
     );
-    let outcome_finish = match resolved {
-        Some(outcome) => {
-            if outcome.discard_writes {
-                step.write = job_only_write(ddl_job_id, Vec::new());
-                schema_state.worker.step_buffer.restore(schema_state.worker.step_start);
-            }
-            step.update_raw_args = outcome.update_raw_args;
-            if outcome.restore_entry_job {
-                active.job = step_savepoint::restore_job(&entry_job_bytes, &active.job, outcome.apply_job_delta)?;
-                // Restored baseline jobs only carry RawArgs, so updating or
-                // recovering must not serialize nil args over RawArgs.
-                step.update_raw_args = false;
-            }
-            if outcome.discard_writes {
-                tidb_failpoint::inject_call(
-                    "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint",
-                    &mut active.job,
-                );
-            }
-            step.run_error = outcome.err;
-            Some(outcome.finish)
-        }
-        None => None,
-    };
-    // Go `transitOneJobStep`: an errored or cancelled step whose handler set
-    // `mustRollbackTxnOnError` discards all its mutations, its session's
-    // statements and a rollback's included.
-    // Go master (ff28966df44): a failed step that ran policy SQL must roll
-    // back its whole transaction, since that SQL can flush earlier writes.
-    let policy_step_failed = outcome_finish.is_none()
-        && schema_state.worker.step_ctx.masking_policy_txn.load(std::sync::atomic::Ordering::Acquire)
-        && (step.run_error.is_some()
-            || active.job.is_cancelled()
-            || active.job.is_cancelling()
-            || active.job.is_rollingback() && !was_rollingback);
-    if policy_step_failed {
-        schema_state
-            .worker
-            .step_ctx
-            .must_rollback_txn_on_error
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-    if outcome_finish.is_none()
-        && (step.run_error.is_some() || active.job.state == JobState::CANCELLED || policy_step_failed)
-        && schema_state.worker.step_ctx.must_rollback_txn_on_error.load(std::sync::atomic::Ordering::Acquire)
-    {
+    if outcome.discard_writes {
         step.write = job_only_write(ddl_job_id, Vec::new());
         schema_state.worker.step_buffer.restore(schema_state.worker.step_start);
-        if active.job.state == JobState::CANCELLED
-            || active.job.is_rollingback()
-            || active.job.is_rollback_done()
-        {
-            // Preserve the sub-job states selected for cancellation or
-            // rollback.
-            step_state.restore_kv(&mut active.job);
-        } else {
-            step_state.restore_all(&mut active.job, step.run_error.as_ref());
-            step.update_raw_args = false;
-        }
+    }
+    step.update_raw_args = outcome.update_raw_args;
+    if outcome.restore_entry_job {
+        active.job = step_savepoint::restore_job(
+            &entry_job_bytes,
+            &active.job,
+            outcome.err.as_ref(),
+            outcome.panicked,
+            outcome.apply_job_delta,
+        )?;
+        // Restored baseline jobs only carry RawArgs, so updating or
+        // recovering must not serialize nil args over RawArgs.
+        step.update_raw_args = false;
+    }
+    if outcome.discard_writes {
         tidb_failpoint::inject_call(
-            "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError",
+            "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint",
             &mut active.job,
         );
     }
+    step.run_error = outcome.err;
     // Go resets the action's transaction before handleJobDone on cancellation.
     // This also covers rollback handlers that cancel without a fresh error.
     // An outcome finalizes the job only when it says so.
-    let finalize = match outcome_finish {
-        Some(finish) => finish == step_savepoint::StepFinishAction::FinalizeJob,
-        None => active.job.state == JobState::CANCELLED,
-    };
+    let finalize = outcome.finish == step_savepoint::StepFinishAction::FinalizeJob;
     if finalize && active.job.state == JobState::CANCELLED {
         // Go: the PD groups go before the cancellation commits; if the commit
         // fails, the job runs again and repeats this idempotent cleanup. The
@@ -3475,20 +3432,6 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         // Go `handleJobDone` for a finalized outcome of a job that is not
         // cancelled.
         return finish_persisted_ddl_job(&mut active, start_ts, &session).map(PersistedDdlJobPlan::Step);
-    }
-    // Go transitOneJobStep discards failed forward metadata, but keeps a
-    // handled rollback's mutations. The job/error checkpoint survives both.
-    if outcome_finish.is_none()
-        && step.run_error.is_some()
-        && !active.job.is_rollingback()
-        && !active.job.is_rollback_done()
-    {
-        step.write = job_only_write(ddl_job_id, Vec::new());
-        // The statements the failed handler ran on `w.sess` go too.
-        schema_state.worker.step_buffer.restore(schema_state.worker.step_start);
-        // The job's in-memory progress must match the discarded step.
-        step_state.restore_all(&mut active.job, step.run_error.as_ref());
-        step.update_raw_args = false;
     }
     let raw_args_before_update = matches!(
         active.job.type_,
@@ -3574,82 +3517,6 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
 }
 
 pub(crate) use tidb_ddl_jobsubmit::wrap_key_2_string;
-
-/// Go `snapshotJobStepState`: the job's metadata progress, which must match
-/// the transaction the step's outcome persists.
-struct JobStepState {
-    state: JobState,
-    schema_state: SchemaState,
-    binlog_info: Option<GoShared<tidb_model::HistoryInfo>>,
-    resume_reason: Option<GoShared<tidb_model::JobResumeReason>>,
-    sub_jobs: Option<Vec<Option<tidb_model::SubJob>>>,
-}
-
-fn snapshot_job_step_state(job: &Job) -> JobStepState {
-    JobStepState {
-        state: job.state,
-        schema_state: job.schema_state,
-        binlog_info: job
-            .binlog_info
-            .as_ref()
-            .map(|binlog| GoShared::new(binlog.read().clone())),
-        resume_reason: job.resume_reason.clone(),
-        sub_jobs: job.multi_schema_info.as_ref().map(|info| {
-            info.read()
-                .sub_jobs
-                .handles()
-                .into_iter()
-                .map(|sub| sub.map(|sub| sub.read().clone_without_args()))
-                .collect()
-        }),
-    }
-}
-
-impl JobStepState {
-    /// Go `restoreKV`: leaves the sub-job cancellation decisions intact.
-    fn restore_kv(&self, job: &mut Job) {
-        // ALTER SCHEMA READ ONLY records the attempted change in its schema
-        // state so cancellation can run the rollback even after a failed
-        // step.
-        if job.type_ != ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY {
-            job.schema_state = self.schema_state;
-        }
-        job.binlog_info = self.binlog_info.clone();
-        job.resume_reason = self.resume_reason.clone();
-        job.last_schema_version = 0;
-    }
-
-    /// Go `restoreAll`: also restores completion and sub-job progress so
-    /// the step can be retried.
-    fn restore_all(&self, job: &mut Job, run_error: Option<&DdlPlanError>) {
-        self.restore_kv(job);
-        if self.state == JobState::RUNNING && job.is_done() {
-            job.state = self.state;
-        }
-        let (Some(info), Some(saved)) = (job.multi_schema_info.as_ref(), self.sub_jobs.as_ref()) else {
-            return;
-        };
-        let mut saved = saved.clone();
-        if matches!(
-            run_error,
-            Some(DdlPlanError::Source(error))
-                if tidb_meta::meta_errors::ERR_DDL_REORG_ELEMENT_NOT_EXIST.equal(Some(error))
-        ) {
-            // Keep the recovery reset from `getReorgInfo` so the next step
-            // recreates the missing handle.
-            for (saved, current) in saved.iter_mut().zip(info.read().sub_jobs.handles()) {
-                if let (Some(saved), Some(current)) = (saved.as_mut(), current) {
-                    if saved.snapshot_version != 0 && current.read().snapshot_version == 0 {
-                        saved.snapshot_version = 0;
-                    }
-                }
-            }
-        }
-        info.write().sub_jobs = tidb_model::GoSharedPointerSlice::from_handles(
-            saved.into_iter().map(|sub| sub.map(GoShared::new)).collect(),
-        );
-    }
-}
 
 /// Go's `afterUpdateJobToTable` call-failpoint: the job and the error of its
 /// row update, which the test may replace (Go `job, &err`).
@@ -6706,38 +6573,15 @@ fn build_index_info(
     Ok(added)
 }
 
-/// Gives a planned index its id and table and finishes the table for it, as
-/// Go's `onCreateIndex` does for a single ADD INDEX and a multi-schema
-/// sub-job alike: `setGlobalIndexVersion`, and for a primary key every key
-/// column stamped NOT NULL+PRI (oracle: after `ALTER TABLE pf ADD PRIMARY
-/// KEY(b(2))`, SHOW CREATE prints `b` varchar(8) NOT NULL and SHOW INDEX
-/// adds the `PRIMARY` row with Sub_part=2).
+/// Gives a planned index its id and table, as Go's `checkAndBuildIndexInfo`
+/// does (`AllocateIndexID`) with `setGlobalIndexVersion`. The key columns'
+/// flags wait for the public state (Go `AddIndexColumnFlag` and, for a
+/// primary key, `UpdateColsNull2NotNull`).
 fn allocate_added_index(info: &mut TableInfo, added: &mut IndexInfo) {
     info.max_index_id += 1;
     added.id = info.max_index_id;
     added.table = info.name.clone();
     set_global_index_version(info, added);
-    if !added.primary {
-        // Go `onCreateIndex` at the public state.
-        add_index_column_flag(info, added);
-        return;
-    }
-    let pk_columns: Vec<String> = added
-        .columns
-        .iter_deref()
-        .map(|column| column.read().name.lowercase().to_owned())
-        .collect();
-    for stored_column in info.columns.iter_deref() {
-        let name = stored_column.read().name.lowercase().to_owned();
-        if pk_columns.contains(&name) {
-            let mut column = stored_column.write();
-            let mut field_type = column.field_type.clone();
-            field_type.add_flags(
-                tidb_datatype::FieldTypeFlags::PRI_KEY | tidb_datatype::FieldTypeFlags::NOT_NULL,
-            );
-            column.field_type = field_type;
-        }
-    }
 }
 
 /// The table's index of that name, matched the way MySQL matches one:
@@ -6798,7 +6642,6 @@ fn append_schema_change_mutations(
     );
     // Go master: the publication's internal SQL can flush earlier step
     // writes, so any later error discards the whole step.
-    txn.set_must_rollback_txn_on_error();
     for (sub_job_id, event) in events {
         let event =
             serde_json::to_vec(event).map_err(|error| DdlPlanError::Encode(error.to_string()))?;

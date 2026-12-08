@@ -258,7 +258,7 @@ fn test_create_materialized_view_rollback_rechecks_job_meta_after_reopen_txn() {
     let concurrent_update_done = Latch::default();
     let update_once = std::sync::Once::new();
     let _after_rollback = tidb_failpoint::enable_call_for_test(
-        "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError",
+        "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint",
         {
             let (expected, done) = (Arc::clone(&expected_error_count), concurrent_update_done.clone());
             move |job| {
@@ -359,13 +359,30 @@ fn test_create_materialized_view_retry_with_residual_build_rows_rollback() {
     // drop it once the build is recorded; an imported table without a
     // durable success result is still unsafe to reuse.
     let check = std::sync::Mutex::new(new_mview_test_kit(&stack, 2609));
-    let removed = std::sync::atomic::AtomicBool::new(false);
+    // Go master 741a24acaf2: the failed step's job returns to its entry
+    // baseline, so the committed build result, not the job's SnapshotVer,
+    // marks the retry.
+    let build_result_committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _committed = {
+        let committed = std::sync::Arc::clone(&build_result_committed);
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterCreateMaterializedViewBuildResultCommit",
+            move |arg| {
+                let call = arg.downcast_mut::<(i64, u64, Option<tidb_terror::MysqlError>)>().unwrap();
+                if call.2.is_none() {
+                    committed.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        )
+    };
+    let removed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let removed_seen = std::sync::Arc::clone(&removed);
     let _remove = tidb_failpoint::enable_call_ref_for_test::<tidb_ddl::cluster_ddl::AfterUpdateJobToTable>(
         "github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable",
         std::sync::Arc::new(move |job: &tidb_model::Job, _: &mut Option<tidb_ddl_build::plan_error::DdlPlanError>| {
             if job.type_ == tidb_model::ActionType::ACTION_CREATE_MATERIALIZED_VIEW
                 && job.schema_state == tidb_model::SchemaState::WRITE_REORGANIZATION
-                && job.snapshot_version != 0
+                && build_result_committed.load(std::sync::atomic::Ordering::SeqCst)
                 && !removed.swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 let sql = format!("delete from mysql.tidb_ddl_reorg where job_id = {}", job.id);
@@ -374,6 +391,7 @@ fn test_create_materialized_view_retry_with_residual_build_rows_rollback() {
         }),
     );
     let error = answer(&mut tk, &format!("create materialized view mv_retry_residual (a, s, cnt) {CREATE_MV_FAST}"));
+    assert!(removed_seen.load(std::sync::atomic::Ordering::SeqCst));
     assert!(error.starts_with("ERR") && error.contains("detected residual build rows on retry"), "{error}");
     assert!(!error.contains("Duplicate entry"), "{error}");
     assert_eq!(answer(&mut tk, "show tables like 'mv_retry_residual'"), "RS:[]");

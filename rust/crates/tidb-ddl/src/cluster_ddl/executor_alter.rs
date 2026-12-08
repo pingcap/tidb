@@ -964,7 +964,6 @@ fn create_index_from_constraint<S: MetaSnapshot>(
         primary,
         context,
         store_count,
-        has_null,
     )
 }
 
