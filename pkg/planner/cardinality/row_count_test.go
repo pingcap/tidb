@@ -54,3 +54,8 @@ func TestPseudoTable(t *testing.T) {
 	// We added a hidden column. The pseudo table still only have zero column.
 	require.Equal(t, tbl.ColNum(), 0)
 }
+
+func TestLikeEstimationEmptyPattern(t *testing.T) {
+	require.Equal(t, 0.1, likePatternSelectivity("", '\\'))
+	require.Equal(t, 1.0, likePatternSelectivity("%", '\\'))
+}

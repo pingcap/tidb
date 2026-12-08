@@ -389,6 +389,36 @@ func TestPartialIndexWithPlanCache(t *testing.T) {
 		tk.MustQuery(fmt.Sprintf("explain for connection %d", tkProcess.ID)).CheckContain("idx2")
 		tk.MustExec("execute stmt using @a")
 		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+
+		tk.MustExec("drop table if exists pi_pc_outer, pi_pc_inner")
+		tk.MustExec("create table pi_pc_outer(a int, b int)")
+		tk.MustExec("create table pi_pc_inner(a int, b int, index idx_a(a) where a is not null)")
+		tk.MustExec("insert into pi_pc_outer values (1, 10), (2, 20), (null, 30), (3, 40)")
+		tk.MustExec("insert into pi_pc_inner values (1, 100), (2, 200), (null, 999), (3, 300)")
+		// v8.5 propagates the constant in a join-key filter such as `pi_pc_inner.a = ?` to both
+		// sides and plans a CARTESIAN join, so filter on a non-key outer column to keep the
+		// IndexJoin that this case covers.
+		tk.MustExec(`prepare stmt from 'select /* issue:69524 */ /*+ INL_JOIN(pi_pc_inner) */ pi_pc_outer.a, pi_pc_inner.b
+			from pi_pc_outer join pi_pc_inner on pi_pc_outer.a = pi_pc_inner.a
+			where pi_pc_outer.b = ?
+			order by pi_pc_outer.b'`)
+		tk.MustExec("set @a = 10")
+		tk.MustQuery("execute stmt using @a").Check(testkit.Rows("1 100"))
+		tk.MustExec("set @a = 20")
+		tk.MustQuery("execute stmt using @a").Check(testkit.Rows("2 200"))
+		tkProcess = tk.Session().ShowProcess()
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+		ps[0] = tkProcess
+		tk.Session().SetSessionManager(&testkit.MockSessionManager{PS: ps})
+		tk.MustQuery(fmt.Sprintf("explain for connection %d", tkProcess.ID)).
+			MultiCheckContain([]string{"IndexJoin", "idx_a"})
+		// The outer row with a NULL join key must not match through the partial index.
+		tk.MustExec("set @a = 30")
+		tk.MustQuery("execute stmt using @a").Check(testkit.Rows())
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+		tk.MustExec("set @a = 40")
+		tk.MustQuery("execute stmt using @a").Check(testkit.Rows("3 300"))
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
 	})
 }
 
