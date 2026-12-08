@@ -3495,8 +3495,6 @@ type TiFlashSystemTableRetriever struct {
 	retrieved     bool
 	initialized   bool
 	extractor     *plannercore.TiFlashSystemTableExtractor
-	// The last physical replica can span multiple system table pages.
-	ngramPending [][]types.Datum
 }
 
 func (e *TiFlashSystemTableRetriever) retrieve(ctx context.Context, sctx sessionctx.Context) ([][]types.Datum, error) {
@@ -3539,8 +3537,8 @@ func (e *TiFlashSystemTableRetriever) initialize(sctx sessionctx.Context, tiflas
 		if len(tiflashInstances) > 0 && !tiflashInstances.Exist(info.Address) {
 			continue
 		}
-		// Replica status uses only the gRPC address.
-		if e.table.Name.O != infoschema.TableTiFlashNgramBloomStatus && len(strings.Split(info.StatusAddr, ":")) != 2 {
+		hostAndStatusPort := strings.Split(info.StatusAddr, ":")
+		if len(hostAndStatusPort) != 2 {
 			return errors.Errorf("node status addr: %s format illegal", info.StatusAddr)
 		}
 		e.instanceIDs = append(e.instanceIDs, info.Address)
@@ -3561,23 +3559,19 @@ type tiFlashSQLExecuteResponse struct {
 }
 
 var tiflashTargetTableName = map[string]string{
-	"tiflash_tables":             "dt_tables",
-	"tiflash_segments":           "dt_segments",
-	"tiflash_indexes":            "dt_local_indexes",
-	"tiflash_ngram_bloom_status": "dt_ngram_bloom",
+	"tiflash_tables":   "dt_tables",
+	"tiflash_segments": "dt_segments",
+	"tiflash_indexes":  "dt_local_indexes",
 }
 
 func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Context, sctx sessionctx.Context, tidbDatabases string, tidbTables string) ([][]types.Datum, error) {
 	maxCount := 1024
 	targetTable := tiflashTargetTableName[e.table.Name.L]
 
-	ngramStatus := e.table.Name.O == infoschema.TableTiFlashNgramBloomStatus
 	var filters []string
 	if keyspace.GetKeyspaceNameBySettings() != "" {
 		keyspaceID := uint32(sctx.GetStore().GetCodec().GetKeyspaceID())
 		filters = append(filters, fmt.Sprintf("keyspace_id=%d", keyspaceID))
-	} else if ngramStatus {
-		filters = append(filters, "isNull(keyspace_id)")
 	}
 	if len(tidbDatabases) > 0 {
 		filters = append(filters, fmt.Sprintf("tidb_database IN (%s)", strings.ReplaceAll(tidbDatabases, "\"", "'")))
@@ -3588,9 +3582,6 @@ func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Con
 	sql := fmt.Sprintf("SELECT * FROM system.%s", targetTable)
 	if len(filters) > 0 {
 		sql = fmt.Sprintf("%s WHERE %s", sql, strings.Join(filters, " AND "))
-	}
-	if ngramStatus {
-		sql += " ORDER BY physical_table_id, column_id"
 	}
 	sql = fmt.Sprintf("%s LIMIT %d, %d", sql, e.rowIdx, maxCount)
 	request := tikvrpc.Request{
@@ -3611,24 +3602,16 @@ func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Con
 	timeout := time.Duration(5*60) * time.Second
 	resp, err := tikvStore.GetTiKVClient().SendRequest(ctx, instanceID, &request, timeout)
 	if err != nil {
-		return nil, errors.Wrapf(err, "read system.%s from TiFlash %s", targetTable, instanceID)
-	}
-	if resp == nil {
-		return nil, errors.Errorf("empty system.%s response from TiFlash %s", targetTable, instanceID)
+		return nil, errors.Trace(err)
 	}
 	var result tiFlashSQLExecuteResponse
 	tiflashResp, ok := resp.Resp.(*kvrpcpb.TiFlashSystemTableResponse)
-	if !ok || tiflashResp == nil {
+	if !ok {
 		return nil, errors.Errorf("Unexpected response type: %T", resp.Resp)
 	}
-	decoder := json.NewDecoder(bytes.NewReader(tiflashResp.Data))
-	decoder.UseNumber() // A config read TSO does not fit in a float64.
-	if err = decoder.Decode(&result); err != nil {
+	err = json.Unmarshal(tiflashResp.Data, &result)
+	if err != nil {
 		return nil, errors.Wrapf(err, "Failed to decode JSON from TiFlash")
-	}
-
-	if ngramStatus && (result.Data == nil || len(result.Meta) == 0) {
-		return nil, errors.Errorf("incomplete system.%s response from TiFlash %s", targetTable, instanceID)
 	}
 
 	// Map result columns back to our columns. It is possible that some columns cannot be
@@ -3646,9 +3629,6 @@ func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Con
 	is := sessiontxn.GetTxnManager(sctx).GetTxnInfoSchema()
 	outputRows := make([][]types.Datum, 0, len(result.Data))
 	for _, rowFields := range result.Data {
-		if ngramStatus && (len(rowFields) != len(result.Meta) || len(rowFields) == 0) {
-			return nil, errors.Errorf("incomplete system.%s row from TiFlash %s", targetTable, instanceID)
-		}
 		if len(rowFields) == 0 {
 			continue
 		}
@@ -3680,14 +3660,6 @@ func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Con
 				outputRow[outputIdx].SetFloat64(value)
 			} else {
 				return nil, errors.Errorf("Meet column of unknown type %v", column)
-			}
-		}
-		if ngramStatus {
-			for _, key := range []string{"tidb_database", "tidb_table", "table_id", "physical_table_id", "column_id", "applied_gram_size", "config_read_tso", "store_initialized",
-				"total_stable_packs", "covered_packs", "uncovered_packs", "gram_size_mismatch_packs", "missing_summary_packs", "unreadable_packs", "index_bytes"} {
-				if outputRow[outputColIndexMap[key]].IsNull() {
-					return nil, errors.Errorf("missing %s in system.%s from TiFlash %s", key, targetTable, instanceID)
-				}
 			}
 		}
 		outputRow[len(e.outputCols)-1].SetString(instanceID, mysql.DefaultCollationName)
@@ -3724,118 +3696,12 @@ func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Con
 
 		outputRows = append(outputRows, outputRow)
 	}
-	if ngramStatus {
-		outputRows, err = e.ngramBloomStatusRows(ctx, sctx, is, outputRows, outputColIndexMap, len(result.Data) < maxCount)
-		if err != nil {
-			return nil, errors.Wrapf(err, "read system.%s from TiFlash %s", targetTable, instanceID)
-		}
-	}
-	// Advance by the source page even when privilege checks remove every row.
-	e.rowIdx += len(result.Data)
-	if len(result.Data) < maxCount {
+	e.rowIdx += len(outputRows)
+	if len(outputRows) < maxCount {
 		e.instanceIdx++
 		e.rowIdx = 0
 	}
 	return outputRows, nil
-}
-
-// ngramBloomStatusRows joins each reported replica with the statement's schema.
-// TiFlash emits applied columns, residual summaries and a zero-ID sentinel for
-// an empty configuration. A newly requested column may be absent from all three.
-func (e *TiFlashSystemTableRetriever) ngramBloomStatusRows(ctx context.Context, sctx sessionctx.Context, is infoschema.InfoSchema, rows [][]types.Datum, idx map[string]int, lastPage bool) ([][]types.Datum, error) {
-	checker := privilege.GetPrivilegeManager(sctx)
-	var out [][]types.Datum
-	rows = append(e.ngramPending, rows...)
-	e.ngramPending = nil
-	for len(rows) > 0 {
-		first := rows[0]
-		physicalID := first[idx["physical_table_id"]].GetInt64()
-		n := 1
-		for n < len(rows) && rows[n][idx["physical_table_id"]].GetInt64() == physicalID {
-			n++
-		}
-		if n == len(rows) && !lastPage {
-			e.ngramPending = slices.Clone(rows)
-			break
-		}
-		group := rows[:n]
-		rows = rows[n:]
-		db := pmodel.NewCIStr(first[idx["tidb_database"]].GetString())
-		name := pmodel.NewCIStr(first[idx["tidb_table"]].GetString())
-		if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, db.L, name.L, "", mysql.AllPrivMask) {
-			continue
-		}
-		// Never attribute a stale replica to a newly created table with the same name.
-		table, ok := is.TableByID(ctx, first[idx["table_id"]].GetInt64())
-		if !ok || table.Meta().Name.L != name.L {
-			continue
-		}
-		tbl := table.Meta()
-		schema, ok := infoschema.SchemaByTable(is, tbl)
-		if !ok || schema.Name.L != db.L {
-			continue
-		}
-		if pi := tbl.GetPartitionInfo(); pi != nil {
-			part := pi.GetNameByID(physicalID)
-			if part == "" {
-				continue
-			}
-			first[idx["partition_name"]].SetString(part, mysql.DefaultCollationName)
-		} else if physicalID != tbl.ID {
-			continue
-		}
-		desired := make(map[int64]int64, len(tbl.TiFlashNgramBloom))
-		for _, cfg := range tbl.TiFlashNgramBloom {
-			desired[cfg.ColumnID] = int64(cfg.GramSize)
-		}
-		add := func(row []types.Datum, id int64) {
-			row[idx["partition_name"]] = first[idx["partition_name"]]
-			columnName := ""
-			if col := tbl.GetColumnByID(id); col != nil && !col.Hidden {
-				columnName = col.Name.O
-			}
-			row[idx["column_name"]].SetString(columnName, mysql.DefaultCollationName)
-			row[idx["desired_gram_size"]].SetInt64(desired[id])
-			row[idx["config_synced"]].SetInt64(0)
-			if row[idx["applied_gram_size"]].GetInt64() == desired[id] {
-				row[idx["config_synced"]].SetInt64(1)
-			}
-			if row[idx["store_initialized"]].GetInt64() == 0 {
-				// An uninitialized storage reports metadata only.
-				clear(row[idx["total_stable_packs"] : idx["index_bytes"]+1])
-			}
-			out = append(out, row)
-			delete(desired, id)
-		}
-		for i, row := range group {
-			id := row[idx["column_id"]].GetInt64()
-			// Pages are separate RPCs. Reject overlapping or inconsistent snapshots.
-			if row[idx["table_id"]].GetInt64() != tbl.ID || row[idx["config_read_tso"]].GetInt64() != first[idx["config_read_tso"]].GetInt64() ||
-				row[idx["total_stable_packs"]].GetInt64() != first[idx["total_stable_packs"]].GetInt64() || (i > 0 && id <= group[i-1][idx["column_id"]].GetInt64()) {
-				return nil, errors.Errorf("NGRAM_BLOOM status changed while reading physical table %d", physicalID)
-			}
-			if id != 0 || len(desired) == 0 {
-				add(row, id)
-			}
-		}
-		for _, cfg := range tbl.TiFlashNgramBloom {
-			if _, missing := desired[cfg.ColumnID]; !missing {
-				continue
-			}
-			// No applied config or summary for this column. Only the physical
-			// pack count is shared with other columns on the replica.
-			row := slices.Clone(first)
-			row[idx["column_id"]].SetInt64(cfg.ColumnID)
-			row[idx["applied_gram_size"]].SetInt64(0)
-			for _, col := range []string{"covered_packs", "gram_size_mismatch_packs", "unreadable_packs", "index_bytes"} {
-				row[idx[col]].SetInt64(0)
-			}
-			row[idx["uncovered_packs"]] = row[idx["total_stable_packs"]]
-			row[idx["missing_summary_packs"]] = row[idx["total_stable_packs"]]
-			add(row, cfg.ColumnID)
-		}
-	}
-	return out, nil
 }
 
 func (e *memtableRetriever) setDataForAttributes(ctx context.Context, sctx sessionctx.Context, is infoschema.InfoSchema) error {

@@ -32,7 +32,6 @@ import (
 	"github.com/pingcap/tipb/go-tipb"
 	"github.com/tikv/client-go/v2/util"
 	"go.uber.org/zap"
-	"google.golang.org/protobuf/encoding/protowire"
 )
 
 // ExecDetails contains execution detail information.
@@ -838,7 +837,6 @@ func (e *basicCopRuntimeStats) mergeExecSummary(summary *tipb.ExecutorExecutionS
 			}
 		}
 		tmp := TiFlashScanContext{
-			ngram:                     readNGramBloomStats(tiflashScanContext),
 			dmfileDataScannedRows:     tiflashScanContext.GetDmfileDataScannedRows(),
 			dmfileDataSkippedRows:     tiflashScanContext.GetDmfileDataSkippedRows(),
 			dmfileMvccScannedRows:     tiflashScanContext.GetDmfileMvccScannedRows(),
@@ -1053,63 +1051,8 @@ type RuntimeStats interface {
 	Tp() int
 }
 
-type ngramBloomStats struct {
-	candidates, covered, probed, attempts, skipped, readBytes, rangeSkips uint64
-	disabled                                                              bool
-}
-
-// TiFlash sends optional varints 250–257 in TiFlashScanContext. The pinned
-// tipb exposes this part of the wire message through XXX_unrecognized.
-func readNGramBloomStats(scan *tipb.TiFlashScanContext) (s ngramBloomStats) {
-	for b := scan.XXX_unrecognized; len(b) > 0; {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			return ngramBloomStats{}
-		}
-		b = b[n:]
-		if typ != protowire.VarintType || num < 250 || num > 257 {
-			n = protowire.ConsumeFieldValue(num, typ, b)
-			if n < 0 {
-				return ngramBloomStats{}
-			}
-			b = b[n:]
-			continue
-		}
-		value, n := protowire.ConsumeVarint(b)
-		if n < 0 {
-			return ngramBloomStats{}
-		}
-		b = b[n:]
-		switch num {
-		case 250:
-			s.candidates = value
-		case 251:
-			s.covered = value
-		case 252:
-			s.probed = value
-		case 253:
-			s.attempts = value
-		case 254:
-			s.skipped = value
-		case 255:
-			s.readBytes = value
-		case 256:
-			s.rangeSkips = value
-		case 257:
-			s.disabled = value != 0
-		}
-	}
-	// Discard an inconsistent summary as a unit, before merging it into the plan.
-	if s.skipped > s.probed || s.probed > s.covered || s.covered > s.candidates || s.attempts < s.probed {
-		return ngramBloomStats{}
-	}
-	return s
-}
-
 // TiFlashScanContext is used to express the table scan information in tiflash
 type TiFlashScanContext struct {
-	ngram ngramBloomStats
-
 	dmfileDataScannedRows     uint64
 	dmfileDataSkippedRows     uint64
 	dmfileMvccScannedRows     uint64
@@ -1155,7 +1098,6 @@ type TiFlashScanContext struct {
 // Clone implements the deep copy of * TiFlashshScanContext
 func (context *TiFlashScanContext) Clone() TiFlashScanContext {
 	newContext := TiFlashScanContext{
-		ngram:                     context.ngram,
 		dmfileDataScannedRows:     context.dmfileDataScannedRows,
 		dmfileDataSkippedRows:     context.dmfileDataSkippedRows,
 		dmfileMvccScannedRows:     context.dmfileMvccScannedRows,
@@ -1205,10 +1147,6 @@ func (context *TiFlashScanContext) Clone() TiFlashScanContext {
 
 func (context *TiFlashScanContext) String() string {
 	var output []string
-	if n := context.ngram; n.candidates != 0 || n.disabled {
-		output = append(output, fmt.Sprintf("ngram_bloom:{candidate_packs:%d, covered_packs:%d, probed_packs:%d, probe_attempts:%d, skipped_packs:%d, read_bytes:%d, range_skips:%d, disabled_by_setting:%t}",
-			n.candidates, n.covered, n.probed, n.attempts, n.skipped, n.readBytes, n.rangeSkips, n.disabled))
-	}
 	if context.totalVectorIdxLoadFromS3+context.totalVectorIdxLoadFromDisk+context.totalVectorIdxLoadFromCache > 0 {
 		var items []string
 		items = append(items, fmt.Sprintf("load:{total:%dms,from_s3:%d,from_disk:%d,from_cache:%d}", context.totalVectorIdxLoadTimeMs, context.totalVectorIdxLoadFromS3, context.totalVectorIdxLoadFromDisk, context.totalVectorIdxLoadFromCache))
@@ -1311,15 +1249,6 @@ func (context *TiFlashScanContext) String() string {
 
 // Merge make sum to merge the information in TiFlashScanContext
 func (context *TiFlashScanContext) Merge(other TiFlashScanContext) {
-	context.ngram.candidates += other.ngram.candidates
-	context.ngram.covered += other.ngram.covered
-	context.ngram.probed += other.ngram.probed
-	context.ngram.attempts += other.ngram.attempts
-	context.ngram.skipped += other.ngram.skipped
-	context.ngram.readBytes += other.ngram.readBytes
-	context.ngram.rangeSkips += other.ngram.rangeSkips
-	context.ngram.disabled = context.ngram.disabled || other.ngram.disabled
-
 	context.dmfileDataScannedRows += other.dmfileDataScannedRows
 	context.dmfileDataSkippedRows += other.dmfileDataSkippedRows
 	context.dmfileMvccScannedRows += other.dmfileMvccScannedRows
@@ -1379,8 +1308,7 @@ func (context *TiFlashScanContext) Merge(other TiFlashScanContext) {
 
 // Empty check whether TiFlashScanContext is Empty, if scan no pack and skip no pack, we regard it as empty
 func (context *TiFlashScanContext) Empty() bool {
-	res := !context.ngram.disabled && context.ngram.candidates == 0 &&
-		context.dmfileDataScannedRows == 0 &&
+	res := context.dmfileDataScannedRows == 0 &&
 		context.dmfileDataSkippedRows == 0 &&
 		context.dmfileMvccScannedRows == 0 &&
 		context.dmfileMvccSkippedRows == 0 &&

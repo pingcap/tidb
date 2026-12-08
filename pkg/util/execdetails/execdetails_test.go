@@ -201,47 +201,6 @@ func mockExecutorExecutionSummaryForTiFlash(TimeProcessedNs, NumProducedRows, Nu
 		NumIterations: &NumIterations, Concurrency: &Concurrency, ExecutorId: &ExecutorID, DetailInfo: &tipb.ExecutorExecutionSummary_TiflashScanContext{TiflashScanContext: &tiflashScanContext}, TiflashWaitSummary: &tiflashWaitSummary, XXX_unrecognized: nil}
 }
 
-func TestTiFlashNGramBloomExecutionSummary(t *testing.T) {
-	// Match TiFlash's scan-context wire fixture, including an unrelated field.
-	var scan tipb.TiFlashScanContext
-	require.NoError(t, scan.Unmarshal([]byte{
-		0xca, 0x0f, 1, 42,
-		0xd0, 0x0f, 12, 0xd8, 0x0f, 10, 0xe0, 0x0f, 10, 0xe8, 0x0f, 20,
-		0xf0, 0x0f, 8, 0xf8, 0x0f, 100, 0x80, 0x10, 1,
-	}))
-	summary := mockExecutorExecutionSummary(1, 2, 3)
-	summary.DetailInfo = &tipb.ExecutorExecutionSummary_TiflashScanContext{TiflashScanContext: &scan}
-	raw, err := summary.Marshal()
-	require.NoError(t, err)
-	var restored tipb.ExecutorExecutionSummary
-	require.NoError(t, restored.Unmarshal(raw))
-	stats := &basicCopRuntimeStats{}
-	stats.mergeExecSummary(&restored)
-	got := stats.tiflashStats.scanContext.Clone()
-	require.False(t, got.Empty())
-	got.Merge(stats.tiflashStats.scanContext)
-	require.Contains(t, got.String(), "ngram_bloom:{candidate_packs:24, covered_packs:20, probed_packs:20, probe_attempts:40, skipped_packs:16, read_bytes:200, range_skips:2, disabled_by_setting:false}")
-	var off tipb.TiFlashScanContext
-	require.NoError(t, off.Unmarshal([]byte{0x88, 0x10, 1}))
-	disabled := TiFlashScanContext{ngram: readNGramBloomStats(&off)}
-	require.False(t, disabled.Empty())
-	got.Merge(disabled)
-	require.Contains(t, got.String(), "disabled_by_setting:true")
-	var empty TiFlashScanContext
-	require.NotContains(t, empty.String(), "ngram_bloom")
-}
-
-func TestTiFlashNGramBloomInvalidSummary(t *testing.T) {
-	for _, raw := range [][]byte{
-		{0xd0, 0x0f, 1, 0xd8, 0x0f, 2},                // more covered packs than candidates
-		{0xd0, 0x0f, 1, 0xf0, 0x0f, 1},                // a skip without a probe
-		{0xd0, 0x0f, 1, 0xd8, 0x0f, 1, 0xe0, 0x0f, 1}, // a probe without an attempt
-		{0xd0, 0x0f, 1, 0xe8, 0x0f, 0x80},             // incomplete varint
-	} {
-		require.Empty(t, readNGramBloomStats(&tipb.TiFlashScanContext{XXX_unrecognized: raw}))
-	}
-}
-
 func TestCopRuntimeStats(t *testing.T) {
 	stats := NewRuntimeStatsColl(nil)
 	tableScanID := 1

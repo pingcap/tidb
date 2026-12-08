@@ -413,66 +413,6 @@ func TestForServersInfo(t *testing.T) {
 	require.Equal(t, "dc=dc1", rows[0][7])
 }
 
-func TestTiFlashNgramBloomStatus(t *testing.T) {
-	mocker := newGetTiFlashSystemTableRequestMocker(t)
-	store := testkit.CreateMockStore(t, withMockTiFlash(2), mocker.AsOpt())
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create table assets(id int, Label text, note text) partition by hash(id) partitions 2")
-	tk.MustExec("alter table assets set tiflash replica 2")
-	tk.MustExec("alter table assets set tiflash ngram_bloom on column Label gram_size 3")
-	tk.MustExec("alter table assets set tiflash ngram_bloom on column note gram_size 2")
-	tableID := tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema='test' and table_name='assets'").Rows()[0][0]
-	parts := tk.MustQuery("select tidb_partition_id from information_schema.partitions where table_schema='test' and table_name='assets' order by partition_name").Rows()
-	const query = "SELECT * FROM system.dt_ngram_bloom WHERE isNull(keyspace_id) ORDER BY physical_table_id, column_id LIMIT "
-	const view = "information_schema.tiflash_ngram_bloom_status"
-	const meta = `{"meta":[{"name":"tidb_database"},{"name":"tidb_table"},{"name":"table_id"},{"name":"physical_table_id"},{"name":"column_id"},{"name":"applied_gram_size"},{"name":"config_read_tso"},{"name":"store_initialized"},{"name":"total_stable_packs"},{"name":"covered_packs"},{"name":"uncovered_packs"},{"name":"gram_size_mismatch_packs"},{"name":"missing_summary_packs"},{"name":"unreadable_packs"},{"name":"index_bytes"}],"data":[`
-	page := func(offset int, data string) {
-		mocker.MockQuery(query+strconv.Itoa(offset)+", 1024", func(*kvrpcpb.TiFlashSystemTableRequest) (*kvrpcpb.TiFlashSystemTableResponse, error) {
-			return &kvrpcpb.TiFlashSystemTableResponse{Data: []byte(meta + data + "]}")}, nil
-		})
-	}
-	row := func(part int, fields string) string {
-		return fmt.Sprintf(`["test","assets",%v,%v,%s]`, tableID, parts[part][0], fields)
-	}
-	// No summary on p0. On p1 one config has not caught up and a second is missing.
-	page(0, row(0, "0,0,477700000000000001,0,0,0,0,0,0,0,0")+","+row(1, "2,2,477700000000000001,1,12,10,2,1,1,0,800"))
-	const cols = "partition_name,column_name,desired_gram_size,applied_gram_size,config_synced,total_stable_packs,covered_packs,missing_summary_packs,index_bytes,config_read_tso"
-	const selectOne = "select " + cols + " from " + view + " where tiflash_instance='tiflash0' order by partition_name,column_id"
-	tk.MustQuery(selectOne).Check(testkit.Rows(
-		"p0 Label 3 0 0 <nil> <nil> <nil> <nil> 477700000000000001",
-		"p0 note 2 0 0 <nil> <nil> <nil> <nil> 477700000000000001",
-		"p1 Label 3 2 0 12 10 1 800 477700000000000001",
-		"p1 note 2 0 0 12 0 12 0 477700000000000001"))
-	tk.MustQuery("select tiflash_instance,count(*) from " + view + " group by tiflash_instance order by 1").Check(testkit.Rows("tiflash0 4", "tiflash1 4"))
-	// The same fixed remote request is used even for quoted names.
-	tk.MustQuery("select count(*) from " + view + " where tidb_database='test' and tidb_table='assets''copy'").Check(testkit.Rows("0"))
-	tk.MustQuery("select count(*) from " + view + " where tidb_database='test' and tidb_table='assets'").Check(testkit.Rows("8"))
-	tk.MustExec("create user status_reader")
-	reader := testkit.NewTestKit(t, store)
-	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "status_reader", Hostname: "127.0.0.1"}, nil, nil, nil))
-	reader.MustQuery("select covered_packs from " + view).Check(testkit.Rows())
-	tk.MustExec("grant select on test.assets to status_reader")
-	// Fill page one with stale table IDs. The same partition's second column
-	// arrives on the next page, so it must not be synthesized as missing.
-	page(0, strings.Repeat(`["test","assets",0,0,0,0,0,0,0,0,0,0,0,0,0],`, 1023)+row(1, "2,3,0,1,12,12,0,0,0,0,800"))
-	page(1024, row(1, "3,2,0,1,12,8,4,4,0,0,150"))
-	reader.MustQuery(selectOne).Check(testkit.Rows("p1 Label 3 3 1 12 12 0 800 0", "p1 note 2 2 1 12 8 0 150 0"))
-	tk.MustExec("alter table assets unset tiflash ngram_bloom on column Label")
-	page(0, row(1, "2,0,0,1,12,0,12,12,0,0,800"))
-	tk.MustQuery(selectOne).Check(testkit.Rows("p1 Label 0 0 1 12 0 0 800 0", "p1 note 2 0 0 12 0 12 0 0"))
-	// A failed replica must fail the aggregate instead of silently understating its denominator.
-	calls := 0
-	mocker.MockQuery(query+"0, 1024", func(*kvrpcpb.TiFlashSystemTableRequest) (*kvrpcpb.TiFlashSystemTableResponse, error) {
-		calls++
-		if calls == 2 {
-			return nil, fmt.Errorf("replica unavailable")
-		}
-		return &kvrpcpb.TiFlashSystemTableResponse{Data: []byte(meta + row(1, "3,2,0,1,12,8,4,4,0,0,150") + "]}")}, nil
-	})
-	require.ErrorContains(t, tk.QueryToErr("select sum(covered_packs) from "+view), "replica unavailable")
-}
-
 func TestTiFlashSystemTableWithTiFlashV620(t *testing.T) {
 	instances := []string{
 		"tiflash,127.0.0.1:3933,127.0.0.1:7777,,",

@@ -15,7 +15,6 @@
 package executor
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"time"
@@ -23,7 +22,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/log"
-	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -103,7 +101,6 @@ func (e *CompactTableTiFlashExec) doCompact(execCtx context.Context) error {
 	}
 
 	g, ctx := errgroup.WithContext(execCtx)
-	var tasks []*storeCompactTask
 	// TODO: We may add concurrency control in future.
 	for _, store := range tiFlashStores {
 		task := &storeCompactTask{
@@ -111,55 +108,18 @@ func (e *CompactTableTiFlashExec) doCompact(execCtx context.Context) error {
 			parentExec:  e,
 			targetStore: store,
 		}
-		if len(e.tableInfo.TiFlashNgramBloom) != 0 {
-			tasks = append(tasks, task)
-		}
 		g.Go(task.work)
 	}
 
-	_ = g.Wait() // Store errors have been turned into warnings.
-	if len(e.tableInfo.TiFlashNgramBloom) == 0 {
-		return nil
-	}
-	if err := execCtx.Err(); err != nil {
-		return err
-	}
-	if len(tiFlashStores) == 0 {
-		vars.StmtCtx.AppendWarning(errors.NewNoStackErrorf("compact skipped: no TiFlash store found for table %d", e.tableInfo.ID))
-		return nil
-	}
-
-	// A store can legitimately have no regions for a partition. If every
-	// store skipped it, no replica could have refreshed or rewritten it.
-	missing := make(map[int64]int)
-	for _, task := range tasks {
-		for _, id := range task.missingTables {
-			missing[id]++
-			if missing[id] == len(tasks) {
-				vars.StmtCtx.AppendWarning(errors.NewNoStackErrorf(
-					"compact skipped: physical table %d not found on any TiFlash store, check replica and schema synchronization", id))
-			}
-		}
-	}
-
-	// TiFlash refreshes the configuration at the first RPC for each physical
-	// table on each store. Concurrent DDL can give those RPCs different targets,
-	// even if a later SET restores the original gram size. Check the current
-	// metadata timestamp, not the statement's schema snapshot or replica count.
-	latest, ok := domain.GetDomain(e.Ctx()).InfoSchema().TableByID(execCtx, e.tableInfo.ID)
-	if !ok || latest.Meta().UpdateTS != e.tableInfo.UpdateTS {
-		vars.StmtCtx.AppendWarning(errors.NewNoStackErrorf(
-			"table %d was removed or its metadata changed during compact; verify TIFLASH_NGRAM_BLOOM_STATUS before relying on coverage", e.tableInfo.ID))
-	}
+	_ = g.Wait() // Errors have been turned into warnings, let's simply discard them.
 	return nil
 }
 
 // storeCompactTask compacts a logical table described by parentExec in a targetStore.
 type storeCompactTask struct {
-	ctx           context.Context // Maybe cancelled by other tasks, or parentExec is killed.
-	parentExec    *CompactTableTiFlashExec
-	targetStore   infoschema.ServerInfo
-	missingTables []int64 // first RPC returned ErrPhysicalTableNotExist
+	ctx         context.Context // Maybe cancelled by other tasks, or parentExec is killed.
+	parentExec  *CompactTableTiFlashExec
+	targetStore infoschema.ServerInfo
 
 	startAt time.Time
 
@@ -336,18 +296,7 @@ func (task *storeCompactTask) compactOnePhysicalTable(physicalTableID int64) (bo
 					zap.Int64("table-id", task.parentExec.tableInfo.ID),
 					zap.String("store-address", task.targetStore.Address),
 					zap.Any("response-error", resp.GetError().GetError()))
-				// The first request can legitimately target a store without any
-				// regions for this partition. A continuation means it disappeared
-				// after a partial rewrite.
-				if len(task.parentExec.tableInfo.TiFlashNgramBloom) == 0 {
-					return false, nil
-				}
-				if len(startKey) == 0 {
-					task.missingTables = append(task.missingTables, physicalTableID)
-				} else {
-					task.parentExec.Ctx().GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf(
-						"compact on store %s interrupted: physical table %d disappeared during NGRAM_BLOOM rewrite", task.targetStore.Address, physicalTableID))
-				}
+				// We don't need to produce any user warnings.
 				return false, nil
 			default:
 				// Others are unexpected errors, don't retry and don't compact other partitions.
@@ -367,8 +316,9 @@ func (task *storeCompactTask) compactOnePhysicalTable(physicalTableID int64) (bo
 
 		// Let's send more compact requests, as there are remaining data to compact.
 		lastEndKey := resp.GetCompactedEndKey()
-		if len(lastEndKey) == 0 || bytes.Equal(lastEndKey, startKey) {
-			// A missing or repeated continuation key would restart or stall this rewrite.
+		if len(lastEndKey) == 0 {
+			// The TiFlash server returned an invalid compacted end key.
+			// This is unexpected...
 			warn := errors.NewNoStackErrorf("compact on store %s failed: internal error (check logs for details)", task.targetStore.Address)
 			task.parentExec.Ctx().GetSessionVars().StmtCtx.AppendWarning(warn)
 			err := errors.Trace(warn)

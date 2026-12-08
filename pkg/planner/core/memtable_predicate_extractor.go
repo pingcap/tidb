@@ -1454,9 +1454,6 @@ func (e *SlowQueryExtractor) ExplainInfo(pp base.PhysicalPlan) string {
 // TiFlashSystemTableExtractor is used to extract some predicates of tiflash system table.
 type TiFlashSystemTableExtractor struct {
 	extractHelper
-	// For replica status, match names locally using TiDB collation semantics.
-	// Only the instance is needed for routing. No user strings enter the remote SQL.
-	instanceOnly bool
 
 	// SkipRequest means the where clause always false, we don't need to request any component
 	SkipRequest bool
@@ -1481,11 +1478,6 @@ func (e *TiFlashSystemTableExtractor) Extract(ctx base.PlanContext,
 ) []expression.Expression {
 	// Extract the `tiflash_instance` columns.
 	remained, instanceSkip, tiflashInstances := e.extractCol(ctx, schema, names, predicates, "tiflash_instance", false)
-	if e.instanceOnly {
-		e.SkipRequest = instanceSkip
-		e.TiFlashInstances = tiflashInstances
-		return remained
-	}
 	// Extract the `tidb_database` columns.
 	remained, databaseSkip, tidbDatabases := e.extractCol(ctx, schema, names, remained, "tidb_database", true)
 	// Extract the `tidb_table` columns.

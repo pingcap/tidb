@@ -156,8 +156,6 @@ const (
 	TableTiFlashReplica = "TIFLASH_REPLICA"
 	// TableTiFlashNgramBloom exposes the requested per-column TiFlash pruning settings.
 	TableTiFlashNgramBloom = "TIFLASH_NGRAM_BLOOM"
-	// TableTiFlashNgramBloomStatus reports physical replica state, independent of the requested settings.
-	TableTiFlashNgramBloomStatus = "TIFLASH_NGRAM_BLOOM_STATUS"
 	// TableInspectionResult is the string constant of inspection result table.
 	TableInspectionResult = "INSPECTION_RESULT"
 	// TableMetricTables is a table that contains all metrics table definition.
@@ -349,7 +347,6 @@ var tableIDMap = map[string]int64{
 	ClusterTableTiDBIndexUsage:           autoid.InformationSchemaDBID + 94,
 	TableTiFlashIndexes:                  autoid.InformationSchemaDBID + 95,
 	TableTiFlashNgramBloom:               autoid.InformationSchemaDBID + 96,
-	TableTiFlashNgramBloomStatus:         autoid.InformationSchemaDBID + 97,
 }
 
 // columnInfo represents the basic column information of all kinds of INFORMATION_SCHEMA tables
@@ -1541,30 +1538,6 @@ var tableTableTiFlashSegmentsCols = []columnInfo{
 	{name: "TIFLASH_INSTANCE", tp: mysql.TypeVarchar, size: 64},
 }
 
-var tableTiFlashNgramBloomStatusCols = []columnInfo{
-	{name: "TIDB_DATABASE", tp: mysql.TypeVarchar, size: 64},
-	{name: "TIDB_TABLE", tp: mysql.TypeVarchar, size: 64},
-	{name: "KEYSPACE_ID", tp: mysql.TypeLonglong, size: 21},
-	{name: "TABLE_ID", tp: mysql.TypeLonglong, size: 21},
-	{name: "PHYSICAL_TABLE_ID", tp: mysql.TypeLonglong, size: 21},
-	{name: "PARTITION_NAME", tp: mysql.TypeVarchar, size: 64},
-	{name: "COLUMN_ID", tp: mysql.TypeLonglong, size: 21},
-	{name: "COLUMN_NAME", tp: mysql.TypeVarchar, size: 64},
-	{name: "DESIRED_GRAM_SIZE", tp: mysql.TypeLonglong, size: 21},
-	{name: "CONFIG_SYNCED", tp: mysql.TypeLonglong, size: 1},
-	{name: "APPLIED_GRAM_SIZE", tp: mysql.TypeLonglong, size: 21},
-	{name: "CONFIG_READ_TSO", tp: mysql.TypeLonglong, size: 21},
-	{name: "STORE_INITIALIZED", tp: mysql.TypeLonglong, size: 21},
-	{name: "TOTAL_STABLE_PACKS", tp: mysql.TypeLonglong, size: 21},
-	{name: "COVERED_PACKS", tp: mysql.TypeLonglong, size: 21},
-	{name: "UNCOVERED_PACKS", tp: mysql.TypeLonglong, size: 21},
-	{name: "GRAM_SIZE_MISMATCH_PACKS", tp: mysql.TypeLonglong, size: 21},
-	{name: "MISSING_SUMMARY_PACKS", tp: mysql.TypeLonglong, size: 21},
-	{name: "UNREADABLE_PACKS", tp: mysql.TypeLonglong, size: 21},
-	{name: "INDEX_BYTES", tp: mysql.TypeLonglong, size: 21},
-	{name: "TIFLASH_INSTANCE", tp: mysql.TypeVarchar, size: 64},
-}
-
 var tableTiFlashIndexesCols = []columnInfo{
 	{name: "TIDB_DATABASE", tp: mysql.TypeVarchar, size: 64},
 	{name: "TIDB_TABLE", tp: mysql.TypeVarchar, size: 64},
@@ -2401,7 +2374,6 @@ var tableNameToColumns = map[string][]columnInfo{
 	TableClusterLoad:                        tableClusterLoadCols,
 	TableTiFlashReplica:                     tableTableTiFlashReplicaCols,
 	TableTiFlashNgramBloom:                  tableTiFlashNgramBloomCols,
-	TableTiFlashNgramBloomStatus:            tableTiFlashNgramBloomStatusCols,
 	TableClusterHardware:                    tableClusterHardwareCols,
 	TableClusterSystemInfo:                  tableClusterSystemInfoCols,
 	TableInspectionResult:                   tableInspectionResultCols,
