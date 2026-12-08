@@ -74,7 +74,8 @@ func NewAnalyzer(
 	sysProcTracker sysproctrack.Tracker,
 	ddlNotifier *notifier.DDLNotifier,
 ) *Analyzer {
-	r := refresher.NewRefresher(ctx, pool, procIDs, tables, statsCache, tableStats, sysProcTracker, ddlNotifier)
+	runner := exec.NewRunner(procIDs, sysProcTracker)
+	r := refresher.NewRefresher(ctx, pool, tables, statsCache, tableStats, runner, ddlNotifier)
 	return &Analyzer{
 		analyzeJobRecorder: newAnalyzeJobRecorder(pool),
 		pool:               pool,

@@ -189,9 +189,10 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	// Check index prefix length for the first time
 	if job.SchemaState == model.StateNone {
 		columns := getReplacedColumns(tblInfo, oldCol, args.Column)
+		typeChanged := !oldCol.FieldType.Equal(&args.Column.FieldType)
 		allIdxs := buildRelatedIndexInfos(tblInfo, oldCol.ID)
 		for _, idx := range allIdxs {
-			if err := checkIndexInModifiableColumns(columns, idx); err != nil {
+			if err := checkIndexInModifiableColumns(columns, idx, typeChanged); err != nil {
 				job.State = model.JobStateCancelled
 				return ver, errors.Trace(err)
 			}
@@ -2262,7 +2263,7 @@ func GetModifiableColumnJob(
 		// TODO: If user explicitly set NULL, we should throw error ErrPrimaryCantHaveNull.
 	}
 
-	if err = ProcessModifyColumnOptions(sctx, newCol, specNewColumn.Options); err != nil {
+	if err = processModifyColumnOptions(sctx, newCol, specNewColumn.Options, col.GeneratedExprString); err != nil {
 		return nil, errors.Trace(err)
 	}
 	if is != nil {
@@ -2590,7 +2591,8 @@ func checkColumnWithIndexConstraint(tbInfo *model.TableInfo, originalCol, newCol
 		if !modified {
 			return
 		}
-		err = checkIndexInModifiableColumns(columns, indexInfo)
+		typeChanged := !originalCol.FieldType.Equal(&newCol.FieldType)
+		err = checkIndexInModifiableColumns(columns, indexInfo, typeChanged)
 		if err != nil {
 			return
 		}
@@ -2623,7 +2625,7 @@ func checkColumnWithIndexConstraint(tbInfo *model.TableInfo, originalCol, newCol
 	return nil
 }
 
-func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.IndexInfo) error {
+func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.IndexInfo, typeChanged bool) error {
 	indexType := idxInfo.GetColumnarIndexType()
 	for _, ic := range idxInfo.Columns {
 		col := model.FindColumnInfo(columns, ic.Name.L)
@@ -2631,6 +2633,13 @@ func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.I
 			return dbterror.ErrKeyColumnDoesNotExits.GenWithStack("column does not exist: %s", ic.Name)
 		}
 
+		if indexType == model.ColumnarIndexTypeFulltext && typeChanged {
+			for _, field := range idxInfo.FullTextInfo.IndexFieldsForColumn(col.ID) {
+				if err := checkFullTextParserColumnType(col, field.IndexFieldOption.AnalyzerType); err != nil {
+					return err
+				}
+			}
+		}
 		if indexType != model.ColumnarIndexTypeNA {
 			continue
 		}
@@ -2664,6 +2673,10 @@ func isMaskedColumnTypeLengthOrPrecisionChanged(oldCol, newCol *model.ColumnInfo
 // ProcessModifyColumnOptions processes column options.
 // Exported for tiflow.
 func ProcessModifyColumnOptions(ctx sessionctx.Context, col *table.Column, options []*ast.ColumnOption) error {
+	return processModifyColumnOptions(ctx, col, options, "")
+}
+
+func processModifyColumnOptions(ctx sessionctx.Context, col *table.Column, options []*ast.ColumnOption, originalExpr string) error {
 	var sb strings.Builder
 	restoreFlags := format.RestoreStringSingleQuotes | format.RestoreKeyWordLowercase | format.RestoreNameBackQuotes |
 		format.RestoreSpacesAroundBinaryOperation | format.RestoreWithoutSchemaName | format.RestoreWithoutTableName
@@ -2706,17 +2719,31 @@ func ProcessModifyColumnOptions(ctx sessionctx.Context, col *table.Column, optio
 			col.AddFlag(mysql.OnUpdateNowFlag)
 			setOnUpdateNow = true
 		case ast.ColumnOptionGenerated:
+			normalizedExpr := opt.Expr
 			sb.Reset()
-			err = opt.Expr.Restore(restoreCtx)
+			err = normalizedExpr.Restore(restoreCtx)
 			if err != nil {
 				return errors.Trace(err)
+			}
+			// An unchanged legacy definition must retain its omitted WEEK modes.
+			// Capturing the current session's mode could change existing row/index
+			// values and make the stored/indexed expression-change checks reject it.
+			if sb.String() != originalExpr {
+				normalizedExpr, err = normalizeGeneratedColumnWeekMode(ctx.GetExprCtx().GetEvalCtx(), opt.Expr)
+				if err != nil {
+					return errors.Trace(err)
+				}
+				sb.Reset()
+				if err = normalizedExpr.Restore(restoreCtx); err != nil {
+					return errors.Trace(err)
+				}
 			}
 			col.GeneratedExprString = sb.String()
 			col.GeneratedStored = opt.Stored
 			col.Dependences = make(map[string]struct{})
 			// Only used by checkModifyGeneratedColumn, there is no need to set a ctor for it.
-			col.GeneratedExpr = table.NewClonableExprNode(nil, opt.Expr)
-			for _, colName := range FindColumnNamesInExpr(opt.Expr) {
+			col.GeneratedExpr = table.NewClonableExprNode(nil, normalizedExpr)
+			for _, colName := range FindColumnNamesInExpr(normalizedExpr) {
 				col.Dependences[colName.Name.L] = struct{}{}
 			}
 		case ast.ColumnOptionCollate:
