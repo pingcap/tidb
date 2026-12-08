@@ -4242,3 +4242,30 @@ fn test_lateral_join_cardinality() {
         assert_eq!(est, act, "{what}");
     }
 }
+
+/// Go master 781f73cb132 (`planner/cardinality/selectivity.test`'s ct1): a
+/// clustered common-handle table's row estimate uses its primary key's
+/// statistics, rebuilt from the full-length key columns (`./gorun-master`).
+#[test]
+fn test_clustered_primary_key_statistics_estimate_the_table_rows() {
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut tk = stack.factory.open_session(session_context(7933)).expect("session opens");
+    for sql in [
+        "use test",
+        "create table ct1 (a int, pk varchar(10), primary key(pk) clustered)",
+        "insert into ct1 values (1, '1'), (2, '2'), (3, '3'), (4, '4'), (5, '5'), (6, '6'), (7, '7'), (8, '8')",
+    ] {
+        rows(&mut tk, sql);
+    }
+    tk.commit_wait_group().wait();
+    rows(&mut tk, "analyze table ct1 all columns with 2 topn, 3 buckets");
+    for (sql, est) in [
+        ("explain format = 'brief' select * from ct1 where pk>='1' and pk <='4'", "3.00"),
+        ("explain format = 'brief' select * from ct1 where pk>='4' and pk <='6'", "3.00"),
+        ("explain format = 'brief' select * from ct1 where pk>='6' and pk <='8'", "4.00"),
+    ] {
+        let plan = displayed(rows(&mut tk, sql));
+        assert_eq!((plan[0][0].as_str(), plan[0][1].as_str()), ("TableReader", est), "{sql}: {plan:?}");
+    }
+}

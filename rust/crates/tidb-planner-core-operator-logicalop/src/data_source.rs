@@ -760,8 +760,8 @@ impl DataSource {
     /// `filledPaths` (`stats.go:577`): every possible path with an index, as
     /// `fillIndexPath` has just filled it; a common-handle table path's
     /// PRIMARY index with no `IdxCols`, because Go fills table paths only
-    /// after this estimate. The PRIMARY index therefore contributes no
-    /// `Selectivity` node to the data source's own row count.
+    /// after this estimate; `Selectivity` rebuilds that index's ranges from
+    /// its full-length leading columns (Go master 781f73cb132).
     #[must_use]
     pub fn derive_stats_filled_paths(&self) -> tidb_planner_cardinality::selectivity::FilledPaths<'_> {
         self.all_possible_access_paths
@@ -780,6 +780,7 @@ impl DataSource {
                         table_filters: &path.table_filters,
                         is_dnf_cond: path.is_dnf_cond,
                         min_access_conds_for_dnf_cond: path.min_access_conds_for_dnf_cond,
+                        is_common_handle_path: path.is_common_handle_path,
                     },
                 ))
             })

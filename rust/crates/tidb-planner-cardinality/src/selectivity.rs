@@ -126,6 +126,8 @@ pub struct CachedPath<'a> {
     pub table_filters: &'a [Expression],
     pub is_dnf_cond: bool,
     pub min_access_conds_for_dnf_cond: i64,
+    /// Go `AccessPath.IsCommonHandlePath`.
+    pub is_common_handle_path: bool,
 }
 
 /// Go `Selectivity`'s `filledPaths`, keyed as its `id2Paths`: each possible
@@ -288,20 +290,49 @@ pub fn selectivity(
         // Go `findPrefixOfIndexByCol`: a possible path decides by its own
         // `IdxCols`; an index without one by `Idx2ColUniqueIDs`.
         let filled_path = filled_paths.and_then(|paths| paths.get(&index_id));
-        let index_columns = match filled_path {
+        // Go master 781f73cb132: "The table path is filled after this
+        // estimate. Rebuild its ranges using only full-length leading
+        // columns: truncated bounds cannot be compared with the full values
+        // in column statistics."
+        let rebuild_common_handle =
+            filled_path.is_some_and(|path| path.is_common_handle_path && path.idx_cols.is_empty());
+        let filled_path = if rebuild_common_handle { None } else { filled_path };
+        let mut index_columns = match filled_path {
             Some(path) => find_prefix_of_index_by_col(&extracted, path.idx_cols),
             None => find_prefix_of_index(&extracted, coll.index_columns(index_id)),
         };
         if index_columns.is_empty() {
             continue;
         }
+        // Go: "Without usable primary-key statistics, keep the existing
+        // column estimate instead of introducing a pseudo index estimate
+        // here."
+        if rebuild_common_handle
+            && (coll.pseudo
+                || coll
+                    .index_histogram(index_id)
+                    .is_none_or(|index| crate::read(&index).total_row_count() == 0.0))
+        {
+            continue;
+        }
         let declared = info.map_or(index_columns.len(), Vec::len);
-        let mut lengths: Vec<i64> = (0..index_columns.len().min(declared))
-            .map(|position| {
-                info.and_then(|lengths| lengths.get(position).copied())
-                    .unwrap_or(tidb_ranger::checker::UNSPECIFIED_LENGTH)
-            })
-            .collect();
+        let mut lengths: Vec<i64> = Vec::with_capacity(index_columns.len());
+        for position in 0..index_columns.len().min(declared) {
+            let mut length = info
+                .and_then(|lengths| lengths.get(position).copied())
+                .unwrap_or(tidb_ranger::checker::UNSPECIFIED_LENGTH);
+            if rebuild_common_handle {
+                length = index_column_length(length, &index_columns[position]);
+                if length != tidb_ranger::checker::UNSPECIFIED_LENGTH {
+                    index_columns.truncate(position);
+                    break;
+                }
+            }
+            lengths.push(length);
+        }
+        if index_columns.is_empty() {
+            continue;
+        }
         // Go master 70cff7d9f66: the found columns can outnumber the index's
         // own, because the key stores the handle after the index columns --
         // one column for an int handle, possibly several for a clustered
@@ -712,6 +743,16 @@ fn covered_mask(exprs: &[Expression], access: &[Expression]) -> i64 {
         .enumerate()
         .filter(|(_, expr)| tidb_expr::expr_util::predicates::contains(access, expr))
         .fold(0, |mask, (offset, _)| mask | (1 << offset))
+}
+
+/// Go `planutil.IndexColumnLength`: the prefix length for range building; an
+/// explicit length covering the entire column is an unspecified length.
+fn index_column_length(length: i64, column: &Column) -> i64 {
+    let full = column.ret_type.as_ref().map(|ty| i64::from(ty.flen()));
+    if length != tidb_ranger::checker::UNSPECIFIED_LENGTH && Some(length) == full {
+        return tidb_ranger::checker::UNSPECIFIED_LENGTH;
+    }
+    length
 }
 
 /// Go `findPrefixOfIndex`: the index's leading columns that appear among
