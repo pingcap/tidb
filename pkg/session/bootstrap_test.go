@@ -17,6 +17,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/bindinfo"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression/sessionexpr"
@@ -239,10 +241,38 @@ func TestBootstrapWithError(t *testing.T) {
 	MustExec(t, se, "SELECT * from mysql.tidb_ttl_table_status")
 }
 
+func disableStatsOwner(t *testing.T, se sessiontypes.Session) {
+	statsOwnerEnabled := config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Load()
+	t.Cleanup(func() {
+		config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Store(statsOwnerEnabled)
+	})
+	MustExec(t, se, "set global tidb_enable_stats_owner=off")
+}
+
+func TestDDLBootstrapPreservesStatsOwnerSetting(t *testing.T) {
+	for _, initial := range []bool{true, false} {
+		t.Run(fmt.Sprint(initial), func(t *testing.T) {
+			old := config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Swap(initial)
+			t.Cleanup(func() { config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Store(old) })
+			t.Run("backfill", TestDDLTableCreateBackfillTable)
+			require.Equal(t, initial, config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Load())
+			t.Run("notifier", TestDDLTableCreateDDLNotifierTable)
+			require.Equal(t, initial, config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Load())
+		})
+	}
+}
+
 func TestDDLTableCreateBackfillTable(t *testing.T) {
+	// The notifier must not poll its system table while this test recreates it.
+	enableStatsOwner := config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Swap(false)
+	// Registered before disableStatsOwner, so it runs after that helper's
+	// cleanup, which would otherwise leave the swapped value behind.
+	t.Cleanup(func() { config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Store(enableStatsOwner) })
+
 	store, dom := CreateStoreAndBootstrap(t)
 	defer func() { require.NoError(t, store.Close()) }()
 	se := CreateSessionAndSetID(t, store)
+	disableStatsOwner(t, se)
 
 	txn, err := store.Begin()
 	require.NoError(t, err)
@@ -272,9 +302,16 @@ func TestDDLTableCreateBackfillTable(t *testing.T) {
 }
 
 func TestDDLTableCreateDDLNotifierTable(t *testing.T) {
+	// The notifier must not poll its system table while this test recreates it.
+	enableStatsOwner := config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Swap(false)
+	// Registered before disableStatsOwner, so it runs after that helper's
+	// cleanup, which would otherwise leave the swapped value behind.
+	t.Cleanup(func() { config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Store(enableStatsOwner) })
+
 	store, dom := CreateStoreAndBootstrap(t)
 	defer func() { require.NoError(t, store.Close()) }()
 	se := CreateSessionAndSetID(t, store)
+	disableStatsOwner(t, se)
 
 	txn, err := store.Begin()
 	require.NoError(t, err)
@@ -1028,6 +1065,44 @@ func TestTiDBOptRangeMaxSizeWhenUpgrading(t *testing.T) {
 	row = chk.GetRow(0)
 	require.Equal(t, 1, row.Len())
 	require.Equal(t, "0", row.GetString(0))
+}
+
+func TestTiDBOptRangeMaxCountWhenUpgrading(t *testing.T) {
+	for _, tc := range []struct {
+		name, persisted, want string
+	}{{"missing", "", "1000"}, {"disabled", "0", "0"}, {"custom", "2000", "2000"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dom := CreateStoreAndBootstrap(t)
+			defer func() { require.NoError(t, store.Close()) }()
+			se := CreateSessionAndSetID(t, store)
+			previousVersion := int64(version234)
+			txn, err := store.Begin()
+			require.NoError(t, err)
+			m := meta.NewMutator(txn)
+			require.NoError(t, m.FinishBootstrap(previousVersion))
+			require.NoError(t, txn.Commit(context.Background()))
+			revertVersionAndVariables(t, se, int(previousVersion))
+			if tc.persisted == "" {
+				MustExec(t, se, fmt.Sprintf("delete from mysql.GLOBAL_VARIABLES where variable_name='%s'", variable.TiDBOptRangeMaxCount))
+			} else {
+				MustExec(t, se, fmt.Sprintf("set global tidb_opt_range_max_count=%s", tc.persisted))
+			}
+			MustExec(t, se, "commit")
+			unsetStoreBootstrapped(store.UUID())
+			dom.Close()
+
+			upgradedDomain, err := BootstrapSession(store)
+			require.NoError(t, err)
+			defer upgradedDomain.Close()
+			upgradedSession := CreateSessionAndSetID(t, store)
+			rows := MustExecToRecodeSet(t, upgradedSession, fmt.Sprintf("select variable_value from mysql.GLOBAL_VARIABLES where variable_name='%s'", variable.TiDBOptRangeMaxCount))
+			defer rows.Close()
+			chunk := rows.NewChunk(nil)
+			require.NoError(t, rows.Next(context.Background(), chunk))
+			require.Equal(t, 1, chunk.NumRows())
+			require.Equal(t, tc.want, chunk.GetRow(0).GetString(0))
+		})
+	}
 }
 
 func TestTiDBOptAdvancedJoinHintWhenUpgrading(t *testing.T) {
@@ -2965,4 +3040,134 @@ func TestTiDBUpgradeToVer232(t *testing.T) {
 		createSQL := getTableCreateSQLFn(seCurVer, tbl)
 		require.Contains(t, createSQL, "i_user")
 	}
+}
+
+func TestUpgradeToVer233AddsRestoreRouteIdentity(t *testing.T) {
+	ctx := context.Background()
+	store, dom := CreateStoreAndBootstrap(t)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	// Simulate a cluster bootstrapped before version 233: the restore registry
+	// still has the legacy unique index and no route identity columns.
+	sePre := CreateSessionAndSetID(t, store)
+	MustExec(t, sePre, "ALTER TABLE mysql.tidb_restore_registry DROP INDEX unique_registration_params_v2")
+	MustExec(t, sePre, "ALTER TABLE mysql.tidb_restore_registry DROP COLUMN route_hash")
+	MustExec(t, sePre, "ALTER TABLE mysql.tidb_restore_registry DROP COLUMN route_strings")
+	MustExec(t, sePre, "ALTER TABLE mysql.tidb_restore_registry DROP COLUMN source_filter_strings")
+	MustExec(t, sePre, `ALTER TABLE mysql.tidb_restore_registry ADD UNIQUE INDEX unique_registration_params (
+		filter_hash, start_ts, restored_ts, upstream_cluster_id, with_sys_table, cmd(256))`)
+
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	require.NoError(t, m.FinishBootstrap(int64(version232)))
+	revertVersionAndVariables(t, sePre, version232)
+	require.NoError(t, txn.Commit(ctx))
+	unsetStoreBootstrapped(store.UUID())
+	sePre.Close()
+	dom.Close()
+
+	domCurrent, err := BootstrapSession(store)
+	require.NoError(t, err)
+	seCurrent := CreateSessionAndSetID(t, store)
+
+	result := MustExecToRecodeSet(t, seCurrent, `SELECT COUNT(*) FROM information_schema.columns
+		WHERE table_schema='mysql' AND table_name='tidb_restore_registry'
+		AND column_name IN ('source_filter_strings', 'route_strings', 'route_hash')`)
+	chunk := result.NewChunk(nil)
+	require.NoError(t, result.Next(ctx, chunk))
+	require.Equal(t, int64(3), chunk.GetRow(0).GetInt64(0))
+	require.NoError(t, result.Close())
+
+	result = MustExecToRecodeSet(t, seCurrent, `SELECT COUNT(*) FROM information_schema.columns
+		WHERE table_schema='mysql' AND table_name='tidb_restore_registry'
+		AND column_name IN ('source_filter_strings', 'route_strings') AND data_type='mediumtext'`)
+	chunk = result.NewChunk(nil)
+	require.NoError(t, result.Next(ctx, chunk))
+	require.Equal(t, int64(2), chunk.GetRow(0).GetInt64(0))
+	require.NoError(t, result.Close())
+
+	result = MustExecToRecodeSet(t, seCurrent, `SELECT column_name, sub_part FROM information_schema.statistics
+		WHERE table_schema='mysql' AND table_name='tidb_restore_registry'
+		AND index_name='unique_registration_params_v2' AND non_unique=0 ORDER BY seq_in_index`)
+	chunk = result.NewChunk(nil)
+	require.NoError(t, result.Next(ctx, chunk))
+	require.Equal(t, 7, chunk.NumRows())
+	expectedIndexColumns := []string{"filter_hash", "route_hash", "start_ts", "restored_ts",
+		"upstream_cluster_id", "with_sys_table", "cmd"}
+	for i, expected := range expectedIndexColumns {
+		require.Equal(t, expected, chunk.GetRow(i).GetString(0))
+		if expected == "cmd" {
+			require.Equal(t, int64(256), chunk.GetRow(i).GetInt64(1))
+		} else {
+			require.True(t, chunk.GetRow(i).IsNull(1))
+		}
+	}
+	require.NoError(t, result.Close())
+
+	result = MustExecToRecodeSet(t, seCurrent, `SELECT COUNT(*) FROM information_schema.statistics
+		WHERE table_schema='mysql' AND table_name='tidb_restore_registry'
+		AND index_name='unique_registration_params'`)
+	chunk = result.NewChunk(nil)
+	require.NoError(t, result.Next(ctx, chunk))
+	require.Equal(t, int64(0), chunk.GetRow(0).GetInt64(0))
+	require.NoError(t, result.Close())
+
+	// Two independent restores may share a source filter as long as their route
+	// fingerprints differ: the v2 unique index must accept both.
+	insert := `INSERT INTO mysql.tidb_restore_registry
+		(filter_strings, filter_hash, source_filter_strings, route_strings, route_hash, start_ts, restored_ts,
+		 upstream_cluster_id, with_sys_table, status, cmd)
+		VALUES ('*.*', 'filter', 'db.t', ?, ?, 1, 2, 3, false, 'running', 'restore')`
+	MustExec(t, seCurrent, insert, "[\"`db`.`t`:`x`.`t`\"]", "route-1")
+	MustExec(t, seCurrent, insert, "[\"`db`.`t`:`y`.`t`\"]", "route-2")
+
+	// The upgraded schema must be indistinguishable from a freshly bootstrapped
+	// one (column order and index included), otherwise two clusters running the
+	// same binary would report different `SHOW CREATE TABLE` output.
+	freshStore, freshDom := CreateStoreAndBootstrap(t)
+	defer func() { require.NoError(t, freshStore.Close()) }()
+	defer freshDom.Close()
+	seFresh := CreateSessionAndSetID(t, freshStore)
+	defer seFresh.Close()
+	require.Equal(t, restoreRegistrySchema(t, seFresh), restoreRegistrySchema(t, seCurrent))
+
+	// Re-running the migration against an already migrated schema (the state a
+	// cluster is in when a newer branch already applied its own restore-registry
+	// migration) must be a no-op: every DDL is reentrant on
+	// ErrColumnExists / ErrDupKeyName / ErrCantDropFieldOrKey.
+	upgradedSchema := restoreRegistrySchema(t, seCurrent)
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	require.NoError(t, meta.NewMutator(txn).FinishBootstrap(int64(version232)))
+	revertVersionAndVariables(t, seCurrent, version232)
+	require.NoError(t, txn.Commit(ctx))
+	unsetStoreBootstrapped(store.UUID())
+	seCurrent.Close()
+	domCurrent.Close()
+
+	domAgain, err := BootstrapSession(store)
+	require.NoError(t, err)
+	defer domAgain.Close()
+	seAgain := CreateSessionAndSetID(t, store)
+	defer seAgain.Close()
+	ver, err := getBootstrapVersion(seAgain)
+	require.NoError(t, err)
+	require.Equal(t, currentBootstrapVersion, ver)
+	require.Equal(t, upgradedSchema, restoreRegistrySchema(t, seAgain))
+}
+
+// restoreRegistrySchema renders the user-visible schema of
+// mysql.tidb_restore_registry, including the column order.
+func restoreRegistrySchema(t *testing.T, se sessiontypes.Session) string {
+	ctx := context.Background()
+	res := MustExecToRecodeSet(t, se, "SHOW CREATE TABLE mysql.tidb_restore_registry")
+	chunk := res.NewChunk(nil)
+	require.NoError(t, res.Next(ctx, chunk))
+	require.Equal(t, 1, chunk.NumRows())
+	ddl := chunk.GetRow(0).GetString(1)
+	require.NoError(t, res.Close())
+	// The auto-increment counter depends on how many registrations the cluster
+	// has seen, not on the schema.
+	return regexp.MustCompile(` AUTO_INCREMENT=\d+`).ReplaceAllString(ddl, "")
 }

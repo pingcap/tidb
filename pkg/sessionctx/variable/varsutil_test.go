@@ -18,6 +18,7 @@ import (
 	"context"
 	"reflect"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -51,7 +52,10 @@ func TestTiDBOptOn(t *testing.T) {
 
 func TestNewSessionVars(t *testing.T) {
 	vars := NewSessionVars(nil)
+	require.Equal(t, On, vars.EnableRedactLog)
+	require.Equal(t, On, GetSysVar(TiDBRedactLog).Value)
 
+	require.Same(t, &vars.SQLKiller, vars.KVVars.KillSignalHandler)
 	require.Equal(t, DefIndexJoinBatchSize, vars.IndexJoinBatchSize)
 	require.Equal(t, DefIndexLookupSize, vars.IndexLookupSize)
 	require.Equal(t, ConcurrencyUnset, vars.indexLookupConcurrency)
@@ -93,9 +97,73 @@ func TestNewSessionVars(t *testing.T) {
 	require.Equal(t, DefCTEMaxRecursionDepth, vars.CTEMaxRecursionDepth)
 	require.Equal(t, int64(DefTiDBTmpTableMaxSize), vars.TMPTableSize)
 	require.Equal(t, DefOptEnableAlternativeLogicalPlans, vars.EnableAlternativeLogicalPlans)
+	require.False(t, DefTiDBEnableAdaptiveLimitScan)
+	require.False(t, vars.EnableAdaptiveLimitScan)
 
 	assertFieldsGreaterThanZero(t, reflect.ValueOf(vars.MemQuota))
 	assertFieldsGreaterThanZero(t, reflect.ValueOf(vars.BatchSize))
+
+	for name, getTables := range map[string]func(*SessionVars) *sync.Map{
+		"read-only": (*SessionVars).GetRelatedTableForReadOnly,
+		"MDL":       (*SessionVars).GetRelatedTableForMDL,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Run("tracking waits for transaction replacement", func(t *testing.T) {
+				vars := NewSessionVars(nil)
+				vars.TxnCtxMu.Lock()
+				done := make(chan struct{})
+				go func() {
+					getTables(vars)
+					close(done)
+				}()
+				select {
+				case <-done:
+					vars.TxnCtxMu.Unlock()
+					t.Fatal("transaction tracking accessed TxnCtx without its mutex")
+				case <-time.After(50 * time.Millisecond):
+				}
+				vars.TxnCtx = &TransactionContext{}
+				vars.TxnCtxMu.Unlock()
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("tracking did not resume after transaction replacement")
+				}
+				require.Same(t, getTables(vars), getTables(vars))
+			})
+
+			t.Run("tracking during transaction replacement", func(t *testing.T) {
+				vars := NewSessionVars(nil)
+				done := make(chan struct{}, 2)
+				go func() {
+					defer func() { done <- struct{}{} }()
+					for range 1000 {
+						vars.TxnCtxMu.Lock()
+						vars.TxnCtx = &TransactionContext{}
+						vars.TxnCtxMu.Unlock()
+					}
+				}()
+				go func() {
+					defer func() { done <- struct{}{} }()
+					for range 1000 {
+						getTables(vars).Store(int64(1), "test")
+					}
+				}()
+				<-done
+				<-done
+			})
+		})
+	}
+
+	// MDL cleanup must not discard the independent read-only tracking set,
+	// while ending the transaction must discard it.
+	vars.GetRelatedTableForReadOnly().Store(int64(1), "test")
+	vars.ClearRelatedTableForMDL()
+	_, tracked := vars.GetRelatedTableForReadOnly().Load(int64(1))
+	require.True(t, tracked)
+	vars.TxnCtx.Cleanup()
+	_, tracked = vars.GetRelatedTableForReadOnly().Load(int64(1))
+	require.False(t, tracked)
 }
 
 func assertFieldsGreaterThanZero(t *testing.T, val reflect.Value) {

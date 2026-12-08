@@ -133,6 +133,18 @@ func TestModifySchemaArgs(t *testing.T) {
 			require.EqualValues(t, inArgs.PolicyRef, args.PolicyRef)
 		}
 	}
+	inArgs = &ModifySchemaArgs{
+		ReadOnly:   true,
+		DDLStartTS: 123,
+	}
+	for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+		j2 := &Job{}
+		require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, ActionModifySchemaReadOnly)))
+		args, err := GetModifySchemaArgs(j2)
+		require.NoError(t, err)
+		require.True(t, args.ReadOnly)
+		require.Equal(t, uint64(123), args.DDLStartTS)
+	}
 }
 
 func TestCreateTableArgs(t *testing.T) {
@@ -856,6 +868,36 @@ func TestPlacementPolicyArgs(t *testing.T) {
 	}
 }
 
+func TestMaskingPolicyArgs(t *testing.T) {
+	inArgs := &MaskingPolicyArgs{
+		Policy:         &MaskingPolicyInfo{ID: 1, Name: ast.NewCIStr("policy"), State: StateDeleteOnly},
+		PolicyName:     ast.NewCIStr("policy_name"),
+		PolicyID:       123,
+		ReplaceOnExist: false,
+		AlterAction:    ast.AlterTableModifyMaskingPolicyRestrictOn,
+	}
+	for _, tp := range []ActionType{ActionCreateMaskingPolicy, ActionAlterMaskingPolicy, ActionDropMaskingPolicy} {
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, tp)))
+			j2.SchemaID = inArgs.PolicyID
+			args, err := GetMaskingPolicyArgs(j2)
+			require.NoError(t, err)
+			if tp == ActionCreateMaskingPolicy {
+				require.EqualValues(t, inArgs.Policy, args.Policy)
+				require.EqualValues(t, inArgs.ReplaceOnExist, args.ReplaceOnExist)
+			} else if tp == ActionAlterMaskingPolicy {
+				require.EqualValues(t, inArgs.Policy, args.Policy)
+				require.EqualValues(t, inArgs.PolicyID, args.PolicyID)
+				require.EqualValues(t, inArgs.AlterAction, args.AlterAction)
+			} else {
+				require.EqualValues(t, inArgs.PolicyName, args.PolicyName)
+				require.EqualValues(t, inArgs.PolicyID, args.PolicyID)
+			}
+		}
+	}
+}
+
 func TestGetSetDefaultValueArgs(t *testing.T) {
 	inArgs := &SetDefaultValueArgs{
 		Col: &ColumnInfo{
@@ -988,6 +1030,7 @@ func TestAddIndexArgs(t *testing.T) {
 			IfExist:                 false,
 			IsGlobal:                false,
 			FuncExpr:                "test_string",
+			SplitOpt:                &IndexArgSplitOpt{Num: 4},
 		}},
 		PartitionIDs: []int64{100, 101, 102},
 		OpType:       OpAddIndex,
@@ -1009,6 +1052,11 @@ func TestAddIndexArgs(t *testing.T) {
 		require.Equal(t, inArgs.IndexArgs[0].IndexPartSpecifications, a.IndexPartSpecifications)
 		require.Equal(t, inArgs.IndexArgs[0].IndexOption, a.IndexOption)
 		require.Equal(t, inArgs.IndexArgs[0].HiddenCols, a.HiddenCols)
+		if v == JobVersion2 {
+			require.Equal(t, inArgs.IndexArgs[0].SplitOpt, a.SplitOpt)
+		} else {
+			require.Nil(t, a.SplitOpt)
+		}
 	}
 
 	for _, v := range []JobVersion{JobVersion1, JobVersion2} {
@@ -1027,7 +1075,39 @@ func TestAddIndexArgs(t *testing.T) {
 		require.Equal(t, inArgs.IndexArgs[0].IndexPartSpecifications, a.IndexPartSpecifications)
 		require.Equal(t, inArgs.IndexArgs[0].SQLMode, a.SQLMode)
 		require.Equal(t, inArgs.IndexArgs[0].IndexOption, a.IndexOption)
+		if v == JobVersion2 {
+			require.Equal(t, inArgs.IndexArgs[0].SplitOpt, a.SplitOpt)
+		} else {
+			require.Nil(t, a.SplitOpt)
+		}
 	}
+
+	autoArgs := &ModifyIndexArgs{IndexArgs: []*IndexArg{{
+		AutoPreSplit: true,
+	}}}
+	for _, tp := range []ActionType{ActionAddIndex, ActionAddPrimaryKey} {
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getJobBytes(t, autoArgs, v, tp)))
+			args, err := GetModifyIndexArgs(j2)
+			require.NoError(t, err)
+			require.Equal(t, v == JobVersion2, args.IndexArgs[0].AutoPreSplit)
+			require.Nil(t, args.IndexArgs[0].SplitOpt)
+		}
+	}
+
+	job := &Job{Version: JobVersion2, Type: ActionAddIndex}
+	job.FillArgs(autoArgs)
+	_, err := job.Encode(true)
+	require.NoError(t, err)
+	var legacyArgs struct {
+		IndexArgs []struct {
+			SplitOpt *struct{} `json:"split_opt,omitempty"`
+		} `json:"index_args,omitempty"`
+	}
+	require.NoError(t, json.Unmarshal(job.RawArgs, &legacyArgs))
+	require.Len(t, legacyArgs.IndexArgs, 1)
+	require.Nil(t, legacyArgs.IndexArgs[0].SplitOpt)
 
 	for _, v := range []JobVersion{JobVersion1, JobVersion2} {
 		inArgs.IndexArgs[0].IsVector = true

@@ -84,9 +84,11 @@ import (
 	decoder "github.com/pingcap/tidb/pkg/util/rowDecoder"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
+	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
 	kvutil "github.com/tikv/client-go/v2/util"
+	pderr "github.com/tikv/pd/client/errs"
 	pdHttp "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -1052,8 +1054,30 @@ SwitchIndexState:
 	case model.StateNone:
 		// none -> delete only
 		err = initForReorgIndexes(w, job, allIndexInfos)
+		if err == nil && job.ReorgMeta.ReorgTp == model.ReorgTypeTxnMerge {
+			err = checkPartialIndexOnTxnMerge(tblInfo, allIndexInfos)
+		}
 		if err != nil {
 			job.State = model.JobStateCancelled
+			return ver, err
+		}
+		var statsProvider autoPreSplitStatsProvider
+		for _, idxArg := range args.IndexArgs {
+			if idxArg.AutoPreSplit {
+				statsProvider = w.ddlCtx.statsHandle
+				break
+			}
+		}
+		err = preSplitIndexRegions(
+			jobCtx.stepCtx, w.sess.Context, jobCtx.store, tblInfo, allIndexInfos,
+			job.ReorgMeta, args, statsProvider)
+		if err != nil {
+			if dbterror.ErrPausedDDLJob.Equal(err) {
+				return ver, nil
+			}
+			if !isRetryableJobError(err, job.ErrorCount) {
+				job.State = model.JobStateCancelled
+			}
 			return ver, err
 		}
 		for _, indexInfo := range allIndexInfos {
@@ -1188,6 +1212,30 @@ SwitchIndexState:
 	return ver, errors.Trace(err)
 }
 
+func checkPartialIndexOnTxnMerge(tblInfo *model.TableInfo, idxInfos []*model.IndexInfo) error {
+	for _, idxInfo := range idxInfos {
+		if !idxInfo.HasCondition() {
+			continue
+		}
+		for _, col := range idxInfo.AffectColumn {
+			if tblInfo.Columns[col.Offset].GetType() != mysql.TypeTimestamp {
+				continue
+			}
+			condition, err := generatedexpr.ParseExpression(idxInfo.ConditionExprString)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			if _, ok := condition.(*ast.IsNullExpr); !ok {
+				// TIMESTAMP comparisons can disagree between backfill and DML sessions
+				// in different time zones. NULL predicates are independent of time zones.
+				return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+					"TIMESTAMP comparisons with transactional backfill are not supported")
+			}
+		}
+	}
+	return nil
+}
+
 func initForReorgIndexes(w *worker, job *model.Job, idxInfos []*model.IndexInfo) error {
 	if len(idxInfos) == 0 {
 		return nil
@@ -1196,10 +1244,12 @@ func initForReorgIndexes(w *worker, job *model.Job, idxInfos []*model.IndexInfo)
 	if err != nil {
 		return err
 	}
-	// Partial Index is not supported without fast reorg.
-	for _, indexInfo := range idxInfos {
-		if (reorgTp == model.ReorgTypeTxn || reorgTp == model.ReorgTypeTxnMerge) && indexInfo.HasCondition() {
-			return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs("add partial index without fast reorg is not supported")
+	standaloneTxnMerge := kv.StandAloneTiDB && job.Type == model.ActionAddIndex && reorgTp == model.ReorgTypeTxnMerge
+	if reorgTp != model.ReorgTypeIngest && !standaloneTxnMerge {
+		for _, indexInfo := range idxInfos {
+			if indexInfo.HasCondition() {
+				return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs("add partial index without fast reorg is not supported")
+			}
 		}
 	}
 	loadCloudStorageURI(w, job)
@@ -1238,7 +1288,9 @@ func (w *worker) queryAnalyzeStatusSince(startTS uint64, dbName, tblName string)
 	if startTS > 0 {
 		startTimeStr = model.TSConvert2Time(startTS).UTC().Format(time.DateTime)
 	}
-	kctx := kv.WithInternalSourceType(w.ctx, kv.InternalTxnStats)
+	// Deliberately not the analyze source: checking the analyze job state is
+	// lightweight metadata work, not the heavy scan that background throttling targets.
+	kctx := kv.WithInternalSourceType(w.ctx, kv.InternalTxnStatsForegroundPriority)
 
 	// set session time zone to UTC to match the time format in `startTimeStr`
 	originalTimeZone := sessCtx.GetSessionVars().TimeZone
@@ -1789,10 +1841,14 @@ func isRetryableJobError(err error, jobErrCnt int64) bool {
 	if jobErrCnt+1 >= variable.GetDDLErrorCountLimit() {
 		return false
 	}
-	return isRetryableError(err)
+	return isRetryableError(err, true)
 }
 
-func isRetryableError(err error) bool {
+func isRetryableError(err error, retryUnknown bool) bool {
+	var pdTimeout *tikverr.ErrPDServerTimeout
+	if goerrors.As(err, &pdTimeout) {
+		return true
+	}
 	errMsg := err.Error()
 	for _, m := range dbterror.ReorgRetryableErrMsgs {
 		if strings.Contains(errMsg, m) {
@@ -1800,13 +1856,15 @@ func isRetryableError(err error) bool {
 		}
 	}
 	originErr := errors.Cause(err)
+	if pderr.ErrClientCreateTSOStream.Equal(originErr) || pderr.ErrClientTSOStreamClosed.Equal(originErr) {
+		return true
+	}
 	if tErr, ok := originErr.(*terror.Error); ok {
 		sqlErr := terror.ToSQLError(tErr)
 		_, ok := dbterror.ReorgRetryableErrCodes[sqlErr.Code]
 		return ok
 	}
-	// For the unknown errors, we should retry.
-	return true
+	return retryUnknown
 }
 
 func runReorgJobAndHandleErr(
@@ -2176,7 +2234,7 @@ type indexRecord struct {
 	key    []byte        // It's used to lock a record. Record it to reduce the encoding time.
 	vals   []types.Datum // It's the index values.
 	rsData []types.Datum // It's the restored data for handle.
-	skip   bool          // skip indicates that the index key is already exists, we should not add it.
+	skip   bool          // skip indicates the row fails the predicate or the index entry already exists.
 }
 
 type baseIndexWorker struct {
@@ -2193,6 +2251,7 @@ type baseIndexWorker struct {
 
 type addIndexTxnWorker struct {
 	baseIndexWorker
+	physicalID int64
 
 	// The following attributes are used to reduce memory allocation.
 	idxKeyBufs         [][]byte
@@ -2231,6 +2290,7 @@ func newAddIndexTxnWorker(
 	rowDecoder := decoder.NewRowDecoder(t, t.WritableCols(), decodeColMap)
 
 	return &addIndexTxnWorker{
+		physicalID: t.GetPhysicalID(),
 		baseIndexWorker: baseIndexWorker{
 			backfillCtx: bfCtx,
 			indexes:     allIndexes,
@@ -2356,19 +2416,28 @@ func (w *baseIndexWorker) fetchRowColVals(txn kv.Transaction, taskRange reorgBac
 			}
 
 			for _, index := range w.indexes {
-				if index.Meta().HasCondition() {
-					return false, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs("add partial index without fast reorg")
-				}
+				idxInfo := index.Meta()
 				actualHandle := handle
 				// For global indexes V1+ on partitioned tables, we need to wrap the handle
 				// with the partition ID to create a PartitionHandle.
 				// This is critical for non-clustered tables after EXCHANGE PARTITION,
 				// where duplicate _tidb_rowid values exist across partitions.
 				// Legacy indexes (version 0) don't use PartitionHandle in the key.
-				if index.Meta().Global && index.Meta().GlobalIndexVersion >= model.GlobalIndexVersionV1 {
+				if idxInfo.Global && idxInfo.GlobalIndexVersion >= model.GlobalIndexVersionV1 {
 					actualHandle = kv.NewPartitionHandle(taskRange.physicalTable.GetPhysicalID(), handle)
 				}
-				idxRecord, err1 := w.getIndexRecord(index.Meta(), actualHandle, recordKey)
+				if idxInfo.HasCondition() {
+					matches, err := index.MeetPartialConditionWithChunk(w.rowDecoder.CurrentRowWithDefaultVal())
+					if err != nil {
+						return false, err
+					}
+					if !matches {
+						// Keep one record per index so positional lookup and scan progress include skipped rows.
+						w.idxRecords = append(w.idxRecords, &indexRecord{handle: actualHandle, skip: true})
+						continue
+					}
+				}
+				idxRecord, err1 := w.getIndexRecord(idxInfo, actualHandle, recordKey)
 				if err1 != nil {
 					return false, errors.Trace(err1)
 				}
@@ -2412,6 +2481,13 @@ func (w *addIndexTxnWorker) checkHandleExists(idxInfo *model.IndexInfo, key kv.K
 	if err != nil {
 		return errors.Trace(err)
 	}
+	if idxInfo.Global {
+		// Equal compares partition IDs only when both handles are PartitionHandles.
+		// The same inner handle in another partition is a different row.
+		if _, ok := handle.(kv.PartitionHandle); !ok {
+			handle = kv.NewPartitionHandle(w.physicalID, handle)
+		}
+	}
 	hasBeenBackFilled := h.Equal(handle)
 	if hasBeenBackFilled {
 		return nil
@@ -2429,13 +2505,7 @@ func (w *addIndexTxnWorker) batchCheckUniqueKey(txn kv.Transaction, idxRecords [
 	cnt := 0
 	for i, record := range idxRecords {
 		idx := w.indexes[i%len(w.indexes)]
-		if !idx.Meta().Unique {
-			// non-unique key need not to check, use `nil` as a placeholder to keep
-			// `idxRecords[i]` belonging to `indexes[i%len(indexes)]`.
-			w.batchCheckKeys = append(w.batchCheckKeys, nil)
-			w.batchCheckValues = append(w.batchCheckValues, nil)
-			w.distinctCheckFlags = append(w.distinctCheckFlags, false)
-			w.recordIdx = append(w.recordIdx, 0)
+		if record.skip || !idx.Meta().Unique {
 			continue
 		}
 		// skip by default.
@@ -2477,14 +2547,13 @@ func (w *addIndexTxnWorker) batchCheckUniqueKey(txn kv.Transaction, idxRecords [
 	// 2. unique-key/primary-key is duplicate and the handle is not equal, return duplicate error.
 	// 3. non-unique-key is duplicate, skip it.
 	for i, key := range w.batchCheckKeys {
-		if len(key) == 0 {
-			continue
-		}
-		idx := w.indexes[i%len(w.indexes)]
+		recordIdx := w.recordIdx[i]
+		record := idxRecords[recordIdx]
 		val, found := batchVals[string(key)]
 		if found {
 			if w.distinctCheckFlags[i] {
-				if err := w.checkHandleExists(idx.Meta(), key, val, idxRecords[w.recordIdx[i]].handle); err != nil {
+				idx := w.indexes[recordIdx%len(w.indexes)]
+				if err := w.checkHandleExists(idx.Meta(), key, val, record.handle); err != nil {
 					return errors.Trace(err)
 				}
 			}
@@ -2493,7 +2562,7 @@ func (w *addIndexTxnWorker) batchCheckUniqueKey(txn kv.Transaction, idxRecords [
 			// so we need to backfill the not found key into `batchVals` map.
 			batchVals[string(key)] = w.batchCheckValues[i]
 		}
-		idxRecords[w.recordIdx[i]].skip = found && idxRecords[w.recordIdx[i]].skip
+		record.skip = found && record.skip
 	}
 	return nil
 }
@@ -2688,8 +2757,6 @@ func (w *addIndexTxnWorker) BackfillData(_ context.Context, handleRange reorgBac
 
 		for i, idxRecord := range idxRecords {
 			taskCtx.scanCount++
-			// The index is already exists, we skip it, no needs to backfill it.
-			// The following update, delete, insert on these rows, TiDB can handle it correctly.
 			if idxRecord.skip {
 				continue
 			}
@@ -3529,16 +3596,28 @@ func (w *cleanUpIndexWorker) BackfillData(_ context.Context, handleRange reorgBa
 		loc, ec := evalCtx.Location(), evalCtx.ErrCtx()
 		n := len(w.indexes)
 		globalIndexKeys := make([]kv.Key, 0, len(idxRecords))
-		allKeys := make([]kv.Key, 0, len(idxRecords))
+		// Keep the fetched records intact: i%n identifies the index even when an
+		// array expands to zero or multiple entries, and progress is per record.
+		recordValues := make([][][]types.Datum, len(idxRecords))
+		recordKeys := make([][]kv.Key, len(idxRecords))
 		for i, idxRecord := range idxRecords {
-			key, distinct, err := w.indexes[i%n].GenIndexKey(ec, loc, idxRecord.vals, idxRecord.handle, nil)
-			if err != nil {
-				return errors.Trace(err)
+			if idxRecord.skip {
+				continue
 			}
-			if distinct {
-				globalIndexKeys = append(globalIndexKeys, key)
+			index := w.indexes[i%n]
+			iter := index.GenIndexKVIter(ec, loc, idxRecord.vals, idxRecord.handle, idxRecord.rsData)
+			for iter.Valid() {
+				values := iter.PeekIndexedValues()
+				key, _, distinct, err := iter.Next(nil, nil)
+				if err != nil {
+					return errors.Trace(err)
+				}
+				recordValues[i] = append(recordValues[i], values)
+				if distinct {
+					globalIndexKeys = append(globalIndexKeys, key)
+				}
+				recordKeys[i] = append(recordKeys[i], key)
 			}
-			allKeys = append(allKeys, key)
 		}
 
 		var found map[string][]byte
@@ -3549,31 +3628,41 @@ func (w *cleanUpIndexWorker) BackfillData(_ context.Context, handleRange reorgBa
 
 		for i, idxRecord := range idxRecords {
 			taskCtx.scanCount++
-			if val, ok := found[string(allKeys[i])]; ok {
-				// Only delete if it is from the partition it was read from.
-				handle, errPart := tablecodec.DecodeHandleInIndexValue(val)
-				if errPart != nil {
-					return errors.Trace(errPart)
-				}
-				if partHandle, ok := handle.(kv.PartitionHandle); ok {
-					if partHandle.PartitionID != handleRange.physicalTable.GetPhysicalID() {
-						continue
+			if idxRecord.skip {
+				continue
+			}
+			// Count records with empty arrays as processed even though they have no index keys to delete.
+			cleaned := len(recordKeys[i]) == 0
+			for j, key := range recordKeys[i] {
+				if val, ok := found[string(key)]; ok {
+					// Only delete if it is from the partition it was read from.
+					handle, errPart := tablecodec.DecodeHandleInIndexValue(val)
+					if errPart != nil {
+						return errors.Trace(errPart)
+					}
+					if partHandle, ok := handle.(kv.PartitionHandle); ok {
+						if partHandle.PartitionID != handleRange.physicalTable.GetPhysicalID() {
+							continue
+						}
+					}
+					// Mark the entry for transactional conflict checking. A concurrent
+					// takeover causes the optimistic transaction to conflict and retry.
+					err = txn.LockKeys(ctx, lockCtx, key)
+					if err != nil {
+						return errors.Trace(err)
 					}
 				}
-				// Lock the global index entry, to prevent deleting something that is concurrently added.
-				err = txn.LockKeys(ctx, lockCtx, allKeys[i])
+				// Delete only the checked element, not the original array: another
+				// element of the same row may now belong to a surviving partition.
+				err = w.indexes[i%n].Delete(w.tblCtx, txn, recordValues[i][j], idxRecord.handle)
 				if err != nil {
 					return errors.Trace(err)
 				}
+				cleaned = true
 			}
-			// we fetch records row by row, so records will belong to
-			// index[0], index[1] ... index[n-1], index[0], index[1] ...
-			// respectively. So indexes[i%n] is the index of idxRecords[i].
-			err = w.indexes[i%n].Delete(w.tblCtx, txn, idxRecord.vals, idxRecord.handle)
-			if err != nil {
-				return errors.Trace(err)
+			if cleaned {
+				taskCtx.addedCount++
 			}
-			taskCtx.addedCount++
 		}
 		return nil
 	})

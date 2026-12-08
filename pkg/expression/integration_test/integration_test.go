@@ -1549,26 +1549,31 @@ func TestTiDBDecodeKeyFunc(t *testing.T) {
 }
 
 func TestTiDBEncodeKey(t *testing.T) {
-	store := testkit.CreateMockStore(t)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t (a int primary key, b int);")
 	tk.MustExec("insert into t values (1, 1);")
-	err := tk.QueryToErr("select tidb_encode_record_key('test', 't1', 0);")
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), pmodel.NewCIStr("test"), pmodel.NewCIStr("t"))
+	require.NoError(t, err)
+	err = tk.QueryToErr("select tidb_encode_record_key('test', 't1', 0);")
 	require.ErrorContains(t, err, "doesn't exist")
 	tk.MustQuery("select tidb_encode_record_key('test', 't', 1);").
-		Check(testkit.Rows("7480000000000000705f728000000000000001"))
+		Check(testkit.Rows(fmt.Sprintf("74800000000000%04x5f728000000000000001", tbl.Meta().ID)))
 
 	tk.MustExec("alter table t add index i(b);")
 	err = tk.QueryToErr("select tidb_encode_index_key('test', 't', 'i1', 1);")
 	require.ErrorContains(t, err, "index not found")
 	tk.MustQuery("select tidb_encode_index_key('test', 't', 'i', 1, 1);").
-		Check(testkit.Rows("7480000000000000705f698000000000000001038000000000000001038000000000000001"))
+		Check(testkit.Rows(fmt.Sprintf("74800000000000%04x5f698000000000000001038000000000000001038000000000000001", tbl.Meta().ID)))
 
 	tk.MustExec("create table t1 (a int primary key, b int) partition by hash(a) partitions 4;")
+	tbl, err = dom.InfoSchema().TableByName(context.Background(), pmodel.NewCIStr("test"), pmodel.NewCIStr("t1"))
+	require.NoError(t, err)
 	tk.MustExec("insert into t1 values (1, 1);")
-	tk.MustQuery("select tidb_encode_record_key('test', 't1(p1)', 1);").Check(testkit.Rows("7480000000000000755f728000000000000001"))
-	rs := tk.MustQuery("select tidb_mvcc_info('7480000000000000755f728000000000000001');")
+	tk.MustQuery("select tidb_encode_record_key('test', 't1(p1)', 1);").Check(testkit.Rows(
+		fmt.Sprintf("74800000000000%04x5f728000000000000001", tbl.Meta().ID+2)))
+	rs := tk.MustQuery(fmt.Sprintf("select tidb_mvcc_info('74800000000000%04x5f728000000000000001');", tbl.Meta().ID+2))
 	mvccInfo := rs.Rows()[0][0].(string)
 	require.NotEqual(t, mvccInfo, `{"info":{}}`)
 
@@ -1577,14 +1582,15 @@ func TestTiDBEncodeKey(t *testing.T) {
 	tk2 := testkit.NewTestKit(t, store)
 	err = tk2.Session().Auth(&auth.UserIdentity{Username: "alice", Hostname: "localhost"}, nil, nil, nil)
 	require.NoError(t, err)
-	err = tk2.QueryToErr("select tidb_mvcc_info('7480000000000000755f728000000000000001');")
+	err = tk2.QueryToErr(fmt.Sprintf("select tidb_mvcc_info('74800000000000%04x5f728000000000000001');", tbl.Meta().ID+2))
 	require.ErrorContains(t, err, "Access denied")
 	err = tk2.QueryToErr("select tidb_encode_record_key('test', 't1(p1)', 1);")
 	require.ErrorContains(t, err, "SELECT command denied")
 	err = tk2.QueryToErr("select tidb_encode_index_key('test', 't', 'i1', 1);")
 	require.ErrorContains(t, err, "SELECT command denied")
 	tk.MustExec("grant select on test.t1 to 'alice'@'%';")
-	tk2.MustQuery("select tidb_encode_record_key('test', 't1(p1)', 1);").Check(testkit.Rows("7480000000000000755f728000000000000001"))
+	tk2.MustQuery("select tidb_encode_record_key('test', 't1(p1)', 1);").Check(testkit.Rows(
+		fmt.Sprintf("74800000000000%04x5f728000000000000001", tbl.Meta().ID+2)))
 }
 
 func TestIssue9710(t *testing.T) {
@@ -4163,4 +4169,29 @@ func TestIssue57608(t *testing.T) {
 			"<nil> <nil> <nil>",
 		))
 	}
+}
+
+func TestGetLockIsNotRunWhilePlanning(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	other := testkit.NewTestKit(t, store)
+	free := func(name string) string {
+		return fmt.Sprint(other.MustQuery("select is_free_lock(?)", name).Rows()[0][0])
+	}
+	// A lock function with constant arguments must not be folded: preparing the
+	// statement would take the lock, and executing it would take it again.
+	tk.MustExec("prepare st from 'select get_lock(''plan_lock'', 0)'")
+	require.Equal(t, "1", free("plan_lock"))
+	tk.MustQuery("execute st").Check(testkit.Rows("1"))
+	require.Equal(t, "0", free("plan_lock"))
+	tk.MustQuery("select release_lock('plan_lock')").Check(testkit.Rows("1"))
+	require.Equal(t, "1", free("plan_lock"))
+
+	tk.MustQuery("execute st").Check(testkit.Rows("1"))
+	tk.MustExec("prepare rel from 'select release_lock(''plan_lock'')'")
+	require.Equal(t, "0", free("plan_lock"))
+	tk.MustQuery("execute rel").Check(testkit.Rows("1"))
+	require.Equal(t, "1", free("plan_lock"))
+	// Nothing is left to release.
+	tk.MustQuery("select release_lock('plan_lock')").Check(testkit.Rows("0"))
 }

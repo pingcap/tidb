@@ -402,6 +402,9 @@ func registerStores() {
 
 func createStoreDDLOwnerMgrAndDomain(keyspaceName string) (kv.Storage, *domain.Domain) {
 	cfg := config.GetGlobalConfig()
+	if cfg.Store == "unistore" {
+		kv.StandAloneTiDB = true
+	}
 	var fullPath string
 	if keyspaceName == "" {
 		fullPath = fmt.Sprintf("%s://%s", cfg.Store, cfg.Path)
@@ -720,6 +723,9 @@ func setGlobalVars() {
 	session.SetSchemaLease(schemaLeaseDuration)
 	statsLeaseDuration := parseDuration(cfg.Performance.StatsLease)
 	session.SetStatsLease(statsLeaseDuration)
+	if !cfg.Performance.EnableStatsCacheMemQuota {
+		log.Warn("performance.enable-stats-cache-mem-quota = false is deprecated and will be removed in a future release")
+	}
 	planReplayerGCLease := parseDuration(cfg.Performance.PlanReplayerGCLease)
 	session.SetPlanReplayerGCLease(planReplayerGCLease)
 	bindinfo.Lease = parseDuration(cfg.Performance.BindInfoLease)

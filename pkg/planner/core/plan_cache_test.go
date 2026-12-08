@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -36,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/types"
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
 	"github.com/pingcap/tidb/pkg/util"
@@ -455,13 +457,13 @@ func TestIssue40093(t *testing.T) {
 
 	tk.MustQuery(fmt.Sprintf("explain for connection %d", tkProcess.ID)).CheckAt([]int{0},
 		[][]any{
-			{"Projection_9"},
-			{"└─HashJoin_11"},
-			{"  ├─IndexReader_26(Build)"},
-			{"  │ └─IndexRangeScan_25"}, // RangeScan instead of FullScan
-			{"  └─TableReader_24(Probe)"},
-			{"    └─Selection_23"},
-			{"      └─TableFullScan_22"},
+			{"Projection_10"},
+			{"└─HashJoin_12"},
+			{"  ├─IndexReader_27(Build)"},
+			{"  │ └─IndexRangeScan_26"}, // RangeScan instead of FullScan
+			{"  └─TableReader_25(Probe)"},
+			{"    └─Selection_24"},
+			{"      └─TableFullScan_23"},
 		})
 
 	tk.MustExec("execute st using @b")
@@ -1747,6 +1749,38 @@ func TestPlanCacheDirtyTables(t *testing.T) {
 			tk.MustExec(`drop table t1, t2`)
 		}
 	}
+
+	t.Run("rename_table", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set session transaction_isolation = 'REPEATABLE-READ'")
+		tk.MustExec("set session tidb_enable_prepared_plan_cache = 1")
+		tk.MustExec("create table t (a int)")
+		tk.MustExec("create table t_new (a int)")
+		tk.MustExec("insert into t values (1)")
+		tk.MustExec("insert into t_new values (2)")
+		tk.MustExec("prepare s from 'select a from t where a < ? order by a'")
+		tk.MustExec("set @a = 10")
+		tk.MustQuery("execute s using @a").Check(testkit.Rows("1"))
+		tk.MustQuery("execute s using @a").Check(testkit.Rows("1"))
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+
+		tkDDL := testkit.NewTestKit(t, store)
+		tkDDL.MustExec("use test")
+		tkDDL.MustExec("rename table t to t_old")
+		tkDDL.MustExec("rename table t_new to t")
+
+		tk.MustExec("begin")
+		tk.MustQuery("execute s using @a").Check(testkit.Rows("2"))
+		tk.MustQuery("execute s using @a").Check(testkit.Rows("2"))
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+		tk.MustExec("insert into t values (3)")
+		tk.MustQuery("execute s using @a").Check(testkit.Rows("2", "3"))
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+		tk.MustQuery("execute s using @a").Check(testkit.Rows("2", "3"))
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+		tk.MustExec("rollback")
+	})
 }
 
 func TestInstancePlanCacheAcrossSession(t *testing.T) {
@@ -1927,4 +1961,132 @@ func TestPreparedPlanCacheResourceGroup(t *testing.T) {
 	require.True(t, tk.Session().GetSessionVars().StmtCtx.StmtHints.HasResourceGroup)
 	require.Equal(t, "rg2", tk.Session().GetSessionVars().StmtCtx.StmtHints.ResourceGroup)
 	tk.MustQuery(`select @@last_plan_from_binding, @@last_plan_from_cache`).Check(testkit.Rows("1 1"))
+}
+
+func TestDropPrepare(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t")
+	tk.MustExec("create table t(a int not null, b int not null, key(a), key(b))")
+	tk.MustExec(`insert into t values (1, 1), (2, 2), (3, 3)`)
+	tk.MustExec("set @@tidb_enable_prepared_plan_cache=1")
+
+	// 1. Prepare and execute statement A to cache its plan.
+	tk.MustExec(`prepare stmt from 'select * from t where a = ?'`)
+	tk.MustExec(`set @a=1`)
+	tk.MustQuery(`execute stmt using @a`) // First execution to generate a plan.
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+	tk.MustExec(`set @a=2`)
+	tk.MustQuery(`execute stmt using @a`) // Second execution to cache the plan.
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+
+	// 2. Get the cached plan for statement A.
+	// Note: `explain for connection` is used to get the real cached plan.
+	tk.MustQuery(`execute stmt using @a`)
+	planA := tk.MustQuery("explain for connection " + strconv.FormatUint(tk.Session().ShowProcess().ID, 10))
+	// 3. Deallocate/drop the prepared statement.
+	tk.MustExec(`deallocate prepare stmt`)
+
+	// 4. Prepare and execute statement B with the same name.
+	// This statement has a different structure and should generate a different plan.
+	tk.MustExec(`prepare stmt from 'select * from t where b = ?'`)
+	tk.MustExec(`set @b=1`)
+	tk.MustExec(`execute stmt using @b`)
+
+	// 5. Check if the cache was hit. It must NOT be hit because of the deallocation.
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+	tk.MustExec(`set @b=3`)
+	tk.MustExec(`execute stmt using @b`)
+	// 6. Get the new plan for statement B.
+	planB := tk.MustQuery("explain for connection " + strconv.FormatUint(tk.Session().ShowProcess().ID, 10))
+
+	// 7. Core Assertions:
+	//    a. Assert that Plan A and Plan B are different.
+	require.NotEqual(t, planA.Rows(), planB.Rows(), "Plan A and Plan B should be different")
+	//    b. Check the content of the plans to be sure.
+	//       Plan A should use index `a`. Plan B should use index `b`.
+	planA.CheckContain("index:a(a)")
+	planA.CheckContain("range:[2,2]")
+	planB.CheckContain("index:b(b)")
+	planB.CheckContain("range:[3,3]")
+
+	// 8. Execute statement B again and verify it hits the cache now.
+	tk.MustExec(`execute stmt using @b`)
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+}
+
+func TestPreparedMultiDeleteDatabaseBinding(t *testing.T) {
+	for _, cache := range []int{0, 1} {
+		for _, phase := range []string{"first execution", "warmed cache", "schema change"} {
+			for _, target := range []struct{ name, sql string }{
+				{"unqualified", "delete t from bind_a.t join bind_b.t on bind_a.t.id = bind_b.t.id where bind_a.t.id = ?"},
+				{"qualified", "delete bind_a.t from bind_a.t join bind_b.t on bind_a.t.id = bind_b.t.id where bind_a.t.id = ?"},
+				{"alias", "delete x from bind_a.t x join bind_b.t y on x.id = y.id where x.id = ?"},
+				{"explain analyze", "explain analyze delete t from bind_a.t join bind_b.t on bind_a.t.id = bind_b.t.id where bind_a.t.id = ?"},
+			} {
+				t.Run(fmt.Sprintf("cache=%d/%s/%s", cache, phase, target.name), func(t *testing.T) {
+					testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
+					testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return")
+					store := testkit.CreateMockStore(t)
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("create database bind_a")
+					tk.MustExec("create database bind_b")
+					tk.MustExec("create table bind_a.t(id int primary key)")
+					tk.MustExec("create table bind_b.t(id int primary key)")
+					tk.MustExec("insert into bind_a.t values (1)")
+					tk.MustExec("insert into bind_b.t values (1)")
+					tk.MustExec("alter database bind_b read only = 1")
+					tk.MustExec("use bind_a")
+					tk.MustExec(fmt.Sprintf("set tidb_enable_prepared_plan_cache = %d", cache))
+					tk.MustExec("set @id = 1")
+					tk.MustExec("prepare d from '" + target.sql + "'")
+					tk.MustExec("prepare db from 'select database()'")
+					execute := func() {
+						if target.name == "explain analyze" {
+							tk.MustQuery("execute d using @id")
+						} else {
+							tk.MustExec("execute d using @id")
+						}
+					}
+					if phase == "warmed cache" {
+						execute()
+						tk.MustExec("insert into bind_a.t values (1)")
+					}
+					tk.MustExec("use bind_b")
+					if phase == "schema change" {
+						tk.MustExec("alter table bind_a.t add column extra int")
+					}
+					execute()
+					if phase == "warmed cache" && (target.name == "unqualified" || target.name == "qualified") {
+						tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows(fmt.Sprint(cache)))
+					}
+					tk.MustQuery("select id from bind_a.t").Check(testkit.Rows())
+					tk.MustQuery("select id from bind_b.t").Check(testkit.Rows("1"))
+					tk.MustQuery("execute db").Check(testkit.Rows("bind_b"))
+					tk.MustGetErrCode("delete from bind_b.t", 3989)
+				})
+			}
+		}
+		t.Run(fmt.Sprintf("cache=%d/read-only target", cache), func(t *testing.T) {
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return")
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("create database bind_a")
+			tk.MustExec("create database bind_b")
+			tk.MustExec("create table bind_a.t(id int primary key)")
+			tk.MustExec("create table bind_b.t(id int primary key)")
+			tk.MustExec("insert into bind_a.t values (1)")
+			tk.MustExec("insert into bind_b.t values (1)")
+			tk.MustExec("use bind_a")
+			tk.MustExec(fmt.Sprintf("set tidb_enable_prepared_plan_cache = %d", cache))
+			tk.MustExec("prepare d from 'delete t from bind_a.t join bind_b.t on bind_a.t.id = bind_b.t.id'")
+			tk.MustExec("alter database bind_a read only = 1")
+			tk.MustExec("use bind_b")
+			tk.MustGetErrCode("execute d", 3989)
+			tk.MustQuery("select * from bind_a.t").Check(testkit.Rows("1"))
+			tk.MustQuery("select * from bind_b.t").Check(testkit.Rows("1"))
+		})
+	}
 }

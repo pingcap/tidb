@@ -1541,7 +1541,7 @@ null
 NULL
 true
 3
-4
+4.0
 "string"
 select json_type(a) from test_json tj order by tj.id;
 json_type(a)
@@ -1557,7 +1557,7 @@ a
 3
 select a from test_json tj where a = 4.0;
 a
-4
+4.0
 select a from test_json tj where a = true;
 a
 true
@@ -1592,7 +1592,7 @@ a	count(1)
 NULL	1
 null	1
 3	1
-4	1
+4.0	1
 "string"	1
 {"a": [1, "2", {"aa": "bb"}, 4], "b": true}	1
 true	1
@@ -3208,6 +3208,9 @@ SYSTEM_VARIABLES_ADMIN	Server Admin
 ROLE_ADMIN	Server Admin	
 CONNECTION_ADMIN	Server Admin	
 PLACEMENT_ADMIN	Server Admin	
+CREATE MASKING POLICY	Server Admin	
+ALTER MASKING POLICY	Server Admin	
+DROP MASKING POLICY	Server Admin	
 DASHBOARD_CLIENT	Server Admin	
 RESTRICTED_TABLES_ADMIN	Server Admin	
 RESTRICTED_STATUS_ADMIN	Server Admin	

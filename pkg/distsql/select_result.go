@@ -408,6 +408,18 @@ func (r *selectResult) fetchRespWithIntermediateResults(ctx context.Context, int
 		duration := time.Since(startTime)
 		r.fetchDuration += duration
 		if err != nil {
+			// On error paths with a non-nil resultSubset (e.g. ErrMaxKeysReadExceeded),
+			// still merge CopExecDetails so ProcessedKeys reaches StmtCtx.ExecDetails
+			// (feeds tidb_keys_examined and the slow query log). Skip
+			// updateCopRuntimeStats because r.selectResp is not unmarshaled on this
+			// path, so there are no ExecutionSummaries for per-operator stats.
+			if resultSubset != nil {
+				if hasStats, ok := resultSubset.(CopRuntimeStats); ok {
+					if copStats := hasStats.GetCopRuntimeStats(); copStats != nil {
+						r.ctx.ExecDetails.MergeCopExecDetails(&copStats.CopExecDetails, duration)
+					}
+				}
+			}
 			return errors.Trace(err)
 		}
 		if r.selectResp != nil {
@@ -454,8 +466,10 @@ func (r *selectResult) fetchRespWithIntermediateResults(ctx context.Context, int
 		if err = r.ctx.SQLKiller.HandleSignal(); err != nil {
 			return err
 		}
+		// The store evaluated the expressions of the request: its warnings are
+		// recorded as the error context records those of evaluating them here.
 		for _, warning := range r.selectResp.Warnings {
-			r.ctx.AppendWarning(dbterror.ClassTiKV.Synthesize(terror.ErrCode(warning.Code), warning.Msg))
+			r.ctx.ErrCtx.AppendWarning(dbterror.ClassTiKV.Synthesize(terror.ErrCode(warning.Code), warning.Msg))
 		}
 
 		r.partialCount++

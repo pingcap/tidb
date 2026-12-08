@@ -39,12 +39,15 @@ import (
 	importclient "github.com/pingcap/tidb/br/pkg/restore/internal/import_client"
 	snapclient "github.com/pingcap/tidb/br/pkg/restore/snap_client"
 	"github.com/pingcap/tidb/br/pkg/restore/split"
+	restoreutils "github.com/pingcap/tidb/br/pkg/restore/utils"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/tablecodec"
+	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/types"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pkg/errors"
@@ -110,6 +113,100 @@ func TestCreateTables(t *testing.T) {
 	for i := 0; i < len(tables); i++ {
 		require.True(t, oldTableIDExist[int64(i)], "table rule does not exist")
 	}
+}
+
+func TestCreateTablesWithPlanPreservesSourceMetadata(t *testing.T) {
+	m := mc
+	client := snapclient.NewRestoreClient(m.PDClient, m.PDHTTPCli, nil, split.DefaultTestKeepaliveCfg)
+	require.NoError(t, client.InitConnections(gluetidb.New(), m.Storage))
+	ctx := context.Background()
+
+	sourceDB := &metautil.Database{Info: &model.DBInfo{
+		ID:       100,
+		Name:     pmodel.NewCIStr("route_source"),
+		ReadOnly: true,
+	}}
+	targetDB := sourceDB.Info.Clone()
+	targetDB.Name = pmodel.NewCIStr("route_target")
+	require.NoError(t, client.CreateDatabasesWithPlan(ctx, []*restoreutils.DatabaseRestorePlan{{
+		Source: sourceDB,
+		Target: targetDB,
+	}}))
+
+	createdDB, ok := m.Domain.InfoSchema().SchemaByName(targetDB.Name)
+	require.True(t, ok)
+	require.True(t, createdDB.ReadOnly, "restore must preserve the source database read-only state")
+
+	timestampField := types.NewFieldType(mysql.TypeTimestamp)
+	source := &metautil.Table{
+		DB: sourceDB.Info,
+		Info: &model.TableInfo{
+			ID:   101,
+			Name: pmodel.NewCIStr("source_table"),
+			Columns: []*model.ColumnInfo{{
+				ID:        1,
+				Name:      pmodel.NewCIStr("id"),
+				FieldType: *timestampField,
+				State:     model.StatePublic,
+			}},
+			Charset: "utf8mb4",
+			Collate: "utf8mb4_bin",
+			TTLInfo: &model.TTLInfo{
+				ColumnName:       pmodel.NewCIStr("id"),
+				IntervalExprStr:  "1",
+				IntervalTimeUnit: int(ast.TimeUnitDay),
+				Enable:           true,
+			},
+		},
+	}
+	targetInfo := source.Info.Clone()
+	targetInfo.Name = pmodel.NewCIStr("target_table")
+
+	_, err := client.AllocTableIDs(ctx, []*metautil.Table{source}, false, false, nil)
+	require.NoError(t, err)
+	created, err := client.CreateTablesWithPlan(ctx, []*restoreutils.TableRestorePlan{{
+		Source:     source,
+		TargetDB:   targetDB,
+		TargetInfo: targetInfo,
+	}}, 0)
+	require.NoError(t, err)
+	require.Len(t, created, 1)
+	require.Same(t, source, created[0].OldTable)
+	require.Equal(t, "route_target", created[0].TargetDBName().O)
+	require.Equal(t, "target_table", created[0].Table.Name.O)
+
+	_, err = m.Domain.InfoSchema().TableByName(ctx, pmodel.NewCIStr("route_target"), pmodel.NewCIStr("target_table"))
+	require.NoError(t, err)
+	require.Equal(t, "route_source", source.DB.Name.O)
+	require.Equal(t, "source_table", source.Info.Name.O)
+	require.True(t, source.Info.TTLInfo.Enable)
+	require.True(t, targetInfo.TTLInfo.Enable)
+	sourceSequence := &metautil.Table{DB: sourceDB.Info, Info: &model.TableInfo{
+		ID: 102, Name: pmodel.NewCIStr("source_sequence"), State: model.StatePublic,
+		Sequence: &model.SequenceInfo{Start: 1, MinValue: 1, MaxValue: 1000, Increment: 1}, AutoIncID: 41,
+	}}
+	targetSequence := sourceSequence.Info.Clone()
+	targetSequence.Name = pmodel.NewCIStr("target_sequence")
+	_, err = client.AllocTableIDs(ctx, []*metautil.Table{sourceSequence}, false, false, nil)
+	require.NoError(t, err)
+	_, err = client.CreateTablesWithPlan(ctx, []*restoreutils.TableRestorePlan{{Source: sourceSequence, TargetDB: targetDB, TargetInfo: targetSequence}}, 0)
+	require.NoError(t, err)
+	reader := testkit.NewTestKit(t, m.Storage)
+	reader.MustGetErrCode("insert into route_target.target_table values (now())", 3989)
+	require.ErrorContains(t, reader.QueryToErr("select nextval(route_target.target_sequence)"), "read only mode")
+	restoreSession, err := gluetidb.New().CreateSession(m.Storage)
+	require.NoError(t, err)
+	defer restoreSession.Close()
+	// Internal sessions do not inherit a restore operation's scoped authorization.
+	internalCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnBR)
+	rs, err := restoreSession.GetSessionCtx().GetSQLExecutor().ExecuteInternal(internalCtx, "do setval(route_target.target_sequence, 99)")
+	if err == nil && rs != nil {
+		err = rs.Next(internalCtx, rs.NewChunk(nil))
+		require.NoError(t, rs.Close())
+	}
+	require.ErrorContains(t, err, "read only mode")
+	reader.MustExec("alter database route_target read only = 0")
+	reader.MustQuery("select nextval(route_target.target_sequence)").Check(testkit.Rows("42"))
 }
 
 func getStartedMockedCluster(t *testing.T) *mock.Cluster {
@@ -194,14 +291,15 @@ func TestCreateDuplicateDatabaseForOneSession(t *testing.T) {
 
 	ctx := context.Background()
 	db := &metautil.Database{Info: &model.DBInfo{Name: pmodel.NewCIStr("user_db")}}
-	require.False(t, db.IsReusedByPITR())
-	err = client.CreateDatabases(ctx, []*metautil.Database{db})
+	plan := &restoreutils.DatabaseRestorePlan{Source: db, Target: db.Info.Clone()}
+	require.False(t, plan.Reused)
+	err = client.CreateDatabasesWithPlan(ctx, []*restoreutils.DatabaseRestorePlan{plan})
 	require.NoError(t, err)
-	require.False(t, db.IsReusedByPITR())
+	require.False(t, plan.Reused)
 	// continue to create the same database
-	err = client.CreateDatabases(ctx, []*metautil.Database{db})
+	err = client.CreateDatabasesWithPlan(ctx, []*restoreutils.DatabaseRestorePlan{plan})
 	require.NoError(t, err)
-	require.True(t, db.IsReusedByPITR())
+	require.True(t, plan.Reused)
 }
 
 func TestCreateDuplicateDatabaseForSessionPool(t *testing.T) {
@@ -217,23 +315,27 @@ func TestCreateDuplicateDatabaseForSessionPool(t *testing.T) {
 	db1 := &metautil.Database{Info: &model.DBInfo{Name: pmodel.NewCIStr("user_db_1")}}
 	db2 := &metautil.Database{Info: &model.DBInfo{Name: pmodel.NewCIStr("user_db_2")}}
 	db3 := &metautil.Database{Info: &model.DBInfo{Name: pmodel.NewCIStr("user_db_3")}}
-	require.False(t, db1.IsReusedByPITR())
-	require.False(t, db2.IsReusedByPITR())
-	require.False(t, db3.IsReusedByPITR())
-	err = client.CreateDatabases(ctx, []*metautil.Database{db1, db2, db3})
+	plan1 := &restoreutils.DatabaseRestorePlan{Source: db1, Target: db1.Info.Clone()}
+	plan2 := &restoreutils.DatabaseRestorePlan{Source: db2, Target: db2.Info.Clone()}
+	plan3 := &restoreutils.DatabaseRestorePlan{Source: db3, Target: db3.Info.Clone()}
+	require.False(t, plan1.Reused)
+	require.False(t, plan2.Reused)
+	require.False(t, plan3.Reused)
+	err = client.CreateDatabasesWithPlan(ctx, []*restoreutils.DatabaseRestorePlan{plan1, plan2, plan3})
 	require.NoError(t, err)
-	require.False(t, db1.IsReusedByPITR())
-	require.False(t, db2.IsReusedByPITR())
-	require.False(t, db3.IsReusedByPITR())
+	require.False(t, plan1.Reused)
+	require.False(t, plan2.Reused)
+	require.False(t, plan3.Reused)
 	// continue to create the same databases
 	db4 := &metautil.Database{Info: &model.DBInfo{Name: pmodel.NewCIStr("user_db_4")}}
-	require.False(t, db4.IsReusedByPITR())
-	err = client.CreateDatabases(ctx, []*metautil.Database{db1, db2, db3, db4})
+	plan4 := &restoreutils.DatabaseRestorePlan{Source: db4, Target: db4.Info.Clone()}
+	require.False(t, plan4.Reused)
+	err = client.CreateDatabasesWithPlan(ctx, []*restoreutils.DatabaseRestorePlan{plan1, plan2, plan3, plan4})
 	require.NoError(t, err)
-	require.True(t, db1.IsReusedByPITR())
-	require.True(t, db2.IsReusedByPITR())
-	require.True(t, db3.IsReusedByPITR())
-	require.False(t, db4.IsReusedByPITR())
+	require.True(t, plan1.Reused)
+	require.True(t, plan2.Reused)
+	require.True(t, plan3.Reused)
+	require.False(t, plan4.Reused)
 }
 
 func TestCheckTargetClusterFreshWithTable(t *testing.T) {

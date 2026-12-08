@@ -70,6 +70,8 @@ import (
 const (
 	// TableSchemata is the string constant of infoschema table.
 	TableSchemata = "SCHEMATA"
+	// TableSchemataExtensions shows the database read-only state.
+	TableSchemataExtensions = "SCHEMATA_EXTENSIONS"
 	// TableTables is the string constant of infoschema table.
 	TableTables = "TABLES"
 	// TableColumns is the string constant of infoschema table
@@ -249,6 +251,7 @@ const (
 
 var tableIDMap = map[string]int64{
 	TableSchemata:                           autoid.InformationSchemaDBID + 1,
+	TableSchemataExtensions:                 autoid.InformationSchemaDBID + 101,
 	TableTables:                             autoid.InformationSchemaDBID + 2,
 	TableColumns:                            autoid.InformationSchemaDBID + 3,
 	tableColumnStatistics:                   autoid.InformationSchemaDBID + 4,
@@ -1752,6 +1755,12 @@ var tableTiDBIndexUsage = []columnInfo{
 	{name: "LAST_ACCESS_TIME", tp: mysql.TypeDatetime, size: 21},
 }
 
+var tableSchemataExtensions = []columnInfo{
+	{name: "CATALOG_NAME", tp: mysql.TypeVarchar, size: 64},
+	{name: "SCHEMA_NAME", tp: mysql.TypeVarchar, size: 64},
+	{name: "OPTIONS", tp: mysql.TypeVarchar, size: 256},
+}
+
 // GetShardingInfo returns a nil or description string for the sharding information of given TableInfo.
 // The returned description string may be:
 //   - "NOT_SHARDED": for tables that SHARD_ROW_ID_BITS is not specified.
@@ -1894,6 +1903,11 @@ func GetTiDBServerInfo(ctx sessionctx.Context) ([]ServerInfo, error) {
 	}
 	var servers = make([]ServerInfo, 0, len(tidbNodes))
 	for _, node := range tidbNodes {
+		// Skip processes that register server info but cannot receive TiDB RPC,
+		// such as standalone BR. Their address is not a cluster endpoint.
+		if node.DisableRPC {
+			continue
+		}
 		servers = append(servers, ServerInfo{
 			ServerType:     "tidb",
 			Address:        net.JoinHostPort(node.IP, strconv.Itoa(int(node.Port))),
@@ -2399,6 +2413,7 @@ var tableNameToColumns = map[string][]columnInfo{
 	TableTiDBCheckConstraints:               tableTiDBCheckConstraintsCols,
 	TableKeywords:                           tableKeywords,
 	TableTiDBIndexUsage:                     tableTiDBIndexUsage,
+	TableSchemataExtensions:                 tableSchemataExtensions,
 }
 
 func createInfoSchemaTable(_ autoid.Allocators, _ func() (pools.Resource, error), meta *model.TableInfo) (table.Table, error) {
@@ -2625,17 +2640,18 @@ func GetTiFlashServerInfo(store kv.Storage) ([]ServerInfo, error) {
 	return serversInfo, nil
 }
 
+// ServerInfoResult contains server info results
+type ServerInfoResult struct {
+	Idx  int
+	Rows [][]types.Datum
+	Err  error
+}
+
 // FetchClusterServerInfoWithoutPrivilegeCheck fetches cluster server information
-func FetchClusterServerInfoWithoutPrivilegeCheck(ctx context.Context, vars *variable.SessionVars, serversInfo []ServerInfo, serverInfoType diagnosticspb.ServerInfoType, recordWarningInStmtCtx bool) ([][]types.Datum, error) {
-	type result struct {
-		idx  int
-		rows [][]types.Datum
-		err  error
-	}
+func FetchClusterServerInfoWithoutPrivilegeCheck(ctx context.Context, vars *variable.SessionVars, serversInfo []ServerInfo, serverInfoType diagnosticspb.ServerInfoType, recordWarningInStmtCtx bool) []ServerInfoResult {
 	wg := sync.WaitGroup{}
-	ch := make(chan result, len(serversInfo))
+	ch := make(chan ServerInfoResult, len(serversInfo))
 	infoTp := serverInfoType
-	finalRows := make([][]types.Datum, 0, len(serversInfo)*10)
 	for i, srv := range serversInfo {
 		address := srv.Address
 		remote := address
@@ -2648,34 +2664,31 @@ func FetchClusterServerInfoWithoutPrivilegeCheck(ctx context.Context, vars *vari
 				defer wg.Done()
 				items, err := getServerInfoByGRPC(ctx, remote, infoTp)
 				if err != nil {
-					ch <- result{idx: index, err: err}
+					ch <- ServerInfoResult{Idx: index, Err: err}
 					return
 				}
 				partRows := serverInfoItemToRows(items, serverTP, address)
-				ch <- result{idx: index, rows: partRows}
+				ch <- ServerInfoResult{Idx: index, Rows: partRows}
 			}, nil)
 		}(i, remote, address, srv.ServerType)
 	}
 	wg.Wait()
 	close(ch)
 	// Keep the original order to make the result more stable
-	var results []result //nolint: prealloc
+	var results []ServerInfoResult //nolint: prealloc
 	for result := range ch {
-		if result.err != nil {
+		if result.Err != nil {
 			if recordWarningInStmtCtx {
-				vars.StmtCtx.AppendWarning(result.err)
+				vars.StmtCtx.AppendWarning(result.Err)
 			} else {
-				log.Warn(result.err.Error())
+				log.Warn(result.Err.Error())
 			}
 			continue
 		}
 		results = append(results, result)
 	}
-	slices.SortFunc(results, func(i, j result) int { return cmp.Compare(i.idx, j.idx) })
-	for _, result := range results {
-		finalRows = append(finalRows, result.rows...)
-	}
-	return finalRows, nil
+	slices.SortFunc(results, func(i, j ServerInfoResult) int { return cmp.Compare(i.Idx, j.Idx) })
+	return results
 }
 
 func serverInfoItemToRows(items []*diagnosticspb.ServerInfoItem, tp, addr string) [][]types.Datum {

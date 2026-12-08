@@ -283,7 +283,79 @@ func TestMisc(t *testing.T) {
 	require.NoError(t, txn.Rollback())
 }
 
+func testRefreshSchemaReadOnly(t *testing.T) {
+	for _, useV2 := range []bool{false, true} {
+		for _, action := range []model.ActionType{model.ActionRefreshMeta, model.ActionModifySchemaReadOnly} {
+			r := internal.CreateAutoIDRequirement(t)
+			t.Cleanup(func() { require.NoError(t, r.Store().Close()) })
+			db := internal.MockDBInfo(t, r.Store(), "refresh_read_only")
+			db.Charset, db.Collate = "latin1", "latin1_bin"
+			internal.AddDB(t, r.Store(), db)
+			tbl := internal.MockTableInfo(t, r.Store(), "kept_table")
+			internal.AddTable(t, r.Store(), db.ID, tbl)
+			db.Deprecated.Tables = []*model.TableInfo{tbl}
+			data := NewData()
+			builder := NewBuilder(r, nil, data, useV2)
+			require.NoError(t, builder.InitWithDBInfos([]*model.DBInfo{db}, nil, nil, 1))
+			is := builder.Build(math.MaxUint64)
+			for i, readOnly := range []bool{true, false, true} {
+				oldIS := is
+				previous, ok := oldIS.SchemaByID(db.ID)
+				require.True(t, ok)
+				previousCharset, previousCollate := previous.Charset, previous.Collate
+				db = previous.Clone()
+				db.ReadOnly = readOnly
+				if i == 2 && action == model.ActionRefreshMeta {
+					db.Charset, db.Collate = "utf8mb4", "utf8mb4_bin"
+				}
+				txn, err := r.Store().Begin()
+				require.NoError(t, err)
+				m := meta.NewMutator(txn)
+				require.NoError(t, m.UpdateDatabase(db))
+				builder = NewBuilder(r, nil, data, useV2)
+				require.NoError(t, builder.InitWithOldInfoSchema(is))
+				_, err = builder.ApplyDiff(m, &model.SchemaDiff{Type: action, SchemaID: db.ID, Version: int64(i + 2), IsRefreshMeta: action == model.ActionRefreshMeta})
+				require.NoError(t, err)
+				is = builder.Build(math.MaxUint64)
+				updated, ok := is.SchemaByID(db.ID)
+				require.True(t, ok)
+				require.Equal(t, readOnly, updated.ReadOnly)
+				oldDB, ok := oldIS.SchemaByID(db.ID)
+				require.True(t, ok)
+				require.Equal(t, previous.ReadOnly, oldDB.ReadOnly)
+				require.NotEqual(t, updated.ReadOnly, oldDB.ReadOnly, "older schema snapshots must stay immutable")
+				require.Equal(t, db.Charset, updated.Charset)
+				require.Equal(t, db.Collate, updated.Collate)
+				require.Equal(t, previousCharset, oldDB.Charset)
+				require.Equal(t, previousCollate, oldDB.Collate)
+				for _, snapshot := range []InfoSchema{oldIS, is} {
+					got, err := snapshot.TableByName(context.Background(), db.Name, tbl.Name)
+					require.NoError(t, err)
+					require.Equal(t, tbl.ID, got.Meta().ID)
+				}
+				require.NoError(t, txn.Rollback())
+			}
+		}
+		t.Run("missing cached schema", func(t *testing.T) {
+			r := internal.CreateAutoIDRequirement(t)
+			t.Cleanup(func() { require.NoError(t, r.Store().Close()) })
+			db := internal.MockDBInfo(t, r.Store(), "missing_cached")
+			internal.AddDB(t, r.Store(), db)
+			builder := NewBuilder(r, nil, NewData(), useV2)
+			require.NoError(t, builder.InitWithDBInfos(nil, nil, nil, 1))
+			txn, err := r.Store().Begin()
+			require.NoError(t, err)
+			defer func() { require.NoError(t, txn.Rollback()) }()
+			require.NotPanics(t, func() {
+				_, err = builder.ApplyDiff(meta.NewMutator(txn), &model.SchemaDiff{Type: model.ActionModifySchemaReadOnly, SchemaID: db.ID, Version: 2})
+			})
+			require.ErrorIs(t, err, ErrDatabaseNotExists)
+		})
+	}
+}
+
 func TestBundles(t *testing.T) {
+	t.Run("refresh schema read-only flag", testRefreshSchemaReadOnly)
 	r := internal.CreateAutoIDRequirement(t)
 	defer func() {
 		r.Store().Close()
@@ -810,9 +882,9 @@ func TestGCOldFKVersion(t *testing.T) {
 
 	// GC entries older than version 4
 	deleted := data.gcOldFKVersion(4)
-	require.Equal(t, 3, deleted) // versions 3,2,1 for group1
+	require.Equal(t, 2, deleted) // versions 2,1 for group1; keep pivot version 3
 	after := data.referredForeignKeys.Load().Len()
-	require.Equal(t, 3, after) // kept version 5 & 4 for group1, and the single group2
+	require.Equal(t, 4, after) // kept versions 5,4,3 for group1, and the single group2
 
 	// verify surviving versions
 	var vers []int64
@@ -820,9 +892,11 @@ func TestGCOldFKVersion(t *testing.T) {
 		vers = append(vers, item.schemaVersion)
 		return true
 	})
-	require.Equal(t, []int64{4, 5, 1}, vers)
+	require.Equal(t, []int64{3, 4, 5, 1}, vers)
 
 	// ensure getTableReferredForeignKeys respects GC boundary
+	require.NotEmpty(t, data.getTableReferredForeignKeys("db1", "table1", 3))
+	require.Empty(t, data.getTableReferredForeignKeys("db1", "table1", 4))
 	got := data.getTableReferredForeignKeys("db1", "table1", 5)
 	require.Equal(t, &model.ReferredFKInfo{
 		ChildSchema: pmodel.NewCIStr("s"),

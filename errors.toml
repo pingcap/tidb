@@ -66,6 +66,11 @@ error = '''
 the migration version isn't supported
 '''
 
+["BR:Common:ErrOperationAborted"]
+error = '''
+operation aborted by user
+'''
+
 ["BR:Common:ErrUndefinedDbOrTable"]
 error = '''
 undefined restore databases or tables
@@ -1216,6 +1221,11 @@ error = '''
 A primary key index cannot be invisible
 '''
 
+["ddl:3552"]
+error = '''
+Access to system schema '%s' is rejected.
+'''
+
 ["ddl:3593"]
 error = '''
 You cannot use the window function '%s' in this context.'
@@ -1599,6 +1609,16 @@ Auto analyze is not effective for index '%-.192s', need analyze manually
 ["ddl:8266"]
 error = '''
 Invalid AFFINITY %s
+'''
+
+["ddl:8268"]
+error = '''
+Masking policy '%-.192s' already exists
+'''
+
+["ddl:8269"]
+error = '''
+Unknown masking policy '%-.192s'
 '''
 
 ["ddl:8272"]
@@ -2016,6 +2036,11 @@ error = '''
 Unknown background task name '%-.192s'
 '''
 
+["executor:8274"]
+error = '''
+tidb_max_keys_read limit exceeded
+'''
+
 ["expression:1139"]
 error = '''
 Got error '%-.64s' from regexp
@@ -2269,6 +2294,21 @@ Resource group '%-.192s' already exists
 ["meta:8249"]
 error = '''
 Unknown resource group '%-.192s'
+'''
+
+["meta:8268"]
+error = '''
+Masking policy '%-.192s' already exists
+'''
+
+["meta:8269"]
+error = '''
+Unknown masking policy '%-.192s'
+'''
+
+["meta:8275"]
+error = '''
+Masking policy expression must only reference column '%s'
 '''
 
 ["planner:1044"]
@@ -2736,6 +2776,11 @@ error = '''
 '%s' is unsupported on cache tables.
 '''
 
+["planner:8277"]
+error = '''
+Access to masked column '%-.192s' is blocked by the masking policy RESTRICT ON setting. Contact the policy administrator to check the expression and current user or role.
+'''
+
 ["privilege:1045"]
 error = '''
 Access denied for user '%-.48s'@'%-.255s' (using password: %s)
@@ -2919,6 +2964,11 @@ Unable to create or change a table without a primary key, when the system variab
 ["schema:3822"]
 error = '''
 Duplicate check constraint name '%s'.
+'''
+
+["schema:3989"]
+error = '''
+Schema '%s' is in read only mode.
 '''
 
 ["schema:4139"]

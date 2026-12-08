@@ -713,7 +713,7 @@ create table tb5(a json, b bigint unsigned);
 insert into tb5 (a, b) values ('184467440737095516160', 18446744073709551615);
 select * from tb5 where cast(a as unsigned int)=b;
 a	b
-184467440737095500000	18446744073709551615
+1.844674407370955e20	18446744073709551615
 select * from tb5 where cast(b as unsigned int)=0;
 a	b
 drop table tb5;
@@ -1582,7 +1582,7 @@ Error 1690 (22003): BIGINT UNSIGNED value is out of range in '(92233720368547758
 select 1 / '2007' div 1;
 1 / '2007' div 1
 0
-set sql_mode=default
+set sql_mode=default;
 DROP TABLE IF EXISTS table_string;
 CREATE TABLE table_string(a CHAR(20), b VARCHAR(20), c TINYTEXT, d TEXT(20), e MEDIUMTEXT, f LONGTEXT, g BIGINT);
 INSERT INTO table_string (a, b, c, d, e, f, g) VALUES ('a', 'b', 'c', 'd', 'e', 'f', 2);
@@ -3054,15 +3054,15 @@ CREATE TABLE t1(a VARCHAR(1000));
 INSERT INTO t1 VALUES('12345'), ('23456');
 SELECT HEX(COMPRESS(a)) FROM t1;
 HEX(COMPRESS(a))
-05000000789C323432363105040000FFFF02F80100
-05000000789C323236313503040000FFFF03070105
+05000000789C000500FAFF3132333435030002F80100
+05000000789C000500FAFF3233343536030003070105
 DROP TABLE IF EXISTS t2;
 CREATE TABLE t2(a VARCHAR(1000), b VARBINARY(1000));
 INSERT INTO t2 (a, b) SELECT a, COMPRESS(a) from t1;
 SELECT a, HEX(b) FROM t2;
 a	HEX(b)
-12345	05000000789C323432363105040000FFFF02F80100
-23456	05000000789C323236313503040000FFFF03070105
+12345	05000000789C000500FAFF3132333435030002F80100
+23456	05000000789C000500FAFF3233343536030003070105
 SELECT UNCOMPRESS(COMPRESS('123'));
 UNCOMPRESS(COMPRESS('123'))
 123
@@ -3393,3 +3393,32 @@ SELECT UTC_TIMESTAMP(2147483647);
 Error 1426 (42000): Too-big precision 2147483647 specified for 'utc_timestamp'. Maximum is 6.
 SELECT UTC_TIMESTAMP(2147483648);
 Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use
+select mask_full('abc'), mask_full(cast('2012-01-02' as date)), mask_full(cast('2012-01-02 03:04:05' as datetime)), mask_full(cast('03:04:05' as time)), mask_full(cast('2012' as year));
+mask_full('abc')	mask_full(cast('2012-01-02' as date))	mask_full(cast('2012-01-02 03:04:05' as datetime))	mask_full(cast('03:04:05' as time))	mask_full(cast('2012' as year))
+XXX	1970-01-01	1970-01-01 00:00:00	00:00:00	0000
+select mask_null('abc'), mask_null(cast('2012-01-02' as date)), mask_null(cast('03:04:05' as time)), mask_null(cast('2012' as year));
+mask_null('abc')	mask_null(cast('2012-01-02' as date))	mask_null(cast('03:04:05' as time))	mask_null(cast('2012' as year))
+NULL	NULL	NULL	NULL
+drop table if exists t_mask_blob_clob;
+create table t_mask_blob_clob(c longtext, b longblob, b2 longblob);
+insert into t_mask_blob_clob values('secret', x'31323334', x'616263');
+select mask_full(c), hex(mask_full(b)), mask_null(b2) is null from t_mask_blob_clob;
+mask_full(c)	hex(mask_full(b))	mask_null(b2) is null
+XXXXXX	58585858	1
+drop table if exists t_mask_blob_clob;
+select mask_partial('abcdef',1,2,'*'), mask_partial('abcdef',10,0,'*'), mask_partial('abcdef',1,5,'*');
+mask_partial('abcdef',1,2,'*')	mask_partial('abcdef',10,0,'*')	mask_partial('abcdef',1,5,'*')
+a***ef	abcdef	abcdef
+select mask_partial('中文abcd',1,1,'*');
+mask_partial('中文abcd',1,1,'*')
+中****d
+select mask_partial('abc',1,2,'**');
+Error 1210 (HY000): Incorrect arguments to mask_partial
+select mask_partial('abc',-1,2,'*');
+Error 1210 (HY000): Incorrect arguments to mask_partial
+select mask_date(cast('2012-01-02' as date), '2020-12-31'), mask_date(cast('2012-01-02 03:04:05' as datetime), '2020-12-31');
+mask_date(cast('2012-01-02' as date), '2020-12-31')	mask_date(cast('2012-01-02 03:04:05' as datetime), '2020-12-31')
+2020-12-31	2020-12-31 00:00:00
+select mask_date(cast('2012-01-02' as date), '2020-1-2');
+mask_date(cast('2012-01-02' as date), '2020-1-2')
+2020-01-02

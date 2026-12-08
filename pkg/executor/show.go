@@ -41,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
+	maskingmeta "github.com/pingcap/tidb/pkg/meta/masking"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -202,6 +203,8 @@ func (e *ShowExec) fetchAll(ctx context.Context) error {
 		return e.fetchShowCreatePlacementPolicy()
 	case ast.ShowCreateResourceGroup:
 		return e.fetchShowCreateResourceGroup()
+	case ast.ShowMaskingPolicies:
+		return e.fetchShowMaskingPolicies(ctx)
 	case ast.ShowDatabases:
 		return e.fetchShowDatabases()
 	case ast.ShowEngines:
@@ -639,7 +642,7 @@ func (e *ShowExec) fetchShowTableStatus(ctx context.Context) error {
 	}
 
 	exec := e.Ctx().GetRestrictedSQLExecutor()
-	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnStats)
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnStatsForegroundPriority)
 
 	var snapshot uint64
 	txn, err := e.Ctx().Txn(false)
@@ -796,6 +799,49 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 	}
 	if !passTblPrivCheck && !passColPrivCheck {
 		return e.tableAccessDenied("SELECT", tb.Meta().Name.O)
+	}
+	return nil
+}
+
+func (e *ShowExec) fetchShowMaskingPolicies(ctx context.Context) error {
+	tb, err := e.getTable()
+	if err != nil {
+		return errors.Trace(err)
+	}
+
+	checker := privilege.GetPrivilegeManager(e.Ctx())
+	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
+	if checker != nil && e.Ctx().GetSessionVars().User != nil && !checker.RequestVerification(activeRoles, e.DBName.O, tb.Meta().Name.O, "", mysql.InsertPriv|mysql.SelectPriv|mysql.UpdatePriv|mysql.ReferencesPriv) {
+		return e.tableAccessDenied("SELECT", tb.Meta().Name.O)
+	}
+
+	policies, err := e.is.AllMaskingPolicies(ctx)
+	if err != nil {
+		return err
+	}
+	rows := make([]*model.MaskingPolicyInfo, 0, len(policies))
+	for _, policy := range policies {
+		if policy.TableID == tb.Meta().ID {
+			rows = append(rows, policy)
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].ColumnName.L == rows[j].ColumnName.L {
+			return rows[i].Name.L < rows[j].Name.L
+		}
+		return rows[i].ColumnName.L < rows[j].ColumnName.L
+	})
+
+	for _, policy := range rows {
+		restrictOn := maskingmeta.RestrictOpsToString(policy.RestrictOps)
+		e.appendRow([]any{
+			policy.Name.O,
+			policy.ColumnName.O,
+			policy.Expression,
+			policy.Status.String(),
+			string(policy.MaskingType),
+			restrictOn,
+		})
 	}
 	return nil
 }
@@ -1085,6 +1131,22 @@ func constructResultOfShowCreateTable(ctx sessionctx.Context, dbName *pmodel.CIS
 		return nil
 	}
 
+	var maskingPolicies map[int64]*model.MaskingPolicyInfo
+	if ctx != nil && tableInfo.TempTableType == model.TempTableNone {
+		if is, ok := ctx.GetInfoSchema().(infoschema.InfoSchema); ok {
+			allPolicies, loadErr := is.AllMaskingPolicies(context.Background())
+			if loadErr != nil {
+				return loadErr
+			}
+			maskingPolicies = make(map[int64]*model.MaskingPolicyInfo)
+			for _, policy := range allPolicies {
+				if policy.TableID == tableInfo.ID {
+					maskingPolicies[policy.ColumnID] = policy
+				}
+			}
+		}
+	}
+
 	tblCharset := tableInfo.Charset
 	if len(tblCharset) == 0 {
 		tblCharset = mysql.DefaultCharset
@@ -1207,6 +1269,11 @@ func constructResultOfShowCreateTable(ctx sessionctx.Context, dbName *pmodel.CIS
 		}
 		if len(col.Comment) > 0 {
 			fmt.Fprintf(buf, " COMMENT '%s'", format.OutputFormat(col.Comment))
+		}
+		if maskingPolicies != nil {
+			if policy := maskingPolicies[col.ID]; policy != nil {
+				fmt.Fprintf(buf, " /* MASKING POLICY %s %s */", stringutil.Escape(policy.Name.O, sqlMode), policy.Status.String())
+			}
 		}
 		if i != len(tableInfo.Cols())-1 {
 			needAddComma = true
@@ -1658,6 +1725,10 @@ func ConstructResultOfShowCreateDatabase(ctx sessionctx.Context, dbInfo *model.D
 	if dbInfo.PlacementPolicyRef != nil {
 		// add placement ref info here
 		fmt.Fprintf(buf, " /*T![placement] PLACEMENT POLICY=%s */", stringutil.Escape(dbInfo.PlacementPolicyRef.Name.O, sqlMode))
+	}
+
+	if dbInfo.ReadOnly {
+		fmt.Fprint(buf, " /* READ ONLY = 1 */")
 	}
 	return nil
 }
@@ -2400,7 +2471,7 @@ func (e *ShowExec) fetchShowSessionStates(ctx context.Context) error {
 	if user := e.Ctx().GetSessionVars().User; user != nil {
 		// The token may be leaked without secure transport, but the cloud can ensure security in some situations,
 		// so we don't enforce secure connections.
-		if token, err = sessionstates.CreateSessionToken(user.Username); err != nil {
+		if token, err = sessionstates.CreateSessionToken(user.AuthUsername, user.AuthHostname); err != nil {
 			return err
 		}
 	}
@@ -2613,11 +2684,11 @@ func (e *ShowExec) fetchShowImportJobs(ctx context.Context) error {
 // tryFillViewColumnType fill the columns type info of a view.
 // Because view's underlying table's column could change or recreate, so view's column type may change over time.
 // To avoid this situation we need to generate a logical plan and extract current column types from Schema.
-func tryFillViewColumnType(ctx context.Context, sctx sessionctx.Context, is infoschema.InfoSchema, dbName pmodel.CIStr, tbl *model.TableInfo) error {
+func tryFillViewColumnType(_ context.Context, sctx sessionctx.Context, is infoschema.InfoSchema, dbName pmodel.CIStr, tbl *model.TableInfo) error {
 	if !tbl.IsView() {
 		return nil
 	}
-	ctx = kv.WithInternalSourceType(context.Background(), kv.InternalTxnOthers)
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnOthers)
 	// We need to run the build plan process in another session because there may be
 	// multiple goroutines running at the same time while session is not goroutine-safe.
 	// Take joining system table as an example, `fetchBuildSideRows` and `fetchProbeSideChunks` can be run concurrently.

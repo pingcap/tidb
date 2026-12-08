@@ -561,18 +561,24 @@ func (e *SimpleExec) setRoleNone() error {
 }
 
 func (e *SimpleExec) executeSetRole(s *ast.SetRoleStmt) error {
+	var err error
 	switch s.SetRoleOpt {
 	case ast.SetRoleRegular:
-		return e.setRoleRegular(s)
+		err = e.setRoleRegular(s)
 	case ast.SetRoleAll:
-		return e.setRoleAll()
+		err = e.setRoleAll()
 	case ast.SetRoleAllExcept:
-		return e.setRoleAllExcept(s)
+		err = e.setRoleAllExcept(s)
 	case ast.SetRoleNone:
-		return e.setRoleNone()
+		err = e.setRoleNone()
 	case ast.SetRoleDefault:
-		return e.setRoleDefault()
+		err = e.setRoleDefault()
 	}
+	if err != nil {
+		return err
+	}
+	// Active roles participate in masking policy expressions.
+	e.Ctx().GetSessionVars().SetMaskingPolicyExprCache(nil, 0)
 	return nil
 }
 
@@ -2063,7 +2069,11 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 			continue
 		}
 
-		if len(privData) > 0 {
+		// Only touch mysql.global_priv when the statement carries a REQUIRE clause
+		// that maps to a global_priv value; otherwise ALTER USER would clobber the
+		// existing TLS requirements (SUBJECT/SAN/ISSUER/CIPHER) with an empty value.
+		// A token-issuer-only REQUIRE yields empty privData and is stored elsewhere.
+		if len(s.AuthTokenOrTLSOptions) > 0 && len(privData) > 0 {
 			sql := new(strings.Builder)
 			sqlescape.MustFormatSQL(sql, "INSERT INTO %n.%n (Host, User, Priv) VALUES (%?,%?,%?) ON DUPLICATE KEY UPDATE Priv = values(Priv)", mysql.SystemDB, mysql.GlobalPrivTable, spec.User.Hostname, spec.User.Username, string(hack.String(privData)))
 			_, err := sqlExecutor.ExecuteInternal(ctx, sql.String())
@@ -2975,6 +2985,8 @@ func (e *SimpleExec) executeFlush(ctx context.Context, s *ast.FlushStmt) error {
 				return err
 			}
 		}
+	case ast.FlushStatus:
+		e.Ctx().GetSessionVars().KeysExamined = 0
 	case ast.FlushClientErrorsSummary:
 		errno.FlushStats()
 	case ast.FlushStatsDelta:

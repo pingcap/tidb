@@ -224,7 +224,10 @@ func TestSplitRegionTimeout(t *testing.T) {
 	tk.MustExec("drop table if exists t")
 	tk.MustExec("set @@session.tidb_scatter_region='table';")
 	require.NoError(t, failpoint.Enable("tikvclient/mockScatterRegionTimeout", `return(true)`))
-	atomic.StoreUint32(&ddl.EnableSplitTableRegion, 1)
+	originalSplitTableRegion := atomic.SwapUint32(&ddl.EnableSplitTableRegion, 1)
+	t.Cleanup(func() {
+		atomic.StoreUint32(&ddl.EnableSplitTableRegion, originalSplitTableRegion)
+	})
 	start := time.Now()
 	tk.MustExec("create table t (a int, b int) partition by hash(a) partitions 5;")
 	require.Less(t, time.Since(start).Seconds(), 10.0)
@@ -628,12 +631,12 @@ func TestTxnWriteThroughputSLI(t *testing.T) {
 	mustExec("insert into t select b, a from t")
 	require.True(t, writeSLI.IsInvalid())
 	require.True(t, writeSLI.IsSmallTxn())
-	require.Equal(t, "invalid: true, affectRow: 2, writeSize: 58, readKeys: 0, writeKeys: 2, writeTime: 1s", tk.Session().GetTxnWriteThroughputSLI().String())
+	require.Equal(t, "invalid: true, affectRow: 2, writeSize: 58, readKeys: 2, writeKeys: 2, writeTime: 1s", tk.Session().GetTxnWriteThroughputSLI().String())
 	tk.Session().GetTxnWriteThroughputSLI().Reset()
 
 	// Test for delete
 	mustExec("delete from t")
-	require.Equal(t, "invalid: false, affectRow: 4, writeSize: 76, readKeys: 0, writeKeys: 4, writeTime: 1s", tk.Session().GetTxnWriteThroughputSLI().String())
+	require.Equal(t, "invalid: false, affectRow: 4, writeSize: 76, readKeys: 4, writeKeys: 4, writeTime: 1s", tk.Session().GetTxnWriteThroughputSLI().String())
 	tk.Session().GetTxnWriteThroughputSLI().Reset()
 
 	// Test insert not in small txn
