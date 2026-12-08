@@ -1221,4 +1221,78 @@ func TestInsertIgnoreWithUniqueTempIndex(t *testing.T) {
 		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
 		tk.MustExec("admin check table t")
 	})
+
+	for _, tc := range []struct {
+		name string
+		dml  string
+	}{
+		{name: "stale-pre-reorg-delete-marker-before-backfill-insert-ignore", dml: "insert ignore into t values (3, 1)"},
+		{name: "stale-pre-reorg-delete-marker-before-backfill-replace", dml: "replace into t values (3, 1)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk2 := testkit.NewTestKit(t, store)
+			tk2.MustExec("use test")
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t(a int primary key, b int)")
+			tk.MustExec("insert into t values (1, 1)")
+
+			var (
+				mu          sync.Mutex
+				callbackErr error
+				wroteStale  atomic.Bool
+				ranDML      atomic.Bool
+				affected    uint64
+			)
+			recordErr := func(err error) {
+				if err == nil {
+					return
+				}
+				mu.Lock()
+				if callbackErr == nil {
+					callbackErr = err
+				}
+				mu.Unlock()
+			}
+
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+				if job.SchemaState == model.StateDeleteOnly && !wroteStale.Swap(true) {
+					if err := execSQL(tk2, "delete from t where a = 1"); err != nil {
+						recordErr(err)
+						return
+					}
+					recordErr(execSQL(tk2, "insert into t values (1, 1)"))
+					return
+				}
+				if job.SchemaState == model.StateWriteReorganization && !ranDML.Load() {
+					idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+					if idx != nil && idx.BackfillState == model.BackfillStateRunning && !ranDML.Swap(true) {
+						// Before backfill writes originKey, a stale 'd' delete marker is treated
+						// the same as an absent entry: DML inserts (3, 1) and backfill + merge
+						// detects the duplicate and fails ADD UNIQUE INDEX.
+						if err := execSQL(tk2, tc.dml); err != nil {
+							recordErr(err)
+							return
+						}
+						mu.Lock()
+						affected = tk2.Session().GetSessionVars().StmtCtx.AffectedRows()
+						mu.Unlock()
+					}
+				}
+			})
+
+			tk.MustGetErrCode("alter table t add unique index idx(b)", errno.ErrDupEntry)
+			mu.Lock()
+			err := callbackErr
+			gotAffected := affected
+			mu.Unlock()
+			require.NoError(t, err)
+			require.True(t, wroteStale.Load())
+			require.True(t, ranDML.Load())
+			require.Equal(t, uint64(1), gotAffected)
+			tk.MustQuery("select * from t order by a").Check(testkit.Rows("1 1", "3 1"))
+			tk.MustExec("admin check table t")
+		})
+	}
 }
