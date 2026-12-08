@@ -645,12 +645,17 @@ fn parse_end_ts(path: &Path) -> Result<i64, String> {
 
 /// [`parse_end_ts`] with Go's `time.Local` as `local`.
 fn parse_end_ts_in<Tz: TimeZone>(path: &Path, local: &Tz) -> Result<i64, String> {
-    // tidb-statements.log
-    let filename = stmt_summary_filename();
+    // Go: "The rotated filename is compared by basename, so derive its prefix
+    // from the configured basename as well when the configured path is
+    // absolute."
+    let configured = stmt_summary_filename();
+    let configured = Path::new(&configured)
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     // .log
-    let ext = filepath_ext(&filename);
+    let ext = filepath_ext(&configured);
     // tidb-statements
-    let prefix = &filename[..filename.len() - ext.len()];
+    let prefix = &configured[..configured.len() - ext.len()];
 
     // tidb-statements-2022-12-27T16-21-20.245.log
     let name = path
@@ -1694,6 +1699,29 @@ pub(crate) mod tests {
         assert!(time_range_overlap(2, 4, 1, 3));
         assert!(time_range_overlap(1, 0, 3, 4));
         assert!(time_range_overlap(1, 0, 2, 0));
+    }
+
+    /// Go `TestStmtFileAbsoluteConfiguredFilename` (Go 0a42bea5f50): an
+    /// absolute configured filename still matches the rotated basename, so
+    /// the file's end time prunes it.
+    #[test]
+    fn test_stmt_file_absolute_configured_filename() {
+        let _guard = CONFIG_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        set_config_filename(dir.path());
+        let end = local_unix(2022, 12, 27, 16, 21, 20, 245);
+        let rotated = dir.path().join("tidb-statements-2022-12-27T16-21-20.245.log");
+        std::fs::write(&rotated, format!("{{\"begin\":{},\"end\":{}}}\n", end - 10, end)).unwrap();
+
+        let mut f = open_stmt_file(&rotated).unwrap();
+        assert_eq!(end, f.end);
+        let checker = StmtChecker {
+            time_ranges: vec![StmtTimeRange { begin: end + 1, end: end + 2 }],
+            ..StmtChecker::default()
+        };
+        assert!(!checker.is_time_valid(f.begin, f.end));
+        f.close().unwrap();
+        use_default_config_filename();
     }
 
     /// Go `TestStmtFile`.
