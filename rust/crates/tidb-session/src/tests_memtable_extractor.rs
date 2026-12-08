@@ -117,17 +117,20 @@ fn information_schema_names_are_claimed_case_insensitively() {
             &mut session,
             "select table_name from information_schema.tables where table_schema='TEST' and table_name='T'"
         ),
-        vec![vec![
-            "root",
-            "table:TABLES",
-            "table_name:[\"t\"], table_schema:[\"test\"]"
-        ]]
+        // Go master c4994b2578d: the case-insensitive lookup only selects
+        // candidates; the name predicates stay for a recheck under the
+        // column's collation.
+        vec![
+            vec!["root", "", "Column"],
+            vec!["root", "", "eq(Column, \"T\"), eq(Column, \"TEST\")"],
+            vec!["root", "table:TABLES", "table_name:[\"t\"], table_schema:[\"test\"]"],
+        ]
     );
     assert_eq!(
         row_text(session.run(
             "select table_name from information_schema.tables where table_schema='TEST' and table_name='T'"
         )),
-        vec![vec!["t"]]
+        Vec::<Vec<String>>::new()
     );
     assert_eq!(
         row_text(session.run(
@@ -162,9 +165,27 @@ fn information_schema_names_are_claimed_case_insensitively() {
         // `'t' LIKE 'T'` is false (Go master ece360bd7f5, issue #70825).
         Vec::<Vec<String>>::new()
     );
+    // Numeric ID predicates are enforced exactly by the extractor, so no
+    // Selection rechecks them (gorun-master).
+    assert_eq!(
+        explain(&mut session, "select table_name from information_schema.tables where tidb_table_id = 100"),
+        vec![vec!["root", "table:TABLES", "tidb_table_id:[\"100\"]"]]
+    );
+    assert_eq!(
+        explain(&mut session, "select partition_name from information_schema.partitions where tidb_partition_id = 100"),
+        vec![vec!["root", "table:PARTITIONS", "tidb_partition_id:[\"100\"]"]]
+    );
+    // Go master c4994b2578d: `index_name='IDX1'` is rechecked under the
+    // column's collation too (gorun-master: empty; `'idx1'` finds it).
     assert_eq!(
         row_text(session.run(
             "select index_name from information_schema.statistics where table_schema='test' and table_name like 't' and index_name='IDX1'"
+        )),
+        Vec::<Vec<String>>::new()
+    );
+    assert_eq!(
+        row_text(session.run(
+            "select index_name from information_schema.statistics where table_schema='test' and table_name like 't' and index_name='idx1'"
         )),
         vec![vec!["idx1"]]
     );

@@ -1658,7 +1658,7 @@ fn a_view_over_an_information_schema_table_reads_its_rows() {
     );
     assert!(
         plan.iter()
-            .any(|row| row[0].starts_with("MemTableScan") && row[3] == "table:TABLES"),
+            .any(|row| row[0].contains("MemTableScan") && row[3] == "table:TABLES"),
         "{plan:?}"
     );
     assert_eq!(

@@ -123,6 +123,19 @@ const PATTERN_MATCHABLE: &[&str] = &[
 ];
 
 impl InfoSchemaExtractorKind {
+    /// Go `extractableColumns.tableID` and `.partitionID`, as each
+    /// `NewInfoSchema*Extractor` sets them.
+    const fn id_columns(self) -> (Option<&'static str>, Option<&'static str>) {
+        match self {
+            Self::Tables => (Some(TIDB_TABLE_ID), None),
+            Self::Partitions => (None, Some(TIDB_PARTITION_ID)),
+            Self::TiDBCheckConstraints | Self::TiDBTableMViewDependencies => (Some(TABLE_ID), None),
+            Self::TiDBMViews => (Some(MVIEW_ID), None),
+            Self::TiDBMLogs => (Some(MLOG_ID), None),
+            _ => (None, None),
+        }
+    }
+
     /// Go `colNames`, as each `NewInfoSchema*Extractor` sets it.
     const fn col_names(self) -> &'static [&'static str] {
         match self {
@@ -198,8 +211,14 @@ impl InfoSchemaBaseExtractor {
         self.col_predicates.clear();
         self.like_patterns.clear();
         self.cols_regexp.clear();
+        let all_predicates = predicates.clone();
         let mut remained = predicates;
+        // Go master (c4994b2578d): the name predicates the case-insensitive
+        // lookup consumed.
+        let mut name_predicates: Vec<Expression> = Vec::new();
+        let (table_id, partition_id) = self.kind.id_columns();
         for col_name in self.col_names {
+            let before_extraction = remained.clone();
             let (rest, skip_request, values) = self
                 .helper
                 .extract_col(schema, names, remained, col_name, true);
@@ -207,6 +226,13 @@ impl InfoSchemaBaseExtractor {
             self.skip_request = skip_request;
             if skip_request {
                 break;
+            }
+            if Some(*col_name) != table_id && Some(*col_name) != partition_id {
+                for predicate in before_extraction {
+                    if !remained.iter().any(|kept| kept.equal(&predicate)) {
+                        name_predicates.push(predicate);
+                    }
+                }
             }
             if !values.is_empty() {
                 self.col_predicates.insert((*col_name).to_owned(), values);
@@ -249,6 +275,17 @@ impl InfoSchemaBaseExtractor {
                 self.like_patterns
                     .insert((*col_name).to_owned(), old_like_patterns);
                 self.cols_regexp.insert((*col_name).to_owned(), regs);
+            }
+        }
+        if !self.skip_request {
+            // Case-insensitive name lookup only selects candidates. Restore
+            // its predicates after pattern extraction so they retain their
+            // original SQL collation semantics. Numeric ID predicates are
+            // already enforced exactly by the extractor.
+            for predicate in all_predicates {
+                if name_predicates.iter().any(|name| name.equal(&predicate)) {
+                    remained.push(predicate);
+                }
             }
         }
         original.unwrap_or(remained)

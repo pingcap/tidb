@@ -3410,7 +3410,8 @@ const TIDB_MVIEWS_COLUMNS: &[InfoColumn] = &[
     InfoColumn {
         name: "MVIEW_COMMENT",
         tp: FieldTypeCode::Varchar,
-        size: 128,
+        // Go master f21129ffa32: as wide as TABLES.TABLE_COMMENT.
+        size: 2048,
         decimal: 0,
         flag: 0,
         deflt: None,

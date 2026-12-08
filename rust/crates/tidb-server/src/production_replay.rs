@@ -597,6 +597,23 @@ const STALE_RECORDINGS: &[&str] = &[
     // index alone after IsSingleScan's refresh); Rust matches master's
     // recording of the whole topic.
     "[planner/core/indexjoin] explain format='plan_tree' select /*+ inl_join(st_45) */ td89f296a.col_64 as r0 , substr( st_45.r0 , 2 ) as r1 , ord( st_45.r0 ) as r2 , mid( st_45.r1 , 0 , 6 ) as r3 from td89f296a inner join (select  tac9d3b07.col_61 as r0 , bit_and( tac9d3b07.col_61 ) as r1 from tac9d3b07  group by tac9d3b07.col_61,tac9d3b07.col_60) st_45 on td89f296a.col_64 = st_45.r0 order by r0,r1,r2,r3 ;",
+    // Go master c4994b2578d re-recorded these: the extracted
+    // information_schema name predicates stay as a Selection for a recheck
+    // under the column's collation, so a differently cased name no longer
+    // matches; Rust matches master's recordings of these topics.
+    "[explain_easy] explain format = 'plan_tree' select * from information_schema.columns where table_name = 'T1';",
+    "[explain_easy] explain format = 'plan_tree' select * from information_schema.columns where table_schema = 'TEST' and table_name = 'T1' and column_name = 'c1';",
+    "[infoschema/infoschema] explain format='plan_tree' SELECT count(*) FROM information_schema.TABLES WHERE (TABLE_SCHEMA= 'mysql' or TABLE_SCHEMA = 'test') and (TABLE_NAME = 't1' or TABLE_NAME = 't2');",
+    "[infoschema/infoschema] explain format='plan_tree' SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA in ('mysql', 'test') and TABLE_NAME in ('t1', 't2');",
+    "[infoschema/infoschema] explain format='brief' select engine, tidb_pk_type from information_schema.tables where (table_name ='t4' or table_name = 't5') and table_schema = 'infoschema__infoschema';",
+    "[infoschema/infoschema] explain format='brief' select engine, tidb_pk_type from information_schema.tables where (table_name ='t4' or upper(table_name) = 'T5') and table_schema = 'infoschema__infoschema';",
+    "[infoschema/infoschema] explain format='brief' select engine, tidb_pk_type from information_schema.tables where (table_name ='t4' or lower(table_name) = 't5') and  upper(table_schema) = 'INFOSCHEMA__INFOSCHEMA';",
+    "[infoschema/infoschema] explain format='brief' select engine, tidb_pk_type from information_schema.tables where table_name ='t4' and upper(table_name) ='T4' and table_schema = 'infoschema__infoschema';",
+    "[infoschema/infoschema] explain format='brief' select TABLE_NAME, PARTITION_NAME from information_schema.partitions where table_name like 'pt0' and table_schema = 'infoschema__infoschema';",
+    "[infoschema/infoschema] explain format='brief' select TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME from information_schema.statistics where table_name like '%t2%' and table_schema = 'infoschema__infoschema_2';",
+    "[infoschema/infoschema] select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage where INDEX_NAME = 'IDX_3';",
+    "[infoschema/infoschema] select sequence_schema, sequence_name from information_schema.sequences where sequence_schema = 'db1';",
+    "[infoschema/infoschema] select sequence_schema, sequence_name from information_schema.sequences where sequence_schema = 'db1' and sequence_name = 's1';",
 ];
 
 /// Whether a divergence `headline` (`--- [topic] statement`) is the stale
