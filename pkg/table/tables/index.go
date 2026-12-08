@@ -793,18 +793,9 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 			return nil, tempRawVal, err
 		}
 		if originVal == nil {
-			if curElem.KeyVer == tablecodec.TempIndexKeyTypeDelete {
-				// A pre-reorg delete marker may be stale if the row was reinserted before
-				// backfill writes originKey; check whether the row still exists.
-				tableID := tablecodec.DecodeTableID(tempKey)
-				recPrefix := tablecodec.GenTableRecordPrefix(tableID)
-				rowKey := tablecodec.EncodeRecordKey(recPrefix, curElem.Handle)
-				rowVal, err := getKeyInTxn(ctx, txn, rowKey)
-				if err != nil || rowVal == nil {
-					return nil, tempRawVal, err
-				}
-				return curElem.Handle, tempRawVal, nil
-			}
+			// When originKey has not been backfilled yet (or the row was deleted/updated
+			// before backfill), treat the delete marker as non-conflicting so we don't
+			// falsely match a handle whose indexed column was updated in DeleteOnly.
 			return nil, tempRawVal, nil
 		}
 		originHandle, err := tablecodec.DecodeHandleInIndexValue(originVal)

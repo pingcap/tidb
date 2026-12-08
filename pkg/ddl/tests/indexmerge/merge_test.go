@@ -1141,9 +1141,9 @@ func TestInsertIgnoreWithUniqueTempIndex(t *testing.T) {
 				recordErr(execSQL(tk2, "insert into t values (1, 1)"))
 				return
 			}
-			if job.SchemaState == model.StateWriteReorganization && job.SnapshotVer != 0 && !checkedDup.Load() {
+			if job.SchemaState == model.StateWriteReorganization && !checkedDup.Load() {
 				idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
-				if idx != nil && idx.BackfillState == model.BackfillStateRunning && !checkedDup.Swap(true) {
+				if idx != nil && idx.BackfillState == model.BackfillStateReadyToMerge && !checkedDup.Swap(true) {
 					if err := execSQL(tk2, "insert ignore into t values (3, 1)"); err != nil {
 						recordErr(err)
 						return
@@ -1166,6 +1166,59 @@ func TestInsertIgnoreWithUniqueTempIndex(t *testing.T) {
 		require.Equal(t, uint64(0), gotAffected)
 		tk.MustQuery("select * from t order by a").Check(testkit.Rows("1 1"))
 		tk.MustQuery("select b from t use index (idx)").Check(testkit.Rows("1"))
+		tk.MustExec("admin check table t")
+	})
+
+	t.Run("delete-only-update-then-replace-in-reorg", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t(a int primary key, b int)")
+		tk.MustExec("insert into t values (1, 1)")
+
+		var (
+			mu          sync.Mutex
+			callbackErr error
+			updated     atomic.Bool
+			replaced    atomic.Bool
+		)
+		recordErr := func(err error) {
+			if err == nil {
+				return
+			}
+			mu.Lock()
+			if callbackErr == nil {
+				callbackErr = err
+			}
+			mu.Unlock()
+		}
+
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+			if job.SchemaState == model.StateDeleteOnly && !updated.Swap(true) {
+				// Updating (1, 1) -> (1, 2) in DeleteOnly leaves a 'd' delete marker
+				// for b=1 pointing at handle 1 while handle 1 still exists with b=2.
+				recordErr(execSQL(tk2, "update t set b = 2 where a = 1"))
+				return
+			}
+			if job.SchemaState == model.StateWriteReorganization && !replaced.Load() {
+				idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+				if idx != nil && idx.BackfillState == model.BackfillStateRunning && !replaced.Swap(true) {
+					recordErr(execSQL(tk2, "replace into t values (3, 1)"))
+				}
+			}
+		})
+
+		tk.MustExec("alter table t add unique index idx(b)")
+		mu.Lock()
+		err := callbackErr
+		mu.Unlock()
+		require.NoError(t, err)
+		require.True(t, updated.Load())
+		require.True(t, replaced.Load())
+		tk.MustQuery("select * from t order by a").Check(testkit.Rows("1 2", "3 1"))
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
 		tk.MustExec("admin check table t")
 	})
 }

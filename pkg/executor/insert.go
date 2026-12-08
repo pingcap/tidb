@@ -184,8 +184,6 @@ func prefetchConflictedOldRows(ctx context.Context, txn kv.Transaction, rows []t
 						if curElem.KeyVer == tablecodec.TempIndexKeyTypeDelete || !originHandle.Equal(curElem.Handle) {
 							batchKeys = append(batchKeys, tablecodec.EncodeRecordKey(r.t.RecordPrefix(), originHandle))
 						}
-					} else if curElem.KeyVer == tablecodec.TempIndexKeyTypeDelete {
-						batchKeys = append(batchKeys, tablecodec.EncodeRecordKey(r.t.RecordPrefix(), curElem.Handle))
 					}
 					continue
 				}
