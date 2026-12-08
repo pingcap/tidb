@@ -323,6 +323,7 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 	}
 
 	// If flashbackSchemaVersion not same as nowSchemaVersion, we should check all schema diffs during [flashbackTs, now).
+	var affinityMutatedTableIDs map[int64]struct{}
 	for i := flashbackSchemaVersion + 1; i <= nowSchemaVersion; i++ {
 		diff, err := t.GetSchemaDiff(i)
 		if err != nil {
@@ -337,6 +338,12 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 		err = checkSystemSchemaDiff(flashbackSnapshotMeta, diff, flashbackTSString)
 		if err != nil {
 			return errors.Trace(err)
+		}
+		if (diff.Type == model.ActionAlterTableAffinity || diff.Type == model.ActionTruncateTablePartition) && diff.TableID > 0 {
+			if affinityMutatedTableIDs == nil {
+				affinityMutatedTableIDs = make(map[int64]struct{})
+			}
+			affinityMutatedTableIDs[diff.TableID] = struct{}{}
 		}
 	}
 
@@ -364,7 +371,7 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 		return err
 	}
 	if flashbackSchemaVersion != nowSchemaVersion {
-		if err = checkFlashbackAffinityGroups(ctx, se, store, flashbackSnapshotMeta, t, flashbackTS, flashbackTSString); err != nil {
+		if err = checkFlashbackAffinityGroups(ctx, se, store, flashbackSnapshotMeta, t, flashbackTS, flashbackTSString, affinityMutatedTableIDs); err != nil {
 			return err
 		}
 	}

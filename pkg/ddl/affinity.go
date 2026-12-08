@@ -810,6 +810,7 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 	flashbackMeta, currentMeta meta.Reader,
 	flashbackTS uint64,
 	before map[string]string,
+	affinityMutatedTableIDs map[int64]struct{},
 ) (
 	extraRetired map[string]string,
 	orphaned []string,
@@ -916,6 +917,7 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 		if len(ids) == 0 && len(droppedSchemaIDs) == 0 {
 			continue
 		}
+		recoveredInGCWindow := false
 		if !stayed && job != nil && isRecoverableDDLJobType(job.Type) {
 			if !loadedSafePoint {
 				gcSafePoint, err = gcutil.GetGCSafePoint(se)
@@ -925,6 +927,7 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 				loadedSafePoint = true
 			}
 			if gcutil.ValidateSnapshotWithGCSafePoint(GetRecoverSnapshotTS(job), gcSafePoint) == nil {
+				recoveredInGCWindow = true
 				recGroups, err := expectedRecoveredRecycleBinGroups(ctx, store, flashbackMeta, currentMeta, codec, job, ids)
 				if err != nil {
 					return nil, nil, nil, false, nil, err
@@ -938,7 +941,6 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 						extraRetired[gid] = owner
 					}
 				}
-				continue
 			}
 		}
 		for _, gid := range ids {
@@ -950,9 +952,25 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 				droppedSet[tid] = struct{}{}
 			}
 			for _, gid := range orphaned {
-				if matchDropSchemaAffinityGroupID(codec, gid, droppedSet, true) {
-					covered[gid] = struct{}{}
+				if _, ok := covered[gid]; ok {
+					continue
 				}
+				if !matchDropSchemaAffinityGroupID(codec, gid, droppedSet, true) {
+					continue
+				}
+				// A recovered DROP DATABASE still covers pre-flashbackTS leftover
+				// PD groups matched by its AllDroppedTableIDs, but must not cover
+				// groups created after flashbackTS via affinity-mutating DDLs.
+				if recoveredInGCWindow {
+					tblID, _, _, ok := ParseAffinityGroupID(codec, gid)
+					if !ok {
+						continue
+					}
+					if _, mutated := affinityMutatedTableIDs[tblID]; mutated {
+						continue
+					}
+				}
+				covered[gid] = struct{}{}
 			}
 		}
 	}
@@ -1001,6 +1019,7 @@ func checkFlashbackAffinityGroups(
 	flashbackMeta, currentMeta meta.Reader,
 	flashbackTS uint64,
 	flashbackTSString string,
+	affinityMutatedTableIDs map[int64]struct{},
 ) error {
 	codec := store.GetCodec()
 	before, err := expectedAffinityGroups(ctx, codec, flashbackMeta)
@@ -1027,7 +1046,7 @@ func checkFlashbackAffinityGroups(
 		}
 	}
 	extraRetired, orphaned, existing, loadedPDPrefix, pdPrefixErr, err := reconcileFlashbackDeleteRangeAffinityGroups(
-		ctx, se, store, flashbackMeta, currentMeta, flashbackTS, before,
+		ctx, se, store, flashbackMeta, currentMeta, flashbackTS, before, affinityMutatedTableIDs,
 	)
 	if err != nil {
 		return errors.Trace(err)

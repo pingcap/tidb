@@ -950,9 +950,33 @@ func TestFlashbackClusterWithAffinityChanges(t *testing.T) {
 		"recover table by job "+truncJobID,
 		"alter table t_trunc_rec affinity = ''",
 	), "Detected affinity changes of table test.t_trunc_rec")
-	// 3. Recovering a dropped database, enabling affinity on a previously plain
-	//    table, and dropping the database again must not treat the pre-flashback
-	//    DROP DATABASE as covering the newly created PD group.
+	// 3. Recovering a dropped database that already had a leftover PD group
+	//    (table-level or dropped partition) from a failed affinity-clear delete
+	//    and re-dropping it without changing affinity still restores the original
+	//    DROP DATABASE cleanup entry covering that leftover group.
+	tk.MustExec("create database db_rec_leftover")
+	tk.MustExec("create table db_rec_leftover.t_aff(a int) affinity = 'table'")
+	tk.MustExec("create table db_rec_leftover.t_leftover(a int) affinity = 'table'")
+	tk.MustExec("create table db_rec_leftover.tp_leftover(a int) affinity = 'partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
+	recTP, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr("db_rec_leftover"), ast.NewCIStr("tp_leftover"))
+	require.NoError(t, err)
+	recTPMeta := recTP.Meta()
+	recP1Group := ddl.GetPartitionAffinityGroupID(store.GetCodec(), recTPMeta.ID, recTPMeta.Partition.Definitions[1].ID)
+	cli.failDelete.Store(true)
+	tk.MustExec("alter table db_rec_leftover.t_leftover affinity = ''")
+	tk.MustExec("alter table db_rec_leftover.tp_leftover affinity = ''")
+	cli.failDelete.Store(false)
+	require.NoError(t, affinity.DeleteGroups(context.Background(), []string{recP1Group}))
+	tk.MustExec("alter table db_rec_leftover.tp_leftover drop partition p0")
+	tk.MustExec("drop database db_rec_leftover")
+	require.NoError(t, flashbackAfter(
+		"flashback database db_rec_leftover",
+		"drop database db_rec_leftover",
+	))
+	// 4. Recovering a dropped database, creating a new PD group after the
+	//    restore point (via ALTER TABLE ... AFFINITY or TRUNCATE PARTITION), and
+	//    dropping the database again must not treat the pre-flashback DROP
+	//    DATABASE as covering the newly created PD group.
 	tk.MustExec("create database db_rec_add")
 	tk.MustExec("create table db_rec_add.t_aff(a int) affinity = 'table'")
 	tk.MustExec("create table db_rec_add.t_plain(a int)")
@@ -961,6 +985,28 @@ func TestFlashbackClusterWithAffinityChanges(t *testing.T) {
 		"flashback database db_rec_add",
 		"alter table db_rec_add.t_plain affinity = 'table'",
 		"drop database db_rec_add",
+	), "still waiting for cleanup")
+
+	tk.MustExec("create database db_rec_add_leftover")
+	tk.MustExec("create table db_rec_add_leftover.t_aff(a int) affinity = 'table'")
+	tk.MustExec("create table db_rec_add_leftover.t_plain(a int)")
+	tk.MustExec("drop database db_rec_add_leftover")
+	require.ErrorContains(t, flashbackAfterFn(func() {
+		tk.MustExec("flashback database db_rec_add_leftover")
+		tk.MustExec("alter table db_rec_add_leftover.t_plain affinity = 'table'")
+		cli.failDelete.Store(true)
+		tk.MustExec("alter table db_rec_add_leftover.t_plain affinity = ''")
+		cli.failDelete.Store(false)
+		tk.MustExec("drop database db_rec_add_leftover")
+	}), "still waiting for cleanup")
+
+	tk.MustExec("create database db_rec_trunc_part")
+	tk.MustExec("create table db_rec_trunc_part.tp(a int) affinity = 'partition' partition by hash(a) partitions 2")
+	tk.MustExec("drop database db_rec_trunc_part")
+	require.ErrorContains(t, flashbackAfter(
+		"flashback database db_rec_trunc_part",
+		"alter table db_rec_trunc_part.tp truncate partition p0",
+		"drop database db_rec_trunc_part",
 	), "still waiting for cleanup")
 
 	// The group of a table at the flashback point is already gone from PD, as
