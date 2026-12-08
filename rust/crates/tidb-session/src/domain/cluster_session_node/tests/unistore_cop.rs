@@ -6877,9 +6877,12 @@ fn server_status_in_trans_follows_gos_activation() {
 }
 
 /// Go `SetFromSessionVars`: every statement's coprocessor requests take
-/// `tidb_distsql_scan_concurrency`, a write's read among them. Go tidb-server
-/// capture over four regions: an UPDATE's reader runs four tasks at once by
-/// default and two under a concurrency of 2, as the same read does.
+/// `tidb_distsql_scan_concurrency`, a write's read among them. Over four
+/// regions of an analyzed table, an UPDATE's reader runs four tasks at once
+/// by default and two under a concurrency of 2, as the same read does
+/// (`./gorun-master`). The table is analyzed so the plan's row count is not
+/// pseudo: on pseudo statistics Go's read runs its tasks one at a time, and
+/// the background statistics load would race the EXPLAIN.
 #[test]
 fn a_writes_read_takes_the_distsql_scan_concurrency_like_go() {
     let (stack, _users) = cop_backed_stack();
@@ -6889,6 +6892,8 @@ fn a_writes_read_takes_the_distsql_scan_concurrency_like_go() {
     let values = (1..=100).map(|x| format!("({x}, {x})")).collect::<Vec<_>>().join(", ");
     rows(&mut session, &format!("INSERT INTO t VALUES {values}"));
     rows(&mut session, "SPLIT TABLE t BY (25), (50), (75)");
+    session.commit_wait_group().wait();
+    rows(&mut session, "ANALYZE TABLE t");
     let concurrency = |session: &mut Session, sql: &str| {
         let explained = displayed(rows(session, &format!("EXPLAIN ANALYZE {sql}")));
         let info = explained
@@ -6906,7 +6911,7 @@ fn a_writes_read_takes_the_distsql_scan_concurrency_like_go() {
     };
     let read = "SELECT * FROM t WHERE b > 0";
     let write = "UPDATE t SET b = b WHERE b > 0";
-    assert_eq!((concurrency(&mut session, read), concurrency(&mut session, write)), ("1".to_owned(), "4".to_owned()));
+    assert_eq!((concurrency(&mut session, read), concurrency(&mut session, write)), ("4".to_owned(), "4".to_owned()));
     rows(&mut session, "SET tidb_distsql_scan_concurrency = 2");
     assert_eq!((concurrency(&mut session, read), concurrency(&mut session, write)), ("2".to_owned(), "2".to_owned()));
 }
