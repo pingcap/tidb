@@ -255,8 +255,6 @@ type Config struct {
 	PDAddr string
 	// DumpService is the Unix URL of an externally managed dump service.
 	DumpService string
-	// Additional SQL statements derived from validated dump-service settings.
-	dumpServicePreamble []string
 	// ClusterSSLCA/ClusterSSLCert/ClusterSSLKey override Security.* when connecting
 	// to PD endpoints for GC control.
 	ClusterSSLCA   string
@@ -346,13 +344,6 @@ func (conf *Config) redacted() *Config {
 		}
 	}
 	return &c
-}
-
-func (conf *Config) specialComments() []string {
-	if conf.dumpServicePreamble != nil {
-		return conf.dumpServicePreamble
-	}
-	return getSpecialComments(conf.ServerInfo.ServerType)
 }
 
 // String returns dumpling's config in json format with credentials redacted.

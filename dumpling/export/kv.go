@@ -34,7 +34,7 @@ import (
 
 func configureDumpServiceSession(d *Dumper) error {
 	conf := d.conf
-	conf.dumpServicePreamble = nil
+	d.kvPreamble = getSpecialComments(conf.ServerInfo.ServerType)
 	if len(conf.SessionParams) == 0 {
 		return nil
 	}
@@ -53,7 +53,7 @@ func configureDumpServiceSession(d *Dumper) error {
 		return errors.New("--dump-service schema files do not support NO_BACKSLASH_ESCAPES in sql_mode")
 	}
 	if !conf.NoSchemas || (!conf.NoData && conf.FileType == FileFormatSQLTextString) {
-		preamble := slices.Clone(getSpecialComments(conf.ServerInfo.ServerType))
+		preamble := slices.Clone(d.kvPreamble)
 		if params.TimeZone != "" {
 			if strings.EqualFold(params.TimeZone, "SYSTEM") || params.TimeZone == "Local" {
 				return errors.New("--dump-service SQL files require an explicit time_zone offset or zone name")
@@ -64,7 +64,7 @@ func configureDumpServiceSession(d *Dumper) error {
 		if params.SQLMode.HasANSIQuotesMode() {
 			preamble = append(preamble, "/*!40101 SET SQL_MODE='ANSI_QUOTES' */;")
 		}
-		conf.dumpServicePreamble = preamble
+		d.kvPreamble = preamble
 	}
 	d.kvSession = params
 	return nil
@@ -81,7 +81,7 @@ type kvTableMeta struct {
 	specCmts []string
 }
 
-func newKVTableMeta(database string, table *model.TableInfo, columns []*model.ColumnInfo) *kvTableMeta {
+func newKVTableMeta(database string, table *model.TableInfo, columns []*model.ColumnInfo, preamble []string) *kvTableMeta {
 	types := make([]string, 0, len(columns))
 	names := make([]string, 0, len(columns))
 	for _, column := range columns {
@@ -95,6 +95,7 @@ func newKVTableMeta(database string, table *model.TableInfo, columns []*model.Co
 		types:    types,
 		names:    names,
 		selected: strings.Join(columnNamesToSelectFields(names), ","),
+		specCmts: preamble,
 	}
 }
 
@@ -255,8 +256,7 @@ func (d *Dumper) prepareKVTableMeta(reader tidbmeta.Reader, databases []kvDataba
 				columns = selected
 				filteredTables[key] = true
 			}
-			meta := newKVTableMeta(key.db, table, columns)
-			meta.specCmts = d.conf.specialComments()
+			meta := newKVTableMeta(key.db, table, columns, d.kvPreamble)
 			if !d.conf.NoSchemas {
 				meta.create, err = kvsource.CreateTableSQL(reader, entry.database, table, d.kvSession)
 				if err != nil {
@@ -343,6 +343,7 @@ func (d *Dumper) prepareKVDump() (_ *dumpSource, prepareErr error) {
 	return &dumpSource{
 		newWriter: func(tctx *tcontext.Context, id int64) (*Writer, error) {
 			writer := NewWriter(tctx, id, d.conf, nil, d.extStore, d.metrics)
+			writer.schemaPreamble = d.kvPreamble
 			writer.rebuildConnFn = func(conn *sql.Conn, _ bool) (*sql.Conn, error) { return conn, nil }
 			return writer, nil
 		},

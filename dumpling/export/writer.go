@@ -37,6 +37,8 @@ type Writer struct {
 	fileFmt    FileFormat
 	metrics    *metrics
 
+	schemaPreamble []string
+
 	receivedTaskCount int
 
 	rebuildConnFn       func(*sql.Conn, bool) (*sql.Conn, error)
@@ -314,10 +316,14 @@ func (w *Writer) writeMetaToFile(tctx *tcontext.Context, target, metaSQL string,
 	if err != nil {
 		return errors.Trace(err)
 	}
+	preamble := w.schemaPreamble
+	if preamble == nil {
+		preamble = getSpecialComments(w.conf.ServerInfo.ServerType)
+	}
 	err = WriteMeta(tctx, &metaData{
 		target:   target,
 		metaSQL:  metaSQL,
-		specCmts: w.conf.specialComments(),
+		specCmts: preamble,
 	}, fileWriter)
 	tearDownErr := tearDown(tctx)
 	if err == nil {

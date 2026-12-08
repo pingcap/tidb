@@ -65,9 +65,11 @@ type Dumper struct {
 	conf      *Config
 	metrics   *metrics
 
-	extStore  storeapi.Storage
-	dbHandle  *sql.DB
-	kvSession kvsource.SessionParams
+	extStore storeapi.Storage
+	dbHandle *sql.DB
+
+	kvSession  kvsource.SessionParams
+	kvPreamble []string
 
 	tidbPDClientForGC             pd.Client
 	tidbUseKeyspaceGC             bool
