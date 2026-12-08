@@ -306,7 +306,7 @@ func TestSkipScanHints(t *testing.T) {
 	plan = explain("/*+ stream_agg() skip_scan(skip_hints, idx) no_skip_scan() */")
 	require.Contains(t, plan, "TableFullScan")
 	require.NotContains(t, plan, "skip scan:true")
-	require.NotContains(t, warnings(), "skip_scan")
+	require.Contains(t, warnings(), "skip_scan(test.skip_hints, idx) conflicts with no_skip_scan()")
 	plan = explain("/*+ stream_agg() skip_scan(skip_hints, idx) skip_scan(skip_hints, primary) */")
 	require.Contains(t, plan, "TableFullScan")
 	require.Contains(t, warnings(), "conflicting SKIP_SCAN")
@@ -315,6 +315,7 @@ func TestSkipScanHints(t *testing.T) {
 		baseline := explain("/*+ stream_agg() */")
 		for _, disable := range []string{"no_skip_scan(skip_hints)", "no_skip_scan(skip_hints, idx, wrong_idx)"} {
 			require.Equal(t, baseline, explain("/*+ stream_agg() skip_scan(skip_hints, idx) "+disable+" */"))
+			require.Contains(t, warnings(), "skip_scan(test.skip_hints, idx) conflicts with no_skip_scan(test.skip_hints")
 		}
 		disjoint := explain("/*+ stream_agg() skip_scan(skip_hints, idx) no_skip_scan(skip_hints, primary) */")
 		require.Contains(t, disjoint, "index:idx")

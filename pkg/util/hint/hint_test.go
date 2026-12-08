@@ -64,20 +64,26 @@ func TestParseSkipScanHints(t *testing.T) {
 	planHints.NoSkipScan[0].Matched = true
 	require.Empty(t, CollectUnmatchedHintWarnings(planHints))
 
-	for _, conflicting := range []string{
-		"NO_SKIP_SCAN()",
-		"NO_SKIP_SCAN(employee_salary)",
-		"NO_SKIP_SCAN(employee_salary, idx_dept_salary)",
-		"SKIP_SCAN(employee_salary, idx_use)",
+	for _, tc := range []struct {
+		hint, warning string
+	}{
+		{"NO_SKIP_SCAN()", "skip_scan(test.employee_salary, idx_dept_salary) conflicts with no_skip_scan()"},
+		{"NO_SKIP_SCAN(employee_salary)", "skip_scan(test.employee_salary, idx_dept_salary) conflicts with no_skip_scan(test.employee_salary)"},
+		{"NO_SKIP_SCAN(employee_salary, idx_dept_salary)", "skip_scan(test.employee_salary, idx_dept_salary) conflicts with no_skip_scan(test.employee_salary, idx_dept_salary)"},
+		{"SKIP_SCAN(employee_salary, idx_use)", "conflicting SKIP_SCAN hints for test.employee_salary"},
 	} {
-		hints, errs = parser.ParseHint("/*+ SKIP_SCAN(employee_salary, idx_dept_salary) "+conflicting+" USE_INDEX(employee_salary, idx_use) */", mysql.ModeNone, parser.Pos{Line: 1})
-		require.Empty(t, errs)
-		planHints, _, err = ParsePlanHints(hints, 0, "test", NewQBHintHandler(nil), false, false, false, false, &testHintWarningRecorder{})
-		require.NoError(t, err)
-		require.Empty(t, planHints.SkipScan)
-		require.Empty(t, planHints.NoSkipScan)
-		require.Equal(t, conflicting == "NO_SKIP_SCAN()", planHints.DisableSkipScan)
-		require.Len(t, planHints.IndexHintList, 1)
+		t.Run(tc.hint, func(t *testing.T) {
+			hints, errs := parser.ParseHint("/*+ SKIP_SCAN(employee_salary, idx_dept_salary) "+tc.hint+" USE_INDEX(employee_salary, idx_use) */", mysql.ModeNone, parser.Pos{Line: 1})
+			require.Empty(t, errs)
+			recorder := &testHintWarningRecorder{}
+			planHints, _, err := ParsePlanHints(hints, 0, "test", NewQBHintHandler(nil), false, false, false, false, recorder)
+			require.NoError(t, err)
+			require.Equal(t, []string{tc.warning}, recorder.warnings)
+			require.Empty(t, planHints.SkipScan)
+			require.Empty(t, planHints.NoSkipScan)
+			require.Equal(t, tc.hint == "NO_SKIP_SCAN()", planHints.DisableSkipScan)
+			require.Len(t, planHints.IndexHintList, 1)
+		})
 	}
 
 	for _, tc := range []struct {

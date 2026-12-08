@@ -4420,6 +4420,21 @@ func (b *PlanBuilder) popTableHints() {
 	b.tableHintInfo = b.tableHintInfo[:len(b.tableHintInfo)-1]
 }
 
+// bindSkipScanHints binds the current query block's Skip Scan hints to ds,
+// using ds.DBName and tblName (the table alias, if present, or the table name).
+// It updates the following state:
+//
+//   - NO_SKIP_SCAN(t) sets ds.NoSkipScan to disable Skip Scan for the table.
+//     NO_SKIP_SCAN(t, idx, ...) appends the excluded indexes to ds.NoSkipScanIndexes.
+//   - SKIP_SCAN(t, idx) stores the lowercase index name in ds.SkipScanHint.
+//     When table-level Skip Scan is allowed and the named TiKV access path is
+//     available, it sets that path's ForceSkipScan flag to prefer it if eligible.
+//     An unavailable index clears ds.SkipScanHint unless partition pruning may
+//     rebuild the access paths with that index.
+//   - Matching hints are marked as Matched. Invalid or unavailable directives
+//     add warnings to the statement context.
+//
+// Statement-wide NO_SKIP_SCAN() sets StmtCtx.DisableSkipScan in pushTableHints.
 func (b *PlanBuilder) bindSkipScanHints(ds *logicalop.DataSource, tblName ast.CIStr) {
 	hints := b.TableHints()
 	if hints == nil {

@@ -2691,6 +2691,12 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 	return
 }
 
+// skipScanSkylineChecking reports whether the DataSource and required property
+// allow skyline pruning to consider Skip Scan paths. Skip Scan must be enabled
+// for the DataSource, and the session must allow TiKV reads. It requires a scan
+// without predicates, sampling, or FOR UPDATE and excludes TiFlash requests,
+// a TiFlash preference, and partial-order properties. Individual access paths
+// are checked separately by matchesSkipScan.
 func skipScanSkylineChecking(ds *logicalop.DataSource, prop *property.PhysicalProperty) bool {
 	if ds.NoSkipScan || prop.IsFlashProp() || prop.PartialOrderInfo != nil || ds.IsForUpdateRead || ds.SampleInfo != nil ||
 		ds.PreferStoreType&h.PreferTiFlash != 0 || len(ds.AllConds)+len(ds.PushedDownConds) != 0 {
@@ -2740,10 +2746,24 @@ func estimateSkipScanNDV(ds *logicalop.DataSource, sortItems []property.SortItem
 	return ndv
 }
 
-// matchesSkipScan checks whether the path can satisfy the required Skip Scan.
-// The second result also accepts a permutation of the grouping columns when
-// the index still satisfies the target column and all other requirements.
-// A Skip Scan request can only match without range grouping.
+// matchesSkipScan checks whether a path can satisfy a property with SkipScanInfo.
+// A match requires all of the following:
+//
+//   - The path is an ordered TiKV full scan without access conditions or filters.
+//     It uses a clustered common handle or a covering index scan, and is
+//     neither an Index Merge path nor excluded by a NO_SKIP_SCAN hint.
+//   - The index is a local B-tree without multi-valued keys, a partial-index
+//     predicate, or prefix-indexed columns.
+//   - SortItems is nonempty and uses one scan direction. Its non-virtual grouping
+//     columns match the full-length columns of the declared leftmost key prefix
+//     one-to-one. The prefix must provide the order directly, without range grouping.
+//   - If TargetCol is present, it is non-virtual and is the full-length declared
+//     key column immediately after the grouping prefix. If there is no target and
+//     the grouping prefix covers the entire unique key, at least one key column
+//     must be nullable.
+//
+// matched requires the prefix to follow the SortItems order. matchesIgnoringOrder
+// is true for both exact matches and matches that only permute the grouping columns.
 func matchesSkipScan(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) (matched, matchesIgnoringOrder bool) {
 	idx := path.Index
 	if path.StoreType != kv.TiKV || path.ForceNoKeepOrder ||

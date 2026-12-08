@@ -27,6 +27,8 @@ Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
   └─IndexReader	3.00	root		index:StreamAgg
     └─StreamAgg	3.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(planner__core__skip_scan_hints.skip_scan_hints.n)->Column#11
       └─IndexFullScan	3.00	cop[tikv]	table:s, index:idx_gn(g, n)	keep order:true, skip scan:true, prefix column count:1
+show warnings;
+Level	Code	Message
 explain format='brief' select /*+ stream_agg() skip_scan(s, idx_ng) */ g, min(n) from skip_scan_hints s group by g;
 id	estRows	task	access object	operator info
 Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
@@ -34,6 +36,10 @@ Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
   └─TableReader	3.00	root		data:StreamAgg
     └─StreamAgg	3.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(planner__core__skip_scan_hints.skip_scan_hints.n)->Column#9
       └─TableFullScan	3.00	cop[tikv]	table:s	keep order:true, skip scan:true, prefix column count:1
+show warnings;
+Level	Code	Message
+Warning	1815	skip_scan is inapplicable because the index cannot match the skip scan query pattern
+Warning	1815	skip_scan is inapplicable because the index cannot match the skip scan query pattern
 explain format='brief' select /*+ stream_agg() no_skip_scan() */ g, min(n) from skip_scan_hints group by g;
 id	estRows	task	access object	operator info
 Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
@@ -71,6 +77,9 @@ Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
   └─TableReader	3.00	root		data:StreamAgg
     └─StreamAgg	3.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(planner__core__skip_scan_hints.skip_scan_hints.n)->Column#5
       └─TableFullScan	120.00	cop[tikv]	table:s	keep order:true
+show warnings;
+Level	Code	Message
+Warning	1815	skip_scan(planner__core__skip_scan_hints.s, idx_gn) conflicts with no_skip_scan()
 explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) no_skip_scan(s) */ g, min(n) from skip_scan_hints s group by g;
 id	estRows	task	access object	operator info
 Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
@@ -78,6 +87,9 @@ Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
   └─TableReader	3.00	root		data:StreamAgg
     └─StreamAgg	3.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(planner__core__skip_scan_hints.skip_scan_hints.n)->Column#9
       └─TableFullScan	3.00	cop[tikv]	table:s	keep order:true, skip scan:true, prefix column count:1
+show warnings;
+Level	Code	Message
+Warning	1815	skip_scan(planner__core__skip_scan_hints.s, idx_gn) conflicts with no_skip_scan(planner__core__skip_scan_hints.s)
 explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) no_skip_scan(s, idx_gn) */ g, min(n) from skip_scan_hints s group by g;
 id	estRows	task	access object	operator info
 Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
@@ -85,6 +97,9 @@ Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
   └─TableReader	3.00	root		data:StreamAgg
     └─StreamAgg	3.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(planner__core__skip_scan_hints.skip_scan_hints.n)->Column#9
       └─TableFullScan	3.00	cop[tikv]	table:s	keep order:true, skip scan:true, prefix column count:1
+show warnings;
+Level	Code	Message
+Warning	1815	skip_scan(planner__core__skip_scan_hints.s, idx_gn) conflicts with no_skip_scan(planner__core__skip_scan_hints.s, idx_gn)
 explain format='brief' select /*+ skip_scan(s, idx_gn) no_skip_scan(s, primary) */ g, min(n) from skip_scan_hints s group by g;
 id	estRows	task	access object	operator info
 Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
@@ -92,6 +107,8 @@ Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
   └─IndexReader	3.00	root		index:StreamAgg
     └─StreamAgg	3.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(planner__core__skip_scan_hints.skip_scan_hints.n)->Column#11
       └─IndexFullScan	3.00	cop[tikv]	table:s, index:idx_gn(g, n)	keep order:true, skip scan:true, prefix column count:1
+show warnings;
+Level	Code	Message
 explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) skip_scan(s, primary) */ g, min(n) from skip_scan_hints s group by g;
 id	estRows	task	access object	operator info
 Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
@@ -99,6 +116,9 @@ Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
   └─TableReader	3.00	root		data:StreamAgg
     └─StreamAgg	3.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(planner__core__skip_scan_hints.skip_scan_hints.n)->Column#9
       └─TableFullScan	3.00	cop[tikv]	table:s	keep order:true, skip scan:true, prefix column count:1
+show warnings;
+Level	Code	Message
+Warning	1815	conflicting SKIP_SCAN hints for planner__core__skip_scan_hints.s
 explain format='brief' select /*+ skip_scan(s, idx_gn) use_index(s, idx_gn, idx_ng) */ g, min(n) from skip_scan_hints s group by g;
 id	estRows	task	access object	operator info
 Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
@@ -106,6 +126,8 @@ Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
   └─IndexReader	3.00	root		index:StreamAgg
     └─StreamAgg	3.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(planner__core__skip_scan_hints.skip_scan_hints.n)->Column#9
       └─IndexFullScan	3.00	cop[tikv]	table:s, index:idx_gn(g, n)	keep order:true, skip scan:true, prefix column count:1
+show warnings;
+Level	Code	Message
 explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) use_index(s, idx_ng) */ g, min(n) from skip_scan_hints s group by g;
 id	estRows	task	access object	operator info
 Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
@@ -113,6 +135,9 @@ Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
   └─TableReader	3.00	root		data:StreamAgg
     └─StreamAgg	3.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(planner__core__skip_scan_hints.skip_scan_hints.n)->Column#9
       └─TableFullScan	3.00	cop[tikv]	table:s	keep order:true, skip scan:true, prefix column count:1
+show warnings;
+Level	Code	Message
+Warning	1815	skip_scan(planner__core__skip_scan_hints.s, idx_gn) conflicts with use_index(planner__core__skip_scan_hints.s, idx_ng). The conflicting hints are ignored.
 explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) force_index(s, idx_ng) */ g, min(n) from skip_scan_hints s group by g;
 id	estRows	task	access object	operator info
 Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
@@ -120,6 +145,9 @@ Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
   └─TableReader	3.00	root		data:StreamAgg
     └─StreamAgg	3.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(planner__core__skip_scan_hints.skip_scan_hints.n)->Column#9
       └─TableFullScan	3.00	cop[tikv]	table:s	keep order:true, skip scan:true, prefix column count:1
+show warnings;
+Level	Code	Message
+Warning	1815	skip_scan(planner__core__skip_scan_hints.s, idx_gn) conflicts with force_index(planner__core__skip_scan_hints.s, idx_ng). The conflicting hints are ignored.
 explain format='brief' select /*+ stream_agg() skip_scan(s, idx_gn) ignore_index(s, idx_gn) */ g, min(n) from skip_scan_hints s group by g;
 id	estRows	task	access object	operator info
 Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
@@ -127,6 +155,9 @@ Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
   └─TableReader	3.00	root		data:StreamAgg
     └─StreamAgg	3.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(planner__core__skip_scan_hints.skip_scan_hints.n)->Column#9
       └─TableFullScan	3.00	cop[tikv]	table:s	keep order:true, skip scan:true, prefix column count:1
+show warnings;
+Level	Code	Message
+Warning	1815	skip_scan(planner__core__skip_scan_hints.s, idx_gn) conflicts with ignore_index(planner__core__skip_scan_hints.s, idx_gn). The conflicting hints are ignored.
 explain format='brief' select /*+ no_skip_scan() */ * from
 (select /*+ stream_agg() skip_scan(s, idx_gn) */ g, min(n) from skip_scan_hints s group by g) q;
 id	estRows	task	access object	operator info
@@ -135,6 +166,8 @@ Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
   └─TableReader	3.00	root		data:StreamAgg
     └─StreamAgg	3.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(planner__core__skip_scan_hints.skip_scan_hints.n)->Column#5
       └─TableFullScan	120.00	cop[tikv]	table:s	keep order:true
+show warnings;
+Level	Code	Message
 drop table if exists skip_scan_order;
 create table skip_scan_order (
 a int,
@@ -201,6 +234,155 @@ Sort	5.00	root		planner__core__skip_scan_hints.skip_scan_order.b, planner__core_
     └─IndexReader	5.00	root		index:StreamAgg
       └─StreamAgg	5.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:max(planner__core__skip_scan_hints.skip_scan_order.c)->Column#11
         └─IndexFullScan	5.00	cop[tikv]	table:s, index:idx_ba(b, a, c)	keep order:true, desc, skip scan:true, prefix column count:2
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, max(a), min(c) from skip_scan_order s group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, Column#7, Column#8
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:max(planner__core__skip_scan_hints.skip_scan_order.a)->Column#7, funcs:min(planner__core__skip_scan_hints.skip_scan_order.c)->Column#8, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.a)->planner__core__skip_scan_hints.skip_scan_order.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.b)->planner__core__skip_scan_hints.skip_scan_order.b
+  └─IndexReader	5.00	root		index:IndexFullScan
+    └─IndexFullScan	5.00	cop[tikv]	table:s, index:idx_ba(b, a, c)	keep order:true, skip scan:true, prefix column count:2
+explain format='brief' select /*+ stream_agg() use_index(s, idx_gap) */ a, b, min(d) from skip_scan_order s group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, Column#7
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(Column#14)->Column#7, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.a)->planner__core__skip_scan_hints.skip_scan_order.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.b)->planner__core__skip_scan_hints.skip_scan_order.b
+  └─IndexReader	5.00	root		index:StreamAgg
+    └─StreamAgg	5.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(planner__core__skip_scan_hints.skip_scan_order.d)->Column#14
+      └─IndexFullScan	5.00	cop[tikv]	table:s, index:idx_gap(b, a, d, c)	keep order:true, skip scan:true, prefix column count:2
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, count(*) from skip_scan_order s group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, Column#7
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:count(Column#9)->Column#7, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.a)->planner__core__skip_scan_hints.skip_scan_order.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.b)->planner__core__skip_scan_hints.skip_scan_order.b
+  └─IndexReader	5.00	root		index:StreamAgg
+    └─StreamAgg	5.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:count(1)->Column#9
+      └─IndexFullScan	120.00	cop[tikv]	table:s, index:idx_ba(b, a, c)	keep order:true
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, min(distinct c) from skip_scan_order s group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, Column#7
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(distinct planner__core__skip_scan_hints.skip_scan_order.c)->Column#7, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.a)->planner__core__skip_scan_hints.skip_scan_order.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.b)->planner__core__skip_scan_hints.skip_scan_order.b
+  └─IndexReader	120.00	root		index:IndexFullScan
+    └─IndexFullScan	120.00	cop[tikv]	table:s, index:idx_ba(b, a, c)	keep order:true
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, min(c + 1) from skip_scan_order s group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, Column#7
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(Column#8)->Column#7, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.a)->planner__core__skip_scan_hints.skip_scan_order.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.b)->planner__core__skip_scan_hints.skip_scan_order.b
+  └─IndexReader	5.00	root		index:StreamAgg
+    └─StreamAgg	5.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(plus(planner__core__skip_scan_hints.skip_scan_order.c, 1))->Column#8
+      └─IndexFullScan	120.00	cop[tikv]	table:s, index:idx_ba(b, a, c)	keep order:true
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, min(c), max(c) from skip_scan_order s group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, Column#7, Column#8
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(Column#9)->Column#7, funcs:max(Column#10)->Column#8, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.a)->planner__core__skip_scan_hints.skip_scan_order.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.b)->planner__core__skip_scan_hints.skip_scan_order.b
+  └─IndexReader	5.00	root		index:StreamAgg
+    └─StreamAgg	5.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(planner__core__skip_scan_hints.skip_scan_order.c)->Column#9, funcs:max(planner__core__skip_scan_hints.skip_scan_order.c)->Column#10
+      └─IndexFullScan	120.00	cop[tikv]	table:s, index:idx_ba(b, a, c)	keep order:true
+explain format='brief' select /*+ stream_agg() use_index(s, idx_gap) */ a, b, min(d), min(c) from skip_scan_order s group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, Column#7, Column#8
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(Column#9)->Column#7, funcs:min(Column#10)->Column#8, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.a)->planner__core__skip_scan_hints.skip_scan_order.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.b)->planner__core__skip_scan_hints.skip_scan_order.b
+  └─IndexReader	5.00	root		index:StreamAgg
+    └─StreamAgg	5.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(planner__core__skip_scan_hints.skip_scan_order.d)->Column#9, funcs:min(planner__core__skip_scan_hints.skip_scan_order.c)->Column#10
+      └─IndexFullScan	120.00	cop[tikv]	table:s, index:idx_gap(b, a, d, c)	keep order:true
+explain format='brief' select /*+ stream_agg() use_index(s, idx_gap) skip_scan(s, idx_gap) */ a, b, min(c) from skip_scan_order s group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, Column#7
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(Column#9)->Column#7, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.a)->planner__core__skip_scan_hints.skip_scan_order.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.b)->planner__core__skip_scan_hints.skip_scan_order.b
+  └─IndexReader	5.00	root		index:StreamAgg
+    └─StreamAgg	5.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(planner__core__skip_scan_hints.skip_scan_order.c)->Column#9
+      └─IndexFullScan	120.00	cop[tikv]	table:s, index:idx_gap(b, a, d, c)	keep order:true
+show warnings;
+Level	Code	Message
+Warning	1815	skip_scan is inapplicable because the index cannot match the skip scan query pattern
+Warning	1815	skip_scan is inapplicable because the index cannot match the skip scan query pattern
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, min(c) from skip_scan_order s where c % 2 = 0 group by a, b;
+id	estRows	task	access object	operator info
+Projection	4.00	root		planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, Column#7
+└─StreamAgg	4.00	root		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(Column#8)->Column#7, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.a)->planner__core__skip_scan_hints.skip_scan_order.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.b)->planner__core__skip_scan_hints.skip_scan_order.b
+  └─IndexReader	4.00	root		index:StreamAgg
+    └─StreamAgg	4.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(planner__core__skip_scan_hints.skip_scan_order.c)->Column#8
+      └─Selection	96.00	cop[tikv]		eq(mod(planner__core__skip_scan_hints.skip_scan_order.c, 2), 0)
+        └─IndexFullScan	120.00	cop[tikv]	table:s, index:idx_ba(b, a, c)	keep order:true
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, min(c) from skip_scan_order s group by a, b order by a, b;
+id	estRows	task	access object	operator info
+Sort	5.00	root		planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b
+└─Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, Column#7
+  └─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(Column#11)->Column#7, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.a)->planner__core__skip_scan_hints.skip_scan_order.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.b)->planner__core__skip_scan_hints.skip_scan_order.b
+    └─IndexReader	5.00	root		index:StreamAgg
+      └─StreamAgg	5.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(planner__core__skip_scan_hints.skip_scan_order.c)->Column#11
+        └─IndexFullScan	5.00	cop[tikv]	table:s, index:idx_ba(b, a, c)	keep order:true, skip scan:true, prefix column count:2
+insert into mysql.opt_rule_blacklist values ('aggregation_push_down');
+admin reload opt_rule_blacklist;
+explain format='brief' select /*+ stream_agg() */ a, b, min(x) from
+(select /*+ use_index(s, idx_ba) */ a, b, c + 1 as x from skip_scan_order s) q group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, Column#8
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(Column#7)->Column#8, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.a)->planner__core__skip_scan_hints.skip_scan_order.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.b)->planner__core__skip_scan_hints.skip_scan_order.b
+  └─Projection	120.00	root		planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, plus(planner__core__skip_scan_hints.skip_scan_order.c, 1)->Column#7
+    └─IndexReader	120.00	root		index:IndexFullScan
+      └─IndexFullScan	120.00	cop[tikv]	table:s, index:idx_ba(b, a, c)	keep order:true
+delete from mysql.opt_rule_blacklist where name = 'aggregation_push_down';
+admin reload opt_rule_blacklist;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ba) */ a, b, min(c) + 1 from skip_scan_order s group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, plus(Column#7, 1)->Column#8
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(Column#13)->Column#7, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.a)->planner__core__skip_scan_hints.skip_scan_order.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_order.b)->planner__core__skip_scan_hints.skip_scan_order.b
+  └─IndexReader	5.00	root		index:StreamAgg
+    └─StreamAgg	5.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_order.a, planner__core__skip_scan_hints.skip_scan_order.b, funcs:min(planner__core__skip_scan_hints.skip_scan_order.c)->Column#13
+      └─IndexFullScan	5.00	cop[tikv]	table:s, index:idx_ba(b, a, c)	keep order:true, skip scan:true, prefix column count:2
+drop table if exists skip_scan_target_types;
+create table skip_scan_target_types (
+a int,
+b int,
+c int,
+e enum('z', 'a'),
+sv set('z', 'a'),
+ts timestamp,
+v int generated always as (c + 1) virtual,
+p varchar(16),
+key idx_enum (a, b, e),
+key idx_set (a, b, sv),
+key idx_ts (a, b, ts),
+key idx_virtual (a, b, v),
+key idx_prefix (a, b, p(3))
+);
+insert into skip_scan_target_types (a, b, c, e, sv, ts, p)
+select a, b, c, elt(1 + c % 2, 'z', 'a'), elt(1 + c % 2, 'z', 'a'),
+timestampadd(second, c, '2024-01-01 00:00:00'), concat('abc', c)
+from skip_scan_order;
+analyze table skip_scan_target_types;
+explain format='brief' select /*+ stream_agg() use_index(s, idx_enum) */ a, b, min(e) from skip_scan_target_types s group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_target_types.a, planner__core__skip_scan_hints.skip_scan_target_types.b, Column#11
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_target_types.a, planner__core__skip_scan_hints.skip_scan_target_types.b, funcs:min(Column#12)->Column#11, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_target_types.a)->planner__core__skip_scan_hints.skip_scan_target_types.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_target_types.b)->planner__core__skip_scan_hints.skip_scan_target_types.b
+  └─IndexReader	5.00	root		index:StreamAgg
+    └─StreamAgg	5.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_target_types.a, planner__core__skip_scan_hints.skip_scan_target_types.b, funcs:min(planner__core__skip_scan_hints.skip_scan_target_types.e)->Column#12
+      └─IndexFullScan	120.00	cop[tikv]	table:s, index:idx_enum(a, b, e)	keep order:true
+explain format='brief' select /*+ stream_agg() use_index(s, idx_set) */ a, b, min(sv) from skip_scan_target_types s group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_target_types.a, planner__core__skip_scan_hints.skip_scan_target_types.b, Column#11
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_target_types.a, planner__core__skip_scan_hints.skip_scan_target_types.b, funcs:min(planner__core__skip_scan_hints.skip_scan_target_types.sv)->Column#11, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_target_types.a)->planner__core__skip_scan_hints.skip_scan_target_types.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_target_types.b)->planner__core__skip_scan_hints.skip_scan_target_types.b
+  └─IndexReader	120.00	root		index:IndexFullScan
+    └─IndexFullScan	120.00	cop[tikv]	table:s, index:idx_set(a, b, sv)	keep order:true
+explain format='brief' select /*+ stream_agg() use_index(s, idx_ts) */ a, b, min(ts) from skip_scan_target_types s group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_target_types.a, planner__core__skip_scan_hints.skip_scan_target_types.b, Column#11
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_target_types.a, planner__core__skip_scan_hints.skip_scan_target_types.b, funcs:min(Column#12)->Column#11, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_target_types.a)->planner__core__skip_scan_hints.skip_scan_target_types.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_target_types.b)->planner__core__skip_scan_hints.skip_scan_target_types.b
+  └─IndexReader	5.00	root		index:StreamAgg
+    └─StreamAgg	5.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_target_types.a, planner__core__skip_scan_hints.skip_scan_target_types.b, funcs:min(planner__core__skip_scan_hints.skip_scan_target_types.ts)->Column#12
+      └─IndexFullScan	120.00	cop[tikv]	table:s, index:idx_ts(a, b, ts)	keep order:true
+explain format='brief' select /*+ stream_agg() use_index(s, idx_virtual) */ a, b, min(v) from skip_scan_target_types s group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_target_types.a, planner__core__skip_scan_hints.skip_scan_target_types.b, Column#11
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_target_types.a, planner__core__skip_scan_hints.skip_scan_target_types.b, funcs:min(planner__core__skip_scan_hints.skip_scan_target_types.v)->Column#11, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_target_types.a)->planner__core__skip_scan_hints.skip_scan_target_types.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_target_types.b)->planner__core__skip_scan_hints.skip_scan_target_types.b
+  └─IndexReader	120.00	root		index:IndexFullScan
+    └─IndexFullScan	120.00	cop[tikv]	table:s, index:idx_virtual(a, b, v)	keep order:true
+explain format='brief' select /*+ stream_agg() use_index(s, idx_prefix) */ a, b, min(p) from skip_scan_target_types s group by a, b;
+id	estRows	task	access object	operator info
+Projection	5.00	root		planner__core__skip_scan_hints.skip_scan_target_types.a, planner__core__skip_scan_hints.skip_scan_target_types.b, Column#11
+└─StreamAgg	5.00	root		group by:planner__core__skip_scan_hints.skip_scan_target_types.a, planner__core__skip_scan_hints.skip_scan_target_types.b, funcs:min(planner__core__skip_scan_hints.skip_scan_target_types.p)->Column#11, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_target_types.a)->planner__core__skip_scan_hints.skip_scan_target_types.a, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_target_types.b)->planner__core__skip_scan_hints.skip_scan_target_types.b
+  └─Projection	120.00	root		planner__core__skip_scan_hints.skip_scan_target_types.a, planner__core__skip_scan_hints.skip_scan_target_types.b, planner__core__skip_scan_hints.skip_scan_target_types.p
+    └─IndexLookUp	120.00	root		
+      ├─IndexFullScan(Build)	120.00	cop[tikv]	table:s, index:idx_prefix(a, b, p)	keep order:true
+      └─TableRowIDScan(Probe)	120.00	cop[tikv]	table:s	keep order:false
+drop table skip_scan_target_types;
 drop table skip_scan_order;
 set @@session.tidb_opt_index_scan_cost_factor = 1000;
 set @@session.tidb_opt_enable_skip_scan = OFF;
@@ -218,6 +400,8 @@ Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
   └─TableReader	3.00	root		data:StreamAgg
     └─StreamAgg	3.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(planner__core__skip_scan_hints.skip_scan_hints.n)->Column#5
       └─TableFullScan	120.00	cop[tikv]	table:s	keep order:true
+show warnings;
+Level	Code	Message
 set @@session.tidb_opt_index_scan_cost_factor = DEFAULT;
 set @@session.tidb_opt_enable_skip_scan = DEFAULT;
 set @@session.sql_mode = DEFAULT;

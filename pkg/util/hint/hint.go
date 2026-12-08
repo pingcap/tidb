@@ -1161,6 +1161,12 @@ func skipScanHintsMatchTable(a, b HintedIndex) bool {
 	return a.TblName.L == b.TblName.L && (a.DBName.L == b.DBName.L || a.DBName.L == "*" || b.DBName.L == "*")
 }
 
+// skipScanHintsConflict resolves conflicting Skip Scan and index selection hints.
+// A conflict among Skip Scan directives discards both hint lists for the query
+// block, including entries unrelated to the conflict. Conflicting directives
+// are a user input error, so we avoid resolving them one table or index at a time.
+// A statement-wide NO_SKIP_SCAN() continues to disable Skip Scan.
+// Conflicts with index selection hints discard only the participating hints.
 func skipScanHintsConflict(hints *PlanHints, warnHandler hintWarnHandler) {
 	if hasConflictingSkipScanDirectives(hints.SkipScan, hints.NoSkipScan, hints.DisableSkipScan, warnHandler) {
 		hints.SkipScan, hints.NoSkipScan = nil, nil
@@ -1233,6 +1239,7 @@ func skipScanHintsConflict(hints *PlanHints, warnHandler hintWarnHandler) {
 
 func hasConflictingSkipScanDirectives(positiveHints, negativeHints []HintedIndex, disableSkipScan bool, warnHandler hintWarnHandler) bool {
 	if disableSkipScan && len(positiveHints) > 0 {
+		warnHandler.SetHintWarning(fmt.Sprintf("skip_scan(%s) conflicts with no_skip_scan()", positiveHints[0].IndexString()))
 		return true
 	}
 	for i, positive := range positiveHints {
@@ -1245,10 +1252,12 @@ func hasConflictingSkipScanDirectives(positiveHints, negativeHints []HintedIndex
 				continue
 			}
 			if len(negative.IndexHint.IndexNames) == 0 {
+				warnHandler.SetHintWarning(fmt.Sprintf("skip_scan(%s) conflicts with no_skip_scan(%s)", positive.IndexString(), negative.IndexString()))
 				return true
 			}
 			for _, name := range negative.IndexHint.IndexNames {
 				if name.L == indexName {
+					warnHandler.SetHintWarning(fmt.Sprintf("skip_scan(%s) conflicts with no_skip_scan(%s)", positive.IndexString(), negative.IndexString()))
 					return true
 				}
 			}
