@@ -400,6 +400,7 @@ pub fn scalar_expr_supported_by_flash(policy: &PushDownPolicy<'_>) -> bool {
         "or" | "and"
             | "not"
             | "bitneg"
+            | "unaryminus"
             | "bitxor"
             | "bitand"
             | "bitor"

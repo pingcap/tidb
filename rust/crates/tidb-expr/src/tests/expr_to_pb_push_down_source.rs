@@ -326,6 +326,9 @@ fn expr_push_down_to_flash() {
     let function = func("bitneg", FieldType::new(FieldTypeCode::LongLong), vec![col(&int_column)]);
     exprs.push(function.clone());
 
+    let function = func("unaryminus", FieldType::new(FieldTypeCode::LongLong), vec![col(&int_column)]);
+    exprs.push(function.clone());
+
     let function = func("bitxor", FieldType::new(FieldTypeCode::LongLong), vec![col(&int_column), col(&int_column)]);
     exprs.push(function.clone());
 
