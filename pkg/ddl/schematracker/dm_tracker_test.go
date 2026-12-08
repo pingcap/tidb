@@ -228,6 +228,22 @@ func TestCreateTableWithIndex(t *testing.T) {
 	checkShowCreateTable(t, tblInfo, expected)
 }
 
+func TestCreateTableWithFullTextIndex(t *testing.T) {
+	tracker := schematracker.NewSchemaTracker(2)
+	tracker.CreateTestDB(nil)
+	execCreate(t, tracker, `create table test.t (
+		a varchar(20), b text,
+		fulltext key (a with (standard), b with (standard)),
+		key (a)
+	)`)
+
+	tblInfo := mustTableByName(t, tracker, "test", "t")
+	require.Len(t, tblInfo.Indices, 1)
+	require.Equal(t, "a_2", tblInfo.Indices[0].Name.L)
+	require.Len(t, tblInfo.Indices[0].Columns, 1)
+	require.Equal(t, "a", tblInfo.Indices[0].Columns[0].Name.L)
+}
+
 func TestIssue5092(t *testing.T) {
 	// copy TestIssue5092 in db_integration_test.go
 	sql := "create table test.t (a int)"
