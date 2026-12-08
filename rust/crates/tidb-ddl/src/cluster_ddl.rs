@@ -4266,13 +4266,6 @@ fn plan_persisted_create_schema_job_step(
         .read()
         .clone();
     let mut db_info = submitted;
-    // Go `onCreateSchema` (bf712cf67f6): a read-only database needs every
-    // node to enforce the flag.
-    if db_info.read_only {
-        if let Err(error) = alter_schema::check_schema_read_only_compatibility() {
-            return Err(cancel_ddl_job(active, error));
-        }
-    }
     // Go `onCreateSchema`: the owner re-stamps the ID from the job.
     db_info.id = active.job.schema_id;
 
@@ -4291,6 +4284,13 @@ fn plan_persisted_create_schema_job_step(
                     )),
             ),
         ));
+    }
+    // Go `onCreateSchema` (bf712cf67f6, 8419665a010): a read-only database
+    // needs every node to enforce the flag, checked after the name.
+    if db_info.read_only {
+        if let Err(error) = alter_schema::check_schema_read_only_compatibility() {
+            return Err(cancel_ddl_job(active, error));
+        }
     }
 
     let meta = txn.meta();

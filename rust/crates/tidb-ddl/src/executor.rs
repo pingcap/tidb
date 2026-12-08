@@ -709,13 +709,6 @@ pub fn create_schema_with_info<E: ExecutorStore>(
     on_exist: crate::OnExist,
     context: &dyn DdlSessionContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
-    // Go (bf712cf67f6): a read-only database (BR restore carries the flag)
-    // needs every node to enforce it.
-    if info.read_only {
-        crate::cluster_ddl::alter_schema::check_schema_read_only_compatibility()
-            .map_err(crate::real_tikv_ddl::ClusterDdlError::from)
-            .map_err(cluster_ddl_error)?;
-    }
     let result = executor.with_meta(context, |snapshot, start_ts, upgrading| {
         crate::cluster_ddl::create_schema::create_schema_with_info(
             snapshot, info, on_exist, context, start_ts, upgrading,

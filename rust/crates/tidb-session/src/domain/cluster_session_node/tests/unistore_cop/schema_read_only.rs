@@ -108,3 +108,36 @@ fn test_read_write_ddl_not_block_by_txn() {
     );
     rows(&mut tk1, "commit");
 }
+
+/// Go `TestSchemaReadOnlyReviewFixes/MixedVersion` (8419665a010): creating
+/// an existing database answers "exists" before a read-only database's
+/// mixed-version check, so `OnExistIgnore` succeeds and `OnExistError`
+/// reports the existing database; ALTER still refuses until every node
+/// advertises read-only support.
+#[test]
+fn test_create_existing_read_only_schema_with_mixed_versions() {
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(143)).expect("session opens");
+    rows(&mut tk, "create database ro");
+    let mixed = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+        r#"return(`{"new":{"schema_read_only":true},"old":{}}`)"#,
+    );
+    let ddl = &stack.factory.ddl;
+    let info = tidb_model::DBInfo {
+        name: tidb_ast::CiString::new("ro"),
+        read_only: true,
+        ..Default::default()
+    };
+    ddl.create_schema_with_info(info.clone(), tidb_ddl::OnExist::Ignore, &tk.ddl_statement_context())
+        .expect("an existing database is ignored before the read-only check");
+    let error = ddl
+        .create_schema_with_info(info, tidb_ddl::OnExist::Error, &tk.ddl_statement_context())
+        .expect_err("the database exists");
+    assert_eq!(error.code, tidb_errno::errcode::ErrDBCreateExists, "{error:?}");
+    let (_, message) = query_error(&mut tk, "alter database ro read only = 1");
+    assert!(message.contains("do not support database read-only"), "{message}");
+    drop(mixed);
+    rows(&mut tk, "alter database ro read only = 1");
+}

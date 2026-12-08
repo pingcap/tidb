@@ -64,6 +64,12 @@ pub fn create_schema_with_info<S: MetaSnapshot>(
             crate::OnExist::Error | crate::OnExist::Replace => Err(DdlPlanError::from(error)),
         };
     }
+    // Go (bf712cf67f6, 8419665a010): a read-only database (BR restore
+    // carries the flag) needs every node to enforce it, checked after an
+    // existing schema has answered.
+    if info.read_only {
+        crate::cluster_ddl::alter_schema::check_schema_read_only_compatibility()?;
+    }
     // Go `checkTooLongSchema`.
     tidb_ddl_build::check_too_long_identifier(info.name.lowercase())
         .map_err(DdlPlanError::from_mysql_error)?;
