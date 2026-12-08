@@ -298,6 +298,27 @@ func TestAggFieldType(t *testing.T) {
 			require.Equal(t, mysql.TypeVarchar, aggTp.GetType())
 		}
 	}
+
+	// BIGINT merged with MEDIUMINT is BIGINT in either order, as in the LONGLONG
+	// row of field_types_merge_rules in MySQL's sql/field.cc. The loop above
+	// never merges these two types, so it cannot catch a wrong cell in the
+	// LONGLONG row.
+	for _, c := range []struct {
+		name string
+		a, b byte
+	}{
+		{"bigint first", mysql.TypeLonglong, mysql.TypeInt24},
+		{"mediumint first", mysql.TypeInt24, mysql.TypeLonglong},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a, b := NewFieldType(c.a), NewFieldType(c.b)
+			a.AddFlag(mysql.UnsignedFlag | mysql.NotNullFlag)
+			b.AddFlag(mysql.UnsignedFlag | mysql.NotNullFlag)
+			aggTp := AggFieldType([]*FieldType{a, b})
+			require.Equal(t, mysql.TypeLonglong, aggTp.GetType())
+			require.Equal(t, mysql.UnsignedFlag|mysql.NotNullFlag, aggTp.GetFlag())
+		})
+	}
 }
 
 func TestAggFieldTypeForTypeFlag(t *testing.T) {

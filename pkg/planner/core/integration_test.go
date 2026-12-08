@@ -128,6 +128,31 @@ func TestUnionStringCastLength(t *testing.T) {
 	tk.MustQuery("select char_length(v) from (select cast('q' as char(255)) v where false union all select repeat('z',1592) union all select cast(10 as double)*cast(10 as double) where false)u").Check(testkit.Rows("1592"))
 }
 
+// See https://github.com/pingcap/tidb/issues/74178
+func TestUnionBigintUnsignedWithMediumintUnsigned(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t1 (c1 bigint unsigned not null, primary key (c1))")
+	tk.MustExec("create table t2 (c1 mediumint unsigned not null, primary key (c1))")
+	tk.MustExec("insert into t1 values (11453886605805409154)")
+	tk.MustExec("insert into t2 values (5)")
+	for _, sql := range []string{
+		"select c1 from t1 union all select c1 from t2",
+		"select c1 from t2 union all select c1 from t1",
+		"select c1 from t1 union select c1 from t2",
+		"select c1 from t2 union select c1 from t1",
+	} {
+		tk.MustQuery(sql).Sort().Check(testkit.Rows("11453886605805409154", "5"))
+		rs, err := tk.Exec(sql)
+		require.NoError(t, err)
+		ft := rs.Fields()[0].Column.FieldType
+		require.Equal(t, mysql.TypeLonglong, ft.GetType())
+		require.True(t, mysql.HasUnsignedFlag(ft.GetFlag()))
+		require.NoError(t, rs.Close())
+	}
+}
+
 func TestNoneAccessPathsFoundByIsolationRead(t *testing.T) {
 	testkit.RunTestUnderCascades(t, func(t *testing.T, testKit *testkit.TestKit, cascades, caller string) {
 		testKit.MustExec("use test")
