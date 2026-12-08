@@ -686,15 +686,14 @@ fn diff_reloads_report_the_changed_physical_tables_and_actions() {
         panic!("expected an incremental diff reload, got {reloaded:?}");
     };
     assert_eq!(applied, 3);
-    // An in-place ALTER answers its table twice: Go's `applyTableUpdate`
-    // appends the dropped table's ID (`applyDropTable`) and then the
-    // re-created one's (`applyCreateTable`), and both are 77.
-    assert_eq!(changes.phy_tbl_ids, vec![78, 77, 77]);
+    // An in-place ALTER answers its table once: Go's `dropTableForUpdate`
+    // keeps the dropped table's ID only "when oldTableID != newTableID
+    // because applyCreateTable() also updates tblIDs".
+    assert_eq!(changes.phy_tbl_ids, vec![78, 77]);
     assert_eq!(
         changes.action_types,
         vec![
             u64::from(ActionType::ACTION_CREATE_TABLE.0),
-            u64::from(ActionType::ACTION_ADD_COLUMN.0),
             u64::from(ActionType::ACTION_ADD_COLUMN.0),
         ]
     );
@@ -1686,39 +1685,84 @@ fn test_load_from_ts() {
     ));
 }
 
-/// Go `TestLoadFromTSForCrossKS` (`issyncer/loader_test.go`).
+/// Go master `TestLoadFromTSForCrossKS` (`issyncer/loader_test.go`, Go
+/// 3df946a1dec): a native NextGen keyspace and a Classic-bootstrapped one,
+/// whose newly created built-in tables have ordinary IDs.
 #[test]
 fn test_load_from_ts_for_cross_ks() {
-    use tidb_infoschema_issyncer::{cross_ks,catalog_reload::reload_cross_ks_catalog};
-    let mut snapshot=RecordedSnapshot::default();
-    assert!(cross_ks::load_info_schema(&mut snapshot).err().unwrap().to_string().contains("system database not found"));
-    let system=tidb_metadef::system::SYSTEM_DATABASE_ID;
-    let table=system-1;
-    snapshot.put(key::database_kv_key(system),format!(r#"{{"id":{system},"db_name":{{"O":"mysql","L":"mysql"}},"state":5}}"#));
-    snapshot.put(key::table_kv_key(system,table),go_table(table,"t","t"));
-    snapshot.commit_diff(1,&diff_json(1,ActionType::ACTION_CREATE_TABLE,system,table));
-    let initial=cross_ks::load_info_schema(&mut snapshot).unwrap();
-    assert_eq!(initial.schema_meta_version(),1);
-    assert_eq!(initial.stored_schemas().len(),1);
-    assert!(initial.schema_by_name("information_schema").is_none());
-    assert!(initial.schema_by_name("performance_schema").is_none());
-    assert!(initial.schema_by_name("metrics_schema").is_none());
-    assert_eq!(tables(&initial.stored_schemas()[0].read()).len(),1);
-    let cache=tidb_infoschema_issyncer::catalog_watch::InfoCache::new_for_cross_ks(initial.clone());
-    snapshot.put(key::table_kv_key(system,table-1),go_table(table-1,"t1","t1"));
-    snapshot.commit_diff(2,&diff_json(2,ActionType::ACTION_CREATE_TABLE,system,table-1));
-    snapshot.put(key::table_kv_key(system,100),go_table(100,"t100","t100"));
-    snapshot.commit_diff(3,&diff_json(3,ActionType::ACTION_CREATE_TABLE,system,100));
-    let ReloadedCatalog::Diffs {catalog,changes,..}=reload_cross_ks_catalog(&mut snapshot,&initial).unwrap() else {panic!("Go takes the diff load")};
-    assert_eq!(catalog.schema_meta_version(),3);
-    assert_eq!(changes.phy_tbl_ids,vec![table-1]);
-    assert_eq!(tables(&catalog.stored_schemas()[0].read()).iter().map(|t|t.name.lowercase().to_owned()).collect::<Vec<_>>(),vec!["t","t1"]);
-    assert!(catalog.schema_by_name("information_schema").is_none());
-    let cached=cache.load_with_ts(&mut snapshot,16).unwrap();
-    assert_eq!(cached.schema_meta_version(),3);
-    assert!(cached.schema_by_name("information_schema").is_none());
-    assert!(cached.table_info_by_name("mysql","t100").is_none());
-    assert!(cached.table_info_by_name("mysql","t1").is_some());
+    if tidb_config_kerneltype::is_classic() {
+        // Go: "cross-keyspace schema loading requires NextGen".
+        return;
+    }
+    use tidb_infoschema_issyncer::{cross_ks, catalog_reload::reload_cross_ks_catalog};
+    for (name, system, table) in [
+        ("nextgen", tidb_metadef::system::SYSTEM_DATABASE_ID, tidb_metadef::system::TI_DBDDLREORG_TABLE_ID),
+        ("classic", 1, 100),
+    ] {
+        let legacy = name == "classic";
+        let mut snapshot = RecordedSnapshot::default();
+        assert!(cross_ks::load_info_schema(&mut snapshot).err().unwrap().to_string().contains("system database not found"));
+        snapshot.put(key::database_kv_key(system), format!(r#"{{"id":{system},"db_name":{{"O":"mysql","L":"mysql"}},"state":5}}"#));
+        snapshot.put(key::table_kv_key(system, table), go_table(table, "user", "user"));
+        snapshot.commit_diff(1, &diff_json(1, ActionType::ACTION_CREATE_TABLE, system, table));
+        let cache = tidb_infoschema_issyncer::catalog_watch::InfoCache::new_for_cross_ks(tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos_for_cross_ks(vec![], vec![], vec![], 0));
+        cross_ks::init_legacy_next_gen(&mut snapshot, cache.legacy_next_gen_cell()).unwrap();
+        let initial = cross_ks::load_info_schema(&mut snapshot).unwrap();
+        assert!(cache.legacy_next_gen_cell().get().is_some(), "{name}");
+        assert_eq!(cache.is_legacy_next_gen(), legacy, "{name}");
+        assert_eq!(initial.schema_meta_version(), 1);
+        assert_eq!(initial.stored_schemas().len(), 1);
+        assert_eq!(initial.stored_schemas()[0].read().id, system);
+        assert!(initial.schema_by_name("information_schema").is_none());
+        assert_eq!(
+            tables(&initial.stored_schemas()[0].read()).iter().map(|t| t.name.lowercase().to_owned()).collect::<Vec<_>>(),
+            vec!["user"]
+        );
+
+        // "Load new built-in mysql tables, including those with legacy IDs."
+        snapshot.put(key::table_kv_key(system, table + 1), go_table(table + 1, "global_priv", "global_priv"));
+        snapshot.commit_diff(2, &diff_json(2, ActionType::ACTION_CREATE_TABLE, system, table + 1));
+        // "Both diffs must be recognized while the cached schema still lacks
+        // this table, including the ALTER after its CREATE."
+        snapshot.put(
+            key::table_kv_key(system, table + 1),
+            go_table(table + 1, "global_priv", "global_priv")
+                .replacen("\"charset\"", "\"comment\":\"updated after creation\",\"charset\"", 1),
+        );
+        snapshot.commit_diff(3, &diff_json(3, ActionType::ACTION_MODIFY_TABLE_COMMENT, system, table + 1));
+        snapshot.put(key::table_kv_key(system, 200), go_table(200, "t200", "t200"));
+        snapshot.commit_diff(4, &diff_json(4, ActionType::ACTION_CREATE_TABLE, system, 200));
+        snapshot.put(key::database_kv_key(8000), r#"{"id":8000,"db_name":{"O":"userdb","L":"userdb"},"state":5}"#);
+        snapshot.put(key::table_kv_key(8000, 8001), go_table(8001, "user_table", "user_table"));
+        snapshot.commit_diff(5, &diff_json(5, ActionType::ACTION_CREATE_TABLE, 8000, 8001));
+
+        // "The owner can observe the new table before the assumed server."
+        let owner = tidb_infoschema_issyncer::catalog_reload::load_info_schema(&mut snapshot).unwrap();
+        assert!(tidb_infoschema::is_system_table_in_next_gen(&owner, legacy, table + 1), "{name}");
+        assert!(initial.table_item_by_id(table + 1).is_none());
+        let ReloadedCatalog::Diffs { catalog, changes, .. } =
+            reload_cross_ks_catalog(&mut snapshot, &initial, cache.legacy_next_gen_cell()).unwrap()
+        else {
+            panic!("Go takes the diff load")
+        };
+        assert_eq!(catalog.schema_meta_version(), 5);
+        assert_eq!(catalog.stored_schemas().len(), 1);
+        assert_eq!(catalog.stored_schemas()[0].read().id, system);
+        assert_eq!(changes.phy_tbl_ids, vec![table + 1, table + 1], "{name}");
+        let mut names = tables(&catalog.stored_schemas()[0].read()).iter().map(|t| t.name.lowercase().to_owned()).collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, vec!["global_priv", "user"], "{name}");
+        let (_, created) = catalog.table_info_by_name("mysql", "global_priv").unwrap();
+        assert_eq!(created.read().comment, "updated after creation");
+        assert!(
+            !cross_ks::skip_mdl_check(true, &[created.read().id], &catalog, legacy),
+            "the assumed server must acknowledge MDL for the new built-in"
+        );
+        assert!(
+            cross_ks::skip_mdl_check(true, &[200], &catalog, legacy),
+            "custom mysql tables must remain ordinary user tables"
+        );
+    }
 }
 
 /// Go master `ApplyDiff`: the materialized view, log and shadow drops share
@@ -1768,7 +1812,8 @@ fn materialized_view_drop_diffs_drop_like_drop_table() {
         assert_eq!(ids, vec![78], "{action}");
         let (_, notes) = gone.table_info_by_name("campaign", "notes").expect("table 78 reloaded");
         assert_eq!(notes.read().cols().len(), 3, "{action}");
-        assert_eq!(changes.phy_tbl_ids, vec![77, 78, 78], "{action}");
+        // The in-place reload of 78 answers it once (Go `dropTableForUpdate`).
+        assert_eq!(changes.phy_tbl_ids, vec![77, 78], "{action}");
     }
 }
 

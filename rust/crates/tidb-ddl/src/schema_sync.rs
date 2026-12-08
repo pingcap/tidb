@@ -574,9 +574,17 @@ fn run_ack_loop(
                 last_reload_pass,
             ) {
                 let min_job_id = min_job_id_refresher.get_curr_min_job_id();
-                match refresh_mdl_check_table_info_on(sessions, &catalog.get_latest(), min_job_id) {
+                let latest = catalog.get_latest();
+                match refresh_mdl_check_table_info_on(sessions, &latest, min_job_id) {
                     Ok(mut jobs) => {
-                        jobs.retain(|job| !tidb_infoschema_issyncer::cross_ks::skip_mdl_check(catalog.is_cross_ks(), &job.table_ids));
+                        jobs.retain(|job| {
+                            !tidb_infoschema_issyncer::cross_ks::skip_mdl_check(
+                                catalog.is_cross_ks(),
+                                &job.table_ids,
+                                &latest,
+                                catalog.is_legacy_next_gen(),
+                            )
+                        });
                         scanned_version = Some(loaded);
                         last_reload_pass = Some(reload_pass);
                         retry_mdl_scan = false;

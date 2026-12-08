@@ -659,6 +659,25 @@ impl SessionExtendedInfoSchema {
         })
     }
 
+    /// Go `InfoSchema.TableItemByID`: the table's schema and table names,
+    /// without table loading.
+    pub fn table_item_by_id(&self, id: i64) -> Option<(tidb_ast::CiString, tidb_ast::CiString)> {
+        if let Some(v2) = self.v2() {
+            return v2.table_item_by_id(id).map(|t| (t.db_name, t.table_name));
+        }
+        if let Some(metadata) = &self.schema.v1_metadata_by_id {
+            return metadata.tables.get(&id).map(|(schema, table)| {
+                (metadata.schemas[*schema].read().name.clone(), table.read().name.clone())
+            });
+        }
+        self.stored_schemas().iter().find_map(|db| {
+            let db = db.read();
+            let table = db.deprecated_tables.iter_deref().find(|t| t.read().id == id)?;
+            let name = table.read().name.clone();
+            Some((db.name.clone(), name))
+        })
+    }
+
     /// Go `InfoSchema.TableItemByID`'s schema name, without table loading.
     pub fn schema_name_by_table_id(&self, id: i64) -> Option<String> {
         if let Some(v2) = self.v2() { return v2.table_item_by_id(id).map(|t| t.db_name.original().to_owned()); }
@@ -2590,3 +2609,23 @@ mod pr_t3_tests {
 
 #[cfg(test)]
 tidb_planner_init::link!();
+
+/// Go `IsSystemTableInNextGen`: identifies system tables by reserved ID in
+/// native NextGen keyspaces, or by loaded built-in names in
+/// Classic-bootstrapped NextGen keyspaces. It does not access storage.
+pub fn is_system_table_in_next_gen(is: &SessionExtendedInfoSchema, is_legacy_next_gen: bool, id: i64) -> bool {
+    if tidb_config_kerneltype::is_classic() {
+        return false;
+    }
+    if is_legacy_next_gen {
+        // Current cross-keyspace DXF, statistics and import tables already
+        // exist in the TiDB 8.5 baseline used by legacy NextGen. Newly
+        // created built-ins may not yet be in this InfoSchema. The
+        // cross-keyspace loader resolves those IDs from snapshot metadata
+        // before applying diffs, so they can participate in MDL once loaded.
+        return is.table_item_by_id(id).is_some_and(|(db_name, table_name)| {
+            tidb_metadef::is_builtin_system_table(db_name.lowercase(), table_name.lowercase())
+        });
+    }
+    tidb_metadef::is_reserved_id(id)
+}

@@ -38,6 +38,8 @@ failpoints = ["tidb-failpoint/failpoints"]
 workspace = true
 
 [dev-dependencies]
+tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
+tidb-structure = { path = "../tidb-structure" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tikv-client.workspace = true
 tidb-jemalloc = { path = "../tidb-jemalloc" }

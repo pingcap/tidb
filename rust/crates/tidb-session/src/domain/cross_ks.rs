@@ -143,10 +143,14 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         let mut txn = tidb_kv::kv_storage::Storage::begin_read_only(&opener)
             .map_err(|error| error.to_string())?;
         let startup_ts = txn.start_ts();
-        let loaded = tidb_infoschema_issyncer::cross_ks::load_info_schema(
-            &mut TransactionMetaSnapshot::new(txn.as_mut(), timeout),
-        )
-        .map_err(|error| error.to_string())?;
+        // Go `Loader.LoadWithTS`: the first load reads `legacyNextGen`.
+        let legacy_next_gen = std::sync::OnceLock::new();
+        let loaded = {
+            let mut snapshot = TransactionMetaSnapshot::new(txn.as_mut(), timeout);
+            tidb_infoschema_issyncer::cross_ks::init_legacy_next_gen(&mut snapshot, &legacy_next_gen)
+                .and_then(|_| tidb_infoschema_issyncer::cross_ks::load_info_schema(&mut snapshot))
+                .map_err(|error| error.to_string())?
+        };
         txn.rollback()
             .map_err(|error| error.to_string())?;
         let auto_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> = Arc::new(
@@ -156,6 +160,9 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             ),
         );
         let catalog = Arc::new(InfoCache::new_for_cross_ks(loaded));
+        if let Some(legacy) = legacy_next_gen.get() {
+            let _ = catalog.legacy_next_gen_cell().set(*legacy);
+        }
         catalog.install_schema_builder(Box::new(move |loaded, previous| {
             tidb_domain_core::cluster_session::cluster_session_catalog_for_cross_ks(
                 loaded,
@@ -212,6 +219,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         let pool = new_cross_ks_session_pool(current_keyspace.to_owned(), resources.clone());
         let reload_opener = opener.clone();
         let reload_validator = validator.clone();
+        let reload_catalog = catalog.clone();
         let reloader = InfoSchemaSyncer::spawn(
             catalog.clone(),
             schema_lease / 2,
@@ -222,6 +230,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
                 let reloaded = tidb_infoschema_issyncer::catalog_reload::reload_cross_ks_catalog(
                     &mut TransactionMetaSnapshot::new(txn.as_mut(), timeout),
                     current,
+                    reload_catalog.legacy_next_gen_cell(),
                 )
                 .map_err(|error| error.to_string())?;
                 txn.rollback()

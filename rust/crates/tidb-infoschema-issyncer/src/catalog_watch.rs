@@ -115,6 +115,10 @@ pub type SchemaBuilder = Box<
 pub struct InfoCache {
     /// Go `Loader.crossKS`: historical reads use the same isolated loader.
     cross_ks: bool,
+    /// Go `Loader.legacyNextGen`: whether the cross-KS target is a NextGen
+    /// keyspace retaining Classic system-table IDs; unset until the first
+    /// load reads it.
+    legacy_next_gen: std::sync::OnceLock<bool>,
     // Publishers hold the historical cache lock across admission and publication.
     published: arc_swap::ArcSwap<SessionExtendedInfoSchema>,
     historical: Mutex<tidb_infoschema::cache::InfoCache>,
@@ -155,6 +159,7 @@ impl InfoCache {
         historical.insert(built.clone(), built.schema_commit_ts());
         Self {
             cross_ks: false,
+            legacy_next_gen: std::sync::OnceLock::new(),
             published: arc_swap::ArcSwap::new(Arc::clone(&built)),
             historical: Mutex::new(historical),
             capacity: AtomicUsize::new(16),
@@ -177,6 +182,12 @@ impl InfoCache {
 
     /// Go `Loader.crossKS` / `Syncer.crossKS`.
     pub fn is_cross_ks(&self) -> bool { self.cross_ks }
+
+    /// Go `Loader.legacyNextGen`, for the loads that initialize it.
+    pub fn legacy_next_gen_cell(&self) -> &std::sync::OnceLock<bool> { &self.legacy_next_gen }
+
+    /// Go `Loader.isLegacyNextGen`: false until a load initialized it.
+    pub fn is_legacy_next_gen(&self) -> bool { self.legacy_next_gen.get().copied().unwrap_or(false) }
 
     /// Go `NewCache(store)`: install the store used to compact V2 btrees.
     pub fn install_gc_store(&self, store: Arc<dyn tidb_kv::kv_storage::Storage>) {
@@ -381,7 +392,7 @@ impl InfoCache {
             && version > latest.schema_meta_version()
         {
             let reloaded = if self.cross_ks {
-                crate::catalog_reload::reload_cross_ks_catalog(snapshot, &latest)?
+                crate::catalog_reload::reload_cross_ks_catalog(snapshot, &latest, &self.legacy_next_gen)?
             } else {
                 crate::catalog_reload::reload_cluster_catalog(
                     snapshot,
@@ -410,6 +421,7 @@ impl InfoCache {
             }
         } else {
             let mut loaded = if self.cross_ks {
+                crate::cross_ks::init_legacy_next_gen(snapshot, &self.legacy_next_gen)?;
                 crate::cross_ks::load_info_schema(snapshot)?
             } else {
                 crate::catalog_reload::load_info_schema_for_mode(snapshot, latest.is_v2())?

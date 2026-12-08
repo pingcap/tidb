@@ -2235,8 +2235,8 @@ mod schema_sync_tests {
         }
         impl DdlSchemaSync for StopAtBarrier<'_> {
             fn owner_id(&self) -> &str { self.inner.owner_id() }
-            fn wait_version_synced(&self, id: i64, version: i64) -> Result<(), String> {
-                let result = self.inner.wait_version_synced(id, version);
+            fn wait_version_synced(&self, id: i64, version: i64, check_assumed_server: bool) -> Result<(), String> {
+                let result = self.inner.wait_version_synced(id, version, check_assumed_server);
                 if let Err(error) = &result { *self.stopped.lock().unwrap() = Some(error.clone()); }
                 result
             }
@@ -2414,7 +2414,7 @@ mod schema_sync_tests {
             fn owner_id(&self) -> &str {
                 "non-mdl-owner"
             }
-            fn wait_version_synced(&self, id: i64, version: i64) -> Result<(), String> {
+            fn wait_version_synced(&self, id: i64, version: i64, _: bool) -> Result<(), String> {
                 self.0.lock().unwrap().push((id, version));
                 if self.1.load(Ordering::Relaxed) {
                     Err("pending schema version".into())
@@ -2645,7 +2645,7 @@ mod schema_sync_tests {
             fn owner_id(&self) -> &str {
                 "replacement-owner"
             }
-            fn wait_version_synced(&self, id: i64, version: i64) -> Result<(), String> {
+            fn wait_version_synced(&self, id: i64, version: i64, _: bool) -> Result<(), String> {
                 self.waits.lock().unwrap().push((id, version));
                 if self.fail.load(Ordering::Relaxed) {
                     Err("schema acknowledgement unavailable".into())
@@ -3576,7 +3576,7 @@ mod schema_sync_tests {
             fn owner_id(&self) -> &str {
                 "owner"
             }
-            fn wait_version_synced(&self, _: i64, _: i64) -> Result<(), String> {
+            fn wait_version_synced(&self, _: i64, _: i64, _: bool) -> Result<(), String> {
                 Ok(())
             }
             fn clean_job_versions(&self, _: i64) -> Result<(), String> {
@@ -3767,7 +3767,12 @@ where
         Some(Arc::clone(&self.catalog))
     }
 
-    fn wait_version_synced(&self, ddl_job_id: i64, version: i64) -> Result<(), String> {
+    fn wait_version_synced(
+        &self,
+        ddl_job_id: i64,
+        version: i64,
+        check_assumed_server: bool,
+    ) -> Result<(), String> {
         self.reload_catalog()?;
         let Some(syncer) = self.schema_version_syncer.as_ref() else {
             return Ok(());
@@ -3775,7 +3780,7 @@ where
         let (context, _cancel) =
             tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout);
         syncer
-            .wait_version_synced(&context, ddl_job_id, version, false)
+            .wait_version_synced(&context, ddl_job_id, version, check_assumed_server)
             .map(|_summary| ())
     }
 
