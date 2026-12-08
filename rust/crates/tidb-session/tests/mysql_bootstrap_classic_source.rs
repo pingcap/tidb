@@ -169,9 +169,11 @@ fn ids_and_versions_are_the_classic_go_ones() {
     assert_eq!(view("mysql", "tidb_ddl_job"), 281_474_976_710_654);
     assert_eq!(view("mysql", "tidb_ddl_notifier"), 281_474_976_710_648);
 
-    assert_eq!(catalog.schema_meta_version(), 64);
-    assert_eq!(write.schema_version, 64);
-    assert_eq!(int_key(&mut store, key::next_global_id_kv_key()), 128);
+    // Go master (32438d055a8, `./gorun-master`): the last bootstrap job is
+    // 127 at schema version 63; no resource-group job follows `test`.
+    assert_eq!(catalog.schema_meta_version(), 63);
+    assert_eq!(write.schema_version, 63);
+    assert_eq!(int_key(&mut store, key::next_global_id_kv_key()), 127);
     // The next-gen-only storage-class table is not created on this kernel.
     assert!(mysql
         .read().deprecated_tables
@@ -289,9 +291,9 @@ fn no_job_state_outlives_the_bootstrap() {
 }
 
 /// The first statement after the bootstrap draws the ids Go's does: a table
-/// 129 and its job 130.
+/// 128 and its job 129 (Go master 32438d055a8, `./gorun-master`).
 #[test]
-fn the_first_user_table_is_129() {
+fn the_first_user_table_is_128() {
     let (mut store, _) = bootstrapped();
     let sql = "create table test.t1(a int primary key, b varchar(10))";
     let context = tidb_sessionctx::StmtContext::default().with_ddl_query(sql);
@@ -331,16 +333,16 @@ fn the_first_user_table_is_129() {
     sessions.append_mutations(&mut mutations).unwrap();
     drop(sessions);
     apply_mutations(&mut store, &mutations);
-    assert_eq!(spec.job.id, 130);
+    assert_eq!(spec.job.id, 129);
     let mut version = 0;
     for tick in 1..=2 {
         let sessions = tidb_session::ddl_session_pool::recorded::RecordedDdlSession::new(
             &mut store, row_ids.clone(),
         ).unwrap();
-        let state = sessions.schema_state(130, true).unwrap();
+        let state = sessions.schema_state(129, true).unwrap();
         let plan = plan_persisted_ddl_job_step(
             &mut store,
-            130,
+            129,
             467_996_279_696_262_000 + tick,
             state,
             &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
@@ -353,11 +355,11 @@ fn the_first_user_table_is_129() {
         apply_mutations(&mut store, &step.write.mutations);
         version = version.max(step.write.schema_version);
     }
-    assert_eq!(version, 65);
+    assert_eq!(version, 64);
     let catalog = load_info_schema(&mut store).unwrap();
     let (database, table) = catalog.table_info_by_name("test", "t1").expect("t1 was created");
     let table = table.read();
-    assert_eq!((database.read().id, table.id), (126, 129));
+    assert_eq!((database.read().id, table.id), (126, 128));
 }
 
 /// A node joining a bootstrapped cluster of either layout finds `mysql.*` by

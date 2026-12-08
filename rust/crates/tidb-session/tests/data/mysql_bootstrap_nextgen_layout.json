@@ -5,8 +5,8 @@
     "test": 5
   },
   "head": {
-    "next_global_id": 7,
-    "schema_version": 4
+    "next_global_id": 6,
+    "schema_version": 3
   },
   "jobs": [
     {
@@ -35,15 +35,6 @@
       "table_id": 0,
       "table_name": "",
       "type": "create schema"
-    },
-    {
-      "id": 7,
-      "schema_id": 1,
-      "schema_name": "default",
-      "schema_version": 4,
-      "table_id": 0,
-      "table_name": "",
-      "type": "alter resource group"
     }
   ],
   "tables": {

@@ -608,15 +608,17 @@ mod tests {
         let mut session = Session::new();
         let text = crate::tests_support::row_text;
         let jobs = text(session.run("ADMIN SHOW DDL JOBS 100"));
-        assert_eq!(jobs.len(), 64);
+        // Go master (32438d055a8): the last bootstrap job creates `test`
+        // (./gorun-master's newest job is 127, and 63 jobs in all).
+        assert_eq!(jobs.len(), 63);
         assert_eq!(
             (jobs[0][0].as_str(), jobs[0][3].as_str()),
-            ("128", "alter resource group")
+            ("127", "create schema")
         );
-        assert_eq!((jobs[63][0].as_str(), jobs[63][1].as_str()), ("3", "sys"));
+        assert_eq!((jobs[62][0].as_str(), jobs[62][1].as_str()), ("3", "sys"));
         session.run("CREATE TABLE test.layout_t (a INT)").unwrap();
         let newest = text(session.run("ADMIN SHOW DDL JOBS 1"));
-        assert_eq!(newest[0][0], "130");
-        assert_eq!(newest[0][6], "129");
+        assert_eq!(newest[0][0], "129");
+        assert_eq!(newest[0][6], "128");
     }
 }

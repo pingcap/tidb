@@ -182,11 +182,11 @@ pub struct BootstrapWrite {
     pub diff: SchemaDiff,
     /// The `mysql.*` tables created, in the order they were written.
     pub created_tables: Vec<TableInfo>,
-    /// The resource-manager write of `doDDLWorks`' `ALTER RESOURCE GROUP
-    /// default BACKGROUND=(TASK_TYPES='stats')` (`onAlterResourceGroup`'s
-    /// `infosync.ModifyResourceGroup`), which the committing caller makes
-    /// before the meta record it pairs with is published.
-    pub resource_group_update: tidb_ddl::cluster_ddl::ResourceGroupUpdate,
+    /// A resource-manager write a bootstrap job made, which the committing
+    /// caller makes before the meta record it pairs with is published. Go
+    /// master's fresh bootstrap makes none (32438d055a8 dropped `doDDLWorks`'
+    /// `ALTER RESOURCE GROUP default BACKGROUND=(TASK_TYPES='stats')`).
+    pub resource_group_update: Option<tidb_ddl::cluster_ddl::ResourceGroupUpdate>,
 }
 
 /// Plans the whole `mysql` schema, its seed rows, and the bootstrap marker.
@@ -245,45 +245,6 @@ pub fn plan_mysql_bootstrap_with_layout<S: MetaSnapshot>(
             jobs::plan(snapshot, start_ts, environment, layout)
         }
     }
-}
-
-/// The `default` group `doDDLWorks`' `ALTER RESOURCE GROUP default
-/// BACKGROUND=(TASK_TYPES='stats')` (`kv.InternalTxnStats`) leaves behind.
-///
-/// Go `executor.AlterResourceGroup` reads the group from the info schema --
-/// meta's unpersisted `defaultRGroupMeta` on a fresh store -- and
-/// `buildResourceGroup` gives it a fresh `Background` whose `JobTypes` are
-/// `["stats"]`, then `Adjust`s; `onAlterResourceGroup` keeps the stored
-/// group's ID, name and state and replaces only its settings. The proto is
-/// `resourcegroup.NewGroupFromOptions` over those settings, which is what
-/// the job sends through `infosync.ModifyResourceGroup`.
-pub(crate) fn bootstrap_default_resource_group() -> Result<
-    (
-        tidb_model::ResourceGroupInfo,
-        tidb_ddl::cluster_ddl::ResourceGroupUpdate,
-    ),
-    BootstrapError,
-> {
-    let mut group = tidb_model::ResourceGroupInfo::default_group();
-    let settings = group
-        .settings
-        .get_or_insert_with(|| Box::new(tidb_model::ResourceGroupSettings::new()));
-    settings.background = Some(tidb_model::ResourceGroupShared::new(
-        tidb_model::ResourceGroupBackgroundSettings {
-            job_types: Some(vec![tidb_kv::INTERNAL_TXN_STATS.to_owned()]),
-            resource_util_limit: 0,
-        },
-    ));
-    settings.adjust();
-    let proto = tidb_ddl_resourcegroup::new_group_from_options(
-        group.name.lowercase(),
-        group.settings.as_deref(),
-    )
-    .map_err(encode_error)?;
-    Ok((
-        group,
-        tidb_ddl::cluster_ddl::ResourceGroupUpdate::Modify(Box::new(proto)),
-    ))
 }
 
 /// Plans the whole `mysql` schema — the named entry point for a caller that
@@ -1017,13 +978,11 @@ mod source_tests {
     }
 
     /// Go `bootstrap` persists `InitMDLVariableForBootstrap`'s metadata-lock
-    /// flag and `doDDLWorks`' `ALTER RESOURCE GROUP default
-    /// BACKGROUND=(TASK_TYPES='stats')`: the meta record its
-    /// `onAlterResourceGroup` stores and the group it sends to the resource
-    /// manager. The JSON is Go's `json.Marshal` of that group.
+    /// flag; Go master (32438d055a8) no longer alters the default resource
+    /// group, so the bootstrap stores no group record and sends nothing to
+    /// the resource manager.
     #[test]
-    fn bootstrap_persists_default_group_background_and_metadata_lock() {
-        const GO_DEFAULT_GROUP: &str = r#"{"ru_per_sec":2147483647,"priority":8,"cpu_limit":"","io_read_bandwidth":"","io_write_bandwidth":"","burst_limit":-1,"runaway":null,"background":{"job_types":["stats"],"utilization_limit":0},"id":1,"name":{"O":"default","L":"default"},"state":5}"#;
+    fn bootstrap_persists_metadata_lock_and_leaves_the_default_group() {
         let mut snapshot = Snapshot::default();
         let environment = BootstrapEnvironment {
             system_tz: "UTC".to_owned(),
@@ -1054,29 +1013,7 @@ mod source_tests {
         };
 
         assert_eq!(stored(key::metadata_lock_kv_key()), vec![b"1".to_vec()]);
-        assert_eq!(
-            stored(key::resource_group_kv_key(1)),
-            vec![value::attach_magic_byte(GO_DEFAULT_GROUP.as_bytes())]
-        );
-        let tidb_ddl::cluster_ddl::ResourceGroupUpdate::Modify(proto) = &write.resource_group_update
-        else {
-            panic!("the bootstrap modifies the resource manager's default group");
-        };
-        assert_eq!(proto.name, "default");
-        assert_eq!(proto.priority, 8);
-        assert_eq!(
-            proto
-                .background_settings
-                .as_ref()
-                .map(|background| background.job_types.clone()),
-            Some(vec!["stats".to_owned()])
-        );
-        let fill_rate = proto
-            .r_u_settings
-            .as_ref()
-            .and_then(|settings| settings.r_u.as_ref())
-            .and_then(|bucket| bucket.settings.as_ref())
-            .map(|settings| (settings.fill_rate, settings.burst_limit));
-        assert_eq!(fill_rate, Some((2_147_483_647, -1)));
+        assert!(stored(key::resource_group_kv_key(1)).is_empty());
+        assert!(write.resource_group_update.is_none());
     }
 }

@@ -92,8 +92,8 @@ pub struct PublishedBootstrap {
     pub schema_version: i64,
     /// See [`publish_bootstrap_with_splits`].
     pub splits: BootstrapSplits,
-    /// The resource manager write made before the commit.
-    pub resource_group_update: tidb_ddl::cluster_ddl::ResourceGroupUpdate,
+    /// The resource manager write made before the commit, if any.
+    pub resource_group_update: Option<tidb_ddl::cluster_ddl::ResourceGroupUpdate>,
 }
 
 /// [`publish_bootstrap_with_splits`], also returning the resource manager

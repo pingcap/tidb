@@ -245,27 +245,6 @@
 "type": 1,
 "version": 2
 },
-"128": {
-"id": 128,
-"involving_schema_info": [
-{
-"resource_group": "default"
-}
-],
-"last_schema_version": 64,
-"query": "ALTER RESOURCE GROUP `default` BACKGROUND=(TASK_TYPES='stats')",
-"schema_id": 1,
-"schema_name": "default",
-"schema_state": 5,
-"schema_version": 64,
-"seq_num": 64,
-"sql_mode": 0,
-"state": 6,
-"table_id": 0,
-"table_name": "",
-"type": 69,
-"version": 2
-},
 "13": {
 "id": 13,
 "last_schema_version": 6,

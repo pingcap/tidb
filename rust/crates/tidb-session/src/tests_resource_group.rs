@@ -48,7 +48,7 @@ fn resource_groups_follow_go() {
             "MEDIUM",
             "UNLIMITED",
             "NULL",
-            "TASK_TYPES='stats'"
+            "NULL"
         ]]
     );
 
@@ -67,7 +67,7 @@ fn resource_groups_follow_go() {
                 "MEDIUM",
                 "UNLIMITED",
                 "NULL",
-                "TASK_TYPES='stats'"
+                "NULL"
             ],
             vec!["rg1", "100", "MEDIUM", "OFF", "NULL", "NULL"],
             vec![

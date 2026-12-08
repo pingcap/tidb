@@ -1987,7 +1987,7 @@ fn metrics_schema_tables_describe_and_show_like_go() {
 /// unpartitioned tables (all partition cells NULL, a CREATE_TIME), a
 /// partition definition's MAX_DATA_LENGTH and DATA_FREE are 0 rather than
 /// NULL, a view's COLUMNS rows carry no charset or collation, and the default
-/// resource group is bootstrapped with `BACKGROUND=(TASK_TYPES='stats')`.
+/// resource group has no background task types (Go master 32438d055a8).
 /// Captured from the oracle.
 #[test]
 fn partitions_views_and_default_group_follow_go() {
@@ -2019,7 +2019,7 @@ fn partitions_views_and_default_group_follow_go() {
         row_text(session.run(
             "SELECT background FROM information_schema.resource_groups WHERE name = 'default'",
         ));
-    assert_eq!(group, [["TASK_TYPES='stats'"]]);
+    assert_eq!(group, [["NULL"]]);
 }
 
 /// SHOW forms whose output Go defines and this tier lacked, captured from the
@@ -2034,7 +2034,7 @@ fn show_forms_follow_go() {
     assert_eq!(
         created[0][1],
         "CREATE RESOURCE GROUP `default` RU_PER_SEC=2147483647, PRIORITY=MEDIUM, \
-         BURSTABLE(UNLIMITED), BACKGROUND=(TASK_TYPES='stats')"
+         BURSTABLE(UNLIMITED)"
     );
     assert_eq!(
         session

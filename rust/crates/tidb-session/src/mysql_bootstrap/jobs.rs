@@ -39,7 +39,7 @@ use tidb_model::JobVersion;
 use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
 use super::{
-    bootstrap_default_resource_group, build_bootstrap_table, build_bootstrap_view, encode_error,
+    build_bootstrap_table, build_bootstrap_view, encode_error,
     get_schema_cache_size, schema_cache_size_kv_key, BootstrapEnvironment, BootstrapError,
     BootstrapLayout, BootstrapSplits, BootstrapWrite, BOOTSTRAP_VIEWS, SYSTEM_DB,
     SYSTEM_DB_CHARSET, SYSTEM_DB_COLLATION, SYS_DB,
@@ -259,13 +259,6 @@ fn run_ddl_job<S: MetaSnapshot>(
             tidb_ddl::cluster_ddl::create_object::create_view(
                 overlay, &schema, &name, create.or_replace, view.expect("bootstrap view metadata"),
                 context.as_ref(), &|| Ok(0), start_ts, false)
-        }
-        tidb_ast::DdlStmt::AlterResourceGroup(_) => {
-            let (group, _) = bootstrap_default_resource_group()?;
-            let mut job = tidb_ddl::cluster_ddl::resource_group::alter_resource_group(&group, context.as_ref());
-            tidb_ddl_jobsubmit::prepare_submit_batch(overlay, std::slice::from_mut(&mut job), start_ts, false)
-                .map_err(|error| job_error(error.to_string()))?;
-            Ok(Some(AddIndexSubmission::Job(Box::new(job), Vec::new())))
         }
         _ => return Err(job_error("unexpected bootstrap DDL".to_owned())),
     }.map_err(|error| job_error(error.to_string()))?;
@@ -656,25 +649,12 @@ fn plan_with_executor<S: MetaSnapshot>(
         create_test,
         None,
     )?;
-    // `ALTER RESOURCE GROUP default BACKGROUND=(TASK_TYPES='stats')`.
-    let alter_group = format!(
-        "ALTER RESOURCE GROUP `default` BACKGROUND=(TASK_TYPES='{}')",
-        tidb_kv::INTERNAL_TXN_STATS
-    );
-    run(
-        &mut overlay,
-        &mut clock,
-        &mut last,
-        &alter_group,
-        None,
-    )?;
     let diff = last
         .diff
         .ok_or_else(|| BootstrapError::Encode("the bootstrap published no schema".to_owned()))?;
-    let resource_group_update = match last.resource_group_update {
-        Some(update) => update,
-        None => bootstrap_default_resource_group()?.1,
-    };
+    // Go master (32438d055a8) no longer alters the default group's
+    // background task types, so no bootstrap job writes the resource manager.
+    let resource_group_update = last.resource_group_update;
 
     // The tables the jobs created, as the catalog now holds them.
     overlay.show_all();
