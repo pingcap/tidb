@@ -1962,21 +1962,28 @@ func checkIfTableReorgWorkCanSkip(
 		// Reorg work has begun.
 		return false
 	}
-	// Wait for in-flight async-commit/1PC write-only transactions when MDL is off,
-	// and read at a fresh version so rows committed after schema sync are visible.
-	delayForAsyncCommit()
-	ver, err := getValidCurrentVersion(store)
-	if err != nil {
-		logutil.DDLLogger().Warn("check if table is empty failed", zap.Error(err))
-		return false
-	}
 	ctx := NewReorgContext()
 	ctx.resourceGroupName = job.ReorgMeta.ResourceGroupName
 	ctx.attachTopProfilingInfo(job.Query)
-	if isEmpty, err := checkIfTableIsEmpty(ctx, store, tbl, ver.Ver); err != nil || !isEmpty {
+	probeEmpty := func() bool {
+		ver, err := getValidCurrentVersion(store)
+		if err != nil {
+			logutil.DDLLogger().Warn("check if table is empty failed", zap.Error(err))
+			return false
+		}
+		isEmpty, err := checkIfTableIsEmpty(ctx, store, tbl, ver.Ver)
+		return err == nil && isEmpty
+	}
+	if !probeEmpty() {
 		return false
 	}
-	return true
+	if vardef.IsMDLEnabled() {
+		return true
+	}
+	// Without MDL, an in-flight async-commit/1PC write-only transaction may commit
+	// after schema sync; re-probe after the safe window before skipping reorg.
+	delayForAsyncCommit()
+	return probeEmpty()
 }
 
 // CheckImportIntoTableIsEmpty check import into table is empty or not.
