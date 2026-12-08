@@ -1374,6 +1374,9 @@ func (c *Config) Valid() error {
 	if err := c.TiKVClient.Valid(); err != nil {
 		return err
 	}
+	if c.TiKVClient.MaxConcurrencyRequestLimit < 0 {
+		return fmt.Errorf("tikv-client.max-concurrency-request-limit must be non-negative")
+	}
 	if err := c.TrxSummary.Valid(); err != nil {
 		return err
 	}
