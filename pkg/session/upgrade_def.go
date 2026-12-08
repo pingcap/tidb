@@ -530,6 +530,10 @@ const (
 
 	// version286 creates the storage-class transition history table for legacy NextGen keyspaces.
 	version286 = 286
+
+	// ...
+	// [version287, version315] is the version range reserved for release-nextgen-202609.
+	// ...
 )
 
 // versionedUpgradeFunction is a struct that holds the upgrade function related
