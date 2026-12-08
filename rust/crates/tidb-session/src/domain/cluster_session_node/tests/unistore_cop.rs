@@ -214,8 +214,9 @@ pub(super) fn displayed(rows: Vec<Vec<Datum>>) -> Vec<Vec<String>> {
 
 /// A node over a store bootstrapped in either kernel's layout serves the
 /// tables it finds there by name: advisory locks, `mysql.*` reads and DDL
-/// all work, and a user table takes the id Go's kernel would give it (117
-/// after the classic bootstrap's 116 ids, 8 after the next-gen one's seven).
+/// all work, and a user table takes the id Go master's kernel would give it
+/// (128 after the classic bootstrap's 127 ids, 7 after the next-gen one's
+/// six; 32438d055a8 dropped the resource-group job).
 #[test]
 fn a_node_serves_a_store_of_either_layout_by_name() {
     use crate::mysql_bootstrap::BootstrapLayout;
@@ -223,8 +224,8 @@ fn a_node_serves_a_store_of_either_layout_by_name() {
         return;
     }
     for (layout, first_user_table) in [
-        (BootstrapLayout::Classic, "129"),
-        (BootstrapLayout::NextGen, "8"),
+        (BootstrapLayout::Classic, "128"),
+        (BootstrapLayout::NextGen, "7"),
     ] {
         crate::bootstrap_publish::override_layout_on_this_thread(Some(layout));
         let (stack, _users) = cop_backed_stack();
