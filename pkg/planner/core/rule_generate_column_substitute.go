@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
@@ -108,6 +109,12 @@ func collectGenerateColumn(lp base.LogicalPlan, exprToColumn ExprColumnMap) {
 // The canonical column is the one with the smallest UniqueID, i.e. the one declared earliest on
 // the table, so the choice is stable across plan builds.
 func addGenerateColumn(ectx expression.EvalContext, exprToColumn ExprColumnMap, col *expression.Column) {
+	// INSERT IGNORE can coerce NULL to a zero value in a NOT NULL generated
+	// column. Such a column cannot substitute for the nullable expression.
+	if mysql.HasNotNullFlag(col.GetType(ectx).GetFlag()) && !mysql.HasNotNullFlag(col.VirtualExpr.GetType(ectx).GetFlag()) {
+		return
+	}
+
 	for candidateExpr, existing := range exprToColumn {
 		if !existing.EqualByExprAndID(ectx, col) {
 			continue

@@ -504,6 +504,17 @@ func TestDuplicateExpressionIndexOrdering(t *testing.T) {
 }
 
 func TestExpressionIndexMergeSort(t *testing.T) {
+	t.Run("nullableExpression", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec(`create table t_nullable (id int primary key, s varchar(10),
+			gn varchar(10) as (lower(s)) not null, g varchar(10) as (lower(s)),
+			key ign(gn,id), key ig(g))`)
+		tk.MustExec("insert ignore into t_nullable(id,s) values (1,''),(2,null),(3,'A')")
+		tk.MustQuery("select id from t_nullable order by lower(s),id limit 1").Check(testkit.Rows("2"))
+		tk.MustQuery("select id from t_nullable force index(ign) order by lower(s),id limit 1").Check(testkit.Rows("2"))
+	})
+
 	t.Run("nullability", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		tk := testkit.NewTestKit(t, store)
@@ -547,6 +558,16 @@ func TestExpressionIndexMergeSort(t *testing.T) {
 				tk.MustExec(ddl)
 				// id=3 is returned by both partial paths and must still be deduplicated.
 				tk.MustExec("insert into t_order_merge values (1,1,0,'B'),(2,0,1,'a'),(3,1,1,'C'),(4,2,0,'D'),(5,0,2,'e')")
+				if partitioned {
+					// The second plan uses advisory ordering. Only ia can satisfy it,
+					// producing two range groups for each of the two partitions.
+					advisory := "select /*+ nth_plan(2) use_index_merge(t_order_merge,ia,ib) */ id from t_order_merge " +
+						"where a in (1,2) or b>0 order by lower(s) limit 3"
+					plan := fmt.Sprint(tk.MustQuery("explain format='brief' " + advisory).Rows())
+					require.Contains(t, plan, "IndexMerge")
+					require.Contains(t, plan, "TopN")
+					tk.MustQuery(advisory).Check(testkit.Rows("2", "1", "3"))
+				}
 				for _, predicate := range []string{"a=1 or b=1", "a in (1,2) or b in (1,2)"} {
 					for _, direction := range []string{"asc", "desc"} {
 						for _, limit := range []int{1, 5} {

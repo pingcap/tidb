@@ -2144,12 +2144,21 @@ func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalPr
 		advisoryProp.SortItems = advisoryProp.AdvisorySortItems
 	}
 	globalRemainingFilters := make([]expression.Expression, 0, 3)
+	cop.idxMergePartPlansMatchResults = make([]property.PhysicalPropMatchResult, len(path.PartialIndexPaths))
 	for i, partPath := range path.PartialIndexPaths {
 		var scan base.PhysicalPlan
 		partMatchPropResult := property.PropNotMatched
 		if len(candidate.partialPathMatchResults) == len(path.PartialIndexPaths) {
 			partMatchPropResult = candidate.partialPathMatchResults[i].result
 		}
+		// An unordered IndexMerge reader associates each result with a partition
+		// by position. Multiple range groups would produce extra results per
+		// partition. Fall back to TopN and disable ordered Limit pushdown together.
+		if candidate.matchWithAdvisorySortItems && len(partPath.GroupedRanges) > 1 &&
+			ds.TableInfo.GetPartitionInfo() != nil && ds.SCtx().GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
+			partMatchPropResult = property.PropNotMatched
+		}
+		cop.idxMergePartPlansMatchResults[i] = partMatchPropResult
 		effectiveProp := prop
 		// If matchWithAdvisorySortItems is true and this partial path can match the property,
 		// it means it actually matches the advisory property.
@@ -2204,10 +2213,6 @@ func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalPr
 	cop.idxMergePartPlans = scans
 	cop.idxMergeIsIntersection = path.IndexMergeIsIntersection
 	cop.idxMergeAccessMVIndex = path.IndexMergeAccessMVIndex
-	cop.idxMergePartPlansMatchResults = make([]property.PhysicalPropMatchResult, len(candidate.partialPathMatchResults))
-	for i, match := range candidate.partialPathMatchResults {
-		cop.idxMergePartPlansMatchResults[i] = match.result
-	}
 	cop.idxMergeMatchWithAdvisorySortItems = candidate.matchWithAdvisorySortItems
 	if moreColumn {
 		cop.needExtraProj = true
