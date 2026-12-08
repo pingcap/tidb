@@ -798,6 +798,21 @@ impl<T: MetaTransaction> Mutator<T> {
         structure.h_set(key::DBS, &field, &value::serialize_db_info(database)?)
     }
 
+    /// Go `GetLegacySystemDBID`: the `mysql` database a Classic bootstrap
+    /// created, ignoring the reserved NextGen ID; 0 when there is none.
+    /// Classic creates mysql early, so checking the first ten database IDs
+    /// also covers a partial bootstrap without loading every database.
+    pub fn get_legacy_system_db_id(&self) -> Result<i64> {
+        for id in 1..=10 {
+            if let Some(database) = self.database(id)? {
+                if database.name.lowercase() == "mysql" {
+                    return Ok(database.id);
+                }
+            }
+        }
+        Ok(0)
+    }
+
     /// Go `Mutator.IsLegacyNextGen`: on the next-gen kernel, whether the
     /// keyspace bootstrapped with the Classic layout (no `mysql` at its
     /// reserved id); always false on the classic kernel.
@@ -857,14 +872,16 @@ impl<T: MetaTransaction> Mutator<T> {
 
     /// Go `Mutator.CreateMySQLDatabaseIfNotExists`.
     pub fn create_mysql_database_if_not_exists(&self) -> Result<i64> {
+        // A keyspace bootstrapped by Classic retains its mysql database ID
+        // after switching to a NextGen binary (8ee91eaa0f6).
+        let existing = self.system_database_id()?;
+        if existing != 0 {
+            return Ok(existing);
+        }
         if tidb_config_kerneltype::is_next_gen() {
             let id = tidb_metadef::system::SYSTEM_DATABASE_ID;
             self.create_sys_database_by_id_if_not_exists("mysql", id)?;
             return Ok(id);
-        }
-        let existing = self.system_database_id()?;
-        if existing != 0 {
-            return Ok(existing);
         }
         let id = self.gen_global_id()?;
         self.create_sys_database_by_id("mysql", id)?;
@@ -891,8 +908,17 @@ impl<T: MetaTransaction> Mutator<T> {
         })
     }
 
-    /// Go `Mutator.GetSystemDBID`.
+    /// Go `Mutator.GetSystemDBID`: on NextGen the reserved-ID `mysql`, else
+    /// the legacy one a Classic bootstrap left.
     pub fn system_database_id(&self) -> Result<i64> {
+        if tidb_config_kerneltype::is_next_gen() {
+            if let Some(database) = self.database(tidb_metadef::system::SYSTEM_DATABASE_ID)? {
+                if database.name.lowercase() == "mysql" {
+                    return Ok(database.id);
+                }
+            }
+            return self.get_legacy_system_db_id();
+        }
         Ok(self
             .databases()?
             .into_iter()

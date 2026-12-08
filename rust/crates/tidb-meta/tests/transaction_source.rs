@@ -603,7 +603,10 @@ fn system_database_creation_and_iteration_cover_classic_and_nextgen_rules() {
     meta.create_sys_database_by_id_if_not_exists("ignored", 42)
         .unwrap();
     assert!(meta.is_database_exist(42).unwrap());
-    assert_eq!(meta.system_database_id().unwrap(), 42);
+    // Go master `GetSystemDBID` (8ee91eaa0f6): NextGen looks only at the
+    // reserved ID and the first ten legacy IDs.
+    let want = if tidb_config_kerneltype::is_next_gen() { 0 } else { 42 };
+    assert_eq!(meta.system_database_id().unwrap(), want);
     assert_eq!(meta.database(42).unwrap().unwrap().name.original(), "mysql");
 
     let mut names = Vec::new();
@@ -634,6 +637,47 @@ fn system_database_creation_and_iteration_cover_classic_and_nextgen_rules() {
     }
     assert_eq!(fresh.create_mysql_database_if_not_exists().unwrap(), id);
     assert_eq!(fresh.system_database_id().unwrap(), id);
+}
+
+/// Go `TestCreateMySQLDatabase` and the `GetLegacySystemDBID` cases
+/// (8ee91eaa0f6): a mysql database a Classic bootstrap left keeps its ID, and
+/// only the first ten database IDs are scanned for it.
+#[test]
+fn create_mysql_database_keeps_a_classic_bootstrap_id() {
+    let reserved = tidb_metadef::system::SYSTEM_DATABASE_ID;
+    for (name, mysql_id) in [
+        ("fresh", 0),
+        ("bootstrapped classic", 1),
+        ("bootstrapped classic at scan boundary", 10),
+        ("existing reserved ID", reserved),
+    ] {
+        let m = Mutator::new(MemoryTransaction::default());
+        if mysql_id != 0 {
+            // Seed the schema and bootstrap marker retained across a binary replacement.
+            m.create_sys_database_by_id("mysql", mysql_id).unwrap();
+            m.finish_bootstrap(1).unwrap();
+        }
+        let want = match mysql_id {
+            0 if tidb_config_kerneltype::is_next_gen() => reserved,
+            0 => 1,
+            id => id,
+        };
+        let id = m.create_mysql_database_if_not_exists().unwrap();
+        assert_eq!(id, want, "{name}");
+        assert_eq!(m.create_mysql_database_if_not_exists().unwrap(), id, "{name}");
+        if mysql_id != 0 && mysql_id != reserved {
+            assert!(m.database(reserved).unwrap().is_none(), "{name}");
+        }
+    }
+    for (mysql_id, reserved_db) in [(1, false), (10, false), (11, false), (10, true), (reserved, false)] {
+        let m = Mutator::new(MemoryTransaction::default());
+        m.create_sys_database_by_id("mysql", mysql_id).unwrap();
+        if reserved_db {
+            m.create_sys_database_by_id("mysql", reserved).unwrap();
+        }
+        let want = if (1..=10).contains(&mysql_id) { mysql_id } else { 0 };
+        assert_eq!(m.get_legacy_system_db_id().unwrap(), want, "{mysql_id} {reserved_db}");
+    }
 }
 
 fn resource_group(id: i64, name: &str, ru_rate: u64) -> ResourceGroupInfo {

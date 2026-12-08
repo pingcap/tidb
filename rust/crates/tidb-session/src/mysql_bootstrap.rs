@@ -363,7 +363,38 @@ fn create_tables<T: tidb_meta::transaction::MetaTransaction>(
     Ok(ids)
 }
 
-/// Go `bootstrapSchemas` (`pkg/session/bootstrap.go`), which
+/// Go `checkBootstrapSchemaDeployment` (8ee91eaa0f6): validates the system
+/// schema layout and reports whether a Classic bootstrap already completed.
+pub(crate) fn check_bootstrap_schema_deployment<T: tidb_meta::transaction::MetaTransaction>(
+    m: &tidb_meta::transaction::Mutator<T>,
+) -> Result<bool, String> {
+    let system_db = m
+        .database(tidb_metadef::system::SYSTEM_DATABASE_ID)
+        .map_err(|error| error.to_string())?;
+    let bootstrap_ver = m.get_bootstrap_version().map_err(|error| error.to_string())?;
+    let classic_mysql_db_id = m.get_legacy_system_db_id().map_err(|error| error.to_string())?;
+
+    if system_db.is_none() && bootstrap_ver > 0 && !tidb_config_deploymode::is_starter() {
+        return Err(format!(
+            "the cluster is already bootstrapped with a non-NextGen binary; please start with starter deployment mode (deploy-mode=\"starter\"); bootstrap version is {bootstrap_ver}, configured deploy-mode is {:?}",
+            tidb_config_deploymode::get().to_string()
+        ));
+    }
+    if let Some(system_db) = system_db.as_ref().filter(|_| classic_mysql_db_id != 0) {
+        return Err(format!(
+            "both reserved-ID and legacy-ID mysql databases exist: reserved ID {}, legacy ID {classic_mysql_db_id}; resolve the mixed system schema layout before starting NextGen TiDB",
+            system_db.id
+        ));
+    }
+    if classic_mysql_db_id != 0 && bootstrap_ver == 0 {
+        return Err(format!(
+            "interrupted Classic bootstrap detected: mysql database has legacy ID {classic_mysql_db_id} but bootstrap version is 0; complete Classic bootstrap before starting NextGen TiDB"
+        ));
+    }
+    Ok(system_db.is_none() && bootstrap_ver > 0)
+}
+
+/// Go `bootstrapNextGenSchemas` (`pkg/session/bootstrap.go`), which
 /// `bootstrapSessionImpl` runs on the next-gen kernel before `InitDDLTables`
 /// and before any domain starts: `mysql` and `sys` at their reserved ids and
 /// each `versionedBootstrapSchemas` group of `mysql.*` tables the store's
@@ -373,7 +404,7 @@ fn create_tables<T: tidb_meta::transaction::MetaTransaction>(
 /// # Errors
 ///
 /// A table does not build, or the transaction failed.
-pub fn bootstrap_schemas<S: tidb_store_driver_txn::transaction::StoreClient>(
+pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreClient>(
     opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
     timeout: std::time::Duration,
 ) -> Result<Vec<Vec<i64>>, String> {
@@ -408,6 +439,15 @@ pub fn bootstrap_schemas<S: tidb_store_driver_txn::transaction::StoreClient>(
     tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
         batches.clear();
         let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
+        let classic_bootstrapped = check_bootstrap_schema_deployment(&mutator)
+            .map_err(|error| <tidb_store_driver_txn::meta_txn::MetaTxnError as tidb_kv::NewTxnError>::new_error(&error))?;
+        if classic_bootstrapped {
+            tidb_logutil::bg_logger().info(
+                "skip NextGen schema bootstrap for a cluster already bootstrapped with a non-NextGen binary",
+                &[],
+            );
+            return Ok(());
+        }
         let current = mutator.next_gen_boot_table_version()?.0;
         let mut largest = current;
         for (version, with_sys, tables) in &versions {
@@ -731,6 +771,50 @@ mod source_tests {
                 .filter(|(key, _)| key.starts_with(prefix))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect())
+        }
+    }
+
+    /// Go `TestBootstrapSchemasDeploymentCheck` (8ee91eaa0f6) under this
+    /// build's deploy mode: the layouts NextGen schema bootstrap accepts,
+    /// skips (a finished Classic bootstrap) or refuses.
+    #[test]
+    fn bootstrap_schemas_deployment_check() {
+        use tidb_meta::transaction::{MemoryTransaction, Mutator};
+        let reserved = tidb_metadef::system::SYSTEM_DATABASE_ID;
+        let current = crate::upgrade_def::CURRENT_BOOTSTRAP_VERSION;
+        for (name, db_id, legacy_db_id, version, err_msg) in [
+            ("fresh", 0, 0, 0, ""),
+            ("interrupted nextgen bootstrap", reserved, 0, 0, ""),
+            ("bootstrapped nextgen", reserved, 0, current, ""),
+            ("interrupted classic bootstrap", 1, 0, 0, "interrupted Classic bootstrap"),
+            ("interrupted classic bootstrap at scan boundary", 10, 0, 0, "interrupted Classic bootstrap"),
+            ("bootstrapped classic", 1, 0, current, ""),
+            ("positive bootstrap version without mysql", 0, 0, current, ""),
+            ("mixed schemas before bootstrap", reserved, 1, 0, "both reserved-ID and legacy-ID mysql databases"),
+            ("mixed schemas after bootstrap at scan boundary", reserved, 10, current, "both reserved-ID and legacy-ID mysql databases"),
+        ] {
+            let m = Mutator::new(MemoryTransaction::default());
+            // An unrelated early database must not be mistaken for mysql.
+            m.create_sys_database_by_id("other", 2).unwrap();
+            if db_id != 0 {
+                m.create_sys_database_by_id("mysql", db_id).unwrap();
+            }
+            if legacy_db_id != 0 {
+                m.create_sys_database_by_id("mysql", legacy_db_id).unwrap();
+            }
+            m.finish_bootstrap(version).unwrap();
+            let err_msg = if db_id != reserved && version > 0 && !tidb_config_deploymode::is_starter() {
+                r#"the cluster is already bootstrapped with a non-NextGen binary; please start with starter deployment mode (deploy-mode="starter")"#
+            } else {
+                err_msg
+            };
+            match check_bootstrap_schema_deployment(&m) {
+                Ok(classic_bootstrapped) => {
+                    assert!(err_msg.is_empty(), "{name}: expected {err_msg}");
+                    assert_eq!(classic_bootstrapped, db_id != reserved && version > 0, "{name}");
+                }
+                Err(error) => assert!(!err_msg.is_empty() && error.contains(err_msg), "{name}: {error}"),
+            }
         }
     }
 

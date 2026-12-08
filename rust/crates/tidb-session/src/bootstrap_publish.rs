@@ -128,7 +128,7 @@ pub fn init_system_tables<S: StoreClient>(
     let layout = layout();
     let mut global_batches = Vec::new();
     if layout == BootstrapLayout::NextGen {
-        global_batches.extend(crate::mysql_bootstrap::bootstrap_schemas(opener, timeout)?);
+        global_batches.extend(crate::mysql_bootstrap::bootstrap_next_gen_schemas(opener, timeout)?);
     }
     global_batches.extend(crate::mysql_bootstrap::init_ddl_tables(opener, timeout, layout)?);
     Ok(BootstrapSplits {
