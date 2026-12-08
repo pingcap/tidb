@@ -3059,6 +3059,11 @@ func (s stmtLabelAlias) stmtLabelDumpTriggerCheck(config *traceevent.DumpTrigger
 // resetStmtTraceID generates a new trace ID for the current statement,
 // injects it into the session context for cross-statement correlation, and returns the previous trace ID.
 func resetStmtTraceID(ctx context.Context, se *session) (context.Context, []byte) {
+	if tracing.GetEnabledCategories() == 0 && !traceevent.IsFlightRecorderEnabled() && !tracing.HasRegionTracing(ctx) {
+		se.currentCtx = ctx
+		se.sessionVars.PrevTraceID = nil
+		return ctx, nil
+	}
 	// Capture previous trace ID from session variables (for statement chaining)
 	// We store it in session variables instead of context because the context
 	// is recreated for each statement and doesn't persist across executions
@@ -3087,10 +3092,13 @@ func runStmt(ctx context.Context, se *session, s sqlexec.Statement) (rs sqlexec.
 		}
 	})
 
-	r, ctx := tracing.StartRegionEx(ctx, "session.runStmt")
-	defer r.End()
-	if r.Span != nil {
-		r.Span.LogKV("sql", s.Text())
+	if tracing.HasRegionTracing(ctx) {
+		var r tracing.Region
+		r, ctx = tracing.StartRegionEx(ctx, "session.runStmt")
+		defer r.End()
+		if r.Span != nil {
+			r.Span.LogKV("sql", s.Text())
+		}
 	}
 
 	ctx, prevTraceID := resetStmtTraceID(ctx, se)

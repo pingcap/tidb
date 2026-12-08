@@ -461,8 +461,11 @@ func Next(ctx context.Context, e Executor, req *chunk.Chunk) (err error) {
 		return err
 	}
 
-	r, ctx := tracing.StartRegionEx(ctx, reflect.TypeOf(e).String()+".Next")
-	defer r.End()
+	if tracing.HasRegionTracing(ctx) {
+		var r tracing.Region
+		r, ctx = tracing.StartRegionEx(ctx, reflect.TypeOf(e).String()+".Next")
+		defer r.End()
+	}
 
 	e.RegisterSQLAndPlanInExecForTopProfiling()
 	err = e.Next(ctx, req)

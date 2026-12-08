@@ -343,6 +343,24 @@ type Event struct {
 	Category TraceCategory
 }
 
+type noTracingSpanContext interface {
+	HasNoTracingSpan() bool
+}
+
+// HasRegionTracing reports whether StartRegionEx would record anything for ctx
+// via runtime/trace, opentracing, or General trace events. Callers on hot paths
+// can guard expensive region-name construction (such as reflection) with this.
+func HasRegionTracing(ctx context.Context) bool {
+	if trace.IsEnabled() || IsEnabled(General) {
+		return true
+	}
+	if fast, ok := ctx.(noTracingSpanContext); ok && fast.HasNoTracingSpan() {
+		return false
+	}
+	span := opentracing.SpanFromContext(ctx)
+	return span != nil && span.Tracer() != nil
+}
+
 // StartRegionEx returns Region together with the context.
 // Recommended usage is
 //
