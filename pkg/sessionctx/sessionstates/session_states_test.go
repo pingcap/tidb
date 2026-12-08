@@ -97,111 +97,39 @@ func TestSystemVars(t *testing.T) {
 	testSystemVars(t, sem.V2)
 }
 
-<<<<<<< HEAD
-=======
-// TestSessionStatesReadTimestamps checks both the restored timestamp and whether
-// it applies to one read or remains active across subsequent reads.
-func TestSessionStatesReadTimestamps(t *testing.T) {
-	t.Run("snapshot schema after table recreation", func(t *testing.T) {
-		store := testkit.CreateMockStore(t)
-		writer := testkit.NewTestKit(t, store)
-		writer.MustExec("insert into mysql.tidb values ('tikv_gc_safe_point', '20160102-15:04:05 -0700', '') on duplicate key update variable_value='20160102-15:04:05 -0700'")
-		writer.MustExec("create table test.migration_snapshot_schema (id int primary key, old_value int not null)")
-		writer.MustExec("insert into test.migration_snapshot_schema values (1, 11), (2, 22)")
-		writer.MustExec("begin")
-		writer.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
-		snapshotTS := writer.MustQuery("select @@tidb_current_ts").Rows()[0][0].(string)
-		writer.MustExec("commit")
-		require.NotEqual(t, "0", snapshotTS)
-
-		src := testkit.NewTestKit(t, store)
-		src.MustExec("set tidb_snapshot=" + strconv.Quote(snapshotTS))
-		state := src.MustQuery("show session_states").Rows()[0][0].(string)
-		writer.MustExec("drop table test.migration_snapshot_schema")
-		writer.MustExec("create table test.migration_snapshot_schema (id int primary key, old_value int not null, new_only int not null)")
-		writer.MustExec("insert into test.migration_snapshot_schema values (99, 999, 777)")
-
-		src.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
-		control := testkit.NewTestKit(t, store)
-		control.MustExec("set tidb_snapshot=" + strconv.Quote(snapshotTS))
-		control.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
-
-		dst := testkit.NewTestKit(t, store)
-		dst.MustExec("set session_states " + strconv.Quote(state))
-		dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
-		dst.MustExec(`set session_states '{"status":2}'`)
-		dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
-		dst.MustExec(`set session_states '{"sys-vars":{"tidb_snapshot":"0"},"status":2}'`)
-		dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("99 999 777"))
-	})
-	t.Run("destination DST gap", func(t *testing.T) {
-		store := testkit.CreateMockStore(t)
-		src := testkit.NewTestKit(t, store)
-		src.MustExec("set time_zone='+08:00'")
-		src.MustExec("set tx_read_ts='2024-03-10 02:30:00'")
-		state := src.MustQuery("show session_states").Rows()[0][0].(string)
-		wantTS := src.Session().GetSessionVars().TxnReadTS.PeakTxnReadTS()
-		require.NotZero(t, wantTS)
-		dst := testkit.NewTestKit(t, store)
-		// 02:30 is valid in the source timezone, but falls inside this zone's
-		// DST gap. SET SESSION_STATES starts with this statement timezone.
-		dst.MustExec("set time_zone='America/New_York'")
-		dst.MustExec("set session_states " + strconv.Quote(state))
-		require.Equal(t, wantTS, dst.Session().GetSessionVars().TxnReadTS.PeakTxnReadTS())
-	})
+func TestSessionStatesSnapshotSchema(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	writer := testkit.NewTestKit(t, store)
 	writer.MustExec("insert into mysql.tidb values ('tikv_gc_safe_point', '20160102-15:04:05 -0700', '') on duplicate key update variable_value='20160102-15:04:05 -0700'")
-	writer.MustExec("create table test.migration_snapshot (a int)")
-	writer.MustExec("insert into test.migration_snapshot values (1)")
+	writer.MustExec("create table test.migration_snapshot_schema (id int primary key, old_value int not null)")
+	writer.MustExec("insert into test.migration_snapshot_schema values (1, 11), (2, 22)")
+	writer.MustExec("begin")
+	writer.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+	snapshotTS := writer.MustQuery("select @@tidb_current_ts").Rows()[0][0].(string)
+	writer.MustExec("commit")
+	require.NotEqual(t, "0", snapshotTS)
 
-	for _, tt := range []struct {
-		name       string
-		stmts      []string
-		firstRead  string
-		secondRead string
-	}{
-		{"snapshot", []string{"set tidb_snapshot=@snap"}, "1", "1"},
-		{"snapshot after timezone change", []string{"set tidb_snapshot=@snap", "set time_zone='+00:00'"}, "1", "1"},
-		{"pending read timestamp", []string{"set tx_read_ts=@snap", "set time_zone='+00:00'"}, "1", "2"},
-		{"snapshot replaces read timestamp", []string{"set tx_read_ts=@snap", "set tidb_snapshot=@snap"}, "1", "1"},
-		{"read timestamp replaces snapshot", []string{"set tidb_snapshot=@snap", "set tx_read_ts=@snap"}, "1", "2"},
-		{"consumed read timestamp", []string{"set tx_read_ts=@snap", "select a from test.migration_snapshot"}, "2", "2"},
-		{"cleared snapshot", []string{"set tidb_snapshot=@snap", "set tidb_snapshot=''"}, "2", "2"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			writer.MustExec("update test.migration_snapshot set a=1")
-			// A datetime snapshot has millisecond precision. Let the write's
-			// physical millisecond pass before capturing it without logical bits.
-			writer.MustQuery("select sleep(0.01)").Check(testkit.Rows("0"))
-			src := testkit.NewTestKit(t, store)
-			src.MustExec("set time_zone='+08:00'")
-			src.MustExec("set @snap=now(6)")
-			for _, stmt := range tt.stmts {
-				if strings.HasPrefix(stmt, "select") {
-					src.MustQuery(stmt).Check(testkit.Rows("1"))
-				} else {
-					src.MustExec(stmt)
-				}
-			}
-			writer.MustExec("update test.migration_snapshot set a=2")
-			state := src.MustQuery("show session_states").Rows()[0][0].(string)
-			vars := src.Session().GetSessionVars()
-			for range 20 {
-				dst := testkit.NewTestKit(t, store)
-				dst.MustExec("set time_zone='-07:00'")
-				dst.MustExec("set session_states " + strconv.Quote(state))
-				restored := dst.Session().GetSessionVars()
-				require.Equal(t, vars.SnapshotTS, restored.SnapshotTS)
-				require.Equal(t, vars.TxnReadTS.PeakTxnReadTS(), restored.TxnReadTS.PeakTxnReadTS())
-				dst.MustQuery("select a from test.migration_snapshot").Check(testkit.Rows(tt.firstRead))
-				dst.MustQuery("select a from test.migration_snapshot").Check(testkit.Rows(tt.secondRead))
-			}
-		})
-	}
+	src := testkit.NewTestKit(t, store)
+	src.MustExec("set tidb_snapshot=" + strconv.Quote(snapshotTS))
+	state := src.MustQuery("show session_states").Rows()[0][0].(string)
+	writer.MustExec("drop table test.migration_snapshot_schema")
+	writer.MustExec("create table test.migration_snapshot_schema (id int primary key, old_value int not null, new_only int not null)")
+	writer.MustExec("insert into test.migration_snapshot_schema values (99, 999, 777)")
+
+	src.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+	control := testkit.NewTestKit(t, store)
+	control.MustExec("set tidb_snapshot=" + strconv.Quote(snapshotTS))
+	control.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+
+	dst := testkit.NewTestKit(t, store)
+	dst.MustExec("set session_states " + strconv.Quote(state))
+	dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+	dst.MustExec(`set session_states '{"status":2}'`)
+	dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+	dst.MustExec(`set session_states '{"sys-vars":{"tidb_snapshot":"0"},"status":2}'`)
+	dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("99 999 777"))
 }
 
->>>>>>> 5db461fa618 (session: restore snapshot schema during session migration (#74326))
 func testSystemVars(t *testing.T, semVer string) {
 	store := testkit.CreateMockStore(t)
 
