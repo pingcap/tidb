@@ -141,6 +141,18 @@ func TestMPPLeftSemiJoin(t *testing.T) {
 		require.Contains(t, plan, "ExchangeType: Broadcast")
 		tk.MustQuery("show warnings").Check(testkit.Rows())
 
+		// The same hint can select shuffle for the NOT NULL key.
+		ordinary := "explain format='plan_tree' select /*+ shuffle_join(r@sel_2) */ a in (select r.a from t r) from t"
+		plan = strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery(ordinary).Rows()), "\n")
+		require.Contains(t, plan, "ExchangeType: HashPartition")
+
+		// A SHUFFLE_JOIN hint must not partition null-aware IN keys across tasks.
+		hinted := "explain format='plan_tree' select /*+ shuffle_join(r@sel_2) */ b in (select r.b from t r) from t"
+		plan = strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery(hinted).Rows()), "\n")
+		require.Contains(t, plan, "mpp[tiflash]  Null-aware left outer semi join")
+		require.Contains(t, plan, "ExchangeType: Broadcast")
+		require.NotContains(t, plan, "ExchangeType: HashPartition")
+
 		tk.MustExec("set tidb_broadcast_join_threshold_size=0, tidb_broadcast_join_threshold_count=0")
 		plan = strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery(sql).Rows()), "\n")
 		require.Contains(t, plan, "HashJoin root  Null-aware left outer semi join")
