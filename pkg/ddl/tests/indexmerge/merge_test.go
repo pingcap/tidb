@@ -997,83 +997,134 @@ func TestAddIndexInsertAfterReorgSkipCheck(t *testing.T) {
 func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 
-	newTestKits := func(t *testing.T) (tk, tkX, tkY *testkit.TestKit) {
-		tk = testkit.NewTestKit(t, store)
-		tk.MustExec("use test")
-		tkX = testkit.NewTestKit(t, store)
-		tkX.MustExec("use test")
-		tkY = testkit.NewTestKit(t, store)
-		tkY.MustExec("use test")
-		return tk, tkX, tkY
+	execSQL := func(tk *testkit.TestKit, sql string) error {
+		rs, err := tk.Exec(sql)
+		if rs != nil {
+			if closeErr := rs.Close(); err == nil {
+				err = closeErr
+			}
+		}
+		return err
 	}
 
-	runCase := func(t *testing.T, addIndexSQL string) {
-		tk, tkX, tkY := newTestKits(t)
+	runRace := func(
+		t *testing.T,
+		addIndexSQL string,
+		expectErrCode int,
+		onWriteReorg func(job *model.Job, tkX *testkit.TestKit) error,
+	) *testkit.TestKit {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tkX := testkit.NewTestKit(t, store)
+		tkX.MustExec("use test")
+		tkY := testkit.NewTestKit(t, store)
+		tkY.MustExec("use test")
+
 		tk.MustExec("drop table if exists t")
 		tk.MustExec("create table t(a int primary key, b int)")
 		tk.MustExec("insert into t values (1, 1), (2, 2)")
 
-		raced := false
+		var (
+			mu          sync.Mutex
+			callbackErr error
+			raced       bool
+			tkYOpen     bool
+		)
+		recordErr := func(err error) {
+			if err == nil {
+				return
+			}
+			mu.Lock()
+			if callbackErr == nil {
+				callbackErr = err
+			}
+			mu.Unlock()
+		}
+		rollbackY := func() {
+			if tkYOpen {
+				_ = execSQL(tkY, "rollback")
+				tkYOpen = false
+			}
+		}
+
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
 			if job.SchemaState == model.StateDeleteOnly && !raced {
-				tkY.MustExec("begin pessimistic")
-				tkY.MustQuery("select * from t")
+				if err := execSQL(tkY, "begin pessimistic"); err != nil {
+					recordErr(err)
+					return
+				}
+				tkYOpen = true
+				if err := execSQL(tkY, "select * from t"); err != nil {
+					rollbackY()
+					recordErr(err)
+				}
+				return
+			}
+			if job.SchemaState == model.StateWriteReorganization && onWriteReorg != nil {
+				recordErr(onWriteReorg(job, tkX))
 			}
 		})
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, _ int64) {
 			if job.SchemaState == model.StateWriteOnly && !raced {
 				raced = true
-				require.NoError(t, dom.Reload())
-				tkX.MustExec("delete from t where a = 1")
-				tkY.MustExec("insert into t values (1, 1)")
-				tkY.MustExec("commit")
+				defer rollbackY()
+				if err := dom.Reload(); err != nil {
+					recordErr(err)
+					return
+				}
+				if err := execSQL(tkX, "delete from t where a = 1"); err != nil {
+					recordErr(err)
+					return
+				}
+				if err := execSQL(tkY, "insert into t values (1, 1)"); err != nil {
+					recordErr(err)
+					return
+				}
+				if err := execSQL(tkY, "commit"); err != nil {
+					recordErr(err)
+					return
+				}
+				tkYOpen = false
 			}
 		})
-		tk.MustExec(addIndexSQL)
+
+		if expectErrCode == 0 {
+			tk.MustExec(addIndexSQL)
+		} else {
+			tk.MustGetErrCode(addIndexSQL, expectErrCode)
+		}
+		mu.Lock()
+		err := callbackErr
+		mu.Unlock()
+		require.NoError(t, err)
 		require.True(t, raced)
-		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
-		tk.MustExec("admin check table t")
+		return tk
 	}
 
 	t.Run("non-unique", func(t *testing.T) {
-		runCase(t, "alter table t add index idx(b)")
+		tk := runRace(t, "alter table t add index idx(b)", 0, nil)
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
 	})
 	t.Run("unique", func(t *testing.T) {
-		runCase(t, "alter table t add unique index idx(b)")
+		tk := runRace(t, "alter table t add unique index idx(b)", 0, nil)
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
 	})
 	t.Run("unique-concurrent-dup-insert", func(t *testing.T) {
-		tk, tkX, tkY := newTestKits(t)
-		tk.MustExec("drop table if exists t")
-		tk.MustExec("create table t(a int primary key, b int)")
-		tk.MustExec("insert into t values (1, 1), (2, 2)")
-
-		raced := false
-		insertedDup := false
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
-			if job.SchemaState == model.StateDeleteOnly && !raced {
-				tkY.MustExec("begin pessimistic")
-				tkY.MustQuery("select * from t")
+		var insertedDup atomic.Bool
+		tk := runRace(t, "alter table t add unique index idx(b)", errno.ErrDupEntry, func(job *model.Job, tkX *testkit.TestKit) error {
+			if insertedDup.Load() {
+				return nil
 			}
-			if job.SchemaState == model.StateWriteReorganization && !insertedDup {
-				idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
-				if idx != nil && idx.BackfillState == model.BackfillStateRunning && job.SnapshotVer != 0 {
-					insertedDup = true
-					tkX.MustExec("insert into t values (3, 1)")
-				}
+			idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+			if idx != nil && idx.BackfillState == model.BackfillStateRunning && job.SnapshotVer != 0 {
+				insertedDup.Store(true)
+				return execSQL(tkX, "insert into t values (3, 1)")
 			}
+			return nil
 		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, _ int64) {
-			if job.SchemaState == model.StateWriteOnly && !raced {
-				raced = true
-				require.NoError(t, dom.Reload())
-				tkX.MustExec("delete from t where a = 1")
-				tkY.MustExec("insert into t values (1, 1)")
-				tkY.MustExec("commit")
-			}
-		})
-		tk.MustGetErrCode("alter table t add unique index idx(b)", errno.ErrDupEntry)
-		require.True(t, raced)
-		require.True(t, insertedDup)
+		require.True(t, insertedDup.Load())
 		tk.MustExec("admin check table t")
 	})
 }
