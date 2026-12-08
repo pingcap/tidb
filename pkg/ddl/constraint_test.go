@@ -250,3 +250,32 @@ func TestAlterEnforcedConstraintStateChange(t *testing.T) {
 	tk.MustExec("alter table t alter constraint c1 enforced")
 	tk.MustQuery("select * from t").Check(testkit.Rows("12"))
 }
+
+func TestAddCheckConstraintVerifyExistingRowsWithAndOr(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@global.tidb_enable_check_constraint = 1")
+	defer tk.MustExec("set @@global.tidb_enable_check_constraint = 0")
+
+	// The existing row satisfies the top-level OR expression, so the constraint can be added.
+	tk.MustExec("create table t_or (a int not null, b int not null)")
+	tk.MustExec("insert into t_or values (0, 1)")
+	tk.MustExec("alter table t_or add constraint ck_or check (a = 1 or b = 1)")
+	tk.MustGetErrMsg("insert into t_or values (0, 0)", "[table:3819]Check constraint 'ck_or' is violated.")
+
+	// The existing row violates the top-level AND expression, so the constraint must be rejected.
+	tk.MustExec("create table t_and (a int not null, b int not null, c int not null)")
+	tk.MustExec("insert into t_and values (1, 0, 0)")
+	tk.MustGetErrMsg("alter table t_and add constraint ck_and check (a = 1 and b = 1)", "[ddl:3819]Check constraint 'ck_and' is violated.")
+	tk.MustExec("update t_and set c = c + 1")
+
+	// ALTER CONSTRAINT ... ENFORCED validates existing rows in the same way.
+	tk.MustExec("create table t_enforced (a int not null, b int not null)")
+	tk.MustExec("alter table t_enforced add constraint ck_enforced check (a = 1 or b = 1) not enforced")
+	tk.MustExec("insert into t_enforced values (0, 1)")
+	tk.MustExec("alter table t_enforced alter constraint ck_enforced enforced")
+	tk.MustExec("alter table t_enforced alter constraint ck_enforced not enforced")
+	tk.MustExec("insert into t_enforced values (0, 0)")
+	tk.MustGetErrMsg("alter table t_enforced alter constraint ck_enforced enforced", "[ddl:3819]Check constraint 'ck_enforced' is violated.")
+}

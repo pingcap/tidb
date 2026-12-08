@@ -375,7 +375,7 @@ func (w *worker) verifyRemainRecordsForCheckConstraint(
 	// It's no need to construct expression node out and pull the chunk rows through it. Here we
 	// can let the check expression restored string as the filter in where clause directly.
 	// Prepare internal SQL to fetch data from physical table under this filter.
-	sql := fmt.Sprintf("select 1 from `%s`.`%s` where not %s limit 1", dbInfo.Name.L, tableInfo.Name.L, constr.ExprString)
+	sql := fmt.Sprintf("select 1 from `%s`.`%s` where not (%s) limit 1", dbInfo.Name.L, tableInfo.Name.L, constr.ExprString)
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)
 	rows, _, err := sctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil, sql)
 	if err != nil {
