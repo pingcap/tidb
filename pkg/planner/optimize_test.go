@@ -30,20 +30,18 @@ func TestTiFlashOnlyAlternative(t *testing.T) {
 		}
 	}
 	require.NotNil(t, round.setup)
+	require.NotNil(t, round.checkWinner)
+	require.Equal(t, round.name, alternativeRounds[len(alternativeRounds)-1].name)
 	sv := variable.NewSessionVars(nil)
 	sv.EnableAlternativeLogicalPlans = true
 	sv.IsolationReadEngines = map[kv.StoreType]struct{}{kv.TiKV: {}, kv.TiFlash: {}}
-	require.False(t, round.enabled(sv))
-	sv.StmtCtx.AlternativeLogicalPlanNeedsTiFlashRound = true
 	require.True(t, round.enabled(sv))
 	sv.StmtCtx.AlternativeLogicalPlanMissingTiFlashPath = true
 	require.False(t, round.enabled(sv))
 	sv.StmtCtx.ResetAlternativeLogicalPlanSignals()
-	sv.StmtCtx.AlternativeLogicalPlanNeedsTiFlashRound = true
 	sv.StmtCtx.AlternativeLogicalPlanHasStoreTypeHint = true
 	require.False(t, round.enabled(sv))
 	sv.StmtCtx.ResetAlternativeLogicalPlanSignals()
-	sv.StmtCtx.AlternativeLogicalPlanNeedsTiFlashRound = true
 	require.True(t, round.enabled(sv))
 	sv.EnableAlternativeLogicalPlans = false
 	require.False(t, round.enabled(sv))
