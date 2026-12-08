@@ -6251,6 +6251,8 @@ dependencies = [
  "tidb-infoschema-issyncer",
  "tidb-jemalloc",
  "tidb-kv",
+ "tidb-log",
+ "tidb-logutil",
  "tidb-model",
  "tidb-syssession",
 ]

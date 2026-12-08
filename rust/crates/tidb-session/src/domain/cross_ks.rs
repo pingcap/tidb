@@ -305,14 +305,19 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         self.resources.coordinator.clone()
     }
 
-    /// Go `SessionManager.close`: pool, loops, registration, schema lease, store.
-    pub fn close(&self) {
+    /// Go `SessionManager.close(afterWorkersStopped)`: pool, loops, the
+    /// caller's hook (which hides the drained runtime), registration, schema
+    /// lease, store.
+    pub fn close(&self, after_workers_stopped: Option<&dyn Fn()>) {
         let mut workers = self.workers.lock().unwrap();
         let Some(mut active) = workers.take() else {
             return;
         };
         self.pool.close();
         active.stop();
+        if let Some(after_workers_stopped) = after_workers_stopped {
+            after_workers_stopped();
+        }
         if let Some(etcd) = &self.ddl_client.etcd {
             etcd.close();
         }
@@ -362,8 +367,8 @@ impl<S: StoreClient + Send + 'static>
         Self::info_cache(self)
     }
     /// Go `SessionManager.close`.
-    fn close(&self) {
-        Self::close(self);
+    fn close(&self, after_workers_stopped: Option<&dyn Fn()>) {
+        Self::close(self, after_workers_stopped);
     }
 }
 impl<S: StoreClient> Drop for SessionManager<S> {
@@ -588,7 +593,7 @@ mod live_tests {
                 panic!("runtime must be reused")
             })
             .unwrap();
-        second.release();
+        second.release(false);
         let pool = handle.sys_session_pool();
         let session = pool.get().unwrap();
         let marker = format!(
@@ -609,7 +614,7 @@ mod live_tests {
             Ok(())
         }).unwrap();
         pool.put(&session);
-        handle.release();
+        handle.release(false);
         manager.close();
         let after = registrations();
         assert!(

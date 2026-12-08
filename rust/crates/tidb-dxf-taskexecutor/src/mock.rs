@@ -421,7 +421,8 @@ impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for MockRuntimeHandle {
 }
 
 impl tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext> for MockRuntimeHandle {
-    fn release(&self) {
+    fn release(&self, close_if_idle: bool) {
+        assert!(!close_if_idle, "Go expects Release(false)");
         self.released.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     fn as_runtime(self: Arc<Self>) -> Arc<dyn tidb_domain_sqlsvrapi::Runtime<dyn SessionContext>> {

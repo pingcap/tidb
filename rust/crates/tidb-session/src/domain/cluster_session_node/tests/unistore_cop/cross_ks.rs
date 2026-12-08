@@ -178,7 +178,7 @@ fn test_manager() {
         .get_latest()
         .schema_by_name("test")
         .is_none());
-    runtime.close();
+    runtime.close(None);
     assert_eq!(runtime.coordinator().internal_session_count(), 0);
     rows(&mut ordinary, "select count(1) from mysql.tidb_import_jobs");
 }
@@ -300,7 +300,7 @@ fn test_domain_alter_table_mode_in_keyspace_submit_only() {
             .unwrap_err(),
         "context deadline exceeded"
     );
-    runtime.close();
+    runtime.close(None);
 }
 
 /// Go `TestDomainAcquireKSRuntimeHandle`: independently opened named stores,
@@ -413,8 +413,8 @@ fn test_domain_acquire_ks_runtime_handle() {
         })
         .unwrap();
     pool.put(&session);
-    handle.release();
-    second.release();
+    handle.release(false);
+    second.release(false);
     serving.factory().get_cross_ks_mgr().unwrap().close();
     assert!(pool.get().is_err());
     rows(&mut ordinary, "select count(1) from mysql.tidb_import_jobs");
@@ -703,7 +703,7 @@ fn test_manager_etcd() {
         .unwrap();
     drop(unblock);
     drop(hook);
-    runtime.close();
+    runtime.close(None);
     assert!(pool.get().is_err());
     assert!(observer.get(server_key.as_bytes()).unwrap().is_none());
     assert!(observer.get(schema_key.as_bytes()).unwrap().is_none());

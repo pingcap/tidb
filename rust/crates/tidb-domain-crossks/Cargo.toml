@@ -16,6 +16,8 @@ tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-log = { path = "../tidb-log" }
+tidb-logutil = { path = "../tidb-logutil" }
 tidb-syssession = { path = "../tidb-syssession" }
 
 [dev-dependencies]
