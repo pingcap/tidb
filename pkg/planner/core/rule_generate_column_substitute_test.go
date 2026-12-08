@@ -53,6 +53,29 @@ func TestTextLowerPrefixLikeGeneratedColumnSubstitution(t *testing.T) {
 	tk.MustQuery("select id from t where lower(body) like 'ⱥ%'").Check(testkit.Rows("7"))
 	tk.MustQuery("select id from t where lower(body) not like 'admiral-100004%' order by id").Check(testkit.Rows("3", "7"))
 
+	// A NOT NULL generated column can serve prefix searches only when
+	// LOWER cannot receive NULL, even if its return type is marked nullable.
+	for _, tc := range []struct {
+		table, nullability string
+		wantRange          bool
+	}{
+		{"required_body", "not null", true},
+		{"optional_body", "null", false},
+	} {
+		tk.MustExec("create table " + tc.table + " (body text " + tc.nullability +
+			", lower_body text as (lower(body)) virtual not null, key idx(lower_body(50))) charset=utf8mb4 collate=utf8mb4_bin")
+		tk.MustExec("insert into " + tc.table + " (body) values ('ABC'), ('other')")
+		query := "select body from " + tc.table + " force index(idx) where lower(body) like 'abc%'"
+		plan := fmt.Sprint(tk.MustQuery("explain format='brief' " + query).Rows())
+		if tc.wantRange {
+			require.Contains(t, plan, "IndexRangeScan")
+			require.Contains(t, plan, `["abc","abd")`)
+		} else {
+			require.NotContains(t, plan, "IndexRangeScan")
+		}
+		tk.MustQuery(query).Check(testkit.Rows("ABC"))
+	}
+
 	// LOWER can increase the byte length. A suffix search must see the bytes
 	// beyond the generated TEXT column's truncation boundary.
 	tk.MustExec("set sql_mode = ''")

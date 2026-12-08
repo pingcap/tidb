@@ -93,8 +93,15 @@ func collectGenerateColumn(lp base.LogicalPlan, exprToColumn, prefixLikeColumns 
 					continue
 				}
 				if col.GetType(ectx).PartialEqual(col.VirtualExpr.GetType(ectx), lp.SCtx().GetSessionVars().EnableUnsafeSubstitute) {
+					// INSERT IGNORE can coerce NULL to a zero value in a NOT NULL generated
+					// column. Such a column cannot substitute for the nullable expression.
+					if mysql.HasNotNullFlag(col.GetType(ectx).GetFlag()) && !mysql.HasNotNullFlag(col.VirtualExpr.GetType(ectx).GetFlag()) {
+						continue
+					}
 					addGenerateColumn(ectx, exprToColumn, col)
 				} else if prefixLikeColumns != nil && p.Index.Tp == model.IndexTypeBtree && isTextLowerColumn(ectx, col) {
+					// LOWER can have nullable return metadata even for NOT NULL input.
+					// isTextLowerColumn checks the input directly.
 					addGenerateColumn(ectx, prefixLikeColumns, col)
 				}
 			}
@@ -155,12 +162,6 @@ func textLikePrefixLength(like *expression.ScalarFunction) int {
 // The canonical column is the one with the smallest UniqueID, i.e. the one declared earliest on
 // the table, so the choice is stable across plan builds.
 func addGenerateColumn(ectx expression.EvalContext, exprToColumn ExprColumnMap, col *expression.Column) {
-	// INSERT IGNORE can coerce NULL to a zero value in a NOT NULL generated
-	// column. Such a column cannot substitute for the nullable expression.
-	if mysql.HasNotNullFlag(col.GetType(ectx).GetFlag()) && !mysql.HasNotNullFlag(col.VirtualExpr.GetType(ectx).GetFlag()) {
-		return
-	}
-
 	for candidateExpr, existing := range exprToColumn {
 		if !existing.EqualByExprAndID(ectx, col) {
 			continue
