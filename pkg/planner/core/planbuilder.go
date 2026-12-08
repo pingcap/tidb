@@ -211,6 +211,8 @@ const (
 type PlanBuilder struct {
 	// buildDepth is the depth of the running Build calls.
 	buildDepth int
+	// hasUnboundParams is set on the builder validating a parameterized PREPARE.
+	hasUnboundParams bool
 	// maskingSources owns the sources recorded for the result expressions of
 	// the statement being built, see expressionRewriter.maskingSource.
 	maskingSources *expression.SubstituteSources
@@ -6271,9 +6273,15 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 	var targetPlan base.Plan
 	if explain.Stmt != nil && !explain.Explore {
 		nodeW := resolve.NewNodeWWithCtx(explain.Stmt, b.resolveCtx)
-		if stmtCtx.ExplainFormat == types.ExplainFormatPlanCache {
+		switch {
+		case b.hasUnboundParams:
+			// TODO(tidb#74342): Revisit this workaround when FTS score binding handles
+			// zero-row plans. Optimizing here can fold a placeholder NULL into an
+			// empty scan before the matching score projection is bound.
+			targetPlan, err = b.Build(ctx, nodeW)
+		case stmtCtx.ExplainFormat == types.ExplainFormatPlanCache:
 			targetPlan, _, err = OptimizeAstNode(ctx, sctx, nodeW, b.is)
-		} else {
+		default:
 			targetPlan, _, err = OptimizeAstNodeNoCache(ctx, sctx, nodeW, b.is)
 		}
 		if err != nil {
