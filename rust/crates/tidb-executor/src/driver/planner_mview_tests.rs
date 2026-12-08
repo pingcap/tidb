@@ -1085,3 +1085,70 @@ fn test_build_complete_diff_source_extra_handle_keeps_row_id_projection() {
     assert_eq!(1, res.current_handle_cols.get_col(0).index);
     assert!(!res.current_row_offsets.contains(&(res.current_handle_cols.get_col(0).index as usize)));
 }
+
+/// Go master `testBuildCompleteDiffSourceStringPayload` (c347025e200):
+/// group identity follows the declared collation, while string payloads
+/// compare `HEX` values so a change of bytes between equal-collating
+/// strings is detected.
+#[test]
+fn test_build_complete_diff_source_string_payload() {
+    let base = table(31, "t_string_diff", vec![mk_col(1, "g", 0, FieldTypeCode::Varchar), mk_col(2, "v", 1, FieldTypeCode::Varchar)]);
+    let mv = mview_table(
+        32,
+        "mv_string_diff",
+        vec![
+            mk_col(1, "g", 0, FieldTypeCode::Varchar),
+            mk_col(2, "cnt", 1, FieldTypeCode::LongLong),
+            mk_col(3, "mn", 2, FieldTypeCode::Varchar),
+            mk_col(4, "mx", 3, FieldTypeCode::Varchar),
+        ],
+        vec![base.id],
+        "select g, count(*), min(v), max(v) from t_string_diff group by g",
+    );
+    for tbl in [&base, &mv] {
+        for col in tbl.columns.iter_deref() {
+            let mut col = col.write();
+            if col.field_type.eval_type() == tidb_datatype::EvalType::String {
+                col.field_type.set_collation_name("utf8mb4_general_ci");
+            }
+        }
+    }
+    col_at(&mv, 1).write().field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    col_at(&mv, 3).write().field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    let is = mock_info_schema(&[&base, &mv]);
+    let res = mview::build_complete_diff_source(&parse, &is, &mv).unwrap();
+
+    // Group identity still follows the declared collation.
+    let join_predicates = collect_and_predicates(res.diff_source_select.from.as_ref().unwrap().on.as_ref().expect("on"));
+    assert_eq!(join_predicates.len(), 1);
+    assert_eq!(*join_predicates[0].0, tidb_ast::BinaryOp::NullEq);
+    assert_eq!(column_name_ref(join_predicates[0].1).1, "g");
+
+    let Some(Expr::Binary(_, _, changed)) = res.diff_source_select.where_clause.as_ref() else {
+        panic!("where is not a binary operation: {:?}", res.diff_source_select.where_clause);
+    };
+    let Expr::Unary(_, changed) = &**changed else {
+        panic!("not a unary operation: {changed:?}");
+    };
+    let mut inner = &**changed;
+    while let Expr::Paren(expr) = inner {
+        inner = expr;
+    }
+    let predicates = collect_and_predicates(inner);
+    assert_eq!(predicates.len(), 3);
+    assert_eq!(*predicates[0].0, tidb_ast::BinaryOp::Eq);
+    assert_eq!(column_name_ref(predicates[0].1).1, "cnt");
+    for (i, name) in ["mn", "mx"].into_iter().enumerate() {
+        let (op, l, r) = predicates[i + 1];
+        let want = if name == "mn" { tidb_ast::BinaryOp::NullEq } else { tidb_ast::BinaryOp::Eq };
+        assert_eq!(*op, want, "{name}");
+        for side in [l, r] {
+            let Expr::Func { name: func, args, .. } = side else {
+                panic!("{name} must compare stored string bytes: {side:?}");
+            };
+            assert_eq!(tidb_hack::go_to_lower(func), "hex");
+            assert_eq!(args.len(), 1);
+            assert_eq!(column_name_ref(&args[0]).1, name);
+        }
+    }
+}

@@ -1903,7 +1903,15 @@ fn build_complete_diff_payload_eq_expr(
         let col = col.read();
         let col_name = col.name.original();
         let op = if tidb_mysql::types::has_not_null_flag(col.field_type.flags() as usize) { "=" } else { "<=>" };
-        let eq = binary(op, &qual_col_expr(recomputed_alias, col_name), &qual_col_expr(current_alias, col_name));
+        let (mut left, mut right) = (qual_col_expr(recomputed_alias, col_name), qual_col_expr(current_alias, col_name));
+        // Go master (c347025e200): string payloads compare HEX values to
+        // detect changed bytes while keeping the filter compatible with
+        // TiFlash.
+        if col.field_type.eval_type() == tidb_datatype::EvalType::String {
+            left = format!("HEX({left})");
+            right = format!("HEX({right})");
+        }
+        let eq = binary(op, &left, &right);
         expr = Some(match expr {
             None => eq,
             Some(expr) => and_expr(&expr, &eq),
