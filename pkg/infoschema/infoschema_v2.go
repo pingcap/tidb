@@ -224,8 +224,10 @@ func (isd *Data) addSpecialDB(di *model.DBInfo, tables *schemaTables) {
 
 func (isd *Data) addDB(schemaVersion int64, dbInfo *model.DBInfo) {
 	dbInfo.Deprecated.Tables = nil
+	isd.writeMu.Lock()
 	btreeSet(&isd.schemaID2Name, schemaIDName{schemaVersion: schemaVersion, id: dbInfo.ID, name: dbInfo.Name})
 	btreeSet(&isd.schemaMap, schemaItem{schemaVersion: schemaVersion, dbInfo: dbInfo})
+	isd.writeMu.Unlock()
 }
 
 func hasTableInfoResident(bt *btree.BTreeG[tableInfoItem], dbName ast.CIStr, tableID, schemaVersion int64) bool {
@@ -262,8 +264,10 @@ func (isd *Data) remove(item tableItem) {
 
 func (isd *Data) deleteDB(dbInfo *model.DBInfo, schemaVersion int64) {
 	item := schemaItem{schemaVersion: schemaVersion, dbInfo: dbInfo, tomb: true}
+	isd.writeMu.Lock()
 	btreeSet(&isd.schemaMap, item)
 	btreeSet(&isd.schemaID2Name, schemaIDName{schemaVersion: schemaVersion, id: dbInfo.ID, name: dbInfo.Name, tomb: true})
+	isd.writeMu.Unlock()
 }
 
 type referredForeignKeysHelper struct {
@@ -497,62 +501,69 @@ func gcCollectTableInfoResident(bt *btree.BTreeG[tableInfoItem], cutVer int64, m
 	)
 }
 
-func (isd *Data) gcOldTableInfoResidentVersion(schemaVersion int64) int {
-	dels := gcCollectTableInfoResident(isd.tableInfoResident.Load(), schemaVersion, 1024)
+func gcBTree[T any](mu *sync.Mutex, ptr *atomic.Pointer[btree.BTreeG[T]], dels []T) int {
 	if len(dels) == 0 {
 		return 0
 	}
-	isd.writeMu.Lock()
-	newTree := isd.tableInfoResident.Load().Clone()
+	mu.Lock()
+	newTree := ptr.Load().Clone()
 	deleted := 0
 	for _, item := range dels {
 		if _, ok := newTree.Delete(item); ok {
 			deleted++
 		}
 	}
-	isd.tableInfoResident.Store(newTree)
-	isd.writeMu.Unlock()
+	ptr.Store(newTree)
+	mu.Unlock()
 	return deleted
+}
+
+func (isd *Data) gcOldTableInfoResidentVersion(schemaVersion int64) int {
+	dels := gcCollectTableInfoResident(isd.tableInfoResident.Load(), schemaVersion, 1024)
+	return gcBTree(&isd.writeMu, &isd.tableInfoResident, dels)
+}
+
+func gcCollectPartitionItem(bt *btree.BTreeG[partitionItem], cutVer int64, maxItems int) []partitionItem {
+	return gcCollectOldItems(
+		bt, cutVer, maxItems,
+		func(a, b partitionItem) bool { return a.partitionID == b.partitionID },
+		func(item partitionItem) int64 { return item.schemaVersion },
+		func(item partitionItem) bool { return item.tomb },
+	)
+}
+
+func gcCollectSchemaItem(bt *btree.BTreeG[schemaItem], cutVer int64, maxItems int) []schemaItem {
+	return gcCollectOldItems(
+		bt, cutVer, maxItems,
+		func(a, b schemaItem) bool { return a.Name() == b.Name() },
+		func(item schemaItem) int64 { return item.schemaVersion },
+		func(item schemaItem) bool { return item.tomb },
+	)
+}
+
+func gcCollectSchemaIDName(bt *btree.BTreeG[schemaIDName], cutVer int64, maxItems int) []schemaIDName {
+	return gcCollectOldItems(
+		bt, cutVer, maxItems,
+		func(a, b schemaIDName) bool { return a.id == b.id },
+		func(item schemaIDName) int64 { return item.schemaVersion },
+		func(item schemaIDName) bool { return item.tomb },
+	)
 }
 
 // gcCollectReferredForeignKeyItem returns up to maxItems old referredForeignKeyItem versions for GC.
 func gcCollectReferredForeignKeyItem(bt *btree.BTreeG[*referredForeignKeyItem], cutVer int64, maxItems int) []*referredForeignKeyItem {
-	var dels []*referredForeignKeyItem
-	var prev *referredForeignKeyItem
-	bt.Descend(func(item *referredForeignKeyItem) bool {
-		if item.schemaVersion < cutVer &&
-			prev != nil &&
-			prev.dbName == item.dbName &&
-			prev.tableName == item.tableName &&
-			prev.schemaVersion < cutVer {
-			dels = append(dels, item)
-			if len(dels) >= maxItems {
-				return false
-			}
-		}
-		prev = item
-		return true
-	})
-	return dels
+	return gcCollectOldItems(
+		bt, cutVer, maxItems,
+		func(a, b *referredForeignKeyItem) bool { return a.dbName == b.dbName && a.tableName == b.tableName },
+		func(item *referredForeignKeyItem) int64 { return item.schemaVersion },
+		func(item *referredForeignKeyItem) bool { return item.tomb },
+	)
 }
 
 // gcOldFKVersion performs GC of old referredForeignKeyItem entries up to maxItems.
 func (isd *Data) gcOldFKVersion(schemaVersion int64) int {
 	rfDels := gcCollectReferredForeignKeyItem(isd.referredForeignKeys.Load(), schemaVersion, 1024)
-	if len(rfDels) == 0 {
-		return 0
-	}
-	isd.writeMu.Lock()
-	rfNew := isd.referredForeignKeys.Load().Clone()
-	deleted := 0
-	for _, fk := range rfDels {
-		if _, ok := rfNew.Delete(fk); ok {
-			deleted++
-		}
-	}
-	isd.referredForeignKeys.Store(rfNew)
-	isd.writeMu.Unlock()
-	return deleted
+	return gcBTree(&isd.writeMu, &isd.referredForeignKeys, rfDels)
 }
 
 // GCOldVersion compacts btree nodes by removing items older than schema version.
@@ -560,38 +571,21 @@ func (isd *Data) gcOldFKVersion(schemaVersion int64) int {
 func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
 	deleted := 0
 
-	if delsByName := gcCollectTableItem(isd.byName.Load(), schemaVersion, 1024); len(delsByName) > 0 {
-		isd.writeMu.Lock()
-		byNameNew := isd.byName.Load().Clone()
-		for _, ti := range delsByName {
-			if _, ok := byNameNew.Delete(ti); ok {
-				deleted++
-			}
-		}
-		isd.byName.Store(byNameNew)
-		isd.writeMu.Unlock()
-	}
+	delsByName := gcCollectTableItem(isd.byName.Load(), schemaVersion, 1024)
+	deleted += gcBTree(&isd.writeMu, &isd.byName, delsByName)
 
-	if delsByID := gcCollectTableItemByID(isd.byID.Load(), schemaVersion, 1024); len(delsByID) > 0 {
-		isd.writeMu.Lock()
-		byIDNew := isd.byID.Load().Clone()
-		for _, ti := range delsByID {
-			if _, ok := byIDNew.Delete(ti); ok {
-				deleted++
-			}
-		}
-		isd.byID.Store(byIDNew)
-		isd.writeMu.Unlock()
-		for _, ti := range delsByID {
-			if !ti.tomb {
-				isd.tableCache.Remove(tableCacheKey{ti.tableID, ti.schemaVersion})
-			}
+	delsByID := gcCollectTableItemByID(isd.byID.Load(), schemaVersion, 1024)
+	deleted += gcBTree(&isd.writeMu, &isd.byID, delsByID)
+	for _, ti := range delsByID {
+		if !ti.tomb {
+			isd.tableCache.Remove(tableCacheKey{ti.tableID, ti.schemaVersion})
 		}
 	}
 
 	deleted += isd.gcOldTableInfoResidentVersion(schemaVersion)
-
-	// collect and remove old referredForeignKeyItems
+	deleted += gcBTree(&isd.writeMu, &isd.pid2tid, gcCollectPartitionItem(isd.pid2tid.Load(), schemaVersion, 1024))
+	deleted += gcBTree(&isd.writeMu, &isd.schemaMap, gcCollectSchemaItem(isd.schemaMap.Load(), schemaVersion, 1024))
+	deleted += gcBTree(&isd.writeMu, &isd.schemaID2Name, gcCollectSchemaIDName(isd.schemaID2Name.Load(), schemaVersion, 1024))
 	_ = isd.gcOldFKVersion(schemaVersion)
 
 	return deleted, int64(isd.byName.Load().Len())
@@ -1417,6 +1411,7 @@ func (is *infoschemaV2) SchemaByName(schema ast.CIStr) (val *model.DBInfo, ok bo
 		return schTbls.dbInfo, ok
 	}
 
+	is.keepAlive()
 	var dbInfo model.DBInfo
 	dbInfo.Name = schema
 	is.Data.schemaMap.Load().DescendLessOrEqual(schemaItem{
@@ -1440,6 +1435,7 @@ func (is *infoschemaV2) SchemaByName(schema ast.CIStr) (val *model.DBInfo, ok bo
 }
 
 func (is *infoschemaV2) allSchemas(visit func(*model.DBInfo)) {
+	is.keepAlive()
 	var last *model.DBInfo
 	is.Data.schemaMap.Load().Descend(func(item schemaItem) bool {
 		if item.schemaVersion > is.infoSchema.schemaMetaVersion {
@@ -1526,6 +1522,7 @@ func (is *infoschemaV2) TableIDByPartitionID(partitionID int64) (tableID int64, 
 }
 
 func (is *infoschemaV2) FindTableByPartitionID(partitionID int64) (table.Table, *model.DBInfo, *model.PartitionDefinition) {
+	is.keepAlive()
 	pi, ok := is.searchPartitionItemByPartitionID(partitionID)
 	if !ok {
 		return nil, nil, nil
@@ -1578,6 +1575,7 @@ func (is *infoschemaV2) SchemaByID(id int64) (*model.DBInfo, bool) {
 		}
 		return st.dbInfo, true
 	}
+	is.keepAlive()
 	var ok bool
 	var name ast.CIStr
 	is.Data.schemaID2Name.Load().DescendLessOrEqual(schemaIDName{
@@ -1884,9 +1882,11 @@ func (b *Builder) applyDropTableV2(diff *model.SchemaDiff, dbInfo *model.DBInfo,
 	b.infoschemaV2.Data.deleteReferredForeignKeys(dbInfo.Name, tblInfo, diff.Version)
 
 	if pi := table.Meta().GetPartitionInfo(); pi != nil {
+		b.infoData.writeMu.Lock()
 		for _, def := range pi.Definitions {
 			btreeSet(&b.infoData.pid2tid, partitionItem{def.ID, diff.Version, table.Meta().ID, true})
 		}
+		b.infoData.writeMu.Unlock()
 	}
 
 	b.infoData.remove(tableItem{

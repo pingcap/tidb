@@ -1352,4 +1352,100 @@ func TestGCOldVersionTruncateAndResident(t *testing.T) {
 	require.Greater(t, gcRuns.Load(), int64(0))
 	data.GCOldVersion(ver + 1)
 	require.Equal(t, 1, data.tableInfoResident.Load().Len())
+
+	// 6. Partitioned table truncate and drop database: pid2tid, schemaMap, and schemaID2Name are GC'd.
+	tempDBName := ast.NewCIStr("tempdb")
+	tempDB := internal.MockDBInfo(t, r.Store(), tempDBName.O)
+	internal.AddDB(t, r.Store(), tempDB)
+	ver += 2
+	txn, err = r.Store().Begin()
+	require.NoError(t, err)
+	_, err = builder.ApplyDiff(meta.NewMutator(txn), &model.SchemaDiff{
+		Type:     model.ActionCreateSchema,
+		Version:  ver,
+		SchemaID: tempDB.ID,
+	})
+	require.NoError(t, err)
+
+	partTbl := internal.MockTableInfo(t, r.Store(), "t_part")
+	partTbl.Partition = &model.PartitionInfo{
+		Definitions: []model.PartitionDefinition{
+			{ID: 5001, Name: ast.NewCIStr("p0")},
+			{ID: 5002, Name: ast.NewCIStr("p1")},
+		},
+		Enable:   true,
+		DDLState: model.StatePublic,
+	}
+	internal.AddTable(t, r.Store(), tempDB.ID, partTbl)
+	ver++
+	txn, err = r.Store().Begin()
+	require.NoError(t, err)
+	_, err = builder.ApplyDiff(meta.NewMutator(txn), &model.SchemaDiff{
+		Type:     model.ActionCreateTable,
+		Version:  ver,
+		SchemaID: tempDB.ID,
+		TableID:  partTbl.ID,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, data.pid2tid.Load().Len())
+
+	// Truncate partitioned table with new partition IDs.
+	newPartTbl := internal.MockTableInfo(t, r.Store(), "t_part")
+	newPartTbl.Partition = &model.PartitionInfo{
+		Definitions: []model.PartitionDefinition{
+			{ID: 5003, Name: ast.NewCIStr("p0")},
+			{ID: 5004, Name: ast.NewCIStr("p1")},
+		},
+		Enable:   true,
+		DDLState: model.StatePublic,
+	}
+	internal.AddTable(t, r.Store(), tempDB.ID, newPartTbl)
+	ver++
+	txn, err = r.Store().Begin()
+	require.NoError(t, err)
+	m = meta.NewMutator(txn)
+	require.NoError(t, m.DropTableOrView(tempDB.ID, partTbl.ID))
+	_, err = builder.ApplyDiff(m, &model.SchemaDiff{
+		Type:        model.ActionTruncateTable,
+		Version:     ver,
+		SchemaID:    tempDB.ID,
+		TableID:     newPartTbl.ID,
+		OldSchemaID: tempDB.ID,
+		OldTableID:  partTbl.ID,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 6, data.pid2tid.Load().Len())
+
+	data.GCOldVersion(ver + 1)
+	require.Equal(t, 2, data.pid2tid.Load().Len())
+	v2.base().schemaMetaVersion = ver + 1
+	gotPartTbl, gotPartDB, gotPartDef := v2.FindTableByPartitionID(5003)
+	require.NotNil(t, gotPartTbl)
+	require.Equal(t, newPartTbl.ID, gotPartTbl.Meta().ID)
+	require.Equal(t, tempDB.ID, gotPartDB.ID)
+	require.Equal(t, int64(5003), gotPartDef.ID)
+	gotOldPartTbl, _, _ := v2.FindTableByPartitionID(5001)
+	require.Nil(t, gotOldPartTbl)
+
+	// Drop tempDB and verify schemaMap / schemaID2Name reclaim its entries.
+	ver += 2
+	txn, err = r.Store().Begin()
+	require.NoError(t, err)
+	_, err = builder.ApplyDiff(meta.NewMutator(txn), &model.SchemaDiff{
+		Type:     model.ActionDropSchema,
+		Version:  ver,
+		SchemaID: tempDB.ID,
+	})
+	require.NoError(t, err)
+	data.GCOldVersion(ver + 1)
+	require.Equal(t, 1, data.schemaMap.Load().Len())
+	require.Equal(t, 1, data.schemaID2Name.Load().Len())
+	v2.base().schemaMetaVersion = ver + 1
+	_, ok = v2.SchemaByName(tempDBName)
+	require.False(t, ok)
+	_, ok = v2.SchemaByID(tempDB.ID)
+	require.False(t, ok)
+	gotDB, ok := v2.SchemaByName(dbName)
+	require.True(t, ok)
+	require.Equal(t, dbInfo.ID, gotDB.ID)
 }
