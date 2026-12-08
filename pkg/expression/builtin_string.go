@@ -3882,7 +3882,8 @@ func (b *builtinFormatWithLocaleSig) evalString(ctx EvalContext, row chunk.Row) 
 	formatString, found, err := mysql.FormatByLocale(x, d, locale)
 	// If locale was not NULL and not found, warn unknown locale.
 	if !isNull && !found {
-		tc.AppendWarning(errUnknownLocale.FastGenByArgs(locale))
+		// locale may alias the input chunk; HackedStr freezes it when the warning is built.
+		tc.AppendWarning(errUnknownLocale.FastGenByArgs(types.HackedStr(locale)))
 	}
 	return formatString, false, err
 }
@@ -4525,7 +4526,8 @@ func (b *builtinWeightStringSig) evalString(ctx EvalContext, row chunk.Row) (str
 		if b.length < lenStr {
 			tpInfo := fmt.Sprintf("BINARY(%d)", b.length)
 			tc := typeCtx(ctx)
-			tc.AppendWarning(errTruncatedWrongValue.FastGenByArgs(tpInfo, str))
+			// str may alias the input chunk; HackedStr freezes it when the warning is built.
+			tc.AppendWarning(errTruncatedWrongValue.FastGenByArgs(tpInfo, types.HackedStr(str)))
 			str = str[:b.length]
 		} else if b.length > lenStr {
 			if uint64(b.length-lenStr) > b.maxAllowedPacket {

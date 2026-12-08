@@ -3180,3 +3180,37 @@ func TestFormatWithLocale(t *testing.T) {
 		}
 	}
 }
+
+// The warning arguments of WEIGHT_STRING and FORMAT must not alias the input chunk,
+// otherwise SHOW WARNINGS reports a value from a later row once the chunk is reused.
+func TestStringWarningArgsDoNotAliasChunk(t *testing.T) {
+	ctx := createContext(t)
+	strTp := types.NewFieldType(mysql.TypeVarchar)
+	col := &Column{Index: 0, RetType: strTp}
+
+	check := func(f builtinFunc, first, second, want string) {
+		chk := chunk.NewChunkWithCapacity([]*types.FieldType{strTp}, 1)
+		chk.AppendString(0, first)
+		ctx.GetSessionVars().StmtCtx.ResetForRetry()
+		_, err := evalBuiltinFunc(f, ctx, chk.GetRow(0))
+		require.NoError(t, err)
+		warnings := ctx.GetSessionVars().StmtCtx.GetWarnings()
+		require.Len(t, warnings, 1)
+		before := warnings[0].Err.Error()
+		require.Contains(t, before, want)
+
+		chk.Reset()
+		chk.AppendString(0, second)
+		require.Equal(t, before, ctx.GetSessionVars().StmtCtx.GetWarnings()[0].Err.Error())
+	}
+
+	padding := datumsToConstants([]types.Datum{types.NewDatum("BINARY"), types.NewDatum(2)})
+	f, err := funcs[ast.WeightString].getFunction(ctx, []Expression{col, padding[0], padding[1]})
+	require.NoError(t, err)
+	check(f, "A"+strings.Repeat("x", 31), "B"+strings.Repeat("y", 31), "'A"+strings.Repeat("x", 31)+"'")
+
+	args := datumsToConstants([]types.Datum{types.NewDatum(1234.5), types.NewDatum(1)})
+	f, err = funcs[ast.Format].getFunction(ctx, []Expression{args[0], args[1], col})
+	require.NoError(t, err)
+	check(f, "xx_AAAAAAAA", "yy_BBBBBBBB", "xx_AAAAAAAA")
+}
