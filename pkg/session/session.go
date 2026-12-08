@@ -6083,6 +6083,15 @@ func (s *session) DecodeStates(ctx context.Context,
 		}
 	}
 
+	// SetSystemVar restores SnapshotTS without loading the corresponding schema.
+	if _, ok := sessionStates.SystemVars[vardef.TiDBSnapshot]; ok && s.sessionVars.SnapshotTS != 0 {
+		snapInfo, err := domain.GetDomain(s).GetHistoricalInfoSchema(s.sessionVars.SnapshotTS)
+		if err != nil {
+			return err
+		}
+		s.sessionVars.SnapshotInfoschema = temptable.AttachLocalTemporaryTableInfoSchema(s, snapInfo)
+	}
+
 	// Put resource group privilege check from sessionVars to session to avoid circular dependency.
 	if sessionStates.ResourceGroupName != s.sessionVars.ResourceGroupName {
 		hasPriv := true

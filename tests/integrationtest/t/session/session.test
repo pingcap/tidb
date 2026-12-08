@@ -142,3 +142,22 @@ show warnings;
 -- error 1064
 VALUES ( ('foo'), ROW('bar') );
 show warnings;
+
+# TestSessionStatesSnapshotSchema
+insert into mysql.tidb values ('tikv_gc_safe_point', '20160102-15:04:05 -0700', '') on duplicate key update variable_value='20160102-15:04:05 -0700';
+create table test.migration_snapshot_schema (id int primary key, old_value int not null);
+insert into test.migration_snapshot_schema values (1, 11), (2, 22);
+begin;
+select id from test.migration_snapshot_schema order by id;
+set @snapshot_ts = @@tidb_current_ts;
+commit;
+drop table test.migration_snapshot_schema;
+create table test.migration_snapshot_schema (id int primary key, old_value int not null, new_only int not null);
+insert into test.migration_snapshot_schema values (99, 999, 777);
+set @restore_snapshot_sql = concat('set session_states ''{"sys-vars":{"tidb_snapshot":"', @snapshot_ts, '"},"status":2}''');
+prepare restore_snapshot from @restore_snapshot_sql;
+execute restore_snapshot;
+select * from test.migration_snapshot_schema order by id;
+set tidb_snapshot='';
+deallocate prepare restore_snapshot;
+drop table test.migration_snapshot_schema;
