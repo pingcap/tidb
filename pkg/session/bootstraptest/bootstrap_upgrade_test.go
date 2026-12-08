@@ -1372,6 +1372,7 @@ func TestAutoAnalyzeConcurrencyDefaultOnlyAffectsFreshBootstrap(t *testing.T) {
 	testkit.NewTestKit(t, store).MustQuery("select variable_value from mysql.global_variables where variable_name='tidb_auto_analyze_concurrency'").Check(testkit.Rows("8"))
 }
 
+<<<<<<< HEAD:pkg/session/bootstraptest/bootstrap_upgrade_test.go
 func TestDefaultAnalyzeBackgroundOnlyAffectsFreshBootstrap(t *testing.T) {
 	store, dom := session.CreateStoreAndBootstrap(t)
 	defer func() { require.NoError(t, store.Close()) }()
@@ -1404,6 +1405,222 @@ func TestDefaultAnalyzeBackgroundOnlyAffectsFreshBootstrap(t *testing.T) {
 // TestMaskingPolicyUpgrade checks both a recent release and an older release
 // whose upgrade DDL changes system columns before version234 is reached.
 func TestMaskingPolicyUpgrade(t *testing.T) {
+=======
+func TestBootstrapInNextGenInvalidSystemTable(t *testing.T) {
+	if kerneltype.IsClassic() {
+		t.Skip("this is only checked in next-gen kernel")
+	}
+	testenv.SetGOMAXPROCSForTest()
+	if kerneltype.IsNextGen() {
+		testenv.UpdateConfigForNextgen(t)
+	}
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/session/mockCreateSystemTableSQL", func(tbl *session.TableBasicInfo) {
+		tbl.SQL = "create table t(id int primary key) partition by hash(id) partitions 4"
+	})
+	store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, store.Close())
+	})
+	_, err = session.BootstrapSession(store)
+	require.ErrorContains(t, err, "system table should not be partitioned table")
+}
+
+// TestUpgradeVersion256PlanCacheSkipStatsOnBinding verifies that upgradeToVer256
+// correctly initializes tidb_plan_cache_skip_stats_on_binding to ON when upgrading
+// from a cluster at version 255 where the variable did not yet exist.
+func TestUpgradeVersion256PlanCacheSkipStatsOnBinding(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("Skip this case because there is no upgrade in the first release of next-gen kernel")
+	}
+
+	ctx := context.Background()
+	store, dom := session.CreateStoreAndBootstrap(t)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	seV255 := session.CreateSessionAndSetID(t, store)
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	err = m.FinishBootstrap(int64(255))
+	require.NoError(t, err)
+	err = txn.Commit(context.Background())
+	require.NoError(t, err)
+	revertVersionAndVariables(t, seV255, 255)
+
+	// Remove the variable to simulate a pre-256 cluster where it didn't exist yet.
+	session.MustExec(t, seV255, "DELETE FROM mysql.global_variables WHERE variable_name='tidb_plan_cache_skip_stats_on_binding'")
+	session.MustExec(t, seV255, "commit")
+
+	store.SetOption(session.StoreBootstrappedKey, nil)
+	ver, err := session.GetBootstrapVersion(seV255)
+	require.NoError(t, err)
+	require.Equal(t, int64(255), ver)
+	dom.Close()
+
+	domCurrent, err := session.BootstrapSession(store)
+	require.NoError(t, err)
+	defer domCurrent.Close()
+
+	seCurrent := session.CreateSessionAndSetID(t, store)
+	ver, err = session.GetBootstrapVersion(seCurrent)
+	require.NoError(t, err)
+	require.Equal(t, session.CurrentBootstrapVersion, ver)
+
+	// upgradeToVer256 must have initialized the variable to ON.
+	r := session.MustExecToRecodeSet(t, seCurrent, "SELECT variable_value FROM mysql.global_variables WHERE variable_name='tidb_plan_cache_skip_stats_on_binding'")
+	req := r.NewChunk(nil)
+	require.NoError(t, r.Next(ctx, req))
+	require.Equal(t, 1, req.NumRows())
+	row := req.GetRow(0)
+	require.Equal(t, "ON", row.GetString(0))
+}
+
+func TestUpgradeVersion284EnableTxnFile(t *testing.T) {
+	tests := []struct {
+		name          string
+		legacyValue   string
+		newValue      string
+		expectedValue string
+		rollback      bool
+	}{
+		{name: "legacy ON", legacyValue: "ON", newValue: "ON", expectedValue: "OFF"},
+		{name: "legacy OFF", legacyValue: "OFF", newValue: "OFF", expectedValue: "ON"},
+		{name: "target absent", legacyValue: "ON", expectedValue: "OFF"},
+		{name: "legacy absent", newValue: "ON", expectedValue: "ON"},
+		{name: "rollback on error", legacyValue: "ON", newValue: "ON", expectedValue: "ON", rollback: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store, dom := session.CreateStoreAndBootstrap(t)
+			defer func() { require.NoError(t, store.Close()) }()
+			// The upgrade must start from 283 (= version284 - 1) so that the ver284
+			// step under test actually runs; deriving it from CurrentBootstrapVersion
+			// breaks on any branch that bumps the bootstrap version (issue #70691).
+			const upgradeFromVersion = int64(283)
+			var migrationCommitted atomicutil.Bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Commit", func(s sessionapi.Session) {
+				migrationCommitted.Store(!s.GetSessionVars().InTxn())
+			})
+			var readInTxn atomicutil.Bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Read", func(s sessionapi.Session) {
+				readInTxn.Store(s.GetSessionVars().InTxn())
+			})
+			var replacementUncommitted atomicutil.Bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Replace", func(sessionapi.Session) {
+				observer := testkit.NewTestKit(t, store)
+				expectedRows := testkit.Rows("tidb_disable_txn_file " + tt.legacyValue)
+				if tt.newValue != "" {
+					expectedRows = testkit.Rows(
+						"tidb_disable_txn_file "+tt.legacyValue,
+						"tidb_enable_txn_file "+tt.newValue,
+					)
+				}
+				observer.MustQuery("SELECT variable_name, variable_value FROM mysql.global_variables WHERE variable_name IN ('tidb_disable_txn_file', 'tidb_enable_txn_file') ORDER BY variable_name").Check(expectedRows)
+				observer.MustQuery("SELECT variable_value FROM mysql.tidb WHERE variable_name='tidb_server_version'").Check(
+					testkit.Rows(fmt.Sprintf("%d", upgradeFromVersion)),
+				)
+				replacementUncommitted.Store(true)
+			})
+			var rollbackObserved atomicutil.Bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Rollback", func(s sessionapi.Session) {
+				require.False(t, s.GetSessionVars().InTxn())
+				observer := testkit.NewTestKit(t, store)
+				observer.MustQuery("SELECT variable_name, variable_value FROM mysql.global_variables WHERE variable_name IN ('tidb_disable_txn_file', 'tidb_enable_txn_file') ORDER BY variable_name").Check(
+					testkit.Rows(
+						"tidb_disable_txn_file "+tt.legacyValue,
+						"tidb_enable_txn_file "+tt.newValue,
+					),
+				)
+				observer.MustQuery("SELECT variable_value FROM mysql.tidb WHERE variable_name='tidb_server_version'").Check(
+					testkit.Rows(fmt.Sprintf("%d", upgradeFromVersion)),
+				)
+				rollbackObserved.Store(true)
+				panic("upgradeToVer284 rollback observed")
+			})
+			if kerneltype.IsNextGen() && tt.rollback {
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/session/mockUpgradeToVer284Error", "return()")
+			}
+
+			se := session.CreateSessionAndSetID(t, store)
+			txn, err := store.Begin()
+			require.NoError(t, err)
+			m := meta.NewMutator(txn)
+			require.NoError(t, m.FinishBootstrap(upgradeFromVersion))
+			require.NoError(t, txn.Commit(context.Background()))
+			revertVersionAndVariables(t, se, int(upgradeFromVersion))
+
+			if tt.legacyValue == "" {
+				session.MustExec(t, se, "DELETE FROM mysql.global_variables WHERE variable_name='tidb_disable_txn_file'")
+			} else {
+				session.MustExec(t, se, "REPLACE INTO mysql.global_variables VALUES (?, ?)", "tidb_disable_txn_file", tt.legacyValue)
+			}
+			if tt.newValue == "" {
+				session.MustExec(t, se, "DELETE FROM mysql.global_variables WHERE variable_name='tidb_enable_txn_file'")
+			} else {
+				session.MustExec(t, se, "REPLACE INTO mysql.global_variables VALUES (?, ?)", "tidb_enable_txn_file", tt.newValue)
+			}
+			session.MustExec(t, se, "COMMIT")
+
+			store.SetOption(session.StoreBootstrappedKey, nil)
+			dom.Close()
+			if kerneltype.IsNextGen() && tt.rollback {
+				require.PanicsWithValue(t, "upgradeToVer284 rollback observed", func() {
+					_, _ = session.BootstrapSession(store)
+				})
+				domCurrent, err := session.GetDomain(store)
+				require.NoError(t, err)
+				defer domCurrent.Close()
+			} else {
+				domCurrent, err := session.BootstrapSession(store)
+				require.NoError(t, err)
+				defer domCurrent.Close()
+			}
+
+			tk := testkit.NewTestKit(t, store)
+			expectedRows := testkit.Rows("tidb_enable_txn_file " + tt.expectedValue)
+			if kerneltype.IsNextGen() && tt.legacyValue != "" {
+				expectedRows = testkit.Rows(
+					"tidb_disable_txn_file "+tt.legacyValue,
+					"tidb_enable_txn_file "+tt.expectedValue,
+				)
+			} else if kerneltype.IsClassic() {
+				switch {
+				case tt.legacyValue != "" && tt.newValue != "":
+					expectedRows = testkit.Rows(
+						"tidb_disable_txn_file "+tt.legacyValue,
+						"tidb_enable_txn_file "+tt.newValue,
+					)
+				case tt.legacyValue != "":
+					expectedRows = testkit.Rows("tidb_disable_txn_file " + tt.legacyValue)
+				}
+			}
+			tk.MustQuery("SELECT variable_name, variable_value FROM mysql.global_variables WHERE variable_name IN ('tidb_disable_txn_file', 'tidb_enable_txn_file') ORDER BY variable_name").Check(
+				expectedRows,
+			)
+			if kerneltype.IsNextGen() {
+				require.True(t, readInTxn.Load())
+				if tt.rollback {
+					require.True(t, rollbackObserved.Load())
+					require.False(t, migrationCommitted.Load())
+				} else {
+					require.True(t, migrationCommitted.Load())
+				}
+				if tt.legacyValue != "" {
+					require.True(t, replacementUncommitted.Load())
+				}
+			}
+		})
+	}
+}
+
+func testMaskingPolicyUpgrade(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("This scenario uses a legacy classic-kernel bootstrap layout")
+	}
+	t.Cleanup(session.CaptureMockBootstrapStateForTest())
+>>>>>>> 32438d055a8 (session, docs: stop throttling ANALYZE in new clusters by default (#74356)):pkg/session/test/bootstraptest/bootstrap_upgrade_test.go
 	for _, tc := range []struct {
 		version  int
 		preserve bool
