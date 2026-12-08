@@ -65,6 +65,8 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 11a74344310 (`isSystemSchemaInNextGen` / `isSystemTableInNextGen`, `metadef.IsBuiltinSystemTable`): NextGen refuses DROP DATABASE mysql/sys and DROP, TRUNCATE, RENAME, PARTITION BY and EXCHANGE PARTITION of a built-in `mysql.*` table, by canonical name (a legacy keyspace's tables have non-reserved IDs); Rust has only the classic `mysql.tidb` / `gc_delete_range*` / `workload_schema` guards (`tidb-ddl-build/src/table_lifecycle.rs::check_drop_object`), so none of the NextGen refusals happen.
 - f0a0a80a340 (`RegionCacheHandler`, `/regions/cache/status` and `/regions/cache/refresh`): needs client-go's store-cache refresh (`tikv/store_cache_refresh.go`, `locate/region_cache_store_refresh.go`: `GetStoreCacheStatus` / `StartRefreshStoreCache`), which client-rust lacks; port it there first.
 - 4fc95de7828 remainder (`storeapi.MaxUploadParts` / `ErrExceedMaxUploadParts`): Go's S3 and GCS writers refuse an object that would need more than 10000 multipart parts before uploading the next part; Rust's opendal writer (`tidb-objstore/src/cloud.rs::CloudWriter`) leaves it to the service's error. Its dumpling and `dumpformat/csvfile` halves are not applicable (dumpling is not ported).
+- c6054025ed4 (`PRE_SPLIT_REGIONS = AUTO` on ADD INDEX, `index_auto_presplit.go`): the grammar and `IndexOption.AutoPreSplit` must come from the hparser branch, which lacks them; the automatic leading-column pre-split (from the column's TopN/histogram, `storage/read.go`) and its job argument are not ported.
+- e2f259adf7d (`TIFLASH_LM_FILTER` hint): the hint keyword must come from the hparser branch's hint parser, which lacks it; `PlanHints.TiFlashLMFilters` and the TiFlash late-materialization column choice it forces are not ported.
 - Deliberate divergence: GRANT ... REQUIRE TOKEN_ISSUER alone stores `{}` where Go stores `''` (Go then fails SHOW CREATE USER and panics in SHOW GRANTS); both load as REQUIRE NONE.
 
 ## Candidates (unverified)
@@ -73,7 +75,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - bd9159edd1e 2026-08-07 30/34 executor: support auto-embedding generated columns (#70344)
 - ea373a0d839 2026-08-05 48/55 executor: Support disk spilling for parallel Distinct Aggregate (#69591)
 - c11efc57f0e 2026-07-27 121/143 inference: add embedding provider adapters (#69981)
-- e2f259adf7d 2026-10-26 11/13 planner: support TiFlash LM filter hint (#72191)
 - 3dcda00bafb 2026-11-25 22/26 domain: coordinate cross-keyspace runtime lifecycle and release (#73595)
 - 788ad51619d 2026-10-10 5/6 objstore: retry transient OSS credential fetch failures and make them retryable in IMPORT 
 - 9fed09dc9d5 2026-07-17 49/60 session: support starter bootstrap file (#69525)
@@ -82,7 +83,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - f8ed56a44b8 2026-11-23 72/96 importinto: add SHOW RAW IMPORT JOB(S) for machine-readable stats (#66502)
 - a17d9ca1220 2026-08-07 49/69 statistics: replace separate TopN merge with combined TopN+histogram merge for global stat
 - c3321d346d1 2026-08-11 25/40 ttl: introduce starter ttl external worker (#69672)
-- c6054025ed4 2026-09-01 43/70 ddl: add auto split hot region for add index (#69425)
 
 ## Held
 
