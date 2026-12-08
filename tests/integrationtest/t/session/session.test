@@ -158,6 +158,10 @@ set @restore_snapshot_sql = concat('set session_states ''{"sys-vars":{"tidb_snap
 prepare restore_snapshot from @restore_snapshot_sql;
 execute restore_snapshot;
 select * from test.migration_snapshot_schema order by id;
+set session_states '{"status":2}';
+select * from test.migration_snapshot_schema order by id;
+set session_states '{"sys-vars":{"tidb_snapshot":"0"},"status":2}';
+select * from test.migration_snapshot_schema order by id;
 set tidb_snapshot='';
 deallocate prepare restore_snapshot;
 drop table test.migration_snapshot_schema;

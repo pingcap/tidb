@@ -130,6 +130,10 @@ func TestSessionStatesReadTimestamps(t *testing.T) {
 		dst := testkit.NewTestKit(t, store)
 		dst.MustExec("set session_states " + strconv.Quote(state))
 		dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+		dst.MustExec(`set session_states '{"status":2}'`)
+		dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+		dst.MustExec(`set session_states '{"sys-vars":{"tidb_snapshot":"0"},"status":2}'`)
+		dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("99 999 777"))
 	})
 	t.Run("destination DST gap", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)

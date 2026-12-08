@@ -233,6 +233,15 @@ select * from test.migration_snapshot_schema order by id;
 id	old_value
 1	11
 2	22
+set session_states '{"status":2}';
+select * from test.migration_snapshot_schema order by id;
+id	old_value
+1	11
+2	22
+set session_states '{"sys-vars":{"tidb_snapshot":"0"},"status":2}';
+select * from test.migration_snapshot_schema order by id;
+id	old_value	new_only
+99	999	777
 set tidb_snapshot='';
 deallocate prepare restore_snapshot;
 drop table test.migration_snapshot_schema;
