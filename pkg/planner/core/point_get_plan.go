@@ -778,10 +778,11 @@ func indexIsAvailableByHints(
 
 func newPointGetPlan(ctx base.PlanContext, dbName string, schema *expression.Schema, tbl *model.TableInfo, names []*types.FieldName) *physicalop.PointGetPlan {
 	p := &physicalop.PointGetPlan{
-		Plan:         baseimpl.NewBasePlan(ctx, plancodec.TypePointGet, 0),
-		DBName:       dbName,
-		TblInfo:      tbl,
-		LockWaitTime: ctx.GetSessionVars().LockWaitTimeout,
+		Plan:             baseimpl.NewBasePlan(ctx, plancodec.TypePointGet, 0),
+		DBName:           dbName,
+		TblInfo:          tbl,
+		LockWaitTime:     ctx.GetSessionVars().LockWaitTimeout,
+		DirectBinaryMeta: &physicalop.DirectBinaryMetaCache{},
 	}
 	p.SetSchema(schema)
 	p.SetOutputNames(names)
