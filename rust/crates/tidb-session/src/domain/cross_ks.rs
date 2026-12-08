@@ -76,8 +76,11 @@ impl<S: StoreClient> Drop for InitializationGuard<S> {
         if let Some(etcd) = &self.etcd {
             etcd.close();
         }
-        let store = self.opener.store().store().clone();
-        let _ = self.opener.store().block_on(store.close());
+        // The SYSTEM store's lifecycle is managed outside the runtime.
+        if self.opener.store().get_keyspace() != "SYSTEM" {
+            let store = self.opener.store().store().clone();
+            let _ = self.opener.store().block_on(store.close());
+        }
     }
 }
 
@@ -455,13 +458,22 @@ impl StoreFactory {
     /// Go `Manager.createSessionManager` opens the target's native resources.
     fn create(
         &self,
+        ctx: &tidb_gocontext::Context,
         target: &str,
     ) -> Result<
         Arc<dyn tidb_domain_crossks::SessionManager<dyn tidb_dxf_storage::SessionContext>>,
         String,
     > {
+        // Go `RunWithRetryContext` checks cancellation before an open attempt.
+        if let Some(error) = ctx.err() {
+            return Err(error.to_string());
+        }
         let store = self.get_or_create_store(target)?;
         let prepared = (|| {
+            // A driver open runs to completion even if the acquisition is canceled.
+            if let Some(error) = ctx.err() {
+                return Err(error.to_string());
+            }
             let mut client = tidb_pd_client::EtcdClient::connect_with_security(
                 self.config.pd_endpoints.clone(),
                 Duration::from_secs(5),
@@ -477,8 +489,11 @@ impl StoreFactory {
             Ok::<_, String>((client, opener))
         })();
         let (client, opener) = prepared.map_err(|error| {
-            let native = store.store().clone();
-            let _ = store.block_on(native.close());
+            // The SYSTEM store's lifecycle is managed outside the runtime.
+            if target != "SYSTEM" {
+                let native = store.store().clone();
+                let _ = store.block_on(native.close());
+            }
             error
         })?;
         let info = tidb_domain_serverinfo::serverinfo_syncer::server_info_from_config(
@@ -528,7 +543,7 @@ pub fn install_cross_ks_runtime_factory(
         current_keyspace: domain.store_keyspace().to_owned(),
         system: Mutex::new(None),
     });
-    domain.install_cross_ks_factory(Arc::new(move |target| stores.create(target)))
+    domain.install_cross_ks_factory(Arc::new(move |ctx, target| stores.create(ctx, target)))
 }
 
 #[cfg(test)]
@@ -583,13 +598,13 @@ mod live_tests {
             dyn tidb_dxf_storage::SessionContext,
         >::new("SYSTEM".into()));
         let handle = manager
-            .acquire(&target, "o15-live", |target| factory.create(target))
+            .acquire(&target, "o15-live", |ctx, target| factory.create(ctx, target))
             .unwrap();
         assert_eq!(handle.store_keyspace(), target);
         let created: Vec<_> = registrations().difference(&before).cloned().collect();
         assert_eq!(created.len(), 1);
         let second = manager
-            .acquire(&target, "o15-live-second", |_| {
+            .acquire(&target, "o15-live-second", |_, _| {
                 panic!("runtime must be reused")
             })
             .unwrap();

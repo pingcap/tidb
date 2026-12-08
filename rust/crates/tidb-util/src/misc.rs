@@ -843,13 +843,30 @@ pub const RETRY_INTERVAL: u64 = 500;
 ///
 /// # Errors
 /// `f`'s last error.
-pub fn run_with_retry<E: std::fmt::Display>(
+pub fn run_with_retry<E: std::fmt::Display + From<tidb_gocontext::CtxError>>(
+    retry_cnt: usize,
+    backoff: u64,
+    f: impl FnMut() -> (bool, Result<(), E>),
+) -> Result<(), E> {
+    run_with_retry_context(&tidb_gocontext::Context::background(), retry_cnt, backoff, f)
+}
+
+/// Go `RunWithRetryContext`: `run_with_retry` that allows cancellation
+/// before an attempt and during retry backoff.
+///
+/// # Errors
+/// The context's error once it ends, else `f`'s last error.
+pub fn run_with_retry_context<E: std::fmt::Display + From<tidb_gocontext::CtxError>>(
+    ctx: &tidb_gocontext::Context,
     retry_cnt: usize,
     backoff: u64,
     mut f: impl FnMut() -> (bool, Result<(), E>),
 ) -> Result<(), E> {
     let mut result = Ok(());
     for i in 1..=retry_cnt {
+        if let Some(error) = ctx.err() {
+            return Err(error.into());
+        }
         let (retry_able, attempt) = f();
         let err = match attempt {
             Ok(()) => return Ok(()),
@@ -858,24 +875,48 @@ pub fn run_with_retry<E: std::fmt::Display>(
         };
         tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.with_label_values(&[&err.to_string()]).inc();
         result = Err(err);
-        std::thread::sleep(std::time::Duration::from_millis(backoff * i as u64));
+        let sleep_time = std::time::Duration::from_millis(backoff * i as u64);
+        crossbeam_channel::select! {
+            recv(ctx.done()) -> _ => {
+                return Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled).into());
+            }
+            default(sleep_time) => {}
+        }
     }
     result
 }
 
 #[cfg(test)]
 mod run_with_retry_tests {
-    use super::run_with_retry;
+    use super::{run_with_retry, run_with_retry_context};
 
     /// Go `TestRunWithRetry`.
     #[test]
     fn test_run_with_retry() {
+        // cancellation interrupts backoff
+        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let mut attempts = 0;
+        let start = std::time::Instant::now();
+        let err = run_with_retry_context(&ctx, 2, 10_000, || {
+            attempts += 1;
+            cancel.cancel();
+            (true, Err::<(), String>("retry".into()))
+        });
+        assert_eq!(err, Err("context canceled".to_owned()));
+        assert_eq!(attempts, 1);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // a canceled context skips the attempt
+        let err = run_with_retry_context(&ctx, 2, 1, || -> (bool, Result<(), String>) {
+            panic!("canceled retry ran an attempt")
+        });
+        assert_eq!(err, Err("context canceled".to_owned()));
+
         // success
         let mut cnt = 0;
         let err = run_with_retry(3, 1, || {
             cnt += 1;
             if cnt < 2 {
-                return (true, Err("err"));
+                return (true, Err::<(), String>("err".into()));
             }
             (true, Ok(()))
         });
@@ -887,7 +928,7 @@ mod run_with_retry_tests {
         let err = run_with_retry(3, 1, || {
             cnt += 1;
             if cnt < 4 {
-                return (true, Err("err"));
+                return (true, Err::<(), String>("err".into()));
             }
             (true, Ok(()))
         });
@@ -899,7 +940,7 @@ mod run_with_retry_tests {
         let err = run_with_retry(3, 1, || {
             cnt += 1;
             if cnt < 2 {
-                return (false, Err("err"));
+                return (false, Err::<(), String>("err".into()));
             }
             (true, Ok(()))
         });

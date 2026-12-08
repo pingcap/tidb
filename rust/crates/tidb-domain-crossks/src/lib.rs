@@ -11,4 +11,4 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 pub mod cross_ks;
-pub use cross_ks::{Manager, SessionManager};
+pub use cross_ks::{CreateSessionManager, Manager, SessionManager};

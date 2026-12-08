@@ -340,7 +340,7 @@ fn test_domain_acquire_ks_runtime_handle() {
                 .get_local_server_info();
             info.static_info.id = tidb_domain_serverinfo::serverinfo_syncer::new_node_id();
             info.static_info.server_id_getter = Some(Arc::new(|| 0));
-            move |ks| {
+            move |_: &tidb_gocontext::Context, ks: &str| {
                 assert_eq!(ks, "ks-runtime-domain");
                 creates.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 crate::domain::cross_ks::SessionManager::create_session_manager(
@@ -433,7 +433,7 @@ fn test_domain_acquire_ks_runtime_handle() {
                 .unwrap()
                 .get_local_server_info();
             info.static_info.id = tidb_domain_serverinfo::serverinfo_syncer::new_node_id();
-            move |ks| {
+            move |_: &tidb_gocontext::Context, ks: &str| {
                 assert_eq!(ks, "SYSTEM");
                 crate::domain::cross_ks::SessionManager::create_session_manager(
                     "ks-runtime-domain",

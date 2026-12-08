@@ -25,6 +25,8 @@ tidb-proto = { path = "../tidb-proto" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-metrics = { path = "../tidb-metrics" }
+tidb-gocontext = { path = "../tidb-gocontext" }
+crossbeam-channel = "0.5"
 nix = { workspace = true, features = ["net"] }
 prost.workspace = true
 simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }

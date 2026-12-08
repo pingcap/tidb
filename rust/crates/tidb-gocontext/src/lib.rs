@@ -51,6 +51,12 @@ impl std::fmt::Display for CtxError {
 
 impl std::error::Error for CtxError {}
 
+impl From<CtxError> for String {
+    fn from(error: CtxError) -> Self {
+        error.to_string()
+    }
+}
+
 /// The cause of a context's cancellation (Go's `context.Cause`).
 pub type Cause = Arc<dyn std::error::Error + Send + Sync>;
 

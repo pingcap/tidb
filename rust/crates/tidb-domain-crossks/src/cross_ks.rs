@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use tidb_domain_sqlsvrapi::{KsRuntimeHandle, Runtime};
@@ -38,23 +38,49 @@ enum RuntimeState {
     Closing,
 }
 
-/// Go's `chan struct{}` completion signal, closed once.
-#[derive(Clone, Default)]
-struct Done(Arc<(Mutex<bool>, Condvar)>);
+/// Go's `chan struct{}` completion signal, closed once: dropping the only
+/// sender disconnects every receiver.
+#[derive(Clone)]
+struct Done {
+    closed: crossbeam_channel::Receiver<()>,
+    close: Arc<Mutex<Option<crossbeam_channel::Sender<()>>>>,
+}
+
+impl Default for Done {
+    fn default() -> Self {
+        let (tx, rx) = crossbeam_channel::bounded(0);
+        Self { closed: rx, close: Arc::new(Mutex::new(Some(tx))) }
+    }
+}
 
 impl Done {
     fn close(&self) {
-        *self.0 .0.lock().unwrap() = true;
-        self.0 .1.notify_all();
+        self.close.lock().unwrap().take();
     }
 
+    /// Go `<-done`.
     fn wait(&self) {
-        let mut closed = self.0 .0.lock().unwrap();
-        while !*closed {
-            closed = self.0 .1.wait(closed).unwrap();
+        let _ = self.closed.recv();
+    }
+
+    /// Go `select { case <-ctx.Done(): case <-done: }`.
+    fn wait_with_context(&self, ctx: &Context) -> Result<(), String> {
+        crossbeam_channel::select! {
+            recv(ctx.done()) -> _ => Err(ctx_err(ctx)),
+            recv(self.closed) -> _ => Ok(()),
         }
     }
 }
+
+/// Go `ctx.Err()` once `ctx.Done()` fired.
+fn ctx_err(ctx: &Context) -> String {
+    ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled).to_string()
+}
+
+/// Go `sessionManagerFactory`: creates the keyspace's runtime; cancellation
+/// is checked before each store-open attempt and after a successful open.
+pub trait CreateSessionManager<C: ?Sized>: FnOnce(&Context, &str) -> Result<Arc<dyn SessionManager<C>>, String> {}
+impl<C: ?Sized, F: FnOnce(&Context, &str) -> Result<Arc<dyn SessionManager<C>>, String>> CreateSessionManager<C> for F {}
 
 /// Go `runtimeEntry`: the runtime of one keyspace, guarded by the manager's
 /// lock. `id` is Go's entry pointer identity.
@@ -147,7 +173,7 @@ impl<C: ?Sized + 'static> Manager<C> {
     pub fn get_or_create(
         &self,
         ks: &str,
-        create_session_manager: impl FnOnce(&str) -> Result<Arc<dyn SessionManager<C>>, String>,
+        create_session_manager: impl CreateSessionManager<C>,
     ) -> Result<Arc<dyn SessionManager<C>>, String> {
         self.validate_target_ks(ks)?;
         if let Some(manager) = self.get(ks) {
@@ -161,13 +187,28 @@ impl<C: ?Sized + 'static> Manager<C> {
         self: &Arc<Self>,
         ks: &str,
         holder_id: &str,
-        create_session_manager: impl FnOnce(&str) -> Result<Arc<dyn SessionManager<C>>, String>,
+        create_session_manager: impl CreateSessionManager<C>,
+    ) -> Result<Arc<dyn KsRuntimeHandle<C>>, String> {
+        self.acquire_with_context(&Context::background(), ks, holder_id, create_session_manager)
+    }
+
+    /// Go `Manager.AcquireWithContext`: honors cancellation while waiting for
+    /// runtime initialization or teardown, before each store-open attempt, and
+    /// during retry backoff. A driver open and runtime initialization each run
+    /// to completion once started. Acquisition checks for cancellation after a
+    /// successful open and before registering a holder.
+    pub fn acquire_with_context(
+        self: &Arc<Self>,
+        ctx: &Context,
+        ks: &str,
+        holder_id: &str,
+        create_session_manager: impl CreateSessionManager<C>,
     ) -> Result<Arc<dyn KsRuntimeHandle<C>>, String> {
         if holder_id.is_empty() {
             return Err("cross keyspace runtime holderID must not be empty".into());
         }
         self.validate_target_ks(ks)?;
-        let (sess_mgr, entry_id, holder_count) = self.acquire_entry(ks, holder_id, create_session_manager)?;
+        let (sess_mgr, entry_id, holder_count) = self.acquire_entry(ctx, ks, holder_id, create_session_manager)?;
         tidb_logutil::bg_logger().info(
             "acquire cross keyspace runtime",
             &[
@@ -207,8 +248,11 @@ impl<C: ?Sized + 'static> Manager<C> {
     /// Go `Manager.lookupOrReserveEntry`: a raw lookup (empty holder) may use
     /// a published runtime while its workers start or drain; a holder can
     /// only enter a ready runtime.
-    fn lookup_or_reserve_entry(&self, ks: &str, holder_id: &str) -> Result<EntryLookup<C>, String> {
+    fn lookup_or_reserve_entry(&self, ctx: &Context, ks: &str, holder_id: &str) -> Result<EntryLookup<C>, String> {
         let mut state = self.state.lock().unwrap();
+        if let Some(error) = ctx.err() {
+            return Err(error.to_string());
+        }
         if !holder_id.is_empty() && state.closed {
             return Err(ERR_MANAGER_CLOSED.to_owned());
         }
@@ -239,14 +283,15 @@ impl<C: ?Sized + 'static> Manager<C> {
     fn get_or_create_raw_entry(
         &self,
         ks: &str,
-        create_session_manager: impl FnOnce(&str) -> Result<Arc<dyn SessionManager<C>>, String>,
+        create_session_manager: impl CreateSessionManager<C>,
     ) -> Result<Arc<dyn SessionManager<C>>, String> {
+        let background = Context::background();
         let mut create = Some(create_session_manager);
         loop {
-            match self.lookup_or_reserve_entry(ks, "")? {
+            match self.lookup_or_reserve_entry(&background, ks, "")? {
                 EntryLookup::Initialize(id) => {
                     let create = create.take().expect("one initialization per lookup loop");
-                    return self.initialize_entry(ks, id, "", create).map(|(mgr, _)| mgr);
+                    return self.initialize_entry(&background, ks, id, "", create).map(|(mgr, _)| mgr);
                 }
                 EntryLookup::Found(mgr, _, _) => return Ok(mgr),
                 EntryLookup::Wait(done) => {
@@ -264,16 +309,17 @@ impl<C: ?Sized + 'static> Manager<C> {
     /// Go `Manager.acquireEntry`: admits the holder only after initialization.
     fn acquire_entry(
         &self,
+        ctx: &Context,
         ks: &str,
         holder_id: &str,
-        create_session_manager: impl FnOnce(&str) -> Result<Arc<dyn SessionManager<C>>, String>,
+        create_session_manager: impl CreateSessionManager<C>,
     ) -> Result<(Arc<dyn SessionManager<C>>, u64, usize), String> {
         let mut create = Some(create_session_manager);
         loop {
-            match self.lookup_or_reserve_entry(ks, holder_id)? {
+            match self.lookup_or_reserve_entry(ctx, ks, holder_id)? {
                 EntryLookup::Initialize(id) => {
                     let create = create.take().expect("one initialization per lookup loop");
-                    let (mgr, holder_count) = self.initialize_entry(ks, id, holder_id, create)?;
+                    let (mgr, holder_count) = self.initialize_entry(ctx, ks, id, holder_id, create)?;
                     return Ok((mgr, id, holder_count));
                 }
                 EntryLookup::Wait(done) => {
@@ -281,7 +327,7 @@ impl<C: ?Sized + 'static> Manager<C> {
                         "github.com/pingcap/tidb/pkg/domain/crossks/beforeRuntimeEntryWait",
                         &mut ks.to_owned(),
                     );
-                    done.wait();
+                    done.wait_with_context(ctx)?;
                 }
                 EntryLookup::Duplicate(holder_count) => {
                     tidb_logutil::bg_logger().warn(
@@ -327,31 +373,38 @@ impl<C: ?Sized + 'static> Manager<C> {
     /// Go `Manager.finishInitializingEntry`: admits the creator before
     /// waking waiters, which could otherwise acquire and eagerly release the
     /// runtime before its first holder is registered.
-    fn finish_initializing_entry(&self, ks: &str, id: u64, holder_id: &str) -> (usize, bool) {
+    fn finish_initializing_entry(&self, ctx: &Context, ks: &str, id: u64, holder_id: &str) -> (usize, Result<(), String>) {
         let mut state = self.state.lock().unwrap();
-        let closed = state.closed;
+        let mut err = ctx.err().map(|error| error.to_string());
+        if state.closed {
+            err = Some(ERR_MANAGER_CLOSED.to_owned());
+        }
         let entry = state.runtimes.get_mut(ks).filter(|entry| entry.id == id).expect("the initializing placeholder");
-        if !closed && !holder_id.is_empty() {
+        if err.is_none() && !holder_id.is_empty() {
             entry.active_holders.insert(holder_id.to_owned());
+        } else if err.is_some() {
+            // Let the idle sweep reclaim a runtime published without a holder.
+            entry.last_release_at = Some(Instant::now());
         }
         let holder_count = entry.active_holders.len();
         entry.state = RuntimeState::Ready;
         if let Some(done) = entry.done.take() {
             done.close();
         }
-        (holder_count, closed)
+        (holder_count, err.map_or(Ok(()), Err))
     }
 
     /// Go `Manager.initializeEntry`: owns the placeholder until the runtime
     /// is ready; shutdown waits for that same placeholder.
     fn initialize_entry(
         &self,
+        ctx: &Context,
         ks: &str,
         id: u64,
         holder_id: &str,
-        create_session_manager: impl FnOnce(&str) -> Result<Arc<dyn SessionManager<C>>, String>,
+        create_session_manager: impl CreateSessionManager<C>,
     ) -> Result<(Arc<dyn SessionManager<C>>, usize), String> {
-        let mgr = match create_session_manager(ks) {
+        let mgr = match create_session_manager(ctx, ks) {
             Ok(mgr) => mgr,
             Err(error) => {
                 self.remove_entry(ks, id);
@@ -363,10 +416,8 @@ impl<C: ?Sized + 'static> Manager<C> {
             self.remove_entry(ks, id);
             return Err(ERR_MANAGER_CLOSED.to_owned());
         }
-        let (holder_count, closed) = self.finish_initializing_entry(ks, id, holder_id);
-        if closed {
-            return Err(ERR_MANAGER_CLOSED.to_owned());
-        }
+        let (holder_count, finished) = self.finish_initializing_entry(ctx, ks, id, holder_id);
+        finished?;
         Ok((mgr, holder_count))
     }
 

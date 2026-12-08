@@ -61,7 +61,7 @@ impl SessionManager<C> for TestSessionManager {
         self.store_close_count.fetch_add(1, Ordering::SeqCst);
     }
 }
-fn unused(_: &str) -> Result<Arc<dyn SessionManager<C>>, String> {
+fn unused(_: &Context, _: &str) -> Result<Arc<dyn SessionManager<C>>, String> {
     panic!("test should use the pre-seeded runtime entry")
 }
 /// Seeds a ready runtime for `ks`, as Go's tests seed `m.runtimes`.
@@ -162,7 +162,7 @@ fn test_acquire_runtime_handle() {
                         "holder-duplicate".into()
                     };
                     barrier.wait();
-                    manager.acquire("concurrent", &holder, |_| {
+                    manager.acquire("concurrent", &holder, |_, _| {
                         creates.fetch_add(1, Ordering::SeqCst);
                         Ok(session.clone())
                     })
@@ -251,7 +251,7 @@ fn test_evict_runtime() {
     assert_eq!(old.store_close_count.load(Ordering::SeqCst), 1);
     let creates = AtomicUsize::new(0);
     let reacquired = manager
-        .acquire("reacquire", "holder-2", |ks| {
+        .acquire("reacquire", "holder-2", |_, ks| {
             creates.fetch_add(1, Ordering::SeqCst);
             Ok(TestSessionManager::new(ks))
         })
@@ -344,7 +344,7 @@ fn test_eager_runtime_release() {
     let old_handle = manager.acquire(ks, "same-holder", unused).unwrap();
     manager.close_runtime(ks);
     let replacement = TestSessionManager::new(ks);
-    let new_handle = manager.acquire(ks, "same-holder", |_| Ok(replacement.clone())).unwrap();
+    let new_handle = manager.acquire(ks, "same-holder", |_, _| Ok(replacement.clone())).unwrap();
     old_handle.release(true);
     assert!(manager.state.lock().unwrap().runtimes[ks].active_holders.contains("same-holder"));
     assert_eq!(replacement.pool_close_count.load(Ordering::SeqCst), 0);
@@ -425,7 +425,7 @@ fn test_runtime_shutdown_during_initialization() {
                 published.store(weak.upgrade().unwrap().get(ks).is_some(), Ordering::SeqCst);
             }));
         }
-        let create = |_: &str| -> Result<Arc<dyn SessionManager<C>>, String> {
+        let create = |_: &Context, _: &str| -> Result<Arc<dyn SessionManager<C>>, String> {
             initializing_tx.send(()).unwrap();
             let _ = finish_rx.recv();
             Ok(runtime.clone())
@@ -470,14 +470,14 @@ fn test_runtime_keyspaces_progress_independently() {
         // Go `defer unblock()`: a failed assertion unwinds this drop and frees the workers.
         let finish_tx = finish_tx;
         let blocked = scope.spawn(|| {
-            manager.acquire("ks-blocked", "holder", |ks| {
+            manager.acquire("ks-blocked", "holder", |_, ks| {
                 initializing_tx.send(()).unwrap();
                 let _ = finish_rx.recv();
                 Ok(TestSessionManager::new(ks) as Arc<dyn SessionManager<C>>)
             })
         });
         initializing_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let other = manager.acquire("ks-other", "holder", |ks| Ok(TestSessionManager::new(ks))).unwrap();
+        let other = manager.acquire("ks-other", "holder", |_, ks| Ok(TestSessionManager::new(ks))).unwrap();
         assert_eq!(other.store_keyspace(), "ks-other");
         // The blocked keyspace is not visible until it is published.
         assert_eq!(manager.get_all_keyspace(), ["ks-other"]);
@@ -512,7 +512,7 @@ fn test_runtime_initialization_failure_wakes_waiters() {
         // Go `defer unblock()`: a failed assertion unwinds this drop and frees the workers.
         let finish_tx = finish_tx;
         let failing = scope.spawn(|| {
-            manager.acquire(ks, "first", |_| {
+            manager.acquire(ks, "first", |_, _| {
                 creates.fetch_add(1, Ordering::SeqCst);
                 initializing_tx.send(()).unwrap();
                 let _ = finish_rx.recv();
@@ -521,7 +521,7 @@ fn test_runtime_initialization_failure_wakes_waiters() {
         });
         initializing_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let waiter = scope.spawn(|| {
-            manager.acquire(ks, "second", |ks| {
+            manager.acquire(ks, "second", |_, ks| {
                 creates.fetch_add(1, Ordering::SeqCst);
                 Ok(TestSessionManager::new(ks) as Arc<dyn SessionManager<C>>)
             })
@@ -535,8 +535,7 @@ fn test_runtime_initialization_failure_wakes_waiters() {
     manager.close();
 }
 
-/// Go `TestRuntimeRetiresBeforeStoreClose`, all three teardown paths. Rust
-/// has no `AcquireWithContext`, so Go's canceled-acquire step is not ported.
+/// Go `TestRuntimeRetiresBeforeStoreClose`, all three teardown paths.
 #[test]
 fn test_runtime_retires_before_store_close() {
     if tidb_config_kerneltype::is_classic() {
@@ -569,6 +568,7 @@ fn test_runtime_retires_before_store_close() {
         }
         let new_runtime = TestSessionManager::new(ks);
         let created_before_close = std::sync::atomic::AtomicBool::new(false);
+        let (ctx, cancel) = Context::with_cancel(&Context::background());
         std::thread::scope(|scope| {
             // Go `defer unblock()`: a failed assertion unwinds this drop and frees the workers.
             let finish_tx = finish_tx;
@@ -580,9 +580,15 @@ fn test_runtime_retires_before_store_close() {
             closing_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("store close after workers have drained");
+            let canceled = scope.spawn(|| manager.acquire_with_context(&ctx, ks, "canceled", unused).err());
+            lookup_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the cancelable acquire to wait for cleanup");
+            cancel.cancel();
+            assert_eq!(canceled.join().unwrap().as_deref(), Some("context canceled"));
             let visible = manager.get(ks);
             let looked_up = scope.spawn(|| {
-                let found = manager.get_or_create(ks, |_| {
+                let found = manager.get_or_create(ks, |_, _| {
                     created_before_close.store(!store_closed.load(Ordering::SeqCst), Ordering::SeqCst);
                     Ok(new_runtime.clone() as Arc<dyn SessionManager<C>>)
                 });
@@ -617,4 +623,136 @@ fn test_closed_manager_refuses_new_holders() {
     manager.state.lock().unwrap().closed = true;
     assert_eq!(manager.acquire("target", "holder", unused).err().unwrap(), ERR_MANAGER_CLOSED);
     assert!(manager.get_or_create("target", unused).is_ok());
+}
+
+/// Go `TestAcquireRuntimeHandle`'s "cancellation during startup leaves an
+/// evictable runtime": the runtime is published without a holder, with an
+/// idle deadline for the sweep.
+#[test]
+fn test_cancellation_during_startup_leaves_an_evictable_runtime() {
+    if tidb_config_kerneltype::is_classic() {
+        return;
+    }
+    let ks = "ks-cancel-startup";
+    let manager = Arc::new(TestManager::new("SYSTEM".into()));
+    let runtime = TestSessionManager::new(ks);
+    let (ctx, cancel) = Context::with_cancel(&Context::background());
+    let error = manager
+        .acquire_with_context(&ctx, ks, "holder", |_, _| {
+            cancel.cancel();
+            Ok(runtime.clone() as Arc<dyn SessionManager<C>>)
+        })
+        .err();
+    assert_eq!(error.as_deref(), Some("context canceled"));
+    {
+        let state = manager.state.lock().unwrap();
+        let entry = &state.runtimes[ks];
+        assert_eq!(entry.state, RuntimeState::Ready);
+        assert!(entry.active_holders.is_empty());
+        assert!(entry.last_release_at.is_some());
+        assert!(entry.done.is_none());
+    }
+    manager.sweep_idle_runtimes(Duration::ZERO);
+    assert!(manager.get_all_keyspace().is_empty());
+    assert_eq!(runtime.store_close_count.load(Ordering::SeqCst), 1);
+}
+
+/// Go `TestAcquireRuntimeHandle`'s "canceled acquisition leaves existing and
+/// missing runtimes unchanged".
+#[test]
+fn test_canceled_acquisition_leaves_runtimes_unchanged() {
+    if tidb_config_kerneltype::is_classic() {
+        return;
+    }
+    let ready = "ks-cancel-ready";
+    let (manager, _session) = new_runtime_handle_test_manager(ready);
+    let last_release_at = Instant::now() - Duration::from_secs(60);
+    manager.state.lock().unwrap().runtimes.get_mut(ready).unwrap().last_release_at = Some(last_release_at);
+    let (ctx, cancel) = Context::with_cancel(&Context::background());
+    cancel.cancel();
+    for ks in [ready, "ks-cancel-missing"] {
+        let error = manager.acquire_with_context(&ctx, ks, "canceled", unused).err();
+        assert_eq!(error.as_deref(), Some("context canceled"));
+    }
+    assert_eq!(manager.get_all_keyspace(), vec![ready.to_owned()]);
+    let state = manager.state.lock().unwrap();
+    assert!(state.runtimes[ready].active_holders.is_empty());
+    assert_eq!(state.runtimes[ready].last_release_at, Some(last_release_at));
+}
+
+/// Go `TestRuntimeInitializationIsolation`: a cold keyspace's initialization
+/// blocks neither other keyspaces nor a canceled waiter, and a failed
+/// initialization is retried by the next waiter.
+#[test]
+fn test_runtime_initialization_isolation() {
+    if tidb_config_kerneltype::is_classic() {
+        return;
+    }
+    const ERR_NOT_EXIST: &str = "[kv:8021]Error: key not exist";
+    for creator_canceled in [true, false] {
+        let (manager, _session) = new_runtime_handle_test_manager("ready");
+        let (creator_ctx, cancel_creator) = Context::with_cancel(&Context::background());
+        let (started_tx, started_rx) = crossbeam_channel::unbounded::<()>();
+        let (finish_tx, finish_rx) = crossbeam_channel::unbounded::<()>();
+        let (waits_tx, waits_rx) = crossbeam_channel::unbounded::<()>();
+        let _wait_hook = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/domain/crossks/beforeRuntimeEntryWait",
+            move |_: &mut dyn std::any::Any| {
+                let _ = waits_tx.send(());
+            },
+        );
+        let create_count = AtomicUsize::new(0);
+        let create = |_: &Context, ks: &str| -> Result<Arc<dyn SessionManager<C>>, String> {
+            create_count.fetch_add(1, Ordering::SeqCst);
+            Ok(TestSessionManager::new(ks))
+        };
+        let (ctx, cancel_waiter) = Context::with_cancel(&Context::background());
+        std::thread::scope(|scope| {
+            // Go `defer finishCreate()`.
+            let finish_tx = finish_tx;
+            let creator = scope.spawn(|| {
+                manager
+                    .acquire_with_context(&creator_ctx, "cold", "creator", |ctx, _| {
+                        create_count.fetch_add(1, Ordering::SeqCst);
+                        started_tx.send(()).unwrap();
+                        let _ = finish_rx.recv();
+                        if let Some(error) = ctx.err() {
+                            return Err(error.to_string());
+                        }
+                        Err(ERR_NOT_EXIST.to_owned())
+                    })
+                    .map(|handle| handle.release(false))
+            });
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let other = scope.spawn(|| {
+                manager.acquire("ready", "other", unused).map(|handle| handle.release(false))
+            });
+            for _ in 0..500 {
+                if other.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(other.is_finished(), "unrelated keyspace acquire and release waited for cold initialization");
+            other.join().unwrap().unwrap();
+
+            let canceled = scope.spawn(|| manager.acquire_with_context(&ctx, "cold", "canceled", &create).err());
+            waits_rx.recv_timeout(Duration::from_secs(5)).expect("same-keyspace waiter did not enter a cancelable wait");
+            cancel_waiter.cancel();
+            assert_eq!(canceled.join().unwrap().as_deref(), Some("context canceled"));
+
+            let waiter = scope.spawn(|| manager.acquire("cold", "waiting", &create).map(|handle| handle.release(false)));
+            waits_rx.recv_timeout(Duration::from_secs(5)).expect("same-keyspace waiter did not enter a cancelable wait");
+            if creator_canceled {
+                cancel_creator.cancel();
+            }
+            drop(finish_tx);
+            let expected = if creator_canceled { "context canceled" } else { ERR_NOT_EXIST };
+            assert_eq!(creator.join().unwrap().err().as_deref(), Some(expected));
+            // A failed initialization is not shared, the next waiter retries it.
+            waiter.join().unwrap().unwrap();
+        });
+        assert_eq!(create_count.load(Ordering::SeqCst), 2);
+        manager.close();
+    }
 }
