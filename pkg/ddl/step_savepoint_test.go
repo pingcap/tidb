@@ -618,11 +618,11 @@ func TestStepSavepointRestoreJobPreservesDiagnostics(t *testing.T) {
 
 func TestResolveStepOutcomeContracts(t *testing.T) {
 	t.Run("panic overrides explicit stepOutcome and finalizes when cancelled", func(t *testing.T) {
-		res := runStepResult{ver: 15, updateRawArgs: true, panicked: true}
 		job := &model.Job{Type: model.ActionCreateTable, State: model.JobStateCancelling}
 		jobCtx := &jobContext{}
 		keepRollbackTransition(jobCtx, 15)
-		outcome := resolveStepOutcome(job, jobCtx, res)
+		res := runStepResult{ver: 15, updateRawArgs: true, panicked: true, outcome: jobCtx.stepOutcome}
+		outcome := resolveStepOutcome(job, res)
 		require.True(t, outcome.discardWrites)
 		require.True(t, outcome.restoreEntryJob)
 		require.True(t, outcome.panicked)
@@ -631,7 +631,7 @@ func TestResolveStepOutcomeContracts(t *testing.T) {
 		require.False(t, outcome.updateRawArgs)
 
 		job.State = model.JobStateCancelled
-		outcome = resolveStepOutcome(job, jobCtx, res)
+		outcome = resolveStepOutcome(job, res)
 		require.Equal(t, stepFinishFinalizeJob, outcome.finish)
 	})
 
@@ -639,7 +639,12 @@ func TestResolveStepOutcomeContracts(t *testing.T) {
 		job := &model.Job{Type: model.ActionAddPrimaryKey, State: model.JobStateRollingback}
 		jobCtx := &jobContext{}
 		keepRollbackTransition(jobCtx, 27)
-		outcome := resolveStepOutcome(job, jobCtx, runStepResult{ver: 27, updateRawArgs: true, err: errors.New("invalid use of null")})
+		outcome := resolveStepOutcome(job, runStepResult{
+			ver:           27,
+			updateRawArgs: true,
+			err:           errors.New("invalid use of null"),
+			outcome:       jobCtx.stepOutcome,
+		})
 		require.False(t, outcome.discardWrites)
 		require.False(t, outcome.restoreEntryJob)
 		require.Equal(t, stepFinishUpdateJob, outcome.finish)
@@ -650,23 +655,22 @@ func TestResolveStepOutcomeContracts(t *testing.T) {
 
 	t.Run("explicit stepOutcome upgrades cancelled discard to finalize", func(t *testing.T) {
 		job := &model.Job{Type: model.ActionMultiSchemaChange, State: model.JobStateCancelled}
-		jobCtx := &jobContext{
-			stepOutcome: discardStepOutcome(errors.New("boom"), nil),
-		}
-		outcome := resolveStepOutcome(job, jobCtx, runStepResult{})
+		outcome := resolveStepOutcome(job, runStepResult{
+			outcome: discardStepOutcome(errors.New("boom"), nil),
+		})
 		require.Equal(t, stepFinishFinalizeJob, outcome.finish)
 	})
 
 	t.Run("explicit stepOutcome preserves pausing-to-paused transition with ErrPausedDDLJob", func(t *testing.T) {
 		job := &model.Job{Type: model.ActionMultiSchemaChange, State: model.JobStatePaused}
-		jobCtx := &jobContext{
-			stepOutcome: &stepOutcome{
+		outcome := resolveStepOutcome(job, runStepResult{
+			err: dbterror.ErrPausedDDLJob,
+			outcome: &stepOutcome{
 				discardWrites: true,
 				finish:        stepFinishUpdateJob,
 				err:           dbterror.ErrPausedDDLJob,
 			},
-		}
-		outcome := resolveStepOutcome(job, jobCtx, runStepResult{err: dbterror.ErrPausedDDLJob})
+		})
 		require.True(t, outcome.discardWrites)
 		require.False(t, outcome.restoreEntryJob)
 		require.Equal(t, stepFinishUpdateJob, outcome.finish)
@@ -684,21 +688,21 @@ func TestResolveStepOutcomeContracts(t *testing.T) {
 		}
 		for _, job := range jobs {
 			job.State = model.JobStateRunning
-			out := resolveStepOutcome(job, &jobContext{}, runStepResult{ver: 8, updateRawArgs: true})
+			out := resolveStepOutcome(job, runStepResult{ver: 8, updateRawArgs: true})
 			require.False(t, out.discardWrites)
 			require.False(t, out.restoreEntryJob)
 			require.Equal(t, stepFinishUpdateJob, out.finish)
 			require.Equal(t, int64(8), out.schemaVer)
 			require.True(t, out.updateRawArgs)
 
-			out = resolveStepOutcome(job, &jobContext{}, runStepResult{ver: 8, err: errors.New("fail")})
+			out = resolveStepOutcome(job, runStepResult{ver: 8, err: errors.New("fail")})
 			require.True(t, out.discardWrites)
 			require.True(t, out.restoreEntryJob)
 			require.Equal(t, stepFinishUpdateJob, out.finish)
 			require.Zero(t, out.schemaVer)
 
 			job.State = model.JobStateCancelled
-			out = resolveStepOutcome(job, &jobContext{}, runStepResult{})
+			out = resolveStepOutcome(job, runStepResult{})
 			require.True(t, out.discardWrites)
 			require.True(t, out.restoreEntryJob)
 			require.Equal(t, stepFinishFinalizeJob, out.finish)
@@ -777,6 +781,39 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 		require.True(t, jobCtx.stepOutcome.discardWrites)
 		require.True(t, jobCtx.stepOutcome.restoreEntryJob)
 		require.Equal(t, model.JobStateRollingback, job.State)
+	})
+
+	t.Run("runOneJobStep captures stepOutcome into runStepResult and restores outer state", func(t *testing.T) {
+		ctx := context.Background()
+		w, _ := newSavepointTestWorker(ctx, t, store, nil, nil)
+		require.NoError(t, w.sess.Begin(ctx))
+		txn, err := w.sess.Txn()
+		require.NoError(t, err)
+
+		outerOutcome := keepStepOutcome(99, false, nil)
+		jobCtx := &jobContext{
+			ctx:         ctx,
+			logger:      zap.NewNop(),
+			metaMut:     meta.NewMutator(txn),
+			stepOutcome: outerOutcome,
+		}
+
+		pausedJob := &model.Job{ID: 4, Type: model.ActionCreateTable, State: model.JobStatePausing}
+		res := w.runOneJobStep(jobCtx, pausedJob)
+		require.True(t, dbterror.ErrPausedDDLJob.Equal(res.err), "%v", res.err)
+		require.NotNil(t, res.outcome)
+		require.True(t, res.outcome.discardWrites)
+		require.Equal(t, stepFinishUpdateJob, res.outcome.finish)
+		require.True(t, dbterror.ErrPausedDDLJob.Equal(res.outcome.err))
+		require.Same(t, outerOutcome, jobCtx.stepOutcome)
+
+		invalidJob := &model.Job{ID: 5, Type: model.ActionNone, State: model.JobStateRunning}
+		res = w.runOneJobStep(jobCtx, invalidJob)
+		require.NoError(t, res.err)
+		require.Equal(t, model.JobStateCancelled, invalidJob.State)
+		require.True(t, dbterror.ErrInvalidDDLJob.Equal(invalidJob.Error), "%v", invalidJob.Error)
+		require.Nil(t, res.outcome)
+		require.Same(t, outerOutcome, jobCtx.stepOutcome)
 	})
 
 	t.Run("discardRevertibleSubJobFailure preserves failed sub-job Rollingback state on restore", func(t *testing.T) {

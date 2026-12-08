@@ -148,9 +148,7 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 					continue
 				}
 				proxyJob := sub.ToProxyJob(job, i)
-				jobCtx.stepOutcome = nil
 				res := w.runOneJobStep(jobCtx, &proxyJob)
-				jobCtx.stepOutcome = nil
 				ver = res.ver
 				err = res.err
 				updateParentJobFromProxy(job, &proxyJob)
@@ -188,10 +186,8 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			prevSubState := sub.State
 			prevSnapshotVer := sub.SnapshotVer
 			proxyJob := sub.ToProxyJob(job, i)
-			jobCtx.stepOutcome = nil
 			res := w.runOneJobStep(jobCtx, &proxyJob)
-			subKeptRollback := jobCtx.stepOutcome != nil && !jobCtx.stepOutcome.discardWrites
-			jobCtx.stepOutcome = nil
+			subKeptRollback := res.outcome != nil && !res.outcome.discardWrites
 			ver, err = res.ver, res.err
 			updateParentJobFromProxy(job, &proxyJob)
 			sub.FromProxyJob(&proxyJob, ver)
@@ -253,9 +249,7 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			if schemaVersionGenerated {
 				proxyJob.MultiSchemaInfo.SkipVersion = true
 			}
-			jobCtx.stepOutcome = nil
 			res := w.runOneJobStep(jobCtx, &proxyJob)
-			jobCtx.stepOutcome = nil
 			proxyJobVer := res.ver
 			err = res.err
 			failpoint.InjectCall("beforeBatchedMultiSchemaParentJobUpdate", job, &proxyJob)
@@ -328,9 +322,7 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 		}
 		prevSubState := sub.State
 		proxyJob := sub.ToProxyJob(job, i)
-		jobCtx.stepOutcome = nil
 		res := w.runOneJobStep(jobCtx, &proxyJob)
-		jobCtx.stepOutcome = nil
 		ver, err = res.ver, res.err
 		updateParentJobFromProxy(job, &proxyJob)
 		sub.FromProxyJob(&proxyJob, ver)

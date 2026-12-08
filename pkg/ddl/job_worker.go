@@ -707,10 +707,6 @@ func (w *worker) transitOneJobStep(
 	jobCtx *jobContext,
 	jobW *model.JobW,
 ) (int64, error) {
-	jobCtx.stepOutcome = nil
-	defer func() {
-		jobCtx.stepOutcome = nil
-	}()
 	failpoint.InjectCall("beforeTransitOneJobStep", jobW)
 	r := tracing.StartRegion(jobCtx.ctx, "ddlWorker.transitOneJobStep")
 	defer r.End()
@@ -784,7 +780,7 @@ func (w *worker) transitOneJobStep(
 
 	failpoint.InjectCall("afterRunOneJobStep", job)
 
-	outcome := resolveStepOutcome(job, jobCtx, res)
+	outcome := resolveStepOutcome(job, res)
 	return w.applyStepOutcome(jobCtx, jobW, sp, outcome)
 }
 
@@ -991,6 +987,12 @@ func (w *worker) runOneJobStep(
 	jobCtx *jobContext,
 	job *model.Job,
 ) (res runStepResult) {
+	prevStepOutcome := jobCtx.stepOutcome
+	jobCtx.stepOutcome = nil
+	defer func() {
+		res.outcome = jobCtx.stepOutcome
+		jobCtx.stepOutcome = prevStepOutcome
+	}()
 	defer tidbutil.Recover(metrics.LabelDDLWorker, fmt.Sprintf("%s runOneJobStep", w),
 		func() {
 			res.panicked = true

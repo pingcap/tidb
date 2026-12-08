@@ -83,6 +83,7 @@ type runStepResult struct {
 	updateRawArgs bool
 	panicked      bool
 	err           error
+	outcome       *stepOutcome
 }
 
 // stepSavepoint captures the outer worker transaction identity, MemDB
@@ -291,7 +292,7 @@ func applyAbortedStepDiagnostics(restored, postStep *model.Job, runJobErr error,
 	}
 }
 
-func resolveStepOutcome(job *model.Job, jobCtx *jobContext, res runStepResult) stepOutcome {
+func resolveStepOutcome(job *model.Job, res runStepResult) stepOutcome {
 	if res.panicked {
 		outcome := *discardStepOutcome(res.err, nil)
 		outcome.panicked = true
@@ -301,8 +302,8 @@ func resolveStepOutcome(job *model.Job, jobCtx *jobContext, res runStepResult) s
 		return outcome
 	}
 
-	if jobCtx.stepOutcome != nil {
-		outcome := *jobCtx.stepOutcome
+	if res.outcome != nil {
+		outcome := *res.outcome
 		if job.IsCancelled() && outcome.finish == stepFinishUpdateJob && outcome.discardWrites {
 			outcome.finish = stepFinishFinalizeJob
 		}
