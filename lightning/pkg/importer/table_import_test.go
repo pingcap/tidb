@@ -477,7 +477,9 @@ func (s *tableRestoreSuite) TestCanceledPendingChunkCheckpoints() {
 		return flushed.Load()
 	}).AnyTimes()
 	indexFlushStatus.EXPECT().Flushed().DoAndReturn(func() bool {
-		if closed.Load() < 64 {
+		// With RegionConcurrency=1, 66 closes guarantees chunks 0..31 have finished
+		// appending to flushPendingChunks and recycled the worker before chunk 32 closes.
+		if closed.Load() < 66 {
 			return false
 		}
 		if flushed.CompareAndSwap(false, true) {
@@ -556,7 +558,9 @@ func (s *tableRestoreSuite) TestImportTablesCanceledWhileSubmitting() {
 		return flushed.Load()
 	}).AnyTimes()
 	indexFlushStatus.EXPECT().Flushed().DoAndReturn(func() bool {
-		if closed.Load() < 64 {
+		// With RegionConcurrency=1, 66 closes guarantees chunks 0..31 are already in
+		// flushPendingChunks before cancellation triggers during the producer's poll.
+		if closed.Load() < 66 {
 			return false
 		}
 		if flushed.CompareAndSwap(false, true) {
