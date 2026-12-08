@@ -24,7 +24,6 @@ import (
 
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/planner/cascades/base"
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tipb/go-tipb"
@@ -63,10 +62,6 @@ type FTSMatchWordFieldOption struct {
 // Fields[i] describes args[i+1], because args[0] is the query.
 type FTSMatchWordOptions struct {
 	Fields []FTSMatchWordFieldOption
-	// Query overrides the string query argument in the JSON metadata. It is
-	// used by planner-generated exact predicates to retain native exact values
-	// while keeping the compatibility expression children string typed.
-	Query any
 }
 
 func (o *FTSMatchWordOptions) clone() *FTSMatchWordOptions {
@@ -75,7 +70,6 @@ func (o *FTSMatchWordOptions) clone() *FTSMatchWordOptions {
 	}
 	cloned := &FTSMatchWordOptions{
 		Fields: make([]FTSMatchWordFieldOption, len(o.Fields)),
-		Query:  o.Query,
 	}
 	copy(cloned.Fields, o.Fields)
 	return cloned
@@ -89,12 +83,6 @@ func (o *FTSMatchWordOptions) MemoryUsage() int64 {
 	usage := int64(unsafe.Sizeof(*o)) + int64(cap(o.Fields))*int64(unsafe.Sizeof(FTSMatchWordFieldOption{}))
 	for _, field := range o.Fields {
 		usage += int64(len(field.ParserName))
-	}
-	if o.Query != nil {
-		encoded, err := json.Marshal(o.Query)
-		if err == nil {
-			usage += int64(len(encoded))
-		}
 	}
 	return usage
 }
@@ -111,6 +99,17 @@ func SetFTSMatchWordOptions(sf *ScalarFunction, options *FTSMatchWordOptions) {
 		return
 	}
 	sig.options = options.clone()
+	var key []byte
+	if options != nil {
+		for i, field := range options.Fields {
+			if field.ParserName == "" {
+				continue
+			}
+			key = codec.EncodeInt(key, int64(i))
+			key = codec.EncodeCompactBytes(key, hack.Slice(normalizeFullTextParserName(field.ParserName)))
+		}
+	}
+	sig.parserKey = string(key)
 	sf.hashcode = nil
 	sf.canonicalhashcode = nil
 }
@@ -126,27 +125,6 @@ func GetFTSMatchWordOptions(sf *ScalarFunction) *FTSMatchWordOptions {
 		return nil
 	}
 	return sig.options.clone()
-}
-
-func (sf *ScalarFunction) ftsMatchWordOptionCount() int {
-	if sf == nil || sf.FuncName.L != ast.FTSMatchWord {
-		return 0
-	}
-	if options := GetFTSMatchWordOptions(sf); options != nil {
-		return len(options.Fields)
-	}
-	if len(sf.GetArgs()) < 1 {
-		return 0
-	}
-	return len(sf.GetArgs()) - 1
-}
-
-func (sf *ScalarFunction) normalizedFTSMatchWordParserName(index int) string {
-	options := GetFTSMatchWordOptions(sf)
-	if options == nil || index < 0 || index >= len(options.Fields) {
-		return ""
-	}
-	return normalizeFullTextParserName(options.Fields[index].ParserName)
 }
 
 func normalizeFullTextParserName(name string) string {
@@ -166,66 +144,6 @@ func normalizeFTSScoreMode(mode string) string {
 	default:
 		return strings.ToLower(mode)
 	}
-}
-
-func ftsQueryOverrideJSON(options *FTSMatchWordOptions) []byte {
-	if options == nil || options.Query == nil {
-		return nil
-	}
-	encoded, err := json.Marshal(options.Query)
-	if err != nil {
-		return []byte(fmt.Sprintf("%v", options.Query))
-	}
-	return encoded
-}
-
-func (sf *ScalarFunction) ftsOptionsEqual(other *ScalarFunction) bool {
-	if sf.FuncName.L != ast.FTSMatchWord {
-		return true
-	}
-	leftCount := sf.ftsMatchWordOptionCount()
-	if leftCount != other.ftsMatchWordOptionCount() {
-		return false
-	}
-	for i := 0; i < leftCount; i++ {
-		if sf.normalizedFTSMatchWordParserName(i) != other.normalizedFTSMatchWordParserName(i) {
-			return false
-		}
-	}
-	return bytes.Equal(
-		ftsQueryOverrideJSON(GetFTSMatchWordOptions(sf)),
-		ftsQueryOverrideJSON(GetFTSMatchWordOptions(other)),
-	)
-}
-
-func (sf *ScalarFunction) appendFTSOptionsHashCode(hash *[]byte) {
-	if sf == nil {
-		return
-	}
-	if sf.FuncName.L != ast.FTSMatchWord {
-		return
-	}
-	count := sf.ftsMatchWordOptionCount()
-	*hash = codec.EncodeInt(*hash, int64(count))
-	for i := 0; i < count; i++ {
-		*hash = codec.EncodeCompactBytes(*hash, hack.Slice(sf.normalizedFTSMatchWordParserName(i)))
-	}
-	*hash = codec.EncodeCompactBytes(*hash, ftsQueryOverrideJSON(GetFTSMatchWordOptions(sf)))
-}
-
-func (sf *ScalarFunction) hashFTSOptions64(h base.Hasher) {
-	if sf == nil {
-		return
-	}
-	if sf.FuncName.L != ast.FTSMatchWord {
-		return
-	}
-	count := sf.ftsMatchWordOptionCount()
-	h.HashInt(count)
-	for i := 0; i < count; i++ {
-		h.HashString(sf.normalizedFTSMatchWordParserName(i))
-	}
-	h.HashBytes(ftsQueryOverrideJSON(GetFTSMatchWordOptions(sf)))
 }
 
 // ContainsFullTextSearchFn recursively checks whether the expression tree contains a
@@ -265,13 +183,7 @@ func InterpretFullTextSearchExpr(expr Expression) *FTSInfo {
 		return nil
 	}
 	queryText := query.Value.GetString()
-	queryValue := any(queryText)
 	options := GetFTSMatchWordOptions(x)
-	if options != nil {
-		if options.Query != nil {
-			queryValue = options.Query
-		}
-	}
 	fieldCount := len(x.GetArgs()) - 1
 	if options != nil && len(options.Fields) != fieldCount {
 		return nil
@@ -302,7 +214,7 @@ func InterpretFullTextSearchExpr(expr Expression) *FTSInfo {
 		Clause: &QueryClause{
 			Version:   FTSQueryClauseVersion,
 			ScoreMode: FtsScoreModeInherit,
-			Query:     queryValue,
+			Query:     queryText,
 			Fields:    fields,
 		},
 	}
@@ -342,12 +254,13 @@ func FTSQueryExpressionToPB(
 	ctx EvalContext,
 	client kv.Client,
 	expr Expression,
+	clauses map[*ScalarFunction]*QueryClause,
 ) (tipb.Expr, error) {
 	pbExpr := NewPBConverter(client, ctx).ExprToPB(expr)
 	if pbExpr == nil {
 		return tipb.Expr{}, fmt.Errorf("full-text query expression cannot be pushed down")
 	}
-	if err := attachFTSQueryClauses(expr, pbExpr); err != nil {
+	if err := attachFTSQueryClauses(expr, pbExpr, clauses); err != nil {
 		return tipb.Expr{}, err
 	}
 	normalizeFTSMatchExprPB(pbExpr)
@@ -393,6 +306,7 @@ func isFTSTruthWrapper(expr *tipb.Expr) bool {
 func attachFTSQueryClauses(
 	expr Expression,
 	pbExpr *tipb.Expr,
+	clauses map[*ScalarFunction]*QueryClause,
 ) error {
 	scalar, ok := expr.(*ScalarFunction)
 	if !ok {
@@ -406,18 +320,18 @@ func attachFTSQueryClauses(
 		)
 	}
 	if scalar.FuncName.L == ast.FTSMatchWord {
-		info := InterpretFullTextSearchExpr(scalar)
-		if info == nil || info.Clause == nil {
-			return fmt.Errorf("invalid FTS_MATCH_WORD query expression")
+		clause := clauses[scalar]
+		if clause == nil {
+			return fmt.Errorf("missing index binding for FTS_MATCH_WORD query expression")
 		}
-		encoded, err := json.Marshal(info.Clause)
+		encoded, err := json.Marshal(clause)
 		if err != nil {
 			return fmt.Errorf("encode full-text query clause: %w", err)
 		}
 		pbExpr.Val = encoded
 	}
 	for i, arg := range args {
-		if err := attachFTSQueryClauses(arg, pbExpr.Children[i]); err != nil {
+		if err := attachFTSQueryClauses(arg, pbExpr.Children[i], clauses); err != nil {
 			return err
 		}
 	}

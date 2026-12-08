@@ -753,13 +753,10 @@ func columnSubstituteImpl(ctx BuildContext, expr Expression, schema *Schema, new
 					newFunc, err = NewFunction(ctx, v.FuncName.L, v.RetType, args[0], args[1])
 				}
 			default:
-				newFunc, err = NewFunction(ctx, v.FuncName.L, v.RetType, refExprArr.Result()...)
+				newFunc, err = v.rebuildWithArgs(ctx, refExprArr.Result()...)
 			}
 			if err != nil {
 				return true, true, v
-			}
-			if scalar, ok := newFunc.(*ScalarFunction); ok {
-				SetFTSMatchWordOptions(scalar, GetFTSMatchWordOptions(v))
 			}
 			return true, hasFail, newFunc
 		}
@@ -859,7 +856,7 @@ func SubstituteCorCol2Constant(ctx BuildContext, expr Expression) (Expression, e
 			sf.GetArgs()[0] = newArgs[0]
 			sf.CleanHashCode()
 		} else {
-			newSf, err = NewFunction(ctx, x.FuncName.L, x.GetType(ctx.GetEvalCtx()), newArgs...)
+			newSf, err = x.rebuildWithArgs(ctx, newArgs...)
 		}
 		return newSf, err
 	case *CorrelatedColumn:

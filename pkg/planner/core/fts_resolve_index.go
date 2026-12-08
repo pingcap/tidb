@@ -85,16 +85,8 @@ func ftsScoreExprMatchesDataSource(ds *logicalop.DataSource, expr expression.Exp
 		len(ds.PossibleAccessPaths) != 1 || ds.PossibleAccessPaths[0].FTSQueryInfo == nil {
 		return false
 	}
-	rebuilt, ok := logicalop.CheckExprCoveredByColumnarFTSAndRebuild(
-		ds.SCtx().GetExprCtx(), expr, ds.TableInfo, ds.PossibleAccessPaths[0].Index,
-	)
-	if !ok {
-		return false
-	}
-	candidate, err := expression.FTSQueryExpressionToPB(
-		ds.SCtx().GetExprCtx().GetEvalCtx(), ds.SCtx().GetClient(), rebuilt,
-	)
-	return err == nil && expression.FTSQueryPBMatchesScoringExpr(&ds.FTSQueryInfo().MatchExpr[0], candidate)
+	candidate, ok := ds.BindFTSScoringExpression(expr, ds.PossibleAccessPaths[0].Index)
+	return ok && expression.FTSQueryPBMatchesScoringExpr(&ds.FTSQueryInfo().MatchExpr[0], candidate)
 }
 
 // FullTextIndexResolverTopN resolves matching ORDER BY FTS_MATCH_WORD() LIMIT

@@ -40,7 +40,8 @@ type ftsMatchWordFunctionClass struct {
 
 type builtinFtsMatchWordSig struct {
 	baseBuiltinFunc
-	options *FTSMatchWordOptions
+	options   *FTSMatchWordOptions
+	parserKey string
 }
 
 type ftsMysqlMatchAgainstFunctionClass struct {
@@ -52,8 +53,20 @@ type builtinFtsMysqlMatchAgainstSig struct {
 	modifier ast.FulltextSearchModifier
 }
 
+func (b *builtinFtsMatchWordSig) signatureKey() string { return b.parserKey }
+
+func (b *builtinFtsMatchWordSig) copyOptionsTo(other builtinFunc) {
+	dst := other.(*builtinFtsMatchWordSig)
+	// Options are immutable after installation; the setter replaces the whole value.
+	dst.options, dst.parserKey = b.options, b.parserKey
+}
+
+func (b *builtinFtsMatchWordSig) MemoryUsage() int64 {
+	return b.baseBuiltinFunc.MemoryUsage() + b.options.MemoryUsage() + int64(len(b.parserKey))
+}
+
 func (b *builtinFtsMatchWordSig) Clone() builtinFunc {
-	newSig := &builtinFtsMatchWordSig{options: b.options.clone()}
+	newSig := &builtinFtsMatchWordSig{options: b.options, parserKey: b.parserKey}
 	newSig.cloneFrom(&b.baseBuiltinFunc)
 	return newSig
 }

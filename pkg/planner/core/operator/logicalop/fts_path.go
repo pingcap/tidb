@@ -157,7 +157,7 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	matchExpr, err := expression.FTSQueryExpressionToPB(
 		ds.SCtx().GetExprCtx().GetEvalCtx(),
 		ds.SCtx().GetClient(),
-		rebuiltExpr,
+		rebuiltExpr, selected.bindings,
 	)
 	if err != nil {
 		return plannererrors.ErrWrongUsage.FastGen("%s", err.Error())
@@ -251,7 +251,7 @@ func containsPositiveFTSMatch(expr expression.Expression) bool {
 	return false
 }
 
-func collectFTSIndexCoveredConditions(
+func (bindings ftsIndexBindings) collectFTSIndexCoveredConditions(
 	ds *DataSource,
 	index *model.IndexInfo,
 	requiredIndexes intset.FastIntSet,
@@ -276,7 +276,7 @@ func collectFTSIndexCoveredConditions(
 		candidate := unwrapFTSPredicate(condition)
 		// Conditions containing FTS_MATCH_WORD cannot remain as TiDB-side
 		// residual filters. They are accepted only through the lossless path.
-		rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(
+		rebuilt, ok := bindings.rebuildCoveredPredicate(
 			ds.SCtx().GetExprCtx(), candidate, ds.TableInfo, index,
 		)
 		if ok && expression.CanExprsPushDown(pushDownCtx, []expression.Expression{rebuilt}, kv.TiFlash) {
@@ -289,7 +289,7 @@ func collectFTSIndexCoveredConditions(
 			continue
 		}
 
-		rebuilt, ok = buildColumnarFTSPrefilter(
+		rebuilt, ok = bindings.buildColumnarFTSPrefilter(
 			ds.SCtx().GetExprCtx(), candidate, ds.TableInfo, index,
 		)
 		if !ok || !expression.CanExprsPushDown(pushDownCtx, []expression.Expression{rebuilt}, kv.TiFlash) {
@@ -338,7 +338,11 @@ func resolveFTSQueryClause(index *model.IndexInfo, info *expression.FTSInfo) (*e
 		} else {
 			// Keep parser-less queries compatible with legacy syntax by using
 			// the first parser declared for this column.
-			parserType = indexFields[0].IndexFieldOption.AnalyzerType
+			storedType := indexFields[0].IndexFieldOption.AnalyzerType
+			parserType = ast.GetFullTextParserTypeByName(string(storedType))
+			if parserType == ast.FullTextParserTypeInvalid {
+				return nil, errors.Errorf("unknown full-text parser type %q", storedType)
+			}
 		}
 		if parserType == ast.FullTextParserTypeExactV1 {
 			return nil, errors.NewNoStackError(
@@ -380,6 +384,7 @@ func analyzeFTSMatchWord(match *expression.ScalarFunction) (*expression.FTSInfo,
 // DataSource.PushedDownConds; only removableCondIndexes may be removed from the
 // residual filters.
 type ftsIndexCandidate struct {
+	bindings             ftsIndexBindings
 	index                *model.IndexInfo
 	path                 *util.AccessPath
 	matchedCondIndexes   intset.FastIntSet
@@ -388,6 +393,10 @@ type ftsIndexCandidate struct {
 	coveredCondIndexes   intset.FastIntSet
 	rebuiltConds         []expression.Expression
 }
+
+// ftsIndexBindings holds each match leaf's native query and analyzer choices while
+// evaluating one candidate index. Only the winning bindings are serialized.
+type ftsIndexBindings map[*expression.ScalarFunction]*expression.QueryClause
 
 // additionalCoveredConditionCount excludes the required FTS predicates,
 // which every eligible candidate must already cover.
@@ -424,12 +433,13 @@ func selectFTSIndex(
 		if path == nil {
 			continue
 		}
+		bindings := make(ftsIndexBindings)
 		matchedCondIndexes := intset.NewFastIntSet()
 		rebuiltExprs := make(map[int]expression.Expression, ftsCondIndexes.Len())
 		fullyCovered := true
 		ftsCondIndexes.ForEach(func(i int) {
 			searchExpr := unwrapFTSPredicate(ds.PushedDownConds[i])
-			rebuiltExpr, ok, err := checkExprCoveredByColumnarFTSAndRebuild(
+			rebuiltExpr, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(
 				ds.SCtx().GetExprCtx(), searchExpr, ds.TableInfo, index,
 			)
 			if !ok {
@@ -445,10 +455,11 @@ func selectFTSIndex(
 		if !fullyCovered {
 			continue
 		}
-		removableCondIndexes, coveredCondIndexes, rebuiltConds := collectFTSIndexCoveredConditions(
+		removableCondIndexes, coveredCondIndexes, rebuiltConds := bindings.collectFTSIndexCoveredConditions(
 			ds, index, ftsCondIndexes, rebuiltExprs,
 		)
 		candidate := &ftsIndexCandidate{
+			bindings:             bindings,
 			index:                index,
 			path:                 path,
 			matchedCondIndexes:   matchedCondIndexes,
@@ -472,13 +483,14 @@ func selectFTSIndex(
 			findCurrentFTSPath(ds.PossibleAccessPaths, index.ID) != nil {
 			continue
 		}
+		bindings := make(ftsIndexBindings)
 		fullyCovered := true
 		ftsCondIndexes.ForEach(func(i int) {
 			if !fullyCovered {
 				return
 			}
 			searchExpr := unwrapFTSPredicate(ds.PushedDownConds[i])
-			_, ok, _ := checkExprCoveredByColumnarFTSAndRebuild(
+			_, ok, _ := bindings.checkExprCoveredByColumnarFTSAndRebuild(
 				ds.SCtx().GetExprCtx(), searchExpr, ds.TableInfo, index,
 			)
 			fullyCovered = ok
@@ -632,10 +644,21 @@ func (ds *DataSource) BuildHandleRanges() (*ranger.DetachRangeResult, error) {
 	return res, err
 }
 
-// CheckExprCoveredByColumnarFTSAndRebuild checks whether expr can be evaluated
-// entirely by index and returns a fresh expression tree whose columns are bound
-// to the corresponding full-text index fields. It never mutates expr.
-func CheckExprCoveredByColumnarFTSAndRebuild(
+// BindFTSScoringExpression binds an ORDER BY or projection expression to the
+// same index fields and native query format as the selected access predicate.
+func (ds *DataSource) BindFTSScoringExpression(expr expression.Expression, index *model.IndexInfo) (tipb.Expr, bool) {
+	bindings := make(ftsIndexBindings)
+	rebuilt, ok := bindings.rebuildCoveredPredicate(ds.SCtx().GetExprCtx(), expr, ds.TableInfo, index)
+	if !ok {
+		return tipb.Expr{}, false
+	}
+	candidate, err := expression.FTSQueryExpressionToPB(ds.SCtx().GetExprCtx().GetEvalCtx(), ds.SCtx().GetClient(), rebuilt, bindings)
+	return candidate, err == nil
+}
+
+// rebuildCoveredPredicate rebuilds a predicate that the index can fully evaluate
+// and records the binding for each FTS leaf. It never mutates expr.
+func (bindings ftsIndexBindings) rebuildCoveredPredicate(
 	ctx expression.BuildContext,
 	expr expression.Expression,
 	table *model.TableInfo,
@@ -644,14 +667,14 @@ func CheckExprCoveredByColumnarFTSAndRebuild(
 	if ctx == nil || table == nil || index == nil || !index.IsPublic() || index.FullTextInfo == nil {
 		return nil, false
 	}
-	rebuilt, ok, _ := checkExprCoveredByColumnarFTSAndRebuild(ctx, expr, table, index)
+	rebuilt, ok, _ := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, expr, table, index)
 	return rebuilt, ok
 }
 
 // buildColumnarFTSPrefilter derives a necessary full-text condition from expr.
 // It must only be used when expr contains no FTS_MATCH_WORD: the original expr
 // remains as a TiDB-side residual filter to remove false positives.
-func buildColumnarFTSPrefilter(
+func (bindings ftsIndexBindings) buildColumnarFTSPrefilter(
 	ctx expression.BuildContext,
 	expr expression.Expression,
 	table *model.TableInfo,
@@ -661,20 +684,20 @@ func buildColumnarFTSPrefilter(
 		expression.ContainsFullTextSearchFn(expr) {
 		return nil, false
 	}
-	return buildColumnarFTSPrefilterRecursive(ctx, expr, table, index)
+	return bindings.buildColumnarFTSPrefilterRecursive(ctx, expr, table, index)
 }
 
 // buildColumnarFTSPrefilterRecursive preserves only implications that remain
 // necessary conditions: an AND may keep any supported conjunct, while an OR
 // is usable only when every disjunct can be rebuilt. NOT is rejected because
 // negating a superset would make the prefilter capable of dropping valid rows.
-func buildColumnarFTSPrefilterRecursive(
+func (bindings ftsIndexBindings) buildColumnarFTSPrefilterRecursive(
 	ctx expression.BuildContext,
 	expr expression.Expression,
 	table *model.TableInfo,
 	index *model.IndexInfo,
 ) (expression.Expression, bool) {
-	if rebuilt, ok, _ := checkExprCoveredByColumnarFTSAndRebuild(ctx, expr, table, index); ok {
+	if rebuilt, ok, _ := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, expr, table, index); ok {
 		return rebuilt, true
 	}
 
@@ -686,7 +709,7 @@ func buildColumnarFTSPrefilterRecursive(
 	case ast.LogicAnd:
 		children := make([]expression.Expression, 0, len(scalar.GetArgs()))
 		for _, child := range scalar.GetArgs() {
-			if rebuilt, ok := buildColumnarFTSPrefilterRecursive(ctx, child, table, index); ok {
+			if rebuilt, ok := bindings.buildColumnarFTSPrefilterRecursive(ctx, child, table, index); ok {
 				children = append(children, rebuilt)
 			}
 		}
@@ -697,7 +720,7 @@ func buildColumnarFTSPrefilterRecursive(
 	case ast.LogicOr:
 		children := make([]expression.Expression, 0, len(scalar.GetArgs()))
 		for _, child := range scalar.GetArgs() {
-			rebuilt, ok := buildColumnarFTSPrefilterRecursive(ctx, child, table, index)
+			rebuilt, ok := bindings.buildColumnarFTSPrefilterRecursive(ctx, child, table, index)
 			if !ok {
 				return nil, false
 			}
@@ -708,17 +731,17 @@ func buildColumnarFTSPrefilterRecursive(
 		if len(scalar.GetArgs()) != 1 {
 			return nil, false
 		}
-		return buildColumnarFTSPrefilterRecursive(ctx, scalar.GetArgs()[0], table, index)
+		return bindings.buildColumnarFTSPrefilterRecursive(ctx, scalar.GetArgs()[0], table, index)
 	case ast.UnaryNot:
 		return nil, false
 	case ast.Like, ast.Ilike:
-		return rebuildFTSLikePrefilter(ctx, scalar, table, index)
+		return bindings.rebuildFTSLikePrefilter(ctx, scalar, table, index)
 	default:
 		return nil, false
 	}
 }
 
-func checkExprCoveredByColumnarFTSAndRebuild(
+func (bindings ftsIndexBindings) checkExprCoveredByColumnarFTSAndRebuild(
 	ctx expression.BuildContext,
 	expr expression.Expression,
 	table *model.TableInfo,
@@ -732,7 +755,7 @@ func checkExprCoveredByColumnarFTSAndRebuild(
 	case ast.LogicAnd, ast.LogicOr:
 		childExprs := make([]expression.Expression, 0, len(e.GetArgs()))
 		for _, child := range e.GetArgs() {
-			innerExpr, ok, err := checkExprCoveredByColumnarFTSAndRebuild(ctx, child, table, index)
+			innerExpr, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, child, table, index)
 			if !ok {
 				return nil, false, err
 			}
@@ -741,7 +764,7 @@ func checkExprCoveredByColumnarFTSAndRebuild(
 		rebuilt, ok := rebuildFTSScalarFunction(ctx, e, childExprs...)
 		return rebuilt, ok, nil
 	case ast.UnaryNot, ast.IsTruthWithNull:
-		child, ok, err := checkExprCoveredByColumnarFTSAndRebuild(ctx, e.GetArgs()[0], table, index)
+		child, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, e.GetArgs()[0], table, index)
 		if !ok {
 			return nil, false, err
 		}
@@ -756,7 +779,7 @@ func checkExprCoveredByColumnarFTSAndRebuild(
 			return nil, false, nil
 		}
 		_, comparisonCollation := e.CharsetAndCollation()
-		rebuilt, ok := rebuildFTSExactComparison(ctx, e.RetType, column, constant, comparisonCollation, table, index)
+		rebuilt, ok := bindings.rebuildFTSExactComparison(ctx, e.RetType, column, constant, comparisonCollation, table, index)
 		return rebuilt, ok, nil
 	case ast.Like:
 		_, collation := e.CharsetAndCollation()
@@ -773,7 +796,7 @@ func checkExprCoveredByColumnarFTSAndRebuild(
 		if !ok {
 			return nil, false, nil
 		}
-		rebuilt, ok := rebuildFTSIndexMatch(ctx, column, literal, literal, field)
+		rebuilt, ok := bindings.rebuildFTSIndexMatch(ctx, column, literal, literal, field)
 		return rebuilt, ok, nil
 	case ast.In:
 		args := e.GetArgs()
@@ -788,7 +811,7 @@ func checkExprCoveredByColumnarFTSAndRebuild(
 			if !ok {
 				return nil, false, nil
 			}
-			equality, ok := rebuildFTSExactComparison(ctx, e.RetType, column, constant, comparisonCollation, table, index)
+			equality, ok := bindings.rebuildFTSExactComparison(ctx, e.RetType, column, constant, comparisonCollation, table, index)
 			if !ok {
 				return nil, false, nil
 			}
@@ -796,7 +819,7 @@ func checkExprCoveredByColumnarFTSAndRebuild(
 		}
 		return expression.ComposeDNFCondition(ctx, equalities...), true, nil
 	case ast.FTSMatchWord:
-		rebuilt, err := rebuildFTSMatchWord(ctx, e, table, index)
+		rebuilt, err := bindings.bindFTSMatchWord(e, table, index)
 		return rebuilt, err == nil, err
 	default:
 		return nil, false, nil
@@ -831,7 +854,7 @@ func extractFTSColumnConstant(lhs, rhs expression.Expression) (*expression.Colum
 	return column, constant, ok
 }
 
-func rebuildFTSExactComparison(
+func (bindings ftsIndexBindings) rebuildFTSExactComparison(
 	ctx expression.BuildContext,
 	retType *types.FieldType,
 	column *expression.Column,
@@ -856,7 +879,7 @@ func rebuildFTSExactComparison(
 	if err != nil {
 		return nil, false
 	}
-	return rebuildFTSIndexMatch(ctx, column, queryText, queryValue, field)
+	return bindings.rebuildFTSIndexMatch(ctx, column, queryText, queryValue, field)
 }
 
 // materializeFTSConstant freezes a parameter marker at the value already
@@ -912,13 +935,19 @@ func ftsExactQueryValue(
 		conversionType = targetType.Clone()
 		conversionType.SetType(mysql.TypeDate)
 	}
-	converted, ok := expression.ConvertConstantLosslessly(
-		ctx.GetEvalCtx(), constant, conversionType, collate.GetBinaryCollator(),
-	)
-	if !ok {
+	location := ctx.GetEvalCtx().Location()
+	typeCtx := types.StrictContext.WithLocation(location)
+	converted, err := constant.Value.ConvertTo(typeCtx, conversionType)
+	if err != nil {
 		return nil, false
 	}
-	return ftsExactQueryStorageValue(ctx.GetEvalCtx().Location(), targetType, converted)
+	// An EXACT lookup must preserve the comparison value, including when a
+	// conversion succeeds with rounding.
+	cmp, err := converted.Compare(typeCtx, &constant.Value, collate.GetBinaryCollator())
+	if err != nil || cmp != 0 {
+		return nil, false
+	}
+	return ftsExactQueryStorageValue(location, targetType, converted)
 }
 
 func ftsExactQueryStorageValue(
@@ -1037,7 +1066,7 @@ func ftsEnumExactQueryValue(
 	return matchedOrdinal, true
 }
 
-func rebuildFTSIndexMatch(
+func (bindings ftsIndexBindings) rebuildFTSIndexMatch(
 	ctx expression.BuildContext,
 	column *expression.Column,
 	queryText string,
@@ -1062,12 +1091,12 @@ func rebuildFTSIndexMatch(
 	if !ok {
 		return nil, false
 	}
-	expression.SetFTSMatchWordOptions(scalar, &expression.FTSMatchWordOptions{
-		Fields: []expression.FTSMatchWordFieldOption{{
-			ParserName: string(field.IndexFieldOption.AnalyzerType),
-		}},
-		Query: queryValue,
-	})
+	bindings[scalar] = &expression.QueryClause{
+		Version:   expression.FTSQueryClauseVersion,
+		ScoreMode: expression.FtsScoreModeInherit,
+		Fields:    []expression.QueryField{{ColID: column.ID, IndexField: string(field.IndexFieldOption.AnalyzerType)}},
+		Query:     queryValue,
+	}
 	return scalar, true
 }
 
@@ -1149,7 +1178,7 @@ func matchFTSLikeIndexField(
 // path-hierarchy index, or all sufficiently long mandatory literals for an
 // ngram index, and rejects case-insensitive rewrites unless the parser applies
 // compatible lower-casing. The original LIKE condition must remain residual.
-func rebuildFTSLikePrefilter(
+func (bindings ftsIndexBindings) rebuildFTSLikePrefilter(
 	ctx expression.BuildContext,
 	condition *expression.ScalarFunction,
 	table *model.TableInfo,
@@ -1194,7 +1223,7 @@ func rebuildFTSLikePrefilter(
 				delimiter = option.Delimiter
 			}
 			if literal, ok := fulltext.PathHierarchyLikePrefilterLiteral(patternText, escapeByte, delimiter); ok {
-				return rebuildFTSIndexMatch(ctx, column, literal, literal, field)
+				return bindings.rebuildFTSIndexMatch(ctx, column, literal, literal, field)
 			}
 		}
 	}
@@ -1225,11 +1254,11 @@ func rebuildFTSLikePrefilter(
 	}
 	if granularity == ast.FullTextNgramGranularityWord {
 		query := strings.Join(candidates, " ")
-		return rebuildFTSIndexMatch(ctx, column, query, query, field)
+		return bindings.rebuildFTSIndexMatch(ctx, column, query, query, field)
 	}
 	matches := make([]expression.Expression, 0, len(candidates))
 	for _, candidate := range candidates {
-		match, ok := rebuildFTSIndexMatch(ctx, column, candidate, candidate, field)
+		match, ok := bindings.rebuildFTSIndexMatch(ctx, column, candidate, candidate, field)
 		if !ok {
 			return nil, false
 		}
@@ -1303,18 +1332,15 @@ func selectNgramPrefilterLiterals(
 	return candidates, len(candidates) > 0
 }
 
-func rebuildFTSMatchWord(
-	ctx expression.BuildContext,
+func (bindings ftsIndexBindings) bindFTSMatchWord(
 	original *expression.ScalarFunction,
 	table *model.TableInfo,
 	index *model.IndexInfo,
 ) (expression.Expression, error) {
-	originalArgs := original.GetArgs()
 	info, err := analyzeFTSMatchWord(original)
 	if err != nil {
 		return nil, err
 	}
-	query := originalArgs[0].(*expression.Constant)
 	for _, column := range info.Columns {
 		if !ftsIndexContainsColumn(table, index, column.ID) {
 			return nil, errors.Errorf("full-text search index %s does not cover column %s", index.Name, column.OrigName)
@@ -1324,25 +1350,6 @@ func rebuildFTSMatchWord(
 	if err != nil {
 		return nil, err
 	}
-	args := make([]expression.Expression, 0, len(originalArgs))
-	args = append(args, query.Clone())
-	options := &expression.FTSMatchWordOptions{
-		Fields: make([]expression.FTSMatchWordFieldOption, 0, len(info.Columns)),
-	}
-	for i, column := range info.Columns {
-		parserType := ast.GetFullTextParserTypeByName(clause.Fields[i].IndexField)
-		if parserType == ast.FullTextParserTypeInvalid {
-			return nil, errors.Errorf("unknown full-text parser type %q", clause.Fields[i].IndexField)
-		}
-		args = append(args, column.Clone())
-		options.Fields = append(options.Fields, expression.FTSMatchWordFieldOption{
-			ParserName: string(parserType),
-		})
-	}
-	rebuilt, ok := rebuildFTSScalarFunction(ctx, original, args...)
-	if !ok {
-		return nil, errors.NewNoStackError("failed to rebuild FTS_MATCH_WORD query expression")
-	}
-	expression.SetFTSMatchWordOptions(rebuilt.(*expression.ScalarFunction), options)
-	return rebuilt, nil
+	bindings[original] = clause
+	return original, nil
 }

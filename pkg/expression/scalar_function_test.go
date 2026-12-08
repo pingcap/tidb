@@ -209,6 +209,13 @@ func TestFTSMatchWordOptionsBelongToBuiltinSignature(t *testing.T) {
 	require.NotEqual(t, standard.HashCode(), ngram.HashCode())
 	require.NotEqual(t, standard.CanonicalHashCode(), ngram.CanonicalHashCode())
 
+	hash64 := func(sf *ScalarFunction) uint64 {
+		h := base.NewHashEqualer()
+		sf.Hash64(h)
+		return h.Sum64()
+	}
+	require.NotEqual(t, hash64(standard), hash64(ngram))
+
 	clone := standard.Clone().(*ScalarFunction)
 	require.True(t, standard.Equal(ctx, clone))
 	require.Equal(t, standard.HashCode(), clone.HashCode())
@@ -222,19 +229,13 @@ func TestFTSMatchWordOptionsBelongToBuiltinSignature(t *testing.T) {
 	persistedName := newMatchWord("STANDARD_V1")
 	require.True(t, standard.Equal(ctx, persistedName))
 	require.Equal(t, standard.HashCode(), persistedName.HashCode())
+	require.Equal(t, hash64(standard), hash64(persistedName))
 
-	override := standard.Clone().(*ScalarFunction)
-	overrideOptions := GetFTSMatchWordOptions(override)
-	overrideOptions.Query = int64(42)
-	SetFTSMatchWordOptions(override, overrideOptions)
-	require.False(t, standard.Equal(ctx, override))
-	require.False(t, standard.Equals(override))
-	require.NotEqual(t, standard.HashCode(), override.HashCode())
-	require.NotEqual(t, standard.CanonicalHashCode(), override.CanonicalHashCode())
-	overrideInfo := InterpretFullTextSearchExpr(override)
-	require.NotNil(t, overrideInfo)
-	require.Equal(t, FtsScoreModeInherit, overrideInfo.Clause.ScoreMode)
-	require.Equal(t, int64(42), overrideInfo.Clause.Query)
+	implicit := newMatchWord("")
+	defaultMatch := implicit.Clone().(*ScalarFunction)
+	SetFTSMatchWordOptions(defaultMatch, nil)
+	require.True(t, implicit.Equals(defaultMatch))
+	require.Equal(t, implicit.CanonicalHashCode(), defaultMatch.CanonicalHashCode())
 
 	replacement := column.Clone().(*Column)
 	replacement.UniqueID = 22

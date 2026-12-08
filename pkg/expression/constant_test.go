@@ -195,7 +195,7 @@ func TestConstantPropagation(t *testing.T) {
 	}
 }
 
-func TestTryToReplaceCondPreservesFTSMatchWordOptions(t *testing.T) {
+func TestTryToReplaceCondSkipsFTSMatchWord(t *testing.T) {
 	setupStarterFTSTest(t)
 	ctx := mock.NewContext()
 	fieldType := types.NewFieldType(mysql.TypeVarchar)
@@ -212,17 +212,13 @@ func TestTryToReplaceCondPreservesFTSMatchWordOptions(t *testing.T) {
 	).(*ScalarFunction)
 	options := &FTSMatchWordOptions{
 		Fields: []FTSMatchWordFieldOption{{ParserName: "NGRAM"}},
-		Query:  int64(42),
 	}
 	SetFTSMatchWordOptions(match, options)
 
-	replaced, nonDeterministic, result := tryToReplaceCond(ctx, source, target, match, false)
-	require.True(t, replaced)
-	require.False(t, nonDeterministic)
-	rebuilt, ok := result.(*ScalarFunction)
-	require.True(t, ok)
-	require.Same(t, target, rebuilt.GetArgs()[1])
-	require.Equal(t, options, GetFTSMatchWordOptions(rebuilt))
+	replaced, unsafeToPropagate, result := tryToReplaceCond(ctx, source, target, match, false)
+	require.False(t, replaced)
+	require.True(t, unsafeToPropagate)
+	require.Same(t, match, result)
 }
 
 func TestConstantFolding(t *testing.T) {

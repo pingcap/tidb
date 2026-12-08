@@ -79,6 +79,11 @@ func TestTiFlashFTSMatchWordPushDown(t *testing.T) {
 
 		setupTiFlashFTSMatchWordTable(t, tk, dom)
 
+		// Equality cannot transfer an index-bound full-text predicate to another column.
+		tk.MustQuery("explain select * from fts_t where title = body and fts_match_word('hello', title)")
+		tk.MustExec("create table fts_peer(body text)")
+		tk.MustQuery("explain select * from fts_t join fts_peer on fts_t.title = fts_peer.body where fts_match_word('hello', fts_t.title)")
+
 		for i, tt := range input {
 			redactLog := "OFF"
 			if tt.RedactLog {

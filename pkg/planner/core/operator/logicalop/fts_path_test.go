@@ -738,14 +738,8 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Equal(t, titleInfo.ID, clauses["foo"].Fields[0].ColID)
 		require.Equal(t, bodyInfo.ID, clauses["document-id"].Fields[0].ColID)
 
-		rebuiltAnchor, ok := CheckExprCoveredByColumnarFTSAndRebuild(
-			ds.SCtx().GetExprCtx(), anchor, ds.TableInfo, indexInfo,
-		)
+		anchorPB, ok := ds.BindFTSScoringExpression(anchor, indexInfo)
 		require.True(t, ok)
-		anchorPB, err := expression.FTSQueryExpressionToPB(
-			ds.SCtx().GetExprCtx().GetEvalCtx(), ds.SCtx().GetClient(), rebuiltAnchor,
-		)
-		require.NoError(t, err)
 		require.True(t, expression.FTSQueryPBMatchesScoringExpr(&ds.FTSQueryInfo().MatchExpr[0], anchorPB))
 		var filterMetadata struct {
 			Version   uint   `json:"version"`
@@ -760,14 +754,8 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			newMatch("different", titleColumn, ""),
 			newMatch("bar", bodyColumn, "NGRAM"),
 		)
-		rebuiltMismatch, ok := CheckExprCoveredByColumnarFTSAndRebuild(
-			ds.SCtx().GetExprCtx(), mismatchedAnchor, ds.TableInfo, indexInfo,
-		)
+		mismatchPB, ok := ds.BindFTSScoringExpression(mismatchedAnchor, indexInfo)
 		require.True(t, ok)
-		mismatchPB, err := expression.FTSQueryExpressionToPB(
-			ds.SCtx().GetExprCtx().GetEvalCtx(), ds.SCtx().GetClient(), rebuiltMismatch,
-		)
-		require.NoError(t, err)
 		require.False(t, expression.FTSQueryPBMatchesScoringExpr(&ds.FTSQueryInfo().MatchExpr[0], mismatchPB))
 	})
 
@@ -864,14 +852,8 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Equal(t, bodyInfo.ID, prefilter.Fields[0].ColID)
 		require.Equal(t, string(ast.FullTextParserTypeNgramV1), prefilter.Fields[0].IndexField)
 
-		rebuiltAnchor, ok := CheckExprCoveredByColumnarFTSAndRebuild(
-			ds.SCtx().GetExprCtx(), anchor, ds.TableInfo, ds.TableInfo.Indices[0],
-		)
+		anchorPB, ok := ds.BindFTSScoringExpression(anchor, ds.TableInfo.Indices[0])
 		require.True(t, ok)
-		anchorPB, err := expression.FTSQueryExpressionToPB(
-			ds.SCtx().GetExprCtx().GetEvalCtx(), ds.SCtx().GetClient(), rebuiltAnchor,
-		)
-		require.NoError(t, err)
 		require.True(t, expression.FTSQueryPBMatchesScoringExpr(&root, anchorPB))
 		prefilter, err = expression.DecodeFTSQueryClause(*root.Children[1])
 		require.NoError(t, err)
@@ -1055,9 +1037,9 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Equal(t, 2, selected.removableCondIndexes.Len())
 		require.Equal(t, 2, selected.coveredCondIndexes.Len())
 		require.Equal(t, 1, selected.additionalCoveredConditionCount())
-		requiredInfo := expression.InterpretFullTextSearchExpr(selected.requiredRebuilt[0])
-		require.NotNil(t, requiredInfo)
-		require.Equal(t, string(ast.FullTextParserTypeMultilingualV1), requiredInfo.Clause.Fields[0].IndexField)
+		requiredClause := selected.bindings[selected.requiredRebuilt[0].(*expression.ScalarFunction)]
+		require.NotNil(t, requiredClause)
+		require.Equal(t, string(ast.FullTextParserTypeMultilingualV1), requiredClause.Fields[0].IndexField)
 
 		require.NoError(t, resolveFTS(ds))
 		require.Equal(t, indexB.ID, ds.FTSQueryInfo().IndexId)
@@ -1413,12 +1395,17 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		require.True(t, ok)
 		return result
 	}
+	bindings := make(ftsIndexBindings)
+	boundClause := func(expr expression.Expression) *expression.QueryClause {
+		scalar, _ := expr.(*expression.ScalarFunction)
+		return bindings[scalar]
+	}
 	requireBoundParser := func(t *testing.T, expr expression.Expression, expected ast.FullTextParserType) {
 		t.Helper()
-		info := expression.InterpretFullTextSearchExpr(expr)
+		info := boundClause(expr)
 		require.NotNil(t, info)
-		require.Len(t, info.Clause.Fields, 1)
-		require.Equal(t, string(expected), info.Clause.Fields[0].IndexField)
+		require.Len(t, info.Fields, 1)
+		require.Equal(t, string(expected), info.Fields[0].IndexField)
 	}
 
 	t.Run("exact equality supports both operand orders and numeric values", func(t *testing.T) {
@@ -1430,15 +1417,15 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 			{newScalar(ast.EQ, expression.NewStrConst("hello"), exactColumn), "hello"},
 			{newScalar(ast.EQ, numberColumn, expression.NewInt64Const(42)), int64(42)},
 		} {
-			rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(ctx, testCase.expr, table, index)
+			rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, testCase.expr, table, index)
 			require.True(t, ok)
 			require.NotSame(t, testCase.expr, rebuilt)
 			scalar := rebuilt.(*expression.ScalarFunction)
 			require.Equal(t, ast.FTSMatchWord, scalar.FuncName.L)
-			info := expression.InterpretFullTextSearchExpr(rebuilt)
+			info := boundClause(rebuilt)
 			require.NotNil(t, info)
-			require.Equal(t, testCase.query, info.Clause.Query)
-			require.Equal(t, string(ast.FullTextParserTypeExactV1), info.Clause.Fields[0].IndexField)
+			require.Equal(t, testCase.query, info.Query)
+			require.Equal(t, string(ast.FullTextParserTypeExactV1), info.Fields[0].IndexField)
 		}
 	})
 
@@ -1479,15 +1466,15 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 				require.Equal(t, ordinaryResults[i], matched)
 			}
 
-			rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(ctx, predicate, table, index)
+			rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, predicate, table, index)
 			require.Equal(t, pushable, ok)
 			if !pushable {
 				require.Nil(t, rebuilt)
 				return
 			}
-			info := expression.InterpretFullTextSearchExpr(rebuilt)
+			info := boundClause(rebuilt)
 			require.NotNil(t, info)
-			require.Equal(t, expectedQuery, info.Clause.Query)
+			require.Equal(t, expectedQuery, info.Query)
 		}
 
 		for _, testCase := range []struct {
@@ -1618,8 +1605,8 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 			queries := make([]uint64, 0, 2)
 			var visit func(expression.Expression)
 			visit = func(expr expression.Expression) {
-				if info := expression.InterpretFullTextSearchExpr(expr); info != nil {
-					queries = append(queries, info.Clause.Query.(uint64))
+				if info := boundClause(expr); info != nil {
+					queries = append(queries, info.Query.(uint64))
 					require.IsType(t, &expression.Column{}, expr.(*expression.ScalarFunction).GetArgs()[1])
 					return
 				}
@@ -1638,7 +1625,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, isNull)
 			require.Equal(t, matches, matched)
-			rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(ctx, predicate, table, index)
+			rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, predicate, table, index)
 			require.Equal(t, pushable, ok)
 			if !pushable {
 				require.Nil(t, rebuilt)
@@ -1726,7 +1713,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		} {
 			t.Run(testCase.name, func(t *testing.T) {
 				input := newScalar(ast.EQ, testCase.column, expression.NewStrConst(testCase.literal))
-				rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+				rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
 				require.True(t, ok)
 
 				scalar, ok := rebuilt.(*expression.ScalarFunction)
@@ -1737,10 +1724,10 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 				require.True(t, ok, "FTS field argument must remain a direct column")
 				require.Equal(t, testCase.column.ID, matchColumn.ID)
 
-				info := expression.InterpretFullTextSearchExpr(rebuilt)
+				info := boundClause(rebuilt)
 				require.NotNil(t, info)
-				require.Equal(t, testCase.expected, info.Clause.Query)
-				require.Equal(t, string(ast.FullTextParserTypeExactV1), info.Clause.Fields[0].IndexField)
+				require.Equal(t, testCase.expected, info.Query)
+				require.Equal(t, string(ast.FullTextParserTypeExactV1), info.Fields[0].IndexField)
 			})
 		}
 	})
@@ -1754,7 +1741,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 			expression.NewInt64Const(3),
 			expression.NewInt64Const(4),
 		)
-		rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.True(t, ok)
 		root, ok := rebuilt.(*expression.ScalarFunction)
 		require.True(t, ok)
@@ -1768,7 +1755,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		matches := make([]expression.Expression, 0, 4)
 		var collectMatches func(expression.Expression)
 		collectMatches = func(expr expression.Expression) {
-			if expression.InterpretFullTextSearchExpr(expr) != nil {
+			if boundClause(expr) != nil {
 				matches = append(matches, expr)
 				return
 			}
@@ -1787,14 +1774,14 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 
 	t.Run("like binds path hierarchy with its configured delimiter", func(t *testing.T) {
 		input := newScalar(ast.Like, pathColumn, expression.NewStrConst("root>child>%"), expression.NewInt64Const('\\'))
-		rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.True(t, ok)
 		require.NotSame(t, input, rebuilt)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypePathHierarchyV1)
-		require.Equal(t, "root>child>", expression.InterpretFullTextSearchExpr(rebuilt).Clause.Query)
+		require.Equal(t, "root>child>", boundClause(rebuilt).Query)
 
 		invalid := newScalar(ast.Like, pathColumn, expression.NewStrConst("root>child%"), expression.NewInt64Const('\\'))
-		rebuilt, ok = CheckExprCoveredByColumnarFTSAndRebuild(ctx, invalid, table, index)
+		rebuilt, ok = bindings.rebuildCoveredPredicate(ctx, invalid, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 	})
@@ -1824,19 +1811,19 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 
 		pattern, input := newParameterizedLike(types.NewStringDatum("root>child>%"))
 
-		rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(paramCtx, input, table, index)
+		rebuilt, ok := bindings.rebuildCoveredPredicate(paramCtx, input, table, index)
 		require.True(t, ok)
 		require.NotNil(t, pattern.ParamMarker, "the source expression must remain parameterized")
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypePathHierarchyV1)
-		require.Equal(t, "root>child>", expression.InterpretFullTextSearchExpr(rebuilt).Clause.Query)
+		require.Equal(t, "root>child>", boundClause(rebuilt).Query)
 
 		_, invalid := newParameterizedLike(types.NewStringDatum("root>child%"))
-		rebuilt, ok = CheckExprCoveredByColumnarFTSAndRebuild(paramCtx, invalid, table, index)
+		rebuilt, ok = bindings.rebuildCoveredPredicate(paramCtx, invalid, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 
 		_, nullInput := newParameterizedLike(types.NewDatum(nil))
-		rebuilt, ok = CheckExprCoveredByColumnarFTSAndRebuild(paramCtx, nullInput, table, index)
+		rebuilt, ok = bindings.rebuildCoveredPredicate(paramCtx, nullInput, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 	})
@@ -1855,18 +1842,18 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		} {
 			pattern := testCase.pattern
 			input := newScalar(ast.Like, textColumn, expression.NewStrConst(pattern), expression.NewInt64Const('\\'))
-			rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+			rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
 			require.False(t, ok, pattern)
 			require.Nil(t, rebuilt)
 
-			rebuilt, ok = buildColumnarFTSPrefilter(ctx, input, table, index)
+			rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
 			require.True(t, ok, pattern)
 			requireBoundParser(t, rebuilt, ast.FullTextParserTypeNgramV1)
-			require.Equal(t, testCase.query, expression.InterpretFullTextSearchExpr(rebuilt).Clause.Query)
+			require.Equal(t, testCase.query, boundClause(rebuilt).Query)
 		}
 		for _, pattern := range []string{"%ab%", "%ab_%", "%%%", `%abc\`} {
 			input := newScalar(ast.Like, textColumn, expression.NewStrConst(pattern), expression.NewInt64Const('\\'))
-			rebuilt, ok := buildColumnarFTSPrefilter(ctx, input, table, index)
+			rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
 			require.False(t, ok, pattern)
 			require.Nil(t, rebuilt)
 		}
@@ -1876,7 +1863,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		input := newScalar(
 			ast.Like, textColumn, expression.NewStrConst("%abcd%_wxyz%abcd%"), expression.NewInt64Const('\\'),
 		)
-		rebuilt, ok := buildColumnarFTSPrefilter(ctx, input, table, index)
+		rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
 		require.True(t, ok)
 		root := rebuilt.(*expression.ScalarFunction)
 		require.Equal(t, ast.LogicAnd, root.FuncName.L)
@@ -1885,9 +1872,9 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		var collectQueries func(expression.Expression)
 		collectQueries = func(expr expression.Expression) {
 			expr = unwrapFTSPredicate(expr)
-			if info := expression.InterpretFullTextSearchExpr(expr); info != nil {
+			if info := boundClause(expr); info != nil {
 				requireBoundParser(t, expr, ast.FullTextParserTypeNgramV1)
-				queries = append(queries, info.Clause.Query)
+				queries = append(queries, info.Query)
 				return
 			}
 			scalar := expr.(*expression.ScalarFunction)
@@ -1911,15 +1898,15 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 			ast.Like, textColumn, expression.NewStrConst("%alpha-beta%_xy%gamma%alpha%"), expression.NewInt64Const('\\'),
 		)
 
-		rebuilt, ok := buildColumnarFTSPrefilter(ctx, input, table, index)
+		rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
 		require.True(t, ok)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypeNgramV1)
-		require.Equal(t, "alpha beta gamma", expression.InterpretFullTextSearchExpr(rebuilt).Clause.Query)
+		require.Equal(t, "alpha beta gamma", boundClause(rebuilt).Query)
 	})
 
 	t.Run("ngram ILIKE requires lower case indexing", func(t *testing.T) {
 		input := newScalar(ast.Ilike, textColumn, expression.NewStrConst("AbCd%"), expression.NewInt64Const('\\'))
-		rebuilt, ok := buildColumnarFTSPrefilter(ctx, input, table, index)
+		rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 
@@ -1927,17 +1914,17 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		t.Cleanup(func() {
 			index.FullTextInfo.IndexFields[2].IndexFieldOption.Ngram.LowerCase = false
 		})
-		rebuilt, ok = buildColumnarFTSPrefilter(ctx, input, table, index)
+		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
 		require.True(t, ok)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypeNgramV1)
-		require.Equal(t, "abcd", expression.InterpretFullTextSearchExpr(rebuilt).Clause.Query)
+		require.Equal(t, "abcd", boundClause(rebuilt).Query)
 	})
 
 	t.Run("case insensitive LIKE requires lower case indexing", func(t *testing.T) {
 		input := newScalar(ast.Like, textColumn, expression.NewStrConst("abcd"), expression.NewInt64Const('\\'))
 		input.SetCharsetAndCollation("utf8mb4", "utf8mb4_0900_ai_ci")
 
-		rebuilt, ok := buildColumnarFTSPrefilter(ctx, input, table, index)
+		rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 
@@ -1945,7 +1932,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		t.Cleanup(func() {
 			index.FullTextInfo.IndexFields[2].IndexFieldOption.Ngram.LowerCase = false
 		})
-		rebuilt, ok = buildColumnarFTSPrefilter(ctx, input, table, index)
+		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
 		require.True(t, ok)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypeNgramV1)
 	})
@@ -1958,21 +1945,21 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		input := newScalar(ast.Like, textColumn, expression.NewStrConst("AbCd"), expression.NewInt64Const('\\'))
 		input.SetCharsetAndCollation("utf8mb4", "utf8mb4_bin")
 
-		rebuilt, ok := buildColumnarFTSPrefilter(ctx, input, table, index)
+		rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
 		require.True(t, ok)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypeNgramV1)
-		require.Equal(t, "AbCd", expression.InterpretFullTextSearchExpr(rebuilt).Clause.Query)
+		require.Equal(t, "AbCd", boundClause(rebuilt).Query)
 	})
 
 	t.Run("path prefix with a partial component becomes a parent prefilter", func(t *testing.T) {
 		input := newScalar(ast.Like, pathColumn, expression.NewStrConst("root>child%"), expression.NewInt64Const('\\'))
-		rebuilt, ok := buildColumnarFTSPrefilter(ctx, input, table, index)
+		rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
 		require.True(t, ok)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypePathHierarchyV1)
-		require.Equal(t, "root>", expression.InterpretFullTextSearchExpr(rebuilt).Clause.Query)
+		require.Equal(t, "root>", boundClause(rebuilt).Query)
 
 		input.SetCharsetAndCollation("utf8mb4", "utf8mb4_0900_ai_ci")
-		rebuilt, ok = buildColumnarFTSPrefilter(ctx, input, table, index)
+		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 	})
@@ -1981,13 +1968,13 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		exact := newScalar(ast.EQ, exactColumn, expression.NewStrConst("hello"))
 		numeric := newScalar(ast.EQ, numberColumn, expression.NewInt64Const(42))
 		input := newScalar(ast.LogicAnd, exact, newScalar(ast.UnaryNot, numeric))
-		rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.True(t, ok)
 		require.NotSame(t, input, rebuilt)
 
 		unsupported := newScalar(ast.GT, exactColumn, expression.NewStrConst("hello"))
 		input = newScalar(ast.LogicAnd, exact, unsupported)
-		rebuilt, ok = CheckExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+		rebuilt, ok = bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 	})
@@ -1997,21 +1984,21 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		path := newScalar(ast.Like, pathColumn, expression.NewStrConst("root>child%"), expression.NewInt64Const('\\'))
 		unsupported := newScalar(ast.GT, uncoveredColumn, expression.NewStrConst("hello"))
 
-		rebuilt, ok := buildColumnarFTSPrefilter(ctx, newScalar(ast.LogicAnd, ngram, unsupported), table, index)
+		rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, newScalar(ast.LogicAnd, ngram, unsupported), table, index)
 		require.True(t, ok)
-		require.Equal(t, "abcd", expression.InterpretFullTextSearchExpr(rebuilt).Clause.Query)
+		require.Equal(t, "abcd", boundClause(rebuilt).Query)
 
-		rebuilt, ok = buildColumnarFTSPrefilter(ctx, newScalar(ast.LogicOr, ngram, path), table, index)
+		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, newScalar(ast.LogicOr, ngram, path), table, index)
 		require.True(t, ok)
 		root := rebuilt.(*expression.ScalarFunction)
 		require.Equal(t, ast.LogicOr, root.FuncName.L)
 		require.Len(t, root.GetArgs(), 2)
 
-		rebuilt, ok = buildColumnarFTSPrefilter(ctx, newScalar(ast.LogicOr, ngram, unsupported), table, index)
+		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, newScalar(ast.LogicOr, ngram, unsupported), table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 
-		rebuilt, ok = buildColumnarFTSPrefilter(ctx, newScalar(ast.UnaryNot, ngram), table, index)
+		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, newScalar(ast.UnaryNot, ngram), table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 	})
@@ -2021,10 +2008,10 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		ngram := newScalar(ast.Like, textColumn, expression.NewStrConst("abcd"), expression.NewInt64Const('\\'))
 		input := newScalar(ast.LogicOr, match, ngram)
 
-		rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
-		rebuilt, ok = buildColumnarFTSPrefilter(ctx, input, table, index)
+		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 	})
@@ -2039,7 +2026,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 					Fields: []expression.FTSMatchWordFieldOption{{ParserName: "EXACT"}},
 				})
 			}
-			rebuilt, ok, err := checkExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+			rebuilt, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
 			require.False(t, ok)
 			require.Nil(t, rebuilt)
 			require.ErrorContains(t, err, "does not support fields using the EXACT parser")
@@ -2049,20 +2036,20 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		expression.SetFTSMatchWordOptions(input, &expression.FTSMatchWordOptions{
 			Fields: []expression.FTSMatchWordFieldOption{{ParserName: "NGRAM"}},
 		})
-		rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.True(t, ok)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypeNgramV1)
 		require.Equal(t, "NGRAM", expression.GetFTSMatchWordOptions(input).Fields[0].ParserName)
 
 		input = newFTSMatchWord(query, textColumn)
-		rebuilt, ok = CheckExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+		rebuilt, ok = bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.True(t, ok)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypeStandardV1)
 	})
 
 	t.Run("direct match word rejects enum exact fields", func(t *testing.T) {
 		input := newFTSMatchWord(expression.NewStrConst("medium"), enumColumn)
-		rebuilt, ok, err := checkExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+		rebuilt, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 		require.ErrorContains(t, err, "FTS_MATCH_WORD does not support fields using the EXACT parser")
@@ -2077,14 +2064,14 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 			},
 		})
 
-		rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.True(t, ok)
-		info := expression.InterpretFullTextSearchExpr(rebuilt)
+		info := boundClause(rebuilt)
 		require.NotNil(t, info)
 		require.Equal(t, []expression.QueryField{
 			{ColID: textColumn.ID, IndexField: string(ast.FullTextParserTypeStandardV1)},
 			{ColID: textColumn.ID, IndexField: string(ast.FullTextParserTypeNgramV1)},
-		}, info.Clause.Fields)
+		}, info.Fields)
 		require.Equal(t, "STANDARD", expression.GetFTSMatchWordOptions(input).Fields[0].ParserName)
 		require.Equal(t, "NGRAM", expression.GetFTSMatchWordOptions(input).Fields[1].ParserName)
 	})
@@ -2096,7 +2083,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 			newScalar(ast.EQ, exactColumn, &expression.Constant{Value: types.NewDatum(nil), RetType: types.NewFieldType(mysql.TypeNull)}),
 		}
 		for _, input := range cases {
-			rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+			rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
 			require.False(t, ok)
 			require.Nil(t, rebuilt)
 		}
@@ -2110,12 +2097,12 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		}
 		input := newScalar(ast.EQ, exactColumn, expression.NewStrConst("placeholder"))
 		input.GetArgs()[1] = parameter
-		rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.True(t, ok)
 		require.NotNil(t, parameter.ParamMarker, "the source expression must remain parameterized")
-		info := expression.InterpretFullTextSearchExpr(rebuilt)
+		info := boundClause(rebuilt)
 		require.NotNil(t, info)
-		require.Equal(t, "hello", info.Clause.Query)
+		require.Equal(t, "hello", info.Query)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypeExactV1)
 
 		first := expression.NewInt64Const(1)
@@ -2125,13 +2112,13 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		input = newScalar(ast.In, numberColumn, expression.NewInt64Const(0), expression.NewInt64Const(1))
 		input.GetArgs()[1] = first
 		input.GetArgs()[2] = second
-		rebuilt, ok = CheckExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+		rebuilt, ok = bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.True(t, ok)
 		queries := make([]any, 0, 2)
 		var collectQueries func(expression.Expression)
 		collectQueries = func(expr expression.Expression) {
-			if match := expression.InterpretFullTextSearchExpr(expr); match != nil {
-				queries = append(queries, match.Clause.Query)
+			if match := boundClause(expr); match != nil {
+				queries = append(queries, match.Query)
 				return
 			}
 			if scalar, ok := expr.(*expression.ScalarFunction); ok {
@@ -2147,9 +2134,9 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		enumParameter, ok := enumInput.GetArgs()[1].(*expression.Constant)
 		require.True(t, ok)
 		enumParameter.ParamMarker = &expression.ParamMarker{}
-		rebuilt, ok = CheckExprCoveredByColumnarFTSAndRebuild(ctx, enumInput, table, index)
+		rebuilt, ok = bindings.rebuildCoveredPredicate(ctx, enumInput, table, index)
 		require.True(t, ok)
-		require.Equal(t, uint64(2), expression.InterpretFullTextSearchExpr(rebuilt).Clause.Query)
+		require.Equal(t, uint64(2), boundClause(rebuilt).Query)
 
 		lossyParameter := &expression.Constant{
 			Value:       types.NewDatum(1.5),
@@ -2158,7 +2145,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		}
 		lossyInput := newScalar(ast.EQ, numberColumn, expression.NewInt64Const(0))
 		lossyInput.GetArgs()[1] = lossyParameter
-		rebuilt, ok = CheckExprCoveredByColumnarFTSAndRebuild(ctx, lossyInput, table, index)
+		rebuilt, ok = bindings.rebuildCoveredPredicate(ctx, lossyInput, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 
@@ -2166,7 +2153,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		nullParameter.ParamMarker = &expression.ParamMarker{}
 		nullInput := newScalar(ast.EQ, numberColumn, expression.NewInt64Const(0))
 		nullInput.GetArgs()[1] = nullParameter
-		rebuilt, ok = CheckExprCoveredByColumnarFTSAndRebuild(
+		rebuilt, ok = bindings.rebuildCoveredPredicate(
 			ctx, nullInput, table, index,
 		)
 		require.False(t, ok)
@@ -2182,7 +2169,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 			FullTextInfo: &ast.FullTextIndexInfo{ParserType: ast.FullTextParserTypeStandardV1},
 		}
 		input := newFTSMatchWord(expression.NewStrConst("hello"), uncoveredColumn)
-		rebuilt, ok := CheckExprCoveredByColumnarFTSAndRebuild(ctx, input, table, legacy)
+		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, legacy)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 	})
