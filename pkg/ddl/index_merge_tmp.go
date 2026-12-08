@@ -391,7 +391,7 @@ func fetchTempIndexVals(
 			for _, elem := range tempIdxVal {
 				if elem.KeyVer == tablecodec.TempIndexKeyTypeMerge || elem.KeyVer == tablecodec.TempIndexKeyTypeDelete {
 					// For 'm' version kvs, they are double-written.
-					// For 'd' version kvs, they are written in the delete-only state and can be dropped safely.
+					// For 'd' version kvs, they are written before reorg (delete-only or write-only) and can be dropped safely.
 					continue
 				}
 
