@@ -90,6 +90,22 @@ func TestActionTraitsComplete(t *testing.T) {
 	_, ok := LookupActionTrait(ActionNone)
 	require.False(t, ok, "ActionNone sentinel must not be registered in actionTraits")
 
+	// Independently pin intentionally deprecated/reserved ActionTypes so an executable
+	// action cannot bypass worker spec checks by being misclassified as inactive.
+	expectedInactiveLifecycle := map[ActionType]ActionLifecycle{
+		ActionAddColumns:                            ActionLifecycleDeprecated,
+		ActionDropColumns:                           ActionLifecycleDeprecated,
+		_DEPRECATEDActionAlterTableAlterPartition:   ActionLifecycleDeprecated,
+		_DEPRECATEDActionDropIndexes:                ActionLifecycleDeprecated,
+		ActionAlterTableStatsOptions:                ActionLifecycleReserved,
+		ActionAlterTableSoftDeleteInfo:              ActionLifecycleReserved,
+		ActionModifySchemaSoftDeleteAndActiveActive: ActionLifecycleReserved,
+	}
+	for tp := range expectedInactiveLifecycle {
+		_, isDeclared := declared[tp]
+		require.Truef(t, isDeclared, "expectedInactiveLifecycle[%d] is no longer declared in job.go", tp)
+	}
+
 	for tp, name := range declared {
 		if tp == ActionNone {
 			continue
@@ -97,6 +113,12 @@ func TestActionTraitsComplete(t *testing.T) {
 		trait, ok := LookupActionTrait(tp)
 		require.Truef(t, ok, "ActionType %s (%d) is missing an ActionTrait entry in action_trait.go", name, tp)
 		require.Equal(t, tp, trait.Type)
+		if expectedLifecycle, inactive := expectedInactiveLifecycle[tp]; inactive {
+			require.Equalf(t, expectedLifecycle, trait.Lifecycle, "ActionType %s (%d) lifecycle mismatch", name, tp)
+		} else {
+			require.Equalf(t, ActionLifecycleActive, trait.Lifecycle,
+				"ActionType %s (%d) must be ActionLifecycleActive (or explicitly pinned in expectedInactiveLifecycle if deprecated/reserved)", name, tp)
+		}
 		if trait.Rollbackable == RollbackableCustom {
 			require.NotNilf(t, trait.IsRollbackable, "ActionType %s (%d) uses RollbackableCustom without IsRollbackable func", name, tp)
 		} else {

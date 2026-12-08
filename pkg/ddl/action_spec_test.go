@@ -136,6 +136,23 @@ func TestActionSpecsDispatchAndEdgeCases(t *testing.T) {
 		require.True(t, JobNeedGC(dropNormIdxJob))
 	}
 
+	// Malformed V2 finished args (null args, empty slice, or nil first element) must not panic.
+	for _, raw := range []string{`null`, `{"index_args":[]}`, `{"index_args":[null]}`} {
+		malformedDropIdx := &model.Job{
+			Version: model.JobVersion2,
+			Type:    model.ActionDropIndex,
+			State:   model.JobStateDone,
+			RawArgs: []byte(raw),
+		}
+		require.Falsef(t, JobNeedGC(malformedDropIdx), "malformed drop index raw_args=%s should not need GC", raw)
+	}
+	require.False(t, JobNeedGC(&model.Job{
+		Version: model.JobVersion2,
+		Type:    model.ActionMViewRefreshOutOfPlaceCutover,
+		State:   model.JobStateCancelled,
+		RawArgs: []byte(`null`),
+	}))
+
 	require.False(t, JobNeedGC(&model.Job{Type: model.ActionMultiSchemaChange, State: model.JobStateDone}))
 
 	// Exhaustively assert JobNeedGC parity for all active actions across Done, Cancelled, and warning cases.

@@ -102,7 +102,7 @@ func dropIndexNeedGC(job *model.Job) bool {
 		return false
 	}
 	args, err := model.GetFinishedModifyIndexArgs(job)
-	if err != nil || len(args.IndexArgs) == 0 {
+	if err != nil || args == nil || len(args.IndexArgs) == 0 || args.IndexArgs[0] == nil {
 		return false
 	}
 	// If it's a columnar index, it needn't store key ranges in gc_delete_range.
@@ -118,7 +118,7 @@ func mviewCutoverNeedGC(job *model.Job) bool {
 	// Return true to queue a delete-range record for NewMLogID: processing that
 	// record also removes those rules, even if the log contains no data.
 	args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
-	return err == nil && args.NewMLogID != 0
+	return err == nil && args != nil && args.NewMLogID != 0
 }
 
 func buildActionSpecs() *[256]actionSpec {
