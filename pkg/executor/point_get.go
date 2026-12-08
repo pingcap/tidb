@@ -153,6 +153,17 @@ type PointGetExecutor struct {
 	MaskingExprs []expression.Expression
 
 	stats *runtimeStatsWithSnapshot
+
+	// Lazily allocated on executor reuse (Recreated) to eliminate per-statement
+	// allocations for common handle and row key encoding without bloating one-shot executors.
+	keyBuf *pointGetKeyBuf
+}
+
+type pointGetKeyBuf struct {
+	commonHandle kv.CommonHandle
+	colEndOff    [2]uint16
+	handleBuf    [64]byte
+	rowKeyBuf    [96]byte
 }
 
 // GetPhysID returns the physical id used, either the table's id or a partition's ID
@@ -195,6 +206,9 @@ func (e *PointGetExecutor) Recreated(p *physicalop.PointGetPlan, ctx sessionctx.
 	// As the `StmtCtx` may have changed, a new index usage reporter should also be created.
 	e.BaseExecutor = exec.NewBaseExecutor(ctx, p.Schema(), p.ID())
 	e.indexUsageReporter = buildIndexUsageReporter(ctx, p, false)
+	if e.keyBuf == nil {
+		e.keyBuf = &pointGetKeyBuf{}
+	}
 
 	e.Init(p)
 	InitSnapshotWithSessCtx(e.snapshot, ctx, nil)
@@ -321,18 +335,30 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 	if e.lock {
 		e.UpdateDeltaForTableID(tblID)
 	}
+	canReuseKeyBuf := e.keyBuf != nil && !e.lock && e.tblInfo.TableCacheStatusType != model.TableCacheStatusEnable
 	if e.idxInfo != nil {
 		if isCommonHandleRead(e.tblInfo, e.idxInfo) {
-			handleBytes, err := physicalop.EncodeUniqueIndexValuesForKey(e.Ctx(), e.tblInfo, e.idxInfo, e.idxVals)
+			var dst []byte
+			if canReuseKeyBuf {
+				dst = e.keyBuf.handleBuf[:0]
+			}
+			handleBytes, err := physicalop.AppendUniqueIndexValuesForKey(e.Ctx(), e.tblInfo, e.idxInfo, e.idxVals, dst)
 			if err != nil {
 				if kv.ErrNotExist.Equal(err) {
 					return nil
 				}
 				return err
 			}
-			e.handle, err = kv.NewCommonHandle(handleBytes)
-			if err != nil {
-				return err
+			if canReuseKeyBuf {
+				if err := kv.InitCommonHandle(&e.keyBuf.commonHandle, handleBytes, e.keyBuf.colEndOff[:0]); err != nil {
+					return err
+				}
+				e.handle = &e.keyBuf.commonHandle
+			} else {
+				e.handle, err = kv.NewCommonHandle(handleBytes)
+				if err != nil {
+					return err
+				}
 			}
 		} else {
 			e.idxKey, err = physicalop.EncodeUniqueIndexKey(e.Ctx(), e.tblInfo, e.idxInfo, e.idxVals, tblID)
@@ -429,7 +455,12 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 		return nil
 	}
 
-	key := tablecodec.EncodeRowKeyWithHandle(tblID, e.handle)
+	var key kv.Key
+	if canReuseKeyBuf {
+		key = tablecodec.AppendRowKeyWithHandle(e.keyBuf.rowKeyBuf[:0], tblID, e.handle)
+	} else {
+		key = tablecodec.EncodeRowKeyWithHandle(tblID, e.handle)
+	}
 	val, err := e.getAndLock(ctx, key)
 	if err != nil {
 		return err

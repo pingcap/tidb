@@ -1147,7 +1147,39 @@ func ProduceFloatWithSpecifiedTp(f float64, target *FieldType) (_ float64, err e
 	return f, errors.Trace(err)
 }
 
+// IsPureASCIIBytes reports whether every byte in b is < 0x80.
+func IsPureASCIIBytes(b []byte) bool {
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		v := uint64(b[i]) | uint64(b[i+1])<<8 | uint64(b[i+2])<<16 | uint64(b[i+3])<<24 |
+			uint64(b[i+4])<<32 | uint64(b[i+5])<<40 | uint64(b[i+6])<<48 | uint64(b[i+7])<<56
+		if v&0x8080808080808080 != 0 {
+			return false
+		}
+	}
+	for ; i < len(b); i++ {
+		if b[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *Datum) convertToString(ctx Context, target *FieldType) (Datum, error) {
+	if d.k == KindString && d.collation != charset.CollationBin {
+		chs := target.GetCharset()
+		if (chs == charset.CharsetASCII || chs == charset.CharsetUTF8MB4 || chs == charset.CharsetUTF8) &&
+			(target.GetType() == mysql.TypeVarchar || target.GetType() == mysql.TypeVarString) {
+			flen := target.GetFlen()
+			if (flen < 0 || len(d.b) <= flen) && IsPureASCIIBytes(d.b) {
+				var ret Datum
+				ret.k = KindString
+				ret.b = d.b
+				ret.collation = target.GetCollate()
+				return ret, nil
+			}
+		}
+	}
 	var (
 		ret Datum
 		s   string

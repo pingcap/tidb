@@ -85,6 +85,39 @@ func BenchmarkDecodeIndexKeyCommonHandle(b *testing.B) {
 	}
 }
 
+func BenchmarkRowKeyEncodeVsAppend(b *testing.B) {
+	encoded, _ := codec.EncodeKey(time.UTC, nil, types.NewStringDatum("user482910482910482910"))
+	ch, _ := kv.NewCommonHandle(encoded)
+	ih := kv.IntHandle(424242)
+
+	b.Run("CommonHandle/EncodeRowKeyWithHandle", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			_ = EncodeRowKeyWithHandle(100, ch)
+		}
+	})
+	b.Run("CommonHandle/AppendRowKeyWithHandle", func(b *testing.B) {
+		var buf [96]byte
+		b.ReportAllocs()
+		for range b.N {
+			_ = AppendRowKeyWithHandle(buf[:0], 100, ch)
+		}
+	})
+	b.Run("IntHandle/EncodeRowKeyWithHandle", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			_ = EncodeRowKeyWithHandle(100, ih)
+		}
+	})
+	b.Run("IntHandle/AppendRowKeyWithHandle", func(b *testing.B) {
+		var buf [96]byte
+		b.ReportAllocs()
+		for range b.N {
+			_ = AppendRowKeyWithHandle(buf[:0], 100, ih)
+		}
+	})
+}
+
 func TestBenchDaily(t *testing.T) {
 	benchdaily.Run(
 		BenchmarkEncodeRowKeyWithHandle,

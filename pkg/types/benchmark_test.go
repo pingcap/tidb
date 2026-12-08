@@ -18,7 +18,9 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/stretchr/testify/require"
 )
 
 func BenchmarkDefaultTypeForValue(b *testing.B) {
@@ -57,4 +59,48 @@ func BenchmarkDefaultTypeForValue(b *testing.B) {
 			DefaultTypeForValue(nums512[i%lenNums], &ft, mysql.DefaultCharset, mysql.DefaultCollationName)
 		}
 	})
+}
+
+func TestIsPureASCIIBytesAndConvertToString(t *testing.T) {
+	require.True(t, IsPureASCIIBytes(nil))
+	require.True(t, IsPureASCIIBytes([]byte("user482910482910482910")))
+	require.True(t, IsPureASCIIBytes([]byte("12345678")))
+	require.False(t, IsPureASCIIBytes([]byte{0x80}))
+	require.False(t, IsPureASCIIBytes([]byte("1234567\x80")))
+	require.False(t, IsPureASCIIBytes([]byte("12345678\xff")))
+
+	target := NewFieldType(mysql.TypeVarchar)
+	target.SetFlen(64)
+	target.SetCharset(charset.CharsetASCII)
+	target.SetCollate(charset.CollationASCII)
+
+	d := NewCollationStringDatum("user482910482910482910", charset.CollationUTF8MB4)
+	out, err := d.ConvertTo(DefaultStmtNoWarningContext, target)
+	require.NoError(t, err)
+	require.Equal(t, "user482910482910482910", out.GetString())
+	require.Equal(t, charset.CollationASCII, out.Collation())
+
+	// Binary collation must NOT bypass normal conversion.
+	binDatum := NewCollationStringDatum("user482910482910482910", charset.CollationBin)
+	outBin, err := binDatum.ConvertTo(DefaultStmtNoWarningContext, target)
+	require.NoError(t, err)
+	require.Equal(t, "user482910482910482910", outBin.GetString())
+}
+
+func BenchmarkConvertToStringPureASCII(b *testing.B) {
+	target := NewFieldType(mysql.TypeVarchar)
+	target.SetFlen(64)
+	target.SetCharset(charset.CharsetASCII)
+	target.SetCollate(charset.CollationASCII)
+
+	d := NewCollationStringDatum("user482910482910482910", charset.CollationUTF8MB4)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		out, err := d.ConvertTo(DefaultStmtNoWarningContext, target)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_ = out.GetBytes()
+	}
 }
