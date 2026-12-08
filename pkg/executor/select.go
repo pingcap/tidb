@@ -188,11 +188,8 @@ func (*globalPanicOnExceed) GetPriority() int64 {
 }
 
 // SelectLockExec represents a select lock executor.
-// It is built from the "SELECT .. FOR UPDATE" or the "SELECT .. LOCK IN SHARE MODE" statement.
-// For "SELECT .. FOR UPDATE" statement, it locks every row key from source Executor.
-// After the execution, the keys are buffered in transaction, and will be sent to KV
-// when doing commit. If there is any key already locked by another transaction,
-// the transaction will rollback and retry.
+// It collects selected row keys during scan and locks them in a single doLockKeys
+// call at child EOF so statement-level pessimistic locking stays atomic.
 type SelectLockExec struct {
 	exec.BaseExecutor
 
@@ -202,45 +199,20 @@ type SelectLockExec struct {
 	// The children may be a join of multiple tables, so we need a map.
 	tblID2Handle map[int64][]plannerutil.HandleCols
 
-	// When SelectLock work on a partition table, we need the partition ID
-	// (Physical Table ID) instead of the 'logical' table ID to calculate
-	// the lock KV. In that case, the Physical Table ID is extracted
-	// from the row key in the store and as an extra column in the chunk row.
-
-	// tblID2PhyTblIDCol is used for partitioned tables.
-	// The child executor need to return an extra column containing
-	// the Physical Table ID (i.e. from which partition the row came from)
-	// Used during building
-	tblID2PhysTblIDCol map[int64]*expression.Column
-
-	// Used during execution
-	// Map from logic tableID to column index where the physical table id is stored
-	// For dynamic prune mode, model.ExtraPhysTblID columns are requested from
-	// storage and used for physical table id
-	// For static prune mode, model.ExtraPhysTblID is still sent to storage/Protobuf
-	// but could be filled in by the partitions TableReaderExecutor
-	// due to issues with chunk handling between the TableReaderExecutor and the
-	// SelectReader result.
-	tblID2PhysTblIDColIdx map[int64]int
+	// Keyed by the first handle column's UniqueID to distinguish references in a self-join.
+	physIDColByHandle map[int64]*expression.Column
 }
 
 // Open implements the Executor Open interface.
 func (e *SelectLockExec) Open(ctx context.Context) error {
-	if len(e.tblID2PhysTblIDCol) > 0 {
-		e.tblID2PhysTblIDColIdx = make(map[int64]int)
-		cols := e.Schema().Columns
-		for i := len(cols) - 1; i >= 0; i-- {
-			if cols[i].ID == model.ExtraPhysTblID {
-				for tblID, col := range e.tblID2PhysTblIDCol {
-					if cols[i].UniqueID == col.UniqueID {
-						e.tblID2PhysTblIDColIdx[tblID] = i
-						break
-					}
-				}
-			}
-		}
-	}
+	e.keys = e.keys[:0]
 	return e.BaseExecutor.Open(ctx)
+}
+
+// Close implements the Executor Close interface.
+func (e *SelectLockExec) Close() error {
+	e.keys = nil
+	return e.BaseExecutor.Close()
 }
 
 // Next implements the Executor Next interface.
@@ -260,13 +232,28 @@ func (e *SelectLockExec) Next(ctx context.Context, req *chunk.Chunk) error {
 		for row := iter.Begin(); row != iter.End(); row = iter.Next() {
 			for tblID, cols := range e.tblID2Handle {
 				for _, col := range cols {
+					nullHandle := false
+					for c := range col.IterColumns() {
+						if row.IsNull(c.Index) {
+							nullHandle = true
+							break
+						}
+					}
+					if nullHandle {
+						// Unmatched side of an outer join has NULL handle columns;
+						// do not synthesize a lock key (for example IntHandle(0)).
+						continue
+					}
 					handle, err := col.BuildHandle(e.Ctx().GetSessionVars().StmtCtx, row)
 					if err != nil {
 						return err
 					}
 					physTblID := tblID
-					if physTblColIdx, ok := e.tblID2PhysTblIDColIdx[tblID]; ok {
-						physTblID = row.GetInt64(physTblColIdx)
+					if pid := e.physIDColByHandle[col.GetCol(0).UniqueID]; pid != nil {
+						if row.IsNull(pid.Index) {
+							continue
+						}
+						physTblID = row.GetInt64(pid.Index)
 						if physTblID == 0 {
 							// select * from t1 left join t2 on t1.c = t2.c for update
 							// The join right side might be added NULL in left join
@@ -283,6 +270,10 @@ func (e *SelectLockExec) Next(ctx context.Context, req *chunk.Chunk) error {
 		}
 		return nil
 	}
+
+	// An empty locking read must still mark the transaction as ineligible for automatic retry.
+	keys := e.keys
+	e.keys = nil
 	lockWaitTime := e.Ctx().GetSessionVars().LockWaitTimeout
 	switch e.Lock.LockType {
 	case ast.SelectLockForUpdateNoWait, ast.SelectLockForShareNoWait:
@@ -298,11 +289,11 @@ func (e *SelectLockExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	for id := range e.tblID2Handle {
 		e.UpdateDeltaForTableID(id)
 	}
-	lockCtx, err := newLockCtx(e.Ctx(), lockWaitTime, len(e.keys), false)
+	lockCtx, err := newSelectLockCtx(e.Ctx(), lockWaitTime, len(keys), e.Ctx().GetSessionVars().UseSelectForShare(e.Lock))
 	if err != nil {
 		return err
 	}
-	return doLockKeys(ctx, e.Ctx(), lockCtx, e.keys...)
+	return doLockKeys(ctx, e.Ctx(), lockCtx, keys...)
 }
 
 // getMaxExecutionDeadline derives the deadline from ProcessInfo's effective timeout.
@@ -334,6 +325,16 @@ func checkMaxExecutionTimeExceeded(sctx sessionctx.Context) error {
 	}
 
 	return nil
+}
+
+func newSelectLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inShareMode bool) (*tikvstore.LockCtx, error) {
+	lockCtx, err := newLockCtx(sctx, lockWaitTime, numKeys, inShareMode)
+	if err != nil || !inShareMode {
+		return lockCtx, err
+	}
+	lockCtx.AllowSharedLockPrimary = true
+	lockCtx.AllowSharedLockUpgrade = true
+	return lockCtx, nil
 }
 
 func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inSharedMode bool) (*tikvstore.LockCtx, error) {
@@ -396,7 +397,6 @@ func doLockKeys(ctx context.Context, se sessionctx.Context, lockCtx *tikvstore.L
 	if !sctx.InUpdateStmt && !sctx.InDeleteStmt {
 		atomic.StoreUint32(&se.GetSessionVars().TxnCtx.ForUpdate, 1)
 	}
-	// Lock keys only once when finished fetching all results.
 	txn, err := se.Txn(true)
 	if err != nil {
 		return err
@@ -405,12 +405,15 @@ func doLockKeys(ctx context.Context, se sessionctx.Context, lockCtx *tikvstore.L
 	// Skip the temporary table keys.
 	keys = filterTemporaryTableKeys(sessVars, keys)
 
-	keys = filterLockTableKeys(sessVars.StmtCtx, keys)
 	var lockKeyStats *tikvutil.LockKeysDetails
 	ctx = context.WithValue(ctx, tikvutil.LockKeysDetailCtxKey, &lockKeyStats)
 	err = txn.LockKeys(tikvutil.SetSessionID(ctx, se.GetSessionVars().ConnectionID), lockCtx, keys...)
 	if lockKeyStats != nil {
-		sctx.MergeLockKeysExecDetails(lockKeyStats)
+		if lockCtx.InShareMode {
+			sctx.MergeSharedLockKeysExecDetails(lockKeyStats)
+		} else {
+			sctx.MergeLockKeysExecDetails(lockKeyStats)
+		}
 	}
 	return err
 }
@@ -425,20 +428,6 @@ func filterTemporaryTableKeys(vars *variable.SessionVars, keys []kv.Key) []kv.Ke
 	for _, key := range keys {
 		tblID := tablecodec.DecodeTableID(key)
 		if _, ok := txnCtx.TemporaryTables[tblID]; !ok {
-			newKeys = append(newKeys, key)
-		}
-	}
-	return newKeys
-}
-
-func filterLockTableKeys(stmtCtx *stmtctx.StatementContext, keys []kv.Key) []kv.Key {
-	if len(stmtCtx.LockTableIDs) == 0 {
-		return keys
-	}
-	newKeys := keys[:0:len(keys)]
-	for _, key := range keys {
-		tblID := tablecodec.DecodeTableID(key)
-		if _, ok := stmtCtx.LockTableIDs[tblID]; ok {
 			newKeys = append(newKeys, key)
 		}
 	}
@@ -981,7 +970,6 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	// use them.  If already allocated (reused StatementContext), clear to
 	// preserve the backing array for the next complex query.  All read
 	// sites handle nil maps safely (len(nil)==0, range over nil is a no-op).
-	clear(sc.LockTableIDs)
 	clear(sc.TableStats)
 	clear(sc.RelatedTableIDs)
 	clear(sc.TblInfo2UnionScan)

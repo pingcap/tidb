@@ -1023,6 +1023,11 @@ func setVarHintChecker(varName, hint string) (ok bool, warning error) {
 	if sysVar == nil { // no such a variable
 		return false, plannererrors.ErrUnresolvedHintName.FastGenByArgs(varName, hint)
 	}
+	// SET_VAR applies after Preprocess, so toggling FOR SHARE mode variables here
+	// would desynchronize statement lock mode from Preprocess validation and privileges.
+	if sysVar.Name == vardef.TiDBEnableSelectForShare || sysVar.Name == vardef.TiDBEnableSharedLockPromotion {
+		return false, plannererrors.ErrNotHintUpdatable.FastGenByArgs(varName)
+	}
 	if !sysVar.IsHintUpdatableVerified {
 		warning = plannererrors.ErrNotHintUpdatable.FastGenByArgs(varName)
 	}
