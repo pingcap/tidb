@@ -1179,6 +1179,12 @@ fn exhaust_physical_plans(
                     ));
                 }
             }
+            // Go `GetMergeJoin`: "Extracting the join's FDs walks both
+            // children and, for a DataSource, every column and unique index of
+            // the table, which is costly for wide tables. ... compute them
+            // lazily, at most once per call."
+            let constant_cols = std::cell::OnceCell::new();
+            let get_constant_cols = || constant_cols.get_or_init(|| plan.extract_fd().constant_cols()).clone();
             let all_join_candidates = crate::find_best_task::exhaust_join(
                 &reduced,
                 prop,
@@ -1187,6 +1193,7 @@ fn exhaust_physical_plans(
                 skip_hash_join,
                 hash_hints.forced,
                 index_join_scan_ratio_pruned,
+                &get_constant_cols,
             );
             let (hash_candidates, other_candidates): (Vec<_>, Vec<_>) = all_join_candidates
                 .into_iter()

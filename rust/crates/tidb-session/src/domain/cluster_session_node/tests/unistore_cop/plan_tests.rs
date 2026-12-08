@@ -4149,3 +4149,40 @@ fn test_ordering_idx_selectivity_ratio_for_semi_merge_join() {
     ));
     assert!(plan.iter().any(|row| row[0].contains("IndexJoin")), "{plan:?}");
 }
+
+/// Go `planner_issue_test.go` "merge-join-order-with-constant-leading-key"
+/// (Go 6ed8d498fd6, issue 67755): a merge join keyed on `(a, b)` with `a`
+/// fixed to one value satisfies `ORDER BY b`, so no Sort is added; Go
+/// 4cf8049d13c extracts the join's FDs for it lazily.
+#[test]
+fn test_merge_join_order_with_constant_leading_key() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(7931)).expect("session opens");
+    for sql in [
+        "use test",
+        "create table t1(a int not null, b int not null, c int, primary key(a, b))",
+        "create table t2(a int not null, b int not null, c int, primary key(a, b))",
+    ] {
+        rows(&mut tk, sql);
+    }
+    let got: Vec<String> = displayed(rows(
+        &mut tk,
+        "explain format='plan_tree' select /*+ merge_join(t1, t2) */ t1.a, t1.b from t1 join t2 on t1.a = t2.a and t1.b = t2.b \
+         where t1.a = 1 and t2.c > 10 group by t1.a, t1.b order by t1.b limit 2",
+    ))
+    .into_iter()
+    .map(|row| row.join(" "))
+    .collect();
+    assert_eq!(
+        got,
+        [
+            "Limit root  offset:0, count:2",
+            "└─MergeJoin root  inner join, left key:test.t2.a, test.t2.b, right key:test.t1.a, test.t1.b",
+            "  ├─TableReader(Build) root  data:TableRangeScan",
+            "  │ └─TableRangeScan cop[tikv] table:t1 range:[1,1], keep order:true, stats:pseudo",
+            "  └─TableReader(Probe) root  data:Selection",
+            "    └─Selection cop[tikv]  gt(test.t2.c, 10)",
+            "      └─TableRangeScan cop[tikv] table:t2 range:[1,1], keep order:true, stats:pseudo",
+        ]
+    );
+}
