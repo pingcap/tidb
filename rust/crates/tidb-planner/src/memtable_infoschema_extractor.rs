@@ -102,6 +102,43 @@ const BASE_TABLE_SCHEMA: &str = "base_table_schema";
 const BASE_TABLE_NAME: &str = "base_table_name";
 const BASE_TABLE_ID: &str = "base_table_id";
 
+/// Go master `InfoSchemaDDLExtractor.Extract`'s job ID bound (5f929142dfb):
+/// the largest `job_id >= <integer constant>`, avoiding coercions that could
+/// round the bound up and exclude SQL matches.
+fn extract_min_job_id(schema: &Schema, names: &[FieldName], predicates: &[Expression]) -> i64 {
+    let job_id_cols = ExtractHelper::find_column(schema, names, "job_id");
+    let mut min_job_id = 0_i64;
+    for predicate in predicates {
+        let Expression::ScalarFunction(function) = predicate else {
+            continue;
+        };
+        if function.func_name.lowercase() != "ge" {
+            continue;
+        }
+        let (Some(Expression::Column(column)), Some(Expression::Constant(bound))) =
+            (function.args.first(), function.args.get(1))
+        else {
+            continue;
+        };
+        if !job_id_cols.contains_key(&column.unique_id)
+            || bound.deferred_expr.is_some()
+            || bound.param_marker.is_some()
+        {
+            continue;
+        }
+        match bound.value {
+            Datum::Int(value) => min_job_id = min_job_id.max(value),
+            Datum::UInt(value) => {
+                if let Ok(value) = i64::try_from(value) {
+                    min_job_id = min_job_id.max(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    min_job_id
+}
+
 /// Go `patternMatchable`: the name columns a `LIKE` is turned into a regexp
 /// for.
 const PATTERN_MATCHABLE: &[&str] = &[
@@ -180,6 +217,9 @@ pub struct InfoSchemaBaseExtractor {
     pub like_patterns: BTreeMap<String, Vec<String>>,
     /// Go `colNames`.
     col_names: &'static [&'static str],
+    /// Go `InfoSchemaDDLExtractor.MinJobID` (5f929142dfb): bounds descending
+    /// history iteration. Zero means no bound.
+    pub min_job_id: i64,
 }
 
 impl InfoSchemaBaseExtractor {
@@ -194,6 +234,7 @@ impl InfoSchemaBaseExtractor {
             cols_regexp: BTreeMap::new(),
             like_patterns: BTreeMap::new(),
             col_names: kind.col_names(),
+            min_job_id: 0,
         }
     }
 
@@ -208,6 +249,9 @@ impl InfoSchemaBaseExtractor {
         predicates: Vec<Expression>,
     ) -> Vec<Expression> {
         let original = (self.kind == InfoSchemaExtractorKind::Ddl).then(|| predicates.clone());
+        if self.kind == InfoSchemaExtractorKind::Ddl {
+            self.min_job_id = extract_min_job_id(schema, names, &predicates);
+        }
         self.col_predicates.clear();
         self.like_patterns.clear();
         self.cols_regexp.clear();
@@ -294,6 +338,19 @@ impl InfoSchemaBaseExtractor {
     /// Go `InfoSchemaBaseExtractor.ExplainInfo`.
     #[must_use]
     pub fn explain_info(&self) -> String {
+        let mut info = self.base_explain_info();
+        // Go master `InfoSchemaDDLExtractor.ExplainInfo` (5f929142dfb).
+        if self.kind == InfoSchemaExtractorKind::Ddl && self.min_job_id > 0 {
+            if !info.is_empty() {
+                info.push_str(", ");
+            }
+            info.push_str(&format!("min_job_id:{}", self.min_job_id));
+        }
+        info
+    }
+
+    /// Go `InfoSchemaBaseExtractor.ExplainInfo`.
+    fn base_explain_info(&self) -> String {
         if self.skip_request {
             return "skip_request:true".to_owned();
         }

@@ -236,3 +236,40 @@ fn a_metric_table_scan_explains_its_prom_ql() {
     );
     assert!(info.ends_with(", step:1m0s"), "{info}");
 }
+
+/// Go master `TestInfoSchemaDDLJobIDExtractor` (5f929142dfb): a
+/// `job_id >= <integer>` bound is pushed to the DDL history read and shown
+/// as `min_job_id`; every other shape leaves it unbounded, and the
+/// predicate itself stays above the scan (gorun-master).
+#[test]
+fn ddl_jobs_job_id_lower_bound_is_extracted() {
+    let mut session = Session::new();
+    for (condition, min_job_id) in [
+        ("job_id >= 42", 42_i64),
+        ("job_id >= 42 and job_id >= 100", 100),
+        ("job_id >= 9223372036854775807", 9_223_372_036_854_775_807),
+        ("job_id >= -1", 0),
+        ("job_id > 42", 0),
+        ("job_id <= 42", 0),
+        ("abs(job_id) >= 42", 0),
+        ("job_id >= 42 or table_name = 't'", 0),
+        ("table_name = 't'", 0),
+    ] {
+        let plan = explain(&mut session, &format!("select * from information_schema.ddl_jobs where {condition}"));
+        let scan = plan.last().expect("a plan");
+        assert_eq!(scan[1], "table:DDL_JOBS", "{condition}");
+        assert_eq!(
+            scan[2].contains(&format!("min_job_id:{min_job_id}")),
+            min_job_id > 0,
+            "{condition}: {plan:?}"
+        );
+        assert!(min_job_id > 0 || !scan[2].contains("min_job_id"), "{condition}: {plan:?}");
+        assert!(plan.len() > 1, "the predicate stays above the scan: {condition}");
+    }
+    assert_eq!(
+        explain(&mut session, "select * from information_schema.ddl_jobs where job_id >= 42 and table_name = 't'")
+            .last()
+            .unwrap()[2],
+        "table_name:[\"t\"], min_job_id:42"
+    );
+}
