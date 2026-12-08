@@ -54,8 +54,9 @@ func configureDumpServiceSession(d *Dumper) error {
 	}
 	if !conf.NoSchemas || (!conf.NoData && conf.FileType == FileFormatSQLTextString) {
 		// Forward explicit time_zone for TIMESTAMP literals and ANSI_QUOTES for
-		// SHOW CREATE identifiers. Other restore settings can still affect replay,
-		// such as NO_BACKSLASH_ESCAPES when parsing backslash-escaped literals.
+		// SHOW CREATE identifiers. NO_BACKSLASH_ESCAPES needs per-file handling
+		// because schema and data can use different escaping. Importers that parse
+		// whole files before executing SET also need the matching SQL mode up front.
 		preamble := slices.Clone(d.kvPreamble)
 		if params.TimeZone != "" {
 			if strings.EqualFold(params.TimeZone, "SYSTEM") || params.TimeZone == "Local" {
