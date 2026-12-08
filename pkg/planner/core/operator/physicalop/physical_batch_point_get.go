@@ -16,14 +16,17 @@ package physicalop
 
 import (
 	"context"
+	"hash/crc32"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -49,6 +52,58 @@ import (
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tipb/go-tipb"
 )
+
+var (
+	staticNegPartitionIdx = -1
+	staticPartitionIdxs   = func() [1024]int {
+		var a [1024]int
+		for i := range a {
+			a[i] = i
+		}
+		return a
+	}()
+)
+
+func partitionIdxPtr(idx int) *int {
+	if idx == -1 {
+		return &staticNegPartitionIdx
+	}
+	if idx >= 0 && idx < len(staticPartitionIdxs) {
+		return &staticPartitionIdxs[idx]
+	}
+	v := idx
+	return &v
+}
+
+// PointGetVirtualColMeta holds cached virtual column indices and types for a
+// PointGetPlan so PointGetExecutor.Init avoids rescanning all columns per query.
+type PointGetVirtualColMeta struct {
+	SchemaPtr     unsafe.Pointer
+	ColsLen       int
+	Index         []int
+	RetFieldTypes []*types.FieldType
+}
+
+// PointGetPartitionCache caches the resolved PartitionedTable and fast
+// single-column KEY partition metadata for an unmodified InfoSchema
+// schema version, avoiding is.TableByID on every PointGet execution.
+type PointGetPartitionCache struct {
+	SchemaVersion    int64
+	TableID          int64
+	TableRevision    uint64
+	PartTbl          table.PartitionedTable
+	HasFastKey       bool
+	KeyColOffset     int
+	KeyNumParts      uint64
+	KeyUseNewCollate bool
+}
+
+// PointGetCachedMeta holds lazily-initialized, immutable execution metadata
+// shared safely across clones (including Instance Plan Cache) via atomics.
+type PointGetCachedMeta struct {
+	VirtualColMeta atomic.Pointer[PointGetVirtualColMeta]
+	PartitionCache atomic.Pointer[PointGetPartitionCache]
+}
 
 // PointGetPlan is a fast plan for simple point get.
 // When we detect that the statement has a unique equal access condition, this plan is used.
@@ -83,6 +138,7 @@ type PointGetPlan struct {
 	outputNames      []*types.FieldName `plan-cache-clone:"shallow"`
 	LockWaitTime     int64
 	Columns          []*model.ColumnInfo `plan-cache-clone:"shallow"`
+	CachedMeta       *PointGetCachedMeta `plan-cache-clone:"shallow"`
 
 	// MaskingExprs stores the masking expressions for columns that have masking policies.
 	// If not nil, each element corresponds to a column in the schema.
@@ -105,6 +161,9 @@ func (p PointGetPlan) Init(ctx base.PlanContext, stats *property.StatsInfo, offs
 	p.Plan = baseimpl.NewBasePlan(ctx, plancodec.TypePointGet, offset)
 	p.SetStats(stats)
 	p.Columns = ExpandVirtualColumn(p.Columns, p.schema, p.TblInfo.Columns)
+	if p.CachedMeta == nil {
+		p.CachedMeta = &PointGetCachedMeta{}
+	}
 	return &p
 }
 
@@ -370,8 +429,7 @@ func (p *PointGetPlan) PrunePartitions(sctx sessionctx.Context) (bool, error) {
 				if slices.Contains(pi.IDsInDDLToIgnore(), def.ID) {
 					return true, nil
 				}
-				idx := i
-				p.PartitionIdx = &idx
+				p.PartitionIdx = partitionIdxPtr(i)
 				break
 			}
 		}
@@ -386,65 +444,168 @@ func (p *PointGetPlan) PrunePartitions(sctx sessionctx.Context) (bool, error) {
 	//    and it does not have the PartitionIdx set
 	if !p.SCtx().GetSessionVars().StmtCtx.UseCache() &&
 		p.PartitionIdx != nil {
-		return false, nil
+		return *p.PartitionIdx < 0, nil
 	}
 	is := sessiontxn.GetTxnManager(sctx).GetTxnInfoSchema()
-	tbl, ok := is.TableByID(context.Background(), p.TblInfo.ID)
-	if tbl == nil || !ok {
-		return false, errors.Errorf("table %d not found", p.TblInfo.ID)
+	unmodifiedIS := true
+	for cur := is; ; {
+		extended, ok := cur.(*infoschema.SessionExtendedInfoSchema)
+		if !ok {
+			break
+		}
+		if extended.LocalTemporaryTables != nil || extended.MdlTables != nil {
+			unmodifiedIS = false
+			break
+		}
+		cur = extended.InfoSchema
 	}
-	pt := tbl.GetPartitionedTable()
+	var (
+		pt               table.PartitionedTable
+		hasFastKey       bool
+		keyColOffset     int
+		keyNumParts      uint64
+		keyUseNewCollate bool
+	)
+	schemaVer := is.SchemaMetaVersion()
+	if unmodifiedIS && schemaVer != 0 && p.TblInfo.TempTableType == model.TempTableNone && p.CachedMeta != nil {
+		if pc := p.CachedMeta.PartitionCache.Load(); pc != nil &&
+			pc.SchemaVersion == schemaVer &&
+			pc.TableID == p.TblInfo.ID &&
+			pc.TableRevision == p.TblInfo.Revision {
+			pt = pc.PartTbl
+			hasFastKey = pc.HasFastKey
+			keyColOffset = pc.KeyColOffset
+			keyNumParts = pc.KeyNumParts
+			keyUseNewCollate = pc.KeyUseNewCollate
+		}
+	}
 	if pt == nil {
-		return false, errors.Errorf("table %d is not partitioned", p.TblInfo.ID)
+		tbl, ok := is.TableByID(context.Background(), p.TblInfo.ID)
+		if tbl == nil || !ok {
+			return false, errors.Errorf("table %d not found", p.TblInfo.ID)
+		}
+		pt = tbl.GetPartitionedTable()
+		if pt == nil {
+			return false, errors.Errorf("table %d is not partitioned", p.TblInfo.ID)
+		}
+		if fastKeyPt, ok := pt.(interface {
+			SingleKeyPartitionColumn() (int, uint64, bool, bool)
+		}); ok {
+			keyColOffset, keyNumParts, keyUseNewCollate, hasFastKey = fastKeyPt.SingleKeyPartitionColumn()
+		}
+		if unmodifiedIS && schemaVer != 0 && p.TblInfo.TempTableType == model.TempTableNone && p.CachedMeta != nil &&
+			pt.Meta().Revision == p.TblInfo.Revision {
+			p.CachedMeta.PartitionCache.Store(&PointGetPartitionCache{
+				SchemaVersion:    schemaVer,
+				TableID:          p.TblInfo.ID,
+				TableRevision:    p.TblInfo.Revision,
+				PartTbl:          pt,
+				HasFastKey:       hasFastKey,
+				KeyColOffset:     keyColOffset,
+				KeyNumParts:      keyNumParts,
+				KeyUseNewCollate: keyUseNewCollate,
+			})
+		}
 	}
-	row := make([]types.Datum, len(p.TblInfo.Columns))
-	if p.HandleConstant == nil && len(p.IndexValues) > 0 {
-		indexValues := p.IndexValues
-		evalCtx := sctx.GetExprCtx().GetEvalCtx()
-		// If the plan is created via the fast path, `IdxCols` will be nil here,
-		// and the fast path does not convert the values to `sortKey`.
-		for _, col := range p.IdxCols {
-			// TODO: We could check whether `col` belongs to the partition columns to avoid unnecessary ranger building.
-			// https://github.com/pingcap/tidb/pull/62002#discussion_r2171420731
-			if !collate.IsBinCollation(col.GetType(evalCtx).GetCollate()) {
-				// If a non-binary collation is used, the values in `p.IndexValues` are sort keys and cannot be used for partition pruning.
-				r, err := ranger.DetachCondAndBuildRangeForPartition(sctx.GetRangerCtx(), p.AccessConditions, p.IdxCols, p.IdxColLens, sctx.GetSessionVars().RangeMaxSize)
-				if err != nil {
-					return false, err
+	var partIdx int
+	var err error
+	fastPruned := false
+	if hasFastKey {
+		// Fast path for single-column KEY(col) partitioning: compute CRC32 directly
+		// from the point-get key datum without allocating a full []types.Datum row.
+		var keyVal types.Datum
+		found := false
+		if p.HandleConstant == nil && len(p.IndexValues) > 0 && p.IndexInfo != nil {
+			evalCtx := sctx.GetExprCtx().GetEvalCtx()
+			for i := range p.IndexInfo.Columns {
+				if p.IndexInfo.Columns[i].Offset == keyColOffset {
+					if i >= len(p.IndexValues) || (i < len(p.IdxCols) && !collate.IsBinCollation(p.IdxCols[i].GetType(evalCtx).GetCollate())) {
+						break
+					}
+					keyVal = p.IndexValues[i]
+					found = true
+					break
 				}
-				if len(r.Ranges) != 1 || !r.Ranges[0].IsPoint(sctx.GetRangerCtx()) {
-					return false, errors.Errorf("internal error, build ranger for PointGet failed")
+			}
+		} else if p.HandleColOffset == keyColOffset && p.Handle != nil && p.Handle.IsInt() {
+			if p.UnsignedHandle {
+				keyVal = types.NewUintDatum(uint64(p.Handle.IntValue()))
+			} else {
+				keyVal = types.NewIntDatum(p.Handle.IntValue())
+			}
+			found = true
+		}
+		if found {
+			var data []byte
+			switch keyVal.Kind() {
+			case types.KindNull:
+				data = []byte{0}
+			case types.KindString, types.KindBytes:
+				kb := keyVal.GetBytes()
+				data = collate.GetCollatorWithCollate(keyUseNewCollate, keyVal.Collation()).ImmutableKey(unsafe.String(unsafe.SliceData(kb), len(kb)))
+			default:
+				str, convErr := keyVal.ToString()
+				if convErr == nil {
+					data = collate.GetCollatorWithCollate(keyUseNewCollate, keyVal.Collation()).ImmutableKey(str)
+				} else {
+					found = false
 				}
-				indexValues = r.Ranges[0].LowVal
-				break
+			}
+			if found {
+				partIdx = int(crc32.ChecksumIEEE(data) % uint32(keyNumParts))
+				fastPruned = true
 			}
 		}
-		for i := range p.IndexInfo.Columns {
-			// TODO: Skip copying non-partitioning columns?
-			indexValues[i].Copy(&row[p.IndexInfo.Columns[i].Offset])
-		}
-	} else {
-		var dVal types.Datum
-		if p.UnsignedHandle {
-			dVal = types.NewUintDatum(uint64(p.Handle.IntValue()))
-		} else {
-			dVal = types.NewIntDatum(p.Handle.IntValue())
-		}
-		dVal.Copy(&row[p.HandleColOffset])
 	}
-	partIdx, err := pt.GetPartitionIdxByRow(sctx.GetExprCtx().GetEvalCtx(), row)
+	if !fastPruned {
+		row := make([]types.Datum, len(p.TblInfo.Columns))
+		if p.HandleConstant == nil && len(p.IndexValues) > 0 {
+			indexValues := p.IndexValues
+			evalCtx := sctx.GetExprCtx().GetEvalCtx()
+			// If the plan is created via the fast path, `IdxCols` will be nil here,
+			// and the fast path does not convert the values to `sortKey`.
+			for _, col := range p.IdxCols {
+				// TODO: We could check whether `col` belongs to the partition columns to avoid unnecessary ranger building.
+				// https://github.com/pingcap/tidb/pull/62002#discussion_r2171420731
+				if !collate.IsBinCollation(col.GetType(evalCtx).GetCollate()) {
+					// If a non-binary collation is used, the values in `p.IndexValues` are sort keys and cannot be used for partition pruning.
+					r, err := ranger.DetachCondAndBuildRangeForPartition(sctx.GetRangerCtx(), p.AccessConditions, p.IdxCols, p.IdxColLens, sctx.GetSessionVars().RangeMaxSize)
+					if err != nil {
+						return false, err
+					}
+					if len(r.Ranges) != 1 || !r.Ranges[0].IsPoint(sctx.GetRangerCtx()) {
+						return false, errors.Errorf("internal error, build ranger for PointGet failed")
+					}
+					indexValues = r.Ranges[0].LowVal
+					break
+				}
+			}
+			for i := range p.IndexInfo.Columns {
+				// TODO: Skip copying non-partitioning columns?
+				indexValues[i].Copy(&row[p.IndexInfo.Columns[i].Offset])
+			}
+		} else {
+			var dVal types.Datum
+			if p.UnsignedHandle {
+				dVal = types.NewUintDatum(uint64(p.Handle.IntValue()))
+			} else {
+				dVal = types.NewIntDatum(p.Handle.IntValue())
+			}
+			dVal.Copy(&row[p.HandleColOffset])
+		}
+		partIdx, err = pt.GetPartitionIdxByRow(sctx.GetExprCtx().GetEvalCtx(), row)
+	}
 	partIdx, err = pt.Meta().Partition.ReplaceWithOverlappingPartitionIdx(partIdx, err)
 	noMatch := !isInExplicitPartitions(pi, partIdx, p.PartitionNames)
 	if err != nil || noMatch || partIdx < 0 {
 		// TODO: check BatchPointGet as well!
-		partIdx = -1
-		p.PartitionIdx = &partIdx
+		p.PartitionIdx = partitionIdxPtr(-1)
 		if table.ErrNoPartitionForGivenValue.Equal(err) || noMatch {
 			return true, nil
 		}
 		return true, err
 	}
-	p.PartitionIdx = &partIdx
+	p.PartitionIdx = partitionIdxPtr(partIdx)
 	return false, nil
 }
 

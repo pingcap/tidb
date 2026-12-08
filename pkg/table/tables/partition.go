@@ -359,15 +359,28 @@ func (pe *PartitionExpr) GetPartColumnsForKeyPartition(columns []*expression.Col
 	return partCols, colLen
 }
 
+var keyPartitionNullByte = [1]byte{0}
+
 // LocateKeyPartition is the common interface used to locate the destination partition
 func (kp *ForKeyPruning) LocateKeyPartition(numParts uint64, r []types.Datum) (int, error) {
+	if len(kp.KeyPartCols) == 1 {
+		val := r[kp.KeyPartCols[0].Index]
+		if val.Kind() == types.KindNull {
+			return int(crc32.ChecksumIEEE(keyPartitionNullByte[:]) % uint32(numParts)), nil
+		}
+		data, err := kp.datumToImmutableHashKey(&val)
+		if err != nil {
+			return 0, err
+		}
+		return int(crc32.ChecksumIEEE(data) % uint32(numParts)), nil
+	}
 	h := crc32.NewIEEE()
 	for _, col := range kp.KeyPartCols {
 		val := r[col.Index]
 		if val.Kind() == types.KindNull {
-			h.Write([]byte{0})
+			h.Write(keyPartitionNullByte[:])
 		} else {
-			data, err := kp.datumToHashKey(&val)
+			data, err := kp.datumToImmutableHashKey(&val)
 			if err != nil {
 				return 0, err
 			}
@@ -377,16 +390,16 @@ func (kp *ForKeyPruning) LocateKeyPartition(numParts uint64, r []types.Datum) (i
 	return int(h.Sum32() % uint32(numParts)), nil
 }
 
-func (kp *ForKeyPruning) datumToHashKey(d *types.Datum) ([]byte, error) {
+func (kp *ForKeyPruning) datumToImmutableHashKey(d *types.Datum) ([]byte, error) {
 	switch d.Kind() {
 	case types.KindString, types.KindBytes:
-		return collate.GetCollatorWithCollate(kp.useNewCollate, d.Collation()).Key(d.GetString()), nil
+		return collate.GetCollatorWithCollate(kp.useNewCollate, d.Collation()).ImmutableKey(d.GetString()), nil
 	default:
 		str, err := d.ToString()
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
-		return collate.GetCollatorWithCollate(kp.useNewCollate, d.Collation()).Key(str), nil
+		return collate.GetCollatorWithCollate(kp.useNewCollate, d.Collation()).ImmutableKey(str), nil
 	}
 }
 
@@ -1714,6 +1727,25 @@ func (t *partitionedTable) GetPartitionIdxByRow(ctx expression.EvalContext, r []
 	return t.locatePartitionIdx(ctx, r)
 }
 
+// SingleKeyPartitionColumn returns (colOffset, numParts, useNewCollate, true)
+// when the table uses single-column KEY(col) partitioning with no active
+// partition reorganization DDL.
+func (t *partitionedTable) SingleKeyPartitionColumn() (int, uint64, bool, bool) {
+	pi := t.Meta().GetPartitionInfo()
+	if pi == nil || pi.Type != ast.PartitionTypeKey || pi.Num == 0 {
+		return 0, 0, false, false
+	}
+	if pi.DDLState != model.StateNone || pi.DDLAction != model.ActionNone ||
+		len(pi.AddingDefinitions) > 0 || len(pi.DroppingDefinitions) > 0 {
+		return 0, 0, false, false
+	}
+	if t.partitionExpr == nil || t.partitionExpr.ForKeyPruning == nil || len(t.partitionExpr.ForKeyPruning.KeyPartCols) != 1 {
+		return 0, 0, false, false
+	}
+	kp := t.partitionExpr.ForKeyPruning
+	return kp.KeyPartCols[0].Index, pi.Num, kp.useNewCollate, true
+}
+
 // GetPartitionByRow returns a Table, which is actually a Partition.
 func (t *partitionTableWithGivenSets) GetPartitionByRow(ctx expression.EvalContext, r []types.Datum) (table.PhysicalTable, error) {
 	pid, err := t.locatePartition(ctx, r)
@@ -1934,9 +1966,17 @@ func partitionedTableUpdateRecord(ctx table.MutateContext, txn kv.Transaction, t
 	if err != nil {
 		return errors.Trace(err)
 	}
-	to, err := t.locatePartition(ectx.GetEvalCtx(), newData)
-	if err != nil {
-		return errors.Trace(err)
+	var to int64
+	samePart := false
+	if colIdx, _, _, ok := t.SingleKeyPartitionColumn(); ok && colIdx < len(touched) && !touched[colIdx] {
+		to = from
+		samePart = true
+	}
+	if !samePart {
+		to, err = t.locatePartition(ectx.GetEvalCtx(), newData)
+		if err != nil {
+			return errors.Trace(err)
+		}
 	}
 	if partitionSelection != nil {
 		if _, ok := partitionSelection[to]; !ok {

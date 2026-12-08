@@ -478,21 +478,44 @@ func (a *ExecStmt) PointGet(ctx context.Context) (*recordSet, error) {
 	// try to reuse point get executor
 	// We should only use the cached the executor when the startTS is MaxUint64
 	if a.PsStmt.PointGet.Executor != nil && useMaxTS {
-		exec, ok := a.PsStmt.PointGet.Executor.(*PointGetExecutor)
+		pgExec, ok := a.PsStmt.PointGet.Executor.(*PointGetExecutor)
 		if !ok {
 			logutil.Logger(ctx).Error("invalid executor type, not PointGetExecutor for point get path")
 			a.PsStmt.PointGet.Executor = nil
 		} else {
 			// CachedPlan type is already checked in last step
 			pointGetPlan := a.Plan.(*physicalop.PointGetPlan)
-			exec.Recreated(pointGetPlan, a.Ctx)
-			a.PsStmt.PointGet.Executor = exec
-			executor = exec
-			// If reuses the executor, the executor build phase is skipped, and the txn will not be activated that
-			// caused `TxnCtx.StartTS` to be 0.
-			// So we should set the `TxnCtx.StartTS` manually here to make sure it is not 0
-			// to provide the right value for `@@tidb_last_txn_info` or other variables.
-			a.Ctx.GetSessionVars().TxnCtx.StartTS = startTs
+			reuseOK := true
+			if pointGetPlan.TblInfo.GetPartitionInfo() != nil {
+				if len(pointGetPlan.PartitionNames) > 0 ||
+					pointGetPlan.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable ||
+					(pointGetPlan.IndexInfo != nil && pointGetPlan.IndexInfo.Global) {
+					reuseOK = false
+				} else {
+					isTableDual, pruneErr := pointGetPlan.PrunePartitions(a.Ctx)
+					if pruneErr != nil {
+						return nil, pruneErr
+					}
+					if isTableDual {
+						reuseOK = false
+						executor = &TableDualExec{
+							BaseExecutorV2: exec.NewBaseExecutorV2(a.Ctx.GetSessionVars(), pointGetPlan.Schema(), pointGetPlan.ID()),
+							numDualRows:    0,
+							numReturned:    0,
+						}
+					}
+				}
+			}
+			if reuseOK {
+				pgExec.Recreated(pointGetPlan, a.Ctx)
+				a.PsStmt.PointGet.Executor = pgExec
+				executor = pgExec
+				// If reuses the executor, the executor build phase is skipped, and the txn will not be activated that
+				// caused `TxnCtx.StartTS` to be 0.
+				// So we should set the `TxnCtx.StartTS` manually here to make sure it is not 0
+				// to provide the right value for `@@tidb_last_txn_info` or other variables.
+				a.Ctx.GetSessionVars().TxnCtx.StartTS = startTs
+			}
 		}
 	}
 
@@ -504,8 +527,12 @@ func (a *ExecStmt) PointGet(ctx context.Context) (*recordSet, error) {
 		}
 		pointExecutor, ok := executor.(*PointGetExecutor)
 
-		// Don't cache the executor for non point-get (table dual) or partitioned tables
-		if ok && useMaxTS && pointExecutor.partitionDefIdx == nil {
+		// Cache PointGetExecutor for non-partitioned and simple partitioned point-gets.
+		if ok && useMaxTS &&
+			(pointExecutor.tblInfo.GetPartitionInfo() == nil ||
+				(len(pointExecutor.partitionNames) == 0 &&
+					pointExecutor.tblInfo.TableCacheStatusType != model.TableCacheStatusEnable &&
+					(pointExecutor.idxInfo == nil || !pointExecutor.idxInfo.Global))) {
 			a.PsStmt.PointGet.Executor = pointExecutor
 		}
 	}
