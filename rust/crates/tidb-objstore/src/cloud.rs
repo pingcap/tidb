@@ -49,6 +49,10 @@ pub(crate) fn run<T>(ctx: &Context, future: impl std::future::Future<Output = op
     })
 }
 
+/// Go `azblobChunkSize`: an Azure writer's block size when the writer option
+/// names none.
+const AZBLOB_CHUNK_SIZE: usize = 64 * 1024 * 1024;
+
 /// Which Go storage a [`CloudStorage`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Flavor {
@@ -250,7 +254,8 @@ impl Storage for CloudStorage {
     fn create(&self, ctx: &Context, path: &str, option: Option<&WriterOption>) -> Result<Box<dyn Writer>> {
         let part_size = option.map_or(0, |o| o.part_size);
         let concurrency = option.map_or(1, |o| o.concurrency.max(1));
-        let chunk = if part_size > 0 { part_size as usize } else { tidb_objstore_s3like::WRITE_BUFFER_SIZE };
+        let default_chunk = if self.flavor == Flavor::Azure { AZBLOB_CHUNK_SIZE } else { tidb_objstore_s3like::WRITE_BUFFER_SIZE };
+        let chunk = if part_size > 0 { part_size as usize } else { default_chunk };
         let key = self.key(path);
         let writer = run(ctx, self.op.writer_with(&key).chunk(chunk).concurrent(concurrency).into_future_writer())
             .map_err(|e| e.annotate(format!("failed to create file, {}", self.file_info(path))))?;

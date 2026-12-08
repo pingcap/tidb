@@ -81,7 +81,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - b36863fbed7 2026-07-22 52/69 inference: add embedding provider foundation (#69903)
 - f8ed56a44b8 2026-11-23 72/96 importinto: add SHOW RAW IMPORT JOB(S) for machine-readable stats (#66502)
 - a17d9ca1220 2026-08-07 49/69 statistics: replace separate TopN merge with combined TopN+histogram merge for global stat
-- 0b84b155df1 2026-07-24 2/3 objstore: add concurrent Azure block upload (#69887)
 - 4fc95de7828 2026-07-24 12/18 dumpformat: extract CSV framing from dumpling (#69187)
 - 63cd22c529a 2026-11-02 4/6 planner: prune statement summary history for prepared time parameters (#71707) (with 8d826c0273a's extractor half: `timeutil.IsUniqueLocalTime` on the conservative time range)
 - c3321d346d1 2026-08-11 25/40 ttl: introduce starter ttl external worker (#69672)

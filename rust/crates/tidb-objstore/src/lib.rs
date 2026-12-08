@@ -33,6 +33,8 @@ pub mod storeapi;
 #[cfg(test)]
 mod storage_tests;
 #[cfg(test)]
+mod azblob_tests;
+#[cfg(test)]
 mod gcs_tests;
 
 pub use cloud::{new_azure_blob_storage, new_gcs_storage, new_s3_storage, CloudStorage};
