@@ -70,26 +70,36 @@ if [ -n "${body_file}" ]; then
 		' "${body_file}")"
 
 		has_test_choice=0
-		if printf '%s\n' "${tests_section}" | grep -qE '^[[:space:]]*-[[:space:]]*\[[xX]\][[:space:]]*(Unit test|Integration test|Manual test)'; then
+		if grep -qE '^[[:space:]]*-[[:space:]]*\[[xX]\][[:space:]]*(Unit test|Integration test|Manual test)' <<< "${tests_section}"; then
 			has_test_choice=1
 		fi
 
 		has_no_need=0
-		if printf '%s\n' "${tests_section}" | grep -qE '^[[:space:]]*-[[:space:]]*\[[xX]\][[:space:]]*No need to test'; then
+		if grep -qE '^[[:space:]]*-[[:space:]]*\[[xX]\][[:space:]]*No need to test' <<< "${tests_section}"; then
 			has_no_need=1
 		fi
 
 		if [ "${has_test_choice}" -eq 0 ] && [ "${has_no_need}" -eq 0 ]; then
 			errors+=("PR body must check at least one test option under Tests (Unit/Integration/Manual test or No need to test with reason)")
 		elif [ "${has_test_choice}" -eq 0 ] && [ "${has_no_need}" -eq 1 ]; then
-			no_need_block="$(printf '%s\n' "${tests_section}" | awk '
-				/^[[:space:]]*-[[:space:]]*\[[xX]\][[:space:]]*No need to test/ { in_block=1; next }
+			no_need_block="$(awk '
+				/^[[:space:]]*-[[:space:]]*\[[xX]\][[:space:]]*No need to test/ {
+					in_block=1
+					sub(/^[[:space:]]*-[[:space:]]*\[[xX]\][[:space:]]*No need to test[[:space:]:-]*/, "")
+					if (length($0) > 0) print
+					next
+				}
 				in_block { print }
-			')"
+			' <<< "${tests_section}")"
 			has_reason=0
-			if printf '%s\n' "${no_need_block}" | grep -qE '^[[:space:]]*>[[:space:]]*-[[:space:]]*\[[xX]\][[:space:]]*I checked and no code files have been changed\.'; then
+			if grep -qE '^[[:space:]]*>[[:space:]]*-[[:space:]]*\[[xX]\][[:space:]]*I checked and no code files have been changed\.' <<< "${no_need_block}"; then
 				has_reason=1
-			elif printf '%s\n' "${no_need_block}" | grep -vE '^[[:space:]]*>?[[:space:]]*(<!--.*-->)?[[:space:]]*$' | grep -vE '^[[:space:]]*>[[:space:]]*-[[:space:]]*\[[[:space:]]\]' | grep -q '[[:alnum:]]'; then
+			elif awk '
+				/^[[:space:]]*>?[[:space:]]*(<!--.*-->)?[[:space:]]*$/ { next }
+				/^[[:space:]]*>[[:space:]]*-[[:space:]]*\[[[:space:]]\]/ { next }
+				/[[:alnum:]]/ { found=1; exit }
+				END { exit(found ? 0 : 1) }
+			' <<< "${no_need_block}"; then
 				has_reason=1
 			fi
 			if [ "${has_reason}" -eq 0 ]; then
