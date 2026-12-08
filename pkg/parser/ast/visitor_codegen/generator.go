@@ -116,6 +116,7 @@ var defaultExpectedReceivers = []string{
 	"ExistsSubqueryExpr",
 	"ExplainForStmt",
 	"ExplainStmt",
+	"FTSQueryFieldExpr",
 	"FieldList",
 	"FlashBackDatabaseStmt",
 	"FlashBackTableStmt",

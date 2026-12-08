@@ -992,6 +992,7 @@ var btFuncTokenMap = map[string]int{
 	"DATE_ADD":              builtinDateAdd,
 	"DATE_SUB":              builtinDateSub,
 	"EXTRACT":               builtinExtract,
+	"FTS_MATCH_WORD":        builtinFTSMatchWord,
 	"GROUP_CONCAT":          builtinGroupConcat,
 	"MAX":                   builtinMax,
 	"MAX_COUNT":             builtinMaxCount,
