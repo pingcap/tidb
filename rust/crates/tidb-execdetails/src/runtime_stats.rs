@@ -680,6 +680,8 @@ pub struct CopRuntimeStats {
     pub(crate) scan_detail: CopScanDetail,
     /// Go `CopRuntimeStats.timeDetail`.
     pub(crate) time_detail: CopTimeDetail,
+    /// Go `CopRuntimeStats.readPoolTaskDetails`.
+    read_pool_task_details: Option<tikv_client::util::PoolTaskDetails>,
     /// Go `CopRuntimeStats.storeType`.
     store_type: StoreType,
     /// Go `CopRuntimeStats.summaryRows`: a checked evidence path for
@@ -794,6 +796,9 @@ impl CopRuntimeStats {
                     buf.push_str(", ");
                     buf.push_str(&time_detail_str);
                 }
+            }
+            if let Some(details) = self.read_pool_task_details.as_ref().filter(|details| !details.is_empty()) {
+                write!(buf, ", read_pool:{details}").expect("writing to String");
             }
         }
         buf
@@ -1436,6 +1441,7 @@ impl RuntimeStatsColl {
         store_type: StoreType,
         scan: Option<&CopScanDetail>,
         time: CopTimeDetail,
+        read_pool_task_details: Option<&tikv_client::util::PoolTaskDetails>,
         summary: Option<&ExecutorExecutionSummary>,
     ) -> i64 {
         let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
@@ -1458,6 +1464,10 @@ impl RuntimeStatsColl {
             inner.cop_stats.insert(plan_id, created.clone());
             created
         };
+        crate::exec_details::merge_read_pool_task_details(
+            &mut cop_stats.lock().expect("CopRuntimeStats mutex poisoned").read_pool_task_details,
+            read_pool_task_details,
+        );
         if let Some(summary) = summary {
             // For a TiFlash cop response the summary carries an executor
             // id; a valid one overwrites the plan id.
@@ -1978,6 +1988,7 @@ mod tests {
             Some(&scan_detail),
             CopTimeDetail::default(),
             None,
+            None,
         );
         assert!(stats.exists_cop_stats(table_scan_id));
 
@@ -2091,6 +2102,7 @@ mod tests {
             Some(&scan_detail),
             CopTimeDetail::default(),
             None,
+            None,
         );
         for _ in 0..1005 {
             stats.record_cop_stats(
@@ -2098,6 +2110,7 @@ mod tests {
                 StoreType::TiKv,
                 Some(&scan_detail),
                 time_detail.clone(),
+                None,
                 Some(&mock_executor_execution_summary(2, 2, 2)),
             );
         }

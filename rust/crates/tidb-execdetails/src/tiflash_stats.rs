@@ -1364,6 +1364,7 @@ mod tests {
             Some(&scan_detail),
             CopTimeDetail::default(),
             None,
+            None,
         );
         assert!(stats.exists_cop_stats(table_scan_id));
 

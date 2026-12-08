@@ -141,6 +141,7 @@ fn collect_cop_runtime_stats_from_parts(
 ) -> tidb_kv::ResponseRuntimeStats {
     let mut scan = tikv_client::util::ScanDetail::default();
     let mut time = tikv_client::util::TimeDetail::default();
+    let mut read_pool_task_details = None;
     if let Some(details) = exec_details_v2 {
         if details.time_detail.is_some() || details.time_detail_v2.is_some() {
             time.merge_from_pb(
@@ -149,6 +150,11 @@ fn collect_cop_runtime_stats_from_parts(
             );
         }
         scan.merge_from_pb(details.scan_detail_v2.as_ref());
+        if let Some(details) = details.read_pool_task_details.as_ref() {
+            read_pool_task_details
+                .get_or_insert_with(tikv_client::util::PoolTaskDetails::default)
+                .merge_from_pb(Some(details));
+        }
     } else if let Some(details) = exec_details {
         time.merge_from_pb(None, details.time_detail.as_ref());
         if let Some(write) = details.scan_detail.as_ref().and_then(|scan| scan.write) {
@@ -160,6 +166,7 @@ fn collect_cop_runtime_stats_from_parts(
         callee_address: callee_address.to_owned(),
         scan_detail: Some(scan),
         time_detail: time,
+        read_pool_task_details,
         // Go `handleCopResponse`: `resp.detail.CoprCacheHit = true` for
         // a hit the cache restores (an unrestorable one fails the task).
         copr_cache_hit: is_cache_hit,

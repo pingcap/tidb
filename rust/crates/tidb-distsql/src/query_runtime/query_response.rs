@@ -101,7 +101,14 @@ impl<R: QueryResponse> QuerySelectResult<R> {
             return;
         };
         if let Some(coll) = raw.source.runtime_stats_coll().filter(|_| raw.root_plan_id > 0) {
-            coll.record_cop_stats(raw.root_plan_id, store_type, runtime.scan_detail.as_ref(), runtime.time_detail, None);
+            coll.record_cop_stats(
+                raw.root_plan_id,
+                store_type,
+                runtime.scan_detail.as_ref(),
+                runtime.time_detail,
+                runtime.read_pool_task_details.as_ref(),
+                None,
+            );
         }
         if let Some(scan_detail) = &runtime.scan_detail {
             raw.scan_detail.merge(scan_detail);

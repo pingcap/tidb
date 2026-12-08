@@ -68,6 +68,10 @@ pub trait CopResponseSink: Send + Sync + fmt::Debug {
         _close: &SelectResultClose,
     ) {
     }
+
+    /// Go `StmtCtx.MergeReadPoolTaskDetails` of a point read's snapshot
+    /// stats (`PointGetExecutor.Close` / `BatchPointGetExec.Close`).
+    fn merge_read_pool_task_details(&self, _details: Option<&tikv_client::util::PoolTaskDetails>) {}
 }
 
 /// What a select result knows only when it closes (Go `selectResult.close`).

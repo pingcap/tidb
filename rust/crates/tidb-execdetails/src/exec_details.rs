@@ -75,6 +75,9 @@ pub const BACKOFF_TIME_STR: &str = "Backoff_time";
 pub const LOCK_KEYS_TIME_STR: &str = "LockKeys_time";
 /// Go `RequestCountStr`: the request count.
 pub const REQUEST_COUNT_STR: &str = "Request_count";
+/// Go `ReadPoolTaskDetailsStr` (05b396fb663): the slow-query field name for
+/// read-pool task details.
+pub const READ_POOL_TASK_DETAILS_STR: &str = "Read_pool_task_details";
 /// Go `PreWriteTimeStr`: the time of pre-write.
 pub const PRE_WRITE_TIME_STR: &str = "Prewrite_time";
 /// Go `WaitPrewriteBinlogTimeStr`: the time waiting for prewrite binlog.
@@ -156,6 +159,20 @@ pub struct CopExecDetails {
     pub backoff_times: HashMap<String, i64>,
 }
 
+/// Go `mergeReadPoolTaskDetails`.
+pub(crate) fn merge_read_pool_task_details(
+    dst: &mut Option<tikv_client::util::PoolTaskDetails>,
+    src: Option<&tikv_client::util::PoolTaskDetails>,
+) {
+    let Some(src) = src.filter(|src| !src.is_empty()) else {
+        return;
+    };
+    match dst {
+        Some(dst) => dst.merge(src),
+        None => *dst = Some(src.clone()),
+    }
+}
+
 /// Go `ExecDetails`: execution detail information. Go embeds
 /// `CopExecDetails`; here it is a named field read through the same paths.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -168,6 +185,8 @@ pub struct ExecDetails {
     pub lock_keys_detail: Option<LockKeysDetails>,
     /// Go `ExecDetails.SharedLockKeysDetail` (`*util.LockKeysDetails`).
     pub shared_lock_keys_detail: Option<LockKeysDetails>,
+    /// Go `ExecDetails.ReadPoolTaskDetails` (`*util.PoolTaskDetails`).
+    pub read_pool_task_details: Option<tikv_client::util::PoolTaskDetails>,
     /// Go `ExecDetails.CopTime`.
     pub cop_time: Duration,
     /// Go `ExecDetails.LockKeysDuration`.
@@ -350,6 +369,17 @@ impl SyncExecDetails {
             &details.callee_address,
             &details.time_detail,
         );
+    }
+
+    /// Go `MergeReadPoolTaskDetails`: merges an aggregate without changing
+    /// cop-task counts or other execution details.
+    pub fn merge_read_pool_task_details(&self, details: Option<&tikv_client::util::PoolTaskDetails>) {
+        let Some(details) = details.filter(|details| !details.is_empty()) else {
+            return;
+        };
+        let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
+        merge_read_pool_task_details(&mut inner.exec_details.read_pool_task_details, Some(details));
     }
 
     /// Go `MergeLockKeysExecDetails`.
@@ -733,6 +763,9 @@ impl fmt::Display for ExecDetails {
         if self.request_count > 0 {
             parts.push(format!("{REQUEST_COUNT_STR}: {}", self.request_count));
         }
+        if let Some(details) = self.read_pool_task_details.as_ref().filter(|details| !details.is_empty()) {
+            parts.push(format!("{READ_POOL_TASK_DETAILS_STR}: {details}"));
+        }
         if let Some(commit) = &self.commit_detail {
             if commit.prewrite_time > Duration::ZERO {
                 parts.push(format!(
@@ -924,6 +957,12 @@ impl ExecDetails {
                     Value::Str(scan.processed_keys.to_string()),
                 ));
             }
+        }
+        if let Some(details) = self.read_pool_task_details.as_ref().filter(|details| !details.is_empty()) {
+            fields.push(Field::new(
+                READ_POOL_TASK_DETAILS_STR.to_ascii_lowercase(),
+                Value::Str(details.to_string()),
+            ));
         }
         if let Some(commit) = &self.commit_detail {
             push_zap_duration_field(&mut fields, "prewrite_time", commit.prewrite_time);

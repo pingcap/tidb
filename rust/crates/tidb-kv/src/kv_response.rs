@@ -90,6 +90,8 @@ pub struct ResponseRuntimeStats {
     pub req_stats: Option<RequestStatsSample>,
     /// Go `CopRuntimeStats.CoprCacheHit`.
     pub copr_cache_hit: bool,
+    /// Go `CopRuntimeStats.ReadPoolTaskDetails` (05b396fb663).
+    pub read_pool_task_details: Option<tikv_client::util::PoolTaskDetails>,
 }
 
 impl ResponseRuntimeStats {

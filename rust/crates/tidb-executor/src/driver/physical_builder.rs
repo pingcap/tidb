@@ -6375,7 +6375,11 @@ fn register_snapshot_stats_on_close(
     let Some(snapshot_stats) = snapshot_stats.cloned() else {
         return executor;
     };
+    let sink = ctx.cop_response_sink();
     crate::runtime_stats_groups::RegisterStatsOnClose::wrap(executor, ctx, i64::from(plan.id()), move || {
+        if let Some(sink) = &sink {
+            sink.merge_read_pool_task_details(snapshot_stats.read_pool_task_details().as_ref());
+        }
         Box::new(crate::runtime_stats_groups::RuntimeStatsWithSnapshot::new(&snapshot_stats))
     })
 }

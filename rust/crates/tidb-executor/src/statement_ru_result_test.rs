@@ -176,6 +176,7 @@ fn test_statement_ru_backend_scan_bytes() {
                     }),
                     Default::default(),
                     None,
+                    None,
                 );
                 table_reader(1, 2)
             };

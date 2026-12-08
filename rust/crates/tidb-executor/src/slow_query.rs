@@ -603,7 +603,8 @@ fn column_kind(name: &str) -> Option<ColumnKind> {
         | "Query"
         | "Warnings"
         | "Session_alias"
-        | "Resource_group" => ColumnKind::Text,
+        | "Resource_group"
+        | "Read_pool_task_details" => ColumnKind::Text,
         "Mem_max"
         | "Disk_max"
         | "Result_rows"

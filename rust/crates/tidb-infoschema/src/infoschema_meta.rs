@@ -4591,6 +4591,15 @@ const SLOW_QUERY_COLUMNS: &[InfoColumn] = &[
         comment: None,
     },
     InfoColumn {
+        name: "Read_pool_task_details",
+        tp: FieldTypeCode::LongBlob,
+        size: UNSPECIFIED_LENGTH,
+        decimal: 0,
+        flag: 0,
+        deflt: None,
+        comment: None,
+    },
+    InfoColumn {
         name: "DB",
         tp: FieldTypeCode::Varchar,
         size: 64,

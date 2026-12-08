@@ -111,6 +111,12 @@ impl CopResponseSink for StatementCopStats {
         };
         self.exec_details
             .merge_cop_exec_details(Some(&details), fetch_duration);
+        self.exec_details
+            .merge_read_pool_task_details(sample.read_pool_task_details.as_ref());
+    }
+
+    fn merge_read_pool_task_details(&self, details: Option<&tikv_client::util::PoolTaskDetails>) {
+        self.exec_details.merge_read_pool_task_details(details);
     }
 }
 
@@ -190,6 +196,12 @@ fn record_copr_cache_hit_telemetry(stats: &tidb_distsql::select_result_stats::Se
 }
 
 impl CopResponseSink for RuntimeStatsCollSink {
+    fn merge_read_pool_task_details(&self, details: Option<&tikv_client::util::PoolTaskDetails>) {
+        if let Some(inner) = &self.inner {
+            inner.merge_read_pool_task_details(details);
+        }
+    }
+
     fn record_cop_response(
         &self,
         stream: u64,
@@ -256,6 +268,7 @@ impl CopResponseSink for RuntimeStatsCollSink {
                     store_type,
                     sample.scan_detail.as_ref(),
                     sample.time_detail,
+                    sample.read_pool_task_details.as_ref(),
                     summary,
                 );
             }

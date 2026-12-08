@@ -73,7 +73,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - c11efc57f0e 2026-07-27 121/143 inference: add embedding provider adapters (#69981)
 - e2f259adf7d 2026-10-26 11/13 planner: support TiFlash LM filter hint (#72191)
 - 3dcda00bafb 2026-11-25 22/26 domain: coordinate cross-keyspace runtime lifecycle and release (#73595)
-- 05b396fb663 2026-07-25 5/6 executor: expose read pool task details in diagnostics (#69971)
 - ab79433f43c 2026-07-29 5/6 importer, mydump: preload small parquet files in a single read (#68250)
 - 788ad51619d 2026-10-10 5/6 objstore: retry transient OSS credential fetch failures and make them retryable in IMPORT 
 - cbfe9c66f17 2026-08-19 9/11 ‎pkg/objstore: Support tencentcloud COS for metering-storage-uri and CLOUD_STORAGE_URI (#7
