@@ -294,12 +294,6 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
             on(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS);
         statement.enable_ddl_analyze_exec_opt = self.session_vars().enable_ddl_analyze_exec_opt;
         statement.analyze_snapshot = on(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT);
-        statement.partition_merge_concurrency = self
-            .session_vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_MERGE_PARTITION_STATS_CONCURRENCY)
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(1);
         statement.scan_concurrency = self
             .session_vars()
             .get_system(analyze_scan_concurrency_variable(statement.auto_analyze))

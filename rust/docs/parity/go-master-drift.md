@@ -76,7 +76,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 ## Candidates (unverified)
 
 - 523e0f0d2eb 2026-10-19 5/5 BR&PiTR: support restore to a different schema or table. (#70590)
-- a17d9ca1220 2026-08-07 49/69 statistics: replace separate TopN merge with combined TopN+histogram merge for global stat
 
 ## Held
 

@@ -113,6 +113,7 @@ tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-infoschema-perfschema = { path = "../tidb-infoschema-perfschema" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-planner-coretestsdk = { path = "../tidb-planner-coretestsdk" }

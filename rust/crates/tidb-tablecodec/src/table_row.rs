@@ -130,9 +130,19 @@ fn flatten_datum<'a>(
 
 /// Restores one persisted scalar according to its SQL column metadata.
 pub fn unflatten_datum(
-    mut datum: Datum,
+    datum: Datum,
     field_type: &FieldType,
     timezone: Option<&SessionTimeZone>,
+) -> Result<Datum, TableRowError> {
+    unflatten_datum_in_time_zone(datum, field_type, timezone)
+}
+
+/// Go `Unflatten` with any time zone the caller carries (the statistics
+/// paths hold a `chrono` zone rather than the session's).
+pub fn unflatten_datum_in_time_zone<TZ: chrono::TimeZone>(
+    mut datum: Datum,
+    field_type: &FieldType,
+    timezone: Option<&TZ>,
 ) -> Result<Datum, TableRowError> {
     unflatten_datum_in_place(&mut datum, field_type, timezone)?;
     Ok(datum)
@@ -142,10 +152,10 @@ fn is_stored_string(code: FieldTypeCode) -> bool {
     code.is_string() && !code.is_type_unspecified()
 }
 
-fn unflatten_datum_in_place(
+fn unflatten_datum_in_place<TZ: chrono::TimeZone>(
     datum: &mut Datum,
     field_type: &FieldType,
-    timezone: Option<&SessionTimeZone>,
+    timezone: Option<&TZ>,
 ) -> Result<(), TableRowError> {
     if datum.is_null() {
         return Ok(());

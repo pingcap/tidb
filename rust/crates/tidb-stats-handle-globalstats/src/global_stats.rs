@@ -36,7 +36,7 @@ use tidb_stats_handle_storage::stats_read_writer::{self, StatsSessionPool};
 use tidb_stats_handle_util::StatsSessionContext;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
-use crate::{merge_partition_histogram_topn, unique_global_ndv, GlobalStatsMergeError};
+use crate::{unique_global_ndv, GlobalStatsMergeError};
 
 /// Go `statstypes.GlobalStatsInfo`: what one global merge covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,8 +95,6 @@ pub struct MergeSession<'a, TZ> {
     pub num_topn: u32,
     /// Go `opts[ast.AnalyzeOptNumBuckets]`.
     pub num_buckets: usize,
-    /// Go `tidb_merge_partition_stats_concurrency`, the TopN merge workers.
-    pub partition_merge_concurrency: usize,
 }
 
 /// A global merge's failure.
@@ -135,7 +133,7 @@ impl std::error::Error for GlobalStatsError {}
 ///
 /// The merge's failure; a missing column or index of a partition is
 /// [`GlobalStatsError::Mysql`] unless `skip_missing_partition_stats`.
-pub fn merge_partition_stats_2_global_stats<TZ: TimeZone + Sync>(
+pub fn merge_partition_stats_2_global_stats<TZ: TimeZone + Sync + 'static>(
     session: &MergeSession<'_, TZ>,
     stats_pool: &dyn StatsSessionPool,
     global_table_info: &TableInfo,
@@ -153,7 +151,7 @@ pub fn merge_partition_stats_2_global_stats<TZ: TimeZone + Sync>(
 /// # Errors
 ///
 /// See [`merge_partition_stats_2_global_stats`].
-pub fn merge_partition_stats_2_global_stats_by_table_id<TZ: TimeZone + Sync>(
+pub fn merge_partition_stats_2_global_stats_by_table_id<TZ: TimeZone + Sync + 'static>(
     session: &MergeSession<'_, TZ>,
     stats_pool: &dyn StatsSessionPool,
     global_table_info: &TableInfo,
@@ -563,7 +561,7 @@ impl<'a> GlobalStatsMerger<'a> {
 
     /// Go `cpuWorker`: Go closes `cpuWorkerExitChan` on return, which is the
     /// receivers dropping here.
-    fn cpu_worker<TZ: TimeZone + Sync>(
+    fn cpu_worker<TZ: TimeZone + Sync + 'static>(
         &mut self,
         session: &MergeSession<'_, TZ>,
         is_index: bool,
@@ -629,7 +627,7 @@ impl<'a> GlobalStatsMerger<'a> {
     }
 
     /// Go `dealHistogramAndTopN`.
-    fn deal_histogram_and_topn<TZ: TimeZone + Sync>(
+    fn deal_histogram_and_topn<TZ: TimeZone + Sync + 'static>(
         &mut self,
         session: &MergeSession<'_, TZ>,
         is_index: bool,
@@ -674,35 +672,29 @@ impl<'a> GlobalStatsMerger<'a> {
                     })
                     .ok_or_else(|| GlobalStatsError::Other(format!("unknown analyzed column ID {hist_id}")))?
             };
-            let merged = merge_partition_histogram_topn(
+            // Combined TopN + histogram merge.
+            let all_hg: Vec<Option<&Histogram>> = wrapper.all_hg.iter().map(Some).collect();
+            let all_topn: Vec<Option<&TopN>> = wrapper.all_topn.iter().map(Option::as_ref).collect();
+            let (topn, mut hist) = tidb_stats::histogram::merge_part_top_n_and_hist_to_global(
                 session.timezone,
-                2,
-                session.num_topn,
-                session.num_buckets,
-                &field_type,
-                is_index,
-                session.partition_merge_concurrency,
-                ndv,
-                None,
-                wrapper.all_hg,
-                wrapper.all_topn,
                 session.killer,
+                &all_topn,
+                &all_hg,
+                &field_type,
+                session.num_topn,
+                session.num_buckets as i64,
+                is_index,
             )
-            .map_err(GlobalStatsError::Merge)?;
-            let mut histogram = merged.histogram;
-            if let Some(hist) = &mut histogram {
-                if !unique && self.sampled_ndv[idx] {
-                    hist.ndv = sampled_global_ndv(
-                        ndv,
-                        Some(hist),
-                        merged.topn.as_ref(),
-                        missed_not_null,
-                        self.global_stats.count,
-                    );
-                }
-            }
-            self.global_stats.topn[idx] = merged.topn;
-            self.global_stats.hg[idx] = histogram;
+            .map_err(|error| GlobalStatsError::Merge(GlobalStatsMergeError::from(error)))?;
+            // MergePartTopNAndHistToGlobal already leaves bucket NDV = 0;
+            // here we just set the table-level NDV.
+            hist.ndv = if !unique && self.sampled_ndv[idx] {
+                sampled_global_ndv(ndv, Some(&hist), topn.as_ref(), missed_not_null, self.global_stats.count)
+            } else {
+                ndv
+            };
+            self.global_stats.topn[idx] = topn;
+            self.global_stats.hg[idx] = Some(hist);
         }
         Ok(())
     }
@@ -714,7 +706,7 @@ impl<'a> GlobalStatsMerger<'a> {
 
     /// Go `MergePartitionStats2GlobalStats`: `prepare`, then the IO worker on
     /// the statistics session and the CPU worker beside it.
-    fn merge_partition_stats_2_global_stats<TZ: TimeZone + Sync>(
+    fn merge_partition_stats_2_global_stats<TZ: TimeZone + Sync + 'static>(
         &mut self,
         session: &MergeSession<'_, TZ>,
         stats_pool: &dyn StatsSessionPool,
@@ -740,7 +732,7 @@ impl<'a> GlobalStatsMerger<'a> {
         outcome
     }
 
-    fn run_workers<TZ: TimeZone + Sync>(
+    fn run_workers<TZ: TimeZone + Sync + 'static>(
         &mut self,
         sctx: &dyn StatsSessionContext,
         session: &MergeSession<'_, TZ>,

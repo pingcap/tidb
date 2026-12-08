@@ -810,12 +810,7 @@ fn the_scan_path_decodes_elems_and_scale_like_the_point_get_path() {
 
 #[test]
 fn global_statistics_and_session_bindings_match_go() {
-    assert_global_statistics_and_session_bindings_match_go(1, 111);
-}
-
-#[test]
-fn concurrent_global_statistics_and_session_bindings_match_go() {
-    assert_global_statistics_and_session_bindings_match_go(2, 112);
+    assert_global_statistics_and_session_bindings_match_go(111);
 }
 
 /// Go `PBToExpr` decodes every signature the pushdown catalog admits

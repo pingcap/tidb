@@ -1622,13 +1622,10 @@ fn a_pushed_down_predicate_selects_what_local_evaluation_selects() {
     }
 }
 
-/// Pinned `globalstats.TestIssues24349` and its concurrency-two twin: global
-/// TopN candidates include values recovered from sibling partition histograms
-/// before the remaining histogram buckets are merged.
-fn assert_global_topn_merge_matches_issue_24349(
-    merge_concurrency: Option<u64>,
-    connection_id: u64,
-) {
+/// Go `globalstats.TestIssues24349`: the global TopN takes a value's
+/// partition TopN counts plus the bucket Repeats at its upper, and the
+/// non-promoted TopN values join the global histogram.
+fn assert_global_topn_merge_matches_issue_24349(connection_id: u64) {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
     let mut session = stack
@@ -1636,12 +1633,6 @@ fn assert_global_topn_merge_matches_issue_24349(
         .open_session(session_context(connection_id))
         .expect("session opens");
     rows(&mut session, "USE test");
-    if let Some(merge_concurrency) = merge_concurrency {
-        rows(
-            &mut session,
-            &format!("SET GLOBAL tidb_merge_partition_stats_concurrency = {merge_concurrency}"),
-        );
-    }
     rows(
         &mut session,
         "SET SESSION tidb_partition_prune_mode = 'dynamic'",
@@ -1739,19 +1730,13 @@ fn assert_global_topn_merge_matches_issue_24349(
                 "2",
                 "0"
             ],
-            [
-                "test",
-                "global_topn_merge",
-                "global",
-                "b",
-                "0",
-                "0",
-                "8",
-                "1",
-                "1",
-                "4",
-                "0"
-            ],
+            // Go master's combined TopN + histogram merge (a17d9ca1220,
+            // eca4674a6f6): b=2 is the global TopN; [1,1] holds p2's two
+            // b=1 rows, [1,3] p1's interior b=1 row plus every b=3 row
+            // (Repeat 4), [4,4] the b=4 row.
+            ["test", "global_topn_merge", "global", "b", "0", "0", "2", "2", "1", "1", "0"],
+            ["test", "global_topn_merge", "global", "b", "0", "1", "7", "4", "1", "3", "0"],
+            ["test", "global_topn_merge", "global", "b", "0", "2", "8", "1", "4", "4", "0"],
             [
                 "test",
                 "global_topn_merge",
@@ -1854,11 +1839,8 @@ fn merged_global_cmsketch_drives_equality_estimate() {
     );
 }
 
-/// Pinned `globalstats.TestGlobalStatsData2` and its concurrency-two twin.
-fn assert_scalar_column_and_index_global_stats_match_go(
-    merge_concurrency: Option<u64>,
-    connection_id: u64,
-) {
+/// Go `globalstats.TestGlobalStatsData2`.
+fn assert_scalar_column_and_index_global_stats_match_go(connection_id: u64) {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
     let mut session = stack
@@ -1871,12 +1853,6 @@ fn assert_scalar_column_and_index_global_stats_match_go(
         &mut session,
         "SET SESSION tidb_partition_prune_mode = 'dynamic'",
     );
-    if let Some(merge_concurrency) = merge_concurrency {
-        rows(
-            &mut session,
-            &format!("SET GLOBAL tidb_merge_partition_stats_concurrency = {merge_concurrency}"),
-        );
-    }
 
     let cases = [
         (
@@ -2013,24 +1989,17 @@ fn assert_scalar_column_and_index_global_stats_match_go(
     }
 }
 
-/// Pinned `globalstats.TestGlobalStatsAndSQLBinding` and its concurrency-two
-/// twin: global statistics choose the index for hash, range, and list
-/// partitions, while a matching session binding's `IGNORE INDEX` moves the
-/// same statements to table scans until the binding is dropped.
-fn assert_global_statistics_and_session_bindings_match_go(
-    merge_concurrency: u64,
-    connection_id: u64,
-) {
+/// Go `globalstats.TestGlobalStatsAndSQLBinding`: global statistics choose
+/// the index for hash, range, and list partitions, while a matching session
+/// binding's `IGNORE INDEX` moves the same statements to table scans until
+/// the binding is dropped.
+fn assert_global_statistics_and_session_bindings_match_go(connection_id: u64) {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
     let mut session = stack
         .factory
         .open_session(session_context(connection_id))
         .expect("session opens");
-    rows(
-        &mut session,
-        &format!("SET GLOBAL tidb_merge_partition_stats_concurrency = {merge_concurrency}"),
-    );
     rows(&mut session, "CREATE DATABASE test_global_stats");
     rows(&mut session, "USE test_global_stats");
     rows(

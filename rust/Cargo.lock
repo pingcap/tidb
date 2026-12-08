@@ -9301,6 +9301,7 @@ dependencies = [
  "tidb-sessionctx",
  "tidb-size",
  "tidb-sqlescape",
+ "tidb-sqlkiller",
  "tidb-stats",
  "tidb-stats-handle",
  "tidb-stats-handle-util",

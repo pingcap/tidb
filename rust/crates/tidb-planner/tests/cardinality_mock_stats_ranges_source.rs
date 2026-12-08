@@ -972,3 +972,46 @@ fn equal_estimate_on_zero_repeat_bucket_upper_falls_back_to_uniform() {
         "an observed Repeat must still be used as is"
     );
 }
+
+/// Go `getIndexRowCountForStatsV2`'s `matched && histCnt > 0` (a17d9ca1220),
+/// the index twin of `TestEqualEstimateOnZeroRepeatBucketUpper`: a bucket
+/// upper with Repeat 0 falls back to the uniform average.
+#[test]
+fn index_equal_estimate_on_zero_repeat_bucket_upper_falls_back_to_uniform() {
+    let encode = |value| Datum::Bytes(tidb_codec::encode_key(&[Datum::Int(value)]).expect("index key encodes"));
+    let mut index_histogram = Histogram::new(1, 100, 0, 0, &blob(), 2, 0);
+    index_histogram.append_bucket(encode(1), encode(50), 100, 0);
+    index_histogram.append_bucket(encode(51), encode(100), 200, 5);
+    let index = tidb_stats::index::Index {
+        histogram: index_histogram,
+        top_n: None,
+        cmsketch: None,
+        stats_version: 2,
+        info: Some(tidb_model::GoShared::new(tidb_model::IndexInfo {
+            columns: vec![tidb_model::IndexColumn::default()].into(),
+            ..tidb_model::IndexInfo::default()
+        })),
+        ..Default::default()
+    };
+    let estimate_index = |value| {
+        get_index_row_count_for_stats_v2(
+            &index,
+            &vec![None],
+            &[],
+            &[],
+            &[Range {
+                collators: vec![tidb_charset::Collation::Binary; 1],
+                low_val: vec![Datum::Int(value)].into(),
+                high_val: vec![Datum::Int(value)].into(),
+                low_exclude: false,
+                high_exclude: false,
+            }],
+            IndexRowCounts::unscaled(200, 0),
+            &EstimatorOptions::default(),
+        )
+        .unwrap()
+        .est
+    };
+    assert_eq!(estimate_index(50), 2.0, "a zero Repeat must fall back to the uniform average");
+    assert_eq!(estimate_index(100), 5.0, "an observed Repeat must still be used as is");
+}

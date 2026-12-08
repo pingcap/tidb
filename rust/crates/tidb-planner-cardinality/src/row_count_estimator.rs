@@ -1082,7 +1082,11 @@ pub fn equal_row_count_on_index(
     }
     let (hist_count, matched) = histogram.equal_row_count(&value, true, Collation::Binary);
     let hist_ndv = (histogram.ndv - topn_num(index.top_n.as_ref()) as i64) as f64;
+    // A zero Repeat means no point frequency was recorded for this upper
+    // bound, not that the value has no rows (Go a17d9ca1220). See
+    // `equal_row_count_on_column`.
     if matched
+        && hist_count > 0.0
         && !is_last_bucket_end_value_underrepresented(
             histogram,
             &value,

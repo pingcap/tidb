@@ -59,5 +59,5 @@ pub use table_row::{
     cut_table_row, cut_table_row_refs, decode_column_value, decode_column_value_in_place,
     decode_column_value_into, decode_handle_to_datum_map, decode_owned_table_row_to_map,
     decode_table_row_into_map, decode_table_row_to_map, encode_old_table_row, encode_table_row,
-    encode_table_row_with_values, encode_table_value, unflatten_datum, unflatten_datums, TableRowError,
+    encode_table_row_with_values, encode_table_value, unflatten_datum, unflatten_datum_in_time_zone, unflatten_datums, TableRowError,
 };

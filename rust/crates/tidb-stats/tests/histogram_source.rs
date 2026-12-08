@@ -26,8 +26,8 @@
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
 use tidb_stats::histogram::{
-    deep_slice, merge_histograms, merge_partition_histograms, value_to_bytes, Bucket, Histogram,
-    HistogramMergeError, OutOfRangeContext, PartitionMergeOptions, TopNMergeEntry,
+    deep_slice, merge_histograms, value_to_bytes, Bucket, Histogram,
+    HistogramMergeError, OutOfRangeContext, TopNMergeEntry,
 };
 use tidb_stats::row_estimate::default_row_est;
 
@@ -189,29 +189,7 @@ fn source_int_histogram_between_row_count_probes() {
 
 #[test]
 fn source_topn_removal_matches_go_boundaries() {
-    let mut single = int_histogram();
-    single
-        .binary_search_remove_value(&Datum::new_int(9), 2, Collation::Binary)
-        .unwrap();
-    assert_int_buckets(
-        &single,
-        &[
-            (0, 9, 8, 0, 7),
-            (10, 19, 18, 3, 9),
-            (20, 29, 33, 1, 10),
-            (40, 49, 43, 5, 5),
-        ],
-    );
-
-    let unchanged = int_histogram();
-    for value in [-1, 50] {
-        let mut actual = unchanged.clone();
-        actual
-            .binary_search_remove_value(&Datum::new_int(value), 9, Collation::Binary)
-            .unwrap();
-        assert_eq!(actual, unchanged);
-    }
-
+    // Go `RemoveVals`; `BinarySearchRemoveVal` left with a17d9ca1220.
     let mut bulk = Histogram::new(1, 12, 0, 0, &blob(), 3, 0);
     for (lower, upper, count, repeat, ndv) in
         [(1_u8, 3_u8, 5, 1, 3), (4, 6, 10, 2, 3), (7, 9, 15, 3, 3)]
@@ -634,14 +612,6 @@ fn source_index_merge_histogram(buckets: &[IntBucket], total_column_size: i64) -
     histogram
 }
 
-fn partition_options(expected_buckets: usize) -> PartitionMergeOptions {
-    PartitionMergeOptions {
-        expected_buckets,
-        is_index: true,
-        analyze_version: 2,
-    }
-}
-
 fn assert_int_buckets(actual: &Histogram, expected: &[IntBucket]) {
     assert_eq!(actual.buckets.len(), expected.len());
     for (index, (bucket, expected)) in actual.buckets.iter().zip(expected).enumerate() {
@@ -670,133 +640,6 @@ fn assert_index_buckets(actual: &Histogram, expected: &[IntBucket]) {
         assert_eq!(bucket.repeat, expected.3, "repeat {index}");
         assert_eq!(bucket.ndv, expected.4, "ndv {index}");
     }
-}
-
-#[test]
-fn source_merge_partition_level_hist_matches_all_go_cases() {
-    const PARTITION_1: &[IntBucket] = &[
-        (1, 4, 2, 1, 2),
-        (6, 9, 5, 2, 2),
-        (12, 12, 8, 3, 1),
-        (13, 15, 11, 1, 3),
-    ];
-    const PARTITION_2: &[IntBucket] = &[
-        (2, 5, 2, 1, 2),
-        (6, 7, 5, 2, 2),
-        (11, 11, 8, 3, 1),
-        (13, 17, 11, 1, 3),
-    ];
-    const ISSUE_49023_PARTITION_1: &[IntBucket] = &[
-        (1, 4, 2, 1, 2),
-        (6, 9, 5, 2, 2),
-        (12, 12, 5, 3, 1),
-        (13, 15, 11, 1, 3),
-    ];
-    const ISSUE_49023_PARTITION_N: &[IntBucket] = &[
-        (2, 5, 2, 1, 2),
-        (6, 7, 2, 2, 2),
-        (11, 11, 8, 3, 1),
-        (13, 17, 11, 1, 3),
-    ];
-
-    struct Case {
-        partitions: Vec<&'static [IntBucket]>,
-        popped_topn: &'static [(i64, u64)],
-        expected: &'static [IntBucket],
-        expected_buckets: usize,
-    }
-    let cases = [
-        Case {
-            partitions: vec![PARTITION_1, PARTITION_2],
-            popped_topn: &[],
-            expected: &[(1, 9, 10, 2, 7), (11, 17, 22, 1, 8)],
-            expected_buckets: 2,
-        },
-        Case {
-            partitions: vec![PARTITION_1, PARTITION_2],
-            popped_topn: &[(18, 5), (4, 6)],
-            expected: &[(1, 5, 10, 1, 2), (6, 12, 22, 3, 6), (13, 18, 33, 5, 5)],
-            expected_buckets: 3,
-        },
-        Case {
-            partitions: vec![
-                ISSUE_49023_PARTITION_1,
-                ISSUE_49023_PARTITION_N,
-                ISSUE_49023_PARTITION_N,
-                ISSUE_49023_PARTITION_N,
-            ],
-            popped_topn: &[(18, 5), (4, 6)],
-            expected: &[(1, 9, 17, 2, 8), (11, 11, 35, 9, 1), (13, 18, 55, 5, 6)],
-            expected_buckets: 3,
-        },
-    ];
-
-    for (case_index, case) in cases.into_iter().enumerate() {
-        let histograms = case
-            .partitions
-            .into_iter()
-            .map(|buckets| source_index_merge_histogram(buckets, 11))
-            .collect::<Vec<_>>();
-        let popped_topn = case
-            .popped_topn
-            .iter()
-            .map(|&(value, count)| TopNMergeEntry {
-                value: encoded_int(value),
-                count,
-            })
-            .collect::<Vec<_>>();
-        let merged = merge_partition_histograms(
-            &histograms,
-            &popped_topn,
-            partition_options(case.expected_buckets),
-            Collation::Binary,
-        )
-        .unwrap()
-        .unwrap();
-        assert_index_buckets(&merged, case.expected);
-        assert_eq!(merged.tot_col_size, histograms.len() as i64 * 11);
-        assert_eq!(merged.len(), case.expected_buckets, "case {case_index}");
-    }
-}
-
-#[test]
-fn source_partition_merge_empty_error_and_topn_boundaries_match_oracle() {
-    let error =
-        merge_partition_histograms(&[], &[], partition_options(0), Collation::Binary).unwrap_err();
-    assert_eq!(error, HistogramMergeError::ZeroExpectedBuckets);
-    assert_eq!(error.to_string(), "expBucketNumber can not be zero");
-
-    assert_eq!(
-        merge_partition_histograms(&[], &[], partition_options(1), Collation::Binary).unwrap(),
-        None
-    );
-
-    let empty = Histogram::new(7, 0, 4, 9, &longlong(), 0, 11);
-    let merged = merge_partition_histograms(&[empty], &[], partition_options(1), Collation::Binary)
-        .unwrap()
-        .unwrap();
-    assert!(merged.buckets.is_empty());
-    assert_eq!(merged.null_count, 4);
-    assert_eq!(merged.tot_col_size, 11);
-
-    let histograms = [
-        source_index_merge_histogram(&[(1, 3, 3, 1, 3)], 3),
-        source_index_merge_histogram(&[(2, 5, 4, 1, 4)], 4),
-    ];
-    let popped = [TopNMergeEntry {
-        value: encoded_int(4),
-        count: 2,
-    }];
-    let merged = merge_partition_histograms(
-        &histograms,
-        &popped,
-        partition_options(2),
-        Collation::Binary,
-    )
-    .unwrap()
-    .unwrap();
-    assert_index_buckets(&merged, &[(1, 2, 2, 2, 2), (2, 5, 9, 1, 5)]);
-    assert_eq!(merged.tot_col_size, 7);
 }
 
 #[test]

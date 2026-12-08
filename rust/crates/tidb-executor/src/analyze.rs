@@ -208,8 +208,6 @@ pub struct AnalyzeStatement {
     pub enable_ddl_analyze_exec_opt: bool,
     /// Pinned `tidb_enable_analyze_snapshot` count-reconciliation policy.
     pub analyze_snapshot: bool,
-    /// Pinned `tidb_merge_partition_stats_concurrency` TopN worker count.
-    pub partition_merge_concurrency: usize,
     /// Session ANALYZE coprocessor concurrency; nonpositive selects adaptive sizing.
     pub scan_concurrency: i64,
     /// Go `SessionVars.AnalyzeStoreBatchSize`: the full-sampling request's
@@ -266,7 +264,6 @@ impl AnalyzeStatement {
             skip_missing_partition_stats: true,
             enable_ddl_analyze_exec_opt: false,
             analyze_snapshot: false,
-            partition_merge_concurrency: 1,
             scan_concurrency: tidb_vardef::defaults::DEF_ANALYZE_DIST_SQL_SCAN_CONCURRENCY,
             store_batch_size: tidb_vardef::defaults::DEF_TIDB_ANALYZE_STORE_BATCH_SIZE,
             build_stats_concurrency: tidb_vardef::defaults::DEF_BUILD_STATS_CONCURRENCY as usize,
