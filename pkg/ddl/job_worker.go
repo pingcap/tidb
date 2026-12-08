@@ -1127,11 +1127,10 @@ func (w *worker) runOneJobStep(
 	if traceevent.IsEnabled(tracing.DDLJob) {
 		traceevent.TraceEvent(jobCtx.ctx, tracing.DDLJob, "runDDLJob callback", zap.String("ActionType", job.Type.String()))
 	}
-	// For every type, `schema/table` modification and `job` modification are conducted
-	// in the one kv transaction. The `schema/table` modification can be always discarded
-	// by kv reset when meets an unhandled error, but the `job` modification can't.
-	// So make sure job state and args change is after all other checks or make sure these
-	// change has no effect when retrying it.
+	// For every type, `schema/table` modification and `job` modification run in the
+	// same KV transaction under the outer `stepSavepoint` in `transitOneJobStep`:
+	// unhandled errors, cancellations, and panics discard both KV writes and in-memory
+	// job mutations unless a rollback converter explicitly calls `keepRollbackTransition`.
 	switch job.Type {
 	case model.ActionCreateSchema:
 		ver, err = onCreateSchema(jobCtx, job)

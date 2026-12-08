@@ -312,11 +312,7 @@ func TestCreateMaterializedViewRollbackRechecksJobMetaAfterReopenTxn(t *testing.
 		require.NoError(t, failpoint.Disable(buildErrFP))
 	}()
 
-	const forceFallbackFP = "github.com/pingcap/tidb/pkg/ddl/forceStepSavepointFallback"
-	require.NoError(t, failpoint.Enable(forceFallbackFP, "return(true)"))
-	defer func() {
-		require.NoError(t, failpoint.Disable(forceFallbackFP))
-	}()
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/forceStepSavepointFallback", "return(true)")
 
 	var updateVersionErrOnce sync.Once
 	var updateVersionErrInjected atomic.Bool

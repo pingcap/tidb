@@ -65,9 +65,6 @@ func keepStepOutcome(schemaVer int64, updateRawArgs bool, err error) *stepOutcom
 // rollback metadata and a schema version before returning its trigger error,
 // so transitOneJobStep keeps those writes and syncs schemaVer.
 func keepRollbackTransition(jobCtx *jobContext, schemaVer int64) {
-	if jobCtx == nil {
-		return
-	}
 	jobCtx.stepOutcome = keepStepOutcome(schemaVer, true, nil)
 }
 
@@ -232,13 +229,13 @@ func applyAbortedStepDiagnostics(restored, postStep *model.Job, runJobErr error,
 	restored.ErrorCount = postStep.ErrorCount
 	restored.RealStartTS = postStep.RealStartTS
 	restored.LastSchemaVersion = 0
-	if postStep.ReorgMeta != nil {
-		ensureReorgMeta := func() *model.DDLReorgMeta {
-			if restored.ReorgMeta == nil {
-				restored.ReorgMeta = &model.DDLReorgMeta{}
-			}
-			return restored.ReorgMeta
+	ensureReorgMeta := func() *model.DDLReorgMeta {
+		if restored.ReorgMeta == nil {
+			restored.ReorgMeta = &model.DDLReorgMeta{}
 		}
+		return restored.ReorgMeta
+	}
+	if postStep.ReorgMeta != nil {
 		if postStep.ReorgMeta.UseCloudStorage {
 			ensureReorgMeta().UseCloudStorage = true
 		}
@@ -253,19 +250,14 @@ func applyAbortedStepDiagnostics(restored, postStep *model.Job, runJobErr error,
 			// after out-of-transaction checkpoints (such as completed partitions).
 			restored.SetRowCount(postStep.GetRowCount())
 		}
-		if postStep.ReorgMeta != nil {
-			if restored.ReorgMeta != nil {
-				if postStep.ReorgMeta.Warnings != nil {
-					restored.ReorgMeta.Warnings = maps.Clone(postStep.ReorgMeta.Warnings)
-				}
-				if postStep.ReorgMeta.WarningsCount != nil {
-					restored.ReorgMeta.WarningsCount = maps.Clone(postStep.ReorgMeta.WarningsCount)
-				}
-			} else if len(postStep.ReorgMeta.Warnings) > 0 || len(postStep.ReorgMeta.WarningsCount) > 0 {
-				restored.ReorgMeta = &model.DDLReorgMeta{
-					Warnings:      maps.Clone(postStep.ReorgMeta.Warnings),
-					WarningsCount: maps.Clone(postStep.ReorgMeta.WarningsCount),
-				}
+		if postStep.ReorgMeta != nil &&
+			(restored.ReorgMeta != nil || len(postStep.ReorgMeta.Warnings) > 0 || len(postStep.ReorgMeta.WarningsCount) > 0) {
+			reorgMeta := ensureReorgMeta()
+			if postStep.ReorgMeta.Warnings != nil {
+				reorgMeta.Warnings = maps.Clone(postStep.ReorgMeta.Warnings)
+			}
+			if postStep.ReorgMeta.WarningsCount != nil {
+				reorgMeta.WarningsCount = maps.Clone(postStep.ReorgMeta.WarningsCount)
 			}
 		}
 	}

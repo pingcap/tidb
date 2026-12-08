@@ -636,7 +636,6 @@ func TestResolveStepOutcomeContracts(t *testing.T) {
 	})
 
 	t.Run("keepRollbackTransition keeps schemaVer and args on errored rollback conversion", func(t *testing.T) {
-		keepRollbackTransition(nil, 10) // nil-safe no-op
 		job := &model.Job{Type: model.ActionAddPrimaryKey, State: model.JobStateRollingback}
 		jobCtx := &jobContext{}
 		keepRollbackTransition(jobCtx, 27)
