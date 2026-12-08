@@ -193,6 +193,14 @@ pub struct StarterParams {
     /// Export identifier from standby activation.
     #[serde(rename = "export-id", skip_serializing_if = "String::is_empty")]
     pub export_id: String,
+    /// Path to a starter-only JSON manifest of versioned SQL. Its bootstrap
+    /// blocks define the complete starter state for a cluster without a
+    /// starter bootstrap version, and its upgrade entries migrate older
+    /// versions. Unlike `initialize-sql-file`, which runs only after the core
+    /// cluster bootstrap, this manifest also initializes existing clusters
+    /// and applies later upgrades.
+    #[serde(rename = "bootstrap-file", skip_serializing_if = "String::is_empty")]
+    pub bootstrap_file: String,
     /// Whether Starter graceful shutdown notifies the TiDB manager.
     #[serde(rename = "enable-manager-notifier", skip_serializing_if = "is_false")]
     pub enable_manager_notifier: bool,

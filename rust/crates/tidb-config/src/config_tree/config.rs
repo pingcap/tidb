@@ -841,6 +841,11 @@ impl Config {
                     .into(),
             );
         }
+        if !self.starter_params.bootstrap_file.is_empty() && self.deploy_mode != Mode::Starter {
+            return Err(
+                "starter-params.bootstrap-file can only be configured for starter deploy mode".into(),
+            );
+        }
         if self.starter_params.max_import_data_size.0 > 0 && self.deploy_mode != Mode::Starter {
             return Err(
                 "starter-params.max-import-data-size can only be configured for starter deploy mode"
@@ -1294,6 +1299,37 @@ metric-label = "keyspace_meta_label_a"
         }
         // Go's `json:",omitempty"` fields: the unset section marshals as `{}`.
         assert_eq!(serde_json::to_string(&HostedEmbedding::default()).unwrap(), "{}");
+    }
+
+    // Go TestConfig: starter-params.bootstrap-file (9fed09dc9d5).
+    #[test]
+    fn test_starter_bootstrap_file_config() {
+        if tidb_config_kerneltype::is_next_gen() {
+            let mut config = new_config();
+            config
+                .load_str(
+                    "tidb.toml",
+                    "deploy-mode = \"starter\"\n[starter-params]\nbootstrap-file = \"/etc/tidb/starter-bootstrap.json\"\n",
+                )
+                .unwrap();
+            assert_eq!(config.starter_params.bootstrap_file, "/etc/tidb/starter-bootstrap.json");
+            config.valid().unwrap();
+        }
+
+        let mut config = new_config();
+        config.starter_params.bootstrap_file = "/etc/tidb/starter-bootstrap.json".into();
+        assert!(config
+            .valid()
+            .unwrap_err()
+            .contains("starter-params.bootstrap-file can only be configured for starter deploy mode"));
+        let mut config = new_config();
+        config.load_str("tidb.toml", "[starter-params]\nbootstrap-file = \"\"\n").unwrap();
+        let mut config = new_config();
+        assert!(config
+            .load_str("tidb.toml", "[starter-params]\nbootstrap-file = \"/etc/tidb/starter-bootstrap.json\"\n")
+            .unwrap_err()
+            .to_string()
+            .contains("starter-params.bootstrap-file can only be configured for starter deploy mode"));
     }
 
     // Go TestExternalWorkloadValid.

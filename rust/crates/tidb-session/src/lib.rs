@@ -3946,6 +3946,7 @@ pub mod upgrade_def;
 pub mod upgrade_run;
 pub mod sync_upgrade;
 pub mod bootstrap_publish;
+pub mod starter_bootstrap_file;
 pub mod ddl_session_pool;
 pub mod cluster_sysvar_writer;
 use tidb_variable::sysvar;

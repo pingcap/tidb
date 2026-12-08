@@ -566,7 +566,101 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
     // migration. Reload it after that domain closes and before the final
     // domain starts (Go 35599163cae).
     tidb_session::domain::real_tikv_node::init_mdl_variable(&opener, CONTROL_PLANE_TIMEOUT)?;
-    tidb_session::domain::real_tikv_node::init_global_var_from_system_db(&opener)
+    tidb_session::domain::real_tikv_node::init_global_var_from_system_db(&opener)?;
+    // Initialize persisted collation and time zone before starter SQL starts a full domain.
+    if tidb_config_deploymode::is_starter() {
+        tidb_session::starter_bootstrap_file::upgrade_starter_bootstrap(&ServerStarterStore {
+            process,
+            upgrade_store: tidb_session::bootstrap::TxnUpgradeStore::new(&opener, CONTROL_PLANE_TIMEOUT),
+        })
+        .map_err(engine_error)?;
+    }
+    Ok(())
+}
+
+/// Go `upgradeStarterBootstrap`'s store: the node's TiKV store, its PD and
+/// PD HTTP clients, the etcd owner lock, and a normal-mode domain.
+struct ServerStarterStore<'a, 'p> {
+    process: &'a NodeProcess<'p>,
+    upgrade_store: tidb_session::bootstrap::TxnUpgradeStore<'a, tikv_client::PdRpcClient>,
+}
+
+impl tidb_session::starter_bootstrap_file::StarterBootstrapStore for ServerStarterStore<'_, '_> {
+    fn upgrade_store(&self) -> &dyn tidb_session::bootstrap::UpgradeStore {
+        &self.upgrade_store
+    }
+
+    fn codec_keyspace_meta(&self) -> Option<tidb_session::starter_bootstrap_file::KeyspaceMetaView> {
+        self.process.authority.tikv_store().store().keyspace_meta().map(keyspace_meta_view)
+    }
+
+    fn load_keyspace(
+        &self,
+        name: &str,
+    ) -> Result<
+        Option<tidb_session::starter_bootstrap_file::KeyspaceMetaView>,
+        tidb_session::starter_bootstrap_file::PdKeyspaceLoadError,
+    > {
+        let store = self.process.authority.tikv_store();
+        let pd = store.store().pd_client();
+        store
+            .block_on(async move { tikv_client::PdClient::load_keyspace(pd.as_ref(), name).await })
+            .map(|meta| Some(keyspace_meta_view(&meta)))
+            .map_err(|error| tidb_session::starter_bootstrap_file::PdKeyspaceLoadError::Load(error.to_string()))
+    }
+
+    fn set_keyspace_config(
+        &self,
+        keyspace_name: &str,
+        params: &tikv_client::pd_http::UpdateKeyspaceConfigParams,
+    ) -> Result<(), String> {
+        let store = self.process.authority.tikv_store();
+        let Some(client) = store.pd_http_client() else {
+            // Go `errs.ErrClientGetLeader.FastGenByArgs("pd http cli is nil")`.
+            return Err("[PD:client:ErrClientGetLeader]get leader failed, pd http cli is nil".to_owned());
+        };
+        let client = tidb_domain_infosync::pd_http::info_syncer_pd_http_client(&client);
+        store
+            .block_on(async move { client.update_keyspace_config(keyspace_name, params).await })
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn acquire_lock(&self) -> Result<Box<dyn FnOnce() + Send>, String> {
+        tidb_session::bootstrap::acquire_lock(
+            self.process.etcd.clone().map(|client| client as Arc<dyn tidb_owner::OwnerStore>),
+        )
+    }
+
+    fn with_domain_session(
+        &self,
+        f: &mut dyn FnMut(&mut dyn tidb_session::bootstrap::UpgradeSession) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let domain = new_cluster_domain(self.process, tidb_ddl::StartMode::Normal).map_err(|error| error.to_string())?;
+        let state_syncer = domain
+            .factory
+            .ddl
+            .state_syncer()
+            .expect("a started DDL has its state syncer");
+        let result = tidb_session::domain::cluster_session_node::with_starter_session(
+            &domain.factory,
+            &self.upgrade_store,
+            state_syncer.as_ref(),
+            f,
+        );
+        domain.close(self.process.authority.tikv_store());
+        result
+    }
+}
+
+/// Go `keyspacepb.KeyspaceMeta`'s name and config.
+fn keyspace_meta_view(
+    meta: &tikv_client::proto::keyspacepb::KeyspaceMeta,
+) -> tidb_session::starter_bootstrap_file::KeyspaceMetaView {
+    tidb_session::starter_bootstrap_file::KeyspaceMetaView {
+        name: meta.name.clone(),
+        config: meta.config.clone().into_iter().collect(),
+    }
 }
 
 /// Go `runInBootstrapSession`: a bootstrap domain started in the store's

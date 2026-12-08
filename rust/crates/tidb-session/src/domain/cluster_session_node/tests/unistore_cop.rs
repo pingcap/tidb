@@ -112,6 +112,7 @@ mod table_round_trip;
 mod table_tables;
 mod tiflash_partition;
 mod transaction_tests;
+mod starter_bootstrap_file;
 mod upgrade;
 
 /// Go `rowcodec.RemoveKeyspacePrefix`: the native RPC hook observes physical keys.

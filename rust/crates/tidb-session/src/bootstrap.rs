@@ -45,6 +45,13 @@ pub trait UpgradeSession {
     fn get_store(&self) -> &dyn UpgradeStore;
     /// Go `domain.GetDomain(s).DDL().StateSyncer()`.
     fn state_syncer(&self) -> &dyn tidb_ddl_serverstate::Syncer;
+    /// Go `Parse`: the statements of `sql` under the session's sql_mode.
+    fn parse(&mut self, sql: &str) -> Result<Vec<tidb_ast::Stmt>, SqlQueryError>;
+    /// Go `AffectedRows`: the last statement's count.
+    fn affected_rows(&mut self) -> Result<u64, SqlQueryError>;
+    /// Go `GetSessionVars().InRestrictedSQL = restricted`: answers the
+    /// previous value.
+    fn set_in_restricted_sql(&mut self, restricted: bool) -> Result<bool, SqlQueryError>;
 }
 
 /// Go `kv.Storage` as the bootstrap and upgrade reach it: each method is one
@@ -74,6 +81,10 @@ pub trait UpgradeStore {
     fn get_bootstrap_version(&self) -> Result<i64, String>;
     /// Go `Mutator.FinishBootstrap`.
     fn finish_bootstrap(&self, version: i64) -> Result<(), String>;
+    /// Go `Reader.GetStarterBootstrapVersion` in `RunInNewTxn(..., false, ...)`.
+    fn get_starter_bootstrap_version(&self) -> Result<i64, String>;
+    /// Go `Mutator.FinishStarterBootstrap` in `RunInNewTxn(..., true, ...)`.
+    fn finish_starter_bootstrap(&self, version: i64) -> Result<(), String>;
     /// Go `Storage.GetClusterID`.
     fn get_cluster_id(&self) -> u64;
     /// Go `meta.NewReader(store.GetSnapshot(ver)).IsLegacyNextGen()`.
@@ -181,6 +192,21 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
     fn finish_bootstrap(&self, version: i64) -> Result<(), String> {
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
             mutator.finish_bootstrap(version).map_err(MetaTxnError::from)
+        })
+    }
+
+    fn get_starter_bootstrap_version(&self) -> Result<i64, String> {
+        let mut version = 0;
+        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, false, |mutator| {
+            version = mutator.get_starter_bootstrap_version().map_err(MetaTxnError::from)?;
+            Ok(())
+        })?;
+        Ok(version)
+    }
+
+    fn finish_starter_bootstrap(&self, version: i64) -> Result<(), String> {
+        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
+            mutator.finish_starter_bootstrap(version).map_err(MetaTxnError::from)
         })
     }
 

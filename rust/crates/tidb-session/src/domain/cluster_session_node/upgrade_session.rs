@@ -64,6 +64,29 @@ impl UpgradeSession for BootstrapSession<'_> {
     fn state_syncer(&self) -> &dyn tidb_ddl_serverstate::Syncer {
         self.state_syncer
     }
+
+    fn parse(&mut self, sql: &str) -> Result<Vec<tidb_ast::Stmt>, SqlQueryError> {
+        let mut result = None;
+        cluster_stats_session(&*self.context)
+            .with_session(|session| {
+                result = Some(session.session.parse_statements(sql).map_err(crate::store_session::sql_query_error));
+                Ok(())
+            })
+            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+        result.expect("the session parsed the statement")
+    }
+
+    fn affected_rows(&mut self) -> Result<u64, SqlQueryError> {
+        cluster_stats_session(&*self.context)
+            .with_session(|session| Ok(session.node.ok_packet.affected_rows))
+            .map_err(|error| SqlQueryError::unknown(error.to_string()))
+    }
+
+    fn set_in_restricted_sql(&mut self, restricted: bool) -> Result<bool, SqlQueryError> {
+        cluster_stats_session(&*self.context)
+            .with_session(|session| Ok(std::mem::replace(&mut session.session.vars.restricted_sql, restricted)))
+            .map_err(|error| SqlQueryError::unknown(error.to_string()))
+    }
 }
 
 /// Go `runInBootstrapSession`'s `upgradeWithMDLMigration(s, migration)` over
@@ -75,6 +98,21 @@ pub fn run_upgrade(
     migration: crate::upgrade_run::LegacyMdlMigration,
 ) -> Result<(), String> {
     crate::upgrade_run::upgrade_with_mdl_migration(&mut bootstrap_session(domain, store, state_syncer)?, migration)
+}
+
+/// Go `upgradeStarterBootstrapWithFile`'s `createSession(store)` on the
+/// started domain: `f` runs on a new internal session of the domain.
+///
+/// # Errors
+///
+/// `f`'s, or the session could not be opened.
+pub fn with_starter_session(
+    domain: &Arc<Domain>,
+    store: &dyn UpgradeStore,
+    state_syncer: &dyn tidb_ddl_serverstate::Syncer,
+    f: &mut dyn FnMut(&mut dyn UpgradeSession) -> Result<(), String>,
+) -> Result<(), String> {
+    f(&mut bootstrap_session(domain, store, state_syncer)?)
 }
 
 /// Go `bootstrap(s)`'s `checkBootstrapped(s)` over a new internal session of

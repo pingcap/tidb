@@ -429,6 +429,14 @@ impl Config {
                 "external-workload can only be configured when deploy-mode is starter".into(),
             ));
         }
+        if is_defined(&table, &["starter-params", "bootstrap-file"])
+            && !self.starter_params.bootstrap_file.is_empty()
+            && self.deploy_mode != Mode::Starter
+        {
+            return Err(LoadError::Other(
+                "starter-params.bootstrap-file can only be configured for starter deploy mode".into(),
+            ));
+        }
         if self.deploy_mode == Mode::Starter
             && !is_defined(&table, &["standby", "enable-zero-backend"])
         {
