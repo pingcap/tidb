@@ -158,6 +158,9 @@ type jobScheduler struct {
 	// bgJobWorkerPool is only used in the next-gen kernel. NOTE: Need to check it is not nil before use.
 	bgJobWorkerPool *workerPool
 	seqAllocator    atomic.Uint64
+	// clusterStateRefreshPending is set when a cluster state refresh failed after
+	// its watch event was consumed, so the next check must read the state again.
+	clusterStateRefreshPending bool
 
 	// those fields are shared with 'ddl' instance
 	// TODO ddlCtx is too large for here, we should remove dependency on it.
@@ -368,11 +371,12 @@ func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) error {
 			s.serverStateSyncer.Rewatch(s.ddlCtx.ctx)
 		}
 	default:
-		if !needUpdate {
+		if !needUpdate && !s.clusterStateRefreshPending {
 			return nil
 		}
 	}
 
+	s.clusterStateRefreshPending = true
 	oldState := s.serverStateSyncer.IsUpgradingState()
 	stateInfo, err := s.serverStateSyncer.GetGlobalState(s.schCtx)
 	if err != nil {
@@ -391,6 +395,7 @@ func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) error {
 		logutil.DDLLogger().Warn("the owner sets global state to owner operator value failed", zap.Error(err))
 		return errors.Trace(err)
 	}
+	s.clusterStateRefreshPending = false
 	logutil.DDLLogger().Info("the owner sets owner operator value", zap.Stringer("ownerOp", ownerOp))
 	return nil
 }
