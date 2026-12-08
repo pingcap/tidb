@@ -91,7 +91,7 @@ pub(crate) struct TxnCtx {
     /// Go `TxnCtx.IsStaleness`: a staleness provider's transaction (`AS OF`,
     /// `READ ONLY AS OF`, `tidb_read_staleness`, `tidb_txn_read_ts`), not a
     /// `tidb_snapshot` read.
-    is_staleness: bool,
+    pub(crate) is_staleness: bool,
 }
 
 impl TxnCtx {

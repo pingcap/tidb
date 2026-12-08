@@ -1383,6 +1383,53 @@ fn session_states_read_timestamps() {
     }
 }
 
+/// Go `TestSessionStatesReadTimestamps/snapshot schema after table
+/// recreation` (5db461fa618): SET SESSION_STATES restoring `tidb_snapshot`
+/// also loads that snapshot's schema, so a table recreated with another
+/// shape since reads as it was; a state without the variable keeps it, and
+/// `tidb_snapshot` 0 clears it.
+#[test]
+fn session_states_restore_the_snapshot_schema() {
+    let domain = crate::domain::mock_store::MockStoreDomain::create().unwrap();
+    let rows = |session: &mut Session, sql: &str| crate::tests_support::row_text(session.run(sql));
+    let mut writer = domain.new_session().unwrap();
+    writer.run("insert into mysql.tidb values ('tikv_gc_safe_point', '20160102-15:04:05 -0700', '') on duplicate key update variable_value='20160102-15:04:05 -0700'").unwrap();
+    writer.run("create table test.migration_snapshot_schema (id int primary key, old_value int not null)").unwrap();
+    writer.run("insert into test.migration_snapshot_schema values (1, 11), (2, 22)").unwrap();
+    writer.run("begin").unwrap();
+    assert_eq!(rows(&mut writer, "select * from test.migration_snapshot_schema order by id"), [["1", "11"], ["2", "22"]]);
+    let snapshot_ts = rows(&mut writer, "select @@tidb_current_ts").remove(0).remove(0);
+    writer.run("commit").unwrap();
+    assert_ne!(snapshot_ts, "0");
+
+    let mut src = domain.new_session().unwrap();
+    src.run(&format!("set tidb_snapshot='{snapshot_ts}'")).unwrap();
+    let state = rows(&mut src, "show session_states").remove(0).remove(0);
+    writer.run("drop table test.migration_snapshot_schema").unwrap();
+    writer.run("create table test.migration_snapshot_schema (id int primary key, old_value int not null, new_only int not null)").unwrap();
+    writer.run("insert into test.migration_snapshot_schema values (99, 999, 777)").unwrap();
+
+    let old = [["1", "11"], ["2", "22"]];
+    assert_eq!(rows(&mut src, "select * from test.migration_snapshot_schema order by id"), old);
+    let mut control = domain.new_session().unwrap();
+    control.run(&format!("set tidb_snapshot='{snapshot_ts}'")).unwrap();
+    assert_eq!(rows(&mut control, "select * from test.migration_snapshot_schema order by id"), old);
+
+    let mut dst = domain.new_session().unwrap();
+    dst.run(&format!("set session_states '{}'", state.replace('\\', "\\\\").replace('\'', "\\'"))).unwrap();
+    assert_eq!(rows(&mut dst, "select * from test.migration_snapshot_schema order by id"), old);
+    // The restored snapshot schema serves the session's metadata reads too.
+    assert_eq!(rows(&mut dst, "show columns from test.migration_snapshot_schema").len(), 2);
+    assert_eq!(
+        rows(&mut dst, "select count(*) from information_schema.columns where table_schema = 'test' and table_name = 'migration_snapshot_schema'"),
+        [["2"]]
+    );
+    dst.run(r#"set session_states '{"status":2}'"#).unwrap();
+    assert_eq!(rows(&mut dst, "select * from test.migration_snapshot_schema order by id"), old);
+    dst.run(r#"set session_states '{"sys-vars":{"tidb_snapshot":"0"},"status":2}'"#).unwrap();
+    assert_eq!(rows(&mut dst, "select * from test.migration_snapshot_schema order by id"), [["99", "999", "777"]]);
+}
+
 /// Go `executeSetSessionStates` decodes what Go's `SHOW SESSION_STATES`
 /// encoded (captured with gorun after `set @a = 1; set @b = 'x'; prepare s
 /// from 'select ?'; select 1/0`, its system variables trimmed): user
@@ -1689,3 +1736,4 @@ fn show_session_states_signs_a_token_for_the_logged_in_user_like_go() {
     assert_eq!(rows[0][1], Datum::Null);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+

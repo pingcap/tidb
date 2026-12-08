@@ -86,7 +86,15 @@ impl Session {
     /// Go `session.CheckCanMigrateStates`: whether the session's state can
     /// move to another session.
     pub fn check_can_migrate_states(&self) -> Result<(), DriverError> {
-        if self.in_transaction() {
+        // Go `s.txn.Valid()`: a `tidb_snapshot` statement's read context is
+        // no transaction there -- Go reads that snapshot without activating
+        // one -- so only this port's statement-scoped stale context is
+        // excluded.
+        let valid = self
+            .txn_ctx
+            .as_ref()
+            .is_some_and(|txn| !(txn.stale.is_some() && !txn.is_staleness));
+        if valid {
             return Err(DriverError::Mysql(MysqlError::from_terror(
                 &tidb_sessionstates::sessionstates_errors::ERR_CANNOT_MIGRATE_SESSION
                     .gen_with_stack_by_args(&["session has an active transaction".into()]),
@@ -370,6 +378,12 @@ impl Session {
                     );
                 }
             }
+        }
+        // SetSystemVar restores SnapshotTS without loading the corresponding
+        // schema.
+        if states.system_vars.contains_key(tidb_vardef::tidb_vars::TIDB_SNAPSHOT) {
+            let ts = self.vars.snapshot_ts();
+            self.load_snapshot_schema_after_set(ts, false)?;
         }
         if !states.resource_group_name.is_empty() {
             let group = &states.resource_group_name;
