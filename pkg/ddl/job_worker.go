@@ -958,7 +958,10 @@ func (w *worker) commitActiveJobStep(
 	if retryableErr {
 		metrics.RetryableErrorCount.WithLabelValues(runJobErr.Error()).Inc()
 	}
-	if retryableErr || (runJobErr != nil && (job.IsRollingback() || (job.State == model.JobStateRunning && !job.IsRollbackable()))) {
+	// Pending read-only rollback must keep its retry delay beyond the error
+	// limit, including recovered panics whose step outcome has no error.
+	retryReadOnlyRollback := job.IsCancelling() && needsSchemaReadOnlyRollback(job)
+	if retryableErr || retryReadOnlyRollback || (runJobErr != nil && (job.IsRollingback() || (job.State == model.JobStateRunning && !job.IsRollbackable()))) {
 		jobCtx.logger.Info("run DDL job failed, sleeps a while then retries it.",
 			zap.Duration("waitTime", GetWaitTimeWhenErrorOccurred()), zap.Error(runJobErr))
 		// wait a while to retry again. If we don't wait here, DDL will retry this job immediately,
@@ -1022,7 +1025,7 @@ func chooseLeaseTime(t, maxv time.Duration) time.Duration {
 // countForPanic records the error count for DDL job.
 func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job) {
 	// If run DDL job panic, just cancel the DDL jobs.
-	if job.State == model.JobStateRollingback {
+	if job.State == model.JobStateRollingback && !needsSchemaReadOnlyRollback(job) {
 		job.State = model.JobStateCancelled
 	} else {
 		job.State = model.JobStateCancelling
@@ -1036,7 +1039,7 @@ func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job) {
 	}
 	errorCount := vardef.GetDDLErrorCountLimit()
 
-	if job.ErrorCount > errorCount {
+	if job.ErrorCount > errorCount && !needsSchemaReadOnlyRollback(job) {
 		msg := fmt.Sprintf("panic in handling DDL logic and error count beyond the limitation %d, cancelled", errorCount)
 		logger.Warn(msg)
 		job.Error = toTError(errors.New(msg))
