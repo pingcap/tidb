@@ -52,7 +52,7 @@ func mustUnhex(t *testing.T, s string) []byte {
 	return b
 }
 
-func TestCastGeometryValue(t *testing.T) {
+func TestCastValueIfGeometry(t *testing.T) {
 	srid0, srid4326 := uint32(0), uint32(4326)
 	anyGeometry := geometryColumn(field_types.GeomGeometry, nil)
 	geometryType := &anyGeometry.FieldType
@@ -76,10 +76,10 @@ func TestCastGeometryValue(t *testing.T) {
 		{point4326, storedPoint4326, geometryColumn(field_types.GeomPoint, &srid4326)},
 	} {
 		for _, srcType := range []*types.FieldType{nil, blobType} {
-			got, err := CastGeometryValue(types.NewBytesDatum(mustUnhex(t, c.mysqlHex)), srcType, c.col)
+			got, err := CastValueIfGeometry(types.NewBytesDatum(mustUnhex(t, c.mysqlHex)), srcType, c.col)
 			require.NoError(t, err)
 			require.Equal(t, mustUnhex(t, c.storedHex), got.GetBytes())
-			again, err := CastGeometryValue(got, geometryType, c.col)
+			again, err := CastValueIfGeometry(got, geometryType, c.col)
 			require.NoError(t, err)
 			require.Equal(t, got.GetBytes(), again.GetBytes())
 			casted, err := CastColumnValue(mock.NewContext(), got, c.col, false, false)
@@ -88,15 +88,15 @@ func TestCastGeometryValue(t *testing.T) {
 		}
 	}
 
-	got, err := CastGeometryValue(types.NewStringDatum(string(mustUnhex(t, point0))), nil, anyGeometry)
+	got, err := CastValueIfGeometry(types.NewStringDatum(string(mustUnhex(t, point0))), nil, anyGeometry)
 	require.NoError(t, err)
 	require.Equal(t, mustUnhex(t, storedPoint0), got.GetBytes())
 
-	got, err = CastGeometryValue(types.Datum{}, nil, anyGeometry)
+	got, err = CastValueIfGeometry(types.Datum{}, nil, anyGeometry)
 	require.NoError(t, err)
 	require.True(t, got.IsNull())
 	blobCol := &model.ColumnInfo{FieldType: *types.NewFieldType(mysql.TypeBlob)}
-	got, err = CastGeometryValue(types.NewBytesDatum([]byte{1, 2}), nil, blobCol)
+	got, err = CastValueIfGeometry(types.NewBytesDatum([]byte{1, 2}), nil, blobCol)
 	require.NoError(t, err)
 	require.Equal(t, []byte{1, 2}, got.GetBytes())
 
@@ -126,7 +126,7 @@ func TestCastGeometryValue(t *testing.T) {
 				val     []byte
 				srcType *types.FieldType
 			}{{b, nil}, {stored, geometryType}} {
-				got, err := CastGeometryValue(types.NewBytesDatum(in.val), in.srcType, col)
+				got, err := CastValueIfGeometry(types.NewBytesDatum(in.val), in.srcType, col)
 				if fits {
 					require.NoError(t, err, msg)
 					require.Equal(t, stored, got.GetBytes(), msg)
@@ -149,13 +149,13 @@ func TestCastGeometryValue(t *testing.T) {
 		{"E6100000010100000000000000000000400000000000005940", srid0, 4326},
 	} {
 		col := geometryColumn(field_types.GeomGeometry, &c.srid)
-		_, err := CastGeometryValue(types.NewBytesDatum(mustUnhex(t, c.mysqlHex)), nil, col)
+		_, err := CastValueIfGeometry(types.NewBytesDatum(mustUnhex(t, c.mysqlHex)), nil, col)
 		require.True(t, types.ErrWrongSRIDForColumn.Equal(err), "%v", err)
 		require.EqualError(t, err, fmt.Sprintf("[types:3643]The SRID of the geometry does not match the SRID of the column 'g'. "+
 			"The SRID of the geometry is %d, but the SRID of the column is %d. "+
 			"Consider changing the SRID of the geometry or the SRID property of the column.", c.valueSRID, c.srid))
 		stored := geocodec.BareToStored(mustUnhex(t, c.mysqlHex))
-		_, err = CastGeometryValue(types.NewBytesDatum(stored), geometryType, col)
+		_, err = CastValueIfGeometry(types.NewBytesDatum(stored), geometryType, col)
 		require.True(t, types.ErrWrongSRIDForColumn.Equal(err), "%v", err)
 	}
 
@@ -165,7 +165,7 @@ func TestCastGeometryValue(t *testing.T) {
 		"E6100000010100000000000000008066400000000000805640", // longitude 180, latitude 90
 		"39300000010100000000000000000069C00000000000005940", // SRID 12345, (-200, 100)
 	} {
-		_, err := CastGeometryValue(types.NewBytesDatum(mustUnhex(t, ok)), nil, anyGeometry)
+		_, err := CastValueIfGeometry(types.NewBytesDatum(mustUnhex(t, ok)), nil, anyGeometry)
 		require.NoError(t, err, ok)
 	}
 
@@ -187,47 +187,47 @@ func TestCastGeometryValue(t *testing.T) {
 		"0000000001020000000100000000000000000000000000000000000000",
 		"00000000010300000001000000030000000000000000000000000000000000000000000000000000F03F00000000000000000000000000000000",
 	} {
-		_, err := CastGeometryValue(types.NewBytesDatum(mustUnhex(t, bad)), nil, anyGeometry)
+		_, err := CastValueIfGeometry(types.NewBytesDatum(mustUnhex(t, bad)), nil, anyGeometry)
 		require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%s: %v", bad, err)
 	}
 	for _, bad := range []types.Datum{types.NewIntDatum(1), types.NewStringDatum("POINT(1 2)")} {
-		_, err := CastGeometryValue(bad, nil, anyGeometry)
+		_, err := CastValueIfGeometry(bad, nil, anyGeometry)
 		require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v: %v", bad, err)
 	}
 	// A bare value typed GEOMETRY is not a stored value.
-	_, err = CastGeometryValue(types.NewBytesDatum(mustUnhex(t, point0)), geometryType, anyGeometry)
+	_, err = CastValueIfGeometry(types.NewBytesDatum(mustUnhex(t, point0)), geometryType, anyGeometry)
 	require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
 
 	for _, bare := range []string{
 		"E61000000101000080000000000000F03F00000000000000400000000000000840", // POINT Z(1 2 3) at 4326
 		"00000000010200000000000000",                                         // LINESTRING EMPTY
 	} {
-		got, err := CastGeometryValue(types.NewBytesDatum(mustUnhex(t, bare)), nil, anyGeometry)
+		got, err := CastValueIfGeometry(types.NewBytesDatum(mustUnhex(t, bare)), nil, anyGeometry)
 		require.NoError(t, err, bare)
 		require.Equal(t, geocodec.BareToStored(mustUnhex(t, bare)), got.GetBytes())
 	}
 	for _, srcType := range []*types.FieldType{nil, blobType} {
-		_, err = CastGeometryValue(types.NewBytesDatum(mustUnhex(t, storedPoint0)), srcType, anyGeometry)
+		_, err = CastValueIfGeometry(types.NewBytesDatum(mustUnhex(t, storedPoint0)), srcType, anyGeometry)
 		require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
 	}
 
-	got, err = CastGeometryValue(types.NewBytesDatum(mustUnhex(t, storedPoint0)), geometryType, blobCol)
+	got, err = CastValueIfGeometry(types.NewBytesDatum(mustUnhex(t, storedPoint0)), geometryType, blobCol)
 	require.NoError(t, err)
 	require.Equal(t, mustUnhex(t, point0), got.GetBytes())
 
 	// GetType is called once, and never for a parameter.
 	expr := &typeCounter{Constant: &expression.Constant{Value: types.NewBytesDatum(mustUnhex(t, point0)), RetType: blobType}}
 	evalCtx := mock.NewContext().GetExprCtx().GetEvalCtx()
-	got, err = CastGeometryExprValue(evalCtx, expr.Value, expr, blobCol)
+	got, err = CastExprValueIfGeometry(evalCtx, expr.Value, expr, blobCol)
 	require.NoError(t, err)
 	require.Equal(t, mustUnhex(t, point0), got.GetBytes())
 	require.Equal(t, 1, expr.calls)
-	got, err = CastGeometryExprValue(evalCtx, expr.Value, expr, anyGeometry)
+	got, err = CastExprValueIfGeometry(evalCtx, expr.Value, expr, anyGeometry)
 	require.NoError(t, err)
 	require.Equal(t, mustUnhex(t, storedPoint0), got.GetBytes())
 	require.Equal(t, 2, expr.calls)
 	param := &expression.Constant{Value: types.NewBytesDatum(mustUnhex(t, point0)), RetType: blobType, ParamMarker: &expression.ParamMarker{}}
-	got, err = CastGeometryExprValue(evalCtx, param.Value, param, blobCol)
+	got, err = CastExprValueIfGeometry(evalCtx, param.Value, param, blobCol)
 	require.NoError(t, err)
 	require.Equal(t, mustUnhex(t, point0), got.GetBytes())
 }

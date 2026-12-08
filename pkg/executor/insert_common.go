@@ -452,7 +452,7 @@ func (e *InsertValues) evalRow(ctx context.Context, list []expression.Expression
 		if err != nil {
 			return nil, err
 		}
-		if val, err = table.CastGeometryExprValue(evalCtx, val, expr, e.insertColumns[i].ToInfo()); err != nil {
+		if val, err = table.CastExprValueIfGeometry(evalCtx, val, expr, e.insertColumns[i].ToInfo()); err != nil {
 			return nil, err
 		}
 		val1, err := table.CastValue(sctx, val, e.insertColumns[i].ToInfo(), false, false)
@@ -497,7 +497,7 @@ func (e *InsertValues) fastEvalRow(ctx context.Context, list []expression.Expres
 		if err = e.handleErr(e.insertColumns[i], &val, rowIdx, err); err != nil {
 			return nil, err
 		}
-		if val, err = table.CastGeometryExprValue(evalCtx, val, con, e.insertColumns[i].ToInfo()); err != nil {
+		if val, err = table.CastExprValueIfGeometry(evalCtx, val, con, e.insertColumns[i].ToInfo()); err != nil {
 			return nil, err
 		}
 		val1, err := table.CastValue(sctx, val, e.insertColumns[i].ToInfo(), false, false)
@@ -669,7 +669,7 @@ func (e *InsertValues) getRow(ctx context.Context, vals []types.Datum) ([]types.
 		if i < len(e.valueTypes) {
 			srcType = e.valueTypes[i]
 		}
-		val, err := table.CastGeometryValue(vals[i], srcType, col)
+		val, err := table.CastValueIfGeometry(vals[i], srcType, col)
 		if err != nil {
 			return nil, err
 		}

@@ -366,7 +366,7 @@ func CastColumnValue(ctx expression.BuildContext, val types.Datum, col *model.Co
 
 // castColumnValue casts a value based on column type.
 func castColumnValue(tc types.Context, ec errctx.Context, sqlMode mysql.SQLMode, val types.Datum, ft *types.FieldType, colName string, connID uint64, returnErr, forceIgnoreTruncate bool) (casted types.Datum, err error) {
-	// CastGeometryValue must have run first.
+	// CastValueIfGeometry must have run first.
 	intest.AssertFunc(func() bool {
 		if ft.GetType() != mysql.TypeGeometry || val.IsNull() {
 			return true
@@ -633,7 +633,7 @@ func EvalColDefaultExpr(ctx expression.BuildContext, col *model.ColumnInfo, defa
 	if err != nil {
 		return types.Datum{}, err
 	}
-	if d, err = CastGeometryValue(d, nil, col); err != nil {
+	if d, err = CastValueIfGeometry(d, nil, col); err != nil {
 		return types.Datum{}, err
 	}
 	// Check the evaluated data type by cast.
@@ -655,7 +655,7 @@ func getColDefaultExprValue(ctx expression.BuildContext, col *model.ColumnInfo, 
 	if err != nil {
 		return types.Datum{}, err
 	}
-	if d, err = CastGeometryValue(d, nil, col); err != nil {
+	if d, err = CastValueIfGeometry(d, nil, col); err != nil {
 		return types.Datum{}, err
 	}
 	// Check the evaluated data type by cast.
