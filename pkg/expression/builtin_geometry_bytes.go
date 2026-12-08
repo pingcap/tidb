@@ -28,13 +28,17 @@ import (
 const InternalFuncGeometryToBare = "geometry_to_bare"
 
 func isGeometryExpr(ctx BuildContext, e Expression) bool {
-	return e.GetType(ctx.GetEvalCtx()).GetType() == mysql.TypeGeometry
+	tp := e.GetType(ctx.GetEvalCtx())
+	return tp != nil && tp.GetType() == mysql.TypeGeometry
 }
 
-// WrapGeometryArgs wraps each GEOMETRY argument in geometry_to_bare, unless funcName is
-// in geometryFuncs, and reports whether it wrapped any.
+// WrapGeometryArgs wraps the GEOMETRY arguments in geometry_to_bare and reports whether any were.
 func WrapGeometryArgs(ctx BuildContext, funcName string, args []Expression) bool {
 	if _, ok := geometryFuncs[funcName]; ok {
+		return false
+	}
+	// IS NULL reads no byte.
+	if funcName == ast.IsNull {
 		return false
 	}
 	wrapped := false
@@ -47,8 +51,8 @@ func WrapGeometryArgs(ctx BuildContext, funcName string, args []Expression) bool
 	return wrapped
 }
 
-// GeometryAsBytes wraps expr in geometry_to_bare if it is typed GEOMETRY.
-func GeometryAsBytes(ctx BuildContext, expr Expression) Expression {
+// ToBareIfGeometry wraps expr in geometry_to_bare if it is typed GEOMETRY.
+func ToBareIfGeometry(ctx BuildContext, expr Expression) Expression {
 	if isGeometryExpr(ctx, expr) {
 		return BuildGeometryToBareFunction(ctx, expr)
 	}

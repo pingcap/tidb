@@ -16,6 +16,9 @@ package ddl
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,7 +27,9 @@ import (
 	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl/label"
+	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -226,6 +231,97 @@ func TestRemovePartitionIndexes(t *testing.T) {
 	}
 }
 
+func TestDropSchemaEventBatchEnd(t *testing.T) {
+	// Tables are named by their number of partitions.
+	newTable := func(partitionCnt int) *notifier.MiniTableInfoForSchemaEvent {
+		tbl := &notifier.MiniTableInfoForSchemaEvent{ID: 1, Name: ast.NewCIStr("t")}
+		for range partitionCnt {
+			tbl.Partitions = append(tbl.Partitions, &notifier.MiniPartitionInfoForSchemaEvent{ID: 1, Name: ast.NewCIStr("p")})
+		}
+		return tbl
+	}
+	sizeOf := func(partitionCnt int) int {
+		data, err := json.Marshal(newTable(partitionCnt))
+		require.NoError(t, err)
+		return len(data)
+	}
+	batchSizes := func(maxTables, maxSize int, partitionCounts ...int) []int {
+		tables := make([]*notifier.MiniTableInfoForSchemaEvent, 0, len(partitionCounts))
+		for _, cnt := range partitionCounts {
+			tables = append(tables, newTable(cnt))
+		}
+		var sizes []int
+		for start := 0; start < len(tables); {
+			end, err := dropSchemaEventBatchEnd(tables, start, maxTables, maxSize)
+			require.NoError(t, err)
+			require.Greater(t, end, start)
+			sizes = append(sizes, end-start)
+			start = end
+		}
+		return sizes
+	}
+
+	require.Nil(t, batchSizes(100, 1000))
+	// Only the number of tables limits the batches of small tables.
+	require.Equal(t, []int{3, 3, 1}, batchSizes(3, 100*sizeOf(0), 0, 0, 0, 0, 0, 0, 0))
+	// The partitions add to the size of a table.
+	maxSize := sizeOf(4) + sizeOf(5)
+	require.Equal(t, []int{2, 1, 2}, batchSizes(100, maxSize, 4, 5, 9, 3, 5))
+	require.Equal(t, []int{1, 1}, batchSizes(100, maxSize, 5, 5))
+	// A table exceeding the limit on its own still gets a batch.
+	require.Equal(t, []int{1, 1, 1, 2}, batchSizes(100, maxSize, 0, 20, 30, 0, 0))
+}
+
+// TestDropSchemaEventSize checks that the drop schema events with several tables stay small,
+// also with many partitions and the longest names, whatever characters the names use.
+// Only an event with a single table can be larger.
+func TestDropSchemaEventSize(t *testing.T) {
+	// Tables per schema event, larger than the number of tables below.
+	const tablesPerEvent = 500
+	dbInfo := &model.DBInfo{ID: 1, Name: ast.NewCIStr(strings.Repeat("d", mysql.MaxDatabaseNameLength))}
+	// Characters of 1 and 4 bytes, and one that is escaped when encoded.
+	for _, char := range []string{"P", "\U0001F600", "<"} {
+		var tables []*notifier.MiniTableInfoForSchemaEvent
+		for i, partitionCnt := range []int{mysql.PartitionCountLimit, mysql.PartitionCountLimit, 100, 100, 100, mysql.PartitionCountLimit / 4, 0, 0} {
+			tblInfo := &model.TableInfo{
+				ID:        int64(1) << 40,
+				Name:      ast.NewCIStr(strings.Repeat(char, mysql.MaxTableNameLength)),
+				Partition: &model.PartitionInfo{},
+			}
+			for j := range partitionCnt {
+				prefix := fmt.Sprintf("P%d_%d_", i, j)
+				// Partition names have the same length limit as table names.
+				name := prefix + strings.Repeat(char, mysql.MaxTableNameLength-len(prefix))
+				tblInfo.Partition.Definitions = append(tblInfo.Partition.Definitions, model.PartitionDefinition{
+					ID:   int64(1)<<40 + int64(j),
+					Name: ast.NewCIStr(name),
+				})
+			}
+			tables = append(tables, notifier.NewMiniTableInfoForSchemaEvent(tblInfo))
+		}
+
+		var batches []int
+		for start := 0; start < len(tables); {
+			end, err := dropSchemaEventBatchEnd(tables, start, tablesPerEvent, maxDropSchemaEventSize)
+			require.NoError(t, err)
+			require.Greater(t, end, start)
+			if end-start > 1 {
+				data, err := json.Marshal(notifier.NewDropSchemaEvent(dbInfo, tables[start:end]))
+				require.NoError(t, err)
+				// The event has a little more than the tables, like the schema name.
+				require.Less(t, len(data), maxDropSchemaEventSize+4096, "char %q", char)
+			}
+			batches = append(batches, end-start)
+			start = end
+		}
+		// The two tables with the maximum number of partitions do not fit in one event,
+		// while the smaller tables share events.
+		require.Greater(t, len(batches), 1, "char %q", char)
+		require.Less(t, len(batches), len(tables), "char %q", char)
+	}
+	require.Less(t, maxDropSchemaEventSize, config.DefTxnEntrySizeLimit/2)
+}
+
 type keyspacedPDStoreForTest struct {
 	kv.Storage
 	kv.StorageWithPD
@@ -329,6 +425,27 @@ func (c *mockSafePointContext) ExecRestrictedSQL(_ context.Context, _ []sqlexec.
 	chk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeVarchar)}, 1)
 	chk.AppendString(0, c.safePoint)
 	return []chunk.Row{chk.GetRow(0)}, nil, nil
+}
+
+type mockRecoverSchemaContext struct {
+	*mock.Context
+	snapshotTS       uint64
+	tableID          int64
+	policyQueryCount int
+}
+
+func (c *mockRecoverSchemaContext) GetRestrictedSQLExecutor() sqlexec.RestrictedSQLExecutor {
+	return c
+}
+
+func (c *mockRecoverSchemaContext) ExecRestrictedSQL(_ context.Context, opts []sqlexec.OptionFuncAlias, sql string, args ...any) ([]chunk.Row, []*resolve.ResultField, error) {
+	if sql != queryMaskingPolicyByTableIDFromSysTable || len(args) != 1 || args[0] != c.tableID ||
+		sqlexec.GetExecOption(opts).SnapshotTS != c.snapshotTS {
+		return nil, nil, errors.New("unexpected masking policy snapshot query in recovery test")
+	}
+	c.policyQueryCount++
+	// This fixture recovers a table without masking policies in its snapshot.
+	return nil, nil, nil
 }
 
 type recordingGCBarrierPDClient struct {
@@ -458,9 +575,13 @@ func TestRecoverSchemaRenewsGCBarrierWhilePreparationBlocked(t *testing.T) {
 
 		delMgr := &recordingDelRangeManagerForTest{}
 		w := &worker{
-			ddlCtx:          &ddlCtx{store: wrappedStore},
-			sessPool:        sess.NewSessionPool(rs),
-			sess:            sess.NewSession(mock.NewContext()),
+			ddlCtx:   &ddlCtx{store: wrappedStore},
+			sessPool: sess.NewSessionPool(rs),
+			sess: sess.NewSession(&mockRecoverSchemaContext{
+				Context:    mock.NewContext(),
+				snapshotTS: snapTS,
+				tableID:    tblInfo.ID,
+			}),
 			delRangeManager: delMgr,
 		}
 		return w, wrappedStore, recPD, delMgr, snapTS
@@ -543,6 +664,7 @@ func TestRecoverSchemaRenewsGCBarrierWhilePreparationBlocked(t *testing.T) {
 		close(wrappedStore.releaseListCh)
 		res := <-doneCh
 		require.NoError(t, res.err)
+		require.Equal(t, 1, w.sess.Session().(*mockRecoverSchemaContext).policyQueryCount)
 		require.Equal(t, model.JobStateDone, job.State)
 		require.Equal(t, model.StatePublic, job.SchemaState)
 		require.Equal(t, []int64{777}, delMgr.jobIDs)

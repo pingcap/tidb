@@ -725,8 +725,7 @@ func TestLoadDataGeometry(t *testing.T) {
 		return out
 	}
 
-	// The file MySQL 9.7.2 writes for SELECT id, g, p ... INTO OUTFILE: POINT(1 2) at SRID 0
-	// and at 4326, and NULL.
+	// MySQL 9.7.2's INTO OUTFILE file: POINT(1 2) at SRID 0 and at 4326, and NULL.
 	file := "1\t\\0\\0\\0\\0\x01\x01\\0\\0\\0\\0\\0\\0\\0\\0\\0\xf0?\\0\\0\\0\\0\\0\\0\\0@\t" +
 		"\xe6\x10\\0\\0\x01\x01\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0@\\0\\0\\0\\0\\0\\0\xf0?\n" +
 		"2\t\\N\t\\N\n"
@@ -781,8 +780,7 @@ func TestLoadDataGeometry(t *testing.T) {
 	}
 	tk.MustQuery("SELECT COUNT(*) FROM t").Check(testkit.Rows("5"))
 
-	// NULL for a NOT NULL geometry column, given or for a missing field, is error 1263
-	// whatever IGNORE, as in MySQL 9.7.2.
+	// NULL, given or missing, for a NOT NULL geometry column: 1263 even under IGNORE (MySQL 9.7.2).
 	tk.MustExec("CREATE TABLE nn (id INT PRIMARY KEY, g GEOMETRY NOT NULL)")
 	for _, data := range []string{"1\t\\N\n", "1\n"} {
 		for _, sql := range []string{
