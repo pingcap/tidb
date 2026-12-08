@@ -476,6 +476,8 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 	core_metrics.GetPlanCacheMissCounter(isNonPrepared).Inc()
 	nodeW := resolve.NewNodeWWithCtx(stmtAst.Stmt, stmt.ResolveCtx)
 	stmtNode := stmtAst.Stmt
+	// TODO: Preserve the prepared database through TRACE's delayed child execution.
+	// Follow up in https://github.com/pingcap/tidb/issues/74366 (master first, then release-8.5).
 	if explainStmt, ok := stmtNode.(*ast.ExplainStmt); ok {
 		stmtNode = explainStmt.Stmt
 	}
