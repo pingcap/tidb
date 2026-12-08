@@ -3729,6 +3729,11 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 			UniqueID: er.sctx.AllocPlanColumnID(),
 			RetType:  col.FieldType.Clone(),
 		}
+		if col.FieldType.EvalType() == types.ETString {
+			// DEFAULT() yields a constant at runtime. Preserve its coercibility
+			// so validation derives the same collation without evaluating it.
+			val.SetCoercibility(expression.CoercibilityCoercible)
+		}
 	case isCurrentTimestamp && (col.GetType() == mysql.TypeDatetime || col.GetType() == mysql.TypeTimestamp):
 		t, err := expression.GetTimeValue(er.sctx, ast.CurrentTimestamp, col.GetType(), col.GetDecimal(), nil)
 		if err != nil {
@@ -3752,6 +3757,11 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 	}
 	if er.err != nil {
 		return
+	}
+	if c, ok := val.(*expression.Constant); ok && c.RetType.EvalType() == types.ETString {
+		// Match literal strings when inferring collations from the already
+		// evaluated default, without evaluating validation placeholders.
+		initConstantRepertoire(er.sctx.GetEvalCtx(), c)
 	}
 	er.ctxStackAppend(val, types.EmptyName)
 }

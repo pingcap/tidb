@@ -324,6 +324,21 @@ func TestInferCollation(t *testing.T) {
 			require.Equal(t, test.ec, ec, i)
 		}
 	}
+
+	t.Run("both_ascii_repertoires", func(t *testing.T) {
+		for _, coercibility := range []Coercibility{CoercibilityExplicit, CoercibilityImplicit, CoercibilityCoercible} {
+			ascii := newExpression(coercibility, ASCII, charset.CharsetASCII, charset.CollationASCII)
+			latin1 := newExpression(coercibility, ASCII, charset.CharsetLatin1, charset.CollationLatin1)
+			for _, exprs := range [][]Expression{{ascii, latin1}, {latin1, ascii}} {
+				ec := inferCollation(ctx, exprs...)
+				if coercibility == CoercibilityExplicit {
+					require.Nil(t, ec)
+				} else {
+					require.Equal(t, &ExprCollation{coercibility, ASCII, charset.CharsetLatin1, charset.CollationLatin1}, ec)
+				}
+			}
+		}
+	})
 }
 
 func newConstString(s string, coercibility Coercibility, chs, coll string) *Constant {

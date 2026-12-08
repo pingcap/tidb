@@ -372,7 +372,84 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 		})
 	}
 
+	for _, tc := range []struct {
+		name, defaultValue, expr, check, expected string
+	}{
+		{"literal_first", "'a'", "concat(default(c), _latin1'b')", "%s", "ab"},
+		{"literal_last", "'a'", "concat(_latin1'b', default(c))", "%s", "ba"},
+		{"expression_first", "(uuid())", "concat(default(c), _latin1'b')", "right(%s, 1)", "b"},
+		{"expression_last", "(uuid())", "concat(_latin1'b', default(c))", "left(%s, 1)", "b"},
+	} {
+		t.Run("ascii_repertoire/"+tc.name, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t(c varchar(36) character set ascii default " + tc.defaultValue + ")")
+			tk.MustExec("insert into t values ('secret')")
+			tk.MustQuery("select " + fmt.Sprintf(tc.check, tc.expr) + " from t").Check(testkit.Rows(tc.expected))
+			tk.MustExec("create masking policy p on t(c) as " + tc.expr)
+			tk.MustQuery("select " + fmt.Sprintf(tc.check, "c") + " from t").Check(testkit.Rows(tc.expected))
+			tk.MustExec("create or replace masking policy p on t(c) as " + tc.expr)
+			tk.MustExec("alter table t modify masking policy p set expression = " + tc.expr)
+			tk.MustExec("alter table t modify column c varchar(36) character set ascii default " + tc.defaultValue + " comment 'changed'")
+			tk.MustQuery("select " + fmt.Sprintf(tc.check, "c") + " from t").Check(testkit.Rows(tc.expected))
+		})
+	}
+
+	t.Run("ascii_repertoire_sequence_validation", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create sequence s start with 11 maxvalue 20 nocycle nocache")
+		tk.MustExec("create table t(c int default next value for test.s)")
+		tk.MustExec("insert into t values (5)")
+		tk.MustExec("create masking policy p on t(c) as concat(cast(default(c) as char character set ascii), _latin1'b')")
+		tk.MustExec("create or replace masking policy p on t(c) as concat(cast(default(c) as char character set ascii), _latin1'b')")
+		tk.MustExec("alter table t modify masking policy p set expression = concat(_latin1'b', cast(default(c) as char character set ascii))")
+		tk.MustExec("alter table t modify column c int default next value for test.s comment 'changed'")
+		tk.MustQuery("select nextval(test.s)").Check(testkit.Rows("11"))
+		tk.MustQuery("select c from t").Check(testkit.Rows("b12"))
+		tk.MustQuery("select setval(test.s, 20)").Check(testkit.Rows("20"))
+		tk.MustExec("alter table t modify masking policy p set expression = concat(cast(default(c) as char character set ascii), _latin1'b')")
+		tk.MustExec("alter table t modify column c int default next value for test.s comment 'exhausted'")
+		require.EqualError(t, tk.QueryToErr("select nextval(test.s)"), "[table:4135]Sequence 'test.s' has run out")
+	})
+
+	t.Run("latin1_expression_default", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t(c varchar(36) character set ascii default (uuid()))")
+		tk.MustExec("insert into t values ('secret')")
+		tk.MustExec("create masking policy p on t(c) as concat(default(c), _latin1'é')")
+		tk.MustQuery("select right(c, 1) from t").Check(testkit.Rows("é"))
+		tk.MustExec("create or replace masking policy p on t(c) as concat(default(c), _latin1'é')")
+		tk.MustExec("alter table t modify masking policy p set expression = concat(default(c), _latin1'é')")
+		tk.MustExec("alter table t modify column c varchar(36) character set ascii default (uuid()) comment 'changed'")
+		tk.MustQuery("select right(c, 1) from t").Check(testkit.Rows("é"))
+	})
+
 	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mixed_charset_expression_default/existing=%t", existing), func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t(c varchar(36) character set ascii collate ascii_bin default (uuid()))")
+			tk.MustExec("insert into t values ('secret')")
+			if existing {
+				// Simulate a valid policy persisted before DEFAULT() validation
+				// used a column placeholder with implicit coercibility.
+				tk.MustExec("create masking policy p on t(c) as c")
+				tk.MustExec("update mysql.tidb_masking_policy set expression = 'CONCAT(DEFAULT(`c`), _UTF8MB4''中'')' where policy_name = 'p'")
+			} else {
+				tk.MustExec("create masking policy p on t(c) as concat(default(c), _utf8mb4'中')")
+				tk.MustExec("create or replace masking policy p on t(c) as concat(default(c), _utf8mb4'中')")
+				tk.MustExec("alter table t modify masking policy p set expression = concat(default(c), _utf8mb4'中')")
+			}
+			tk.MustExec("alter table t modify column c varchar(36) character set ascii collate ascii_bin default (uuid()) comment 'changed'")
+			tk.MustQuery("select right(c, 1) from t").Check(testkit.Rows("中"))
+		})
+
 		t.Run(fmt.Sprintf("json_schema_expression_default/existing=%t", existing), func(t *testing.T) {
 			store := testkit.CreateMockStore(t)
 			tk := testkit.NewTestKit(t, store)

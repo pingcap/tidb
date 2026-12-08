@@ -620,6 +620,28 @@ func TestBuildExpression(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, types.NewDatum(int64(123)), defaultConst.Value)
 
+	t.Run("default_validation_collation", func(t *testing.T) {
+		asciiTbl := tbl.Clone()
+		asciiTbl.Columns[0].FieldType = *types.NewFieldTypeWithCollation(mysql.TypeVarchar, "ascii_bin", 36)
+		for _, tc := range []struct {
+			sql, charset string
+		}{
+			{"concat(default(id), _utf8mb4'中')", charset.CharsetUTF8MB4},
+			{"concat(_utf8mb4'中', default(id))", charset.CharsetUTF8MB4},
+			{"concat(default(id), _latin1'é')", charset.CharsetLatin1},
+			{"concat(_latin1'é', default(id))", charset.CharsetLatin1},
+			{"concat(default(id), _latin1'b')", charset.CharsetLatin1},
+			{"concat(_latin1'b', default(id))", charset.CharsetLatin1},
+		} {
+			runtimeExpr, err := buildExpr(t, newCollationCtx, tc.sql, expression.WithTableInfo("", asciiTbl))
+			require.NoError(t, err)
+			validationExpr, err := buildExpr(t, newCollationCtx, tc.sql, expression.WithTableInfo("", asciiTbl), expression.WithDefaultExprValidation())
+			require.NoError(t, err)
+			require.Equal(t, tc.charset, validationExpr.GetType(evalCtx).GetCharset())
+			require.Equal(t, runtimeExpr.GetType(evalCtx).GetCollate(), validationExpr.GetType(evalCtx).GetCollate())
+		}
+	})
+
 	// WithCastExprTo
 	expr, err = buildExpr(t, ctx, "1+2+3")
 	require.NoError(t, err)
