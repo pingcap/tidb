@@ -1009,7 +1009,7 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 
 	runRace := func(
 		t *testing.T,
-		addIndexSQL string,
+		addIndexSQL, writeOnlySQL, deleteOnlySQL string,
 		expectErrCode int,
 		onWriteReorg func(job *model.Job, tkX *testkit.TestKit) error,
 	) *testkit.TestKit {
@@ -1072,11 +1072,11 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 					recordErr(err)
 					return
 				}
-				if err := execSQL(tkX, "delete from t where a = 1"); err != nil {
+				if err := execSQL(tkX, writeOnlySQL); err != nil {
 					recordErr(err)
 					return
 				}
-				if err := execSQL(tkY, "insert into t values (1, 1)"); err != nil {
+				if err := execSQL(tkY, deleteOnlySQL); err != nil {
 					recordErr(err)
 					return
 				}
@@ -1101,19 +1101,36 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 		return tk
 	}
 
-	t.Run("non-unique", func(t *testing.T) {
-		tk := runRace(t, "alter table t add index idx(b)", 0, nil)
+	const (
+		writeOnlyDelete = "delete from t where a = 1"
+		deleteOnlyIns   = "insert into t values (1, 1)"
+		writeOnlyUpdate = "update t set b = 9 where a = 1"
+		deleteOnlyUpd   = "update t set b = 1 where a = 1"
+	)
+
+	t.Run("non-unique-delete-insert", func(t *testing.T) {
+		tk := runRace(t, "alter table t add index idx(b)", writeOnlyDelete, deleteOnlyIns, 0, nil)
 		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
 		tk.MustExec("admin check table t")
 	})
-	t.Run("unique", func(t *testing.T) {
-		tk := runRace(t, "alter table t add unique index idx(b)", 0, nil)
+	t.Run("unique-delete-insert", func(t *testing.T) {
+		tk := runRace(t, "alter table t add unique index idx(b)", writeOnlyDelete, deleteOnlyIns, 0, nil)
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
+	})
+	t.Run("non-unique-update-update", func(t *testing.T) {
+		tk := runRace(t, "alter table t add index idx(b)", writeOnlyUpdate, deleteOnlyUpd, 0, nil)
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
+	})
+	t.Run("unique-update-update", func(t *testing.T) {
+		tk := runRace(t, "alter table t add unique index idx(b)", writeOnlyUpdate, deleteOnlyUpd, 0, nil)
 		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
 		tk.MustExec("admin check table t")
 	})
 	t.Run("unique-concurrent-dup-insert", func(t *testing.T) {
 		var insertedDup atomic.Bool
-		tk := runRace(t, "alter table t add unique index idx(b)", errno.ErrDupEntry, func(job *model.Job, tkX *testkit.TestKit) error {
+		tk := runRace(t, "alter table t add unique index idx(b)", writeOnlyDelete, deleteOnlyIns, errno.ErrDupEntry, func(job *model.Job, tkX *testkit.TestKit) error {
 			if insertedDup.Load() {
 				return nil
 			}
