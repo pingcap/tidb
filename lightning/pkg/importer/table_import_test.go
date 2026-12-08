@@ -577,12 +577,12 @@ func (s *tableRestoreSuite) TestImportTablesCanceledWhileSubmitting() {
 		Tables: []*mydump.MDTableMeta{s.tableMeta, s.tableMeta2, &tableMeta3},
 	}}
 
-	cpDB, err := checkpoints.NewFileCheckpointsDB(context.Background(), filepath.Join(t.TempDir(), "cp.pb"))
+	cpBaseStore, err := objstore.NewLocalStorage(t.TempDir())
 	require.NoError(t, err)
-	defer func() {
-		require.NoError(t, cpDB.Close())
-	}()
-	require.NoError(t, cpDB.Initialize(context.Background(), cfg, map[string]*importdef.DBInfo{"db": dbInfo}))
+	cpStore := &contextAwareStorage{Storage: cpBaseStore, taskCtx: ctx}
+	cpDB, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(ctx, "file://cp", cpStore, "cp.pb")
+	require.NoError(t, err)
+	require.NoError(t, cpDB.Initialize(ctx, cfg, map[string]*importdef.DBInfo{"db": dbInfo}))
 
 	chunks := make([]*checkpoints.ChunkCheckpoint, 0, 36)
 	for i := range 36 {
@@ -600,11 +600,10 @@ func (s *tableRestoreSuite) TestImportTablesCanceledWhileSubmitting() {
 			common.IndexEngineID: {Status: checkpoints.CheckpointStatusLoaded},
 			0:                    {Status: checkpoints.CheckpointStatusLoaded, Chunks: chunks},
 		}
-		require.NoError(t, cpDB.InsertEngineCheckpoints(context.Background(), fullName, engCps))
+		require.NoError(t, cpDB.InsertEngineCheckpoints(ctx, fullName, engCps))
 	}
 
 	progress.BroadcastInitProgress(dbMetas)
-	ctxAwareCPDB := &contextAwareCheckpointsDB{DB: cpDB}
 	rc := &Controller{
 		taskCtx:        ctx,
 		cfg:            cfg,
@@ -619,7 +618,7 @@ func (s *tableRestoreSuite) TestImportTablesCanceledWhileSubmitting() {
 		engineMgr:      backend.MakeEngineManager(backendObj),
 		backend:        backendObj,
 		errorSummaries: makeErrorSummaries(log.L()),
-		checkpointsDB:  ctxAwareCPDB,
+		checkpointsDB:  cpDB,
 		saveCpCh:       make(chan saveCp),
 		metaMgrBuilder: noopMetaMgrBuilder{},
 		errorMgr:       errormanager.New(nil, cfg, log.L()),
@@ -632,9 +631,12 @@ func (s *tableRestoreSuite) TestImportTablesCanceledWhileSubmitting() {
 	require.ErrorIs(t, err, context.Canceled)
 	rc.waitCheckpointFinish()
 	close(waitFinishedCh)
-	require.Greater(t, ctxAwareCPDB.updates.Load(), int32(0))
+	require.Greater(t, cpStore.writesAfterCancel.Load(), int32(0))
 
-	savedTableCp, err := cpDB.Get(context.Background(), common.UniqueTable("db", "table"))
+	// Reopen from storage to verify updates were persisted, not only mutated in memory.
+	reopened, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(context.Background(), "file://cp", cpBaseStore, "cp.pb")
+	require.NoError(t, err)
+	savedTableCp, err := reopened.Get(context.Background(), common.UniqueTable("db", "table"))
 	require.NoError(t, err)
 	savedPaths := make(map[string]int64, len(savedTableCp.Engines[0].Chunks))
 	for _, chunk := range savedTableCp.Engines[0].Chunks {
@@ -645,17 +647,23 @@ func (s *tableRestoreSuite) TestImportTablesCanceledWhileSubmitting() {
 	}
 }
 
-type contextAwareCheckpointsDB struct {
-	checkpoints.DB
-	updates atomic.Int32
+type contextAwareStorage struct {
+	storeapi.Storage
+	taskCtx           context.Context
+	writesAfterCancel atomic.Int32
 }
 
-func (c *contextAwareCheckpointsDB) Update(ctx context.Context, checkpointDiffs map[string]*checkpoints.TableCheckpointDiff) error {
+func (s *contextAwareStorage) WriteFile(ctx context.Context, name string, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	c.updates.Add(1)
-	return c.DB.Update(ctx, checkpointDiffs)
+	if err := s.Storage.WriteFile(ctx, name, data); err != nil {
+		return err
+	}
+	if s.taskCtx != nil && s.taskCtx.Err() != nil {
+		s.writesAfterCancel.Add(1)
+	}
+	return nil
 }
 
 func (s *tableRestoreSuite) TestCheckpointUpdateAfterCancelWithMySQLBackend() {

@@ -908,7 +908,7 @@ const finalCheckpointUpdateTimeout = 15 * time.Second
 // newCheckpointUpdateContext derives a context that preserves parent's values
 // and remains live for up to graceTimeout after parent is canceled, allowing
 // final drained checkpoint updates to commit on context-aware backends (such as
-// MySQL) without blocking shutdown indefinitely.
+// MySQL and cloud object storage) without blocking shutdown indefinitely.
 func newCheckpointUpdateContext(parent context.Context, graceTimeout time.Duration) (context.Context, context.CancelFunc) {
 	if parent == nil {
 		parent = context.Background()
