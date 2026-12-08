@@ -487,6 +487,91 @@ pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreCl
     Ok(batches)
 }
 
+/// Go `createAndSplitTablesIfNotExists`' meta half: `tables` that `database_id`
+/// does not hold yet, at freshly allocated global IDs. A retry must skip the
+/// tables an earlier attempt created, as no version records them. Returns the
+/// IDs whose regions the caller cuts.
+pub(crate) fn create_tables_if_not_exists<T: tidb_meta::transaction::MetaTransaction>(
+    mutator: &tidb_meta::transaction::Mutator<T>,
+    database_id: i64,
+    tables: &[TableInfo],
+) -> Result<Vec<i64>, tidb_meta::MetaError> {
+    let existing = mutator.tables(database_id)?;
+    let mut missing: Vec<TableInfo> = tables
+        .iter()
+        .filter(|table| !existing.iter().any(|held| held.name.lowercase() == table.name.lowercase()))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = mutator.gen_global_ids(i32::try_from(missing.len()).unwrap_or(i32::MAX))?;
+    for (table, id) in missing.iter_mut().zip(ids) {
+        table.id = id;
+    }
+    create_tables(mutator, database_id, &missing)
+}
+
+/// Go `version280`, which creates `mysql.tidb_masking_policy`.
+const VERSION280: i64 = 280;
+
+/// Go `initBootstrapDependentTables` (531e40cd259): under the upgrade lock,
+/// the system tables Classic and legacy NextGen upgrade DDL may consult
+/// before reaching their ordinary creation step -- `mysql.tidb_masking_policy`
+/// for an upgrade from below version 280 (after it the table may have been
+/// renamed). Returns the id batches whose regions it owes a split.
+///
+/// # Errors
+///
+/// The table does not build, or the transaction failed.
+pub fn init_bootstrap_dependent_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
+    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    timeout: std::time::Duration,
+    ver: i64,
+) -> Result<Vec<Vec<i64>>, String> {
+    if !needs_bootstrap_dependent_tables(ver) {
+        return Ok(Vec::new());
+    }
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockInitBootstrapDependentTablesError").is_some() {
+        return Err("mock init bootstrap dependent tables error".to_owned());
+    }
+    let tables = masking_policy_tables()?;
+    let mut batches = Vec::new();
+    let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
+    tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
+        batches.clear();
+        let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
+        if tidb_config_kerneltype::is_next_gen() && !mutator.is_legacy_next_gen()? {
+            return Ok(());
+        }
+        let database_id = mutator.create_mysql_database_if_not_exists()?;
+        let ids = create_tables_if_not_exists(&mutator, database_id, &tables)?;
+        if !ids.is_empty() {
+            batches.push(ids);
+        }
+        Ok(())
+    })
+    .map_err(|error| error.to_string())?;
+    Ok(batches)
+}
+
+/// Go `initBootstrapDependentTables`' version gate: fresh bootstrap and
+/// native NextGen create the table elsewhere.
+fn needs_bootstrap_dependent_tables(ver: i64) -> bool {
+    ver > 0 && ver < VERSION280 && crate::upgrade_def::CURRENT_BOOTSTRAP_VERSION >= VERSION280
+}
+
+/// Go `systemTablesOfMaskingPolicyNextGenVersion`.
+fn masking_policy_tables() -> Result<Vec<TableInfo>, String> {
+    use tidb_meta::transaction::NextGenBootTableVersion;
+    tidb_metadef::BOOTSTRAP_TABLES
+        .iter()
+        .filter(|table| next_gen_boot_table_version(table) == NextGenBootTableVersion::MASKING_POLICY.0)
+        .map(|table| build_bootstrap_table(table, 0))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
 /// Go `InitDDLTables` (`pkg/session/session.go`), which every node runs
 /// before the bootstrap domain starts: the `mysql` database
 /// (`CreateMySQLDatabaseIfNotExists`) and each `ddlTableVersionTables` group
@@ -816,6 +901,29 @@ mod source_tests {
                 Err(error) => assert!(!err_msg.is_empty() && error.contains(err_msg), "{name}: {error}"),
             }
         }
+    }
+
+    /// Go `initBootstrapDependentTables` (531e40cd259): only an upgrade from
+    /// below version 280 creates `mysql.tidb_masking_policy` early, at a
+    /// fresh global ID, and a retry skips the table it already created.
+    #[test]
+    fn bootstrap_dependent_tables() {
+        use tidb_meta::transaction::{MemoryTransaction, Mutator};
+        assert!(!needs_bootstrap_dependent_tables(0));
+        assert!(needs_bootstrap_dependent_tables(1));
+        assert!(needs_bootstrap_dependent_tables(VERSION280 - 1));
+        assert!(!needs_bootstrap_dependent_tables(VERSION280));
+
+        let tables = masking_policy_tables().unwrap();
+        assert_eq!(tables.iter().map(|table| table.name.lowercase()).collect::<Vec<_>>(), ["tidb_masking_policy"]);
+        let m = Mutator::new(MemoryTransaction::default());
+        let database_id = m.create_mysql_database_if_not_exists().unwrap();
+        let ids = create_tables_if_not_exists(&m, database_id, &tables).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(!tidb_metadef::system::is_reserved_id(ids[0]), "{ids:?}");
+        assert_eq!(m.tables(database_id).unwrap().iter().map(|table| table.id).collect::<Vec<_>>(), ids);
+        assert!(create_tables_if_not_exists(&m, database_id, &tables).unwrap().is_empty());
+        assert_eq!(m.tables(database_id).unwrap().len(), 1);
     }
 
     /// Go `TestVersionedBootstrapSchemas` (`pkg/session/bootstrap_test.go`),

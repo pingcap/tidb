@@ -79,7 +79,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - f0a0a80a340 2026-10-30 22/28 server: RegionCache status/refresh HTTP APIs after TiKV leader eviction (#71179)
 - f8848b3cf13 2026-08-03 87/112 inference: add runtime and EMBED_TEXT support (#70139)
 - b36863fbed7 2026-07-22 52/69 inference: add embedding provider foundation (#69903)
-- 531e40cd259 2026-07-15 3/4 session: initialize masking policy table before upgrade DDL (#69763)
 - f8ed56a44b8 2026-11-23 72/96 importinto: add SHOW RAW IMPORT JOB(S) for machine-readable stats (#66502)
 - 88d75cb0335 2026-10-20 17/23 executor: add complete delta apply executor builder (#72127)
 - bc048138870 2026-08-28 5/7 distsql, executor, planner: collect ANALYZE execution details (#70659)

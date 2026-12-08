@@ -599,6 +599,22 @@ fn run_in_bootstrap_session(process: &NodeProcess<'_>, ver: i64) -> Result<(), R
                 &[],
             );
             start_mode = tidb_ddl::StartMode::Normal;
+        } else {
+            // Go `initBootstrapDependentTables` (531e40cd259), under the
+            // upgrade lock so only one TiDB creates the tables.
+            let global_batches = tidb_session::mysql_bootstrap::init_bootstrap_dependent_tables(
+                &opener,
+                COPROCESSOR_QUERY_TIMEOUT,
+                curr_ver,
+            )
+            .map_err(engine_error)?;
+            split_bootstrap_tables(
+                process,
+                &tidb_ddl::pre_split::BootstrapSplits {
+                    global_batches,
+                    table_ids: Vec::new(),
+                },
+            );
         }
     }
     // The scheduler can run as soon as the domain starts. Initialize runtime
