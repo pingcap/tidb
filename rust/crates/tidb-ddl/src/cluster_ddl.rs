@@ -4504,6 +4504,61 @@ fn plan_persisted_create_tables_job_step(
     })
 }
 
+/// Go `labelRuleLookupBatchSize`: the number of label rule IDs sent to PD in
+/// one lookup request.
+const LABEL_RULE_LOOKUP_BATCH_SIZE: usize = 10000;
+/// Go `maxDropSchemaEventSize`: the size in bytes of the encoded tables and
+/// partitions above which a drop schema event is split, to keep the events
+/// small since each one is stored as a single row. An event with a single
+/// table can still be larger.
+pub(crate) const MAX_DROP_SCHEMA_EVENT_SIZE: usize = 2 * 1024 * 1024;
+
+/// Go `existingLabelRuleIDs` (aa35ae3bb3d): the IDs in `rule_ids` that have
+/// a label rule in PD. PD persists the deletion of every rule ID in a patch
+/// whether or not the rule exists, which takes seconds for a schema with
+/// many partitions, while label rules are rare. So look up the existing
+/// rules first, to only delete those.
+fn existing_label_rule_ids(
+    manager: &dyn tidb_domain_infosync::label_manager::LabelRuleManager,
+    rule_ids: &[String],
+) -> Result<Vec<String>, String> {
+    let mut existing = Vec::new();
+    for batch in rule_ids.chunks(LABEL_RULE_LOOKUP_BATCH_SIZE) {
+        let rules = manager.get_label_rules(batch)?;
+        // Go through the requested IDs instead of the returned rules, to
+        // keep the order of the IDs and to never delete a rule that was not
+        // asked for.
+        existing.extend(batch.iter().filter(|id| rules.contains_key(*id)).cloned());
+    }
+    Ok(existing)
+}
+
+/// Go `dropSchemaEventBatchEnd` (aa35ae3bb3d): the end (exclusive) of the
+/// batch of tables starting at `start` that goes into one drop schema
+/// event. A batch has at most `max_tables` tables and at most `max_size`
+/// bytes of encoded tables, but always at least one table.
+pub(crate) fn drop_schema_event_batch_end(
+    tables: &[tidb_ddl_notifier::MiniTableInfoForSchemaEvent],
+    start: usize,
+    max_tables: usize,
+    max_size: usize,
+) -> Result<usize, DdlPlanError> {
+    let (mut end, mut size) = (start, 0);
+    while end < tables.len() && end - start < max_tables {
+        // The size depends on the number of partitions and on the names,
+        // which can take several bytes per character, so measure the
+        // encoded table.
+        let data = tidb_model::serde_helpers::to_go_json(&tables[end])
+        .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
+        size += data.len();
+        if end > start && size > max_size {
+            break;
+        }
+        end += 1;
+    }
+    Ok(end)
+}
+
 /// Plans one execution step of a persisted `ACTION_DROP_SCHEMA` job.
 ///
 /// Pinned Go `onDropSchema` (`pkg/ddl/schema.go:158`): the job walks the
@@ -4553,10 +4608,15 @@ fn plan_persisted_drop_schema_job_step(
             .iter()
             .map(LabelRuleTable::from_table_info)
             .collect::<Vec<_>>();
-        label_rules.push(
-            label_rules::drop_schema_label_rules(&active.job.schema_name.to_string(), &tables),
-            None,
-        )?;
+        let rule_ids =
+            label_rules::drop_schema_label_rule_ids(&active.job.schema_name.to_string(), &tables);
+        let mut rule_ids = existing_label_rule_ids(label_rules.manager(), &rule_ids)
+            .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/dropSchemaDeleteLabelRules",
+            &mut rule_ids,
+        );
+        label_rules.push(label_rules::drop_schema_label_rules(rule_ids), None)?;
     }
     let meta = txn.meta();
     let meta_error = |error| job_meta_error(&meta, error);
@@ -4616,19 +4676,32 @@ fn plan_persisted_drop_schema_job_step(
             materialized_view::delete_materialized_view_log_purge_info(txn, table.id)?;
         }
         // Go splits the drop-schema events, 100 tables each (500 past
-        // 100,000 tables), under sub-job ids 0, 1, ...
+        // 100,000 tables) and at most `maxDropSchemaEventSize` bytes of
+        // encoded tables (aa35ae3bb3d), under sub-job ids 0, 1, ...
         if !tidb_metadef::is_mem_or_sys_db(&db_info.name.lowercase().go_to_lower()) {
-            let tables_per_event = if tables.len() > 100_000 { 500 } else { 100 };
-            let events: Vec<(i64, SchemaChangeEvent)> = tables
-                .chunks(tables_per_event)
-                .enumerate()
-                .map(|(sub_job_id, chunk)| {
-                    (
-                        i64::try_from(sub_job_id).expect("drop-schema event count fits in i64"),
-                        SchemaChangeEvent::drop_schema(&db_info, chunk),
-                    )
-                })
+            const TOO_MANY_TABLES_THRESHOLD: usize = 100_000;
+            let tables_per_job = if tables.len() > TOO_MANY_TABLES_THRESHOLD { 500 } else { 100 };
+            let mut max_event_size = MAX_DROP_SCHEMA_EVENT_SIZE;
+            // Zero means that the size of an entry is not limited.
+            let entry_size_limit = tidb_kv::txn_entry_size_limit();
+            if entry_size_limit > 0 {
+                max_event_size =
+                    max_event_size.min(usize::try_from(entry_size_limit / 2).unwrap_or(usize::MAX));
+            }
+            let mini_tables: Vec<_> = tables
+                .iter()
+                .map(tidb_ddl_notifier::MiniTableInfoForSchemaEvent::new)
                 .collect();
+            let mut events: Vec<(i64, SchemaChangeEvent)> = Vec::new();
+            let mut start = 0;
+            while start < mini_tables.len() {
+                let end = drop_schema_event_batch_end(&mini_tables, start, tables_per_job, max_event_size)?;
+                events.push((
+                    i64::try_from(events.len()).expect("drop-schema event count fits in i64"),
+                    SchemaChangeEvent::drop_schema(&db_info, &mini_tables[start..end]),
+                ));
+                start = end;
+            }
             append_schema_change_mutations(txn, ddl_job_id, &events)?;
         }
         // Go `getIDs(tables)`: each table's id, then its partitions'.
@@ -6886,3 +6959,7 @@ fn check_cluster_drop_object(
 
 mod executor_alter;
 pub(crate) use executor_alter::{add_materialized_view_log_columns, alter_table_job};
+
+#[cfg(test)]
+#[path = "cluster_ddl/drop_schema_event_tests.rs"]
+mod drop_schema_event_tests;

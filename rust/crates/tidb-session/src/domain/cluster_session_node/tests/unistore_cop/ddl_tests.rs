@@ -7272,3 +7272,134 @@ fn cancelled_job_history_entry_too_large_drops_its_args() {
     assert!(encoded.contains(r#""raw_args":null"#), "{encoded}");
     tk.must_query("admin show ddl jobs 1").check_contain("cancelled");
 }
+
+/// Go `attributes_sql_test.go`'s `TestDropSchema` (aa35ae3bb3d): DROP
+/// DATABASE deletes only the label rules that exist in PD, looked up in
+/// batches of 10000 table and partition rule IDs, and keeps another
+/// schema's rule.
+#[test]
+fn test_drop_schema_deletes_only_existing_label_rules() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(1019)).unwrap();
+    for sql in ["create database drop_db", "use drop_db"] {
+        rows(&mut tk, sql);
+    }
+    for table in ["t1", "t2"] {
+        rows(
+            &mut tk,
+            &format!(
+                "create table {table} (c int) PARTITION BY RANGE (c) (\
+                 PARTITION p0 VALUES LESS THAN (6), PARTITION p1 VALUES LESS THAN (11))"
+            ),
+        );
+    }
+    rows(&mut tk, "create table t3 (c int)");
+    rows(&mut tk, "create table t4 (c int)");
+    // The attributes PD acts on are used: merge_option for a whole table,
+    // with another value for one of its partitions, and for a
+    // non-partitioned table.
+    rows(&mut tk, "alter table t1 attributes=\"merge_option=allow\"");
+    rows(&mut tk, "alter table t1 partition p0 attributes=\"merge_option=deny\"");
+    rows(&mut tk, "alter table t3 attributes=\"merge_option=deny\"");
+    let rule_id = |table: &str, partition: &str| {
+        if partition.is_empty() {
+            format!("schema/drop_db/{table}")
+        } else {
+            format!("schema/drop_db/{table}/{partition}")
+        }
+    };
+    let mut expected = vec![rule_id("t1", ""), rule_id("t1", "p0"), rule_id("t3", "")];
+    // The existing rules are looked up in batches of 10000 tables and
+    // partitions, so use enough partitions for two batches, with rules at the
+    // start, on both sides of the batch boundary and at the end.
+    let partition_cnt = tidb_mysql::consts::PartitionCountLimit;
+    // Cleaning up after that many partitions is slow with the delete-range
+    // settings of the tests.
+    tidb_ddl_util::emulator_gc_disable();
+    for table in ["big1", "big2"] {
+        rows(&mut tk, &format!("create table {table} (c int) partition by hash(c) partitions {partition_cnt}"));
+    }
+    // A rule of a partitioned table covers all its partitions.
+    rows(&mut tk, "alter table big1 attributes=\"merge_option=allow\"");
+    expected.push(rule_id("big1", ""));
+    for (table, partition) in [("big1", "p0"), ("big2", "p1798"), ("big2", "p1799"), ("big2", "p8191")] {
+        rows(&mut tk, &format!("alter table {table} partition {partition} attributes=\"merge_option=deny\""));
+        expected.push(rule_id(table, partition));
+    }
+    // A rule of another schema must be kept.
+    rows(&mut tk, "create table test.t1 (c int)");
+    rows(&mut tk, "alter table test.t1 attributes=\"merge_option=deny\"");
+    assert_eq!(
+        displayed(rows(&mut tk, "select * from information_schema.attributes")).len(),
+        expected.len() + 1
+    );
+
+    // Only the label rules that exist should be deleted from PD, since
+    // deleting a rule for every table and partition is slow when there are
+    // many of them.
+    let deleted = Arc::new(std::sync::Mutex::new(None::<Vec<String>>));
+    let observed = Arc::clone(&deleted);
+    let _fp = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/dropSchemaDeleteLabelRules",
+        move |rule_ids| {
+            if let Some(rule_ids) = rule_ids.downcast_ref::<Vec<String>>() {
+                *observed.lock().unwrap() = Some(rule_ids.clone());
+            }
+        },
+    );
+    rows(&mut tk, "drop database drop_db");
+    let mut deleted = deleted.lock().unwrap().clone().expect("the drop deletes label rules");
+    deleted.sort();
+    expected.sort();
+    assert_eq!(deleted, expected);
+    assert_eq!(
+        displayed(rows(&mut tk, "select id from information_schema.attributes")),
+        [["schema/test/t1"]]
+    );
+    tidb_ddl_util::emulator_gc_enable();
+}
+
+/// Go `schema_test.go`'s `TestDropSchemaWithManyPartitions` (aa35ae3bb3d):
+/// the drop schema event of all the tables together is larger than the
+/// entry size limit, so the tables are split into several events by their
+/// size, and every table and partition gets its delete range.
+#[test]
+fn test_drop_schema_with_many_partitions() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(1020)).unwrap();
+    for sql in ["create database many_parts", "use many_parts"] {
+        rows(&mut tk, sql);
+    }
+    const TABLE_CNT: u64 = 2;
+    let partition_cnt = tidb_mysql::consts::PartitionCountLimit;
+    for i in 0..TABLE_CNT {
+        rows(&mut tk, &format!("create table t{i} (a int) partition by hash(a) partitions {partition_cnt}"));
+    }
+    // Keep the delete ranges so they can be counted below.
+    tidb_ddl_util::emulator_gc_disable();
+    let origin_limit = tidb_kv::txn_entry_size_limit();
+    tidb_kv::set_txn_entry_size_limit(600 * 1024);
+    let step_error = Arc::new(std::sync::Mutex::new(None::<String>));
+    let observed = Arc::clone(&step_error);
+    let _fp = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |job| {
+            if let Some(job) = job.downcast_ref::<tidb_model::Job>() {
+                if job.type_ == tidb_model::ActionType::ACTION_DROP_SCHEMA {
+                    if let Some(error) = job.error.as_ref() {
+                        observed.lock().unwrap().get_or_insert_with(|| format!("{error:?}"));
+                    }
+                }
+            }
+        },
+    );
+    let result = tk.node_conn().execute_write("drop database many_parts");
+    tidb_kv::set_txn_entry_size_limit(origin_limit);
+    assert!(step_error.lock().unwrap().is_none(), "{:?}", step_error.lock().unwrap());
+    result.expect("drop database");
+    assert_eq!(
+        displayed(rows(&mut tk, "select count(*) from mysql.gc_delete_range")),
+        [[(TABLE_CNT * (partition_cnt + 1)).to_string()]]
+    );
+    tidb_ddl_util::emulator_gc_enable();
+}
