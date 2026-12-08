@@ -44,13 +44,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
-<<<<<<< HEAD
-	"github.com/pingcap/tidb/pkg/resourcegroup"
 	sessiontypes "github.com/pingcap/tidb/pkg/session/types"
-=======
-	"github.com/pingcap/tidb/pkg/session/sessionapi"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
->>>>>>> 32438d055a8 (session, docs: stop throttling ANALYZE in new clusters by default (#74356))
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	storepkg "github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/table/tables"
@@ -3647,7 +3641,6 @@ func getBootstrapVersion(s sessiontypes.Session) (int64, error) {
 func doDDLWorks(s sessiontypes.Session) {
 	// Create a test database.
 	mustExecute(s, "CREATE DATABASE IF NOT EXISTS test")
-<<<<<<< HEAD
 	// Create system db.
 	mustExecute(s, "CREATE DATABASE IF NOT EXISTS %n", mysql.SystemDB)
 	// Create user table.
@@ -3756,26 +3749,8 @@ func doDDLWorks(s sessiontypes.Session) {
 	mustExecute(s, CreateIndexAdvisorTable)
 	// create mysql.tidb_kernel_options
 	mustExecute(s, CreateKernelOptionsTable)
-	// Only mark stats requests as background here; the effective background CPU cap is controlled
-	// by bg-cpu-throttle-threshold and fg-cpu-throttle-threshold.
-	mustExecute(s, "ALTER RESOURCE GROUP %n BACKGROUND=(TASK_TYPES=%?)",
-		resourcegroup.DefaultResourceGroupName, kv.InternalTxnStats)
 	// create mysql.tidb_masking_policy
 	mustExecute(s, CreateMaskingPolicyTable)
-=======
-}
-
-func checkSystemTableConstraint(tblInfo *model.TableInfo) error {
-	if tblInfo.Partition != nil {
-		return errors.New("system table should not be partitioned table")
-	}
-	if tblInfo.SepAutoInc() {
-		// AUTO_ID_CACHE=1 is implemented through GRPC service and requires owner
-		// election, system tables should not depend on that.
-		return errors.New("system table should not use AUTO_ID_CACHE=1")
-	}
-	return nil
->>>>>>> 32438d055a8 (session, docs: stop throttling ANALYZE in new clusters by default (#74356))
 }
 
 // doBootstrapSQLFile executes SQL commands in a file as the last stage of bootstrap.

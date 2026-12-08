@@ -8,11 +8,7 @@ go_test(
         "main_test.go",
     ],
     flaky = True,
-<<<<<<< HEAD:pkg/session/bootstraptest/BUILD.bazel
-    shard_count = 20,
-=======
-    shard_count = 49,
->>>>>>> 32438d055a8 (session, docs: stop throttling ANALYZE in new clusters by default (#74356)):pkg/session/test/bootstraptest/BUILD.bazel
+    shard_count = 19,
     deps = [
         "//pkg/config",
         "//pkg/ddl",
