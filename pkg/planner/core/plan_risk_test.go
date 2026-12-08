@@ -133,6 +133,46 @@ func TestPlanRiskExperimentalBoundaries(t *testing.T) {
 	require.False(t, hit)
 }
 
+func TestNeedsTiFlashAlternativeForWinner(t *testing.T) {
+	ctx := mock.NewContextDeprecated().GetPlanCtx()
+	stats := &property.StatsInfo{RowCount: 100}
+	flash := PhysicalTableReader{StoreType: kv.TiFlash}.Init(ctx, 0)
+	kvReader := PhysicalTableReader{StoreType: kv.TiKV}.Init(ctx, 0)
+	index := PhysicalIndexReader{}.Init(ctx, 0)
+
+	indexJoin := PhysicalIndexJoin{}.Init(ctx, stats, 0)
+	indexJoin.SetChildren(flash, index)
+	mixedProbe := PhysicalIndexHashJoin{PhysicalIndexJoin: *indexJoin}.Init(ctx)
+
+	apply := PhysicalApply{}.Init(ctx, stats, 0)
+	apply.SetChildren(kvReader, index)
+
+	mixedJoin := PhysicalHashJoin{}.Init(ctx, stats, 0)
+	mixedJoin.SetChildren(kvReader, flash)
+
+	flashJoin := PhysicalHashJoin{}.Init(ctx, stats, 0)
+	flashJoin.SetChildren(flash, flash)
+	lateApply := PhysicalApply{}.Init(ctx, stats, 0)
+	lateApply.SetChildren(index, flashJoin)
+
+	for _, tc := range []struct {
+		name       string
+		first      base.PhysicalPlan
+		winner     base.PhysicalPlan
+		firstNeeds bool
+	}{
+		{name: "mixed index probe", first: mixedProbe, winner: mixedProbe, firstNeeds: true},
+		{name: "TiKV Apply", first: apply, winner: apply, firstNeeds: true},
+		{name: "mixed root hash join", first: mixedJoin, winner: mixedJoin, firstNeeds: true},
+		{name: "TiFlash join loses to a later Apply", first: flashJoin, winner: lateApply},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.firstNeeds, NeedsTiFlashAlternative(tc.first))
+			require.True(t, NeedsTiFlashAlternative(tc.winner))
+		})
+	}
+}
+
 func TestRiskModeMPPAlternative(t *testing.T) {
 	ctx := mock.NewContextDeprecated().GetPlanCtx()
 	scan := PhysicalTableScan{}.Init(ctx, 0)

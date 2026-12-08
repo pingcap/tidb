@@ -49,7 +49,13 @@ func TestTiFlashOnlyRoundIntegration(t *testing.T) {
 	require.NotContains(t, profile, `"Alternative round":"tiflash-only"`)
 	joinSQL := "select * from t join replica_t n on t.b=n.a"
 	tk.MustExec("set tidb_opt_table_tiflash_scan_cost_factor=1000000")
-	require.Contains(t, trace(joinSQL), `"Alternative round":"tiflash-only"`)
+	for _, mode := range []string{"OFF", "ON"} {
+		tk.MustExec("set tidb_opt_enable_risk_based_plan_selection=" + mode)
+		decision := trace(joinSQL)
+		require.Equal(t, 1, strings.Count(decision, `"Alternative round":"tiflash-only"`))
+		require.Contains(t, decision, `"cbo_risk":false`)
+	}
+	tk.MustExec("set tidb_opt_enable_risk_based_plan_selection=off")
 	require.Contains(t, profile, `"Physical plan risk":{"risk":false,"signals":[]}`)
 	require.Contains(t, profile, `"cbo_read_rows":`)
 	tk.MustQuery("select @@tidb_isolation_read_engines").Check(testkit.Rows("tikv,tiflash,tidb"))
