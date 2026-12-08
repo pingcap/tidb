@@ -1484,6 +1484,7 @@ func (is *infoschemaV2) SchemaExists(schema ast.CIStr) bool {
 }
 
 func (is *infoschemaV2) searchPartitionItemByPartitionID(partitionID int64) (pi partitionItem, ok bool) {
+	is.keepAlive()
 	is.pid2tid.Load().DescendLessOrEqual(partitionItem{partitionID: partitionID, schemaVersion: math.MaxInt64},
 		func(item partitionItem) bool {
 			if item.partitionID != partitionID {
@@ -1524,7 +1525,6 @@ func (is *infoschemaV2) TableIDByPartitionID(partitionID int64) (tableID int64, 
 }
 
 func (is *infoschemaV2) FindTableByPartitionID(partitionID int64) (table.Table, *model.DBInfo, *model.PartitionDefinition) {
-	is.keepAlive()
 	pi, ok := is.searchPartitionItemByPartitionID(partitionID)
 	if !ok {
 		return nil, nil, nil

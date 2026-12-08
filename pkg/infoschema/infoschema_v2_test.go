@@ -1390,6 +1390,7 @@ func TestGCOldVersionTruncateAndResident(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, 2, data.pid2tid.Load().Len())
+	partCreateVer := ver
 
 	// Truncate partitioned table with new partition IDs.
 	newPartTbl := internal.MockTableInfo(t, r.Store(), "t_part")
@@ -1417,6 +1418,31 @@ func TestGCOldVersionTruncateAndResident(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, 6, data.pid2tid.Load().Len())
+
+	// Lightweight partition lookups must report recentMinTS so historical snapshots survive GC.
+	oldPartSnap := NewInfoSchemaV2(r, nil, data)
+	oldPartSnap.ts = 100
+	oldPartSnap.base().schemaMetaVersion = partCreateVer
+
+	data.recentMinTS.Store(math.MaxUint64)
+	gotPartTID, ok := oldPartSnap.TableIDByPartitionID(5001)
+	require.True(t, ok)
+	require.Equal(t, partTbl.ID, gotPartTID)
+	require.Equal(t, uint64(100), data.recentMinTS.Load())
+
+	data.recentMinTS.Store(math.MaxUint64)
+	gotPartItem, ok := oldPartSnap.TableItemByPartitionID(5002)
+	require.True(t, ok)
+	require.Equal(t, TableItem{DBName: tempDBName, TableName: ast.NewCIStr("t_part")}, gotPartItem)
+	require.Equal(t, uint64(100), data.recentMinTS.Load())
+
+	data.GCOldVersion(partCreateVer)
+	gotPartTID, ok = oldPartSnap.TableIDByPartitionID(5001)
+	require.True(t, ok)
+	require.Equal(t, partTbl.ID, gotPartTID)
+	gotPartItem, ok = oldPartSnap.TableItemByPartitionID(5002)
+	require.True(t, ok)
+	require.Equal(t, TableItem{DBName: tempDBName, TableName: ast.NewCIStr("t_part")}, gotPartItem)
 
 	data.GCOldVersion(ver + 1)
 	require.Equal(t, 2, data.pid2tid.Load().Len())
