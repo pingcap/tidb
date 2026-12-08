@@ -73,6 +73,11 @@ const (
 	// AutoIDLeaderPath is etcd key of auto id service leader, exported for test.
 	AutoIDLeaderPath = "tidb/autoid/leader"
 
+	// ReadStoredCounter is set as the Increment of an N = 0 request to make the service check
+	// its cached base against the counter stored in TiKV. It is never a valid increment, and
+	// services that do not know it ignore Increment when N = 0.
+	ReadStoredCounter int64 = -1
+
 	defaultRPCRetryMinErrors         = 10
 	defaultRPCRetryMinDuration       = 15 * time.Second
 	singlePointWriteOperationTimeout = 2 * defaultRPCRetryMinDuration
@@ -354,6 +359,9 @@ retry:
 func (sp *singlePointAlloc) Alloc(ctx context.Context, n uint64, increment, offset int64) (minv, maxv int64, retErr error) {
 	sp.stateMu.RLock()
 	defer sp.stateMu.RUnlock()
+	if !validIncrementAndOffset(increment, offset) {
+		return 0, 0, errInvalidIncrementAndOffset.GenWithStackByArgs(increment, offset)
+	}
 	return sp.alloc(ctx, n, increment, offset)
 }
 
@@ -363,9 +371,6 @@ func (sp *singlePointAlloc) alloc(ctx context.Context, n uint64, increment, offs
 
 	logutil.BgLogger().Info("alloc autoid",
 		zap.Int64("dbID", sp.dbID))
-	if !validIncrementAndOffset(increment, offset) {
-		return 0, 0, errInvalidIncrementAndOffset.GenWithStackByArgs(increment, offset)
-	}
 
 	var bo backoffer
 	start := time.Now()
@@ -515,7 +520,7 @@ func (sp *singlePointAlloc) transfer(ctx context.Context, databaseID, tableID in
 		return nil
 	}
 	// Re-fetch the authoritative source base because a cold allocator may not have observed IDs allocated by other TiDBs.
-	_, _, err := sp.alloc(ctx, 0, 1, 1)
+	_, _, err := sp.alloc(ctx, 0, ReadStoredCounter, 1)
 	if err != nil {
 		return err
 	}
