@@ -598,3 +598,108 @@ func TestPlanReplayerLoadReportsCreateDatabaseError(t *testing.T) {
 	require.ErrorContains(t, err, "tidb_low_resolution_tso")
 	require.NotContains(t, err.Error(), "Unknown database")
 }
+
+func TestPlanReplayerDumpExplainExecute(t *testing.T) {
+	ctx := context.Background()
+	tempDir := t.TempDir()
+	storage, err := extstore.NewExtStorage(ctx, "file://"+tempDir, "")
+	require.NoError(t, err)
+	extstore.SetGlobalExtStorageForTest(storage)
+	defer func() {
+		extstore.SetGlobalExtStorageForTest(nil)
+		storage.Close()
+	}()
+
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_replayer_exec(a varchar(32), b int, c int, index idx_ab(a, b))")
+	tk.MustExec("insert into t_replayer_exec values ('k1', 5, 100), ('k1', 15, 200), ('k2', 20, 300)")
+	tk.MustExec("analyze table t_replayer_exec")
+
+	// Prepare a query containing both a literal '?' string and bound parameters.
+	tk.MustExec(`prepare stmt_sel from 'select ''?'' as lit, a, b from t_replayer_exec where a = ? and b >= ?'`)
+	tk.MustExec("set @a = 'k1', @b = 10")
+
+	readDumpZip := func(query string) ([]byte, string) {
+		res := tk.MustQuery(query)
+		fileName := requirePlanReplayerFileToken(t, res.Rows())
+		filePath := filepath.Join(replayer.GetPlanReplayerDirName(), fileName)
+		fileReader, err := storage.Open(ctx, filePath, nil)
+		require.NoError(t, err)
+		content, err := io.ReadAll(fileReader)
+		require.NoError(t, err)
+		require.NoError(t, fileReader.Close())
+		return content, filePath
+	}
+
+	readZipFiles := func(content []byte) map[string]string {
+		reader, err := zip.NewReader(bytes.NewReader(content), int64(len(content)))
+		require.NoError(t, err)
+		files := make(map[string]string, len(reader.File))
+		for _, f := range reader.File {
+			r, err := f.Open()
+			require.NoError(t, err)
+			data, err := io.ReadAll(r)
+			require.NoError(t, err)
+			require.NoError(t, r.Close())
+			files[f.Name] = string(data)
+		}
+		return files
+	}
+
+	// 1. EXPLAIN EXECUTE with parameters: must dump table schema, stats, and standalone SQL.
+	content, filePath := readDumpZip("plan replayer dump explain execute stmt_sel using @a, @b")
+	files := readZipFiles(content)
+	require.Contains(t, files, "schema/test.t_replayer_exec.schema.txt")
+	require.Contains(t, files, "stats/test.t_replayer_exec.json")
+	require.Contains(t, files, "sql/sql0.sql")
+	sqlText := files["sql/sql0.sql"]
+	require.NotContains(t, strings.ToUpper(sqlText), "EXECUTE")
+	require.Contains(t, sqlText, "'?'")
+	require.Contains(t, sqlText, "'k1'")
+	require.Contains(t, sqlText, "10")
+	require.Contains(t, files["explain.txt"], "idx_ab")
+
+	// Replay the archive in a completely fresh cluster without the prepared stmt or user vars.
+	loadStore := testkit.CreateMockStore(t)
+	loadTK := testkit.NewTestKit(t, loadStore)
+	replayerPath := strings.ReplaceAll(filepath.Join(tempDir, filePath), "'", "''")
+	exploreRows := loadTK.MustQuery(fmt.Sprintf("explain explore replayer '%s'", replayerPath)).Rows()
+	require.NotEmpty(t, exploreRows)
+	for _, row := range exploreRows {
+		require.NotEmpty(t, row[3])
+	}
+
+	// 2. EXPLAIN ANALYZE EXECUTE with parameters.
+	analyzeContent, _ := readDumpZip("plan replayer dump explain analyze execute stmt_sel using @a, @b")
+	analyzeFiles := readZipFiles(analyzeContent)
+	require.Contains(t, analyzeFiles, "schema/test.t_replayer_exec.schema.txt")
+	require.Contains(t, analyzeFiles, "stats/test.t_replayer_exec.json")
+	require.NotContains(t, strings.ToUpper(analyzeFiles["sql/sql0.sql"]), "EXECUTE")
+	require.Contains(t, analyzeFiles["explain.txt"], "idx_ab")
+
+	// 3. Prepared query without USING parameters, plus special literal escaping (quotes, backslash, NULL).
+	tk.MustExec("prepare stmt_np from 'select count(*) from t_replayer_exec'")
+	npContent, _ := readDumpZip("plan replayer dump explain execute stmt_np")
+	npFiles := readZipFiles(npContent)
+	require.Contains(t, npFiles, "schema/test.t_replayer_exec.schema.txt")
+	require.Contains(t, npFiles, "stats/test.t_replayer_exec.json")
+	require.NotContains(t, strings.ToUpper(npFiles["sql/sql0.sql"]), "EXECUTE")
+
+	tk.MustExec(`prepare stmt_esc from 'select * from t_replayer_exec where a = ? and (? is null or b = ?)'`)
+	tk.MustExec(`set @esc = 'a''b\\c', @nil = null`)
+	escContent, _ := readDumpZip("plan replayer dump explain execute stmt_esc using @esc, @nil, @nil")
+	escFiles := readZipFiles(escContent)
+	require.Contains(t, escFiles, "schema/test.t_replayer_exec.schema.txt")
+	require.Contains(t, escFiles["sql/sql0.sql"], "NULL")
+	tk.MustQuery(escFiles["sql/sql0.sql"]).Check(testkit.Rows())
+
+	// 4. Error cases: missing stmt, wrong param count, non-explainable prepared stmt.
+	require.Error(t, tk.ExecToErr("plan replayer dump explain execute no_such_stmt"))
+	require.Error(t, tk.ExecToErr("plan replayer dump explain execute stmt_sel using @a"))
+	tk.MustExec("prepare stmt_set from 'set @x = 99'")
+	require.Error(t, tk.ExecToErr("plan replayer dump explain execute stmt_set"))
+	// Original prepared statement remains intact and reusable after dump.
+	tk.MustQuery("execute stmt_sel using @a, @b").Check(testkit.Rows("? k1 15"))
+}
