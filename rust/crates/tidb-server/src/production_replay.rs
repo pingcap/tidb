@@ -614,6 +614,9 @@ const STALE_RECORDINGS: &[&str] = &[
     "[infoschema/infoschema] select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage where INDEX_NAME = 'IDX_3';",
     "[infoschema/infoschema] select sequence_schema, sequence_name from information_schema.sequences where sequence_schema = 'db1';",
     "[infoschema/infoschema] select sequence_schema, sequence_name from information_schema.sequences where sequence_schema = 'db1' and sequence_name = 's1';",
+    // Go master 781f73cb132 re-recorded this estimate (5.00 -> 3.00): the
+    // table row count reads the clustered primary key's statistics.
+    "[planner/cardinality/selectivity] explain format = 'brief' select * from ct1 where pk>='1' and pk <='4';",
 ];
 
 /// Whether a divergence `headline` (`--- [topic] statement`) is the stale
