@@ -352,6 +352,7 @@ fn check_and_set_flashback_cluster_info(
 
     // If flashbackSchemaVersion not same as nowSchemaVersion, we should
     // check all schema diffs during [flashbackTs, now).
+    let mut affinity_diffs = crate::ddl_affinity::FlashbackAffinityDiffs::default();
     for version in flashback_schema_version + 1..=now_schema_version {
         let Some(diff) = meta.schema_diff(version).map_err(meta_error)? else {
             continue;
@@ -363,6 +364,7 @@ fn check_and_set_flashback_cluster_info(
             )));
         }
         check_system_schema_diff(store, flashback_ts, &diff, &flashback_ts_string)?;
+        affinity_diffs.record(&diff);
     }
 
     // Go `GetAllDDLJobs`.
@@ -386,7 +388,19 @@ fn check_and_set_flashback_cluster_info(
     // MV maintenance tables are not flashed back. Check both endpoints because
     // objects dropped after flashbackTS can reappear without their maintenance state.
     check_flashback_materialized_views(pool, 0)?;
-    check_flashback_materialized_views(pool, flashback_ts)
+    check_flashback_materialized_views(pool, flashback_ts)?;
+    if flashback_schema_version != now_schema_version {
+        crate::ddl_affinity::check_flashback_affinity_groups(
+            pool,
+            store,
+            &crate::ddl_affinity::SnapshotMetaReader { store, ts: flashback_ts },
+            &meta,
+            flashback_ts,
+            &flashback_ts_string,
+            &affinity_diffs,
+        )?;
+    }
+    Ok(())
 }
 
 /// Go master `checkFlashbackMaterializedViews`: a materialized view or log

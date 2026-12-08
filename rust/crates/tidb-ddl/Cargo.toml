@@ -139,6 +139,8 @@ tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 # The tests build sessions and data checks over the executor, as the node does.
 tidb-executor = { path = "../tidb-executor" }
 tidb-build-tags = { path = "../tidb-build-tags", features = ["failpoints"] }
+# The flashback affinity tests stub a restricted SQL executor.
+tidb-resolve = { path = "../tidb-resolve" }
 
 [[test]]
 name = "all"

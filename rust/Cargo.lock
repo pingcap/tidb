@@ -5669,6 +5669,7 @@ dependencies = [
  "tidb-planner-init",
  "tidb-plannererrors",
  "tidb-proto",
+ "tidb-resolve",
  "tidb-resourcemanager-pool-workerpool",
  "tidb-resourcemanager-util",
  "tidb-schemaver",

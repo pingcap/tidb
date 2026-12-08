@@ -16,7 +16,7 @@
 //! option stands for, which the DDL job workers create and delete through
 //! [`tidb_domain_affinity`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_domain_affinity::{AffinityGroupKeyRange, AffinityGroups, PdHttpError};
@@ -311,7 +311,10 @@ impl AffinityPolicyError {
             match error {
                 PdHttpError::Coded { message, .. } => Some(message),
                 PdHttpError::Status { error, .. } => coded_cause(error),
-                PdHttpError::Message(_) | PdHttpError::GroupNotFound(_) | PdHttpError::PolicyNotSupported(_) => None,
+                PdHttpError::Message(_)
+                | PdHttpError::GroupNotFound(_)
+                | PdHttpError::PolicyNotSupported(_)
+                | PdHttpError::ApiNotSupported(_) => None,
             }
         }
         match coded_cause(&self.cause).and_then(tidb_domain_infosync::pd_http::http_service_error) {
@@ -565,16 +568,13 @@ fn resolve_drop_schema_affinity_group_ids(
 ) -> Result<Vec<String>, String> {
     let groups = tidb_domain_affinity::get_groups_by_prefix(&affinity_group_id_prefix(codec))
         .map_err(|error| error.to_string())?;
-    let dropped: std::collections::HashSet<i64> = all_dropped_table_ids.iter().copied().collect();
+    if groups.is_empty() || all_dropped_table_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dropped: BTreeSet<i64> = all_dropped_table_ids.iter().copied().collect();
     let mut ids: Vec<String> = groups
         .into_keys()
-        .filter(|group_id| match parse_affinity_group_id(codec, group_id) {
-            Some((table_id, partition_id, true)) => {
-                dropped.contains(&partition_id) || (match_parent_table && dropped.contains(&table_id))
-            }
-            Some((table_id, _, false)) => dropped.contains(&table_id),
-            None => false,
-        })
+        .filter(|group_id| match_drop_schema_affinity_group_id(codec, group_id, &dropped, match_parent_table))
         .collect();
     ids.sort();
     Ok(ids)
@@ -669,6 +669,581 @@ pub(crate) fn cleanup_retired_affinity_groups_with_check(
     if let Err(error) = tidb_domain_affinity::delete_groups_with_retry(&group_ids) {
         warn("failed to delete retired affinity groups during rolling upgrade", error.to_string());
     }
+}
+
+fn unknown(message: String) -> DdlPlanError {
+    DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(message))
+}
+
+/// The reads of Go's `meta.Reader` that the flashback affinity check makes
+/// on the metadata at the flashback timestamp and on the current one.
+pub(crate) trait FlashbackMetaReader {
+    /// Go `IterDatabases`.
+    fn databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError>;
+    /// Go `IterTables(dbID)`.
+    fn tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError>;
+    /// Go `GetDatabase(dbID)`.
+    fn database(&self, schema_id: i64) -> Result<Option<tidb_model::db::DBInfo>, DdlPlanError>;
+}
+
+/// The further reads the check makes on the current metadata (Go's
+/// `currentMeta`, the job's `*meta.Mutator`).
+pub(crate) trait FlashbackCurrentMeta: FlashbackMetaReader {
+    /// Go `GetSchemaDiff`.
+    fn schema_diff(&self, version: i64) -> Result<Option<tidb_model::SchemaDiff>, DdlPlanError>;
+    /// Go `GetHistoryDDLJob`.
+    fn history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError>;
+    /// Go `currentMeta.(*meta.Mutator).StartTS`.
+    fn start_ts(&self) -> u64;
+}
+
+/// Go `meta.NewReader(store.GetSnapshot(kv.NewVersion(ts)))`.
+pub(crate) struct SnapshotMetaReader<'a> {
+    pub store: &'a dyn crate::cluster_ddl::SnapshotMetaAt,
+    pub ts: u64,
+}
+
+impl FlashbackMetaReader for SnapshotMetaReader<'_> {
+    fn databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
+        self.store.databases_at(self.ts)
+    }
+
+    fn tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
+        self.store.tables_at(self.ts, schema_id)
+    }
+
+    fn database(&self, schema_id: i64) -> Result<Option<tidb_model::db::DBInfo>, DdlPlanError> {
+        self.store.database_at(self.ts, schema_id)
+    }
+}
+
+impl FlashbackMetaReader for crate::job_txn::JobMeta<'_, '_> {
+    fn databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
+        self.databases().map_err(|error| crate::job_txn::job_meta_error(self, error))
+    }
+
+    fn tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
+        let mut tables = Vec::new();
+        self.iter_tables(schema_id, |table| {
+            tables.push(table.clone());
+            Ok(())
+        })
+        .map_err(|error| crate::job_txn::job_meta_error(self, error))?;
+        Ok(tables)
+    }
+
+    fn database(&self, schema_id: i64) -> Result<Option<tidb_model::db::DBInfo>, DdlPlanError> {
+        self.database(schema_id).map_err(|error| crate::job_txn::job_meta_error(self, error))
+    }
+}
+
+impl FlashbackCurrentMeta for crate::job_txn::JobMeta<'_, '_> {
+    fn schema_diff(&self, version: i64) -> Result<Option<tidb_model::SchemaDiff>, DdlPlanError> {
+        self.schema_diff(version).map_err(|error| crate::job_txn::job_meta_error(self, error))
+    }
+
+    fn history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError> {
+        self.get_history_ddl_job::<tidb_model::Job>(job_id)
+            .map_err(|error| crate::job_txn::job_meta_error(self, error))
+    }
+
+    fn start_ts(&self) -> u64 {
+        self.start_ts()
+    }
+}
+
+/// Go `matchDropSchemaAffinityGroupID`.
+fn match_drop_schema_affinity_group_id(
+    codec: &dyn tidb_ddl_label::LabelCodec,
+    group_id: &str,
+    dropped_ids: &BTreeSet<i64>,
+    match_parent_table: bool,
+) -> bool {
+    let Some((table_id, partition_id, is_partition)) = parse_affinity_group_id(codec, group_id) else {
+        return false;
+    };
+    if is_partition {
+        if dropped_ids.contains(&partition_id) {
+            return true;
+        }
+        if !match_parent_table {
+            return false;
+        }
+    }
+    dropped_ids.contains(&table_id)
+}
+
+/// Go `collectDatabaseAffinityGroups`.
+fn collect_database_affinity_groups(
+    meta: &dyn FlashbackMetaReader,
+    db_id: i64,
+    db_name: &str,
+    groups: &mut BTreeMap<String, String>,
+) -> Result<(), DdlPlanError> {
+    for table in meta.tables(db_id)? {
+        if table.affinity.is_none() {
+            continue;
+        }
+        let definitions = build_affinity_group_definitions(&table, None).map_err(unknown)?;
+        let owner = format!("{db_name}.{}", table.name.original());
+        for id in definitions.into_keys() {
+            groups.insert(id, owner.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Go `expectedAffinityGroups`: the affinity group IDs that the table
+/// metadata in `meta` expects, mapped to the name of the table that owns
+/// each group.
+fn expected_affinity_groups(meta: &dyn FlashbackMetaReader) -> Result<BTreeMap<String, String>, DdlPlanError> {
+    let mut groups = BTreeMap::new();
+    for db in meta.databases()? {
+        collect_database_affinity_groups(meta, db.id, db.name.original(), &mut groups)?;
+    }
+    Ok(groups)
+}
+
+/// Go `gcDeleteRangeJobIDs`: the IDs of the DDL jobs that still have a
+/// cleanup entry in `mysql.gc_delete_range` at the snapshot of `ts`, or now
+/// if `ts` is 0.
+fn gc_delete_range_job_ids(
+    pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    ts: u64,
+) -> Result<BTreeSet<i64>, DdlPlanError> {
+    let ctx = tikv_client::util::with_internal_source_type(
+        &tikv_client::trace::TraceContext::new(),
+        tidb_kv::INTERNAL_TXN_DDL,
+    );
+    let opts = [tidb_sqlexec::exec_option_with_snapshot(ts)];
+    let (rows, _) = pool
+        .restricted_sql_executor()
+        .exec_restricted_sql(&ctx, &opts, "select distinct job_id from mysql.gc_delete_range", &[])
+        .map_err(|error| DdlPlanError::from_mysql_error(tidb_store_driver_error::sql_query_error::mysql_error_of(error)))?;
+    Ok(rows
+        .iter()
+        .map(|row| row.first().map_or(0, tidb_datatype::Datum::get_int64))
+        .collect())
+}
+
+/// Go `isRecoverableDDLJobType`.
+fn is_recoverable_ddl_job_type(tp: tidb_model::ActionType) -> bool {
+    use tidb_model::ActionType;
+    tp == ActionType::ACTION_DROP_TABLE || tp == ActionType::ACTION_TRUNCATE_TABLE || tp == ActionType::ACTION_DROP_SCHEMA
+}
+
+/// Go `droppedSchemaBeforeCommitMeta`: the metadata snapshot immediately
+/// before a finished DROP DATABASE job's final schema diff committed, and
+/// the database in it.
+fn dropped_schema_before_commit_meta<'a>(
+    store: &'a dyn crate::cluster_ddl::SnapshotMetaAt,
+    current_meta: &dyn FlashbackCurrentMeta,
+    job: &tidb_model::Job,
+) -> Result<(SnapshotMetaReader<'a>, tidb_model::db::DBInfo), DdlPlanError> {
+    let version = match job.binlog_info.as_ref().map(|info| info.read().schema_version) {
+        Some(version) if version > 0 => version,
+        _ => return Err(unknown(format!("dropped database job {} has no final schema version", job.id))),
+    };
+    let diff = current_meta.schema_diff(version)?;
+    let consistent = diff.as_ref().is_some_and(|diff| {
+        diff.version == version
+            && diff.action_type == tidb_model::ActionType::ACTION_DROP_SCHEMA
+            && diff.schema_id == job.schema_id
+    });
+    if !consistent {
+        return Err(unknown(format!(
+            "final schema diff for dropped database job {} (version {version}) is missing or inconsistent",
+            job.id
+        )));
+    }
+    let commit_ts = store.schema_diff_commit_ts(version, current_meta.start_ts())?;
+    if commit_ts <= 1 || commit_ts <= job.start_ts {
+        return Err(unknown(format!(
+            "invalid commit timestamp {commit_ts} for dropped database job {}",
+            job.id
+        )));
+    }
+    let snap_meta = SnapshotMetaReader { store, ts: commit_ts - 1 };
+    let Some(db_info) = snap_meta.database(job.schema_id)? else {
+        return Err(unknown(format!(
+            "schema metadata missing before drop database job {} commit",
+            job.id
+        )));
+    };
+    Ok((snap_meta, db_info))
+}
+
+/// Go `droppedSchemaAffinityGroups`: the affinity group IDs and owning table
+/// names that a finished DROP DATABASE job retired, read from the metadata
+/// snapshot immediately before its final schema diff committed.
+fn dropped_schema_affinity_groups(
+    store: &dyn crate::cluster_ddl::SnapshotMetaAt,
+    current_meta: &dyn FlashbackCurrentMeta,
+    job: &tidb_model::Job,
+) -> Result<BTreeMap<String, String>, DdlPlanError> {
+    let (snap_meta, db_info) = dropped_schema_before_commit_meta(store, current_meta, job)?;
+    let mut groups = BTreeMap::new();
+    collect_database_affinity_groups(&snap_meta, job.schema_id, db_info.name.original(), &mut groups)?;
+    Ok(groups)
+}
+
+/// Go `dropSchemaRequiresStrictPD`: whether PD's affinity endpoint must be
+/// supported when verifying a finished DROP DATABASE job. Jobs finalized
+/// before #73751 have no `HasAffinityTables` flag, so they always query PD
+/// by prefix to catch groups left behind when TiDB failed to delete the
+/// group after clearing affinity (even before flashbackTS). Resolving an
+/// absent flag from pre-drop metadata lets a genuinely plain legacy drop
+/// treat `ApiNotSupported` as empty on older PD versions while failing
+/// closed if pre-drop metadata had affinity tables or cannot be verified.
+fn drop_schema_requires_strict_pd(
+    store: &dyn crate::cluster_ddl::SnapshotMetaAt,
+    current_meta: &dyn FlashbackCurrentMeta,
+    job: &tidb_model::Job,
+) -> Result<bool, DdlPlanError> {
+    let mut decoded = job.clone();
+    let args = tidb_model::get_finished_drop_schema_args(&mut decoded)
+        .map_err(|error| unknown(error.to_string()))?
+        .map(|args| args.read().clone())
+        .unwrap_or_default();
+    if args.all_dropped_table_ids.get().snapshot().is_empty() {
+        return Ok(false);
+    }
+    if let Some(has_affinity_tables) = args.has_affinity_tables.get() {
+        return Ok(has_affinity_tables);
+    }
+    let (snap_meta, _) = dropped_schema_before_commit_meta(store, current_meta, job)?;
+    Ok(snap_meta.tables(job.schema_id)?.iter().any(|table| table.affinity.is_some()))
+}
+
+/// Go `expectedRecoveredRecycleBinGroups`: the exact affinity group IDs and
+/// owning table names that a recoverable job in `mysql.gc_delete_range` at
+/// flashbackTS held when it retired its objects.
+fn expected_recovered_recycle_bin_groups(
+    store: &dyn crate::cluster_ddl::SnapshotMetaAt,
+    flashback_meta: &dyn FlashbackMetaReader,
+    current_meta: &dyn FlashbackCurrentMeta,
+    job: &tidb_model::Job,
+    single_table_group_ids: &[String],
+) -> Result<BTreeMap<String, String>, DdlPlanError> {
+    use tidb_model::ActionType;
+    match job.type_ {
+        ActionType::ACTION_DROP_TABLE | ActionType::ACTION_TRUNCATE_TABLE => {
+            let mut db_name = job.schema_name.to_utf8_lossy_go();
+            if let Some(db_info) = flashback_meta.database(job.schema_id)? {
+                if !db_info.name.original().is_empty() {
+                    db_name = db_info.name.original().to_owned();
+                }
+            }
+            let mut table_name = job.table_name.to_utf8_lossy_go();
+            if let Some(table) = job.binlog_info.as_ref().and_then(|info| info.read().table_info.clone()) {
+                let name = table.read().name.original().to_owned();
+                if !name.is_empty() {
+                    table_name = name;
+                }
+            }
+            let owner = if db_name.is_empty() { table_name } else { format!("{db_name}.{table_name}") };
+            Ok(single_table_group_ids.iter().map(|id| (id.clone(), owner.clone())).collect())
+        }
+        ActionType::ACTION_DROP_SCHEMA => dropped_schema_affinity_groups(store, current_meta, job),
+        _ => Ok(BTreeMap::new()),
+    }
+}
+
+/// Go `flashbackAffinityDiffs`: the tables whose schema diffs during
+/// [flashbackTS, now) may have created affinity groups.
+#[derive(Default)]
+pub(crate) struct FlashbackAffinityDiffs {
+    alter_affinity_table_ids: BTreeSet<i64>,
+    truncate_partition_table_ids: BTreeSet<i64>,
+}
+
+impl FlashbackAffinityDiffs {
+    /// Go `flashbackAffinityDiffs.record`.
+    pub(crate) fn record(&mut self, diff: &tidb_model::SchemaDiff) {
+        if diff.table_id <= 0 {
+            return;
+        }
+        match diff.action_type {
+            tidb_model::ActionType::ACTION_ALTER_TABLE_AFFINITY => {
+                self.alter_affinity_table_ids.insert(diff.table_id);
+            }
+            tidb_model::ActionType::ACTION_TRUNCATE_TABLE_PARTITION => {
+                self.truncate_partition_table_ids.insert(diff.table_id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Go `flashbackAffinityDiffs.mayHaveCreatedGroup`.
+    fn may_have_created_group(&self, table_id: i64, had_pre_drop_affinity: bool) -> bool {
+        if self.alter_affinity_table_ids.contains(&table_id) {
+            return true;
+        }
+        had_pre_drop_affinity && self.truncate_partition_table_ids.contains(&table_id)
+    }
+}
+
+/// Go `reconcileFlashbackDeleteRangeAffinityGroups`'s results.
+#[derive(Default)]
+struct DeleteRangeAffinityReconcile {
+    extra_retired: BTreeMap<String, String>,
+    orphaned: Vec<String>,
+    pd_prefix_groups: tidb_domain_affinity::AffinityGroupStates,
+    loaded_pd_prefix: bool,
+    pd_prefix_err: Option<PdHttpError>,
+}
+
+fn cannot_verify(error: &PdHttpError) -> DdlPlanError {
+    unknown(format!("cannot verify affinity groups in PD, can't do flashback: {error}"))
+}
+
+/// Go `reconcileFlashbackDeleteRangeAffinityGroups`: the affinity group
+/// consequences of rolling `mysql.gc_delete_range` back to flashbackTS:
+///   - orphaned: groups that delete-range GC could clean up for jobs in
+///     (jobsNow \ jobsBefore) which were not live at flashbackTS and are not
+///     covered by any cleanup entry restored at flashbackTS;
+///   - extraRetired: groups of recycle-bin jobs in (jobsBefore \ jobsNow)
+///     that were recovered after flashbackTS and remain within the GC
+///     recovery window, so post-flashback RECOVER/FLASHBACK expects their PD
+///     groups to still exist.
+///
+/// Callers must have already verified now ⊆ before, so any group absent
+/// from before is also absent from now.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_flashback_delete_range_affinity_groups(
+    pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    store: &dyn crate::cluster_ddl::SnapshotMetaAt,
+    flashback_meta: &dyn FlashbackMetaReader,
+    current_meta: &dyn FlashbackCurrentMeta,
+    flashback_ts: u64,
+    before: &BTreeMap<String, String>,
+    affinity_diffs: &FlashbackAffinityDiffs,
+) -> Result<DeleteRangeAffinityReconcile, DdlPlanError> {
+    let mut out = DeleteRangeAffinityReconcile::default();
+    let jobs_now = gc_delete_range_job_ids(pool, 0)?;
+    let jobs_before = gc_delete_range_job_ids(pool, flashback_ts)?;
+    if jobs_now.is_empty() && jobs_before.is_empty() {
+        return Ok(out);
+    }
+
+    let codec = tidb_ddl_label::CodecV1;
+    let mut lost: Vec<String> = Vec::with_capacity(jobs_now.len());
+    let mut lost_drop_schema_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut strict_drop_schema_pd = false;
+    for id in &jobs_now {
+        if jobs_before.contains(id) {
+            continue;
+        }
+        // GC cannot clean up the groups of a job without history either.
+        let Some(job) = current_meta.history_ddl_job(*id)? else {
+            continue;
+        };
+        let (ids, dropped_schema_ids) = inspect_retired_affinity_targets(&codec, &job).map_err(unknown)?;
+        lost.extend(ids);
+        if !dropped_schema_ids.is_empty() {
+            if drop_schema_requires_strict_pd(store, current_meta, &job)? {
+                strict_drop_schema_pd = true;
+            }
+            lost_drop_schema_ids.extend(dropped_schema_ids);
+        }
+    }
+    if !lost_drop_schema_ids.is_empty() {
+        match tidb_domain_affinity::get_existing_groups_by_prefix(&affinity_group_id_prefix(&codec)) {
+            Err(error) => {
+                if strict_drop_schema_pd || !matches!(error, PdHttpError::ApiNotSupported(_)) {
+                    return Err(cannot_verify(&error));
+                }
+                // Older PD without the affinity endpoint cannot hold leftover
+                // groups for plain legacy DROP DATABASE jobs, but record the
+                // error so any remaining retired or orphan check fails closed
+                // without a second PD request.
+                out.pd_prefix_err = Some(error);
+                out.loaded_pd_prefix = true;
+            }
+            Ok(groups) => {
+                out.loaded_pd_prefix = true;
+                for group_id in groups.keys() {
+                    if match_drop_schema_affinity_group_id(&codec, group_id, &lost_drop_schema_ids, true) {
+                        lost.push(group_id.clone());
+                    }
+                }
+                out.pd_prefix_groups = groups;
+            }
+        }
+    }
+
+    let mut orphaned: Vec<String> = lost.into_iter().filter(|id| !before.contains_key(id)).collect();
+    orphaned.sort();
+    orphaned.dedup();
+
+    let mut covered: BTreeSet<String> = BTreeSet::new();
+    let mut gc_safe_point = None;
+    for id in &jobs_before {
+        let stayed = jobs_now.contains(id);
+        if stayed && orphaned.is_empty() {
+            continue;
+        }
+        // A job without history retires no affinity target.
+        let Some(job) = current_meta.history_ddl_job(*id)? else {
+            continue;
+        };
+        let (ids, dropped_schema_ids) = inspect_retired_affinity_targets(&codec, &job).map_err(unknown)?;
+        if ids.is_empty() && dropped_schema_ids.is_empty() {
+            continue;
+        }
+        let mut recovered_in_gc_window = false;
+        let mut rec_affinity_table_ids: Option<BTreeSet<i64>> = None;
+        if !stayed && is_recoverable_ddl_job_type(job.type_) {
+            let safe_point = match gc_safe_point {
+                Some(safe_point) => safe_point,
+                None => {
+                    let safe_point = crate::cluster_ddl::get_gc_safe_point(pool)?;
+                    gc_safe_point = Some(safe_point);
+                    safe_point
+                }
+            };
+            if tidb_gcutil::validate_snapshot_with_gc_safe_point(
+                crate::cluster_ddl::get_recover_snapshot_ts(&job),
+                safe_point,
+            )
+            .is_ok()
+            {
+                recovered_in_gc_window = true;
+                let rec_groups =
+                    expected_recovered_recycle_bin_groups(store, flashback_meta, current_meta, &job, &ids)?;
+                if !rec_groups.is_empty() && !dropped_schema_ids.is_empty() && !orphaned.is_empty() {
+                    rec_affinity_table_ids = Some(BTreeSet::new());
+                }
+                for (gid, owner) in rec_groups {
+                    if let Some(table_ids) = rec_affinity_table_ids.as_mut() {
+                        if let Some((table_id, _, _)) = parse_affinity_group_id(&codec, &gid) {
+                            table_ids.insert(table_id);
+                        }
+                    }
+                    if !before.contains_key(&gid) {
+                        out.extra_retired.insert(gid.clone(), owner);
+                    }
+                    covered.insert(gid);
+                }
+            }
+        }
+        covered.extend(ids);
+        if !dropped_schema_ids.is_empty() && !orphaned.is_empty() {
+            let dropped_set: BTreeSet<i64> = dropped_schema_ids.into_iter().collect();
+            for gid in &orphaned {
+                if covered.contains(gid) {
+                    continue;
+                }
+                if !match_drop_schema_affinity_group_id(&codec, gid, &dropped_set, true) {
+                    continue;
+                }
+                // A recovered DROP DATABASE still covers pre-flashbackTS
+                // leftover PD groups matched by its AllDroppedTableIDs, but
+                // must not cover groups created after flashbackTS via
+                // affinity-mutating DDLs. TRUNCATE PARTITION only creates PD
+                // groups when Affinity != nil, so without ALTER TABLE ...
+                // AFFINITY a pre-drop plain table cannot create a new group
+                // during truncate.
+                if recovered_in_gc_window {
+                    let Some((table_id, _, _)) = parse_affinity_group_id(&codec, gid) else {
+                        continue;
+                    };
+                    let had_pre_drop_affinity =
+                        rec_affinity_table_ids.as_ref().is_some_and(|ids| ids.contains(&table_id));
+                    if affinity_diffs.may_have_created_group(table_id, had_pre_drop_affinity) {
+                        continue;
+                    }
+                }
+                covered.insert(gid.clone());
+            }
+        }
+    }
+
+    orphaned.retain(|id| !covered.contains(id));
+    out.orphaned = orphaned;
+    Ok(out)
+}
+
+/// Go `checkFlashbackAffinityGroups`: rejects FLASHBACK CLUSTER when the
+/// affinity groups in PD would no longer match the table metadata or
+/// recycle-bin state restored by it. Flashback restores the metadata and
+/// `mysql.gc_delete_range`, which holds the delayed cleanup of the groups
+/// retired by DROP/TRUNCATE, but not PD.
+///
+/// PD is asked at most once (excluding transient retries): by prefix when a
+/// post-flashback DROP DATABASE that participates in GC affinity cleanup
+/// would lose its cleanup entry (reusing that snapshot for remaining
+/// checks), or by group IDs when retired or orphan candidate groups must be
+/// verified. Pre-existing divergence for groups expected at both endpoints
+/// is neither checked nor repaired here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_flashback_affinity_groups(
+    pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    store: &dyn crate::cluster_ddl::SnapshotMetaAt,
+    flashback_meta: &dyn FlashbackMetaReader,
+    current_meta: &dyn FlashbackCurrentMeta,
+    flashback_ts: u64,
+    flashback_ts_string: &str,
+    affinity_diffs: &FlashbackAffinityDiffs,
+) -> Result<(), DdlPlanError> {
+    let before = expected_affinity_groups(flashback_meta).map_err(|error| {
+        unknown(format!("Get history affinity groups failed, can't do flashback: {error}"))
+    })?;
+    let now = expected_affinity_groups(current_meta)?;
+    let changed_err = |table: &str| {
+        unknown(format!(
+            "Detected affinity changes of table {table} during [{flashback_ts_string}, now), can't do flashback"
+        ))
+    };
+    for (id, table) in &now {
+        if !before.contains_key(id) {
+            return Err(changed_err(table));
+        }
+    }
+
+    let mut retired_owners: BTreeMap<String, String> = before
+        .iter()
+        .filter(|(id, _)| !now.contains_key(*id))
+        .map(|(id, table)| (id.clone(), table.clone()))
+        .collect();
+    let reconciled = reconcile_flashback_delete_range_affinity_groups(
+        pool,
+        store,
+        flashback_meta,
+        current_meta,
+        flashback_ts,
+        &before,
+        affinity_diffs,
+    )?;
+    retired_owners.extend(reconciled.extra_retired);
+    let retired: Vec<String> = retired_owners.keys().cloned().collect();
+    let orphaned = reconciled.orphaned;
+    if retired.is_empty() && orphaned.is_empty() {
+        return Ok(());
+    }
+    if let Some(error) = &reconciled.pd_prefix_err {
+        return Err(cannot_verify(error));
+    }
+
+    let existing = if reconciled.loaded_pd_prefix {
+        reconciled.pd_prefix_groups
+    } else {
+        let ids: Vec<String> = retired.iter().chain(&orphaned).cloned().collect();
+        tidb_domain_affinity::get_existing_groups(&ids).map_err(|error| cannot_verify(&error))?
+    };
+    for id in &retired {
+        if !existing.contains_key(id) {
+            return Err(changed_err(&retired_owners[id]));
+        }
+    }
+    for id in &orphaned {
+        if existing.contains_key(id) {
+            return Err(unknown(format!(
+                "Detected affinity group {id} dropped during [{flashback_ts_string}, now) and still waiting for cleanup, can't do flashback"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -862,4 +1437,258 @@ mod tests {
         assert!(!held(), "an incompatible GC leader deletes it now");
     }
 
+    /// Go `stubFlashbackMetaReader`.
+    #[derive(Default)]
+    struct StubFlashbackMetaReader {
+        dbs: Vec<tidb_model::db::DBInfo>,
+        iter_err: Option<String>,
+        history_jobs: BTreeMap<i64, tidb_model::Job>,
+        history_errs: BTreeMap<i64, String>,
+        schema_diffs: BTreeMap<i64, Option<tidb_model::SchemaDiff>>,
+    }
+
+    impl FlashbackMetaReader for StubFlashbackMetaReader {
+        fn databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
+            match &self.iter_err {
+                Some(error) => Err(unknown(error.clone())),
+                None => Ok(self.dbs.clone()),
+            }
+        }
+
+        fn tables(&self, _: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
+            Ok(Vec::new())
+        }
+
+        fn database(&self, _: i64) -> Result<Option<tidb_model::db::DBInfo>, DdlPlanError> {
+            Ok(None)
+        }
+    }
+
+    impl FlashbackCurrentMeta for StubFlashbackMetaReader {
+        fn schema_diff(&self, version: i64) -> Result<Option<tidb_model::SchemaDiff>, DdlPlanError> {
+            Ok(self.schema_diffs.get(&version).cloned().flatten())
+        }
+
+        fn history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError> {
+            match self.history_errs.get(&job_id) {
+                Some(error) => Err(unknown(error.clone())),
+                None => Ok(self.history_jobs.get(&job_id).cloned()),
+            }
+        }
+
+        fn start_ts(&self) -> u64 {
+            0
+        }
+    }
+
+    /// Go `stubFlashbackDeleteRangeContext`: `mysql.gc_delete_range`'s job
+    /// IDs now and at the snapshot.
+    #[derive(Clone, Default)]
+    struct StubFlashbackDeleteRange {
+        jobs_now: Vec<i64>,
+        jobs_before: Vec<i64>,
+    }
+
+    impl tidb_sqlexec::RestrictedSqlExecutor for StubFlashbackDeleteRange {
+        fn parse_with_params(
+            &self,
+            _: &dyn tidb_sqlexec::ExecutionContext,
+            _: &str,
+            _: &[tidb_sqlescape::SqlArg<'_>],
+        ) -> tidb_sqlexec::Result<tidb_ast::Stmt> {
+            unreachable!("the check runs SQL text")
+        }
+
+        fn exec_restricted_stmt(
+            &self,
+            _: &dyn tidb_sqlexec::ExecutionContext,
+            _: &tidb_ast::Stmt,
+            _: &[tidb_sqlexec::OptionFuncAlias],
+        ) -> tidb_sqlexec::Result<(Vec<Vec<tidb_datatype::Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
+            unreachable!("the check runs SQL text")
+        }
+
+        fn exec_restricted_sql(
+            &self,
+            _: &dyn tidb_sqlexec::ExecutionContext,
+            options: &[tidb_sqlexec::OptionFuncAlias],
+            _: &str,
+            _: &[tidb_sqlescape::SqlArg<'_>],
+        ) -> tidb_sqlexec::Result<(Vec<Vec<tidb_datatype::Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
+            let mut option = tidb_sqlexec::ExecOption::default();
+            for apply in options {
+                apply(&mut option);
+            }
+            let ids = if option.snapshot_ts != 0 { &self.jobs_before } else { &self.jobs_now };
+            Ok((ids.iter().map(|id| vec![tidb_datatype::Datum::Int(*id)]).collect(), Vec::new()))
+        }
+    }
+
+    impl tidb_ddl_build::session_pool::DdlSessionPool for StubFlashbackDeleteRange {
+        fn system_session(&self) -> Box<dyn tidb_ddl_build::session_context::DdlSessionContext> {
+            unreachable!("the check reads mysql.gc_delete_range only")
+        }
+
+        fn restricted_sql_executor(&self) -> std::sync::Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
+            std::sync::Arc::new(self.clone())
+        }
+
+        fn open_sql_session(&self) -> Result<tidb_ddl_session::DdlSession, tidb_terror::MysqlError> {
+            unreachable!("the check reads mysql.gc_delete_range only")
+        }
+    }
+
+    /// Go `mockStoreWithCodec`: the snapshot reads these cases never reach.
+    struct UnreachedStore;
+
+    impl crate::cluster_ddl::SnapshotMetaAt for UnreachedStore {
+        fn table_at(&self, _: u64, _: i64, _: i64) -> Result<Option<TableInfo>, DdlPlanError> {
+            unreachable!()
+        }
+        fn auto_ids_at(&self, _: u64, _: i64, _: i64) -> Result<tidb_model::AutoIdGroup, DdlPlanError> {
+            unreachable!()
+        }
+        fn database_at(&self, _: u64, _: i64) -> Result<Option<tidb_model::db::DBInfo>, DdlPlanError> {
+            unreachable!()
+        }
+        fn tables_at(&self, _: u64, _: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
+            unreachable!()
+        }
+        fn schema_version_at(&self, _: u64) -> Result<i64, DdlPlanError> {
+            unreachable!()
+        }
+        fn schema_diff_commit_ts(&self, _: i64, _: u64) -> Result<u64, DdlPlanError> {
+            unreachable!()
+        }
+        fn databases_at(&self, _: u64) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
+            unreachable!()
+        }
+    }
+
+    fn check(
+        pool: &StubFlashbackDeleteRange,
+        flashback_meta: &StubFlashbackMetaReader,
+        current_meta: &StubFlashbackMetaReader,
+    ) -> String {
+        let error = check_flashback_affinity_groups(
+            pool,
+            &UnreachedStore,
+            flashback_meta,
+            current_meta,
+            100,
+            "2026-12-07 00:00:00",
+            &FlashbackAffinityDiffs::default(),
+        )
+        .expect_err("the check fails");
+        error.to_string()
+    }
+
+    /// Go `TestCheckFlashbackAffinityGroupsErrorPropagationAndKeyspaceFilter`
+    /// (8430b212fe5). Go's cancelled-context case has no counterpart: these
+    /// reads take no context.
+    #[test]
+    fn test_check_flashback_affinity_groups_error_propagation_and_keyspace_filter() {
+        let error = check(
+            &StubFlashbackDeleteRange::default(),
+            &StubFlashbackMetaReader {
+                iter_err: Some("injected snapshot meta failure".to_owned()),
+                ..Default::default()
+            },
+            &StubFlashbackMetaReader::default(),
+        );
+        assert!(error.contains("injected snapshot meta failure"), "{error}");
+        assert!(error.contains("Get history affinity groups failed, can't do flashback"), "{error}");
+
+        let mut drop_job = finished_job(tidb_model::ActionType::ACTION_DROP_TABLE, 55, Some("table"));
+        drop_job.id = 20;
+        drop_job.state = tidb_model::JobState::SYNCED;
+        drop_job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropTableArgs::default())));
+        let error = check(
+            &StubFlashbackDeleteRange { jobs_now: vec![10, 20], jobs_before: vec![10] },
+            &StubFlashbackMetaReader::default(),
+            &StubFlashbackMetaReader {
+                history_jobs: [(20, round_trip(drop_job))].into_iter().collect(),
+                history_errs: [(10, "injected history job read failure".to_owned())].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        assert!(error.contains("injected history job read failure"), "{error}");
+        assert!(!error.contains("still waiting for cleanup"), "{error}");
+
+        // Post-flashback DROP DATABASE fails closed if its final schema
+        // version or schema diff is missing or inconsistent.
+        let drop_schema = |id: i64, schema_version: Option<i64>| {
+            let mut job = tidb_model::Job::default();
+            job.id = id;
+            job.version = tidb_model::JobVersion::V2;
+            job.type_ = tidb_model::ActionType::ACTION_DROP_SCHEMA;
+            job.schema_id = 7;
+            job.state = tidb_model::JobState::SYNCED;
+            if let Some(schema_version) = schema_version {
+                job.binlog_info = Some(tidb_model::GoShared::new(tidb_model::HistoryInfo {
+                    schema_version,
+                    ..Default::default()
+                }));
+            }
+            job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropSchemaArgs {
+                all_dropped_table_ids: tidb_model::GoField::new(vec![70_i64].into()),
+                ..Default::default()
+            })));
+            round_trip(job)
+        };
+        let error = check(
+            &StubFlashbackDeleteRange { jobs_now: vec![30], jobs_before: Vec::new() },
+            &StubFlashbackMetaReader::default(),
+            &StubFlashbackMetaReader {
+                history_jobs: [(30, drop_schema(30, None))].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        assert!(error.contains("has no final schema version"), "{error}");
+
+        let diff = |action_type, schema_id| tidb_model::SchemaDiff {
+            version: 42,
+            action_type,
+            schema_id,
+            ..Default::default()
+        };
+        for bad_diff in [
+            None,
+            Some(diff(tidb_model::ActionType::ACTION_DROP_TABLE, 7)),
+            Some(diff(tidb_model::ActionType::ACTION_DROP_SCHEMA, 8)),
+        ] {
+            let error = check(
+                &StubFlashbackDeleteRange { jobs_now: vec![31], jobs_before: Vec::new() },
+                &StubFlashbackMetaReader::default(),
+                &StubFlashbackMetaReader {
+                    history_jobs: [(31, drop_schema(31, Some(42)))].into_iter().collect(),
+                    schema_diffs: [(42, bad_diff)].into_iter().collect(),
+                    ..Default::default()
+                },
+            );
+            assert!(error.contains("missing or inconsistent"), "{error}");
+        }
+
+        let ks1_codec = tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, 1).unwrap();
+        let dropped: BTreeSet<i64> = [10].into_iter().collect();
+        let want_table = table_group_id(&ks1_codec, 10);
+        let want_part = partition_group_id(&ks1_codec, 10, 9);
+        let candidates = [
+            "_tidb_t_10",
+            "_tidb_pt_10_p9",
+            "_tidb_ks1_t_10",
+            "_tidb_ks1_pt_10_p9",
+            "_tidb_ks2_t_10",
+            "_tidb_ks2_pt_10_p9",
+        ];
+        let matching = |match_parent_table| -> Vec<String> {
+            candidates
+                .iter()
+                .filter(|gid| match_drop_schema_affinity_group_id(&ks1_codec, gid, &dropped, match_parent_table))
+                .map(|gid| (*gid).to_owned())
+                .collect()
+        };
+        assert_eq!(matching(false), [want_table.clone()]);
+        assert_eq!(matching(true), [want_table, want_part]);
+    }
 }
