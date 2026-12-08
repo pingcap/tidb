@@ -939,6 +939,9 @@ func GetBriefBinaryPlan(p base.Plan) string {
 	if planCtx == nil {
 		return ""
 	}
+	if planCtx.GetSessionVars().StmtCtx.ReadsMaskedColumn {
+		return ""
+	}
 	flat := FlattenPhysicalPlan(plan, true)
 	return BinaryPlanStrFromFlatPlan(planCtx, flat, true)
 }
@@ -1890,6 +1893,13 @@ func IsPointGetWithPKOrUniqueKeyByAutoCommit(vars *variable.SessionVars, p base.
 
 	// check plan
 	if proj, ok := p.(*physicalop.PhysicalProjection); ok {
+		for _, expr := range proj.Exprs {
+			if hasSequenceWrite(expr) {
+				// Sequence mutations use an independent metadata transaction.
+				// Keep a real session start TS so database read-only can drain it.
+				return false
+			}
+		}
 		p = proj.Children()[0]
 	}
 
@@ -1931,6 +1941,22 @@ func IsPointGetWithPKOrUniqueKeyByAutoCommit(vars *variable.SessionVars, p base.
 	}
 }
 
+func hasSequenceWrite(expr expression.Expression) bool {
+	function, ok := expr.(*expression.ScalarFunction)
+	if !ok {
+		return false
+	}
+	if function.FuncName.L == ast.NextVal || function.FuncName.L == ast.SetVal {
+		return true
+	}
+	for _, arg := range function.GetArgs() {
+		if hasSequenceWrite(arg) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsAutoCommitTxn checks if session is in autocommit mode and not InTxn
 // used for fast plan like point get
 func IsAutoCommitTxn(vars *variable.SessionVars) bool {
@@ -1947,4 +1973,27 @@ type CompareMaterializedView struct {
 	physicalop.SimpleSchemaProducer
 
 	Statement *ast.CompareMaterializedViewStmt
+}
+
+// GetExplainRowsForPlan renders a row-format snapshot in the plan owner session.
+func GetExplainRowsForPlan(plan base.Plan) (rows [][]string) {
+	explain := &Explain{
+		TargetPlan: plan,
+		Format:     types.ExplainFormatROW,
+		Analyze:    false,
+	}
+	if plan != nil {
+		explain.SetSCtx(plan.SCtx())
+		if sctx := plan.SCtx(); sctx != nil {
+			stmtCtx := sctx.GetSessionVars().StmtCtx
+			inExplain, format := stmtCtx.InExplainStmt, stmtCtx.ExplainFormat
+			defer func() {
+				stmtCtx.InExplainStmt, stmtCtx.ExplainFormat = inExplain, format
+			}()
+		}
+	}
+	if err := explain.RenderResult(); err != nil {
+		return rows
+	}
+	return explain.Rows
 }

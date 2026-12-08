@@ -50,9 +50,15 @@ const (
 	BRInsertDeleteRangeSQLValue  = insertDeleteRangeSQLValue
 )
 
+// defaultBatchInsertDeleteRangeSize is the default of batchInsertDeleteRangeSize.
+// Every batch is a statement and a transaction of its own, so small batches make dropping a schema
+// with many tables or partitions slow. Dropping a table already inserts all its partitions, up to
+// 8192, in one statement.
+const defaultBatchInsertDeleteRangeSize = 8192
+
 var (
 	// batchInsertDeleteRangeSize is the maximum size for each batch insert statement in the delete-range.
-	batchInsertDeleteRangeSize = 256
+	batchInsertDeleteRangeSize = defaultBatchInsertDeleteRangeSize
 )
 
 type delRangeManager interface {
@@ -61,6 +67,9 @@ type delRangeManager interface {
 	// removeFromGCDeleteRange removes the deleting table job from gc_delete_range table by jobID and tableID.
 	// It's use for recover the table that was mistakenly deleted.
 	removeFromGCDeleteRange(ctx context.Context, jobID int64) error
+	// removeFromGCDeleteRangeWithSession removes the deleting table job from gc_delete_range
+	// using the caller's session so it participates in the caller's transaction.
+	removeFromGCDeleteRangeWithSession(ctx context.Context, sctx sessionctx.Context, jobID int64) error
 	start()
 	clear()
 }
@@ -145,8 +154,12 @@ func (dr *delRange) removeFromGCDeleteRange(ctx context.Context, jobID int64) er
 		return errors.Trace(err)
 	}
 	defer dr.sessPool.Put(sctx)
-	err = util.RemoveMultiFromGCDeleteRange(ctx, sctx, jobID)
-	return errors.Trace(err)
+	return dr.removeFromGCDeleteRangeWithSession(ctx, sctx, jobID)
+}
+
+// removeFromGCDeleteRangeWithSession implements delRangeManager interface.
+func (*delRange) removeFromGCDeleteRangeWithSession(ctx context.Context, sctx sessionctx.Context, jobID int64) error {
+	return errors.Trace(util.RemoveMultiFromGCDeleteRange(ctx, sctx, jobID))
 }
 
 // start implements delRangeManager interface.

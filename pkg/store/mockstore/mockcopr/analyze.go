@@ -229,10 +229,6 @@ func (h coprHandler) handleAnalyzeColumnsReq(req *coprocessor.Request, analyzeRe
 	if pkID != -1 {
 		builder.PkBuilder = statistics.NewSortedBuilder(sctx.GetSessionVars().StmtCtx, builder.MaxBucketSize, pkID, types.NewFieldType(mysql.TypeBlob), statistics.Version1)
 	}
-	if colReq.CmsketchWidth != nil && colReq.CmsketchDepth != nil {
-		builder.CMSketchWidth = *colReq.CmsketchWidth
-		builder.CMSketchDepth = *colReq.CmsketchDepth
-	}
 	collectors, pkBuilder, err := builder.CollectColumnStats()
 	if err != nil {
 		return nil, errors.Trace(err)
