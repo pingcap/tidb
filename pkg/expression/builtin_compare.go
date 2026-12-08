@@ -1604,7 +1604,8 @@ func matchRefineRule3Pattern(conEvalType types.EvalType, exprType *types.FieldTy
 }
 
 // handleDurationTypeComparisonForNullEq handles comparisons between a duration type column and a non-duration type constant.
-// If the constant cannot be cast to a duration type and the comparison operator is `<=>`, the expression is rewritten as `0 <=> 1`.
+// If the constant cannot be cast to a duration type and the comparison operator is `<=>`, the expression is rewritten as
+// `0 <=> 1` unless masking still needs its column dependency.
 // This is necessary to maintain compatibility with MySQL behavior under the following conditions:
 //  1. When a duration type column is compared with a non-duration type constant, MySQL casts the duration column to the non-duration type.
 //     This cast prevents the use of indexes on the duration column. In TiDB, we instead cast the non-duration type constant to the duration type.
@@ -1648,6 +1649,15 @@ func (c *compareFunctionClass) handleDurationTypeComparisonForNullEq(ctx BuildCo
 		return nil, err
 	}
 	if isNull {
+		if skipNotNullFolding(ctx) {
+			// Preserve the dependency until masking rebuilds the comparison.
+			// ISNULL(arg) <=> NULL stays false even when arg itself is NULL.
+			if arg0IsCon {
+				arg0 = arg1
+			}
+			arg0, err = NewFunction(ctx, ast.IsNull, types.NewFieldType(mysql.TypeTiny), arg0)
+			return []Expression{arg0, NewNull()}, err
+		}
 		return []Expression{NewZero(), NewOne()}, nil
 	}
 	return nil, nil
@@ -1889,7 +1899,9 @@ func (c *compareFunctionClass) refineArgsByUnsignedFlag(ctx BuildContext, args [
 				if i == 1 {
 					op = symmetricOp[c.op]
 				}
-				if (op == opcode.EQ && colNotNull) || op == opcode.NullEQ {
+				// Masking may change signedness, so keep the column dependency
+				// until the policy is substituted, even for NULL-safe comparisons.
+				if (op == opcode.EQ && colNotNull) || (op == opcode.NullEQ && keepNotNull) {
 					if _, err := types.ConvertUintToInt(uint64(v), types.IntegerSignedUpperBound(col.RetType.GetType()), col.RetType.GetType()); err != nil {
 						args[i], args[1-i] = NewOne(), NewZero()
 						return args
