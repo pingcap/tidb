@@ -63,6 +63,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - fa3d56e6c65 (`prepareSplitPoliciesForTable` / `applySplitPoliciesForTable`): region split policies (`SPLIT ... BETWEEN ... AND ... REGIONS n`) are recorded on the table and printed back, but table creation and ADD INDEX never apply them (`tidb-ddl/src/pre_split.rs` splits only by shard bits); Go master converts the persisted bounds to the column types in the policy's time zone and splits by them.
 - cbfe9c66f17 (`createTencentCOSCred`): an S3 endpoint on Tencent COS (`myqcloud.com`, `tencentcos.cn`) takes CVM-role credentials, and one on Aliyun (`aliyuncs.com`) falls back to RAM-role credentials (`newOssRAMCredentialsProvider`); `tidb-objstore/src/s3client.rs::credentials` has only the AWS chain.
 - 11a74344310 (`isSystemSchemaInNextGen` / `isSystemTableInNextGen`, `metadef.IsBuiltinSystemTable`): NextGen refuses DROP DATABASE mysql/sys and DROP, TRUNCATE, RENAME, PARTITION BY and EXCHANGE PARTITION of a built-in `mysql.*` table, by canonical name (a legacy keyspace's tables have non-reserved IDs); Rust has only the classic `mysql.tidb` / `gc_delete_range*` / `workload_schema` guards (`tidb-ddl-build/src/table_lifecycle.rs::check_drop_object`), so none of the NextGen refusals happen.
+- f0a0a80a340 (`RegionCacheHandler`, `/regions/cache/status` and `/regions/cache/refresh`): needs client-go's store-cache refresh (`tikv/store_cache_refresh.go`, `locate/region_cache_store_refresh.go`: `GetStoreCacheStatus` / `StartRefreshStoreCache`), which client-rust lacks; port it there first.
 - Deliberate divergence: GRANT ... REQUIRE TOKEN_ISSUER alone stores `{}` where Go stores `''` (Go then fails SHOW CREATE USER and panics in SHOW GRANTS); both load as REQUIRE NONE.
 
 ## Candidates (unverified)
@@ -76,7 +77,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - ab79433f43c 2026-07-29 5/6 importer, mydump: preload small parquet files in a single read (#68250)
 - 788ad51619d 2026-10-10 5/6 objstore: retry transient OSS credential fetch failures and make them retryable in IMPORT 
 - 9fed09dc9d5 2026-07-17 49/60 session: support starter bootstrap file (#69525)
-- f0a0a80a340 2026-10-30 22/28 server: RegionCache status/refresh HTTP APIs after TiKV leader eviction (#71179)
 - f8848b3cf13 2026-08-03 87/112 inference: add runtime and EMBED_TEXT support (#70139)
 - b36863fbed7 2026-07-22 52/69 inference: add embedding provider foundation (#69903)
 - f8ed56a44b8 2026-11-23 72/96 importinto: add SHOW RAW IMPORT JOB(S) for machine-readable stats (#66502)
