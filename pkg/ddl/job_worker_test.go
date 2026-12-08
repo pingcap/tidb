@@ -262,7 +262,7 @@ func TestJobNeedGC(t *testing.T) {
 func TestTiFlashNgramBloomOwner(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(1))
 	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("create table test.t (a text, b text)")
+	tk.MustExec("create table test.t (a text, b text, c varchar(2))")
 	tk.MustExec("alter table test.t set tiflash replica 1")
 	old := getClonedTableInfoFromDomain(t, "test", "t", dom)
 	db, ok := dom.InfoSchema().SchemaByName(pmodel.NewCIStr("test"))
@@ -293,6 +293,17 @@ func TestTiFlashNgramBloomOwner(t *testing.T) {
 	args := &model.ModifyTiFlashNgramBloomArgs{ColumnID: old.Columns[0].ID, GramSize: 3}
 	err = dom.DDLExecutor().(ddl.ExecutorForTest).DoDDLJobWrapper(ctx, ddl.NewJobWrapperWithArgs(job, args, true))
 	require.ErrorContains(t, err, "public, non-generated string column")
+	require.Equal(t, ver, dom.InfoSchema().SchemaMetaVersion())
+	// Bypass the SQL executor to verify the owner also rejects impossible gram sizes.
+	ctx.SetValue(sessionctx.QueryString, set+"c gram_size 3")
+	job = &model.Job{
+		Version: model.GetJobVerInUse(), Type: model.ActionModifyTiFlashNgramBloom,
+		SchemaID: db.ID, SchemaName: db.Name.L, TableID: old.ID, TableName: old.Name.L,
+		BinlogInfo: &model.HistoryInfo{},
+	}
+	args = &model.ModifyTiFlashNgramBloomArgs{ColumnID: old.Columns[2].ID, GramSize: 3}
+	err = dom.DDLExecutor().(ddl.ExecutorForTest).DoDDLJobWrapper(ctx, ddl.NewJobWrapperWithArgs(job, args, true))
+	require.ErrorContains(t, err, "length must be at least GRAM_SIZE")
 	require.Equal(t, ver, dom.InfoSchema().SchemaMetaVersion())
 	tk.MustQuery(bloomConfig).Check(testkit.Rows("t a 2", "t b 2"))
 }

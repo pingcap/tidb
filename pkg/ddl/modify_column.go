@@ -300,14 +300,21 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
-	// A row reorganization replaces the column ID. Never transfer the configuration by name.
-	if job.SchemaState == model.StateNone && (args.ModifyColumnType == model.ModifyTypeReorg ||
-		args.ModifyColumnType == model.ModifyTypePrecheck || !types.IsString(args.Column.GetType()) || args.Column.IsGenerated()) {
+	if job.SchemaState == model.StateNone {
 		for _, cfg := range tblInfo.TiFlashNgramBloom {
-			if cfg.ColumnID == oldCol.ID {
-				job.State = model.JobStateCancelled
-				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("UNSET TIFLASH NGRAM_BLOOM before rebuilding the column")
+			if cfg.ColumnID != oldCol.ID {
+				continue
 			}
+			// A row reorganization can replace the column ID. Never transfer settings by name.
+			if args.ModifyColumnType == model.ModifyTypeReorg || args.ModifyColumnType == model.ModifyTypePrecheck ||
+				!isNgramBloomColumn(args.Column) || ngramBloomColumnTooShort(args.Column, cfg.GramSize) {
+				job.State = model.JobStateCancelled
+				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("UNSET TIFLASH NGRAM_BLOOM before rebuilding or changing the column to an unsupported type or length")
+			}
+			if args.Column.GetCollate() != oldCol.GetCollate() {
+				warnNgramBloomCollation(job, args.Column.Name.O, args.Column.GetCollate())
+			}
+			break
 		}
 	}
 

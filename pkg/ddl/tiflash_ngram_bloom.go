@@ -16,6 +16,7 @@ package ddl
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -25,12 +26,36 @@ import (
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 )
 
 // BR filters replica DDL and restores placement separately. Carry the trusted
 // request source to the DDL owner without changing the SET/UNSET job arguments.
 const ngramBloomRestore = "tiflash_ngram_bloom_restore"
+
+// Match the stored types accepted by TiFlash's LIKE filter parser. IsString
+// also accepts an unspecified type, which cannot produce a summary.
+func isNgramBloomColumn(col *model.ColumnInfo) bool {
+	tp := col.GetType()
+	return !col.Hidden && !col.IsGenerated() && (types.IsTypeChar(tp) || types.IsTypeVarchar(tp) || types.IsTypeBlob(tp))
+}
+
+func ngramBloomColumnTooShort(col *model.ColumnInfo, size uint64) bool {
+	return col.GetFlen() != types.UnspecifiedLength && col.GetFlen() < int(size)
+}
+
+// Report the owner's actual collation, which can change after job submission.
+// LIKE (including LOWER(column) LIKE) needs a negative binary collation ID.
+func warnNgramBloomCollation(job *model.Job, column, collation string) {
+	switch collation {
+	case "binary", "utf8_bin", "utf8mb4_bin":
+		if collate.NewCollationEnabled() {
+			return
+		}
+	}
+	job.Warning = toTError(fmt.Errorf("TiFlash NGRAM_BLOOM on column %s (default collation %s): LIKE pruning requires the new collation protocol with binary, utf8_bin or utf8mb4_bin. Ordinary LIKE may not use the summaries even when built, incurring extra write CPU and storage costs", column, collation))
+}
 
 func checkTiFlashNgramBloom(tbl *model.TableInfo, col *model.ColumnInfo, size uint64, restoring bool) error {
 	if tbl.TempTableType != model.TempTableNone {
@@ -40,12 +65,15 @@ func checkTiFlashNgramBloom(tbl *model.TableInfo, col *model.ColumnInfo, size ui
 		return dbterror.ErrOptOnCacheTable.GenWithStackByArgs("TIFLASH NGRAM_BLOOM")
 	}
 	if tbl.IsView() || tbl.IsSequence() || col == nil || col.State != model.StatePublic ||
-		col.Hidden || col.IsGenerated() || !types.IsString(col.GetType()) {
+		!isNgramBloomColumn(col) {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("TIFLASH NGRAM_BLOOM requires a public, non-generated string column")
 	}
 	if size != 0 {
 		if size != 2 && size != 3 {
 			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM GRAM_SIZE must be 2 or 3")
+		}
+		if ngramBloomColumnTooShort(col, size) {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM column length must be at least GRAM_SIZE")
 		}
 		if !restoring && (tbl.TiFlashReplica == nil || tbl.TiFlashReplica.Count == 0) {
 			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("NGRAM_BLOOM requires a configured TiFlash replica")
@@ -97,9 +125,13 @@ func onModifyTiFlashNgramBloom(jobCtx *jobContext, job *model.Job) (ver int64, e
 	}
 	// Resolve by the original ID on the owner. A same-name replacement is a different column.
 	_, restoring := job.GetSessionVars(ngramBloomRestore)
-	if err = checkTiFlashNgramBloom(tbl, tbl.FindColumnByID(args.ColumnID), args.GramSize, restoring); err != nil {
+	col := tbl.FindColumnByID(args.ColumnID)
+	if err = checkTiFlashNgramBloom(tbl, col, args.GramSize, restoring); err != nil {
 		job.State = model.JobStateCancelled
 		return 0, err
+	}
+	if args.GramSize != 0 && !restoring {
+		warnNgramBloomCollation(job, col.Name.O, col.GetCollate())
 	}
 	configs := tbl.TiFlashNgramBloom
 	pos, found := slices.BinarySearchFunc(configs, args.ColumnID, func(c model.TiFlashNgramBloomColumn, id int64) int {

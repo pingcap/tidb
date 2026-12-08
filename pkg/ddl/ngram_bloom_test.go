@@ -16,6 +16,7 @@ package ddl_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/errno"
@@ -26,11 +27,74 @@ import (
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/util/collate"
+	"github.com/pingcap/tidb/pkg/util/gcutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 const bloomConfig = "select table_name,column_name,gram_size from information_schema.tiflash_ngram_bloom where table_schema='test' order by 1,2"
+
+func TestTiFlashNgramBloomCollationWarning(t *testing.T) {
+	store, _ := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(1))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	defer collate.SetNewCollationEnabledForTest(collate.NewCollationEnabled())
+	collate.SetNewCollationEnabledForTest(true)
+	tk.MustExec(`create table t(
+		a text collate utf8mb4_general_ci, b text collate utf8mb4_unicode_ci,
+		c text, d varchar(30) charset utf8 collate utf8_bin, e char(3),
+		f binary(5), g varbinary(4), h blob, i varchar(30) charset latin1 collate latin1_bin,
+		j varchar(2), k binary(1), l enum('abc'), m set('xyz'), n json, v text as (lower(c))
+	) charset utf8mb4 collate utf8mb4_bin`)
+	tk.MustExec("alter table t set tiflash replica 1")
+	const set = "alter table t set tiflash ngram_bloom on column "
+	for col, collation := range map[string]string{"a": "utf8mb4_general_ci", "b": "utf8mb4_unicode_ci", "i": "latin1_bin"} {
+		tk.MustExec(set + col + " gram_size 3")
+		tk.MustQuery("show warnings").MultiCheckContain([]string{"Warning", collation, "binary, utf8_bin or utf8mb4_bin", "Ordinary LIKE", "write CPU and storage"})
+		tk.MustExec("alter table t unset tiflash ngram_bloom on column " + col)
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+	}
+	for _, col := range []string{"c", "d", "e", "f", "g", "h"} {
+		tk.MustExec(set + col + " gram_size 3")
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+	}
+	for _, col := range []string{"j", "k"} {
+		tk.MustContainErrMsg(set+col+" gram_size 3", "length must be at least GRAM_SIZE")
+	}
+	tk.MustExec(set + "j gram_size 2")
+	for _, col := range []string{"l", "m", "n", "v"} {
+		tk.MustContainErrMsg(set+col+" gram_size 3", "public, non-generated string column")
+	}
+	collate.SetNewCollationEnabledForTest(false)
+	tk.MustExec(set + "c gram_size 3")
+	tk.MustQuery("show warnings").CheckContain("new collation protocol")
+}
+
+func TestTiFlashNgramBloomModifyColumn(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(1))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a char(10)) charset utf8mb4 collate utf8mb4_bin")
+	tk.MustExec("alter table t set tiflash replica 1")
+	tk.MustExec("alter table t set tiflash ngram_bloom on column a gram_size 3")
+	before := getClonedTableInfoFromDomain(t, "test", "t", dom)
+	tk.MustExec("alter table t modify a varchar(20) collate utf8mb4_general_ci")
+	tk.MustQuery("show warnings").CheckContain("default collation utf8mb4_general_ci")
+	tk.MustExec("alter table t convert to character set utf8mb4 collate utf8mb4_unicode_ci")
+	tk.MustQuery("show warnings").CheckContain("default collation utf8mb4_unicode_ci")
+	tk.MustContainErrMsg("alter table t modify a varchar(2)", "UNSET TIFLASH NGRAM_BLOOM")
+	tk.MustContainErrMsg("alter table t modify a char(20)", "UNSET TIFLASH NGRAM_BLOOM")
+	after := getClonedTableInfoFromDomain(t, "test", "t", dom)
+	require.Equal(t, before.Columns[0].ID, after.Columns[0].ID)
+	require.Equal(t, before.TiFlashNgramBloom, after.TiFlashNgramBloom)
+	require.Equal(t, "utf8mb4_unicode_ci", after.Columns[0].GetCollate())
+	tk.MustExec("alter table t unset tiflash ngram_bloom on column a")
+	tk.MustExec("alter table t modify a char(20)")
+	rebuilt := getClonedTableInfoFromDomain(t, "test", "t", dom)
+	require.NotEqual(t, before.Columns[0].ID, rebuilt.Columns[0].ID)
+	require.Empty(t, rebuilt.TiFlashNgramBloom)
+}
 
 func TestTiFlashNgramBloomDDL(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(1))
@@ -110,6 +174,92 @@ func TestTiFlashNgramBloomDDL(t *testing.T) {
 	tk.MustExec("grant alter on test.t to reader@'%'")
 	reader.MustExec(set + "2")
 	reader.MustQuery(bloomConfig).Check(testkit.Rows("t a 2"))
+}
+
+func TestTiFlashNgramBloomLogicalRestore(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(1))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(obsolete int, `a``b` text, c text) collate utf8mb4_bin")
+	tk.MustExec("alter table t drop column obsolete")
+	tk.MustExec("alter table t set tiflash replica 1")
+	tk.MustExec("alter table t set tiflash ngram_bloom on column `a``b` gram_size 3")
+	tk.MustExec("alter table t set tiflash ngram_bloom on column c gram_size 2")
+	before := getClonedTableInfoFromDomain(t, "test", "t", dom)
+	create := tk.MustQuery("show create table t").Rows()[0][1].(string)
+	// Export names so the replay resolves the new column IDs.
+	replay := tk.MustQuery("select concat('ALTER TABLE `', replace(table_schema,'`','``'), '`.`', replace(table_name,'`','``'), " +
+		"'` SET TIFLASH NGRAM_BLOOM ON COLUMN `', replace(column_name,'`','``'), '` GRAM_SIZE ', gram_size) " +
+		"from information_schema.tiflash_ngram_bloom where table_schema='test' and table_name='t'").Rows()
+	tk.MustExec("drop table t")
+	tk.MustExec(create)
+	tk.MustQuery(bloomConfig).Check(testkit.Rows())
+	tk.MustExec("alter table t set tiflash replica 1")
+	for _, row := range replay {
+		tk.MustExec(row[0].(string))
+	}
+	tk.MustQuery(bloomConfig).Check(testkit.Rows("t a`b 3", "t c 2"))
+	after := getClonedTableInfoFromDomain(t, "test", "t", dom)
+	require.NotEqual(t, before.TiFlashNgramBloom[0].ColumnID, after.TiFlashNgramBloom[0].ColumnID)
+	require.Equal(t, after.Columns[0].ID, after.TiFlashNgramBloom[0].ColumnID)
+}
+
+func TestTiFlashNgramBloomPartitionOwnership(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(1))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table p(id int, s text) partition by range(id) (partition p0 values less than (10), partition p1 values less than (20))")
+	tk.MustExec("create table n(id int, s text)")
+	for _, name := range []string{"p", "n"} {
+		tk.MustExec("alter table " + name + " set tiflash replica 1")
+		tk.MustExec("alter table " + name + " set tiflash ngram_bloom on column s gram_size 3")
+	}
+	tk.MustExec("alter table n set tiflash ngram_bloom on column s gram_size 2")
+	tk.MustExec("alter table p add partition (partition p2 values less than (30))")
+	tk.MustExec("alter table p truncate partition p0")
+	tk.MustExec("alter table p drop partition p1")
+	pt := getClonedTableInfoFromDomain(t, "test", "p", dom)
+	nt := getClonedTableInfoFromDomain(t, "test", "n", dom)
+	const exchange = "alter table p exchange partition p0 with table n"
+	tk.MustExec(exchange)
+	require.Equal(t, nt.ID, getClonedTableInfoFromDomain(t, "test", "p", dom).Partition.Definitions[0].ID)
+	require.Equal(t, pt.Partition.Definitions[0].ID, getClonedTableInfoFromDomain(t, "test", "n", dom).ID)
+	tk.MustQuery(bloomConfig).Check(testkit.Rows("n s 2", "p s 3"))
+	tk.MustExec("alter table n unset tiflash ngram_bloom on column s")
+	tk.MustExec("alter table p unset tiflash ngram_bloom on column s")
+	tk.MustExec(exchange)
+	tk.MustQuery(bloomConfig).Check(testkit.Rows())
+}
+
+func TestTiFlashNgramBloomRenameAndFlashback(t *testing.T) {
+	store, _ := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(1))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create database dst")
+	tk.MustExec("create table t(s text)")
+	tk.MustExec("alter table t set tiflash replica 1")
+	tk.MustExec("alter table t set tiflash ngram_bloom on column s gram_size 3")
+	tk.MustExec("alter table t set tiflash replica 0")
+	tk.MustExec("alter table t set tiflash replica 1")
+	tk.MustQuery(bloomConfig).Check(testkit.Rows("t s 3"))
+	tk.MustExec("create table u like t")
+	tk.MustExec("alter table u set tiflash ngram_bloom on column s gram_size 2")
+	tk.MustExec("rename table t to dst.x, u to dst.y")
+	tk.MustQuery(bloomConfig).Check(testkit.Rows())
+	const dstConfig = "select table_name,column_name,gram_size from information_schema.tiflash_ngram_bloom where table_schema='dst' order by 1,2"
+	tk.MustQuery(dstConfig).Check(testkit.Rows("x s 3", "y s 2"))
+	before, _, safePointSQL, resetGC := MockGC(tk)
+	defer resetGC()
+	tk.MustExec(fmt.Sprintf(safePointSQL, before))
+	require.NoError(t, gcutil.EnableGC(tk.Session()))
+	tk.MustExec("use dst")
+	tk.MustExec("drop table x")
+	tk.MustExec("flashback table x to z")
+	tk.MustQuery(dstConfig).Check(testkit.Rows("y s 2", "z s 3"))
+	tk.MustExec("use test")
+	tk.MustExec("drop database dst")
+	tk.MustExec("flashback database dst")
+	tk.MustQuery(dstConfig).Check(testkit.Rows("y s 2", "z s 3"))
 }
 
 func TestTiFlashNgramBloomPartitionKeys(t *testing.T) {

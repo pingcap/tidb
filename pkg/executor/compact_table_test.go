@@ -826,6 +826,93 @@ func TestCompactTableWithTiFlashDownAndRestore(t *testing.T) {
 	tk.MustQuery(`show warnings;`).Check(testkit.Rows())
 }
 
+func TestCompactTableNgramBloomConcurrentDDL(t *testing.T) {
+	mocker := newCompactRequestMocker(t)
+	defer mocker.RequireAllHandlersHit()
+	store := testkit.CreateMockStore(t, withMockTiFlash(1), mocker.AsOpt())
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set global tidb_enable_metadata_lock=0")
+	defer tk.MustExec("set global tidb_enable_metadata_lock=1")
+	other := testkit.NewTestKit(t, store)
+	other.MustExec("use test")
+	tk.MustExec("create table t(label text collate utf8mb4_bin) charset utf8mb4")
+	tk.MustExec("alter table t set tiflash replica 1")
+	const set = "alter table t set tiflash ngram_bloom on column label gram_size "
+	for i, statements := range [][]string{
+		{set + "2", set + "3"},
+		{"alter table t unset tiflash ngram_bloom on column label"},
+		{"drop table t"},
+	} {
+		tk.MustExec(set + "3")
+		mocker.MockFrom(fmt.Sprintf("^tiflash0/#%d$", i+1), func(*kvrpcpb.CompactRequest) (*kvrpcpb.CompactResponse, error) {
+			for _, stmt := range statements {
+				other.MustExec(stmt)
+			}
+			return &kvrpcpb.CompactResponse{}, nil
+		})
+		tk.MustExec("alter table t compact tiflash replica")
+		tk.MustQuery("show warnings").CheckContain("metadata changed during compact")
+	}
+}
+
+func TestCompactTableNgramBloomPartitionStores(t *testing.T) {
+	mocker := newCompactRequestMocker(t)
+	defer mocker.RequireAllHandlersHit()
+	store, do := testkit.CreateMockStoreAndDomain(t, withMockTiFlash(2), mocker.AsOpt())
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(id int, label text collate utf8mb4_bin) charset utf8mb4 partition by hash(id) partitions 2")
+	tk.MustExec("alter table t set tiflash replica 1")
+	tk.MustExec("alter table t set tiflash ngram_bloom on column label gram_size 3")
+	id := do.MustGetTableID(t, "test", "t")
+	pid := do.MustGetPartitionAt(t, "test", "t", 1)
+	missing := func(req *kvrpcpb.CompactRequest) (*kvrpcpb.CompactResponse, error) {
+		require.EqualValues(t, id, req.LogicalTableId)
+		require.EqualValues(t, pid, req.PhysicalTableId)
+		return &kvrpcpb.CompactResponse{Error: &kvrpcpb.CompactError{Error: &kvrpcpb.CompactError_ErrPhysicalTableNotExist{}}}, nil
+	}
+	// The first store has no regions for p1. The second loses p1 after a partial rewrite.
+	mocker.MockFrom("^tiflash0/#1$", missing)
+	mocker.MockFrom("^tiflash1/#1$", func(req *kvrpcpb.CompactRequest) (*kvrpcpb.CompactResponse, error) {
+		require.Empty(t, req.StartKey)
+		require.EqualValues(t, pid, req.PhysicalTableId)
+		return &kvrpcpb.CompactResponse{HasRemaining: true, CompactedEndKey: []byte{1}}, nil
+	})
+	mocker.MockFrom("^tiflash1/#2$", missing)
+	tk.MustExec("alter table t compact partition p1 tiflash replica")
+	tk.MustQuery("show warnings").Check(testkit.Rows(fmt.Sprintf(
+		"Warning 1105 compact on store tiflash1 interrupted: physical table %d disappeared during NGRAM_BLOOM rewrite", pid)))
+	mocker.MockFrom("^tiflash0/#2$", missing)
+	mocker.MockFrom("^tiflash1/#3$", missing)
+	tk.MustExec("alter table t compact partition p1 tiflash replica")
+	tk.MustQuery("show warnings").CheckContain("not found on any TiFlash store")
+	mocker.MockFrom("^tiflash0/#3$", missing)
+	mocker.MockFrom("^tiflash1/#4$", func(*kvrpcpb.CompactRequest) (*kvrpcpb.CompactResponse, error) {
+		return &kvrpcpb.CompactResponse{}, nil
+	})
+	tk.MustExec("alter table t compact partition p1 tiflash replica")
+	tk.MustQuery("show warnings").Check(testkit.Rows())
+}
+
+func TestCompactTableNgramBloomStalledContinuation(t *testing.T) {
+	mocker := newCompactRequestMocker(t)
+	defer mocker.RequireAllHandlersHit()
+	store := testkit.CreateMockStore(t, withMockTiFlash(1), mocker.AsOpt())
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(label text)")
+	tk.MustExec("alter table t set tiflash replica 1")
+	tk.MustExec("alter table t set tiflash ngram_bloom on column label gram_size 3")
+	for i := 1; i <= 2; i++ {
+		mocker.MockFrom(fmt.Sprintf("^tiflash0/#%d$", i), func(*kvrpcpb.CompactRequest) (*kvrpcpb.CompactResponse, error) {
+			return &kvrpcpb.CompactResponse{HasRemaining: true, CompactedEndKey: []byte{1}}, nil
+		})
+	}
+	tk.MustExec("alter table t compact tiflash replica")
+	tk.MustQuery("show warnings").CheckContain("compact on store tiflash0 failed")
+}
+
 // Code below are helper utilities for the test cases.
 
 type compactClientHandler struct {

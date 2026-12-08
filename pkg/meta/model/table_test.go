@@ -49,15 +49,44 @@ func checkOffsets(t *testing.T, tbl *TableInfo, ids ...int) {
 }
 
 func TestTiFlashNgramBloomTableInfo(t *testing.T) {
-	const payload = `[{"column_id":2,"gram_size":3},{"column_id":7,"gram_size":2}]`
-	var table TableInfo
-	require.NoError(t, json.Unmarshal([]byte(`{"tiflash_ngram_bloom":`+payload+`}`), &table))
-	require.Equal(t, []TiFlashNgramBloomColumn{{ColumnID: 2, GramSize: 3}, {ColumnID: 7, GramSize: 2}}, table.TiFlashNgramBloom)
+	// Keep in sync with TiDBTableInfoTest.NGramBloomTiDBWire in TiFlash.
+	require.EqualValues(t, 201, ActionModifyTiFlashNgramBloom)
+	require.EqualValues(t, 4096, FlagDisableTiFlashNGramBloom)
+	table := TableInfo{
+		ID: 113, Name: model.NewCIStr("t_plan"), State: StatePublic,
+		TiFlashReplica:    &TiFlashReplicaInfo{Count: 1},
+		TiFlashNgramBloom: []TiFlashNgramBloomColumn{{ColumnID: 2, GramSize: 3}, {ColumnID: 7, GramSize: 2}},
+	}
+	// Deliberately use the opposite order for the column offsets.
+	for offset, id := range []int64{7, 2} {
+		ft := types.NewFieldType(mysql.TypeVarchar)
+		ft.SetCharset("utf8mb4")
+		ft.SetCollate("utf8mb4_bin")
+		ft.SetFlen(96)
+		ft.SetDecimal(0)
+		table.Columns = append(table.Columns, &ColumnInfo{
+			ID: id, Name: model.NewCIStr([]string{"body", "label"}[offset]),
+			Offset: offset, State: StatePublic, FieldType: *ft,
+		})
+	}
 	clone := table.Clone()
 	clone.TiFlashNgramBloom[0].GramSize = 2
 	data, err := json.Marshal(&table)
 	require.NoError(t, err)
-	require.Contains(t, string(data), `"tiflash_ngram_bloom":`+payload)
+	var wire struct {
+		Columns []struct {
+			ID int64 `json:"id"`
+		} `json:"cols"`
+		Config json.RawMessage `json:"tiflash_ngram_bloom"`
+	}
+	require.NoError(t, json.Unmarshal(data, &wire))
+	require.Len(t, wire.Columns, 2)
+	require.EqualValues(t, 7, wire.Columns[0].ID)
+	require.EqualValues(t, 2, wire.Columns[1].ID)
+	require.JSONEq(t, `[{"column_id":2,"gram_size":3},{"column_id":7,"gram_size":2}]`, string(wire.Config))
+	var restored TableInfo
+	require.NoError(t, json.Unmarshal(data, &restored))
+	require.Equal(t, table.TiFlashNgramBloom, restored.TiFlashNgramBloom)
 	clone.TiFlashNgramBloom = clone.TiFlashNgramBloom[:0]
 	data, err = json.Marshal(clone)
 	require.NoError(t, err)

@@ -2550,7 +2550,8 @@ func (b *executorBuilder) buildMemTable(v *plannercore.PhysicalMemTable) exec.Ex
 			}
 		case strings.ToLower(infoschema.TableTiFlashTables),
 			strings.ToLower(infoschema.TableTiFlashSegments),
-			strings.ToLower(infoschema.TableTiFlashIndexes):
+			strings.ToLower(infoschema.TableTiFlashIndexes),
+			strings.ToLower(infoschema.TableTiFlashNgramBloomStatus):
 			return &MemTableReaderExec{
 				BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()),
 				table:        v.Table,

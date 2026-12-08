@@ -7059,6 +7059,12 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 					}
 				}
 			}
+			switch historyJob.Type {
+			case model.ActionModifyTiFlashNgramBloom, model.ActionModifyColumn, model.ActionModifyTableCharsetAndCollate:
+				if historyJob.Warning != nil {
+					sessVars.StmtCtx.AppendWarning(historyJob.Warning)
+				}
+			}
 			appendMultiChangeWarningsToOwnerCtx(ctx, historyJob)
 
 			logutil.DDLLogger().Info("DDL job is finished", zap.Int64("jobID", jobID))
