@@ -1876,6 +1876,7 @@ fn build_vector_info_with_check(parts: &[IndexPart], table: &TableInfo) -> Refus
     );
     Ok(ColumnarInfo {
         vector_info: Some(tidb_model::index::VectorIndexInfo {
+            kind: tidb_model::index::VECTOR_INDEX_KIND_HNSW.to_owned(),
             dimension: column.field_type.flen() as u64,
             distance_metric: distance_metric.to_owned(),
         }),
@@ -4117,6 +4118,32 @@ mod tests {
         let key = t.indices.get(0).unwrap().read().columns.get(0).unwrap();
         assert_eq!(key.read().offset, 0);
         assert_eq!(key.read().name.original(), "aa");
+    }
+
+    /// Go `TestAddVectorIndexSimple`'s `VectorInfo.Kind` (Go e26d86f9fb5):
+    /// a vector index persists its kind, HNSW.
+    #[test]
+    fn vector_index_records_its_hnsw_kind() {
+        let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(
+            "create table t (a int, c vector(3), vector index v((vec_cosine_distance(c))) using hnsw)",
+        )
+        .unwrap() else {
+            panic!("expected DDL");
+        };
+        let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else {
+            panic!("expected CREATE TABLE");
+        };
+        let context = tidb_metabuild::Context::new_non_strict_context();
+        let built =
+            build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", &context, false).unwrap();
+        let index = built.indices.get(0).unwrap();
+        let vector = index.read().vector_info.clone().expect("a vector index");
+        let vector = vector.read();
+        assert_eq!(vector.kind, tidb_model::index::VECTOR_INDEX_KIND_HNSW);
+        assert_eq!(vector.dimension, 3);
+        assert_eq!(vector.distance_metric, tidb_model::index::distance_metric::COSINE);
+        let json = serde_json::to_string(&*vector).unwrap();
+        assert!(json.starts_with(r#"{"kind":"HNSW","dimension":3"#), "{json}");
     }
 
     #[test]

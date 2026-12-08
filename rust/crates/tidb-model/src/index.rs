@@ -352,9 +352,16 @@ impl_go_json_merge_object!(IndexColumn, destination, map, key, {
 
 impl_go_json_deserialize!(IndexColumn);
 
+/// Go `VectorIndexKindHNSW`.
+pub const VECTOR_INDEX_KIND_HNSW: &str = "HNSW";
+
 /// Go `VectorIndexInfo`: a vector index's parameters.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct VectorIndexInfo {
+    /// Go `Kind`: the kind of vector index; only [`VECTOR_INDEX_KIND_HNSW`]
+    /// is supported.
+    #[serde(rename = "kind", default)]
+    pub kind: String,
     /// The vector dimension.
     #[serde(rename = "dimension", default)]
     pub dimension: u64,
@@ -364,7 +371,9 @@ pub struct VectorIndexInfo {
 }
 
 impl_go_json_merge_object!(VectorIndexInfo, destination, map, key, {
-    if go_json_field_matches(&key, "dimension") {
+    if go_json_field_matches(&key, "kind") {
+        map.next_value_seed(NullNoopSeed(&mut destination.kind))?;
+    } else if go_json_field_matches(&key, "dimension") {
         map.next_value_seed(NullNoopSeed(&mut destination.dimension))?;
     } else if go_json_field_matches(&key, "distance_metric") {
         map.next_value_seed(NullNoopSeed(&mut destination.distance_metric))?;
@@ -1100,6 +1109,7 @@ mod tests {
             vector_info: Some(GoShared::new(VectorIndexInfo {
                 dimension: 3,
                 distance_metric: "old".to_owned(),
+                ..VectorIndexInfo::default()
             })),
             ..Default::default()
         };
@@ -1238,6 +1248,7 @@ mod tests {
         let vector = GoShared::new(VectorIndexInfo {
             dimension: 3,
             distance_metric: distance_metric::L2.to_owned(),
+            ..VectorIndexInfo::default()
         });
         let inverted = GoShared::new(InvertedIndexInfo {
             column_id: 7,
@@ -1419,6 +1430,7 @@ mod tests {
         idx.vector_info = Some(GoShared::new(VectorIndexInfo {
             dimension: 128,
             distance_metric: distance_metric::COSINE.to_owned(),
+            ..VectorIndexInfo::default()
         }));
         assert!(idx.is_columnar_index());
         assert_eq!(idx.get_columnar_index_type(), ColumnarIndexType::VECTOR);
