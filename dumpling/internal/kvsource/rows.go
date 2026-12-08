@@ -17,7 +17,6 @@ package kvsource
 import (
 	"context"
 	"database/sql"
-	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/dumpling/dumpservice"
@@ -25,12 +24,10 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/format/textrow"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
-	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/rowcodec"
 )
 
@@ -41,20 +38,25 @@ func NewRows(
 	table *model.TableInfo,
 	columns []*model.ColumnInfo,
 	ranges []dumpservice.Range,
+	params SessionParams,
 ) *Rows {
+	session, err := newOfflineContext(offlineRowDecode, params)
+	if err != nil {
+		return &Rows{err: err}
+	}
 	iter := &Rows{
 		ctx:     ctx,
 		scanner: scanner,
 		ranges:  ranges,
 		table:   table,
-		decoder: newRowDecoder(table, columns),
-		encoder: textrow.NewResultEncoder(charset.CharsetUTF8MB4),
+		decoder: newRowDecoder(session, table, columns),
+		encoder: textrow.NewResultEncoder(resultCharset(session.sessionVars)),
 	}
 	iter.readNext()
 	return iter
 }
 
-// Rows scans table ranges and decodes their records using UTC and utf8mb4.
+// Rows scans table ranges and decodes their records with an offline session.
 type Rows struct {
 	ctx       context.Context
 	scanner   Scanner
@@ -177,21 +179,19 @@ func (i *Rows) readNext() {
 
 type rowDecoder struct {
 	columns []*model.ColumnInfo
-	ctx     *mock.Context
+	ctx     *offlineContext
 	schema  *expression.Schema
 	decoder *rowcodec.ChunkDecoder
 	chunk   *chunk.Chunk
 }
 
-func newRowDecoder(table *model.TableInfo, columns []*model.ColumnInfo) *rowDecoder {
+func newRowDecoder(ctx *offlineContext, table *model.TableInfo, columns []*model.ColumnInfo) *rowDecoder {
 	schema := expression.NewSchema()
 	fieldTypes := make([]*types.FieldType, 0, len(columns))
 	for _, column := range columns {
 		schema.Append(&expression.Column{ID: column.ID, RetType: &column.FieldType})
 		fieldTypes = append(fieldTypes, &column.FieldType)
 	}
-	ctx := mock.NewContextDeprecated()
-	ctx.ResetSessionAndStmtTimeZone(time.UTC)
 	return &rowDecoder{
 		columns: columns,
 		ctx:     ctx,

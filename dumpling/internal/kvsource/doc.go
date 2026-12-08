@@ -13,6 +13,7 @@
 // limitations under the License.
 
 // Package kvsource reads TiDB metadata and table records through a dump service.
-// It reconstructs SQL schemas and MySQL-compatible text values using UTC and
-// utf8mb4. Callers own export filtering, task scheduling, and output formatting.
+// It reconstructs SQL schemas and MySQL-compatible text values using offline
+// session settings that default to UTC and utf8mb4. Callers own export filtering,
+// task scheduling, and output formatting.
 package kvsource

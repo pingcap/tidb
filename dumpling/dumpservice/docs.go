@@ -71,16 +71,27 @@
 // Schema SQL rendering uses TiDB default session settings and SHOW conversion
 // semantics, with time_zone='+00:00' and character_set_connection='utf8mb4'.
 // Row decoding also uses UTC and utf8mb4. Text serialization uses
-// character_set_results='utf8mb4' semantics; binary columns retain their bytes.
-// These settings are independent of the source cluster's session and global
-// variables, and --params is rejected in service mode.
+// character_set_results='utf8mb4' semantics by default; binary columns retain
+// their bytes. Use --params to set TiDB session variables for local rendering and
+// decoding, for example --params time_zone=+08:00. The service owns the snapshot.
+// Dumpling rejects SQL row-limit, snapshot, transaction and query memory quota
+// settings in this mode. SQL planning settings have no effect on the KV scan.
 //
-// TIMESTAMP values are therefore rendered in UTC. DATE and DATETIME retain their
-// stored calendar fields. The output does not set the importing session's time
-// zone; configure the importing tool to interpret TIMESTAMP values as UTC.
+// TIMESTAMP values use the configured time zone. DATE and DATETIME retain their
+// stored calendar fields. SQL files include a SET TIME_ZONE directive when an
+// explicit offset or zone name is supplied. Use a fixed offset if the export
+// must round-trip instants during a daylight saving clock change. With the
+// default UTC, or when loading CSV or Parquet, configure the importing tool to
+// use the export time zone.
 //
 // SQL schema and data files carry the ordinary TiDB preamble, which disables
-// FOREIGN_KEY_CHECKS and sets NAMES binary in the importing session.
+// FOREIGN_KEY_CHECKS and sets NAMES binary in the importing session. When the
+// export uses ANSI_QUOTES, the preamble enables that mode for restore.
+// Configure the same SQL mode for import tools that parse schema files before
+// executing their session directives.
+// NO_BACKSLASH_ESCAPES requires --no-schemas because SHOW CREATE can emit
+// backslash-escaped literals. character_set_results may change CSV row encoding.
+// SQL and Parquet data files require a UTF-8 result charset.
 //
 // # Export lifecycle
 //

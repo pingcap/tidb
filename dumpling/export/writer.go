@@ -317,7 +317,7 @@ func (w *Writer) writeMetaToFile(tctx *tcontext.Context, target, metaSQL string,
 	err = WriteMeta(tctx, &metaData{
 		target:   target,
 		metaSQL:  metaSQL,
-		specCmts: getSpecialComments(w.conf.ServerInfo.ServerType),
+		specCmts: w.conf.specialComments(),
 	}, fileWriter)
 	tearDownErr := tearDown(tctx)
 	if err == nil {
