@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/ingest"
@@ -29,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/session/txninfo"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -1148,10 +1150,18 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 		if kerneltype.IsNextGen() {
 			t.Skip("setting tidb_enable_metadata_lock is not supported in next-gen")
 		}
+		restoreCfg := config.RestoreFunc()
+		defer restoreCfg()
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.TiKVClient.AsyncCommit.SafeWindow = 600 * time.Millisecond
+		})
+
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
 		tkX := testkit.NewTestKit(t, store)
 		tkX.MustExec("use test")
+		tkX.MustExec("set @@tidb_enable_async_commit = 1")
+		tkX.MustExec("set @@tidb_enable_1pc = 1")
 		tk.MustExec("set @@global.tidb_enable_metadata_lock = 0")
 		defer tk.MustExec("set @@global.tidb_enable_metadata_lock = 1")
 
@@ -1161,33 +1171,86 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 		var (
 			mu          sync.Mutex
 			callbackErr error
-			inserted    atomic.Bool
+			started     atomic.Bool
+			released    atomic.Bool
 			skipped     atomic.Bool
+			commitDone  = make(chan error, 1)
+			releaseDone = make(chan struct{})
 		)
+		setErr := func(err error) {
+			if err == nil {
+				return
+			}
+			mu.Lock()
+			if callbackErr == nil {
+				callbackErr = err
+			}
+			mu.Unlock()
+		}
+		defer func() {
+			_ = failpoint.Disable("tikvclient/beforePrewrite")
+		}()
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterCheckTableReorgCanSkip", func() {
 			skipped.Store(true)
 		})
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, _ int64) {
-			if job.SchemaState == model.StateWriteOnly && !inserted.Swap(true) {
-				if err := dom.Reload(); err != nil {
-					mu.Lock()
-					callbackErr = err
-					mu.Unlock()
-					return
-				}
-				if err := execSQL(tkX, "insert into t values (1, 1)"); err != nil {
-					mu.Lock()
-					callbackErr = err
-					mu.Unlock()
-				}
+			if job.SchemaState != model.StateWriteOnly || started.Swap(true) {
+				return
 			}
+			if err := dom.Reload(); err != nil {
+				setErr(err)
+				return
+			}
+			if err := execSQL(tkX, "begin"); err != nil {
+				setErr(err)
+				return
+			}
+			if err := execSQL(tkX, "insert into t values (1, 1)"); err != nil {
+				setErr(err)
+				return
+			}
+			if err := failpoint.Enable("tikvclient/beforePrewrite", "pause"); err != nil {
+				setErr(err)
+				return
+			}
+			go func() {
+				commitDone <- execSQL(tkX, "commit")
+			}()
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if info := tkX.Session().TxnInfo(); info != nil && info.State == txninfo.TxnCommitting {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			// Let the 1PC/async-commit transaction finish schema validation and pause at beforePrewrite.
+			time.Sleep(50 * time.Millisecond)
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.SchemaState != model.StateWriteReorganization || released.Swap(true) {
+				return
+			}
+			// Release the in-flight WriteOnly commit after the reorg step has started so that
+			// skipping delayForAsyncCommit() or reusing w.sess's StartTS misses the row.
+			go func() {
+				defer close(releaseDone)
+				time.Sleep(100 * time.Millisecond)
+				setErr(failpoint.Disable("tikvclient/beforePrewrite"))
+			}()
 		})
 		tk.MustExec("alter table t add index idx(b)")
+		if released.Load() {
+			<-releaseDone
+		}
+		if started.Load() {
+			require.NoError(t, <-commitDone)
+		}
 		mu.Lock()
 		err := callbackErr
 		mu.Unlock()
 		require.NoError(t, err)
-		require.True(t, inserted.Load())
+		require.True(t, started.Load())
+		require.True(t, released.Load())
 		require.False(t, skipped.Load())
 		tk.MustQuery("select b from t use index (idx)").Check(testkit.Rows("1"))
 		tk.MustExec("admin check table t")
