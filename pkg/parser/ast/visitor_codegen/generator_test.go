@@ -433,7 +433,11 @@ func TestGenerateCurrentASTReceiverInventory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+<<<<<<< HEAD
 	const expectedReceiverCount = 213
+=======
+	const expectedReceiverCount = 228
+>>>>>>> c1919ac105d (parser: support per-column analyzers in FTS_MATCH_WORD (#74293))
 	if len(result.Receivers) != expectedReceiverCount {
 		t.Fatalf("got %d Accept receivers, want %d", len(result.Receivers), expectedReceiverCount)
 	}
