@@ -585,11 +585,13 @@ pub(crate) fn build_index_columns_with<C: std::ops::Deref<Target = ColumnInfo>>(
                     .into()]),
             ));
         }
-        if columnar_index_type == ColumnarIndexType::FULLTEXT && !code.is_string() {
+        if columnar_index_type == ColumnarIndexType::FULLTEXT
+            && !is_supported_full_text_column_type(&col.field_type)
+        {
             return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX
                     .gen_with_stack_by_args(&[format!(
-                        "only support string type, but this is type: {}",
+                        "fulltext index does not support column type: {}",
                         col.field_type
                     )
                     .into()]),
@@ -1624,4 +1626,172 @@ pub fn index_template(
         ..IndexInfo::default()
     };
     Ok((index, expressions))
+}
+
+/// Go `isFullTextStringColumnType` (dcce6845eaa): a string type, binary
+/// strings included. Legacy FULLTEXT indexes were created without a
+/// column-level parser and accepted binary string columns, so their
+/// persisted definitions must remain replayable.
+pub(crate) fn is_full_text_string_column_type(field_type: &tidb_datatype::FieldType) -> bool {
+    field_type.code().is_string()
+}
+
+/// Go `isFullTextTextColumnType`: non-binary text, which the parsers
+/// introduced with column-level definitions rely on (`types.IsNonBinaryStr`).
+pub(crate) fn is_full_text_text_column_type(field_type: &tidb_datatype::FieldType) -> bool {
+    field_type.collation_name() != "binary" && field_type.code().is_string()
+}
+
+/// Go `isFullTextExactNativeColumnType`.
+pub(crate) fn is_full_text_exact_native_column_type(code: FieldTypeCode) -> bool {
+    matches!(
+        code,
+        FieldTypeCode::Tiny
+            | FieldTypeCode::Short
+            | FieldTypeCode::Int24
+            | FieldTypeCode::Long
+            | FieldTypeCode::LongLong
+            | FieldTypeCode::Bit
+            | FieldTypeCode::Year
+            | FieldTypeCode::Float
+            | FieldTypeCode::Double
+            | FieldTypeCode::Date
+            | FieldTypeCode::NewDate
+            | FieldTypeCode::Datetime
+            | FieldTypeCode::Timestamp
+            | FieldTypeCode::Duration
+            | FieldTypeCode::Enum
+    )
+}
+
+/// Go `isSupportedFullTextColumnType`.
+pub(crate) fn is_supported_full_text_column_type(field_type: &tidb_datatype::FieldType) -> bool {
+    is_full_text_string_column_type(field_type)
+        || is_full_text_exact_native_column_type(field_type.code())
+}
+
+fn unsupported_add_columnar_index(message: String) -> MysqlError {
+    MysqlError::from_terror(
+        &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX.fast_gen_by_args(&[message.into()]),
+    )
+}
+
+/// Go `checkFullTextParserColumnType` (dcce6845eaa): whether `parser_type`
+/// can index `col`.
+pub fn check_full_text_parser_column_type(
+    col: &tidb_model::ColumnInfo,
+    parser_type: &str,
+) -> Result<(), MysqlError> {
+    use tidb_model::index::{full_text_parser_sql_name, full_text_parser_type};
+    let field_type = &col.field_type;
+    let sql_name = full_text_parser_sql_name(parser_type);
+    match parser_type {
+        full_text_parser_type::EXACT_VALUE_V1 => {
+            if is_full_text_text_column_type(field_type)
+                || is_full_text_exact_native_column_type(field_type.code())
+            {
+                return Ok(());
+            }
+            Err(unsupported_add_columnar_index(format!(
+                "fulltext parser {sql_name} does not support column {} of type {field_type}",
+                col.name.original()
+            )))
+        }
+        // These parsers predate column-level parser definitions and were
+        // also accepted on binary string columns. Keep that behavior so SHOW
+        // CREATE output of existing tables can be replayed.
+        full_text_parser_type::STANDARD_V1 | full_text_parser_type::MULTILINGUAL_V1 => {
+            if is_full_text_string_column_type(field_type) {
+                return Ok(());
+            }
+            Err(unsupported_add_columnar_index(format!(
+                "fulltext parser {sql_name} can only be used on a string-like column, but column {} has type {field_type}",
+                col.name.original()
+            )))
+        }
+        full_text_parser_type::NGRAM_V1 | full_text_parser_type::PATH_HIERARCHY_V1 => {
+            if is_full_text_text_column_type(field_type) {
+                return Ok(());
+            }
+            Err(unsupported_add_columnar_index(format!(
+                "fulltext parser {sql_name} can only be used on a non-binary string-like column, but column {} has type {field_type}",
+                col.name.original()
+            )))
+        }
+        _ => Err(unsupported_add_columnar_index(format!(
+            "unknown fulltext parser {parser_type} for column {}",
+            col.name.original()
+        ))),
+    }
+}
+
+/// Go `maxFullTextNgramGram`.
+const MAX_FULL_TEXT_NGRAM_GRAM: u64 = 5;
+
+/// Go `buildFullTextIndexFieldOption` for a parser named without
+/// parameters: Go's `FullTextParserSpec` parameters come only from the
+/// column-level grammar, which the hparser branch lacks.
+pub(crate) fn build_full_text_index_field_option(
+    parser: &str,
+) -> Result<tidb_model::index::FullTextIndexFieldOption, MysqlError> {
+    use tidb_model::index::full_text_parser_type;
+    let mut field_option = tidb_model::index::FullTextIndexFieldOption {
+        analyzer_type: parser.to_owned(),
+        enable_bm25: true,
+        ..Default::default()
+    };
+    match parser {
+        full_text_parser_type::NGRAM_V1 => {
+            field_option.ngram = Some(Box::new(build_full_text_ngram_option()?));
+        }
+        full_text_parser_type::PATH_HIERARCHY_V1 => {
+            field_option.path_hierarchy = Some(Box::new(tidb_model::index::FullTextPathHierarchyOption {
+                delimiter: tidb_model::index::DEFAULT_FULL_TEXT_PATH_HIERARCHY_DELIMITER.to_owned(),
+            }));
+        }
+        // These parsers accept no parameters.
+        full_text_parser_type::STANDARD_V1
+        | full_text_parser_type::MULTILINGUAL_V1
+        | full_text_parser_type::EXACT_VALUE_V1 => {}
+        _ => {
+            return Err(unsupported_add_columnar_index(
+                "fulltext index must specify a valid parser".to_owned(),
+            ))
+        }
+    }
+    Ok(field_option)
+}
+
+/// Go `buildFullTextNgramOption(nil)`: the defaults, validated.
+fn build_full_text_ngram_option() -> Result<tidb_model::index::FullTextNgramOption, MysqlError> {
+    let option = tidb_model::index::FullTextNgramOption {
+        min_gram: tidb_model::index::DEFAULT_FULL_TEXT_NGRAM_MIN_GRAM,
+        max_gram: tidb_model::index::DEFAULT_FULL_TEXT_NGRAM_MAX_GRAM,
+        granularity: tidb_model::index::DEFAULT_FULL_TEXT_NGRAM_GRANULARITY.to_owned(),
+        lower_case: tidb_model::index::DEFAULT_FULL_TEXT_NGRAM_LOWER_CASE,
+    };
+    validate_full_text_ngram_option(&option)?;
+    Ok(option)
+}
+
+/// Go `validateFullTextNgramOption`.
+fn validate_full_text_ngram_option(
+    option: &tidb_model::index::FullTextNgramOption,
+) -> Result<(), MysqlError> {
+    if option.min_gram < 2 {
+        return Err(unsupported_add_columnar_index(
+            "MIN_GRAM must be greater than or equal to 2".to_owned(),
+        ));
+    }
+    if option.max_gram < option.min_gram {
+        return Err(unsupported_add_columnar_index(
+            "MAX_GRAM must be greater than or equal to MIN_GRAM".to_owned(),
+        ));
+    }
+    if option.max_gram > MAX_FULL_TEXT_NGRAM_GRAM {
+        return Err(unsupported_add_columnar_index(format!(
+            "MAX_GRAM must be less than or equal to {MAX_FULL_TEXT_NGRAM_GRAM}"
+        )));
+    }
+    Ok(())
 }

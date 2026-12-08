@@ -131,7 +131,11 @@ fields!(ColumnInfo; name, origin_default_value, origin_default_value_bit, defaul
 fields!(IndexInfo; name, table, columns, comment, vector_info, inverted_info, full_text_info, condition_expr_string, affect_column, region_split_policy);
 fields!(IndexColumn; name);
 fields!(VectorIndexInfo; distance_metric);
-fields!(FullTextIndexInfo; parser_type);
+fields!(FullTextIndexInfo; parser_type, index_fields);
+fields!(index::FullTextIndexFieldInfo; index_field_option);
+fields!(index::FullTextIndexFieldOption; analyzer_type, ngram, path_hierarchy);
+fields!(index::FullTextNgramOption; granularity);
+fields!(index::FullTextPathHierarchyOption; delimiter);
 fields!(RegionSplitPolicy; lower, upper);
 fields!(ConstraintInfo; name, table, constraint_cols, expr_string);
 fields!(FKInfo; name, ref_schema, ref_table, ref_cols, cols);

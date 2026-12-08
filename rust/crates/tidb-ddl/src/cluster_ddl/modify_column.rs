@@ -525,8 +525,10 @@ fn get_replaced_columns(
 fn check_index_in_modifiable_columns(
     columns: &[tidb_model::ColumnInfo],
     index: &IndexInfo,
+    type_changed: bool,
 ) -> Result<(), DdlPlanError> {
     let columnar = index.is_columnar_index();
+    let full_text = index.get_columnar_index_type() == tidb_model::index::ColumnarIndexType::FULLTEXT;
     for part in index.columns.iter_deref() {
         let part = part.read();
         let Some(column) = columns
@@ -538,6 +540,19 @@ fn check_index_in_modifiable_columns(
                 format!("column does not exist: {}", part.name.original()),
             ));
         };
+        // Go (dcce6845eaa): a changed type must still suit each of the
+        // column's full-text analyzers.
+        if full_text && type_changed {
+            if let Some(info) = index.full_text_info.as_ref() {
+                for field in info.read().index_fields_for_column(column.id) {
+                    tidb_ddl_build::index::check_full_text_parser_column_type(
+                        column,
+                        &field.index_field_option.analyzer_type,
+                    )
+                    .map_err(driver_refusal)?;
+                }
+            }
+        }
         if columnar {
             continue;
         }
@@ -574,7 +589,8 @@ fn check_column_with_index_constraint(
         {
             return Ok(());
         }
-        check_index_in_modifiable_columns(&columns, index)?;
+        let type_changed = !original_col.field_type.equal(&new_col.field_type);
+        check_index_in_modifiable_columns(&columns, index, type_changed)?;
         let parts = index
             .columns
             .iter_deref()
@@ -1701,8 +1717,9 @@ fn check_indexes_in_modifiable_columns(
     new: &tidb_model::ColumnInfo,
 ) -> Result<(), DdlPlanError> {
     let columns = get_replaced_columns(info, old, new);
+    let type_changed = !old.field_type.equal(&new.field_type);
     for index in related_indexes(info, old.id) {
-        check_index_in_modifiable_columns(&columns, &index.read())?;
+        check_index_in_modifiable_columns(&columns, &index.read(), type_changed)?;
     }
     Ok(())
 }
@@ -3795,4 +3812,67 @@ fn build_check_range_for_integer_types(
     let lower_bound = tidb_datatype::integer_signed_lower_bound(changing_tp);
     let upper_bound = tidb_datatype::integer_signed_upper_bound(changing_tp);
     format!("({column_name} < {lower_bound} OR {column_name} > {upper_bound})")
+}
+
+/// Go `index_full_text_test.go`'s
+/// `TestCheckIndexInModifiableColumnsUsesFullTextAnalyzer` (dcce6845eaa).
+#[cfg(test)]
+mod full_text_tests {
+    use super::*;
+    use tidb_datatype::{FieldType, FieldTypeCode};
+    use tidb_model::index::{full_text_parser_type, FullTextIndexFieldInfo, FullTextIndexInfo};
+
+    fn index(analyzer_type: &str) -> IndexInfo {
+        let mut field = FullTextIndexFieldInfo {
+            column_id: 1,
+            ..Default::default()
+        };
+        field.index_field_option.analyzer_type = analyzer_type.to_owned();
+        IndexInfo {
+            columns: tidb_model::go_runtime::GoSharedPointerSlice::from(vec![tidb_model::IndexColumn {
+                name: tidb_ast::CiString::new("value"),
+                offset: 0,
+                ..Default::default()
+            }]),
+            full_text_info: Some(tidb_model::go_runtime::GoShared::new(FullTextIndexInfo {
+                parser_type: String::new(),
+                index_fields: Some(vec![field]),
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn column(code: FieldTypeCode) -> tidb_model::ColumnInfo {
+        tidb_model::ColumnInfo {
+            id: 1,
+            name: tidb_ast::CiString::new("value"),
+            field_type: FieldType::new(code),
+            ..Default::default()
+        }
+    }
+
+    fn check(code: FieldTypeCode, index: &IndexInfo, type_changed: bool) -> Result<(), String> {
+        check_index_in_modifiable_columns(&[column(code)], index, type_changed).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn test_check_index_in_modifiable_columns_uses_full_text_analyzer() {
+        let standard = index(full_text_parser_type::STANDARD_V1);
+        let error = check(FieldTypeCode::LongLong, &standard, true).unwrap_err();
+        assert!(error.contains("fulltext parser STANDARD can only be used on a string-like column"), "{error}");
+        let exact = index(full_text_parser_type::EXACT_VALUE_V1);
+        check(FieldTypeCode::LongLong, &exact, true).unwrap();
+        check(FieldTypeCode::Enum, &exact, true).unwrap();
+        let error = check(FieldTypeCode::NewDecimal, &exact, true).unwrap_err();
+        assert!(error.contains("fulltext parser EXACT does not support column value"), "{error}");
+
+        // Metadata-only changes (e.g. RENAME COLUMN) must not revalidate an
+        // unchanged legacy BLOB column against the new restrictions.
+        // STANDARD also stays valid for binary strings because legacy
+        // FULLTEXT definitions must remain replayable.
+        check(FieldTypeCode::Blob, &standard, false).unwrap();
+        check(FieldTypeCode::Blob, &standard, true).unwrap();
+        // An unchanged type is not rechecked at all.
+        check(FieldTypeCode::LongLong, &standard, false).unwrap();
+    }
 }
