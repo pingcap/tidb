@@ -991,3 +991,115 @@ func TestAddIndexInsertAfterReorgSkipCheck(t *testing.T) {
 	tk.MustQuery("select * from t;").Check(testkit.Rows("2"))
 	tk.MustExec("admin check table t;")
 }
+
+func TestInsertIgnoreWithUniqueTempIndex(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+
+	execSQL := func(tk *testkit.TestKit, sql string) error {
+		rs, err := tk.Exec(sql)
+		if rs != nil {
+			if closeErr := rs.Close(); err == nil {
+				err = closeErr
+			}
+		}
+		return err
+	}
+
+	runCase := func(
+		t *testing.T,
+		onRunning func(tk2 *testkit.TestKit) error,
+		onReadyToMerge func(tk2 *testkit.TestKit) error,
+	) *testkit.TestKit {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t(a int primary key, b int)")
+		tk.MustExec("insert into t values (1, 1)")
+
+		var (
+			mu          sync.Mutex
+			callbackErr error
+			ranRunning  atomic.Bool
+			ranReady    atomic.Bool
+		)
+		recordErr := func(err error) {
+			if err == nil {
+				return
+			}
+			mu.Lock()
+			if callbackErr == nil {
+				callbackErr = err
+			}
+			mu.Unlock()
+		}
+
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+			if job.SchemaState != model.StateWriteReorganization {
+				return
+			}
+			idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+			if idx == nil {
+				return
+			}
+			if idx.BackfillState == model.BackfillStateRunning && job.SnapshotVer != 0 && onRunning != nil && !ranRunning.Swap(true) {
+				recordErr(onRunning(tk2))
+			} else if idx.BackfillState == model.BackfillStateReadyToMerge && onReadyToMerge != nil && !ranReady.Swap(true) {
+				recordErr(onReadyToMerge(tk2))
+			}
+		})
+
+		tk.MustExec("alter table t add unique index idx(b)")
+		mu.Lock()
+		err := callbackErr
+		mu.Unlock()
+		require.NoError(t, err)
+		if onRunning != nil {
+			require.True(t, ranRunning.Load())
+		}
+		if onReadyToMerge != nil {
+			require.True(t, ranReady.Load())
+		}
+		return tk
+	}
+
+	t.Run("delete-then-insert-ignore", func(t *testing.T) {
+		tk := runCase(t, func(tk2 *testkit.TestKit) error {
+			if err := execSQL(tk2, "delete from t where a = 1"); err != nil {
+				return err
+			}
+			return execSQL(tk2, "insert ignore into t values (2, 1)")
+		}, nil)
+		tk.MustQuery("select * from t order by a").Check(testkit.Rows("2 1"))
+		tk.MustQuery("select b from t use index (idx)").Check(testkit.Rows("1"))
+		tk.MustExec("admin check table t")
+	})
+
+	t.Run("delete-insert-ignore-then-delete-in-ready-to-merge", func(t *testing.T) {
+		tk := runCase(t, func(tk2 *testkit.TestKit) error {
+			if err := execSQL(tk2, "delete from t where a = 1"); err != nil {
+				return err
+			}
+			return execSQL(tk2, "insert ignore into t values (2, 1)")
+		}, func(tk2 *testkit.TestKit) error {
+			return execSQL(tk2, "delete from t where a = 2")
+		})
+		tk.MustQuery("select * from t").Check(testkit.Rows())
+		tk.MustQuery("select b from t use index (idx)").Check(testkit.Rows())
+		tk.MustExec("admin check table t")
+	})
+
+	t.Run("real-duplicate-ignored", func(t *testing.T) {
+		tk := runCase(t, func(tk2 *testkit.TestKit) error {
+			if err := execSQL(tk2, "insert into t values (2, 2)"); err != nil {
+				return err
+			}
+			return execSQL(tk2, "insert ignore into t values (3, 2)")
+		}, nil)
+		tk.MustQuery("select * from t order by a").Check(testkit.Rows("1 1", "2 2"))
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
+	})
+}
