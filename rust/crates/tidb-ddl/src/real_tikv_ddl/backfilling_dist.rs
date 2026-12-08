@@ -172,7 +172,7 @@ impl<S: StoreClient> tidb_dxf_scheduler::Extension for BackfillScheduler<S> {
             }
             BACKFILL_STEP_WRITE_AND_INGEST if !meta.cloud_storage_uri.is_empty() => {
                 let (metas, total_kv_size) =
-                    generate_global_sort_ingest_plan(ctx, &self.ddl, task_handle, task, &meta.cloud_storage_uri)?;
+                    generate_global_sort_ingest_plan(ctx, &self.ddl, task_handle, task, node_cnt, &meta.cloud_storage_uri)?;
                 let mut meta = meta;
                 meta.summary = Some(crate::backfilling_dist_executor::BackfillTaskSummary {
                     index_kv_size: total_kv_size,
@@ -446,6 +446,7 @@ fn generate_global_sort_ingest_plan<S: StoreClient>(
     ddl: &BackfillDdl<S>,
     task_handle: &dyn tidb_dxf_storage::TaskHandle,
     task: &Task,
+    node_cnt: usize,
     cloud_storage_uri: &str,
 ) -> Result<(Vec<Vec<u8>>, u64), Error> {
     let obj_store = tidb_dxf_handle::new_obj_store(ctx, cloud_storage_uri).map_err(plain)?;
@@ -470,8 +471,8 @@ fn generate_global_sort_ingest_plan<S: StoreClient>(
         let meta = BackfillSubTaskMeta::default().marshal().map_err(|e| Arc::new(e) as Error)?;
         return Ok((vec![meta], total_kv_size));
     }
-    let instance_ids = tidb_dxf_scheduler::get_live_exec_ids(ddl.server_info.as_ref()).map_err(plain)?;
-    let instance_cnt = instance_ids.len().max(1) as i64;
+    // Go master fbd695f684b: the task's node count, not the live executors.
+    let instance_cnt = node_cnt.max(1) as i64;
     let mut meta_arr = Vec::new();
     for (i, group) in kv_meta_groups.iter().enumerate() {
         // An old TiDB may have written the subtask meta without element IDs.
@@ -561,7 +562,9 @@ fn split_subtask_meta_for_one_kv_meta_group<S: StoreClient>(
                 meta_groups: vec![tidb_ingestor_globalsort::SortedKVMeta {
                     start_key: start_key.clone(),
                     end_key: end_key.clone(),
-                    total_kv_size: kv_meta.total_kv_size / instance_cnt as u64,
+                    // A non-empty range must not be mistaken for an empty
+                    // engine (Go master fbd695f684b).
+                    total_kv_size: (kv_meta.total_kv_size / instance_cnt as u64).max(1),
                     ..Default::default()
                 }],
                 data_files: group.data_files,
