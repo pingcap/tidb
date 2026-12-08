@@ -28,8 +28,9 @@ WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'assets';
 
 Choose 2 for searches containing two consecutive literal characters, such as
 `'%退款%'`. Choose 3 when searches typically have longer literal runs. A wildcard
-breaks a run. A repeated SET replaces the previous size. Repeating the same SET
-or removing an absent configuration is a no-op.
+breaks a run. SET replaces the previous size. Repeating the same SET or removing
+an absent configuration leaves the settings unchanged. Each successful statement
+still publishes a new schema version and schema diff for incremental backup.
 
 ```sql
 ALTER TABLE assets SET TIFLASH NGRAM_BLOOM ON COLUMN label GRAM_SIZE 2;

@@ -300,17 +300,22 @@ func TestNgramBloomIncrementalBackup(t *testing.T) {
 	}
 	want := []change{
 		{model.ActionAddColumn, "data", 0},
+		{model.ActionModifyTiFlashNgramBloom, "cfg", 0},
 		{model.ActionSetTiFlashReplica, "cfg", 0},
 		{model.ActionModifyTiFlashNgramBloom, "cfg", 3},
+		{model.ActionModifyTiFlashNgramBloom, "cfg", 3},
 		{model.ActionModifyTiFlashNgramBloom, "cfg", 2},
+		{model.ActionModifyTiFlashNgramBloom, "cfg", 0},
 		{model.ActionModifyTiFlashNgramBloom, "cfg", 0},
 	}
 	check := func(from, to uint64, expected []change) {
 		t.Helper()
 		jobs := s.readBackupDDLJobs(t, tk, from, to)
 		got := make([]change, 0, len(jobs))
+		var prevVersion int64
 		for _, job := range jobs {
-			require.Positive(t, job.BinlogInfo.SchemaVersion)
+			require.Greater(t, job.BinlogInfo.SchemaVersion, prevVersion)
+			prevVersion = job.BinlogInfo.SchemaVersion
 			tbl := job.BinlogInfo.TableInfo
 			c := change{action: job.Type, table: tbl.Name.L}
 			if len(tbl.TiFlashNgramBloom) != 0 {
@@ -325,19 +330,20 @@ func TestNgramBloomIncrementalBackup(t *testing.T) {
 	tk.MustExec("ALTER TABLE db_br.data ADD COLUMN c INT")
 	check(start, backupTS(), want[:1])
 	tk.MustExec(unset) // No replica, no configuration. Must not hide the other table's ADD COLUMN.
-	check(start, backupTS(), want[:1])
+	check(start, backupTS(), want[:2])
 	tk.MustExec("ALTER TABLE db_br.cfg SET TIFLASH REPLICA 1")
 	tk.MustExec(set + "3")
 	afterSet := backupTS()
-	tk.MustExec(set + "3") // Also a no-op, this time between two real configuration changes.
-	check(start, backupTS(), want[:3])
+	tk.MustExec(set + "3")
+	check(start, backupTS(), want[:5])
 	tk.MustExec(set + "2")
+	tk.MustExec(unset)
 	tk.MustExec(unset)
 	end := backupTS()
 
 	check(start, end, want)
-	check(start, afterSet, want[:3])
-	check(afterSet, end, want[3:])
+	check(start, afterSet, want[:4])
+	check(afterSet, end, want[4:])
 	check(end, end, want[:0])
 }
 

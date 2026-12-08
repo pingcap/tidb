@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
@@ -102,7 +104,7 @@ func TestTiFlashNgramBloomDDL(t *testing.T) {
 	tk.MustExec("use test")
 	tk.MustExec("create table t(id int primary key, a varchar(1024), b text, g text as (upper(b)) stored) charset utf8 collate utf8_bin")
 	const set = "alter table t set tiflash ngram_bloom on column a gram_size "
-	const unset = "alter table t unset tiflash ngram_bloom on column a"
+	const unset = "alter table t unset tiflash ngram_bloom on column b"
 	tk.MustContainErrMsg(set+"3", "TiFlash replica")
 	tk.MustExec("alter table t set tiflash replica 1")
 	for _, sql := range []string{
@@ -126,9 +128,11 @@ func TestTiFlashNgramBloomDDL(t *testing.T) {
 	tk.MustExec(set + "3")
 	v := dom.InfoSchema().SchemaMetaVersion()
 	tk.MustExec(set + "3")
-	require.Equal(t, v, dom.InfoSchema().SchemaMetaVersion())
+	repeatedSet := dom.InfoSchema().SchemaMetaVersion()
+	require.Equal(t, v+1, repeatedSet)
+	tk.MustQuery(bloomConfig).Check(testkit.Rows("t a 3", "t b 2"))
 	tk.MustExec(set + "2")
-	require.Equal(t, v+1, dom.InfoSchema().SchemaMetaVersion())
+	require.Equal(t, repeatedSet+1, dom.InfoSchema().SchemaMetaVersion())
 	tk.MustQuery(bloomConfig).Check(testkit.Rows("t a 2", "t b 2"))
 	tk.MustQuery("show create table t").CheckNotContain("NGRAM_BLOOM")
 	tk.MustQuery("show index from t").CheckNotContain("NGRAM_BLOOM")
@@ -148,10 +152,20 @@ func TestTiFlashNgramBloomDDL(t *testing.T) {
 	tk.MustExec("alter table t set tiflash replica 0")
 	tk.MustContainErrMsg(set+"3", "TiFlash replica")
 	tk.MustQuery(bloomConfig).Check(testkit.Rows("t b 2", "u b 2"))
-	tk.MustExec("alter table t unset tiflash ngram_bloom on column b")
+	tk.MustExec(unset)
 	v = dom.InfoSchema().SchemaMetaVersion()
 	tk.MustExec(unset)
-	require.Equal(t, v, dom.InfoSchema().SchemaMetaVersion())
+	repeatedUnset := dom.InfoSchema().SchemaMetaVersion()
+	require.Equal(t, v+1, repeatedUnset)
+	tk.MustQuery(bloomConfig).Check(testkit.Rows("u b 2"))
+	metaReader := meta.NewReader(store.GetSnapshot(kv.MaxVersion))
+	for _, ver := range []int64{repeatedSet, repeatedUnset} {
+		diff, err := metaReader.GetSchemaDiff(ver)
+		require.NoError(t, err)
+		require.NotNil(t, diff)
+		require.Equal(t, ver, diff.Version)
+		require.Equal(t, model.ActionModifyTiFlashNgramBloom, diff.Type)
+	}
 	tk.MustExec("alter table t set tiflash replica 1")
 	tk.MustQuery(bloomConfig).Check(testkit.Rows("u b 2"))
 	tk.MustExec("create table expr(s varchar(32), index ix((lower(s))))")

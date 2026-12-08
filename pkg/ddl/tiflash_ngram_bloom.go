@@ -140,14 +140,12 @@ func onModifyTiFlashNgramBloom(jobCtx *jobContext, job *model.Job) (ver int64, e
 	switch {
 	case found && args.GramSize == 0:
 		tbl.TiFlashNgramBloom = slices.Delete(configs, pos, pos+1)
-	case found && configs[pos].GramSize != args.GramSize:
+	case found:
 		configs[pos].GramSize = args.GramSize
-	case !found && args.GramSize != 0:
+	case args.GramSize != 0:
 		tbl.TiFlashNgramBloom = slices.Insert(configs, pos, model.TiFlashNgramBloomColumn{ColumnID: args.ColumnID, GramSize: args.GramSize})
-	default:
-		job.FinishTableJob(model.JobStateDone, model.StatePublic, 0, tbl)
-		return 0, nil
 	}
+	// Even unchanged settings need a new schema version so BR can scan past this job.
 	ver, err = updateVersionAndTableInfo(jobCtx, job, tbl, true)
 	if err != nil {
 		return ver, err

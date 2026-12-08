@@ -996,10 +996,6 @@ func WriteBackupDDLJobs(metaWriter *metautil.MetaWriter, g glue.Glue, store kv.S
 			if skipUnsupportedDDLJob(job) {
 				continue
 			}
-			// An idempotent SET/UNSET has no schema version and cannot mark the backup boundary.
-			if job.Type == model.ActionModifyTiFlashNgramBloom && job.BinlogInfo != nil && job.BinlogInfo.SchemaVersion == 0 {
-				continue
-			}
 			if job.BinlogInfo != nil && job.BinlogInfo.SchemaVersion <= lastSchemaVersion {
 				// early exits to stop unnecessary scan
 				return appendJobs, true

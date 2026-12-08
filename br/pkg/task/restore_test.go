@@ -302,7 +302,7 @@ func TestTiFlashNgramBloomIncrementalRestore(t *testing.T) {
 		require.NoError(t, client.ExecDDLs(ctx, first))
 		v := dom.InfoSchema().SchemaMetaVersion()
 		require.NoError(t, client.ExecDDLs(ctx, first))
-		require.Equal(t, v, dom.InfoSchema().SchemaMetaVersion())
+		require.Equal(t, v+1, dom.InfoSchema().SchemaMetaVersion())
 		require.Equal(t, []model.TiFlashNgramBloomColumn{{ColumnID: target.Columns[0].ID, GramSize: 3}}, table().TiFlashNgramBloom)
 		tk.MustQuery(configs).Check(testkit.Rows("s 3"))
 		if !replica {
