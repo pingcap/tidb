@@ -250,7 +250,9 @@ func TestDispatchMVIndexKVPairsErrorsAndCancellation(t *testing.T) {
 	t.Run("decode index handle error", func(t *testing.T) {
 		store := &codecStorage{codec: tikv.NewCodecV1(tikv.ModeTxn)}
 		pairCh := make(chan *simplesst.KVPair, 1)
-		badKey := tablecodec.EncodeIndexSeekKey(1, 2, []byte{0xff})
+		// 0x7f is not a datum flag in either direction; 0xff is the flag of a
+		// descending NULL, so it no longer makes the key malformed.
+		badKey := tablecodec.EncodeIndexSeekKey(1, 2, []byte{0x7f})
 		pairCh <- &simplesst.KVPair{
 			Key:   store.GetCodec().EncodeKey(badKey),
 			Value: tablecodec.EncodeHandleInUniqueIndexValue(tidbkv.IntHandle(1), false),
