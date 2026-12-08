@@ -2860,6 +2860,15 @@ fn performance_schema_tables_answer_as_go() {
             &mut session,
             "select count(*) from information_schema.columns where table_schema = 'performance_schema'"
         ),
+        // Go master c4994b2578d rechecks the name under the column's
+        // collation (gorun-master: 0, and 419 for `PERFORMANCE_SCHEMA`).
+        [["0"]]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "select count(*) from information_schema.columns where table_schema = 'PERFORMANCE_SCHEMA'"
+        ),
         [["419"]]
     );
     assert_eq!(

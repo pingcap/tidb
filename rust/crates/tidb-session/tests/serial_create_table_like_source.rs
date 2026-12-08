@@ -374,14 +374,20 @@ fn local_temporary_table_schema_is_found_among_virtual_schemas() {
 #[test]
 fn create_table_like_a_virtual_schema_table_copies_its_columns() {
     let mut tk = TestKit::new();
-    for (target, source) in [
-        ("v_is", "information_schema.tables"),
-        ("v_ps", "performance_schema.events_statements_summary_by_digest"),
-        ("v_ms", "metrics_schema.up"),
-        ("v_mysql", "mysql.user"),
+    // The source as information_schema spells it: Go master c4994b2578d
+    // matches its names under the column's collation.
+    for (target, source, spelled) in [
+        ("v_is", "information_schema.tables", "INFORMATION_SCHEMA.TABLES"),
+        (
+            "v_ps",
+            "performance_schema.events_statements_summary_by_digest",
+            "PERFORMANCE_SCHEMA.events_statements_summary_by_digest",
+        ),
+        ("v_ms", "metrics_schema.up", "METRICS_SCHEMA.up"),
+        ("v_mysql", "mysql.user", "mysql.user"),
     ] {
         tk.must_exec(&format!("create table {target} like {source}"));
-        let (schema, table) = source.split_once('.').unwrap();
+        let (schema, table) = spelled.split_once('.').unwrap();
         let expected = tk
             .must_query(&format!(
                 "select count(*) from information_schema.columns \
@@ -389,6 +395,7 @@ fn create_table_like_a_virtual_schema_table_copies_its_columns() {
             ))
             .rows()[0][0]
             .clone();
+        assert_ne!(expected, "0", "{spelled}");
         tk.must_query(&format!(
             "select count(*) from information_schema.columns \
              where table_schema = 'test' and table_name = '{target}'"

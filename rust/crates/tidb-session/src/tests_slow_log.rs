@@ -775,9 +775,11 @@ fn slow_query_in_memory_original_query() {
     assert_eq!(
         one(
             &mut tk,
-            "select count(*) from information_schema.columns where table_name in ('slow_query', \
-             'cluster_slow_query') and binary column_name = 'In_memory_original_query'",
+            "select count(*) from information_schema.columns where table_name in ('SLOW_QUERY', \
+             'CLUSTER_SLOW_QUERY') and binary column_name = 'In_memory_original_query'",
         ),
+        // Go master c4994b2578d: the table names are matched under the
+        // column's collation (gorun-master: 0 for the lowercase names).
         "2"
     );
     assert_eq!(

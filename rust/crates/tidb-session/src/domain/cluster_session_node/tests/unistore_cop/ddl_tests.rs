@@ -6878,7 +6878,9 @@ fn related_table_ids_include_tables_planned_before_activation_like_go() {
             .clone()
     };
     let (rt1, rt2) = (id(&mut session, "test", "rt1"), id(&mut session, "test", "rt2"));
-    let trx = id(&mut session, "information_schema", "TIDB_TRX");
+    // Go master c4994b2578d matches the name under the column's collation:
+    // the schema is `INFORMATION_SCHEMA`.
+    let trx = id(&mut session, "INFORMATION_SCHEMA", "TIDB_TRX");
     let related = |session: &mut crate::Session| {
         let row = displayed(rows(
             session,
@@ -7403,3 +7405,4 @@ fn test_drop_schema_with_many_partitions() {
     );
     tidb_ddl_util::emulator_gc_enable();
 }
+
