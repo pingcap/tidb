@@ -24,8 +24,18 @@ import (
 	"github.com/pingcap/tidb/pkg/util/geosrs"
 )
 
-// CastValueIfGeometry prepares val for CastValue: stored and checked for a geometry column,
-// bare for another. A val whose srcType is not GEOMETRY, or nil, is bare.
+// CastValueIfGeometry must run before CastValue whenever val goes into col:
+//   - into a geometry column: a val whose srcType is GEOMETRY is in the stored format and is
+//     only checked; any other val, nil srcType included, is bare, and is parsed, checked and
+//     given the version byte.
+//   - into another column: a GEOMETRY val loses the version byte.
+//
+// Only the caller knows srcType: a geometry datum is plain bytes, and the bytes cannot tell
+// stored from bare (a bare value with SRID 1 or 257 also starts with 0x01). A geometry datum
+// kind, as JSON and VECTOR have, would let CastValue decide alone, but every switch over datum
+// kinds would need a case, and code that rebuilds a datum from its bytes would silently drop
+// the kind. In test builds castColumnValue asserts the stored format for a geometry column, so
+// a write path that skips this call fails its first test that writes a geometry.
 func CastValueIfGeometry(val types.Datum, srcType *types.FieldType, col *model.ColumnInfo) (types.Datum, error) {
 	fromGeometry := srcType != nil && srcType.GetType() == mysql.TypeGeometry
 	if val.IsNull() || col.GetType() != mysql.TypeGeometry && !fromGeometry {
