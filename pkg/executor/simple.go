@@ -574,18 +574,24 @@ func (e *SimpleExec) setRoleNone(ctx context.Context) error {
 }
 
 func (e *SimpleExec) executeSetRole(ctx context.Context, s *ast.SetRoleStmt) error {
+	var err error
 	switch s.SetRoleOpt {
 	case ast.SetRoleRegular:
-		return e.setRoleRegular(ctx, s)
+		err = e.setRoleRegular(ctx, s)
 	case ast.SetRoleAll:
-		return e.setRoleAll(ctx)
+		err = e.setRoleAll(ctx)
 	case ast.SetRoleAllExcept:
-		return e.setRoleAllExcept(ctx, s)
+		err = e.setRoleAllExcept(ctx, s)
 	case ast.SetRoleNone:
-		return e.setRoleNone(ctx)
+		err = e.setRoleNone(ctx)
 	case ast.SetRoleDefault:
-		return e.setRoleDefault(ctx)
+		err = e.setRoleDefault(ctx)
 	}
+	if err != nil {
+		return err
+	}
+	// Active roles participate in masking policy expressions.
+	e.Ctx().GetSessionVars().SetMaskingPolicyExprCache(nil, 0)
 	return nil
 }
 
@@ -3428,7 +3434,7 @@ func (e *SimpleExec) executeFlushStatsDeltaOnCurrentInstance(ctx context.Context
 			return nil
 		}
 	}
-	return domain.GetDomain(e.Ctx()).StatsHandle().DumpStatsDeltaToKV(true, targetIDs...)
+	return domain.GetDomain(e.Ctx()).StatsHandle().Usage().DumpStatsDeltaToKV(true, targetIDs...)
 }
 
 func broadcast(ctx context.Context, sctx sessionctx.Context, sql string) error {
@@ -3559,10 +3565,10 @@ func (e *SimpleExec) executeDropStats(ctx context.Context, s *ast.DropStatsStmt)
 			}
 		}
 	}
-	if err := h.DeleteTableStatsFromKV(statsIDs, true); err != nil {
+	if err := h.GC().DeleteTableStatsFromKV(statsIDs, true); err != nil {
 		return err
 	}
-	return h.Update(ctx, e.Ctx().GetInfoSchema().(infoschema.InfoSchema))
+	return h.Cache().Update(ctx, e.Ctx().GetInfoSchema().(infoschema.InfoSchema))
 }
 
 func (e *SimpleExec) autoNewTxn() bool {

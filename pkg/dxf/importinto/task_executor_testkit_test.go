@@ -292,6 +292,14 @@ func newQuerySubtask(t *testing.T, sortStore storeapi.Storage, id int64) *proto.
 func TestImportQueryStep(t *testing.T) {
 	t.Cleanup(tidbconfig.RestoreFunc())
 	tidbconfig.UpdateGlobal(func(c *tidbconfig.Config) { c.TempDir = t.TempDir() })
+	importDir := importer.GetImportRootDir(tidbconfig.GetGlobalConfig())
+	// Query workers use global sort and must leave the local import path untouched.
+	require.NoError(t, os.WriteFile(importDir, []byte("preserve"), 0o600))
+	t.Cleanup(func() {
+		contents, err := os.ReadFile(importDir)
+		require.NoError(t, err)
+		require.Equal(t, "preserve", string(contents))
+	})
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -314,6 +322,18 @@ func TestImportQueryStep(t *testing.T) {
 		require.EqualValues(t, 2, output.SortedDataMeta.TotalKVCnt)
 		// The step only encodes and sorts, it does not ingest.
 		tk.MustQuery("select count(*) from query_dst").Check(testkit.Rows("0"))
+	})
+
+	t.Run("explicit input fields", func(t *testing.T) {
+		// Two input fields map to a three-column table.
+		sql := "import into query_dst(g, s) from (select g, sum(v) from query_src group by g) with thread=2"
+		step, sortStore := newQueryStepExecutor(t, tk, sql)
+		subtask := newQuerySubtask(t, sortStore, 6)
+		require.NoError(t, step.RunSubtask(ctx, subtask))
+		var output importinto.ImportStepMeta
+		require.NoError(t, json.Unmarshal(subtask.Meta, &output))
+		require.NoError(t, output.ReadJSONFromExternalStorage(ctx, sortStore, &output))
+		require.EqualValues(t, 2, output.SortedDataMeta.TotalKVCnt)
 	})
 
 	t.Run("query failure", func(t *testing.T) {

@@ -192,51 +192,23 @@ func FieldTypeToInvertedIndexInfo(tp types.FieldType, columnID int64) *InvertedI
 	}
 }
 
-// FullTextParserType is the tokenizer kind.
-// Note: Must use UPPER_UNDER_SCORE naming convension.
-type FullTextParserType string
+// FullTextParserType is the tokenizer kind stored in full-text index metadata.
+type FullTextParserType = ast.FullTextParserType
 
+// Legacy full-text parser kinds retained for metadata compatibility.
 const (
-	// FullTextParserTypeInvalid is the invalid tokenizer
-	FullTextParserTypeInvalid FullTextParserType = "INVALID"
-	// FullTextParserTypeStandardV1 is the standard parser, for English texts
-	// The value matches with the supported tokenizer in Libclara.
-	FullTextParserTypeStandardV1 FullTextParserType = "STANDARD_V1"
-	// FullTextParserTypeMultilingualV1 is a parser for multilingual texts
-	// The value matches with the supported tokenizer in Libclara.
-	FullTextParserTypeMultilingualV1 FullTextParserType = "MULTILINGUAL_V1"
+	FullTextParserTypeInvalid        = ast.FullTextParserTypeInvalid
+	FullTextParserTypeStandardV1     = ast.FullTextParserTypeStandardV1
+	FullTextParserTypeMultilingualV1 = ast.FullTextParserTypeMultilingualV1
 )
 
-// SQLName returns the SQL keyword name of the fulltext parser, which must not include
-// any version or internal suffix. This is what we present to users and show in error messages.
-func (t FullTextParserType) SQLName() string {
-	switch t {
-	case FullTextParserTypeStandardV1:
-		return "STANDARD"
-	case FullTextParserTypeMultilingualV1:
-		return "MULTILINGUAL"
-	default:
-		return "INVALID"
-	}
-}
-
-// GetFullTextParserTypeBySQLName returns the FullTextParserType by a SQL name.
+// GetFullTextParserTypeBySQLName resolves a SQL parser name.
 func GetFullTextParserTypeBySQLName(name string) FullTextParserType {
-	switch strings.ToUpper(name) {
-	case "STANDARD":
-		return FullTextParserTypeStandardV1
-	case "MULTILINGUAL":
-		return FullTextParserTypeMultilingualV1
-	default:
-		return FullTextParserTypeInvalid
-	}
+	return ast.GetFullTextParserTypeBySQLName(name)
 }
 
-// FullTextIndexInfo is the information of FULLTEXT index of a column.
-type FullTextIndexInfo struct {
-	ParserType FullTextParserType `json:"parser_type"`
-	// TODO: Add other options
-}
+// FullTextIndexInfo stores full-text index analyzer metadata.
+type FullTextIndexInfo = ast.FullTextIndexInfo
 
 // ColumnarIndexType is the type of columnar index.
 type ColumnarIndexType uint8
@@ -336,6 +308,13 @@ func (index *IndexInfo) HasDescColumn() bool {
 		}
 	}
 	return false
+}
+
+// HypoIndexInfo keeps a session-local index together with its expression columns.
+// Embedding IndexInfo preserves the session-state JSON format of ordinary hypothetical indexes.
+type HypoIndexInfo struct {
+	*IndexInfo
+	HiddenColumns []*ColumnInfo `json:"hidden_columns,omitempty"`
 }
 
 // Hash64 implement HashEquals interface.

@@ -17,7 +17,6 @@ package statistics
 import (
 	"context"
 	"slices"
-	"time"
 	"unsafe"
 
 	"github.com/pingcap/errors"
@@ -33,7 +32,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/fastrand"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tipb/go-tipb"
-	"github.com/twmb/murmur3"
 )
 
 // SampleItem is an item of sampled column value.
@@ -52,22 +50,23 @@ type SampleItem struct {
 const EmptySampleItemSize = int64(unsafe.Sizeof(SampleItem{}))
 
 func sortSampleItems(sc *stmtctx.StatementContext, items []*SampleItem) error {
-	var err error
+	var firstErr error
 	slices.SortStableFunc(items, func(i, j *SampleItem) int {
-		var cmp int
-		cmp, err = i.Value.Compare(sc.TypeCtx(), &j.Value, collate.GetBinaryCollator())
+		cmp, err := i.Value.Compare(sc.TypeCtx(), &j.Value, collate.GetBinaryCollator())
 		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 			return -1
 		}
 		return cmp
 	})
-	return err
+	return firstErr
 }
 
 // SampleCollector will collect Samples and calculate the count and ndv of an attribute.
 type SampleCollector struct {
 	FMSketch      *FMSketch
-	CMSketch      *CMSketch
 	TopN          *TopN
 	Samples       []*SampleItem
 	seenValues    int64 // seenValues is the current seen values.
@@ -83,7 +82,6 @@ type SampleCollector struct {
 // Destroy releases references held by the sample collector so the sampled data can be reclaimed eagerly.
 func (c *SampleCollector) Destroy() {
 	c.FMSketch = nil
-	c.CMSketch = nil
 	c.TopN = nil
 	c.Samples = nil
 	c.seenValues = 0
@@ -102,10 +100,6 @@ func (c *SampleCollector) MergeSampleCollector(sc *stmtctx.StatementContext, rc 
 	c.Count += rc.Count
 	c.TotalSize += rc.TotalSize
 	c.FMSketch.MergeFMSketch(rc.FMSketch)
-	if rc.CMSketch != nil {
-		err := c.CMSketch.MergeCMSketch(rc.CMSketch)
-		terror.Log(errors.Trace(err))
-	}
 	for _, item := range rc.Samples {
 		err := c.collect(sc, item.Value)
 		terror.Log(errors.Trace(err))
@@ -119,9 +113,6 @@ func SampleCollectorToProto(c *SampleCollector) *tipb.SampleCollector {
 		Count:     c.Count,
 		FmSketch:  FMSketchToProto(c.FMSketch),
 		TotalSize: &c.TotalSize,
-	}
-	if c.CMSketch != nil {
-		collector.CmSketch = CMSketchToProto(c.CMSketch, nil)
 	}
 	for _, item := range c.Samples {
 		collector.Samples = append(collector.Samples, item.Value.GetBytes())
@@ -142,7 +133,9 @@ func SampleCollectorFromProto(collector *tipb.SampleCollector) *SampleCollector 
 	if collector.TotalSize != nil {
 		s.TotalSize = *collector.TotalSize
 	}
-	s.CMSketch, s.TopN = CMSketchAndTopNFromProto(collector.CmSketch)
+	if collector.CmSketch != nil {
+		s.TopN = TopNFromProto(collector.CmSketch.TopN)
+	}
 	for _, val := range collector.Samples {
 		// When store the histogram bucket boundaries to kv, we need to limit the length of the value.
 		if len(val) <= MaxSampleValueLength {
@@ -162,9 +155,6 @@ func (c *SampleCollector) collect(sc *stmtctx.StatementContext, d types.Datum) e
 		c.Count++
 		if err := c.FMSketch.InsertValue(sc, d); err != nil {
 			return errors.Trace(err)
-		}
-		if c.CMSketch != nil {
-			c.CMSketch.InsertBytes(d.GetBytes())
 		}
 		// Minus one is to remove the flag byte.
 		c.TotalSize += int64(len(d.GetBytes()) - 1)
@@ -211,13 +201,11 @@ type SampleBuilder struct {
 	MaxBucketSize   int64
 	MaxSampleSize   int64
 	MaxFMSketchSize int64
-	CMSketchDepth   int32
-	CMSketchWidth   int32
 }
 
 // CollectColumnStats collects sample from the result set using Reservoir Sampling algorithm,
 // and estimates NDVs using FM Sketch during the collecting process.
-// It returns the sample collectors which contain total count, null count, distinct values count and CM Sketch.
+// It returns the sample collectors which contain total count, null count and distinct values count.
 // It also returns the statistic builder for PK which contains the histogram.
 // See https://en.wikipedia.org/wiki/Reservoir_sampling
 func (s SampleBuilder) CollectColumnStats() ([]*SampleCollector, *SortedBuilder, error) {
@@ -226,11 +214,6 @@ func (s SampleBuilder) CollectColumnStats() ([]*SampleCollector, *SortedBuilder,
 		collectors[i] = &SampleCollector{
 			MaxSampleSize: s.MaxSampleSize,
 			FMSketch:      NewFMSketch(int(s.MaxFMSketchSize)),
-		}
-	}
-	if s.CMSketchDepth > 0 && s.CMSketchWidth > 0 {
-		for i := range collectors {
-			collectors[i].CMSketch = NewCMSketch(s.CMSketchDepth, s.CMSketchWidth)
 		}
 	}
 	ctx := context.TODO()
@@ -286,39 +269,4 @@ func RowToDatums(row chunk.Row, fields []*resolve.ResultField) []types.Datum {
 		datums[i] = row.GetDatum(i, &f.Column.FieldType)
 	}
 	return datums
-}
-
-// ExtractTopN extracts the topn from the CM Sketch.
-func (c *SampleCollector) ExtractTopN(numTop uint32, sc *stmtctx.StatementContext, tp *types.FieldType, timeZone *time.Location) error {
-	if numTop == 0 {
-		return nil
-	}
-	values := make([][]byte, 0, len(c.Samples))
-	for _, sample := range c.Samples {
-		values = append(values, sample.Value.GetBytes())
-	}
-	helper := newTopNHelper(values, numTop)
-	cms := c.CMSketch
-	c.TopN = NewTopN(int(helper.actualNumTop))
-	// Process them decreasingly so we can handle most frequent values first and reduce the probability of hash collision
-	// by small values.
-	for i := range helper.actualNumTop {
-		h1, h2 := murmur3.Sum128(helper.sorted[i].data)
-		realCnt := cms.queryHashValue(nil, h1, h2)
-		// Because the encode of topn is the new encode type. But analyze proto returns the old encode type for a sample datum,
-		// we should decode it and re-encode it to get the correct bytes.
-		d, err := tablecodec.DecodeColumnValue(helper.sorted[i].data, tp, timeZone)
-		if err != nil {
-			return err
-		}
-		data, err := tablecodec.EncodeValue(sc.TimeZone(), nil, d)
-		err = sc.HandleError(err)
-		if err != nil {
-			return err
-		}
-		cms.SubValue(h1, h2, realCnt)
-		c.TopN.AppendTopN(data, realCnt)
-	}
-	c.TopN.Sort()
-	return nil
 }
