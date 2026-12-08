@@ -1169,13 +1169,14 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 		tk.MustExec("create table t(a int primary key, b int)")
 
 		var (
-			mu          sync.Mutex
-			callbackErr error
-			started     atomic.Bool
-			released    atomic.Bool
-			skipped     atomic.Bool
-			commitDone  = make(chan error, 1)
-			releaseDone = make(chan struct{})
+			mu            sync.Mutex
+			callbackErr   error
+			started       atomic.Bool
+			commitStarted atomic.Bool
+			released      atomic.Bool
+			skipped       atomic.Bool
+			commitDone    = make(chan error, 1)
+			releaseDone   = make(chan struct{})
 		)
 		setErr := func(err error) {
 			if err == nil {
@@ -1213,6 +1214,7 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 				setErr(err)
 				return
 			}
+			commitStarted.Store(true)
 			go func() {
 				commitDone <- execSQL(tkX, "commit")
 			}()
@@ -1242,14 +1244,17 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 		if released.Load() {
 			<-releaseDone
 		}
-		if started.Load() {
-			require.NoError(t, <-commitDone)
-		}
 		mu.Lock()
 		err := callbackErr
 		mu.Unlock()
 		require.NoError(t, err)
-		require.True(t, started.Load())
+		require.True(t, commitStarted.Load())
+		select {
+		case err := <-commitDone:
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "timed out waiting for WriteOnly commit")
+		}
 		require.True(t, released.Load())
 		require.False(t, skipped.Load())
 		tk.MustQuery("select b from t use index (idx)").Check(testkit.Rows("1"))
