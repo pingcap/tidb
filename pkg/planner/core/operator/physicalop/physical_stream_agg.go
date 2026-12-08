@@ -124,8 +124,9 @@ func getStreamAggs(lp base.LogicalPlan, prop *property.PhysicalProperty) []base.
 	vars := la.SCtx().GetSessionVars()
 	var skipInfo *property.SkipScanInfo
 	var skipDesc bool
-	if !vars.StmtCtx.DisableSkipScan && prop.IndexJoinProp == nil && vars.GetEnableSkipScan() &&
-		len(groupByCols) > 0 && vars.SQLMode.HasOnlyFullGroupBy() {
+	// Read the switch last because the getter records it as relevant to the plan.
+	if !vars.StmtCtx.DisableSkipScan && prop.IndexJoinProp == nil &&
+		len(groupByCols) > 0 && vars.SQLMode.HasOnlyFullGroupBy() && vars.GetEnableSkipScan() {
 		if target, scanDesc, ok := getSkipScanAggRequirement(la.AggFuncs, groupByCols, desc); ok {
 			skipInfo = &property.SkipScanInfo{TargetCol: target}
 			skipDesc = scanDesc

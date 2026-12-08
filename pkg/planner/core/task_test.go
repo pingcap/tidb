@@ -295,10 +295,10 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 		require.Same(t, tablePath.Index, hinted[0].path.Index)
 		require.True(t, hinted[0].skipScanHinted)
 
-		t.Run("no reduction keeps other paths", func(t *testing.T) {
+		t.Run("honor hint without estimated row reduction", func(t *testing.T) {
 			fallbackPath := indexPath.Clone()
 			fallbackPath.Index.Name = ast.NewCIStr("fallback_idx")
-			// Both paths match the property, but the hinted estimate cannot be reduced.
+			// The hinted path matches even though its scan estimate equals the prefix NDV.
 			indexPath.CountAfterAccess = 3
 			ds.SkipScanHint = indexPath.Index.Name.L
 			ds.PossibleAccessPaths = []*util.AccessPath{&indexPath, fallbackPath}
@@ -308,15 +308,17 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 			prop.ExpectedCnt = ds.TableStats.RowCount + 1
 			candidates := skylinePruning(ds, prop)
 			require.Len(t, candidates, 1)
-			require.Same(t, fallbackPath.Index, candidates[0].path.Index)
-			require.False(t, candidates[0].skipScanHinted)
+			require.Same(t, indexPath.Index, candidates[0].path.Index)
+			require.Equal(t, indexPath.CountAfterAccess, candidates[0].skipScanNDV)
+			require.True(t, candidates[0].skipScanHinted)
 
 			best, err := physicalop.FindBestTask(ds, prop)
 			require.NoError(t, err)
 			require.False(t, best.Invalid())
 			scan := best.Plan().(*physicalop.PhysicalIndexScan)
-			require.Same(t, fallbackPath.Index, scan.Index)
+			require.Same(t, indexPath.Index, scan.Index)
 			require.True(t, scan.SkipScan)
+			require.True(t, scan.SkipScanHinted)
 		})
 
 		ds.SkipScanHint = ""

@@ -429,13 +429,15 @@ func TestSkipScanHints(t *testing.T) {
 		}
 	})
 
-	t.Run("named scan estimates no reduction", func(t *testing.T) {
+	t.Run("honor hint without estimated row reduction", func(t *testing.T) {
 		tk.MustExec("create table skip_unique_group(a int, n int, key idx(a,n))")
 		tk.MustExec("insert into skip_unique_group select n, g from skip_hints")
 		tk.MustExec("analyze table skip_unique_group")
 		plan := tk.MustQuery("explain format='brief' select /*+ skip_scan(s, idx) */ a,min(n) from skip_unique_group s group by a").String()
-		require.NotContains(t, plan, "skip scan:true")
-		require.Contains(t, warnings(), "skip_scan is inapplicable because Skip Scan would scan as many rows as a full scan")
+		require.Regexp(t, `IndexFullScan[[:space:]]+120[.]00[[:space:]]`, plan)
+		require.Contains(t, plan, "index:idx(a, n)")
+		require.Contains(t, plan, "skip scan:true, prefix column count:1")
+		require.NotContains(t, warnings(), "skip_scan")
 	})
 
 	const inner = " (select /*+ stream_agg() skip_scan(skip_hints, primary) */" + query + ") q"
