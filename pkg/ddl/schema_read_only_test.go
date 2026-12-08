@@ -1104,6 +1104,10 @@ func TestSchemaReadOnlyRollbackAfterPanic(t *testing.T) {
 }
 
 func TestSchemaReadOnlyRollbackRetries(t *testing.T) {
+	originalWait := ddl.GetWaitTimeWhenErrorOccurred()
+	const retryWait = 200 * time.Millisecond
+	ddl.SetWaitTimeWhenErrorOccurred(retryWait)
+	defer ddl.SetWaitTimeWhenErrorOccurred(originalWait)
 	for _, panicOnRollback := range []bool{false, true} {
 		t.Run(fmt.Sprintf("panic=%t", panicOnRollback), func(t *testing.T) {
 			enableReadOnlyDDLFp(t)
@@ -1115,6 +1119,7 @@ func TestSchemaReadOnlyRollbackRetries(t *testing.T) {
 			defer tk.MustExec("set global tidb_ddl_error_count_limit = default")
 			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockErrorOnModifySchemaReadOnlyStatePendingReadOnly", "return(true)")
 			var attempts atomic.Int32
+			var failedAt time.Time
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", func(job *model.Job, err *error) {
 				if job.Type != model.ActionModifySchemaReadOnly || !job.IsCancelling() {
 					return
@@ -1122,6 +1127,7 @@ func TestSchemaReadOnlyRollbackRetries(t *testing.T) {
 				if attempts.Add(1) > 2 {
 					return
 				}
+				failedAt = time.Now()
 				if panicOnRollback {
 					panic("transient read-only rollback panic")
 				}
@@ -1130,7 +1136,11 @@ func TestSchemaReadOnlyRollbackRetries(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			var wg sync.WaitGroup
 			defer func() { cancel(); waitSchemaReadOnlyWorkers(t, &wg, store) }()
-			rollbackEntry := make(chan int64)
+			type rollbackObservation struct {
+				schemaID      int64
+				retryInterval time.Duration
+			}
+			rollbackEntry := make(chan rollbackObservation)
 			resume := make(chan struct{})
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(jobW *model.JobW) {
 				job := jobW.Job
@@ -1139,8 +1149,13 @@ func TestSchemaReadOnlyRollbackRetries(t *testing.T) {
 				}
 				// The previous step has finished persisting its job accounting.
 				// Pause before the next attempt so a fresh transaction can inspect it.
+				observation := rollbackObservation{schemaID: job.SchemaID}
+				if !failedAt.IsZero() {
+					// Measure before pausing for the metadata inspection below.
+					observation.retryInterval = time.Since(failedAt)
+				}
 				select {
-				case rollbackEntry <- job.SchemaID:
+				case rollbackEntry <- observation:
 				case <-ctx.Done():
 					return
 				}
@@ -1159,22 +1174,26 @@ func TestSchemaReadOnlyRollbackRetries(t *testing.T) {
 			var publishedVersion int64
 			var publishedDiff *model.SchemaDiff
 			for completedAttempts := int32(0); completedAttempts <= 2; completedAttempts++ {
-				var schemaID int64
+				var observation rollbackObservation
 				select {
-				case schemaID = <-rollbackEntry:
+				case observation = <-rollbackEntry:
 				case err := <-alterDone:
 					t.Fatalf("ALTER completed before rollback state could be checked: %v", err)
 				case <-ctx.Done():
 					t.Fatal("rollback attempt did not reach the observation barrier")
 				}
 				require.Equal(t, completedAttempts, attempts.Load())
+				if completedAttempts > 0 {
+					require.GreaterOrEqual(t, observation.retryInterval, retryWait,
+						"read-only rollback must retain the retry delay after errors and panics beyond the error limit")
+				}
 				var db *model.DBInfo
 				var version int64
 				var diff *model.SchemaDiff
 				err := kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
 					reader := meta.NewReader(txn.GetSnapshot())
 					var err error
-					if db, err = reader.GetDatabase(schemaID); err != nil {
+					if db, err = reader.GetDatabase(observation.schemaID); err != nil {
 						return err
 					}
 					if version, err = reader.GetSchemaVersion(); err != nil {
@@ -1189,7 +1208,7 @@ func TestSchemaReadOnlyRollbackRetries(t *testing.T) {
 				require.NotNil(t, diff)
 				if completedAttempts == 0 {
 					require.Equal(t, model.ActionModifySchemaReadOnly, diff.Type)
-					require.Equal(t, schemaID, diff.SchemaID)
+					require.Equal(t, observation.schemaID, diff.SchemaID)
 					publishedVersion, publishedDiff = version, diff
 				} else {
 					require.Equal(t, publishedVersion, version, "failed rollback must not advance the schema version")
