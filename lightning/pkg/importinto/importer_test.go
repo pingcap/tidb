@@ -17,14 +17,17 @@ package importinto_test
 import (
 	"context"
 	"database/sql"
+	"path/filepath"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/lightning/pkg/importinto"
 	mockimport "github.com/pingcap/tidb/lightning/pkg/importinto/mock"
 	"github.com/pingcap/tidb/pkg/importsdk"
 	"github.com/pingcap/tidb/pkg/importsdk/mock"
+	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -190,6 +193,164 @@ func TestImporterRun(t *testing.T) {
 			}
 		})
 	}
+
+	for _, tt := range []struct {
+		name       string
+		enabled    bool
+		result     error
+		wantCancel bool
+	}{
+		{name: "file marker persists after successful origin run", enabled: true},
+		{name: "externally supplied file manager marks with checkpoint config disabled"},
+		{name: "orchestrator error leaves file unmarked", enabled: true, result: errors.New("orchestrator failed")},
+		{name: "cancellation leaves file unmarked", enabled: true, result: context.Canceled, wantCancel: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			sdk := mock.NewMockSDK(ctrl)
+			orchestrator := mockimport.NewMockJobOrchestrator(ctrl)
+			cfg := config.NewConfig()
+			cfg.App.CheckRequirements = false
+			cfg.Checkpoint.Enable = tt.enabled
+			cfg.Checkpoint.KeepAfterSuccess = config.CheckpointOrigin
+			filePath := filepath.Join(t.TempDir(), "checkpoints.json")
+			mgr := importinto.NewFileCheckpointManager(filePath)
+			ctx := context.Background()
+			importer, err := importinto.NewImporter(ctx, cfg, nil,
+				importinto.WithBackendSDK(sdk),
+				importinto.WithCheckpointManager(mgr),
+				importinto.WithOrchestrator(orchestrator))
+			require.NoError(t, err)
+			require.False(t, mgr.IsCompleted())
+			sdk.EXPECT().CreateSchemasAndTables(gomock.Any()).Return(nil)
+			sdk.EXPECT().GetTableMetas(gomock.Any()).Return(tables, nil)
+			orchestrator.EXPECT().SubmitAndWait(gomock.Any(), tables).Return(tt.result)
+			if tt.wantCancel {
+				orchestrator.EXPECT().Cancel(gomock.Any()).Return(nil)
+			}
+			err = importer.Run(ctx)
+			if tt.result == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.result.Error())
+			}
+			require.Equal(t, tt.result == nil, mgr.IsCompleted())
+			reopened := importinto.NewFileCheckpointManager(filePath)
+			require.NoError(t, reopened.Initialize(ctx))
+			require.Equal(t, tt.result == nil, reopened.IsCompleted())
+		})
+	}
+
+	for _, tt := range []struct {
+		name        string
+		keep        config.CheckpointKeepStrategy
+		wantRemoved bool
+	}{
+		{name: "cancellation after success removes file", keep: config.CheckpointRemove, wantRemoved: true},
+		{name: "cancellation after success marks retained file", keep: config.CheckpointOrigin},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			sdk := mock.NewMockSDK(ctrl)
+			orchestrator := mockimport.NewMockJobOrchestrator(ctrl)
+			cfg := config.NewConfig()
+			cfg.App.CheckRequirements = false
+			cfg.Checkpoint.Enable = true
+			cfg.Checkpoint.KeepAfterSuccess = tt.keep
+			filePath := filepath.Join(t.TempDir(), "checkpoints.json")
+			mgr := importinto.NewFileCheckpointManager(filePath)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			importer, err := importinto.NewImporter(ctx, cfg, nil,
+				importinto.WithBackendSDK(sdk),
+				importinto.WithCheckpointManager(mgr),
+				importinto.WithOrchestrator(orchestrator))
+			require.NoError(t, err)
+			require.NoError(t, mgr.Update(ctx, &importinto.TableCheckpoint{
+				TableName: "db.t1", Status: importinto.CheckpointStatusFinished,
+			}))
+			sdk.EXPECT().CreateSchemasAndTables(gomock.Any()).Return(nil)
+			sdk.EXPECT().GetTableMetas(gomock.Any()).Return(tables, nil)
+			orchestrator.EXPECT().SubmitAndWait(gomock.Any(), tables).DoAndReturn(func(context.Context, []*importsdk.TableMeta) error {
+				cancel()
+				return nil
+			})
+			require.NoError(t, importer.Run(ctx))
+			if tt.wantRemoved {
+				require.NoFileExists(t, filePath)
+			} else {
+				reopened := importinto.NewFileCheckpointManager(filePath)
+				require.NoError(t, reopened.Initialize(context.Background()))
+				require.True(t, reopened.IsCompleted())
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		keep       config.CheckpointKeepStrategy
+		failDelete bool
+	}{
+		{name: "file marker write failure falls back to removal"},
+		{name: "file marker and removal failure leaves unsafe file", failDelete: true},
+		{name: "file marker failure warns on origin retention", keep: config.CheckpointOrigin},
+		{name: "file marker failure warns on rename retention", keep: config.CheckpointRename},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			sdk := mock.NewMockSDK(ctrl)
+			orchestrator := mockimport.NewMockJobOrchestrator(ctrl)
+			cfg := config.NewConfig()
+			cfg.App.CheckRequirements = false
+			cfg.Checkpoint.Enable = true
+			cfg.Checkpoint.KeepAfterSuccess = tc.keep
+			filePath := filepath.Join(t.TempDir(), "checkpoints.json")
+			mgr := importinto.NewFileCheckpointManager(filePath)
+			ctx := context.Background()
+			importer, err := importinto.NewImporter(ctx, cfg, nil,
+				importinto.WithBackendSDK(sdk),
+				importinto.WithCheckpointManager(mgr),
+				importinto.WithOrchestrator(orchestrator))
+			require.NoError(t, err)
+			require.NoError(t, mgr.Update(ctx, &importinto.TableCheckpoint{TableName: "db.t1"}))
+			sdk.EXPECT().CreateSchemasAndTables(gomock.Any()).Return(nil)
+			sdk.EXPECT().GetTableMetas(gomock.Any()).Return(tables, nil)
+			orchestrator.EXPECT().SubmitAndWait(gomock.Any(), tables).Return(nil)
+			require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/objstore/local_write_file_err", `return("marker write failed")`))
+			t.Cleanup(func() {
+				require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/objstore/local_write_file_err"))
+			})
+			if tc.failDelete {
+				require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/objstore/local_delete_file_err", `return("checkpoint delete failed")`))
+				t.Cleanup(func() {
+					require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/objstore/local_delete_file_err"))
+				})
+			}
+			err = importer.Run(ctx)
+			if tc.failDelete || tc.keep != config.CheckpointRemove {
+				require.ErrorContains(t, err, "marker write failed")
+				require.ErrorContains(t, err, "choose a new checkpoint file path")
+				require.FileExists(t, filePath)
+				if tc.failDelete {
+					require.ErrorContains(t, err, "checkpoint delete failed")
+				}
+			} else {
+				require.NoError(t, err)
+				require.NoFileExists(t, filePath)
+			}
+			require.False(t, mgr.IsCompleted())
+			reopened := importinto.NewFileCheckpointManager(filePath)
+			require.NoError(t, reopened.Initialize(ctx))
+			require.False(t, reopened.IsCompleted())
+			cp, err := reopened.Get(ctx, "db.t1")
+			require.NoError(t, err)
+			if tc.failDelete || tc.keep != config.CheckpointRemove {
+				require.NotNil(t, cp)
+			} else {
+				require.Nil(t, cp)
+			}
+		})
+	}
 }
 
 func TestImporterNewImporter(t *testing.T) {
@@ -253,6 +414,69 @@ func TestImporterNewImporter(t *testing.T) {
 			}
 		})
 	}
+
+	for _, enabled := range []bool{true, false} {
+		name := "completed configured file rejected before import"
+		if !enabled {
+			name = "completed external file rejected before import"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			sdk := mock.NewMockSDK(ctrl)
+			ctx := context.Background()
+			filePath := filepath.Join(t.TempDir(), "secret-checkpoint-file.json")
+			mgr := importinto.NewFileCheckpointManager(filePath)
+			require.NoError(t, mgr.Initialize(ctx))
+			require.NoError(t, mgr.MarkCompleted(ctx))
+
+			cfg := config.NewConfig()
+			cfg.App.CheckRequirements = false
+			cfg.Checkpoint.Enable = enabled
+			cfg.Checkpoint.Driver = config.CheckpointDriverFile
+			cfg.Checkpoint.DSN = filePath
+			opts := []importinto.ImporterOption{importinto.WithBackendSDK(sdk)}
+			if !enabled {
+				opts = append(opts, importinto.WithCheckpointManager(importinto.NewFileCheckpointManager(filePath)))
+			}
+			importer, err := importinto.NewImporter(ctx, cfg, nil, opts...)
+			require.Nil(t, importer)
+			require.True(t, common.ErrInvalidCheckpoint.Equal(err))
+			require.ErrorContains(t, err, "choose a new checkpoint file path")
+			require.ErrorContains(t, err, "remove or rename")
+			require.NotContains(t, err.Error(), "secret")
+		})
+	}
+
+	t.Run("completed file is rejected before source setup", func(t *testing.T) {
+		ctx := context.Background()
+		filePath := filepath.Join(t.TempDir(), "checkpoints.json")
+		mgr := importinto.NewFileCheckpointManager(filePath)
+		require.NoError(t, mgr.Initialize(ctx))
+		require.NoError(t, mgr.MarkCompleted(ctx))
+
+		cfg := config.NewConfig()
+		cfg.App.CheckRequirements = false
+		cfg.Checkpoint.Enable = true
+		cfg.Checkpoint.Driver = config.CheckpointDriverFile
+		cfg.Checkpoint.DSN = filePath
+		cfg.Mydumper.SourceDir = "unsupported://unavailable"
+		importer, err := importinto.NewImporter(ctx, cfg, nil)
+		require.Nil(t, importer)
+		require.True(t, common.ErrInvalidCheckpoint.Equal(err), "expected completed checkpoint error, got %v", err)
+		require.ErrorContains(t, err, "choose a new checkpoint file path")
+	})
+
+	t.Run("nonfile checkpoint manager waits for source setup", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		cpMgr := mockimport.NewMockCheckpointManager(ctrl)
+		cfg := config.NewConfig()
+		cfg.Checkpoint.Enable = true
+		cfg.Checkpoint.Driver = config.CheckpointDriverMySQL
+		cfg.Mydumper.SourceDir = "unsupported://unavailable"
+		importer, err := importinto.NewImporter(context.Background(), cfg, nil, importinto.WithCheckpointManager(cpMgr))
+		require.Nil(t, importer)
+		require.ErrorContains(t, err, "failed to parse storage backend URL")
+	})
 }
 
 func TestImporterClose(t *testing.T) {

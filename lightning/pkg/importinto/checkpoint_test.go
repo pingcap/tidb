@@ -18,12 +18,14 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	perrors "github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/stretchr/testify/require"
 )
@@ -231,6 +233,127 @@ func TestFileCheckpointManager(t *testing.T) {
 			tt.operation(t, mgr, ctx, filePath)
 		})
 	}
+
+	t.Run("completion marker persists and admin removal clears it", func(t *testing.T) {
+		ctx := context.Background()
+		filePath := filepath.Join(t.TempDir(), "checkpoints.json")
+		mgr := NewFileCheckpointManager(filePath)
+		require.NoError(t, mgr.Initialize(ctx))
+		require.False(t, mgr.IsCompleted())
+		require.NoError(t, mgr.Update(ctx, &TableCheckpoint{TableName: "db.t1", JobID: 42}))
+		require.NoError(t, mgr.MarkCompleted(ctx))
+		require.True(t, mgr.IsCompleted())
+
+		content, err := os.ReadFile(filePath)
+		require.NoError(t, err)
+		var envelope map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(content, &envelope))
+		require.Len(t, envelope, 3)
+		require.JSONEq(t, `1`, string(envelope["version"]))
+		require.JSONEq(t, `true`, string(envelope["completed"]))
+		require.JSONEq(t, `{"db.t1":{"table_name":"db.t1","job_id":42,"status":0,"group_key":""}}`, string(envelope["checkpoints"]))
+
+		reopened := NewFileCheckpointManager(filePath)
+		require.NoError(t, reopened.Initialize(ctx))
+		require.True(t, reopened.IsCompleted())
+		cp, err := reopened.Get(ctx, "db.t1")
+		require.NoError(t, err)
+		require.Equal(t, int64(42), cp.JobID)
+		require.NoError(t, reopened.Remove(ctx, common.AllTables))
+		require.False(t, reopened.IsCompleted())
+		_, err = os.Stat(filePath)
+		require.True(t, os.IsNotExist(err))
+	})
+
+	t.Run("legacy flat map resumes and upgrades", func(t *testing.T) {
+		ctx := context.Background()
+		filePath := filepath.Join(t.TempDir(), "checkpoints.json")
+		require.NoError(t, os.WriteFile(filePath, []byte(`{"db.t1":{"table_name":"db.t1","job_id":7,"status":1,"group_key":"g1"}}`), 0o600))
+		mgr := NewFileCheckpointManager(filePath)
+		require.NoError(t, mgr.Initialize(ctx))
+		require.False(t, mgr.IsCompleted())
+		cp, err := mgr.Get(ctx, "db.t1")
+		require.NoError(t, err)
+		require.Equal(t, int64(7), cp.JobID)
+		cp.JobID = 8
+		require.NoError(t, mgr.Update(ctx, cp))
+
+		reopened := NewFileCheckpointManager(filePath)
+		require.NoError(t, reopened.Initialize(ctx))
+		require.False(t, reopened.IsCompleted())
+		cp, err = reopened.Get(ctx, "db.t1")
+		require.NoError(t, err)
+		require.Equal(t, int64(8), cp.JobID)
+		content, err := os.ReadFile(filePath)
+		require.NoError(t, err)
+		require.Contains(t, string(content), `"version": 1`)
+		require.Contains(t, string(content), `"completed": false`)
+	})
+
+	t.Run("malformed envelope and nil checkpoints are rejected", func(t *testing.T) {
+		cases := map[string]string{
+			"empty checkpoint file":  "",
+			"missing version":        `{"completed":true,"checkpoints":{}}`,
+			"unknown version":        `{"version":2,"completed":true,"checkpoints":{}}`,
+			"null version":           `{"version":null,"completed":true,"checkpoints":{}}`,
+			"missing completed":      `{"version":1,"checkpoints":{}}`,
+			"invalid completed":      `{"version":1,"completed":"true","checkpoints":{}}`,
+			"missing checkpoints":    `{"version":1,"completed":false}`,
+			"null checkpoints":       `{"version":1,"completed":false,"checkpoints":null}`,
+			"nil envelope entry":     `{"version":1,"completed":false,"checkpoints":{"db.t1":null}}`,
+			"nil legacy entry":       `{"db.t1":null}`,
+			"reserved legacy keys":   `{"version":{"table_name":"version"},"completed":{"table_name":"completed"},"checkpoints":{"table_name":"checkpoints"}}`,
+			"unknown envelope field": `{"version":1,"completed":false,"checkpoints":{},"extra":0}`,
+		}
+		for name, content := range cases {
+			t.Run(name, func(t *testing.T) {
+				filePath := filepath.Join(t.TempDir(), "checkpoints.json")
+				require.NoError(t, os.WriteFile(filePath, []byte(content), 0o600))
+				mgr := NewFileCheckpointManager(filePath)
+				err := mgr.Initialize(context.Background())
+				require.Error(t, err)
+				if name == "empty checkpoint file" {
+					require.True(t, common.ErrInvalidCheckpoint.Equal(err))
+				}
+			})
+		}
+	})
+
+	t.Run("failed marker write leaves completion false", func(t *testing.T) {
+		ctx := context.Background()
+		filePath := filepath.Join(t.TempDir(), "checkpoints.json")
+		mgr := NewFileCheckpointManager(filePath)
+		require.NoError(t, mgr.Initialize(ctx))
+		require.NoError(t, mgr.Update(ctx, &TableCheckpoint{TableName: "db.t1"}))
+		require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/objstore/local_write_file_err", `return("marker write failed")`))
+		t.Cleanup(func() {
+			require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/objstore/local_write_file_err"))
+		})
+		err := mgr.MarkCompleted(ctx)
+		require.ErrorContains(t, err, "marker write failed")
+		require.False(t, mgr.IsCompleted())
+		reopened := NewFileCheckpointManager(filePath)
+		require.NoError(t, reopened.Initialize(ctx))
+		require.False(t, reopened.IsCompleted())
+	})
+
+	t.Run("failed all removal preserves marker", func(t *testing.T) {
+		ctx := context.Background()
+		filePath := filepath.Join(t.TempDir(), "checkpoints.json")
+		mgr := NewFileCheckpointManager(filePath)
+		require.NoError(t, mgr.Initialize(ctx))
+		require.NoError(t, mgr.MarkCompleted(ctx))
+		require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/objstore/local_delete_file_err", `return("checkpoint delete failed")`))
+		t.Cleanup(func() {
+			require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/objstore/local_delete_file_err"))
+		})
+		err := mgr.Remove(ctx, common.AllTables)
+		require.ErrorContains(t, err, "checkpoint delete failed")
+		require.True(t, mgr.IsCompleted())
+		reopened := NewFileCheckpointManager(filePath)
+		require.NoError(t, reopened.Initialize(ctx))
+		require.True(t, reopened.IsCompleted())
+	})
 }
 
 func TestNoopCheckpointManager(t *testing.T) {

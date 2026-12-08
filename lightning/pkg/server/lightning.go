@@ -530,6 +530,9 @@ func (l *Lightning) run(taskCtx context.Context, taskCfg *config.Config, o *opti
 	var procedure LightningImporter
 	procedure, err = newImporter(ctx, taskCfg, param)
 	if err != nil {
+		if closeErr := db.Close(); closeErr != nil {
+			o.logger.Warn("failed to close database after importer initialization", zap.Error(closeErr))
+		}
 		o.logger.Error("restore failed", log.ShortError(err))
 		return errors.Trace(err)
 	}
