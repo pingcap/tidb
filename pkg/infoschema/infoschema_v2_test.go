@@ -1313,6 +1313,8 @@ func TestGCOldVersionTruncateAndResident(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		data.GCOldVersion(curVer.Load())
+		gcRuns.Add(1)
 		close(started)
 		for {
 			select {
@@ -1448,4 +1450,17 @@ func TestGCOldVersionTruncateAndResident(t *testing.T) {
 	gotDB, ok := v2.SchemaByName(dbName)
 	require.True(t, ok)
 	require.Equal(t, dbInfo.ID, gotDB.ID)
+
+	// 7. gcBTree must not delete a live replacement sharing the same key as a collected tombstone.
+	tombItem := &tableItem{dbName: dbName, tableName: tblName, tableID: 1001, schemaVersion: 1, tomb: true}
+	liveItem := &tableItem{dbName: dbName, tableName: tblName, tableID: 1002, schemaVersion: 1, tomb: false}
+	var testTree atomic.Pointer[btree.BTreeG[*tableItem]]
+	tr := btree.NewG[*tableItem](btreeDegree, compareByName)
+	tr.ReplaceOrInsert(liveItem)
+	testTree.Store(tr)
+	var testMu sync.Mutex
+	require.Equal(t, 0, gcBTree(&testMu, &testTree, []*tableItem{tombItem}))
+	kept, ok := testTree.Load().Get(liveItem)
+	require.True(t, ok)
+	require.Equal(t, liveItem, kept)
 }

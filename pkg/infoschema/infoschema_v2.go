@@ -501,7 +501,7 @@ func gcCollectTableInfoResident(bt *btree.BTreeG[tableInfoItem], cutVer int64, m
 	)
 }
 
-func gcBTree[T any](mu *sync.Mutex, ptr *atomic.Pointer[btree.BTreeG[T]], dels []T) int {
+func gcBTree[T comparable](mu *sync.Mutex, ptr *atomic.Pointer[btree.BTreeG[T]], dels []T) int {
 	if len(dels) == 0 {
 		return 0
 	}
@@ -509,7 +509,9 @@ func gcBTree[T any](mu *sync.Mutex, ptr *atomic.Pointer[btree.BTreeG[T]], dels [
 	newTree := ptr.Load().Clone()
 	deleted := 0
 	for _, item := range dels {
-		if _, ok := newTree.Delete(item); ok {
+		// Re-check under writeMu so a live replacement sharing the same key (e.g. TRUNCATE TABLE) is not deleted.
+		if cur, ok := newTree.Get(item); ok && cur == item {
+			newTree.Delete(item)
 			deleted++
 		}
 	}
