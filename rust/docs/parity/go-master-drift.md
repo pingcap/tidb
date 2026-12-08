@@ -64,6 +64,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - cbfe9c66f17 (`createTencentCOSCred`): an S3 endpoint on Tencent COS (`myqcloud.com`, `tencentcos.cn`) takes CVM-role credentials, and one on Aliyun (`aliyuncs.com`) falls back to RAM-role credentials (`newOssRAMCredentialsProvider`); `tidb-objstore/src/s3client.rs::credentials` has only the AWS chain.
 - 11a74344310 (`isSystemSchemaInNextGen` / `isSystemTableInNextGen`, `metadef.IsBuiltinSystemTable`): NextGen refuses DROP DATABASE mysql/sys and DROP, TRUNCATE, RENAME, PARTITION BY and EXCHANGE PARTITION of a built-in `mysql.*` table, by canonical name (a legacy keyspace's tables have non-reserved IDs); Rust has only the classic `mysql.tidb` / `gc_delete_range*` / `workload_schema` guards (`tidb-ddl-build/src/table_lifecycle.rs::check_drop_object`), so none of the NextGen refusals happen.
 - f0a0a80a340 (`RegionCacheHandler`, `/regions/cache/status` and `/regions/cache/refresh`): needs client-go's store-cache refresh (`tikv/store_cache_refresh.go`, `locate/region_cache_store_refresh.go`: `GetStoreCacheStatus` / `StartRefreshStoreCache`), which client-rust lacks; port it there first.
+- 4fc95de7828 remainder (`storeapi.MaxUploadParts` / `ErrExceedMaxUploadParts`): Go's S3 and GCS writers refuse an object that would need more than 10000 multipart parts before uploading the next part; Rust's opendal writer (`tidb-objstore/src/cloud.rs::CloudWriter`) leaves it to the service's error. Its dumpling and `dumpformat/csvfile` halves are not applicable (dumpling is not ported).
 - Deliberate divergence: GRANT ... REQUIRE TOKEN_ISSUER alone stores `{}` where Go stores `''` (Go then fails SHOW CREATE USER and panics in SHOW GRANTS); both load as REQUIRE NONE.
 
 ## Candidates (unverified)
@@ -80,7 +81,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - b36863fbed7 2026-07-22 52/69 inference: add embedding provider foundation (#69903)
 - f8ed56a44b8 2026-11-23 72/96 importinto: add SHOW RAW IMPORT JOB(S) for machine-readable stats (#66502)
 - a17d9ca1220 2026-08-07 49/69 statistics: replace separate TopN merge with combined TopN+histogram merge for global stat
-- 4fc95de7828 2026-07-24 12/18 dumpformat: extract CSV framing from dumpling (#69187)
 - c3321d346d1 2026-08-11 25/40 ttl: introduce starter ttl external worker (#69672)
 - c6054025ed4 2026-09-01 43/70 ddl: add auto split hot region for add index (#69425)
 
