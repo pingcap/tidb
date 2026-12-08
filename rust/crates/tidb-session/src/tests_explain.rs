@@ -7434,12 +7434,13 @@ fn cluster_tables_plan_as_tidb_store_scans() {
     );
 }
 
-/// Go `LogicalApply.DeriveStats` for a keyless correlated LATERAL join: the
-/// inner profile is the whole inner plan's rows, so the Apply's estimate is
-/// `left * right / max(NDV(outer correlated columns), 1)` (2.50 for a LIMIT 2
-/// over 10000 outer rows, captured from Go), not the Cartesian product.
+/// Go master `LogicalApply.DeriveStats` (c0e41374901) for a keyless
+/// correlated LATERAL join: the inner profile already describes one
+/// execution, so the Apply's estimate is the product of the two sides
+/// (20000 for a LIMIT 2 over 10000 pseudo outer rows, `./gorun-master`), no
+/// longer divided by the NDV of the correlated columns.
 #[test]
-fn keyless_correlated_lateral_apply_divides_by_the_outer_ndv() {
+fn keyless_correlated_lateral_apply_is_the_product_of_its_sides() {
     let mut session = Session::new();
     session.run("CREATE TABLE lt1 (a INT, b INT)").unwrap();
     session
@@ -7450,12 +7451,12 @@ fn keyless_correlated_lateral_apply_divides_by_the_outer_ndv() {
          LATERAL (SELECT d FROM lt2 WHERE lt2.a = lt1.a ORDER BY c LIMIT 2) x",
     ));
     assert_eq!(rows[0][0], "Apply");
-    assert_eq!(rows[0][1], "2.50");
+    assert_eq!(rows[0][1], "20000.00");
     let rows = row_text(session.run(
         "EXPLAIN FORMAT='brief' SELECT * FROM lt1, \
          LATERAL (SELECT d FROM lt2 WHERE lt2.a = lt1.a ORDER BY c LIMIT 5) x",
     ));
-    assert_eq!(rows[0][1], "6.25");
+    assert_eq!(rows[0][1], "50000.00");
 }
 
 /// Go `getOperatorInfo` prints `costFormula` `N/A` for a cost without a
