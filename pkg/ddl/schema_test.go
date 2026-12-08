@@ -749,9 +749,11 @@ func TestAlterDBReadOnlyBlockByTxn(t *testing.T) {
 			scanned := make(chan struct{})
 			observed := make(chan struct{})
 			var scanOnce, observeOnce sync.Once
+			var polls atomic.Int32
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/checkUncommittedTxns", func(ids map[int64]struct{}) {
 				if _, ok := ids[txnID]; len(ids) == 1 && ok {
-					if observe {
+					// Keep the transaction open until a later poll still sees it.
+					if polls.Add(1) >= 2 && observe {
 						observeOnce.Do(func() { close(observed) })
 					}
 					scanOnce.Do(func() { close(scanned) })

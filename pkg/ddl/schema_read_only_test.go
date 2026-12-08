@@ -31,6 +31,7 @@ import (
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
@@ -804,8 +805,10 @@ func TestSchemaReadOnlyReviewRegressions(t *testing.T) {
 		admin.MustQuery(fmt.Sprintf("select id from information_schema.tidb_trx where id = %d", txnID.Load())).Check(testkit.Rows())
 		observed := make(chan struct{})
 		var observeOnce sync.Once
+		var polls atomic.Int32
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/checkUncommittedTxns", func(ids map[int64]struct{}) {
-			if _, ok := ids[int64(txnID.Load())]; ok {
+			if _, ok := ids[int64(txnID.Load())]; ok && polls.Add(1) >= 2 {
+				// TTL must remain in the drain set across later polls until COMMIT.
 				observeOnce.Do(func() { close(observed) })
 			}
 		})
@@ -1101,30 +1104,22 @@ func TestSchemaReadOnlyRollbackAfterPanic(t *testing.T) {
 }
 
 func TestSchemaReadOnlyRollbackRetries(t *testing.T) {
-	originalWait := ddl.GetWaitTimeWhenErrorOccurred()
-	const retryWait = 200 * time.Millisecond
-	ddl.SetWaitTimeWhenErrorOccurred(retryWait)
-	defer ddl.SetWaitTimeWhenErrorOccurred(originalWait)
 	for _, panicOnRollback := range []bool{false, true} {
 		t.Run(fmt.Sprintf("panic=%t", panicOnRollback), func(t *testing.T) {
 			enableReadOnlyDDLFp(t)
 			store := testkit.CreateMockStore(t)
 			tk := testkit.NewTestKit(t, store)
+			alter := testkit.NewTestKit(t, store)
 			tk.MustExec("create database ro")
 			tk.MustExec("set global tidb_ddl_error_count_limit = 1")
 			defer tk.MustExec("set global tidb_ddl_error_count_limit = default")
 			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockErrorOnModifySchemaReadOnlyStatePendingReadOnly", "return(true)")
-			var attemptsMu sync.Mutex
-			var attempts []time.Time
+			var attempts atomic.Int32
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", func(job *model.Job, err *error) {
 				if job.Type != model.ActionModifySchemaReadOnly || !job.IsCancelling() {
 					return
 				}
-				attemptsMu.Lock()
-				attempts = append(attempts, time.Now())
-				attempt := len(attempts)
-				attemptsMu.Unlock()
-				if attempt > 2 {
+				if attempts.Add(1) > 2 {
 					return
 				}
 				if panicOnRollback {
@@ -1132,15 +1127,87 @@ func TestSchemaReadOnlyRollbackRetries(t *testing.T) {
 				}
 				*err = errors.New("transient read-only rollback error")
 			})
-			require.Error(t, tk.ExecToErr("alter database ro read only = 1"))
-			attemptsMu.Lock()
-			observed := append([]time.Time(nil), attempts...)
-			attemptsMu.Unlock()
-			require.Len(t, observed, 3)
-			for i := 1; i < len(observed); i++ {
-				require.GreaterOrEqual(t, observed[i].Sub(observed[i-1]), retryWait,
-					"read-only rollback must retain the retry delay after errors and panics beyond the error limit")
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			var wg sync.WaitGroup
+			defer func() { cancel(); waitSchemaReadOnlyWorkers(t, &wg, store) }()
+			rollbackEntry := make(chan int64)
+			resume := make(chan struct{})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(jobW *model.JobW) {
+				job := jobW.Job
+				if job.Type != model.ActionModifySchemaReadOnly || !job.IsCancelling() {
+					return
+				}
+				// The previous step has finished persisting its job accounting.
+				// Pause before the next attempt so a fresh transaction can inspect it.
+				select {
+				case rollbackEntry <- job.SchemaID:
+				case <-ctx.Done():
+					return
+				}
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			})
+			alterDone := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := alter.ExecWithContext(ctx, "alter database ro read only = 1")
+				alterDone <- err
+			}()
+			var publishedVersion int64
+			var publishedDiff *model.SchemaDiff
+			for completedAttempts := int32(0); completedAttempts <= 2; completedAttempts++ {
+				var schemaID int64
+				select {
+				case schemaID = <-rollbackEntry:
+				case err := <-alterDone:
+					t.Fatalf("ALTER completed before rollback state could be checked: %v", err)
+				case <-ctx.Done():
+					t.Fatal("rollback attempt did not reach the observation barrier")
+				}
+				require.Equal(t, completedAttempts, attempts.Load())
+				var db *model.DBInfo
+				var version int64
+				var diff *model.SchemaDiff
+				err := kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
+					reader := meta.NewReader(txn.GetSnapshot())
+					var err error
+					if db, err = reader.GetDatabase(schemaID); err != nil {
+						return err
+					}
+					if version, err = reader.GetSchemaVersion(); err != nil {
+						return err
+					}
+					diff, err = reader.GetSchemaDiff(version)
+					return err
+				})
+				require.NoError(t, err)
+				require.NotNil(t, db)
+				require.True(t, db.ReadOnly, "failed rollback must not publish a writable database")
+				require.NotNil(t, diff)
+				if completedAttempts == 0 {
+					require.Equal(t, model.ActionModifySchemaReadOnly, diff.Type)
+					require.Equal(t, schemaID, diff.SchemaID)
+					publishedVersion, publishedDiff = version, diff
+				} else {
+					require.Equal(t, publishedVersion, version, "failed rollback must not advance the schema version")
+					require.Equal(t, publishedDiff, diff, "failed rollback must retain the published schema diff")
+				}
+				select {
+				case resume <- struct{}{}:
+				case <-ctx.Done():
+					t.Fatal("rollback attempt could not resume")
+				}
 			}
+			select {
+			case err := <-alterDone:
+				require.Error(t, err)
+			case <-ctx.Done():
+				t.Fatal("ALTER did not finish after rollback retries")
+			}
+			require.EqualValues(t, 3, attempts.Load())
 			tk.MustQuery("show create database ro").Check(testkit.Rows("ro CREATE DATABASE `ro` /*!40100 DEFAULT CHARACTER SET utf8mb4 */"))
 			tk.MustExec("create table ro.writable(a int)")
 		})
