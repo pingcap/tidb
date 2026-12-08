@@ -442,6 +442,12 @@ impl Config {
         {
             self.standby.enable_zero_backend = true;
         }
+        if self.deploy_mode == Mode::Starter
+            && !is_defined(&table, &["starter-params", "max-import-data-size"])
+        {
+            self.starter_params.max_import_data_size =
+                tidb_config_configtypes::ByteSize(super::config::DEF_STARTER_MAX_IMPORT_DATA_SIZE);
+        }
         if self.token_limit == 0 {
             self.token_limit = 1000;
         } else if self.token_limit > MAX_TOKEN_LIMIT {

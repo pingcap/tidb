@@ -67,6 +67,9 @@ const DEF_MAX_OF_STATS_LOAD_CONCURRENCY_LIMIT: i64 = 128;
 const DEF_STATS_LOAD_QUEUE_SIZE_LIMIT: usize = 1;
 const DEF_MAX_OF_STATS_LOAD_QUEUE_SIZE_LIMIT: usize = 100000;
 pub(crate) const DEF_DXF_RESOURCE_LIMIT: i64 = 100;
+/// Go `DefStarterMaxImportDataSize`: the default IMPORT INTO source data
+/// size limit for Starter deployments.
+pub(crate) const DEF_STARTER_MAX_IMPORT_DATA_SIZE: u64 = 25 << 30;
 const MIN_DXF_RESOURCE_LIMIT: i64 = 10;
 const MAX_DXF_RESOURCE_LIMIT: i64 = 100;
 const DEF_PORT: usize = 4000;
@@ -1330,6 +1333,27 @@ metric-label = "keyspace_meta_label_a"
             .unwrap_err()
             .to_string()
             .contains("starter-params.bootstrap-file can only be configured for starter deploy mode"));
+    }
+
+    // Go TestConfig: Starter's default IMPORT INTO size limit (76eca21ea10);
+    // an explicit zero stays unlimited.
+    #[test]
+    fn test_starter_max_import_data_size_default() {
+        let mut config = new_config();
+        config.load_str("tidb.toml", "").unwrap();
+        assert_eq!(config.starter_params.max_import_data_size.0, 0);
+        if tidb_config_kerneltype::is_next_gen() {
+            let mut config = new_config();
+            config.load_str("tidb.toml", "deploy-mode = \"starter\"\n").unwrap();
+            assert_eq!(config.starter_params.max_import_data_size.0, 25 << 30);
+            config.valid().unwrap();
+            let mut config = new_config();
+            config
+                .load_str("tidb.toml", "deploy-mode = \"starter\"\n[starter-params]\nmax-import-data-size = \"0B\"\n")
+                .unwrap();
+            assert_eq!(config.starter_params.max_import_data_size.0, 0);
+            config.valid().unwrap();
+        }
     }
 
     // Go TestExternalWorkloadValid.
