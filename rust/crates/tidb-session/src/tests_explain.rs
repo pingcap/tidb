@@ -9466,9 +9466,9 @@ fn an_index_lookup_under_a_pushed_limit_releases_its_index_response_like_go() {
 
 /// Go's `HashAggExec` creates its disk tracker only where it may spill:
 /// `initForUnparallelExec` under `TrackAggregateMemoryUsage` with temporary
-/// storage on OOM, `initForParallelExec` also only without a distinct
-/// aggregate (`!e.HasDistinct`). A distinct aggregate's EXPLAIN ANALYZE disk
-/// is `N/A`, a parallel or serial grouping one's `0 Bytes` (`gorun`).
+/// storage on OOM, and `initForParallelExec` with parallel spill enabled --
+/// since ea373a0d839 for a distinct aggregate too. Every grouping's EXPLAIN
+/// ANALYZE disk is `0 Bytes` (`gorun-master`).
 #[test]
 fn a_hash_aggregate_tracks_disk_only_where_it_may_spill_like_go() {
     let mut session = Session::new();
@@ -9482,8 +9482,8 @@ fn a_hash_aggregate_tracks_disk_only_where_it_may_spill_like_go() {
             .collect::<Vec<_>>()
     };
     for (sql, expected) in [
-        ("SELECT /*+ hash_agg() */ count(distinct a) FROM t", "N/A"),
-        ("SELECT /*+ hash_agg() */ count(distinct b), sum(a) FROM t", "N/A"),
+        ("SELECT /*+ hash_agg() */ count(distinct a) FROM t", "0 Bytes"),
+        ("SELECT /*+ hash_agg() */ count(distinct b), sum(a) FROM t", "0 Bytes"),
         ("SELECT /*+ hash_agg() */ a, group_concat(b) FROM t GROUP BY a", "0 Bytes"),
     ] {
         assert_eq!(disk(&mut session, sql), vec![expected], "{sql}");
