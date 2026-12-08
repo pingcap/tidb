@@ -1324,12 +1324,6 @@ impl LogicalPlan {
         false // todo: logicalop.CanPushToCopImpl
     }
 
-    /// Go `ConvertOuterToInnerJoin(predicates)` (`<22nd>`).
-    #[must_use]
-    pub fn convert_outer_to_inner_join(self, _predicates: &[Expression]) -> Self {
-        self // todo: needs LogicalJoin's null-rejection analysis
-    }
-
     /// Go `SetPlanIDsHash(hash)` (`<23rd>`).
     pub const fn set_plan_ids_hash(&mut self, hash: u64) {
         self.base_mut().set_plan_ids_hash(hash);

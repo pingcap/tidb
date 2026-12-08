@@ -309,8 +309,7 @@ fn integer_handle_set_condition(column: &str, handles: &[i64]) -> Option<String>
 // TestSimplifyOuterJoin -- pkg/planner/core/logical_plans_test.go:202
 // ---------------------------------------------------------------------------
 
-/// The 8 cases, each with the join type Go's `logicalOptimize` leaves after
-/// `FlagConvertOuterToInnerJoin`.
+/// The 8 cases, each with the join type Go's `logicalOptimize` leaves.
 const SIMPLIFY_OUTER_JOIN: &[(&str, &str, &[Pair])] = &[
     // Go: an OR over both sides is not null-rejecting -- one disjunct can be
     // satisfied by the outer row alone -- so the outer join stands.
