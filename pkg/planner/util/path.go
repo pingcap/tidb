@@ -255,13 +255,7 @@ func (path *AccessPath) IsTiFlashSimpleTablePath() bool {
 // access column, e.g. `idx_col_1 = cor_col AND idx_col_2 < cor_col`.
 // It enables more index columns to be considered. The range will be rebuilt in 'ResolveCorrelatedColumns'.
 func (path *AccessPath) SplitCorColAccessCondFromFilters(ctx planctx.PlanContext, eqOrInCount int) (access, remained []expression.Expression) {
-	access, remained = SplitCorColAccessCondFromFilters(ctx, path.TableFilters, path.IdxCols, path.IdxColLens, eqOrInCount)
-	for i, cond := range access {
-		if sf, ok := cond.(*expression.ScalarFunction); ok && sf.FuncName.L == ast.EQ && path.IdxColLens[eqOrInCount+i] == types.UnspecifiedLength {
-			path.markConstCol(eqOrInCount + i)
-		}
-	}
-	return access, remained
+	return SplitCorColAccessCondFromFilters(ctx, path.TableFilters, path.IdxCols, path.IdxColLens, eqOrInCount)
 }
 
 // SplitCorColAccessCondFromFilters extracts a correlated access prefix after
