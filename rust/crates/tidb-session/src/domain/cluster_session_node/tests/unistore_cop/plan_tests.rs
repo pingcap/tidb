@@ -4007,3 +4007,76 @@ fn execute_internal_runs_restricted_on_a_user_session() {
     rows(&mut tk, "select 1");
     assert_eq!(select(), before + 1);
 }
+
+/// Go `TestStatementsSummaryExtractorConservativeTimeRange`,
+/// `TestStatementsSummaryExtractorPreparedTimeRangeDST` and
+/// `TestStatementsSummaryExtractorPreparedTimeRange` (63cd22c529a, with
+/// 8d826c0273a's open bounds): the statements summary's coarse time range
+/// keeps every exact SQL match. The MemTableScan lines are `./gorun-master`'s.
+#[test]
+fn statements_summary_coarse_time_range_is_conservative() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1143)).unwrap();
+    let scan = |session: &mut _, sql: &str| -> String {
+        let plan = displayed(rows(session, &format!("explain {sql}")));
+        plan.iter()
+            .find(|row| row[0].contains("MemTableScan"))
+            .map(|row| row[4].clone())
+            .unwrap_or_else(|| panic!("{sql}: {plan:?}"))
+    };
+    rows(&mut session, "set time_zone = '+00:00'");
+    let history = "select digest from information_schema.statements_summary_history where ";
+    for (predicate, info) in [
+        ("summary_begin_time <= '2022-12-27 02:01:00' and summary_end_time >= '2022-12-27 02:02:00'", ""),
+        (
+            "summary_begin_time < '2022-12-27 02:05:00' and summary_end_time > '2022-12-27 02:05:00'",
+            "start_time: 2022-12-27 02:05:00.000000, end_time: 2022-12-27 02:05:00.000000",
+        ),
+        (
+            "summary_begin_time < '2022-12-27 02:00:00.000500' and summary_end_time >= '2022-12-27 02:00:00'",
+            "start_time: 2022-12-27 02:00:00.000000, end_time: 2022-12-27 02:00:00.000500",
+        ),
+        ("summary_begin_time <= '3001-01-18 23:59:59'", ""),
+        ("summary_end_time >= '1000-01-01 00:00:00'", ""),
+        (
+            "summary_begin_time <= '3001-01-18 23:59:59' and summary_end_time >= '2022-12-27 02:00:00'",
+            "start_time: 2022-12-27 02:00:00.000000, end_time: 9999-12-31 23:59:59.999999",
+        ),
+        (
+            "summary_end_time > '2262-04-11 23:47:16.854775'",
+            "start_time: 2262-04-11 23:47:16.854775, end_time: 9999-12-31 23:59:59.999999",
+        ),
+        ("summary_begin_time <= '2262-04-11 23:47:16.854776'", ""),
+        (
+            "summary_begin_time < '1677-09-21 00:12:43.145225'",
+            "start_time: 0001-01-01 00:00:00.000000, end_time: 1677-09-21 00:12:43.145225",
+        ),
+        ("summary_end_time >= '1677-09-21 00:12:43.145224'", ""),
+    ] {
+        assert_eq!(scan(&mut session, &format!("{history}{predicate}")), info, "{predicate}");
+    }
+    // A repeated or nonexistent wall-clock bound is not pruned on.
+    rows(&mut session, "set time_zone = 'America/New_York'");
+    for (bound, info) in [
+        ("2024-11-03 01:30:00", ""),
+        ("2024-03-10 02:30:00", ""),
+        ("2024-11-03 03:30:00", "start_time: 2024-11-03 03:30:00.000000, end_time: 2024-11-03 03:30:00.000000"),
+    ] {
+        let sql = format!("{history}summary_begin_time <= '{bound}' and summary_end_time >= '{bound}'");
+        assert_eq!(scan(&mut session, &sql), info, "{bound}");
+    }
+
+    // A prepared FROM_UNIXTIME(?) bound resolves for this execution.
+    rows(&mut session, "set time_zone = '+00:00'");
+    let id = displayed(rows(&mut session, "select connection_id()"))[0][0].clone();
+    rows(&mut session, "prepare stmt from 'select digest, sum(exec_count) from information_schema.statements_summary_history where summary_begin_time <= from_unixtime(?) and summary_end_time >= from_unixtime(?) group by digest'");
+    rows(&mut session, "set @end = 1577923200, @begin = 1577836800");
+    rows(&mut session, "execute stmt using @end, @begin");
+    let plan = displayed(rows(&mut session, &format!("explain for connection {id}")));
+    // EXPLAIN FOR CONNECTION renders the analyze columns.
+    let scan_row = plan.iter().find(|row| row[0].contains("MemTableScan")).unwrap_or_else(|| panic!("{plan:?}"));
+    assert!(
+        scan_row.iter().any(|cell| cell == "start_time: 2020-01-01 00:00:00.000000, end_time: 2020-01-02 00:00:00.000000"),
+        "{scan_row:?}"
+    );
+}
