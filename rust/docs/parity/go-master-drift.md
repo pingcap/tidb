@@ -62,6 +62,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 8947a33f183 (compressed protocol): Go master compresses zlib envelopes at level 1 with klauspost's encoder and pools compressors (`ZlibCompressDefaultLevel = 1`, the packetio rewrite); `tidb-protocol/src/compression.rs` still encodes level 6 with heuristics tuned to the stdlib `compress/zlib` output sizes.
 - fa3d56e6c65 (`prepareSplitPoliciesForTable` / `applySplitPoliciesForTable`): region split policies (`SPLIT ... BETWEEN ... AND ... REGIONS n`) are recorded on the table and printed back, but table creation and ADD INDEX never apply them (`tidb-ddl/src/pre_split.rs` splits only by shard bits); Go master converts the persisted bounds to the column types in the policy's time zone and splits by them.
 - cbfe9c66f17 (`createTencentCOSCred`): an S3 endpoint on Tencent COS (`myqcloud.com`, `tencentcos.cn`) takes CVM-role credentials, and one on Aliyun (`aliyuncs.com`) falls back to RAM-role credentials (`newOssRAMCredentialsProvider`); `tidb-objstore/src/s3client.rs::credentials` has only the AWS chain.
+- 11a74344310 (`isSystemSchemaInNextGen` / `isSystemTableInNextGen`, `metadef.IsBuiltinSystemTable`): NextGen refuses DROP DATABASE mysql/sys and DROP, TRUNCATE, RENAME, PARTITION BY and EXCHANGE PARTITION of a built-in `mysql.*` table, by canonical name (a legacy keyspace's tables have non-reserved IDs); Rust has only the classic `mysql.tidb` / `gc_delete_range*` / `workload_schema` guards (`tidb-ddl-build/src/table_lifecycle.rs::check_drop_object`), so none of the NextGen refusals happen.
 - Deliberate divergence: GRANT ... REQUIRE TOKEN_ISSUER alone stores `{}` where Go stores `''` (Go then fails SHOW CREATE USER and panics in SHOW GRANTS); both load as REQUIRE NONE.
 
 ## Candidates (unverified)
@@ -88,7 +89,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - c3321d346d1 2026-08-11 25/40 ttl: introduce starter ttl external worker (#69672)
 - c6054025ed4 2026-09-01 43/70 ddl: add auto split hot region for add index (#69425)
 - d1f1bd2b2a1 2026-10-27 17/31 ddl: refactor partition metadata helpers with explicit ownership (#72422)
-- 11a74344310 2026-11-10 68/133 ddl: protect NextGen built-in tables by canonical names (#72781)
 
 ## Held
 
