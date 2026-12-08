@@ -713,3 +713,67 @@ fn test_create_materialized_view_build_read_ts_query_type_alignment() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][0], tidb_datatype::Datum::UInt(expected));
 }
+
+/// Go master `TestCreateMaterializedViewRejectsTimeDependentWhere`
+/// (b271b8f858a): a current-time function anywhere in the WHERE clause is
+/// refused, as its result can change between refreshes without any MLog
+/// rows; it stays valid in the refresh schedule.
+#[test]
+fn test_create_materialized_view_rejects_time_dependent_where() {
+    let (stack, _users, _first) = go_master_mview_stack();
+    let mut tk = new_mview_test_kit(&stack, 7810);
+    must_exec_all(&mut tk, &[
+        "set time_zone = '+00:00'",
+        "create table t_mv_time_where (g int not null, deadline datetime(6) not null)",
+        "create materialized view log on t_mv_time_where (g, deadline)",
+        "insert into t_mv_time_where values (1, '2020-01-01 00:00:00')",
+    ]);
+    for (i, predicate) in [
+        "deadline > now()",
+        "deadline > now(6)",
+        "deadline > current_timestamp",
+        "deadline > current_timestamp(6)",
+        "deadline > localtime",
+        "deadline > localtimestamp(6)",
+        "deadline > current_date",
+        "deadline > curdate()",
+        "deadline > utc_date()",
+        "deadline > current_time(6)",
+        "deadline > curtime()",
+        "deadline > utc_time(6)",
+        "deadline > utc_timestamp(6)",
+        "deadline > sysdate(6)",
+        "unix_timestamp() > 0",
+        "tidb_current_tso() > 0",
+        "deadline > tidb_parse_tso(tidb_current_tso())",
+        "deadline > date_add(now(6), interval 1 day)",
+        "deadline > coalesce(now(6), deadline)",
+        "unix_timestamp(deadline) > unix_timestamp(now(6))",
+        "if(1, 1, deadline > now(6)) = 1",
+        "if(1, 1, deadline > tidb_parse_tso(tidb_current_tso())) = 1",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, message) = query_error(
+            &mut tk,
+            &format!(
+                "create materialized view mv_time_where_{i} (g, cnt) refresh fast as select g, count(*) from t_mv_time_where where {predicate} group by g"
+            ),
+        );
+        assert!(message.contains("WHERE clause must be deterministic"), "{predicate}: {message}");
+    }
+    for predicate in [
+        "deadline > '2000-01-01'",
+        "date_add(deadline, interval 1 day) > '2000-01-01'",
+        "unix_timestamp(deadline) > unix_timestamp('2000-01-01')",
+        "deadline > tidb_parse_tso(404411537129996288)",
+    ] {
+        // Current-time functions remain valid in the refresh schedule.
+        must_exec_all(&mut tk, &[&format!(
+            "create materialized view mv_time_where_ok (g, cnt) refresh fast next date_add(now(), interval 1 hour) as select g, count(*) from t_mv_time_where where {predicate} group by g"
+        )]);
+        assert_eq!(answer(&mut tk, "select * from mv_time_where_ok"), "RS:[[\"1\",\"1\"]]", "{predicate}");
+        must_exec_all(&mut tk, &["drop materialized view mv_time_where_ok"]);
+    }
+}

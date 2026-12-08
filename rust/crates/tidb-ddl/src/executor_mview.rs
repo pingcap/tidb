@@ -673,6 +673,32 @@ fn general_unsupported_by_args(message: String) -> MysqlError {
     MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[message.into()]))
 }
 
+/// Go master `mviewCurrentTimeChecker` (b271b8f858a): whether an expression
+/// calls a current-time function.
+#[derive(Default)]
+struct MviewCurrentTimeChecker {
+    has_current_time: bool,
+}
+
+impl tidb_ast::Visitor for MviewCurrentTimeChecker {
+    fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+        if let Some(tidb_ast::Expr::Func { name, args, .. }) = node.downcast_ref::<tidb_ast::Expr>() {
+            match tidb_hack::go_to_lower(name).as_str() {
+                "now" | "current_timestamp" | "localtime" | "localtimestamp" | "curdate"
+                | "current_date" | "utc_date" | "curtime" | "current_time" | "utc_time"
+                | "utc_timestamp" | "sysdate" | "tidb_current_tso" => self.has_current_time = true,
+                "unix_timestamp" => self.has_current_time = args.is_empty(),
+                _ => {}
+            }
+        }
+        self.has_current_time
+    }
+
+    fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+        !self.has_current_time
+    }
+}
+
 /// Go `dbterror.ErrGeneralUnsupportedDDL.GenWithStack(message)`: `message`
 /// in place of the template.
 fn general_unsupported(message: impl Into<String>) -> MysqlError {
@@ -1147,6 +1173,16 @@ pub(crate) fn create_materialized_view_plan(
     };
     let mlog = mlog.read().clone_like_go();
     crate::cluster_ddl::materialized_view::validate_materialized_view_source_mlog(&schema_name, &base, &mlog)?;
+    if let Some(mut where_clause) = select_stmt.where_clause.clone() {
+        // Go master (b271b8f858a): current-time functions can be folded
+        // within one statement, but their results can change between
+        // refreshes without producing any MLog rows.
+        let mut checker = MviewCurrentTimeChecker::default();
+        tidb_ast::Visitable::accept(&mut where_clause, &mut checker);
+        if checker.has_current_time {
+            return Err(general_unsupported("CREATE MATERIALIZED VIEW WHERE clause must be deterministic"));
+        }
+    }
     let log = mlog.materialized_view_log.as_ref().expect("validate_materialized_view_source_mlog checked the log");
     let mlog_columns: Vec<String> = log.read().columns.iter().map(|column| column.original().to_owned()).collect();
     let analysis =
