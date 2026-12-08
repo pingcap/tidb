@@ -591,10 +591,6 @@ func buildAndOptimizeLogicalPlanRound(
 	if optErr != nil {
 		return nil, nil, false, optErr
 	}
-	if sctx.GetSessionVars().EnableAlternativeLogicalPlans {
-		sctx.GetSessionVars().StmtCtx.AlternativeLogicalPlanNeedsTiFlashRound = core.NeedsTiFlashAlternative(finalPlan)
-	}
-
 	var risk core.PhysicalPlanRisk
 	if sctx.GetSessionVars().StmtCtx.EnableOptimizerDebugTrace || riskSelection.enabled {
 		risk = core.AssessPhysicalPlanRisk(finalPlan)
@@ -637,19 +633,20 @@ func shouldTryOrderAwareReorderRound(sessVars *variable.SessionVars) bool {
 // alternativeRound describes one alternative logical-plan round.
 // adjustFlag adjusts the optimization flags for the round.
 // enabled returns true when the round should be attempted.
+// checkWinner optionally gates the round on the current ordinary cost winner.
 // setup optionally modifies session state and returns a per-invocation cleanup.
 // The cleanup captures only this round's state.
 type alternativeRound struct {
-	name       string
-	adjustFlag func(uint64) uint64
-	enabled    func(*variable.SessionVars) bool
-	setup      func(*variable.SessionVars) func()
+	name        string
+	adjustFlag  func(uint64) uint64
+	enabled     func(*variable.SessionVars) bool
+	checkWinner func(base.PhysicalPlan) bool
+	setup       func(*variable.SessionVars) func()
 }
 
-func shouldTryTiFlashOnlyRound(sv *variable.SessionVars) bool {
+func canSearchTiFlashOnly(sv *variable.SessionVars) bool {
 	_, allowed := sv.IsolationReadEngines[kv.TiFlash]
 	return sv.EnableAlternativeLogicalPlans && allowed && sv.IsMPPAllowed() &&
-		sv.StmtCtx.AlternativeLogicalPlanNeedsTiFlashRound &&
 		!sv.IsMPPEnforced() &&
 		!sv.StmtCtx.AlternativeLogicalPlanMissingTiFlashPath &&
 		!sv.StmtCtx.AlternativeLogicalPlanHasStoreTypeHint
@@ -677,11 +674,11 @@ var alternativeRounds = [...]alternativeRound{
 		enabled:    shouldTryOrderAwareReorderRound,
 	},
 	{
-		// Search the whole query with TiFlash reads, including when the
-		// default winner is a TiKV-only Apply. Keep ordinary MPP costs so
-		// the candidate remains comparable with all other rounds.
-		name:    "tiflash-only",
-		enabled: shouldTryTiFlashOnlyRound,
+		// Run after the other ordinary rounds so the current cost winner
+		// determines whether a whole-query TiFlash search is useful.
+		name:        "tiflash-only",
+		enabled:     canSearchTiFlashOnly,
+		checkWinner: core.NeedsTiFlashAlternative,
 		setup: func(sv *variable.SessionVars) func() {
 			saved := sv.IsolationReadEngines
 			sv.IsolationReadEngines = map[kv.StoreType]struct{}{kv.TiFlash: {}, kv.TiDB: {}}
@@ -770,8 +767,8 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	// (default) build. This prevents signal leakage: alternative rounds rebuild
 	// the plan and may set AlternativeLogicalPlan* signals as a side effect,
 	// which are not reset by restoreLogicalPlanBuildCtx. Evaluating enabled()
-	// upfront ensures each round's eligibility is determined solely by the
-	// original build's signals.
+	// upfront keeps build-time gates tied to the original build. A round may
+	// additionally check the current cost winner when it is reached.
 	enabledRounds := make([]alternativeRound, 0, len(alternativeRounds))
 	for _, round := range alternativeRounds {
 		if round.enabled(sessVars) {
@@ -780,6 +777,9 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	}
 	var lastAltErr error
 	for _, round := range enabledRounds {
+		if round.checkWinner != nil && !round.checkWinner(bestPlan) {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, nil, 0, err
 		}
