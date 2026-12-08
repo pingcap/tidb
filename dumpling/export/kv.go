@@ -53,6 +53,9 @@ func configureDumpServiceSession(d *Dumper) error {
 		return errors.New("--dump-service schema files do not support NO_BACKSLASH_ESCAPES in sql_mode")
 	}
 	if !conf.NoSchemas || (!conf.NoData && conf.FileType == FileFormatSQLTextString) {
+		// Forward explicit time_zone for TIMESTAMP literals and ANSI_QUOTES for
+		// SHOW CREATE identifiers. Other restore settings can still affect replay,
+		// such as NO_BACKSLASH_ESCAPES when parsing backslash-escaped literals.
 		preamble := slices.Clone(d.kvPreamble)
 		if params.TimeZone != "" {
 			if strings.EqualFold(params.TimeZone, "SYSTEM") || params.TimeZone == "Local" {
