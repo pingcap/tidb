@@ -680,6 +680,9 @@ pub struct SessionVars {
     /// `SET`, which some variables' `Validation` refuses more of than a
     /// programmatic `SetSystemVar` (`max_allowed_packet`'s SESSION scope).
     pub stmt_type_is_set: bool,
+    /// The running statement is a `DO`, which Rust evaluates as a projection
+    /// query but Go's `ResetContextOfStmt` puts in its `default` branch.
+    pub stmt_type_is_do: bool,
     /// Go `SessionVars.SysErrorCount`.
     pub sys_error_count: usize,
     /// Go `SessionVars.User` in its two spellings: the matched grant
@@ -1114,6 +1117,7 @@ impl Default for SessionVars {
             current_tso: CurrentTso::default(),
             rng: Arc::new(tidb_mathutil::MysqlRng::new_with_time()),
             stmt_type_is_set: false,
+            stmt_type_is_do: false,
             sys_error_count: 0,
             current_user: None,
             auth_plugin: String::new(),

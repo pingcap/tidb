@@ -54,6 +54,7 @@ mod tests_ddl_column_modify;
 mod tests_ddl_metadatalock_mdl;
 mod tests_ddl_preprocess;
 mod tests_ddl_schema_read_only;
+mod tests_do_statement;
 mod tests_ddl_service;
 mod tests_deadlock_history;
 mod tests_decorrelate_count_having;

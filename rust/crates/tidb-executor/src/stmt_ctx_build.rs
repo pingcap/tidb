@@ -1902,7 +1902,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .session_vars()
                 .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new);
             let base = cache.acquire_for_query(statement_memory, session_state);
-            return base
+            let query_ctx = base
             .configure(|ctx| {
                 let _ = ctx
                     .with_executor_chunk_sizes(snapshot.init_chunk_size, snapshot.max_chunk_size)
@@ -2104,6 +2104,14 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     let _ = ctx.with_prepared_params(Arc::clone(parameters));
                 }
             });
+            // Go `ResetContextOfStmt`'s `default` branch for a `DoStmt`,
+            // which Rust runs as a projection query:
+            // `WithIgnoreTruncateErr(true)`, so a truncation in its
+            // expressions neither errors nor warns.
+            if self.session_vars().stmt_type_is_do {
+                return query_ctx.with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
+            }
+            return query_ctx;
         }
         let (increment, offset) = snapshot.extra.auto_increment_step;
         let cache = self

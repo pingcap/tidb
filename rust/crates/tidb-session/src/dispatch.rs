@@ -2305,7 +2305,10 @@ impl Session {
         if let Stmt::Admin(admin) = &stmt {
             if let tidb_ast::AdminStmt::Do(exprs) = &**admin {
                 let query = do_projection_query(exprs);
-                self.execute_parsed_statement(sql, query, prepared)?;
+                self.vars.stmt_type_is_do = true;
+                let result = self.execute_parsed_statement(sql, query, prepared);
+                self.vars.stmt_type_is_do = false;
+                result?;
                 return Ok(PendingExecution::Complete(StmtOutput::Affected(0)));
             }
         }
