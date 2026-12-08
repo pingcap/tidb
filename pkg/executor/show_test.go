@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/importinto/taskinfo"
@@ -166,6 +167,13 @@ func TestShow(t *testing.T) {
 	tk.MustQuery("show full tables like '%lmn'").Check(testkit.Rows("abclmn BASE TABLE"))
 	tk.MustGetErrCode("show tables like T", errno.ErrBadField)
 	tk.MustGetErrCode("show tables like `T`", errno.ErrBadField)
+	if kerneltype.IsNextGen() {
+		tk.MustGetErrCode("show raw import jobs where job__id = 1", errno.ErrBadField)
+		tk.MustGetErrCode("show raw import jobs where x.job_id = 1", errno.ErrBadField)
+	} else {
+		tk.MustGetErrCode("show raw import jobs", errno.ErrNotSupportedYet)
+		tk.MustGetErrCode("show raw import job 1", errno.ErrNotSupportedYet)
+	}
 
 	tk.MustExec("drop database test;")
 	tk.MustExec("create database test;")
@@ -234,6 +242,27 @@ func TestAdminShowSlowIARemoteReadStats(t *testing.T) {
 	tk.MustQuery("admin show slow top 1").CheckAt([]int{14, 15, 16}, testkit.Rows("4 4096 0.015"))
 	tk.MustQuery("admin show slow top internal 1").CheckAt([]int{14, 15, 16}, testkit.Rows("4 4096 0.015"))
 	tk.MustQuery("admin show slow top all 1").CheckAt([]int{14, 15, 16}, testkit.Rows("4 4096 0.015"))
+}
+
+func TestShowMaskingPolicies(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t")
+	tk.MustExec("create table t (id int, c char(120))")
+	tk.MustExec("create masking policy p on t(c) as c")
+
+	// Initial state: expression is bare column reference, so CUSTOM type, no restrict
+	tk.MustQuery("show masking policies for t").
+		Check(testkit.Rows("p c `c` ENABLED CUSTOM NONE"))
+	tk.MustQuery("show masking policies for t where column_name = 'c'").
+		Check(testkit.Rows("p c `c` ENABLED CUSTOM NONE"))
+	tk.MustQuery("show masking policies for t where column_name = 'missing'").Check(testkit.Rows())
+
+	rows := tk.MustQuery("show create table t").Rows()
+	require.Len(t, rows, 1)
+	require.Contains(t, rows[0][1], "/* MASKING POLICY `p` ENABLED */")
 }
 
 func TestShowIndex(t *testing.T) {

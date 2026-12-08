@@ -108,10 +108,6 @@ type jobContext struct {
 	stepCtxCancel        context.CancelCauseFunc
 	reorgTimeoutOccurred bool
 	inInnerRunOneJobStep bool // Only used for multi-schema change DDL job.
-	// mustRollbackTxnOnError requires an errored or cancelled step to discard its
-	// entire transaction before persisting the updated job. Internal SQL can flush
-	// statement buffers, and multi-schema batches can update multiple tables.
-	mustRollbackTxnOnError bool
 	// multiSchemaDiff accumulates related-table updates while sub-jobs cross
 	// the non-revertible boundary in the same transaction.
 	multiSchemaDiff *model.SchemaDiff
@@ -124,6 +120,7 @@ type jobContext struct {
 	deferStorageClassTransitionStaging bool
 	pendingStorageClassTransitions     []pendingStorageClassTransition
 	sharedMultiSchemaVersion           int64
+	stepOutcome                        *stepOutcome
 
 	metaMut *meta.Mutator
 	// decoded JobArgs, we store it here to avoid decoding it multiple times and
@@ -317,26 +314,54 @@ func injectFailPointForGetJob(job *model.Job) {
 }
 
 // handleUpdateJobError handles the too large DDL job.
-func (w *worker) handleUpdateJobError(jobCtx *jobContext, job *model.Job, err error) error {
+func (w *worker) handleUpdateJobError(
+	jobCtx *jobContext,
+	jobW *model.JobW,
+	rawArgsBeforeUpdate []byte,
+	err error,
+	updateRawArgs bool,
+) (bool, error) {
 	if err == nil {
-		return nil
+		return false, nil
 	}
 	if kv.ErrEntryTooLarge.Equal(err) {
+		job := jobW.Job
 		jobCtx.logger.Warn("update DDL job failed", zap.String("job", job.String()), zap.Error(err))
 		w.sess.Rollback()
-		err1 := w.sess.Begin(w.workCtx)
+		txn, err1 := w.prepareTxn(job)
 		if err1 != nil {
-			return errors.Trace(err1)
+			return false, errors.Trace(err1)
 		}
-		// Reduce this txn entry size.
+		if len(jobW.Bytes) > 0 {
+			if err1 = w.checkJobMetaUnchanged(jobCtx, jobW); err1 != nil {
+				w.sess.Rollback()
+				return false, errors.Trace(err1)
+			}
+		}
+		jobCtx.metaMut = meta.NewMutator(txn)
+		// Discard rolled-back schema metadata and reduce the history entry size.
 		job.BinlogInfo.Clean()
+		job.LastSchemaVersion = 0
 		job.Error = toTError(err)
 		job.ErrorCount++
 		job.SchemaState = model.StateNone
 		job.State = model.JobStateCancelled
-		err = w.finishDDLJob(jobCtx, job)
+		cleanupJob := job
+		if rawArgsBeforeUpdate != nil {
+			// Decode the original arguments for cleanup without growing the history entry.
+			cleanupJob = &model.Job{
+				ID:       job.ID,
+				Type:     job.Type,
+				SchemaID: job.SchemaID,
+				TableID:  job.TableID,
+				Version:  job.Version,
+				RawArgs:  rawArgsBeforeUpdate,
+			}
+		}
+		deleteAffinityGroupsOfCancelledJob(jobCtx, cleanupJob)
+		return true, errors.Trace(w.finishDDLJob(jobCtx, job, updateRawArgs))
 	}
-	return errors.Trace(err)
+	return false, errors.Trace(err)
 }
 
 // updateDDLJob updates the DDL job information.
@@ -445,7 +470,7 @@ func JobNeedGC(job *model.Job) bool {
 
 // finishDDLJob deletes the finished DDL job from the DDL queue and puts it in the history queue.
 // If the finished job needs deferred cleanup, it enqueues delete-range tasks first.
-func (w *worker) finishDDLJob(jobCtx *jobContext, job *model.Job) (err error) {
+func (w *worker) finishDDLJob(jobCtx *jobContext, job *model.Job, updateRawArgs bool) (err error) {
 	// Failed DDL jobs are not accounted for yet. Clear any RU accumulated by
 	// earlier steps before moving a cancelled or rolled-back job to history.
 	if job.IsCancelled() || job.IsRollbackDone() {
@@ -470,6 +495,7 @@ func (w *worker) finishDDLJob(jobCtx *jobContext, job *model.Job) (err error) {
 			// it may be too large that it can not be added to the history queue, so
 			// delete its arguments
 			job.ClearDecodedArgs()
+			updateRawArgs = true
 		}
 	case model.ActionAlterNoCacheTable:
 		if !job.IsCancelled() {
@@ -491,7 +517,6 @@ func (w *worker) finishDDLJob(jobCtx *jobContext, job *model.Job) (err error) {
 	metaMut := jobCtx.metaMut
 	job.BinlogInfo.FinishedTS = metaMut.StartTS
 	jobCtx.logger.Info("finish DDL job", zap.String("job", job.String()))
-	updateRawArgs := true
 	if job.Type == model.ActionAddPrimaryKey && !job.IsCancelled() {
 		// ActionAddPrimaryKey needs to check the warnings information in job.Args.
 		// Notice: warnings is used to support non-strict mode.
@@ -511,8 +536,15 @@ func (w *worker) deleteDDLJob(job *model.Job) error {
 }
 
 func finishRecoverTable(w *worker, job *model.Job) error {
+	var firstErr error
+	if err := deleteRecoverGCBarrier(w.workCtx, w, job.ID); err != nil {
+		firstErr = errors.Trace(err)
+	}
 	args, err := model.GetRecoverArgs(job)
 	if err != nil {
+		if firstErr != nil {
+			return firstErr
+		}
 		return errors.Trace(err)
 	}
 	if args.CheckFlag == recoverCheckFlagEnableGC {
@@ -521,21 +553,11 @@ func finishRecoverTable(w *worker, job *model.Job) error {
 			return errors.Trace(err)
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func finishRecoverSchema(w *worker, job *model.Job) error {
-	args, err := model.GetRecoverArgs(job)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	if args.CheckFlag == recoverCheckFlagEnableGC {
-		err = enableGC(w)
-		if err != nil {
-			return errors.Trace(err)
-		}
-	}
-	return nil
+	return finishRecoverTable(w, job)
 }
 
 func (w *ReorgContext) attachTopProfilingInfo(jobQuery string) {
@@ -576,7 +598,7 @@ func (w *ReorgContext) setDDLLabelForDiagnosis(jobType model.ActionType) {
 	w.ddlJobCtx = kv.WithInternalSourceAndTaskType(w.ddlJobCtx, w.ddlJobSourceType(), kvutil.ExplicitTypeDDL)
 }
 
-func (w *worker) handleJobDone(jobCtx *jobContext, job *model.Job) error {
+func (w *worker) handleJobDone(jobCtx *jobContext, job *model.Job, updateRawArgs bool) error {
 	start := time.Now()
 	defer func() {
 		metrics.DDLHandleJobDoneOpHist.Observe(time.Since(start).Seconds())
@@ -584,7 +606,7 @@ func (w *worker) handleJobDone(jobCtx *jobContext, job *model.Job) error {
 	if err := w.checkBeforeCommit(); err != nil {
 		return err
 	}
-	err := w.finishDDLJob(jobCtx, job)
+	err := w.finishDDLJob(jobCtx, job, updateRawArgs)
 	if err != nil {
 		w.sess.Rollback()
 		return err
@@ -685,7 +707,6 @@ func (w *worker) transitOneJobStep(
 	jobCtx *jobContext,
 	jobW *model.JobW,
 ) (int64, error) {
-	jobCtx.mustRollbackTxnOnError = false
 	failpoint.InjectCall("beforeTransitOneJobStep", jobW)
 	r := tracing.StartRegion(jobCtx.ctx, "ddlWorker.transitOneJobStep")
 	defer r.End()
@@ -712,9 +733,13 @@ func (w *worker) transitOneJobStep(
 			if err := w.checkBeforeCommit(); err != nil {
 				return 0, err
 			}
-			if job.Type == model.ActionMViewRefreshOutOfPlaceCutover {
+			switch job.Type {
+			case model.ActionMViewRefreshOutOfPlaceCutover:
 				w.cleanupMViewOutOfPlaceCutoverAfterCommit(jobCtx, job)
+			case model.ActionAlterTableAffinity:
+				cleanupAlterTableAffinityGroupsAfterCommit(jobCtx, job)
 			}
+			cleanupRetiredAffinityGroupsForMixedCluster(jobCtx, job)
 			job.State = model.JobStateSynced
 		}
 		// Inject the failpoint to prevent the progress of index creation.
@@ -732,7 +757,7 @@ func (w *worker) transitOneJobStep(
 				}
 			}
 		})
-		return 0, w.handleJobDone(jobCtx, job)
+		return 0, w.handleJobDone(jobCtx, job, true)
 	}
 	failpoint.InjectCall("beforeRunOneJobStep", job)
 
@@ -740,108 +765,73 @@ func (w *worker) transitOneJobStep(
 	defer func() {
 		metrics.DDLTransitOneStepOpHist.Observe(time.Since(start).Seconds())
 	}()
-	// If running job meets error, we will save this error in job Error and retry
-	// later if the job is not cancelled.
-	restoreStorageClassTransitionStep := checkpointStorageClassTransitionStep(w.sess, txn, job)
+	defer jobCtx.unlockSchemaVersion(jobCtx, job.ID)
+
+	sp, err := captureStepSavepoint(w.sess, txn, jobW)
+	if err != nil {
+		w.sess.Rollback()
+		return 0, err
+	}
 	jobCtx.pendingReorgRU = 0
 	defer func() {
 		jobCtx.pendingReorgRU = 0
 	}()
-	schemaVer, updateRawArgs, runJobErr := w.runOneJobStep(jobCtx, job)
-	if restoreStorageClassTransitionStep != nil {
-		var stagingErr *storageClassTransitionStagingError
-		if goerrors.As(runJobErr, &stagingErr) {
-			// History SQL can release earlier TableInfo and history writes from
-			// the statement buffer, so Reset alone cannot discard this step.
-			restoreStorageClassTransitionStep()
-			schemaVer = 0
-			// Preserve the saved raw arguments, not decoded args mutated by a
-			// sub-job whose metadata changes were just rolled back.
-			updateRawArgs = false
-		}
-	}
+	res := w.runOneJobStep(jobCtx, job)
 
 	failpoint.InjectCall("afterRunOneJobStep", job)
 
-	// Internal SQL may release statement mutations before a terminal cancellation.
-	if job.IsCancelled() && !jobCtx.mustRollbackTxnOnError {
-		defer jobCtx.unlockSchemaVersion(jobCtx, job.ID)
-		w.sess.Reset()
-		return 0, w.handleJobDone(jobCtx, job)
-	}
+	outcome := resolveStepOutcome(job, res)
+	return w.applyStepOutcome(jobCtx, jobW, sp, outcome)
+}
 
-	if err = w.checkBeforeCommit(); err != nil {
-		jobCtx.unlockSchemaVersion(jobCtx, job.ID)
-		return 0, err
-	}
-
-	if runJobErr != nil || job.IsCancelled() {
-		if jobCtx.mustRollbackTxnOnError {
-			// Discard all mutations from this job step, including related-table
-			// updates and ones made while the job is already rolling back.
-			w.sess.Rollback()
-			failpoint.InjectCall("afterRollbackTxnForMustRollbackTxnOnError", job)
-			txn, txnErr := w.prepareTxn(job)
-			if txnErr != nil {
-				jobCtx.unlockSchemaVersion(jobCtx, job.ID)
-				return 0, txnErr
-			}
-			// Rollback ends the transaction checked above. Recheck in the new
-			// transaction so it does not overwrite a concurrent job update.
-			if txnErr = w.checkJobMetaUnchanged(jobCtx, jobW); txnErr != nil {
-				w.sess.Rollback()
-				jobCtx.unlockSchemaVersion(jobCtx, job.ID)
-				return 0, txnErr
-			}
-			jobCtx.metaMut = meta.NewMutator(txn)
-			schemaVer = 0
-		} else if !job.IsRollingback() && !job.IsRollbackDone() {
-			// If the running job meets an error and the job state is rolling back,
-			// the rollback path may have intentionally updated table info and the
-			// schema version. Keep those mutations unless the error explicitly
-			// requires the whole transaction to be rolled back.
-			w.sess.Reset()
-			// If error happens after updateSchemaVersion(), then the schemaVer is updated.
-			// Result in the retry duration is up to 2 * lease.
-			schemaVer = 0
-		}
-	}
-
-	if job.IsCancelled() {
-		defer jobCtx.unlockSchemaVersion(jobCtx, job.ID)
-		return 0, w.handleJobDone(jobCtx, job)
-	}
-
-	err = w.registerMDLInfo(job, schemaVer)
+func (w *worker) commitActiveJobStep(
+	jobCtx *jobContext,
+	jobW *model.JobW,
+	schemaVer int64,
+	updateRawArgs bool,
+	runJobErr error,
+) (int64, error) {
+	job := jobW.Job
+	err := w.registerMDLInfo(job, schemaVer)
 	if err != nil {
 		w.sess.Rollback()
-		jobCtx.unlockSchemaVersion(jobCtx, job.ID)
 		return 0, err
 	}
 	if err = w.accountJobRU(job); err != nil {
 		w.sess.Rollback()
-		jobCtx.unlockSchemaVersion(jobCtx, job.ID)
 		return 0, err
+	}
+	var rawArgsBeforeUpdate []byte
+	if job.Type == model.ActionTruncateTable || job.Type == model.ActionTruncateTablePartition {
+		rawArgsBeforeUpdate = job.RawArgs
 	}
 	err = w.updateDDLJob(jobCtx, job, updateRawArgs)
 	failpoint.InjectCall("afterUpdateJobToTable", job, &err)
-	if err = w.handleUpdateJobError(jobCtx, job, err); err != nil {
+	handledErr, err := w.handleUpdateJobError(jobCtx, jobW, rawArgsBeforeUpdate, err, updateRawArgs)
+	if err != nil {
 		w.sess.Rollback()
-		jobCtx.unlockSchemaVersion(jobCtx, job.ID)
 		return 0, err
 	}
 	// reset the SQL digest to make topsql work right.
 	w.sess.GetSessionVars().StmtCtx.ResetSQLDigest(job.Query)
 	err = w.sess.Commit(w.workCtx)
-	jobCtx.unlockSchemaVersion(jobCtx, job.ID)
 	if err != nil {
 		return 0, err
 	}
+	// Do not hold the global schema version lock during the retry sleep.
+	jobCtx.unlockSchemaVersion(jobCtx, job.ID)
+	if handledErr {
+		return 0, nil
+	}
 	jobCtx.addUnSynced(job.ID)
 
-	// If error is non-retryable, we can ignore the sleep.
-	if runJobErr != nil && isRetryableJobError(runJobErr, job.ErrorCount) {
+	// If error is non-retryable, we can ignore the sleep unless the job is
+	// rolling back or in a non-rollbackable state and must keep retrying.
+	retryableErr := runJobErr != nil && isRetryableJobError(runJobErr, job.ErrorCount)
+	if retryableErr {
 		metrics.RetryableErrorCount.WithLabelValues(runJobErr.Error()).Inc()
+	}
+	if retryableErr || (runJobErr != nil && (job.IsRollingback() || (job.State == model.JobStateRunning && !job.IsRollbackable()))) {
 		jobCtx.logger.Info("run DDL job failed, sleeps a while then retries it.",
 			zap.Duration("waitTime", GetWaitTimeWhenErrorOccurred()), zap.Error(runJobErr))
 		// wait a while to retry again. If we don't wait here, DDL will retry this job immediately,
@@ -876,6 +866,7 @@ func (w *worker) checkBeforeCommit() error {
 
 	if err := w.workCtx.Err(); err != nil {
 		// The worker context is canceled, it should not commit any transaction.
+		w.sess.Rollback()
 		return err
 	}
 	return nil
@@ -904,7 +895,7 @@ func chooseLeaseTime(t, maxv time.Duration) time.Duration {
 // countForPanic records the error count for DDL job.
 func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job) {
 	// If run DDL job panic, just cancel the DDL jobs.
-	if job.State == model.JobStateRollingback {
+	if job.State == model.JobStateRollingback && !needsSchemaReadOnlyRollback(job) {
 		job.State = model.JobStateCancelled
 	} else {
 		job.State = model.JobStateCancelling
@@ -918,7 +909,7 @@ func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job) {
 	}
 	errorCount := vardef.GetDDLErrorCountLimit()
 
-	if job.ErrorCount > errorCount {
+	if job.ErrorCount > errorCount && !needsSchemaReadOnlyRollback(job) {
 		msg := fmt.Sprintf("panic in handling DDL logic and error count beyond the limitation %d, cancelled", errorCount)
 		logger.Warn(msg)
 		job.Error = toTError(errors.New(msg))
@@ -995,10 +986,19 @@ func (*worker) processJobPausingRequest(jobCtx *jobContext, job *model.Job) (isR
 func (w *worker) runOneJobStep(
 	jobCtx *jobContext,
 	job *model.Job,
-) (ver int64, updateRawArgs bool, err error) {
+) (res runStepResult) {
+	prevStepOutcome := jobCtx.stepOutcome
+	jobCtx.stepOutcome = nil
+	defer func() {
+		res.outcome = jobCtx.stepOutcome
+		jobCtx.stepOutcome = prevStepOutcome
+	}()
 	defer tidbutil.Recover(metrics.LabelDDLWorker, fmt.Sprintf("%s runOneJobStep", w),
 		func() {
-			w.countForPanic(jobCtx, job)
+			res.panicked = true
+			if !jobCtx.inInnerRunOneJobStep {
+				w.countForPanic(jobCtx, job)
+			}
 		}, false)
 
 	r := tracing.StartRegion(jobCtx.ctx, "ddlWorker.runOneJobStep")
@@ -1017,21 +1017,31 @@ func (w *worker) runOneJobStep(
 		job.RealStartTS = jobCtx.metaMut.StartTS
 	}
 	defer func() {
-		metrics.DDLWorkerHistogram.WithLabelValues(metrics.DDLRunOneStep, job.Type.String(), metrics.RetLabel(err)).Observe(time.Since(timeStart).Seconds())
+		metrics.DDLWorkerHistogram.WithLabelValues(metrics.DDLRunOneStep, job.Type.String(), metrics.RetLabel(res.err)).Observe(time.Since(timeStart).Seconds())
 	}()
 
+	var (
+		ver int64
+		err error
+	)
 	if job.IsCancelling() {
 		jobCtx.logger.Debug("cancel DDL job", zap.String("job", job.String()))
 		ver, err = convertJob2RollbackJob(w, jobCtx, job)
 		// if job is converted to rollback job, the job.Args may be changed for the
 		// rollback logic, so we let caller persist the new arguments.
-		updateRawArgs = job.IsRollingback()
-		return
+		return runStepResult{ver: ver, updateRawArgs: job.IsRollingback(), err: err}
 	}
 
 	isRunnable, err := w.processJobPausingRequest(jobCtx, job)
 	if !isRunnable {
-		return ver, false, err
+		if !jobCtx.inInnerRunOneJobStep {
+			jobCtx.stepOutcome = &stepOutcome{
+				discardWrites: true,
+				finish:        stepFinishUpdateJob,
+				err:           err,
+			}
+		}
+		return runStepResult{ver: ver, err: err}
 	}
 
 	// It would be better to do the positive check, but no idea to list all valid states here now.
@@ -1053,7 +1063,7 @@ func (w *worker) runOneJobStep(
 				if infoschema.ErrSchemaInReadOnlyMode.Equal(err) {
 					job.State = model.JobStateCancelled
 				}
-				return ver, false, w.countForError(jobCtx, job, err)
+				return runStepResult{ver: ver, err: w.countForError(jobCtx, job, err)}
 			}
 			job.CheckSchemaReadOnly = false
 		}
@@ -1119,11 +1129,10 @@ func (w *worker) runOneJobStep(
 	if traceevent.IsEnabled(tracing.DDLJob) {
 		traceevent.TraceEvent(jobCtx.ctx, tracing.DDLJob, "runDDLJob callback", zap.String("ActionType", job.Type.String()))
 	}
-	// For every type, `schema/table` modification and `job` modification are conducted
-	// in the one kv transaction. The `schema/table` modification can be always discarded
-	// by kv reset when meets an unhandled error, but the `job` modification can't.
-	// So make sure job state and args change is after all other checks or make sure these
-	// change has no effect when retrying it.
+	// For every type, `schema/table` modification and `job` modification run in the
+	// same KV transaction under the outer `stepSavepoint` in `transitOneJobStep`:
+	// unhandled errors, cancellations, and panics discard both KV writes and in-memory
+	// job mutations unless a rollback converter explicitly calls `keepRollbackTransition`.
 	switch job.Type {
 	case model.ActionCreateSchema:
 		ver, err = onCreateSchema(jobCtx, job)
@@ -1274,12 +1283,14 @@ func (w *worker) runOneJobStep(
 		ver, err = onDropCheckConstraint(jobCtx, job)
 	case model.ActionAlterCheckConstraint:
 		ver, err = w.onAlterCheckConstraint(jobCtx, job)
-	case model.ActionModifyEngineAttribute:
+	case model.ActionModifyEngineAttribute, model.ActionRecalculateStorageClassInterval:
 		ver, err = w.onModifyTableEngineAttribute(jobCtx, job)
 	case model.ActionRefreshMeta:
 		ver, err = onRefreshMeta(jobCtx, job)
 	case model.ActionAlterTableAffinity:
 		ver, err = onAlterTableAffinity(jobCtx, job)
+	case model.ActionAlterTableAffinityPolicy:
+		ver, err = onAlterTableAffinityPolicy(jobCtx, job)
 	case model.ActionAlterTableSetRegionSplitPolicy:
 		ver, err = w.onAlterTableSetRegionSplitPolicy(jobCtx, job)
 	case model.ActionModifySchemaReadOnly:
@@ -1296,7 +1307,7 @@ func (w *worker) runOneJobStep(
 	//
 	// if job has no error, some arguments may be changed, there's no harm to update
 	// it.
-	updateRawArgs = err == nil
+	updateRawArgs := err == nil
 	// if job changed from running to rolling back, arguments may be changed
 	if prevState == model.JobStateRunning && job.IsRollingback() {
 		updateRawArgs = true
@@ -1306,7 +1317,7 @@ func (w *worker) runOneJobStep(
 	if err != nil {
 		err = w.countForError(jobCtx, job, err)
 	}
-	return ver, updateRawArgs, err
+	return runStepResult{ver: ver, updateRawArgs: updateRawArgs, err: err}
 }
 
 // loadGlobalVars loads global variables from system table
@@ -1323,6 +1334,9 @@ func (w *worker) loadGlobalVars(varName ...string) error {
 }
 
 func toTError(err error) *terror.Error {
+	if err == nil {
+		return nil
+	}
 	originErr := errors.Cause(err)
 	tErr, ok := originErr.(*terror.Error)
 	if ok {
@@ -1341,7 +1355,8 @@ func updateGlobalVersionAndWaitSynced(
 	latestSchemaVersion int64,
 	job *model.Job,
 ) error {
-	if !job.IsRunning() && !job.IsRollingback() && !job.IsDone() && !job.IsRollbackDone() {
+	if !job.IsRunning() && !job.IsRollingback() && !job.IsDone() && !job.IsRollbackDone() &&
+		!(job.IsPausingOrPausedBySystemForKVDiskFull() && latestSchemaVersion != 0) {
 		return nil
 	}
 

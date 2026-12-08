@@ -102,6 +102,10 @@ func (b *executorBuilder) buildPointGet(p *physicalop.PointGetPlan) exec.Executo
 		return nil
 	}
 	if p.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
+		if err := validateCachedTableSchema(p.Schema()); err != nil {
+			b.err = err
+			return nil
+		}
 		if cacheTable := b.getCacheTable(p.TblInfo, snapshotTS); cacheTable != nil {
 			e.snapshot = cacheTableSnapshot{e.snapshot, cacheTable}
 		}
@@ -144,6 +148,9 @@ type PointGetExecutor struct {
 
 	// virtualColumnRetFieldTypes records the RetFieldTypes of virtual columns.
 	virtualColumnRetFieldTypes []*types.FieldType
+
+	// MaskingExprs stores the masking expressions for columns that have masking policies.
+	MaskingExprs []expression.Expression
 
 	stats *runtimeStatsWithSnapshot
 }
@@ -214,6 +221,7 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 	e.rowDecoder = decoder
 	e.partitionDefIdx = p.PartitionIdx
 	e.columns = p.Columns
+	e.MaskingExprs = p.MaskingExprs
 	e.buildVirtualColumnInfo()
 
 	sessVars := e.Ctx().GetSessionVars()
@@ -334,6 +342,25 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 
 			// lockNonExistIdxKey indicates the key will be locked regardless of its existence.
 			lockNonExistIdxKey := !e.Ctx().GetSessionVars().IsPessimisticReadConsistency()
+			// Under RR, avoid acquiring a pessimistic lock on a global-index key whose
+			// snapshot entry already belongs to a DDL-ignored (dropping) partition.
+			// Under RC, always perform the locking current read so concurrent partition
+			// moves into requested partitions are not missed.
+			if e.idxInfo.Global && e.lock && lockNonExistIdxKey {
+				preVal, preErr := e.get(ctx, e.idxKey)
+				if preErr != nil && !kv.ErrNotExist.Equal(preErr) {
+					return preErr
+				}
+				if len(preVal) > 0 {
+					pid, _, visErr := e.checkGlobalIndexPartition(preVal)
+					if visErr != nil {
+						return visErr
+					}
+					if slices.Contains(e.tblInfo.GetPartitionInfo().IDsInDDLToIgnore(), pid) {
+						return nil
+					}
+				}
+			}
 			// Non-exist keys are also locked if the isolation level is not read consistency,
 			// lock it before read here, then it's able to read from pessimistic lock cache.
 			if lockNonExistIdxKey {
@@ -388,20 +415,18 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 				failpoint.InjectContext(ctx, "pointGetRepeatableReadTest-step2", nil)
 			})
 			if e.idxInfo.Global {
-				_, pid, err := codec.DecodeInt(tablecodec.SplitIndexValue(e.handleVal).PartitionID)
+				pid, visible, err := e.checkGlobalIndexPartition(e.handleVal)
 				if err != nil {
 					return err
 				}
+				if !visible {
+					return nil
+				}
 				tblID = pid
-				pi := e.tblInfo.GetPartitionInfo()
-				if !matchPartitionNames(tblID, e.partitionNames, pi) {
-					return nil
-				}
-				if slices.Contains(pi.IDsInDDLToIgnore(), pid) {
-					return nil
-				}
 			}
 		}
+	} else if pi := e.tblInfo.GetPartitionInfo(); pi != nil && slices.Contains(pi.IDsInDDLToIgnore(), tblID) {
+		return nil
 	}
 
 	key := tablecodec.EncodeRowKeyWithHandle(tblID, e.handle)
@@ -458,6 +483,44 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 	if err != nil {
 		return err
 	}
+
+	if e.MaskingExprs != nil && req.NumRows() > 0 {
+		if err := applyMaskingExprs(sctx, schema, e.MaskingExprs, req); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// applyMaskingExprs evaluates masking expressions for each row in the chunk and
+// replaces the original column values with masked values.
+func applyMaskingExprs(sctx sessionctx.Context, schema *expression.Schema, maskingExprs []expression.Expression, req *chunk.Chunk) error {
+	if len(maskingExprs) != len(schema.Columns) {
+		return errors.Errorf("masking expr count mismatch: got %d, schema has %d columns", len(maskingExprs), len(schema.Columns))
+	}
+	fieldTypes := make([]*types.FieldType, len(schema.Columns))
+	for i, col := range schema.Columns {
+		fieldTypes[i] = col.RetType
+	}
+	maskedChunk := chunk.NewChunkWithCapacity(fieldTypes, req.NumRows())
+	evalCtx := sctx.GetExprCtx().GetEvalCtx()
+	for rowIdx := range req.NumRows() {
+		row := req.GetRow(rowIdx)
+		for colIdx, expr := range maskingExprs {
+			if expr != nil {
+				result, err := expr.Eval(evalCtx, row)
+				if err != nil {
+					return err
+				}
+				maskedChunk.AppendDatum(colIdx, &result)
+			} else {
+				datum := row.GetDatum(colIdx, schema.Columns[colIdx].RetType)
+				maskedChunk.AppendDatum(colIdx, &datum)
+			}
+		}
+	}
+	req.SwapColumns(maskedChunk)
 	return nil
 }
 
@@ -588,6 +651,18 @@ func (e *PointGetExecutor) getAndLock(ctx context.Context, key kv.Key) (val []by
 		return nil, nil
 	}
 	return val, nil
+}
+
+func (e *PointGetExecutor) checkGlobalIndexPartition(handleVal []byte) (int64, bool, error) {
+	_, pid, err := codec.DecodeInt(tablecodec.SplitIndexValue(handleVal).PartitionID)
+	if err != nil {
+		return 0, false, err
+	}
+	pi := e.tblInfo.GetPartitionInfo()
+	if !matchPartitionNames(pid, e.partitionNames, pi) || slices.Contains(pi.IDsInDDLToIgnore(), pid) {
+		return pid, false, nil
+	}
+	return pid, true, nil
 }
 
 func (e *PointGetExecutor) lockKeyIfNeeded(ctx context.Context, key []byte) error {

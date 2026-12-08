@@ -19,11 +19,13 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
@@ -70,17 +72,6 @@ func (w *worker) cleanupMViewOutOfPlaceCutoverAfterCommit(jobCtx *jobContext, jo
 	if err := w.deleteMViewRefreshAlertForOutOfPlaceCutover(jobCtx, args.OldMViewID); err != nil {
 		logutil.DDLLogger().Warn(
 			"failed to delete stale materialized view refresh alert after cutover",
-			zap.Int64("tableID", args.OldMViewID),
-			zap.Error(err),
-		)
-	}
-
-	// Materialized views in Stage-1 are non-partitioned, so their table-level
-	// affinity group ID is derived directly from the old physical table ID.
-	groupID := GetTableAffinityGroupID(jobCtx.store.GetCodec(), args.OldMViewID)
-	if err := affinity.DeleteGroupsWithRetry(jobCtx.ctx, []string{groupID}); err != nil {
-		logutil.DDLLogger().Warn(
-			"failed to delete old materialized view affinity group after cutover",
 			zap.Int64("tableID", args.OldMViewID),
 			zap.Error(err),
 		)
@@ -189,6 +180,9 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 		if err != nil {
 			return ver, errors.Trace(err)
 		}
+		if err = w.dropMaskingPoliciesOnTable(jobCtx, tblInfo.ID); err != nil {
+			return ver, errors.Trace(err)
+		}
 		metaMut := jobCtx.metaMut
 		if tblInfo.IsSequence() {
 			if err = metaMut.DropSequence(job.SchemaID, job.TableID); err != nil {
@@ -237,14 +231,8 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 			}
 		}
 
-		if err := deleteTableAffinityGroupsInPD(jobCtx, tblInfo, nil); err != nil {
-			logutil.DDLLogger().Error("failed to delete affinity groups from PD", zap.Error(err), zap.Int64("tableID", tblInfo.ID))
-		}
-
-		// Clean up masking policies associated with the dropped table.
-		if err := w.dropMaskingPoliciesOnTable(jobCtx, tblInfo.ID); err != nil {
-			return ver, errors.Wrapf(err, "failed to drop masking policies on table %d", tblInfo.ID)
-		}
+		// Keep affinity groups until delete-range GC so flashback/recover can retain
+		// the dropped table's affinity groups. doGCAffinityGroups removes them later.
 
 		// Finish this job.
 		job.FinishTableJob(model.JobStateDone, model.StateNone, ver, tblInfo)
@@ -350,15 +338,32 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 				return ver, errors.Errorf("disable gc failed, try again later. err: %v", err)
 			}
 		}
+		if err = setRecoverGCBarrier(jobCtx.stepCtx, w, job.ID, recoverInfo.SnapshotTS); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+		renewCtx, stopBarrierRenew, barrierRenewErr := startRecoverGCBarrierRenewer(jobCtx.stepCtx, w, job.ID, recoverInfo.SnapshotTS)
+		defer stopBarrierRenew()
+		origStepCtx := jobCtx.stepCtx
+		jobCtx.stepCtx = renewCtx
+		defer func() {
+			jobCtx.stepCtx = origStepCtx
+		}()
 		// check GC safe point
 		err = checkSafePoint(w, recoverInfo.SnapshotTS)
 		if err != nil {
 			job.State = model.JobStateCancelled
-			return ver, errors.Trace(err)
+			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 		}
-		ver, err = w.recoverTable(jobCtx.stepCtx, metaMut, job, recoverInfo)
+		if err = w.removeRecoverGCDeleteRange(jobCtx, recoverInfo.DropJobID); err != nil {
+			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
+		}
+		ver, err = w.recoverTable(jobCtx, metaMut, job, recoverInfo)
 		if err != nil {
-			return ver, errors.Trace(err)
+			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
+		}
+		if err = cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, nil); err != nil {
+			return ver, err
 		}
 		tableInfo := tblInfo.Clone()
 		tableInfo.State = model.StatePublic
@@ -374,7 +379,7 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 		args.AffectedPhysicalIDs = tids
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tableInfo, true)
 		if err != nil {
-			return ver, errors.Trace(err)
+			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 		}
 		tblInfo.State = model.StatePublic
 		tblInfo.UpdateTS = metaMut.StartTS
@@ -386,21 +391,35 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 	return ver, nil
 }
 
+func (w *worker) removeRecoverGCDeleteRange(jobCtx *jobContext, dropJobID int64) error {
+	if dropJobID == 0 {
+		return nil
+	}
+	// Remove dropped DDL job entries from gc_delete_range in the same metadata
+	// transaction so a rollback restores the delete-range entries.
+	var err error
+	if w.sess != nil {
+		err = w.delRangeManager.removeFromGCDeleteRangeWithSession(jobCtx.stepCtx, w.sess.Session(), dropJobID)
+	} else {
+		err = w.delRangeManager.removeFromGCDeleteRange(jobCtx.stepCtx, dropJobID)
+	}
+	return errors.Trace(err)
+}
+
 func (w *worker) recoverTable(
-	ctx context.Context,
+	jobCtx *jobContext,
 	t *meta.Mutator,
 	job *model.Job,
 	recoverInfo *model.RecoverTableInfo,
 ) (ver int64, err error) {
+	ctx := jobCtx.stepCtx
+	if err := w.restoreMaskingPoliciesForRecoveredTable(jobCtx, recoverInfo); err != nil {
+		return ver, err
+	}
 	tableRuleID, partRuleIDs, oldRuleIDs, oldRules, err := getOldLabelRules(w.store.GetCodec(), recoverInfo.TableInfo, recoverInfo.OldSchemaName, recoverInfo.OldTableName)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Wrapf(err, "failed to get old label rules from PD")
-	}
-	// Remove dropped table DDL job from gc_delete_range table.
-	err = w.delRangeManager.removeFromGCDeleteRange(ctx, recoverInfo.DropJobID)
-	if err != nil {
-		return ver, errors.Trace(err)
 	}
 	err = clearTablePlacementAndBundles(ctx, recoverInfo.TableInfo)
 	if err != nil {
@@ -504,6 +523,151 @@ func checkSafePoint(w *worker, snapshotTS uint64) error {
 	return gcutil.ValidateSnapshot(ctx, snapshotTS)
 }
 
+const recoverGCBarrierTTL = time.Hour
+
+var recoverGCBarrierRenewInterval = recoverGCBarrierTTL / 2
+
+func recoverGCBarrierID(keyspaceID uint32, jobID int64) string {
+	return fmt.Sprintf("ddl-recover-%d-%d", keyspaceID, jobID)
+}
+
+func isGCBarrierUnimplementedErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "Unimplemented")
+}
+
+// setRecoverGCBarrier pins PD's GC safe point at snapshotTS for the store's keyspace
+// so Unified GC (which ignores mysql.tidb tikv_gc_enable) cannot collect ranges
+// belonging to the table/schema being recovered.
+func setRecoverGCBarrier(ctx context.Context, w *worker, jobID int64, snapshotTS uint64) error {
+	pdStore, ok := w.store.(kv.StorageWithPD)
+	if !ok || pdStore.GetPDClient() == nil {
+		return nil
+	}
+	keyspaceID := uint32(w.store.GetCodec().GetKeyspaceID())
+	gcClient := pdStore.GetPDClient().GetGCStatesClient(keyspaceID)
+	if _, err := gcClient.SetGCBarrier(ctx, recoverGCBarrierID(keyspaceID, jobID), snapshotTS, recoverGCBarrierTTL); err != nil {
+		if !kerneltype.IsNextGen() && isGCBarrierUnimplementedErr(err) {
+			logutil.DDLLogger().Warn("PD does not support SetGCBarrier, skip setting recover GC barrier",
+				zap.Int64("jobID", jobID), zap.Error(err))
+			return nil
+		}
+		return errors.Trace(err)
+	}
+	return nil
+}
+
+// startRecoverGCBarrierRenewer periodically renews the recovery GC barrier in
+// the background so long-running preparation or metadata scans cannot outlive
+// recoverGCBarrierTTL. Callers must invoke stop before returning so renewal
+// cannot race with barrier deletion.
+func startRecoverGCBarrierRenewer(
+	parentCtx context.Context,
+	w *worker,
+	jobID int64,
+	snapshotTS uint64,
+) (context.Context, func(), func() error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if w == nil || w.store == nil {
+		return parentCtx, func() {}, func() error { return nil }
+	}
+	pdStore, ok := w.store.(kv.StorageWithPD)
+	if !ok || pdStore.GetPDClient() == nil {
+		return parentCtx, func() {}, func() error { return nil }
+	}
+
+	interval := recoverGCBarrierRenewInterval
+	if interval <= 0 {
+		interval = recoverGCBarrierTTL / 2
+	}
+
+	workCtx, cancelWork := context.WithCancelCause(parentCtx)
+	callCtx, cancelCall := context.WithCancel(parentCtx)
+	stopCh := make(chan struct{})
+	var (
+		wg       sync.WaitGroup
+		stopOnce sync.Once
+		errMu    sync.Mutex
+		renewErr error
+	)
+	getErr := func() error {
+		errMu.Lock()
+		defer errMu.Unlock()
+		return renewErr
+	}
+	setErr := func(err error) {
+		errMu.Lock()
+		if renewErr == nil {
+			renewErr = err
+		}
+		errMu.Unlock()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-parentCtx.Done():
+				return
+			case <-ticker.C:
+				if err := setRecoverGCBarrier(callCtx, w, jobID, snapshotTS); err != nil {
+					select {
+					case <-stopCh:
+						return
+					default:
+					}
+					if parentCtx.Err() != nil {
+						return
+					}
+					setErr(err)
+					cancelWork(err)
+					return
+				}
+			}
+		}
+	}()
+
+	stop := func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+			cancelCall()
+			wg.Wait()
+			cancelWork(nil)
+		})
+	}
+	return workCtx, stop, getErr
+}
+
+func cancelOnRecoverBarrierRenewErr(job *model.Job, barrierRenewErr func() error, fallbackErr error) error {
+	if renewErr := barrierRenewErr(); renewErr != nil {
+		job.State = model.JobStateCancelled
+		return errors.Trace(renewErr)
+	}
+	return errors.Trace(fallbackErr)
+}
+
+func deleteRecoverGCBarrier(ctx context.Context, w *worker, jobID int64) error {
+	pdStore, ok := w.store.(kv.StorageWithPD)
+	if !ok || pdStore.GetPDClient() == nil {
+		return nil
+	}
+	keyspaceID := uint32(w.store.GetCodec().GetKeyspaceID())
+	gcClient := pdStore.GetPDClient().GetGCStatesClient(keyspaceID)
+	if _, err := gcClient.DeleteGCBarrier(ctx, recoverGCBarrierID(keyspaceID, jobID)); err != nil {
+		if !kerneltype.IsNextGen() && isGCBarrierUnimplementedErr(err) {
+			return nil
+		}
+		return errors.Trace(err)
+	}
+	return nil
+}
+
 func getTable(r autoid.Requirement, schemaID int64, tblInfo *model.TableInfo) (table.Table, error) {
 	allocs := autoid.NewAllocatorsFromTblInfo(r, schemaID, tblInfo)
 	tbl, err := table.TableFromMeta(allocs, tblInfo)
@@ -604,6 +768,20 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 	if err != nil {
 		return ver, err
 	}
+	pi := tblInfo.GetPartitionInfo()
+	if tblInfo.Affinity != nil &&
+		tblInfo.Affinity.Level == ast.TableAffinityLevelPartition && pi != nil &&
+		len(args.NewPartitionIDs) < len(pi.Definitions) {
+		// Reserve additional IDs and persist them with the job before creating
+		// external groups. A failed truncate must not retain rolled-back IDs.
+		moreIDs, err := metaMut.GenGlobalIDs(len(pi.Definitions) - len(args.NewPartitionIDs))
+		if err != nil {
+			return ver, errors.Trace(err)
+		}
+		args.NewPartitionIDs = append(args.NewPartitionIDs, moreIDs...)
+		job.FillArgs(args)
+		return 0, nil
+	}
 	if jobCtx.oldDDLCtx != nil {
 		if err := w.truncateTTLTableInExternalWorkload(jobCtx.ctx, job, oldTblInfo, args.NewTableID); err != nil {
 			return ver, err
@@ -697,11 +875,9 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 
 	tblInfo.ID = args.NewTableID
 
-	// Update masking policy table_id from old to new. Column IDs stay the same.
-	oldTableID := oldTblInfo.ID
-	if err := w.updateMaskingPolicyTableIDAfterTruncate(jobCtx, oldTableID, tblInfo.ID); err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+	// Rebind policies before publishing replacement placement rules to PD.
+	if err := w.updateMaskingPolicyTableID(jobCtx, oldTblInfo.ID, tblInfo.ID); err != nil {
+		return ver, err
 	}
 
 	// build table & partition bundles if any.
@@ -735,21 +911,19 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 	}
 	preSplitAndScatterTable(w.sess.Context, jobCtx.store, tblInfo, scatterScope)
 
-	// Create new affinity groups first (critical operation - must succeed)
+	// Create new affinity groups first (critical operation - must succeed).
+	// They keep the balance policies of the groups they replace.
+	// If the job is cancelled, deleteAffinityGroupsOfCancelledJob deletes the
+	// replacement groups, including groups PD created before it failed.
 	if tblInfo.Affinity != nil {
-		if err = createTableAffinityGroupsInPD(jobCtx, tblInfo); err != nil {
+		inheritPolicyFrom := affinityPolicySourcesOfTruncateTable(jobCtx.store.GetCodec(), oldTblInfo, tblInfo)
+		if err = createReplacementAffinityGroupsInPD(jobCtx, tblInfo, inheritPolicyFrom); err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
 	}
-
-	// Delete old affinity groups (best-effort cleanup - ignore errors)
-	// TRUNCATE TABLE: always try to delete old table's affinity groups
-	if oldTblInfo.Affinity != nil {
-		if err := deleteTableAffinityGroupsInPD(jobCtx, oldTblInfo, nil); err != nil {
-			logutil.DDLLogger().Error("failed to delete old affinity groups from PD", zap.Error(err), zap.Int64("tableID", oldTblInfo.ID))
-		}
-	}
+	// Keep the old table's affinity groups until delete-range GC removes them
+	// after the GC safe point, so flashback/recover can retain them.
 
 	ver, err = updateSchemaVersion(jobCtx, job)
 	if err != nil {
@@ -998,7 +1172,7 @@ func (w *worker) onRenameTable(jobCtx *jobContext, job *model.Job) (ver int64, _
 		job.State = model.JobStateCancelled
 		return ver, infoschema.ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("schema-ID: %v", newSchemaID))
 	}
-	if err = w.updateMaskingPolicyNamesAfterRename(jobCtx.stepCtx, tblInfo.ID,
+	if err = w.updateMaskingPolicyNamesAfterRename(jobCtx, tblInfo.ID,
 		oldSchemaName, newDB.Name, oldTableName, tableName); err != nil {
 		return ver, errors.Wrapf(err, "failed to update masking policy names after table rename")
 	}
@@ -1044,21 +1218,25 @@ func (w *worker) onRenameTables(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 		finalRenameByTableID[info.TableID] = info
 		renamedTableByID[info.TableID] = schemaIDAndTableInfo{schemaID: info.NewSchemaID, tblInfo: tblInfo}
-		// Update masking policy names after table rename.
-		newDB, ok := is.SchemaByID(info.NewSchemaID)
-		if !ok {
-			job.State = model.JobStateCancelled
-			return ver, infoschema.ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("schema-ID: %v", info.NewSchemaID))
-		}
-		if err = w.updateMaskingPolicyNamesAfterRename(jobCtx.stepCtx, tblInfo.ID,
-			info.OldSchemaName, newDB.Name, info.OldTableName, info.NewTableName); err != nil {
-			return ver, errors.Wrapf(err, "failed to update masking policy names after table rename")
-		}
 	}
 	err = adjustForeignKeyChildTableInfoAfterRenameTables(
 		is, metaMut, &fkh, firstRenameByTableID, finalRenameByTableID, renamedTableByID)
 	if err != nil {
 		return ver, errors.Trace(err)
+	}
+	// A table can be renamed more than once in one statement. Policy rows are
+	// keyed by table ID, so write each table's final schema and table name once.
+	for tableID, info := range finalRenameByTableID {
+		newDB, ok := is.SchemaByID(info.NewSchemaID)
+		if !ok {
+			job.State = model.JobStateCancelled
+			return ver, infoschema.ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("schema-ID: %v", info.NewSchemaID))
+		}
+		err = w.updateMaskingPolicyNamesAfterRename(jobCtx, tableID,
+			info.OldSchemaName, newDB.Name, info.OldTableName, info.NewTableName)
+		if err != nil {
+			return ver, errors.Wrapf(err, "failed to update masking policy names after table rename")
+		}
 	}
 
 	ver, err = updateSchemaVersion(jobCtx, job, fkh.getLoadedTables()...)
@@ -2068,7 +2246,7 @@ func onAlterTableAffinity(jobCtx *jobContext, job *model.Job) (ver int64, err er
 	if err != nil {
 		return 0, errors.Trace(err)
 	}
-	oldTblInfo := tblInfo.Clone()
+	oldAffinity := tblInfo.Affinity
 
 	if err = validateTableAffinity(tblInfo, args.Affinity); err != nil {
 		job.State = model.JobStateCancelled
@@ -2076,23 +2254,27 @@ func onAlterTableAffinity(jobCtx *jobContext, job *model.Job) (ver int64, err er
 	}
 	tblInfo.Affinity = args.Affinity
 
-	// Create new affinity groups first (critical operation - must succeed)
+	// Create new affinity groups first (critical operation - must succeed).
+	// If the job is cancelled, deleteAffinityGroupsOfCancelledJob deletes the
+	// groups of a new level, including groups PD created before it failed.
 	if tblInfo.Affinity != nil {
 		if err = createTableAffinityGroupsInPD(jobCtx, tblInfo); err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
-	}
-
-	// Delete old affinity groups (best-effort cleanup - ignore errors)
-	// ALTER TABLE AFFINITY: only delete when old table had affinity configuration
-	// This ensures 'ALTER TABLE AFFINITY = 'none'' correctly cleans up stale affinity groups
-	// Skip deletion if the affinity level remains the same to ensure idempotency
-	if oldTblInfo.Affinity != nil {
-		// Only delete if affinity is removed or level changed (same level means same group IDs)
-		if tblInfo.Affinity == nil || oldTblInfo.Affinity.Level != tblInfo.Affinity.Level {
-			if err := deleteTableAffinityGroupsInPD(jobCtx, oldTblInfo, nil); err != nil {
-				logutil.DDLLogger().Error("failed to delete old affinity groups from PD", zap.Error(err), zap.Int64("tableID", oldTblInfo.ID))
+		if oldAffinity == nil {
+			// Creation can reuse groups whose deletion failed when affinity was disabled.
+			groupIDs, err := affinityPolicyGroupIDs(jobCtx.store.GetCodec(), tblInfo, nil)
+			if err != nil {
+				job.State = model.JobStateCancelled
+				return ver, errors.Trace(err)
+			}
+			// Older PD versions without the policy API only support the default behavior.
+			if err = setAffinityPolicyInPD(jobCtx, tblInfo, groupIDs, ast.TableAffinityPolicyAuto); err != nil && errors.Cause(err) != affinity.ErrPolicyNotSupported {
+				if !affinity.IsRetryablePolicyError(err) {
+					job.State = model.JobStateCancelled
+				}
+				return ver, errors.Trace(err)
 			}
 		}
 	}
@@ -2102,6 +2284,72 @@ func onAlterTableAffinity(jobCtx *jobContext, job *model.Job) (ver int64, err er
 		return ver, errors.Trace(err)
 	}
 
+	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
+	// The groups of the old level stay until the job commits, because a later
+	// failure in this step can still cancel the job and keep the old affinity.
+	// cleanupAlterTableAffinityGroupsAfterCommit deletes them afterwards.
+	args.OldAffinity = oldAffinity
+	job.FillArgs(args)
+	return ver, nil
+}
+
+// cleanupAlterTableAffinityGroupsAfterCommit deletes the groups of the old
+// affinity level after an ALTER TABLE ... AFFINITY job has committed as done.
+// It is best effort: a failure leaves the old groups in PD.
+func cleanupAlterTableAffinityGroupsAfterCommit(jobCtx *jobContext, job *model.Job) {
+	newTblInfo := job.BinlogInfo.TableInfo
+	args, err := model.GetAlterTableAffinityArgs(job)
+	if err != nil || newTblInfo == nil {
+		logutil.DDLLogger().Warn("failed to get alter table affinity args for post-commit affinity cleanup",
+			zap.Int64("jobID", job.ID), zap.Error(err))
+		return
+	}
+	oldAffinity := args.OldAffinity
+	// Groups of an unchanged level are the table's current groups.
+	if oldAffinity == nil || (newTblInfo.Affinity != nil && newTblInfo.Affinity.Level == oldAffinity.Level) {
+		return
+	}
+	// ALTER TABLE ... AFFINITY keeps the table ID and partitions.
+	oldTblInfo := &model.TableInfo{ID: newTblInfo.ID, Name: newTblInfo.Name, Affinity: oldAffinity, Partition: newTblInfo.Partition}
+	if err := deleteTableAffinityGroupsWithTimeout(jobCtx, oldTblInfo, nil); err != nil {
+		logutil.DDLLogger().Warn("failed to delete old affinity groups from PD", zap.Error(err), zap.Int64("tableID", oldTblInfo.ID))
+	}
+}
+
+// onAlterTableAffinityPolicy sets the balance policy of the affinity groups of a
+// table, or of some of its partitions, in PD. Setting the policy is idempotent,
+// so a retry after an owner change gives the same result.
+func onAlterTableAffinityPolicy(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
+	args, err := model.GetAlterTableAffinityPolicyArgs(job)
+	if err != nil {
+		job.State = model.JobStateCancelled
+		return 0, errors.Trace(err)
+	}
+
+	tblInfo, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, job.SchemaID)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	// Resolve the groups from the current metadata, which jobs queued before
+	// this one, such as TRUNCATE or ALTER TABLE ... AFFINITY, may have changed.
+	groupIDs, err := affinityPolicyGroupIDs(jobCtx.store.GetCodec(), tblInfo, args.PartitionNames)
+	if err != nil {
+		job.State = model.JobStateCancelled
+		return 0, errors.Trace(err)
+	}
+	if err = setAffinityPolicyInPD(jobCtx, tblInfo, groupIDs, args.Policy); err != nil {
+		if !affinity.IsRetryablePolicyError(err) {
+			job.State = model.JobStateCancelled
+		}
+		return ver, errors.Trace(err)
+	}
+
+	// Bump the schema version and table UpdateTS to complete the DDL job,
+	// while keeping the affinity table options unchanged.
+	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
+	if err != nil {
+		return ver, errors.Trace(err)
+	}
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
 	return ver, nil
 }
@@ -2382,6 +2630,8 @@ func (w *worker) onRefreshMaterializedViewCompleteOutOfPlaceCutover(jobCtx *jobC
 	if err := asyncNotifyEvent(jobCtx, notifier.NewMViewRefreshOutOfPlaceCutoverEvent(newMViewTblInfo, oldMViewTblInfo, newMLog, oldMLog), job, noSubJob, w.sess); err != nil {
 		return ver, errors.Trace(err)
 	}
+	args.OldMViewHasAffinity = oldMViewTblInfo.Affinity != nil
+	job.FillArgs(args)
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, newMViewTblInfo)
 	return ver, nil
 }
@@ -2439,9 +2689,6 @@ func (w *worker) migrateMViewRefreshInfoForOutOfPlaceCutover(
 	if ctx == nil {
 		ctx = w.workCtx
 	}
-	// SQL statement commits release mutations into the transaction buffer, so
-	// later cutover errors must roll back the entire DDL transaction.
-	jobCtx.mustRollbackTxnOnError = true
 
 	oldRows, err := w.sess.Execute(
 		ctx,

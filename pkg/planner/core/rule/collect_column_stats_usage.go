@@ -18,6 +18,7 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/planner/cardinality"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/util/filter"
@@ -41,7 +42,16 @@ type columnStatsUsageCollector struct {
 	// For example, in `select count(distinct a, b) as e from t`, the count of column `e` is calculated as `max(ndv(t.a), ndv(t.b))` if
 	// we don't know `ndv(t.a, t.b)`(see (*LogicalAggregation).DeriveStats and getColsNDV for details). So when calculating the statistics
 	// of column `e`, we may use the statistics of column `t.a` and `t.b`.
-	colMap map[int64]map[model.TableItemID]struct{}
+	// The value is true when the table column is there only as the base column
+	// of a virtual generated column (see cardinality.VirtualColumnBaseColumn).
+	colMap map[int64]map[model.TableItemID]bool
+	// baseOnlyCols records the predicate columns that are there only as base
+	// columns of virtual generated columns. Only their own statistics are used,
+	// so they don't need the statistics of their indexes, or of the virtual
+	// columns over them.
+	baseOnlyCols map[model.TableItemID]struct{}
+	// directCols records the other predicate columns.
+	directCols map[model.TableItemID]struct{}
 	// cols is used to store columns collected from expressions and saves some allocation.
 	cols []*expression.Column
 
@@ -70,7 +80,9 @@ func newColumnStatsUsageCollector(collectIndexPruningCols bool) *columnStatsUsag
 		tblID2PartitionIDs:   make(map[int64][]int64),
 	}
 	collector.predicateCols = make(map[model.TableItemID]bool)
-	collector.colMap = make(map[int64]map[model.TableItemID]struct{})
+	collector.colMap = make(map[int64]map[model.TableItemID]bool)
+	collector.baseOnlyCols = make(map[model.TableItemID]struct{})
+	collector.directCols = make(map[model.TableItemID]struct{})
 	if collectIndexPruningCols {
 		collector.interestingColsByDS = make(map[*logicalop.DataSource][]*expression.Column)
 		collector.colSet = make(map[int64]struct{})
@@ -84,7 +96,15 @@ func (c *columnStatsUsageCollector) addPredicateColumn(col *expression.Column, n
 		// It may happen if some leaf of logical plan is LogicalMemTable/LogicalShow/LogicalShowDDLJobs.
 		return
 	}
-	for tblColID := range tblColIDs {
+	for tblColID, baseOnly := range tblColIDs {
+		if baseOnly {
+			if _, ok := c.directCols[tblColID]; !ok {
+				c.baseOnlyCols[tblColID] = struct{}{}
+			}
+		} else {
+			c.directCols[tblColID] = struct{}{}
+			delete(c.baseOnlyCols, tblColID)
+		}
 		fullLoad, found := c.predicateCols[tblColID]
 		// It's already marked as full stats. Skip it.
 		if fullLoad {
@@ -107,7 +127,7 @@ func (c *columnStatsUsageCollector) addPredicateColumnsFromExpressions(list []ex
 
 func (c *columnStatsUsageCollector) updateColMap(col *expression.Column, relatedCols []*expression.Column) {
 	if _, ok := c.colMap[col.UniqueID]; !ok {
-		c.colMap[col.UniqueID] = map[model.TableItemID]struct{}{}
+		c.colMap[col.UniqueID] = map[model.TableItemID]bool{}
 	}
 	for _, relatedCol := range relatedCols {
 		tblColIDs, ok := c.colMap[relatedCol.UniqueID]
@@ -115,8 +135,10 @@ func (c *columnStatsUsageCollector) updateColMap(col *expression.Column, related
 			// It may happen if some leaf of logical plan is LogicalMemTable/LogicalShow/LogicalShowDDLJobs.
 			continue
 		}
-		for tblColID := range tblColIDs {
-			c.colMap[col.UniqueID][tblColID] = struct{}{}
+		for tblColID, baseOnly := range tblColIDs {
+			if prev, ok := c.colMap[col.UniqueID][tblColID]; !ok || prev {
+				c.colMap[col.UniqueID][tblColID] = baseOnly
+			}
 		}
 	}
 }
@@ -146,7 +168,13 @@ func (c *columnStatsUsageCollector) collectPredicateColumnsForDataSource(askedCo
 			continue
 		}
 		tblColID := model.TableItemID{TableID: tblID, ID: col.ID, IsIndex: false}
-		c.colMap[col.UniqueID] = map[model.TableItemID]struct{}{tblColID: {}}
+		c.colMap[col.UniqueID] = map[model.TableItemID]bool{tblColID: false}
+		// A virtual generated column has no statistics of its own. Conditions on
+		// one that reads a single stored column are estimated from that column's
+		// statistics (see cardinality.VirtualColumnBaseColumn), so load them too.
+		if base := cardinality.VirtualColumnBaseColumn(col); base != nil && base.ID > 0 {
+			c.colMap[col.UniqueID][model.TableItemID{TableID: tblID, ID: base.ID, IsIndex: false}] = true
+		}
 	}
 	// record the asked column group specific for each datasource table, which will be checked and converted to index needed in collectSyncIndices.
 	for _, group := range askedColGroups {
@@ -419,12 +447,15 @@ func (c *columnStatsUsageCollector) collectFromPlan(askedColGroups [][]*expressi
 // each partition's physical table ID is recorded in tblID2PartitionIDs.
 // Third return value: the visited partition IDs. Used for static partition pruning.
 // Forth return value: the number of operators in the logical plan.
+// Fifth return value: the predicate columns that are there only as base columns of virtual generated columns, which
+// need only their own statistics.
 // TODO: remove the third return value when the static partition pruning is totally deprecated.
 func CollectColumnStatsUsage(lp base.LogicalPlan) (
 	map[model.TableItemID]bool,
 	*intset.FastIntSet,
 	map[int64][]int64,
 	uint64,
+	map[model.TableItemID]struct{},
 ) {
 	// Check if we need to collect index pruning columns
 	threshold := lp.SCtx().GetSessionVars().OptIndexPruneThreshold
@@ -448,5 +479,5 @@ func CollectColumnStatsUsage(lp base.LogicalPlan) (
 		}
 	}
 
-	return collector.predicateCols, collector.visitedLogicalTblIDs, collector.tblID2PartitionIDs, collector.operatorNum
+	return collector.predicateCols, collector.visitedLogicalTblIDs, collector.tblID2PartitionIDs, collector.operatorNum, collector.baseOnlyCols
 }
