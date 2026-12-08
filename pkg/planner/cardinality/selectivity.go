@@ -158,7 +158,7 @@ func Selectivity(
 	}
 	id2Paths := make(map[int64]*planutil.AccessPath)
 	for _, path := range filledPaths {
-		// Index merge path and table path don't have an index.
+		// Index merge and integer handle paths have no associated index.
 		if path.Index == nil {
 			continue
 		}
@@ -188,11 +188,36 @@ func Selectivity(
 			})
 			continue
 		}
-		idxCols := findPrefixOfIndexByCol(ctx, extractedCols, coll.Idx2ColUniqueIDs[id], id2Paths[idxStats.ID])
+		path := id2Paths[idxStats.ID]
+		colIDs := coll.Idx2ColUniqueIDs[id]
+		rebuildCommonHandle := path != nil && path.IsCommonHandlePath && len(path.IdxCols) == 0
+		if rebuildCommonHandle {
+			// The table path is filled after this estimate. Rebuild its ranges
+			// using only full-length leading columns: truncated bounds cannot
+			// be compared with the full values in column statistics.
+			path = nil
+		}
+		idxCols := findPrefixOfIndexByCol(ctx, extractedCols, colIDs, path)
 		if len(idxCols) > 0 {
+			// Without usable primary-key statistics, keep the existing column
+			// estimate instead of introducing a pseudo index estimate here.
+			if rebuildCommonHandle && (coll.Pseudo || idxStats.TotalRowCount() == 0) {
+				continue
+			}
 			lengths := make([]int, 0, len(idxCols))
 			for i := 0; i < len(idxCols) && i < len(idxStats.Info.Columns); i++ {
-				lengths = append(lengths, idxStats.Info.Columns[i].Length)
+				length := idxInfo.Columns[i].Length
+				if rebuildCommonHandle {
+					length = planutil.IndexColumnLength(idxInfo.Columns[i], idxCols[i])
+					if length != types.UnspecifiedLength {
+						idxCols = idxCols[:i]
+						break
+					}
+				}
+				lengths = append(lengths, length)
+			}
+			if len(idxCols) == 0 {
+				continue
 			}
 			// The found columns can outnumber the columns held by the index, because the handle is
 			// appended to the index key when storing index data to key-value store:
@@ -212,7 +237,7 @@ func Selectivity(
 				lengths = append(lengths, types.UnspecifiedLength)
 			}
 			maskCovered, ranges, partCover, minAccessCondsForDNFCond, err :=
-				getMaskAndRanges(ctx, remainedExprs, ranger.IndexRangeType, lengths, id2Paths[idxStats.ID], idxCols...)
+				getMaskAndRanges(ctx, remainedExprs, ranger.IndexRangeType, lengths, path, idxCols...)
 			if err != nil {
 				return 0, errors.Trace(err)
 			}
