@@ -96,14 +96,11 @@ func testDumpServiceSessionParams(t *testing.T, server *servertestkit.TidbTestSu
 	paths := append([]string{filepath.Join(serviceDir, "parity.t-schema.sql")}, parityDataFiles(t, serviceDir, ".sql")...)
 	for _, path := range paths {
 		dbt.MustExec("set time_zone='+00:00', sql_mode=default")
-		file, err := os.ReadFile(path)
-		require.NoError(t, err)
-		for _, statement := range strings.Split(strings.TrimSpace(string(file)), ";\n") {
-			dbt.MustExec(statement)
-		}
-		var zone string
-		require.NoError(t, db.QueryRow("select @@time_zone").Scan(&zone))
+		restoreDumpServiceSQLFile(t, dbt, path)
+		var zone, mode string
+		require.NoError(t, db.QueryRow("select @@time_zone, @@sql_mode").Scan(&zone, &mode))
 		require.Equal(t, "+08:00", zone)
+		require.Contains(t, strings.Split(mode, ","), "STRICT_TRANS_TABLES")
 	}
 	dbt.MustExec("set time_zone='+00:00'")
 	var observed, added string
@@ -121,6 +118,15 @@ func testDumpServiceSessionParams(t *testing.T, server *servertestkit.TidbTestSu
 	sqlRows, kvRows = dumpParityOutputs(t, server, csv, editCSV, editCSV)
 	require.Equal(t, sqlRows, kvRows)
 	require.Contains(t, strings.Join(kvRows, "\n"), "\xd6\xd0\xce\xc4")
+}
+
+func restoreDumpServiceSQLFile(t *testing.T, dbt *testkit.DBTestKit, path string) {
+	t.Helper()
+	file, err := os.ReadFile(path)
+	require.NoError(t, err)
+	for _, statement := range strings.Split(strings.TrimSpace(string(file)), ";\n") {
+		dbt.MustExec(statement)
+	}
 }
 
 func testDumpServiceColumnFilter(t *testing.T, server *servertestkit.TidbTestSuite) {
@@ -182,8 +188,11 @@ func testDumpServiceColumnFilter(t *testing.T, server *servertestkit.TidbTestSui
 					require.NotContains(t, createTableConstraintNames(schema), "secret_idx")
 					untouched, err := os.ReadFile(filepath.Join(dir, "parity.untouched-schema.sql"))
 					require.NoError(t, err)
-					require.Contains(t, string(untouched), "`secret`")
-					return append(rows, schemaSQL, string(untouched))
+					untouchedStart := strings.Index(string(untouched), "CREATE TABLE")
+					require.GreaterOrEqual(t, untouchedStart, 0)
+					untouchedSQL := string(untouched[untouchedStart:])
+					require.Contains(t, untouchedSQL, "`secret`")
+					return append(rows, schemaSQL, untouchedSQL)
 				}
 				editConfig := func(conf *Config) {
 					conf.NoSchemas = noSchemas
@@ -201,17 +210,18 @@ func testDumpServiceColumnFilter(t *testing.T, server *servertestkit.TidbTestSui
 	}
 }
 
-// Compare import-session settings in every SQL data and schema file against a
-// normal MySQL-protocol export, regardless of the number of data chunks.
+// Check the shared preamble in every SQL file and replay files in a session
+// initialized with a conflicting escaping mode.
 func testDumpServiceSQLPreamble(t *testing.T, server *servertestkit.TidbTestSuite) {
 	db, err := sql.Open("mysql", server.GetDSN())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	db.SetMaxOpenConns(1)
 	dbt := testkit.NewDBTestKit(t, db)
 	dbt.MustExec("create database parity")
 	t.Cleanup(func() { dbt.MustExec("drop database parity") })
-	dbt.MustExec("create table parity.t (id int primary key)")
-	dbt.MustExec("insert into parity.t values (1), (2)")
+	dbt.MustExec(`create table parity.t (id int primary key, word varchar(32) default 'schema\nvalue')`)
+	dbt.MustExec(`insert into parity.t values (1, 'line\\nquote''end'), (2, 'plain')`)
 
 	format := dumpServiceParityFormat{
 		fileType: FileFormatSQLTextString,
@@ -238,6 +248,40 @@ func testDumpServiceSQLPreamble(t *testing.T, server *servertestkit.TidbTestSuit
 	}
 	sqlOutput, serviceOutput := dumpParityOutputs(t, server, format, nil, nil)
 	require.Equal(t, sqlOutput, serviceOutput)
+
+	for _, testCase := range []struct {
+		name            string
+		escapeBackslash bool
+		dataSessionMode string
+	}{
+		{name: "backslash_escaping", escapeBackslash: true, dataSessionMode: "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES"},
+		{name: "quote_doubling", escapeBackslash: false, dataSessionMode: "STRICT_TRANS_TABLES"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			var serviceDir string
+			dumpParityOutputs(t, server, format, nil, func(conf *Config) {
+				serviceDir = conf.OutputDirPath
+				conf.EscapeBackslash = testCase.escapeBackslash
+			})
+			importer := testkit.NewDBTestKit(t, db)
+			importer.MustExec("create database parity_restore")
+			t.Cleanup(func() { importer.MustExec("drop database parity_restore") })
+			importer.MustExec("use parity_restore")
+			importer.MustExec("set sql_mode='STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES'")
+			restoreDumpServiceSQLFile(t, importer, filepath.Join(serviceDir, "parity.t-schema.sql"))
+			for _, path := range parityDataFiles(t, serviceDir, ".sql") {
+				importer.MustExec("set sql_mode=?", testCase.dataSessionMode)
+				restoreDumpServiceSQLFile(t, importer, path)
+			}
+			importer.MustExec("insert into parity_restore.t (id) values (3)")
+			var value, mode string
+			require.NoError(t, db.QueryRow("select word, @@sql_mode from parity_restore.t where id=1").Scan(&value, &mode))
+			require.Equal(t, `line\nquote'end`, value)
+			require.Contains(t, strings.Split(mode, ","), "STRICT_TRANS_TABLES")
+			require.NoError(t, db.QueryRow("select word from parity_restore.t where id=3").Scan(&value))
+			require.Equal(t, "schema\nvalue", value)
+		})
+	}
 }
 
 // Compare driver-derived types and serialized values, including numeric limits,

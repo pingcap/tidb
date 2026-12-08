@@ -85,10 +85,11 @@
 // use the export time zone.
 //
 // SQL schema and data files carry the ordinary TiDB preamble, which disables
-// FOREIGN_KEY_CHECKS and sets NAMES binary in the importing session. When the
-// export uses ANSI_QUOTES, the preamble enables that mode for restore.
-// Configure the same SQL mode for import tools that parse schema files before
-// executing their session directives.
+// FOREIGN_KEY_CHECKS and sets NAMES binary in the importing session. Schema
+// files enable backslash escaping and carry ANSI_QUOTES when the export uses
+// it. SQL data files set the escaping mode to match --escape-backslash. Other
+// SQL modes are preserved. Configure matching modes for import tools that
+// parse SQL files before executing their session directives.
 // NO_BACKSLASH_ESCAPES requires --no-schemas because SHOW CREATE can emit
 // backslash-escaped literals. character_set_results may change CSV row encoding.
 // SQL and Parquet data files require a UTF-8 result charset.

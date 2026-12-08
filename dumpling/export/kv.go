@@ -34,15 +34,11 @@ import (
 
 func configureDumpServiceSession(d *Dumper) error {
 	conf := d.conf
-	d.kvPreamble = getSpecialComments(conf.ServerInfo.ServerType)
-	if len(conf.SessionParams) == 0 {
-		return nil
-	}
 	params, err := kvsource.NewSessionParams(conf.SessionParams)
 	if err != nil {
 		return err
 	}
-	if !conf.NoData && conf.FileType != FileFormatCSVString {
+	if len(conf.SessionParams) > 0 && !conf.NoData && conf.FileType != FileFormatCSVString {
 		switch params.ResultCharset {
 		case charset.CharsetUTF8, charset.CharsetUTF8MB4:
 		default:
@@ -52,25 +48,40 @@ func configureDumpServiceSession(d *Dumper) error {
 	if !conf.NoSchemas && params.SQLMode.HasNoBackslashEscapesMode() {
 		return errors.New("--dump-service schema files do not support NO_BACKSLASH_ESCAPES in sql_mode")
 	}
-	if !conf.NoSchemas || (!conf.NoData && conf.FileType == FileFormatSQLTextString) {
-		// Forward explicit time_zone for TIMESTAMP literals and ANSI_QUOTES for
-		// SHOW CREATE identifiers. Other restore settings can still affect replay,
-		// such as NO_BACKSLASH_ESCAPES when parsing backslash-escaped literals.
-		preamble := slices.Clone(d.kvPreamble)
-		if params.TimeZone != "" {
-			if strings.EqualFold(params.TimeZone, "SYSTEM") || params.TimeZone == "Local" {
-				return errors.New("--dump-service SQL files require an explicit time_zone offset or zone name")
-			}
-			// Encode the name as a literal that is independent of the importing session's SQL mode.
-			preamble = append(preamble, fmt.Sprintf("/*!40103 SET TIME_ZONE=CONVERT(X'%x' USING utf8mb4) */;", params.TimeZone))
-		}
-		if params.SQLMode.HasANSIQuotesMode() {
-			preamble = append(preamble, "/*!40101 SET SQL_MODE='ANSI_QUOTES' */;")
-		}
-		d.kvPreamble = preamble
-	}
 	d.kvSession = params
+	dumpsSQLData := !conf.NoData && conf.FileType == FileFormatSQLTextString
+	if conf.NoSchemas && !dumpsSQLData {
+		return nil
+	}
+	preamble := getSpecialComments(conf.ServerInfo.ServerType)
+	if params.TimeZone != "" {
+		if strings.EqualFold(params.TimeZone, "SYSTEM") || params.TimeZone == "Local" {
+			return errors.New("--dump-service SQL files require an explicit time_zone offset or zone name")
+		}
+		// Encode the name as a literal that is independent of the importing session's SQL mode.
+		preamble = append(slices.Clone(preamble), fmt.Sprintf("/*!40103 SET TIME_ZONE=CONVERT(X'%x' USING utf8mb4) */;", params.TimeZone))
+	}
+	if !conf.NoSchemas {
+		// SHOW CREATE escapes literals with backslashes and can quote identifiers with double quotes.
+		d.kvSchemaPreamble = append(slices.Clone(preamble), restoreSQLMode(true, params.SQLMode.HasANSIQuotesMode()))
+	}
+	if dumpsSQLData {
+		// The INSERT writer uses the configured escaping and always quotes identifiers with backticks.
+		d.kvDataPreamble = append(slices.Clone(preamble), restoreSQLMode(conf.EscapeBackslash, false))
+	}
 	return nil
+}
+
+// restoreSQLMode adjusts the bits needed to parse the dump and preserves the other restore modes.
+func restoreSQLMode(escapeBackslash, ansiQuotes bool) string {
+	mode := "TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.SQL_MODE, ','), ',NO_BACKSLASH_ESCAPES,', ','))"
+	if !escapeBackslash {
+		mode = "CONCAT_WS(',', NULLIF(" + mode + ", ''), 'NO_BACKSLASH_ESCAPES')"
+	}
+	if ansiQuotes {
+		mode = "CONCAT_WS(',', NULLIF(" + mode + ", ''), IF(FIND_IN_SET('ANSI_QUOTES', @@SESSION.SQL_MODE), NULL, 'ANSI_QUOTES'))"
+	}
+	return "/*!40101 SET SQL_MODE=" + mode + " */;"
 }
 
 type kvTableMeta struct {
@@ -259,7 +270,7 @@ func (d *Dumper) prepareKVTableMeta(reader tidbmeta.Reader, databases []kvDataba
 				columns = selected
 				filteredTables[key] = true
 			}
-			meta := newKVTableMeta(key.db, table, columns, d.kvPreamble)
+			meta := newKVTableMeta(key.db, table, columns, d.kvDataPreamble)
 			if !d.conf.NoSchemas {
 				meta.create, err = kvsource.CreateTableSQL(reader, entry.database, table, d.kvSession)
 				if err != nil {
@@ -346,7 +357,7 @@ func (d *Dumper) prepareKVDump() (_ *dumpSource, prepareErr error) {
 	return &dumpSource{
 		newWriter: func(tctx *tcontext.Context, id int64) (*Writer, error) {
 			writer := NewWriter(tctx, id, d.conf, nil, d.extStore, d.metrics)
-			writer.schemaPreamble = d.kvPreamble
+			writer.schemaPreamble = d.kvSchemaPreamble
 			writer.rebuildConnFn = func(conn *sql.Conn, _ bool) (*sql.Conn, error) { return conn, nil }
 			return writer, nil
 		},
