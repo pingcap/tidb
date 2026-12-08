@@ -150,6 +150,82 @@ impl<'a> DeserializeHelper<'a> {
             mem_delta
         })
     }
+
+    /// Go `deserializeInt64Set`: each value inserted, answering the memory
+    /// the inserts report.
+    pub(crate) fn deserialize_int64_set(&mut self, mut insert: impl FnMut(i64) -> i64) -> Option<i64> {
+        self.next_row(|pab| {
+            let mut mem_delta = 0;
+            for _ in 0..pab.read_int() {
+                mem_delta += insert(pab.read_i64());
+            }
+            mem_delta
+        })
+    }
+
+    /// Go `deserializeFloat64Set`.
+    pub(crate) fn deserialize_float64_set(&mut self, mut insert: impl FnMut(f64) -> i64) -> Option<i64> {
+        self.next_row(|pab| {
+            let mut mem_delta = 0;
+            for _ in 0..pab.read_int() {
+                mem_delta += insert(pab.read_f64());
+            }
+            mem_delta
+        })
+    }
+
+    /// Go `deserializePartialResult4AvgDistinctDecimal` /
+    /// `deserializePartialResult4SumDistinctDecimal`'s loop.
+    pub(crate) fn deserialize_string_decimal_map(
+        &mut self,
+        mut insert: impl FnMut(tidb_goruntime::GoString, tidb_datatype::MyDecimal) -> i64,
+    ) -> Option<i64> {
+        self.next_row(|pab| {
+            let mut mem_delta = 0;
+            for _ in 0..pab.read_int() {
+                let key = pab.read_string();
+                let val = pab.read_my_decimal();
+                mem_delta += insert(key, val);
+            }
+            mem_delta
+        })
+    }
+
+    /// Go `deserializePartialResult4VarPopFloat64`.
+    pub(crate) fn deserialize_partial_result_4_var_pop_float64(&mut self) -> Option<crate::func_varpop::PartialResult4VarPopFloat64> {
+        self.next_row(|pab| crate::func_varpop::PartialResult4VarPopFloat64 {
+            count: pab.read_i64(),
+            sum: pab.read_f64(),
+            variance: pab.read_f64(),
+        })
+    }
+
+    /// Go `deserializePartialResult4GroupConcatDistinct`'s loop.
+    pub(crate) fn deserialize_partial_result_4_group_concat_distinct(
+        &mut self,
+        mut insert: impl FnMut(tidb_goruntime::GoString, tidb_goruntime::GoString) -> i64,
+    ) -> Option<i64> {
+        self.next_row(|pab| {
+            let mut mem_delta = 0;
+            for _ in 0..pab.read_int() {
+                let key = pab.read_string();
+                let val = pab.read_string();
+                mem_delta += insert(key, val);
+            }
+            mem_delta
+        })
+    }
+
+    /// Go `deserializeStringSet`.
+    pub(crate) fn deserialize_string_set(&mut self, mut insert: impl FnMut(tidb_goruntime::GoString) -> i64) -> Option<i64> {
+        self.next_row(|pab| {
+            let mut mem_delta = 0;
+            for _ in 0..pab.read_int() {
+                mem_delta += insert(pab.read_string());
+            }
+            mem_delta
+        })
+    }
 }
 
 #[cfg(test)]

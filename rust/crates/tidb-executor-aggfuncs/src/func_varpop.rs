@@ -24,7 +24,8 @@ use tidb_chunk::row::Row;
 use tidb_driver_error::ExecError;
 use tidb_set::Float64SetWithMemoryUsage;
 
-use crate::agg_func::{partial, AggFuncUpdateContext, BaseAggFunc, PartialResult};
+use crate::agg_func::{deserialize_partial_result_common, partial, AggFuncUpdateContext, BaseAggFunc, PartialResult};
+use crate::spill_serialize_helper::SerializeHelper;
 use crate::func_sum::eval_real;
 
 /// Go `DefPartialResult4VarPopFloat64Size`.
@@ -49,7 +50,7 @@ pub struct PartialResult4VarPopFloat64 {
 
 /// Go `partialResult4VarPopDistinctFloat64`.
 pub struct PartialResult4VarPopDistinctFloat64 {
-    val_set: Float64SetWithMemoryUsage,
+    pub(crate) val_set: Float64SetWithMemoryUsage,
 }
 
 /// Go `calculateIntermediate`.
@@ -194,6 +195,13 @@ macro_rules! var_pop {
             fn merge_partial_result(&self, _sctx: &$crate::agg_func::AggFuncUpdateContext, src: &mut $crate::agg_func::PartialResult, dst: &mut $crate::agg_func::PartialResult) -> Result<i64, tidb_driver_error::ExecError> {
                 Ok($crate::func_varpop::merge_var_pop(src, dst))
             }
+            fn serialize_partial_result(&self, pr: &mut $crate::agg_func::PartialResult, chk: &mut tidb_chunk::chunk::Chunk, spill_helper: &mut $crate::spill_serialize_helper::SerializeHelper) {
+                $crate::func_varpop::serialize_var_pop(&self.0, pr, chk, spill_helper);
+            }
+
+            fn deserialize_partial_result(&self, src: &tidb_chunk::chunk::Chunk) -> (Vec<$crate::agg_func::PartialResult>, i64) {
+                $crate::func_varpop::deserialize_var_pop(&self.0, src)
+            }
         }
     };
 }
@@ -230,10 +238,49 @@ macro_rules! var_pop_distinct {
                 assert!($merges, "Not implemented");
                 Ok($crate::func_varpop::merge_var_pop_distinct(src, dst))
             }
+            fn serialize_partial_result(&self, pr: &mut $crate::agg_func::PartialResult, chk: &mut tidb_chunk::chunk::Chunk, spill_helper: &mut $crate::spill_serialize_helper::SerializeHelper) {
+                $crate::func_varpop::serialize_var_pop_distinct(&self.0, pr, chk, spill_helper);
+            }
+
+            fn deserialize_partial_result(&self, src: &tidb_chunk::chunk::Chunk) -> (Vec<$crate::agg_func::PartialResult>, i64) {
+                $crate::func_varpop::deserialize_var_pop_distinct(&self.0, src)
+            }
         }
     };
 }
 pub(crate) use var_pop_distinct;
+
+/// Go `varPop4Float64.SerializePartialResult`.
+pub(crate) fn serialize_var_pop(e: &BaseVarPopAggFunc, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+    let p = *partial::<PartialResult4VarPopFloat64>(pr);
+    chk.append_bytes(e.base.ordinal, spill_helper.serialize_partial_result_4_var_pop_float64(&p));
+}
+
+/// Go `varPop4Float64.DeserializePartialResult`.
+pub(crate) fn deserialize_var_pop(e: &BaseVarPopAggFunc, src: &Chunk) -> (Vec<PartialResult>, i64) {
+    deserialize_partial_result_common(src, e.base.ordinal, |helper| {
+        let (mut pr, mem_delta) = alloc_var_pop();
+        *partial::<PartialResult4VarPopFloat64>(&mut pr) = helper.deserialize_partial_result_4_var_pop_float64()?;
+        Some((pr, mem_delta))
+    })
+}
+
+/// Go `varPopOriginal4DistinctFloat64.SerializePartialResult`.
+pub(crate) fn serialize_var_pop_distinct(e: &BaseVarPopAggFunc, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+    let p = partial::<PartialResult4VarPopDistinctFloat64>(pr);
+    let buf = spill_helper.serialize_float64_set(p.val_set.len(), p.val_set.iter());
+    chk.append_bytes(e.base.ordinal, buf);
+}
+
+/// Go `varPopOriginal4DistinctFloat64.DeserializePartialResult`.
+pub(crate) fn deserialize_var_pop_distinct(e: &BaseVarPopAggFunc, src: &Chunk) -> (Vec<PartialResult>, i64) {
+    deserialize_partial_result_common(src, e.base.ordinal, |helper| {
+        let (mut pr, mem_delta) = alloc_var_pop_distinct();
+        let p = partial::<PartialResult4VarPopDistinctFloat64>(&mut pr);
+        let data_mem_delta = helper.deserialize_float64_set(|val| p.val_set.insert(val))?;
+        Some((pr, mem_delta + data_mem_delta))
+    })
+}
 
 pub(crate) fn alloc_var_pop() -> (PartialResult, i64) {
     (Box::new(PartialResult4VarPopFloat64::default()), DEF_PARTIAL_RESULT_4_VAR_POP_FLOAT64_SIZE)

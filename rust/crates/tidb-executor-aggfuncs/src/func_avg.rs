@@ -63,12 +63,12 @@ pub struct PartialResult4AvgFloat64 {
 
 /// Go `partialResult4AvgDistinctDecimal`.
 pub struct PartialResult4AvgDistinctDecimal {
-    val_set: StringToDecimalMapWithMemoryUsage,
+    pub(crate) val_set: StringToDecimalMapWithMemoryUsage,
 }
 
 /// Go `partialResult4AvgDistinctFloat64`.
 pub struct PartialResult4AvgDistinctFloat64 {
-    val_set: Float64SetWithMemoryUsage,
+    pub(crate) val_set: Float64SetWithMemoryUsage,
 }
 
 /// Go `EvalInt` of a partial average's count argument.
@@ -299,6 +299,26 @@ impl BaseAvgDistinct4Decimal {
         append_decimal_average(&self.base, sctx, &sum, count, chk)
     }
 
+    /// Go `SerializePartialResult`.
+    fn serialize(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+        let p = partial::<PartialResult4AvgDistinctDecimal>(pr);
+        let buf = spill_helper.serialize_string_decimal_map(p.val_set.len(), p.val_set.iter().map(|(key, val)| (key, &**val)));
+        chk.append_bytes(self.base.ordinal, buf);
+    }
+
+    /// Go `DeserializePartialResult` / `deserializeForSpill`.
+    fn deserialize(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            let (mut pr, mem_delta) = self.alloc();
+            let p = partial::<PartialResult4AvgDistinctDecimal>(&mut pr);
+            let data_mem_delta = helper.deserialize_string_decimal_map(|key, val| {
+                let key_len = key.len() as i64;
+                p.val_set.insert(key, Box::new(val)) + key_len + MYDECIMAL_STRUCT_SIZE as i64
+            })?;
+            Some((pr, mem_delta + data_mem_delta))
+        })
+    }
+
     fn merge(&self, src: &mut PartialResult, dst: &mut PartialResult) -> i64 {
         let source: Vec<(GoString, MyDecimal)> = partial::<PartialResult4AvgDistinctDecimal>(src)
             .val_set
@@ -514,6 +534,23 @@ impl BaseAvgDistinct4Float64 {
         Ok(())
     }
 
+    /// Go `SerializePartialResult`.
+    fn serialize(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+        let p = partial::<PartialResult4AvgDistinctFloat64>(pr);
+        let buf = spill_helper.serialize_float64_set(p.val_set.len(), p.val_set.iter());
+        chk.append_bytes(self.base.ordinal, buf);
+    }
+
+    /// Go `DeserializePartialResult` / `deserializeForSpill`.
+    fn deserialize(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            let (mut pr, mem_delta) = self.alloc();
+            let p = partial::<PartialResult4AvgDistinctFloat64>(&mut pr);
+            let data_mem_delta = helper.deserialize_float64_set(|val| p.val_set.insert(val))?;
+            Some((pr, mem_delta + data_mem_delta))
+        })
+    }
+
     fn merge(&self, src: &mut PartialResult, dst: &mut PartialResult) -> i64 {
         let source: Vec<f64> = partial::<PartialResult4AvgDistinctFloat64>(src).val_set.iter().collect();
         let d = partial::<PartialResult4AvgDistinctFloat64>(dst);
@@ -556,6 +593,12 @@ macro_rules! avg_distinct {
             fn append_final_result_2_chunk(&self, sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
                 self.0.append_final(sctx, pr, chk)
             }
+            fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+                self.0.serialize(pr, chk, spill_helper);
+            }
+            fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
+                self.0.deserialize(src)
+            }
         }
 
         impl AggFunc for $original_name {
@@ -570,6 +613,12 @@ macro_rules! avg_distinct {
             }
             fn append_final_result_2_chunk(&self, sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
                 self.0.append_final(sctx, pr, chk)
+            }
+            fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+                self.0.serialize(pr, chk, spill_helper);
+            }
+            fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
+                self.0.deserialize(src)
             }
         }
     };

@@ -212,7 +212,7 @@ impl PartialResult4ApproxCountDistinct {
     }
 
     /// Go `InsertHash64`: no need to rehash, just cast into uint32.
-    fn insert_hash64(&mut self, x: u64) {
+    pub(crate) fn insert_hash64(&mut self, x: u64) {
         self.insert_hash(x as u32);
     }
 

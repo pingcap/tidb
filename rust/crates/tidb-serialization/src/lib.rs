@@ -274,6 +274,16 @@ impl<'a> Cursor<'a> {
         self.bytes.len()
     }
 
+    /// Go `posAndBuf.Buf[posAndBuf.Pos:]`.
+    pub fn remaining(&self) -> &'a [u8] {
+        &self.bytes[self.position..]
+    }
+
+    /// Go `posAndBuf.Pos = int64(len(posAndBuf.Buf) - len(remaining))`.
+    pub fn set_remaining(&mut self, remaining: &[u8]) {
+        self.position = self.bytes.len() - remaining.len();
+    }
+
     fn read_array<const N: usize>(&mut self) -> [u8; N] {
         let end = self.position + N;
         let source = &self.bytes[self.position..end];

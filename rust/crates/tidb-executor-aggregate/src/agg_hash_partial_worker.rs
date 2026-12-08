@@ -52,7 +52,11 @@ pub(crate) struct PartialWorkerSpillState {
     /// Go `partialResultsMapMem`.
     pub(crate) partial_results_map_mem: i64,
     is_spill_prepared: bool,
-    tmp_chks_for_spill: Vec<Chunk>,
+    /// Go `tmpChkForSpill`: one chunk reused across partitions.
+    tmp_chk_for_spill: Option<Chunk>,
+    /// Go `partitionedKeysBuf`: each partition's groups (Go keeps the keys
+    /// and looks the results up; the moved entries are the same groups).
+    partitioned_keys_buf: Vec<Vec<(GoString, Vec<PartialResult>)>>,
     serialize_helpers: SerializeHelper,
     /// Go `spilledChunksIO`.
     pub(crate) spilled_chunks_io: Vec<DataInDiskByChunks>,
@@ -64,7 +68,8 @@ impl PartialWorkerSpillState {
             partial_results_map,
             partial_results_map_mem: 0,
             is_spill_prepared: false,
-            tmp_chks_for_spill: Vec::new(),
+            tmp_chk_for_spill: None,
+            partitioned_keys_buf: Vec::new(),
             serialize_helpers: SerializeHelper::new(),
             spilled_chunks_io: Vec::new(),
         }
@@ -76,8 +81,9 @@ impl PartialWorkerSpillState {
             return;
         }
         let disk_tracker = spill_helper.disk_tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        self.tmp_chk_for_spill = Some(spill_helper.get_new_spill_chunk());
+        self.partitioned_keys_buf = (0..SPILLED_PARTITION_NUM).map(|_| Vec::new()).collect();
         for _ in 0..SPILLED_PARTITION_NUM {
-            self.tmp_chks_for_spill.push(spill_helper.get_new_spill_chunk());
             let io = DataInDiskByChunks::new(spill_helper.spill_chunk_field_types.clone(), "", Arc::clone(&spill_helper.storage));
             if let Some(disk_tracker) = &disk_tracker {
                 io.disk_tracker().attach_to(disk_tracker);
@@ -105,32 +111,61 @@ impl PartialWorkerSpillState {
 
     fn spill_data_to_disk_impl(&mut self, agg_funcs: &[Box<dyn AggFunc>], spill_helper: &ParallelHashAggSpillHelper) -> Result<(), ExecError> {
         self.prepare_for_spill(spill_helper);
+        let result = self.spill_partitions(agg_funcs);
+        // Go's deferred cleanup of `partitionedKeysBuf`.
+        for keys in &mut self.partitioned_keys_buf {
+            keys.clear();
+        }
+        result
+    }
+
+    /// Go `spillDataToDiskImpl`'s loop: each mapper's groups bucketed by
+    /// partition (`murmur3(key) % 256`), then one partition at a time
+    /// through the shared tmp chunk, which is spilled when full or past
+    /// [`SPILL_CHUNK_SIZE_THRESHOLD`] and flushed before the next partition.
+    fn spill_partitions(&mut self, agg_funcs: &[Box<dyn AggFunc>]) -> Result<(), ExecError> {
         let to_exec = |error: tidb_chunk::chunk_in_disk::DiskError| ExecError::internal(error.to_string());
         let maps = std::mem::take(&mut self.partial_results_map);
+        let tmp_chk = self.tmp_chk_for_spill.as_mut().expect("prepared for spill");
         for map in maps {
-            for (key, mut partial_results) in map.into_iter() {
+            for (key, partial_results) in map.into_iter() {
                 let partition_num = tidb_murmur3::sum32(key.as_bytes()) as usize % SPILLED_PARTITION_NUM;
-                // Spill the tmp chunk when it is full.
-                if self.tmp_chks_for_spill[partition_num].is_full() {
-                    self.spilled_chunks_io[partition_num].add(&self.tmp_chks_for_spill[partition_num]).map_err(to_exec)?;
-                    self.tmp_chks_for_spill[partition_num].reset();
-                }
-                // Serialize each function's partial result, then the key.
-                for (i, agg_func) in agg_funcs.iter().enumerate() {
-                    agg_func.serialize_partial_result(&mut partial_results[i], &mut self.tmp_chks_for_spill[partition_num], &mut self.serialize_helpers);
-                }
-                self.tmp_chks_for_spill[partition_num].append_bytes(agg_funcs.len(), key.as_bytes());
+                self.partitioned_keys_buf[partition_num].push((key, partial_results));
             }
-        }
-        // Go `spillRemainingDataToDisk`.
-        for i in 0..SPILLED_PARTITION_NUM {
-            if self.tmp_chks_for_spill[i].num_rows() > 0 {
-                self.spilled_chunks_io[i].add(&self.tmp_chks_for_spill[i]).map_err(to_exec)?;
-                self.tmp_chks_for_spill[i].reset();
+            for (partition_num, keys) in self.partitioned_keys_buf.iter_mut().enumerate() {
+                for (key, mut partial_results) in keys.drain(..) {
+                    // Serialize agg meta data to the tmp chunk.
+                    for (i, agg_func) in agg_funcs.iter().enumerate() {
+                        agg_func.serialize_partial_result(&mut partial_results[i], tmp_chk, &mut self.serialize_helpers);
+                    }
+                    // Append key.
+                    tmp_chk.append_bytes(agg_funcs.len(), key.as_bytes());
+                    // Spill data when the tmp chunk is full or its memory usage exceeds the threshold.
+                    if check_chunk_spill(tmp_chk) {
+                        self.spilled_chunks_io[partition_num].add(tmp_chk).map_err(to_exec)?;
+                        tmp_chk.reset();
+                    }
+                }
+                // Go `spillRemainingDataToDisk`: flush before reusing the tmp
+                // chunk for another partition.
+                if tmp_chk.num_rows() > 0 {
+                    self.spilled_chunks_io[partition_num].add(tmp_chk).map_err(to_exec)?;
+                    tmp_chk.reset();
+                }
             }
         }
         Ok(())
     }
+}
+
+/// Go `SpillChunkSizeThreshold`: the threshold that a chunk needs to be
+/// spilled.
+pub const SPILL_CHUNK_SIZE_THRESHOLD: i64 = 1024 * 1024;
+
+/// Go `CheckChunkSpill`: whether this spill chunk needs to be spilled.
+#[must_use]
+pub fn check_chunk_spill(chk: &Chunk) -> bool {
+    chk.num_rows() > 0 && (chk.used_memory_usage() >= SPILL_CHUNK_SIZE_THRESHOLD || chk.is_full())
 }
 
 /// Go `HashAggPartialWorker`.

@@ -23,7 +23,61 @@ use tidb_datatype::{Datum, MyDecimal, MySqlDuration, Time};
 use tidb_driver_error::ExecError;
 use tidb_selection::Selectable;
 
-use crate::agg_func::{partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult};
+use crate::agg_func::{deserialize_partial_result_common, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult};
+use crate::spill_serialize_helper::SerializeHelper;
+
+/// Go `serializePartialResult4PercentileX` / `deserializePartialResult4PercentileX`'s
+/// per-value encodings.
+trait PercentileSpill: Sized {
+    fn write(&self, buf: &mut Vec<u8>);
+    fn read(pab: &mut tidb_serialization::Cursor<'_>) -> Self;
+}
+
+impl PercentileSpill for i64 {
+    fn write(&self, buf: &mut Vec<u8>) {
+        tidb_serialization::serialize_i64(*self, buf);
+    }
+    fn read(pab: &mut tidb_serialization::Cursor<'_>) -> Self {
+        pab.read_i64()
+    }
+}
+
+impl PercentileSpill for f64 {
+    fn write(&self, buf: &mut Vec<u8>) {
+        tidb_serialization::serialize_f64(*self, buf);
+    }
+    fn read(pab: &mut tidb_serialization::Cursor<'_>) -> Self {
+        pab.read_f64()
+    }
+}
+
+impl PercentileSpill for MyDecimal {
+    fn write(&self, buf: &mut Vec<u8>) {
+        tidb_serialization::serialize_my_decimal(self, buf);
+    }
+    fn read(pab: &mut tidb_serialization::Cursor<'_>) -> Self {
+        pab.read_my_decimal()
+    }
+}
+
+impl PercentileSpill for Time {
+    fn write(&self, buf: &mut Vec<u8>) {
+        tidb_serialization::serialize_time(*self, buf);
+    }
+    fn read(pab: &mut tidb_serialization::Cursor<'_>) -> Self {
+        pab.read_time()
+    }
+}
+
+impl PercentileSpill for MySqlDuration {
+    // Go `SerializeTypesDuration`.
+    fn write(&self, buf: &mut Vec<u8>) {
+        tidb_serialization::serialize_duration(*self, buf);
+    }
+    fn read(pab: &mut tidb_serialization::Cursor<'_>) -> Self {
+        pab.read_duration()
+    }
+}
 
 /// Go `DefSliceSize`.
 const DEF_SLICE_SIZE: i64 = 24;
@@ -86,6 +140,23 @@ impl AggFunc for PercentileNull {
         chk.append_null(self.0.base.ordinal);
         Ok(())
     }
+
+    /// Go `basePercentile.MergePartialResult`.
+    fn merge_partial_result(&self, _sctx: &AggFuncUpdateContext, _src: &mut PartialResult, _dst: &mut PartialResult) -> Result<i64, ExecError> {
+        Ok(0)
+    }
+
+    /// Go `basePercentile.SerializePartialResult`: unsupported input types
+    /// always produce NULL and have no partial state; a NULL cell preserves
+    /// the row count needed by spill restoration.
+    fn serialize_partial_result(&self, _pr: &mut PartialResult, chk: &mut Chunk, _spill_helper: &mut SerializeHelper) {
+        chk.append_null(self.0.base.ordinal);
+    }
+
+    /// Go `basePercentile.DeserializePartialResult`.
+    fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
+        ((0..src.num_rows()).map(|_| Box::new(()) as PartialResult).collect(), 0)
+    }
 }
 
 /// The Go `percentileOriginal4X` types over `partialResult4PercentileX`.
@@ -140,6 +211,33 @@ macro_rules! percentile_original {
                 let ($chk, $ordinal, $v) = (chk, self.0.base.ordinal, &p[index]);
                 $append;
                 Ok(())
+            }
+
+            /// Go `SerializePartialResult`: the count, then each value.
+            fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+                let p = partial::<Vec<$val>>(pr);
+                let buf = spill_helper.encode(|buf| {
+                    tidb_serialization::serialize_int(p.len() as isize, buf);
+                    for item in p.iter() {
+                        PercentileSpill::write(item, buf);
+                    }
+                });
+                chk.append_bytes(self.0.base.ordinal, buf);
+            }
+
+            /// Go `DeserializePartialResult` / `deserializeForSpill`: the
+            /// values charge their element size.
+            fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
+                deserialize_partial_result_common(src, self.0.base.ordinal, |helper| {
+                    let (mut pr, mem_delta) = self.alloc_partial_result();
+                    let values = helper.read_row(|pab| {
+                        let n = pab.read_int();
+                        (0..n).map(|_| <$val as PercentileSpill>::read(pab)).collect::<Vec<$val>>()
+                    })?;
+                    let data_mem_delta = values.len() as i64 * $elem;
+                    *partial::<Vec<$val>>(&mut pr) = values;
+                    Some((pr, mem_delta + data_mem_delta))
+                })
             }
         }
     };

@@ -171,4 +171,80 @@ impl SerializeHelper {
         }
         &self.buf
     }
+
+    /// Go `serializeInt64Set`: the count, then each value.
+    pub(crate) fn serialize_int64_set(&mut self, len: usize, values: impl Iterator<Item = i64>) -> &[u8] {
+        self.buf.clear();
+        util::serialize_int(len as isize, &mut self.buf);
+        for val in values {
+            util::serialize_i64(val, &mut self.buf);
+        }
+        &self.buf
+    }
+
+    /// Go `serializeFloat64Set`.
+    pub(crate) fn serialize_float64_set(&mut self, len: usize, values: impl Iterator<Item = f64>) -> &[u8] {
+        self.buf.clear();
+        util::serialize_int(len as isize, &mut self.buf);
+        for val in values {
+            util::serialize_f64(val, &mut self.buf);
+        }
+        &self.buf
+    }
+
+    /// Go `serializeStringSet`.
+    pub(crate) fn serialize_string_set<'a>(
+        &mut self,
+        len: usize,
+        values: impl Iterator<Item = &'a tidb_goruntime::GoString>,
+    ) -> &[u8] {
+        self.buf.clear();
+        util::serialize_int(len as isize, &mut self.buf);
+        for val in values {
+            util::serialize_string(val, &mut self.buf);
+        }
+        &self.buf
+    }
+
+    /// Go `serializePartialResult4AvgDistinctDecimal` /
+    /// `serializePartialResult4SumDistinctDecimal`: the count, then each
+    /// key and its decimal.
+    pub(crate) fn serialize_string_decimal_map<'a>(
+        &mut self,
+        len: usize,
+        entries: impl Iterator<Item = (&'a tidb_goruntime::GoString, &'a tidb_datatype::MyDecimal)>,
+    ) -> &[u8] {
+        self.buf.clear();
+        util::serialize_int(len as isize, &mut self.buf);
+        for (key, val) in entries {
+            util::serialize_string(key, &mut self.buf);
+            util::serialize_my_decimal(val, &mut self.buf);
+        }
+        &self.buf
+    }
+
+    /// Go `serializePartialResult4VarPopFloat64`.
+    pub(crate) fn serialize_partial_result_4_var_pop_float64(&mut self, value: &crate::func_varpop::PartialResult4VarPopFloat64) -> &[u8] {
+        self.buf.clear();
+        util::serialize_i64(value.count, &mut self.buf);
+        util::serialize_f64(value.sum, &mut self.buf);
+        util::serialize_f64(value.variance, &mut self.buf);
+        &self.buf
+    }
+
+    /// Go `serializePartialResult4GroupConcatDistinct`: the count, then each
+    /// key and its value.
+    pub(crate) fn serialize_partial_result_4_group_concat_distinct<'a>(
+        &mut self,
+        len: usize,
+        entries: impl Iterator<Item = (&'a tidb_goruntime::GoString, &'a tidb_goruntime::GoString)>,
+    ) -> &[u8] {
+        self.buf.clear();
+        util::serialize_int(len as isize, &mut self.buf);
+        for (key, val) in entries {
+            util::serialize_string(key, &mut self.buf);
+            util::serialize_string(val, &mut self.buf);
+        }
+        &self.buf
+    }
 }

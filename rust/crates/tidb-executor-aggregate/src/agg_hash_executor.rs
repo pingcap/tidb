@@ -322,7 +322,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             self.meta.max_chunk_size(),
             self.memory.spill_storage(),
         )?);
-        if is_tracker_enabled && self.enable_parallel_hashagg_spill && !self.has_distinct {
+        if is_tracker_enabled && self.enable_parallel_hashagg_spill {
             let disk_tracker = self.reset_disk_tracker();
             disk_tracker.attach_to(self.memory.stmt_disk_tracker());
             *spill_helper.disk_tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(disk_tracker);
@@ -1449,6 +1449,176 @@ mod finalization_error_tests {
         }
         assert_eq!(spill_files_in(&dir), 0, "util.CheckNoLeakFiles");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Go `buildDistinctHashAggExecutor`: `first_row(col0)`,
+    /// `count(distinct col1)`, `count(distinct col0, col1)`,
+    /// `sum(distinct col1)`, `avg(distinct col1)`, `var_pop(distinct col1)`,
+    /// `stddev_samp(distinct col1)` and `approx_count_distinct(col1)` grouped
+    /// by `col0`, over five partial and five final workers.
+    fn build_distinct_hash_agg_executor(
+        child: KeyValueRows,
+        memory: tidb_variable::mem_quota::StatementMemory,
+    ) -> (HashAggExec<NoColumns>, Vec<FieldType>) {
+        let int_type = FieldType::new(FieldTypeCode::LongLong);
+        let key = Expression::Column(tidb_expr::column::Column::new(0, int_type.clone()));
+        let mut value_column = tidb_expr::column::Column::new(1, int_type.clone());
+        value_column.index = 1;
+        let value = Expression::Column(value_column);
+        let descs = [
+            ("firstrow", vec![key.clone()], false),
+            ("count", vec![value.clone()], true),
+            ("count", vec![key.clone(), value.clone()], true),
+            ("sum", vec![value.clone()], true),
+            ("avg", vec![value.clone()], true),
+            ("var_pop", vec![value.clone()], true),
+            ("stddev_samp", vec![value.clone()], true),
+            ("approx_count_distinct", vec![value.clone()], false),
+        ];
+        let mut partial_agg_funcs = Vec::new();
+        let mut final_agg_funcs = Vec::new();
+        let mut out_types = Vec::new();
+        let mut partial_ordinal = 0;
+        for (i, (name, args, distinct)) in descs.into_iter().enumerate() {
+            let desc = tidb_expression_aggregation::AggFuncDesc::new(&NoColumns, name, args, distinct).unwrap();
+            out_types.push(desc.base.ret_type.clone());
+            let mut ordinal = vec![partial_ordinal];
+            partial_ordinal += 1;
+            if name == "avg" {
+                ordinal.push(partial_ordinal + 1);
+                partial_ordinal += 1;
+            }
+            let (partial_desc, final_desc) = desc.split(&ordinal);
+            partial_agg_funcs.push(tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &partial_desc, i).unwrap());
+            final_agg_funcs.push(tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &final_desc, i).unwrap());
+        }
+        let exec = HashAggExec::new(
+            meta(&out_types),
+            Box::new(child),
+            NoColumns,
+            memory,
+            HashAggExecBuild {
+                partial_agg_funcs,
+                final_agg_funcs,
+                group_by_items: vec![key],
+                default_val: None,
+                is_unparallel_exec: false,
+                has_distinct: true,
+                partial_concurrency: 5,
+                final_concurrency: 5,
+                track_aggregate_memory_usage: true,
+                enable_parallel_hashagg_spill: true,
+            },
+        );
+        (exec, out_types)
+    }
+
+    /// Go `generateDistinctResult` / `executeDistinctCorrectResultTest`'s
+    /// run: every group's row, and whether the run spilled.
+    fn run_distinct(
+        source: &KeyValueRows,
+        memory: tidb_variable::mem_quota::StatementMemory,
+    ) -> (std::collections::BTreeMap<i64, Vec<Datum>>, bool) {
+        let (mut exec, out_types) = build_distinct_hash_agg_executor(source.rewound(), memory);
+        exec.open().unwrap();
+        let mut rows = std::collections::BTreeMap::new();
+        loop {
+            let mut chunk = exec.new_chunk();
+            exec.next(&mut chunk).unwrap();
+            if chunk.num_rows() == 0 {
+                break;
+            }
+            for row in 0..chunk.num_rows() {
+                let datums = chunk.get_row(row).get_datum_row(&out_types);
+                let Datum::Int(key) = datums[0] else { panic!("first_row(col0) is the key: {:?}", datums[0]) };
+                assert!(rows.insert(key, datums).is_none(), "unexpected or duplicate group key {key}");
+            }
+        }
+        let spilled = exec.spill_helper.as_ref().is_some_and(|helper| !helper.is_spilled_chunks_io_empty());
+        exec.close().unwrap();
+        (rows, spilled)
+    }
+
+    /// Go `checkDistinctResult`: exact counts, sums, averages and estimates;
+    /// the variances within Go's tolerance.
+    fn check_distinct_result(
+        expect: &std::collections::BTreeMap<i64, Vec<Datum>>,
+        actual: &std::collections::BTreeMap<i64, Vec<Datum>>,
+    ) {
+        assert_eq!(expect.len(), actual.len(), "row count mismatch");
+        for (key, expected) in expect {
+            let actual = actual.get(key).unwrap_or_else(|| panic!("missing group key {key}"));
+            for col in [1, 2, 3, 4, 7] {
+                assert_eq!(format!("{:?}", expected[col]), format!("{:?}", actual[col]), "key {key} col {col}");
+            }
+            for col in [5, 6] {
+                match (&expected[col], &actual[col]) {
+                    (Datum::Null, Datum::Null) => {}
+                    (Datum::Real(expected_value), Datum::Real(actual_value)) => {
+                        let tolerance = if expected_value.abs() > 1.0 { expected_value.abs() * 1e-12 } else { 1e-6 };
+                        assert!((expected_value - actual_value).abs() <= tolerance, "float mismatch for key {key} col {col}: {expected_value} vs {actual_value}");
+                    }
+                    (expected_value, actual_value) => panic!("null mismatch for key {key} col {col}: {expected_value:?} vs {actual_value:?}"),
+                }
+            }
+        }
+    }
+
+    /// Go `TestDistinctAggGetCorrectResult` (ea373a0d839): a parallel
+    /// DISTINCT HashAgg that spills answers what the unspilled run answers.
+    #[test]
+    fn test_distinct_agg_get_correct_result() {
+        let dir = spill_dir("TestDistinctAggGetCorrectResult");
+        let source = KeyValueRows::generate(50_000, 10_000, 1024);
+        let (result, spilled) = run_distinct(&source, spill_memory(&dir, -1));
+        assert!(!spilled);
+
+        let _slow = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/aggregate/slowSomePartialWorkers",
+            "return(true)",
+        );
+        let (actual, spilled) = run_distinct(&source, spill_memory(&dir, 3_000_000));
+        assert!(spilled);
+        check_distinct_result(&result, &actual);
+        assert_eq!(spill_files_in(&dir), 0, "util.CheckNoLeakFiles");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Go `TestCheckChunkSpill`.
+    #[test]
+    fn test_check_chunk_spill() {
+        use crate::agg_hash_partial_worker::{check_chunk_spill, SPILL_CHUNK_SIZE_THRESHOLD};
+        let field_types = [FieldType::new(FieldTypeCode::VarString)];
+
+        // empty chunk over threshold
+        let memory_usage_per_column = Chunk::new(&field_types, 0, 2).used_memory_usage();
+        let column_num = SPILL_CHUNK_SIZE_THRESHOLD / memory_usage_per_column + 1;
+        let wide_field_types = vec![field_types[0].clone(); column_num as usize];
+        let chk = Chunk::new(&wide_field_types, 0, 2);
+        assert!(chk.used_memory_usage() >= SPILL_CHUNK_SIZE_THRESHOLD);
+        assert_eq!(chk.num_rows(), 0);
+        assert!(!check_chunk_spill(&chk));
+
+        // nonempty chunk over threshold
+        let mut chk = Chunk::new(&field_types, 0, 2);
+        chk.append_bytes(0, &vec![0; SPILL_CHUNK_SIZE_THRESHOLD as usize]);
+        assert_eq!(chk.num_rows(), 1);
+        assert!(!chk.is_full());
+        assert!(check_chunk_spill(&chk));
+
+        // full chunk below threshold
+        let mut chk = Chunk::new(&field_types, 1, 1);
+        chk.append_string(0, "value");
+        assert!(chk.used_memory_usage() < SPILL_CHUNK_SIZE_THRESHOLD);
+        assert!(chk.is_full());
+        assert!(check_chunk_spill(&chk));
+
+        // non-full chunk below threshold
+        let mut chk = Chunk::new(&field_types, 1, 2);
+        chk.append_string(0, "value");
+        assert!(chk.used_memory_usage() < SPILL_CHUNK_SIZE_THRESHOLD);
+        assert!(!chk.is_full());
+        assert!(!check_chunk_spill(&chk));
     }
 
     /// Go `TestRandomFail` / `randomFailTest`: injected panics, errors and

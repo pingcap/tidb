@@ -164,8 +164,10 @@ impl FirstRow {
             (FirstRowKind::Enum, _) => util::serialize_enum(&Default::default(), buf),
             (FirstRowKind::Set, Some(Datum::Set(value, _))) => util::serialize_set(value, buf),
             (FirstRowKind::Set, _) => util::serialize_set(&Default::default(), buf),
-            // Go's `firstRow4VectorFloat32` has no spill encoding.
-            (FirstRowKind::VectorFloat32, _) => panic!("Not implemented"),
+            // Go `serializePartialResult4FirstRowVectorFloat32`: the vector's
+            // own encoding, only when a non-NULL row was kept.
+            (FirstRowKind::VectorFloat32, Some(Datum::VectorFloat32(value))) => value.serialize_to(buf),
+            (FirstRowKind::VectorFloat32, _) => {}
         }
     }
 
@@ -185,7 +187,15 @@ impl FirstRow {
             FirstRowKind::JSON => Datum::Json(pab.read_binary_json()),
             FirstRowKind::Enum => Datum::Enum(pab.read_enum(), collation),
             FirstRowKind::Set => Datum::Set(pab.read_set(), collation),
-            FirstRowKind::VectorFloat32 => panic!("Not implemented"),
+            // Go `deserializeVectorFloat32`.
+            FirstRowKind::VectorFloat32 if got_first_row && !is_null => {
+                let (vector, remaining) = tidb_datatype::deserialize_vector_float32(pab.remaining())
+                    .unwrap_or_else(|error| panic!("{error}"));
+                let vector = vector.clone();
+                pab.set_remaining(remaining);
+                Datum::VectorFloat32(vector)
+            }
+            FirstRowKind::VectorFloat32 => Datum::Null,
         };
         PartialResult4FirstRow {
             is_null,
@@ -460,7 +470,13 @@ impl AggFunc for FirstRow {
         }
         deserialize_partial_result_common(src, self.base.ordinal, |helper| {
             let state = helper.read_row(|pab| self.decode(pab))?;
-            Some((Box::new(state), self.kind.size()))
+            // Go `deserializePartialResult4FirstRowVectorFloat32` charges the
+            // kept vector.
+            let data_mem_delta = match (&self.kind, &state.val) {
+                (FirstRowKind::VectorFloat32, Some(Datum::VectorFloat32(vector))) => vector.estimated_mem_usage() as i64,
+                _ => 0,
+            };
+            Some((Box::new(state), self.kind.size() + data_mem_delta))
         })
     }
 }

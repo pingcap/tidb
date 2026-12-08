@@ -55,7 +55,7 @@ pub struct PartialResult4SumUint64 {
 /// Go `partialResult4SumDistinctInt64` / `...Uint64`: the unsigned one keys
 /// the set by the value's bit pattern.
 pub struct PartialResult4SumDistinctInt64 {
-    val_set: Int64SetWithMemoryUsage,
+    pub(crate) val_set: Int64SetWithMemoryUsage,
 }
 
 /// Go `baseSumIntAggFunc`.
@@ -274,6 +274,23 @@ macro_rules! sum_distinct_int {
                     mem_delta += d.val_set.insert(key);
                 }
                 Ok(mem_delta)
+            }
+
+            /// Go `SerializePartialResult`: `serializeInt64Set`.
+            fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+                let p = partial::<PartialResult4SumDistinctInt64>(pr);
+                let buf = spill_helper.serialize_int64_set(p.val_set.len(), p.val_set.iter().copied());
+                chk.append_bytes(self.0.base.ordinal, buf);
+            }
+
+            /// Go `DeserializePartialResult` / `deserializeForSpill`.
+            fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
+                crate::agg_func::deserialize_partial_result_common(src, self.0.base.ordinal, |helper| {
+                    let (mut pr, mem_delta) = self.alloc_partial_result();
+                    let p = partial::<PartialResult4SumDistinctInt64>(&mut pr);
+                    let data_mem_delta = helper.deserialize_int64_set(|val| p.val_set.insert(val))?;
+                    Some((pr, mem_delta + data_mem_delta))
+                })
             }
         }
     };
