@@ -3287,3 +3287,219 @@ func TestEqualEstimateOnZeroRepeatBucketUpper(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 5.0, est.Est, "an observed Repeat must still be used as is")
 }
+<<<<<<< HEAD
+=======
+
+// TestOutOfRangeNullOnlyRange covers the [NULL, MinNotNull) range that cross
+// estimation builds for the rows that precede an `IS NOT NULL` range when a
+// Limit is over a table scan. The range holds only NULLs, so it has no
+// out-of-range part. NULL converts to scalar 0 and MinNotNull to -MaxFloat64,
+// so the range used to reach the "Right bound should not be less than left
+// bound" assertion in OutOfRangeShape.
+func TestOutOfRangeNullOnlyRange(t *testing.T) {
+	colValues, err := generateIntDatum(1, 100)
+	require.NoError(t, err)
+	hist := mockStatsHistogram(1, colValues, 1, types.NewFieldType(mysql.TypeLonglong))
+	minNotNull := types.MinNotNullDatum()
+	shape := hist.OutOfRangeShape(&types.Datum{}, &minNotNull, 100)
+	require.True(t, shape.Impossible)
+	require.Zero(t, hist.ScaleOutOfRangeShape(mock.NewContext(), shape, 200, 100).Est)
+
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (id int primary key, k int, pad varchar(20), unique key uk(k))")
+	tk.MustExec("create table s (id int primary key, pad varchar(20))")
+	// k equals the handle, so it is fully correlated with the table scan order.
+	values := make([]string, 0, 300)
+	for i := 1; i <= 300; i++ {
+		values = append(values, fmt.Sprintf("(%d, %d, 'p%d')", i, i, i))
+	}
+	tk.MustExec("insert into t values " + strings.Join(values, ","))
+	tk.MustExec("insert into s select id, pad from t")
+	tk.MustExec("analyze table t, s")
+	require.Len(t, tk.MustQuery("select pad from t where k is not null limit 10").Rows(), 10)
+	// An inner join adds `not(isnull(t.k))` to t, which takes the same path.
+	require.Len(t, tk.MustQuery("select s.pad, t.pad from s join t on s.id = t.k limit 10").Rows(), 10)
+}
+
+// prepareAntiJoinLimitTables builds the shape from issue #73342: the outer
+// filter on t keeps only the newest ids, while every s.t_id is below them, so a
+// merge anti-semi join must read all of s before the first t row survives.
+func prepareAntiJoinLimitTables(t *testing.T, tk *testkit.TestKit, dom *domain.Domain) {
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t, s")
+	tk.MustExec("create table t (id bigint primary key, state varchar(20) not null, key idx_state (state))")
+	tk.MustExec("create table s (id bigint auto_increment primary key, t_id bigint not null, unique key uk_t_id (t_id))")
+	tk.MustExec("set @@session.cte_max_recursion_depth = 20000")
+	tk.MustExec(`insert into t with recursive c(x) as (select 1 union all select x + 1 from c where x < 20000)
+		select x, case when x > 19800 then 'pending' when x % 5 = 0 then 'cancelled' else 'done' end from c`)
+	tk.MustExec("insert into s (t_id) select id from t where state = 'cancelled'")
+	tk.MustExec("analyze table t, s")
+	require.NoError(t, dom.StatsHandle().Cache().Update(context.Background(), dom.InfoSchema()))
+}
+
+func TestOrderingIdxSelectivityRatioForSemiMergeJoin(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	prepareAntiJoinLimitTables(t, tk, dom)
+
+	planCost := func(query, ratio string) float64 {
+		tk.MustExec("set @@session.tidb_opt_ordering_index_selectivity_ratio = " + ratio)
+		rows := tk.MustQuery(query).Rows()
+		hasMergeJoin := false
+		for _, row := range rows {
+			if strings.Contains(row[0].(string), "MergeJoin") {
+				hasMergeJoin = true
+			}
+		}
+		require.True(t, hasMergeJoin, "expected MergeJoin with ratio=%s for %s", ratio, query)
+		cost, err := strconv.ParseFloat(rows[0][2].(string), 64)
+		require.NoError(t, err)
+		return cost
+	}
+	requireRatioRaisesCost := func(query string) {
+		costDisabled := planCost(query, "-1")
+		require.Equal(t, costDisabled, planCost(query, "0"))
+		costHalf := planCost(query, "0.5")
+		require.Less(t, costDisabled, costHalf)
+		require.Less(t, costHalf, planCost(query, "1"))
+	}
+
+	// No ORDER BY: the parent LIMIT requires no order, but the merge join
+	// itself reads both children in order, so the ratio must still apply.
+	// Anti semi join: no pending t row has a match in s.
+	requireRatioRaisesCost("explain format=verbose select /*+ merge_join(t, s@sel_2) */ 1 from t where t.state = 'pending' and not exists (select 1 from s where s.t_id = t.id) limit 1")
+	// Semi join: every cancelled t row has a match in s.
+	semiQuery := "select /*+ merge_join(t, s@sel_2) */ t.id from t where t.state = 'cancelled' and exists (select 1 from s where s.t_id = t.id) order by t.id limit 1"
+	requireRatioRaisesCost("explain format=verbose select /*+ merge_join(t, s@sel_2) */ 1 from t where t.state = 'cancelled' and exists (select 1 from s where s.t_id = t.id) limit 1")
+	tk.MustExec("set @@session.tidb_opt_ordering_index_selectivity_ratio = 0.5")
+	tk.MustQuery(semiQuery).Check(testkit.Rows("5"))
+
+	// Once the ratio is large enough for this table size, the anti-semi merge
+	// join is no longer the cheapest plan; the index join probing uk_t_id wins.
+	// The penalty grows with the size of s, so with the issue's data
+	// (198K rows in s) the default ratio is already enough.
+	tk.MustExec("set @@session.tidb_opt_ordering_index_selectivity_ratio = 0.1")
+	tk.MustHavePlan("select 1 from t where t.state = 'pending' and not exists (select 1 from s where s.t_id = t.id) limit 1", "IndexJoin")
+}
+
+// TestClusteredPrimaryKeyStatsInTableEstimate checks that the row estimate of a
+// table uses the statistics of its clustered primary key. The columns a and b
+// are correlated, so their column statistics alone overestimate a prefix range
+// of the primary key many times over.
+func TestClusteredPrimaryKeyStatsInTableEstimate(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a varbinary(255), b int, c varchar(10), primary key (a, b, c) clustered)")
+	insert := func(a, rows, bValues int) {
+		var sb strings.Builder
+		sb.WriteString("insert into t values ")
+		for r := range rows {
+			if r > 0 {
+				sb.WriteString(",")
+			}
+			fmt.Fprintf(&sb, "(%d,%d,%d)", a, r%bValues, r)
+		}
+		tk.MustExec(sb.String())
+	}
+	// b = 3 covers 20 of the 4000 rows with a = 1, and a quarter of every other a.
+	insert(1, 4000, 200)
+	insert(2, 4000, 4)
+	for a := 3; a <= 22; a++ {
+		insert(a, 100, 4)
+	}
+	tk.MustExec("analyze table t")
+
+	estimateOf := func(scan, sql string) float64 {
+		// The first run asks for the statistics; the second one has them.
+		tk.MustQuery("explain format = 'brief' " + sql)
+		for _, row := range tk.MustQuery("explain format = 'brief' " + sql).Rows() {
+			if strings.Contains(row[0].(string), scan) {
+				est, err := strconv.ParseFloat(row[1].(string), 64)
+				require.NoError(t, err)
+				return est
+			}
+		}
+		require.Fail(t, "no "+scan, sql)
+		return 0
+	}
+	estimate := func(sql string) float64 { return estimateOf("TableRangeScan", sql) }
+	// Column statistics alone give 4000 * 1520 / 10000 = 608 rows.
+	abEstimate := estimate("select * from t where a = '1' and b = 3")
+	require.InDelta(t, 20, abEstimate, 100)
+	require.InDelta(t, 1000, estimate("select * from t where a = '2' and b = 3"), 200)
+	require.InDelta(t, 25, estimate("select * from t where a = '7' and b = 3"), 100)
+
+	// A trailing prefix column does not truncate the bounds on (a, b).
+	tk.MustExec("create table t_suffix (a varbinary(255), b int, c varchar(10), primary key (a, b, c(5)) clustered)")
+	tk.MustExec("insert into t_suffix select * from t")
+	// All c values fit in five characters, so both tables have identical
+	// index keys. Reuse the analyzed histogram to isolate range estimation.
+	is := dom.InfoSchema()
+	source, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	storage := dom.StatsHandle().Storage()
+	stats, err := storage.DumpStatsToJSON("test", source.Meta(), nil, false)
+	require.NoError(t, err)
+	stats.TableName = "t_suffix"
+	require.NoError(t, storage.LoadStatsFromJSON(context.Background(), is, stats, 0))
+	require.Equal(t, abEstimate, estimate("select * from t_suffix where a = '1' and b = 3"))
+
+	// A 255-byte prefix stores every possible TINYBLOB value in full.
+	tk.MustExec("create table t_full (a tinyblob, b int, c varchar(10), primary key (a(255), b, c) clustered)")
+	tk.MustExec("insert into t_full select * from t")
+	stats.TableName = "t_full"
+	require.NoError(t, storage.LoadStatsFromJSON(context.Background(), dom.InfoSchema(), stats, 0))
+	require.Equal(t, abEstimate, estimate("select * from t_full where a = '1' and b = 3"))
+
+	// With column statistics but no primary-key histogram, estimate a and b
+	// separately. Check Selectivity directly: the scan has its own estimate.
+	sctx := tk.Session().(sessionctx.Context)
+	ctx := context.Background()
+	stmts, err := session.Parse(sctx, "select * from t where a = '1' and b = 3")
+	require.NoError(t, err)
+	node := resolve.NewNodeW(stmts[0])
+	require.NoError(t, plannercore.Preprocess(ctx, sctx, node))
+	plan, err := plannercore.BuildLogicalPlanForTest(ctx, sctx, node, is)
+	require.NoError(t, err)
+	sel := plan.(base.LogicalPlan).Children()[0].(*logicalop.LogicalSelection)
+	ds := sel.Children()[0].(*logicalop.DataSource)
+	tableStats := dom.StatsHandle().GetPhysicalTableStats(ds.TableInfo.ID, ds.TableInfo)
+	histColl := tableStats.GenerateHistCollFromColumnInfo(ds.TableInfo, ds.Schema().Columns)
+	pk := ds.TableInfo.Indices[0]
+	histColl.SetIdx(pk.ID, &statistics.Index{Info: pk, Histogram: statistics.Histogram{ID: pk.ID}})
+	selectivity, err := cardinality.Selectivity(sctx.GetPlanCtx(), histColl, sel.Conditions, ds.AllPossibleAccessPaths)
+	require.NoError(t, err)
+	require.InDelta(t, 608, selectivity*float64(histColl.RealtimeCount), 0.01)
+
+	// Without statistics, a prefix of the primary key is not unique and must not
+	// be estimated like the whole key: it gets the same estimate as the same
+	// prefix of a secondary index. Only the whole key is at most one row.
+	tk.MustExec("create table p (a int, b int, c int, d int, primary key (a, b, c) clustered, key k (a, b, c))")
+	prefixByPrimaryKey := estimate("select * from p use index (primary) where a = 1")
+	require.Greater(t, prefixByPrimaryKey, 1.0)
+	require.Equal(t, estimateOf("IndexRangeScan", "select * from p use index (k) where a = 1"), prefixByPrimaryKey)
+	require.Greater(t, estimate("select * from p use index (primary) where a = 1 and b = 3"), 1.0)
+	tk.MustQuery("explain format = 'brief' select * from p where a = 1 and b = 3 and c = 5").CheckContain("Point_Get")
+
+	// The range of a prefix column holds a truncated value, which is not the
+	// value the condition compares with. Such a primary key keeps the estimate
+	// from the statistics of the full column.
+	tk.MustExec("create table s (p varchar(20), id int, primary key (p(2), id) clustered)")
+	var sb strings.Builder
+	sb.WriteString("insert into s values ")
+	for i := range 2000 {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, "('%s',%d)", []string{"aaaaa", "aabbb", "aaaaa", "bbbbb"}[i%4], i)
+	}
+	tk.MustExec(sb.String())
+	tk.MustExec("analyze table s all columns")
+	estimateOfRows := func(sql string) float64 { return estimateOf("TableReader", sql) }
+	require.InDelta(t, 1000, estimateOfRows("select * from s where p = 'aaaaa'"), 100)
+	require.InDelta(t, 500, estimateOfRows("select * from s where p = 'bbbbb'"), 100)
+}
+>>>>>>> 781f73cb132 (planner: use the statistics of a clustered primary key in the table row estimate (#74316))
