@@ -1248,12 +1248,26 @@ fn exhaust_physical_plans(
                         0.0, tidb_planner_property::stats_info::StatsInfo::row_count,
                     );
                     if prop.expected_cnt < join_rows {
+                        // Go master 8a7de761279: a semi/anti-semi join acts as
+                        // a filter on its outer side, so its ordered children
+                        // take the ordering penalty even when the parent (a
+                        // bare LIMIT) requires no order.
+                        let apply_ordering_penalty = !prop.is_sort_item_empty()
+                            || matches!(
+                                op.join_type,
+                                tidb_planner_core_base::LogicalJoinType::Semi
+                                    | tidb_planner_core_base::LogicalJoinType::AntiSemi
+                            );
                         for (child_prop, child) in child_props.iter_mut().zip(plan.children()) {
                             let child_rows = child.stats_info().map_or(
                                 0.0, tidb_planner_property::stats_info::StatsInfo::row_count,
                             );
                             child_prop.expected_cnt = calc_child_expected_cnt(
-                                prop, child_rows, join_rows, ctx.ordering_index_selectivity_ratio,
+                                prop.expected_cnt,
+                                apply_ordering_penalty,
+                                child_rows,
+                                join_rows,
+                                ctx.ordering_index_selectivity_ratio,
                             );
                         }
                     }
@@ -1313,7 +1327,8 @@ fn exhaust_physical_plans(
                         .stats_info()
                         .map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count);
                     child_props[*outer_idx].expected_cnt = calc_child_expected_cnt(
-                        prop,
+                        prop.expected_cnt,
+                        !prop.is_sort_item_empty(),
                         outer_rows,
                         join_rows,
                         ctx.ordering_index_selectivity_ratio,
@@ -1600,7 +1615,7 @@ fn exhaust_physical_plans(
                 f64::MAX
             } else {
                 calc_child_expected_cnt(
-                    prop, outer_rows, apply_rows, ctx.ordering_index_selectivity_ratio,
+                    prop.expected_cnt, true, outer_rows, apply_rows, ctx.ordering_index_selectivity_ratio,
                 )
             };
             let outer_prop = PhysicalProperty {
@@ -8757,21 +8772,24 @@ mod tests {
 /// the child's rows scaled in the same proportion plus the ordered rows that
 /// must be read before the first match.
 fn calc_child_expected_cnt(
-    prop: &PhysicalProperty,
+    expected_cnt: f64,
+    apply_ordering_penalty: bool,
     child_rows: f64,
     estimated_rows: f64,
     ordering_ratio: f64,
 ) -> f64 {
-    let ordered = !prop.is_sort_item_empty();
+    // Go master 8a7de761279: the ordering penalty (`rowsToMeetFirst`) is the
+    // caller's choice, not only an ordered parent's.
+    let ordered = apply_ordering_penalty;
     if ordered {
         crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ORDERING_IDX_SEL_RATIO);
     }
     let ratio = if ordered { ordering_ratio } else { 0.0 };
-    if prop.expected_cnt < estimated_rows
+    if expected_cnt < estimated_rows
         || (ordered
             && ratio > 0.0
             && child_rows > estimated_rows
-            && prop.expected_cnt < child_rows
+            && expected_cnt < child_rows
             && estimated_rows > 0.0)
     {
         let rows_to_meet_first = if ordered && ratio > 0.0 {
@@ -8779,7 +8797,7 @@ fn calc_child_expected_cnt(
         } else {
             0.0
         };
-        return child_rows * (prop.expected_cnt / estimated_rows) + rows_to_meet_first;
+        return child_rows * (expected_cnt / estimated_rows) + rows_to_meet_first;
     }
     f64::MAX
 }

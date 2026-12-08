@@ -4075,3 +4075,77 @@ fn statements_summary_coarse_time_range_is_conservative() {
         "{scan_row:?}"
     );
 }
+
+/// Go master `TestOrderingIdxSelectivityRatioForSemiMergeJoin`
+/// (8a7de761279, issue #73342): a semi/anti-semi merge join filters its
+/// outer side, so under a bare LIMIT its ordered children still take the
+/// ordering index selectivity penalty, which raises the plan's cost with the
+/// ratio and, once large enough, makes the index join on `uk_t_id` cheaper.
+#[test]
+fn test_ordering_idx_selectivity_ratio_for_semi_merge_join() {
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut tk = stack.factory.open_session(session_context(7930)).expect("session opens");
+    for sql in [
+        "use test",
+        "drop table if exists t, s",
+        "create table t (id bigint primary key, state varchar(20) not null, key idx_state (state))",
+        "create table s (id bigint auto_increment primary key, t_id bigint not null, unique key uk_t_id (t_id))",
+        "set @@session.cte_max_recursion_depth = 20000",
+        "insert into t with recursive c(x) as (select 1 union all select x + 1 from c where x < 20000) \
+         select x, case when x > 19800 then 'pending' when x % 5 = 0 then 'cancelled' else 'done' end from c",
+        "insert into s (t_id) select id from t where state = 'cancelled'",
+    ] {
+        rows(&mut tk, sql);
+    }
+    tk.commit_wait_group().wait();
+    rows(&mut tk, "analyze table t, s");
+
+    let mut plan_cost = |query: &str, ratio: &str| -> f64 {
+        rows(&mut tk, &format!("set @@session.tidb_opt_ordering_index_selectivity_ratio = {ratio}"));
+        let plan = displayed(rows(&mut tk, query));
+        assert!(
+            plan.iter().any(|row| row[0].contains("MergeJoin")),
+            "expected MergeJoin with ratio={ratio} for {query}: {plan:?}"
+        );
+        plan[0][2].parse().unwrap()
+    };
+    let mut require_ratio_raises_cost = |query: &str| {
+        let cost_disabled = plan_cost(query, "-1");
+        assert_eq!(cost_disabled, plan_cost(query, "0"), "{query}");
+        let cost_half = plan_cost(query, "0.5");
+        assert!(cost_disabled < cost_half, "{query}: {cost_disabled} < {cost_half}");
+        let cost_full = plan_cost(query, "1");
+        assert!(cost_half < cost_full, "{query}: {cost_half} < {cost_full}");
+    };
+    // No ORDER BY: the parent LIMIT requires no order, but the merge join
+    // itself reads both children in order, so the ratio must still apply.
+    // Anti semi join: no pending t row has a match in s.
+    require_ratio_raises_cost(
+        "explain format=verbose select /*+ merge_join(t, s@sel_2) */ 1 from t where t.state = 'pending' \
+         and not exists (select 1 from s where s.t_id = t.id) limit 1",
+    );
+    // Semi join: every cancelled t row has a match in s.
+    require_ratio_raises_cost(
+        "explain format=verbose select /*+ merge_join(t, s@sel_2) */ 1 from t where t.state = 'cancelled' \
+         and exists (select 1 from s where s.t_id = t.id) limit 1",
+    );
+    rows(&mut tk, "set @@session.tidb_opt_ordering_index_selectivity_ratio = 0.5");
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "select /*+ merge_join(t, s@sel_2) */ t.id from t where t.state = 'cancelled' \
+             and exists (select 1 from s where s.t_id = t.id) order by t.id limit 1"
+        )),
+        [["5"]]
+    );
+    // Once the ratio is large enough for this table size, the anti-semi
+    // merge join is no longer the cheapest plan; the index join probing
+    // uk_t_id wins.
+    rows(&mut tk, "set @@session.tidb_opt_ordering_index_selectivity_ratio = 0.1");
+    let plan = displayed(rows(
+        &mut tk,
+        "explain select 1 from t where t.state = 'pending' and not exists (select 1 from s where s.t_id = t.id) limit 1",
+    ));
+    assert!(plan.iter().any(|row| row[0].contains("IndexJoin")), "{plan:?}");
+}
