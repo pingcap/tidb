@@ -108,3 +108,22 @@ fn show_and_cancel_import_jobs_like_go() {
     assert_eq!(refusal(&mut u1, "cancel import job 1").as_deref(), Some(denied));
     tidb_dxf_storage::set_task_manager(None);
 }
+
+/// Go master f8ed56a44b8's `buildShow`: the raw import job stats are
+/// NextGen-only, so the classic kernel refuses SHOW RAW IMPORT JOB(S)
+/// (`./gorun-master`: `[ddl:1235]`).
+#[test]
+fn show_raw_import_jobs_is_nextgen_only() {
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1144)).unwrap();
+    for sql in ["show raw import jobs", "show raw import job 1"] {
+        assert_eq!(
+            query_error(&mut session, sql),
+            (1235, "This version of TiDB doesn't yet support 'SHOW RAW IMPORT JOB(S) in classic kernel'".to_owned()),
+            "{sql}"
+        );
+    }
+}

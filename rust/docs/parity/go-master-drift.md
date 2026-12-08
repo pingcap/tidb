@@ -68,6 +68,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - c6054025ed4 (`PRE_SPLIT_REGIONS = AUTO` on ADD INDEX, `index_auto_presplit.go`): the grammar and `IndexOption.AutoPreSplit` must come from the hparser branch, which lacks them; the automatic leading-column pre-split (from the column's TopN/histogram, `storage/read.go`) and its job argument are not ported.
 - e2f259adf7d (`TIFLASH_LM_FILTER` hint): the hint keyword must come from the hparser branch's hint parser, which lacks it; `PlanHints.TiFlashLMFilters` and the TiFlash late-materialization column choice it forces are not ported.
 - 788ad51619d (`ossstore.fetchCredentials`, `IsTransientNoCredentialsError`): Go retries a timed-out ECS metadata (100.100.100.200) credential fetch for about a minute and IMPORT INTO treats it as retryable; `tidb-oss-sdk/src/credentials.rs` returns `Err(())` for every credential failure, so neither the retry nor the classification can see the cause.
+- f8ed56a44b8 remainder (`SHOW RAW IMPORT JOB(S)` on NextGen, `importinto/jobstats`, `fetchRawImportJobs`): the classic refusal is ported; NextGen still answers the ordinary SHOW IMPORT JOBS columns instead of `Job_ID`, `Group_Key` and the `Raw_Stats` JSON (status category, step summaries, current step progress).
 - Deliberate divergence: GRANT ... REQUIRE TOKEN_ISSUER alone stores `{}` where Go stores `''` (Go then fails SHOW CREATE USER and panics in SHOW GRANTS); both load as REQUIRE NONE.
 
 ## Candidates (unverified)
@@ -80,7 +81,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 9fed09dc9d5 2026-07-17 49/60 session: support starter bootstrap file (#69525)
 - f8848b3cf13 2026-08-03 87/112 inference: add runtime and EMBED_TEXT support (#70139)
 - b36863fbed7 2026-07-22 52/69 inference: add embedding provider foundation (#69903)
-- f8ed56a44b8 2026-11-23 72/96 importinto: add SHOW RAW IMPORT JOB(S) for machine-readable stats (#66502)
 - a17d9ca1220 2026-08-07 49/69 statistics: replace separate TopN merge with combined TopN+histogram merge for global stat
 - c3321d346d1 2026-08-11 25/40 ttl: introduce starter ttl external worker (#69672)
 

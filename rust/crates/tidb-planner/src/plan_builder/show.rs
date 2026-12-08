@@ -141,6 +141,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// and not-yet-supported refusals, and any LIKE / WHERE build error.
     pub fn build_show(&mut self, show: &ShowStmt) -> Result<Plan, PlanError> {
         use ShowStmtType as T;
+        // Go master f8ed56a44b8: the raw import job stats are NextGen-only.
+        if show.tp == T::ImportJobs && show.import_job_raw && !tidb_config_kerneltype::is_next_gen() {
+            return Err(PlanError::from(
+                tidb_dbterror::ERR_NOT_SUPPORTED_YET
+                    .gen_with_stack_by_args(&["SHOW RAW IMPORT JOB(S) in classic kernel".into()]),
+            ));
+        }
         let mut p = LogicalShow::new(self.base(LogicalShow::TYPE), show_contents(show));
         let mut is_view = false;
         let mut is_sequence = false;
