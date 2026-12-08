@@ -849,6 +849,82 @@ func TestMppVersion(t *testing.T) {
 	})
 }
 
+func TestMPPProjectionDropsShuffleKey(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table b (d decimal(10,0) not null)")
+	tk.MustExec("create table c (d decimal(10,0) not null)")
+	tk.MustExec("create table dd (i bigint not null)")
+	tk.MustExec("insert into b values (10)")
+	tk.MustExec("insert into c values (10), (20)")
+	tk.MustExec("insert into dd values (10), (20), (30)")
+	for _, table := range []string{"b", "c", "dd"} {
+		testkit.SetTiFlashReplica(t, dom, "test", table)
+	}
+	tk.MustExec("analyze table b, c, dd")
+	tk.MustExec("set tidb_allow_mpp = on, tidb_enforce_mpp = on, tidb_isolation_read_engines = 'tiflash'")
+	tk.MustExec("set tidb_broadcast_join_threshold_size = 0, tidb_broadcast_join_threshold_count = 0")
+	const query = "select b.d from c join b on c.d = b.d where exists (select 1 from dd where dd.i = b.d)"
+	plan := tk.MustQuery("explain format = 'plan_tree' " + query)
+	plan.MultiCheckContain([]string{"mpp[tiflash]", "semi join", "cast(test.b.d,"})
+}
+
+func TestMPPRollupRepartitionsAfterExpand(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	for _, table := range []string{"t", "t2", "t3"} {
+		tk.MustExec("create table " + table + " (k int not null)")
+		testkit.SetTiFlashReplica(t, dom, "test", table)
+	}
+	tk.MustExec("insert into t values (1),(2),(3),(4),(5),(6),(7),(8),(9)")
+	tk.MustExec("insert into t2 values (1),(2),(3),(4)")
+	tk.MustExec("insert into t3 values (1),(2),(3),(4)")
+	tk.MustExec("analyze table t, t2, t3")
+	tk.MustExec("set tidb_allow_mpp = on, tidb_enforce_mpp = on, tidb_isolation_read_engines = 'tiflash'")
+	tk.MustExec("set tidb_broadcast_join_threshold_size = 0, tidb_broadcast_join_threshold_count = 0")
+	plan := tk.MustQuery(`explain format='plan_tree'
+		select g.k, g.n, t3.k from (
+			select /*+ mpp_1phase_agg() hash_join_build(t2) */ t.k, count(*) n
+			from t join t2 on t.k = t2.k group by t.k with rollup
+		) g left join t3 on g.k = t3.k`).String()
+	// Rows for the grand total must be shuffled together after Expand sets the grouping key to NULL.
+	require.Regexp(t, `HashAgg.*\n.*ExchangeReceiver.*\n.*ExchangeSender.*HashPartition.*Hash Cols: \[name: Column, collate: binary\] *\n.*Expand .*level-projection:\[<nil>->Column,`, plan)
+}
+
+func TestMPPProjectionWithCompositeShuffleJoin(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table l(a int not null, b int not null)")
+	tk.MustExec("create table r(c int not null, d int not null)")
+	tk.MustExec("create table lk(k int not null)")
+	tk.MustExec("create table rk(k int not null)")
+	tk.MustExec("insert into lk values (1),(2),(3),(4),(5),(6),(7),(8)")
+	tk.MustExec("insert into rk select k from lk")
+	tk.MustExec("insert into l select lk.k, rk.k from lk, rk")
+	tk.MustExec("insert into r select a, b from l")
+	for _, table := range []string{"l", "r", "lk", "rk"} {
+		testkit.SetTiFlashReplica(t, dom, "test", table)
+	}
+	tk.MustExec("analyze table l,r,lk,rk")
+	tk.MustExec("set tidb_allow_mpp = on, tidb_enforce_mpp = on, tidb_isolation_read_engines = 'tiflash'")
+	tk.MustExec("set tidb_broadcast_join_threshold_size = 0, tidb_broadcast_join_threshold_count = 0")
+
+	// The lower joins partition on l.a and r.d, which belong to different
+	// equalities of the upper join.
+	const query = `select x.a,x.b,x.z,y.z from
+		(select l.a,l.b,l.a+100 z from lk join l on l.a=lk.k
+		 group by l.a,l.b order by count(*)) x join
+		(select r.c,r.d,r.c+100 z from rk join r on r.d=rk.k
+		 group by r.c,r.d order by count(*)) y on x.a=y.c and x.b=y.d`
+	plan := tk.MustQuery("explain format='plan_tree' " + query).String()
+	// Check the full hash keys on each input of the upper join.
+	require.Regexp(t, `(?m)Hash Cols: \[name: test\.l\.a, collate: binary\], \[name: test\.l\.b, collate: binary\] *$`, plan)
+	require.Regexp(t, `(?m)Hash Cols: \[name: test\.r\.c, collate: binary\], \[name: test\.r\.d, collate: binary\] *$`, plan)
+}
+
 func TestMPPJoinWithRemoveUselessExchange(t *testing.T) {
 	testkit.RunTestUnderCascadesWithDomain(t, func(t *testing.T, tk *testkit.TestKit, dom *domain.Domain, cascades, caller string) {
 		tk.MustExec("use test")
