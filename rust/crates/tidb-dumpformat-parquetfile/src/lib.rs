@@ -45,8 +45,13 @@ use type_converter::{LogicalType, ParquetColumnType, TimeUnit};
 const READ_BATCH_SIZE: usize = 128;
 /// Go `maxRowSize` (`config.MaxTxnEntrySizeLimit`).
 const MAX_ROW_SIZE: usize = 120 * 1024 * 1024;
-/// Go `rowGroupInMemoryThreshold`.
+/// Go `rowGroupInMemoryThreshold`: per-row-group preloading's cap; larger
+/// row groups fall back to per-column streaming.
 const ROW_GROUP_BUFFER_LIMIT: u64 = 128 * 1024 * 1024;
+/// Go `wholeFileInMemoryThreshold` (ab79433f43c): whole-file preloading's
+/// cap, which keeps the per-parser memory bounded while a small file is read
+/// in one request. A test lowers it.
+static WHOLE_FILE_IN_MEMORY_THRESHOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(32 * 1024 * 1024);
 const PAGE_HEADER_READ_BUFFER: u64 = 8 * 1024;
 /// Go limits concurrent column reader construction in `buildRowGroupParser`.
 const COLUMN_OPEN_LIMIT: usize = 8;
@@ -551,6 +556,8 @@ pub struct Parser {
     loc: SessionTimeZone,
     file_size: i64,
     row_group: Option<RowGroupParser>,
+    /// Go `preloadBase`: the whole file was read into `file`'s buffer.
+    preloaded: bool,
     cur_row_group: usize,
     total_row_group: usize,
     total_rows: i64,
@@ -572,8 +579,23 @@ pub fn session_zone(zone: tidb_timeutil::TimeZone) -> SessionTimeZone {
 impl Parser {
     /// Go `NewParser`: opens the file's footer and the first row group.
     pub fn new(ctx: &Context, store: Arc<dyn Storage>, path: &str, file_size: i64, meta: FileMeta) -> Result<Self, String> {
-        let (size, metadata) = read_metadata(ctx, store.as_ref(), path, file_size)?;
-        let file = StorageFile { ctx: ctx.clone(), store, path: Arc::from(path), size, buffered: None };
+        // Go `prepareReader`: a positive, exact file size within
+        // `wholeFileInMemoryThreshold` is read in one request, and its footer
+        // and row groups come from that buffer.
+        let threshold = WHOLE_FILE_IN_MEMORY_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+        let preload = u64::try_from(file_size).is_ok_and(|size| size > 0 && size <= threshold);
+        let (size, metadata, file) = if preload {
+            let size = file_size as u64;
+            let mut file = StorageFile { ctx: ctx.clone(), store, path: Arc::from(path), size, buffered: None };
+            let bytes = file.get_bytes(0, size as usize).map_err(pq_err)?;
+            let metadata = ParquetMetaDataReader::new().parse_and_finish(&bytes).map_err(pq_err)?;
+            file.buffered = Some((0, bytes));
+            (size, metadata, file)
+        } else {
+            let (size, metadata) = read_metadata(ctx, store.as_ref(), path, file_size)?;
+            let file = StorageFile { ctx: ctx.clone(), store, path: Arc::from(path), size, buffered: None };
+            (size, metadata, file)
+        };
         let file_meta = metadata.file_metadata();
         let schema = file_meta.schema_descr();
         if schema.columns().iter().any(|c| c.max_rep_level() > 0) {
@@ -638,6 +660,7 @@ impl Parser {
             loc,
             file_size: size as i64,
             row_group: None,
+            preloaded: preload,
             cur_row_group: 0,
             total_row_group,
             total_rows,
@@ -654,7 +677,9 @@ impl Parser {
     /// Go `buildRowGroupParser`.
     fn build_row_group_parser(&mut self) -> Result<(), String> {
         let metadata = self.metadata.row_group(self.cur_row_group);
-        let file = self.file.with_row_group(metadata)?;
+        // Go `getBuilder`: the whole-file preload, else the row group's
+        // preload when it fits, else per-column streaming.
+        let file = if self.preloaded { self.file.clone() } else { self.file.with_row_group(metadata)? };
         let props = Arc::new(ReaderProperties::builder().build());
         let total_rows = metadata.num_rows();
         let mut iterators = Vec::with_capacity(self.col_types.len());

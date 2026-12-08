@@ -74,7 +74,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - c11efc57f0e 2026-07-27 121/143 inference: add embedding provider adapters (#69981)
 - e2f259adf7d 2026-10-26 11/13 planner: support TiFlash LM filter hint (#72191)
 - 3dcda00bafb 2026-11-25 22/26 domain: coordinate cross-keyspace runtime lifecycle and release (#73595)
-- ab79433f43c 2026-07-29 5/6 importer, mydump: preload small parquet files in a single read (#68250)
 - 788ad51619d 2026-10-10 5/6 objstore: retry transient OSS credential fetch failures and make them retryable in IMPORT 
 - 9fed09dc9d5 2026-07-17 49/60 session: support starter bootstrap file (#69525)
 - f8848b3cf13 2026-08-03 87/112 inference: add runtime and EMBED_TEXT support (#70139)
