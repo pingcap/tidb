@@ -80,7 +80,11 @@ func getStatsLoadItem(t *testing.T, is infoschema.InfoSchema, item model.StatsLo
 }
 
 func checkColumnStatsUsageForPredicates(t *testing.T, is infoschema.InfoSchema, lp base.LogicalPlan, expected []string, comment string) {
+<<<<<<< HEAD:pkg/planner/core/collect_column_stats_usage_test.go
 	tblColIDs, _, _ := CollectColumnStatsUsage(lp)
+=======
+	tblColIDs, _, _, _, _ := rule.CollectColumnStatsUsage(lp)
+>>>>>>> e55756b2312 (planner: estimate virtual generated columns from their base column statistics (#73824)):pkg/planner/core/rule/collect_column_stats_usage_test.go
 	cols := make([]string, 0, len(tblColIDs))
 	for tblColID := range tblColIDs {
 		col := getColumnName(t, is, tblColID, comment)
@@ -91,7 +95,11 @@ func checkColumnStatsUsageForPredicates(t *testing.T, is infoschema.InfoSchema, 
 }
 
 func checkColumnStatsUsageForStatsLoad(t *testing.T, is infoschema.InfoSchema, lp base.LogicalPlan, expectedCols []string, expectedParts map[string][]string, comment string) {
+<<<<<<< HEAD:pkg/planner/core/collect_column_stats_usage_test.go
 	predicateCols, _, expandedPartitions := CollectColumnStatsUsage(lp)
+=======
+	predicateCols, _, expandedPartitions, _, _ := rule.CollectColumnStatsUsage(lp)
+>>>>>>> e55756b2312 (planner: estimate virtual generated columns from their base column statistics (#73824)):pkg/planner/core/rule/collect_column_stats_usage_test.go
 	loadItems := make([]model.StatsLoadItem, 0, len(predicateCols))
 	cols := make([]string, 0, len(loadItems))
 	for tblColID, fullLoad := range predicateCols {

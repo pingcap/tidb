@@ -123,12 +123,29 @@ func Selectivity(
 	extractedCols = slices.CompactFunc(extractedCols, func(a, b *expression.Column) bool {
 		return a.ID == b.ID
 	})
+	// The base columns that virtualColumnStatsNodes has handled: true when its
+	// nodes cover the conditions on the virtual columns over them.
+	coveredBases := make(map[int64]bool)
 	for _, col := range extractedCols {
 		if col.IsHidden && col.VirtualExpr != nil {
 			// For expression index, only the index stats should be used,
 			// column stats can be ignored.
 			continue
 		}
+<<<<<<< HEAD
+=======
+		if col.RetType != nil && col.RetType.EvalType() == types.ETJson {
+			// JSON columns have no column statistics (ANALYZE builds none; only
+			// multi-valued indexes over them are analyzed), so they contribute no
+			// selectivity. Skip them to avoid recording a meaningless, stats-load-
+			// timing-dependent status that surfaces as stats:partial[<json col>:...].
+			continue
+		}
+		if vcolNodes, handled := virtualColumnStatsNodes(ctx, coll, col, remainedExprs, coveredBases); handled {
+			nodes = append(nodes, vcolNodes...)
+			continue
+		}
+>>>>>>> e55756b2312 (planner: estimate virtual generated columns from their base column statistics (#73824))
 		id := col.UniqueID
 		colStats := coll.GetCol(id)
 		if colStats != nil {
@@ -944,7 +961,7 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	}
 
 	// 2. Get the available stats, make sure it's a ver2 stats and get the needed data structure from it.
-	isIndex, i := findAvailableStatsForCol(sctx, coll, col.UniqueID)
+	isIndex, i := findAvailableStatsForCol(sctx, coll, col.UniqueID, col.ID)
 	if i < 0 {
 		return false, 0, nil
 	}
@@ -1069,9 +1086,161 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	return true, res, err
 }
 
+<<<<<<< HEAD
 func findAvailableStatsForCol(sctx planctx.PlanContext, coll *statistics.HistColl, uniqueID int64) (isIndex bool, idx int64) {
+=======
+// sortKeyLikeMatcher evaluates `col [NOT] LIKE 'pattern'` on the sort keys kept in the
+// stats of a string column with a non-binary collation.
+type sortKeyLikeMatcher struct {
+	pattern collate.SortKeyPattern
+	negate  bool
+}
+
+func (m *sortKeyLikeMatcher) match(key []byte) bool {
+	return m.pattern.DoMatch(key) != m.negate
+}
+
+// newSortKeyLikeMatcher returns nil unless filter is `col [NOT] LIKE const [ESCAPE const]`
+// compared under col's own collation, and that collation supports matching on sort keys.
+func newSortKeyLikeMatcher(sctx planctx.PlanContext, filter expression.Expression, col *expression.Column) *sortKeyLikeMatcher {
+	sf, ok := filter.(*expression.ScalarFunction)
+	if !ok {
+		return nil
+	}
+	negate := false
+	if sf.FuncName.L == ast.UnaryNot {
+		negate = true
+		if sf, ok = sf.GetArgs()[0].(*expression.ScalarFunction); !ok {
+			return nil
+		}
+	}
+	// Not ILIKE: it lower-cases ASCII letters and then compares under the binary collation,
+	// so 'é' does not match '%e%' although both have the same general_ci weight.
+	if sf.FuncName.L != ast.Like {
+		return nil
+	}
+	args := sf.GetArgs()
+	if len(args) != 3 {
+		return nil
+	}
+	if argCol, ok := args[0].(*expression.Column); !ok || argCol.UniqueID != col.UniqueID {
+		return nil
+	}
+	if _, funcCollation := sf.CharsetAndCollation(); funcCollation != col.RetType.GetCollate() {
+		return nil
+	}
+	patternStr, escape, ok := constLikePattern(sctx, sf)
+	if !ok {
+		return nil
+	}
+	pattern, ok := collate.NewSortKeyPattern(col.RetType.GetCollate())
+	if !ok {
+		return nil
+	}
+	pattern.Compile(patternStr, escape)
+	return &sortKeyLikeMatcher{pattern: pattern, negate: negate}
+}
+
+// constLikePattern returns the pattern and escape character of a LIKE or ILIKE whose
+// pattern and escape arguments are non-NULL constants.
+func constLikePattern(sctx planctx.PlanContext, like *expression.ScalarFunction) (pattern string, escape byte, ok bool) {
+	args := like.GetArgs()
+	if len(args) != 3 {
+		return "", 0, false
+	}
+	patternArg, ok1 := args[1].(*expression.Constant)
+	escapeArg, ok2 := args[2].(*expression.Constant)
+	if !ok1 || !ok2 {
+		return "", 0, false
+	}
+	evalCtx := sctx.GetExprCtx().GetEvalCtx()
+	pattern, isNull, err := patternArg.EvalString(evalCtx, chunk.Row{})
+	if isNull || err != nil {
+		return "", 0, false
+	}
+	escapeInt, isNull, err := escapeArg.EvalInt(evalCtx, chunk.Row{})
+	if isNull || err != nil {
+		return "", 0, false
+	}
+	return pattern, byte(escapeInt), true
+}
+
+// Factors of likePatternSelectivity.
+const (
+	// likeExtraCharSelectivity is applied for every literal character after the first.
+	likeExtraCharSelectivity = 0.3
+	// likeAnyCharSelectivity is applied for every '_'.
+	likeAnyCharSelectivity = 0.9
+)
+
+// likePatternSelectivity guesses the selectivity of a LIKE from its pattern alone.
+// It knows nothing about the data, so it is only for patterns that cannot be
+// checked against statistics.
+// An empty pattern uses the default string match selectivity. A non-empty pattern
+// without a literal character, such as '%', filters nothing by content.
+// A pattern with one literal character gets the general default selectivity, and
+// every further literal character makes a match less likely, so for a pattern that
+// names any character the guess only ever lowers that default. Where the '%'
+// wildcards are does not change the guess.
+func likePatternSelectivity(pattern string, escape byte) float64 {
+	if pattern == "" {
+		// Without statistics, retain the default selectivity for empty strings.
+		return 0.1
+	}
+	_, patTypes := stringutil.CompilePatternInner(pattern, escape)
+	selectivity := 1.0
+	seenLiteral := false
+	for _, patType := range patTypes {
+		switch patType {
+		case stringutil.PatMatch:
+			if seenLiteral {
+				selectivity *= likeExtraCharSelectivity
+			} else {
+				selectivity *= vardef.DefOptSelectivityFactor
+			}
+			seenLiteral = true
+		case stringutil.PatOne:
+			selectivity *= likeAnyCharSelectivity
+		}
+	}
+	return selectivity
+}
+
+// strMatchDefaultSelectivity returns the selectivity of a string matching condition
+// that could not be estimated from statistics. cond is the condition itself, or
+// NOT(condition) when negate is true. With TopN-assisted estimation enabled, a LIKE
+// with a constant pattern is guessed from the pattern; everything else gets the
+// default selectivity of the session.
+func strMatchDefaultSelectivity(sctx planctx.PlanContext, cond *expression.ScalarFunction, negate bool) float64 {
+	vars := sctx.GetSessionVars()
+	if vars.EnableEvalTopNEstimationForStrMatch() {
+		like := cond
+		if negate {
+			like, _ = expression.GetExprInsideIsTruth(cond.GetArgs()[0]).(*expression.ScalarFunction)
+		}
+		if like != nil && (like.FuncName.L == ast.Like || like.FuncName.L == ast.Ilike) {
+			if pattern, escape, ok := constLikePattern(sctx, like); ok {
+				selectivity := likePatternSelectivity(pattern, escape)
+				if negate {
+					return 1 - selectivity
+				}
+				return selectivity
+			}
+		}
+	}
+	if negate {
+		return vars.GetNegateStrMatchDefaultSelectivity()
+	}
+	return vars.GetStrMatchDefaultSelectivity()
+}
+
+// findAvailableStatsForCol finds the column or single-column index statistics
+// of the column with the given UniqueID. colID is the column's ID in the
+// table, whose statistics are requested for loading when they are missing.
+func findAvailableStatsForCol(sctx planctx.PlanContext, coll *statistics.HistColl, uniqueID, colID int64) (isIndex bool, idx int64) {
+>>>>>>> e55756b2312 (planner: estimate virtual generated columns from their base column statistics (#73824))
 	// try to find available stats in column stats
-	if colStats := coll.GetCol(uniqueID); !statistics.ColumnStatsIsInvalid(colStats, sctx, coll, uniqueID) && colStats.IsFullLoad() {
+	if colStats := coll.GetCol(uniqueID); !statistics.ColumnStatsIsInvalid(colStats, sctx, coll, colID) && colStats.IsFullLoad() {
 		return false, uniqueID
 	}
 	// try to find available stats in single column index stats (except for prefix index)
