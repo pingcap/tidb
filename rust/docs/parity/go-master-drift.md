@@ -80,7 +80,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - f8848b3cf13 2026-08-03 87/112 inference: add runtime and EMBED_TEXT support (#70139)
 - b36863fbed7 2026-07-22 52/69 inference: add embedding provider foundation (#69903)
 - f8ed56a44b8 2026-11-23 72/96 importinto: add SHOW RAW IMPORT JOB(S) for machine-readable stats (#66502)
-- 88d75cb0335 2026-10-20 17/23 executor: add complete delta apply executor builder (#72127)
 - a17d9ca1220 2026-08-07 49/69 statistics: replace separate TopN merge with combined TopN+histogram merge for global stat
 - 0b84b155df1 2026-07-24 2/3 objstore: add concurrent Azure block upload (#69887)
 - 4fc95de7828 2026-07-24 12/18 dumpformat: extract CSV framing from dumpling (#69187)
@@ -91,6 +90,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 
 ## Held
 
-Ported or not applicable, though the audit still flags them (keep them out of the candidates on a rerun): bc048138870 9453792437d 198387411d2 13103a00793 fc5b8af42e4 aabfb399a8c b1daa76b65a d0665b07134 ac53e23b5a2 44538075bdf c50aae2b1b2 807e18edaff 7fa5afdeb84 bbd051d8a6b f31b27fd750 2f29996dd99 93f713cf551 193e3a5a1fc da76b94491e 3f3660863c5 0386d784bc8 07b758bf938 143374f759f 1d19049f6e3 22fd1ac756e 3bd6b6d4d63 4c0e2c06244 56ee5bb2684 592082dee72 655769534b4 70970592ab0 7981253e7c3 87d45a1d703 8cde78af3c5 8d5a3a1908f a40e9d6e76f adee1920e10 ed2376acc6e 92fc143fe36 8bab3c26d76 ab4e1dcf964 59f6e85cd01 5ccce269d2b 57b5f226809 130cbb64478 66be7a615be 8c9b48508c8 b0f09ba1ea4 d3928d5c659 d880d7fabe5 032f17c27bc 1de639d2b41 c96e91d48a8 ae5be6915c7 095cb8b517b. fa2f007e452 128073829d4 5b1bb528c61 f964de317be 714f6ac2deb 75aa4a15261 727915525b9 6cc48a0c639
+Ported or not applicable, though the audit still flags them (keep them out of the candidates on a rerun): 88d75cb0335 bc048138870 9453792437d 198387411d2 13103a00793 fc5b8af42e4 aabfb399a8c b1daa76b65a d0665b07134 ac53e23b5a2 44538075bdf c50aae2b1b2 807e18edaff 7fa5afdeb84 bbd051d8a6b f31b27fd750 2f29996dd99 93f713cf551 193e3a5a1fc da76b94491e 3f3660863c5 0386d784bc8 07b758bf938 143374f759f 1d19049f6e3 22fd1ac756e 3bd6b6d4d63 4c0e2c06244 56ee5bb2684 592082dee72 655769534b4 70970592ab0 7981253e7c3 87d45a1d703 8cde78af3c5 8d5a3a1908f a40e9d6e76f adee1920e10 ed2376acc6e 92fc143fe36 8bab3c26d76 ab4e1dcf964 59f6e85cd01 5ccce269d2b 57b5f226809 130cbb64478 66be7a615be 8c9b48508c8 b0f09ba1ea4 d3928d5c659 d880d7fabe5 032f17c27bc 1de639d2b41 c96e91d48a8 ae5be6915c7 095cb8b517b. fa2f007e452 128073829d4 5b1bb528c61 f964de317be 714f6ac2deb 75aa4a15261 727915525b9 6cc48a0c639
 
 Not this port's: `index_merge`'s SHOW CREATE VIEW, where Go master restores `USE_INDEX_MERGE(`t1` )`. The hparser branch's own Go (`pkg/parser/ast/misc.go`, `TableOptimizerHint.Restore`) writes the table-to-index space only before an index list, and the Rust parser follows that Go (see `STALE_RECORDINGS`).
