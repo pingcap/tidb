@@ -692,6 +692,7 @@ pub(super) fn rollback_modify_schema_read_only(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    txn.set_must_rollback_txn_on_error();
     // The execution path records progress before writing database metadata:
     // a cancelled queued job must not undo a preceding job's change.
     if active.job.schema_state == SchemaState::NONE {
@@ -702,13 +703,8 @@ pub(super) fn rollback_modify_schema_read_only(
         .database(active.job.schema_id)
         .map_err(|error| job_meta_error(&meta, error))?;
     let args = tidb_model::get_modify_schema_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("ALTER DATABASE READ ONLY job has nil args".to_owned()),
-            )
-        })?;
+        .map_err(|error| DdlPlanError::Encode(error.to_string()))?
+        .ok_or_else(|| DdlPlanError::Encode("ALTER DATABASE READ ONLY job has nil args".to_owned()))?;
     let mut info = database.unwrap_or_default();
     info.read_only = !args.read().read_only.get();
     meta.update_database(&info).map_err(|error| job_meta_error(&meta, error))?;

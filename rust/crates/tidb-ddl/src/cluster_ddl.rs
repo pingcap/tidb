@@ -5370,7 +5370,9 @@ fn record_ddl_cancellation_error(
         }
     } else {
         let limit = load_limit();
-        if job.error_count > limit {
+        // Once the read-only flag was published, recovery must finish before
+        // the job can enter a terminal state, even after repeated failures.
+        if job.error_count > limit && !rollingback::needs_schema_read_only_rollback(job) {
             let message =
                 format!("rollback DDL job error count exceed the limit {limit}, cancelled it now");
             // Replacing the diagnostic must not count the same failure twice.
@@ -5395,14 +5397,14 @@ fn count_ddl_action_error(job: &mut Job, error: &DdlPlanError, load_limit: &dyn 
 // Go worker.countForPanic is distinct from countForError: below the limit it
 // keeps the earlier error (including nil), and counts every panic just once.
 fn count_ddl_action_panic(job: &mut Job, load_limit: &dyn Fn() -> i64) {
-    job.state = if job.is_rollingback() {
+    job.state = if job.is_rollingback() && !rollingback::needs_schema_read_only_rollback(job) {
         JobState::CANCELLED
     } else {
         JobState::CANCELLING
     };
     job.error_count += 1;
     let limit = load_limit();
-    if job.error_count > limit {
+    if job.error_count > limit && !rollingback::needs_schema_read_only_rollback(job) {
         job.error = Some(GoShared::new(unknown_ddl_job_error(format!(
             "panic in handling DDL logic and error count beyond the limitation {limit}, cancelled"
         ))));
