@@ -1893,6 +1893,8 @@ func (p *LogicalJoin) updateEQCond() {
 		if !expression.ExprFromSchema(lExpr, lChild.Schema()) || !expression.ExprFromSchema(rExpr, rChild.Schema()) {
 			lExpr, rExpr = rExpr, lExpr
 			if !expression.ExprFromSchema(lExpr, lChild.Schema()) || !expression.ExprFromSchema(rExpr, rChild.Schema()) {
+				// Decorrelation can turn l.b IN (SELECT r.b + l.a FROM r)
+				// into an equality whose right operand needs both children.
 				return
 			}
 		}
