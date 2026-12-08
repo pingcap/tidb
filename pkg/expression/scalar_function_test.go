@@ -179,71 +179,90 @@ func TestColumnSubstituteGroupingCleansHashCode(t *testing.T) {
 	require.False(t, ExpressionsSemanticEqual(origSF, got))
 }
 
-func TestFTSMatchWordOptionsBelongToBuiltinSignature(t *testing.T) {
+func TestFTSMatchWordParserArgument(t *testing.T) {
 	setupStarterFTSTest(t)
 	ctx := mock.NewContext()
-	column := &Column{
-		ID:       11,
-		UniqueID: 21,
-		RetType:  types.NewFieldType(mysql.TypeVarchar),
-	}
-	newMatchWord := func(parserName string) *ScalarFunction {
+	column := &Column{ID: 11, UniqueID: 21, RetType: types.NewFieldType(mysql.TypeVarchar)}
+	newMatchWord := func(col *Column, parserName string) *ScalarFunction {
 		t.Helper()
-		expr := NewFunctionInternal(
-			ctx,
-			ast.FTSMatchWord,
-			types.NewFieldType(mysql.TypeDouble),
-			NewStrConst("hello"),
-			column,
-		).(*ScalarFunction)
-		SetFTSMatchWordOptions(expr, &FTSMatchWordOptions{
-			Fields: []FTSMatchWordFieldOption{{ParserName: parserName}},
-		})
-		return expr
+		parserArg, err := NewFTSParserArg([]string{parserName})
+		require.NoError(t, err)
+		require.Equal(t, ASCII, parserArg.Repertoire())
+		require.Equal(t, mysql.DefaultCharset, parserArg.RetType.GetCharset())
+		require.Equal(t, CoercibilityCoercible, parserArg.Coercibility())
+		fn, err := NewFunction(ctx, ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble), NewStrConst("hello"), col, parserArg)
+		require.NoError(t, err)
+		return fn.(*ScalarFunction)
 	}
 
-	standard := newMatchWord("STANDARD")
-	ngram := newMatchWord("NGRAM")
+	standard := newMatchWord(column, "STANDARD")
+	ngram := newMatchWord(column, "NGRAM")
 	require.False(t, standard.Equal(ctx, ngram))
 	require.False(t, standard.Equals(ngram))
 	require.NotEqual(t, standard.HashCode(), ngram.HashCode())
 	require.NotEqual(t, standard.CanonicalHashCode(), ngram.CanonicalHashCode())
-
 	hash64 := func(sf *ScalarFunction) uint64 {
 		h := base.NewHashEqualer()
 		sf.Hash64(h)
 		return h.Sum64()
 	}
 	require.NotEqual(t, hash64(standard), hash64(ngram))
+	for _, equivalent := range []*ScalarFunction{standard.Clone().(*ScalarFunction), newMatchWord(column, "STANDARD_V1")} {
+		require.True(t, standard.Equal(ctx, equivalent))
+		require.True(t, standard.Equals(equivalent))
+		require.Equal(t, standard.HashCode(), equivalent.HashCode())
+		require.Equal(t, standard.CanonicalHashCode(), equivalent.CanonicalHashCode())
+		require.Equal(t, hash64(standard), hash64(equivalent))
+	}
 
-	clone := standard.Clone().(*ScalarFunction)
-	require.True(t, standard.Equal(ctx, clone))
-	require.Equal(t, standard.HashCode(), clone.HashCode())
-	require.Equal(t, "STANDARD", GetFTSMatchWordOptions(clone).Fields[0].ParserName)
-	SetFTSMatchWordOptions(clone, &FTSMatchWordOptions{
-		Fields: []FTSMatchWordFieldOption{{ParserName: "NGRAM"}},
-	})
-	require.Equal(t, "STANDARD", GetFTSMatchWordOptions(standard).Fields[0].ParserName)
-	require.Equal(t, "NGRAM", GetFTSMatchWordOptions(clone).Fields[0].ParserName)
+	rebuilt, err := EvaluateExprWithNull(ctx, NewSchema(), standard, false)
+	require.NoError(t, err)
+	require.True(t, standard.Equals(rebuilt))
+	for _, charset := range []string{"gbk", "latin1"} {
+		t.Run(charset, func(t *testing.T) {
+			col := column.Clone().(*Column)
+			col.RetType = types.NewFieldTypeWithCollation(mysql.TypeVarchar, charset+"_bin", 10)
+			original := newMatchWord(col, "STANDARD")
+			replacement := col.Clone().(*Column)
+			replacement.UniqueID++
+			substituted := ColumnSubstitute(ctx, original, NewSchema(col), []Expression{replacement})
+			info := InterpretFullTextSearchExpr(substituted)
+			require.NotNil(t, info)
+			require.Equal(t, replacement.UniqueID, info.Columns[0].UniqueID)
+			require.Equal(t, "STANDARD_V1", info.Clause.Fields[0].IndexField)
+		})
+	}
 
-	persistedName := newMatchWord("STANDARD_V1")
-	require.True(t, standard.Equal(ctx, persistedName))
-	require.Equal(t, standard.HashCode(), persistedName.HashCode())
-	require.Equal(t, hash64(standard), hash64(persistedName))
+	for _, names := range [][]string{nil, {"", ""}} {
+		arg, err := NewFTSParserArg(names)
+		require.NoError(t, err)
+		require.Empty(t, arg.Value.GetString())
+	}
+	for _, invalid := range []string{"STANDARD", "unknown", "STANDARD_V1,", ","} {
+		_, err := NewFunction(ctx, ast.FTSMatchWord, standard.RetType, NewStrConst("hello"), column, NewStrConst(invalid))
+		require.Error(t, err)
+	}
+	_, err = NewFTSParserArg([]string{"not a parser"})
+	require.Error(t, err)
 
-	implicit := newMatchWord("")
-	defaultMatch := implicit.Clone().(*ScalarFunction)
-	SetFTSMatchWordOptions(defaultMatch, nil)
-	require.True(t, implicit.Equals(defaultMatch))
-	require.Equal(t, implicit.CanonicalHashCode(), defaultMatch.CanonicalHashCode())
-
-	replacement := column.Clone().(*Column)
-	replacement.UniqueID = 22
-	substituted := ColumnSubstitute(ctx, standard, NewSchema(column), []Expression{replacement})
-	info := InterpretFullTextSearchExpr(substituted)
-	require.NotNil(t, info)
-	require.Equal(t, replacement.UniqueID, info.Columns[0].UniqueID)
-	require.Equal(t, "STANDARD", info.Clause.Fields[0].IndexField)
+	// Each nested FTS leaf consumes its own selectors. The wire children
+	// retain the query and column, and Val carries the bound analyzers.
+	root := NewFunctionInternal(ctx, ast.LogicAnd, types.NewFieldType(mysql.TypeTiny), standard, ngram)
+	clauses := map[*ScalarFunction]*QueryClause{
+		standard: InterpretFullTextSearchExpr(standard).Clause,
+		ngram:    InterpretFullTextSearchExpr(ngram).Clause,
+	}
+	wire, err := FTSQueryExpressionToPB(ctx, &mock.Client{}, root, clauses)
+	require.NoError(t, err)
+	require.Len(t, wire.Children, 2)
+	for i, name := range []string{"STANDARD_V1", "NGRAM_V1"} {
+		leaf := wire.Children[i]
+		require.Equal(t, tipb.ScalarFuncSig_FTSMatchWord, leaf.Sig)
+		require.Len(t, leaf.Children, 2)
+		clause, err := DecodeFTSQueryClause(*leaf)
+		require.NoError(t, err)
+		require.Equal(t, name, clause.Fields[0].IndexField)
+	}
 }
 
 func TestMatchFTSQueryPBAndMarkFiltersAcceptsMatchWordRoot(t *testing.T) {

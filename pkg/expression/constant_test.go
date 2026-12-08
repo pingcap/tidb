@@ -203,17 +203,16 @@ func TestTryToReplaceCondSkipsFTSMatchWord(t *testing.T) {
 	fieldType.SetCollate("binary")
 	source := newColumnWithType(1, fieldType)
 	target := newColumnWithType(2, fieldType.Clone())
+	parserArg, err := NewFTSParserArg([]string{"NGRAM"})
+	require.NoError(t, err)
 	match := NewFunctionInternal(
 		ctx,
 		ast.FTSMatchWord,
 		types.NewFieldType(mysql.TypeDouble),
 		NewStrConst("ignored"),
 		source,
+		parserArg,
 	).(*ScalarFunction)
-	options := &FTSMatchWordOptions{
-		Fields: []FTSMatchWordFieldOption{{ParserName: "NGRAM"}},
-	}
-	SetFTSMatchWordOptions(match, options)
 
 	replaced, unsafeToPropagate, result := tryToReplaceCond(ctx, source, target, match, false)
 	require.False(t, replaced)

@@ -20,12 +20,10 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"unsafe"
 
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/util/codec"
-	"github.com/pingcap/tidb/pkg/util/hack"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tipb/go-tipb"
 )
 
@@ -51,88 +49,56 @@ type FTSInfo struct {
 	Clause   *QueryClause
 }
 
-// FTSMatchWordFieldOption contains the parser selected for one field argument
-// of FTS_MATCH_WORD. An empty parser name means the parser should be inferred
-// from the selected full-text index.
-type FTSMatchWordFieldOption struct {
-	ParserName string
-}
-
-// FTSMatchWordOptions contains function-local FTS_MATCH_WORD metadata.
-// Fields[i] describes args[i+1], because args[0] is the query.
-type FTSMatchWordOptions struct {
-	Fields []FTSMatchWordFieldOption
-}
-
-func (o *FTSMatchWordOptions) clone() *FTSMatchWordOptions {
-	if o == nil {
-		return nil
-	}
-	cloned := &FTSMatchWordOptions{
-		Fields: make([]FTSMatchWordFieldOption, len(o.Fields)),
-	}
-	copy(cloned.Fields, o.Fields)
-	return cloned
-}
-
-// MemoryUsage returns the memory usage of FTSMatchWordOptions.
-func (o *FTSMatchWordOptions) MemoryUsage() int64 {
-	if o == nil {
-		return 0
-	}
-	usage := int64(unsafe.Sizeof(*o)) + int64(cap(o.Fields))*int64(unsafe.Sizeof(FTSMatchWordFieldOption{}))
-	for _, field := range o.Fields {
-		usage += int64(len(field.ParserName))
-	}
-	return usage
-}
-
-// SetFTSMatchWordOptions replaces the FTS match metadata associated with sf.
-// The options are copied so callers cannot mutate an expression without also
-// invalidating its cached hashes.
-func SetFTSMatchWordOptions(sf *ScalarFunction, options *FTSMatchWordOptions) {
-	if sf == nil || sf.FuncName.L != ast.FTSMatchWord {
-		return
-	}
-	sig, ok := sf.Function.(*builtinFtsMatchWordSig)
-	if !ok {
-		return
-	}
-	sig.options = options.clone()
-	var key []byte
-	if options != nil {
-		for i, field := range options.Fields {
-			if field.ParserName == "" {
-				continue
-			}
-			key = codec.EncodeInt(key, int64(i))
-			key = codec.EncodeCompactBytes(key, hack.Slice(normalizeFullTextParserName(field.ParserName)))
+// NewFTSParserArg encodes per-field WITH PARSER selectors as the last argument
+// of FTS_MATCH_WORD. Empty slots select the index default. An empty string
+// represents all defaults, regardless of the number of fields.
+func NewFTSParserArg(names []string) (*Constant, error) {
+	var canonical []string
+	for i, name := range names {
+		if name == "" {
+			continue
 		}
+		parser := ast.GetFullTextParserTypeByName(name)
+		if parser == ast.FullTextParserTypeInvalid {
+			return nil, fmt.Errorf("unknown full-text parser type %q", name)
+		}
+		if canonical == nil {
+			canonical = make([]string, len(names))
+		}
+		canonical[i] = string(parser)
 	}
-	sig.parserKey = string(key)
-	sf.hashcode = nil
-	sf.canonicalhashcode = nil
+	arg := NewStrConst(strings.Join(canonical, ","))
+	arg.SetRepertoire(ASCII)
+	return arg, nil
 }
 
-// GetFTSMatchWordOptions returns a copy of the FTS match metadata associated
-// with sf.
-func GetFTSMatchWordOptions(sf *ScalarFunction) *FTSMatchWordOptions {
-	if sf == nil || sf.FuncName.L != ast.FTSMatchWord {
-		return nil
+// ftsParserNames returns nil for all defaults. Only canonical encodings may
+// enter the expression tree, so equivalent selectors have identical hashes.
+func ftsParserNames(expr Expression, fieldCount int) ([]string, bool) {
+	arg, ok := expr.(*Constant)
+	if !ok || arg.DeferredExpr != nil || arg.ParamMarker != nil || arg.Value.Kind() != types.KindString {
+		return nil, false
 	}
-	sig, ok := sf.Function.(*builtinFtsMatchWordSig)
-	if !ok {
-		return nil
+	encoded := arg.Value.GetString()
+	if encoded == "" {
+		return nil, true
 	}
-	return sig.options.clone()
-}
-
-func normalizeFullTextParserName(name string) string {
-	parserType := ast.GetFullTextParserTypeByName(name)
-	if parserType != ast.FullTextParserTypeInvalid {
-		return string(parserType)
+	names := strings.Split(encoded, ",")
+	if len(names) != fieldCount {
+		return nil, false
 	}
-	return strings.ToUpper(name)
+	explicit := false
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		parser := ast.GetFullTextParserTypeByName(name)
+		if parser == ast.FullTextParserTypeInvalid || string(parser) != name {
+			return nil, false
+		}
+		explicit = true
+	}
+	return names, explicit
 }
 
 func normalizeFTSScoreMode(mode string) string {
@@ -173,32 +139,33 @@ func InterpretFullTextSearchExpr(expr Expression) *FTSInfo {
 		return nil
 	}
 
-	if len(x.GetArgs()) < 2 {
+	args := x.GetArgs()
+	if len(args) < 3 {
 		return nil
 	}
-	argQuery := x.GetArgs()[0]
+	argQuery := args[0]
 
 	query, ok := argQuery.(*Constant)
 	if !ok {
 		return nil
 	}
 	queryText := query.Value.GetString()
-	options := GetFTSMatchWordOptions(x)
-	fieldCount := len(x.GetArgs()) - 1
-	if options != nil && len(options.Fields) != fieldCount {
+	fieldCount := len(args) - 2
+	names, ok := ftsParserNames(args[len(args)-1], fieldCount)
+	if !ok {
 		return nil
 	}
 	columns := make([]*Column, 0, fieldCount)
 	fields := make([]QueryField, 0, fieldCount)
-	for i, arg := range x.GetArgs()[1:] {
+	for i, arg := range args[1 : len(args)-1] {
 		column, ok := arg.(*Column)
 		if !ok {
 			return nil
 		}
 		columns = append(columns, column)
 		parserName := ""
-		if options != nil {
-			parserName = options.Fields[i].ParserName
+		if names != nil {
+			parserName = names[i]
 		}
 		fields = append(fields, QueryField{
 			ColID:      column.ID,
@@ -328,7 +295,14 @@ func attachFTSQueryClauses(
 		if err != nil {
 			return fmt.Errorf("encode full-text query clause: %w", err)
 		}
+		if len(args) < 3 || len(clause.Fields) != len(args)-2 {
+			return fmt.Errorf("full-text query field count does not match its index binding")
+		}
+		// TiFlash reads the resolved analyzers from Val. Its children contain
+		// only the query and field columns, in their original order.
 		pbExpr.Val = encoded
+		pbExpr.Children = pbExpr.Children[:len(args)-1]
+		return nil
 	}
 	for i, arg := range args {
 		if err := attachFTSQueryClauses(arg, pbExpr.Children[i], clauses); err != nil {

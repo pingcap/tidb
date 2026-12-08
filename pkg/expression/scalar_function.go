@@ -36,32 +36,6 @@ import (
 
 var _ base.HashEquals = &ScalarFunction{}
 
-// builtinWithOptions contributes SQL semantics that cannot be recovered from
-// the function name and arguments. An empty key denotes the default options.
-type builtinWithOptions interface {
-	signatureKey() string
-	copyOptionsTo(builtinFunc)
-}
-
-func (sf *ScalarFunction) signatureKey() string {
-	if sig, ok := sf.Function.(builtinWithOptions); ok {
-		return sig.signatureKey()
-	}
-	return ""
-}
-
-// rebuildWithArgs reruns type inference and preserves the original signature options.
-func (sf *ScalarFunction) rebuildWithArgs(ctx BuildContext, args ...Expression) (Expression, error) {
-	rebuilt, err := NewFunction(ctx, sf.FuncName.L, sf.RetType, args...)
-	if sig, ok := sf.Function.(builtinWithOptions); ok && err == nil {
-		if scalar, ok := rebuilt.(*ScalarFunction); ok {
-			sig.copyOptionsTo(scalar.Function)
-			scalar.CleanHashCode()
-		}
-	}
-	return rebuilt, err
-}
-
 // ScalarFunction is the function that returns a value.
 type ScalarFunction struct {
 	FuncName ast.CIStr
@@ -640,9 +614,6 @@ func (sf *ScalarFunction) Equal(ctx EvalContext, e Expression) bool {
 	if !sf.RetType.Equal(fun.RetType) {
 		return false
 	}
-	if sf.signatureKey() != fun.signatureKey() {
-		return false
-	}
 	if len(sf.hashcode) > 0 && len(fun.hashcode) > 0 {
 		if intest.InTest {
 			assertCheckHashCode(sf)
@@ -965,9 +936,6 @@ func simpleCanonicalizedHashCode(sf *ScalarFunction) {
 			sf.canonicalhashcode = append(sf.canonicalhashcode, byte(evalTp))
 		}
 	}
-	if key := sf.signatureKey(); key != "" {
-		sf.canonicalhashcode = codec.EncodeCompactBytes(sf.canonicalhashcode, hack.Slice(key))
-	}
 }
 
 // Hash64 implements HashEquals.<0th> interface.
@@ -984,9 +952,6 @@ func (sf *ScalarFunction) Hash64(h base.Hasher) {
 	h.HashInt(len(sf.GetArgs()))
 	for _, arg := range sf.GetArgs() {
 		arg.Hash64(h)
-	}
-	if key := sf.signatureKey(); key != "" {
-		h.HashString(key)
 	}
 }
 
@@ -1013,7 +978,7 @@ func (sf *ScalarFunction) Equals(other any) bool {
 			return false
 		}
 	}
-	return ok && sf.signatureKey() == sf2.signatureKey()
+	return ok
 }
 
 // ReHashCode is used after we change the argument in place.
@@ -1025,9 +990,6 @@ func ReHashCode(sf *ScalarFunction) {
 	sf.hashcode = codec.EncodeCompactBytes(sf.hashcode, hack.Slice(sf.FuncName.L))
 	for _, arg := range sf.GetArgs() {
 		sf.hashcode = append(sf.hashcode, arg.HashCode()...)
-	}
-	if key := sf.signatureKey(); key != "" {
-		sf.hashcode = codec.EncodeCompactBytes(sf.hashcode, hack.Slice(key))
 	}
 	// Cast is a special case. The RetType should also be considered as an argument.
 	// Please see `newFunctionImpl()` for detail.

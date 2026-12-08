@@ -1080,12 +1080,16 @@ func (bindings ftsIndexBindings) rebuildFTSIndexMatch(
 	if matchColumn.RetType.EvalType() != types.ETString {
 		matchColumn.RetType = types.NewFieldType(mysql.TypeVarchar)
 	}
+	parserArg, err := expression.NewFTSParserArg(nil)
+	if err != nil {
+		return nil, false
+	}
 	rebuilt := expression.NewFunctionInternal(
 		ctx,
 		ast.FTSMatchWord,
 		types.NewFieldType(mysql.TypeDouble),
 		expression.NewStrConst(queryText),
-		matchColumn,
+		matchColumn, parserArg,
 	)
 	scalar, ok := rebuilt.(*expression.ScalarFunction)
 	if !ok {

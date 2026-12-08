@@ -311,13 +311,14 @@ func TestRewriteFTSMatchWordParserOptions(t *testing.T) {
 		name           string
 		sql            string
 		expectedFields []expression.QueryField
+		errMsg         string
 	}{
 		{
 			name: "dedicated syntax with parser selectors",
 			sql:  "select fts_match_word('hello', col1 WITH PARSER STANDARD, col1 WITH PARSER NGRAM)",
 			expectedFields: []expression.QueryField{
-				{ColID: column.ID, IndexField: "STANDARD"},
-				{ColID: column.ID, IndexField: "NGRAM"},
+				{ColID: column.ID, IndexField: string(ast.FullTextParserTypeStandardV1)},
+				{ColID: column.ID, IndexField: string(ast.FullTextParserTypeNgramV1)},
 			},
 		},
 		{
@@ -326,6 +327,11 @@ func TestRewriteFTSMatchWordParserOptions(t *testing.T) {
 			expectedFields: []expression.QueryField{
 				{ColID: column.ID},
 			},
+		},
+		{
+			name:   "quoted function cannot supply the internal parser argument",
+			sql:    "select `fts_match_word`('hello', col1, 'STANDARD_V1')",
+			errMsg: "FTS_MATCH_WORD fields must be columns",
 		},
 	}
 	for _, test := range tests {
@@ -338,10 +344,15 @@ func TestRewriteFTSMatchWordParserOptions(t *testing.T) {
 			builder, _ := NewPlanBuilder().Init(ctx, nil, hint.NewQBHintHandler(nil))
 			builder.rewriterCounter++
 			rewriter := builder.getExpressionRewriter(context.TODO(), nil)
+			rewriter.preserveMaskingDependencies = true
 			rewriter.schema = expression.NewSchema(column)
 			rewriter.names = types.NameSlice{&types.FieldName{ColName: ast.NewCIStr("col1")}}
 			rewritten, _, err := rewriteExprNode(rewriter, call, true)
 			builder.rewriterCounter--
+			if test.errMsg != "" {
+				require.ErrorContains(t, err, test.errMsg)
+				return
+			}
 			require.NoError(t, err)
 
 			info := expression.InterpretFullTextSearchExpr(rewritten)
@@ -350,6 +361,20 @@ func TestRewriteFTSMatchWordParserOptions(t *testing.T) {
 			require.Len(t, info.Columns, len(test.expectedFields))
 			for _, rewrittenColumn := range info.Columns {
 				require.Same(t, column, rewrittenColumn)
+			}
+
+			// Masking rebuilds from the arguments recorded before type inference.
+			require.NotNil(t, builder.maskingSources)
+			replacement := column.Clone().(*expression.Column)
+			replacement.UniqueID++
+			failed, rebuilt, err := expression.ColumnSubstituteAllFromSource(ctx.GetExprCtx(), rewritten, rewriter.schema, []expression.Expression{replacement})
+			require.NoError(t, err)
+			require.False(t, failed)
+			rebuiltInfo := expression.InterpretFullTextSearchExpr(rebuilt)
+			require.NotNil(t, rebuiltInfo)
+			require.Equal(t, test.expectedFields, rebuiltInfo.Clause.Fields)
+			for _, field := range rebuiltInfo.Columns {
+				require.Same(t, replacement, field)
 			}
 		})
 	}

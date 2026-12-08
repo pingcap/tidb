@@ -41,6 +41,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func mustFTSParserArg(t *testing.T, names ...string) *expression.Constant {
+	t.Helper()
+	arg, err := expression.NewFTSParserArg(names)
+	require.NoError(t, err)
+	return arg
+}
+
 func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 	setupStarterFTSTest(t)
 	store, err := mockstore.NewMockStore(mockstore.WithMockTiFlash(1))
@@ -88,7 +95,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			ast.FTSMatchWord,
 			types.NewFieldType(mysql.TypeDouble),
 			&expression.Constant{Value: types.NewStringDatum("hello"), RetType: types.NewFieldType(mysql.TypeVarchar)},
-			column,
+			column, mustFTSParserArg(t),
 		)
 		ftsPath := &util.AccessPath{
 			Index:            indexInfo,
@@ -115,7 +122,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			ast.FTSMatchWord,
 			types.NewFieldType(mysql.TypeDouble),
 			&expression.Constant{Value: types.NewStringDatum(query), RetType: types.NewFieldType(mysql.TypeVarchar)},
-			ds.Schema().Columns[0],
+			ds.Schema().Columns[0], mustFTSParserArg(t),
 		)
 	}
 	newIndex := func(columnInfo *model.ColumnInfo, id int64, name string, parser ast.FullTextAnalyzerType) *model.IndexInfo {
@@ -148,6 +155,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Equal(t, tipb.ScalarFuncSig_FTSMatchWord, info.MatchExpr[0].Sig)
 		clause, err := expression.DecodeFTSQueryClause(info.MatchExpr[0])
 		require.NoError(t, err)
+		require.Len(t, info.MatchExpr[0].Children, 1+len(clause.Fields))
 		return clause
 	}
 	resolveFTS := func(ds *DataSource) error {
@@ -287,14 +295,8 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			types.NewFieldType(mysql.TypeDouble),
 			&expression.Constant{Value: types.NewStringDatum("hello"), RetType: types.NewFieldType(mysql.TypeVarchar)},
 			titleColumn,
-			bodyColumn,
+			bodyColumn, mustFTSParserArg(t, titleParser, bodyParser),
 		).(*expression.ScalarFunction)
-		expression.SetFTSMatchWordOptions(ftsExpr, &expression.FTSMatchWordOptions{
-			Fields: []expression.FTSMatchWordFieldOption{
-				{ParserName: titleParser},
-				{ParserName: bodyParser},
-			},
-		})
 		ftsPath := &util.AccessPath{
 			Index:           indexInfo,
 			StoreType:       kv.TiFlash,
@@ -317,7 +319,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		ds.TblCols = append([]*expression.Column(nil), ds.Schema().Columns...)
 		body := ds.Schema().Columns[1]
 		anchor := expression.NewFunctionInternal(ds.SCtx().GetExprCtx(), ast.FTSMatchWord,
-			types.NewFieldType(mysql.TypeDouble), expression.NewStrConst("foo"), ds.Schema().Columns[0])
+			types.NewFieldType(mysql.TypeDouble), expression.NewStrConst("foo"), ds.Schema().Columns[0], mustFTSParserArg(t))
 		covered := expression.NewFunctionInternal(ds.SCtx().GetExprCtx(), ast.EQ,
 			types.NewFieldType(mysql.TypeTiny), body, expression.NewStrConst("one"))
 		conditions := []expression.Expression{anchor, covered}
@@ -509,7 +511,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			ast.FTSMatchWord,
 			types.NewFieldType(mysql.TypeDouble),
 			&expression.Constant{Value: types.NewStringDatum("body words"), RetType: types.NewFieldType(mysql.TypeVarchar)},
-			bodyColumn,
+			bodyColumn, mustFTSParserArg(t),
 		)
 		ftsPath := &util.AccessPath{
 			Index:           indexInfo,
@@ -607,7 +609,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			ast.FTSMatchWord,
 			types.NewFieldType(mysql.TypeDouble),
 			expression.NewStrConst("hello"),
-			titleColumn,
+			titleColumn, mustFTSParserArg(t),
 		)
 		exactMatch := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(),
@@ -644,6 +646,8 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		matchWordPB := root.Children[0]
 		require.Equal(t, tipb.ScalarFuncSig_FTSMatchWord, matchWordPB.Sig)
 		require.Equal(t, tipb.ScalarFuncSig_FTSMatchWord, root.Children[1].Sig)
+		require.Len(t, matchWordPB.Children, 2)
+		require.Len(t, root.Children[1].Children, 2)
 		clause, err := expression.DecodeFTSQueryClause(*matchWordPB)
 		require.NoError(t, err)
 		require.Equal(t, expression.QueryClause{
@@ -667,7 +671,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			}},
 		}, exactClause)
 		require.Equal(t, bodyInfo.ID, bodyColumn.ID)
-		require.Nil(t, expression.GetFTSMatchWordOptions(matchWord.(*expression.ScalarFunction)))
+		require.Empty(t, expression.InterpretFullTextSearchExpr(matchWord).Clause.Fields[0].IndexField)
 	})
 
 	t.Run("absorbs covered CNF predicates into the match tree", func(t *testing.T) {
@@ -678,13 +682,8 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		newMatch := func(query string, column *expression.Column, parser string) *expression.ScalarFunction {
 			match := expression.NewFunctionInternal(
 				ds.SCtx().GetExprCtx(), ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble),
-				expression.NewStrConst(query), column,
+				expression.NewStrConst(query), column, mustFTSParserArg(t, parser),
 			).(*expression.ScalarFunction)
-			if parser != "" {
-				expression.SetFTSMatchWordOptions(match, &expression.FTSMatchWordOptions{
-					Fields: []expression.FTSMatchWordFieldOption{{ParserName: parser}},
-				})
-			}
 			return match
 		}
 		anchor := expression.NewFunctionInternal(
@@ -763,7 +762,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		ds, _, _, _ := newMultiColumnFTSDataSource("", "NGRAM")
 		anchor := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(), ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble),
-			expression.NewStrConst("foo"), ds.Schema().Columns[0],
+			expression.NewStrConst("foo"), ds.Schema().Columns[0], mustFTSParserArg(t),
 		)
 		leftExact := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(), ast.EQ, types.NewFieldType(mysql.TypeTiny),
@@ -798,7 +797,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		ds, _, _, _ := newMultiColumnFTSDataSource("", "NGRAM")
 		anchor := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(), ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble),
-			expression.NewStrConst("foo"), ds.Schema().Columns[0],
+			expression.NewStrConst("foo"), ds.Schema().Columns[0], mustFTSParserArg(t),
 		)
 		covered := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(), ast.Like, types.NewFieldType(mysql.TypeTiny),
@@ -820,7 +819,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		ds, _, _, bodyInfo := newMultiColumnFTSDataSource("", "NGRAM")
 		anchor := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(), ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble),
-			expression.NewStrConst("foo"), ds.Schema().Columns[0],
+			expression.NewStrConst("foo"), ds.Schema().Columns[0], mustFTSParserArg(t),
 		)
 		residual := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(), ast.Like, types.NewFieldType(mysql.TypeTiny),
@@ -870,7 +869,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		}
 		anchor := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(), ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble),
-			expression.NewStrConst("foo"), ds.Schema().Columns[0],
+			expression.NewStrConst("foo"), ds.Schema().Columns[0], mustFTSParserArg(t),
 		)
 		residual := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(), ast.Like, types.NewFieldType(mysql.TypeTiny),
@@ -913,7 +912,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		ds, _, _, _ := newMultiColumnFTSDataSource("", "NGRAM")
 		match := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(), ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble),
-			expression.NewStrConst("foo"), ds.Schema().Columns[0],
+			expression.NewStrConst("foo"), ds.Schema().Columns[0], mustFTSParserArg(t),
 		)
 		lossy := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(), ast.Like, types.NewFieldType(mysql.TypeTiny),
@@ -1387,9 +1386,9 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		require.True(t, ok)
 		return result
 	}
-	newFTSMatchWord := func(args ...expression.Expression) *expression.ScalarFunction {
+	newFTSMatchWord := func(names []string, args ...expression.Expression) *expression.ScalarFunction {
 		t.Helper()
-		expr := expression.NewFunctionInternal(ctx, ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble), args...)
+		expr := expression.NewFunctionInternal(ctx, ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble), append(args, mustFTSParserArg(t, names...))...)
 		require.NotNil(t, expr)
 		result, ok := expr.(*expression.ScalarFunction)
 		require.True(t, ok)
@@ -1719,7 +1718,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 				scalar, ok := rebuilt.(*expression.ScalarFunction)
 				require.True(t, ok)
 				require.Equal(t, ast.FTSMatchWord, scalar.FuncName.L)
-				require.Len(t, scalar.GetArgs(), 2)
+				require.Len(t, scalar.GetArgs(), 3)
 				matchColumn, ok := scalar.GetArgs()[1].(*expression.Column)
 				require.True(t, ok, "FTS field argument must remain a direct column")
 				require.Equal(t, testCase.column.ID, matchColumn.ID)
@@ -2004,7 +2003,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 	})
 
 	t.Run("expressions containing FTS require a wholly lossless rewrite", func(t *testing.T) {
-		match := newFTSMatchWord(expression.NewStrConst("hello"), exactColumn)
+		match := newFTSMatchWord(nil, expression.NewStrConst("hello"), exactColumn)
 		ngram := newScalar(ast.Like, textColumn, expression.NewStrConst("abcd"), expression.NewInt64Const('\\'))
 		input := newScalar(ast.LogicOr, match, ngram)
 
@@ -2019,36 +2018,28 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 	t.Run("match word rejects exact and resolves supported analyzers", func(t *testing.T) {
 		query := expression.NewStrConst("hello")
 		singleAnalyzerColumn := exactColumn.Clone().(*expression.Column)
-		for _, explicit := range []bool{false, true} {
-			input := newFTSMatchWord(query, singleAnalyzerColumn)
-			if explicit {
-				expression.SetFTSMatchWordOptions(input, &expression.FTSMatchWordOptions{
-					Fields: []expression.FTSMatchWordFieldOption{{ParserName: "EXACT"}},
-				})
-			}
+		for _, parser := range []string{"", "EXACT"} {
+			input := newFTSMatchWord([]string{parser}, query, singleAnalyzerColumn)
 			rebuilt, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
 			require.False(t, ok)
 			require.Nil(t, rebuilt)
 			require.ErrorContains(t, err, "does not support fields using the EXACT parser")
 		}
 
-		input := newFTSMatchWord(query, textColumn)
-		expression.SetFTSMatchWordOptions(input, &expression.FTSMatchWordOptions{
-			Fields: []expression.FTSMatchWordFieldOption{{ParserName: "NGRAM"}},
-		})
+		input := newFTSMatchWord([]string{"NGRAM"}, query, textColumn)
 		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.True(t, ok)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypeNgramV1)
-		require.Equal(t, "NGRAM", expression.GetFTSMatchWordOptions(input).Fields[0].ParserName)
+		require.Equal(t, string(ast.FullTextParserTypeNgramV1), expression.InterpretFullTextSearchExpr(input).Clause.Fields[0].IndexField)
 
-		input = newFTSMatchWord(query, textColumn)
+		input = newFTSMatchWord(nil, query, textColumn)
 		rebuilt, ok = bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.True(t, ok)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypeStandardV1)
 	})
 
 	t.Run("direct match word rejects enum exact fields", func(t *testing.T) {
-		input := newFTSMatchWord(expression.NewStrConst("medium"), enumColumn)
+		input := newFTSMatchWord(nil, expression.NewStrConst("medium"), enumColumn)
 		rebuilt, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
@@ -2056,13 +2047,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 	})
 
 	t.Run("match word keeps parser selections scoped to field occurrences", func(t *testing.T) {
-		input := newFTSMatchWord(expression.NewStrConst("hello"), textColumn, textColumn)
-		expression.SetFTSMatchWordOptions(input, &expression.FTSMatchWordOptions{
-			Fields: []expression.FTSMatchWordFieldOption{
-				{ParserName: "STANDARD"},
-				{ParserName: "NGRAM"},
-			},
-		})
+		input := newFTSMatchWord([]string{"STANDARD", "NGRAM"}, expression.NewStrConst("hello"), textColumn, textColumn)
 
 		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.True(t, ok)
@@ -2072,8 +2057,8 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 			{ColID: textColumn.ID, IndexField: string(ast.FullTextParserTypeStandardV1)},
 			{ColID: textColumn.ID, IndexField: string(ast.FullTextParserTypeNgramV1)},
 		}, info.Fields)
-		require.Equal(t, "STANDARD", expression.GetFTSMatchWordOptions(input).Fields[0].ParserName)
-		require.Equal(t, "NGRAM", expression.GetFTSMatchWordOptions(input).Fields[1].ParserName)
+		require.Equal(t, string(ast.FullTextParserTypeStandardV1), expression.InterpretFullTextSearchExpr(input).Clause.Fields[0].IndexField)
+		require.Equal(t, string(ast.FullTextParserTypeNgramV1), expression.InterpretFullTextSearchExpr(input).Clause.Fields[1].IndexField)
 	})
 
 	t.Run("rejects uncovered columns and unstable or incompatible constants", func(t *testing.T) {
@@ -2168,7 +2153,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 			Columns:      []*model.IndexColumn{{Name: exactInfo.Name, Offset: 0}},
 			FullTextInfo: &ast.FullTextIndexInfo{ParserType: ast.FullTextParserTypeStandardV1},
 		}
-		input := newFTSMatchWord(expression.NewStrConst("hello"), uncoveredColumn)
+		input := newFTSMatchWord(nil, expression.NewStrConst("hello"), uncoveredColumn)
 		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, legacy)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)

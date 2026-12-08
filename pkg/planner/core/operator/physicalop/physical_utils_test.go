@@ -263,8 +263,10 @@ func TestFTSHandleRangeAndTopK(t *testing.T) {
 	handleCond := expression.NewFunctionInternal(ctx.GetExprCtx(), ast.EQ,
 		types.NewFieldType(mysql.TypeTiny), column, expression.NewInt64Const(42))
 	searchColumn := &expression.Column{ID: 2, UniqueID: 2, RetType: types.NewFieldType(mysql.TypeVarchar)}
+	parserArg, err := expression.NewFTSParserArg(nil)
+	require.NoError(t, err)
 	search := expression.NewFunctionInternal(ctx.GetExprCtx(), ast.FTSMatchWord,
-		types.NewFieldType(mysql.TypeDouble), expression.NewStrConst("foo"), searchColumn)
+		types.NewFieldType(mysql.TypeDouble), expression.NewStrConst("foo"), searchColumn, parserArg)
 	topK := uint32(10)
 	query := &tipb.FTSQueryInfo{IndexId: 3, TopK: &topK}
 	pkInfo := &model.ColumnInfo{ID: 1, FieldType: *column.RetType.Clone()}

@@ -403,9 +403,9 @@
       {
         "SQL": "explain format='brief' select * from t where fts_match_word('foo', anchor) and word_ci ilike 'Alpha-Beta%Gamma'",
         "Plan": [
-          "TableReader 1000.00 root  MppVersion: 3, data:ExchangeSender",
-          "└─ExchangeSender 1000.00 mpp[tiflash]  ExchangeType: PassThrough",
-          "  └─Selection 1000.00 mpp[tiflash]  ilike(test.t.word_ci, \"Alpha-Beta%Gamma\", 92)",
+          "TableReader 1.00 root  MppVersion: 3, data:ExchangeSender",
+          "└─ExchangeSender 1.00 mpp[tiflash]  ExchangeType: PassThrough",
+          "  └─Selection 1.00 mpp[tiflash]  ilike(test.t.word_ci, \"Alpha-Beta%Gamma\", 92)",
           "    └─TableFullScan 10000.00 mpp[tiflash] table:t, index:ft(anchor, char_ngram, word_ci, path) keep order:false, stats:pseudo, ftsIndex:(foo IN test.t.anchor AND alpha beta gamma IN test.t.word_ci)"
         ],
         "Warn": null
@@ -433,9 +433,9 @@
       {
         "SQL": "explain format='brief' select * from t where fts_match_word('foo', anchor) and not(char_ngram like 'abcd%')",
         "Plan": [
-          "TableReader 9000.00 root  MppVersion: 3, data:ExchangeSender",
-          "└─ExchangeSender 9000.00 mpp[tiflash]  ExchangeType: PassThrough",
-          "  └─Selection 9000.00 mpp[tiflash]  not(like(test.t.char_ngram, \"abcd%\", 92))",
+          "TableReader 9784.00 root  MppVersion: 3, data:ExchangeSender",
+          "└─ExchangeSender 9784.00 mpp[tiflash]  ExchangeType: PassThrough",
+          "  └─Selection 9784.00 mpp[tiflash]  not(like(test.t.char_ngram, \"abcd%\", 92))",
           "    └─TableFullScan 10000.00 mpp[tiflash] table:t, index:ft(anchor, char_ngram, word_ci, path) keep order:false, stats:pseudo, ftsIndex:foo IN test.t.anchor"
         ],
         "Warn": null
