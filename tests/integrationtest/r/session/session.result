@@ -189,3 +189,62 @@ deallocate prepare stmt1;
 select c1 from t where c2 = 20;
 c1
 3
+<<<<<<< HEAD
+=======
+select last_insert_id(1);
+last_insert_id(1)
+1
+select last_insert_id(0);
+last_insert_id(0)
+0
+select last_insert_id();
+last_insert_id()
+0
+VALUES ( ('foo'), ROW('bar') );
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 8 near "( ('foo'), ROW('bar') )" 
+show warnings;
+Level	Code	Message
+Error	1064	You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 8 near "( ('foo'), ROW('bar') )" 
+VALUES ( ('foo'), ROW('bar') );
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 8 near "( ('foo'), ROW('bar') )" 
+show warnings;
+Level	Code	Message
+Error	1064	You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 8 near "( ('foo'), ROW('bar') )" 
+VALUES ( ('foo'), ROW('bar') );
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 8 near "( ('foo'), ROW('bar') )" 
+show warnings;
+Level	Code	Message
+Error	1064	You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 8 near "( ('foo'), ROW('bar') )" 
+insert into mysql.tidb values ('tikv_gc_safe_point', '20160102-15:04:05 -0700', '') on duplicate key update variable_value='20160102-15:04:05 -0700';
+create table test.migration_snapshot_schema (id int primary key, old_value int not null);
+insert into test.migration_snapshot_schema values (1, 11), (2, 22);
+begin;
+select id from test.migration_snapshot_schema order by id;
+id
+1
+2
+set @snapshot_ts = @@tidb_current_ts;
+commit;
+drop table test.migration_snapshot_schema;
+create table test.migration_snapshot_schema (id int primary key, old_value int not null, new_only int not null);
+insert into test.migration_snapshot_schema values (99, 999, 777);
+set @restore_snapshot_sql = concat('set session_states ''{"sys-vars":{"tidb_snapshot":"', @snapshot_ts, '"},"status":2}''');
+prepare restore_snapshot from @restore_snapshot_sql;
+execute restore_snapshot;
+select * from test.migration_snapshot_schema order by id;
+id	old_value
+1	11
+2	22
+set session_states '{"status":2}';
+select * from test.migration_snapshot_schema order by id;
+id	old_value
+1	11
+2	22
+set session_states '{"sys-vars":{"tidb_snapshot":"0"},"status":2}';
+select * from test.migration_snapshot_schema order by id;
+id	old_value	new_only
+99	999	777
+set tidb_snapshot='';
+deallocate prepare restore_snapshot;
+drop table test.migration_snapshot_schema;
+>>>>>>> 5db461fa618 (session: restore snapshot schema during session migration (#74326))
