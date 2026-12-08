@@ -468,11 +468,33 @@ mod tests {
             let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
             (code, String::from_utf8(body.to_vec()).unwrap())
         };
-        for path in ["/dxf/schedule/status", "/dxf/task/active", "/dxf/task/history"] {
+        for path in ["/dxf/schedule/status", "/dxf/task/active", "/dxf/nodes", "/dxf/task/history"] {
             let (code, body) = call("POST", path);
             assert_eq!(code, 400);
             assert!(body.contains("This api only support GET method"));
         }
+        // Go TestDXFAPI "nodes api" (e63714fd000).
+        manager.execute_sql_with_new_session(&ctx, "delete from mysql.dist_framework_meta", &[]).unwrap();
+        let (code, body) = call("GET", "/dxf/nodes");
+        assert_eq!((code, serde_json::from_str::<serde_json::Value>(&body).unwrap()), (200, serde_json::json!([])), "{body}");
+        manager
+            .execute_sql_with_new_session(
+                &ctx,
+                "insert into mysql.dist_framework_meta(host, role, cpu_count, keyspace_id) values (':4002', 'background', 8, -1), (':4001', '', 4, -1)",
+                &[],
+            )
+            .unwrap();
+        let (code, body) = call("GET", "/dxf/nodes");
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!([
+                {"host": ":4001", "role": "", "cpu_count": 4},
+                {"host": ":4002", "role": "background", "cpu_count": 8},
+            ])
+        );
+        manager.execute_sql_with_new_session(&ctx, "delete from mysql.dist_framework_meta", &[]).unwrap();
+        manager.init_meta(&ctx, ":4000", "").unwrap();
         let (code, body) = call("GET", "/dxf/schedule/status");
         assert_eq!(code, 200, "{body}");
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();

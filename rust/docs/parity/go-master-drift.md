@@ -61,6 +61,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 168ddea3785 (keyspace-aware DISTRIBUTE TABLE): the executor has no store codec, so DISTRIBUTE TABLE and SHOW TABLE DISTRIBUTIONS send unprefixed `codec.EncodeBytes` ranges where Go master uses `EncodeRegionKey` / `EncodeRegionRange`, the job alias lacks the `{keyspace_id}:` prefix, and SHOW DISTRIBUTION JOBS does not filter other keyspaces' jobs (`trimDistributionAliasKeyspace`).
 - 8947a33f183 (compressed protocol): Go master compresses zlib envelopes at level 1 with klauspost's encoder and pools compressors (`ZlibCompressDefaultLevel = 1`, the packetio rewrite); `tidb-protocol/src/compression.rs` still encodes level 6 with heuristics tuned to the stdlib `compress/zlib` output sizes.
 - fa3d56e6c65 (`prepareSplitPoliciesForTable` / `applySplitPoliciesForTable`): region split policies (`SPLIT ... BETWEEN ... AND ... REGIONS n`) are recorded on the table and printed back, but table creation and ADD INDEX never apply them (`tidb-ddl/src/pre_split.rs` splits only by shard bits); Go master converts the persisted bounds to the column types in the policy's time zone and splits by them.
+- cbfe9c66f17 (`createTencentCOSCred`): an S3 endpoint on Tencent COS (`myqcloud.com`, `tencentcos.cn`) takes CVM-role credentials, and one on Aliyun (`aliyuncs.com`) falls back to RAM-role credentials (`newOssRAMCredentialsProvider`); `tidb-objstore/src/s3client.rs::credentials` has only the AWS chain.
 - Deliberate divergence: GRANT ... REQUIRE TOKEN_ISSUER alone stores `{}` where Go stores `''` (Go then fails SHOW CREATE USER and panics in SHOW GRANTS); both load as REQUIRE NONE.
 
 ## Candidates (unverified)
@@ -73,7 +74,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 3dcda00bafb 2026-11-25 22/26 domain: coordinate cross-keyspace runtime lifecycle and release (#73595)
 - ab79433f43c 2026-07-29 5/6 importer, mydump: preload small parquet files in a single read (#68250)
 - 788ad51619d 2026-10-10 5/6 objstore: retry transient OSS credential fetch failures and make them retryable in IMPORT 
-- cbfe9c66f17 2026-08-19 9/11 ‎pkg/objstore: Support tencentcloud COS for metering-storage-uri and CLOUD_STORAGE_URI (#7
 - 9fed09dc9d5 2026-07-17 49/60 session: support starter bootstrap file (#69525)
 - f0a0a80a340 2026-10-30 22/28 server: RegionCache status/refresh HTTP APIs after TiKV leader eviction (#71179)
 - f8848b3cf13 2026-08-03 87/112 inference: add runtime and EMBED_TEXT support (#70139)
@@ -81,7 +81,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - f8ed56a44b8 2026-11-23 72/96 importinto: add SHOW RAW IMPORT JOB(S) for machine-readable stats (#66502)
 - 88d75cb0335 2026-10-20 17/23 executor: add complete delta apply executor builder (#72127)
 - bc048138870 2026-08-28 5/7 distsql, executor, planner: collect ANALYZE execution details (#70659)
-- e63714fd000 2026-09-07 5/7 dxf, server: add DXF nodes HTTP API (#70704)
 - a17d9ca1220 2026-08-07 49/69 statistics: replace separate TopN merge with combined TopN+histogram merge for global stat
 - 0b84b155df1 2026-07-24 2/3 objstore: add concurrent Azure block upload (#69887)
 - 4fc95de7828 2026-07-24 12/18 dumpformat: extract CSV framing from dumpling (#69187)
