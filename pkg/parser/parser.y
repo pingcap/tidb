@@ -531,7 +531,6 @@ func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
 	following                  "FOLLOWING"
 	format                     "FORMAT"
 	found                      "FOUND"
-	ftsMatchWord               "FTS_MATCH_WORD"
 	full                       "FULL"
 	function                   "FUNCTION"
 	general                    "GENERAL"
@@ -952,6 +951,7 @@ func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
 	builtinDateAdd
 	builtinDateSub
 	builtinExtract
+	builtinFTSMatchWord
 	builtinGroupConcat
 	builtinMax
 	builtinMin
@@ -1315,7 +1315,7 @@ func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
 	FullTextParserParamListOpt             "optional fulltext parser parameter list"
 	FullTextParserParamList                "fulltext parser parameter list"
 	FullTextParserParam                    "fulltext parser parameter"
-	FTSQueryFieldList                      "full-text query field list"
+	FTSMatchWordArgs                       "full-text match word argument list"
 	PluginNameList                         "Plugin Name List"
 	TableRefsClause                        "Table references clause"
 	FieldItem                              "Field item for load data clause"
@@ -1745,7 +1745,6 @@ func validateFullTextParserParams(spec *ast.FullTextParserSpec) string {
 	CharsetName                     "Character set name"
 	CollationName                   "Collation name"
 	ColumnFormat                    "Column format"
-	FTSQueryParserType              "full-text query parser type"
 	DBName                          "Database Name"
 	PolicyName                      "Placement Policy Name"
 	ResourceGroupName               "Resource Group Name"
@@ -7504,7 +7503,6 @@ UnReservedKeyword:
 |	"FLUSH"
 |	"FOLLOWING"
 |	"FORMAT"
-|	"FTS_MATCH_WORD"
 |	"FULL"
 |	"GENERAL"
 |	"GLOBAL"
@@ -7892,7 +7890,8 @@ TiDBKeyword:
 |	"RUN"
 
 NotKeywordToken:
-	"ADDDATE"
+	builtinFTSMatchWord
+|	"ADDDATE"
 |	"APPROX_COUNT_DISTINCT"
 |	"APPROX_PERCENTILE"
 |	"BIT_AND"
@@ -8941,13 +8940,13 @@ FunctionCallKeyword:
 	}
 
 FunctionCallNonKeyword:
-	"FTS_MATCH_WORD" '(' Expression ',' FTSQueryFieldList ')'
+	builtinFTSMatchWord '(' ')'
 	{
-		fields := $5.([]ast.ExprNode)
-		args := make([]ast.ExprNode, 0, len(fields)+1)
-		args = append(args, $3)
-		args = append(args, fields...)
-		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.FTSMatchWord), Args: args}
+		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.FTSMatchWord)}
+	}
+|	builtinFTSMatchWord '(' FTSMatchWordArgs ')'
+	{
+		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.FTSMatchWord), Args: $3.([]ast.ExprNode)}
 	}
 |	builtinCurTime '(' FuncDatetimePrecListOpt ')'
 	{
@@ -9405,46 +9404,29 @@ OptGConcatSeparator:
 		$$ = ast.NewValueExpr($2, parser.charset, parser.collation)
 	}
 
-FTSQueryFieldList:
-	FTSQueryField
+FTSMatchWordArgs:
+	Expression
 	{
 		$$ = []ast.ExprNode{$1.(ast.ExprNode)}
 	}
-|	FTSQueryFieldList ',' FTSQueryField
+|	FTSMatchWordArgs ',' FTSQueryField
 	{
 		$$ = append($1.([]ast.ExprNode), $3.(ast.ExprNode))
 	}
 
 FTSQueryField:
-	ColumnName
+	Expression
 	{
-		$$ = &ast.FTSQueryFieldExpr{Column: &ast.ColumnNameExpr{Name: $1.(*ast.ColumnName)}}
+		$$ = $1
 	}
-|	ColumnName "WITH" "PARSER" FTSQueryParserType
+|	ColumnName "WITH" "PARSER" Identifier
 	{
-		$$ = &ast.FTSQueryFieldExpr{Column: &ast.ColumnNameExpr{Name: $1.(*ast.ColumnName)}, ParserName: $4}
-	}
-
-FTSQueryParserType:
-	"STANDARD"
-	{
-		$$ = "STANDARD"
-	}
-|	"MULTILINGUAL"
-	{
-		$$ = "MULTILINGUAL"
-	}
-|	"NGRAM"
-	{
-		$$ = "NGRAM"
-	}
-|	"EXACT"
-	{
-		$$ = "EXACT"
-	}
-|	"PATH_HIERARCHY"
-	{
-		$$ = "PATH_HIERARCHY"
+		parserType := ast.GetFullTextParserTypeBySQLName($4)
+		if parserType == ast.FullTextParserTypeInvalid {
+			yylex.AppendError(yylex.Errorf("unknown full-text parser %s", $4))
+			return 1
+		}
+		$$ = &ast.FTSQueryFieldExpr{Expr: &ast.ColumnNameExpr{Name: $1.(*ast.ColumnName)}, ParserName: parserType.SQLName()}
 	}
 
 FunctionCallGeneric:

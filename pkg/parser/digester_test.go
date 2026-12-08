@@ -179,6 +179,8 @@ func TestNormalizeDigest(t *testing.T) {
 		normalized string
 		digest     string
 	}{
+		{"SELECT * FROM articles WHERE FTS_MATCH_WORD('hello', title)", "select * from `articles` where `fts_match_word` ( ? , `title` )", "1a4e49c441b26d4349a187738758288345a92a2b91f2d5ca7824d0a8df280267"},
+		{"SELECT * FROM articles WHERE `FTS_MATCH_WORD`('hello', title)", "select * from `articles` where `fts_match_word` ( ? , `title` )", "1a4e49c441b26d4349a187738758288345a92a2b91f2d5ca7824d0a8df280267"},
 		{"select 1 from b where id in (1, 3, '3', 1, 2, 3, 4)", "select ? from `b` where `id` in ( ... )", "e1c8cc2738f596dc24f15ef8eb55e0d902910d7298983496362a7b46dbc0b310"},
 	}
 	for _, test := range tests {

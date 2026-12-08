@@ -2619,14 +2619,8 @@ func setFTSMatchWordOptions(function expression.Expression, call *ast.FuncCallEx
 		Fields: make([]expression.FTSMatchWordFieldOption, len(call.Args)-1),
 	}
 	for i, arg := range call.Args[1:] {
-		switch field := arg.(type) {
-		case *ast.FTSQueryFieldExpr:
+		if field, ok := arg.(*ast.FTSQueryFieldExpr); ok {
 			options.Fields[i].ParserName = field.ParserName
-		case *ast.ColumnNameExpr:
-			// Quoted function names use the generic function-call grammar, so
-			// legacy column arguments are not wrapped in FTSQueryFieldExpr.
-		default:
-			return plannererrors.ErrWrongUsage.FastGen("FTS_MATCH_WORD fields must be columns")
 		}
 	}
 	expression.SetFTSMatchWordOptions(scalar, options)
