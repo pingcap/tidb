@@ -3738,6 +3738,7 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 			// UUID(). Prove that range from syntax without building functions
 			// or evaluating their arguments; otherwise keep the column's range.
 			if defaultValue, ok := col.GetDefaultValue().(string); ok {
+				// #nosec G202: default here is parsed as SQL AST for character-range inference, not executed against storage.
 				stmt, err := parser.New().ParseOneStmt("SELECT "+defaultValue, "", "")
 				selectStmt, ok := stmt.(*ast.SelectStmt)
 				if err == nil && ok && len(selectStmt.Fields.Fields) == 1 && defaultExprHasASCIIRepertoire(selectStmt.Fields.Fields[0].Expr) {

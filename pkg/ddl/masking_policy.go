@@ -516,6 +516,7 @@ func validateMaskingPolicyExpression(ctx sessionctx.Context, tblInfo *model.Tabl
 			return err
 		}
 	}
+	// #nosec G202: expression here is parsed as SQL AST for validation, not executed against storage.
 	stmt, err := parser.New().ParseOneStmt("SELECT "+exprStr, "", "")
 	if err != nil {
 		return errors.Trace(err)
