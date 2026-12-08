@@ -334,6 +334,12 @@ func (builder *RequestBuilder) SetAllowBatchCop(batchCop bool) *RequestBuilder {
 	return builder
 }
 
+// SetRequiresFTS selects workers capable of executing full-text index scans.
+func (builder *RequestBuilder) SetRequiresFTS(requiresFTS bool) *RequestBuilder {
+	builder.Request.RequiresFTS = requiresFTS
+	return builder
+}
+
 // SetPartitionIDAndRanges sets `PartitionIDAndRanges` property.
 func (builder *RequestBuilder) SetPartitionIDAndRanges(partitionIDAndRanges []kv.PartitionIDAndRanges) *RequestBuilder {
 	builder.PartitionIDAndRanges = partitionIDAndRanges
