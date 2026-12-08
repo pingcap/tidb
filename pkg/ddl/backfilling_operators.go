@@ -1247,6 +1247,12 @@ func (w *mergeTempIndexWorker) HandleTask(task tempIndexScanTask, sender func(te
 		if err != nil {
 			return err
 		}
+		rs.taskID = task.ID
+		if rs.done {
+			rs.checkpointKey = task.End
+		} else {
+			rs.checkpointKey = rs.nextKey
+		}
 		sender(rs)
 		// Test hook: fail the subtask after a range has been committed, so the
 		// retry path resets the subtask summary and only the remaining ranges are
@@ -1316,11 +1322,6 @@ func (w *mergeTempIndexWorker) handleOneRange(
 					return err
 				}
 
-				err = txn.GetMemBuffer().Delete(w.buffers.tmpIdxKeys[i])
-				if err != nil {
-					return err
-				}
-
 				failpoint.InjectCall("mockDMLExecutionMergingInTxn")
 
 				result.addCount++
@@ -1328,6 +1329,11 @@ func (w *mergeTempIndexWorker) handleOneRange(
 			// Record the committed transaction size so the merge task can account
 			// RU from it, mirroring the transactional backfill workers.
 			result.writtenBytes = txn.Size()
+			// Skip deleting temp index keys (cleaned up by DeleteRange after merge)
+			// so single-region batches under TiKV's 16 KiB commit batch size can use 1PC.
+			if result.writtenBytes < mergeTempIndex1PCSizeLimit {
+				txn.SetOption(kv.Enable1PC, true)
+			}
 			return nil
 		})
 		if err != nil {
@@ -1370,6 +1376,12 @@ type tempIndexResultSink struct {
 	collector execute.Collector
 	errGroup  errgroup.Group
 	source    operator.DataChannel[tempIdxResult]
+
+	watermark          mergeWatermark
+	onCheckpoint       func(kv.Key) bool
+	checkpointInterval time.Duration
+	lastCheckpoint     time.Time
+	flushedKey         kv.Key
 }
 
 func newTempIndexResultSink(
@@ -1385,6 +1397,12 @@ func newTempIndexResultSink(
 	}
 }
 
+func (s *tempIndexResultSink) setCheckpointCallback(interval time.Duration, fn func(kv.Key) bool) {
+	s.checkpointInterval = interval
+	s.onCheckpoint = fn
+	s.lastCheckpoint = time.Now()
+}
+
 func (s *tempIndexResultSink) SetSource(source operator.DataChannel[tempIdxResult]) {
 	s.source = source
 }
@@ -1394,17 +1412,52 @@ func (s *tempIndexResultSink) Open() error {
 	return nil
 }
 
+func (s *tempIndexResultSink) maybeFlushCheckpoint(force bool) {
+	if s.onCheckpoint == nil || len(s.watermark.safeKey) == 0 {
+		return
+	}
+	if s.watermark.safeKey.Cmp(s.flushedKey) <= 0 {
+		return
+	}
+	if !force && time.Since(s.lastCheckpoint) < s.checkpointInterval {
+		return
+	}
+	if s.onCheckpoint(s.watermark.safeKey) {
+		s.flushedKey = s.watermark.safeKey.Clone()
+	}
+	s.lastCheckpoint = time.Now()
+}
+
+func (s *tempIndexResultSink) recordResult(rs tempIdxResult) {
+	s.collector.Processed(int64(rs.writtenBytes), int64(rs.addCount))
+	if s.onCheckpoint != nil && s.watermark.record(rs.taskID, rs.checkpointKey, rs.done) {
+		s.maybeFlushCheckpoint(false)
+	}
+}
+
 func (s *tempIndexResultSink) collectResult() error {
 	for {
 		select {
 		case <-s.ctx.Done():
-			logutil.BgLogger().Info("temp index result sink context done", zap.Error(s.ctx.Err()))
-			return s.ctx.Err()
+			for {
+				select {
+				case rs, ok := <-s.source.Channel():
+					if !ok {
+						s.maybeFlushCheckpoint(true)
+						return s.ctx.Err()
+					}
+					s.recordResult(rs)
+				default:
+					s.maybeFlushCheckpoint(true)
+					logutil.BgLogger().Info("temp index result sink context done", zap.Error(s.ctx.Err()))
+					return s.ctx.Err()
+				}
+			}
 		case rs, ok := <-s.source.Channel():
 			if !ok {
 				return nil
 			}
-			s.collector.Processed(int64(rs.writtenBytes), int64(rs.addCount))
+			s.recordResult(rs)
 		}
 	}
 }
