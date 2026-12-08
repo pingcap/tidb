@@ -642,6 +642,50 @@ func TestBuildExpression(t *testing.T) {
 		}
 	})
 
+	t.Run("utf8mb4_default_repertoire", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, defaultValue string
+			repertoire         expression.Repertoire
+		}{
+			{"uuid", "uuid()", expression.ASCII},
+			{"parenthesized_uuid", "((UuId()))", expression.ASCII},
+			{"rand", "rand(1)", expression.ASCII},
+			{"ascii_replace", "replace(upper(uuid()), '-', '')", expression.ASCII},
+			{"unicode_replace", "replace(upper(uuid()), '-', '中')", expression.UNICODE},
+			{"unicode_json", "json_quote('中')", expression.UNICODE},
+			{"binary_uuid", "uuid_to_bin(uuid())", expression.UNICODE},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				defaultTbl := tbl.Clone()
+				col := defaultTbl.Columns[0]
+				col.FieldType = *types.NewFieldTypeWithCollation(mysql.TypeVarchar, "utf8mb4_bin", 64)
+				col.DefaultValue = tc.defaultValue
+				placeholder, err := buildExpr(t, newCollationCtx, "default(id)", expression.WithTableInfo("", defaultTbl), expression.WithDefaultExprValidation())
+				require.NoError(t, err)
+				require.Equal(t, &col.FieldType, placeholder.GetType(evalCtx))
+				require.Equal(t, expression.ConstNone, placeholder.ConstLevel())
+				require.Equal(t, expression.CoercibilityCoercible, placeholder.Coercibility())
+				require.Equal(t, tc.repertoire, placeholder.Repertoire())
+
+				for _, sql := range []string{
+					"concat(default(id), _latin1'b' collate latin1_bin)",
+					"concat(_latin1'b' collate latin1_bin, default(id))",
+				} {
+					validationExpr, validationErr := buildExpr(t, newCollationCtx, sql, expression.WithTableInfo("", defaultTbl), expression.WithDefaultExprValidation())
+					if tc.repertoire == expression.UNICODE {
+						require.ErrorContains(t, validationErr, "Illegal mix of collations")
+						continue
+					}
+					runtimeExpr, runtimeErr := buildExpr(t, newCollationCtx, sql, expression.WithTableInfo("", defaultTbl), expression.WithDisableConstantFolding())
+					require.NoError(t, runtimeErr)
+					require.NoError(t, validationErr)
+					require.Equal(t, charset.CharsetLatin1, validationExpr.GetType(evalCtx).GetCharset())
+					require.Equal(t, runtimeExpr.GetType(evalCtx).GetCollate(), validationExpr.GetType(evalCtx).GetCollate())
+				}
+			})
+		}
+	})
+
 	// WithCastExprTo
 	expr, err = buildExpr(t, ctx, "1+2+3")
 	require.NoError(t, err)

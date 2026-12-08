@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/expression/expropt"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -3733,6 +3734,16 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 			// DEFAULT() yields a constant at runtime. Preserve its coercibility
 			// so validation derives the same collation without evaluating it.
 			val.SetCoercibility(expression.CoercibilityCoercible)
+			// A UTF8MB4 column can still have an ASCII-only default, such as
+			// UUID(). Prove that range from syntax without building functions
+			// or evaluating their arguments; otherwise keep the column's range.
+			if defaultValue, ok := col.GetDefaultValue().(string); ok {
+				stmt, err := parser.New().ParseOneStmt("SELECT "+defaultValue, "", "")
+				selectStmt, ok := stmt.(*ast.SelectStmt)
+				if err == nil && ok && len(selectStmt.Fields.Fields) == 1 && defaultExprHasASCIIRepertoire(selectStmt.Fields.Fields[0].Expr) {
+					val.SetRepertoire(expression.ASCII)
+				}
+			}
 		}
 	case isCurrentTimestamp && (col.GetType() == mysql.TypeDatetime || col.GetType() == mysql.TypeTimestamp):
 		t, err := expression.GetTimeValue(er.sctx, ast.CurrentTimestamp, col.GetType(), col.GetDecimal(), nil)
@@ -3764,6 +3775,40 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 		initConstantRepertoire(er.sctx.GetEvalCtx(), c)
 	}
 	er.ctxStackAppend(val, types.EmptyName)
+}
+
+// defaultExprHasASCIIRepertoire conservatively proves a default's character
+// range. Unknown functions may produce non-ASCII output even with ASCII inputs.
+func defaultExprHasASCIIRepertoire(expr ast.ExprNode) bool {
+	switch x := expr.(type) {
+	case *ast.ParenthesesExpr:
+		return defaultExprHasASCIIRepertoire(x.Expr)
+	case ast.ValueExpr:
+		switch x.GetType().EvalType() {
+		case types.ETInt, types.ETReal, types.ETDecimal:
+			return true
+		case types.ETString:
+			for _, c := range x.GetString() {
+				if c >= 0x80 {
+					return false
+				}
+			}
+			return true
+		}
+	case *ast.FuncCallExpr:
+		switch x.FnName.L {
+		case ast.UUID, ast.Rand, ast.NextVal:
+			return true
+		case ast.Upper, ast.Replace:
+			for _, arg := range x.Args {
+				if !defaultExprHasASCIIRepertoire(arg) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // hasCurrentDatetimeDefault checks if column has current_timestamp default value
