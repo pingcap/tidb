@@ -463,28 +463,46 @@ func (s *tableRestoreSuite) TestCanceledPendingChunkCheckpoints() {
 	defer cancel()
 	ctrl := gomock.NewController(t)
 	backendObj := mock.NewMockBackend(ctrl)
-	writer := mock.NewMockEngineWriter(ctrl)
-	flushStatus := mock.NewMockChunkFlushStatus(ctrl)
+	dataWriter := mock.NewMockEngineWriter(ctrl)
+	indexWriter := mock.NewMockEngineWriter(ctrl)
+	dataFlushStatus := mock.NewMockChunkFlushStatus(ctrl)
+	indexFlushStatus := mock.NewMockChunkFlushStatus(ctrl)
 	var closed atomic.Int32
-	flushStatus.EXPECT().Flushed().DoAndReturn(func() bool {
+	var flushed atomic.Bool
+	// Chunk workers check dataFlushStatus first (short-circuiting before indexFlushStatus),
+	// whereas the producer's backlog poll checks indexFlushStatus first. Triggering cancel
+	// inside indexFlushStatus guarantees cancellation happens only after the producer is
+	// actively draining the 32-chunk backlog, avoiding a race with ChunkLoop's ctx.Done check.
+	dataFlushStatus.EXPECT().Flushed().DoAndReturn(func() bool {
+		return flushed.Load()
+	}).AnyTimes()
+	indexFlushStatus.EXPECT().Flushed().DoAndReturn(func() bool {
 		if closed.Load() < 64 {
 			return false
 		}
-		if ctx.Err() == nil {
+		if flushed.CompareAndSwap(false, true) {
 			cancel()
-			// Allow the canceled receiver to exit before publishing the backlog.
+			// Allow a canceled receiver to exit before publishing the backlog.
 			time.Sleep(100 * time.Millisecond)
 		}
 		return true
 	}).AnyTimes()
-	writer.EXPECT().AppendRows(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	writer.EXPECT().IsSynced().Return(false).AnyTimes()
-	writer.EXPECT().Close(gomock.Any()).DoAndReturn(func(context.Context) (common.ChunkFlushStatus, error) {
+	for _, w := range []*mock.MockEngineWriter{dataWriter, indexWriter} {
+		w.EXPECT().AppendRows(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		w.EXPECT().IsSynced().Return(false).AnyTimes()
+	}
+	dataWriter.EXPECT().Close(gomock.Any()).DoAndReturn(func(context.Context) (common.ChunkFlushStatus, error) {
 		closed.Add(1)
-		return flushStatus, nil
+		return dataFlushStatus, nil
 	}).AnyTimes()
+	indexWriter.EXPECT().Close(gomock.Any()).DoAndReturn(func(context.Context) (common.ChunkFlushStatus, error) {
+		closed.Add(1)
+		return indexFlushStatus, nil
+	}).AnyTimes()
+	_, indexUUID := backend.MakeUUID(s.tr.tableName, common.IndexEngineID)
 	backendObj.EXPECT().OpenEngine(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	backendObj.EXPECT().LocalWriter(gomock.Any(), gomock.Any(), gomock.Any()).Return(writer, nil).AnyTimes()
+	backendObj.EXPECT().LocalWriter(gomock.Any(), gomock.Any(), indexUUID).Return(indexWriter, nil).AnyTimes()
+	backendObj.EXPECT().LocalWriter(gomock.Any(), gomock.Any(), gomock.Any()).Return(dataWriter, nil).AnyTimes()
 	rc := &Controller{
 		cfg: s.cfg, pauser: DeliverPauser, store: s.store,
 		ioWorkers: worker.NewPool(ctx, 1, "io"), regionWorkers: worker.NewPool(ctx, 1, "region"),
@@ -525,16 +543,23 @@ func (s *tableRestoreSuite) TestImportTablesCanceledWhileSubmitting() {
 
 	ctrl := gomock.NewController(t)
 	backendObj := mock.NewMockBackend(ctrl)
-	writer := mock.NewMockEngineWriter(ctrl)
-	flushStatus := mock.NewMockChunkFlushStatus(ctrl)
+	dataWriter := mock.NewMockEngineWriter(ctrl)
+	indexWriter := mock.NewMockEngineWriter(ctrl)
+	dataFlushStatus := mock.NewMockChunkFlushStatus(ctrl)
+	indexFlushStatus := mock.NewMockChunkFlushStatus(ctrl)
 	var closed atomic.Int32
-	var canceled atomic.Bool
+	var flushed atomic.Bool
 	waitFinishedCh := make(chan struct{})
-	flushStatus.EXPECT().Flushed().DoAndReturn(func() bool {
+	// Trigger cancel from the producer's backlog poll (indexFlushStatus) so all 32 queued
+	// chunks are published before ChunkLoop can observe cancellation.
+	dataFlushStatus.EXPECT().Flushed().DoAndReturn(func() bool {
+		return flushed.Load()
+	}).AnyTimes()
+	indexFlushStatus.EXPECT().Flushed().DoAndReturn(func() bool {
 		if closed.Load() < 64 {
 			return false
 		}
-		if canceled.CompareAndSwap(false, true) {
+		if flushed.CompareAndSwap(false, true) {
 			cancel()
 			// If importTables returns before joining table workers, waitCheckpointFinish
 			// closes saveCpCh and waitFinishedCh immediately, exposing the send-on-closed panic.
@@ -545,14 +570,22 @@ func (s *tableRestoreSuite) TestImportTablesCanceledWhileSubmitting() {
 		}
 		return true
 	}).AnyTimes()
-	writer.EXPECT().AppendRows(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	writer.EXPECT().IsSynced().Return(false).AnyTimes()
-	writer.EXPECT().Close(gomock.Any()).DoAndReturn(func(context.Context) (common.ChunkFlushStatus, error) {
+	for _, w := range []*mock.MockEngineWriter{dataWriter, indexWriter} {
+		w.EXPECT().AppendRows(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		w.EXPECT().IsSynced().Return(false).AnyTimes()
+	}
+	dataWriter.EXPECT().Close(gomock.Any()).DoAndReturn(func(context.Context) (common.ChunkFlushStatus, error) {
 		closed.Add(1)
-		return flushStatus, nil
+		return dataFlushStatus, nil
 	}).AnyTimes()
+	indexWriter.EXPECT().Close(gomock.Any()).DoAndReturn(func(context.Context) (common.ChunkFlushStatus, error) {
+		closed.Add(1)
+		return indexFlushStatus, nil
+	}).AnyTimes()
+	_, indexUUID := backend.MakeUUID(common.UniqueTable("db", "table"), common.IndexEngineID)
 	backendObj.EXPECT().OpenEngine(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	backendObj.EXPECT().LocalWriter(gomock.Any(), gomock.Any(), gomock.Any()).Return(writer, nil).AnyTimes()
+	backendObj.EXPECT().LocalWriter(gomock.Any(), gomock.Any(), indexUUID).Return(indexWriter, nil).AnyTimes()
+	backendObj.EXPECT().LocalWriter(gomock.Any(), gomock.Any(), gomock.Any()).Return(dataWriter, nil).AnyTimes()
 
 	cfg := config.NewConfig()
 	cfg.TikvImporter.Backend = config.BackendTiDB
