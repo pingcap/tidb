@@ -68,9 +68,8 @@ type Dumper struct {
 	extStore storeapi.Storage
 	dbHandle *sql.DB
 
-	kvSession        kvsource.SessionParams
-	kvSchemaPreamble []string
-	kvDataPreamble   []string
+	kvSession  kvsource.SessionParams
+	kvPreamble []string
 
 	tidbPDClientForGC             pd.Client
 	tidbUseKeyspaceGC             bool
