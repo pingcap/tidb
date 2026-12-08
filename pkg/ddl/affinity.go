@@ -792,6 +792,40 @@ func expectedRecoveredRecycleBinGroups(
 	}
 }
 
+type flashbackAffinityDiffs struct {
+	alterAffinityTableIDs     map[int64]struct{}
+	truncatePartitionTableIDs map[int64]struct{}
+}
+
+func (d *flashbackAffinityDiffs) record(diff *model.SchemaDiff) {
+	if diff == nil || diff.TableID <= 0 {
+		return
+	}
+	switch diff.Type {
+	case model.ActionAlterTableAffinity:
+		if d.alterAffinityTableIDs == nil {
+			d.alterAffinityTableIDs = make(map[int64]struct{})
+		}
+		d.alterAffinityTableIDs[diff.TableID] = struct{}{}
+	case model.ActionTruncateTablePartition:
+		if d.truncatePartitionTableIDs == nil {
+			d.truncatePartitionTableIDs = make(map[int64]struct{})
+		}
+		d.truncatePartitionTableIDs[diff.TableID] = struct{}{}
+	}
+}
+
+func (d flashbackAffinityDiffs) mayHaveCreatedGroup(tblID int64, hadPreDropAffinity bool) bool {
+	if _, ok := d.alterAffinityTableIDs[tblID]; ok {
+		return true
+	}
+	if !hadPreDropAffinity {
+		return false
+	}
+	_, ok := d.truncatePartitionTableIDs[tblID]
+	return ok
+}
+
 // reconcileFlashbackDeleteRangeAffinityGroups computes the affinity group
 // consequences of rolling mysql.gc_delete_range back to flashbackTS:
 //   - orphaned: groups that delete-range GC could clean up for jobs in
@@ -810,7 +844,7 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 	flashbackMeta, currentMeta meta.Reader,
 	flashbackTS uint64,
 	before map[string]string,
-	affinityMutatedTableIDs map[int64]struct{},
+	affinityDiffs flashbackAffinityDiffs,
 ) (
 	extraRetired map[string]string,
 	orphaned []string,
@@ -918,6 +952,7 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 			continue
 		}
 		recoveredInGCWindow := false
+		var recAffinityTableIDs map[int64]struct{}
 		if !stayed && job != nil && isRecoverableDDLJobType(job.Type) {
 			if !loadedSafePoint {
 				gcSafePoint, err = gcutil.GetGCSafePoint(se)
@@ -932,8 +967,16 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 				if err != nil {
 					return nil, nil, nil, false, nil, err
 				}
+				if len(recGroups) > 0 && len(droppedSchemaIDs) > 0 && len(orphaned) > 0 {
+					recAffinityTableIDs = make(map[int64]struct{}, len(recGroups))
+				}
 				for gid, owner := range recGroups {
 					covered[gid] = struct{}{}
+					if recAffinityTableIDs != nil {
+						if tblID, _, _, ok := ParseAffinityGroupID(codec, gid); ok {
+							recAffinityTableIDs[tblID] = struct{}{}
+						}
+					}
 					if _, inBefore := before[gid]; !inBefore {
 						if extraRetired == nil {
 							extraRetired = make(map[string]string, len(recGroups))
@@ -961,12 +1004,16 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 				// A recovered DROP DATABASE still covers pre-flashbackTS leftover
 				// PD groups matched by its AllDroppedTableIDs, but must not cover
 				// groups created after flashbackTS via affinity-mutating DDLs.
+				// TRUNCATE PARTITION only creates PD groups when Affinity != nil,
+				// so without ALTER TABLE ... AFFINITY a pre-drop plain table
+				// cannot create a new group during truncate.
 				if recoveredInGCWindow {
 					tblID, _, _, ok := ParseAffinityGroupID(codec, gid)
 					if !ok {
 						continue
 					}
-					if _, mutated := affinityMutatedTableIDs[tblID]; mutated {
+					_, hadPreDropAffinity := recAffinityTableIDs[tblID]
+					if affinityDiffs.mayHaveCreatedGroup(tblID, hadPreDropAffinity) {
 						continue
 					}
 				}
@@ -1019,7 +1066,7 @@ func checkFlashbackAffinityGroups(
 	flashbackMeta, currentMeta meta.Reader,
 	flashbackTS uint64,
 	flashbackTSString string,
-	affinityMutatedTableIDs map[int64]struct{},
+	affinityDiffs flashbackAffinityDiffs,
 ) error {
 	codec := store.GetCodec()
 	before, err := expectedAffinityGroups(ctx, codec, flashbackMeta)
@@ -1046,7 +1093,7 @@ func checkFlashbackAffinityGroups(
 		}
 	}
 	extraRetired, orphaned, existing, loadedPDPrefix, pdPrefixErr, err := reconcileFlashbackDeleteRangeAffinityGroups(
-		ctx, se, store, flashbackMeta, currentMeta, flashbackTS, before, affinityMutatedTableIDs,
+		ctx, se, store, flashbackMeta, currentMeta, flashbackTS, before, affinityDiffs,
 	)
 	if err != nil {
 		return errors.Trace(err)
