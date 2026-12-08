@@ -4863,8 +4863,8 @@ def go_deps():
         build_tags = ["nextgen", "intest"],
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/client-go/v2",
-        sum = "h1:aDk2i+IVwV53ycz6xayHqDuQU/AYyC0Kl8EplsQJFFc=",
-        version = "v2.0.8-0.20261112033857-5515e20451af",
+        sum = "h1:7mBL+kr2m0cIzlC2YNBttbAXfqVI/9wxvQWvmN3UpTE=",
+        version = "v2.0.8-0.20261130055644-6ef745fc05bd",
     )
     go_repository(
         name = "com_github_tikv_pd_client",
@@ -6933,6 +6933,10 @@ def go_deps():
         name = "org_golang_x_tools",
         build_file_proto_mode = "disable_global",
         importpath = "golang.org/x/tools",
+        patch_args = ["-p1"],
+        patches = [
+            "//build/patches:org_golang_x_tools.patch",
+        ],
         sum = "h1:3+hClM1aLL5mjMKm5ovokw9epgRXPuu2tILgismM6RE=",
         version = "v0.48.0",
     )

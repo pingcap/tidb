@@ -1,11 +1,17 @@
 load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
+# Include both layouts; the compiler selects the active experiment's files.
+# gazelle:build_tags goexperiment.mapsplitgroup
+
 go_library(
     name = "hack",
     srcs = [
         "hack.go",
         "map_abi.go",
         "map_abi_go126.go",
+        "map_abi_go127.go",
+        "map_memory_usage.go",
+        "map_memory_usage_go127_split.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/util/hack",
     visibility = ["//visibility:public"],
@@ -20,6 +26,7 @@ go_test(
         "map_abi_test.go",
         "map_abi_test_type_go125_test.go",
         "map_abi_test_type_go126_test.go",
+        "map_abi_test_type_go127_test.go",
     ],
     embed = [":hack"],
     flaky = True,
