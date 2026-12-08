@@ -4186,3 +4186,59 @@ fn test_merge_join_order_with_constant_leading_key() {
         ]
     );
 }
+
+/// Go `TestLateralJoinCardinality` (Go c0e41374901): "The derived table runs
+/// once per outer row and its stats already account for the correlated
+/// predicates, so the join produces the product of the two sides."
+#[test]
+fn test_lateral_join_cardinality() {
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut tk = stack.factory.open_session(session_context(7932)).expect("session opens");
+    let inner: Vec<String> = (0..30)
+        .flat_map(|group| (0..50).map(move |i| format!("({group},{})", group * 1000 + i)))
+        .collect();
+    // "600 outer rows over the same 30 distinct keys, so each key drives 20 executions."
+    let outer: Vec<String> = (0..600).map(|i| format!("({i},{})", i % 30)).collect();
+    for sql in [
+        "use test".to_owned(),
+        "create table tl_inner (k1 int not null, k2 int not null, primary key (k1, k2) clustered)".to_owned(),
+        "create table tl_outer (id int primary key, k1 int not null, key ik (k1))".to_owned(),
+        format!("insert into tl_inner values {}", inner.join(",")),
+        format!("insert into tl_outer values {}", outer.join(",")),
+    ] {
+        rows(&mut tk, &sql);
+    }
+    tk.commit_wait_group().wait();
+    rows(&mut tk, "analyze table tl_inner all columns");
+    rows(&mut tk, "analyze table tl_outer all columns");
+    let mut apply_row_counts = |sql: &str| -> (f64, f64) {
+        let plan = displayed(rows(&mut tk, &format!("explain analyze {sql}")));
+        let row = plan.iter().find(|row| row[0].contains("Apply")).unwrap_or_else(|| panic!("no Apply in plan: {sql}: {plan:?}"));
+        (row[1].parse().unwrap(), row[2].parse().unwrap())
+    };
+    for (sql, rows_per_outer, what) in [
+        (
+            "select o.k1, f.m from tl_outer o inner join lateral \
+             (select /*+ NO_DECORRELATE() */ min(t2.k2) as m from tl_inner t2 where t2.k1 = o.k1) f",
+            600.0,
+            "a lateral scalar aggregate produces one row per outer row",
+        ),
+        (
+            "select o.k1, f.k2 from tl_outer o inner join lateral \
+             (select /*+ NO_DECORRELATE() */ t2.k2 from tl_inner t2 where t2.k1 = o.k1 order by t2.k2 limit 3) f",
+            1800.0,
+            "a lateral LIMIT n produces n rows per outer row",
+        ),
+        (
+            "select o.k1, f.k2 from tl_outer o inner join lateral \
+             (select /*+ NO_DECORRELATE() */ t2.k2, count(*) c from tl_inner t2 where t2.k1 = o.k1 group by t2.k2) f",
+            30000.0,
+            "a lateral GROUP BY produces one row per group per outer row",
+        ),
+    ] {
+        let (est, act) = apply_row_counts(sql);
+        assert_eq!(act, rows_per_outer, "{what}");
+        assert_eq!(est, act, "{what}");
+    }
+}

@@ -192,11 +192,10 @@ impl LogicalApply {
     ///   `LogicalJoin::derive_stats`;
     /// * a `LATERAL` inner or outer apply takes `lateral_row_count`, floored at
     ///   the outer count for a left outer join. For an explicit keyed `ON`
-    ///   clause this is Go's `EstimateFullJoinRowCount`; a correlated lateral
-    ///   subtree with no explicit key is `left * right / max(NDV(outer
-    ///   correlated columns), 1)` (Go divides because the inner profile is the
-    ///   whole inner plan's rows, not a per-outer-row count); an uncorrelated
-    ///   one uses the product.
+    ///   clause this is Go's `EstimateFullJoinRowCount`; without join keys it
+    ///   is the product of the two sides, correlated or not: "the inner plan
+    ///   runs once per outer row and rightProfile already describes one such
+    ///   execution".
     ///
     /// The NDVs are the outer child's, plus one entry per column the INNER side
     /// contributes: `2.0` for the marker of a left-outer-semi apply, and the
@@ -206,10 +205,9 @@ impl LogicalApply {
     ///
     /// `lateral_row_count` stands for Go's keyed `IsLateral` branch; see this
     /// module's header and [`Self::needs_lateral_row_count_estimate`].
-    /// `None` selects Go's uncorrelated product branch, `leftProfile.RowCount *
-    /// rightProfile.RowCount`. The keyed estimate and the keyless correlated
-    /// division are both computed by the caller, which owns the session's
-    /// NDV skew ratio.
+    /// `None` selects Go's keyless product branch, `leftProfile.RowCount *
+    /// rightProfile.RowCount`. The keyed estimate is computed by the caller,
+    /// which owns the session's NDV skew ratio.
     ///
     /// `getGroupNDVs` is vacuous: [`StatsInfo`] has no `GroupNDVs` field.
     pub fn derive_stats(
