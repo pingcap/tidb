@@ -871,6 +871,10 @@ pub(crate) fn is_retryable_job_error(error: &DdlPlanError, error_count: i64, lim
     {
         return true;
     }
+    // Go master d3b9f7c29b2: ingest leader changes (`common.IsRetryableError`).
+    if tidb_lightning_common::is_retryable_error(error) {
+        return true;
+    }
     error
         .mysql_error_code()
         .is_none_or(|code| tidb_dbterror::REORG_RETRYABLE_ERR_CODES.contains(&code))
