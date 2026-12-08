@@ -789,19 +789,34 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 		originKey := tempKey.Clone()
 		tablecodec.TempIndexKey2IndexKey(originKey)
 		originVal, err := getKeyInTxn(ctx, txn, originKey)
-		if err != nil || originVal == nil {
+		if err != nil {
 			return nil, tempRawVal, err
+		}
+		if originVal == nil {
+			if curElem.KeyVer == tablecodec.TempIndexKeyTypeDelete {
+				// A pre-reorg delete marker may be stale if the row was reinserted before
+				// backfill writes originKey; check whether the row still exists.
+				tableID := tablecodec.DecodeTableID(tempKey)
+				recPrefix := tablecodec.GenTableRecordPrefix(tableID)
+				rowKey := tablecodec.EncodeRecordKey(recPrefix, curElem.Handle)
+				rowVal, err := getKeyInTxn(ctx, txn, rowKey)
+				if err != nil || rowVal == nil {
+					return nil, tempRawVal, err
+				}
+				return curElem.Handle, tempRawVal, nil
+			}
+			return nil, tempRawVal, nil
 		}
 		originHandle, err := tablecodec.DecodeHandleInIndexValue(originVal)
 		if err != nil {
 			return nil, tempRawVal, err
 		}
-		if originHandle.Equal(curElem.Handle) {
+		if curElem.KeyVer != tablecodec.TempIndexKeyTypeDelete && originHandle.Equal(curElem.Handle) {
 			// The key has been deleted. This is not a duplicated key.
 			return nil, tempRawVal, nil
 		}
-		// The inequality means multiple modifications happened in the same key.
-		// We use the handle in origin index value to check if the row exists.
+		// Either the delete marker is pre-reorg ('d') or handles differ across multiple
+		// modifications; check whether originHandle's row still exists.
 		tableID := tablecodec.DecodeTableID(tempKey)
 		recPrefix := tablecodec.GenTableRecordPrefix(tableID)
 		rowKey := tablecodec.EncodeRecordKey(recPrefix, originHandle)

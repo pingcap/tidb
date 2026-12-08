@@ -1102,4 +1102,70 @@ func TestInsertIgnoreWithUniqueTempIndex(t *testing.T) {
 		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
 		tk.MustExec("admin check table t")
 	})
+
+	t.Run("stale-pre-reorg-delete-marker-ignored", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t(a int primary key, b int)")
+		tk.MustExec("insert into t values (1, 1)")
+
+		var (
+			mu          sync.Mutex
+			callbackErr error
+			wroteStale  atomic.Bool
+			checkedDup  atomic.Bool
+			affected    uint64
+		)
+		recordErr := func(err error) {
+			if err == nil {
+				return
+			}
+			mu.Lock()
+			if callbackErr == nil {
+				callbackErr = err
+			}
+			mu.Unlock()
+		}
+
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+			if job.SchemaState == model.StateDeleteOnly && !wroteStale.Swap(true) {
+				// Delete and reinsert on delete-only leaves a stale 'd' delete marker
+				// while row (1, 1) still exists in the table.
+				if err := execSQL(tk2, "delete from t where a = 1"); err != nil {
+					recordErr(err)
+					return
+				}
+				recordErr(execSQL(tk2, "insert into t values (1, 1)"))
+				return
+			}
+			if job.SchemaState == model.StateWriteReorganization && job.SnapshotVer != 0 && !checkedDup.Load() {
+				idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+				if idx != nil && idx.BackfillState == model.BackfillStateRunning && !checkedDup.Swap(true) {
+					if err := execSQL(tk2, "insert ignore into t values (3, 1)"); err != nil {
+						recordErr(err)
+						return
+					}
+					mu.Lock()
+					affected = tk2.Session().GetSessionVars().StmtCtx.AffectedRows()
+					mu.Unlock()
+				}
+			}
+		})
+
+		tk.MustExec("alter table t add unique index idx(b)")
+		mu.Lock()
+		err := callbackErr
+		gotAffected := affected
+		mu.Unlock()
+		require.NoError(t, err)
+		require.True(t, wroteStale.Load())
+		require.True(t, checkedDup.Load())
+		require.Equal(t, uint64(0), gotAffected)
+		tk.MustQuery("select * from t order by a").Check(testkit.Rows("1 1"))
+		tk.MustQuery("select b from t use index (idx)").Check(testkit.Rows("1"))
+		tk.MustExec("admin check table t")
+	})
 }

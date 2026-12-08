@@ -150,6 +150,11 @@ func prefetchUniqueIndices(ctx context.Context, txn kv.Transaction, rows []toBeC
 		}
 		for _, k := range r.uniqueKeys {
 			batchKeys = append(batchKeys, k.newKey)
+			if tablecodec.IsTempIndexKey(k.newKey) {
+				originKey := k.newKey.Clone()
+				tablecodec.TempIndexKey2IndexKey(originKey)
+				batchKeys = append(batchKeys, originKey)
+			}
 		}
 	}
 	return txn.BatchGet(ctx, batchKeys)
@@ -164,9 +169,24 @@ func prefetchConflictedOldRows(ctx context.Context, txn kv.Transaction, rows []t
 		for _, uk := range r.uniqueKeys {
 			if val, found := values[string(uk.newKey)]; found {
 				if tablecodec.IsTempIndexKey(uk.newKey) {
-					// If it is a temp index, the value cannot be decoded by DecodeHandleInIndexValue.
-					// Since this function is an optimization, we can skip prefetching the rows referenced by
-					// temp indexes.
+					tempVal, err := tablecodec.DecodeTempIndexValue(val.Value)
+					if err != nil || tempVal.IsEmpty() || !tempVal.Current().Delete {
+						continue
+					}
+					curElem := tempVal.Current()
+					originKey := uk.newKey.Clone()
+					tablecodec.TempIndexKey2IndexKey(originKey)
+					if originVal, ok := values[string(originKey)]; ok && len(originVal.Value) > 0 {
+						originHandle, err := tablecodec.DecodeHandleInIndexValue(originVal.Value)
+						if err != nil {
+							return err
+						}
+						if curElem.KeyVer == tablecodec.TempIndexKeyTypeDelete || !originHandle.Equal(curElem.Handle) {
+							batchKeys = append(batchKeys, tablecodec.EncodeRecordKey(r.t.RecordPrefix(), originHandle))
+						}
+					} else if curElem.KeyVer == tablecodec.TempIndexKeyTypeDelete {
+						batchKeys = append(batchKeys, tablecodec.EncodeRecordKey(r.t.RecordPrefix(), curElem.Handle))
+					}
 					continue
 				}
 				handle, err := tablecodec.DecodeHandleInIndexValue(val.Value)
