@@ -197,7 +197,8 @@ func getHashJoins(super base.LogicalPlan, prop *property.PhysicalProperty) (join
 
 	forced = (p.PreferJoinType&h.PreferHashJoin > 0) || forceLeftToBuild || forceRightToBuild
 	shouldSkipHashJoin := physicalop.ShouldSkipHashJoin(p)
-	if !forced && shouldSkipHashJoin {
+	// Hash join is the only implementation of a null-aware join.
+	if !forced && shouldSkipHashJoin && !p.IsNAAJ() {
 		return nil, false
 	} else if forced && shouldSkipHashJoin {
 		p.SCtx().GetSessionVars().StmtCtx.SetHintWarning(
@@ -2275,6 +2276,14 @@ func exhaustPhysicalPlans4LogicalJoin(super base.LogicalPlan, prop *property.Phy
 		}
 	}
 
+	if (p.JoinType == base.FullOuterJoin || p.IsNAAJ()) && p.PreferJoinType&h.PreferMergeJoin != 0 {
+		var mergeJoinTables []h.HintedTable
+		if p.HintInfo != nil {
+			mergeJoinTables = p.HintInfo.SortMergeJoin
+		}
+		p.SCtx().GetSessionVars().StmtCtx.SetHintWarning(fmt.Sprintf("Optimizer Hint %s or %s is inapplicable",
+			h.Restore2JoinHint(h.HintSMJ, mergeJoinTables), h.Restore2JoinHint(h.TiDBMergeJoin, mergeJoinTables)))
+	}
 	if p.JoinType == base.FullOuterJoin {
 		// Non-MPP full outer join keeps the phase-1 restriction: root HashJoin v1 only.
 		hashJoins, forced := getHashJoins(super, prop)
@@ -2283,17 +2292,6 @@ func exhaustPhysicalPlans4LogicalJoin(super base.LogicalPlan, prop *property.Phy
 			return joins, true, nil
 		}
 		if p.PreferJoinType > 0 {
-			// recordWarnings only reports index-join-family hint failures for LogicalJoin.
-			// Since full outer join does not support merge join, report the merge-join
-			// hint here while leaving index-join-family hints to that path.
-			if p.PreferJoinType&h.PreferMergeJoin > 0 {
-				var mergeJoinTables []h.HintedTable
-				if p.HintInfo != nil {
-					mergeJoinTables = p.HintInfo.SortMergeJoin
-				}
-				p.SCtx().GetSessionVars().StmtCtx.SetHintWarning(fmt.Sprintf("Optimizer Hint %s or %s is inapplicable",
-					h.Restore2JoinHint(h.HintSMJ, mergeJoinTables), h.Restore2JoinHint(h.TiDBMergeJoin, mergeJoinTables)))
-			}
 			return joins, false, nil
 		}
 		return joins, forced || len(joins) > 0, nil

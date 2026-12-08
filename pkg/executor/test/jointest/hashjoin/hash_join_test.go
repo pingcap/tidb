@@ -1064,7 +1064,14 @@ func TestNullAwareLeftOuterSemiJoin(t *testing.T) {
 
 	// Build side with NULL rows: IN / NOT IN symmetry and outer-side left cond.
 	tk.MustExec("insert into r values (null,'z',3)")
-	tk.MustQuery(single).Check(testkit.Rows("1", "1", "<nil>", "<nil>", "<nil>", "1"))
+	wantSingle := testkit.Rows("1", "1", "<nil>", "<nil>", "<nil>", "1")
+	tk.MustQuery(single).Check(wantSingle)
+	tk.MustExec("set tidb_opt_enable_hash_join=off")
+	tk.MustQuery(single).Check(wantSingle)
+	tk.MustExec("set tidb_opt_enable_hash_join=on")
+	tk.MustQuery("select /*+ no_hash_join(l, r) */ a in (select a from r) from l order by id").Check(wantSingle)
+	require.Contains(t, plan("select /*+ merge_join(r@sel_2) */ a in (select a from r) from l"), "Null-aware left outer semi join")
+	require.Contains(t, fmt.Sprint(tk.MustQuery("show warnings").Rows()), "is inapplicable")
 	tk.MustQuery("select a not in (select a from r) from l order by id").
 		Check(testkit.Rows("0", "0", "<nil>", "<nil>", "<nil>", "0"))
 	outerFilter := "select a in (select r.a from r where l.a > 1) from l order by id"
