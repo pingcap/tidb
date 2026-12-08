@@ -95,6 +95,15 @@ func TestTopology(t *testing.T) {
 	require.True(t, selfInfo.SchemaReadOnly)
 	require.True(t, selfInfo.StorageClassInterval)
 	require.True(t, selfInfo.GCAffinityGroups)
+	require.True(t, selfInfo.MViewRefreshLockHandoff)
+	encoded, err := selfInfo.Marshal()
+	require.NoError(t, err)
+	var decoded ServerInfo
+	require.NoError(t, decoded.Unmarshal(encoded))
+	require.True(t, decoded.MViewRefreshLockHandoff)
+	var legacy ServerInfo
+	require.NoError(t, legacy.Unmarshal([]byte(`{"ddl_id":"old"}`)))
+	require.False(t, legacy.MViewRefreshLockHandoff)
 	require.Equal(t, selfInfo.ToTopologyInfo(), *topology)
 
 	nonTTLKey := fmt.Sprintf("%s/%s:%v/info", TopologyInformationPath, selfInfo.IP, selfInfo.Port)

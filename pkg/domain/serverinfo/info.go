@@ -92,6 +92,9 @@ type StaticInfo struct {
 	// delete retired groups post-commit while topology shows any serving TiDB
 	// node without support.
 	GCAffinityGroups bool `json:"gc_affinity_groups,omitempty"`
+	// MViewRefreshLockHandoff advertises refresh locking in the OOP cutover worker.
+	// Older nodes omit it, so submitters retain their lock until cutover returns.
+	MViewRefreshLockHandoff bool `json:"mview_refresh_lock_handoff,omitempty"`
 }
 
 // IsAssumed checks if the StaticInfo is assumed to be in a keyspace other than its own.

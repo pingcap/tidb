@@ -797,6 +797,132 @@ func TestDropMaterializedViewRechecksOwnedLog(t *testing.T) {
 	tk.MustExec("drop materialized view mv_drop_mlog")
 }
 
+func TestMaterializedViewRefreshOutOfPlaceLegacyMLogDDL(t *testing.T) {
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockMVRefreshOutOfPlaceLockHandoff", "return(false)")
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_legacy (a int not null, b int not null)")
+	tk.MustExec("insert into t_legacy values (1, 10)")
+	tk.MustExec("create materialized view log on t_legacy (a, b)")
+	tk.MustExec("create materialized view mv_legacy (a, s, cnt) refresh fast as select a, sum(b), count(*) from t_legacy group by a")
+	tk.MustExec("create materialized view log on mv_legacy (a)")
+	tk.MustExec("insert into t_legacy values (2, 20)")
+	mv, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_legacy"))
+	require.NoError(t, err)
+	lockName := fmt.Sprintf("mv_refresh_%d_%d", mv.Meta().DBID, mv.Meta().ID)
+	infoSQL := fmt.Sprintf("select LAST_SUCCESS_READ_TSO from mysql.tidb_mview_refresh_info where MVIEW_ID = %d", mv.Meta().ID)
+	expectedInfo := tk.MustQuery(infoSQL).Rows()
+	tkDDL, tkRefresh := newMViewTestKit(t, store), newMViewTestKit(t, store)
+	tkDDL.MustExec("use test")
+	tkRefresh.MustExec("use test")
+
+	shadowCreated, releaseShadow := make(chan struct{}), make(chan struct{})
+	ddlHeld, releaseDDL := make(chan struct{}), make(chan struct{})
+	paused := make(chan struct{})
+	ddlDone, refreshDone := make(chan error, 1), make(chan error, 1)
+	var ddlID atomic.Int64
+	var shadowOnce, ddlOnce, pausedOnce atomic.Bool
+	ddlStarted, ddlFinished, refreshFinished := false, false, false
+	release := func(ch chan struct{}) {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+	defer func() {
+		release(releaseShadow)
+		release(releaseDDL)
+		if ddlStarted && !ddlFinished {
+			_, _ = ddl.ResumeJobs(context.Background(), tk.Session(), []int64{ddlID.Load()})
+			select {
+			case <-ddlDone:
+			case <-time.After(15 * time.Second):
+				t.Error("timeout cleaning up legacy MLog DDL")
+			}
+		}
+		if !refreshFinished {
+			select {
+			case <-refreshDone:
+			case <-time.After(15 * time.Second):
+				t.Error("timeout cleaning up legacy OOP refresh")
+			}
+		}
+	}()
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterCreateShadow", func() {
+		if shadowOnce.CompareAndSwap(false, true) {
+			close(shadowCreated)
+			<-releaseShadow
+		}
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+		if job.TableName == "$mlog$mv_legacy" && job.SchemaState == model.StateWriteOnly && ddlOnce.CompareAndSwap(false, true) {
+			ddlID.Store(job.ID)
+			close(ddlHeld)
+			<-releaseDDL
+		}
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterDeliveryJob", func(job *model.JobW) {
+		if job != nil && job.ID == ddlID.Load() && job.IsPaused() && pausedOnce.CompareAndSwap(false, true) {
+			close(paused)
+		}
+	})
+	go func() {
+		refreshDone <- tkRefresh.ExecToErr("refresh materialized view mv_legacy complete out of place")
+	}()
+	select {
+	case <-shadowCreated:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timeout waiting for shadow creation")
+	}
+	ddlStarted = true
+	go func() { ddlDone <- tkDDL.ExecToErr("alter materialized view log on mv_legacy add column (s)") }()
+	select {
+	case <-ddlHeld:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timeout waiting for MLog WriteOnly state")
+	}
+	errs, err := ddl.PauseJobs(context.Background(), tk.Session(), []int64{ddlID.Load()})
+	require.NoError(t, err)
+	require.Len(t, errs, 1)
+	require.NoError(t, errs[0])
+	release(releaseDDL)
+	select {
+	case <-paused:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timeout waiting for paused MLog DDL")
+	}
+	// An old owner would need this lock again on resume. The legacy submitter
+	// must reject the intermediate schema without queuing cutover under its lock.
+	release(releaseShadow)
+	select {
+	case err = <-refreshDone:
+		refreshFinished = true
+		require.ErrorContains(t, err, "materialized view log schema change is in progress")
+	case <-time.After(5 * time.Second):
+		t.Fatal("legacy OOP must reject unfinished MLog DDL before submitting cutover")
+	}
+	require.Zero(t, tk.Session().IsUsedAdvisoryLock(lockName))
+	tk.MustQuery(infoSQL).Check(expectedInfo)
+	tk.MustQuery(fmt.Sprintf("select count(*) from mysql.tidb_ddl_job where type = %d", model.ActionMViewRefreshOutOfPlaceCutover)).Check(testkit.Rows("0"))
+	tk.MustQuery("show tables like '\\_\\_mv\\_shadow\\_%'").Check(testkit.Rows())
+	errs, err = ddl.ResumeJobs(context.Background(), tk.Session(), []int64{ddlID.Load()})
+	require.NoError(t, err)
+	require.Len(t, errs, 1)
+	require.NoError(t, errs[0])
+	select {
+	case err = <-ddlDone:
+		ddlFinished = true
+		require.NoError(t, err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("timeout waiting for resumed MLog DDL")
+	}
+	tkRefresh.MustExec("refresh materialized view mv_legacy complete out of place")
+	tk.MustQuery("select * from mv_legacy order by a").Check(testkit.Rows("1 10 1", "2 20 1"))
+	require.Zero(t, tk.Session().IsUsedAdvisoryLock(lockName))
+}
+
 func TestMaterializedViewRefreshOutOfPlacePausedDDLQueue(t *testing.T) {
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockMVRefreshOutOfPlaceLockHandoff", "return(true)")
 	t.Run("busy_workers", func(t *testing.T) {

@@ -1185,8 +1185,8 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 
 	failpoint.InjectCall("refreshMaterializedViewOutOfPlaceAfterCreateShadow")
 	failpoint.Inject("pauseRefreshMaterializedViewOutOfPlaceAfterCreateShadow", func() {})
-	// Serialize the shadow build here. Matching builds can hand the lock to
-	// the cutover worker; mixed builds retain it in this session until cutover.
+	// Serialize the shadow build here. Nodes supporting lock handoff can leave
+	// cutover locking to the worker; older nodes need the submitter to retain it.
 	releaseLock, err := acquireMVRefreshAdvisoryLock(refreshSctx, schemaName, tblInfo)
 	if err != nil {
 		return 0, err
@@ -1262,13 +1262,15 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 	failpoint.InjectCall("refreshMaterializedViewOutOfPlaceAfterBuildDataLoad", buildReadTSO)
 	failpoint.Inject("pauseRefreshMaterializedViewOutOfPlaceAfterBuildDataLoad", func() {})
 	// An older owner does not acquire the refresh lock. Keep the submitter's
-	// lock through cutover until every registered node has the same build.
+	// lock through cutover until every registered node supports lock handoff.
 	acquireRefreshLock := canHandoffMVRefreshLock(kctx)
 	if acquireRefreshLock {
 		if err := releaseLock(); err != nil {
 			return 0, err
 		}
 		failpoint.InjectCall("refreshMaterializedViewOutOfPlaceAfterReleaseBuildLock")
+	} else if err := checkMVRefreshOutOfPlaceMLogSchema(kctx, refreshSctx, schemaName, tblInfo); err != nil {
+		return 0, err
 	}
 	var shadowTableID int64
 	expectedOldMViewRevision := tblInfo.Revision
@@ -1343,34 +1345,65 @@ func canHandoffMVRefreshLock(ctx context.Context) bool {
 	failpoint.Inject("mockMVRefreshOutOfPlaceLockHandoff", func(val failpoint.Value) {
 		failpoint.Return(val.(bool))
 	})
-	localInfo, err := infosync.GetServerInfo()
-	if err != nil {
-		logutil.Logger(ctx).Warn("failed to get local build for materialized view lock handoff; retain submitter lock", zap.Error(err))
-		return false
-	}
-	if localInfo == nil {
-		return false
-	}
 	serverInfos, err := infosync.GetAllServerInfo(ctx)
 	if err != nil {
-		logutil.Logger(ctx).Warn("failed to get server builds for materialized view lock handoff; retain submitter lock", zap.Error(err))
+		logutil.Logger(ctx).Warn("failed to get server capabilities for materialized view lock handoff; retain submitter lock", zap.Error(err))
 		return false
 	}
-	return mvRefreshOutOfPlaceBuildsMatch(localInfo.VersionInfo, serverInfos)
+	return mvRefreshLockHandoffSupported(serverInfos)
 }
 
-func mvRefreshOutOfPlaceBuildsMatch(local serverinfo.VersionInfo, servers map[string]*serverinfo.ServerInfo) bool {
-	if local.Version == "" || local.GitHash == "" || local.GitHash == "None" || len(servers) == 0 {
+func mvRefreshLockHandoffSupported(servers map[string]*serverinfo.ServerInfo) bool {
+	if len(servers) == 0 {
 		return false
 	}
 	// Include every registered participant, conservatively retaining the lock
-	// when a different build could take over the queued cutover job.
+	// when an older node could take over the queued cutover job.
 	for _, info := range servers {
-		if info == nil || info.VersionInfo != local {
+		if info == nil || !info.MViewRefreshLockHandoff {
 			return false
 		}
 	}
 	return true
+}
+
+func checkMVRefreshOutOfPlaceMLogSchema(ctx context.Context, sctx sessionctx.Context, schemaName ast.CIStr, mviewInfo *model.TableInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// An old owner needs the retained refresh lock to resume MLog ADD COLUMN.
+	// Read committed metadata under that lock, even if local InfoSchema lags,
+	// and reject intermediate columns before cutover can wait behind that DDL.
+	ver, err := sctx.GetStore().CurrentVersion(kv.GlobalTxnScope)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	m := domain.GetDomain(sctx).GetSnapshotMeta(ver.Ver)
+	currentMV, err := m.GetTable(mviewInfo.DBID, mviewInfo.ID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if currentMV == nil {
+		return infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName, mviewInfo.Name)
+	}
+	if currentMV.MaterializedViewBase == nil || currentMV.MaterializedViewBase.MLogID == 0 {
+		return nil
+	}
+	mlog, err := m.GetTable(mviewInfo.DBID, currentMV.MaterializedViewBase.MLogID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if mlog == nil {
+		return infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName, model.MaterializedViewLogTableName(mviewInfo.Name))
+	}
+	for _, col := range mlog.Columns {
+		if col.State != model.StatePublic {
+			return exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
+				"cannot refresh materialized view %s.%s complete OUT OF PLACE: materialized view log schema change is in progress, please retry later",
+				schemaName.O, mviewInfo.Name.O))
+		}
+	}
+	return nil
 }
 
 func applyMVMaintenanceMemQuota(sessVars *variable.SessionVars, targetMemQuota int64, bestEffort bool) (func(), error) {

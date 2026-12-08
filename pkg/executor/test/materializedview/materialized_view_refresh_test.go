@@ -2880,10 +2880,18 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceUpdatesMLogDependencies(t *tes
 }
 
 func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverFailure(t *testing.T) {
-	for _, stage := range []string{"lock_phases", "legacy_lock", "legacy_cutover_failure", "refresh_before_submit", "refresh_before_lock", "lock_conflict", "cleanup"} {
+	for _, stage := range []string{"lock_phases", "mixed_capable", "legacy_lock", "legacy_cutover_failure", "refresh_before_submit", "refresh_before_lock", "lock_conflict", "cleanup"} {
 		t.Run(stage, func(t *testing.T) {
 			legacy := stage == "legacy_lock" || stage == "legacy_cutover_failure"
-			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockMVRefreshOutOfPlaceLockHandoff", fmt.Sprintf("return(%t)", !legacy))
+			if stage == "mixed_capable" || stage == "legacy_lock" {
+				infos := `{"new":{"version":"new","git_hash":"new","mview_refresh_lock_handoff":true},"other":{"version":"other","git_hash":"other","mview_refresh_lock_handoff":true}}`
+				if legacy {
+					infos = `{"new":{"mview_refresh_lock_handoff":true},"old":{}}`
+				}
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo", fmt.Sprintf("return(`%s`)", infos))
+			} else {
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockMVRefreshOutOfPlaceLockHandoff", fmt.Sprintf("return(%t)", !legacy))
+			}
 			store, dom := testkit.CreateMockStoreAndDomain(t)
 			tk := newMViewTestKit(t, store)
 			tk.MustExec("use test")
@@ -2963,7 +2971,7 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverFailure(t *testing.T) {
 				require.True(t, submitterLockedAtCutover.Load(), "legacy submitter must hold the lock through cutover")
 				require.Zero(t, attempts.Load(), "legacy cutover must not acquire the submitter's lock again")
 				require.True(t, syncLocked.Load())
-			} else if stage == "lock_phases" {
+			} else if stage == "lock_phases" || stage == "mixed_capable" {
 				require.NoError(t, err)
 				require.True(t, queueUnlocked.Load())
 				require.True(t, cutoverLocked.Load())

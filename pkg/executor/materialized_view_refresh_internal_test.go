@@ -111,33 +111,32 @@ func TestBuildMVRefreshOutOfPlaceShadowTableInfoSetsSource(t *testing.T) {
 	require.Equal(t, int64(42), shadow.MaterializedViewShadow.SourceMViewID)
 }
 
-func TestMVRefreshOutOfPlaceBuildsMatch(t *testing.T) {
+func TestMVRefreshLockHandoffSupported(t *testing.T) {
 	current := serverinfo.VersionInfo{Version: "8.0.11-TiDB-v9.0.0-alpha", GitHash: "1111111111111111111111111111111111111111"}
 	servers := func(versions ...serverinfo.VersionInfo) map[string]*serverinfo.ServerInfo {
 		infos := make(map[string]*serverinfo.ServerInfo, len(versions))
 		for i, version := range versions {
-			infos[strings.Repeat("s", i+1)] = &serverinfo.ServerInfo{StaticInfo: serverinfo.StaticInfo{VersionInfo: version}}
+			infos[strings.Repeat("s", i+1)] = &serverinfo.ServerInfo{StaticInfo: serverinfo.StaticInfo{VersionInfo: version, MViewRefreshLockHandoff: true}}
 		}
 		return infos
 	}
 	for _, tc := range []struct {
-		name    string
-		local   serverinfo.VersionInfo
-		servers map[string]*serverinfo.ServerInfo
-		match   bool
+		name      string
+		servers   map[string]*serverinfo.ServerInfo
+		supported bool
 	}{
-		{name: "same build", local: current, servers: servers(current, current), match: true},
-		{name: "same version different commit", local: current, servers: servers(current, serverinfo.VersionInfo{Version: current.Version, GitHash: "2222222222222222222222222222222222222222"})},
-		{name: "same commit different version", local: current, servers: servers(serverinfo.VersionInfo{Version: current.Version + "-custom", GitHash: current.GitHash})},
-		{name: "empty node list", local: current},
-		{name: "nil node", local: current, servers: map[string]*serverinfo.ServerInfo{"s": nil}},
-		{name: "missing version", local: serverinfo.VersionInfo{GitHash: current.GitHash}, servers: servers(serverinfo.VersionInfo{GitHash: current.GitHash})},
-		{name: "missing commit", local: serverinfo.VersionInfo{Version: current.Version}, servers: servers(serverinfo.VersionInfo{Version: current.Version})},
-		{name: "unknown commit", local: serverinfo.VersionInfo{Version: current.Version, GitHash: "None"}, servers: servers(serverinfo.VersionInfo{Version: current.Version, GitHash: "None"})},
-		{name: "missing remote build", local: current, servers: servers(current, serverinfo.VersionInfo{})},
+		{name: "same build", servers: servers(current, current), supported: true},
+		{name: "same version different commit", servers: servers(current, serverinfo.VersionInfo{Version: current.Version, GitHash: "2222222222222222222222222222222222222222"}), supported: true},
+		{name: "same commit different version", servers: servers(serverinfo.VersionInfo{Version: current.Version + "-custom", GitHash: current.GitHash}), supported: true},
+		{name: "missing build", servers: servers(serverinfo.VersionInfo{}), supported: true},
+		{name: "unknown commit", servers: servers(serverinfo.VersionInfo{Version: current.Version, GitHash: "None"}), supported: true},
+		{name: "empty node list"},
+		{name: "nil node", servers: map[string]*serverinfo.ServerInfo{"s": nil}},
+		{name: "legacy node", servers: map[string]*serverinfo.ServerInfo{"old": {}}},
+		{name: "mixed support", servers: map[string]*serverinfo.ServerInfo{"new": {StaticInfo: serverinfo.StaticInfo{MViewRefreshLockHandoff: true}}, "old": {}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.match, mvRefreshOutOfPlaceBuildsMatch(tc.local, tc.servers))
+			require.Equal(t, tc.supported, mvRefreshLockHandoffSupported(tc.servers))
 		})
 	}
 }
