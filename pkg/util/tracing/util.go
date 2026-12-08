@@ -23,6 +23,7 @@ import (
 
 	"github.com/opentracing/basictracer-go"
 	"github.com/opentracing/opentracing-go"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	clienttrace "github.com/tikv/client-go/v2/trace"
@@ -46,6 +47,9 @@ func (cr CallbackRecorder) RecordSpan(sp basictracer.RawSpan) {
 
 // TraceInfo is the information for trace.
 type TraceInfo struct {
+	// CachedSourceStmt is a pre-populated read-only SourceStmt initialized in
+	// ContextWithTraceInfo to avoid per-RPC SourceStmt allocations.
+	CachedSourceStmt *kvrpcpb.SourceStmt `json:"-"`
 	// SessionAlias is the alias of session
 	SessionAlias string `json:"session_alias"`
 	// TraceID is the trace id for every SQL statement
@@ -393,6 +397,18 @@ func TraceInfoFromContext(ctx context.Context) *TraceInfo {
 func ContextWithTraceInfo(ctx context.Context, info *TraceInfo) context.Context {
 	if info == nil {
 		return ctx
+	}
+	if info.CachedSourceStmt == nil ||
+		info.CachedSourceStmt.ConnectionId != info.ConnectionID ||
+		info.CachedSourceStmt.SessionAlias != info.SessionAlias {
+		// Copy into a new TraceInfo instead of mutating caller-owned info in place,
+		// so sharing a *TraceInfo across goroutines remains race-free.
+		cp := *info
+		cp.CachedSourceStmt = &kvrpcpb.SourceStmt{
+			ConnectionId: info.ConnectionID,
+			SessionAlias: info.SessionAlias,
+		}
+		info = &cp
 	}
 	return context.WithValue(ctx, sqlTracingCtxKey, info)
 }

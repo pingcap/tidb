@@ -266,3 +266,31 @@ func TestResourceGroupTagEncoding(t *testing.T) {
 		require.Nil(t, resTag.KeyspaceName)
 	}
 }
+
+func TestResourceGroupTagBuilderFreezeAndCOW(t *testing.T) {
+	// Nil receiver must be safe across all fluent/freeze/build methods.
+	var nilBuilder *ResourceGroupTagBuilder
+	require.Nil(t, nilBuilder.SetSQLDigest(nil))
+	require.Nil(t, nilBuilder.SetPlanDigest(nil))
+	require.Nil(t, nilBuilder.FreezeProtoTagger())
+	require.Nil(t, nilBuilder.BuildProtoTagger())
+
+	d1 := parser.NewDigest([]byte{'a', 'a'})
+	d2 := parser.NewDigest([]byte{'b', 'b'})
+	p1 := parser.NewDigest([]byte{'c', 'c'})
+	p2 := parser.NewDigest([]byte{'d', 'd'})
+
+	frozen := NewResourceGroupTagBuilder(nil).SetSQLDigest(d1).SetPlanDigest(p1).FreezeProtoTagger()
+	require.NotNil(t, frozen.BuildProtoTagger())
+
+	// Mutating a frozen builder via SetSQLDigest / SetPlanDigest must copy-on-write.
+	derived1 := frozen.SetSQLDigest(d2)
+	require.NotSame(t, frozen, derived1)
+	require.Equal(t, d1, frozen.sqlDigest)
+	require.Equal(t, d2, derived1.sqlDigest)
+
+	derived2 := frozen.SetPlanDigest(p2)
+	require.NotSame(t, frozen, derived2)
+	require.Equal(t, p1, frozen.planDigest)
+	require.Equal(t, p2, derived2.planDigest)
+}

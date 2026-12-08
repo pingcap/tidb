@@ -608,17 +608,37 @@ type injectTraceClient struct {
 	tikv.Client
 }
 
+func attachTraceSourceStmt(ctx context.Context, req *tikvrpc.Request) {
+	info := tracing.TraceInfoFromContext(ctx)
+	if info == nil {
+		return
+	}
+	source := req.Context.SourceStmt
+	if source == nil {
+		if cached := info.CachedSourceStmt; cached != nil && cached.ConnectionId == info.ConnectionID && cached.SessionAlias == info.SessionAlias {
+			req.Context.SourceStmt = cached
+			return
+		}
+		req.Context.SourceStmt = &kvrpcpb.SourceStmt{
+			ConnectionId: info.ConnectionID,
+			SessionAlias: info.SessionAlias,
+		}
+		return
+	}
+	if source.ConnectionId == info.ConnectionID && source.SessionAlias == info.SessionAlias {
+		return
+	}
+	// Copy-on-write: never mutate a potentially shared SourceStmt (such as
+	// info.CachedSourceStmt on retries or concurrent sub-requests) in place.
+	cp := *source
+	cp.ConnectionId = info.ConnectionID
+	cp.SessionAlias = info.SessionAlias
+	req.Context.SourceStmt = &cp
+}
+
 // SendRequest sends Request.
 func (c *injectTraceClient) SendRequest(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
-	if info := tracing.TraceInfoFromContext(ctx); info != nil {
-		source := req.Context.SourceStmt
-		if source == nil {
-			source = &kvrpcpb.SourceStmt{}
-			req.Context.SourceStmt = source
-		}
-		source.ConnectionId = info.ConnectionID
-		source.SessionAlias = info.SessionAlias
-	}
+	attachTraceSourceStmt(ctx, req)
 	traceevent.CheckFlightRecorderDumpTrigger(ctx, "dump_trigger.suspicious_event.dev_debug", func(config *traceevent.DumpTriggerConfig) bool {
 		return config.Event.DevDebug.Type == traceevent.DevDebugTypeSendRequestTraceIDMissing
 	})
@@ -627,14 +647,6 @@ func (c *injectTraceClient) SendRequest(ctx context.Context, addr string, req *t
 
 // SendRequestAsync sends Request asynchronously.
 func (c *injectTraceClient) SendRequestAsync(ctx context.Context, addr string, req *tikvrpc.Request, cb async.Callback[*tikvrpc.Response]) {
-	if info := tracing.TraceInfoFromContext(ctx); info != nil {
-		source := req.Context.SourceStmt
-		if source == nil {
-			source = &kvrpcpb.SourceStmt{}
-			req.Context.SourceStmt = source
-		}
-		source.ConnectionId = info.ConnectionID
-		source.SessionAlias = info.SessionAlias
-	}
+	attachTraceSourceStmt(ctx, req)
 	c.Client.SendRequestAsync(ctx, addr, req, cb)
 }
