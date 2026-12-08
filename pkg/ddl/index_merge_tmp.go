@@ -180,6 +180,7 @@ func (w *mergeIndexWorker) BackfillData(ctx context.Context, taskRange reorgBack
 	}()
 
 	attempts := 0
+	var nextWindow scanWindow
 	for {
 		attempts++
 
@@ -202,6 +203,7 @@ func (w *mergeIndexWorker) BackfillData(ctx context.Context, taskRange reorgBack
 			}
 			taskCtx.nextKey = rs.nextKey
 			taskCtx.done = rs.done
+			nextWindow = rs.nextWindow
 
 			err = batchCheckTemporaryUniqueKey(txn, w.table, w.currentIndex, w.buffers.originIdxKeys, w.buffers.tmpIdxRecords)
 			if err != nil {
@@ -258,6 +260,7 @@ func (w *mergeIndexWorker) BackfillData(ctx context.Context, taskRange reorgBack
 			}
 			return taskCtx, errors.Trace(err)
 		}
+		w.buffers.scanWindow = nextWindow
 		break
 	}
 
@@ -300,6 +303,9 @@ func (w *mergeIndexWorker) GetCtx() *backfillCtx {
 }
 
 type tempIdxBuffers struct {
+	targetBatchCnt int
+	scanWindow     scanWindow
+
 	tmpIdxRecords []*temporaryIndexRecord
 	originIdxKeys []kv.Key
 	tmpIdxKeys    []kv.Key
@@ -307,9 +313,10 @@ type tempIdxBuffers struct {
 
 func newTempIdxBuffers(size int) *tempIdxBuffers {
 	return &tempIdxBuffers{
-		tmpIdxRecords: make([]*temporaryIndexRecord, 0, size),
-		originIdxKeys: make([]kv.Key, 0, size),
-		tmpIdxKeys:    make([]kv.Key, 0, size),
+		targetBatchCnt: size,
+		tmpIdxRecords:  make([]*temporaryIndexRecord, 0, size),
+		originIdxKeys:  make([]kv.Key, 0, size),
+		tmpIdxKeys:     make([]kv.Key, 0, size),
 	}
 }
 
@@ -330,8 +337,9 @@ func (b *tempIdxBuffers) len() int {
 }
 
 type tempIdxResult struct {
-	scanCount int
-	addCount  int
+	nextWindow scanWindow
+	scanCount  int
+	addCount   int
 	// writtenBytes is the size of the transaction that merged this range. It is
 	// reported up so the merge DXF task can account RU the same way the
 	// transactional backfill workers do.
@@ -352,20 +360,18 @@ func fetchTempIndexVals(
 ) (tempIdxResult, error) {
 	startTime := time.Now()
 	buffers.reset()
-	taskDone := false
 	oprStartTime := startTime
 	idxPrefix := tbl.IndexPrefix()
 	var lastKey kv.Key
 	scanCnt := 0
-	err := iterateSnapshotKeys(reorgCtx, store, kv.PriorityLow, idxPrefix, txn.StartTS(),
-		start, end, func(_ kv.Handle, indexKey kv.Key, rawValue []byte) (more bool, err error) {
+	err := buffers.scanWindow.iterate(reorgCtx, store, idxPrefix, txn.StartTS(),
+		start, end, batchCnt, buffers.len,
+		func(_ kv.Handle, indexKey kv.Key, rawValue []byte) (more bool, err error) {
 			oprEndTime := time.Now()
 			logSlowOperations(oprEndTime.Sub(oprStartTime), "iterate temporary index in merge process", 0)
 			oprStartTime = oprEndTime
 
-			taskDone = indexKey.Cmp(end) >= 0
-
-			if taskDone || buffers.len() >= batchCnt {
+			if indexKey.Cmp(end) >= 0 {
 				return false, nil
 			}
 
@@ -407,10 +413,23 @@ func fetchTempIndexVals(
 			}
 
 			lastKey = indexKey
-			return true, nil
+			// Stop on the last processed key so a full batch does not fetch another scan page.
+			return buffers.len() < batchCnt, nil
 		})
 
-	taskDone = buffers.len() == 0
+	nextWindow := buffers.scanWindow
+	if err == nil && buffers.len() > 0 && lastKey != nil {
+		endObs := lastKey
+		if start.Cmp(endObs) >= 0 {
+			endObs = lastKey.Next()
+		}
+		targetBatchCnt := max(buffers.targetBatchCnt, batchCnt)
+		if w := estimateScanWindow(start, endObs, buffers.len(), targetBatchCnt); w.valid() {
+			nextWindow = w
+		}
+	}
+
+	taskDone := buffers.len() == 0
 	var nextKey kv.Key
 	if taskDone {
 		nextKey = end
@@ -426,9 +445,10 @@ func fetchTempIndexVals(
 			zap.Duration("takeTime", time.Since(startTime)))
 	}
 	return tempIdxResult{
-		scanCount: scanCnt,
-		nextKey:   nextKey.Next(),
-		done:      taskDone,
+		nextWindow: nextWindow,
+		scanCount:  scanCnt,
+		nextKey:    nextKey.Next(),
+		done:       taskDone,
 	}, errors.Trace(err)
 }
 
