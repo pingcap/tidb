@@ -1088,11 +1088,14 @@ fn phase_scope(info: &TableInfo, phase: PartitionReorgPhase) -> (Vec<i64>, Vec<i
     let changed = changed_indexes(&partition);
     match phase {
         PartitionReorgPhase::CopyRows => (ids(&partition.dropping_definitions), Vec::new()),
-        // Every index but the replaced ones (`DDLChangedIndex` false).
+        // Every index but the replaced ones (`DDLChangedIndex` false) and a
+        // clustered PRIMARY KEY: "A clustered PRIMARY KEY has no index KV of
+        // its own, the record written by the data copy phase is the index."
         PartitionReorgPhase::AddingIndexes => (
             ids(&partition.adding_definitions),
             info.indices
                 .iter_deref()
+                .filter(|index| !(index.read().primary && info.has_clustered_index()))
                 .map(|index| index.read().id)
                 .filter(|id| changed.get(id) != Some(&false))
                 .collect(),
@@ -1111,7 +1114,9 @@ fn phase_scope(info: &TableInfo, phase: PartitionReorgPhase) -> (Vec<i64>, Vec<i
                     .iter_deref()
                     .filter(|index| {
                         let index = index.read();
-                        index.global && index.state == SchemaState::WRITE_REORGANIZATION
+                        !(index.primary && info.has_clustered_index())
+                            && index.global
+                            && index.state == SchemaState::WRITE_REORGANIZATION
                     })
                     .map(|index| index.read().id)
                     .collect(),

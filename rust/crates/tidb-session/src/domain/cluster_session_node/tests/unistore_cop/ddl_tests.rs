@@ -7406,3 +7406,61 @@ fn test_drop_schema_with_many_partitions() {
     tidb_ddl_util::emulator_gc_enable();
 }
 
+
+/// Go `TestReorgPartitionPrimaryKeyIndexEntries` (Go 39cac66e56f): REORGANIZE
+/// PARTITION backfills a PRIMARY KEY only when it has index entries of its
+/// own; a clustered one does not (issue 70379).
+#[test]
+fn reorg_partition_backfills_only_a_primary_key_with_index_entries() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1951)).unwrap();
+    rows(&mut session, "use test");
+    for (table, pk_type, want_pk_entries) in [("tClustered", "clustered", false), ("tNonClustered", "nonclustered", true)] {
+        rows(
+            &mut session,
+            &format!(
+                "create table {table} (a int, b int, c int, primary key (a,b) {pk_type}, key idx_c (c)) \
+                 partition by range (b) (partition p0 values less than (10), partition pMax values less than (MAXVALUE))"
+            ),
+        );
+        rows(&mut session, &format!("insert into {table} values (1,11,1),(2,12,2),(3,13,3),(4,14,4)"));
+        rows(
+            &mut session,
+            &format!(
+                "alter table {table} reorganize partition pMax into \
+                 (partition p1 values less than (20), partition pMax values less than (MAXVALUE))"
+            ),
+        );
+        let ids = displayed(rows(
+            &mut session,
+            &format!(
+                "select p.tidb_partition_id, (select index_id from information_schema.tidb_indexes where table_schema = 'test' and table_name = '{table}' and key_name = 'PRIMARY' limit 1), \
+                 (select index_id from information_schema.tidb_indexes where table_schema = 'test' and table_name = '{table}' and key_name = 'idx_c' limit 1) \
+                 from information_schema.partitions p where p.table_schema = 'test' and p.table_name = '{table}' and p.partition_name = 'p1'"
+            ),
+        ));
+        let [pid, pk, idx] = [0, 1, 2].map(|i| ids[0][i].parse::<i64>().unwrap());
+        let have_entries = |index: i64| {
+            let prefix = tidb_tablecodec::table_key::encode_table_index_prefix(pid, index);
+            let mut found = false;
+            stack
+                .factory
+                .meta_store
+                .get()
+                .unwrap()
+                .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_OTHERS, true, &mut |txn| {
+                    found = !tidb_structure::transaction::RawTransaction::scan_prefix(txn, &prefix)?.is_empty();
+                    Ok(())
+                })
+                .unwrap();
+            found
+        };
+        assert_eq!(have_entries(pk), want_pk_entries, "{table}");
+        assert!(have_entries(idx), "{table}");
+        rows(&mut session, &format!("admin check table {table}"));
+        assert_eq!(
+            displayed(rows(&mut session, &format!("select a,b,c from {table} order by a"))),
+            [["1", "11", "1"], ["2", "12", "2"], ["3", "13", "3"], ["4", "14", "4"]]
+        );
+    }
+}
