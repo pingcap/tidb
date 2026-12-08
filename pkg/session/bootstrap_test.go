@@ -249,7 +249,26 @@ func disableStatsOwner(t *testing.T, se sessiontypes.Session) {
 	MustExec(t, se, "set global tidb_enable_stats_owner=off")
 }
 
+func TestDDLBootstrapPreservesStatsOwnerSetting(t *testing.T) {
+	for _, initial := range []bool{true, false} {
+		t.Run(fmt.Sprint(initial), func(t *testing.T) {
+			old := config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Swap(initial)
+			t.Cleanup(func() { config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Store(old) })
+			t.Run("backfill", TestDDLTableCreateBackfillTable)
+			require.Equal(t, initial, config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Load())
+			t.Run("notifier", TestDDLTableCreateDDLNotifierTable)
+			require.Equal(t, initial, config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Load())
+		})
+	}
+}
+
 func TestDDLTableCreateBackfillTable(t *testing.T) {
+	// The notifier must not poll its system table while this test recreates it.
+	enableStatsOwner := config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Swap(false)
+	// Registered before disableStatsOwner, so it runs after that helper's
+	// cleanup, which would otherwise leave the swapped value behind.
+	t.Cleanup(func() { config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Store(enableStatsOwner) })
+
 	store, dom := CreateStoreAndBootstrap(t)
 	defer func() { require.NoError(t, store.Close()) }()
 	se := CreateSessionAndSetID(t, store)
@@ -283,6 +302,12 @@ func TestDDLTableCreateBackfillTable(t *testing.T) {
 }
 
 func TestDDLTableCreateDDLNotifierTable(t *testing.T) {
+	// The notifier must not poll its system table while this test recreates it.
+	enableStatsOwner := config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Swap(false)
+	// Registered before disableStatsOwner, so it runs after that helper's
+	// cleanup, which would otherwise leave the swapped value behind.
+	t.Cleanup(func() { config.GetGlobalConfig().Instance.TiDBEnableStatsOwner.Store(enableStatsOwner) })
+
 	store, dom := CreateStoreAndBootstrap(t)
 	defer func() { require.NoError(t, store.Close()) }()
 	se := CreateSessionAndSetID(t, store)
@@ -1040,6 +1065,44 @@ func TestTiDBOptRangeMaxSizeWhenUpgrading(t *testing.T) {
 	row = chk.GetRow(0)
 	require.Equal(t, 1, row.Len())
 	require.Equal(t, "0", row.GetString(0))
+}
+
+func TestTiDBOptRangeMaxCountWhenUpgrading(t *testing.T) {
+	for _, tc := range []struct {
+		name, persisted, want string
+	}{{"missing", "", "1000"}, {"disabled", "0", "0"}, {"custom", "2000", "2000"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dom := CreateStoreAndBootstrap(t)
+			defer func() { require.NoError(t, store.Close()) }()
+			se := CreateSessionAndSetID(t, store)
+			previousVersion := int64(version234)
+			txn, err := store.Begin()
+			require.NoError(t, err)
+			m := meta.NewMutator(txn)
+			require.NoError(t, m.FinishBootstrap(previousVersion))
+			require.NoError(t, txn.Commit(context.Background()))
+			revertVersionAndVariables(t, se, int(previousVersion))
+			if tc.persisted == "" {
+				MustExec(t, se, fmt.Sprintf("delete from mysql.GLOBAL_VARIABLES where variable_name='%s'", variable.TiDBOptRangeMaxCount))
+			} else {
+				MustExec(t, se, fmt.Sprintf("set global tidb_opt_range_max_count=%s", tc.persisted))
+			}
+			MustExec(t, se, "commit")
+			unsetStoreBootstrapped(store.UUID())
+			dom.Close()
+
+			upgradedDomain, err := BootstrapSession(store)
+			require.NoError(t, err)
+			defer upgradedDomain.Close()
+			upgradedSession := CreateSessionAndSetID(t, store)
+			rows := MustExecToRecodeSet(t, upgradedSession, fmt.Sprintf("select variable_value from mysql.GLOBAL_VARIABLES where variable_name='%s'", variable.TiDBOptRangeMaxCount))
+			defer rows.Close()
+			chunk := rows.NewChunk(nil)
+			require.NoError(t, rows.Next(context.Background(), chunk))
+			require.Equal(t, 1, chunk.NumRows())
+			require.Equal(t, tc.want, chunk.GetRow(0).GetString(0))
+		})
+	}
 }
 
 func TestTiDBOptAdvancedJoinHintWhenUpgrading(t *testing.T) {
