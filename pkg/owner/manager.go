@@ -138,6 +138,7 @@ type ownerManager struct {
 	sessionLease   *atomicutil.Int64
 	wg             sync.WaitGroup
 	campaignCancel context.CancelFunc
+	sessionTTL     int
 
 	listener Listener
 	etcdSes  *concurrency.Session
@@ -285,6 +286,7 @@ func (m *ownerManager) CampaignOwner(withTTL ...int) error {
 	if len(withTTL) == 1 {
 		ttl = withTTL[0]
 	}
+	m.sessionTTL = ttl
 	if m.etcdSes == nil {
 		m.logger.Info("start campaign owner")
 		if err := m.refreshSession(util2.NewSessionDefaultRetryCnt, ttl); err != nil {
@@ -364,13 +366,13 @@ func (m *ownerManager) campaignLoop(campaignContext context.Context) {
 		select {
 		case <-m.etcdSes.Done():
 			m.logger.Info("etcd session done, refresh it")
-			if err2 := m.refreshSession(util2.NewSessionRetryUnlimited, ManagerSessionTTL); err2 != nil {
+			if err2 := m.refreshSession(util2.NewSessionRetryUnlimited, m.sessionTTL); err2 != nil {
 				m.logger.Info("break campaign loop, refresh session failed", zap.Error(err2))
 				return
 			}
 		case <-leaseNotFoundCh:
 			m.logger.Info("meet lease not found error, refresh session")
-			if err2 := m.refreshSession(util2.NewSessionRetryUnlimited, ManagerSessionTTL); err2 != nil {
+			if err2 := m.refreshSession(util2.NewSessionRetryUnlimited, m.sessionTTL); err2 != nil {
 				m.logger.Info("break campaign loop, refresh session failed", zap.Error(err2))
 				return
 			}
