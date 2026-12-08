@@ -291,14 +291,12 @@ explain format='plan_tree' select * from (select *, row_number() over (partition
 id	task	access object	operator info
 Sort	root		planner__core__casetest__rule__rule_derive_topn_from_window.customer.secondary_key:desc
 └─Selection	root		le(Column, 10)
-  └─Shuffle	root		execution info: concurrency:5, data sources:[TableReader]
-    └─Window	root		row_number()->Column over(partition by planner__core__casetest__rule__rule_derive_topn_from_window.customer.primary_key, planner__core__casetest__rule__rule_derive_topn_from_window.customer.secondary_key order by planner__core__casetest__rule__rule_derive_topn_from_window.customer.c_timestamp rows between current row and current row)
-      └─Sort	root		planner__core__casetest__rule__rule_derive_topn_from_window.customer.primary_key, planner__core__casetest__rule__rule_derive_topn_from_window.customer.secondary_key, planner__core__casetest__rule__rule_derive_topn_from_window.customer.c_timestamp
-        └─ShuffleReceiver	root		
-          └─TableReader	root		data:TopN
-            └─TopN	cop[tikv]		partition by planner__core__casetest__rule__rule_derive_topn_from_window.customer.primary_key, planner__core__casetest__rule__rule_derive_topn_from_window.customer.secondary_key order by planner__core__casetest__rule__rule_derive_topn_from_window.customer.c_timestamp, offset:0, count:10
-              └─Selection	cop[tikv]		ge(planner__core__casetest__rule__rule_derive_topn_from_window.customer.c_timestamp, 1661883508511000000)
-                └─TableRangeScan	cop[tikv]	table:customer	range:["\x00\x02" "\x00\x01","\x00\x02" +inf], keep order:false, stats:pseudo
+  └─Window	root		row_number()->Column over(partition by planner__core__casetest__rule__rule_derive_topn_from_window.customer.primary_key, planner__core__casetest__rule__rule_derive_topn_from_window.customer.secondary_key order by planner__core__casetest__rule__rule_derive_topn_from_window.customer.c_timestamp rows between current row and current row)
+    └─Sort	root		planner__core__casetest__rule__rule_derive_topn_from_window.customer.primary_key, planner__core__casetest__rule__rule_derive_topn_from_window.customer.secondary_key, planner__core__casetest__rule__rule_derive_topn_from_window.customer.c_timestamp
+      └─TableReader	root		data:TopN
+        └─TopN	cop[tikv]		partition by planner__core__casetest__rule__rule_derive_topn_from_window.customer.primary_key, planner__core__casetest__rule__rule_derive_topn_from_window.customer.secondary_key order by planner__core__casetest__rule__rule_derive_topn_from_window.customer.c_timestamp, offset:0, count:10
+          └─Selection	cop[tikv]		ge(planner__core__casetest__rule__rule_derive_topn_from_window.customer.c_timestamp, 1661883508511000000)
+            └─TableRangeScan	cop[tikv]	table:customer	range:["\x00\x02" "\x00\x01","\x00\x02" +inf], keep order:false, stats:pseudo
 select * from (select *, row_number() over (partition by primary_key, secondary_key order by c_timestamp) as rownum from customer where primary_key = 0x002 and secondary_key >= 0x001 and c_timestamp >= 1661883508511000000) as nested where rownum <= 10 order by secondary_key desc;
 primary_key	secondary_key	c_timestamp	value	rownum
 explain format='plan_tree' select * from (select row_number() over (partition by b) as rownumber from td) DT where rownumber <= 1 -- pattern is applicable with partition by prefix of primary key;

@@ -3438,10 +3438,10 @@ func TestOrderingIdxSelectivityRatioForSemiMergeJoin(t *testing.T) {
 // are correlated, so their column statistics alone overestimate a prefix range
 // of the primary key many times over.
 func TestClusteredPrimaryKeyStatsInTableEstimate(t *testing.T) {
-	store := testkit.CreateMockStore(t)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
-	tk.MustExec("create table t (a int, b int, c int, primary key (a, b, c) clustered)")
+	tk.MustExec("create table t (a varbinary(255), b int, c varchar(10), primary key (a, b, c) clustered)")
 	insert := func(a, rows, bValues int) {
 		var sb strings.Builder
 		sb.WriteString("insert into t values ")
@@ -3476,9 +3476,52 @@ func TestClusteredPrimaryKeyStatsInTableEstimate(t *testing.T) {
 	}
 	estimate := func(sql string) float64 { return estimateOf("TableRangeScan", sql) }
 	// Column statistics alone give 4000 * 1520 / 10000 = 608 rows.
-	require.InDelta(t, 20, estimate("select * from t where a = 1 and b = 3"), 100)
-	require.InDelta(t, 1000, estimate("select * from t where a = 2 and b = 3"), 200)
-	require.InDelta(t, 25, estimate("select * from t where a = 7 and b = 3"), 100)
+	abEstimate := estimate("select * from t where a = '1' and b = 3")
+	require.InDelta(t, 20, abEstimate, 100)
+	require.InDelta(t, 1000, estimate("select * from t where a = '2' and b = 3"), 200)
+	require.InDelta(t, 25, estimate("select * from t where a = '7' and b = 3"), 100)
+
+	// A trailing prefix column does not truncate the bounds on (a, b).
+	tk.MustExec("create table t_suffix (a varbinary(255), b int, c varchar(10), primary key (a, b, c(5)) clustered)")
+	tk.MustExec("insert into t_suffix select * from t")
+	// All c values fit in five characters, so both tables have identical
+	// index keys. Reuse the analyzed histogram to isolate range estimation.
+	is := dom.InfoSchema()
+	source, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	storage := dom.StatsHandle().Storage()
+	stats, err := storage.DumpStatsToJSON("test", source.Meta(), nil, false)
+	require.NoError(t, err)
+	stats.TableName = "t_suffix"
+	require.NoError(t, storage.LoadStatsFromJSON(context.Background(), is, stats, 0))
+	require.Equal(t, abEstimate, estimate("select * from t_suffix where a = '1' and b = 3"))
+
+	// A 255-byte prefix stores every possible TINYBLOB value in full.
+	tk.MustExec("create table t_full (a tinyblob, b int, c varchar(10), primary key (a(255), b, c) clustered)")
+	tk.MustExec("insert into t_full select * from t")
+	stats.TableName = "t_full"
+	require.NoError(t, storage.LoadStatsFromJSON(context.Background(), dom.InfoSchema(), stats, 0))
+	require.Equal(t, abEstimate, estimate("select * from t_full where a = '1' and b = 3"))
+
+	// With column statistics but no primary-key histogram, estimate a and b
+	// separately. Check Selectivity directly: the scan has its own estimate.
+	sctx := tk.Session().(sessionctx.Context)
+	ctx := context.Background()
+	stmts, err := session.Parse(sctx, "select * from t where a = '1' and b = 3")
+	require.NoError(t, err)
+	node := resolve.NewNodeW(stmts[0])
+	require.NoError(t, plannercore.Preprocess(ctx, sctx, node))
+	plan, err := plannercore.BuildLogicalPlanForTest(ctx, sctx, node, is)
+	require.NoError(t, err)
+	sel := plan.(base.LogicalPlan).Children()[0].(*logicalop.LogicalSelection)
+	ds := sel.Children()[0].(*logicalop.DataSource)
+	tableStats := dom.StatsHandle().GetPhysicalTableStats(ds.TableInfo.ID, ds.TableInfo)
+	histColl := tableStats.GenerateHistCollFromColumnInfo(ds.TableInfo, ds.Schema().Columns)
+	pk := ds.TableInfo.Indices[0]
+	histColl.SetIdx(pk.ID, &statistics.Index{Info: pk, Histogram: statistics.Histogram{ID: pk.ID}})
+	selectivity, err := cardinality.Selectivity(sctx.GetPlanCtx(), histColl, sel.Conditions, ds.AllPossibleAccessPaths)
+	require.NoError(t, err)
+	require.InDelta(t, 608, selectivity*float64(histColl.RealtimeCount), 0.01)
 
 	// Without statistics, a prefix of the primary key is not unique and must not
 	// be estimated like the whole key: it gets the same estimate as the same
