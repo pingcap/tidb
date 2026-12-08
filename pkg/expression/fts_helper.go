@@ -187,7 +187,7 @@ func (sf *ScalarFunction) ftsOptionsEqual(other *ScalarFunction) bool {
 	if leftCount != other.ftsMatchWordOptionCount() {
 		return false
 	}
-	for i := 0; i < leftCount; i++ {
+	for i := range leftCount {
 		if sf.normalizedFTSMatchWordParserName(i) != other.normalizedFTSMatchWordParserName(i) {
 			return false
 		}
@@ -207,7 +207,7 @@ func (sf *ScalarFunction) appendFTSOptionsHashCode(hash *[]byte) {
 	}
 	count := sf.ftsMatchWordOptionCount()
 	*hash = codec.EncodeInt(*hash, int64(count))
-	for i := 0; i < count; i++ {
+	for i := range count {
 		*hash = codec.EncodeCompactBytes(*hash, hack.Slice(sf.normalizedFTSMatchWordParserName(i)))
 	}
 	*hash = codec.EncodeCompactBytes(*hash, ftsQueryOverrideJSON(GetFTSMatchWordOptions(sf)))
@@ -222,7 +222,7 @@ func (sf *ScalarFunction) hashFTSOptions64(h base.Hasher) {
 	}
 	count := sf.ftsMatchWordOptionCount()
 	h.HashInt(count)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		h.HashString(sf.normalizedFTSMatchWordParserName(i))
 	}
 	h.HashBytes(ftsQueryOverrideJSON(GetFTSMatchWordOptions(sf)))
