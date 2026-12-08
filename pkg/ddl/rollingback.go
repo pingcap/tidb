@@ -95,6 +95,7 @@ func convertAddIdxJob2RollbackJob(
 		return ver, errors.Trace(err1)
 	}
 	job.State = model.JobStateRollingback
+	keepRollbackTransition(jobCtx, ver)
 	// TODO(tangenta): get duplicate column and match index.
 	err = completeErr(err, allIndexInfos[0])
 	return ver, errors.Trace(err)
@@ -392,6 +393,7 @@ func convertTruncateTablePartitionJob2RollbackJob(jobCtx *jobContext, job *model
 			return ver, errors.Trace(err)
 		}
 		job.State = model.JobStateRollingback
+		keepRollbackTransition(jobCtx, ver)
 		return ver, errors.Trace(otherwiseErr)
 	}
 	// No change yet, just cancel the job.
@@ -415,6 +417,7 @@ func convertAddTablePartitionJob2RollbackJob(jobCtx *jobContext, job *model.Job,
 		return ver, errors.Trace(err)
 	}
 	job.State = model.JobStateRollingback
+	keepRollbackTransition(jobCtx, ver)
 	return ver, errors.Trace(otherwiseErr)
 }
 
@@ -536,6 +539,7 @@ func convertReorgPartitionJob2RollbackJob(jobCtx *jobContext, job *model.Job, ot
 		return ver, errors.Trace(err)
 	}
 	job.State = model.JobStateRollingback
+	keepRollbackTransition(jobCtx, ver)
 	return ver, errors.Trace(otherwiseErr)
 }
 
@@ -953,7 +957,6 @@ func needsSchemaReadOnlyRollback(job *model.Job) bool {
 }
 
 func rollbackModifySchemaReadOnly(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
-	jobCtx.mustRollbackTxnOnError = true
 	// The execution path records progress before writing database metadata.
 	// A cancelled queued job must not undo a preceding job's successful change.
 	if job.SchemaState == model.StateNone {

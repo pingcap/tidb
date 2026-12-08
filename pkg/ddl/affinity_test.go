@@ -2391,7 +2391,7 @@ func TestAffinityPartitionRetryAfterAsyncNotify(t *testing.T) {
 					}
 				}
 			})
-			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError", func(job *model.Job) {
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", func(job *model.Job) {
 				if job.Type == action {
 					rolledBack.Store(true)
 				}

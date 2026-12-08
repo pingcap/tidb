@@ -992,18 +992,18 @@ func getNullColInfos(tblInfo *model.TableInfo, cols []*model.IndexColumn) []*mod
 }
 
 func checkPrimaryKeyNotNull(jobCtx *jobContext, w *worker, job *model.Job,
-	tblInfo *model.TableInfo, indexInfo *model.IndexInfo) (warnings []string, err error) {
+	tblInfo *model.TableInfo, indexInfo *model.IndexInfo) (ver int64, err error) {
 	if !indexInfo.Primary {
-		return nil, nil
+		return 0, nil
 	}
 
 	dbInfo, err := checkSchemaExistAndCancelNotExistJob(jobCtx.metaMut, job)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	nullCols := getNullColInfos(tblInfo, indexInfo.Columns)
 	if len(nullCols) == 0 {
-		return nil, nil
+		return 0, nil
 	}
 
 	err = modifyColsFromNull2NotNull(
@@ -1016,12 +1016,9 @@ func checkPrimaryKeyNotNull(jobCtx *jobContext, w *worker, job *model.Job,
 		false,
 	)
 	if err == nil {
-		return nil, nil
+		return 0, nil
 	}
-	_, err = convertAddIdxJob2RollbackJob(jobCtx, job, tblInfo, []*model.IndexInfo{indexInfo}, err)
-	// TODO: Support non-strict mode.
-	// warnings = append(warnings, ErrWarnDataTruncated.GenWithStackByArgs(oldCol.Name.L, 0).Error())
-	return nil, err
+	return convertAddIdxJob2RollbackJob(jobCtx, job, tblInfo, []*model.IndexInfo{indexInfo}, err)
 }
 
 // moveAndUpdateHiddenColumnsToPublic updates the hidden columns to public, and
@@ -1498,7 +1495,7 @@ SwitchIndexState:
 		// delete only -> write only
 		for _, indexInfo := range allIndexInfos {
 			indexInfo.State = model.StateWriteOnly
-			_, err = checkPrimaryKeyNotNull(jobCtx, w, job, tblInfo, indexInfo)
+			ver, err = checkPrimaryKeyNotNull(jobCtx, w, job, tblInfo, indexInfo)
 			if err != nil {
 				break SwitchIndexState
 			}
@@ -1513,7 +1510,7 @@ SwitchIndexState:
 		// write only -> reorganization
 		for _, indexInfo := range allIndexInfos {
 			indexInfo.State = model.StateWriteReorganization
-			_, err = checkPrimaryKeyNotNull(jobCtx, w, job, tblInfo, indexInfo)
+			ver, err = checkPrimaryKeyNotNull(jobCtx, w, job, tblInfo, indexInfo)
 			if err != nil {
 				break SwitchIndexState
 			}

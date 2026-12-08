@@ -1325,7 +1325,7 @@ func TestFlashbackSchemaMaterializedViewAtomicity(t *testing.T) {
 			} else {
 				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockRecoverSchemaMaterializedViewInfoError", `1*return("injected recover schema maintenance error")`)
 				observer := testkit.NewTestKit(t, store)
-				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError", func(job *model.Job) {
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", func(job *model.Job) {
 					if job.Type == model.ActionRecoverSchema {
 						injected = true
 						for _, sql := range stateQueries {
