@@ -1050,11 +1050,8 @@ fn run_tracked_auto_analyze(kill: Option<bool>) {
                 untracked_by_callback.store(true, Ordering::SeqCst);
                 unregister(id);
             });
-            analyzed = tidb_stats_handle_autoanalyze_exec::auto_analyze(
+            analyzed = tidb_stats_handle_autoanalyze_exec::new_runner(&generator, track, untrack).auto_analyze(
                 context,
-                &generator,
-                track,
-                untrack,
                 2,
                 false,
                 "analyze table %n.%n",

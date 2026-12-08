@@ -3093,11 +3093,8 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
                     .iter()
                     .map(|argument| tidb_sqlescape::SqlArg::from(argument.as_str()))
                     .collect::<Vec<_>>();
-                analyzed = tidb_stats_handle_autoanalyze_exec::auto_analyze(
+                analyzed = tidb_stats_handle_autoanalyze_exec::new_runner(&generator, track, untrack).auto_analyze(
                     context,
-                    &generator,
-                    track,
-                    untrack,
                     stats_version,
                     need_version_rewrite_warning,
                     sql,
