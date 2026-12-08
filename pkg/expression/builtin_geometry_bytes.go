@@ -31,7 +31,8 @@ const InternalFuncGeometryToBare = "geometry_to_bare"
 var geometryFuncs = map[string]struct{}{}
 
 func isGeometryExpr(ctx BuildContext, e Expression) bool {
-	return e.GetType(ctx.GetEvalCtx()).GetType() == mysql.TypeGeometry
+	tp := e.GetType(ctx.GetEvalCtx())
+	return tp != nil && tp.GetType() == mysql.TypeGeometry
 }
 
 // WrapGeometryArgs wraps each GEOMETRY argument in geometry_to_bare, unless funcName is
