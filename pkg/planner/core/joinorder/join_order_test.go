@@ -15,6 +15,7 @@
 package joinorder
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/domain"
@@ -295,7 +296,19 @@ func TestDPJoinReorderOuterJoinFallback(t *testing.T) {
 	cjAll.SetChildren(cj15, ij34)
 	cjAll.SetSchema(expression.MergeSchema(cj15.Schema(), ij34.Schema()))
 
+	warnCnt := ctx.GetSessionVars().StmtCtx.WarningCount()
 	plan4, err := Optimize(cjAll)
 	require.NoError(t, err)
-	require.NotNil(t, plan4)
+	require.Same(t, cjAll, plan4)
+
+	warnings := ctx.GetSessionVars().StmtCtx.GetWarnings()[warnCnt:]
+	require.NotEmpty(t, warnings)
+	foundFallbackWarning := false
+	for _, w := range warnings {
+		if w.Err != nil && strings.Contains(w.Err.Error(), "no valid join order found, the original join order will be used") {
+			foundFallbackWarning = true
+			break
+		}
+	}
+	require.Truef(t, foundFallbackWarning, "expected DP fallback warning, got: %v", warnings)
 }
