@@ -212,7 +212,7 @@ fn write_quoted_text(out: &mut impl std::fmt::Write, text: &str) -> std::fmt::Re
         return out.write_str(text);
     }
     for character in text.chars() {
-        write_escaped_rune(out, character)?;
+        write_escaped_rune(out, character, '"')?;
     }
     Ok(())
 }
@@ -232,9 +232,24 @@ fn write_hex_escape(
     Ok(())
 }
 
-/// Go `appendEscapedRune(buf, r, '"', false, false)`.
-fn write_escaped_rune(out: &mut impl std::fmt::Write, character: char) -> std::fmt::Result {
-    if character == '"' || character == '\\' {
+/// Go `strconv.QuoteRune` -- what `%q` prints for a rune or an integer:
+/// a single-quoted Go character literal.
+#[must_use]
+pub fn quote_rune(character: char) -> String {
+    let mut out = String::with_capacity(4);
+    out.push('\'');
+    write_escaped_rune(&mut out, character, '\'').expect("writing to a String cannot fail");
+    out.push('\'');
+    out
+}
+
+/// Go `appendEscapedRune(buf, r, quote, false, false)`.
+fn write_escaped_rune(
+    out: &mut impl std::fmt::Write,
+    character: char,
+    quote: char,
+) -> std::fmt::Result {
+    if character == quote || character == '\\' {
         out.write_char('\\')?;
         return out.write_char(character);
     }
@@ -540,7 +555,18 @@ pub fn parse_int(s: &str, base: u32, bit_size: u32) -> Result<i64, (i64, NumErro
 
 #[cfg(test)]
 mod tests {
-    use super::{is_print, quote_bytes};
+    use super::{is_print, quote_bytes, quote_rune};
+
+    #[test]
+    fn quote_rune_matches_go_strconv_quote_rune() {
+        // Go: strconv.QuoteRune escapes the single quote, not the double one.
+        assert_eq!(quote_rune('\''), r"'\''");
+        assert_eq!(quote_rune('"'), "'\"'");
+        assert_eq!(quote_rune('-'), "'-'");
+        assert_eq!(quote_rune('\n'), r"'\n'");
+        assert_eq!(quote_rune('\u{c3}'), "'\u{c3}'");
+        assert_eq!(quote_rune('\u{ad}'), r"'\u00ad'");
+    }
 
     #[test]
     fn quote_matches_go_strconv_quote() {

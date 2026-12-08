@@ -11,29 +11,16 @@ pub struct Database {
     pub info: tidb_model::DBInfo,
     /// Go `Tables`.
     pub tables: Vec<Table>,
-    reused_by_pitr: bool,
 }
 
 impl Database {
-    /// A database with its tables, not reused by PiTR.
+    /// A database with its tables.
     #[must_use]
     pub fn new(info: tidb_model::DBInfo, tables: Vec<Table>) -> Self {
-        Self {
-            info,
-            tables,
-            reused_by_pitr: false,
-        }
+        Self { info, tables }
     }
 }
 impl Database {
-    /// Go `Database.SetReusedByPITR`.
-    pub fn set_reused_by_pitr(&mut self) {
-        self.reused_by_pitr = true;
-    }
-    /// Go `Database.IsReusedByPITR`.
-    pub fn is_reused_by_pitr(&self) -> bool {
-        self.reused_by_pitr
-    }
     /// Go `Database.GetTable`: case-sensitive original name comparison.
     pub fn get_table(&self, name: &str) -> Option<&Table> {
         self.tables.iter().find(|table| {
@@ -63,7 +50,6 @@ pub fn load_backup_tables(
             .or_insert_with(|| Database {
                 info: table.db.clone(),
                 tables: Vec::new(),
-                reused_by_pitr: false,
             });
         db.tables.push(table);
     }
