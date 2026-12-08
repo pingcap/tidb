@@ -382,7 +382,6 @@ func TestCheckFlashbackAffinityGroupsErrorPropagationAndKeyspaceFilter(t *testin
 		&stubFlashbackMetaReader{},
 		100,
 		"2026-12-07 00:00:00",
-		nil,
 	)
 	require.ErrorIs(t, err, sentinel)
 	require.ErrorContains(t, err, "Get history affinity groups failed, can't do flashback")
@@ -397,7 +396,6 @@ func TestCheckFlashbackAffinityGroupsErrorPropagationAndKeyspaceFilter(t *testin
 		&stubFlashbackMetaReader{},
 		100,
 		"2026-12-07 00:00:00",
-		nil,
 	)
 	require.ErrorIs(t, err, context.Canceled)
 
@@ -427,7 +425,6 @@ func TestCheckFlashbackAffinityGroupsErrorPropagationAndKeyspaceFilter(t *testin
 		},
 		100,
 		"2026-12-07 00:00:00",
-		nil,
 	)
 	require.ErrorIs(t, err, historyErr)
 	require.NotContains(t, err.Error(), "still waiting for cleanup")
@@ -450,7 +447,6 @@ func TestCheckFlashbackAffinityGroupsErrorPropagationAndKeyspaceFilter(t *testin
 		&stubFlashbackMetaReader{historyJobs: map[int64]*model.Job{30: dropSchemaNoVer}},
 		100,
 		"2026-12-07 00:00:00",
-		nil,
 	)
 	require.ErrorContains(t, err, "has no final schema version")
 
@@ -479,7 +475,6 @@ func TestCheckFlashbackAffinityGroupsErrorPropagationAndKeyspaceFilter(t *testin
 			},
 			100,
 			"2026-12-07 00:00:00",
-			nil,
 		)
 		require.ErrorContains(t, err, "missing or inconsistent")
 	}

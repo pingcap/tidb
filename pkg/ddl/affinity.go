@@ -707,19 +707,19 @@ func droppedSchemaAffinityGroups(
 	return groups, nil
 }
 
-// dropSchemaJobNeedsAffinityCleanup reports whether delete-range GC can clean
-// up PD affinity groups for a finished DROP DATABASE job. Jobs finalized before
-// #73751 have no HasAffinityTables flag: an absent flag still requires PD
-// verification if any dropped table altered affinity during [flashbackTS, now)
-// (catching PD groups that outlived a failed post-commit AFFINITY = '' delete)
-// or still had affinity in its pre-drop metadata snapshot, while genuinely
-// plain legacy drops skip PD.
-func dropSchemaJobNeedsAffinityCleanup(
+// dropSchemaRequiresStrictPD reports whether PD's affinity endpoint must be
+// supported when verifying a finished DROP DATABASE job. Jobs finalized before
+// #73751 have no HasAffinityTables flag, so they always query PD by prefix to
+// catch groups left behind when TiDB failed to delete the group after clearing
+// affinity (even before flashbackTS). Resolving an absent flag from pre-drop
+// metadata lets a genuinely plain legacy drop treat ErrAPINotSupported as empty
+// on older PD versions while failing closed if pre-drop metadata had affinity
+// tables or cannot be verified.
+func dropSchemaRequiresStrictPD(
 	ctx context.Context,
 	store kv.Storage,
 	currentMeta meta.Reader,
 	job *model.Job,
-	alteredAffinityTableIDs map[int64]struct{},
 ) (bool, error) {
 	args, err := model.GetFinishedDropSchemaArgs(job)
 	if err != nil {
@@ -730,11 +730,6 @@ func dropSchemaJobNeedsAffinityCleanup(
 	}
 	if args.HasAffinityTables != nil {
 		return *args.HasAffinityTables, nil
-	}
-	for _, tid := range args.AllDroppedTableIDs {
-		if _, ok := alteredAffinityTableIDs[tid]; ok {
-			return true, nil
-		}
 	}
 	snapMeta, _, err := droppedSchemaBeforeCommitMeta(store, currentMeta, job)
 	if err != nil {
@@ -815,67 +810,79 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 	flashbackMeta, currentMeta meta.Reader,
 	flashbackTS uint64,
 	before map[string]string,
-	alteredAffinityTableIDs map[int64]struct{},
 ) (
 	extraRetired map[string]string,
 	orphaned []string,
 	pdPrefixGroups map[string]*pdhttp.AffinityGroupState,
 	loadedPDPrefix bool,
+	pdPrefixErr error,
 	err error,
 ) {
 	jobsNow, err := gcDeleteRangeJobIDs(ctx, se, 0)
 	if err != nil {
-		return nil, nil, nil, false, err
+		return nil, nil, nil, false, nil, err
 	}
 	jobsBefore, err := gcDeleteRangeJobIDs(ctx, se, flashbackTS)
 	if err != nil {
-		return nil, nil, nil, false, err
+		return nil, nil, nil, false, nil, err
 	}
 	if len(jobsNow) == 0 && len(jobsBefore) == 0 {
-		return nil, nil, nil, false, nil
+		return nil, nil, nil, false, nil, nil
 	}
 
 	codec := store.GetCodec()
 	lost := make([]string, 0, len(jobsNow))
-	var lostDropSchemaIDs map[int64]struct{}
+	var (
+		lostDropSchemaIDs  map[int64]struct{}
+		strictDropSchemaPD bool
+	)
 	for _, id := range slices.Sorted(maps.Keys(jobsNow)) {
 		if _, ok := jobsBefore[id]; ok {
 			continue
 		}
 		job, err := currentMeta.GetHistoryDDLJob(id)
 		if err != nil {
-			return nil, nil, nil, false, errors.Trace(err)
+			return nil, nil, nil, false, nil, errors.Trace(err)
 		}
 		// GC cannot clean up the groups of a job without history either.
 		ids, droppedSchemaIDs, err := inspectRetiredAffinityTargets(codec, job)
 		if err != nil {
-			return nil, nil, nil, false, errors.Trace(err)
+			return nil, nil, nil, false, nil, errors.Trace(err)
 		}
 		lost = append(lost, ids...)
 		if len(droppedSchemaIDs) > 0 {
-			needsCleanup, err := dropSchemaJobNeedsAffinityCleanup(ctx, store, currentMeta, job, alteredAffinityTableIDs)
+			strictPD, err := dropSchemaRequiresStrictPD(ctx, store, currentMeta, job)
 			if err != nil {
-				return nil, nil, nil, false, err
+				return nil, nil, nil, false, nil, err
 			}
-			if needsCleanup {
-				if lostDropSchemaIDs == nil {
-					lostDropSchemaIDs = make(map[int64]struct{}, len(droppedSchemaIDs))
-				}
-				for _, tid := range droppedSchemaIDs {
-					lostDropSchemaIDs[tid] = struct{}{}
-				}
+			if strictPD {
+				strictDropSchemaPD = true
+			}
+			if lostDropSchemaIDs == nil {
+				lostDropSchemaIDs = make(map[int64]struct{}, len(droppedSchemaIDs))
+			}
+			for _, tid := range droppedSchemaIDs {
+				lostDropSchemaIDs[tid] = struct{}{}
 			}
 		}
 	}
 	if len(lostDropSchemaIDs) > 0 {
 		pdPrefixGroups, err = affinity.GetExistingGroupsByPrefix(ctx, affinityGroupIDPrefix(codec))
 		if err != nil {
-			return nil, nil, nil, false, errors.Annotate(err, "cannot verify affinity groups in PD, can't do flashback")
-		}
-		loadedPDPrefix = true
-		for groupID, state := range pdPrefixGroups {
-			if state != nil && matchDropSchemaAffinityGroupID(codec, groupID, lostDropSchemaIDs, true) {
-				lost = append(lost, groupID)
+			if strictDropSchemaPD || errors.Cause(err) != affinity.ErrAPINotSupported {
+				return nil, nil, nil, false, nil, errors.Annotate(err, "cannot verify affinity groups in PD, can't do flashback")
+			}
+			// Older PD without the affinity endpoint cannot hold leftover groups for
+			// plain legacy DROP DATABASE jobs, but record the error so any remaining
+			// retired or orphan check fails closed without a second PD request.
+			pdPrefixErr = err
+			loadedPDPrefix = true
+		} else {
+			loadedPDPrefix = true
+			for groupID, state := range pdPrefixGroups {
+				if state != nil && matchDropSchemaAffinityGroupID(codec, groupID, lostDropSchemaIDs, true) {
+					lost = append(lost, groupID)
+				}
 			}
 		}
 	}
@@ -900,11 +907,11 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 		}
 		job, err := currentMeta.GetHistoryDDLJob(id)
 		if err != nil {
-			return nil, nil, nil, false, errors.Trace(err)
+			return nil, nil, nil, false, nil, errors.Trace(err)
 		}
 		ids, droppedSchemaIDs, err := inspectRetiredAffinityTargets(codec, job)
 		if err != nil {
-			return nil, nil, nil, false, errors.Trace(err)
+			return nil, nil, nil, false, nil, errors.Trace(err)
 		}
 		if len(ids) == 0 && len(droppedSchemaIDs) == 0 {
 			continue
@@ -913,14 +920,14 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 			if !loadedSafePoint {
 				gcSafePoint, err = gcutil.GetGCSafePoint(se)
 				if err != nil {
-					return nil, nil, nil, false, errors.Trace(err)
+					return nil, nil, nil, false, nil, errors.Trace(err)
 				}
 				loadedSafePoint = true
 			}
 			if gcutil.ValidateSnapshotWithGCSafePoint(GetRecoverSnapshotTS(job), gcSafePoint) == nil {
 				recGroups, err := expectedRecoveredRecycleBinGroups(ctx, store, flashbackMeta, currentMeta, codec, job, ids)
 				if err != nil {
-					return nil, nil, nil, false, err
+					return nil, nil, nil, false, nil, err
 				}
 				for gid, owner := range recGroups {
 					covered[gid] = struct{}{}
@@ -953,7 +960,7 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 	if len(covered) > 0 && len(orphaned) > 0 {
 		orphaned = slices.DeleteFunc(orphaned, func(id string) bool { _, ok := covered[id]; return ok })
 	}
-	return extraRetired, orphaned, pdPrefixGroups, loadedPDPrefix, nil
+	return extraRetired, orphaned, pdPrefixGroups, loadedPDPrefix, pdPrefixErr, nil
 }
 
 // checkFlashbackAffinityGroups rejects FLASHBACK CLUSTER when the affinity
@@ -968,13 +975,14 @@ func reconcileFlashbackDeleteRangeAffinityGroups(
 //	Operations during [flashbackTS, now)                                   | Result  | PD I/O | Why
 //	-----------------------------------------------------------------------+---------+--------+------------------------------------------------------------
 //	DML only (no DDL; schema version unchanged)                            | Allow   | 0      | Fast path in checkAndSetFlashbackClusterInfo skips checks
-//	Non-affinity DDL (incl. legacy DROP DB), ADD COL/IDX, AFFINITY_POLICY  | Allow   | 0      | Expected group IDs unchanged; policy lives in PD
+//	Non-affinity DDL (incl. plain DROP DB), ADD COL/IDX, AFFINITY_POLICY   | Allow   | 0      | Expected group IDs unchanged; policy lives in PD
+//	Legacy plain DROP DB (HasAffinityTables nil, no leftover group / 404)  | Allow   | 1      | Prefix read checks earlier failed-delete leftovers; 404 is empty
 //	Pre-existing affinity table dropped, group still in PD                 | Allow   | 1      | Table restored and gc_delete_range entry rolled back
 //	Pre-existing affinity table ALTER AFFINITY='', or dropped & GC'd in PD | Reject  | 1      | Group expected at flashbackTS is now missing in PD
 //	CREATE/ALTER enabling affinity, TRUNCATE, or RECOVER/FLASHBACK live    | Reject  | 0      | Active group now did not exist at flashbackTS (now \ before)
 //	Affinity table created after flashbackTS and dropped (group in PD)     | Reject  | 1      | Rollback of gc_delete_range would orphan the group in PD
 //	Affinity table created, ALTER AFFINITY='' (deletes PD group), dropped  | Allow   | 1      | Group is already absent from PD; nothing left to orphan
-//	Affinity table created, ALTER AFFINITY='' fails PD delete, DROP DB     | Reject  | 1      | DROP DB (flagged or legacy) would sweep leftover group
+//	Affinity cleared (failed PD delete before/after flashbackTS), DROP DB  | Reject  | 1      | DROP DB (flagged or legacy) would sweep leftover group
 //	Pre-flashbackTS dropped object recovered and re-dropped (group in PD)  | Allow   | 1      | Pre-flashbackTS gc_delete_range entry is restored & covers it
 //	Pre-flashbackTS dropped object recovered and its affinity mutated      | Reject  | 0..1   | Missing group for recycle bin, or new group not covered
 //	PD returns transient 5xx / network blip vs 404/405/501 or timeout      | Retry / | 1..4   | Strict reads retry transient errors and fail closed otherwise
@@ -993,7 +1001,6 @@ func checkFlashbackAffinityGroups(
 	flashbackMeta, currentMeta meta.Reader,
 	flashbackTS uint64,
 	flashbackTSString string,
-	alteredAffinityTableIDs map[int64]struct{},
 ) error {
 	codec := store.GetCodec()
 	before, err := expectedAffinityGroups(ctx, codec, flashbackMeta)
@@ -1019,8 +1026,8 @@ func checkFlashbackAffinityGroups(
 			retiredOwners[id] = tbl
 		}
 	}
-	extraRetired, orphaned, existing, loadedPDPrefix, err := reconcileFlashbackDeleteRangeAffinityGroups(
-		ctx, se, store, flashbackMeta, currentMeta, flashbackTS, before, alteredAffinityTableIDs,
+	extraRetired, orphaned, existing, loadedPDPrefix, pdPrefixErr, err := reconcileFlashbackDeleteRangeAffinityGroups(
+		ctx, se, store, flashbackMeta, currentMeta, flashbackTS, before,
 	)
 	if err != nil {
 		return errors.Trace(err)
@@ -1029,6 +1036,9 @@ func checkFlashbackAffinityGroups(
 	retired := slices.Sorted(maps.Keys(retiredOwners))
 	if len(retired) == 0 && len(orphaned) == 0 {
 		return nil
+	}
+	if pdPrefixErr != nil {
+		return errors.Annotate(pdPrefixErr, "cannot verify affinity groups in PD, can't do flashback")
 	}
 
 	if !loadedPDPrefix {

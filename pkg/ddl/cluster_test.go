@@ -762,83 +762,149 @@ func TestFlashbackClusterWithAffinityChanges(t *testing.T) {
 		require.NoError(t, err)
 	}
 	for i, ver := range []model.JobVersion{model.JobVersion1, model.JobVersion2} {
+		// A genuinely plain legacy DROP DATABASE (HasAffinityTables == nil)
+		// probes PD once by prefix to check for earlier failed-delete leftovers,
+		// treats an older PD's unsupported affinity endpoint (404) as empty, and
+		// still fails closed on transient/timeout PD errors.
 		dbName := fmt.Sprintf("db_legacy_plain_%d", i)
 		tk.MustExec("create database " + dbName)
 		tk.MustExec("create table " + dbName + ".y(a int)")
+		time.Sleep(10 * time.Millisecond)
+		plainTS, err := store.GetOracle().GetTimestamp(context.Background(), &oracle.Option{})
+		require.NoError(t, err)
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/injectSafeTS",
+			fmt.Sprintf("return(%v)", oracle.GoTimeToTS(oracle.GetTimeFromTS(plainTS).Add(10*time.Second))))
+		tk.MustExec("drop database " + dbName)
+		rewriteLatestDropSchemaAsLegacy(ver)
+		plainSQL := fmt.Sprintf("flashback cluster to timestamp '%s'", oracle.GetTimeFromTS(plainTS).Format(types.TimeFSPFormat))
+
 		getBefore := cli.getCalls.Load()
 		prefixBefore := cli.getPrefixCalls.Load()
 		cli.unsupportedAffinityAPI.Store(true)
-		err := flashbackAfterFn(func() {
-			tk.MustExec("drop database " + dbName)
+		require.NoError(t, tk.ExecToErr(plainSQL))
+		cli.unsupportedAffinityAPI.Store(false)
+		require.Equal(t, getBefore, cli.getCalls.Load())
+		require.Equal(t, prefixBefore+1, cli.getPrefixCalls.Load())
+
+		cli.failAffinityAPI.Store(true)
+		require.ErrorContains(t, tk.ExecToErr(plainSQL), "cannot verify affinity groups in PD")
+		cli.failAffinityAPI.Store(false)
+
+		// When a plain legacy DROP DATABASE coexists with a retired affinity
+		// table on an older PD (404), flashback must still fail closed after a
+		// single prefix request without issuing a second ID-based PD call.
+		coexistDB := fmt.Sprintf("db_legacy_plain_coexist_%d", i)
+		coexistTbl := fmt.Sprintf("t_legacy_coexist_%d", i)
+		tk.MustExec("create database " + coexistDB)
+		tk.MustExec("create table " + coexistDB + ".y(a int)")
+		tk.MustExec("create table test." + coexistTbl + "(a int) affinity = 'table'")
+		getBefore = cli.getCalls.Load()
+		prefixBefore = cli.getPrefixCalls.Load()
+		cli.unsupportedAffinityAPI.Store(true)
+		err = flashbackAfterFn(func() {
+			tk.MustExec("drop database " + coexistDB)
 			rewriteLatestDropSchemaAsLegacy(ver)
+			tk.MustExec("drop table test." + coexistTbl)
 		})
 		cli.unsupportedAffinityAPI.Store(false)
-		require.NoError(t, err)
+		require.ErrorContains(t, err, "cannot verify affinity groups in PD")
 		require.Equal(t, getBefore, cli.getCalls.Load())
-		require.Equal(t, prefixBefore, cli.getPrefixCalls.Load())
+		require.Equal(t, prefixBefore+1, cli.getPrefixCalls.Load())
 
+		// A legacy DROP DATABASE whose pre-drop metadata still had an affinity
+		// table rejects both an existing PD group and an unsupported PD (404).
 		affDB := fmt.Sprintf("db_legacy_aff_%d", i)
 		tk.MustExec("create database " + affDB)
-		err = flashbackAfterFn(func() {
-			tk.MustExec("create table " + affDB + ".x(a int) affinity = 'table'")
-			tk.MustExec("drop database " + affDB)
-			rewriteLatestDropSchemaAsLegacy(ver)
-		})
-		require.ErrorContains(t, err, "still waiting for cleanup")
+		time.Sleep(10 * time.Millisecond)
+		affTS, err := store.GetOracle().GetTimestamp(context.Background(), &oracle.Option{})
+		require.NoError(t, err)
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/injectSafeTS",
+			fmt.Sprintf("return(%v)", oracle.GoTimeToTS(oracle.GetTimeFromTS(affTS).Add(10*time.Second))))
+		tk.MustExec("create table " + affDB + ".x(a int) affinity = 'table'")
+		tk.MustExec("drop database " + affDB)
+		rewriteLatestDropSchemaAsLegacy(ver)
+		affSQL := fmt.Sprintf("flashback cluster to timestamp '%s'", oracle.GetTimeFromTS(affTS).Format(types.TimeFSPFormat))
+		require.ErrorContains(t, tk.ExecToErr(affSQL), "still waiting for cleanup")
+		cli.unsupportedAffinityAPI.Store(true)
+		require.ErrorContains(t, tk.ExecToErr(affSQL), "cannot verify affinity groups in PD")
+		cli.unsupportedAffinityAPI.Store(false)
 
 		// A legacy DROP DATABASE (HasAffinityTables == nil) without any remaining
 		// affinity table must still catch a leftover PD group whose post-commit
-		// ALTER TABLE ... AFFINITY = '' deletion failed during [flashbackTS, now).
-		leftoverLegacyDB := fmt.Sprintf("db_legacy_leftover_%d", i)
-		tk.MustExec("create database " + leftoverLegacyDB)
-		time.Sleep(10 * time.Millisecond)
-		legacyLeftoverTS, err := store.GetOracle().GetTimestamp(context.Background(), &oracle.Option{})
-		require.NoError(t, err)
-		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/injectSafeTS",
-			fmt.Sprintf("return(%v)", oracle.GoTimeToTS(oracle.GetTimeFromTS(legacyLeftoverTS).Add(10*time.Second))))
-		tk.MustExec("create table " + leftoverLegacyDB + ".t(a int) affinity = 'table'")
-		ltIDStr := tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema=? and table_name='t'", leftoverLegacyDB).Rows()[0][0].(string)
-		ltID, err := strconv.ParseInt(ltIDStr, 10, 64)
-		require.NoError(t, err)
-		ltGroup := ddl.GetTableAffinityGroupID(store.GetCodec(), ltID)
-		cli.failDelete.Store(true)
-		tk.MustExec("alter table " + leftoverLegacyDB + ".t affinity = ''")
-		cli.failDelete.Store(false)
-		tk.MustExec("drop database " + leftoverLegacyDB)
-		rewriteLatestDropSchemaAsLegacy(ver)
-		legacyLeftoverSQL := fmt.Sprintf("flashback cluster to timestamp '%s'", oracle.GetTimeFromTS(legacyLeftoverTS).Format(types.TimeFSPFormat))
-		legacyLeftoverErr := tk.ExecToErr(legacyLeftoverSQL)
-		require.ErrorContains(t, legacyLeftoverErr, fmt.Sprintf("Detected affinity group %s dropped during", ltGroup))
-		require.ErrorContains(t, legacyLeftoverErr, "still waiting for cleanup")
-		require.NoError(t, affinity.DeleteGroups(context.Background(), []string{ltGroup}))
-		require.NoError(t, tk.ExecToErr(legacyLeftoverSQL))
+		// delete failed after clearing affinity, whether that clear occurred
+		// after or before flashbackTS.
+		for _, preRestore := range []bool{false, true} {
+			suffix := "post"
+			if preRestore {
+				suffix = "pre"
+			}
+			leftoverLegacyDB := fmt.Sprintf("db_legacy_leftover_%s_%d", suffix, i)
+			tk.MustExec("create database " + leftoverLegacyDB)
+			var legacyLeftoverTS uint64
+			if !preRestore {
+				time.Sleep(10 * time.Millisecond)
+				legacyLeftoverTS, err = store.GetOracle().GetTimestamp(context.Background(), &oracle.Option{})
+				require.NoError(t, err)
+			}
+			tk.MustExec("create table " + leftoverLegacyDB + ".t(a int) affinity = 'table'")
+			ltIDStr := tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema=? and table_name='t'", leftoverLegacyDB).Rows()[0][0].(string)
+			ltID, err := strconv.ParseInt(ltIDStr, 10, 64)
+			require.NoError(t, err)
+			ltGroup := ddl.GetTableAffinityGroupID(store.GetCodec(), ltID)
+			cli.failDelete.Store(true)
+			tk.MustExec("alter table " + leftoverLegacyDB + ".t affinity = ''")
+			cli.failDelete.Store(false)
+			if preRestore {
+				time.Sleep(10 * time.Millisecond)
+				legacyLeftoverTS, err = store.GetOracle().GetTimestamp(context.Background(), &oracle.Option{})
+				require.NoError(t, err)
+			}
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/injectSafeTS",
+				fmt.Sprintf("return(%v)", oracle.GoTimeToTS(oracle.GetTimeFromTS(legacyLeftoverTS).Add(10*time.Second))))
+			tk.MustExec("drop database " + leftoverLegacyDB)
+			rewriteLatestDropSchemaAsLegacy(ver)
+			legacyLeftoverSQL := fmt.Sprintf("flashback cluster to timestamp '%s'", oracle.GetTimeFromTS(legacyLeftoverTS).Format(types.TimeFSPFormat))
+			legacyLeftoverErr := tk.ExecToErr(legacyLeftoverSQL)
+			require.ErrorContains(t, legacyLeftoverErr, fmt.Sprintf("Detected affinity group %s dropped during", ltGroup))
+			require.ErrorContains(t, legacyLeftoverErr, "still waiting for cleanup")
+			require.NoError(t, affinity.DeleteGroups(context.Background(), []string{ltGroup}))
+			require.NoError(t, tk.ExecToErr(legacyLeftoverSQL))
 
-		leftoverLegacyPartDB := fmt.Sprintf("db_legacy_leftover_part_%d", i)
-		tk.MustExec("create database " + leftoverLegacyPartDB)
-		time.Sleep(10 * time.Millisecond)
-		legacyPartTS, err := store.GetOracle().GetTimestamp(context.Background(), &oracle.Option{})
-		require.NoError(t, err)
-		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/injectSafeTS",
-			fmt.Sprintf("return(%v)", oracle.GoTimeToTS(oracle.GetTimeFromTS(legacyPartTS).Add(10*time.Second))))
-		tk.MustExec("create table " + leftoverLegacyPartDB + ".tp(a int) affinity = 'partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
-		ltpTbl, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr(leftoverLegacyPartDB), ast.NewCIStr("tp"))
-		require.NoError(t, err)
-		ltpMeta := ltpTbl.Meta()
-		lp0Group := ddl.GetPartitionAffinityGroupID(store.GetCodec(), ltpMeta.ID, ltpMeta.Partition.Definitions[0].ID)
-		lp1Group := ddl.GetPartitionAffinityGroupID(store.GetCodec(), ltpMeta.ID, ltpMeta.Partition.Definitions[1].ID)
-		cli.failDelete.Store(true)
-		tk.MustExec("alter table " + leftoverLegacyPartDB + ".tp affinity = ''")
-		cli.failDelete.Store(false)
-		require.NoError(t, affinity.DeleteGroups(context.Background(), []string{lp1Group}))
-		tk.MustExec("alter table " + leftoverLegacyPartDB + ".tp drop partition p0")
-		tk.MustExec("drop database " + leftoverLegacyPartDB)
-		rewriteLatestDropSchemaAsLegacy(ver)
-		legacyPartSQL := fmt.Sprintf("flashback cluster to timestamp '%s'", oracle.GetTimeFromTS(legacyPartTS).Format(types.TimeFSPFormat))
-		legacyPartErr := tk.ExecToErr(legacyPartSQL)
-		require.ErrorContains(t, legacyPartErr, fmt.Sprintf("Detected affinity group %s dropped during", lp0Group))
-		require.ErrorContains(t, legacyPartErr, "still waiting for cleanup")
-		require.NoError(t, affinity.DeleteGroups(context.Background(), []string{lp0Group}))
-		require.NoError(t, tk.ExecToErr(legacyPartSQL))
+			leftoverLegacyPartDB := fmt.Sprintf("db_legacy_leftover_part_%s_%d", suffix, i)
+			tk.MustExec("create database " + leftoverLegacyPartDB)
+			var legacyPartTS uint64
+			if !preRestore {
+				time.Sleep(10 * time.Millisecond)
+				legacyPartTS, err = store.GetOracle().GetTimestamp(context.Background(), &oracle.Option{})
+				require.NoError(t, err)
+			}
+			tk.MustExec("create table " + leftoverLegacyPartDB + ".tp(a int) affinity = 'partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
+			ltpTbl, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr(leftoverLegacyPartDB), ast.NewCIStr("tp"))
+			require.NoError(t, err)
+			ltpMeta := ltpTbl.Meta()
+			lp0Group := ddl.GetPartitionAffinityGroupID(store.GetCodec(), ltpMeta.ID, ltpMeta.Partition.Definitions[0].ID)
+			lp1Group := ddl.GetPartitionAffinityGroupID(store.GetCodec(), ltpMeta.ID, ltpMeta.Partition.Definitions[1].ID)
+			cli.failDelete.Store(true)
+			tk.MustExec("alter table " + leftoverLegacyPartDB + ".tp affinity = ''")
+			cli.failDelete.Store(false)
+			require.NoError(t, affinity.DeleteGroups(context.Background(), []string{lp1Group}))
+			tk.MustExec("alter table " + leftoverLegacyPartDB + ".tp drop partition p0")
+			if preRestore {
+				time.Sleep(10 * time.Millisecond)
+				legacyPartTS, err = store.GetOracle().GetTimestamp(context.Background(), &oracle.Option{})
+				require.NoError(t, err)
+			}
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/injectSafeTS",
+				fmt.Sprintf("return(%v)", oracle.GoTimeToTS(oracle.GetTimeFromTS(legacyPartTS).Add(10*time.Second))))
+			tk.MustExec("drop database " + leftoverLegacyPartDB)
+			rewriteLatestDropSchemaAsLegacy(ver)
+			legacyPartSQL := fmt.Sprintf("flashback cluster to timestamp '%s'", oracle.GetTimeFromTS(legacyPartTS).Format(types.TimeFSPFormat))
+			legacyPartErr := tk.ExecToErr(legacyPartSQL)
+			require.ErrorContains(t, legacyPartErr, fmt.Sprintf("Detected affinity group %s dropped during", lp0Group))
+			require.ErrorContains(t, legacyPartErr, "still waiting for cleanup")
+			require.NoError(t, affinity.DeleteGroups(context.Background(), []string{lp0Group}))
+			require.NoError(t, tk.ExecToErr(legacyPartSQL))
+		}
 	}
 
 	// An earlier TRUNCATE PARTITION keeps its cleanup entry for the old
