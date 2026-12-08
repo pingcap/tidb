@@ -970,7 +970,7 @@ fn test_lazy_uniqueness_check_with_inconsistent_read_result() {
     tk2.must_exec("insert into t2 values (2, 1)");
     tk.check("select * from t2 use index(primary) for update", &["1 1", "2 1"]);
     let err = tk.exec_to_err("commit");
-    let reason = if cfg!(feature = "nextgen") { "reason=NotLockedKeyConflict" } else { "reason=LazyUniquenessCheck" };
+    let reason = if tidb_config_kerneltype::is_next_gen() { "reason=NotLockedKeyConflict" } else { "reason=LazyUniquenessCheck" };
 assert!(err.contains(reason), "{err}");
 
 }

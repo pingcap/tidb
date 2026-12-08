@@ -217,7 +217,7 @@ fn config_example_matches_global_config_except_auto_tls() {
     conf.security.auto_tls = false;
     let mut expected = new_config();
     expected.security.auto_tls = false;
-    if cfg!(feature = "nextgen") {
+    if tidb_config_kerneltype::is_next_gen() {
         expected.keyspace_name = "SYSTEM".to_owned();
         expected.pessimistic_txn.pessimistic_auto_commit = AtomicBool::new(true);
     }
