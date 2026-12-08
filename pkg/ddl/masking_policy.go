@@ -516,14 +516,37 @@ func validateMaskingPolicyExpression(ctx sessionctx.Context, tblInfo *model.Tabl
 			return err
 		}
 	}
-	expr, err := expression.ParseSimpleExpr(ctx.GetExprCtx(), exprStr, expression.WithTableInfo("", tblInfo), expression.WithDefaultExprValidation())
+	stmt, err := parser.New().ParseOneStmt("SELECT "+exprStr, "", "")
+	if err != nil {
+		return errors.Trace(err)
+	}
+	node := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+	exprCtx := ctx.GetExprCtx()
+	cols, names, err := expression.ColumnInfos2ColumnsAndNames(exprCtx, ast.CIStr{}, tblInfo.Name, tblInfo.Cols(), tblInfo)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	// Function construction can remove column arguments even when constant
+	// folding is disabled, for example in an unsigned NOT NULL column >= 0.
+	// Check the original references before those rewrites can hide a dependency.
+	for _, name := range FindColumnNamesInExpr(node) {
+		idx, err := expression.FindFieldName(names, name)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if idx >= 0 && cols[idx].ID != targetCol.ID {
+			return meta.ErrMaskingPolicyExprInvalidColumn.FastGenByArgs(targetCol.Name.O)
+		}
+	}
+	expr, err := expression.BuildSimpleExpr(exprCtx, node,
+		expression.WithInputSchemaAndNames(expression.NewSchema(cols...), names, tblInfo),
+		expression.WithDefaultExprValidation())
 	if err != nil {
 		return errors.Trace(err)
 	}
 	// Ensure the expression only references the target column.
 	// This prevents policies like ON t(a) AS b which would break if column b is dropped.
-	cols := expression.ExtractColumns(expr)
-	for _, col := range cols {
+	for _, col := range expression.ExtractColumns(expr) {
 		if col.ID != targetCol.ID {
 			return meta.ErrMaskingPolicyExprInvalidColumn.FastGenByArgs(targetCol.Name.O)
 		}

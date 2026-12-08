@@ -3718,14 +3718,16 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 		return
 	}
 	isCurrentTimestamp := hasCurrentDatetimeDefault(col)
-	var val *expression.Constant
+	var val expression.Expression
 	switch {
 	case er.validateDefaultExpr && col.DefaultIsExpr:
-		// Only the type is needed for validation; executing NEXTVAL here
-		// would change sequence state even if the enclosing DDL rolls back.
-		val = &expression.Constant{
-			Value:   table.GetZeroValue(col),
-			RetType: col.FieldType.Clone(),
+		// Treat the default as an unknown typed input. Even without constant
+		// folding, function construction can inspect or simplify constants.
+		// Evaluating the real default could consume a sequence value.
+		val = &expression.Column{
+			ID:       col.ID,
+			UniqueID: er.sctx.AllocPlanColumnID(),
+			RetType:  col.FieldType.Clone(),
 		}
 	case isCurrentTimestamp && (col.GetType() == mysql.TypeDatetime || col.GetType() == mysql.TypeTimestamp):
 		t, err := expression.GetTimeValue(er.sctx, ast.CurrentTimestamp, col.GetType(), col.GetDecimal(), nil)

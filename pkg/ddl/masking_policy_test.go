@@ -371,6 +371,32 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 			}
 		})
 	}
+
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("json_schema_expression_default/existing=%t", existing), func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t(c varchar(64) default (rand(1)))")
+			tk.MustExec("insert into t values ('secret')")
+			if existing {
+				// Simulate a valid policy persisted before expression defaults
+				// were replaced with zero-valued constants during validation.
+				tk.MustExec("create masking policy p on t(c) as c")
+				tk.MustExec("update mysql.tidb_masking_policy set expression = 'JSON_SCHEMA_VALID(''{}'', DEFAULT(`c`))' where policy_name = 'p'")
+			} else {
+				tk.MustExec("create masking policy p on t(c) as json_schema_valid('{}', default(c))")
+				tk.MustExec("create or replace masking policy p on t(c) as json_schema_valid('{}', default(c))")
+				tk.MustExec("alter table t modify masking policy p set expression = json_schema_valid('{}', default(c))")
+				tk.MustQuery("select c from t").Check(testkit.Rows("1"))
+			}
+			tk.MustExec("alter table t modify column c varchar(64) default (rand(1)) comment 'changed'")
+			tk.MustExec("alter table t rename column c to c_new")
+			tk.MustQuery("select c_new from t").Check(testkit.Rows("1"))
+			tk.MustExec("alter table t change column c_new c varchar(64) default (rand(1))")
+			tk.MustQuery("select c from t").Check(testkit.Rows("1"))
+		})
+	}
 }
 
 func TestMaskingPolicyDatabaseScopedUniqueness(t *testing.T) {
@@ -1060,6 +1086,29 @@ func TestMaskingPolicyRejectFoldedDependencies(t *testing.T) {
 	}
 	tk.MustExec("create masking policy p on t_dependencies(a) as mask_full(a)")
 	tk.MustGetErrCode("alter table t_dependencies modify masking policy p set expression=if(1,a,b)", errno.ErrMaskingPolicyExprInvalidColumn)
+
+	for _, expr := range []string{"b >= default(c)", "b >= 0"} {
+		for _, operation := range []string{"create", "replace", "modify"} {
+			t.Run(expr+"/"+operation, func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("create sequence s start with 11 nocache")
+				tk.MustExec("create table t(c int default next value for test.s, b int unsigned not null)")
+				stmt := "create masking policy p on t(c) as " + expr
+				if operation != "create" {
+					tk.MustExec("create masking policy p on t(c) as default(c)")
+					if operation == "replace" {
+						stmt = "create or replace masking policy p on t(c) as " + expr
+					} else {
+						stmt = "alter table t modify masking policy p set expression = " + expr
+					}
+				}
+				tk.MustGetErrCode(stmt, errno.ErrMaskingPolicyExprInvalidColumn)
+				tk.MustQuery("select nextval(test.s)").Check(testkit.Rows("11"))
+			})
+		}
+	}
 }
 
 func TestMaskingPolicyMultiRenameRollbackIsAtomic(t *testing.T) {
