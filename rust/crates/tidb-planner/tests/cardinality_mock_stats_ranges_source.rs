@@ -1015,3 +1015,36 @@ fn index_equal_estimate_on_zero_repeat_bucket_upper_falls_back_to_uniform() {
     assert_eq!(estimate_index(50), 2.0, "a zero Repeat must fall back to the uniform average");
     assert_eq!(estimate_index(100), 5.0, "an observed Repeat must still be used as is");
 }
+
+/// Go master `TestMissingStatsIndexRangeMaxIncludesTopN`'s column estimate
+/// (2698c93765f): `10 <= b < 20` over a histogram that excludes the TopN
+/// value 15 still counts its 300 rows in the upper bound.
+#[test]
+fn column_range_max_estimate_includes_topn() {
+    let mut histogram = Histogram::new(2, 101, 0, 0, &longlong(), 1, 0);
+    histogram.append_bucket(Datum::Int(0), Datum::Int(100), 700, 10);
+    let mut topn = tidb_stats::TopN::new(1);
+    topn.append(&tidb_codec::encode_key(&[Datum::Int(15)]).unwrap(), 300);
+    topn.sort();
+    let column = tidb_stats::column::Column {
+        histogram,
+        top_n: Some(topn),
+        cmsketch: None,
+        stats_version: 2,
+        ..Default::default()
+    };
+    let estimate = get_column_row_count(
+        &column,
+        &[ColumnRange::new(Datum::Int(10), Datum::Int(20), false, true)],
+        Collation::Binary,
+        1000,
+        0,
+        false,
+        &EstimatorOptions { risk_range_skew_ratio: 0.0, ..EstimatorOptions::default() },
+    )
+    .unwrap();
+    assert!((estimate.est - 369.0).abs() < 1e-9, "{estimate:?}");
+    assert!((estimate.min_est - 69.0).abs() < 1e-9, "{estimate:?}");
+    // b's worst case is 690 histogram rows plus 300 TopN rows.
+    assert_eq!(estimate.max_est, 990.0);
+}

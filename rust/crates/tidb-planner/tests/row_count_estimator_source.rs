@@ -394,6 +394,8 @@ fn source_closed_point_ranges_accumulate_go_point_estimates() {
 
 #[test]
 fn source_column_null_and_range_estimates() {
+    // The upper bounds are Go master's (2698c93765f adds a range's TopN rows
+    // to it), recaptured with a Go master probe over these same statistics.
     let a = column_a();
     let b = column_b();
     let cases: &[(
@@ -412,31 +414,33 @@ fn source_column_null_and_range_estimates() {
             "a_null_to_10",
             &a,
             range_of(Datum::Null, Datum::Int(10), false, false),
-            (66.782254782254768, 16.85063085063085, 66.782254782254768),
+            // Go master 2698c93765f adds the range's TopN rows to the upper
+            // bound (a Go master probe over these same statistics).
+            (66.782254782254768, 16.85063085063085, 72.571428571428569),
         ),
         (
             "a_closed_5_15",
             &a,
             range_of(Datum::Int(5), Datum::Int(15), false, false),
-            (22.433048433048434, 12.663817663817664, 22.433048433048434),
+            (22.433048433048434, 12.663817663817664, 28.222222222222221),
         ),
         (
             "a_open_5_15",
             &a,
             range_of(Datum::Int(5), Datum::Int(15), true, true),
-            (18.09116809116809, 8.3219373219373232, 18.09116809116809),
+            (18.09116809116809, 8.3219373219373232, 23.880341880341877),
         ),
         (
             "a_lowex_5_15",
             &a,
             range_of(Datum::Int(5), Datum::Int(15), true, false),
-            (19.176638176638175, 9.4074074074074083, 19.176638176638175),
+            (19.176638176638175, 9.4074074074074083, 24.965811965811962),
         ),
         (
             "a_highex_5_15",
             &a,
             range_of(Datum::Int(5), Datum::Int(15), false, true),
-            (21.347578347578349, 11.578347578347579, 21.347578347578349),
+            (21.347578347578349, 11.578347578347579, 27.136752136752136),
         ),
         (
             "a_ge_30",
@@ -454,13 +458,13 @@ fn source_column_null_and_range_estimates() {
             "a_lt_10",
             &a,
             range_of(Datum::MinNotNull, Datum::Int(10), false, true),
-            (76.259971509971507, 12.848347578347576, 120.50997150997151),
+            (76.259971509971507, 12.848347578347576, 126.29914529914529),
         ),
         (
             "a_le_10",
             &a,
             range_of(Datum::MinNotNull, Datum::Int(10), false, false),
-            (78.275844525844519, 14.864220594220592, 122.52584452584452),
+            (78.275844525844519, 14.864220594220592, 127.0),
         ),
         (
             "a_full",
@@ -490,7 +494,7 @@ fn source_column_null_and_range_estimates() {
             "a_narrow_2_3",
             &a,
             range_of(Datum::Int(2), Datum::Int(3), false, false),
-            (25.027838827838824, 5.4893772893772885, 25.027838827838824),
+            (25.027838827838824, 5.4893772893772885, 38.921855921855915),
         ),
         (
             "b_range_10_50",
@@ -531,7 +535,8 @@ fn source_column_multi_range_estimates() {
             ],
             false,
         ),
-        (72.744586894586888, 29.325783475783474, 72.744586894586888),
+        // Go master 2698c93765f: the TopN rows count toward the upper bound.
+        (72.744586894586888, 29.325783475783474, 85.480769230769226),
     );
 }
 

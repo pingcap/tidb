@@ -450,9 +450,10 @@ pub fn between_row_count_on_column(
         .top_n
         .as_ref()
         .map_or(0, |topn| topn.between_count(low_encoded, high_encoded));
-    // Only the default estimate takes the TopN rows; the min/max stay the
-    // histogram's, matching the source.
+    // Go master 2698c93765f: the histogram excludes TopN values, which also
+    // contribute to the upper bound.
     result.est += topn_count as f64;
+    result.max_est += topn_count as f64;
     result
 }
 
