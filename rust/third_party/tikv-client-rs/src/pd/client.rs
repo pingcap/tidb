@@ -258,6 +258,12 @@ pub trait PdClient: Send + Sync + 'static {
         Err(crate::Error::Unimplemented)
     }
 
+    /// pd-client `GetGCStatesClient(keyspaceID).DeleteGCBarrier` for the
+    /// keyspace `keyspace_id`, which need not be the client's.
+    async fn delete_keyspace_gc_barrier(self: Arc<Self>, _keyspace_id: u32, _barrier_id: &str) -> Result<()> {
+        Err(crate::Error::Unimplemented)
+    }
+
     async fn scatter_regions(
         self: Arc<Self>,
         _region_ids: Vec<u64>,
@@ -1911,9 +1917,14 @@ where
     }
 
     async fn delete_gc_barrier(self: Arc<Self>, barrier_id: &str) -> Result<()> {
+        let keyspace_id = self.gc_keyspace_id()?;
+        self.delete_keyspace_gc_barrier(keyspace_id, barrier_id).await
+    }
+
+    async fn delete_keyspace_gc_barrier(self: Arc<Self>, keyspace_id: u32, barrier_id: &str) -> Result<()> {
         self.pd
             .clone()
-            .delete_gc_barrier(self.gc_keyspace_id()?, barrier_id.to_owned())
+            .delete_gc_barrier(keyspace_id, barrier_id.to_owned())
             .await
             .map(|_| ())
     }

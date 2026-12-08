@@ -150,6 +150,29 @@ pub trait RegionStore: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// Go `w.store.(kv.StorageWithPD)` with a PD client: the keyspace its
+    /// GC states client is scoped to (`GetCodec().GetKeyspaceID()`), `None`
+    /// for a store without PD, which sets no GC barrier.
+    fn gc_states_keyspace_id(&self) -> Option<u32> {
+        None
+    }
+
+    /// Go `GetPDClient().GetGCStatesClient(keyspaceID).SetGCBarrier`.
+    fn set_gc_barrier(
+        &self,
+        _keyspace_id: u32,
+        _barrier_id: &str,
+        _barrier_ts: u64,
+        _ttl: std::time::Duration,
+    ) -> Result<(), String> {
+        Err("pd client unavailable".to_owned())
+    }
+
+    /// Go `GetPDClient().GetGCStatesClient(keyspaceID).DeleteGCBarrier`.
+    fn delete_gc_barrier(&self, _keyspace_id: u32, _barrier_id: &str) -> Result<(), String> {
+        Err("pd client unavailable".to_owned())
+    }
+
     /// client-go `RegionCache.LocateRegionByID`: the region's decoded
     /// `[start, end)` key bounds. Only Go's PD-backed retrievers ask, after
     /// [`Self::pd_http_client`] answered a client, so a store without PD has

@@ -66,7 +66,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 ## Candidates (unverified)
 
 - 523e0f0d2eb 2026-10-19 5/5 BR&PiTR: support restore to a different schema or table. (#70590)
-- d2d8d42b916 2026-11-23 11/12 ddl: set PD GC barrier and delete gc_delete_range inside txn during RECOVER (#73526)
 - bd9159edd1e 2026-08-07 30/34 executor: support auto-embedding generated columns (#70344)
 - ea373a0d839 2026-08-05 48/55 executor: Support disk spilling for parallel Distinct Aggregate (#69591)
 - c11efc57f0e 2026-07-27 121/143 inference: add embedding provider adapters (#69981)

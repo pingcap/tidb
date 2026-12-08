@@ -405,6 +405,36 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         (region_ids, result.err().map(|error| error.to_string()))
     }
 
+    fn gc_states_keyspace_id(&self) -> Option<u32> {
+        Some(tidb_keyspace::KeyspaceCodec::keyspace_id(&self.store))
+    }
+
+    fn set_gc_barrier(
+        &self,
+        keyspace_id: u32,
+        barrier_id: &str,
+        barrier_ts: u64,
+        ttl: std::time::Duration,
+    ) -> Result<(), String> {
+        let pd = self.store.store().pd_client();
+        let ttl_seconds = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
+        self.block_on(tikv_client::PdClient::set_keyspace_gc_barrier(
+            pd,
+            keyspace_id,
+            barrier_id,
+            barrier_ts,
+            ttl_seconds,
+        ))
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    }
+
+    fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> Result<(), String> {
+        let pd = self.store.store().pd_client();
+        self.block_on(tikv_client::PdClient::delete_keyspace_gc_barrier(pd, keyspace_id, barrier_id))
+            .map_err(|error| error.to_string())
+    }
+
     fn wait_scatter_region_finish(&self, region_id: u64, backoff_ms: i64) -> Result<(), String> {
         self.block_on(
             self.store

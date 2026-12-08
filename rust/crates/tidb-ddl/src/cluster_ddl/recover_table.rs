@@ -168,6 +168,141 @@ pub(super) fn gc_error(error: tidb_gcutil::Error<tidb_terror::MysqlError>) -> Dd
 }
 
 /// Go `onRecoverTable`.
+/// Go `recoverGCBarrierTTL` (d2d8d42b916).
+const RECOVER_GC_BARRIER_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Go `recoverGCBarrierRenewInterval`, in milliseconds (a test shortens it).
+static RECOVER_GC_BARRIER_RENEW_INTERVAL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(RECOVER_GC_BARRIER_TTL.as_millis() as u64 / 2);
+
+/// Go `recoverGCBarrierID`.
+fn recover_gc_barrier_id(keyspace_id: u32, job_id: i64) -> String {
+    format!("ddl-recover-{keyspace_id}-{job_id}")
+}
+
+/// Go `isGCBarrierUnimplementedErr`.
+fn is_gc_barrier_unimplemented_err(error: &str) -> bool {
+    error.contains("Unimplemented")
+}
+
+/// Go `setRecoverGCBarrier`: pins PD's GC safe point at `snapshot_ts` for the
+/// store's keyspace, so Unified GC (which ignores `tikv_gc_enable`) cannot
+/// collect the ranges being recovered. A store without PD sets none.
+fn set_recover_gc_barrier(
+    store: Option<&dyn tidb_kv::region_map::RegionStore>,
+    job_id: i64,
+    snapshot_ts: u64,
+) -> Result<(), String> {
+    let Some((store, keyspace_id)) = store.and_then(|store| Some((store, store.gc_states_keyspace_id()?))) else {
+        return Ok(());
+    };
+    let barrier_id = recover_gc_barrier_id(keyspace_id, job_id);
+    match store.set_gc_barrier(keyspace_id, &barrier_id, snapshot_ts, RECOVER_GC_BARRIER_TTL) {
+        Err(error) if !tidb_config_kerneltype::is_next_gen() && is_gc_barrier_unimplemented_err(&error) => {
+            tidb_ddl_logutil::ddl_logger().warn(
+                "PD does not support SetGCBarrier, skip setting recover GC barrier",
+                &[
+                    tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id)),
+                    tidb_logutil::zap_error(&error),
+                ],
+            );
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// Go `deleteRecoverGCBarrier`.
+fn delete_recover_gc_barrier(store: Option<&dyn tidb_kv::region_map::RegionStore>, job_id: i64) -> Result<(), String> {
+    let Some((store, keyspace_id)) = store.and_then(|store| Some((store, store.gc_states_keyspace_id()?))) else {
+        return Ok(());
+    };
+    match store.delete_gc_barrier(keyspace_id, &recover_gc_barrier_id(keyspace_id, job_id)) {
+        Err(error) if !tidb_config_kerneltype::is_next_gen() && is_gc_barrier_unimplemented_err(&error) => Ok(()),
+        result => result,
+    }
+}
+
+/// Go `startRecoverGCBarrierRenewer`: renews the recovery GC barrier in the
+/// background, so long preparation or metadata scans cannot outlive
+/// [`RECOVER_GC_BARRIER_TTL`]. Dropping it stops the renewal before the
+/// barrier can be deleted.
+struct RecoverGcBarrierRenewer {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    renew_err: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl RecoverGcBarrierRenewer {
+    fn start(store: Option<Arc<dyn tidb_kv::region_map::RegionStore>>, job_id: i64, snapshot_ts: u64) -> Self {
+        let renew_err = Arc::new(std::sync::Mutex::new(None));
+        let Some(store) = store.filter(|store| store.gc_states_keyspace_id().is_some()) else {
+            return Self { stop: None, worker: None, renew_err };
+        };
+        let interval = std::time::Duration::from_millis(
+            RECOVER_GC_BARRIER_RENEW_INTERVAL_MS.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let slot = Arc::clone(&renew_err);
+        let worker = std::thread::spawn(move || loop {
+            match stopped.recv_timeout(interval) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                _ => return,
+            }
+            if let Err(error) = set_recover_gc_barrier(Some(store.as_ref()), job_id, snapshot_ts) {
+                if stopped.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty) {
+                    return;
+                }
+                let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                slot.get_or_insert(error);
+                return;
+            }
+        });
+        Self { stop: Some(stop), worker: Some(worker), renew_err }
+    }
+
+    /// Go `barrierRenewErr`.
+    fn renew_err(&self) -> Option<String> {
+        self.renew_err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+}
+
+impl Drop for RecoverGcBarrierRenewer {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Go `cancelOnRecoverBarrierRenewErr`: a failed renewal cancels the job
+/// with its own error, else `result` stands.
+fn cancel_on_recover_barrier_renew_err<T>(
+    result: Result<T, DdlPlanError>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    renewer: &RecoverGcBarrierRenewer,
+) -> Result<T, DdlPlanError> {
+    match renewer.renew_err() {
+        Some(error) => Err(cancel_ddl_job(active, DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)))),
+        None => result,
+    }
+}
+
+/// Go `setRecoverGCBarrier` then `startRecoverGCBarrierRenewer` for a
+/// recover job's step; a barrier that cannot be set cancels the job.
+fn start_recover_gc_barrier(
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    sessions: &DdlStepWorker,
+    snapshot_ts: u64,
+) -> Result<RecoverGcBarrierRenewer, DdlPlanError> {
+    let job_id = active.job.id;
+    set_recover_gc_barrier(sessions.region_store.as_deref(), job_id, snapshot_ts).map_err(|error| {
+        cancel_ddl_job(active, DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)))
+    })?;
+    Ok(RecoverGcBarrierRenewer::start(sessions.region_store.clone(), job_id, snapshot_ts))
+}
+
 pub(super) fn on_recover_table(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
@@ -299,12 +434,16 @@ pub(super) fn on_recover_table(
                     )
                 })?;
             }
-            tidb_gcutil::validate_snapshot(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()), snapshot_ts)
-                .map_err(|error| cancel_ddl_job(active, gc_error(error)))?;
-            remove_recover_gc_delete_range(txn, recover_info.read().drop_job_id)?;
+            let renewer = start_recover_gc_barrier(active, sessions, snapshot_ts)?;
+            // check GC safe point
+            let checked = tidb_gcutil::validate_snapshot(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()), snapshot_ts)
+                .map_err(|error| cancel_ddl_job(active, gc_error(error)));
+            cancel_on_recover_barrier_renew_err(checked, active, &renewer)?;
+            let removed = remove_recover_gc_delete_range(txn, recover_info.read().drop_job_id);
+            cancel_on_recover_barrier_renew_err(removed, active, &renewer)?;
             let mut placement_bundles = Vec::new();
             let mut label_rules = LabelRuleSteps::new();
-            recover_table(
+            let recovered = recover_table(
                 txn,
                 active,
                 &recover_info,
@@ -312,7 +451,9 @@ pub(super) fn on_recover_table(
                 &mut placement_bundles,
                 &mut label_rules,
                 start_ts,
-            )?;
+            );
+            cancel_on_recover_barrier_renew_err(recovered, active, &renewer)?;
+            drop(renewer);
             let mut table_info = table.read().clone_like_go();
             table_info.state = SchemaState::PUBLIC;
             table_info.update_ts = start_ts;
@@ -426,6 +567,7 @@ pub(super) fn on_recover_schema(
                     )
                 })?;
             }
+            let renewer = start_recover_gc_barrier(active, sessions, recover_schema_info.read().snapshot_ts)?;
             let (snapshot_ts, load_tables_on_execute, drop_job_id, old_schema_name) = {
                 let info = recover_schema_info.read();
                 (
@@ -445,12 +587,15 @@ pub(super) fn on_recover_schema(
                 })?;
                 let tables = store
                     .tables_at(snapshot_ts, schema_id)
-                    .map_err(|error| cancel_ddl_job(active, error))?;
+                    .map_err(|error| cancel_ddl_job(active, error));
+                let tables = cancel_on_recover_barrier_renew_err(tables, active, &renewer)?;
                 recover_tables = Vec::with_capacity(tables.len());
                 for table_info in tables {
+                    cancel_on_recover_barrier_renew_err(Ok(()), active, &renewer)?;
                     let auto_ids = store
                         .auto_ids_at(snapshot_ts, schema_id, table_info.id)
-                        .map_err(|error| cancel_ddl_job(active, error))?;
+                        .map_err(|error| cancel_ddl_job(active, error));
+                    let auto_ids = cancel_on_recover_barrier_renew_err(auto_ids, active, &renewer)?;
                     let old_table_name = table_info.name.lowercase().to_owned();
                     recover_tables.push(GoShared::new(tidb_model::RecoverTableInfo {
                         schema_id,
@@ -471,31 +616,38 @@ pub(super) fn on_recover_schema(
                     let Some(table) = recover_info.read().table_info.clone() else {
                         continue;
                     };
-                    rewrite_recovered_view_schema(&mut *table.write(), &old_name, &new_schema_name)
-                        .map_err(|error| cancel_ddl_job(active, error))?;
+                    cancel_on_recover_barrier_renew_err(Ok(()), active, &renewer)?;
+                    let rewritten = rewrite_recovered_view_schema(&mut *table.write(), &old_name, &new_schema_name)
+                        .map_err(|error| cancel_ddl_job(active, error));
+                    cancel_on_recover_barrier_renew_err(rewritten, active, &renewer)?;
                 }
             }
 
+            cancel_on_recover_barrier_renew_err(Ok(()), active, &renewer)?;
             let mut db_info = schema_info.read().clone();
             db_info.state = SchemaState::PUBLIC;
             let meta = txn.meta();
-            meta.create_database(&db_info)
-                .map_err(|error| job_meta_error(&meta, error))?;
+            let created = meta.create_database(&db_info).map_err(|error| job_meta_error(&meta, error));
+            drop(meta);
+            cancel_on_recover_barrier_renew_err(created, active, &renewer)?;
             // Check the GC safe point.
-            tidb_gcutil::validate_snapshot(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()), snapshot_ts)
-                .map_err(|error| cancel_ddl_job(active, gc_error(error)))?;
-            remove_recover_schema_gc_delete_range(txn, drop_job_id, &recover_tables)?;
+            let checked = tidb_gcutil::validate_snapshot(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()), snapshot_ts)
+                .map_err(|error| cancel_ddl_job(active, gc_error(error)));
+            cancel_on_recover_barrier_renew_err(checked, active, &renewer)?;
+            let removed = remove_recover_schema_gc_delete_range(txn, drop_job_id, &recover_tables);
+            cancel_on_recover_barrier_renew_err(removed, active, &renewer)?;
 
             let mut placement_bundles = Vec::new();
             let mut label_rules = LabelRuleSteps::new();
             for recover_info in &recover_tables {
+                cancel_on_recover_barrier_renew_err(Ok(()), active, &renewer)?;
                 // Force-disable the TTL job schedule of each recovered table.
                 if let Some(table) = recover_info.read().table_info.as_ref() {
                     if let Some(ttl) = table.read().ttl_info.as_ref() {
                         ttl.write().enable = false;
                     }
                 }
-                recover_table(
+                let recovered = recover_table(
                     txn,
                     active,
                     recover_info,
@@ -503,7 +655,8 @@ pub(super) fn on_recover_schema(
                     &mut placement_bundles,
                     &mut label_rules,
                     start_ts,
-                )?;
+                );
+                cancel_on_recover_barrier_renew_err(recovered, active, &renewer)?;
             }
             if let Err(error) = recover_schema_materialized_view_infos(txn, sessions, &recover_tables, snapshot_ts) {
                 if error.equal(&tidb_dbterror::ERR_INVALID_DDL_JOB) {
@@ -943,13 +1096,19 @@ pub(super) fn finish_recover(
     ) {
         return Ok(());
     }
-    let check_flag = tidb_model::get_recover_args(job)
-        .map_err(|error| DdlPlanError::Encode(error.to_string()))?
-        .map_or(0, |args| args.read().check_flag);
+    // Go `finishRecoverTable` (d2d8d42b916): the barrier goes first, and its
+    // error is reported after GC is re-enabled.
+    let first_err = delete_recover_gc_barrier(sessions.region_store.as_deref(), job.id)
+        .err()
+        .map(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)));
+    let check_flag = match tidb_model::get_recover_args(job) {
+        Ok(args) => args.map_or(0, |args| args.read().check_flag),
+        Err(error) => return Err(first_err.unwrap_or_else(|| DdlPlanError::Encode(error.to_string()))),
+    };
     if check_flag == RECOVER_CHECK_FLAG_ENABLE_GC {
         tidb_gcutil::enable_gc(&mut WorkerGcContext::new(sessions.sess_pool.as_ref())).map_err(gc_error)?;
     }
-    Ok(())
+    first_err.map_or(Ok(()), Err)
 }
 
 /// Go `gcutil.GetGCSafePoint(sctx)` over one of the pool's sessions.
@@ -1493,4 +1652,134 @@ fn history_ddl_jobs<S: MetaSnapshot>(snapshot: &mut S) -> Result<Vec<Job>, DdlPl
         }
     })
     .map_err(DdlPlanError::Meta)
+}
+
+#[cfg(test)]
+mod recover_gc_barrier_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tidb_kv::region_map::RegionStore;
+
+    use super::*;
+
+    /// A PD-backed store whose codec names keyspace 42, recording barriers;
+    /// `fail_set_after` fails every `SetGCBarrier` after that many calls.
+    #[derive(Debug, Default)]
+    struct BarrierStore {
+        barriers: Mutex<Vec<(u32, String, u64)>>,
+        sets: Mutex<usize>,
+        fail_set_after: Option<usize>,
+        unimplemented: bool,
+    }
+
+    impl RegionStore for BarrierStore {
+        fn split_regions(&self, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
+            (Vec::new(), None)
+        }
+        fn wait_scatter_region_finish(&self, _: u64, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        fn check_region_in_scattering(&self, _: u64) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn load_regions_in_key_range(&self, _: &[u8], _: &[u8]) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
+            Ok(Vec::new())
+        }
+        fn gc_states_keyspace_id(&self) -> Option<u32> {
+            Some(42)
+        }
+        fn set_gc_barrier(&self, keyspace_id: u32, barrier_id: &str, barrier_ts: u64, ttl: Duration) -> Result<(), String> {
+            assert_eq!(ttl, RECOVER_GC_BARRIER_TTL);
+            if self.unimplemented {
+                return Err("Unimplemented feature".to_owned());
+            }
+            let mut sets = self.sets.lock().unwrap();
+            *sets += 1;
+            if self.fail_set_after.is_some_and(|after| *sets > after) {
+                return Err("injected renew failure".to_owned());
+            }
+            let mut barriers = self.barriers.lock().unwrap();
+            barriers.retain(|(_, id, _)| id != barrier_id);
+            barriers.push((keyspace_id, barrier_id.to_owned(), barrier_ts));
+            Ok(())
+        }
+        fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> Result<(), String> {
+            if self.unimplemented {
+                return Err("Unimplemented feature".to_owned());
+            }
+            self.barriers.lock().unwrap().retain(|(ks, id, _)| !(*ks == keyspace_id && id == barrier_id));
+            Ok(())
+        }
+    }
+
+    fn with_renew_interval<T>(interval: Duration, body: impl FnOnce() -> T) -> T {
+        let previous = RECOVER_GC_BARRIER_RENEW_INTERVAL_MS
+            .swap(interval.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+        let result = body();
+        RECOVER_GC_BARRIER_RENEW_INTERVAL_MS.store(previous, std::sync::atomic::Ordering::Relaxed);
+        result
+    }
+
+    fn eventually(mut condition: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "condition never held");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Go `TestRecoverGCBarrierUsesActualKeyspaceAndRenews` (d2d8d42b916):
+    /// the barrier is set in the store's keyspace, renewed in the
+    /// background, and deleted.
+    #[test]
+    fn recover_gc_barrier_uses_actual_keyspace_and_renews() {
+        let store = Arc::new(BarrierStore::default());
+        let job_id = 1001;
+        set_recover_gc_barrier(Some(store.as_ref()), job_id, 100).unwrap();
+        assert_eq!(*store.barriers.lock().unwrap(), [(42, recover_gc_barrier_id(42, job_id), 100)]);
+        assert_eq!(recover_gc_barrier_id(42, job_id), "ddl-recover-42-1001");
+
+        // Background renewer updates the barrier independently while work runs.
+        with_renew_interval(Duration::from_millis(15), || {
+            let renewer = RecoverGcBarrierRenewer::start(Some(store.clone() as Arc<dyn RegionStore>), job_id, 150);
+            eventually(|| store.barriers.lock().unwrap().first().is_some_and(|barrier| barrier.2 == 150));
+            assert_eq!(renewer.renew_err(), None);
+        });
+        assert_eq!(store.barriers.lock().unwrap().len(), 1);
+
+        delete_recover_gc_barrier(Some(store.as_ref()), job_id).unwrap();
+        assert!(store.barriers.lock().unwrap().is_empty());
+        // A store without PD sets and deletes nothing.
+        set_recover_gc_barrier(None, job_id, 100).unwrap();
+        delete_recover_gc_barrier(None, job_id).unwrap();
+    }
+
+    /// Go `TestRecoverSchemaRenewsGCBarrierWhilePreparationBlocked`'s
+    /// "cancels preparation and job when renewal fails": the renewal error is
+    /// kept, and the renewer stops on drop.
+    #[test]
+    fn recover_gc_barrier_renewal_failure_is_reported() {
+        let store = Arc::new(BarrierStore { fail_set_after: Some(1), ..BarrierStore::default() });
+        set_recover_gc_barrier(Some(store.as_ref()), 7, 100).unwrap();
+        with_renew_interval(Duration::from_millis(15), || {
+            let renewer = RecoverGcBarrierRenewer::start(Some(store.clone() as Arc<dyn RegionStore>), 7, 100);
+            eventually(|| renewer.renew_err().is_some());
+            assert_eq!(renewer.renew_err().as_deref(), Some("injected renew failure"));
+        });
+    }
+
+    /// Go `setRecoverGCBarrier` / `deleteRecoverGCBarrier`: a classic PD
+    /// without GC barriers is skipped, NextGen fails.
+    #[test]
+    fn recover_gc_barrier_unimplemented_pd() {
+        let store = BarrierStore { unimplemented: true, ..BarrierStore::default() };
+        let set = set_recover_gc_barrier(Some(&store), 7, 100);
+        let delete = delete_recover_gc_barrier(Some(&store), 7);
+        if tidb_config_kerneltype::is_next_gen() {
+            assert!(set.is_err() && delete.is_err());
+        } else {
+            assert_eq!((set, delete), (Ok(()), Ok(())));
+        }
+    }
 }

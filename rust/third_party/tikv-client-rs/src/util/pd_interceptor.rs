@@ -186,6 +186,23 @@ where
         self.inner.clone().delete_gc_barrier(barrier_id).await
     }
 
+    async fn set_keyspace_gc_barrier(
+        self: Arc<Self>,
+        keyspace_id: u32,
+        barrier_id: &str,
+        barrier_ts: u64,
+        ttl_seconds: i64,
+    ) -> Result<crate::proto::pdpb::GcBarrierInfo> {
+        self.inner
+            .clone()
+            .set_keyspace_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_seconds)
+            .await
+    }
+
+    async fn delete_keyspace_gc_barrier(self: Arc<Self>, keyspace_id: u32, barrier_id: &str) -> Result<()> {
+        self.inner.clone().delete_keyspace_gc_barrier(keyspace_id, barrier_id).await
+    }
+
     async fn scatter_regions(
         self: Arc<Self>,
         region_ids: Vec<u64>,
