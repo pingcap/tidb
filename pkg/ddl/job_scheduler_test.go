@@ -16,13 +16,18 @@ package ddl
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/ddl/mock"
 	"github.com/pingcap/tidb/pkg/ddl/serverstate"
+	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	"github.com/pingcap/tidb/pkg/owner"
+	"github.com/pingcap/tidb/pkg/util"
+	utilmock "github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/mock/gomock"
@@ -88,25 +93,31 @@ func TestMustReloadSchemas(t *testing.T) {
 
 type flakyStateSyncer struct {
 	serverstate.Syncer
-	ch        chan clientv3.WatchResponse
-	upgrading bool
-	failGet   bool
+	ch         chan clientv3.WatchResponse
+	upgrading  atomic.Bool
+	getState   func() (*serverstate.StateInfo, error)
+	rewatchCnt int
 }
 
 func (s *flakyStateSyncer) WatchChan() clientv3.WatchChan {
 	return s.ch
 }
 
+func (s *flakyStateSyncer) Rewatch(context.Context) {
+	s.rewatchCnt++
+}
+
 func (s *flakyStateSyncer) IsUpgradingState() bool {
-	return s.upgrading
+	return s.upgrading.Load()
 }
 
 func (s *flakyStateSyncer) GetGlobalState(context.Context) (*serverstate.StateInfo, error) {
-	if s.failGet {
-		return nil, errors.New("mock get global state err")
+	state, err := s.getState()
+	if err != nil {
+		return nil, err
 	}
-	s.upgrading = false
-	return serverstate.NewStateInfo(serverstate.StateNormalRunning), nil
+	s.upgrading.Store(state.State == serverstate.StateUpgrading)
+	return state, nil
 }
 
 func TestCheckAndUpdateClusterStateRetryAfterFailedRead(t *testing.T) {
@@ -114,21 +125,83 @@ func TestCheckAndUpdateClusterStateRetryAfterFailedRead(t *testing.T) {
 	defer cancel()
 	ownerMgr := owner.NewMockManager(ctx, "1", nil, "/owner/key")
 	defer ownerMgr.Close()
-	syncer := &flakyStateSyncer{ch: make(chan clientv3.WatchResponse, 1), upgrading: true, failGet: true}
+	syncer := &flakyStateSyncer{ch: make(chan clientv3.WatchResponse, 1)}
+	syncer.upgrading.Store(true)
+	getCnt := 0
+	syncer.getState = func() (*serverstate.StateInfo, error) {
+		getCnt++
+		switch getCnt {
+		case 1:
+			// the state changes to normal running after the initial read.
+			syncer.ch <- clientv3.WatchResponse{}
+			return serverstate.NewStateInfo(serverstate.StateUpgrading), nil
+		case 2:
+			return nil, errors.New("mock get global state err")
+		default:
+			return serverstate.NewStateInfo(serverstate.StateNormalRunning), nil
+		}
+	}
+
+	loader := mock.NewMockSchemaLoader(gomock.NewController(t))
+	loader.EXPECT().Reload().Return(nil)
+	sessPool := pools.NewResourcePool(func() (pools.Resource, error) {
+		return utilmock.NewContext(), nil
+	}, 1, 1, 0)
+	defer sessPool.Close()
+	// no worker is available, so the scheduler doesn't load jobs.
+	newExhaustedPool := func(tp jobType) *workerPool {
+		resPool := pools.NewResourcePool(func() (pools.Resource, error) {
+			return &worker{}, nil
+		}, 1, 1, 0)
+		_, err := resPool.TryGet()
+		require.NoError(t, err)
+		return newDDLWorkerPool(resPool, tp)
+	}
+	sch := &jobScheduler{
+		schCtx:               ctx,
+		schemaLoader:         loader,
+		sessPool:             sess.NewSessionPool(sessPool),
+		generalDDLWorkerPool: newExhaustedPool(jobTypeGeneral),
+		reorgWorkerPool:      newExhaustedPool(jobTypeReorg),
+		ddlCtx:               &ddlCtx{ctx: ctx, ownerManager: ownerMgr, serverStateSyncer: syncer},
+	}
+
+	var wg util.WaitGroupWrapper
+	wg.Run(func() {
+		_ = sch.schedule()
+	})
+	defer wg.Wait()
+	defer cancel()
+	// the read after the watch event fails and no new watch event arrives, the
+	// scheduler must still refresh the state.
+	require.Eventually(t, func() bool {
+		return !syncer.IsUpgradingState()
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestCheckAndUpdateClusterStateRewatchOnError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ownerMgr := owner.NewMockManager(ctx, "1", nil, "/owner/key")
+	defer ownerMgr.Close()
+	syncer := &flakyStateSyncer{
+		ch: make(chan clientv3.WatchResponse, 1),
+		getState: func() (*serverstate.StateInfo, error) {
+			return serverstate.NewStateInfo(serverstate.StateNormalRunning), nil
+		},
+	}
 	sch := &jobScheduler{
 		schCtx: ctx,
 		ddlCtx: &ddlCtx{ctx: ctx, ownerManager: ownerMgr, serverStateSyncer: syncer},
 	}
 
-	// the state changes to normal running, but the read after the watch event fails.
 	syncer.ch <- clientv3.WatchResponse{}
-	require.Error(t, sch.checkAndUpdateClusterState(false))
-	require.True(t, syncer.IsUpgradingState())
-
-	// no new watch event, the next check must still refresh the state.
-	syncer.failGet = false
 	require.NoError(t, sch.checkAndUpdateClusterState(false))
-	require.False(t, syncer.IsUpgradingState())
+	require.Equal(t, 0, syncer.rewatchCnt)
+
+	syncer.ch <- clientv3.WatchResponse{Canceled: true, CompactRevision: 1}
+	require.NoError(t, sch.checkAndUpdateClusterState(false))
+	require.Equal(t, 1, syncer.rewatchCnt)
 }
 
 func TestUnSyncedJobTracker(t *testing.T) {
