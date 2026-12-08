@@ -24,9 +24,12 @@ import (
 	executil "github.com/pingcap/tidb/pkg/executor/internal/util"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
@@ -894,6 +897,104 @@ func TestRejectMinMaxForStage1(t *testing.T) {
 	}
 	err = mergeExec.Open(context.Background())
 	require.ErrorContains(t, err, "requires MinMaxRecompute metadata")
+}
+
+func TestMinMaxStringCollation(t *testing.T) {
+	for _, field := range []struct {
+		collation   string
+		replacement string
+	}{
+		{collation: "utf8mb4_general_ci", replacement: "A"},
+		{collation: "utf8mb4_bin", replacement: "a "},
+		{collation: "utf8mb4_0900_bin", replacement: "a"},
+		{collation: "binary", replacement: "a"},
+	} {
+		t.Run(field.collation, func(t *testing.T) {
+			for _, aggName := range []string{ast.AggFuncMin, ast.AggFuncMax} {
+				t.Run(aggName, func(t *testing.T) {
+					sctx := mock.NewContext()
+					ft := types.NewFieldType(mysql.TypeVarString)
+					ft.SetCharset("utf8mb4")
+					ft.SetCollate(field.collation)
+					if field.collation == "binary" {
+						ft.SetCharset("binary")
+					}
+					ftInt := types.NewFieldType(mysql.TypeLonglong)
+					fts := []*types.FieldType{ft, ftInt, ft, ftInt, ft, ftInt}
+					better, worse := "0", "z"
+					if aggName == ast.AggFuncMax {
+						better, worse = worse, better
+					}
+					rows := []struct {
+						old, added, removed         string
+						addedCnt, removedCnt, count int64
+						want                        string
+						recompute                   bool
+						binaryFast                  bool
+					}{
+						// Equal and add-dominant counts cannot prove the old bytes still exist.
+						{old: "a", added: field.replacement, removed: "a", addedCnt: 1, removedCnt: 1, count: 1, want: "a", recompute: true, binaryFast: true},
+						{old: "a", added: field.replacement, removed: "a", addedCnt: 2, removedCnt: 1, count: 2, want: "a", recompute: true, binaryFast: true},
+						{old: "a", added: field.replacement, removed: "a", addedCnt: 1, removedCnt: 2, count: 1, recompute: true},
+						// Positive net counts also cannot prove the added representative still exists.
+						{old: worse, added: "a", removed: "a", addedCnt: 2, removedCnt: 1, count: 2, want: "a", recompute: true, binaryFast: true},
+						{added: "a", removed: "a", addedCnt: 2, removedCnt: 1, count: 1, want: "a", recompute: true, binaryFast: true},
+						// Without deletions, a better addition remains safe to use directly.
+						{old: worse, added: field.replacement, addedCnt: 1, count: 2, want: field.replacement},
+						// A strictly better surviving addition can still take the fast path.
+						{old: "a", added: better, removed: "a", addedCnt: 1, removedCnt: 1, count: 1, want: better},
+						// The better candidate was also deleted, so it cannot replace the old value.
+						{old: "a", added: better, removed: better, addedCnt: 1, removedCnt: 1, count: 1, recompute: true},
+						{old: "a", added: worse, removed: worse, addedCnt: 1, removedCnt: 1, count: 1, want: "a"},
+						{old: "a", added: field.replacement, addedCnt: 1, count: 2, want: "a"},
+						{old: "a", removed: "a", removedCnt: 1}, // The group was deleted.
+						{count: 1},                              // The group contains only NULL values.
+						{added: field.replacement, addedCnt: 1, count: 1, want: field.replacement},
+					}
+					input := chunk.NewChunkWithCapacity(fts, len(rows))
+					var recomputeRows []int
+					for rowIdx, row := range rows {
+						for i, value := range []string{row.added, row.removed, row.old} {
+							if value == "" {
+								input.AppendNull(2 * i)
+							} else {
+								input.AppendString(2*i, value)
+							}
+						}
+						input.AppendInt64(1, row.addedCnt)
+						input.AppendInt64(3, row.removedCnt)
+						input.AppendInt64(5, row.count)
+						if row.recompute && !(field.collation == "binary" && row.binaryFast) {
+							recomputeRows = append(recomputeRows, rowIdx)
+						}
+					}
+					desc, err := aggregation.NewAggFuncDesc(sctx.GetExprCtx(), aggName,
+						[]expression.Expression{&expression.Column{Index: 0, RetType: ft}}, false)
+					require.NoError(t, err)
+					e := &Exec{
+						BaseExecutor:     exec.NewBaseExecutor(sctx, nil, 0),
+						AggMappings:      []Mapping{{ColID: []int{5}}},
+						DeltaAggColCount: 4,
+					}
+					merger, err := e.buildMinMaxMerger(0, Mapping{
+						AggFunc: desc, ColID: []int{4}, DependencyColID: []int{0, 1, 2, 3},
+					}, map[int]int{5: 0}, fts)
+					require.NoError(t, err)
+					workerData := &mergeWorkerData{minMaxMappingIdxToRows: make([][]int, 1)}
+					output := make([]*chunk.Column, 1)
+					require.NoError(t, merger.mergeChunk(input, []*chunk.Column{input.Column(5)}, output, workerData))
+					require.Equal(t, recomputeRows, workerData.minMaxMappingIdxToRows[0])
+					for rowIdx, row := range rows {
+						if output[0].IsNull(rowIdx) {
+							require.True(t, row.want == "" || (row.recompute && field.collation != "binary"), "row %d", rowIdx)
+						} else {
+							require.Equal(t, row.want, output[0].GetString(rowIdx), "row %d", rowIdx)
+						}
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestMinMaxBitMerge(t *testing.T) {
@@ -2344,4 +2445,48 @@ func TestMarkUpdateTouchedRowsByColumnEnumSetUseBinaryNameCompare(t *testing.T) 
 	)
 	require.NoError(t, err)
 	require.Equal(t, []uint8{0}, setBitmap)
+}
+
+func TestTableResultWriterColumnOffsets(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		offsets [2]int
+		err     string
+	}{
+		{name: "dense", offsets: [2]int{0, 1}},
+		{name: "reordered", offsets: [2]int{1, 0}, err: "column `a` offset 1 != writable ordinal 0"},
+		{name: "gapped", offsets: [2]int{0, 2}, err: "column `b` offset 2 != writable ordinal 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sctx := mock.NewContext()
+			tp := types.NewFieldType(mysql.TypeLonglong)
+			target := tables.MockTableFromMeta(&model.TableInfo{
+				ID:    1,
+				Name:  ast.NewCIStr("mv"),
+				State: model.StatePublic,
+				Columns: []*model.ColumnInfo{
+					{ID: 1, Name: ast.NewCIStr("a"), Offset: tc.offsets[0], FieldType: *tp, State: model.StatePublic},
+					{ID: 2, Name: ast.NewCIStr("b"), Offset: tc.offsets[1], FieldType: *tp, State: model.StatePublic},
+				},
+			})
+			require.Len(t, target.Cols(), 2)
+			require.Len(t, target.WritableCols(), 2)
+			source := newMockSource(sctx, []*types.FieldType{tp, tp, tp}, nil)
+			e := &Exec{
+				BaseExecutor:     exec.NewBaseExecutor(sctx, nil, 0, source),
+				DeltaAggColCount: 1,
+				TargetTable:      target,
+				TargetHandleCols: plannerutil.NewIntHandleCols(&expression.Column{Index: 1, RetType: tp}),
+				aggOutputColIDs:  []int{2},
+			}
+			writer, err := e.buildTableResultWriter()
+			if tc.err != "" {
+				require.ErrorContains(t, err, tc.err)
+				require.Nil(t, writer)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, writer)
+		})
+	}
 }

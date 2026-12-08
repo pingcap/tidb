@@ -245,7 +245,7 @@ func newCrossKeyspaceStartCase(t *testing.T, taskID int64, taskKey string) *cros
 
 func (tc *crossKeyspaceStartCase) expectRuntimeAcquiredAndReleased() *sqlsvrapimock.MockKSRuntimeHandle {
 	runtimeHandle := newRuntimeHandle(tc.ctrl, tc.taskStore)
-	runtimeHandle.EXPECT().Release()
+	runtimeHandle.EXPECT().Release(false)
 	tc.server.EXPECT().AcquireKSRuntime(tc.task.Keyspace, tc.holderID()).Return(runtimeHandle, nil)
 	return runtimeHandle
 }
@@ -616,6 +616,57 @@ func TestSlotManagerInManager(t *testing.T) {
 	require.Equal(t, 0, len(m.slotManager.executorTasks))
 	require.True(t, ctrl.Satisfied())
 
+	// ******** Test non-preemptible task drain and mixed preemption ********
+	// task1(5, preemptible) and task2(5, non-preemptible) are running. When task3 needs
+	// 10 slots, task2 is drained first while preemptible task1 keeps running; once task2
+	// exits, task1 is preempted, and task2 cannot steal back the freed slots.
+	task1.RequiredSlots = 5
+	task1.ExtraParams.NonPreemptible = false
+	task2.RequiredSlots = 5
+	task2.ExtraParams.NonPreemptible = true
+	task3.RequiredSlots = 10
+	ch1, ch2 := make(chan error), make(chan error)
+	defer close(ch1)
+	defer close(ch2)
+	mockTaskTable.EXPECT().GetTaskByID(gomock.Any(), task1.ID).Return(&proto.Task{TaskBase: *task1}, nil)
+	mockInternalExecutors[task1.ID].EXPECT().Init(gomock.Any()).Return(nil)
+	mockInternalExecutors[task1.ID].EXPECT().Run().DoAndReturn(func() error { return <-ch1 })
+	mockTaskTable.EXPECT().GetTaskByID(gomock.Any(), task2.ID).Return(&proto.Task{TaskBase: *task2}, nil)
+	mockInternalExecutors[task2.ID].EXPECT().Init(gomock.Any()).Return(nil)
+	mockInternalExecutors[task2.ID].EXPECT().Run().DoAndReturn(func() error { return <-ch2 })
+	m.handleExecutableTasks([]*storage.TaskExecInfo{{TaskBase: task1}, {TaskBase: task2}})
+	require.Eventually(t, func() bool {
+		return ctrl.Satisfied()
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, 0, m.slotManager.availableSlots())
+
+	// First pass drains only non-preemptible task2; preemptible task1 is not canceled yet.
+	mockInternalExecutors[task2.ID].EXPECT().Drain()
+	m.handleExecutableTasks([]*storage.TaskExecInfo{{TaskBase: task3}})
+	require.True(t, ctrl.Satisfied())
+
+	// Once task2 finishes its subtask and exits, task1 is canceled on the next check,
+	// while task2 (even if it still has pending subtasks) cannot steal back the freed slots.
+	mockInternalExecutors[task2.ID].EXPECT().Close()
+	ch2 <- nil
+	require.Eventually(t, func() bool {
+		m.slotManager.RLock()
+		defer m.slotManager.RUnlock()
+		return m.slotManager.availableSlots() == 5 && len(m.slotManager.executorTasks) == 1 && !m.isExecutorStarted(task2.ID)
+	}, 2*time.Second, 10*time.Millisecond)
+	mockInternalExecutors[task1.ID].EXPECT().Cancel()
+	m.handleExecutableTasks([]*storage.TaskExecInfo{{TaskBase: task3}, {TaskBase: task2}})
+	require.True(t, ctrl.Satisfied())
+	require.False(t, m.isExecutorStarted(task2.ID))
+	mockInternalExecutors[task1.ID].EXPECT().Close()
+	ch1 <- context.Canceled
+	m.executorWG.Wait()
+	require.Equal(t, 10, m.slotManager.availableSlots())
+
+	task2.RequiredSlots = 1
+	task2.ExtraParams.NonPreemptible = false
+	task3.RequiredSlots = 1
+
 	// task rank: task3(1), task1(4), task2(1)
 	task1.RequiredSlots = 4
 	// task3 exchange to 8 slots, task1 cannot start, and we will skip task2 too.
@@ -679,7 +730,7 @@ func TestStartTaskExecutorResolveTaskRuntimeFromTaskKeyspace(t *testing.T) {
 
 	taskStore := &storeWithKS{ks: taskKS}
 	runtimeHandle := newRuntimeHandle(ctrl, taskStore)
-	runtimeHandle.EXPECT().Release()
+	runtimeHandle.EXPECT().Release(false)
 	server := sqlsvrapimock.NewMockServer(ctrl)
 	server.EXPECT().AcquireKSRuntime(taskKS, dxfutil.GenHolderID("executor", task.ID)).Return(runtimeHandle, nil)
 

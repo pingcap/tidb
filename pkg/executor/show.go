@@ -35,13 +35,15 @@ import (
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	fstorage "github.com/pingcap/tidb/pkg/dxf/framework/storage"
-	"github.com/pingcap/tidb/pkg/dxf/importinto"
+	"github.com/pingcap/tidb/pkg/dxf/importinto/taskinfo"
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/importinto/jobstats"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
+	maskingmeta "github.com/pingcap/tidb/pkg/meta/masking"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -118,6 +120,7 @@ type ShowExec struct {
 	Extended    bool // Used for `show extended columns from ...`
 
 	ImportJobID       *int64
+	RawImportJob      bool
 	DistributionJobID *int64
 	ImportGroupKey    string // Used for SHOW IMPORT GROUP <GROUP_KEY>
 }
@@ -205,6 +208,8 @@ func (e *ShowExec) fetchAll(ctx context.Context) error {
 		return e.fetchShowCreatePlacementPolicy()
 	case ast.ShowCreateResourceGroup:
 		return e.fetchShowCreateResourceGroup()
+	case ast.ShowMaskingPolicies:
+		return e.fetchShowMaskingPolicies(ctx)
 	case ast.ShowDatabases:
 		return e.fetchShowDatabases()
 	case ast.ShowEngines:
@@ -300,6 +305,9 @@ func (e *ShowExec) fetchAll(ctx context.Context) error {
 	case ast.ShowSessionStates:
 		return e.fetchShowSessionStates(ctx)
 	case ast.ShowImportJobs:
+		if e.RawImportJob {
+			return e.fetchRawImportJobs(ctx)
+		}
 		return e.fetchShowImportJobs(ctx)
 	case ast.ShowImportGroups:
 		return e.fetchShowImportGroups(ctx)
@@ -836,6 +844,49 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 	return nil
 }
 
+func (e *ShowExec) fetchShowMaskingPolicies(ctx context.Context) error {
+	tb, err := e.getTable()
+	if err != nil {
+		return errors.Trace(err)
+	}
+
+	checker := privilege.GetPrivilegeManager(e.Ctx())
+	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
+	if checker != nil && e.Ctx().GetSessionVars().User != nil && !checker.RequestVerification(activeRoles, e.DBName.O, tb.Meta().Name.O, "", mysql.InsertPriv|mysql.SelectPriv|mysql.UpdatePriv|mysql.ReferencesPriv) {
+		return e.tableAccessDenied("SELECT", tb.Meta().Name.O)
+	}
+
+	policies, err := e.is.AllMaskingPolicies(ctx)
+	if err != nil {
+		return err
+	}
+	rows := make([]*model.MaskingPolicyInfo, 0, len(policies))
+	for _, policy := range policies {
+		if policy.TableID == tb.Meta().ID {
+			rows = append(rows, policy)
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].ColumnName.L == rows[j].ColumnName.L {
+			return rows[i].Name.L < rows[j].Name.L
+		}
+		return rows[i].ColumnName.L < rows[j].ColumnName.L
+	})
+
+	for _, policy := range rows {
+		restrictOn := maskingmeta.RestrictOpsToString(policy.RestrictOps)
+		e.appendRow([]any{
+			policy.Name.O,
+			policy.ColumnName.O,
+			policy.Expression,
+			policy.Status.String(),
+			string(policy.MaskingType),
+			restrictOn,
+		})
+	}
+	return nil
+}
+
 func (e *ShowExec) fetchShowIndex() error {
 	do := domain.GetDomain(e.Ctx())
 	h := do.StatsHandle()
@@ -1095,6 +1146,51 @@ func getDefaultCollate(charsetName string) string {
 	return ch.DefaultCollation
 }
 
+func formatFullTextIndexField(field ast.FullTextIndexFieldInfo, sqlMode mysql.SQLMode) string {
+	parserName := field.IndexFieldOption.AnalyzerType.SQLName()
+	switch field.IndexFieldOption.AnalyzerType {
+	case ast.FullTextParserTypeNgramV1:
+		minGram := ast.DefaultFullTextNgramMinGram
+		maxGram := ast.DefaultFullTextNgramMaxGram
+		granularity := ast.DefaultFullTextNgramGranularity
+		lowerCase := ast.DefaultFullTextNgramLowerCase
+		if field.IndexFieldOption.Ngram != nil {
+			minGram = field.IndexFieldOption.Ngram.MinGram
+			maxGram = field.IndexFieldOption.Ngram.MaxGram
+			granularity = field.IndexFieldOption.Ngram.Granularity
+			lowerCase = field.IndexFieldOption.Ngram.LowerCase
+		}
+		result := fmt.Sprintf(
+			"%s(MIN_GRAM = %d, MAX_GRAM = %d, GRANULARITY = '%s'",
+			parserName,
+			minGram,
+			maxGram,
+			strings.ToLower(string(granularity)),
+		)
+		if !lowerCase {
+			result += ", LOWER_CASE = FALSE"
+		}
+		return result + ")"
+	case ast.FullTextParserTypePathHierarchyV1:
+		delimiter := ast.DefaultFullTextPathHierarchyDelimiter
+		if field.IndexFieldOption.PathHierarchy != nil {
+			delimiter = field.IndexFieldOption.PathHierarchy.Delimiter
+		}
+		return fmt.Sprintf("%s(DELIMITER = '%s')", parserName, formatFullTextDelimiter(delimiter, sqlMode))
+	default:
+		return parserName
+	}
+}
+
+// formatFullTextDelimiter escapes a PATH_HIERARCHY delimiter according to the
+// session SQL mode so that the SHOW CREATE output can be replayed.
+func formatFullTextDelimiter(delimiter string, sqlMode mysql.SQLMode) string {
+	if sqlMode.HasNoBackslashEscapesMode() {
+		return strings.ReplaceAll(delimiter, "'", "''")
+	}
+	return format.OutputFormat(delimiter)
+}
+
 // ConstructResultOfShowCreateTable renders SHOW CREATE TABLE in the named database,
 // including schema qualifiers for foreign keys referencing another database.
 func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, tableInfo *model.TableInfo, allocators autoid.Allocators, buf *bytes.Buffer) (err error) {
@@ -1105,6 +1201,23 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 	if tableInfo.IsSequence() {
 		ConstructResultOfShowCreateSequence(ctx, tableInfo, buf)
 		return nil
+	}
+	tableInfo, hypoIndexes := ctx.GetSessionVars().GetHypoIndexTableInfo(dbName.L, tableInfo)
+
+	var maskingPolicies map[int64]*model.MaskingPolicyInfo
+	if ctx != nil && tableInfo.TempTableType == model.TempTableNone {
+		if is, ok := ctx.GetInfoSchema().(infoschema.InfoSchema); ok {
+			allPolicies, loadErr := is.AllMaskingPolicies(context.Background())
+			if loadErr != nil {
+				return loadErr
+			}
+			maskingPolicies = make(map[int64]*model.MaskingPolicyInfo)
+			for _, policy := range allPolicies {
+				if policy.TableID == tableInfo.ID {
+					maskingPolicies[policy.ColumnID] = policy
+				}
+			}
+		}
 	}
 
 	tblCharset := tableInfo.Charset
@@ -1230,6 +1343,11 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 		if len(col.Comment) > 0 {
 			fmt.Fprintf(buf, " COMMENT '%s'", format.OutputFormat(col.Comment))
 		}
+		if maskingPolicies != nil {
+			if policy := maskingPolicies[col.ID]; policy != nil {
+				fmt.Fprintf(buf, " /* MASKING POLICY %s %s */", stringutil.Escape(policy.Name.O, sqlMode), policy.Status.String())
+			}
+		}
 		if i != len(tableInfo.Cols())-1 {
 			needAddComma = true
 		}
@@ -1252,22 +1370,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 		}
 	}
 
-	// consider hypo-indexes
-	hypoIndexes := ctx.GetSessionVars().HypoIndexes
-	if hypoIndexes != nil {
-		schemaName := dbName.L
-		tblName := tableInfo.Name.L
-		if hypoIndexes[schemaName] != nil && hypoIndexes[schemaName][tblName] != nil {
-			hypoIndexList := make([]*model.IndexInfo, 0, len(hypoIndexes[schemaName][tblName]))
-			for _, index := range hypoIndexes[schemaName][tblName] {
-				hypoIndexList = append(hypoIndexList, index)
-			}
-			sort.Slice(hypoIndexList, func(i, j int) bool { // to make the result stable
-				return hypoIndexList[i].Name.O < hypoIndexList[j].Name.O
-			})
-			publicIndices = append(publicIndices, hypoIndexList...)
-		}
-	}
+	publicIndices = append(publicIndices, hypoIndexes...)
 	if len(publicIndices) > 0 {
 		buf.WriteString(",\n")
 	}
@@ -1287,6 +1390,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 			fmt.Fprintf(buf, "  KEY %s ", stringutil.Escape(idxInfo.Name.O, sqlMode))
 		}
 
+		fullTextColumnSyntax := idxInfo.FullTextInfo != nil && idxInfo.FullTextInfo.ParserType == "" && len(idxInfo.FullTextInfo.IndexFields) > 0
 		cols := make([]string, 0, len(idxInfo.Columns))
 		var colInfo string
 		for _, c := range idxInfo.Columns {
@@ -1297,6 +1401,15 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 				if c.Length != types.UnspecifiedLength {
 					colInfo = fmt.Sprintf("%s(%s)", colInfo, strconv.Itoa(c.Length))
 				}
+			}
+			if fullTextColumnSyntax {
+				columnID := tableInfo.Columns[c.Offset].ID
+				indexFields := idxInfo.FullTextInfo.IndexFieldsForColumn(columnID)
+				parserSpecs := make([]string, 0, len(indexFields))
+				for _, indexField := range indexFields {
+					parserSpecs = append(parserSpecs, formatFullTextIndexField(indexField, sqlMode))
+				}
+				colInfo = fmt.Sprintf("%s WITH (%s)", colInfo, strings.Join(parserSpecs, ", "))
 			}
 			cols = append(cols, colInfo)
 		}
@@ -1310,8 +1423,15 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 		if idxInfo.InvertedInfo != nil {
 			fmt.Fprintf(buf, " USING INVERTED")
 		}
-		if idxInfo.FullTextInfo != nil {
-			fmt.Fprintf(buf, " WITH PARSER %s", idxInfo.FullTextInfo.ParserType.SQLName())
+		if idxInfo.FullTextInfo != nil && !fullTextColumnSyntax {
+			var columnID int64
+			if len(idxInfo.Columns) > 0 {
+				columnID = tableInfo.Columns[idxInfo.Columns[0].Offset].ID
+			}
+			indexField, ok := idxInfo.FullTextInfo.PrimaryIndexFieldForColumn(columnID)
+			if ok {
+				fmt.Fprintf(buf, " WITH PARSER %s", formatFullTextIndexField(*indexField, sqlMode))
+			}
 		}
 		if idxInfo.ConditionExprString != "" {
 			fmt.Fprintf(buf, " WHERE %s", idxInfo.ConditionExprString)
@@ -1796,6 +1916,10 @@ func ConstructResultOfShowCreateDatabase(ctx sessionctx.Context, dbInfo *model.D
 	if dbInfo.PlacementPolicyRef != nil {
 		// add placement ref info here
 		fmt.Fprintf(buf, " /*T![placement] PLACEMENT POLICY=%s */", stringutil.Escape(dbInfo.PlacementPolicyRef.Name.O, sqlMode))
+	}
+
+	if dbInfo.ReadOnly {
+		fmt.Fprint(buf, " /* READ ONLY = 1 */")
 	}
 	return nil
 }
@@ -2546,7 +2670,7 @@ func (e *ShowExec) fetchShowSessionStates(ctx context.Context) error {
 	if user := e.Ctx().GetSessionVars().User; user != nil {
 		// The token may be leaked without secure transport, but the cloud can ensure security in some situations,
 		// so we don't enforce secure connections.
-		if token, err = sessionstates.CreateSessionToken(user.Username); err != nil {
+		if token, err = sessionstates.CreateSessionToken(user.AuthUsername, user.AuthHostname); err != nil {
 			// Some users deploy TiProxy after the cluster is running and configuring signing certs will restart TiDB.
 			// The users may don't need connection migration, e.g. they only want traffic replay, which requires session states
 			// but not session tokens. So we don't return errors, just log it.
@@ -2570,7 +2694,7 @@ func (e *ShowExec) fetchShowSessionStates(ctx context.Context) error {
 }
 
 // FillOneImportJobInfo is exported for testing.
-func FillOneImportJobInfo(result *chunk.Chunk, info *importer.JobInfo, runInfo *importinto.RuntimeInfo) {
+func FillOneImportJobInfo(result *chunk.Chunk, info *importer.JobInfo, runInfo *taskinfo.RuntimeInfo) {
 	fullTableName := utils.EncloseDBAndTable(info.TableSchema, info.TableName)
 	result.AppendInt64(0, info.ID)
 	if info.GroupKey == "" {
@@ -2659,24 +2783,195 @@ func handleImportJobInfo(
 	ctx context.Context, location *time.Location,
 	info *importer.JobInfo, result *chunk.Chunk,
 ) error {
-	var (
-		runInfo *importinto.RuntimeInfo
-		err     error
-	)
+	runInfo, err := getJobRuntime(ctx, location, info)
+	if err != nil {
+		return err
+	}
+	applyJobRuntime(info, runInfo)
+	FillOneImportJobInfo(result, info, runInfo)
+	return nil
+}
 
-	if info.Status == importer.JobStatusRunning {
-		// need to get more info from distributed framework for running jobs
-		runInfo, err = importinto.GetRuntimeInfoForJob(ctx, location, info.ID)
+func getJobRuntime(
+	ctx context.Context,
+	location *time.Location,
+	info *importer.JobInfo,
+) (*taskinfo.RuntimeInfo, error) {
+	if info.Status != jobstats.StatusRunning {
+		return nil, nil
+	}
+
+	// Need to get more info from distributed framework for running jobs.
+	runInfo, err := taskinfo.GetJobRuntimeInfo(ctx, location, info.ID)
+	if err != nil {
+		return nil, err
+	}
+	return runInfo, nil
+}
+
+func applyJobRuntime(info *importer.JobInfo, runInfo *taskinfo.RuntimeInfo) {
+	if runInfo == nil {
+		return
+	}
+	if string(runInfo.Status) == jobstats.StatusAwaitingResolution {
+		info.Status = string(runInfo.Status)
+		info.ErrorMessage = runInfo.ErrorMsg
+	}
+}
+
+func runningJobIDs(infos []*importer.JobInfo) []int64 {
+	jobIDs := make([]int64, 0, len(infos))
+	for _, info := range infos {
+		if info.Status == jobstats.StatusRunning {
+			jobIDs = append(jobIDs, info.ID)
+		}
+	}
+	return jobIDs
+}
+
+func isImportConflictStep(step proto.Step) bool {
+	return jobstats.IsConflictStep(proto.Step2Str(proto.ImportInto, step))
+}
+
+func buildRawJobError(status, message string) *jobstats.RawError {
+	switch status {
+	case jobstats.StatusFailed, jobstats.StatusCancelled:
+		return &jobstats.RawError{
+			Message: message,
+		}
+	case jobstats.StatusAwaitingResolution:
+		return &jobstats.RawError{
+			Message:            message,
+			UserActionRequired: true,
+		}
+	default:
+		if message == "" {
+			return nil
+		}
+		return &jobstats.RawError{
+			Message: message,
+		}
+	}
+}
+
+func buildRawJobSummary(summary *importer.Summary) *jobstats.RawSummary {
+	if summary == nil {
+		return nil
+	}
+	raw := &jobstats.RawSummary{
+		ImportedRows:     summary.ImportedRows,
+		ConflictRows:     summary.ConflictRowCnt,
+		TooManyConflicts: summary.TooManyConflicts,
+	}
+	appendStep := func(name string, summary importer.StepSummary, isConflictStep bool) {
+		if summary.Bytes == 0 && summary.RowCnt == 0 {
+			return
+		}
+		step := jobstats.RawStepSummary{Name: name}
+		if isConflictStep {
+			step.InputConflicts = summary.RowCnt
+		} else {
+			step.InputBytes = summary.Bytes
+			step.InputRows = summary.RowCnt
+		}
+		raw.Steps = append(raw.Steps, step)
+	}
+	appendStep(proto.Step2Str(proto.ImportInto, proto.ImportStepEncodeAndSort), summary.EncodeSummary, false)
+	appendStep(proto.Step2Str(proto.ImportInto, proto.ImportStepMergeSort), summary.MergeSummary, false)
+	appendStep(proto.Step2Str(proto.ImportInto, proto.ImportStepWriteAndIngest), summary.IngestSummary, false)
+	appendStep(jobstats.StepCollectConflicts, summary.CollectConflictsSummary, true)
+	appendStep(jobstats.StepConflictResolution, summary.ResolveConflictsSummary, true)
+	return raw
+}
+
+// buildRawJobStats converts import job info (and optional runtime info) into a machine-friendly contract.
+func buildRawJobStats(
+	location *time.Location,
+	info *importer.JobInfo,
+	runInfo *taskinfo.RuntimeInfo,
+) (*jobstats.RawStats, error) {
+	if location == nil {
+		location = time.UTC
+	}
+
+	setUnix := func(dst *int64, t types.Time) error {
+		if t.IsZero() {
+			return nil
+		}
+		gt, err := t.GoTime(location)
 		if err != nil {
 			return err
 		}
-		if runInfo.Status == proto.TaskStateAwaitingResolution {
-			info.Status = string(runInfo.Status)
-			info.ErrorMessage = runInfo.ErrorMsg
-		}
+		*dst = gt.Unix()
+		return nil
 	}
-	FillOneImportJobInfo(result, info, runInfo)
-	return nil
+
+	statusCategory := jobstats.ClassifyStatus(info.Status)
+	stats := &jobstats.RawStats{
+		Version:             jobstats.ContractVersion,
+		JobID:               info.ID,
+		GroupKey:            info.GroupKey,
+		DataSource:          info.Parameters.FileLocation,
+		TargetTable:         utils.EncloseDBAndTable(info.TableSchema, info.TableName),
+		TableID:             info.TableID,
+		Phase:               info.Step,
+		Status:              info.Status,
+		StatusCategory:      statusCategory,
+		SourceFileSizeBytes: info.SourceFileSize,
+		Error:               buildRawJobError(info.Status, info.ErrorMessage),
+		Summary:             buildRawJobSummary(info.Summary),
+		CreatedBy:           info.CreatedBy,
+	}
+
+	if runInfo != nil {
+		importedRows := runInfo.ImportRows
+		stats.ImportedRows = &importedRows
+
+		step := jobstats.RawStepStats{
+			Name: proto.Step2Str(proto.ImportInto, runInfo.Step),
+		}
+		if isImportConflictStep(runInfo.Step) {
+			step.ProcessedConflicts = runInfo.Processed
+			step.TotalConflicts = runInfo.Total
+			step.SpeedConflictsPerSec = runInfo.Speed
+		} else {
+			step.ProcessedBytes = runInfo.Processed
+			step.TotalBytes = runInfo.Total
+			step.SpeedBytesPerSec = runInfo.Speed
+		}
+		if runInfo.Speed > 0 && runInfo.Total > 0 {
+			remainingSeconds := max((runInfo.Total-runInfo.Processed)/runInfo.Speed, 0)
+			step.RemainingSeconds = &remainingSeconds
+		}
+		stats.CurrentStep = &step
+	} else if info.IsSuccess() && info.Summary != nil {
+		// For finished jobs, use summary.ImportedRows if available.
+		importedRows := info.Summary.ImportedRows
+		stats.ImportedRows = &importedRows
+	}
+
+	if err := setUnix(&stats.CreateTimeUnix, info.CreateTime); err != nil {
+		return nil, err
+	}
+	if err := setUnix(&stats.StartTimeUnix, info.StartTime); err != nil {
+		return nil, err
+	}
+	if err := setUnix(&stats.EndTimeUnix, info.EndTime); err != nil {
+		return nil, err
+	}
+
+	updateTime := info.UpdateTime
+	if runInfo != nil && !runInfo.UpdateTime.IsZero() {
+		updateTime = runInfo.UpdateTime
+	} else if runInfo == nil && !info.EndTime.IsZero() {
+		// Match SHOW IMPORT JOB(S): terminal rows report Last_Update_Time as End_Time.
+		updateTime = info.EndTime
+	}
+	if err := setUnix(&stats.UpdateTimeUnix, updateTime); err != nil {
+		return nil, err
+	}
+
+	return stats, nil
 }
 
 const balanceRangeScheduler = "balance-range-scheduler"
@@ -2835,7 +3130,7 @@ func (e *ShowExec) fetchShowImportGroups(ctx context.Context) error {
 		updateTime := types.ZeroTime
 		// See FillOneImportJobInfo, we make the update time calculation same with SHOW IMPORT JOBS.
 		if info.Status == importer.JobStatusRunning {
-			runInfo, err := importinto.GetRuntimeInfoForJob(ctx, sctx.GetSessionVars().Location(), info.ID)
+			runInfo, err := taskinfo.GetJobRuntimeInfo(ctx, sctx.GetSessionVars().Location(), info.ID)
 			if err != nil {
 				return err
 			}
@@ -2937,6 +3232,94 @@ func (e *ShowExec) fetchShowImportJobs(ctx context.Context) error {
 		}
 	}
 	// TODO: does not support filtering for now
+	return nil
+}
+
+// fetchRawImportJobs fills the result with the schema:
+// {"Job_ID", "Group_Key", "Raw_Stats"}.
+func (e *ShowExec) fetchRawImportJobs(ctx context.Context) error {
+	sctx := e.Ctx()
+
+	var hasSuperPriv bool
+	if pm := privilege.GetPrivilegeManager(sctx); pm != nil {
+		hasSuperPriv = pm.RequestVerification(sctx.GetSessionVars().ActiveRoles, "", "", "", mysql.SuperPriv)
+	}
+	// we use sessionCtx from GetTaskManager, user ctx might not have system table privileges.
+	taskManager, err := fstorage.GetTaskManager()
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalDistTask)
+	if err != nil {
+		return err
+	}
+
+	// JobInfo timestamps are decoded by the internal session, so use the same
+	// session location when converting them to Unix seconds.
+	var loc *time.Location
+	appendJob := func(info *importer.JobInfo, runInfo *taskinfo.RuntimeInfo) error {
+		stats, err2 := buildRawJobStats(loc, info, runInfo)
+		if err2 != nil {
+			return err2
+		}
+		// CreateBinaryJSON does not accept Go structs. Marshal the contract first
+		// to preserve its JSON tags, omitted fields, and integer precision.
+		statsBytes, err2 := gjson.Marshal(stats)
+		if err2 != nil {
+			return errors.Trace(err2)
+		}
+		statsJSON := types.BinaryJSON{}
+		if err2 := statsJSON.UnmarshalJSON(statsBytes); err2 != nil {
+			return err2
+		}
+
+		e.result.AppendInt64(0, info.ID)
+		if info.GroupKey == "" {
+			e.result.AppendNull(1)
+		} else {
+			e.result.AppendString(1, info.GroupKey)
+		}
+		e.result.AppendJSON(2, statsJSON)
+		return nil
+	}
+
+	if e.ImportJobID != nil {
+		var info *importer.JobInfo
+		if err = taskManager.WithNewSession(func(se sessionctx.Context) error {
+			loc = se.GetSessionVars().Location()
+			exec := se.GetSQLExecutor()
+			var err2 error
+			info, err2 = importer.GetJob(ctx, exec, *e.ImportJobID, sctx.GetSessionVars().User.String(), hasSuperPriv)
+			return err2
+		}); err != nil {
+			return err
+		}
+		runInfo, err := getJobRuntime(ctx, loc, info)
+		if err != nil {
+			return err
+		}
+		applyJobRuntime(info, runInfo)
+		return appendJob(info, runInfo)
+	}
+
+	var infos []*importer.JobInfo
+	if err = taskManager.WithNewSession(func(se sessionctx.Context) error {
+		loc = se.GetSessionVars().Location()
+		exec := se.GetSQLExecutor()
+		var err2 error
+		infos, err2 = importer.GetAllViewableJobs(ctx, exec, sctx.GetSessionVars().User.String(), hasSuperPriv)
+		return err2
+	}); err != nil {
+		return err
+	}
+	runtimeInfos, err := taskinfo.GetRuntimeInfos(ctx, loc, runningJobIDs(infos))
+	if err != nil {
+		return err
+	}
+	for _, info := range infos {
+		runInfo := runtimeInfos[info.ID]
+		applyJobRuntime(info, runInfo)
+		if err2 := appendJob(info, runInfo); err2 != nil {
+			return err2
+		}
+	}
 	return nil
 }
 

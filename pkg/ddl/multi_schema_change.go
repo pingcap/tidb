@@ -16,7 +16,9 @@ package ddl
 
 import (
 	"context"
+	"maps"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -47,6 +49,83 @@ func updateParentJobFromProxy(parentJob, proxyJob *model.Job) {
 	}
 }
 
+func resolvePanickedSubJobErr(runErr, defaultErr error, fallbackErrs ...*terror.Error) error {
+	if runErr != nil {
+		return runErr
+	}
+	for _, fallbackErr := range fallbackErrs {
+		if fallbackErr != nil {
+			return fallbackErr
+		}
+	}
+	return defaultErr
+}
+
+func preserveRetryableSubJobProgress(
+	restored, postStep *model.Job,
+	subIdx int,
+	prevSnapshotVer uint64,
+	postSubSnapshot model.SubJob,
+) {
+	if restored.MultiSchemaInfo == nil || subIdx >= len(restored.MultiSchemaInfo.SubJobs) {
+		return
+	}
+	dstSub := restored.MultiSchemaInfo.SubJobs[subIdx]
+	if prevSnapshotVer != 0 && postSubSnapshot.SnapshotVer == 0 {
+		// getReorgInfo clears SnapshotVer when the reorg handle must be rebuilt.
+		dstSub.SnapshotVer = 0
+	}
+	if !postSubSnapshot.IsNormal() {
+		return
+	}
+	// Preserve out-of-transaction reorg warnings across entry-baseline step
+	// rollbacks. Keep the entry RowCount instead of postSubSnapshot.RowCount:
+	// mysql.tidb_ddl_reorg checkpoints start_key only periodically, so persisting
+	// an uncheckpointed RowCount would double-count replayed ranges on retry.
+	if restored.ReorgMeta != nil && postStep.ReorgMeta != nil {
+		if postStep.ReorgMeta.Warnings != nil {
+			restored.ReorgMeta.Warnings = maps.Clone(postStep.ReorgMeta.Warnings)
+		}
+		if postStep.ReorgMeta.WarningsCount != nil {
+			restored.ReorgMeta.WarningsCount = maps.Clone(postStep.ReorgMeta.WarningsCount)
+		}
+	}
+}
+
+func discardRevertibleSubJobFailure(
+	jobCtx *jobContext,
+	job *model.Job,
+	subIdx int,
+	prevSnapshotVer uint64,
+	sub *model.SubJob,
+	proxyJob *model.Job,
+	res runStepResult,
+) (int64, error) {
+	err := res.err
+	if res.panicked {
+		err = resolvePanickedSubJobErr(err, dbterror.ErrCancelledDDLJob, proxyJob.Error)
+		// A panic in a revertible sub-job transitions the parent to rollback.
+		sub.State = model.JobStateCancelling
+	} else if err == nil {
+		err = proxyJob.Error
+	}
+	failedSubErr := proxyJob.Error
+	if failedSubErr == nil {
+		failedSubErr = toTError(err)
+	}
+	postSubSnapshot := *sub
+	handleRevertibleException(job, sub, failedSubErr)
+	jobCtx.stepOutcome = discardStepOutcome(err, func(restored, postStep *model.Job) {
+		if !res.panicked {
+			preserveRetryableSubJobProgress(restored, postStep, subIdx, prevSnapshotVer, postSubSnapshot)
+		}
+		if !postSubSnapshot.IsNormal() && restored.MultiSchemaInfo != nil {
+			handleRevertibleException(restored, &model.SubJob{State: postSubSnapshot.State}, failedSubErr)
+		}
+	})
+	return 0, err
+}
+
 func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	jobCtx.inInnerRunOneJobStep = true
 	jobCtx.deferStorageClassTransitionStaging = false
@@ -69,8 +148,17 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 					continue
 				}
 				proxyJob := sub.ToProxyJob(job, i)
-				ver, _, err = w.runOneJobStep(jobCtx, &proxyJob)
+				res := w.runOneJobStep(jobCtx, &proxyJob)
+				ver = res.ver
+				err = res.err
 				updateParentJobFromProxy(job, &proxyJob)
+				if res.panicked {
+					// Keep pending rollback/cancelling work intact even past the error limit
+					// so durable non-public schema changes are never abandoned.
+					err = resolvePanickedSubJobErr(err, dbterror.ErrCancelledDDLJob, proxyJob.Error, job.Error)
+					jobCtx.stepOutcome = discardStepOutcome(err, nil)
+					return 0, err
+				}
 				err = handleRollbackException(err, proxyJob.Error)
 				if err != nil {
 					return ver, err
@@ -94,15 +182,32 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 				continue
 			}
 			prevSubState := sub.State
+			prevSnapshotVer := sub.SnapshotVer
 			proxyJob := sub.ToProxyJob(job, i)
-			ver, _, err = w.runOneJobStep(jobCtx, &proxyJob)
+			res := w.runOneJobStep(jobCtx, &proxyJob)
+			ver, err = res.ver, res.err
 			updateParentJobFromProxy(job, &proxyJob)
 			sub.FromProxyJob(&proxyJob, ver)
 			job.ResumeReason = proxyJob.ResumeReason
+			if res.panicked {
+				return discardRevertibleSubJobFailure(jobCtx, job, i, prevSnapshotVer, sub, &proxyJob, res)
+			}
 			if promoteProxyKVDiskFullPause(job, sub, prevSubState, &proxyJob) {
+				jobCtx.stepOutcome = keepStepOutcome(ver, true, nil)
 				return ver, nil
 			}
 			handleRevertibleException(job, sub, proxyJob.Error)
+			mustDiscard := jobCtx.mustRollbackTxnOnError || w.maskingPolicyTxn
+			switch {
+			case err == nil && !job.IsCancelled() &&
+				!(proxyJob.Error != nil && sub.State == model.JobStateCancelled) &&
+				!(mustDiscard && (proxyJob.Error != nil || !sub.IsNormal())):
+				jobCtx.stepOutcome = keepStepOutcome(ver, res.updateRawArgs || !sub.IsNormal(), nil)
+			case err != nil && sub.State == model.JobStateRollingback && !mustDiscard:
+				jobCtx.stepOutcome = keepStepOutcome(ver, true, err)
+			default:
+				return discardRevertibleSubJobFailure(jobCtx, job, i, prevSnapshotVer, sub, &proxyJob, res)
+			}
 			return ver, err
 		}
 
@@ -119,13 +224,16 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 		}
 
 		var schemaVersionGenerated = false
-		subJobs := make([]model.SubJob, len(job.MultiSchemaInfo.SubJobs))
-		processedSubJobs := make([]int, 0, len(job.MultiSchemaInfo.SubJobs))
-		restoreProcessedSubJobs := func() {
-			for _, i := range processedSubJobs {
-				job.MultiSchemaInfo.SubJobs[i] = &subJobs[i]
-			}
+		discardBatch := func(err error) (int64, error) {
+			jobCtx.stepOutcome = discardStepOutcome(err, nil)
+			return 0, err
 		}
+		diff := &model.SchemaDiff{Type: job.Type, TableID: job.TableID, SchemaID: job.SchemaID}
+		SetSchemaDiffForMultiInfos(diff, collectAffectedTableInfosFromInvolving(jobCtx, job)...)
+		// Execution can discover related tables absent from the submitted involving set.
+		// Collect updates even from sub-jobs that skip schema version generation.
+		jobCtx.multiSchemaDiff = diff
+		defer func() { jobCtx.multiSchemaDiff = nil }()
 		// Step the sub-jobs to the non-revertible states all at once.
 		// We only generate 1 schema version for these sub-job.
 		actionTypes := make([]model.ActionType, 0, len(job.MultiSchemaInfo.SubJobs))
@@ -134,14 +242,15 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			if sub.IsFinished() {
 				continue
 			}
-			subJobs[i] = *sub
-			processedSubJobs = append(processedSubJobs, i)
 			prevSubState := sub.State
+			prevSnapshotVer := sub.SnapshotVer
 			proxyJob := sub.ToProxyJob(job, i)
 			if schemaVersionGenerated {
 				proxyJob.MultiSchemaInfo.SkipVersion = true
 			}
-			proxyJobVer, _, err := w.runOneJobStep(jobCtx, &proxyJob)
+			res := w.runOneJobStep(jobCtx, &proxyJob)
+			proxyJobVer := res.ver
+			err = res.err
 			failpoint.InjectCall("beforeBatchedMultiSchemaParentJobUpdate", job, &proxyJob)
 			updateParentJobFromProxy(job, &proxyJob)
 			failpoint.InjectCall("afterBatchedMultiSchemaParentJobUpdate", job, &proxyJob)
@@ -154,58 +263,52 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			job.ResumeReason = proxyJob.ResumeReason
 			if proxyJob.IsPausingOrPausedBySystemForKVDiskFull() {
 				// Promoting the pause commits changes made by preceding sub-jobs,
-				// so their deferred history must be committed with them.
+				// so their deferred history and shared multi-table diff must be
+				// committed with them.
 				jobCtx.deferStorageClassTransitionStaging = false
 				if err = w.flushPendingStorageClassTransitions(jobCtx); err != nil {
-					restoreProcessedSubJobs()
-					return 0, err
+					return discardBatch(err)
+				}
+				if len(actionTypes) > 1 && ver != 0 {
+					diff.Version = ver
+					diff.SubActionTypes = actionTypes
+					if err = metaMut.SetSchemaDiff(diff); err != nil {
+						return discardBatch(err)
+					}
 				}
 			}
 			if promoteProxyKVDiskFullPause(job, sub, prevSubState, &proxyJob) {
+				if ver != 0 || len(actionTypes) > 0 {
+					// Earlier batch sub-jobs already committed irreversible metadata changes;
+					// do not leave the parent marked revertible across the pause.
+					job.MarkNonRevertible()
+				}
+				jobCtx.stepOutcome = keepStepOutcome(ver, true, nil)
 				return ver, nil
 			}
-			if err != nil || proxyJob.Error != nil {
-				for j := i - 1; j >= 0; j-- {
-					// TODO if some sub-job is finished, this will empty them
-					// also some sub-job cannot be rollback completely, maybe keep them?
-					job.MultiSchemaInfo.SubJobs[j] = &subJobs[j]
-				}
-				handleRevertibleException(job, sub, proxyJob.Error)
-				// The TableInfo and sub-jobs should be restored
-				// because some schema changes update the transaction aggressively.
-				// TODO this error handling cannot handle below case:
-				// suppose the job is for "alter table t auto_increment = 100, add column c int".
-				// if we fail on "add column c int", the allocator is rebased to 100
-				// which cannot be rollback, but it's table-info.AutoIncID is rollback by below call.
-				// TODO we should also change schema diff of 'ver' if len(actionTypes) > 1.
-				return updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
+			if err != nil || proxyJob.Error != nil || res.panicked {
+				return discardRevertibleSubJobFailure(jobCtx, job, i, prevSnapshotVer, sub, &proxyJob, res)
 			}
 			actionTypes = append(actionTypes, sub.Type)
 		}
 		jobCtx.deferStorageClassTransitionStaging = false
 		if len(actionTypes) > 1 {
-			// only single table schema changes can be put into a multi-schema-change
-			// job except AddForeignKey which is handled separately in the first loop.
-			// so this diff is enough, but it wound be better to accumulate all the diffs,
-			// and then merge them into a single diff.
-			diff := &model.SchemaDiff{
-				Version:        ver,
-				Type:           job.Type,
-				TableID:        job.TableID,
-				SchemaID:       job.SchemaID,
-				SubActionTypes: actionTypes,
+			// Publish every related table updated under the shared schema version.
+			diff.Version = ver
+			diff.SubActionTypes = actionTypes
+			failpoint.InjectCall("beforeSetMultiSchemaDiff", job, &err)
+			if err == nil {
+				err = metaMut.SetSchemaDiff(diff)
 			}
-			SetSchemaDiffForMultiInfos(diff, collectAffectedTableInfosFromInvolving(jobCtx, job)...)
-			if err = metaMut.SetSchemaDiff(diff); err != nil {
-				return ver, err
+			if err != nil {
+				return discardBatch(err)
 			}
 		}
 		if err = w.flushPendingStorageClassTransitions(jobCtx); err != nil {
 			// Staging is part of the same transaction as the TableInfo changes.
-			// Restore the in-memory sub-jobs so the outer worker can roll the
-			// transaction back and retry the whole batch.
-			restoreProcessedSubJobs()
-			return 0, err
+			// Outer stepSavepoint rolls the transaction and job state back so the
+			// whole batch retries cleanly.
+			return discardBatch(err)
 		}
 		// All the sub-jobs are non-revertible.
 		job.MarkNonRevertible()
@@ -218,11 +321,20 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 		}
 		prevSubState := sub.State
 		proxyJob := sub.ToProxyJob(job, i)
-		ver, _, err = w.runOneJobStep(jobCtx, &proxyJob)
+		res := w.runOneJobStep(jobCtx, &proxyJob)
+		ver, err = res.ver, res.err
 		updateParentJobFromProxy(job, &proxyJob)
 		sub.FromProxyJob(&proxyJob, ver)
 		job.ResumeReason = proxyJob.ResumeReason
+		if res.panicked {
+			// Keep irreversible roll-forward work intact even past the error limit
+			// so already-committed non-public metadata is never left behind.
+			err = resolvePanickedSubJobErr(err, errors.New("panic in handling DDL logic"), proxyJob.Error)
+			jobCtx.stepOutcome = discardStepOutcome(err, nil)
+			return 0, err
+		}
 		if promoteProxyKVDiskFullPause(job, sub, prevSubState, &proxyJob) {
+			jobCtx.stepOutcome = keepStepOutcome(ver, true, nil)
 			return ver, nil
 		}
 		return ver, err

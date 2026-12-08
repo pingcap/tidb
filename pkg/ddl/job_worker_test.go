@@ -16,6 +16,7 @@ package ddl_test
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,10 +28,16 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util"
@@ -643,6 +650,15 @@ func TestJobNeedGC(t *testing.T) {
 	require.False(t, ddl.JobNeedGC(job))
 	job = &model.Job{Type: model.ActionCreateMaterializedView, State: model.JobStateRollbackDone, TableID: 123}
 	require.True(t, ddl.JobNeedGC(job))
+	job = &model.Job{Version: model.GetJobVerInUse(), Type: model.ActionMViewRefreshOutOfPlaceCutover, State: model.JobStateCancelled}
+	job.FillArgs(&model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{OldMViewID: 123, ShadowTableID: 124})
+	_, err := job.Encode(true)
+	require.NoError(t, err)
+	require.False(t, ddl.JobNeedGC(job))
+	job.FillArgs(&model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{OldMViewID: 123, ShadowTableID: 124, OldMLogID: 125, NewMLogID: 126})
+	_, err = job.Encode(true)
+	require.NoError(t, err)
+	require.True(t, ddl.JobNeedGC(job))
 
 	job = &model.Job{Type: model.ActionMultiSchemaChange, State: model.JobStateDone, MultiSchemaInfo: &model.MultiSchemaInfo{
 		SubJobs: []*model.SubJob{
@@ -671,4 +687,665 @@ func TestJobNeedGC(t *testing.T) {
 			{Type: model.ActionRebaseAutoID, State: model.JobStateCancelled},
 		}}}
 	require.True(t, ddl.JobNeedGC(job))
+}
+
+func withDDLErrorCountLimit(t *testing.T, tk *testkit.TestKit, limit int64) {
+	t.Helper()
+	orig := vardef.GetDDLErrorCountLimit()
+	tk.MustExec(fmt.Sprintf("SET GLOBAL tidb_ddl_error_count_limit = %d", limit))
+	t.Cleanup(func() {
+		tk.MustExec(fmt.Sprintf("SET GLOBAL tidb_ddl_error_count_limit = %d", orig))
+		vardef.SetDDLErrorCountLimit(orig)
+	})
+}
+
+func armDDLStepPanic(t *testing.T, msg string) (*atomic.Bool, *atomic.Int64) {
+	t.Helper()
+	var (
+		armed atomic.Bool
+		hits  atomic.Int64
+	)
+	expr := fmt.Sprintf(`1*panic(%q)`, msg)
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", func() {
+		if armed.Swap(false) {
+			hits.Add(1)
+			require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob", expr))
+		}
+	})
+	t.Cleanup(func() {
+		_ = failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob")
+	})
+	return &armed, &hits
+}
+
+func TestStepSavepointPanicAndErrEntryTooLarge(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("USE test")
+
+	t.Run("panic resets LastSchemaVersion and preserves error count on retry", func(t *testing.T) {
+		tk.MustExec("CREATE TABLE t (a INT)")
+		withDDLErrorCountLimit(t, tk, 2)
+
+		var (
+			mu              sync.Mutex
+			retryOnce       bool
+			retryState      model.JobState
+			retryLastVer    int64
+			retryErrorCount int64
+			jobID           int64
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type != model.ActionAddColumn {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			jobID = job.ID
+			if job.ErrorCount == 1 && !retryOnce {
+				retryOnce = true
+				retryState = job.State
+				retryLastVer = job.LastSchemaVersion
+				retryErrorCount = job.ErrorCount
+			}
+		})
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob", `1*panic("injected step panic")`)
+
+		err := tk.ExecToErr("ALTER TABLE t ADD COLUMN b INT")
+		require.Error(t, err)
+		require.ErrorContains(t, err, "Cancelled DDL job")
+
+		mu.Lock()
+		gotRetryOnce := retryOnce
+		gotRetryState := retryState
+		gotRetryLastVer := retryLastVer
+		gotRetryErrorCount := retryErrorCount
+		gotJobID := jobID
+		mu.Unlock()
+		require.True(t, gotRetryOnce)
+		require.Equal(t, model.JobStateCancelling, gotRetryState)
+		require.Zero(t, gotRetryLastVer)
+		require.Equal(t, int64(1), gotRetryErrorCount)
+
+		historyJob, getErr := ddl.GetHistoryJobByID(tk.Session(), gotJobID)
+		require.NoError(t, getErr)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateCancelled, historyJob.State)
+		require.NotNil(t, historyJob.Error)
+
+		tbl, tblErr := domain.GetDomain(tk.Session()).InfoSchema().TableByName(
+			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+		require.NoError(t, tblErr)
+		require.Len(t, tbl.Meta().Columns, 1)
+		tk.MustExec("CREATE TABLE t_after (id INT)")
+	})
+
+	t.Run("panic exceeding error count limit finalizes directly", func(t *testing.T) {
+		tk.MustExec("CREATE TABLE t2 (a INT)")
+		withDDLErrorCountLimit(t, tk, 0)
+
+		var jobID atomic.Int64
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type == model.ActionAddColumn {
+				jobID.Store(job.ID)
+			}
+		})
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob", `1*panic("injected fatal panic")`)
+
+		err := tk.ExecToErr("ALTER TABLE t2 ADD COLUMN b INT")
+		require.Error(t, err)
+		require.ErrorContains(t, err, "panic in handling DDL logic and error count beyond the limitation 0, cancelled")
+
+		historyJob, getErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, getErr)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateCancelled, historyJob.State)
+		require.Equal(t, int64(1), historyJob.ErrorCount)
+		require.NotNil(t, historyJob.Error)
+		require.Zero(t, historyJob.LastSchemaVersion)
+		require.Positive(t, historyJob.BinlogInfo.FinishedTS)
+
+		tbl, tblErr := domain.GetDomain(tk.Session()).InfoSchema().TableByName(
+			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t2"))
+		require.NoError(t, tblErr)
+		require.Len(t, tbl.Meta().Columns, 1)
+	})
+
+	t.Run("ErrEntryTooLarge after restored entry baseline preserves RawArgs", func(t *testing.T) {
+		tk.MustExec("CREATE TABLE t4 (a INT)")
+		withDDLErrorCountLimit(t, tk, 2)
+
+		var (
+			jobID        atomic.Int64
+			entryRawArgs atomic.Value
+			injectedOnce atomic.Bool
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type != model.ActionAddColumn {
+				return
+			}
+			jobID.Store(job.ID)
+			if len(job.RawArgs) > 0 && entryRawArgs.Load() == nil {
+				entryRawArgs.Store(append([]byte(nil), job.RawArgs...))
+			}
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", func(job *model.Job) {
+			if job.ID == jobID.Load() && !injectedOnce.Swap(true) {
+				require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/ddl/mockErrEntrySizeTooLarge", "1*return(true)"))
+			}
+		})
+		t.Cleanup(func() {
+			_ = failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/mockErrEntrySizeTooLarge")
+		})
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob", `1*panic("injected step panic")`)
+
+		err := tk.ExecToErr("ALTER TABLE t4 ADD COLUMN b INT")
+		require.Error(t, err)
+		require.True(t, injectedOnce.Load())
+
+		historyJob, getErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, getErr)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateCancelled, historyJob.State)
+		require.True(t, kv.ErrEntryTooLarge.Equal(historyJob.Error), "%v", historyJob.Error)
+		require.Zero(t, historyJob.LastSchemaVersion)
+		rawArgs, ok := entryRawArgs.Load().([]byte)
+		require.True(t, ok)
+		require.NotEmpty(t, rawArgs)
+		require.NotEqual(t, "null", string(historyJob.RawArgs))
+		require.Equal(t, string(rawArgs), string(historyJob.RawArgs))
+		require.Positive(t, historyJob.BinlogInfo.FinishedTS)
+	})
+
+	runNearLimitCancelledHistoryCase := func(
+		t *testing.T,
+		tblName string,
+		errLimit int64,
+		fpName string,
+		fpExpr string,
+		checkErr func(t *testing.T, err error, histErr error),
+	) {
+		defer config.RestoreFunc()()
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.EnableStorageClass = true
+		})
+		tk.MustExec("CREATE TABLE " + tblName + " (a INT)")
+		withDDLErrorCountLimit(t, tk, errLimit)
+
+		origLimit := kv.TxnEntrySizeLimit.Load()
+		t.Cleanup(func() {
+			kv.TxnEntrySizeLimit.Store(origLimit)
+		})
+
+		var (
+			jobID        atomic.Int64
+			stepAttempts atomic.Int64
+			limitArmed   atomic.Bool
+			snapErr      error
+			mu           sync.Mutex
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(jobW *model.JobW) {
+			if jobW.Job.Type != model.ActionModifyEngineAttribute || jobW.Job.TableName != tblName {
+				return
+			}
+			jobID.Store(jobW.Job.ID)
+			stepAttempts.Add(1)
+			if !limitArmed.Swap(true) {
+				jobKey := tablecodec.EncodeRowKeyWithHandle(metadef.TiDBDDLJobTableID, kv.IntHandle(jobW.Job.ID))
+				val, err := store.GetSnapshot(kv.MaxVersion).Get(context.Background(), jobKey)
+				mu.Lock()
+				snapErr = err
+				mu.Unlock()
+				if err == nil {
+					// Leave tight headroom above the submitted job entry so error
+					// accounting pushes both the active-job update and preserved-args
+					// history writes past the real unionstore entry size limit.
+					kv.TxnEntrySizeLimit.Store(uint64(len(jobKey) + len(val.Value) + 12))
+				}
+			}
+		})
+		testfailpoint.Enable(t, fpName, fpExpr)
+
+		payload := fmt.Sprintf(`{"storage_class":"IA","pad":"%s"}`, strings.Repeat("a", 32*1024))
+		err := tk.ExecToErr(fmt.Sprintf("ALTER TABLE %s ENGINE_ATTRIBUTE = '%s'", tblName, payload))
+
+		mu.Lock()
+		gotSnapErr := snapErr
+		mu.Unlock()
+		require.NoError(t, gotSnapErr)
+		require.True(t, limitArmed.Load())
+		require.Equal(t, int64(1), stepAttempts.Load(), "near-limit cancellation must complete in one bounded step")
+
+		historyJob, getErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, getErr)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateCancelled, historyJob.State)
+		require.Equal(t, "null", string(historyJob.RawArgs))
+		require.Positive(t, historyJob.BinlogInfo.FinishedTS)
+		checkErr(t, err, historyJob.Error)
+
+		rows := tk.MustQuery(fmt.Sprintf("SELECT job_meta FROM mysql.tidb_ddl_history WHERE job_id = %d", jobID.Load())).Rows()
+		require.Len(t, rows, 1)
+		tableHistoryJob := &model.Job{}
+		require.NoError(t, tableHistoryJob.Decode([]byte(rows[0][0].(string))))
+		require.Equal(t, model.JobStateCancelled, tableHistoryJob.State)
+		require.Equal(t, "null", string(tableHistoryJob.RawArgs))
+
+		tbl, tblErr := domain.GetDomain(tk.Session()).InfoSchema().TableByName(
+			context.Background(), ast.NewCIStr("test"), ast.NewCIStr(tblName))
+		require.NoError(t, tblErr)
+		require.Empty(t, tbl.Meta().EngineAttribute)
+	}
+
+	t.Run("near-limit RawArgs falls back to cleared args on updateDDLJob ErrEntryTooLarge", func(t *testing.T) {
+		runNearLimitCancelledHistoryCase(
+			t,
+			"t_near_limit_update",
+			2,
+			"github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr",
+			"1*return(1)",
+			func(t *testing.T, err error, histErr error) {
+				require.True(t, kv.ErrEntryTooLarge.Equal(err), "%v", err)
+				require.True(t, kv.ErrEntryTooLarge.Equal(histErr), "%v", histErr)
+			},
+		)
+	})
+
+	t.Run("near-limit RawArgs falls back to cleared args on direct finalize", func(t *testing.T) {
+		runNearLimitCancelledHistoryCase(
+			t,
+			"t_near_limit_direct",
+			0,
+			"github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob",
+			`1*panic("injected near-limit step panic")`,
+			func(t *testing.T, err error, histErr error) {
+				require.ErrorContains(t, err, "panic in handling DDL logic and error count beyond the limitation 0, cancelled")
+				require.ErrorContains(t, histErr, "panic in handling DDL logic and error count beyond the limitation 0, cancelled")
+			},
+		)
+	})
+
+	t.Run("near-limit cancelled rename table remains listable", func(t *testing.T) {
+		dbName := "db_near_limit_rename_" + strings.Repeat("d", 36)
+		srcTbl := "t_rename_src"
+		dstTbl := "t_rename_dst_" + strings.Repeat("n", 44)
+		tk.MustExec("CREATE DATABASE " + dbName)
+		t.Cleanup(func() {
+			tk.MustExec("DROP DATABASE IF EXISTS " + dbName)
+		})
+		tk.MustExec("USE " + dbName)
+		t.Cleanup(func() {
+			tk.MustExec("USE test")
+		})
+		tk.MustExec("CREATE TABLE " + srcTbl + " (a INT)")
+		withDDLErrorCountLimit(t, tk, 0)
+
+		origLimit := kv.TxnEntrySizeLimit.Load()
+		t.Cleanup(func() {
+			kv.TxnEntrySizeLimit.Store(origLimit)
+		})
+
+		var (
+			jobID      atomic.Int64
+			limitArmed atomic.Bool
+			snapErr    error
+			mu         sync.Mutex
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(jobW *model.JobW) {
+			if jobW.Job.Type != model.ActionRenameTable || jobW.Job.TableName != srcTbl {
+				return
+			}
+			jobID.Store(jobW.Job.ID)
+			if !limitArmed.Swap(true) {
+				jobKey := tablecodec.EncodeRowKeyWithHandle(metadef.TiDBDDLJobTableID, kv.IntHandle(jobW.Job.ID))
+				val, err := store.GetSnapshot(kv.MaxVersion).Get(context.Background(), jobKey)
+				mu.Lock()
+				snapErr = err
+				mu.Unlock()
+				if err == nil {
+					// Leave headroom below the error+history metadata growth so
+					// AddHistoryDDLJob hits ErrEntryTooLarge with full RenameTableArgs
+					// and succeeds once RawArgs is compacted to null.
+					kv.TxnEntrySizeLimit.Store(uint64(len(jobKey) + len(val.Value) + 64))
+				}
+			}
+		})
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob", `1*panic("injected rename step panic")`)
+
+		renameSQL := fmt.Sprintf("/* %s */ RENAME TABLE %s TO %s", strings.Repeat("q", 32*1024), srcTbl, dstTbl)
+		err := tk.ExecToErr(renameSQL)
+		kv.TxnEntrySizeLimit.Store(origLimit)
+
+		mu.Lock()
+		gotSnapErr := snapErr
+		mu.Unlock()
+		require.NoError(t, gotSnapErr)
+		require.True(t, limitArmed.Load())
+		require.ErrorContains(t, err, "panic in handling DDL logic and error count beyond the limitation 0, cancelled")
+
+		historyJob, getErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, getErr)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateCancelled, historyJob.State)
+		require.Equal(t, "null", string(historyJob.RawArgs))
+		require.NotNil(t, historyJob.BinlogInfo)
+		require.Nil(t, historyJob.BinlogInfo.TableInfo)
+		gotArgs, argErr := model.GetRenameTableArgs(historyJob)
+		if historyJob.Version == model.JobVersion2 {
+			require.Error(t, argErr)
+			require.Nil(t, gotArgs)
+		} else {
+			require.NoError(t, argErr)
+			require.NotNil(t, gotArgs)
+			require.Empty(t, gotArgs.NewTableName.L)
+		}
+
+		histRows := tk.MustQuery(fmt.Sprintf("SELECT job_meta FROM mysql.tidb_ddl_history WHERE job_id = %d", jobID.Load())).Rows()
+		require.Len(t, histRows, 1)
+		tableHistoryJob := &model.Job{}
+		require.NoError(t, tableHistoryJob.Decode([]byte(histRows[0][0].(string))))
+		require.Equal(t, model.JobStateCancelled, tableHistoryJob.State)
+		require.Equal(t, "null", string(tableHistoryJob.RawArgs))
+
+		jobIDStr := strconv.FormatInt(jobID.Load(), 10)
+		showRows := tk.MustQuery("ADMIN SHOW DDL JOBS 10").Rows()
+		foundInShow := false
+		for _, row := range showRows {
+			if row[0] == jobIDStr {
+				foundInShow = true
+				require.Equal(t, dbName, row[1])
+				require.Equal(t, srcTbl, row[2])
+				require.Equal(t, "rename table", row[3])
+				require.Equal(t, "cancelled", row[11])
+			}
+		}
+		require.True(t, foundInShow, "cancelled rename job %d not found in ADMIN SHOW DDL JOBS", jobID.Load())
+
+		tk.MustQuery(fmt.Sprintf(
+			"SELECT JOB_ID, DB_NAME, TABLE_NAME, JOB_TYPE, STATE FROM INFORMATION_SCHEMA.DDL_JOBS WHERE JOB_ID = %d",
+			jobID.Load(),
+		)).Check(testkit.RowsWithSep("|", fmt.Sprintf("%s|%s|%s|rename table|cancelled", jobIDStr, dbName, srcTbl)))
+		tk.MustQuery(fmt.Sprintf(
+			"SELECT JOB_ID, DB_NAME, TABLE_NAME, JOB_TYPE, STATE FROM INFORMATION_SCHEMA.DDL_JOBS WHERE DB_NAME = '%s' AND TABLE_NAME = '%s' AND JOB_TYPE = 'rename table'",
+			dbName, srcTbl,
+		)).Check(testkit.RowsWithSep("|", fmt.Sprintf("%s|%s|%s|rename table|cancelled", jobIDStr, dbName, srcTbl)))
+	})
+}
+
+func TestMultiSchemaRollbackSubJobPanicAdvancesAndFinishes(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("USE test")
+	tk.MustExec("CREATE TABLE t (id INT, c1 INT)")
+	tk.MustExec("INSERT INTO t VALUES (1, 1), (2, 1)")
+
+	// A transient panic must leave both an active rollback and a pending
+	// rollback conversion eligible to finish cleanup.
+	armOnRunStep, _ := armDDLStepPanic(t, "injected rollback panic")
+	var (
+		mu               sync.Mutex
+		jobID            int64
+		panicStage       int
+		sawSub0Panic     atomic.Bool
+		sawSub0Cancelled atomic.Bool
+	)
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if job.Type != model.ActionMultiSchemaChange {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		jobID = job.ID
+		if !job.IsRollingback() || job.MultiSchemaInfo == nil || len(job.MultiSchemaInfo.SubJobs) != 2 {
+			return
+		}
+		sub0 := job.MultiSchemaInfo.SubJobs[0]
+		sub1 := job.MultiSchemaInfo.SubJobs[1]
+		if sub0.State == model.JobStateCancelled {
+			sawSub0Cancelled.Store(true)
+		}
+		switch panicStage {
+		case 0:
+			if sub1.State == model.JobStateRollingback {
+				panicStage = 1
+				armOnRunStep.Store(true)
+			}
+		case 1:
+			if sub1.IsFinished() && sub0.State == model.JobStateCancelling {
+				panicStage = 2
+				sawSub0Panic.Store(true)
+				armOnRunStep.Store(true)
+			}
+		}
+	})
+
+	err := tk.ExecToErr("ALTER TABLE t ADD COLUMN c2 INT, ADD UNIQUE INDEX idx(c1)")
+	require.Error(t, err)
+	mu.Lock()
+	gotPanicStage := panicStage
+	gotJobID := jobID
+	mu.Unlock()
+	require.Equal(t, 2, gotPanicStage)
+	require.True(t, sawSub0Panic.Load())
+	require.False(t, sawSub0Cancelled.Load(), "transient panic in Cancelling must not skip rollback")
+
+	// Verify durable TableInfo contains no residual c2 column, including non-public columns.
+	is := domain.GetDomain(tk.Session()).InfoSchema()
+	dbInfo, ok := is.SchemaByName(ast.NewCIStr("test"))
+	require.True(t, ok)
+	tbl, tblErr := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, tblErr)
+	require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(_ context.Context, txn kv.Transaction) error {
+		durableTbl, getErr := meta.NewMutator(txn).GetTable(dbInfo.ID, tbl.Meta().ID)
+		require.NoError(t, getErr)
+		require.NotNil(t, durableTbl)
+		for _, col := range durableTbl.Columns {
+			require.NotEqual(t, "c2", col.Name.L, "unexpected column %s in state %s", col.Name.O, col.State)
+		}
+		require.Len(t, durableTbl.Columns, 2)
+		require.Empty(t, durableTbl.Indices, "rollback must remove the non-public unique index")
+		return nil
+	}))
+
+	historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), gotJobID)
+	require.NoError(t, histErr)
+	require.NotNil(t, historyJob)
+	require.Equal(t, model.JobStateRollbackDone, historyJob.State)
+	require.NotNil(t, historyJob.Error)
+	require.Len(t, historyJob.MultiSchemaInfo.SubJobs, 2)
+	require.Equal(t, model.JobStateRollbackDone, historyJob.MultiSchemaInfo.SubJobs[0].State)
+	require.Equal(t, model.JobStateRollbackDone, historyJob.MultiSchemaInfo.SubJobs[1].State)
+	tk.MustExec("ADMIN CHECK TABLE t")
+	// A subsequent ADD INDEX must build its own definition with the reused name.
+	tk.MustExec("ALTER TABLE t ADD INDEX idx(id)")
+	tk.MustQuery("SELECT column_name, non_unique FROM information_schema.statistics " +
+		"WHERE table_schema = 'test' AND table_name = 't' AND index_name = 'idx'").
+		Check(testkit.Rows("id 1"))
+}
+
+func TestMultiSchemaPanicRecoveryAndCancellation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("USE test")
+
+	originalWait := ddl.GetWaitTimeWhenErrorOccurred()
+	ddl.SetWaitTimeWhenErrorOccurred(time.Millisecond)
+	t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(originalWait) })
+
+	t.Run("cancelling rollback sub-job panics past error count limit still completes cleanup", func(t *testing.T) {
+		tk.MustExec("CREATE TABLE t2 (id INT, c1 INT)")
+		tk.MustExec("INSERT INTO t2 VALUES (1, 1), (2, 1)")
+		withDDLErrorCountLimit(t, tk, 2)
+
+		armOnRunStep, cancellingPanics := armDDLStepPanic(t, "injected cancelling panic past limit")
+		var (
+			jobID        atomic.Int64
+			armedPanics  atomic.Int64
+			sawOverLimit atomic.Bool
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type != model.ActionMultiSchemaChange {
+				return
+			}
+			jobID.Store(job.ID)
+			if job.IsRollingback() && job.MultiSchemaInfo != nil && len(job.MultiSchemaInfo.SubJobs) == 2 {
+				if job.MultiSchemaInfo.SubJobs[1].IsFinished() && job.MultiSchemaInfo.SubJobs[0].State == model.JobStateCancelling {
+					if job.ErrorCount > 2 {
+						sawOverLimit.Store(true)
+					}
+					if armedPanics.Add(1) <= 3 {
+						armOnRunStep.Store(true)
+					}
+				}
+			}
+		})
+
+		err := tk.ExecToErr("ALTER TABLE t2 ADD COLUMN c2 INT, ADD UNIQUE INDEX idx(c1)")
+		require.Error(t, err)
+		require.Equal(t, int64(3), cancellingPanics.Load())
+		require.True(t, sawOverLimit.Load(), "pending Cancelling sub-job must stay retryable past error count limit")
+
+		is := domain.GetDomain(tk.Session()).InfoSchema()
+		dbInfo, ok := is.SchemaByName(ast.NewCIStr("test"))
+		require.True(t, ok)
+		tbl, tblErr := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t2"))
+		require.NoError(t, tblErr)
+		require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(_ context.Context, txn kv.Transaction) error {
+			durableTbl, getErr := meta.NewMutator(txn).GetTable(dbInfo.ID, tbl.Meta().ID)
+			require.NoError(t, getErr)
+			require.NotNil(t, durableTbl)
+			for _, col := range durableTbl.Columns {
+				require.NotEqual(t, "c2", col.Name.L, "unexpected column %s in state %s", col.Name.O, col.State)
+			}
+			require.Len(t, durableTbl.Columns, 2)
+			require.Empty(t, durableTbl.Indices)
+			return nil
+		}))
+
+		historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, histErr)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateRollbackDone, historyJob.State)
+		require.NotNil(t, historyJob.Error)
+		require.Greater(t, historyJob.ErrorCount, int64(2))
+		require.Equal(t, model.JobStateRollbackDone, historyJob.MultiSchemaInfo.SubJobs[0].State)
+		require.Equal(t, model.JobStateRollbackDone, historyJob.MultiSchemaInfo.SubJobs[1].State)
+		tk.MustExec("ADMIN CHECK TABLE t2")
+	})
+
+	t.Run("non-revertible sub-job panics past error count limit still rolls forward", func(t *testing.T) {
+		tk.MustExec("CREATE TABLE t4 (id INT PRIMARY KEY, c1 INT, INDEX idx_c1(c1))")
+		tk.MustExec("INSERT INTO t4 VALUES (1, 10), (2, 20)")
+		withDDLErrorCountLimit(t, tk, 2)
+
+		armOnRunStep, panicHits := armDDLStepPanic(t, "injected non-revertible panic past limit")
+		var (
+			jobID        atomic.Int64
+			armedPanics  atomic.Int64
+			sawOverLimit atomic.Bool
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type != model.ActionMultiSchemaChange {
+				return
+			}
+			jobID.Store(job.ID)
+			if job.MultiSchemaInfo != nil && !job.MultiSchemaInfo.Revertible {
+				if job.ErrorCount > 2 {
+					sawOverLimit.Store(true)
+				}
+				if armedPanics.Add(1) <= 3 {
+					armOnRunStep.Store(true)
+				}
+			}
+		})
+
+		tk.MustExec("ALTER TABLE t4 DROP COLUMN c1, COMMENT = 'done'")
+		require.Equal(t, int64(3), panicHits.Load())
+		require.True(t, sawOverLimit.Load(), "non-revertible job must stay retryable past error count limit")
+
+		is := domain.GetDomain(tk.Session()).InfoSchema()
+		dbInfo, ok := is.SchemaByName(ast.NewCIStr("test"))
+		require.True(t, ok)
+		tbl, tblErr := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t4"))
+		require.NoError(t, tblErr)
+		require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(_ context.Context, txn kv.Transaction) error {
+			durableTbl, getErr := meta.NewMutator(txn).GetTable(dbInfo.ID, tbl.Meta().ID)
+			require.NoError(t, getErr)
+			require.NotNil(t, durableTbl)
+			require.Len(t, durableTbl.Columns, 1)
+			require.Equal(t, "id", durableTbl.Columns[0].Name.L)
+			require.Empty(t, durableTbl.Indices)
+			require.Equal(t, "done", durableTbl.Comment)
+			return nil
+		}))
+
+		historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, histErr)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateSynced, historyJob.State)
+		require.Equal(t, int64(3), historyJob.ErrorCount)
+		tk.MustExec("ADMIN CHECK TABLE t4")
+	})
+
+	t.Run("cancelled engine attribute job retains RawArgs in history", func(t *testing.T) {
+		defer config.RestoreFunc()()
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.EnableStorageClass = true
+		})
+		tk.MustExec("CREATE TABLE t5 (id INT PRIMARY KEY)")
+		withDDLErrorCountLimit(t, tk, 0)
+
+		var jobID atomic.Int64
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type == model.ActionModifyEngineAttribute {
+				jobID.Store(job.ID)
+			}
+		})
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob", `1*panic("injected engine attribute cancel panic")`)
+
+		err := tk.ExecToErr(`ALTER TABLE t5 ENGINE_ATTRIBUTE='{"storage_class":"IA"}'`)
+		require.Error(t, err)
+		historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, histErr)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateCancelled, historyJob.State)
+		args, argErr := model.GetModifyTableEngineAttributeArgs(historyJob)
+		require.NoError(t, argErr)
+		require.Equal(t, `{"storage_class":"IA"}`, args.EngineAttribute)
+	})
+
+	t.Run("batch error restores BinlogInfo without leaking uncommitted snapshot", func(t *testing.T) {
+		tk.MustExec("CREATE TABLE t6 (id INT, c1 INT, INDEX idx_c1(c1))")
+
+		var (
+			jobID    atomic.Int64
+			injected atomic.Bool
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type == model.ActionMultiSchemaChange {
+				jobID.Store(job.ID)
+			}
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterBatchedMultiSchemaParentJobUpdate",
+			func(_ *model.Job, proxyJob *model.Job) {
+				if proxyJob.Type == model.ActionModifyTableComment && !injected.Swap(true) {
+					require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob", `1*panic("injected second sub-job batch panic")`))
+				}
+			},
+		)
+		t.Cleanup(func() {
+			_ = failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob")
+		})
+
+		err := tk.ExecToErr("ALTER TABLE t6 COMMENT = 'discarded', RENAME INDEX idx_c1 TO idx_c1_new")
+		require.Error(t, err)
+		require.True(t, injected.Load())
+
+		historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, histErr)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateRollbackDone, historyJob.State)
+		require.Zero(t, historyJob.BinlogInfo.SchemaVersion)
+		require.Nil(t, historyJob.BinlogInfo.TableInfo)
+	})
 }
