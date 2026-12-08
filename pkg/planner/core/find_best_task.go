@@ -1137,9 +1137,8 @@ func isFullIndexMatch(candidate *candidatePath) bool {
 // matchProperty also returns the index columns satisfying SortItems, in sort-item order.
 // Failed matches and the special vector/int-handle paths return no column mapping.
 func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) (property.PhysicalPropMatchResult, []*expression.Column) {
-	// This function may set the two fields below for the PropMatchedNeedMergeSort case, so we reset them here to
-	// avoid leaving the AccessPath with an inconsistent state when there are multiple calls to matchProperty with
-	// different properties.
+	// Range groups belong to the property being matched. Clear any groups
+	// left by a previous match before checking this property.
 	path.GroupedRanges = nil
 	path.GroupByColIdxs = nil
 
@@ -2099,15 +2098,13 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 			continue
 		}
 		if skip != nil {
-			if !matchesSkipScanPath(ds, path, prop) {
-				if path.ForceSkipScan {
+			matched, matchesIgnoringOrder := matchesSkipScan(ds, path, prop)
+			if !matched {
+				if path.ForceSkipScan && !matchesIgnoringOrder {
 					ds.SCtx().GetSessionVars().StmtCtx.SetHintWarning("skip_scan is inapplicable because the index cannot match the skip scan query pattern")
 				}
 				continue
 			}
-			// Keep property matching changes local to this Skip Scan request.
-			pathCopy := *path
-			path = &pathCopy
 		}
 		if len(path.PartialAlternativeIndexPaths) > 0 {
 			// OR normal index merge path, try to determine every index partial path for this property.
@@ -2169,9 +2166,6 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 			currentCandidate = getIndexCandidate(ds, path, prop, readerSchema)
 		}
 		if skip != nil {
-			if currentCandidate.matchPropResult != property.PropMatched {
-				continue
-			}
 			currentCandidate.skipScanPrefixColumnCount = len(prop.SortItems)
 			currentCandidate.skipScanNDV = skipNDV
 			if path.ForceSkipScan {
@@ -2746,25 +2740,92 @@ func estimateSkipScanNDV(ds *logicalop.DataSource, sortItems []property.SortItem
 	return ndv
 }
 
-func matchesSkipScanPath(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) bool {
+// matchesSkipScan checks whether the path can satisfy the required Skip Scan.
+// The second result also accepts a permutation of the grouping columns when
+// the index still satisfies the target column and all other requirements.
+// A Skip Scan request can only match without range grouping.
+func matchesSkipScan(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) (matched, matchesIgnoringOrder bool) {
+	idx := path.Index
 	if path.StoreType != kv.TiKV || path.ForceNoKeepOrder ||
 		path.PartialIndexPaths != nil || len(path.PartialAlternativeIndexPaths) > 0 ||
 		len(path.AccessConds)+len(path.IndexFilters)+len(path.TableFilters) != 0 ||
-		!path.IsFullScanRange(ds.TableInfo) {
-		return false
+		!path.IsFullScanRange(ds.TableInfo) ||
+		idx == nil || idx.Global || idx.MVIndex || idx.ConditionExprString != "" ||
+		idx.Tp != ast.IndexTypeBtree || idx.HasPrefixIndex() ||
+		slices.ContainsFunc(ds.NoSkipScanIndexes, func(name ast.CIStr) bool { return name.L == idx.Name.L }) {
+		return false, false
 	}
-	if !ds.MatchesSkipScanPrefix(path, prop) || (!path.IsTablePath() && !path.IsSingleScan) {
-		return false
+	cols, lengths := path.IdxCols, path.IdxColLens
+	if path.IsTablePath() {
+		if !path.IsCommonHandlePath {
+			return false, false
+		}
+		cols, lengths = ds.CommonHandleCols, ds.CommonHandleLens
+	} else if !path.IsSingleScan {
+		return false, false
 	}
-	idx := path.Index
+
 	n := len(prop.SortItems)
-	if n == len(idx.Columns) && idx.Unique {
-		// A secondary unique key can still have repeated NULL prefixes.
-		return slices.ContainsFunc(idx.Columns, func(col *model.IndexColumn) bool {
-			return !mysql.HasNotNullFlag(ds.TableInfo.Columns[col.Offset].GetFlag())
-		})
+	sameDirection, _ := prop.AllSameOrder()
+	if !sameDirection || n == 0 || n > len(idx.Columns) || n > len(cols) || n > len(lengths) {
+		return false, false
 	}
-	return true
+	if target := prop.SkipScanInfo.TargetCol; target != nil {
+		if n >= len(idx.Columns) || n >= len(cols) || n >= len(lengths) ||
+			cols[n] == nil || lengths[n] != types.UnspecifiedLength || target.VirtualExpr != nil || !target.EqualColumn(cols[n]) {
+			return false, false
+		}
+	} else if n == len(idx.Columns) && idx.Unique {
+		// A secondary unique key can still have repeated NULL prefixes.
+		if !slices.ContainsFunc(idx.Columns, func(col *model.IndexColumn) bool {
+			return !mysql.HasNotNullFlag(ds.TableInfo.Columns[col.Offset].GetFlag())
+		}) {
+			return false, false
+		}
+	}
+
+	groupPositions := make(map[int64]int, n)
+	for i, item := range prop.SortItems {
+		if item.Col.VirtualExpr != nil {
+			return false, false
+		}
+		groupPositions[item.Col.UniqueID] = i
+	}
+	var reordered []property.SortItem
+	for i, col := range cols[:n] {
+		if col == nil || lengths[i] != types.UnspecifiedLength {
+			return false, false
+		}
+		position, ok := groupPositions[col.UniqueID]
+		if !ok {
+			return false, false
+		}
+		delete(groupPositions, col.UniqueID)
+		if position != i {
+			if reordered == nil {
+				reordered = slices.Clone(prop.SortItems)
+			}
+			reordered[i] = prop.SortItems[position]
+		}
+	}
+	sortProp := prop
+	if reordered != nil {
+		sortProp = prop.CloneEssentialFields()
+		sortProp.SortItems = reordered
+		sortProp.SkipScanInfo = prop.SkipScanInfo
+	}
+	result, matchedCols := matchProperty(ds, path, sortProp)
+	if result != property.PropMatched || len(matchedCols) != n {
+		return false, false
+	}
+	// The normal sort matcher can skip constant columns or use implicit handles.
+	// Skip Scan requires the matched columns to be the declared leftmost prefix.
+	for i, col := range matchedCols {
+		if col == nil || !col.EqualColumn(cols[i]) {
+			return false, false
+		}
+	}
+	return reordered == nil, true
 }
 
 // applySkipScanToCopTask applies Skip Scan metadata before the reader inherits scan statistics.

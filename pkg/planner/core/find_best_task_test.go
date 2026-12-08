@@ -266,6 +266,7 @@ func testSkipScanHintDoesNotEnforceOrder(t *testing.T) {
 	agg.SetSchema(schema)
 	agg.SetStats(stats)
 	agg.SetChildren(ds)
+	agg.PossibleProperties.Orders = [][]*expression.Column{{a, b}}
 
 	// The hinted scan can satisfy GROUP BY a, b but cannot deliver ORDER BY b, a.
 	skipProp := property.NewPhysicalProperty(property.RootTaskType, schema.Columns, false, math.MaxFloat64, false)
@@ -277,6 +278,7 @@ func testSkipScanHintDoesNotEnforceOrder(t *testing.T) {
 	scanTask := &physicalop.RootTask{}
 	scanTask.SetPlan(scan)
 	ds.StoreTask(skipProp, scanTask)
+	ds.StoreTask(skipProp.CloneEssentialFields(), base.InvalidTask)
 	unordered := &property.PhysicalProperty{ExpectedCnt: math.MaxFloat64, NoCopPushDown: true}
 	ds.StoreTask(unordered, base.InvalidTask)
 	task, err := physicalop.FindBestTask(agg, unordered)

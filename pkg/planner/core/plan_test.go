@@ -374,28 +374,50 @@ func TestSkipScanHints(t *testing.T) {
 	t.Run("grouping order", func(t *testing.T) {
 		tk.MustExec("set tidb_opt_index_scan_cost_factor=default")
 		t.Cleanup(func() { tk.MustExec("set tidb_opt_index_scan_cost_factor=1000") })
-		tk.MustExec("create table skip_order(a int, b int, n int, key idx_ab(a,b,n), key idx_ba(b,a,n))")
-		tk.MustExec("insert into skip_order select g, n % 5, n from skip_hints")
+		tk.MustExec("create table skip_order(a int, b int, c int, d int, " +
+			"key idx_ab(a,b,c), key idx_ba(b,a,c), key idx_gap(b,a,d,c), key idx_wrong(a,c,b))")
+		tk.MustExec("insert into skip_order select g, n % 5, n, n % 2 from skip_hints")
 		tk.MustExec("analyze table skip_order")
-		ordered := func(hint, groupBy string) string {
-			return tk.MustQuery("explain format='brief' select /*+ stream_agg() " + hint + " */ a,b,min(n) from skip_order group by " + groupBy).String()
+		ordered := func(hint, agg, orderBy string) string {
+			t.Helper()
+			return tk.MustQuery("explain format='brief' select /*+ stream_agg() " + hint + " */ a,b," + agg +
+				"(c) from skip_order group by a,b" + orderBy).String()
 		}
-		for _, tc := range []struct{ order, matched, rejected string }{{"a,b", "idx_ab", "idx_ba"}, {"b,a", "idx_ba", "idx_ab"}} {
-			for _, hint := range []string{"", "skip_scan(skip_order, " + tc.matched + ")", "skip_scan(skip_order, " + tc.rejected + ")"} {
-				plan := ordered(hint, tc.order)
-				require.Contains(t, plan, "index:"+tc.matched, hint)
-				require.Contains(t, plan, "skip scan:true", hint)
-				if strings.Contains(hint, tc.rejected) {
-					require.Contains(t, warnings(), "skip_scan is inapplicable because the index cannot match the skip scan query pattern")
-				} else {
-					require.NotContains(t, warnings(), "skip_scan")
-				}
+		for _, index := range []string{"idx_ab", "idx_ba"} {
+			for _, hint := range []string{"use_index", "skip_scan"} {
+				plan := ordered(hint+"(skip_order, "+index+")", "min", "")
+				require.Contains(t, plan, "StreamAgg")
+				require.Contains(t, plan, "index:"+index+"(")
+				require.Contains(t, plan, "skip scan:true, prefix column count:2")
+				require.NotContains(t, warnings(), "skip_scan")
 			}
 		}
-		tk.MustExec("alter table skip_order drop index idx_ab")
-		plan := ordered("use_index(skip_order, idx_ba)", "a,b")
-		require.Contains(t, plan, "index:idx_ba")
+		plan := ordered("use_index(skip_order, idx_gap)", "min", "")
+		require.Contains(t, plan, "StreamAgg")
+		require.Contains(t, plan, "IndexFullScan")
+		require.Contains(t, plan, "index:idx_gap(")
+		require.Contains(t, plan, "keep order:true")
 		require.NotContains(t, plan, "skip scan:true")
+		require.NotContains(t, ordered("use_index(skip_order, idx_wrong)", "min", ""), "skip scan:true")
+		for _, index := range []string{"idx_gap", "idx_wrong"} {
+			plan := ordered("skip_scan(skip_order, "+index+")", "min", "")
+			for _, line := range strings.Split(plan, "\n") {
+				if strings.Contains(line, "index:"+index+"(") {
+					require.NotContains(t, line, "skip scan:true")
+				}
+			}
+			require.Contains(t, warnings(), "skip_scan is inapplicable because the index cannot match the skip scan query pattern")
+		}
+
+		plan = ordered("use_index(skip_order, idx_ba)", "max", " order by b desc,a desc")
+		require.Contains(t, plan, "index:idx_ba(")
+		require.Contains(t, plan, "keep order:true, desc")
+		require.Contains(t, plan, "skip scan:true, prefix column count:2")
+		plan = ordered("use_index(skip_order, idx_ba)", "max", " order by b,a")
+		if strings.Contains(plan, "skip scan:true") {
+			require.Contains(t, plan, "keep order:true, desc")
+			require.Contains(t, plan, "Sort")
+		}
 	})
 
 	t.Run("removed data source", func(t *testing.T) {

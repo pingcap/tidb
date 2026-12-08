@@ -437,41 +437,6 @@ func (ds *DataSource) WarnUnavailableSkipScanHint() {
 	ds.SkipScanHint = ""
 }
 
-// MatchesSkipScanPrefix checks the declared index prefix against the strict scan order.
-func (ds *DataSource) MatchesSkipScanPrefix(path *util.AccessPath, prop *property.PhysicalProperty) bool {
-	skip := prop.SkipScanInfo
-	if skip == nil {
-		return false
-	}
-	idx := path.Index
-	if idx == nil || idx.Global || idx.MVIndex || idx.ConditionExprString != "" ||
-		idx.Tp != ast.IndexTypeBtree || idx.HasPrefixIndex() ||
-		(path.IsTablePath() && !path.IsCommonHandlePath) ||
-		slices.ContainsFunc(ds.NoSkipScanIndexes, func(name ast.CIStr) bool { return name.L == idx.Name.L }) {
-		return false
-	}
-	cols, lengths := path.IdxCols, path.IdxColLens
-	if path.IsTablePath() {
-		cols, lengths = ds.CommonHandleCols, ds.CommonHandleLens
-	}
-	n := len(prop.SortItems)
-	required := n
-	if skip.TargetCol != nil {
-		required++
-	}
-	if n == 0 || required > len(idx.Columns) || required > len(cols) || required > len(lengths) {
-		return false
-	}
-	for i, item := range prop.SortItems {
-		col := item.Col
-		if cols[i] == nil || lengths[i] != types.UnspecifiedLength || col.VirtualExpr != nil || !col.EqualColumn(cols[i]) {
-			return false
-		}
-	}
-	return skip.TargetCol == nil || (cols[n] != nil && lengths[n] == types.UnspecifiedLength &&
-		skip.TargetCol.VirtualExpr == nil && skip.TargetCol.EqualColumn(cols[n]))
-}
-
 // ExhaustPhysicalPlans inherits BaseLogicalPlan.LogicalPlan.<14th> implementation.
 
 // ExtractCorrelatedCols implements base.LogicalPlan.<15th> interface.
