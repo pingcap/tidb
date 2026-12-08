@@ -995,7 +995,10 @@ func (b *builtinCastIntAsIntSig) evalInt(ctx EvalContext, row chunk.Row) (res in
 	if isNull || err != nil {
 		return
 	}
-	if b.inUnion && mysql.HasUnsignedFlag(b.tp.GetFlag()) && res < 0 {
+	// Only a signed source can hold a negative value. An unsigned source uses the
+	// same bit pattern for values from 2^63 up, which must be kept.
+	if b.inUnion && mysql.HasUnsignedFlag(b.tp.GetFlag()) &&
+		!mysql.HasUnsignedFlag(b.args[0].GetType(ctx).GetFlag()) && res < 0 {
 		res = 0
 	}
 	return

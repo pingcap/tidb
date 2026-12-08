@@ -151,6 +151,11 @@ func TestUnionBigintUnsignedWithMediumintUnsigned(t *testing.T) {
 		require.True(t, mysql.HasUnsignedFlag(ft.GetFlag()))
 		require.NoError(t, rs.Close())
 	}
+	// The merged type is bigint(22) here, so the bigint arm goes through a cast
+	// to an unsigned type. Values from 2^63 up must survive it.
+	tk.MustExec("insert into t1 values (9223372036854775807), (9223372036854775808), (18446744073709551615)")
+	tk.MustQuery("select c1 from t1 union all select cast(9 as unsigned)").Sort().Check(testkit.Rows(
+		"11453886605805409154", "18446744073709551615", "9", "9223372036854775807", "9223372036854775808"))
 }
 
 func TestNoneAccessPathsFoundByIsolationRead(t *testing.T) {
