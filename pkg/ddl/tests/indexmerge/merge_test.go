@@ -1144,4 +1144,52 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 		require.True(t, insertedDup.Load())
 		tk.MustExec("admin check table t")
 	})
+	t.Run("mdl-off-write-only-insert-on-empty-table", func(t *testing.T) {
+		if kerneltype.IsNextGen() {
+			t.Skip("setting tidb_enable_metadata_lock is not supported in next-gen")
+		}
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tkX := testkit.NewTestKit(t, store)
+		tkX.MustExec("use test")
+		tk.MustExec("set @@global.tidb_enable_metadata_lock = 0")
+		defer tk.MustExec("set @@global.tidb_enable_metadata_lock = 1")
+
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t(a int primary key, b int)")
+
+		var (
+			mu          sync.Mutex
+			callbackErr error
+			inserted    atomic.Bool
+			skipped     atomic.Bool
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterCheckTableReorgCanSkip", func() {
+			skipped.Store(true)
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, _ int64) {
+			if job.SchemaState == model.StateWriteOnly && !inserted.Swap(true) {
+				if err := dom.Reload(); err != nil {
+					mu.Lock()
+					callbackErr = err
+					mu.Unlock()
+					return
+				}
+				if err := execSQL(tkX, "insert into t values (1, 1)"); err != nil {
+					mu.Lock()
+					callbackErr = err
+					mu.Unlock()
+				}
+			}
+		})
+		tk.MustExec("alter table t add index idx(b)")
+		mu.Lock()
+		err := callbackErr
+		mu.Unlock()
+		require.NoError(t, err)
+		require.True(t, inserted.Load())
+		require.False(t, skipped.Load())
+		tk.MustQuery("select b from t use index (idx)").Check(testkit.Rows("1"))
+		tk.MustExec("admin check table t")
+	})
 }

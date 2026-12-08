@@ -1963,14 +1963,27 @@ func checkIfTableReorgWorkCanSkip(
 		// Reorg work has begun.
 		return false
 	}
-	txn, err := sessCtx.Txn(false)
-	validTxn := err == nil && txn != nil && txn.Valid()
-	intest.Assert(validTxn)
-	if !validTxn {
-		logutil.DDLLogger().Warn("check if table is empty failed", zap.Error(err))
-		return false
+	var startTS uint64
+	if !vardef.IsMDLEnabled() {
+		// Without MDL, an async-commit/1PC write-only transaction can become visible
+		// after schema sync; wait before checking emptiness so its row is not missed.
+		delayForAsyncCommit()
+		ver, err := getValidCurrentVersion(store)
+		if err != nil {
+			logutil.DDLLogger().Warn("check if table is empty failed", zap.Error(err))
+			return false
+		}
+		startTS = ver.Ver
+	} else {
+		txn, err := sessCtx.Txn(false)
+		validTxn := err == nil && txn != nil && txn.Valid()
+		intest.Assert(validTxn)
+		if !validTxn {
+			logutil.DDLLogger().Warn("check if table is empty failed", zap.Error(err))
+			return false
+		}
+		startTS = txn.StartTS()
 	}
-	startTS := txn.StartTS()
 	ctx := NewReorgContext()
 	ctx.resourceGroupName = job.ReorgMeta.ResourceGroupName
 	ctx.attachTopProfilingInfo(job.Query)
