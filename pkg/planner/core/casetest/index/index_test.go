@@ -250,6 +250,134 @@ func TestRangeIntersection(t *testing.T) {
 		tk.MustExec("deallocate prepare stmt")
 	})
 
+	t.Run("issue73041", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table k (id int primary key, a varbinary(16), b tinyint, c bigint, d bigint, key abcd(a,b,c,d))")
+		tk.MustExec("insert into k values (1,'k1',0,1,1),(2,'k1',1,1,1),(3,'k5',0,1,1),(4,'k5',0,1,2),(5,'k5',0,2,1),(6,'k5',0,null,1)," +
+			"(7,'k6',0,499,1),(8,'k6',0,500,600499),(9,'k6',0,500,600500),(10,'k6',0,501,1),(11,'k6',0,null,1),(12,'k6',1,1,1),(13,null,0,1,1)")
+		tk.MustExec("create table ki (id int primary key, a int, b int, key ab(a,b))")
+		tk.MustExec("insert into ki values (1,1,5),(2,1,50),(3,3,5),(4,3,10),(5,3,11),(6,3,50),(7,3,null),(8,5,1),(9,5,50),(10,null,1)")
+		// The value of a point is not the stored value of the column for a collation other than binary.
+		tk.MustExec("create table kci (id int primary key, a varchar(16) collate utf8mb4_general_ci, b int, key ab(a,b))")
+		tk.MustExec("insert into kci values (1,'k1',1),(2,'K5',1),(3,'k5',2),(4,'k6',1)")
+		rangesOf := func(tk *testkit.TestKit, query string) string {
+			for _, row := range tk.MustQuery("explain format='brief' " + query).Rows() {
+				if strings.Contains(fmt.Sprint(row[0]), "IndexRangeScan") {
+					info := fmt.Sprint(row[4])
+					start := strings.Index(info, "range:")
+					require.GreaterOrEqual(t, start, 0)
+					return info[start:strings.Index(info, ", keep order:")]
+				}
+			}
+			return ""
+		}
+		cases := []struct {
+			table, index, predicate string
+			// off and on are the ranges with the fix control off and on.
+			off, on string
+		}{
+			// A descending cursor on (a, c, d) with b pinned between a and the cursor columns.
+			{"k", "abcd", "a in ('k1','k5','k6') and b = 0 and ((a < 'k6' or a is null) or (a = 'k6' and b = 0 and (c < 500 or c is null)) or (a = 'k6' and b = 0 and c = 500 and d < 600500))",
+				`range:["k1" 0,"k1" 0], ["k5" 0,"k5" 0], ["k6" 0,"k6" 0]`,
+				`range:["k1" 0,"k1" 0], ["k5" 0,"k5" 0], ["k6" 0 NULL,"k6" 0 500), ["k6" 0 500 -inf,"k6" 0 500 600500)`},
+			// The cursor only removes points.
+			{"k", "abcd", "a in ('k1','k5','k6') and b = 0 and (a < 'k6' or a is null)",
+				`range:["k1" 0,"k1" 0], ["k5" 0,"k5" 0], ["k6" 0,"k6" 0]`,
+				`range:["k1" 0,"k1" 0], ["k5" 0,"k5" 0]`},
+			// An ascending cursor.
+			{"k", "abcd", "a in ('k1','k5','k6') and b = 0 and (a > 'k5' or (a = 'k5' and c > 1) or (a = 'k5' and c = 1 and d > 1))",
+				`range:["k1" 0,"k1" 0], ["k5" 0,"k5" 0], ["k6" 0,"k6" 0]`,
+				`range:("k5" 0 1 1,"k5" 0 1 +inf], ("k5" 0 1,"k5" 0 +inf], ["k6" 0,"k6" 0]`},
+			// The cursor is before or after all the points.
+			{"k", "abcd", "a in ('k1','k5','k6') and b = 0 and (a > 'k0' or (a = 'k0' and c > 1))",
+				`range:["k1" 0,"k1" 0], ["k5" 0,"k5" 0], ["k6" 0,"k6" 0]`,
+				`range:["k1" 0,"k1" 0], ["k5" 0,"k5" 0], ["k6" 0,"k6" 0]`},
+			// Column b is not constrained, so the ranges can't enforce the cursor on c, and the cursor stays a filter.
+			{"k", "abcd", "a in ('k1','k5','k6') and (a > 'k5' or (a = 'k5' and c > 1))",
+				`range:["k1","k1"], ["k5","k5"], ["k6","k6"]`,
+				`range:["k1","k1"], ["k5","k5"], ["k6","k6"]`},
+			{"ki", "ab", "a in (1,3,5) and (a > 3 or (a = 3 and b > 10))",
+				`range:[1,1], [3,3], [5,5]`,
+				`range:(3 10,3 +inf], [5,5]`},
+			{"ki", "ab", "a in (1,3,5) and (a < 3 or a is null or (a = 3 and (b < 11 or b is null)))",
+				`range:[1,1], [3,3], [5,5]`,
+				`range:[1,1], [3 NULL,3 11)`},
+			{"kci", "ab", "a in ('k1','k5','k6') and (a > 'k5' or (a = 'k5' and b > 1))",
+				`range:["\x00K\x001","\x00K\x001"], ["\x00K\x005","\x00K\x005"], ["\x00K\x006","\x00K\x006"]`,
+				`range:["\x00K\x001","\x00K\x001"], ["\x00K\x005","\x00K\x005"], ["\x00K\x006","\x00K\x006"]`},
+		}
+		tkOn := testkit.NewTestKit(t, store)
+		tkOn.MustExec("use test")
+		tkOn.MustExec("set @@tidb_opt_fix_control = '73041:ON'")
+		for _, tt := range cases {
+			query := "select * from " + tt.table + " %s where " + tt.predicate + " order by id"
+			indexed := fmt.Sprintf(query, "force index("+tt.index+")")
+			expected := tk.MustQuery(fmt.Sprintf(query, "ignore index("+tt.index+")")).Rows()
+			require.Equal(t, tt.off, rangesOf(tk, indexed), tt.predicate)
+			require.Equal(t, tt.on, rangesOf(tkOn, indexed), tt.predicate)
+			tk.MustQuery(indexed).Check(expected)
+			for _, quota := range []int{0, 1, 300, 1024} {
+				tkOn.MustExec(fmt.Sprintf("set @@tidb_opt_range_max_size = %d", quota))
+				tkOn.MustQuery(indexed).Check(expected)
+			}
+			tkOn.MustExec("set @@tidb_opt_range_max_size = default")
+		}
+		// No point is left.
+		empty := "select * from k force index(abcd) where a in ('k1','k5') and b = 0 and (a > 'k6' or (a = 'k6' and c > 501))"
+		require.Equal(t, "", rangesOf(tkOn, empty))
+		tkOn.MustQuery(empty).Check(testkit.Rows())
+
+		// The two branches leave comparisons on c that differ only in the collation, and only the first one can be
+		// used for the ranges, so the ranges can't enforce the condition.
+		tk.MustExec("create table kc (id int primary key, a int, c varchar(8), key ac(a,c))")
+		tk.MustExec("insert into kc values (1,1,'b'),(2,3,'b'),(3,3,'B')")
+		collation := "select id from kc force index(ac) where a in (1,3) and ((a = 1 and c = 'b') or (a = 3 and c = 'b' collate utf8mb4_general_ci)) order by id"
+		require.Equal(t, `range:[1,1], [3,3]`, rangesOf(tkOn, collation))
+		tkOn.MustQuery(collation).Check(testkit.Rows("1", "2", "3"))
+
+		// The cursor is an access condition, so a cached plan builds the ranges again for the new values of the
+		// parameters.
+		tkOn.MustExec("prepare stmt from 'select id from k force index(abcd) where a in (?,?,?) and b = 0 and " +
+			"(a > ? or (a = ? and c > ?) or (a = ? and c = ? and d > ?)) order by a, c, d limit 3'")
+		tkOn.MustExec("set @k1='k1', @k5='k5', @k6='k6'")
+		for i, cursor := range []struct{ a, c, d, ranges string }{
+			{"'k1'", "1", "1", `range:("k1" 0 1 1,"k1" 0 1 +inf], ("k1" 0 1,"k1" 0 +inf], ["k5" 0,"k5" 0], ["k6" 0,"k6" 0]`},
+			{"'k0'", "1", "1", `range:["k1" 0,"k1" 0], ["k5" 0,"k5" 0], ["k6" 0,"k6" 0]`},
+			{"'k5'", "1", "2", `range:("k5" 0 1 2,"k5" 0 1 +inf], ("k5" 0 1,"k5" 0 +inf], ["k6" 0,"k6" 0]`},
+			{"'k5'", "2", "1", `range:("k5" 0 2 1,"k5" 0 2 +inf], ("k5" 0 2,"k5" 0 +inf], ["k6" 0,"k6" 0]`},
+			{"'k6'", "499", "1", `range:("k6" 0 499 1,"k6" 0 499 +inf], ("k6" 0 499,"k6" 0 +inf]`},
+			{"'k6'", "500", "600500", `range:("k6" 0 500 600500,"k6" 0 500 +inf], ("k6" 0 500,"k6" 0 +inf]`},
+			{"'k1'", "1", "1", `range:("k1" 0 1 1,"k1" 0 1 +inf], ("k1" 0 1,"k1" 0 +inf], ["k5" 0,"k5" 0], ["k6" 0,"k6" 0]`},
+		} {
+			tkOn.MustExec(fmt.Sprintf("set @a=%s, @c=%s, @d=%s", cursor.a, cursor.c, cursor.d))
+			literal := fmt.Sprintf("select id from k ignore index(abcd) where a in ('k1','k5','k6') and b = 0 and "+
+				"(a > %[1]s or (a = %[1]s and c > %[2]s) or (a = %[1]s and c = %[2]s and d > %[3]s)) order by a, c, d limit 3", cursor.a, cursor.c, cursor.d)
+			tkOn.MustQuery("execute stmt using @k1,@k5,@k6,@a,@a,@c,@a,@c,@d").Check(tk.MustQuery(literal).Rows())
+			if i > 0 {
+				tkOn.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+				tkOn.MustQuery("execute stmt using @k1,@k5,@k6,@a,@a,@c,@a,@c,@d").Check(tk.MustQuery(literal).Rows())
+			}
+			tkProcess := tkOn.Session().ShowProcess()
+			tkOn.Session().SetSessionManager(&testkit.MockSessionManager{PS: []*sessmgr.ProcessInfo{tkProcess}})
+			var executed string
+			for _, row := range tkOn.MustQuery(fmt.Sprintf("explain format = 'brief' for connection %d", tkProcess.ID)).Rows() {
+				if info := fmt.Sprint(row...); strings.Contains(info, "IndexRangeScan") {
+					executed = info[strings.Index(info, "range:"):strings.Index(info, ", keep order:")]
+				}
+			}
+			require.Equal(t, cursor.ranges, executed)
+		}
+		// No point is left for the cursor, so the cached plan is not used.
+		tkOn.MustExec("set @a='k9', @c=1, @d=1")
+		tkOn.MustQuery("execute stmt using @k1,@k5,@k6,@a,@a,@c,@a,@c,@d").Check(testkit.Rows())
+		tkOn.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+		tkOn.MustExec("set @a='k6', @c=500, @d=600499")
+		tkOn.MustQuery("execute stmt using @k1,@k5,@k6,@a,@a,@c,@a,@c,@d").Check(testkit.Rows("9", "10"))
+		tkOn.MustExec("deallocate prepare stmt")
+	})
+
 	testkit.RunTestUnderCascades(t, func(t *testing.T, testKit *testkit.TestKit, cascades, caller string) {
 		testKit.MustExec("use test")
 		testKit.MustExec(`set @@tidb_opt_fix_control = "54337:ON"`)

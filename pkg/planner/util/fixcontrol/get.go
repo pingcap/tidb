@@ -80,6 +80,9 @@ const (
 	// Fix56318 controls whether to do HeavyFunctionOptimize. The HeavyFunctionOptimize eliminate the usage of
 	// the function in TopN operators
 	Fix56318 uint64 = 56318
+	// Fix73041 controls whether to build index ranges for each eq/in point separately when a remaining condition
+	// references the columns of the points, such as the cursor of keyset pagination over an IN list.
+	Fix73041 uint64 = 73041
 )
 
 // GetStr fetches the given key from the fix control map as a string type.
