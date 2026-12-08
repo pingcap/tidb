@@ -334,7 +334,7 @@ pub(crate) fn bootstrapped() -> MetaStore {
         value::serialize_db_info(&mysql).expect("the mysql database encodes"),
     );
     for system_table_name in [
-        tidb_metadef::system_tables_def::NOTIFIER_TABLE_NAME,
+        tidb_metadef::system_tables_def::TIDB_DDL_NOTIFIER_TABLE_NAME,
         "tidb_ddl_job",
         "tidb_ddl_history",
         "tidb_mdl_info",
@@ -3061,7 +3061,7 @@ fn create_table_stages_the_go_notifier_row_in_the_catalog_transaction() {
     let (_, notifier) = catalog
         .table_info_by_name(
             "mysql",
-            tidb_metadef::system_tables_def::NOTIFIER_TABLE_NAME,
+            tidb_metadef::system_tables_def::TIDB_DDL_NOTIFIER_TABLE_NAME,
         )
         .expect("the notifier table is bootstrapped");
     let notifier = notifier.read();
@@ -3178,7 +3178,7 @@ fn notifier_events(
     let (_, notifier) = catalog
         .table_info_by_name(
             "mysql",
-            tidb_metadef::system_tables_def::NOTIFIER_TABLE_NAME,
+            tidb_metadef::system_tables_def::TIDB_DDL_NOTIFIER_TABLE_NAME,
         )
         .expect("the notifier table is bootstrapped");
     let notifier = notifier.read();

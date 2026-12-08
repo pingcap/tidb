@@ -65,6 +65,7 @@ mod dxf_scheduler;
 mod dxf_taskexecutor;
 mod executor_joins_inserts;
 mod explain_explore;
+mod forbidden_ddl_next_gen;
 mod fts_resolve_index;
 mod go_executor_protocol;
 mod import_into_job;

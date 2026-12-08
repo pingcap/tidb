@@ -65,9 +65,9 @@ tidb-parser = { path = "../tidb-parser" }
 tidb-ttl = { path = "../tidb-ttl" }
 tidb-util = { path = "../tidb-util" }
 tidb-vardef = { path = "../tidb-vardef" }
+tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 
 [dev-dependencies]
-tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-exprstatic = { path = "../tidb-exprstatic" }

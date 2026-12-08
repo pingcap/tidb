@@ -50,6 +50,19 @@ pub fn truncate_table_by_name<S: MetaSnapshot>(
         "github.com/pingcap/tidb/pkg/ddl/afterCheckTruncateTableMaterializedViewConstraints",
         &mut stored.id.clone(),
     );
+    if tidb_ddl_build::ddl_executor::is_system_table_in_next_gen(
+        &schema.go_to_lower(),
+        stored.name.lowercase(),
+    ) {
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[format!(
+                "Truncate system table '{}.{}'",
+                schema.go_to_lower(),
+                stored.name.lowercase()
+            )
+            .into()]),
+        ));
+    }
     // Go `TruncateTable` checks under the session's `foreign_key_checks`
     // alone; only the owner's re-check follows `tidb_enable_foreign_key`.
     let fk_check = job_context.foreign_key_checks();

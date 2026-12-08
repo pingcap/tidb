@@ -39,6 +39,22 @@ pub(crate) fn exchange_table_partition_job(
     let (standalone_db_id, standalone) =
         locate_table(&catalog, standalone_schema, standalone_table)?;
     let standalone = standalone.read();
+    // Go: Classic also uses reserved IDs for DDL system tables.
+    let standalone_schema_name = standalone_schema.go_to_lower();
+    if tidb_metadef::is_reserved_id(standalone.id)
+        || tidb_ddl_build::ddl_executor::is_system_table_in_next_gen(
+            &standalone_schema_name,
+            standalone.name.lowercase(),
+        )
+    {
+        return Err(DdlPlanError::from(tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[
+            format!(
+                "Exchange partition on system table '{standalone_schema_name}.{}'",
+                standalone.name.lowercase()
+            )
+            .into(),
+        ])));
+    }
     check_exchange_tables(&partitioned, &standalone)?;
     let partition_name = partition.go_to_lower();
     // Go `tables.FindPartitionByName`.

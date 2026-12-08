@@ -49,6 +49,7 @@ mod tests_compiler_plan_cacheable_checker;
 mod tests_core;
 mod tests_cop_statement_clock;
 mod tests_datetime_year_compare;
+mod tests_ddl_forbidden_next_gen;
 mod tests_ddl_go_checks;
 mod tests_ddl_column_modify;
 mod tests_ddl_metadatalock_mdl;

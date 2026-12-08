@@ -868,8 +868,6 @@ pub const CREATE_TI_DBMVIEW_REFRESH_ALERT_TABLE: &str = r#"CREATE TABLE IF NOT E
 		UPDATE_TIME datetime(6) DEFAULT NULL,
 		PRIMARY KEY(MVIEW_ID))"#;
 
-/// Go `TiDBStorageClassTransitionHistoryTableName`.
-pub const TIDB_STORAGE_CLASS_TRANSITION_HISTORY_TABLE_NAME: &str = "tidb_storage_class_transition_history";
 /// Go `CreateTiDBStorageClassTransitionHistoryTable`: the durable operation
 /// table of the NextGen storage-class transition poller.
 pub const CREATE_TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE: &str = r#"CREATE TABLE IF NOT EXISTS mysql.tidb_storage_class_transition_history (
@@ -891,8 +889,6 @@ pub const CREATE_TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE: &str = r#"CREATE T
 		PRIMARY KEY (table_id, start_ts, direction),
 		KEY idx_state_table_id (state, table_id),
 		KEY idx_finish_time_table_id (finish_time, table_id))"#;
-/// Go master `TiDBMViewFastRefreshSourceInfoTableName`.
-pub const TIDB_MVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_NAME: &str = "tidb_mview_fast_refresh_source_info";
 
 /// Go master `CreateTiDBMViewFastRefreshSourceInfoTable`: each materialized
 /// view's registered input logs. Go master creates it at bootstrap version
@@ -1019,9 +1015,6 @@ pub const CREATE_TI_DBBACKGROUND_SUBTASK_HISTORY_TABLE: &str = r#"create table m
 		key idx_task_key(task_key),
 		key idx_state_update_time(state_update_time))"#;
 
-/// Go `NotifierTableName`.
-pub const NOTIFIER_TABLE_NAME: &str = "tidb_ddl_notifier";
-
 /// Go `CreateTiDBDDLNotifierTable`.
 pub const CREATE_TI_DBDDLNOTIFIER_TABLE: &str = r#"CREATE TABLE mysql.tidb_ddl_notifier (
 		ddl_job_id BIGINT,
@@ -1029,3 +1022,217 @@ pub const CREATE_TI_DBDDLNOTIFIER_TABLE: &str = r#"CREATE TABLE mysql.tidb_ddl_n
 		schema_change LONGBLOB COMMENT 'SchemaChangeEvent at rest',
 		processed_by_flag BIGINT UNSIGNED DEFAULT 0 COMMENT 'flag to mark which subscriber has processed the event',
 		PRIMARY KEY(ddl_job_id, sub_job_id))"#;
+
+/// Go `system_tables_def.go` canonical names shared by bootstrap
+/// definitions and system-object classification.
+/// Go `UserTableName`.
+pub const USER_TABLE_NAME: &str = "user";
+/// Go `PasswordHistoryTableName`.
+pub const PASSWORD_HISTORY_TABLE_NAME: &str = "password_history";
+/// Go `GlobalPrivTableName`.
+pub const GLOBAL_PRIV_TABLE_NAME: &str = "global_priv";
+/// Go `DBTableName`.
+pub const DB_TABLE_NAME: &str = "db";
+/// Go `TablesPrivTableName`.
+pub const TABLES_PRIV_TABLE_NAME: &str = "tables_priv";
+/// Go `ColumnsPrivTableName`.
+pub const COLUMNS_PRIV_TABLE_NAME: &str = "columns_priv";
+/// Go `GlobalVariablesTableName`.
+pub const GLOBAL_VARIABLES_TABLE_NAME: &str = "global_variables";
+/// Go `TiDBTableName`.
+pub const TIDB_TABLE_NAME: &str = "tidb";
+/// Go `HelpTopicTableName`.
+pub const HELP_TOPIC_TABLE_NAME: &str = "help_topic";
+/// Go `StatsMetaTableName`.
+pub const STATS_META_TABLE_NAME: &str = "stats_meta";
+/// Go `StatsHistogramsTableName`.
+pub const STATS_HISTOGRAMS_TABLE_NAME: &str = "stats_histograms";
+/// Go `StatsBucketsTableName`.
+pub const STATS_BUCKETS_TABLE_NAME: &str = "stats_buckets";
+/// Go `GCDeleteRangeTableName`.
+pub const GC_DELETE_RANGE_TABLE_NAME: &str = "gc_delete_range";
+/// Go `GCDeleteRangeDoneTableName`.
+pub const GC_DELETE_RANGE_DONE_TABLE_NAME: &str = "gc_delete_range_done";
+/// Go `StatsFeedbackTableName`.
+pub const STATS_FEEDBACK_TABLE_NAME: &str = "stats_feedback";
+/// Go `RoleEdgesTableName`.
+pub const ROLE_EDGES_TABLE_NAME: &str = "role_edges";
+/// Go `DefaultRolesTableName`.
+pub const DEFAULT_ROLES_TABLE_NAME: &str = "default_roles";
+/// Go `BindInfoTableName`.
+pub const BIND_INFO_TABLE_NAME: &str = "bind_info";
+/// Go `StatsTopNTableName`.
+pub const STATS_TOP_N_TABLE_NAME: &str = "stats_top_n";
+/// Go `ExprPushdownBlacklistTableName`.
+pub const EXPR_PUSHDOWN_BLACKLIST_TABLE_NAME: &str = "expr_pushdown_blacklist";
+/// Go `OptRuleBlacklistTableName`.
+pub const OPT_RULE_BLACKLIST_TABLE_NAME: &str = "opt_rule_blacklist";
+/// Go `StatsExtendedTableName`.
+pub const STATS_EXTENDED_TABLE_NAME: &str = "stats_extended";
+/// Go `StatsFMSketchTableName`.
+pub const STATS_FM_SKETCH_TABLE_NAME: &str = "stats_fm_sketch";
+/// Go `GlobalGrantsTableName`.
+pub const GLOBAL_GRANTS_TABLE_NAME: &str = "global_grants";
+/// Go `CapturePlanBaselinesBlacklistTableName`.
+pub const CAPTURE_PLAN_BASELINES_BLACKLIST_TABLE_NAME: &str = "capture_plan_baselines_blacklist";
+/// Go `ColumnStatsUsageTableName`.
+pub const COLUMN_STATS_USAGE_TABLE_NAME: &str = "column_stats_usage";
+/// Go `TableCacheMetaTableName`.
+pub const TABLE_CACHE_META_TABLE_NAME: &str = "table_cache_meta";
+/// Go `AnalyzeOptionsTableName`.
+pub const ANALYZE_OPTIONS_TABLE_NAME: &str = "analyze_options";
+/// Go `StatsHistoryTableName`.
+pub const STATS_HISTORY_TABLE_NAME: &str = "stats_history";
+/// Go `StatsMetaHistoryTableName`.
+pub const STATS_META_HISTORY_TABLE_NAME: &str = "stats_meta_history";
+/// Go `AnalyzeJobsTableName`.
+pub const ANALYZE_JOBS_TABLE_NAME: &str = "analyze_jobs";
+/// Go `AdvisoryLocksTableName`.
+pub const ADVISORY_LOCKS_TABLE_NAME: &str = "advisory_locks";
+/// Go `PlanReplayerStatusTableName`.
+pub const PLAN_REPLAYER_STATUS_TABLE_NAME: &str = "plan_replayer_status";
+/// Go `PlanReplayerTaskTableName`.
+pub const PLAN_REPLAYER_TASK_TABLE_NAME: &str = "plan_replayer_task";
+/// Go `StatsTableLockedTableName`.
+pub const STATS_TABLE_LOCKED_TABLE_NAME: &str = "stats_table_locked";
+/// Go `TiDBTTLTableStatusTableName`.
+pub const TIDB_TTL_TABLE_STATUS_TABLE_NAME: &str = "tidb_ttl_table_status";
+/// Go `TiDBTTLTaskTableName`.
+pub const TIDB_TTL_TASK_TABLE_NAME: &str = "tidb_ttl_task";
+/// Go `TiDBTTLJobHistoryTableName`.
+pub const TIDB_TTL_JOB_HISTORY_TABLE_NAME: &str = "tidb_ttl_job_history";
+/// Go `TiDBGlobalTaskTableName`.
+pub const TIDB_GLOBAL_TASK_TABLE_NAME: &str = "tidb_global_task";
+/// Go `TiDBGlobalTaskHistoryTableName`.
+pub const TIDB_GLOBAL_TASK_HISTORY_TABLE_NAME: &str = "tidb_global_task_history";
+/// Go `TiDBImportJobsTableName`.
+pub const TIDB_IMPORT_JOBS_TABLE_NAME: &str = "tidb_import_jobs";
+/// Go `TiDBRunawayWatchTableName`.
+pub const TIDB_RUNAWAY_WATCH_TABLE_NAME: &str = "tidb_runaway_watch";
+/// Go `TiDBRunawayQueriesTableName`.
+pub const TIDB_RUNAWAY_QUERIES_TABLE_NAME: &str = "tidb_runaway_queries";
+/// Go `TiDBTimersTableName`.
+pub const TIDB_TIMERS_TABLE_NAME: &str = "tidb_timers";
+/// Go `TiDBRunawayWatchDoneTableName`.
+pub const TIDB_RUNAWAY_WATCH_DONE_TABLE_NAME: &str = "tidb_runaway_watch_done";
+/// Go `DistFrameworkMetaTableName`.
+pub const DIST_FRAMEWORK_META_TABLE_NAME: &str = "dist_framework_meta";
+/// Go `RequestUnitByGroupTableName`.
+pub const REQUEST_UNIT_BY_GROUP_TABLE_NAME: &str = "request_unit_by_group";
+/// Go `TiDBPITRIDMapTableName`.
+pub const TIDB_PITR_ID_MAP_TABLE_NAME: &str = "tidb_pitr_id_map";
+/// Go `TiDBRestoreRegistryTableName`.
+pub const TIDB_RESTORE_REGISTRY_TABLE_NAME: &str = "tidb_restore_registry";
+/// Go `IndexAdvisorResultsTableName`.
+pub const INDEX_ADVISOR_RESULTS_TABLE_NAME: &str = "index_advisor_results";
+/// Go `TiDBKernelOptionsTableName`.
+pub const TIDB_KERNEL_OPTIONS_TABLE_NAME: &str = "tidb_kernel_options";
+/// Go `TiDBWorkloadValuesTableName`.
+pub const TIDB_WORKLOAD_VALUES_TABLE_NAME: &str = "tidb_workload_values";
+/// Go `TiDBMaskingPolicyTableName`.
+pub const TIDB_MASKING_POLICY_TABLE_NAME: &str = "tidb_masking_policy";
+/// Go `TiDBMViewRefreshInfoTableName`.
+pub const TIDB_MVIEW_REFRESH_INFO_TABLE_NAME: &str = "tidb_mview_refresh_info";
+/// Go `TiDBMViewFastRefreshSourceInfoTableName`.
+pub const TIDB_MVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_NAME: &str = "tidb_mview_fast_refresh_source_info";
+/// Go `TiDBMLogPurgeInfoTableName`.
+pub const TIDB_MLOG_PURGE_INFO_TABLE_NAME: &str = "tidb_mlog_purge_info";
+/// Go `TiDBMViewRefreshHistTableName`.
+pub const TIDB_MVIEW_REFRESH_HIST_TABLE_NAME: &str = "tidb_mview_refresh_hist";
+/// Go `TiDBMViewRefreshAlertTableName`.
+pub const TIDB_MVIEW_REFRESH_ALERT_TABLE_NAME: &str = "tidb_mview_refresh_alert";
+/// Go `TiDBMLogPurgeHistTableName`.
+pub const TIDB_MLOG_PURGE_HIST_TABLE_NAME: &str = "tidb_mlog_purge_hist";
+/// Go `TiDBStorageClassTransitionHistoryTableName`.
+pub const TIDB_STORAGE_CLASS_TRANSITION_HISTORY_TABLE_NAME: &str = "tidb_storage_class_transition_history";
+/// Go `TiDBDDLJobTableName`.
+pub const TIDB_DDL_JOB_TABLE_NAME: &str = "tidb_ddl_job";
+/// Go `TiDBDDLReorgTableName`.
+pub const TIDB_DDL_REORG_TABLE_NAME: &str = "tidb_ddl_reorg";
+/// Go `TiDBDDLHistoryTableName`.
+pub const TIDB_DDL_HISTORY_TABLE_NAME: &str = "tidb_ddl_history";
+/// Go `TiDBMDLInfoTableName`.
+pub const TIDB_MDL_INFO_TABLE_NAME: &str = "tidb_mdl_info";
+/// Go `TiDBBackgroundSubtaskTableName`.
+pub const TIDB_BACKGROUND_SUBTASK_TABLE_NAME: &str = "tidb_background_subtask";
+/// Go `TiDBBackgroundSubtaskHistoryTableName`.
+pub const TIDB_BACKGROUND_SUBTASK_HISTORY_TABLE_NAME: &str = "tidb_background_subtask_history";
+/// Go `TiDBDDLNotifierTableName`.
+pub const TIDB_DDL_NOTIFIER_TABLE_NAME: &str = "tidb_ddl_notifier";
+
+/// Go `builtinMySQLTableNames`: built-in tables, independent of their IDs.
+const BUILTIN_MYSQL_TABLE_NAMES: &[&str] = &[
+    USER_TABLE_NAME,
+    PASSWORD_HISTORY_TABLE_NAME,
+    GLOBAL_PRIV_TABLE_NAME,
+    DB_TABLE_NAME,
+    TABLES_PRIV_TABLE_NAME,
+    COLUMNS_PRIV_TABLE_NAME,
+    GLOBAL_VARIABLES_TABLE_NAME,
+    TIDB_TABLE_NAME,
+    HELP_TOPIC_TABLE_NAME,
+    STATS_META_TABLE_NAME,
+    STATS_HISTOGRAMS_TABLE_NAME,
+    STATS_BUCKETS_TABLE_NAME,
+    GC_DELETE_RANGE_TABLE_NAME,
+    GC_DELETE_RANGE_DONE_TABLE_NAME,
+    STATS_FEEDBACK_TABLE_NAME,
+    ROLE_EDGES_TABLE_NAME,
+    DEFAULT_ROLES_TABLE_NAME,
+    BIND_INFO_TABLE_NAME,
+    STATS_TOP_N_TABLE_NAME,
+    EXPR_PUSHDOWN_BLACKLIST_TABLE_NAME,
+    OPT_RULE_BLACKLIST_TABLE_NAME,
+    STATS_EXTENDED_TABLE_NAME,
+    STATS_FM_SKETCH_TABLE_NAME,
+    GLOBAL_GRANTS_TABLE_NAME,
+    CAPTURE_PLAN_BASELINES_BLACKLIST_TABLE_NAME,
+    COLUMN_STATS_USAGE_TABLE_NAME,
+    TABLE_CACHE_META_TABLE_NAME,
+    ANALYZE_OPTIONS_TABLE_NAME,
+    STATS_HISTORY_TABLE_NAME,
+    STATS_META_HISTORY_TABLE_NAME,
+    ANALYZE_JOBS_TABLE_NAME,
+    ADVISORY_LOCKS_TABLE_NAME,
+    PLAN_REPLAYER_STATUS_TABLE_NAME,
+    PLAN_REPLAYER_TASK_TABLE_NAME,
+    STATS_TABLE_LOCKED_TABLE_NAME,
+    TIDB_TTL_TABLE_STATUS_TABLE_NAME,
+    TIDB_TTL_TASK_TABLE_NAME,
+    TIDB_TTL_JOB_HISTORY_TABLE_NAME,
+    TIDB_GLOBAL_TASK_TABLE_NAME,
+    TIDB_GLOBAL_TASK_HISTORY_TABLE_NAME,
+    TIDB_IMPORT_JOBS_TABLE_NAME,
+    TIDB_RUNAWAY_WATCH_TABLE_NAME,
+    TIDB_RUNAWAY_QUERIES_TABLE_NAME,
+    TIDB_TIMERS_TABLE_NAME,
+    TIDB_RUNAWAY_WATCH_DONE_TABLE_NAME,
+    DIST_FRAMEWORK_META_TABLE_NAME,
+    REQUEST_UNIT_BY_GROUP_TABLE_NAME,
+    TIDB_PITR_ID_MAP_TABLE_NAME,
+    TIDB_RESTORE_REGISTRY_TABLE_NAME,
+    INDEX_ADVISOR_RESULTS_TABLE_NAME,
+    TIDB_KERNEL_OPTIONS_TABLE_NAME,
+    TIDB_WORKLOAD_VALUES_TABLE_NAME,
+    TIDB_MASKING_POLICY_TABLE_NAME,
+    TIDB_MVIEW_REFRESH_INFO_TABLE_NAME,
+    TIDB_MVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_NAME,
+    TIDB_MLOG_PURGE_INFO_TABLE_NAME,
+    TIDB_MVIEW_REFRESH_HIST_TABLE_NAME,
+    TIDB_MVIEW_REFRESH_ALERT_TABLE_NAME,
+    TIDB_MLOG_PURGE_HIST_TABLE_NAME,
+    TIDB_STORAGE_CLASS_TRANSITION_HISTORY_TABLE_NAME,
+    TIDB_DDL_JOB_TABLE_NAME,
+    TIDB_DDL_REORG_TABLE_NAME,
+    TIDB_DDL_HISTORY_TABLE_NAME,
+    TIDB_MDL_INFO_TABLE_NAME,
+    TIDB_BACKGROUND_SUBTASK_TABLE_NAME,
+    TIDB_BACKGROUND_SUBTASK_HISTORY_TABLE_NAME,
+    TIDB_DDL_NOTIFIER_TABLE_NAME,
+];
+
+/// Go `IsBuiltinSystemTable`: whether lower-case schema and table names
+/// identify a built-in mysql table, independently of its persisted object ID.
+pub fn is_builtin_system_table(schema_lower_name: &str, table_lower_name: &str) -> bool {
+    crate::db::is_system_db(schema_lower_name) && BUILTIN_MYSQL_TABLE_NAMES.contains(&table_lower_name)
+}

@@ -107,6 +107,17 @@ fn check_renamable(
     check_table_mode_is_normal(&table)
 }
 
+/// Go `renameTable` / `renameTables`: NextGen refuses to move a built-in
+/// `mysql` table.
+fn check_rename_system_table(schema: &str, table: &str, source: &str) -> Result<(), DdlPlanError> {
+    if tidb_ddl_build::ddl_executor::is_system_table_in_next_gen(schema, table) {
+        return Err(DdlPlanError::from(tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[
+            format!("Rename system table '{schema}.{source}'").into(),
+        ])));
+    }
+    Ok(())
+}
+
 /// Go `dbutil.CheckTableModeIsNormal(tableInfo.Name, tableInfo.Mode)`.
 pub(super) fn check_table_mode_is_normal(table: &TableInfo) -> Result<(), DdlPlanError> {
     tidb_infoschema::check_table_mode_is_normal(table.name.original(), table.mode)
@@ -150,6 +161,14 @@ pub(crate) fn rename_tables_job(
             }));
         };
         check_renamable(&catalog, table_id, "Rename Table")?;
+        // Go `renameTable` classifies the stored table's name.
+        if let Some(table) = catalog.table_info_by_id(table_id) {
+            check_rename_system_table(
+                old_schema_name.lowercase(),
+                table.read().name.lowercase(),
+                &pair.from_table.go_to_lower(),
+            )?;
+        }
         let mut job = session_job(job_context, ActionType::ACTION_RENAME_TABLE);
         job.schema_id = new_schema_id;
         job.table_id = table_id;
@@ -184,6 +203,13 @@ pub(crate) fn rename_tables_job(
                 extract_tbl_infos(&catalog, pair, false, &mut tables)?
                     .expect("RENAME TABLE never names its own source as the target");
             check_renamable(&catalog, table_id, "Rename Tables")?;
+            // Go `renameTables` classifies each pair by its source name:
+            // the catalog is the pre-statement snapshot, so an earlier pair
+            // can leave a different table under this pair's source name.
+            if catalog.table_info_by_id(table_id).is_some() {
+                let source = pair.from_table.go_to_lower();
+                check_rename_system_table(old_schema_name.lowercase(), &source, &source)?;
+            }
             involving.push(tidb_model::InvolvingSchemaInfo {
                 database: old_schema_name.lowercase().to_owned().into(),
                 table: pair.from_table.go_to_lower().into(),
@@ -669,9 +695,15 @@ pub(super) fn on_rename_table(
     if active.job.schema_state == SchemaState::PUBLIC {
         // Go `finishJobRenameTable(s)`: the old schema ids pinned to the new
         // ones, a second version, done.
+        // Go `tblSchemaIDs`: a table renamed more than once in one
+        // statement is read from its final schema.
+        let table_schema_ids: BTreeMap<i64, i64> = infos
+            .iter()
+            .map(|info| (info.table_id, info.new_schema_id))
+            .collect();
         let mut finished = Vec::with_capacity(infos.len());
         for info in &infos {
-            let table = stored_table_by_ids(txn, info.new_schema_id, info.table_id)?;
+            let table = stored_table_by_ids(txn, table_schema_ids[&info.table_id], info.table_id)?;
             let Some(table) = table else {
                 return Err(cancel_ddl_job(
                     active,

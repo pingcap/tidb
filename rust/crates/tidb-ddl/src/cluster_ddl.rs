@@ -53,7 +53,7 @@ use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
 use tidb_hack::GoCaseCompare;
 use tidb_meta::{key, value};
-use tidb_metadef::system_tables_def::NOTIFIER_TABLE_NAME;
+use tidb_metadef::system_tables_def::TIDB_DDL_NOTIFIER_TABLE_NAME;
 use tidb_model::action_type::ActionType;
 use tidb_model::db::DBInfo;
 use tidb_model::index::{IndexColumn, IndexInfo};
@@ -6791,7 +6791,7 @@ fn append_schema_change_mutations(
         return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown("mock publish event error")));
     }
     let sql = format!(
-        "INSERT INTO mysql.{NOTIFIER_TABLE_NAME} (ddl_job_id, sub_job_id, schema_change, processed_by_flag) \
+        "INSERT INTO mysql.{TIDB_DDL_NOTIFIER_TABLE_NAME} (ddl_job_id, sub_job_id, schema_change, processed_by_flag) \
          VALUES (%?, %?, %?, 0)"
     );
     // Go master: the publication's internal SQL can flush earlier step

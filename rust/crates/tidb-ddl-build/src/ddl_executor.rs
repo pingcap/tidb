@@ -20,6 +20,28 @@ use tidb_dbterror as dbterror;
 use tidb_exeerrors as exeerrors;
 use tidb_sqlkiller::{KillSignal, SqlKiller};
 
+/// Go `isSystemSchemaInNextGen`: NextGen refuses DDL that removes the
+/// `mysql` or `sys` schema, identified by name (a Classic-bootstrapped
+/// keyspace keeps ordinary IDs for them).
+#[must_use]
+pub fn is_system_schema_in_next_gen(schema_name: &str) -> bool {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/skipCheckReservedSchemaObjInNextGen").is_some() {
+        return false;
+    }
+    tidb_config_kerneltype::is_next_gen()
+        && (tidb_metadef::is_system_db(schema_name) || schema_name == tidb_mysql::SysDB)
+}
+
+/// Go `isSystemTableInNextGen`: on NextGen, whether lower-case names
+/// identify a built-in `mysql` table, independently of its ID.
+#[must_use]
+pub fn is_system_table_in_next_gen(schema: &str, table: &str) -> bool {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/skipCheckReservedSchemaObjInNextGen").is_some() {
+        return false;
+    }
+    tidb_config_kerneltype::is_next_gen() && tidb_metadef::is_builtin_system_table(schema, table)
+}
+
 /// Reports whether a DDL statement's session has been interrupted, together
 /// with the Go-compatible kill flag.
 ///

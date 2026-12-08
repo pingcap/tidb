@@ -1015,10 +1015,15 @@ fn test_mview_refresh_source_info_log_sets() {
     let all_rows = "select MVIEW_ID, MLOG_ID from mysql.tidb_mview_fast_refresh_source_info use index(idx_mlog) order by MVIEW_ID, MLOG_ID";
     for layout in ["bootstrap", "nonclustered_with_extra_column"] {
         let (_stack, mut tk) = mview_test_kit();
+        let _skip_guard;
         if layout != "bootstrap" {
             // "SQL access must not depend on column offsets or physical
-            // handle encoding." (Go's next-gen reserved-object failpoint has
-            // nothing to skip on this store.)
+            // handle encoding. Allow replacing the protected NextGen system
+            // table for this layout fixture."
+            _skip_guard = tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/ddl/skipCheckReservedSchemaObjInNextGen",
+                "return(true)",
+            );
             must_exec_all(&mut tk, &[
                 "drop table mysql.tidb_mview_fast_refresh_source_info",
                 "create table mysql.tidb_mview_fast_refresh_source_info (MLOG_ID bigint not null, EXTRA int default 7, MVIEW_ID bigint not null, primary key (MVIEW_ID, MLOG_ID) nonclustered, key idx_mlog (MLOG_ID, MVIEW_ID))",

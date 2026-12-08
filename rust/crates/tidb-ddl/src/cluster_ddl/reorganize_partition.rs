@@ -133,6 +133,22 @@ pub(crate) fn reorganize_partitions_job<S: MetaSnapshot>(
         super::materialized_view::check_base_table_materialized_view_dependency_constraints(&stored, op)
             .map_err(DdlPlanError::from_mysql_error)?;
     }
+    // Go `AlterTablePartitioning`.
+    if matches!(action, tidb_ast::AlterPartitionAction::Repartition(_))
+        && tidb_ddl_build::ddl_executor::is_system_table_in_next_gen(
+            &schema.go_to_lower(),
+            stored.name.lowercase(),
+        )
+    {
+        return Err(DdlPlanError::from(tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[
+            format!(
+                "Change system table '{}.{}' to partitioned table",
+                schema.go_to_lower(),
+                stored.name.lowercase()
+            )
+            .into(),
+        ])));
+    }
     let kv = tidb_ddl_build::partition_ddl::PartitionedTable::new(&stored)
         .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
     let ctx = context.metabuild_context();
