@@ -426,8 +426,14 @@ func TestSinglePointAllocTransfer(t *testing.T) {
 		require.NotNil(t, mockCli.allocReq)
 		require.Equal(t, int64(1), mockCli.allocReq.DbID)
 		require.Equal(t, uint64(0), mockCli.allocReq.N)
+		require.Equal(t, ReadStoredCounter, mockCli.allocReq.Increment)
 		require.NotNil(t, mockCli.rebaseReq)
 		require.Equal(t, int64(2), mockCli.rebaseReq.Base)
+
+		// An ordinary lookup does not ask for the stored counter.
+		_, err := allocator.NextGlobalAutoID()
+		require.NoError(t, err)
+		require.Equal(t, int64(1), mockCli.allocReq.Increment)
 	})
 
 	t.Run("uses one deadline for transfer RPCs", func(t *testing.T) {

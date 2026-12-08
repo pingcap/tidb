@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/keyspace"
+	autoid1 "github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -139,8 +140,10 @@ func TestCurrValueAfterLeaderChange(t *testing.T) {
 
 	autoIDRequest(t, oldLeader, to, false, 2, keyspaceID).check(0, 2)
 	autoIDRequest(t, newLeader, to, false, 5, keyspaceID).check(4000, 4005)
-	// The old leader must not report a current value below IDs already handed out.
-	checkCurrValue(t, oldLeader, to, 8000, 8000, keyspaceID)
+	// An ordinary lookup is answered from the cache.
+	checkCurrValue(t, oldLeader, to, 2, 2, keyspaceID)
+	// A transfer must not get a current value below IDs already handed out.
+	autoIDRequest(t, oldLeader, to, false, 0, keyspaceID, autoid1.ReadStoredCounter).check(8000, 8000)
 }
 
 type dest struct {

@@ -530,8 +530,14 @@ func (s *Service) allocAutoID(ctx context.Context, req *autoid.AutoIDRequest) (*
 	defer val.Unlock()
 
 	if req.N == 0 {
-		// Always read the stored counter: a stale leader's cache may lag behind
-		// IDs already handed out by a newer leader.
+		// A stale leader's cache may lag behind IDs already handed out by a newer
+		// leader, so a transfer asks for the stored counter explicitly.
+		if val.base != 0 && req.Increment != autoid1.ReadStoredCounter {
+			return &autoid.AutoIDResponse{
+				Min: val.base,
+				Max: val.base,
+			}, nil
+		}
 		var currentEnd int64
 		ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnMeta)
 		err := kv.RunInNewTxn(ctx, s.store, true, func(_ context.Context, txn kv.Transaction) error {

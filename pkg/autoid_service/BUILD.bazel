@@ -36,6 +36,7 @@ go_test(
     deps = [
         "//pkg/config/kerneltype",
         "//pkg/keyspace",
+        "//pkg/meta/autoid",
         "//pkg/parser/ast",
         "//pkg/store/mockstore",
         "//pkg/testkit",
