@@ -323,6 +323,7 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 	}
 
 	// If flashbackSchemaVersion not same as nowSchemaVersion, we should check all schema diffs during [flashbackTs, now).
+	var alteredAffinityTableIDs map[int64]struct{}
 	for i := flashbackSchemaVersion + 1; i <= nowSchemaVersion; i++ {
 		diff, err := t.GetSchemaDiff(i)
 		if err != nil {
@@ -337,6 +338,12 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 		err = checkSystemSchemaDiff(flashbackSnapshotMeta, diff, flashbackTSString)
 		if err != nil {
 			return errors.Trace(err)
+		}
+		if diff.Type == model.ActionAlterTableAffinity && diff.TableID > 0 {
+			if alteredAffinityTableIDs == nil {
+				alteredAffinityTableIDs = make(map[int64]struct{})
+			}
+			alteredAffinityTableIDs[diff.TableID] = struct{}{}
 		}
 	}
 
@@ -355,17 +362,20 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 		}
 		return errors.Errorf("have other ddl jobs(jobID: %d) in queue, can't do flashback", otherJob.ID)
 	}
-	if flashbackSchemaVersion != nowSchemaVersion {
-		if err = checkFlashbackAffinityGroups(ctx, se, store, flashbackSnapshotMeta, t, flashbackTS, flashbackTSString); err != nil {
-			return err
-		}
-	}
 	// MV maintenance tables are not flashed back. Check both endpoints because
 	// objects dropped after flashbackTS can reappear without their maintenance state.
 	if err := checkFlashbackMaterializedViews(ctx, se, 0); err != nil {
 		return err
 	}
-	return checkFlashbackMaterializedViews(ctx, se, flashbackTS)
+	if err := checkFlashbackMaterializedViews(ctx, se, flashbackTS); err != nil {
+		return err
+	}
+	if flashbackSchemaVersion != nowSchemaVersion {
+		if err = checkFlashbackAffinityGroups(ctx, se, store, flashbackSnapshotMeta, t, flashbackTS, flashbackTSString, alteredAffinityTableIDs); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func addToSlice(schema string, tableName string, tableID int64, flashbackIDs []int64) []int64 {

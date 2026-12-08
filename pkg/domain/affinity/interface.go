@@ -210,16 +210,17 @@ func GetExistingGroups(ctx context.Context, ids []string) (map[string]*pdhttp.Af
 	if len(ids) == 0 {
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
-	if manager == nil {
+	mgr := manager
+	if mgr == nil {
 		return nil, errors.New("affinity manager is not initialized")
 	}
 	var groups map[string]*pdhttp.AffinityGroupState
 	err := retryTransientError(ctx, func(reqCtx context.Context) error {
 		var err error
-		if pm, ok := manager.(*pdManager); ok {
+		if pm, ok := mgr.(*pdManager); ok {
 			groups, err = pm.getAffinityGroups(reqCtx, ids, true)
 		} else {
-			groups, err = manager.GetAffinityGroups(reqCtx, ids)
+			groups, err = mgr.GetAffinityGroups(reqCtx, ids)
 		}
 		return err
 	}, isRetryableReadError)
@@ -234,16 +235,17 @@ func GetExistingGroups(ctx context.Context, ids []string) (map[string]*pdhttp.Af
 // returns ErrAPINotSupported rather than an empty result if PD does not support
 // the affinity group API.
 func GetExistingGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
-	if manager == nil {
+	mgr := manager
+	if mgr == nil {
 		return nil, errors.New("affinity manager is not initialized")
 	}
 	var groups map[string]*pdhttp.AffinityGroupState
 	err := retryTransientError(ctx, func(reqCtx context.Context) error {
 		var err error
-		if pm, ok := manager.(*pdManager); ok {
+		if pm, ok := mgr.(*pdManager); ok {
 			groups, err = pm.getAffinityGroupsByPrefix(reqCtx, prefix, true)
 		} else {
-			groups, err = manager.GetAffinityGroupsByPrefix(reqCtx, prefix)
+			groups, err = mgr.GetAffinityGroupsByPrefix(reqCtx, prefix)
 		}
 		return err
 	}, isRetryableReadError)

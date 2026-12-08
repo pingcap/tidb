@@ -309,14 +309,23 @@ func TestCheckGCAffinityTopology(t *testing.T) {
 
 type stubFlashbackMetaReader struct {
 	meta.Reader
+	dbs         []*model.DBInfo
 	iterErr     error
 	historyJobs map[int64]*model.Job
 	historyErrs map[int64]error
 	schemaDiffs map[int64]*model.SchemaDiff
 }
 
-func (r *stubFlashbackMetaReader) IterDatabases(_ func(*model.DBInfo) error) error {
-	return r.iterErr
+func (r *stubFlashbackMetaReader) IterDatabases(fn func(*model.DBInfo) error) error {
+	if r.iterErr != nil {
+		return r.iterErr
+	}
+	for _, db := range r.dbs {
+		if err := fn(db); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *stubFlashbackMetaReader) GetHistoryDDLJob(id int64) (*model.Job, error) {
@@ -373,9 +382,24 @@ func TestCheckFlashbackAffinityGroupsErrorPropagationAndKeyspaceFilter(t *testin
 		&stubFlashbackMetaReader{},
 		100,
 		"2026-12-07 00:00:00",
+		nil,
 	)
 	require.ErrorIs(t, err, sentinel)
 	require.ErrorContains(t, err, "Get history affinity groups failed, can't do flashback")
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	err = checkFlashbackAffinityGroups(
+		canceledCtx,
+		mock.NewContext(),
+		store,
+		&stubFlashbackMetaReader{dbs: []*model.DBInfo{{ID: 1, Name: ast.NewCIStr("test")}}},
+		&stubFlashbackMetaReader{},
+		100,
+		"2026-12-07 00:00:00",
+		nil,
+	)
+	require.ErrorIs(t, err, context.Canceled)
 
 	dropJob := &model.Job{
 		ID:      20,
@@ -403,6 +427,7 @@ func TestCheckFlashbackAffinityGroupsErrorPropagationAndKeyspaceFilter(t *testin
 		},
 		100,
 		"2026-12-07 00:00:00",
+		nil,
 	)
 	require.ErrorIs(t, err, historyErr)
 	require.NotContains(t, err.Error(), "still waiting for cleanup")
@@ -425,6 +450,7 @@ func TestCheckFlashbackAffinityGroupsErrorPropagationAndKeyspaceFilter(t *testin
 		&stubFlashbackMetaReader{historyJobs: map[int64]*model.Job{30: dropSchemaNoVer}},
 		100,
 		"2026-12-07 00:00:00",
+		nil,
 	)
 	require.ErrorContains(t, err, "has no final schema version")
 
@@ -453,6 +479,7 @@ func TestCheckFlashbackAffinityGroupsErrorPropagationAndKeyspaceFilter(t *testin
 			},
 			100,
 			"2026-12-07 00:00:00",
+			nil,
 		)
 		require.ErrorContains(t, err, "missing or inconsistent")
 	}

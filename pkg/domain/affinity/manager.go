@@ -187,7 +187,7 @@ func (m *pdManager) getAffinityGroups(ctx context.Context, ids []string, strict 
 			return nil, err
 		}
 		for _, id := range batch {
-			if group, ok := groups[id]; ok {
+			if group := groups[id]; group != nil {
 				result[id] = group
 			}
 		}
@@ -211,7 +211,15 @@ func (m *pdManager) getAffinityGroupsByPrefix(ctx context.Context, prefix string
 		}
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
-	return groups, err
+	if err != nil {
+		return nil, err
+	}
+	for id, group := range groups {
+		if group == nil {
+			delete(groups, id)
+		}
+	}
+	return groups, nil
 }
 
 func isValidAffinityGroupState(id string, state *pdhttp.AffinityGroupState) bool {
