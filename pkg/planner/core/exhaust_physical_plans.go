@@ -1909,7 +1909,7 @@ func preferMppBCJ(super base.LogicalPlan) bool {
 	if p.JoinType == base.FullOuterJoin {
 		return false
 	}
-	if len(p.EqualConditions) == 0 && p.SCtx().GetSessionVars().AllowCartesianBCJ == 2 {
+	if len(p.EqualConditions) == 0 && !p.IsNAAJ() && p.SCtx().GetSessionVars().AllowCartesianBCJ == 2 {
 		return true
 	}
 
@@ -1989,7 +1989,12 @@ func tryToGetMppHashJoin(super base.LogicalPlan, prop *property.PhysicalProperty
 		return nil
 	}
 
-	if len(p.EqualConditions) == 0 {
+	// Each probe needs all build rows that could produce an UNKNOWN result.
+	if p.IsNAAJ() && !useBCJ {
+		p.SCtx().GetSessionVars().RaiseWarningWhenMPPEnforced("MPP mode may be blocked because null-aware joins require a broadcast join.")
+		return nil
+	}
+	if len(p.EqualConditions) == 0 && !p.IsNAAJ() {
 		if !useBCJ {
 			p.SCtx().GetSessionVars().RaiseWarningWhenMPPEnforced("MPP mode may be blocked because `Cartesian Product` is only supported by broadcast join, check value and documents of variables `tidb_broadcast_join_threshold_size` and `tidb_broadcast_join_threshold_count`.")
 			return nil
