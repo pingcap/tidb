@@ -1360,7 +1360,7 @@ func mvRefreshLockHandoffSupported(servers map[string]*serverinfo.ServerInfo) bo
 	// Include every registered participant, conservatively retaining the lock
 	// when an older node could take over the queued cutover job.
 	for _, info := range servers {
-		if info == nil || !info.MViewRefreshLockHandoff {
+		if info == nil || !info.MViewMaintenanceUseMDL {
 			return false
 		}
 	}

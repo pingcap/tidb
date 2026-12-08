@@ -2884,9 +2884,9 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverFailure(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			legacy := stage == "legacy_lock" || stage == "legacy_cutover_failure"
 			if stage == "mixed_capable" || stage == "legacy_lock" {
-				infos := `{"new":{"version":"new","git_hash":"new","mview_refresh_lock_handoff":true},"other":{"version":"other","git_hash":"other","mview_refresh_lock_handoff":true}}`
+				infos := `{"new":{"version":"new","git_hash":"new","mview_maintenance_use_mdl":true},"other":{"version":"other","git_hash":"other","mview_maintenance_use_mdl":true}}`
 				if legacy {
-					infos = `{"new":{"mview_refresh_lock_handoff":true},"old":{}}`
+					infos = `{"new":{"mview_maintenance_use_mdl":true},"old":{}}`
 				}
 				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo", fmt.Sprintf("return(`%s`)", infos))
 			} else {

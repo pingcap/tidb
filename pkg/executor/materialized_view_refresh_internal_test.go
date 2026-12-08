@@ -116,7 +116,7 @@ func TestMVRefreshLockHandoffSupported(t *testing.T) {
 	servers := func(versions ...serverinfo.VersionInfo) map[string]*serverinfo.ServerInfo {
 		infos := make(map[string]*serverinfo.ServerInfo, len(versions))
 		for i, version := range versions {
-			infos[strings.Repeat("s", i+1)] = &serverinfo.ServerInfo{StaticInfo: serverinfo.StaticInfo{VersionInfo: version, MViewRefreshLockHandoff: true}}
+			infos[strings.Repeat("s", i+1)] = &serverinfo.ServerInfo{StaticInfo: serverinfo.StaticInfo{VersionInfo: version, MViewMaintenanceUseMDL: true}}
 		}
 		return infos
 	}
@@ -133,7 +133,7 @@ func TestMVRefreshLockHandoffSupported(t *testing.T) {
 		{name: "empty node list"},
 		{name: "nil node", servers: map[string]*serverinfo.ServerInfo{"s": nil}},
 		{name: "legacy node", servers: map[string]*serverinfo.ServerInfo{"old": {}}},
-		{name: "mixed support", servers: map[string]*serverinfo.ServerInfo{"new": {StaticInfo: serverinfo.StaticInfo{MViewRefreshLockHandoff: true}}, "old": {}}},
+		{name: "mixed support", servers: map[string]*serverinfo.ServerInfo{"new": {StaticInfo: serverinfo.StaticInfo{MViewMaintenanceUseMDL: true}}, "old": {}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.supported, mvRefreshLockHandoffSupported(tc.servers))
