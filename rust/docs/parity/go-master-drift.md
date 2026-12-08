@@ -67,6 +67,7 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 4fc95de7828 remainder (`storeapi.MaxUploadParts` / `ErrExceedMaxUploadParts`): Go's S3 and GCS writers refuse an object that would need more than 10000 multipart parts before uploading the next part; Rust's opendal writer (`tidb-objstore/src/cloud.rs::CloudWriter`) leaves it to the service's error. Its dumpling and `dumpformat/csvfile` halves are not applicable (dumpling is not ported).
 - c6054025ed4 (`PRE_SPLIT_REGIONS = AUTO` on ADD INDEX, `index_auto_presplit.go`): the grammar and `IndexOption.AutoPreSplit` must come from the hparser branch, which lacks them; the automatic leading-column pre-split (from the column's TopN/histogram, `storage/read.go`) and its job argument are not ported.
 - e2f259adf7d (`TIFLASH_LM_FILTER` hint): the hint keyword must come from the hparser branch's hint parser, which lacks it; `PlanHints.TiFlashLMFilters` and the TiFlash late-materialization column choice it forces are not ported.
+- 788ad51619d (`ossstore.fetchCredentials`, `IsTransientNoCredentialsError`): Go retries a timed-out ECS metadata (100.100.100.200) credential fetch for about a minute and IMPORT INTO treats it as retryable; `tidb-oss-sdk/src/credentials.rs` returns `Err(())` for every credential failure, so neither the retry nor the classification can see the cause.
 - Deliberate divergence: GRANT ... REQUIRE TOKEN_ISSUER alone stores `{}` where Go stores `''` (Go then fails SHOW CREATE USER and panics in SHOW GRANTS); both load as REQUIRE NONE.
 
 ## Candidates (unverified)
@@ -76,7 +77,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - ea373a0d839 2026-08-05 48/55 executor: Support disk spilling for parallel Distinct Aggregate (#69591)
 - c11efc57f0e 2026-07-27 121/143 inference: add embedding provider adapters (#69981)
 - 3dcda00bafb 2026-11-25 22/26 domain: coordinate cross-keyspace runtime lifecycle and release (#73595)
-- 788ad51619d 2026-10-10 5/6 objstore: retry transient OSS credential fetch failures and make them retryable in IMPORT 
 - 9fed09dc9d5 2026-07-17 49/60 session: support starter bootstrap file (#69525)
 - f8848b3cf13 2026-08-03 87/112 inference: add runtime and EMBED_TEXT support (#70139)
 - b36863fbed7 2026-07-22 52/69 inference: add embedding provider foundation (#69903)
