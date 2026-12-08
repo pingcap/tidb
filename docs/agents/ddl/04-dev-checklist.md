@@ -24,9 +24,11 @@ If your logic must survive restart/owner transfer, it belongs in the **job execu
 2. Planner: map AST to a DDL plan type (or reuse existing patterns).
 3. SQL executor dispatch: add/extend `pkg/executor/ddl.go` switch only if a new AST type is introduced.
 4. DDL executor (statement → job):
+   - Register the new `model.ActionType` in `pkg/meta/model/job.go` (`ActionMap`), `pkg/meta/model/bdr.go`, and `pkg/meta/model/action_trait.go` (`TestActionTraitsComplete` enforces completeness).
    - Add a method in `pkg/ddl/executor.go` (or reuse an existing one).
    - Build `model.Job` + typed args (prefer v2 if supported by the job type).
 5. Worker execution:
+   - Register the action's step handler, cancellation policy, and delete-range GC policy in `pkg/ddl/action_spec.go` (`TestActionSpecsComplete` enforces completeness).
    - Implement job step transitions and meta writes.
    - Ensure schema diff/version update and `WaitVersionSynced` happen at the right boundaries.
 6. Regression tests:

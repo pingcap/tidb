@@ -886,13 +886,19 @@ func (job *Job) GetSystemVars(name string) (string, bool) {
 
 // MayNeedReorg indicates that this job may need to reorganize the data.
 func (job *Job) MayNeedReorg() bool {
-	switch job.Type {
-	case ActionAddIndex, ActionAddPrimaryKey, ActionCreateMaterializedView, ActionReorganizePartition,
-		ActionRemovePartitioning, ActionAlterTablePartitioning:
+	trait, ok := LookupActionTrait(job.Type)
+	if !ok {
+		return false
+	}
+	switch trait.Reorg {
+	case ReorgNeedAlways:
 		return true
-	case ActionModifyColumn:
+	case ReorgNeedByJobFlag:
 		return job.NeedReorg
-	case ActionMultiSchemaChange:
+	case ReorgNeedSubJobs:
+		if job.MultiSchemaInfo == nil {
+			return false
+		}
 		for _, sub := range job.MultiSchemaInfo.SubJobs {
 			proxyJob := Job{Type: sub.Type, NeedReorg: sub.NeedReorg}
 			if proxyJob.MayNeedReorg() {
@@ -908,53 +914,22 @@ func (job *Job) MayNeedReorg() bool {
 // IsRollbackable checks whether the job can be rollback.
 // TODO(lance6716): should make sure it's the same as convertJob2RollbackJob
 func (job *Job) IsRollbackable() bool {
-	switch job.Type {
-	case ActionDropIndex, ActionDropPrimaryKey:
-		// We can't cancel if index current state is in StateDeleteOnly or StateDeleteReorganization or StateWriteOnly, otherwise there will be an inconsistent issue between record and index.
-		// In WriteOnly state, we can rollback for normal index but can't rollback for expression index(need to drop hidden column). Since we can't
-		// know the type of index here, we consider all indices except primary index as non-rollbackable.
-		// TODO: distinguish normal index and expression index so that we can rollback `DropIndex` for normal index in WriteOnly state.
-		// TODO: make DropPrimaryKey rollbackable in WriteOnly, it need to deal with some tests.
-		if job.SchemaState == StateDeleteOnly ||
-			job.SchemaState == StateDeleteReorganization ||
-			job.SchemaState == StateWriteOnly {
-			return false
-		}
-	case ActionModifyColumn:
-		if job.SchemaState == StatePublic {
-			return false
-		}
-	case ActionCreateMaterializedView:
-		return job.SchemaState == StateNone || job.SchemaState == StateWriteReorganization
-	case ActionAddTablePartition:
-		return job.SchemaState == StateNone || job.SchemaState == StateReplicaOnly
-	case ActionDropColumn, ActionDropSchema, ActionDropTable, ActionDropSequence,
-		ActionDropMaterializedView, ActionDropMaterializedViewLog, ActionDropMaterializedViewShadow,
-		ActionDropForeignKey, ActionDropTablePartition:
-		return job.SchemaState == StatePublic
-	case ActionTruncateTablePartition:
-		return job.SchemaState == StatePublic || job.SchemaState == StateWriteOnly
-	case ActionRebaseAutoID, ActionShardRowID, ActionMViewRefreshOutOfPlaceCutover,
-		ActionTruncateTable, ActionAddForeignKey, ActionRenameTable, ActionRenameTables,
-		ActionModifyTableCharsetAndCollate,
-		ActionModifySchemaCharsetAndCollate, ActionRepairTable,
-		ActionModifyTableAutoIDCache, ActionModifySchemaDefaultPlacement, ActionDropCheckConstraint:
-		return job.SchemaState == StateNone
-	case ActionMultiSchemaChange:
-		return job.MultiSchemaInfo.Revertible
-	case ActionFlashbackCluster:
-		if job.SchemaState == StateWriteReorganization ||
-			job.SchemaState == StateWriteOnly {
-			return false
-		}
-	case ActionReorganizePartition, ActionRemovePartitioning, ActionAlterTablePartitioning:
-		if job.SchemaState == StatePublic {
-			// We will double write until this state, here we will do DeleteOnly on indexes,
-			// so no-longer rollbackable.
-			return false
-		}
+	trait, ok := LookupActionTrait(job.Type)
+	if !ok {
+		return true
 	}
-	return true
+	switch trait.Rollbackable {
+	case RollbackableAtStateNone:
+		return job.SchemaState == StateNone
+	case RollbackableAtStatePublic:
+		return job.SchemaState == StatePublic
+	case RollbackableExceptPublic:
+		return job.SchemaState != StatePublic
+	case RollbackableCustom:
+		return trait.IsRollbackable(job)
+	default:
+		return true
+	}
 }
 
 // GetInvolvingSchemaInfo returns the schema info involved in the job.
