@@ -1444,16 +1444,6 @@ func (e *InsertValues) handleDuplicateKey(ctx context.Context, txn kv.Transactio
 		}
 		return true, nil
 	}
-	if handle == nil {
-		var err error
-		handle, err = tables.FetchDuplicatedHandle(ctx, uk.newKey, txn)
-		if err != nil {
-			return false, err
-		}
-	}
-	if handle == nil {
-		return false, nil
-	}
 	return e.removeRow(ctx, txn, handle, r, true)
 }
 
@@ -1536,28 +1526,12 @@ func (e *InsertValues) batchCheckAndInsert(
 
 		rowInserted := false
 		for _, uk := range r.uniqueKeys {
-			if tablecodec.IsTempIndexKey(uk.newKey) {
-				handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn)
-				if err != nil {
-					return err
-				}
-				if handle != nil {
-					rowInserted, err = e.handleDuplicateKey(ctx, txn, uk, replace, r, handle)
-					if err != nil {
-						return err
-					}
-					if rowInserted {
-						break
-					}
-				}
-				continue
-			}
-			_, err := txn.Get(ctx, uk.newKey)
-			if err != nil && !kv.IsErrNotFound(err) {
+			handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn)
+			if err != nil {
 				return err
 			}
-			if err == nil {
-				rowInserted, err = e.handleDuplicateKey(ctx, txn, uk, replace, r, nil)
+			if handle != nil {
+				rowInserted, err = e.handleDuplicateKey(ctx, txn, uk, replace, r, handle)
 				if err != nil {
 					return err
 				}
