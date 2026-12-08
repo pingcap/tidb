@@ -69,18 +69,15 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - e2f259adf7d (`TIFLASH_LM_FILTER` hint): the hint keyword must come from the hparser branch's hint parser, which lacks it; `PlanHints.TiFlashLMFilters` and the TiFlash late-materialization column choice it forces are not ported.
 - 788ad51619d (`ossstore.fetchCredentials`, `IsTransientNoCredentialsError`): Go retries a timed-out ECS metadata (100.100.100.200) credential fetch for about a minute and IMPORT INTO treats it as retryable; `tidb-oss-sdk/src/credentials.rs` returns `Err(())` for every credential failure, so neither the retry nor the classification can see the cause.
 - f8ed56a44b8 remainder (`SHOW RAW IMPORT JOB(S)` on NextGen, `importinto/jobstats`, `fetchRawImportJobs`): the classic refusal is ported; NextGen still answers the ordinary SHOW IMPORT JOBS columns instead of `Job_ID`, `Group_Key` and the `Raw_Stats` JSON (status category, step summaries, current step progress).
+- b36863fbed7 / c11efc57f0e / f8848b3cf13 / bd9159edd1e (`pkg/inference`): the embedding provider foundation, its adapters, the inference runtime with the `EMBED_TEXT` builtin, and auto-embedding generated columns (INSERT/LOAD DATA filling them through the runtime) have no Rust counterpart; `EMBED_TEXT` is an unknown function.
 - Deliberate divergence: GRANT ... REQUIRE TOKEN_ISSUER alone stores `{}` where Go stores `''` (Go then fails SHOW CREATE USER and panics in SHOW GRANTS); both load as REQUIRE NONE.
 
 ## Candidates (unverified)
 
 - 523e0f0d2eb 2026-10-19 5/5 BR&PiTR: support restore to a different schema or table. (#70590)
-- bd9159edd1e 2026-08-07 30/34 executor: support auto-embedding generated columns (#70344)
 - ea373a0d839 2026-08-05 48/55 executor: Support disk spilling for parallel Distinct Aggregate (#69591)
-- c11efc57f0e 2026-07-27 121/143 inference: add embedding provider adapters (#69981)
 - 3dcda00bafb 2026-11-25 22/26 domain: coordinate cross-keyspace runtime lifecycle and release (#73595)
 - 9fed09dc9d5 2026-07-17 49/60 session: support starter bootstrap file (#69525)
-- f8848b3cf13 2026-08-03 87/112 inference: add runtime and EMBED_TEXT support (#70139)
-- b36863fbed7 2026-07-22 52/69 inference: add embedding provider foundation (#69903)
 - a17d9ca1220 2026-08-07 49/69 statistics: replace separate TopN merge with combined TopN+histogram merge for global stat
 - c3321d346d1 2026-08-11 25/40 ttl: introduce starter ttl external worker (#69672)
 
