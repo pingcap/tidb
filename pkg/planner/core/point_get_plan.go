@@ -1333,8 +1333,7 @@ func buildOrderedList(ctx base.PlanContext, plan base.Plan, list []*ast.Assignme
 		// CAST path which treats negative inputs as uint64 (e.g. -1 -> 1844...),
 		// diverging from assignment semantics.
 		//
-		// Nor geometry targets: the CAST would type a bare value as GEOMETRY without
-		// converting it.
+		// Nor geometry: the CAST would label a bare value as stored.
 		isUnsignedNumericTarget := mysql.HasUnsignedFlag(castToTP.GetFlag()) &&
 			(castToTP.EvalType() == types.ETInt ||
 				castToTP.EvalType() == types.ETDecimal ||

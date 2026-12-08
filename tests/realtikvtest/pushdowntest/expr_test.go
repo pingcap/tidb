@@ -37,8 +37,7 @@ func TestBitCastInTiKV(t *testing.T) {
 	require.EqualError(t, err, "[tikv:3854]Cannot convert string '\\xFF\\xFF\\xFF' from binary to utf8mb4")
 }
 
-// TestGeometryColumnInTiKV reads geometry columns through a stock TiKV, which has no
-// geometry type and returns their bytes unchanged.
+// TestGeometryColumnInTiKV reads geometry columns through a stock TiKV, as bytes.
 func TestGeometryColumnInTiKV(t *testing.T) {
 	store := realtikvtest.CreateMockStoreAndSetup(t)
 	tk := testkit.NewTestKit(t, store)
@@ -46,7 +45,7 @@ func TestGeometryColumnInTiKV(t *testing.T) {
 	tk.MustExec("drop table if exists tg")
 	defer tk.MustExec("drop table if exists tg")
 	tk.MustExec("create table tg (id int primary key, a int, g geometry, p point srid 4326, key ka (a))")
-	// POINT(1 2) and LINESTRING(0 0,1 1) at SRID 0 and POINT(1 2) at 4326, bare and stored.
+	// POINT(1 2) and LINESTRING(0 0,1 1) at SRID 0 and POINT(1 2) at 4326.
 	const (
 		point0          = "000000000101000000000000000000F03F0000000000000040"
 		line0           = "0000000001020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F"

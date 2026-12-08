@@ -489,8 +489,7 @@ func newFunctionImpl(ctx BuildContext, fold int, funcName string, retType *types
 	if err != nil {
 		return nil, err
 	}
-	// A function that does not return a geometry, and a user variable, take a GEOMETRY
-	// argument as its bare value.
+	// A user variable holds the bare value, though SetVar returns GEOMETRY.
 	if geometryArgs != nil && (f.getRetTp().GetType() != mysql.TypeGeometry || funcName == ast.SetVar) &&
 		WrapGeometryArgs(ctx, funcName, geometryArgs) {
 		if f, err = fc.getFunction(ctx, geometryArgs); err != nil {

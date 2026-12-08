@@ -47,8 +47,7 @@ func newBaseFuncDesc(ctx expression.BuildContext, name string, args []expression
 	if err := b.TypeInfer(ctx); err != nil {
 		return b, err
 	}
-	// An aggregate that does not return a geometry takes a GEOMETRY argument as its bare
-	// value; COUNT does not read it.
+	// A geometry result takes stored arguments; COUNT reads no byte.
 	if b.RetTp.GetType() == mysql.TypeGeometry || b.Name == ast.AggFuncCount || b.Name == ast.AggFuncApproxCountDistinct {
 		return b, nil
 	}

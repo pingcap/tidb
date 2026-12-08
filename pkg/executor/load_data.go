@@ -556,7 +556,7 @@ func (w *encodeWorker) parserData2TableData(
 				var err error
 				d, err = w.getColDefaultValue(col.Offset, col)
 				if err != nil {
-					// A geometry column without a default gets NULL, so NOT NULL is 1263, as in MySQL.
+					// A missing geometry field is NULL, so NOT NULL gives 1263.
 					if col.GetType() != mysql.TypeGeometry || !table.ErrNoDefaultValue.Equal(err) {
 						return nil, err
 					}
@@ -612,9 +612,8 @@ func (w *encodeWorker) parserData2TableData(
 		if dbterror.ErrInvalidAutoRandom.Equal(err) {
 			return nil, err
 		}
-		// Errors whatever the SQL mode and IGNORE, as in MySQL, since geometry has no zero
-		// value. With LOAD DATA's non-restrictive flags, ErrWarnNullToNotnull and
-		// ErrNoDefaultValue come back as errors only for a geometry column.
+		// Never warnings: geometry has no zero value. Under LOAD DATA, only a geometry column
+		// returns the last two.
 		if table.IsGeometryValueError(err) || table.ErrWarnNullToNotnull.Equal(err) || table.ErrNoDefaultValue.Equal(err) {
 			return nil, err
 		}

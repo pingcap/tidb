@@ -169,8 +169,7 @@ func TestCastValueIfGeometry(t *testing.T) {
 		require.NoError(t, err, ok)
 	}
 
-	// As in MySQL 9.7.2, except that MySQL stores NaN, infinite and out-of-range
-	// coordinates.
+	// MySQL 9.7.2 agrees except that it stores NaN, infinite and out-of-range coordinates.
 	for _, bad := range []string{
 		"",
 		"00000000",

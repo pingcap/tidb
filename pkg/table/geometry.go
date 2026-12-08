@@ -24,10 +24,8 @@ import (
 	"github.com/pingcap/tidb/pkg/util/geosrs"
 )
 
-// CastValueIfGeometry converts val for col ahead of CastValue: into the stored format for a
-// geometry column, checked against its subtype and 4326's range (1416) and SRID (3643);
-// into the bare value for another column. srcType is val's type, nil for a field read
-// from a file; a value not typed GEOMETRY is a bare value from a client.
+// CastValueIfGeometry prepares val for CastValue: stored and checked for a geometry column,
+// bare for another. A val whose srcType is not GEOMETRY, or nil, is bare.
 func CastValueIfGeometry(val types.Datum, srcType *types.FieldType, col *model.ColumnInfo) (types.Datum, error) {
 	fromGeometry := srcType != nil && srcType.GetType() == mysql.TypeGeometry
 	if val.IsNull() || col.GetType() != mysql.TypeGeometry && !fromGeometry {
@@ -73,8 +71,7 @@ func CastValueIfGeometry(val types.Datum, srcType *types.FieldType, col *model.C
 	return types.NewBytesDatum(geocodec.BareToStored(bare)), nil
 }
 
-// CastExprValueIfGeometry is CastValueIfGeometry for the value of expr. It skips expr's type
-// where it cannot matter, since a parameter's type is built anew on every call.
+// CastExprValueIfGeometry is CastValueIfGeometry for the value of expr.
 func CastExprValueIfGeometry(ctx expression.EvalContext, val types.Datum, expr expression.Expression, col *model.ColumnInfo) (types.Datum, error) {
 	if col.GetType() != mysql.TypeGeometry && !isGeometryExpr(ctx, expr) {
 		return val, nil
@@ -82,7 +79,7 @@ func CastExprValueIfGeometry(ctx expression.EvalContext, val types.Datum, expr e
 	return CastValueIfGeometry(val, expr.GetType(ctx), col)
 }
 
-// isGeometryExpr is false for a parameter, which is never typed GEOMETRY.
+// A parameter is never GEOMETRY, and its GetType builds a new type on every call.
 func isGeometryExpr(ctx expression.EvalContext, expr expression.Expression) bool {
 	if c, ok := expr.(*expression.Constant); ok && c.ParamMarker != nil {
 		return false
@@ -90,8 +87,7 @@ func isGeometryExpr(ctx expression.EvalContext, expr expression.Expression) bool
 	return expr.GetType(ctx).GetType() == mysql.TypeGeometry
 }
 
-// IsGeometryValueError reports whether err is CastValueIfGeometry's 1416 or 3643, which the
-// SQL mode and IGNORE leave errors, as in MySQL.
+// IsGeometryValueError reports whether err is 1416 or 3643; neither is ever a warning.
 func IsGeometryValueError(err error) bool {
 	return types.ErrCantCreateGeometryObject.Equal(err) || types.ErrWrongSRIDForColumn.Equal(err)
 }

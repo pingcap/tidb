@@ -108,8 +108,7 @@ type InsertValues struct {
 	memTracker     *memory.Tracker
 
 	rowLen int
-	// valueTypes are the types of getRow's values that come from an expression; a value
-	// without one, such as a LOAD DATA field, holds a bare geometry value.
+	// valueTypes are getRow's value types; a value without one, as from a file, is bare.
 	valueTypes []*types.FieldType
 
 	stats *InsertRuntimeStat
@@ -388,8 +387,7 @@ func (e *InsertValues) handleErr(col *table.Column, val *types.Datum, rowIdx int
 	if autoid.IsRPCRetryLimitError(err) {
 		return err
 	}
-	// As in MySQL, IGNORE and the SQL mode do not turn these into warnings: geometry has no
-	// zero value.
+	// Never warnings: geometry has no zero value.
 	if table.IsGeometryValueError(err) ||
 		(col != nil && col.GetType() == mysql.TypeGeometry && table.ErrNoDefaultValue.Equal(err)) {
 		return err
@@ -541,8 +539,7 @@ func (e *InsertValues) setValueForRefColumn(row []types.Datum, hasValue []bool) 
 			row[i] = table.GetZeroValue(c.ToInfo())
 			hasValue[c.Offset] = false
 		} else if table.IsGeometryValueError(err) {
-			// An error only for a row that uses the default, which fillRow finds; until then
-			// it reads as NULL, as in MySQL.
+			// fillRow raises it, only for a row that uses the default.
 			row[i] = types.Datum{}
 			hasValue[c.Offset] = false
 		} else if e.handleErr(c, &d, 0, err) != nil {

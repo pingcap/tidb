@@ -93,7 +93,7 @@ func (e *SetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 		}
 		name := strings.ToLower(v.Name)
 		if !v.IsSystem {
-			// Set user variable. It holds a geometry as its bare value.
+			// Set user variable.
 			expr := expression.ToBareIfGeometry(sctx.GetExprCtx(), v.Expr)
 			value, err := expr.Eval(sctx.GetExprCtx().GetEvalCtx(), chunk.Row{})
 			if err != nil {

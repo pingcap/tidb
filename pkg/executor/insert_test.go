@@ -850,8 +850,7 @@ func TestInsertNullIntoNotNullGenerated(t *testing.T) {
 	tk.MustQuery(`select * from t3`).Check(testkit.Rows())
 }
 
-// geometryRows gives each value in upper-case hex: for a geometry column, the stored value
-// the chunk holds.
+// geometryRows returns each value as upper-case hex; a geometry column gives its stored value.
 func geometryRows(tk *testkit.TestKit, sql string, args ...any) []string {
 	rows := tk.MustQuery(sql, args...).Rows()
 	out := make([]string, 0, len(rows))
@@ -869,8 +868,7 @@ func geometryRows(tk *testkit.TestKit, sql string, args ...any) []string {
 	return out
 }
 
-// TestGeometryBinaryBoundary covers bare values given for geometry columns. The bare
-// values are MySQL 9.7.2's bytes for the same geometries.
+// TestGeometryBinaryBoundary stores bare values, MySQL 9.7.2's bytes, in geometry columns.
 func TestGeometryBinaryBoundary(t *testing.T) {
 	const (
 		// POINT(1 2) at SRID 0.
@@ -922,8 +920,7 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 		"<nil> <nil> " + storedPoint56 + " <nil>",
 	}, geometryRows(tk, all))
 
-	// As in MySQL 9.7.2, except that MySQL takes NaN, infinite and out-of-range
-	// coordinates.
+	// 1416; MySQL 9.7.2 agrees except on NaN, infinite and out-of-range coordinates.
 	for _, v := range []string{
 		"0x" + point0[:len(point0)-2],                          // a byte short
 		"0x" + point0 + "00",                                   // a byte long
@@ -1038,8 +1035,7 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 	tk.MustQuery("SELECT id FROM g2 ORDER BY id").Check(testkit.Rows("2", "3", "12", "13"))
 	tk.MustExec("ADMIN CHECK TABLE g2")
 
-	// Geometry has no zero value: MySQL 9.7.2 raises 3673 for NULL (not 1048) and 1364 for
-	// no value, whatever IGNORE and the SQL mode.
+	// 3673 for NULL, 1364 for no value, whatever IGNORE and the SQL mode (MySQL 9.7.2).
 	tk.MustExec("CREATE TABLE nn (id INT PRIMARY KEY, g GEOMETRY NOT NULL)")
 	tk.MustExec("INSERT INTO nn VALUES (1, 0x" + point0 + ")")
 	for _, sqlMode := range []string{"DEFAULT", "''"} {
@@ -1071,8 +1067,7 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 	require.Equal(t, []string{"31 " + storedPoint0}, geometryRows(tk, "SELECT id, g FROM nn"))
 }
 
-// TestGeometryStoredFormatBack covers a geometry's bytes, its bare value, given back for a
-// geometry column.
+// TestGeometryStoredFormatBack stores a geometry's bare value back in a geometry column.
 func TestGeometryStoredFormatBack(t *testing.T) {
 	const (
 		// POINT(1 2) at SRID 0 and at 4326, and LINESTRING(0 0,1 1) at SRID 0.
@@ -1148,8 +1143,7 @@ func TestGeometryStoredFormatBack(t *testing.T) {
 	tk.MustExec("ADMIN CHECK TABLE g")
 }
 
-// TestGeometryBytes checks that a geometry used as bytes is its bare value, on every read
-// path.
+// TestGeometryBytes checks that a geometry used as bytes is its bare value on every read path.
 func TestGeometryBytes(t *testing.T) {
 	const (
 		// POINT(1 2) at SRID 0: MySQL's bytes.
@@ -1207,8 +1201,7 @@ func TestGeometryBytes(t *testing.T) {
 	tk.MustQuery("select hex(g) from (select p as g from u union select l from u) t order by length(g)").Check(testkit.Rows(p, l))
 }
 
-// TestGeometryDefaultExpression checks a geometry default's value as a value given for the
-// column, whatever IGNORE and the SQL mode, as in MySQL 9.7.2.
+// TestGeometryDefaultExpression checks a geometry default like a given value, as MySQL 9.7.2.
 func TestGeometryDefaultExpression(t *testing.T) {
 	const point0, storedPoint0 = "000000000101000000000000000000F03F0000000000000040",
 		"01000000000101000000000000000000F03F0000000000000040"
@@ -1232,8 +1225,7 @@ func TestGeometryDefaultExpression(t *testing.T) {
 		}
 	}
 	tk.MustExec("SET sql_mode = DEFAULT")
-	// A row that sets the column does not use the default, which reads as NULL until then,
-	// as in MySQL 9.7.2.
+	// A row that sets p does not use the default; before that, p reads as NULL (MySQL 9.7.2).
 	tk.MustExec("INSERT INTO t VALUES (1, NULL, NULL)")
 	tk.MustExec("INSERT INTO t SET id = 2, n = p IS NULL, p = 0x" + point0)
 	tk.MustExec("INSERT INTO t SET id = 3, p = NULL, n = p IS NULL")
@@ -1244,8 +1236,7 @@ func TestGeometryDefaultExpression(t *testing.T) {
 	require.Equal(t, []string{"31 <nil> <nil>", "32 31 " + storedPoint0, "33 31 <nil>", "34 <nil> " + storedPoint0},
 		geometryRows(tk, "SELECT id, n, p FROM t ORDER BY id"))
 
-	// ADD COLUMN evaluates the default once, so it fails, as in MySQL 9.7.2 on a table with
-	// rows; on an empty table MySQL waits for the first INSERT.
+	// ADD COLUMN evaluates the default once and fails; MySQL 9.7.2 does so only with rows.
 	tk.MustExec("CREATE TABLE e (id INT PRIMARY KEY)")
 	for _, tbl := range []string{"t", "e"} {
 		for _, col := range []string{
