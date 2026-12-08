@@ -686,6 +686,41 @@ func TestBuildExpression(t *testing.T) {
 		}
 	})
 
+	t.Run("gbk_default_repertoire", func(t *testing.T) {
+		for _, expressionDefault := range []bool{false, true} {
+			defaultTbl := tbl.Clone()
+			col := defaultTbl.Columns[0]
+			col.FieldType = *types.NewFieldTypeWithCollation(mysql.TypeVarchar, "gbk_bin", 36)
+			col.DefaultIsExpr = expressionDefault
+			col.DefaultValue = "a"
+			if expressionDefault {
+				col.DefaultValue = "uuid()"
+			}
+			for _, sql := range []string{
+				"concat(default(id), _latin1'b')",
+				"concat(_latin1'b', default(id))",
+			} {
+				runtimeExpr, err := buildExpr(t, newCollationCtx, sql, expression.WithTableInfo("", defaultTbl), expression.WithDisableConstantFolding())
+				require.NoError(t, err)
+				validationExpr, err := buildExpr(t, newCollationCtx, sql, expression.WithTableInfo("", defaultTbl), expression.WithDefaultExprValidation())
+				require.NoError(t, err)
+				require.Equal(t, charset.CharsetGBK, runtimeExpr.GetType(evalCtx).GetCharset())
+				require.Equal(t, charset.CollationGBKBin, runtimeExpr.GetType(evalCtx).GetCollate())
+				require.Equal(t, runtimeExpr.GetType(evalCtx).GetCharset(), validationExpr.GetType(evalCtx).GetCharset())
+				require.Equal(t, runtimeExpr.GetType(evalCtx).GetCollate(), validationExpr.GetType(evalCtx).GetCollate())
+			}
+			for _, sql := range []string{
+				"concat(default(id) collate gbk_bin, _latin1'b' collate latin1_bin)",
+				"concat(_latin1'b' collate latin1_bin, default(id) collate gbk_bin)",
+			} {
+				_, err := buildExpr(t, newCollationCtx, sql, expression.WithTableInfo("", defaultTbl))
+				require.ErrorContains(t, err, "Illegal mix of collations")
+				_, err = buildExpr(t, newCollationCtx, sql, expression.WithTableInfo("", defaultTbl), expression.WithDefaultExprValidation())
+				require.ErrorContains(t, err, "Illegal mix of collations")
+			}
+		}
+	})
+
 	// WithCastExprTo
 	expr, err = buildExpr(t, ctx, "1+2+3")
 	require.NoError(t, err)

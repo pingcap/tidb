@@ -520,15 +520,19 @@ func inferCollation(ctx EvalContext, exprs ...Expression) *ExprCollation {
 				} else if repertoire != ASCII && arg.Repertoire() == ASCII {
 					repertoire |= arg.Repertoire()
 					continue
-				} else if coercibility != CoercibilityExplicit && repertoire == ASCII && arg.Repertoire() == ASCII &&
-					(dstCharset == charset.CharsetASCII || argCharset == charset.CharsetASCII) {
-					// Both values can use the wider character set, regardless of
-					// argument order. Conflicting explicit collations still fail.
-					if dstCharset == charset.CharsetASCII {
-						dstCharset, dstCollation = argCharset, argCollation
+				} else if coercibility != CoercibilityExplicit && repertoire == ASCII && arg.Repertoire() == ASCII {
+					dstInfo, dstErr := charset.GetCharsetInfo(dstCharset)
+					argInfo, argErr := charset.GetCharsetInfo(argCharset)
+					if dstErr == nil && argErr == nil {
+						// Both ASCII values fit either supported charset. Prefer the
+						// larger character width as a tie-breaker (GBK over latin1),
+						// and any other charset over ascii when widths are equal.
+						if dstCharset == charset.CharsetASCII || argInfo.Maxlen > dstInfo.Maxlen {
+							dstCharset, dstCollation = argCharset, argCollation
+						}
+						repertoire |= arg.Repertoire()
+						continue
 					}
-					repertoire |= arg.Repertoire()
-					continue
 				}
 			case coercibility > arg.Coercibility():
 				if repertoire == ASCII || coercibility >= CoercibilitySysconst || isUnicodeCollation(argCharset) {
