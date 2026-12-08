@@ -1082,6 +1082,20 @@ fn expr_push_down_to_tikv() {
     assert_eq!(remained(&exprs, StoreType::TiKv), NONE);
 }
 
+/// Go `TestNullEQPushDownToTiFlash` (Go 844818561a4).
+#[test]
+fn null_eq_push_down_to_tiflash() {
+    let function = func(
+        "nulleq",
+        FieldType::new(FieldTypeCode::Tiny),
+        vec![col(&gen_column(FieldTypeCode::LongLong, 1)), col(&gen_column(FieldTypeCode::LongLong, 2))],
+    );
+    let exprs = vec![function];
+    assert!(can_exprs_push_down(&exprs, StoreType::TiFlash, &Default::default()));
+    let (pushed, remained) = crate::infer_pushdown::push_down_exprs(exprs, StoreType::TiFlash, &Default::default());
+    assert_eq!((pushed.len(), remained.len()), (1, 0));
+}
+
 /// Go `TestExprOnlyPushDownToTiKV`.
 #[test]
 #[allow(unused_mut, unused_variables)]

@@ -305,9 +305,6 @@ fn prefer_mpp_bcj(op: &LogicalJoin, plan: &LogicalPlan, ctx: &DispatchContext<'_
 fn can_exprs_in_join_pushdown(op: &LogicalJoin, ctx: &DispatchContext<'_>) -> bool {
     use tidb_expr::expression::Expression;
     use tidb_kv::store_type::StoreType;
-    if op.equal_conditions.iter().any(|condition| condition.func_name.lowercase() == "nulleq") {
-        return false;
-    }
     let equal: Vec<Expression> = op
         .equal_conditions
         .iter()

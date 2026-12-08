@@ -410,6 +410,7 @@ pub fn scalar_expr_supported_by_flash(policy: &PushDownPolicy<'_>) -> bool {
             | "le"
             | "eq"
             | "ne"
+            | "nulleq"
             | "lt"
             | "gt"
             | "in"

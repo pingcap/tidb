@@ -860,6 +860,7 @@ impl PhysicalHashJoin {
             other_eq_conditions_from_in: other_eq_conditions,
             children: vec![l_children, r_children],
             is_null_aware_semi_join: Some(is_null_aware_semi_join),
+            is_null_eq: self.is_null_eq.clone(),
             ..tipb::Join::default()
         };
 

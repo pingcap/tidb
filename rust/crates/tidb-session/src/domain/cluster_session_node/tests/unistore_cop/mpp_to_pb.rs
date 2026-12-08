@@ -807,3 +807,59 @@ fn an_mpp_reader_names_every_partitioned_scans_partitions_like_go() {
     assert_eq!(plan[0][0], "TableReader");
     assert_eq!(plan[0][3], "partition:all of p1, partition:x0 of p2", "{plan:?}");
 }
+
+/// The first HashJoin, looking through a TableReader into its MPP plan.
+fn find_hash_join(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
+    if matches!(plan, PhysicalPlan::HashJoin(_)) {
+        return Some(plan);
+    }
+    if let PhysicalPlan::TableReader(reader) = plan {
+        if let Some(found) = reader.table_plan.as_deref().and_then(find_hash_join) {
+            return Some(found);
+        }
+    }
+    plan.children().iter().find_map(find_hash_join)
+}
+
+/// Go `TestMPPNullEQJoinToPB` (Go 844818561a4): a `<=>` join key is pushed
+/// to TiFlash, and the MPP hash join sends `IsNullEq`.
+#[test]
+fn mpp_null_eq_join_to_pb() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(439)).expect("session opens");
+    for sql in [
+        "CREATE TABLE test.t1 (a int, b int)",
+        "CREATE TABLE test.t2 (a int, b int)",
+        "ALTER TABLE test.t1 SET HYPO TIFLASH REPLICA 1",
+        "ALTER TABLE test.t2 SET HYPO TIFLASH REPLICA 1",
+    ] {
+        session.node_conn().execute_write(sql).expect(sql);
+    }
+    for sql in ["use test", "set tidb_cost_model_version=2", "set @@tidb_allow_mpp=1", "set @@tidb_enforce_mpp=1"] {
+        rows(&mut session, sql);
+    }
+    let sql = "explain format = 'brief' select /*+ shuffle_join(t1, t2), read_from_storage(tiflash[t1, t2]) */ * from t1 join t2 on t1.a <=> t2.a";
+    let plan = displayed(rows(&mut session, sql));
+    assert!(
+        plan.iter().any(|row| {
+            let line = row.join(" ");
+            line.contains("HashJoin") && line.contains("mpp[tiflash]") && line.contains("nulleq(")
+        }),
+        "{plan:?}"
+    );
+    let published = session.published_plan().expect("the explain publishes its plan");
+    let join = find_hash_join(&published).expect("a HashJoin");
+    let PhysicalPlan::HashJoin(hash_join) = join else { unreachable!() };
+    assert_eq!(hash_join.is_null_eq, [true]);
+    let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
+    let ctx = BuildPbContext {
+        expr_ctx: &eval_ctx,
+        tiflash_fast_scan: false,
+        tiflash_fine_grained_shuffle_batch_size: 8192,
+        group_concat_max_len: 1024,
+        in_explain_stmt: true,
+        use_dynamic_partition_prune: true,
+    };
+    let pb = join.to_pb(&ctx, tidb_kv::store_type::StoreType::TiFlash).expect("ToPB");
+    assert_eq!(pb.join.expect("a join executor").is_null_eq, [true]);
+}
