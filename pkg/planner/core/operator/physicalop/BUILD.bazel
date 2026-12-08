@@ -135,7 +135,7 @@ go_test(
     ],
     embed = [":physicalop"],
     flaky = True,
-    shard_count = 3,
+    shard_count = 4,
     deps = [
         "//pkg/expression",
         "//pkg/kv",
