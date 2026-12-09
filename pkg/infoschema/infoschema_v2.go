@@ -141,7 +141,8 @@ type Data struct {
 	tableInfoResident atomic.Pointer[btree.BTreeG[tableInfoItem]]
 
 	// the minimum ts of the recent used infoschema
-	recentMinTS atomic.Uint64
+	recentMinTS           atomic.Uint64
+	recentMinTSLowerLimit atomic.Uint64
 
 	// writeMu serializes B-tree Clone/update operations across DDL apply and background GC.
 	// Readers remain lock-free via atomic.Pointer.Load.
@@ -1299,6 +1300,9 @@ func (is *infoschemaV2) TableInfoByID(id int64) (*model.TableInfo, bool) {
 // It works by collecting the min TS of the during infoschem v2 API calls, and
 // reports the min TS to info.InfoSyncer.
 func (is *infoschemaV2) keepAlive() {
+	if is.ts == 0 || is.ts <= is.Data.recentMinTSLowerLimit.Load() {
+		return
+	}
 	for {
 		v := is.Data.recentMinTS.Load()
 		if v <= is.ts {

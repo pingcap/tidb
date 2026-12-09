@@ -15,6 +15,7 @@
 package infoschema
 
 import (
+	"math"
 	"slices"
 	"sort"
 	"sync"
@@ -24,8 +25,10 @@ import (
 	infoschema_metrics "github.com/pingcap/tidb/pkg/infoschema/metrics"
 	tidbkv "github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/tikv/client-go/v2/oracle"
 	"go.uber.org/zap"
 )
 
@@ -82,6 +85,10 @@ func NewCache(store tidbkv.Storage, capacity int) *InfoCache {
 // Seveval rounds later, that InfoSchema is used and its TS is reported to block GC safepoint advancing.
 // But that's too late, the GC has been done, "GC life time is shorter than transaction duration" error still happen.
 func (h *InfoCache) GetAndResetRecentInfoSchemaTS(now uint64) uint64 {
+	if now != math.MaxUint64 {
+		lowerLimit := oracle.GoTimeToLowerLimitStartTS(oracle.GetTimeFromTS(now), vardef.GCMaxWaitTime.Load()*1000)
+		h.Data.recentMinTSLowerLimit.Store(lowerLimit)
+	}
 	ret := h.Data.recentMinTS.Load()
 	h.Data.recentMinTS.Store(now)
 	return ret

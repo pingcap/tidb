@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/btree"
 	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
@@ -31,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/oracle"
 )
 
 func TestV2Basic(t *testing.T) {
@@ -1530,4 +1532,25 @@ func TestGCOldVersionTruncateAndResident(t *testing.T) {
 	totalDeleted, _ := drainData.gcOldVersionAll(3)
 	require.Equal(t, obsoletePartitions*2, totalDeleted)
 	require.Equal(t, 0, drainData.pid2tid.Load().Len())
+
+	// 9. Expired or zero-TS snapshots must not hide eligible reader timestamps in recentMinTS.
+	ic := NewCache(nil, 2)
+	now := time.Now()
+	nowTS := oracle.GoTimeToTS(now)
+	ic.GetAndResetRecentInfoSchemaTS(nowTS)
+
+	expiredSnap := NewInfoSchemaV2(r, nil, ic.Data)
+	expiredSnap.ts = oracle.GoTimeToTS(now.Add(-time.Duration(vardef.GCMaxWaitTime.Load()+60) * time.Second))
+	_, _ = expiredSnap.TableItemByID(1)
+
+	zeroSnap := NewInfoSchemaV2(r, nil, ic.Data)
+	zeroSnap.ts = 0
+	_, _ = zeroSnap.TableItemByID(1)
+
+	eligibleTS := oracle.GoTimeToTS(now.Add(-10 * time.Second))
+	eligibleSnap := NewInfoSchemaV2(r, nil, ic.Data)
+	eligibleSnap.ts = eligibleTS
+	_, _ = eligibleSnap.TableItemByID(1)
+
+	require.Equal(t, eligibleTS, ic.GetAndResetRecentInfoSchemaTS(nowTS))
 }
