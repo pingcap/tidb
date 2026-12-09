@@ -83,7 +83,10 @@ impl Cli {
                 svc_discovery,
                 factory,
                 leader_url: RwLock::new(String::new()),
-                con_ctx_mgr: Manager::new(),
+                // Go `cctx.NewManagerWithEvictHook((*tsoStream).markEvicted)`.
+                con_ctx_mgr: Manager::new_with_evict_hook(Some(Box::new(
+                    |stream: &Arc<TsoStream>| stream.mark_evicted(),
+                ))),
                 update_con_ctxs: tokio::sync::Notify::new(),
                 background: Mutex::new(Vec::new()),
                 self_ref: self_ref.clone(),
@@ -224,6 +227,13 @@ impl Cli {
         self.core.con_ctx_mgr.release_all();
     }
 
+    /// Go `conCtxMgr.GC(func(string) bool { return true })`: evicts every
+    /// stream.
+    #[cfg(test)]
+    pub(crate) fn evict_all_for_test(&self) {
+        self.core.con_ctx_mgr.gc(|_| true);
+    }
+
     #[cfg(test)]
     pub(crate) fn is_closed_for_test(&self) -> bool {
         self.core.ctx.is_cancelled() && self.workers.lock().unwrap().is_empty()
@@ -297,6 +307,48 @@ where
     match dispatched {
         Some((client, _)) => future.wait(client.ctx()).await,
         None => Err(errs::client_get_tso("tso client is nil").into()),
+    }
+}
+
+/// pd-client `innerClient.redispatchTSORequest`: one fresh request on the
+/// TSO client `current` yields, dispatched and waited for. The future is
+/// asked to try again when no TSO client is available or the one used is
+/// replaced; `on_dispatch` runs only when a dispatch is about to happen.
+pub(crate) fn redispatch_tso_request(
+    current: impl FnOnce() -> Option<Arc<Cli>>,
+    on_dispatch: &(dyn Fn() + Send + Sync),
+) -> impl std::future::Future<Output = crate::pd::tso_retry::Redispatched> + Send + 'static {
+    use crate::pd::tso_retry::Redispatched;
+    let client = current();
+    if client.is_some() {
+        on_dispatch();
+    }
+    async move {
+        let Some(client) = client else {
+            return Redispatched { result: None, try_again: true };
+        };
+        // Go `dispatchTSOAttempt`.
+        let (request, future) = Request::new();
+        let mut dispatch_retryable = false;
+        if let Err((retryable, error, returned)) = client.dispatch_request(request).await {
+            dispatch_retryable = retryable;
+            // The dispatch did not hand the completion to the dispatcher.
+            if let Some(mut request) = returned {
+                request.try_done(Err(error));
+            }
+        }
+        match future.wait(client.ctx()).await {
+            Ok(timestamp) => Redispatched { result: Some(Ok(timestamp)), try_again: false },
+            Err(error) => {
+                // Replacing this TSO client cancels the attempt, before or
+                // after it is enqueued; a cancellation from a client still
+                // active is final.
+                let canceled = matches!(&error, Error::ContextCanceled)
+                    || matches!(&error, Error::GrpcAPI(status) if status.code() == tonic::Code::Cancelled);
+                let replaced = client.ctx().is_cancelled() && canceled;
+                Redispatched { result: Some(Err(error)), try_again: dispatch_retryable || replaced }
+            }
+        }
     }
 }
 

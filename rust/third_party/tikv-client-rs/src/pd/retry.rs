@@ -155,6 +155,11 @@ pub trait RetryClientTrait {
 
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp>;
 
+    /// pd-client `GetTSAsync(ctx).Wait()`.
+    async fn get_timestamp_async(self: Arc<Self>) -> Result<Timestamp> {
+        self.get_timestamp().await
+    }
+
     async fn get_min_timestamp(self: Arc<Self>) -> Result<Timestamp> {
         Err(Error::StringError(
             "PD minimum timestamp is not supported by this client".to_owned(),
@@ -1560,42 +1565,47 @@ impl RetryClientTrait for RetryClient<Cluster> {
         })
     }
 
-    /// pd-client `client.GetTS`: re-dispatch on a leader change or a callee
-    /// mismatch, at once the first time and then every `retryInterval`, at
-    /// most `maxTSORetryTimes` times. The TSO client recovers its own streams;
-    /// this path never reconnects PD.
+    /// pd-client `client.GetTS`: `getTSWithRetry` over `GetTSAsync(ctx).Wait()`.
+    /// The TSO client recovers its own streams; this path never reconnects PD.
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
-        const MAX_TSO_RETRY_TIMES: usize = 20;
-        const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+        let started = Instant::now();
+        let stats = pd_stats("get_timestamp");
+        let slot = self.cluster.read().await.0.tso_slot();
+        let request = super::tso_retry::get_ts_with_retry(
+            &self.cancellation,
+            super::tso_retry::MAX_TSO_RETRY_TIMES,
+            || {
+                let slot = slot.clone();
+                super::tso::get_ts_async(move || slot.read().unwrap().clone())
+            },
+        );
+        let result = tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => Err(Error::ContextCanceled),
+            result = request => result,
+        };
+        crate::util::record_pd_wait_time(started);
+        stats.done(result)
+    }
+
+    /// pd-client `client.GetTSAsync(ctx).Wait()`: the first dispatch, then
+    /// `tsoRetryFuture.Wait`'s reissues after a leader change or a closed
+    /// TSO stream.
+    async fn get_timestamp_async(self: Arc<Self>) -> Result<Timestamp> {
         let started = Instant::now();
         let stats = pd_stats("get_timestamp");
         let slot = self.cluster.read().await.0.tso_slot();
         let request = async {
-            let mut retry_count = 0;
-            loop {
-                let result = super::tso::get_ts_async(|| slot.read().unwrap().clone()).await;
-                let error = match result {
-                    Ok(timestamp) => return Ok(timestamp),
-                    Err(error) => error,
-                };
-                let error_ref: &(dyn std::error::Error + 'static) = &error;
-                let retryable = super::errs::is_leader_change(Some(error_ref))
-                    || super::errs::is_callee_mismatch(Some(error_ref));
-                if !retryable || retry_count + 1 >= MAX_TSO_RETRY_TIMES {
-                    super::metrics::global_metrics()
-                        .tso_retry_count
-                        .observe(retry_count as f64);
-                    return Err(error);
+            let first_slot = slot.clone();
+            let first = super::tso::get_ts_async(move || first_slot.read().unwrap().clone()).await;
+            match first {
+                Err(error) if super::tso_retry::is_tso_leader_or_stream_error(&error) => {
+                    super::tso_retry::retry_async_tso(&self.cancellation, error, |on_dispatch| {
+                        super::tso::redispatch_tso_request(|| slot.read().unwrap().clone(), on_dispatch)
+                    })
+                    .await
                 }
-                log::debug!(
-                    "retry-count" = retry_count,
-                    error:% = error;
-                    "[pd] get tso failed, retrying"
-                );
-                if retry_count != 0 {
-                    sleep(RETRY_INTERVAL).await;
-                }
-                retry_count += 1;
+                result => result,
             }
         };
         let result = tokio::select! {

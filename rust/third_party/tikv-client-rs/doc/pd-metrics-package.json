@@ -1,8 +1,8 @@
 {
   "source": {
     "module": "github.com/tikv/pd/client",
-    "version": "v0.0.0-20260805103528-afa43111d149",
-    "selected_by_tidb_go_master": "93a01d31f6da205ae4bf376825293903a6899fdb",
+    "version": "v0.0.0-20261208034717-d5c1ba0823cb",
+    "selected_by_tidb_go_master": "8bbce00d34a9e4bf1ca1fbdfc36d867c24d48aa8",
     "package": "opt"
   },
   "native_baseline": "df0d4ccc5b595959f496b3cf6e6b87f22b337bf4",
@@ -13,26 +13,23 @@
       "package_artifacts": [
         {
           "path": "metrics/metrics.go",
-          "sha256": "9d966d40fbe46d4d5d925ed59d2a0291fa2f812f17a1029f48b535385ef8d34b",
+          "sha256": "f97a0867dcf406dd62997224765bf7e90da5f95a2324159704b86ebeea738ce5",
           "integration": "Generated definitions and handwritten shared lifecycle; runtime Go oracle validation."
         }
       ],
       "production_functions": {
-        "init": "MetricsOwner::new (unregistered) + Metrics::new prebinding",
-        "RegisterConsumer": "MetricsOwner::register_consumer",
-        "initRegisteredConsumers": "MetricsOwner::init_and_register callback loop",
-        "InitAndRegisterMetrics": "init_and_register_metrics + MetricsOwner::init_and_register",
+        "init": "MetricsOwner::new (collectors built once, unlabeled, never replaced)",
+        "RegisterConsumer": "MetricsOwner::register_consumer (called at once)",
+        "InitAndRegisterMetrics": "init_and_register_metrics + MetricsOwner::init_and_register (GoOnce; WrapRegistererWith via WrappedCollector)",
         "initMetrics": "Metrics::new",
-        "initLabelValues": "Metrics::new generated prebinding",
-        "registerMetrics": "Metrics::register_metrics"
+        "initLabelValues": "Metrics::new generated prebinding"
       },
       "metric_declarations": "pd-metrics-oracle/pd_declarations.json",
       "metric_count": 16,
       "observer_count": 79,
       "global_state": {
-        "initialized": "MetricsOwner.initialized: AtomicBool, SeqCst compare_exchange",
-        "consumersInitializers": "Mutex<Vec<Consumer>>",
-        "collector/observer globals": "Arc<Metrics> snapshots published through RwLock"
+        "registerOnce": "GoOnce (Mutex<bool>; a panicking first call counts as done)",
+        "collector/observer globals": "one Arc<Metrics> built at init"
       },
       "package_variants": {
         "original_tests": [],
@@ -47,27 +44,27 @@
       "source_callers": [
         {
           "path": "client.go",
-          "sha256": "a86903d73da7230b7fc0d3b6da20ddd63ba0be17097bef5f5cc0d4653e870cf8",
+          "sha256": "f2d1ed344f77a8365a3737d8af548c693e012220453295b9872c9fec36ff4e28",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         },
         {
           "path": "clients/router/client.go",
-          "sha256": "738cc8541c72a664d093e0c7f7a65144fa32597972c0f356d0a48141eb3421d2",
+          "sha256": "aa809f66d1ec2cf93e6bf05770b2eccb9a1d229171187ba03ef1133c12bd96ca",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         },
         {
           "path": "clients/router/request.go",
-          "sha256": "22954c3a2823575efea58e0b09b6b4fa38646469db4e3b6fae86000ac19eea80",
+          "sha256": "2aefd1846f0709dc91f3573442cd94fa2069f37e952f362a53bd81e87e827078",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         },
         {
           "path": "clients/tso/client.go",
-          "sha256": "b0dfc87a67b9da975ff59cb9b353390f63b2d1a22a6195cc9a4446d597ff8ce1",
+          "sha256": "31ecc91db2f8b291097d67071fefff036b78e17b1acf2d0efb2434e3d3f5fb89",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         },
         {
           "path": "clients/tso/dispatcher.go",
-          "sha256": "08bf54eb52fe26142fcd2b5dcbe6487e56acccb1e4e41090c6fe6f858dc19820",
+          "sha256": "441805f715ecf0c8c75f988850d9ef1d5771ad08284c2718169c457d38edb35c",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         },
         {
@@ -77,17 +74,17 @@
         },
         {
           "path": "clients/tso/stream.go",
-          "sha256": "3429bfeae2d3d9386a866708fcc6694c26245dc6e098bfed70356ce83951ca36",
+          "sha256": "eb83a49d89750adf61d0e95fb9db00406c05ba8e77346fb31ecfc43c4e28843c",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         },
         {
           "path": "gc_client.go",
-          "sha256": "f50908e58752ee9ef800ef75a6570b6edc07f34e85776952fa88284125d04647",
+          "sha256": "c8ba5d99c349e5ddf64739f69c85cc1032c52e8e2f0b753f9d9d79fd5e492967",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         },
         {
           "path": "inner_client.go",
-          "sha256": "9e11e9d887c88c67cf95c1bdeb12eb31a9641717deee09e44538a49a23d8d39c",
+          "sha256": "0b913d518140625339bee9eb3595ed14811e23f5dad46b75132f33d2d95d8766",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         },
         {
@@ -102,12 +99,12 @@
         },
         {
           "path": "pkg/circuitbreaker/circuit_breaker.go",
-          "sha256": "f5364cc36beec2eb3921520ba33d430642d011316fad598b080b011ba63dbb92",
+          "sha256": "cd835d21322d74d1f47a294eef4d34197f67348f3f314daff63b4a6a4c74196a",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         },
         {
           "path": "servicediscovery/service_discovery.go",
-          "sha256": "620648327631b098c3a6a840648e0dc6c071ce3a6f5d5c9a8ed98d05ebad3bd9",
+          "sha256": "672a7684946c25baa351b2208c33343e6398436d2aa169cef5a429499e919f40",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         }
       ],
@@ -125,14 +122,14 @@
       "package_artifacts": [
         {
           "path": "resource_group/controller/metrics/metrics.go",
-          "sha256": "f45e77d16ca904ac6dd34eb5e91cdf7d966f57d6d6c0efe141441b2e6e7053dd",
+          "sha256": "4e7bc3d142da8c7b16048a7b6f6e1d78881a38ca54871ae736f86a5fce916a9d",
           "integration": "Generated definitions and handwritten shared lifecycle; runtime Go oracle validation."
         }
       ],
       "production_functions": {
         "init": "ResourceGroupOwner::new",
         "initMetrics": "resource_group::Metrics::new",
-        "InitAndRegisterMetrics": "resource_group::init_and_register_metrics + ResourceGroupOwner::init_and_register"
+        "InitAndRegisterMetrics": "resource_group::init_and_register_metrics + ResourceGroupOwner::init_and_register (GoOnce; wrapped const labels)"
       },
       "metric_declarations": "pd-metrics-oracle/resource_group_declarations.json",
       "metric_count": 16,
@@ -162,32 +159,27 @@
       "source_callers": [
         {
           "path": "metrics/metrics.go",
-          "sha256": "9d966d40fbe46d4d5d925ed59d2a0291fa2f812f17a1029f48b535385ef8d34b",
+          "sha256": "f97a0867dcf406dd62997224765bf7e90da5f95a2324159704b86ebeea738ce5",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         },
         {
           "path": "resource_group/controller/global_controller.go",
-          "sha256": "7ef0c95b4f8a23dc2691e7ee869975a9ea03c79040bf793918741eb148747330",
+          "sha256": "3872dd44147a74c31e562b38cc8d3f484eaca063b8842b26b23c4b984e733a67",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         },
         {
           "path": "resource_group/controller/group_controller.go",
-          "sha256": "dba05d0269f179a1b5c47184787f076532d4b764c9de83dc3d017ad0bdb403fc",
+          "sha256": "1c994597ad884a4f3faff34a9fd63653af1eaec5fe86c4a57290c75351372f90",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         },
         {
           "path": "resource_group/controller/group_controller_test.go",
-          "sha256": "5c3539a37029e9782ee8d04b485476393ae2daf76a03dd013aca3c5577e6a4f8",
+          "sha256": "3836b980a14476bc82cdad3807ac32dc05a4a25a46335a897a6a30be1b82b0e4",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         },
         {
           "path": "resource_group/controller/limiter.go",
           "sha256": "3e08e99b23b8070e14b21f6c6117701f3604fdea1da66144269452137e24bc0e",
-          "integration": "External caller; full parent behavior not accepted by this metrics claim."
-        },
-        {
-          "path": "resource_group/controller/request_source_metrics_test.go",
-          "sha256": "d6f221a6468c107635e8bbcf848f3ef7b360b9492c8ca77d535788602945290f",
           "integration": "External caller; full parent behavior not accepted by this metrics claim."
         }
       ],
@@ -203,19 +195,19 @@
   "shared_build_inputs": [
     {
       "path": "go.mod",
-      "sha256": "605ab9c4968bdca8e467915daa89591fca118d9a6ef0d91fd8db568bae695841",
+      "sha256": "5a45c8b757c5512a6ab47ef74f53e0305254e3c76d7b0a57b57e11f14d50b988",
       "kind": "module/build/license input",
       "integration": "Source provenance; Cargo.lock unchanged and no new dependencies. Module/toolchain acceptance is not implied."
     },
     {
       "path": "go.sum",
-      "sha256": "8228e83031fc1dc7ff297f05fc166d7bd8013b374e9026c01fa357cae16e5acb",
+      "sha256": "9bce293f4e3904a3fd4f2d2a7dd7d0ddda9e65bcebdf7c2675d03430f875b51f",
       "kind": "module/build/license input",
       "integration": "Source provenance; Cargo.lock unchanged and no new dependencies. Module/toolchain acceptance is not implied."
     },
     {
       "path": "Makefile",
-      "sha256": "d7a663b4fb8b1645925c4339230039d4878bf5b89058c457fc5ff1591bee8a85",
+      "sha256": "7a072bbe9a3712c839c73e28b247f51abff4f53005900b8113e82b3c18a82560",
       "kind": "module/build/license input",
       "integration": "Source provenance; Cargo.lock unchanged and no new dependencies. Module/toolchain acceptance is not implied."
     },
@@ -228,7 +220,7 @@
   ],
   "dependency_decisions": {
     "prometheus": "Native locked prometheus 0.13 replaces Go client_golang v1.20.5. All 32 collectors and 81 observer results compared against live Go output; creation timestamps are omitted because Rust 0.13 does not export them. No other metadata/bucket/label alias is normalized away.",
-    "sync/atomic": "Safe native Arc snapshots and short locks preserve publication/rebinding; one SeqCst CAS decides first PD initialization. No locks span RPCs.",
+    "sync": "Collectors are built once and shared by Arc; a GoOnce (Mutex<bool>) per package decides the first registration. No locks span RPCs.",
     "resource_group/controller/metrics": "Complete second package in this receipt, independently inventoried."
   },
   "native_artifacts": [

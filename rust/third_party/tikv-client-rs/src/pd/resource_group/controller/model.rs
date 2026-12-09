@@ -43,10 +43,10 @@ impl From<crate::kv::AccessLocationType> for AccessLocationType {
 /// The request information provider. A request tells whether it is a write
 /// and, if so, how many bytes it writes.
 ///
-/// Go's optional `RequestSource`, `PredictedReadBytes` and `IsCop` provider
-/// interfaces are the defaulted methods: a provider that does not implement
-/// them reports an empty request source, no prediction hint and a non-cop
-/// request, exactly as Go treats a missing optional interface.
+/// Go's optional `PredictedReadBytes` and `IsCop` provider interfaces are the
+/// defaulted methods: a provider that does not implement them reports no
+/// prediction hint and a non-cop request, exactly as Go treats a missing
+/// optional interface.
 pub trait RequestInfo: Send + Sync {
     fn is_write(&self) -> bool;
     fn write_bytes(&self) -> u64;
@@ -54,10 +54,6 @@ pub trait RequestInfo: Send + Sync {
     fn store_id(&self) -> u64;
     fn request_size(&self) -> u64;
     fn access_location_type(&self) -> AccessLocationType;
-    /// The source of the request for RU attribution.
-    fn request_source(&self) -> &str {
-        ""
-    }
     /// The caller-supplied read-bytes hint. Only coprocessor reads use it.
     fn predicted_read_bytes(&self) -> u64 {
         0
@@ -127,10 +123,6 @@ pub(crate) fn predicted_read_bytes(req: &dyn RequestInfo) -> u64 {
 
 pub(crate) fn is_cop_request(req: &dyn RequestInfo) -> bool {
     req.is_cop()
-}
-
-pub(crate) fn request_source(req: &dyn RequestInfo) -> &str {
-    req.request_source()
 }
 
 /// The predicted read-bytes hint for coprocessor reads. The boolean reports

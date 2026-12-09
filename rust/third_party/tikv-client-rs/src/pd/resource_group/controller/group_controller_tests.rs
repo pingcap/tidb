@@ -16,7 +16,7 @@ use super::config::{
 use super::context::Context;
 use super::global_controller::{SelectType, BIG_REQUEST_THRESHOLD};
 use super::group_controller::{
-    init_counter_notify, init_metrics, new_group_cost_controller, new_request_source_metrics_state,
+    init_counter_notify, init_metrics, new_group_cost_controller,
     GroupCostController,
 };
 use super::limiter::{is_throttled_error, NotifyMsg, TokenBucketReconfigureArgs};
@@ -983,7 +983,7 @@ fn source_go_resource_group_controller_group_controller_test_TestDeletePagingLab
     // A name no other test uses, so only this test's series are measured.
     let name = "test-paging-cleanup-rg";
 
-    let gmc = init_metrics(name, name, Some(new_request_source_metrics_state(name)));
+    let gmc = init_metrics(name, name);
     // Push a sample through every paging counter and histogram so each
     // label series exists in its vector.
     gmc.observe_paging_request(100);
@@ -1318,7 +1318,6 @@ async fn source_go_resource_group_controller_group_controller_test_TestAcquireTo
         Arc::new(cfg),
         notify_ch,
         update_ch,
-        Some(new_request_source_metrics_state("test")),
     )
     .unwrap();
 

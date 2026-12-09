@@ -28,7 +28,7 @@ use super::limiter::{
 use super::model::{
     add, get_ru_value_from_consumption, get_sql_process_cpu_time, new_kv_calculator,
     new_sql_calculator, paging_read_estimate, reported_request_consumption,
-    reported_response_consumption, request_source, sub, update_delta_consumption, KVCalculator,
+    reported_response_consumption, sub, update_delta_consumption, KVCalculator,
     RequestInfo, ResourceCalculator, ResponseInfo,
 };
 use crate::async_util::Cancellation;
@@ -112,7 +112,6 @@ pub(crate) struct GroupMetricsCollection {
     pub(crate) token_request_counter: Counter,
     pub(crate) running_kv_request_counter: Gauge,
     pub(crate) consume_token_histogram: Histogram,
-    pub(crate) source_state: Option<Arc<RequestSourceMetricsState>>,
 
     // Paging pre-charge observers, cached per resource group.
     pub(crate) precharge_counter: Counter,
@@ -122,70 +121,7 @@ pub(crate) struct GroupMetricsCollection {
     pub(crate) no_precharge_counter: Counter,
 }
 
-pub(crate) const REQUEST_SOURCE_RU_TYPE_RRU: &str = "rru";
-pub(crate) const REQUEST_SOURCE_RU_TYPE_WRU: &str = "wru";
-pub(crate) const REQUEST_SOURCE_DIRECTION_CONSUME: &str = "consume";
-pub(crate) const REQUEST_SOURCE_DIRECTION_REFUND: &str = "refund";
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct RequestSourceMetricKey {
-    pub(crate) request_source: String,
-    pub(crate) ru_type: &'static str,
-    pub(crate) direction: &'static str,
-}
-
-/// Go `requestSourceMetricsState`.
-pub(crate) struct RequestSourceMetricsState {
-    pub(crate) resource_group_name: String,
-    pub(crate) closed: std::sync::atomic::AtomicBool,
-    pub(crate) fast_rru_consume: std::sync::OnceLock<(String, Counter)>,
-    pub(crate) fast_wru_consume: std::sync::OnceLock<(String, Counter)>,
-    pub(crate) mu: RwLock<RequestSourceMetricsInner>,
-}
-
-#[derive(Default)]
-pub(crate) struct RequestSourceMetricsInner {
-    pub(crate) closed: bool,
-    pub(crate) items: HashMap<RequestSourceMetricKey, Counter>,
-}
-
-pub(crate) fn new_request_source_metrics_state(
-    resource_group_name: &str,
-) -> Arc<RequestSourceMetricsState> {
-    Arc::new(RequestSourceMetricsState {
-        resource_group_name: resource_group_name.to_owned(),
-        closed: std::sync::atomic::AtomicBool::new(false),
-        fast_rru_consume: std::sync::OnceLock::new(),
-        fast_wru_consume: std::sync::OnceLock::new(),
-        mu: RwLock::new(RequestSourceMetricsInner::default()),
-    })
-}
-
-impl RequestSourceMetricsState {
-    pub(crate) fn cleanup(&self) {
-        self.closed.store(true, std::sync::atomic::Ordering::Release);
-        let mut inner = self.mu.write().unwrap_or_else(|e| e.into_inner());
-        inner.closed = true;
-        // This assumes one active controller per process: the counter vector
-        // is process-global while this state is controller-local.
-        let metrics = super::metrics::global_metrics();
-        for key in inner.items.keys() {
-            let _ = metrics.request_source_ru_counter.remove_label_values(&[
-                &self.resource_group_name,
-                &key.request_source,
-                key.ru_type,
-                key.direction,
-            ]);
-        }
-        inner.items.clear();
-    }
-}
-
-pub(crate) fn init_metrics(
-    old_name: &str,
-    name: &str,
-    source_state: Option<Arc<RequestSourceMetricsState>>,
-) -> GroupMetricsCollection {
+pub(crate) fn init_metrics(old_name: &str, name: &str) -> GroupMetricsCollection {
     const OTHER_TYPE: &str = "others";
     const THROTTLED_TYPE: &str = "throttled";
     let metrics = super::metrics::global_metrics();
@@ -214,7 +150,6 @@ pub(crate) fn init_metrics(
             .group_running_kv_request_counter
             .with_label_values(&[name]),
         consume_token_histogram: metrics.token_consumed_histogram.with_label_values(&[name]),
-        source_state,
         precharge_counter: metrics
             .cop_read_precharge_counter
             .with_label_values(&[name]),
@@ -234,119 +169,6 @@ pub(crate) fn init_metrics(
 }
 
 impl GroupMetricsCollection {
-    pub(crate) fn get_or_create_request_source_metric(
-        &self,
-        key: RequestSourceMetricKey,
-    ) -> Option<Counter> {
-        let state = self.source_state.as_ref()?;
-        {
-            let inner = state.mu.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(metric) = inner.items.get(&key) {
-                return Some(metric.clone());
-            }
-            if inner.closed {
-                return None;
-            }
-        }
-        let mut inner = state.mu.write().unwrap_or_else(|e| e.into_inner());
-        if inner.closed {
-            return None;
-        }
-        if let Some(metric) = inner.items.get(&key) {
-            return Some(metric.clone());
-        }
-        let metric = super::metrics::global_metrics()
-            .request_source_ru_counter
-            .with_label_values(&[
-                &state.resource_group_name,
-                &key.request_source,
-                key.ru_type,
-                key.direction,
-            ]);
-        inner.items.insert(key, metric.clone());
-        Some(metric)
-    }
-
-    pub(crate) fn add_request_source_ru_delta(
-        &self,
-        request_source: &str,
-        consumption: Option<&Consumption>,
-    ) {
-        let Some(consumption) = consumption else {
-            return;
-        };
-        self.add_request_source_ru_value(
-            request_source,
-            REQUEST_SOURCE_RU_TYPE_RRU,
-            consumption.r_r_u,
-        );
-        self.add_request_source_ru_value(
-            request_source,
-            REQUEST_SOURCE_RU_TYPE_WRU,
-            consumption.w_r_u,
-        );
-    }
-
-    pub(crate) fn add_request_source_ru_value(
-        &self,
-        request_source: &str,
-        ru_type: &'static str,
-        mut value: f64,
-    ) {
-        if value == 0.0 {
-            return;
-        }
-        let mut direction = REQUEST_SOURCE_DIRECTION_CONSUME;
-        if value < 0.0 {
-            direction = REQUEST_SOURCE_DIRECTION_REFUND;
-            value = -value;
-        }
-        if direction == REQUEST_SOURCE_DIRECTION_CONSUME {
-            if let Some(state) = self.source_state.as_ref() {
-                if state.closed.load(std::sync::atomic::Ordering::Acquire) {
-                    return;
-                }
-                let slot = if ru_type == REQUEST_SOURCE_RU_TYPE_RRU {
-                    Some(&state.fast_rru_consume)
-                } else if ru_type == REQUEST_SOURCE_RU_TYPE_WRU {
-                    Some(&state.fast_wru_consume)
-                } else {
-                    None
-                };
-                if let Some(slot) = slot {
-                    if let Some((cached_src, counter)) = slot.get() {
-                        if cached_src == request_source {
-                            counter.inc_by(value);
-                            return;
-                        }
-                    } else if let Some(metric) =
-                        self.get_or_create_request_source_metric(RequestSourceMetricKey {
-                            request_source: request_source.to_owned(),
-                            ru_type,
-                            direction,
-                        })
-                    {
-                        let _ = slot.set((request_source.to_owned(), metric.clone()));
-                        metric.inc_by(value);
-                        return;
-                    } else {
-                        return;
-                    }
-                }
-            } else {
-                return;
-            }
-        }
-        let metric = self.get_or_create_request_source_metric(RequestSourceMetricKey {
-            request_source: request_source.to_owned(),
-            ru_type,
-            direction,
-        });
-        if let Some(metric) = metric {
-            metric.inc_by(value);
-        }
-    }
-
     /// Removes the per-group paging series of a deleted or tombstoned group.
     /// Keep this list in sync with `init_metrics`.
     pub(crate) fn delete_paging_labels(&self, name: &str) {
@@ -440,7 +262,6 @@ pub(crate) fn new_group_cost_controller(
     main_cfg: Arc<RUConfig>,
     low_ru_notify_chan: mpsc::Sender<NotifyMsg>,
     token_bucket_update_chan: mpsc::Sender<Arc<GroupCostController>>,
-    source_state: Option<Arc<RequestSourceMetricsState>>,
 ) -> crate::Result<Arc<GroupCostController>> {
     let configured = group
         .r_u_settings
@@ -458,7 +279,7 @@ pub(crate) fn new_group_cost_controller(
             errs::client_resource_group_config_unavailable("not supports the resource type"),
         ));
     }
-    let metrics = init_metrics(&group.name, &group.name, source_state);
+    let metrics = init_metrics(&group.name, &group.name);
     let now = Instant::now();
     let (run, request_unit_tokens, burstable) =
         init_run_state(&group, &main_cfg, now, &low_ru_notify_chan);
@@ -977,8 +798,6 @@ impl GroupCostController {
             }
             penalty
         };
-        self.metrics
-            .add_request_source_ru_delta(request_source(info), Some(reported_delta.as_ref()));
         Some(Ok((
             delta,
             penalty,
@@ -1078,8 +897,6 @@ impl GroupCostController {
             }
             penalty
         };
-        self.metrics
-            .add_request_source_ru_delta(request_source(info), Some(&reported_delta));
 
         Ok((delta, penalty, wait_duration, self.get_meta().priority))
     }
@@ -1118,8 +935,6 @@ impl GroupCostController {
         }
 
         self.account_response(req, reported_delta.as_ref(), &count);
-        self.metrics
-            .add_request_source_ru_delta(request_source(req), Some(reported_delta.as_ref()));
 
         Ok(delta)
     }
@@ -1192,8 +1007,6 @@ impl GroupCostController {
         }
 
         self.account_response(req, &reported_delta, &count);
-        self.metrics
-            .add_request_source_ru_delta(request_source(req), Some(&reported_delta));
 
         Ok((delta, wait_duration))
     }

@@ -1,7 +1,8 @@
 use super::*;
 use prometheus::core::Collector;
 use serde_json::{json, Value};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 fn labels(value: &str) -> HashMap<String, String> {
     HashMap::from([("cluster".to_owned(), value.to_owned())])
@@ -86,126 +87,113 @@ fn resource_group_collectors_and_observers_match_go_runtime() {
     );
 }
 
+/// pd-client `TestClientMetricsRegistration` "labeled": a consumer runs
+/// once, the collectors are never replaced, and the first registration's
+/// constant labels wrap everything registered, samples taken before it too.
 #[test]
-fn consumers_bind_immediately_then_rebind_before_registration() {
+fn consumers_run_once_and_registration_wraps_the_same_collectors() {
     let owner = MetricsOwner::new(Arc::new(ResourceGroupOwner::new()));
     let registry = Registry::new();
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let old = owner.snapshot();
-    let event_copy = events.clone();
-    let registry_copy = registry.clone();
-    owner.register_consumer(Box::new(move |metrics| {
-        assert!(
-            registry_copy.gather().is_empty(),
-            "consumers precede registration"
-        );
-        event_copy.lock().unwrap().push(
-            metrics
-                .circuit_breaker_counters
-                .with_label_values(&["same", "success"]),
-        );
-    }));
-    assert_eq!(events.lock().unwrap().len(), 1);
-    events.lock().unwrap()[0].inc();
-    owner.init_and_register(labels("first"), &registry);
-    assert_eq!(events.lock().unwrap().len(), 2);
-    assert_eq!(events.lock().unwrap()[0].get(), 1.0);
-    assert_eq!(events.lock().unwrap()[1].get(), 0.0);
-    assert!(!Arc::ptr_eq(&old, &owner.snapshot()));
-    let current = owner.snapshot();
-    owner.init_and_register(labels("ignored"), &registry);
-    assert!(Arc::ptr_eq(&current, &owner.snapshot()));
-    assert_eq!(events.lock().unwrap().len(), 2);
     let calls = Arc::new(AtomicUsize::new(0));
-    let copy = calls.clone();
+    let bound = Arc::new(Mutex::new(None));
+    let (calls_copy, bound_copy) = (calls.clone(), bound.clone());
     owner.register_consumer(Box::new(move |metrics| {
-        assert_eq!(
-            metrics.tso_batch_size.desc()[0].const_label_pairs[0].get_value(),
-            "first"
-        );
-        copy.fetch_add(1, Ordering::SeqCst);
+        calls_copy.fetch_add(1, Ordering::SeqCst);
+        *bound_copy.lock().unwrap() =
+            Some(metrics.circuit_breaker_counters.with_label_values(&["same", "success"]));
     }));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(registry
-        .gather()
+    bound.lock().unwrap().as_ref().unwrap().inc();
+    let before = owner.snapshot();
+    owner.init_and_register(labels("first"), &registry);
+    owner.init_and_register(labels("ignored"), &registry);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "registration rebinds nothing");
+    assert!(Arc::ptr_eq(&before, &owner.snapshot()), "collectors are never replaced");
+    let families = registry.gather();
+    assert!(!families.is_empty());
+    assert!(families.iter().all(|f| f.get_metric().iter().all(|m| m
+        .get_label()
         .iter()
-        .all(|f| f.get_metric().iter().all(|m| m
-            .get_label()
-            .iter()
-            .any(|l| l.get_name() == "cluster" && l.get_value() == "first"))));
+        .any(|l| l.get_name() == "cluster" && l.get_value() == "first"))));
+    let breaker = families
+        .iter()
+        .find(|f| f.get_name() == "pd_client_request_circuit_breaker_count")
+        .expect("circuit breaker counters registered");
+    assert_eq!(breaker.get_metric()[0].get_counter().get_value(), 1.0);
+    // The resource-group package registered under the same labels.
+    assert!(families.iter().any(|f| f.get_name().starts_with("resource_manager_client_")));
 }
 
+/// Concurrent initialization registers once.
 #[test]
-fn concurrent_initialization_and_consumer_registration_keep_one_generation() {
+fn concurrent_initialization_registers_once() {
     let owner = Arc::new(MetricsOwner::new(Arc::new(ResourceGroupOwner::new())));
     let registry = Registry::new();
-    let consumers: Vec<_> = (0..16).map(|_| Arc::new(Mutex::new(None))).collect();
     std::thread::scope(|scope| {
-        for (i, handle) in consumers.iter().enumerate() {
+        for i in 0..16 {
             let owner = owner.clone();
             let registry = registry.clone();
-            let handle = handle.clone();
-            scope.spawn(move || {
-                owner.register_consumer(Box::new(move |metrics| {
-                    *handle.lock().unwrap() = Some(metrics.tso_batch_size.clone());
-                }));
-                owner.init_and_register(labels(&i.to_string()), &registry);
-            });
+            scope.spawn(move || owner.init_and_register(labels(&i.to_string()), &registry));
         }
     });
-    let current = owner.snapshot().tso_batch_size.desc()[0]
-        .const_label_pairs
-        .clone();
-    for handle in consumers {
-        assert_eq!(
-            handle.lock().unwrap().as_ref().unwrap().desc()[0].const_label_pairs,
-            current
-        );
-    }
+    owner.snapshot().tso_batch_size.observe(1.0);
+    let values: std::collections::HashSet<String> = registry
+        .gather()
+        .iter()
+        .flat_map(|f| f.get_metric().iter().map(|m| m.get_label().iter().find(|l| l.get_name() == "cluster").unwrap().get_value().to_owned()).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(values.len(), 1);
 }
 
+/// pd-client `TestClientMetricsRegistration` "default": no constant labels;
+/// the ongoing-request gauge is registered now.
 #[test]
-fn registration_preserves_go_omission_and_resource_group_has_no_once_guard() {
+fn registration_without_labels_includes_the_ongoing_request_gauge() {
     let resource = Arc::new(ResourceGroupOwner::new());
     let owner = MetricsOwner::new(resource.clone());
     let registry = Registry::new();
-    assert!(registry.gather().is_empty());
     owner.init_and_register(HashMap::new(), &registry);
     let metrics = owner.snapshot();
-    metrics
-        .ongoing_request_count_gauge
-        .with_label_values(&["stream"])
-        .set(1.0);
-    metrics
-        .estimate_tso_latency_gauge
-        .with_label_values(&["stream"])
-        .set(2.0);
+    metrics.ongoing_request_count_gauge.with_label_values(&["stream"]).set(1.0);
+    metrics.estimate_tso_latency_gauge.with_label_values(&["stream"]).set(2.0);
     let families = registry.gather();
-    assert!(!families
-        .iter()
-        .any(|f| f.get_name() == "pd_client_request_ongoing_requests_count"));
-    assert!(families
-        .iter()
-        .any(|f| f.get_name() == "pd_client_request_estimate_tso_latency"));
-    let old = resource.snapshot();
-    let duplicate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        resource.init_and_register(HashMap::new(), &registry)
-    }));
-    assert!(duplicate.is_err());
-    assert!(
-        !Arc::ptr_eq(&old, &resource.snapshot()),
-        "Go replaces globals before the duplicate registration panic"
-    );
+    for name in ["pd_client_request_ongoing_requests_count", "pd_client_request_estimate_tso_latency"] {
+        let family = families.iter().find(|f| f.get_name() == name).unwrap_or_else(|| panic!("{name}"));
+        assert!(family.get_metric()[0].get_label().iter().all(|l| l.get_name() != "cluster"));
+    }
+    // The resource-group package has its own once guard now.
+    resource.init_and_register(HashMap::new(), &registry);
+}
+
+/// pd-client `TestClientMetricsRegistration` "reserved_le_label_*".
+#[test]
+fn a_reserved_le_label_panics_in_both_packages() {
+    for resource_group in [false, true] {
+        let resource = Arc::new(ResourceGroupOwner::new());
+        let owner = MetricsOwner::new(resource.clone());
+        let registry = Registry::new();
+        let le = HashMap::from([("le".to_owned(), "1".to_owned())]);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if resource_group {
+                resource.init_and_register(le, &registry);
+            } else {
+                owner.init_and_register(le, &registry);
+            }
+        }))
+        .unwrap_err();
+        assert_eq!(
+            panicked.downcast_ref::<&str>().copied(),
+            Some("\"le\" is not allowed as label name in histograms")
+        );
+    }
 }
 
 #[test]
 fn first_pd_registration_failure_still_consumes_once_guard() {
     let owner = MetricsOwner::new(Arc::new(ResourceGroupOwner::new()));
     let registry = Registry::new();
-    Metrics::new(HashMap::new())
-        .unwrap()
-        .register_metrics(&registry)
-        .unwrap();
+    let other = Metrics::new(HashMap::new()).unwrap();
+    register_collectors(&registry, &HashMap::new(), other.registered_collectors()).unwrap();
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || owner.init_and_register(HashMap::new(), &registry)
     ))

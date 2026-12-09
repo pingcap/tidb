@@ -104,8 +104,6 @@ mod limiter_tests;
 #[cfg(test)]
 mod model_tests;
 #[cfg(test)]
-mod request_source_metrics_tests;
-#[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod util_tests;

@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use super::config::{default_ru_config, RUConfig};
 use super::global_controller::ResourceGroupProvider;
 use super::group_controller::{
-    new_group_cost_controller, new_request_source_metrics_state, GroupCostController,
+    new_group_cost_controller, GroupCostController,
 };
 use super::limiter::NotifyMsg;
 use crate::pd::errs::ClientGetResourceGroupError;
@@ -266,7 +266,6 @@ pub(crate) fn create_test_group_cost_controller_with_config(
         Arc::new(config),
         closed_channel::<NotifyMsg>(),
         closed_channel::<Arc<GroupCostController>>(),
-        Some(new_request_source_metrics_state("test")),
     )
     .unwrap()
 }

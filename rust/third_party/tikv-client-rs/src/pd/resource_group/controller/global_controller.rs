@@ -21,10 +21,7 @@ use super::config::{
     DEFAULT_TARGET_PERIOD,
 };
 use super::context::{CancelFunc, Context, ContextError};
-use super::group_controller::{
-    new_group_cost_controller, new_request_source_metrics_state, GroupCostController,
-    RequestSourceMetricsState,
-};
+use super::group_controller::{new_group_cost_controller, GroupCostController};
 use super::limiter::NotifyMsg;
 use super::model::{
     equal_ru, new_kv_calculator, new_sql_calculator, RequestInfo, ResourceCalculator, ResponseInfo,
@@ -215,7 +212,6 @@ pub struct ResourceGroupsController {
     pub(crate) groups_controller: RwLock<HashMap<String, Arc<GroupCostController>>>,
     controller_id: u64,
     groups_generation: std::sync::atomic::AtomicU64,
-    pub(crate) request_source_states: Mutex<HashMap<String, Arc<RequestSourceMetricsState>>>,
     /// Go's `ruConfig` and its concurrency-safe copy `safeRuConfig`: the
     /// configuration is immutable once published, so one snapshot serves both.
     pub(crate) ru_config: ArcSwap<RUConfig>,
@@ -375,7 +371,6 @@ impl ResourceGroupsController {
                 NEXT_CONTROLLER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
             groups_generation: std::sync::atomic::AtomicU64::new(1),
-            request_source_states: Mutex::new(HashMap::new()),
             calculators: vec![
                 Box::new(new_kv_calculator(ru_config.clone())),
                 Box::new(new_sql_calculator(ru_config.clone())),
@@ -587,13 +582,6 @@ impl ResourceGroupsController {
                     super::metrics::global_metrics()
                         .resource_group_status_gauge
                         .reset();
-                    let states: Vec<_> = lock(&self.request_source_states)
-                        .values()
-                        .cloned()
-                        .collect();
-                    for state in states {
-                        state.cleanup();
-                    }
                     return;
                 }
                 LoopEvent::ResponseDeadline => {
@@ -725,7 +713,6 @@ impl ResourceGroupsController {
                     self.ru_config.load_full(),
                     self.low_token_notify_chan.clone(),
                     self.token_bucket_update_chan.clone(),
-                    Some(self.get_or_create_request_source_metrics_state(&name)),
                 ) {
                     Ok(new_gc) => new_gc,
                     Err(error) => {
@@ -925,23 +912,6 @@ impl ResourceGroupsController {
             .collect()
     }
 
-    pub(crate) fn get_or_create_request_source_metrics_state(
-        &self,
-        name: &str,
-    ) -> Arc<RequestSourceMetricsState> {
-        lock(&self.request_source_states)
-            .entry(name.to_owned())
-            .or_insert_with(|| new_request_source_metrics_state(name))
-            .clone()
-    }
-
-    pub(crate) fn cleanup_request_source_metrics_state(&self, name: &str) {
-        let state = lock(&self.request_source_states).remove(name);
-        if let Some(state) = state {
-            state.cleanup();
-        }
-    }
-
     pub(crate) fn should_use_degraded_resource_group(&self, error: &crate::Error) -> bool {
         if self
             .degraded_ru_settings
@@ -1022,7 +992,6 @@ impl ResourceGroupsController {
             self.ru_config.load_full(),
             self.low_token_notify_chan.clone(),
             self.token_bucket_update_chan.clone(),
-            Some(self.get_or_create_request_source_metrics_state(name)),
         )?;
         if !is_use_degraded_resource_group {
             let (_, loaded) = self.load_or_store_group_controller(name, gc.clone());
@@ -1056,7 +1025,6 @@ impl ResourceGroupsController {
             Err(error) => {
                 log::warn!(name:% = name, error:% = error; "[resource group controller] get default resource group meta for tombstone failed");
                 // Without the default group, drop the controller directly.
-                self.cleanup_request_source_metrics_state(name);
                 self.delete_group_controller(name);
                 return;
             }
@@ -1066,12 +1034,10 @@ impl ResourceGroupsController {
             self.ru_config.load_full(),
             self.low_token_notify_chan.clone(),
             self.token_bucket_update_chan.clone(),
-            Some(self.get_or_create_request_source_metrics_state(name)),
         ) {
             Ok(gc) => gc,
             Err(error) => {
                 log::warn!(name:% = name, error:% = error; "[resource group controller] create default resource group cost controller for tombstone failed");
-                self.cleanup_request_source_metrics_state(name);
                 self.delete_group_controller(name);
                 return;
             }
@@ -1093,7 +1059,6 @@ impl ResourceGroupsController {
             let unchanged = equal_ru(&latest_consumption, &lock(&gc.run).consumption);
             if unchanged {
                 if gc.inactive.load(Ordering::SeqCst) || gc.tombstone.load(Ordering::SeqCst) {
-                    self.cleanup_request_source_metrics_state(&resource_group_name);
                     self.delete_group_controller(&resource_group_name);
                     let _ = super::metrics::global_metrics()
                         .resource_group_status_gauge

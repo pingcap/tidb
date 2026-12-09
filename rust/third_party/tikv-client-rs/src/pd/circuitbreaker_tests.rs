@@ -219,6 +219,43 @@ fn change_settings() {
     expire(&cb);
     fast_fail(&cb);
     assert_eq!(kind(&cb), StateType::OPEN);
+
+    // Reapplying an enabled setting must not reset an open circuit breaker.
+    cb.change_settings(|config| {
+        config.error_rate_threshold_pct = SETTINGS.error_rate_threshold_pct
+    });
+    fast_fail(&cb);
+}
+
+/// pd-client `TestCircuitBreakerDisableAndReenable` (d5c1ba0823cb).
+#[test]
+fn disable_and_reenable() {
+    for state in [StateType::CLOSED, StateType::OPEN, StateType::HALF_OPEN] {
+        let cb = breaker(SETTINGS);
+        drive(&cb, MIN_COUNT, YES);
+        expire(&cb);
+        if state != StateType::CLOSED {
+            fast_fail(&cb);
+        }
+        if state == StateType::HALF_OPEN {
+            expire(&cb);
+            drive(&cb, 1, YES);
+        }
+        assert_eq!(kind(&cb), state);
+
+        cb.change_settings(|config| config.error_rate_threshold_pct = 0);
+        // Disabled gRPC requests bypass execute. Re-enabling must start a
+        // fresh window even without any call to execute while disabled.
+        cb.change_settings(|config| {
+            config.error_rate_threshold_pct = SETTINGS.error_rate_threshold_pct
+        });
+
+        succeeds(&cb);
+        assert_eq!(kind(&cb), StateType::CLOSED, "{state:?}");
+        expire(&cb);
+        succeeds(&cb);
+        assert_eq!(kind(&cb), StateType::CLOSED, "{state:?}");
+    }
 }
 
 #[test]

@@ -1751,8 +1751,8 @@
               "upper_bound": 2.048
             }
           ],
-          "sample_count": 2,
-          "sample_sum": 106
+          "sample_count": 1,
+          "sample_sum": 38
         },
         "label": [
           {
@@ -4289,6 +4289,76 @@
           {
             "name": "type",
             "value": "get"
+          }
+        ]
+      },
+      {
+        "histogram": {
+          "bucket": [
+            {
+              "cumulative_count": 0,
+              "upper_bound": 0.0005
+            },
+            {
+              "cumulative_count": 0,
+              "upper_bound": 0.001
+            },
+            {
+              "cumulative_count": 0,
+              "upper_bound": 0.002
+            },
+            {
+              "cumulative_count": 0,
+              "upper_bound": 0.004
+            },
+            {
+              "cumulative_count": 0,
+              "upper_bound": 0.008
+            },
+            {
+              "cumulative_count": 0,
+              "upper_bound": 0.016
+            },
+            {
+              "cumulative_count": 0,
+              "upper_bound": 0.032
+            },
+            {
+              "cumulative_count": 0,
+              "upper_bound": 0.064
+            },
+            {
+              "cumulative_count": 0,
+              "upper_bound": 0.128
+            },
+            {
+              "cumulative_count": 0,
+              "upper_bound": 0.256
+            },
+            {
+              "cumulative_count": 0,
+              "upper_bound": 0.512
+            },
+            {
+              "cumulative_count": 0,
+              "upper_bound": 1.024
+            },
+            {
+              "cumulative_count": 0,
+              "upper_bound": 2.048
+            }
+          ],
+          "sample_count": 1,
+          "sample_sum": 68
+        },
+        "label": [
+          {
+            "name": "cluster",
+            "value": "oracle"
+          },
+          {
+            "name": "type",
+            "value": "get_all_keyspaces_gc_states"
           }
         ]
       },

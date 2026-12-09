@@ -17,7 +17,7 @@ mod dispatcher;
 mod request;
 mod stream;
 
-pub(crate) use client::{get_ts_async, Cli};
+pub(crate) use client::{get_ts_async, redispatch_tso_request, Cli};
 pub(crate) use stream::StreamBuilderFactory;
 
 /// Go `constants.DefaultKeyspaceGroupID`.

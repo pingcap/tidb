@@ -5,7 +5,7 @@
 //! waiting and whose `recvLoop` pairs each response with the oldest pending
 //! batch, in order.
 
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -168,7 +168,9 @@ pub(crate) struct TsoStream {
     state: AtomicI32,
     stopped_with_err: Mutex<Option<Error>>,
     estimated_latency_micros: AtomicU64,
-    ongoing_requests: AtomicI32,
+    /// Go `evicted`: set before the connection manager cancels the stream
+    /// for evicting it, so its pending requests fail with a retryable error.
+    evicted: AtomicBool,
     recv_loop: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -202,7 +204,7 @@ impl TsoStream {
             state: AtomicI32::new(STREAM_STATE_IDLE),
             stopped_with_err: Mutex::new(None),
             estimated_latency_micros: AtomicU64::new(0),
-            ongoing_requests: AtomicI32::new(0),
+            evicted: AtomicBool::new(false),
             recv_loop: Mutex::new(None),
         });
         let responses = open_responses(
@@ -286,6 +288,7 @@ impl TsoStream {
                 callback,
             ));
         }
+        self.ongoing_gauge.inc();
         self.state.store(prev_state, Ordering::Release);
 
         if let Err(error) = self.outbound.send(WireRequest {
@@ -308,9 +311,23 @@ impl TsoStream {
                 .tso_batch_send_latency
                 .observe(batch_start_time.elapsed().as_secs_f64());
         }
-        let ongoing = self.ongoing_requests.fetch_add(1, Ordering::AcqRel) + 1;
-        self.ongoing_gauge.set(f64::from(ongoing));
         Ok(())
+    }
+
+    /// Go `markEvicted`: the connection manager evicts the stream; call it
+    /// before canceling the stream.
+    pub(crate) fn mark_evicted(&self) {
+        self.evicted.store(true, Ordering::Release);
+    }
+
+    /// Go `canceledErr`: the error that finishes the pending requests once
+    /// the stream is canceled. An evicted stream fails them with
+    /// `ErrClientTSOStreamClosed`, which callers retry as a leader change.
+    fn canceled_err(&self) -> Error {
+        if self.evicted.load(Ordering::Acquire) {
+            return errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into();
+        }
+        Error::ContextCanceled
     }
 
     /// Go `EstimatedRPCLatency`: at least 100us.
@@ -446,15 +463,15 @@ async fn recv_loop(
                 Ok(responses) => responses,
                 Err(status) => break 'recv Error::GrpcAPI(status),
             },
-            _ = stream.cancel.cancelled() => break 'recv Error::ContextCanceled,
+            _ = stream.cancel.cancelled() => break 'recv stream.canceled_err(),
         };
         loop {
             if stream.cancel.is_cancelled() {
-                break 'recv Error::ContextCanceled;
+                break 'recv stream.canceled_err();
             }
             let received = tokio::select! {
                 received = responses.next() => received,
-                _ = stream.cancel.cancelled() => break 'recv Error::ContextCanceled,
+                _ = stream.cancel.cancelled() => break 'recv stream.canceled_err(),
             };
             // A successful Recv implies a pending batch.
             current_req = pending_requests.try_recv().ok();
@@ -480,6 +497,18 @@ async fn recv_loop(
                             .request_failed_duration_tso
                             .observe(latency.as_secs_f64());
                     }
+                    // `evicted` is set before the stream is canceled, but the
+                    // transport may report the cancellation first, so an
+                    // evicted stream's cancellation error also counts as
+                    // closed.
+                    if stream.evicted.load(Ordering::Acquire)
+                        && (stream.cancel.is_cancelled() || status.code() == tonic::Code::Cancelled)
+                    {
+                        break 'recv errs::ERR_CLIENT_TSO_STREAM_CLOSED
+                            .error()
+                            .with_stack()
+                            .into();
+                    }
                     break 'recv Error::GrpcAPI(status);
                 }
                 Some(Ok(result)) => result,
@@ -504,9 +533,8 @@ async fn recv_loop(
                 current_req = Some(request);
                 break 'recv errs::ERR_TSO_LENGTH.error().with_stack().into();
             }
+            stream.ongoing_gauge.dec();
             (request.callback)(result, request.req_keyspace_group_id, None);
-            let ongoing = stream.ongoing_requests.fetch_sub(1, Ordering::AcqRel) - 1;
-            stream.ongoing_gauge.set(f64::from(ongoing));
         }
     };
 
@@ -553,8 +581,13 @@ async fn recv_loop(
             Some(dup_error(&finish_with_err)),
         );
     }
-    stream.ongoing_requests.store(0, Ordering::Release);
     stream.ongoing_gauge.set(0.0);
+    let _ = metrics
+        .ongoing_request_count_gauge
+        .remove_label_values(&[stream.stream_id.as_ref()]);
+    let _ = metrics
+        .estimate_tso_latency_gauge
+        .remove_label_values(&[stream.stream_id.as_ref()]);
 }
 
 const FILTER_CUTOFF_FREQ: f64 = 1.0;

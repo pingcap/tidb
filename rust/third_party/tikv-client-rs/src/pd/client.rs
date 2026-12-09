@@ -147,6 +147,13 @@ pub trait PdClient: Send + Sync + 'static {
 
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp>;
 
+    /// pd-client `GetTSAsync(ctx).Wait()`: unlike [`Self::get_timestamp`]'s
+    /// `GetTS`, it reissues a request only after a leader change or a closed
+    /// TSO stream.
+    async fn get_timestamp_async(self: Arc<Self>) -> Result<Timestamp> {
+        self.get_timestamp().await
+    }
+
     /// Split regions at logical keys for large-transaction write spreading.
     async fn split_regions(
         self: Arc<Self>,
@@ -1793,6 +1800,10 @@ where
 
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
         self.pd.clone().get_timestamp().await
+    }
+
+    async fn get_timestamp_async(self: Arc<Self>) -> Result<Timestamp> {
+        self.pd.clone().get_timestamp_async().await
     }
 
     async fn cluster_id(&self) -> u64 {

@@ -48,6 +48,9 @@ impl<T> ConnectionCtx<T> {
 /// It starts no worker and does not close unregistered candidates on rejection.
 pub struct Manager<T> {
     connections: RwLock<HashMap<String, Arc<ConnectionCtx<T>>>>,
+    /// Go `onEvict`: called with the stream of a connection context right
+    /// before GC, `clean_all_and_store` or an overwriting `store` cancels it.
+    on_evict: Option<Box<dyn Fn(&T) + Send + Sync>>,
 }
 
 impl<T> Default for Manager<T> {
@@ -59,8 +62,16 @@ impl<T> Default for Manager<T> {
 impl<T> Manager<T> {
     /// Creates an empty manager with Go's initial map capacity.
     pub fn new() -> Self {
+        Self::new_with_evict_hook(None)
+    }
+
+    /// Go `NewManagerWithEvictHook`: `on_evict` sees the stream of a context
+    /// before it is canceled for being evicted, so that the stream can tell
+    /// its pending requests to retry with another connection.
+    pub fn new_with_evict_hook(on_evict: Option<Box<dyn Fn(&T) + Send + Sync>>) -> Self {
         Self {
             connections: RwLock::new(HashMap::with_capacity(3)),
+            on_evict,
         }
     }
 
@@ -82,7 +93,7 @@ impl<T> Manager<T> {
         if !overwrite && connections.contains_key(&connection.stream_url) {
             return false;
         }
-        Self::release_locked(&mut connections, &connection.stream_url);
+        self.evict_locked(&mut connections, &connection.stream_url);
         connections.insert(connection.stream_url.clone(), connection.clone());
         true
     }
@@ -95,7 +106,7 @@ impl<T> Manager<T> {
             .connections
             .write()
             .expect("PD connection manager poisoned");
-        Self::gc_locked(&mut connections, |url| url != connection.stream_url);
+        self.gc_locked(&mut connections, |url| url != connection.stream_url);
         if connections.contains_key(&connection.stream_url) {
             return false;
         }
@@ -109,29 +120,48 @@ impl<T> Manager<T> {
             .connections
             .write()
             .expect("PD connection manager poisoned");
-        Self::gc_locked(&mut connections, condition);
+        self.gc_locked(&mut connections, condition);
     }
 
     fn gc_locked(
+        &self,
         connections: &mut HashMap<String, Arc<ConnectionCtx<T>>>,
         mut condition: impl FnMut(&str) -> bool,
     ) {
-        connections.retain(|url, connection| {
-            if condition(url) {
-                connection.cancel();
-                false
-            } else {
-                true
-            }
-        });
+        let urls: Vec<String> = connections.keys().filter(|url| condition(url)).cloned().collect();
+        for url in urls {
+            self.evict_locked(connections, &url);
+        }
+    }
+
+    /// Go `evictLocked`: a context the manager stops using while its stream
+    /// may still serve requests; `on_evict` runs before the cancellation, so
+    /// the stream can fail its pending requests with a retryable error.
+    fn evict_locked(&self, connections: &mut HashMap<String, Arc<ConnectionCtx<T>>>, url: &str) {
+        let Some(connection) = connections.get(url) else {
+            return;
+        };
+        if let Some(on_evict) = &self.on_evict {
+            on_evict(&connection.stream);
+        }
+        Self::release_locked(connections, url);
     }
 
     /// Cancels and removes all registered entries; the manager can be reused.
+    /// It does not evict them, so `on_evict` is not called.
     pub fn release_all(&self) {
-        self.gc(|_| true);
+        let mut connections = self
+            .connections
+            .write()
+            .expect("PD connection manager poisoned");
+        let urls: Vec<String> = connections.keys().cloned().collect();
+        for url in urls {
+            Self::release_locked(&mut connections, &url);
+        }
     }
 
-    /// Cancels and removes this URL; releasing a missing URL is a no-op.
+    /// Cancels and removes this URL; releasing a missing URL is a no-op. It
+    /// does not evict the context, so `on_evict` is not called.
     pub fn release(&self, url: &str) {
         let mut connections = self
             .connections
@@ -211,6 +241,38 @@ mod tests {
             url.to_owned(),
             stream,
         ))
+    }
+
+    /// pd-client `TestEvictHook`: GC, `clean_all_and_store` and an
+    /// overwriting `store` evict, calling the hook before canceling; release
+    /// and `release_all` do not.
+    #[test]
+    fn source_go_connectionctx_test_evict_hook() {
+        let evicted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = evicted.clone();
+        let manager = Manager::new_with_evict_hook(Some(Box::new(move |stream: &i32| {
+            seen.lock().unwrap().push(*stream);
+        })));
+        let store = |url: &str, stream, overwrite| {
+            let connection = connection(url, stream);
+            assert!(manager.store(&connection, overwrite));
+            connection
+        };
+        let first = store("url1", 1, false);
+        let second = store("url1", 2, true);
+        assert!(first.ctx.is_cancelled());
+        let third = store("url3", 3, false);
+        manager.gc(|url| url == "url3");
+        assert!(third.ctx.is_cancelled());
+        let fourth = connection("url4", 4);
+        assert!(manager.clean_all_and_store(&fourth));
+        assert!(second.ctx.is_cancelled());
+        assert_eq!(*evicted.lock().unwrap(), [1, 3, 2]);
+        store("url5", 5, false);
+        manager.release("url5");
+        manager.release_all();
+        assert!(fourth.ctx.is_cancelled());
+        assert_eq!(*evicted.lock().unwrap(), [1, 3, 2]);
     }
 
     #[test]

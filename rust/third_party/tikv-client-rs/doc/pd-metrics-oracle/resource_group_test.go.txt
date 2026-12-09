@@ -20,7 +20,6 @@ func TestRustParityCollectorOracle(t *testing.T) {
 	ResourceGroupTokenRequestCounter.WithLabelValues("variable0", "variable1").Add(1.25)
 	LowTokenRequestNotifyCounter.WithLabelValues("variable0").Add(1.25)
 	TokenConsumedHistogram.WithLabelValues("variable0").Observe(1.25)
-	RequestSourceRUCounter.WithLabelValues("variable0", "variable1", "variable2", "variable3").Add(1.25)
 	CopReadPrechargeCounter.WithLabelValues("variable0").Add(1.25)
 	CopReadNoPrechargeCounter.WithLabelValues("variable0").Add(1.25)
 	PagingPrechargeBytesCounter.WithLabelValues("variable0").Add(1.25)
@@ -39,7 +38,6 @@ func TestRustParityCollectorOracle(t *testing.T) {
 		"ResourceGroupTokenRequestCounter": ResourceGroupTokenRequestCounter,
 		"LowTokenRequestNotifyCounter":     LowTokenRequestNotifyCounter,
 		"TokenConsumedHistogram":           TokenConsumedHistogram,
-		"RequestSourceRUCounter":           RequestSourceRUCounter,
 		"CopReadPrechargeCounter":          CopReadPrechargeCounter,
 		"CopReadNoPrechargeCounter":        CopReadNoPrechargeCounter,
 		"PagingPrechargeBytesCounter":      PagingPrechargeBytesCounter,
