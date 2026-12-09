@@ -53,16 +53,34 @@ where
     S: StoreClient,
 {
     fn all_ddl_jobs(&self) -> Result<(Vec<Job>, Vec<Job>), String> {
+        self.ddl_jobs_with_filter(&tidb_ddl::ddl_history::DdlJobsFilter::default())
+    }
+
+    fn ddl_jobs_with_filter(
+        &self,
+        filter: &tidb_ddl::ddl_history::DdlJobsFilter,
+    ) -> Result<(Vec<Job>, Vec<Job>), String> {
         // Go `GetAllDDLJobs`: `select job_meta from mysql.tidb_ddl_job ...
         // order by job_id`.
-        let running = tidb_ddl::ddl_history::with_pool_session(self.sess_pool.as_ref(), |se| {
-            tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(se, "1 order by job_id")
-                .map_err(|error| error.to_string())
-        })?;
+        let running = if filter.skip_running_jobs {
+            Vec::new()
+        } else {
+            tidb_ddl::ddl_history::with_pool_session(self.sess_pool.as_ref(), |se| {
+                tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(se, "1 order by job_id")
+                    .map_err(|error| error.to_string())
+            })?
+        };
+        if filter.skip_history_jobs {
+            return Ok((running, Vec::new()));
+        }
         let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
         let mut transaction = storage.begin().map_err(|error| error.to_string())?;
         let history = (|| {
-            let mut iterator = Mutator::new(&mut transaction).get_last_history_ddl_jobs_iterator::<Job>()?;
+            let mut iterator = Mutator::new(&mut transaction).get_last_history_ddl_jobs_iterator_with_filter::<Job>(
+                filter.schema_names.clone(),
+                filter.table_names.clone(),
+                filter.min_job_id,
+            )?;
             let mut history = Vec::new();
             loop {
                 let mut page = Vec::new();

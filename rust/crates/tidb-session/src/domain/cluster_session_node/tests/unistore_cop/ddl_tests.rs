@@ -7219,6 +7219,40 @@ fn test_mdl_internal_session_ddl_system_table_write_validated_at_commit() {
 
 /// Go `TestDDLHistoryBasic`'s ErrEntryTooLarge half (`compactCancelledJobArgsForHistory`):
 /// a cancelled job whose history entry is larger than `txn-entry-size-limit`
+/// Go `DDLJobRetriever.initial` (5f929142dfb): `information_schema.ddl_jobs`
+/// passes the extractor's `MinJobID` to the history iterator as a lower
+/// bound, and a `state` that only running jobs have skips the history. An
+/// unreadable history entry below the bound fails only an unbounded read.
+#[test]
+fn ddl_jobs_never_reads_history_below_min_job_id() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = testkit(&stack, 4101);
+    tk.must_exec("create database if not exists test");
+    tk.must_exec("use test");
+    tk.must_exec("create table hist_bound_t (a int)");
+    let job_id: i64 = tk.must_query("admin show ddl jobs 1").rows()[0][0].parse().unwrap();
+    stack
+        .factory
+        .meta_store
+        .get()
+        .unwrap()
+        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
+            let mut txn = txn;
+            tidb_structure::TxStructure::new(&mut txn, tidb_tablecodec::table_key::META_PREFIX).h_set(
+                tidb_meta::key::DDL_JOB_HISTORY,
+                &tidb_meta::key::job_id_key(1),
+                b"{not a job",
+            )
+        })
+        .unwrap();
+    assert!(tk.exec_to_err("select count(*) from information_schema.ddl_jobs").is_some(), "an unbounded read decodes the entry");
+    assert_eq!(
+        tk.must_query(&format!("select job_id, table_name from information_schema.ddl_jobs where job_id >= {job_id}")).rows(),
+        [[job_id.to_string(), "hist_bound_t".to_owned()]]
+    );
+    assert!(tk.must_query("select job_id from information_schema.ddl_jobs where state = 'queueing'").rows().is_empty());
+}
+
 /// moves to history with its arguments dropped instead of failing the step.
 #[test]
 fn cancelled_job_history_entry_too_large_drops_its_args() {

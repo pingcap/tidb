@@ -15,7 +15,7 @@
 //! The KV transaction Go `pkg/structure` reads and writes through (Go's
 //! `kv.Retriever` / `kv.RetrieverMutator` handles of `NewStructure`).
 
-use crate::StructureError;
+use crate::{prefix_next, StructureError};
 
 /// Streaming raw iterator used by Go's `structure.ReverseHashIterator`.
 ///
@@ -128,6 +128,26 @@ pub trait RawTransaction {
         ))
     }
 
+    /// Go `IterReverse(prefix.PrefixNext(), lowerBound)`: the reverse
+    /// iterator over `prefix` that stops below the inclusive encoded
+    /// `lower_inclusive`. Only `[lower_inclusive, prefix end)` is read.
+    fn reverse_scan_prefix_with_lower_bound(
+        &mut self,
+        prefix: &[u8],
+        lower_inclusive: Option<&[u8]>,
+    ) -> Result<Box<dyn RawKvIterator<Error = Self::Error>>, Self::Error> {
+        let Some(lower) = lower_inclusive.filter(|lower| *lower > prefix) else {
+            return self.reverse_scan_prefix(prefix, None);
+        };
+        let end = prefix_next(prefix);
+        let mut entries = Vec::new();
+        self.iterate_range(lower, &end, &mut |key, value| {
+            entries.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        })?;
+        Ok(owned_reverse_iterator(entries, None, None))
+    }
+
     /// Iterates the half-open encoded key range `[start, end)` in byte order.
     /// Implementations must stream rather than materialize the range: Go's
     /// `IterAllTables` exists specifically to avoid loading all metadata at
@@ -168,6 +188,14 @@ impl<T: RawTransaction + ?Sized> RawTransaction for &mut T {
         upper_inclusive: Option<&[u8]>,
     ) -> Result<Box<dyn RawKvIterator<Error = Self::Error>>, Self::Error> {
         (**self).reverse_scan_prefix(prefix, upper_inclusive)
+    }
+
+    fn reverse_scan_prefix_with_lower_bound(
+        &mut self,
+        prefix: &[u8],
+        lower_inclusive: Option<&[u8]>,
+    ) -> Result<Box<dyn RawKvIterator<Error = Self::Error>>, Self::Error> {
+        (**self).reverse_scan_prefix_with_lower_bound(prefix, lower_inclusive)
     }
 
     fn iterate_range(

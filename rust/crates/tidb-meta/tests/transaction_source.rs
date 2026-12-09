@@ -1909,6 +1909,7 @@ fn ddl_history_is_big_endian_reverse_inclusive_and_filtered_before_decode() {
             .get_last_history_ddl_jobs_iterator_with_filter::<RecordedJob>(
                 BTreeSet::from([schema.to_owned()]),
                 BTreeSet::from([table.to_owned()]),
+                0,
             )
             .unwrap();
         let mut jobs = Vec::new();
@@ -1972,10 +1973,40 @@ fn ddl_history_count_buffer_filter_and_decode_error_edges_match_go() {
         .get_last_history_ddl_jobs_iterator_with_filter::<PoisonJob>(
             BTreeSet::new(),
             BTreeSet::from(["ok".to_owned()]),
+            0,
         )
         .unwrap();
     filtered.get_last_jobs(2, &mut jobs).unwrap();
     assert_eq!(jobs.iter().map(|job| job.id).collect::<Vec<_>>(), [1]);
+}
+
+/// Go `GetLastHistoryDDLJobsIteratorWithFilter`'s `minJobID` (5f929142dfb):
+/// the reverse scan stops at the inclusive lower bound, so a job below it is
+/// never read -- here a poison entry that would fail every unbounded read.
+#[test]
+fn ddl_history_min_job_id_bounds_the_reverse_scan() {
+    let meta = Mutator::new(MemoryTransaction::default());
+    for mut job in [
+        PoisonJob { id: 1, schema_name: "s".to_owned(), table_name: "poison".to_owned(), poison: true },
+        PoisonJob { id: 2, schema_name: "s".to_owned(), table_name: "a".to_owned(), poison: false },
+        PoisonJob { id: 3, schema_name: "s".to_owned(), table_name: "b".to_owned(), poison: false },
+        PoisonJob { id: 4, schema_name: "s".to_owned(), table_name: "a".to_owned(), poison: false },
+    ] {
+        meta.add_history_ddl_job(&mut job, false).unwrap();
+    }
+    let ids = |table: Option<&str>, min_job_id: i64| {
+        let tables = table.map_or_else(BTreeSet::new, |table| BTreeSet::from([table.to_owned()]));
+        let mut iterator = meta
+            .get_last_history_ddl_jobs_iterator_with_filter::<PoisonJob>(BTreeSet::new(), tables, min_job_id)
+            .unwrap();
+        let mut jobs = Vec::new();
+        iterator.get_last_jobs(9, &mut jobs).map(|()| jobs.iter().map(|job| job.id).collect::<Vec<_>>())
+    };
+    assert_eq!(ids(None, 2), Ok(vec![4, 3, 2]), "inclusive of min_job_id");
+    assert_eq!(ids(None, 4), Ok(vec![4]));
+    assert_eq!(ids(Some("a"), 2), Ok(vec![4, 2]));
+    assert_eq!(ids(None, 5), Ok(vec![]));
+    assert_eq!(ids(None, 0), Err(MetaError::InvalidJson("poison job".to_owned())), "zero is unbounded");
 }
 
 #[test]
@@ -2027,6 +2058,7 @@ fn ddl_history_preserves_constructor_and_both_next_error_boundaries() {
         .get_last_history_ddl_jobs_iterator_with_filter::<RecordedJob>(
             BTreeSet::from(["does-not-match".to_owned()]),
             BTreeSet::new(),
+            0,
         )
         .unwrap();
     jobs.push(job(98, "old", "old"));

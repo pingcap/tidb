@@ -23,6 +23,19 @@ pub trait DdlJobHistoryStore: Send + Sync {
     /// (`GetLastHistoryDDLJobsIterator`).
     fn all_ddl_jobs(&self) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), String>;
 
+    /// Go `DDLJobRetriever.initial`'s reads (5f929142dfb): the running jobs
+    /// unless `filter.skip_running_jobs`, then -- unless
+    /// `filter.skip_history_jobs` -- the history newest first through
+    /// `GetLastHistoryDDLJobsIteratorWithFilter`. The reader's Selection
+    /// still filters every row, so a store may answer with every job.
+    fn ddl_jobs_with_filter(
+        &self,
+        filter: &DdlJobsFilter,
+    ) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), String> {
+        let _ = filter;
+        self.all_ddl_jobs()
+    }
+
     /// Go `ScanHistoryDDLJobs` over a fresh transaction's meta: the history
     /// newest first -- from `start_job_id` down when it is set -- up to
     /// `limit` jobs.
@@ -32,6 +45,50 @@ pub trait DdlJobHistoryStore: Send + Sync {
     /// and the first reorganization job of `mysql.tidb_ddl_job`
     /// (`get2JobsFromTable`) and the schema version with a non-empty diff.
     fn get_ddl_info(&self) -> Result<DdlInfo, String>;
+}
+
+/// Go `DDLJobRetriever.initial`'s use of `InfoSchemaDDLExtractor`: which
+/// job sets to read, and the history iterator's filter.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DdlJobsFilter {
+    /// No `state` predicate names a running state.
+    pub skip_running_jobs: bool,
+    /// No `state` predicate names `cancelled` or `synced`.
+    pub skip_history_jobs: bool,
+    /// `ColPredicates["db_name"]`.
+    pub schema_names: std::collections::BTreeSet<String>,
+    /// `ColPredicates["table_name"]`.
+    pub table_names: std::collections::BTreeSet<String>,
+    /// `MinJobID`: the history's lower bound, zero for none.
+    pub min_job_id: i64,
+}
+
+impl DdlJobsFilter {
+    /// The retriever's state rule: a `state` predicate reads the history
+    /// only for `cancelled` / `synced`, and the running jobs only for any
+    /// other state.
+    #[must_use]
+    pub fn new(
+        states: Option<&std::collections::BTreeSet<String>>,
+        schema_names: std::collections::BTreeSet<String>,
+        table_names: std::collections::BTreeSet<String>,
+        min_job_id: i64,
+    ) -> Self {
+        let (mut skip_running_jobs, mut skip_history_jobs) = (false, false);
+        if let Some(states) = states {
+            skip_running_jobs = true;
+            skip_history_jobs = true;
+            for state in states {
+                let state = state.to_lowercase();
+                if state == "cancelled" || state == "synced" {
+                    skip_history_jobs = false;
+                } else {
+                    skip_running_jobs = false;
+                }
+            }
+        }
+        Self { skip_running_jobs, skip_history_jobs, schema_names, table_names, min_job_id }
+    }
 }
 
 /// Go `get2JobsFromTable` over `mysql.tidb_ddl_job`'s rows in job order:
@@ -254,3 +311,26 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod ddl_jobs_filter_tests {
+    use super::DdlJobsFilter;
+    use std::collections::BTreeSet;
+
+    /// Go `DDLJobRetriever.initial`: `cancelled` / `synced` keep the history,
+    /// any other state keeps the running jobs, and no `state` keeps both.
+    #[test]
+    fn state_predicates_choose_the_job_sets_like_go() {
+        let skips = |states: Option<&[&str]>| {
+            let states = states.map(|states| states.iter().map(|state| (*state).to_owned()).collect::<BTreeSet<_>>());
+            let filter = DdlJobsFilter::new(states.as_ref(), BTreeSet::new(), BTreeSet::new(), 0);
+            (filter.skip_running_jobs, filter.skip_history_jobs)
+        };
+        assert_eq!(skips(None), (false, false));
+        assert_eq!(skips(Some(&["synced"])), (true, false));
+        assert_eq!(skips(Some(&["Cancelled"])), (true, false));
+        assert_eq!(skips(Some(&["running"])), (false, true));
+        assert_eq!(skips(Some(&["queueing", "synced"])), (false, false));
+        assert_eq!(skips(Some(&[])), (true, true));
+    }
+}

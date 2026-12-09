@@ -1739,13 +1739,28 @@ impl<T: MetaTransaction> Mutator<T> {
         self.history_ddl_jobs_from_field(None, BTreeSet::new(), BTreeSet::new())
     }
 
-    /// Go `Mutator.GetLastHistoryDDLJobsIteratorWithFilter`.
+    /// Go `Mutator.GetLastHistoryDDLJobsIteratorWithFilter` (5f929142dfb): a
+    /// positive `min_job_id` bounds the reverse scan
+    /// (`NewHashReverseIterWithLowerBound`), so older history is never read.
     pub fn get_last_history_ddl_jobs_iterator_with_filter<J: DdlJobCodec>(
         &self,
         schema_names: BTreeSet<String>,
         table_names: BTreeSet<String>,
+        min_job_id: i64,
     ) -> Result<HistoryDdlJobIterator<J>> {
-        self.history_ddl_jobs_from_field(None, schema_names, table_names)
+        if min_job_id <= 0 {
+            return self.history_ddl_jobs_from_field(None, schema_names, table_names);
+        }
+        let mut transaction = self.lock()?;
+        let prefix = encode_meta_key_prefix(key::DDL_JOB_HISTORY);
+        let lower = encode_meta_key(key::DDL_JOB_HISTORY, &key::job_id_key(min_job_id));
+        let iterator = transaction.reverse_scan_prefix_with_lower_bound(&prefix, Some(&lower))?;
+        Ok(HistoryDdlJobIterator {
+            iterator,
+            schema_names,
+            table_names,
+            marker: std::marker::PhantomData,
+        })
     }
 
     /// Go `Mutator.GetHistoryDDLJobsIterator`, inclusive of `start_job_id`.
