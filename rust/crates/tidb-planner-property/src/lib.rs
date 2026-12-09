@@ -186,6 +186,17 @@ impl MppPartitionColumn {
         }
     }
 
+    /// Go `IsProjectedUnchanged` (90606ad7e57): the projection outputs this
+    /// key under the same column ID and reads its value directly from the
+    /// input.
+    #[must_use]
+    pub fn is_projected_unchanged(&self, schema: &tidb_expr::schema::Schema, exprs: &[tidb_expr::expression::Expression]) -> bool {
+        usize::try_from(schema.column_index(&self.col))
+            .ok()
+            .and_then(|idx| exprs.get(idx))
+            .is_some_and(|expr| self.col.equal_column(expr))
+    }
+
     /// Go `MPPPartitionColumn.Equal`.
     pub fn equal(&self, other: &Self) -> bool {
         (self.collate_id >= 0 || self.collate_id == other.collate_id)

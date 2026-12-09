@@ -197,6 +197,13 @@ impl BasePhysicalPlan {
         self.children_req_props[idx].as_ref()
     }
 
+    /// Go `len(p.childrenReqProps) > 0 && p.childrenReqProps[0] != nil`: the
+    /// first child's required property, if any was recorded.
+    #[must_use]
+    pub fn first_child_req_prop(&self) -> Option<&PhysicalProperty> {
+        self.children_req_props.first().and_then(Option::as_ref)
+    }
+
     /// Go `SetChildrenReqProps(reqProps)` (`base_physical_plan.go:356`).
     pub fn set_children_req_props(&mut self, props: Vec<Option<PhysicalProperty>>) {
         self.children_req_props = props;
@@ -507,12 +514,7 @@ impl PhysicalProjection {
     /// scan subtree.
     #[must_use]
     pub fn requires_skip_scan(&self) -> bool {
-        // Go: `len(p.childrenReqProps) > 0 && p.childrenReqProps[0] != nil`.
-        self.base
-            .children_req_props
-            .first()
-            .and_then(Option::as_ref)
-            .is_some_and(|prop| prop.skip_scan_info.is_some())
+        self.base.first_child_req_prop().is_some_and(|prop| prop.skip_scan_info.is_some())
     }
 }
 

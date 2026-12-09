@@ -389,7 +389,7 @@ fn attach_hash_agg_to_mpp(
                     else {
                         return Ok(Task::invalid_task());
                     };
-                    let task = attach_plan_2_task(split.expand, Task::Mpp(mpp));
+                    let task = expand_attach_2_mpp_task(split.expand, mpp);
                     let task = attach_plan_2_task(split.partial_projection, task);
                     let mut partial = split.partial;
                     if let PhysicalPlan::HashAgg(partial_hash_agg) = &mut partial {
@@ -1613,13 +1613,13 @@ pub(crate) fn attach2_task_in(
         }
         // Go attach2Task4PhysicalExpand retains an MPP child on TiFlash;
         // all other children finish their remote reads before root expansion.
-        PhysicalPlan::Expand(_) => {
-            let task = match first.copy() {
-                mpp @ Task::Mpp(_) => mpp,
-                other => other.convert_to_root_task_in(allocator, evaluate)?,
-            };
-            Ok(attach_plan_2_task(plan, task))
-        }
+        PhysicalPlan::Expand(_) => match first.copy() {
+            Task::Mpp(mpp) => Ok(expand_attach_2_mpp_task(plan, mpp)),
+            other => {
+                let task = other.convert_to_root_task_in(allocator, evaluate)?;
+                Ok(attach_plan_2_task(plan, task))
+            }
+        },
         // `attach2Task4PhysicalProjection` (`task.go:1506`): the cop arm
         // pushes the projection onto the cop task — staying a COP task —
         // when there are no root conds, no index-merge parts, and every
@@ -1671,7 +1671,10 @@ pub(crate) fn attach2_task_in(
                     unreachable!("the arm matched Projection");
                 };
                 if tidb_expr::infer_pushdown::can_exprs_push_down_reporting(&projection.exprs, tidb_kv::store_type::StoreType::TiFlash, blacklist, &tidb_planner_core_operator_physicalop::enforce::push_down_reporter(session)) {
-                    Ok(attach_plan_2_task(plan, first))
+                    let Task::Mpp(mpp) = first else {
+                        unreachable!("the arm matched Mpp");
+                    };
+                    Ok(projection_attach_2_mpp_task(plan, mpp))
                 } else {
                     let converted = first.into_root_task_in(allocator, evaluate)?;
                     Ok(attach_plan_2_task(skip_scan_projection_rows(plan, &converted), converted))
@@ -5456,4 +5459,195 @@ fn skip_scan_projection_rows(mut plan: PhysicalPlan, converted: &Task) -> Physic
         crate::find_best_task::skip_scan::set_skip_scan_rows(&mut plan, rows);
     }
     plan
+}
+
+/// Go `PhysicalProjection.Attach2MPPTask` (90606ad7e57): the projection keeps
+/// a hash distribution only when every key survives unchanged. A child that
+/// met a hash requirement with an equivalent key the projection drops is
+/// refused, so the requirement is enforced above the projection.
+fn projection_attach_2_mpp_task(plan: PhysicalPlan, mpp: tidb_planner_core_operator_physicalop::task::MppTask) -> Task {
+    let mut lost_key = false;
+    if mpp.part_tp == MppPartitionType::Hash {
+        if let PhysicalPlan::Projection(projection) = &plan {
+            if let Some(schema) = projection.base.base.schema() {
+                lost_key = !mpp.hash_cols.iter().all(|key| key.is_projected_unchanged(schema, &projection.exprs));
+            }
+        }
+    }
+    let child_required_hash = plan
+        .base()
+        .first_child_req_prop()
+        .is_some_and(|prop| prop.mpp_partition_tp == MppPartitionType::Hash);
+    if lost_key && child_required_hash {
+        return Task::invalid_task();
+    }
+    let task = attach_plan_2_task(plan, Task::Mpp(mpp));
+    let Task::Mpp(mut mpp) = task else {
+        unreachable!("attaching to an MPP task keeps it MPP");
+    };
+    if lost_key {
+        mpp.part_tp = MppPartitionType::Any;
+        mpp.hash_cols.clear();
+    }
+    Task::Mpp(mpp)
+}
+
+/// Go `PhysicalExpand.Attach2MPPTask` (90606ad7e57): hash partitioning
+/// survives only when every level passes every hash key through.
+fn expand_attach_2_mpp_task(plan: PhysicalPlan, mpp: tidb_planner_core_operator_physicalop::task::MppTask) -> Task {
+    let preserved = mpp.part_tp != MppPartitionType::Hash
+        || matches!(&plan, PhysicalPlan::Expand(expand)
+            if mpp.hash_cols.iter().all(|key| expand_preserves_hash_key(expand, &key.col)));
+    let task = attach_plan_2_task(plan, Task::Mpp(mpp));
+    let Task::Mpp(mut mpp) = task else {
+        unreachable!("attaching to an MPP task keeps it MPP");
+    };
+    if !preserved {
+        mpp.part_tp = MppPartitionType::Any;
+        mpp.hash_cols.clear();
+    }
+    Task::Mpp(mpp)
+}
+
+/// Go `preservesHashKey`: the legacy grouping-sets Expand has no explicit
+/// per-level projections and keeps no key.
+fn expand_preserves_hash_key(
+    expand: &tidb_planner_core_operator_physicalop::expand::PhysicalExpand,
+    key: &tidb_expr::column::Column,
+) -> bool {
+    let Some(idx) = expand.base.base.schema().and_then(|schema| usize::try_from(schema.column_index(key)).ok()) else {
+        return false;
+    };
+    !expand.level_exprs.is_empty()
+        && expand.level_exprs.iter().all(|level| level.get(idx).is_some_and(|expr| key.equal_column(expr)))
+}
+
+#[cfg(test)]
+mod mpp_hash_key_tests {
+    use super::*;
+    use tidb_expr::column::Column;
+    use tidb_expr::schema::Schema;
+    use tidb_planner_core_base::PlanIdAllocator;
+    use tidb_planner_core_operator_physicalop::task::MppTask;
+    use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalProjection, PhysicalTableScan};
+    use tidb_planner_property::{MppPartitionColumn, PhysicalProperty};
+
+    fn column(unique_id: i64, code: tidb_datatype::FieldTypeCode) -> Column {
+        Column::new(unique_id, tidb_datatype::FieldType::new(code))
+    }
+
+    fn key(col: &Column, collate_id: i32) -> MppPartitionColumn {
+        MppPartitionColumn { col: col.clone(), collate_id }
+    }
+
+    fn hashed_child(allocator: &PlanIdAllocator, cols: &[Column], keys: Vec<MppPartitionColumn>) -> MppTask {
+        let mut base = BasePhysicalPlan::new(allocator, "TableFullScan", 0);
+        base.base.set_schema(Some(Schema::new(cols.to_vec())));
+        MppTask {
+            plan: Some(Box::new(PhysicalPlan::TableScan(PhysicalTableScan { base, ..PhysicalTableScan::default() }))),
+            part_tp: MppPartitionType::Hash,
+            hash_cols: keys,
+            ..MppTask::default()
+        }
+    }
+
+    /// Go `TestMPPProjectionPreservesHashKeys` (90606ad7e57).
+    #[test]
+    fn test_mpp_projection_preserves_hash_keys() {
+        use tidb_datatype::FieldTypeCode::Varchar;
+        let allocator = PlanIdAllocator::new();
+        let (a, b, alias) = (column(1, Varchar), column(2, Varchar), column(3, Varchar));
+        let keys = vec![key(&a, 46), key(&b, 63)];
+        let required = PhysicalProperty {
+            task_tp: tidb_planner_property::task_type::TaskType::Mpp,
+            mpp_partition_tp: MppPartitionType::Hash,
+            mpp_partition_cols: keys.clone(),
+            ..PhysicalProperty::default()
+        };
+        let e = |col: &Column| Expression::Column(col.clone());
+        for (name, exprs, schema, parent_key, preserves) in [
+            ("reordered", vec![e(&b), e(&a)], vec![b.clone(), a.clone()], b.clone(), true),
+            ("renamed", vec![e(&a), e(&b)], vec![a.clone(), alias.clone()], alias.clone(), false),
+            ("pruned", vec![e(&a)], vec![a.clone()], b.clone(), false),
+            ("replaced", vec![e(&a), e(&a)], vec![a.clone(), b.clone()], b.clone(), false),
+        ] {
+            let mut logical = tidb_planner_core_operator_logicalop::LogicalProjection {
+                exprs: exprs.clone(),
+                ..Default::default()
+            };
+            logical.base.base.set_schema(Some(Schema::new(schema.clone())));
+            let mut parent_prop = required.clone_essential_fields();
+            parent_prop.mpp_partition_cols = vec![keys[0].clone(), key(&parent_key, keys[1].collate_id)];
+            assert_eq!(logical.try_to_get_child_prop(&parent_prop).is_some(), preserves, "{name}");
+
+            let project = |prop: PhysicalProperty| {
+                let mut base = BasePhysicalPlan::new(&allocator, "Projection", 0);
+                base.base.set_schema(Some(Schema::new(schema.clone())));
+                base.set_children_req_props(vec![Some(prop)]);
+                let projection = PhysicalPlan::Projection(PhysicalProjection {
+                    base,
+                    exprs: exprs.clone(),
+                    calculate_no_delay: false,
+                    avoid_column_evaluator: false,
+                });
+                attach2_task(projection, vec![Task::Mpp(hashed_child(&allocator, &[a.clone(), b.clone()], keys.clone()))], None, &allocator)
+                    .unwrap()
+            };
+            let Task::Mpp(mpp) = project(PhysicalProperty {
+                task_tp: tidb_planner_property::task_type::TaskType::Mpp,
+                ..PhysicalProperty::default()
+            }) else {
+                panic!("{name}: an MPP task");
+            };
+            if preserves {
+                assert_eq!(mpp.part_tp, MppPartitionType::Hash, "{name}");
+                assert!(mpp.hash_cols.iter().zip(&keys).all(|(got, want)| got.equal(want)), "{name}");
+            } else {
+                assert_eq!(mpp.part_tp, MppPartitionType::Any, "{name}");
+                assert!(mpp.hash_cols.is_empty(), "{name}");
+                assert!(project(required.clone()).invalid(), "{name}");
+            }
+        }
+    }
+
+    /// Go `TestMPPExpandPreservesHashKeys` (90606ad7e57).
+    #[test]
+    fn test_mpp_expand_preserves_hash_keys() {
+        use tidb_datatype::FieldTypeCode::Long;
+        let allocator = PlanIdAllocator::new();
+        let (a, b) = (column(1, Long), column(2, Long));
+        let keys = vec![key(&a, 0), key(&b, 0)];
+        let expand_with = |second_level_b: Expression| {
+            let mut base = BasePhysicalPlan::new(&allocator, "Expand", 0);
+            base.base.set_schema(Some(Schema::new(vec![a.clone(), b.clone()])));
+            let expand = PhysicalPlan::Expand(tidb_planner_core_operator_physicalop::expand::PhysicalExpand {
+                base,
+                level_exprs: vec![
+                    vec![Expression::Column(a.clone()), Expression::Column(b.clone())],
+                    vec![Expression::Column(a.clone()), second_level_b],
+                ],
+                ..Default::default()
+            });
+            let Task::Mpp(mpp) = attach2_task(
+                expand,
+                vec![Task::Mpp(hashed_child(&allocator, &[a.clone(), b.clone()], keys.clone()))],
+                None,
+                &allocator,
+            )
+            .unwrap() else {
+                panic!("an MPP task");
+            };
+            mpp
+        };
+        let preserved = expand_with(Expression::Column(b.clone()));
+        assert_eq!(preserved.part_tp, MppPartitionType::Hash);
+        assert!(preserved.hash_cols.iter().zip(&keys).all(|(got, want)| got.equal(want)));
+        // Go `NewNullWithFieldType(tp)`.
+        let nulled = expand_with(Expression::Constant(tidb_expr::constant::Constant::new(
+            tidb_datatype::Datum::Null,
+            tidb_datatype::FieldType::new(Long),
+        )));
+        assert_eq!(nulled.part_tp, MppPartitionType::Any);
+        assert!(nulled.hash_cols.is_empty());
+    }
 }

@@ -140,14 +140,22 @@ impl LogicalProjection {
     }
 
     /// Go `TryToGetChildProp` (`logical_projection.go:524`): the parent's
-    /// property expressed over this projection's child, or `None` when a
-    /// required order runs through a computed expression.
+    /// property translated to the projection's input, or `None` when a
+    /// required order or hash key runs through a computed expression.
     #[must_use]
     pub fn try_to_get_child_prop(
         &self,
         prop: &tidb_planner_property::PhysicalProperty,
     ) -> Option<tidb_planner_property::PhysicalProperty> {
         let mut new_prop = prop.clone_essential_fields();
+        // Go 90606ad7e57: a hash partitioning crosses only keys the
+        // projection passes through unchanged.
+        if prop.mpp_partition_tp == tidb_planner_property::MppPartitionType::Hash {
+            let schema = self.base.base.schema()?;
+            if !prop.mpp_partition_cols.iter().all(|key| key.is_projected_unchanged(schema, &self.exprs)) {
+                return None;
+            }
+        }
         if !prop.sort_items.is_empty() {
             new_prop.sort_items = self.try_transform_sort_items(&prop.sort_items)?;
         }
