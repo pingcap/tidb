@@ -627,32 +627,37 @@ func TestIndexUsageTable(t *testing.T) {
 	tk.MustQuery(`select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage
 				where TABLE_SCHEMA = 'test';`).Sort().Check(
 		testkit.RowsWithSep("|",
+			"test|idt1|PRIMARY",
 			"test|idt1|idx_1",
 			"test|idt1|idx_2",
 			"test|idt1|idx_3",
-			"test|idt1|primary",
+			"test|idt2|PRIMARY",
 			"test|idt2|idx_1",
 			"test|idt2|idx_2",
 			"test|idt2|idx_4",
-			"test|idt2|primary",
-			"test|idt3|primary",
-			"test|idt4|primary"))
+			"test|idt3|PRIMARY",
+			"test|idt4|PRIMARY"))
 	tk.MustQuery(`select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage where TABLE_NAME = 'idt1'`).Sort().Check(
 		testkit.RowsWithSep("|",
+			"test|idt1|PRIMARY",
 			"test|idt1|idx_1",
 			"test|idt1|idx_2",
-			"test|idt1|idx_3",
-			"test|idt1|primary"))
+			"test|idt1|idx_3"))
 	tk.MustQuery("select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage where INDEX_NAME = 'IDX_3'").Check(
+		testkit.Rows())
+	tk.MustQuery("select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage where INDEX_NAME = 'IDX_3' collate utf8mb4_general_ci").Check(
+		testkit.RowsWithSep("|",
+			"test|idt1|idx_3"))
+	tk.MustQuery("select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage where INDEX_NAME = 'idx_3'").Check(
 		testkit.RowsWithSep("|",
 			"test|idt1|idx_3"))
 	tk.MustQuery(`select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage
 				where TABLE_SCHEMA = 'test' and TABLE_NAME = 'idt1';`).Sort().Check(
 		testkit.RowsWithSep("|",
+			"test|idt1|PRIMARY",
 			"test|idt1|idx_1",
 			"test|idt1|idx_2",
-			"test|idt1|idx_3",
-			"test|idt1|primary"))
+			"test|idt1|idx_3"))
 	tk.MustQuery(`select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage
 				where TABLE_SCHEMA = 'test' and INDEX_NAME = 'idx_2';`).Sort().Check(
 		testkit.RowsWithSep("|",
@@ -673,7 +678,7 @@ func TestIndexUsageTable(t *testing.T) {
 	tk.MustQuery(`select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage
 				where TABLE_SCHEMA = 'test1';`).Check(testkit.Rows())
 	tk.MustQuery(`select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage
-				where TABLE_NAME = 'idt3';`).Check(testkit.Rows("test idt3 primary"))
+				where TABLE_NAME = 'idt3';`).Check(testkit.Rows("test idt3 PRIMARY"))
 	tk.MustQuery(`select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage
 				where INDEX_NAME = 'IDX_5';`).Check(testkit.Rows())
 	tk.MustQuery(`select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage
@@ -1070,18 +1075,26 @@ func TestInfoSchemaConditionWorks(t *testing.T) {
 		}
 	}
 
-	// Test the PRIMARY constraint filter
+	// Test the PRIMARY constraint filter (TABLE_SCHEMA uses binary collation).
 	rows := tk.MustQuery("select constraint_name, table_schema from information_schema.table_constraints where constraint_name = 'PRIMARY' and table_schema = 'db0';").Rows()
-	require.Equal(t, 2, len(rows))
-	for _, row := range rows {
-		require.Equal(t, "PRIMARY", row[0].(string))
-		require.Equal(t, "Db0", row[1].(string))
+	require.Empty(t, rows)
+	for _, pred := range []string{"table_schema = 'Db0'", "table_schema = 'db0' collate utf8mb4_general_ci"} {
+		rows = tk.MustQuery("select constraint_name, table_schema from information_schema.table_constraints where constraint_name = 'PRIMARY' and " + pred + ";").Rows()
+		require.Equal(t, 2, len(rows))
+		for _, row := range rows {
+			require.Equal(t, "PRIMARY", row[0].(string))
+			require.Equal(t, "Db0", row[1].(string))
+		}
 	}
 	rows = tk.MustQuery("select constraint_name, table_schema from information_schema.key_column_usage where constraint_name = 'PRIMARY' and table_schema = 'db1';").Rows()
-	require.Equal(t, 2, len(rows))
-	for _, row := range rows {
-		require.Equal(t, "PRIMARY", row[0].(string))
-		require.Equal(t, "Db1", row[1].(string))
+	require.Empty(t, rows)
+	for _, pred := range []string{"table_schema = 'Db1'", "table_schema = 'db1' collate utf8mb4_general_ci"} {
+		rows = tk.MustQuery("select constraint_name, table_schema from information_schema.key_column_usage where constraint_name = 'PRIMARY' and " + pred + ";").Rows()
+		require.Equal(t, 2, len(rows))
+		for _, row := range rows {
+			require.Equal(t, "PRIMARY", row[0].(string))
+			require.Equal(t, "Db1", row[1].(string))
+		}
 	}
 
 	// Test the `partition_name` filter
@@ -1242,7 +1255,7 @@ func TestIndexUsageWithData(t *testing.T) {
 		defer tk.MustExec("drop table t")
 
 		tk.MustQuery("select * from information_schema.tidb_index_usage where table_schema = 'test'").Check(testkit.Rows(
-			"test t primary 0 0 0 0 0 0 0 0 0 0 <nil>",
+			"test t PRIMARY 0 0 0 0 0 0 0 0 0 0 <nil>",
 		))
 
 		startQuery := time.Now()
@@ -1258,7 +1271,7 @@ func TestIndexUsageWithData(t *testing.T) {
 		defer tk.MustExec("drop table t")
 
 		tk.MustQuery("select * from information_schema.tidb_index_usage where table_schema = 'test'").Check(testkit.Rows(
-			"test t primary 0 0 0 0 0 0 0 0 0 0 <nil>",
+			"test t PRIMARY 0 0 0 0 0 0 0 0 0 0 <nil>",
 		))
 
 		startQuery := time.Now()
@@ -1274,7 +1287,7 @@ func TestIndexUsageWithData(t *testing.T) {
 		defer tk.MustExec("drop table t")
 
 		tk.MustQuery("select * from information_schema.tidb_index_usage where table_schema = 'test'").Check(testkit.Rows(
-			"test t primary 0 0 0 0 0 0 0 0 0 0 <nil>",
+			"test t PRIMARY 0 0 0 0 0 0 0 0 0 0 <nil>",
 		))
 
 		tk.MustExec("INSERT into t WITH RECURSIVE cte AS (select 1 as n UNION ALL select n+1 FROM cte WHERE n < 500) select n from cte;")
@@ -1299,7 +1312,7 @@ func TestIndexUsageWithData(t *testing.T) {
 		defer tk.MustExec("drop table t")
 
 		tk.MustQuery("select * from information_schema.tidb_index_usage where table_schema = 'test'").Check(testkit.Rows(
-			"test t primary 0 0 0 0 0 0 0 0 0 0 <nil>",
+			"test t PRIMARY 0 0 0 0 0 0 0 0 0 0 <nil>",
 		))
 
 		startQuery := time.Now()

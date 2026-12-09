@@ -89,8 +89,8 @@ func newStore(ctx context.Context, uri string) (storeapi.Storage, error) {
 
 // Trigger measures orphan global-sort objects and deletes a bounded batch of
 // scanned keys after confirming that no producer is active. It runs
-// synchronously and is not safe for concurrent use: the scheduler cleanup loop
-// calls it serially from its own goroutine, which also owns cancellation.
+// synchronously and is not safe for concurrent use. The owner daemon calls it
+// serially from its own goroutine, which also owns cancellation.
 func (c *Cleaner) Trigger(ctx context.Context) {
 	storageURI := c.cfg.GetStorageURI()
 	if storageURI == "" {

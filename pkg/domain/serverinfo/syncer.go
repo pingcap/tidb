@@ -100,7 +100,10 @@ func NewSyncer(
 	reporter MinStartTSReporter,
 	options ...SyncerOption,
 ) *Syncer {
-	return newSyncer(uuid, serverIDGetter, etcdCli, reporter, "", options...)
+	s := newSyncer(uuid, serverIDGetter, etcdCli, reporter, "", options...)
+	info := s.GetLocalServerInfo()
+	metrics.ServerInfo.WithLabelValues(mysql.TiDBReleaseVersion, info.GitHash).Set(float64(info.StartTimestamp))
+	return s
 }
 
 // NewCrossKSSyncer creates a new Syncer instance for cross keyspace scenarios.
@@ -145,7 +148,7 @@ func (s *Syncer) NewSessionAndStoreServerInfo(ctx context.Context) error {
 	}
 	s.cleanupStaleServerAndOwnerInfo(ctx)
 	logPrefix := fmt.Sprintf("[Info-syncer] %s", s.serverInfoPath)
-	session, err := tidbutil.NewSession(ctx, logPrefix, s.etcdCli, tidbutil.NewSessionDefaultRetryCnt, util.SessionTTL)
+	session, err := tidbutil.NewSessionWithMetricLabel(ctx, logPrefix, "server-info-syncer", s.etcdCli, tidbutil.NewSessionDefaultRetryCnt, util.SessionTTL)
 	if err != nil {
 		return err
 	}
@@ -613,17 +616,19 @@ func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string, di
 	cfg := config.GetGlobalConfig()
 	info := &ServerInfo{
 		StaticInfo: StaticInfo{
-			ID:              id,
-			IP:              cfg.AdvertiseAddress,
-			Port:            cfg.Port,
-			StatusPort:      cfg.Status.StatusPort,
-			Lease:           cfg.Lease,
-			StartTimestamp:  time.Now().Unix(),
-			Keyspace:        config.GetGlobalKeyspaceName(),
-			AssumedKeyspace: assumedKS,
-			ServerIDGetter:  serverIDGetter,
-			DisableRPC:      disableRPC,
-			SchemaReadOnly:  true,
+			ID:                   id,
+			IP:                   cfg.AdvertiseAddress,
+			Port:                 cfg.Port,
+			StatusPort:           cfg.Status.StatusPort,
+			Lease:                cfg.Lease,
+			StartTimestamp:       time.Now().Unix(),
+			Keyspace:             config.GetGlobalKeyspaceName(),
+			AssumedKeyspace:      assumedKS,
+			ServerIDGetter:       serverIDGetter,
+			DisableRPC:           disableRPC,
+			SchemaReadOnly:       true,
+			GCAffinityGroups:     true,
+			StorageClassInterval: true,
 		},
 		DynamicInfo: DynamicInfo{
 			Labels: maps.Clone(cfg.Labels),
@@ -631,8 +636,6 @@ func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string, di
 	}
 	info.Version = mysql.ServerVersion
 	info.GitHash = versioninfo.TiDBGitHash
-
-	metrics.ServerInfo.WithLabelValues(mysql.TiDBReleaseVersion, info.GitHash).Set(float64(info.StartTimestamp))
 
 	failpoint.Inject("mockServerInfo", func(val failpoint.Value) {
 		if val.(bool) {

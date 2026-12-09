@@ -95,6 +95,7 @@ func convertAddIdxJob2RollbackJob(
 		return ver, errors.Trace(err1)
 	}
 	job.State = model.JobStateRollingback
+	keepRollbackTransition(jobCtx, ver)
 	// TODO(tangenta): get duplicate column and match index.
 	err = completeErr(err, allIndexInfos[0])
 	return ver, errors.Trace(err)
@@ -364,10 +365,11 @@ func convertTruncateTablePartitionJob2RollbackJob(jobCtx *jobContext, job *model
 		return ver, nil
 	}
 	pi := tblInfo.Partition
+	args, argsErr := model.GetTruncateTableArgs(job)
 	if tblInfo.Affinity != nil && tblInfo.Affinity.Level == ast.TableAffinityLevelPartition {
 		// PD may have created groups before the replacement IDs reached table metadata.
-		args, deleteErr := model.GetTruncateTableArgs(job)
-		if deleteErr == nil && len(args.NewPartitionIDs) != 0 {
+		deleteErr := argsErr
+		if deleteErr == nil && args != nil && len(args.NewPartitionIDs) != 0 {
 			deleteErr = deleteTableAffinityGroupsWithTimeout(jobCtx, tblInfo, partitionDefinitionsFromIDs(args.NewPartitionIDs))
 		}
 		if deleteErr != nil {
@@ -380,11 +382,19 @@ func convertTruncateTablePartitionJob2RollbackJob(jobCtx *jobContext, job *model
 		tblInfo.Partition.NewPartitionIDs = nil
 		tblInfo.Partition.DDLAction = model.ActionNone
 		tblInfo.Partition.DDLState = model.StateNone
+		// Transitioning into JobStateRollingback makes runOneJobStep re-encode job
+		// arguments, so refill the decoded args first to keep V1/V2 partition IDs intact.
+		if argsErr == nil && args != nil {
+			jobCtx.jobArgs = args
+			job.FillArgs(args)
+		}
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 		if err != nil {
 			return ver, errors.Trace(err)
 		}
-		return ver, nil
+		job.State = model.JobStateRollingback
+		keepRollbackTransition(jobCtx, ver)
+		return ver, errors.Trace(otherwiseErr)
 	}
 	// No change yet, just cancel the job.
 	job.State = model.JobStateCancelled
@@ -407,6 +417,7 @@ func convertAddTablePartitionJob2RollbackJob(jobCtx *jobContext, job *model.Job,
 		return ver, errors.Trace(err)
 	}
 	job.State = model.JobStateRollingback
+	keepRollbackTransition(jobCtx, ver)
 	return ver, errors.Trace(otherwiseErr)
 }
 
@@ -528,6 +539,7 @@ func convertReorgPartitionJob2RollbackJob(jobCtx *jobContext, job *model.Job, ot
 		return ver, errors.Trace(err)
 	}
 	job.State = model.JobStateRollingback
+	keepRollbackTransition(jobCtx, ver)
 	return ver, errors.Trace(otherwiseErr)
 }
 
@@ -858,7 +870,9 @@ func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver 
 				logger.Error("load DDL global variable failed", zap.Error(err1))
 			}
 			errorCount := vardef.GetDDLErrorCountLimit()
-			if job.ErrorCount > errorCount {
+			// Once the read-only flag was published, recovery must finish before
+			// the job can enter a terminal state, even after repeated failures.
+			if job.ErrorCount > errorCount && !needsSchemaReadOnlyRollback(job) {
 				logger.Warn("rollback DDL job error count exceed the limit, cancelled it now", zap.Int64("errorCountLimit", errorCount))
 				job.Error = toTError(errors.Errorf("rollback DDL job error count exceed the limit %d, cancelled it now", errorCount))
 				job.State = model.JobStateCancelled
@@ -938,6 +952,10 @@ func rollingBackAlterConstraint(jobCtx *jobContext, job *model.Job) (ver int64, 
 	return ver, errors.Trace(err)
 }
 
+func needsSchemaReadOnlyRollback(job *model.Job) bool {
+	return job.Type == model.ActionModifySchemaReadOnly && job.SchemaState == model.StatePendingReadOnly
+}
+
 func rollbackModifySchemaReadOnly(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	// The execution path records progress before writing database metadata.
 	// A cancelled queued job must not undo a preceding job's successful change.
@@ -951,7 +969,6 @@ func rollbackModifySchemaReadOnly(jobCtx *jobContext, job *model.Job) (ver int64
 	}
 	args, err := model.GetModifySchemaArgs(job)
 	if err != nil {
-		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
 	dbInfo.ReadOnly = !args.ReadOnly

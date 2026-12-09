@@ -51,6 +51,7 @@ type KSRuntimeHandle interface {
 	Runtime
 	// Release drops this holder. If it was the last holder, closeIfIdle selects
 	// immediate cleanup (true) or retention for reuse until idle eviction (false).
+	// Immediate cleanup completes before Release returns.
 	// Only the first Release call on a handle takes effect.
 	Release(closeIfIdle bool)
 }

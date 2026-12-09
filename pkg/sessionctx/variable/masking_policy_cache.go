@@ -12,17 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !linux && !darwin && !freebsd
+package variable
 
-package util
+// GetMaskingPolicyExprCache returns the cached object and the schema version it is built on.
+func (s *SessionVars) GetMaskingPolicyExprCache() (any, int64) {
+	return s.maskingPolicyExprCache, s.maskingPolicyExprCacheSchemaVersion
+}
 
-import "syscall"
-
-// probeConnAlive is a fallback for platforms without a supported raw-socket
-// peek implementation (for example Windows). It reports "unknown" so callers
-// treat the connection as alive and never kill a running statement based on an
-// unavailable check. The probe still never touches the shared bufio.Reader, so
-// it cannot corrupt the connection read loop on these platforms either.
-func probeConnAlive(_ syscall.Conn) int {
-	return -1
+// SetMaskingPolicyExprCache stores the cache object along with its schema version.
+func (s *SessionVars) SetMaskingPolicyExprCache(cache any, schemaVersion int64) {
+	s.maskingPolicyExprCache = cache
+	s.maskingPolicyExprCacheSchemaVersion = schemaVersion
 }

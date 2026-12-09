@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/expression/exprstatic"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -395,56 +396,121 @@ func BuildStorageClassForPartitions(
 	if settings == nil {
 		return nil
 	}
-	for _, def := range settings.Defs {
-		if err := checkStorageClassPartitionScope(tbInfo, partitions, def); err != nil {
-			return err
-		}
+	evaluator, err := newStorageClassPartitionEvaluator(tbInfo, partitions, settings, storageClassIntervalNow())
+	if err != nil {
+		return err
 	}
-
-	defaultDef := firstNoScopeStorageClassDef(settings.Defs)
-
-PartitionLoop:
 	for i := range partitions {
 		part := &partitions[i]
-		for _, def := range settings.Defs {
-			if def.HasNoScopeDef() {
-				continue
-			}
-
-			if len(def.NamesIn) > 0 {
-				if isPartitionMatchNamesIn(part, def.NamesIn) {
-					setStorageClassTierForPartition(tbInfo, part, def.Tier, def.Transitions)
-					continue PartitionLoop
-				}
-			}
-
-			if def.LessThan != nil {
-				matched, err := isPartitionMatchLessThan(tbInfo, part, *def.LessThan)
-				if err != nil {
-					return err
-				}
-				if matched {
-					setStorageClassTierForPartition(tbInfo, part, def.Tier, def.Transitions)
-					continue PartitionLoop
-				}
-			}
-
-			if len(def.ValuesIn) > 0 {
-				if isPartitionMatchValuesIn(part, def.ValuesIn) {
-					setStorageClassTierForPartition(tbInfo, part, def.Tier, def.Transitions)
-					continue PartitionLoop
-				}
-			}
+		def, err := evaluator.matchingDef(part)
+		if err != nil {
+			return err
 		}
-
-		if defaultDef != nil {
-			setStorageClassTierForPartition(tbInfo, part, defaultDef.Tier, defaultDef.Transitions)
+		if def == nil {
+			setStorageClassTierForPartition(tbInfo, part, model.StorageClassTierDefault, nil)
 			continue
 		}
-		setStorageClassTierForPartition(tbInfo, part, model.StorageClassTierDefault, nil)
+		setStorageClassTierForPartition(tbInfo, part, def.Tier, def.Transitions)
 	}
-
 	return nil
+}
+
+// storageClassPartitionEvaluator decides partition storage classes without
+// modifying table metadata. Interval less_than times are computed once per table.
+type storageClassPartitionEvaluator struct {
+	tbInfo     *model.TableInfo
+	defs       []*model.StorageClassDef
+	defaultDef *model.StorageClassDef
+	// lessThanLiterals[i] is the 'less_than' literal of defs[i]; an interval is
+	// converted to the literal it stands for at the evaluation time.
+	lessThanLiterals []string
+	// lessThanErrs[i] is the error of an interval in defs[i] that cannot be
+	// converted. Like a literal that does not parse, it is reported only when a
+	// partition reaches the rule, as older versions do.
+	lessThanErrs []error
+	hasInterval  bool
+}
+
+func newStorageClassPartitionEvaluator(
+	tbInfo *model.TableInfo,
+	partitions []model.PartitionDefinition,
+	settings *model.StorageClassSettings,
+	now time.Time,
+) (*storageClassPartitionEvaluator, error) {
+	evaluator := &storageClassPartitionEvaluator{
+		tbInfo:           tbInfo,
+		defs:             settings.Defs,
+		defaultDef:       firstNoScopeStorageClassDef(settings.Defs),
+		lessThanLiterals: make([]string, len(settings.Defs)),
+		lessThanErrs:     make([]error, len(settings.Defs)),
+	}
+	for i, def := range settings.Defs {
+		if err := checkStorageClassPartitionScope(tbInfo, partitions, def); err != nil {
+			return nil, err
+		}
+		if def.LessThan == nil {
+			continue
+		}
+		evaluator.lessThanLiterals[i] = *def.LessThan
+		interval, isInterval, err := parseStorageClassInterval(*def.LessThan)
+		// On a string key a value starting with INTERVAL is a boundary literal,
+		// as in older versions. New rules are checked on admission by
+		// checkStorageClassLessThanPartitionKey, and so is a key change by
+		// ALTER TABLE ... PARTITION BY.
+		if (err != nil || isInterval) && isStorageClassStringRangeKey(tbInfo) {
+			continue
+		}
+		if err != nil {
+			evaluator.lessThanErrs[i] = err
+			continue
+		}
+		if !isInterval {
+			continue
+		}
+		literal, err := convertStorageClassIntervalToLessThan(tbInfo, interval, now)
+		if err != nil {
+			evaluator.lessThanErrs[i] = err
+			continue
+		}
+		evaluator.lessThanLiterals[i] = literal
+		evaluator.hasInterval = true
+	}
+	return evaluator, nil
+}
+
+// matchingDef returns the first names_in definition naming the partition, else
+// the first less_than or values_in definition matching it, else the table-level
+// default definition, or nil for the default tier.
+func (e *storageClassPartitionEvaluator) matchingDef(part *model.PartitionDefinition) (*model.StorageClassDef, error) {
+	// Naming a partition explicitly wins over a range match regardless of rule order.
+	for _, def := range e.defs {
+		if len(def.NamesIn) > 0 && isPartitionMatchNamesIn(part, def.NamesIn) {
+			return def, nil
+		}
+	}
+	for i, def := range e.defs {
+		if def.HasNoScopeDef() {
+			continue
+		}
+
+		if def.LessThan != nil {
+			if e.lessThanErrs[i] != nil {
+				return nil, e.lessThanErrs[i]
+			}
+			matched, err := isPartitionMatchLessThan(e.tbInfo, part, e.lessThanLiterals[i])
+			if err != nil {
+				return nil, err
+			}
+			if matched {
+				return def, nil
+			}
+		}
+
+		if len(def.ValuesIn) > 0 && isPartitionMatchValuesIn(part, def.ValuesIn) {
+			return def, nil
+		}
+	}
+	return e.defaultDef, nil
 }
 
 func firstNoScopeStorageClassDef(defs []*model.StorageClassDef) *model.StorageClassDef {
@@ -488,6 +554,23 @@ func checkStorageClassPartitionScope(tbInfo *model.TableInfo, partitions []model
 		}
 	}
 	return nil
+}
+
+// checkStorageClassLessThanValue checks that a 'less_than' value can be compared
+// with the RANGE partition key of tbInfo.
+func checkStorageClassLessThanValue(tbInfo *model.TableInfo, lessThan string) error {
+	// Compare lessThan with 0 on an integer key, or with itself on a RANGE COLUMNS
+	// key quoted the way matching quotes it, so that a parse error can only come
+	// from lessThan.
+	left := "0"
+	if len(tbInfo.Partition.Columns) > 0 {
+		left = lessThan
+		if !isSingleQuotedPartitionValue(left) && !strings.EqualFold(left, partitionMaxValue) {
+			left = driver.WrapInSingleQuotes(left)
+		}
+	}
+	_, err := compareRangePartitionValues(tbInfo, left, lessThan)
+	return err
 }
 
 func isPartitionMatchNamesIn(part *model.PartitionDefinition, namesIn []string) bool {
