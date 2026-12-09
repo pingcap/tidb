@@ -712,6 +712,7 @@ func (e *mppTaskGenerator) constructMPPTasksImpl(ctx context.Context, ts *Physic
 	}
 	tiflashReplicaRead := e.ctx.GetSessionVars().TiFlashReplicaRead
 
+	req.RequiresFTS = ts.HasFullTextIndexPushDown()
 	var metas []kv.MPPTaskMeta
 	if val := req.ToString(); e.tableReaderCache[val] != nil {
 		metas = e.tableReaderCache[val]

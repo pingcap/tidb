@@ -454,44 +454,33 @@ func balanceBatchCopTask(aliveStores []*tikv.Store, originalTasks []*batchCopTas
 	return ret
 }
 
-func buildBatchCopTasksForNonPartitionedTable(
-	ctx context.Context,
-	bo *backoff.Backoffer,
-	store *kvStore,
-	ranges *KeyRanges,
-	storeType kv.StoreType,
-	isMPP bool,
-	ttl time.Duration,
-	balanceWithContinuity bool,
-	balanceContinuousRegionCount int64,
-	dispatchPolicy tiflashcompute.DispatchPolicy,
-	tiflashReplicaReadPolicy tiflash.ReplicaRead,
-	appendWarning func(error)) ([]*batchCopTask, error) {
-	if config.GetGlobalConfig().DisaggregatedTiFlash {
-		if config.GetGlobalConfig().UseAutoScaler {
-			return buildBatchCopTasksConsistentHash(ctx, bo, store, []*KeyRanges{ranges}, storeType, ttl, dispatchPolicy)
-		}
-		return buildBatchCopTasksConsistentHashForPD(bo, store, []*KeyRanges{ranges}, storeType, ttl, dispatchPolicy)
+func splitPartitionRanges(partitions []kv.PartitionIDAndRanges) ([]*KeyRanges, []int64) {
+	ranges := make([]*KeyRanges, len(partitions))
+	ids := make([]int64, len(partitions))
+	for i, p := range partitions {
+		ranges[i] = NewKeyRanges(p.KeyRanges)
+		ids[i] = p.ID
 	}
-	return buildBatchCopTasksCore(bo, store, []*KeyRanges{ranges}, storeType, isMPP, ttl, balanceWithContinuity, balanceContinuousRegionCount, tiflashReplicaReadPolicy, appendWarning)
+	return ranges, ids
 }
 
-func buildBatchCopTasksForPartitionedTable(
+func buildBatchCopTasks(
 	ctx context.Context,
 	bo *backoff.Backoffer,
 	store *kvStore,
 	rangesForEachPhysicalTable []*KeyRanges,
+	partitionIDs []int64,
 	storeType kv.StoreType,
+	requiresFTS bool,
 	isMPP bool,
 	ttl time.Duration,
 	balanceWithContinuity bool,
 	balanceContinuousRegionCount int64,
-	partitionIDs []int64,
 	dispatchPolicy tiflashcompute.DispatchPolicy,
 	tiflashReplicaReadPolicy tiflash.ReplicaRead,
 	appendWarning func(error)) (batchTasks []*batchCopTask, err error) {
-	if config.GetGlobalConfig().DisaggregatedTiFlash {
-		if config.GetGlobalConfig().UseAutoScaler {
+	if cfg := config.GetGlobalConfig(); cfg.DisaggregatedTiFlash {
+		if shouldDispatchToAutoScalerForDisaggregatedTiFlash(cfg, requiresFTS) {
 			batchTasks, err = buildBatchCopTasksConsistentHash(ctx, bo, store, rangesForEachPhysicalTable, storeType, ttl, dispatchPolicy)
 		} else {
 			// todo: remove this after AutoScaler is stable.
@@ -503,8 +492,9 @@ func buildBatchCopTasksForPartitionedTable(
 	if err != nil {
 		return nil, err
 	}
-	// generate tableRegions for batchCopTasks
-	convertRegionInfosToPartitionTableRegions(batchTasks, partitionIDs)
+	if partitionIDs != nil {
+		convertRegionInfosToPartitionTableRegions(batchTasks, partitionIDs)
+	}
 	return batchTasks, nil
 }
 
@@ -1249,22 +1239,14 @@ func (c *CopClient) sendBatch(ctx context.Context, req *kv.Request, vars *tikv.V
 		bo.TiKVBackoffer().SetCtx(ctxWithTimeout)
 	}
 
-	var tasks []*batchCopTask
-	var err error
+	var keyRanges []*KeyRanges
+	var partitionIDs []int64
 	if req.PartitionIDAndRanges != nil {
-		// For Partition Table Scan
-		keyRanges := make([]*KeyRanges, 0, len(req.PartitionIDAndRanges))
-		partitionIDs := make([]int64, 0, len(req.PartitionIDAndRanges))
-		for _, pi := range req.PartitionIDAndRanges {
-			keyRanges = append(keyRanges, NewKeyRanges(pi.KeyRanges))
-			partitionIDs = append(partitionIDs, pi.ID)
-		}
-		tasks, err = buildBatchCopTasksForPartitionedTable(ctx, bo, c.store.kvStore, keyRanges, req.StoreType, false, 0, false, 0, partitionIDs, tiflashcompute.DispatchPolicyInvalid, option.TiFlashReplicaRead, option.AppendWarning)
+		keyRanges, partitionIDs = splitPartitionRanges(req.PartitionIDAndRanges)
 	} else {
-		// TODO: merge the if branch.
-		ranges := NewKeyRanges(req.KeyRanges.FirstPartitionRange())
-		tasks, err = buildBatchCopTasksForNonPartitionedTable(ctx, bo, c.store.kvStore, ranges, req.StoreType, false, 0, false, 0, tiflashcompute.DispatchPolicyInvalid, option.TiFlashReplicaRead, option.AppendWarning)
+		keyRanges = []*KeyRanges{NewKeyRanges(req.KeyRanges.FirstPartitionRange())}
 	}
+	tasks, err := buildBatchCopTasks(ctx, bo, c.store.kvStore, keyRanges, partitionIDs, req.StoreType, req.RequiresFTS, false, 0, false, 0, tiflashcompute.DispatchPolicyInvalid, option.TiFlashReplicaRead, option.AppendWarning)
 
 	if err != nil {
 		// Region lookup may format cancellation errors as text, losing the error chain.
@@ -1429,8 +1411,7 @@ func (b *batchCopIterator) retryBatchCopTask(ctx context.Context, bo *backoff.Ba
 		slices.SortFunc(ranges, func(i, j kv.KeyRange) int {
 			return bytes.Compare(i.StartKey, j.StartKey)
 		})
-		ret, err := buildBatchCopTasksForNonPartitionedTable(ctx, bo, b.store, NewKeyRanges(ranges), b.req.StoreType, false, 0, false, 0, tiflashcompute.DispatchPolicyInvalid, b.tiflashReplicaReadPolicy, b.appendWarning)
-		return ret, err
+		return buildBatchCopTasks(ctx, bo, b.store, []*KeyRanges{NewKeyRanges(ranges)}, nil, b.req.StoreType, b.req.RequiresFTS, false, 0, false, 0, tiflashcompute.DispatchPolicyInvalid, b.tiflashReplicaReadPolicy, b.appendWarning)
 	}
 	// Retry Partition Table Scan
 	keyRanges := make([]*KeyRanges, 0, len(batchTask.PartitionTableRegions))
@@ -1452,8 +1433,7 @@ func (b *batchCopIterator) retryBatchCopTask(ctx context.Context, bo *backoff.Ba
 		})
 		keyRanges = append(keyRanges, NewKeyRanges(ranges))
 	}
-	ret, err := buildBatchCopTasksForPartitionedTable(ctx, bo, b.store, keyRanges, b.req.StoreType, false, 0, false, 0, pid, tiflashcompute.DispatchPolicyInvalid, b.tiflashReplicaReadPolicy, b.appendWarning)
-	return ret, err
+	return buildBatchCopTasks(ctx, bo, b.store, keyRanges, pid, b.req.StoreType, b.req.RequiresFTS, false, 0, false, 0, tiflashcompute.DispatchPolicyInvalid, b.tiflashReplicaReadPolicy, b.appendWarning)
 }
 
 // TiFlashReadTimeoutUltraLong represents the max time that tiflash request may take, since it may scan many regions for tiflash.
@@ -1742,4 +1722,14 @@ func buildBatchCopTasksConsistentHashForPD(bo *backoff.Backoffer,
 	}
 	failpointCheckForConsistentHash(res)
 	return res, nil
+}
+
+func shouldDispatchToAutoScalerForDisaggregatedTiFlash(globalCfg *config.Config, requiresFTS bool) bool {
+	if !globalCfg.UseAutoScaler {
+		return false
+	}
+	if !globalCfg.UseColumnar {
+		return true
+	}
+	return requiresFTS && !globalCfg.UseColumnarFTS
 }

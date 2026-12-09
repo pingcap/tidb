@@ -1828,6 +1828,14 @@ func (er *expressionRewriter) Leave(originInNode ast.Node) bool {
 	switch v := inNode.(type) {
 	case *ast.AggregateFuncExpr, *ast.ColumnNameExpr, *ast.ParenthesesExpr, *ast.WhenClause,
 		*ast.SubqueryExpr, *ast.ExistsSubqueryExpr, *ast.CompareSubqueryExpr, *ast.ValuesExpr, *ast.WindowFuncExpr, *ast.TableNameExpr:
+	case *ast.FTSQueryFieldExpr:
+		if er.ctxStackLen() == 0 {
+			er.err = plannererrors.ErrWrongUsage.FastGen("invalid FTS_MATCH_WORD field")
+			break
+		}
+		if _, ok := er.ctxStack[er.ctxStackLen()-1].(*expression.Column); !ok {
+			er.err = plannererrors.ErrWrongUsage.FastGen("FTS_MATCH_WORD fields must be columns")
+		}
 	case *driver.ValueExpr:
 		// set right not null flag for constant value
 		retType := v.Type.Clone()
@@ -3391,6 +3399,14 @@ func (er *expressionRewriter) funcCallToExpression(v *ast.FuncCallExpr) {
 		}
 	}
 
+	if v.FnName.L == ast.FTSMatchWord {
+		parserArg, err := ftsMatchWordParserArg(v)
+		if err != nil {
+			er.err = err
+			return
+		}
+		args = append(args, parserArg)
+	}
 	var function expression.Expression
 	er.ctxStackPop(len(v.Args))
 	_, forceDeferred := er.deferredFunctions[v.FnName.L]
@@ -3412,6 +3428,26 @@ func (er *expressionRewriter) funcCallToExpression(v *ast.FuncCallExpr) {
 		function, er.err = er.newFunction(v.FnName.L, v.Type.DeepCopy(), args...)
 		er.ctxStackAppend(function, types.EmptyName)
 	}
+}
+
+// Keep WITH PARSER selectors in the expression arguments so rebuilding the
+// function from its arguments preserves the SQL meaning.
+func ftsMatchWordParserArg(call *ast.FuncCallExpr) (*expression.Constant, error) {
+	if len(call.Args) < 2 {
+		return nil, expression.ErrIncorrectParameterCount.GenWithStackByArgs(call.FnName.O)
+	}
+	names := make([]string, len(call.Args)-1)
+	for i, arg := range call.Args[1:] {
+		switch field := arg.(type) {
+		case *ast.FTSQueryFieldExpr:
+			names[i] = field.ParserName
+		case *ast.ColumnNameExpr:
+			// A field without WITH PARSER is an ordinary column reference.
+		default:
+			return nil, plannererrors.ErrWrongUsage.FastGen("FTS_MATCH_WORD fields must be columns")
+		}
+	}
+	return expression.NewFTSParserArg(names)
 }
 
 // Now TableName in expression only used by sequence function like nextval(seq).

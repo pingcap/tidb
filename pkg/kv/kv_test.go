@@ -266,3 +266,15 @@ func TestResourceGroupTagEncoding(t *testing.T) {
 		require.Nil(t, resTag.KeyspaceName)
 	}
 }
+
+func TestMPPTaskCacheKeyRequiresFTS(t *testing.T) {
+	ranges := []KeyRange{{StartKey: Key("a"), EndKey: Key("b")}}
+	for _, req := range []MPPBuildTasksRequest{
+		{KeyRanges: ranges},
+		{PartitionIDAndRanges: []PartitionIDAndRanges{{ID: 1, KeyRanges: ranges}}},
+	} {
+		ordinary := req.ToString()
+		req.RequiresFTS = true
+		require.NotEqual(t, ordinary, req.ToString())
+	}
+}

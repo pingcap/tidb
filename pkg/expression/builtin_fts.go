@@ -16,7 +16,6 @@ package expression
 
 import (
 	"github.com/pingcap/errors"
-	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/expression/expropt"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/types"
@@ -84,10 +83,6 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 	if err := c.verifyArgs(args); err != nil {
 		return nil, err
 	}
-	if !deploymode.IsStarter() {
-		return nil, ErrNotSupportedYet.GenWithStackByArgs("FTS_MATCH_WORD() is only supported in starter deployment mode")
-	}
-
 	argAgainst := args[0]
 	argAgainstConstant, ok := argAgainst.(*Constant)
 	if !ok {
@@ -96,7 +91,10 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 	if argAgainstConstant.Value.Kind() != types.KindString {
 		return nil, ErrNotSupportedYet.GenWithStackByArgs("match against a non-constant string")
 	}
-	argsMatch := args[1:]
+	argsMatch := args[1 : len(args)-1]
+	if _, ok := ftsParserNames(args[len(args)-1], len(argsMatch)); !ok {
+		return nil, errors.New("invalid FTS_MATCH_WORD parser argument")
+	}
 	for _, arg := range argsMatch {
 		_, ok := arg.(*Column)
 		if !ok {
@@ -104,8 +102,10 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 		}
 	}
 
-	argTps := make([]types.EvalType, 0, len(args))
-	argTps = append(argTps, types.ETString, types.ETString)
+	argTps := make([]types.EvalType, len(args))
+	for i := range argTps {
+		argTps[i] = types.ETString
+	}
 
 	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETReal, argTps...)
 	if err != nil {
@@ -118,7 +118,7 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 	}
 	sessionVars.StmtCtx.FTSFunctionIsUsed = true
 
-	sig := &builtinFtsMatchWordSig{bf}
+	sig := &builtinFtsMatchWordSig{baseBuiltinFunc: bf}
 	sig.setPbCode(tipb.ScalarFuncSig_FTSMatchWord)
 	return sig, nil
 }
