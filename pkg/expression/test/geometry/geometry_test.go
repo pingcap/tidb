@@ -224,8 +224,8 @@ func TestGeometryWKB(t *testing.T) {
 		requireSQLError(t, tk, "SELECT ST_AsBinary("+b+")", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_aswkb."})
 	}
 
-	// TiDB only: Z and M from EWKB go into WKB; an empty geometry other than a
-	// GEOMETRYCOLLECTION does not, as WKB has no form for it.
+	// TiDB only: Z and M from EWKB go into WKB; an empty geometry other than
+	// GEOMETRYCOLLECTION EMPTY does not, as MySQL has no other.
 	tk.MustQuery("SELECT HEX(ST_AsBinary(ST_GeomFromEWKB(0x01010000A0110F0000000000000000F03F00000000000000400000000000000840), 'axis-order=long-lat'))").Check(
 		testkit.Rows("01E9030000000000000000F03F00000000000000400000000000000840"))
 	requireSQLError(t, tk, "SELECT ST_AsBinary(ST_GeomFromEWKB(0x01020000200000000000000000))", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_aswkb."})

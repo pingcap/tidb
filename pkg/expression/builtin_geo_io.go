@@ -285,8 +285,8 @@ func (b *builtinStAsBinarySig) Clone() builtinFunc {
 	return newSig
 }
 
-// evalString names both spellings st_aswkb in errors, as MySQL does. An empty geometry but a
-// GEOMETRYCOLLECTION is ERROR 3037: WKB has no form for it.
+// evalString names both spellings st_aswkb in errors, as MySQL does. An empty geometry other
+// than GEOMETRYCOLLECTION EMPTY is ERROR 3037: MySQL has no other.
 func (b *builtinStAsBinarySig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	const fn = ast.StAsWKB
 	bare, swap, isNull, err := evalAsArgs(ctx, fn, b.args, row)

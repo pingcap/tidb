@@ -34,7 +34,7 @@ type converter struct {
 	cursor
 	// ewkb takes an SRID in the root header.
 	ewkb bool
-	// noEmpty refuses an empty geometry but a GEOMETRYCOLLECTION: MySQL has none.
+	// noEmpty refuses every empty geometry except GEOMETRYCOLLECTION EMPTY, MySQL's only one.
 	noEmpty bool
 	// iso writes Z and M as ISO type codes instead of EWKB flags.
 	iso    bool
