@@ -193,6 +193,16 @@ func TestGeometryWKB(t *testing.T) {
 	requireSQLError(t, tk, "SELECT ST_GeometryFromWKB('x')",
 		sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geometryfromwkb."})
 	requireSQLError(t, tk, "SELECT ST_AsBinary(0x01)", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_aswkb."})
+	// Bytes are read as a geometry column takes them. MySQL 9.7.2's ST_AsBinary also refuses
+	// the 3-point ring, but returns the 1-point linestring.
+	for _, b := range []string{
+		"0x000000000102000000010000000000000000000000000000000000F03F",
+		"0x00000000010300000001000000030000000000000000000000000000000000000000000000000000000000F03F000000000000F03F0000000000000000000000000000000000",
+	} {
+		for call, fn := range map[string]string{"ST_AsBinary": "st_aswkb", "ST_AsWKB": "st_aswkb", "ST_AsEWKB": "st_asewkb"} {
+			requireSQLError(t, tk, "SELECT "+call+"("+b+")", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function " + fn + "."})
+		}
+	}
 
 	// 13 bytes or more with a root not little-endian are ERROR 3055, as in MySQL 9.7.2.
 	wrongEndianess := sqlError{errno.ErrGISDataWrongEndianess, "HY000", "Geometry byte string must be little endian."}

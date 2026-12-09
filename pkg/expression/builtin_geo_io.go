@@ -326,22 +326,12 @@ func (b *builtinStAsEWKBSig) Clone() builtinFunc {
 	return newSig
 }
 
-// evalString writes little-endian EWKB; bytes not typed GEOMETRY are read as a bare value.
+// evalString writes little-endian EWKB.
 func (b *builtinStAsEWKBSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	const fn = ast.StAsEWKB
-	val, isNull, err := b.args[0].EvalString(ctx, row)
+	bare, isNull, err := evalBare(ctx, fn, b.args[0], row)
 	if isNull || err != nil {
 		return "", isNull, err
-	}
-	in := hack.Slice(val)
-	var bare []byte
-	if IsGeometry(ctx, b.args[0]) {
-		bare, err = geocodec.StoredToBare(in)
-	} else {
-		bare, _, _, err = geocodec.ParseColumnValue(in)
-	}
-	if err != nil {
-		return "", false, errGeometryBytes(fn, in, IsGeometry(ctx, b.args[0]))
 	}
 	ewkb, err := geocodec.ToEWKB(bare)
 	if err != nil {

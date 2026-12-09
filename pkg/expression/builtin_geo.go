@@ -121,7 +121,7 @@ func setLongStringResultType(bf baseBuiltinFunc, binary bool) {
 	}
 }
 
-// evalBare reads a GEOMETRY value as stored and other bytes as bare; the result passed CheckBare.
+// evalBare reads a GEOMETRY value as stored, and other bytes as a geometry column takes them.
 func evalBare(ctx EvalContext, fn string, arg Expression, row chunk.Row) ([]byte, bool, error) {
 	val, isNull, err := arg.EvalString(ctx, row)
 	if isNull || err != nil {
@@ -129,12 +129,11 @@ func evalBare(ctx EvalContext, fn string, arg Expression, row chunk.Row) ([]byte
 	}
 	b := hack.Slice(val)
 	stored := IsGeometry(ctx, arg)
-	bare := b
+	var bare []byte
 	if stored {
 		bare, err = geocodec.StoredToBare(b)
-	}
-	if err == nil {
-		err = geocodec.CheckBare(bare)
+	} else {
+		bare, _, _, err = geocodec.ParseColumnValue(b)
 	}
 	if err != nil {
 		return nil, false, errGeometryBytes(fn, b, stored)

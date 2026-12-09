@@ -65,8 +65,8 @@ func FromWKB(wkb []byte, srid uint32, swapXY bool, check func(x, y float64) erro
 	return append(stored[:1], bare...), nil
 }
 
-// ToWKB writes a bare value that CheckBare accepted as ST_AsBinary returns it: no SRID, Z
-// and M as ISO type codes, X and Y swapped if swapXY. An empty geometry but a
+// ToWKB writes a bare value that ParseColumnValue accepted as ST_AsBinary returns it: no
+// SRID, Z and M as ISO type codes, X and Y swapped if swapXY. An empty geometry but a
 // GEOMETRYCOLLECTION is ErrInvalid.
 func ToWKB(bare []byte, swapXY bool) ([]byte, error) {
 	c := converter{noEmpty: true, iso: true, swapXY: swapXY}
