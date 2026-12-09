@@ -61,24 +61,22 @@ FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0' (flags) SET id = 5;
 SELECT HEX(flags) FROM bit_dst WHERE id = 5;
 HEX(flags)
 30
-CREATE TABLE bit_enclosure_src (id INT PRIMARY KEY, opt_flags BIT(16), required_flags BIT(24));
-INSERT INTO bit_enclosure_src VALUES (1, x'4130', x'413042'), (2, x'4100', x'410042');
-CREATE TABLE bit_enclosure_dst LIKE bit_enclosure_src;
-SELECT id, opt_flags FROM bit_enclosure_src ORDER BY id INTO OUTFILE 'outfile_bit_digit_optional.txt'
+CREATE TABLE bit_enclosure (id INT AUTO_INCREMENT PRIMARY KEY, opt_flags BIT(16), required_flags BIT(24));
+INSERT INTO bit_enclosure (opt_flags, required_flags) VALUES (x'4130', x'413042'), (x'4100', x'410042');
+SELECT opt_flags FROM bit_enclosure WHERE id <= 2 ORDER BY id INTO OUTFILE 'outfile_bit_digit_optional.txt'
 FIELDS OPTIONALLY ENCLOSED BY '0';
-LOAD DATA LOCAL INFILE 'outfile_bit_digit_optional.txt' INTO TABLE bit_enclosure_dst
-FIELDS OPTIONALLY ENCLOSED BY '0' (id, opt_flags);
-SELECT id, HEX(opt_flags) FROM bit_enclosure_dst ORDER BY id;
-id	HEX(opt_flags)
-1	4130
-2	4100
-TRUNCATE TABLE bit_enclosure_dst;
-SELECT id, required_flags FROM bit_enclosure_src ORDER BY id INTO OUTFILE 'outfile_bit_digit_required.txt'
+LOAD DATA LOCAL INFILE 'outfile_bit_digit_optional.txt' INTO TABLE bit_enclosure
+FIELDS OPTIONALLY ENCLOSED BY '0' (opt_flags);
+SELECT HEX(opt_flags) FROM bit_enclosure WHERE id > 2 ORDER BY id;
+HEX(opt_flags)
+4130
+4100
+SELECT required_flags FROM bit_enclosure WHERE id <= 2 ORDER BY id INTO OUTFILE 'outfile_bit_digit_required.txt'
 FIELDS ENCLOSED BY '0';
-LOAD DATA LOCAL INFILE 'outfile_bit_digit_required.txt' INTO TABLE bit_enclosure_dst
-FIELDS ENCLOSED BY '0' (id, required_flags);
-SELECT id, HEX(required_flags) FROM bit_enclosure_dst ORDER BY id;
-id	HEX(required_flags)
-1	413042
-2	410042
-DROP TABLE vector_dst, vector_src, bit_dst, bit_src, bit_multibyte_src, bit_multibyte_dst, bit_enclosure_dst, bit_enclosure_src;
+LOAD DATA LOCAL INFILE 'outfile_bit_digit_required.txt' INTO TABLE bit_enclosure
+FIELDS ENCLOSED BY '0' (required_flags);
+SELECT HEX(required_flags) FROM bit_enclosure WHERE id > 4 ORDER BY id;
+HEX(required_flags)
+413042
+410042
+DROP TABLE vector_dst, vector_src, bit_dst, bit_src, bit_multibyte_src, bit_multibyte_dst, bit_enclosure;
