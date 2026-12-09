@@ -92,12 +92,18 @@ func (*SelectIntoExec) considerEncloseOpt(et types.EvalType) bool {
 		et == types.ETJson || et == types.ETVectorFloat32
 }
 
-func (s *SelectIntoExec) escapeField(f []byte, quotedVectorOrBit bool) []byte {
+func matchesOutfileTerminator(field []byte, terminator string, matchFull bool) bool {
+	return len(terminator) > 0 && field[0] == terminator[0] &&
+		(!matchFull || bytes.HasPrefix(field, []byte(terminator)))
+}
+
+func (s *SelectIntoExec) escapeField(f []byte, isVectorOrBit bool) []byte {
 	if len(s.FieldsEscapedBy) == 0 {
 		return f
 	}
 	s.escapeBuf = s.escapeBuf[:0]
-	for _, b := range f {
+	quotedVectorOrBit := isVectorOrBit && s.enclosed
+	for i, b := range f {
 		escape := false
 		switch {
 		case b == 0:
@@ -110,10 +116,10 @@ func (s *SelectIntoExec) escapeField(f []byte, quotedVectorOrBit bool) []byte {
 			s.escapeBuf = append(s.escapeBuf, b)
 		case b == s.FieldsEscapedBy[0] || (len(s.FieldsEnclosedBy) > 0 && b == s.FieldsEnclosedBy[0]):
 			escape = true
-		case !s.enclosed && len(s.FieldsTerminatedBy) > 0 && b == s.FieldsTerminatedBy[0]:
+		case !s.enclosed && matchesOutfileTerminator(f[i:], s.FieldsTerminatedBy, isVectorOrBit):
 			// Field terminators only separate unquoted fields.
 			escape = true
-		case !quotedVectorOrBit && len(s.LinesTerminatedBy) > 0 && b == s.LinesTerminatedBy[0]:
+		case !quotedVectorOrBit && matchesOutfileTerminator(f[i:], s.LinesTerminatedBy, isVectorOrBit):
 			escape = true
 		}
 		if escape {
@@ -211,7 +217,7 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 					s.lineBuf = append(s.lineBuf, b)
 				}
 			} else if et == types.ETString || et == types.ETJson || isVectorOrBit {
-				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, quotedVectorOrBit)...)
+				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, isVectorOrBit)...)
 			} else {
 				s.lineBuf = append(s.lineBuf, s.fieldBuf...)
 			}

@@ -25,6 +25,14 @@ FIELDS OPTIONALLY ENCLOSED BY '0';
 SELECT id, emb FROM vector_dst WHERE id = 3;
 id	emb
 3	[100,2,3]
+DELETE FROM vector_dst WHERE id = 3;
+SELECT * FROM vector_src WHERE id = 3 INTO OUTFILE 'outfile_vector_multibyte_line.txt'
+LINES TERMINATED BY '0|';
+LOAD DATA LOCAL INFILE 'outfile_vector_multibyte_line.txt' INTO TABLE vector_dst
+LINES TERMINATED BY '0|';
+SELECT id, emb FROM vector_dst WHERE id = 3;
+id	emb
+3	[100,2,3]
 CREATE TABLE vector_line_src (emb VECTOR(3));
 INSERT INTO vector_line_src VALUES ('[10,2,3]');
 CREATE TABLE vector_line_dst LIKE vector_line_src;
@@ -65,6 +73,17 @@ SELECT id, LPAD(HEX(flags), 2, '0') AS flags_hex FROM bit_dst WHERE id IN (5, 6)
 id	flags_hex
 5	30
 6	00
+INSERT INTO bit_src VALUES (7, x'6E');
+DELETE FROM bit_dst WHERE id IN (5, 6);
+SELECT * FROM bit_src WHERE id IN (5, 6, 7) ORDER BY id INTO OUTFILE 'outfile_bit_multibyte_terminators.txt'
+FIELDS TERMINATED BY 'n|' LINES TERMINATED BY '0|';
+LOAD DATA LOCAL INFILE 'outfile_bit_multibyte_terminators.txt' INTO TABLE bit_dst
+FIELDS TERMINATED BY 'n|' LINES TERMINATED BY '0|';
+SELECT id, LPAD(HEX(flags), 2, '0') AS flags_hex FROM bit_dst WHERE id IN (5, 6, 7) ORDER BY id;
+id	flags_hex
+5	30
+6	00
+7	6E
 DROP TABLE vector_dst, vector_src, bit_dst, bit_src;
 CREATE TABLE quoted_bit_src (id INT PRIMARY KEY, flags BIT(32));
 INSERT INTO quoted_bit_src VALUES (1, x'41222242');
